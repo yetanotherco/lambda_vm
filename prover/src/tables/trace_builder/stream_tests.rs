@@ -82,9 +82,6 @@ fn air_order(t: &Traces) -> Vec<Option<&Table>> {
         &t.cpus,
         &t.lts,
         &t.shifts,
-        &t.memws,
-        &t.memw_aligneds,
-        &t.loads,
         &t.muls,
         &t.dvrms,
         &t.branches,
@@ -92,7 +89,6 @@ fn air_order(t: &Traces) -> Vec<Option<&Table>> {
         &t.memw_registers,
         &t.eqs,
         &t.bytewises,
-        &t.stores,
     ] {
         out.extend(list.iter().map(slot));
     }
@@ -114,11 +110,9 @@ fn configs() -> Vec<(&'static str, Configure)> {
             Box::new(|b| b.drop_streamed_ops().expect("before any window")),
         ),
         (
-            "dropped, raw + concatenated LT",
+            "dropped, concatenated LT",
             Box::new(|b| {
                 b.drop_streamed_ops()
-                    .expect("before any window")
-                    .raw_memw_lt()
                     .expect("before any window")
                     .concat_lt()
             }),
@@ -142,14 +136,6 @@ fn configs() -> Vec<(&'static str, Configure)> {
                 b.keccak_rnd_chunks(32)
                     .expect("rows")
                     .pack_finished_tables()
-                    .drop_streamed_ops()
-                    .expect("before any window")
-            }),
-        ),
-        (
-            "MEMW-derived LT streamed",
-            Box::new(|b| {
-                b.stream_memw_lt()
                     .drop_streamed_ops()
                     .expect("before any window")
             }),
@@ -187,14 +173,14 @@ fn cut(b: WindowedTraceBuilder<'_>, padding: CutPadding) -> WindowedTraceBuilder
 }
 
 /// ★ The header, the streamed tables and the lists kept for phase B count the
-/// same KECCAK_RND tables under either padding rule: test_keccak_multi's 72
+/// same KECCAK_RND tables under either padding rule: keccak256_calls_in_two_ranges's 72
 /// rows at 32 rows a table are four tables with the whole run padded and three
 /// cut at the last real row, and phase B's jobs build each of them again word
 /// for word. KECCAK (3 rows at one row a table) is four tables against three.
 #[test]
 fn the_header_the_stream_and_the_rebuild_count_the_rules_tables() {
     use super::RegenFamily;
-    let (program, logs) = run("test_keccak_multi");
+    let (program, logs) = run("keccak256_calls_in_two_ranges");
     let max_rows = MaxRowsConfig::small();
     for (padding, tables) in [(CutPadding::WholeRun, 4usize), (CutPadding::LastTable, 3)] {
         let what = format!("{padding:?}");
@@ -417,7 +403,7 @@ fn the_finish_streams_the_kept_keccak_and_lt_lists() {
     assert_kept_lists_rebuild_finish_tables(
         7,
         &MaxRowsConfig::small(),
-        &["test_keccak_multi", "all_instructions_64"],
+        &["test_keccak256", "all_instructions_64"],
     );
 }
 
@@ -429,11 +415,7 @@ fn nightly_kept_finish_lists_matrix() {
             assert_kept_lists_rebuild_finish_tables(
                 window,
                 &cap,
-                &[
-                    "test_keccak_multi",
-                    "all_instructions_64",
-                    "test_ecsm_multi",
-                ],
+                &["test_keccak256", "all_instructions_64", "test_sha256"],
             );
         }
     }
@@ -471,7 +453,7 @@ const SMOKE_BUDGETS: &[(bool, usize, Option<usize>)] =
 fn the_finish_streams_the_small_keccak_guest_in_waves_and_sliding() {
     the_stream_is_the_finish_under(
         &MaxRowsConfig::uniform(4),
-        "test_keccak_multi",
+        "test_keccak256",
         &[7],
         &configs(),
         SMOKE_BUDGETS,
@@ -492,8 +474,8 @@ fn the_finish_streams_the_small_word_memory_guest() {
 #[test]
 fn the_finish_streams_each_table_order_and_counts_lookups() {
     the_row_lookups_counted_on_the_pool_build_the_same_tables("all_instructions_64", 7);
-    the_sliding_stream_hands_keccak_rnd_on_first("test_keccak_multi", 7);
-    with_bitwise_from_tables_the_stream_is_the_monolithic_finish("test_keccak_multi", 7);
+    the_sliding_stream_hands_keccak_rnd_on_first("test_keccak256", 7);
+    with_bitwise_from_tables_the_stream_is_the_monolithic_finish("test_keccak256", 7);
 }
 
 /// Checks every builder configuration at the small row caps and all budgets.
@@ -510,10 +492,10 @@ fn the_stream_is_the_monolithic_finish_in_air_order_small_rows(name: &str, windo
 stream_cases!(the_stream_is_the_monolithic_finish_in_air_order_small_rows;
     all_instructions_64,
     misalign_sd,
-    test_keccak_multi,
-    test_ecsm_multi,
+    test_keccak256,
+    test_sha256,
     test_commit_split,
-    test_blake3_absorb,
+    test_copy_ecalls,
     test_dense_pages,
 );
 
@@ -531,10 +513,10 @@ fn the_stream_is_the_monolithic_finish_in_air_order_four_rows(name: &str, window
 stream_cases!(the_stream_is_the_monolithic_finish_in_air_order_four_rows;
     all_instructions_64,
     misalign_sd,
-    test_keccak_multi,
-    test_ecsm_multi,
+    test_keccak256,
+    test_sha256,
     test_commit_split,
-    test_blake3_absorb,
+    test_copy_ecalls,
     test_dense_pages,
 );
 
@@ -584,19 +566,12 @@ fn the_stream_is_the_finish_under(
     }
 }
 
-/// The word memory format's builds (the in-row register format, MEMW_A's
-/// limbs): as they are, with the streamed ops dropped, and the block's
+/// The word memory format's builds (the in-row register format): as they are, with the streamed ops dropped, and the block's
 /// configuration (cuts, packed, written packed, dropped, LT merged).
 fn word_configs() -> Vec<(&'static str, Configure)> {
     fn words(b: WindowedTraceBuilder<'_>) -> WindowedTraceBuilder<'_> {
-        use crate::tables::fused_memory::MemoryFormat;
-        use crate::tables::memw_aligned::MemwAlignedOrder;
         use crate::tables::register::RegisterFormat;
         b.register_format(RegisterFormat::InRow)
-            .expect("before any window")
-            .memw_aligned_order(MemwAlignedOrder::Limbs)
-            .expect("before any window")
-            .memory_format(MemoryFormat::Words)
             .expect("before any window")
     }
     vec![
@@ -666,11 +641,9 @@ fn the_word_format_tables_match_the_verifiers_air_shapes() {
     let mut airs = crate::block_airs(
         &program,
         &opts,
-        &header.page_configs,
         &header.table_counts,
         &inputs,
         crate::tables::keccak_rnd::KeccakRndForm::default(),
-        crate::tables::memw_aligned::MemwAlignedOrder::Limbs,
         crate::tables::register::RegisterFormat::InRow,
         crate::tables::ecdas::EcdasForm::Bytes,
     );
@@ -698,9 +671,9 @@ fn the_streamed_tables_are_the_airs_in_order() {
     let opts = stark::proof::options::ProofOptions::default_test_options();
     for name in [
         "all_instructions_64",
-        "test_keccak_multi",
-        "test_ecsm_multi",
-        "test_blake3",
+        "test_keccak256",
+        "test_sha256",
+        "test_arith256",
     ] {
         let (program, logs) = run(name);
         let configure: Configure = Box::new(|b| {
@@ -721,22 +694,15 @@ fn the_streamed_tables_are_the_airs_in_order() {
             configure.as_ref(),
         );
         let (header, got, _) = streamed(builder, last, 2 << 30);
-        let airs = crate::VmAirs::new(
+        let airs = crate::test_utils::word_airs(
             &program,
             &opts,
-            false,
-            &header.page_configs,
             &header.table_counts,
-            &header.cpu_heights,
-            None,
-            true,
-            None,
-            crate::test_utils::halted_register_commitment(
-                &opts,
-                &program,
-                &header.public_output_bytes,
-            )
-            .preprocessed(),
+            header.cpu_heights.clone(),
+            &header.public_output_bytes,
+            header.word_counts,
+            &header.page_configs,
+            &header.call_counts,
         );
         let refs = airs.air_refs();
         assert_eq!(refs.len(), got.len(), "{name}: one table an AIR");
@@ -760,7 +726,7 @@ fn the_streamed_tables_are_the_airs_in_order() {
 #[test]
 fn a_one_byte_budget_streams_the_finish() {
     let done = within(120, || {
-        let (program, logs) = run("test_ecsm_multi");
+        let (program, logs) = run("test_sha256");
         let configure: Configure = Box::new(|b| {
             b.cuts_at_finish(2, 4, 2, 2)
                 .expect("rows")
@@ -962,7 +928,7 @@ fn the_row_lookups_counted_on_the_pool_build_the_same_tables(name: &str, window:
 
 stream_cases!(the_row_lookups_counted_on_the_pool_build_the_same_tables;
     all_instructions_64,
-    test_keccak_multi,
+    test_keccak256,
     test_memw_split_ts,
     test_copy_ecalls,
     test_dense_pages,
@@ -1027,9 +993,9 @@ fn the_sliding_stream_is_the_monolithic_finish_in_air_order(name: &str, window: 
 
 stream_cases!(the_sliding_stream_is_the_monolithic_finish_in_air_order;
     misalign_sd,
-    test_keccak_multi,
-    test_ecsm_multi,
-    test_blake3_absorb,
+    test_keccak256,
+    test_sha256,
+    test_copy_ecalls,
 );
 
 /// ★ With KECCAK_RND's tables handed on first
@@ -1100,7 +1066,7 @@ fn the_sliding_stream_hands_keccak_rnd_on_first(name: &str, window: usize) {
             }
         }
     }
-    if name == "test_keccak_multi" {
+    if name == "test_keccak256" {
         assert!(
             reordered_with_tables > 0 || !cfg!(feature = "parallel"),
             "no stream handed a KECCAK_RND table on first"
@@ -1109,7 +1075,7 @@ fn the_sliding_stream_hands_keccak_rnd_on_first(name: &str, window: usize) {
 }
 
 stream_cases!(the_sliding_stream_hands_keccak_rnd_on_first;
-    test_keccak_multi,
+    test_keccak256,
     all_instructions_64,
 );
 
@@ -1124,7 +1090,7 @@ fn with_pages_first_the_sliding_stream_hands_the_pages_on_next() {
     let max_rows = MaxRowsConfig::small();
     let opts = stark::proof::options::ProofOptions::default_test_options();
     let mut pages_seen = 0usize;
-    for name in ["test_keccak_multi", "all_instructions_64"] {
+    for name in ["test_keccak256", "all_instructions_64"] {
         let (program, logs) = run(name);
         for window in [7, 1000] {
             let (builder, last) = pushed(&program, &logs, &max_rows, window, &|b| b);
@@ -1142,23 +1108,15 @@ fn with_pages_first_the_sliding_stream_hands_the_pages_on_next() {
                 let reordered = slide && cfg!(feature = "parallel");
                 assert_eq!(header.pages_first, reordered, "{what}: the header");
                 let first: Vec<usize> = if reordered {
-                    let inputs = crate::BlockAirInputs::new(
-                        &opts,
+                    let airs = crate::test_utils::word_airs(
                         &program,
+                        &opts,
+                        &header.table_counts,
                         header.cpu_heights.clone(),
                         &header.public_output_bytes,
-                    )
-                    .expect("the AIR inputs");
-                    let airs = crate::block_airs(
-                        &program,
-                        &opts,
+                        header.word_counts,
                         &header.page_configs,
-                        &header.table_counts,
-                        &inputs,
-                        crate::tables::keccak_rnd::KeccakRndForm::Full,
-                        crate::tables::memw_aligned::MemwAlignedOrder::Lt,
-                        crate::tables::register::RegisterFormat::Tokens32,
-                        crate::tables::ecdas::EcdasForm::Bytes,
+                        &header.call_counts,
                     );
                     let mut first: Vec<usize> =
                         crate::block_whir::chunked_table_ranges(&header.table_counts)
@@ -1373,9 +1331,9 @@ fn with_bitwise_from_tables_the_stream_is_the_monolithic_finish(name: &str, wind
 
 stream_cases!(with_bitwise_from_tables_the_stream_is_the_monolithic_finish;
     all_instructions_64,
-    test_keccak_multi,
-    test_ecsm_multi,
-    test_blake3_absorb,
+    test_keccak256,
+    test_sha256,
+    test_copy_ecalls,
 );
 
 /// With BITWISE's lookups from the tables, phase B's LT jobs (from the lists
@@ -1386,7 +1344,7 @@ fn with_bitwise_from_tables_phase_bs_lt_jobs_build_the_tables_again() {
     use super::RegenFamily;
     let max_rows = MaxRowsConfig::small();
     let mut rebuilt = 0usize;
-    for name in ["all_instructions_64", "test_keccak_multi"] {
+    for name in ["all_instructions_64", "test_keccak256"] {
         let (program, logs) = run(name);
         for window in [7, 1000] {
             let configure: Configure = Box::new(|b| {
@@ -1433,64 +1391,6 @@ fn with_bitwise_from_tables_phase_bs_lt_jobs_build_the_tables_again() {
         }
     }
     assert!(rebuilt > 0, "no LT table built again");
-}
-
-/// ★ The mutant on the block's path: the sliding finish builds LT's
-/// tables from merged rows ([`WindowedTraceBuilder::lt_merge`]) and counts
-/// BITWISE's lookups from each table's rows as it is built. Counted from the
-/// map's rows instead (`lt_merge_count_fault`), every table but BITWISE is the
-/// same word for word and BITWISE's is not, in some build: BITWISE then answers
-/// μ bounds no LT row sends, so the bus that balances on the honest tables
-/// (`lt_merge_tests`) cannot. The honest stream is the monolithic finish's,
-/// whose count is the collectors' (`configs`' merged rows).
-#[test]
-fn with_bitwise_from_tables_a_map_count_under_merged_tables_moves_bitwise() {
-    let max_rows = MaxRowsConfig::small();
-    let (mut moved, mut from_tables) = (0usize, 0usize);
-    for name in [
-        "all_instructions_64",
-        "misalign_sd",
-        "test_keccak_multi",
-        "test_commit_split",
-    ] {
-        let (program, logs) = run(name);
-        for window in [7, 1000] {
-            let honest: Configure = Box::new(|b| {
-                b.drop_streamed_ops()
-                    .expect("before any window")
-                    .lt_merge()
-                    .bitwise_from_tables()
-                    .slide_rest()
-            });
-            let (builder, last) = pushed(&program, &logs, &max_rows, window, honest.as_ref());
-            let (header, good, _) = streamed(builder, last, usize::MAX);
-            let (builder, last) = pushed(&program, &logs, &max_rows, window, &|b| {
-                honest(b).lt_merge_count_fault()
-            });
-            let (_, bad, _) = streamed(builder, last, usize::MAX);
-            let what = format!("{name} window {window}");
-            assert_eq!(good.len(), bad.len(), "{what}: the tables");
-            from_tables += usize::from(header.bitwise_from_tables);
-            let at = |emitted: &[Emitted], position: usize| {
-                emitted
-                    .iter()
-                    .find(|e| e.position == position)
-                    .and_then(|e| e.table.as_ref())
-                    .map(shape_and_words)
-            };
-            for position in 1..good.len() {
-                assert!(
-                    at(&good, position) == at(&bad, position),
-                    "{what}: table {position}"
-                );
-            }
-            moved += usize::from(at(&good, 0) != at(&bad, 0));
-        }
-    }
-    if cfg!(feature = "parallel") {
-        assert!(from_tables > 0, "no stream counted from the tables");
-        assert!(moved > 0, "the map's count never moved BITWISE");
-    }
 }
 
 /// Synthetic units of one row each that sleep `ms`, counting how many build at
@@ -1627,7 +1527,7 @@ fn a_panicking_job_ends_the_sliding_stream() {
 /// handed on.
 #[test]
 fn a_miscounted_header_is_refused_by_the_stream() {
-    let (program, logs) = run("test_keccak_multi");
+    let (program, logs) = run("test_keccak256");
     let max_rows = MaxRowsConfig::small();
     let (builder, last) = pushed(&program, &logs, &max_rows, 1000, &|b| b);
     let (header, _, _) = streamed(builder, last, usize::MAX);
@@ -1666,39 +1566,18 @@ fn a_miscounted_header_is_refused_by_the_stream() {
             c
         })
         .collect();
-    let artifacts = DecodeArtifacts::from_elf(&program).expect("the artifacts");
-    let image = build_initial_image(&program, &[]);
-    let register_init = register::register_init_from_entry_point(program.entry_point);
     for (f, counts) in wrong.into_iter().enumerate() {
-        let CollectedEpoch {
-            ops,
-            memory_state,
-            register_state,
-        } = Traces::collect_epoch(&artifacts, &image, &register_init, &logs, true)
-            .expect("collected");
-        let plan = super::FinishPlan::new(
-            ops,
-            Some(&image),
-            &memory_state,
-            &register_init,
-            artifacts.decode_trace.clone(),
-            &artifacts.decode,
-            register_state,
-            &max_rows,
-            &[],
-            true,
-            false,
-            &StreamSkip::default(),
-            None,
-        )
-        .expect("the plan")
-        .with_counts(counts);
-        let gate = ByteGate::new(usize::MAX);
         let mut handed = 0usize;
-        let result = plan.emit_streamed(&gate, &mut |_| {
-            handed += 1;
-            Ok(())
-        });
+        let result = WindowedTraceBuilder::new(&program, &[], &max_rows)
+            .expect("the builder")
+            .with_finish_plan(&logs, |plan| {
+                let gate = ByteGate::new(usize::MAX);
+                plan.with_counts(counts).emit_streamed(&gate, &mut |_| {
+                    handed += 1;
+                    Ok(())
+                })
+            })
+            .expect("the plan");
         assert!(
             result.is_err(),
             "family {f} miscounted by one was not refused"
@@ -1714,39 +1593,20 @@ fn a_miscounted_header_is_refused_by_the_stream() {
 /// streamed finish before a table is handed on.
 #[test]
 fn a_header_counting_a_call_table_is_refused_by_the_stream() {
-    let (program, logs) = run("test_keccak_multi");
+    let (program, logs) = run("test_keccak256");
     let max_rows = MaxRowsConfig::small();
-    let artifacts = DecodeArtifacts::from_elf(&program).expect("the artifacts");
-    let image = build_initial_image(&program, &[]);
-    let register_init = register::register_init_from_entry_point(program.entry_point);
-    let CollectedEpoch {
-        ops,
-        memory_state,
-        register_state,
-    } = Traces::collect_epoch(&artifacts, &image, &register_init, &logs, true).expect("collected");
-    let plan = super::FinishPlan::new(
-        ops,
-        Some(&image),
-        &memory_state,
-        &register_init,
-        artifacts.decode_trace.clone(),
-        &artifacts.decode,
-        register_state,
-        &max_rows,
-        &[],
-        true,
-        false,
-        &StreamSkip::default(),
-        None,
-    )
-    .expect("the plan")
-    .with_call_counts(vec![[5, 1]]);
     let gate = ByteGate::new(usize::MAX);
     let mut handed = 0usize;
-    let result = plan.emit_streamed(&gate, &mut |_| {
-        handed += 1;
-        Ok(())
-    });
+    let result = WindowedTraceBuilder::new(&program, &[], &max_rows)
+        .expect("the builder")
+        .with_finish_plan(&logs, |plan| {
+            plan.with_call_counts(vec![[5, 1]])
+                .emit_streamed(&gate, &mut |_| {
+                    handed += 1;
+                    Ok(())
+                })
+        })
+        .expect("the plan");
     assert!(
         matches!(&result, Err(Error::Prover(why))
             if why == "the streamed finish would build the call tables [], its plan counted [[5, 1]]"),
@@ -1793,11 +1653,7 @@ fn first_difference(
 fn held_as_records_the_finishs_keccak_rnd_tables_are_its_tables() {
     use super::RegenFamily;
     let mut held = 0usize;
-    for name in [
-        "test_keccak_multi",
-        "all_instructions_64",
-        "test_ecsm_multi",
-    ] {
+    for name in ["test_keccak256", "all_instructions_64", "test_sha256"] {
         let (program, logs) = run(name);
         for padding in [CutPadding::LastTable, CutPadding::WholeRun] {
             for window in [7, 1000] {
@@ -1899,7 +1755,7 @@ fn held_as_records_the_finishs_keccak_rnd_tables_are_its_tables() {
 fn keccak_rnd_streamed_as_records_are_the_finishs_tables() {
     use crate::tables::gpack::TraceForm;
     let max_rows = MaxRowsConfig::small();
-    let (program, _) = run("test_keccak_multi");
+    let (program, _) = run("test_keccak256");
     assert!(
         WindowedTraceBuilder::new(&program, &[], &max_rows)
             .expect("the builder")
@@ -1908,7 +1764,7 @@ fn keccak_rnd_streamed_as_records_are_the_finishs_tables() {
         "records without chunks"
     );
     let mut streamed_any = 0usize;
-    for name in ["test_keccak_multi", "test_keccak"] {
+    for name in ["test_keccak256"] {
         let (program, logs) = run(name);
         for padding in [CutPadding::LastTable, CutPadding::WholeRun] {
             for window in [1, 7, 1000] {
@@ -2019,7 +1875,7 @@ fn keccak_rnd_streamed_as_records_are_the_finishs_tables() {
 /// filled.
 #[test]
 fn a_records_fault_moves_every_keccak_rnd_table_with_a_row() {
-    let (program, logs) = run("test_keccak_multi");
+    let (program, logs) = run("test_keccak256");
     let max_rows = MaxRowsConfig::small();
     let host = |b| cut(b, CutPadding::LastTable);
     let faulty = |b| {
@@ -2061,14 +1917,8 @@ fn the_keccak_w_split_streams_the_same_tables() {
     use super::keccak_w_split_test;
     use crate::tables::gpack::split_fills;
     fn words(b: WindowedTraceBuilder<'_>, keccak_rows: usize) -> WindowedTraceBuilder<'_> {
-        use crate::tables::fused_memory::MemoryFormat;
-        use crate::tables::memw_aligned::MemwAlignedOrder;
         use crate::tables::register::RegisterFormat;
         b.register_format(RegisterFormat::InRow)
-            .expect("before any window")
-            .memw_aligned_order(MemwAlignedOrder::Limbs)
-            .expect("before any window")
-            .memory_format(MemoryFormat::Words)
             .expect("before any window")
             .keccak_rnd_chunks_at_finish(32)
             .expect("rows")
@@ -2273,8 +2123,6 @@ fn streamed_rows(
 /// The block's builder flags over `b` (as `block_whir` sets them, KECCAK_RND
 /// filled on the card as records), under the word format's (`words`).
 fn block_like(b: WindowedTraceBuilder<'_>, words: bool) -> WindowedTraceBuilder<'_> {
-    use crate::tables::fused_memory::MemoryFormat;
-    use crate::tables::memw_aligned::MemwAlignedOrder;
     use crate::tables::register::RegisterFormat;
     let b = cut(b, CutPadding::LastTable)
         .lt_merge()
@@ -2289,10 +2137,6 @@ fn block_like(b: WindowedTraceBuilder<'_>, words: bool) -> WindowedTraceBuilder<
         return b;
     }
     b.register_format(RegisterFormat::InRow)
-        .expect("before any window")
-        .memw_aligned_order(MemwAlignedOrder::Limbs)
-        .expect("before any window")
-        .memory_format(MemoryFormat::Words)
         .expect("before any window")
 }
 
@@ -2344,10 +2188,8 @@ mod nightly_every_unit_states_its_tables_height {
 
     guest!(all_instructions_64, "all_instructions_64", false);
     guest!(misalign_sd, "misalign_sd", false);
-    guest!(test_keccak_multi, "test_keccak_multi", false);
-    guest!(test_ecsm_multi, "test_ecsm_multi", false);
+    guest!(test_sha256, "test_sha256", false);
     guest!(split_commit, "test_commit_split", false);
-    guest!(test_blake3_absorb, "test_blake3_absorb", false);
     guest!(test_dense_pages, "test_dense_pages", false);
     guest!(fused_mem_cases, "fused_mem_cases", true);
     guest!(all_loadstore_32, "all_loadstore_32", true);

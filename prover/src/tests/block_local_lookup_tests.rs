@@ -48,7 +48,7 @@ fn block_options() -> block_whir::BlockOptions {
 }
 
 fn elf() -> Vec<u8> {
-    asm_elf_bytes("test_keccak")
+    asm_elf_bytes("test_keccak256")
 }
 
 /// The block proved once under local lookups, shared by every test here.
@@ -521,8 +521,8 @@ fn a_tables_block_index_skips_the_local_bytes_tables_before_it() {
 /// ★ Live regeneration under local lookups: phase A dropping every table it
 /// can (streamed chunks, and the rest's KECCAK_RND and LT tables built at the
 /// finish) and phase B rebuilding them proves the bytes of the prove without
-/// regeneration, with no mismatch, under the split memory format and the word
-/// one, KECCAK_RND at the finish or streamed, the lane on. A rebuilt table that
+/// regeneration, with no mismatch, under the word memory format, KECCAK_RND
+/// at the finish or streamed, the lane on. A rebuilt table that
 /// is not the one dropped refuses the prove ("the regenerated columns are not
 /// the ones dropped"), so this pins that each kind of dropped table comes back
 /// as it was.
@@ -531,7 +531,6 @@ fn a_tables_block_index_skips_the_local_bytes_tables_before_it() {
             LAMBDA_VM_DETERMINISTIC_GRIND=1"]
 fn local_lookups_survive_live_regeneration() {
     use crate::block_whir::regen::RegenMode;
-    use crate::tables::fused_memory::MemoryFormat;
     use crate::tests::block_whir_tests::{records_fill_lock, streamed};
     let _fills = records_fill_lock();
     assert!(
@@ -544,31 +543,23 @@ fn local_lookups_survive_live_regeneration() {
             .to_vec()
     };
     // The production's row forms (in-row registers, which the word format
-    // needs; MEMW_A's limbs; ECDAS' halves), memory split or in words, pages
-    // one a table or in runs of 16 (the production's).
-    for (memory, page_run, stream_keccak_rnd) in [
-        (MemoryFormat::Split, 0, false),
-        (MemoryFormat::Split, 0, true),
-        (MemoryFormat::Words, 0, false),
-        (MemoryFormat::Words, 0, true),
-        (MemoryFormat::Words, block_whir::BLOCK_PAGE_RUN_LOG2, false),
-        (MemoryFormat::Words, block_whir::BLOCK_PAGE_RUN_LOG2, true),
+    // needs; ECDAS' halves), pages one a table or in runs of 16 (the
+    // production's).
+    for (page_run, stream_keccak_rnd) in [
+        (0, false),
+        (0, true),
+        (block_whir::BLOCK_PAGE_RUN_LOG2, false),
+        (block_whir::BLOCK_PAGE_RUN_LOG2, true),
     ] {
         let format = BlockFormat {
             registers: crate::tables::register::RegisterFormat::InRow,
-            memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder::Limbs,
             ecdas: crate::tables::ecdas::EcdasForm::Halves,
             ..local()
         }
-        .with_memory(memory)
         .with_page_run(page_run);
         // The word format proves keccak256's syscall, not the bare permutation.
-        let elf = asm_elf_bytes(match memory {
-            MemoryFormat::Words => "test_keccak256",
-            _ => "test_keccak_multi",
-        });
-        let what =
-            format!("{memory:?}, page runs 2^{page_run}, KECCAK_RND streamed {stream_keccak_rnd}");
+        let elf = asm_elf_bytes("test_keccak256");
+        let what = format!("page runs 2^{page_run}, KECCAK_RND streamed {stream_keccak_rnd}");
         let prove = |mode| {
             let mut o = streamed(crate::tables::MaxRowsConfig::small(), 5, 3);
             o.layout_workers = 3;
@@ -584,7 +575,7 @@ fn local_lookups_survive_live_regeneration() {
                     card_fill: Some(false),
                     card_fill_streamed: Some([false, false]),
                     stream_keccak_rnd: Some(stream_keccak_rnd),
-                    word_stream: Some(memory == MemoryFormat::Words),
+                    word_stream: Some(true),
                     local_lane: Some(true),
                     ..Deviations::default()
                 },
@@ -606,8 +597,8 @@ fn local_lookups_survive_live_regeneration() {
 /// ★ Live regeneration across KECCAK_RND's forms: regen=Always (every table
 /// it can dropped and rebuilt) proves the bytes of the prove without
 /// regeneration, and verifies, under today's lean form and under local
-/// lookups, with KECCAK_RND built at the finish or streamed, memory split or
-/// in words. The lean arms always held; the local ones refused until a
+/// lookups, with KECCAK_RND built at the finish or streamed, memory in
+/// words. The lean arms always held; the local ones refused until a
 /// dropped table was named by its block index (each LOCAL_BYTES table sits in
 /// its group but after every other table in the block).
 #[test]
@@ -615,7 +606,6 @@ fn local_lookups_survive_live_regeneration() {
             LAMBDA_VM_DETERMINISTIC_GRIND=1"]
 fn live_regeneration_proves_the_same_bytes_under_lean_and_local_lookups() {
     use crate::block_whir::regen::RegenMode;
-    use crate::tables::fused_memory::MemoryFormat;
     use crate::tests::block_whir_tests::{records_fill_lock, streamed};
     let _fills = records_fill_lock();
     assert!(
@@ -623,25 +613,15 @@ fn live_regeneration_proves_the_same_bytes_under_lean_and_local_lookups() {
         "export LAMBDA_VM_DETERMINISTIC_GRIND=1"
     );
     for form in [KeccakRndForm::Lean, KeccakRndForm::LeanLocal] {
-        for (memory, stream_keccak_rnd) in [
-            (MemoryFormat::Split, false),
-            (MemoryFormat::Split, true),
-            (MemoryFormat::Words, false),
-            (MemoryFormat::Words, true),
-        ] {
+        for stream_keccak_rnd in [false, true] {
             let format = BlockFormat {
                 registers: crate::tables::register::RegisterFormat::InRow,
-                memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder::Limbs,
                 ecdas: crate::tables::ecdas::EcdasForm::Halves,
                 ..format(form)
             }
-            .with_memory(memory)
             .with_page_run(0);
-            let elf = asm_elf_bytes(match memory {
-                MemoryFormat::Words => "test_keccak256",
-                _ => "test_keccak_multi",
-            });
-            let what = format!("{form:?}, {memory:?}, KECCAK_RND streamed {stream_keccak_rnd}");
+            let elf = asm_elf_bytes("test_keccak256");
+            let what = format!("{form:?}, KECCAK_RND streamed {stream_keccak_rnd}");
             let mut o = streamed(crate::tables::MaxRowsConfig::small(), 5, 3);
             o.layout_workers = 3;
             o.drop_streamed_ops = true;
@@ -649,7 +629,7 @@ fn live_regeneration_proves_the_same_bytes_under_lean_and_local_lookups() {
                 card_fill: Some(false),
                 card_fill_streamed: Some([false, false]),
                 stream_keccak_rnd: Some(stream_keccak_rnd),
-                word_stream: Some(memory == MemoryFormat::Words),
+                word_stream: Some(true),
                 ..Deviations::default()
             };
             // (bytes, regeneration's readout) of the prove under `mode`.

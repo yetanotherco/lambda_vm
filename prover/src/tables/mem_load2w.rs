@@ -1,5 +1,5 @@
 //! MEM_LOAD2W handles a 2-, 4- or 8-byte load crossing an aligned word boundary under
-//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words). It passes both tokens
+//! the word memory format. It passes both tokens
 //! through, each with its own old timestamp. PAGE_W alignment fixes the one-hot offset and AreBytes
 //! fixes both word decompositions, so the placement constraints select the requested bytes. MSB8 on
 //! the highest selected byte supplies the sign for extension.

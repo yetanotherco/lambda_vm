@@ -111,10 +111,7 @@ fn the_card_fill_knob_takes_off_and_on_and_refuses_anything_else() {
         "the row families by default with the card's kernels"
     );
     assert_eq!(none.name(), "off");
-    assert_eq!(
-        every.name(),
-        "keccak_rnd,cpu,memw_r,memw_a,load,store,memw,shift"
-    );
+    assert_eq!(every.name(), "keccak_rnd,cpu,memw_r,shift");
     for value in [
         "1",
         "0",

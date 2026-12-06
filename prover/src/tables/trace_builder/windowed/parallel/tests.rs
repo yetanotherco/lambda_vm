@@ -78,9 +78,7 @@ fn walked_from_entries_with(
     }
     let settings = Arc::new(WalkSettings {
         decode: Arc::clone(&builder.decode),
-        order: builder.emitted.memw_aligned_order,
         registers: builder.emitted.register_format,
-        memory_format: builder.emitted.memory_format,
         lookups: !builder.lean.lookups,
         batch: builder.walk_batch,
         defer_ecrec: builder.defer_ecrec,
@@ -96,7 +94,7 @@ fn walked_from_entries_with(
         cuts: builder.walk_cuts_on(),
         lean: None,
     });
-    let mut pass = LeanPass::new(Arc::clone(&builder.decode), &builder.register_state)?;
+    let mut pass = LeanPass::new(Arc::clone(&builder.decode), &builder.register_state)?.words(true);
     let mut executor =
         Executor::new(program, Vec::new()).map_err(|e| Error::Execution(format!("{e}")))?;
     let mut start = Arc::new(executor.memory().snapshot());
@@ -203,21 +201,17 @@ fn tamper_with(
     }
 }
 
-const PROGRAMS: [&str; 14] = [
+const PROGRAMS: [&str; 10] = [
     "sub",
     "all_instructions_64",
     "lw_sw_offset_odd",
     "test_memw_split_ts",
-    "test_keccak",
-    "test_keccak_multi",
     "test_keccak256",
-    "test_blake3",
-    "test_blake3_absorb",
-    "test_commit_split",
-    "test_ecsm",
+    "test_arith256",
     "test_copy_ecalls",
-    "test_copy_overlaps",
+    "test_commit_split",
     "test_ecrec",
+    "test_copy_overlaps",
 ];
 
 /// ★ Walked from their entries, at every window length (one cycle, less than a
@@ -262,7 +256,7 @@ fn nightly_entries_window_matrix() {
 fn windows_walked_from_their_entries_deferring_ecrec_build_the_whole_run_tables() {
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     let max_rows = MaxRowsConfig::small();
-    for name in ["test_ecrec", "test_ecsm"] {
+    for name in ["test_ecrec"] {
         let (program, logs) = run(name);
         let reference = whole(&program, &logs, &max_rows);
         for window in [1, 7, 33, logs.len()] {
@@ -336,40 +330,71 @@ fn nightly_entries_counted_where_made_matrix() {
     }
 }
 
-/// The memory bytes whose old timestamp the window's MEMW and MEMW_A rows keep
-/// (within each access's width), sorted: where a moved entry timestamp reaches
-/// the tables.
-fn kept_timestamps(window: &WalkedWindow) -> Vec<u64> {
-    let mut out = Vec::new();
-    for op in window.walk.memw.general.iter().filter(|op| !op.is_register) {
-        out.extend((0..u64::from(op.width)).map(|i| op.base_address.wrapping_add(i)));
-    }
-    for row in window
-        .walk
-        .memw
-        .aligned
+/// The words whose old timestamp the window's word rows keep (the CPU's six
+/// families and the chips' MEMW_W rows), each with that timestamp, sorted:
+/// where a moved entry timestamp reaches the tables. A word's old timestamp
+/// is the largest of its bytes' stamps, so an entry moves it only when its
+/// byte holds that largest stamp.
+fn kept_timestamps(window: &WalkedWindow) -> Vec<(u64, u64)> {
+    let rows = &window.walk.word_rows;
+    let key = |address: u64| address & !7;
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    out.extend(
+        rows.load8
+            .iter()
+            .map(|r| (key(r.address()), r.old_timestamp())),
+    );
+    out.extend(
+        rows.store8
+            .iter()
+            .map(|r| (key(r.address()), r.old_timestamp())),
+    );
+    out.extend(
+        rows.loadw
+            .iter()
+            .map(|r| (key(r.address()), r.old_timestamp())),
+    );
+    out.extend(
+        rows.storew
+            .iter()
+            .map(|r| (key(r.address()), r.old_timestamp())),
+    );
+    for (address, old) in rows
+        .load2w
         .iter()
-        .filter(|row| !row.is_register())
+        .map(|r| (r.address(), r.old_timestamps()))
+        .chain(
+            rows.store2w
+                .iter()
+                .map(|r| (r.address(), r.old_timestamps())),
+        )
     {
-        out.extend((0..row.width() as u64).map(|i| row.base_address().wrapping_add(i)));
+        out.push((key(address), old[0]));
+        out.push((key(address) + 8, old[1]));
     }
+    out.extend(
+        rows.memw
+            .iter()
+            .map(|r| (key(r.address()), r.old_timestamp())),
+    );
     out.sort_unstable();
     out.dedup();
     out
 }
 
 /// A walked window's entries, whether it wrote a byte it touches, and the
-/// bytes whose old timestamp its memory rows keep ([`entries_of`]).
-type Picks = (Vec<(u64, u64)>, bool, Vec<u64>);
+/// words whose old timestamp its word rows keep ([`entries_of`]).
+type Picks = (Vec<(u64, u64)>, bool, Vec<(u64, u64)>);
 
 /// What a tamper test picks from, per walked window: its entries; whether the
 /// window wrote a byte it touches (so the next window's snapshot differs from
-/// its own there); and the bytes whose old timestamp its memory rows keep.
+/// its own there); and the words whose old timestamp its word rows keep.
 fn entries_of(program: &Elf, window: usize) -> Vec<Picks> {
     let mut builder =
         WindowedTraceBuilder::new(program, &[], &MaxRowsConfig::small()).expect("builder");
-    let mut pass =
-        LeanPass::new(Arc::clone(&builder.decode), &builder.register_state).expect("pass");
+    let mut pass = LeanPass::new(Arc::clone(&builder.decode), &builder.register_state)
+        .expect("pass")
+        .words(true);
     let mut executor = Executor::new(program, Vec::new()).expect("the executor");
     let mut starts = vec![executor.memory().snapshot()];
     let mut windows = Vec::new();
@@ -423,19 +448,21 @@ fn caught(program: &Elf, reference: &Traces, window: usize, tamper: Tamper) -> &
 /// a window missing any one of its entries is refused, with no panic first
 /// (the walk reads a byte it does not hold, and ECSM computes no witness from
 /// such a byte); a window walked from a cycle off is refused (its
-/// registers end off); an entry's timestamp moved where a memory row keeps
-/// it (the window then writes the byte, so its end is right) is refused by
-/// the windows' boundary sums; and the next window's snapshot (where the
+/// registers end off); an entry's timestamp moved where a word row keeps it
+/// (the entry's byte holding its word's largest stamp; the window then writes
+/// the word, so its end is right) is refused by the windows' boundary sums;
+/// and the next window's snapshot (where the
 /// window wrote a byte it touches) or a register off never builds the
 /// whole-run tables.
 #[test]
 fn each_check_catches_what_it_guards() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     let window = 7;
     let mut seen = std::collections::BTreeMap::<(&str, &str), usize>::new();
     for name in [
         "all_instructions_64",
-        "test_keccak_multi",
-        "test_ecsm",
+        "test_keccak256",
+        "test_ecrec",
         "test_commit_split",
     ] {
         let (program, logs) = run(name);
@@ -459,9 +486,13 @@ fn each_check_catches_what_it_guards() {
                 assert_eq!(how, "refused", "{name}: window {w} without entry {i}");
                 *seen.entry(("drop", how)).or_default() += 1;
             }
-            // A moved timestamp reaches the tables where a memory row keeps it.
+            // A moved timestamp reaches the tables where a word row keeps it:
+            // the entry's byte holds its word's largest stamp.
             let reached: Vec<usize> = (0..n)
-                .filter(|&i| kept.binary_search(&entries[i].0).is_ok())
+                .filter(|&i| {
+                    kept.binary_search(&(entries[i].0 & !7, entries[i].1))
+                        .is_ok()
+                })
                 .collect();
             let picks = [
                 reached.first(),
@@ -475,8 +506,8 @@ fn each_check_catches_what_it_guards() {
                     window,
                     Tamper::LaterEntry { window: w, at: i },
                 );
-                // The window's memory row keeps the moved timestamp and writes
-                // the byte, so the exit checks see nothing: the boundary sums
+                // The window's word row keeps the moved timestamp and writes
+                // the word, so the exit checks see nothing: the boundary sums
                 // refuse it.
                 assert_eq!(
                     how, "refused",
@@ -503,12 +534,16 @@ fn each_check_catches_what_it_guards() {
         }
     }
     println!("caught: {seen:?}");
-    assert!(seen.values().sum::<usize>() > 60, "{seen:?}");
+    assert!(seen.values().sum::<usize>() > 40, "{seen:?}");
+    assert!(
+        seen.contains_key(&("later entry", "refused")),
+        "no entry timestamp moved: {seen:?}"
+    );
 }
 
 /// ★ An entry stamped 0 says no window wrote the byte before, so its value
-/// must be the image's: one that holds another value is refused by that
-/// check, before the boundary sums.
+/// must be the image's: one that holds another value is refused (by that
+/// check, or earlier by the walk), before the boundary sums.
 #[test]
 fn an_entry_stamped_0_must_carry_the_images_value() {
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
@@ -523,8 +558,11 @@ fn an_entry_stamped_0_must_carry_the_images_value() {
             true,
             Tamper::ZeroEntry,
         ) {
+            // Refused by the image check, or earlier by the walk as a byte
+            // the entries do not hold.
             assert!(
-                matches!(&e, Error::Prover(m) if m.contains("has timestamp 0 but holds")),
+                matches!(&e, Error::Prover(m) if m.contains("has timestamp 0 but holds")
+                    || m.contains("the walk read a byte its entries do not hold")),
                 "{name}: {e:?}"
             );
             refused += 1;
@@ -570,44 +608,23 @@ fn value_reads(window: &WalkedWindow) -> Vec<(&'static str, u64, u64)> {
     out
 }
 
-/// A program's ELF and logs: an assembly test program, or the Rust guest
-/// `hint_min` built by `make compile-programs-rust`.
-fn program_of(name: &str) -> (Elf, Vec<Log>) {
-    if name != "hint_min" {
-        return run(name);
-    }
-    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("the workspace root")
-        .join("executor/program_artifacts/rust/hint_min.elf");
-    let bytes = std::fs::read(&path)
-        .unwrap_or_else(|e| panic!("{} — run `make compile-programs-rust`: {e}", path.display()));
-    let program = Elf::load(&bytes).expect("the ELF loads");
-    let logs = Executor::new(&program, Vec::new())
-        .expect("the executor")
-        .run()
-        .expect("the program runs")
-        .logs;
-    (program, logs)
-}
-
-/// ★ Every value-only reader goes through the reads that mark a byte the
-/// window's state does not hold: for each kind, an entry inside that reader's
-/// bytes, dropped, is refused before anything is computed from it (no panic,
-/// no tables).
+/// ★ Every value-only reader the word format takes goes through the reads
+/// that mark a byte the window's state does not hold: for each kind (ECREC's
+/// signature and hash, a Keccak-256 call's blocks), an entry inside that
+/// reader's bytes, dropped, is refused before anything is computed from it (no
+/// panic, no tables). HINT, ECSM, KECCAK's permute mode and BLAKE3 are refused
+/// by the word walk itself.
 #[test]
 fn a_dropped_entry_a_value_only_reader_reads_is_refused() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     let mut seen = std::collections::BTreeMap::<&str, usize>::new();
     for name in [
-        "hint_min",
-        "test_ecsm",
-        "test_keccak_multi",
-        "test_blake3",
-        "test_blake3_absorb",
+        "test_ecrec",
+        "test_keccak256_stream",
         "test_commit_split",
         "test_keccak256",
     ] {
-        let (program, logs) = program_of(name);
+        let (program, logs) = run(name);
         let reference = whole(&program, &logs, &MaxRowsConfig::small());
         let window = if logs.len() < 5_000 {
             7
@@ -616,8 +633,9 @@ fn a_dropped_entry_a_value_only_reader_reads_is_refused() {
         };
         let mut builder =
             WindowedTraceBuilder::new(&program, &[], &MaxRowsConfig::small()).expect("builder");
-        let mut pass =
-            LeanPass::new(Arc::clone(&builder.decode), &builder.register_state).expect("pass");
+        let mut pass = LeanPass::new(Arc::clone(&builder.decode), &builder.register_state)
+            .expect("pass")
+            .words(true);
         let mut executor = Executor::new(&program, Vec::new()).expect("the executor");
         let mut windows = Vec::new();
         while let Some(logs) = executor
@@ -660,16 +678,7 @@ fn a_dropped_entry_a_value_only_reader_reads_is_refused() {
         }
     }
     println!("refused: {seen:?}");
-    for reader in [
-        "HINT input",
-        "ECSM xG",
-        "ECSM k",
-        "KECCAK lanes",
-        "KECCAK256 block",
-        "BLAKE3 state",
-        "absorb control",
-        "absorb message",
-    ] {
+    for reader in ["ECREC signature", "ECREC hash", "KECCAK256 block"] {
         assert!(
             seen.contains_key(reader),
             "no {reader} byte dropped: {seen:?}"
@@ -688,8 +697,9 @@ fn the_state_built_for_the_finish_is_the_walks() {
         for window in [7, 33, logs.len()] {
             let mut builder =
                 WindowedTraceBuilder::new(&program, &[], &MaxRowsConfig::small()).expect("builder");
-            let mut pass =
-                LeanPass::new(Arc::clone(&builder.decode), &builder.register_state).expect("pass");
+            let mut pass = LeanPass::new(Arc::clone(&builder.decode), &builder.register_state)
+                .expect("pass")
+                .words(true);
             let mut executor = Executor::new(&program, Vec::new()).expect("the executor");
             let mut start = executor.memory().snapshot();
             let mut windows = Vec::new();
@@ -802,17 +812,18 @@ fn walked_on_threads_as(
 /// windows build the whole-run tables.
 #[test]
 fn windows_walked_on_threads_build_the_whole_run_tables() {
-    check_windows_walked_on_threads(&["test_keccak_multi"], &[7], &[1, 3]);
+    check_windows_walked_on_threads(&["test_keccak256"], &[7], &[1, 3]);
 }
 
 #[test]
 #[ignore = "nightly trace-builder equivalence matrix"]
 fn nightly_parallel_window_matrix() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     check_windows_walked_on_threads(
         &[
             "all_instructions_64",
-            "test_keccak_multi",
-            "test_ecsm",
+            "test_keccak256",
+            "test_ecrec",
             "test_commit_split",
             "test_copy_ecalls",
             "test_copy_overlaps",
@@ -874,14 +885,10 @@ fn nightly_word_parallel_window_matrix() {
 
 fn check_word_windows_walked_on_threads(programs: &[&str], windows: &[usize], workers: &[usize]) {
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
-    use crate::tables::fused_memory::MemoryFormat;
-    use crate::tables::memw_aligned::MemwAlignedOrder;
     use crate::tables::register::RegisterFormat;
     let max_rows = MaxRowsConfig::small();
     fn formats(b: WindowedTraceBuilder<'_>) -> Result<WindowedTraceBuilder<'_>, Error> {
-        b.register_format(RegisterFormat::InRow)?
-            .memw_aligned_order(MemwAlignedOrder::Limbs)?
-            .memory_format(MemoryFormat::Words)
+        b.register_format(RegisterFormat::InRow)
     }
     for &name in programs {
         let (program, logs) = run(name);
@@ -926,7 +933,7 @@ fn check_word_windows_walked_on_threads(programs: &[&str], windows: &[usize], wo
 #[test]
 fn an_error_anywhere_stops_the_walk_and_is_returned() {
     let max_rows = MaxRowsConfig::small();
-    let (program, _) = run("test_keccak_multi");
+    let (program, _) = run("test_keccak256");
     for cut in [0, 1, 5] {
         for walkers in [1, 3] {
             let built = walked_on_threads(&program, &max_rows, 7, walkers, Some(cut));
@@ -1021,7 +1028,7 @@ fn numbered_on_a_thread(
 /// forever; one handed out twice is refused too.
 #[test]
 fn a_window_never_walked_or_walked_twice_is_refused() {
-    let name = "test_keccak_multi";
+    let name = "test_keccak256";
     // Enough windows to fill every permit with window 1 missing, at 4 walkers.
     let (_, logs) = run(name);
     assert!(logs.len() > 7 * 12, "{} cycles", logs.len());

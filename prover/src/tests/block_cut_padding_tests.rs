@@ -41,9 +41,7 @@ fn many_groups(argue: ArgueFormat) -> BlockFormat {
 
         leaf_query: crate::lfm::whir_chain::LeafQuery::V1,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Full,
-        memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder::Lt,
-        registers: crate::tables::register::RegisterFormat::Tokens32,
-        memory: crate::tables::fused_memory::MemoryFormat::Split,
+        registers: crate::tables::register::RegisterFormat::InRow,
         ecdas: crate::tables::ecdas::EcdasForm::Bytes,
         page_run_log2: 0,
     }
@@ -103,7 +101,6 @@ fn traces_as(
     if let Some(format) = format {
         builder = builder
             .register_format(format.registers)
-            .and_then(|b| b.memw_aligned_order(format.memw_aligned))
             .map(|b| b.keccak_rnd_form(format.keccak_rnd))
             .map(|b| b.ecdas_form(format.ecdas))
             .expect("the builder in the format's forms");
@@ -166,22 +163,23 @@ fn cut_counts(proof: &BlockWhirProof) -> [usize; 4] {
 #[test]
 #[ignore = "proves small blocks, minutes on a CPU runner; box tier"]
 fn a_block_without_its_padding_tables_proves_and_verifies() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     let opts = ProofOptions::default_test_options();
     for (program, argue, whole_run, last_table) in [
         (
-            "test_keccak_multi",
+            "test_keccak256",
             ArgueFormat::PerTable,
             [4, 4, 0, 0],
             [3, 3, 0, 0],
         ),
         (
-            "test_keccak_multi",
+            "test_keccak256",
             ArgueFormat::BATCHED,
             [4, 4, 0, 0],
             [3, 3, 0, 0],
         ),
         (
-            "test_ecsm_multi",
+            "test_ecrec",
             ArgueFormat::BATCHED,
             [0, 0, 4, 4],
             [0, 0, 3, 3],
@@ -227,32 +225,24 @@ fn a_block_without_its_padding_tables_proves_and_verifies() {
 #[test]
 #[ignore = "proves small blocks, minutes on a CPU runner; box tier"]
 fn a_block_one_table_short_of_the_real_rows_is_refused_on_the_bus() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     let opts = ProofOptions::default_test_options();
     type Family = fn(
         &mut Traces,
     ) -> &mut Vec<
         stark::trace::TraceTable<crate::test_utils::F, crate::test_utils::E>,
     >;
-    let families: [(&str, &str, ArgueFormat, Family); 5] = [
-        (
-            "test_keccak_multi",
-            "KECCAK_RND",
-            ArgueFormat::PerTable,
-            |t| &mut t.keccak_rnds,
-        ),
-        (
-            "test_keccak_multi",
-            "KECCAK_RND",
-            ArgueFormat::BATCHED,
-            |t| &mut t.keccak_rnds,
-        ),
-        ("test_keccak_multi", "KECCAK", ArgueFormat::BATCHED, |t| {
+    let families: [(&str, &str, ArgueFormat, Family); 4] = [
+        ("test_keccak256", "KECCAK_RND", ArgueFormat::PerTable, |t| {
+            &mut t.keccak_rnds
+        }),
+        ("test_keccak256", "KECCAK_RND", ArgueFormat::BATCHED, |t| {
+            &mut t.keccak_rnds
+        }),
+        ("test_keccak256", "KECCAK", ArgueFormat::BATCHED, |t| {
             &mut t.keccaks
         }),
-        ("test_ecsm_multi", "ECSM", ArgueFormat::BATCHED, |t| {
-            &mut t.ecsms
-        }),
-        ("test_ecsm_multi", "ECDAS", ArgueFormat::BATCHED, |t| {
+        ("test_ecrec", "ECDAS", ArgueFormat::BATCHED, |t| {
             &mut t.ecdases
         }),
     ];
@@ -309,6 +299,7 @@ fn a_block_one_table_short_of_the_real_rows_is_refused_on_the_bus() {
 #[test]
 #[ignore = "proves small blocks at the production format, minutes on a CPU runner; box tier"]
 fn a_block_at_the_pinned_format_short_of_real_tables_is_refused_on_the_bus() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     let opts = ProofOptions::default_test_options();
     let format = BlockFormat::pinned();
     type Family = fn(
@@ -316,11 +307,10 @@ fn a_block_at_the_pinned_format_short_of_real_tables_is_refused_on_the_bus() {
     ) -> &mut Vec<
         stark::trace::TraceTable<crate::test_utils::F, crate::test_utils::E>,
     >;
-    let families: [(&str, &str, Family); 4] = [
-        ("test_keccak_multi", "KECCAK_RND", |t| &mut t.keccak_rnds),
-        ("test_keccak_multi", "KECCAK", |t| &mut t.keccaks),
-        ("test_ecsm_multi", "ECSM", |t| &mut t.ecsms),
-        ("test_ecsm_multi", "ECDAS", |t| &mut t.ecdases),
+    let families: [(&str, &str, Family); 3] = [
+        ("test_keccak256", "KECCAK_RND", |t| &mut t.keccak_rnds),
+        ("test_keccak256", "KECCAK", |t| &mut t.keccaks),
+        ("test_ecrec", "ECDAS", |t| &mut t.ecdases),
     ];
     type Edit = fn(&mut Vec<stark::trace::TraceTable<crate::test_utils::F, crate::test_utils::E>>);
     let edits: [(&str, usize, Edit); 3] = [
@@ -333,7 +323,7 @@ fn a_block_at_the_pinned_format_short_of_real_tables_is_refused_on_the_bus() {
         ("all", 1, |v| v.clear()),
     ];
     // The controls: each program, nothing left out, proves and verifies.
-    for program in ["test_keccak_multi", "test_ecsm_multi"] {
+    for program in ["test_keccak256", "test_ecrec"] {
         let (elf_program, elf, mut traces) =
             traces_as(program, CutPadding::LastTable, Some(&format));
         let honest = prove(&elf_program, &elf, &mut traces, &format);
@@ -408,7 +398,7 @@ fn a_block_at_the_pinned_format_short_of_real_tables_is_refused_on_the_bus() {
 fn a_streamed_block_counts_the_tables_of_the_rule_in_effect() {
     let padding = CutPadding::LastTable;
     let tables = 3;
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let opts = ProofOptions::default_test_options();
     let format = many_groups(ArgueFormat::BATCHED);
     for (what, layout_workers, regen) in [

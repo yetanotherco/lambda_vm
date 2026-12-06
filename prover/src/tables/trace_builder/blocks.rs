@@ -166,31 +166,6 @@ impl<T> BlockVec<T> {
         }
     }
 
-    /// The first `n` elements (at most the list), taken out: the front block
-    /// as it is when it holds exactly `n` (a chunk the block length is),
-    /// copied out of the front blocks otherwise.
-    pub(super) fn take_front(&mut self, n: usize) -> Vec<T> {
-        let n = n.min(self.len);
-        self.len -= n;
-        if self.blocks.front().is_some_and(|front| front.len() == n) {
-            return self.blocks.pop_front().unwrap_or_default();
-        }
-        let mut out = Vec::with_capacity(n);
-        while out.len() < n {
-            let Some(front) = self.blocks.front_mut() else {
-                break;
-            };
-            let want = n - out.len();
-            if front.len() <= want {
-                out.append(front);
-                self.blocks.pop_front();
-            } else {
-                out.extend(front.drain(..want));
-            }
-        }
-        out
-    }
-
     /// The bytes its blocks take on the heap (capacities).
     pub(super) fn heap_bytes(&self) -> usize {
         self.blocks.iter().map(Vec::capacity).sum::<usize>() * std::mem::size_of::<T>()
@@ -308,26 +283,16 @@ mod tests {
         }
     }
 
-    /// Lists chained and taken from the front keep the order; a front block
-    /// that is exactly the chunk taken moves out whole.
+    /// Lists chained keep the order.
     #[test]
-    fn chained_and_taken_from_the_front_in_order() {
+    fn chained_in_order() {
         let a: Vec<u32> = (0..50).collect();
         let b: Vec<u32> = (50..77).collect();
         let mut first = BlockVec::new(8);
         first.extend(a.iter().copied());
         let mut second = BlockVec::new(8);
         second.extend(b.iter().copied());
-        let mut all = first.chain(second).chain(BlockVec::from_vec(vec![77, 78]));
+        let all = first.chain(second).chain(BlockVec::from_vec(vec![77, 78]));
         assert_eq!(all.to_vec(), (0..79).collect::<Vec<u32>>());
-        let front = all.take_front(8);
-        assert_eq!(front, (0..8).collect::<Vec<u32>>());
-        let mut taken = front;
-        while !all.is_empty() {
-            taken.extend(all.take_front(5));
-        }
-        assert_eq!(taken, (0..79).collect::<Vec<u32>>());
-        assert!(all.take_front(3).is_empty());
-        assert_eq!(all.len(), 0);
     }
 }

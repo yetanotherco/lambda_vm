@@ -37,9 +37,7 @@ pub(super) fn small_format() -> BlockFormat {
 
         leaf_query: crate::lfm::whir_chain::LeafQuery::V1,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Full,
-        memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder::Lt,
-        registers: crate::tables::register::RegisterFormat::Tokens32,
-        memory: crate::tables::fused_memory::MemoryFormat::Split,
+        registers: crate::tables::register::RegisterFormat::InRow,
         ecdas: crate::tables::ecdas::EcdasForm::Bytes,
         page_run_log2: 0,
     }
@@ -85,7 +83,7 @@ pub(super) fn small_block_options() -> BlockOptions {
         ecsm_rows_log2: block_whir::BLOCK_ECSM_ROWS_LOG2,
         copy_rows_log2: block_whir::BLOCK_COPY_ROWS_LOG2,
         drop_levels: multilinear::whir_commit::TreeDrop::uniform(3),
-        window_log2: None,
+        window_log2: Some(crate::block_whir::BLOCK_WINDOW_LOG2),
         drop_streamed_ops: false,
         layout_workers: 0,
         layout_ahead: Some(2),
@@ -216,7 +214,7 @@ fn the_groups_phase_b_hands_over_build_every_leafs_arena() {
     for (format, name) in [
         (at_blowup_4(small_format()), "all_instructions_64"),
         (at_blowup_4(small_batched()), "all_instructions_64"),
-        (at_blowup_4(small_batched()), "test_keccak"),
+        (at_blowup_4(small_batched()), "test_keccak256"),
         // At blowup 2, the shipped rate: the lean leaf holds this format's
         // widest groups (0.82 of a leaf), where V1's do not.
         (lean_format(small_format()), "all_instructions_64"),
@@ -353,7 +351,7 @@ fn whir_block_leaves_execute_and_close_the_bus() {
     for (name, leaves) in [
         ("all_instructions_64", Some(3)),
         ("test_commit_4", Some(2)),
-        ("test_keccak", None),
+        ("test_keccak256", None),
         ("test_commit_4", Some(1)),
     ] {
         let (elf, proof) = small_block(name, &format);
@@ -448,9 +446,7 @@ fn dense_format() -> BlockFormat {
 
         leaf_query: crate::lfm::whir_chain::LeafQuery::V1,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Full,
-        memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder::Lt,
-        registers: crate::tables::register::RegisterFormat::Tokens32,
-        memory: crate::tables::fused_memory::MemoryFormat::Split,
+        registers: crate::tables::register::RegisterFormat::InRow,
         ecdas: crate::tables::ecdas::EcdasForm::Bytes,
         page_run_log2: 0,
     }
@@ -474,7 +470,7 @@ fn dense_block_with(
             ecsm_rows_log2: block_whir::BLOCK_ECSM_ROWS_LOG2,
             copy_rows_log2: block_whir::BLOCK_COPY_ROWS_LOG2,
             drop_levels: multilinear::whir_commit::TreeDrop::uniform(3),
-            window_log2: None,
+            window_log2: Some(crate::block_whir::BLOCK_WINDOW_LOG2),
             drop_streamed_ops: false,
             layout_workers: 0,
             layout_ahead: Some(2),
@@ -802,7 +798,7 @@ fn batched_block_leaves_execute_and_close_the_bus() {
     for (name, leaves) in [
         ("all_instructions_64", Some(3)),
         ("test_commit_4", Some(2)),
-        ("test_keccak", None),
+        ("test_keccak256", None),
         ("test_commit_4", Some(1)),
     ] {
         let (elf, proof) = small_block(name, &format);
@@ -1060,7 +1056,7 @@ pub(crate) fn front_draws_the_hosts_challenges(
         &elf,
         &proof.public_output,
         &proof.table_counts,
-        &block_whir::fused_statement_words(format.memory, proof.word_memory, &proof.call_tables),
+        &block_whir::fused_statement_words(proof.word_memory, &proof.call_tables),
         proof.num_private_input_pages,
         &proof.runtime_page_ranges,
         &proof.table_num_vars,

@@ -1,5 +1,5 @@
 //! MEM_STORE2W binds a 2-, 4- or 8-byte store crossing a word boundary under
-//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words). It consumes both old word
+//! the word memory format. It consumes both old word
 //! tokens at their own timestamps. PAGE_W alignment fixes the one-hot offset.
 //! [`super::word_cpu::carry_constraints`] allows carry only at low key `2^32 - 8`, where omitting
 //! it would leave the second token unmatched.

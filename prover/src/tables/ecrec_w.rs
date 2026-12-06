@@ -1,5 +1,5 @@
 //! ECREC_W uses ECREC's recovery constraints with
-//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words). It reads the signature at x11
+//! the word memory format. It reads the signature at x11
 //! at `T`, the hash at x12 at `T+1`, and writes the key and status at x10 at `T+2` through
 //! [`BusId::MemWordMsg`]. AreBytes fixes the byte decomposition of each read and makes each written
 //! word canonical. A constraint binds the status column to the recovery flags.

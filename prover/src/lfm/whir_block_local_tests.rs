@@ -68,7 +68,7 @@ fn block_options() -> block_whir::BlockOptions {
 }
 
 fn elf() -> Vec<u8> {
-    asm_elf_bytes("test_keccak")
+    asm_elf_bytes("test_keccak256")
 }
 
 /// Under `format`'s base, with the base-only permit a BLAKE3 base needs.

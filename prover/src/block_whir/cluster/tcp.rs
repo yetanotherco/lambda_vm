@@ -600,7 +600,6 @@ pub(crate) const BUILD_SETTINGS: &[&str] = &[
     "LAMBDA_VM_EXEC_HISTORY",
     "LAMBDA_VM_EXEC_HISTORY_CHECK",
     "LAMBDA_VM_EXEC_SHADOW",
-    "LAMBDA_VM_FINISH_PAGE_DIRECT",
     "LAMBDA_VM_FINISH_BITWISE_DIRECT",
     "LAMBDA_VM_FINISH_KECCAK_W_SPLIT",
     LEAF_AT_BIND,
@@ -761,18 +760,14 @@ pub(in crate::block_whir) fn validate_options(options: &BlockOptions) -> WireRes
     let rows = &options.max_rows;
     if [
         rows.cpu,
-        rows.memw,
-        rows.memw_aligned,
         rows.dvrm,
         rows.mul,
         rows.lt,
         rows.shift,
-        rows.load,
         rows.branch,
         rows.memw_register,
         rows.eq,
         rows.bytewise,
-        rows.store,
         rows.cpu32,
         rows.mem_load,
         rows.mem_store,
@@ -5727,14 +5722,8 @@ fn serve_assigned<H: multilinear::whir_hash::WhirHash>(
             .collect::<Vec<_>>();
         let config = format.chain_config(&shapes);
         if let Some(statement) = &leaf_statement
-            && block_statement_calls(
-                statement.view(),
-                &block_format_tag(format),
-                elf,
-                &config,
-                format.memory,
-            )
-            .map_err(fail)?
+            && block_statement_calls(statement.view(), &block_format_tag(format), elf, &config)
+                .map_err(fail)?
                 != plan.statement
         {
             return Err(fail("leaf statement disagrees with Assign"));

@@ -1491,17 +1491,18 @@ fn verify(
     .unwrap_or(false)
 }
 
-/// ★ T6 and the honest path on proved blocks: an ECSM block and an ECDSA
-/// recovery block prove and verify under the limb form (their BITWISE
-/// counts the limb form's lookups, or the bus would not balance); the byte
-/// form's verifier refuses each, and the limb form's verifier refuses the
-/// byte form's proof of the same program.
+/// ★ T6 and the honest path on proved blocks: an ECDSA recovery block (ECSM
+/// takes no call under the word memory format) proves and verifies under the
+/// limb form (its BITWISE counts the limb form's lookups, or the bus would not
+/// balance); the byte form's verifier refuses it, and the limb form's
+/// verifier refuses the byte form's proof of the same program.
 #[test]
 fn a_limb_form_block_proves_and_each_form_refuses_the_other() {
     // test_ecrec beside the ECREC forging test: hold its lock to read, so the
     // forgery switch stays off while these blocks are built.
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
-    for guest in ["test_ecsm", "test_ecrec"] {
+    {
+        let guest = "test_ecrec";
         let elf = crate::test_utils::asm_elf_bytes(guest);
         let halves = block_format(EcdasForm::Halves);
         let bytes = block_format(EcdasForm::Bytes);
@@ -1524,23 +1525,4 @@ fn a_limb_form_block_proves_and_each_form_refuses_the_other() {
             proof.table_counts.ecdas
         );
     }
-}
-
-/// The whole-run build lays ECDAS out in the byte form alone: it refuses the
-/// limb form rather than prove a table its BITWISE does not count.
-#[test]
-fn the_whole_run_build_refuses_the_limb_form() {
-    let elf = crate::test_utils::asm_elf_bytes("test_ecsm");
-    let refused = crate::block_whir::prove_block_whir_with(
-        &elf,
-        &[],
-        &stark::proof::options::ProofOptions::default_test_options(),
-        &block_format(EcdasForm::Halves),
-        &crate::tests::block_whir_b3_tests::options(0),
-        &crate::block_whir::Deviations::default(),
-    );
-    let Err(err) = refused else {
-        panic!("the whole-run build proved the limb form");
-    };
-    assert!(format!("{err:?}").contains("ECDAS"), "{err:?}");
 }

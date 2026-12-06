@@ -119,20 +119,7 @@ const SEEDS: &[(&str, usize, &WidthHint, &str)] = &[
         &super::keccak::WIDTHS,
         "4,2,1x488,2,4x4,2x4,1x408",
     ),
-    ("LOAD", 18, &super::load::WIDTHS, "4x3,1x15"),
     ("LT", 17, &super::lt::WIDTHS, "4,1x2,4,1x4,2x4,1x5"),
-    (
-        "MEMW",
-        49,
-        &super::memw::WIDTHS,
-        "1,4x2,1x8,4,1x19,4,1,4,1,4,1,4,1,4,1,4,1,4,1,4,1x3",
-    ),
-    (
-        "MEMW_A",
-        29,
-        &super::memw_aligned::WIDTHS,
-        "1,2x2,4,1x8,4,1x12,2x2,1x2",
-    ),
     (
         "MEMW_R",
         12,
@@ -151,7 +138,6 @@ const SEEDS: &[(&str, usize, &WidthHint, &str)] = &[
         &super::shift::WIDTHS,
         "2x4,1x4,4x2,1x3,2x9,1x5,2,4",
     ),
-    ("STORE", 16, &super::store::WIDTHS, "4x3,1x13"),
 ];
 
 /// The word memory format's kinds the finish builds, seeded only under

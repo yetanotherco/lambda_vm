@@ -190,16 +190,6 @@ pub fn generate_copy_trace_as(
     generate_copy_rows_as(ops, ops.len().next_power_of_two().max(4), form)
 }
 
-/// Whether [`generate_copy_rows_as`] in `form` writes its rows packed, with no
-/// 64-bit table on the way: in [`TraceForm::Narrow`] once an earlier COPY
-/// trace of this process left its widths (`tables::gpack`).
-pub(crate) fn rows_written_packed(form: TraceForm) -> bool {
-    matches!(
-        super::gpack::Plan::new(form, &WIDTHS, cols::NUM_COLUMNS),
-        super::gpack::Plan::Write(_)
-    )
-}
-
 /// Builds `num_rows` COPY rows from the ops, then pads. Each row depends only on its op, so table
 /// cuts use CopyNext to carry the timestamp and running `(src, dst, count)` across the boundary.
 pub fn generate_copy_rows_as(

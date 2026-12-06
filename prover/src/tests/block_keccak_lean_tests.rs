@@ -201,7 +201,7 @@ fn verify(proof: &BlockWhirProof, elf: &[u8], format: &BlockFormat) -> bool {
 /// the lean verifier refuses today's proof. A block with KECCAK_RND.
 #[test]
 fn a_lean_block_proves_and_verifies() {
-    let elf = asm_elf_bytes("test_keccak");
+    let elf = asm_elf_bytes("test_keccak256");
     let lean = format(KeccakRndForm::Lean);
     let full = format(KeccakRndForm::Full);
     let proof = prove(&elf, &lean);

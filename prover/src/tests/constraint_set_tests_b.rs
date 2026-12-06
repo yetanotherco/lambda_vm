@@ -147,48 +147,6 @@ mod eq {
 }
 
 // =============================================================================
-// store.rs
-// =============================================================================
-
-mod store {
-    use super::*;
-    use crate::tables::store::{StoreConstraints, cols};
-
-    #[test]
-    fn store_constraint_set_folder_capture_agree() {
-        check_table("store", &StoreConstraints, cols::NUM_COLUMNS);
-    }
-}
-
-// =============================================================================
-// memw.rs
-// =============================================================================
-
-mod memw {
-    use super::*;
-    use crate::tables::memw::{MemwConstraints, cols};
-
-    #[test]
-    fn memw_constraint_set_folder_capture_agree() {
-        check_table("memw", &MemwConstraints, cols::NUM_COLUMNS);
-    }
-}
-
-// =============================================================================
-// memw_aligned.rs
-// =============================================================================
-
-mod memw_aligned {
-    use super::*;
-    use crate::tables::memw_aligned::{MemwAlignedConstraints, cols};
-
-    #[test]
-    fn memw_aligned_constraint_set_folder_capture_agree() {
-        check_table("memw_aligned", &MemwAlignedConstraints, cols::NUM_COLUMNS);
-    }
-}
-
-// =============================================================================
 // memw_register.rs
 // =============================================================================
 

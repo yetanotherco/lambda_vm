@@ -1,18 +1,16 @@
-//! The block leaf under the word memory format ([`MemoryFormat::Words`]): the
+//! The block leaf under the word memory format: the
 //! one table family it checks differently, PAGE_W, and the checks every route
 //! is held to.
 //!
 //! - The page leg over PAGE_W's columns computes what the host's rebuild of
 //!   the table's own preprocessed columns computes, on the three page kinds
 //!   (an ELF page with data, a zero page, a private-input page), and refuses
-//!   each preprocessed column's value changed; PAGE's leg, under the split
-//!   format, is the control.
-//! - The page route is the verifier's memory format's family, refused for a
-//!   table of the other family's name.
+//!   each preprocessed column's value changed.
+//! - The page route is PAGE_W's, refused for a table of another family's
+//!   name.
 //! - Every route checks exactly the columns its table declares, a page
 //!   route's at the table's height: each mutant (a private page on an ELF
-//!   page's route and the reverse, the other family's columns, a prepared
-//!   opening settling one column fewer) is refused, and with the check taken
+//!   page's route and the reverse, a prepared opening settling one column fewer) is refused, and with the check taken
 //!   out the leg admits a value nobody checks.
 //! - A word-format plan derives from a hand-built statement and every leaf
 //!   emits; under each route mutant the leaves are refused by the named check.
@@ -22,10 +20,8 @@
 
 use multilinear::mle::Mle;
 use stark::proof::options::ProofOptions;
-use stark::traits::AIR;
 
 use crate::block_whir::{BlockFormat, OwnedBlockStatement};
-use crate::tables::fused_memory::MemoryFormat;
 use crate::tables::page::PageConfig;
 use crate::tables::types::{FE, FEE, GoldilocksExtension};
 
@@ -174,7 +170,7 @@ fn the_page_w_leg_computes_what_the_hosts_rebuild_computes() {
     let num_vars = crate::tables::page_w::NUM_VARS;
     for (kind, config) in page_kinds() {
         let air = page_w_air(&config);
-        let columns = page_columns(MemoryFormat::Words, &config, air.name()).expect("a route");
+        let columns = page_columns(&config, air.name()).expect("a route");
         let declared = air.num_precomputed_columns();
         assert_eq!(
             (declared, columns.len()),
@@ -236,66 +232,21 @@ fn the_page_w_leg_computes_what_the_hosts_rebuild_computes() {
     }
 }
 
-/// The control: PAGE's leg under the split format, through the same route
-/// code, on the same three page kinds (OFFSET and the byte INIT at `2^18`
-/// rows, OFFSET alone on a private-input page).
+/// ★ The page route is PAGE_W's columns, refused for a page table named
+/// another family's (a PAGE_W table renamed `PAGE:`): the name check is what
+/// keeps a route on its own family.
 #[test]
-fn the_page_leg_under_the_split_format_is_unchanged() {
-    let num_vars = crate::genesis::PAGE_NUM_VARS;
-    for (kind, config) in page_kinds() {
-        let air = crate::test_utils::create_page_air(&opts(), config.page_base);
-        let columns = page_columns(MemoryFormat::Split, &config, air.name()).expect("a route");
-        let declared = if config.is_private_input {
-            crate::tables::page::NUM_PREPROCESSED_COLS_PRIVATE
-        } else {
-            crate::tables::page::NUM_PREPROCESSED_COLS
-        };
-        assert_eq!(columns.len(), declared, "{kind}");
-        let route = Route::Page(columns.clone());
-        check_route_columns(&route, declared, num_vars, air.name(), 0).expect("held");
-        // The bare PAGE AIR (VmAirs attaches its columns): the leg reads the
-        // declared count.
-        let (program, targets, width) = leg_program(&air, &route, num_vars, declared);
-        let point = pseudo(0x5eed_0003, num_vars);
-        let values = honest_values(&columns, &targets, width, &point, 7);
-        assert!(run_leg(&program, &point, &values), "{kind}: the honest leg");
-        for &t in &targets {
-            let mut wrong = values.clone();
-            wrong[t] += FEE::one();
-            assert!(!run_leg(&program, &point, &wrong), "{kind}: column {t}");
-        }
-    }
-}
-
-/// ★ The page route is the VERIFIER's memory format's family: PAGE_W's
-/// columns under the word format, PAGE's under the split and fused ones, each
-/// refused for a table named the other family's (whatever the proof's
-/// format).
-#[test]
-fn the_page_route_is_the_verifiers_memory_formats_family() {
+fn the_page_route_refuses_a_table_not_named_page_w() {
     for (kind, config) in page_kinds() {
         let w_name = page_w_air(&config).name().to_string();
-        let p_name = crate::test_utils::create_page_air(&opts(), config.page_base)
-            .name()
-            .to_string();
-        let words = page_columns(MemoryFormat::Words, &config, &w_name).expect("words");
+        let p_name = w_name.replacen(crate::tables::page_w::NAME_PREFIX, "PAGE:", 1);
+        assert_ne!(p_name, w_name, "{kind}: renamed");
+        let words = page_columns(&config, &w_name).expect("words");
         assert!(
             words.iter().all(|c| c.len() == crate::tables::page_w::ROWS),
             "{kind}"
         );
-        for memory in std::iter::once(MemoryFormat::Split) {
-            let split = page_columns(memory, &config, &p_name).expect("split");
-            assert!(
-                split
-                    .iter()
-                    .all(|c| c.len() == crate::tables::page::DEFAULT_PAGE_SIZE),
-                "{kind} {memory:?}"
-            );
-            let refused = page_columns(memory, &config, &w_name).expect_err("a PAGE_W table");
-            assert!(refused.contains("its pages are PAGE: tables"), "{refused}");
-        }
-        let refused =
-            page_columns(MemoryFormat::Words, &config, &p_name).expect_err("a PAGE table");
+        let refused = page_columns(&config, &p_name).expect_err("a PAGE table");
         assert!(
             refused.contains("its pages are PAGE_W: tables"),
             "{refused}"
@@ -306,19 +257,16 @@ fn the_page_route_is_the_verifiers_memory_formats_family() {
 /// ★ The count check's mutants, at the route. On PAGE_W:
 /// - a private-input page on an ELF page's route (5 columns for its 1) and an
 ///   ELF or zero page on a private page's (1 for 5): refused by the count;
-/// - the other family's columns (PAGE's): refused by the count on an ELF or
-///   zero page (2 for 5), by the height on a private page (`2^18` rows for
-///   `2^15`);
 /// - a prepared opening settling 4 of 5: refused by the count.
 ///
-/// Each with its control, the check taken out: the swapped and the
-/// other-family routes then pass the route checks.
+/// Each with its control, the check taken out: the swapped route then passes
+/// the route checks.
 #[test]
 fn every_route_mutant_is_refused_by_its_named_check() {
     let num_vars = crate::tables::page_w::NUM_VARS;
     let route_of = |config: &PageConfig, name: &str| {
         let air = page_w_air(config);
-        page_columns(MemoryFormat::Words, config, name).and_then(|columns| {
+        page_columns(config, name).and_then(|columns| {
             let route = Route::Page(columns);
             check_route_columns(&route, air.num_precomputed_columns(), num_vars, name, 0)
                 .map(|()| route.columns_checked())
@@ -343,21 +291,6 @@ fn every_route_mutant_is_refused_by_its_named_check() {
             Ok(if config.is_private_input { 5 } else { 1 }),
             "{kind}: without the count check the swapped route passes"
         );
-
-        let other = route_faults::with(Fault::OtherPageFamily, || route_of(&config, &name));
-        let refused = other.expect_err("the other family");
-        let by = if config.is_private_input {
-            "states 2^15 rows and its route's columns are 262144 rows"
-        } else {
-            "preprocessed columns and its route"
-        };
-        assert!(refused.contains(by), "{kind}: {refused}");
-        let control = route_faults::with(Fault::OtherPageFamily, || {
-            route_faults::with(Fault::NoCountCheck, || {
-                route_faults::with(Fault::NoHeightCheck, || route_of(&config, &name))
-            })
-        });
-        assert!(control.is_ok(), "{kind}: without both checks: {control:?}");
     }
     // A fixed table's folded columns and a prepared table's opened ones are
     // held to the stated height too: a REGISTER-like column of 32 rows at a
@@ -412,9 +345,9 @@ fn an_elf_page_on_the_private_route_leaves_its_init_unchecked() {
     assert!(!config.is_private_input && config.init_values.is_some());
     let air = page_w_air(&config);
     let host = air.precomputed_columns();
-    let full = Route::Page(page_columns(MemoryFormat::Words, &config, air.name()).expect("route"));
+    let full = Route::Page(page_columns(&config, air.name()).expect("route"));
     let swapped = route_faults::with(Fault::PrivateRouteSwapped, || {
-        page_columns(MemoryFormat::Words, &config, air.name()).map(Route::Page)
+        page_columns(&config, air.name()).map(Route::Page)
     })
     .expect("the swapped route's columns");
     assert_eq!(swapped.columns_checked(), 1);
@@ -444,10 +377,9 @@ type Mix<'a> = &'a [(&'a str, &'a [(usize, usize)])];
 
 const RUNTIME_PAGE_BASE: u64 = 0x4000_0000;
 
-/// Use one table per page with the requested memory format.
-fn word_test_format(memory: MemoryFormat) -> BlockFormat {
+/// The production format with one table per page.
+fn word_test_format() -> BlockFormat {
     BlockFormat {
-        memory,
         page_run_log2: 0,
         group_polys: crate::block_whir::BLOCK_GROUP_POLYS,
         b3_rounds: crate::block_whir::B3Rounds::Fri,
@@ -574,18 +506,14 @@ fn mix_statement_split(
     let mut airs = crate::block_airs(
         &elf,
         opts,
-        &page_configs,
         &counts,
         &inputs,
         format.keccak_rnd,
-        format.memw_aligned,
         format.registers,
         format.ecdas,
     );
-    if format.memory == MemoryFormat::Words {
-        airs.with_word_memory_at(opts, words, &page_configs, format.page_run_log2)
-            .expect("the word tables");
-    }
+    airs.with_word_memory_at(opts, words, &page_configs, format.page_run_log2)
+        .expect("the word tables");
     airs.with_call_tables(opts, calls).expect("the call tables");
     let page_rows: std::collections::HashMap<String, usize> =
         crate::tables::page_w::page_tables(&page_configs, format.page_run_log2)
@@ -602,16 +530,11 @@ fn mix_statement_split(
             if i < crate::FIXED_TABLE_COUNT {
                 return air.precomputed_columns().first().map_or(32, Vec::len);
             }
-            if format.memory == MemoryFormat::Words
-                && let Some(&rows) = page_rows.get(name)
-            {
+            if let Some(&rows) = page_rows.get(name) {
                 return rows;
             }
             if name.starts_with(crate::tables::page_w::NAME_PREFIX) {
                 return crate::tables::page_w::ROWS;
-            }
-            if name.starts_with(super::PAGE_NAME_PREFIX) {
-                return crate::tables::page::DEFAULT_PAGE_SIZE;
             }
             let family = name.split('[').next().expect("a name");
             runs.get_mut(family)
@@ -718,18 +641,6 @@ const SMALL_WORDS: Mix<'static> = &[
     ("MEMW_W", &[(1 << 9, 1)]),
 ];
 
-const SMALL_SPLIT: Mix<'static> = &[
-    ("CPU", &[(1 << 12, 2)]),
-    ("LT", &[(1 << 10, 1)]),
-    ("BRANCH", &[(1 << 9, 1)]),
-    ("MEMW_R", &[(1 << 10, 1)]),
-    ("COPY", &[(1 << 8, 1)]),
-    ("LOAD", &[(1 << 11, 1)]),
-    ("STORE", &[(1 << 10, 1)]),
-    ("MEMW_A", &[(1 << 11, 1)]),
-    ("MEMW", &[(1 << 9, 1)]),
-];
-
 fn small_words_plan(format: &BlockFormat) -> Result<WhirBlockPlan, String> {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let opts = super::super::proof::block_base_options();
@@ -744,7 +655,7 @@ fn small_words_plan(format: &BlockFormat) -> Result<WhirBlockPlan, String> {
 /// planned as a split one.
 #[test]
 fn a_word_plan_derives_and_every_leaf_emits() {
-    let words = word_test_format(MemoryFormat::Words);
+    let words = word_test_format();
     let plan = small_words_plan(&words).expect("the word plan derives");
     let names: Vec<String> = plan
         .frame
@@ -771,7 +682,6 @@ fn a_word_plan_derives_and_every_leaf_emits() {
         names
             .iter()
             .any(|n| n.starts_with(crate::tables::page_w::NAME_PREFIX))
-            && !names.iter().any(|n| n.starts_with(super::PAGE_NAME_PREFIX))
     );
     for k in 0..plan.partition().num_leaves() {
         plan.leaf_program(k).expect("the leaf emits");
@@ -782,19 +692,6 @@ fn a_word_plan_derives_and_every_leaf_emits() {
         plan.partition().num_leaves(),
         plan.prepared().len()
     );
-    let opts = super::super::proof::block_base_options();
-    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let owned = mix_statement(elf, &opts, &words, SMALL_WORDS, 2, 1);
-    for other in std::iter::once(MemoryFormat::Split) {
-        let refused =
-            WhirBlockPlan::derive(elf, &opts, &word_test_format(other), owned.view(), None)
-                .err()
-                .expect("refused");
-        assert!(
-            refused.contains("states no word table"),
-            "{other:?}: {refused}"
-        );
-    }
 }
 
 /// Every leaf of `plan` emitted, or the first refusal.
@@ -806,12 +703,10 @@ fn emit_leaves(plan: &WhirBlockPlan) -> Result<(), String> {
 /// thread, as the tree emits each): each refuses the leaves by its named
 /// check, and with that check taken out (the control) every leaf emits. The
 /// prepared mutant over pages forced onto the prepared opening (every ELF
-/// page with data, as the dense rule takes a dense one). The other family's
-/// columns with both route checks out reach the leg, whose own emit-time
-/// assertion is a second line, not the refusal.
+/// page with data, as the dense rule takes a dense one).
 #[test]
 fn every_route_mutant_refuses_the_word_leaves() {
-    let words = word_test_format(MemoryFormat::Words);
+    let words = word_test_format();
     let plan = small_words_plan(&words).expect("the honest plan");
     emit_leaves(&plan).expect("the honest leaves");
     let leaves = |faults: &[Fault]| under(faults, || emit_leaves(&plan));
@@ -821,27 +716,6 @@ fn every_route_mutant_refuses_the_word_leaves() {
         "{swapped}"
     );
     leaves(&[Fault::PrivateRouteSwapped, Fault::NoCountCheck]).expect("without the count check");
-    let other = leaves(&[Fault::OtherPageFamily]).expect_err("refused");
-    assert!(
-        other.contains("preprocessed columns and its route checks"),
-        "{other}"
-    );
-    let leg = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        leaves(&[
-            Fault::OtherPageFamily,
-            Fault::NoCountCheck,
-            Fault::NoHeightCheck,
-        ])
-    }));
-    let message = leg
-        .expect_err("the leg's own assertion")
-        .downcast::<String>()
-        .map(|s| *s)
-        .unwrap_or_default();
-    assert!(
-        message.contains("one entry per row of its table"),
-        "{message}"
-    );
     // The prepared opening: DECODE and every ELF page with data.
     crate::block_whir::DENSE_PAGES_FORCED.with(|c| c.set(true));
     let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -875,33 +749,22 @@ fn every_route_mutant_refuses_the_word_leaves() {
 // The leaf census under the word format
 // =============================================================================
 
-/// ★ One statement's bytes under the two memory formats are two: the split
-/// format absorbs no format word, the word one `MEMWORDS` and its seven
-/// counts, so the two give other challenges and other block identities (the id
-/// is a digest of the bytes). The bytes are the frame's own function, as the
+/// ★ One statement's bytes under the word memory format absorb `MEMWORDS`
+/// and its seven counts (the id is a digest of the bytes). The bytes are the frame's own function, as the
 /// plan calls it.
 #[test]
-fn the_two_memory_formats_give_two_statements() {
+fn the_word_statement_absorbs_its_seven_counts() {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let opts = super::super::proof::block_base_options();
-    let words = word_test_format(MemoryFormat::Words);
+    let words = word_test_format();
     let owned = mix_statement(elf, &opts, &words, SMALL_WORDS, 2, 1);
     let plan = small_words_plan(&words).expect("the word plan derives");
     let tag = crate::block_whir::block_format_tag(&words);
     let digest = crate::statement::elf_digest(elf);
-    let bytes = |memory: MemoryFormat| {
-        crate::block_whir::block_statement_bytes(
-            owned.view(),
-            &tag,
-            &digest,
-            &plan.frame.config,
-            memory,
-        )
-    };
-    let all = [bytes(MemoryFormat::Split), bytes(MemoryFormat::Words)];
-    assert_ne!(all[0], all[1]);
+    let all =
+        crate::block_whir::block_statement_bytes(owned.view(), &tag, &digest, &plan.frame.config);
     assert_eq!(
-        crate::statement::elf_digest(&all[1]),
+        crate::statement::elf_digest(&all),
         *plan.id(),
         "the word plan's id is the digest of the word statement's bytes"
     );
@@ -915,9 +778,8 @@ fn the_two_memory_formats_give_two_statements() {
                 &tag,
                 &digest,
                 &plan.frame.config,
-                MemoryFormat::Words,
             ),
-            all[1],
+            all,
             "word count {family}"
         );
     }
@@ -975,8 +837,7 @@ fn a_page_blocks_route_is_its_own_offset_at_its_height() {
     for table in &tables {
         let air = crate::test_utils::create_page_table_air(&opts(), table, &pages)
             .expect("the verifier's table");
-        let columns = super::page_table_columns(MemoryFormat::Words, table, &pages, air.name())
-            .expect("its route");
+        let columns = super::page_table_columns(table, &pages, air.name()).expect("its route");
         assert_eq!(
             columns,
             air.precomputed_columns(),
@@ -989,7 +850,7 @@ fn a_page_blocks_route_is_its_own_offset_at_its_height() {
         if table.kind == PageTableKind::Page {
             assert_eq!(
                 route.columns_checked(),
-                page_columns(MemoryFormat::Words, &pages[table.first], air.name())
+                page_columns(&pages[table.first], air.name())
                     .expect("PAGE_W's")
                     .len()
             );
@@ -1023,14 +884,14 @@ fn a_page_blocks_route_is_its_own_offset_at_its_height() {
         ];
         for other in others {
             let name = other.name();
-            let refused = super::page_table_columns(MemoryFormat::Words, table, &pages, &name)
-                .expect_err("another block's name");
+            let refused =
+                super::page_table_columns(table, &pages, &name).expect_err("another block's name");
             assert!(
                 refused.contains("the verifier's page table here"),
                 "{refused}"
             );
             let control = route_faults::with(Fault::OtherPageKind, || {
-                super::page_table_columns(MemoryFormat::Words, table, &pages, &name)
+                super::page_table_columns(table, &pages, &name)
             })
             .map(Route::Page)
             .and_then(|route| check_route_columns(&route, declared, table.num_vars(), &name, 0));
@@ -1038,11 +899,6 @@ fn a_page_blocks_route_is_its_own_offset_at_its_height() {
                 control.is_ok(),
                 "{name}: without the name check: {control:?}"
             );
-        }
-        for memory in std::iter::once(MemoryFormat::Split) {
-            let refused = super::page_table_columns(memory, table, &pages, air.name())
-                .expect_err("no block under this format");
-            assert!(refused.contains("a page block under"), "{refused}");
         }
     }
 }
@@ -1061,10 +917,8 @@ fn a_page_blocks_leg_holds_its_offset_at_the_blocks_height() {
         let num_vars = table.num_vars();
         let air = crate::test_utils::create_page_table_air(&opts(), table, &pages)
             .expect("the verifier's table");
-        let route = Route::Page(
-            super::page_table_columns(MemoryFormat::Words, table, &pages, air.name())
-                .expect("its route"),
-        );
+        let route =
+            Route::Page(super::page_table_columns(table, &pages, air.name()).expect("its route"));
         let declared = air.num_precomputed_columns();
         let host = air.precomputed_columns();
         let (program, targets, width) = leg_program(air.as_ref(), &route, num_vars, declared);
@@ -1099,7 +953,7 @@ use super::{LeafChecks, block_leaf_arena, id_words, leaf_program_with, out_halve
 /// The word format the box-tier tests prove and plan under: the Poseidon1
 /// base (the tree's), the default leaf scale.
 fn words_format() -> BlockFormat {
-    word_test_format(MemoryFormat::Words)
+    word_test_format()
 }
 
 fn test_opts() -> ProofOptions {
@@ -1282,10 +1136,8 @@ fn word_build(
         .logs;
     let mut builder = WindowedTraceBuilder::new(&program, private, &MaxRowsConfig::small())
         .and_then(|b| b.register_format(format.registers))
-        .and_then(|b| b.memw_aligned_order(format.memw_aligned))
         .map(|b| b.keccak_rnd_form(format.keccak_rnd))
         .map(|b| b.ecdas_form(format.ecdas))
-        .and_then(|b| b.memory_format(format.memory))
         .and_then(|b| b.page_run_log2(format.page_run_log2))
         .expect("the builder");
     let window = 1000;
@@ -1612,23 +1464,15 @@ fn a_moved_word_count_is_another_block() {
 fn the_word_plans_statement_calls_are_the_word_statements() {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let opts = super::super::proof::block_base_options();
-    let words = word_test_format(MemoryFormat::Words);
+    let words = word_test_format();
     let owned = mix_statement(elf, &opts, &words, SMALL_WORDS, 2, 1);
     let plan = small_words_plan(&words).expect("the word plan derives");
     let tag = crate::block_whir::block_format_tag(&words);
     let digest = crate::statement::elf_digest(elf);
-    let bytes = |memory: MemoryFormat| {
-        crate::block_whir::block_statement_bytes(
-            owned.view(),
-            &tag,
-            &digest,
-            &plan.frame.config,
-            memory,
-        )
-    };
+    let bytes =
+        crate::block_whir::block_statement_bytes(owned.view(), &tag, &digest, &plan.frame.config);
     let calls: Vec<u8> = plan.statement_calls.concat();
-    assert_eq!(calls, bytes(MemoryFormat::Words), "the word statement");
-    assert_ne!(calls, bytes(MemoryFormat::Split));
+    assert_eq!(calls, bytes, "the word statement");
     assert_eq!(crate::statement::elf_digest(&calls), *plan.id());
 }
 
@@ -1645,7 +1489,7 @@ fn the_word_plans_statement_calls_are_the_word_statements() {
 #[test]
 fn each_fixed_or_prepared_table_off_its_height_is_refused_by_name() {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let format = word_test_format(MemoryFormat::Words);
+    let format = word_test_format();
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let honest = mix_statement(elf, &opts, &format, SMALL_WORDS, 2, 1);
     let plan =
@@ -2091,9 +1935,7 @@ fn a_word_block_leaf_refuses_a_forged_block_offset() {
 
 fn pinned_statement_at(page_run_log2: u8, runtime_pages: usize) -> OwnedBlockStatement {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let format = BlockFormat::pinned()
-        .with_memory(MemoryFormat::Words)
-        .with_page_run(page_run_log2);
+    let format = BlockFormat::pinned().with_page_run(page_run_log2);
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
     mix_statement(elf, &opts, &format, SMALL_WORDS, runtime_pages, 2)
 }
@@ -2113,7 +1955,6 @@ fn verifier_plan_at(
         pinned.zf.whir_trees,
         pinned.leaf_query,
         multilinear::whir_chain::GkrPack::PRODUCTION,
-        MemoryFormat::Words,
         page_run_log2,
     )?;
     assert_eq!(
@@ -2174,13 +2015,13 @@ fn the_plan_refuses_a_dynamic_local_receiver_in_its_air_set() {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let format = BlockFormat {
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::LeanLocal,
-        ..word_test_format(MemoryFormat::Split)
+        ..word_test_format()
     };
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let keccak: &[(usize, usize)] = &[(1 << 8, 1)];
     let rnd: &[(usize, usize)] = &[(1 << 8, 1)];
-    let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_SPLIT.to_vec();
-    mix.push(("KECCAK", keccak));
+    let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_WORDS.to_vec();
+    mix.push((crate::tables::keccak_w::NAME, keccak));
     mix.push(("KECCAK_RND", rnd));
     let owned = mix_statement(elf, &opts, &format, &mix, 2, 0);
     let groups = owned.groups.len();
@@ -2225,14 +2066,14 @@ fn a_blake3_local_leaf_is_pinned_without_a_proof() {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let format = BlockFormat {
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::LeanLocal,
-        ..word_test_format(MemoryFormat::Split)
+        ..word_test_format()
     };
     assert!(format.local_lookups(), "the format argues local lookups");
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let keccak: &[(usize, usize)] = &[(1 << 8, 1)];
     let rnd: &[(usize, usize)] = &[(1 << 8, 1)];
-    let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_SPLIT.to_vec();
-    mix.push(("KECCAK", keccak));
+    let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_WORDS.to_vec();
+    mix.push((crate::tables::keccak_w::NAME, keccak));
     mix.push(("KECCAK_RND", rnd));
     let owned = mix_statement(elf, &opts, &format, &mix, 2, 0);
     let plan = WhirBlockPlan::derive_blake3(elf, &opts, &format, owned.view(), 1, None)
@@ -2251,7 +2092,7 @@ fn a_blake3_local_leaf_is_pinned_without_a_proof() {
         &plan.id()[..8]
     );
     // Re-bless with two builds when the leaf changes on purpose.
-    const PIN: &str = "ef25bb6a8644bf0fc910baed78aa67df23a312f584cf79e7423206ec857c353d";
+    const PIN: &str = "28ca703fef61c2598fbfb328e2ee692edd646e902ca08cb82bd92db673c11c35";
     assert_eq!(honest, PIN, "the BLAKE3 local leaf's pinned digest");
     for fault in [
         LocalFault::NoLocalBalance,
@@ -2303,8 +2144,8 @@ fn the_pinned_blake3_local_leaf_is_pinned_without_a_proof() {
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let keccak: &[(usize, usize)] = &[(1 << 8, 1)];
     let rnd: &[(usize, usize)] = &[(1 << 8, 1)];
-    let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_SPLIT.to_vec();
-    mix.push(("KECCAK", keccak));
+    let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_WORDS.to_vec();
+    mix.push((crate::tables::keccak_w::NAME, keccak));
     mix.push(("KECCAK_RND", rnd));
     let owned = mix_statement(elf, &opts, &format, &mix, 2, 0);
     let plan = WhirBlockPlan::derive_blake3(elf, &opts, &format, owned.view(), 1, None)
@@ -2327,7 +2168,7 @@ fn the_pinned_blake3_local_leaf_is_pinned_without_a_proof() {
         &plan.id()[..8]
     );
     // Re-bless with two builds when the leaf changes on purpose.
-    const PIN: &str = "677234972e230920b5bf5e6bbd456bb74ae268ad1aa9ef89d2a03e1d5be0ddbc";
+    const PIN: &str = "246577bfcbeec0088755ddfce7be5ec68b2e4f4ee53943ebf44b4507d9490f9f";
     assert_eq!(honest, PIN, "the pinned BLAKE3 local leaf's digest");
     for fault in [
         LocalFault::NoLocalBalance,
@@ -2997,13 +2838,13 @@ fn every_local_sender_of_a_local_air_set_is_keccak_rnd() {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let format = BlockFormat {
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::LeanLocal,
-        ..word_test_format(MemoryFormat::Split)
+        ..word_test_format()
     };
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let keccak: &[(usize, usize)] = &[(1 << 8, 1)];
     let rnd: &[(usize, usize)] = &[(1 << 8, 1)];
-    let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_SPLIT.to_vec();
-    mix.push(("KECCAK", keccak));
+    let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_WORDS.to_vec();
+    mix.push((crate::tables::keccak_w::NAME, keccak));
     mix.push(("KECCAK_RND", rnd));
     let owned = mix_statement(elf, &opts, &format, &mix, 2, 0);
     let offenders = || -> Vec<String> {
@@ -3067,7 +2908,7 @@ fn class_split_findings(fault: super::local_faults::Fault) -> (Vec<String>, Vec<
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let format = BlockFormat {
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::LeanLocal,
-        ..word_test_format(MemoryFormat::Split)
+        ..word_test_format()
     };
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let keccak: &[(usize, usize)] = &[(1 << 8, 1)];
@@ -3076,8 +2917,8 @@ fn class_split_findings(fault: super::local_faults::Fault) -> (Vec<String>, Vec<
     // differ by their tables' heights only, and groups of one definition that
     // share a split.
     let rnd: &[(usize, usize)] = &[(1 << 16, 2), (1 << 15, 2)];
-    let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_SPLIT.to_vec();
-    mix.push(("KECCAK", keccak));
+    let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_WORDS.to_vec();
+    mix.push((crate::tables::keccak_w::NAME, keccak));
     mix.push(("KECCAK_RND", rnd));
     let owned = mix_statement_split(elf, &opts, &format, &mix, 2, 0, Some("KECCAK_RND"), &[]);
     let groups = owned.groups.len();

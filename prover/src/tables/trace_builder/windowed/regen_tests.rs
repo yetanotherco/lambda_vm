@@ -14,16 +14,15 @@ use crate::test_utils::asm_elf_bytes;
 /// The asm programs the regeneration tests run: every walk path (loads and
 /// stores of every width, word instructions, COMMIT, KECCAK, BLAKE3 and its
 /// absorb, ECSM).
-const PROGRAMS: [&str; 9] = [
+const PROGRAMS: [&str; 8] = [
     "all_instructions_64",
     "lw_sw_offset_odd",
     "test_memw_split_ts",
-    "test_keccak_multi",
     "test_keccak256",
-    "test_blake3",
-    "test_blake3_absorb",
+    "test_arith256",
+    "test_copy_ecalls",
     "test_commit_split",
-    "test_ecsm",
+    "test_ecrec",
 ];
 
 fn run_logs(program: &Elf) -> Vec<executor::vm::logs::Log> {
@@ -38,17 +37,20 @@ fn run_logs(program: &Elf) -> Vec<executor::vm::logs::Log> {
 fn streamed_lists(cpu_ops: &[super::super::CpuOperation], walk: &super::WalkOutputs) -> String {
     let memw = &walk.memw;
     format!(
-        "cpu {cpu_ops:?}\nmemw_r {:?}\nmemw_a {:?}\nmemw {:?}\nload {:?}\nlt {:?}\nshift {:?}",
-        memw.register_rows, memw.aligned, memw.general, walk.load_ops, walk.lt_ops, walk.shift_ops
+        "cpu {cpu_ops:?}\nmemw_r {:?}\nlt {:?}\nshift {:?}",
+        memw.register_rows, walk.lt_ops, walk.shift_ops
     )
 }
 
 /// ★ The regeneration walk is the walk on the streamed tables' lists: over
-/// windows of 1, 7 and 33 cycles it emits the CPU, MEMW_R, MEMW_A, MEMW, LOAD,
-/// LT and SHIFT ops the full walk emits (field by field), leaves every other
-/// list empty, and ends in the same memory and register state.
+/// windows of 1, 7 and 33 cycles it emits the CPU, MEMW_R, LT and SHIFT ops
+/// the full walk emits (field by field), leaves every other
+/// list empty but BITWISE's, where both walks list the in-row CPU slots'
+/// steps alike (neither lists its own lookups), and ends in the same memory
+/// and register state.
 #[test]
 fn the_regeneration_walk_is_the_walk_on_its_streamed_lists() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     use super::super::{
         DecodeArtifacts, MemoryState, RegisterState, WalkOutputs, build_initial_image,
         collect_cpu_ops_into, collect_ops_from_cpu_into, collect_streamed_ops_from_cpu_into,
@@ -82,11 +84,7 @@ fn the_regeneration_walk_is_the_walk_on_its_streamed_lists() {
                     .expect("the CPU ops");
                 cycles += part.len();
                 let [(full_mem, full_reg), (lite_mem, lite_reg)] = &mut states;
-                let mut full = WalkOutputs::for_walk(
-                    cpu_ops.len(),
-                    false,
-                    crate::tables::memw_aligned::MemwAlignedOrder::Lt,
-                );
+                let mut full = WalkOutputs::for_walk(cpu_ops.len(), false);
                 collect_ops_from_cpu_into(
                     &cpu_ops,
                     &artifacts.decode,
@@ -96,11 +94,7 @@ fn the_regeneration_walk_is_the_walk_on_its_streamed_lists() {
                     false,
                 )
                 .expect("the walk");
-                let mut lite = WalkOutputs::for_walk(
-                    cpu_ops.len(),
-                    false,
-                    crate::tables::memw_aligned::MemwAlignedOrder::Lt,
-                );
+                let mut lite = WalkOutputs::for_walk(cpu_ops.len(), false);
                 collect_streamed_ops_from_cpu_into(
                     &cpu_ops,
                     &artifacts.decode,
@@ -114,9 +108,13 @@ fn the_regeneration_walk_is_the_walk_on_its_streamed_lists() {
                     streamed_lists(&cpu_ops, &lite),
                     "{name}, windows of {window}, window {k}"
                 );
+                assert_eq!(
+                    format!("{:?}", lite.bitwise_ops),
+                    format!("{:?}", full.bitwise_ops),
+                    "{name}, windows of {window}, window {k}: the slots' steps"
+                );
                 let rest = |w: &WalkOutputs| {
-                    w.bitwise_ops.len()
-                        + w.copy_ops.len()
+                    w.copy_ops.len()
                         + w.keccak_ops.len()
                         + w.blake3_ops.len()
                         + w.blake3_absorb_ops.len()
@@ -230,6 +228,7 @@ fn regenerated_digests(
 /// the finish's (past phase A's).
 #[test]
 fn the_regenerator_rebuilds_the_handed_out_chunks() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     let max_rows = MaxRowsConfig::small();
     let mut handed = 0;
     for name in PROGRAMS {
@@ -284,7 +283,7 @@ fn the_regenerator_rebuilds_the_handed_out_chunks() {
 fn a_slicer_that_drops_an_op_is_caught() {
     let max_rows = MaxRowsConfig::small();
     let mut caught = 0;
-    for name in ["all_instructions_64", "test_keccak_multi"] {
+    for name in ["all_instructions_64", "test_keccak256"] {
         let program = Elf::load(&asm_elf_bytes(name)).expect("the ELF loads");
         let logs = run_logs(&program);
         let phase_a: BTreeMap<Key, [u64; 2]> = handed_out_digests(&program, &logs, &max_rows, 7)

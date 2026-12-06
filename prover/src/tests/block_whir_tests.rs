@@ -29,9 +29,7 @@ fn one_group() -> BlockFormat {
 
         leaf_query: crate::lfm::whir_chain::LeafQuery::V1,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Full,
-        memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder::Lt,
-        registers: crate::tables::register::RegisterFormat::Tokens32,
-        memory: crate::tables::fused_memory::MemoryFormat::Split,
+        registers: crate::tables::register::RegisterFormat::InRow,
         ecdas: crate::tables::ecdas::EcdasForm::Bytes,
         page_run_log2: 0,
     }
@@ -53,9 +51,7 @@ pub(super) fn many_groups() -> BlockFormat {
 
         leaf_query: crate::lfm::whir_chain::LeafQuery::V1,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Full,
-        memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder::Lt,
-        registers: crate::tables::register::RegisterFormat::Tokens32,
-        memory: crate::tables::fused_memory::MemoryFormat::Split,
+        registers: crate::tables::register::RegisterFormat::InRow,
         ecdas: crate::tables::ecdas::EcdasForm::Bytes,
         page_run_log2: 0,
     }
@@ -70,7 +66,7 @@ pub(crate) fn options(max_rows: MaxRowsConfig, keccak_rnd_rows_log2: usize) -> B
         ecsm_rows_log2: block_whir::BLOCK_ECSM_ROWS_LOG2,
         copy_rows_log2: block_whir::BLOCK_COPY_ROWS_LOG2,
         drop_levels: multilinear::whir_commit::TreeDrop::uniform(3),
-        window_log2: None,
+        window_log2: Some(crate::block_whir::BLOCK_WINDOW_LOG2),
         drop_streamed_ops: false,
         layout_workers: 0,
         layout_ahead: Some(2),
@@ -374,7 +370,7 @@ fn a_program_spread_over_many_groups_proves_and_verifies() {
 /// bus sums add up to the whole table's.
 #[test]
 fn keccak_rnd_split_into_chunks_proves_and_verifies() {
-    let elf = asm_elf_bytes("test_keccak");
+    let elf = asm_elf_bytes("test_keccak256");
     let proof = prove(&elf, &many_groups(), &options(MaxRowsConfig::small(), 3));
     assert!(
         proof.table_counts.keccak_rnd >= 2,
@@ -405,13 +401,8 @@ fn the_kept_tree_depth_moves_no_byte_of_the_proof() {
         .run()
         .expect("the program runs")
         .logs;
-    let mut traces = crate::tables::trace_builder::Traces::from_elf_and_logs(
-        &program,
-        &logs,
-        &MaxRowsConfig::small(),
-        &[],
-    )
-    .expect("the traces build");
+    let mut traces = crate::test_utils::whole_run_traces(&program, &logs, &MaxRowsConfig::small())
+        .expect("the traces build");
     block_whir::split_keccak_rnd(
         &mut traces,
         16,
@@ -469,13 +460,8 @@ fn narrow_storage_moves_no_byte_of_the_proof() {
         .run()
         .expect("the program runs")
         .logs;
-    let mut traces = crate::tables::trace_builder::Traces::from_elf_and_logs(
-        &program,
-        &logs,
-        &MaxRowsConfig::small(),
-        &[],
-    )
-    .expect("the traces build");
+    let mut traces = crate::test_utils::whole_run_traces(&program, &logs, &MaxRowsConfig::small())
+        .expect("the traces build");
     block_whir::split_keccak_rnd(
         &mut traces,
         16,
@@ -549,13 +535,8 @@ fn uploading_ahead_moves_no_byte_of_the_proof() {
         .run()
         .expect("the program runs")
         .logs;
-    let mut traces = crate::tables::trace_builder::Traces::from_elf_and_logs(
-        &program,
-        &logs,
-        &MaxRowsConfig::small(),
-        &[],
-    )
-    .expect("the traces build");
+    let mut traces = crate::test_utils::whole_run_traces(&program, &logs, &MaxRowsConfig::small())
+        .expect("the traces build");
     block_whir::split_keccak_rnd(
         &mut traces,
         16,
@@ -906,7 +887,7 @@ mod the_rest_in_waves_and_the_finish_packed_move_no_byte {
 /// proof bytes equal under the deterministic grind.
 #[test]
 fn gpack_moves_no_byte() {
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     for workers in [0usize, 3] {
         let proved = |gpack: bool| {
@@ -971,28 +952,10 @@ fn a_packed_table_with_a_wrong_preprocessed_column_is_refused() {
         .run()
         .expect("the program runs")
         .logs;
-    let mut traces = crate::tables::trace_builder::Traces::from_elf_and_logs(
-        &program,
-        &logs,
-        &MaxRowsConfig::small(),
-        &[],
-    )
-    .expect("the traces build");
+    let mut traces = crate::test_utils::whole_run_traces(&program, &logs, &MaxRowsConfig::small())
+        .expect("the traces build");
     let opts = ProofOptions::default_test_options();
-    let counts = traces.table_counts();
-    let airs = crate::VmAirs::new(
-        &program,
-        &opts,
-        false,
-        &traces.page_configs,
-        &counts,
-        &crate::cpu_heights_from_traces(&traces),
-        None,
-        true,
-        None,
-        crate::test_utils::halted_register_commitment(&opts, &program, &traces.public_output_bytes)
-            .preprocessed(),
-    );
+    let airs = crate::test_utils::word_trace_airs(&program, &opts, &traces);
     let refs = airs.air_refs();
     let pairs = airs.air_trace_pairs(&mut traces);
     let (air, trace) = pairs
@@ -1132,7 +1095,7 @@ fn a_group_proved_on_another_fork_is_refused() {
 /// program can be padding alone, which the bus does not see.
 #[test]
 fn a_block_missing_an_instance_is_refused_on_the_bus() {
-    let elf = asm_elf_bytes("test_keccak");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let o = options(MaxRowsConfig::small(), 3);
     let honest = prove(&elf, &format, &o);
@@ -1178,101 +1141,100 @@ fn a_block_proved_without_the_provers_column_check_verifies() {
     assert!(verify(&proof, &elf, &format));
 }
 
+/// `program`'s whole-run traces at `max_rows`, KECCAK_RND at its production
+/// cut: a tamper test's build.
+fn small_traces(
+    program: &str,
+    max_rows: MaxRowsConfig,
+) -> (
+    executor::elf::Elf,
+    Vec<u8>,
+    crate::tables::trace_builder::Traces,
+) {
+    use executor::elf::Elf;
+    use executor::vm::execution::Executor;
+    let elf = asm_elf_bytes(program);
+    let program = Elf::load(&elf).expect("the ELF loads");
+    let logs = Executor::new(&program, Vec::new())
+        .expect("the executor starts")
+        .run()
+        .expect("the program runs")
+        .logs;
+    let mut traces =
+        crate::test_utils::whole_run_traces(&program, &logs, &max_rows).expect("the traces build");
+    block_whir::split_keccak_rnd(
+        &mut traces,
+        16,
+        CutPadding::default(),
+        crate::tables::keccak_rnd::KeccakRndForm::Full,
+    )
+    .expect("the split");
+    (program, elf, traces)
+}
+
 /// ⛔ A CPU table's TIMESTAMP is the verifier's column (main's preprocessed
 /// clock): a table with one timestamp moved, the clock a prover could
-/// otherwise set row by row, is refused.
+/// otherwise set row by row, is refused. Control: the untampered traces.
 #[test]
 fn a_block_with_a_moved_cpu_timestamp_is_refused() {
-    let elf = asm_elf_bytes("all_instructions_64");
-    let format = many_groups();
-    let o = options(MaxRowsConfig::small(), 16);
-    let moved = prove_with(
-        &elf,
-        &format,
-        &o,
-        &Deviations {
-            unchecked_preprocessed: true,
-            tamper_traces: Some(|traces| {
-                let ts = crate::tables::cpu::cols::TIMESTAMP;
-                let table = &mut traces.cpus[1].main_table;
-                let value = *table.get(1, ts);
-                table.set(1, ts, value + Felt::from(4u64));
-            }),
-            ..Default::default()
-        },
-    );
-    assert!(!verify(&moved, &elf, &format));
+    let build = || small_traces("all_instructions_64", MaxRowsConfig::small());
+    let unchecked = Deviations {
+        unchecked_preprocessed: true,
+        ..Default::default()
+    };
+    let at = |tamper: fn(&mut crate::tables::trace_builder::Traces)| {
+        traces_block_accepts_with(build, tamper, MaxRowsConfig::small(), &unchecked)
+    };
+    assert!(at(|_| {}), "the honest traces verify");
+    assert!(!at(|traces| {
+        let ts = crate::tables::cpu::cols::TIMESTAMP;
+        let table = &mut traces.cpus[1].main_table;
+        let value = *table.get(1, ts);
+        table.set(1, ts, value + Felt::from(4u64));
+    }));
 }
 
 /// ⛔ REGISTER's FINI is the halted file (main's final-register pin): a
-/// block whose final register file is another one is refused.
+/// block whose final register file is another one is refused. Control: the
+/// untampered traces.
 #[test]
 fn a_block_with_another_final_register_file_is_refused() {
-    let elf = asm_elf_bytes("all_instructions_64");
-    let format = many_groups();
-    let o = options(MaxRowsConfig::small(), 16);
-    let other = prove_with(
-        &elf,
-        &format,
-        &o,
-        &Deviations {
-            unchecked_preprocessed: true,
-            tamper_traces: Some(|traces| {
-                let fini = crate::tables::register::cols::FINI;
-                let table = &mut traces.register.main_table;
-                let value = *table.get(2, fini);
-                table.set(2, fini, value + Felt::one());
-            }),
-            ..Default::default()
-        },
-    );
-    assert!(!verify(&other, &elf, &format));
+    let build = || small_traces("all_instructions_64", MaxRowsConfig::small());
+    let unchecked = Deviations {
+        unchecked_preprocessed: true,
+        ..Default::default()
+    };
+    let at = |tamper: fn(&mut crate::tables::trace_builder::Traces)| {
+        traces_block_accepts_with(build, tamper, MaxRowsConfig::small(), &unchecked)
+    };
+    assert!(at(|_| {}), "the honest traces verify");
+    assert!(!at(|traces| {
+        let fini = crate::tables::register::cols::FINI;
+        let table = &mut traces.register.main_table;
+        let value = *table.get(2, fini);
+        table.set(2, fini, value + Felt::one());
+    }));
 }
 
-/// ⛔ KECCAK's IS_WH messages need the table that receives them: a block
-/// proved without it (its statement then counts none) is refused on the bus.
-#[test]
-fn a_block_without_its_is_wh_table_is_refused() {
-    let elf = asm_elf_bytes("test_keccak");
-    let format = many_groups();
-    let o = options(MaxRowsConfig::small(), 16);
-    let honest = prove(&elf, &format, &o);
-    assert_eq!(honest.table_counts.is_wh, 1);
-    assert!(verify(&honest, &elf, &format));
-    let short = prove_with(
-        &elf,
-        &format,
-        &o,
-        &Deviations {
-            tamper_traces: Some(|traces| traces.is_whs.clear()),
-            ..Default::default()
-        },
-    );
-    assert_eq!(short.table_counts.is_wh, 0);
-    assert!(!verify(&short, &elf, &format));
-}
-
-/// ⛔ KECCAK's μ is a bit (main's multiplicity fix): a row at μ = −1 would
-/// receive its IS_WH and IS_HALF messages instead of sending them, and could
-/// cancel forged sends. A block with one is refused.
+/// ⛔ KECCAK's μ is a bit (main's multiplicity fix; KECCAK's tables are
+/// KECCAK_W's): a row at μ = −1 would receive its messages instead of sending
+/// them, and could cancel forged sends. A block with one is refused.
 #[test]
 fn a_block_with_a_negative_keccak_multiplicity_is_refused() {
-    let elf = asm_elf_bytes("test_keccak");
-    let format = many_groups();
-    let o = options(MaxRowsConfig::small(), 16);
-    let negative = prove_with(
-        &elf,
-        &format,
-        &o,
-        &Deviations {
-            tamper_traces: Some(|traces| {
-                let mu = crate::tables::keccak::cols::MU;
-                traces.keccaks[0].main_table.set(0, mu, -Felt::one());
-            }),
-            ..Default::default()
-        },
-    );
-    assert!(!verify(&negative, &elf, &format));
+    let build = || small_traces("test_keccak256", MaxRowsConfig::small());
+    let at = |tamper: fn(&mut crate::tables::trace_builder::Traces)| {
+        traces_block_accepts_with(
+            build,
+            tamper,
+            MaxRowsConfig::small(),
+            &Deviations::default(),
+        )
+    };
+    assert!(at(|_| {}), "the honest traces verify");
+    assert!(!at(|traces| {
+        let mu = crate::tables::keccak_w::cols::MU;
+        traces.keccaks[0].main_table.set(0, mu, -Felt::one());
+    }));
 }
 
 /// The default deviations with KECCAK_RND built at the finish
@@ -1487,7 +1449,7 @@ fn a_host_only_build_drains_the_groups_the_prove_commits() {
 
 #[test]
 fn a_streamed_block_with_keccak_chunks_proves_and_verifies() {
-    let elf = asm_elf_bytes("test_keccak");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let proof = prove(&elf, &format, &streamed(MaxRowsConfig::small(), 3, 4));
     assert!(proof.table_counts.keccak_rnd >= 2);
@@ -1509,17 +1471,18 @@ fn a_block_with_keccak256_calls_across_keccak_tables_proves_and_verifies() {
 }
 
 /// The streamed build cuts ECDAS at the run's end like the whole-run build:
-/// test_ecsm_multi's 42 ECDAS steps (64 rows padded) in 16-row tables,
-/// windows of 2^4 cycles; at the default the fourth table, padding rows alone,
-/// is not built.
+/// test_ecrec's ECDAS steps in 16-row tables, windows of 2^4 cycles: 96
+/// tables, as [`ecdas_split_into_chunks_proves_and_verifies`] cuts them (at
+/// the default the tables of padding rows alone are not built).
 #[test]
 fn a_streamed_block_with_ecdas_chunks_proves_and_verifies() {
-    let elf = asm_elf_bytes("test_ecsm_multi");
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
+    let elf = asm_elf_bytes("test_ecrec");
     let format = many_groups();
     let mut o = streamed(MaxRowsConfig::small(), 16, 4);
     o.ecdas_rows_log2 = 4;
     let proof = prove(&elf, &format, &o);
-    assert_eq!(proof.table_counts.ecdas, 3);
+    assert_eq!(proof.table_counts.ecdas, 96);
     assert!(verify(&proof, &elf, &format));
 }
 
@@ -1527,7 +1490,7 @@ fn a_streamed_block_with_ecdas_chunks_proves_and_verifies() {
 /// groups and table counts as keeping them, and the proof verifies.
 #[test]
 fn a_streamed_block_with_dropped_ops_proves_and_verifies() {
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let keep = streamed(MaxRowsConfig::small(), 5, 3);
     let kept = prove(&elf, &format, &keep);
@@ -1565,7 +1528,8 @@ fn shadowed(
 
 /// ★ The shadow regenerator (D-WHIR-NODISK N1) rebuilds every streamed chunk
 /// from a fresh execution of the run and moves no byte: phase A records a
-/// recipe per streamed chunk, each digested as it was committed; phase B
+/// recipe per streamed chunk but a word family's (kept, never recorded),
+/// each digested as it was committed; phase B
 /// regenerates every one with no mismatch, failure or miss, and plans them in
 /// group order and rest first; the proof has the partition of the prove
 /// without the shadow, verifies, and its bytes are equal under the
@@ -1574,9 +1538,13 @@ fn shadowed(
 #[test]
 fn the_shadow_regenerates_every_streamed_chunk_and_moves_no_byte() {
     let format = many_groups();
-    for name in ["test_keccak_multi"] {
+    for name in ["test_keccak256"] {
         let elf = asm_elf_bytes(name);
-        for (workers, drop_ops) in [(0, false), (3, true)] {
+        // The word families' chunks are kept (no regenerator cuts one): the
+        // hand-out's count of them, taken where the ops are dropped (the
+        // hand-out is the same in both arms).
+        let mut words: Option<(usize, usize)> = None;
+        for (workers, drop_ops) in [(3, true), (0, false)] {
             let mut o = streamed(MaxRowsConfig::small(), 5, 3);
             o.layout_workers = workers;
             o.drop_streamed_ops = drop_ops;
@@ -1595,11 +1563,17 @@ fn the_shadow_regenerates_every_streamed_chunk_and_moves_no_byte() {
             let at = format!("{name}, {workers} layout threads, ops dropped {drop_ops}");
             let r = stamps.regen.as_ref().expect("the shadow's readout");
             let lines = r.lines.join("\n");
-            let streamed = stamps.streamed.1;
+            let (all, words) = *words
+                .get_or_insert_with(|| (plain_stamps.streamed.1, kept_word_chunks(&plain_stamps)));
+            assert_eq!(stamps.streamed.1, all, "{at}: the hand-out");
+            let streamed = all - words;
             assert!(streamed > 0, "{at}: nothing streamed");
             assert_eq!(r.recipes, streamed, "{at}: a recipe a chunk\n{lines}");
             assert_eq!(r.digested, streamed, "{at}: every recipe digested\n{lines}");
-            assert_eq!(r.stray, 0, "{at}\n{lines}");
+            assert_eq!(
+                r.stray, words,
+                "{at}: a word chunk's digest finds no recipe\n{lines}"
+            );
             assert_eq!(r.regenerated, streamed, "{at}: every chunk\n{lines}");
             assert_eq!(
                 (r.mismatches, r.failed, r.missing),
@@ -1635,7 +1609,7 @@ fn the_shadow_regenerates_every_streamed_chunk_and_moves_no_byte() {
 #[test]
 fn a_wrong_regeneration_is_reported_never_proved() {
     use crate::tables::trace_builder::StreamTable;
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let o = streamed(MaxRowsConfig::small(), 5, 3);
     for table in [StreamTable::Cpu, StreamTable::MemwRegister] {
@@ -1665,7 +1639,7 @@ fn a_wrong_regeneration_is_reported_never_proved() {
 /// without it.
 #[test]
 fn the_shadow_stays_off_where_it_cannot_rebuild_the_chunks() {
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let mut wide = streamed(MaxRowsConfig::small(), 5, 3);
     wide.gpack = false;
@@ -1684,7 +1658,7 @@ fn the_shadow_stays_off_where_it_cannot_rebuild_the_chunks() {
 /// and both proofs verify. Run alone for the bytes.
 #[test]
 fn closing_ahead_of_bitwise_moves_no_byte() {
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let mut o = streamed(MaxRowsConfig::small(), 5, 3);
     o.layout_workers = 3;
@@ -1784,7 +1758,7 @@ mod phase_b_in_any_order_proves_the_same_bytes {
 
     fn check_proof(order: Option<Order>, overlap: PhaseBOverlap) {
         static BASELINE: std::sync::OnceLock<BlockWhirProof> = std::sync::OnceLock::new();
-        let elf = asm_elf_bytes("test_keccak_multi");
+        let elf = asm_elf_bytes("test_keccak256");
         let format = many_groups();
         let in_order = BASELINE.get_or_init(|| {
             let proof = prove_order(&elf, &format, None, Off).expect("prove");
@@ -1805,7 +1779,7 @@ mod phase_b_in_any_order_proves_the_same_bytes {
     }
 
     fn check_invalid(order: Order, overlap: PhaseBOverlap) {
-        let elf = asm_elf_bytes("test_keccak_multi");
+        let elf = asm_elf_bytes("test_keccak256");
         let format = many_groups();
         assert!(prove_order(&elf, &format, Some(order), overlap).is_err());
     }
@@ -1847,7 +1821,7 @@ mod phase_b_in_any_order_proves_the_same_bytes {
 /// verifies; off, the order is the prove's own.
 #[test]
 fn phase_b_many_first_proves_the_same_bytes() {
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let mut o = streamed(MaxRowsConfig::small(), 5, 3);
     o.layout_workers = 3;
@@ -1907,7 +1881,7 @@ fn phase_b_many_first_proves_the_same_bytes() {
 #[test]
 fn phase_b_overlap_failures_are_the_proves_error_and_a_refusal_turns_it_serial() {
     use stark::multilinear_block::OverlapFaults;
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let mut o = streamed(MaxRowsConfig::small(), 5, 3);
     o.phase_b_overlap = stark::multilinear_block::PhaseBOverlap::On;
@@ -2187,7 +2161,7 @@ fn phase_b_overlap_openings_draw_background_streams() {
         math_cuda::stream_class::setting().split(),
         "run with LAMBDA_VM_STREAM_CLASSES unset or priority"
     );
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let mut format = many_groups();
     // Codewords of 2^16 and more: the card's, not the host's.
     format.zf.whir_stack = StackVars::new(14).expect("a valid stack");
@@ -2249,7 +2223,7 @@ fn phase_b_overlap_openings_draw_background_streams() {
 #[ignore = "box: needs a card"]
 fn pinned_openings_read_back_through_pinned_staging() {
     use stark::multilinear_block::PhaseBOverlap::{On, Pinned};
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let mut format = many_groups();
     // Codewords of 2^16 and more: the card's, not the host's.
     format.zf.whir_stack = StackVars::new(14).expect("a valid stack");
@@ -2298,6 +2272,19 @@ fn pinned_openings_read_back_through_pinned_staging() {
     if crypto::grinding::deterministic() {
         assert_eq!(bytes(&pinned_proof), bytes(&on_proof), "the proof");
     }
+}
+
+/// The word families' chunks a streamed prove handed out (counted where its
+/// ops are dropped): kept, never recorded or dropped, as no regenerator cuts
+/// one. At least one, or a test excluding them would exclude nothing.
+fn kept_word_chunks(stamps: &block_whir::BlockStamps) -> usize {
+    let handout = &stamps.windows.handout;
+    let words = crate::tables::trace_builder::StreamTable::WORDS
+        .iter()
+        .map(|t| handout.chunks[t.position()])
+        .sum();
+    assert!(words > 0, "no word family chunk handed out");
+    words
 }
 
 /// A streamed prove under live regeneration `mode`, with `deviations`: its
@@ -2390,7 +2377,8 @@ fn a_hang_bound_is_ten_plain_proves_and_at_least_ten_minutes() {
 }
 
 /// ★ Live regeneration moves no byte (D-WHIR-NODISK N2): with `always` every
-/// streamed chunk is dropped after its group's commit and rebuilt in phase B —
+/// streamed chunk but a word family's (kept, never recorded) is dropped after
+/// its group's commit and rebuilt in phase B —
 /// with each group's openings beside the next group's argue too (phase B's
 /// overlap, and pinned) — and `auto` armed from the start (a target of 0)
 /// drops them all too; the proof is the one regeneration off proves, with the
@@ -2400,7 +2388,7 @@ fn a_hang_bound_is_ten_plain_proves_and_at_least_ten_minutes() {
 fn live_regeneration_proves_the_same_bytes() {
     use crate::block_whir::regen::RegenMode;
     use stark::multilinear_block::PhaseBOverlap::{Off, On, Pinned};
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let bytes = |p: &BlockWhirProof| {
         rkyv::to_bytes::<rkyv::rancor::Error>(p)
@@ -2411,7 +2399,7 @@ fn live_regeneration_proves_the_same_bytes() {
         regenerated(&elf, &format, RegenMode::Off, finish_keccak_rnd()).expect("prove");
     assert!(plain_stamps.regen.is_none());
     assert!(plain_stamps.drops.is_none(), "{:?}", plain_stamps.drops);
-    let streamed = plain_stamps.streamed.1;
+    let streamed = plain_stamps.streamed.1 - kept_word_chunks(&plain_stamps);
     assert!(streamed > 0);
     for (what, mode, target, overlap) in [
         ("always", RegenMode::Always, None, Off),
@@ -2516,7 +2504,7 @@ fn live_regeneration_proves_the_same_bytes() {
 #[test]
 fn a_block_proves_at_the_hosts_memory_target() {
     use crate::block_whir::regen::RegenMode;
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let (plain, _) =
         regenerated(&elf, &format, RegenMode::Off, Deviations::default()).expect("prove");
@@ -2567,7 +2555,7 @@ fn the_real_memory_guard_arms_where_the_pool_hides_the_host() {
         24,
         "the knob was read already"
     );
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let before = block_whir::host_real_bytes_now();
     let target = before + (16u64 << 30);
@@ -2609,7 +2597,7 @@ fn the_real_memory_guard_arms_where_the_pool_hides_the_host() {
 #[test]
 fn without_live_regeneration_every_table_is_held() {
     use crate::block_whir::regen::RegenMode;
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let bytes = |p: &BlockWhirProof| {
         rkyv::to_bytes::<rkyv::rancor::Error>(p)
@@ -2654,7 +2642,7 @@ fn without_live_regeneration_every_table_is_held() {
 #[test]
 fn a_hand_off_at_the_walk_arms_live_regeneration_and_moves_no_byte() {
     use crate::block_whir::regen::RegenMode;
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let bytes = |p: &BlockWhirProof| {
         rkyv::to_bytes::<rkyv::rancor::Error>(p)
@@ -2714,7 +2702,7 @@ fn a_hand_off_at_the_walk_arms_live_regeneration_and_moves_no_byte() {
 #[test]
 fn a_regenerator_up_before_the_drops_proves_the_same_bytes() {
     use crate::block_whir::regen::RegenMode;
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let bytes = |p: &BlockWhirProof| {
         rkyv::to_bytes::<rkyv::rancor::Error>(p)
@@ -2753,7 +2741,7 @@ fn a_regenerator_up_before_the_drops_proves_the_same_bytes() {
 #[test]
 fn an_early_regenerator_never_hangs_a_failed_phase_a() {
     use crate::block_whir::regen::RegenMode;
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -2789,7 +2777,7 @@ fn an_early_regenerator_never_hangs_a_failed_phase_a() {
 #[test]
 fn live_regeneration_refuses_what_it_did_not_rebuild() {
     use crate::block_whir::regen::{LiveFaults, RegenMode};
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let reversed: fn(usize) -> Vec<usize> = |n| (0..n).rev().collect();
     type Order = Option<fn(usize) -> Vec<usize>>;
@@ -2881,7 +2869,7 @@ fn live_regeneration_refuses_what_it_did_not_rebuild() {
 #[test]
 fn one_byte_windows_take_each_class_in_its_order() {
     use crate::block_whir::regen::RegenMode;
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let started = std::time::Instant::now();
     let (plain, _) =
@@ -2934,14 +2922,15 @@ fn one_byte_windows_take_each_class_in_its_order() {
 #[test]
 fn a_mixed_boundary_group_drops_one_class_only() {
     use crate::block_whir::regen::RegenMode;
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let mut format = many_groups();
     format.zf.whir_stack = StackVars::new(24).expect("a valid stack");
     let started = std::time::Instant::now();
     let (plain, plain_stamps) =
         regenerated(&elf, &format, RegenMode::Off, Deviations::default()).expect("prove");
     let bound = hang_bound(started.elapsed());
-    let streamed = plain_stamps.streamed.1;
+    // Every streamed chunk but the word families' (kept).
+    let streamed = plain_stamps.streamed.1 - kept_word_chunks(&plain_stamps);
     let (tx, rx) = std::sync::mpsc::channel();
     {
         let elf = elf.clone();
@@ -2981,7 +2970,7 @@ fn a_mixed_boundary_group_drops_one_class_only() {
 #[test]
 fn the_rest_regenerator_refuses_what_it_did_not_rebuild() {
     use crate::block_whir::regen::{LiveFaults, RegenMode};
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let cases: [(&str, LiveFaults, &str); 3] = [
         (
@@ -3206,7 +3195,7 @@ fn bitwise_from_tables_commits_bitwise_lasts_tables_and_verifies() {
 /// verify under the unchanged verifier. The default is the knob on.
 #[test]
 fn pages_first_moves_the_partition_and_verifies() {
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let mut o = streamed(MaxRowsConfig::small(), 5, 3);
     o.layout_workers = 3;
@@ -3283,7 +3272,7 @@ fn pages_first_moves_the_partition_and_verifies() {
 /// unchanged verifier. The default is the knob on.
 #[test]
 fn keccak_rnd_first_is_the_default_moves_the_partition_and_verifies() {
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let mut o = streamed(MaxRowsConfig::small(), 5, 3);
     o.layout_workers = 3;
@@ -3360,7 +3349,7 @@ fn keccak_rnd_first_is_the_default_moves_the_partition_and_verifies() {
 /// takes the early path.
 #[test]
 fn the_rest_airs_built_beside_prove_the_same_bytes() {
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let mut o = streamed(MaxRowsConfig::small(), 5, 3);
     o.layout_workers = 3;
@@ -3459,7 +3448,7 @@ fn more_walkers_prove_the_same_bytes() {
 /// proof.
 #[test]
 fn an_early_keccak_rnd_table_laid_out_with_another_air_is_refused() {
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let mut o = streamed(MaxRowsConfig::small(), 5, 3);
     o.layout_workers = 3;
@@ -3611,16 +3600,17 @@ fn a_partition_over_the_group_maximum_is_refused() {
 }
 
 /// ★ The prover refuses a partition over the group maximum instead of
-/// proving a block the verifier refuses: the whole-run path with the
-/// verifier's own error, the streamed one as its groups close, saying how far
-/// the block got (the group that went over, not a total).
+/// proving a block the verifier refuses: as its groups close, saying how far
+/// the block got (the group that went over, not a total), at small windows
+/// and at the production window; the verifier refuses the honest proof under
+/// the tighter maximum.
 #[test]
 fn the_prover_refuses_a_partition_over_the_group_maximum() {
     let elf = asm_elf_bytes("all_instructions_64");
     let format = many_groups();
-    for (opts, streaming) in [
-        (streamed(MaxRowsConfig::small(), 16, 3), true),
-        (options(MaxRowsConfig::small(), 16), false),
+    for opts in [
+        streamed(MaxRowsConfig::small(), 16, 3),
+        options(MaxRowsConfig::small(), 16),
     ] {
         let proof = prove(&elf, &format, &opts);
         let n = proof.groups.len();
@@ -3645,38 +3635,36 @@ fn the_prover_refuses_a_partition_over_the_group_maximum() {
         else {
             panic!("the verifier did not refuse {n} groups");
         };
-        if streaming {
-            assert_eq!(
-                prover,
-                format!(
-                    "a block takes at most {} groups; this one reached {n} as its groups close",
-                    n - 1
-                )
-            );
-        } else {
-            assert_eq!(prover, verifier);
-        }
+        assert_eq!(
+            verifier,
+            format!("{n} groups — a block takes at most {}", n - 1)
+        );
+        assert_eq!(
+            prover,
+            format!(
+                "a block takes at most {} groups; this one reached {n} as its groups close",
+                n - 1
+            )
+        );
     }
 }
 
-/// The AIR set the block verifier builds under `memory` and `registers` over
-/// `all_instructions_64`, one table of every chunked family, with the pinned
-/// format's table forms (and, under the word format, one table of every
-/// landed call-table kind), and the names of the tables the format adds.
+/// The AIR set the block verifier builds under the word memory format and
+/// `registers` over `all_instructions_64`, one table of every chunked family,
+/// with the pinned format's table forms and one table of every landed
+/// call-table kind, and the names of the tables the word format adds.
 fn census_air_set(
-    memory: crate::tables::fused_memory::MemoryFormat,
     registers: crate::tables::register::RegisterFormat,
 ) -> (crate::VmAirs, Vec<String>) {
-    use crate::tables::fused_memory::MemoryFormat;
     let elf = asm_elf_bytes("all_instructions_64");
     let program = executor::elf::Elf::load(&elf).expect("the ELF loads");
     let opts = ProofOptions::default_test_options();
     let counts = crate::TableCounts {
         cpu: 1,
         lt: 1,
-        memw: 1,
-        memw_aligned: 1,
-        load: 1,
+        memw: 0,
+        memw_aligned: 0,
+        load: 0,
         mul: 1,
         dvrm: 1,
         shift: 1,
@@ -3684,7 +3672,7 @@ fn census_air_set(
         memw_register: 1,
         eq: 1,
         bytewise: 1,
-        store: 1,
+        store: 0,
         cpu32: 1,
         keccak: 1,
         keccak_rnd: 1,
@@ -3705,49 +3693,40 @@ fn census_air_set(
     .expect("pages");
     let inputs =
         crate::BlockAirInputs::new(&opts, &program, vec![1 << 10], &[]).expect("the AIR inputs");
-    // The AIR set the block verifier builds under a memory format, with the
-    // pinned format's table forms and the given register format: each AIR's
-    // name, interactions a row and longest message.
+    // The AIR set the block verifier builds, with the pinned format's table
+    // forms and the given register format.
     let pinned = BlockFormat::pinned();
     let mut airs = crate::block_airs(
         &program,
         &opts,
-        &pages,
         &counts,
         &inputs,
         pinned.keccak_rnd,
-        pinned.memw_aligned,
         registers,
         pinned.ecdas,
     );
-    let held: Vec<String> = match memory {
-        MemoryFormat::Split => Vec::new(),
-        MemoryFormat::Words => {
-            airs.with_word_memory(&opts, [1; 7], &pages)
-                .expect("the word tables");
-            // Every landed call-table kind, one table each: the call
-            // tables are word-format tables of the same block-wide LogUp.
-            let calls: Vec<(crate::call_tables::CallTable, usize)> =
-                crate::call_tables::CallTable::ALL
-                    .into_iter()
-                    .filter(|kind| kind.landed())
-                    .map(|kind| (kind, 1))
-                    .collect();
-            assert!(!calls.is_empty(), "landed call-table kinds");
-            airs.with_call_tables(&opts, &calls)
-                .expect("the call tables");
-            block_whir::WORD_TABLES
-                .iter()
-                .map(|family| format!("{family}[0]"))
-                .chain([
-                    format!("{}[0]", crate::tables::keccak_w::NAME),
-                    format!("{}[0]", crate::tables::copy_w::NAME),
-                    format!("{}[0]", crate::tables::ecrec_w::NAME),
-                ])
-                .chain(calls.iter().map(|(kind, _)| format!("{}[0]", kind.name())))
-                .collect()
-        }
-    };
+    airs.with_word_memory(&opts, [1; 7], &pages)
+        .expect("the word tables");
+    // Every landed call-table kind, one table each: the call tables are
+    // word-format tables of the same block-wide LogUp.
+    let calls: Vec<(crate::call_tables::CallTable, usize)> = crate::call_tables::CallTable::ALL
+        .into_iter()
+        .filter(|kind| kind.landed())
+        .map(|kind| (kind, 1))
+        .collect();
+    assert!(!calls.is_empty(), "landed call-table kinds");
+    airs.with_call_tables(&opts, &calls)
+        .expect("the call tables");
+    let held = block_whir::WORD_TABLES
+        .iter()
+        .map(|family| format!("{family}[0]"))
+        .chain([
+            format!("{}[0]", crate::tables::keccak_w::NAME),
+            format!("{}[0]", crate::tables::copy_w::NAME),
+            format!("{}[0]", crate::tables::ecrec_w::NAME),
+        ])
+        .chain(calls.iter().map(|(kind, _)| format!("{}[0]", kind.name())))
+        .collect();
     (airs, held)
 }
 
@@ -3759,16 +3738,12 @@ fn census_air_set(
 /// (len + 1)(|supp| − 1)/|F| with len the longest bus message and |F| = p³, a
 /// committed word decoding to one codeword.
 ///
-/// - Under the split and fused memory formats len is 208: KECCAK's sponge link
-///   between two rows of one Keccak-256 call, 207 values and the bus id (204
-///   before it, the round chip's state messages). 136.766 bits at 1024 groups,
-///   140.766 at 64.
-/// - Under the word memory format len is 217: KECCAK_W's sponge link, which
-///   carries KECCAK's 207 values plus the call's input offset and the eight
-///   bytes of the word two blocks share. 136.705 bits at 1024 groups, 140.705
-///   at 64. Every other AIR of the word set carries at most 208.
+/// Under the word memory format len is 217: KECCAK_W's sponge link, which
+/// carries KECCAK's 207 values plus the call's input offset and the eight
+/// bytes of the word two blocks share. 136.705 bits at 1024 groups, 140.705
+/// at 64. Every other AIR of the word set carries at most 208.
 ///
-/// The census reads both constants from each format's AIRs, so a wider AIR or
+/// The census reads both constants from the format's AIRs, so a wider AIR or
 /// a larger maximum fails here before it moves a figure. The word set holds
 /// one table of every landed call-table kind (SHA-256, the 256-bit
 /// arithmetic and the field calls), so a wider call table fails here too. It holds under both
@@ -3778,21 +3753,19 @@ fn census_air_set(
 /// MEMW_W and the word chips in their chips' places.
 #[test]
 fn block_wide_logup_at_the_group_maximum_is_pinned() {
-    use crate::tables::fused_memory::MemoryFormat;
     let pinned = BlockFormat::pinned();
-    let census = |memory: MemoryFormat, registers| -> Vec<(String, usize, usize)> {
-        let (airs, held) = census_air_set(memory, registers);
+    let census = |registers| -> Vec<(String, usize, usize)> {
+        let (airs, held) = census_air_set(registers);
         let refs = airs.air_refs();
         for table in &held {
             assert!(
                 refs.iter().any(|air| air.name() == *table),
-                "the {memory:?} census holds {table}"
+                "the census holds {table}"
             );
         }
-        assert_eq!(
+        assert!(
             refs.iter().any(|air| air.name().starts_with("PAGE_W:")),
-            memory == MemoryFormat::Words,
-            "PAGE_W under {memory:?}"
+            "PAGE_W"
         );
         refs.iter()
             .map(|air| {
@@ -3810,15 +3783,7 @@ fn block_wide_logup_at_the_group_maximum_is_pinned() {
         pinned.registers,
         crate::tables::register::RegisterFormat::Tokens32,
     ] {
-        for memory in std::iter::once(MemoryFormat::Split) {
-            assert_eq!(
-                most(&census(memory, registers)),
-                (1475, 208),
-                "the census under the {memory:?} memory format, {registers:?}: fractions a \
-                 row, message length"
-            );
-        }
-        let words = census(MemoryFormat::Words, registers);
+        let words = census(registers);
         assert_eq!(
             most(&words),
             (1475, 217),
@@ -3841,13 +3806,6 @@ fn block_wide_logup_at_the_group_maximum_is_pinned() {
         let field_log2 = 3.0 * (0xFFFF_FFFF_0000_0001u64 as f64).log2();
         field_log2 - ((len as f64 + 1.0) * (support - 1.0)).log2()
     };
-    // Split and fused.
-    assert_eq!(
-        format!("{:.3}", bits(block_whir::BLOCK_MAX_GROUPS, 208)),
-        "136.766"
-    );
-    assert_eq!(format!("{:.3}", bits(64, 208)), "140.766");
-    // Words.
     assert_eq!(
         format!("{:.3}", bits(block_whir::BLOCK_MAX_GROUPS, 217)),
         "136.705"
@@ -3866,7 +3824,6 @@ fn block_wide_logup_at_the_group_maximum_is_pinned() {
 /// the AIRs, so a new receiver cannot be missed by a list kept by hand.
 #[test]
 fn every_ecall_receiver_of_the_word_set_takes_its_own_numbers() {
-    use crate::tables::fused_memory::MemoryFormat;
     use crate::tables::types::{BusId, FE};
     use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
@@ -3875,7 +3832,7 @@ fn every_ecall_receiver_of_the_word_set_takes_its_own_numbers() {
         pinned.registers,
         crate::tables::register::RegisterFormat::Tokens32,
     ] {
-        let (airs, held) = census_air_set(MemoryFormat::Words, registers);
+        let (airs, held) = census_air_set(registers);
         let refs = airs.air_refs();
         for table in &held {
             assert!(
@@ -4146,18 +4103,18 @@ fn the_prepared_set_is_decode_and_the_dense_pages() {
         },
     ];
     let opts = ProofOptions::default_test_options();
-    let airs = crate::VmAirs::new(
+    let mut airs = crate::VmAirs::new(
         &program,
         &opts,
         false,
-        &configs,
         &counts,
         &vec![4; counts.cpu],
         None,
         true,
-        None,
         crate::test_utils::halted_register_commitment(&opts, &program, &[]).preprocessed(),
     );
+    airs.with_word_memory_at(&opts, [0; 7], &configs, one_group().page_run_log2)
+        .expect("the page tables");
     let prepared =
         block_whir::prepared_tables(&airs, &configs, &one_group()).expect("the prepared set");
     let refs = airs.air_refs();
@@ -4165,19 +4122,19 @@ fn the_prepared_set_is_decode_and_the_dense_pages() {
         .iter()
         .position(|air| air.name() == "DECODE")
         .expect("a DECODE");
-    let first_page = refs.len() - airs.pages.len() - {
-        // The tables after the pages, in `air_refs` order.
-        airs.memw_registers.len()
-            + airs.eqs.len()
-            + airs.bytewises.len()
-            + airs.stores.len()
-            + airs.cpu32s.len()
-    };
+    let first_page = block_whir::first_page_index(&airs).expect("the page tables");
+    assert_eq!(
+        refs.len(),
+        first_page + airs.pages.len() + {
+            // The tables after the pages, in `air_refs` order.
+            airs.memw_registers.len() + airs.eqs.len() + airs.bytewises.len() + airs.cpu32s.len()
+        }
+    );
     let tables: Vec<usize> = prepared.iter().map(|(t, _)| *t).collect();
     assert_eq!(tables, vec![decode, first_page + 1]);
     assert_eq!(
         prepared[1].1,
-        crate::tables::page::preprocessed_columns(&configs[1])
+        crate::tables::page_w::preprocessed_columns(&configs[1])
     );
 }
 
@@ -4236,13 +4193,7 @@ fn the_statement_bytes_are_what_absorb_block_appends() {
     let frame = block_whir::block_frame(proof.statement(), &elf, &opts, &format).expect("frame");
     let digest = crate::statement::elf_digest(&elf);
     let tag = block_whir::block_statement_tag(&format.zf.base);
-    let bytes = block_whir::block_statement_bytes(
-        proof.statement(),
-        &tag,
-        &digest,
-        &frame.config,
-        format.memory,
-    );
+    let bytes = block_whir::block_statement_bytes(proof.statement(), &tag, &digest, &frame.config);
     let (a, b) = {
         type H = multilinear::whir_hash::KeccakWhir;
         type T = DefaultTranscript<E, <H as multilinear::whir_hash::WhirHash>::Transcript>;
@@ -4253,7 +4204,7 @@ fn the_statement_bytes_are_what_absorb_block_appends() {
             &elf,
             &proof.public_output,
             &proof.table_counts,
-            &[],
+            &block_whir::fused_statement_words(proof.word_memory, &proof.call_tables),
             proof.num_private_input_pages,
             &proof.runtime_page_ranges,
             &proof.table_num_vars,
@@ -4622,7 +4573,6 @@ fn the_tables_after_two_ecrec_tables_keep_their_places() {
     use executor::elf::Elf;
     let elf = asm_elf_bytes("poc_rodata_commit");
     let program = Elf::load(&elf).expect("load the ELF");
-    let page_configs = crate::tables::trace_builder::Traces::page_configs_from_elf(&program);
     let mut counts = chunked_counts();
     (counts.ecrec, counts.blake3, counts.is_wh) = (2, 1, 1);
     block_whir::validate_block_counts(&counts).expect("a block takes two ECREC tables");
@@ -4630,12 +4580,10 @@ fn the_tables_after_two_ecrec_tables_keep_their_places() {
         &program,
         &ProofOptions::default_test_options(),
         false,
-        &page_configs,
         &counts,
         &vec![4; counts.cpu],
         None,
         true,
-        None,
         crate::test_utils::halted_register_commitment(
             &ProofOptions::default_test_options(),
             &program,
@@ -5328,18 +5276,15 @@ fn chunked_table_ranges_name_the_chunked_airs() {
     use executor::elf::Elf;
     let elf = asm_elf_bytes("poc_rodata_commit");
     let program = Elf::load(&elf).expect("load the ELF");
-    let page_configs = crate::tables::trace_builder::Traces::page_configs_from_elf(&program);
     let counts = chunked_counts();
     let airs = crate::VmAirs::new(
         &program,
         &ProofOptions::default_test_options(),
         false,
-        &page_configs,
         &counts,
         &vec![4; counts.cpu],
         None,
         true,
-        None,
         crate::test_utils::halted_register_commitment(
             &ProofOptions::default_test_options(),
             &program,
@@ -5372,17 +5317,21 @@ fn chunked_table_ranges_name_the_chunked_airs() {
     }
 }
 
-/// ECDAS cut into tables of 2^4 rows: test_ecsm_multi's 42 double/add steps
-/// (calls k = 1, 5, 0xABCDEF) over three tables at the default (the fourth,
-/// padding rows alone, is not built), the 0xABCDEF call through all three;
-/// their bus sums add up to the whole table's.
+/// ECDAS cut into tables of 2^4 rows: test_ecrec's three calls' double/add
+/// steps over 96 tables at the default (the tables of padding rows alone, up
+/// to the power of two, are not built), each call through many; their bus
+/// sums add up to the whole table's.
 #[test]
 fn ecdas_split_into_chunks_proves_and_verifies() {
-    let elf = asm_elf_bytes("test_ecsm_multi");
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
+    let elf = asm_elf_bytes("test_ecrec");
     let mut o = options(MaxRowsConfig::default(), 16);
     o.ecdas_rows_log2 = 4;
     let proof = prove(&elf, &many_groups(), &o);
-    assert_eq!(proof.table_counts.ecdas, 3, "42 rows in 16-row tables");
+    assert_eq!(
+        proof.table_counts.ecdas, 96,
+        "test_ecrec's steps in 16-row tables"
+    );
     assert!(verify(&proof, &elf, &many_groups()));
     // The production cut leaves the same program one table.
     let one = prove(&elf, &many_groups(), &options(MaxRowsConfig::default(), 16));
@@ -5409,13 +5358,9 @@ fn split_traces(
         .run()
         .expect("the program runs")
         .logs;
-    let mut traces = crate::tables::trace_builder::Traces::from_elf_and_logs(
-        &program,
-        &logs,
-        &MaxRowsConfig::default(),
-        &[],
-    )
-    .expect("the traces build");
+    let mut traces =
+        crate::test_utils::whole_run_traces(&program, &logs, &MaxRowsConfig::default())
+            .expect("the traces build");
     block_whir::split_keccak_rnd(
         &mut traces,
         16,
@@ -5427,20 +5372,21 @@ fn split_traces(
     (program, elf, traces)
 }
 
-/// test_ecsm_multi's traces with ECDAS cut at 16 rows, built once.
-fn ecsm_multi_split() -> (
+/// test_ecrec's traces with ECDAS cut at 2^8 rows, padded to the whole run's
+/// power of two (six tables of steps, two of padding), built once.
+fn ecrec_split() -> (
     executor::elf::Elf,
     Vec<u8>,
     crate::tables::trace_builder::Traces,
 ) {
-    split_traces("test_ecsm_multi", |traces| {
+    split_traces("test_ecrec", |traces| {
         block_whir::split_ecdas(
             traces,
-            4,
+            8,
             CutPadding::WholeRun,
             crate::tables::ecdas::EcdasForm::Bytes,
         );
-        assert_eq!(traces.ecdases.len(), 4);
+        assert_eq!(traces.ecdases.len(), 8);
     })
 }
 
@@ -5455,6 +5401,25 @@ fn traces_block_accepts(
     ),
     tamper: impl Fn(&mut crate::tables::trace_builder::Traces),
 ) -> bool {
+    traces_block_accepts_with(
+        build,
+        tamper,
+        MaxRowsConfig::default(),
+        &Deviations::default(),
+    )
+}
+
+/// [`traces_block_accepts`] at `max_rows` under `deviations`.
+fn traces_block_accepts_with(
+    build: impl Fn() -> (
+        executor::elf::Elf,
+        Vec<u8>,
+        crate::tables::trace_builder::Traces,
+    ),
+    tamper: impl Fn(&mut crate::tables::trace_builder::Traces),
+    max_rows: MaxRowsConfig,
+    deviations: &Deviations,
+) -> bool {
     let format = many_groups();
     let (program, elf, mut traces) = build();
     tamper(&mut traces);
@@ -5464,8 +5429,8 @@ fn traces_block_accepts(
         &mut traces,
         &ProofOptions::default_test_options(),
         &format,
-        &options(MaxRowsConfig::default(), 16),
-        &Deviations::default(),
+        &options(max_rows, 16),
+        deviations,
         false,
         &|_, _| {},
         &mut Default::default(),
@@ -5478,18 +5443,18 @@ fn traces_block_accepts(
     }
 }
 
-/// Whether test_ecsm_multi's split traces, after `tamper`, prove into a block
+/// Whether test_ecrec's split traces, after `tamper`, prove into a block
 /// the verifier accepts.
 fn split_block_accepts(tamper: impl Fn(&mut crate::tables::trace_builder::Traces)) -> bool {
-    traces_block_accepts(ecsm_multi_split, tamper)
+    traces_block_accepts(ecrec_split, tamper)
 }
 
 /// ★ A call split across ECDAS tables is held together by the Ecdas bus alone,
 /// keyed by the call's timestamp and the step's `(round, op)`.
 ///
-/// - Control: two whole rows swapped between table 0 and table 1 (a step of
-///   the 5·G call and a step of the 0xABCDEF call) is the same multiset of
-///   rows, and verifies.
+/// - Control: two whole rows swapped between table 0 and a later table (a
+///   step of test_ecrec's first call and a step of another call) is the same
+///   multiset of rows, and verifies.
 /// - Negative: the same two rows swap only their timestamps, so each claims
 ///   the other's call. No constraint and no range check reads the timestamp,
 ///   and both rows have `NEXT_OP = 0` (their `Bit` sends are off): only the
@@ -5499,34 +5464,37 @@ fn split_block_accepts(tamper: impl Fn(&mut crate::tables::trace_builder::Traces
 /// negative verifies — the call key is what refuses it.
 #[test]
 fn a_split_ecdas_call_is_keyed_on_the_bus() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     use crate::tables::ecdas::cols;
     use crate::tables::types::FE;
-    let (a, b) = {
-        let (_, _, traces) = ecsm_multi_split();
-        let next_op_off =
-            |t: usize, r: usize| *traces.ecdases[t].main_table.get(r, cols::NEXT_OP) == FE::zero();
+    let (a, (tb, b)) = {
+        let (_, _, traces) = ecrec_split();
+        // A live step whose `Bit` sends are off.
+        let step = |t: usize, r: usize| {
+            let m = &traces.ecdases[t].main_table;
+            *m.get(r, cols::NEXT_OP) == FE::zero() && *m.get(r, cols::MU) == FE::one()
+        };
         let ts = |t: usize, r: usize| {
             (
                 *traces.ecdases[t].main_table.get(r, cols::TIMESTAMP_0),
                 *traces.ecdases[t].main_table.get(r, cols::TIMESTAMP_1),
             )
         };
-        let a = (0..3).find(|&r| next_op_off(0, r)).expect("a 5·G step");
-        let b = (0..16)
-            .find(|&r| next_op_off(1, r))
-            .expect("a 0xABCDEF step");
-        assert_ne!(ts(0, a), ts(1, b), "two different calls");
-        assert_eq!(*traces.ecdases[0].main_table.get(a, cols::MU), FE::one());
-        assert_eq!(*traces.ecdases[1].main_table.get(b, cols::MU), FE::one());
+        let rows = traces.ecdases[0].main_table.height;
+        let a = (0..rows).find(|&r| step(0, r)).expect("a first-call step");
+        let b = (1..traces.ecdases.len())
+            .flat_map(|t| (0..rows).map(move |r| (t, r)))
+            .find(|&(t, r)| step(t, r) && ts(t, r) != ts(0, a))
+            .expect("a step of another call in a later table");
         (a, b)
     };
     let swap = |cols_to_swap: Vec<usize>| {
         move |t: &mut crate::tables::trace_builder::Traces| {
             for &col in &cols_to_swap {
                 let x = *t.ecdases[0].main_table.get(a, col);
-                let y = *t.ecdases[1].main_table.get(b, col);
+                let y = *t.ecdases[tb].main_table.get(b, col);
                 t.ecdases[0].main_table.set(a, col, y);
-                t.ecdases[1].main_table.set(b, col, x);
+                t.ecdases[tb].main_table.set(b, col, x);
             }
         }
     };
@@ -5541,7 +5509,7 @@ fn a_split_ecdas_call_is_keyed_on_the_bus() {
         "a continuation row reattached to another call must be refused"
     );
     println!(
-        "BLOCK WHIR ECDAS SPLIT NEGATIVE: table 0 row {a} and table 1 row {b} swapped calls, refused"
+        "BLOCK WHIR ECDAS SPLIT NEGATIVE: table 0 row {a} and table {tb} row {b} swapped calls, refused"
     );
 }
 
@@ -5666,23 +5634,29 @@ fn ecrec_chains_swapped_between_keys_are_refused() {
     println!("BLOCK WHIR ECREC SWAP NEGATIVE: swapped chains, refused");
 }
 
-/// ★ COPY cut inside a call: test_copy_ecalls' 17 COPY rows (a 21-byte
-/// memcpy's seven, a memset's four, a zero-length call, an overlapping
-/// two-byte copy and a three-byte `write`) at one, two and four rows a table:
-/// 17, 9 and 5 tables at the default (the tables of padding rows alone are not
+/// ★ COPY cut inside a call: test_copy_ecalls' COPY_W rows (a 21-byte
+/// memcpy's, a memset's, a zero-length call, an overlapping two-byte copy and
+/// a three-byte `write`) at one, two and four rows a table: `n`, ⌈n/2⌉ and
+/// ⌈n/4⌉ tables at the default (the tables of padding rows alone are not
 /// built), and every proof verifies; the production cut leaves the guest one
-/// table, and so does the streamed build at two rows a table.
+/// table, and the streamed build at two rows a table ⌈n/2⌉.
 #[test]
 fn copy_split_into_chunks_proves_and_verifies() {
     let format = many_groups();
     let elf = asm_elf_bytes("test_copy_ecalls");
-    for (rows_log2, tables) in [(0, 17), (1, 9), (2, 5)] {
+    let mut rows = 0;
+    for rows_log2 in [0, 1, 2] {
         let mut o = options(MaxRowsConfig::default(), 16);
         o.copy_rows_log2 = rows_log2;
         let proof = prove(&elf, &format, &o);
+        if rows_log2 == 0 {
+            rows = proof.table_counts.copy;
+            assert!(rows >= 4, "test_copy_ecalls' COPY_W rows: {rows}");
+        }
+        let tables = rows.div_ceil(1 << rows_log2);
         assert_eq!(
             proof.table_counts.copy, tables,
-            "17 rows in 2^{rows_log2}-row tables"
+            "{rows} rows in 2^{rows_log2}-row tables"
         );
         assert!(
             verify(&proof, &elf, &format),
@@ -5693,42 +5667,34 @@ fn copy_split_into_chunks_proves_and_verifies() {
     let mut o = streamed(MaxRowsConfig::small(), 16, 4);
     o.copy_rows_log2 = 1;
     let proof = prove(&elf, &format, &o);
-    assert_eq!(proof.table_counts.copy, 9, "COPY streamed");
+    assert_eq!(proof.table_counts.copy, rows.div_ceil(2), "COPY streamed");
     assert!(verify(&proof, &elf, &format), "COPY streamed");
     let (_, _, traces) = split_traces("test_copy_ecalls", |traces| {
         block_whir::split_copy(
             traces,
             block_whir::BLOCK_COPY_ROWS_LOG2,
             CutPadding::default(),
-            crate::tables::fused_memory::MemoryFormat::Split,
         );
     });
     assert_eq!(traces.copies.len(), 1, "COPY: production cut");
 }
 
-/// ★ A COPY cut may fall inside one call, whose rows reach each other only
-/// through the CopyNext bus, keyed by the call's timestamp and its running
-/// `(src, dst, count)`. At one row a table, the 21-byte memcpy's first two
-/// rows are tables 0 and 1.
+/// ★ A COPY_W cut may fall inside one call, whose rows reach each other only
+/// through the call's chain on the bus. At one row a table, the 21-byte
+/// memcpy's first two rows are tables 0 and 1.
 ///
 /// - Control: the two rows swapped as whole rows across the two tables are
 ///   the same multiset of rows, and verify.
-/// - Negative: the second row's source moved by eight, its successor alike so
-///   the row's own `ADD` still holds: the first row's CopyNext send no longer
-///   meets it, and the block is refused.
+/// - Negative: the second row's source key moved by one word: the first row's
+///   chain send no longer meets it, and the block is refused.
 #[test]
 fn split_copy_chains_are_keyed_on_the_bus() {
-    use crate::tables::copy::cols;
+    use crate::tables::copy_w::cols;
     use crate::tables::types::FE;
     let build = || {
         split_traces("test_copy_ecalls", |traces| {
-            block_whir::split_copy(
-                traces,
-                0,
-                CutPadding::default(),
-                crate::tables::fused_memory::MemoryFormat::Split,
-            );
-            assert_eq!(traces.copies.len(), 17, "COPY: one row a table");
+            block_whir::split_copy(traces, 0, CutPadding::default());
+            assert!(traces.copies.len() >= 4, "COPY_W: one row a table");
         })
     };
     {
@@ -5736,8 +5702,6 @@ fn split_copy_chains_are_keyed_on_the_bus() {
         let get = |t: usize, col: usize| *traces.copies[t].main_table.get(0, col);
         assert_eq!(get(0, cols::FIRST), FE::one(), "table 0 starts the memcpy");
         assert_eq!(get(1, cols::FIRST), FE::zero(), "table 1 continues it");
-        assert_eq!(get(0, cols::COUNT_0), FE::from(21u64));
-        assert_eq!(get(1, cols::COUNT_0), FE::from(13u64));
     }
     assert!(
         traces_block_accepts(build, |_| {}),
@@ -5757,263 +5721,36 @@ fn split_copy_chains_are_keyed_on_the_bus() {
     println!("BLOCK WHIR COPY SPLIT CONTROL: whole rows swapped across tables, accepted");
     assert!(
         !traces_block_accepts(build, |traces| {
-            for col in [cols::SRC_0, cols::SRC_INCR_0] {
-                let v = *traces.copies[1].main_table.get(0, col);
-                traces.copies[1].main_table.set(0, col, v + FE::from(8u64));
-            }
+            let col = cols::SRC_KEY_LO[0];
+            let v = *traces.copies[1].main_table.get(0, col);
+            traces.copies[1].main_table.set(0, col, v + FE::one());
         }),
         "COPY: a continuation row's source moved across a cut must be refused"
     );
     println!("BLOCK WHIR COPY SPLIT NEGATIVE: a moved continuation source, refused");
 }
 
-/// The two call tables the block cuts between calls, with their guest (three
-/// calls each: one table of four rows, the last row padding).
-#[derive(Clone, Copy)]
-enum CallTable {
-    Keccak,
-    Ecsm,
-}
-
-impl CallTable {
-    const ALL: [CallTable; 2] = [CallTable::Keccak, CallTable::Ecsm];
-
-    fn name(self) -> &'static str {
-        match self {
-            CallTable::Keccak => "KECCAK",
-            CallTable::Ecsm => "ECSM",
-        }
-    }
-
-    fn guest(self) -> &'static str {
-        match self {
-            CallTable::Keccak => "test_keccak_multi",
-            CallTable::Ecsm => "test_ecsm_multi",
-        }
-    }
-
-    /// `o` with this table cut at 2^`rows_log2` rows.
-    fn cut(self, mut o: BlockOptions, rows_log2: usize) -> BlockOptions {
-        match self {
-            CallTable::Keccak => o.keccak_rows_log2 = rows_log2,
-            CallTable::Ecsm => o.ecsm_rows_log2 = rows_log2,
-        }
-        o
-    }
-
-    /// The whole run padded: the padding row keeps its own table.
-    fn split(self, traces: &mut crate::tables::trace_builder::Traces, rows_log2: usize) {
-        match self {
-            CallTable::Keccak => block_whir::split_keccak(
-                traces,
-                rows_log2,
-                CutPadding::WholeRun,
-                crate::tables::fused_memory::MemoryFormat::Split,
-            ),
-            CallTable::Ecsm => block_whir::split_ecsm(traces, rows_log2, CutPadding::WholeRun),
-        }
-    }
-
-    fn count(self, counts: &crate::TableCounts) -> usize {
-        match self {
-            CallTable::Keccak => counts.keccak,
-            CallTable::Ecsm => counts.ecsm,
-        }
-    }
-
-    fn tables(
-        self,
-        traces: &mut crate::tables::trace_builder::Traces,
-    ) -> &mut Vec<stark::trace::TraceTable<crate::test_utils::F, E>> {
-        match self {
-            CallTable::Keccak => &mut traces.keccaks,
-            CallTable::Ecsm => &mut traces.ecsms,
-        }
-    }
-
-    /// Width, `MU` and the two timestamp columns.
-    fn columns(self) -> (usize, usize, [usize; 2]) {
-        use crate::tables::{ecsm, keccak};
-        match self {
-            CallTable::Keccak => (
-                keccak::cols::NUM_COLUMNS,
-                keccak::cols::MU,
-                [keccak::cols::TIMESTAMP_0, keccak::cols::TIMESTAMP_1],
-            ),
-            CallTable::Ecsm => (
-                ecsm::cols::NUM_COLUMNS,
-                ecsm::cols::MU,
-                [ecsm::cols::TIMESTAMP_0, ecsm::cols::TIMESTAMP_1],
-            ),
-        }
-    }
-
-    /// The guest's traces with this table cut at one row a table: its three
-    /// calls and the padding row, four tables.
-    fn one_call_a_table(
-        self,
-    ) -> (
-        executor::elf::Elf,
-        Vec<u8>,
-        crate::tables::trace_builder::Traces,
-    ) {
-        split_traces(self.guest(), |traces| {
-            self.split(traces, 0);
-            assert_eq!(
-                self.tables(traces).len(),
-                4,
-                "{}: one row a table",
-                self.name()
-            );
-        })
-    }
-}
-
-/// ★ KECCAK and ECSM cut between calls: test_keccak_multi's three
-/// permutations and test_ecsm_multi's three scalar multiplications (one table
-/// of four rows each, the last row padding) at one row a table (three tables
-/// at the default: one call each, the padding row's table not built) and at
-/// two rows a table (two); every proof verifies, the bus sums over the tables
-/// adding up to the one table's. The production cuts leave each guest one
-/// table.
-#[test]
-fn keccak_and_ecsm_split_into_chunks_prove_and_verify() {
-    let format = many_groups();
-    for table in CallTable::ALL {
-        let (name, elf) = (table.name(), asm_elf_bytes(table.guest()));
-        for (rows_log2, tables) in [(0, 3), (1, 2)] {
-            let o = table.cut(options(MaxRowsConfig::default(), 16), rows_log2);
-            let proof = prove(&elf, &format, &o);
-            assert_eq!(
-                table.count(&proof.table_counts),
-                tables,
-                "{name}: 4 rows in 2^{rows_log2}-row tables"
-            );
-            assert!(
-                verify(&proof, &elf, &format),
-                "{name}: {tables} tables verify"
-            );
-            println!("BLOCK WHIR {name} CHUNKED: {tables} tables of 2^{rows_log2} rows, accepted");
-        }
-        let (_, _, mut traces) = split_traces(table.guest(), |traces| {
-            block_whir::split_keccak(
-                traces,
-                block_whir::BLOCK_KECCAK_ROWS_LOG2,
-                CutPadding::default(),
-                crate::tables::fused_memory::MemoryFormat::Split,
-            );
-            block_whir::split_ecsm(
-                traces,
-                block_whir::BLOCK_ECSM_ROWS_LOG2,
-                CutPadding::default(),
-            );
-        });
-        assert_eq!(table.tables(&mut traces).len(), 1, "{name}: production cut");
-    }
-}
-
-/// The streamed build cuts KECCAK and ECSM at the run's end like the whole-run
-/// build: two rows a table, windows of 2^4 cycles.
-#[test]
-fn a_streamed_block_with_keccak_and_ecsm_chunks_proves_and_verifies() {
-    let format = many_groups();
-    for table in CallTable::ALL {
-        let elf = asm_elf_bytes(table.guest());
-        let o = table.cut(streamed(MaxRowsConfig::small(), 16, 4), 1);
-        let proof = prove(&elf, &format, &o);
-        assert_eq!(table.count(&proof.table_counts), 2, "{}", table.name());
-        assert!(verify(&proof, &elf, &format), "{} streamed", table.name());
-    }
-}
-
-/// ★ A KECCAK or ECSM row is one whole call, so a cut falls between calls; a
-/// call reaches its rounds or steps, its scalar bits and its memory only
-/// through buses keyed by its timestamp.
-///
-/// - Control: call 0 (table 0) and call 1 (table 1) swapped as whole rows is
-///   the same multiset of rows, and verifies: the cut carries nothing a bus
-///   does not.
-/// - Negative: the same two rows swap only their timestamps, so each claims
-///   the other's call (the Ecall receives still balance: both timestamps are
-///   still received once); its memory, rounds or steps no longer meet it on
-///   the buses, and the block is refused.
-///
-/// No mutation of its own: the timestamp key is each table's bus design,
-/// which the cut leaves as it is (one table of these rows is refused alike).
-#[test]
-fn split_keccak_and_ecsm_calls_are_keyed_on_the_bus() {
-    use crate::tables::types::FE;
-    for table in CallTable::ALL {
-        let name = table.name();
-        let (width, mu, ts_cols) = table.columns();
-        {
-            let (_, _, mut traces) = table.one_call_a_table();
-            let tables = table.tables(&mut traces);
-            let ts = |t: usize| ts_cols.map(|c| *tables[t].main_table.get(0, c));
-            assert_eq!(*tables[0].main_table.get(0, mu), FE::one());
-            assert_eq!(*tables[1].main_table.get(0, mu), FE::one());
-            assert_ne!(ts(0), ts(1), "{name}: two different calls");
-        }
-        let swap = |cols: Vec<usize>| {
-            move |traces: &mut crate::tables::trace_builder::Traces| {
-                let tables = table.tables(traces);
-                for &col in &cols {
-                    let x = *tables[0].main_table.get(0, col);
-                    let y = *tables[1].main_table.get(0, col);
-                    tables[0].main_table.set(0, col, y);
-                    tables[1].main_table.set(0, col, x);
-                }
-            }
-        };
-        let build = || table.one_call_a_table();
-        assert!(
-            traces_block_accepts(build, |_| {}),
-            "{name}: the honest split verifies"
-        );
-        assert!(
-            traces_block_accepts(build, swap((0..width).collect())),
-            "{name}: whole calls swapped across tables are the same calls: accepted"
-        );
-        println!("BLOCK WHIR {name} SPLIT CONTROL: whole rows swapped across tables, accepted");
-        assert!(
-            !traces_block_accepts(build, swap(ts_cols.to_vec())),
-            "{name}: a call reattached to another call's timestamp must be refused"
-        );
-        println!(
-            "BLOCK WHIR {name} SPLIT NEGATIVE: table 0 and table 1 swapped timestamps, refused"
-        );
-    }
-}
-
 /// ★ The verifier refuses a statement that gives a chunked table (KECCAK,
-/// KECCAK_RND, ECSM or ECDAS) a height over its cap, at the frame (before any
-/// AIR is built), with the cap's own error; the honest proofs verify.
+/// KECCAK_RND or ECDAS; ECSM takes no call under the word memory format) a
+/// height over its cap, at the frame (before any AIR is built), with the cap's
+/// own error; the honest proofs verify.
 ///
 /// Mutation (box script): `check_chunked_heights` returning `Ok(())`, or the
-/// KECCAK and ECSM caps lifted, and the errors are no longer the cap's.
+/// KECCAK cap lifted, and the errors are no longer the cap's.
 #[test]
 fn a_chunked_table_stated_over_its_cap_is_refused() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     let format = many_groups();
-    for (program, tables) in [
-        (
-            "test_ecsm_multi",
-            [
-                ("ECDAS", block_whir::BLOCK_ECDAS_MAX_VARS),
-                ("ECSM", block_whir::BLOCK_ECSM_MAX_VARS),
-            ],
-        ),
-        (
-            "test_keccak",
-            [
-                ("KECCAK_RND", block_whir::BLOCK_KECCAK_RND_MAX_VARS),
-                ("KECCAK", block_whir::BLOCK_KECCAK_MAX_VARS),
-            ],
-        ),
-    ] {
+    let ecdas = [("ECDAS", block_whir::BLOCK_ECDAS_MAX_VARS)];
+    let keccak = [
+        ("KECCAK_RND", block_whir::BLOCK_KECCAK_RND_MAX_VARS),
+        ("KECCAK", block_whir::BLOCK_KECCAK_MAX_VARS),
+    ];
+    for (program, tables) in [("test_ecrec", &ecdas[..]), ("test_keccak256", &keccak[..])] {
         let elf = asm_elf_bytes(program);
         let proof = prove(&elf, &format, &options(MaxRowsConfig::default(), 16));
         assert!(verify(&proof, &elf, &format), "{program} verifies");
-        for (name, cap) in tables {
+        for &(name, cap) in tables {
             let mut proof = proof.clone();
             let (_, range, _) = block_whir::chunked_table_ranges(&proof.table_counts)
                 .into_iter()
@@ -6272,7 +6009,7 @@ fn a_split_table_is_its_rows_in_order() {
 #[test]
 fn keccak_rnd_filled_from_records_moves_no_byte() {
     let _fills = records_fill_lock();
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let bytes = |p: &BlockWhirProof| {
         rkyv::to_bytes::<rkyv::rancor::Error>(p)
@@ -6349,14 +6086,15 @@ fn keccak_rnd_filled_from_records_moves_no_byte() {
 
 /// ★ A KECCAK_RND table held as its records is never dropped: with live
 /// regeneration dropping every table it can, the rest's regenerator builds
-/// LT's tables again and no KECCAK_RND table (it builds both without the
-/// records), and the proof is the one without regeneration.
+/// KECCAK_RND's tables again without the records and none with them, and the
+/// proof is the one without regeneration. (Under the word format this run's
+/// LT leaves as streamed chunks only: the rest holds no LT table.)
 #[test]
 fn keccak_rnd_held_as_records_is_never_dropped() {
     let _fills = records_fill_lock();
     use crate::block_whir::regen::RegenMode;
 
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let bytes = |p: &BlockWhirProof| {
         rkyv::to_bytes::<rkyv::rancor::Error>(p)
@@ -6368,33 +6106,30 @@ fn keccak_rnd_held_as_records_is_never_dropped() {
         ..Deviations::default()
     };
     let (plain, _) = regenerated(&elf, &format, RegenMode::Off, card(true)).expect("prove");
-    let rest_line = |stamps: &crate::block_whir::BlockStamps| {
-        let r = stamps.regen.as_ref().expect("live regeneration's readout");
+    let readout = |stamps: &crate::block_whir::BlockStamps| {
+        let r = stamps.regen.clone().expect("live regeneration's readout");
         assert_eq!((r.mismatches, r.failed), (0, 0), "{:?}", r.lines);
         assert_eq!(r.rest_regenerated, r.rest_dropped, "{:?}", r.lines);
-        assert!(r.rest_dropped > 0, "no rest table dropped: {:?}", r.lines);
-        r.lines
-            .iter()
-            .find(|l| l.starts_with("BLOCK REGEN rest: "))
-            .cloned()
-            .expect("the rest's line")
+        r
     };
     let (built, stamps) =
         regenerated(&elf, &format, RegenMode::Always, card(false)).expect("prove");
-    let line = rest_line(&stamps);
+    let r = readout(&stamps);
+    assert!(r.rest_dropped > 0, "no rest table dropped: {:?}", r.lines);
+    let line = r
+        .lines
+        .iter()
+        .find(|l| l.starts_with("BLOCK REGEN rest: "))
+        .expect("the rest's line");
     assert!(
-        !line.contains("KECCAK_RND 0 ·"),
+        line.contains(&format!("KECCAK_RND {} · LT 0 built", r.rest_dropped)),
         "built, so dropped: {line}"
     );
     assert!(verify(&built, &elf, &format));
     let (held, stamps) = regenerated(&elf, &format, RegenMode::Always, card(true)).expect("prove");
     assert!(stamps.layout.records_rest.0 > 0, "no table held as records");
-    let line = rest_line(&stamps);
-    assert!(
-        line.contains("KECCAK_RND 0 · LT "),
-        "held, never dropped: {line}"
-    );
-    assert!(!line.contains("LT 0 built"), "LT dropped and back: {line}");
+    let r = readout(&stamps);
+    assert_eq!(r.rest_dropped, 0, "held, never dropped: {:?}", r.lines);
     assert_eq!(held.groups, plain.groups, "the partition");
     assert!(verify(&held, &elf, &format));
     if crypto::grinding::deterministic() {
@@ -6413,7 +6148,7 @@ fn keccak_rnd_held_as_records_is_never_dropped() {
 #[test]
 fn a_wrong_records_table_is_refused_by_the_verifier() {
     let _fills = records_fill_lock();
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let mut o = streamed(MaxRowsConfig::small(), 5, 3);
     o.layout_workers = 3;
@@ -6452,7 +6187,7 @@ fn a_wrong_records_table_is_refused_by_the_verifier() {
 #[test]
 fn keccak_rnd_streamed_during_the_windows_proves_and_verifies() {
     let _fills = records_fill_lock();
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let mut o = streamed(MaxRowsConfig::small(), 5, 3);
     o.layout_workers = 3;
@@ -6523,7 +6258,7 @@ fn keccak_rnd_streamed_during_the_windows_proves_and_verifies() {
 fn streamed_keccak_rnd_chunks_keep_the_regenerators_ranks() {
     let _fills = records_fill_lock();
     use crate::block_whir::regen::RegenMode;
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let bytes = |p: &BlockWhirProof| {
         rkyv::to_bytes::<rkyv::rancor::Error>(p)
@@ -6585,13 +6320,10 @@ fn streamed_keccak_rnd_chunks_keep_the_regenerators_ranks() {
 fn word_family_chunks_keep_the_regenerators_ranks() {
     let _fills = records_fill_lock();
     use crate::block_whir::regen::RegenMode;
-    use crate::tables::fused_memory::MemoryFormat;
     let elf = asm_elf_bytes("fused_mem_cases");
     // The production format (its in-row registers, which the word format
     // needs) with word memory, pages one table a page.
-    let format = BlockFormat::production()
-        .with_memory(MemoryFormat::Words)
-        .with_page_run(0);
+    let format = BlockFormat::production().with_page_run(0);
     let tiny = MaxRowsConfig {
         mem_load: 4,
         mem_store: 4,
@@ -6647,7 +6379,7 @@ fn word_family_chunks_keep_the_regenerators_ranks() {
 #[test]
 fn keccak_rnd_in_its_own_groups_proves_and_verifies() {
     let _fills = records_fill_lock();
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     // A stack a few KECCAK_RND tables of 2^5 rows share with the chunks.
     let mut format = many_groups();
     format.zf.whir_stack = StackVars::new(16).expect("a valid stack");
@@ -6701,15 +6433,20 @@ fn keccak_rnd_in_its_own_groups_proves_and_verifies() {
     );
     let alone = |p: &BlockWhirProof| p.groups.iter().filter(|g| g.iter().all(kr)).count();
     // At this stack the arrival order mixes the streamed tables with the
-    // chunks; their own groups hold them alone.
+    // chunks (a group may still close on KECCAK_RND's alone); their own
+    // groups hold them alone.
     assert!(
-        mixed(&off) >= 1 && alone(&off) == 0,
-        "off: {:?}",
+        mixed(&off) > mixed(&own).max(1),
+        "off: {} mixed, {} alone, KECCAK_RND {range:?}: {:?}",
+        mixed(&off),
+        alone(&off),
         off.groups
     );
     assert!(
         mixed(&own) <= 1 && alone(&own) >= 1,
-        "own groups: {:?}",
+        "own groups: {} mixed, {} alone, KECCAK_RND {range:?}: {:?}",
+        mixed(&own),
+        alone(&own),
         own.groups
     );
     assert_ne!(own.groups, off.groups, "the partition did not move");
@@ -6740,7 +6477,7 @@ fn keccak_rnd_in_its_own_groups_proves_and_verifies() {
 fn keccak_rnd_in_its_own_groups_keeps_the_regenerators_ranks() {
     let _fills = records_fill_lock();
     use crate::block_whir::regen::RegenMode;
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     // The stack at which KECCAK_RND's own group commits ahead of chunks handed
     // out before it ([`keccak_rnd_in_its_own_groups_proves_and_verifies`]).
     let mut format = many_groups();
@@ -6808,7 +6545,7 @@ fn keccak_rnd_in_its_own_groups_refuses_a_wrong_table_and_a_tampered_partition()
 /// their own or not.
 fn refuses_a_wrong_table_and_a_tampered_partition(own: Option<bool>) {
     let _fills = records_fill_lock();
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let mut o = streamed(MaxRowsConfig::small(), 5, 3);
     o.layout_workers = 3;
@@ -6910,31 +6647,35 @@ pub(super) fn records_fill_lock() -> std::sync::MutexGuard<'static, ()> {
     RECORDS_FILL_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Every streamed CPU and MEMW_R chunk held as records
+/// Every streamed CPU chunk held as records
 /// ([`Deviations::card_fill_streamed`]), no row family's (whatever the
-/// knob's default), the room rule admitting every one.
-pub(super) fn streamed_records(cpu: bool, memw_r: bool) -> Deviations {
+/// knob's default), the room rule admitting every one. MEMW_R is not asked:
+/// under the in-row format it is the residual register table, filled on the
+/// host ([`cpu_filled_from_records_moves_no_byte`] asks it and sees nothing
+/// held).
+pub(super) fn streamed_records(cpu: bool) -> Deviations {
     Deviations {
-        card_fill_streamed: Some([cpu, memw_r]),
+        card_fill_streamed: Some([cpu, false]),
         card_fill_rows: Some(RowFamilies::NONE),
         records_room: Some(std::sync::Arc::new(|_| true)),
         ..Deviations::default()
     }
 }
 
-/// ★ CPU and MEMW_R chunks filled from their records (the
-/// `LAMBDA_VM_BLOCK_CARD_FILL` knob's `cpu` and `memw_r`) move no byte: every
-/// full streamed chunk of those families is handed out as its logs or rows,
-/// the card fills each from them at its phase-A and its phase-B upload (on a
-/// host without one, a host reader fills it there), and the proof verifies
-/// with the same partition, tables and statement, its bytes equal under the
-/// deterministic grind; each family alone, both, and both beside KECCAK_RND's;
-/// laid out inline and on workers; for programs whose chunks lie in several
-/// windows.
-fn cpu_and_memw_r_filled_from_records_move_no_byte(
+/// ★ CPU chunks filled from their records (the `LAMBDA_VM_BLOCK_CARD_FILL`
+/// knob's `cpu`) move no byte: every full streamed CPU chunk is handed out as
+/// its logs, the card fills each from them at its phase-A and its phase-B
+/// upload (on a host without one, a host reader fills it there), and the
+/// proof verifies with the same partition, tables and statement, its bytes
+/// equal under the deterministic grind; alone and beside KECCAK_RND's; laid
+/// out inline and on workers; for programs whose chunks lie in several
+/// windows. The knob's `memw_r` is asked too and holds nothing: MEMW_R, the
+/// residual register table under the in-row format, is filled on the host.
+/// SHIFT's rows: [`assert_row_families_from_rows`].
+fn cpu_filled_from_records_moves_no_byte(
     name: &str,
     workers: usize,
-    (cpu, memw_r, keccak_rnd): (bool, bool, bool),
+    keccak_rnd: bool,
     baseline: &std::sync::OnceLock<BlockWhirProof>,
 ) {
     let _fills = records_fill_lock();
@@ -6976,8 +6717,7 @@ fn cpu_and_memw_r_filled_from_records_move_no_byte(
         assert_eq!(host_stamps.records_fills, (0, 0), "knob off");
         proof
     });
-    let what =
-        format!("{name}, {workers} workers, cpu {cpu} memw_r {memw_r} keccak_rnd {keccak_rnd}");
+    let what = format!("{name}, {workers} workers, keccak_rnd {keccak_rnd}");
     // Regeneration is off here, and parked records need it: kept.
     // KECCAK_RND built at the finish, as the host's run: its
     // records are then the rest's (`records_rest`, which `held`
@@ -6988,15 +6728,16 @@ fn cpu_and_memw_r_filled_from_records_move_no_byte(
         card_fill: Some(keccak_rnd),
         records_keep: Some(true),
         stream_keccak_rnd: Some(false),
-        ..streamed_records(cpu, memw_r)
+        card_fill_streamed: Some([true, true]),
+        ..streamed_records(true)
     });
     let c = stamps.windows.card_fill;
     assert_eq!(c.out_of_step, 0, "{what}: {c:?}");
     assert_eq!(c.room_out, None, "{what}: {c:?}");
     assert_eq!((c.cpu[1], c.memw_r[1]), (0, 0), "{what}: {c:?}");
-    assert_eq!(c.cpu[0] > 0, cpu, "{what}: {c:?}");
-    assert_eq!(c.memw_r[0] > 0, memw_r, "{what}: {c:?}");
-    let held = (c.cpu[0] + c.memw_r[0] + stamps.layout.records_rest.0) as u64;
+    assert!(c.cpu[0] > 0, "{what}: {c:?}");
+    assert_eq!(c.memw_r[0], 0, "{what}: {c:?}");
+    let held = (c.cpu[0] + stamps.layout.records_rest.0) as u64;
     let (on_card, on_host) = stamps.records_fills;
     if cfg!(feature = "cuda") {
         // At its commit and at its argument on the card; at this
@@ -7027,49 +6768,39 @@ fn cpu_and_memw_r_filled_from_records_move_no_byte(
 macro_rules! record_fill_cases {
     ($guest:ident, $schedule:ident, $workers:expr) => {
         mod $schedule {
-            fn check(fill: (bool, bool, bool)) {
+            fn check(keccak_rnd: bool) {
                 static BASELINE: std::sync::OnceLock<crate::block_whir::BlockWhirProof> =
                     std::sync::OnceLock::new();
-                super::super::super::cpu_and_memw_r_filled_from_records_move_no_byte(
+                super::super::super::cpu_filled_from_records_moves_no_byte(
                     stringify!($guest),
                     $workers,
-                    fill,
+                    keccak_rnd,
                     &BASELINE,
                 );
             }
 
             #[test]
             fn cpu() {
-                check((true, false, false));
+                check(false);
             }
 
             #[test]
-            fn memw_r() {
-                check((false, true, false));
-            }
-
-            #[test]
-            fn cpu_and_memw_r() {
-                check((true, true, false));
-            }
-
-            #[test]
-            fn cpu_memw_r_and_keccak() {
-                check((true, true, true));
+            fn cpu_and_keccak() {
+                check(true);
             }
         }
     };
 }
 
-mod cpu_and_memw_r_filled_from_records_move_no_byte {
+mod cpu_filled_from_records_moves_no_byte {
     mod all_instructions_64 {
         record_fill_cases!(all_instructions_64, inline, 0);
         record_fill_cases!(all_instructions_64, layout_workers, 3);
     }
 
-    mod test_keccak_multi {
-        record_fill_cases!(test_keccak_multi, inline, 0);
-        record_fill_cases!(test_keccak_multi, layout_workers, 3);
+    mod test_keccak256 {
+        record_fill_cases!(test_keccak256, inline, 0);
+        record_fill_cases!(test_keccak256, layout_workers, 3);
     }
 }
 
@@ -7106,7 +6837,7 @@ fn counting_the_hand_out_on_its_own_thread_moves_no_byte(
         let base = if records {
             Deviations {
                 records_keep: Some(true),
-                ..streamed_records(true, true)
+                ..streamed_records(true)
             }
         } else {
             Deviations {
@@ -7190,9 +6921,9 @@ mod counting_the_hand_out_on_its_own_thread_moves_no_byte {
         handout_count_cases!(all_instructions_64, layout_workers, 3);
     }
 
-    mod test_keccak_multi {
-        handout_count_cases!(test_keccak_multi, inline, 0);
-        handout_count_cases!(test_keccak_multi, layout_workers, 3);
+    mod test_keccak256 {
+        handout_count_cases!(test_keccak256, inline, 0);
+        handout_count_cases!(test_keccak256, layout_workers, 3);
     }
 }
 
@@ -7208,7 +6939,7 @@ fn streamed_records_chunks_kept_are_never_dropped() {
     let _fills = records_fill_lock();
     use crate::block_whir::regen::RegenMode;
 
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let bytes = |p: &BlockWhirProof| {
         rkyv::to_bytes::<rkyv::rancor::Error>(p)
@@ -7223,7 +6954,7 @@ fn streamed_records_chunks_kept_are_never_dropped() {
         RegenMode::Off,
         Deviations {
             records_keep: Some(true),
-            ..streamed_records(true, true)
+            ..streamed_records(true)
         },
     )
     .expect("prove");
@@ -7249,12 +6980,12 @@ fn streamed_records_chunks_kept_are_never_dropped() {
         RegenMode::Always,
         Deviations {
             records_keep: Some(true),
-            ..streamed_records(true, true)
+            ..streamed_records(true)
         },
     )
     .expect("prove");
     let c = stamps.windows.card_fill;
-    assert!(c.cpu[0] > 0 && c.memw_r[0] > 0, "{c:?}");
+    assert!(c.cpu[0] > 0, "{c:?}");
     let some = readout(&stamps);
     let streamed = |r: &crate::block_whir::regen::RegenStamps| r.dropped - r.rest_dropped;
     assert!(
@@ -7264,7 +6995,7 @@ fn streamed_records_chunks_kept_are_never_dropped() {
         streamed(&all)
     );
     assert_eq!(
-        some.recipes + c.cpu[0] + c.memw_r[0],
+        some.recipes + c.cpu[0],
         all.recipes,
         "no recipe for a records chunk"
     );
@@ -7288,7 +7019,7 @@ fn streamed_records_chunks_kept_are_never_dropped() {
 #[test]
 fn a_wrong_cpu_records_table_is_refused_by_the_verifier() {
     let _fills = records_fill_lock();
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let mut o = streamed(MaxRowsConfig::small(), 5, 3);
     o.layout_workers = 3;
@@ -7304,7 +7035,7 @@ fn a_wrong_cpu_records_table_is_refused_by_the_verifier() {
                 card_fill_streamed_fault: fault,
                 // Regeneration is off here, and parked records need it: kept.
                 records_keep: Some(true),
-                ..streamed_records(true, false)
+                ..streamed_records(true)
             },
         )
         .unwrap_or_else(|e| {
@@ -7341,7 +7072,7 @@ fn parked_records_need_live_regeneration() {
     let _fills = records_fill_lock();
     use crate::block_whir::regen::RegenMode;
 
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let bytes = |p: &BlockWhirProof| {
         rkyv::to_bytes::<rkyv::rancor::Error>(p)
@@ -7349,7 +7080,7 @@ fn parked_records_need_live_regeneration() {
             .to_vec()
     };
     let (held, stamps) =
-        regenerated(&elf, &format, RegenMode::Off, streamed_records(true, true)).expect("prove");
+        regenerated(&elf, &format, RegenMode::Off, streamed_records(true)).expect("prove");
     let c = stamps.windows.card_fill;
     assert_eq!(
         (c.cpu, c.memw_r, c.records_bytes),
@@ -7363,12 +7094,12 @@ fn parked_records_need_live_regeneration() {
         RegenMode::Off,
         Deviations {
             records_keep: Some(true),
-            ..streamed_records(true, true)
+            ..streamed_records(true)
         },
     )
     .expect("prove");
     let c = stamps.windows.card_fill;
-    assert!(c.cpu[0] > 0 && c.memw_r[0] > 0, "kept: {c:?}");
+    assert!(c.cpu[0] > 0, "kept: {c:?}");
     assert!(verify(&kept, &elf, &format));
     assert_eq!(held.groups, kept.groups, "the partition");
     if crypto::grinding::deterministic() {
@@ -7390,7 +7121,7 @@ fn streamed_records_chunks_drop_as_records_and_come_back() {
     let _fills = records_fill_lock();
     use crate::block_whir::regen::RegenMode;
 
-    let elf = asm_elf_bytes("test_keccak_multi");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
     let bytes = |p: &BlockWhirProof| {
         rkyv::to_bytes::<rkyv::rancor::Error>(p)
@@ -7430,7 +7161,7 @@ fn streamed_records_chunks_drop_as_records_and_come_back() {
         RegenMode::Off,
         Deviations {
             records_keep: Some(true),
-            ..streamed_records(true, true)
+            ..streamed_records(true)
         },
     )
     .expect("prove");
@@ -7440,15 +7171,10 @@ fn streamed_records_chunks_drop_as_records_and_come_back() {
         regenerated(&elf, &format, RegenMode::Always, finish_keccak_rnd()).expect("prove");
     let all = readout(&stamps);
     assert_eq!(as_records(&all), 0, "{:?}", all.lines);
-    let (parked, stamps) = regenerated(
-        &elf,
-        &format,
-        RegenMode::Always,
-        streamed_records(true, true),
-    )
-    .expect("prove");
+    let (parked, stamps) =
+        regenerated(&elf, &format, RegenMode::Always, streamed_records(true)).expect("prove");
     let c = stamps.windows.card_fill;
-    assert!(c.cpu[0] > 0 && c.memw_r[0] > 0, "{c:?}");
+    assert!(c.cpu[0] > 0, "{c:?}");
     let some = readout(&stamps);
     assert_eq!(
         streamed(&some),
@@ -7458,7 +7184,7 @@ fn streamed_records_chunks_drop_as_records_and_come_back() {
     assert_eq!(some.recipes, all.recipes, "a recipe for every chunk");
     assert_eq!(
         as_records(&some),
-        c.cpu[0] + c.memw_r[0],
+        c.cpu[0],
         "every records chunk dropped as its records: {:?}",
         some.lines
     );
@@ -7480,7 +7206,7 @@ fn streamed_records_chunks_drop_as_records_and_come_back() {
         RegenMode::Auto,
         Deviations {
             memory_target: Some(u64::MAX),
-            ..streamed_records(true, true)
+            ..streamed_records(true)
         },
     )
     .expect("prove");
@@ -7521,10 +7247,6 @@ fn streamed_records_chunks_drop_as_records_and_come_back() {
 /// rows, so that the small programs fill several.
 fn rows_max() -> MaxRowsConfig {
     MaxRowsConfig {
-        memw_aligned: 1 << 2,
-        load: 1 << 2,
-        store: 1 << 2,
-        memw: 1 << 2,
         shift: 1 << 2,
         ..MaxRowsConfig::small()
     }
@@ -7536,7 +7258,7 @@ fn rows_max() -> MaxRowsConfig {
 fn row_records(rows: RowFamilies) -> Deviations {
     Deviations {
         card_fill_rows: Some(rows),
-        ..streamed_records(false, false)
+        ..streamed_records(false)
     }
 }
 
@@ -7544,10 +7266,6 @@ fn row_records(rows: RowFamilies) -> Deviations {
 fn row_family(name: &str) -> RowFamilies {
     let mut rows = RowFamilies::NONE;
     let flag = match name {
-        "memw_a" => &mut rows.memw_a,
-        "load" => &mut rows.load,
-        "store" => &mut rows.store,
-        "memw" => &mut rows.memw,
         "shift" => &mut rows.shift,
         _ => panic!("no row family {name}"),
     };
@@ -7556,24 +7274,22 @@ fn row_family(name: &str) -> RowFamilies {
 }
 
 /// The row families' names, in [`row_counts`]' order.
-const ROW_NAMES: [&str; 5] = ["memw_a", "load", "store", "memw", "shift"];
+const ROW_NAMES: [&str; 1] = ["shift"];
 
 /// Each row family's `[as records, on the host]`, in [`ROW_NAMES`]' order.
-fn row_counts(c: &crate::tables::trace_builder::CardFillStamps) -> [[usize; 2]; 5] {
-    [c.memw_a, c.load, c.store, c.memw, c.shift]
+fn row_counts(c: &crate::tables::trace_builder::CardFillStamps) -> [[usize; 2]; 1] {
+    [c.shift]
 }
 
-/// ★ The row families' chunks filled from their rows (the
-/// `LAMBDA_VM_BLOCK_CARD_FILL` knob's `memw_a`, `load`, `store`, `memw` and
-/// `shift`) move no byte: every full streamed chunk of those families is
+/// ★ The row family's chunks filled from their rows (the
+/// `LAMBDA_VM_BLOCK_CARD_FILL` knob's `shift`) move no byte: every full
+/// streamed chunk of that family is
 /// handed out as its rows, the card fills each from them at its phase-A and
 /// its phase-B upload (on a host without one, a host reader fills it there),
 /// and the proof verifies with the same partition, tables and statement, its
-/// bytes equal under the deterministic grind; the row families alone and
-/// beside every other family; chunks of four rows, from a program that loads
-/// and stores at every width (laid out inline and on workers) and one that
-/// stores and shifts. (No small program makes four MEMW ops; a real block's
-/// MEMW chunks are the card test's and the gate's.)
+/// bytes equal under the deterministic grind; the row family alone and
+/// beside every other family; chunks of four rows, from a program that
+/// stores and shifts (laid out inline and on workers).
 fn assert_row_families_from_rows(name: &str, workers: usize, fills: &[&str]) {
     let _fills = records_fill_lock();
     let format = many_groups();
@@ -7631,7 +7347,7 @@ fn assert_row_families_from_rows(name: &str, workers: usize, fills: &[&str]) {
             );
         }
         let rows: usize = row_counts(&c).iter().map(|f| f[0]).sum();
-        let held = (c.cpu[0] + c.memw_r[0] + rows + stamps.layout.records_rest.0) as u64;
+        let held = (c.cpu[0] + rows + stamps.layout.records_rest.0) as u64;
         let (on_card, on_host) = stamps.records_fills;
         if cfg!(feature = "cuda") {
             // At its commit and at its argument on the card; at this
@@ -7663,22 +7379,13 @@ fn assert_row_families_from_rows(name: &str, workers: usize, fills: &[&str]) {
 
 mod row_families_filled_from_their_rows_move_no_byte {
     #[test]
-    fn load_store_inline() {
-        super::assert_row_families_from_rows("all_loadstore_32", 0, &["memw_a", "load", "store"]);
+    fn shift_inline() {
+        super::assert_row_families_from_rows("test_record_store_shift", 0, &["shift"]);
     }
 
     #[test]
-    fn load_store_layout_workers() {
-        super::assert_row_families_from_rows("all_loadstore_32", 3, &["memw_a", "load", "store"]);
-    }
-
-    #[test]
-    fn store_shift_layout_workers() {
-        super::assert_row_families_from_rows(
-            "test_record_store_shift",
-            3,
-            &["memw_a", "store", "shift"],
-        );
+    fn shift_layout_workers() {
+        super::assert_row_families_from_rows("test_record_store_shift", 3, &["shift"]);
     }
 }
 
@@ -7689,15 +7396,15 @@ mod row_families_filled_from_their_rows_move_no_byte {
 /// digest, none missing or mismatched. Kept
 /// (`Deviations::records_keep`), none drops and none has a recipe;
 /// with no live regeneration and not kept, none is held. The proofs are the
-/// one without regeneration. (MEMW_A, LOAD and STORE chunks: the rebuild is
-/// the families' one path.) With no live regeneration and not kept, the
+/// one without regeneration. (SHIFT chunks: the rebuild is the family's one
+/// path.) With no live regeneration and not kept, the
 /// streamed card fill is never set up: no chunk is handed to it.
 #[test]
 fn row_records_chunks_drop_as_records_and_come_back() {
     let _fills = records_fill_lock();
     use crate::block_whir::regen::{RegenMode, RegenStamps};
 
-    let elf = asm_elf_bytes("all_loadstore_32");
+    let elf = asm_elf_bytes("test_record_store_shift");
     let format = many_groups();
     let bytes = |p: &BlockWhirProof| {
         rkyv::to_bytes::<rkyv::rancor::Error>(p)
@@ -7726,7 +7433,7 @@ fn row_records_chunks_drop_as_records_and_come_back() {
             .expect("the dropped line counts the records")
     };
     let streamed = |r: &RegenStamps| r.dropped - r.rest_dropped;
-    let held_rows = |c: &crate::tables::trace_builder::CardFillStamps| -> [usize; 5] {
+    let held_rows = |c: &crate::tables::trace_builder::CardFillStamps| -> [usize; 1] {
         row_counts(c).map(|f| f[0])
     };
     let proved = |mode, deviations| {
@@ -7745,7 +7452,7 @@ fn row_records_chunks_drop_as_records_and_come_back() {
     let (parked, stamps) = proved(RegenMode::Always, all_rows());
     let c = stamps.windows.card_fill;
     let rows = held_rows(&c);
-    assert!(rows[0] > 0 && rows[1] > 0 && rows[2] > 0, "{c:?}");
+    assert!(rows[0] > 0, "{c:?}");
     let some = readout(&stamps);
     assert_eq!(
         streamed(&some),
@@ -7764,7 +7471,7 @@ fn row_records_chunks_drop_as_records_and_come_back() {
     let (held, stamps) = proved(RegenMode::Always, kept(all_rows()));
     let c = stamps.windows.card_fill;
     let rows = held_rows(&c);
-    assert!(rows[0] > 0 && rows[1] > 0 && rows[2] > 0, "kept: {c:?}");
+    assert!(rows[0] > 0, "kept: {c:?}");
     let none = readout(&stamps);
     assert!(
         streamed(&none) < streamed(&all),
@@ -7811,12 +7518,8 @@ fn row_records_chunks_drop_as_records_and_come_back() {
 fn a_wrong_row_records_table_is_refused_by_the_verifier() {
     let _fills = records_fill_lock();
     let format = many_groups();
-    for (name, family) in [
-        ("all_loadstore_32", "memw_a"),
-        ("all_loadstore_32", "load"),
-        ("all_loadstore_32", "store"),
-        ("test_ecsm_multi", "shift"),
-    ] {
+    {
+        let (name, family) = ("test_record_store_shift", "shift");
         let elf = asm_elf_bytes(name);
         let what = format!("{name}, {family}");
         let mut o = streamed(rows_max(), 5, 3);

@@ -1,8 +1,7 @@
 //! SHA-256 compression calls on blocks under the word memory format: a run
 //! that makes them proves and verifies as a streamed block, its statement
 //! naming the four SHA-256 call tables; a tampered public output, a statement
-//! with the constant table left out or stated twice, and the same proof read
-//! under the split memory format are refused; the guest's crypto provider's
+//! with the constant table left out or stated twice are refused; the guest's crypto provider's
 //! SHA-256 (`sha256_cases`) proves; and the default entry (`prove`'s
 //! levels) proves and verifies a block that calls it. A run that makes both
 //! SHA-256 and 256-bit arithmetic calls proves with both finishes and through
@@ -13,14 +12,11 @@ use crate::block_whir::{
 };
 use crate::call_tables::CallTable;
 use crate::tables::MaxRowsConfig;
-use crate::tables::fused_memory::MemoryFormat;
 use crate::test_utils::asm_elf_bytes;
 use stark::proof::options::ProofOptions;
 
-fn format(memory: MemoryFormat) -> BlockFormat {
-    BlockFormat::production()
-        .with_memory(memory)
-        .with_page_run(0)
+fn format() -> BlockFormat {
+    BlockFormat::production().with_page_run(0)
 }
 
 fn prove(elf: &[u8], private: &[u8], format: &BlockFormat, stream_rest: bool) -> BlockWhirProof {
@@ -90,13 +86,12 @@ fn sha256_pairs() -> Vec<[u64; 2]> {
 /// ★ `test_sha256` (four compressions: separate operands, the block over the
 /// state's words from below and from above, chained) proves and verifies as
 /// a word block: its statement names one table of each SHA-256 kind, its
-/// public output is the reference's; the proof does not verify under the
-/// split memory format, a tampered output is refused, and a statement that
+/// public output is the reference's; a tampered output is refused, and a statement that
 /// leaves the constant table out or states it twice is refused.
 #[test]
 fn a_word_block_with_sha256_calls_proves_and_verifies() {
     let elf = asm_elf_bytes("test_sha256");
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let proof = prove(&elf, &[], &words, true);
     assert!(verifies(&proof, &elf, &words), "the SHA-256 block verifies");
     assert_eq!(proof.call_tables, sha256_pairs(), "the four kinds' tables");
@@ -109,10 +104,6 @@ fn a_word_block_with_sha256_calls_proves_and_verifies() {
     assert!(verifies(&whole, &elf, &words), "the whole finish verifies");
     assert_eq!(whole.call_tables, proof.call_tables);
     assert_eq!(whole.public_output, proof.public_output);
-    assert!(
-        !verifies(&proof, &elf, &format(MemoryFormat::Split)),
-        "refused under the split format"
-    );
 
     let mut tampered = proof.clone();
     tampered.public_output[0] ^= 1;
@@ -149,33 +140,6 @@ fn a_word_block_with_sha256_calls_proves_and_verifies() {
     );
 }
 
-/// ★ What a user sees proving a SHA-256 call under the split format (the
-/// tree pipeline's default memory format): the trace builder's refusal,
-/// naming the call and the format it needs, before any table is built.
-#[test]
-fn a_sha256_call_under_the_split_format_is_refused_by_name() {
-    let elf = asm_elf_bytes("test_sha256");
-    let mut options = super::block_whir_tests::streamed(MaxRowsConfig::small(), 5, 9);
-    options.layout_workers = 2;
-    let refused = prove_block_whir_with(
-        &elf,
-        &[],
-        &ProofOptions::default_test_options(),
-        &format(MemoryFormat::Split),
-        &options,
-        &Deviations::default(),
-    );
-    let why = match refused {
-        Err(err) => format!("{err:?}"),
-        Ok(_) => panic!("a SHA-256 call proves under the split format"),
-    };
-    assert!(
-        why.contains("the SHA-256 call at timestamp ")
-            && why.contains(" is proven under the word memory format only"),
-        "{why}"
-    );
-}
-
 /// The `sha256_cases` input of `cases`: each message at its shift.
 fn sha256_cases_input(cases: &[(&[u8], u8)]) -> Vec<u8> {
     let mut input = Vec::new();
@@ -198,7 +162,7 @@ fn the_providers_sha256_proves_as_a_word_block() {
     let cases: [(&[u8], u8); 3] = [(b"", 0), (b"abc", 3), (&long, 5)];
     let input = sha256_cases_input(&cases);
     let elf = rust_elf_bytes("sha256_cases");
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let proof = prove(&elf, &input, &words, true);
     assert!(
         verifies(&proof, &elf, &words),
@@ -312,7 +276,7 @@ fn sha256_and_arithmetic_output() -> Vec<u8> {
 #[test]
 fn a_word_block_with_sha256_and_arithmetic_calls_proves_with_both_finishes() {
     let elf = asm_elf_bytes("test_sha256_arith256");
-    let words = format(MemoryFormat::Words);
+    let words = format();
     for stream_rest in [true, false] {
         let mut proof = prove(&elf, &[], &words, stream_rest);
         assert_eq!(

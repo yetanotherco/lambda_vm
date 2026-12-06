@@ -32,17 +32,13 @@ use stark::proof::options::ProofOptions;
 use stark::trace::TraceTable;
 
 use super::gpack::TraceForm;
-use super::memw_aligned::{self, MemwAlignedOrder, cols as ma};
 use super::memw_w::{self, MemwWordConstraints, MemwWordRow, MessageKind, cols as mw};
 use super::page::{DEFAULT_PAGE_SIZE, PageConfig};
 use super::page_w::{self, FinalWordMap, FinalWordState, cols as pw};
 use super::types::{BusId, FE, GoldilocksExtension, GoldilocksField};
-use super::word_memory::{
-    access_message, checked_word, column, halves, step_less_one, step_limbs, term, write_message,
-};
+use super::word_memory::{access_message, checked_word, column, halves, term, write_message};
 use crate::block_whir;
 use crate::call_tables::CallTable;
-use crate::tables::fused_memory::MemoryFormat;
 
 pub(super) type Table = TraceTable<GoldilocksField, GoldilocksExtension>;
 
@@ -108,18 +104,6 @@ impl Bench {
         interactions: Vec<BusInteraction>,
     ) -> Self {
         self.piece_mut(name).interactions = interactions;
-        self
-    }
-
-    /// Every table's interactions on `from` moved to `to`.
-    fn with_bus_moved(mut self, from: BusId, to: BusId) -> Self {
-        for piece in &mut self.pieces {
-            for bi in &mut piece.interactions {
-                if bi.bus_id == u64::from(from) {
-                    bi.bus_id = u64::from(to);
-                }
-            }
-        }
         self
     }
 }
@@ -1334,86 +1318,6 @@ fn a_packed_address_lets_a_low_pointer_read_the_stack() {
             piece.interactions = packed(std::mem::take(&mut piece.interactions));
         }
     }
-    let v = verdict(&control);
-    assert!(v.accepted(), "control: {v:?}");
-}
-
-/// The honest bench's tables moved onto the byte-token bus, a chip writing
-/// eight zero bytes at the unaligned byte address `b` through a MEMW_A row,
-/// and eight pages at bases `(b + j)·2^32` whose first rows answer it.
-fn byte_table_beside_words(b: u64, ts: u64) -> Bench {
-    let (_, mut bench) = honest();
-    for j in 0..8u64 {
-        // Row 0's final: `(0, b + j, 0, ts, 0)` read as the byte token
-        // `(RAM, b + j, ts, 0)`.
-        let config = PageConfig::zero_init((b + j) << 32);
-        let mut piece = page_piece(&config, &FinalWordMap::new());
-        piece.trace.main_table.set(0, pw::FINI_LO, FE::from(ts));
-        bench.pieces.push(piece);
-    }
-    // A chip's 8-byte write of zeros at `b`, in today's MEMW message.
-    const ADDR: usize = 0;
-    const TS: usize = 1;
-    const MU: usize = 2;
-    let mut message = vec![BusValue::constant(0), column(ADDR), BusValue::constant(0)];
-    message.extend(std::iter::repeat_n(BusValue::constant(0), 8));
-    message.extend([
-        column(TS),
-        BusValue::constant(0),
-        BusValue::constant(0),
-        BusValue::constant(0),
-        BusValue::constant(1),
-    ]);
-    bench.pieces.push(Piece {
-        name: "BYTE_CHIP".into(),
-        interactions: vec![BusInteraction::sender(
-            BusId::Memw,
-            Multiplicity::Column(MU),
-            message,
-        )],
-        trace: table(1, 3, |t, _| {
-            t.main_table.set(0, ADDR, FE::from(b));
-            t.main_table.set(0, TS, FE::from(ts));
-            t.main_table.set(0, MU, FE::one());
-        }),
-        preprocessed: Vec::new(),
-        constraints: None,
-    });
-    // The MEMW_A row taking it: eight byte tokens from timestamp 0.
-    let (d0, d1) = step_limbs(step_less_one(0, ts).expect("a step"));
-    bench.pieces.push(Piece {
-        name: "MEMW_A".into(),
-        interactions: memw_aligned::bus_interactions_for(MemwAlignedOrder::Limbs),
-        trace: table(1, ma::NUM_COLUMNS, |t, _| {
-            t.main_table
-                .set(0, ma::BASE_ADDRESS[0], FE::from(b & 0xFFFF));
-            t.main_table.set(0, ma::BASE_ADDRESS[1], FE::from(b >> 16));
-            t.main_table.set(0, ma::TIMESTAMP_0, FE::from(ts));
-            t.main_table.set(0, ma::WRITE8, FE::one());
-            t.main_table.set(0, ma::STEP_0, FE::from(u64::from(d0)));
-            t.main_table.set(0, ma::STEP_1, FE::from(u64::from(d1)));
-            t.main_table.set(0, ma::MU_WRITE, FE::one());
-        }),
-        preprocessed: Vec::new(),
-        constraints: None,
-    });
-    bench
-}
-
-/// ★ Word tokens on their own bus. On `BusId::Memory`
-/// beside a byte table, a page at `(b + j)·2^32` mints the byte token at `b +
-/// j`, and a chip's unaligned 8-byte write of zeros at `b` balances; on
-/// `BusId::MemWord` the byte table's tokens meet nothing.
-#[test]
-fn word_tokens_on_the_byte_bus_let_a_byte_table_mint() {
-    let b = 0x1003u64;
-    let bench = byte_table_beside_words(b, 44);
-    let v = verdict(&bench);
-    assert!(!v.left_on(BusId::Memory).is_empty(), "{v:?}");
-    assert!(!v.left_on(BusId::MemWord).is_empty(), "{v:?}");
-    assert!(v.unanswered.is_empty() && v.broken.is_empty(), "{v:?}");
-
-    let control = bench.with_bus_moved(BusId::MemWord, BusId::Memory);
     let v = verdict(&control);
     assert!(v.accepted(), "control: {v:?}");
 }
@@ -3676,7 +3580,7 @@ fn words_counts() -> crate::TableCounts {
 }
 
 /// [`words_counts`] with no chip's table: a word-format frame with no chip
-/// call (`block_whir::chip_tables_under` refuses IS_WH, BLAKE3, ECSM and
+/// call (`block_whir::chip_tables` refuses IS_WH, BLAKE3, ECSM and
 /// HINT; the others are left out here too).
 pub(super) fn chip_free_counts() -> crate::TableCounts {
     crate::TableCounts {
@@ -3751,22 +3655,16 @@ pub(super) fn words_statement_calling(
     let mut airs = crate::block_airs(
         &program,
         &opts,
-        &pages,
         counts,
         &inputs,
         format.keccak_rnd,
-        format.memw_aligned,
         format.registers,
         format.ecdas,
     );
-    if format.memory == MemoryFormat::Words {
-        airs.with_word_memory(&opts, words.map(|n| n as usize), &pages)
-            .expect("the word tables");
-        airs.with_call_tables(&opts, calls)
-            .expect("the call tables");
-    } else {
-        assert!(calls.is_empty(), "a call table outside the word format");
-    }
+    airs.with_word_memory(&opts, words.map(|n| n as usize), &pages)
+        .expect("the word tables");
+    airs.with_call_tables(&opts, calls)
+        .expect("the call tables");
     let table_num_vars: Vec<u8> = airs
         .air_refs()
         .iter()
@@ -3843,9 +3741,7 @@ fn word_format_census_stating(
 ) -> Result<(), String> {
     let format = block_whir::BlockFormat {
         registers,
-        ..block_whir::BlockFormat::pinned()
-            .with_memory(MemoryFormat::Words)
-            .with_page_run(0)
+        ..block_whir::BlockFormat::pinned().with_page_run(0)
     };
     let statement = words_statement_calling(&format, &words_counts(), [1; 7], calls);
     let frame = frame_with_chips(&statement, &format).map_err(|e| format!("the frame: {e:?}"))?;
@@ -4091,9 +3987,7 @@ fn chip_with_free_message_ts(kind: MessageKind) -> Vec<BusInteraction> {
 /// ([`the_word_format_refuses_every_chip_table`] holds that one).
 #[test]
 fn the_word_format_frame_holds_its_rules() {
-    let format = block_whir::BlockFormat::pinned()
-        .with_memory(MemoryFormat::Words)
-        .with_page_run(0);
+    let format = block_whir::BlockFormat::pinned().with_page_run(0);
     let counts = words_counts();
     // A chip-free statement frames as it is; the rest reads the whole set,
     // the chips' tables and MEMW_W included, with the chip refusal out.
@@ -4207,9 +4101,7 @@ fn the_word_format_frame_holds_its_rules() {
 /// reads nothing.
 #[test]
 fn the_word_format_refuses_every_chip_table() {
-    let format = block_whir::BlockFormat::pinned()
-        .with_memory(MemoryFormat::Words)
-        .with_page_run(0);
+    let format = block_whir::BlockFormat::pinned().with_page_run(0);
     let chip_free = chip_free_counts();
     frame_of(
         &words_statement(&format, &chip_free, CPU_WORD_TABLES),
@@ -4238,16 +4130,7 @@ fn the_word_format_refuses_every_chip_table() {
             frame_with_chips(&statement, &format).is_ok(),
             "{table}: without the refusal it frames"
         );
-        assert!(
-            block_whir::chip_tables_under(MemoryFormat::Words, &counts, words).is_err(),
-            "{table}"
-        );
-        for memory in std::iter::once(MemoryFormat::Split) {
-            assert!(
-                block_whir::chip_tables_under(memory, &counts, words).is_ok(),
-                "{memory:?} {table}"
-            );
-        }
+        assert!(block_whir::chip_tables(&counts, words).is_err(), "{table}");
     }
     let mut counts = chip_free.clone();
     counts.copy = 2;
@@ -4257,46 +4140,9 @@ fn the_word_format_refuses_every_chip_table() {
     counts.ecdas = 1;
     let mut words = CPU_WORD_TABLES;
     words[6] = 1;
-    assert!(block_whir::chip_tables_under(MemoryFormat::Words, &counts, words).is_ok());
+    assert!(block_whir::chip_tables(&counts, words).is_ok());
     let statement = words_statement(&format, &counts, words);
     frame_of(&statement, &format).expect("the word format's chip tables frame");
-}
-
-/// ★ Under the split and fused formats the word tables' counts are absorbed
-/// nowhere, so any count but zero is refused: a statement that frames, its
-/// counts then set to `1` in one family or `2^32 − 1`, is refused under each;
-/// with the refusal taken out (a control mutant) each frames, the counts read
-/// as none, so the field would otherwise be free.
-#[test]
-fn a_split_or_fused_statement_stating_word_tables_is_refused() {
-    for memory in std::iter::once(MemoryFormat::Split) {
-        let format = block_whir::BlockFormat::pinned().with_memory(memory);
-        let honest = words_statement(&format, &words_counts(), [0; 7]);
-        assert!(
-            frame_of(&honest, &format).is_ok(),
-            "{memory:?}: the honest statement"
-        );
-        for stated in [
-            [1, 0, 0, 0, 0, 0, 0],
-            [0, 0, 0, 0, 0, 0, u64::from(u32::MAX)],
-        ] {
-            let mut forged = honest.clone();
-            forged.word_memory = stated;
-            let refused = frame_of(&forged, &format);
-            assert!(
-                matches!(&refused, Err(crate::Error::InvalidTableCounts(why)) if why.contains("states no word table")),
-                "{memory:?} {stated:?}: {:?}",
-                refused.err()
-            );
-            block_whir::WORD_COUNTS_UNCHECKED.with(|c| c.set(true));
-            let control = frame_of(&forged, &format);
-            block_whir::WORD_COUNTS_UNCHECKED.with(|c| c.set(false));
-            assert!(
-                control.is_ok(),
-                "{memory:?} {stated:?}: without the refusal it frames"
-            );
-        }
-    }
 }
 
 /// The CPU's memory dispatch (`cpu.rs`' MEMORY send) carries the address as
@@ -4368,9 +4214,7 @@ fn the_cpu_dispatches_a_range_checked_address() {
     ] {
         let format = block_whir::BlockFormat {
             registers,
-            ..block_whir::BlockFormat::pinned()
-                .with_memory(MemoryFormat::Words)
-                .with_page_run(0)
+            ..block_whir::BlockFormat::pinned().with_page_run(0)
         };
         let frame = frame_of(
             &words_statement(&format, &chip_free_counts(), CPU_WORD_TABLES),
@@ -4648,8 +4492,7 @@ fn the_census_refuses_each_mutant() {
 
 /// ★ The word memory format is the verifier's to read and the prover's to
 /// make under the in-row register format: the format check takes it (the
-/// verifier frames a statement under it), the windowed build's setters take
-/// it, and the prove refuses it at its entry under the 32-bit register
+/// verifier frames a statement under it), and the prove refuses it at its entry under the 32-bit register
 /// format, whose register accesses MEMW_R cannot take go to tables the format
 /// retires. Under it the fused pair is `[0, 0]`; its statement words are its
 /// form word and each word family's count.
@@ -4657,23 +4500,16 @@ fn the_census_refuses_each_mutant() {
 fn the_word_format_is_proved_under_the_in_row_registers_alone() {
     let words = block_whir::BlockFormat {
         registers: crate::tables::register::RegisterFormat::Tokens32,
-        ..block_whir::BlockFormat::pinned()
-            .with_memory(MemoryFormat::Words)
-            .with_page_run(0)
+        ..block_whir::BlockFormat::pinned().with_page_run(0)
     };
     assert!(block_whir::check_memory_format(&words).is_ok());
     assert!(block_whir::refuse_unprovable(&words).is_err());
-    let in_row = block_whir::BlockFormat::production()
-        .with_memory(MemoryFormat::Words)
-        .with_page_run(0);
+    let in_row = block_whir::BlockFormat::production().with_page_run(0);
     assert!(block_whir::check_memory_format(&in_row).is_ok());
     assert!(block_whir::refuse_unprovable(&in_row).is_ok());
-    for memory in std::iter::once(MemoryFormat::Split) {
-        assert!(block_whir::refuse_unprovable(&words.with_memory(memory)).is_ok());
-    }
-    assert!(block_whir::fused_tables_under(MemoryFormat::Words, [0, 0]).is_ok());
+    assert!(block_whir::fused_tables([0, 0]).is_ok());
     for stated in [[1, 0], [0, 1]] {
-        assert!(block_whir::fused_tables_under(MemoryFormat::Words, stated).is_err());
+        assert!(block_whir::fused_tables(stated).is_err());
     }
     // The prove refuses the 32-bit register format at its entry, before
     // anything runs.
@@ -4691,18 +4527,10 @@ fn the_word_format_is_proved_under_the_in_row_registers_alone() {
         "the prover refuses the word format's 32-bit registers: {:?}",
         refused.err()
     );
-    // The windowed build and its regenerator take it at their setters.
-    use crate::tables::trace_builder::{RegenBuilder, WindowedTraceBuilder};
-    let program = executor::elf::Elf::load(&elf).expect("the ELF loads");
-    let max_rows = crate::tables::MaxRowsConfig::small();
-    let builder = WindowedTraceBuilder::new(&program, &[], &max_rows).expect("a builder");
-    assert!(builder.memory_format(MemoryFormat::Words).is_ok());
-    let regen = RegenBuilder::new(&program, &[], &max_rows).expect("a regenerator");
-    assert!(regen.memory_format(MemoryFormat::Words).is_ok());
     // Its statement words: its form word, then each family's count, then
     // the call tables' word and their number (none here).
     assert_eq!(
-        block_whir::fused_statement_words(MemoryFormat::Words, [1, 2, 3, 4, 5, 6, 7], &[]),
+        block_whir::fused_statement_words([1, 2, 3, 4, 5, 6, 7], &[]),
         vec![
             block_whir::WORD_MEMORY_WORD,
             1,
@@ -4719,12 +4547,13 @@ fn the_word_format_is_proved_under_the_in_row_registers_alone() {
 }
 
 /// ★ Under the word format every table it retires is refused by count:
-/// LOAD, STORE, MEMW, MEMW_A, MEM_LOAD, MEM_STORE.
-/// Under the split and fused formats the check reads nothing.
+/// LOAD, STORE, MEMW, MEMW_A ([`block_whir::retired_tables`]), MEM_LOAD,
+/// MEM_STORE ([`block_whir::fused_tables`]).
 #[test]
 fn the_word_format_refuses_every_retired_table() {
     let zero = zero_counts();
-    assert!(block_whir::word_tables_under(MemoryFormat::Words, &zero, [0, 0]).is_ok());
+    assert!(block_whir::retired_tables(&zero).is_ok());
+    assert!(block_whir::fused_tables([0, 0]).is_ok());
     let each: [(&str, crate::TableCounts, [u64; 2]); 6] = [
         (
             "LOAD",
@@ -4762,14 +4591,17 @@ fn the_word_format_refuses_every_retired_table() {
         ("MEM_STORE", zero.clone(), [0, 1]),
     ];
     for (table, counts, fused) in each {
-        let refused = block_whir::word_tables_under(MemoryFormat::Words, &counts, fused);
+        let refused =
+            block_whir::retired_tables(&counts).and_then(|()| block_whir::fused_tables(fused));
+        let named = if fused == [0, 0] {
+            format!("no {table} table")
+        } else {
+            format!("the word memory format states no fused table, not {fused:?}")
+        };
         assert!(
-            matches!(&refused, Err(crate::Error::InvalidTableCounts(why)) if why.contains(&format!("no {table} table"))),
+            matches!(&refused, Err(crate::Error::InvalidTableCounts(why)) if why.contains(&named)),
             "{table}: {refused:?}"
         );
-        for memory in std::iter::once(MemoryFormat::Split) {
-            assert!(block_whir::word_tables_under(memory, &counts, fused).is_ok());
-        }
     }
 }
 
@@ -4945,9 +4777,7 @@ fn the_census_holds_a_stores_new_word_and_the_sets_byte_messages() {
 /// leaves would otherwise assert while emitting).
 #[test]
 fn the_block_tree_refuses_a_word_block_with_a_fixed_table_off_its_height() {
-    let format = block_whir::BlockFormat::production()
-        .with_memory(MemoryFormat::Words)
-        .with_page_run(0);
+    let format = block_whir::BlockFormat::production().with_page_run(0);
     let statement = words_statement(&format, &chip_free_counts(), CPU_WORD_TABLES);
     frame_of(&statement, &format).expect("the verifier frames it");
     let elf = crate::test_utils::asm_elf_bytes("all_instructions_64");
@@ -5107,9 +4937,7 @@ fn the_chip_free_word_frame_has_one_syscall_receiver() {
     ] {
         let format = block_whir::BlockFormat {
             registers,
-            ..block_whir::BlockFormat::pinned()
-                .with_memory(MemoryFormat::Words)
-                .with_page_run(0)
+            ..block_whir::BlockFormat::pinned().with_page_run(0)
         };
         let frame = frame_of(
             &words_statement(&format, &chip_free_counts(), CPU_WORD_TABLES),
@@ -5181,7 +5009,7 @@ fn the_chip_free_word_frame_has_one_syscall_receiver() {
 }
 
 /// ★ The chip rule reads exactly the chips the word format takes no call of
-/// yet: each table count set alone to 1 is refused by `chip_tables_under`
+/// yet: each table count set alone to 1 is refused by `chip_tables`
 /// under the word format if and only if it is IS_WH's, BLAKE3's, ECSM's or
 /// HINT's (`chip_counts` names every count, so a count added later is placed
 /// there before the verifier builds).
@@ -5218,52 +5046,24 @@ fn the_chip_rule_reads_exactly_the_chips_the_word_format_does_not_take() {
         .filter(|(_, set)| {
             let mut c = zero_counts();
             set(&mut c);
-            block_whir::chip_tables_under(MemoryFormat::Words, &c, [0; 7]).is_err()
+            block_whir::chip_tables(&c, [0; 7]).is_err()
         })
         .map(|(name, _)| *name)
         .collect();
     assert_eq!(refused, BTreeSet::from(["blake3", "ecsm", "hint", "is_wh"]));
 }
 
-/// ★ The downgrade pair on the chip counts: a word-format statement stating
-/// COPY_W, KECCAK_W and ECREC_W tables (and MEMW_W) is refused by the split
-/// and fused verifiers (they absorb no word count); a split statement stating
-/// COPY, KECCAK and ECREC tables with the MEMW_A table their byte messages
-/// need is refused by the word format's verifier (it retires MEMW_A). With
-/// each rule taken out (a control mutant) each frames, so the rule is what
-/// refuses it at the frame.
+/// ★ A statement stating COPY, KECCAK and ECREC tables with the MEMW_A table
+/// their byte messages needed is refused by the word format's verifier (it
+/// retires MEMW_A), by name. With both rules taken out (a control mutant) it
+/// is still refused, later and by another check: no AIR set builds a MEMW_A
+/// table any more, so the stated tables no longer line up with the frame's.
 #[test]
 fn a_chip_statement_is_refused_across_the_word_format() {
-    let words = block_whir::BlockFormat::pinned()
-        .with_memory(MemoryFormat::Words)
-        .with_page_run(0);
-    let mut counts = chip_free_counts();
-    counts.copy = 2;
-    counts.keccak = 1;
-    counts.keccak_rnd = 1;
-    counts.ecrec = 1;
-    counts.ecdas = 1;
-    let mut stated = CPU_WORD_TABLES;
-    stated[6] = 1;
-    for memory in std::iter::once(MemoryFormat::Split) {
-        let f = block_whir::BlockFormat::pinned().with_memory(memory);
-        let statement = words_statement(&f, &counts, stated);
-        let refused = frame_of(&statement, &f);
-        assert!(
-            matches!(&refused, Err(crate::Error::InvalidTableCounts(why)) if why.contains("states no word table")),
-            "{memory:?}: {:?}",
-            refused.err()
-        );
-        block_whir::WORD_COUNTS_UNCHECKED.with(|c| c.set(true));
-        let control = frame_of(&statement, &f);
-        block_whir::WORD_COUNTS_UNCHECKED.with(|c| c.set(false));
-        assert!(control.is_ok(), "{memory:?}: control: {:?}", control.err());
-    }
-    let split = block_whir::BlockFormat::pinned().with_memory(MemoryFormat::Split);
+    let words = block_whir::BlockFormat::pinned().with_page_run(0);
     let mut theirs = words_counts();
     theirs.copy = 2;
     theirs.memw_aligned = 1;
-    assert!(frame_of(&words_statement(&split, &theirs, [0; 7]), &split).is_ok());
     let statement = words_statement(&words, &theirs, CPU_WORD_TABLES);
     let refused = frame_of(&statement, &words);
     assert!(
@@ -5276,7 +5076,11 @@ fn a_chip_statement_is_refused_across_the_word_format() {
     let control = frame_of(&statement, &words);
     block_whir::CHIP_COUNTS_UNCHECKED.with(|c| c.set(false));
     block_whir::RETIRED_COUNTS_UNCHECKED.with(|c| c.set(false));
-    assert!(control.is_ok(), "control: {:?}", control.err());
+    assert!(
+        matches!(&control, Err(e) if !e.to_string().contains("states no MEMW_A table")),
+        "control: {:?}",
+        control.err()
+    );
 }
 
 fn load2w_without_carry_bit(row: &[FE]) -> Vec<FE> {
@@ -5601,9 +5405,7 @@ fn the_word_frame_with_chips_has_their_receivers_and_no_ram_byte_sender() {
     ] {
         let format = block_whir::BlockFormat {
             registers,
-            ..block_whir::BlockFormat::pinned()
-                .with_memory(MemoryFormat::Words)
-                .with_page_run(0)
+            ..block_whir::BlockFormat::pinned().with_page_run(0)
         };
         let mut counts = chip_free_counts();
         counts.copy = 1;

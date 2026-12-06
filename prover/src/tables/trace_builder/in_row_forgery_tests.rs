@@ -660,7 +660,7 @@ fn keep_alive_rows_map_one_to_one_onto_the_slots_that_read_ts_less_one() {
     for name in [
         "keep_alive_regs",
         "all_instructions_64",
-        "test_keccak_multi",
+        "test_keccak256_stream",
         "loop_4096",
     ] {
         let (_program, traces) = honest(name);
@@ -905,7 +905,7 @@ fn the_residual_constraints_read_zero_on_honest_rows_and_not_on_violating_ones()
 /// negated, difference or linear weight.
 #[test]
 fn every_is_half_sender_of_the_in_row_airs_weighs_a_bit() {
-    let (program, traces) = honest("test_keccak_multi");
+    let (program, traces) = honest("test_keccak256_stream");
     let opts = stark::proof::options::ProofOptions::default_test_options();
     let inputs = crate::BlockAirInputs::new(
         &opts,
@@ -914,15 +914,12 @@ fn every_is_half_sender_of_the_in_row_airs_weighs_a_bit() {
         &traces.public_output_bytes,
     )
     .expect("the inputs");
-    let pages = traces.page_configs.clone();
     let airs = crate::block_airs(
         &program,
         &opts,
-        &pages,
         &traces.table_counts(),
         &inputs,
         crate::block_whir::BlockFormat::production().keccak_rnd,
-        crate::block_whir::BlockFormat::production().memw_aligned,
         RegisterFormat::InRow,
         crate::block_whir::BlockFormat::production().ecdas,
     );
@@ -966,7 +963,7 @@ fn every_is_half_sender_of_the_in_row_airs_weighs_a_bit() {
 fn decode_never_flags_a_read_or_write_of_x0() {
     for name in [
         "all_instructions_64",
-        "test_keccak_multi",
+        "test_keccak256_stream",
         "keep_alive_regs",
     ] {
         let (program, _) = run(name);
@@ -995,7 +992,7 @@ fn every_register_runs_one_path_from_its_initial_token_to_its_final_one() {
     for name in [
         "all_instructions_64",
         "keep_alive_regs",
-        "test_keccak_multi",
+        "test_keccak256_stream",
         "test_commit_split",
     ] {
         let (program, mut traces) = honest(name);
@@ -1032,26 +1029,7 @@ fn reg_paths(program: &Elf, traces: &mut Traces) -> BTreeMap<u64, Vec<(u64, [u32
     use super::bus_net_tests::multiplicity;
     with_verifier_files(program, traces);
     let opts = stark::proof::options::ProofOptions::default_test_options();
-    let inputs = crate::BlockAirInputs::new(
-        &opts,
-        program,
-        crate::cpu_heights_from_traces(traces),
-        &traces.public_output_bytes,
-    )
-    .expect("the inputs");
-    let counts = traces.table_counts();
-    let pages = traces.page_configs.clone();
-    let airs = crate::block_airs(
-        program,
-        &opts,
-        &pages,
-        &counts,
-        &inputs,
-        crate::block_whir::BlockFormat::production().keccak_rnd,
-        crate::block_whir::BlockFormat::production().memw_aligned,
-        RegisterFormat::InRow,
-        crate::block_whir::BlockFormat::production().ecdas,
-    );
+    let airs = crate::test_utils::word_trace_airs(program, &opts, traces);
     let reg_bus = u64::from(BusId::Reg);
     type Token = (u64, [u32; 2]);
     // Per register: each consumed token to the token the same node produces;
@@ -1143,54 +1121,6 @@ fn reg_paths(program: &Elf, traces: &mut Traces) -> BTreeMap<u64, Vec<(u64, [u32
         ends.keys()
     );
     paths
-}
-
-/// ★ O5: a register access routed to MEMW_A under the in-row format (a
-/// residual read taken out, the same MEMW message received by a MEMW_A row in
-/// the build's form, its reader re-pointed) balances the MEMW and REG buses
-/// (its timestamp comparison is an ALU request the LT tables answer once the
-/// prover adds its row), but leaves the MEMW_A row's register tokens on the
-/// Memory bus: no table produces a register token there any more (REGISTER
-/// and the PC are on the REG bus), so the chain it consumes from has no
-/// start.
-#[test]
-fn a_register_routed_to_memw_a_leaves_tokens_no_table_starts() {
-    use crate::tables::memw_aligned::{self, AlignedRow, MemwAlignedOrder};
-    let (program, mut traces) = honest("test_keccak_multi");
-    let (row, consumer) = residual_rows(&traces)
-        .into_iter()
-        .filter(|r| r.read && !r.keep && r.reg != 255 && read_keeps_value(&traces, r.node))
-        .map(|r| (r, consumer_of(&traces, r.reg, r.ts)))
-        .find(|(r, c)| in_slot_reach(&traces, *c, r.old_ts) && r.ts < 1 << 32)
-        .expect("a residual read");
-    let (table, r) = residual_mut(&mut traces, row.node);
-    let val = [
-        get(table, r, res::VAL_0) as u32,
-        get(table, r, res::VAL_1) as u32,
-    ];
-    let op = super::build_reg_fallback(2 * row.reg, val, val, row.ts, row.old_ts, true);
-    // The build's (and the nets' AIRs') MEMW_A form.
-    let aligned = AlignedRow::from_memw(&op, MemwAlignedOrder::Lt).expect("an aligned row");
-    set_u64(table, r, res::MU_READ, 0);
-    repoint(&mut traces, consumer, row.old_ts);
-    traces
-        .memw_aligneds
-        .push(memw_aligned::generate_memw_aligned_trace(&[aligned]));
-    let forged = left(&program, &mut traces, &|_| None);
-    let lt_request = vec![(vec![row.old_ts, 0, row.ts, 0, 4, 1, 0], 1)];
-    assert!(
-        forged.bus_names().iter().all(|b| *b == "Alu")
-            && forged
-                .buses
-                .get(&u64::from(BusId::Alu))
-                .is_none_or(|t| *t == lt_request)
-            && forged.out_of_range.is_empty(),
-        "the MEMW and REG buses balance; ALU holds the row's true comparison alone: {forged}"
-    );
-    assert!(
-        forged.memory_registers.iter().any(|(_, net)| *net > 0),
-        "a register token consumed on the Memory bus that no table produced: {forged}"
-    );
 }
 
 /// ★ O6: the PC chain with one 64-bit token cannot run past the exit call.
@@ -1338,7 +1268,7 @@ fn the_pc_chains_end_is_the_verifiers_constants() {
     for name in [
         "all_instructions_64",
         "keep_alive_regs",
-        "test_keccak_multi",
+        "test_keccak256_stream",
     ] {
         let (_program, traces) = honest(name);
         for t in &traces.cpus {
@@ -1726,126 +1656,4 @@ fn decode_flags_no_x0_and_names_the_pc_only_on_jal_and_auipc() {
     }
     println!("DECODE KINDS CHECKED: {kinds:?}");
     assert_eq!(kinds.len(), 14, "every instruction kind: {kinds:?}");
-}
-
-// ---- registers routed to MEMW_A under the production pair (in-row registers, MEMW_A in limbs) ------------------------
-
-/// The in-row build of `program`'s run with MEMW_A in the limbs form, as the
-/// pinned block format builds it.
-fn in_row_limbs_build(program: &Elf, logs: &[Log]) -> Traces {
-    use crate::tables::memw_aligned::MemwAlignedOrder;
-    windowed(program, logs, &MaxRowsConfig::small(), 1000, &|b| {
-        b.register_format(RegisterFormat::InRow)
-            .and_then(|b| b.memw_aligned_order(MemwAlignedOrder::Limbs))
-            .expect("before any window")
-    })
-}
-
-/// MEMW_A's interactions in the limbs form, for every MEMW_A table, with
-/// `edit` applied (the nets' own AIRs take the per-table STARK's form).
-fn memw_a_limbs(edit: fn(&mut Vec<BusInteraction>)) -> Over {
-    use crate::tables::memw_aligned::{MemwAlignedOrder, bus_interactions_for};
-    Box::new(move |name: &str| {
-        name.starts_with("MEMW_A[").then(|| {
-            let mut list = bus_interactions_for(MemwAlignedOrder::Limbs);
-            edit(&mut list);
-            list
-        })
-    })
-}
-
-/// The limbs' high-limb lookup, `IS_HALF[STEP_1]`, taken out: a witness mutant.
-fn without_the_high_limb(list: &mut Vec<BusInteraction>) {
-    use crate::tables::memw_aligned::cols as aligned;
-    let before = list.len();
-    list.retain(|i| {
-        !(i.bus_id == u64::from(BusId::IsHalfword) && i.columns_read().contains(&aligned::STEP_1))
-    });
-    assert_eq!(list.len(), before - 1, "one IS_HALF[STEP_1] lookup");
-}
-
-/// A residual register read of the honest limbs build of `test_keccak_multi`
-/// taken out and its MEMW message received by a new MEMW_A row in the limbs
-/// form instead, the read's REG consumer re-pointed past it (so the REG and
-/// MEMW buses balance). `old_ts_is_ts`: the row's old token is its own new one
-/// (a self-loop), its limbs set to `STEP_0 + 2^16·STEP_1 = p − 1`.
-fn register_routed_to_memw_a_limbs(old_ts_is_ts: bool) -> (Elf, Traces, Over) {
-    use crate::tables::memw_aligned::{self, AlignedRow, MemwAlignedOrder, cols as aligned};
-    let (program, logs) = run("test_keccak_multi");
-    let mut traces = in_row_limbs_build(&program, &logs);
-    let over = memw_a_limbs(|_| {});
-    let control = left(&program, &mut traces, &*over);
-    assert!(control.accepted(), "the honest limbs build: {control}");
-    let (row, consumer) = residual_rows(&traces)
-        .into_iter()
-        .filter(|r| r.read && !r.keep && r.reg != 255 && read_keeps_value(&traces, r.node))
-        .map(|r| (r, consumer_of(&traces, r.reg, r.ts)))
-        .find(|(r, c)| in_slot_reach(&traces, *c, r.old_ts) && r.ts < 1 << 32)
-        .expect("a residual read");
-    let (table, r) = residual_mut(&mut traces, row.node);
-    let val = [
-        get(table, r, res::VAL_0) as u32,
-        get(table, r, res::VAL_1) as u32,
-    ];
-    let op = super::build_reg_fallback(2 * row.reg, val, val, row.ts, row.old_ts, true);
-    let aligned_row =
-        AlignedRow::from_memw(&op, MemwAlignedOrder::Limbs).expect("an aligned row in limbs");
-    assert!(aligned_row.limbs(), "the row is in the limbs form");
-    set_u64(table, r, res::MU_READ, 0);
-    repoint(&mut traces, consumer, row.old_ts);
-    let mut memw_a = memw_aligned::generate_memw_aligned_trace(&[aligned_row]);
-    if old_ts_is_ts {
-        set_u64(&mut memw_a, 0, aligned::STEP_0, 0);
-        set_u64(&mut memw_a, 0, aligned::STEP_1, (P - 1) >> 16);
-    }
-    traces.memw_aligneds.push(memw_a);
-    (program, traces, over)
-}
-
-/// ★ A register access routed to MEMW_A in the limbs form under the in-row
-/// register format: MEMW_A's `IS_REGISTER` column is free, so a row may take
-/// a chip's register read. Its MEMW and REG buses balance, it asks no
-/// comparison of the ALU bus (the limbs replace the LT lookup) and its limbs
-/// are in range, but its old register token is left on the Memory bus: no
-/// table produces a register token there under the in-row format, so the
-/// chain it would consume from has no start.
-#[test]
-fn a_register_routed_to_memw_a_in_limbs_leaves_a_token_no_table_starts() {
-    let (program, mut traces, over) = register_routed_to_memw_a_limbs(false);
-    let forged = left(&program, &mut traces, &*over);
-    println!("REGISTER ROUTED TO MEMW_A (limbs): {forged}");
-    assert!(
-        forged.buses.is_empty() && forged.out_of_range.is_empty(),
-        "the MEMW, REG and ALU buses balance and the limbs are in range: {forged}"
-    );
-    assert!(
-        forged.memory_registers.iter().any(|(_, net)| *net > 0),
-        "a register token consumed on the Memory bus that no table produced: {forged}"
-    );
-}
-
-/// ★ The closed loop of the same routing: the MEMW_A row consumes the very
-/// register token it produces, so the Memory bus balances too. The limbs then
-/// read `STEP_0 + 2^16·STEP_1 = p − 1`, and the high limb's `IS_HALF` lookup
-/// alone refuses it; with that one lookup taken out every bus balances.
-#[test]
-fn a_register_self_loop_through_memw_a_in_limbs_is_refused_by_its_high_limb() {
-    let (program, mut traces, _) = register_routed_to_memw_a_limbs(true);
-    let over = memw_a_limbs(|_| {});
-    let forged = left(&program, &mut traces, &*over);
-    println!("REGISTER SELF-LOOP THROUGH MEMW_A (limbs): {forged}");
-    assert!(
-        forged.buses.is_empty() && forged.memory_registers.is_empty(),
-        "only the range check refuses it: {forged}"
-    );
-    assert_eq!(
-        forged.out_of_range,
-        vec![(P - 1) >> 16],
-        "the high limb is out of range: {forged}"
-    );
-    let without = left(&program, &mut traces, &*memw_a_limbs(without_the_high_limb));
-    assert!(
-        without.accepted(),
-        "without the high limb's lookup the self-loop balances: {without}"
-    );
 }

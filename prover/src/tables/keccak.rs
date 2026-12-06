@@ -323,16 +323,6 @@ pub fn generate_keccak_trace_as(
     generate_keccak_rows_as(ops, ops.len().next_power_of_two().max(4), form)
 }
 
-/// Whether [`generate_keccak_rows_as`] in `form` writes its rows packed, with no
-/// 64-bit table on the way: in [`TraceForm::Narrow`] once an earlier KECCAK
-/// trace of this process left its widths (`tables::gpack`).
-pub(crate) fn rows_written_packed(form: TraceForm) -> bool {
-    matches!(
-        super::gpack::Plan::new(form, &WIDTHS, cols::NUM_COLUMNS),
-        super::gpack::Plan::Write(_)
-    )
-}
-
 /// A KECCAK table of `num_rows` rows in `form`: `ops` (at most `num_rows`, a row
 /// each, one permutation call a row), then the padding rows. A row reads its own op alone and
 /// the padding rows are constants, so rows `[k·R, (k+1)·R)` of the whole padded
@@ -886,11 +876,6 @@ thread_local! {
     /// The checks a test leaves out ([`SpongeCheck`]), one bit each; set
     /// through [`leave_out`].
     pub(crate) static DROPPED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    /// A test's forgery of a call's rows before the walk emits their memory
-    /// traffic (`trace_builder::collect_keccak256_ops`).
-    #[allow(clippy::type_complexity)]
-    pub(crate) static FORGE: std::cell::RefCell<Option<Box<dyn Fn(&mut Vec<KeccakOperation>)>>> =
-        const { std::cell::RefCell::new(None) };
 }
 
 /// Whether a test left `check` out; never outside the tests.
@@ -898,8 +883,7 @@ thread_local! {
 pub(crate) fn dropped(check: SpongeCheck) -> bool {
     #[cfg(test)]
     {
-        let bits = DROPPED.with(|d| d.get())
-            | DROPPED_EVERYWHERE.load(std::sync::atomic::Ordering::Relaxed);
+        let bits = DROPPED.with(|d| d.get());
         bits & (1 << check as u32) != 0
     }
     #[cfg(not(test))]
@@ -915,45 +899,6 @@ pub(crate) fn dropped(check: SpongeCheck) -> bool {
 pub(crate) fn leave_out(checks: &[SpongeCheck]) {
     let bits = checks.iter().fold(0u32, |a, c| a | (1 << *c as u32));
     DROPPED.with(|d| d.set(bits));
-}
-
-/// The checks left out on EVERY thread of the process, one bit each: the box
-/// test's real prove and verify, whose table workers are plain scoped threads
-/// that no thread-local reaches. Set only through [`LeftOutEverywhere`], by a
-/// test that runs alone in its process (it would loosen any other KECCAK proof
-/// made meanwhile).
-#[cfg(test)]
-static DROPPED_EVERYWHERE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// Leaves checks out process-wide while it lives; dropping it (also on a
-/// panic) puts every check back.
-#[cfg(test)]
-pub(crate) struct LeftOutEverywhere;
-
-#[cfg(test)]
-impl LeftOutEverywhere {
-    pub(crate) fn new(checks: &[SpongeCheck]) -> Self {
-        let bits = checks.iter().fold(0u32, |a, c| a | (1 << *c as u32));
-        DROPPED_EVERYWHERE.store(bits, std::sync::atomic::Ordering::SeqCst);
-        LeftOutEverywhere
-    }
-}
-
-#[cfg(test)]
-impl Drop for LeftOutEverywhere {
-    fn drop(&mut self) {
-        DROPPED_EVERYWHERE.store(0, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-/// A test's forgery of one call's rows (see [`FORGE`]).
-#[cfg(test)]
-pub(crate) fn forge(rows: &mut Vec<KeccakOperation>) {
-    FORGE.with(|f| {
-        if let Some(f) = f.borrow().as_ref() {
-            f(rows)
-        }
-    });
 }
 
 /// Recomputes a call's permutations from its rows' masks and messages, starting

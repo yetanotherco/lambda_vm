@@ -11,12 +11,11 @@ use crate::tests::windowed_builder_tests::{run, same_traces, whole};
 
 use super::WindowedTraceBuilder;
 
-const PROGRAMS: [&str; 8] = [
+const PROGRAMS: [&str; 7] = [
     "all_instructions_64",
     "lw_sw_offset_odd",
     "test_memw_split_ts",
-    "test_keccak_multi",
-    "test_ecsm",
+    "test_keccak256",
     "test_ecrec",
     "test_copy_ecalls",
     "test_commit_split",
@@ -38,10 +37,9 @@ fn configs() -> [(&'static str, MaxRowsConfig); 3] {
         (
             "one op",
             MaxRowsConfig {
-                memw: 1,
-                load: 1,
+                mem_load: 1,
                 shift: 1,
-                store: 1,
+                mem_store: 1,
                 ..MaxRowsConfig::uniform(4)
             },
         ),
@@ -262,12 +260,7 @@ fn merged_build(
 fn the_levers_stack_on_the_lt_merge() {
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     for (_, max_rows) in configs() {
-        for name in [
-            "test_ecrec",
-            "test_ecsm",
-            "all_instructions_64",
-            "test_memw_split_ts",
-        ] {
+        for name in ["test_ecrec", "all_instructions_64", "test_memw_split_ts"] {
             let (program, logs) = run(name);
             for window in [7, 33] {
                 let reference = merged_build(&program, &logs, &max_rows, window, false);

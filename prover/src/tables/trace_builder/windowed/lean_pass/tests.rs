@@ -18,22 +18,25 @@ use crate::tables::MaxRowsConfig;
 use crate::tables::decode::DecodeTable;
 use crate::test_utils::asm_elf_bytes;
 
-const PROGRAMS: [&str; 10] = [
+const PROGRAMS: [&str; 8] = [
     "all_instructions_64",
     "lw_sw_offset_odd",
     "test_memw_split_ts",
-    "test_keccak_multi",
     "test_keccak256",
-    "test_blake3",
-    "test_blake3_absorb",
+    "test_arith256",
+    "test_copy_ecalls",
     "test_commit_split",
-    "test_ecsm",
     "test_ecrec",
 ];
 
 /// Rust guests, built by `make compile-programs-rust`: longer runs over a heap
-/// and a stack, KECCAK and ECSM from Rust, and HINT.
-const RUST_PROGRAMS: [&str; 4] = ["hashmap", "keccak_precompile", "ecsm", "hint_min"];
+/// and a stack, and DMA calls from Rust.
+const RUST_PROGRAMS: [&str; 4] = [
+    "hashmap",
+    "dma_memcpy_implicit",
+    "dma_memset_cases",
+    "dma_memcpy_min",
+];
 
 fn programs() -> Vec<(String, Elf)> {
     let rust = |name: &str| {
@@ -92,9 +95,7 @@ fn differences(a: &WalkedWindow, b: &WalkedWindow) -> Vec<&'static str> {
     [
         ("cpu", same(&a.cpu_ops, &b.cpu_ops)),
         ("memw_r", same(&x.memw.register_rows, &y.memw.register_rows)),
-        ("memw_a", same(&x.memw.aligned, &y.memw.aligned)),
-        ("memw", same(&x.memw.general, &y.memw.general)),
-        ("load", same(&x.load_ops, &y.load_ops)),
+        ("words", x.word_rows == y.word_rows),
         ("lt", same(&x.lt_ops, &y.lt_ops)),
         ("shift", same(&x.shift_ops, &y.shift_ops)),
         ("bitwise", same(&x.bitwise_ops, &y.bitwise_ops)),
@@ -166,9 +167,7 @@ impl Setup {
         let (mut sizes, mut cycles, mut windows, mut secs) = (WalkSizes::default(), first, 0, 0.0);
         Walker {
             decode: &self.decode,
-            order: crate::tables::memw_aligned::MemwAlignedOrder::Lt,
-            registers: crate::tables::register::RegisterFormat::Tokens32,
-            memory: crate::tables::fused_memory::MemoryFormat::Split,
+            registers: crate::tables::register::RegisterFormat::InRow,
             lookups: self.lookups,
             keep_logs: false,
             batch: self.batch,
@@ -189,29 +188,57 @@ impl Setup {
     }
 }
 
-/// The memory bytes whose old timestamp the window's MEMW and MEMW_A rows keep
-/// (within each access's width), last accessed before the window (timestamps
-/// below `first_ts`), sorted.
+/// The memory bytes of each word whose old timestamp the window's word rows
+/// keep (the CPU's six families and the chips' MEMW_W rows: every byte of the
+/// word), the word last accessed before the window (timestamps below
+/// `first_ts`), sorted.
 fn first_accessed(window: &WalkedWindow, first_ts: u64) -> Vec<u64> {
-    let mut out = Vec::new();
-    for op in window.walk.memw.general.iter().filter(|op| !op.is_register) {
-        for i in 0..op.width as usize {
-            if op.old_timestamp[i] < first_ts {
-                out.push(op.base_address.wrapping_add(i as u64));
-            }
-        }
-    }
-    for row in window
-        .walk
-        .memw
-        .aligned
+    let rows = &window.walk.word_rows;
+    let key = |address: u64| address & !7;
+    let mut words: Vec<(u64, u64)> = Vec::new();
+    words.extend(
+        rows.load8
+            .iter()
+            .map(|r| (key(r.address()), r.old_timestamp())),
+    );
+    words.extend(
+        rows.store8
+            .iter()
+            .map(|r| (key(r.address()), r.old_timestamp())),
+    );
+    words.extend(
+        rows.loadw
+            .iter()
+            .map(|r| (key(r.address()), r.old_timestamp())),
+    );
+    words.extend(
+        rows.storew
+            .iter()
+            .map(|r| (key(r.address()), r.old_timestamp())),
+    );
+    for (address, old) in rows
+        .load2w
         .iter()
-        .filter(|row| !row.is_register())
+        .map(|r| (r.address(), r.old_timestamps()))
+        .chain(
+            rows.store2w
+                .iter()
+                .map(|r| (r.address(), r.old_timestamps())),
+        )
     {
-        if row.old_timestamp() < first_ts {
-            out.extend((0..row.width() as u64).map(|i| row.base_address().wrapping_add(i)));
-        }
+        words.push((key(address), old[0]));
+        words.push((key(address) + 8, old[1]));
     }
+    words.extend(
+        rows.memw
+            .iter()
+            .map(|r| (key(r.address()), r.old_timestamp())),
+    );
+    let mut out: Vec<u64> = words
+        .into_iter()
+        .filter(|&(_, old)| old < first_ts)
+        .flat_map(|(word, _)| (0..8).map(move |i| word.wrapping_add(i)))
+        .collect();
     out.sort_unstable();
     out.dedup();
     out
@@ -222,11 +249,11 @@ fn first_accessed(window: &WalkedWindow, first_ts: u64) -> Vec<u64> {
 struct Seen {
     windows: usize,
     entries: usize,
-    /// KECCAK + BLAKE3, ECSM + absorb, HINT ops walked.
+    /// Keccak-256 blocks, COPY_W and SHA-256 rows, ECREC calls walked.
     ecalls: [usize; 3],
-    /// Entries a memory row keeps the old timestamp of, stamped before the
-    /// window, each dropped once and its window walked again; and of them, the
-    /// walks that differed.
+    /// Entries a word row keeps the old timestamp of, stamped before the
+    /// window, each dropped once and its window walked again; and of them,
+    /// the walks that differed.
     dropped: usize,
     caught: usize,
 }
@@ -236,13 +263,15 @@ struct Seen {
 /// walk holds and every entry) and registers must be the walk's, the entries
 /// distinct, each entry's snapshot value the walk's; the window walked from
 /// its entries must be the sequential walk's. With `drop`, up to three entries
-/// a window that a memory row needs (see [`first_accessed`]) are each left out
-/// once and the window walked again.
+/// a window that a word row needs (see [`first_accessed`]) are each left out
+/// once and the window walked again. The builder's walker lists its lookups
+/// (no counting where the rows are made), as [`Setup::walk`]'s does.
 fn side_by_side(name: &str, elf: &Elf, window: usize, drop: bool) -> Seen {
     let mut builder = WindowedTraceBuilder::new(elf, &[], &MaxRowsConfig::small())
         .expect("the builder")
         .drop_streamed_ops()
-        .expect("before any window");
+        .expect("before any window")
+        .count_where_made(false);
     let setup = Setup {
         decode: Arc::clone(&builder.decode),
         lookups: !builder.lean.lookups,
@@ -250,7 +279,8 @@ fn side_by_side(name: &str, elf: &Elf, window: usize, drop: bool) -> Seen {
         defer_ecrec: builder.defer_ecrec,
     };
     let mut pass = LeanPass::new(Arc::clone(&builder.decode), &builder.register_state)
-        .expect("the pass starts");
+        .expect("the pass starts")
+        .words(true);
     let mut runs = windows(elf, window);
     // The run's last window is the finish's.
     runs.pop();
@@ -300,11 +330,28 @@ fn side_by_side(name: &str, elf: &Elf, window: usize, drop: bool) -> Seen {
             "{name}/{window}, window {k}: walked from its entries"
         );
         if drop {
-            // Bytes whose old timestamp a memory row of the window keeps: an
-            // entry for one stamped before (timestamp > 0) must be needed.
+            // Bytes of the words a word row of the window keeps the old
+            // timestamp of: an entry for one stamped before (timestamp > 0)
+            // must be needed.
             let kept = first_accessed(&walked, first as u64 * 4 + 4);
+            // A byte left out reads as untouched (0, stamp 0): it changes the
+            // word the row reads when its value is not 0, or when it alone
+            // holds its word's stamp (the word's other entries keep it
+            // otherwise).
+            let word_stamp = |address: u64| {
+                let at = entries.iter().filter(|e| e.0 & !7 == address & !7);
+                let most = at.clone().map(|e| e.1).max().unwrap_or(0);
+                (most, at.filter(|e| e.1 == most).count())
+            };
+            let changes = |(address, ts): (u64, u64)| {
+                snapshot.load_byte(address) != 0 || word_stamp(address) == (ts, 1)
+            };
             let full: Vec<usize> = (0..entries.len())
-                .filter(|&i| entries[i].1 > 0 && kept.binary_search(&entries[i].0).is_ok())
+                .filter(|&i| {
+                    entries[i].1 > 0
+                        && kept.binary_search(&entries[i].0).is_ok()
+                        && changes(entries[i])
+                })
                 .collect();
             let picks = [full.first(), full.get(full.len() / 2), full.last()];
             let mut picked: Vec<usize> = picks.into_iter().flatten().copied().collect();
@@ -314,8 +361,7 @@ fn side_by_side(name: &str, elf: &Elf, window: usize, drop: bool) -> Seen {
                 fewer.remove(i);
                 let mut memory = state_from_entries(&fewer, snapshot);
                 let mut registers = copy(&regs);
-                // A wrong ECSM operand stops the walk (its witness refuses the
-                // point): seen as well.
+                // A word the state lacks stops the walk: seen as well.
                 let short = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     setup.walk(&mut memory, &mut registers, first, logs)
                 }));
@@ -328,9 +374,9 @@ fn side_by_side(name: &str, elf: &Elf, window: usize, drop: bool) -> Seen {
         seen.windows += 1;
         seen.entries += entries.len();
         let w = &walked.walk;
-        seen.ecalls[0] += w.keccak_ops.len() + w.blake3_ops.len();
-        seen.ecalls[1] += w.ecsm_ops.len() + w.blake3_absorb_ops.len();
-        seen.ecalls[2] += w.hint_ops.len() + w.ecrec_ops.len();
+        seen.ecalls[0] += w.keccak_ops.len();
+        seen.ecalls[1] += w.word_rows.copy.len() + w.word_rows.sha256.len();
+        seen.ecalls[2] += w.ecrec_ops.len();
     }
     seen
 }
@@ -344,7 +390,7 @@ fn cycles_of(elf: &Elf) -> usize {
         .len()
 }
 
-/// ★ For twelve programs at two window lengths each, at every window's start
+/// ★ For each program at two window lengths, at every window's start
 /// the pass holds the walk's timestamps and registers, its entries hold the
 /// walk's timestamps and the snapshot holds the walk's values there, and the
 /// window walked from them alone is the sequential walk's.
@@ -364,7 +410,7 @@ fn the_pass_keeps_the_walks_timestamps_registers_and_entries() {
     }
     assert!(
         total.ecalls.iter().all(|&n| n > 0),
-        "the programs reach KECCAK/BLAKE3, ECSM/absorb and HINT: {:?}",
+        "the programs reach Keccak-256, COPY_W/SHA-256 and ECREC: {:?}",
         total.ecalls
     );
     assert!(total.entries > 1000, "{} entries recorded", total.entries);
@@ -372,9 +418,9 @@ fn the_pass_keeps_the_walks_timestamps_registers_and_entries() {
 }
 
 /// ★ The entries are needed: an entry for a byte stamped before the window
-/// whose old timestamp a memory row keeps, left out, walks the window
-/// differently (or stops it), every time. (Not every entry is: a load's value
-/// comes from its log, and a row keeps the old timestamps of its width only.)
+/// in a word whose old timestamp a word row keeps, left out, walks the window
+/// differently (or stops it), every time. (Not every entry is: a row keeps
+/// the old timestamps of the words it touches only.)
 #[test]
 fn a_window_walked_without_one_of_its_entries_is_another_walk() {
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
@@ -427,8 +473,12 @@ fn the_pass_without_its_memory_keeps_the_same_registers() {
         let builder =
             WindowedTraceBuilder::new(&elf, &[], &MaxRowsConfig::small()).expect("the builder");
         let decode = Arc::clone(&builder.decode);
-        let mut full = LeanPass::new(Arc::clone(&decode), &builder.register_state).expect("a pass");
-        let mut bare = LeanPass::new(decode, &builder.register_state).expect("a pass");
+        let mut full = LeanPass::new(Arc::clone(&decode), &builder.register_state)
+            .expect("a pass")
+            .words(true);
+        let mut bare = LeanPass::new(decode, &builder.register_state)
+            .expect("a pass")
+            .words(true);
         assert!(full.dense_rows() && bare.dense_rows(), "{name}");
         let mut first = 0;
         for (k, (logs, _)) in windows(&elf, window).iter().enumerate() {
@@ -498,7 +548,8 @@ fn the_pass_refuses_a_window_past_its_marks() {
     let builder =
         WindowedTraceBuilder::new(&elf, &[], &MaxRowsConfig::small()).expect("the builder");
     let mut pass = LeanPass::new(Arc::clone(&builder.decode), &builder.register_state)
-        .expect("the pass starts");
+        .expect("the pass starts")
+        .words(true);
     assert!(pass.begin(UNTOUCHED as u32 - 1).is_ok());
     assert!(pass.begin(UNTOUCHED as u32).is_err());
 }

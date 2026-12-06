@@ -1,5 +1,5 @@
 //! SHA256: the SHA-256 compression call (ECALL −1) under
-//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words), where
+//! the word memory format, where
 //! RAM is checked by aligned 8-byte words ([`super::word_memory`]). One row a
 //! compression binds memory to the schedule ([`super::sha256_schedule`]), the
 //! round chain ([`super::sha256_round`]) and the feed-forward.

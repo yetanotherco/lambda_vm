@@ -414,7 +414,7 @@ pub enum BusId {
     // =========================================================================
     /// Word tokens: `(address_lo, address_hi, timestamp, lo, hi)`, one token an
     /// aligned 8-byte RAM word, the address two elements and the timestamp one
-    /// (`tables::fused_memory::MemoryFormat::Words`). Its own id, so no tuple
+    /// (the word memory format). Its own id, so no tuple
     /// of another shape (a byte token, a register token) is ever read as one:
     /// the fingerprint has no length term.
     MemWord = 40,

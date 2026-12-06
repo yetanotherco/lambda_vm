@@ -31,7 +31,6 @@ use stark::regen::{RegenError, RegenProducer, RegenSlot, RegenWindow};
 
 use crate::Error;
 use crate::tables::gpack::TraceForm;
-use crate::tables::memw_aligned::MemwAlignedOrder;
 use crate::tables::trace_builder::{ChunkJob, RegenBuilder, RegenFamily, RestRegen, StreamTable};
 
 const GIB: f64 = (1u64 << 30) as f64;
@@ -646,12 +645,8 @@ fn slot(table: StreamTable) -> Option<usize> {
     match table {
         StreamTable::Cpu => Some(0),
         StreamTable::MemwRegister => Some(1),
-        StreamTable::MemwAligned => Some(2),
-        StreamTable::Memw => Some(3),
-        StreamTable::Load => Some(4),
-        StreamTable::Lt => Some(5),
-        StreamTable::Shift => Some(6),
-        StreamTable::Store => Some(7),
+        StreamTable::Lt => Some(2),
+        StreamTable::Shift => Some(3),
         StreamTable::KeccakRnd => None,
         // A word family's chunks are never recorded: kept, not regenerated.
         StreamTable::MemLoad8
@@ -682,7 +677,7 @@ pub(crate) struct Recorder {
 #[derive(Default)]
 struct Recorded {
     /// Per streamed table, its list's length at the end of each window.
-    ends: [Vec<usize>; 8],
+    ends: [Vec<usize>; 4],
     windows: usize,
     recipes: BTreeMap<(usize, usize), Recipe>,
     /// Each recipe's chunk, by its place in the hand-out; `None` for a chunk
@@ -812,7 +807,7 @@ impl Recorder {
     /// The next window, with the ops it added to each streamed table's list
     /// ([`StreamTable::ALL`] order, KECCAK_RND aside), and the chunks its
     /// hand-out completed, in hand-out order.
-    pub(crate) fn window(&self, added: [usize; 8], jobs: &[ChunkJob]) {
+    pub(crate) fn window(&self, added: [usize; 4], jobs: &[ChunkJob]) {
         let mut r = self.lock();
         let w = r.windows;
         r.windows += 1;
@@ -1273,8 +1268,8 @@ pub(crate) struct ShadowRun {
 impl ShadowRun {
     /// [`run_shadow`] over the run of `elf_bytes` on `private_input`, executed
     /// `window` cycles at a time (phase A's windows), its chunks cut at
-    /// `max_rows` and generated in `form` (phase A's), its MEMW_A rows in
-    /// `order` (phase A's), on [`regen_generators`] generators; its times are
+    /// `max_rows` and generated in `form` (phase A's), on
+    /// [`regen_generators`] generators; its times are
     /// from now. `drop_one_op` is a test's slicer bug ([`RegenBuilder`]'s),
     /// `None` outside tests.
     #[allow(clippy::too_many_arguments)]
@@ -1285,9 +1280,7 @@ impl ShadowRun {
         window: usize,
         recipes: Vec<Recipe>,
         form: TraceForm,
-        order: MemwAlignedOrder,
         registers: crate::tables::register::RegisterFormat,
-        memory: crate::tables::fused_memory::MemoryFormat,
         drop_one_op: Option<StreamTable>,
     ) -> Self {
         let started = Instant::now();
@@ -1309,9 +1302,7 @@ impl ShadowRun {
                     }
                 };
                 match RegenBuilder::new(&program, &private_input, &max_rows)
-                    .and_then(|b| b.memw_aligned_order(order))
                     .and_then(|b| b.register_format(registers))
-                    .and_then(|b| b.memory_format(memory))
                 {
                     Ok(builder) => {
                         #[cfg(test)]
@@ -2107,8 +2098,8 @@ pub(crate) struct LiveRun {
 impl LiveRun {
     /// [`run_live`] over the run of `elf_bytes` on `private_input`, executed
     /// `window_cycles` at a time (phase A's windows), its chunks cut at
-    /// `max_rows` and generated in `form` (phase A's), its MEMW_A rows in
-    /// `order` (phase A's), on [`regen_generators`] generators, depositing
+    /// `max_rows` and generated in `form` (phase A's), on
+    /// [`regen_generators`] generators, depositing
     /// `dropped` into `window`, which `policy` sizes; its times are from now.
     /// A regenerator that cannot start drops `producer`, so every slot fails
     /// at once.
@@ -2122,9 +2113,7 @@ impl LiveRun {
         producer: RegenProducer,
         dropped: Vec<(StreamKey, RegenSlot)>,
         form: TraceForm,
-        order: MemwAlignedOrder,
         registers: crate::tables::register::RegisterFormat,
-        memory: crate::tables::fused_memory::MemoryFormat,
         faults: LiveFaults,
         policy: AheadPolicy,
         gate: Option<Arc<AtomicBool>>,
@@ -2171,9 +2160,7 @@ impl LiveRun {
                     .iter()
                     .any(|((table, _), slot)| *table == StreamTable::Cpu && slot.is_records());
                 match RegenBuilder::new(&program, &private_input, &max_rows)
-                    .and_then(|b| b.memw_aligned_order(order))
                     .and_then(|b| b.register_format(registers))
-                    .and_then(|b| b.memory_format(memory))
                     .and_then(|b| if cpu_logs { b.keep_cpu_logs() } else { Ok(b) })
                 {
                     Ok(builder) => {
@@ -2656,12 +2643,8 @@ pub(crate) struct LiveArgs {
     pub(crate) max_rows: crate::tables::MaxRowsConfig,
     pub(crate) window_cycles: usize,
     pub(crate) form: TraceForm,
-    /// The run's MEMW_A form (phase A's).
-    pub(crate) order: MemwAlignedOrder,
     /// The run's register format (phase A's).
     pub(crate) registers: crate::tables::register::RegisterFormat,
-    /// The run's memory format (phase A's).
-    pub(crate) memory: crate::tables::fused_memory::MemoryFormat,
     pub(crate) faults: LiveFaults,
     pub(crate) policy: AheadPolicy,
 }
@@ -2768,9 +2751,7 @@ impl EarlyStart {
                                 producer,
                                 keyed,
                                 live.form,
-                                live.order,
                                 live.registers,
-                                live.memory,
                                 live.faults,
                                 live.policy,
                                 Some(gate),
@@ -3476,7 +3457,7 @@ mod tests {
     }
 
     /// ★ The plan over five groups of phase B, each 2 s: groups 0 and 1 hold
-    /// the streamed chunks (CPU[0], MEMW[0] in 0; CPU[1] in 1), groups 2–4 the
+    /// the streamed chunks (CPU[0], LT[0] in 0; CPU[1] in 1), groups 2–4 the
     /// rest. In group order group 0 is needed at once and group 1 when group 0
     /// starts (0 s); rest first, the groups run 2 3 4 0 1, so group 0 is needed
     /// when group 4 starts (4 s) and group 1 when group 0 starts (6 s).
@@ -3484,8 +3465,8 @@ mod tests {
     /// at least 0; a mismatched chunk is missing, and the line says n/a.
     #[test]
     fn the_plan_reads_phase_b_in_group_order_and_rest_first() {
-        use StreamTable::{Cpu, Memw};
-        let recipes = [recipe(Cpu, 0, 0), recipe(Memw, 0, 1), recipe(Cpu, 1, 2)];
+        use StreamTable::{Cpu, Lt};
+        let recipes = [recipe(Cpu, 0, 0), recipe(Lt, 0, 1), recipe(Cpu, 1, 2)];
         let group_of = |r: &Recipe| Some(usize::from(r.table == Cpu && r.index == 1));
         let groups: Vec<(f64, f64)> = (0..5)
             .map(|g| (2.0 * g as f64, 2.0 * g as f64 + 2.0))
@@ -3493,7 +3474,7 @@ mod tests {
         let mut report = ShadowReport::new(3, 0, 2);
         report.regenerated = vec![
             ready(Cpu, 0, 3.0, true),
-            ready(Memw, 0, 5.0, true),
+            ready(Lt, 0, 5.0, true),
             ready(Cpu, 1, 8.0, true),
         ];
         let p = plan(

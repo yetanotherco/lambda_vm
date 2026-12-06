@@ -6,7 +6,6 @@
 
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Packing};
 
-use super::fused_memory::MemoryFormat;
 use super::types::BusId;
 use super::word_memory_tests::{
     CPU_WORD_TABLES, census_table, chip_free_counts, frame_of, words_statement,
@@ -14,22 +13,13 @@ use super::word_memory_tests::{
 use crate::block_whir::{self, OwnedBlockStatement};
 use crate::call_tables::{
     CALL_TABLES_UNCHECKED, CALL_TABLES_WORD, CallTable, KIND_RELATIONS, KindRelation,
-    STAND_IN_NAME, StandInName, bus_interactions_of, call_tables_under, check_kind_relations,
+    STAND_IN_NAME, StandInName, bus_interactions_of, call_tables_of, check_kind_relations,
     parse_statement_bytes, parse_statement_words, stated_pairs, statement_bytes, statement_words,
 };
 
 /// The word memory format the frame tests read, one table a page.
 fn words_format() -> block_whir::BlockFormat {
-    block_whir::BlockFormat::pinned()
-        .with_memory(MemoryFormat::Words)
-        .with_page_run(0)
-}
-
-/// The split memory format, one table a page.
-fn split_format() -> block_whir::BlockFormat {
-    block_whir::BlockFormat::pinned()
-        .with_memory(MemoryFormat::Split)
-        .with_page_run(0)
+    block_whir::BlockFormat::pinned().with_page_run(0)
 }
 
 /// `body` with the landed rule taken out (the control mutant).
@@ -210,8 +200,7 @@ fn the_kinds_are_the_formats_constants() {
 /// with the kinds its relations require.
 #[test]
 fn a_kind_that_has_not_landed_is_refused_by_name() {
-    let words = MemoryFormat::Words;
-    assert_eq!(call_tables_under(words, &[]).expect("none"), vec![]);
+    assert_eq!(call_tables_of(&[]).expect("none"), vec![]);
     let landed = [
         CallTable::Fp381,
         CallTable::Fp2Bls381,
@@ -225,7 +214,7 @@ fn a_kind_that_has_not_landed_is_refused_by_name() {
     {
         let pairs: Vec<[u64; 2]> = stated.iter().map(|k| [k.id(), 3]).collect();
         assert_eq!(
-            call_tables_under(words, &pairs).expect("a landed kind is taken"),
+            call_tables_of(&pairs).expect("a landed kind is taken"),
             stated.iter().map(|&k| (k, 3)).collect::<Vec<_>>()
         );
     }
@@ -233,11 +222,11 @@ fn a_kind_that_has_not_landed_is_refused_by_name() {
         let name = kind.name();
         let why =
             format!("the word memory format takes no {name} call yet: no {name} table, not 1");
-        assert_eq!(refusal(call_tables_under(words, &[[kind.id(), 1]])), why);
+        assert_eq!(refusal(call_tables_of(&[[kind.id(), 1]])), why);
         let kinds = with_partners(kind);
         let stated: Vec<[u64; 2]> = kinds.iter().map(|k| [k.id(), 1]).collect();
         assert_eq!(
-            unchecked(|| call_tables_under(words, &stated)).expect("the mutant takes it"),
+            unchecked(|| call_tables_of(&stated)).expect("the mutant takes it"),
             kinds.iter().map(|&k| (k, 1)).collect::<Vec<_>>(),
             "{name}"
         );
@@ -250,8 +239,8 @@ fn a_kind_that_has_not_landed_is_refused_by_name() {
 fn an_unknown_kind_is_refused_by_name() {
     for id in [0u64, 18, 19, u64::MAX] {
         for result in [
-            call_tables_under(MemoryFormat::Words, &[[id, 1]]),
-            unchecked(|| call_tables_under(MemoryFormat::Words, &[[id, 1]])),
+            call_tables_of(&[[id, 1]]),
+            unchecked(|| call_tables_of(&[[id, 1]])),
         ] {
             assert_eq!(
                 refusal(result),
@@ -268,8 +257,8 @@ fn more_kinds_than_known_are_refused_by_name() {
     let known = CallTable::ALL.len();
     let stated: Vec<[u64; 2]> = (1..=known as u64 + 1).map(|id| [id, 1]).collect();
     for result in [
-        call_tables_under(MemoryFormat::Words, &stated),
-        unchecked(|| call_tables_under(MemoryFormat::Words, &stated)),
+        call_tables_of(&stated),
+        unchecked(|| call_tables_of(&stated)),
     ] {
         assert_eq!(
             refusal(result),
@@ -296,10 +285,7 @@ fn a_list_out_of_order_or_naming_a_kind_twice_is_refused_by_name() {
         ),
     ] {
         assert_eq!(
-            refusal(unchecked(|| call_tables_under(
-                MemoryFormat::Words,
-                &stated
-            ))),
+            refusal(unchecked(|| call_tables_of(&stated))),
             why,
             "{stated:?}"
         );
@@ -311,10 +297,7 @@ fn a_list_out_of_order_or_naming_a_kind_twice_is_refused_by_name() {
 #[test]
 fn a_kind_with_no_table_is_refused_by_name() {
     assert_eq!(
-        refusal(unchecked(|| call_tables_under(
-            MemoryFormat::Words,
-            &[[5, 0]]
-        ))),
+        refusal(unchecked(|| call_tables_of(&[[5, 0]]))),
         "ARITH256 is stated with no table: a kind with none is left out"
     );
 }
@@ -328,13 +311,10 @@ fn a_count_over_its_kinds_cap_is_refused_by_name() {
     // header), so an over-cap block stops with this error, not a panic.
     for kind in CallTable::ALL.into_iter().filter(|k| k.field().is_some()) {
         let cap = kind.caps().expect("a landed kind's caps").max_tables as u64;
-        assert!(call_tables_under(MemoryFormat::Words, &[[kind.id(), cap]]).is_ok());
+        assert!(call_tables_of(&[[kind.id(), cap]]).is_ok());
         for count in [cap + 1, u64::MAX] {
             assert_eq!(
-                refusal(call_tables_under(
-                    MemoryFormat::Words,
-                    &[[kind.id(), count]]
-                )),
+                refusal(call_tables_of(&[[kind.id(), count]])),
                 format!(
                     "{} count is {count} — a block takes at most {cap}",
                     kind.name()
@@ -345,47 +325,17 @@ fn a_count_over_its_kinds_cap_is_refused_by_name() {
     // A guest using 353 FP254 rows per BNADD doubling, 94,000 of them.
     let shards = (94_000u64 * 353).div_ceil(1 << 18);
     assert_eq!(shards, 127);
-    assert!(call_tables_under(MemoryFormat::Words, &[[CallTable::Fp254.id(), shards]]).is_ok());
+    assert!(call_tables_of(&[[CallTable::Fp254.id(), shards]]).is_ok());
     let kind = CallTable::Arith256;
     let max = kind.caps().expect("ARITH256 caps").max_tables;
     assert_eq!(
-        call_tables_under(MemoryFormat::Words, &[[kind.id(), max as u64]]).expect("at cap"),
+        call_tables_of(&[[kind.id(), max as u64]]).expect("at cap"),
         vec![(kind, max)]
     );
     for count in [max as u64 + 1, 1 << 32, u64::MAX] {
         assert_eq!(
-            refusal(call_tables_under(
-                MemoryFormat::Words,
-                &[[kind.id(), count]]
-            )),
+            refusal(call_tables_of(&[[kind.id(), count]])),
             format!("ARITH256 count is {count} — a block takes at most {max}")
-        );
-    }
-}
-
-/// ★ Under the split format any stated list is refused by name, the
-/// mutant or not: the statement absorbs no call-table word there. An empty
-/// list reads as none. The refusal reports the list's length, so its size
-/// stays bounded even for a long list.
-#[test]
-fn a_list_under_another_format_is_refused_by_name() {
-    for memory in std::iter::once(MemoryFormat::Split) {
-        assert_eq!(call_tables_under(memory, &[]).expect("none"), vec![]);
-        for refused in [
-            call_tables_under(memory, &[[5, 1]]),
-            unchecked(|| call_tables_under(memory, &[[5, 1]])),
-        ] {
-            assert_eq!(
-                refusal(refused),
-                format!("the {memory:?} memory format states no call table, not a list of 1")
-            );
-        }
-        // A list as long as a file is refused by its length alone: the
-        // message does not grow with the list.
-        let long = vec![[5u64, 1]; 1 << 16];
-        assert_eq!(
-            refusal(call_tables_under(memory, &long)),
-            format!("the {memory:?} memory format states no call table, not a list of 65536")
         );
     }
 }
@@ -399,28 +349,27 @@ fn a_list_under_another_format_is_refused_by_name() {
 /// that block.
 #[test]
 fn the_rules_between_kinds_are_refused_by_name() {
-    let words = MemoryFormat::Words;
     let (sha, k) = (CallTable::Sha256.id(), CallTable::Sha256K.id());
     assert_eq!(
-        refusal(unchecked(|| call_tables_under(words, &[[sha, 1]]))),
+        refusal(unchecked(|| call_tables_of(&[[sha, 1]]))),
         "SHA256_K holds 1 table when SHA256 holds any, not 0"
     );
     assert_eq!(
-        refusal(unchecked(|| call_tables_under(words, &[[k, 1]]))),
+        refusal(unchecked(|| call_tables_of(&[[k, 1]]))),
         "SHA256_K holds 0 tables when SHA256 holds none, not 1"
     );
-    unchecked(|| call_tables_under(words, &[[sha, 1], [k, 1]])).expect("both");
+    unchecked(|| call_tables_of(&[[sha, 1], [k, 1]])).expect("both");
     let (steps, calls) = (CallTable::Bn254Steps.id(), CallTable::Bn254.id());
     assert_eq!(
-        refusal(call_tables_under(words, &[[steps, 2]])),
+        refusal(call_tables_of(&[[steps, 2]])),
         "ECDAS_BN254 is stated without BN254: its rows chain from its calls"
     );
     assert_eq!(
-        call_tables_under(words, &[[calls, 1]]).expect("calls without steps"),
+        call_tables_of(&[[calls, 1]]).expect("calls without steps"),
         vec![(CallTable::Bn254, 1)]
     );
     assert_eq!(
-        call_tables_under(words, &[[steps, 2], [calls, 1]]).expect("both"),
+        call_tables_of(&[[steps, 2], [calls, 1]]).expect("both"),
         vec![(CallTable::Bn254Steps, 2), (CallTable::Bn254, 1)]
     );
     let reversed = [KindRelation::Needs {
@@ -433,7 +382,7 @@ fn the_rules_between_kinds_are_refused_by_name() {
 /// ★ The word memory format's statement words close with the call tables:
 /// `MEMWORDS`, the seven word counts, `CALLTABS`, the number of kinds, then
 /// each kind's id and count. A block that states none absorbs the two words
-/// `[CALLTABS, 0]`; the split format absorbs no call-table word.
+/// `[CALLTABS, 0]`.
 #[test]
 fn the_word_statement_words_close_with_the_call_tables() {
     let words = [1u64, 2, 3, 4, 5, 6, 7];
@@ -443,15 +392,13 @@ fn the_word_statement_words_close_with_the_call_tables() {
         vec![CALL_TABLES_WORD, 0]
     );
     assert_eq!(
-        block_whir::fused_statement_words(MemoryFormat::Words, words, &[]),
+        block_whir::fused_statement_words(words, &[]),
         [&head[..], &[CALL_TABLES_WORD, 0]].concat()
     );
     assert_eq!(
-        block_whir::fused_statement_words(MemoryFormat::Words, words, &[[1, 2], [5, 3]]),
+        block_whir::fused_statement_words(words, &[[1, 2], [5, 3]]),
         [&head[..], &[CALL_TABLES_WORD, 2, 1, 2, 5, 3]].concat()
     );
-    let calls = [[1u64, 2]];
-    assert!(block_whir::fused_statement_words(MemoryFormat::Split, words, &calls).is_empty());
 }
 
 /// ★ The encoding round-trips, exhaustively over the kinds: every subset of
@@ -603,8 +550,7 @@ fn every_string_the_reader_takes_re_encodes_to_itself() {
 }
 
 /// ★ The frame refuses each unlanded kind by name. The control mutant frames
-/// the same statement using stand-in AIRs for unlanded kinds. The split
-/// format refuses call tables in both cases.
+/// the same statement using stand-in AIRs for unlanded kinds.
 #[test]
 fn the_frame_refuses_every_kind_until_its_table_lands() {
     let format = words_format();
@@ -638,19 +584,6 @@ fn the_frame_refuses_every_kind_until_its_table_lands() {
             names[names.len() - tail.len()..],
             tail[..],
             "{name}: the call tables after every other, in id order"
-        );
-    }
-    let split = split_format();
-    let split_statement = words_statement(&split, &chip_free_counts(), [0; 7]);
-    frame_of(&split_statement, &split).expect("the split statement frames");
-    let stated = with_kinds(&split_statement, &[CallTable::Arith256]);
-    for refused in [
-        frame_of(&stated, &split),
-        unchecked(|| frame_of(&stated, &split)),
-    ] {
-        assert_eq!(
-            refusal(refused),
-            "the Split memory format states no call table, not a list of 1"
         );
     }
 }
@@ -957,22 +890,18 @@ fn a_chip_word_message_past_its_calls_t_plus_2_is_refused_by_the_census() {
 /// to the old statement ([`block_whir::STATEMENT_BEFORE_CALL_TABLES`]: the
 /// `…_V2` tag, no call-table words) are these bytes with the tag `…_V3`
 /// written back and the sixteen bytes taken out, the padding unchanged. A
-/// stated kind moves the bytes. Under the split format the old statement and
-/// the new differ by the tag alone.
+/// stated kind moves the bytes.
 #[test]
 fn a_call_free_statement_is_the_old_one_but_for_the_tag_and_two_words() {
     let elf = crate::test_utils::asm_elf_bytes("all_instructions_64");
     let digest = crate::statement::elf_digest(&elf);
-    for format in [words_format(), split_format()] {
-        let words = if format.memory == MemoryFormat::Words {
-            CPU_WORD_TABLES
-        } else {
-            [0; 7]
-        };
+    {
+        let format = words_format();
+        let words = CPU_WORD_TABLES;
         let statement = words_statement(&format, &chip_free_counts(), words);
         let frame = frame_of(&statement, &format).expect("frames");
         let bytes = |s: &OwnedBlockStatement, tag: &[u8]| {
-            block_whir::block_statement_bytes(s.view(), tag, &digest, &frame.config, format.memory)
+            block_whir::block_statement_bytes(s.view(), tag, &digest, &frame.config)
         };
         let tag = block_whir::block_format_tag(&format);
         let now = bytes(&statement, &tag);
@@ -990,7 +919,7 @@ fn a_call_free_statement_is_the_old_one_but_for_the_tag_and_two_words() {
             "the old tag: the same suffixes"
         );
         let mut expected = tag.clone();
-        if format.memory == MemoryFormat::Words {
+        {
             let word_section: Vec<u8> = std::iter::once(block_whir::WORD_MEMORY_WORD)
                 .chain(words)
                 .flat_map(u64::to_le_bytes)
@@ -1004,18 +933,11 @@ fn a_call_free_statement_is_the_old_one_but_for_the_tag_and_two_words() {
             expected.extend_from_slice(&CALL_TABLES_WORD.to_le_bytes());
             expected.extend_from_slice(&0u64.to_le_bytes());
             expected.extend_from_slice(&old[at..]);
-        } else {
-            expected.extend_from_slice(&old[old_tag.len()..]);
         }
-        assert_eq!(now, expected, "{:?}", format.memory);
-        assert_eq!(
-            now.len() % 8,
-            0,
-            "{:?}: the run ends on a felt boundary",
-            format.memory
-        );
+        assert_eq!(now, expected);
+        assert_eq!(now.len() % 8, 0, "the run ends on a felt boundary");
 
-        if format.memory == MemoryFormat::Words {
+        {
             let mut stated = statement.clone();
             stated.call_tables = vec![[CallTable::Sha256.id(), 1]];
             assert_ne!(bytes(&stated, &tag), now, "a stated kind moves the bytes");

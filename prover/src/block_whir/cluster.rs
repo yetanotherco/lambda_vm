@@ -35,7 +35,6 @@ impl HostAirs {
                 form,
                 options.max_rows.cpu,
                 format.keccak_rnd,
-                format.memw_aligned,
                 format.registers,
             ),
             run: OnceLock::new(),

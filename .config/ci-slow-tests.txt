@@ -27,7 +27,6 @@ lambda-vm-prover tests::lean_stream_block_tests::the_lean_stream_with_the_other_
 lambda-vm-prover tests::lean_stream_block_tests::the_lean_stream_with_the_other_host_levers_proves_the_same_block::page_runs::one_walker
 lambda-vm-prover tests::lean_stream_block_tests::the_lean_stream_with_the_other_host_levers_proves_the_same_block::page_runs::three_walkers
 lambda-vm-prover tests::ecdas_halves_tests::a_limb_form_block_proves_and_each_form_refuses_the_other  # 56.7 s on N12: both ECDAS forms and mutual proof refusal
-lambda-vm-prover tests::regs_inrow_tests::each_register_format_refuses_the_others_proof  # 54.9 s on N12: proofs for both register formats and mutual refusal
 lambda-vm-prover tests::regs_inrow_tests::in_row_forgeries_are_refused_by_the_block_verifier::cpu_slots_and_residual_reads
 lambda-vm-prover tests::regs_inrow_tests::in_row_forgeries_are_refused_by_the_block_verifier::keep_alive_timestamps
 lambda-vm-prover tests::regs_inrow_tests::in_row_forgeries_are_refused_by_the_block_verifier::keep_alive_values
@@ -35,7 +34,6 @@ lambda-vm-prover tests::regs_inrow_tests::in_row_forgeries_are_refused_by_the_bl
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_calling_the_copy_chip_proves_and_verifies::dma_memcpy_cases  # Full Rust DMA block with overlapping and page-spanning copies
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_calling_the_copy_chip_proves_and_verifies::dma_memmove_cases  # Full Rust DMA block with both overlap directions
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_with_a_moved_copy_row_is_refused_by_the_balance_alone  # 56.4 s on the CPU box: full honest and edited COPY_W proofs reach the balance check
-lambda-vm-prover tests::word_memory_block_tests::a_word_block_under_the_32_bit_registers_is_refused_by_the_retired_table_rule_alone  # 53.4 s on the CPU box: full proofs under the retired register format
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_with_page_runs_holds_its_dense_pages  # 49.8 s on the CPU box: full proofs compare prepared columns across page run sizes
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_with_private_input_proves_and_its_private_rows_are_held  # 76.4 s on N12: full private-input word proof and retained row checks
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_with_dense_pages_proves_and_holds_its_pages  # 47.2 s on N12: full word-format proof and dense-page retention checks
@@ -44,7 +42,6 @@ lambda-vm-prover tests::word_memory_block_tests::a_word_block_with_streamed_word
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_with_streamed_word_families_states_the_finish_built_block::test_keccak256_stream
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_with_streamed_word_families_states_the_finish_built_block::test_ecrec_stream
 lambda-vm-prover tests::word_memory_block_tests::page_block_columns_are_the_verifiers_at_proof_level  # 52.4 s on N12: proof-level page column checks
-lambda-vm-prover tests::word_memory_block_tests::split_and_fused_block_proofs::test_keccak256::split  # Full KECCAK proof for the wire and cross-format checks
 lambda-vm-prover tests::walk_cuts_block_tests::the_walk_cuts_prove_the_same_block::split_windows::one_walker
 lambda-vm-prover tests::walk_cuts_block_tests::the_walk_cuts_prove_the_same_block::split_windows::three_walkers
 lambda-vm-prover tests::walk_cuts_block_tests::the_walk_cuts_prove_the_same_block::words_with_private_pages::one_walker
@@ -78,23 +75,15 @@ lambda-vm-prover lfm::round_form_level_tests::the_last_levels_levers_reach_the_l
 lambda-vm-prover lfm::b3l_wlfm_tests::the_streamed_next_level_matches_under_blake3  # 53.1 s on N12: multiple opening groups and full BLAKE3 next-level proofs
 lambda-vm-prover lfm::cluster_levels::tests::calls_blocks_statements_programs_and_files_are_pinned  # 58-83 s on 16 threads at TEST posture: two range-level files of a block with calls
 
-# Each case retains the historical box tier of cpu_and_memw_r_filled_from_records_move_no_byte.
-lambda-vm-prover tests::block_whir_tests::cpu_and_memw_r_filled_from_records_move_no_byte::all_instructions_64::inline::cpu
-lambda-vm-prover tests::block_whir_tests::cpu_and_memw_r_filled_from_records_move_no_byte::all_instructions_64::inline::memw_r
-lambda-vm-prover tests::block_whir_tests::cpu_and_memw_r_filled_from_records_move_no_byte::all_instructions_64::inline::cpu_and_memw_r
-lambda-vm-prover tests::block_whir_tests::cpu_and_memw_r_filled_from_records_move_no_byte::all_instructions_64::inline::cpu_memw_r_and_keccak
-lambda-vm-prover tests::block_whir_tests::cpu_and_memw_r_filled_from_records_move_no_byte::all_instructions_64::layout_workers::cpu
-lambda-vm-prover tests::block_whir_tests::cpu_and_memw_r_filled_from_records_move_no_byte::all_instructions_64::layout_workers::memw_r
-lambda-vm-prover tests::block_whir_tests::cpu_and_memw_r_filled_from_records_move_no_byte::all_instructions_64::layout_workers::cpu_and_memw_r
-lambda-vm-prover tests::block_whir_tests::cpu_and_memw_r_filled_from_records_move_no_byte::all_instructions_64::layout_workers::cpu_memw_r_and_keccak
-lambda-vm-prover tests::block_whir_tests::cpu_and_memw_r_filled_from_records_move_no_byte::test_keccak_multi::inline::cpu
-lambda-vm-prover tests::block_whir_tests::cpu_and_memw_r_filled_from_records_move_no_byte::test_keccak_multi::inline::memw_r
-lambda-vm-prover tests::block_whir_tests::cpu_and_memw_r_filled_from_records_move_no_byte::test_keccak_multi::inline::cpu_and_memw_r
-lambda-vm-prover tests::block_whir_tests::cpu_and_memw_r_filled_from_records_move_no_byte::test_keccak_multi::inline::cpu_memw_r_and_keccak
-lambda-vm-prover tests::block_whir_tests::cpu_and_memw_r_filled_from_records_move_no_byte::test_keccak_multi::layout_workers::cpu
-lambda-vm-prover tests::block_whir_tests::cpu_and_memw_r_filled_from_records_move_no_byte::test_keccak_multi::layout_workers::memw_r
-lambda-vm-prover tests::block_whir_tests::cpu_and_memw_r_filled_from_records_move_no_byte::test_keccak_multi::layout_workers::cpu_and_memw_r
-lambda-vm-prover tests::block_whir_tests::cpu_and_memw_r_filled_from_records_move_no_byte::test_keccak_multi::layout_workers::cpu_memw_r_and_keccak
+# Each case retains the historical box tier of cpu_filled_from_records_moves_no_byte.
+lambda-vm-prover tests::block_whir_tests::cpu_filled_from_records_moves_no_byte::all_instructions_64::inline::cpu
+lambda-vm-prover tests::block_whir_tests::cpu_filled_from_records_moves_no_byte::all_instructions_64::inline::cpu_and_keccak
+lambda-vm-prover tests::block_whir_tests::cpu_filled_from_records_moves_no_byte::all_instructions_64::layout_workers::cpu
+lambda-vm-prover tests::block_whir_tests::cpu_filled_from_records_moves_no_byte::all_instructions_64::layout_workers::cpu_and_keccak
+lambda-vm-prover tests::block_whir_tests::cpu_filled_from_records_moves_no_byte::test_keccak256::inline::cpu
+lambda-vm-prover tests::block_whir_tests::cpu_filled_from_records_moves_no_byte::test_keccak256::inline::cpu_and_keccak
+lambda-vm-prover tests::block_whir_tests::cpu_filled_from_records_moves_no_byte::test_keccak256::layout_workers::cpu
+lambda-vm-prover tests::block_whir_tests::cpu_filled_from_records_moves_no_byte::test_keccak256::layout_workers::cpu_and_keccak
 # Each case retains the historical box tier of phase_b_in_any_order_proves_the_same_bytes.
 lambda-vm-prover tests::block_whir_tests::phase_b_in_any_order_proves_the_same_bytes::serial_reversed
 lambda-vm-prover tests::block_whir_tests::phase_b_in_any_order_proves_the_same_bytes::serial_odd_first
@@ -113,11 +102,10 @@ lambda-vm-prover tests::block_whir_tests::counting_the_hand_out_on_its_own_threa
 lambda-vm-prover tests::block_whir_tests::counting_the_hand_out_on_its_own_thread_moves_no_byte::all_instructions_64::inline::records_fill
 lambda-vm-prover tests::block_whir_tests::counting_the_hand_out_on_its_own_thread_moves_no_byte::all_instructions_64::layout_workers::host_fill
 lambda-vm-prover tests::block_whir_tests::counting_the_hand_out_on_its_own_thread_moves_no_byte::all_instructions_64::layout_workers::records_fill
-lambda-vm-prover tests::block_whir_tests::counting_the_hand_out_on_its_own_thread_moves_no_byte::test_keccak_multi::inline::host_fill
-lambda-vm-prover tests::block_whir_tests::counting_the_hand_out_on_its_own_thread_moves_no_byte::test_keccak_multi::inline::records_fill
-lambda-vm-prover tests::block_whir_tests::counting_the_hand_out_on_its_own_thread_moves_no_byte::test_keccak_multi::layout_workers::host_fill
-lambda-vm-prover tests::block_whir_tests::counting_the_hand_out_on_its_own_thread_moves_no_byte::test_keccak_multi::layout_workers::records_fill
-lambda-vm-prover tests::block_whir_tests::split_keccak_and_ecsm_calls_are_keyed_on_the_bus  # 832 s
+lambda-vm-prover tests::block_whir_tests::counting_the_hand_out_on_its_own_thread_moves_no_byte::test_keccak256::inline::host_fill
+lambda-vm-prover tests::block_whir_tests::counting_the_hand_out_on_its_own_thread_moves_no_byte::test_keccak256::inline::records_fill
+lambda-vm-prover tests::block_whir_tests::counting_the_hand_out_on_its_own_thread_moves_no_byte::test_keccak256::layout_workers::host_fill
+lambda-vm-prover tests::block_whir_tests::counting_the_hand_out_on_its_own_thread_moves_no_byte::test_keccak256::layout_workers::records_fill
 lambda-vm-prover tests::block_whir_tests::live_regeneration_proves_the_same_bytes  # 769 s
 lambda-vm-prover tests::block_whir_tests::a_block_proves_at_the_hosts_memory_target  # not timed: two proves of live_regeneration_proves_the_same_bytes's block
 lambda-vm-prover tests::block_whir_tests::the_rest_in_waves_and_the_finish_packed_move_no_byte::inline
@@ -130,14 +118,12 @@ lambda-vm-prover tests::block_whir_tests::parked_records_need_live_regeneration 
 lambda-vm-prover tests::block_whir_tests::without_live_regeneration_every_table_is_held  # not timed: two of the three proves of the 470 s test it replaced
 lambda-vm-prover tests::block_whir_tests::streamed_records_chunks_kept_are_never_dropped  # 460 s
 lambda-vm-prover tests::block_whir_tests::the_shadow_stays_off_where_it_cannot_rebuild_the_chunks  # 455 s
-lambda-vm-prover tests::block_whir_tests::row_families_filled_from_their_rows_move_no_byte::load_store_inline
-lambda-vm-prover tests::block_whir_tests::row_families_filled_from_their_rows_move_no_byte::load_store_layout_workers
-lambda-vm-prover tests::block_whir_tests::row_families_filled_from_their_rows_move_no_byte::store_shift_layout_workers
+lambda-vm-prover tests::block_whir_tests::row_families_filled_from_their_rows_move_no_byte::shift_inline
+lambda-vm-prover tests::block_whir_tests::row_families_filled_from_their_rows_move_no_byte::shift_layout_workers
 lambda-vm-prover tests::block_batched_tests::a_batched_group_argued_wrongly_is_refused  # 414 s
 lambda-vm-prover tests::block_whir_tests::keccak_rnd_filled_from_records_moves_no_byte  # 358 s
 lambda-vm-prover tests::block_whir_tests::row_records_chunks_drop_as_records_and_come_back  # 352 s
 lambda-vm-prover tests::block_whir_tests::phase_b_overlap_failures_are_the_proves_error_and_a_refusal_turns_it_serial  # 351 s
-lambda-vm-prover tests::block_whir_tests::keccak_and_ecsm_split_into_chunks_prove_and_verify  # 324 s
 lambda-vm-prover tests::block_whir_tests::a_block_with_keccak256_calls_across_keccak_tables_proves_and_verifies  # not timed on GitHub: 21 s on a 9950X box, a block of KECCAK tables cut to a few rows, as the 324 s test above
 lambda-vm-prover tests::block_whir_tests::ecrec_chains_are_keyed_apart_on_the_bus  # not timed on GitHub: the two ECREC block tests and two others took 102 s together on a 9950X box; ECDAS cut to a few rows, as the 324 s test above
 lambda-vm-prover tests::block_whir_tests::ecrec_chains_swapped_between_keys_are_refused  # not timed on GitHub: three block proves of test_ecrec (two honest, one forged), as the test above
@@ -150,15 +136,12 @@ lambda-vm-prover tests::block_whir_tests::a_regenerator_up_before_the_drops_prov
 lambda-vm-prover tests::block_whir_tests::one_byte_windows_take_each_class_in_its_order  # 291 s
 lambda-vm-prover tests::block_whir_tests::the_kept_tree_depth_moves_no_byte_of_the_proof  # 291 s
 lambda-vm-prover tests::block_whir_tests::narrow_storage_moves_no_byte_of_the_proof  # 273 s
-lambda-vm-prover tests::block_whir_tests::a_streamed_block_with_keccak_and_ecsm_chunks_proves_and_verifies  # 270 s
 lambda-vm-prover tests::block_whir_tests::keccak_rnd_held_as_records_is_never_dropped  # 270 s
 lambda-vm-prover tests::block_whir_tests::a_hand_off_at_the_walk_arms_live_regeneration_and_moves_no_byte  # not timed: three proves, as the 269 s test it replaced
-lambda-vm-prover tests::is_wh_tests::test_is_wh_noncanonical_word_is_rejected  # 258 s
 lambda-vm-prover tests::block_whir_tests::uploading_ahead_moves_no_byte_of_the_proof  # 256 s
 lambda-vm-prover tests::block_whir_tests::bitwise_from_tables_commits_bitwise_lasts_tables_and_verifies  # 248 s
 lambda-vm-prover tests::block_whir_tests::the_rest_regenerator_refuses_what_it_did_not_rebuild  # 222 s
 lambda-vm-prover tests::block_whir_tests::live_regeneration_refuses_what_it_did_not_rebuild  # 215 s
-lambda-vm-prover tests::block_whir_tests::a_block_without_its_is_wh_table_is_refused  # 208 s
 lambda-vm-prover tests::block_whir_tests::a_chunked_table_stated_over_its_cap_is_refused  # 204 s
 lambda-vm-prover tests::block_batched_tests::the_bus_balance_binds_the_batched_block  # 198 s
 lambda-vm-prover tests::block_whir_tests::a_streamed_block_laid_out_on_three_threads_packs_the_same_groups  # 197 s
@@ -172,7 +155,6 @@ lambda-vm-prover tests::block_whir_tests::the_prover_refuses_a_partition_over_th
 lambda-vm-prover tests::block_whir_tests::split_copy_chains_are_keyed_on_the_bus  # 140 s
 lambda-vm-prover tests::block_whir_tests::a_block_at_blowup_2_is_refused_by_a_verifier_at_blowup_4  # 134 s
 lambda-vm-prover tests::block_whir_tests::a_streamed_block_uploading_ahead_proves_and_verifies  # 130 s
-lambda-vm-prover tests::is_wh_tests::test_keccak_noncanonical_state_ptr_is_rejected  # 128 s
 lambda-vm-prover tests::block_batched_tests::prepared_openings_settle_under_the_batched_argue  # 128 s
 lambda-vm-prover tests::block_whir_tests::the_bounded_layout_holds_at_most_k_plus_one_chunks_unpacked  # 115 s
 lambda-vm-prover tests::block_whir_tests::a_memory_log_moves_no_byte_and_its_terms_close  # 114 s
@@ -181,14 +163,10 @@ lambda-vm-prover tests::block_whir_tests::a_streamed_block_with_keccak_chunks_pr
 lambda-vm-prover tests::cpu_timestamp_tests::cpu_proof_start_matches_air_refs_layout  # 96 s
 lambda-vm-prover tests::block_onechain_tests::an_indexed_block_round_trips_under_the_batched_argue  # 96 s
 lambda-vm-prover tests::block_whir_tests::a_wrong_records_table_is_refused_by_the_verifier  # 93 s
-lambda-vm-prover tests::is_wh_tests::test_is_wh_canonical_word_rewrite_verifies  # 93 s
-lambda-vm-prover tests::is_wh_tests::test_is_wh_negative_mu_is_rejected  # 93 s
-lambda-vm-prover tests::is_wh_tests::test_keccak_lane_on_its_own_is_wh_row_verifies  # 91 s
 lambda-vm-prover tests::block_onechain_tests::an_indexed_block_at_blowup_2_is_refused_by_a_verifier_at_blowup_4  # 90 s
 lambda-vm-prover tests::block_whir_tests::a_streamed_block_held_narrow_proves_and_verifies  # 86 s
 lambda-vm-prover tests::block_onechain_tests::a_coset_block_at_a_card_sized_stack_encodes_no_successor_on_the_host  # 84 s
 lambda-vm-prover tests::block_whir_tests::a_streamed_block_with_ecdas_chunks_proves_and_verifies  # 83 s
-lambda-vm-prover tests::skip_empty_tables_tests::no_present_table_contributes_zero_to_the_bus  # 77 s
 lambda-vm-prover tests::block_onechain_tests::a_composed_block_is_refused_one_setting_away  # 76 s
 lambda-vm-prover tests::block_whir_tests::a_streamed_block_proves_and_verifies  # 76 s
 lambda-vm-prover tests::block_whir_tests::a_group_over_the_stack_budget_is_refused  # 68 s
@@ -205,18 +183,13 @@ lambda-vm-prover tests::block_whir_tests::the_statement_bytes_are_what_absorb_bl
 lambda-vm-prover tests::block_batched_tests::keccak_chunks_argue_batched  # 58 s
 lambda-vm-prover tests::block_whir_tests::a_table_stated_over_the_table_cap_is_refused  # 58 s
 lambda-vm-prover tests::block_whir_tests::a_partition_missing_a_table_is_refused  # 57 s
-lambda-vm-prover tests::is_wh_tests::test_is_wh_positive_split_verifies  # 56 s
 lambda-vm-prover tests::block_whir_tests::two_groups_prepared_openings_swapped_are_refused  # 56 s
-lambda-vm-prover tests::is_wh_tests::test_is_wh_honest_keccak_verifies  # 56 s
 lambda-vm-prover tests::block_whir_tests::keccak_rnd_split_into_chunks_proves_and_verifies  # 54 s
 lambda-vm-prover tests::block_whir_tests::a_page_opened_at_another_tables_point_is_refused  # 50 s
-lambda-vm-prover tests::prove_elfs_tests::test_prove_first_epoch_without_halt  # 47 s
 lambda-vm-prover tests::block_whir_tests::a_mixed_boundary_group_drops_one_class_only  # 47 s
-lambda-vm-prover tests::prove_elfs_tests::test_prove_second_epoch_from_snapshot  # 47 s
 lambda-vm-prover tests::block_whir_tests::a_tampered_partition_is_refused  # 58 s on a 4-CPU runner
 lambda-vm-prover tests::block_whir_tests::a_block_with_a_moved_cpu_timestamp_is_refused  # 56 s on a 4-CPU runner
 lambda-vm-prover tests::block_whir_tests::a_block_proved_without_the_provers_column_check_verifies  # 55 s on a 4-CPU runner
-lambda-vm-prover tests::prove_elfs_tests::test_epoch_proof_commits_l2g  # 44 s on a 4-CPU runner
 lambda-vm-prover tests::block_whir_tests::the_dense_fixture_prepares_decode_and_two_pages  # 43 s on a 4-CPU runner
 
 # Pass 4: complete block, epoch, or recursion proofs over 40 s in the CPU replay.
@@ -254,18 +227,11 @@ lambda-vm-prover tests::block_whir_tests::one_group_whir_statement_and_prepared_
 lambda-vm-prover tests::block_whir_tests::the_prepared_set_is_decode_and_the_dense_pages  # Pass 3: CPU 57.678 s, N12 CUDA 0.496 s
 lambda-vm-prover tests::block_whir_tests::the_rest_airs_built_beside_prove_the_same_bytes  # Pass 3: CPU 96.115 s, N12 CUDA 2.514 s
 lambda-vm-prover tests::block_whir_tests::word_family_chunks_keep_the_regenerators_ranks  # Pass 3: CPU 107.067 s, N12 CUDA 1.079 s
-lambda-vm-prover tests::prove_elfs_tests::test_crafted_zero_count_proof_must_not_verify  # Pass 3: CPU 53.366 s, N12 CUDA 0.455 s
-lambda-vm-prover tests::prove_elfs_tests::test_epoch_memory_bus_with_l2g_bookend  # Pass 3: CPU 54.486 s, N12 CUDA 0.574 s
 lambda-vm-prover tests::regs_inrow_tests::an_in_row_block_proves_and_verifies::all_instructions_64  # Pass 3: CPU 53.498 s, N12 CUDA 0.493 s
 lambda-vm-prover tests::regs_inrow_tests::an_in_row_block_proves_and_verifies::keep_alive_regs  # Pass 3: CPU 72.343 s, N12 CUDA 3.257 s
 lambda-vm-prover tests::regs_inrow_tests::an_in_row_block_proves_and_verifies::test_commit_split  # Pass 3: CPU 61.708 s, N12 CUDA 0.482 s
-lambda-vm-prover tests::regs_inrow_tests::an_in_row_block_proves_and_verifies::test_keccak_multi  # Pass 3: CPU 64.600 s, N12 CUDA 0.736 s
+lambda-vm-prover tests::regs_inrow_tests::an_in_row_block_proves_and_verifies::test_keccak256  # Pass 3: CPU 64.600 s, N12 CUDA 0.736 s
 lambda-vm-prover tests::regs_inrow_tests::an_in_row_block_with_other_register_files_is_refused_at_its_preprocessed_openings  # Pass 3: CPU 68.814 s, N12 CUDA 3.827 s
-lambda-vm-prover tests::skip_empty_tables_tests::dropping_the_committed_output_fails_the_bus_balance  # Pass 3: CPU 54.463 s, N12 CUDA 0.981 s
-lambda-vm-prover tests::skip_empty_tables_tests::omitting_a_chip_dispatched_by_another_chip_fails_the_bus_balance  # Pass 3: CPU 48.242 s, N12 CUDA 0.869 s
-lambda-vm-prover tests::skip_empty_tables_tests::omitting_the_copy_table_and_its_output_fails_the_bus_balance  # Pass 3: CPU 40.759 s, N12 CUDA 0.816 s
-lambda-vm-prover tests::skip_empty_tables_tests::omitting_the_copy_table_fails_the_bus_balance  # Pass 3: CPU 44.189 s, N12 CUDA 0.793 s
-lambda-vm-prover tests::skip_empty_tables_tests::omitting_the_ecrec_table_fails_the_bus_balance  # Pass 3: CPU 43.906 s, N12 CUDA 1.133 s
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_calling_keccak256_and_ecrec_proves_and_verifies::ecrec  # Pass 3: CPU 65.942 s, N12 CUDA 0.768 s
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_calling_keccak256_and_ecrec_proves_and_verifies::keccak256  # Pass 3: CPU 65.543 s, N12 CUDA 2.572 s
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_calling_the_copy_chip_proves_and_verifies::commit  # Pass 3: CPU 40.769 s, N12 CUDA 0.732 s
@@ -303,9 +269,6 @@ lambda-vm-prover tests::word_memory_block_tests::page_w_columns_are_the_verifier
 lambda-vm-prover tests::word_memory_block_tests::page_w_columns_are_the_verifiers_at_proof_level::elf_page_offset  # Pass 3: CPU 49.631 s, N12 CUDA 0.745 s
 lambda-vm-prover tests::word_memory_block_tests::page_w_columns_are_the_verifiers_at_proof_level::zero_page_init  # Pass 3: CPU 45.811 s, N12 CUDA 0.755 s
 lambda-vm-prover tests::word_memory_block_tests::page_w_columns_are_the_verifiers_at_proof_level::zero_page_offset  # Pass 3: CPU 65.859 s, N12 CUDA 0.753 s
-lambda-vm-prover tests::word_memory_block_tests::split_and_fused_block_proofs::fused_mem_cases::split  # Pass 3: CPU 52.482 s, N12 CUDA 0.561 s
-lambda-vm-prover tests::word_memory_block_tests::split_and_fused_block_proofs::test_commit_split::split  # Pass 3: CPU 49.523 s, N12 CUDA 0.473 s
-lambda-vm-prover tests::word_memory_block_tests::split_and_fused_block_proofs::test_ecrec::split  # Pass 3: CPU 47.167 s, N12 CUDA 0.609 s
 lambda-vm-prover tests::word_memory_block_tests::a_block_with_a_bailing_ecrecover_proves_through_the_default_entry  # 37 s on 16 threads: the default entry, both levels
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_decides_every_ecrecover_in_software_or_by_ecrec  # 38 s on 16 threads: 1.7 M cycles, a recovery in software
 

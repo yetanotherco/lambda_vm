@@ -618,20 +618,12 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Under the word memory format the tables are ECREC_W's, whose columns are
-/// ECREC's and then `BAIL`, so each tamper edits the same columns.
+/// The tables are ECREC_W's, whose columns are ECREC's and then `BAIL`, so
+/// each tamper edits the same columns.
 #[cfg(all(test, feature = "test-security"))]
-fn tamper_ecrec(
-    built: &mut [Built<'_>],
-    tamper: EcrecTamper,
-    memory: crate::tables::fused_memory::MemoryFormat,
-) {
+fn tamper_ecrec(built: &mut [Built<'_>], tamper: EcrecTamper) {
     use crate::tables::ecrec::cols;
-    let form = if memory == crate::tables::fused_memory::MemoryFormat::Words {
-        crate::tables::ecrec_w::NAME
-    } else {
-        "ECREC"
-    };
+    let form = crate::tables::ecrec_w::NAME;
     let mut tables: Vec<_> = built
         .iter_mut()
         .filter_map(|range| {
@@ -645,7 +637,7 @@ fn tamper_ecrec(
     assert_eq!(tables.len(), 2, "an ECREC table in each of two ranges");
     assert!(
         tables.iter().all(|table| family(table.name()) == form),
-        "the memory format's ECREC tables: {form}"
+        "the ECREC tables: {form}"
     );
     let (first, width) = tables[0].rows_for_test();
     let (mut second, _) = tables[1].rows_for_test();
@@ -1378,7 +1370,7 @@ pub(super) fn descriptors(meta: &Metadata, k: usize) -> Vec<TableDescriptor> {
 
 /// Aggregate call tables in increasing kind order. Each range lists only known nonempty kinds, with
 /// counts matching that range's tables. The caller applies the verifier's caps to the combined list
-/// through [`crate::call_tables::call_tables_under`].
+/// through [`crate::call_tables::call_tables_of`].
 pub(super) fn block_call_tables(metas: &[Metadata]) -> Result<Vec<[u64; 2]>, Error> {
     use crate::call_tables::CallTable;
     let mut sums = BTreeMap::<u64, u64>::new();
@@ -1428,7 +1420,7 @@ pub(super) fn block_call_tables(metas: &[Metadata]) -> Result<Vec<[u64; 2]>, Err
 }
 
 /// The block's stated call-table list and the kinds with their counts
-/// ([`block_calls_under`]).
+/// ([`block_calls`]).
 pub(super) type BlockCalls = (Vec<[u64; 2]>, Vec<(crate::call_tables::CallTable, usize)>);
 
 /// Apply the verifier's per-block table caps to the sum from [`block_call_tables`], before building
@@ -1439,12 +1431,9 @@ pub(super) type BlockCalls = (Vec<[u64; 2]>, Vec<(crate::call_tables::CallTable,
 /// at most 64"), while one machine proves it (and `fallback local` does). The executor's bn254 caps
 /// are the one-machine ones. No EVM block comes near: 200 M gas of ecMul is about 33,000 calls (one
 /// call table) and 129 step tables.
-pub(super) fn block_calls_under(
-    memory: crate::tables::fused_memory::MemoryFormat,
-    metas: &[Metadata],
-) -> Result<BlockCalls, Error> {
+pub(super) fn block_calls(metas: &[Metadata]) -> Result<BlockCalls, Error> {
     let stated = block_call_tables(metas)?;
-    let calls = crate::call_tables::call_tables_under(memory, &stated)?;
+    let calls = crate::call_tables::call_tables_of(&stated)?;
     Ok((stated, calls))
 }
 
@@ -1527,8 +1516,8 @@ pub(super) fn assemble(
     }
     // The block's call tables, each kind's summed over the ranges, read as
     // the verifier reads a statement's list before anything else is built
-    // for the block ([`block_calls_under`]).
-    let (call_tables, calls) = block_calls_under(format.memory, metas)?;
+    // for the block ([`block_calls`]).
+    let (call_tables, calls) = block_calls(metas)?;
     let n = |family: &str| tables.get(family).map_or(0, VecDeque::len);
     let table_counts = TableCounts {
         cpu: n("CPU"),
@@ -1556,10 +1545,11 @@ pub(super) fn assemble(
         ecrec: n("ECREC") + n("ECREC_W"),
     };
     validate_block_counts(&table_counts)?;
-    // A table named for a retired fused family is refused here, as the
-    // verifier refuses its count.
+    // A table named for a retired family is refused here, as the verifier
+    // refuses its count.
     let fused = ["MEM_LOAD", "MEM_STORE"].map(n);
-    fused_tables(format, fused.map(|n| n as u64))?;
+    fused_tables(fused.map(|n| n as u64))?;
+    retired_tables(&table_counts)?;
     let words = crate::tables::word_cpu::WORD_TABLES.map(n);
     let page_configs = Traces::page_configs_from_elf_and_runtime(
         program,
@@ -1575,17 +1565,13 @@ pub(super) fn assemble(
     let mut airs = block_airs(
         program,
         opts,
-        page_air_pages(format.memory, &page_configs),
         &table_counts,
         &inputs,
         format.keccak_rnd,
-        format.memw_aligned,
         format.registers,
         format.ecdas,
     );
-    if format.memory == crate::tables::fused_memory::MemoryFormat::Words {
-        airs.with_word_memory_at(opts, words, &page_configs, format.page_runs())?;
-    }
+    airs.with_word_memory_at(opts, words, &page_configs, format.page_run_log2)?;
     // The call tables after the word tables, before LOCAL_BYTES, as the
     // verifier builds them.
     airs.with_call_tables(opts, &calls)?;
@@ -1656,7 +1642,6 @@ pub(super) fn assemble(
         &block_format_tag(format),
         elf,
         &format.chain_config(&laid.shapes),
-        format.memory,
     )
     .map_err(Error::Prover)?;
     Ok((laid, plan))
@@ -1860,7 +1845,7 @@ pub(in crate::block_whir) fn prove_local(
     };
     #[cfg(all(test, feature = "test-security"))]
     if let Some(tamper) = ECREC_TAMPER.with(std::cell::Cell::get) {
-        tamper_ecrec(&mut built, tamper, format.memory);
+        tamper_ecrec(&mut built, tamper);
     }
     let mut metas = Vec::with_capacity(built.len());
     let mut counts = Vec::new();
@@ -2298,9 +2283,7 @@ mod tests {
     /// 1's streamed groups before range 0's finish groups, so the assembled
     /// statement numbers the LOCAL_BYTES tables in that order, and the
     /// verifier's own frame (its group rule among its checks) accepts it.
-    /// (Under the split memory format each range's KECCAK calls make an IS_WH
-    /// table of their own, and a block takes one; the word format's keccak256
-    /// makes none.)
+    /// (The word format's keccak256 makes no IS_WH table.)
     ///
     /// Mutation: the LOCAL_BYTES tables left in range order in `assemble`
     /// (the sort's call removed) and the frame refuses the statement ("group
@@ -2478,7 +2461,6 @@ mod tests {
     #[test]
     fn a_worker_held_sha256_k_is_refused_by_the_blocks_budget() {
         use crate::call_tables::CallTable;
-        use crate::tables::fused_memory::MemoryFormat;
         let meta = |tables: &[&str], call_counts: Vec<[u64; 2]>| Metadata {
             start: 0,
             end: 0,
@@ -2498,7 +2480,7 @@ mod tests {
             if let Some((terminal, earlier)) = metas.split_last_mut() {
                 with_block_sha256_k(terminal, earlier);
             }
-            block_calls_under(MemoryFormat::Words, &metas)
+            block_calls(&metas)
                 .map(|(stated, _)| stated)
                 .map_err(|e| e.to_string())
         };
@@ -2683,7 +2665,7 @@ mod tests {
         };
         let cover = "range receipt does not cover its assigned cycles";
         let descriptor = "invalid range table descriptor";
-        let cases: [Case<'_, Vec<Metadata>>; 22] = [
+        let cases: [Case<'_, Vec<Metadata>>; 23] = [
             ("missing range receipt", &|m| {
                 m.pop();
             }),
@@ -2735,16 +2717,23 @@ mod tests {
             }),
             // A worker table named for a retired fused family is refused by
             // the verifier's own rule (`fused_tables`), before the table could
-            // fall through as unassigned: the exact text, under the fixture's
-            // (split) memory format.
+            // fall through as unassigned: the exact text.
             (
-                "the split memory format states no fused table, not [1, 0]",
+                "the word memory format states no fused table, not [1, 0]",
                 &|m| {
                     m[0].tables.push(("MEM_LOAD[0]".into(), (1, 2)));
                     let index = m[0].tables.len() as u32 - 1;
                     m[0].groups[0].push(index);
                 },
             ),
+            // And one named for a retired split family by `retired_tables`.
+            // Mutation: the call deleted from `assemble`, the table falls
+            // through as an unassigned range table.
+            ("the word memory format states no LOAD table, not 1", &|m| {
+                m[0].tables.push(("LOAD[0]".into(), (1, 2)));
+                let index = m[0].tables.len() as u32 - 1;
+                m[0].groups[0].push(index);
+            }),
             ("range table width disagrees with AIR", &|m| {
                 m[0].tables[other].1.0 += 1
             }),
@@ -2834,7 +2823,6 @@ mod tests {
     #[test]
     fn the_blocks_field_calls_are_capped_over_the_sum_of_its_ranges() {
         use crate::call_tables::{CallTable, FIELD_CALL_MAX_TABLES};
-        use crate::tables::fused_memory::MemoryFormat;
         let fp = CallTable::Fp254;
         let meta = |tables: usize| Metadata {
             start: 0,
@@ -2848,25 +2836,16 @@ mod tests {
             call_counts: vec![[fp.id(), tables as u64]],
         };
         let half = FIELD_CALL_MAX_TABLES / 2;
-        let (stated, calls) =
-            block_calls_under(MemoryFormat::Words, &[meta(half), meta(half)]).unwrap();
+        let (stated, calls) = block_calls(&[meta(half), meta(half)]).unwrap();
         assert_eq!(stated, vec![[fp.id(), FIELD_CALL_MAX_TABLES as u64]]);
         assert_eq!(calls, vec![(fp, FIELD_CALL_MAX_TABLES)]);
-        let error =
-            block_calls_under(MemoryFormat::Words, &[meta(half), meta(half + 1)]).unwrap_err();
+        let error = block_calls(&[meta(half), meta(half + 1)]).unwrap_err();
         assert!(
             matches!(&error, Error::InvalidTableCounts(why)
                 if why == &format!("FP254 count is {} — a block takes at most {FIELD_CALL_MAX_TABLES}",
                     FIELD_CALL_MAX_TABLES + 1)),
             "{error:?}"
         );
-        // Under any other memory format no call table at all.
-        assert!(block_calls_under(MemoryFormat::Split, &[meta(1)]).is_err());
-        let none = Metadata {
-            call_counts: Vec::new(),
-            ..meta(0)
-        };
-        assert!(block_calls_under(MemoryFormat::Split, &[none]).is_ok());
     }
 
     /// The bn254 kinds are capped over the sum of the ranges too: two ranges
@@ -2877,7 +2856,6 @@ mod tests {
     #[test]
     fn the_blocks_bn254_tables_are_capped_over_the_sum_of_its_ranges() {
         use crate::call_tables::{BN254_CALL_MAX_TABLES, BN254_STEPS_MAX_TABLES, CallTable};
-        use crate::tables::fused_memory::MemoryFormat;
         let meta = |calls: usize, steps: usize| Metadata {
             start: 0,
             end: 0,
@@ -2894,11 +2872,7 @@ mod tests {
             ],
         };
         let (calls, steps) = (BN254_CALL_MAX_TABLES / 2, BN254_STEPS_MAX_TABLES / 2);
-        let (_, kinds) = block_calls_under(
-            MemoryFormat::Words,
-            &[meta(calls, steps), meta(calls, steps)],
-        )
-        .unwrap();
+        let (_, kinds) = block_calls(&[meta(calls, steps), meta(calls, steps)]).unwrap();
         assert_eq!(
             kinds,
             vec![
@@ -2918,7 +2892,7 @@ mod tests {
                 BN254_STEPS_MAX_TABLES,
             ),
         ] {
-            let error = block_calls_under(MemoryFormat::Words, &over).unwrap_err();
+            let error = block_calls(&over).unwrap_err();
             assert!(
                 matches!(&error, Error::InvalidTableCounts(why)
                     if why == &format!("{name} count is {} — a block takes at most {cap}", cap + 1)),

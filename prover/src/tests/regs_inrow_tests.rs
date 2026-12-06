@@ -129,19 +129,27 @@ fn the_block_frame_caps_the_rows_its_residual_register_tables_state() {
         is_wh: 0,
         ecrec: 0,
     };
-    let pages = crate::tables::trace_builder::Traces::page_configs_from_elf_and_runtime(
+    let format = in_row();
+    let configs = crate::tables::trace_builder::Traces::page_configs_from_elf_and_runtime(
         &program,
         &[],
         0,
         usize::MAX,
     )
-    .expect("the program's pages")
-    .len();
-    let n = crate::FIXED_TABLE_COUNT + counts.total().expect("fits") + pages;
+    .expect("the program's pages");
+    let pages =
+        crate::tables::page_w::page_tables(&configs, format.page_run_log2).expect("page tables");
+    let n = crate::FIXED_TABLE_COUNT + counts.total().expect("fits") + pages.len();
     let groups: Vec<Vec<u32>> = (0..n as u32).map(|i| vec![i]).collect();
     let mut heights = vec![10u8; n];
     heights[block_whir::BITWISE_TABLE] = bitwise::NUM_VARS as u8;
-    let format = in_row();
+    // The page tables at their heights, after the CPU table (the
+    // accelerators', LT's, SHIFT's, MUL's, DVRM's and BRANCH's are none:
+    // `VmAirs::air_refs`' order).
+    let first_page = crate::FIXED_TABLE_COUNT + counts.cpu;
+    for (k, table) in pages.iter().enumerate() {
+        heights[first_page + k] = table.num_vars() as u8;
+    }
     let frame = |heights: &[u8]| {
         block_whir::block_frame(
             block_whir::BlockStatement {
@@ -151,7 +159,7 @@ fn the_block_frame_caps_the_rows_its_residual_register_tables_state() {
                 public_output: &[],
                 num_private_input_pages: 0,
                 groups: &groups,
-                // The split memory format (`in_row()`): no fused tables.
+                // No fused tables.
                 fused_memory: [0, 0],
                 word_memory: [0; 7],
                 call_tables: &[],
@@ -207,7 +215,6 @@ fn the_block_frame_caps_the_rows_its_residual_register_tables_state() {
 fn in_row() -> BlockFormat {
     BlockFormat {
         registers: RegisterFormat::InRow,
-        memory: crate::tables::fused_memory::MemoryFormat::Split,
         ..BlockFormat::production()
     }
 }
@@ -246,8 +253,8 @@ mod an_in_row_block_proves_and_verifies {
     }
 
     #[test]
-    fn test_keccak_multi() {
-        super::assert_in_row_block_verifies("test_keccak_multi");
+    fn test_keccak256() {
+        super::assert_in_row_block_verifies("test_keccak256");
     }
 
     #[test]
@@ -261,26 +268,8 @@ mod an_in_row_block_proves_and_verifies {
     }
 }
 
-/// Each register format refuses the other's proof: the format is the
-/// verifier's constant, never the proof's.
-#[test]
-fn each_register_format_refuses_the_others_proof() {
-    let elf = asm_elf_bytes("keep_alive_regs");
-    let today = BlockFormat {
-        registers: RegisterFormat::Tokens32,
-        memory: crate::tables::fused_memory::MemoryFormat::Split,
-        ..BlockFormat::production()
-    };
-    let in_row_proof = prove(&elf, &in_row());
-    let today_proof = prove(&elf, &today);
-    assert!(verifies(&in_row_proof, &elf, &in_row()));
-    assert!(verifies(&today_proof, &elf, &today));
-    assert!(!verifies(&in_row_proof, &elf, &today));
-    assert!(!verifies(&today_proof, &elf, &in_row()));
-}
-
 /// The in-row build of `logs` as the block prover's windowed build makes it
-/// under `format` (its MEMW_A and KECCAK_RND forms), at the small chunks.
+/// under `format` (its KECCAK_RND form), at the small chunks.
 fn in_row_build_as(
     program: &executor::elf::Elf,
     logs: &[executor::vm::logs::Log],
@@ -298,7 +287,6 @@ fn in_row_build_with_rows(
     use crate::tables::trace_builder::WindowedTraceBuilder;
     let mut builder = WindowedTraceBuilder::new(program, &[], max_rows)
         .and_then(|b| b.register_format(RegisterFormat::InRow))
-        .and_then(|b| b.memw_aligned_order(format.memw_aligned))
         .map(|b| b.keccak_rnd_form(format.keccak_rnd))
         .map(|b| b.ecdas_form(format.ecdas))
         .expect("the builder");
@@ -624,29 +612,26 @@ fn an_in_row_block_with_other_register_files_is_refused_at_its_preprocessed_open
 //
 // The one-path argument for registers takes two premises from the AIR set as a whole rather than
 // from any one table's constraints: which tables touch the REG bus (and how), and that no table
-// but the MEMW and MEMW_A relays holds a register token on the Memory bus. A third, that no MEMW
-// requester names the PC's register x255, keeps a CPU row with `pc_double_read = 1` from having
-// its PC token rewritten inside the `[ts − 3, ts]` gap. These censuses read every table kind of a
-// block under each memory format, so a new table or a changed interaction fails here.
+// holds a register token on the Memory bus (under the word memory format no table uses it). A
+// third, that no MEMW requester names the PC's register x255, keeps a CPU row with
+// `pc_double_read = 1` from having its PC token rewritten inside the `[ts − 3, ts]` gap. These
+// censuses read every table kind of a block, so a new table or a changed interaction fails here.
 
-use crate::tables::fused_memory::MemoryFormat;
 use stark::lookup::Multiplicity;
 
-const MEMORY_FORMATS: [MemoryFormat; 2] = [MemoryFormat::Split, MemoryFormat::Words];
-
-/// The block verifier's AIRs under the in-row register format and `memory`, with every table
-/// kind present: two CPU tables, two residual register tables, two MEMW_A tables, one of every
-/// other family, and the word tables under the word format.
-fn every_table_airs(memory: MemoryFormat) -> crate::VmAirs {
+/// The block verifier's AIRs under the in-row register format and the word memory format, with
+/// every table kind present: two CPU tables, two residual register tables, one of every other
+/// family, and the word tables.
+fn every_table_airs() -> crate::VmAirs {
     let elf = asm_elf_bytes("all_instructions_64");
     let program = executor::elf::Elf::load(&elf).expect("the ELF loads");
     let opts = ProofOptions::default_test_options();
     let counts = crate::TableCounts {
         cpu: 2,
         lt: 1,
-        memw: 1,
-        memw_aligned: 2,
-        load: 1,
+        memw: 0,
+        memw_aligned: 0,
+        load: 0,
         mul: 1,
         dvrm: 1,
         shift: 1,
@@ -654,7 +639,7 @@ fn every_table_airs(memory: MemoryFormat) -> crate::VmAirs {
         memw_register: 2,
         eq: 1,
         bytewise: 1,
-        store: 1,
+        store: 0,
         cpu32: 1,
         keccak: 1,
         keccak_rnd: 1,
@@ -684,20 +669,14 @@ fn every_table_airs(memory: MemoryFormat) -> crate::VmAirs {
     let mut airs = crate::block_airs(
         &program,
         &opts,
-        &pages,
         &counts,
         &inputs,
         pinned.keccak_rnd,
-        pinned.memw_aligned,
         RegisterFormat::InRow,
         pinned.ecdas,
     );
-    match memory {
-        MemoryFormat::Split => {}
-        MemoryFormat::Words => airs
-            .with_word_memory(&opts, [1; 7], &pages)
-            .expect("the word tables"),
-    }
+    airs.with_word_memory(&opts, [1; 7], &pages)
+        .expect("the word tables");
     airs
 }
 
@@ -737,7 +716,7 @@ fn constant(c: u64) -> Affine {
     (c, Vec::new())
 }
 
-/// ★ The REG bus, over every table kind of an in-row block under each memory format: only the
+/// ★ The REG bus, over every table kind of an in-row block: only the
 /// CPU, the residual register table (MEMW_R's slot), REGISTER and HALT touch it, each with an
 /// exact count of interactions; every tuple has four elements; every multiplicity is a bit its
 /// AIR fixes (one, a CPU flag in the CPU's IS_BIT set, the residual's three-flag sum, REGISTER's
@@ -749,8 +728,8 @@ fn only_the_cpu_the_residual_table_register_and_halt_touch_the_reg_bus() {
     use crate::tables::register::inrow::cols as reg_cols;
     use crate::tables::register_residual::cols as res;
     let reg = u64::from(BusId::Reg);
-    for memory in MEMORY_FORMATS {
-        let airs = every_table_airs(memory);
+    {
+        let airs = every_table_airs();
         // Per family: (senders, receivers) on the REG bus, over all its tables.
         let mut users: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
         for air in airs.air_refs() {
@@ -769,11 +748,7 @@ fn only_the_cpu_the_residual_table_register_and_halt_touch_the_reg_bus() {
                     e.1 += 1;
                 }
                 // `num_bus_elements` counts the bus id too.
-                assert_eq!(
-                    i.num_bus_elements(),
-                    1 + 4,
-                    "{memory:?}: {name}: a REG tuple"
-                );
+                assert_eq!(i.num_bus_elements(), 1 + 4, "{name}: a REG tuple");
                 let bit = match (&i.multiplicity, fam.as_str()) {
                     (Multiplicity::One, _) => true,
                     (Multiplicity::Column(c), "CPU") => {
@@ -787,11 +762,7 @@ fn only_the_cpu_the_residual_table_register_and_halt_touch_the_reg_bus() {
                     }
                     _ => false,
                 };
-                assert!(
-                    bit,
-                    "{memory:?}: {name}: REG multiplicity {:?}",
-                    i.multiplicity
-                );
+                assert!(bit, "{name}: REG multiplicity {:?}", i.multiplicity);
             }
             // A node is a consume followed by its produce: both name one register (the same
             // first element) at one weight.
@@ -801,12 +772,12 @@ fn only_the_cpu_the_residual_table_register_and_halt_touch_the_reg_bus() {
                     assert_eq!(
                         affine_elements(on_reg[k])[0],
                         affine_elements(on_reg[k + 1])[0],
-                        "{memory:?}: {name}: a node's two tokens name one register"
+                        "{name}: a node's two tokens name one register"
                     );
                     assert_eq!(
                         on_reg[k].multiplicity,
                         on_reg[k + 1].multiplicity,
-                        "{memory:?}: {name}: a node's two tokens at one weight"
+                        "{name}: a node's two tokens at one weight"
                     );
                     k += 2;
                 } else {
@@ -814,7 +785,7 @@ fn only_the_cpu_the_residual_table_register_and_halt_touch_the_reg_bus() {
                 }
             }
         }
-        println!("REG BUS USERS {memory:?}: {users:?}");
+        println!("REG BUS USERS {users:?}");
         let expected: std::collections::BTreeMap<String, (usize, usize)> = [
             // Two CPU tables: three slots and the PC edge, a consume and a produce each.
             ("CPU", (8, 8)),
@@ -827,23 +798,20 @@ fn only_the_cpu_the_residual_table_register_and_halt_touch_the_reg_bus() {
         .into_iter()
         .map(|(f, n)| (f.to_string(), n))
         .collect();
-        assert_eq!(users, expected, "{memory:?}: the REG bus's users");
+        assert_eq!(users, expected, "the REG bus's users");
     }
 }
 
-/// ★ The Memory bus, over every table kind of an in-row block under each memory format: its
-/// users are pinned by family; every token's `is_register` element is the constant 0 except in
-/// the MEMW and MEMW_A relays, whose element is their own `IS_REGISTER` column (taken from the
-/// MEMW message they receive); no table holds a constant non-zero `is_register`; and PAGE's
-/// first token, the only token a table produces without a requester, sits at the timestamp
-/// `(0, 0)`. So a register token on the Memory bus can only be produced by a relay row that
-/// consumed an earlier one: with REGISTER, the CPU and HALT off the bus, a register access routed
-/// to a relay has no chain to start from.
+/// ★ The Memory bus, over every table kind of an in-row block: under the word memory format RAM
+/// is on the word buses and no table uses the Memory bus (its users are pinned, none); a table
+/// that came back to it would have to carry `is_register` = 0 on every token, and no table may
+/// produce a first token on it. With REGISTER, the CPU and HALT off the bus as well, a register
+/// token on it has no chain to start from.
 #[test]
 fn no_table_but_the_relays_holds_a_register_token_on_the_memory_bus() {
     let memory_bus = u64::from(BusId::Memory);
-    for memory in MEMORY_FORMATS {
-        let airs = every_table_airs(memory);
+    {
+        let airs = every_table_airs();
         let mut users: std::collections::BTreeSet<String> = Default::default();
         let mut page_produced = 0;
         for air in airs.air_refs() {
@@ -855,74 +823,53 @@ fn no_table_but_the_relays_holds_a_register_token_on_the_memory_bus() {
                 .filter(|i| i.bus_id == memory_bus)
             {
                 if users.insert(fam.clone()) {
-                    println!("MEMORY BUS USER {memory:?}: {name}");
+                    println!("MEMORY BUS USER {name}");
                 }
                 let elements = affine_elements(i);
                 let is_register = &elements[0];
-                if fam == "MEMW" || fam == "MEMW_A" {
-                    let column = match fam.as_str() {
-                        "MEMW" => crate::tables::memw::cols::IS_REGISTER,
-                        _ => crate::tables::memw_aligned::cols::IS_REGISTER,
-                    };
-                    assert_eq!(
-                        *is_register,
-                        (0, vec![(column, 1)]),
-                        "{memory:?}: {name}: a relay's token carries its IS_REGISTER column"
-                    );
-                } else {
-                    assert_eq!(
-                        *is_register,
-                        constant(0),
-                        "{memory:?}: {name} holds a Memory token whose is_register is not 0"
-                    );
-                }
+                assert_eq!(
+                    *is_register,
+                    constant(0),
+                    "{name} holds a Memory token whose is_register is not 0"
+                );
                 // PAGE's produce (a receive on this bus) is the first token of an address.
                 if fam == "PAGE" && !i.is_sender {
                     assert_eq!(
                         (&elements[3], &elements[4]),
                         (&constant(0), &constant(0)),
-                        "{memory:?}: {name}: the first token's timestamp"
+                        "{name}: the first token's timestamp"
                     );
                     page_produced += 1;
                 }
             }
         }
-        println!("MEMORY BUS USERS {memory:?}: {users:?}");
-        // Under the word memory format RAM is on its own word buses (PAGE_W mints there), so
-        // the Memory bus keeps only the two relays and no table produces a first token on it.
-        assert_eq!(
-            page_produced > 0,
-            memory != MemoryFormat::Words,
-            "{memory:?}: PAGE produces first tokens"
-        );
-        let expected: &[&str] = match memory {
-            MemoryFormat::Split => &["MEMW", "MEMW_A", "PAGE"],
-            MemoryFormat::Words => &["MEMW", "MEMW_A"],
-        };
+        println!("MEMORY BUS USERS {users:?}");
+        // Under the word memory format RAM is on its own word buses (PAGE_W mints there): no
+        // table produces a first token on the Memory bus, and no table uses it.
+        assert_eq!(page_produced, 0, "PAGE produces first tokens");
+        let expected: &[&str] = &[];
         assert_eq!(
             users.iter().map(String::as_str).collect::<Vec<_>>(),
             expected,
-            "{memory:?}: the Memory bus's users"
+            "the Memory bus's users"
         );
     }
 }
 
-/// ★ MEMW messages that address a register, over every table kind of an in-row block under each
-/// memory format. No sender's `is_register` is column-valued (each is the constant 0 or 1). A
+/// ★ MEMW messages that address a register, over every table kind of an in-row block. No sender's `is_register` is column-valued (each is the constant 0 or 1). A
 /// register message (`is_register` = 1) names its register with `base_address[1] = 0` and either
 /// a constant `2·r` for r in 1..=31 or x254 (the commit buffer), or exactly one of the column
-/// forms the senders are known to use: CPU32's `2·rs1`, `2·rs2`, `2·rd` (DECODE-bound, below 32)
-/// and COPY's `20 + 488·IS_WRITE` (x10 or x254). No sender may name x255, the PC: a requester
+/// forms the senders are known to use: CPU32's `2·rs1`, `2·rs2`, `2·rd` (DECODE-bound, below 32;
+/// COPY_W names x10 and x254 by constants). No sender may name x255, the PC: a requester
 /// write into the PC's `[ts − 3, ts]` gap on a row with `pc_double_read = 1` would rewrite it.
 /// Every register message's width flags are the constants `(1, 0, 0)`. Receivers: MEMW_R takes
-/// register messages at the constant `is_register` = 1; MEMW and MEMW_A take any at their
-/// `IS_REGISTER` column; nobody else receives.
+/// register messages at the constant `is_register` = 1; nobody else receives.
 #[test]
 fn every_register_message_names_x1_to_x31_or_x254_by_a_known_form() {
     use std::collections::{BTreeMap, BTreeSet};
     let memw = u64::from(BusId::Memw);
-    for memory in MEMORY_FORMATS {
-        let airs = every_table_airs(memory);
+    {
+        let airs = every_table_airs();
         let mut column_forms: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut constants: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
         let mut free_is_register: Vec<String> = Vec::new();
@@ -935,7 +882,7 @@ fn every_register_message_names_x1_to_x31_or_x254_by_a_known_form() {
                 let at = match n {
                     24 => 8,
                     16 => 0,
-                    other => panic!("{memory:?}: {fam}: a MEMW message of {other} elements"),
+                    other => panic!("{fam}: a MEMW message of {other} elements"),
                 };
                 let elements = affine_elements(i);
                 let is_register = &elements[at];
@@ -958,13 +905,13 @@ fn every_register_message_names_x1_to_x31_or_x254_by_a_known_form() {
                 assert_eq!(
                     elements[at + 2],
                     constant(0),
-                    "{memory:?}: {fam}: a register message's base_address[1]"
+                    "{fam}: a register message's base_address[1]"
                 );
                 for (k, want) in [(n - 3, 1u64), (n - 2, 0), (n - 1, 0)] {
                     assert_eq!(
                         elements[k],
                         constant(want),
-                        "{memory:?}: {fam}: a register message's width flag {k}"
+                        "{fam}: a register message's width flag {k}"
                     );
                 }
                 if address.1.is_empty() {
@@ -977,25 +924,21 @@ fn every_register_message_names_x1_to_x31_or_x254_by_a_known_form() {
                 }
             }
         }
-        println!("MEMW RECEIVERS {memory:?} (is_register forms): {receivers:?}");
-        println!("MEMW REGISTER MESSAGES {memory:?}, constant addresses: {constants:?}");
-        println!("MEMW REGISTER MESSAGES {memory:?}, column addresses: {column_forms:?}");
+        println!("MEMW RECEIVERS (is_register forms): {receivers:?}");
+        println!("MEMW REGISTER MESSAGES, constant addresses: {constants:?}");
+        println!("MEMW REGISTER MESSAGES, column addresses: {column_forms:?}");
         assert!(
             free_is_register.is_empty(),
-            "{memory:?}: a MEMW sender with a column-valued is_register: {free_is_register:?}"
+            "a MEMW sender with a column-valued is_register: {free_is_register:?}"
         );
         for (fam, addresses) in &constants {
             for &a in addresses {
                 assert!(
                     a % 2 == 0 && ((2..=62).contains(&a) || a == 2 * 254),
-                    "{memory:?}: {fam} addresses register word {a}"
+                    "{fam} addresses register word {a}"
                 );
             }
         }
-        let copy_select = format!(
-            "{:?}",
-            (20u64, vec![(crate::tables::copy::cols::IS_WRITE, 488u64)])
-        );
         let cpu32_fields: BTreeSet<String> = [
             crate::tables::cpu32::cols::RS1,
             crate::tables::cpu32::cols::RS2,
@@ -1005,37 +948,19 @@ fn every_register_message_names_x1_to_x31_or_x254_by_a_known_form() {
         .map(|&c| format!("{:?}", (0u64, vec![(c, 2u64)])))
         .collect();
         // Under the word memory format COPY_W names x10 and x254 by constants.
-        let mut expected: BTreeMap<String, BTreeSet<String>> =
+        let expected: BTreeMap<String, BTreeSet<String>> =
             [("CPU32".to_string(), cpu32_fields)].into_iter().collect();
-        if memory != MemoryFormat::Words {
-            expected.insert("COPY".to_string(), [copy_select].into_iter().collect());
-        }
         assert_eq!(
             column_forms, expected,
-            "{memory:?}: the column-valued register addresses"
+            "the column-valued register addresses"
         );
-        let relay = |column: usize| -> BTreeSet<String> {
-            [format!("{:?}", (0u64, vec![(column, 1u64)]))]
-                .into_iter()
-                .collect()
-        };
-        let expected: BTreeMap<String, BTreeSet<String>> = [
-            (
-                "MEMW".to_string(),
-                relay(crate::tables::memw::cols::IS_REGISTER),
-            ),
-            (
-                "MEMW_A".to_string(),
-                relay(crate::tables::memw_aligned::cols::IS_REGISTER),
-            ),
-            (
-                "MEMW_R".to_string(),
-                [format!("{:?}", constant(1))].into_iter().collect(),
-            ),
-        ]
+        let expected: BTreeMap<String, BTreeSet<String>> = [(
+            "MEMW_R".to_string(),
+            [format!("{:?}", constant(1))].into_iter().collect(),
+        )]
         .into_iter()
         .collect();
-        assert_eq!(receivers, expected, "{memory:?}: the MEMW receivers");
+        assert_eq!(receivers, expected, "the MEMW receivers");
     }
 }
 

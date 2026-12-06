@@ -811,9 +811,7 @@ pub(crate) fn many_groups(base: BaseFormat) -> BlockFormat {
 
         leaf_query: crate::lfm::whir_chain::LeafQuery::V1,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Full,
-        memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder::Lt,
-        registers: crate::tables::register::RegisterFormat::Tokens32,
-        memory: crate::tables::fused_memory::MemoryFormat::Split,
+        registers: crate::tables::register::RegisterFormat::InRow,
         ecdas: crate::tables::ecdas::EcdasForm::Bytes,
         page_run_log2: 0,
     }
@@ -830,7 +828,7 @@ pub(crate) fn options(drop_levels: usize) -> BlockOptions {
         ecsm_rows_log2: block_whir::BLOCK_ECSM_ROWS_LOG2,
         copy_rows_log2: block_whir::BLOCK_COPY_ROWS_LOG2,
         drop_levels: multilinear::whir_commit::TreeDrop::uniform(drop_levels),
-        window_log2: None,
+        window_log2: Some(crate::block_whir::BLOCK_WINDOW_LOG2),
         drop_streamed_ops: false,
         layout_workers: 0,
         layout_ahead: Some(2),

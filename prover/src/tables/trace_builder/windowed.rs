@@ -41,15 +41,11 @@
 //! With [`WindowedTraceBuilder::drop_streamed_ops`] it keeps, per streamed
 //! table, only the ops not yet in a handed-out chunk ([`Tail`]), and takes what
 //! the table phase would have read from a chunk's ops as the chunk leaves:
-//! BITWISE's lookups from LT, SHIFT, STORE, MEMW_A and MEMW_R, DECODE's lookups
-//! and the last ECALL from CPU are counted; the phase-3 LT ops of MEMW and
-//! MEMW_A are derived and kept, compact ([`super::CompactLt`]: a few bytes an
-//! op), unless [`stream_memw_lt`] already put them in the windows' LT lists. The other walk lists are appended window by window;
+//! BITWISE's lookups from LT, SHIFT and MEMW_R, DECODE's lookups and the last
+//! ECALL from CPU are counted. The other walk lists are appended window by window;
 //! the in-walk BITWISE lookups are counted and dropped. [`finish`] then runs
 //! the table phase over the tails ([`StreamSkip::tails`]). The tables are the
 //! same as without it.
-//!
-//! [`stream_memw_lt`]: WindowedTraceBuilder::stream_memw_lt
 //!
 //! Row order inside the tables that deduplicate through a `HashMap` (EQ,
 //! BYTEWISE, BRANCH, DVRM, LT, MUL) is not reproducible between ANY two builds;
@@ -79,11 +75,9 @@ use super::{
 use crate::Error;
 use crate::paged_mem::PagedMem;
 use crate::tables::decode::DecodeTable;
-use crate::tables::fused_memory::MemoryFormat;
-use crate::tables::memw_aligned::MemwAlignedOrder;
 use crate::tables::{
-    cpu, decode, keccak_rnd, load, lt, mem_load2w, mem_load8, mem_loadw, mem_store2w, mem_store8,
-    mem_storew, memw, memw_aligned, memw_register, memw_w, register, shift, store,
+    cpu, decode, keccak_rnd, lt, mem_load2w, mem_load8, mem_loadw, mem_store2w, mem_store8,
+    mem_storew, memw_register, memw_w, register, shift,
 };
 
 type Table = TraceTable<GoldilocksField, GoldilocksExtension>;
@@ -113,30 +107,14 @@ pub type RecordsRoom = Arc<dyn Fn(usize) -> bool + Send + Sync>;
 /// walk's own structs ([`WindowedTraceBuilder::card_fill_streamed_rows`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RowFamilies {
-    pub memw_a: bool,
-    pub load: bool,
-    pub store: bool,
-    pub memw: bool,
     pub shift: bool,
 }
 
 impl RowFamilies {
     /// None of them.
-    pub const NONE: Self = Self {
-        memw_a: false,
-        load: false,
-        store: false,
-        memw: false,
-        shift: false,
-    };
+    pub const NONE: Self = Self { shift: false };
     /// Every one.
-    pub const ALL: Self = Self {
-        memw_a: true,
-        load: true,
-        store: true,
-        memw: true,
-        shift: true,
-    };
+    pub const ALL: Self = Self { shift: true };
 
     /// Whether any is.
     pub fn any(self) -> bool {
@@ -190,16 +168,12 @@ impl StreamedCardFill {
 pub enum StreamTable {
     Cpu,
     MemwRegister,
-    MemwAligned,
-    Memw,
-    Load,
     Lt,
     Shift,
-    Store,
     /// Only when the builder cuts KECCAK_RND into chunks
     /// ([`WindowedTraceBuilder::keccak_rnd_chunks`]).
     KeccakRnd,
-    /// Only under the word memory format with its families streamed
+    /// Only with the word families streamed
     /// ([`WindowedTraceBuilder::stream_word_tables`]): the six CPU word
     /// families and MEMW_W, in `block_whir::WORD_TABLES`' order.
     MemLoad8,
@@ -213,17 +187,13 @@ pub enum StreamTable {
 
 impl StreamTable {
     /// How many streamed tables there are.
-    pub const COUNT: usize = 16;
+    pub const COUNT: usize = 12;
 
     pub const ALL: [StreamTable; Self::COUNT] = [
         StreamTable::Cpu,
         StreamTable::MemwRegister,
-        StreamTable::MemwAligned,
-        StreamTable::Memw,
-        StreamTable::Load,
         StreamTable::Lt,
         StreamTable::Shift,
-        StreamTable::Store,
         StreamTable::KeccakRnd,
         StreamTable::MemLoad8,
         StreamTable::MemStore8,
@@ -292,8 +262,6 @@ pub struct WindowedTraceBuilder<'a> {
     /// rows, counted as the windows arrive.
     counted: PreCounted,
     stamps: WindowStamps,
-    /// [`Self::stream_memw_lt`].
-    stream_memw_lt: bool,
     /// [`Self::drop_streamed_ops`]: the run so far, without the handed-out ops
     /// (`windows` stays empty).
     kept: Option<Kept>,
@@ -371,19 +339,9 @@ enum CountMode {
 impl CountMode {
     /// The counter, started when it is due; `None` while counting inline
     /// (also when its thread did not start).
-    fn counter(
-        &mut self,
-        decode: &Arc<DecodeTable>,
-        stream_memw_lt: bool,
-        counted: &PreCounted,
-    ) -> Option<&HandoutCounter> {
+    fn counter(&mut self, decode: &Arc<DecodeTable>) -> Option<&HandoutCounter> {
         if let Self::Thread = self {
-            *self = match HandoutCounter::spawn(
-                Arc::clone(decode),
-                stream_memw_lt,
-                counted.memw_lt.empty_like(),
-                counted.memw_aligned_lt.empty_like(),
-            ) {
+            *self = match HandoutCounter::spawn(Arc::clone(decode)) {
                 Ok(counter) => Self::Running(counter),
                 Err(_) => Self::Inline,
             };
@@ -525,10 +483,6 @@ pub struct WindowStamps {
 pub struct CardFillStamps {
     pub cpu: [usize; 2],
     pub memw_r: [usize; 2],
-    pub memw_a: [usize; 2],
-    pub load: [usize; 2],
-    pub store: [usize; 2],
-    pub memw: [usize; 2],
     pub shift: [usize; 2],
     pub records_bytes: usize,
     pub room_out: Option<(StreamTable, usize)>,
@@ -647,15 +601,11 @@ impl<'a> WindowedTraceBuilder<'a> {
                 bitwise_ops: 0,
                 memw_register_rows: 0,
                 last_ecall: None,
-                memw_lt: super::CompactLt::default(),
-                memw_aligned_lt: super::CompactLt::default(),
                 cpu_decoded: 0,
-                memw_aligned_rows: 0,
                 shift_rows: 0,
                 ecdas_count: None,
             },
             stamps: WindowStamps::default(),
-            stream_memw_lt: false,
             kept: None,
             lean,
             finish_keccak_rnd_rows: 0,
@@ -738,7 +688,7 @@ impl<'a> WindowedTraceBuilder<'a> {
 
     /// The hand-out's counting thread, if it ran: every chunk it was sent
     /// counted, and its counts added to the builder's (the BITWISE histogram,
-    /// DECODE's lookups, the last ECALL, the MEMW-derived LT ops), its stamps
+    /// DECODE's lookups, the last ECALL), its stamps
     /// to [`Self::stamps`]. Chunks handed out after this are counted on the
     /// accumulator's thread. [`Self::finish`] joins it too; the block calls it
     /// as the windows end, so their end includes it.
@@ -753,8 +703,6 @@ impl<'a> WindowedTraceBuilder<'a> {
             histogram,
             decode_rows,
             last_ecall,
-            memw_lt,
-            memw_aligned_lt,
             mut stamps,
         } = counts;
         let kept = self.kept.as_mut().ok_or_else(|| {
@@ -768,17 +716,8 @@ impl<'a> WindowedTraceBuilder<'a> {
             ))
         })?;
         let counted = &mut self.counted;
-        if !counted.memw_lt.holds_none() || !counted.memw_aligned_lt.holds_none() {
-            return Err(Error::Prover(
-                "MEMW-derived LT ops were counted on the accumulator's thread beside the count \
-                 thread's"
-                    .into(),
-            ));
-        }
         counted.histogram.merge(&histogram);
         drop(histogram);
-        counted.memw_lt = memw_lt;
-        counted.memw_aligned_lt = memw_aligned_lt;
         if last_ecall.is_some() {
             counted.last_ecall = last_ecall;
         }
@@ -826,14 +765,14 @@ impl<'a> WindowedTraceBuilder<'a> {
     }
 
     /// The walkers count what the table phase would count of the rows they
-    /// make — the LOAD, MEMW_R, MEMW_A and SHIFT rows' BITWISE lookups and
+    /// make — the MEMW_R and SHIFT rows' BITWISE lookups and
     /// the CPU ops' DECODE lookups — while the batch is in their cache
     /// (`true`, the default), instead of the hand-out's counting reading each
     /// chunk back (`false`); the accumulator routes the CPU ops and counts
     /// their lookups either way. The tables are the same. It takes effect
     /// only where the accumulator would route in one pass and count the
-    /// in-walk lookups itself, under [`Self::drop_streamed_ops`], without
-    /// [`Self::stream_memw_lt`] (see [`Self::counts_where_made`]); the run's
+    /// in-walk lookups itself, under [`Self::drop_streamed_ops`] (see
+    /// [`Self::counts_where_made`]); the run's
     /// last window, walked by the finish, is counted by the finish.
     pub fn count_where_made(mut self, on: bool) -> Self {
         self.count_made = on;
@@ -871,11 +810,7 @@ impl<'a> WindowedTraceBuilder<'a> {
     /// Whether the walkers count where the rows are made: asked for, and the
     /// build is one it applies to ([`Self::count_where_made`]).
     pub(crate) fn counts_where_made(&self) -> bool {
-        self.count_made
-            && self.kept.is_some()
-            && self.lean.lookups
-            && self.lean.route
-            && !self.stream_memw_lt
+        self.count_made && self.kept.is_some() && self.lean.lookups && self.lean.route
     }
 
     /// The light walk of the walkers on threads ([`parallel`]): at `1`, a
@@ -1084,23 +1019,6 @@ impl<'a> WindowedTraceBuilder<'a> {
         self
     }
 
-    /// Derive each window's phase-3 LT ops (from its MEMW and MEMW_A ops) as the
-    /// window arrives, into the window's LT list, so LT's full chunks stream with
-    /// them instead of waiting for the run's end.
-    ///
-    /// ⚠ BLOCK PATH ONLY. The LT ops are the whole-run build's, but in another
-    /// order — each window's MEMW-derived ops follow its walk's — so a chunk
-    /// holds other ops than the whole-run build's chunk at that index, and LT
-    /// deduplicates per chunk. Every LT op is in exactly one chunk with its
-    /// whole-run multiplicity summed over the chunks, which is what LT's
-    /// constraints and the bus see; the whole-run order (and so every epoch
-    /// proof) is untouched. The chunks are a function of the run and the window
-    /// length.
-    pub fn stream_memw_lt(mut self) -> Self {
-        self.stream_memw_lt = true;
-        self
-    }
-
     /// The streamed finish builds each table as soon as its byte gate admits
     /// it, while earlier ones still build, instead of in waves that each wait
     /// for their slowest table ([`super::finish::FinishPlan::emit_streamed_keeping`]).
@@ -1136,21 +1054,6 @@ impl<'a> WindowedTraceBuilder<'a> {
         self
     }
 
-    /// MEMW_A's timestamp order in `order`'s form (the block format's
-    /// [`MemwAlignedOrder`]): the walk routes each aligned access by it and
-    /// lays its row out in it, so BITWISE counts the limbs' lookups and LT
-    /// takes no comparison of a [`MemwAlignedOrder::Limbs`] row. The default
-    /// is the per-table STARK's. Before the first window only.
-    pub fn memw_aligned_order(mut self, order: MemwAlignedOrder) -> Result<Self, Error> {
-        if self.cycles > 0 {
-            return Err(Error::Prover(
-                "memw_aligned_order after a window was walked".to_string(),
-            ));
-        }
-        self.emitted.memw_aligned_order = order;
-        Ok(self)
-    }
-
     /// How register accesses are checked ([`RegisterFormat`], the block
     /// format's): under [`RegisterFormat::InRow`] the walk writes each CPU
     /// row's side record instead of its register rows, the residual register table takes every other
@@ -1172,27 +1075,9 @@ impl<'a> WindowedTraceBuilder<'a> {
         Ok(self)
     }
 
-    /// How the CPU's loads and stores are checked ([`MemoryFormat`], the block
-    /// format's). Before the first window only.
-    ///
-    /// [`MemoryFormat`]: super::super::fused_memory::MemoryFormat
-    pub fn memory_format(
-        mut self,
-        format: super::super::fused_memory::MemoryFormat,
-    ) -> Result<Self, Error> {
-        if self.cycles > 0 {
-            return Err(Error::Prover(
-                "memory_format after a window was walked".to_string(),
-            ));
-        }
-        self.emitted.memory_format = format;
-        Ok(self)
-    }
-
-    /// Under the word memory format, the page runs the finish cuts its pages
-    /// at ([`StreamSkip::page_run_log2`], the block format's): one PAGE_W
-    /// table a page at 0, the default. The finish refuses a nonzero value under
-    /// any other format. Before the first window only.
+    /// The page runs the finish cuts its pages at
+    /// ([`StreamSkip::page_run_log2`], the block format's): one PAGE_W table
+    /// a page at 0, the default. Before the first window only.
     pub fn page_run_log2(mut self, page_run_log2: u8) -> Result<Self, Error> {
         if self.cycles > 0 {
             return Err(Error::Prover(
@@ -1416,20 +1301,6 @@ impl<'a> WindowedTraceBuilder<'a> {
             .is_some_and(|card| card.cpu.is_some())
     }
 
-    /// Keep the LT ops derived from the MEMW and MEMW_A ops this builder drops
-    /// at 24 bytes each instead of compact ([`super::CompactLt`]), the A arm of
-    /// the compact form. Before the first window only. The tables are the same.
-    pub fn raw_memw_lt(mut self) -> Result<Self, Error> {
-        if self.cycles > 0 {
-            return Err(Error::Prover(
-                "raw_memw_lt after a window was walked".to_string(),
-            ));
-        }
-        self.counted.memw_lt = super::CompactLt::raw();
-        self.counted.memw_aligned_lt = super::CompactLt::raw();
-        Ok(self)
-    }
-
     /// `finish` concatenates LT's ops into one list before chunking them
     /// ([`StreamSkip::concat_lt`]), as it did before keeping them as segments.
     /// The tables are the same.
@@ -1535,8 +1406,7 @@ impl<'a> WindowedTraceBuilder<'a> {
     /// Drop each streamed chunk's ops once the chunk is handed out, instead of
     /// keeping every walked window to the run's end (see the module docs): the
     /// builder then holds less than a chunk of each streamed table's ops, plus
-    /// the other tables' lists and (without [`Self::stream_memw_lt`]) the
-    /// phase-3 LT ops of the MEMW ops it dropped. The tables are the same.
+    /// the other tables' lists. The tables are the same.
     /// Before the first window only.
     pub fn drop_streamed_ops(mut self) -> Result<Self, Error> {
         if self.cycles > 0 {
@@ -1551,22 +1421,17 @@ impl<'a> WindowedTraceBuilder<'a> {
         Ok(self)
     }
 
-    /// Per streamed table (CPU, MEMW_R, MEMW_A, MEMW, LOAD, LT, SHIFT, STORE),
-    /// the ops the builder holds that were not handed out in a chunk, and the
-    /// ops its held lists take room for (those plus a part's handed-out head):
-    /// under [`Self::drop_streamed_ops`] only; `None` otherwise.
-    pub fn held_streamed_ops(&self) -> Option<[(usize, usize); 8]> {
+    /// Per streamed table (CPU, MEMW_R, LT, SHIFT), the ops the builder holds
+    /// that were not handed out in a chunk, and the ops its held lists take
+    /// room for (those plus a part's handed-out head): under
+    /// [`Self::drop_streamed_ops`] only; `None` otherwise.
+    pub fn held_streamed_ops(&self) -> Option<[(usize, usize); 4]> {
         let kept = self.kept.as_ref()?;
-        let store = self.segments.store_ops.len();
         Some([
             kept.cpu.held(),
             kept.register_rows.held(),
-            kept.aligned.held(),
-            kept.general.held(),
-            kept.load.held(),
             kept.lt.held(),
             kept.shift.held(),
-            (store, store),
         ])
     }
 
@@ -1814,6 +1679,53 @@ impl<'a> WindowedTraceBuilder<'a> {
         )
     }
 
+    /// Tests only: the memory state after the run's last window `logs` (no
+    /// window walked before it): what the finish lays the pages out from.
+    #[cfg(test)]
+    pub(super) fn final_memory_state(self, logs: &[Log]) -> Result<MemoryState, Error> {
+        Ok(self.finishing(logs, None)?.memory_state)
+    }
+
+    /// Tests only: `f` over the finish's plan for the run's last window
+    /// `logs` (no window walked before it), as [`Self::finish`] builds it: a
+    /// test that edits the plan's header before the tables are built.
+    #[cfg(test)]
+    pub(super) fn with_finish_plan<R>(
+        self,
+        logs: &[Log],
+        f: impl FnOnce(super::finish::FinishPlan<'_>) -> R,
+    ) -> Result<R, Error> {
+        let Finishing {
+            ops,
+            image,
+            memory_state,
+            register_init,
+            decode_trace,
+            decode,
+            register_state,
+            max_rows,
+            private_input,
+            skip,
+            pre,
+        } = self.finishing(logs, None)?;
+        super::finish::FinishPlan::new(
+            ops,
+            Some(&image),
+            &memory_state,
+            &register_init,
+            decode_trace,
+            &decode,
+            register_state,
+            &max_rows,
+            private_input,
+            true,
+            false,
+            &skip,
+            Some(pre),
+        )
+        .map(f)
+    }
+
     /// The run's last window collected and walked, and the run's lists
     /// assembled: what the table phase starts from.
     fn finishing(
@@ -1830,9 +1742,8 @@ impl<'a> WindowedTraceBuilder<'a> {
         let first = self.cycles;
         let cpu_ops = super::collect_cpu_ops_from(logs, decode, self.cycles)?;
         self.cycles += logs.len();
-        let mut walk = WalkOutputs::with_capacity(cpu_ops.len(), self.emitted.memw_aligned_order);
+        let mut walk = WalkOutputs::with_capacity(cpu_ops.len());
         walk.memw.registers = self.emitted.register_format;
-        walk.memw.memory = self.emitted.memory_format;
         // The last window's in-walk lookups are listed and counted by the
         // table phase, lean or not.
         collect_ops_from_cpu_into(
@@ -1848,9 +1759,8 @@ impl<'a> WindowedTraceBuilder<'a> {
         } else {
             route_ops
         };
-        let stores = routes_stores(self.emitted.memory_format);
         self.segments
-            .append(route(&cpu_ops, &self.decode, &walk.cpu32_ops, stores));
+            .append(route(&cpu_ops, &self.decode, &walk.cpu32_ops));
         let mut last = WalkedWindow {
             cycles: cpu_ops.len(),
             cpu_ops,
@@ -1887,7 +1797,6 @@ impl<'a> WindowedTraceBuilder<'a> {
             emitted,
             mut counted,
             kept,
-            stream_memw_lt,
             own_counts,
             made_counts,
             walked_rows,
@@ -1928,12 +1837,7 @@ impl<'a> WindowedTraceBuilder<'a> {
         let (ops, decode_trace, skip, pre) = match kept {
             None => {
                 windows.push(last);
-                let (cpu_ops, mut walk) = concatenate(
-                    windows,
-                    emitted.memw_aligned_order,
-                    emitted.register_format,
-                    emitted.memory_format,
-                );
+                let (cpu_ops, mut walk) = concatenate(windows, emitted.register_format);
                 super::build_stamps::mark("p0 concatenate");
                 let rest = KeptRest::from_walk(&mut walk);
                 let ops = assemble(
@@ -1967,12 +1871,10 @@ impl<'a> WindowedTraceBuilder<'a> {
                         counts.add_into(&mut counted.histogram, kept.decode.table(), &decode)?;
                     }
                     eprintln!(
-                        "BLOCK WALK COUNTS: the walkers counted {} CPU ops, {} MEMW_R, {} MEMW_A and \
-                         {} SHIFT rows · routed by the {} · {walkers} walkers' counts added in \
-                         {:.3}s",
+                        "BLOCK WALK COUNTS: the walkers counted {} CPU ops, {} MEMW_R and {} SHIFT \
+                         rows · routed by the {} · {walkers} walkers' counts added in {:.3}s",
                         walked_rows.cpu,
                         walked_rows.memw_register,
-                        walked_rows.memw_aligned,
                         walked_rows.shift,
                         if walked_rows.routed > 0 {
                             "walkers"
@@ -2004,12 +1906,6 @@ impl<'a> WindowedTraceBuilder<'a> {
                             emitted.memw_register,
                             max_rows.memw_register,
                             "MEMW_R",
-                        )?,
-                        not_out(
-                            walked_rows.memw_aligned,
-                            emitted.memw_aligned,
-                            max_rows.memw_aligned,
-                            "MEMW_A",
                         )?,
                         not_out(walked_rows.shift, emitted.shift, max_rows.shift, "SHIFT")?,
                     ))
@@ -2045,12 +1941,8 @@ impl<'a> WindowedTraceBuilder<'a> {
                     kept.listless = false;
                 }
                 kept.append(last, &decode);
-                let (cpu_ops, walk, rest, decode_trace) = kept.into_run(
-                    &decode,
-                    emitted.memw_aligned_order,
-                    emitted.register_format,
-                    emitted.memory_format,
-                )?;
+                let (cpu_ops, walk, rest, decode_trace) =
+                    kept.into_run(&decode, emitted.register_format)?;
                 super::build_stamps::mark("p0 concatenate");
                 let ops = assemble(
                     cpu_ops,
@@ -2061,37 +1953,16 @@ impl<'a> WindowedTraceBuilder<'a> {
                     !emitted.range_prefix,
                 )?;
                 super::build_stamps::mark("p0 assemble");
-                // With the MEMW-derived LT ops streamed, `memw_lt_done` counts
-                // the dropped ops too; without, it is zero and the dropped
-                // ops' LT ops are in `counted`.
-                let converted = |done: usize, chunks: usize, max: usize| {
-                    if !stream_memw_lt {
-                        return Ok(done);
-                    }
-                    done.checked_sub(chunks * max).ok_or_else(|| {
-                        Error::Prover(format!(
-                            "{chunks} MEMW chunks of {max} were dropped but only {done} ops' LT ops \
-                             were derived"
-                        ))
-                    })
-                };
                 let skip = StreamSkip {
                     tails: true,
-                    memw_lt_done: converted(emitted.memw_lt_done, emitted.memw, max_rows.memw)?,
-                    memw_aligned_lt_done: converted(
-                        emitted.memw_aligned_lt_done,
-                        emitted.memw_aligned,
-                        max_rows.memw_aligned,
-                    )?,
                     ..emitted
                 };
-                let (cpu_decoded, memw_register_rows, memw_aligned_rows, shift_rows) =
+                let (cpu_decoded, memw_register_rows, shift_rows) =
                     walked_counts.unwrap_or_default();
                 let pre = PreCounted {
                     bitwise_ops: 0,
                     memw_register_rows,
                     cpu_decoded,
-                    memw_aligned_rows,
                     shift_rows,
                     ..counted
                 };
@@ -2163,7 +2034,6 @@ impl<'a> WindowedTraceBuilder<'a> {
         (
             Accumulator {
                 lean: self.lean,
-                stream_memw_lt: self.stream_memw_lt,
                 max_rows: &self.max_rows,
                 decode: &self.decode,
                 kept: self.kept.as_mut(),
@@ -2201,9 +2071,7 @@ impl<'a> WindowedTraceBuilder<'a> {
         (
             Walker {
                 decode: &self.decode,
-                order: self.emitted.memw_aligned_order,
                 registers: self.emitted.register_format,
-                memory: self.emitted.memory_format,
                 lookups: !self.lean.lookups,
                 keep_logs: self.keeps_logs(),
                 batch: self.walk_batch,
@@ -2221,7 +2089,6 @@ impl<'a> WindowedTraceBuilder<'a> {
             },
             Accumulator {
                 lean: self.lean,
-                stream_memw_lt: self.stream_memw_lt,
                 max_rows: &self.max_rows,
                 decode: &self.decode,
                 kept: self.kept.as_mut(),
@@ -2529,12 +2396,9 @@ impl WalkedWindow {
         let w = &self.walk;
         let _ = write!(
             d,
-            "{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
+            "{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
             self.cpu_ops,
             w.memw.register_rows,
-            w.memw.aligned,
-            w.memw.general,
-            w.load_ops,
             w.lt_ops,
             w.shift_ops,
             w.cpu_side,
@@ -2575,12 +2439,8 @@ impl WalkedWindow {
 pub struct Walker<'b> {
     /// Each cycle's decode, by DECODE row.
     decode: &'b DecodeTable,
-    /// The run's MEMW_A form ([`WindowedTraceBuilder::memw_aligned_order`]).
-    order: MemwAlignedOrder,
     /// The run's register format ([`WindowedTraceBuilder::register_format`]).
     registers: crate::tables::register::RegisterFormat,
-    /// The run's memory format ([`WindowedTraceBuilder::memory_format`]).
-    memory: MemoryFormat,
     /// List the in-walk lookups (`false` under [`WalkLean::lookups`]).
     lookups: bool,
     /// Keep each window's logs ([`WindowedTraceBuilder::keeps_logs`]).
@@ -2619,9 +2479,7 @@ impl Walker<'_> {
         let t = std::time::Instant::now();
         let walked = walk_window(
             self.decode,
-            self.order,
             self.registers,
-            self.memory,
             self.lookups,
             self.batch,
             crate::tables::ecrec::EcrecDefer {
@@ -2660,16 +2518,6 @@ impl Walker<'_> {
     /// The bytes the walk's carried memory state takes on the heap.
     pub fn state_bytes(&self) -> usize {
         self.memory_state.heap_bytes()
-    }
-}
-
-/// Whether the CPU router routes the CPU's stores to STORE's segment under
-/// `format`: under the split format alone. Under the word format no store is a
-/// STORE op (each is a word table's row) and STORE has no table.
-fn routes_stores(format: MemoryFormat) -> bool {
-    match format {
-        MemoryFormat::Split => true,
-        MemoryFormat::Words => false,
     }
 }
 
@@ -2744,9 +2592,7 @@ impl LogSource<'_> {
 #[allow(clippy::too_many_arguments)]
 fn walk_window(
     decode: &DecodeTable,
-    order: MemwAlignedOrder,
     register_format: crate::tables::register::RegisterFormat,
-    memory_format: MemoryFormat,
     lookups: bool,
     batch: usize,
     defer_ecrec: crate::tables::ecrec::EcrecDefer<'_>,
@@ -2788,15 +2634,8 @@ fn walk_window(
         batch_len(batch, cycles)
     });
     // Without `lookups`, the accumulator counts them (`absorb`).
-    let mut walk = WalkOutputs::for_walk_sized(
-        cycles,
-        lookups,
-        sizes,
-        cuts.rows_sized && memory_format == MemoryFormat::Words,
-        order,
-    );
+    let mut walk = WalkOutputs::for_walk_sized(cycles, lookups, sizes, cuts.rows_sized);
     walk.memw.registers = register_format;
-    walk.memw.memory = memory_format;
     if register_format == crate::tables::register::RegisterFormat::InRow
         && super::inrow_sides_pinned()
     {
@@ -2817,10 +2656,8 @@ fn walk_window(
     // Routing where the ops are (`route`, with the counts): each batch's ops
     // routed and their own lookups counted while in cache, into segments
     // sized from the walker's last window.
-    let mut router = (route && counts.is_some()).then(|| {
-        super::CpuRouter::with_capacities(sizes.routed_for(cycles))
-            .routing_stores(routes_stores(memory_format))
-    });
+    let mut router = (route && counts.is_some())
+        .then(|| super::CpuRouter::with_capacities(sizes.routed_for(cycles)));
     lap(|t| &mut t.lists, &mut times);
     // The pad probe's walker part (`LAMBDA_VM_EXEC_PAD_PROBE`, refused at the
     // prove's start when malformed): dead bytes a cycle beside the batch.
@@ -2966,8 +2803,6 @@ struct BatchMarks {
     /// Words mode: the words and whole rows made so far.
     words: usize,
     whole: usize,
-    aligned: usize,
-    load: usize,
     shift: usize,
     /// The word memory format's rows made so far, list by list.
     word_rows: [usize; super::word_walk::WORD_ROW_LISTS],
@@ -2983,8 +2818,6 @@ impl BatchMarks {
             register_rows: walk.memw.register_rows.len(),
             words: walk.memw.words.as_ref().map_or(0, |w| w.words.len()),
             whole: walk.memw.words.as_ref().map_or(0, |w| w.whole.len()),
-            aligned: walk.memw.aligned.len(),
-            load: walk.load_ops.len(),
             shift: walk.shift_ops.len(),
             word_rows: walk.word_rows.lens(),
         }
@@ -2993,7 +2826,7 @@ impl BatchMarks {
 
 /// What a walker counts of the rows it makes, summed over every window it
 /// walks ([`WindowedTraceBuilder::count_where_made`]): BITWISE's lookups of
-/// its CPU, LOAD, MEMW_R, MEMW_A and SHIFT rows and DECODE's lookups of its
+/// its CPU, word, MEMW_R and SHIFT rows and DECODE's lookups of its
 /// CPU ops. Sums, so the builder adds every walker's at the end.
 #[derive(Default)]
 pub(crate) struct WalkCounts {
@@ -3089,10 +2922,7 @@ impl WalkCounts {
             }
         }
         let t1 = t0.map(|_| std::time::Instant::now());
-        for op in &walk.load_ops[marks.load..] {
-            op.count_bitwise_into(histogram);
-        }
-        // And the word tables' rows'.
+        // The word tables' rows'.
         if count_direct {
             walk.word_rows
                 .count_bitwise_into::<true>(marks.word_rows, histogram);
@@ -3107,9 +2937,6 @@ impl WalkCounts {
         if let Some(words) = walk.memw.words.as_deref() {
             words.count_bitwise_from(marks.words, marks.whole, histogram);
         }
-        histogram.add_ops(&super::collect_bitwise_from_memw_aligned(
-            &walk.memw.aligned[marks.aligned..],
-        ));
         let t2 = t0.map(|_| std::time::Instant::now());
         let shifts = &walk.shift_ops[marks.shift..];
         if count_direct {
@@ -3232,7 +3059,6 @@ struct WalkedRows {
     missing: usize,
     cpu: usize,
     memw_register: usize,
-    memw_aligned: usize,
     shift: usize,
     /// Windows their walkers routed ([`WindowedTraceBuilder::light_walk`]).
     routed: usize,
@@ -3243,7 +3069,7 @@ struct WalkedRows {
 /// [`crate::call_tables::FIELD_CALL_MAX_ROWS`] rows). A run over it is
 /// refused as its windows arrive ([`Accumulator::refusal`]), with the plan's
 /// message, before its records grow past the cap; the plan's own check
-/// ([`crate::call_tables::call_tables_under`]) comes only at the finish.
+/// ([`crate::call_tables::call_tables_of`]) comes only at the finish.
 /// Under the cap the records stay until the finish: a kind at its cap holds
 /// about 33.5 M of them (at least 432 bytes each, so at least 13.5 GiB);
 /// releasing completed tables' records earlier is not built.
@@ -3351,7 +3177,6 @@ pub struct Accumulator<'b> {
     /// The lean parts the builder uses: with `lookups` the walker left each
     /// window's in-walk lookups out, with `route` the routing is one pass.
     lean: WalkLean,
-    stream_memw_lt: bool,
     max_rows: &'b crate::tables::MaxRowsConfig,
     /// The CPU ops' decode, by DECODE row (shared with the CPU chunks' jobs).
     decode: &'b Arc<DecodeTable>,
@@ -3397,37 +3222,20 @@ impl Accumulator<'_> {
     }
 
     /// [`Self::absorb`], and the ops `window` added to each streamed table's
-    /// list, in [`StreamTable::ALL`] order without KECCAK_RND (the MEMW-derived
-    /// LT ops of [`WindowedTraceBuilder::stream_memw_lt`] aside): CPU, MEMW_R,
-    /// MEMW_A, MEMW, LOAD, LT, SHIFT, STORE.
+    /// list, in [`StreamTable::ALL`] order without KECCAK_RND and the word
+    /// families: CPU, MEMW_R, LT, SHIFT.
     pub fn absorb_counted(
         &mut self,
         window: WalkedWindow,
-    ) -> Result<(Vec<ChunkJob>, [usize; 8]), Error> {
+    ) -> Result<(Vec<ChunkJob>, [usize; 4]), Error> {
         let walk = &window.walk;
-        let mut added = [
+        let added = [
             window.cycles,
             walk.memw.register_len(),
-            walk.memw.aligned.len(),
-            walk.memw.general.len(),
-            walk.load_ops.len(),
             walk.lt_ops.len(),
             walk.shift_ops.len(),
-            0,
         ];
-        let stores_before = self.segments.store_ops.len();
         let jobs = self.absorb(window)?;
-        // STORE's segment loses the ops of the chunks cut from it when the
-        // builder drops its streamed ops.
-        let cut: usize = if self.kept.is_some() {
-            jobs.iter()
-                .filter(|job| job.table == StreamTable::Store)
-                .map(ChunkJob::op_count)
-                .sum()
-        } else {
-            0
-        };
-        added[7] = self.segments.store_ops.len() + cut - stores_before;
         Ok((jobs, added))
     }
 
@@ -3445,17 +3253,8 @@ impl Accumulator<'_> {
         self.refusal()?;
         let t = std::time::Instant::now();
         keccak_rnd_arrivals::note(window.walk.keccak_ops.len());
-        if self.stream_memw_lt {
-            let walk = &mut window.walk;
-            walk.lt_ops
-                .extend(super::collect_lt_from_memw(&walk.memw.general));
-            walk.lt_ops
-                .extend(super::collect_lt_from_memw_aligned(&walk.memw.aligned));
-            self.emitted.memw_lt_done += walk.memw.general.len();
-            self.emitted.memw_aligned_lt_done += walk.memw.aligned.len();
-        }
         // Routed and counted by its walker: the routing appended; the CPU,
-        // LOAD, MEMW_R, MEMW_A and SHIFT rows noted as counted.
+        // MEMW_R and SHIFT rows noted as counted.
         let made = window.made.take();
         let counted_by_walker = self.walked.on;
         if counted_by_walker && made.is_none() {
@@ -3466,17 +3265,16 @@ impl Accumulator<'_> {
             let walk = &window.walk;
             self.walked.cpu += window.cycles;
             self.walked.memw_register += walk.memw.register_len();
-            self.walked.memw_aligned += walk.memw.aligned.len();
             self.walked.shift += walk.shift_ops.len();
             if made.last_ecall.is_some() {
                 self.counted.last_ecall = made.last_ecall;
             }
         }
         // The table phase's dominant BITWISE source, counted now: from the CPU
-        // and LOAD ops when the walk left the lookups out (the list is then
-        // empty), from the list otherwise. The one-pass routing appends to the
-        // run's segments and counts the CPU ops' lookups as it goes.
-        let stores = routes_stores(self.emitted.memory_format);
+        // ops and the word rows when the walk left the lookups out (the list
+        // is then empty), from the list otherwise. The one-pass routing
+        // appends to the run's segments and counts the CPU ops' lookups as it
+        // goes.
         if let Some(segments) = window.routed.take() {
             // Its walker routed it and counted its CPU ops' lookups.
             self.walked.routed += 1;
@@ -3492,7 +3290,6 @@ impl Accumulator<'_> {
                     &window.walk.cpu32_ops,
                     self.segments,
                     &mut self.counted.histogram,
-                    stores,
                 ),
                 None => Err(Error::Prover(
                     "a window without its CPU list came without its logs".to_string(),
@@ -3508,7 +3305,6 @@ impl Accumulator<'_> {
                 &window.walk.cpu32_ops,
                 self.segments,
                 &mut self.counted.histogram,
-                stores,
             );
         } else {
             let route = if self.lean.route {
@@ -3516,12 +3312,8 @@ impl Accumulator<'_> {
             } else {
                 route_ops
             };
-            self.segments.append(route(
-                &window.cpu_ops,
-                self.decode,
-                &window.walk.cpu32_ops,
-                stores,
-            ));
+            self.segments
+                .append(route(&window.cpu_ops, self.decode, &window.walk.cpu32_ops));
             if self.lean.lookups {
                 let histogram = &mut self.counted.histogram;
                 window
@@ -3533,9 +3325,6 @@ impl Accumulator<'_> {
         if self.lean.lookups && !counted_by_walker {
             let histogram = &mut self.counted.histogram;
             let walk = &window.walk;
-            walk.load_ops
-                .iter()
-                .for_each(|op| op.count_bitwise_into(histogram));
             walk.word_rows
                 .count_bitwise_into::<false>([0; super::word_walk::WORD_ROW_LISTS], histogram);
         }
@@ -3548,16 +3337,12 @@ impl Accumulator<'_> {
             kept.append(window, self.decode);
             *self.route_secs += t.elapsed().as_secs_f64();
             let t = std::time::Instant::now();
-            let counter = self
-                .count
-                .counter(self.decode, self.stream_memw_lt, self.counted);
+            let counter = self.count.counter(self.decode);
             let jobs = tail_jobs(
                 self.max_rows,
-                self.stream_memw_lt,
                 counted_by_walker,
                 self.decode,
                 kept,
-                self.segments,
                 self.emitted,
                 self.counted,
                 self.handout,
@@ -3578,13 +3363,7 @@ impl Accumulator<'_> {
             self.windows.push(window);
             *self.route_secs += t.elapsed().as_secs_f64();
             let t = std::time::Instant::now();
-            let jobs = chunk_jobs(
-                self.max_rows,
-                self.decode,
-                self.windows,
-                self.segments,
-                self.emitted,
-            );
+            let jobs = chunk_jobs(self.max_rows, self.decode, self.windows, self.emitted);
             *self.handout_secs += t.elapsed().as_secs_f64();
             Ok(jobs)
         }
@@ -3623,15 +3402,6 @@ fn list_cpu(w: &WalkedWindow) -> &[super::CpuOperation] {
 fn list_register_rows(w: &WalkedWindow) -> &[super::RegRow] {
     &w.walk.memw.register_rows
 }
-fn list_aligned(w: &WalkedWindow) -> &[memw_aligned::AlignedRow] {
-    &w.walk.memw.aligned
-}
-fn list_general(w: &WalkedWindow) -> &[super::MemwOperation] {
-    &w.walk.memw.general
-}
-fn list_load(w: &WalkedWindow) -> &[super::LoadOperation] {
-    &w.walk.load_ops
-}
 fn list_lt(w: &WalkedWindow) -> &[super::LtOperation] {
     &w.walk.lt_ops
 }
@@ -3648,7 +3418,6 @@ fn chunk_jobs(
     m: &crate::tables::MaxRowsConfig,
     decode: &Arc<DecodeTable>,
     windows: &[WalkedWindow],
-    segments: &RoutedBlocks,
     e: &mut StreamSkip,
 ) -> Vec<ChunkJob> {
     let mut jobs = Vec::new();
@@ -3705,15 +3474,6 @@ fn chunk_jobs(
         m.memw_register,
         e.memw_register
     );
-    full_chunks!(
-        StreamTable::MemwAligned,
-        MemwAligned,
-        list_aligned,
-        m.memw_aligned,
-        e.memw_aligned
-    );
-    full_chunks!(StreamTable::Memw, Memw, list_general, m.memw, e.memw);
-    full_chunks!(StreamTable::Load, Load, list_load, m.load, e.load);
     full_chunks!(StreamTable::Lt, Lt, list_lt, m.lt, e.lt);
     full_chunks!(StreamTable::Shift, Shift, list_shift, m.shift, e.shift);
     // KECCAK_RND, cut at `keccak_rnd_rows` rows: a chunk is out once the ops so
@@ -3738,24 +3498,9 @@ fn chunk_jobs(
             e.keccak_rnd += 1;
         }
     }
-    // STORE's ops are a routing segment, already one list.
-    let store = &segments.store_ops;
-    while (e.store + 1) * m.store <= store.len() {
-        let index = e.store;
-        jobs.push(ChunkJob {
-            table: StreamTable::Store,
-            index,
-            ops: ChunkOps::Store(
-                store
-                    .range(index * m.store, (index + 1) * m.store)
-                    .into_owned(),
-            ),
-        });
-        e.store += 1;
-    }
-    // The word memory format's families, when streamed, after STORE: each
-    // chunk gathered out of the windows.
-    if e.stream_words && e.memory_format == MemoryFormat::Words {
+    // The word families, when streamed: each chunk gathered out of the
+    // windows.
+    if e.stream_words {
         jobs.extend(word_chunks(m, &mut e.words, |k, index, cap| {
             macro_rules! gathered {
                 ($field:ident, $variant:ident, $row:ty) => {{
@@ -3914,22 +3659,6 @@ impl<T> Segments<T> {
         }
         got
     }
-
-    /// The ops as one list: moved out of a sole whole part, copied otherwise.
-    fn into_one(self) -> Vec<T>
-    where
-        T: Clone,
-    {
-        let mut parts = self.parts;
-        if parts.len() == 1 && parts[0].1 == (0..parts[0].0.len()) {
-            let (list, _) = parts.pop().expect("one part");
-            return Arc::try_unwrap(list).unwrap_or_else(|shared| shared.to_vec());
-        }
-        parts
-            .iter()
-            .flat_map(|(list, range)| list[range.clone()].iter().cloned())
-            .collect()
-    }
 }
 
 /// The cycles the walker collects and walks at a time (a test may set `0`:
@@ -4003,13 +3732,16 @@ impl<T: Clone> Tail<T> {
         Segments { parts }
     }
 
-    /// The first `n` ops (at most `len`), copied into one list.
+    /// The first `n` ops (at most `len`), copied into one list: the oracle
+    /// [`Self::take_segments`] is tested against (`tail_tests`).
+    #[cfg(test)]
     fn take_copy(&mut self, n: usize) -> Vec<T> {
         self.take_copy_counted(n).0
     }
 
     /// [`Self::take_copy`], and how many of the ops it copied (none when a
     /// part that is exactly the chunk moved out whole).
+    #[cfg(test)]
     fn take_copy_counted(&mut self, n: usize) -> (Vec<T>, usize) {
         let n = n.min(self.len);
         self.len -= n;
@@ -4478,9 +4210,6 @@ struct Kept {
     /// Words mode ([`WindowedTraceBuilder::card_writes_words`]): the register
     /// rows as words and whole rows, in place of `register_rows`.
     words: Option<KeptWords>,
-    aligned: Tail<memw_aligned::AlignedRow>,
-    general: Tail<super::MemwOperation>,
-    load: Tail<super::LoadOperation>,
     lt: Tail<super::LtOperation>,
     shift: Tail<super::ShiftOperation>,
     /// The word memory format's rows, the run so far (the finish builds
@@ -4618,9 +4347,6 @@ impl Kept {
             logs: None,
             register_rows: Tail::new(),
             words: None,
-            aligned: Tail::new(),
-            general: Tail::new(),
-            load: Tail::new(),
             lt: Tail::new(),
             shift: Tail::new(),
             word_rows: super::WordRows::default(),
@@ -4638,9 +4364,6 @@ impl Kept {
         self.cpu.heap_bytes()
             + self.logs.as_ref().map_or(0, Tail::heap_bytes)
             + self.register_rows.heap_bytes()
-            + self.aligned.heap_bytes()
-            + self.general.heap_bytes()
-            + self.load.heap_bytes()
             + self.lt.heap_bytes()
             + self.shift.heap_bytes()
             + self.word_rows.heap_bytes()
@@ -4663,9 +4386,6 @@ impl Kept {
                 self.logs.as_ref().map_or(0, Tail::heap_bytes),
             ),
             ("kept memw_r".to_string(), self.register_rows.heap_bytes()),
-            ("kept memw_a".to_string(), self.aligned.heap_bytes()),
-            ("kept memw".to_string(), self.general.heap_bytes()),
-            ("kept load".to_string(), self.load.heap_bytes()),
             ("kept lt".to_string(), self.lt.heap_bytes()),
             ("kept shift".to_string(), self.shift.heap_bytes()),
             (
@@ -4696,9 +4416,6 @@ impl Kept {
                 "kept memw_r".to_string(),
                 self.register_rows.largest_bytes(),
             ),
-            ("kept memw_a".to_string(), self.aligned.largest_bytes()),
-            ("kept memw".to_string(), self.general.largest_bytes()),
-            ("kept load".to_string(), self.load.largest_bytes()),
             ("kept lt".to_string(), self.lt.largest_bytes()),
             ("kept shift".to_string(), self.shift.largest_bytes()),
             (
@@ -4779,7 +4496,6 @@ impl Kept {
         }
         let WalkOutputs {
             memw,
-            load_ops,
             lt_ops,
             shift_ops,
             bitwise_ops,
@@ -4810,9 +4526,6 @@ impl Kept {
             Some(kept) => kept.append(first as u64, memw.words, memw.register_rows, logs_for_words),
             None => self.register_rows.push(memw.register_rows),
         }
-        self.aligned.push(memw.aligned);
-        self.general.push(memw.general);
-        self.load.push(load_ops);
         self.lt.push(lt_ops);
         self.shift.push(shift_ops);
         match self.word_tails.as_mut() {
@@ -4838,9 +4551,7 @@ impl Kept {
     fn into_run(
         self,
         decode_table: &DecodeTable,
-        order: MemwAlignedOrder,
         registers: super::super::register::RegisterFormat,
-        memory: MemoryFormat,
     ) -> Result<(Vec<super::CpuOperation>, WalkOutputs, KeptRest, Table), Error> {
         let Kept {
             cpu,
@@ -4848,9 +4559,6 @@ impl Kept {
             logs: _,
             register_rows,
             words,
-            aligned,
-            general,
-            load,
             lt,
             shift,
             word_rows,
@@ -4860,7 +4568,7 @@ impl Kept {
             listless: _,
             listless_broken: _,
         } = self;
-        let mut walk = WalkOutputs::with_capacity(0, order);
+        let mut walk = WalkOutputs::with_capacity(0);
         let parallel = finish_head_parallel();
         // Words mode: the run's last register rows, decoded from the logs. A
         // run whose words could not all be decoded (a window without its
@@ -4888,29 +4596,20 @@ impl Kept {
                 None => word_rows,
             }
         };
-        let ((aligned, general), (cpu_side, word_rows)) = join_if(
-            parallel,
-            || join_if(parallel, || aligned.into_vec(), || general.into_vec()),
-            || join_if(parallel, || cpu_side.into_vec(), join_word_rows),
-        );
+        let (cpu_side, word_rows) = join_if(parallel, || cpu_side.into_vec(), join_word_rows);
         walk.memw = MemwBuckets {
             register_rows,
-            aligned,
-            general,
             words: None,
-            order,
             registers,
-            memory,
             refused: None,
         };
         walk.cpu_side = cpu_side;
         walk.word_rows = word_rows;
-        let ((load, lt), (shift, cpu)) = join_if(
+        let (lt, (shift, cpu)) = join_if(
             parallel,
-            || join_if(parallel, || load.into_vec(), || lt.into_vec()),
+            || lt.into_vec(),
             || join_if(parallel, || shift.into_vec(), || cpu.into_vec()),
         );
-        walk.load_ops = load;
         walk.lt_ops = lt;
         walk.shift_ops = shift;
         Ok((cpu, walk, rest, decode.into_table()))
@@ -4990,7 +4689,6 @@ fn route_from_logs(
     cpu32_ops: &[super::cpu32::Cpu32Operation],
     segments: &mut RoutedBlocks,
     histogram: &mut bitwise::BitwiseHistogram,
-    stores: bool,
 ) -> Result<(), Error> {
     let dvrm_before = segments.dvrm_filter.len();
     let batch = WALK_BATCH;
@@ -5000,7 +4698,7 @@ fn route_from_logs(
         ops.clear();
         super::collect_cpu_ops_into(part, decode, at, &mut ops)?;
         at += part.len();
-        super::route_cpu_ops_into(&ops, decode, segments, histogram, stores);
+        super::route_cpu_ops_into(&ops, decode, segments, histogram);
     }
     super::route_window_tail_into(cpu32_ops, segments, dvrm_before);
     Ok(())
@@ -5266,11 +4964,9 @@ fn memw_register_words_chunk_ops(
 #[allow(clippy::too_many_arguments)]
 fn tail_jobs(
     m: &crate::tables::MaxRowsConfig,
-    stream_memw_lt: bool,
     walker_counted: bool,
     decode_table: &Arc<DecodeTable>,
     kept: &mut Kept,
-    segments: &mut RoutedBlocks,
     e: &mut StreamSkip,
     counted: &mut PreCounted,
     stamps: &mut HandoutStamps,
@@ -5444,72 +5140,6 @@ fn tail_jobs(
         });
         e.memw_register += 1;
     }
-    take_chunks!(
-        StreamTable::MemwAligned,
-        kept.aligned,
-        m.memw_aligned,
-        e.memw_aligned,
-        |ops| {
-            // Its walker counted its BITWISE lookups; its LT ops are still
-            // to derive.
-            match counter {
-                Some(counter) => counter.send(CountWork::MemwAligned(ops.clone(), !walker_counted)),
-                None => handout_count::count_memw_aligned(
-                    &ops,
-                    (!walker_counted).then_some(&mut counted.histogram),
-                    (!stream_memw_lt).then_some(&mut counted.memw_aligned_lt),
-                ),
-            }
-        },
-        |rows, index| row_chunk_ops(
-            rows,
-            index,
-            card.as_mut().map(|(c, s)| (*c, &mut **s)),
-            |c| c.rows.memw_a,
-            |s| &mut s.memw_a,
-            ChunkOps::MemwAligned,
-        )
-    );
-    take_chunks!(
-        StreamTable::Memw,
-        kept.general,
-        m.memw,
-        e.memw,
-        |ops| {
-            match counter {
-                // Nothing to count when the MEMW-derived LT ops are streamed.
-                Some(_) if stream_memw_lt => {}
-                Some(counter) => counter.send(CountWork::Memw(ops.clone())),
-                None => handout_count::count_memw(
-                    &ops,
-                    (!stream_memw_lt).then_some(&mut counted.memw_lt),
-                ),
-            }
-        },
-        |ops, index| row_chunk_ops(
-            ops,
-            index,
-            card.as_mut().map(|(c, s)| (*c, &mut **s)),
-            |c| c.rows.memw,
-            |s| &mut s.memw,
-            ChunkOps::Memw,
-        )
-    );
-    take_chunks!(
-        StreamTable::Load,
-        kept.load,
-        m.load,
-        e.load,
-        |ops| {},
-        |ops, index| row_chunk_ops(
-            ops,
-            index,
-            card.as_mut().map(|(c, s)| (*c, &mut **s)),
-            |c| c.rows.load,
-            |s| &mut s.load,
-            ChunkOps::Load,
-        )
-    );
     take_chunks!(StreamTable::Lt, Lt, kept.lt, m.lt, e.lt, |ops| {
         match counter {
             Some(counter) => counter.send(CountWork::Lt(ops.clone())),
@@ -5566,42 +5196,11 @@ fn tail_jobs(
             e.keccak_rnd += 1;
         }
     }
-    // STORE's ops are a routing segment: its own tail, a chunk a block (its
-    // copies are not counted).
-    let store = &mut segments.store_ops;
-    while store.len() >= m.store {
-        let t = Instant::now();
-        let ops: Vec<store::StoreOperation> = store.take_front(m.store);
-        let taken = t.elapsed().as_secs_f64();
-        let t = Instant::now();
-        for op in &ops {
-            counted.histogram.add_ops(&op.collect_bitwise_ops());
-        }
-        let ops = match card.as_mut().filter(|(c, _)| c.rows.store) {
-            Some((c, s)) => row_chunk_ops(
-                Segments::one(ops),
-                e.store,
-                Some((*c, &mut **s)),
-                |c| c.rows.store,
-                |s| &mut s.store,
-                |ops| ChunkOps::Store(ops.into_one()),
-            ),
-            None => ChunkOps::Store(ops),
-        };
-        stamps.note(StreamTable::Store, taken, t.elapsed().as_secs_f64(), 0);
-        jobs.push(ChunkJob {
-            table: StreamTable::Store,
-            index: e.store,
-            ops,
-        });
-        e.store += 1;
-    }
-    // The word memory format's families, when streamed, after STORE: each
+    // The word families, when streamed: each
     // chunk drained from the front of its kept list (what is
     // left is less than a chunk, so each drain moves little); their lookups
     // are in-walk lookups, counted as their windows were.
     if e.stream_words
-        && e.memory_format == MemoryFormat::Words
         && let Some(tails) = kept.word_tails.as_mut()
     {
         // In place: each chunk the parts its rows lie in, nothing copied.
@@ -5613,7 +5212,7 @@ fn tail_jobs(
             }
             chunk
         }));
-    } else if e.stream_words && e.memory_format == MemoryFormat::Words {
+    } else if e.stream_words {
         let rows = &mut kept.word_rows;
         jobs.extend(word_chunks(m, &mut e.words, |k, _, cap| {
             macro_rules! drained {
@@ -5673,9 +5272,7 @@ fn join_if<A: Send, B: Send>(
 /// parallel, each window's list freed as it is copied.
 fn concatenate(
     windows: Vec<WalkedWindow>,
-    order: MemwAlignedOrder,
     registers: super::super::register::RegisterFormat,
-    memory: MemoryFormat,
 ) -> (Vec<super::CpuOperation>, WalkOutputs) {
     /// The windows' lists one after another, in window order. Under `parallel`
     /// each window's part is moved into its own disjoint slice of the output
@@ -5714,9 +5311,6 @@ fn concatenate(
     let n = windows.len();
     let mut cpu = Vec::with_capacity(n);
     let mut register_rows = Vec::with_capacity(n);
-    let mut aligned = Vec::with_capacity(n);
-    let mut general = Vec::with_capacity(n);
-    let mut load = Vec::with_capacity(n);
     let mut lt = Vec::with_capacity(n);
     let mut shift = Vec::with_capacity(n);
     let mut bitwise = Vec::with_capacity(n);
@@ -5736,9 +5330,6 @@ fn concatenate(
         cpu_side.push(walk.cpu_side);
         word_rows.push(walk.word_rows);
         register_rows.push(walk.memw.register_rows);
-        aligned.push(walk.memw.aligned);
-        general.push(walk.memw.general);
-        load.push(walk.load_ops);
         lt.push(walk.lt_ops);
         shift.push(walk.shift_ops);
         bitwise.push(walk.bitwise_ops);
@@ -5752,24 +5343,15 @@ fn concatenate(
         hint.push(walk.hint_ops);
         ecrec.push(walk.ecrec_ops);
     }
-    let ((cpu, (register_rows, aligned)), ((general, bitwise), (load, (lt, shift)))) = join(
-        || (cat(cpu), join(|| cat(register_rows), || cat(aligned))),
-        || {
-            join(
-                || join(|| cat(general), || cat(bitwise)),
-                || join(|| cat(load), || join(|| cat(lt), || cat(shift))),
-            )
-        },
+    let ((cpu, register_rows), (bitwise, (lt, shift))) = join(
+        || join(|| cat(cpu), || cat(register_rows)),
+        || join(|| cat(bitwise), || join(|| cat(lt), || cat(shift))),
     );
     let walk = WalkOutputs {
         memw: MemwBuckets {
             register_rows,
-            aligned,
-            general,
             words: None,
-            order,
             registers,
-            memory,
             refused: None,
         },
         cpu_side: cat(cpu_side),
@@ -5777,7 +5359,6 @@ fn concatenate(
         word_access_counts: [0; 6],
         field_call_counts: [0; executor::fp381::Field::ALL.len()],
         bn254_counts: [0; 2],
-        load_ops: load,
         lt_ops: lt,
         shift_ops: shift,
         bitwise_ops: bitwise,
@@ -5837,12 +5418,8 @@ enum ChunkOps {
     /// A row family's chunk as its rows, for the card to fill it from
     /// ([`WindowedTraceBuilder::card_fill_streamed_rows`]).
     Rows(Box<dyn RowChunk>),
-    MemwAligned(Segments<memw_aligned::AlignedRow>),
-    Memw(Segments<super::MemwOperation>),
-    Load(Segments<super::LoadOperation>),
     Lt(Segments<super::LtOperation>),
     Shift(Segments<super::ShiftOperation>),
-    Store(Vec<store::StoreOperation>),
     KeccakRnd {
         ops: Vec<super::keccak::KeccakOperation>,
         skip: usize,
@@ -6016,11 +5593,7 @@ impl DeferredChunk {
                 ChunkOps::CpuRecords { records, .. } => digest.fill(records.fill()),
                 ChunkOps::MemwRegister(rows) => digest.records(rows.iter()),
                 ChunkOps::MemwRegisterRecords(records) => digest.fill(records.fill()),
-                ChunkOps::MemwAligned(ops) => digest.records(ops.iter()),
-                ChunkOps::Memw(ops) => digest.records(ops.iter()),
-                ChunkOps::Load(ops) => digest.records(ops.iter()),
                 ChunkOps::Shift(ops) => digest.records(ops.iter()),
-                ChunkOps::Store(ops) => digest.records(ops),
                 ChunkOps::KeccakRnd {
                     ops,
                     skip,
@@ -6129,12 +5702,8 @@ impl ChunkJob {
                 multilinear::records::TableRecords::bytes(records)
             }
             ChunkOps::Rows(records) => records.op_bytes(),
-            ChunkOps::MemwAligned(ops) => ops.op_bytes(),
-            ChunkOps::Memw(ops) => ops.op_bytes(),
-            ChunkOps::Load(ops) => ops.op_bytes(),
             ChunkOps::Lt(ops) => ops.op_bytes(),
             ChunkOps::Shift(ops) => ops.op_bytes(),
-            ChunkOps::Store(ops) => b(ops),
             ChunkOps::KeccakRnd { ops, .. } => b(ops),
             ChunkOps::Word(rows) => rows.op_bytes(),
         }
@@ -6152,12 +5721,8 @@ impl ChunkJob {
                 multilinear::records::TableRecords::rows(records)
             }
             ChunkOps::Rows(records) => records.op_count(),
-            ChunkOps::MemwAligned(ops) => ops.len(),
-            ChunkOps::Memw(ops) => ops.len(),
-            ChunkOps::Load(ops) => ops.len(),
             ChunkOps::Lt(ops) => ops.len(),
             ChunkOps::Shift(ops) => ops.len(),
-            ChunkOps::Store(ops) => ops.len(),
             ChunkOps::KeccakRnd { ops, .. } => ops.len(),
             ChunkOps::Word(rows) => rows.len(),
         }
@@ -6195,14 +5760,8 @@ impl ChunkJob {
                     form,
                 )
             }
-            ChunkOps::MemwAligned(ops) => {
-                memw_aligned::generate_memw_aligned_trace_segments_as(&ops.slices(), form)
-            }
-            ChunkOps::Memw(ops) => memw::generate_memw_trace_segments_as(&ops.slices(), form),
-            ChunkOps::Load(ops) => load::generate_load_trace_segments_as(&ops.slices(), form),
             ChunkOps::Lt(ops) => lt::generate_lt_trace_segments_as(&ops.slices(), form),
             ChunkOps::Shift(ops) => shift::generate_shift_trace_segments_as(&ops.slices(), form),
-            ChunkOps::Store(ops) => store::generate_store_trace_as(&ops, form),
             ChunkOps::KeccakRnd {
                 ops,
                 skip,
@@ -6315,25 +5874,9 @@ impl ChunkJob {
                 ),
             },
             ChunkOps::Rows(records) => records.regenerate(form, as_records),
-            ChunkOps::MemwAligned(rows) if as_records => {
-                row_regenerate(rows, form, ChunkOps::MemwAligned, table, index)
-            }
-            ChunkOps::Load(ops) if as_records => {
-                row_regenerate(ops, form, ChunkOps::Load, table, index)
-            }
-            ChunkOps::Memw(ops) if as_records => {
-                row_regenerate(ops, form, ChunkOps::Memw, table, index)
-            }
             ChunkOps::Shift(ops) if as_records => {
                 row_regenerate(ops, form, ChunkOps::Shift, table, index)
             }
-            ChunkOps::Store(ops) if as_records => row_regenerate(
-                Segments::one(ops),
-                form,
-                |ops| ChunkOps::Store(ops.into_one()),
-                table,
-                index,
-            ),
             ops => (None, ChunkJob { table, index, ops }.generate_as(form).trace),
         };
         (
@@ -6484,7 +6027,6 @@ fn assemble(
     // The streamed tables' lists (their tails); `rest` holds the others.
     let WalkOutputs {
         memw,
-        load_ops,
         lt_ops,
         shift_ops,
         cpu_side,
@@ -6505,25 +6047,18 @@ fn assemble(
     } = rest;
     let MemwBuckets {
         register_rows: mut memw_register_rows,
-        aligned: mut memw_aligned_ops,
-        general: mut memw_ops,
         words: _,
-        order,
         registers,
-        memory: _,
         refused: _,
     } = memw;
-    // HALT's register ops land at the end of their buckets, as in
-    // `collect_all_ops`, routed and laid out in the run's MEMW_A form (the residual register table
-    // rows under the in-row register format).
+    // HALT's register ops land at the end of the register rows (the residual
+    // register table's rows under the in-row register format).
     if terminal {
-        let mut halt = MemwBuckets::with_register_capacity(0, order);
+        let mut halt = MemwBuckets::with_register_capacity(0);
         halt.registers = registers;
         halt.extend_ops(collect_halt_ops(register_state));
         halt.refusal()?;
         memw_register_rows.extend(halt.register_rows);
-        memw_aligned_ops.extend(halt.aligned);
-        memw_ops.extend(halt.general);
     }
 
     let RoutedBlocks {
@@ -6532,7 +6067,6 @@ fn assemble(
         dvrm_filter,
         eq_ops,
         bytewise_ops,
-        store_ops,
         shift_cpu32,
         mul_cpu32,
         dvrm_cpu32,
@@ -6558,10 +6092,7 @@ fn assemble(
     Ok(CollectedOps {
         cpu_ops,
         cpu_side,
-        memw_ops,
-        memw_aligned_ops,
         memw_register_rows,
-        load_ops,
         lt_ops,
         shift_ops,
         bitwise_ops,
@@ -6574,7 +6105,6 @@ fn assemble(
         blake3_absorb_ops,
         eq_ops,
         bytewise_ops,
-        store_ops,
         cpu32_ops,
         ecsm_ops,
         ecdas_ops,
@@ -6591,16 +6121,13 @@ fn assemble(
 /// streamed tables' ops, and each table's list is cut as the hand-out cuts it.
 /// Chunk `k` of a table is ops `[k·max, (k+1)·max)` of its list, the slice
 /// [`Accumulator::absorb`] hands out as that chunk, so its job generates the
-/// same table. STORE's list is the routing's segment, filtered out of the CPU
-/// ops as the routing filters it. Nothing it does reads or writes the windowed
-/// build.
+/// same table. Nothing it does reads or writes the windowed build.
 ///
 /// Within a window it cuts in the hand-out's order ([`StreamTable::ALL`], then
 /// by index), so fed phase A's windows it cuts the chunks in phase A's
 /// hand-out order. KECCAK_RND is never cut: a build that streams it
 /// ([`WindowedTraceBuilder::keccak_rnd_chunks`]) has chunks no regenerator
-/// rebuilds, and neither has one that streams the MEMW-derived LT ops
-/// ([`WindowedTraceBuilder::stream_memw_lt`]).
+/// rebuilds.
 ///
 /// Unlike the windowed build it takes the run's last window too (the chunks
 /// that window completes were the finish's, which a caller rebuilding the
@@ -6616,12 +6143,8 @@ pub struct RegenBuilder {
     cpu: Tail<super::CpuOperation>,
     cpu_side: Tail<super::super::cpu::CpuSide>,
     register_rows: Tail<super::RegRow>,
-    aligned: Tail<memw_aligned::AlignedRow>,
-    general: Tail<super::MemwOperation>,
-    load: Tail<super::LoadOperation>,
     lt: Tail<super::LtOperation>,
     shift: Tail<super::ShiftOperation>,
-    store: Tail<store::StoreOperation>,
     /// [`Self::keep_cpu_logs`]: the CPU tail's logs, in step with it, and the
     /// DECODE rows a CPU chunk's records read.
     logs: Option<(Tail<Log>, Arc<CardDecode>)>,
@@ -6655,30 +6178,13 @@ impl RegenBuilder {
             cpu: Tail::new(),
             cpu_side: Tail::new(),
             register_rows: Tail::new(),
-            aligned: Tail::new(),
-            general: Tail::new(),
-            load: Tail::new(),
             lt: Tail::new(),
             shift: Tail::new(),
-            store: Tail::new(),
             logs: None,
             cut: StreamSkip::default(),
             #[cfg(test)]
             drop_one: None,
         })
-    }
-
-    /// MEMW_A's timestamp order in `order`'s form, as the run being rebuilt
-    /// walked it ([`WindowedTraceBuilder::memw_aligned_order`]): its aligned
-    /// rows routed and laid out the same. Before the first window only.
-    pub fn memw_aligned_order(mut self, order: MemwAlignedOrder) -> Result<Self, Error> {
-        if self.cycles > 0 {
-            return Err(Error::Prover(
-                "memw_aligned_order after a window was walked".to_string(),
-            ));
-        }
-        self.cut.memw_aligned_order = order;
-        Ok(self)
     }
 
     /// [`WindowedTraceBuilder::register_format`], for the chunks this
@@ -6693,18 +6199,6 @@ impl RegenBuilder {
             ));
         }
         self.cut.register_format = format;
-        Ok(self)
-    }
-
-    /// [`WindowedTraceBuilder::memory_format`], for the chunks this
-    /// regenerates. Before the first window only.
-    pub fn memory_format(mut self, format: MemoryFormat) -> Result<Self, Error> {
-        if self.cycles > 0 {
-            return Err(Error::Prover(
-                "memory_format after a window was walked".to_string(),
-            ));
-        }
-        self.cut.memory_format = format;
         Ok(self)
     }
 
@@ -6771,9 +6265,8 @@ impl RegenBuilder {
         #[cfg_attr(not(test), allow(unused_mut))]
         let mut cpu_ops = super::collect_cpu_ops_from(logs, &self.decode, self.cycles)?;
         self.cycles += logs.len();
-        let mut walk = WalkOutputs::for_walk(cpu_ops.len(), false, self.cut.memw_aligned_order);
+        let mut walk = WalkOutputs::for_walk(cpu_ops.len(), false);
         walk.memw.registers = self.cut.register_format;
-        walk.memw.memory = self.cut.memory_format;
         super::collect_streamed_ops_from_cpu_into(
             &cpu_ops,
             &self.decode,
@@ -6781,32 +6274,16 @@ impl RegenBuilder {
             &mut self.register_state,
             &mut walk,
         )?;
-        // STORE's segment, as the routing filters it out of the CPU ops.
-        #[cfg_attr(not(test), allow(unused_mut))]
-        let mut stores: Vec<store::StoreOperation> = match self.cut.memory_format {
-            MemoryFormat::Split => cpu_ops
-                .iter()
-                .map(|op| self.decode.op(op))
-                .filter(|op| op.decode.fields.is_store())
-                .map(super::route_store)
-                .collect(),
-            // No STORE table: every store is a word table's row.
-            MemoryFormat::Words => Vec::new(),
-        };
         // Mutable for the tests' slicer bug (`drop_one_op`).
         #[cfg_attr(not(test), allow(unused_mut))]
         let MemwBuckets {
             mut register_rows,
-            mut aligned,
-            mut general,
             words: _,
-            order: _,
             registers: _,
-            memory: _,
             refused: _,
         } = walk.memw;
         #[cfg_attr(not(test), allow(unused_mut))]
-        let (mut load, mut lt, mut shift) = (walk.load_ops, walk.lt_ops, walk.shift_ops);
+        let (mut lt, mut shift) = (walk.lt_ops, walk.shift_ops);
         #[cfg(test)]
         if let Some(table) = self.drop_one {
             fn drop_first<T>(list: &mut Vec<T>) -> bool {
@@ -6815,12 +6292,8 @@ impl RegenBuilder {
             let dropped = match table {
                 StreamTable::Cpu => drop_first(&mut cpu_ops),
                 StreamTable::MemwRegister => drop_first(&mut register_rows),
-                StreamTable::MemwAligned => drop_first(&mut aligned),
-                StreamTable::Memw => drop_first(&mut general),
-                StreamTable::Load => drop_first(&mut load),
                 StreamTable::Lt => drop_first(&mut lt),
                 StreamTable::Shift => drop_first(&mut shift),
-                StreamTable::Store => drop_first(&mut stores),
                 StreamTable::KeccakRnd => false,
                 word => {
                     let k = word.word_family().expect("a word family");
@@ -6841,12 +6314,8 @@ impl RegenBuilder {
             self.cpu_side.push(walk.cpu_side);
         }
         self.register_rows.push(register_rows);
-        self.aligned.push(aligned);
-        self.general.push(general);
-        self.load.push(load);
         self.lt.push(lt);
         self.shift.push(shift);
-        self.store.push(stores);
         Ok(self.cut_chunks())
     }
 
@@ -6904,27 +6373,8 @@ impl RegenBuilder {
             m.memw_register,
             e.memw_register
         );
-        cut!(
-            StreamTable::MemwAligned,
-            MemwAligned,
-            self.aligned,
-            m.memw_aligned,
-            e.memw_aligned
-        );
-        cut!(StreamTable::Memw, Memw, self.general, m.memw, e.memw);
-        cut!(StreamTable::Load, Load, self.load, m.load, e.load);
         cut!(StreamTable::Lt, Lt, self.lt, m.lt, e.lt);
         cut!(StreamTable::Shift, Shift, self.shift, m.shift, e.shift);
-        // STORE's chunk holds one list: copied out (a part that is exactly the
-        // chunk moves out whole).
-        while m.store > 0 && self.store.len >= m.store {
-            jobs.push(ChunkJob {
-                table: StreamTable::Store,
-                index: e.store,
-                ops: ChunkOps::Store(self.store.take_copy(m.store)),
-            });
-            e.store += 1;
-        }
         jobs
     }
 }
@@ -6939,12 +6389,8 @@ impl Traces {
             let slots = match chunk.table {
                 StreamTable::Cpu => &mut self.cpus,
                 StreamTable::MemwRegister => &mut self.memw_registers,
-                StreamTable::MemwAligned => &mut self.memw_aligneds,
-                StreamTable::Memw => &mut self.memws,
-                StreamTable::Load => &mut self.loads,
                 StreamTable::Lt => &mut self.lts,
                 StreamTable::Shift => &mut self.shifts,
-                StreamTable::Store => &mut self.stores,
                 StreamTable::KeccakRnd => &mut self.keccak_rnds,
                 word => {
                     let k = word.word_family().expect("a word family");
@@ -6996,9 +6442,6 @@ pub(crate) mod head_log;
 
 #[cfg(test)]
 mod regen_tests;
-
-#[cfg(all(test, feature = "parallel"))]
-mod clock_census_tests;
 
 #[cfg(test)]
 mod ecrec_defer_tests;

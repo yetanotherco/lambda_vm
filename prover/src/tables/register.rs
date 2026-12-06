@@ -35,9 +35,6 @@ use stark::proof::options::ProofOptions;
 use stark::prover::evaluate_polynomial_on_lde_domain;
 use stark::trace::TraceTable;
 
-#[cfg(test)]
-use executor::vm::registers::Registers;
-
 use super::page::STACK_TOP;
 use super::types::{BusId, FE, GoldilocksExtension, GoldilocksField, VmTable};
 
@@ -141,9 +138,6 @@ pub(crate) fn register_word_address_list() -> [u64; NUM_REGISTER_ADDRESSES] {
 // (position `i` is word address `i`), so register `r`'s two words are at `2r`, `2r+1`.
 /// Position of x254 (synthetic commit index) low word (word address 508).
 pub(crate) const X254_INDEX: usize = 64;
-/// Position of x254 high word (word address 509).
-#[cfg(test)]
-pub(crate) const X254_HI_INDEX: usize = 65;
 /// Position of x255 (PC) low word (word address 510).
 pub(crate) const PC_LO_INDEX: usize = 66;
 /// Position of x255 (PC) high word (word address 511).
@@ -200,39 +194,6 @@ pub fn halted_fini(committed_bytes: u32) -> Vec<u32> {
     fini[X254_INDEX] = committed_bytes;
     fini[PC_LO_INDEX] = super::cpu::CPU_PADDING_PC as u32;
     fini
-}
-
-/// Build the register init map from an epoch's boundary register snapshot: the
-/// executor `Registers` (x1-x31, including SP) plus the program counter (x255).
-/// x0 and the synthetic commit index (x254) are zero in the naive version.
-///
-/// Used by tests that build a single epoch from a boundary snapshot. The
-/// continuation prover no longer uses this for chaining: epoch i+1's register
-/// init comes from epoch i's *bound* fini (`fini_from_final_state`, the same
-/// value the trace binds — pinned by `fini_from_final_state_matches_trace` —
-/// carried as the next epoch's preprocessed INIT), not a trusted snapshot.
-#[cfg(test)]
-pub(crate) fn register_init_from_snapshot(registers: &Registers, pc: u64) -> Vec<u32> {
-    let mut init = vec![0u32; NUM_REGISTER_ADDRESSES];
-    for reg in 0u8..32 {
-        let value = if reg == 0 {
-            0
-        } else {
-            registers.read(reg as u32).unwrap_or(0)
-        };
-        let base = (reg as usize) * 2;
-        init[base] = (value & 0xFFFF_FFFF) as u32;
-        init[base + 1] = (value >> 32) as u32;
-    }
-    // x254 synthetic commit index, hardcoded to 0 in this test-only helper, so it
-    // is only correct for an epoch with no preceding `write`. The production path
-    // carries x254 across epochs via the previous epoch's bound FINI vector, not
-    // this snapshot helper.
-    init[X254_INDEX] = 0;
-    init[X254_HI_INDEX] = 0;
-    init[PC_LO_INDEX] = (pc & 0xFFFF_FFFF) as u32;
-    init[PC_HI_INDEX] = (pc >> 32) as u32;
-    init
 }
 
 /// Generates the REGISTER trace table.
@@ -543,19 +504,18 @@ pub fn register_base_address(reg_idx: u8) -> u64 {
 /// from a proof (`block_whir::BlockFormat::registers`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum RegisterFormat {
-    /// The format before the block's production one (its rollback, and the
-    /// per-table STARK's and the builders' default): every register access is
-    /// a MEMW message; MEMW_R (or MEMW_A / MEMW past its range) checks it
-    /// against two 32-bit word tokens on the Memory bus, and REGISTER closes
-    /// them a word a row.
-    #[default]
+    /// The format before the block's production one: every register access is
+    /// a MEMW message; MEMW_R checks it against two 32-bit word tokens on the
+    /// Memory bus, and REGISTER closes them a word a row. No block proves
+    /// under it: the word memory format needs [`Self::InRow`].
     Tokens32,
     /// A CPU row checks its own `rs1`, `rs2` and `rd` accesses and its PC on
     /// the [`BusId::Reg`] bus, one 64-bit token an access (`tables::cpu`'s
     /// in-row interactions); the residual register table (`tables::register_residual`) takes every other register
     /// access and the keep-alives; REGISTER closes the tokens a register a row
     /// ([`inrow`]); HALT bridges the PC on the same bus. The block's
-    /// production and pinned format.
+    /// production and pinned format, and the builders' default.
+    #[default]
     InRow,
 }
 

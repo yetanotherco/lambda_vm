@@ -5,8 +5,6 @@ use multilinear::whir_chain::GroupFold;
 
 #[cfg(test)]
 use crate::block_whir::{self, BlockFormat, BlockOptions};
-#[cfg(test)]
-use crate::tables::fused_memory::MemoryFormat;
 
 /// The `BLOCK BASE:` line: the base hash the format names, the block path's
 /// only source for its hash.
@@ -35,41 +33,26 @@ impl BlockSettings {
     /// fixed) and the prover options' knobs from the environment. A value a
     /// knob cannot take is an error.
     pub fn from_env() -> Result<Self, String> {
-        Self::from_env_with_defaults(BlockFormat::production(), false)
+        Self::from_env_with_defaults(BlockFormat::production())
     }
 
     /// The standalone BLAKE3 base's tunable format, for the base harnesses.
     pub(crate) fn from_env_for_base() -> Result<Self, String> {
-        Self::from_env_with_defaults(BlockFormat::base_production(), false)
+        Self::from_env_with_defaults(BlockFormat::base_production())
     }
 
-    /// The levels harness's: the BLAKE3 base's format under word memory.
+    /// The levels harness's: the BLAKE3 base's format.
     pub fn from_env_for_levels() -> Result<Self, String> {
-        Self::from_env_with_defaults(BlockFormat::base_production(), true)
+        Self::from_env_with_defaults(BlockFormat::base_production())
     }
 
-    fn from_env_with_defaults(
-        production: BlockFormat,
-        blake3_levels: bool,
-    ) -> Result<Self, String> {
-        // The base-only command's memory and the BLAKE3 levels harness's: RAM
-        // checked by aligned 8-byte words; any other process takes the pinned
-        // preset's.
-        let memory = if blake3_levels {
-            MemoryFormat::Words
-        } else if crate::base_only::declared() {
-            BlockFormat::production().memory
-        } else {
-            BlockFormat::pinned().memory
-        };
+    fn from_env_with_defaults(production: BlockFormat) -> Result<Self, String> {
         let format = BlockFormat {
             leaf_query: crate::lfm::whir_chain::LeafQuery::Lean,
             group: GroupFold::Indexed,
-            memw_aligned: BlockFormat::pinned().memw_aligned,
             ecdas: BlockFormat::pinned().ecdas,
             registers: BlockFormat::pinned().registers,
             page_run_log2: BlockFormat::pinned().page_run_log2,
-            memory,
             ..production
         };
         let mut options = BlockOptions::production();

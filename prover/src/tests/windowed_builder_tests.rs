@@ -27,7 +27,7 @@ pub(crate) fn run(name: &str) -> (Elf, Vec<Log>) {
 }
 
 pub(crate) fn whole(program: &Elf, logs: &[Log], max_rows: &MaxRowsConfig) -> Traces {
-    Traces::from_elf_and_logs(program, logs, max_rows, &[]).expect("the whole-run build")
+    crate::test_utils::whole_run_traces(program, logs, max_rows).expect("the whole-run build")
 }
 
 /// The windowed build over windows of `window` cycles (the last window is the
@@ -145,10 +145,6 @@ fn same_list(what: &str, a: &[Table], b: &[Table]) {
 pub(crate) fn same_traces(a: &Traces, b: &Traces) {
     same_list("CPU", &a.cpus, &b.cpus);
     same_list("MEMW_R", &a.memw_registers, &b.memw_registers);
-    same_list("MEMW_A", &a.memw_aligneds, &b.memw_aligneds);
-    same_list("MEMW", &a.memws, &b.memws);
-    same_list("LOAD", &a.loads, &b.loads);
-    same_list("STORE", &a.stores, &b.stores);
     same_list("SHIFT", &a.shifts, &b.shifts);
     same_list("CPU32", &a.cpu32s, &b.cpu32s);
     same_list("COPY", &a.copies, &b.copies);
@@ -273,8 +269,7 @@ fn windowed_builds_the_whole_run_tables() {
     for name in [
         "sub",
         "all_instructions_64",
-        "test_keccak",
-        "test_keccak_multi",
+        "test_keccak256",
         "lw_sw_offset_odd",
     ] {
         let (program, logs) = run(name);
@@ -288,7 +283,7 @@ fn windowed_builds_the_whole_run_tables() {
                 }
             }
         }
-        if matches!(name, "all_instructions_64" | "test_keccak_multi") {
+        if matches!(name, "all_instructions_64" | "test_keccak256") {
             for window in [7, 33] {
                 same_traces(
                     &reference,
@@ -304,7 +299,7 @@ fn windowed_builds_the_whole_run_tables() {
         }
         if matches!(
             name,
-            "all_instructions_64" | "test_keccak_multi" | "lw_sw_offset_odd"
+            "all_instructions_64" | "test_keccak256" | "lw_sw_offset_odd"
         ) {
             check_batched_walk(&program, &logs, &max_rows, &reference);
         }
@@ -410,6 +405,7 @@ fn split_bitwise(t: &Traces, split: &[Table]) -> (Table, usize) {
 #[cfg(feature = "parallel")]
 #[test]
 fn windowed_builds_the_cut_tables_as_the_split_whole_run_tables() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     check_split_tables(&[0, 6], &[7]);
 }
 
@@ -417,6 +413,7 @@ fn windowed_builds_the_cut_tables_as_the_split_whole_run_tables() {
 #[test]
 #[ignore = "nightly trace-builder equivalence matrix"]
 fn nightly_windowed_split_table_matrix() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     check_split_tables(&[0, 1, 2, 3, 6], &[7, 1000]);
 }
 
@@ -426,10 +423,10 @@ fn check_split_tables(cuts: &[usize], windows: &[usize]) {
     let max_rows = MaxRowsConfig::small();
     let mut cut_any = [false; 4];
     for name in [
-        "test_keccak_multi",
-        "test_ecsm",
-        "test_ecsm_multi",
-        "test_ecsm_split",
+        "test_keccak256",
+        "test_ecrec",
+        "test_sha256",
+        "test_ecrec_stream",
         "test_copy_ecalls",
     ] {
         let (program, logs) = run(name);
@@ -443,12 +440,7 @@ fn check_split_tables(cuts: &[usize], windows: &[usize]) {
                 want.ecdases.len(),
                 want.copies.len(),
             ];
-            split_keccak(
-                &mut want,
-                log2,
-                padding(),
-                crate::tables::fused_memory::MemoryFormat::Split,
-            );
+            split_keccak(&mut want, log2, padding());
             split_ecsm(&mut want, log2, padding());
             split_ecdas(
                 &mut want,
@@ -456,12 +448,7 @@ fn check_split_tables(cuts: &[usize], windows: &[usize]) {
                 padding(),
                 crate::tables::ecdas::EcdasForm::Bytes,
             );
-            split_copy(
-                &mut want,
-                log2,
-                padding(),
-                crate::tables::fused_memory::MemoryFormat::Split,
-            );
+            split_copy(&mut want, log2, padding());
             for (any, (before, after)) in cut_any.iter_mut().zip(counts.iter().zip([
                 want.keccaks.len(),
                 want.ecsms.len(),
@@ -481,13 +468,16 @@ fn check_split_tables(cuts: &[usize], windows: &[usize]) {
             }
         }
     }
+    // ECSM is not: the word walk refuses its calls, so no program here has
+    // an ECSM row.
     assert_eq!(
-        cut_any, [true; 4],
-        "every family was cut into several tables"
+        cut_any,
+        [true, false, true, true],
+        "every family the word walk takes was cut into several tables"
     );
     for (keccak, ecsm, ecdas, copy) in [(6, 4, 4, 4), (4, 0, 4, 4), (4, 4, 12, 4), (4, 4, 4, 6)] {
         assert!(
-            WindowedTraceBuilder::new(&run("test_keccak").0, &[], &max_rows)
+            WindowedTraceBuilder::new(&run("test_keccak256").0, &[], &max_rows)
                 .expect("the builder")
                 .cuts_at_finish(keccak, ecsm, ecdas, copy)
                 .is_err(),
@@ -504,7 +494,7 @@ fn check_split_tables(cuts: &[usize], windows: &[usize]) {
 fn windowed_builds_keccak_rnd_at_finish_as_the_split_whole_run_table() {
     let max_rows = MaxRowsConfig::small();
     let mut left_out_any = false;
-    for name in ["test_keccak", "test_keccak_multi"] {
+    for name in ["test_keccak256"] {
         let (program, logs) = run(name);
         let mut reference = whole(&program, &logs, &max_rows);
         for per in [32usize, 64, 128] {
@@ -547,7 +537,7 @@ fn windowed_builds_keccak_rnd_at_finish_as_the_split_whole_run_table() {
         "no split left a KECCAK_RND table out"
     );
     assert!(
-        WindowedTraceBuilder::new(&run("test_keccak").0, &[], &max_rows)
+        WindowedTraceBuilder::new(&run("test_keccak256").0, &[], &max_rows)
             .expect("the builder")
             .keccak_rnd_chunks_at_finish(16)
             .is_err(),
@@ -578,89 +568,8 @@ fn lt_multiplicities(lts: &[Table]) -> std::collections::BTreeMap<Vec<u64>, u64>
     out
 }
 
-/// ★ With each window's MEMW-derived LT ops streamed (the block path), every
-/// table but LT is the whole-run build's, LT has as many chunks, and every LT
-/// op carries its whole-run multiplicity summed over the chunks — though the
-/// chunks hold other ops. Dropping one row of one chunk breaks that equality,
-/// so it is what the test checks. And it streams more LT chunks than without.
-#[test]
-fn windowed_streams_memw_lt_with_the_whole_run_lt_multiplicities() {
-    let max_rows = MaxRowsConfig::small();
-    let mut more_streamed = false;
-    for name in ["all_instructions_64", "test_keccak_multi"] {
-        let (program, logs) = run(name);
-        let mut reference = whole(&program, &logs, &max_rows);
-        let want = lt_multiplicities(&reference.lts);
-        for window in [1, 7, 33] {
-            let mut builder = WindowedTraceBuilder::new(&program, &[], &max_rows)
-                .expect("the builder")
-                .stream_memw_lt();
-            let body = logs.len() - 1;
-            let cut = body - body % window;
-            let mut chunks = Vec::new();
-            for w in logs[..cut].chunks(window) {
-                chunks.extend(builder.push(w).expect("a window"));
-            }
-            let lt_streamed = chunks.iter().filter(|c| c.table == StreamTable::Lt).count();
-            let mut traces = builder.finish(&logs[cut..]).expect("the last window");
-            traces.insert_streamed(chunks).expect("placeholders");
-            assert_eq!(
-                traces.lts.len(),
-                reference.lts.len(),
-                "{name}/{window}: LT chunks"
-            );
-            assert!(
-                lt_multiplicities(&traces.lts) == want,
-                "{name}/{window}: LT multiplicities"
-            );
-            let plain_lt = {
-                let mut builder =
-                    WindowedTraceBuilder::new(&program, &[], &max_rows).expect("the builder");
-                logs[..cut]
-                    .chunks(window)
-                    .flat_map(|w| builder.push(w).expect("a window"))
-                    .filter(|c| c.table == StreamTable::Lt)
-                    .count()
-            };
-            assert!(
-                lt_streamed >= plain_lt,
-                "{name}/{window}: fewer LT chunks streamed"
-            );
-            more_streamed |= lt_streamed > plain_lt;
-            // Every other table is the whole-run one.
-            let lts = std::mem::replace(&mut reference.lts, traces.lts.clone());
-            same_traces(&reference, &traces);
-            reference.lts = lts;
-
-            // The mutation: one row of one chunk dropped (its multiplicity zeroed).
-            let mut dropped = traces.lts.clone();
-            let mu = crate::tables::lt::cols::MU;
-            let (k, row) = dropped
-                .iter()
-                .enumerate()
-                .find_map(|(k, t)| {
-                    (0..t.main_table.height)
-                        .find(|&r| t.main_table.get(r, mu).canonical() != 0)
-                        .map(|r| (k, r))
-                })
-                .expect("a real LT row");
-            dropped[k]
-                .main_table
-                .set(row, mu, FieldElement::<GoldilocksField>::zero());
-            assert!(
-                lt_multiplicities(&dropped) != want,
-                "{name}/{window}: a dropped row must change the multiplicities"
-            );
-        }
-    }
-    assert!(
-        more_streamed,
-        "the MEMW-derived LT ops never streamed a chunk more"
-    );
-}
-
 /// [`WindowedTraceBuilder::held_streamed_ops`]'s report.
-type Held = [(usize, usize); 8];
+type Held = [(usize, usize); 4];
 
 /// A windowed build over windows of `window` cycles with the builder `configure`
 /// returns, its chunks generated by their jobs on the walker/accumulator split
@@ -695,7 +604,7 @@ fn windowed_streaming(
     let mut most: Option<Held> = None;
     let mut note = |held: Option<Held>| {
         if let Some(held) = held {
-            let most = most.get_or_insert([(0, 0); 8]);
+            let most = most.get_or_insert([(0, 0); 4]);
             for (m, h) in most.iter_mut().zip(held) {
                 *m = (m.0.max(h.0), m.1.max(h.1));
             }
@@ -735,10 +644,9 @@ fn padded_drop_rows() -> MaxRowsConfig {
 fn one_op_drop_rows() -> MaxRowsConfig {
     // The rarer tables get a handful of ops per program. Give them one op a chunk.
     MaxRowsConfig {
-        memw: 1,
-        load: 1,
+        mem_load: 1,
         shift: 1,
-        store: 1,
+        mem_store: 1,
         ..MaxRowsConfig::uniform(4)
     }
 }
@@ -746,9 +654,8 @@ fn one_op_drop_rows() -> MaxRowsConfig {
 /// ★ Dropping each streamed chunk's ops as it leaves builds the whole-run
 /// tables, table for table, at every window length, through `push` and through
 /// the split (the derived LT ops kept compact and LT's ops kept as segments,
-/// the default; or held at 24 bytes each and concatenated, the A arms); with
-/// the MEMW-derived LT ops streamed as well it builds what that
-/// builder builds, LT carrying the whole-run multiplicities. Also with CPU
+/// the default; or concatenated), LT carrying the whole-run multiplicities.
+/// Also with CPU
 /// chunks of 24 rows, whose dropped chunks each pad 8 rows, and with chunks of 4
 /// rows (one op for the rarer tables), so that every streamed table drops
 /// chunks.
@@ -763,9 +670,6 @@ fn check_dropping_the_streamed_ops(name: &str, max_rows: MaxRowsConfig, windows:
         .filter(|&window| window < logs.len())
         .chain([logs.len()]);
     for window in windows {
-        let (lt_streamed, _) = windowed_with(&program, &logs, &max_rows, window, false, |b| {
-            b.stream_memw_lt()
-        });
         for split in [false, true] {
             let (dropping, held, _) =
                 windowed_streaming(&program, &logs, &max_rows, window, split, |b| {
@@ -777,17 +681,7 @@ fn check_dropping_the_streamed_ops(name: &str, max_rows: MaxRowsConfig, windows:
             );
             same_traces(&reference, &dropping);
             if !split {
-                // The finish as it was: the derived LT ops held at 24
-                // bytes each and LT's ops concatenated (the A arms); and
-                // the compact ops concatenated. The same tables.
-                let (raw, _) = windowed_with(&program, &logs, &max_rows, window, false, |b| {
-                    b.drop_streamed_ops()
-                        .expect("before any window")
-                        .raw_memw_lt()
-                        .expect("before any window")
-                        .concat_lt()
-                });
-                same_traces(&reference, &raw);
+                // The compact ops concatenated: the same tables.
                 let (concat, _) = windowed_with(&program, &logs, &max_rows, window, false, |b| {
                     b.drop_streamed_ops()
                         .expect("before any window")
@@ -795,14 +689,8 @@ fn check_dropping_the_streamed_ops(name: &str, max_rows: MaxRowsConfig, windows:
                 });
                 same_traces(&reference, &concat);
             }
-            let (both, _) = windowed_with(&program, &logs, &max_rows, window, split, |b| {
-                b.stream_memw_lt()
-                    .drop_streamed_ops()
-                    .expect("before any window")
-            });
-            same_traces(&lt_streamed, &both);
             assert!(
-                lt_multiplicities(&both.lts) == want,
+                lt_multiplicities(&dropping.lts) == want,
                 "{name}/{window}: LT multiplicities"
             );
         }
@@ -827,12 +715,12 @@ mod nightly_dropping_the_streamed_ops_builds_the_same_tables {
     fixtures! {
         sub: "sub", MaxRowsConfig::small();
         instructions: "all_instructions_64", MaxRowsConfig::small();
-        keccak: "test_keccak", MaxRowsConfig::small();
-        keccak_multi: "test_keccak_multi", MaxRowsConfig::small();
+        keccak: "test_keccak256", MaxRowsConfig::small();
+        keccak_multi: "test_keccak256", MaxRowsConfig::small();
         instructions_padded: "all_instructions_64", padded_drop_rows();
-        keccak_multi_padded: "test_keccak_multi", padded_drop_rows();
+        keccak_multi_padded: "test_keccak256", padded_drop_rows();
         instructions_tiny: "all_instructions_64", MaxRowsConfig::uniform(4);
-        keccak_multi_tiny: "test_keccak_multi", MaxRowsConfig::uniform(4);
+        keccak_multi_tiny: "test_keccak256", MaxRowsConfig::uniform(4);
         misaligned: "misalign_sd", one_op_drop_rows();
         commit_split: "test_commit_split", one_op_drop_rows();
         all_loadstore: "all_loadstore_32", one_op_drop_rows();
@@ -843,7 +731,7 @@ mod nightly_dropping_the_streamed_ops_builds_the_same_tables {
 #[test]
 fn dropping_the_streamed_ops_builds_the_same_tables_at_small_row_caps() {
     check_dropping_the_streamed_ops("all_instructions_64", one_op_drop_rows(), &[7]);
-    check_dropping_the_streamed_ops("test_keccak_multi", padded_drop_rows(), &[7]);
+    check_dropping_the_streamed_ops("test_keccak256", padded_drop_rows(), &[7]);
 }
 
 #[test]
@@ -867,16 +755,7 @@ fn the_streamed_fixtures_drop_each_table_family() {
             }
         }
     }
-    for table in [
-        "Cpu",
-        "MemwRegister",
-        "MemwAligned",
-        "Memw",
-        "Load",
-        "Lt",
-        "Shift",
-        "Store",
-    ] {
+    for table in ["Cpu", "MemwRegister", "Lt", "Shift"] {
         assert!(dropped.contains(table), "no {table} chunk was dropped");
     }
 }
@@ -890,7 +769,7 @@ fn the_streamed_fixtures_drop_each_table_family() {
 fn a_late_decode_trace_is_waited_for_before_its_rows_are_counted() {
     use crate::tables::trace_builder::DECODE_TRACE_DELAY;
     let max_rows = MaxRowsConfig::small();
-    let (program, logs) = run("test_keccak_multi");
+    let (program, logs) = run("test_keccak256");
     let reference = whole(&program, &logs, &max_rows);
     DECODE_TRACE_DELAY.with(|d| d.set(std::time::Duration::from_millis(300)));
     // Counted on the accumulator's thread, or on a thread of its own (whose
@@ -913,24 +792,25 @@ fn a_late_decode_trace_is_waited_for_before_its_rows_are_counted() {
 }
 
 /// ★ The hand-out's counts (DECODE's lookups and the last ECALL from CPU,
-/// BITWISE's from MEMW_R, MEMW_A, LT and SHIFT, the MEMW-derived LT ops) taken
-/// on a thread of its own build the tables they build on the accumulator's
-/// thread, which are the whole-run tables: through `push` and through the
-/// split, at several windows, with the derived LT ops compact or raw, or
-/// streamed. The thread did count every table's chunks, and the build that
-/// counts inline started none.
+/// BITWISE's from MEMW_R, LT and SHIFT) taken on a thread of its own build the
+/// tables they build on the accumulator's thread, which are the whole-run
+/// tables: through `push` and through the split, at several windows. The
+/// thread did count every table's chunks, and the build that
+/// counts inline started none. The walkers count the CPU, MEMW_R and SHIFT
+/// rows where they make them (the default), so only LT's chunks reach the
+/// thread there: the second arm counts them at the hand-out
+/// (`count_where_made(false)`), which hands the thread every family.
 fn assert_threaded_hand_out_count(windows: &[usize]) {
     let one_op = MaxRowsConfig {
-        memw: 1,
-        load: 1,
+        mem_load: 1,
         shift: 1,
-        store: 1,
+        mem_store: 1,
         ..MaxRowsConfig::uniform(4)
     };
     let mut counted_per_window = vec![[0usize; 9]; windows.len()];
     for (name, max_rows) in [
         ("all_instructions_64", MaxRowsConfig::small()),
-        ("test_keccak_multi", MaxRowsConfig::small()),
+        ("test_keccak256", MaxRowsConfig::small()),
         ("all_instructions_64", one_op.clone()),
         ("misalign_sd", one_op.clone()),
         ("all_loadstore_32", one_op),
@@ -938,19 +818,11 @@ fn assert_threaded_hand_out_count(windows: &[usize]) {
         let (program, logs) = run(name);
         let reference = whole(&program, &logs, &max_rows);
         for (&window, counted) in windows.iter().zip(&mut counted_per_window) {
-            // With the MEMW-derived LT ops streamed, LT's lists follow the
-            // windows: the build that keeps its ops at the same windows.
-            let lt_streamed_reference =
-                windowed_with(&program, &logs, &max_rows, window, false, |b| {
-                    b.stream_memw_lt()
-                })
-                .0;
             for split in [false, true] {
                 type Configure = fn(WindowedTraceBuilder<'_>) -> WindowedTraceBuilder<'_>;
-                let lists: [(&str, Configure); 3] = [
+                let lists: [(&str, Configure); 2] = [
                     ("compact", |b| b),
-                    ("raw", |b| b.raw_memw_lt().expect("before any window")),
-                    ("streamed", |b| b.stream_memw_lt()),
+                    ("counted at the hand-out", |b| b.count_where_made(false)),
                 ];
                 for (what, lists) in lists {
                     let mut built = Vec::new();
@@ -974,11 +846,7 @@ fn assert_threaded_hand_out_count(windows: &[usize]) {
                             }
                             _ => {}
                         }
-                        if what == "streamed" {
-                            same_traces(&lt_streamed_reference, &traces);
-                        } else {
-                            same_traces(&reference, &traces);
-                        }
+                        same_traces(&reference, &traces);
                         built.push(traces);
                     }
                     same_traces(&built[0], &built[1]);
@@ -990,8 +858,6 @@ fn assert_threaded_hand_out_count(windows: &[usize]) {
         for table in [
             StreamTable::Cpu,
             StreamTable::MemwRegister,
-            StreamTable::MemwAligned,
-            StreamTable::Memw,
             StreamTable::Lt,
             StreamTable::Shift,
         ] {
@@ -1060,7 +926,7 @@ fn windowed_counted(
 #[test]
 fn dropping_the_streamed_ops_streams_keccak_rnd_the_same() {
     let max_rows = MaxRowsConfig::small();
-    for name in ["test_keccak", "test_keccak_multi"] {
+    for name in ["test_keccak256"] {
         let (program, logs) = run(name);
         for per in [32usize, 128] {
             for window in [1, 7, 33] {
@@ -1186,13 +1052,9 @@ fn a_chunk_is_only_put_back_into_its_placeholder() {
 fn table_digests(t: &Traces) -> Vec<(String, String)> {
     use rayon::prelude::*;
     let mut tables: Vec<(String, &Table)> = Vec::new();
-    let lists: [(&str, &Vec<Table>); 21] = [
+    let lists: [(&str, &Vec<Table>); 17] = [
         ("CPU", &t.cpus),
         ("MEMW_R", &t.memw_registers),
-        ("MEMW_A", &t.memw_aligneds),
-        ("MEMW", &t.memws),
-        ("LOAD", &t.loads),
-        ("STORE", &t.stores),
         ("SHIFT", &t.shifts),
         ("CPU32", &t.cpu32s),
         ("COPY", &t.copies),
@@ -1268,7 +1130,7 @@ fn the_windowed_build_of_a_real_block_is_the_whole_run_build_every_time() {
         .expect("the block runs")
         .logs;
     let reference = {
-        let t = Traces::from_elf_and_logs(&program, &logs, &max_rows, &input)
+        let t = crate::test_utils::whole_run_traces(&program, &logs, &max_rows)
             .expect("the whole-run build");
         table_digests(&t)
     };
@@ -1416,8 +1278,7 @@ mod nightly_the_lean_walk_builds_the_whole_run_tables {
     cases!(
         sub,
         all_instructions_64,
-        test_keccak,
-        test_keccak_multi,
+        test_keccak256,
         lw_sw_offset_odd,
         test_memw_split_ts,
     );

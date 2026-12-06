@@ -1,5 +1,5 @@
 //! COPY_W implements COPY's memcpy, memmove, memset and write with aligned words under
-//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words). Copies read at `T` and write
+//! the word memory format. Copies read at `T` and write
 //! at `T+1` for snapshot semantics. Memset writes at `T` and reads at `T+1`, propagating the seed
 //! through the exact forward gap `dst = src + 8`.
 //!

@@ -168,10 +168,8 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
         for (logs, halted) in receive {
             cpu.clear();
             collect_cpu_ops_into(&logs, &decode, cycles, &mut cpu)?;
-            let mut walk =
-                WalkOutputs::for_walk_sized(logs.len(), false, &sizes, true, format.memw_aligned);
+            let mut walk = WalkOutputs::for_walk_sized(logs.len(), false, &sizes, true);
             walk.memw.registers = format.registers;
-            walk.memw.memory = format.memory;
             walk_cpu_ops::<true, true>(
                 &cpu,
                 &decode,
@@ -187,7 +185,7 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
                     "the estimate's walk is missing memory state".into(),
                 ));
             }
-            let mut router = CpuRouter::default().routing_stores(false);
+            let mut router = CpuRouter::default();
             for op in &cpu {
                 let op = decode.op(op);
                 if op.decode.fields.ecall {
@@ -259,7 +257,7 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
             .map_err(|_| Error::Execution("the estimate's executor panicked".into()))?
     })?;
 
-    let mut halt = MemwBuckets::with_register_capacity(0, format.memw_aligned);
+    let mut halt = MemwBuckets::with_register_capacity(0);
     halt.registers = format.registers;
     halt.extend_ops(collect_halt_ops(&mut registers));
     halt.refusal()?;
@@ -414,15 +412,13 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
     let mut airs = crate::block_airs(
         program,
         &proof_options,
-        &[],
         &table_counts,
         &inputs,
         format.keccak_rnd,
-        format.memw_aligned,
         format.registers,
         format.ecdas,
     );
-    airs.with_word_memory_at(&proof_options, words, &pages, format.page_runs())?;
+    airs.with_word_memory_at(&proof_options, words, &pages, format.page_run_log2)?;
     airs.with_call_tables(&proof_options, &call_counts)?;
     let mut tables = Vec::new();
     for air in airs.air_refs() {

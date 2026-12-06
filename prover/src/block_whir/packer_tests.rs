@@ -20,13 +20,6 @@ fn streamed_chunks_are_laid_out_with_the_verifiers_airs() {
     let opts = ProofOptions::default_test_options();
     let elf = crate::test_utils::asm_elf_bytes("keep_alive_regs");
     let program = executor::elf::Elf::load(&elf).expect("the ELF loads");
-    let pages = crate::tables::trace_builder::Traces::page_configs_from_elf_and_runtime(
-        &program,
-        &[],
-        0,
-        1 << 20,
-    )
-    .expect("pages");
     let cpu_rows = 1 << 4;
     let heights = vec![cpu_rows, cpu_rows, cpu_rows, cpu_rows / 2];
     let counts = crate::TableCounts {
@@ -113,11 +106,9 @@ fn streamed_chunks_are_laid_out_with_the_verifiers_airs() {
         let airs = crate::block_airs(
             &program,
             &opts,
-            &pages,
             &counts,
             &inputs,
             format.keccak_rnd,
-            format.memw_aligned,
             registers,
             format.ecdas,
         );
@@ -126,7 +117,6 @@ fn streamed_chunks_are_laid_out_with_the_verifiers_airs() {
             TraceForm::Wide,
             cpu_rows,
             format.keccak_rnd,
-            format.memw_aligned,
             registers,
         );
         for (i, &height) in heights.iter().enumerate() {
@@ -142,12 +132,8 @@ fn streamed_chunks_are_laid_out_with_the_verifiers_airs() {
         }
         for (table, verifier) in [
             (StreamTable::MemwRegister, &airs.memw_registers),
-            (StreamTable::MemwAligned, &airs.memw_aligneds),
-            (StreamTable::Memw, &airs.memws),
-            (StreamTable::Load, &airs.loads),
             (StreamTable::Lt, &airs.lts),
             (StreamTable::Shift, &airs.shifts),
-            (StreamTable::Store, &airs.stores),
             (StreamTable::KeccakRnd, &airs.keccak_rnds),
         ] {
             let laid = stream.of(table).expect("the family's AIR");
@@ -173,7 +159,6 @@ fn the_packer_hands_phase_a_its_groups_in_order() {
         TraceForm::Wide,
         1 << 21,
         crate::tables::keccak_rnd::KeccakRndForm::Full,
-        crate::tables::memw_aligned::MemwAlignedOrder::Lt,
         crate::tables::register::RegisterFormat::Tokens32,
     );
     let air = airs.of(StreamTable::Lt).expect("LT's AIR is the family's");

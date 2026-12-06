@@ -102,12 +102,6 @@ pub(super) fn counts_of(c: &crate::TableCounts) -> [usize; 23] {
 struct LtLists {
     /// The walk's LT ops not streamed and what DVRM implies, in blocks.
     walk: BlockVec<LtOperation>,
-    /// The phase-3 LT ops of the MEMW and MEMW_A ops a windowed build dropped.
-    memw_lt: CompactLt,
-    /// The phase-3 LT ops of the MEMW ops left.
-    from_memw: Vec<LtOperation>,
-    memw_aligned_lt: CompactLt,
-    from_memw_aligned: Vec<LtOperation>,
     /// HINT's range checks.
     from_hints: Vec<LtOperation>,
 }
@@ -115,23 +109,17 @@ struct LtLists {
 impl LtLists {
     fn segments(&self) -> Segmented<'_, LtOperation> {
         let mut parts: Vec<Part<'_, LtOperation>> = self.walk.parts().map(Part::Ops).collect();
-        parts.extend([
-            Part::Compact(&self.memw_lt),
-            Part::Ops(&self.from_memw),
-            Part::Compact(&self.memw_aligned_lt),
-            Part::Ops(&self.from_memw_aligned),
-            Part::Ops(&self.from_hints),
-        ]);
+        parts.push(Part::Ops(&self.from_hints));
         Segmented { parts }
     }
 
-    /// The parts of [`Self::segments`] that hold the comparisons phase 3
-    /// derived from MEMW and MEMW_A ops (the four after the walk's), when
-    /// `merge` ([`StreamSkip::lt_merge`]); `None` otherwise. With
-    /// [`StreamSkip::concat_lt`] those four are empty: nothing merges.
+    /// The parts of [`Self::segments`] that merge when `merge`
+    /// ([`StreamSkip::lt_merge`]): none now (an empty range; the comparisons
+    /// it merged were derived from the split memory format's MEMW and MEMW_A
+    /// ops). `None` otherwise.
     fn merged_parts(&self, merge: bool) -> LtMergedParts {
         let walk = self.walk.parts().count();
-        merge.then_some(walk..walk + 4)
+        merge.then_some(walk..walk)
     }
 
     /// The rows of LT's table of ops `start..end` ([`lt_chunk_rows`]): what
@@ -180,10 +168,7 @@ pub(super) struct FinishPlan<'a> {
     cpu_ops: Vec<CpuOperation>,
     /// One a CPU op under the in-row register format; empty otherwise.
     cpu_side: Vec<super::super::cpu::CpuSide>,
-    memw_ops: Vec<MemwOperation>,
-    memw_aligned_ops: Vec<memw_aligned::AlignedRow>,
     memw_register_rows: Vec<RegRow>,
-    load_ops: Vec<LoadOperation>,
     lt: LtLists,
     shift_ops: BlockVec<ShiftOperation>,
     branch_ops: CompactBranch,
@@ -195,7 +180,6 @@ pub(super) struct FinishPlan<'a> {
     blake3_absorb_ops: BlockVec<blake3::Blake3AbsorbOperation>,
     eq_ops: CompactEq,
     bytewise_ops: CompactBytewise,
-    store_ops: BlockVec<store::StoreOperation>,
     cpu32_ops: BlockVec<cpu32::Cpu32Operation>,
     ecsm_ops: BlockVec<ecsm::EcsmOperation>,
     ecdas_ops: BlockVec<ecdas::CompactEcdasOp>,
@@ -229,8 +213,6 @@ pub(super) struct FinishPlan<'a> {
 struct P4Lists<'s> {
     lt: &'s LtLists,
     shift_ops: &'s BlockVec<ShiftOperation>,
-    store_ops: &'s BlockVec<store::StoreOperation>,
-    memw_aligned_ops: &'s [memw_aligned::AlignedRow],
     memw_register_rows: &'s [RegRow],
     branch_ops: &'s CompactBranch,
     mul_ops: &'s BlockVec<(MulOperation, bool)>,
@@ -328,8 +310,6 @@ fn count_bitwise(
     let P4Lists {
         lt,
         shift_ops,
-        store_ops,
-        memw_aligned_ops,
         memw_register_rows,
         branch_ops,
         mul_ops,
@@ -368,12 +348,9 @@ fn count_bitwise(
     let lt_merged = lt.merged_parts(lt_merge);
     let branch_segments = branch_ops.segments();
     let bytewise_segments = bytewise_ops.segments();
-    // The MEMW_A and SHIFT rows their walkers counted where they made them
-    // ([`PreCounted::memw_aligned_rows`], [`PreCounted::shift_rows`]): the rest.
-    let (aligned_counted, shift_counted) = pre
-        .as_ref()
-        .map_or((0, 0), |pre| (pre.memw_aligned_rows, pre.shift_rows));
-    let memw_aligned_ops = &memw_aligned_ops[aligned_counted.min(memw_aligned_ops.len())..];
+    // The SHIFT rows their walkers counted where they made them
+    // ([`PreCounted::shift_rows`]): the rest.
+    let shift_counted = pre.as_ref().map_or(0, |pre| pre.shift_rows);
     let shift_parts: Vec<&[ShiftOperation]> = {
         let mut skip = shift_counted;
         shift_ops
@@ -502,22 +479,6 @@ fn count_bitwise(
             for op in eq_ops.range(k * eq_slice, (k + 1) * eq_slice) {
                 h.add_ops(&op.collect_bitwise_ops());
             }
-        }));
-    }
-    starts.push(("STORE", collectors.len()));
-    let store_slice = p4_slice_len(P4Source::Store, mul_chunk, dvrm_chunk);
-    for slice in store_ops.parts().flat_map(|part| part.chunks(store_slice)) {
-        collectors.push(Box::new(move |h| {
-            for op in slice {
-                h.add_ops(&op.collect_bitwise_ops());
-            }
-        }));
-    }
-    starts.push(("MEMW_A", collectors.len()));
-    for slice in memw_aligned_ops.chunks(p4_slice_len(P4Source::MemwAligned, mul_chunk, dvrm_chunk))
-    {
-        collectors.push(Box::new(move |h| {
-            h.add_ops(&collect_bitwise_from_memw_aligned(slice))
         }));
     }
     starts.push(("KECCAK", collectors.len()));
@@ -900,8 +861,6 @@ struct P4Pending<'a> {
 struct P4Shared {
     lt: std::sync::Arc<LtLists>,
     shift_ops: std::sync::Arc<BlockVec<ShiftOperation>>,
-    store_ops: std::sync::Arc<BlockVec<store::StoreOperation>>,
-    memw_aligned_ops: std::sync::Arc<Vec<memw_aligned::AlignedRow>>,
     memw_register_rows: std::sync::Arc<Vec<RegRow>>,
     branch_ops: std::sync::Arc<CompactBranch>,
     mul_ops: std::sync::Arc<BlockVec<(MulOperation, bool)>>,
@@ -936,8 +895,6 @@ impl P4Shared {
         P4Lists {
             lt: &self.lt,
             shift_ops: &self.shift_ops,
-            store_ops: &self.store_ops,
-            memw_aligned_ops: &self.memw_aligned_ops,
             memw_register_rows: &self.memw_register_rows,
             branch_ops: &self.branch_ops,
             mul_ops: &self.mul_ops,
@@ -1099,10 +1056,7 @@ impl<'a> FinishPlan<'a> {
         let CollectedOps {
             cpu_ops,
             cpu_side,
-            memw_ops,
-            memw_aligned_ops,
             memw_register_rows,
-            load_ops,
             lt_ops: lt_walk,
             shift_ops,
             bitwise_ops,
@@ -1115,7 +1069,6 @@ impl<'a> FinishPlan<'a> {
             blake3_absorb_ops,
             eq_ops,
             bytewise_ops,
-            store_ops,
             cpu32_ops,
             ecsm_ops,
             mut ecdas_ops,
@@ -1123,20 +1076,12 @@ impl<'a> FinishPlan<'a> {
             mut ecrec_ops,
             word_rows,
         } = ops;
-        let words = skip.memory_format == super::super::fused_memory::MemoryFormat::Words;
         // The word memory format keeps no cross-epoch table: a continuation
         // epoch's bookend has no word form.
-        if words && l2g_memory_bookend {
+        if l2g_memory_bookend {
             return Err(Error::Prover(
                 "the word memory format proves a whole run, not a continuation epoch".to_string(),
             ));
-        }
-        // Page runs cut PAGE_W's tables: the word memory format's alone.
-        if skip.page_run_log2 > 0 && !words {
-            return Err(Error::Prover(format!(
-                "page runs (2^{} pages) cut PAGE_W's tables: the {:?} memory format has none",
-                skip.page_run_log2, skip.memory_format
-            )));
         }
         // The ECREC witnesses the walkers handed to the pool, in place.
         let joined = super::resolve_deferred_ecrec(
@@ -1178,20 +1123,6 @@ impl<'a> FinishPlan<'a> {
         // =====================================================================
         // LT's list is these segments in this order, kept apart: concatenating them
         // into one list reallocated multi-GiB copies at a block's finish.
-        let memw_lt = pre
-            .as_mut()
-            .map(|pre| std::mem::take(&mut pre.memw_lt))
-            .unwrap_or_default();
-        let lt_from_memw = collect_lt_from_memw(&memw_ops[skip.memw_lt_done.min(memw_ops.len())..]);
-        build_stamps::mark("p3a lt from memw");
-        let memw_aligned_lt = pre
-            .as_mut()
-            .map(|pre| std::mem::take(&mut pre.memw_aligned_lt))
-            .unwrap_or_default();
-        let lt_from_memw_aligned = collect_lt_from_memw_aligned(
-            &memw_aligned_ops[skip.memw_aligned_lt_done.min(memw_aligned_ops.len())..],
-        );
-        build_stamps::mark("p3b lt from memw_a");
         // HINT range-checks: selector < 3 and both address low limbs < 2^32 - 31 (matching
         // the executor's HintUnknownSelector / HintAddressOverflow rejections). Three LT ops
         // per hint call; the HINT table sends the matching ALU LT interactions.
@@ -1208,12 +1139,6 @@ impl<'a> FinishPlan<'a> {
         let lt = if skip.concat_lt {
             // The A arm: one list, each segment appended and then freed, as before.
             let mut all = lt_walk.into_vec();
-            memw_lt.expand_into(0, memw_lt.len(), &mut all);
-            drop(memw_lt);
-            all.extend(lt_from_memw);
-            memw_aligned_lt.expand_into(0, memw_aligned_lt.len(), &mut all);
-            drop(memw_aligned_lt);
-            all.extend(lt_from_memw_aligned);
             all.extend(lt_from_hints);
             LtLists {
                 walk: BlockVec::from_vec(all),
@@ -1222,10 +1147,6 @@ impl<'a> FinishPlan<'a> {
         } else {
             LtLists {
                 walk: lt_walk,
-                memw_lt,
-                from_memw: lt_from_memw,
-                memw_aligned_lt,
-                from_memw_aligned: lt_from_memw_aligned,
                 from_hints: lt_from_hints,
             }
         };
@@ -1238,13 +1159,9 @@ impl<'a> FinishPlan<'a> {
         #[cfg(feature = "instruments")]
         let __sp = stark::instruments::span("p4_bitwise_collect");
 
-        // The committed bytes flow through the COPY chip, so the public output is read
-        // off its `write` rows. A zero-length `write` contributes a row that moves no
-        // bytes; `count != 0` is exactly the `mu - count_borrows[1]` gate the AIR uses.
-        // `dst` is the COMMIT-domain address, the running global byte index.
-        // Under the word memory format the commit rows are COPY_W's, each
-        // committing its window's bytes by index.
-        let public_output_bytes: Vec<u8> = if words {
+        // The public output is read off COPY_W's commit rows, each committing
+        // its window's bytes by index.
+        let public_output_bytes: Vec<u8> = {
             let mut pairs: Vec<(u64, u8)> = word_rows
                 .copy
                 .iter()
@@ -1252,15 +1169,6 @@ impl<'a> FinishPlan<'a> {
                 .collect();
             pairs.sort_by_key(|&(index, _)| index);
             pairs.into_iter().map(|(_, byte)| byte).collect()
-        } else {
-            let mut rows: Vec<&copy::CopyOperation> = copy_ops
-                .iter()
-                .filter(|op| op.functionality == copy::Functionality::Write && op.count != 0)
-                .collect();
-            rows.sort_by_key(|op| op.dst);
-            rows.iter()
-                .flat_map(|op| op.value[..op.width as usize].iter().copied())
-                .collect()
         };
 
         // CPU padding rows send ARE_BYTES with all-zero values.
@@ -1298,14 +1206,12 @@ impl<'a> FinishPlan<'a> {
             }
             _ => None,
         };
-        // PAGE's lookups, from the initial image (a continuation epoch's L2G
-        // table owns them).
-        // Under the word memory format PAGE_W's: `IS_HALF` on each initial
+        // PAGE_W's lookups, from the initial image: `IS_HALF` on each initial
         // half of a private-input page's words, none on any other page.
         let page = initial_image
             .filter(|_| !l2g_memory_bookend)
             .map(|image| -> PageCount<'a> {
-                if let (true, Some(configs)) = (words, &hoisted_pages) {
+                if let Some(configs) = &hoisted_pages {
                     let configs = Arc::clone(configs);
                     return Box::new(move |h: &mut bitwise::BitwiseHistogram| {
                         for config in configs.iter().filter(|config| config.is_private_input) {
@@ -1315,28 +1221,22 @@ impl<'a> FinishPlan<'a> {
                         }
                     });
                 }
-                if words {
-                    // The first page layout, timed on the build marks.
-                    let layout_t = std::time::Instant::now();
-                    let private: Vec<PageConfig> =
-                        page_configs_of(image, memory_state, private_input)
-                            .into_iter()
-                            .filter(|config| config.is_private_input)
-                            .collect();
-                    build_stamps::mark(&format!(
-                        "p3 pages call 1 took {:.3}s",
-                        layout_t.elapsed().as_secs_f64()
-                    ));
-                    return Box::new(move |h: &mut bitwise::BitwiseHistogram| {
-                        for config in &private {
-                            for op in super::super::page_w::bitwise_ops(config) {
-                                h.bump(op);
-                            }
-                        }
-                    });
-                }
+                // The first page layout, timed on the build marks.
+                let layout_t = std::time::Instant::now();
+                let private: Vec<PageConfig> = page_configs_of(image, memory_state, private_input)
+                    .into_iter()
+                    .filter(|config| config.is_private_input)
+                    .collect();
+                build_stamps::mark(&format!(
+                    "p3 pages call 1 took {:.3}s",
+                    layout_t.elapsed().as_secs_f64()
+                ));
                 Box::new(move |h: &mut bitwise::BitwiseHistogram| {
-                    collect_bitwise_from_page(image, memory_state, l2g_memory_bookend, h)
+                    for config in &private {
+                        for op in super::super::page_w::bitwise_ops(config) {
+                            h.bump(op);
+                        }
+                    }
                 })
             });
         let bitwise = if skip.p4_beside {
@@ -1351,8 +1251,6 @@ impl<'a> FinishPlan<'a> {
             let lists = P4Lists {
                 lt: &lt,
                 shift_ops: &shift_ops,
-                store_ops: &store_ops,
-                memw_aligned_ops: &memw_aligned_ops,
                 memw_register_rows: &memw_register_rows,
                 branch_ops: &branch_ops,
                 mul_ops: &mul_ops,
@@ -1492,15 +1390,10 @@ impl<'a> FinishPlan<'a> {
         let table_counts = crate::TableCounts {
             cpu: chunked(cpu_ops.len(), max_rows.cpu, skip.cpu, tails, false)?,
             lt: chunked(lt.segments().len(), max_rows.lt, skip.lt, tails, true)?,
-            memw: chunked(memw_ops.len(), max_rows.memw, skip.memw, tails, true)?,
-            memw_aligned: chunked(
-                memw_aligned_ops.len(),
-                max_rows.memw_aligned,
-                skip.memw_aligned,
-                tails,
-                true,
-            )?,
-            load: chunked(load_ops.len(), max_rows.load, skip.load, tails, true)?,
+            // The split memory format's tables: retired, stated 0.
+            memw: 0,
+            memw_aligned: 0,
+            load: 0,
             mul: chunked(mul_ops.len(), max_rows.mul, 0, false, true)?,
             dvrm: chunked(dvrm_ops.len(), max_rows.dvrm, 0, false, true)?,
             shift: chunked(shift_ops.len(), max_rows.shift, skip.shift, tails, true)?,
@@ -1514,22 +1407,15 @@ impl<'a> FinishPlan<'a> {
             )?,
             eq: chunked(eq_ops.len(), max_rows.eq, 0, false, true)?,
             bytewise: chunked(bytewise_ops.len(), max_rows.bytewise, 0, false, true)?,
-            store: chunked(store_ops.len(), max_rows.store, skip.store, tails, true)?,
+            store: 0,
             cpu32: chunked(cpu32_ops.len(), max_rows.cpu32, 0, false, true)?,
             keccak: accelerator(keccak_ops.len(), skip.keccak_rows),
             keccak_rnd,
             ecsm: accelerator(ecsm_ops.len(), skip.ecsm_rows),
             ecdas: accelerator(ecdas_ops.len(), skip.ecdas_rows),
             hint: usize::from(!hint_ops.is_empty()),
-            // Under the word memory format COPY's tables are COPY_W's.
-            copy: accelerator(
-                if words {
-                    word_rows.copy.len()
-                } else {
-                    copy_ops.len()
-                },
-                skip.copy_rows,
-            ),
+            // COPY's tables are COPY_W's.
+            copy: accelerator(word_rows.copy.len(), skip.copy_rows),
             blake3: usize::from(num_blake3_ops > 0),
             is_wh: usize::from(!is_wh_rows.is_empty()),
             ecrec: usize::from(!ecrec_ops.is_empty()),
@@ -1587,7 +1473,7 @@ impl<'a> FinishPlan<'a> {
         ]);
         tables.sort_by_key(|&(kind, _)| kind);
         let call_counts = crate::call_tables::stated_pairs(&tables);
-        crate::call_tables::call_tables_under(skip.memory_format, &call_counts)?;
+        crate::call_tables::call_tables_of(&call_counts)?;
         if cpu_heights.len() != table_counts.cpu {
             return Err(Error::InvalidTableCounts(format!(
                 "{} CPU heights for {} CPU tables",
@@ -1620,11 +1506,7 @@ impl<'a> FinishPlan<'a> {
             (
                 "COPY",
                 skip.copy_rows,
-                if words {
-                    word_rows.copy.len()
-                } else {
-                    copy_ops.len()
-                },
+                word_rows.copy.len(),
                 table_counts.copy,
             ),
         ]
@@ -1658,10 +1540,7 @@ impl<'a> FinishPlan<'a> {
             skip: *skip,
             cpu_ops,
             cpu_side,
-            memw_ops,
-            memw_aligned_ops,
             memw_register_rows,
-            load_ops,
             lt,
             shift_ops,
             branch_ops,
@@ -1673,7 +1552,6 @@ impl<'a> FinishPlan<'a> {
             blake3_absorb_ops,
             eq_ops,
             bytewise_ops,
-            store_ops,
             cpu32_ops,
             ecsm_ops,
             ecdas_ops,
@@ -1780,10 +1658,7 @@ impl<'a> FinishPlan<'a> {
             skip,
             cpu_ops,
             cpu_side,
-            memw_ops,
-            memw_aligned_ops,
             memw_register_rows,
-            load_ops,
             lt,
             shift_ops,
             branch_ops,
@@ -1795,7 +1670,6 @@ impl<'a> FinishPlan<'a> {
             blake3_absorb_ops,
             eq_ops,
             bytewise_ops,
-            store_ops,
             cpu32_ops,
             ecsm_ops,
             ecdas_ops,
@@ -1819,8 +1693,6 @@ impl<'a> FinishPlan<'a> {
                 P4Lists {
                     lt: &lt,
                     shift_ops: &shift_ops,
-                    store_ops: &store_ops,
-                    memw_aligned_ops: &memw_aligned_ops,
                     memw_register_rows: &memw_register_rows,
                     branch_ops: &branch_ops,
                     mul_ops: &mul_ops,
@@ -1904,28 +1776,6 @@ impl<'a> FinishPlan<'a> {
                 }),
             )
         };
-        let gen_memws = || {
-            chunk_and_generate_skipping(
-                &memw_ops,
-                max_rows.memw,
-                skip.memw,
-                skip.tails,
-                true,
-                packed_by(pack, |ops| memw::generate_memw_trace_as(ops, form)),
-            )
-        };
-        let gen_memw_aligneds = || {
-            chunk_and_generate_skipping(
-                &memw_aligned_ops,
-                max_rows.memw_aligned,
-                skip.memw_aligned,
-                skip.tails,
-                true,
-                packed_by(pack, |ops| {
-                    memw_aligned::generate_memw_aligned_trace_as(ops, form)
-                }),
-            )
-        };
         let gen_memw_registers = || {
             // Direct-to-column fill from compact RegRows — the register fast path never
             // materializes a `Vec<MemwOperation>`.
@@ -1938,16 +1788,6 @@ impl<'a> FinishPlan<'a> {
                 packed_by(pack, |ops| {
                     finished_register_rows(ops, skip.register_format, form)
                 }),
-            )
-        };
-        let gen_loads = || {
-            chunk_and_generate_skipping(
-                &load_ops,
-                max_rows.load,
-                skip.load,
-                skip.tails,
-                true,
-                packed_by(pack, |ops| load::generate_load_trace_as(ops, form)),
             )
         };
         // Each table from its rows ([`lt_chunk_rows`]), the rows its per-row
@@ -2036,16 +1876,6 @@ impl<'a> FinishPlan<'a> {
                 }),
             )
         };
-        let gen_stores = || {
-            chunk_and_generate_segmented(
-                &store_ops.segments(),
-                max_rows.store,
-                skip.store,
-                skip.tails,
-                true,
-                packed_by(pack, |ops| store::generate_store_trace_as(ops, form)),
-            )
-        };
         let gen_cpu32s = || {
             chunk_and_generate_segmented::<cpu32::Cpu32Operation>(
                 &cpu32_ops.segments(),
@@ -2072,60 +1902,27 @@ impl<'a> FinishPlan<'a> {
             decode::count_rows(&mut decode, rows.chain(padding));
             packed_if(pack && !skip.range_prefix, decode)
         };
-        // Under the word memory format COPY's tables are COPY_W's, from the
-        // word rows.
+        // COPY's tables are COPY_W's, from the word rows.
         let copy_w_rows = super::blocks::BlockVec::from_vec(std::mem::take(&mut word_rows.copy));
-        let words = skip.memory_format == super::super::fused_memory::MemoryFormat::Words;
         let gen_copies = || {
-            if words {
-                if skip.copy_rows > 0 {
-                    return cut_tables(
-                        &copy_w_rows,
-                        skip.copy_rows,
-                        skip.cut_padding,
-                        pack,
-                        form,
-                        super::super::copy_w::rows_written_packed,
-                        super::super::copy_w::generate_copy_w_rows_as,
-                    );
-                }
-                return generate_optional(&copy_w_rows.whole(), |rows| {
-                    super::super::copy_w::generate_copy_w_trace_as(rows, TraceForm::Wide)
-                });
-            }
             if skip.copy_rows > 0 {
                 return cut_tables(
-                    &copy_ops,
+                    &copy_w_rows,
                     skip.copy_rows,
                     skip.cut_padding,
                     pack,
                     form,
-                    copy::rows_written_packed,
-                    copy::generate_copy_rows_as,
+                    super::super::copy_w::rows_written_packed,
+                    super::super::copy_w::generate_copy_w_rows_as,
                 );
             }
-            generate_optional(&copy_ops.whole(), copy::generate_copy_trace)
+            generate_optional(&copy_w_rows.whole(), |rows| {
+                super::super::copy_w::generate_copy_w_trace_as(rows, TraceForm::Wide)
+            })
         };
-        // Under the word memory format KECCAK's tables are KECCAK_W's (the
-        // sponge rows hold their words).
+        // KECCAK's tables are KECCAK_W's (the sponge rows hold their words).
         let gen_keccaks = || {
-            if words {
-                use super::super::keccak_w;
-                if skip.keccak_rows > 0 {
-                    return cut_tables(
-                        &keccak_ops,
-                        skip.keccak_rows,
-                        skip.cut_padding,
-                        pack,
-                        form,
-                        keccak_w::rows_written_packed,
-                        keccak_w::generate_keccak_w_rows_as,
-                    );
-                }
-                return generate_optional(&keccak_ops.whole(), |ops| {
-                    keccak_w::generate_keccak_w_trace_as(ops, TraceForm::Wide)
-                });
-            }
+            use super::super::keccak_w;
             if skip.keccak_rows > 0 {
                 return cut_tables(
                     &keccak_ops,
@@ -2133,11 +1930,13 @@ impl<'a> FinishPlan<'a> {
                     skip.cut_padding,
                     pack,
                     form,
-                    keccak::rows_written_packed,
-                    keccak::generate_keccak_rows_as,
+                    keccak_w::rows_written_packed,
+                    keccak_w::generate_keccak_w_rows_as,
                 );
             }
-            generate_optional(&keccak_ops.whole(), keccak::generate_keccak_trace)
+            generate_optional(&keccak_ops.whole(), |ops| {
+                keccak_w::generate_keccak_w_trace_as(ops, TraceForm::Wide)
+            })
         };
         let gen_keccak_rnds = || {
             let keccak_rnd_ops: Vec<KeccakRoundOperation> = keccak_ops
@@ -2174,33 +1973,20 @@ impl<'a> FinishPlan<'a> {
         };
         // The plan's page configs: none in a continuation epoch
         // (l2g_memory_bookend) or without an image ([`FinishPlan::new`]).
-        // Under the word memory format a PAGE_W table a page table, the pages
-        // cut at the plan's page runs.
+        // A PAGE_W table a page table, the pages cut at the plan's page runs.
         let gen_pages = || -> Result<Vec<_>, Error> {
-            if words {
-                let configs = &header.page_configs;
-                return super::super::page_w::page_tables(configs, header.page_run_log2)
-                    .map_err(Error::Prover)?
-                    .iter()
-                    .map(|table| {
-                        Ok(packed_if(
-                            pack,
-                            super::word_walk::page_table_trace_from_state(
-                                table,
-                                configs,
-                                memory_state,
-                            )?,
-                        ))
-                    })
-                    .collect();
-            }
-            header
-                .page_configs
+            let configs = &header.page_configs;
+            super::super::page_w::page_tables(configs, header.page_run_log2)
+                .map_err(Error::Prover)?
                 .iter()
-                .map(|config| {
+                .map(|table| {
                     Ok(packed_if(
                         pack,
-                        page_trace(config, memory_state, l2g_memory_bookend),
+                        super::word_walk::page_table_trace_from_state(
+                            table,
+                            configs,
+                            memory_state,
+                        )?,
                     ))
                 })
                 .collect()
@@ -2280,32 +2066,22 @@ impl<'a> FinishPlan<'a> {
                 packed_by(pack, |ops| hint::generate_hint_trace_as(ops, form)),
             )
         };
-        // ECREC table. Absent entirely for programs that make no ECREC call.
-        // Under the word memory format it is ECREC_W's.
+        // ECREC_W's table. Absent entirely for programs that make no ECREC call.
         let gen_ecrecs = || {
-            if words {
-                return generate_optional(&ecrec_ops.whole(), |ops| {
-                    packed_if(pack, super::super::ecrec_w::generate_ecrec_w_trace(ops))
-                });
-            }
-            generate_optional(
-                &ecrec_ops.whole(),
-                packed_by(pack, |ops| ecrec::generate_ecrec_trace_as(ops, form)),
-            )
+            generate_optional(&ecrec_ops.whole(), |ops| {
+                packed_if(pack, super::super::ecrec_w::generate_ecrec_w_trace(ops))
+            })
         };
 
-        let (mut cpus_slot, mut memws_slot, mut memw_aligneds_slot, mut memw_registers_slot) =
-            (None, None, None, None);
-        let (mut loads_slot, mut lts_slot, mut shifts_slot, mut muls_slot) =
-            (None, None, None, None);
+        let (mut cpus_slot, mut memw_registers_slot) = (None, None);
+        let (mut lts_slot, mut shifts_slot, mut muls_slot) = (None, None, None);
         let (mut dvrms_slot, mut branches_slot, mut bitwise_slot, mut decode_slot) =
             (None, None, None, None);
         let (mut copies_slot, mut keccaks_slot, mut keccak_rnds_slot, mut keccak_rc_slot) =
             (None, None, None, None);
         let mut blake3_slot = None;
         let (mut pages_slot, mut register_slot, mut halt_slot) = (None, None, None);
-        let (mut eqs_slot, mut bytewises_slot, mut stores_slot, mut cpu32s_slot) =
-            (None, None, None, None);
+        let (mut eqs_slot, mut bytewises_slot, mut cpu32s_slot) = (None, None, None);
         let mut word_tables_slot = None;
         let (mut ecsms_slot, mut ecdases_slot) = (None, None);
         let mut hints_slot = None;
@@ -2328,14 +2104,11 @@ impl<'a> FinishPlan<'a> {
                 // Heaviest builds first so the scheduler overlaps them with the rest.
                 spawn_into!(memw_registers_slot, gen_memw_registers);
                 spawn_into!(cpus_slot, gen_cpus);
-                spawn_into!(memws_slot, gen_memws);
                 spawn_into!(lts_slot, gen_lts);
                 spawn_into!(decode_slot, gen_decode);
                 spawn_into!(branches_slot, gen_branches);
                 spawn_into!(bitwise_slot, gen_bitwise);
                 spawn_into!(muls_slot, gen_muls);
-                spawn_into!(memw_aligneds_slot, gen_memw_aligneds);
-                spawn_into!(loads_slot, gen_loads);
                 spawn_into!(shifts_slot, gen_shifts);
                 spawn_into!(dvrms_slot, gen_dvrms);
                 spawn_into!(pages_slot, gen_pages);
@@ -2348,7 +2121,6 @@ impl<'a> FinishPlan<'a> {
                 spawn_into!(halt_slot, gen_halt);
                 spawn_into!(eqs_slot, gen_eqs);
                 spawn_into!(bytewises_slot, gen_bytewises);
-                spawn_into!(stores_slot, gen_stores);
                 spawn_into!(cpu32s_slot, gen_cpu32s);
                 spawn_into!(ecsms_slot, gen_ecsms);
                 spawn_into!(ecdases_slot, gen_ecdases);
@@ -2358,10 +2130,7 @@ impl<'a> FinishPlan<'a> {
             });
         } else {
             cpus_slot = Some(gen_cpus());
-            memws_slot = Some(gen_memws());
-            memw_aligneds_slot = Some(gen_memw_aligneds());
             memw_registers_slot = Some(gen_memw_registers());
-            loads_slot = Some(gen_loads());
             lts_slot = Some(gen_lts());
             shifts_slot = Some(gen_shifts());
             muls_slot = Some(gen_muls());
@@ -2379,7 +2148,6 @@ impl<'a> FinishPlan<'a> {
             halt_slot = Some(gen_halt());
             eqs_slot = Some(gen_eqs());
             bytewises_slot = Some(gen_bytewises());
-            stores_slot = Some(gen_stores());
             cpu32s_slot = Some(gen_cpu32s());
             ecsms_slot = Some(gen_ecsms());
             ecdases_slot = Some(gen_ecdases());
@@ -2391,10 +2159,7 @@ impl<'a> FinishPlan<'a> {
         build_stamps::mark("p5 end");
         const PHASE5_RAN: &str = "phase 5 generation ran in one of the branches above";
         let cpus = cpus_slot.expect(PHASE5_RAN)?;
-        let memws = memws_slot.expect(PHASE5_RAN)?;
-        let memw_aligneds = memw_aligneds_slot.expect(PHASE5_RAN)?;
         let memw_registers = memw_registers_slot.expect(PHASE5_RAN)?;
-        let loads = loads_slot.expect(PHASE5_RAN)?;
         let lts = lts_slot.expect(PHASE5_RAN)?;
         let shifts = shifts_slot.expect(PHASE5_RAN)?;
         let muls = muls_slot.expect(PHASE5_RAN)?;
@@ -2402,7 +2167,6 @@ impl<'a> FinishPlan<'a> {
         let branches = branches_slot.expect(PHASE5_RAN)?;
         let eqs = eqs_slot.expect(PHASE5_RAN)?;
         let bytewises = bytewises_slot.expect(PHASE5_RAN)?;
-        let stores = stores_slot.expect(PHASE5_RAN)?;
         let cpu32s = cpu32s_slot.expect(PHASE5_RAN)?;
         #[allow(unused_mut)]
         let mut bitwise = bitwise_slot.expect(PHASE5_RAN)?;
@@ -2509,9 +2273,6 @@ impl<'a> FinishPlan<'a> {
             bitwise,
             lts,
             shifts,
-            memws,
-            memw_aligneds,
-            loads,
             decode,
             muls,
             dvrms,
@@ -2537,7 +2298,6 @@ impl<'a> FinishPlan<'a> {
             touched_memory_cells,
             eqs,
             bytewises,
-            stores,
             cpu32s,
             word_tables: [load8s, store8s, loadws, storews, load2ws, store2ws, memw_ws],
             call_tables,
@@ -2776,7 +2536,7 @@ pub(crate) struct Emitted {
 /// The rest's families in AIR order (`VmAirs::air_refs`), each with its
 /// columns at eight bytes a cell: what a family's first table is estimated
 /// at, before one of them has been built.
-const FAMILIES: [(&str, usize); 45 + Field::ALL.len()] = [
+const FAMILIES: [(&str, usize); 41 + Field::ALL.len()] = [
     ("BITWISE", bitwise::cols::NUM_COLUMNS),
     ("DECODE", decode::cols::NUM_COLUMNS),
     ("KECCAK_RC", keccak_rc::cols::NUM_COLUMNS),
@@ -2794,17 +2554,14 @@ const FAMILIES: [(&str, usize); 45 + Field::ALL.len()] = [
     ("CPU", cpu::cols::NUM_COLUMNS),
     ("LT", lt::cols::NUM_COLUMNS),
     ("SHIFT", shift::cols::NUM_COLUMNS),
-    ("MEMW", memw::cols::NUM_COLUMNS),
-    ("MEMW_A", memw_aligned::cols::NUM_COLUMNS),
-    ("LOAD", load::cols::NUM_COLUMNS),
     ("MUL", mul::cols::NUM_COLUMNS),
     ("DVRM", dvrm::cols::NUM_COLUMNS),
     ("BRANCH", branch::cols::NUM_COLUMNS),
-    ("PAGE", page::cols::NUM_COLUMNS),
+    // PAGE_W's tables, in the page tables' place.
+    ("PAGE", super::super::page_w::cols::NUM_COLUMNS),
     ("MEMW_R", memw_register::cols::NUM_COLUMNS),
     ("EQ", eq::cols::NUM_COLUMNS),
     ("BYTEWISE", bytewise::cols::NUM_COLUMNS),
-    ("STORE", store::cols::NUM_COLUMNS),
     ("MEM_LOAD8", super::super::mem_load8::cols::NUM_COLUMNS),
     ("MEM_STORE8", super::super::mem_store8::cols::NUM_COLUMNS),
     ("MEM_LOADW", super::super::mem_loadw::cols::NUM_COLUMNS),
@@ -2842,22 +2599,19 @@ const FAMILIES: [(&str, usize); 45 + Field::ALL.len()] = [
 ];
 
 /// Which of the finish's tables are written straight into their packed form
-/// rather than built at 8 bytes a cell and packed after: PAGE, on by default
-/// (`LAMBDA_VM_FINISH_PAGE_DIRECT=0` builds it as before), and BITWISE, its
+/// rather than built at 8 bytes a cell and packed after: BITWISE, its
 /// multiplicities in the same pass, off unless asked
 /// (`LAMBDA_VM_FINISH_BITWISE_DIRECT=1`). Either way the tables' packed bytes
 /// are the same, and only under the packed form ([`TraceForm::Narrow`]) does a
 /// setting change how they are written.
 #[derive(Clone, Copy)]
 struct FinishDirect {
-    page: bool,
     bitwise: bool,
 }
 
 fn finish_direct() -> FinishDirect {
     static DIRECT: std::sync::OnceLock<FinishDirect> = std::sync::OnceLock::new();
     let read = |word: fn(&str) -> Option<String>| FinishDirect {
-        page: page_direct_from(word("LAMBDA_VM_FINISH_PAGE_DIRECT").as_deref()),
         bitwise: word("LAMBDA_VM_FINISH_BITWISE_DIRECT").is_some_and(|v| v.trim() == "1"),
     };
     #[cfg(feature = "parallel")]
@@ -2865,12 +2619,6 @@ fn finish_direct() -> FinishDirect {
         return read(crate::block_whir::cluster_tcp::setting);
     }
     *DIRECT.get_or_init(|| read(|name| std::env::var(name).ok()))
-}
-
-/// [`finish_direct`]'s reading of `LAMBDA_VM_FINISH_PAGE_DIRECT`: unset or any
-/// word but `0` writes PAGE straight into its packed form; `0` is the rollback.
-fn page_direct_from(value: Option<&str>) -> bool {
-    value.is_none_or(|v| v.trim() != "0")
 }
 
 /// `LAMBDA_VM_FINISH_KECCAK_W_SPLIT`: unset or any word but `0` (the default),
@@ -3190,14 +2938,11 @@ impl<'a> FinishPlan<'a> {
             decode_trace,
             decode_table,
             max_rows,
-            l2g_memory_bookend,
+            l2g_memory_bookend: _,
             skip,
             cpu_ops,
             cpu_side,
-            memw_ops,
-            memw_aligned_ops,
             memw_register_rows,
-            load_ops,
             lt,
             shift_ops,
             branch_ops,
@@ -3209,7 +2954,6 @@ impl<'a> FinishPlan<'a> {
             blake3_absorb_ops,
             eq_ops,
             bytewise_ops,
-            store_ops,
             cpu32_ops,
             ecsm_ops,
             ecdas_ops,
@@ -3236,7 +2980,7 @@ impl<'a> FinishPlan<'a> {
             TraceForm::Wide
         };
         let tails = skip.tails;
-        let (direct_page, direct_bitwise) = (finish_direct().page, finish_direct().bitwise);
+        let direct_bitwise = finish_direct().bitwise;
         // `LAMBDA_VM_FINISH_EARLY=bitwise-tail`: BITWISE's job split, under
         // the packed form.
         let bitwise_tail = skip.finish_early.bitwise_tail && form == TraceForm::Narrow;
@@ -3251,8 +2995,7 @@ impl<'a> FinishPlan<'a> {
             let seeded = crate::tables::gpack_seeds::seed_finish_widths();
             build_stamps::mark(&format!("p5 seeded {seeded} kinds"));
         }
-        if keccak_w_split() && skip.memory_format == super::super::fused_memory::MemoryFormat::Words
-        {
+        if keccak_w_split() {
             build_stamps::mark("p5 KECCAK_W split by rows");
         }
         let byte_checks = padding_byte_checks(shift_ops.len(), keccak_ops.len(), max_rows, &skip);
@@ -3279,8 +3022,6 @@ impl<'a> FinishPlan<'a> {
         let shared = P4Shared {
             lt: Arc::new(lt),
             shift_ops: Arc::new(shift_ops),
-            store_ops: Arc::new(store_ops),
-            memw_aligned_ops: Arc::new(memw_aligned_ops),
             memw_register_rows: Arc::new(memw_register_rows),
             branch_ops: Arc::new(branch_ops),
             mul_ops: Arc::new(mul_ops),
@@ -3430,9 +3171,9 @@ impl<'a> FinishPlan<'a> {
             job: Box::new(move || Ok(halt_for_finish(skip, pack, halt_timestamp, halt_next_pc))),
         });
 
-        // COPY, KECCAK, KECCAK_RND, ECSM, ECDAS, HINT, BLAKE3. Under the word
-        // memory format COPY's tables are COPY_W's, from the word rows.
-        if skip.memory_format == super::super::fused_memory::MemoryFormat::Words {
+        // COPY, KECCAK, KECCAK_RND, ECSM, ECDAS, HINT, BLAKE3. COPY's tables
+        // are COPY_W's, from the word rows.
+        {
             use super::super::copy_w;
             let rows = Arc::new(super::blocks::BlockVec::from_vec(std::mem::take(
                 &mut word_rows.copy,
@@ -3454,21 +3195,9 @@ impl<'a> FinishPlan<'a> {
                     })
                 },
             )?);
-        } else {
-            let copy_ops = Arc::clone(&shared.copy_ops);
-            units.extend(cut_units(
-                family("COPY"),
-                &copy_ops,
-                skip.copy_rows,
-                skip.cut_padding,
-                pack,
-                form,
-                Arc::new(copy::generate_copy_rows_as),
-                |ops| Box::new(move || Ok(copy::generate_copy_trace(&ops.whole()))),
-            )?);
         }
         let keccak_ops = Arc::clone(&shared.keccak_ops);
-        if skip.memory_format == super::super::fused_memory::MemoryFormat::Words {
+        {
             use super::super::keccak_w;
             units.extend(cut_units(
                 family("KECCAK"),
@@ -3492,17 +3221,6 @@ impl<'a> FinishPlan<'a> {
                         ))
                     })
                 },
-            )?);
-        } else {
-            units.extend(cut_units(
-                family("KECCAK"),
-                &keccak_ops,
-                skip.keccak_rows,
-                skip.cut_padding,
-                pack,
-                form,
-                Arc::new(keccak::generate_keccak_rows_as),
-                |ops| Box::new(move || Ok(keccak::generate_keccak_trace(&ops.whole()))),
             )?);
         }
         units.extend(keccak_rnd_units(&keccak_ops, &skip, pack, form)?);
@@ -3549,16 +3267,11 @@ impl<'a> FinishPlan<'a> {
             })
         }));
         let ecrec_ops = Arc::clone(&shared.ecrec_ops);
-        let ecrec_w = skip.memory_format == super::super::fused_memory::MemoryFormat::Words;
         units.extend(optional_unit(family("ECREC"), ecrec_ops.len(), || {
             Box::new(move || {
                 Ok(packed_if(
                     pack,
-                    if ecrec_w {
-                        super::super::ecrec_w::generate_ecrec_w_trace(&ecrec_ops.whole())
-                    } else {
-                        ecrec::generate_ecrec_trace_as(&ecrec_ops.whole(), form)
-                    },
+                    super::super::ecrec_w::generate_ecrec_w_trace(&ecrec_ops.whole()),
                 ))
             })
         }));
@@ -3649,38 +3362,6 @@ impl<'a> FinishPlan<'a> {
                 packed_if(pack, shift::generate_shift_trace_as(ops, form))
             },
         )?);
-        units.extend(vec_units(
-            family("MEMW"),
-            Arc::new(memw_ops),
-            max_rows.memw,
-            skip.memw,
-            tails,
-            true,
-            move |ops: &[MemwOperation]| packed_if(pack, memw::generate_memw_trace_as(ops, form)),
-        )?);
-        units.extend(vec_units(
-            family("MEMW_A"),
-            Arc::clone(&shared.memw_aligned_ops),
-            max_rows.memw_aligned,
-            skip.memw_aligned,
-            tails,
-            true,
-            move |ops: &[memw_aligned::AlignedRow]| {
-                packed_if(
-                    pack,
-                    memw_aligned::generate_memw_aligned_trace_as(ops, form),
-                )
-            },
-        )?);
-        units.extend(vec_units(
-            family("LOAD"),
-            Arc::new(load_ops),
-            max_rows.load,
-            skip.load,
-            tails,
-            true,
-            move |ops: &[LoadOperation]| packed_if(pack, load::generate_load_trace_as(ops, form)),
-        )?);
         units.extend(segmented_units(
             family("MUL"),
             Arc::clone(&shared.mul_ops),
@@ -3726,49 +3407,24 @@ impl<'a> FinishPlan<'a> {
                 },
             )?);
         }
-        // PAGE: one a config, from the memory state; under the word memory
-        // format a PAGE_W table a page table (the pages cut at the plan's page
-        // runs), in PAGE's place.
+        // PAGE_W: a table a page table (the pages cut at the plan's page runs),
+        // in the page tables' place.
         let page_configs = Arc::new(header.page_configs.clone());
-        let words = skip.memory_format == super::super::fused_memory::MemoryFormat::Words;
-        if words {
-            let tables = super::super::page_w::page_tables(&page_configs, header.page_run_log2)
-                .map_err(Error::Prover)?;
-            units.extend(tables.into_iter().map(|table| {
-                let configs = Arc::clone(&page_configs);
-                Unit::Build {
-                    family: family("PAGE"),
-                    rows: table.rows(),
-                    job: Box::new(move || {
-                        Ok(packed_if(
-                            pack,
-                            super::word_walk::page_table_trace_from_state(
-                                &table,
-                                &configs,
-                                memory_state,
-                            )?,
-                        ))
-                    }) as Job<'a>,
-                }
-            }));
-        }
-        units.extend((0..page_configs.len()).filter(|_| !words).map(|k| {
+        let tables = super::super::page_w::page_tables(&page_configs, header.page_run_log2)
+            .map_err(Error::Prover)?;
+        units.extend(tables.into_iter().map(|table| {
             let configs = Arc::clone(&page_configs);
             Unit::Build {
                 family: family("PAGE"),
-                rows: page::DEFAULT_PAGE_SIZE,
+                rows: table.rows(),
                 job: Box::new(move || {
-                    if direct_page && form == TraceForm::Narrow {
-                        return Ok(page_trace_as(
-                            &configs[k],
-                            memory_state,
-                            l2g_memory_bookend,
-                            form,
-                        ));
-                    }
                     Ok(packed_if(
                         pack,
-                        page_trace(&configs[k], memory_state, l2g_memory_bookend),
+                        super::word_walk::page_table_trace_from_state(
+                            &table,
+                            &configs,
+                            memory_state,
+                        )?,
                     ))
                 }) as Job<'a>,
             }
@@ -3815,16 +3471,6 @@ impl<'a> FinishPlan<'a> {
                 },
             )?);
         }
-        units.extend(segmented_units(
-            family("STORE"),
-            Arc::clone(&shared.store_ops),
-            max_rows.store,
-            skip.store,
-            tails,
-            move |ops: &[store::StoreOperation]| {
-                packed_if(pack, store::generate_store_trace_as(ops, form))
-            },
-        )?);
         // The word memory format's word tables (none under any other): the
         // CPU's six and MEMW_W, after STORE in AIR order;
         // those the walk streamed first ([`super::StreamSkip::words`]).
@@ -4539,9 +4185,9 @@ fn check_units(
     let units_counts = crate::TableCounts {
         cpu: of("CPU"),
         lt: of("LT"),
-        memw: of("MEMW"),
-        memw_aligned: of("MEMW_A"),
-        load: of("LOAD"),
+        memw: 0,
+        memw_aligned: 0,
+        load: 0,
         mul: of("MUL"),
         dvrm: of("DVRM"),
         shift: of("SHIFT"),
@@ -4549,7 +4195,7 @@ fn check_units(
         memw_register: of("MEMW_R"),
         eq: of("EQ"),
         bytewise: of("BYTEWISE"),
-        store: of("STORE"),
+        store: 0,
         cpu32: of("CPU32"),
         keccak: of("KECCAK"),
         keccak_rnd: of("KECCAK_RND"),
@@ -5380,21 +5026,5 @@ fn register_trace(
                     .map(|state| state.timestamp)
             })
         }
-    }
-}
-
-#[cfg(test)]
-mod page_direct_tests {
-    use super::page_direct_from;
-
-    /// PAGE is written packed by default; `0` is the rollback, and nothing
-    /// else turns it off.
-    #[test]
-    fn page_direct_is_on_by_default_and_0_rolls_it_back() {
-        assert!(page_direct_from(None));
-        assert!(page_direct_from(Some("1")));
-        assert!(page_direct_from(Some(" 1 ")));
-        assert!(!page_direct_from(Some("0")));
-        assert!(!page_direct_from(Some(" 0")));
     }
 }

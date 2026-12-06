@@ -252,18 +252,13 @@ fn all_table_programs_gpu_match_cpu_oracle() {
     check_air(&create_shift_air(&opts), "SHIFT");
     check_air(&create_eq_air(&opts), "EQ");
     check_air(&create_bytewise_air(&opts), "BYTEWISE");
-    check_air(&create_store_air(&opts), "STORE");
     check_air(&create_cpu32_air(&opts), "CPU32");
-    check_air(&create_memw_air(&opts), "MEMW");
-    check_air(&create_memw_aligned_air(&opts), "MEMW_A");
     check_air(&create_memw_register_air(&opts), "MEMW_R");
-    check_air(&create_load_air(&opts), "LOAD");
     check_air(&create_decode_air(&opts), "DECODE");
     check_air(&create_mul_air(&opts), "MUL");
     check_air(&create_dvrm_air(&opts), "DVRM");
     check_air(&create_branch_air(&opts), "BRANCH");
     check_air(&create_halt_air(&opts), "HALT");
-    check_air(&create_page_air(&opts, 0x1000), "PAGE");
     check_air(&create_register_air(&opts, 0), "REGISTER");
     check_air(&create_keccak_air(&opts), "KECCAK");
     check_air(&create_keccak_rnd_air(&opts), "KECCAK_RND");

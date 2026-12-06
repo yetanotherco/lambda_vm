@@ -15,7 +15,7 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use executor::vm::history::{HistoryFinal, RegisterCells, WindowHistory, WordHistoryFinal};
+use executor::vm::history::{RegisterCells, WindowHistory, WordHistoryFinal};
 use executor::vm::logs::Log;
 use executor::vm::memory::MemorySnapshot;
 
@@ -41,20 +41,13 @@ pub struct ExecWindow {
     pub last: Option<Box<RunEnd>>,
 }
 
-/// The run's end in record mode, as the executor's history kept it: every
-/// byte's timestamp ([`HistoryFinal`]) or, under the word memory format, every
-/// aligned word's ([`WordHistoryFinal`]).
+/// The run's end in record mode, as the executor's word history kept it:
+/// every aligned word's timestamp ([`WordHistoryFinal`]).
 pub enum RunEnd {
-    Bytes(HistoryFinal),
     Words(WordHistoryFinal),
 }
 
 impl RunEnd {
-    /// The byte history's end, boxed for an [`ExecWindow`].
-    pub fn boxed(end: HistoryFinal) -> Box<Self> {
-        Box::new(Self::Bytes(end))
-    }
-
     /// The word history's end, boxed for an [`ExecWindow`].
     pub fn boxed_words(end: WordHistoryFinal) -> Box<Self> {
         Box::new(Self::Words(end))
@@ -62,39 +55,27 @@ impl RunEnd {
 
     /// The memory after the run's last cycle.
     fn memory(&self) -> &MemorySnapshot {
-        match self {
-            Self::Bytes(end) => &end.memory,
-            Self::Words(end) => &end.memory,
-        }
+        let Self::Words(end) = self;
+        &end.memory
     }
 
-    /// Every 64 KiB page of the shadow with each of its bytes' timestamps: a
-    /// byte's own under the byte history, its word's under the word history
-    /// (a word's timestamp is the largest of its bytes', so the word walk
-    /// reads the same word stamps either way).
+    /// Every 64 KiB page of the shadow with each of its bytes' timestamps:
+    /// its word's (a word's timestamp is the largest of its bytes').
     fn byte_stamps(&self) -> Vec<(u64, Vec<u64>)> {
         use rayon::prelude::*;
-        match self {
-            Self::Bytes(end) => end
-                .shadow
-                .pages()
-                .into_par_iter()
-                .map(|(base, ts)| (base, ts.iter().map(|&t| u64::from(t)).collect()))
-                .collect(),
-            Self::Words(end) => end
-                .shadow
-                .pages()
-                .into_par_iter()
-                .map(|(base, words)| {
-                    let bytes = executor::vm::history::WORD_BYTES as usize;
-                    let ts = words
-                        .iter()
-                        .flat_map(|&t| std::iter::repeat_n(u64::from(t), bytes))
-                        .collect();
-                    (base, ts)
-                })
-                .collect(),
-        }
+        let Self::Words(end) = self;
+        end.shadow
+            .pages()
+            .into_par_iter()
+            .map(|(base, words)| {
+                let bytes = executor::vm::history::WORD_BYTES as usize;
+                let ts = words
+                    .iter()
+                    .flat_map(|&t| std::iter::repeat_n(u64::from(t), bytes))
+                    .collect();
+                (base, ts)
+            })
+            .collect()
     }
 }
 
@@ -162,12 +143,8 @@ struct WindowJob {
 /// The walk's settings a window is walked with.
 struct WalkSettings {
     decode: Arc<DecodeTable>,
-    /// The run's MEMW_A form ([`WindowedTraceBuilder::memw_aligned_order`]).
-    order: crate::tables::memw_aligned::MemwAlignedOrder,
     /// The run's register format ([`WindowedTraceBuilder::register_format`]).
     registers: crate::tables::register::RegisterFormat,
-    /// The run's memory format ([`WindowedTraceBuilder::memory_format`]).
-    memory_format: crate::tables::fused_memory::MemoryFormat,
     lookups: bool,
     batch: usize,
     /// [`WindowedTraceBuilder::defer_ecrec_witnesses`].
@@ -403,9 +380,7 @@ impl WindowWalker {
         };
         let walked = walk_window(
             &s.decode,
-            s.order,
             s.registers,
-            s.memory_format,
             s.lookups,
             s.batch,
             s.defer(),
@@ -489,9 +464,7 @@ impl WindowWalker {
         let s = &*self.settings;
         let mut walked = walk_window(
             &s.decode,
-            s.order,
             s.registers,
-            s.memory_format,
             s.lookups,
             s.batch,
             s.defer(),
@@ -924,9 +897,7 @@ fn walk_numbered<W: Into<ExecWindow> + Send>(
     let (digest_tx, digest_rx) = std::sync::mpsc::channel::<(u32, u64)>();
     let settings = Arc::new(WalkSettings {
         decode: Arc::clone(&builder.decode),
-        order: builder.emitted.memw_aligned_order,
         registers: builder.emitted.register_format,
-        memory_format: builder.emitted.memory_format,
         lookups: !builder.lean.lookups,
         batch: builder.walk_batch,
         defer_ecrec: builder.defer_ecrec,
@@ -981,7 +952,6 @@ fn walk_numbered<W: Into<ExecWindow> + Send>(
             )>(walkers + 2);
             let (permit_tx, permit_rx) = sync_channel::<()>(walkers + 2);
             let decode = Arc::clone(&settings.decode);
-            let words = settings.memory_format == crate::tables::fused_memory::MemoryFormat::Words;
             // Record mode's check thread, fed every window in order.
             let (check_tx, check_rx) = sync_channel::<CheckWindow>(4);
             let check = (recheck > 0).then(|| {
@@ -1010,7 +980,6 @@ fn walk_numbered<W: Into<ExecWindow> + Send>(
                     image,
                     lean,
                     key,
-                    words,
                     windows,
                     number,
                     job_tx,
@@ -1271,14 +1240,13 @@ fn pass_thread<W: Into<ExecWindow>>(
     image: &PagedMem<u8>,
     lean: bool,
     key: u64,
-    words: bool,
     windows: Receiver<W>,
     number: fn(u32) -> u32,
     jobs: SyncSender<Ticket>,
     permits: SyncSender<()>,
 ) -> Result<PassEnd, Error> {
     let mut waits = HandoutWaits::default();
-    let mut pass = LeanPass::new(decode, start_registers)?.words(words);
+    let mut pass = LeanPass::new(decode, start_registers)?.words(true);
     let mut last: Option<(Arc<Vec<Log>>, Arc<MemoryState>, RegisterState)> = None;
     let mut waiting: Option<SyncSender<After>> = None;
     let (mut k, mut first, mut busy, mut entries, mut most) = (0u32, 0usize, 0.0, 0usize, 0usize);
@@ -1677,13 +1645,11 @@ fn finish_state_hoisted(
     for cells in undo.values_mut() {
         cells.sort_unstable_by_key(|&(off, _, _)| off);
     }
-    let (shadow, per_stamp) = match end {
-        RunEnd::Bytes(end) => (end.shadow.pages(), 1),
-        RunEnd::Words(end) => (
-            end.shadow.pages(),
-            executor::vm::history::WORD_BYTES as usize,
-        ),
-    };
+    let RunEnd::Words(words) = end;
+    let (shadow, per_stamp) = (
+        words.shadow.pages(),
+        executor::vm::history::WORD_BYTES as usize,
+    );
     // Each shadow page's cells at the window's start; a page holding none
     // stamped is left out.
     let mut pages: Vec<ShadowPage<'_>> = shadow
@@ -1765,8 +1731,7 @@ fn check_thread(
     image: &PagedMem<u8>,
     windows: Receiver<CheckWindow>,
 ) -> Result<Vec<(u32, u64)>, Error> {
-    let words = settings.memory_format == crate::tables::fused_memory::MemoryFormat::Words;
-    let mut pass = LeanPass::new(Arc::clone(&settings.decode), start_registers)?.words(words);
+    let mut pass = LeanPass::new(Arc::clone(&settings.decode), start_registers)?.words(true);
     let mut walker = WindowWalker::new(settings);
     // Its re-walks are compared, not counted.
     walker.counts = None;
@@ -1805,13 +1770,11 @@ fn check_thread(
             }
         }
         let mut theirs: Vec<(u64, u64)> = theirs.into_iter().map(|(a, _, t)| (a, t)).collect();
-        // Under the word memory format the history keeps a timestamp a word,
-        // on each of its bytes: the pass's entries are compared by word, each
-        // word's timestamp the largest of its bytes'.
-        if words {
-            mine = by_word(&mine);
-            theirs = by_word(&theirs);
-        }
+        // The history keeps a timestamp a word, on each of its bytes: the
+        // pass's entries are compared by word, each word's timestamp the
+        // largest of its bytes'.
+        mine = by_word(&mine);
+        theirs = by_word(&theirs);
         mine.sort_unstable();
         theirs.sort_unstable();
         if mine != theirs {

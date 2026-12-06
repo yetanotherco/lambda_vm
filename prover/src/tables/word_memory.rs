@@ -1,4 +1,4 @@
-//! Aligned 8-byte RAM under [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words).
+//! Aligned 8-byte RAM under the word memory format.
 //!
 //! ## Tokens
 //!

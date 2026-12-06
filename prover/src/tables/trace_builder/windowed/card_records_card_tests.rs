@@ -1,5 +1,5 @@
-//! ★ The card fills a streamed CPU or MEMW_R chunk, or a row family's
-//! (MEMW_A, LOAD, STORE, MEMW, SHIFT), from its records ([`super::card_records`]) with the words the host fill writes, at
+//! ★ The card fills a streamed CPU chunk, or the row family's (SHIFT), from
+//! its records ([`super::card_records`]) with the words the host fill writes, at
 //! the places its group's store holds them: chunks whose logs or rows lie in
 //! many window parts, alone and among a group's other tables, and, with
 //! `BLOCK_WHIR_ELF` and `BLOCK_WHIR_INPUT`, a real block's chunks at the
@@ -25,7 +25,6 @@ use multilinear::records::Records;
 use super::card_records::{CardDecode, CpuLogRecords};
 use super::{RecordsRoom, RowFamilies, Segments, StreamTable, WindowedTraceBuilder};
 use crate::tables::MaxRowsConfig;
-use crate::tables::memw_aligned::MemwAlignedOrder;
 use crate::tables::register::RegisterFormat;
 use crate::tests::windowed_builder_tests::run;
 
@@ -45,27 +44,6 @@ pub(super) fn records_chunks(
     (from, windows): (usize, Option<usize>),
     rows: bool,
 ) -> Vec<(StreamTable, usize, Records)> {
-    records_chunks_in(
-        program,
-        input,
-        max_rows,
-        window,
-        (from, windows),
-        rows,
-        MemwAlignedOrder::Lt,
-    )
-}
-
-/// [`records_chunks`] with MEMW_A's rows in `order`'s form.
-pub(super) fn records_chunks_in(
-    program: &Elf,
-    input: &[u8],
-    max_rows: &MaxRowsConfig,
-    window: usize,
-    (from, windows): (usize, Option<usize>),
-    rows: bool,
-    order: MemwAlignedOrder,
-) -> Vec<(StreamTable, usize, Records)> {
     let mut held = Vec::new();
     for_each_records_chunk(
         program,
@@ -74,13 +52,13 @@ pub(super) fn records_chunks_in(
         window,
         (from, windows),
         rows,
-        (order, RegisterFormat::Tokens32),
+        RegisterFormat::InRow,
         &mut |table, index, records| held.push((table, index, records)),
     );
     held
 }
 
-/// Each chunk [`records_chunks_in`] holds, handed to `each` as it is cut,
+/// Each chunk [`records_chunks`] holds, handed to `each` as it is cut,
 /// under the register format `registers` too: under
 /// [`RegisterFormat::InRow`] the CPU chunks go up with their side records and
 /// MEMW_R's slot (the residual register table) stays on the host, as the
@@ -93,12 +71,11 @@ pub(super) fn for_each_records_chunk(
     window: usize,
     (from, windows): (usize, Option<usize>),
     rows: bool,
-    (order, registers): (MemwAlignedOrder, RegisterFormat),
+    registers: RegisterFormat,
     each: &mut dyn FnMut(StreamTable, usize, Records),
 ) {
     let memw_r = registers != RegisterFormat::InRow;
     let mut builder = WindowedTraceBuilder::new(program, input, max_rows)
-        .and_then(|b| b.memw_aligned_order(order))
         .and_then(|b| b.register_format(registers))
         .and_then(WindowedTraceBuilder::drop_streamed_ops)
         .and_then(|b| b.card_fill_streamed(always(), true, memw_r))
@@ -191,27 +168,6 @@ fn check(what: &str, records: &Records) {
     );
 }
 
-#[test]
-fn the_card_fills_cpu_and_memw_r_chunks_from_their_records_as_the_host_does() {
-    let max_rows = MaxRowsConfig::small();
-    let mut filled = [0usize; 2];
-    for name in ["all_instructions_64", "test_keccak_multi", "test_ecsm"] {
-        let (program, _) = run(name);
-        for window in [1, 7, 33] {
-            for (table, index, records) in
-                records_chunks(&program, &[], &max_rows, window, (0, None), false)
-            {
-                check(
-                    &format!("{name}, window {window}, {table:?}[{index}]"),
-                    &records,
-                );
-                filled[usize::from(table == StreamTable::MemwRegister)] += 1;
-            }
-        }
-    }
-    assert!(filled[0] > 0 && filled[1] > 0, "{filled:?}");
-}
-
 /// `records` (a CPU chunk under the in-row register format, read with
 /// `decode`) with one side record's field moved: a table the run did not
 /// make.
@@ -263,12 +219,13 @@ fn side_moved(records: &Records, decode: &Arc<CardDecode>, field: usize) -> Reco
 /// so the comparison reads the five columns.
 #[test]
 fn the_card_fills_in_row_cpu_chunks_from_their_records_as_the_host_does() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     let max_rows = MaxRowsConfig::small();
     let mut filled = 0usize;
     for name in [
         "all_instructions_64",
-        "test_keccak_multi",
-        "test_ecsm",
+        "test_keccak256",
+        "test_ecrec",
         "keep_alive_regs",
     ] {
         let (program, _) = run(name);
@@ -282,7 +239,7 @@ fn the_card_fills_in_row_cpu_chunks_from_their_records_as_the_host_does() {
                 window,
                 (0, None),
                 false,
-                (MemwAlignedOrder::Lt, RegisterFormat::InRow),
+                RegisterFormat::InRow,
                 &mut |table, index, records| {
                     assert_eq!(table, StreamTable::Cpu, "only CPU is held under in-row");
                     assert_eq!(
@@ -316,151 +273,78 @@ fn the_card_fills_in_row_cpu_chunks_from_their_records_as_the_host_does() {
 fn row_family(records: &Records) -> Option<(usize, usize)> {
     use multilinear::records::RecordsFill as R;
     match records.fill() {
-        R::MemwA { rows } => Some((0, rows.len())),
-        R::Load { ops } => Some((1, ops.len())),
-        R::Store { ops } => Some((2, ops.len())),
-        R::Memw { ops } => Some((3, ops.len())),
-        R::Shift { ops } => Some((4, ops.len())),
+        R::Shift { ops } => Some((0, ops.len())),
         _ => None,
     }
 }
 
 /// The row families, in [`row_family`]'s order.
-const ROW_FAMILIES: [&str; 5] = ["MEMW_A", "LOAD", "STORE", "MEMW", "SHIFT"];
+const ROW_FAMILIES: [&str; 1] = ["SHIFT"];
 
-/// Every row family's chunks of four rows, so that the small programs fill
-/// several, their rows in one window part or many: MEMW_A's (in both of its
-/// forms: the step's limbs, or the old timestamp), LOAD's, STORE's and
-/// SHIFT's (no small program makes four MEMW ops; the synthetic MEMW chunk
-/// below is MEMW's).
+/// The row family's chunks of four rows (SHIFT's, the one row family left),
+/// so that the small programs fill several, their rows in one window part or
+/// many.
 #[test]
 fn the_card_fills_row_family_chunks_from_their_rows_as_the_host_does() {
     let max_rows = MaxRowsConfig {
-        memw_aligned: 1 << 2,
-        load: 1 << 2,
-        store: 1 << 2,
-        memw: 1 << 2,
         shift: 1 << 2,
         ..MaxRowsConfig::small()
     };
     // Per family: chunks filled, and those in more than one piece.
-    let mut filled = [[0usize; 2]; 5];
-    // MEMW_A's limbs' chunks, and those in more than one piece.
-    let mut limbs = [0usize; 2];
-    for order in [MemwAlignedOrder::Lt, MemwAlignedOrder::Limbs] {
-        for name in [
-            "all_instructions_64",
-            "test_keccak_multi",
-            "all_loadstore_32",
-            "test_blake3",
-        ] {
-            let (program, _) = run(name);
-            for window in [1, 7, 33] {
-                for (table, index, records) in
-                    records_chunks_in(&program, &[], &max_rows, window, (0, None), true, order)
-                {
-                    let Some((family, pieces)) = row_family(&records) else {
-                        continue;
-                    };
-                    check(
-                        &format!("{name}, window {window}, {order:?}, {table:?}[{index}]"),
-                        &records,
-                    );
-                    if order == MemwAlignedOrder::Limbs {
-                        if table == StreamTable::MemwAligned {
-                            limbs[0] += 1;
-                            limbs[1] += usize::from(pieces > 1);
-                        }
-                        continue;
-                    }
-                    filled[family][0] += 1;
-                    filled[family][1] += usize::from(pieces > 1);
-                }
+    let mut filled = [[0usize; 2]; 1];
+    for name in [
+        "all_instructions_64",
+        "test_keccak256",
+        "all_loadstore_32",
+        "test_record_store_shift",
+    ] {
+        let (program, _) = run(name);
+        for window in [1, 7, 33] {
+            for (table, index, records) in
+                records_chunks(&program, &[], &max_rows, window, (0, None), true)
+            {
+                let Some((family, pieces)) = row_family(&records) else {
+                    continue;
+                };
+                check(
+                    &format!("{name}, window {window}, {table:?}[{index}]"),
+                    &records,
+                );
+                filled[family][0] += 1;
+                filled[family][1] += usize::from(pieces > 1);
             }
         }
     }
     assert!(
-        limbs[0] > 0 && limbs[1] > 0,
-        "MEMW_A's limbs' chunks: {limbs:?}"
-    );
-    // No small program makes four MEMW ops (the synthetic MEMW chunk below
-    // covers MEMW), and a STORE chunk is always one piece (its hand-out cuts
-    // one list).
-    let [memw_a, load, store, _memw, shift] = filled;
-    assert!(
-        [memw_a, load, store, shift].iter().all(|f| f[0] > 0)
-            && [memw_a, load, shift].iter().all(|f| f[1] > 0),
+        filled.iter().all(|f| f[0] > 0 && f[1] > 0),
         "{ROW_FAMILIES:?}: {filled:?}"
     );
 }
 
-/// A MEMW chunk the card fills from its ops as the host does (no small
-/// program makes four MEMW ops): sixteen random ops, memory and register
-/// accesses at every width, reads and writes, low words about to carry, old
-/// timestamps up to 2^64 - 1, in three window parts.
-#[test]
-fn the_card_fills_a_memw_chunk_from_its_ops_as_the_host_does() {
-    use super::card_records::RowRecords;
-    use crate::tables::memw::MemwOperation;
-    let mut rng = 0x4D45_4D57_u64;
-    let mut next = move || {
-        rng = rng
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        rng ^ (rng >> 29)
-    };
-    let ops: Vec<MemwOperation> = (0..16u32)
-        .map(|i| {
-            let is_register = i % 3 == 1;
-            let element = |w: u64| {
-                if is_register {
-                    w as u32
-                } else {
-                    (w & 0xFF) as u32
-                }
-            };
-            let mut op = MemwOperation {
-                base_address: (next() & !0xFFFF_FFFF) | (0xFFFF_FFF8 + u64::from(i % 8)),
-                timestamp: next() >> 1,
-                old_timestamp: std::array::from_fn(|_| next() >> 2),
-                value: std::array::from_fn(|_| element(next())),
-                old: std::array::from_fn(|_| element(next())),
-                is_register,
-                width: 1 << (i % 4),
-                is_read: i % 2 == 0,
-            };
-            if i == 5 {
-                op.old_timestamp[3] = u64::MAX;
-            }
-            op
-        })
-        .collect();
-    let parts = [0..5, 5..12, 12..16]
-        .into_iter()
-        .map(|range| (Arc::new(ops[range.clone()].to_vec()), 0..range.len()))
-        .collect();
-    let Ok(records) = RowRecords::new(Segments { parts }) else {
-        panic!("16 ops are a whole table");
-    };
-    check("MEMW, 16 ops in 3 parts", &Records(Arc::new(records)));
-}
-
 /// Among a wide table, a packed one and each other, the filled tables'
 /// columns sit where their widened columns would, and the others are as
-/// uploaded.
+/// uploaded: a CPU chunk (its logs) and a SHIFT chunk (its rows), the two
+/// families the in-row format holds as records.
 #[test]
-fn the_card_fills_cpu_and_memw_r_in_place_among_a_groups_tables() {
-    let (program, _) = run("test_keccak_multi");
+fn the_card_fills_cpu_and_shift_in_place_among_a_groups_tables() {
+    let (program, _) = run("test_keccak256");
     let chunks = records_chunks(&program, &[], &MaxRowsConfig::small(), 7, (0, None), false);
     let cpu = &chunks
         .iter()
         .find(|(t, ..)| *t == StreamTable::Cpu)
         .expect("a CPU chunk")
         .2;
-    let memw_r = &chunks
+    // SHIFT's chunks of four rows, from a program that shifts.
+    let (program, _) = run("test_record_store_shift");
+    let max_rows = MaxRowsConfig {
+        shift: 1 << 2,
+        ..MaxRowsConfig::small()
+    };
+    let chunks = records_chunks(&program, &[], &max_rows, 7, (0, None), true);
+    let shift = &chunks
         .iter()
-        .find(|(t, ..)| *t == StreamTable::MemwRegister)
-        .expect("a MEMW_R chunk")
+        .find(|(t, ..)| *t == StreamTable::Shift)
+        .expect("a SHIFT chunk")
         .2;
     let wide: Vec<Mle<F>> = (0..4u64)
         .map(|c| {
@@ -472,23 +356,23 @@ fn the_card_fills_cpu_and_memw_r_in_place_among_a_groups_tables() {
             .expect("a column")
         })
         .collect();
-    let (cpu_packed, memw_r_packed) = (
+    let (cpu_packed, shift_packed) = (
         cpu.host_fill().expect("the host fills it"),
-        memw_r.host_fill().expect("the host fills it"),
+        shift.host_fill().expect("the host fills it"),
     );
     let card = uploaded(&[
-        TableColumns::Records(memw_r),
+        TableColumns::Records(shift),
         TableColumns::Wide(&wide),
         TableColumns::Records(cpu),
-        TableColumns::Narrow(&memw_r_packed),
-        TableColumns::Records(memw_r),
+        TableColumns::Narrow(&shift_packed),
+        TableColumns::Records(shift),
     ]);
     let host = uploaded(&[
-        TableColumns::Narrow(&memw_r_packed),
+        TableColumns::Narrow(&shift_packed),
         TableColumns::Wide(&wide),
         TableColumns::Narrow(&cpu_packed),
-        TableColumns::Narrow(&memw_r_packed),
-        TableColumns::Narrow(&memw_r_packed),
+        TableColumns::Narrow(&shift_packed),
+        TableColumns::Narrow(&shift_packed),
     ]);
     assert_eq!(mismatches(&card, &host), (0, None));
 }
@@ -540,7 +424,7 @@ fn a_cpu_log_at_a_pc_with_no_decode_row_declines_the_group() {
 #[test]
 fn two_cpu_columns_swapped_are_caught() {
     use std::sync::atomic::Ordering::Relaxed;
-    let (program, _) = run("test_keccak_multi");
+    let (program, _) = run("test_keccak256");
     let chunks = records_chunks(&program, &[], &MaxRowsConfig::small(), 7, (0, None), false);
     let (_, index, cpu) = chunks
         .iter()
@@ -560,13 +444,13 @@ fn two_cpu_columns_swapped_are_caught() {
     );
 }
 
-/// The real block's CPU chunk 32 (windows 64 and 65, two pieces) and the
-/// first MEMW_R chunk handed out from window 64, at the production height,
-/// filled on the card as on the host; and chunk 32 with one log at an absent
-/// pc declined.
+/// The real block's CPU chunk 32 (windows 64 and 65, two pieces), at the
+/// production height, filled on the card as on the host; and chunk 32 with one
+/// log at an absent pc declined. (MEMW_R, the residual register table under
+/// the in-row format, is filled on the host.)
 #[test]
 #[ignore = "card: a box test (BLOCK_WHIR_ELF, BLOCK_WHIR_INPUT)"]
-fn the_card_fills_a_real_blocks_cpu_and_memw_r_chunks_as_the_host_does() {
+fn the_card_fills_a_real_blocks_cpu_chunk_as_the_host_does() {
     let elf =
         std::fs::read(std::env::var("BLOCK_WHIR_ELF").expect("BLOCK_WHIR_ELF")).expect("the ELF");
     let input =
@@ -587,23 +471,14 @@ fn the_card_fills_a_real_blocks_cpu_and_memw_r_chunks_as_the_host_does() {
         .iter()
         .find(|(t, i, _)| *t == StreamTable::Cpu && *i == 32)
         .expect("CPU chunk 32");
-    let memw_r = chunks
-        .iter()
-        .find(|(t, _, r)| {
-            *t == StreamTable::MemwRegister
-                && matches!(r.fill(), multilinear::records::RecordsFill::MemwR { rows } if rows.len() > 1)
-        })
-        .or_else(|| chunks.iter().rev().find(|(t, ..)| *t == StreamTable::MemwRegister))
-        .expect("a MEMW_R chunk");
     println!(
-        "CARD FILL REAL capture_secs={:.2} cpu_rows={} memw_r_index={} memw_r_rows={} held_chunks={}",
+        "CARD FILL REAL capture_secs={:.2} cpu_rows={} held_chunks={}",
         t.elapsed().as_secs_f64(),
         cpu.2.rows(),
-        memw_r.1,
-        memw_r.2.rows(),
         chunks.len()
     );
-    for (table, index, records) in [cpu, memw_r] {
+    {
+        let (table, index, records) = cpu;
         let t = std::time::Instant::now();
         check(&format!("real {table:?}[{index}]"), records);
         println!(
@@ -676,7 +551,7 @@ fn the_card_fills_every_in_row_cpu_chunk_of_a_real_block_as_the_host_does() {
         window,
         (0, None),
         false,
-        (MemwAlignedOrder::Limbs, RegisterFormat::InRow),
+        RegisterFormat::InRow,
         &mut |table, index, records| {
             assert_eq!(table, StreamTable::Cpu, "only CPU is held under in-row");
             let c = std::time::Instant::now();
@@ -716,9 +591,7 @@ fn the_card_fills_a_real_blocks_row_family_chunks_as_the_host_does() {
     let options = crate::block_whir::BlockOptions::production();
     let window = 1usize << options.window_log2.expect("the block streams");
     let t = std::time::Instant::now();
-    // MEMW_A's rows in the production form (the step's limbs).
     let mut builder = WindowedTraceBuilder::new(&program, &input, &options.max_rows)
-        .and_then(|b| b.memw_aligned_order(crate::block_whir::BlockFormat::pinned().memw_aligned))
         .and_then(WindowedTraceBuilder::drop_streamed_ops)
         .and_then(|b| b.card_fill_streamed(always(), false, false))
         .and_then(|b| b.card_fill_streamed_rows(RowFamilies::ALL))
@@ -726,7 +599,7 @@ fn the_card_fills_a_real_blocks_row_family_chunks_as_the_host_does() {
     let mut executor = Executor::new(&program, input.clone()).expect("the executor starts");
     let (mut walker, mut accumulator) = builder.split();
     // The first chunk of each family, in [`ROW_FAMILIES`]' order.
-    let mut first: [Option<(StreamTable, usize, Records)>; 5] = Default::default();
+    let mut first: [Option<(StreamTable, usize, Records)>; 1] = Default::default();
     let mut walked = 0usize;
     let mut ahead: Option<Vec<Log>> = None;
     while let Some(logs) = executor.resume_with_limit(window).expect("the run") {
@@ -738,11 +611,7 @@ fn the_card_fills_a_real_blocks_row_family_chunks_as_the_host_does() {
             {
                 let (table, index) = (job.table, job.index);
                 let at = match table {
-                    StreamTable::MemwAligned => 0,
-                    StreamTable::Load => 1,
-                    StreamTable::Store => 2,
-                    StreamTable::Memw => 3,
-                    StreamTable::Shift => 4,
+                    StreamTable::Shift => 0,
                     _ => continue,
                 };
                 if first[at].is_some() || !job.is_records() {

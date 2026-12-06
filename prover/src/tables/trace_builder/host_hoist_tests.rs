@@ -58,13 +58,12 @@ fn the_hoisted_page_layout_is_the_page_layout() {
     for name in PROGRAMS {
         for input in inputs() {
             let (program, logs) = run_on(name, &input);
-            let artifacts = DecodeArtifacts::from_elf(&program).expect("the artifacts");
             let paged = build_initial_image_paged(&program, &input);
             let bytes = build_initial_image(&program, &input);
-            let register_init = register::register_init_from_entry_point(program.entry_point);
-            let CollectedEpoch { memory_state, .. } =
-                Traces::collect_epoch(&artifacts, &paged, &register_init, &logs, true)
-                    .expect("collected");
+            let memory_state =
+                WindowedTraceBuilder::new(&program, &input, &crate::tables::MaxRowsConfig::small())
+                    .and_then(|b| b.final_memory_state(&logs))
+                    .expect("the run's final memory");
             let today: Vec<_> = page_configs_of(&paged, &memory_state, &input)
                 .iter()
                 .map(fields)
@@ -107,18 +106,12 @@ type Configure = Box<dyn for<'b> Fn(WindowedTraceBuilder<'b>) -> WindowedTraceBu
 type Table = TraceTable<GoldilocksField, GoldilocksExtension>;
 
 /// The finish's configurations: the block's under the word memory format
-/// (BITWISE counted beside the builds), the word format with BITWISE counted
-/// first, and the byte memory format beside the builds.
+/// (BITWISE counted beside the builds), and the word format with BITWISE
+/// counted first.
 fn configs() -> Vec<(&'static str, Configure)> {
     fn words(b: WindowedTraceBuilder<'_>) -> WindowedTraceBuilder<'_> {
-        use crate::tables::fused_memory::MemoryFormat;
-        use crate::tables::memw_aligned::MemwAlignedOrder;
         use crate::tables::register::RegisterFormat;
         b.register_format(RegisterFormat::InRow)
-            .expect("before any window")
-            .memw_aligned_order(MemwAlignedOrder::Limbs)
-            .expect("before any window")
-            .memory_format(MemoryFormat::Words)
             .expect("before any window")
     }
     fn cut(b: WindowedTraceBuilder<'_>) -> WindowedTraceBuilder<'_> {
@@ -140,10 +133,6 @@ fn configs() -> Vec<(&'static str, Configure)> {
             Box::new(|b| cut(words(b)).rest_bitwise_last().slide_rest()),
         ),
         ("words, first", Box::new(|b| cut(words(b)).slide_rest())),
-        (
-            "bytes, beside",
-            Box::new(|b| cut(b).rest_bitwise_last().slide_rest()),
-        ),
     ]
 }
 

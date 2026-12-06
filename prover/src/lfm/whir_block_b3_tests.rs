@@ -130,7 +130,7 @@ fn blake3_leaves_execute_and_close_the_bus() {
         for (name, leaves) in [
             ("all_instructions_64", 3),
             ("test_commit_4", 2),
-            ("test_keccak", 1),
+            ("test_keccak256", 1),
         ] {
             let (elf, proof) = b3_block(name, &format, 3);
             {
@@ -619,7 +619,6 @@ fn blake3_round_form_leaves_execute_and_refuse_the_other_form() {
             &tag,
             &crate::statement::elf_digest(&elf),
             &config,
-            w.memory,
         );
         assert!(
             bytes.starts_with(&tag),

@@ -19,8 +19,6 @@ use super::super::{ChunkJob, WindowedTraceBuilder};
 use super::{ExecWindow, RunEnd, finish_state, finish_state_hoisted, walk_windows_from_history};
 use crate::Error;
 use crate::tables::MaxRowsConfig;
-use crate::tables::fused_memory::MemoryFormat;
-use crate::tables::memw_aligned::MemwAlignedOrder;
 use crate::tables::register::RegisterFormat;
 use crate::tables::trace_builder::Traces;
 use crate::tables::trace_builder::host_hoist::calls;
@@ -49,20 +47,12 @@ fn program(name: &str) -> Elf {
 
 /// `program` run on the fast engine by windows of `window` cycles under the
 /// byte or the word history: the last window's history and the run's end.
-fn last_window(program: &Elf, input: &[u8], window: usize, words: bool) -> (WindowHistory, RunEnd) {
+fn last_window(program: &Elf, input: &[u8], window: usize) -> (WindowHistory, RunEnd) {
     let mut fast = FastExecutor::new(program, input.to_vec()).expect("the fast engine");
-    if words {
-        fast.enable_word_history().expect("the word history");
-    } else {
-        fast.enable_history().expect("the history");
-    }
+    fast.enable_word_history().expect("the word history");
     let mut last = None;
     loop {
-        let next = if words {
-            fast.resume_word_history(window).expect("the run")
-        } else {
-            fast.resume_history(window).expect("the run")
-        };
+        let next = fast.resume_word_history(window).expect("the run");
         let Some((_, history)) = next else {
             break;
         };
@@ -71,11 +61,7 @@ fn last_window(program: &Elf, input: &[u8], window: usize, words: bool) -> (Wind
             break;
         }
     }
-    let end = if words {
-        RunEnd::Words(fast.take_word_history_final().expect("the run's end"))
-    } else {
-        RunEnd::Bytes(fast.take_history_final().expect("the run's end"))
-    };
+    let end = RunEnd::Words(fast.take_word_history_final().expect("the run's end"));
     (last.expect("a window"), end)
 }
 
@@ -115,14 +101,14 @@ fn the_hoisted_final_state_is_the_final_state() {
         let program = program(name);
         for input in [Vec::new(), (0..300u32).map(|i| i as u8).collect()] {
             let image = build_initial_image_paged(&program, &input);
-            for words in [false, true] {
+            {
                 for window in [7, 33, 1 << 20] {
                     for lean in [false, true] {
                         let what = format!(
-                            "{name}, {} input bytes, words {words}, window {window}, lean {lean}",
+                            "{name}, {} input bytes, window {window}, lean {lean}",
                             input.len()
                         );
-                        let (history, end) = last_window(&program, &input, window, words);
+                        let (history, end) = last_window(&program, &input, window);
                         let (want, _) = finish_state(&end, &history, &image, lean);
                         let (got, _) = finish_state_hoisted(
                             &end,
@@ -163,7 +149,7 @@ fn a_setup_state_not_the_images_is_refused() {
     let _turn = turn();
     let program = program("fused_mem_cases");
     let image = build_initial_image_paged(&program, &[]);
-    let (history, end) = last_window(&program, &[], 33, true);
+    let (history, end) = last_window(&program, &[], 33);
     let set: std::collections::HashSet<u64> = image.iter().map(|(addr, _)| addr).collect();
     let first = image.page_bases().next().expect("an image page");
     let unset = (first..)
@@ -198,55 +184,36 @@ fn a_setup_state_not_the_images_is_refused() {
 }
 
 /// `program` on `input` built in record mode by windows of `window` cycles
-/// on `walkers` threads, from the byte history or (`words`, the word memory
-/// format) the word history, the builder's parts `hoist`.
+/// on `walkers` threads, from the word history (the word memory format), the
+/// builder's parts `hoist`.
 fn record_build(
     program: &Elf,
     input: &[u8],
     window: usize,
     walkers: usize,
-    words: bool,
     hoist: HostHoist,
 ) -> Result<Traces, Error> {
     let max_rows = MaxRowsConfig::small();
     let mut builder =
         WindowedTraceBuilder::new_with(program, input, &max_rows, hoist)?.drop_streamed_ops()?;
-    if words {
-        builder = builder
-            .register_format(RegisterFormat::InRow)?
-            .memw_aligned_order(MemwAlignedOrder::Limbs)?
-            .keccak_rnd_form(crate::block_whir::BlockFormat::production().keccak_rnd)
-            .ecdas_form(crate::block_whir::BlockFormat::production().ecdas)
-            .memory_format(MemoryFormat::Words)?
-            .light_walk(2)?;
-    }
+    builder = builder
+        .register_format(RegisterFormat::InRow)?
+        .keccak_rnd_form(crate::block_whir::BlockFormat::production().keccak_rnd)
+        .ecdas_form(crate::block_whir::BlockFormat::production().ecdas)
+        .light_walk(2)?;
     let (tx, rx) = std::sync::mpsc::sync_channel::<ExecWindow>(2);
     let mut chunks = Vec::new();
     let report = std::thread::scope(|scope| {
         scope.spawn(move || {
             let mut fast = FastExecutor::new(program, input.to_vec()).expect("the fast engine");
-            if words {
-                fast.enable_word_history().expect("the word history");
-            } else {
-                fast.enable_history().expect("the history");
-            }
+            fast.enable_word_history().expect("the word history");
             loop {
-                let next = if words {
-                    fast.resume_word_history(window).expect("the run")
-                } else {
-                    fast.resume_history(window).expect("the run")
-                };
+                let next = fast.resume_word_history(window).expect("the run");
                 let Some((logs, history)) = next else {
                     break;
                 };
                 let last = (fast.pc() == 0)
-                    .then(|| {
-                        if words {
-                            fast.take_word_history_final().map(RunEnd::boxed_words)
-                        } else {
-                            fast.take_history_final().map(RunEnd::boxed)
-                        }
-                    })
+                    .then(|| fast.take_word_history_final().map(RunEnd::boxed_words))
                     .flatten();
                 let sent = tx.send(ExecWindow {
                     logs: Arc::new(logs),
@@ -296,10 +263,10 @@ fn record_mode_with_the_state_hoisted_builds_the_same_tables(name: &str) {
             .expect("the executor starts")
             .run()
             .expect("the program runs");
-        for words in [false, true] {
+        {
             for (window, walkers) in [(7, 1), (33, 3)] {
                 let what = format!(
-                    "{name}, {} input bytes, words {words}, window {window}, {walkers} walkers",
+                    "{name}, {} input bytes, window {window}, {walkers} walkers",
                     input.len()
                 );
                 let _ = calls::take_states();
@@ -308,13 +275,12 @@ fn record_mode_with_the_state_hoisted_builds_the_same_tables(name: &str) {
                     &input,
                     window,
                     walkers,
-                    words,
                     HostHoist::none().counted(),
                 )
                 .unwrap_or_else(|e| panic!("{what}: {e:?}"));
                 assert_eq!(calls::take_states(), 0, "{what}: off never hoists");
                 for hoist in [state, HostHoist::all().counted()] {
-                    let got = record_build(&program, &input, window, walkers, words, hoist)
+                    let got = record_build(&program, &input, window, walkers, hoist)
                         .unwrap_or_else(|e| panic!("{what}, {hoist:?}: {e:?}"));
                     assert_eq!(calls::take_states(), 1, "{what}, {hoist:?}: built once");
                     same_traces(&want, &got);

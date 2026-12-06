@@ -5924,11 +5924,7 @@ struct RecordsUp<'a> {
     /// ([`crate::records::Records::register_words`]), its whole rows as the
     /// card's struct, and its host decode.
     words: Option<WordsUp<'a>>,
-    aligned: Vec<&'a [math_cuda::fill::AlignedRowC]>,
-    loads: Vec<&'a [math_cuda::fill::LoadOpC]>,
-    stores: Vec<&'a [math_cuda::fill::StoreOpC]>,
     shifts: Vec<&'a [math_cuda::fill::ShiftOpC]>,
-    memws: Vec<&'a [math_cuda::fill::MemwOpC]>,
 }
 
 #[cfg(feature = "cuda")]
@@ -5936,12 +5932,8 @@ impl<'a> RecordsUp<'a> {
     /// `records`' pieces as the card's structs; `None` when a CPU table's
     /// DECODE rows cannot go up.
     fn of(records: &'a crate::records::Records) -> Option<Self> {
-        use crate::records::{
-            AlignedRow, CpuLog, CpuSide, LoadOp, MemwOp, RecordsFill, RegisterRow, ShiftOp, StoreOp,
-        };
-        use math_cuda::fill::{
-            AlignedRowC, CpuSideC, LoadOpC, LogC, MemwOpC, RegRowC, ShiftOpC, StoreOpC,
-        };
+        use crate::records::{CpuLog, CpuSide, RecordsFill, RegisterRow, ShiftOp};
+        use math_cuda::fill::{CpuSideC, LogC, RegRowC, ShiftOpC};
         const _: () = {
             use std::mem::{align_of, offset_of, size_of};
             assert!(size_of::<CpuSide>() == size_of::<CpuSideC>());
@@ -5957,36 +5949,12 @@ impl<'a> RecordsUp<'a> {
             assert!(offset_of!(RegisterRow, address) == offset_of!(RegRowC, address));
             assert!(offset_of!(RegisterRow, is_read) == offset_of!(RegRowC, is_read));
             assert!(offset_of!(RegisterRow, pad) == offset_of!(RegRowC, pad));
-            assert!(size_of::<AlignedRow>() == size_of::<AlignedRowC>());
-            assert!(align_of::<AlignedRow>() == align_of::<AlignedRowC>());
-            assert!(offset_of!(AlignedRow, old) == offset_of!(AlignedRowC, old));
-            assert!(offset_of!(AlignedRow, width) == offset_of!(AlignedRowC, width));
-            assert!(offset_of!(AlignedRow, is_read) == offset_of!(AlignedRowC, is_read));
-            assert!(offset_of!(AlignedRow, is_register) == offset_of!(AlignedRowC, is_register));
-            assert!(offset_of!(AlignedRow, limbs) == offset_of!(AlignedRowC, limbs));
-            assert!(size_of::<LoadOp>() == size_of::<LoadOpC>());
-            assert!(align_of::<LoadOp>() == align_of::<LoadOpC>());
-            assert!(offset_of!(LoadOp, width) == offset_of!(LoadOpC, width));
-            assert!(offset_of!(LoadOp, signed) == offset_of!(LoadOpC, is_signed));
-            assert!(offset_of!(LoadOp, res) == offset_of!(LoadOpC, res));
-            assert!(size_of::<StoreOp>() == size_of::<StoreOpC>());
-            assert!(align_of::<StoreOp>() == align_of::<StoreOpC>());
-            assert!(offset_of!(StoreOp, value) == offset_of!(StoreOpC, value));
-            assert!(offset_of!(StoreOp, write2) == offset_of!(StoreOpC, write2));
-            assert!(offset_of!(StoreOp, write8) == offset_of!(StoreOpC, write8));
             assert!(size_of::<ShiftOp>() == size_of::<ShiftOpC>());
             assert!(align_of::<ShiftOp>() == align_of::<ShiftOpC>());
             assert!(offset_of!(ShiftOp, in_halves) == offset_of!(ShiftOpC, in_halves));
             assert!(offset_of!(ShiftOp, shift) == offset_of!(ShiftOpC, shift));
             assert!(offset_of!(ShiftOp, signed) == offset_of!(ShiftOpC, is_signed));
             assert!(offset_of!(ShiftOp, word_instr) == offset_of!(ShiftOpC, word_instr));
-            assert!(size_of::<MemwOp>() == size_of::<MemwOpC>());
-            assert!(align_of::<MemwOp>() == align_of::<MemwOpC>());
-            assert!(offset_of!(MemwOp, old_timestamp) == offset_of!(MemwOpC, old_timestamp));
-            assert!(offset_of!(MemwOp, value) == offset_of!(MemwOpC, value));
-            assert!(offset_of!(MemwOp, old) == offset_of!(MemwOpC, old));
-            assert!(offset_of!(MemwOp, is_register) == offset_of!(MemwOpC, is_register));
-            assert!(offset_of!(MemwOp, is_read) == offset_of!(MemwOpC, is_read));
         };
         /// `pieces` read as the card's struct `C`.
         ///
@@ -6032,11 +6000,7 @@ impl<'a> RecordsUp<'a> {
                 sides: Vec::new(),
                 registers: Vec::new(),
                 words: Some((w.words, whole, w.whole_base, decode)),
-                aligned: Vec::new(),
-                loads: Vec::new(),
-                stores: Vec::new(),
                 shifts: Vec::new(),
-                memws: Vec::new(),
             });
         }
         let fill = records.fill();
@@ -6050,11 +6014,7 @@ impl<'a> RecordsUp<'a> {
             sides: Vec::new(),
             registers: Vec::new(),
             words: None,
-            aligned: Vec::new(),
-            loads: Vec::new(),
-            stores: Vec::new(),
             shifts: Vec::new(),
-            memws: Vec::new(),
         };
         match &fill {
             RecordsFill::KeccakRnd { .. }
@@ -6077,13 +6037,7 @@ impl<'a> RecordsUp<'a> {
             RecordsFill::MemwR { rows } => {
                 up.registers = unsafe { cast::<RegisterRow, RegRowC>(rows) }
             }
-            RecordsFill::MemwA { rows } => {
-                up.aligned = unsafe { cast::<AlignedRow, AlignedRowC>(rows) }
-            }
-            RecordsFill::Load { ops } => up.loads = unsafe { cast::<LoadOp, LoadOpC>(ops) },
-            RecordsFill::Store { ops } => up.stores = unsafe { cast::<StoreOp, StoreOpC>(ops) },
             RecordsFill::Shift { ops } => up.shifts = unsafe { cast::<ShiftOp, ShiftOpC>(ops) },
-            RecordsFill::Memw { ops } => up.memws = unsafe { cast::<MemwOp, MemwOpC>(ops) },
         }
         up.fill = fill;
         Some(up)
@@ -6212,24 +6166,8 @@ fn records_input<'a>(up: &'a RecordsUp<'a>) -> Option<math_cuda::fill::RecordsIn
             records: &up.registers,
             rows: up.rows,
         },
-        RecordsFill::MemwA { .. } => RecordsInput::MemwA {
-            records: &up.aligned,
-            rows: up.rows,
-        },
-        RecordsFill::Load { .. } => RecordsInput::Load {
-            records: &up.loads,
-            rows: up.rows,
-        },
-        RecordsFill::Store { .. } => RecordsInput::Store {
-            records: &up.stores,
-            rows: up.rows,
-        },
         RecordsFill::Shift { .. } => RecordsInput::Shift {
             records: &up.shifts,
-            rows: up.rows,
-        },
-        RecordsFill::Memw { .. } => RecordsInput::Memw {
-            records: &up.memws,
             rows: up.rows,
         },
         RecordsFill::B3lRound { ops, skip } => {

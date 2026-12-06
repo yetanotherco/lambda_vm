@@ -841,7 +841,6 @@ impl BlockOptions {
             && self.drop_streamed_ops
             && matches!(self.narrow, multilinear_block::Narrowing::CARD)
             && format.zf.base == BaseFormat::B3_WHIR
-            && format.memory == crate::tables::fused_memory::MemoryFormat::Words
             && !multilinear::gpu::two_card_split_on()
             && !multilinear::gpu::two_card_levels_on()
             && !multilinear::gpu::two_card_openings()
@@ -1183,16 +1182,7 @@ pub(crate) struct CardFill {
 
 impl CardFill {
     /// The families the card fills.
-    const NAMES: [&'static str; 8] = [
-        "keccak_rnd",
-        "cpu",
-        "memw_r",
-        "memw_a",
-        "load",
-        "store",
-        "memw",
-        "shift",
-    ];
+    const NAMES: [&'static str; 4] = ["keccak_rnd", "cpu", "memw_r", "shift"];
 
     /// Every family.
     const EVERY: Self = Self {
@@ -1223,17 +1213,12 @@ impl CardFill {
     }
 
     /// Each family's flag, in [`Self::NAMES`] order.
-    fn flags(&mut self) -> [&mut bool; 8] {
-        let rows = &mut self.rows;
+    fn flags(&mut self) -> [&mut bool; 4] {
         [
             &mut self.keccak_rnd,
             &mut self.cpu,
             &mut self.memw_r,
-            &mut rows.memw_a,
-            &mut rows.load,
-            &mut rows.store,
-            &mut rows.memw,
-            &mut rows.shift,
+            &mut self.rows.shift,
         ]
     }
 
@@ -1568,21 +1553,15 @@ pub struct BlockWhirProof<L = ()> {
     /// verifier refuses unless `[0, 0]` ([`fused_tables`]).
     pub fused_memory: [u64; 2],
     /// The word memory format's tables: how many of each family
-    /// ([`WORD_TABLES`]) the block holds, after STORE's place in
-    /// [`VmAirs::air_refs`] order. Absorbed into the statement under
-    /// [`MemoryFormat::Words`](crate::tables::fused_memory::MemoryFormat::Words)
-    /// alone; under any other format the verifier refuses any but all zero
-    /// ([`word_counts_under`]). After every field that came before it, so a
-    /// split or fused proof archives those as it did with these counts after
-    /// them; the call tables and the local part follow.
+    /// ([`WORD_TABLES`]) the block holds, after BYTEWISE's in
+    /// [`VmAirs::air_refs`] order, absorbed into the statement after the table
+    /// counts ([`fused_statement_words`]). The call tables and the local part
+    /// follow.
     pub word_memory: [u64; 7],
     /// The call tables the block holds ([`crate::call_tables`]): `[id,
     /// tables]` a kind, in increasing order of id, after CPU32's tables in
     /// [`VmAirs::air_refs`] order. Absorbed into the statement after the word
-    /// counts under
-    /// [`MemoryFormat::Words`](crate::tables::fused_memory::MemoryFormat::Words)
-    /// alone; under any other format the verifier refuses a non-empty list
-    /// ([`crate::call_tables::call_tables_under`]).
+    /// counts ([`crate::call_tables::call_tables_of`]).
     pub call_tables: Vec<[u64; 2]>,
     /// Local lookups' messages ([`LocalPart`]): `()` in today's format, which
     /// archives as nothing, so today's proof keeps its bytes.
@@ -2047,15 +2026,12 @@ fn resolve_exec_stream(asked: Option<bool>, fits: Result<(), Error>) -> Result<b
 /// executor's logs). Never silently another mode.
 fn refuse_lean_stream(
     history: bool,
-    word_history: bool,
     light_walk: u8,
     shadow: bool,
     history_check: usize,
 ) -> Result<(), Error> {
     let why = if !history {
         "record mode (LAMBDA_VM_EXEC_HISTORY on the fast engine, with walkers)"
-    } else if !word_history {
-        "the word memory format"
     } else if light_walk == 0 {
         "the light walk (LAMBDA_VM_LIGHT_WALK 1 or 2)"
     } else if shadow {
@@ -2452,10 +2428,7 @@ impl BlockStamps {
                  filled on the host · MEMW_R chunks {} as records, {} filled on the host · \
                  streamed records {:.2} GiB · room ran out at {} · CPU logs out of step {} · \
                  card upload (timed) packed {widens} tables {widen_s:.3} s, records {fills} \
-                 tables {fill_s:.3} s · MEMW_A chunks {} as records, {} filled on the host · \
-                 LOAD chunks {} as records, {} filled on the host · STORE chunks {} as records, \
-                 {} filled on the host · MEMW chunks {} as records, {} filled on the host · \
-                 SHIFT chunks {} as records, {} filled on the host\n",
+                 tables {fill_s:.3} s · SHIFT chunks {} as records, {} filled on the host\n",
                 l.records_rest.0,
                 l.records_rest.1 as f64 / (1u64 << 20) as f64,
                 self.records_fills.0,
@@ -2470,14 +2443,6 @@ impl BlockStamps {
                         "{table:?}[{index}]"
                     )),
                 c.out_of_step,
-                c.memw_a[0],
-                c.memw_a[1],
-                c.load[0],
-                c.load[1],
-                c.store[0],
-                c.store[1],
-                c.memw[0],
-                c.memw[1],
                 c.shift[0],
                 c.shift[1],
             ));
@@ -3021,10 +2986,8 @@ pub(crate) fn check_residual_rows(
     Ok(())
 }
 
-/// The word the statement of a block under the word memory format absorbs
-/// right after the table counts: the format named in the transcript, so no
-/// statement of the split format (which absorbs nothing there) shares its
-/// bytes.
+/// The word the statement of a block absorbs right after the table counts:
+/// the word memory format named in the transcript.
 pub(crate) const WORD_MEMORY_WORD: u64 = u64::from_le_bytes(*b"MEMWORDS");
 
 /// The word memory format's table families, in [`VmAirs::air_refs`] order
@@ -3033,120 +2996,65 @@ pub(crate) const WORD_MEMORY_WORD: u64 = u64::from_le_bytes(*b"MEMWORDS");
 /// the block prover sees it too).
 pub use crate::tables::word_cpu::WORD_TABLES;
 
-/// What a block's statement absorbs right after the table counts under
-/// `memory`: nothing under the split format (the statement as it always
-/// was); under the word format [`WORD_MEMORY_WORD`] and each word family's count
-/// (`words`, [`BlockWhirProof::word_memory`]), then the call tables
-/// (`calls`, [`BlockWhirProof::call_tables`]:
-/// [`crate::call_tables::statement_words`], two words when there are none).
-pub(crate) fn fused_statement_words(
-    memory: crate::tables::fused_memory::MemoryFormat,
-    words: [u64; 7],
-    calls: &[[u64; 2]],
-) -> Vec<u64> {
-    match memory {
-        crate::tables::fused_memory::MemoryFormat::Split => Vec::new(),
-        crate::tables::fused_memory::MemoryFormat::Words => {
-            #[cfg(test)]
-            if STATEMENT_BEFORE_CALL_TABLES.with(std::cell::Cell::get) {
-                return std::iter::once(WORD_MEMORY_WORD).chain(words).collect();
-            }
-            std::iter::once(WORD_MEMORY_WORD)
-                .chain(words)
-                .chain(crate::call_tables::statement_words(calls))
-                .collect()
-        }
-    }
-}
-
-/// The word tables a block states under `memory`: under the word format the
-/// counts, each family's; under any other format none, and any other count is
-/// refused (it is absorbed nowhere, so no value of it may ride in a proof).
-pub(crate) fn word_counts_under(
-    memory: crate::tables::fused_memory::MemoryFormat,
-    stated: [u64; 7],
-) -> Result<[usize; 7], Error> {
+/// What a block's statement absorbs right after the table counts:
+/// [`WORD_MEMORY_WORD`] and each word family's count (`words`,
+/// [`BlockWhirProof::word_memory`]), then the call tables (`calls`,
+/// [`BlockWhirProof::call_tables`]: [`crate::call_tables::statement_words`],
+/// two words when there are none).
+pub(crate) fn fused_statement_words(words: [u64; 7], calls: &[[u64; 2]]) -> Vec<u64> {
     #[cfg(test)]
-    if memory != crate::tables::fused_memory::MemoryFormat::Words
-        && WORD_COUNTS_UNCHECKED.with(std::cell::Cell::get)
-    {
-        return Ok([0; 7]);
+    if STATEMENT_BEFORE_CALL_TABLES.with(std::cell::Cell::get) {
+        return std::iter::once(WORD_MEMORY_WORD).chain(words).collect();
     }
-    match memory {
-        crate::tables::fused_memory::MemoryFormat::Words => {
-            let mut counts = [0usize; 7];
-            for (count, &n) in counts.iter_mut().zip(&stated) {
-                *count = usize::try_from(n).map_err(|_| {
-                    Error::InvalidTableCounts(format!("{n} word tables do not fit a usize"))
-                })?;
-            }
-            Ok(counts)
-        }
-        _ if stated == [0; 7] => Ok([0; 7]),
-        other => Err(Error::InvalidTableCounts(format!(
-            "the {other:?} memory format states no word table, not {stated:?}"
-        ))),
-    }
+    std::iter::once(WORD_MEMORY_WORD)
+        .chain(words)
+        .chain(crate::call_tables::statement_words(calls))
+        .collect()
 }
 
-/// The retired fused memory tables (MEM_LOAD, MEM_STORE) a block states:
-/// none under any format ([`fused_tables_under`]).
-pub fn fused_tables(format: &BlockFormat, stated: [u64; 2]) -> Result<(), Error> {
-    fused_tables_under(format.memory, stated)
+/// The word tables a block states: each family's count.
+pub(crate) fn stated_word_counts(stated: [u64; 7]) -> Result<[usize; 7], Error> {
+    let mut counts = [0usize; 7];
+    for (count, &n) in counts.iter_mut().zip(&stated) {
+        *count = usize::try_from(n).map_err(|_| {
+            Error::InvalidTableCounts(format!("{n} word tables do not fit a usize"))
+        })?;
+    }
+    Ok(counts)
 }
 
-/// Refuses any but `[0, 0]` retired fused memory tables (the pair is absorbed
-/// nowhere, so no value of it may ride in a proof), naming `memory`.
-pub(crate) fn fused_tables_under(
-    memory: crate::tables::fused_memory::MemoryFormat,
-    stated: [u64; 2],
-) -> Result<(), Error> {
+/// Refuses any but `[0, 0]` retired fused memory tables (MEM_LOAD,
+/// MEM_STORE): the pair is absorbed nowhere, so no value of it may ride in a
+/// proof.
+pub fn fused_tables(stated: [u64; 2]) -> Result<(), Error> {
     if stated == [0, 0] {
         return Ok(());
     }
-    Err(Error::InvalidTableCounts(match memory {
-        crate::tables::fused_memory::MemoryFormat::Split => {
-            format!("the split memory format states no fused table, not {stated:?}")
-        }
-        crate::tables::fused_memory::MemoryFormat::Words => {
-            format!("the word memory format states no fused table, not {stated:?}")
-        }
-    }))
+    Err(Error::InvalidTableCounts(format!(
+        "the word memory format states no fused table, not {stated:?}"
+    )))
 }
 
 /// The tables the word memory format retires, by name: their counts in a
-/// statement under it.
-fn retired_counts(counts: &TableCounts, fused: [u64; 2]) -> [(&'static str, u64); 6] {
+/// statement.
+fn retired_counts(counts: &TableCounts) -> [(&'static str, u64); 4] {
     [
         ("LOAD", counts.load as u64),
         ("STORE", counts.store as u64),
         ("MEMW", counts.memw as u64),
         ("MEMW_A", counts.memw_aligned as u64),
-        ("MEM_LOAD", fused[0]),
-        ("MEM_STORE", fused[1]),
     ]
 }
 
-/// Under the word memory format, refuses a statement that states any table
-/// the format retires: LOAD, STORE, MEMW, MEMW_A (`counts`), MEM_LOAD or
-/// MEM_STORE (`fused`). Their byte tokens would be a second memory beside the
-/// words, which nothing ties to it. Under any other format, nothing to check.
-pub(crate) fn word_tables_under(
-    memory: crate::tables::fused_memory::MemoryFormat,
-    counts: &TableCounts,
-    fused: [u64; 2],
-) -> Result<(), Error> {
-    if memory != crate::tables::fused_memory::MemoryFormat::Words {
-        return Ok(());
-    }
+/// Refuses a statement that states any table the word memory format retires:
+/// LOAD, STORE, MEMW, MEMW_A. Their byte tokens would be a second memory
+/// beside the words, which nothing ties to it.
+pub(crate) fn retired_tables(counts: &TableCounts) -> Result<(), Error> {
     #[cfg(test)]
     if RETIRED_COUNTS_UNCHECKED.with(std::cell::Cell::get) {
         return Ok(());
     }
-    match retired_counts(counts, fused)
-        .into_iter()
-        .find(|&(_, n)| n != 0)
-    {
+    match retired_counts(counts).into_iter().find(|&(_, n)| n != 0) {
         Some((table, n)) => Err(Error::InvalidTableCounts(format!(
             "the word memory format states no {table} table, not {n}"
         ))),
@@ -3200,23 +3108,15 @@ fn chip_counts(counts: &TableCounts, _words: [u64; 7]) -> [(&'static str, u64); 
     ]
 }
 
-/// Under the word memory format, refuses a statement that states a table of
-/// a chip the format takes no call of yet: IS_WH (KECCAK's permute mode),
-/// BLAKE3, ECSM, HINT. Those chips still read and write
-/// memory by byte messages, which nothing receives under the word format: a
-/// block that calls one is not provable under it, and the verifier says so
-/// by its counts instead of leaving it to the bus. COPY's tables (COPY_W's),
-/// KECCAK's (KECCAK_W's) and its round chip's, ECREC's (ECREC_W's) and
-/// ECDAS's, and MEMW_W's, which takes their word messages, are the format's.
-/// Under any other format, nothing to check.
-pub(crate) fn chip_tables_under(
-    memory: crate::tables::fused_memory::MemoryFormat,
-    counts: &TableCounts,
-    words: [u64; 7],
-) -> Result<(), Error> {
-    if memory != crate::tables::fused_memory::MemoryFormat::Words {
-        return Ok(());
-    }
+/// Refuses a statement that states a table of a chip the word memory format
+/// takes no call of yet: IS_WH (KECCAK's permute mode), BLAKE3, ECSM, HINT.
+/// Those chips still read and write memory by byte messages, which nothing
+/// receives under the word format: a block that calls one is not provable
+/// under it, and the verifier says so by its counts instead of leaving it to
+/// the bus. COPY's tables (COPY_W's), KECCAK's (KECCAK_W's) and its round
+/// chip's, ECREC's (ECREC_W's) and ECDAS's, and MEMW_W's, which takes their
+/// word messages, are the format's.
+pub(crate) fn chip_tables(counts: &TableCounts, words: [u64; 7]) -> Result<(), Error> {
     #[cfg(test)]
     if CHIP_COUNTS_UNCHECKED.with(std::cell::Cell::get) {
         return Ok(());
@@ -3349,16 +3249,12 @@ pub(crate) fn check_call_heights<'a>(
 
 #[cfg(test)]
 thread_local! {
-    /// Test only: on this thread, a split or fused verifier reads no word
-    /// count ([`word_counts_under`]'s refusal taken out, a control mutant).
-    pub(crate) static WORD_COUNTS_UNCHECKED: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
     /// Test only: on this thread, the word format takes any chip's table
-    /// ([`chip_tables_under`]'s refusal taken out, a control mutant).
+    /// ([`chip_tables`]' refusal taken out, a control mutant).
     pub(crate) static CHIP_COUNTS_UNCHECKED: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
     /// Test only: on this thread, the word format takes the tables it retires
-    /// ([`word_tables_under`]'s refusal taken out, a control mutant).
+    /// ([`retired_tables`]' refusal taken out, a control mutant).
     pub(crate) static RETIRED_COUNTS_UNCHECKED: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
     /// Test only: on this thread, every page with initial data is settled by
@@ -3854,14 +3750,9 @@ pub(crate) fn prepared_tables(
     let first_page = first_page_index(airs)?;
     let decode = decode_table_index(&refs)?;
     let mut tables = vec![(decode, refs[decode].precomputed_columns())];
-    // Under the word memory format the page tables are PAGE_W's: a word a
-    // row, its preprocessed columns `OFFSET` and the initial word's halves.
-    let words = format.memory == crate::tables::fused_memory::MemoryFormat::Words;
-    let num_vars = if words {
-        crate::tables::page_w::NUM_VARS
-    } else {
-        crate::genesis::PAGE_NUM_VARS
-    };
+    // The page tables are PAGE_W's: a word a row, its preprocessed columns
+    // `OFFSET` and the initial word's halves.
+    let num_vars = crate::tables::page_w::NUM_VARS;
     // The rule reads the pages, never the tables: the page count it is
     // charged at and each page's candidacy are the same at any page run.
     let plan = crate::genesis::genesis_stack_plan(page_configs, 0, num_vars);
@@ -3886,12 +3777,7 @@ pub(crate) fn prepared_tables(
                     route.page_base
                 ))
             })?;
-        let config = &page_configs[page];
-        let columns = if words {
-            crate::tables::page_w::preprocessed_columns(config)
-        } else {
-            crate::tables::page::preprocessed_columns(config)
-        };
+        let columns = crate::tables::page_w::preprocessed_columns(&page_configs[page]);
         tables.push((first_page + table, columns));
     }
     tables.sort_by_key(|&(table, _)| table);
@@ -3913,22 +3799,6 @@ pub(crate) fn first_page_index(airs: &VmAirs) -> Result<usize, Error> {
             })
             .ok_or_else(|| Error::Prover("the page tables are not in the AIR set".into())),
         None => Ok(refs.len()),
-    }
-}
-
-/// The pages [`block_airs`] builds a PAGE AIR for under `memory`: under the
-/// word memory format none, its page tables
-/// ([`VmAirs::with_word_memory_at`]) built straight from the page list in
-/// their place, so a stated page table costs one AIR at any page run; under any
-/// other format every listed page.
-pub(crate) fn page_air_pages(
-    memory: crate::tables::fused_memory::MemoryFormat,
-    page_configs: &[crate::tables::page::PageConfig],
-) -> &[crate::tables::page::PageConfig] {
-    if memory == crate::tables::fused_memory::MemoryFormat::Words {
-        &[]
-    } else {
-        page_configs
     }
 }
 
@@ -4419,13 +4289,10 @@ pub(crate) struct Deviations {
     /// The host's memory target, in bytes, instead of the machine's
     /// ([`memory_target_bytes`]): 0 makes the `auto` rule want every table out.
     pub memory_target: Option<u64>,
-    /// On the whole-run path, the traces edited after their cuts and before
-    /// the proof, as a prover of other tables would.
-    #[cfg(test)]
-    pub tamper_traces: Option<fn(&mut Traces)>,
-    /// On the whole-run path, the tables committed without the prover's own
-    /// check of their preprocessed columns against the program's, so a table
-    /// whose program columns were edited reaches the verifier.
+    /// On the fixed-traces path ([`prove_traces`]), the tables committed
+    /// without the prover's own check of their preprocessed columns against
+    /// the program's, so a table whose program columns were edited reaches
+    /// the verifier.
     #[cfg(test)]
     pub unchecked_preprocessed: bool,
     /// Whether the card fills KECCAK_RND from its records, instead of the
@@ -4937,20 +4804,17 @@ fn verify_cluster_base(
     Ok(())
 }
 
-/// Refuses a block format no prove makes a proof under: the word memory
-/// format under any register format but the in-row one (the 32-bit token
-/// format sends some register accesses to MEMW and MEMW_A, which the word
-/// format retires). The prover's alone: a verifier reads any statement under
-/// the format and refuses, by its counts, the tables it retires.
+/// Refuses a block format no prove makes a proof under: any register format
+/// but the in-row one (the 32-bit token format sends some register accesses
+/// to MEMW and MEMW_A, which the word memory format retires). The prover's
+/// alone: a verifier reads any statement under the format and refuses, by
+/// its counts, the tables it retires.
 pub(crate) fn refuse_unprovable(format: &BlockFormat) -> Result<(), Error> {
-    match (format.memory, format.registers) {
-        (
-            crate::tables::fused_memory::MemoryFormat::Words,
-            crate::tables::register::RegisterFormat::Tokens32,
-        ) => Err(Error::Prover(
+    match format.registers {
+        crate::tables::register::RegisterFormat::Tokens32 => Err(Error::Prover(
             "the word memory format needs the in-row register format".to_string(),
         )),
-        _ => Ok(()),
+        crate::tables::register::RegisterFormat::InRow => Ok(()),
     }
 }
 
@@ -4979,7 +4843,7 @@ pub(crate) fn check_memory_format(format: &BlockFormat) -> Result<(), Error> {
 pub(crate) fn max_block_pages(page_tables: usize, format: &BlockFormat) -> usize {
     let run = u32::from(
         format
-            .page_runs()
+            .page_run_log2
             .min(crate::tables::page_w::MAX_PAGE_RUN_LOG2),
     );
     page_tables.saturating_mul(1usize << run)
@@ -4987,15 +4851,14 @@ pub(crate) fn max_block_pages(page_tables: usize, format: &BlockFormat) -> usize
 
 /// The block's page tables under `format`
 /// ([`page_tables`](crate::tables::page_w::page_tables) of `page_configs` at
-/// the format's page runs, [`BlockFormat::page_runs`]: the word memory
-/// format's alone, one table a page under any other). The prover's AIR set and
-/// the verifier's both cut their pages here.
+/// the format's page runs, [`BlockFormat::page_run_log2`]). The prover's AIR
+/// set and the verifier's both cut their pages here.
 pub(crate) fn block_page_tables(
     page_configs: &[crate::tables::page::PageConfig],
     format: &BlockFormat,
 ) -> Result<Vec<crate::tables::page_w::PageTable>, Error> {
     check_memory_format(format)?;
-    crate::tables::page_w::page_tables(page_configs, format.page_runs()).map_err(Error::Prover)
+    crate::tables::page_w::page_tables(page_configs, format.page_run_log2).map_err(Error::Prover)
 }
 
 /// [`prove_block_whir_inner`] once the pool is locked.
@@ -5018,22 +4881,6 @@ fn prove_block_whir_body(
     let program = Elf::load(elf_bytes).map_err(|e| Error::ElfLoad(format!("{e}")))?;
 
     let Some(window_log2) = options.window_log2 else {
-        // The whole-run build is the tests' oracle for the windowed one; the
-        // library proves windowed only (`BlockOptions::production`).
-        #[cfg(test)]
-        return prove_whole_run(
-            &program,
-            elf_bytes,
-            private_inputs,
-            proof_options,
-            format,
-            options,
-            deviations,
-            inproc,
-            on_statement,
-            stamps,
-        );
-        #[cfg(not(test))]
         return Err(Error::Prover(
             "the block prover needs the windowed build (`window_log2`)".into(),
         ));
@@ -5054,130 +4901,6 @@ fn prove_block_whir_body(
         &mut stamps,
     )?;
     Ok((proof, stamps))
-}
-
-/// The whole-run build: the classic trace builder over the whole run, then
-/// [`prove_traces_with_cluster`]. Test-only, the oracle the windowed build is
-/// compared with.
-#[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-fn prove_whole_run(
-    program: &Elf,
-    elf_bytes: &[u8],
-    private_inputs: &[u8],
-    proof_options: &ProofOptions,
-    format: &BlockFormat,
-    options: &BlockOptions,
-    deviations: &Deviations,
-    inproc: Option<multilinear_block::InprocWorkers>,
-    on_statement: StatementObserver<'_>,
-    mut stamps: BlockStamps,
-) -> Result<(BlockWhirProof<LocalArgues>, BlockStamps), Error> {
-    if inproc.is_some() {
-        return Err(Error::Prover(
-            "cluster witness replay needs the windowed build (`window_log2`)".into(),
-        ));
-    }
-    // The lean stream is the windowed build's: asked for, refused here,
-    // never ignored; unset, the whole-run build runs the full stream.
-    if deviations.exec_stream_lean.map_or_else(
-        || parse_exec_stream(cluster::tcp::setting(EXEC_STREAM_ENV).as_deref()),
-        |on| Ok(Some(on)),
-    )? == Some(true)
-    {
-        return Err(Error::Prover(format!(
-            "{EXEC_STREAM_ENV}=lean needs the windowed build (`window_log2`)"
-        )));
-    }
-    // The whole-run build counts BITWISE for KECCAK_RND's Full form alone.
-    if format.keccak_rnd != crate::tables::keccak_rnd::KeccakRndForm::Full {
-        return Err(Error::Prover(format!(
-            "KECCAK_RND's {:?} byte checks need the windowed build (`window_log2`)",
-            format.keccak_rnd
-        )));
-    }
-    // And lays MEMW_A out in the per-table STARK's form alone.
-    if format.memw_aligned != crate::tables::memw_aligned::MemwAlignedOrder::Lt {
-        return Err(Error::Prover(format!(
-            "MEMW_A's {:?} timestamp order needs the windowed build (`window_log2`)",
-            format.memw_aligned
-        )));
-    }
-    // And ECDAS in today's form alone.
-    if format.ecdas != crate::tables::ecdas::EcdasForm::Bytes {
-        return Err(Error::Prover(format!(
-            "ECDAS's {:?} relations need the windowed build (`window_log2`)",
-            format.ecdas
-        )));
-    }
-    // And the registers in today's format alone.
-    if format.registers != crate::tables::register::RegisterFormat::Tokens32 {
-        return Err(Error::Prover(format!(
-            "the {:?} register format needs the windowed build (`window_log2`)",
-            format.registers
-        )));
-    }
-    // And the memory in today's format alone.
-    if format.memory != crate::tables::fused_memory::MemoryFormat::Split {
-        return Err(Error::Prover(format!(
-            "the {:?} memory format needs the windowed build (`window_log2`)",
-            format.memory
-        )));
-    }
-
-    let t = Instant::now();
-    let result = executor::vm::execution::Executor::new(program, private_inputs.to_vec())
-        .map_err(|e| Error::Execution(format!("{e}")))?
-        .run()
-        .map_err(|e| Error::Execution(format!("{e}")))?;
-    stamps.execute = t.elapsed().as_secs_f64();
-
-    crate::tables::trace_builder::build_stamps::start();
-    let t = Instant::now();
-    let mut traces =
-        Traces::from_elf_and_logs(program, &result.logs, &options.max_rows, private_inputs)?;
-    drop(result);
-    stamps.build = t.elapsed().as_secs_f64();
-    stamps.build_marks = crate::tables::trace_builder::build_stamps::take();
-
-    let t = Instant::now();
-    let padding = CutPadding::LastTable;
-    split_keccak_rnd(
-        &mut traces,
-        options.keccak_rnd_rows_log2,
-        padding,
-        format.keccak_rnd,
-    )?;
-    split_ecdas(&mut traces, options.ecdas_rows_log2, padding, format.ecdas);
-    split_keccak(
-        &mut traces,
-        options.keccak_rows_log2,
-        padding,
-        format.memory,
-    );
-    split_ecsm(&mut traces, options.ecsm_rows_log2, padding);
-    split_copy(&mut traces, options.copy_rows_log2, padding, format.memory);
-    if deviations.omit_first_keccak_rnd && !traces.keccak_rnds.is_empty() {
-        traces.keccak_rnds.remove(0);
-    }
-    if let Some(tamper) = deviations.tamper_traces {
-        tamper(&mut traces);
-    }
-    stamps.prep = t.elapsed().as_secs_f64();
-    let proof = prove_traces_with_cluster(
-        program,
-        elf_bytes,
-        &mut traces,
-        proof_options,
-        format,
-        options,
-        deviations,
-        inproc,
-        true,
-        on_statement,
-        &mut stamps,
-    )?;
-    Ok((proof.with_local(Vec::new()), stamps))
 }
 
 /// Cuts every KECCAK_RND table into tables of at most `2^rows_log2` rows, as
@@ -5232,19 +4955,10 @@ pub(crate) fn split_ecdas(
 /// Cuts every KECCAK table into tables of at most `2^rows_log2` rows, as many
 /// as `padding` keeps ([`split_cut`]): a row is one whole permutation call, so
 /// a cut falls between calls ([`BLOCK_KECCAK_ROWS_LOG2`]).
-pub(crate) fn split_keccak(
-    traces: &mut Traces,
-    rows_log2: usize,
-    padding: CutPadding,
-    memory: crate::tables::fused_memory::MemoryFormat,
-) {
+pub(crate) fn split_keccak(traces: &mut Traces, rows_log2: usize, padding: CutPadding) {
     let rows = 1usize << rows_log2;
-    // Under the word memory format KECCAK's tables are KECCAK_W's.
-    let mu = if memory == crate::tables::fused_memory::MemoryFormat::Words {
-        crate::tables::keccak_w::cols::MU
-    } else {
-        crate::tables::keccak::cols::MU
-    };
+    // KECCAK's tables are KECCAK_W's.
+    let mu = crate::tables::keccak_w::cols::MU;
     traces.keccaks = std::mem::take(&mut traces.keccaks)
         .into_iter()
         .flat_map(|table| split_cut(table, rows, mu, padding))
@@ -5254,19 +4968,10 @@ pub(crate) fn split_keccak(
 /// Cuts every COPY table into tables of at most `2^rows_log2` rows, as many as
 /// `padding` keeps ([`split_cut`]): a cut may fall inside one call, whose rows
 /// chain through the CopyNext bus alone ([`BLOCK_COPY_ROWS_LOG2`]).
-pub(crate) fn split_copy(
-    traces: &mut Traces,
-    rows_log2: usize,
-    padding: CutPadding,
-    memory: crate::tables::fused_memory::MemoryFormat,
-) {
+pub(crate) fn split_copy(traces: &mut Traces, rows_log2: usize, padding: CutPadding) {
     let rows = 1usize << rows_log2;
-    // Under the word memory format COPY's tables are COPY_W's.
-    let mu = if memory == crate::tables::fused_memory::MemoryFormat::Words {
-        crate::tables::copy_w::cols::MU
-    } else {
-        crate::tables::copy::cols::MU
-    };
+    // COPY's tables are COPY_W's.
+    let mu = crate::tables::copy_w::cols::MU;
     traces.copies = std::mem::take(&mut traces.copies)
         .into_iter()
         .flat_map(|table| split_cut(table, rows, mu, padding))
@@ -5345,9 +5050,8 @@ fn prove_traces_with_cluster(
     let fused_memory = [0u64; 2];
     let words = traces.word_counts();
     let word_memory = words.map(|n| n as u64);
-    word_counts_under(format.memory, word_memory)?;
     let call_tables = traces.call_counts();
-    let calls = crate::call_tables::call_tables_under(format.memory, &call_tables)?;
+    let calls = crate::call_tables::call_tables_of(&call_tables)?;
     let runtime_page_ranges = traces.runtime_page_ranges();
     let num_private_input_pages = traces
         .page_configs
@@ -5365,22 +5069,18 @@ fn prove_traces_with_cluster(
     let mut airs = block_airs(
         program,
         proof_options,
-        page_air_pages(format.memory, &traces.page_configs),
         &table_counts,
         &inputs,
         format.keccak_rnd,
-        format.memw_aligned,
         format.registers,
         format.ecdas,
     );
-    if format.memory == crate::tables::fused_memory::MemoryFormat::Words {
-        airs.with_word_memory_at(
-            proof_options,
-            words,
-            &traces.page_configs,
-            format.page_runs(),
-        )?;
-    }
+    airs.with_word_memory_at(
+        proof_options,
+        words,
+        &traces.page_configs,
+        format.page_run_log2,
+    )?;
     airs.with_call_tables(proof_options, &calls)?;
     check_page_traces(&airs, traces.pages.len())?;
     check_table_count(airs.air_refs().len())?;
@@ -5436,15 +5136,8 @@ fn prove_traces_with_cluster(
             word_memory,
             call_tables: &call_tables,
         };
-        let replay = block_phase_b_statement(
-            inproc,
-            &mut transcript,
-            statement,
-            &tag,
-            elf_bytes,
-            &config,
-            format.memory,
-        )?;
+        let replay =
+            block_phase_b_statement(inproc, &mut transcript, statement, &tag, elf_bytes, &config)?;
         let t = Instant::now();
         let check_preprocessed = !deviations.unchecked_preprocessed;
         let (block, produced) = std::thread::scope(|scope| {
@@ -5653,12 +5346,8 @@ struct StreamAirs {
     registers: crate::tables::register::RegisterFormat,
     opts: ProofOptions,
     memw_register: crate::VmAir,
-    memw_aligned: crate::VmAir,
-    memw: crate::VmAir,
-    load: crate::VmAir,
     lt: crate::VmAir,
     shift: crate::VmAir,
-    store: crate::VmAir,
     keccak_rnd: crate::VmAir,
     /// The word families' AIRs ([`StreamTable::WORDS`]' order), for their
     /// streamed chunks.
@@ -5680,7 +5369,6 @@ impl StreamAirs {
         form: TraceForm,
         cpu_rows: usize,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm,
-        memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder,
         registers: crate::tables::register::RegisterFormat,
     ) -> Self {
         use crate::table_airs::*;
@@ -5702,12 +5390,8 @@ impl StreamAirs {
                 RegisterFormat::Tokens32 => Box::new(create_memw_register_air(opts)),
                 RegisterFormat::InRow => Box::new(create_register_residual_air(opts)),
             },
-            memw_aligned: Box::new(create_memw_aligned_air_for(opts, memw_aligned)),
-            memw: Box::new(create_memw_air(opts)),
-            load: Box::new(create_load_air(opts)),
             lt: Box::new(create_lt_air(opts)),
             shift: Box::new(create_shift_air(opts)),
-            store: Box::new(create_store_air(opts)),
             keccak_rnd: Box::new(create_keccak_rnd_air_for(opts, keccak_rnd)),
             words: [
                 Box::new(crate::table_airs::create_mem_load8_air(opts)),
@@ -5785,12 +5469,8 @@ impl StreamAirs {
         Some(match table {
             StreamTable::Cpu => return None,
             StreamTable::MemwRegister => self.memw_register.as_ref(),
-            StreamTable::MemwAligned => self.memw_aligned.as_ref(),
-            StreamTable::Memw => self.memw.as_ref(),
-            StreamTable::Load => self.load.as_ref(),
             StreamTable::Lt => self.lt.as_ref(),
             StreamTable::Shift => self.shift.as_ref(),
-            StreamTable::Store => self.store.as_ref(),
             StreamTable::KeccakRnd => self.keccak_rnd.as_ref(),
             word => self.words[word.word_family()?].as_ref(),
         })
@@ -5891,12 +5571,8 @@ fn stream_base(table: StreamTable) -> &'static str {
     match table {
         StreamTable::Cpu => "CPU",
         StreamTable::MemwRegister => "MEMW_R",
-        StreamTable::MemwAligned => "MEMW_A",
-        StreamTable::Memw => "MEMW",
-        StreamTable::Load => "LOAD",
         StreamTable::Lt => "LT",
         StreamTable::Shift => "SHIFT",
-        StreamTable::Store => "STORE",
         StreamTable::KeccakRnd => "KECCAK_RND",
         StreamTable::MemLoad8 => "MEM_LOAD8",
         StreamTable::MemStore8 => "MEM_STORE8",
@@ -7812,9 +7488,8 @@ fn lay_out_rest<'a>(
     let fused_memory = [0u64; 2];
     let words = traces.word_counts();
     let word_memory = words.map(|n| n as u64);
-    word_counts_under(format.memory, word_memory)?;
     let call_tables = traces.call_counts();
-    let calls = crate::call_tables::call_tables_under(format.memory, &call_tables)?;
+    let calls = crate::call_tables::call_tables_of(&call_tables)?;
     // A worker sending its counts at its finish waits for SHA256_K too when
     // its finish builds one.
     if let Some(early) = finish_counts.and_then(|job| job.counts_at_finish()) {
@@ -7839,17 +7514,13 @@ fn lay_out_rest<'a>(
         let mut airs = block_airs(
             program,
             opts,
-            page_air_pages(format.memory, &traces.page_configs),
             &table_counts,
             &inputs,
             format.keccak_rnd,
-            format.memw_aligned,
             format.registers,
             format.ecdas,
         );
-        if format.memory == crate::tables::fused_memory::MemoryFormat::Words {
-            built = airs.with_word_memory_at(opts, words, &traces.page_configs, format.page_runs());
-        }
+        built = airs.with_word_memory_at(opts, words, &traces.page_configs, format.page_run_log2);
         if built.is_ok() {
             built = airs.with_call_tables(opts, &calls);
         }
@@ -8104,9 +7775,7 @@ fn lay_out_rest_streamed<'a>(
     ledger: Option<&memlog::Ledger>,
     recorder: Option<&regen::Recorder>,
     keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm,
-    memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder,
     registers: crate::tables::register::RegisterFormat,
-    memory: crate::tables::fused_memory::MemoryFormat,
     ecdas: crate::tables::ecdas::EcdasForm,
     page_run_log2: u8,
     close_ahead: Option<std::sync::Arc<CloseAhead>>,
@@ -8140,12 +7809,11 @@ fn lay_out_rest_streamed<'a>(
     let fused_memory = [0u64; 2];
     let words = header.word_counts;
     let word_memory = words.map(|n| n as u64);
-    word_counts_under(memory, word_memory)?;
     // The call tables the finish's plan counted, read as the verifier reads a
     // statement's: the run's AIRs hold their tables, and a table streamed
     // that is not one of them is refused at its place.
     let call_tables = header.call_counts.clone();
-    let calls = crate::call_tables::call_tables_under(memory, &call_tables)?;
+    let calls = crate::call_tables::call_tables_of(&call_tables)?;
     // A worker sending its counts at its finish waits for SHA256_K too when
     // its finish builds one.
     if let Some(early) = finish_counts.and_then(|job| job.counts_at_finish()) {
@@ -8177,19 +7845,15 @@ fn lay_out_rest_streamed<'a>(
             let mut airs = block_airs(
                 program,
                 opts,
-                page_air_pages(memory, &header.page_configs),
                 &header.table_counts,
                 &inputs,
                 keccak_rnd,
-                memw_aligned,
                 registers,
                 ecdas,
             );
             let tables_secs = t.elapsed().as_secs_f64();
             let t = Instant::now();
-            if memory == crate::tables::fused_memory::MemoryFormat::Words {
-                built = airs.with_word_memory_at(opts, words, &header.page_configs, page_run_log2);
-            }
+            built = airs.with_word_memory_at(opts, words, &header.page_configs, page_run_log2);
             if built.is_ok() {
                 built = airs.with_call_tables(opts, &calls);
             }
@@ -8780,24 +8444,21 @@ fn prove_streamed_on_host<'a>(
             }
         );
     }
-    // Under the word memory format, the word families streamed in chunks as
-    // the walk fills them, or built at the finish: a word it does not take
-    // refuses the prove. The tables are the same either way.
-    let word_stream = format.memory == crate::tables::fused_memory::MemoryFormat::Words
-        && match deviations.word_stream {
-            Some(on) => on,
-            None => parse_word_stream(cluster::tcp::setting("LAMBDA_VM_WORD_STREAM").as_deref())?,
-        };
-    if format.memory == crate::tables::fused_memory::MemoryFormat::Words {
-        eprintln!(
-            "★ BLOCK WORD STREAM: {} (LAMBDA_VM_WORD_STREAM)",
-            if word_stream {
-                "the word families cut into chunks as the walk fills them, the default"
-            } else {
-                "off: the finish builds the word families"
-            }
-        );
-    }
+    // The word families streamed in chunks as the walk fills them, or built
+    // at the finish: a word it does not take refuses the prove. The tables
+    // are the same either way.
+    let word_stream = match deviations.word_stream {
+        Some(on) => on,
+        None => parse_word_stream(cluster::tcp::setting("LAMBDA_VM_WORD_STREAM").as_deref())?,
+    };
+    eprintln!(
+        "★ BLOCK WORD STREAM: {} (LAMBDA_VM_WORD_STREAM)",
+        if word_stream {
+            "the word families cut into chunks as the walk fills them, the default"
+        } else {
+            "off: the finish builds the word families"
+        }
+    );
     // The streamed word chunks leave the walk in parts where supported.
     // Explicit requests for parts need streaming and dropped ops.
     let word_chunks = match deviations.word_chunks {
@@ -9285,13 +8946,7 @@ fn prove_streamed_on_host<'a>(
             false
         } else {
             let shadow = shadow_every.is_some();
-            let fits = refuse_lean_stream(
-                history,
-                format.memory == crate::tables::fused_memory::MemoryFormat::Words,
-                light_walk,
-                shadow,
-                history_check,
-            );
+            let fits = refuse_lean_stream(history, light_walk, shadow, history_check);
             resolve_exec_stream(asked, fits)?
         };
         // The walkers' window buffers under the lean stream come from the
@@ -9388,17 +9043,13 @@ fn prove_streamed_on_host<'a>(
                     .map(|every| ShadowCheck::new(program, every))
                     .transpose()
                     .map_err(failed)?;
-                // Under the word memory format the history keeps a timestamp
-                // an aligned word: what the word walk reads.
-                let word_history =
-                    format.memory == crate::tables::fused_memory::MemoryFormat::Words;
-                if history && word_history {
+                // The history keeps a timestamp an aligned word: what the
+                // word walk reads.
+                if history {
                     executor.enable_word_history().map_err(failed)?;
                     if lean_stream {
                         executor.enable_lean_stream().map_err(failed)?;
                     }
-                } else if history {
-                    executor.enable_history().map_err(failed)?;
                 }
                 own.setup = t.elapsed().as_secs_f64();
                 eprintln!(
@@ -9495,11 +9146,7 @@ fn prove_streamed_on_host<'a>(
                             Instant::now(),
                         )
                     } else if history {
-                        let window = if word_history {
-                            executor.resume_word_history(window).map_err(failed)?
-                        } else {
-                            executor.resume_history(window).map_err(failed)?
-                        };
+                        let window = executor.resume_word_history(window).map_err(failed)?;
                         (window.map(|(logs, h)| (logs, Some(h))), Instant::now())
                     } else {
                         let logs = executor.resume_owned(window).map_err(failed)?;
@@ -9584,13 +9231,9 @@ fn prove_streamed_on_host<'a>(
                     // Record mode's last window carries the run's end.
                     let end = (history && executor.pc() == 0)
                         .then(|| {
-                            if word_history {
-                                executor
-                                    .take_word_history_final()
-                                    .map(parallel::RunEnd::boxed_words)
-                            } else {
-                                executor.take_history_final().map(parallel::RunEnd::boxed)
-                            }
+                            executor
+                                .take_word_history_final()
+                                .map(parallel::RunEnd::boxed_words)
                         })
                         .flatten();
                     let logs = std::sync::Arc::new(logs);
@@ -9718,10 +9361,8 @@ fn prove_streamed_on_host<'a>(
                 builder = builder.slide_rest();
                 builder = builder.keccak_rnd_form(format.keccak_rnd);
                 builder = builder.ecdas_form(format.ecdas);
-                builder = builder.memw_aligned_order(format.memw_aligned)?;
                 builder = builder.register_format(format.registers)?;
-                builder = builder.memory_format(format.memory)?;
-                builder = builder.page_run_log2(format.page_runs())?;
+                builder = builder.page_run_log2(format.page_run_log2)?;
                 if word_stream {
                     builder = builder.stream_word_tables()?;
                     if word_chunks == WordChunks::Parts {
@@ -10075,9 +9716,7 @@ fn prove_streamed_on_host<'a>(
                                     max_rows: options.max_rows.clone(),
                                     window_cycles: window,
                                     form: stream_form,
-                                    order: format.memw_aligned,
                                     registers: format.registers,
-                                    memory: format.memory,
                                     faults: deviations.regen_faults,
                                     policy: regen_ahead,
                                 },
@@ -10209,9 +9848,9 @@ fn prove_streamed_on_host<'a>(
                 // has no rows for `split_rows` to copy.
                 if !options.finish_cuts {
                     split_ecdas(&mut rest, options.ecdas_rows_log2, padding, format.ecdas);
-                    split_keccak(&mut rest, options.keccak_rows_log2, padding, format.memory);
+                    split_keccak(&mut rest, options.keccak_rows_log2, padding);
                     split_ecsm(&mut rest, options.ecsm_rows_log2, padding);
-                    split_copy(&mut rest, options.copy_rows_log2, padding, format.memory);
+                    split_copy(&mut rest, options.copy_rows_log2, padding);
                 }
                 if deviations.omit_first_keccak_rnd && !rest.keccak_rnds.is_empty() {
                     rest.keccak_rnds.remove(0);
@@ -10321,11 +9960,9 @@ fn prove_streamed_on_host<'a>(
                             ledger,
                             live_recorder,
                             format.keccak_rnd,
-                            format.memw_aligned,
                             format.registers,
-                            format.memory,
                             format.ecdas,
-                            format.page_runs(),
+                            format.page_run_log2,
                             close_ahead.clone(),
                             early_rest_tx,
                             replicated,
@@ -10876,7 +10513,6 @@ fn prove_streamed_on_host<'a>(
                 &tag,
                 elf_bytes,
                 &format.chain_config(&laid.shapes),
-                format.memory,
             )
             .map_err(Error::Prover)
         };
@@ -11094,9 +10730,7 @@ fn prove_streamed_on_host<'a>(
                 window,
                 recipes.clone(),
                 stream_form,
-                format.memw_aligned,
                 format.registers,
-                format.memory,
                 deviations.regen_drop_one_op,
             )
         });
@@ -11226,9 +10860,7 @@ fn prove_streamed_on_host<'a>(
                                 producer,
                                 keyed,
                                 stream_form,
-                                format.memw_aligned,
                                 format.registers,
-                                format.memory,
                                 deviations.regen_faults,
                                 regen_ahead,
                                 None,
@@ -11265,15 +10897,8 @@ fn prove_streamed_on_host<'a>(
         let mut transcript = <BlockWhirHash as multilinear::whir_hash::WhirHash>::sponge();
         let prepared_columns = std::mem::take(&mut laid.prepared);
         let statement = laid.statement(&table_num_vars);
-        let replay = block_phase_b_statement(
-            inproc,
-            &mut transcript,
-            statement,
-            &tag,
-            elf_bytes,
-            &config,
-            format.memory,
-        )?;
+        let replay =
+            block_phase_b_statement(inproc, &mut transcript, statement, &tag, elf_bytes, &config)?;
         let (prepared, tampered, derive) =
             prover_prepared::<BlockWhirHash>(prepared_columns, &laid.groups, &config, deviations)?;
         stamps.prepared = (prepared.len(), derive);
@@ -11768,7 +11393,6 @@ pub(crate) fn block_statement_bytes(
     tag: &[u8],
     elf_digest: &[u8; 32],
     config: &multilinear::whir_chain::ChainConfig,
-    memory: crate::tables::fused_memory::MemoryFormat,
 ) -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(tag);
@@ -11778,7 +11402,7 @@ pub(crate) fn block_statement_bytes(
     for count in statement::table_count_values(statement.table_counts) {
         bytes.extend_from_slice(&count.to_le_bytes());
     }
-    for word in fused_statement_words(memory, statement.word_memory, statement.call_tables) {
+    for word in fused_statement_words(statement.word_memory, statement.call_tables) {
         bytes.extend_from_slice(&word.to_le_bytes());
     }
     bytes.extend_from_slice(&(statement.num_private_input_pages as u64).to_le_bytes());
@@ -11833,11 +11457,10 @@ fn block_phase_b_statement(
     tag: &[u8],
     elf_bytes: &[u8],
     config: &multilinear::whir_chain::ChainConfig,
-    memory: crate::tables::fused_memory::MemoryFormat,
 ) -> Result<Option<BlockReplay>, Error> {
     if let Some(workers) = inproc {
-        let calls = block_statement_calls(statement, tag, elf_bytes, config, memory)
-            .map_err(Error::Prover)?;
+        let calls =
+            block_statement_calls(statement, tag, elf_bytes, config).map_err(Error::Prover)?;
         return Ok(Some((workers, calls)));
     }
     absorb_block(
@@ -11846,7 +11469,7 @@ fn block_phase_b_statement(
         elf_bytes,
         statement.public_output,
         statement.table_counts,
-        &fused_statement_words(memory, statement.word_memory, statement.call_tables),
+        &fused_statement_words(statement.word_memory, statement.call_tables),
         statement.num_private_input_pages,
         statement.runtime_page_ranges,
         statement.table_num_vars,

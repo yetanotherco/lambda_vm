@@ -1,5 +1,4 @@
-//! CPU and MEMW_R chunks, and the row families' (MEMW_A, LOAD, STORE, MEMW,
-//! SHIFT), handed out as the
+//! CPU and MEMW_R chunks, and the row family's (SHIFT), handed out as the
 //! records their rows come from ([`WindowedTraceBuilder::card_fill_streamed`],
 //! [`WindowedTraceBuilder::card_fill_streamed_rows`]): their host fill is the
 //! table the build makes without it, whatever windows, walkers and room; the
@@ -27,31 +26,30 @@ use crate::tests::windowed_builder_tests::{run, same_traces, whole};
 /// that the small programs fill several.
 fn rows_max() -> MaxRowsConfig {
     MaxRowsConfig {
-        memw_aligned: 1 << 2,
-        load: 1 << 2,
-        store: 1 << 2,
-        memw: 1 << 2,
         shift: 1 << 2,
         ..MaxRowsConfig::small()
     }
 }
 
+/// [`rows_max`] with CPU chunks of eight rows: the in-row register format
+/// holds CPU chunks alone besides the row family (MEMW_R is filled on the
+/// host), so the small programs need short CPU chunks to fill several.
+fn short_cpu_rows() -> MaxRowsConfig {
+    MaxRowsConfig {
+        cpu: 1 << 3,
+        ..rows_max()
+    }
+}
+
 /// Whether `table` is a row family's.
 fn row_table(table: StreamTable) -> bool {
-    matches!(
-        table,
-        StreamTable::MemwAligned
-            | StreamTable::Load
-            | StreamTable::Store
-            | StreamTable::Memw
-            | StreamTable::Shift
-    )
+    matches!(table, StreamTable::Shift)
 }
 
 /// Every family's `[as records, on the host]`: CPU, MEMW_R, then the row
-/// families.
-fn families(s: &CardFillStamps) -> [[usize; 2]; 7] {
-    [s.cpu, s.memw_r, s.memw_a, s.load, s.store, s.memw, s.shift]
+/// family.
+fn families(s: &CardFillStamps) -> [[usize; 2]; 3] {
+    [s.cpu, s.memw_r, s.shift]
 }
 
 /// A room rule that admits every chunk.
@@ -108,8 +106,9 @@ pub(super) enum Walk {
     Threads(usize),
 }
 
-/// The run of `program` by windows of `window` cycles, its CPU and MEMW_R
-/// chunks (with `rows`, every row family's too) handed out as records
+/// The run of `program` by windows of `window` cycles (the in-row register
+/// format: MEMW_R, the residual register table, is filled on the host), its
+/// CPU chunks (with `rows`, every row family's too) handed out as records
 /// while `room` admits them and each records chunk then filled on the host,
 /// with the chunks put back; how many chunks were records; and the builder's
 /// stamps.
@@ -130,7 +129,7 @@ fn held(
         walk,
         room,
         rows,
-        RegisterFormat::Tokens32,
+        RegisterFormat::InRow,
     )
 }
 
@@ -274,22 +273,23 @@ pub(super) fn held_by(
     (traces, records, stamps)
 }
 
-/// ★ Every full CPU and MEMW_R chunk handed out as records, its logs or rows
+/// ★ Every full CPU chunk handed out as records, its logs or rows
 /// in the window parts it was cut from (windows of 1, 7, 32 and 33 cycles,
 /// walked by the builder or on 1 and 4 threads), fills on the host to the
 /// table the whole-run build makes; every other table is the same, and no
 /// row family's chunk is held unless asked.
 #[test]
 fn cpu_and_memw_r_chunks_held_as_records_are_the_runs_tables() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     chunks_held_as_records_are_the_runs_tables(false, &[7]);
 }
 
-/// ★ The same with every full chunk of the row families held as its rows too
+/// ★ The same with every full chunk of the row family held as its rows too
 /// ([`WindowedTraceBuilder::card_fill_streamed_rows`]; chunks of four rows,
-/// and programs that load, store and shift more): 48 B an aligned row, 32 a
-/// load or a store, 152 a MEMW op, 24 a shift.
+/// and programs that shift more): 24 B a shift.
 #[test]
 fn row_family_chunks_held_as_records_are_the_runs_tables() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     chunks_held_as_records_are_the_runs_tables(true, &[7]);
 }
 
@@ -308,6 +308,7 @@ fn in_row_cpu_chunks_held_as_records_are_the_runs_tables() {
 #[test]
 #[ignore = "nightly trace-builder equivalence matrix"]
 fn nightly_host_card_records_matrix() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     chunks_held_as_records_are_the_runs_tables(false, &[1, 7, 32, 33]);
     chunks_held_as_records_are_the_runs_tables(true, &[1, 7, 32, 33]);
     check_in_row_cpu_records(&[1, 7, 32, 33]);
@@ -321,7 +322,7 @@ fn check_in_row_cpu_records(windows: &[usize]) {
     let mut held_most = 0usize;
     for name in [
         "all_instructions_64",
-        "test_keccak_multi",
+        "test_keccak256",
         "test_commit_split",
         "keep_alive_regs",
     ] {
@@ -392,18 +393,21 @@ pub(super) fn in_row_windowed(
 
 fn chunks_held_as_records_are_the_runs_tables(rows: bool, windows: &[usize]) {
     let (max_rows, more) = if rows {
-        (rows_max(), &["all_loadstore_32", "test_blake3"][..])
+        (
+            rows_max(),
+            &["all_loadstore_32", "test_record_store_shift"][..],
+        )
     } else {
         (MaxRowsConfig::small(), &[][..])
     };
     let mut walks = vec![Walk::Own];
     #[cfg(feature = "parallel")]
     walks.extend([Walk::Threads(1), Walk::Threads(4)]);
-    let mut held_most = [0usize; 7];
+    let mut held_most = [0usize; 3];
     let names = [
         "all_instructions_64",
-        "test_keccak_multi",
-        "test_ecsm",
+        "test_keccak256",
+        "test_ecrec",
         "test_commit_split",
     ];
     for &name in names.iter().chain(more) {
@@ -430,45 +434,35 @@ fn chunks_held_as_records_are_the_runs_tables(rows: bool, windows: &[usize]) {
                 for (most, family) in held_most.iter_mut().zip(families) {
                     *most = (*most).max(family[0]);
                 }
+                assert_eq!(stamps.memw_r[0], 0, "{what}: MEMW_R is filled on the host");
                 assert_eq!(
                     stamps.records_bytes,
-                    stamps.cpu[0] * max_rows.cpu * 40
-                        + stamps.memw_r[0] * max_rows.memw_register * 32
-                        + stamps.memw_a[0] * max_rows.memw_aligned * 48
-                        + stamps.load[0] * max_rows.load * 32
-                        + stamps.store[0] * max_rows.store * 32
-                        + stamps.memw[0] * max_rows.memw * 152
+                    stamps.cpu[0] * max_rows.cpu * (40 + 20)
                         + stamps.shift[0] * max_rows.shift * 24,
-                    "{what}: 40 B a cycle, 32 a register row, 48 an aligned row, 32 a load or \
-                     store, 152 a MEMW op, 24 a shift"
+                    "{what}: 40 B a cycle's log and 20 its side record, 24 a shift"
                 );
             }
         }
     }
-    // No small program makes four MEMW ops: every other family fills several.
-    let asked: &[usize] = if rows { &[0, 1, 2, 3, 4, 6] } else { &[0, 1] };
+    // Every family held fills several: CPU, and with `rows` SHIFT (MEMW_R,
+    // the residual register table, is filled on the host in-row).
+    let asked: &[usize] = if rows { &[0, 2] } else { &[0] };
     assert!(asked.iter().all(|&k| held_most[k] > 1), "{held_most:?}");
 }
 
-/// Each row family asked alone is the only one held as rows: the others are
-/// filled on the host, uncounted, and the tables are the run's.
+/// The row family asked alone is the only one held as rows: the CPU's chunks
+/// are filled on the host, uncounted, and the tables are the run's.
 #[test]
 fn a_row_family_asked_alone_is_the_only_one_held() {
     let max_rows = rows_max();
-    let (program, logs) = run("test_blake3");
+    let (program, logs) = run("test_record_store_shift");
     let reference = whole(&program, &logs, &max_rows);
     let alone = |k: usize| {
         let mut rows = RowFamilies::NONE;
-        *[
-            &mut rows.memw_a,
-            &mut rows.load,
-            &mut rows.store,
-            &mut rows.memw,
-            &mut rows.shift,
-        ][k] = true;
+        *[&mut rows.shift][k] = true;
         rows
     };
-    for k in 0..5 {
+    for k in 0..1 {
         let mut builder = WindowedTraceBuilder::new(&program, &[], &max_rows)
             .and_then(WindowedTraceBuilder::drop_streamed_ops)
             .and_then(|b| b.card_fill_streamed(always(), false, false))
@@ -499,8 +493,7 @@ fn a_row_family_asked_alone_is_the_only_one_held() {
         let rows = &families(&stamps)[2..];
         for (j, counts) in rows.iter().enumerate() {
             if j == k {
-                // test_blake3 makes no four MEMW ops.
-                assert_eq!(counts[0] > 0, j != 3, "family {k}: {stamps:?}");
+                assert!(counts[0] > 0, "family {k}: {stamps:?}");
             } else {
                 assert_eq!(
                     *counts,
@@ -521,7 +514,7 @@ fn a_row_family_asked_alone_is_the_only_one_held() {
 fn cpu_logs_out_of_step_with_the_ops_are_filled_on_the_host() {
     let max_rows = MaxRowsConfig::small();
     let mut held_elsewhere = 0;
-    for name in ["all_instructions_64", "test_keccak_multi"] {
+    for name in ["all_instructions_64", "test_keccak256"] {
         let (program, logs) = run(name);
         let reference = whole(&program, &logs, &max_rows);
         for (window, swapped) in [(32, 0), (7, 1), (33, 0)] {
@@ -562,11 +555,7 @@ fn cpu_logs_out_of_step_with_the_ops_are_filled_on_the_host() {
 fn from_the_first_chunk_without_room_every_chunk_is_filled_on_the_host() {
     let sum = |s: &CardFillStamps, k: usize| families(s).iter().map(|f| f[k]).sum::<usize>();
     for rows in [false, true] {
-        let (name, max_rows) = if rows {
-            ("test_blake3", rows_max())
-        } else {
-            ("all_instructions_64", MaxRowsConfig::small())
-        };
+        let (name, max_rows) = ("all_instructions_64", short_cpu_rows());
         let (program, logs) = run(name);
         let reference = whole(&program, &logs, &max_rows);
         let (_, _, all) = held(&program, &logs, &max_rows, 32, Walk::Own, always(), rows);
@@ -574,7 +563,7 @@ fn from_the_first_chunk_without_room_every_chunk_is_filled_on_the_host() {
         assert!(chunks > 4, "{all:?}");
         if rows {
             assert!(
-                families(&all)[2..].iter().filter(|f| f[0] > 0).count() >= 2,
+                families(&all)[2..].iter().filter(|f| f[0] > 0).count() >= 1,
                 "{all:?}"
             );
         }
@@ -613,8 +602,7 @@ fn from_the_first_chunk_without_room_every_chunk_is_filled_on_the_host() {
 fn only_a_whole_table_is_held_as_records() {
     use super::Segments;
     use super::card_records::{CardDecode, CpuLogRecords, RegisterRowRecords, RowRecords};
-    use crate::tables::load::LoadOperation;
-    use crate::tables::memw_aligned::AlignedRow;
+    use crate::tables::shift::ShiftOperation;
     let (program, logs) = run("all_instructions_64");
     let builder =
         WindowedTraceBuilder::new(&program, &[], &MaxRowsConfig::small()).expect("the builder");
@@ -641,21 +629,15 @@ fn only_a_whole_table_is_held_as_records() {
         );
     }
     assert!(RegisterRowRecords::new(Segments::one(vec![row; 8])).is_ok());
-    let aligned = AlignedRow::default();
-    let load = LoadOperation::new(0x100, 9, 4, true, [1; 8]);
+    let shift = ShiftOperation::new(0x1234_5678, 3, true, false, false);
     for n in [0usize, 2, 3, 7, 33] {
         assert!(
-            RowRecords::new(Segments::one(vec![aligned; n])).is_err(),
-            "{n} aligned rows"
-        );
-        assert!(
-            RowRecords::new(Segments::one(vec![load.clone(); n])).is_err(),
-            "{n} loads"
+            RowRecords::new(Segments::one(vec![shift.clone(); n])).is_err(),
+            "{n} shifts"
         );
     }
     for n in [4usize, 32] {
-        assert!(RowRecords::new(Segments::one(vec![aligned; n])).is_ok());
-        assert!(RowRecords::new(Segments::one(vec![load.clone(); n])).is_ok());
+        assert!(RowRecords::new(Segments::one(vec![shift.clone(); n])).is_ok());
     }
 }
 
@@ -716,7 +698,7 @@ fn the_cpu_records_fault_makes_a_table_the_run_did_not() {
     use super::Segments;
     use super::card_records::{CardDecode, CpuLogRecords};
     use multilinear::records::Records;
-    let (program, logs) = run("test_keccak_multi");
+    let (program, logs) = run("test_keccak256");
     let builder =
         WindowedTraceBuilder::new(&program, &[], &MaxRowsConfig::small()).expect("the builder");
     let decode = Arc::new(CardDecode::new(Arc::clone(&builder.decode)).expect("a program"));
@@ -755,7 +737,8 @@ fn the_cpu_records_fault_makes_a_table_the_run_did_not() {
 /// no row for a pc the program has none at.
 #[test]
 fn the_cards_decode_rows_find_the_hosts_rows() {
-    for name in ["all_instructions_64", "test_keccak_multi", "test_ecsm"] {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
+    for name in ["all_instructions_64", "test_keccak256", "test_ecrec"] {
         let (program, logs) = run(name);
         let builder =
             WindowedTraceBuilder::new(&program, &[], &MaxRowsConfig::small()).expect("the builder");
@@ -803,18 +786,14 @@ fn the_cards_decode_rows_find_the_hosts_rows() {
 #[test]
 fn a_chunk_held_as_records_has_a_rank_unless_records_are_kept() {
     use crate::block_whir::regen::Recorder;
-    let (program, logs) = run("test_keccak_multi");
+    let (program, logs) = run("all_instructions_64");
     for (keep, rows) in [(false, false), (true, false), (false, true), (true, true)] {
-        let max_rows = if rows {
-            rows_max()
-        } else {
-            MaxRowsConfig::small()
-        };
+        let max_rows = short_cpu_rows();
         for (room, admitted) in [(always(), None), (for_first(3, 1000), Some(3))] {
             let what = format!("keep {keep}, rows {rows}, admitted {admitted:?}");
             let mut builder = WindowedTraceBuilder::new(&program, &[], &max_rows)
                 .and_then(WindowedTraceBuilder::drop_streamed_ops)
-                .and_then(|b| b.card_fill_streamed(room, true, true))
+                .and_then(|b| b.card_fill_streamed(room, true, false))
                 .and_then(|b| {
                     if rows {
                         b.card_fill_streamed_rows(RowFamilies::ALL)
@@ -897,8 +876,8 @@ fn a_chunk_dropped_as_records_is_rebuilt_as_them() {
     let max_rows = rows_max();
     // MEMW_A's, LOAD's, STORE's and SHIFT's chunks offered another's columns
     // (no small program makes four MEMW ops).
-    let mut crossed = [0usize; 4];
-    for name in ["all_instructions_64", "test_keccak_multi", "test_blake3"] {
+    let mut crossed = [0usize; 1];
+    for name in ["all_instructions_64", "test_keccak256"] {
         let (program, logs) = run(name);
         let window = 7;
         let body = logs.len() - 1;
@@ -908,7 +887,7 @@ fn a_chunk_dropped_as_records_is_rebuilt_as_them() {
         {
             let mut builder = WindowedTraceBuilder::new(&program, &[], &max_rows)
                 .and_then(WindowedTraceBuilder::drop_streamed_ops)
-                .and_then(|b| b.card_fill_streamed(always(), true, true))
+                .and_then(|b| b.card_fill_streamed(always(), true, false))
                 .and_then(|b| b.card_fill_streamed_rows(RowFamilies::ALL))
                 .expect("the builder");
             let (mut walker, mut accumulator) = builder.split();
@@ -992,15 +971,7 @@ fn a_chunk_dropped_as_records_is_rebuilt_as_them() {
         );
         // Another chunk's columns, and their digest, offered to a row family's
         // records slot.
-        for (family, crossed) in [
-            StreamTable::MemwAligned,
-            StreamTable::Load,
-            StreamTable::Store,
-            StreamTable::Shift,
-        ]
-        .into_iter()
-        .zip(&mut crossed)
-        {
+        for (family, crossed) in [StreamTable::Shift].into_iter().zip(&mut crossed) {
             let mut keys: Vec<_> = held.keys().filter(|(t, _)| *t == family).collect();
             keys.sort_by_key(|(_, index)| *index);
             let [own, other, ..] = keys[..] else {

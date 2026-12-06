@@ -1,5 +1,5 @@
 //! MEM_LOADW binds 1-, 2- or 4-byte loads through MemoryOp under
-//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words). PAGE_W's aligned token key
+//! the word memory format. PAGE_W's aligned token key
 //! fixes the one-hot offset from the dispatched address. AreBytes makes the word's eight-byte
 //! decomposition unique. The width constraints keep the selection in one word, and MSB8 binds the
 //! highest selected byte's sign before extension.

@@ -94,7 +94,7 @@ fn built(
         walk,
         room,
         (cpu, listless),
-        RegisterFormat::Tokens32,
+        RegisterFormat::InRow,
     )
 }
 
@@ -180,19 +180,19 @@ fn built_in(
             let report = std::thread::scope(|scope| {
                 scope.spawn(move || {
                     let mut fast = FastExecutor::new(program, Vec::new()).expect("the fast engine");
-                    fast.enable_history().expect("history mode");
+                    fast.enable_word_history().expect("history mode");
                     let mut k = 0usize;
                     loop {
                         let start =
                             (recheck > 0 && k.is_multiple_of(recheck)).then(|| fast.snapshot());
-                        let Some((logs, history)) = fast.resume_history(window).expect("the run")
+                        let Some((logs, history)) = fast.resume_word_history(window).expect("the run")
                         else {
                             break;
                         };
                         let last = (fast.pc() == 0)
                             .then(|| {
-                                fast.take_history_final().map(
-                                    crate::tables::trace_builder::windowed::parallel::RunEnd::boxed,
+                                fast.take_word_history_final().map(
+                                    crate::tables::trace_builder::windowed::parallel::RunEnd::boxed_words,
                                 )
                             })
                             .flatten();
@@ -246,7 +246,7 @@ fn built_in(
 fn without_the_cpu_list_the_windows_build_the_whole_run_tables() {
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     let max_rows = MaxRowsConfig::small();
-    for name in ["all_instructions_64", "test_ecrec", "test_keccak_multi"] {
+    for name in ["all_instructions_64", "test_ecrec", "test_keccak256"] {
         let (program, logs) = run(name);
         let reference = whole(&program, &logs, &max_rows);
         for window in [1, 7, 33] {
@@ -285,11 +285,7 @@ fn without_the_cpu_list_the_windows_build_the_whole_run_tables() {
 /// without the card makes, and their walkers kept no list.
 fn assert_in_row_listless_tables(window: usize) {
     let max_rows = MaxRowsConfig::small();
-    for name in [
-        "all_instructions_64",
-        "test_keccak_multi",
-        "keep_alive_regs",
-    ] {
+    for name in ["all_instructions_64", "test_keccak256", "keep_alive_regs"] {
         let (program, logs) = run(name);
         let reference =
             super::card_records_tests::in_row_windowed(&program, &logs, &max_rows, window);

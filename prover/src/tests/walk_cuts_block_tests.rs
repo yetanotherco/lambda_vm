@@ -15,7 +15,6 @@ use crate::block_whir::{
     BlockFormat, BlockWhirProof, Deviations, prove_block_whir_with, verify_block_whir,
 };
 use crate::tables::MaxRowsConfig;
-use crate::tables::fused_memory::MemoryFormat;
 use crate::tables::trace_builder::{FinishEarly, WalkCuts};
 use crate::test_utils::asm_elf_bytes;
 use stark::proof::options::ProofOptions;
@@ -30,9 +29,7 @@ mod the_walk_cuts_prove_the_same_block {
     use super::*;
 
     fn words() -> BlockFormat {
-        BlockFormat::production()
-            .with_memory(MemoryFormat::Words)
-            .with_page_run(0)
+        BlockFormat::production().with_page_run(0)
     }
 
     macro_rules! schedules {

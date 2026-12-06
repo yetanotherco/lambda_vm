@@ -224,9 +224,8 @@ So "measured, not assumed" was true of the run that was done and false of the su
 would have failed when `T` moved, and nothing did. The count that IS asserted is
 `epoch_verify_tests`' `SUB_PROOFS`, on a different fixture (`epoch_tests::real_epoch`) than the
 two-epoch continuation this paragraph describes. `T` for THAT fixture is unmeasured since #977;
-it is bounded above by the 25/26 ceiling in
-`tests::constraint_artifact_tests::continuation_epoch_constraint_leg`, which is what the bound
-above should be read against until someone runs it.
+it is bounded above by the 25/26 sub-proof ceiling of a continuation epoch's split-table
+composition, which is what the bound above should be read against until someone runs it.
 
 **State it as `< 10^−6` per proof at production shapes**, growing by `≈ 1.05·10^−8` per additional
 table — each table contributes `3 + L_t ≈ 15` extension draws, so the per-table increment is 15×

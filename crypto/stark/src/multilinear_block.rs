@@ -3958,14 +3958,21 @@ where
 
     /// A test's fault: the first narrow table's width map made wrong
     /// ([`multilinear::narrow::NarrowColumns::fault_width_map`]), so phase B
-    /// widens other words than were committed. Returns whether a table was
-    /// there to break.
+    /// widens other words than were committed. A host widening of it held
+    /// from before the fault is let go, or phase B would read that and never
+    /// widen the broken map. Returns whether a table was there to break.
     #[doc(hidden)]
     pub fn fault_narrow_width_map(&mut self) -> bool {
-        self.tables
-            .iter_mut()
-            .filter_map(|table| table.narrow_mut())
-            .any(|packed| packed.fault_width_map())
+        for table in &mut self.tables {
+            if table
+                .narrow_mut()
+                .is_some_and(|packed| packed.fault_width_map())
+            {
+                table.drop_widened();
+                return true;
+            }
+        }
+        false
     }
 }
 

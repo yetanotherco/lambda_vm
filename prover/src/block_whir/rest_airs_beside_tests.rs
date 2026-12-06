@@ -89,15 +89,8 @@ fn the_pages_first_knob_is_on_by_default_and_refuses_other_words() {
 #[test]
 fn the_early_keccak_rnd_airs_are_the_run_sets() {
     let opts = ProofOptions::default_test_options();
-    let elf = crate::test_utils::asm_elf_bytes("test_keccak_multi");
+    let elf = crate::test_utils::asm_elf_bytes("test_keccak256");
     let program = executor::elf::Elf::load(&elf).expect("the ELF loads");
-    let pages = crate::tables::trace_builder::Traces::page_configs_from_elf_and_runtime(
-        &program,
-        &[],
-        0,
-        1 << 20,
-    )
-    .expect("pages");
     let counts = crate::TableCounts {
         cpu: 1,
         lt: 1,
@@ -131,11 +124,9 @@ fn the_early_keccak_rnd_airs_are_the_run_sets() {
         let airs = crate::block_airs(
             &program,
             &opts,
-            &pages,
             &counts,
             &inputs,
             form,
-            crate::tables::memw_aligned::MemwAlignedOrder::Limbs,
             crate::tables::register::RegisterFormat::InRow,
             crate::tables::ecdas::EcdasForm::Bytes,
         );

@@ -82,8 +82,6 @@ static malloc_conf: Option<&'static core::ffi::c_char> =
 use std::fmt;
 use std::sync::Arc;
 
-#[cfg(test)]
-use crypto::fiat_shamir::is_transcript::IsTranscript;
 use executor::elf::Elf;
 use math::field::element::FieldElement;
 use stark::traits::AIR;
@@ -93,22 +91,20 @@ use crate::table_airs::{
     create_copy_air, create_cpu_air, create_cpu32_air, create_decode_air, create_dvrm_air,
     create_ecdas_air, create_ecrec_air, create_ecsm_air, create_eq_air, create_halt_air,
     create_hint_air, create_is_wh_air, create_keccak_air, create_keccak_rc_air,
-    create_keccak_rnd_air, create_load_air, create_lt_air, create_memw_air,
-    create_memw_aligned_air, create_memw_register_air, create_mul_air, create_page_air,
-    create_register_air, create_shift_air, create_store_air,
+    create_keccak_rnd_air, create_lt_air, create_memw_register_air, create_mul_air,
+    create_register_air, create_shift_air,
 };
 pub use crate::tables::MaxRowsConfig;
 use crate::tables::bitwise;
 use crate::tables::decode;
-use crate::tables::page;
 use crate::tables::register;
 use crate::tables::trace_builder::Traces;
 use crate::tables::types::BusId;
 
 #[cfg(test)]
 thread_local! {
-    /// The PAGE AIRs [`VmAirs::new`] built on this thread, one a listed page:
-    /// a test reads it around a frame.
+    /// The page tables (PAGE_W) [`VmAirs::with_word_memory_at`] built on this
+    /// thread: a test reads it around a frame.
     pub(crate) static PAGE_AIRS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -117,7 +113,7 @@ thread_local! {
 pub use stark::config::Commitment;
 pub use stark::proof::options::{GoldilocksCubicProofOptions, ProofOptions};
 #[cfg(test)]
-use stark::proof::view::{MultiProofView, ProofViewSource};
+use stark::proof::view::MultiProofView;
 
 /// A run-length encoded range of contiguous zero-initialized 4KB pages.
 ///
@@ -316,11 +312,9 @@ impl TableCounts {
     /// lowering that witness (`no_present_table_contributes_zero_to_the_bus`
     /// carries the argument).
     ///
-    /// MEMW and MEMW_A are the exception to read carefully: they post the same
-    /// receiver on the same bus and the split between them is a host-side
-    /// routing decision, so `memw_aligned = 0` with everything routed through
-    /// MEMW balances and is an honest, wider proof. What keeps that trio sound
-    /// is constraint equivalence, not this count.
+    /// `memw`, `memw_aligned`, `load` and `store` count retired tables: a
+    /// block states them 0, and its verifier refuses any other count
+    /// (`block_whir::retired_tables`).
     pub fn validate(&self) -> Result<(), Error> {
         let required = [("cpu", self.cpu), ("memw_register", self.memw_register)];
         for (name, count) in required {
@@ -481,9 +475,6 @@ pub(crate) struct VmAirs {
     pub bitwise: VmAir,
     pub lts: Vec<VmAir>,
     pub shifts: Vec<VmAir>,
-    pub memws: Vec<VmAir>,
-    pub memw_aligneds: Vec<VmAir>,
-    pub loads: Vec<VmAir>,
     pub decode: VmAir,
     pub muls: Vec<VmAir>,
     pub dvrms: Vec<VmAir>,
@@ -500,6 +491,8 @@ pub(crate) struct VmAirs {
     pub ecrecs: Vec<VmAir>,
     pub is_whs: Vec<VmAir>,
     pub register: VmAir,
+    /// The page tables ([`Self::with_word_memory_at`]): PAGE_W's, one a
+    /// page table of the block's page list.
     pub pages: Vec<VmAir>,
     pub memw_registers: Vec<VmAir>,
     /// Whether the HALT table participates in this proof. False for intermediate
@@ -518,7 +511,6 @@ pub(crate) struct VmAirs {
     // Auxiliary ALU / memory / CPU32 dispatch chips
     pub eqs: Vec<VmAir>,
     pub bytewises: Vec<VmAir>,
-    pub stores: Vec<VmAir>,
     pub cpu32s: Vec<VmAir>,
     /// The block format's LOCAL_BYTES tables (`tables::local_bytes`), one a
     /// group that holds a local sender, after every other table in
@@ -526,14 +518,12 @@ pub(crate) struct VmAirs {
     /// They have no trace of their own in [`Traces`]: the block's prover
     /// builds each from its group's counts.
     pub local_bytes: Vec<VmAir>,
-    /// The word memory format's tables ([`Self::with_word_memory`]), one list
-    /// a family in [`crate::tables::word_cpu::WORD_TABLES`]' order; none under any
-    /// other format, and none in any proof but a block's.
+    /// The word memory tables ([`Self::with_word_memory`]), one list a family
+    /// in [`crate::tables::word_cpu::WORD_TABLES`]' order.
     pub word_tables: [Vec<VmAir>; 7],
     /// The block's call tables ([`Self::with_call_tables`]): each stated kind's
     /// tables, the kinds in increasing order of id, after CPU32's and before
-    /// the LOCAL_BYTES tables in [`Self::air_refs`] order; none outside the
-    /// word memory format.
+    /// the LOCAL_BYTES tables in [`Self::air_refs`] order.
     pub call_tables: Vec<VmAir>,
 }
 
@@ -602,18 +592,15 @@ impl BlockAirInputs {
 
 /// A block's AIRs: every table of `table_counts`, HALT included, the CPU
 /// tables at `inputs`' heights, REGISTER's FINI pinned to the halted file,
-/// KECCAK_RND's byte checks as `keccak_rnd` sends them and MEMW_A's timestamp
-/// order in `memw_aligned`'s form, the registers in `registers`' and ECDAS's
-/// relations in `ecdas`' (the block format's).
-#[allow(clippy::too_many_arguments)]
+/// KECCAK_RND's byte checks as `keccak_rnd` sends them, the registers in
+/// `registers`' and ECDAS's relations in `ecdas`' (the block format's). No
+/// page table: [`VmAirs::with_word_memory_at`] adds them.
 pub(crate) fn block_airs(
     program: &Elf,
     opts: &ProofOptions,
-    page_configs: &[crate::tables::page::PageConfig],
     table_counts: &TableCounts,
     inputs: &BlockAirInputs,
     keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm,
-    memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder,
     registers: crate::tables::register::RegisterFormat,
     ecdas: crate::tables::ecdas::EcdasForm,
 ) -> VmAirs {
@@ -621,12 +608,10 @@ pub(crate) fn block_airs(
         program,
         opts,
         false,
-        page_configs,
         table_counts,
         &inputs.cpu_heights,
         None,
         true,
-        None,
         inputs.register.preprocessed(),
         inputs.cpu_start,
     );
@@ -636,16 +621,6 @@ pub(crate) fn block_airs(
                 Box::new(
                     crate::table_airs::create_keccak_rnd_air_for(opts, keccak_rnd)
                         .with_name(&format!("KECCAK_RND[{i}]")),
-                ) as VmAir
-            })
-            .collect();
-    }
-    if memw_aligned != crate::tables::memw_aligned::MemwAlignedOrder::Lt {
-        airs.memw_aligneds = (0..airs.memw_aligneds.len())
-            .map(|i| {
-                Box::new(
-                    crate::table_airs::create_memw_aligned_air_for(opts, memw_aligned)
-                        .with_name(&format!("MEMW_A[{i}]")),
                 ) as VmAir
             })
             .collect();
@@ -726,9 +701,6 @@ impl VmAirs {
                 self.cpus.len(),
                 self.lts.len(),
                 self.shifts.len(),
-                self.memws.len(),
-                self.memw_aligneds.len(),
-                self.loads.len(),
                 self.muls.len(),
                 self.dvrms.len(),
                 self.branches.len(),
@@ -744,7 +716,6 @@ impl VmAirs {
                 self.memw_registers.len(),
                 self.eqs.len(),
                 self.bytewises.len(),
-                self.stores.len(),
                 self.cpu32s.len(),
                 self.word_tables.iter().map(Vec::len).sum::<usize>(),
                 self.call_tables.len()
@@ -753,9 +724,6 @@ impl VmAirs {
                 traces.cpus.len(),
                 traces.lts.len(),
                 traces.shifts.len(),
-                traces.memws.len(),
-                traces.memw_aligneds.len(),
-                traces.loads.len(),
                 traces.muls.len(),
                 traces.dvrms.len(),
                 traces.branches.len(),
@@ -771,7 +739,6 @@ impl VmAirs {
                 traces.memw_registers.len(),
                 traces.eqs.len(),
                 traces.bytewises.len(),
-                traces.stores.len(),
                 traces.cpu32s.len(),
                 traces.word_tables.iter().map(Vec::len).sum::<usize>(),
                 traces
@@ -837,19 +804,6 @@ impl VmAirs {
         for (air, trace) in self.shifts.iter().zip(traces.shifts.iter_mut()) {
             pairs.push((air.as_ref(), trace, &()));
         }
-        for (air, trace) in self.memws.iter().zip(traces.memws.iter_mut()) {
-            pairs.push((air.as_ref(), trace, &()));
-        }
-        for (air, trace) in self
-            .memw_aligneds
-            .iter()
-            .zip(traces.memw_aligneds.iter_mut())
-        {
-            pairs.push((air.as_ref(), trace, &()));
-        }
-        for (air, trace) in self.loads.iter().zip(traces.loads.iter_mut()) {
-            pairs.push((air.as_ref(), trace, &()));
-        }
         for (air, trace) in self.muls.iter().zip(traces.muls.iter_mut()) {
             pairs.push((air.as_ref(), trace, &()));
         }
@@ -875,10 +829,7 @@ impl VmAirs {
         for (air, trace) in self.bytewises.iter().zip(traces.bytewises.iter_mut()) {
             pairs.push((air.as_ref(), trace, &()));
         }
-        for (air, trace) in self.stores.iter().zip(traces.stores.iter_mut()) {
-            pairs.push((air.as_ref(), trace, &()));
-        }
-        // The word memory format's tables, right after STORE's.
+        // The word memory tables, right after BYTEWISE's.
         for (airs, traces) in self.word_tables.iter().zip(traces.word_tables.iter_mut()) {
             assert_eq!(
                 airs.len(),
@@ -999,15 +950,6 @@ impl VmAirs {
         for air in &self.shifts {
             refs.push(air.as_ref());
         }
-        for air in &self.memws {
-            refs.push(air.as_ref());
-        }
-        for air in &self.memw_aligneds {
-            refs.push(air.as_ref());
-        }
-        for air in &self.loads {
-            refs.push(air.as_ref());
-        }
         for air in &self.muls {
             refs.push(air.as_ref());
         }
@@ -1029,9 +971,6 @@ impl VmAirs {
         for air in &self.bytewises {
             refs.push(air.as_ref());
         }
-        for air in &self.stores {
-            refs.push(air.as_ref());
-        }
         for air in self.word_tables.iter().flatten() {
             refs.push(air.as_ref());
         }
@@ -1050,13 +989,12 @@ impl VmAirs {
 
     /// Create all VM AIR instances. `minimal_bitwise` picks the minimal vs full
     /// 2^20 bitwise preprocessed table. DECODE is always preprocessed.
-    /// `page_configs`/`table_counts` give the PAGE bases and split-table chunk
-    /// counts.
+    /// `table_counts` gives the chunked tables' counts. No page table: the
+    /// word memory tables and the page tables come from
+    /// [`Self::with_word_memory_at`].
     ///
-    /// `decode_commitment`/`page_commitments`, when `Some`, are used directly
-    /// (skipping the FFT + Merkle build) for the DECODE root and any matching
-    /// ELF-data page (keyed by `page_base`); `None` or unmatched pages recompute
-    /// from the ELF. Zero-init pages always use the shared compile-time constant.
+    /// `decode_commitment`, when `Some`, is used directly (skipping the FFT +
+    /// Merkle build) for the DECODE root; `None` recomputes it from the ELF.
     ///
     /// Supplied roots are used verbatim and NOT checked against `elf`. A wrong
     /// caller-constant root is rejected (mismatches the proof root or diverges
@@ -1079,24 +1017,20 @@ impl VmAirs {
         elf: &Elf,
         proof_options: &ProofOptions,
         minimal_bitwise: bool,
-        page_configs: &[crate::tables::page::PageConfig],
         table_counts: &TableCounts,
         cpu_heights: &[usize],
         decode_commitment: Option<Commitment>,
         include_halt: bool,
-        page_commitments: Option<&[(u64, Commitment)]>,
         register_preprocessed: RegisterPreprocessed<'_>,
     ) -> Self {
         Self::new_at(
             elf,
             proof_options,
             minimal_bitwise,
-            page_configs,
             table_counts,
             cpu_heights,
             decode_commitment,
             include_halt,
-            page_commitments,
             register_preprocessed,
             0,
         )
@@ -1107,12 +1041,10 @@ impl VmAirs {
         elf: &Elf,
         proof_options: &ProofOptions,
         minimal_bitwise: bool,
-        page_configs: &[crate::tables::page::PageConfig],
         table_counts: &TableCounts,
         cpu_heights: &[usize],
         decode_commitment: Option<Commitment>,
         include_halt: bool,
-        page_commitments: Option<&[(u64, Commitment)]>,
         register_preprocessed: RegisterPreprocessed<'_>,
         cpu_start: usize,
     ) -> Self {
@@ -1178,23 +1110,6 @@ impl VmAirs {
             .map(|i| {
                 Box::new(create_shift_air(proof_options).with_name(&format!("SHIFT[{}]", i)))
                     as VmAir
-            })
-            .collect();
-        let memws: Vec<_> = (0..table_counts.memw)
-            .map(|i| {
-                Box::new(create_memw_air(proof_options).with_name(&format!("MEMW[{}]", i))) as VmAir
-            })
-            .collect();
-        let memw_aligneds: Vec<_> = (0..table_counts.memw_aligned)
-            .map(|i| {
-                Box::new(
-                    create_memw_aligned_air(proof_options).with_name(&format!("MEMW_A[{}]", i)),
-                ) as VmAir
-            })
-            .collect();
-        let loads: Vec<_> = (0..table_counts.load)
-            .map(|i| {
-                Box::new(create_load_air(proof_options).with_name(&format!("LOAD[{}]", i))) as VmAir
             })
             .collect();
         let decode: VmAir = {
@@ -1315,70 +1230,6 @@ impl VmAirs {
                     Arc::new(move || register::preprocessed_columns(&init, &fini)),
                 ),
         );
-        // Every zero-init page shares one preprocessed commitment: OFFSET is
-        // page-relative and INIT is all-zero, so it depends only on
-        // (blowup, coset) — all fixed here. Compute it once (static const
-        // when shipped, else a single recompute) rather than per page. Every
-        // program has at least one zero-init page (the stack is zero-
-        // initialized), so this commitment is always used.
-        let zero_init_commitment = page::zero_init_lazy_commitment(proof_options);
-
-        #[cfg(test)]
-        PAGE_AIRS_BUILT.with(|built| built.set(built.get() + page_configs.len()));
-        let pages: Vec<VmAir> = page_configs
-            .iter()
-            .map(|config| -> VmAir {
-                let air = create_page_air(proof_options, config.page_base);
-                if config.is_private_input {
-                    // Private-input pages: INIT holds the private input, so it stays a
-                    // main-trace column the verifier never recomputes. OFFSET does NOT
-                    // get that treatment — it is the row's address
-                    // (`address_lo = page_base_lo + OFFSET`), and nothing else in the
-                    // system constrains it: PAGE has `EmptyConstraints` and no
-                    // constraint references the column. Left uncommitted, a witness can
-                    // point a row at any address sharing the page's high limb and mint a
-                    // second, forged memory history for it — the init/final sets stop
-                    // holding exactly one entry per address, which is the property the
-                    // offline memory-checking argument rests on.
-                    //
-                    // Committing OFFSET alone publishes nothing: it is the dense
-                    // `0..page_size-1` enumeration, byte-identical for every page
-                    // regardless of program or input.
-                    Box::new(air.with_lazy_preprocessed_columns(
-                        page::private_page_lazy_commitment(proof_options),
-                        page::NUM_PREPROCESSED_COLS_PRIVATE,
-                        Arc::new(|| vec![page::offset_column()]),
-                    ))
-                } else if config.init_values.is_none() {
-                    // Zero-init pages: the shared commitment computed once above.
-                    let config = config.clone();
-                    Box::new(air.with_lazy_preprocessed_columns(
-                        zero_init_commitment.clone(),
-                        page::NUM_PREPROCESSED_COLS,
-                        Arc::new(move || page::preprocessed_columns(&config)),
-                    ))
-                } else {
-                    // ELF data pages: INIT is program-specific, so the commitment is
-                    // per-page. Prefer a caller-supplied `(page_base, commitment)`
-                    // (recursion guest); otherwise recompute from the ELF.
-                    // Deferred when it has to be computed: two dozen pages of
-                    // LDE and Merkle that only the univariate path compares.
-                    let supplied = page_commitments
-                        .unwrap_or(&[])
-                        .iter()
-                        .find(|(pb, _)| *pb == config.page_base)
-                        .map(|(_, c)| *c);
-                    let commitment =
-                        page::data_page_lazy_commitment(config, proof_options, supplied);
-                    let config = config.clone();
-                    Box::new(air.with_lazy_preprocessed_columns(
-                        commitment,
-                        page::NUM_PREPROCESSED_COLS,
-                        Arc::new(move || page::preprocessed_columns(&config)),
-                    ))
-                }
-            })
-            .collect();
         let memw_registers: Vec<_> = (0..table_counts.memw_register)
             .map(|i| {
                 Box::new(
@@ -1397,12 +1248,6 @@ impl VmAirs {
                     as VmAir
             })
             .collect();
-        let stores: Vec<_> = (0..table_counts.store)
-            .map(|i| {
-                Box::new(create_store_air(proof_options).with_name(&format!("STORE[{}]", i)))
-                    as VmAir
-            })
-            .collect();
         let cpu32s: Vec<_> = (0..table_counts.cpu32)
             .map(|i| {
                 Box::new(create_cpu32_air(proof_options).with_name(&format!("CPU32[{}]", i)))
@@ -1418,9 +1263,6 @@ impl VmAirs {
             bitwise,
             lts,
             shifts,
-            memws,
-            memw_aligneds,
-            loads,
             decode,
             muls,
             dvrms,
@@ -1437,13 +1279,12 @@ impl VmAirs {
             ecrecs,
             is_whs,
             register,
-            pages,
+            pages: Vec::new(),
             memw_registers,
             include_halt,
             include_blake3: table_counts.blake3 == 1,
             eqs,
             bytewises,
-            stores,
             cpu32s,
             local_bytes: Vec::new(),
             word_tables: std::array::from_fn(|_| Vec::new()),
@@ -1452,7 +1293,7 @@ impl VmAirs {
     }
 
     /// The call tables `tables` states (the verifier's reading of a statement,
-    /// [`call_tables::call_tables_under`]: kinds in increasing order of id),
+    /// [`call_tables::call_tables_of`]: kinds in increasing order of id),
     /// each kind's tables named `<NAME>[i]`, after CPU32's in
     /// [`Self::air_refs`] order. Refuses a kind whose table has not landed in
     /// this build, which the reading has already refused, and a kind's AIR
@@ -1508,15 +1349,13 @@ impl VmAirs {
             .collect();
     }
 
-    /// This set under the word memory format
-    /// (`tables::fused_memory::MemoryFormat::Words`): each page table PAGE_W
-    /// in PAGE's place (`page_configs` are this set's pages, in order), and
-    /// `counts[k]` tables of each word family `k`
-    /// ([`crate::tables::word_cpu::WORD_TABLES`]: the CPU's six by the words an
-    /// access touches, then MEMW_W), named `<family>[i]`, right after
-    /// STORE's; and each KECCAK table KECCAK_W, each ECREC table
-    /// ECREC_W and each COPY table COPY_W, in their places. Refuses a page PAGE_W cannot hold (a base that
-    /// is not page-aligned) or a page list that is not this set's.
+    /// This set's memory tables: a PAGE_W table a page of `page_configs` (the
+    /// block's pages, in order), and `counts[k]` tables of each word family
+    /// `k` ([`crate::tables::word_cpu::WORD_TABLES`]: the CPU's six by the
+    /// words an access touches, then MEMW_W), named `<family>[i]`, right after
+    /// BYTEWISE's; and each KECCAK table KECCAK_W, each ECREC table ECREC_W
+    /// and each COPY table COPY_W, in their places. Refuses a page PAGE_W
+    /// cannot hold (a base that is not page-aligned).
     #[cfg(test)]
     pub(crate) fn with_word_memory(
         &mut self,
@@ -1529,11 +1368,8 @@ impl VmAirs {
 
     /// [`Self::with_word_memory`] with the pages in page tables of runs of at
     /// most `2^page_run_log2` pages ([`crate::tables::page_w::page_tables`]),
-    /// each table's AIR in PAGE's place, in the tables' order: one PAGE_W
-    /// table a page at 0. The set holds a PAGE table for each of
-    /// `page_configs`, or none (the block's, built with no PAGE AIR to replace:
-    /// `block_whir::page_air_pages`). Refuses a page list or a run the rule
-    /// refuses.
+    /// in the tables' order: one PAGE_W table a page at 0. Refuses a page list
+    /// or a run the rule refuses.
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
     pub(crate) fn with_word_memory_at(
         &mut self,
@@ -1542,15 +1378,10 @@ impl VmAirs {
         page_configs: &[crate::tables::page::PageConfig],
         page_run_log2: u8,
     ) -> Result<(), Error> {
-        if !self.pages.is_empty() && page_configs.len() != self.pages.len() {
-            return Err(Error::Prover(format!(
-                "{} page configs for {} page tables",
-                page_configs.len(),
-                self.pages.len()
-            )));
-        }
         let tables = crate::tables::page_w::page_tables(page_configs, page_run_log2)
             .map_err(Error::Prover)?;
+        #[cfg(test)]
+        PAGE_AIRS_BUILT.with(|built| built.set(built.get() + tables.len()));
         self.pages = tables
             .iter()
             .map(|table| crate::table_airs::create_page_table_air(opts, table, page_configs))
@@ -1675,67 +1506,6 @@ pub(crate) fn compute_commit_bus_offset(
             .iter()
             .fold(FieldElement::<E>::zero(), |acc, term| acc + term),
     )
-}
-
-/// Replay the prover's Phase A (main trace commitments) to recover the shared
-/// LogUp challenges (z, alpha), over a proof view (owned or archived-in-place)
-/// — no `MultiProof` deserialization required either way.
-///
-/// Generic over the transcript for the same reason as `absorb_lfm_statement`:
-/// the replay is `append_bytes` plus `sample_field_element`, both on
-/// `IsTranscript`, so it is the same replay under any sponge.
-///
-/// ★ The preprocessed root absorbed is the one of the table's LEAF LAYOUT
-/// (S2), resolved exactly as the STARK prover and verifier resolve it —
-/// `stark::leaf_layout::table_leaf_layout(air, proof.trace_length())`, then
-/// `air.precomputed_commitment_for(layout)` — because that is the root the
-/// prover absorbed before sampling `z` and `α`. Absorbing the row-pair root
-/// for a one-row table replays a different transcript: the recovered `z`, `α`
-/// differ from the prover's, so every expected bus balance that depends on
-/// them (the LFM public words, the VM commit bus) is wrong and an honest proof
-/// is rejected. At the default format every layout is row pairs and this is
-/// the row-pair root, byte for byte what was absorbed before.
-///
-/// `None` = a preprocessed table has no root for its layout (never recomputed),
-/// or a sub-proof claims a trace length no proof can have
-/// (`stark::domain::trace_length_in_range`, checked before the layout is
-/// derived from it): the caller rejects, exactly as the STARK verifier would.
-#[cfg(test)]
-pub(crate) fn replay_transcript_phase_a_view<'p>(
-    airs: &[&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>],
-    proofs: impl ProofViewSource<'p, F, E, ()>,
-    transcript: &mut impl IsTranscript<E>,
-) -> Option<(FieldElement<E>, FieldElement<E>)> {
-    for (air, proof) in airs.iter().zip(proofs.view_iter()) {
-        if !stark::domain::trace_length_in_range(*air, proof.trace_length()) {
-            return None;
-        }
-        if air.is_preprocessed() {
-            let layout = stark::leaf_layout::table_leaf_layout(*air, proof.trace_length());
-            transcript.append_bytes(&air.precomputed_commitment_for(layout)?);
-        }
-        transcript.append_bytes(proof.lde_trace_main_merkle_root());
-    }
-    let z: FieldElement<E> = transcript.sample_field_element();
-    let alpha: FieldElement<E> = transcript.sample_field_element();
-    Some((z, alpha))
-}
-
-/// Computes the expected COMMIT bus balance for a proof view slice (owned or
-/// archived-in-place).
-#[cfg(test)]
-pub(crate) fn compute_expected_commit_bus_balance_view<'p>(
-    airs: &[&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>],
-    proofs: impl ProofViewSource<'p, F, E, ()>,
-    public_output_bytes: &[u8],
-    start_index: u64,
-    // Any transcript, not the byte one by name: the block path's transcript is
-    // whatever `hash_pin` pins, and on an algebraic branch that is a different
-    // TYPE rather than the same type over a different digest.
-    transcript: &mut impl crypto::fiat_shamir::is_transcript::IsTranscript<E>,
-) -> Option<FieldElement<E>> {
-    let (z, alpha) = replay_transcript_phase_a_view(airs, proofs, transcript)?;
-    compute_commit_bus_offset(public_output_bytes, start_index, &z, &alpha)
 }
 
 /// Bind the final cross-epoch GlobalMemory proof to the per-epoch proofs.

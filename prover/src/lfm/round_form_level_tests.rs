@@ -794,13 +794,11 @@ fn level_1_executes_over_a_words_blake3_base_and_refuses_its_tampers() {
 }
 
 /// The small BLAKE3 format under the WORD memory format: the in-row
-/// registers it needs, and with them the production format's limb-ordered
-/// aligned loads and stores and lean keccak rounds; first fold 4.
+/// registers it needs, and with them the production format's lean keccak
+/// rounds; first fold 4.
 fn words_format(rounds: B3Rounds) -> BlockFormat {
     BlockFormat {
-        memory: crate::tables::fused_memory::MemoryFormat::Words,
         registers: crate::tables::register::RegisterFormat::InRow,
-        memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder::Limbs,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Lean,
         ..format(rounds, WhirFolds::Uniform)
     }

@@ -14,19 +14,13 @@
 //!   it receives (an LRU cache of whole CPU tables,
 //!   `LAMBDA_VM_CARD_ROWS_CACHE_MIB`, default 768, each entry promised to the
 //!   backend's ledger), fills a CPU table it already holds without copying
-//!   its logs again, and derives a LOAD or STORE table from the cached logs
-//!   (`derive_rows_from_cache`, `kernels/card_rows.cu`) instead of copying
-//!   its records: the table's rows' cycles go up instead (4 bytes a row
-//!   against 32), read from the records' timestamps. One launch for a
-//!   group's LOAD tables and one for its STORE tables. A table whose cycles
-//!   the cache does not hold, after this group's CPU tables are in it, goes
-//!   up as records, as today. And MEMW_R is built on the card from the same
-//!   cached logs (`derive_registers_from_cache`) and the 8-byte words the
+//!   its logs again, and builds MEMW_R on the card from the cached logs
+//!   (`derive_registers_from_cache`, `kernels/card_rows.cu`) and the 8-byte words the
 //!   walk writes in place of the 32-byte rows (`prover`'s `register_words`),
 //!   with no host pass at the upload; the rows of cycles the card will not
 //!   hold are decoded on the host and sent whole. A build that cannot write
-//!   words (no record mode, no CPU logs kept) sends MEMW_R as rows, and LOAD
-//!   and STORE are still derived. Measured on whole blocks against `order`:
+//!   words (no record mode, no CPU logs kept) sends MEMW_R as rows. Measured
+//!   on whole blocks against `order` (when LOAD and STORE were derived too):
 //!   −0.42 s on a median one, −1.66 s on a large one (the trace built −0.28 /
 //!   −0.62 s).
 //!
@@ -50,9 +44,7 @@ use cudarc::nvrtc::Ptx;
 
 use crate::columns::{DeviceColumns, TableClock, TableUpload};
 use crate::device::{DeviceReservation, alloc_or_trim, backend};
-use crate::fill::{
-    CardDecode, CpuLogsOnCard, FillChecks, LoadOpC, LogC, RecordsInput, RegRowC, Staged, StoreOpC,
-};
+use crate::fill::{CardDecode, CpuLogsOnCard, FillChecks, LogC, RecordsInput, RegRowC, Staged};
 
 const CARD_ROWS_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/card_rows.cubin"));
 const ROW_BLOCK: u32 = 256;
@@ -158,17 +150,6 @@ pub fn set_mode_override(mode: Option<Mode>) {
     OVERRIDE.store(v, Ordering::Relaxed);
 }
 
-/// A card test's mutant: each derived row's cycle read this many cycles late
-/// (0: none), in the families [`FAULT_FAMILIES`] names. The test must see
-/// other words, or the group declined.
-#[doc(hidden)]
-pub static FAULT_CYCLE_SHIFT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// The families [`FAULT_CYCLE_SHIFT`] moves: bit 0 LOAD, bit 1 STORE (0:
-/// both).
-#[doc(hidden)]
-pub static FAULT_FAMILIES: AtomicU8 = AtomicU8::new(0);
-
 /// A card test's mutants of the card-built register rows' kernel, one bit
 /// each (0: none). The test must see other words, or the group declined.
 #[doc(hidden)]
@@ -203,10 +184,6 @@ struct Counters {
     cpu_copies: AtomicU64,
     cpu_kept: AtomicU64,
     evicted: AtomicU64,
-    derived_load: AtomicU64,
-    derived_store: AtomicU64,
-    records_load: AtomicU64,
-    records_store: AtomicU64,
     list_bytes: AtomicU64,
     records_bytes_spared: AtomicU64,
     log_bytes_spared: AtomicU64,
@@ -241,11 +218,6 @@ pub struct Stats {
     pub cpu_copies: u64,
     pub cpu_kept: u64,
     pub evicted: u64,
-    /// LOAD and STORE tables derived; sent as records.
-    pub derived_load: u64,
-    pub derived_store: u64,
-    pub records_load: u64,
-    pub records_store: u64,
     /// Bytes of cycle lists sent; of records not sent (MEMW_R's included);
     /// of CPU logs not sent.
     pub list_bytes: u64,
@@ -280,10 +252,6 @@ pub fn stats() -> Stats {
         cpu_copies: l(&c.cpu_copies),
         cpu_kept: l(&c.cpu_kept),
         evicted: l(&c.evicted),
-        derived_load: l(&c.derived_load),
-        derived_store: l(&c.derived_store),
-        records_load: l(&c.records_load),
-        records_store: l(&c.records_store),
         list_bytes: l(&c.list_bytes),
         records_bytes_spared: l(&c.records_bytes_spared),
         log_bytes_spared: l(&c.log_bytes_spared),
@@ -395,10 +363,6 @@ pub fn clear() {
         &c.cpu_copies,
         &c.cpu_kept,
         &c.evicted,
-        &c.derived_load,
-        &c.derived_store,
-        &c.records_load,
-        &c.records_store,
         &c.list_bytes,
         &c.records_bytes_spared,
         &c.log_bytes_spared,
@@ -441,7 +405,7 @@ pub fn report_line() -> String {
         String::new()
     };
     format!(
-        "BLOCK CARD ROWS: mode {} · groups {} (order refused {}, declined {}) · CPU tables from the cache {}, copied {}, kept {}, let go {} · LOAD derived {} of {} · STORE derived {} of {} · cycle lists {} B · records not sent {} B · CPU logs not sent {} B · cache {} entries, {} B, budget {} B{registers}",
+        "BLOCK CARD ROWS: mode {} · groups {} (order refused {}, declined {}) · CPU tables from the cache {}, copied {}, kept {}, let go {} · cycle lists {} B · records not sent {} B · CPU logs not sent {} B · cache {} entries, {} B, budget {} B{registers}",
         mode().name(),
         s.groups,
         s.order_refused,
@@ -450,10 +414,6 @@ pub fn report_line() -> String {
         s.cpu_copies,
         s.cpu_kept,
         s.evicted,
-        s.derived_load,
-        s.derived_load + s.records_load,
-        s.derived_store,
-        s.derived_store + s.records_store,
         s.list_bytes,
         s.records_bytes_spared,
         s.log_bytes_spared,
@@ -477,64 +437,6 @@ pub fn held() -> (usize, u64) {
 // ---------------------------------------------------------------------------
 // Pure parts, tested on the host.
 // ---------------------------------------------------------------------------
-
-/// A record with the timestamp of the cycle that made it.
-pub trait Timestamped {
-    fn timestamp(&self) -> u64;
-}
-
-impl Timestamped for LoadOpC {
-    fn timestamp(&self) -> u64 {
-        self.timestamp
-    }
-}
-
-impl Timestamped for StoreOpC {
-    fn timestamp(&self) -> u64 {
-        self.timestamp
-    }
-}
-
-/// Each record's cycle (`timestamp = 4·cycle + 4`), in order, and the least
-/// and the greatest; `None` for no record or a timestamp no cycle has.
-pub fn cycles_of<T: Timestamped>(pieces: &[&[T]]) -> Option<(Vec<u32>, u64, u64)> {
-    let n: usize = pieces.iter().map(|p| p.len()).sum();
-    if n == 0 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(n);
-    let (mut lo, mut hi) = (u64::MAX, 0u64);
-    for piece in pieces {
-        for record in piece.iter() {
-            let ts = record.timestamp();
-            if ts < 4 || ts % 4 != 0 {
-                return None;
-            }
-            let cycle = ts / 4 - 1;
-            out.push(u32::try_from(cycle).ok()?);
-            lo = lo.min(cycle);
-            hi = hi.max(cycle);
-        }
-    }
-    Some((out, lo, hi))
-}
-
-/// Whether the ranges `held` (first cycle → length, disjoint) hold every
-/// cycle of `[lo, hi]`.
-pub fn covers(held: &BTreeMap<u64, u64>, lo: u64, hi: u64) -> bool {
-    let mut next = lo;
-    let start = held.range(..=lo).next_back().map_or(lo, |(&f, _)| f);
-    for (&first, &n) in held.range(start..) {
-        if first > next {
-            return false;
-        }
-        next = next.max(first + n);
-        if next > hi {
-            return true;
-        }
-    }
-    false
-}
 
 // ---------------------------------------------------------------------------
 // The register rows: which cross as their words, which whole.
@@ -568,17 +470,6 @@ struct CachedLogsC {
     logs: u64,
 }
 
-/// `card_rows.cu`'s `RowsTableC`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-struct RowsTableC {
-    cycles: u64,
-    rows: u64,
-    height: u64,
-    out: u64,
-    before: u64,
-}
-
 /// `card_rows.cu`'s `RegistersTableC`: a MEMW_R table built on the card,
 /// its words and whole rows ([`WordsPlan`]).
 #[repr(C)]
@@ -597,18 +488,15 @@ struct RegistersTableC {
 
 const _: () = {
     assert!(std::mem::size_of::<CachedLogsC>() == 24);
-    assert!(std::mem::size_of::<RowsTableC>() == 40);
     assert!(std::mem::size_of::<RegistersTableC>() == 56);
 };
 
 // SAFETY: plain `#[repr(C)]` data of `u64`s, as the kernel reads them.
 unsafe impl DeviceRepr for CachedLogsC {}
-unsafe impl DeviceRepr for RowsTableC {}
 unsafe impl DeviceRepr for RegistersTableC {}
 
 struct Module {
     _module: Arc<CudaModule>,
-    rows: CudaFunction,
     registers: CudaFunction,
 }
 
@@ -623,7 +511,6 @@ fn module() -> crate::Result<&'static Module> {
         .ctx
         .load_module(Ptx::from_binary(CARD_ROWS_CUBIN.to_vec()))?;
     let m = Module {
-        rows: module.load_function("derive_rows_from_cache")?,
         registers: module.load_function("derive_registers_from_cache")?,
         _module: module,
     };
@@ -642,11 +529,6 @@ enum Plan {
     Records,
     /// A CPU table the cache holds: filled from its logs, nothing copied.
     CpuHit(u64),
-    /// A LOAD (`false`) or STORE table derived from the cached logs.
-    Derived {
-        store: bool,
-        cycles: Vec<u32>,
-    },
     /// A MEMW_R table built from the walk's words and the cached logs.
     Words(WordsPlan),
 }
@@ -774,12 +656,12 @@ fn plan_words(
 }
 
 /// Whether a group's plans build any table on the card from the logs it
-/// holds (LOAD or STORE derived, MEMW_R built from words):
+/// holds (MEMW_R built from words):
 /// then its cached logs go up as descriptors and the derive kernels launch.
 /// A table planned so and never launched would keep whatever its store held.
 fn launches_from_logs(plans: &[Plan]) -> bool {
     plans.iter().any(|p| match p {
-        Plan::Derived { .. } | Plan::Words(_) => true,
+        Plan::Words(_) => true,
         Plan::Wide | Plan::Narrow | Plan::Records | Plan::CpuHit(_) => false,
     })
 }
@@ -870,46 +752,6 @@ pub(crate) fn upload_tables(tables: &[TableUpload<'_>]) -> Option<DeviceColumns>
                 .as_ref()
                 .is_some_and(|d| Arc::ptr_eq(d, &e.decode))
         });
-        for (plan, table) in plans.iter_mut().zip(tables) {
-            let TableUpload::Records(records) = table else {
-                continue;
-            };
-            let (store, cycles) = match records {
-                RecordsInput::Load { records, rows } if records_len(records) == *rows => {
-                    (false, cycles_of(records))
-                }
-                RecordsInput::Store { records, rows } if records_len(records) == *rows => {
-                    (true, cycles_of(records))
-                }
-                _ => continue,
-            };
-            let counter = if store {
-                &counters().records_store
-            } else {
-                &counters().records_load
-            };
-            let Some((mut cycles, lo, hi)) = cycles else {
-                add(counter, 1);
-                continue;
-            };
-            let shift = FAULT_CYCLE_SHIFT.load(Ordering::Relaxed);
-            let families = FAULT_FAMILIES.load(Ordering::Relaxed);
-            let this = if store { 2 } else { 1 };
-            if shift != 0 && (families == 0 || families & this != 0) {
-                cycles.iter_mut().for_each(|c| *c = c.wrapping_add(shift));
-            }
-            if !all_one || !covers(&held, lo, hi) {
-                add(counter, 1);
-                continue;
-            }
-            // Keep the entries it reads: nothing evicts them in this upload.
-            for (&first, e) in cache.entries.range_mut(..=hi) {
-                if first + e.n as u64 > lo {
-                    e.tick = tick;
-                }
-            }
-            *plan = Plan::Derived { store, cycles };
-        }
         // Words mode: MEMW_R's tables as the walk wrote them; the rows of
         // cycles the card will not hold decoded on the host.
         if mode == Mode::Words && all_one {
@@ -956,7 +798,6 @@ pub(crate) fn upload_tables(tables: &[TableUpload<'_>]) -> Option<DeviceColumns>
         .zip(&plans)
         .map(|(table, plan)| match (table, plan) {
             (TableUpload::Records(records), Plan::Records) => records.bytes() as u64,
-            (_, Plan::Derived { cycles, .. }) => (cycles.len() * 4) as u64,
             (_, Plan::Words(plan)) => {
                 (plan.n * 8 + (plan.n_whole + plan.extra.len()) * std::mem::size_of::<RegRowC>())
                     as u64
@@ -985,7 +826,6 @@ pub(crate) fn upload_tables(tables: &[TableUpload<'_>]) -> Option<DeviceColumns>
 
     // ---- pass 1: every copy ----
     let mut staged: Vec<Option<Staged<'_>>> = Vec::with_capacity(tables.len());
-    let mut lists: Vec<Option<CudaSlice<u32>>> = Vec::with_capacity(tables.len());
     // A MEMW_R table built on the card: its words and whole rows up.
     // (words, whole rows, the first whole row's run index, rows)
     type RegistersUp = (CudaSlice<u64>, Option<CudaSlice<RegRowC>>, u64, u64);
@@ -994,7 +834,7 @@ pub(crate) fn upload_tables(tables: &[TableUpload<'_>]) -> Option<DeviceColumns>
     let mut offsets = Vec::with_capacity(tables.len());
     for (table, plan) in tables.iter().zip(&plans) {
         offsets.push(at);
-        let (mut s, mut l, mut r) = (None, None, None);
+        let (mut s, mut r) = (None, None);
         match (table, plan) {
             (TableUpload::Wide(columns), _) => {
                 for column in columns.iter() {
@@ -1009,7 +849,6 @@ pub(crate) fn upload_tables(tables: &[TableUpload<'_>]) -> Option<DeviceColumns>
                     at += column.len();
                 }
                 staged.push(None);
-                lists.push(None);
                 registers_up.push(None);
                 continue;
             }
@@ -1039,25 +878,6 @@ pub(crate) fn upload_tables(tables: &[TableUpload<'_>]) -> Option<DeviceColumns>
                     // Side records are never cached: they go up each time.
                     sides: crate::fill::upload_sides(&stream, sides, e.n).ok()?,
                 });
-            }
-            (TableUpload::Records(records), Plan::Derived { store, cycles }) => {
-                crate::pinned::note_upload_from(
-                    crate::pinned::UploadSource::CycleLists,
-                    cycles.as_ptr().cast(),
-                    cycles.len() * 4,
-                );
-                l = Some(stream.clone_htod(cycles).ok()?);
-                add(&counters().list_bytes, (cycles.len() * 4) as u64);
-                add(&counters().records_bytes_spared, records.bytes() as u64);
-                add(
-                    if *store {
-                        &counters().derived_store
-                    } else {
-                        &counters().derived_load
-                    },
-                    1,
-                );
-                s = Some(Staged::Elsewhere);
             }
             (
                 TableUpload::Records(
@@ -1133,7 +953,6 @@ pub(crate) fn upload_tables(tables: &[TableUpload<'_>]) -> Option<DeviceColumns>
         spans.extend((0..cols).map(|k| (at + k * rows, rows)));
         at += rows * cols;
         staged.push(s);
-        lists.push(l);
         registers_up.push(r);
     }
 
@@ -1142,7 +961,6 @@ pub(crate) fn upload_tables(tables: &[TableUpload<'_>]) -> Option<DeviceColumns>
     let mut kernels_ok = true;
     let derived_any = launches_from_logs(&plans);
     let mut entry_descs: Vec<CachedLogsC> = Vec::new();
-    let mut table_descs: [Vec<RowsTableC>; 2] = [Vec::new(), Vec::new()];
     let mut register_descs: Vec<RegistersTableC> = Vec::new();
     let mut decode_for: Option<Arc<CardDecode>> = None;
     if derived_any {
@@ -1187,24 +1005,6 @@ pub(crate) fn upload_tables(tables: &[TableUpload<'_>]) -> Option<DeviceColumns>
         }
         entry_descs = by_first.into_values().collect();
         let (base, _record) = buffer.device_ptr(&stream);
-        for ((table, plan), (list, &offset)) in
-            tables.iter().zip(&plans).zip(lists.iter().zip(&offsets))
-        {
-            if let (Plan::Derived { store, cycles }, Some(list), TableUpload::Records(records)) =
-                (plan, list, table)
-            {
-                let (cycles_at, _record) = list.device_ptr(&stream);
-                let family = &mut table_descs[usize::from(*store)];
-                let before = family.last().map_or(0, |t| t.before + t.rows);
-                family.push(RowsTableC {
-                    cycles: cycles_at,
-                    rows: cycles.len() as u64,
-                    height: records.rows() as u64,
-                    out: base + (offset * 8) as u64,
-                    before,
-                });
-            }
-        }
         for ((table, plan), (up, &offset)) in tables
             .iter()
             .zip(&plans)
@@ -1234,10 +1034,6 @@ pub(crate) fn upload_tables(tables: &[TableUpload<'_>]) -> Option<DeviceColumns>
     let entries_dev = (!entry_descs.is_empty())
         .then(|| stream.clone_htod(&entry_descs).ok())
         .flatten();
-    let tables_dev: Vec<Option<CudaSlice<RowsTableC>>> = table_descs
-        .iter()
-        .map(|t| (!t.is_empty()).then(|| stream.clone_htod(t).ok()).flatten())
-        .collect();
     let registers_dev = (!register_descs.is_empty())
         .then(|| stream.clone_htod(&register_descs).ok())
         .flatten();
@@ -1274,43 +1070,6 @@ pub(crate) fn upload_tables(tables: &[TableUpload<'_>]) -> Option<DeviceColumns>
         let m = module().ok()?;
         let (dec, runs, nruns) = decode.parts();
         let nentries = u32::try_from(entry_descs.len()).ok()?;
-        for (k, (descs, dev)) in table_descs.iter().zip(&tables_dev).enumerate() {
-            let Some(dev) = dev else { continue };
-            let total_rows = descs.last().map_or(0, |t| t.before + t.rows);
-            let ntables = u32::try_from(descs.len()).ok()?;
-            let store = k as u32;
-            let missing = checks.missing(&stream).ok()?;
-            let config = LaunchConfig {
-                grid_dim: (
-                    u32::try_from(total_rows.div_ceil(u64::from(ROW_BLOCK))).ok()?,
-                    1,
-                    1,
-                ),
-                block_dim: (ROW_BLOCK, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            let clock = TableClock::start(&stream, true);
-            // SAFETY: the descriptors name buffers alive until the stream
-            // is synchronized below: the cache's entries (kept by the lock
-            // and this upload's tick), this group's copies, the store.
-            let launched = unsafe {
-                stream
-                    .launch_builder(&m.rows)
-                    .arg(entries)
-                    .arg(&nentries)
-                    .arg(dev)
-                    .arg(&ntables)
-                    .arg(&total_rows)
-                    .arg(&store)
-                    .arg(dec)
-                    .arg(runs)
-                    .arg(&nruns)
-                    .arg(missing)
-                    .launch(config)
-            };
-            kernels_ok &= launched.is_ok();
-            clocks.extend(clock.filter(|c| c.done.record(&stream).is_ok()));
-        }
         // The MEMW_R tables built on the card, one launch: a thread a row.
         if let Some(last) = register_descs.last() {
             let total_rows = last.before + last.rows;
@@ -1402,10 +1161,6 @@ pub(crate) fn upload_tables(tables: &[TableUpload<'_>]) -> Option<DeviceColumns>
     }
     drop(guard);
     Some(DeviceColumns::from_parts(stream, buffer, spans, room))
-}
-
-fn records_len<T>(pieces: &[&[T]]) -> usize {
-    pieces.iter().map(|p| p.len()).sum()
 }
 
 /// What a CPU table's logs are taken to be when the cache is asked for them:
@@ -1536,13 +1291,6 @@ fn keep(
 mod tests {
     use super::*;
 
-    fn op(ts: u64) -> LoadOpC {
-        LoadOpC {
-            timestamp: ts,
-            ..LoadOpC::default()
-        }
-    }
-
     #[test]
     fn the_knob_reads_its_words_and_refuses_the_rest() {
         // Unset is the default, words.
@@ -1622,30 +1370,12 @@ mod tests {
         };
         assert!(launches_from_logs(&[Plan::Records, words()]));
         assert!(launches_from_logs(&[words()]));
-        assert!(launches_from_logs(&[Plan::Derived {
-            store: false,
-            cycles: Vec::new()
-        }]));
         assert!(!launches_from_logs(&[
             Plan::Wide,
             Plan::Narrow,
             Plan::Records,
             Plan::CpuHit(0)
         ]));
-    }
-
-    #[test]
-    fn a_records_cycle_is_its_timestamp_less_four_over_four() {
-        let a = [op(4), op(4 * 9 + 4)];
-        let b = [op(4 * 7 + 4)];
-        let (cycles, lo, hi) = cycles_of(&[&a[..], &b[..]]).expect("cycles");
-        assert_eq!(cycles, vec![0, 9, 7]);
-        assert_eq!((lo, hi), (0, 9));
-        // No cycle has these timestamps.
-        assert!(cycles_of(&[&[op(0)][..]]).is_none());
-        assert!(cycles_of(&[&[op(6)][..]]).is_none());
-        assert!(cycles_of(&[&[op(4 * (1u64 << 32) + 4)][..]]).is_none());
-        assert!(cycles_of::<LoadOpC>(&[]).is_none());
     }
 
     fn logs(n: u64) -> Vec<LogC> {
@@ -1694,19 +1424,5 @@ mod tests {
         // The same logs cut into other pieces: another identity too.
         let (a, b) = copy.split_at(1000);
         assert_ne!(Identity::of(&[a, b]), Identity::of(&[&copy[..]]));
-    }
-
-    #[test]
-    fn coverage_needs_every_cycle_between_the_ends() {
-        let held: BTreeMap<u64, u64> = [(0, 10), (10, 10), (30, 10)].into_iter().collect();
-        assert!(covers(&held, 0, 19));
-        assert!(covers(&held, 3, 12));
-        assert!(covers(&held, 30, 39));
-        assert!(!covers(&held, 15, 25), "the gap 20..30");
-        assert!(!covers(&held, 35, 40), "past the last");
-        assert!(!covers(&BTreeMap::new(), 0, 0));
-        let one: BTreeMap<u64, u64> = [(5, 1)].into_iter().collect();
-        assert!(covers(&one, 5, 5));
-        assert!(!covers(&one, 4, 5));
     }
 }

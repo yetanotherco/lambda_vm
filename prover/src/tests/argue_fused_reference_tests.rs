@@ -476,7 +476,7 @@ fn every_table_meets_the_base_field_precondition() {
 fn stage1_sends_todays_messages_on_every_table() {
     let vm = vm_airs();
     let airs = every_air(&vm);
-    assert_eq!(airs.len(), 26, "26 VM tables");
+    assert_eq!(airs.len(), 21, "21 VM tables");
     for (at, (air, label)) in airs.iter().enumerate() {
         for n in [1usize, 2, 3, 5] {
             let mut rng = Rng::new((at * 100 + n) as u64);
@@ -1466,9 +1466,7 @@ fn a_second_bus_on_the_card_sends_the_hosts_messages() {
 }
 
 fn grid_production_airs() -> Vec<crate::test_utils::LabeledAir> {
-    use crate::tables::{
-        ecdas::EcdasForm, keccak_rnd::KeccakRndForm, memw_aligned::MemwAlignedOrder,
-    };
+    use crate::tables::{ecdas::EcdasForm, keccak_rnd::KeccakRndForm};
     use crate::test_utils::*;
 
     let opts = stark::proof::options::GoldilocksCubicProofOptions::with_blowup(2)
@@ -1486,10 +1484,6 @@ fn grid_production_airs() -> Vec<crate::test_utils::LabeledAir> {
         (
             "MEMW_R residual",
             Box::new(create_register_residual_air(&opts)),
-        ),
-        (
-            "MEMW_A limbs",
-            Box::new(create_memw_aligned_air_for(&opts, MemwAlignedOrder::Limbs)),
         ),
         (
             "ECDAS halves",
@@ -1661,7 +1655,7 @@ fn the_split_grid_matches_the_whole_grid_on_every_cubic_program() {
         eprintln!("{label}: split grid matches");
         tested += 1;
     }
-    assert_eq!(tested, 24);
+    assert_eq!(tested, 23);
 }
 
 #[cfg(feature = "cuda")]

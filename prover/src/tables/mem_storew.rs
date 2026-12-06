@@ -1,5 +1,5 @@
 //! MEM_STOREW binds 1-, 2- or 4-byte stores within a word under
-//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words). The aligned token key fixes
+//! the word memory format. The aligned token key fixes
 //! the one-hot offset, and the width constraints keep the replacement inside that word. AreBytes
 //! checks the old word and source register bytes. The placement equations preserve the other bytes
 //! and produce canonical halves from checked bytes.

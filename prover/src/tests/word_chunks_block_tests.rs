@@ -15,7 +15,6 @@ use crate::block_whir::{
     BlockFormat, BlockWhirProof, Deviations, WordChunks, prove_block_whir_with, verify_block_whir,
 };
 use crate::tables::MaxRowsConfig;
-use crate::tables::fused_memory::MemoryFormat;
 use crate::tables::trace_builder::{FinishEarly, HostHoist, WalkCuts};
 use crate::test_utils::asm_elf_bytes;
 use stark::proof::options::ProofOptions;
@@ -72,9 +71,7 @@ fn assert_word_chunks_identity(name: &str, input: &[u8], regen: Option<RegenMode
         return;
     }
     let opts = ProofOptions::default_test_options();
-    let format = BlockFormat::production()
-        .with_memory(MemoryFormat::Words)
-        .with_page_run(0);
+    let format = BlockFormat::production().with_page_run(0);
     let tiny = MaxRowsConfig {
         mem_load: 4,
         mem_store: 4,
@@ -167,9 +164,7 @@ fn the_default_word_chunks_and_walkers_preserve_the_opt_out_proof_bytes() {
     }
     let elf = asm_elf_bytes("fused_mem_cases");
     let opts = ProofOptions::default_test_options();
-    let format = BlockFormat::production()
-        .with_memory(MemoryFormat::Words)
-        .with_page_run(0);
+    let format = BlockFormat::production().with_page_run(0);
     let tiny = MaxRowsConfig {
         mem_load: 4,
         mem_store: 4,
@@ -227,9 +222,7 @@ mod word_chunks_with_no_stream {
     }
 
     fn words() -> BlockFormat {
-        BlockFormat::production()
-            .with_memory(MemoryFormat::Words)
-            .with_page_run(0)
+        BlockFormat::production().with_page_run(0)
     }
 
     fn assert_default_proves(format: BlockFormat, drop_streamed_ops: bool, word_stream: bool) {

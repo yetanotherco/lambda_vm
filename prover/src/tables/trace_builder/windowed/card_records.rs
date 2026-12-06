@@ -16,13 +16,9 @@ use multilinear::records::{DecodeRecords, PagesReturned, Records, RecordsFill, T
 use super::{Segments, StreamTable, Table};
 use crate::tables::decode::DecodeTable;
 use crate::tables::gpack::TraceForm;
-use crate::tables::load::LoadOperation;
-use crate::tables::memw::MemwOperation;
-use crate::tables::memw_aligned::AlignedRow;
 use crate::tables::memw_register::RegRow;
 use crate::tables::shift::ShiftOperation;
-use crate::tables::store::StoreOperation;
-use crate::tables::{cpu, load, memw, memw_aligned, memw_register, shift, store};
+use crate::tables::{cpu, memw_register, shift};
 
 /// The program's DECODE table for the CPU chunks held as logs: the host's,
 /// which a host reader fills with, and its rows as the card reads them.
@@ -400,9 +396,8 @@ impl TableRecords for RegisterRowRecords {
 }
 
 /// A streamed family whose full chunks may be held as their rows, one record a
-/// row, the walk's own structs read in place by the card (MEMW_A's aligned
-/// rows, LOAD's, STORE's, MEMW's and SHIFT's ops): the records as the card
-/// reads them, and the host fill of the same rows.
+/// row, the walk's own structs read in place by the card (SHIFT's ops): the
+/// records as the card reads them, and the host fill of the same rows.
 pub(crate) trait RowFamily: Sized + Send + Sync + 'static {
     const TABLE: StreamTable;
     const COLUMNS: usize;
@@ -414,95 +409,6 @@ pub(crate) trait RowFamily: Sized + Send + Sync + 'static {
     /// A test's fault: the same row, its timestamp `cycles` later.
     #[cfg(test)]
     fn later(&self, cycles: u64) -> Self;
-}
-
-impl RowFamily for AlignedRow {
-    const TABLE: StreamTable = StreamTable::MemwAligned;
-    const COLUMNS: usize = memw_aligned::cols::NUM_COLUMNS;
-
-    fn fill(pieces: Vec<&[Self]>) -> RecordsFill<'_> {
-        RecordsFill::MemwA {
-            rows: pieces.into_iter().map(memw_aligned::card_rows).collect(),
-        }
-    }
-
-    fn host_fill(pieces: &[&[Self]], form: TraceForm) -> Table {
-        memw_aligned::generate_memw_aligned_trace_segments_as(pieces, form)
-    }
-
-    #[cfg(test)]
-    fn later(&self, cycles: u64) -> Self {
-        AlignedRow::later(*self, cycles)
-    }
-}
-
-impl RowFamily for LoadOperation {
-    const TABLE: StreamTable = StreamTable::Load;
-    const COLUMNS: usize = load::cols::NUM_COLUMNS;
-
-    fn fill(pieces: Vec<&[Self]>) -> RecordsFill<'_> {
-        RecordsFill::Load {
-            ops: pieces.into_iter().map(load::card_ops).collect(),
-        }
-    }
-
-    fn host_fill(pieces: &[&[Self]], form: TraceForm) -> Table {
-        load::generate_load_trace_segments_as(pieces, form)
-    }
-
-    #[cfg(test)]
-    fn later(&self, cycles: u64) -> Self {
-        Self {
-            timestamp: self.timestamp + cycles,
-            ..self.clone()
-        }
-    }
-}
-
-impl RowFamily for StoreOperation {
-    const TABLE: StreamTable = StreamTable::Store;
-    const COLUMNS: usize = store::cols::NUM_COLUMNS;
-
-    fn fill(pieces: Vec<&[Self]>) -> RecordsFill<'_> {
-        RecordsFill::Store {
-            ops: pieces.into_iter().map(store::card_ops).collect(),
-        }
-    }
-
-    fn host_fill(pieces: &[&[Self]], form: TraceForm) -> Table {
-        store::generate_store_trace_segments_as(pieces, form)
-    }
-
-    #[cfg(test)]
-    fn later(&self, cycles: u64) -> Self {
-        Self {
-            timestamp: self.timestamp + cycles,
-            ..self.clone()
-        }
-    }
-}
-
-impl RowFamily for MemwOperation {
-    const TABLE: StreamTable = StreamTable::Memw;
-    const COLUMNS: usize = memw::cols::NUM_COLUMNS;
-
-    fn fill(pieces: Vec<&[Self]>) -> RecordsFill<'_> {
-        RecordsFill::Memw {
-            ops: pieces.into_iter().map(memw::card_ops).collect(),
-        }
-    }
-
-    fn host_fill(pieces: &[&[Self]], form: TraceForm) -> Table {
-        memw::generate_memw_trace_segments_as(pieces, form)
-    }
-
-    #[cfg(test)]
-    fn later(&self, cycles: u64) -> Self {
-        Self {
-            timestamp: self.timestamp + cycles,
-            ..self.clone()
-        }
-    }
 }
 
 impl RowFamily for ShiftOperation {

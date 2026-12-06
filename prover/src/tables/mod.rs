@@ -14,12 +14,8 @@
 //!
 //! ## Memory Tables
 //!
-//! - **MEMW**: Memory word read/write table (unaligned/split-timestamp path, 49 cols, 26 interactions)
-//! - **MEMW_A**: Memory word read/write table (aligned fast path, 29 cols, 20 interactions)
-//! - **LOAD**: Memory load with extension table
 //! - **MEM_LOAD8**, **MEM_STORE8**, **MEM_LOADW**, **MEM_STOREW**, **MEM_LOAD2W**, **MEM_STORE2W**: a CPU load or store checked in one row with its words' tokens, by the words it touches (the word memory format, `word_cpu`)
 //! - **PAGE_W**, **MEMW_W**: a page's words' first and last tokens, and a chip's word access (the word memory format)
-//! - **PAGE**: Paged memory init/final table (one per used page)
 //! - **REGISTER**: Register init/final table for x0-x31, x254, and x255 word addresses
 
 pub mod types;
@@ -54,7 +50,6 @@ mod ecrec_w_tests;
 pub mod ecsm;
 pub mod eq;
 pub mod fp381;
-pub mod fused_memory;
 pub mod global_memory;
 pub mod halt;
 pub mod hint;
@@ -65,7 +60,6 @@ pub mod keccak_rnd;
 pub mod keccak_w;
 #[cfg(test)]
 mod keccak_w_tests;
-pub mod load;
 pub mod local_bytes;
 pub mod local_to_global;
 pub mod lt;
@@ -76,7 +70,6 @@ pub mod mem_store2w;
 pub mod mem_store8;
 pub mod mem_storew;
 pub mod memw;
-pub mod memw_aligned;
 pub mod memw_register;
 pub mod memw_w;
 pub mod mul;
@@ -96,7 +89,6 @@ pub mod sha256_schedule;
 #[cfg(test)]
 mod sha256_tests;
 pub mod shift;
-pub mod store;
 pub mod trace_builder;
 pub mod trace_hash;
 pub mod word_cpu;
@@ -167,18 +159,14 @@ pub mod max_rows {
 #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct MaxRowsConfig {
     pub cpu: usize,
-    pub memw: usize,
-    pub memw_aligned: usize,
     pub dvrm: usize,
     pub mul: usize,
     pub lt: usize,
     pub shift: usize,
-    pub load: usize,
     pub branch: usize,
     pub memw_register: usize,
     pub eq: usize,
     pub bytewise: usize,
-    pub store: usize,
     pub cpu32: usize,
     /// The word memory format's families: MEM_LOAD8, MEM_LOADW and MEM_LOAD2W
     /// at `mem_load`; MEM_STORE8, MEM_STOREW, MEM_STORE2W and MEMW_W at
@@ -224,18 +212,14 @@ impl Default for MaxRowsConfig {
         }
         Self {
             cpu: max_rows::CPU,
-            memw: max_rows::MEMW,
-            memw_aligned: max_rows::MEMW_A,
             dvrm: max_rows::DVRM,
             mul: max_rows::MUL,
             lt: max_rows::LT,
             shift: max_rows::SHIFT,
-            load: max_rows::LOAD,
             branch: max_rows::BRANCH,
             memw_register: max_rows::MEMW_R,
             eq: max_rows::EQ,
             bytewise: max_rows::BYTEWISE,
-            store: max_rows::STORE,
             cpu32: max_rows::CPU32,
             mem_load: max_rows::MEM_LOAD,
             mem_store: max_rows::MEM_STORE,
@@ -248,18 +232,14 @@ impl MaxRowsConfig {
     pub fn uniform(rows: usize) -> Self {
         Self {
             cpu: rows,
-            memw: rows,
-            memw_aligned: rows,
             dvrm: rows,
             mul: rows,
             lt: rows,
             shift: rows,
-            load: rows,
             branch: rows,
             memw_register: rows,
             eq: rows,
             bytewise: rows,
-            store: rows,
             cpu32: rows,
             mem_load: rows,
             mem_store: rows,
@@ -271,18 +251,14 @@ impl MaxRowsConfig {
     pub fn small() -> Self {
         Self {
             cpu: 1 << 5,
-            memw: 1 << 5,
-            memw_aligned: 1 << 5,
             dvrm: 1 << 5,
             mul: 1 << 5,
             lt: 1 << 5,
             shift: 1 << 5,
-            load: 1 << 5,
             branch: 1 << 5,
             memw_register: 1 << 5,
             eq: 1 << 5,
             bytewise: 1 << 5,
-            store: 1 << 5,
             cpu32: 1 << 5,
             mem_load: 1 << 5,
             mem_store: 1 << 5,

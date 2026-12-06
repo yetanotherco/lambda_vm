@@ -12,7 +12,6 @@ use crate::block_whir::{
 };
 use crate::call_tables::CallTable;
 use crate::tables::MaxRowsConfig;
-use crate::tables::fused_memory::MemoryFormat;
 use crate::test_utils::asm_elf_bytes;
 use ecsm::bn254::{Affine, U256};
 use executor::bn254::{point_of_words, words_of_point};
@@ -20,9 +19,7 @@ use stark::multilinear_table::batched::VerifierChecks;
 use stark::proof::options::ProofOptions;
 
 fn words_format() -> BlockFormat {
-    BlockFormat::production()
-        .with_memory(MemoryFormat::Words)
-        .with_page_run(0)
+    BlockFormat::production().with_page_run(0)
 }
 
 /// `elf` proved as a streamed block under the word format, with `deviations`.
@@ -66,10 +63,8 @@ fn windowed_finish(
         .logs;
     let mut builder = WindowedTraceBuilder::new(&program, &[], &MaxRowsConfig::small())
         .and_then(|b| b.register_format(format.registers))
-        .and_then(|b| b.memw_aligned_order(format.memw_aligned))
         .map(|b| b.keccak_rnd_form(format.keccak_rnd))
         .map(|b| b.ecdas_form(format.ecdas))
-        .and_then(|b| b.memory_format(format.memory))
         .and_then(|b| b.page_run_log2(format.page_run_log2))
         .map(|b| if fault { b.bn254_result_fault() } else { b })
         .expect("the builder");
@@ -219,12 +214,6 @@ fn a_bn254_block_proves_and_verifies() {
         verifies(&proof, &elf, &words),
         "the streamed block verifies"
     );
-    for other in std::iter::once(MemoryFormat::Split) {
-        assert!(
-            !verifies(&proof, &elf, &words.with_memory(other)),
-            "refused under {other:?}"
-        );
-    }
     // BITWISE's lookups of the bn254 rows counted by their tables' jobs as
     // they make the rows, or by phase 4 from the calls: the same block.
     for from_tables in [false, true] {

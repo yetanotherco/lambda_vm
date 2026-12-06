@@ -16,7 +16,6 @@ use crate::block_whir::{
     BlockFormat, BlockOptions, BlockWhirProof, Deviations, prove_block_whir_with, verify_block_whir,
 };
 use crate::tables::MaxRowsConfig;
-use crate::tables::fused_memory::MemoryFormat;
 use crate::tables::trace_builder::host_hoist::calls;
 use crate::tables::trace_builder::{FinishEarly, HostHoist, WalkCuts};
 use crate::test_utils::asm_elf_bytes;
@@ -36,9 +35,7 @@ fn record_mode() -> bool {
 }
 
 fn words() -> BlockFormat {
-    BlockFormat::production()
-        .with_memory(MemoryFormat::Words)
-        .with_page_run(0)
+    BlockFormat::production().with_page_run(0)
 }
 
 fn proved(
@@ -280,7 +277,7 @@ mod the_lean_stream_with_the_other_host_levers_proves_the_same_block {
 }
 
 /// The lean stream is refused, never ignored, where it does not run: the
-/// whole-run build (no windows), and the split memory format.
+/// whole-run build (no windows).
 #[test]
 fn the_lean_stream_is_refused_where_it_does_not_run() {
     let elf = asm_elf_bytes("fused_mem_cases");
@@ -289,22 +286,12 @@ fn the_lean_stream_is_refused_where_it_does_not_run() {
         exec_stream_lean: Some(true),
         ..Deviations::default()
     };
-    let words = BlockFormat::production()
-        .with_memory(MemoryFormat::Words)
-        .with_page_run(0);
-    let whole = super::block_whir_tests::options(MaxRowsConfig::small(), 3);
+    let words = BlockFormat::production().with_page_run(0);
+    let mut whole = super::block_whir_tests::options(MaxRowsConfig::small(), 3);
+    whole.window_log2 = None;
     let err = prove_block_whir_with(&elf, &[], &opts, &words, &whole, &lean).map(|_| ());
     assert!(
         matches!(&err, Err(crate::Error::Prover(m)) if m.contains("windowed build")),
-        "{err:?}"
-    );
-    let split = BlockFormat::production()
-        .with_memory(MemoryFormat::Split)
-        .with_page_run(0);
-    let streamed = super::block_whir_tests::streamed(MaxRowsConfig::small(), 3, 9);
-    let err = prove_block_whir_with(&elf, &[], &opts, &split, &streamed, &lean).map(|_| ());
-    assert!(
-        matches!(&err, Err(crate::Error::Prover(m)) if m.contains("LAMBDA_VM_EXEC_STREAM=lean needs")),
         "{err:?}"
     );
 }

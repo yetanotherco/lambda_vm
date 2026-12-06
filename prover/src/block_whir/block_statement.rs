@@ -11,7 +11,6 @@ pub(crate) fn block_statement_calls(
     tag: &[u8],
     elf_bytes: &[u8],
     config: &multilinear::whir_chain::ChainConfig,
-    memory: crate::tables::fused_memory::MemoryFormat,
 ) -> Result<Vec<Vec<u8>>, String> {
     let mut calls = StatementCalls::default();
     absorb_block(
@@ -20,7 +19,7 @@ pub(crate) fn block_statement_calls(
         elf_bytes,
         statement.public_output,
         statement.table_counts,
-        &fused_statement_words(memory, statement.word_memory, statement.call_tables),
+        &fused_statement_words(statement.word_memory, statement.call_tables),
         statement.num_private_input_pages,
         statement.runtime_page_ranges,
         statement.table_num_vars,

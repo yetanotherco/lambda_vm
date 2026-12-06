@@ -147,7 +147,7 @@ fn the_one_pass_routing_is_the_routing() {
     for name in [
         "all_instructions_64",
         "lw_sw_offset_odd",
-        "test_keccak_multi",
+        "test_keccak256",
         "mulh_max",
     ] {
         let program = Elf::load(&asm_elf_bytes(name)).expect("the ELF loads");
@@ -162,10 +162,7 @@ fn the_one_pass_routing_is_the_routing() {
         let register_init = register::register_init_from_entry_point(program.entry_point);
         let mut memory_state = MemoryState::from_image(&image);
         let mut register_state = RegisterState::from_init(&register_init);
-        let mut walk = WalkOutputs::with_capacity(
-            cpu_ops.len(),
-            crate::tables::memw_aligned::MemwAlignedOrder::Lt,
-        );
+        let mut walk = WalkOutputs::with_capacity(cpu_ops.len());
         collect_ops_from_cpu_into(
             &cpu_ops,
             &artifacts.decode,
@@ -182,7 +179,6 @@ fn the_one_pass_routing_is_the_routing() {
                 dvrm_filter,
                 eq_ops,
                 bytewise_ops,
-                store_ops,
                 shift_cpu32,
                 mul_cpu32,
                 dvrm_cpu32,
@@ -193,23 +189,17 @@ fn the_one_pass_routing_is_the_routing() {
                 mul_dvrm_cpu32,
             } = s;
             format!(
-                "{branch_ops:?}{mul_filter:?}{dvrm_filter:?}{eq_ops:?}{bytewise_ops:?}{store_ops:?}\
+                "{branch_ops:?}{mul_filter:?}{dvrm_filter:?}{eq_ops:?}{bytewise_ops:?}\
                  {shift_cpu32:?}{mul_cpu32:?}{dvrm_cpu32:?}{bitwise_cpu32:?}{lt_dvrm_filter:?}\
                  {lt_dvrm_cpu32:?}{mul_dvrm_filter:?}{mul_dvrm_cpu32:?}"
             )
         };
         assert_eq!(
-            show(route_ops(
-                &cpu_ops,
-                &artifacts.decode,
-                &walk.cpu32_ops,
-                true
-            )),
+            show(route_ops(&cpu_ops, &artifacts.decode, &walk.cpu32_ops,)),
             show(route_ops_one_pass(
                 &cpu_ops,
                 &artifacts.decode,
                 &walk.cpu32_ops,
-                true
             )),
             "{name}"
         );

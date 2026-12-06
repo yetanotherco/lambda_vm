@@ -1,6 +1,5 @@
 //! Count the streamed chunks before dropping their op lists. The counter receives chunks in
-//! accumulator order so DECODE and BITWISE totals, derived LT operations and the last ECALL agree
-//! with inline counting. [`HandoutCounter::finish`] merges the results after the walk. Use the same
+//! accumulator order so DECODE and BITWISE totals and the last ECALL agree with inline counting. [`HandoutCounter::finish`] merges the results after the walk. Use the same
 //! collectors on either thread.
 //!
 //! [`WindowedTraceBuilder::drop_streamed_ops`]: super::WindowedTraceBuilder::drop_streamed_ops
@@ -12,14 +11,13 @@ use std::sync::mpsc::{Sender, channel};
 use std::time::Instant;
 
 use super::super::{
-    CompactLt, CpuOperation, LtOperation, MemwOperation, RegRow, ShiftOperation, bitwise,
-    collect_bitwise_from_lt_ops, collect_bitwise_from_memw_aligned, lt_row_lookups,
-    memw_aligned_lt_pair, memw_lt_pairs,
+    CpuOperation, LtOperation, RegRow, ShiftOperation, bitwise, collect_bitwise_from_lt_ops,
+    lt_row_lookups,
 };
 use super::{Segments, StreamTable};
 use crate::Error;
 use crate::tables::decode::DecodeTable;
-use crate::tables::{memw_aligned, memw_register, shift};
+use crate::tables::{memw_register, shift};
 
 /// The (timestamp, next pc) of the last ECALL among `ops`.
 pub(super) fn last_ecall(ops: &Segments<CpuOperation>, decode: &DecodeTable) -> Option<(u64, u64)> {
@@ -36,35 +34,6 @@ pub(super) fn count_memw_register(
 ) {
     for part in rows.slices() {
         memw_register::collect_bitwise_from_memw_register(part, histogram)
-    }
-}
-
-/// A MEMW_A chunk's BITWISE lookups into `histogram` (none when its walker
-/// counted them), and its phase-3 LT ops into `lt` (none when the
-/// MEMW-derived LT ops are streamed, and none of a row in
-/// [`memw_aligned::MemwAlignedOrder::Limbs`], which sends its limbs' lookups
-/// instead).
-pub(super) fn count_memw_aligned(
-    ops: &Segments<memw_aligned::AlignedRow>,
-    mut histogram: Option<&mut bitwise::BitwiseHistogram>,
-    mut lt: Option<&mut CompactLt>,
-) {
-    for rows in ops.slices() {
-        if let Some(histogram) = histogram.as_deref_mut() {
-            histogram.add_ops(&collect_bitwise_from_memw_aligned(rows));
-        }
-        if let Some(lt) = lt.as_deref_mut() {
-            lt.extend_pairs(rows.iter().filter_map(memw_aligned_lt_pair));
-        }
-    }
-}
-
-/// A MEMW chunk's phase-3 LT ops into `lt` (none when they are streamed).
-pub(super) fn count_memw(ops: &Segments<MemwOperation>, lt: Option<&mut CompactLt>) {
-    if let Some(lt) = lt {
-        for part in ops.slices() {
-            lt.extend_pairs(part.iter().flat_map(memw_lt_pairs));
-        }
     }
 }
 
@@ -94,9 +63,6 @@ pub(super) fn count_shift(
 pub(super) enum CountWork {
     Cpu(Segments<CpuOperation>),
     MemwRegister(Segments<RegRow>),
-    /// With whether its BITWISE lookups are still to count.
-    MemwAligned(Segments<memw_aligned::AlignedRow>, bool),
-    Memw(Segments<MemwOperation>),
     Lt(Segments<LtOperation>),
     Shift(Segments<ShiftOperation>),
 }
@@ -125,20 +91,13 @@ pub(super) struct Counts {
     /// DECODE's lookups, by row.
     pub(super) decode_rows: Vec<u64>,
     pub(super) last_ecall: Option<(u64, u64)>,
-    pub(super) memw_lt: CompactLt,
-    pub(super) memw_aligned_lt: CompactLt,
     pub(super) stamps: CountThreadStamps,
 }
 
 impl Counts {
     /// One chunk counted, as the accumulator's thread counts it; DECODE's
     /// lookups into `decode_rows` instead of DECODE's trace. Its table.
-    fn count(
-        &mut self,
-        work: CountWork,
-        decode: &DecodeTable,
-        stream_memw_lt: bool,
-    ) -> StreamTable {
+    fn count(&mut self, work: CountWork, decode: &DecodeTable) -> StreamTable {
         match work {
             CountWork::Cpu(ops) => {
                 for op in ops.iter() {
@@ -156,18 +115,6 @@ impl Counts {
             CountWork::MemwRegister(rows) => {
                 count_memw_register(&rows, &mut self.histogram);
                 StreamTable::MemwRegister
-            }
-            CountWork::MemwAligned(ops, lookups) => {
-                count_memw_aligned(
-                    &ops,
-                    lookups.then_some(&mut self.histogram),
-                    (!stream_memw_lt).then_some(&mut self.memw_aligned_lt),
-                );
-                StreamTable::MemwAligned
-            }
-            CountWork::Memw(ops) => {
-                count_memw(&ops, (!stream_memw_lt).then_some(&mut self.memw_lt));
-                StreamTable::Memw
             }
             CountWork::Lt(ops) => {
                 count_lt(&ops, &mut self.histogram);
@@ -188,15 +135,9 @@ pub(super) struct HandoutCounter {
 }
 
 impl HandoutCounter {
-    /// The thread, up and waiting for chunks. `memw_lt` and `memw_aligned_lt`
-    /// are the empty lists it derives LT ops into (kept as the builder keeps
-    /// its own). An error when the thread does not start.
-    pub(super) fn spawn(
-        decode: Arc<DecodeTable>,
-        stream_memw_lt: bool,
-        memw_lt: CompactLt,
-        memw_aligned_lt: CompactLt,
-    ) -> std::io::Result<Self> {
+    /// The thread, up and waiting for chunks. An error when the thread does
+    /// not start.
+    pub(super) fn spawn(decode: Arc<DecodeTable>) -> std::io::Result<Self> {
         let (tx, rx) = channel::<CountWork>();
         let thread = std::thread::Builder::new()
             .name("handout-count".to_string())
@@ -205,8 +146,6 @@ impl HandoutCounter {
                     histogram: bitwise::BitwiseHistogram::new(),
                     decode_rows: vec![0; decode.padding_row() + 1],
                     last_ecall: None,
-                    memw_lt,
-                    memw_aligned_lt,
                     stamps: CountThreadStamps::default(),
                 };
                 loop {
@@ -216,7 +155,7 @@ impl HandoutCounter {
                     };
                     counts.stamps.idle += t.elapsed().as_secs_f64();
                     let t = Instant::now();
-                    let table = counts.count(work, &decode, stream_memw_lt);
+                    let table = counts.count(work, &decode);
                     let i = table.position();
                     counts.stamps.busy[i] += t.elapsed().as_secs_f64();
                     counts.stamps.chunks[i] += 1;

@@ -294,15 +294,6 @@ pub struct BlockFormat {
     /// variant a caller names). Its interactions, so its bus and its GKR trees,
     /// follow it.
     pub keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm,
-    /// How MEMW_A proves each access's old timestamp below its timestamp
-    /// ([`MemwAlignedOrder`](crate::tables::memw_aligned::MemwAlignedOrder)):
-    /// the step's two 16-bit limbs in the row
-    /// ([`Limbs`](crate::tables::memw_aligned::MemwAlignedOrder::Limbs), the
-    /// production constant), or one LT lookup a row
-    /// ([`Lt`](crate::tables::memw_aligned::MemwAlignedOrder::Lt), the format
-    /// before it, a variant a caller names). Its interactions, so its bus, the
-    /// LT tables the block holds and the recursion's programs, follow it.
-    pub memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder,
     /// How register accesses are checked
     /// ([`RegisterFormat`](crate::tables::register::RegisterFormat)): in the
     /// CPU row on one 64-bit token an access, the residual register table
@@ -314,15 +305,6 @@ pub struct BlockFormat {
     /// REGISTER and HALT, so their buses, the block's tables and the
     /// recursion's programs, follow it.
     pub registers: crate::tables::register::RegisterFormat,
-    /// How the CPU's loads and stores are checked
-    /// ([`MemoryFormat`](crate::tables::fused_memory::MemoryFormat)): by
-    /// aligned 8-byte word
-    /// ([`Words`](crate::tables::fused_memory::MemoryFormat::Words), the
-    /// product's), or each a LOAD or STORE row and a MEMW message to MEMW_A or
-    /// MEMW ([`Split`](crate::tables::fused_memory::MemoryFormat::Split), the
-    /// pinned preset's). The block's tables, so its buses and the recursion's
-    /// programs, follow it.
-    pub memory: crate::tables::fused_memory::MemoryFormat,
     /// Which relations ECDAS proves its steps with
     /// ([`EcdasForm`](crate::tables::ecdas::EcdasForm)): at 16-bit limb
     /// positions ([`Halves`](crate::tables::ecdas::EcdasForm::Halves), the
@@ -331,7 +313,7 @@ pub struct BlockFormat {
     /// it, a variant a caller names). Its columns, constraints and interactions, so its GKR
     /// trees and the recursion's programs, follow it.
     pub ecdas: crate::tables::ecdas::EcdasForm,
-    /// How many pages a page table holds under the word memory format
+    /// How many pages a page table holds
     /// ([`page_tables`](crate::tables::page_w::page_tables)): `k` in
     /// `1..=`[`MAX_PAGE_RUN_LOG2`](crate::tables::page_w::MAX_PAGE_RUN_LOG2),
     /// each run of contiguous zero pages, or of private-input pages, cut into
@@ -341,15 +323,12 @@ pub struct BlockFormat {
     /// before it, a variant a caller names). A constant the prover and the
     /// verifier of one block both take, never read from a proof: the page
     /// tables, so the table count, their heights and the recursion's
-    /// programs, follow it. It cuts the word memory format's pages alone: under
-    /// the split format every page is a PAGE table of its own
-    /// whatever it says ([`Self::page_runs`]).
+    /// programs, follow it.
     pub page_run_log2: u8,
 }
 
 /// The page runs of every block preset ([`BlockFormat::page_run_log2`]): runs
-/// of zero and private-input pages cut into blocks of up to `2^4 = 16` pages
-/// under the word memory format.
+/// of zero and private-input pages cut into blocks of up to `2^4 = 16` pages.
 pub const BLOCK_PAGE_RUN_LOG2: u8 = 4;
 
 /// The most groups a block statement may declare: a verifier constant, never in
@@ -746,20 +725,17 @@ impl BlockFormat {
         argue: ArgueFormat::BATCHED.with_ladder(B3_BASE_GKR_DEFAULT),
         group: GroupFold::Indexed,
         keccak_rnd: B3_BASE_KECCAK_RND,
-        memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder::Limbs,
         registers: crate::tables::register::RegisterFormat::InRow,
-        memory: crate::tables::fused_memory::MemoryFormat::Words,
         ecdas: crate::tables::ecdas::EcdasForm::Halves,
         page_run_log2: BLOCK_PAGE_RUN_LOG2,
     };
 
     /// Tests only: the process's WHIR format ([`ZfFormat::global`]) on
-    /// [`pinned`](Self::pinned)'s fields with the word memory format.
+    /// [`pinned`](Self::pinned)'s fields.
     #[cfg(test)]
     pub fn production() -> Self {
         Self {
             zf: *ZfFormat::global(),
-            memory: crate::tables::fused_memory::MemoryFormat::Words,
             ..Self::pinned()
         }
     }
@@ -790,8 +766,8 @@ impl BlockFormat {
     /// Tests only: the fixtures' format before the BLAKE3 base's family:
     /// [`ZfFormat::DEFAULT`],
     /// [`LeafQuery::Lean`](crate::lfm::whir_chain::LeafQuery::Lean), three
-    /// polynomials a group, the one-layer ladder, FRI rounds and the split
-    /// memory format. [`DEFAULT`](Self::DEFAULT) is the product's.
+    /// polynomials a group, the one-layer ladder and FRI rounds.
+    /// [`DEFAULT`](Self::DEFAULT) is the product's.
     #[cfg(test)]
     pub fn pinned() -> Self {
         Self {
@@ -805,9 +781,7 @@ impl BlockFormat {
             argue: ArgueFormat::BATCHED,
             group: GroupFold::Indexed,
             keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Lean,
-            memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder::Limbs,
             registers: crate::tables::register::RegisterFormat::InRow,
-            memory: crate::tables::fused_memory::MemoryFormat::Split,
             ecdas: crate::tables::ecdas::EcdasForm::Halves,
             page_run_log2: BLOCK_PAGE_RUN_LOG2,
         }
@@ -831,28 +805,6 @@ impl BlockFormat {
         Self { keccak_rnd, ..self }
     }
 
-    /// This format with MEMW_A's timestamp order in `memw_aligned`'s form: a
-    /// named constant the prover and the verifier of one block both take,
-    /// never read from a proof.
-    #[cfg(test)]
-    pub fn with_memw_aligned(
-        self,
-        memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder,
-    ) -> Self {
-        Self {
-            memw_aligned,
-            ..self
-        }
-    }
-
-    /// This format with the CPU's loads and stores checked as `memory` says: a
-    /// named constant the prover and the verifier of one block both take,
-    /// never read from a proof.
-    #[cfg(test)]
-    pub fn with_memory(self, memory: crate::tables::fused_memory::MemoryFormat) -> Self {
-        Self { memory, ..self }
-    }
-
     /// This format with its page tables at runs of up to `2^page_run_log2`
     /// pages ([`Self::page_run_log2`]): a named constant the prover and the
     /// verifier of one block both take, never read from a proof.
@@ -861,17 +813,6 @@ impl BlockFormat {
         Self {
             page_run_log2,
             ..self
-        }
-    }
-
-    /// The page runs this format cuts its pages at: [`Self::page_run_log2`]
-    /// under the word memory format, 0 (one table a page) under any other,
-    /// whose pages are PAGE's.
-    pub fn page_runs(&self) -> u8 {
-        if self.memory == crate::tables::fused_memory::MemoryFormat::Words {
-            self.page_run_log2
-        } else {
-            0
         }
     }
 

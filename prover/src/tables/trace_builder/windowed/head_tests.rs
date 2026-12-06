@@ -9,7 +9,7 @@ use super::WindowedTraceBuilder;
 use crate::tables::MaxRowsConfig;
 use crate::test_utils::asm_elf_bytes;
 
-const PROGRAMS: [&str; 3] = ["all_instructions_64", "test_keccak", "lw_sw_offset_odd"];
+const PROGRAMS: [&str; 3] = ["all_instructions_64", "test_keccak256", "lw_sw_offset_odd"];
 
 /// Private inputs of no bytes, a few, and enough to cross a page (the image's
 /// pages and the PAGE tables' are 256 KiB).

@@ -91,13 +91,9 @@ fn block_build(
 
 /// Every table of `t`, named by kind and instance.
 fn tables(t: &Traces) -> Vec<(String, &Table)> {
-    let lists: [(&str, &Vec<Table>); 21] = [
+    let lists: [(&str, &Vec<Table>); 17] = [
         ("CPU", &t.cpus),
         ("MEMW_R", &t.memw_registers),
-        ("MEMW_A", &t.memw_aligneds),
-        ("MEMW", &t.memws),
-        ("LOAD", &t.loads),
-        ("STORE", &t.stores),
         ("SHIFT", &t.shifts),
         ("CPU32", &t.cpu32s),
         ("COPY", &t.copies),
@@ -118,6 +114,11 @@ fn tables(t: &Traces) -> Vec<(String, &Table)> {
     for (name, list) in lists {
         for (i, table) in list.iter().enumerate() {
             out.push((format!("{name}[{i}]"), table));
+        }
+    }
+    for (family, list) in t.word_tables.iter().enumerate() {
+        for (i, table) in list.iter().enumerate() {
+            out.push((format!("WORD{family}[{i}]"), table));
         }
     }
     for (name, table) in [
@@ -313,8 +314,8 @@ fn every_table_written_packed_is_the_wide_table_packed() {
         ("sub", MaxRowsConfig::small(), 0),
         ("all_instructions_64", MaxRowsConfig::small(), 0),
         ("all_instructions_64", MaxRowsConfig::uniform(4), 0),
-        ("test_keccak", MaxRowsConfig::small(), 64),
-        ("test_keccak_multi", MaxRowsConfig::small(), 64),
+        ("test_keccak256", MaxRowsConfig::small(), 64),
+        ("test_keccak256", MaxRowsConfig::small(), 64),
     ] {
         let (program, logs) = run(name);
         let reference = block_build(&program, &[], &logs, &max_rows, 7, kr_rows, false, false);
@@ -369,7 +370,7 @@ fn a_column_at_the_wrong_width_or_offset_fails_the_gate() {
 fn the_real_block_comparison_holds_on_small_programs() {
     for (name, max_rows, kr_rows) in [
         ("all_instructions_64", MaxRowsConfig::small(), 0),
-        ("test_keccak_multi", MaxRowsConfig::small(), 64),
+        ("test_keccak256", MaxRowsConfig::small(), 64),
     ] {
         let (program, logs) = run(name);
         let want = table_digests(&block_build(

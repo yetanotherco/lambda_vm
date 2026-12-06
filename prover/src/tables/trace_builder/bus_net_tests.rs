@@ -17,7 +17,6 @@ use stark::proof::options::ProofOptions;
 
 use super::finish_tests::{run, windowed};
 use super::*;
-use crate::VmAirs;
 use crate::tables::MaxRowsConfig;
 use crate::tables::types::{BusId, FE};
 
@@ -73,7 +72,7 @@ pub(super) fn unbalanced_with(
         program,
         traces,
         over,
-        crate::tables::register::RegisterFormat::Tokens32,
+        crate::tables::register::RegisterFormat::InRow,
     )
     .0
 }
@@ -115,35 +114,13 @@ pub(super) fn nets_in(
     over: &dyn Fn(&str) -> Option<Vec<BusInteraction>>,
     registers: crate::tables::register::RegisterFormat,
 ) -> Nets {
-    let options = ProofOptions::default_test_options();
-    let table_counts = traces.table_counts();
-    let mut airs = VmAirs::new(
-        program,
-        &options,
-        false,
-        &traces.page_configs,
-        &table_counts,
-        &crate::cpu_heights_from_traces(traces),
-        None,
-        true,
-        None,
-        crate::test_utils::halted_register_commitment(
-            &options,
-            program,
-            &traces.public_output_bytes,
-        )
-        .preprocessed(),
+    assert_eq!(
+        registers,
+        crate::tables::register::RegisterFormat::InRow,
+        "the word walk builds in-row register tables only"
     );
-    if registers == crate::tables::register::RegisterFormat::InRow {
-        let inputs = crate::BlockAirInputs::new(
-            &options,
-            program,
-            crate::cpu_heights_from_traces(traces),
-            &traces.public_output_bytes,
-        )
-        .expect("the block's inputs");
-        airs.swap_in_row_registers(&options, &inputs);
-    }
+    let options = ProofOptions::default_test_options();
+    let airs = crate::test_utils::word_trace_airs(program, &options, traces);
     let memory = u64::from(BusId::Memory);
     let mut memory_register_tokens = 0usize;
     let mut memory_register_net: HashMap<Vec<u64>, FE> = HashMap::new();
@@ -266,9 +243,9 @@ pub(super) fn named(by_bus: &BTreeMap<u64, Vec<(Vec<u64>, i128)>>) -> String {
 
 /// The programs: a loop that repeats its ops past a row's `MU_MAX` (BRANCH, LT
 /// and the ALU tables split rows), every instruction, the shifts, divisions,
-/// loads and comparisons main's multiplicity fix bounded, KECCAK (KECCAK_RND's
-/// padding; a state across a 64 KiB boundary, two IS_WH keys), Keccak-256 of
-/// buffers (KECCAK's sponge mode), COPY's writes.
+/// loads and comparisons main's multiplicity fix bounded, Keccak-256 of
+/// buffers (KECCAK_W's sponge; KECCAK_RND's padding), ECREC's calls (ECDAS),
+/// COPY's writes.
 const PROGRAMS: [&str; 12] = [
     "loop_4096",
     "all_instructions_64",
@@ -278,8 +255,8 @@ const PROGRAMS: [&str; 12] = [
     "poc_sll_commit",
     "poc_slt_commit",
     "poc_lb_commit",
-    "test_keccak_multi",
-    "test_keccak_64k",
+    "test_keccak256_stream",
+    "test_ecrec",
     "test_keccak256",
     "test_commit_split",
 ];
@@ -288,11 +265,12 @@ const PROGRAMS: [&str; 12] = [
 /// production sizes.
 #[test]
 fn the_whole_run_tables_balance_every_inner_bus() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     for max_rows in [MaxRowsConfig::small(), MaxRowsConfig::default()] {
         for name in PROGRAMS {
             let (program, logs) = run(name);
             let mut traces =
-                Traces::from_elf_and_logs(&program, &logs, &max_rows, &[]).expect("the build");
+                crate::test_utils::whole_run_traces(&program, &logs, &max_rows).expect("the build");
             let left = unbalanced(&program, &mut traces);
             assert!(left.is_empty(), "{name}: {}", named(&left));
         }
@@ -300,7 +278,7 @@ fn the_whole_run_tables_balance_every_inner_bus() {
 }
 
 /// Windowed builds: streamed chunks counted as they are handed out, KECCAK_RND
-/// cut at the finish under either padding rule, KECCAK / ECSM / ECDAS / COPY cut.
+/// cut at the finish under either padding rule, KECCAK / ECDAS / COPY cut.
 fn assert_windowed_buses_balance(max_rows: &MaxRowsConfig, window: usize, programs: &[&str]) {
     type Configure = Box<dyn Fn(WindowedTraceBuilder<'_>) -> WindowedTraceBuilder<'_>>;
     let configs: Vec<(&str, Configure)> = vec![
@@ -349,131 +327,19 @@ fn assert_windowed_buses_balance(max_rows: &MaxRowsConfig, window: usize, progra
 #[test]
 fn the_windowed_tables_balance_every_inner_bus() {
     for cap in [MaxRowsConfig::small(), MaxRowsConfig::uniform(4)] {
-        assert_windowed_buses_balance(&cap, 7, &["all_instructions_64", "test_keccak_multi"]);
+        assert_windowed_buses_balance(&cap, 7, &["all_instructions_64", "test_keccak256_stream"]);
     }
 }
 
 #[test]
 #[ignore = "nightly trace-builder equivalence matrix"]
 fn nightly_windowed_bus_balance_matrix() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     for cap in [MaxRowsConfig::small(), MaxRowsConfig::uniform(4)] {
         for window in [7, 1000] {
             assert_windowed_buses_balance(&cap, window, &PROGRAMS);
         }
     }
-}
-
-/// MEMW_A's tables in the limbs' form ([`MemwAlignedOrder::Limbs`]) against
-/// the same windowed build in LT's: every inner bus balances under the limbs'
-/// interactions (BITWISE counts the two limbs a row, LT takes no comparison of
-/// one), MEMW_A sends and takes the very Memory-bus tokens LT's form does (the
-/// limbs give back each old timestamp), and the LT lookups the ALU bus carries
-/// fall by exactly one per active MEMW_A row.
-fn assert_limbs_tables_send_lts_tokens_and_balance_every_inner_bus(window: usize) {
-    use crate::tables::memw_aligned::{self, MemwAlignedOrder};
-    let limbs_air = |name: &str| {
-        name.starts_with("MEMW_A[")
-            .then(|| memw_aligned::bus_interactions_for(MemwAlignedOrder::Limbs))
-    };
-    // A table's tuples on `bus` under `interactions`, with their nets.
-    type Table = TraceTable<GoldilocksField, GoldilocksExtension>;
-    let on_bus = |t: &Table, interactions: &[BusInteraction], bus: BusId| {
-        let (cols, rows, words) = super::finish_tests::shape_and_words(t);
-        let mut net: BTreeMap<Vec<u64>, i128> = BTreeMap::new();
-        for r in 0..rows {
-            let g = |c: usize| FE::from(words[r * cols + c]);
-            for bi in interactions.iter().filter(|bi| bi.bus_id == u64::from(bus)) {
-                let m = multiplicity(&bi.multiplicity, &g).canonical_u64() as i128;
-                if m == 0 {
-                    continue;
-                }
-                let tuple = bi
-                    .values
-                    .iter()
-                    .flat_map(|v| v.combine_from(g))
-                    .map(|x: FE| x.canonical_u64())
-                    .collect();
-                *net.entry(tuple).or_default() += if bi.is_sender { m } else { -m };
-            }
-        }
-        net
-    };
-    let sum = |tables: &[Table], interactions: &[BusInteraction], bus: BusId| {
-        let mut all: BTreeMap<Vec<u64>, i128> = BTreeMap::new();
-        for t in tables {
-            for (tuple, m) in on_bus(t, interactions, bus) {
-                *all.entry(tuple).or_default() += m;
-            }
-        }
-        all.retain(|_, m| *m != 0);
-        all
-    };
-    let lt_air = super::lt::bus_interactions();
-    let lt_lookups = |traces: &Traces| -> i128 {
-        sum(&traces.lts, &lt_air, BusId::Alu)
-            .values()
-            .map(|m| -m)
-            .sum()
-    };
-    let mut failed = Vec::new();
-    let mut rows_seen = 0usize;
-    for name in PROGRAMS {
-        let (program, logs) = run(name);
-        for dropped in [false, true] {
-            let build = |order: MemwAlignedOrder| {
-                windowed(&program, &logs, &MaxRowsConfig::small(), window, &|b| {
-                    let b = b.memw_aligned_order(order).expect("before any window");
-                    if dropped {
-                        b.drop_streamed_ops().expect("before any window")
-                    } else {
-                        b
-                    }
-                })
-            };
-            let what = format!("{name} window {window} dropped {dropped}");
-            let (mut lt, mut limbs) = (build(MemwAlignedOrder::Lt), build(MemwAlignedOrder::Limbs));
-            let left = unbalanced_with(&program, &mut limbs, &limbs_air);
-            if !left.is_empty() {
-                failed.push(format!("{what}: {}", named(&left)));
-            }
-            let lt_form = memw_aligned::bus_interactions_for(MemwAlignedOrder::Lt);
-            let limbs_form = memw_aligned::bus_interactions_for(MemwAlignedOrder::Limbs);
-            if sum(&lt.memw_aligneds, &lt_form, BusId::Memory)
-                != sum(&limbs.memw_aligneds, &limbs_form, BusId::Memory)
-            {
-                failed.push(format!("{what}: MEMW_A's Memory tokens differ"));
-            }
-            // One LT lookup a row under LT's form (its senders on the ALU
-            // bus), none under the limbs'.
-            let rows: i128 = sum(&lt.memw_aligneds, &lt_form, BusId::Alu).values().sum();
-            assert!(sum(&limbs.memw_aligneds, &limbs_form, BusId::Alu).is_empty());
-            if lt_lookups(&lt) - lt_lookups(&limbs) != rows {
-                failed.push(format!(
-                    "{what}: LT takes {} lookups under LT's form and {} under the limbs', \
-                     not {rows} fewer",
-                    lt_lookups(&lt),
-                    lt_lookups(&limbs)
-                ));
-            }
-            rows_seen += rows as usize;
-            let left = unbalanced(&program, &mut lt);
-            if !left.is_empty() {
-                failed.push(format!("{what} (LT's form): {}", named(&left)));
-            }
-        }
-    }
-    assert!(failed.is_empty(), "{}", failed.join("\n"));
-    assert!(rows_seen > 0, "no program made a MEMW_A row");
-}
-
-#[test]
-fn the_limbs_tables_send_lts_tokens_and_balance_every_inner_bus_at_window_7() {
-    assert_limbs_tables_send_lts_tokens_and_balance_every_inner_bus(7);
-}
-
-#[test]
-fn the_limbs_tables_send_lts_tokens_and_balance_every_inner_bus_at_window_1000() {
-    assert_limbs_tables_send_lts_tokens_and_balance_every_inner_bus(1000);
 }
 
 /// ★ The in-row register format (`RegisterFormat::InRow`): on the same
@@ -521,10 +387,12 @@ fn assert_in_row_register_format_balances_every_inner_bus(window: usize) {
 
 #[test]
 fn the_in_row_register_format_balances_every_inner_bus_at_window_7() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     assert_in_row_register_format_balances_every_inner_bus(7);
 }
 
 #[test]
 fn the_in_row_register_format_balances_every_inner_bus_at_window_1000() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     assert_in_row_register_format_balances_every_inner_bus(1000);
 }

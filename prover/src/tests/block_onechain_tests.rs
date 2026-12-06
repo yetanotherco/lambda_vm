@@ -57,9 +57,7 @@ fn format_at(
 
         leaf_query: crate::lfm::whir_chain::LeafQuery::V1,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Full,
-        memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder::Lt,
-        registers: crate::tables::register::RegisterFormat::Tokens32,
-        memory: crate::tables::fused_memory::MemoryFormat::Split,
+        registers: crate::tables::register::RegisterFormat::InRow,
         ecdas: crate::tables::ecdas::EcdasForm::Bytes,
         page_run_log2: 0,
     }
@@ -78,9 +76,7 @@ fn production(group: GroupFold) -> BlockFormat {
 
         leaf_query: crate::lfm::whir_chain::LeafQuery::V1,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Full,
-        memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder::Lt,
-        registers: crate::tables::register::RegisterFormat::Tokens32,
-        memory: crate::tables::fused_memory::MemoryFormat::Split,
+        registers: crate::tables::register::RegisterFormat::InRow,
         ecdas: crate::tables::ecdas::EcdasForm::Bytes,
         page_run_log2: 0,
     }
@@ -97,7 +93,7 @@ fn options(max_rows: MaxRowsConfig) -> BlockOptions {
         ecsm_rows_log2: block_whir::BLOCK_ECSM_ROWS_LOG2,
         copy_rows_log2: block_whir::BLOCK_COPY_ROWS_LOG2,
         drop_levels: multilinear::whir_commit::TreeDrop::uniform(3),
-        window_log2: None,
+        window_log2: Some(crate::block_whir::BLOCK_WINDOW_LOG2),
         drop_streamed_ops: false,
         layout_workers: 0,
         layout_ahead: Some(2),
@@ -173,7 +169,9 @@ where
 /// `group_polys`) stacks into one polynomial per column, and the verifier's
 /// split cuts them into runs of four and one of the rest, each within
 /// `MAX_INDEX_VARS` index variables and the two-adicity. The table is the
-/// widest outside the chunked families and the CPU's: a CPU table stated past
+/// widest outside the chunked families, the CPU's and the tables of fixed
+/// height (the fixed tables, BITWISE among them, and the page tables, which
+/// the frame holds to their heights): a CPU table stated past
 /// `BLOCK_CPU_MAX_VARS` (2^21 rows, the block's chunk height) is refused by
 /// the frame, which this checks first on the widest CPU table.
 #[test]
@@ -194,12 +192,19 @@ fn a_wide_singleton_group_splits_into_runs_of_four() {
             .collect();
     let cpu_start = crate::cpu_proof_start(true, &proof.table_counts);
     let cpus = cpu_start..cpu_start + proof.table_counts.cpu;
+    let refs = honest.airs.air_refs();
+    let sized = |i: usize| {
+        i >= crate::FIXED_TABLE_COUNT
+            && !refs[i]
+                .name()
+                .starts_with(crate::tables::page_w::NAME_PREFIX)
+    };
     let widest = |keep: &dyn Fn(usize) -> bool| {
         honest
             .shapes
             .iter()
             .enumerate()
-            .filter(|&(i, _)| keep(i) && !chunked.iter().any(|r| r.contains(&i)))
+            .filter(|&(i, _)| keep(i) && sized(i) && !chunked.iter().any(|r| r.contains(&i)))
             .map(|(i, &(w, _))| (i, w))
             .max_by_key(|&(_, w)| w)
     };
@@ -303,19 +308,20 @@ fn an_indexed_block_round_trips_and_refuses_the_other_mode() {
 /// [`an_indexed_block_round_trips_and_refuses_the_other_mode`] under the
 /// argue production runs, each group's tables argued together
 /// (`ArgueFormat::BATCHED`), at the production budget of three polynomials a
-/// group: the grouped opening takes its points and values from whichever
-/// argue ran, and this is the pairing a default would ship. The same round
-/// trip, the same equal roots, the statements one bit apart, and both
-/// cross-mode refusals at the statement, never at an opening's shape — over
-/// runs of two, three and four.
+/// group and at two: the grouped opening takes its points and values from
+/// whichever argue ran, and this is the pairing a default would ship. The
+/// same round trip, the same equal roots, the statements one bit apart, and
+/// both cross-mode refusals at the statement, never at an opening's shape —
+/// over runs of two, three and four.
 #[test]
 fn an_indexed_block_round_trips_under_the_batched_argue() {
     let seen = round_trips_and_refuses_the_other_mode(
         ArgueFormat::BATCHED,
-        block_whir::BLOCK_GROUP_POLYS..=block_whir::BLOCK_GROUP_POLYS,
+        2..=block_whir::BLOCK_GROUP_POLYS,
     );
-    // The production budget packs the program into runs of every width: the
-    // tables of a group, and two tables alone in theirs split into fours.
+    // The production budget packs the word format's tables into runs of
+    // three and four (a table alone in its group splits into fours); the
+    // budget of two adds the runs of two.
     assert_eq!(
         seen.into_iter().collect::<Vec<_>>(),
         (2..=MAX_INDEX_POLYS).collect::<Vec<_>>(),
@@ -724,14 +730,12 @@ fn round_trips_and_refuses_the_other_mode(
                 &tag,
                 &digest,
                 &frame(&indexed).config,
-                indexed.memory,
             ),
             block_whir::block_statement_bytes(
                 a.statement(),
                 &tag,
                 &digest,
                 &frame(&per_poly).config,
-                per_poly.memory,
             ),
         );
         assert_eq!(sa.len(), sb.len());

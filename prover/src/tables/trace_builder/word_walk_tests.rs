@@ -21,8 +21,6 @@ use super::bus_net_tests::multiplicity;
 use super::finish_tests::{run, windowed};
 use super::in_row_forgery_tests::with_verifier_files;
 use crate::tables::MaxRowsConfig;
-use crate::tables::fused_memory::MemoryFormat;
-use crate::tables::memw_aligned::MemwAlignedOrder;
 use crate::tables::register::RegisterFormat;
 use crate::tables::types::{BusId, FE, GoldilocksExtension, GoldilocksField};
 use crate::tables::{
@@ -105,12 +103,8 @@ fn word_build(program: &Elf, logs: &[Log], registers: RegisterFormat, window: us
     windowed(program, logs, &MaxRowsConfig::small(), window, &|b| {
         b.register_format(registers)
             .expect("before any window")
-            .memw_aligned_order(MemwAlignedOrder::Limbs)
-            .expect("before any window")
             .keccak_rnd_form(keccak_rnd)
             .ecdas_form(crate::block_whir::BlockFormat::production().ecdas)
-            .memory_format(MemoryFormat::Words)
-            .expect("before any window")
     })
 }
 
@@ -118,8 +112,6 @@ fn word_build(program: &Elf, logs: &[Log], registers: RegisterFormat, window: us
 fn split_build(program: &Elf, logs: &[Log]) -> Traces {
     windowed(program, logs, &MaxRowsConfig::small(), 1000, &|b| {
         b.register_format(RegisterFormat::InRow)
-            .expect("before any window")
-            .memw_aligned_order(MemwAlignedOrder::Limbs)
             .expect("before any window")
     })
 }
@@ -139,17 +131,13 @@ fn left(
     let heights = crate::cpu_heights_from_traces(build);
     let inputs = crate::BlockAirInputs::new(&options, program, heights, &build.public_output_bytes)
         .expect("the block's inputs");
-    let format = crate::block_whir::BlockFormat::production()
-        .with_memory(MemoryFormat::Words)
-        .with_page_run(0);
+    let format = crate::block_whir::BlockFormat::production().with_page_run(0);
     let mut airs = crate::block_airs(
         program,
         &options,
-        &build.page_configs,
         &build.table_counts(),
         &inputs,
         format.keccak_rnd,
-        format.memw_aligned,
         registers,
         format.ecdas,
     );
@@ -367,12 +355,7 @@ fn the_word_walk_builds_balanced_traces() {
                 assert_eq!(
                     (counts.load, counts.store, counts.memw, counts.memw_aligned),
                     (0, 0, 0, 0),
-                    "{name} {registers:?} window {window}: the retired tables, {} MEMW_A rows",
-                    build
-                        .memw_aligneds
-                        .iter()
-                        .map(|t| t.num_rows())
-                        .sum::<usize>()
+                    "{name} {registers:?} window {window}: the retired tables"
                 );
                 assert_eq!(build.word_counts()[6], 0, "{name}: no MEMW_W");
                 assert!(
@@ -616,21 +599,43 @@ fn a_run_copying_across_two_to_the_32_carries_its_keys() {
 }
 
 /// ★ The word format proves no syscall but the halt, the COPY chip's,
-/// keccak256, ECREC and arithmetic yet: a run that permutes a Keccak state, compresses
-/// with BLAKE3 or multiplies a curve point is refused by the walk, naming the
-/// syscall and the base-only command for split memory, before any table is built.
+/// keccak256, ECREC, SHA-256, arithmetic, the field calls and the bn254
+/// multiplication yet: every test program that permutes a Keccak state,
+/// compresses or absorbs with BLAKE3, multiplies a curve point (ECSM) or asks
+/// for a hint is refused by the walk, with this exact text naming its first
+/// such syscall, before any table is built (refused, not mis-proved).
+///
+/// Mutation: a refused syscall let through `refuse_syscall` fails its row
+/// (the run builds, or is refused elsewhere with another text).
 #[test]
-fn a_run_calling_a_chip_is_refused_by_the_word_walk() {
+fn every_program_calling_a_refused_chip_is_refused_by_the_word_walk() {
     use super::windowed::WindowedTraceBuilder;
-    for name in ["test_keccak", "test_blake3", "test_ecsm"] {
-        let (program, logs) = run(name);
+    use executor::vm::instruction::execution::SyscallNumbers;
+    const HEAD: &str = "the word memory format proves no syscall but the halt, the COPY chip's, \
+                        keccak256, ECREC, SHA-256, arithmetic, the field calls and the bn254 \
+                        multiplication yet: syscall ";
+    const TAIL: &str =
+        "; HINT, ECSM, BLAKE3 and Keccak permutation calls are not provable by this build";
+    let programs = [
+        ("test_keccak", SyscallNumbers::KeccakPermute),
+        ("test_keccak_multi", SyscallNumbers::KeccakPermute),
+        ("test_keccak_64k", SyscallNumbers::KeccakPermute),
+        ("test_ecsm", SyscallNumbers::Ecsm),
+        ("test_ecsm_multi", SyscallNumbers::Ecsm),
+        ("test_ecsm_split", SyscallNumbers::Ecsm),
+        ("test_blake3", SyscallNumbers::Blake3Compress),
+        ("test_blake3_absorb", SyscallNumbers::Blake3Absorb),
+        ("hint_min", SyscallNumbers::Hint),
+    ];
+    for (name, syscall) in programs {
+        let (program, logs) = if name == "hint_min" {
+            run_rust(name)
+        } else {
+            run(name)
+        };
         let mut builder = WindowedTraceBuilder::new(&program, &[], &MaxRowsConfig::small())
             .expect("the builder")
             .register_format(RegisterFormat::InRow)
-            .expect("before any window")
-            .memw_aligned_order(MemwAlignedOrder::Limbs)
-            .expect("before any window")
-            .memory_format(MemoryFormat::Words)
             .expect("before any window");
         let body = logs.len() - 1;
         let mut refused = None;
@@ -644,10 +649,18 @@ fn a_run_calling_a_chip_is_refused_by_the_word_walk() {
             Some(e) => Err(e),
             None => builder.finish(&logs[body..]).map(|_| ()),
         };
+        let why = match &refused {
+            Err(crate::Error::Prover(why)) => why.as_str(),
+            other => panic!("{name}: not refused by the walk: {other:?}"),
+        };
+        let at = format!("{HEAD}{:#x} at timestamp ", syscall.raw());
+        let stamp = why
+            .strip_prefix(at.as_str())
+            .and_then(|rest| rest.strip_suffix(TAIL))
+            .unwrap_or_else(|| panic!("{name}: {why}"));
         assert!(
-            matches!(&refused, Err(crate::Error::Prover(why)) if why.contains("no syscall but the halt")
-                && why.contains("not provable by this build")),
-            "{name}: {refused:?}"
+            !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit()),
+            "{name}: {why}"
         );
     }
 }
@@ -662,8 +675,6 @@ fn the_word_walk_needs_the_in_row_register_format() {
     let mut builder = WindowedTraceBuilder::new(&program, &[], &MaxRowsConfig::small())
         .expect("the builder")
         .register_format(RegisterFormat::Tokens32)
-        .expect("before any window")
-        .memory_format(MemoryFormat::Words)
         .expect("before any window");
     let body = logs.len() - 1;
     let refused = builder.push(&logs[..body]).map(|_| ());
@@ -781,10 +792,8 @@ fn word_record_build_with(
     use executor::vm::fast::FastExecutor;
     let mut builder = WindowedTraceBuilder::new(program, &[], max_rows)?
         .register_format(RegisterFormat::InRow)?
-        .memw_aligned_order(MemwAlignedOrder::Limbs)?
         .keccak_rnd_form(crate::block_whir::BlockFormat::production().keccak_rnd)
         .ecdas_form(crate::block_whir::BlockFormat::production().ecdas)
-        .memory_format(MemoryFormat::Words)?
         .drop_streamed_ops()?
         .light_walk(level)?;
     if stream {
@@ -961,44 +970,6 @@ fn a_run_that_commits_stated_without_its_copy_tables_leaves_its_calls_on_the_sys
     );
 }
 
-/// ★ The word memory format under the 32-bit register tokens, which the
-/// prover refuses (the walk here, the prove's gate before it): a forger's
-/// walk skips the refusal. Its build states a MEMW_A table (the register
-/// accesses MEMW_R cannot take under the 32-bit tokens), and the verifier's
-/// retired-table rule refuses that statement. Control: the same build
-/// balances on every bus under the word format's set with those counts and
-/// breaks no word-table constraint, so the rule is the one check (its
-/// proof-level twin is `tests::word_memory_block_tests::a_word_block_under_the_32_bit_registers_is_refused_by_the_retired_table_rule_alone`).
-#[test]
-fn a_word_build_under_the_32_bit_registers_is_refused_by_the_retired_table_rule() {
-    use crate::tables::trace_builder::WORDS_UNDER_TOKENS32;
-    for name in ["all_instructions_64", "fused_mem_cases"] {
-        let (program, logs) = run(name);
-        WORDS_UNDER_TOKENS32.with(|c| c.set(true));
-        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            word_build(&program, &logs, RegisterFormat::Tokens32, 1000)
-        }));
-        WORDS_UNDER_TOKENS32.with(|c| c.set(false));
-        let mut build = built.unwrap_or_else(|_| panic!("{name}: the forger's walk"));
-        let counts = build.table_counts();
-        assert!(counts.memw_aligned >= 1, "{name}: a MEMW_A table");
-        let refused = crate::block_whir::word_tables_under(MemoryFormat::Words, &counts, [0, 0]);
-        assert!(
-            matches!(&refused, Err(crate::Error::InvalidTableCounts(why)) if why.contains("no MEMW_A table")),
-            "{name}: {refused:?}"
-        );
-        let l = left(&program, &mut build, RegisterFormat::Tokens32);
-        assert!(l.is_empty(), "{name}: control: {l:?}");
-        assert!(broken(&build).is_empty(), "{name}: control");
-    }
-    // Without the switch the walk refuses.
-    let (program, logs) = run("all_instructions_64");
-    let walked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        word_build(&program, &logs, RegisterFormat::Tokens32, 1000)
-    }));
-    assert!(walked.is_err(), "the honest walk refuses the 32-bit tokens");
-}
-
 /// ★ Completeness: word families cut into several tables. Two runs built
 /// with word tables of at most 4 rows, at windows of 1000 and 7 cycles: a
 /// family holds two tables or more, the rows are the uncut build's, every
@@ -1015,10 +986,6 @@ fn a_word_family_cut_into_several_tables_balances() {
         for window in [1000, 7] {
             let mut build = windowed(&program, &logs, &tiny, window, &|b| {
                 b.register_format(RegisterFormat::InRow)
-                    .expect("before any window")
-                    .memw_aligned_order(MemwAlignedOrder::Limbs)
-                    .expect("before any window")
-                    .memory_format(MemoryFormat::Words)
                     .expect("before any window")
             });
             let counts = build.word_counts();
@@ -1068,10 +1035,8 @@ fn streamed_word_build(
     let keccak_rnd = crate::block_whir::BlockFormat::production().keccak_rnd;
     let mut builder = WindowedTraceBuilder::new(program, &[], max_rows)
         .and_then(|b| b.register_format(RegisterFormat::InRow))
-        .and_then(|b| b.memw_aligned_order(MemwAlignedOrder::Limbs))
         .map(|b| b.keccak_rnd_form(keccak_rnd))
         .map(|b| b.ecdas_form(crate::block_whir::BlockFormat::production().ecdas))
-        .and_then(|b| b.memory_format(MemoryFormat::Words))
         .expect("the builder");
     if stream {
         builder = builder.stream_word_tables().expect("before any window");
@@ -1326,10 +1291,8 @@ fn word_handout(
     let keccak_rnd = crate::block_whir::BlockFormat::production().keccak_rnd;
     let mut builder = WindowedTraceBuilder::new(program, &[], max_rows)
         .and_then(|b| b.register_format(RegisterFormat::InRow))
-        .and_then(|b| b.memw_aligned_order(MemwAlignedOrder::Limbs))
         .map(|b| b.keccak_rnd_form(keccak_rnd))
         .map(|b| b.ecdas_form(crate::block_whir::BlockFormat::production().ecdas))
-        .and_then(|b| b.memory_format(MemoryFormat::Words))
         .and_then(WindowedTraceBuilder::stream_word_tables)
         .and_then(WindowedTraceBuilder::drop_streamed_ops)
         .expect("the builder");
@@ -1434,10 +1397,8 @@ fn word_stream_build(
     use executor::vm::fast::{FastExecutor, Replay};
     let mut builder = WindowedTraceBuilder::new(program, &[], &MaxRowsConfig::small())?
         .register_format(RegisterFormat::InRow)?
-        .memw_aligned_order(MemwAlignedOrder::Limbs)?
         .keccak_rnd_form(crate::block_whir::BlockFormat::production().keccak_rnd)
         .ecdas_form(crate::block_whir::BlockFormat::production().ecdas)
-        .memory_format(MemoryFormat::Words)?
         .drop_streamed_ops()?
         .card_fill_streamed(std::sync::Arc::new(|_| true), true, false)?
         .light_walk(level)?;

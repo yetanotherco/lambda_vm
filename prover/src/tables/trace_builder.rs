@@ -22,7 +22,7 @@
 //! use lambda_vm_prover::tables::trace_builder::Traces;
 //!
 //! let traces = Traces::from_elf_and_logs(&elf, &logs)?;
-//! // Use traces.cpus, traces.bitwise, traces.lts, traces.memws, traces.loads
+//! // Use traces.cpus, traces.bitwise, traces.lts, traces.word_tables
 //! ```
 
 use std::collections::HashMap;
@@ -30,9 +30,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use executor::elf::Elf;
-use executor::vm::instruction::decoding::Instruction;
 use executor::vm::logs::Log;
-use executor::vm::memory::U64HashMap;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use stark::trace::TraceTable;
@@ -58,17 +56,14 @@ use super::is_wh;
 use super::keccak::{self, KeccakOperation};
 use super::keccak_rc;
 use super::keccak_rnd::{self, KeccakRndForm, KeccakRoundOperation};
-use super::load::{self, LoadOperation};
 use super::local_to_global;
 use super::lt::{self, LtOperation};
-use super::memw::{self, MemwOperation};
-use super::memw_aligned::{self, MemwAlignedOrder};
+use super::memw::MemwOperation;
 use super::memw_register::{self, RegRow};
 use super::mul::{self, MulOperation};
 use super::page::{self, PageConfig};
 use super::register::{self, FinalRegisterStateMap, FinalRegisterWordState};
 use super::shift::{self, ShiftOperation};
-use super::store;
 use super::types::{
     GoldilocksExtension, GoldilocksField, dedup_rows, dedup_rows_of, merge_rows_into,
 };
@@ -85,8 +80,6 @@ mod compact_bytewise;
 mod compact_eq;
 #[cfg(test)]
 pub(crate) mod in_row_forgery_tests;
-#[cfg(test)]
-mod keccak256_tests;
 pub(crate) mod register_words;
 mod word_walk;
 #[cfg(test)]
@@ -989,8 +982,6 @@ pub mod estimate;
 mod finish;
 pub mod finish_early;
 #[cfg(test)]
-mod finish_oracle;
-#[cfg(test)]
 mod finish_tests;
 pub(crate) mod gate;
 pub mod host_hoist;
@@ -1192,25 +1183,6 @@ impl HistoryOverlay {
         self.side = self.take_side(self.cycle, memory, false);
     }
 
-    /// The cycle's load or store as its access record holds it: the address,
-    /// the eight bytes from it before the cycle and their stamps; `None` when
-    /// the cycle has no record or none of a load or store.
-    fn access(&self) -> Option<(u64, u64, [u64; 8])> {
-        use executor::vm::history::{ECALL, NO_ACCESS};
-        self.cycle?;
-        let side = self.side;
-        if side == NO_ACCESS || side & ECALL != 0 {
-            return None;
-        }
-        let a = self.history.accesses.get(side as usize)?;
-        let ts = if a.mixed == NO_ACCESS {
-            [u64::from(a.ts); 8]
-        } else {
-            self.history.mixed.get(a.mixed as usize)?.map(u64::from)
-        };
-        Some((a.addr, a.old, ts))
-    }
-
     /// Under the word history, the cycle's load or store as its record holds
     /// it: its address, the word holding its first byte (that word's value
     /// and timestamp before the cycle) and, when it crosses, the next word's;
@@ -1364,6 +1336,7 @@ impl MemoryState {
     /// Pre-populates all starting bytes with timestamp=0 so that when MEMW first
     /// accesses an address, it gets the correct initial value for `old_value`.
     /// This is required for the Memory bus to balance (MEMW-M1 must match PAGE-C3).
+    #[cfg(test)]
     fn from_image<I: ImageSource>(image: &I) -> Self {
         let mut cells = PagedMem::new((0, 0));
         for (addr, value) in image.image_iter() {
@@ -1746,6 +1719,7 @@ fn pack_register_value(value: u64) -> [u32; 8] {
 /// in `decode`.
 ///
 /// Returns a vector of CpuOperation, one per log entry.
+#[cfg(test)]
 fn collect_cpu_ops(logs: &[Log], decode: &DecodeTable) -> Result<Vec<CpuOperation>, Error> {
     collect_cpu_ops_from(logs, decode, 0)
 }
@@ -1843,123 +1817,44 @@ impl WalkLean {
 // Phase 2: CPU ops → MEMW, LOAD, LT, Bitwise
 // =============================================================================
 
-/// Destination table for a `MemwOperation`.
-///
-/// The order of the checks matters and must never change: register ops would
-/// also pass `is_aligned_op`, so MEMW_R is decided first, then MEMW_A, and the
-/// rest goes to the general MEMW table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MemwRoute {
-    Register,
-    Aligned,
-    General,
-}
-
-/// The single classification used everywhere a `MemwOperation` is routed to a
-/// table, so the routing cannot drift between them. Under
-/// [`MemwAlignedOrder::Limbs`] an aligned access goes to MEMW_A only when its
-/// step is two 16-bit limbs on one high word
-/// ([`memw_aligned::step_fits_limbs`]); any other goes to MEMW, which keeps the
-/// full comparison.
-#[inline]
-fn classify_memw(op: &MemwOperation, order: MemwAlignedOrder) -> MemwRoute {
-    if is_register_op(op) {
-        MemwRoute::Register
-    } else if is_aligned_op(op)
-        && (order == MemwAlignedOrder::Lt
-            || memw_aligned::step_fits_limbs(op.old_timestamp[0], op.timestamp))
-    {
-        MemwRoute::Aligned
-    } else {
-        MemwRoute::General
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Test only: on this thread the walk takes the word memory format under
-    /// the 32-bit register tokens (its refusal taken out, as a forger's
-    /// prover would), so a test can show what the verifier says of it.
-    pub(crate) static WORDS_UNDER_TOKENS32: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-}
-
-/// Whether this thread's walk takes the word format under the 32-bit register
-/// tokens: never outside tests ([`WORDS_UNDER_TOKENS32`]).
-#[inline]
-fn words_under_tokens32() -> bool {
-    #[cfg(test)]
-    {
-        WORDS_UNDER_TOKENS32.with(std::cell::Cell::get)
-    }
-    #[cfg(not(test))]
-    {
-        false
-    }
-}
-
-/// Routes each `MemwOperation` into its destination table bucket at CREATION time
-/// (register fast-path / aligned / general), so the walk fills the three buckets directly
-/// and no separate routing pass is needed downstream. Classification order is register
-/// first, then aligned (see [`classify_memw`]), and push order within each bucket is the
-/// walk's insertion order — the buckets are fully deterministic, which the per-cell
-/// multiplicity counts rely on.
+/// Takes each `MemwOperation` the walk makes into its table at CREATION time,
+/// so no separate routing pass is needed downstream. Under the word memory
+/// format only register accesses reach it (the CPU's loads and stores are word
+/// tables' rows, the chips' memory MEMW_W's): under the in-row register format
+/// each is a residual register row, under the 32-bit token format a MEMW_R row
+/// when [`is_register_op`] admits it. Any other access is refused (MEMW and
+/// MEMW_A are retired). Push order is the walk's insertion order, which the
+/// per-cell multiplicity counts rely on.
 ///
 /// ## Direct-to-column register fill
 ///
-/// For the register fast path we do NOT materialize a `Vec<MemwOperation>`. Ops that route
-/// to MEMW_R are stored as compact [`RegRow`]s (`register_rows`) and later filled directly
-/// into the MEMW_R columns. The `aligned` / `general` buckets hold `MemwOperation`s — an op
-/// that FAILS `is_register_op` is routed there (aligned if `is_aligned_op`, else general).
+/// We do NOT materialize a `Vec<MemwOperation>`: register rows are stored as
+/// compact [`RegRow`]s (`register_rows`) and later filled directly into their
+/// table's columns.
 #[derive(Default)]
 struct MemwBuckets {
     /// Compact register rows (filled directly into the MEMW_R columns).
     register_rows: Vec<RegRow>,
-    aligned: Vec<memw_aligned::AlignedRow>,
-    general: Vec<MemwOperation>,
     /// Words mode (`LAMBDA_VM_CARD_ROWS=words`): the register rows as words
     /// and whole rows instead of `register_rows`, which then stays empty.
     words: Option<Box<register_words::WordState>>,
-    /// The run's MEMW_A form: what [`classify_memw`] routes by and how each
-    /// aligned row is laid out (the block format's; the per-table STARK's
-    /// [`MemwAlignedOrder::Lt`] by default).
-    order: MemwAlignedOrder,
     /// The run's register format: under
     /// [`RegisterFormat::InRow`](super::register::RegisterFormat::InRow)
     /// every register access that reaches a bucket is a residual register row (word
     /// instructions', the chips', HALT's and keep-alives), whatever its step.
     registers: super::register::RegisterFormat,
-    /// The run's memory format: under
-    /// [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words) the
-    /// CPU's loads and stores are word tables' rows and never reach it.
-    memory: super::fused_memory::MemoryFormat,
-    /// The first aligned access [`memw_aligned::AlignedRow::from_memw`]
-    /// refused (none today: the routing admits only what it takes), returned by
-    /// the walk as an error ([`Self::refusal`]) instead of a wrapped row.
+    /// The first access no table takes, returned by the walk as an error
+    /// ([`Self::refusal`]) instead of a wrapped row.
     refused: Option<String>,
 }
 
 impl MemwBuckets {
-    fn with_register_capacity(n: usize, order: MemwAlignedOrder) -> Self {
+    fn with_register_capacity(n: usize) -> Self {
         Self {
             register_rows: Vec::with_capacity(n),
-            aligned: Vec::new(),
-            general: Vec::new(),
             words: None,
-            order,
-            registers: super::register::RegisterFormat::Tokens32,
-            memory: super::fused_memory::MemoryFormat::Split,
+            registers: super::register::RegisterFormat::InRow,
             refused: None,
-        }
-    }
-
-    /// Whether every CPU load and store is a word table's row (the word
-    /// memory format).
-    #[inline]
-    fn words(&self) -> bool {
-        match self.memory {
-            super::fused_memory::MemoryFormat::Words => true,
-            super::fused_memory::MemoryFormat::Split => false,
         }
     }
 
@@ -1994,23 +1889,10 @@ impl MemwBuckets {
         }
     }
 
-    /// MEMW_A's one creation site: `op`'s row in the run's form, or, if
-    /// [`memw_aligned::AlignedRow::from_memw`] refuses it, no row and the
-    /// refusal kept for the walk to return ([`Self::refusal`]).
-    #[inline]
-    fn push_aligned(&mut self, op: &MemwOperation) {
-        match memw_aligned::AlignedRow::from_memw(op, self.order) {
-            Ok(row) => self.aligned.push(row),
-            Err(why) => {
-                self.refused.get_or_insert(why);
-            }
-        }
-    }
-
-    /// The walk's error if a MEMW_A row was refused ([`Self::refused`]).
+    /// The walk's error if an access was refused ([`Self::refused`]).
     fn refusal(&self) -> Result<(), Error> {
         match &self.refused {
-            Some(why) => Err(Error::Prover(format!("MEMW_A: {why}"))),
+            Some(why) => Err(Error::Prover(why.clone())),
             None => Ok(()),
         }
     }
@@ -2028,23 +1910,21 @@ impl MemwBuckets {
 
     fn heap_bytes(&self) -> usize {
         vec_heap_bytes(&self.register_rows)
-            + vec_heap_bytes(&self.aligned)
-            + vec_heap_bytes(&self.general)
     }
 
     #[inline]
     fn push(&mut self, op: MemwOperation) {
         if op.is_register && self.in_row() {
             self.push_residual(&op);
-            return;
-        }
-        match classify_memw(&op, self.order) {
-            MemwRoute::Register => match self.words.as_deref_mut() {
+        } else if is_register_op(&op) {
+            match self.words.as_deref_mut() {
                 Some(words) => words.push(RegRow::from_memw(&op)),
                 None => self.register_rows.push(RegRow::from_memw(&op)),
-            },
-            MemwRoute::Aligned => self.push_aligned(&op),
-            MemwRoute::General => self.general.push(op),
+            }
+        } else {
+            self.refused.get_or_insert(format!(
+                "the word memory format takes no MEMW access {op:?}: MEMW and MEMW_A are retired"
+            ));
         }
     }
     fn extend_ops(&mut self, ops: impl IntoIterator<Item = MemwOperation>) {
@@ -2117,7 +1997,7 @@ impl MemwSink for MemwBuckets {
         }
         // Mirror `is_register_op` for a width-2 register access whose two words share
         // `old_ts` (always true here by construction). If it passes, fill a RegRow
-        // directly; otherwise fall back to the general/aligned MemwOperation path.
+        // directly; otherwise the access is refused ([`MemwBuckets::push`]).
         if reg_ts_delta_in_range(timestamp, old_ts) {
             let row = RegRow::new(
                 reg_addr, timestamp, val[0], val[1], old[0], old[1], old_ts, is_read,
@@ -2151,95 +2031,6 @@ fn build_reg_fallback(
     let old_timestamps = [old_ts, old_ts, 0, 0, 0, 0, 0, 0];
     MemwOperation::new(true, reg_addr, value, timestamp, 2, is_read)
         .with_old(old_value, old_timestamps)
-}
-
-/// Collects all derived operations from CPU operations in a single pass.
-///
-/// This includes:
-/// - MEMW ops (register reads/writes M1/M3/M5, memory loads/stores M6/M7),
-///   already routed into their MEMW_R / MEMW_A / MEMW buckets (see [`MemwBuckets`])
-/// - LOAD ops (memory loads with sign/zero extension)
-/// - LT ops (from SLT/BLT instructions)
-/// - Bitwise lookups (from CPU operations)
-///
-/// MEMW and LOAD collection requires sequential processing with state tracking.
-///
-/// Returns: (memw_buckets, load_ops, lt_ops, shift_ops, bitwise_ops,
-/// keccak_ops, cpu32_ops, ecsm_ops, ecdas_ops)
-#[allow(clippy::type_complexity)]
-fn collect_ops_from_cpu(
-    cpu_ops: &[CpuOperation],
-    decode: &DecodeTable,
-    memory_state: &mut MemoryState,
-    register_state: &mut RegisterState,
-) -> Result<
-    (
-        MemwBuckets,
-        Vec<LoadOperation>,
-        Vec<LtOperation>,
-        Vec<ShiftOperation>,
-        Vec<BitwiseOperation>,
-        Vec<KeccakOperation>,
-        Vec<Blake3Operation>,
-        Vec<blake3::Blake3AbsorbOperation>,
-        Vec<cpu32::Cpu32Operation>,
-        Vec<ecsm::EcsmOperation>,
-        Vec<ecdas::EcdasOperation>,
-        Vec<copy::CopyOperation>,
-        Vec<hint::HintOperation>,
-        Vec<ecrec::EcrecOperation>,
-    ),
-    Error,
-> {
-    // The per-table STARK's and the whole-run build's MEMW_A form.
-    let mut out = WalkOutputs::with_capacity(cpu_ops.len(), MemwAlignedOrder::Lt);
-    collect_ops_from_cpu_into(
-        cpu_ops,
-        decode,
-        memory_state,
-        register_state,
-        &mut out,
-        true,
-    )?;
-    let WalkOutputs {
-        memw,
-        load_ops,
-        lt_ops,
-        shift_ops,
-        bitwise_ops,
-        keccak_ops,
-        blake3_ops,
-        blake3_absorb_ops,
-        cpu32_ops,
-        ecsm_ops,
-        ecdas_ops,
-        copy_ops,
-        hint_ops,
-        ecrec_ops,
-        // The whole-run build is the per-table STARK's (today's register and
-        // memory formats).
-        cpu_side: _,
-        word_rows: _,
-        word_access_counts: _,
-        field_call_counts: _,
-        bn254_counts: _,
-    } = out;
-    Ok((
-        memw,
-        load_ops,
-        lt_ops,
-        shift_ops,
-        bitwise_ops,
-        keccak_ops,
-        blake3_ops,
-        blake3_absorb_ops,
-        cpu32_ops,
-        ecsm_ops,
-        ecdas_ops,
-        copy_ops,
-        hint_ops,
-        ecrec_ops,
-    ))
 }
 
 /// `LAMBDA_VM_INROW_SIDES_PINNED`'s reading: unset, empty or `1` takes each
@@ -2348,7 +2139,6 @@ fn for_the_card<T>(n: usize) -> Vec<T> {
 /// ops that reads and advances only the state its caller carries.
 pub(crate) struct WalkOutputs {
     memw: MemwBuckets,
-    load_ops: Vec<LoadOperation>,
     lt_ops: Vec<LtOperation>,
     shift_ops: Vec<ShiftOperation>,
     bitwise_ops: Vec<BitwiseOperation>,
@@ -2365,8 +2155,7 @@ pub(crate) struct WalkOutputs {
     /// slots' previous timestamps and `rd`'s old value), in the ops' order;
     /// empty otherwise.
     cpu_side: Vec<super::cpu::CpuSide>,
-    /// Under the word memory format, every CPU load and store as its word
-    /// table's row, in the ops' order; empty otherwise.
+    /// Every CPU load and store as its word table's row, in the ops' order.
     word_rows: WordRows,
     /// Under the shape walk, the six ordinary word load/store tables have
     /// counts in place of witness records.
@@ -2378,18 +2167,16 @@ pub(crate) struct WalkOutputs {
 }
 
 impl WalkOutputs {
-    /// Sized for a walk over `cpu_ops` CPU ops, as the one-call walk sizes it,
-    /// its MEMW_A rows in `order`.
-    fn with_capacity(cpu_ops: usize, order: MemwAlignedOrder) -> Self {
-        Self::for_walk(cpu_ops, true, order)
+    /// Sized for a walk over `cpu_ops` CPU ops, as the one-call walk sizes it.
+    fn with_capacity(cpu_ops: usize) -> Self {
+        Self::for_walk(cpu_ops, true)
     }
 
     /// [`Self::with_capacity`], with no room for the in-walk lookups when the
     /// walk leaves them out (`lookups` false, see [`collect_ops_from_cpu_into`]).
-    fn for_walk(cpu_ops: usize, lookups: bool, order: MemwAlignedOrder) -> Self {
+    fn for_walk(cpu_ops: usize, lookups: bool) -> Self {
         Self {
-            memw: MemwBuckets::with_register_capacity(cpu_ops * 3, order),
-            load_ops: Vec::with_capacity(cpu_ops / 8 + 1),
+            memw: MemwBuckets::with_register_capacity(cpu_ops * 3),
             lt_ops: Vec::with_capacity(cpu_ops / 10 + 1),
             shift_ops: Vec::with_capacity(cpu_ops / 10 + 1),
             bitwise_ops: Vec::with_capacity(if lookups { cpu_ops * 4 } else { 0 }),
@@ -2425,9 +2212,8 @@ impl WalkOutputs {
         lookups: bool,
         sizes: &WalkSizes,
         rows_sized: bool,
-        order: MemwAlignedOrder,
     ) -> Self {
-        let mut out = Self::for_walk(cpu_ops, lookups, order);
+        let mut out = Self::for_walk(cpu_ops, lookups);
         if sizes.cycles == 0 {
             return out;
         }
@@ -2435,13 +2221,9 @@ impl WalkOutputs {
             let scaled = (len as u128 * cpu_ops as u128 / sizes.cycles as u128) as usize;
             scaled + scaled / 8 + 16
         };
-        // The lists the card fills its tables from (MEMW_R, MEMW_A, MEMW, LOAD,
-        // SHIFT): from the page-locked pool when it is on, as a group's upload
-        // reads them.
+        // The lists the card fills its tables from (MEMW_R, SHIFT): from the
+        // page-locked pool when it is on, as a group's upload reads them.
         out.memw.register_rows = for_the_card(size(sizes.register_rows));
-        out.memw.aligned = for_the_card(size(sizes.aligned));
-        out.memw.general = for_the_card(size(sizes.general));
-        out.load_ops = for_the_card(size(sizes.load));
         out.lt_ops = Vec::with_capacity(size(sizes.lt));
         out.shift_ops = for_the_card(size(sizes.shift));
         if rows_sized {
@@ -2459,16 +2241,12 @@ impl WalkOutputs {
     pub(crate) fn give_back_tails(&mut self) {
         multilinear::pinned::shrink(&mut self.cpu_side);
         multilinear::pinned::shrink(&mut self.memw.register_rows);
-        multilinear::pinned::shrink(&mut self.memw.aligned);
-        multilinear::pinned::shrink(&mut self.memw.general);
-        multilinear::pinned::shrink(&mut self.load_ops);
         multilinear::pinned::shrink(&mut self.shift_ops);
     }
 
     /// The bytes its lists take on the heap (capacities, not lengths).
     pub(crate) fn heap_bytes(&self) -> usize {
         self.memw.heap_bytes()
-            + vec_heap_bytes(&self.load_ops)
             + vec_heap_bytes(&self.lt_ops)
             + vec_heap_bytes(&self.shift_ops)
             + self.word_rows.heap_bytes()
@@ -2501,15 +2279,12 @@ impl WalkOutputs {
 pub(crate) struct WalkSizes {
     cycles: usize,
     register_rows: usize,
-    aligned: usize,
-    general: usize,
-    load: usize,
     lt: usize,
     shift: usize,
     word_rows: [usize; word_walk::WORD_ROW_LISTS],
-    /// The six segments the CPU ops route to (BRANCH, MUL, DVRM, EQ,
-    /// BYTEWISE, STORE), where the walker routes its window.
-    routed: [usize; 6],
+    /// The five segments the CPU ops route to (BRANCH, MUL, DVRM, EQ,
+    /// BYTEWISE), where the walker routes its window.
+    routed: [usize; 5],
 }
 
 impl WalkSizes {
@@ -2518,21 +2293,18 @@ impl WalkSizes {
         Self {
             cycles,
             register_rows: walk.memw.register_rows.len(),
-            aligned: walk.memw.aligned.len(),
-            general: walk.memw.general.len(),
-            load: walk.load_ops.len(),
             lt: walk.lt_ops.len(),
             shift: walk.shift_ops.len(),
             word_rows: walk.word_rows.lens(),
-            routed: [0; 6],
+            routed: [0; 5],
         }
     }
 
     /// Room for a window of `cycles` cycles in each routed segment: the
     /// walker's last window's lengths per cycle, an eighth over.
-    fn routed_for(&self, cycles: usize) -> [usize; 6] {
+    fn routed_for(&self, cycles: usize) -> [usize; 5] {
         if self.cycles == 0 {
-            return [0; 6];
+            return [0; 5];
         }
         self.routed.map(|len| {
             let scaled = (len as u128 * cycles as u128 / self.cycles as u128) as usize;
@@ -2548,7 +2320,6 @@ impl WalkSizes {
             segments.dvrm_filter.len(),
             segments.eq_ops.len(),
             segments.bytewise_ops.len(),
-            segments.store_ops.len(),
         ];
     }
 }
@@ -2658,7 +2429,6 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
 ) -> Result<(), Error> {
     let WalkOutputs {
         memw,
-        load_ops,
         lt_ops,
         shift_ops,
         bitwise_ops,
@@ -2668,7 +2438,7 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
         cpu32_ops,
         ecsm_ops,
         ecdas_ops,
-        copy_ops,
+        copy_ops: _,
         hint_ops,
         ecrec_ops,
         cpu_side,
@@ -2677,20 +2447,17 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
         field_call_counts,
         bn254_counts,
     } = out;
-    let in_row = memw.in_row();
-    let words = memw.words();
     // The word memory format retires MEMW and MEMW_A, which take the register
     // accesses MEMW_R cannot under the 32-bit token format: it needs the
     // in-row register format, where every other register access is a residual
     // register row.
-    if words && !in_row && !words_under_tokens32() {
+    if !memw.in_row() {
         return Err(Error::Prover(
             "the word memory format needs the in-row register format".to_string(),
         ));
     }
-    // This call's COPY rows start here; earlier calls' are already in the list.
-    // Under the word memory format COPY_W's rows move the bytes instead.
-    let copy_ops_before = copy_ops.len();
+    // This call's COPY_W rows start here; earlier calls' are already in the
+    // list.
     let copy_w_before = word_rows.copy.len();
     // Seed from the carried x254 (0 for a monolithic run or the first epoch) so a
     // continuation epoch indexes its commits globally, matching the x254 the
@@ -2710,12 +2477,9 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
         // or store reads its access record (under the word memory format, its
         // words' record).
         let mut light = false;
-        // Under the word memory format the format takes no syscall but the
-        // halt and the COPY chip's: any other is refused before it touches
-        // anything.
-        if words {
-            word_walk::refuse_syscall(op)?;
-        }
+        // The word memory format takes no syscall but the halt and the COPY
+        // chip's: any other is refused before it touches anything.
+        word_walk::refuse_syscall(op)?;
         if let Some(overlay) = memory_state.overlay.as_deref_mut() {
             let f = &op.decode.fields;
             let memory = f.is_load() || f.is_store();
@@ -2741,13 +2505,12 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
             cpu32_ops.push(build_cpu32_op(op));
         }
 
-        // --- MEMW and LOAD (require state tracking, order matters) ---
+        // --- Loads and stores (require state tracking, order matters) ---
 
-        // Collect memory operations for Load/Store instructions. Under the
-        // word memory format each is one word table's row.
-        if SHAPES_ONLY && words && (op.decode.fields.is_load() || op.decode.fields.is_store()) {
+        // Each load or store is one word table's row.
+        if SHAPES_ONLY && (op.decode.fields.is_load() || op.decode.fields.is_store()) {
             word_walk::count_cpu_access(op, memory_state, word_access_counts)?;
-        } else if words && op.decode.fields.is_load() {
+        } else if op.decode.fields.is_load() {
             word_walk::word_load(
                 op,
                 memory_state,
@@ -2755,7 +2518,7 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
                 word_rows,
                 lookups.then_some(&mut *bitwise_ops),
             )?;
-        } else if words && op.decode.fields.is_store() {
+        } else if op.decode.fields.is_store() {
             word_walk::word_store(
                 op,
                 memory_state,
@@ -2763,50 +2526,25 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
                 word_rows,
                 lookups.then_some(&mut *bitwise_ops),
             )?;
-        } else if op.decode.fields.is_load() {
-            let (memw_op, load_op) = if light {
-                collect_load_op_from_access(op, memory_state)
-            } else {
-                collect_load_op_from_cpu(op, memory_state)
-            };
-            memw.push(memw_op);
-            if lookups {
-                // MSB8 lookups for the sign bit extraction.
-                bitwise_ops.extend(load_op.collect_bitwise_ops());
-            }
-            load_ops.push(load_op);
-        } else if op.decode.fields.is_store() {
-            let memw_op = if light {
-                collect_store_op_from_access(op, memory_state)
-            } else {
-                collect_store_op_from_cpu(op, memory_state)
-            };
-            memw.push(memw_op);
         }
 
         // Collect register operations (M1, M3, M5). Under the in-row register
         // format a non-word row checks its own: its slots' record, and any
         // keep-alive its steps need, as residual register rows; a word row's go to the residual register table.
-        if in_row {
-            let side = if op.decode.fields.word_instr {
-                collect_register_ops_from_cpu(op, register_state, memw);
-                super::cpu::CpuSide::default()
-            } else if SHAPES_ONLY {
-                collect_register_ops_in_row(op, register_state, memw, &mut IgnoreLookups);
-                super::cpu::CpuSide::default()
-            } else {
-                match slot_counts.as_deref_mut() {
-                    Some(histogram) => {
-                        collect_register_ops_in_row(op, register_state, memw, histogram)
-                    }
-                    None => collect_register_ops_in_row(op, register_state, memw, bitwise_ops),
-                }
-            };
-            if !SHAPES_ONLY {
-                cpu_side.push(side);
-            }
-        } else {
+        let side = if op.decode.fields.word_instr {
             collect_register_ops_from_cpu(op, register_state, memw);
+            super::cpu::CpuSide::default()
+        } else if SHAPES_ONLY {
+            collect_register_ops_in_row(op, register_state, memw, &mut IgnoreLookups);
+            super::cpu::CpuSide::default()
+        } else {
+            match slot_counts.as_deref_mut() {
+                Some(histogram) => collect_register_ops_in_row(op, register_state, memw, histogram),
+                None => collect_register_ops_in_row(op, register_state, memw, bitwise_ops),
+            }
+        };
+        if !SHAPES_ONLY {
+            cpu_side.push(side);
         }
 
         // The commit syscall (ecall 64): the COPY chip receives the ECALL, reads the operand
@@ -2821,32 +2559,17 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
                 op.commit_count(),
                 register_state,
             )?);
-            if words {
-                word_walk::copy_call(
-                    copy::Functionality::Write,
-                    op.timestamp,
-                    op.commit_buf_addr(),
-                    index,
-                    op.commit_count(),
-                    memory_state,
-                    word_rows,
-                    REST,
-                    lookups.then_some(&mut *bitwise_ops),
-                )?;
-            } else {
-                let (write_memw, rows) = collect_copy_ops(
-                    copy::Functionality::Write,
-                    op.timestamp,
-                    op.commit_buf_addr(),
-                    index,
-                    op.commit_count(),
-                    memory_state,
-                );
-                memw.extend_ops(write_memw);
-                if REST {
-                    copy_ops.extend(rows);
-                }
-            }
+            word_walk::copy_call(
+                copy::Functionality::Write,
+                op.timestamp,
+                op.commit_buf_addr(),
+                index,
+                op.commit_count(),
+                memory_state,
+                word_rows,
+                REST,
+                lookups.then_some(&mut *bitwise_ops),
+            )?;
             let count = u32::try_from(op.commit_count()).map_err(|_| {
                 Error::Prover(format!(
                     "commit_count {} exceeds u32 range",
@@ -2898,27 +2621,19 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
             }
         }
 
-        // Keccak256 ECALL: one KECCAK row per block of the input (under the
-        // word memory format a KECCAK_W row, its memory as words).
+        // Keccak256 ECALL: one KECCAK_W row per block of the input, its
+        // memory as words.
         if op.ecall_keccak256() {
-            if words {
-                let (register_memw, rows) = collect_keccak256_word_ops(
-                    op,
-                    memory_state,
-                    register_state,
-                    word_rows,
-                    lookups.then_some(&mut *bitwise_ops),
-                )?;
-                memw.extend_ops(register_memw);
-                if REST {
-                    keccak_ops.extend(rows);
-                }
-            } else {
-                let (sponge_memw, rows) = collect_keccak256_ops(op, memory_state, register_state);
-                memw.extend_ops(sponge_memw);
-                if REST {
-                    keccak_ops.extend(rows);
-                }
+            let (register_memw, rows) = collect_keccak256_word_ops(
+                op,
+                memory_state,
+                register_state,
+                word_rows,
+                lookups.then_some(&mut *bitwise_ops),
+            )?;
+            memw.extend_ops(register_memw);
+            if REST {
+                keccak_ops.extend(rows);
             }
         }
 
@@ -3026,32 +2741,17 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
                 count,
                 register_state,
             )?);
-            if words {
-                word_walk::copy_call(
-                    copy::Functionality::Copy,
-                    op.timestamp,
-                    src,
-                    dst,
-                    count,
-                    memory_state,
-                    word_rows,
-                    REST,
-                    lookups.then_some(&mut *bitwise_ops),
-                )?;
-            } else {
-                let (mm_memw, rows) = collect_copy_ops(
-                    copy::Functionality::Copy,
-                    op.timestamp,
-                    src,
-                    dst,
-                    count,
-                    memory_state,
-                );
-                memw.extend_ops(mm_memw);
-                if REST {
-                    copy_ops.extend(rows);
-                }
-            }
+            word_walk::copy_call(
+                copy::Functionality::Copy,
+                op.timestamp,
+                src,
+                dst,
+                count,
+                memory_state,
+                word_rows,
+                REST,
+                lookups.then_some(&mut *bitwise_ops),
+            )?;
         }
 
         // DMA memset: authenticate x10/x11/x12, then run the copy primitive with the
@@ -3074,38 +2774,22 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
                 count,
                 register_state,
             )?);
-            if words {
-                word_walk::copy_call(
-                    copy::Functionality::Set,
-                    op.timestamp,
-                    src,
-                    dst,
-                    count,
-                    memory_state,
-                    word_rows,
-                    REST,
-                    lookups.then_some(&mut *bitwise_ops),
-                )?;
-            } else {
-                let (memset_memw, rows) = collect_copy_ops(
-                    copy::Functionality::Set,
-                    op.timestamp,
-                    src,
-                    dst,
-                    count,
-                    memory_state,
-                );
-                memw.extend_ops(memset_memw);
-                if REST {
-                    copy_ops.extend(rows);
-                }
-            }
+            word_walk::copy_call(
+                copy::Functionality::Set,
+                op.timestamp,
+                src,
+                dst,
+                count,
+                memory_state,
+                word_rows,
+                REST,
+                lookups.then_some(&mut *bitwise_ops),
+            )?;
         }
 
         // Collect ECREC ecall operations (memory I/O, the ECREC row, and the ECDAS rows of its
-        // two chains and its final addition).
-        // Under the word memory format its memory is word rows (an ECREC_W
-        // row's), its register accesses as before.
+        // two chains and its final addition): its memory is word rows (an
+        // ECREC_W row's), its register accesses as before.
         if op.ecall_ecrec()
             && let Some((ecrec_memw, mut ecrec_op, ecrec_ecdas)) = collect_ecrec_ops(
                 op,
@@ -3118,38 +2802,26 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
                 },
             )
         {
-            if words {
-                let (registers, ram): (Vec<_>, Vec<_>) =
-                    ecrec_memw.into_iter().partition(|m| m.is_register);
-                memw.extend_ops(registers);
-                word_walk::chip_words(
-                    "ECREC_W",
-                    &ram,
-                    word_rows,
-                    lookups.then_some(&mut *bitwise_ops),
-                )?;
-                ecrec_op.words = true;
-            } else {
-                memw.extend_ops(ecrec_memw);
-            }
+            let (registers, ram): (Vec<_>, Vec<_>) =
+                ecrec_memw.into_iter().partition(|m| m.is_register);
+            memw.extend_ops(registers);
+            word_walk::chip_words(
+                "ECREC_W",
+                &ram,
+                word_rows,
+                lookups.then_some(&mut *bitwise_ops),
+            )?;
+            ecrec_op.words = true;
             if REST {
                 ecrec_ops.push(ecrec_op);
                 ecdas_ops.extend(ecrec_ecdas);
             }
         }
 
-        // SHA-256 compression: x10 and x11 read back at T; under the word
-        // memory format the block's words read at T and the state's replaced at
-        // T + 1 (MEMW_W rows) and one SHA256 record. No other format has its
-        // tables: refused there.
+        // SHA-256 compression: x10 and x11 read back at T, the block's words
+        // read at T and the state's replaced at T + 1 (MEMW_W rows) and one
+        // SHA256 record.
         if op.ecall_sha256() {
-            if !words {
-                return Err(Error::Prover(format!(
-                    "the SHA-256 call at timestamp {} is proven under the word memory \
-                     format only",
-                    op.timestamp
-                )));
-            }
             let (state, block) = (register_state.read(10).0, register_state.read(11).0);
             memw.extend_ops(collect_sha256_register_ops(op.timestamp, register_state));
             word_walk::sha256_call(
@@ -3164,12 +2836,6 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
         }
 
         if let Some(kind) = op.arithmetic_call() {
-            if !words {
-                return Err(Error::Prover(format!(
-                    "arithmetic syscall {:#x} at timestamp {} requires word memory",
-                    op.rv1, op.timestamp
-                )));
-            }
             let args = std::array::from_fn(|i| register_state.read(10 + i as u8).0);
             for &(reg, offset) in kind.register_reads() {
                 let (val, old_ts) = register_state.read(reg);
@@ -3192,66 +2858,48 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
             )?;
         }
 
-        // Collect the field calls: each call's
-        // register reads, its word accesses as MEMW_W rows, and its row. Only
-        // the word memory format proves them.
-        if let Some(field) = op.ecall_field() {
-            if !words {
-                return Err(Error::Prover(format!(
-                    "the {} call at timestamp {} proves under the word memory format only",
-                    super::fp381::name(field),
-                    op.timestamp
-                )));
-            }
-            if let Some((registers, ram, call)) =
+        // Collect the field calls: each call's register reads, its word
+        // accesses as MEMW_W rows, and its row.
+        if let Some(field) = op.ecall_field()
+            && let Some((registers, ram, call)) =
                 collect_field_call_ops::<SHAPES_ONLY>(field, op, memory_state, register_state)?
-            {
-                memw.extend_ops(registers);
-                if SHAPES_ONLY {
-                    field_call_counts[field.index()] += 1;
-                } else {
-                    word_walk::chip_words(
-                        super::fp381::name(field),
-                        &ram,
-                        word_rows,
-                        lookups.then_some(&mut *bitwise_ops),
-                    )?;
-                    if REST {
-                        word_rows.field_calls[field.index()].push(call);
-                    }
+        {
+            memw.extend_ops(registers);
+            if SHAPES_ONLY {
+                field_call_counts[field.index()] += 1;
+            } else {
+                word_walk::chip_words(
+                    super::fp381::name(field),
+                    &ram,
+                    word_rows,
+                    lookups.then_some(&mut *bitwise_ops),
+                )?;
+                if REST {
+                    word_rows.field_calls[field.index()].push(call);
                 }
             }
         }
 
         // The bn254 multiplications: each call's register reads, its word
         // accesses as MEMW_W rows, and its row (the finish makes its steps).
-        // Only the word memory format proves them.
-        if op.ecall_bn254() {
-            if !words {
-                return Err(Error::Prover(format!(
-                    "the {} call at timestamp {} proves under the word memory format only",
-                    super::bn254::NAME,
-                    op.timestamp
-                )));
-            }
-            if let Some((registers, ram, call)) =
+        if op.ecall_bn254()
+            && let Some((registers, ram, call)) =
                 collect_bn254_ops::<SHAPES_ONLY>(op, memory_state, register_state)?
-            {
-                memw.extend_ops(registers);
-                if SHAPES_ONLY {
-                    let (_, k) = ::ecsm::bn254::reduce_scalar(&call.call.k);
-                    bn254_counts[0] += 1;
-                    bn254_counts[1] += ::ecsm::bn254::step_count(&k);
-                } else {
-                    word_walk::chip_words(
-                        super::bn254::NAME,
-                        &ram,
-                        word_rows,
-                        lookups.then_some(&mut *bitwise_ops),
-                    )?;
-                    if REST {
-                        word_rows.bn254.push(call);
-                    }
+        {
+            memw.extend_ops(registers);
+            if SHAPES_ONLY {
+                let (_, k) = ::ecsm::bn254::reduce_scalar(&call.call.k);
+                bn254_counts[0] += 1;
+                bn254_counts[1] += ::ecsm::bn254::step_count(&k);
+            } else {
+                word_walk::chip_words(
+                    super::bn254::NAME,
+                    &ram,
+                    word_rows,
+                    lookups.then_some(&mut *bitwise_ops),
+                )?;
+                if REST {
+                    word_rows.bn254.push(call);
                 }
             }
         }
@@ -3303,189 +2951,24 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
         }
     }
 
-    // There is no COMMIT table any more: COPY receives the `write` ECALL itself. The
-    // committed length is checked against the rows that actually move the bytes, and
-    // a zero-length `write` contributes a single row that moves none. Only this call's
-    // rows count, so the carried start index is subtracted. Under the word memory
-    // format the rows are COPY_W's, each moving its window's bytes; a window whose
-    // state lacks a word makes none and is refused (its state marked missing), so it
-    // is not checked.
+    // There is no COMMIT table any more: COPY_W receives the `write` ECALL itself. The
+    // committed length is checked against the rows that actually move the bytes, each
+    // moving its window's bytes. Only this call's rows count, so the carried start
+    // index is subtracted. A window whose state lacks a word makes none and is refused
+    // (its state marked missing), so it is not checked.
     debug_assert!(
-        !REST || (words && memory_state.is_missing()) || {
-            let copied: u64 = copy_ops[copy_ops_before..]
-                .iter()
-                .filter(|op| op.functionality == copy::Functionality::Write && op.count != 0)
-                .map(|op| op.width as u64)
-                .sum();
+        !REST || memory_state.is_missing() || {
             let copied_words: u64 = word_rows.copy[copy_w_before..]
                 .iter()
                 .filter(|row| row.functionality() == copy::Functionality::Write)
                 .filter_map(|row| row.window())
                 .map(|(start, last)| u64::from(last - start) + 1)
                 .sum();
-            copied + copied_words == u64::from(current_commit_index - start_commit_index)
+            copied_words == u64::from(current_commit_index - start_commit_index)
         },
         "COPY should move exactly the committed byte count"
     );
     memw.refusal()
-}
-
-/// Collects a LOAD operation and corresponding MEMW read from CpuOperation.
-///
-/// Returns: (memw_op, load_op); the LOAD op's BITWISE lookups are
-/// [`LoadOperation::collect_bitwise_ops`].
-fn collect_load_op_from_cpu(
-    op: CpuOp<'_>,
-    memory_state: &mut MemoryState,
-) -> (MemwOperation, LoadOperation) {
-    // res contains the effective address (base + offset)
-    let base_address = op.res;
-    let (byte_count, _) = cpu_op_to_bytes_and_signed(op);
-    // Read old timestamps from memory state
-    let (_old_values, old_timestamps) = memory_state.read_bytes(base_address, 8);
-    let ops = load_ops_with_old(op, old_timestamps);
-    // Update memory state
-    memory_state.write_bytes(base_address, op.rvd, byte_count, op.timestamp);
-    ops
-}
-
-/// The light record walk's load ([`HistoryOverlay::light`]): the old stamps
-/// of the eight bytes from its address are its access record's, which are the
-/// cycle's cells; a cycle with no record of this access reads none (the
-/// window is refused, as a byte the cells lack refuses it). Nothing reads
-/// the state after it in its cycle, so it writes none.
-fn collect_load_op_from_access(
-    op: CpuOp<'_>,
-    memory_state: &mut MemoryState,
-) -> (MemwOperation, LoadOperation) {
-    let (_, old_timestamps) = access_or_missing(op, memory_state);
-    load_ops_with_old(op, old_timestamps)
-}
-
-/// The cycle's access record of the load or store at `op.res`, from the
-/// light record walk's overlay: its old bytes and their stamps; zeros and
-/// [`ABSENT`] stamps, the state marked missing, without one.
-fn access_or_missing(op: CpuOp<'_>, memory_state: &mut MemoryState) -> ([u32; 8], [u64; 8]) {
-    let found = memory_state
-        .overlay
-        .as_deref()
-        .and_then(HistoryOverlay::access)
-        .filter(|&(address, _, _)| address == op.res);
-    match found {
-        Some((_, old, ts)) => (old.to_le_bytes().map(u32::from), ts),
-        None => {
-            memory_state.missing.store(true, Relaxed);
-            ([0; 8], [ABSENT; 8])
-        }
-    }
-}
-
-/// A load's MEMW read and LOAD op, the eight bytes from its address last
-/// touched at `old_timestamps`.
-fn load_ops_with_old(op: CpuOp<'_>, old_timestamps: [u64; 8]) -> (MemwOperation, LoadOperation) {
-    let base_address = op.res;
-    let (byte_count, signed) = cpu_op_to_bytes_and_signed(op);
-    // rvd contains the loaded value
-    let loaded_value = op.rvd;
-
-    // Extract individual bytes from loaded value
-    let mut value_bytes = [0u32; 8];
-    for (j, byte) in value_bytes.iter_mut().take(byte_count).enumerate() {
-        *byte = ((loaded_value >> (j * 8)) & 0xFF) as u32;
-    }
-
-    // Sign/zero extend the upper bytes
-    let mut res_bytes = value_bytes;
-    if byte_count < 8 {
-        let msb = value_bytes[byte_count - 1];
-        let sign_bit = (msb >> 7) & 1;
-        let fill = if signed && sign_bit == 1 { 0xFF } else { 0 };
-        for byte in res_bytes.iter_mut().skip(byte_count) {
-            *byte = fill;
-        }
-    }
-
-    // Create MEMW operation (read)
-    let memw_op = MemwOperation::new(
-        false, // is_register = false
-        base_address,
-        res_bytes,
-        op.timestamp,
-        byte_count as u8,
-        true, // is_read = true
-    )
-    .with_old(res_bytes, old_timestamps);
-
-    // Create LOAD operation
-    let load_op = LoadOperation::new(
-        base_address,
-        op.timestamp,
-        byte_count as u8,
-        signed,
-        // Bytes: each `& 0xFF` or the 0/0xFF fill.
-        res_bytes.map(|byte| byte as u8),
-    );
-
-    (memw_op, load_op)
-}
-
-/// Collects a STORE operation as a MEMW write from CpuOperation.
-///
-/// Returns: memw_op
-fn collect_store_op_from_cpu(op: CpuOp<'_>, memory_state: &mut MemoryState) -> MemwOperation {
-    let base_address = op.res;
-    let (byte_count, _) = cpu_op_to_bytes_and_signed(op);
-    // Read old values and timestamps
-    let (old_values, old_timestamps) = memory_state.read_bytes(base_address, 8);
-    let memw_op = store_op_with_old(op, old_values, old_timestamps);
-    // Update memory state at the base timestamp (matches the STORE MEMW write).
-    memory_state.write_bytes(base_address, op.rv2, byte_count, op.timestamp);
-    memw_op
-}
-
-/// The light record walk's store ([`collect_load_op_from_access`]'s rule).
-fn collect_store_op_from_access(op: CpuOp<'_>, memory_state: &mut MemoryState) -> MemwOperation {
-    let (old_values, old_timestamps) = access_or_missing(op, memory_state);
-    store_op_with_old(op, old_values, old_timestamps)
-}
-
-/// A store's MEMW write, the eight bytes from its address `old_values`
-/// before it, last touched at `old_timestamps`.
-fn store_op_with_old(
-    op: CpuOp<'_>,
-    old_values: [u32; 8],
-    old_timestamps: [u64; 8],
-) -> MemwOperation {
-    // res contains the effective address (base + offset)
-    let base_address = op.res;
-    let (byte_count, _) = cpu_op_to_bytes_and_signed(op);
-    // rv2 contains the store value
-    let store_value = op.rv2;
-
-    // Pack ALL 8 bytes of store_value into value_bytes.
-    // Bus 14: the MEMW Memory Write receiver reconstructs lo32/hi32 via a linear
-    //   combination of all 8 bytes, so it must match the store value the CPU sends
-    //   as [lo32, hi32] on the MEMORY bus (MEMOP) and that this STORE chip forwards
-    //   as the MEMW write (the CPU no longer emits an inline store MEMW — see below).
-    // Bus 16: only positions 0..byte_count participate (controlled by w2/w4/write8
-    //   multiplicities), so extra bytes don't affect memory consistency.
-    let mut value_bytes = [0u32; 8];
-    for (j, byte) in value_bytes.iter_mut().enumerate() {
-        *byte = ((store_value >> (j * 8)) & 0xFF) as u32;
-    }
-
-    // The STORE chip now owns this MEMW write (the CPU sends MEMORY instead of
-    // the old inline M7). It uses the base timestamp — the same the CPU sends on
-    // the MEMORY bus — per spec store.toml.
-    MemwOperation::new(
-        false, // is_register = false
-        base_address,
-        value_bytes,
-        op.timestamp,
-        byte_count as u8,
-        false, // is_read = false (write)
-    )
-    .with_old(old_values, old_timestamps)
 }
 
 /// Collects all MEMW ops and the ECSM / ECDAS table ops for one ECSM ecall;
@@ -4447,126 +3930,6 @@ fn collect_copy_register_ops(
     Ok(ops)
 }
 
-/// Replays one ecall through the unified copy primitive.
-///
-/// Register operands are read at `T` by [`collect_copy_register_ops`]. For a copy,
-/// every source chunk is read at `T` before any destination chunk is written at
-/// `T+1`, which is the executor's snapshot semantics even when the regions overlap;
-/// a memset inverts that order so each row's read observes the previous row's write.
-/// Chunks are eight bytes while at least eight remain, then one byte per tail row —
-/// width is a per-row choice the AIR permits at any count, and this is simply the
-/// schedule the builder takes.
-///
-/// `Write` moves its bytes into the COMMIT domain, so it emits no MEMW write at all.
-///
-/// There is no terminal row: the chain stops on the row that moves the last bytes,
-/// where `count == step`. A zero-length call still produces one row — the degenerate
-/// `(count, first) = (0, 1)` state — which moves nothing.
-fn collect_copy_ops(
-    functionality: copy::Functionality,
-    timestamp: u64,
-    src: u64,
-    dst: u64,
-    count: u64,
-    memory_state: &mut MemoryState,
-) -> (Vec<MemwOperation>, Vec<copy::CopyOperation>) {
-    let mut memw_ops = Vec::new();
-    let mut rows: Vec<copy::CopyOperation> = Vec::new();
-    let inverted = functionality == copy::Functionality::Set;
-    let is_write = functionality == copy::Functionality::Write;
-    let read_ts = timestamp + u64::from(inverted);
-    let write_ts = timestamp + 1 - u64::from(inverted);
-
-    let mut offset = 0u64;
-    let mut remaining = count;
-    let mut first = true;
-    // Snapshot order needs every read to land before any write, so the writes of a
-    // non-inverted call are held back to a second pass.
-    let mut deferred_writes = Vec::new();
-
-    while remaining != 0 {
-        let width = executor::vm::instruction::execution::copy_row_width(
-            src, dst, offset, remaining, is_write,
-        );
-        let source_addr = src.wrapping_add(offset);
-        let destination_addr = dst.wrapping_add(offset);
-        let (value, old_timestamps) = memory_state.read_bytes(source_addr, width as usize);
-        let bytes = value.map(|byte| byte as u8);
-        let dword = u64::from_le_bytes(bytes);
-
-        if inverted {
-            // Write first, at the earlier timestamp, so this row's read sees the
-            // previous row's write.
-            let (old_values, old_dst_timestamps) =
-                memory_state.read_bytes(destination_addr, width as usize);
-            memw_ops.push(
-                MemwOperation::new(false, destination_addr, value, write_ts, width, false)
-                    .with_old(old_values, old_dst_timestamps),
-            );
-            memory_state.write_bytes(destination_addr, dword, width as usize, write_ts);
-            memw_ops.push(
-                MemwOperation::new(false, source_addr, value, read_ts, width, true)
-                    .with_old(value, old_timestamps),
-            );
-            memory_state.write_bytes(source_addr, dword, width as usize, read_ts);
-        } else {
-            memw_ops.push(
-                MemwOperation::new(false, source_addr, value, read_ts, width, true)
-                    .with_old(value, old_timestamps),
-            );
-            memory_state.write_bytes(source_addr, dword, width as usize, read_ts);
-            if !is_write {
-                deferred_writes.push((destination_addr, width, value, dword));
-            }
-        }
-
-        rows.push(copy::CopyOperation {
-            timestamp,
-            src: source_addr,
-            dst: destination_addr,
-            count: remaining,
-            width,
-            first,
-            end: false,
-            functionality,
-            value: bytes,
-        });
-
-        first = false;
-        offset += u64::from(width);
-        remaining -= u64::from(width);
-    }
-
-    for (destination_addr, width, value, dword) in deferred_writes {
-        let (old_values, old_timestamps) =
-            memory_state.read_bytes(destination_addr, width as usize);
-        memw_ops.push(
-            MemwOperation::new(false, destination_addr, value, write_ts, width, false)
-                .with_old(old_values, old_timestamps),
-        );
-        memory_state.write_bytes(destination_addr, dword, width as usize, write_ts);
-    }
-
-    match rows.last_mut() {
-        Some(last) => last.end = true,
-        // A zero-length call: one row, first and last, moving nothing. `count - step`
-        // borrows out, which is the AIR's proxy for exactly this state.
-        None => rows.push(copy::CopyOperation {
-            timestamp,
-            src,
-            dst,
-            count: 0,
-            width: 1,
-            first: true,
-            end: true,
-            functionality,
-            value: [0; 8],
-        }),
-    }
-
-    (memw_ops, rows)
-}
-
 /// Test hook for the schedule, so the COPY unit tests can pin it.
 #[cfg(test)]
 pub fn copy_row_width_for_test(
@@ -4577,118 +3940,6 @@ pub fn copy_row_width_for_test(
     is_write: bool,
 ) -> u8 {
     executor::vm::instruction::execution::copy_row_width(src, dst, offset, remaining, is_write)
-}
-
-/// Test hook for the row schedule the production builder actually emits.
-///
-/// The COPY unit tests build their rows with a local helper, which is fast but means
-/// nothing in that file would notice the real builder drifting away from it. This
-/// runs `collect_copy_ops` against a fresh memory image and hands back the rows.
-#[cfg(test)]
-pub fn copy_ops_for_test(
-    functionality: copy::Functionality,
-    src: u64,
-    dst: u64,
-    count: u64,
-) -> Vec<copy::CopyOperation> {
-    let mut memory_state = MemoryState::new();
-    collect_copy_ops(functionality, 100, src, dst, count, &mut memory_state).1
-}
-
-/// Collects the memory operations and KECCAK rows of a `keccak256` ecall.
-///
-/// Recomputes the call from the replayed state, as the walk does for every
-/// accelerator: x10/x11/x12 (input address, length, digest address) read back
-/// at `T`; the input read from memory; one KECCAK row per block
-/// ([`keccak::sponge_ops`], the executor's own permutations). The memory
-/// traffic mirrors the chip's sends: per block, each lane wholly inside the
-/// input as one 8-byte read and each input byte of the lane the input ends in
-/// as a 1-byte read, all at `T`; then the 32-byte digest as four 8-byte writes
-/// at `T + 1`.
-fn collect_keccak256_ops(
-    op: CpuOp<'_>,
-    memory_state: &mut MemoryState,
-    register_state: &mut RegisterState,
-) -> (Vec<MemwOperation>, Vec<KeccakOperation>) {
-    let t = op.timestamp;
-    let ptr = register_state.read(10).0;
-    let len = register_state.read(11).0;
-    let out = register_state.read(12).0;
-    debug_assert!(
-        executor::vm::instruction::execution::keccak256_addresses_ok(ptr, len, out),
-        "keccak256 operands must be validated by the executor"
-    );
-
-    let blocks = executor::vm::instruction::execution::keccak256_blocks(len) as usize;
-    let mut memw_ops = Vec::with_capacity(3 + 17 * blocks + 7 + 4);
-
-    // Bind x10/x11/x12 at T through the memory argument (register reads).
-    for (reg, value) in [(10u8, ptr), (11, len), (12, out)] {
-        let reg_value = pack_register_value(value);
-        let (_old_val, old_ts) = register_state.read(reg);
-        memw_ops.push(
-            MemwOperation::new(true, 2 * reg as u64, reg_value, t, 2, true)
-                .with_old(reg_value, [old_ts, old_ts, 0, 0, 0, 0, 0, 0]),
-        );
-        register_state.write(reg, value, t);
-    }
-
-    let input: Vec<u8> = (0..len)
-        .map(|i| memory_state.read_byte(ptr.wrapping_add(i)).0)
-        .collect();
-    #[allow(unused_mut)]
-    let mut rows = keccak::sponge_ops(t, ptr, out, &input);
-    #[cfg(test)]
-    keccak::forge(&mut rows);
-
-    // The reads, block by block, as the chip sends them.
-    for row in &rows {
-        let sponge = row.sponge.as_ref().expect("a sponge row");
-        for lane in 0..keccak::cols::RATE_LANES {
-            if sponge.full(lane) {
-                if lane == 0 && keccak::dropped(keccak::SpongeCheck::LaneRead) {
-                    continue;
-                }
-                let addr = sponge.src.wrapping_add(8 * lane as u64);
-                let (values, old_ts) = memory_state.read_bytes(addr, 8);
-                let dword = values
-                    .iter()
-                    .enumerate()
-                    .fold(0u64, |acc, (b, &v)| acc | (u64::from(v) << (8 * b)));
-                memw_ops.push(
-                    MemwOperation::new(false, addr, values, t, 8, true).with_old(values, old_ts),
-                );
-                memory_state.write_bytes(addr, dword, 8, t);
-                continue;
-            }
-            for byte in 0..7 {
-                if !sponge.part(lane, byte) {
-                    continue;
-                }
-                let addr = sponge.src.wrapping_add((8 * lane + byte) as u64);
-                let (values, old_ts) = memory_state.read_bytes(addr, 1);
-                memw_ops.push(
-                    MemwOperation::new(false, addr, values, t, 1, true).with_old(values, old_ts),
-                );
-                memory_state.write_bytes(addr, u64::from(values[0]), 1, t);
-            }
-        }
-    }
-
-    // The digest: the last row's lanes 0..4, at T + 1.
-    let last = rows.last().expect("at least one block");
-    let out = last.sponge.as_ref().expect("a sponge row").out;
-    for (lane, &dword) in last.output.iter().take(4).enumerate() {
-        let addr = out.wrapping_add(8 * lane as u64);
-        let value: [u32; 8] = std::array::from_fn(|b| ((dword >> (8 * b)) & 0xFF) as u32);
-        let (old_vals, old_ts) = memory_state.read_bytes(addr, 8);
-        memw_ops.push(
-            MemwOperation::new(false, addr, value, t + 1, 8, false).with_old(old_vals, old_ts),
-        );
-        memory_state.write_bytes(addr, dword, 8, t + 1);
-    }
-
-    (memw_ops, rows)
 }
 
 /// [`collect_keccak256_ops`] under the word memory format: the same register
@@ -5291,9 +4542,9 @@ thread_local! {
     ///
     /// Setting this builds the trace with the MEMW and BITWISE contributions left
     /// out, so those two balance without the table and **Ecall is the only
-    /// unmatched interaction left**. That is what makes the forgery test in
-    /// `prove_elfs_tests` a test of the Ecall argument rather than of arithmetic
-    /// that would hold anyway.
+    /// unmatched interaction left**. That is what makes a forgery test over it
+    /// a test of the Ecall argument rather than of arithmetic that would hold
+    /// anyway.
     ///
     /// It exists behind `cfg(test)` because it builds a trace that does not
     /// describe the execution: nothing may prove under it except a deliberate
@@ -5322,8 +4573,6 @@ enum P4Source {
     Shift,
     Bytewise,
     Eq,
-    Store,
-    MemwAligned,
     Keccak,
     Ecdas,
 }
@@ -5336,15 +4585,11 @@ fn p4_slice_len(source: P4Source, mul_chunk: usize, dvrm_chunk: usize) -> usize 
     match source {
         P4Source::Mul => mul_chunk.max(1),
         P4Source::Dvrm => dvrm_chunk.max(1),
-        P4Source::MemwAligned => 1 << 22,
         P4Source::Keccak => 1 << 11,
         P4Source::Ecdas => 1 << 16,
-        P4Source::Lt
-        | P4Source::Branch
-        | P4Source::Shift
-        | P4Source::Bytewise
-        | P4Source::Eq
-        | P4Source::Store => 1 << 20,
+        P4Source::Lt | P4Source::Branch | P4Source::Shift | P4Source::Bytewise | P4Source::Eq => {
+            1 << 20
+        }
     }
 }
 
@@ -5546,194 +4791,6 @@ fn collect_blake3_memw_ops(
     }
 
     memw_ops
-}
-
-///
-/// From spec memw.md:
-/// - MEMW-C4 through MEMW-C7: old_timestamp[i] < timestamp (based on width)
-///
-/// Returns: Vec of LT operations
-fn collect_lt_from_memw(memw_ops: &[MemwOperation]) -> Vec<LtOperation> {
-    let mut lt_ops = Vec::with_capacity(memw_ops.len() * 8);
-    lt_ops.extend(
-        memw_ops
-            .iter()
-            .flat_map(memw_lt_pairs)
-            .map(|(old, ts)| LtOperation::new(old, ts, false)),
-    );
-    lt_ops
-}
-
-/// One MEMW op's timestamp comparisons `(old timestamp, timestamp)`, each
-/// `old < timestamp`, in its checks' order: MEMW-C4 `old_timestamp[0]` (every
-/// access), MEMW-C5 `[1]` (width ≥ 2), MEMW-C6 `[2]`, `[3]` (width ≥ 4), MEMW-C7
-/// `[4..8]` (width 8). The pairs [`collect_lt_from_memw`] makes its LT ops of
-/// and the hand-out appends to LT's memory list ([`CompactLt::extend_pairs`]).
-pub(crate) fn memw_lt_pairs(op: &MemwOperation) -> impl Iterator<Item = (u64, u64)> + '_ {
-    let n = 1
-        + usize::from(op.width >= 2)
-        + 2 * usize::from(op.width >= 4)
-        + 4 * usize::from(op.width == 8);
-    op.old_timestamp[..n]
-        .iter()
-        .map(move |&old| (old, op.timestamp))
-}
-
-/// One MEMW_A row's timestamp comparison `(old timestamp, timestamp)`, if it
-/// asks LT for one ([`memw_aligned::AlignedRow::lt_pair`]: a
-/// [`MemwAlignedOrder::Limbs`] row proves its order itself): the pair
-/// [`collect_lt_from_memw_aligned`] makes its LT op of and the hand-out appends
-/// to LT's memory list ([`CompactLt::extend_pairs`]).
-pub(crate) fn memw_aligned_lt_pair(op: &memw_aligned::AlignedRow) -> Option<(u64, u64)> {
-    op.lt_pair()
-}
-
-/// Collects LT operations from MEMW_A for timestamp ordering.
-///
-/// Each aligned operation in [`MemwAlignedOrder::Lt`] has a single
-/// old_timestamp < timestamp check; one in [`MemwAlignedOrder::Limbs`] none.
-fn collect_lt_from_memw_aligned(memw_aligned_ops: &[memw_aligned::AlignedRow]) -> Vec<LtOperation> {
-    // Address overflow LT checks (R1-R3 in MEMW) are intentionally absent.
-    // Alignment guarantees addr + (width-1) never wraps: the largest width-N
-    // aligned address is 2^64-N, and 2^64-N+(N-1) = 2^64-1, so no u64 overflow.
-    memw_aligned_ops
-        .iter()
-        .filter_map(memw_aligned_lt_pair)
-        .map(|(old, ts)| LtOperation::new(old, ts, false))
-        .collect()
-}
-
-/// Checks whether a MEMW operation qualifies for the aligned fast path (MEMW_A).
-///
-/// An operation is aligned if:
-/// 1. For width > 1: base_address is aligned to width (low bits are zero)
-/// 2. All accessed bytes share the same old_timestamp
-fn is_aligned_op(op: &MemwOperation) -> bool {
-    let low = (op.base_address & 0xFFFF_FFFF) as u32;
-    let width = op.width as u32;
-
-    // Check alignment (trivially true for width=1)
-    if width > 1 && (low & (width - 1)) != 0 {
-        return false;
-    }
-
-    // Check uniform old_timestamp
-    for i in 1..op.width as usize {
-        if op.old_timestamp[i] != op.old_timestamp[0] {
-            return false;
-        }
-    }
-
-    true
-}
-
-/// Collects bitwise lookups from MEMW_A operations.
-///
-/// Per operation, in the order of its interactions
-/// ([`memw_aligned::bus_interactions_for`]):
-/// - 1 IS_HALF for alignment check: IS_HALF[base_address[0] + mask]
-/// - a [`MemwAlignedOrder::Limbs`] row: 2 IS_HALF, the step's limbs
-///   (IS_HALF[d0], IS_HALF[d1])
-///
-/// IS_HALF[base_address[i]] for i ∈ [0, 1] and IS_WORD[base_address[2]] are
-/// assumptions — the caller's (CPU's) responsibility.
-fn collect_bitwise_from_memw_aligned(ops: &[memw_aligned::AlignedRow]) -> Vec<BitwiseOperation> {
-    let mut bitwise_ops = Vec::with_capacity(ops.len());
-
-    for op in ops {
-        let low_half = (op.base_address() & 0xFFFF) as u32;
-        let mask: u32 = match op.width() {
-            2 => 1,
-            4 => 3,
-            8 => 7,
-            _ => 0,
-        };
-
-        // IS_HALF[base_address[0] + mask]
-        let value = low_half + mask;
-        debug_assert!(
-            value <= 0xFFFF,
-            "misaligned: base_address[0] + mask overflows halfword"
-        );
-        let x = (value & 0xFF) as u8;
-        let y = ((value >> 8) & 0xFF) as u8;
-        bitwise_ops.push(BitwiseOperation::halfword(
-            BitwiseOperationType::IsHalf,
-            x,
-            y,
-        ));
-        if op.limbs() {
-            let (d0, d1) = op.step_limbs();
-            for limb in [d0, d1] {
-                bitwise_ops.push(BitwiseOperation::halfword(
-                    BitwiseOperationType::IsHalf,
-                    limb as u8,
-                    (limb >> 8) as u8,
-                ));
-            }
-        }
-    }
-
-    bitwise_ops
-}
-
-/// A test's view of the routing: the table [`classify_memw`] sends `op` to
-/// under `order`.
-#[cfg(test)]
-pub(crate) fn route_for_test(op: &MemwOperation, order: MemwAlignedOrder) -> &'static str {
-    match classify_memw(op, order) {
-        MemwRoute::Register => "MEMW_R",
-        MemwRoute::Aligned => "MEMW_A",
-        MemwRoute::General => "MEMW",
-    }
-}
-
-/// MEMW_A's creation site refuses, with an error and no row, a step the
-/// limbs cannot carry, whatever routed it there (a routing bug, simulated by
-/// handing the op to the creation site directly): the bucket keeps the
-/// refusal and the walk returns it ([`walk_cpu_ops`]'s last line; HALT's rows
-/// in `collect_all_ops` and the windowed `assemble`). LT's form takes any order.
-#[cfg(test)]
-mod memw_aligned_refusal_tests {
-    use super::*;
-
-    fn op(old: u64, ts: u64) -> MemwOperation {
-        MemwOperation::new(false, 0x2000, [1; 8], ts, 8, true).with_old([0; 8], [old; 8])
-    }
-
-    #[test]
-    fn a_limbs_row_for_a_step_that_does_not_fit_is_refused_with_an_error() {
-        for (old, ts) in [
-            (5u64, 5 + (1 << 32)),
-            ((1 << 32) - 1, 1 << 32),
-            (9, 9),
-            (10, 9),
-        ] {
-            let mut limbs = MemwBuckets::with_register_capacity(0, MemwAlignedOrder::Limbs);
-            limbs.push_aligned(&op(old, ts));
-            limbs.push_aligned(&op(1, 4));
-            assert_eq!(limbs.aligned.len(), 1, "{old:#x} → {ts:#x}: no row of it");
-            match limbs.refusal() {
-                Err(Error::Prover(why)) => assert!(why.starts_with("MEMW_A: "), "{why}"),
-                other => panic!("{old:#x} → {ts:#x}: refused with an error, not {other:?}"),
-            }
-            let mut lt = MemwBuckets::with_register_capacity(0, MemwAlignedOrder::Lt);
-            lt.push_aligned(&op(old, ts));
-            assert_eq!(lt.aligned.len(), 1);
-            assert!(lt.refusal().is_ok(), "LT's form takes any order");
-        }
-        let mut fits = MemwBuckets::with_register_capacity(0, MemwAlignedOrder::Limbs);
-        fits.push_aligned(&op(1, (1 << 32) - 1));
-        assert!(fits.refusal().is_ok() && fits.aligned[0].limbs());
-    }
-}
-
-/// A test's view of [`collect_bitwise_from_memw_aligned`].
-#[cfg(test)]
-pub(crate) fn bitwise_of_memw_aligned_for_test(
-    ops: &[memw_aligned::AlignedRow],
-) -> Vec<BitwiseOperation> {
-    collect_bitwise_from_memw_aligned(ops)
 }
 
 // =============================================================================
@@ -7058,6 +6115,7 @@ fn private_input_bytes(private_input: &[u8]) -> Vec<u8> {
 /// Build the initial-memory image (byte address -> value) from the ELF segments
 /// and the private-input region. Single source of "what memory starts as", read
 /// by both `MemoryState` seeding and PAGE/bitwise init.
+#[cfg(test)]
 pub(crate) fn build_initial_image(elf: &Elf, private_input: &[u8]) -> HashMap<u64, u8> {
     let mut image: HashMap<u64, u8> = HashMap::new();
     for segment in &elf.data {
@@ -7131,27 +6189,6 @@ pub(crate) fn build_initial_image_by_runs(elf: &Elf, private_input: &[u8]) -> Pa
     image
 }
 
-/// Test helper for computing one epoch's local-to-global touched cells without
-/// building every trace table.
-#[cfg(test)]
-pub(crate) fn epoch_touched_cells<I: ImageSource>(
-    elf: &Elf,
-    initial_image: &I,
-    register_init: &[u32],
-    logs: &[Log],
-) -> Result<Vec<(u64, u64, u64)>, Error> {
-    let instructions = decode::instructions_from_elf(elf)
-        .map_err(|e| Error::Execution(format!("Failed to parse instructions: {e}")))?;
-    let decode = DecodeTable::from_instructions(&instructions);
-    let cpu_ops = collect_cpu_ops(logs, &decode)?;
-
-    let mut memory_state = MemoryState::from_image(initial_image);
-    let mut register_state = RegisterState::from_init(register_init);
-    let _ = collect_ops_from_cpu(&cpu_ops, &decode, &mut memory_state, &mut register_state)?;
-
-    Ok(touched_cells_from_memory_state(&memory_state))
-}
-
 fn touched_cells_from_memory_state(memory_state: &MemoryState) -> local_to_global::EpochTouches {
     let mut touched: Vec<(u64, u64, u64)> = memory_state
         .cells
@@ -7167,63 +6204,6 @@ fn touched_cells_from_memory_state(memory_state: &MemoryState) -> local_to_globa
 /// A byte at a time ([`crate::paged_mem::init_page_data_by_byte`]).
 pub(crate) fn build_init_page_data<I: ImageSource>(image: &I) -> HashMap<u64, Vec<u8>> {
     crate::paged_mem::init_page_data_by_byte(image)
-}
-
-fn collect_bitwise_from_page<I: ImageSource>(
-    image: &I,
-    memory_state: &MemoryState,
-    exclude_touched: bool,
-    hist: &mut bitwise::BitwiseHistogram,
-) {
-    use std::collections::BTreeSet;
-
-    let page_size = page::DEFAULT_PAGE_SIZE;
-
-    let init_page_data = build_init_page_data(image);
-
-    // Derive ALL page bases from memory_state (includes ELF + runtime pages)
-    let page_bases: BTreeSet<u64> = memory_state.cells.page_bases().collect();
-
-    // Read each offset's final `(value, timestamp)` straight from the dense
-    // per-page store instead of a sparse `FinalStateMap` lookup per offset
-    // (mostly-miss) — same optimization as `generate_page_tables`. `page_final`
-    // derives the final `(fini, ts)` exactly as `generate_page_trace_from_dense`
-    // does, so the ARE_BYTES multiplicities match the PAGE table's FINI column and
-    // the AreBytes bus stays balanced.
-    for &page_base in &page_bases {
-        let init_data = init_page_data.get(&page_base);
-        let final_page = memory_state.cells.page_data(page_base);
-
-        for offset in 0..page_size {
-            // Init value (from ELF or 0). `.get().unwrap_or(0)` matches the relaxed
-            // `init_values` contract: a shorter vec reads as trailing zeros.
-            let init = init_data.map_or(0u8, |data| data.get(offset).copied().unwrap_or(0));
-
-            let (value, timestamp) = final_page.map_or((0u8, 0u64), |p| p[offset]);
-            let (fini, _) = page::page_final(init, value, timestamp, exclude_touched);
-
-            // C1+C2: ARE_BYTES[init, fini] — batched range check for both bytes.
-            // Bumped straight into the histogram: this loop visits every byte of
-            // every touched page, and the histogram is the only consumer.
-            hist.bump(BitwiseOperation::byte_op(
-                BitwiseOperationType::AreBytes,
-                init,
-                fini,
-            ));
-        }
-    }
-}
-
-/// BITWISE lookups sent by the COPY table: twelve `IS_HALF` for the three chained
-/// dwords on every row, plus four more for `dst_res` on a `write` row.
-///
-/// The `ZERO` end detection is gone with the lookup it fed: `end` is now pinned by
-/// the `restrict_end` constraint group against the borrow out of `count - step`.
-#[cfg(test)]
-fn collect_bitwise_from_copy(ops: &[copy::CopyOperation]) -> Vec<BitwiseOperation> {
-    let mut lookups = Vec::with_capacity(ops.len() * 16);
-    for_each_copy_lookup(ops, |op| lookups.push(op));
-    lookups
 }
 
 /// [`collect_bitwise_from_copy`]'s lookups counted into `histogram`, with no list
@@ -8108,55 +7088,6 @@ pub(crate) fn emit_keccak_rnd_rounds(
     }
 }
 
-/// every address accessed during execution (ELF init + runtime stores/loads).
-/// ELF pages get their init data from the binary; all others are zero-init.
-#[cfg(test)]
-fn generate_page_tables<I: ImageSource>(
-    image: &I,
-    memory_state: &MemoryState,
-    private_input: &[u8],
-    exclude_touched: bool,
-) -> (
-    Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
-    Vec<PageConfig>,
-) {
-    let page_configs = page_configs_of(image, memory_state, private_input);
-    let pages = page_configs
-        .iter()
-        .map(|config| page_trace(config, memory_state, exclude_touched))
-        .collect();
-    (pages, page_configs)
-}
-
-/// The PAGE table of `config`'s page.
-///
-/// The per-page final `(value, timestamp)` is read straight from the dense
-/// `memory_state.cells` store (one indexed read per offset) rather than routing
-/// through a sparse `FinalStateMap` whose per-page (mostly-miss) lookups dominated
-/// PAGE generation. `exclude_touched` (continuation epoch with L2G bookend) drops
-/// runtime-written cells (ts > 0) so PAGE self-cancels them (init == fini, ts == 0)
-/// and the local-to-global table owns their Memory-bus init/fini instead — applied
-/// per offset inside `generate_page_trace_from_dense`.
-fn page_trace(
-    config: &PageConfig,
-    memory_state: &MemoryState,
-    exclude_touched: bool,
-) -> TraceTable<GoldilocksField, GoldilocksExtension> {
-    let final_page = memory_state.cells.page_data(config.page_base);
-    page::generate_page_trace_from_dense(config, final_page, exclude_touched)
-}
-
-/// [`page_trace`] in `form` ([`page::generate_page_trace_from_dense_as`]).
-fn page_trace_as(
-    config: &PageConfig,
-    memory_state: &MemoryState,
-    exclude_touched: bool,
-    form: crate::tables::gpack::TraceForm,
-) -> TraceTable<GoldilocksField, GoldilocksExtension> {
-    let final_page = memory_state.cells.page_data(config.page_base);
-    page::generate_page_trace_from_dense_as(config, final_page, exclude_touched, form)
-}
-
 /// The PAGE configs of a run, one a page the memory state holds, in base
 /// order: private-input pages, then pages the initial image fills, then
 /// zero-init pages, as [`generate_page_tables`] makes them — the PAGE layout,
@@ -8234,57 +7165,23 @@ fn page_configs_hoisted<I: ImageSource>(
 // Trace Generation
 // =============================================================================
 
-/// Per-ELF DECODE artifacts: the parsed instruction map, the pristine DECODE
-/// trace (multiplicities all zero) and its PC→row index. They are a pure
-/// function of the ELF, so continuation epochs build them once
-/// ([`DecodeArtifacts::from_elf`]) and share them across every epoch's trace
-/// build ([`Traces::from_image_and_logs_with_decode`]) instead of re-parsing
-/// the ELF and regenerating the trace per epoch.
+/// Tests only: per-ELF DECODE artifacts, the parsed instruction map by
+/// DECODE row ([`DecodeArtifacts::from_elf`]).
+#[cfg(test)]
 pub struct DecodeArtifacts {
-    decode_trace: TraceTable<GoldilocksField, GoldilocksExtension>,
     /// Every instruction's decode by DECODE row: what the CPU ops are read
     /// with (shared with the threads that generate CPU chunks).
     decode: Arc<DecodeTable>,
 }
 
+#[cfg(test)]
 impl DecodeArtifacts {
-    /// Parse the ELF and generate the pristine DECODE trace.
-    ///
-    /// IMPORTANT: uses `generate_decode_trace` (same as
-    /// `compute_precomputed_commitment`) so the DECODE trace row ordering
-    /// matches the AIR's hardcoded commitment.
+    /// Parse the ELF into its DECODE rows.
     pub fn from_elf(elf: &Elf) -> Result<Self, Error> {
         let instructions = decode::instructions_from_elf(elf)
             .map_err(|e| Error::Execution(format!("Failed to parse instructions: {e}")))?;
-        let (decode_trace, _) = decode::generate_decode_trace(&instructions);
         let decode = Arc::new(DecodeTable::from_instructions(&instructions));
-        Ok(Self {
-            decode_trace,
-            decode,
-        })
-    }
-}
-
-/// An epoch's collected operations and end state (Phases 1-2 of the trace
-/// build), produced by [`Traces::collect_epoch`] and consumed by
-/// [`Traces::build_from_collected`]. Collection must run in epoch order (it
-/// reads the advancing memory image); everything downstream of this struct is
-/// epoch-local. The cross-epoch values a continuation producer needs — the
-/// touched-cell set and the final register file — are derivable here, before
-/// any table is generated.
-pub struct CollectedEpoch {
-    ops: CollectedOps,
-    memory_state: MemoryState,
-    register_state: RegisterState,
-}
-
-impl CollectedEpoch {
-    /// The epoch's touched memory cells (sorted by address): the exact values
-    /// `build_traces` later stores in `Traces::touched_memory_cells` (both are
-    /// [`touched_cells_from_memory_state`] over the same immutable
-    /// `memory_state`), available before any table is built.
-    pub fn touched_memory_cells(&self) -> local_to_global::EpochTouches {
-        touched_cells_from_memory_state(&self.memory_state)
+        Ok(Self { decode })
     }
 }
 
@@ -8310,15 +7207,6 @@ pub struct Traces {
 
     /// SHIFT shift operation traces (split into chunks of max_rows::SHIFT)
     pub shifts: Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
-
-    /// MEMW memory/register read/write traces (split into chunks of max_rows::MEMW)
-    pub memws: Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
-
-    /// MEMW_A aligned memory/register read/write traces (split into chunks of max_rows::MEMW_A)
-    pub memw_aligneds: Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
-
-    /// LOAD memory load with extension traces (split into chunks of max_rows::LOAD)
-    pub loads: Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
 
     /// DECODE instruction decoding table (preprocessed from ELF)
     pub decode: TraceTable<GoldilocksField, GoldilocksExtension>,
@@ -8410,11 +7298,9 @@ pub struct Traces {
     // Auxiliary ALU / memory / CPU32 dispatch chips (split into chunks of their max_rows)
     pub eqs: Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
     pub bytewises: Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
-    pub stores: Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
     pub cpu32s: Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
     /// The word memory format's tables, one list a family in
-    /// `block_whir::WORD_TABLES`' order (chunks of their max_rows); empty
-    /// under any other format.
+    /// `block_whir::WORD_TABLES`' order (chunks of their max_rows).
     pub word_tables: [Vec<TraceTable<GoldilocksField, GoldilocksExtension>>; 7],
     /// The call tables (`crate::call_tables`): each kind the run calls with
     /// its tables, the kinds in increasing order of id, each with at least
@@ -8436,11 +7322,8 @@ struct CollectedOps {
     cpu_ops: Vec<CpuOperation>,
     /// One a CPU op under the in-row register format; empty otherwise.
     cpu_side: Vec<super::cpu::CpuSide>,
-    memw_ops: Vec<MemwOperation>,
-    memw_aligned_ops: Vec<memw_aligned::AlignedRow>,
     /// Direct-fill MEMW_R rows (register fast path).
     memw_register_rows: Vec<RegRow>,
-    load_ops: Vec<LoadOperation>,
     lt_ops: BlockVec<LtOperation>,
     shift_ops: BlockVec<ShiftOperation>,
     bitwise_ops: BlockVec<BitwiseOperation>,
@@ -8456,7 +7339,6 @@ struct CollectedOps {
     eq_ops: CompactEq,
     /// Delta-coded ([`CompactBytewise`]).
     bytewise_ops: CompactBytewise,
-    store_ops: BlockVec<store::StoreOperation>,
     cpu32_ops: BlockVec<cpu32::Cpu32Operation>,
     // EC scalar-multiplication accelerator chips. ECDAS's rows held compact
     // (their carries in 16 bits), widened as each is read.
@@ -8483,12 +7365,8 @@ pub struct StreamSkip {
     pub(crate) trace_seed: super::trace_hash::Seed,
     pub cpu: usize,
     pub memw_register: usize,
-    pub memw_aligned: usize,
-    pub memw: usize,
-    pub load: usize,
     pub lt: usize,
     pub shift: usize,
-    pub store: usize,
     /// Rows per KECCAK_RND chunk, when the build cuts KECCAK_RND into chunks of
     /// that many rows (the split a block proof makes); zero builds it whole, as
     /// every build but the block's.
@@ -8515,12 +7393,6 @@ pub struct StreamSkip {
     /// producer's [`crate::call_tables::BN254_STEPS_CUT`]
     /// ([`Self::bn254_steps_cut`]); zero: that cut.
     pub bn254_steps_rows: usize,
-    /// MEMW (general) and MEMW_A ops whose phase-3 LT ops a windowed build has
-    /// already put into the windows' LT lists (block path only, which may chunk
-    /// LT differently from the whole-run build): the table phase derives LT
-    /// only from the ops past these. Zero everywhere else.
-    pub memw_lt_done: usize,
-    pub memw_aligned_lt_done: usize,
     /// Pack each table the build generates at the bytes its columns need as
     /// soon as it is generated (`TraceTable::pack_main_narrow`), so the build
     /// never holds its tables at eight bytes a cell; the words are the same.
@@ -8546,8 +7418,7 @@ pub struct StreamSkip {
     pub card_fill_fault: usize,
     /// The streamed tables' op lists hold only the ops past their streamed
     /// chunks (a windowed build that drops each chunk's ops as it hands the
-    /// chunk out, [`WindowedTraceBuilder::drop_streamed_ops`]), and
-    /// `memw_lt_done` / `memw_aligned_lt_done` count within those. `false`
+    /// chunk out, [`WindowedTraceBuilder::drop_streamed_ops`]). `false`
     /// everywhere else: the lists are the whole run's.
     ///
     /// [`WindowedTraceBuilder::drop_streamed_ops`]: windowed::WindowedTraceBuilder::drop_streamed_ops
@@ -8647,25 +7518,16 @@ pub struct StreamSkip {
     /// block format's): the table's columns and the lookups BITWISE counts of
     /// it follow it. The default is today's table.
     pub ecdas_form: ecdas::EcdasForm,
-    /// How MEMW_A proves its timestamp order ([`MemwAlignedOrder`], the block
-    /// format's): what the walk routes by and lays each aligned row out in, so
-    /// what BITWISE and LT count of it. The default is the per-table STARK's.
-    pub memw_aligned_order: MemwAlignedOrder,
     /// How register accesses are checked ([`RegisterFormat`], the block
     /// format's): under [`RegisterFormat::InRow`] the walk makes no MEMW op for
     /// a CPU row's own register accesses (it writes the row's side record) and
     /// every other register access is a residual register row; the finish builds REGISTER a
-    /// register a row. The default is today's.
+    /// register a row. The default is the in-row format.
     ///
     /// [`RegisterFormat`]: super::register::RegisterFormat
     /// [`RegisterFormat::InRow`]: super::register::RegisterFormat::InRow
     pub register_format: super::register::RegisterFormat,
-    /// How the CPU's loads and stores are checked ([`MemoryFormat`], the
-    /// block format's). The default is today's.
-    ///
-    /// [`MemoryFormat`]: super::fused_memory::MemoryFormat
-    pub memory_format: super::fused_memory::MemoryFormat,
-    /// Under the word memory format, the six CPU word families and MEMW_W are
+    /// The six CPU word families and MEMW_W are
     /// cut into chunks as the walk fills them
     /// ([`windowed::WindowedTraceBuilder::stream_word_tables`]); `false` (the
     /// builder's default; the block prover streams them unless
@@ -8675,9 +7537,9 @@ pub struct StreamSkip {
     /// With [`Self::stream_words`], each word family's chunks already handed
     /// out ([`windowed::StreamTable::WORDS`]' order).
     pub words: [usize; 7],
-    /// Under the word memory format, the page runs the finish cuts its pages
-    /// at ([`super::page_w::page_tables`]; the block format's
-    /// `page_run_log2`): 0, the default, one PAGE_W table a page.
+    /// The page runs the finish cuts its pages at
+    /// ([`super::page_w::page_tables`]; the block format's `page_run_log2`):
+    /// 0, the default, one PAGE_W table a page.
     pub page_run_log2: u8,
     /// The serial host work the build hoists (`LAMBDA_VM_HOST_HOIST`, whose
     /// unset default the block prove reads as every part). The tables are
@@ -8753,18 +7615,11 @@ pub(crate) struct PreCounted {
     /// longer in the CPU list ([`StreamSkip::tails`]): the HALT search's answer
     /// when the list left holds none.
     pub(crate) last_ecall: Option<(u64, u64)>,
-    /// The phase-3 LT ops of the MEMW (general) and MEMW_A ops that are no
-    /// longer in their lists ([`StreamSkip::tails`] without the MEMW-derived LT
-    /// ops streamed), in list order: phase 3 puts each before the LT ops of the
-    /// list it derives from the ops left.
-    pub(crate) memw_lt: CompactLt,
-    pub(crate) memw_aligned_lt: CompactLt,
     /// How many of the CPU tail's first ops had DECODE's lookups counted
     /// where they were made (`WindowedTraceBuilder::count_where_made`), and of
-    /// the MEMW_A and SHIFT (the walk's segment) tails' first rows their
-    /// BITWISE lookups: the finish counts from there. Zero otherwise.
+    /// the SHIFT (the walk's segment) tail's first rows their BITWISE
+    /// lookups: the finish counts from there. Zero otherwise.
     pub(crate) cpu_decoded: usize,
-    pub(crate) memw_aligned_rows: usize,
     pub(crate) shift_rows: usize,
     /// Where the walkers' deferred ECREC calls count their ECDAS rows'
     /// lookups (`LAMBDA_VM_FINISH_EARLY=ecdas-count`); the finish takes the
@@ -8773,33 +7628,19 @@ pub(crate) struct PreCounted {
 }
 
 impl PreCounted {
-    /// The bytes it takes on the heap: the histogram and the derived LT ops.
+    /// The bytes it takes on the heap: the histogram.
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.histogram.heap_bytes() + self.memw_lt.heap_bytes() + self.memw_aligned_lt.heap_bytes()
+        self.histogram.heap_bytes()
     }
 
     /// [`Self::heap_bytes`] part by part.
     pub(crate) fn heap_parts(&self) -> Vec<(String, usize)> {
-        vec![
-            ("counted histogram".to_string(), self.histogram.heap_bytes()),
-            ("counted memw_lt".to_string(), self.memw_lt.heap_bytes()),
-            (
-                "counted memw_a_lt".to_string(),
-                self.memw_aligned_lt.heap_bytes(),
-            ),
-        ]
+        vec![("counted histogram".to_string(), self.histogram.heap_bytes())]
     }
 
     /// Each part's largest single allocation, named as in [`Self::heap_parts`].
     pub(crate) fn largest_parts(&self) -> Vec<(String, usize)> {
-        vec![
-            ("counted histogram".to_string(), self.histogram.heap_bytes()),
-            ("counted memw_lt".to_string(), self.memw_lt.largest_bytes()),
-            (
-                "counted memw_a_lt".to_string(),
-                self.memw_aligned_lt.largest_bytes(),
-            ),
-        ]
+        vec![("counted histogram".to_string(), self.histogram.heap_bytes())]
     }
 }
 
@@ -9267,14 +8108,18 @@ impl<'a, T: Clone> Segmented<'a, T> {
     }
 }
 
-/// LT ops with `signed` and `invert` false — the timestamp checks phase 3
-/// derives from MEMW and MEMW_A ops — kept as a stream of zigzag LEB128
+/// LT ops with `signed` and `invert` false kept as a stream of zigzag LEB128
 /// deltas, `rhs` from the previous op's and `lhs` from its own `rhs`: a few
 /// bytes an op instead of 24. Every [`COMPACT_LT_BLOCK`] ops a sparse index
 /// records where the stream stands, so any range expands on its own. The
 /// ops expand exactly as pushed, in order. The stream is stored in blocks of
 /// at most [`blocks::BLOCK_BYTES`] that are never reallocated once full
 /// ([`blocks`]); an op's two varints never straddle two blocks.
+///
+/// Test-only since the split memory format went (its MEMW and MEMW_A ops'
+/// timestamp checks were what it held): the segmented-list tests use it as a
+/// compact part.
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct CompactLt {
     bytes: Vec<Vec<u8>>,
@@ -9282,19 +8127,21 @@ pub(crate) struct CompactLt {
     index: Vec<(u32, u32, u64)>,
     len: usize,
     last_rhs: u64,
-    /// The ops as they are, 24 bytes each, instead of the stream
-    /// ([`WindowedTraceBuilder::raw_memw_lt`]).
+    /// The ops as they are, 24 bytes each, instead of the stream (the A arm).
     raw: Option<Vec<LtOperation>>,
     /// Bytes a block of the stream holds; 0 is [`blocks::BLOCK_BYTES`] (tests
     /// set a small one, to cross blocks).
     block_bytes: usize,
 }
 
+#[cfg(test)]
 const COMPACT_LT_BLOCK: usize = 4096;
 
 /// The most bytes one compact LT op takes: two varints of at most ten.
+#[cfg(test)]
 const COMPACT_LT_OP_BYTES: usize = 20;
 
+#[cfg(test)]
 impl CompactLt {
     /// A list whose stream is cut into blocks of `bytes` (at least an op's).
     #[cfg(test)]
@@ -9312,21 +8159,6 @@ impl CompactLt {
         } else {
             self.block_bytes
         }
-    }
-
-    /// An empty list that keeps its ops as this one does (as they are, or as
-    /// the stream in blocks of the same bytes).
-    pub(crate) fn empty_like(&self) -> Self {
-        Self {
-            raw: self.raw.as_ref().map(|_| Vec::new()),
-            block_bytes: self.block_bytes,
-            ..Self::default()
-        }
-    }
-
-    /// Whether it holds no op.
-    pub(crate) fn holds_none(&self) -> bool {
-        self.raw.as_ref().map_or(self.len == 0, Vec::is_empty)
     }
 
     /// A list that keeps its ops as they are (the A arm of the compact form).
@@ -9425,6 +8257,7 @@ impl CompactLt {
     }
 }
 
+#[cfg(test)]
 impl Expand<LtOperation> for CompactLt {
     fn len(&self) -> usize {
         self.raw.as_ref().map_or(self.len, Vec::len)
@@ -9553,7 +8386,6 @@ struct RoutedSegments {
     dvrm_filter: Vec<(DvrmOperation, bool)>,
     eq_ops: Vec<eq::EqOperation>,
     bytewise_ops: Vec<bytewise::BytewiseOperation>,
-    store_ops: Vec<store::StoreOperation>,
     shift_cpu32: Vec<ShiftOperation>,
     mul_cpu32: Vec<(MulOperation, bool)>,
     dvrm_cpu32: Vec<(DvrmOperation, bool)>,
@@ -9576,7 +8408,6 @@ struct RoutedBlocks {
     eq_ops: CompactEq,
     /// Delta-coded ([`CompactBytewise`]).
     bytewise_ops: CompactBytewise,
-    store_ops: BlockVec<store::StoreOperation>,
     shift_cpu32: BlockVec<ShiftOperation>,
     mul_cpu32: BlockVec<(MulOperation, bool)>,
     dvrm_cpu32: BlockVec<(DvrmOperation, bool)>,
@@ -9599,7 +8430,6 @@ impl RoutedBlocks {
             dvrm_filter: list(m.dvrm),
             eq_ops: CompactEq::default(),
             bytewise_ops: CompactBytewise::default(),
-            store_ops: list(m.store),
             shift_cpu32: list(m.shift),
             mul_cpu32: list(m.mul),
             dvrm_cpu32: list(m.dvrm),
@@ -9618,7 +8448,6 @@ impl RoutedBlocks {
         self.dvrm_filter.extend(other.dvrm_filter);
         self.eq_ops.extend(&other.eq_ops);
         self.bytewise_ops.extend(&other.bytewise_ops);
-        self.store_ops.extend(other.store_ops);
         self.shift_cpu32.extend(other.shift_cpu32);
         self.mul_cpu32.extend(other.mul_cpu32);
         self.dvrm_cpu32.extend(other.dvrm_cpu32);
@@ -9630,7 +8459,7 @@ impl RoutedBlocks {
     }
 
     /// Each segment's (name, heap bytes, largest single allocation).
-    fn sizes(&self) -> [(&'static str, usize, usize); 14] {
+    fn sizes(&self) -> [(&'static str, usize, usize); 13] {
         fn of<T>(name: &'static str, list: &BlockVec<T>) -> (&'static str, usize, usize) {
             (name, list.heap_bytes(), list.largest_bytes())
         }
@@ -9648,7 +8477,6 @@ impl RoutedBlocks {
                 self.bytewise_ops.heap_bytes(),
                 self.bytewise_ops.largest_bytes(),
             ),
-            of("store", &self.store_ops),
             of("shift_cpu32", &self.shift_cpu32),
             of("mul_cpu32", &self.mul_cpu32),
             of("dvrm_cpu32", &self.dvrm_cpu32),
@@ -9688,7 +8516,6 @@ fn route_ops(
     cpu_ops: &[CpuOperation],
     decode: &DecodeTable,
     cpu32_ops: &[cpu32::Cpu32Operation],
-    stores: bool,
 ) -> RoutedSegments {
     let ops = || cpu_ops.iter().map(|op| decode.op(op));
     // Collect BRANCH operations from CPU ops where branch_cond = true
@@ -9723,23 +8550,12 @@ fn route_ops(
         })
         .map(route_bytewise)
         .collect();
-    // STORE: receives MEMORY(memory_op=1) from the CPU and sends the MEMW write
-    // at timestamp+1 (mirrors `collect_store_op_from_cpu`, which records the MEMW
-    // table row).
-    // Under the word memory format no store is a STORE op (`stores` false):
-    // the segment is empty.
-    let store_ops: Vec<store::StoreOperation> = ops()
-        .filter(|op| stores && op.decode.fields.is_store())
-        .map(route_store)
-        .collect();
-
     route_from_cpu_segments::<true>(
         branch_ops,
         mul_filter,
         dvrm_filter,
         eq_ops,
         bytewise_ops,
-        store_ops,
         cpu32_ops,
     )
 }
@@ -9751,9 +8567,8 @@ fn route_ops_one_pass(
     cpu_ops: &[CpuOperation],
     decode: &DecodeTable,
     cpu32_ops: &[cpu32::Cpu32Operation],
-    stores: bool,
 ) -> RoutedSegments {
-    let mut router = CpuRouter::default().routing_stores(stores);
+    let mut router = CpuRouter::default();
     for op in cpu_ops {
         router.push(decode.op(op));
     }
@@ -9772,32 +8587,19 @@ struct CpuRouter {
     dvrm_filter: Vec<(DvrmOperation, bool)>,
     eq_ops: Vec<eq::EqOperation>,
     bytewise_ops: Vec<bytewise::BytewiseOperation>,
-    store_ops: Vec<store::StoreOperation>,
-    /// Under the word memory format no store is a STORE op: this router
-    /// routes none.
-    skip_stores: bool,
 }
 
 impl CpuRouter {
-    /// This router routing the stores (`stores`, the split memory format's)
-    /// or none (the word memory format's).
-    fn routing_stores(mut self, stores: bool) -> Self {
-        self.skip_stores = !stores;
-        self
-    }
-
-    /// A router whose six segments (BRANCH, MUL, DVRM, EQ, BYTEWISE, STORE)
-    /// start with room for `capacities` ops each.
-    fn with_capacities(capacities: [usize; 6]) -> Self {
-        let [branch, mul, dvrm, eq, bytewise, store] = capacities;
+    /// A router whose five segments (BRANCH, MUL, DVRM, EQ, BYTEWISE) start
+    /// with room for `capacities` ops each.
+    fn with_capacities(capacities: [usize; 5]) -> Self {
+        let [branch, mul, dvrm, eq, bytewise] = capacities;
         Self {
             branch_ops: Vec::with_capacity(branch),
             mul_filter: Vec::with_capacity(mul),
             dvrm_filter: Vec::with_capacity(dvrm),
             eq_ops: Vec::with_capacity(eq),
             bytewise_ops: Vec::with_capacity(bytewise),
-            store_ops: Vec::with_capacity(store),
-            skip_stores: false,
         }
     }
 
@@ -9822,9 +8624,6 @@ impl CpuRouter {
                 self.bytewise_ops.push(route_bytewise(op));
             }
         }
-        if f.is_store() && !self.skip_stores {
-            self.store_ops.push(route_store(op));
-        }
     }
 
     /// The segments, with the CPU32 ops' dispatch and the DVRM-implied ops.
@@ -9835,7 +8634,6 @@ impl CpuRouter {
             self.dvrm_filter,
             self.eq_ops,
             self.bytewise_ops,
-            self.store_ops,
             cpu32_ops,
         )
     }
@@ -9854,10 +8652,9 @@ fn route_ops_into(
     cpu32_ops: &[cpu32::Cpu32Operation],
     segments: &mut RoutedBlocks,
     histogram: &mut bitwise::BitwiseHistogram,
-    stores: bool,
 ) {
     let dvrm_before = segments.dvrm_filter.len();
-    route_cpu_ops_into(cpu_ops, decode, segments, histogram, stores);
+    route_cpu_ops_into(cpu_ops, decode, segments, histogram);
     route_window_tail_into(cpu32_ops, segments, dvrm_before);
 }
 
@@ -9870,7 +8667,6 @@ fn route_cpu_ops_into(
     decode: &DecodeTable,
     segments: &mut RoutedBlocks,
     histogram: &mut bitwise::BitwiseHistogram,
-    stores: bool,
 ) {
     for op in cpu_ops {
         let op = decode.op(op);
@@ -9896,9 +8692,6 @@ fn route_cpu_ops_into(
                     .bytewise_ops
                     .extend(std::slice::from_ref(&route_bytewise(op)));
             }
-        }
-        if stores && f.is_store() {
-            segments.store_ops.push(route_store(op));
         }
     }
 }
@@ -9972,17 +8765,6 @@ fn route_eq(op: CpuOp<'_>) -> eq::EqOperation {
 fn route_bytewise(op: CpuOp<'_>) -> bytewise::BytewiseOperation {
     bytewise::BytewiseOperation::new(op.rv1, op.arg2(), op.decode.fields.alu_op())
 }
-fn route_store(op: CpuOp<'_>) -> store::StoreOperation {
-    // The MEMORY bus and the STORE chip's MEMW write share the base
-    // timestamp (spec store.toml uses one `timestamp` for both).
-    store::StoreOperation::new(
-        op.res,
-        op.timestamp,
-        op.rv2,
-        op.decode.fields.mem_bytes() as u8,
-    )
-}
-
 /// The rest of [`route_ops`] once the CPU ops' segments are filtered: CPU32's
 /// dispatch and what the DVRM ops imply.
 fn route_from_cpu_segments<const LOOKUPS: bool>(
@@ -9991,7 +8773,6 @@ fn route_from_cpu_segments<const LOOKUPS: bool>(
     dvrm_filter: Vec<(DvrmOperation, bool)>,
     eq_ops: Vec<eq::EqOperation>,
     bytewise_ops: Vec<bytewise::BytewiseOperation>,
-    store_ops: Vec<store::StoreOperation>,
     cpu32_ops: &[cpu32::Cpu32Operation],
 ) -> RoutedSegments {
     // CPU32 (word `*W`) dispatch: each CPU32 row that uses the full ALU sends to
@@ -10041,7 +8822,6 @@ fn route_from_cpu_segments<const LOOKUPS: bool>(
         dvrm_filter,
         eq_ops,
         bytewise_ops,
-        store_ops,
         shift_cpu32,
         mul_cpu32,
         dvrm_cpu32,
@@ -10051,121 +8831,6 @@ fn route_from_cpu_segments<const LOOKUPS: bool>(
         mul_dvrm_filter,
         mul_dvrm_cpu32,
     }
-}
-
-/// Phase 2: Collect and route all operations from CPU ops.
-///
-/// Takes the raw output of `collect_ops_from_cpu` plus `register_state`
-/// (for HALT finalization), and returns fully-routed ops ready for Phase 3+.
-#[allow(clippy::too_many_arguments)]
-fn collect_all_ops(
-    cpu_ops: Vec<CpuOperation>,
-    decode: &DecodeTable,
-    mut memw: MemwBuckets,
-    load_ops: Vec<LoadOperation>,
-    lt_ops: Vec<LtOperation>,
-    shift_ops: Vec<ShiftOperation>,
-    bitwise_ops: Vec<BitwiseOperation>,
-    keccak_ops: Vec<KeccakOperation>,
-    blake3_ops: Vec<Blake3Operation>,
-    blake3_absorb_ops: Vec<blake3::Blake3AbsorbOperation>,
-    cpu32_ops: Vec<cpu32::Cpu32Operation>,
-    ecsm_ops: Vec<ecsm::EcsmOperation>,
-    ecdas_ops: Vec<ecdas::EcdasOperation>,
-    copy_ops: Vec<copy::CopyOperation>,
-    hint_ops: Vec<hint::HintOperation>,
-    ecrec_ops: Vec<ecrec::EcrecOperation>,
-    register_state: &mut RegisterState,
-    is_final: bool,
-) -> Result<CollectedOps, Error> {
-    // HALT finalization: 33 register MEMW operations at timestamp 2^32-1.
-    // Must come before Phase 3 (LT from MEMW) so HALT ops get timestamp checks.
-    // Only the final epoch terminates; intermediate epochs keep their boundary
-    // register state (no zeroizing) so it can seed the next epoch.
-    if is_final {
-        // Route halt ops through the same classifier; they append to the end of their
-        // buckets.
-        memw.extend_ops(collect_halt_ops(register_state));
-        memw.refusal()?;
-    }
-
-    // The walk (`collect_ops_from_cpu`) already routed every MemwOperation into its bucket at
-    // creation via `MemwBuckets`, so there is no separate routing pass here: the ops are not
-    // moved a second time. Order within each bucket is the walk's insertion order, which the
-    // multiplicity counts depend on being deterministic.
-    let MemwBuckets {
-        register_rows: memw_register_rows,
-        aligned: memw_aligned_ops,
-        general: memw_ops,
-        words: _,
-        order: _,
-        registers: _,
-        memory: _,
-        refused: _,
-    } = memw;
-
-    let RoutedSegments {
-        branch_ops,
-        mul_filter,
-        dvrm_filter,
-        eq_ops,
-        bytewise_ops,
-        store_ops,
-        shift_cpu32,
-        mul_cpu32,
-        dvrm_cpu32,
-        bitwise_cpu32,
-        lt_dvrm_filter,
-        lt_dvrm_cpu32,
-        mul_dvrm_filter,
-        mul_dvrm_cpu32,
-    } = route_ops(&cpu_ops, decode, &cpu32_ops, true);
-    // The lists are the segments in the order the routing always produced them:
-    // each CPU-op filter, then what CPU32 dispatches, then what DVRM implies,
-    // each segment a block of its own (no copies).
-    let shift_ops = BlockVec::from_vec(shift_ops).chain(BlockVec::from_vec(shift_cpu32));
-    let bitwise_ops = BlockVec::from_vec(bitwise_ops).chain(BlockVec::from_vec(bitwise_cpu32));
-    let mul_ops = BlockVec::from_vec(mul_filter)
-        .chain(BlockVec::from_vec(mul_cpu32))
-        .chain(BlockVec::from_vec(mul_dvrm_filter))
-        .chain(BlockVec::from_vec(mul_dvrm_cpu32));
-    let dvrm_ops = BlockVec::from_vec(dvrm_filter).chain(BlockVec::from_vec(dvrm_cpu32));
-    let lt_ops = BlockVec::from_vec(lt_ops)
-        .chain(BlockVec::from_vec(lt_dvrm_filter))
-        .chain(BlockVec::from_vec(lt_dvrm_cpu32));
-
-    Ok(CollectedOps {
-        cpu_ops,
-        cpu_side: Vec::new(),
-        memw_ops,
-        memw_aligned_ops,
-        memw_register_rows,
-        load_ops,
-        lt_ops,
-        shift_ops,
-        bitwise_ops,
-        branch_ops: CompactBranch::from_ops(&branch_ops),
-        mul_ops,
-        dvrm_ops,
-        keccak_ops: BlockVec::from_vec(keccak_ops),
-        blake3_ops: BlockVec::from_vec(blake3_ops),
-        blake3_absorb_ops: BlockVec::from_vec(blake3_absorb_ops),
-        eq_ops: CompactEq::from_ops(&eq_ops),
-        bytewise_ops: CompactBytewise::from_ops(&bytewise_ops),
-        store_ops: BlockVec::from_vec(store_ops),
-        cpu32_ops: BlockVec::from_vec(cpu32_ops),
-        ecsm_ops: BlockVec::from_vec(ecsm_ops),
-        ecdas_ops: BlockVec::from_vec(
-            ecdas_ops
-                .iter()
-                .map(ecdas::CompactEcdasOp::from_op)
-                .collect(),
-        ),
-        copy_ops: BlockVec::from_vec(copy_ops),
-        hint_ops: BlockVec::from_vec(hint_ops),
-        ecrec_ops: BlockVec::from_vec(ecrec_ops),
-        word_rows: WordRows::default(),
-    })
 }
 
 /// When each phase of a trace build ended, and when each table type's phase-5
@@ -10335,24 +9000,6 @@ fn build_traces<I: ImageSource + Sync>(
     skip: &StreamSkip,
     pre: Option<PreCounted>,
 ) -> Result<Traces, Error> {
-    #[cfg(test)]
-    if finish_oracle::on() {
-        return finish_oracle::build_traces_oracle(
-            ops,
-            initial_image,
-            memory_state,
-            register_init,
-            decode_trace,
-            decode_table,
-            register_state,
-            max_rows,
-            private_input,
-            is_final,
-            l2g_memory_bookend,
-            skip,
-            pre,
-        );
-    }
     finish::FinishPlan::new(
         ops,
         initial_image,
@@ -10427,9 +9074,6 @@ impl Traces {
             bitwise,
             lts,
             shifts,
-            memws,
-            memw_aligneds,
-            loads,
             decode,
             muls,
             dvrms,
@@ -10455,7 +9099,6 @@ impl Traces {
             touched_memory_cells: _,
             eqs,
             bytewises,
-            stores,
             cpu32s,
             word_tables,
             call_tables,
@@ -10466,9 +9109,6 @@ impl Traces {
                 cpus,
                 lts,
                 shifts,
-                memws,
-                memw_aligneds,
-                loads,
                 muls,
                 dvrms,
                 pages,
@@ -10484,7 +9124,6 @@ impl Traces {
                 memw_registers,
                 eqs,
                 bytewises,
-                stores,
                 cpu32s,
             ]
             .into_iter()
@@ -10510,8 +9149,8 @@ impl Traces {
     /// `main_area` — for apples-to-apples comparison with other zkVMs.
     ///
     /// Preprocessed columns (committed in a separate PCS round during setup, not at
-    /// proving time) are excluded: BITWISE (11), DECODE (5), REGISTER (4), PAGE (2),
-    /// CPU (1, `TIMESTAMP`).
+    /// proving time) are excluded: BITWISE (11), DECODE (5), REGISTER (4), PAGE_W
+    /// (5), CPU (1, `TIMESTAMP`).
     pub fn total_field_elements(&self) -> u64 {
         use super::bitwise::NUM_PRECOMPUTED_COLS as BITWISE_PRECOMPUTED;
         use super::bitwise::cols::NUM_COLUMNS as BITWISE_COLS;
@@ -10532,18 +9171,14 @@ impl Traces {
         use super::keccak_rc::NUM_PRECOMPUTED_COLS as KECCAK_RC_PRECOMPUTED;
         use super::keccak_rc::cols::NUM_COLUMNS as KECCAK_RC_COLS;
         use super::keccak_rnd::cols::NUM_COLUMNS as KECCAK_RND_COLS;
-        use super::load::cols::NUM_COLUMNS as LOAD_COLS;
         use super::lt::cols::NUM_COLUMNS as LT_COLS;
-        use super::memw::cols::NUM_COLUMNS as MEMW_COLS;
-        use super::memw_aligned::cols::NUM_COLUMNS as MEMW_A_COLS;
         use super::memw_register::cols::NUM_COLUMNS as MEMW_R_COLS;
         use super::mul::cols::NUM_COLUMNS as MUL_COLS;
-        use super::page::NUM_PREPROCESSED_COLS as PAGE_PREPROCESSED;
-        use super::page::cols::NUM_COLUMNS as PAGE_COLS;
+        use super::page_w::NUM_PREPROCESSED_COLS as PAGE_PREPROCESSED;
+        use super::page_w::cols::NUM_COLUMNS as PAGE_COLS;
         use super::register::NUM_PREPROCESSED_COLS as REGISTER_PREPROCESSED;
         use super::register::cols::NUM_COLUMNS as REGISTER_COLS;
         use super::shift::cols::NUM_COLUMNS as SHIFT_COLS;
-        use super::store::cols::NUM_COLUMNS as STORE_COLS;
 
         let Traces {
             cpus,
@@ -10551,9 +9186,6 @@ impl Traces {
             bitwise,
             lts,
             shifts,
-            memws,
-            memw_aligneds,
-            loads,
             decode,
             muls,
             dvrms,
@@ -10574,7 +9206,6 @@ impl Traces {
             memw_registers,
             eqs,
             bytewises,
-            stores,
             cpu32s,
             word_tables,
             call_tables,
@@ -10594,15 +9225,6 @@ impl Traces {
         }
         for t in shifts {
             total += (t.num_rows() * SHIFT_COLS) as u64;
-        }
-        for t in memws {
-            total += (t.num_rows() * MEMW_COLS) as u64;
-        }
-        for t in memw_aligneds {
-            total += (t.num_rows() * MEMW_A_COLS) as u64;
-        }
-        for t in loads {
-            total += (t.num_rows() * LOAD_COLS) as u64;
         }
         total += (decode.num_rows() * (DECODE_COLS - DECODE_PRECOMPUTED)) as u64;
         for t in muls {
@@ -10639,9 +9261,6 @@ impl Traces {
         }
         for t in bytewises {
             total += (t.num_rows() * BYTEWISE_COLS) as u64;
-        }
-        for t in stores {
-            total += (t.num_rows() * STORE_COLS) as u64;
         }
         for t in cpu32s {
             total += (t.num_rows() * CPU32_COLS) as u64;
@@ -10684,9 +9303,9 @@ impl Traces {
         crate::TableCounts {
             cpu: self.cpus.len(),
             lt: self.lts.len(),
-            memw: self.memws.len(),
-            memw_aligned: self.memw_aligneds.len(),
-            load: self.loads.len(),
+            memw: 0,
+            memw_aligned: 0,
+            load: 0,
             mul: self.muls.len(),
             dvrm: self.dvrms.len(),
             shift: self.shifts.len(),
@@ -10694,7 +9313,7 @@ impl Traces {
             memw_register: self.memw_registers.len(),
             eq: self.eqs.len(),
             bytewise: self.bytewises.len(),
-            store: self.stores.len(),
+            store: 0,
             cpu32: self.cpu32s.len(),
             keccak: self.keccaks.len(),
             keccak_rnd: self.keccak_rnds.len(),
@@ -10907,339 +9526,6 @@ impl Traces {
     /// (zero-init), avoiding a redundant ELF segment scan.
     pub fn runtime_page_ranges(&self) -> Vec<crate::RuntimePageRange> {
         runtime_page_ranges_of(&self.page_configs)
-    }
-
-    /// Generates all traces from ELF and execution logs using phased collection.
-    ///
-    /// The phases are:
-    /// 0. ELF → DECODE (preprocessed table)
-    /// 1. Logs → CPU operations
-    /// 2. CPU ops → MEMW, LOAD, LT, Bitwise, Branch (state tracking for MEMW/LOAD)
-    /// 3. MEMW → LT operations (timestamp ordering)
-    /// 4. LT, MEMW, Branch → Bitwise lookups
-    /// 5. Generate all traces including PAGE tables
-    pub fn from_elf_and_logs(
-        elf: &Elf,
-        logs: &[Log],
-        max_rows: &super::MaxRowsConfig,
-        private_input: &[u8],
-    ) -> Result<Self, Error> {
-        let initial_image = build_initial_image(elf, private_input);
-        let register_init = register::register_init_from_entry_point(elf.entry_point);
-        Self::from_image_and_logs(
-            elf,
-            &initial_image,
-            &register_init,
-            logs,
-            max_rows,
-            private_input,
-            true,
-            false,
-        )
-    }
-
-    /// Build traces for one execution epoch starting from an explicit
-    /// initial-memory image (the epoch's starting memory) rather than the ELF
-    /// image. `elf` is still used for the program code (DECODE) and entry point.
-    ///
-    /// `register_init` is the epoch's starting register image (word address ->
-    /// value): the program-start image for the first epoch, or an epoch's boundary
-    /// register snapshot for later epochs. It seeds both `RegisterState` (for
-    /// first-access old values) and the REGISTER table's init column.
-    ///
-    /// `is_final` marks the last epoch: it applies HALT finalization (zeroize
-    /// registers, require the terminating ECALL). Intermediate epochs (`false`)
-    /// skip HALT and keep their boundary register/memory state.
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_image_and_logs<I: ImageSource + Sync>(
-        elf: &Elf,
-        initial_image: &I,
-        register_init: &[u32],
-        logs: &[Log],
-        max_rows: &super::MaxRowsConfig,
-        private_input: &[u8],
-        is_final: bool,
-        l2g_memory_bookend: bool,
-    ) -> Result<Self, Error> {
-        let artifacts = DecodeArtifacts::from_elf(elf)?;
-        Self::from_image_and_logs_with_decode(
-            &artifacts,
-            initial_image,
-            register_init,
-            logs,
-            max_rows,
-            private_input,
-            is_final,
-            l2g_memory_bookend,
-        )
-    }
-
-    /// [`Self::from_image_and_logs`] with the per-ELF DECODE artifacts supplied
-    /// by the caller. Continuation epochs of the same ELF build
-    /// [`DecodeArtifacts`] once and reuse them here, so the per-epoch producer
-    /// chain skips the ELF re-parse and the pristine DECODE trace regeneration
-    /// (Phase 0) — the trace is cloned (a memcpy) and its multiplicities are
-    /// filled per epoch.
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_image_and_logs_with_decode<I: ImageSource + Sync>(
-        artifacts: &DecodeArtifacts,
-        initial_image: &I,
-        register_init: &[u32],
-        logs: &[Log],
-        max_rows: &super::MaxRowsConfig,
-        private_input: &[u8],
-        is_final: bool,
-        l2g_memory_bookend: bool,
-    ) -> Result<Self, Error> {
-        let collected =
-            Self::collect_epoch(artifacts, initial_image, register_init, logs, is_final)?;
-        Self::build_from_collected(
-            artifacts,
-            collected,
-            Some(initial_image),
-            register_init,
-            max_rows,
-            private_input,
-            is_final,
-            l2g_memory_bookend,
-        )
-    }
-
-    /// The sequential-critical half of an epoch's trace build: log collection
-    /// and op routing (Phases 1-2), which read the pre-epoch memory image and
-    /// produce the epoch's memory/register end state. This must run in epoch
-    /// order (the image advances between epochs); the table generation that
-    /// consumes the result ([`Self::build_from_collected`]) is epoch-local and
-    /// can run on another thread.
-    pub fn collect_epoch<I: ImageSource + Sync>(
-        artifacts: &DecodeArtifacts,
-        initial_image: &I,
-        register_init: &[u32],
-        logs: &[Log],
-        is_final: bool,
-    ) -> Result<CollectedEpoch, Error> {
-        // A non-final epoch must not contain the program-terminating instruction
-        // (next_pc == 0). Otherwise the CPU sends an ECALL bus token with no HALT
-        // table to receive it (HALT is excluded when !is_final), producing an
-        // unverifiable proof. Fail explicitly instead.
-        if !is_final && logs.iter().any(|log| log.next_pc == 0) {
-            return Err(Error::HaltInNonFinalEpoch);
-        }
-
-        // Phase 1: Logs → CPU operations
-        #[cfg(feature = "instruments")]
-        let __sp = stark::instruments::span("p1_cpu_ops");
-        let cpu_ops = collect_cpu_ops(logs, &artifacts.decode)?;
-        #[cfg(feature = "instruments")]
-        drop(__sp);
-        build_stamps::mark("p1 cpu ops");
-
-        Self::collect_epoch_from_cpu_ops(cpu_ops, artifacts, initial_image, register_init, is_final)
-    }
-
-    /// Phase 2 of [`Self::collect_epoch`], over already-built CPU operations.
-    fn collect_epoch_from_cpu_ops<I: ImageSource + Sync>(
-        cpu_ops: Vec<CpuOperation>,
-        artifacts: &DecodeArtifacts,
-        initial_image: &I,
-        register_init: &[u32],
-        is_final: bool,
-    ) -> Result<CollectedEpoch, Error> {
-        // Phase 2: Collect + route all ops
-        let mut memory_state = MemoryState::from_image(initial_image);
-        let mut register_state = RegisterState::from_init(register_init);
-        #[cfg(feature = "instruments")]
-        let __sp = stark::instruments::span("p2a_collect_cpu");
-        let (
-            memw_ops,
-            load_ops,
-            lt_ops,
-            shift_ops,
-            bitwise_ops,
-            keccak_ops,
-            blake3_ops,
-            blake3_absorb_ops,
-            cpu32_ops,
-            ecsm_ops,
-            ecdas_ops,
-            copy_ops,
-            hint_ops,
-            ecrec_ops,
-        ) = collect_ops_from_cpu(
-            &cpu_ops,
-            &artifacts.decode,
-            &mut memory_state,
-            &mut register_state,
-        )?;
-        #[cfg(feature = "instruments")]
-        drop(__sp);
-        build_stamps::mark("p2a collect");
-
-        #[cfg(feature = "instruments")]
-        let __sp = stark::instruments::span("p2b_collect_all");
-        let ops = collect_all_ops(
-            cpu_ops,
-            &artifacts.decode,
-            memw_ops,
-            load_ops,
-            lt_ops,
-            shift_ops,
-            bitwise_ops,
-            keccak_ops,
-            blake3_ops,
-            blake3_absorb_ops,
-            cpu32_ops,
-            ecsm_ops,
-            ecdas_ops,
-            copy_ops,
-            hint_ops,
-            ecrec_ops,
-            &mut register_state,
-            is_final,
-        )?;
-        #[cfg(feature = "instruments")]
-        drop(__sp);
-        build_stamps::mark("p2b route");
-
-        Ok(CollectedEpoch {
-            ops,
-            memory_state,
-            register_state,
-        })
-    }
-
-    /// The epoch-local half of an epoch's trace build: table generation
-    /// (Phases 3-5) over an already-collected epoch. Reads nothing sequential —
-    /// continuation callers run this on a builder-pool thread while the
-    /// producer collects the next epoch. `initial_image` is only used for PAGE
-    /// tables and their bitwise lookups, both skipped in continuation mode
-    /// (`l2g_memory_bookend`), where callers pass `None`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn build_from_collected<I: ImageSource + Sync>(
-        artifacts: &DecodeArtifacts,
-        collected: CollectedEpoch,
-        initial_image: Option<&I>,
-        register_init: &[u32],
-        max_rows: &super::MaxRowsConfig,
-        private_input: &[u8],
-        is_final: bool,
-        l2g_memory_bookend: bool,
-    ) -> Result<Self, Error> {
-        // Phase 0 (cached): the pristine DECODE trace is cloned so
-        // `build_traces` can fill this epoch's multiplicities.
-        #[cfg(feature = "instruments")]
-        let __sp = stark::instruments::span("p0_decode");
-        let decode_trace = artifacts.decode_trace.clone();
-        #[cfg(feature = "instruments")]
-        drop(__sp);
-
-        // Phases 3-5
-        #[cfg(feature = "instruments")]
-        let __sp = stark::instruments::span("p3to5_build_traces");
-        let result = build_traces(
-            collected.ops,
-            initial_image,
-            &collected.memory_state,
-            register_init,
-            decode_trace,
-            &artifacts.decode,
-            collected.register_state,
-            max_rows,
-            private_input,
-            is_final,
-            l2g_memory_bookend,
-            &StreamSkip::default(),
-            None,
-        );
-        #[cfg(feature = "instruments")]
-        drop(__sp);
-        result
-    }
-
-    /// Generates all traces from execution logs (legacy API).
-    ///
-    /// This is a compatibility wrapper. Prefer `from_elf_and_logs` for new code
-    /// as it generates PAGE tables from ELF data.
-    ///
-    /// Note: This creates empty PAGE tables since no ELF is provided.
-    pub fn from_logs(
-        logs: &[Log],
-        instructions: U64HashMap<Instruction>,
-        max_rows: &super::MaxRowsConfig,
-    ) -> Result<Self, Error> {
-        // Phase 1: Logs → CPU operations
-        let decode_table = DecodeTable::from_instructions(&instructions);
-        let cpu_ops = collect_cpu_ops(logs, &decode_table)?;
-
-        // Phase 2: Collect + route all ops
-        let mut memory_state = MemoryState::new();
-        let entry_point = cpu_ops
-            .first()
-            .map_or(0, |op| decode_table.entry(op.decode_row).pc);
-        let register_init = register::register_init_from_entry_point(entry_point);
-        let mut register_state = RegisterState::new(entry_point);
-        let (
-            memw_ops,
-            load_ops,
-            lt_ops,
-            shift_ops,
-            bitwise_ops,
-            keccak_ops,
-            blake3_ops,
-            blake3_absorb_ops,
-            cpu32_ops,
-            ecsm_ops,
-            ecdas_ops,
-            copy_ops,
-            hint_ops,
-            ecrec_ops,
-        ) = collect_ops_from_cpu(
-            &cpu_ops,
-            &decode_table,
-            &mut memory_state,
-            &mut register_state,
-        )?;
-
-        let ops = collect_all_ops(
-            cpu_ops,
-            &decode_table,
-            memw_ops,
-            load_ops,
-            lt_ops,
-            shift_ops,
-            bitwise_ops,
-            keccak_ops,
-            blake3_ops,
-            blake3_absorb_ops,
-            cpu32_ops,
-            ecsm_ops,
-            ecdas_ops,
-            copy_ops,
-            hint_ops,
-            ecrec_ops,
-            &mut register_state,
-            true,
-        )?;
-
-        // DECODE (from_elf_and_logs does this in Phase 0; same result either way)
-        let (decode_trace, _) = decode::generate_decode_trace(&instructions);
-
-        // Phases 3-5 (elf=None → empty PAGE tables)
-        build_traces(
-            ops,
-            None::<&HashMap<u64, u8>>,
-            &memory_state,
-            &register_init,
-            decode_trace,
-            &decode_table,
-            register_state,
-            max_rows,
-            &[],
-            true,
-            false,
-            &StreamSkip::default(),
-            None,
-        )
     }
 }
 
@@ -11681,7 +9967,7 @@ mod cut_tests {
     use super::cut_padding_tests::is_today_without_its_padding_tables;
     use super::{
         BlockVec, CutPadding, Error, GoldilocksExtension, GoldilocksField, KeccakOperation,
-        TraceForm, cut_tables, ecdas, ecsm, keccak,
+        TraceForm, cut_tables, ecdas, ecsm,
     };
     use stark::lookup::BusInteraction;
     use stark::trace::TraceTable;
@@ -11719,16 +10005,36 @@ mod cut_tests {
         std::array::from_fn(|k| ((i + k) % 7) as i64 - 3)
     }
 
-    fn keccak_ops(n: usize) -> Vec<KeccakOperation> {
+    /// `n` KECCAK_W rows: `n` one-block keccak256 calls (their inputs shorter
+    /// than a block, aligned), each row's words its block's bytes and the last
+    /// row its digest's edge words.
+    fn keccak_w_ops(n: usize) -> Vec<KeccakOperation> {
+        use crate::tables::keccak_w::{DigestWords, SpongeWords};
         (0..n)
-            .map(|i| KeccakOperation {
-                timestamp: 4 * i as u64 + 1,
-                state_addr: 0x1000 + 0x100 * i as u64,
-                input: std::array::from_fn(|l| (i as u64 + 1).wrapping_mul(0x9e37_79b9) ^ l as u64),
-                output: std::array::from_fn(|l| {
-                    (i as u64 + 7).wrapping_mul(0xc2b2_ae3d) ^ l as u64
-                }),
-                sponge: None,
+            .flat_map(|i| {
+                let input: Vec<u8> = (0..(37 * i) % 136).map(|b| (b ^ i) as u8).collect();
+                let ptr = 0x1000 + 0x100 * i as u64;
+                let out = 0x9000 + 0x40 * i as u64;
+                let mut ops = crate::tables::keccak::sponge_ops(4 * i as u64 + 1, ptr, out, &input);
+                assert_eq!(ops.len(), 1, "one block a call");
+                for op in &mut ops {
+                    let sponge = op.sponge.as_mut().expect("a sponge row");
+                    let msg = sponge.msg;
+                    sponge.words = Some(Box::new(SpongeWords {
+                        offset: 0,
+                        words: std::array::from_fn(|w| {
+                            u64::from_le_bytes(std::array::from_fn(|b| {
+                                msg.get(8 * w + b).copied().unwrap_or(0)
+                            }))
+                        }),
+                        digest: Some(DigestWords {
+                            q: 0,
+                            old0: i as u64,
+                            old4: 0,
+                        }),
+                    }));
+                }
+                ops
             })
             .collect()
     }
@@ -11906,13 +10212,14 @@ mod cut_tests {
 
     #[test]
     fn keccak_cuts_are_the_split_of_the_whole_table() {
+        use crate::tables::keccak_w;
         cuts_are_the_split(
-            "KECCAK",
-            keccak_ops,
-            keccak::generate_keccak_trace,
-            keccak::rows_written_packed,
-            keccak::generate_keccak_rows_as,
-            &keccak::bus_interactions(),
+            "KECCAK_W",
+            keccak_w_ops,
+            |ops| keccak_w::generate_keccak_w_trace_as(ops, TraceForm::Wide),
+            keccak_w::rows_written_packed,
+            keccak_w::generate_keccak_w_rows_as,
+            &keccak_w::bus_interactions(),
         );
     }
 
@@ -11970,7 +10277,6 @@ mod ecrec_ops_tests {
     /// call's.)
     #[test]
     fn the_walk_refuses_an_inversion_of_zero_by_name() {
-        use crate::tables::fused_memory::MemoryFormat;
         use executor::fp381::{FP381_SYSCALL_NUMBER, P};
         use executor::vm::instruction::decoding::Instruction;
         use executor::vm::logs::Log;
@@ -12006,13 +10312,12 @@ mod ecrec_ops_tests {
         let cpu_ops =
             super::collect_cpu_ops_from(&logs, &artifacts.decode, 0).expect("the CPU ops");
         let (before, ecall) = cpu_ops.split_at(cpu_ops.len() - 1);
-        let format = crate::block_whir::BlockFormat::production().with_memory(MemoryFormat::Words);
+        let format = crate::block_whir::BlockFormat::production();
         let walk = |ops: &[CpuOperation],
                     memory_state: &mut MemoryState,
                     register_state: &mut RegisterState| {
-            let mut out = super::WalkOutputs::with_capacity(ops.len(), format.memw_aligned);
+            let mut out = super::WalkOutputs::with_capacity(ops.len());
             out.memw.registers = format.registers;
-            out.memw.memory = format.memory;
             super::collect_ops_from_cpu_into(
                 ops,
                 &artifacts.decode,

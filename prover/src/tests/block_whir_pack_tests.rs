@@ -114,7 +114,7 @@ fn the_verifiers_packing_is_a_named_constant() {
 /// proof, and a group's first output tampered is refused.
 #[test]
 fn a_packed_block_proves_and_verifies() {
-    let elf = asm_elf_bytes("test_keccak");
+    let elf = asm_elf_bytes("test_keccak256");
     let packed = format(PACKED);
     let today = format(ArgueFormat::BATCHED).with_pack(GkrPack::Off);
     let proof = prove(&elf, &packed);

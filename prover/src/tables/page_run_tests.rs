@@ -241,7 +241,6 @@ use super::word_memory_tests::{
     Bench, CPU_WORD_TABLES, Model, Piece, chip_free_counts, memw_w_row, set_chip_word, verdict,
 };
 use crate::block_whir::{self, BlockFormat, OwnedBlockStatement};
-use crate::tables::fused_memory::MemoryFormat;
 use stark::lookup::{BusValue, LinearTerm};
 use stark::proof::options::ProofOptions;
 
@@ -777,11 +776,9 @@ fn statement_with_heap(format: &BlockFormat, heap: u64) -> (OwnedBlockStatement,
     let mut airs = crate::block_airs(
         &program,
         &opts,
-        &pages,
         &counts,
         &inputs,
         format.keccak_rnd,
-        format.memw_aligned,
         format.registers,
         format.ecdas,
     );
@@ -825,9 +822,7 @@ fn statement_with_heap(format: &BlockFormat, heap: u64) -> (OwnedBlockStatement,
 /// The pinned format under the word memory format with runs off (one PAGE_W
 /// table a page); a test names its runs with `with_page_run`.
 fn words() -> BlockFormat {
-    BlockFormat::pinned()
-        .with_memory(MemoryFormat::Words)
-        .with_page_run(0)
+    BlockFormat::pinned().with_page_run(0)
 }
 
 /// ★ The verifier frames a word statement at its own page run, its page
@@ -947,50 +942,24 @@ fn a_page_table_is_held_to_its_place_name_and_height() {
     assert!(check(named(&own[..own.len() - 1])).is_err());
 }
 
-/// ★ Every block preset takes runs of 16 pages, and they cut the word memory
-/// format's pages alone: under the split format (the pinned one) a run is
-/// inert, every page a PAGE table of its own whatever the run says, so a split
-/// statement frames the same at the default and with runs off; under the word
-/// format (the production one) the presets cut at 16.
-/// A run past [`MAX_PAGE_RUN_LOG2`] is refused before framing under any memory
-/// format.
+/// ★ Every block preset takes runs of 16 pages, and the word memory format
+/// cuts its pages at 16 under them. A run past [`MAX_PAGE_RUN_LOG2`] is
+/// refused before framing.
 #[test]
-fn every_preset_cuts_the_word_formats_pages_at_16_and_no_other_formats() {
+fn every_preset_cuts_the_word_formats_pages_at_16() {
     assert_eq!(block_whir::BLOCK_PAGE_RUN_LOG2, 4);
     let pinned = BlockFormat::pinned();
     assert_eq!(pinned.page_run_log2, block_whir::BLOCK_PAGE_RUN_LOG2);
-    assert_eq!(pinned.page_runs(), 0, "{:?} cuts no page", pinned.memory);
-    assert_eq!(pinned.with_memory(MemoryFormat::Words).page_runs(), 4);
     assert!(block_whir::check_memory_format(&pinned).is_ok());
     let production = BlockFormat::production();
     assert_eq!(production.page_run_log2, block_whir::BLOCK_PAGE_RUN_LOG2);
-    assert_eq!(production.memory, MemoryFormat::Words);
-    assert_eq!(production.page_runs(), 4);
     assert!(block_whir::check_memory_format(&production).is_ok());
-    // A split statement frames alike at the default run and at runs off.
-    let split = BlockFormat::pinned();
-    let statement = super::word_memory_tests::words_statement(
-        &split.with_page_run(0),
-        &chip_free_counts(),
-        [0; 7],
-    );
-    let off = super::word_memory_tests::frame_of(&statement, &split.with_page_run(0))
-        .expect("the split statement frames with runs off");
-    let at_default =
-        super::word_memory_tests::frame_of(&statement, &split).expect("and at the default");
-    assert_eq!(off.page_tables, at_default.page_tables);
-    assert!(
-        at_default
-            .page_tables
-            .iter()
-            .all(|t| t.kind == PageTableKind::Page && t.pages() == 1)
-    );
     // The word format at the presets' run cuts at 16 pages.
-    let words_at_default = BlockFormat::pinned().with_memory(MemoryFormat::Words);
+    let words_at_default = BlockFormat::pinned();
     let (statement, tables) = statement_at(&words_at_default);
     assert!(tables.iter().any(|t| t.pages() == 16), "{tables:?}");
     super::word_memory_tests::frame_of(&statement, &words_at_default).expect("frames at 16");
-    // Past the cap, under any memory format.
+    // Past the cap.
     for format in [
         words().with_page_run(MAX_PAGE_RUN_LOG2 + 1),
         BlockFormat::pinned().with_page_run(MAX_PAGE_RUN_LOG2 + 1),
@@ -1194,8 +1163,8 @@ fn a_statement_over_the_table_maximum_is_refused_before_its_program_loads() {
 /// AIR a stated page table, never one a page. At runs of 16 pages its 2^16 page
 /// tables put it over the table maximum, refused before anything is built; at
 /// runs of 32 and 64 pages its 2^15 and 2^14 page tables, each at its stated
-/// height, are built and held, and the frame refuses the statement only at its
-/// groups, with no PAGE AIR built. The line it prints is each case's time.
+/// height, are built and held (one PAGE_W AIR a table), and the frame refuses
+/// the statement only at its groups. The line it prints is each case's time.
 #[test]
 fn a_million_zero_pages_cost_one_air_a_page_table() {
     const PAGES: u64 = 1 << 20;
@@ -1223,12 +1192,20 @@ fn a_million_zero_pages_cost_one_air_a_page_table() {
         let t = std::time::Instant::now();
         let (built, framed) = page_airs_built(|| super::word_memory_tests::frame_of(&big, &format));
         let secs = t.elapsed().as_secs_f64();
-        assert_eq!(built, 0, "runs of 2^{run_log2}: a PAGE AIR built a page");
+        let page_tables = tables.len() + added;
         let why = match framed {
             Err(crate::Error::InvalidTableCounts(why)) => why,
             other => panic!("runs of 2^{run_log2}: {:?}", other.err()),
         };
         let tables = big.table_num_vars.len();
+        // One PAGE_W AIR a stated page table (none when the count is refused
+        // first), never one a page.
+        let want = if tables > block_whir::BLOCK_MAX_TABLES {
+            0
+        } else {
+            page_tables
+        };
+        assert_eq!(built, want, "runs of 2^{run_log2}: the PAGE_W AIRs built");
         if tables > block_whir::BLOCK_MAX_TABLES {
             assert_eq!(
                 why,
@@ -1278,11 +1255,9 @@ fn prepared_over(pages: &[PageConfig], format: &BlockFormat) -> Vec<(String, Vec
     let mut airs = crate::block_airs(
         &program,
         &opts,
-        pages,
         &counts,
         &inputs,
         format.keccak_rnd,
-        format.memw_aligned,
         format.registers,
         format.ecdas,
     );

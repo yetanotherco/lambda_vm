@@ -1,5 +1,4 @@
-//! The walk under the word memory format
-//! ([`MemoryFormat::Words`](super::super::fused_memory::MemoryFormat::Words)):
+//! The walk under the word memory format:
 //! each CPU load or store is one row of the CPU's word tables
 //! ([`super::super::word_cpu`]), by the words it touches.
 //!

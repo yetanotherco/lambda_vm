@@ -1,4 +1,4 @@
-//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words) routes loads and stores by
+//! The word memory format routes loads and stores by
 //! [`word_class`]: one aligned whole word, part of one word, or across two words. Width and
 //! offset constraints make the cases exclusive. Each row receives the same [`BusId::MemoryOp`]
 //! tuple as LOAD or STORE ([`dispatch`]).

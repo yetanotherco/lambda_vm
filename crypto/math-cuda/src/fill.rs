@@ -37,16 +37,8 @@ const FILL_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fill.cubin")
 
 /// MEMW_R's columns (`memw_register::cols::NUM_COLUMNS`).
 pub const MEMW_R_COLUMNS: usize = 10;
-/// MEMW_A's columns (`memw_aligned::cols::NUM_COLUMNS`).
-pub const MEMW_A_COLUMNS: usize = 29;
-/// LOAD's columns (`load::cols::NUM_COLUMNS`).
-pub const LOAD_COLUMNS: usize = 18;
-/// STORE's columns (`store::cols::NUM_COLUMNS`).
-pub const STORE_COLUMNS: usize = 16;
 /// SHIFT's columns (`shift::cols::NUM_COLUMNS`).
 pub const SHIFT_COLUMNS: usize = 29;
-/// MEMW's columns (`memw::cols::NUM_COLUMNS`).
-pub const MEMW_COLUMNS: usize = 49;
 /// CPU's columns (`cpu::cols::NUM_COLUMNS`).
 pub const CPU_COLUMNS: usize = 37;
 /// CPU's columns under the register format that checks a CPU row's register
@@ -191,50 +183,6 @@ pub const B3L_ROUND_ROWS_PER_OP: usize = 7;
 /// Threads a block for the lean round kernel.
 const B3L_BLOCK: u32 = 128;
 
-/// One MEMW_A row (the prover's `AlignedRow`): the base address, timestamp and
-/// shared old timestamp, the value and old value packed a word each, the
-/// width, and flags 0 or 1 (`limbs`: columns 25 and 26 hold the step's 16-bit
-/// limbs instead of the old timestamp).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AlignedRowC {
-    pub base_address: u64,
-    pub timestamp: u64,
-    pub old_timestamp: u64,
-    pub value: u64,
-    pub old: u64,
-    pub width: u8,
-    pub is_read: u8,
-    pub is_register: u8,
-    pub limbs: u8,
-}
-
-/// One LOAD op (the prover's `LoadOperation`): the base address, the
-/// timestamp, the width, whether it sign-extends (0 or 1) and the result's
-/// bytes.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LoadOpC {
-    pub base_address: u64,
-    pub timestamp: u64,
-    pub width: u8,
-    pub is_signed: u8,
-    pub res: [u8; 8],
-}
-
-/// One STORE op (the prover's `StoreOperation`): the base address, the
-/// timestamp, the value, and the width flags (0 or 1; none for one byte).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct StoreOpC {
-    pub base_address: u64,
-    pub timestamp: u64,
-    pub value: u64,
-    pub write2: u8,
-    pub write4: u8,
-    pub write8: u8,
-}
-
 /// One SHIFT op (the prover's `ShiftOperation`): the full shift amount, the
 /// input as four 16-bit halves, the amount's low byte, and flags 0 or 1.
 #[repr(C)]
@@ -246,22 +194,6 @@ pub struct ShiftOpC {
     pub direction: u8,
     pub is_signed: u8,
     pub word_instr: u8,
-}
-
-/// One MEMW op (the prover's `MemwOperation`): the base address, the
-/// timestamp, the eight old timestamps, the eight value and old elements, and
-/// the flags and width.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MemwOpC {
-    pub base_address: u64,
-    pub timestamp: u64,
-    pub old_timestamp: [u64; 8],
-    pub value: [u32; 8],
-    pub old: [u32; 8],
-    pub is_register: u8,
-    pub width: u8,
-    pub is_read: u8,
 }
 
 const _: () = {
@@ -280,21 +212,9 @@ const _: () = {
     assert!(offset_of!(KeccakOpC, output) == 208);
     assert!(size_of::<KeccakOpInC>() == 208);
     assert!(offset_of!(KeccakOpInC, input) == 8);
-    assert!(size_of::<AlignedRowC>() == 48);
-    assert!(offset_of!(AlignedRowC, width) == 40);
-    assert!(offset_of!(AlignedRowC, is_register) == 42);
-    assert!(offset_of!(AlignedRowC, limbs) == 43);
-    assert!(size_of::<LoadOpC>() == 32);
-    assert!(offset_of!(LoadOpC, is_signed) == 17);
-    assert!(offset_of!(LoadOpC, res) == 18);
-    assert!(size_of::<StoreOpC>() == 32);
-    assert!(offset_of!(StoreOpC, write2) == 24);
     assert!(size_of::<ShiftOpC>() == 24);
     assert!(offset_of!(ShiftOpC, in_halves) == 8);
     assert!(offset_of!(ShiftOpC, word_instr) == 19);
-    assert!(size_of::<MemwOpC>() == 152);
-    assert!(offset_of!(MemwOpC, value) == 80);
-    assert!(offset_of!(MemwOpC, is_register) == 144);
 };
 
 // SAFETY: each is `#[repr(C)]` plain data whose padding no kernel reads
@@ -308,11 +228,7 @@ unsafe impl DeviceRepr for DecodeRunC {}
 unsafe impl DeviceRepr for KeccakOpC {}
 unsafe impl DeviceRepr for KeccakOpInC {}
 unsafe impl DeviceRepr for B3lOpC {}
-unsafe impl DeviceRepr for AlignedRowC {}
-unsafe impl DeviceRepr for LoadOpC {}
-unsafe impl DeviceRepr for StoreOpC {}
 unsafe impl DeviceRepr for ShiftOpC {}
-unsafe impl DeviceRepr for MemwOpC {}
 
 impl DecodeRunC {
     /// The DECODE row of `pc` in `runs` (ascending and disjoint), as the CPU
@@ -341,11 +257,7 @@ pub struct FillTimes {
 struct Module {
     _module: Arc<CudaModule>,
     memw_r: CudaFunction,
-    memw_a: CudaFunction,
-    load: CudaFunction,
-    store: CudaFunction,
     shift: CudaFunction,
-    memw: CudaFunction,
     cpu: CudaFunction,
     keccak_rnd: CudaFunction,
     keccak_rnd_in: CudaFunction,
@@ -364,11 +276,7 @@ fn module() -> Result<&'static Module> {
     let module = be.ctx.load_module(Ptx::from_binary(FILL_CUBIN.to_vec()))?;
     let m = Module {
         memw_r: module.load_function("fill_memw_r")?,
-        memw_a: module.load_function("fill_memw_a")?,
-        load: module.load_function("fill_load")?,
-        store: module.load_function("fill_store")?,
         shift: module.load_function("fill_shift")?,
-        memw: module.load_function("fill_memw")?,
         cpu: module.load_function("fill_cpu_from_logs")?,
         keccak_rnd: module.load_function("fill_keccak_rnd")?,
         keccak_rnd_in: module.load_function("fill_keccak_rnd_in")?,
@@ -735,29 +643,9 @@ pub enum RecordsInput<'a> {
         rows: usize,
         decode: &'a (dyn Fn(usize, usize) -> Vec<RegRowC> + Sync),
     },
-    /// MEMW_A's `rows` rows: `records`' pieces in order, then zero rows.
-    MemwA {
-        records: &'a [&'a [AlignedRowC]],
-        rows: usize,
-    },
-    /// LOAD's `rows` rows: `records`' pieces in order, then zero rows.
-    Load {
-        records: &'a [&'a [LoadOpC]],
-        rows: usize,
-    },
-    /// STORE's `rows` rows: `records`' pieces in order, then zero rows.
-    Store {
-        records: &'a [&'a [StoreOpC]],
-        rows: usize,
-    },
     /// SHIFT's `rows` rows: `records`' pieces in order, then padding rows.
     Shift {
         records: &'a [&'a [ShiftOpC]],
-        rows: usize,
-    },
-    /// MEMW's `rows` rows: `records`' pieces in order, then zero rows.
-    Memw {
-        records: &'a [&'a [MemwOpC]],
         rows: usize,
     },
     /// The lean BLAKE3 round table's rows `[skip, skip + rows)` of the table
@@ -821,11 +709,7 @@ impl std::fmt::Debug for RecordsInput<'_> {
             Self::Cpu { .. } => "CPU",
             Self::MemwR { .. } => "MEMW_R",
             Self::MemwRWords { .. } => "MEMW_R (words)",
-            Self::MemwA { .. } => "MEMW_A",
-            Self::Load { .. } => "LOAD",
-            Self::Store { .. } => "STORE",
             Self::Shift { .. } => "SHIFT",
-            Self::Memw { .. } => "MEMW",
             Self::B3lRound { .. } => "B3L_ROUND",
             Self::LfmChip { .. } => "LFM_CHIP",
         };
@@ -846,11 +730,7 @@ impl RecordsInput<'_> {
             | Self::Cpu { rows, .. }
             | Self::MemwR { rows, .. }
             | Self::MemwRWords { rows, .. }
-            | Self::MemwA { rows, .. }
-            | Self::Load { rows, .. }
-            | Self::Store { rows, .. }
             | Self::Shift { rows, .. }
-            | Self::Memw { rows, .. }
             | Self::B3lRound { rows, .. }
             | Self::LfmChip { rows, .. } => *rows,
         }
@@ -863,11 +743,7 @@ impl RecordsInput<'_> {
             Self::Cpu { sides, .. } if sides.iter().all(|piece| piece.is_empty()) => CPU_COLUMNS,
             Self::Cpu { .. } => CPU_IN_ROW_COLUMNS,
             Self::MemwR { .. } | Self::MemwRWords { .. } => MEMW_R_COLUMNS,
-            Self::MemwA { .. } => MEMW_A_COLUMNS,
-            Self::Load { .. } => LOAD_COLUMNS,
-            Self::Store { .. } => STORE_COLUMNS,
             Self::Shift { .. } => SHIFT_COLUMNS,
-            Self::Memw { .. } => MEMW_COLUMNS,
             Self::B3lRound { .. } => B3L_ROUND_COLUMNS,
             Self::LfmChip { prefix, kind, .. } => prefix.cols() + kind.cols(),
         }
@@ -887,11 +763,7 @@ impl RecordsInput<'_> {
                 words.iter().map(|piece| size_of_val(*piece)).sum::<usize>()
                     + whole.iter().map(|piece| size_of_val(*piece)).sum::<usize>()
             }
-            Self::MemwA { records, .. } => records.iter().map(|piece| size_of_val(*piece)).sum(),
-            Self::Load { records, .. } => records.iter().map(|piece| size_of_val(*piece)).sum(),
-            Self::Store { records, .. } => records.iter().map(|piece| size_of_val(*piece)).sum(),
             Self::Shift { records, .. } => records.iter().map(|piece| size_of_val(*piece)).sum(),
-            Self::Memw { records, .. } => records.iter().map(|piece| size_of_val(*piece)).sum(),
             Self::B3lRound { ops, .. } => size_of_val(*ops),
             Self::LfmChip { prefix, values, .. } => {
                 let (data, offsets, widths) = prefix.parts();
@@ -910,11 +782,7 @@ impl RecordsInput<'_> {
             Self::Cpu { logs, .. } => logs.iter().map(|piece| piece.len()).sum(),
             Self::MemwR { records, .. } => records.iter().map(|piece| piece.len()).sum(),
             Self::MemwRWords { words, .. } => words.iter().map(|piece| piece.len()).sum(),
-            Self::MemwA { records, .. } => records.iter().map(|piece| piece.len()).sum(),
-            Self::Load { records, .. } => records.iter().map(|piece| piece.len()).sum(),
-            Self::Store { records, .. } => records.iter().map(|piece| piece.len()).sum(),
             Self::Shift { records, .. } => records.iter().map(|piece| piece.len()).sum(),
-            Self::Memw { records, .. } => records.iter().map(|piece| piece.len()).sum(),
             Self::B3lRound { ops, .. } => ops.len(),
             Self::LfmChip { real, .. } => *real,
         }
@@ -1178,40 +1046,12 @@ fn fill_col_major_into_counted(
             let records_dev = upload_pieces(stream, &[&decoded[..]])?;
             launch_rows(stream, &m.memw_r, &records_dev, n, rows, dst)
         }
-        RecordsInput::MemwA {
-            records: pieces,
-            rows,
-        } => {
-            let records_dev = upload_pieces(stream, pieces)?;
-            launch_rows(stream, &m.memw_a, &records_dev, records.len(), rows, dst)
-        }
-        RecordsInput::Load {
-            records: pieces,
-            rows,
-        } => {
-            let records_dev = upload_pieces(stream, pieces)?;
-            launch_rows(stream, &m.load, &records_dev, records.len(), rows, dst)
-        }
-        RecordsInput::Store {
-            records: pieces,
-            rows,
-        } => {
-            let records_dev = upload_pieces(stream, pieces)?;
-            launch_rows(stream, &m.store, &records_dev, records.len(), rows, dst)
-        }
         RecordsInput::Shift {
             records: pieces,
             rows,
         } => {
             let records_dev = upload_pieces(stream, pieces)?;
             launch_rows(stream, &m.shift, &records_dev, records.len(), rows, dst)
-        }
-        RecordsInput::Memw {
-            records: pieces,
-            rows,
-        } => {
-            let records_dev = upload_pieces(stream, pieces)?;
-            launch_rows(stream, &m.memw, &records_dev, records.len(), rows, dst)
         }
         RecordsInput::B3lRound { ops, skip, rows } => {
             let nops = u32::try_from(ops.len()).map_err(|_| crate::invalid_value())?;
@@ -1301,11 +1141,7 @@ pub(crate) enum Staged<'a> {
         sides: Option<CudaSlice<CpuSideC>>,
     },
     MemwR(CudaSlice<RegRowC>, usize),
-    MemwA(CudaSlice<AlignedRowC>, usize),
-    Load(CudaSlice<LoadOpC>, usize),
-    Store(CudaSlice<StoreOpC>, usize),
     Shift(CudaSlice<ShiftOpC>, usize),
-    Memw(CudaSlice<MemwOpC>, usize),
     B3lRound {
         ops: CudaSlice<B3lOpC>,
         nops: u32,
@@ -1361,11 +1197,7 @@ fn stage_counted<'a>(stream: &Arc<CudaStream>, records: RecordsInput<'a>) -> Res
             }
             Staged::MemwR(upload_pieces(stream, &[&decoded[..]])?, n)
         }
-        RecordsInput::MemwA { records, .. } => Staged::MemwA(upload_pieces(stream, records)?, n),
-        RecordsInput::Load { records, .. } => Staged::Load(upload_pieces(stream, records)?, n),
-        RecordsInput::Store { records, .. } => Staged::Store(upload_pieces(stream, records)?, n),
         RecordsInput::Shift { records, .. } => Staged::Shift(upload_pieces(stream, records)?, n),
-        RecordsInput::Memw { records, .. } => Staged::Memw(upload_pieces(stream, records)?, n),
         RecordsInput::B3lRound { ops, skip, .. } => Staged::B3lRound {
             nops: u32::try_from(ops.len()).map_err(|_| crate::invalid_value())?,
             ops: upload(stream, ops)?,
@@ -1452,11 +1284,7 @@ pub(crate) fn launch_staged(
             Ok(())
         }
         Staged::MemwR(records, n) => launch_rows(stream, &m.memw_r, records, *n, rows, dst),
-        Staged::MemwA(records, n) => launch_rows(stream, &m.memw_a, records, *n, rows, dst),
-        Staged::Load(records, n) => launch_rows(stream, &m.load, records, *n, rows, dst),
-        Staged::Store(records, n) => launch_rows(stream, &m.store, records, *n, rows, dst),
         Staged::Shift(records, n) => launch_rows(stream, &m.shift, records, *n, rows, dst),
-        Staged::Memw(records, n) => launch_rows(stream, &m.memw, records, *n, rows, dst),
         Staged::B3lRound { ops, nops, skip } => {
             launch_b3l_round(stream, &m.b3l_round, ops, *nops, *skip, rows, dst)
         }

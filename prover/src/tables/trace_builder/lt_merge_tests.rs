@@ -280,24 +280,6 @@ fn configs() -> Vec<(&'static str, Configure, Configure)> {
                     .lt_merge()
             }),
         ),
-        (
-            "dropped, raw + concatenated LT",
-            Box::new(|b| {
-                b.drop_streamed_ops()
-                    .expect("before any window")
-                    .raw_memw_lt()
-                    .expect("before any window")
-                    .concat_lt()
-            }),
-            Box::new(|b| {
-                b.drop_streamed_ops()
-                    .expect("before any window")
-                    .raw_memw_lt()
-                    .expect("before any window")
-                    .concat_lt()
-                    .lt_merge()
-            }),
-        ),
     ]
 }
 
@@ -309,7 +291,7 @@ const PROGRAMS: [&str; 7] = [
     "misalign_sd",
     "poc_slt_commit",
     "poc_lb_commit",
-    "test_keccak_multi",
+    "test_keccak256",
     "test_commit_split",
 ];
 
@@ -335,7 +317,9 @@ fn lt_tuples(t: &Traces) -> BTreeMap<(u64, u64, bool, bool), u64> {
 /// ★ A windowed build with the merge against the same build without: every
 /// table but LT's and BITWISE is the same word for word, the counts and what
 /// the statement reads are the same, LT's tuples with their μ summed are the
-/// same, and LT's tables do change somewhere (the test sees the knob).
+/// same. Under the word format no LT op comes from a MEMW or MEMW_A access
+/// (the merge's input), so the merge, and its count fault, change no table:
+/// pinned, so a merge that starts touching the CPU's comparisons is seen.
 fn check_lt_merge(window: usize, max_rows: &MaxRowsConfig) {
     let mut changed = 0usize;
     let mut failed = Vec::new();
@@ -378,12 +362,9 @@ fn check_lt_merge(window: usize, max_rows: &MaxRowsConfig) {
             caught += usize::from(!left.is_empty());
         }
     }
-    assert!(changed > 0, "the merge changed no LT table");
+    assert_eq!(changed, 0, "the merge changed an LT table");
     assert!(failed.is_empty(), "{}", failed.join("\n"));
-    assert!(
-        caught > 0,
-        "no build caught the map's count under merged tables"
-    );
+    assert_eq!(caught, 0, "the map's count moved a table");
 }
 
 #[test]
@@ -398,59 +379,5 @@ fn lt_merge_preserves_tables_and_checks_the_inner_buses() {
 fn nightly_lt_merge_long_windows() {
     for cap in [MaxRowsConfig::small(), MaxRowsConfig::uniform(4)] {
         check_lt_merge(1000, &cap);
-    }
-}
-
-/// ★ A MEMW op's comparisons are `old_timestamp[i] < timestamp` for each of
-/// its `width` bytes (MEMW-C4…C7), in byte order; a MEMW_A row's is its one
-/// pair. LT's memory list fed pairs ([`CompactLt::extend_pairs`]) holds the
-/// ops fed whole would ([`CompactLt::extend`]), compact or raw.
-#[test]
-fn a_memory_accesss_comparisons_are_its_bytes_pairs() {
-    let mut ops = Vec::new();
-    for (k, width) in [1u8, 2, 4, 8].into_iter().enumerate() {
-        let ts = 1_000 + 10 * k as u64;
-        let op = MemwOperation {
-            base_address: 0x1000 + 8 * k as u64,
-            timestamp: ts,
-            old_timestamp: std::array::from_fn(|i| ts - 1 - i as u64),
-            value: [0; 8],
-            old: [0; 8],
-            is_register: false,
-            width,
-            is_read: k % 2 == 0,
-        };
-        let want: Vec<(u64, u64)> = (0..width as u64).map(|i| (ts - 1 - i, ts)).collect();
-        assert_eq!(
-            memw_lt_pairs(&op).collect::<Vec<_>>(),
-            want,
-            "width {width}"
-        );
-        ops.push(op);
-    }
-    let derived = collect_lt_from_memw(&ops);
-    let pairs: Vec<(u64, u64)> = ops.iter().flat_map(memw_lt_pairs).collect();
-    assert_eq!(derived.len(), 1 + 2 + 4 + 8);
-    assert!(
-        derived
-            .iter()
-            .zip(&pairs)
-            .all(|(op, &(old, ts))| *op == LtOperation::new(old, ts, false))
-    );
-    for (mut whole, mut fed) in [
-        (CompactLt::default(), CompactLt::default()),
-        (
-            CompactLt::with_block_bytes(40),
-            CompactLt::with_block_bytes(40),
-        ),
-        (CompactLt::raw(), CompactLt::raw()),
-    ] {
-        whole.extend(&derived);
-        fed.extend_pairs(pairs.iter().copied());
-        let (mut a, mut b) = (Vec::new(), Vec::new());
-        whole.expand_into(0, whole.len(), &mut a);
-        fed.expand_into(0, fed.len(), &mut b);
-        assert_eq!(a, derived);
-        assert_eq!(b, derived);
     }
 }

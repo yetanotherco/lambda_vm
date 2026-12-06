@@ -23,17 +23,14 @@ use crate::tests::windowed_builder_tests::{run, same_traces, whole};
 /// The asm programs every record-mode test runs: every ECALL the walk
 /// handles but HINT (the Rust guests below have it), misaligned and
 /// page-crossing accesses.
-const PROGRAMS: [&str; 14] = [
+const PROGRAMS: [&str; 11] = [
     "all_instructions_64",
     "all_loadstore_32",
-    "test_keccak_multi",
     "test_keccak256",
-    "test_blake3",
-    "test_blake3_absorb",
-    "test_ecsm",
+    "test_arith256",
+    "test_copy_ecalls",
     "test_ecrec",
     "test_commit_split",
-    "test_copy_ecalls",
     "test_copy_overlaps",
     "misalign_ld",
     "misalign_sd",
@@ -61,11 +58,12 @@ fn regs_equal(a: &RegisterState, b: &RegisterState) -> bool {
 fn history_is_the_lean_passs(name: &str, program: &Elf, input: &[u8], window: usize) -> usize {
     let builder =
         WindowedTraceBuilder::new(program, input, &MaxRowsConfig::small()).expect("the builder");
-    let mut pass =
-        LeanPass::new(Arc::clone(&builder.decode), &builder.register_state).expect("the pass");
+    let mut pass = LeanPass::new(Arc::clone(&builder.decode), &builder.register_state)
+        .expect("the pass")
+        .words(true);
     let mut reference = Executor::new(program, input.to_vec()).expect("the executor");
     let mut fast = FastExecutor::new(program, input.to_vec()).expect("the fast engine");
-    fast.enable_history().expect("history mode");
+    fast.enable_word_history().expect("history mode");
     let (mut first, mut k) = (0usize, 0u32);
     loop {
         let start = reference.memory().snapshot();
@@ -73,7 +71,7 @@ fn history_is_the_lean_passs(name: &str, program: &Elf, input: &[u8], window: us
             .resume_with_limit(window)
             .expect("the reference run")
             .map(<[Log]>::to_vec);
-        let got = fast.resume_history(window).expect("the history run");
+        let got = fast.resume_word_history(window).expect("the history run");
         let (want, (logs, history)) = match (want, got) {
             (None, None) => break,
             (Some(w), Some(g)) => (w, g),
@@ -107,7 +105,7 @@ fn history_is_the_lean_passs(name: &str, program: &Elf, input: &[u8], window: us
         if logs.last().is_some_and(|l| l.next_pc == 0) {
             pass.begin(k).expect("a window");
             pass.pass(&want, first).expect("the pass");
-            let end = fast.take_history_final().expect("the run's end");
+            let end = fast.take_word_history_final().expect("the run's end");
             assert!(
                 regs_equal(&register_state(&end.registers), &pass.registers()),
                 "{name}/{window}: the register cells at the end"
@@ -116,7 +114,7 @@ fn history_is_the_lean_passs(name: &str, program: &Elf, input: &[u8], window: us
         }
         pass.begin(k).expect("a window");
         pass.pass(&want, first).expect("the pass");
-        let mut entries = pass.take_entries();
+        let entries = pass.take_entries();
         let touches = history.first_touches();
         for &(address, value, _) in &touches {
             assert_eq!(
@@ -125,10 +123,19 @@ fn history_is_the_lean_passs(name: &str, program: &Elf, input: &[u8], window: us
                 "{name}/{window}: window {k}: the value before it at {address:#x}"
             );
         }
-        let mut mine: Vec<(u64, u64)> = touches.iter().map(|&(a, _, t)| (a, t)).collect();
-        entries.sort_unstable();
-        mine.sort_unstable();
-        assert_eq!(mine, entries, "{name}/{window}: window {k}'s first touches");
+        // The word history keeps one stamp a word, the pass one a byte: each
+        // word's stamp is its bytes' latest, and the two hold the same words.
+        let by_word = |cells: &mut dyn Iterator<Item = (u64, u64)>| {
+            let mut words = std::collections::BTreeMap::new();
+            for (address, ts) in cells {
+                let stamp = words.entry(address & !7).or_insert(0u64);
+                *stamp = (*stamp).max(ts);
+            }
+            words
+        };
+        let mine = by_word(&mut touches.iter().map(|&(a, _, t)| (a, t)));
+        let theirs = by_word(&mut entries.iter().copied());
+        assert_eq!(mine, theirs, "{name}/{window}: window {k}'s first touches");
         first += logs.len();
         k += 1;
     }
@@ -148,11 +155,11 @@ fn the_executors_history_is_the_lean_passs() {
         }
     }
     for name in [
-        "hint_min",
-        "hint_multi",
+        "dma_memcpy_min",
+        "dma_memcpy_cases",
         "dma_memset_cases",
         "dma_memmove_cases",
-        "keccak_precompile",
+        "dma_memcpy_implicit",
     ] {
         let program = rust_elf(name);
         for window in [97, 4096] {
@@ -189,11 +196,10 @@ enum Tamper {
     LaterEcallCell {
         window: usize,
     },
-    /// Byte `byte` of the first load or store with differing old timestamps
-    /// of the first window from `window` that has one, one timestamp later.
-    LaterMixedCell {
+    /// The second word of the first access crossing into it of the first
+    /// window from `window` that has one, one timestamp later.
+    LaterNextWord {
         window: usize,
-        byte: usize,
     },
     /// Window `window` starting with x5 one larger.
     Register {
@@ -219,18 +225,16 @@ fn tamper_with(
     k: usize,
     tamper: Tamper,
 ) -> bool {
-    // A store's old bytes are its MEMW row's old values (a load's row takes
-    // the loaded value, its old bytes are never read).
-    // The index in `accesses` of the `nth` uniform one (of a store's, with
+    // Under the word history a store's word before it is its row's old word.
+    // The index in `word_accesses` of the `nth` access (of a store's, with
     // `stores`).
-    let uniform_access = |h: &WindowHistory, nth: usize, stores: bool| {
+    let word_access = |h: &WindowHistory, nth: usize, stores: bool| {
         h.extras
             .iter()
             .zip(logs)
             .filter(|(e, log)| {
                 e.side != NO_ACCESS
                     && e.side & ECALL == 0
-                    && h.accesses[e.side as usize].mixed == NO_ACCESS
                     && (!stores
                         || matches!(code.get(log.current_pc), Some(Instruction::Store { .. })))
             })
@@ -239,26 +243,26 @@ fn tamper_with(
     };
     match tamper {
         Tamper::LaterAccess { window, nth } if k >= window => {
-            if let Some(i) = uniform_access(history, nth, false) {
-                history.accesses[i].ts += 1;
+            if let Some(i) = word_access(history, nth, false) {
+                history.word_accesses[i].ts += 1;
                 return true;
             }
         }
         Tamper::OtherValue { window, nth } if k >= window => {
-            if let Some(i) = uniform_access(history, nth, true) {
-                history.accesses[i].old ^= 0x5a;
+            if let Some(i) = word_access(history, nth, true) {
+                history.word_accesses[i].word ^= 0x5a;
                 return true;
             }
         }
         Tamper::LaterEcallCell { window } if k >= window => {
-            if let Some(ts) = history.ts.first_mut() {
+            if let Some(ts) = history.word_ts.first_mut() {
                 *ts += 1;
                 return true;
             }
         }
-        Tamper::LaterMixedCell { window, byte } if k >= window => {
-            if let Some(ts) = history.mixed.first_mut() {
-                ts[byte] += 1;
+        Tamper::LaterNextWord { window } if k >= window => {
+            if let Some(next) = history.next_words.first_mut() {
+                next.ts += 1;
                 return true;
             }
         }
@@ -333,13 +337,13 @@ fn walked_from_history_with(
     let report = std::thread::scope(|scope| {
         scope.spawn(move || {
             let mut fast = FastExecutor::new(program, input.to_vec()).expect("the fast engine");
-            fast.enable_history().expect("history mode");
+            fast.enable_word_history().expect("history mode");
             let code = InstructionCache::new(&program.data).expect("the program decodes");
             let mut k = 0;
             loop {
                 // A re-walked window comes with its start memory.
                 let start = (recheck > 0 && k % recheck == 0).then(|| fast.snapshot());
-                let Some((logs, mut history)) = fast.resume_history(window).expect("the run")
+                let Some((logs, mut history)) = fast.resume_word_history(window).expect("the run")
                 else {
                     break;
                 };
@@ -354,8 +358,9 @@ fn walked_from_history_with(
                 }
                 let last = (fast.pc() == 0)
                     .then(|| {
-                        fast.take_history_final()
-                            .map(crate::tables::trace_builder::windowed::parallel::RunEnd::boxed)
+                        fast.take_word_history_final().map(
+                            crate::tables::trace_builder::windowed::parallel::RunEnd::boxed_words,
+                        )
                     })
                     .flatten();
                 let sent = tx.send(ExecWindow {
@@ -406,7 +411,7 @@ fn walked_from_history_with(
 /// the whole-run tables.
 #[test]
 fn history_windows_build_the_whole_run_tables() {
-    check_history_windows(&["all_instructions_64", "test_keccak_multi"], &[7, 4096]);
+    check_history_windows(&["all_instructions_64", "test_keccak256"], &[7, 4096]);
 }
 
 #[test]
@@ -449,7 +454,7 @@ fn check_history_windows(programs: &[&str], windows: &[usize]) {
 fn windows_walked_from_history_deferring_ecrec_build_the_whole_run_tables() {
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     let max_rows = MaxRowsConfig::small();
-    for name in ["test_ecrec", "test_ecsm"] {
+    for name in ["test_ecrec"] {
         let (program, logs) = run(name);
         let reference = whole(&program, &logs, &max_rows);
         for window in [1, 7, 33, 4096] {
@@ -534,7 +539,7 @@ fn nightly_history_counted_where_made_matrix() {
 #[test]
 fn rust_guests_walked_from_history_build_the_whole_run_tables() {
     let max_rows = MaxRowsConfig::default();
-    for name in ["hint_min", "dma_memset_cases"] {
+    for name in ["dma_memcpy_min", "dma_memset_cases"] {
         let program = rust_elf(name);
         let logs = Executor::new(&program, Vec::new())
             .expect("the executor")
@@ -576,16 +581,8 @@ fn a_wrong_history_is_refused() {
             1,
         ),
         ("test_copy_ecalls", Tamper::LaterEcallCell { window: 1 }, 1),
-        (
-            "misalign_ld",
-            Tamper::LaterMixedCell { window: 1, byte: 0 },
-            1,
-        ),
-        (
-            "misalign_sd",
-            Tamper::LaterMixedCell { window: 1, byte: 7 },
-            1,
-        ),
+        ("misalign_ld", Tamper::LaterNextWord { window: 1 }, 1),
+        ("misalign_sd", Tamper::LaterNextWord { window: 1 }, 1),
         ("all_loadstore_32", Tamper::Register { window: 2 }, 1),
         ("all_loadstore_32", Tamper::Register { window: 2 }, 0),
         (

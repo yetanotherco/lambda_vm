@@ -1,7 +1,7 @@
 //! Shared AIR and trace utilities.
 //!
 //! This module contains common helper functions used across:
-//! - Integration tests (`src/tests/prove_elfs_tests.rs`)
+//! - The tests under `src/tests/`
 //!
 //! Functions include:
 //! - ELF execution helpers
@@ -149,20 +149,6 @@ pub(crate) fn halted_register_commitment(
     crate::RegisterFiles::halted(elf.entry_point, committed_bytes)
 }
 
-/// REGISTER commitment matching `traces`: INIT `init` and FINI as the REGISTER
-/// trace holds it. This is what a prover commits for its own trace (a non-final
-/// continuation epoch does it honestly; a forged run gets a root the halted
-/// verifier does not recompute).
-#[cfg(test)]
-pub(crate) fn trace_register_commitment(
-    _options: &ProofOptions,
-    init: &[u32],
-    traces: &crate::tables::trace_builder::Traces,
-) -> crate::RegisterFiles {
-    let fini = crate::tables::register::fini_from_trace(&traces.register);
-    crate::RegisterFiles::new(init.to_vec(), fini)
-}
-
 // =============================================================================
 // ELF Execution Helpers
 // =============================================================================
@@ -200,6 +186,76 @@ pub fn run_asm_elf(name: &str) -> (Elf, Vec<Log>, U64HashMap<Instruction>) {
     (elf, result.logs, result.instructions)
 }
 
+/// The tables of a whole run, built by the windowed builder as one window (the
+/// word memory format, in-row registers): what a test that reads or tampers
+/// with one run's tables builds them with.
+#[cfg(test)]
+pub(crate) fn whole_run_traces(
+    program: &Elf,
+    logs: &[Log],
+    max_rows: &crate::tables::MaxRowsConfig,
+) -> Result<crate::tables::trace_builder::Traces, crate::Error> {
+    crate::tables::trace_builder::WindowedTraceBuilder::new(program, &[], max_rows)?.finish(logs)
+}
+
+/// The AIR set of `program`'s word-format trace set `traces`, as the block
+/// prover builds it: [`word_airs`] of the set's counts, CPU heights, output
+/// and pages. What a test pairs a word trace set's tables with.
+#[cfg(test)]
+pub(crate) fn word_trace_airs(
+    program: &Elf,
+    opts: &ProofOptions,
+    traces: &crate::tables::trace_builder::Traces,
+) -> crate::VmAirs {
+    word_airs(
+        program,
+        opts,
+        &traces.table_counts(),
+        crate::cpu_heights_from_traces(traces),
+        &traces.public_output_bytes,
+        traces.word_counts(),
+        &traces.page_configs,
+        &traces.call_counts(),
+    )
+}
+
+/// The block prover's AIR set ([`crate::block_airs`] under the in-row
+/// register format, KECCAK_RND's full byte checks and ECDAS's byte relations)
+/// of a word-format run of `program`: the tables [`crate::VmAirs::new`]
+/// builds for `table_counts` and `cpu_heights`, a PAGE_W table a page of
+/// `page_configs`, `word_counts` tables of each word family and the call
+/// tables `call_counts` states ([`crate::tables::trace_builder::Traces::call_counts`]).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn word_airs(
+    program: &Elf,
+    opts: &ProofOptions,
+    table_counts: &crate::TableCounts,
+    cpu_heights: Vec<usize>,
+    public_output: &[u8],
+    word_counts: [usize; 7],
+    page_configs: &[crate::tables::page::PageConfig],
+    call_counts: &[[u64; 2]],
+) -> crate::VmAirs {
+    let inputs = crate::BlockAirInputs::new(opts, program, cpu_heights, public_output)
+        .expect("the block's inputs");
+    let mut airs = crate::block_airs(
+        program,
+        opts,
+        table_counts,
+        &inputs,
+        crate::tables::keccak_rnd::KeccakRndForm::Full,
+        crate::tables::register::RegisterFormat::InRow,
+        crate::tables::ecdas::EcdasForm::Bytes,
+    );
+    airs.with_word_memory_at(opts, word_counts, page_configs, 0)
+        .expect("the word tables");
+    let calls = crate::call_tables::call_tables_of(call_counts).expect("the call tables");
+    airs.with_call_tables(opts, &calls)
+        .expect("the call tables' AIRs");
+    airs
+}
+
 // =============================================================================
 // Lookup Collection Functions
 // =============================================================================
@@ -226,8 +282,7 @@ pub type LabeledAir = (
     Box<dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>>,
 );
 
-/// The page base used wherever a test needs a concrete PAGE or GLOBAL_MEMORY
-/// AIR.
+/// The page base used wherever a test needs a concrete GLOBAL_MEMORY AIR.
 ///
 /// See [`production_airs`] on why a base has to be pinned at all.
 pub const PAGE_TEST_BASE: u64 = 0x1000;
@@ -251,16 +306,16 @@ pub const EPOCH_TEST_LABEL: u64 = 1;
 /// The last three come from `crate::continuation` and appear in no monolithic
 /// proof. They are not optional extras: a continuation proof is what the
 /// recursion path actually verifies, so a per-table sweep that stops at the
-/// monolithic 25 is complete for a proof shape we do not care about.
+/// monolithic 23 is complete for a proof shape we do not care about.
 ///
-/// # Four of these AIRs are PARAMETERIZED
+/// # Three of these AIRs are PARAMETERIZED
 ///
-/// `PAGE` and `GLOBAL_MEMORY` fold a `page_base` into constant bus terms; the
-/// two `L2G` tables fold an `epoch_label` into constant terms
+/// `GLOBAL_MEMORY` folds a `page_base` into constant bus terms; the two `L2G`
+/// tables fold an `epoch_label` into constant terms
 /// (`BusValue::constant(epoch_label)` and `LinearTerm::Constant(epoch_label-1)`
-/// respectively). Those constants reach the captured IR, so each of these four
-/// has a DIFFERENT constraint program per parameter value — there is no single
-/// "the PAGE program". This list pins one value each
+/// respectively). Those constants reach the captured IR, so each of these
+/// three has a DIFFERENT constraint program per parameter value — there is no
+/// single "the GLOBAL_MEMORY program". This list pins one value each
 /// ([`PAGE_TEST_BASE`], [`EPOCH_TEST_LABEL`]) so the per-table suites have
 /// something concrete to check; anything reasoning about a whole continuation
 /// proof must account for one program per distinct base and per distinct epoch.
@@ -274,22 +329,14 @@ pub fn production_airs(proof_options: &ProofOptions) -> Vec<LabeledAir> {
         ("SHIFT", Box::new(create_shift_air(proof_options))),
         ("EQ", Box::new(create_eq_air(proof_options))),
         ("BYTEWISE", Box::new(create_bytewise_air(proof_options))),
-        ("STORE", Box::new(create_store_air(proof_options))),
         ("CPU32", Box::new(create_cpu32_air(proof_options))),
-        ("MEMW", Box::new(create_memw_air(proof_options))),
-        ("MEMW_A", Box::new(create_memw_aligned_air(proof_options))),
         ("MEMW_R", Box::new(create_memw_register_air(proof_options))),
-        ("LOAD", Box::new(create_load_air(proof_options))),
         ("DECODE", Box::new(create_decode_air(proof_options))),
         ("MUL", Box::new(create_mul_air(proof_options))),
         ("DVRM", Box::new(create_dvrm_air(proof_options))),
         ("BRANCH", Box::new(create_branch_air(proof_options))),
         ("HALT", Box::new(create_halt_air(proof_options))),
         ("COPY", Box::new(create_copy_air(proof_options))),
-        (
-            "PAGE",
-            Box::new(create_page_air(proof_options, PAGE_TEST_BASE)),
-        ),
         ("REGISTER", Box::new(create_register_air(proof_options, 0))),
         ("KECCAK", Box::new(create_keccak_air(proof_options))),
         ("KECCAK_RND", Box::new(create_keccak_rnd_air(proof_options))),
@@ -336,7 +383,7 @@ pub fn create_global_memory_air(
     crate::epoch_air_fixtures::global_memory_air(proof_options, &config, Some([0u8; 32]))
 }
 
-/// The number of production table AIRs [`production_airs`] yields: 28 monolithic
+/// The number of production table AIRs [`production_airs`] yields: 23 monolithic
 /// plus 3 continuation-only.
 ///
 /// Every suite that iterates the list asserts against this. That assert is the
@@ -345,7 +392,7 @@ pub fn create_global_memory_air(
 /// per-table suite at once and silently — which is exactly what happened to the
 /// three continuation tables. Bump it deliberately when a table is genuinely
 /// added or removed.
-pub const NUM_PRODUCTION_AIRS: usize = 31;
+pub const NUM_PRODUCTION_AIRS: usize = 26;
 
 /// TEST-ONLY: the environment word a test's own process carries, the name of
 /// the one test it runs ([`run_test_alone`]).

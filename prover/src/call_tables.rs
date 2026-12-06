@@ -14,7 +14,7 @@
 //!
 //! # What the verifier takes
 //!
-//! [`call_tables_under`] reads the list against the verifier's own constants:
+//! [`call_tables_of`] reads the list against the verifier's own constants:
 //! each id one of [`CallTable::ALL`], the list in increasing order, each kind
 //! with at least one table, at most its cap, and only a kind whose table has
 //! landed in this build ([`CallTable::caps`]). Until a kind's table lands, a
@@ -36,7 +36,7 @@
 //! least one and at most its kind's cap. So one list has one encoding and two
 //! lists never share one: [`parse_statement_words`], the reference reader of the
 //! encoding, accepts exactly the encodings [`statement_words`] makes of the lists
-//! [`call_tables_under`] accepts, and refuses trailing or missing words. The
+//! [`call_tables_of`] accepts, and refuses trailing or missing words. The
 //! verifier never parses statement bytes (it holds the list as the proof states
 //! it and absorbs its encoding); the reader pins that the encoding is
 //! injective. Rules between two kinds' counts ([`KIND_RELATIONS`]) are checked
@@ -53,7 +53,6 @@
 //! lands.
 
 use crate::Error;
-use crate::tables::fused_memory::MemoryFormat;
 use crate::tables::{arith256, arith256_div, arith256_wide};
 
 /// The word a block statement under the word memory format absorbs right after
@@ -176,7 +175,7 @@ impl CallTable {
     }
 
     /// The kind's caps once its table has landed in this build; `None` until
-    /// then, and a statement naming it is refused ([`call_tables_under`]).
+    /// then, and a statement naming it is refused ([`call_tables_of`]).
     /// Each kind's table sets its own when it lands.
     pub const fn caps(self) -> Option<CallCaps> {
         use crate::tables::sha256::{
@@ -294,7 +293,7 @@ const _: () = assert!(
 );
 
 /// A rule between two kinds' table counts, checked by the verifier on every
-/// list it takes ([`call_tables_under`]), after each kind's own rules.
+/// list it takes ([`call_tables_of`]), after each kind's own rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KindRelation {
     /// `table` holds exactly one table when `of` holds any, none otherwise:
@@ -322,7 +321,7 @@ pub const KIND_RELATIONS: &[KindRelation] = &[
     },
 ];
 
-/// Refuses, by name, a list (as [`call_tables_under`] read it) that breaks one
+/// Refuses, by name, a list (as [`call_tables_of`] read it) that breaks one
 /// of `relations`.
 pub(crate) fn check_kind_relations(
     tables: &[(CallTable, usize)],
@@ -408,7 +407,7 @@ pub(crate) type StandInName = fn(CallTable, usize) -> String;
 thread_local! {
     /// Test only: on this thread, a kind whose table has not landed is taken
     /// as if it had, at a cap of one table of `2^21` rows, and its AIR is a
-    /// stand-in ([`stand_in_air`]): [`call_tables_under`]'s landed rule taken
+    /// stand-in ([`stand_in_air`]): [`call_tables_of`]'s landed rule taken
     /// out, a control mutant.
     pub(crate) static CALL_TABLES_UNCHECKED: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
@@ -439,29 +438,13 @@ pub(crate) fn caps_of(kind: CallTable) -> Option<CallCaps> {
 }
 
 /// The call tables a block statement states, `stated` as its pairs
-/// `[id, tables]`, read under the verifier's `memory` format: under the word
-/// memory format each kind and its number of tables, in increasing order of
-/// id; under any other format none, and any stated kind is refused (the
-/// statement absorbs none there). Refuses, by name: more kinds than this build
+/// `[id, tables]`: each kind and its number of tables, in increasing order of
+/// id. Refuses, by name: more kinds than this build
 /// knows, an id it does not know, a list out of increasing order or naming a
 /// kind twice, a kind stated with no table, a kind whose table has not landed,
 /// more tables of a kind than its cap, and a list that breaks a rule between
 /// kinds ([`KIND_RELATIONS`]).
-pub fn call_tables_under(
-    memory: MemoryFormat,
-    stated: &[[u64; 2]],
-) -> Result<Vec<(CallTable, usize)>, Error> {
-    if memory != MemoryFormat::Words {
-        return if stated.is_empty() {
-            Ok(Vec::new())
-        } else {
-            // Before any bound on the proof's list, report only its length.
-            Err(Error::InvalidTableCounts(format!(
-                "the {memory:?} memory format states no call table, not a list of {}",
-                stated.len()
-            )))
-        };
-    }
+pub fn call_tables_of(stated: &[[u64; 2]]) -> Result<Vec<(CallTable, usize)>, Error> {
     if stated.len() > CallTable::ALL.len() {
         return Err(Error::InvalidTableCounts(format!(
             "the statement states {} call-table kinds, this build knows {}",
@@ -527,7 +510,7 @@ pub fn statement_bytes(stated: &[[u64; 2]]) -> Vec<u8> {
 
 /// The reference reader of the encoding: the list `words` encodes (all of
 /// them, [`CALL_TABLES_WORD`] first), read as the word memory format's
-/// verifier reads a stated list ([`call_tables_under`]). Refuses, by name, a
+/// verifier reads a stated list ([`call_tables_of`]). Refuses, by name, a
 /// first word that is not [`CALL_TABLES_WORD`], more kinds than this build
 /// knows, and words missing or left over after the `K` pairs.
 pub fn parse_statement_words(words: &[u64]) -> Result<Vec<(CallTable, usize)>, Error> {
@@ -557,7 +540,7 @@ pub fn parse_statement_words(words: &[u64]) -> Result<Vec<(CallTable, usize)>, E
         ));
     }
     let stated: Vec<[u64; 2]> = pairs.chunks_exact(2).map(|p| [p[0], p[1]]).collect();
-    call_tables_under(MemoryFormat::Words, &stated)
+    call_tables_of(&stated)
 }
 
 /// [`parse_statement_words`] over bytes: refuses a length that is no whole

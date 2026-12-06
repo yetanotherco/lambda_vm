@@ -358,9 +358,6 @@ pub struct WhirBlockPlan {
     commit_labels: Option<Vec<usize>>,
     /// How the leaves check each chain's queries: the format's.
     leaf_query: LeafQuery,
-    /// The block's memory format, the verifier's: which family a page table's
-    /// preprocessed columns are (PAGE's, or PAGE_W's under the word format).
-    memory: crate::tables::fused_memory::MemoryFormat,
     /// Whether a leaf's bus share is `p · (1/q)` ([`emit_share`]): the
     /// process's knob for a prover ([`share_inverse`]), always on for the
     /// pinned verifier.
@@ -646,15 +643,9 @@ impl WhirBlockPlan {
         lap(1);
         let elf_digest = crate::statement::elf_digest(elf_bytes);
         let tag = crate::block_whir::block_format_tag(format);
-        let statement_bytes =
-            block_statement_bytes(statement, &tag, &elf_digest, &frame.config, format.memory);
-        let statement_calls = crate::block_whir::block_statement_calls(
-            statement,
-            &tag,
-            elf_bytes,
-            &frame.config,
-            format.memory,
-        )?;
+        let statement_bytes = block_statement_bytes(statement, &tag, &elf_digest, &frame.config);
+        let statement_calls =
+            crate::block_whir::block_statement_calls(statement, &tag, elf_bytes, &frame.config)?;
         let groups: Vec<Vec<usize>> = statement
             .groups
             .iter()
@@ -900,7 +891,6 @@ impl WhirBlockPlan {
             partition,
             commit_labels: None,
             leaf_query: format.leaf_query,
-            memory: format.memory,
             share_inverse,
             id,
             local,
@@ -1776,8 +1766,7 @@ pub(crate) fn tight_public_words(
 
 /// The levels verifier's presets: [`BlockFormat::pinned_with`] `group`
 /// with the named choices set (the GKR packing through
-/// [`BlockFormat::with_pack`], the memory format through
-/// [`BlockFormat::with_memory`], the page runs through
+/// [`BlockFormat::with_pack`], the page runs through
 /// [`BlockFormat::with_page_run`]), the coset order refused under a base whose
 /// trees do not take it and one tree a run refused under the natural order
 /// ([`crate::zf_format::ZfFormat::check_trees`]), whatever the two were set to.
@@ -1790,12 +1779,10 @@ pub(crate) fn verifier_presets_at(
     trees: multilinear::whir_chain::Round0Trees,
     leaf_query: LeafQuery,
     pack: multilinear::whir_chain::GkrPack,
-    memory: crate::tables::fused_memory::MemoryFormat,
     page_run_log2: u8,
 ) -> Result<VerifierPresets, String> {
     let mut format = BlockFormat::pinned_with(group)
         .with_pack(pack)
-        .with_memory(memory)
         .with_page_run(page_run_log2);
     format.zf.whir_blowup = blowup.factor();
     format.zf.whir_leaves = leaves;
@@ -2257,54 +2244,36 @@ macro_rules! route_fault {
     }};
 }
 
-/// The name of every PAGE table (`PAGE:0x<base>`).
-const PAGE_NAME_PREFIX: &str = "PAGE:";
-
-/// A page table's preprocessed columns, as the leaf checks them, under the
-/// block's memory format: PAGE's under the split format (OFFSET
-/// and INIT, a byte a row, `2^18` rows), PAGE_W's under the word format
+/// A page table's preprocessed columns, as the leaf checks them: PAGE_W's
 /// (OFFSET and the initial word's four 16-bit halves, a word a row, `2^15`
 /// rows); OFFSET alone on a private-input page, whose INIT is committed.
 ///
-/// The family is the VERIFIER's memory format, never the proof's; the table's
-/// name must be that family's, which the frame built, so a page table of the
-/// other family is a plan nobody derived and is refused, never emitted.
+/// The table's name must be PAGE_W's, which the frame built, so a page table
+/// of another family is a plan nobody derived and is refused, never emitted.
 fn page_columns(
-    memory: crate::tables::fused_memory::MemoryFormat,
     config: &crate::tables::page::PageConfig,
     name: &str,
 ) -> Result<Vec<Vec<FE>>, String> {
-    use crate::tables::fused_memory::MemoryFormat;
     let private = config.is_private_input != route_fault!(PrivateRouteSwapped);
-    let words = (memory == MemoryFormat::Words) != route_fault!(OtherPageFamily);
-    let prefix = if words {
-        crate::tables::page_w::NAME_PREFIX
-    } else {
-        PAGE_NAME_PREFIX
-    };
-    // Off under the family mutant alone, so its run reaches the checks after.
-    if !name.starts_with(prefix) && !route_fault!(OtherPageFamily) {
+    let prefix = crate::tables::page_w::NAME_PREFIX;
+    if !name.starts_with(prefix) {
         return Err(format!(
-            "page table {name} under the {memory:?} memory format: its pages are {prefix} tables"
+            "page table {name} under the Words memory format: its pages are {prefix} tables"
         ));
     }
-    Ok(match (words, private) {
-        (true, true) => vec![crate::tables::page_w::offset_column()],
-        (true, false) => crate::tables::page_w::preprocessed_columns(config),
-        (false, true) => vec![crate::tables::page::offset_column()],
-        (false, false) => crate::tables::page::preprocessed_columns(config),
+    Ok(if private {
+        vec![crate::tables::page_w::offset_column()]
+    } else {
+        crate::tables::page_w::preprocessed_columns(config)
     })
 }
 
 /// A page table's preprocessed columns, as the leaf checks them: a page's
-/// ([`page_columns`] of its config), or under the word memory format's page
-/// runs a block's, `OFFSET` alone at the block's height (a zero block has no
-/// `INIT`; a private block's is committed). A block's table must be named
-/// for its class, base and pages, as the frame cut it, so a route never
-/// takes another table's block; a block under another memory format is a
-/// plan nobody derived.
+/// ([`page_columns`] of its config), or under page runs a block's, `OFFSET`
+/// alone at the block's height (a zero block has no `INIT`; a private block's
+/// is committed). A block's table must be named for its class, base and
+/// pages, as the frame cut it, so a route never takes another table's block.
 fn page_table_columns(
-    memory: crate::tables::fused_memory::MemoryFormat,
     page: &crate::tables::page_w::PageTable,
     configs: &[crate::tables::page::PageConfig],
     name: &str,
@@ -2314,12 +2283,7 @@ fn page_table_columns(
         let config = configs
             .get(page.first)
             .ok_or_else(|| format!("page table {name} is past the page list"))?;
-        return page_columns(memory, config, name);
-    }
-    if memory != crate::tables::fused_memory::MemoryFormat::Words {
-        return Err(format!(
-            "page table {name}: a page block under the {memory:?} memory format, which has none"
-        ));
+        return page_columns(config, name);
     }
     if name != page.name() && !route_fault!(OtherPageKind) {
         return Err(format!(
@@ -2423,8 +2387,7 @@ fn route_for(
             return Ok(Route::None);
         }
         let page = &plan.frame.page_tables[table - first_page];
-        return page_table_columns(plan.memory, page, &plan.frame.page_configs, air.name())
-            .map(Route::Page);
+        return page_table_columns(page, &plan.frame.page_configs, air.name()).map(Route::Page);
     }
     // A LOCAL_BYTES table — every table from the frame's local base on, which
     // the frame holds to LOCAL_BYTES at 2^16 rows — by its closed form, by
@@ -3925,9 +3888,6 @@ pub(crate) mod route_faults {
         NoHeightCheck = 2,
         /// A private-input page takes an ELF page's route, and the reverse.
         PrivateRouteSwapped = 4,
-        /// A page table takes the other memory format's page columns (PAGE's
-        /// for PAGE_W, PAGE_W's for PAGE), its name unchecked.
-        OtherPageFamily = 8,
         /// A prepared opening settles one column fewer than it covers.
         SettleOneFewer = 16,
         /// A page table's columns are checked by nothing (its route checks

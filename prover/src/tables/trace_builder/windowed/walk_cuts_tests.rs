@@ -21,8 +21,6 @@ use super::{LogSource, WalkCounts, WalkedWindow, WindowedTraceBuilder, walk_wind
 use crate::Error;
 use crate::tables::MaxRowsConfig;
 use crate::tables::decode::DecodeTable;
-use crate::tables::fused_memory::MemoryFormat;
-use crate::tables::memw_aligned::MemwAlignedOrder;
 use crate::tables::register::RegisterFormat;
 use crate::tables::trace_builder::walk_cuts::each_part_and_all;
 use crate::tests::windowed_builder_tests::{run, same_traces};
@@ -32,9 +30,7 @@ const FOUR_PARTS: &str = "prescan,const,one-loop,slots";
 /// How a window is walked: its formats and batch.
 #[derive(Clone, Copy)]
 struct Shape {
-    order: MemwAlignedOrder,
     format: RegisterFormat,
-    memory: MemoryFormat,
     batch: usize,
 }
 
@@ -65,9 +61,7 @@ fn walked(
     };
     let walked = walk_window(
         decode,
-        shape.order,
         shape.format,
-        shape.memory,
         false,
         shape.batch,
         false.into(),
@@ -92,22 +86,13 @@ fn windows(
     program: &Elf,
     input: &[u8],
     window: usize,
-    words: bool,
 ) -> Vec<(usize, Vec<Log>, Arc<WindowHistory>)> {
     let mut fast = FastExecutor::new(program, input.to_vec()).expect("the fast engine");
-    if words {
-        fast.enable_word_history().expect("the word history");
-    } else {
-        fast.enable_history().expect("history mode");
-    }
+    fast.enable_word_history().expect("the word history");
     let mut out = Vec::new();
     let mut first = 0usize;
     loop {
-        let next = if words {
-            fast.resume_word_history(window)
-        } else {
-            fast.resume_history(window)
-        };
+        let next = fast.resume_word_history(window);
         let Some((logs, history)) = next.expect("the run") else {
             break;
         };
@@ -144,12 +129,12 @@ fn cuts_are_todays(name: &str, program: &Elf, input: &[u8], window: usize, shape
         .iter()
         .map(|_| (0..=arms.len()).map(|_| WalkSizes::default()).collect())
         .collect();
-    let windows = windows(program, input, window, shape.memory == MemoryFormat::Words);
+    let windows = windows(program, input, window);
     for (k, (first, logs, history)) in windows.iter().enumerate() {
         for (l, &level) in levels.iter().enumerate() {
             let what = format!(
-                "{name}/{window}/{}/{:?}/{:?}/{:?} window {k} level {level:?}",
-                shape.batch, shape.order, shape.format, shape.memory
+                "{name}/{window}/{}/{:?} window {k} level {level:?}",
+                shape.batch, shape.format
             );
             let (today, refused) = walked(
                 &decode,
@@ -216,23 +201,18 @@ fn cuts_are_todays(name: &str, program: &Elf, input: &[u8], window: usize, shape
     windows.len()
 }
 
-fn split_shape(order: MemwAlignedOrder, format: RegisterFormat, batch: usize) -> Shape {
-    Shape {
-        order,
-        format,
-        memory: MemoryFormat::Split,
-        batch,
-    }
+fn shape(format: RegisterFormat, batch: usize) -> Shape {
+    Shape { format, batch }
 }
 
 /// ★ Every asm program and Rust guest, and an ethrex fixture, at windows from
-/// a few cycles to many, batches that cross them, both register formats and
-/// the word memory format: each cut alone and every cut emit the walk's
+/// a few cycles to many, batches that cross them, under the word memory
+/// format: each cut alone and every cut emit the walk's
 /// lists, routing and counts.
 mod the_walk_cuts_emit_today_s_lists {
     use super::*;
 
-    fn asm_split_memory(cases: &[(usize, Shape)]) -> usize {
+    fn asm_programs(cases: &[(usize, Shape)]) -> usize {
         let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
         let mut windows = 0;
         for name in PROGRAMS {
@@ -246,36 +226,20 @@ mod the_walk_cuts_emit_today_s_lists {
 
     #[test]
     #[ignore = "nightly trace-builder equivalence matrix"]
-    fn nightly_asm_split_memory_short_windows() {
-        let windows = asm_split_memory(&[
-            (
-                7,
-                split_shape(MemwAlignedOrder::Limbs, RegisterFormat::InRow, 3),
-            ),
-            (
-                33,
-                split_shape(MemwAlignedOrder::Lt, RegisterFormat::InRow, 2048),
-            ),
-            (
-                33,
-                split_shape(MemwAlignedOrder::Limbs, RegisterFormat::Tokens32, 7),
-            ),
+    fn nightly_asm_short_windows() {
+        let windows = asm_programs(&[
+            (7, shape(RegisterFormat::InRow, 3)),
+            (33, shape(RegisterFormat::InRow, 2048)),
         ]);
         assert!(windows > 1000, "{windows} windows compared");
     }
 
     #[test]
     #[ignore = "nightly trace-builder equivalence matrix"]
-    fn nightly_asm_split_memory_long_windows() {
-        asm_split_memory(&[
-            (
-                4096,
-                split_shape(MemwAlignedOrder::Limbs, RegisterFormat::InRow, 5),
-            ),
-            (
-                4096,
-                split_shape(MemwAlignedOrder::Limbs, RegisterFormat::InRow, 2048),
-            ),
+    fn nightly_asm_long_windows() {
+        asm_programs(&[
+            (4096, shape(RegisterFormat::InRow, 5)),
+            (4096, shape(RegisterFormat::InRow, 2048)),
         ]);
     }
 
@@ -285,13 +249,7 @@ mod the_walk_cuts_emit_today_s_lists {
         let mut windows = 0;
         for name in RUST_GUESTS {
             let program = rust_elf(name);
-            windows += cuts_are_todays(
-                name,
-                &program,
-                &[],
-                4096,
-                split_shape(MemwAlignedOrder::Limbs, RegisterFormat::InRow, 7),
-            );
+            windows += cuts_are_todays(name, &program, &[], 4096, shape(RegisterFormat::InRow, 7));
         }
         assert!(windows > 0, "compared Rust guest windows");
     }
@@ -310,9 +268,7 @@ mod the_walk_cuts_emit_today_s_lists {
                     &[],
                     window,
                     Shape {
-                        order: MemwAlignedOrder::Limbs,
                         format: RegisterFormat::InRow,
-                        memory: MemoryFormat::Words,
                         batch,
                     },
                 );
@@ -331,9 +287,7 @@ mod the_walk_cuts_emit_today_s_lists {
             &input,
             1 << 16,
             Shape {
-                order: MemwAlignedOrder::Limbs,
                 format: RegisterFormat::InRow,
-                memory: MemoryFormat::Words,
                 batch: 2048,
             },
         );
@@ -393,7 +347,7 @@ fn check_word_memory_tables(
             window,
             walkers,
             (2, cuts),
-            (RegisterFormat::InRow, MemoryFormat::Words),
+            RegisterFormat::InRow,
         )
     };
     let (want, want_order) = build(1, four_parts);
@@ -423,12 +377,10 @@ fn a_halting_cycle_before_the_last_window_is_refused_with_or_without_the_prescan
     let decode = Arc::clone(&builder.decode);
     drop(builder);
     let shape = Shape {
-        order: MemwAlignedOrder::Limbs,
         format: RegisterFormat::InRow,
-        memory: MemoryFormat::Split,
         batch: 3,
     };
-    let (first, logs, history) = windows(&program, &[], 7, false)
+    let (first, logs, history) = windows(&program, &[], 7)
         .into_iter()
         .nth(1)
         .expect("a second window before the last");
@@ -498,19 +450,19 @@ fn assert_walk_cuts_build_the_same_tables(
 
 #[test]
 fn walk_cuts_build_the_same_tables_in_each_register_format() {
-    for format in [RegisterFormat::InRow, RegisterFormat::Tokens32] {
-        assert_walk_cuts_build_the_same_tables(format, 7, &["test_keccak_multi"]);
-    }
+    // The word walk takes the in-row register format alone.
+    let format = RegisterFormat::InRow;
+    assert_walk_cuts_build_the_same_tables(format, 7, &["test_keccak256"]);
 }
 
 #[test]
 #[ignore = "nightly trace-builder equivalence matrix"]
 fn nightly_walk_cuts_table_matrix() {
-    for format in [RegisterFormat::InRow, RegisterFormat::Tokens32] {
-        for window in [7, 4096] {
-            assert_walk_cuts_build_the_same_tables(format, window, &PROGRAMS[..7]);
-            assert_walk_cuts_build_the_same_tables(format, window, &PROGRAMS[7..]);
-        }
+    // The word walk takes the in-row register format alone.
+    let format = RegisterFormat::InRow;
+    for window in [7, 4096] {
+        assert_walk_cuts_build_the_same_tables(format, window, &PROGRAMS[..7]);
+        assert_walk_cuts_build_the_same_tables(format, window, &PROGRAMS[7..]);
     }
 }
 
@@ -604,9 +556,8 @@ fn rows_sized_reuses_seven_buffers_for_an_equal_window_and_can_grow() {
         );
     };
     let cycles = 8192;
-    let window = |sizes: &WalkSizes, sized| {
-        WalkOutputs::for_walk_sized(cycles, false, sizes, sized, MemwAlignedOrder::Limbs)
-    };
+    let window =
+        |sizes: &WalkSizes, sized| WalkOutputs::for_walk_sized(cycles, false, sizes, sized);
     let mut first = window(&WalkSizes::default(), true);
     assert_eq!(first.word_rows.heap_bytes(), 0);
     fill(&mut first.word_rows, 1usize);

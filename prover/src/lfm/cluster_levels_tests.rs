@@ -1817,16 +1817,15 @@ fn ecrec_options() -> BlockOptions {
 }
 
 /// test_ecrec's base cut at [`ECREC_CUTS`] by the one-process range
-/// reference under `memory`, its ECREC tables tampered so (`None`: honest),
+/// reference under the default format, its ECREC tables tampered so (`None`: honest),
 /// and its block verifier's verdict with `checks` (a refusal's reason, or an
 /// error before the checks). The caller holds the ECREC forgery lock.
 fn ecrec_base_verdict(
-    memory: crate::tables::fused_memory::MemoryFormat,
     tamper: Option<crate::block_whir::EcrecTamper>,
     checks: &[VerifierChecks],
 ) -> Vec<Result<(), String>> {
     let elf = crate::test_utils::asm_elf_bytes(ECREC_PROGRAM);
-    let format = crate::block_whir::BlockFormat::DEFAULT.with_memory(memory);
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
     let previous = crate::block_whir::ECREC_TAMPER.with(|t| t.replace(tamper));
     // The default block verifier reads each group under its place: the base
@@ -1911,14 +1910,8 @@ const ECREC_PROGRAM: &str = "test_ecrec";
 #[ignore = "GPU tier: a two-range base of test_ecrec"]
 fn two_ecrec_tables_from_two_ranges_verify() {
     let _free = crate::tables::trace_builder::ecrec_forge_free();
-    assert_eq!(
-        ecrec_base_verdict(SPLIT, None, &[VerifierChecks::ALL]),
-        [Ok(())]
-    );
+    assert_eq!(ecrec_base_verdict(None, &[VerifierChecks::ALL]), [Ok(())]);
 }
-
-const SPLIT: crate::tables::fused_memory::MemoryFormat =
-    crate::tables::fused_memory::MemoryFormat::Split;
 
 /// ★ A bn254 run cut into two ranges, each holding calls
 /// (`bn_chain_crosses_shard_and_cluster`, its cluster half): test_bn254_mul
@@ -1960,20 +1953,17 @@ fn bn254_calls_in_two_ranges_verify() {
     );
 }
 
-/// A tamper of the two-range ECREC layout under `memory`, proved over:
+/// A tamper of the two-range ECREC layout, proved over:
 /// refused by the full verifier, and accepted with the bus balance switched
 /// off, so that check is what refuses it (each group's local balance holds
 /// either way).
-fn refused_ecrec_tamper(
-    memory: crate::tables::fused_memory::MemoryFormat,
-    tamper: crate::block_whir::EcrecTamper,
-) {
+fn refused_ecrec_tamper(tamper: crate::block_whir::EcrecTamper) {
     let unbalanced = VerifierChecks {
         balance: false,
         ..VerifierChecks::ALL
     };
-    let verdicts = ecrec_base_verdict(memory, Some(tamper), &[VerifierChecks::ALL, unbalanced]);
-    println!("ECREC TAMPER {memory:?} {tamper:?}: {verdicts:?}");
+    let verdicts = ecrec_base_verdict(Some(tamper), &[VerifierChecks::ALL, unbalanced]);
+    println!("ECREC TAMPER {tamper:?}: {verdicts:?}");
     assert_eq!(
         verdicts[0],
         Err("refused: Proof(BusImbalance)".to_string()),
@@ -1992,16 +1982,7 @@ fn refused_ecrec_tamper(
 #[ignore = "GPU tier: a two-range base of test_ecrec"]
 fn an_ecrec_call_with_its_row_dropped_is_refused() {
     let _free = crate::tables::trace_builder::ecrec_forge_free();
-    refused_ecrec_tamper(SPLIT, crate::block_whir::EcrecTamper::DropRow);
-}
-
-/// ★ A call with a row in both ECREC tables (the first range's row copied
-/// into the second's padding) is refused.
-#[test]
-#[ignore = "GPU tier: a two-range base of test_ecrec"]
-fn an_ecrec_row_in_both_tables_is_refused() {
-    let _free = crate::tables::trace_builder::ecrec_forge_free();
-    refused_ecrec_tamper(SPLIT, crate::block_whir::EcrecTamper::RowInBoth);
+    refused_ecrec_tamper(crate::block_whir::EcrecTamper::DropRow);
 }
 
 /// ★ A wrong key in the second ECREC table (a call's row keyed one CPU step
@@ -2010,7 +1991,7 @@ fn an_ecrec_row_in_both_tables_is_refused() {
 #[ignore = "GPU tier: a two-range base of test_ecrec"]
 fn a_wrong_key_in_the_second_ecrec_table_is_refused() {
     let _free = crate::tables::trace_builder::ecrec_forge_free();
-    refused_ecrec_tamper(SPLIT, crate::block_whir::EcrecTamper::WrongKey);
+    refused_ecrec_tamper(crate::block_whir::EcrecTamper::WrongKey);
 }
 
 /// ★ The control of the forged-ECREC refusals on the range levels: test_ecrec
@@ -2048,8 +2029,7 @@ fn test_ecrec_range_levels_at_the_ecrec_cuts_verify() {
 
 /// ★ A forged second ECREC table: its first call row states another
 /// recovered key.
-/// - The default block verifier refuses the base under either memory format
-///   at its constraint check (`BatchMismatch`); with that check off, the bus
+/// - The default block verifier refuses the base at its constraint check (`BatchMismatch`); with that check off, the bus
 ///   balance refuses it (the key is written to memory and received on
 ///   ECDAS); with both off it is accepted. So those two checks refuse it.
 /// - The range levels: leaf 0 executes over the forged base, and leaf 1, the
@@ -2071,21 +2051,19 @@ fn a_wrong_recovered_key_in_the_second_ecrec_table_is_refused() {
         balance: false,
         ..unconstrained
     };
-    for memory in [SPLIT, crate::tables::fused_memory::MemoryFormat::Words] {
+    {
         let verdicts = ecrec_base_verdict(
-            memory,
             Some(tamper),
             &[VerifierChecks::ALL, unconstrained, unchecked],
         );
-        println!("ECREC TAMPER {memory:?} {tamper:?}: {verdicts:?}");
+        println!("ECREC TAMPER {tamper:?}: {verdicts:?}");
         assert_eq!(
             verdicts,
             [
                 Err("refused: Proof(BatchMismatch)".to_string()),
                 Err("refused: Proof(BusImbalance)".to_string()),
                 Ok(()),
-            ],
-            "{memory:?}"
+            ]
         );
     }
     let (elf, base, plan) = ecrec_range_block(Some(tamper));
@@ -2120,10 +2098,7 @@ fn a_wrong_recovered_key_in_the_second_ecrec_table_is_refused() {
 #[ignore = "GPU tier: a two-range base of test_ecrec"]
 fn an_ecrec_w_row_in_both_tables_is_refused() {
     let _free = crate::tables::trace_builder::ecrec_forge_free();
-    refused_ecrec_tamper(
-        crate::tables::fused_memory::MemoryFormat::Words,
-        crate::block_whir::EcrecTamper::RowInBoth,
-    );
+    refused_ecrec_tamper(crate::block_whir::EcrecTamper::RowInBoth);
 }
 
 const CALLS_PROGRAM: &str = "calls_in_two_ranges";
@@ -2526,7 +2501,6 @@ fn range_and_default_readers_refuse_other_versions_before_derivation() {
 }
 
 fn a_join_with_either_format_pin_changed_is_refused() {
-    use crate::tables::fused_memory::MemoryFormat;
     let f = fixture();
     let new = crate::block_whir::BlockFormat::DEFAULT;
     let proof = join_proof();
@@ -2538,16 +2512,11 @@ fn a_join_with_either_format_pin_changed_is_refused() {
         )
     };
     verdict(&new).expect("the join verifies under the range format");
-    for format in [
-        BlockFormat {
-            memory: MemoryFormat::Split,
-            ..new
-        },
-        BlockFormat {
+    {
+        let format = BlockFormat {
             b3_rounds: crate::block_whir::B3Rounds::Fri,
             ..new
-        },
-    ] {
+        };
         assert!(verdict(&format).is_err(), "accepted under {format:?}");
     }
 }

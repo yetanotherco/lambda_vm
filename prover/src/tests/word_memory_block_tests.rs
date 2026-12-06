@@ -1,18 +1,11 @@
-//! The word memory format on blocks. Its proof field
-//! (`BlockWhirProof::word_memory`): a split and a fused proof are the bytes
-//! before the field then its seven zero counts; any nonzero count on a split
-//! or fused proof is refused (and verifies with the refusal taken out, so the
-//! rule is what refuses it); a split or fused proof does not verify under the
-//! word format. Its proofs: chip-free runs prove and verify under it (and not
-//! under the split or fused format), their word tables the ones the walk
-//! counts; a word row moved later is refused by the bus balance alone; a
+//! The word memory format on blocks. Its proofs: chip-free runs prove and
+//! verify under it, their word tables the ones the walk counts; a word row moved later is refused by the bus balance alone; a
 //! hand-built proof stating a chip's table is refused by the chip rule alone.
 //! Runs that call the COPY chip (memcpy and memmove, memset, the commit
 //! syscall) prove and verify under it, COPY's tables COPY_W's and MEMW_W
 //! taking their word accesses; a COPY_W row moved later is refused by the
 //! bus balance alone. Runs that call keccak256 and ECREC prove and verify
-//! under it. A forger's block under the 32-bit register tokens is refused
-//! by the retired-table rule alone; PAGE_W's preprocessed columns, private
+//! under it. PAGE_W's preprocessed columns, private
 //! pages and the prepared tables' dense arm hold on real proofs; word
 //! families cut into several tables prove.
 //! The proving tests run where a block can be proved (the box's lib run and
@@ -21,21 +14,18 @@
 //! `tables::trace_builder::word_walk_tests`'.
 
 use crate::block_whir::{
-    self, BlockFormat, BlockWhirProof, CHIP_COUNTS_UNCHECKED, Deviations, WORD_COUNTS_UNCHECKED,
-    prove_block_whir_with, verify_block_whir,
+    self, BlockFormat, BlockWhirProof, CHIP_COUNTS_UNCHECKED, Deviations, prove_block_whir_with,
+    verify_block_whir,
 };
 use crate::tables::MaxRowsConfig;
-use crate::tables::fused_memory::MemoryFormat;
 use crate::test_utils::asm_elf_bytes;
 use stark::multilinear_table::batched::VerifierChecks;
 use stark::proof::options::ProofOptions;
 
-/// The production format with `memory`'s loads and stores, its pages one
-/// table a page (the page-run tests below name their runs).
-fn format(memory: MemoryFormat) -> BlockFormat {
-    BlockFormat::production()
-        .with_memory(memory)
-        .with_page_run(0)
+/// The production format, its pages one table a page (the page-run tests
+/// below name their runs).
+fn format() -> BlockFormat {
+    BlockFormat::production().with_page_run(0)
 }
 
 /// `elf` proved as a streamed block under `format`.
@@ -55,168 +45,6 @@ fn prove(elf: &[u8], format: &BlockFormat) -> BlockWhirProof {
 
 fn verifies(proof: &BlockWhirProof, elf: &[u8], format: &BlockFormat) -> bool {
     verify_block_whir(proof, elf, &ProofOptions::default_test_options(), format).unwrap_or(false)
-}
-
-/// [`BlockWhirProof`] as it was before the word memory format: every field
-/// but the last, in its order.
-#[derive(rkyv::Archive, rkyv::Serialize)]
-struct BeforeWords {
-    proof: stark::multilinear_table::MultiProof<crate::test_utils::F, crate::test_utils::E>,
-    table_num_vars: Vec<u8>,
-    runtime_page_ranges: Vec<crate::RuntimePageRange>,
-    table_counts: crate::TableCounts,
-    public_output: Vec<u8>,
-    num_private_input_pages: usize,
-    groups: Vec<Vec<u32>>,
-    prepared:
-        Vec<multilinear::stacked_eval::StackedProof<crate::test_utils::F, crate::test_utils::E>>,
-    argues: Vec<stark::multilinear_table::BatchedArgue<crate::test_utils::E>>,
-    commit_ood: Vec<math::field::element::FieldElement<crate::test_utils::E>>,
-    fused_memory: [u64; 2],
-}
-
-impl BeforeWords {
-    fn of(proof: &BlockWhirProof) -> Self {
-        let p = proof.clone();
-        Self {
-            proof: p.proof,
-            table_num_vars: p.table_num_vars,
-            runtime_page_ranges: p.runtime_page_ranges,
-            table_counts: p.table_counts,
-            public_output: p.public_output,
-            num_private_input_pages: p.num_private_input_pages,
-            groups: p.groups,
-            prepared: p.prepared,
-            argues: p.argues,
-            commit_ood: p.commit_ood,
-            fused_memory: p.fused_memory,
-        }
-    }
-}
-
-/// Each proof covers the word-count wire layout and its cross-format refusal.
-mod split_and_fused_block_proofs {
-    use super::MemoryFormat;
-
-    macro_rules! cases {
-        ($name:ident) => {
-            mod $name {
-                #[test]
-                fn split() {
-                    super::super::assert_split_or_fused_block(
-                        stringify!($name),
-                        super::MemoryFormat::Split,
-                    );
-                }
-            }
-        };
-    }
-
-    cases!(fused_mem_cases);
-    cases!(test_commit_split);
-    cases!(test_keccak256);
-    cases!(test_ecrec);
-}
-
-fn assert_split_or_fused_block(name: &str, memory: MemoryFormat) {
-    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
-    let elf = asm_elf_bytes(name);
-    let f = format(memory);
-    let proof = prove(&elf, &f);
-    assert_split_or_fused_wire_bytes(name, memory, &proof);
-    assert!(verifies(&proof, &elf, &f), "{name} {memory:?}");
-    if name == "fused_mem_cases" {
-        assert_unbound_word_counts_refused(&proof, &elf, &f);
-    }
-    let refused = verify_block_whir(
-        &proof,
-        &elf,
-        &ProofOptions::default_test_options(),
-        &format(MemoryFormat::Words),
-    );
-    let why = match (name, memory) {
-        ("fused_mem_cases", MemoryFormat::Split) => "states no LOAD table",
-        _ => "the word memory format states no",
-    };
-    assert!(
-        matches!(&refused, Err(crate::Error::InvalidTableCounts(w)) if w.contains(why)),
-        "{name} {memory:?}: {refused:?}"
-    );
-}
-
-/// The split or fused proof appends 56 zero bytes of word counts to the
-/// previous wire format, then the call tables' list head (none stated).
-/// Moving a group index changes the prefix.
-fn assert_split_or_fused_wire_bytes(name: &str, memory: MemoryFormat, proof: &BlockWhirProof) {
-    if name != "fused_mem_cases" {
-        let c = &proof.table_counts;
-        assert!(
-            c.copy + c.keccak + c.ecrec > 0,
-            "{name}: COPY, KECCAK or ECREC tables, the chips' own"
-        );
-    }
-    assert_eq!(proof.word_memory, [0; 7], "{memory:?}");
-    let all = rkyv::to_bytes::<rkyv::rancor::Error>(proof).expect("serialize");
-    let now = crate::tests::block_whir_tests::before_call_tables(proof, &all)
-        .unwrap_or_else(|| panic!("{memory:?}: no call table stated"));
-    let before = rkyv::to_bytes::<rkyv::rancor::Error>(&BeforeWords::of(proof)).expect("serialize");
-    assert_eq!(now.len(), before.len() + 56, "{memory:?}: 56 bytes after");
-    assert_eq!(
-        &now[..before.len()],
-        &before[..],
-        "{memory:?}: the bytes before"
-    );
-    assert_eq!(
-        &now[before.len()..],
-        &[0u8; 56],
-        "{memory:?}: the counts, zero"
-    );
-    // The comparison's mutant: a proof with one byte moved before the
-    // counts is not the struct before them, the counts still zero.
-    let mut moved = proof.clone();
-    moved.groups[0][0] ^= 1;
-    let moved_all = rkyv::to_bytes::<rkyv::rancor::Error>(&moved).expect("serialize");
-    let moved_now = crate::tests::block_whir_tests::before_call_tables(&moved, &moved_all)
-        .expect("no call table stated");
-    assert_eq!(
-        moved_now.len(),
-        now.len(),
-        "{memory:?}: the moved proof's length"
-    );
-    assert_ne!(
-        &moved_now[..before.len()],
-        &before[..],
-        "{memory:?}: a moved byte parts the prefix"
-    );
-    assert_eq!(&moved_now[before.len()..], &[0u8; 56], "{memory:?}");
-}
-
-/// ★ A split or fused proof stating word tables is refused: the counts are
-/// absorbed nowhere under those formats, so no value may ride in a proof. One
-/// family at 1, and one at `2^32 − 1`, on an honest proof are each refused;
-/// with the refusal taken out (a control mutant) each verifies, the counts
-/// unbound.
-fn assert_unbound_word_counts_refused(honest: &BlockWhirProof, elf: &[u8], format: &BlockFormat) {
-    for stated in [
-        [1, 0, 0, 0, 0, 0, 0],
-        [0, 0, 0, 0, 0, 0, u64::from(u32::MAX)],
-    ] {
-        let mut forged = honest.clone();
-        forged.word_memory = stated;
-        assert!(
-            !verifies(&forged, elf, format),
-            "{:?} {stated:?} refused",
-            format.memory
-        );
-        WORD_COUNTS_UNCHECKED.with(|c| c.set(true));
-        let control = verifies(&forged, elf, format);
-        WORD_COUNTS_UNCHECKED.with(|c| c.set(false));
-        assert!(
-            control,
-            "{:?} {stated:?}: without the refusal it verifies",
-            format.memory
-        );
-    }
 }
 
 fn word_build(elf: &[u8], format: &BlockFormat) -> crate::tables::trace_builder::Traces {
@@ -251,10 +79,8 @@ fn word_build_rows(
         .logs;
     let mut builder = WindowedTraceBuilder::new(&program, private, max_rows)
         .and_then(|b| b.register_format(format.registers))
-        .and_then(|b| b.memw_aligned_order(format.memw_aligned))
         .map(|b| b.keccak_rnd_form(format.keccak_rnd))
         .map(|b| b.ecdas_form(format.ecdas))
-        .and_then(|b| b.memory_format(format.memory))
         .and_then(|b| b.page_run_log2(format.page_run_log2))
         .expect("the builder");
     let body = logs.len() - 1;
@@ -326,36 +152,16 @@ fn verdict(
 
 /// ★ Word blocks prove and verify: every chip-free program, proved as a
 /// streamed block under the word memory format (the production register
-/// format and MEMW_A order; the prove's own walk, record mode and walkers),
-/// verifies under it and under neither the split nor the fused format. No
+/// format; the prove's own walk, record mode and walkers), verifies. No
 /// retired table is stated and no fused or MEMW_W table; the word tables are
 /// the ones the walk makes of the run (each family's count the windowed
 /// build's), so every load and store is one row of one of them; on
 /// `fused_mem_cases` every CPU family holds a table.
 fn assert_word_block_verifies(name: &str) {
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let elf = asm_elf_bytes(name);
     let proof = prove(&elf, &words);
     assert!(verifies(&proof, &elf, &words), "{name}");
-    // Under the split and fused formats the word counts are absorbed
-    // nowhere: refused by that rule (every program here holds a word
-    // table but `all_instructions_64`, which loads and stores nothing).
-    for other in std::iter::once(MemoryFormat::Split) {
-        let refused = verify_block_whir(
-            &proof,
-            &elf,
-            &ProofOptions::default_test_options(),
-            &format(other),
-        );
-        let by_rule = matches!(
-            &refused,
-            Err(crate::Error::InvalidTableCounts(w)) if w.contains("states no word table")
-        );
-        assert!(
-            by_rule || (proof.word_memory == [0; 7] && !matches!(refused, Ok(true))),
-            "{name}: under {other:?}: {refused:?}"
-        );
-    }
     let c = &proof.table_counts;
     assert_eq!(
         (c.load, c.store, c.memw, c.memw_aligned),
@@ -412,7 +218,7 @@ mod a_word_block_with_a_moved_word_row_is_refused_by_the_balance_alone {
 
     #[test]
     fn honest() {
-        let words = format(MemoryFormat::Words);
+        let words = format();
         let elf = asm_elf_bytes("fused_mem_cases");
         let mut honest = word_build(&elf, &words);
         let proof = prove_built(&elf, &mut honest, &words).expect("the honest build proves");
@@ -441,7 +247,7 @@ mod a_word_block_with_a_moved_word_row_is_refused_by_the_balance_alone {
 }
 
 fn assert_moved_word_row_refused(family: usize, ts: usize) {
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let elf = asm_elf_bytes("fused_mem_cases");
     let mut forged = word_build(&elf, &words);
     let table = &mut forged.word_tables[family][0];
@@ -480,7 +286,7 @@ fn assert_moved_word_row_refused(family: usize, ts: usize) {
 /// the word format to the bus.
 #[test]
 fn a_word_block_stating_a_chip_table_is_refused_by_the_chip_rule_alone() {
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let elf = asm_elf_bytes("fused_mem_cases");
     let mut forged = word_build(&elf, &words);
     forged.hints = vec![crate::tables::hint::generate_hint_trace(&[])];
@@ -511,7 +317,7 @@ fn a_word_block_stating_a_chip_table_is_refused_by_the_chip_rule_alone() {
 #[test]
 fn a_word_block_stating_a_call_table_is_refused_by_the_call_rule_alone() {
     use crate::call_tables::{CALL_TABLES_UNCHECKED, CallTable};
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let elf = asm_elf_bytes("fused_mem_cases");
     let mut forged = word_build(&elf, &words);
     forged.call_tables = vec![(
@@ -599,7 +405,7 @@ fn the_verifiers_preprocessed_columns_are_the_airs_declared_count() {
 #[test]
 fn a_call_table_declaring_fixed_columns_it_does_not_hand_is_refused() {
     use crate::call_tables::{CALL_TABLES_UNCHECKED, CallTable, STAND_IN_DECLARED};
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let elf = asm_elf_bytes("fused_mem_cases");
     let mut forged = word_build(&elf, &words);
     forged.call_tables = vec![(
@@ -638,7 +444,7 @@ fn a_call_table_declaring_fixed_columns_it_does_not_hand_is_refused() {
 #[test]
 fn a_call_free_word_block_commits_what_it_did_before_the_call_tables() {
     use crate::block_whir::STATEMENT_BEFORE_CALL_TABLES;
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let elf = asm_elf_bytes("fused_mem_cases");
     let old_statement = |on: bool| STATEMENT_BEFORE_CALL_TABLES.with(|c| c.set(on));
     let now = prove_built(&elf, &mut word_build(&elf, &words), &words).expect("today's proves");
@@ -698,8 +504,8 @@ fn rust_elf_bytes(name: &str) -> Vec<u8> {
 }
 
 /// ★ Word blocks that call the COPY chip prove and verify: each run, proved
-/// as a streamed block under the word memory format, verifies under it and
-/// under neither the split nor the fused format; it states COPY_W tables in
+/// as a streamed block under the word memory format, verifies; it states
+/// COPY_W tables in
 /// COPY's place and MEMW_W tables (the walk's count), no retired or fused
 /// table; and its public output is the run's.
 mod a_word_block_calling_the_copy_chip_proves_and_verifies {
@@ -720,15 +526,9 @@ mod a_word_block_calling_the_copy_chip_proves_and_verifies {
 }
 
 fn assert_copy_block_verifies(name: &str, elf: &[u8]) {
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let proof = prove(elf, &words);
     assert!(verifies(&proof, elf, &words), "{name}");
-    for other in std::iter::once(MemoryFormat::Split) {
-        assert!(
-            !verifies(&proof, elf, &format(other)),
-            "{name}: verifies under {other:?}"
-        );
-    }
     let c = &proof.table_counts;
     assert_eq!(
         (c.load, c.store, c.memw, c.memw_aligned),
@@ -765,7 +565,7 @@ fn assert_copy_block_verifies(name: &str, elf: &[u8]) {
 /// proves and verifies.
 #[test]
 fn a_word_block_with_a_moved_copy_row_is_refused_by_the_balance_alone() {
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let elf = asm_elf_bytes("test_copy_ecalls");
     let mut honest = word_build(&elf, &words);
     let proof = prove_built(&elf, &mut honest, &words).expect("the honest build proves");
@@ -801,8 +601,7 @@ fn a_word_block_with_a_moved_copy_row_is_refused_by_the_balance_alone() {
 /// ★ Word blocks that call keccak256 and ECREC prove and verify: each run (an
 /// asm program of every keccak256 shape, one of ECREC calls with aligned
 /// operands), proved as a streamed block under the word memory format,
-/// verifies under it and under neither the split nor the fused format; it
-/// states KECCAK_W or ECREC_W tables in their chips' places and MEMW_W tables
+/// verifies; it states KECCAK_W or ECREC_W tables in their chips' places and MEMW_W tables
 /// (the walk's count), no retired or fused table; and its public output is
 /// the run's.
 mod a_word_block_calling_keccak256_and_ecrec_proves_and_verifies {
@@ -819,16 +618,10 @@ mod a_word_block_calling_keccak256_and_ecrec_proves_and_verifies {
 }
 
 fn assert_word_chip_block_verifies(name: &str) {
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let elf = asm_elf_bytes(name);
     let proof = prove(&elf, &words);
     assert!(verifies(&proof, &elf, &words), "{name}");
-    for other in std::iter::once(MemoryFormat::Split) {
-        assert!(
-            !verifies(&proof, &elf, &format(other)),
-            "{name}: verifies under {other:?}"
-        );
-    }
     let c = &proof.table_counts;
     assert_eq!(
         (c.load, c.store, c.memw, c.memw_aligned),
@@ -1150,7 +943,7 @@ fn a_word_block_decides_every_ecrecover_in_software_or_by_ecrec() {
         "the valid key at unaligned operands"
     );
 
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let proof = prove_with(&elf, &input, &words).expect("the word block proves");
     assert!(verifies(&proof, &elf, &words), "the word block verifies");
     let c = &proof.table_counts;
@@ -1218,7 +1011,7 @@ fn a_word_block_recovers_a_key_with_no_chain_row() {
     let mut want = vec![0u8];
     want.extend_from_slice(&keccak(&[&rx, &ry]));
     assert_eq!(output, &want, "a key, R's address hash");
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let proof = prove_with(&elf, &input, &words).expect("the word block proves");
     assert!(verifies(&proof, &elf, &words), "the word block verifies");
     assert!(proof.table_counts.ecrec > 0, "an ECREC_W table");
@@ -1346,53 +1139,6 @@ fn a_block_with_a_bailing_ecrecover_in_a_process_of_its_own() {
     );
 }
 
-/// ★ The word memory format under the 32-bit register tokens, which the
-/// prover refuses (the walk and the prove's gate): a forger's walk skips the
-/// refusal (on this thread), and its block proves. The build states a MEMW_A
-/// table (the register accesses MEMW_R cannot take), and the verifier
-/// refuses the proof by the retired-table rule, under either register
-/// format; with that rule taken out (a control mutant) it verifies under
-/// the 32-bit tokens, so the rule is the one check.
-#[test]
-fn a_word_block_under_the_32_bit_registers_is_refused_by_the_retired_table_rule_alone() {
-    use crate::tables::register::RegisterFormat;
-    use crate::tables::trace_builder::WORDS_UNDER_TOKENS32;
-    let tokens32 = BlockFormat {
-        registers: RegisterFormat::Tokens32,
-        ..format(MemoryFormat::Words)
-    };
-    for name in ["all_instructions_64", "fused_mem_cases"] {
-        let elf = asm_elf_bytes(name);
-        WORDS_UNDER_TOKENS32.with(|c| c.set(true));
-        let mut forged = word_build(&elf, &tokens32);
-        WORDS_UNDER_TOKENS32.with(|c| c.set(false));
-        let proof = prove_built(&elf, &mut forged, &tokens32).expect("the forged build proves");
-        assert_eq!(
-            proof.table_counts.memw_aligned, 1,
-            "{name}: one MEMW_A table"
-        );
-        for registers in [RegisterFormat::Tokens32, RegisterFormat::InRow] {
-            let f = BlockFormat {
-                registers,
-                ..format(MemoryFormat::Words)
-            };
-            let refused =
-                verify_block_whir(&proof, &elf, &ProofOptions::default_test_options(), &f);
-            assert!(
-                matches!(&refused, Err(crate::Error::InvalidTableCounts(why)) if why.contains("states no MEMW_A table")),
-                "{name} {registers:?}: {refused:?}"
-            );
-        }
-        block_whir::RETIRED_COUNTS_UNCHECKED.with(|c| c.set(true));
-        let control = verifies(&proof, &elf, &tokens32);
-        block_whir::RETIRED_COUNTS_UNCHECKED.with(|c| c.set(false));
-        assert!(
-            control,
-            "{name}: without the retired-table rule it verifies"
-        );
-    }
-}
-
 /// [`prove_built`] with the prover's own check of the preprocessed columns
 /// off: a forger's prover, so the verifier is what answers for them.
 fn prove_forged(
@@ -1497,7 +1243,7 @@ mod page_w_columns_are_the_verifiers_at_proof_level {
 }
 
 fn assert_page_w_columns_are_bound(elf_page: bool, edit: &str) {
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let elf = asm_elf_bytes("fused_mem_cases");
     let mut forged = word_build(&elf, &words);
     let page = forged
@@ -1551,7 +1297,7 @@ fn word_edit(
 /// by the preprocessed check and verifies with it off.
 #[test]
 fn a_word_block_with_private_input_proves_and_its_private_rows_are_held() {
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let elf = asm_elf_bytes("fused_mem_cases");
     let private: Vec<u8> = (0..300u32).map(|i| (i * 7 + 3) as u8).collect();
     let options = super::block_whir_tests::streamed(MaxRowsConfig::small(), 3, 9);
@@ -1611,65 +1357,6 @@ fn a_word_block_with_private_input_proves_and_its_private_rows_are_held() {
     }
 }
 
-/// ★ The split memory format's private pages: a split block given private
-/// input holds them in byte PAGE tables whose one preprocessed column is
-/// `OFFSET` (the row's address; `INIT` is the input, a main column). A
-/// private row's `OFFSET` one more on an untouched row (its initial and final
-/// tokens are one token, so every bus still balances) is refused, and the
-/// same proof verifies with the preprocessed check alone off.
-#[test]
-fn a_split_block_with_private_input_holds_its_private_offsets() {
-    use crate::tables::page::cols as byte_page;
-    use crate::tables::types::FE;
-    let split = format(MemoryFormat::Split);
-    let elf = asm_elf_bytes("fused_mem_cases");
-    let private: Vec<u8> = (0..300u32).map(|i| (i * 7 + 3) as u8).collect();
-    let opts = ProofOptions::default_test_options();
-    let mut honest = word_build_with(&elf, &split, &private);
-    let page = honest
-        .page_configs
-        .iter()
-        .position(|c| c.is_private_input)
-        .expect("a private page");
-    let proof = prove_built(&elf, &mut honest, &split).expect("the built traces prove");
-    assert_eq!(proof.num_private_input_pages, 1);
-    assert!(matches!(
-        verify_block_whir(&proof, &elf, &opts, &split),
-        Ok(true)
-    ));
-
-    let mut forged = word_build_with(&elf, &split, &private);
-    let t = &mut forged.pages[page];
-    assert!(t.narrow_main().is_none(), "the edit is on a wide table");
-    let untouched = |r: usize| {
-        t.get_main(r, byte_page::TIMESTAMP_LO).canonical_u64() == 0
-            && t.get_main(r, byte_page::TIMESTAMP_HI).canonical_u64() == 0
-    };
-    let row = (1..t.num_rows() - 1)
-        .rev()
-        .find(|&r| untouched(r))
-        .expect("an untouched byte");
-    let offset = *t.get_main(row, byte_page::OFFSET);
-    t.main_table
-        .set(row, byte_page::OFFSET, offset + FE::from(1u64));
-    let proof = prove_forged(&elf, &mut forged, &split).expect("the forger proves");
-    let all = verdict(&proof, &elf, &split, VerifierChecks::ALL);
-    assert!(refused(&all), "a private OFFSET moved: {all:?}");
-    let control = verdict(
-        &proof,
-        &elf,
-        &split,
-        VerifierChecks {
-            preprocessed: false,
-            ..VerifierChecks::ALL
-        },
-    );
-    assert!(
-        matches!(control, Ok(Ok(()))),
-        "a private OFFSET moved, the preprocessed check off: {control:?}"
-    );
-}
-
 /// ★ The dense arm of the prepared tables under the word format, which no
 /// test program reaches on its own (a page is dense only past about 11,700
 /// nonzero bytes): with every page that has initial data settled by the
@@ -1679,7 +1366,7 @@ fn a_split_block_with_private_input_holds_its_private_offsets() {
 /// or without the preprocessed check.
 #[test]
 fn a_word_block_with_dense_pages_proves_and_holds_its_pages() {
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let elf = asm_elf_bytes("fused_mem_cases");
     block_whir::DENSE_PAGES_FORCED.with(|c| c.set(true));
     let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1720,7 +1407,7 @@ fn a_word_block_with_dense_pages_proves_and_holds_its_pages() {
 /// tables (at most 4 rows a table) proves and verifies.
 #[test]
 fn a_word_block_with_cut_word_families_proves_and_verifies() {
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let elf = asm_elf_bytes("fused_mem_cases");
     let tiny = MaxRowsConfig {
         mem_load: 4,
@@ -1756,7 +1443,7 @@ fn assert_streamed_word_families(name: &str) {
     use crate::tables::trace_builder::StreamTable;
 
     let _ecrec = (name == "test_ecrec_stream").then(crate::tables::trace_builder::ecrec_forge_free);
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let tiny = MaxRowsConfig {
         mem_load: 4,
         mem_store: 4,
@@ -1905,7 +1592,7 @@ mod a_word_block_with_page_runs_proves_and_verifies {
 fn assert_streamed_page_run(run_log2: u8) {
     let elf = asm_elf_bytes("page_runs");
     let opts = ProofOptions::default_test_options();
-    let words = format(MemoryFormat::Words).with_page_run(run_log2);
+    let words = format().with_page_run(run_log2);
     let options = super::block_whir_tests::streamed(MaxRowsConfig::small(), 3, 9);
     let (proof, _) = prove_block_whir_with(
         &elf,
@@ -1969,7 +1656,7 @@ fn assert_streamed_page_run(run_log2: u8) {
 fn assert_built_page_run(run_log2: u8) {
     let elf = asm_elf_bytes("page_runs");
     let opts = ProofOptions::default_test_options();
-    let words = format(MemoryFormat::Words).with_page_run(run_log2);
+    let words = format().with_page_run(run_log2);
     let mut built = word_build_with(&elf, &words, &two_pages_of_input());
     let proof = prove_built(&elf, &mut built, &words).expect("the built traces prove");
     assert!(matches!(
@@ -2002,7 +1689,7 @@ fn untouched_row(traces: &crate::tables::trace_builder::Traces, page: usize) -> 
 #[test]
 fn page_block_columns_are_the_verifiers_at_proof_level() {
     use crate::tables::page_w::{self, PageTableKind};
-    let words = format(MemoryFormat::Words).with_page_run(4);
+    let words = format().with_page_run(4);
     let elf = asm_elf_bytes("page_runs");
     let input = two_pages_of_input();
     let honest = word_build_with(&elf, &words, &input);
@@ -2052,7 +1739,7 @@ fn a_word_block_with_page_runs_holds_its_dense_pages() {
         let elf = asm_elf_bytes("page_runs");
         let mut settled = Vec::new();
         for run_log2 in [0u8, 4] {
-            let words = format(MemoryFormat::Words).with_page_run(run_log2);
+            let words = format().with_page_run(run_log2);
             let mut built = word_build_with(&elf, &words, &two_pages_of_input());
             let proof = prove_built(&elf, &mut built, &words).expect("the built traces prove");
             assert!(!proof.prepared.is_empty(), "a prepared opening");
@@ -2103,7 +1790,7 @@ fn arithmetic_counts() -> [[u64; 2]; 3] {
 #[test]
 fn an_arithmetic_block_proves_with_both_finishes() {
     let elf = asm_elf_bytes("test_arith256");
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let built = prove_built(&elf, &mut word_build(&elf, &words), &words).expect("whole finish");
     let streamed = prove(&elf, &words);
     for mut proof in [built, streamed] {
@@ -2113,31 +1800,6 @@ fn an_arithmetic_block_proves_with_both_finishes() {
         proof.public_output[0] ^= 1;
         assert!(!verifies(&proof, &elf, &words), "tampered public output");
     }
-}
-
-/// ★ What a user sees proving a 256-bit arithmetic call under the split
-/// format (the tree pipeline's default memory format): the trace builder's
-/// refusal, naming the call and the format it needs, before any table is
-/// built.
-#[test]
-fn an_arithmetic_call_under_the_split_format_is_refused_by_name() {
-    let elf = asm_elf_bytes("test_arith256");
-    let refused = prove_block_whir_with(
-        &elf,
-        &[],
-        &ProofOptions::default_test_options(),
-        &format(MemoryFormat::Split),
-        &super::block_whir_tests::streamed(MaxRowsConfig::small(), 3, 9),
-        &Deviations::default(),
-    );
-    let why = match refused {
-        Err(err) => format!("{err:?}"),
-        Ok(_) => panic!("an arithmetic call proves under the split format"),
-    };
-    assert!(
-        why.contains("arithmetic syscall 0x") && why.contains(" requires word memory"),
-        "{why}"
-    );
 }
 
 #[cfg(feature = "test-security")]
@@ -2213,7 +1875,7 @@ fn call_table_at(
 #[test]
 fn a_sha256_block_stating_no_sha256_table_is_refused_by_the_balance_alone() {
     use crate::call_tables::CallTable;
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let elf = asm_elf_bytes("test_sha256");
     let mut forged = word_build(&elf, &words);
     for kind in [
@@ -2263,7 +1925,7 @@ fn a_forged_sha256_row_is_refused_by_the_check_it_breaks() {
     use crate::call_tables::CallTable;
     use crate::tables::types::FE;
     use crate::tables::{sha256, sha256_round as round};
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let elf = asm_elf_bytes("test_sha256");
 
     // 1. The constraint.
@@ -2401,7 +2063,7 @@ fn verdicts_with_and_without_balance(
 /// real block verifier.
 #[test]
 fn an_arithmetic_call_table_left_out_is_refused_by_the_balance_alone() {
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let elf = asm_elf_bytes("test_arith256");
     let kinds = arithmetic_kinds();
     for (left_out, &(kind, ..)) in kinds.iter().enumerate() {
@@ -2431,7 +2093,7 @@ fn an_arithmetic_call_table_left_out_is_refused_by_the_balance_alone() {
 /// tables; with that one check off it verifies.
 #[test]
 fn a_moved_arithmetic_call_row_is_refused_by_the_balance_alone() {
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let elf = asm_elf_bytes("test_arith256");
     for (k, &(kind, mu, ts, _)) in arithmetic_kinds().iter().enumerate() {
         let mut forged = word_build(&elf, &words);
@@ -2467,7 +2129,7 @@ fn a_moved_arithmetic_call_row_is_refused_by_the_balance_alone() {
 /// off, the balance refuses it: the written word is not memory's).
 #[test]
 fn an_arithmetic_call_row_with_a_wrong_result_is_refused() {
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let elf = asm_elf_bytes("test_arith256");
     for (k, &(kind, mu, _, result)) in arithmetic_kinds().iter().enumerate() {
         let mut forged = word_build(&elf, &words);
@@ -2570,7 +2232,7 @@ fn field_calls_output(base: executor::fp381::Field, extension: executor::fp381::
 
 #[test]
 fn a_field_call_block_verifies_and_refuses_each_tamper() {
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let elf = asm_elf_bytes("test_fp381_calls");
     let traces = word_build(&elf, &words);
     a_word_block_with_field_calls_proves_and_verifies(&elf, &words, &traces);
@@ -2586,8 +2248,7 @@ fn a_field_call_block_verifies_and_refuses_each_tamper() {
 /// Each curve runs six base-field and five extension calls, with the result
 /// apart, over either operand, over both, and one word along. The proof states
 /// one table per kind and MEMW_W rows for their words. Its public output is the
-/// reference's; and the statement is refused under the split and fused
-/// formats.
+/// reference's.
 fn a_word_block_with_field_calls_proves_and_verifies(
     elf: &[u8],
     words: &BlockFormat,
@@ -2630,12 +2291,6 @@ fn a_word_block_with_field_calls_proves_and_verifies(
         verifies(&streamed, elf, words),
         "the streamed block verifies"
     );
-    for other in std::iter::once(MemoryFormat::Split) {
-        assert!(
-            !verifies(&proof, elf, &format(other)),
-            "refused under {other:?}"
-        );
-    }
 }
 
 /// ★ The streamed walk refuses a field-call kind over its cap as the windows
@@ -2650,7 +2305,7 @@ fn a_word_block_with_field_calls_proves_and_verifies(
 fn a_field_call_kind_over_its_cap_is_refused_as_the_windows_arrive() {
     use crate::block_whir::WordChunks;
     let elf = asm_elf_bytes("test_fp381_calls");
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let run = |cap: (usize, usize), in_place: bool| {
         let mut options = super::block_whir_tests::streamed(MaxRowsConfig::small(), 3, 3);
         options.drop_streamed_ops = in_place;
@@ -2696,13 +2351,11 @@ fn field_capped_builder(
     in_place: bool,
 ) -> crate::tables::trace_builder::WindowedTraceBuilder<'_> {
     use crate::tables::trace_builder::WindowedTraceBuilder;
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let builder = WindowedTraceBuilder::new(program, &[], &MaxRowsConfig::small())
         .and_then(|b| b.register_format(words.registers))
-        .and_then(|b| b.memw_aligned_order(words.memw_aligned))
         .map(|b| b.keccak_rnd_form(words.keccak_rnd))
         .map(|b| b.ecdas_form(words.ecdas))
-        .and_then(|b| b.memory_format(words.memory))
         .and_then(|b| b.page_run_log2(words.page_run_log2))
         .expect("the builder")
         .field_call_cap(2, 2);
@@ -3070,7 +2723,7 @@ fn a_kzg_point_evaluation_proves_with_the_field_call_tables() {
     assert_eq!(output[1..9], 50_000u64.to_le_bytes(), "its gas");
     assert_eq!(output[9..13], 64u32.to_le_bytes(), "its output's length");
 
-    let words = format(MemoryFormat::Words);
+    let words = format();
     let max_rows = MaxRowsConfig::uniform(1 << 16);
     let start = std::time::Instant::now();
     let mut built = word_build_rows(&elf, &words, &input, &max_rows, 1 << 12);

@@ -55,14 +55,7 @@ use crate::tables::keccak_rc::{
     bus_interactions as keccak_rc_bus_interactions, cols as keccak_rc_cols,
 };
 use crate::tables::keccak_rnd::{KeccakRndConstraints, cols as keccak_rnd_cols};
-use crate::tables::load::{
-    LoadConstraints, bus_interactions as load_bus_interactions, cols as load_cols,
-};
 use crate::tables::lt::{LtConstraints, bus_interactions as lt_bus_interactions, cols as lt_cols};
-use crate::tables::memw::{
-    MemwConstraints, bus_interactions as memw_bus_interactions, cols as memw_cols,
-};
-use crate::tables::memw_aligned::{MemwAlignedConstraints, cols as memw_aligned_cols};
 use crate::tables::memw_register::{
     MemwRegisterConstraints, bus_interactions as memw_register_bus_interactions,
     cols as memw_register_cols,
@@ -70,15 +63,11 @@ use crate::tables::memw_register::{
 use crate::tables::mul::{
     MulConstraints, bus_interactions as mul_bus_interactions, cols as mul_cols,
 };
-use crate::tables::page::{bus_interactions as page_bus_interactions, cols as page_cols};
 use crate::tables::register::{
     bus_interactions as register_bus_interactions, cols as register_cols,
 };
 use crate::tables::shift::{
     ShiftConstraints, bus_interactions as shift_bus_interactions, cols as shift_cols,
-};
-use crate::tables::store::{
-    StoreConstraints, bus_interactions as store_bus_interactions, cols as store_cols,
 };
 use crate::tables::types::{GoldilocksExtension, GoldilocksField};
 
@@ -374,18 +363,6 @@ pub fn create_bytewise_air(proof_options: &ProofOptions) -> ConcreteVmAir<EmptyC
     )
 }
 
-/// Create the STORE AIR.
-pub fn create_store_air(proof_options: &ProofOptions) -> ConcreteVmAir<StoreConstraints> {
-    build_air(
-        store_cols::NUM_COLUMNS,
-        store_bus_interactions(),
-        proof_options,
-        1,
-        StoreConstraints,
-        "STORE",
-    )
-}
-
 /// Create the CPU32 AIR.
 pub fn create_cpu32_air(proof_options: &ProofOptions) -> ConcreteVmAir<Cpu32Constraints> {
     build_air(
@@ -396,58 +373,6 @@ pub fn create_cpu32_air(proof_options: &ProofOptions) -> ConcreteVmAir<Cpu32Cons
         Cpu32Constraints,
         "CPU32",
     )
-}
-
-/// Create MEMW AIR with constraints and bus interactions.
-pub fn create_memw_air(proof_options: &ProofOptions) -> ConcreteVmAir<MemwConstraints> {
-    build_air(
-        memw_cols::NUM_COLUMNS,
-        memw_bus_interactions(),
-        proof_options,
-        1,
-        MemwConstraints,
-        "MEMW",
-    )
-}
-
-/// Create MEMW_A (aligned) AIR with constraints and bus interactions: the
-/// timestamp order by an LT lookup, the per-table STARK's form.
-pub fn create_memw_aligned_air(
-    proof_options: &ProofOptions,
-) -> ConcreteVmAir<MemwAlignedConstraints> {
-    create_memw_aligned_air_for(
-        proof_options,
-        crate::tables::memw_aligned::MemwAlignedOrder::Lt,
-    )
-}
-
-/// [`create_memw_aligned_air`] with the timestamp order in `order`'s form:
-/// the same columns and constraints, its interactions
-/// ([`crate::tables::memw_aligned::bus_interactions_for`]).
-///
-/// Each form is its own prototype in [`air_prototype_cache`], whose key is the
-/// name: under one name the interactions must be a pure function of the
-/// table, or the first form built in a process would be served for the other.
-/// The limbs' prototype is cached as `MEMW_A~limbs` and its clone named
-/// `MEMW_A`, as today's.
-pub fn create_memw_aligned_air_for(
-    proof_options: &ProofOptions,
-    order: crate::tables::memw_aligned::MemwAlignedOrder,
-) -> ConcreteVmAir<MemwAlignedConstraints> {
-    use crate::tables::memw_aligned::MemwAlignedOrder;
-    let cached = match order {
-        MemwAlignedOrder::Lt => "MEMW_A",
-        MemwAlignedOrder::Limbs => "MEMW_A~limbs",
-    };
-    build_air(
-        memw_aligned_cols::NUM_COLUMNS,
-        crate::tables::memw_aligned::bus_interactions_for(order),
-        proof_options,
-        1,
-        MemwAlignedConstraints,
-        cached,
-    )
-    .with_name("MEMW_A")
 }
 
 /// Create MEMW_R (register) AIR with constraints and bus interactions.
@@ -461,18 +386,6 @@ pub fn create_memw_register_air(
         1,
         MemwRegisterConstraints,
         "MEMW_R",
-    )
-}
-
-/// Create LOAD AIR with constraints and bus interactions.
-pub fn create_load_air(proof_options: &ProofOptions) -> ConcreteVmAir<LoadConstraints> {
-    build_air(
-        load_cols::NUM_COLUMNS,
-        load_bus_interactions(),
-        proof_options,
-        1,
-        LoadConstraints,
-        "LOAD",
     )
 }
 
@@ -825,27 +738,6 @@ pub fn create_copy_w_air(
         1,
         crate::tables::copy_w::CopyWordConstraints,
         crate::tables::copy_w::NAME,
-    )
-}
-
-/// Create PAGE AIR with bus interactions for a specific page.
-///
-/// Each PAGE table instance has its own AIR because the bus interactions
-/// include the page_base as a constant. The `page_base` parameter specifies
-/// the base address of this page.
-///
-/// The PAGE table has no transition constraints (it's a pure lookup table).
-pub fn create_page_air(
-    proof_options: &ProofOptions,
-    page_base: u64,
-) -> ConcreteVmAir<EmptyConstraints> {
-    build_air(
-        page_cols::NUM_COLUMNS,
-        page_bus_interactions(page_base),
-        proof_options,
-        1,
-        EmptyConstraints,
-        &format!("PAGE:0x{:x}", page_base),
     )
 }
 

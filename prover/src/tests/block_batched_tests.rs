@@ -31,9 +31,7 @@ fn one_group(argue: ArgueFormat) -> BlockFormat {
 
         leaf_query: crate::lfm::whir_chain::LeafQuery::V1,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Full,
-        memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder::Lt,
-        registers: crate::tables::register::RegisterFormat::Tokens32,
-        memory: crate::tables::fused_memory::MemoryFormat::Split,
+        registers: crate::tables::register::RegisterFormat::InRow,
         ecdas: crate::tables::ecdas::EcdasForm::Bytes,
         page_run_log2: 0,
     }
@@ -55,9 +53,7 @@ fn many_groups(argue: ArgueFormat) -> BlockFormat {
 
         leaf_query: crate::lfm::whir_chain::LeafQuery::V1,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Full,
-        memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder::Lt,
-        registers: crate::tables::register::RegisterFormat::Tokens32,
-        memory: crate::tables::fused_memory::MemoryFormat::Split,
+        registers: crate::tables::register::RegisterFormat::InRow,
         ecdas: crate::tables::ecdas::EcdasForm::Bytes,
         page_run_log2: 0,
     }
@@ -75,7 +71,7 @@ fn options(max_rows: MaxRowsConfig, keccak_rnd_rows_log2: usize) -> BlockOptions
         ecsm_rows_log2: block_whir::BLOCK_ECSM_ROWS_LOG2,
         copy_rows_log2: block_whir::BLOCK_COPY_ROWS_LOG2,
         drop_levels: multilinear::whir_commit::TreeDrop::uniform(3),
-        window_log2: None,
+        window_log2: Some(crate::block_whir::BLOCK_WINDOW_LOG2),
         drop_streamed_ops: false,
         layout_workers: 0,
         layout_ahead: Some(2),
@@ -247,7 +243,7 @@ fn a_block_argued_batched_proves_and_verifies() {
 /// columns at the sumcheck's point directly.
 #[test]
 fn keccak_chunks_argue_batched() {
-    let elf = asm_elf_bytes("test_keccak");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups(BATCHED);
     let proof = prove(&elf, &format, &options(MaxRowsConfig::small(), 3));
     assert!(proof.table_counts.keccak_rnd >= 2);
@@ -350,7 +346,7 @@ fn a_batched_group_argued_wrongly_is_refused() {
 /// unchecked (the mutation).
 #[test]
 fn a_tampered_batched_argue_is_refused() {
-    let elf = asm_elf_bytes("test_keccak");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups(BATCHED);
     let honest = prove(&elf, &format, &options(MaxRowsConfig::small(), 3));
     assert!(verify(&honest, &elf, &format));
@@ -418,7 +414,7 @@ fn a_batched_group_on_another_fork_is_refused() {
 /// mutation): the block-wide sum is what refuses it.
 #[test]
 fn the_bus_balance_binds_the_batched_block() {
-    let elf = asm_elf_bytes("test_keccak");
+    let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups(BATCHED);
     let o = options(MaxRowsConfig::small(), 3);
     let honest = prove(&elf, &format, &o);
@@ -464,8 +460,7 @@ fn fixed_traces(
         .expect("the program runs")
         .logs;
     let mut traces =
-        crate::tables::trace_builder::Traces::from_elf_and_logs(&program, &logs, max_rows, &[])
-            .expect("the traces build");
+        crate::test_utils::whole_run_traces(&program, &logs, max_rows).expect("the traces build");
     block_whir::split_keccak_rnd(
         &mut traces,
         keccak_rnd_log2,
@@ -488,12 +483,10 @@ fn canonical_rows(program: &executor::elf::Elf, traces: &mut crate::tables::trac
         program,
         &ProofOptions::default_test_options(),
         false,
-        &traces.page_configs,
         &counts,
         &crate::cpu_heights_from_traces(traces),
         None,
         true,
-        None,
         crate::test_utils::halted_register_commitment(
             &ProofOptions::default_test_options(),
             program,
@@ -657,6 +650,7 @@ fn the_default_format_keeps_todays_bytes() {
 #[test]
 #[ignore = "box only: the card against the host"]
 fn the_card_argues_the_hosts_bytes() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     assert!(
         crypto::grinding::deterministic(),
         "export LAMBDA_VM_DETERMINISTIC_GRIND=1"
@@ -678,13 +672,11 @@ fn the_card_argues_the_hosts_bytes() {
 
         leaf_query: crate::lfm::whir_chain::LeafQuery::V1,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Full,
-        memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder::Lt,
-        registers: crate::tables::register::RegisterFormat::Tokens32,
-        memory: crate::tables::fused_memory::MemoryFormat::Split,
+        registers: crate::tables::register::RegisterFormat::InRow,
         ecdas: crate::tables::ecdas::EcdasForm::Bytes,
         page_run_log2: 0,
     };
-    for name in ["all_instructions_64", "test_keccak", "test_ecsm"] {
+    for name in ["all_instructions_64", "test_keccak256", "test_ecrec"] {
         let (program, elf, mut traces) = fixed_traces(name, &MaxRowsConfig::default(), 16);
         let o = options(MaxRowsConfig::default(), 16);
         let mut run = |at: Where| {

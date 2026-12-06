@@ -92,17 +92,16 @@ fn the_exec_stream_is_lean_where_it_runs_unless_full_and_refused_where_asked_and
     );
     assert_eq!(resolve_exec_stream(Some(true), Ok(())).ok(), Some(true));
     assert!(resolve_exec_stream(Some(true), refused()).is_err());
-    assert!(refuse_lean_stream(true, true, 2, false, 0).is_ok());
-    assert!(refuse_lean_stream(true, true, 1, false, 0).is_ok());
+    assert!(refuse_lean_stream(true, 2, false, 0).is_ok());
+    assert!(refuse_lean_stream(true, 1, false, 0).is_ok());
     for (args, why) in [
-        ((false, true, 2, false, 0), "record mode"),
-        ((true, false, 2, false, 0), "word memory format"),
-        ((true, true, 0, false, 0), "light walk"),
-        ((true, true, 2, true, 0), "sampled re-execution"),
-        ((true, true, 2, false, 4), "history check"),
+        ((false, 2, false, 0), "record mode"),
+        ((true, 0, false, 0), "light walk"),
+        ((true, 2, true, 0), "sampled re-execution"),
+        ((true, 2, false, 4), "history check"),
     ] {
-        let (h, w, l, s, c) = args;
-        let err = refuse_lean_stream(h, w, l, s, c);
+        let (h, l, s, c) = args;
+        let err = refuse_lean_stream(h, l, s, c);
         assert!(
             matches!(&err, Err(Error::Prover(m)) if m.contains(why)),
             "{args:?}: {err:?}"
@@ -261,7 +260,7 @@ fn the_report_says_what_the_producer_waited_on() {
         ..BlockStamps::default()
     };
     let h = &mut stamps.windows.handout;
-    let (cpu, store) = (StreamTable::Cpu.position(), StreamTable::Store.position());
+    let (cpu, store) = (StreamTable::Cpu.position(), StreamTable::Shift.position());
     (h.take[cpu], h.count[cpu], h.chunks[cpu], h.copied[cpu]) = (6.5, 1.86, 142, 297_795_584);
     (h.take[store], h.count[store], h.chunks[store]) = (0.05, 0.35, 15);
     let report = stamps.report();
@@ -281,7 +280,7 @@ fn the_report_says_what_the_producer_waited_on() {
     assert_eq!(
         line("BLOCK HANDOUT:"),
         "BLOCK HANDOUT: take 6.55s · count 2.21s · copied 297.8 M ops || per table (take s · \
-         count s · chunks · copied ops): CPU 6.50 · 1.86 · 142 · 297.8 M | STORE 0.05 · 0.35 · \
+         count s · chunks · copied ops): CPU 6.50 · 1.86 · 142 · 297.8 M | SHIFT 0.05 · 0.35 · \
          15 · 0.0 M"
     );
     assert_eq!(

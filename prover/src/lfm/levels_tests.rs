@@ -360,7 +360,7 @@ fn the_blake3_levels_driver_proves_a_local_base_to_its_last_level() {
         ..b3_format()
     };
     assert!(format.local_lookups());
-    let elf = crate::test_utils::asm_elf_bytes("test_keccak");
+    let elf = crate::test_utils::asm_elf_bytes("test_keccak256");
     let opts = ProofOptions::default_test_options();
     let run = prove_block_levels(
         &elf,
@@ -1114,8 +1114,7 @@ fn the_early_statement_is_the_final_one() {
     let misses = crate::tables::trace_builder::rows_misses();
     let mismatches = crate::block_whir::early_statement_mismatches();
     for (format, name) in [b3_format(), local].into_iter().flat_map(|format| {
-        ["test_commit_4", "all_instructions_64", "test_keccak_multi"]
-            .map(move |name| (format, name))
+        ["test_commit_4", "all_instructions_64", "test_keccak256"].map(move |name| (format, name))
     }) {
         let kind = if format.local_lookups() {
             "local"
@@ -3673,9 +3672,6 @@ fn cluster_stage2_test_commit_4() {
 fn cluster_ethrex_format() -> BlockFormat {
     let mut format = BlockFormat::pinned();
     format.zf = format.zf.with_base(BaseFormat::B3_WHIR);
-    if std::env::var_os("LAMBDA_VM_TEST_CLUSTER_ETHREX_WORDS").is_some() {
-        format = format.with_memory(crate::tables::fused_memory::MemoryFormat::Words);
-    }
     format
 }
 
@@ -3686,7 +3682,6 @@ fn cluster_archive_format() -> BlockFormat {
     // memory format (and so the in-row register format) reads.
     if std::env::var_os("LAMBDA_VM_TEST_CLUSTER_BOUNDARY_WORDS").is_some() {
         format.registers = crate::tables::register::RegisterFormat::InRow;
-        format = format.with_memory(crate::tables::fused_memory::MemoryFormat::Words);
     }
     format
 }

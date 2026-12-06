@@ -86,9 +86,7 @@ fn format_fields(f: &BlockFormat) -> Vec<(&'static str, String)> {
         argue,
         group,
         keccak_rnd,
-        memw_aligned,
         registers,
-        memory,
         ecdas,
         page_run_log2,
     } = f;
@@ -129,9 +127,7 @@ fn format_fields(f: &BlockFormat) -> Vec<(&'static str, String)> {
         ("argue", format!("{argue:?}")),
         ("group", format!("{group:?}")),
         ("keccak_rnd", format!("{keccak_rnd:?}")),
-        ("memw_aligned", format!("{memw_aligned:?}")),
         ("registers", format!("{registers:?}")),
-        ("memory", format!("{memory:?}")),
         ("ecdas", format!("{ecdas:?}")),
         ("page_run_log2", format!("{page_run_log2:?}")),
     ]
@@ -163,7 +159,7 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
         "BaseFormat { hash: Blake3 }",
         "the 7-round BLAKE3 base over binary trees"
     );
-    let golden: [(&str, &str); 26] = [
+    let golden: [(&str, &str); 24] = [
         ("zf.cap", "Auto"),
         ("zf.whir_cap", "Auto"),
         ("zf.fri", "Dp"),
@@ -188,9 +184,7 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
         ),
         ("group", "Indexed"),
         ("keccak_rnd", "LeanLocal"),
-        ("memw_aligned", "Limbs"),
         ("registers", "InRow"),
-        ("memory", "Words"),
         ("ecdas", "Halves"),
         ("page_run_log2", "4"),
     ];
@@ -1517,8 +1511,6 @@ struct Mutant {
     expect: Expect,
 }
 
-const FRAME_WORDS: &[&str] = &["the word memory format states no"];
-
 /// A guest big enough for the argue's packing and bins to bind: a CPU table
 /// of 2^20 rows.
 const BIG_GUEST: &str = "fib_iterative_1M";
@@ -1571,15 +1563,6 @@ const MUTANTS: &[Mutant] = &[
         env: &[],
         change: |_| {},
         expect: Expect::Inert("no change: the honest proof"),
-    },
-    Mutant {
-        name: "memory-split",
-        row: 1,
-        guest: ACCEPT_GUEST,
-        input: Input::None,
-        env: &[],
-        change: |c| c.format.memory = crate::tables::fused_memory::MemoryFormat::Split,
-        expect: Expect::Refused(FRAME_WORDS),
     },
     Mutant {
         name: "rounds-fri",
@@ -2213,17 +2196,6 @@ const MUTANTS: &[Mutant] = &[
         env: &[],
         change: |c| c.forge_level = Some(1),
         expect: Expect::RefusedByTheDerivedDigest,
-    },
-    Mutant {
-        name: "memw-a-lt",
-        row: 0,
-        guest: ACCEPT_GUEST,
-        input: Input::None,
-        env: &[],
-        change: |c| {
-            c.format.memw_aligned = crate::tables::memw_aligned::MemwAlignedOrder::Lt;
-        },
-        expect: Expect::Inert("the word memory format has no MEMW_A table"),
     },
     // Level 2 (the last level, bound to the block: its identity holds no
     // column) with one assertion made a multiply: the columns digest is the

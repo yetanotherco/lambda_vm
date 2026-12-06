@@ -1,8 +1,6 @@
 #[cfg(test)]
 pub mod argue_fused_reference_tests;
 #[cfg(test)]
-pub mod batched_argue_tests;
-#[cfg(test)]
 pub mod bitwise_bus_tests;
 #[cfg(test)]
 pub mod bitwise_tests;
@@ -20,14 +18,12 @@ pub mod block_keccak_lean_tests;
 pub mod block_local_lookup_tests;
 #[cfg(test)]
 #[cfg(feature = "parallel")]
-pub mod block_memw_limbs_tests;
-#[cfg(test)]
-#[cfg(feature = "parallel")]
 pub mod block_onechain_tests;
 #[cfg(test)]
 #[cfg(feature = "parallel")]
 pub mod block_whir_b3_tests;
 
+pub mod block_programs_tests;
 #[cfg(test)]
 #[cfg(feature = "parallel")]
 pub mod block_whir_pack_tests;
@@ -107,8 +103,6 @@ pub mod lean_program_census;
 #[cfg(feature = "parallel")]
 pub mod lean_stream_block_tests;
 #[cfg(test)]
-pub mod load_tests;
-#[cfg(test)]
 pub mod local_to_global_bus_tests;
 #[cfg(test)]
 pub mod lt_bus_tests;
@@ -117,13 +111,7 @@ pub mod lt_multiplicity_poc;
 #[cfg(test)]
 pub mod lt_tests;
 #[cfg(test)]
-pub mod memw_aligned_limbs_tests;
-#[cfg(test)]
-pub mod memw_aligned_tests;
-#[cfg(test)]
 pub mod memw_register_tests;
-#[cfg(test)]
-pub mod memw_tests;
 #[cfg(test)]
 pub mod mul_mu_carrier_poc;
 #[cfg(test)]
@@ -140,14 +128,10 @@ pub mod bn254_block_tests;
 pub mod page_layout_tests;
 #[cfg(test)]
 pub mod page_offset_forgery_poc;
-#[cfg(test)]
-pub mod page_tests;
 #[cfg(all(test, feature = "cuda"))]
 pub mod pinned_producer_tests;
 #[cfg(test)]
 pub mod pool_exec_logs_tests;
-#[cfg(test)]
-pub mod prove_elfs_tests;
 #[cfg(test)]
 pub mod register_tests;
 #[cfg(test)]
@@ -181,19 +165,13 @@ pub mod air_cache_format_tests;
 #[cfg(test)]
 pub mod lean_diff;
 #[cfg(test)]
-pub mod skip_empty_tables_tests;
-#[cfg(test)]
 pub mod statement_alignment_tests;
 #[cfg(test)]
 pub mod statement_tests;
 #[cfg(test)]
-pub mod store_tests;
-#[cfg(test)]
 pub mod test_rng;
 #[cfg(test)]
 pub mod trace_builder_tests;
-#[cfg(test)]
-pub mod trace_test_helpers;
 #[cfg(test)]
 pub mod verifier_pin_tests;
 #[cfg(test)]

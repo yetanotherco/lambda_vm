@@ -141,6 +141,7 @@ impl<C: Codec> DeltaStream<C> {
     }
 
     /// `ops`, in order.
+    #[cfg(test)]
     pub(super) fn from_ops(ops: &[C::Op]) -> Self {
         let mut list = Self::default();
         list.extend(ops);

@@ -1,6 +1,6 @@
 //! ★ `LAMBDA_VM_HOST_HOIST` on real block proves: a block proved with every
 //! hoisted part on is the block proved with none, under the word memory
-//! format (pages one table a page and in runs) and the split format, with a
+//! format (pages one table a page and in runs), with a
 //! private input across two pages: the same partition, heights, counts,
 //! output and group roots, the proof verifies (in record mode, the default,
 //! the hoisted final state built once), and under the deterministic
@@ -13,7 +13,6 @@ use crate::block_whir::{
     BlockFormat, BlockWhirProof, Deviations, prove_block_whir_with, verify_block_whir,
 };
 use crate::tables::MaxRowsConfig;
-use crate::tables::fused_memory::MemoryFormat;
 use crate::tables::trace_builder::HostHoist;
 use crate::test_utils::asm_elf_bytes;
 use stark::proof::options::ProofOptions;
@@ -44,17 +43,15 @@ fn bytes(proof: &BlockWhirProof) -> Vec<u8> {
         .to_vec()
 }
 
-fn assert_host_hoist_identity(memory: MemoryFormat, page_run_log2: u8) {
+fn assert_host_hoist_identity(page_run_log2: u8) {
     use crate::tables::trace_builder::host_hoist::calls;
     let _turn = calls::turn();
     // Record mode unless the walkers or the history are turned off.
     let record = std::env::var("LAMBDA_VM_BLOCK_WALKERS").map_or(true, |v| v.trim() != "0")
         && std::env::var("LAMBDA_VM_EXEC_HISTORY").map_or(true, |v| v.trim() != "0");
     let opts = ProofOptions::default_test_options();
-    let format = BlockFormat::production()
-        .with_memory(memory)
-        .with_page_run(page_run_log2);
-    let what = format!("{memory:?}, page-run log2 {page_run_log2}");
+    let format = BlockFormat::production().with_page_run(page_run_log2);
+    let what = format!("page-run log2 {page_run_log2}");
     let _ = calls::take_states();
     let (elf, off) = proved(&format, HostHoist::none().counted());
     assert_eq!(
@@ -102,16 +99,11 @@ mod the_host_hoist_proves_the_same_block {
 
     #[test]
     fn words() {
-        assert_host_hoist_identity(MemoryFormat::Words, 0);
+        assert_host_hoist_identity(0);
     }
 
     #[test]
     fn words_with_page_runs() {
-        assert_host_hoist_identity(MemoryFormat::Words, 4);
-    }
-
-    #[test]
-    fn split() {
-        assert_host_hoist_identity(MemoryFormat::Split, 0);
+        assert_host_hoist_identity(4);
     }
 }

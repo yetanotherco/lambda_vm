@@ -77,22 +77,17 @@ pub(crate) fn block_frame_laps(
         )));
     }
     // The retired fused memory tables: none, any stated pair refused.
-    fused_tables(format, statement.fused_memory)?;
-    // Under the word memory format, none of the tables it retires, and its
-    // own tables' counts; under any other format no word table.
-    word_tables_under(
-        format.memory,
-        statement.table_counts,
-        statement.fused_memory,
-    )?;
-    let words = word_counts_under(format.memory, statement.word_memory)?;
-    // Under the word memory format no table of a chip it takes no call of
-    // (IS_WH, BLAKE3, ECSM, HINT).
-    chip_tables_under(format.memory, statement.table_counts, statement.word_memory)?;
-    // The call tables: under the word memory format only kinds this build
-    // knows and whose table has landed, in increasing order, each under its
-    // cap; under any other format none.
-    let calls = crate::call_tables::call_tables_under(format.memory, statement.call_tables)?;
+    fused_tables(statement.fused_memory)?;
+    // None of the tables the word memory format retires (LOAD, STORE, MEMW,
+    // MEMW_A), and the word tables' counts.
+    retired_tables(statement.table_counts)?;
+    let words = stated_word_counts(statement.word_memory)?;
+    // No table of a chip the word memory format takes no call of (IS_WH,
+    // BLAKE3, ECSM, HINT).
+    chip_tables(statement.table_counts, statement.word_memory)?;
+    // The call tables: only kinds this build knows and whose table has
+    // landed, in increasing order, each under its cap.
+    let calls = crate::call_tables::call_tables_of(statement.call_tables)?;
     let num_tables = statement.table_num_vars.len();
     // Every table but the page tables, from the statement's counts.
     let Some(other_tables) = statement
@@ -155,22 +150,17 @@ pub(crate) fn block_frame_laps(
         cpu_heights,
         statement.public_output,
     )?;
-    // Under the word memory format no PAGE AIR a listed page: the page tables
-    // are built straight from the list.
+    // The page tables are built straight from the list.
     let mut airs = block_airs(
         &program,
         proof_options,
-        page_air_pages(format.memory, &page_configs),
         statement.table_counts,
         &inputs,
         format.keccak_rnd,
-        format.memw_aligned,
         format.registers,
         format.ecdas,
     );
-    if format.memory == crate::tables::fused_memory::MemoryFormat::Words {
-        airs.with_word_memory_at(proof_options, words, &page_configs, format.page_runs())?;
-    }
+    airs.with_word_memory_at(proof_options, words, &page_configs, format.page_run_log2)?;
     airs.with_call_tables(proof_options, &calls)?;
     airs.with_local_bytes(proof_options, local_count);
     lap("airs");
@@ -198,25 +188,23 @@ pub(crate) fn block_frame_laps(
             .zip(statement.table_num_vars)
             .map(|(air, &num_vars)| (air.name(), num_vars)),
     )?;
-    // Every PAGE_W table at its one height (none outside the word memory format).
+    // Every PAGE_W table at its one height.
     check_page_w_heights(
         air_refs
             .iter()
             .zip(statement.table_num_vars)
             .map(|(air, &num_vars)| (air.name(), num_vars)),
     )?;
-    // Under the word memory format every page table at its place, name and
-    // height, as the verifier cut them.
-    if format.memory == crate::tables::fused_memory::MemoryFormat::Words {
-        check_page_table_heights(
-            &page_tables,
-            first_page_index(&airs)?,
-            air_refs
-                .iter()
-                .zip(statement.table_num_vars)
-                .map(|(air, &num_vars)| (air.name(), num_vars)),
-        )?;
-    }
+    // Every page table at its place, name and height, as the verifier cut
+    // them.
+    check_page_table_heights(
+        &page_tables,
+        first_page_index(&airs)?,
+        air_refs
+            .iter()
+            .zip(statement.table_num_vars)
+            .map(|(air, &num_vars)| (air.name(), num_vars)),
+    )?;
     // Under the in-row register format MEMW_R's slot holds the residual register tables,
     // their rows capped.
     if format.registers == crate::tables::register::RegisterFormat::InRow {
@@ -533,7 +521,7 @@ pub(crate) fn verify_block_whir_traced<L: LocalPart>(
             elf_bytes,
             &proof.public_output,
             &proof.table_counts,
-            &fused_statement_words(format.memory, proof.word_memory, &proof.call_tables),
+            &fused_statement_words(proof.word_memory, &proof.call_tables),
             proof.num_private_input_pages,
             &proof.runtime_page_ranges,
             &proof.table_num_vars,

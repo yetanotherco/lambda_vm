@@ -16,7 +16,6 @@ use super::halt_pc_forgery_poc::{opts, run_logs};
 use crate::VmAirs;
 
 use crate::tables::MaxRowsConfig;
-use crate::tables::trace_builder::Traces;
 use crate::test_utils::asm_elf_bytes;
 
 const GUEST: &str = "all_instructions_64";
@@ -32,8 +31,9 @@ fn cpu_proof_start_matches_air_refs_layout() {
     let elf = asm_elf_bytes(GUEST);
     let program = Elf::load(&elf).unwrap();
     let options = opts();
-    let traces = Traces::from_elf_and_logs(&program, &run_logs(&elf), &MaxRowsConfig::small(), &[])
-        .expect("trace build");
+    let traces =
+        crate::test_utils::whole_run_traces(&program, &run_logs(&elf), &MaxRowsConfig::small())
+            .expect("trace build");
     let register = crate::test_utils::halted_register_commitment(&options, &program, &[]);
     for include_halt in [false, true] {
         for (copy, blake3) in [(0, 0), (3, 1)] {
@@ -52,12 +52,10 @@ fn cpu_proof_start_matches_air_refs_layout() {
                     &program,
                     &options,
                     false,
-                    &[],
                     &counts,
                     &vec![4; counts.cpu],
                     None,
                     include_halt,
-                    None,
                     register.preprocessed(),
                 );
                 let refs = airs.air_refs();

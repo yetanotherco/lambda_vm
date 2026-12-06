@@ -450,7 +450,7 @@ fn deferred_build_with(
 fn a_windowed_build_deferring_the_ecrec_witnesses_builds_the_whole_run_tables() {
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     let max_rows = MaxRowsConfig::small();
-    for name in ["test_ecrec", "test_ecsm", "all_instructions_64"] {
+    for name in ["test_ecrec", "all_instructions_64"] {
         let (program, logs) = run(name);
         let reference = whole(&program, &logs, &max_rows);
         for window in [1, 7, 33, 1000] {

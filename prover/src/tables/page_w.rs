@@ -1,5 +1,5 @@
 //! PAGE_W bookends each aligned word under
-//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words). Each row produces its init at
+//! the word memory format. Each row produces its init at
 //! timestamp zero and consumes the final token. Untouched words cancel.
 //!
 //! PAGE_W alone mints word tokens. The aligned page base and preprocessed OFFSET give canonical

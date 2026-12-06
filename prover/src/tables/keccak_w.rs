@@ -1,5 +1,5 @@
 //! KECCAK_W proves Keccak-256 with
-//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words). Each row absorbs one block
+//! the word memory format. Each row absorbs one block
 //! and delegates its permutation on Keccak. [`BusId::KeccakSponge`] carries the state and running
 //! position. [`keccak::emit_sponge_rules`] supplies the shared mask, padding-length, initial-state
 //! and address-span rules.

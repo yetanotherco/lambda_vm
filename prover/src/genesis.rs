@@ -2,12 +2,13 @@
 
 use stark::multilinear_table::PreparedColumn;
 
-use crate::tables::page::{self, PageConfig};
+use crate::tables::page::PageConfig;
 
-/// Genesis page height comes from [`page::DEFAULT_PAGE_SIZE`]. The verifier gets the same height
-/// from [`page::preprocessed_columns`] independently of the proof.
-#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
-pub(crate) const PAGE_NUM_VARS: usize = page::DEFAULT_PAGE_SIZE.trailing_zeros() as usize;
+/// Genesis page height comes from [`crate::tables::page::DEFAULT_PAGE_SIZE`]. The verifier gets the same height
+/// from [`crate::tables::page::preprocessed_columns`] independently of the proof.
+#[cfg(test)]
+pub(crate) const PAGE_NUM_VARS: usize =
+    crate::tables::page::DEFAULT_PAGE_SIZE.trailing_zeros() as usize;
 
 /// Stack both preprocessed columns, `[OFFSET, INIT]`. `check_preprocessed` skips only a prefix, so
 /// stacking INIT alone would leave an unrepresentable skip set.

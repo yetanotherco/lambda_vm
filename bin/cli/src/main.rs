@@ -884,14 +884,13 @@ fn cmd_prove_block_base(
         eprintln!("BLOCK BASE GKR LADDER: {:?}", format.argue.ladder());
     }
     eprintln!(
-        "BLOCK BASE ONLY: base {:?} · group {:?} · blowup {} · leaves {:?} · trees {:?} · memory \
-         {:?} · no recursion in this process",
+        "BLOCK BASE ONLY: base {:?} · group {:?} · blowup {} · leaves {:?} · trees {:?} · no \
+         recursion in this process",
         format.zf.base.hash,
         format.group,
         format.zf.whir_blowup,
         format.zf.whir_leaves,
         format.zf.whir_trees,
-        format.memory,
     );
     #[cfg(feature = "cuda")]
     stark::grinding::reset_gpu_grind_calls();

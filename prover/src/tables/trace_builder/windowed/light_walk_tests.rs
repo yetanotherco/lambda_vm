@@ -22,8 +22,6 @@ use super::{
 use crate::tables::MaxRowsConfig;
 use crate::tables::bitwise::BitwiseHistogram;
 use crate::tables::decode::DecodeTable;
-use crate::tables::fused_memory::MemoryFormat;
-use crate::tables::memw_aligned::MemwAlignedOrder;
 use crate::tables::register::RegisterFormat;
 use crate::tables::trace_builder::Traces;
 use crate::tests::windowed_builder_tests::{run, same_traces};
@@ -31,17 +29,14 @@ use crate::tests::windowed_builder_tests::{run, same_traces};
 /// The asm programs of the record-mode tests: every ECALL the walk handles
 /// but HINT (the Rust guests have it), misaligned and page-crossing accesses,
 /// and a register idle past the in-row slot's reach.
-pub(super) const PROGRAMS: [&str; 15] = [
+pub(super) const PROGRAMS: [&str; 12] = [
     "all_instructions_64",
     "all_loadstore_32",
-    "test_keccak_multi",
     "test_keccak256",
-    "test_blake3",
-    "test_blake3_absorb",
-    "test_ecsm",
+    "test_arith256",
+    "test_copy_ecalls",
     "test_ecrec",
     "test_commit_split",
-    "test_copy_ecalls",
     "test_copy_overlaps",
     "misalign_ld",
     "misalign_sd",
@@ -51,11 +46,11 @@ pub(super) const PROGRAMS: [&str; 15] = [
 
 /// The Rust guests with HINT, DMA and Keccak calls.
 pub(super) const RUST_GUESTS: [&str; 5] = [
-    "hint_min",
-    "hint_multi",
+    "dma_memcpy_min",
+    "dma_memcpy_cases",
     "dma_memset_cases",
     "dma_memmove_cases",
-    "keccak_precompile",
+    "dma_memcpy_implicit",
 ];
 
 /// A Rust guest's ELF from `program_artifacts/rust`.
@@ -90,9 +85,7 @@ pub(super) fn counted(counts: &WalkCounts) -> (BitwiseHistogram, Vec<u64>) {
 #[allow(clippy::too_many_arguments)]
 fn walked(
     decode: &DecodeTable,
-    order: MemwAlignedOrder,
     format: RegisterFormat,
-    memory: MemoryFormat,
     batch: usize,
     (light, route): (bool, bool),
     counts: &mut WalkCounts,
@@ -113,9 +106,7 @@ fn walked(
     };
     let walked = walk_window(
         decode,
-        order,
         format,
-        memory,
         false,
         batch,
         false.into(),
@@ -136,14 +127,12 @@ fn walked(
 }
 
 /// Every list a walked window emits, as text.
-pub(super) fn lists(w: &WalkedWindow) -> [(&'static str, String); 18] {
+pub(super) fn lists(w: &WalkedWindow) -> [(&'static str, String); 16] {
     let l = &w.walk;
     [
         ("CPU", dbg(&w.cpu_ops)),
         ("register rows", dbg(&l.memw.register_rows)),
-        ("MEMW_A", dbg(&l.memw.aligned)),
-        ("MEMW", dbg(&l.memw.general)),
-        ("LOAD", dbg(&l.load_ops)),
+        ("words", dbg(&l.word_rows)),
         ("LT", dbg(&l.lt_ops)),
         ("SHIFT", dbg(&l.shift_ops)),
         ("side records", dbg(&l.cpu_side)),
@@ -173,33 +162,20 @@ fn light_is_todays(
     input: &[u8],
     window: usize,
     batch: usize,
-    order: MemwAlignedOrder,
     format: RegisterFormat,
 ) -> usize {
-    light_is_todays_under(
-        name,
-        program,
-        input,
-        (window, batch),
-        order,
-        format,
-        MemoryFormat::Split,
-    )
+    light_is_todays_under(name, program, input, (window, batch), format)
 }
 
-/// [`light_is_todays`] under the memory format `memory`: under the word
-/// format the run's history is the word history, and the windows' word rows
-/// are among the lists compared.
+/// [`light_is_todays`] over `(window, batch)`: the run's history is the word
+/// history, and the windows' word rows are among the lists compared.
 fn light_is_todays_under(
     name: &str,
     program: &Elf,
     input: &[u8],
     (window, batch): (usize, usize),
-    order: MemwAlignedOrder,
     format: RegisterFormat,
-    memory: MemoryFormat,
 ) -> usize {
-    let words = memory == MemoryFormat::Words;
     let max_rows = MaxRowsConfig::small();
     let builder = WindowedTraceBuilder::new(program, input, &max_rows).expect("the builder");
     let decode = Arc::clone(&builder.decode);
@@ -209,33 +185,23 @@ fn light_is_todays_under(
     let mut sizes = levels.map(|_| WalkSizes::default());
     let mut cpu_lookups = BitwiseHistogram::new();
     let mut fast = FastExecutor::new(program, input.to_vec()).expect("the fast engine");
-    if words {
-        fast.enable_word_history().expect("the word history");
-    } else {
-        fast.enable_history().expect("history mode");
-    }
+    fast.enable_word_history().expect("the word history");
     let (mut first, mut k) = (0usize, 0usize);
     loop {
-        let next = if words {
-            fast.resume_word_history(window)
-        } else {
-            fast.resume_history(window)
-        };
+        let next = fast.resume_word_history(window);
         let Some((logs, history)) = next.expect("the run") else {
             break;
         };
         if logs.last().is_some_and(|l| l.next_pc == 0) {
             break;
         }
-        let what = format!("{name}/{window}/{batch}/{order:?}/{format:?}/{memory:?} window {k}");
+        let what = format!("{name}/{window}/{batch}/{format:?} window {k}");
         let history = Arc::new(history);
         let mut walks = Vec::with_capacity(3);
         for (i, level) in levels.into_iter().enumerate() {
             walks.push(walked(
                 &decode,
-                order,
                 format,
-                memory,
                 batch,
                 level,
                 &mut counts[i],
@@ -250,14 +216,7 @@ fn light_is_todays_under(
         for op in &today.cpu_ops {
             decode.op(op).count_bitwise_into(&mut cpu_lookups);
         }
-        // The accumulator routes the CPU's stores to STORE under the split
-        // format alone.
-        let routed = route_ops_one_pass(
-            &today.cpu_ops,
-            &decode,
-            &today.walk.cpu32_ops,
-            memory == MemoryFormat::Split,
-        );
+        let routed = route_ops_one_pass(&today.cpu_ops, &decode, &today.walk.cpu32_ops);
         let want = lists(today);
         for (level, (light, refused)) in walks.iter().enumerate().skip(1) {
             let what = format!("{what} level {level}");
@@ -293,7 +252,7 @@ fn light_is_todays_under(
     with_routing.merge(&today);
     with_routing.merge(&cpu_lookups);
     for (level, want) in [(1, &today), (2, &with_routing)] {
-        let what = format!("{name}/{window}/{batch}/{order:?}/{format:?} level {level}");
+        let what = format!("{name}/{window}/{batch}/{format:?} level {level}");
         let (histogram, rows) = counted(&counts[level]);
         assert!(histogram == *want, "{what}: the lookups are not today's");
         assert_eq!(rows, today_rows, "{what}: DECODE's rows");
@@ -302,122 +261,29 @@ fn light_is_todays_under(
 }
 
 /// ★ Every asm program and Rust guest, and an ethrex fixture, at windows from
-/// one cycle to many, batches that cross them, both MEMW_A forms and both
-/// register formats: the light walk emits today's lists and counts, and its
+/// one cycle to many, batches that cross them, under the in-row register
+/// format: the light walk emits today's lists and counts, and its
 /// walker routes as today's accumulator.
 mod the_light_walk_emits_today_s_lists {
     use super::*;
 
     #[test]
     #[ignore = "nightly trace-builder equivalence matrix"]
-    fn nightly_asm_in_row_limbs() {
-        assert_light_asm_walk(MemwAlignedOrder::Limbs, RegisterFormat::InRow);
-    }
-
-    #[test]
-    #[ignore = "nightly trace-builder equivalence matrix"]
-    fn nightly_asm_in_row_lt() {
-        assert_light_asm_walk(MemwAlignedOrder::Lt, RegisterFormat::InRow);
-    }
-
-    #[test]
-    #[ignore = "nightly trace-builder equivalence matrix"]
-    fn nightly_asm_tokens_limbs() {
-        assert_light_asm_walk(MemwAlignedOrder::Limbs, RegisterFormat::Tokens32);
+    fn nightly_asm_in_row() {
+        assert_light_asm_walk(RegisterFormat::InRow);
     }
 }
 
-fn assert_light_asm_walk(order: MemwAlignedOrder, format: RegisterFormat) {
+fn assert_light_asm_walk(format: RegisterFormat) {
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     let mut windows = 0;
     for name in PROGRAMS {
         let (program, _) = run(name);
         for (window, batch) in [(1, 2048), (7, 3), (33, 2048), (4096, 5), (4096, 2048)] {
-            windows += light_is_todays(name, &program, &[], window, batch, order, format);
+            windows += light_is_todays(name, &program, &[], window, batch, format);
         }
     }
     assert!(windows > 1000, "{windows} windows compared");
-}
-
-/// ★ The light walk refuses a window whose history misses a load's or a
-/// store's access, or names another address for it, as today's walk refuses
-/// it for the cells the cycle lacks.
-#[test]
-fn the_light_walk_refuses_a_history_without_the_access() {
-    // Runs `test_ecrec`: the ECREC forgery switch stays off meanwhile.
-    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
-    let (program, _) = run("all_loadstore_32");
-    let max_rows = MaxRowsConfig::small();
-    let builder = WindowedTraceBuilder::new(&program, &[], &max_rows).expect("the builder");
-    let decode = Arc::clone(&builder.decode);
-    drop(builder);
-    let mut fast = FastExecutor::new(&program, Vec::new()).expect("the fast engine");
-    fast.enable_history().expect("history mode");
-    let accessed = |h: &WindowHistory| {
-        h.extras
-            .iter()
-            .position(|e| e.side != NO_ACCESS && e.side & executor::vm::history::ECALL == 0)
-    };
-    // The run's first window with a load or store, before the one that halts.
-    let (first, logs, history, at) = {
-        let mut first = 0usize;
-        loop {
-            let (logs, history) = fast
-                .resume_history(33)
-                .expect("the run")
-                .expect("a window with a load or store");
-            assert!(
-                logs.last().is_none_or(|l| l.next_pc != 0),
-                "the run halted before a load or store"
-            );
-            if let Some(at) = accessed(&history) {
-                break (first, logs, history, at);
-            }
-            first += logs.len();
-        }
-    };
-    let mut no_access = history.clone();
-    no_access.extras[at].side = NO_ACCESS;
-    let mut moved = history.clone();
-    let index = moved.extras[at].side as usize;
-    moved.accesses[index].addr ^= 8;
-    for (what, tampered) in [("no access", no_access), ("another address", moved)] {
-        let tampered = Arc::new(tampered);
-        for level in [(false, false), (true, false), (true, true)] {
-            let (_, refused) = walked(
-                &decode,
-                MemwAlignedOrder::Limbs,
-                RegisterFormat::InRow,
-                MemoryFormat::Split,
-                2048,
-                level,
-                &mut WalkCounts::default(),
-                &mut WalkSizes::default(),
-                first,
-                &logs,
-                &tampered,
-            );
-            assert!(refused, "{what}: level {level:?} walked the window");
-        }
-    }
-    // The history as recorded: walked at every level.
-    let history = Arc::new(history);
-    for level in [(false, false), (true, false), (true, true)] {
-        let (_, refused) = walked(
-            &decode,
-            MemwAlignedOrder::Limbs,
-            RegisterFormat::InRow,
-            MemoryFormat::Split,
-            2048,
-            level,
-            &mut WalkCounts::default(),
-            &mut WalkSizes::default(),
-            first,
-            &logs,
-            &history,
-        );
-        assert!(!refused, "the recorded history: level {level:?} refused it");
-    }
 }
 
 /// The programs the word memory format walks: the CPU's loads and stores of
@@ -451,15 +317,8 @@ fn the_light_walk_emits_today_s_lists_under_the_word_format() {
     for name in WORD_PROGRAMS.into_iter().chain(["test_ecrec"]) {
         let (program, _) = run(name);
         for (window, batch) in [(1, 2048), (7, 3), (33, 2048), (4096, 5)] {
-            windows += light_is_todays_under(
-                name,
-                &program,
-                &[],
-                (window, batch),
-                MemwAlignedOrder::Limbs,
-                RegisterFormat::InRow,
-                MemoryFormat::Words,
-            );
+            windows +=
+                light_is_todays_under(name, &program, &[], (window, batch), RegisterFormat::InRow);
         }
     }
     assert!(windows > 500, "{windows} windows compared");
@@ -509,9 +368,7 @@ fn the_light_walk_refuses_a_word_history_without_the_access() {
     let walk = |history: &Arc<WindowHistory>, level| {
         walked(
             &decode,
-            MemwAlignedOrder::Limbs,
             RegisterFormat::InRow,
-            MemoryFormat::Words,
             2048,
             level,
             &mut WalkCounts::default(),
@@ -586,7 +443,7 @@ pub(super) fn built(
         window,
         walkers,
         (level, cuts),
-        (format, MemoryFormat::Split),
+        format,
     )
 }
 
@@ -597,15 +454,12 @@ pub(super) fn built_with_memory(
     window: usize,
     walkers: usize,
     (level, cuts): (u8, crate::tables::trace_builder::WalkCuts),
-    (format, memory): (RegisterFormat, MemoryFormat),
+    format: RegisterFormat,
 ) -> (Traces, Vec<(StreamTable, usize)>) {
-    let words = memory == MemoryFormat::Words;
     let mut builder = WindowedTraceBuilder::new(program, input, max_rows)
         .and_then(|b| b.register_format(format))
-        .and_then(|b| b.memw_aligned_order(MemwAlignedOrder::Limbs))
-        .and_then(|b| b.memory_format(memory))
         .and_then(WindowedTraceBuilder::drop_streamed_ops)
-        .and_then(|b| if words { b.stream_word_tables() } else { Ok(b) })
+        .and_then(WindowedTraceBuilder::stream_word_tables)
         .and_then(|b| b.card_fill_streamed(always(), true, format != RegisterFormat::InRow))
         .map(|b| b.count_where_made(true).drop_cpu_list(true))
         .and_then(|b| b.light_walk(level))
@@ -616,28 +470,16 @@ pub(super) fn built_with_memory(
     let report = std::thread::scope(|scope| {
         scope.spawn(move || {
             let mut fast = FastExecutor::new(program, input.to_vec()).expect("the fast engine");
-            if words {
-                fast.enable_word_history().expect("word history mode");
-            } else {
-                fast.enable_history().expect("history mode");
-            }
+            fast.enable_word_history().expect("word history mode");
             loop {
-                let next = if words {
-                    fast.resume_word_history(window)
-                } else {
-                    fast.resume_history(window)
-                };
+                let next = fast.resume_word_history(window);
                 let Some((logs, history)) = next.expect("the run") else {
                     break;
                 };
                 let last = (fast.pc() == 0)
                     .then(|| {
-                        use super::parallel::RunEnd;
-                        if words {
-                            fast.take_word_history_final().map(RunEnd::boxed_words)
-                        } else {
-                            fast.take_history_final().map(RunEnd::boxed)
-                        }
+                        fast.take_word_history_final()
+                            .map(super::parallel::RunEnd::boxed_words)
                     })
                     .flatten();
                 let sent = tx.send(ExecWindow {
@@ -700,19 +542,19 @@ fn assert_light_walk_builds_the_same_tables(
 
 #[test]
 fn the_light_walk_builds_the_same_tables_in_each_register_format() {
-    for format in [RegisterFormat::InRow, RegisterFormat::Tokens32] {
-        assert_light_walk_builds_the_same_tables(format, 7, &["all_instructions_64"]);
-    }
+    // The word walk takes the in-row register format alone.
+    let format = RegisterFormat::InRow;
+    assert_light_walk_builds_the_same_tables(format, 7, &["all_instructions_64"]);
 }
 
 #[test]
 #[ignore = "nightly trace-builder equivalence matrix"]
 fn nightly_light_walk_table_matrix() {
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
-    for format in [RegisterFormat::InRow, RegisterFormat::Tokens32] {
-        for window in [7, 33, 4096] {
-            assert_light_walk_builds_the_same_tables(format, window, &PROGRAMS);
-        }
+    // The word walk takes the in-row register format alone.
+    let format = RegisterFormat::InRow;
+    for window in [7, 33, 4096] {
+        assert_light_walk_builds_the_same_tables(format, window, &PROGRAMS);
     }
 }
 

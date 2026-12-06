@@ -42,15 +42,18 @@ fn walked(program: &Elf, max_rows: &MaxRowsConfig, window: usize) -> Walked {
         let logs = &logs;
         scope.spawn(move || {
             let mut fast = FastExecutor::new(program, Vec::new()).expect("the fast engine");
-            fast.enable_history().expect("history mode");
-            while let Some((window_logs, history)) = fast.resume_history(window).expect("the run") {
+            fast.enable_word_history().expect("history mode");
+            while let Some((window_logs, history)) =
+                fast.resume_word_history(window).expect("the run")
+            {
                 logs.lock()
                     .expect("the logs")
                     .extend_from_slice(&window_logs);
                 let last = (fast.pc() == 0)
                     .then(|| {
-                        fast.take_history_final()
-                            .map(crate::tables::trace_builder::windowed::parallel::RunEnd::boxed)
+                        fast.take_word_history_final().map(
+                            crate::tables::trace_builder::windowed::parallel::RunEnd::boxed_words,
+                        )
                     })
                     .flatten();
                 let sent = tx.send(ExecWindow {
@@ -113,13 +116,14 @@ fn put(out: &mut Vec<u8>, words: &[u64]) {
 #[test]
 #[ignore = "writes the kernel's vectors to REGISTER_ROWS_VECTORS"]
 fn write_the_register_rows_kernel_vectors() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     let path = std::env::var("REGISTER_ROWS_VECTORS").expect("REGISTER_ROWS_VECTORS");
     let max_rows = MaxRowsConfig::small();
     let cases = [
-        ("test_keccak_multi", 7usize),
+        ("test_keccak256", 7usize),
         ("all_instructions_64", 33),
         ("test_commit_split", 7),
-        ("test_ecsm", 33),
+        ("test_ecrec", 33),
         ("test_copy_ecalls", 7),
         ("misalign_sd", 33),
     ];

@@ -351,8 +351,6 @@ impl<T: Copy> PageMut<'_, T> {
 /// prover's image) and [`PagedMem<u8>`] (the continuation's carried image), so
 /// trace generation can consume either without changing the monolithic path.
 pub trait ImageSource {
-    /// Byte at `addr`, or 0 if absent.
-    fn image_get(&self, addr: u64) -> u8;
     /// Iterate `(addr, byte)` over every byte present in the image.
     fn image_iter(&self) -> impl Iterator<Item = (u64, u8)> + '_;
     /// The image bucketed into whole pages: each page that holds a byte of
@@ -382,9 +380,6 @@ pub(crate) fn init_page_data_by_byte<I: ImageSource + ?Sized>(image: &I) -> Hash
 
 impl ImageSource for HashMap<u64, u8> {
     #[inline]
-    fn image_get(&self, addr: u64) -> u8 {
-        self.get(&addr).copied().unwrap_or(0)
-    }
     fn image_iter(&self) -> impl Iterator<Item = (u64, u8)> + '_ {
         self.iter().map(|(&addr, &byte)| (addr, byte))
     }
@@ -392,9 +387,6 @@ impl ImageSource for HashMap<u64, u8> {
 
 impl ImageSource for PagedMem<u8> {
     #[inline]
-    fn image_get(&self, addr: u64) -> u8 {
-        self.get(addr)
-    }
     fn image_iter(&self) -> impl Iterator<Item = (u64, u8)> + '_ {
         self.iter()
     }
