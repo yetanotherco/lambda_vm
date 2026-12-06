@@ -224,6 +224,7 @@ pub(crate) fn absorb_tagged(
 
 /// Every table's `(main width, height in variables)`, checked to be what the
 /// AIR says and a power of two tall.
+#[cfg(test)]
 pub(crate) fn shapes_of(pairs: &[crate::AirTracePair<'_>]) -> Result<Vec<Shape>, Error> {
     pairs
         .iter()

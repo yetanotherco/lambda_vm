@@ -8,7 +8,7 @@
 //! argument (no local-to-global bookend, no cross-epoch proof).
 //!
 //! The proof is [`stark::multilinear_block`]'s: the tables split into groups a
-//! card holds ([`block_groups`], a function of the shapes and of
+//! card holds ([`multilinear_block::block_groups`], a function of the shapes and of
 //! [`BlockFormat`]); phase A commits each group and lets its codewords go;
 //! every root goes into the transcript and `(z, α, β)` are drawn once; phase B
 //! argues and opens each group on its own fork of that transcript. The bus
@@ -26,13 +26,12 @@
 use crypto::fiat_shamir::is_transcript::IsTranscript;
 use executor::elf::Elf;
 use executor::vm::engine::{Engine, EngineKind};
-use executor::vm::execution::Executor;
 use executor::vm::shadow::{ShadowCheck, WindowStart};
 use math::field::element::FieldElement;
 use multilinear::mle::Mle;
 use multilinear::whir_chain::{ArgueFormat, ChainConfig, FinalPoly, GkrLadder, GroupFold};
 use rayon::prelude::*;
-use stark::multilinear_block::{self, BlockCommitted, GroupStamps, block_groups};
+use stark::multilinear_block::{self, BlockCommitted, GroupStamps};
 use stark::multilinear_table::{
     BatchedArgue, CommittedTable, MultiProof, TableLayout, TableStatement,
     batched::{LocalArgue, VerifierChecks},
@@ -42,7 +41,7 @@ use stark::trace::TraceTable;
 use std::time::Instant;
 
 use crate::multilinear_prove::{
-    absorb_tagged, chain_config_under, layout_of, preprocessed_mles, shapes_of, stacks,
+    absorb_tagged, chain_config_under, layout_of, preprocessed_mles, stacks,
     verifier_preprocessed_mles,
 };
 use crate::statement::{self, MULTILINEAR_BLOCK_TAG};
@@ -2084,8 +2083,8 @@ pub struct ExecutorStamps {
     /// Executing, the logs written as it goes.
     pub run: f64,
     /// Handing each window out: its logs moved out as they lie
-    /// ([`Executor::resume_owned`]) and the memory snapshot at the next
-    /// window's start.
+    /// ([`Executor::resume_owned`](executor::vm::execution::Executor::resume_owned))
+    /// and the memory snapshot at the next window's start.
     pub handoff: f64,
     /// The windows handed out.
     pub windows: usize,
@@ -3573,7 +3572,7 @@ fn table_of<'a>(
 }
 
 /// [`table_of`], its preprocessed-column check `check`ed or not (a test's
-/// [`Deviations::unchecked_preprocessed`]).
+/// `Deviations::unchecked_preprocessed`).
 fn table_of_checked<'a>(
     air: &'a dyn stark::traits::AIR<Field = F, FieldExtension = E, PublicInputs = ()>,
     trace: &mut TraceTable<F, E>,
@@ -4472,10 +4471,12 @@ pub(crate) struct Deviations {
     pub memory_target: Option<u64>,
     /// On the whole-run path, the traces edited after their cuts and before
     /// the proof, as a prover of other tables would.
+    #[cfg(test)]
     pub tamper_traces: Option<fn(&mut Traces)>,
     /// On the whole-run path, the tables committed without the prover's own
     /// check of their preprocessed columns against the program's, so a table
     /// whose program columns were edited reaches the verifier.
+    #[cfg(test)]
     pub unchecked_preprocessed: bool,
     /// Whether the card fills KECCAK_RND from its records, instead of the
     /// knob ([`block_card_fill`]).
@@ -5073,12 +5074,14 @@ fn prove_block_whir_body(
     refuse_unprovable(format)?;
     let program = Elf::load(elf_bytes).map_err(|e| Error::ElfLoad(format!("{e}")))?;
 
-    if let Some(window_log2) = options.window_log2 {
-        let proof = prove_streamed(
+    let Some(window_log2) = options.window_log2 else {
+        // The whole-run build is the tests' oracle for the windowed one; the
+        // library proves windowed only (`BlockOptions::production`).
+        #[cfg(test)]
+        return prove_whole_run(
             &program,
             elf_bytes,
             private_inputs,
-            1usize << window_log2,
             proof_options,
             format,
             options,
@@ -5086,12 +5089,50 @@ fn prove_block_whir_body(
             inproc,
             tcp,
             on_statement,
-            early,
-            on_group,
-            &mut stamps,
-        )?;
-        return Ok((proof, stamps));
-    }
+            stamps,
+        );
+        #[cfg(not(test))]
+        return Err(Error::Prover(
+            "the block prover needs the windowed build (`window_log2`)".into(),
+        ));
+    };
+    let proof = prove_streamed(
+        &program,
+        elf_bytes,
+        private_inputs,
+        1usize << window_log2,
+        proof_options,
+        format,
+        options,
+        deviations,
+        inproc,
+        tcp,
+        on_statement,
+        early,
+        on_group,
+        &mut stamps,
+    )?;
+    Ok((proof, stamps))
+}
+
+/// The whole-run build: the classic trace builder over the whole run, then
+/// [`prove_traces_with_cluster`]. Test-only, the oracle the windowed build is
+/// compared with.
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+fn prove_whole_run(
+    program: &Elf,
+    elf_bytes: &[u8],
+    private_inputs: &[u8],
+    proof_options: &ProofOptions,
+    format: &BlockFormat,
+    options: &BlockOptions,
+    deviations: &Deviations,
+    inproc: Option<multilinear_block::InprocWorkers>,
+    tcp: Option<&cluster::tcp::Topology>,
+    on_statement: StatementObserver<'_>,
+    mut stamps: BlockStamps,
+) -> Result<(BlockWhirProof<LocalArgues>, BlockStamps), Error> {
     if inproc.is_some() || tcp.is_some() {
         return Err(Error::Prover(
             "cluster witness replay needs the windowed build (`window_log2`)".into(),
@@ -5145,7 +5186,7 @@ fn prove_block_whir_body(
     }
 
     let t = Instant::now();
-    let result = Executor::new(&program, private_inputs.to_vec())
+    let result = executor::vm::execution::Executor::new(program, private_inputs.to_vec())
         .map_err(|e| Error::Execution(format!("{e}")))?
         .run()
         .map_err(|e| Error::Execution(format!("{e}")))?;
@@ -5154,7 +5195,7 @@ fn prove_block_whir_body(
     crate::tables::trace_builder::build_stamps::start();
     let t = Instant::now();
     let mut traces =
-        Traces::from_elf_and_logs(&program, &result.logs, &options.max_rows, private_inputs)?;
+        Traces::from_elf_and_logs(program, &result.logs, &options.max_rows, private_inputs)?;
     drop(result);
     stamps.build = t.elapsed().as_secs_f64();
     stamps.build_marks = crate::tables::trace_builder::build_stamps::take();
@@ -5184,7 +5225,7 @@ fn prove_block_whir_body(
     }
     stamps.prep = t.elapsed().as_secs_f64();
     let proof = prove_traces_with_cluster(
-        &program,
+        program,
         elf_bytes,
         &mut traces,
         proof_options,
@@ -5343,6 +5384,7 @@ pub(crate) fn prove_traces(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn prove_traces_with_cluster(
     program: &Elf,
     elf_bytes: &[u8],
@@ -5407,10 +5449,10 @@ fn prove_traces_with_cluster(
 
     let prepared_columns = prepared_tables(&airs, &traces.page_configs, format)?;
     let pairs = airs.air_trace_pairs(traces);
-    let shapes = shapes_of(&pairs)?;
+    let shapes = crate::multilinear_prove::shapes_of(&pairs)?;
     let table_num_vars: Vec<u8> = shapes.iter().map(|&(_, n)| n as u8).collect();
     let config = format.chain_config(&shapes);
-    let sizes = block_groups(&shapes, config.format.stack, format.group_polys)
+    let sizes = multilinear_block::block_groups(&shapes, config.format.stack, format.group_polys)
         .map_err(|e| Error::Prover(format!("{e:?}")))?;
     check_group_count(sizes.len(), format.max_groups)?;
 

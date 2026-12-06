@@ -463,6 +463,7 @@ pub(crate) fn cpu_proof_start(include_halt: bool, table_counts: &TableCounts) ->
 }
 
 /// The CPU tables' heights of a built trace set, for [`VmAirs::new`].
+#[cfg(test)]
 pub(crate) fn cpu_heights_from_traces(traces: &Traces) -> Vec<usize> {
     traces.cpus.iter().map(|t| t.num_rows()).collect()
 }
