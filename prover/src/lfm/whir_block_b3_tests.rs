@@ -709,9 +709,9 @@ fn blake3_round_form_leaves_execute_and_refuse_the_other_form() {
 /// ★ A ROUND-FORM LEAF REFUSES A CHAIN TALLER THAN ITS STACK BOUND, on its
 /// own. The base's round form charges every chain one union bound, the rounds
 /// of a [`B3_ROUND_FORM_STACK_BOUND`]-variable chain; one variable more has
-/// the same rounds, so the chains' union check passes it, while its counts
-/// were charged a shorter stack. The host's frame refuses such a statement by
-/// its height caps; the leaf's plan refuses it before the frame is built (so
+/// the same rounds, while its counts were charged a shorter stack. The chain's
+/// own height bound refuses it, and the host's frame refuses such a statement
+/// by its height caps; the leaf's plan refuses it before the frame is built (so
 /// before the ELF is read: none is given), a table taller than the bound
 /// named.
 ///
@@ -725,13 +725,21 @@ fn a_round_form_leaf_refuses_a_table_taller_than_its_stack_bound() {
         b3_rounds: B3Rounds::WHIR3,
         ..many_groups(BaseFormat::B3_WHIR)
     };
-    // Why the union check cannot: the base's config, one variable past the
-    // bound, has the bound's rounds.
+    // The round count alone cannot tell: the base's config, one variable past
+    // the bound, has the bound's rounds. The chain's own height bound refuses
+    // it, by name, and takes the bound itself.
     let cfg = w.chain_config(&[(64, 21), (8, 20)]);
     assert!(matches!(cfg.format.rounds, RoundForm::Whir(_)));
     assert_eq!(check_round_form(&cfg), Ok(()));
     assert_eq!(cfg.rounds(bound + 1), cfg.rounds(bound));
-    assert_eq!(check_round_form_union(&cfg, bound + 1), Ok(()));
+    assert_eq!(
+        check_round_form_union(&cfg, bound + 1),
+        Err(multilinear::Error::RoundFormHeight {
+            num_vars: bound + 1,
+            max: bound,
+        })
+    );
+    assert_eq!(check_round_form_union(&cfg, bound), Ok(()));
 
     let counts = crate::TableCounts {
         cpu: 1,

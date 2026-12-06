@@ -4393,8 +4393,13 @@ fn no_production_code_builds_weakened_verifier_checks() {
         let src = std::fs::read_to_string(file).expect("a source file");
         for (at, _) in src.match_indices("VerifierChecks {") {
             let line = src[..at].lines().last().unwrap_or("");
-            if !line.trim_start().starts_with("pub struct")
-                && !line.trim_start().starts_with("impl")
+            // The sealed type's `compile_fail` doc example spells a partial
+            // value on purpose: doc attributes and comments build nothing.
+            let line = line.trim_start();
+            if !line.starts_with("pub struct")
+                && !line.starts_with("impl")
+                && !line.starts_with("doc =")
+                && !line.starts_with("//")
             {
                 built.push(format!("{}:{}", file.display(), src[..at].lines().count()));
             }
