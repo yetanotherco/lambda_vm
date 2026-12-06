@@ -283,7 +283,7 @@ fn the_page_route_is_the_verifiers_memory_formats_family() {
             words.iter().all(|c| c.len() == crate::tables::page_w::ROWS),
             "{kind}"
         );
-        for memory in [MemoryFormat::Split, MemoryFormat::Fused] {
+        for memory in std::iter::once(MemoryFormat::Split) {
             let split = page_columns(memory, &config, &p_name).expect("split");
             assert!(
                 split
@@ -785,7 +785,7 @@ fn a_word_plan_derives_and_every_leaf_emits() {
     let opts = super::super::proof::block_base_options();
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let owned = mix_statement(elf, &opts, &words, SMALL_WORDS, 2, 1);
-    for other in [MemoryFormat::Split, MemoryFormat::Fused] {
+    for other in std::iter::once(MemoryFormat::Split) {
         let refused =
             WhirBlockPlan::derive(elf, &opts, &word_test_format(other), owned.view(), None)
                 .err()
@@ -875,13 +875,13 @@ fn every_route_mutant_refuses_the_word_leaves() {
 // The leaf census under the word format
 // =============================================================================
 
-/// ★ One statement's bytes under the three memory formats are three:
-/// the split format absorbs no format word, the fused one `MEMFUSED` and its
-/// two counts, the word one `MEMWORDS` and its seven, so the three give other
-/// challenges and other block identities (the id is a digest of the bytes).
-/// The bytes are the frame's own function, as the plan calls it.
+/// ★ One statement's bytes under the two memory formats are two: the split
+/// format absorbs no format word, the word one `MEMWORDS` and its seven
+/// counts, so the two give other challenges and other block identities (the id
+/// is a digest of the bytes). The bytes are the frame's own function, as the
+/// plan calls it.
 #[test]
-fn the_three_memory_formats_give_three_statements() {
+fn the_two_memory_formats_give_two_statements() {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let opts = super::super::proof::block_base_options();
     let words = word_test_format(MemoryFormat::Words);
@@ -898,16 +898,10 @@ fn the_three_memory_formats_give_three_statements() {
             memory,
         )
     };
-    let all = [
-        bytes(MemoryFormat::Split),
-        bytes(MemoryFormat::Fused),
-        bytes(MemoryFormat::Words),
-    ];
+    let all = [bytes(MemoryFormat::Split), bytes(MemoryFormat::Words)];
     assert_ne!(all[0], all[1]);
-    assert_ne!(all[0], all[2]);
-    assert_ne!(all[1], all[2]);
     assert_eq!(
-        crate::statement::elf_digest(&all[2]),
+        crate::statement::elf_digest(&all[1]),
         *plan.id(),
         "the word plan's id is the digest of the word statement's bytes"
     );
@@ -923,7 +917,7 @@ fn the_three_memory_formats_give_three_statements() {
                 &plan.frame.config,
                 MemoryFormat::Words,
             ),
-            all[2],
+            all[1],
             "word count {family}"
         );
     }
@@ -1045,7 +1039,7 @@ fn a_page_blocks_route_is_its_own_offset_at_its_height() {
                 "{name}: without the name check: {control:?}"
             );
         }
-        for memory in [MemoryFormat::Split, MemoryFormat::Fused] {
+        for memory in std::iter::once(MemoryFormat::Split) {
             let refused = super::page_table_columns(memory, table, &pages, air.name())
                 .expect_err("no block under this format");
             assert!(refused.contains("a page block under"), "{refused}");

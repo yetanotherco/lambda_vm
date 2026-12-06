@@ -153,7 +153,6 @@ fn left(
         registers,
         format.ecdas,
     );
-    airs.with_fused_memory(&options, build.fused_counts());
     airs.with_word_memory(&options, build.word_counts(), &build.page_configs)
         .expect("the word format's set");
     let outside: Vec<u64> = OUTSIDE.iter().map(|b| u64::from(*b)).collect();
@@ -375,7 +374,6 @@ fn the_word_walk_builds_balanced_traces() {
                         .map(|t| t.num_rows())
                         .sum::<usize>()
                 );
-                assert_eq!(build.fused_counts(), [0, 0], "{name}");
                 assert_eq!(build.word_counts()[6], 0, "{name}: no MEMW_W");
                 assert!(
                     build
@@ -424,7 +422,6 @@ fn copy_calls_build_balanced_traces_under_the_word_walk() {
                 (0, 0, 0, 0),
                 "{name} window {window}: the retired tables"
             );
-            assert_eq!(build.fused_counts(), [0, 0], "{name}");
             assert!(
                 counts.copy > 0 && build.word_counts()[6] > 0,
                 "{name}: COPY_W and MEMW_W tables, {counts:?} {:?}",
@@ -985,11 +982,7 @@ fn a_word_build_under_the_32_bit_registers_is_refused_by_the_retired_table_rule(
         let mut build = built.unwrap_or_else(|_| panic!("{name}: the forger's walk"));
         let counts = build.table_counts();
         assert!(counts.memw_aligned >= 1, "{name}: a MEMW_A table");
-        let refused = crate::block_whir::word_tables_under(
-            MemoryFormat::Words,
-            &counts,
-            build.fused_counts().map(|n| n as u64),
-        );
+        let refused = crate::block_whir::word_tables_under(MemoryFormat::Words, &counts, [0, 0]);
         assert!(
             matches!(&refused, Err(crate::Error::InvalidTableCounts(why)) if why.contains("no MEMW_A table")),
             "{name}: {refused:?}"

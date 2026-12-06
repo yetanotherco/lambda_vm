@@ -93,8 +93,6 @@ fn air_order(t: &Traces) -> Vec<Option<&Table>> {
         &t.eqs,
         &t.bytewises,
         &t.stores,
-        &t.mem_loads,
-        &t.mem_stores,
     ] {
         out.extend(list.iter().map(slot));
     }

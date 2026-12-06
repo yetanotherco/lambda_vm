@@ -632,15 +632,11 @@ fn an_in_row_block_with_other_register_files_is_refused_at_its_preprocessed_open
 use crate::tables::fused_memory::MemoryFormat;
 use stark::lookup::Multiplicity;
 
-const MEMORY_FORMATS: [MemoryFormat; 3] = [
-    MemoryFormat::Split,
-    MemoryFormat::Fused,
-    MemoryFormat::Words,
-];
+const MEMORY_FORMATS: [MemoryFormat; 2] = [MemoryFormat::Split, MemoryFormat::Words];
 
 /// The block verifier's AIRs under the in-row register format and `memory`, with every table
 /// kind present: two CPU tables, two residual register tables, two MEMW_A tables, one of every
-/// other family, and the fused or word tables of `memory`.
+/// other family, and the word tables under the word format.
 fn every_table_airs(memory: MemoryFormat) -> crate::VmAirs {
     let elf = asm_elf_bytes("all_instructions_64");
     let program = executor::elf::Elf::load(&elf).expect("the ELF loads");
@@ -698,7 +694,6 @@ fn every_table_airs(memory: MemoryFormat) -> crate::VmAirs {
     );
     match memory {
         MemoryFormat::Split => {}
-        MemoryFormat::Fused => airs.with_fused_memory(&opts, [1, 1]),
         MemoryFormat::Words => airs
             .with_word_memory(&opts, [1; 7], &pages)
             .expect("the word tables"),
@@ -902,7 +897,6 @@ fn no_table_but_the_relays_holds_a_register_token_on_the_memory_bus() {
         );
         let expected: &[&str] = match memory {
             MemoryFormat::Split => &["MEMW", "MEMW_A", "PAGE"],
-            MemoryFormat::Fused => &["MEMW", "MEMW_A", "MEM_LOAD", "MEM_STORE", "PAGE"],
             MemoryFormat::Words => &["MEMW", "MEMW_A"],
         };
         assert_eq!(

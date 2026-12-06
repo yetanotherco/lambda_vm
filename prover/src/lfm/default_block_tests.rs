@@ -1517,7 +1517,7 @@ struct Mutant {
     expect: Expect,
 }
 
-const FRAME_WORDS: &[&str] = &["the word memory format states no", "fused"];
+const FRAME_WORDS: &[&str] = &["the word memory format states no"];
 
 /// A guest big enough for the argue's packing and bins to bind: a CPU table
 /// of 2^20 rows.
@@ -1579,15 +1579,6 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.memory = crate::tables::fused_memory::MemoryFormat::Split,
-        expect: Expect::Refused(FRAME_WORDS),
-    },
-    Mutant {
-        name: "memory-fused",
-        row: 1,
-        guest: ACCEPT_GUEST,
-        input: Input::None,
-        env: &[],
-        change: |c| c.format.memory = crate::tables::fused_memory::MemoryFormat::Fused,
         expect: Expect::Refused(FRAME_WORDS),
     },
     Mutant {

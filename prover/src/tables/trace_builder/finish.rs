@@ -44,12 +44,9 @@ pub(crate) struct RestHeader {
     /// without them), in their AIR order ([`StreamSkip::pages_first`]): the
     /// order the layout admits.
     pub(crate) pages_first: bool,
-    /// The fused memory format's MEM_LOAD and MEM_STORE tables (none under the
-    /// split format): counted apart from [`crate::TableCounts`], which a proof
-    /// archives as it always has.
-    pub(crate) fused_counts: [usize; 2],
     /// The word memory format's tables, family by family (none under any other
-    /// format), counted apart as the fused ones.
+    /// format), counted apart from [`crate::TableCounts`], which a proof
+    /// archives as it always has.
     pub(crate) word_counts: [usize; 7],
     /// The call tables the plan counts ([`Traces::call_counts`]: `[id,
     /// tables]` a kind, in increasing order of id; none under any other
@@ -209,9 +206,6 @@ pub(super) struct FinishPlan<'a> {
     ecdas_planes: Option<std::sync::Arc<Vec<bitwise::BitwisePlane>>>,
     hint_ops: BlockVec<hint::HintOperation>,
     ecrec_ops: BlockVec<ecrec::EcrecOperation>,
-    /// The fused memory format's rows; empty under the split format.
-    mem_load_rows: Vec<super::super::mem_load::MemLoadRow>,
-    mem_store_rows: Vec<super::super::mem_store::MemStoreRow>,
     /// The word memory format's CPU word-table rows; empty under any other.
     word_rows: super::WordRows,
     /// IS_WH's rows ([`is_wh::dedup_is_wh_rows`] over KECCAK's state addresses),
@@ -1127,8 +1121,6 @@ impl<'a> FinishPlan<'a> {
             mut ecdas_ops,
             hint_ops,
             mut ecrec_ops,
-            mem_load_rows,
-            mem_store_rows,
             word_rows,
         } = ops;
         let words = skip.memory_format == super::super::fused_memory::MemoryFormat::Words;
@@ -1542,23 +1534,7 @@ impl<'a> FinishPlan<'a> {
             is_wh: usize::from(!is_wh_rows.is_empty()),
             ecrec: usize::from(!ecrec_ops.is_empty()),
         };
-        let fused_counts = [
-            chunked(
-                mem_load_rows.len(),
-                max_rows.mem_load,
-                skip.mem_load,
-                tails,
-                true,
-            )?,
-            chunked(
-                mem_store_rows.len(),
-                max_rows.mem_store,
-                skip.mem_store,
-                tails,
-                true,
-            )?,
-        ];
-        // The word tables, each family cut at the fused tables' rows, those the
+        // The word tables, each family cut at the streamed chunk's rows, those the
         // walk streamed ([`super::StreamSkip::words`]) first.
         let word_counts = super::word_walk::word_table_counts(
             &word_rows,
@@ -1704,8 +1680,6 @@ impl<'a> FinishPlan<'a> {
             ecdas_planes,
             hint_ops,
             ecrec_ops,
-            mem_load_rows,
-            mem_store_rows,
             word_rows,
             is_wh_rows,
             bitwise,
@@ -1723,7 +1697,6 @@ impl<'a> FinishPlan<'a> {
                 bitwise_from_tables: false,
                 keccak_rnd_first: false,
                 pages_first: false,
-                fused_counts,
                 word_counts,
                 call_counts,
                 page_run_log2: skip.page_run_log2,
@@ -1829,8 +1802,6 @@ impl<'a> FinishPlan<'a> {
             ecdas_planes,
             hint_ops,
             ecrec_ops,
-            mem_load_rows,
-            mem_store_rows,
             mut word_rows,
             is_wh_rows,
             bitwise,
@@ -2073,30 +2044,6 @@ impl<'a> FinishPlan<'a> {
                 skip.tails,
                 true,
                 packed_by(pack, |ops| store::generate_store_trace_as(ops, form)),
-            )
-        };
-        let gen_mem_loads = || {
-            chunk_and_generate_skipping(
-                &mem_load_rows,
-                max_rows.mem_load,
-                skip.mem_load,
-                skip.tails,
-                true,
-                packed_by(pack, |rows| {
-                    super::super::mem_load::generate_mem_load_trace_segments_as(&[rows], form)
-                }),
-            )
-        };
-        let gen_mem_stores = || {
-            chunk_and_generate_skipping(
-                &mem_store_rows,
-                max_rows.mem_store,
-                skip.mem_store,
-                skip.tails,
-                true,
-                packed_by(pack, |rows| {
-                    super::super::mem_store::generate_mem_store_trace_segments_as(&[rows], form)
-                }),
             )
         };
         let gen_cpu32s = || {
@@ -2359,7 +2306,6 @@ impl<'a> FinishPlan<'a> {
         let (mut pages_slot, mut register_slot, mut halt_slot) = (None, None, None);
         let (mut eqs_slot, mut bytewises_slot, mut stores_slot, mut cpu32s_slot) =
             (None, None, None, None);
-        let (mut mem_loads_slot, mut mem_stores_slot) = (None, None);
         let mut word_tables_slot = None;
         let (mut ecsms_slot, mut ecdases_slot) = (None, None);
         let mut hints_slot = None;
@@ -2408,8 +2354,6 @@ impl<'a> FinishPlan<'a> {
                 spawn_into!(ecdases_slot, gen_ecdases);
                 spawn_into!(hints_slot, gen_hints);
                 spawn_into!(ecrecs_slot, gen_ecrecs);
-                spawn_into!(mem_loads_slot, gen_mem_loads);
-                spawn_into!(mem_stores_slot, gen_mem_stores);
                 spawn_into!(word_tables_slot, gen_word_tables);
             });
         } else {
@@ -2441,8 +2385,6 @@ impl<'a> FinishPlan<'a> {
             ecdases_slot = Some(gen_ecdases());
             hints_slot = Some(gen_hints());
             ecrecs_slot = Some(gen_ecrecs());
-            mem_loads_slot = Some(gen_mem_loads());
-            mem_stores_slot = Some(gen_mem_stores());
             word_tables_slot = Some(gen_word_tables());
         }
 
@@ -2481,8 +2423,6 @@ impl<'a> FinishPlan<'a> {
         let ecdases = ecdases_slot.expect(PHASE5_RAN)?;
         let hints = hints_slot.expect(PHASE5_RAN)?;
         let ecrecs = ecrecs_slot.expect(PHASE5_RAN)?;
-        let mem_loads = mem_loads_slot.expect(PHASE5_RAN)?;
-        let mem_stores = mem_stores_slot.expect(PHASE5_RAN)?;
         let [load8s, store8s, loadws, storews, load2ws, store2ws, memw_ws] =
             word_tables_slot.expect(PHASE5_RAN)?;
         // IS_WH: one table of its rows, none when nothing sent `IS_WH`.
@@ -2509,7 +2449,6 @@ impl<'a> FinishPlan<'a> {
             bitwise_from_tables: _,
             keccak_rnd_first: _,
             pages_first: _,
-            fused_counts,
             word_counts,
             call_counts,
             page_run_log2: _,
@@ -2600,8 +2539,6 @@ impl<'a> FinishPlan<'a> {
             bytewises,
             stores,
             cpu32s,
-            mem_loads,
-            mem_stores,
             word_tables: [load8s, store8s, loadws, storews, load2ws, store2ws, memw_ws],
             call_tables,
         };
@@ -2611,12 +2548,6 @@ impl<'a> FinishPlan<'a> {
         if counts_of(&built) != counts_of(&table_counts) {
             return Err(Error::Prover(format!(
                 "the finish built {built:?}, its plan counted {table_counts:?}"
-            )));
-        }
-        if traces.fused_counts() != fused_counts {
-            return Err(Error::Prover(format!(
-                "the finish built {:?} fused tables, its plan counted {fused_counts:?}",
-                traces.fused_counts()
             )));
         }
         if traces.word_counts() != word_counts {
@@ -2845,7 +2776,7 @@ pub(crate) struct Emitted {
 /// The rest's families in AIR order (`VmAirs::air_refs`), each with its
 /// columns at eight bytes a cell: what a family's first table is estimated
 /// at, before one of them has been built.
-const FAMILIES: [(&str, usize); 47 + Field::ALL.len()] = [
+const FAMILIES: [(&str, usize); 45 + Field::ALL.len()] = [
     ("BITWISE", bitwise::cols::NUM_COLUMNS),
     ("DECODE", decode::cols::NUM_COLUMNS),
     ("KECCAK_RC", keccak_rc::cols::NUM_COLUMNS),
@@ -2874,8 +2805,6 @@ const FAMILIES: [(&str, usize); 47 + Field::ALL.len()] = [
     ("EQ", eq::cols::NUM_COLUMNS),
     ("BYTEWISE", bytewise::cols::NUM_COLUMNS),
     ("STORE", store::cols::NUM_COLUMNS),
-    ("MEM_LOAD", super::super::mem_load::cols::NUM_COLUMNS),
-    ("MEM_STORE", super::super::mem_store::cols::NUM_COLUMNS),
     ("MEM_LOAD8", super::super::mem_load8::cols::NUM_COLUMNS),
     ("MEM_STORE8", super::super::mem_store8::cols::NUM_COLUMNS),
     ("MEM_LOADW", super::super::mem_loadw::cols::NUM_COLUMNS),
@@ -3287,8 +3216,6 @@ impl<'a> FinishPlan<'a> {
             ecdas_planes,
             hint_ops,
             ecrec_ops,
-            mem_load_rows,
-            mem_store_rows,
             mut word_rows,
             is_wh_rows,
             bitwise,
@@ -3898,38 +3825,8 @@ impl<'a> FinishPlan<'a> {
                 packed_if(pack, store::generate_store_trace_as(ops, form))
             },
         )?);
-        // The fused memory format's tables (none under the split format),
-        // after STORE in AIR order.
-        units.extend(vec_units(
-            family("MEM_LOAD"),
-            Arc::new(mem_load_rows),
-            max_rows.mem_load,
-            skip.mem_load,
-            tails,
-            true,
-            move |rows: &[super::super::mem_load::MemLoadRow]| {
-                packed_if(
-                    pack,
-                    super::super::mem_load::generate_mem_load_trace_segments_as(&[rows], form),
-                )
-            },
-        )?);
-        units.extend(vec_units(
-            family("MEM_STORE"),
-            Arc::new(mem_store_rows),
-            max_rows.mem_store,
-            skip.mem_store,
-            tails,
-            true,
-            move |rows: &[super::super::mem_store::MemStoreRow]| {
-                packed_if(
-                    pack,
-                    super::super::mem_store::generate_mem_store_trace_segments_as(&[rows], form),
-                )
-            },
-        )?);
         // The word memory format's word tables (none under any other): the
-        // CPU's six and MEMW_W, after the fused tables' place in AIR order;
+        // CPU's six and MEMW_W, after STORE in AIR order;
         // those the walk streamed first ([`super::StreamSkip::words`]).
         {
             use super::super::{
@@ -4170,7 +4067,6 @@ impl<'a> FinishPlan<'a> {
         check_units(
             &units,
             &header.table_counts,
-            header.fused_counts,
             header.word_counts,
             &header.call_counts,
         )?;
@@ -4617,7 +4513,6 @@ fn keccak_rnd_units<'a>(
 fn check_units(
     units: &[Unit<'_>],
     counts: &crate::TableCounts,
-    fused: [usize; 2],
     words: [usize; 7],
     calls: &[[u64; 2]],
 ) -> Result<(), Error> {
@@ -4667,7 +4562,6 @@ fn check_units(
         ecrec: of("ECREC"),
     };
     let fixed = ["BITWISE", "DECODE", "KECCAK_RC", "REGISTER", "HALT"];
-    let units_fused = [of("MEM_LOAD"), of("MEM_STORE")];
     let units_words = [
         of("MEM_LOAD8"),
         of("MEM_STORE8"),
@@ -4678,13 +4572,12 @@ fn check_units(
         of("MEMW_W"),
     ];
     if counts_of(&units_counts) != counts_of(counts)
-        || units_fused != fused
         || units_words != words
         || fixed.iter().any(|f| of(f) != 1)
     {
         return Err(Error::Prover(format!(
-            "the streamed finish would build {units_counts:?}, {units_fused:?} fused tables and \
-             {units_words:?} word tables, its plan counted {counts:?}, {fused:?} and {words:?}"
+            "the streamed finish would build {units_counts:?} and {units_words:?} word tables, \
+             its plan counted {counts:?} and {words:?}"
         )));
     }
     Ok(())

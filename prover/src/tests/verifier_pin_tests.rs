@@ -316,7 +316,7 @@ fn the_pinned_presets_hold_under_an_environment_off_the_default() {
     assert!(!share_inverse());
     assert_eq!(
         production.memory,
-        crate::tables::fused_memory::MemoryFormat::Fused,
+        crate::tables::fused_memory::MemoryFormat::Words,
         "the prover's own production format reads no memory knob"
     );
 
@@ -444,9 +444,15 @@ fn the_pinned_presets_hold_under_an_environment_off_the_default() {
         prover_at(&blowup_4).id(),
         "a blowup-4 tree claims another block"
     );
+    // At the statement's memory format (the pinned one), so the plan is
+    // derived and only the environment's WHIR fields part it.
     assert_ne!(
         verifier.id(),
-        prover_at(&production).id(),
+        prover_at(&BlockFormat {
+            memory: pinned_format.memory,
+            ..production
+        })
+        .id(),
         "the environment's format claims another block"
     );
     assert_eq!(
@@ -520,16 +526,7 @@ fn frame_counts(
     .expect("pages")
     .len();
     let format = BlockFormat::pinned();
-    // One MEM_LOAD and one MEM_STORE table under the fused memory format.
-    let fused: [u64; 2] = match format.memory {
-        crate::tables::fused_memory::MemoryFormat::Fused => [1, 1],
-        crate::tables::fused_memory::MemoryFormat::Split
-        | crate::tables::fused_memory::MemoryFormat::Words => [0, 0],
-    };
-    let tables = counts.total().expect("a total")
-        + crate::FIXED_TABLE_COUNT
-        + pages
-        + (fused[0] + fused[1]) as usize;
+    let tables = counts.total().expect("a total") + crate::FIXED_TABLE_COUNT + pages;
     let mut heights = vec![2u8; tables];
     heights[block_whir::BITWISE_TABLE] = crate::tables::bitwise::NUM_VARS as u8;
     let groups: Vec<Vec<u32>> = vec![vec![0], (1..tables as u32).collect()];
@@ -541,7 +538,7 @@ fn frame_counts(
             public_output: &[],
             num_private_input_pages: 0,
             groups: &groups,
-            fused_memory: fused,
+            fused_memory: [0, 0],
             word_memory: [0; 7],
             call_tables: &[],
         },

@@ -45,8 +45,6 @@ fn row_table(table: StreamTable) -> bool {
             | StreamTable::Store
             | StreamTable::Memw
             | StreamTable::Shift
-            | StreamTable::MemLoad
-            | StreamTable::MemStore
     )
 }
 

@@ -113,7 +113,7 @@ fn the_card_fill_knob_takes_off_and_on_and_refuses_anything_else() {
     assert_eq!(none.name(), "off");
     assert_eq!(
         every.name(),
-        "keccak_rnd,cpu,memw_r,memw_a,load,store,memw,shift,mem_load,mem_store"
+        "keccak_rnd,cpu,memw_r,memw_a,load,store,memw,shift"
     );
     for value in [
         "1",

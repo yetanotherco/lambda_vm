@@ -84,8 +84,6 @@ mod compact_branch;
 mod compact_bytewise;
 mod compact_eq;
 #[cfg(test)]
-mod fused_memory_tests;
-#[cfg(test)]
 pub(crate) mod in_row_forgery_tests;
 #[cfg(test)]
 mod keccak256_tests;
@@ -1932,9 +1930,8 @@ struct MemwBuckets {
     /// instructions', the chips', HALT's and keep-alives), whatever its step.
     registers: super::register::RegisterFormat,
     /// The run's memory format: under
-    /// [`MemoryFormat::Fused`](super::fused_memory::MemoryFormat::Fused) a CPU
-    /// load or store this bucket would route to MEMW_A is a fused row of the
-    /// walk's ([`walk_cpu_ops`]) and never reaches it.
+    /// [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words) the
+    /// CPU's loads and stores are word tables' rows and never reach it.
     memory: super::fused_memory::MemoryFormat,
     /// The first aligned access [`memw_aligned::AlignedRow::from_memw`]
     /// refused (none today: the routing admits only what it takes), returned by
@@ -1956,27 +1953,13 @@ impl MemwBuckets {
         }
     }
 
-    /// Whether the CPU's aligned loads and stores are fused rows (the fused
-    /// memory format).
-    #[inline]
-    fn fused(&self) -> bool {
-        match self.memory {
-            super::fused_memory::MemoryFormat::Fused => true,
-            super::fused_memory::MemoryFormat::Split | super::fused_memory::MemoryFormat::Words => {
-                false
-            }
-        }
-    }
-
     /// Whether every CPU load and store is a word table's row (the word
     /// memory format).
     #[inline]
     fn words(&self) -> bool {
         match self.memory {
             super::fused_memory::MemoryFormat::Words => true,
-            super::fused_memory::MemoryFormat::Split | super::fused_memory::MemoryFormat::Fused => {
-                false
-            }
+            super::fused_memory::MemoryFormat::Split => false,
         }
     }
 
@@ -2236,9 +2219,6 @@ fn collect_ops_from_cpu(
         // The whole-run build is the per-table STARK's (today's register and
         // memory formats).
         cpu_side: _,
-        mem_load_rows: _,
-        mem_store_rows: _,
-        store_ops: _,
         word_rows: _,
         word_access_counts: _,
         field_call_counts: _,
@@ -2385,14 +2365,6 @@ pub(crate) struct WalkOutputs {
     /// slots' previous timestamps and `rd`'s old value), in the ops' order;
     /// empty otherwise.
     cpu_side: Vec<super::cpu::CpuSide>,
-    /// Under the fused memory format, the CPU loads and stores checked in one
-    /// row with their memory tokens, in the ops' order; empty otherwise.
-    mem_load_rows: Vec<super::mem_load::MemLoadRow>,
-    mem_store_rows: Vec<super::mem_store::MemStoreRow>,
-    /// Under the fused memory format, the CPU's other stores' STORE ops, in
-    /// the ops' order (the walk routes every store there, the routing none);
-    /// empty otherwise.
-    store_ops: Vec<store::StoreOperation>,
     /// Under the word memory format, every CPU load and store as its word
     /// table's row, in the ops' order; empty otherwise.
     word_rows: WordRows,
@@ -2431,9 +2403,6 @@ impl WalkOutputs {
             hint_ops: Vec::new(),
             ecrec_ops: Vec::new(),
             cpu_side: Vec::new(),
-            mem_load_rows: Vec::new(),
-            mem_store_rows: Vec::new(),
-            store_ops: Vec::new(),
             word_rows: WordRows::default(),
             word_access_counts: [0; 6],
             field_call_counts: [0; executor::fp381::Field::ALL.len()],
@@ -2480,11 +2449,6 @@ impl WalkOutputs {
             capacity[word_walk::WORD_ROW_LISTS - 1] = 0; // COPY_W
             out.word_rows = WordRows::with_capacities(capacity);
         }
-        // The fused rows, under the fused memory format (none else).
-        if sizes.mem_load > 0 || sizes.mem_store > 0 {
-            out.mem_load_rows = for_the_card(size(sizes.mem_load));
-            out.mem_store_rows = for_the_card(size(sizes.mem_store));
-        }
         out
     }
 
@@ -2499,8 +2463,6 @@ impl WalkOutputs {
         multilinear::pinned::shrink(&mut self.memw.general);
         multilinear::pinned::shrink(&mut self.load_ops);
         multilinear::pinned::shrink(&mut self.shift_ops);
-        multilinear::pinned::shrink(&mut self.mem_load_rows);
-        multilinear::pinned::shrink(&mut self.mem_store_rows);
     }
 
     /// The bytes its lists take on the heap (capacities, not lengths).
@@ -2509,9 +2471,6 @@ impl WalkOutputs {
             + vec_heap_bytes(&self.load_ops)
             + vec_heap_bytes(&self.lt_ops)
             + vec_heap_bytes(&self.shift_ops)
-            + vec_heap_bytes(&self.mem_load_rows)
-            + vec_heap_bytes(&self.mem_store_rows)
-            + vec_heap_bytes(&self.store_ops)
             + self.word_rows.heap_bytes()
             + vec_heap_bytes(&self.bitwise_ops)
             + vec_heap_bytes(&self.keccak_ops)
@@ -2547,8 +2506,6 @@ pub(crate) struct WalkSizes {
     load: usize,
     lt: usize,
     shift: usize,
-    mem_load: usize,
-    mem_store: usize,
     word_rows: [usize; word_walk::WORD_ROW_LISTS],
     /// The six segments the CPU ops route to (BRANCH, MUL, DVRM, EQ,
     /// BYTEWISE, STORE), where the walker routes its window.
@@ -2566,8 +2523,6 @@ impl WalkSizes {
             load: walk.load_ops.len(),
             lt: walk.lt_ops.len(),
             shift: walk.shift_ops.len(),
-            mem_load: walk.mem_load_rows.len(),
-            mem_store: walk.mem_store_rows.len(),
             word_rows: walk.word_rows.lens(),
             routed: [0; 6],
         }
@@ -2717,16 +2672,12 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
         hint_ops,
         ecrec_ops,
         cpu_side,
-        mem_load_rows,
-        mem_store_rows,
-        store_ops,
         word_rows,
         word_access_counts,
         field_call_counts,
         bn254_counts,
     } = out;
     let in_row = memw.in_row();
-    let fused = memw.fused();
     let words = memw.words();
     // The word memory format retires MEMW and MEMW_A, which take the register
     // accesses MEMW_R cannot under the 32-bit token format: it needs the
@@ -2818,52 +2769,19 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
             } else {
                 collect_load_op_from_cpu(op, memory_state)
             };
-            // Under the fused memory format, a load MEMW_A would take is one
-            // MEM_LOAD row, its lookups the row's.
-            match fused
-                .then(|| fused_load(&memw_op, &load_op, memw))
-                .flatten()
-            {
-                Some(row) => {
-                    if lookups {
-                        bitwise_ops.extend(row.bitwise_ops());
-                    }
-                    mem_load_rows.push(row);
-                }
-                None => {
-                    memw.push(memw_op);
-                    if lookups {
-                        // MSB8 lookups for the sign bit extraction.
-                        bitwise_ops.extend(load_op.collect_bitwise_ops());
-                    }
-                    load_ops.push(load_op);
-                }
+            memw.push(memw_op);
+            if lookups {
+                // MSB8 lookups for the sign bit extraction.
+                bitwise_ops.extend(load_op.collect_bitwise_ops());
             }
+            load_ops.push(load_op);
         } else if op.decode.fields.is_store() {
             let memw_op = if light {
                 collect_store_op_from_access(op, memory_state)
             } else {
                 collect_store_op_from_cpu(op, memory_state)
             };
-            // Under the fused memory format the walk routes every store: one
-            // MEMW_A would take is one MEM_STORE row, its lookups the row's;
-            // any other a STORE op beside its MEMW write.
-            if fused {
-                match fused_store(&memw_op, op.rv2, memw) {
-                    Some(row) => {
-                        if lookups {
-                            bitwise_ops.extend(row.bitwise_ops());
-                        }
-                        mem_store_rows.push(row);
-                    }
-                    None => {
-                        memw.push(memw_op);
-                        store_ops.push(route_store(op));
-                    }
-                }
-            } else {
-                memw.push(memw_op);
-            }
+            memw.push(memw_op);
         }
 
         // Collect register operations (M1, M3, M5). Under the in-row register
@@ -3509,72 +3427,6 @@ fn load_ops_with_old(op: CpuOp<'_>, old_timestamps: [u64; 8]) -> (MemwOperation,
     );
 
     (memw_op, load_op)
-}
-
-/// A CPU load's MEM_LOAD row (the fused memory format): `Some` when its MEMW
-/// read is one [`classify_memw`] routes to MEMW_A, the row laid out from it
-/// and its LOAD op; `None` for any other, which stays a LOAD op and a MEMW
-/// read. A row the routing admits but its record refuses is kept as the
-/// bucket's refusal (the walk returns it as an error), never laid out wrong.
-#[inline]
-fn fused_load(
-    memw_op: &MemwOperation,
-    load_op: &LoadOperation,
-    memw: &mut MemwBuckets,
-) -> Option<super::mem_load::MemLoadRow> {
-    if classify_memw(memw_op, memw.order) != MemwRoute::Aligned {
-        return None;
-    }
-    match super::mem_load::MemLoadRow::new(
-        load_op.base_address,
-        load_op.timestamp,
-        memw_op.old_timestamp[0],
-        load_op.width,
-        load_op.signed,
-        load_op.res,
-    ) {
-        Ok(row) => Some(row),
-        Err(why) => {
-            memw.refused.get_or_insert(format!("MEM_LOAD: {why}"));
-            None
-        }
-    }
-}
-
-/// A CPU store's MEM_STORE row (the fused memory format): `Some` when its
-/// MEMW write is one [`classify_memw`] routes to MEMW_A, the row laid out from
-/// it and the register's value `value`; `None` for any other ([`fused_load`]'s
-/// rule).
-#[inline]
-fn fused_store(
-    memw_op: &MemwOperation,
-    value: u64,
-    memw: &mut MemwBuckets,
-) -> Option<super::mem_store::MemStoreRow> {
-    if classify_memw(memw_op, memw.order) != MemwRoute::Aligned {
-        return None;
-    }
-    let old = memw_op
-        .old
-        .iter()
-        .enumerate()
-        .fold(0u64, |packed, (i, &byte)| {
-            packed | (u64::from(byte) & 0xFF) << (8 * i)
-        });
-    match super::mem_store::MemStoreRow::new(
-        memw_op.base_address,
-        memw_op.timestamp,
-        memw_op.old_timestamp[0],
-        memw_op.width,
-        value,
-        old,
-    ) {
-        Ok(row) => Some(row),
-        Err(why) => {
-            memw.refused.get_or_insert(format!("MEM_STORE: {why}"));
-            None
-        }
-    }
 }
 
 /// Collects a STORE operation as a MEMW write from CpuOperation.
@@ -8560,10 +8412,6 @@ pub struct Traces {
     pub bytewises: Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
     pub stores: Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
     pub cpu32s: Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
-    /// The fused memory format's MEM_LOAD and MEM_STORE tables (split into
-    /// chunks of their max_rows); empty under the split format.
-    pub mem_loads: Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
-    pub mem_stores: Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
     /// The word memory format's tables, one list a family in
     /// `block_whir::WORD_TABLES`' order (chunks of their max_rows); empty
     /// under any other format.
@@ -8620,10 +8468,6 @@ struct CollectedOps {
     hint_ops: BlockVec<hint::HintOperation>,
     // ECDSA public-key recovery.
     ecrec_ops: BlockVec<ecrec::EcrecOperation>,
-    /// The fused memory format's MEM_LOAD and MEM_STORE rows; empty under
-    /// the split format.
-    mem_load_rows: Vec<super::mem_load::MemLoadRow>,
-    mem_store_rows: Vec<super::mem_store::MemStoreRow>,
     /// The word memory format's CPU word-table rows; empty under any other.
     word_rows: WordRows,
 }
@@ -8817,17 +8661,10 @@ pub struct StreamSkip {
     /// [`RegisterFormat::InRow`]: super::register::RegisterFormat::InRow
     pub register_format: super::register::RegisterFormat,
     /// How the CPU's loads and stores are checked ([`MemoryFormat`], the
-    /// block format's): under [`MemoryFormat::Fused`] the walk makes one
-    /// MEM_LOAD or MEM_STORE row of each it would route to MEMW_A, and routes
-    /// every store itself. The default is today's.
+    /// block format's). The default is today's.
     ///
     /// [`MemoryFormat`]: super::fused_memory::MemoryFormat
-    /// [`MemoryFormat::Fused`]: super::fused_memory::MemoryFormat::Fused
     pub memory_format: super::fused_memory::MemoryFormat,
-    /// MEM_LOAD and MEM_STORE chunks already handed out (the fused memory
-    /// format's).
-    pub mem_load: usize,
-    pub mem_store: usize,
     /// Under the word memory format, the six CPU word families and MEMW_W are
     /// cut into chunks as the walk fills them
     /// ([`windowed::WindowedTraceBuilder::stream_word_tables`]); `false` (the
@@ -9889,8 +9726,8 @@ fn route_ops(
     // STORE: receives MEMORY(memory_op=1) from the CPU and sends the MEMW write
     // at timestamp+1 (mirrors `collect_store_op_from_cpu`, which records the MEMW
     // table row).
-    // Under the fused memory format the walk routes the stores (`stores`
-    // false): the segment is its list.
+    // Under the word memory format no store is a STORE op (`stores` false):
+    // the segment is empty.
     let store_ops: Vec<store::StoreOperation> = ops()
         .filter(|op| stores && op.decode.fields.is_store())
         .map(route_store)
@@ -9936,14 +9773,14 @@ struct CpuRouter {
     eq_ops: Vec<eq::EqOperation>,
     bytewise_ops: Vec<bytewise::BytewiseOperation>,
     store_ops: Vec<store::StoreOperation>,
-    /// Under the fused memory format the walk routes the stores: this router
+    /// Under the word memory format no store is a STORE op: this router
     /// routes none.
     skip_stores: bool,
 }
 
 impl CpuRouter {
-    /// This router routing the stores (`stores`, today's) or leaving them to
-    /// the walk (the fused memory format).
+    /// This router routing the stores (`stores`, the split memory format's)
+    /// or none (the word memory format's).
     fn routing_stores(mut self, stores: bool) -> Self {
         self.skip_stores = !stores;
         self
@@ -10327,8 +10164,6 @@ fn collect_all_ops(
         copy_ops: BlockVec::from_vec(copy_ops),
         hint_ops: BlockVec::from_vec(hint_ops),
         ecrec_ops: BlockVec::from_vec(ecrec_ops),
-        mem_load_rows: Vec::new(),
-        mem_store_rows: Vec::new(),
         word_rows: WordRows::default(),
     })
 }
@@ -10622,8 +10457,6 @@ impl Traces {
             bytewises,
             stores,
             cpu32s,
-            mem_loads,
-            mem_stores,
             word_tables,
             call_tables,
         } = self;
@@ -10653,8 +10486,6 @@ impl Traces {
                 bytewises,
                 stores,
                 cpu32s,
-                mem_loads,
-                mem_stores,
             ]
             .into_iter()
             .map(|ts| all(ts))
@@ -10745,8 +10576,6 @@ impl Traces {
             bytewises,
             stores,
             cpu32s,
-            mem_loads,
-            mem_stores,
             word_tables,
             call_tables,
             page_configs: _,
@@ -10817,12 +10646,6 @@ impl Traces {
         for t in cpu32s {
             total += (t.num_rows() * CPU32_COLS) as u64;
         }
-        for t in mem_loads {
-            total += (t.num_rows() * super::mem_load::cols::NUM_COLUMNS) as u64;
-        }
-        for t in mem_stores {
-            total += (t.num_rows() * super::mem_store::cols::NUM_COLUMNS) as u64;
-        }
         for (k, ts) in word_tables.iter().enumerate() {
             let (columns, _) = super::word_cpu::word_table_shape(k);
             for t in ts {
@@ -10886,13 +10709,6 @@ impl Traces {
             blake3: usize::from(self.num_blake3_ops > 0),
             is_wh: self.is_whs.len(),
         }
-    }
-
-    /// The fused memory format's tables: MEM_LOAD's and MEM_STORE's chunks
-    /// (none under the split format). Counted apart from
-    /// [`Self::table_counts`]: a block states them in a field of its own.
-    pub fn fused_counts(&self) -> [usize; 2] {
-        [self.mem_loads.len(), self.mem_stores.len()]
     }
 
     /// The word memory format's tables, family by family

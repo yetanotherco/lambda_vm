@@ -219,7 +219,7 @@ fn a_bn254_block_proves_and_verifies() {
         verifies(&proof, &elf, &words),
         "the streamed block verifies"
     );
-    for other in [MemoryFormat::Split, MemoryFormat::Fused] {
+    for other in std::iter::once(MemoryFormat::Split) {
         assert!(
             !verifies(&proof, &elf, &words.with_memory(other)),
             "refused under {other:?}"

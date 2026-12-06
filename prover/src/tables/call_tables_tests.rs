@@ -191,7 +191,6 @@ fn the_kinds_are_the_formats_constants() {
     }
     assert_eq!(CALL_TABLES_WORD.to_le_bytes(), *b"CALLTABS");
     assert_ne!(CALL_TABLES_WORD, block_whir::WORD_MEMORY_WORD);
-    assert_ne!(CALL_TABLES_WORD, block_whir::FUSED_MEMORY_WORD);
     assert_eq!(
         KIND_RELATIONS,
         &[
@@ -364,13 +363,13 @@ fn a_count_over_its_kinds_cap_is_refused_by_name() {
     }
 }
 
-/// ★ Under the split and fused formats any stated list is refused by name, the
+/// ★ Under the split format any stated list is refused by name, the
 /// mutant or not: the statement absorbs no call-table word there. An empty
 /// list reads as none. The refusal reports the list's length, so its size
 /// stays bounded even for a long list.
 #[test]
 fn a_list_under_another_format_is_refused_by_name() {
-    for memory in [MemoryFormat::Split, MemoryFormat::Fused] {
+    for memory in std::iter::once(MemoryFormat::Split) {
         assert_eq!(call_tables_under(memory, &[]).expect("none"), vec![]);
         for refused in [
             call_tables_under(memory, &[[5, 1]]),
@@ -434,7 +433,7 @@ fn the_rules_between_kinds_are_refused_by_name() {
 /// ★ The word memory format's statement words close with the call tables:
 /// `MEMWORDS`, the seven word counts, `CALLTABS`, the number of kinds, then
 /// each kind's id and count. A block that states none absorbs the two words
-/// `[CALLTABS, 0]`; the split and fused formats absorb no call-table word.
+/// `[CALLTABS, 0]`; the split format absorbs no call-table word.
 #[test]
 fn the_word_statement_words_close_with_the_call_tables() {
     let words = [1u64, 2, 3, 4, 5, 6, 7];
@@ -444,21 +443,15 @@ fn the_word_statement_words_close_with_the_call_tables() {
         vec![CALL_TABLES_WORD, 0]
     );
     assert_eq!(
-        block_whir::fused_statement_words(MemoryFormat::Words, [0, 0], words, &[]),
+        block_whir::fused_statement_words(MemoryFormat::Words, words, &[]),
         [&head[..], &[CALL_TABLES_WORD, 0]].concat()
     );
     assert_eq!(
-        block_whir::fused_statement_words(MemoryFormat::Words, [0, 0], words, &[[1, 2], [5, 3]]),
+        block_whir::fused_statement_words(MemoryFormat::Words, words, &[[1, 2], [5, 3]]),
         [&head[..], &[CALL_TABLES_WORD, 2, 1, 2, 5, 3]].concat()
     );
     let calls = [[1u64, 2]];
-    assert!(
-        block_whir::fused_statement_words(MemoryFormat::Split, [3, 4], words, &calls).is_empty()
-    );
-    assert_eq!(
-        block_whir::fused_statement_words(MemoryFormat::Fused, [3, 4], words, &calls),
-        vec![block_whir::FUSED_MEMORY_WORD, 3, 4]
-    );
+    assert!(block_whir::fused_statement_words(MemoryFormat::Split, words, &calls).is_empty());
 }
 
 /// ★ The encoding round-trips, exhaustively over the kinds: every subset of

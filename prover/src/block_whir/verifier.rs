@@ -76,9 +76,8 @@ pub(crate) fn block_frame_laps(
             statement.num_private_input_pages,
         )));
     }
-    // The fused memory tables, under the verifier's memory format: none under
-    // the split format, where any stated pair is refused.
-    let fused = fused_tables(format, statement.fused_memory)?;
+    // The retired fused memory tables: none, any stated pair refused.
+    fused_tables(format, statement.fused_memory)?;
     // Under the word memory format, none of the tables it retires, and its
     // own tables' counts; under any other format no word table.
     word_tables_under(
@@ -100,8 +99,6 @@ pub(crate) fn block_frame_laps(
         .table_counts
         .total()
         .and_then(|t| t.checked_add(FIXED_TABLE_COUNT))
-        .and_then(|t| t.checked_add(fused[0]))
-        .and_then(|t| t.checked_add(fused[1]))
         .and_then(|t| words.iter().try_fold(t, |t, &n| t.checked_add(n)))
         .and_then(|t| calls.iter().try_fold(t, |t, &(_, n)| t.checked_add(n)))
     else {
@@ -171,7 +168,6 @@ pub(crate) fn block_frame_laps(
         format.registers,
         format.ecdas,
     );
-    airs.with_fused_memory(proof_options, fused);
     if format.memory == crate::tables::fused_memory::MemoryFormat::Words {
         airs.with_word_memory_at(proof_options, words, &page_configs, format.page_runs())?;
     }
@@ -185,20 +181,6 @@ pub(crate) fn block_frame_laps(
         return Err(Error::InvalidTableCounts(format!(
             "the layout has {} tables, the statement {num_tables}",
             air_refs.len(),
-        )));
-    }
-    // Every fused memory table at most the block's chunk.
-    if let Some((air, &num_vars)) = air_refs
-        .iter()
-        .zip(statement.table_num_vars)
-        .filter(|(air, _)| {
-            air.name().starts_with("MEM_LOAD[") || air.name().starts_with("MEM_STORE[")
-        })
-        .find(|(_, num_vars)| usize::from(**num_vars) > BLOCK_FUSED_MAX_VARS)
-    {
-        return Err(Error::InvalidTableCounts(format!(
-            "{} states 2^{num_vars} rows — a block takes at most 2^{BLOCK_FUSED_MAX_VARS}",
-            air.name()
         )));
     }
     // Every word table at most the block's chunk.
@@ -551,12 +533,7 @@ pub(crate) fn verify_block_whir_traced<L: LocalPart>(
             elf_bytes,
             &proof.public_output,
             &proof.table_counts,
-            &fused_statement_words(
-                format.memory,
-                proof.fused_memory,
-                proof.word_memory,
-                &proof.call_tables,
-            ),
+            &fused_statement_words(format.memory, proof.word_memory, &proof.call_tables),
             proof.num_private_input_pages,
             &proof.runtime_page_ranges,
             &proof.table_num_vars,

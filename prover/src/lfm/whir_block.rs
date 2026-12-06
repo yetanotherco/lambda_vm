@@ -2261,7 +2261,7 @@ macro_rules! route_fault {
 const PAGE_NAME_PREFIX: &str = "PAGE:";
 
 /// A page table's preprocessed columns, as the leaf checks them, under the
-/// block's memory format: PAGE's under the split and fused formats (OFFSET
+/// block's memory format: PAGE's under the split format (OFFSET
 /// and INIT, a byte a row, `2^18` rows), PAGE_W's under the word format
 /// (OFFSET and the initial word's four 16-bit halves, a word a row, `2^15`
 /// rows); OFFSET alone on a private-input page, whose INIT is committed.

@@ -26,10 +26,7 @@ lambda-vm-prover tests::lean_stream_block_tests::the_lean_stream_with_the_other_
 lambda-vm-prover tests::lean_stream_block_tests::the_lean_stream_with_the_other_host_levers_proves_the_same_block::test_ecrec_stream::three_walkers
 lambda-vm-prover tests::lean_stream_block_tests::the_lean_stream_with_the_other_host_levers_proves_the_same_block::page_runs::one_walker
 lambda-vm-prover tests::lean_stream_block_tests::the_lean_stream_with_the_other_host_levers_proves_the_same_block::page_runs::three_walkers
-lambda-vm-prover tests::fused_memory_block_tests::a_fused_block_filled_from_its_records_moves_no_byte  # 81.2 s on N12: full fused-block trace paths and byte comparison
-lambda-vm-prover tests::fused_memory_block_tests::a_wrong_fused_table_is_refused_by_the_verifier  # 80.2 s on N12: honest and modified fused-block proofs
 lambda-vm-prover tests::ecdas_halves_tests::a_limb_form_block_proves_and_each_form_refuses_the_other  # 56.7 s on N12: both ECDAS forms and mutual proof refusal
-lambda-vm-prover tests::fused_memory_block_tests::each_memory_format_refuses_the_others_proof  # 41.5 s on N12: complete proofs for both memory formats
 lambda-vm-prover tests::regs_inrow_tests::each_register_format_refuses_the_others_proof  # 54.9 s on N12: proofs for both register formats and mutual refusal
 lambda-vm-prover tests::regs_inrow_tests::in_row_forgeries_are_refused_by_the_block_verifier::cpu_slots_and_residual_reads
 lambda-vm-prover tests::regs_inrow_tests::in_row_forgeries_are_refused_by_the_block_verifier::keep_alive_timestamps
@@ -48,7 +45,6 @@ lambda-vm-prover tests::word_memory_block_tests::a_word_block_with_streamed_word
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_with_streamed_word_families_states_the_finish_built_block::test_ecrec_stream
 lambda-vm-prover tests::word_memory_block_tests::page_block_columns_are_the_verifiers_at_proof_level  # 52.4 s on N12: proof-level page column checks
 lambda-vm-prover tests::word_memory_block_tests::split_and_fused_block_proofs::test_keccak256::split  # Full KECCAK proof for the wire and cross-format checks
-lambda-vm-prover tests::word_memory_block_tests::split_and_fused_block_proofs::test_keccak256::fused  # Full KECCAK proof for the wire and cross-format checks
 lambda-vm-prover tests::walk_cuts_block_tests::the_walk_cuts_prove_the_same_block::split_windows::one_walker
 lambda-vm-prover tests::walk_cuts_block_tests::the_walk_cuts_prove_the_same_block::split_windows::three_walkers
 lambda-vm-prover tests::walk_cuts_block_tests::the_walk_cuts_prove_the_same_block::words_with_private_pages::one_walker
@@ -258,13 +254,6 @@ lambda-vm-prover tests::block_whir_tests::one_group_whir_statement_and_prepared_
 lambda-vm-prover tests::block_whir_tests::the_prepared_set_is_decode_and_the_dense_pages  # Pass 3: CPU 57.678 s, N12 CUDA 0.496 s
 lambda-vm-prover tests::block_whir_tests::the_rest_airs_built_beside_prove_the_same_bytes  # Pass 3: CPU 96.115 s, N12 CUDA 2.514 s
 lambda-vm-prover tests::block_whir_tests::word_family_chunks_keep_the_regenerators_ranks  # Pass 3: CPU 107.067 s, N12 CUDA 1.079 s
-lambda-vm-prover tests::fused_memory_block_tests::a_fused_block_proves_and_verifies::all_instructions_64  # Pass 3: CPU 54.936 s, N12 CUDA 0.487 s
-lambda-vm-prover tests::fused_memory_block_tests::a_fused_block_proves_and_verifies::all_loadstore_32  # Pass 3: CPU 64.587 s, N12 CUDA 0.489 s
-lambda-vm-prover tests::fused_memory_block_tests::a_fused_block_proves_and_verifies::fused_mem_cases  # Pass 3: CPU 54.493 s, N12 CUDA 0.495 s
-lambda-vm-prover tests::fused_memory_block_tests::a_fused_block_proves_and_verifies::test_commit_split  # Pass 3: CPU 64.280 s, N12 CUDA 0.475 s
-lambda-vm-prover tests::fused_memory_block_tests::a_fused_block_proves_and_verifies::test_keccak_multi  # Pass 3: CPU 58.892 s, N12 CUDA 0.705 s
-lambda-vm-prover tests::fused_memory_block_tests::a_split_proof_is_the_bytes_before_the_fused_pair_then_the_pair  # Pass 3: CPU 63.899 s, N12 CUDA 0.454 s
-lambda-vm-prover tests::fused_memory_block_tests::a_split_proof_stating_fused_tables_is_refused  # Pass 3: CPU 55.111 s, N12 CUDA 0.582 s
 lambda-vm-prover tests::prove_elfs_tests::test_crafted_zero_count_proof_must_not_verify  # Pass 3: CPU 53.366 s, N12 CUDA 0.455 s
 lambda-vm-prover tests::prove_elfs_tests::test_epoch_memory_bus_with_l2g_bookend  # Pass 3: CPU 54.486 s, N12 CUDA 0.574 s
 lambda-vm-prover tests::regs_inrow_tests::an_in_row_block_proves_and_verifies::all_instructions_64  # Pass 3: CPU 53.498 s, N12 CUDA 0.493 s
@@ -314,11 +303,8 @@ lambda-vm-prover tests::word_memory_block_tests::page_w_columns_are_the_verifier
 lambda-vm-prover tests::word_memory_block_tests::page_w_columns_are_the_verifiers_at_proof_level::elf_page_offset  # Pass 3: CPU 49.631 s, N12 CUDA 0.745 s
 lambda-vm-prover tests::word_memory_block_tests::page_w_columns_are_the_verifiers_at_proof_level::zero_page_init  # Pass 3: CPU 45.811 s, N12 CUDA 0.755 s
 lambda-vm-prover tests::word_memory_block_tests::page_w_columns_are_the_verifiers_at_proof_level::zero_page_offset  # Pass 3: CPU 65.859 s, N12 CUDA 0.753 s
-lambda-vm-prover tests::word_memory_block_tests::split_and_fused_block_proofs::fused_mem_cases::fused  # Pass 3: CPU 43.186 s, N12 CUDA 0.562 s
 lambda-vm-prover tests::word_memory_block_tests::split_and_fused_block_proofs::fused_mem_cases::split  # Pass 3: CPU 52.482 s, N12 CUDA 0.561 s
-lambda-vm-prover tests::word_memory_block_tests::split_and_fused_block_proofs::test_commit_split::fused  # Pass 3: CPU 43.525 s, N12 CUDA 0.495 s
 lambda-vm-prover tests::word_memory_block_tests::split_and_fused_block_proofs::test_commit_split::split  # Pass 3: CPU 49.523 s, N12 CUDA 0.473 s
-lambda-vm-prover tests::word_memory_block_tests::split_and_fused_block_proofs::test_ecrec::fused  # Pass 3: CPU 42.040 s, N12 CUDA 0.580 s
 lambda-vm-prover tests::word_memory_block_tests::split_and_fused_block_proofs::test_ecrec::split  # Pass 3: CPU 47.167 s, N12 CUDA 0.609 s
 lambda-vm-prover tests::word_memory_block_tests::a_block_with_a_bailing_ecrecover_proves_through_the_default_entry  # 37 s on 16 threads: the default entry, both levels
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_decides_every_ecrecover_in_software_or_by_ecrec  # 38 s on 16 threads: 1.7 M cycles, a recovery in software

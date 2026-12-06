@@ -3722,10 +3722,6 @@ fn census_air_set(
     );
     let held: Vec<String> = match memory {
         MemoryFormat::Split => Vec::new(),
-        MemoryFormat::Fused => {
-            airs.with_fused_memory(&opts, [1, 1]);
-            vec!["MEM_LOAD[0]".to_string(), "MEM_STORE[0]".to_string()]
-        }
         MemoryFormat::Words => {
             airs.with_word_memory(&opts, [1; 7], &pages)
                 .expect("the word tables");
@@ -3778,9 +3774,8 @@ fn census_air_set(
 /// arithmetic and the field calls), so a wider call table fails here too. It holds under both
 /// register formats: the in-row one's AIRs (the CPU's 24 interactions, the
 /// residual table's 6, REGISTER's 3, the REG bus's 4-value tokens) move
-/// neither constant. The fused set holds MEM_LOAD and MEM_STORE (23 and 24
-/// interactions, 9-value messages); the word set PAGE_W, the CPU's six word
-/// tables, MEMW_W and the word chips in their chips' places.
+/// neither constant. The word set holds PAGE_W, the CPU's six word tables,
+/// MEMW_W and the word chips in their chips' places.
 #[test]
 fn block_wide_logup_at_the_group_maximum_is_pinned() {
     use crate::tables::fused_memory::MemoryFormat;
@@ -3815,7 +3810,7 @@ fn block_wide_logup_at_the_group_maximum_is_pinned() {
         pinned.registers,
         crate::tables::register::RegisterFormat::Tokens32,
     ] {
-        for memory in [MemoryFormat::Split, MemoryFormat::Fused] {
+        for memory in std::iter::once(MemoryFormat::Split) {
             assert_eq!(
                 most(&census(memory, registers)),
                 (1475, 208),

@@ -653,8 +653,6 @@ fn slot(table: StreamTable) -> Option<usize> {
         StreamTable::Shift => Some(6),
         StreamTable::Store => Some(7),
         StreamTable::KeccakRnd => None,
-        StreamTable::MemLoad => Some(8),
-        StreamTable::MemStore => Some(9),
         // A word family's chunks are never recorded: kept, not regenerated.
         StreamTable::MemLoad8
         | StreamTable::MemStore8
@@ -684,7 +682,7 @@ pub(crate) struct Recorder {
 #[derive(Default)]
 struct Recorded {
     /// Per streamed table, its list's length at the end of each window.
-    ends: [Vec<usize>; 10],
+    ends: [Vec<usize>; 8],
     windows: usize,
     recipes: BTreeMap<(usize, usize), Recipe>,
     /// Each recipe's chunk, by its place in the hand-out; `None` for a chunk
@@ -814,7 +812,7 @@ impl Recorder {
     /// The next window, with the ops it added to each streamed table's list
     /// ([`StreamTable::ALL`] order, KECCAK_RND aside), and the chunks its
     /// hand-out completed, in hand-out order.
-    pub(crate) fn window(&self, added: [usize; 10], jobs: &[ChunkJob]) {
+    pub(crate) fn window(&self, added: [usize; 8], jobs: &[ChunkJob]) {
         let mut r = self.lock();
         let w = r.windows;
         r.windows += 1;

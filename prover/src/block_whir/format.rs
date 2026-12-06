@@ -315,16 +315,12 @@ pub struct BlockFormat {
     /// recursion's programs, follow it.
     pub registers: crate::tables::register::RegisterFormat,
     /// How the CPU's loads and stores are checked
-    /// ([`MemoryFormat`](crate::tables::fused_memory::MemoryFormat)): an
-    /// access MEMW_A would take as one MEM_LOAD or MEM_STORE row holding its
-    /// own memory tokens
-    /// ([`Fused`](crate::tables::fused_memory::MemoryFormat::Fused), the
-    /// production format's, which the base proves), or each a LOAD or STORE
-    /// row and a MEMW message to MEMW_A or MEMW
-    /// ([`Split`](crate::tables::fused_memory::MemoryFormat::Split), the
-    /// pinned preset's, the recursion's tree's default, and the base's
-    /// rollback; the tree also takes the other two, each named to its
-    /// verifier). The block's tables, so its buses and the recursion's
+    /// ([`MemoryFormat`](crate::tables::fused_memory::MemoryFormat)): by
+    /// aligned 8-byte word
+    /// ([`Words`](crate::tables::fused_memory::MemoryFormat::Words), the
+    /// product's), or each a LOAD or STORE row and a MEMW message to MEMW_A or
+    /// MEMW ([`Split`](crate::tables::fused_memory::MemoryFormat::Split), the
+    /// pinned preset's). The block's tables, so its buses and the recursion's
     /// programs, follow it.
     pub memory: crate::tables::fused_memory::MemoryFormat,
     /// Which relations ECDAS proves its steps with
@@ -346,7 +342,7 @@ pub struct BlockFormat {
     /// verifier of one block both take, never read from a proof: the page
     /// tables, so the table count, their heights and the recursion's
     /// programs, follow it. It cuts the word memory format's pages alone: under
-    /// the split and the fused formats every page is a PAGE table of its own
+    /// the split format every page is a PAGE table of its own
     /// whatever it says ([`Self::page_runs`]).
     pub page_run_log2: u8,
 }
@@ -758,13 +754,12 @@ impl BlockFormat {
     };
 
     /// Tests only: the process's WHIR format ([`ZfFormat::global`]) on
-    /// [`pinned`](Self::pinned)'s fields with the fused memory format: the
-    /// fixtures' format before the word memory format.
+    /// [`pinned`](Self::pinned)'s fields with the word memory format.
     #[cfg(test)]
     pub fn production() -> Self {
         Self {
             zf: *ZfFormat::global(),
-            memory: crate::tables::fused_memory::MemoryFormat::Fused,
+            memory: crate::tables::fused_memory::MemoryFormat::Words,
             ..Self::pinned()
         }
     }

@@ -1503,8 +1503,6 @@ fn grid_production_airs() -> Vec<crate::test_utils::LabeledAir> {
             "KECCAK_RND lean local",
             Box::new(create_keccak_rnd_air_for(&opts, KeccakRndForm::LeanLocal)),
         ),
-        ("MEM_LOAD", Box::new(create_mem_load_air(&opts))),
-        ("MEM_STORE", Box::new(create_mem_store_air(&opts))),
         ("MEM_LOAD8", Box::new(create_mem_load8_air(&opts))),
         ("MEM_STORE8", Box::new(create_mem_store8_air(&opts))),
         ("MEM_LOADW", Box::new(create_mem_loadw_air(&opts))),
@@ -1663,7 +1661,7 @@ fn the_split_grid_matches_the_whole_grid_on_every_cubic_program() {
         eprintln!("{label}: split grid matches");
         tested += 1;
     }
-    assert_eq!(tested, 25);
+    assert_eq!(tested, 24);
 }
 
 #[cfg(feature = "cuda")]

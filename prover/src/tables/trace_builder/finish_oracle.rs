@@ -84,8 +84,6 @@ pub(super) fn build_traces_oracle<I: ImageSource + Sync>(
         mut ecdas_ops,
         hint_ops,
         mut ecrec_ops,
-        mem_load_rows: _,
-        mem_store_rows: _,
         word_rows: _,
     } = ops;
     super::resolve_deferred_ecrec(&mut ecdas_ops, &mut ecrec_ops, None)?;
@@ -1021,8 +1019,6 @@ pub(super) fn build_traces_oracle<I: ImageSource + Sync>(
         bytewises,
         stores,
         cpu32s,
-        mem_loads: Vec::new(),
-        mem_stores: Vec::new(),
         word_tables: std::array::from_fn(|_| Vec::new()),
         call_tables: Vec::new(),
     })

@@ -948,21 +948,25 @@ fn a_page_table_is_held_to_its_place_name_and_height() {
 }
 
 /// ★ Every block preset takes runs of 16 pages, and they cut the word memory
-/// format's pages alone: under the split format (the pinned one) and the fused
-/// format (the production one) a run is inert, every page a PAGE table of its
-/// own whatever the run says, so a split statement frames the same at the
-/// default and with runs off; under the word format the presets cut at 16.
+/// format's pages alone: under the split format (the pinned one) a run is
+/// inert, every page a PAGE table of its own whatever the run says, so a split
+/// statement frames the same at the default and with runs off; under the word
+/// format (the production one) the presets cut at 16.
 /// A run past [`MAX_PAGE_RUN_LOG2`] is refused before framing under any memory
 /// format.
 #[test]
 fn every_preset_cuts_the_word_formats_pages_at_16_and_no_other_formats() {
     assert_eq!(block_whir::BLOCK_PAGE_RUN_LOG2, 4);
-    for preset in [BlockFormat::pinned(), BlockFormat::production()] {
-        assert_eq!(preset.page_run_log2, block_whir::BLOCK_PAGE_RUN_LOG2);
-        assert_eq!(preset.page_runs(), 0, "{:?} cuts no page", preset.memory);
-        assert_eq!(preset.with_memory(MemoryFormat::Words).page_runs(), 4);
-        assert!(block_whir::check_memory_format(&preset).is_ok());
-    }
+    let pinned = BlockFormat::pinned();
+    assert_eq!(pinned.page_run_log2, block_whir::BLOCK_PAGE_RUN_LOG2);
+    assert_eq!(pinned.page_runs(), 0, "{:?} cuts no page", pinned.memory);
+    assert_eq!(pinned.with_memory(MemoryFormat::Words).page_runs(), 4);
+    assert!(block_whir::check_memory_format(&pinned).is_ok());
+    let production = BlockFormat::production();
+    assert_eq!(production.page_run_log2, block_whir::BLOCK_PAGE_RUN_LOG2);
+    assert_eq!(production.memory, MemoryFormat::Words);
+    assert_eq!(production.page_runs(), 4);
+    assert!(block_whir::check_memory_format(&production).is_ok());
     // A split statement frames alike at the default run and at runs off.
     let split = BlockFormat::pinned();
     let statement = super::word_memory_tests::words_statement(

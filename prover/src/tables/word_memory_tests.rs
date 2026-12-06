@@ -4242,7 +4242,7 @@ fn the_word_format_refuses_every_chip_table() {
             block_whir::chip_tables_under(MemoryFormat::Words, &counts, words).is_err(),
             "{table}"
         );
-        for memory in [MemoryFormat::Split, MemoryFormat::Fused] {
+        for memory in std::iter::once(MemoryFormat::Split) {
             assert!(
                 block_whir::chip_tables_under(memory, &counts, words).is_ok(),
                 "{memory:?} {table}"
@@ -4269,7 +4269,7 @@ fn the_word_format_refuses_every_chip_table() {
 /// as none, so the field would otherwise be free.
 #[test]
 fn a_split_or_fused_statement_stating_word_tables_is_refused() {
-    for memory in [MemoryFormat::Split, MemoryFormat::Fused] {
+    for memory in std::iter::once(MemoryFormat::Split) {
         let format = block_whir::BlockFormat::pinned().with_memory(memory);
         let honest = words_statement(&format, &words_counts(), [0; 7]);
         assert!(
@@ -4668,13 +4668,10 @@ fn the_word_format_is_proved_under_the_in_row_registers_alone() {
         .with_page_run(0);
     assert!(block_whir::check_memory_format(&in_row).is_ok());
     assert!(block_whir::refuse_unprovable(&in_row).is_ok());
-    for memory in [MemoryFormat::Split, MemoryFormat::Fused] {
+    for memory in std::iter::once(MemoryFormat::Split) {
         assert!(block_whir::refuse_unprovable(&words.with_memory(memory)).is_ok());
     }
-    assert_eq!(
-        block_whir::fused_tables_under(MemoryFormat::Words, [0, 0]).ok(),
-        Some([0, 0])
-    );
+    assert!(block_whir::fused_tables_under(MemoryFormat::Words, [0, 0]).is_ok());
     for stated in [[1, 0], [0, 1]] {
         assert!(block_whir::fused_tables_under(MemoryFormat::Words, stated).is_err());
     }
@@ -4705,7 +4702,7 @@ fn the_word_format_is_proved_under_the_in_row_registers_alone() {
     // Its statement words: its form word, then each family's count, then
     // the call tables' word and their number (none here).
     assert_eq!(
-        block_whir::fused_statement_words(MemoryFormat::Words, [0, 0], [1, 2, 3, 4, 5, 6, 7], &[]),
+        block_whir::fused_statement_words(MemoryFormat::Words, [1, 2, 3, 4, 5, 6, 7], &[]),
         vec![
             block_whir::WORD_MEMORY_WORD,
             1,
@@ -4719,7 +4716,6 @@ fn the_word_format_is_proved_under_the_in_row_registers_alone() {
             0
         ]
     );
-    assert_ne!(block_whir::WORD_MEMORY_WORD, block_whir::FUSED_MEMORY_WORD);
 }
 
 /// ★ Under the word format every table it retires is refused by count:
@@ -4771,7 +4767,7 @@ fn the_word_format_refuses_every_retired_table() {
             matches!(&refused, Err(crate::Error::InvalidTableCounts(why)) if why.contains(&format!("no {table} table"))),
             "{table}: {refused:?}"
         );
-        for memory in [MemoryFormat::Split, MemoryFormat::Fused] {
+        for memory in std::iter::once(MemoryFormat::Split) {
             assert!(block_whir::word_tables_under(memory, &counts, fused).is_ok());
         }
     }
@@ -5249,7 +5245,7 @@ fn a_chip_statement_is_refused_across_the_word_format() {
     counts.ecdas = 1;
     let mut stated = CPU_WORD_TABLES;
     stated[6] = 1;
-    for memory in [MemoryFormat::Split, MemoryFormat::Fused] {
+    for memory in std::iter::once(MemoryFormat::Split) {
         let f = block_whir::BlockFormat::pinned().with_memory(memory);
         let statement = words_statement(&f, &counts, stated);
         let refused = frame_of(&statement, &f);

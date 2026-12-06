@@ -52,10 +52,9 @@ impl BlockSettings {
         production: BlockFormat,
         blake3_levels: bool,
     ) -> Result<Self, String> {
-        // The base-only command's memory is the production format's (an
-        // aligned CPU load or store checked in one row with its memory
-        // tokens); any other process takes the pinned preset's; the BLAKE3
-        // levels harness, RAM checked by aligned 8-byte words.
+        // The base-only command's memory and the BLAKE3 levels harness's: RAM
+        // checked by aligned 8-byte words; any other process takes the pinned
+        // preset's.
         let memory = if blake3_levels {
             MemoryFormat::Words
         } else if crate::base_only::declared() {

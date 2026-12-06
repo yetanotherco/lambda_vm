@@ -80,8 +80,6 @@ use crate::Error;
 use crate::paged_mem::PagedMem;
 use crate::tables::decode::DecodeTable;
 use crate::tables::fused_memory::MemoryFormat;
-use crate::tables::mem_load::{self, MemLoadRow};
-use crate::tables::mem_store::{self, MemStoreRow};
 use crate::tables::memw_aligned::MemwAlignedOrder;
 use crate::tables::{
     cpu, decode, keccak_rnd, load, lt, mem_load2w, mem_load8, mem_loadw, mem_store2w, mem_store8,
@@ -113,9 +111,6 @@ pub type RecordsRoom = Arc<dyn Fn(usize) -> bool + Send + Sync>;
 
 /// The streamed families whose full chunks may be held as their rows, the
 /// walk's own structs ([`WindowedTraceBuilder::card_fill_streamed_rows`]).
-/// MEM_LOAD's and MEM_STORE's chunks exist only under the fused memory format
-/// ([`WindowedTraceBuilder::memory_format`]); asked under another, they hold
-/// nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RowFamilies {
     pub memw_a: bool,
@@ -123,8 +118,6 @@ pub struct RowFamilies {
     pub store: bool,
     pub memw: bool,
     pub shift: bool,
-    pub mem_load: bool,
-    pub mem_store: bool,
 }
 
 impl RowFamilies {
@@ -135,8 +128,6 @@ impl RowFamilies {
         store: false,
         memw: false,
         shift: false,
-        mem_load: false,
-        mem_store: false,
     };
     /// Every one.
     pub const ALL: Self = Self {
@@ -145,8 +136,6 @@ impl RowFamilies {
         store: true,
         memw: true,
         shift: true,
-        mem_load: true,
-        mem_store: true,
     };
 
     /// Whether any is.
@@ -210,10 +199,6 @@ pub enum StreamTable {
     /// Only when the builder cuts KECCAK_RND into chunks
     /// ([`WindowedTraceBuilder::keccak_rnd_chunks`]).
     KeccakRnd,
-    /// Only under the fused memory format
-    /// ([`WindowedTraceBuilder::memory_format`]).
-    MemLoad,
-    MemStore,
     /// Only under the word memory format with its families streamed
     /// ([`WindowedTraceBuilder::stream_word_tables`]): the six CPU word
     /// families and MEMW_W, in `block_whir::WORD_TABLES`' order.
@@ -228,7 +213,7 @@ pub enum StreamTable {
 
 impl StreamTable {
     /// How many streamed tables there are.
-    pub const COUNT: usize = 18;
+    pub const COUNT: usize = 16;
 
     pub const ALL: [StreamTable; Self::COUNT] = [
         StreamTable::Cpu,
@@ -240,8 +225,6 @@ impl StreamTable {
         StreamTable::Shift,
         StreamTable::Store,
         StreamTable::KeccakRnd,
-        StreamTable::MemLoad,
-        StreamTable::MemStore,
         StreamTable::MemLoad8,
         StreamTable::MemStore8,
         StreamTable::MemLoadW,
@@ -547,8 +530,6 @@ pub struct CardFillStamps {
     pub store: [usize; 2],
     pub memw: [usize; 2],
     pub shift: [usize; 2],
-    pub mem_load: [usize; 2],
-    pub mem_store: [usize; 2],
     pub records_bytes: usize,
     pub room_out: Option<(StreamTable, usize)>,
     pub out_of_step: usize,
@@ -1192,14 +1173,9 @@ impl<'a> WindowedTraceBuilder<'a> {
     }
 
     /// How the CPU's loads and stores are checked ([`MemoryFormat`], the block
-    /// format's): under [`MemoryFormat::Fused`] the walk makes one MEM_LOAD or
-    /// MEM_STORE row of each load or store it would route to MEMW_A (which
-    /// needs MEMW_A's limbs' form, [`Self::memw_aligned_order`]) and routes
-    /// every store itself, and both tables stream. Before the first window
-    /// only.
+    /// format's). Before the first window only.
     ///
     /// [`MemoryFormat`]: super::super::fused_memory::MemoryFormat
-    /// [`MemoryFormat::Fused`]: super::super::fused_memory::MemoryFormat::Fused
     pub fn memory_format(
         mut self,
         format: super::super::fused_memory::MemoryFormat,
@@ -1228,8 +1204,8 @@ impl<'a> WindowedTraceBuilder<'a> {
     }
 
     /// Under the word memory format, cuts the six CPU word families and
-    /// MEMW_W into chunks as the walk fills them, handed out as MEM_LOAD's and
-    /// MEM_STORE's are, so the finish builds only each family's tail
+    /// MEMW_W into chunks as the walk fills them, handed out as the other
+    /// streamed families' are, so the finish builds only each family's tail
     /// ([`StreamSkip::stream_words`]). The tables, their order and their counts
     /// are the finish-built ones. Under any other format it streams nothing.
     /// Before the first window only.
@@ -1358,8 +1334,7 @@ impl<'a> WindowedTraceBuilder<'a> {
 
     /// With [`Self::card_fill_streamed`], also hand out each full chunk of the
     /// families in `rows` as its rows, the walk's own structs (MEMW_A's
-    /// aligned rows, LOAD's, STORE's, MEMW's and SHIFT's ops, MEM_LOAD's and
-    /// MEM_STORE's rows), for the card to
+    /// aligned rows, LOAD's, STORE's, MEMW's and SHIFT's ops), for the card to
     /// fill its columns from, under the same room rule. Before the first
     /// window only. The words are the same.
     pub fn card_fill_streamed_rows(mut self, rows: RowFamilies) -> Result<Self, Error> {
@@ -1576,11 +1551,11 @@ impl<'a> WindowedTraceBuilder<'a> {
         Ok(self)
     }
 
-    /// Per streamed table (CPU, MEMW_R, MEMW_A, MEMW, LOAD, LT, SHIFT, STORE,
-    /// MEM_LOAD, MEM_STORE), the ops the builder holds that were not handed out in a chunk, and the
+    /// Per streamed table (CPU, MEMW_R, MEMW_A, MEMW, LOAD, LT, SHIFT, STORE),
+    /// the ops the builder holds that were not handed out in a chunk, and the
     /// ops its held lists take room for (those plus a part's handed-out head):
     /// under [`Self::drop_streamed_ops`] only; `None` otherwise.
-    pub fn held_streamed_ops(&self) -> Option<[(usize, usize); 10]> {
+    pub fn held_streamed_ops(&self) -> Option<[(usize, usize); 8]> {
         let kept = self.kept.as_ref()?;
         let store = self.segments.store_ops.len();
         Some([
@@ -1592,8 +1567,6 @@ impl<'a> WindowedTraceBuilder<'a> {
             kept.lt.held(),
             kept.shift.held(),
             (store, store),
-            kept.mem_load.held(),
-            kept.mem_store.held(),
         ])
     }
 
@@ -1878,10 +1851,6 @@ impl<'a> WindowedTraceBuilder<'a> {
         let stores = routes_stores(self.emitted.memory_format);
         self.segments
             .append(route(&cpu_ops, &self.decode, &walk.cpu32_ops, stores));
-        // Under the fused memory format STORE's segment is the walk's.
-        self.segments
-            .store_ops
-            .extend(std::mem::take(&mut walk.store_ops));
         let mut last = WalkedWindow {
             cycles: cpu_ops.len(),
             cpu_ops,
@@ -2560,7 +2529,7 @@ impl WalkedWindow {
         let w = &self.walk;
         let _ = write!(
             d,
-            "{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
+            "{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
             self.cpu_ops,
             w.memw.register_rows,
             w.memw.aligned,
@@ -2578,9 +2547,6 @@ impl WalkedWindow {
             w.copy_ops,
             w.hint_ops,
             w.ecrec_ops,
-            w.mem_load_rows,
-            w.mem_store_rows,
-            w.store_ops,
             w.word_rows,
         );
         d.0.finish()
@@ -2698,13 +2664,12 @@ impl Walker<'_> {
 }
 
 /// Whether the CPU router routes the CPU's stores to STORE's segment under
-/// `format`: under the split format alone. Under the fused format the walk
-/// routes every store itself; under the word format no store is a STORE op
-/// (each is a word table's row) and STORE has no table.
+/// `format`: under the split format alone. Under the word format no store is a
+/// STORE op (each is a word table's row) and STORE has no table.
 fn routes_stores(format: MemoryFormat) -> bool {
     match format {
         MemoryFormat::Split => true,
-        MemoryFormat::Fused | MemoryFormat::Words => false,
+        MemoryFormat::Words => false,
     }
 }
 
@@ -3004,8 +2969,6 @@ struct BatchMarks {
     aligned: usize,
     load: usize,
     shift: usize,
-    mem_load: usize,
-    mem_store: usize,
     /// The word memory format's rows made so far, list by list.
     word_rows: [usize; super::word_walk::WORD_ROW_LISTS],
     /// The in-walk lookups listed so far: under the in-row register format
@@ -3023,8 +2986,6 @@ impl BatchMarks {
             aligned: walk.memw.aligned.len(),
             load: walk.load_ops.len(),
             shift: walk.shift_ops.len(),
-            mem_load: walk.mem_load_rows.len(),
-            mem_store: walk.mem_store_rows.len(),
             word_rows: walk.word_rows.lens(),
         }
     }
@@ -3130,13 +3091,6 @@ impl WalkCounts {
         let t1 = t0.map(|_| std::time::Instant::now());
         for op in &walk.load_ops[marks.load..] {
             op.count_bitwise_into(histogram);
-        }
-        // The fused rows' lookups are in-walk lookups, as LOAD's.
-        for row in &walk.mem_load_rows[marks.mem_load..] {
-            row.count_bitwise_into(histogram);
-        }
-        for row in &walk.mem_store_rows[marks.mem_store..] {
-            row.count_bitwise_into(histogram);
         }
         // And the word tables' rows'.
         if count_direct {
@@ -3445,11 +3399,11 @@ impl Accumulator<'_> {
     /// [`Self::absorb`], and the ops `window` added to each streamed table's
     /// list, in [`StreamTable::ALL`] order without KECCAK_RND (the MEMW-derived
     /// LT ops of [`WindowedTraceBuilder::stream_memw_lt`] aside): CPU, MEMW_R,
-    /// MEMW_A, MEMW, LOAD, LT, SHIFT, STORE, MEM_LOAD, MEM_STORE.
+    /// MEMW_A, MEMW, LOAD, LT, SHIFT, STORE.
     pub fn absorb_counted(
         &mut self,
         window: WalkedWindow,
-    ) -> Result<(Vec<ChunkJob>, [usize; 10]), Error> {
+    ) -> Result<(Vec<ChunkJob>, [usize; 8]), Error> {
         let walk = &window.walk;
         let mut added = [
             window.cycles,
@@ -3460,8 +3414,6 @@ impl Accumulator<'_> {
             walk.lt_ops.len(),
             walk.shift_ops.len(),
             0,
-            walk.mem_load_rows.len(),
-            walk.mem_store_rows.len(),
         ];
         let stores_before = self.segments.store_ops.len();
         let jobs = self.absorb(window)?;
@@ -3523,9 +3475,7 @@ impl Accumulator<'_> {
         // The table phase's dominant BITWISE source, counted now: from the CPU
         // and LOAD ops when the walk left the lookups out (the list is then
         // empty), from the list otherwise. The one-pass routing appends to the
-        // run's segments and counts the CPU ops' lookups as it goes. Under the
-        // fused memory format no router routes a store: STORE's segment is the
-        // walk's list, appended after the routing.
+        // run's segments and counts the CPU ops' lookups as it goes.
         let stores = routes_stores(self.emitted.memory_format);
         if let Some(segments) = window.routed.take() {
             // Its walker routed it and counted its CPU ops' lookups.
@@ -3580,21 +3530,12 @@ impl Accumulator<'_> {
                     .for_each(|op| self.decode.op(op).count_bitwise_into(histogram));
             }
         }
-        self.segments
-            .store_ops
-            .extend(std::mem::take(&mut window.walk.store_ops));
         if self.lean.lookups && !counted_by_walker {
             let histogram = &mut self.counted.histogram;
             let walk = &window.walk;
             walk.load_ops
                 .iter()
                 .for_each(|op| op.count_bitwise_into(histogram));
-            walk.mem_load_rows
-                .iter()
-                .for_each(|row| row.count_bitwise_into(histogram));
-            walk.mem_store_rows
-                .iter()
-                .for_each(|row| row.count_bitwise_into(histogram));
             walk.word_rows
                 .count_bitwise_into::<false>([0; super::word_walk::WORD_ROW_LISTS], histogram);
         }
@@ -3699,12 +3640,6 @@ fn list_shift(w: &WalkedWindow) -> &[super::ShiftOperation] {
 }
 fn list_keccak(w: &WalkedWindow) -> &[super::keccak::KeccakOperation] {
     &w.walk.keccak_ops
-}
-fn list_mem_load(w: &WalkedWindow) -> &[MemLoadRow] {
-    &w.walk.mem_load_rows
-}
-fn list_mem_store(w: &WalkedWindow) -> &[MemStoreRow] {
-    &w.walk.mem_store_rows
 }
 
 /// Every full chunk the run's lists hold that was not handed out yet, its ops
@@ -3818,23 +3753,8 @@ fn chunk_jobs(
         });
         e.store += 1;
     }
-    // The fused memory format's tables, after STORE.
-    full_chunks!(
-        StreamTable::MemLoad,
-        MemLoad,
-        list_mem_load,
-        m.mem_load,
-        e.mem_load
-    );
-    full_chunks!(
-        StreamTable::MemStore,
-        MemStore,
-        list_mem_store,
-        m.mem_store,
-        e.mem_store
-    );
-    // The word memory format's families, when streamed, after the fused
-    // tables: each chunk gathered out of the windows.
+    // The word memory format's families, when streamed, after STORE: each
+    // chunk gathered out of the windows.
     if e.stream_words && e.memory_format == MemoryFormat::Words {
         jobs.extend(word_chunks(m, &mut e.words, |k, index, cap| {
             macro_rules! gathered {
@@ -4563,9 +4483,6 @@ struct Kept {
     load: Tail<super::LoadOperation>,
     lt: Tail<super::LtOperation>,
     shift: Tail<super::ShiftOperation>,
-    /// The fused memory format's rows; empty under the split format.
-    mem_load: Tail<MemLoadRow>,
-    mem_store: Tail<MemStoreRow>,
     /// The word memory format's rows, the run so far (the finish builds
     /// their tables: none streams); empty under any other format, and under
     /// [`WindowedTraceBuilder::word_chunks_in_place`], which keeps them in
@@ -4706,8 +4623,6 @@ impl Kept {
             load: Tail::new(),
             lt: Tail::new(),
             shift: Tail::new(),
-            mem_load: Tail::new(),
-            mem_store: Tail::new(),
             word_rows: super::WordRows::default(),
             word_tails: None,
             rest: KeptRest::new(max_rows),
@@ -4728,8 +4643,6 @@ impl Kept {
             + self.load.heap_bytes()
             + self.lt.heap_bytes()
             + self.shift.heap_bytes()
-            + self.mem_load.heap_bytes()
-            + self.mem_store.heap_bytes()
             + self.word_rows.heap_bytes()
             + self.word_tails.as_ref().map_or(0, WordTails::heap_bytes)
             + self
@@ -4755,8 +4668,6 @@ impl Kept {
             ("kept load".to_string(), self.load.heap_bytes()),
             ("kept lt".to_string(), self.lt.heap_bytes()),
             ("kept shift".to_string(), self.shift.heap_bytes()),
-            ("kept mem_load".to_string(), self.mem_load.heap_bytes()),
-            ("kept mem_store".to_string(), self.mem_store.heap_bytes()),
             (
                 "kept word rows".to_string(),
                 self.word_rows.heap_bytes()
@@ -4790,8 +4701,6 @@ impl Kept {
             ("kept load".to_string(), self.load.largest_bytes()),
             ("kept lt".to_string(), self.lt.largest_bytes()),
             ("kept shift".to_string(), self.shift.largest_bytes()),
-            ("kept mem_load".to_string(), self.mem_load.largest_bytes()),
-            ("kept mem_store".to_string(), self.mem_store.largest_bytes()),
             (
                 "kept word rows".to_string(),
                 self.word_rows
@@ -4884,10 +4793,6 @@ impl Kept {
             hint_ops,
             ecrec_ops,
             cpu_side,
-            mem_load_rows,
-            mem_store_rows,
-            // Moved to STORE's segment as the window was routed.
-            store_ops: _,
             word_rows,
             word_access_counts: _,
             field_call_counts: _,
@@ -4910,8 +4815,6 @@ impl Kept {
         self.load.push(load_ops);
         self.lt.push(lt_ops);
         self.shift.push(shift_ops);
-        self.mem_load.push(mem_load_rows);
-        self.mem_store.push(mem_store_rows);
         match self.word_tails.as_mut() {
             Some(tails) => tails.append(word_rows),
             None => self.word_rows.append(word_rows),
@@ -4950,8 +4853,6 @@ impl Kept {
             load,
             lt,
             shift,
-            mem_load,
-            mem_store,
             word_rows,
             word_tails,
             rest,
@@ -4987,22 +4888,10 @@ impl Kept {
                 None => word_rows,
             }
         };
-        let ((aligned, general), ((cpu_side, (mem_load, mem_store)), word_rows)) = join_if(
+        let ((aligned, general), (cpu_side, word_rows)) = join_if(
             parallel,
             || join_if(parallel, || aligned.into_vec(), || general.into_vec()),
-            || {
-                join_if(
-                    parallel,
-                    || {
-                        join_if(
-                            parallel,
-                            || cpu_side.into_vec(),
-                            || join_if(parallel, || mem_load.into_vec(), || mem_store.into_vec()),
-                        )
-                    },
-                    join_word_rows,
-                )
-            },
+            || join_if(parallel, || cpu_side.into_vec(), join_word_rows),
         );
         walk.memw = MemwBuckets {
             register_rows,
@@ -5015,8 +4904,6 @@ impl Kept {
             refused: None,
         };
         walk.cpu_side = cpu_side;
-        walk.mem_load_rows = mem_load;
-        walk.mem_store_rows = mem_store;
         walk.word_rows = word_rows;
         let ((load, lt), (shift, cpu)) = join_if(
             parallel,
@@ -5709,40 +5596,8 @@ fn tail_jobs(
         });
         e.store += 1;
     }
-    // The fused memory format's tables, after STORE: their lookups are
-    // in-walk lookups, counted as their windows were.
-    take_chunks!(
-        StreamTable::MemLoad,
-        kept.mem_load,
-        m.mem_load,
-        e.mem_load,
-        |rows| {},
-        |rows, index| row_chunk_ops(
-            rows,
-            index,
-            card.as_mut().map(|(c, s)| (*c, &mut **s)),
-            |c| c.rows.mem_load,
-            |s| &mut s.mem_load,
-            ChunkOps::MemLoad,
-        )
-    );
-    take_chunks!(
-        StreamTable::MemStore,
-        kept.mem_store,
-        m.mem_store,
-        e.mem_store,
-        |rows| {},
-        |rows, index| row_chunk_ops(
-            rows,
-            index,
-            card.as_mut().map(|(c, s)| (*c, &mut **s)),
-            |c| c.rows.mem_store,
-            |s| &mut s.mem_store,
-            ChunkOps::MemStore,
-        )
-    );
-    // The word memory format's families, when streamed, after the fused
-    // tables: each chunk drained from the front of its kept list (what is
+    // The word memory format's families, when streamed, after STORE: each
+    // chunk drained from the front of its kept list (what is
     // left is less than a chunk, so each drain moves little); their lookups
     // are in-walk lookups, counted as their windows were.
     if e.stream_words
@@ -5875,14 +5730,10 @@ fn concatenate(
     let mut hint = Vec::with_capacity(n);
     let mut ecrec = Vec::with_capacity(n);
     let mut cpu_side = Vec::with_capacity(n);
-    let mut mem_load = Vec::with_capacity(n);
-    let mut mem_store = Vec::with_capacity(n);
     let mut word_rows = Vec::with_capacity(n);
     for WalkedWindow { cpu_ops, walk, .. } in windows {
         cpu.push(cpu_ops);
         cpu_side.push(walk.cpu_side);
-        mem_load.push(walk.mem_load_rows);
-        mem_store.push(walk.mem_store_rows);
         word_rows.push(walk.word_rows);
         register_rows.push(walk.memw.register_rows);
         aligned.push(walk.memw.aligned);
@@ -5922,10 +5773,6 @@ fn concatenate(
             refused: None,
         },
         cpu_side: cat(cpu_side),
-        mem_load_rows: cat(mem_load),
-        mem_store_rows: cat(mem_store),
-        // Moved to STORE's segment as each window was routed.
-        store_ops: Vec::new(),
         word_rows: super::WordRows::concat(word_rows),
         word_access_counts: [0; 6],
         field_call_counts: [0; executor::fp381::Field::ALL.len()],
@@ -6005,8 +5852,6 @@ enum ChunkOps {
         records: bool,
         fault: usize,
     },
-    MemLoad(Segments<MemLoadRow>),
-    MemStore(Segments<MemStoreRow>),
     /// A word family's chunk ([`WindowedTraceBuilder::stream_word_tables`]).
     Word(WordFamilyChunk),
 }
@@ -6186,8 +6031,6 @@ impl DeferredChunk {
                     digest.records([(skip, rows, records, fault)]);
                     digest.records(ops);
                 }
-                ChunkOps::MemLoad(rows) => digest.records(rows.iter()),
-                ChunkOps::MemStore(rows) => digest.records(rows.iter()),
                 ChunkOps::Word(rows) => rows.write_rows(&mut digest),
                 ChunkOps::Rows(_) | ChunkOps::Lt(_) => unreachable!("already handled at handout"),
             },
@@ -6293,8 +6136,6 @@ impl ChunkJob {
             ChunkOps::Shift(ops) => ops.op_bytes(),
             ChunkOps::Store(ops) => b(ops),
             ChunkOps::KeccakRnd { ops, .. } => b(ops),
-            ChunkOps::MemLoad(rows) => rows.op_bytes(),
-            ChunkOps::MemStore(rows) => rows.op_bytes(),
             ChunkOps::Word(rows) => rows.op_bytes(),
         }
     }
@@ -6318,8 +6159,6 @@ impl ChunkJob {
             ChunkOps::Shift(ops) => ops.len(),
             ChunkOps::Store(ops) => ops.len(),
             ChunkOps::KeccakRnd { ops, .. } => ops.len(),
-            ChunkOps::MemLoad(rows) => rows.len(),
-            ChunkOps::MemStore(rows) => rows.len(),
             ChunkOps::Word(rows) => rows.len(),
         }
     }
@@ -6401,12 +6240,6 @@ impl ChunkJob {
                     })
                     .collect();
                 keccak_rnd::generate_keccak_rnd_rows_as(&ops, skip, rows, form)
-            }
-            ChunkOps::MemLoad(rows) => {
-                mem_load::generate_mem_load_trace_segments_as(&rows.slices(), form)
-            }
-            ChunkOps::MemStore(rows) => {
-                mem_store::generate_mem_store_trace_segments_as(&rows.slices(), form)
             }
             ChunkOps::Word(rows) => rows.generate_as(form),
         };
@@ -6501,12 +6334,6 @@ impl ChunkJob {
                 table,
                 index,
             ),
-            ChunkOps::MemLoad(rows) if as_records => {
-                row_regenerate(rows, form, ChunkOps::MemLoad, table, index)
-            }
-            ChunkOps::MemStore(rows) if as_records => {
-                row_regenerate(rows, form, ChunkOps::MemStore, table, index)
-            }
             ops => (None, ChunkJob { table, index, ops }.generate_as(form).trace),
         };
         (
@@ -6661,8 +6488,6 @@ fn assemble(
         lt_ops,
         shift_ops,
         cpu_side,
-        mem_load_rows,
-        mem_store_rows,
         word_rows,
         ..
     } = walk;
@@ -6755,8 +6580,6 @@ fn assemble(
         ecdas_ops,
         hint_ops,
         ecrec_ops,
-        mem_load_rows,
-        mem_store_rows,
         word_rows,
     })
 }
@@ -6799,9 +6622,6 @@ pub struct RegenBuilder {
     lt: Tail<super::LtOperation>,
     shift: Tail<super::ShiftOperation>,
     store: Tail<store::StoreOperation>,
-    /// The fused memory format's rows.
-    mem_load: Tail<MemLoadRow>,
-    mem_store: Tail<MemStoreRow>,
     /// [`Self::keep_cpu_logs`]: the CPU tail's logs, in step with it, and the
     /// DECODE rows a CPU chunk's records read.
     logs: Option<(Tail<Log>, Arc<CardDecode>)>,
@@ -6841,8 +6661,6 @@ impl RegenBuilder {
             lt: Tail::new(),
             shift: Tail::new(),
             store: Tail::new(),
-            mem_load: Tail::new(),
-            mem_store: Tail::new(),
             logs: None,
             cut: StreamSkip::default(),
             #[cfg(test)]
@@ -6963,8 +6781,7 @@ impl RegenBuilder {
             &mut self.register_state,
             &mut walk,
         )?;
-        // STORE's segment, as the routing filters it out of the CPU ops; under
-        // the fused memory format, as the walk routed it.
+        // STORE's segment, as the routing filters it out of the CPU ops.
         #[cfg_attr(not(test), allow(unused_mut))]
         let mut stores: Vec<store::StoreOperation> = match self.cut.memory_format {
             MemoryFormat::Split => cpu_ops
@@ -6973,7 +6790,6 @@ impl RegenBuilder {
                 .filter(|op| op.decode.fields.is_store())
                 .map(super::route_store)
                 .collect(),
-            MemoryFormat::Fused => std::mem::take(&mut walk.store_ops),
             // No STORE table: every store is a word table's row.
             MemoryFormat::Words => Vec::new(),
         };
@@ -6991,8 +6807,6 @@ impl RegenBuilder {
         } = walk.memw;
         #[cfg_attr(not(test), allow(unused_mut))]
         let (mut load, mut lt, mut shift) = (walk.load_ops, walk.lt_ops, walk.shift_ops);
-        #[cfg_attr(not(test), allow(unused_mut))]
-        let (mut mem_load, mut mem_store) = (walk.mem_load_rows, walk.mem_store_rows);
         #[cfg(test)]
         if let Some(table) = self.drop_one {
             fn drop_first<T>(list: &mut Vec<T>) -> bool {
@@ -7008,8 +6822,6 @@ impl RegenBuilder {
                 StreamTable::Shift => drop_first(&mut shift),
                 StreamTable::Store => drop_first(&mut stores),
                 StreamTable::KeccakRnd => false,
-                StreamTable::MemLoad => drop_first(&mut mem_load),
-                StreamTable::MemStore => drop_first(&mut mem_store),
                 word => {
                     let k = word.word_family().expect("a word family");
                     walk.word_rows.drop_first(k)
@@ -7035,8 +6847,6 @@ impl RegenBuilder {
         self.lt.push(lt);
         self.shift.push(shift);
         self.store.push(stores);
-        self.mem_load.push(mem_load);
-        self.mem_store.push(mem_store);
         Ok(self.cut_chunks())
     }
 
@@ -7115,20 +6925,6 @@ impl RegenBuilder {
             });
             e.store += 1;
         }
-        cut!(
-            StreamTable::MemLoad,
-            MemLoad,
-            self.mem_load,
-            m.mem_load,
-            e.mem_load
-        );
-        cut!(
-            StreamTable::MemStore,
-            MemStore,
-            self.mem_store,
-            m.mem_store,
-            e.mem_store
-        );
         jobs
     }
 }
@@ -7150,8 +6946,6 @@ impl Traces {
                 StreamTable::Shift => &mut self.shifts,
                 StreamTable::Store => &mut self.stores,
                 StreamTable::KeccakRnd => &mut self.keccak_rnds,
-                StreamTable::MemLoad => &mut self.mem_loads,
-                StreamTable::MemStore => &mut self.mem_stores,
                 word => {
                     let k = word.word_family().expect("a word family");
                     &mut self.word_tables[k]
@@ -7181,9 +6975,6 @@ mod head_tests;
 
 #[cfg(test)]
 mod card_records_tests;
-
-#[cfg(test)]
-mod fused_card_records_tests;
 
 #[cfg(all(test, feature = "cuda"))]
 mod card_records_card_tests;

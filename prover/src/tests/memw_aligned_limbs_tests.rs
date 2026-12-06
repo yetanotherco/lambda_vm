@@ -866,25 +866,18 @@ fn a_limbs_row_lays_out_counts_and_asks_lt_as_its_form_says() {
 
 /// The block verifier's AIRs under the pinned format ([`crate::block_airs`]
 /// with [`crate::block_whir::BlockFormat::pinned`]'s forms), one table of each
-/// family and two MEMW_A tables, and one MEM_LOAD and one MEM_STORE table of
-/// the fused memory format.
+/// family and two MEMW_A tables: the split memory format's.
 #[cfg(feature = "parallel")]
 fn pinned_block_airs() -> crate::VmAirs {
     let elf = crate::test_utils::asm_elf_bytes("all_instructions_64");
     let program = executor::elf::Elf::load(&elf).expect("the ELF loads");
     let opts = stark::proof::options::ProofOptions::default_test_options();
-    let mut airs = pinned_block_airs_without_fused(&program, &opts);
-    // One table of each fused memory kind (the production prover's memory
-    // format; the pinned verifier's is split): MEM_LOAD and MEM_STORE check
-    // memory themselves, so every census here reads them too.
-    airs.with_fused_memory(&opts, [1, 1]);
-    airs
+    split_block_airs(&program, &opts)
 }
 
-/// [`pinned_block_airs`] before the fused memory tables are added: the split
-/// memory format's tables.
+/// [`pinned_block_airs`] of `program`: the split memory format's tables.
 #[cfg(feature = "parallel")]
-fn pinned_block_airs_without_fused(
+fn split_block_airs(
     program: &executor::elf::Elf,
     opts: &stark::proof::options::ProofOptions,
 ) -> crate::VmAirs {
@@ -1075,16 +1068,6 @@ const PINNED_HALF_WORD_SENDERS: &[(&str, &str, &str)] = &[
         "the residual register table's μ_read + μ_write + μ_keep, a bit (IS_BIT on the sum)",
     ),
     (
-        "MEM_LOAD",
-        "Column(20)",
-        "μ, a bit column (the fused load's span and limbs)",
-    ),
-    (
-        "MEM_STORE",
-        "Column(26)",
-        "μ, a bit column (the fused store's span and limbs)",
-    ),
-    (
         "MUL",
         "Sum(24, 25)",
         "μ_lo + μ_hi, each a byte by ARE_BYTES at weight 1",
@@ -1093,14 +1076,13 @@ const PINNED_HALF_WORD_SENDERS: &[(&str, &str, &str)] = &[
 ];
 
 /// The block verifier's AIRs under the pinned forms with the word memory
-/// format's tables in place of the split ones (one of each word table), as
-/// [`pinned_block_airs`] has the fused ones.
+/// format's tables in place of the split ones (one of each word table).
 #[cfg(feature = "parallel")]
 fn word_format_block_airs() -> crate::VmAirs {
     let elf = crate::test_utils::asm_elf_bytes("all_instructions_64");
     let program = executor::elf::Elf::load(&elf).expect("the ELF loads");
     let opts = stark::proof::options::ProofOptions::default_test_options();
-    let mut airs = pinned_block_airs_without_fused(&program, &opts);
+    let mut airs = split_block_airs(&program, &opts);
     let pages = crate::tables::trace_builder::Traces::page_configs_from_elf_and_runtime(
         &program,
         &[],
@@ -1165,7 +1147,7 @@ fn every_half_word_sender_of_the_word_format_weighs_a_bit() {
 }
 
 /// [`every_half_word_sender_of_the_word_format_weighs_a_bit`]'s census: the
-/// word format's `IS_HALF` senders that the split and fused census does not
+/// word format's `IS_HALF` senders that the split census does not
 /// hold, `(table, multiplicity, why it is never negative)`.
 #[cfg(feature = "parallel")]
 const PINNED_WORD_FORMAT_HALF_WORD_SENDERS: &[(&str, &str, &str)] = &[
@@ -1243,9 +1225,8 @@ fn affine_elements(i: &BusInteraction) -> Vec<(u64, Vec<(usize, u64)>)> {
 const CPU_FED: [BusId; 3] = [BusId::Ecall, BusId::Cpu32, BusId::MemoryOp];
 
 /// ★ The zero-high-word fact as a property of the AIRs, not of honest traces:
-/// on the block verifier's own AIR set (with the fused memory tables, whose
-/// own RAM tokens are held to the same rule, being their own order check),
-/// every sender on the MEMW bus puts at
+/// on the block verifier's own AIR set (and on any table that checks memory
+/// order itself, its own RAM tokens held to the same rule), every sender on the MEMW bus puts at
 /// the timestamp's high word either the constant 0 or one of its own columns,
 /// unscaled; and every such column is received, in the same table, on a bus
 /// only the CPU sends on (ECALL, CPU32, MEMORY_OP), where the CPU puts the
@@ -1337,10 +1318,10 @@ fn every_memw_sender_sends_the_clocks_zero_high_word() {
             }
         }
     }
-    // The tables that check memory order themselves rather than relaying
-    // MEMW messages (the fused MEM_LOAD and MEM_STORE: RAM tokens on the
-    // memory bus, the limbs' IS_HALF lookups, no MEMW receive): each RAM
-    // token's high word under the same rule.
+    // A table that checks memory order itself rather than relaying MEMW
+    // messages (RAM tokens on the memory bus, IS_HALF lookups, no MEMW
+    // receive; none in this block): each RAM token's high word under the
+    // same rule.
     for air in &refs {
         let table = family(air.name());
         let interactions = air.bus_interactions();
@@ -1416,11 +1397,8 @@ fn every_memw_sender_sends_the_clocks_zero_high_word() {
 /// its sponge mode, its column 1 in its permute mode. The CPU sends no MEMW
 /// message under the pinned register format (its register accesses are
 /// tokens on the REG bus, checked in the row); its constant 0 was here before.
-/// The fused MEM_LOAD and MEM_STORE send no MEMW message: they check memory
-/// order themselves, so their RAM tokens' high word is pinned here (`token`),
-/// the row's own column received from the CPU's MEMORY_OP dispatch.
 #[cfg(feature = "parallel")]
-const PINNED_MEMW_HIGH_WORDS: [&str; 13] = [
+const PINNED_MEMW_HIGH_WORDS: [&str; 11] = [
     "BLAKE3 column 1 from Blake3Absorb + Ecall",
     "COPY column 1 from CopyNext + Ecall",
     "CPU32 column 1 from Cpu32",
@@ -1431,8 +1409,6 @@ const PINNED_MEMW_HIGH_WORDS: [&str; 13] = [
     "KECCAK 0",
     "KECCAK column 1 from Ecall + Keccak + KeccakSponge",
     "LOAD column 3 from MemoryOp",
-    "MEM_LOAD token column 4 from MemoryOp",
-    "MEM_STORE token column 4 from MemoryOp",
     "STORE column 3 from MemoryOp",
 ];
 
@@ -1698,8 +1674,7 @@ fn the_pinned_verifier_builds_the_limbs_air_for_every_memw_a_table() {
 #[cfg(feature = "parallel")]
 type TableInteractions = Vec<(String, Vec<BusInteraction>)>;
 
-/// The pinned block AIRs' interaction lists (the fused memory tables among
-/// them), one entry a table.
+/// The pinned block AIRs' interaction lists, one entry a table.
 #[cfg(feature = "parallel")]
 fn block_interactions() -> TableInteractions {
     pinned_block_airs()
@@ -1744,7 +1719,7 @@ fn column_ranges(columns: &[usize]) -> String {
 /// line a table, each column with the buses its table receives it on (where it
 /// comes from). A pure read (value = old, element by element) re-emits what it
 /// read and is skipped. The same holds for the RAM tokens a table puts on the
-/// memory bus itself (the fused MEM_LOAD and MEM_STORE, PAGE): a new token's
+/// memory bus itself (PAGE): a new token's
 /// value is a constant byte, a byte-checked column, or the value of a token
 /// the table consumes (a read re-emits it; the census compares the forms, not
 /// the addresses). A token whose domain is a column relays MEMW messages.
@@ -2006,8 +1981,7 @@ const RAM_VALUES_WITHOUT_A_BYTE_CHECK: &[(&str, &str, &str)] = &[
 ];
 
 /// The census refuses a new unchecked writer: a table that loses its values'
-/// byte checks (STORE, or MEM_STORE on the memory bus, without its `ARE_BYTES`
-/// lookups), and a fake RAM writer
+/// byte checks (STORE without its `ARE_BYTES` lookups), and a fake RAM writer
 /// added to a table (HINT writing a column it never range-checks), each make
 /// [`every_value_written_to_ram_is_byte_checked_or_a_pinned_exception`]'s
 /// census differ from the pin, naming the table; the real lists match it.
@@ -2039,16 +2013,6 @@ fn an_unchecked_ram_writer_breaks_the_byte_census() {
         let before = list.len();
         list.retain(|i| !(i.bus_id == BusId::AreBytes as u64 && i.is_sender));
         assert!(list.len() < before, "STORE has ARE_BYTES lookups to drop");
-    });
-    // MEM_STORE, which writes its tokens on the memory bus itself, without
-    // its byte checks.
-    edited("MEM_STORE", &|list| {
-        let before = list.len();
-        list.retain(|i| !(i.bus_id == BusId::AreBytes as u64 && i.is_sender));
-        assert!(
-            list.len() < before,
-            "MEM_STORE has ARE_BYTES lookups to drop"
-        );
     });
     // HINT with a fake RAM write, at its own writes' weight, whose first value
     // is a column no lookup checks (the other elements constant 0).

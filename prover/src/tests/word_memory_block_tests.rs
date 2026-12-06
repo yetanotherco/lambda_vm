@@ -108,14 +108,6 @@ mod split_and_fused_block_proofs {
                         super::MemoryFormat::Split,
                     );
                 }
-
-                #[test]
-                fn fused() {
-                    super::super::assert_split_or_fused_block(
-                        stringify!($name),
-                        super::MemoryFormat::Fused,
-                    );
-                }
             }
         };
     }
@@ -144,7 +136,6 @@ fn assert_split_or_fused_block(name: &str, memory: MemoryFormat) {
     );
     let why = match (name, memory) {
         ("fused_mem_cases", MemoryFormat::Split) => "states no LOAD table",
-        ("fused_mem_cases", MemoryFormat::Fused) => "states no fused table",
         _ => "the word memory format states no",
     };
     assert!(
@@ -349,7 +340,7 @@ fn assert_word_block_verifies(name: &str) {
     // Under the split and fused formats the word counts are absorbed
     // nowhere: refused by that rule (every program here holds a word
     // table but `all_instructions_64`, which loads and stores nothing).
-    for other in [MemoryFormat::Split, MemoryFormat::Fused] {
+    for other in std::iter::once(MemoryFormat::Split) {
         let refused = verify_block_whir(
             &proof,
             &elf,
@@ -732,7 +723,7 @@ fn assert_copy_block_verifies(name: &str, elf: &[u8]) {
     let words = format(MemoryFormat::Words);
     let proof = prove(elf, &words);
     assert!(verifies(&proof, elf, &words), "{name}");
-    for other in [MemoryFormat::Split, MemoryFormat::Fused] {
+    for other in std::iter::once(MemoryFormat::Split) {
         assert!(
             !verifies(&proof, elf, &format(other)),
             "{name}: verifies under {other:?}"
@@ -832,7 +823,7 @@ fn assert_word_chip_block_verifies(name: &str) {
     let elf = asm_elf_bytes(name);
     let proof = prove(&elf, &words);
     assert!(verifies(&proof, &elf, &words), "{name}");
-    for other in [MemoryFormat::Split, MemoryFormat::Fused] {
+    for other in std::iter::once(MemoryFormat::Split) {
         assert!(
             !verifies(&proof, &elf, &format(other)),
             "{name}: verifies under {other:?}"
@@ -2639,7 +2630,7 @@ fn a_word_block_with_field_calls_proves_and_verifies(
         verifies(&streamed, elf, words),
         "the streamed block verifies"
     );
-    for other in [MemoryFormat::Split, MemoryFormat::Fused] {
+    for other in std::iter::once(MemoryFormat::Split) {
         assert!(
             !verifies(&proof, elf, &format(other)),
             "refused under {other:?}"

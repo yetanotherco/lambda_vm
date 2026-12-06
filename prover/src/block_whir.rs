@@ -1176,15 +1176,14 @@ pub(crate) struct CardFill {
     pub(crate) cpu: bool,
     pub(crate) memw_r: bool,
     /// Each full streamed chunk of these families, from its rows (MEMW_A's
-    /// aligned rows, LOAD's, STORE's, MEMW's and SHIFT's ops, and under the
-    /// fused memory format MEM_LOAD's and MEM_STORE's rows), under the same
+    /// aligned rows, LOAD's, STORE's, MEMW's and SHIFT's ops), under the same
     /// room rule ([`WindowedTraceBuilder::card_fill_streamed_rows`]).
     pub(crate) rows: RowFamilies,
 }
 
 impl CardFill {
     /// The families the card fills.
-    const NAMES: [&'static str; 10] = [
+    const NAMES: [&'static str; 8] = [
         "keccak_rnd",
         "cpu",
         "memw_r",
@@ -1193,8 +1192,6 @@ impl CardFill {
         "store",
         "memw",
         "shift",
-        "mem_load",
-        "mem_store",
     ];
 
     /// Every family.
@@ -1226,7 +1223,7 @@ impl CardFill {
     }
 
     /// Each family's flag, in [`Self::NAMES`] order.
-    fn flags(&mut self) -> [&mut bool; 10] {
+    fn flags(&mut self) -> [&mut bool; 8] {
         let rows = &mut self.rows;
         [
             &mut self.keccak_rnd,
@@ -1237,8 +1234,6 @@ impl CardFill {
             &mut rows.store,
             &mut rows.memw,
             &mut rows.shift,
-            &mut rows.mem_load,
-            &mut rows.mem_store,
         ]
     }
 
@@ -1568,15 +1563,12 @@ pub struct BlockWhirProof<L = ()> {
     /// (`stark::multilinear_block::commit_ood_point`). The verifier refuses
     /// any other count.
     pub commit_ood: Vec<FieldElement<E>>,
-    /// The fused memory format's tables: how many MEM_LOAD and MEM_STORE
-    /// tables the block holds, right after STORE's in [`VmAirs::air_refs`]
-    /// order. Absorbed into the statement under
-    /// [`MemoryFormat::Fused`](crate::tables::fused_memory::MemoryFormat::Fused)
-    /// alone (the verifier's format, never the proof's); under the split
-    /// format the verifier refuses any but `[0, 0]` ([`fused_tables`]).
+    /// The retired fused memory tables' counts (MEM_LOAD, MEM_STORE): a
+    /// field of the statement's encoding, absorbed nowhere, which the
+    /// verifier refuses unless `[0, 0]` ([`fused_tables`]).
     pub fused_memory: [u64; 2],
     /// The word memory format's tables: how many of each family
-    /// ([`WORD_TABLES`]) the block holds, after the fused tables' place in
+    /// ([`WORD_TABLES`]) the block holds, after STORE's place in
     /// [`VmAirs::air_refs`] order. Absorbed into the statement under
     /// [`MemoryFormat::Words`](crate::tables::fused_memory::MemoryFormat::Words)
     /// alone; under any other format the verifier refuses any but all zero
@@ -2463,9 +2455,7 @@ impl BlockStamps {
                  tables {fill_s:.3} s · MEMW_A chunks {} as records, {} filled on the host · \
                  LOAD chunks {} as records, {} filled on the host · STORE chunks {} as records, \
                  {} filled on the host · MEMW chunks {} as records, {} filled on the host · \
-                 SHIFT chunks {} as records, {} filled on the host · MEM_LOAD chunks {} as \
-                 records, {} filled on the host · MEM_STORE chunks {} as records, {} filled on \
-                 the host\n",
+                 SHIFT chunks {} as records, {} filled on the host\n",
                 l.records_rest.0,
                 l.records_rest.1 as f64 / (1u64 << 20) as f64,
                 self.records_fills.0,
@@ -2490,10 +2480,6 @@ impl BlockStamps {
                 c.memw[1],
                 c.shift[0],
                 c.shift[1],
-                c.mem_load[0],
-                c.mem_load[1],
-                c.mem_store[0],
-                c.mem_store[1],
             ));
             let released = self.groups.iter().filter(|g| g.records_released > 0);
             let mut pages = multilinear::records::PagesReturned::default();
@@ -3035,15 +3021,10 @@ pub(crate) fn check_residual_rows(
     Ok(())
 }
 
-/// The word the statement of a block under the fused memory format absorbs
-/// right after the table counts, before its two fused counts: the format named
-/// in the transcript, so no statement of the split format (which absorbs
-/// neither) shares its bytes.
-pub(crate) const FUSED_MEMORY_WORD: u64 = u64::from_le_bytes(*b"MEMFUSED");
-
 /// The word the statement of a block under the word memory format absorbs
-/// right after the table counts: the format named in the transcript, as
-/// [`FUSED_MEMORY_WORD`] names the fused one.
+/// right after the table counts: the format named in the transcript, so no
+/// statement of the split format (which absorbs nothing there) shares its
+/// bytes.
 pub(crate) const WORD_MEMORY_WORD: u64 = u64::from_le_bytes(*b"MEMWORDS");
 
 /// The word memory format's table families, in [`VmAirs::air_refs`] order
@@ -3054,23 +3035,17 @@ pub use crate::tables::word_cpu::WORD_TABLES;
 
 /// What a block's statement absorbs right after the table counts under
 /// `memory`: nothing under the split format (the statement as it always
-/// was); under the fused format [`FUSED_MEMORY_WORD`] and the MEM_LOAD and
-/// MEM_STORE tables' counts (`fused`, [`BlockWhirProof::fused_memory`]);
-/// under the word format [`WORD_MEMORY_WORD`] and each word family's count
+/// was); under the word format [`WORD_MEMORY_WORD`] and each word family's count
 /// (`words`, [`BlockWhirProof::word_memory`]), then the call tables
 /// (`calls`, [`BlockWhirProof::call_tables`]:
 /// [`crate::call_tables::statement_words`], two words when there are none).
 pub(crate) fn fused_statement_words(
     memory: crate::tables::fused_memory::MemoryFormat,
-    fused: [u64; 2],
     words: [u64; 7],
     calls: &[[u64; 2]],
 ) -> Vec<u64> {
     match memory {
         crate::tables::fused_memory::MemoryFormat::Split => Vec::new(),
-        crate::tables::fused_memory::MemoryFormat::Fused => {
-            vec![FUSED_MEMORY_WORD, fused[0], fused[1]]
-        }
         crate::tables::fused_memory::MemoryFormat::Words => {
             #[cfg(test)]
             if STATEMENT_BEFORE_CALL_TABLES.with(std::cell::Cell::get) {
@@ -3114,51 +3089,29 @@ pub(crate) fn word_counts_under(
     }
 }
 
-/// The fused memory format's MEM_LOAD and MEM_STORE tables a block states,
-/// checked against the verifier's format ([`fused_tables_under`]).
-pub fn fused_tables(format: &BlockFormat, stated: [u64; 2]) -> Result<[usize; 2], Error> {
+/// The retired fused memory tables (MEM_LOAD, MEM_STORE) a block states:
+/// none under any format ([`fused_tables_under`]).
+pub fn fused_tables(format: &BlockFormat, stated: [u64; 2]) -> Result<(), Error> {
     fused_tables_under(format.memory, stated)
 }
 
-/// The fused memory tables a block states under `memory`: under the split
-/// format none, and any other pair is refused (it is absorbed nowhere, so no
-/// value of it may ride in a proof); under the fused format the pair as
-/// counts.
+/// Refuses any but `[0, 0]` retired fused memory tables (the pair is absorbed
+/// nowhere, so no value of it may ride in a proof), naming `memory`.
 pub(crate) fn fused_tables_under(
     memory: crate::tables::fused_memory::MemoryFormat,
     stated: [u64; 2],
-) -> Result<[usize; 2], Error> {
-    #[cfg(test)]
-    if memory == crate::tables::fused_memory::MemoryFormat::Split
-        && FUSED_COUNTS_UNCHECKED.with(std::cell::Cell::get)
-    {
-        return Ok([0, 0]);
+) -> Result<(), Error> {
+    if stated == [0, 0] {
+        return Ok(());
     }
-    match memory {
-        crate::tables::fused_memory::MemoryFormat::Split if stated == [0, 0] => Ok([0, 0]),
-        crate::tables::fused_memory::MemoryFormat::Split => Err(Error::InvalidTableCounts(
-            format!("the split memory format states no fused table, not {stated:?}"),
-        )),
-        crate::tables::fused_memory::MemoryFormat::Fused => {
-            let count = |n: u64| {
-                usize::try_from(n).map_err(|_| {
-                    Error::InvalidTableCounts(format!("{n} fused tables do not fit a usize"))
-                })
-            };
-            Ok([count(stated[0])?, count(stated[1])?])
+    Err(Error::InvalidTableCounts(match memory {
+        crate::tables::fused_memory::MemoryFormat::Split => {
+            format!("the split memory format states no fused table, not {stated:?}")
         }
-        // The word memory format retires the fused tables: none, as under the
-        // split format.
         crate::tables::fused_memory::MemoryFormat::Words => {
-            if stated == [0, 0] {
-                Ok([0, 0])
-            } else {
-                Err(Error::InvalidTableCounts(format!(
-                    "the word memory format states no fused table, not {stated:?}"
-                )))
-            }
+            format!("the word memory format states no fused table, not {stated:?}")
         }
-    }
+    }))
 }
 
 /// The tables the word memory format retires, by name: their counts in a
@@ -3396,10 +3349,6 @@ pub(crate) fn check_call_heights<'a>(
 
 #[cfg(test)]
 thread_local! {
-    /// Test only: on this thread, the split format's verifier reads no fused
-    /// count ([`fused_tables_under`]'s refusal taken out, a control mutant).
-    pub(crate) static FUSED_COUNTS_UNCHECKED: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
     /// Test only: on this thread, a split or fused verifier reads no word
     /// count ([`word_counts_under`]'s refusal taken out, a control mutant).
     pub(crate) static WORD_COUNTS_UNCHECKED: std::cell::Cell<bool> =
@@ -3421,12 +3370,8 @@ thread_local! {
 }
 
 /// The most rows a word table may state, in variables: the block's chunk of
-/// every streamed family, as a fused table's.
-pub const BLOCK_WORD_MAX_VARS: usize = BLOCK_FUSED_MAX_VARS;
-
-/// The most rows a fused memory table may state, in variables: the block's
-/// chunk of every streamed family (`MaxRowsConfig::uniform(1 << 21)`).
-pub const BLOCK_FUSED_MAX_VARS: usize = 21;
+/// every streamed family (`MaxRowsConfig::uniform(1 << 21)`).
+pub const BLOCK_WORD_MAX_VARS: usize = 21;
 
 /// The block statement: the monolithic multilinear one under
 /// [`MULTILINEAR_BLOCK_TAG`] (`more_counts` after its table counts:
@@ -5009,13 +4954,8 @@ pub(crate) fn refuse_unprovable(format: &BlockFormat) -> Result<(), Error> {
     }
 }
 
-/// Refuses a memory format the block cannot hold: the fused tables check an
-/// access's step by MEMW_A's limbs, so
-/// [`MemoryFormat::Fused`](crate::tables::fused_memory::MemoryFormat::Fused)
-/// needs MEMW_A's limbs' form
-/// ([`MemwAlignedOrder::Limbs`](crate::tables::memw_aligned::MemwAlignedOrder::Limbs));
-/// and page runs ([`BlockFormat::page_run_log2`]) past their cap. Its prover
-/// and its verifier refuse alike.
+/// Refuses page runs ([`BlockFormat::page_run_log2`]) past their cap. Its
+/// prover and its verifier refuse alike.
 pub(crate) fn check_memory_format(format: &BlockFormat) -> Result<(), Error> {
     use crate::tables::page_w::MAX_PAGE_RUN_LOG2;
     if format.page_run_log2 > MAX_PAGE_RUN_LOG2 {
@@ -5024,15 +4964,7 @@ pub(crate) fn check_memory_format(format: &BlockFormat) -> Result<(), Error> {
             format.page_run_log2
         )));
     }
-    match (format.memory, format.memw_aligned) {
-        (
-            crate::tables::fused_memory::MemoryFormat::Fused,
-            crate::tables::memw_aligned::MemwAlignedOrder::Lt,
-        ) => Err(Error::Prover(
-            "the fused memory format needs MEMW_A's limbs' form".to_string(),
-        )),
-        _ => Ok(()),
-    }
+    Ok(())
 }
 
 /// The most pages a block statement can list under `format` when it can hold
@@ -5409,9 +5341,8 @@ fn prove_traces_with_cluster(
     let t = Instant::now();
     let table_counts = traces.table_counts();
     validate_block_counts(&table_counts)?;
-    let fused = traces.fused_counts();
-    let fused_memory = fused.map(|n| n as u64);
-    fused_tables(format, fused_memory)?;
+    // The retired fused tables: none, their pair kept in the statement.
+    let fused_memory = [0u64; 2];
     let words = traces.word_counts();
     let word_memory = words.map(|n| n as u64);
     word_counts_under(format.memory, word_memory)?;
@@ -5442,7 +5373,6 @@ fn prove_traces_with_cluster(
         format.registers,
         format.ecdas,
     );
-    airs.with_fused_memory(proof_options, fused);
     if format.memory == crate::tables::fused_memory::MemoryFormat::Words {
         airs.with_word_memory_at(
             proof_options,
@@ -5730,9 +5660,6 @@ struct StreamAirs {
     shift: crate::VmAir,
     store: crate::VmAir,
     keccak_rnd: crate::VmAir,
-    /// The fused memory format's families (streamed only under it).
-    mem_load: crate::VmAir,
-    mem_store: crate::VmAir,
     /// The word families' AIRs ([`StreamTable::WORDS`]' order), for their
     /// streamed chunks.
     words: [crate::VmAir; 7],
@@ -5782,8 +5709,6 @@ impl StreamAirs {
             shift: Box::new(create_shift_air(opts)),
             store: Box::new(create_store_air(opts)),
             keccak_rnd: Box::new(create_keccak_rnd_air_for(opts, keccak_rnd)),
-            mem_load: Box::new(create_mem_load_air(opts)),
-            mem_store: Box::new(create_mem_store_air(opts)),
             words: [
                 Box::new(crate::table_airs::create_mem_load8_air(opts)),
                 Box::new(crate::table_airs::create_mem_store8_air(opts)),
@@ -5867,8 +5792,6 @@ impl StreamAirs {
             StreamTable::Shift => self.shift.as_ref(),
             StreamTable::Store => self.store.as_ref(),
             StreamTable::KeccakRnd => self.keccak_rnd.as_ref(),
-            StreamTable::MemLoad => self.mem_load.as_ref(),
-            StreamTable::MemStore => self.mem_store.as_ref(),
             word => self.words[word.word_family()?].as_ref(),
         })
     }
@@ -5975,8 +5898,6 @@ fn stream_base(table: StreamTable) -> &'static str {
         StreamTable::Shift => "SHIFT",
         StreamTable::Store => "STORE",
         StreamTable::KeccakRnd => "KECCAK_RND",
-        StreamTable::MemLoad => "MEM_LOAD",
-        StreamTable::MemStore => "MEM_STORE",
         StreamTable::MemLoad8 => "MEM_LOAD8",
         StreamTable::MemStore8 => "MEM_STORE8",
         StreamTable::MemLoadW => "MEM_LOADW",
@@ -7887,9 +7808,8 @@ fn lay_out_rest<'a>(
     if cpu_start.is_none() {
         validate_block_counts(&table_counts)?;
     }
-    let fused = traces.fused_counts();
-    let fused_memory = fused.map(|n| n as u64);
-    fused_tables(format, fused_memory)?;
+    // The retired fused tables: none, their pair kept in the statement.
+    let fused_memory = [0u64; 2];
     let words = traces.word_counts();
     let word_memory = words.map(|n| n as u64);
     word_counts_under(format.memory, word_memory)?;
@@ -7927,7 +7847,6 @@ fn lay_out_rest<'a>(
             format.registers,
             format.ecdas,
         );
-        airs.with_fused_memory(opts, fused);
         if format.memory == crate::tables::fused_memory::MemoryFormat::Words {
             built = airs.with_word_memory_at(opts, words, &traces.page_configs, format.page_runs());
         }
@@ -8217,9 +8136,8 @@ fn lay_out_rest_streamed<'a>(
             header.page_run_log2
         )));
     }
-    let fused = header.fused_counts;
-    let fused_memory = fused.map(|n| n as u64);
-    fused_tables_under(memory, fused_memory)?;
+    // The retired fused tables: none, their pair kept in the statement.
+    let fused_memory = [0u64; 2];
     let words = header.word_counts;
     let word_memory = words.map(|n| n as u64);
     word_counts_under(memory, word_memory)?;
@@ -8269,7 +8187,6 @@ fn lay_out_rest_streamed<'a>(
             );
             let tables_secs = t.elapsed().as_secs_f64();
             let t = Instant::now();
-            airs.with_fused_memory(opts, fused);
             if memory == crate::tables::fused_memory::MemoryFormat::Words {
                 built = airs.with_word_memory_at(opts, words, &header.page_configs, page_run_log2);
             }
@@ -11861,12 +11778,7 @@ pub(crate) fn block_statement_bytes(
     for count in statement::table_count_values(statement.table_counts) {
         bytes.extend_from_slice(&count.to_le_bytes());
     }
-    for word in fused_statement_words(
-        memory,
-        statement.fused_memory,
-        statement.word_memory,
-        statement.call_tables,
-    ) {
+    for word in fused_statement_words(memory, statement.word_memory, statement.call_tables) {
         bytes.extend_from_slice(&word.to_le_bytes());
     }
     bytes.extend_from_slice(&(statement.num_private_input_pages as u64).to_le_bytes());
@@ -11934,12 +11846,7 @@ fn block_phase_b_statement(
         elf_bytes,
         statement.public_output,
         statement.table_counts,
-        &fused_statement_words(
-            memory,
-            statement.fused_memory,
-            statement.word_memory,
-            statement.call_tables,
-        ),
+        &fused_statement_words(memory, statement.word_memory, statement.call_tables),
         statement.num_private_input_pages,
         statement.runtime_page_ranges,
         statement.table_num_vars,

@@ -110,7 +110,7 @@ fn streamed_chunks_are_laid_out_with_the_verifiers_airs() {
             registers,
             ..BlockFormat::production()
         };
-        let mut airs = crate::block_airs(
+        let airs = crate::block_airs(
             &program,
             &opts,
             &pages,
@@ -121,8 +121,6 @@ fn streamed_chunks_are_laid_out_with_the_verifiers_airs() {
             registers,
             format.ecdas,
         );
-        // The fused memory format's families, as a fused block holds them.
-        airs.with_fused_memory(&opts, [2, 2]);
         let stream = StreamAirs::new(
             &opts,
             TraceForm::Wide,
@@ -151,8 +149,6 @@ fn streamed_chunks_are_laid_out_with_the_verifiers_airs() {
             (StreamTable::Shift, &airs.shifts),
             (StreamTable::Store, &airs.stores),
             (StreamTable::KeccakRnd, &airs.keccak_rnds),
-            (StreamTable::MemLoad, &airs.mem_loads),
-            (StreamTable::MemStore, &airs.mem_stores),
         ] {
             let laid = stream.of(table).expect("the family's AIR");
             for (i, air) in verifier.iter().enumerate() {

@@ -1556,7 +1556,10 @@ pub(super) fn assemble(
         ecrec: n("ECREC") + n("ECREC_W"),
     };
     validate_block_counts(&table_counts)?;
+    // A table named for a retired fused family is refused here, as the
+    // verifier refuses its count.
     let fused = ["MEM_LOAD", "MEM_STORE"].map(n);
+    fused_tables(format, fused.map(|n| n as u64))?;
     let words = crate::tables::word_cpu::WORD_TABLES.map(n);
     let page_configs = Traces::page_configs_from_elf_and_runtime(
         program,
@@ -1580,7 +1583,6 @@ pub(super) fn assemble(
         format.registers,
         format.ecdas,
     );
-    airs.with_fused_memory(opts, fused);
     if format.memory == crate::tables::fused_memory::MemoryFormat::Words {
         airs.with_word_memory_at(opts, words, &page_configs, format.page_runs())?;
     }
@@ -2681,7 +2683,7 @@ mod tests {
         };
         let cover = "range receipt does not cover its assigned cycles";
         let descriptor = "invalid range table descriptor";
-        let cases: [Case<'_, Vec<Metadata>>; 21] = [
+        let cases: [Case<'_, Vec<Metadata>>; 22] = [
             ("missing range receipt", &|m| {
                 m.pop();
             }),
@@ -2731,6 +2733,18 @@ mod tests {
                 let index = m[0].tables.len() as u32 - 1;
                 m[0].groups[0].push(index);
             }),
+            // A worker table named for a retired fused family is refused by
+            // the verifier's own rule (`fused_tables`), before the table could
+            // fall through as unassigned: the exact text, under the fixture's
+            // (split) memory format.
+            (
+                "the split memory format states no fused table, not [1, 0]",
+                &|m| {
+                    m[0].tables.push(("MEM_LOAD[0]".into(), (1, 2)));
+                    let index = m[0].tables.len() as u32 - 1;
+                    m[0].groups[0].push(index);
+                },
+            ),
             ("range table width disagrees with AIR", &|m| {
                 m[0].tables[other].1.0 += 1
             }),
