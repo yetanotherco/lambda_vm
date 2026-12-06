@@ -427,8 +427,8 @@ fn argues(argued: &[String], family: &str) -> bool {
 ///
 /// ✓ The ELF resolves on a CI prover shard exactly as `keccak.elf` does, and
 /// this is written down so the next reader does not re-ask: the lineage's
-/// prover-tests job runs `make compile-programs-asm`, `make compile-programs-rust`
-/// and `make compile-recursion-elfs` before `cargo nextest run`, and
+/// prover-tests job runs `make compile-programs-asm` and `make compile-programs-rust`
+/// before `cargo nextest run`, and
 /// `compile-programs-rust` builds every directory under
 /// `executor/programs/rust/` through the `RUST_PROGRAM_DIRS` wildcard — this
 /// guest included, with no per-program list to extend.

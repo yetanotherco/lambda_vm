@@ -1,5 +1,5 @@
 name: "Guest ELFs"
-description: "Restore the ASM, Rust and (optionally) recursion guest ELFs from the cache, building what missed"
+description: "Restore the ASM and Rust guest ELFs from the cache, building what missed"
 
 inputs:
   install-clang:
@@ -8,9 +8,6 @@ inputs:
   setup-rust:
     description: "Set up the Rust toolchains before a guest build (a job that set them up already passes 'false')"
     default: "true"
-  recursion:
-    description: "Also restore or build the recursion guest ELFs"
-    default: "false"
 
 runs:
   using: "composite"
@@ -48,30 +45,11 @@ runs:
         restore-keys: |
           rust-elf-artifacts-
 
-    - name: Cache compiled recursion guest ELF artifacts
-      id: cache-recursion-elfs
-      if: inputs.recursion == 'true'
-      uses: actions/cache@v4
-      with:
-        path: executor/program_artifacts/recursion
-        key: recursion-elf-artifacts-${{ hashFiles('bench_vs/lambda/**', 'prover/src/**', 'prover/Cargo.toml', 'crypto/**/src/**', 'crypto/**/Cargo.toml', 'executor/src/**', 'executor/Cargo.toml', 'syscalls/**', 'executor/programs/riscv64im-lambda-vm-elf.json', 'Makefile') }}
-        restore-keys: |
-          recursion-elf-artifacts-
-
-    # Once, before whichever guest build below runs first.
     - name: Setup Rust Environment
-      if: >-
-        inputs.setup-rust == 'true' &&
-        (steps.cache-rust-elfs.outputs.cache-hit != 'true' ||
-         (inputs.recursion == 'true' && steps.cache-recursion-elfs.outputs.cache-hit != 'true'))
+      if: inputs.setup-rust == 'true' && steps.cache-rust-elfs.outputs.cache-hit != 'true'
       uses: ./.github/actions/setup-rust
 
     - name: Compile Rust programs to ELF
       if: steps.cache-rust-elfs.outputs.cache-hit != 'true'
       shell: bash
       run: make compile-programs-rust
-
-    - name: Compile recursion guest ELFs
-      if: inputs.recursion == 'true' && steps.cache-recursion-elfs.outputs.cache-hit != 'true'
-      shell: bash
-      run: make compile-recursion-elfs

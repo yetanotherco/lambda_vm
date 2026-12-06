@@ -73,8 +73,6 @@ pub mod program_budget;
 pub mod programs;
 pub mod proof;
 pub mod proof_arena;
-#[cfg(test)]
-pub mod proof_fixture;
 pub mod statement;
 pub mod trace;
 pub mod transcript_replay;

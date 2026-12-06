@@ -1,6 +1,6 @@
 .PHONY: deps deps-linux deps-macos compile-programs-asm compile-programs-rust compile-bench \
-compile-programs compile-recursion-elfs clean-asm clean-rust clean-bench clean-shared \
-clean-recursion-elfs clean test test-asm \
+compile-programs clean-asm clean-rust clean-bench clean-shared \
+clean test test-asm \
 test-rust test-ethrex test-ethrex-offline test-executor test-syscalls test-flamegraph flamegraph-prover \
 \
 test-fast test-prover test-prover-all test-prover-debug test-math-cuda test-blake3-host-kat test-ntt-cm-host-kat test-whir-host-kat test-gkr-host-kat test-gkr2-host-kat test-eq-dot-host-kat test-round-slot-host-kat test-fill-host-kat test-blake3-second-source \
@@ -51,14 +51,6 @@ RUST_ARTIFACTS := $(addprefix $(RUST_ARTIFACTS_DIR)/, $(addsuffix .elf, $(RUST_P
 BENCH_PROGRAM_DIRS := $(dir $(wildcard $(BENCH_PROGRAMS_DIR)/*/Cargo.toml))
 BENCH_PROGRAMS := $(notdir $(basename $(BENCH_PROGRAM_DIRS:%/=%)))
 BENCH_ARTIFACTS := $(addprefix $(BENCH_ARTIFACTS_DIR)/, $(addsuffix .elf, $(BENCH_PROGRAMS)))
-
-# The remaining recursion fixture is used by the LFM tests.
-RECURSION_GUESTS_DIR=./bench_vs/lambda
-RECURSION_ARTIFACTS_DIR=./executor/program_artifacts/recursion
-RECURSION_GUESTS := continuation-fixture
-RECURSION_ARTIFACTS := $(addprefix $(RECURSION_ARTIFACTS_DIR)/, $(addsuffix .elf, $(RECURSION_GUESTS)))
-
-
 
 # Override with: make ... SYSROOT_DIR=$HOME/.lambda-vm-sysroot
 # to install the sysroot in a user-writable location and avoid sudo.
@@ -147,12 +139,7 @@ compile-programs-rust: prepare-sysroot $(RUST_ARTIFACTS)
 
 compile-bench: prepare-sysroot $(BENCH_ARTIFACTS)
 
-compile-programs: compile-programs-asm compile-programs-rust compile-bench compile-recursion-elfs
-
-compile-recursion-elfs: prepare-sysroot $(RECURSION_ARTIFACTS)
-
-$(RECURSION_ARTIFACTS_DIR):
-	mkdir -p $@
+compile-programs: compile-programs-asm compile-programs-rust compile-bench
 
 
 $(RUST_ARTIFACTS_DIR):
@@ -201,11 +188,6 @@ $(RUST_ARTIFACTS_DIR)/%.elf: FORCE | prepare-sysroot $(RUST_ARTIFACTS_DIR)
 $(BENCH_ARTIFACTS_DIR)/%.elf: FORCE | prepare-sysroot $(BENCH_ARTIFACTS_DIR)
 	$(call build_guest_elf,$(BENCH_PROGRAMS_DIR)/$*,$*)
 
-# Recursion-suite guests (bench_vs/lambda/): the crate's binary is <name>-bench, so
-# copy <name>-bench -> <name>.elf. the prover reads these prebuilt fixtures.
-$(RECURSION_ARTIFACTS_DIR)/%.elf: FORCE | prepare-sysroot $(RECURSION_ARTIFACTS_DIR)
-	$(call build_guest_elf,$(RECURSION_GUESTS_DIR)/$*,$*-bench)
-
 clean-asm:
 	-rm -rf $(ASM_ARTIFACTS_DIR)
 
@@ -218,10 +200,7 @@ clean-bench:
 clean-shared:
 	-rm -rf $(SHARED_TARGET_DIR)
 
-clean-recursion-elfs:
-	-rm -rf $(RECURSION_ARTIFACTS_DIR)
-
-clean: clean-asm clean-rust clean-bench clean-shared clean-recursion-elfs
+clean: clean-asm clean-rust clean-bench clean-shared
 
 test-executor: compile-programs
 	cargo test -p executor
@@ -494,21 +473,20 @@ test: compile-programs test-syscalls test-ethrex-crypto
 
 # === Quick test shortcuts ===
 
-# Fast prover tests (skips ignored slow tests). Recursion smoke/PoC tests read
-# prebuilt guest ELFs, so build them first.
-test-fast: compile-recursion-elfs
+# Fast prover tests (skips ignored slow tests).
+test-fast:
 	cargo test -p lambda-vm-prover -p stark -p executor -F stark/parallel,lambda-vm-prover/test-security
 
 # Prover tests only
-test-prover: compile-recursion-elfs
+test-prover:
 	cargo test -p lambda-vm-prover --features test-security
 
 # Prover tests including slow ones. Cross-posture exchanges run separately.
-test-prover-all: compile-recursion-elfs
+test-prover-all:
 	cargo test -p lambda-vm-prover -- --include-ignored --skip rejects_test_posture
 
 # Prover tests with debug-checks (shows the bus balance report).
-test-prover-debug: compile-recursion-elfs
+test-prover-debug:
 	cargo test -p lambda-vm-prover --features debug-checks -- --nocapture
 
 # Per-target wall clock for the GPU prover targets below. A panic on a device-only

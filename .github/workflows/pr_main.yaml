@@ -349,8 +349,6 @@ jobs:
 
       - name: Restore or build the guest ELFs
         uses: ./.github/actions/guest-elfs
-        with:
-          recursion: "true"
 
       - name: Install nextest
         uses: taiki-e/install-action@v2
@@ -392,8 +390,6 @@ jobs:
 
       - name: Restore or build the guest ELFs
         uses: ./.github/actions/guest-elfs
-        with:
-          recursion: "true"
 
       - name: Install nextest
         uses: taiki-e/install-action@v2
@@ -433,5 +429,3 @@ jobs:
 
       - name: Restore or build the guest ELFs
         uses: ./.github/actions/guest-elfs
-        with:
-          recursion: "true"
