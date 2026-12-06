@@ -1,7 +1,7 @@
 //! The two-leaf programs and shipped files at the production posture.
 
 use super::*;
-use crate::lfm::wire::WireFormat;
+use crate::lfm::{last_level::last_wire, wire::WireFormat};
 
 /// The two leaves' and the join's program ids for the test fixture's block
 /// and map, under the production parameters every level proves at.

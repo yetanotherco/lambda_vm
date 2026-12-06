@@ -62,7 +62,6 @@ pub(super) enum Pass<'a, 'p> {
         workers: multilinear_block::InprocWorkers,
         airs: &'a [HostAirs],
     },
-    Tcp(&'p tcp::Coordinator<'p>),
     Range(&'p range::Job<'p>),
     #[cfg(test)]
     Measure {
@@ -71,7 +70,6 @@ pub(super) enum Pass<'a, 'p> {
     Worker {
         id: usize,
         plan: &'p Plan,
-        tcp: Option<&'p tcp::Worker<'p>>,
     },
 }
 
@@ -83,7 +81,6 @@ pub(super) enum Run<'a> {
     Proof(BlockWhirProof<LocalArgues>),
     Worker(Owned<'a>),
     Range(range::Built<'a>),
-    Served,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -372,43 +369,7 @@ pub(super) struct Plan {
     pub terminal_groups: usize,
 }
 
-#[derive(Default)]
-pub(super) struct WitnessDigest(Blake3Std);
-
-impl WitnessDigest {
-    fn group(&mut self, tables: &[TableDescriptor]) -> Result<(), Error> {
-        self.0.update((tables.len() as u64).to_le_bytes());
-        for table in tables {
-            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(table)
-                .map_err(|e| Error::Prover(format!("archive cluster descriptor: {e}")))?;
-            self.put(&bytes);
-        }
-        Ok(())
-    }
-
-    fn put(&mut self, bytes: &[u8]) {
-        self.0.update((bytes.len() as u64).to_le_bytes());
-        self.0.update(bytes);
-    }
-
-    pub fn finish(mut self, statement: &[Vec<u8>]) -> [u8; 32] {
-        self.0.update((statement.len() as u64).to_le_bytes());
-        for call in statement {
-            self.put(call);
-        }
-        self.0.finalize().into()
-    }
-}
-
 impl Plan {
-    pub fn witness_digest(&self) -> Result<[u8; 32], Error> {
-        let mut digest = WitnessDigest::default();
-        for group in &self.groups {
-            digest.group(group)?;
-        }
-        Ok(digest.finish(&self.statement))
-    }
-
     pub fn collect<'a>(
         groups: impl IntoIterator<Item = CommitAssignment<'a>>,
         workers: usize,
@@ -470,31 +431,12 @@ impl Plan {
         worker: usize,
         groups: impl IntoIterator<Item = CommitAssignment<'a>>,
         mut commit: impl FnMut(CommitAssignment<'a>) -> Result<Committed<'a>, Error>,
-        tcp: Option<&tcp::Worker<'_>>,
         #[cfg(test)] fault: Option<Fault>,
-    ) -> Result<(Owned<'a>, WitnessDigest), Error> {
+    ) -> Result<Owned<'a>, Error> {
         let mut owned = Vec::new();
-        let mut digest = WitnessDigest::default();
         let mut seen = 0;
         let mut parity = ParityTiming::default();
         for mut group in groups {
-            if let Some(tcp) = tcp {
-                tcp.check_cancelled()?;
-            }
-            #[cfg(test)]
-            if tcp.is_some()
-                && (tcp::fault_is("divergence") || tcp::fault_is("global-balance"))
-                && let Some(bitwise) =
-                    group
-                        .witness
-                        .iter_mut()
-                        .find_map(|table| match &mut table.data {
-                            WitnessData::Bitwise(bitwise) => Some(bitwise),
-                            _ => None,
-                        })
-            {
-                bitwise.change_count();
-            }
             let index = group.index;
             let got = parity.describe(&mut group, true);
             #[cfg(test)]
@@ -503,13 +445,9 @@ impl Plan {
             } else {
                 got
             };
-            #[cfg(test)]
-            let bypass = tcp.is_some() && tcp::bypass_witness();
-            #[cfg(not(test))]
-            let bypass = false;
             if index != seen
                 || self.groups.get(index).is_none()
-                || (!bypass && self.groups.get(index) != Some(&got))
+                || self.groups.get(index) != Some(&got)
             {
                 let difference = self.groups.get(index).and_then(|expected| {
                     expected.iter().zip(&got).find_map(|(a, b)| {
@@ -536,9 +474,6 @@ impl Plan {
                     "cluster replica {worker} disagrees with coordinator on group {index} ({detail})"
                 )));
             }
-            if tcp.is_some() {
-                digest.group(&got)?;
-            }
             if self.owners[index] == worker {
                 owned.push((index, commit(group)?));
             }
@@ -551,7 +486,7 @@ impl Plan {
             )));
         }
         parity.report(&format!("replica {worker}"));
-        Ok((owned, digest))
+        Ok(owned)
     }
 }
 
@@ -761,10 +696,8 @@ mod tests {
                 [assignment([1, 2])],
                 |_| panic!("a non-owner cannot commit"),
                 None,
-                None,
             )
             .unwrap()
-            .0
             .is_empty()
         );
         assert!(
@@ -772,7 +705,6 @@ mod tests {
                 0,
                 [assignment([2, 1])],
                 |_| panic!("a non-owner cannot commit"),
-                None,
                 None,
             )
             .is_err()

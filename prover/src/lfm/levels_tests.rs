@@ -3750,14 +3750,8 @@ fn cluster_stage2_test_commit_4() {
             true,
         )
     };
-    use crate::block_whir::cluster_tcp::{Topology, coordinate};
     let start = std::time::Instant::now();
-    let result = if let Some(path) = std::env::var_os("LAMBDA_VM_TEST_CLUSTER_TOPOLOGY") {
-        let topology = Topology::read(std::path::Path::new(&path)).expect("read cluster topology");
-        coordinate(&topology, prove)
-    } else {
-        prove()
-    };
+    let result = prove();
     println!("CLUSTER PROVE {:.6}s", start.elapsed().as_secs_f64());
     let run = result.expect("the BLAKE3 fixture proves");
     if ethrex.is_none() {
@@ -3807,24 +3801,12 @@ fn cluster_stage4_base(
     format: &BlockFormat,
     options: &crate::block_whir::BlockOptions,
 ) {
-    use crate::block_whir::{
-        Deviations,
-        cluster_tcp::{Topology, coordinate},
-        prove_block_whir_with, verify_block_whir,
-    };
+    use crate::block_whir::{Deviations, prove_block_whir_with, verify_block_whir};
     let opts = ProofOptions::default_test_options();
     let prove =
         || prove_block_whir_with(elf, input, &opts, format, options, &Deviations::default());
     let start = std::time::Instant::now();
-    let result = {
-        if let Some(path) = std::env::var_os("LAMBDA_VM_TEST_CLUSTER_TOPOLOGY") {
-            let topology =
-                Topology::read(std::path::Path::new(&path)).expect("read cluster topology");
-            coordinate(&topology, prove)
-        } else {
-            prove()
-        }
-    };
+    let result = prove();
     println!("CLUSTER PROVE {:.6}s", start.elapsed().as_secs_f64());
     let (proof, stamps) = result.expect("the base fixture proves");
     println!(
@@ -3838,32 +3820,6 @@ fn cluster_stage4_base(
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&proof).unwrap();
         std::fs::write(dir.join("base"), bytes.as_slice()).unwrap();
     }
-}
-
-/// Worker entry point for the same fixture and binary as the coordinator.
-#[cfg(feature = "test-security")]
-#[test]
-#[ignore = "cluster process worker"]
-fn cluster_stage4_worker() {
-    use crate::block_whir::cluster_tcp::{Topology, serve};
-    let path = std::env::var_os("LAMBDA_VM_TEST_CLUSTER_TOPOLOGY").expect("worker topology");
-    let topology = Topology::read(std::path::Path::new(&path)).expect("read cluster topology");
-    let id = std::env::var("LAMBDA_VM_TEST_CLUSTER_WORKER")
-        .expect("worker index")
-        .parse()
-        .expect("valid worker index");
-    let format = if std::env::var_os("LAMBDA_VM_TEST_CLUSTER_ETHREX_ELF").is_some() {
-        cluster_ethrex_format()
-    } else {
-        cluster_archive_format()
-    };
-    serve(
-        &topology,
-        id,
-        &ProofOptions::default_test_options(),
-        &format,
-    )
-    .expect("worker attempt");
 }
 
 /// Opt-in byte gate shared by the small fixture and the real-block harness.

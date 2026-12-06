@@ -64,7 +64,7 @@ pub(crate) mod cluster;
 #[cfg(all(test, feature = "test-security"))]
 pub(crate) use cluster::range::{ECREC_TAMPER, EcrecTamper, SHA256_COUNT_OVER};
 #[cfg(all(test, feature = "test-security"))]
-pub(crate) use cluster::range::{LABEL_FAULT, LabelFault, STREAM_BASE_WAITS};
+pub(crate) use cluster::range::{LABEL_FAULT, LabelFault};
 pub use cluster::tcp as cluster_tcp;
 mod block_statement;
 mod format;
@@ -4800,7 +4800,6 @@ pub(crate) fn trace_block_host_only(
         options,
         &deviations,
         None,
-        None,
         &|_, _| {},
         None,
         &|_| {},
@@ -4871,9 +4870,8 @@ fn prove_block_whir_inner(
     early: Option<StatementObserver<'_>>,
     on_group: GroupObserver<'_>,
 ) -> Result<(BlockWhirProof<LocalArgues>, BlockStamps), Error> {
-    let (tcp, inproc) = cluster::tcp::dispatch()?;
-    if tcp.is_none()
-        && inproc.is_none()
+    let inproc = multilinear_block::InprocWorkers::from_env().map_err(Error::Prover)?;
+    if inproc.is_none()
         && options.calibrated_memory(format)
         && deviations.memory_target.is_none()
         && !deviations.hand_off_all
@@ -4902,7 +4900,6 @@ fn prove_block_whir_inner(
         options,
         deviations,
         inproc,
-        tcp.as_deref(),
         on_statement,
         early,
         on_group,
@@ -4943,7 +4940,7 @@ fn prove_block_whir_inner(
             parts.join(" · ")
         );
     }
-    if inproc.is_none() && tcp.is_none() {
+    if inproc.is_none() {
         return proved;
     }
     let (mut proof, stamps) = proved?;
@@ -4951,11 +4948,7 @@ fn prove_block_whir_inner(
         .local_lookups()
         .then(|| std::mem::take(&mut proof.local));
     let mut proof = proof.with_local(local);
-    verify_cluster_base(&proof, elf_bytes, proof_options, format).inspect_err(|_| {
-        if tcp.is_some() {
-            cluster::tcp::mark_failed();
-        }
-    })?;
+    verify_cluster_base(&proof, elf_bytes, proof_options, format)?;
     let local = proof.local.take().unwrap_or_default();
     Ok((proof.with_local(local), stamps))
 }
@@ -5065,7 +5058,6 @@ fn prove_block_whir_body(
     options: &BlockOptions,
     deviations: &Deviations,
     inproc: Option<multilinear_block::InprocWorkers>,
-    tcp: Option<&cluster::tcp::Topology>,
     on_statement: StatementObserver<'_>,
     early: Option<StatementObserver<'_>>,
     on_group: GroupObserver<'_>,
@@ -5088,7 +5080,6 @@ fn prove_block_whir_body(
             options,
             deviations,
             inproc,
-            tcp,
             on_statement,
             stamps,
         );
@@ -5107,7 +5098,6 @@ fn prove_block_whir_body(
         options,
         deviations,
         inproc,
-        tcp,
         on_statement,
         early,
         on_group,
@@ -5130,11 +5120,10 @@ fn prove_whole_run(
     options: &BlockOptions,
     deviations: &Deviations,
     inproc: Option<multilinear_block::InprocWorkers>,
-    tcp: Option<&cluster::tcp::Topology>,
     on_statement: StatementObserver<'_>,
     mut stamps: BlockStamps,
 ) -> Result<(BlockWhirProof<LocalArgues>, BlockStamps), Error> {
-    if inproc.is_some() || tcp.is_some() {
+    if inproc.is_some() {
         return Err(Error::Prover(
             "cluster witness replay needs the windowed build (`window_log2`)".into(),
         ));
@@ -8705,15 +8694,13 @@ fn prove_streamed(
     options: &BlockOptions,
     deviations: &Deviations,
     inproc: Option<multilinear_block::InprocWorkers>,
-    tcp: Option<&cluster::tcp::Topology>,
     on_statement: StatementObserver<'_>,
     early_statement_to: Option<StatementObserver<'_>>,
     on_group: GroupObserver<'_>,
     stamps: &mut BlockStamps,
 ) -> Result<BlockWhirProof<LocalArgues>, Error> {
     #[cfg(test)]
-    if tcp.is_none()
-        && !deviations.host_only
+    if !deviations.host_only
         && let Some(cuts) = cluster::range::configured()?
     {
         if inproc.is_some_and(|workers| workers.count() != cuts.len() + 1) {
@@ -8738,44 +8725,10 @@ fn prove_streamed(
             cluster::stages::Clock::default(),
         );
     }
-    let coordinator = tcp
-        .map(|topology| {
-            cluster::tcp::Coordinator::start(
-                topology,
-                elf_bytes,
-                private_inputs,
-                opts,
-                format,
-                options,
-            )
-        })
-        .transpose()?;
-    if let Some(coordinator) = &coordinator
-        && let Some(cuts) = coordinator.cuts()
-    {
-        return cluster::tcp::prove_ranges(
-            coordinator,
-            cuts,
-            program,
-            elf_bytes,
-            private_inputs,
-            window,
-            opts,
-            format,
-            options,
-            on_statement,
-            on_group,
-            stamps,
-        );
-    }
-    let mut airs = cluster::HostAirs::new(opts, format, options);
+    let airs = cluster::HostAirs::new(opts, format, options);
     let replica_airs;
-    let pass = match (coordinator.as_ref(), inproc) {
-        (Some(coordinator), _) => {
-            airs.stream.trace_seed = Some(coordinator.trace_seed());
-            cluster::Pass::Tcp(coordinator)
-        }
-        (None, Some(workers)) if !deviations.host_only => {
+    let pass = match inproc {
+        Some(workers) if !deviations.host_only => {
             replica_airs = (0..workers.count())
                 .map(|_| cluster::HostAirs::new(opts, format, options))
                 .collect::<Vec<_>>();
@@ -8786,10 +8739,7 @@ fn prove_streamed(
         }
         _ => cluster::Pass::Local,
     };
-    let settings = coordinator
-        .as_ref()
-        .map(cluster::tcp::Coordinator::settings);
-    match cluster::tcp::with_settings(settings, || {
+    match cluster::tcp::with_settings(None, || {
         prove_streamed_on_host(
             program,
             elf_bytes,
@@ -8817,7 +8767,7 @@ enum StreamPhaseA<'a> {
     Local(Result<cluster::Committed<'a>, multilinear::Error>),
     Drained(Drained),
     Plan(Result<cluster::Plan, Error>),
-    Owned(Result<(cluster::Owned<'a>, cluster::WitnessDigest), Error>),
+    Owned(Result<cluster::Owned<'a>, Error>),
     Range(Result<(Vec<CommitAssignment<'a>>, cluster::Owned<'a>), Error>),
 }
 
@@ -8846,15 +8796,8 @@ fn prove_streamed_on_host<'a>(
     let terminal = range.is_none_or(cluster::range::Job::terminal);
     let is_worker = matches!(pass, cluster::Pass::Worker { .. }) || range.is_some();
 
-    let tcp_worker = match pass {
-        cluster::Pass::Worker { tcp, .. } => tcp,
-        cluster::Pass::Range(range) => range.worker,
-        _ => None,
-    };
-    let build_prepared = !matches!(
-        pass,
-        cluster::Pass::Tcp(_) | cluster::Pass::Worker { tcp: None, .. } | cluster::Pass::Range(_)
-    );
+    let tcp_worker = range.and_then(|range| range.worker);
+    let build_prepared = !matches!(pass, cluster::Pass::Worker { .. } | cluster::Pass::Range(_));
     let settings = cluster::tcp::witness_settings();
     let bitwise_slot = replicated.then(crate::tables::trace_builder::BitwiseSlot::default);
     let bitwise_slot = bitwise_slot.as_ref();
@@ -9357,13 +9300,6 @@ fn prove_streamed_on_host<'a>(
         );
         let records_room = admission.is_ok().then(|| match &deviations.records_room {
             Some(room) => std::sync::Arc::clone(room),
-            None if matches!(
-                pass,
-                cluster::Pass::Tcp(_) | cluster::Pass::Worker { tcp: Some(_), .. }
-            ) =>
-            {
-                std::sync::Arc::new(|_| true) as crate::tables::trace_builder::RecordsRoom
-            }
             None => {
                 let line = if planned_auto {
                     Some(crate::alloc_purge::NoDisk {
@@ -10688,7 +10624,6 @@ fn prove_streamed_on_host<'a>(
                             .is_none_or(|worker| worker.owner_card().is_some()) =>
                 {
                     let mut groups = Vec::new();
-                    let mut base = None;
                     let mut commit = || {
                         let jobs = take_witness().filter_map(|mut group| {
                             let job = group
@@ -10697,9 +10632,9 @@ fn prove_streamed_on_host<'a>(
                                 .any(cluster::WitnessTable::is_streamed)
                                 .then(|| {
                                     range.check_cancelled()?;
-                                    // By owner, or the relayed base plus
-                                    // the group's index in its range.
-                                    let index = range.streamed_label(&mut base, group.index)?;
+                                    // By owner: the range's leaf and the
+                                    // group's index in it.
+                                    let index = range.streamed_label(group.index)?;
                                     #[cfg(test)]
                                     let index = if range.worker.is_some()
                                         && cluster::tcp::fault_is("wrong-stream-base")
@@ -10756,7 +10691,6 @@ fn prove_streamed_on_host<'a>(
                     let mut groups = Vec::new();
                     let mut committed = Vec::new();
                     let mut last_streamed = None;
-                    let mut base = None;
                     let mut error = Ok(());
                     for mut group in take_witness() {
                         if range.commits_streamed()
@@ -10765,7 +10699,7 @@ fn prove_streamed_on_host<'a>(
                         {
                             let index = range
                                 .check_cancelled()
-                                .and_then(|()| range.streamed_label(&mut base, group.index));
+                                .and_then(|()| range.streamed_label(group.index));
                             error = index.and_then(|index| {
                                 let payload = CommitAssignment {
                                     index: group.index,
@@ -10823,12 +10757,6 @@ fn prove_streamed_on_host<'a>(
                 cluster::Pass::Coordinator { workers, .. } => StreamPhaseA::Plan(
                     cluster::Plan::collect(take_witness(), workers.count(), format.prepared, true),
                 ),
-                cluster::Pass::Tcp(coordinator) => StreamPhaseA::Plan(cluster::Plan::collect(
-                    take_witness(),
-                    coordinator.workers(),
-                    format.prepared,
-                    true,
-                )),
                 #[cfg(test)]
                 cluster::Pass::Measure { parallel } => StreamPhaseA::Plan(cluster::Plan::collect(
                     take_witness(),
@@ -10836,7 +10764,7 @@ fn prove_streamed_on_host<'a>(
                     format.prepared,
                     parallel,
                 )),
-                cluster::Pass::Worker { id, plan, tcp } => StreamPhaseA::Owned(plan.read(
+                cluster::Pass::Worker { id, plan } => StreamPhaseA::Owned(plan.read(
                     id,
                     take_witness(),
                     |group| {
@@ -10861,17 +10789,10 @@ fn prove_streamed_on_host<'a>(
                                 local,
                             )
                         };
-                        if let Some(tcp) = tcp {
-                            tcp.check_cancelled()?;
-                            multilinear::gpu::on_indexed_card(tcp.card(plan, index), false, commit)
-                        } else {
-                            commit()
-                        }
-                        .map_err(|e| {
+                        commit().map_err(|e| {
                             Error::Prover(format!("cluster replica {id} group {index}: {e:?}"))
                         })
                     },
-                    tcp,
                     #[cfg(test)]
                     deviations.replica_fault,
                 )),
@@ -10924,19 +10845,14 @@ fn prove_streamed_on_host<'a>(
                     StreamPhaseA::Local(groups.finish(block))
                 }
             };
-            if let (Some(worker), StreamPhaseA::Owned(Err(_))) = (tcp_worker, &block) {
-                worker.cancel();
-            }
             // Finish draining after a replica refusal so its channel cannot
             // mask the mismatch with a secondary layout/finish error.
-            if !matches!(pass, cluster::Pass::Worker { tcp: Some(_), .. })
-                && matches!(
-                    block,
-                    StreamPhaseA::Owned(Err(_))
-                        | StreamPhaseA::Plan(Err(_))
-                        | StreamPhaseA::Range(Err(_))
-                )
-            {
+            if matches!(
+                block,
+                StreamPhaseA::Owned(Err(_))
+                    | StreamPhaseA::Plan(Err(_))
+                    | StreamPhaseA::Range(Err(_))
+            ) {
                 for _ in take_witness() {}
             }
             drop(grx);
@@ -10963,11 +10879,6 @@ fn prove_streamed_on_host<'a>(
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-        }
-        if let (cluster::Pass::Worker { tcp: Some(_), .. }, StreamPhaseA::Owned(Err(error))) =
-            (pass, &block)
-        {
-            return Err(Error::Prover(error.to_string()));
         }
         (stamps.execute, stamps.executor) =
             executed.map_err(|_| Error::Prover("the block's executor panicked".into()))??;
@@ -11089,10 +11000,10 @@ fn prove_streamed_on_host<'a>(
             }
             StreamPhaseA::Local(block) => block.map_err(|e| Error::Prover(format!("{e:?}")))?,
             StreamPhaseA::Owned(owned) => {
-                let cluster::Pass::Worker { id, plan, tcp } = pass else {
+                let cluster::Pass::Worker { id, plan } = pass else {
                     unreachable!()
                 };
-                let (owned, digest) = owned?;
+                let owned = owned?;
                 let worker_statement = calls()?;
                 if worker_statement != plan.statement {
                     return Err(Error::Prover(format!(
@@ -11115,17 +11026,6 @@ fn prove_streamed_on_host<'a>(
                     stamps.windows.walk,
                     owned.len(),
                 );
-                if let Some(tcp) = tcp {
-                    tcp.open::<BlockWhirHash>(
-                        plan,
-                        owned,
-                        Some(digest.finish(&worker_statement)),
-                        laid.prepared,
-                        &laid.groups,
-                        &format.chain_config(&laid.shapes),
-                    )?;
-                    return Ok(cluster::Run::Served);
-                }
                 return Ok(cluster::Run::Worker(owned));
             }
             StreamPhaseA::Plan(plan) => {
@@ -11138,22 +11038,6 @@ fn prove_streamed_on_host<'a>(
                         start.elapsed().as_secs_f64()
                     );
                     return Err(Error::Prover("cluster parity measurement complete".into()));
-                }
-                if let cluster::Pass::Tcp(coordinator) = pass {
-                    stamps.phase_a = start.elapsed().as_secs_f64();
-                    return cluster::tcp::prove::<BlockWhirHash>(
-                        coordinator,
-                        plan,
-                        laid,
-                        elf_bytes,
-                        opts,
-                        format,
-                        on_statement,
-                        on_group,
-                        stamps,
-                        None,
-                    )
-                    .map(cluster::Run::Proof);
                 }
                 let cluster::Pass::Coordinator { workers, airs } = pass else {
                     unreachable!()
@@ -11179,11 +11063,7 @@ fn prove_streamed_on_host<'a>(
                         format,
                         options,
                         deviations,
-                        cluster::Pass::Worker {
-                            id,
-                            plan: &plan,
-                            tcp: None,
-                        },
+                        cluster::Pass::Worker { id, plan: &plan },
                         airs,
                         &|_, _| {},
                         None,

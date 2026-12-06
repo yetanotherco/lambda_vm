@@ -768,9 +768,8 @@ CLUSTER_ECREC_TESTS := two_ecrec_tables_from_two_ranges_verify \
 	a_sha256_count_the_coordinator_passes_is_refused_by_the_verifiers
 CLUSTER_REPEAT_WORKER_TESTS := refused_first_attempt_stops_worker \
 	repeated_worker_discards_an_earlier_attempt_frame
-CLUSTER_REPEAT_RUNNER_TESTS := replica_runs_match_local_reference range_runs_match_local_reference \
+CLUSTER_REPEAT_RUNNER_TESTS := range_runs_match_local_reference \
 	a_refused_range_file_is_replaced_with_a_checked_local_proof \
-	a_refused_replica_file_is_replaced_with_a_checked_local_proof \
 	a_refused_replacement_ends_in_an_error_with_the_refused_file_in_place \
 	verify_accepts_a_published_range_file_and_refuses_each_flipped_part
 # The runner's two attempts in one coordinator and one worker process with
@@ -875,8 +874,6 @@ test-cluster-cuda: compile-programs-asm
 	test "$$(grep -c '^test .* - $(CLUSTER_DOC_TESTS) (line [0-9]*) .*\.\.\. ok$$' "$$output")" = 2; \
 	grep -q '^test .* - $(CLUSTER_DOC_TESTS) (line [0-9]*) - compile fail \.\.\. ok$$' "$$output"; \
 	sed -n 's/^test \(.*\) \.\.\. ok$$/PASS doctest \1/p' "$$output" > "$$summary"; \
-	CLUSTER_PROCESS_POOL_GIB=$(CLUSTER_PROCESS_POOL_GIB) $(GPU_TEST_TIMEOUT) prover/tests/cluster_stage5a_ranges.sh "$$binary"; \
-	printf "PASS archives prover/tests/cluster_stage5a_ranges.sh\n" >> "$$summary"; \
 	for test in $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_TCP_TESTS)); do \
 	    run_tests default "$$binary" -- "$$test"; \
 	done; \

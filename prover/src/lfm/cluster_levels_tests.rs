@@ -5,7 +5,7 @@ use crate::lfm::{
     b3l_tables::B3lShape,
     block_node::{BlockBindings, bind_and_publish_with},
     executor::execute,
-    last_level::{CLUSTER_POINTS_FILE_VERSION, LAST_FILE_HEADER, LAST_FILE_VERSION},
+    last_level::{CLUSTER_POINTS_FILE_VERSION, LAST_FILE_HEADER, LAST_FILE_VERSION, last_wire},
     whir_block::{LeafChecks, leaf_program_as_carrier, leaf_program_with, range_labels},
     wire::WireFormat,
     wlfm::LeafArtifacts,
@@ -1137,12 +1137,9 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
             .map(|rest| rest.split(['(', '<']).next().unwrap())
             .collect()
     };
-    // The public surface: the two formats. The range file's public
+    // The public surface: the range format. The range file's public
     // verifiers are `BlockLevelsFile`'s.
-    assert_eq!(
-        named("pub fn "),
-        ["range_block_format", "replica_block_format"]
-    );
+    assert_eq!(named("pub fn "), ["range_block_format"]);
     // Every other prove and verify entry is crate-private.
     let private = named("pub(crate) fn ");
     for entry in [
@@ -1151,7 +1148,6 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
         "check_range_shipment",
         "prove_cluster_block_compression",
         "prove_cluster_block_compression_unchecked",
-        "prove_replica_levels_unchecked",
         "prove_range_compression_reference",
         "prove_range_compression_reference_unchecked",
     ] {
@@ -1227,7 +1223,6 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
     assert!(body("check_shipment").contains("Ok(VerifiedClusterFile {"));
     for function in [
         "prove_cluster_block_compression_unchecked",
-        "prove_replica_levels_unchecked",
         "prove_range_compression_reference_unchecked",
     ] {
         assert!(
@@ -2475,24 +2470,9 @@ fn range_and_default_readers_refuse_other_versions_before_derivation() {
     );
 }
 
-#[test]
-fn the_range_format_moves_only_memory_and_rounds() {
-    use crate::tables::fused_memory::MemoryFormat;
-
-    let old = replica_block_format().unwrap();
-    let mut new = range_block_format().unwrap();
-    assert_eq!(old.memory, MemoryFormat::Split);
-    assert_eq!(old.b3_rounds, B3Rounds::Fri);
-    assert_eq!(new.memory, MemoryFormat::Words);
-    assert_eq!(new.b3_rounds, B3Rounds::WHIR3);
-    new.memory = old.memory;
-    new.b3_rounds = old.b3_rounds;
-    assert_eq!(format!("{old:?}"), format!("{new:?}"));
-}
-
 fn a_join_with_either_format_pin_changed_is_refused() {
+    use crate::tables::fused_memory::MemoryFormat;
     let f = fixture();
-    let old = replica_block_format().unwrap();
     let new = range_block_format().unwrap();
     let proof = join_proof();
     let verdict = |format: &BlockFormat| {
@@ -2505,11 +2485,11 @@ fn a_join_with_either_format_pin_changed_is_refused() {
     verdict(&new).expect("the join verifies under the range format");
     for format in [
         BlockFormat {
-            memory: old.memory,
+            memory: MemoryFormat::Split,
             ..new
         },
         BlockFormat {
-            b3_rounds: old.b3_rounds,
+            b3_rounds: crate::block_whir::B3Rounds::Fri,
             ..new
         },
     ] {
@@ -3239,17 +3219,12 @@ mod tcp {
     /// groups committed each one under the label every verifier derives from
     /// the file's map (`range_labels`: the machine's labels as it logged them
     /// at its commits, against the map's), the n-th machine with groups as
-    /// leaf n; no machine waited for another's group count (no wait for a
-    /// relayed base since `base_waits`, no `wait-index-base` mark). That a
+    /// leaf n; no machine waited for another's group count (no
+    /// `wait-index-base` mark). That a
     /// worker sends its receipts with no Assign is
     /// `every_worker_sends_its_receipts_with_assign_held_back`'s.
-    fn check_owner_labels(file: &[u8], groups: usize, base_waits: usize) -> Vec<Machine> {
+    fn check_owner_labels(file: &[u8], groups: usize) -> Vec<Machine> {
         use crate::block_whir::cluster_tcp::OWNER_LABELS;
-        assert_eq!(
-            crate::block_whir::STREAM_BASE_WAITS.load(std::sync::atomic::Ordering::Relaxed),
-            base_waits,
-            "no machine waits for a relayed index base"
-        );
         let logs = WORKER_LOGS.with(|logs| logs.borrow().clone());
         let mut machines: Vec<Machine> = Vec::new();
         for (id, log) in logs.iter().enumerate() {
@@ -3402,12 +3377,10 @@ mod tcp {
             Ok("1")
         );
         let checks = FILE_CHECKS.with(std::cell::Cell::get);
-        let base_waits =
-            crate::block_whir::STREAM_BASE_WAITS.load(std::sync::atomic::Ordering::Relaxed);
         crate::block_whir::cluster_tcp::OWNER_LABELS.with(|owned| owned.borrow_mut().clear());
         let actual = proof_of(name, options, cuts, fault, false).unwrap();
         assert_eq!(FILE_CHECKS.with(std::cell::Cell::get), checks + 1);
-        let machines = check_owner_labels(&actual.file, actual.statement.groups.len(), base_waits);
+        let machines = check_owner_labels(&actual.file, actual.statement.groups.len());
         let elf = crate::test_utils::asm_elf_bytes(name);
         let expected =
             prove_range_compression_reference(&elf, &[], options, cuts, PROFILE).unwrap();
@@ -4310,12 +4283,10 @@ mod tcp {
             assert_eq!(std::env::var(var).as_deref(), Ok("1"), "{var}");
         }
         let checks = FILE_CHECKS.with(std::cell::Cell::get);
-        let base_waits =
-            crate::block_whir::STREAM_BASE_WAITS.load(std::sync::atomic::Ordering::Relaxed);
         crate::block_whir::cluster_tcp::OWNER_LABELS.with(|owned| owned.borrow_mut().clear());
         let actual = proof_of(ECREC_PROGRAM, &ecrec_options(), &ECREC_CUTS, None, false).unwrap();
         assert_eq!(FILE_CHECKS.with(std::cell::Cell::get), checks + 1);
-        check_owner_labels(&actual.file, actual.statement.groups.len(), base_waits);
+        check_owner_labels(&actual.file, actual.statement.groups.len());
         let elf = crate::test_utils::asm_elf_bytes(ECREC_PROGRAM);
         let expected =
             prove_range_compression_reference(&elf, &[], &ecrec_options(), &ECREC_CUTS, PROFILE)

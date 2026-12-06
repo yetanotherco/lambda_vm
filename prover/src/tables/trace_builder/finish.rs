@@ -2762,15 +2762,6 @@ impl BitwiseWitness {
         self.histogram.counts()
     }
 
-    #[cfg(all(test, feature = "parallel"))]
-    pub(crate) fn change_count(&mut self) {
-        use bitwise::{BitwiseOperation, BitwiseOperationType};
-        self.histogram.bump(BitwiseOperation::single_byte(
-            BitwiseOperationType::AreBytes,
-            0,
-        ));
-    }
-
     #[cfg(feature = "parallel")]
     pub(crate) fn add_range_counts(&mut self, counts: &[u64]) -> Result<(), Error> {
         self.histogram.add_range_counts(counts)

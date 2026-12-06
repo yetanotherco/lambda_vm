@@ -7,8 +7,8 @@ use crate::tables::types::VmTable;
 use multilinear::whir_hash::WhirHash;
 use stark::multilinear_block::Narrowing;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, mpsc};
 
 pub(in crate::block_whir) struct Job<'a> {
     pub id: usize,
@@ -16,7 +16,6 @@ pub(in crate::block_whir) struct Job<'a> {
     pub end: usize,
     pub worker: Option<&'a tcp::Worker<'a>>,
     pub clock: Clock,
-    coordinator_base: Option<(Mutex<mpsc::Receiver<usize>>, Instant)>,
     coordinator_failure: Option<&'a std::sync::OnceLock<String>>,
     /// The coordinator commits its own streamed groups.
     coordinator_commits: bool,
@@ -158,10 +157,6 @@ impl Drop for SetOnDrop<'_> {
     }
 }
 
-/// Test only: every wait for a relayed index base in this process.
-#[cfg(test)]
-pub(crate) static STREAM_BASE_WAITS: AtomicUsize = AtomicUsize::new(0);
-
 /// What a range needs to label its groups by owner: the first window of
 /// every range before it and the window's cycles.
 struct OwnerLabels {
@@ -186,7 +181,6 @@ impl<'a> Job<'a> {
             end: cuts.get(id).copied().unwrap_or(usize::MAX),
             worker,
             clock: Clock::default(),
-            coordinator_base: None,
             coordinator_failure: None,
             coordinator_commits: false,
             owner_labels: None,
@@ -247,16 +241,6 @@ impl<'a> Job<'a> {
             earlier: (!late_start).then(|| (0..self.id).map(|id| first_window(cuts, id)).collect()),
         });
         self
-    }
-
-    /// [`Self::with_owner_labels`] when `on` (range levels), else labels by
-    /// place.
-    pub(super) fn labelled_by_owner(self, on: bool, cuts: &[usize], window: usize) -> Self {
-        if on {
-            self.with_owner_labels(cuts, window)
-        } else {
-            self
-        }
     }
 
     /// The coordinator commits its streamed groups under owner labels: no
@@ -331,18 +315,6 @@ impl<'a> Job<'a> {
             .and_then(|early| early.state.lock().unwrap().sent)
     }
 
-    pub(super) fn with_stream_base(
-        mut self,
-        base: mpsc::Receiver<usize>,
-        deadline: Instant,
-        failure: &'a std::sync::OnceLock<String>,
-    ) -> Self {
-        self.coordinator_base = Some((Mutex::new(base), deadline));
-        self.coordinator_commits = true;
-        self.coordinator_failure = Some(failure);
-        self
-    }
-
     /// Whether this range labels its groups by owner.
     fn labels_by_owner(&self) -> bool {
         self.owner_labels.is_some()
@@ -413,18 +385,13 @@ impl<'a> Job<'a> {
         Ok(label)
     }
 
-    /// A streamed group's label: by owner, or (labelled by index) the base
-    /// the coordinator relays, waited for once and kept in `base`, plus the
-    /// group's index.
-    pub fn streamed_label(&self, base: &mut Option<usize>, local: usize) -> Result<usize, Error> {
-        if self.labels_by_owner() {
-            return self.owner_label(local);
+    /// A streamed group's label: every range that commits as it streams (a
+    /// TCP worker's, the TCP coordinator's) labels its groups by owner.
+    pub fn streamed_label(&self, local: usize) -> Result<usize, Error> {
+        if !self.labels_by_owner() {
+            return Err(invalid("a streamed group needs labels by owner"));
         }
-        let index_base = match *base {
-            Some(index_base) => index_base,
-            None => *base.insert(self.stream_base()?),
-        };
-        Ok(index_base + local)
+        self.owner_label(local)
     }
 
     pub fn check_cancelled(&self) -> Result<(), Error> {
@@ -445,26 +412,6 @@ impl<'a> Job<'a> {
             return false;
         }
         self.worker.is_some() || self.coordinator_commits
-    }
-
-    pub fn stream_base(&self) -> Result<usize, Error> {
-        #[cfg(test)]
-        STREAM_BASE_WAITS.fetch_add(1, Ordering::Relaxed);
-        self.clock.mark("wait-index-base");
-        let index = if let Some(worker) = self.worker {
-            worker.stream_base()?
-        } else {
-            let (base, deadline) = self
-                .coordinator_base
-                .as_ref()
-                .expect("streamed commitment owner");
-            base.lock()
-                .unwrap()
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .map_err(|e| invalid(&format!("coordinator streamed index base: {e}")))?
-        };
-        self.clock.mark("index-base-received");
-        Ok(index)
     }
 
     pub fn terminal(&self) -> bool {

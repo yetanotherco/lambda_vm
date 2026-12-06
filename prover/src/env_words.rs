@@ -233,8 +233,6 @@ pub const WORDS: &[(&str, &str)] = &[
     ("LAMBDA_VM_TEST_CLUSTER_RANGE_FIXTURE", "test only: the cluster test writes its range fixture"),
     ("LAMBDA_VM_TEST_CLUSTER_RUNNER", "test only: a `cli` binary for the cluster runner gate"),
     ("LAMBDA_VM_TEST_CLUSTER_SERIAL_HASH", "test only: hash serially in the cluster test"),
-    ("LAMBDA_VM_TEST_CLUSTER_TOPOLOGY", "test only: the cluster test's topology file"),
-    ("LAMBDA_VM_TEST_CLUSTER_WORKER", "test only: the cluster test worker's id"),
     ("LAMBDA_VM_TEST_FAULT_CARD_FILL_SKIP", "test faults: records the card fill skips"),
     ("LAMBDA_VM_TEST_FAULT_CARD_FILL_SWAP", "test faults: two CPU columns the card fill swaps (`<a>,<b>`)"),
     ("LAMBDA_VM_TEST_ONLY_HOST_FALLBACK", "test only: the card commit's abort falls back to the host"),

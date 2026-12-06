@@ -3,15 +3,13 @@
 //!
 //! `cli prove --topology` publishes each run's proof file at OUTPUT first and
 //! checks it right after, including when a range join uses early leaf
-//! artifacts. Neither OUTPUT nor its marker carries trust. A range topology
-//! publishes a 0x83 range file (a version-5 file when the block ends as one
-//! range); a consumer compares its statement with the one it expects
-//! (program, input, outputs) and verifies it with
+//! artifacts. Neither OUTPUT nor its marker carries trust. A run publishes a
+//! 0x83 range file (a version-5 file when the block ends as one range); a
+//! consumer compares its statement with the one it expects (program, input,
+//! outputs) and verifies it with
 //! `BlockLevelsFile::verify_range_compression_ethrex` (or
 //! `verify_compression_ethrex` for a version-5 file), which checks the ethrex
-//! output's chain configuration hash before the proof. A replica topology
-//! publishes the legacy (statement, file) archive, read by
-//! `verify_block_levels_file_with_chain_config`.
+//! output's chain configuration hash before the proof.
 //! `cli verify FILE ELF --statement STATEMENT` ([`verify`]) checks a published
 //! file and the statement the consumer expects on the command line: the proof
 //! only, for any guest. It applies no chain configuration policy; its accept
@@ -62,7 +60,7 @@ use crate::{
         cluster_levels::{
             UncheckedClusterFile, VerifiedClusterFile, check_shipment,
             prove_cluster_block_compression_unchecked, prove_range_compression_reference_unchecked,
-            prove_replica_levels_unchecked, range_block_format, replica_block_format,
+            range_block_format,
         },
         last_level::{ProofCompression, compression_setting},
         levels_file::{BlockLevelsFile, MAX_PUBLISHED_BYTES},
@@ -80,7 +78,7 @@ use crate::lfm::cluster_levels::prove_range_compression_reference;
 #[derive(Clone, Copy)]
 struct ProveSettings {
     runs: NonZeroUsize,
-    compression: Option<ProofCompression>,
+    compression: ProofCompression,
 }
 
 /// The range format, installed as the process format before anything reads
@@ -108,11 +106,7 @@ pub fn worker(topology: &Path, id: usize, attempts: NonZeroUsize) -> Result<(), 
             .exec()
             .into());
     }
-    let format = if topology.range_cuts().is_some() {
-        install_range_format()?
-    } else {
-        replica_block_format()?
-    };
+    let format = install_range_format()?;
     let opts = block_base_options_under(&format.zf);
     serve_attempts(&topology, id, &opts, &format, attempts)?;
     Ok(())
@@ -121,9 +115,8 @@ pub fn worker(topology: &Path, id: usize, attempts: NonZeroUsize) -> Result<(), 
 /// `cli prove ELF --topology TOPOLOGY [--input INPUT] -o OUTPUT [--runs N]
 /// [--compression N]`: this process coordinates `topology` and publishes
 /// each run's file at `output`, checks it, and replaces a refused file with a
-/// checked local proof (the module's description). `--compression` needs a
-/// range topology; a range topology without it takes `LAMBDA_VM_COMPRESSION`,
-/// else the default profile.
+/// checked local proof (the module's description). Without `--compression`
+/// the profile is `LAMBDA_VM_COMPRESSION`'s, else the default.
 pub fn prove(
     topology: &Path,
     elf: &Path,
@@ -134,21 +127,11 @@ pub fn prove(
 ) -> Result<(), RunError> {
     crate::setup::install();
     let topology = Topology::read(topology)?;
-    let range = topology.range_cuts().is_some();
-    if !range && compression.is_some() {
-        return Err("--compression needs a range topology (a `windows` line)".into());
-    }
     let settings = ProveSettings {
         runs,
-        compression: if range {
-            Some(compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT))
-        } else {
-            None
-        },
+        compression: compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT),
     };
-    if range {
-        install_range_format()?;
-    }
+    install_range_format()?;
     let options = BlockOptions::production();
     let elf = fs::read(elf)?;
     let input = match input {
@@ -322,12 +305,13 @@ fn prove_runs(
         let start = Instant::now();
         let fallbacks = local_fallbacks();
         let alone = alone_runs();
-        // `prove` takes a profile exactly when the topology has range cuts.
-        let mut shipment = if let Some(compression) = settings.compression {
-            prove_cluster_block_compression_unchecked(elf, input, options, topology, compression)?
-        } else {
-            prove_replica_levels_unchecked(elf, input, options, Some(topology))?
-        };
+        let mut shipment = prove_cluster_block_compression_unchecked(
+            elf,
+            input,
+            options,
+            topology,
+            settings.compression,
+        )?;
         let clock = shipment.stage_clock();
         let file = shipment.to_archive_bytes()?;
         clock.mark("outer-encode-done");
@@ -358,18 +342,13 @@ fn prove_runs(
                 let reason = one_line(&reason);
                 eprintln!("CLUSTER FILE CHECK {number} REFUSED {check_wall:.6} {reason}");
                 replace_refused(number, output, &marker, &reason, || {
-                    let local = match (cuts, settings.compression) {
-                        (Some(cuts), Some(compression)) => {
-                            prove_range_compression_reference_unchecked(
-                                elf,
-                                input,
-                                options,
-                                cuts,
-                                compression,
-                            )
-                        }
-                        _ => prove_replica_levels_unchecked(elf, input, options, None),
-                    }?;
+                    let local = prove_range_compression_reference_unchecked(
+                        elf,
+                        input,
+                        options,
+                        cuts,
+                        settings.compression,
+                    )?;
                     let checked = check_replacement(number, output, local)?;
                     checked.into_archive_bytes()
                 })?;
@@ -843,7 +822,6 @@ mod tests {
     #[cfg(feature = "test-security")]
     pub(super) mod tcp {
         use super::*;
-        use crate::lfm::levels::verify_block_levels_file;
         use std::{cell::RefCell, io::Read, net::TcpListener, os::unix::fs::MetadataExt};
 
         /// The forced reason holds a line break and a fake entry, so every
@@ -929,7 +907,7 @@ mod tests {
                 assert_eq!(std::env::var(var).as_deref(), Ok("1"), "set {var}=1");
             }
             // As the runner: the range format installed before the production
-            // options read the process format (the replica format's is the same).
+            // options read the process format.
             install_range_format().unwrap();
             let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
             let mut options = BlockOptions::production();
@@ -946,24 +924,13 @@ mod tests {
             let alone = cuts == ALONE_AUTO;
             // Proved alone: the one-range file, the reference with no cut.
             let reference_cuts = if alone { &[][..] } else { cuts };
-            // A range topology publishes at the default profile.
-            let compression = (!cuts.is_empty()).then_some(ProofCompression::DEFAULT);
+            // A run publishes at the default profile.
+            let compression = ProofCompression::DEFAULT;
             let expected = (!crate::security_posture::TEST_POSTURE).then(|| {
-                let reference = match compression {
-                    None => check_shipment(
-                        prove_replica_levels_unchecked(&elf, &[], &options, None).unwrap(),
-                    )
-                    .unwrap(),
-                    Some(compression) => prove_range_compression_reference(
-                        &elf,
-                        &[],
-                        &options,
-                        reference_cuts,
-                        compression,
-                    )
-                    .unwrap(),
-                };
-                reference.into_archive_bytes().unwrap()
+                prove_range_compression_reference(&elf, &[], &options, reference_cuts, compression)
+                    .unwrap()
+                    .into_archive_bytes()
+                    .unwrap()
             });
 
             let reserve = || TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1107,25 +1074,10 @@ mod tests {
                 assert_eq!(final_inode, published_inode);
                 assert!(!marker.exists());
             }
-            if cuts.is_empty() {
-                let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
-                aligned.extend_from_slice(&bytes);
-                let (statement, file) = rkyv::from_bytes::<
-                    (OwnedBlockStatement, Vec<u8>),
-                    rkyv::rancor::Error,
-                >(&aligned)
-                .unwrap();
-                verify_block_levels_file(&elf, statement.view(), &file).unwrap();
-            } else if matches!(refusal, Refusal::Shipment(_)) {
+            if matches!(refusal, Refusal::Shipment(_)) {
                 verify_published(&elf, OsStr::new("-"), &output).unwrap();
             }
             fs::remove_dir_all(dir).unwrap();
-        }
-
-        #[test]
-        #[ignore = "GPU tier: two TCP replica proofs in the same processes"]
-        fn replica_runs_match_local_reference() {
-            compare_runs(&[], Refusal::None);
         }
 
         #[test]
@@ -1152,10 +1104,10 @@ mod tests {
         /// under the statement given and under `-` (the statement published
         /// with it); one byte flipped in its leaf map or in its final proof is
         /// refused, and so is the file under another block's statement; a
-        /// replica's legacy archive is refused as not a published file before
-        /// anything is derived.
+        /// legacy (statement, file) archive is refused as not a published
+        /// file before anything is derived.
         #[test]
-        #[ignore = "one range proof and one replica proof of the test program"]
+        #[ignore = "one range proof of the test program"]
         fn verify_accepts_a_published_range_file_and_refuses_each_flipped_part() {
             install_range_format().unwrap();
             let dir = scratch("verify");
@@ -1166,7 +1118,6 @@ mod tests {
             if crate::security_posture::TEST_POSTURE {
                 options.max_rows = crate::MaxRowsConfig::small();
             }
-            let replica_options = options.clone();
             options.window_log2 = Some(2);
             options.max_rows.cpu = 8;
             let range = prove_range_compression_reference(
@@ -1211,12 +1162,12 @@ mod tests {
                 assert!(error.contains(why), "{part}: {error}");
                 println!("VERIFY REFUSED flipped {part}: {error}");
             }
-            let replica =
-                prove_replica_levels_unchecked(&elf, &[], &replica_options, None).unwrap();
-            let default = rkyv::to_bytes::<rkyv::rancor::Error>(replica.contents()).unwrap();
-            let error = verify(Path::new("-"), &default).expect_err("a default file");
+            // The legacy (statement, last level) archive is no published file.
+            let archive =
+                rkyv::to_bytes::<rkyv::rancor::Error>(&(statement.clone(), file.clone())).unwrap();
+            let error = verify(Path::new("-"), &archive).expect_err("an archive");
             assert!(error.contains("not a published block proof"), "{error}");
-            println!("VERIFY REFUSED default file: {error}");
+            println!("VERIFY REFUSED archive: {error}");
             let mut other = statement.clone();
             other.public_output.push(0);
             let other_path = dir.join("other-statement");
@@ -2101,12 +2052,6 @@ mod tests {
         #[ignore = "GPU tier: refusal after publication and checked local re-proof"]
         fn a_refused_range_file_is_replaced_with_a_checked_local_proof() {
             compare_runs(&[2], Refusal::Shipment(2));
-        }
-
-        #[test]
-        #[ignore = "GPU tier: replica refusal after publication and checked local re-proof"]
-        fn a_refused_replica_file_is_replaced_with_a_checked_local_proof() {
-            compare_runs(&[], Refusal::Shipment(2));
         }
 
         #[test]

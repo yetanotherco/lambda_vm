@@ -5,7 +5,7 @@
 
 use super::stages::Clock;
 use super::wire::{self, Attempt, Connection, Digest32, Kind, Reader};
-use super::{super::*, HostAirs, Owned, Pass, Plan, range};
+use super::{super::*, Owned, Plan, range};
 use crate::hash_pin::BlockWhirHash;
 use crate::lfm::{
     block_node::BlockLayout,
@@ -279,17 +279,18 @@ struct Endpoint {
 /// acknowledgement is best effort, with at most one second to collect it.
 /// The optional `fallback local` line retries failures during cluster
 /// proving. It defaults to off.
-/// `windows` gives one exclusive end window per worker. The coordinator
-/// owns the open-ended final range and the halting window. With the line
-/// omitted the topology uses the replicated witness protocol.
+/// `windows` gives one exclusive end window per worker (or `auto` /
+/// `staged`). The coordinator owns the open-ended final range and the halting
+/// window. The line is required.
 /// Range builds hold their own witnesses through the commitment.
 /// Use a private network or a tunnel if the input needs confidentiality.
 ///
 /// The `cli prove --topology` runner publishes each file before checking it, so a
 /// published file may not have been checked yet. Consumers must compare the
 /// file's statement with the one they expect and verify the file themselves
-/// (`BlockLevelsFile::verify_range_compression_ethrex` for a range file,
-/// `verify_block_levels_file` for a replica file). After a refusal, the
+/// (`BlockLevelsFile::verify_range_compression_ethrex`, or
+/// `verify_compression_ethrex` for a block that ended as one range). After a
+/// refusal, the
 /// runner adds `run k: <reason>` to `OUTPUT.refused` before anything else,
 /// then makes a fresh local proof regardless of the `fallback` setting; a
 /// checked local proof replaces the run's file once, and any failure on the
@@ -306,7 +307,7 @@ struct Endpoint {
 pub struct Topology {
     coordinator: SocketAddr,
     endpoints: Vec<Endpoint>,
-    cuts: Option<Vec<usize>>,
+    cuts: Vec<usize>,
     /// The rule `windows auto` / `windows staged` places the cut by.
     cut_rule: super::cut::CutRule,
     startup: Duration,
@@ -431,10 +432,15 @@ impl Topology {
                 "topology needs distinct coordinator and worker addresses",
             ));
         }
-        if cuts
-            .as_ref()
-            .is_some_and(|cuts| !cuts.is_empty() && cuts.len() != endpoints.len())
-        {
+        // The replicated witness protocol (a topology with no `windows` line)
+        // is retired: every topology proves range levels.
+        let cuts = cuts.ok_or_else(|| {
+            wire::invalid(
+                "a topology needs a `windows` line (a cut list, auto or staged); the \
+                 replicated witness protocol is retired",
+            )
+        })?;
+        if !cuts.is_empty() && cuts.len() != endpoints.len() {
             return Err(wire::invalid(
                 "a range topology needs one window boundary per worker",
             ));
@@ -473,8 +479,8 @@ impl Topology {
         })
     }
 
-    pub fn range_cuts(&self) -> Option<&[usize]> {
-        self.cuts.as_deref()
+    pub fn range_cuts(&self) -> &[usize] {
+        &self.cuts
     }
 
     /// The rule an automatic cut is placed by.
@@ -490,9 +496,7 @@ impl Topology {
         input: &[u8],
         options: &BlockOptions,
     ) -> Result<Vec<usize>, String> {
-        let cuts = self
-            .range_cuts()
-            .ok_or("range levels require a windows list")?;
+        let cuts = self.range_cuts();
         if !cuts.is_empty() {
             return Ok(cuts.to_vec());
         }
@@ -569,8 +573,8 @@ fn profile(opts: &ProofOptions, format: &BlockFormat) -> Digest32 {
     digest.finalize().into()
 }
 
-// These settings configure the replicated witness build. Card placement and
-// its memory budget are local to each host.
+// These settings configure every machine's range build alike. Card placement
+// and its memory budget are local to each host.
 pub(crate) const BUILD_SETTINGS: &[&str] = &[
     LOCAL_LANE_ENV,
     multilinear_block::CS_PROBE_ENV,
@@ -671,48 +675,6 @@ pub(crate) fn with_settings<T>(
     run()
 }
 
-#[derive(Clone)]
-enum Placement {
-    Local,
-    Tcp {
-        topology: Arc<Topology>,
-        failed: bool,
-    },
-}
-
-thread_local! {
-    static DISPATCH: RefCell<Option<Placement>> = const { RefCell::new(None) };
-}
-
-type Dispatch = (
-    Option<Arc<Topology>>,
-    Option<multilinear_block::InprocWorkers>,
-);
-
-pub(in crate::block_whir) fn dispatch() -> Result<Dispatch, Error> {
-    let topology = match DISPATCH.with(|slot| slot.borrow().clone()) {
-        Some(Placement::Local) => return Ok((None, None)),
-        Some(Placement::Tcp { topology, .. }) => Some(topology),
-        None => None,
-    };
-    let inproc = multilinear_block::InprocWorkers::from_env().map_err(Error::Prover)?;
-    if topology.is_some() && inproc.is_some() {
-        return Err(Error::Prover(
-            "select either TCP topology or LAMBDA_VM_CLUSTER=inproc:N".into(),
-        ));
-    }
-    Ok((topology, inproc))
-}
-
-/// The one-leaf driver only handles replica topologies. Tests also retain
-/// the stage-A range archive path.
-#[cfg(not(test))]
-pub(crate) fn range_coordinator_selected() -> bool {
-    DISPATCH.with(|slot| {
-        matches!(&*slot.borrow(), Some(Placement::Tcp { topology, .. }) if topology.cuts.is_some())
-    })
-}
-
 static LOCAL_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
 /// How many times this process has retried a cluster proving failure locally.
@@ -774,59 +736,9 @@ fn alone_rule(cuts: &[usize]) -> Result<Option<super::cut::AloneRule>, String> {
     Ok(Some(super::cut::AloneRule::new(below)))
 }
 
-fn with_placement<T>(placement: Placement, run: impl FnOnce() -> T) -> T {
-    struct Reset(Option<Placement>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            DISPATCH.with(|slot| slot.replace(self.0.take()));
-        }
-    }
-    let _reset = Reset(DISPATCH.with(|slot| slot.replace(Some(placement))));
-    run()
-}
-
-pub(crate) fn locally<T>(prove: impl FnOnce() -> T) -> T {
-    with_placement(Placement::Local, prove)
-}
-
-/// Run a complete proving entry point on this thread. On a configured
-/// fallback the first invocation has returned and its observers and sockets
-/// have been dropped before a fresh invocation starts with local placement.
-pub fn coordinate<T, E: std::fmt::Display>(
-    topology: &Topology,
-    prove: impl Fn() -> Result<T, E>,
-) -> Result<T, E> {
-    with_placement(
-        Placement::Tcp {
-            topology: Arc::new(topology.clone()),
-            failed: false,
-        },
-        || {
-            let result = prove();
-            let cluster_failed = DISPATCH.with(|slot| {
-                matches!(
-                    slot.borrow().as_ref(),
-                    Some(Placement::Tcp { failed: true, .. })
-                )
-            });
-            if let Err(error) = &result
-                && topology.fallback
-                && cluster_failed
-            {
-                eprintln!("CLUSTER TCP: {error}");
-                let count = count_local_fallback();
-                eprintln!("CLUSTER TCP: starting a fresh local attempt (fallback {count})");
-                return locally(prove);
-            }
-            result
-        },
-    )
-}
-
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct Start {
-    range_levels: bool,
-    cuts: Option<Vec<usize>>,
+    cuts: Vec<usize>,
     trace_seed: [u8; 16],
     options: BlockOptions,
     settings: Vec<Option<String>>,
@@ -1142,16 +1054,7 @@ impl LeafPieceReply {
     }
 }
 
-pub(in crate::block_whir) fn mark_failed() {
-    DISPATCH.with(|slot| {
-        if let Some(Placement::Tcp { failed, .. }) = slot.borrow_mut().as_mut() {
-            *failed = true;
-        }
-    });
-}
-
 fn fail(error: impl std::fmt::Display) -> Error {
-    mark_failed();
     Error::Prover(format!("cluster TCP: {error}"))
 }
 
@@ -1351,51 +1254,25 @@ pub(in crate::block_whir) struct Coordinator<'a> {
     peers: Vec<Connection>,
     commit_deadline: Instant,
     clock: Clock,
-    compression: Option<ProofCompression>,
+    compression: ProofCompression,
 }
 
 impl<'a> Coordinator<'a> {
-    pub(in crate::block_whir) fn start(
-        topology: &'a Topology,
-        elf: &[u8],
-        input: &[u8],
-        opts: &ProofOptions,
-        format: &BlockFormat,
-        options: &BlockOptions,
-    ) -> Result<Self, Error> {
-        Self::start_as(
-            topology,
-            elf,
-            input,
-            opts,
-            format,
-            options,
-            false,
-            &mut |_| {},
-            None,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
-    fn start_as(
+    fn start(
         topology: &'a Topology,
         elf: &[u8],
         input: &[u8],
         opts: &ProofOptions,
         format: &BlockFormat,
         options: &BlockOptions,
-        range_levels: bool,
+        compression: ProofCompression,
         on_checked: &mut dyn FnMut(Clock),
         alone: Option<&super::cut::AloneRule>,
     ) -> Result<Self, Error> {
         let attempt = wire::random().map_err(fail)?;
-        let clock = if topology.cuts.is_some() {
-            let clock = Clock::new(Instant::now(), attempt, None);
-            clock.mark("attempt-start");
-            clock
-        } else {
-            Clock::default()
-        };
+        let clock = Clock::new(Instant::now(), attempt, None);
+        clock.mark("attempt-start");
         let trace_seed = if math::env_word::switch_or("LAMBDA_VM_FIXED_TRACE_HASH", false) {
             [0; 16]
         } else {
@@ -1422,15 +1299,12 @@ impl<'a> Coordinator<'a> {
         while settings.len() > REQUIRED_BUILD_SETTINGS && settings.last() == Some(&None) {
             settings.pop();
         }
-        if let Some(cuts) = &topology.cuts {
-            range::validate_cuts(
-                cuts,
-                validate_options(options).map_err(fail)?,
-                options.max_rows.cpu,
-            )?;
-        }
+        range::validate_cuts(
+            &topology.cuts,
+            validate_options(options).map_err(fail)?,
+            options.max_rows.cpu,
+        )?;
         let start = Start {
-            range_levels,
             cuts: topology.cuts.clone(),
             trace_seed,
             options: options.clone(),
@@ -1441,9 +1315,9 @@ impl<'a> Coordinator<'a> {
             input_hash: hash(input),
             input_shipped: setting(INPUT_ON_WORKER).as_deref() != Some("1"),
         };
-        // Beside the execution only on the range path, which joins the
-        // shipping threads ([`prove_range_levels`]).
-        let inline = start.input_shipped && !(range_levels && input_beside());
+        // Beside the execution when the range path joins the shipping
+        // threads ([`prove_range_levels`]).
+        let inline = start.input_shipped && !input_beside();
         let peers = start_peers(
             topology,
             attempt,
@@ -1464,7 +1338,7 @@ impl<'a> Coordinator<'a> {
             peers,
             commit_deadline: Instant::now() + topology.commit,
             clock,
-            compression: None,
+            compression,
         })
     }
 
@@ -1474,10 +1348,6 @@ impl<'a> Coordinator<'a> {
 
     pub(in crate::block_whir) fn trace_seed(&self) -> [u8; 16] {
         self.start.trace_seed
-    }
-
-    pub(in crate::block_whir) fn cuts(&self) -> Option<&[usize]> {
-        self.start.cuts.as_deref()
     }
 
     pub(in crate::block_whir) fn settings(&self) -> Arc<[Option<String>]> {
@@ -1537,7 +1407,7 @@ impl Phase<'_> {
                         loop {
                             let kinds = [self.reply, self.end];
                             let kinds: &[_] = match self.reply {
-                                Kind::Committed => &[self.reply, self.end, Kind::Witness],
+                                Kind::Committed => &[self.reply, self.end],
                                 Kind::Leaf => {
                                     &[self.reply, self.end, Kind::LeafArtifacts, Kind::LeafPiece]
                                 }
@@ -1615,7 +1485,6 @@ impl Phase<'_> {
 enum Slot {
     Assigned,
     Committed(Receipt),
-    Opened(Parts),
 }
 
 /// The statement, its leaf map, the join's (or one leaf's) proof and each
@@ -1635,58 +1504,10 @@ type OpenedLevels = (
     Option<Box<crate::lfm::whir_block::WhirBlockPlan>>,
 );
 
-enum Proved {
-    Base(BlockWhirProof<LocalArgues>),
-    Levels(RangeLevels),
-}
-
-impl Proved {
-    fn base(self) -> Result<BlockWhirProof<LocalArgues>, Error> {
-        match self {
-            Self::Base(proof) => Ok(proof),
-            Self::Levels(_) => Err(fail("expected a base proof")),
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(in crate::block_whir) fn prove<H: multilinear::whir_hash::WhirHash>(
-    coordinator: &Coordinator<'_>,
-    plan: Plan,
-    laid: Laid,
-    elf: &[u8],
-    opts: &ProofOptions,
-    format: &BlockFormat,
-    on_statement: StatementObserver<'_>,
-    on_group: GroupObserver<'_>,
-    stamps: &mut BlockStamps,
-    local_owned: Option<Owned<'_>>,
-) -> Result<BlockWhirProof<LocalArgues>, Error> {
-    prove_as::<H>(
-        coordinator,
-        plan,
-        laid,
-        elf,
-        opts,
-        format,
-        on_statement,
-        on_group,
-        stamps,
-        local_owned.map_or(OwnCommits::None, OwnCommits::Ready),
-        None,
-        None,
-        ReceiptPrep::default(),
-    )
-    .and_then(Proved::base)
-    .inspect_err(|_| mark_failed())
-}
-
-/// The coordinator's own commitments, for [`prove_as`]: none (a replica
-/// coordinator's), in hand, or still committing on their thread, joined
-/// once the receipts' preparation is done, just before its own slots are
-/// filled ([`RECEIPT_PREP_BESIDE`]).
+/// The coordinator's own commitments, for [`prove_as`]: in hand, or still
+/// committing on their thread, joined once the receipts' preparation is
+/// done, just before its own slots are filled ([`RECEIPT_PREP_BESIDE`]).
 enum OwnCommits<'a, 'f> {
-    None,
     Ready(Owned<'a>),
     Pending(Box<dyn FnOnce() -> Result<Owned<'a>, Error> + 'f>),
 }
@@ -1884,14 +1705,12 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
     elf: &[u8],
     opts: &ProofOptions,
     format: &BlockFormat,
-    on_statement: StatementObserver<'_>,
-    on_group: GroupObserver<'_>,
     stamps: &mut BlockStamps,
     own_commits: OwnCommits<'_, '_>,
     prepared_frame: Option<PreparedFrame<H>>,
     own_leaf: Option<Assigned<'_>>,
     receipt_prep: ReceiptPrep,
-) -> Result<Proved, Error> {
+) -> Result<RangeLevels, Error> {
     let begin = Instant::now();
     let clock = coordinator.clock;
     let Coordinator {
@@ -2023,11 +1842,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
         at += size;
     }
     let mut slots: Vec<_> = plan.owners.iter().map(|_| Slot::Assigned).collect();
-    let mut witnesses = vec![false; peers.len()];
     let mut receipts_from = vec![false; peers.len()];
-    let expected_witness = matches!(own_commits, OwnCommits::None)
-        .then(|| plan.witness_digest())
-        .transpose()?;
     let check_owner = |id, group, digest| {
         if plan.owners.get(group) != Some(&id) || descriptors.get(group) != Some(&digest) {
             return Err(wire::invalid(
@@ -2036,39 +1851,31 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
         }
         Ok(())
     };
-    // Under range levels a worker sends each receipt before Assign, under its
-    // group's index in its range: the plan places it. The seal reads the
-    // slots in the plan's order, whatever order the receipts arrive in.
-    let by_owner = coordinator.start.range_levels;
+    // A worker sends each receipt before Assign, under its group's index in
+    // its range: the plan places it. The seal reads the slots in the plan's
+    // order, whatever order the receipts arrive in.
     let mut places: Vec<Vec<usize>> = vec![Vec::new(); peers.len()];
-    if by_owner {
-        for (group, &owner) in plan.owners.iter().enumerate() {
-            if let Some(owned) = places.get_mut(owner) {
-                owned.push(group);
-            }
+    for (group, &owner) in plan.owners.iter().enumerate() {
+        if let Some(owned) = places.get_mut(owner) {
+            owned.push(group);
         }
     }
     let place = |id: usize, group: usize| -> WireResult<usize> {
-        if !by_owner {
-            return Ok(group);
-        }
         places
             .get(id)
             .and_then(|owned| owned.get(group))
             .copied()
             .ok_or_else(|| wire::invalid("group disagrees with authenticated assignment"))
     };
-    let assignment = rkyv::to_bytes::<rkyv::rancor::Error>(&plan).map_err(fail)?;
     let local_owned = match own_commits {
-        OwnCommits::None => None,
-        OwnCommits::Ready(owned) => Some(owned),
+        OwnCommits::Ready(owned) => owned,
         OwnCommits::Pending(join) => {
             let owned = join()?;
             clock.mark("own-commits-joined");
-            Some(owned)
+            owned
         }
     };
-    for (group, committed) in local_owned.iter().flatten() {
+    for (group, committed) in &local_owned {
         let (_, roots, answers, prepared, _) = &shapes[*group];
         let receipt =
             committed.replica_receipt(prepared.map_or_else(Vec::new, |p| p.roots.to_vec()));
@@ -2092,19 +1899,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
     let held_order = ADMIT_ORDER.with(std::cell::Cell::get);
     #[cfg(test)]
     let mut held: Vec<(usize, Kind, AlignedVec)> = Vec::new();
-    let mut admit = |id: usize, kind: Kind, bytes: &AlignedVec| -> WireResult<()> {
-        if kind == Kind::Witness {
-            if witnesses[id] || expected_witness.is_none_or(|expected| bytes[..] != expected) {
-                return Err(wire::invalid(
-                    "replica witness digest disagrees with coordinator",
-                ));
-            }
-            witnesses[id] = true;
-            return Ok(());
-        }
-        if expected_witness.is_some() && !witnesses[id] {
-            return Err(wire::invalid("missing replica witness digest"));
-        }
+    let mut admit = |id: usize, _: Kind, bytes: &AlignedVec| -> WireResult<()> {
         let CommitReply {
             group,
             descriptor,
@@ -2135,12 +1930,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
     };
     commit
         .run(
-            |_, socket, deadline| {
-                if expected_witness.is_some() {
-                    socket.write_frame(deadline, Kind::Assign, attempt, &assignment)?;
-                }
-                Ok(())
-            },
+            |_, _, _| Ok(()),
             |id, kind, bytes| {
                 #[cfg(test)]
                 if held_order.is_some() {
@@ -2168,9 +1958,6 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
         }
     }
     clock.mark("receipts-received");
-    if expected_witness.is_some() && !witnesses.iter().all(|&received| received) {
-        return Err(fail("missing replica witness digest"));
-    }
     clock.mark("seal-start");
     let mut receipts = Vec::with_capacity(slots.len());
     for slot in &slots {
@@ -2180,7 +1967,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
         }
     }
     clock.mark("receipts-gathered");
-    let (roots, answers, bind, post) = {
+    let (bind, post) = {
         let sealed = SealedPlan {
             statement: plan.statement,
             groups: receipts,
@@ -2199,17 +1986,14 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
             }
             sealed
         };
-        let (roots, answers) = sealed.front();
         let mut post = H::sponge();
         let challenges = sealed.replay(&mut post);
         let digest = sealed.digest();
         #[cfg(test)]
         SEAL_DIGEST.with(|sealed| sealed.set(Some(digest)));
         (
-            roots,
-            answers,
             Bind {
-                leaf_statement: coordinator.start.range_levels.then(|| statement.to_owned()),
+                leaf_statement: Some(statement.to_owned()),
                 plan: sealed,
                 digest,
                 challenges,
@@ -2220,8 +2004,6 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
     clock.mark("seal-done");
     stamps.phase_a += begin.elapsed().as_secs_f64();
     stamps.prepared = (settled.len(), 0.0);
-    let mut statement_sent = false;
-    let begin = Instant::now();
     let sealed = rkyv::to_bytes::<rkyv::rancor::Error>(&bind).map_err(fail)?;
     clock.mark("bind-encode-done");
     let local_post = post.clone();
@@ -2234,8 +2016,8 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
             parts,
         };
         let mut replies = Vec::new();
-        if range::owner_groups() && coordinator.start.cuts.is_some() {
-            let owned = local_owned.unwrap_or_default();
+        if range::owner_groups() {
+            let owned = local_owned;
             let borrowed: Vec<_> = prepared
                 .iter()
                 .map(|p| multilinear::stacking::borrow(&p.columns))
@@ -2295,7 +2077,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
             }
             return Ok(replies);
         }
-        for (group, committed) in local_owned.into_iter().flatten() {
+        for (group, committed) in local_owned {
             let opened = Instant::now();
             let start = shapes[group].0.start;
             let prepared = prepared.iter().find(|p| p.group == group);
@@ -2338,198 +2120,65 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
         clock.mark("base-openings-end");
         Ok::<_, Error>(replies)
     };
-    if coordinator.start.range_levels {
-        let (map, owners) = LeafMap::from_owners(&plan.owners, peers.len() + 1).map_err(fail)?;
-        let early_deadline = if setting("LAMBDA_VM_CLUSTER_EARLY_BIND").as_deref() != Some("0") {
-            let deadline = Instant::now() + topology.open;
-            std::thread::scope(|scope| {
-                let sealed = &sealed;
-                let writers: Vec<_> = peers
-                    .iter()
-                    .enumerate()
-                    .map(|(id, peer)| {
-                        scope.spawn(move || {
-                            peer.write_frame(deadline, Kind::Bind, attempt, sealed)
-                                .map_err(fail)?;
-                            clock.mark(format_args!("bind-sent-W{id}"));
-                            Ok::<_, Error>(())
-                        })
+    let (map, owners) = LeafMap::from_owners(&plan.owners, peers.len() + 1).map_err(fail)?;
+    let early_deadline = if setting("LAMBDA_VM_CLUSTER_EARLY_BIND").as_deref() != Some("0") {
+        let deadline = Instant::now() + topology.open;
+        std::thread::scope(|scope| {
+            let sealed = &sealed;
+            let writers: Vec<_> = peers
+                .iter()
+                .enumerate()
+                .map(|(id, peer)| {
+                    scope.spawn(move || {
+                        peer.write_frame(deadline, Kind::Bind, attempt, sealed)
+                            .map_err(fail)?;
+                        clock.mark(format_args!("bind-sent-W{id}"));
+                        Ok::<_, Error>(())
                     })
-                    .collect();
-                for writer in writers {
-                    writer.join().map_err(|_| fail("Bind writer panicked"))??;
-                }
-                Ok::<_, Error>(())
-            })?;
-            Some(deadline)
-        } else {
-            None
-        };
-        let derive_plan = || {
-            let plan = cluster_levels::cluster_plan(
-                elf,
-                opts,
-                format,
-                statement,
-                Some(&prepared_roots),
-                map.as_ref(),
-            )
-            .map_err(fail)?;
-            mark_plan_done(clock);
-            Ok(plan)
-        };
-        let mut join_level = None;
-        let (proof, points, wrap_plan) = open_levels(
-            coordinator,
-            derive_plan,
-            &owners,
-            &bind,
-            &sealed,
-            early_deadline,
-            |tx| open_local(local_post, Some(&tx)).map(drop),
-            own_leaf,
-            &mut join_level,
-        )?;
-        return Ok(Proved::Levels((
-            statement.to_owned(),
-            map,
-            proof,
-            points,
-            join_level,
-            wrap_plan,
-        )));
-    }
-    let open = Phase {
-        name: "open",
-        reply: Kind::Result,
-        end: Kind::OpenedAll,
-        duration: topology.open,
-        peers,
-        attempt,
+                })
+                .collect();
+            for writer in writers {
+                writer.join().map_err(|_| fail("Bind writer panicked"))??;
+            }
+            Ok::<_, Error>(())
+        })?;
+        Some(deadline)
+    } else {
+        None
     };
-    let mut completed = vec![0; peers.len()];
-    let mut result_bytes = 0;
-    let mut admit = |id, reply: GroupReply| -> WireResult<()> {
-        let GroupReply {
-            group,
-            descriptor,
-            plan,
-            parts,
-        } = reply;
-        check_owner(id, group, descriptor)?;
-        let Slot::Committed(receipt) = &slots[group] else {
-            return Err(wire::invalid("duplicate or uncommitted group result"));
-        };
-        let (range, _, _, prepared, shape) = &shapes[group];
-        if plan != bind.digest || !shape.check(&parts) {
-            return Err(wire::invalid(
-                "result disagrees with sealed plan or proof shape",
-            ));
-        }
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            replica::verify_group::<F, E, _, H>(
-                group,
-                receipt,
-                &parts,
-                &statements[range.clone()],
-                range.start,
-                *prepared,
-                &frame.stack_layouts[group],
-                &frame.domains[group],
-                &frame.config,
-                &post,
-                &bind.challenges,
-                buses,
-            )
-        }))
-        .map_err(|_| {
-            wire::invalid(format!(
-                "group {group} verification failed on malformed data"
-            ))
-        })?
-        .map_err(|e| wire::invalid(format!("group {group} verification: {e:?}")))?;
-        if !statement_sent {
-            // Avoid starting speculative recursion if the opening phase
-            // fails before delivering a group.
-            on_statement(statement, &prepared_roots);
-            statement_sent = true;
-        }
-        on_group(parts.view(group, &roots, &answers));
-        slots[group] = Slot::Opened(parts);
-        if let Some(count) = completed.get_mut(id) {
-            *count += 1;
-        }
-        Ok(())
+    let derive_plan = || {
+        let plan = cluster_levels::cluster_plan(
+            elf,
+            opts,
+            format,
+            statement,
+            Some(&prepared_roots),
+            map.as_ref(),
+        )
+        .map_err(fail)?;
+        mark_plan_done(clock);
+        Ok(plan)
     };
-    let local = std::thread::scope(|scope| {
-        let local = scope.spawn(move || open_local(local_post, None));
-        let remote = open
-            .run(
-                |id, socket, deadline| {
-                    socket.write_frame(deadline, Kind::Bind, attempt, &sealed)?;
-                    clock.mark(format_args!("bind-sent-W{id}"));
-                    Ok(())
-                },
-                |id, _, bytes| {
-                    result_bytes += bytes.len();
-                    if result_bytes > 512 << 20 {
-                        return Err(wire::invalid("attempt exceeds result byte budget"));
-                    }
-                    admit(id, wire::decode(bytes)?)
-                },
-            )
-            .map_err(fail);
-        remote?;
-        local
-            .join()
-            .map_err(|_| fail("coordinator opening thread panicked"))?
-    })?;
-    for reply in local {
-        admit(peers.len(), reply).map_err(fail)?;
-    }
-    let mut tables = Vec::new();
-    let mut columns = Vec::new();
-    let mut argues = Vec::new();
-    let mut openings = Vec::new();
-    let mut local = Vec::new();
-    for slot in slots {
-        let Slot::Opened(parts) = slot else {
-            return Err(fail("missing opening"));
-        };
-        tables.extend(parts.tables);
-        columns.push(parts.opening);
-        argues.extend(parts.argue);
-        openings.extend(parts.prepared);
-        if format.local_lookups() {
-            local.push(parts.local.unwrap_or_default());
-        }
-    }
-    finish_peers(coordinator);
-    eprintln!("BLOCK CLUSTER TCP: completed groups by worker {completed:?}");
-    stamps.phase_b = begin.elapsed().as_secs_f64();
-    stamps.tables = laid.shapes.len();
-    stamps.cells = laid.shapes.iter().map(|&(width, n)| width << n).sum();
-    Ok(Proved::Base(BlockWhirProof {
-        proof: MultiProof {
-            roots,
-            tables,
-            columns,
-            preprocessed: None,
-        },
-        table_num_vars,
-        runtime_page_ranges: laid.runtime_page_ranges,
-        table_counts: laid.table_counts,
-        public_output: laid.public_output,
-        num_private_input_pages: laid.num_private_input_pages,
-        groups: laid.groups,
-        prepared: openings,
-        argues,
-        commit_ood: answers,
-        fused_memory: laid.fused_memory,
-        word_memory: laid.word_memory,
-        call_tables: laid.call_tables,
-        local,
-    }))
+    let mut join_level = None;
+    let (proof, points, wrap_plan) = open_levels(
+        coordinator,
+        derive_plan,
+        &owners,
+        &bind,
+        &sealed,
+        early_deadline,
+        |tx| open_local(local_post, Some(&tx)).map(drop),
+        own_leaf,
+        &mut join_level,
+    )?;
+    Ok((
+        statement.to_owned(),
+        map,
+        proof,
+        points,
+        join_level,
+        wrap_plan,
+    ))
 }
 
 fn finish_peers(coordinator: &Coordinator<'_>) {
@@ -3050,11 +2699,7 @@ fn open_levels(
         coordinator.peers.iter().map(|_| None).collect();
     let mut received_artifacts = vec![None; coordinator.peers.len()];
     let last = LastLevel::pinned();
-    let join_format = cluster_levels::JoinFormat::compression(
-        coordinator
-            .compression
-            .ok_or_else(|| fail("a range join needs a compression profile"))?,
-    );
+    let join_format = cluster_levels::JoinFormat::compression(coordinator.compression);
     enum Local {
         Closed(WlfmProof),
         Leaf(Box<(WlfmChild, WlfmProof)>),
@@ -3562,12 +3207,10 @@ pub(in crate::block_whir) struct Worker<'a> {
     attempt: Attempt,
     id: usize,
     machines: usize,
-    range_levels: bool,
     cards: Vec<usize>,
     commit_deadline: Instant,
     open: Duration,
     startup: Duration,
-    stream_base: Mutex<mpsc::Receiver<WireResult<usize>>>,
     bind: Mutex<mpsc::Receiver<WireResult<AlignedVec>>>,
     finished: Mutex<mpsc::Receiver<WireResult<()>>>,
     cancelled: &'a AtomicBool,
@@ -3634,18 +3277,6 @@ impl Drop for BindRootsOnDrop<'_> {
 }
 
 impl Worker<'_> {
-    pub fn card(&self, plan: &Plan, group: usize) -> usize {
-        let placed = plan.owners[..group]
-            .iter()
-            .filter(|&&id| id == self.id)
-            .count();
-        self.cards[placed % self.cards.len()]
-    }
-
-    pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed);
-    }
-
     /// Sends this range's counts (`when` names the point, for the log).
     pub(super) fn send_counts(
         &self,
@@ -3687,15 +3318,6 @@ impl Worker<'_> {
             .map_err(fail)
     }
 
-    pub fn stream_base(&self) -> Result<usize, Error> {
-        self.stream_base
-            .lock()
-            .unwrap()
-            .recv_timeout(wire::remaining(self.commit_deadline).map_err(fail)?)
-            .map_err(fail)?
-            .map_err(fail)
-    }
-
     pub fn owner_card(&self) -> Option<usize> {
         (self.cards.len() == 1).then(|| self.cards[0])
     }
@@ -3710,18 +3332,6 @@ impl Worker<'_> {
         }
         wire::remaining(self.commit_deadline).map_err(fail)?;
         Ok(())
-    }
-
-    pub fn open<H: multilinear::whir_hash::WhirHash>(
-        &self,
-        plan: &Plan,
-        owned: Owned<'_>,
-        witness: Option<Digest32>,
-        prepared: Vec<PreparedColumns>,
-        groups: &[Vec<u32>],
-        config: &multilinear::whir_chain::ChainConfig,
-    ) -> Result<(), Error> {
-        self.open_as::<H>(plan, owned, witness, prepared, groups, config, None, None)
     }
 
     fn leaf_plan(
@@ -3744,84 +3354,6 @@ impl Worker<'_> {
                 .map_err(fail)?;
         mark_plan_done(self.clock);
         Ok((plan, leaf))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn open_as<H: multilinear::whir_hash::WhirHash>(
-        &self,
-        plan: &Plan,
-        owned: Owned<'_>,
-        witness: Option<Digest32>,
-        prepared: Vec<PreparedColumns>,
-        groups: &[Vec<u32>],
-        config: &multilinear::whir_chain::ChainConfig,
-        level_inputs: Option<(&[u8], &ProofOptions, &BlockFormat)>,
-        assigned_leaf: Option<Assigned<'_>>,
-    ) -> Result<(), Error> {
-        let private = self.send_receipts::<H>(plan, owned, witness, prepared, groups, config)?;
-        self.open_sent::<H>(plan, private, groups, config, level_inputs, assigned_leaf)
-    }
-
-    /// Each owned group's receipt to the coordinator under its place in
-    /// `plan`, its prepared stack committed first when it has one; then
-    /// [`Kind::CommittedAll`].
-    fn send_receipts<'b, H: multilinear::whir_hash::WhirHash>(
-        &self,
-        plan: &Plan,
-        owned: Owned<'b>,
-        witness: Option<Digest32>,
-        prepared: Vec<PreparedColumns>,
-        groups: &[Vec<u32>],
-        config: &multilinear::whir_chain::ChainConfig,
-    ) -> Result<Vec<SentGroup<'b, H>>, Error> {
-        let mut stacks = group_stacks(prepared, groups)?.into_iter().peekable();
-        let mut private = Vec::with_capacity(owned.len());
-        self.commit_faults(self.card(plan, 0));
-        if let Some(witness) = witness {
-            #[cfg(test)]
-            let witness = if bypass_witness() {
-                plan.witness_digest()?
-            } else if fault_is("witness-reply") {
-                let mut digest = witness;
-                digest[0] ^= 1;
-                digest
-            } else {
-                witness
-            };
-            self.socket
-                .write_frame(self.commit_deadline, Kind::Witness, self.attempt, &witness)
-                .map_err(fail)?;
-        }
-        for (group, committed) in owned {
-            self.check_cancelled()?;
-            while stacks.peek().is_some_and(|stack| stack.group < group) {
-                stacks.next();
-            }
-            let card = self.card(plan, group);
-            let prepared = if stacks.peek().is_some_and(|stack| stack.group == group) {
-                let stack = stacks.next().unwrap();
-                Some(
-                    multilinear::gpu::on_indexed_card(card, false, || {
-                        commit_group::<H>(stack, config)
-                    })
-                    .map_err(Error::from)?,
-                )
-            } else {
-                None
-            };
-            let receipt = committed
-                .replica_receipt(prepared.as_ref().map_or_else(Vec::new, |p| p.roots.clone()));
-            let descriptor = descriptor(plan, group).map_err(fail)?;
-            let (reply, _) = self.send_receipt(CommitReply {
-                group,
-                descriptor,
-                receipt,
-            })?;
-            private.push((committed, prepared, card, reply));
-        }
-        drop(stacks);
-        self.receipts_sent()?;
-        Ok(private)
     }
 
     /// A test's faults before a worker's first receipt, on `card`.
@@ -4475,11 +4007,6 @@ pub(crate) fn fault_is(name: &str) -> bool {
 }
 
 #[cfg(test)]
-pub(in crate::block_whir) fn bypass_witness() -> bool {
-    fault_is("global-balance") || fault_is("group-verification")
-}
-
-#[cfg(test)]
 pub(in crate::block_whir) fn fault_pause(name: &str) {
     if fault_is(name) {
         eprintln!("CLUSTER TEST READY {name}");
@@ -4557,9 +4084,7 @@ pub fn serve_attempts(
     }
     check_memory_format(format)?;
     refuse_unprovable(format)?;
-    if topology.range_cuts().is_some() {
-        lock_block_pool();
-    }
+    lock_block_pool();
     let listener = TcpListener::bind(endpoint.address).map_err(fail)?;
     let context = topology.context(id, &profile(opts, format)).map_err(fail)?;
     listener.set_nonblocking(true).map_err(fail)?;
@@ -4626,13 +4151,8 @@ fn serve_attempt(
     let (attempt, kind, bytes) = reader
         .receive(deadline, None, &[Kind::Start, Kind::StandDown])
         .map_err(fail)?;
-    let clock = if topology.cuts.is_some() {
-        let clock = Clock::new(Instant::now(), attempt, Some(id));
-        clock.mark("attempt-start");
-        clock
-    } else {
-        Clock::default()
-    };
+    let clock = Clock::new(Instant::now(), attempt, Some(id));
+    clock.mark("attempt-start");
     // [`ALONE`]: the coordinator proves this block alone; the attempt ends.
     if kind == Kind::StandDown {
         clock.mark("stood-down");
@@ -4643,34 +4163,21 @@ fn serve_attempt(
         .inspect_err(|error| report_error(socket, attempt, error))?;
     let settings: Arc<[_]> = start.settings.into();
     let options = &start.options;
-    if start.range_levels && (start.cuts.is_none() || format.zf.base != BaseFormat::B3_WHIR) {
+    if format.zf.base != BaseFormat::B3_WHIR {
         return Err(fail("range-owned levels require a BLAKE3 range topology"));
     }
     if start.cuts != topology.cuts {
         return Err(fail("Start range list disagrees with topology"));
     }
     clock.mark("input-checked");
-    let assignment_deadline = Instant::now() + topology.commit;
-    let plan = if start.cuts.is_none() {
-        let (_, _, assignment) = reader
-            .receive(assignment_deadline, Some(attempt), &[Kind::Assign])
-            .map_err(fail)?;
-        Some(decode_assignment(&assignment, topology, format)?)
-    } else {
-        None
-    };
-    // Replica workers have a separate assignment wait. Range workers
-    // execute from Start, so their build uses the original deadline.
-    let commit_deadline = if start.cuts.is_some() {
-        assignment_deadline
-    } else {
-        Instant::now() + topology.commit
-    };
+    // A range worker executes from Start, so its build takes the commit
+    // deadline from here.
+    let commit_deadline = Instant::now() + topology.commit;
     let cancelled = AtomicBool::new(false);
     // `windows auto` / `windows staged`: the count pass starts now, with the
     // input just received and checked ([`EarlyPass`]), under the
     // coordinator's forwarded stack words.
-    let auto = start.cuts.as_ref().is_some_and(|cuts| cuts.is_empty());
+    let auto = start.cuts.is_empty();
     let early_late = range::LateCut::new(commit_deadline);
     let early_stack = with_settings(Some(settings.clone()), super::cut::Stack::current);
     // Loaded once, for the count pass and the range.
@@ -4705,36 +4212,18 @@ fn serve_attempt(
         let (watchdog, deadlines) = mpsc::channel();
         scope.spawn(|| watch_deadline(socket, &cancelled, deadlines, "commit", commit_deadline));
         let (atx, assign) = mpsc::sync_channel(1);
-        let (base_tx, stream_base) = mpsc::sync_channel(1);
-        let is_range = start.cuts.is_some();
-        // Range levels label each group by owner: no base is relayed.
-        let relayed_base = is_range && !start.range_levels;
         let (btx, bind) = mpsc::sync_channel(1);
         let (ftx, finished) = mpsc::sync_channel(1);
         let cancelled = &cancelled;
         scope.spawn(move || {
-            if relayed_base {
-                let base = reader
-                    .receive(commit_deadline, Some(attempt), &[Kind::IndexBase])
-                    .and_then(|(_, _, bytes)| group_count(&bytes, format.max_groups));
-                if base.is_err() {
-                    cancelled.store(true, Ordering::Relaxed);
-                }
-                if base_tx.send(base).is_err() || cancelled.load(Ordering::Relaxed) {
-                    return;
-                }
+            let message = reader
+                .receive(commit_deadline, Some(attempt), &[Kind::Assign])
+                .map(|(_, _, bytes)| bytes);
+            if message.is_err() {
+                cancelled.store(true, Ordering::Relaxed);
             }
-            drop(base_tx);
-            if is_range {
-                let message = reader
-                    .receive(commit_deadline, Some(attempt), &[Kind::Assign])
-                    .map(|(_, _, bytes)| bytes);
-                if message.is_err() {
-                    cancelled.store(true, Ordering::Relaxed);
-                }
-                if atx.send(message).is_err() || cancelled.load(Ordering::Relaxed) {
-                    return;
-                }
+            if atx.send(message).is_err() || cancelled.load(Ordering::Relaxed) {
+                return;
             }
             let message = reader
                 .receive(
@@ -4772,12 +4261,10 @@ fn serve_attempt(
                 attempt,
                 id,
                 machines: topology.workers() + 1,
-                range_levels: start.range_levels,
                 cards,
                 commit_deadline,
                 open: topology.open,
                 startup: topology.startup,
-                stream_base: Mutex::new(stream_base),
                 bind: Mutex::new(bind),
                 finished: Mutex::new(finished),
                 cancelled,
@@ -4792,35 +4279,21 @@ fn serve_attempt(
             } else {
                 trace_seed
             };
-            if let Some(cuts) = &start.cuts {
-                return serve_range(
-                    &worker, cuts, assign, topology, &program, &elf, &inputs, window, trace_seed,
-                    opts, format, options, early,
-                );
-            }
-            let mut airs = HostAirs::new(opts, format, options);
-            airs.stream.trace_seed = Some(trace_seed);
-            prove_streamed_on_host(
+            serve_range(
+                &worker,
+                &start.cuts,
+                assign,
+                topology,
                 &program,
                 &elf,
                 &inputs,
                 window,
+                trace_seed,
                 opts,
                 format,
                 options,
-                &Deviations::default(),
-                Pass::Worker {
-                    id,
-                    plan: plan.as_ref().expect("replica assignment"),
-                    tcp: Some(&worker),
-                },
-                &airs,
-                &|_, _| {},
-                None,
-                &|_| {},
-                &mut BlockStamps::default(),
+                early,
             )
-            .map(|_| ())
         };
         let result = with_settings(Some(settings), run);
         if let Err(error) = &result {
@@ -4833,42 +4306,6 @@ fn serve_attempt(
         return Err(fail("worker attempt cancelled"));
     }
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(in crate::block_whir) fn prove_ranges(
-    coordinator: &Coordinator<'_>,
-    cuts: &[usize],
-    program: &Elf,
-    elf: &[u8],
-    input: &[u8],
-    window: usize,
-    opts: &ProofOptions,
-    format: &BlockFormat,
-    options: &BlockOptions,
-    on_statement: StatementObserver<'_>,
-    on_group: GroupObserver<'_>,
-    stamps: &mut BlockStamps,
-) -> Result<BlockWhirProof<LocalArgues>, Error> {
-    prove_ranges_as(
-        coordinator,
-        cuts,
-        program,
-        elf,
-        input,
-        window,
-        opts,
-        format,
-        options,
-        on_statement,
-        on_group,
-        stamps,
-        None,
-    )
-    .and_then(Proved::base)
-    // Build-phase frames are read on spawned threads, so their own marks are
-    // lost; any error leaving the attempt marks it on the proving thread.
-    .inspect_err(|_| mark_failed())
 }
 
 /// The count pass of `windows auto` / `windows staged` started ahead of its
@@ -4948,9 +4385,7 @@ pub(crate) fn prove_range_levels<A>(
     compression: ProofCompression,
     alone: impl FnOnce(Clock) -> Result<A, String>,
 ) -> Result<RangeRun<A>, String> {
-    let cuts = topology
-        .range_cuts()
-        .ok_or("range levels require a windows list")?;
+    let cuts = topology.range_cuts();
     if topology.workers() >= cluster_levels::MAX_CLUSTER_LEAVES {
         return Err("range topology exceeds the leaf cap".into());
     }
@@ -4986,11 +4421,19 @@ pub(crate) fn prove_range_levels<A>(
             })
         };
         let start = move |on_checked: &mut dyn FnMut(Clock)| {
-            Coordinator::start_as(
-                topology, elf, input, opts, format, options, true, on_checked, rule,
+            Coordinator::start(
+                topology,
+                elf,
+                input,
+                opts,
+                format,
+                options,
+                compression,
+                on_checked,
+                rule,
             )
         };
-        let (mut coordinator, early) = match rule {
+        let (coordinator, early) = match rule {
             None => {
                 let mut early = None;
                 let coordinator = start(&mut |clock| {
@@ -5048,7 +4491,6 @@ pub(crate) fn prove_range_levels<A>(
                 }
             }
         };
-        coordinator.compression = Some(compression);
         let _close = CloseOnDrop(&coordinator.peers);
         let beside = coordinator.start.input_shipped && input_beside();
         let result = std::thread::scope(|scope| {
@@ -5067,8 +4509,6 @@ pub(crate) fn prove_range_levels<A>(
                 opts,
                 format,
                 options,
-                &|_, _| {},
-                &|_| {},
                 &mut BlockStamps::default(),
                 early,
             );
@@ -5080,10 +4520,7 @@ pub(crate) fn prove_range_levels<A>(
             result
         })
         .map_err(|e| e.to_string())?;
-        match result {
-            Proved::Levels(proof) => Ok(RangeRun::Levels(proof, coordinator.clock)),
-            Proved::Base(_) => Err("range levels produced a base proof".into()),
-        }
+        Ok(RangeRun::Levels(result, coordinator.clock))
     })
 }
 
@@ -5098,11 +4535,9 @@ fn prove_ranges_as(
     opts: &ProofOptions,
     format: &BlockFormat,
     options: &BlockOptions,
-    on_statement: StatementObserver<'_>,
-    on_group: GroupObserver<'_>,
     stamps: &mut BlockStamps,
     early: Option<EarlyPass<'_>>,
-) -> Result<Proved, Error> {
+) -> Result<RangeLevels, Error> {
     crate::block_whir::checked_base(&format.zf.base)?;
     prove_ranges_with::<BlockWhirHash>(
         coordinator,
@@ -5114,8 +4549,6 @@ fn prove_ranges_as(
         opts,
         format,
         options,
-        on_statement,
-        on_group,
         stamps,
         early,
     )
@@ -5257,13 +4690,11 @@ fn range_metas(
 
 type RangeReader<'scope> =
     std::thread::ScopedJoinHandle<'scope, Result<(usize, range::Counts), Error>>;
-type IndexRelay<'scope> = std::thread::ScopedJoinHandle<'scope, Result<(), Error>>;
 
-/// Every range reader, then the index relay: each worker's range `(end,
-/// counts)` in range order; the attempt's first failure if any.
+/// Every range reader: each worker's range `(end, counts)` in range order;
+/// the attempt's first failure if any.
 fn join_readers(
     readers: Vec<RangeReader<'_>>,
-    relay: Option<IndexRelay<'_>>,
     failure: &OnceLock<String>,
     clock: Clock,
 ) -> Result<Vec<(usize, range::Counts)>, Error> {
@@ -5271,16 +4702,10 @@ fn join_readers(
         .into_iter()
         .map(|reader| reader.join().map_err(|_| fail("range reader panicked"))?)
         .collect::<Result<Vec<_>, Error>>();
-    let relayed = relay
-        .map(|relay| relay.join())
-        .transpose()
-        .map_err(|_| fail("range index relay panicked"))?
-        .unwrap_or(Ok(()));
     if let Some(cause) = failure.get() {
         return Err(Error::Prover(cause.clone()));
     }
     clock.mark("range-readers-done");
-    relayed?;
     remote
 }
 
@@ -5292,16 +4717,8 @@ enum Chain<'scope, 'a> {
 }
 
 /// The coordinator's commitments under their labels, each moved to its
-/// group's place in the plan when labelled by owner.
-fn to_places<'a>(
-    local: Owned<'a>,
-    labels: &[usize],
-    places: &[usize],
-    by_owner: bool,
-) -> Result<Owned<'a>, Error> {
-    if !by_owner {
-        return Ok(local);
-    }
+/// group's place in the plan.
+fn to_places<'a>(local: Owned<'a>, labels: &[usize], places: &[usize]) -> Result<Owned<'a>, Error> {
     if !local
         .iter()
         .map(|&(label, _)| label)
@@ -5332,11 +4749,9 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
     opts: &ProofOptions,
     format: &BlockFormat,
     options: &BlockOptions,
-    on_statement: StatementObserver<'_>,
-    on_group: GroupObserver<'_>,
     stamps: &mut BlockStamps,
     early: Option<EarlyPass<'_>>,
-) -> Result<Proved, Error> {
+) -> Result<RangeLevels, Error> {
     let start = Instant::now();
     let clock = coordinator.clock;
     set_up_card();
@@ -5345,9 +4760,8 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
     // count pass places while its prefix runs ([`range::LateCut`]).
     let auto = cuts.is_empty();
     let deadline = coordinator.commit_deadline;
-    let (local_base, base_rx) = mpsc::sync_channel(1);
-    // The first failure of a reader, the index relay or the coordinator's own
-    // build cancels the others: the peers are closed and the build stops at
+    // The first failure of a reader or the coordinator's own build cancels
+    // the others: the peers are closed and the build stops at
     // its next window or streamed group.
     let failure = OnceLock::new();
     let cancel = |error: &Error| {
@@ -5368,21 +4782,15 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
             .map_or(error, |cause| Error::Prover(cause.clone()))
     };
     // Range levels label each group by owner: the coordinator commits its
-    // streamed groups as they close, with no base to wait for. The base alone
-    // keeps the default format's labels, each group's place in the block.
-    let by_owner = coordinator.start.range_levels;
+    // streamed groups as they close, with no base to wait for.
     let job = if auto {
         range::Job::last_late(id, range::LateCut::new(deadline))
     } else {
         range::Job::new(cuts, id, None)
     }
-    .with_clock(clock);
-    let job = if by_owner {
-        job.with_owner_labels(cuts, window)
-            .with_own_commits(&failure)
-    } else {
-        job.with_stream_base(base_rx, deadline, &failure)
-    };
+    .with_clock(clock)
+    .with_owner_labels(cuts, window)
+    .with_own_commits(&failure);
     let airs = range::airs(
         &job,
         window,
@@ -5395,16 +4803,16 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
     let count_kinds = count_kinds(setting(COMPACT_COUNTS).as_deref() == Some("1"));
     let counts_at_finish = setting(COUNTS_AT_FINISH).as_deref() == Some("1");
     let early_commits = setting("LAMBDA_VM_CLUSTER_EARLY_COMMITS").as_deref() != Some("0");
-    let tail = TailWords::read(by_owner && early_commits);
+    let tail = TailWords::read(early_commits);
     // The stack words the cut's weights must match, read on this thread.
     let cut_stack = super::cut::Stack::current();
     // The commit-time config is shape-independent, just as it is for the
     // streamed groups. Global witnesses wait for every range's counts.
     let config = format.chain_config(&[]);
     let prepared_beside =
-        by_owner && setting("LAMBDA_VM_CLUSTER_PREPARED_ROOTS_BESIDE").as_deref() == Some("1");
+        setting("LAMBDA_VM_CLUSTER_PREPARED_ROOTS_BESIDE").as_deref() == Some("1");
     let receipt_prep = ReceiptPrep {
-        on_card: by_owner && setting(PREPARED_ON_OWN_CARD).as_deref() == Some("1"),
+        on_card: setting(PREPARED_ON_OWN_CARD).as_deref() == Some("1"),
         beside: tail.receipt_prep_beside,
     };
     let derive = |laid: &Laid| {
@@ -5460,7 +4868,6 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
                 placed
             })
         });
-        let (stream_tx, stream_rx) = mpsc::channel();
         // Each reader hands its range's description over as it arrives
         // (`RangeReady`), then reads the range's counts.
         let (meta_tx, meta_rx) = mpsc::channel();
@@ -5469,7 +4876,6 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
             .iter()
             .enumerate()
             .map(|(id, peer)| {
-                let stream_tx = stream_tx.clone();
                 let meta_tx = meta_tx.clone();
                 scope.spawn(move || {
                     let read = || {
@@ -5496,7 +4902,6 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
                         let bytes = next(&mut reader, Kind::StreamClosed)?;
                         let streamed = group_count(&bytes, format.max_groups).map_err(fail)?;
                         clock.mark(format_args!("stream-closed-received-W{id}"));
-                        let _ = stream_tx.send((id, streamed));
                         let bytes = next(&mut reader, Kind::RangeReady)?;
                         clock.mark(format_args!("range-ready-received-W{id}"));
                         let metadata: range::Metadata = wire::decode(&bytes).map_err(fail)?;
@@ -5523,37 +4928,7 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
                 })
             })
             .collect();
-        drop(stream_tx);
         drop(meta_tx);
-        let relay = (!by_owner).then(|| {
-            scope.spawn(move || {
-                let relay = || {
-                    let mut seen = vec![None; id];
-                    let mut base = 0;
-                    for (next, route) in coordinator.peers.iter().enumerate() {
-                        route
-                            .write_frame(
-                                deadline,
-                                Kind::IndexBase,
-                                attempt,
-                                &(base as u64).to_le_bytes(),
-                            )
-                            .map_err(fail)?;
-                        while seen[next].is_none() {
-                            let (owner, count) = stream_rx
-                                .recv_timeout(wire::remaining(deadline).map_err(fail)?)
-                                .map_err(fail)?;
-                            seen[owner] = Some(count);
-                        }
-                        base += seen[next].take().unwrap();
-                        check_group_count(base, format.max_groups)?;
-                    }
-                    let _ = local_base.send(base);
-                    Ok::<_, Error>(())
-                };
-                relay().inspect_err(cancel)
-            })
-        });
         let terminal = with_settings(Some(coordinator.settings()), || {
             range::build(
                 &job, &airs, program, elf, input, window, opts, format, options,
@@ -5596,7 +4971,7 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
             .map_err(stop)?;
         // [`ASSIGN_AT_RANGE_READY`]: the plan once every range is described,
         // the counts after; otherwise both once every reader is done.
-        let mut readers = Some((readers, relay));
+        let mut readers = Some(readers);
         let (mut metas, mut counts) = if tail.assign_at_range_ready {
             clock.mark("wait-range-metas");
             let metas = range_metas(&meta_rx, id, deadline);
@@ -5610,8 +4985,8 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
             (metas, None)
         } else {
             clock.mark("wait-range-readers");
-            let (readers, relay) = readers.take().expect("the readers");
-            let counts = join_readers(readers, relay, &failure, clock)?;
+            let readers = readers.take().expect("the readers");
+            let counts = join_readers(readers, &failure, clock)?;
             let metas =
                 range_metas(&meta_rx, id, deadline).ok_or_else(|| fail("missing range receipt"))?;
             (metas, Some(counts))
@@ -5641,13 +5016,13 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
                 "streamed group count exceeds the range's groups",
             )));
         }
-        let indices: Vec<_> = range::order(&metas, by_owner)
+        let indices: Vec<_> = range::order(&metas, true)
             .into_iter()
             .enumerate()
             .filter_map(|(index, (owner, _))| (owner == id).then_some(index))
             .collect();
-        // Each of the coordinator's groups is committed under its label: by
-        // owner, its leaf and its index in the range; otherwise its place.
+        // Each of the coordinator's groups is committed under its label by
+        // owner: its leaf and its index in the range.
         let (labels, chain, globals) = match early {
             Some((labels, chain, globals)) => {
                 if labels.len() != indices.len() {
@@ -5658,14 +5033,10 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
                 (labels, chain, globals)
             }
             None => {
-                let labels = if by_owner {
-                    (0..indices.len())
-                        .map(|k| job.owner_label(k))
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(early_error)?
-                } else {
-                    indices.clone()
-                };
+                let labels = (0..indices.len())
+                    .map(|k| job.owner_label(k))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(early_error)?;
                 let (chain, globals) =
                     own_chain(&mut terminal, &labels, streamed).map_err(early_error)?;
                 let globals_rx = global_rx.take().expect("one commit chain");
@@ -5681,13 +5052,8 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
             }
         };
         #[cfg(test)]
-        if by_owner {
-            OWNER_LABELS.with(|owned| owned.borrow_mut().push((id, labels.clone())));
-        }
-        let own_leaf = by_owner
-            .then(|| job.owner_leaf())
-            .transpose()
-            .map_err(early_error)?;
+        OWNER_LABELS.with(|owned| owned.borrow_mut().push((id, labels.clone())));
+        let own_leaf = Some(job.owner_leaf().map_err(early_error)?);
         let places = indices.clone();
         let mut globals = Some((globals, global_tx));
         if let Some(counts) = counts.take() {
@@ -5698,11 +5064,11 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
         // beside the plan.
         let failure = &failure;
         let counts_thread = (tail.global_commits_at_counts && readers.is_some()).then(|| {
-            let (readers, relay) = readers.take().expect("the readers");
+            let readers = readers.take().expect("the readers");
             let (globals, global_tx) = globals.take().expect("the global groups");
             let sha256_calls = sha256_calls.clone();
             scope.spawn(move || {
-                let counts = join_readers(readers, relay, failure, clock).inspect_err(cancel)?;
+                let counts = join_readers(readers, failure, clock).inspect_err(cancel)?;
                 add_counts_and_hand(globals, counts, global_tx, sha256_k, &sha256_calls)
                     .inspect_err(cancel)?;
                 clock.mark("range-counts-added");
@@ -5719,7 +5085,7 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
                 program,
                 opts,
                 format,
-                by_owner,
+                true,
             )?;
             if !plan
                 .owners
@@ -5739,9 +5105,7 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
                     ));
                 }
             }
-            let leaf_statement = (coordinator.start.range_levels
-                && setting(LEAF_AT_ASSIGN).as_deref() != Some("0"))
-            .then(|| {
+            let leaf_statement = (setting(LEAF_AT_ASSIGN).as_deref() != Some("0")).then(|| {
                 let heights: Vec<_> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
                 laid.statement(&heights).to_owned()
             });
@@ -5812,8 +5176,8 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
             (plan, None)
         };
         // [`ASSIGN_AT_RANGE_READY`] alone: the counts once Assign is out.
-        if let Some((readers, relay)) = readers.take() {
-            let counts = join_readers(readers, relay, failure, clock)?;
+        if let Some(readers) = readers.take() {
+            let counts = join_readers(readers, failure, clock)?;
             let (globals, global_tx) = globals.take().expect("the global groups");
             add_counts_and_hand(globals, counts, global_tx, sha256_k, &sha256_calls)?;
             clock.mark("range-counts-added");
@@ -5848,7 +5212,7 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
                     let own = own_leaf_chain(&laid, &plan, prepared.as_ref());
                     Ok::<_, Error>((local?, prepared, own))
                 })?;
-                let local = to_places(local, &labels, &places, by_owner)?;
+                let local = to_places(local, &labels, &places)?;
                 stamps.phase_a = start.elapsed().as_secs_f64();
                 return prove_as::<H>(
                     coordinator,
@@ -5857,8 +5221,6 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
                     elf,
                     opts,
                     format,
-                    on_statement,
-                    on_group,
                     stamps,
                     OwnCommits::Ready(local),
                     prepared,
@@ -5884,7 +5246,7 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
             let local = commits
                 .join()
                 .map_err(|_| fail("coordinator commits panicked"))??;
-            to_places(local, &labels, &places, by_owner)
+            to_places(local, &labels, &places)
         };
         // [`RECEIPT_PREP_BESIDE`]: the prepared roots and the receipts'
         // preparation now, in `prove_as`, the commits joined after them;
@@ -5908,8 +5270,6 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
             elf,
             opts,
             format,
-            on_statement,
-            on_group,
             stamps,
             own_commits,
             prepared,
@@ -5973,18 +5333,9 @@ fn group_count(bytes: &[u8], max: usize) -> WireResult<usize> {
         .ok_or_else(|| wire::invalid("group count exceeds block limit"))
 }
 
-fn decode_assignment(
-    bytes: &AlignedVec,
-    topology: &Topology,
-    format: &BlockFormat,
-) -> Result<Plan, Error> {
-    let plan: Plan = wire::decode(bytes).map_err(fail)?;
-    check_assignment(&plan, topology, format)?;
-    Ok(plan)
-}
-
 fn check_assignment(plan: &Plan, topology: &Topology, format: &BlockFormat) -> Result<(), Error> {
-    let owners = topology.workers() + usize::from(topology.cuts.is_some());
+    // Every worker and the coordinator own a range.
+    let owners = topology.workers() + 1;
     if plan.groups.is_empty()
         || plan.groups.len() > format.max_groups
         || plan.groups.len() != plan.owners.len()
@@ -6014,15 +5365,14 @@ fn serve_range(
     let clock = worker.clock;
     // `windows auto`: the first range starts at once and takes its end from
     // the count pass running beside it; a later range needs its start first.
-    // Range levels label each group by owner; the base alone by its place.
-    let owner = worker.range_levels;
+    // Range levels label each group by owner.
     // The coordinator's stack words, forwarded, read on this thread (the
     // settings are installed here, not on the pass's thread).
     let cut_stack = super::cut::Stack::current();
     let placed;
     let (job, late) = match (cuts.is_empty(), worker.id) {
         (false, _) => (
-            range::Job::new(cuts, worker.id, Some(worker)).labelled_by_owner(owner, cuts, window),
+            range::Job::new(cuts, worker.id, Some(worker)).with_owner_labels(cuts, window),
             false,
         ),
         (true, 0) => {
@@ -6032,7 +5382,7 @@ fn serve_range(
             let end = range::LateCut::new(worker.commit_deadline);
             end.set_lower(1);
             (
-                range::Job::first_late(Some(worker), end).labelled_by_owner(owner, &[], window),
+                range::Job::first_late(Some(worker), end).with_owner_labels(&[], window),
                 true,
             )
         }
@@ -6053,8 +5403,7 @@ fn serve_range(
                 }
             };
             (
-                range::Job::new(&placed, id, Some(worker))
-                    .labelled_by_owner(owner, &placed, window),
+                range::Job::new(&placed, id, Some(worker)).with_owner_labels(&placed, window),
                 false,
             )
         }
@@ -6318,8 +5667,8 @@ fn serve_assigned<H: multilinear::whir_hash::WhirHash>(
     let mut counts_check = counts_check;
     // Read here, where the forwarded settings are installed.
     let settings = witness_settings();
-    let chain_at_assign = worker.range_levels && setting(CHAIN_AT_ASSIGN).as_deref() == Some("1");
-    let roots_from_bind = worker.range_levels && setting(ROOTS_FROM_BIND).as_deref() == Some("1");
+    let chain_at_assign = setting(CHAIN_AT_ASSIGN).as_deref() == Some("1");
+    let roots_from_bind = setting(ROOTS_FROM_BIND).as_deref() == Some("1");
     // Set when this thread fails while Assign is still awaited beside it.
     let abandon = AtomicBool::new(false);
     let owner_leaf = job.owner_leaf().map_err(|e| e.to_string());
@@ -6340,9 +5689,6 @@ fn serve_assigned<H: multilinear::whir_hash::WhirHash>(
             leaf_statement,
         } = wire::decode(&bytes).map_err(fail)?;
         check_assignment(&plan, topology, format)?;
-        if leaf_statement.is_some() && !worker.range_levels {
-            return Err(fail("unexpected Assign leaf statement"));
-        }
         let indices: Vec<_> = plan
             .owners
             .iter()
@@ -6363,9 +5709,9 @@ fn serve_assigned<H: multilinear::whir_hash::WhirHash>(
         {
             return Err(fail("index base assignment disagrees with range receipt"));
         }
-        // Under range levels (every receipt sent by its owner): the plan's
-        // map numbers this worker as its labels did.
-        if worker.range_levels && !indices.is_empty() {
+        // Every receipt sent by its owner: the plan's map numbers this worker
+        // as its labels did.
+        if !indices.is_empty() {
             let (_, leaves) = LeafMap::from_owners(&plan.owners, worker.machines).map_err(fail)?;
             if leaves.iter().position(|&id| id == worker.id)
                 != Some(owner_leaf.clone().map_err(fail)?)
@@ -6461,122 +5807,39 @@ fn serve_assigned<H: multilinear::whir_hash::WhirHash>(
             let taken = early
                 .join()
                 .map_err(|_| fail("the Assign reader panicked"))??;
-            (Some(sent), taken)
+            (sent, taken)
         } else {
-            let sent = worker
-                .range_levels
-                .then(|| {
-                    owner_receipts::<H>(
-                        worker,
-                        job,
-                        &mut built,
-                        &meta,
-                        format,
-                        options,
-                        counts_check.take(),
-                    )
-                })
-                .transpose()?;
+            let sent = owner_receipts::<H>(
+                worker,
+                job,
+                &mut built,
+                &meta,
+                format,
+                options,
+                counts_check.take(),
+            )?;
             join_counts_check(counts_check.take(), clock)?;
             let (plan, leaf_statement, indices, config, groups) = take_assign(&assign)?;
             let leaf = start_chain(leaf_statement, plan.owners.clone(), !indices.is_empty());
             (sent, (plan, indices, config, groups, leaf))
         };
-        let level_inputs = worker.range_levels.then_some((elf, opts, format));
-        if let Some(sent) = sent {
-            // Each receipt was sent under its group's index in the range:
-            // its place in the block is the plan's.
-            let private = sent
-                .into_iter()
-                .map(|(committed, prepared, card, mut reply)| {
-                    reply.group = *indices
-                        .get(reply.group)
-                        .ok_or_else(|| fail("a receipt past the range's groups"))?;
-                    Ok((committed, prepared, card, reply))
-                })
-                .collect::<Result<Vec<_>, Error>>()?;
-            return worker.open_sent::<H>(
-                &plan,
-                private,
-                &groups,
-                &config,
-                level_inputs,
-                assigned_leaf,
-            );
-        }
-        let owned = if range::owner_groups()
-            && let Some(card) = worker.owner_card()
-        {
-            let mut owned = built.committed;
-            if !owned
-                .iter()
-                .map(|&(index, _)| index)
-                .eq(indices.iter().copied().take(meta.streamed))
-            {
-                return Err(fail("streamed index base disagrees with assignment"));
-            }
-            let jobs = indices
-                .into_iter()
-                .zip(built.groups)
-                .skip(meta.streamed)
-                .map(|(index, group)| {
-                    worker.check_cancelled()?;
-                    #[cfg(test)]
-                    let index = index + usize::from(fault_is("wrong-index-base"));
-                    Ok((index, group))
-                });
-            let mut final_groups = multilinear::gpu::on_indexed_card(card, false, || {
-                range::commit_many::<H>(jobs, &config, options, format)
-            })?;
-            #[cfg(test)]
-            if fault_is("wrong-index-base") {
-                for (index, _) in &mut final_groups {
-                    *index -= 1;
-                }
-            }
-            owned.append(&mut final_groups);
-            owned
-        } else {
-            let mut early = built.committed.into_iter();
-            indices
-                .into_iter()
-                .zip(built.groups)
-                .map(|(index, group)| {
-                    if group.index < meta.streamed {
-                        let (assigned, committed) = early
-                            .next()
-                            .ok_or_else(|| fail("missing streamed commitment"))?;
-                        if assigned != index {
-                            return Err(fail("streamed index base disagrees with assignment"));
-                        }
-                        return Ok((index, committed));
-                    }
-                    let card = worker.card(&plan, index);
-                    #[cfg(test)]
-                    let base = if fault_is("wrong-index-base") {
-                        index + 1
-                    } else {
-                        index
-                    };
-                    #[cfg(not(test))]
-                    let base = index;
-                    worker.check_cancelled()?;
-                    multilinear::gpu::on_indexed_card(card, false, || {
-                        range::commit::<H>(group, base, &config, options, format)
-                    })
-                    .map(|committed| (index, committed))
-                })
-                .collect::<Result<Owned<'_>, Error>>()?
-        };
-        clock.mark("final-commits-done");
-        worker.open_as::<H>(
+        // Each receipt was sent under its group's index in the range: its
+        // place in the block is the plan's.
+        let private = sent
+            .into_iter()
+            .map(|(committed, prepared, card, mut reply)| {
+                reply.group = *indices
+                    .get(reply.group)
+                    .ok_or_else(|| fail("a receipt past the range's groups"))?;
+                Ok((committed, prepared, card, reply))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        worker.open_sent::<H>(
             &plan,
-            owned,
-            None,
-            Vec::new(),
+            private,
             &groups,
             &config,
-            level_inputs,
+            Some((elf, opts, format)),
             assigned_leaf,
         )
     })
@@ -6595,9 +5858,7 @@ fn receive_start(
     }
     let options = &start.options;
     let window = validate_options(options).map_err(fail)?;
-    if let Some(cuts) = &start.cuts {
-        range::validate_cuts(cuts, window, options.max_rows.cpu)?;
-    }
+    range::validate_cuts(&start.cuts, window, options.max_rows.cpu)?;
     if start.elf_len == 0 || start.elf_len > ELF_LIMIT || start.input_len > INPUT_LIMIT {
         return Err(fail("ELF or private input exceeds cluster limits"));
     }
@@ -6683,9 +5944,9 @@ mod repeat_tests {
     #[test]
     #[ignore = "GPU tier: a refused attempt stops the repeated worker"]
     fn refused_first_attempt_stops_worker() {
-        let topology = topology("");
-        let opts = ProofOptions::default_test_options();
-        let format = BlockFormat::pinned();
+        let topology = topology("windows 2");
+        let format = cluster_levels::range_block_format().unwrap();
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
         std::thread::scope(|scope| {
             let worker =
                 scope.spawn(|| serve_attempts(&topology, 0, &opts, &format, 2.try_into().unwrap()));
@@ -6702,8 +5963,7 @@ mod repeat_tests {
             let queued = connect(address, deadline).unwrap();
             let attempt = [1; 16];
             let start = Start {
-                range_levels: false,
-                cuts: None,
+                cuts: vec![2],
                 trace_seed: [0; 16],
                 options: BlockOptions::production(),
                 settings: vec![None; BUILD_SETTINGS.len()],
@@ -6758,25 +6018,23 @@ mod repeat_tests {
                 &opts,
                 &format,
                 &options,
-                &|_, _| {},
-                &|_| {},
                 &mut BlockStamps::default(),
                 None,
             )
             .unwrap();
-            assert!(matches!(proof, Proved::Levels(_)));
+            assert!(proof.1.is_some(), "two leaves");
         };
         std::thread::scope(|scope| {
             let worker =
                 scope.spawn(|| serve_attempts(&topology, 0, &opts, &format, 2.try_into().unwrap()));
-            let first = Coordinator::start_as(
+            let first = Coordinator::start(
                 &topology,
                 &elf,
                 &inputs,
                 &opts,
                 &format,
                 &options,
-                true,
+                ProofCompression::DEFAULT,
                 &mut |_| {},
                 None,
             )
@@ -6808,7 +6066,7 @@ mod repeat_tests {
                 peers: vec![socket],
                 commit_deadline: Instant::now() + topology.commit,
                 clock: Clock::default(),
-                compression: None,
+                compression: ProofCompression::DEFAULT,
             });
             worker.join().unwrap().unwrap();
         });
@@ -6984,8 +6242,8 @@ mod tests {
 
     #[test]
     fn cluster_host_rejects_invalid_start_before_execution() {
-        let opts = ProofOptions::default_test_options();
-        let format = BlockFormat::pinned();
+        let format = cluster_levels::range_block_format().unwrap();
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
         for (window, elf_len, want) in [
             (63, 1, "window_log2 exceeds worker limits"),
             (BLOCK_WINDOW_LOG2, ELF_LIMIT + 1, "exceeds cluster limits"),
@@ -6995,7 +6253,7 @@ mod tests {
             let coordinator = reserve();
             let worker = reserve();
             let topology = Topology::parse(&format!(
-                "coordinator {}\nworker {} 0 {}\ndeadlines-ms 2000 2000 2000",
+                "coordinator {}\nworker {} 0 {}\ndeadlines-ms 2000 2000 2000\nwindows 2",
                 coordinator.local_addr().unwrap(),
                 worker.local_addr().unwrap(),
                 "ab".repeat(32),
@@ -7016,8 +6274,7 @@ mod tests {
                 .unwrap();
                 let attempt = [7; 16];
                 let start = Start {
-                    range_levels: false,
-                    cuts: None,
+                    cuts: vec![2],
                     trace_seed: [0; 16],
                     options: BlockOptions {
                         window_log2: Some(window),
@@ -7045,41 +6302,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn cluster_host_proves_over_tcp() {
-        let reserve = || TcpListener::bind("127.0.0.1:0").unwrap();
-        let sockets = [reserve(), reserve(), reserve()];
-        let [coordinator, first, second] = sockets
-            .each_ref()
-            .map(|socket| socket.local_addr().unwrap());
-        let topology = Topology::parse(&format!(
-            "coordinator {coordinator}\nworker {first} 0 {}\nworker {second} 0 {}\ndeadlines-ms 5000 10000 25000",
-            "ab".repeat(32),
-            "cd".repeat(32),
-        )).unwrap();
-        drop(sockets);
-        let elf = crate::test_utils::asm_elf_bytes("test_commit_4");
-        let opts = ProofOptions::default_test_options();
-        let format = crate::tests::block_whir_b3_tests::many_groups(BaseFormat::B3_WHIR);
-        let mut options = crate::tests::block_whir_b3_tests::options(3);
-        options.window_log2 = Some(4);
-        options.max_rows.cpu = 16;
-        std::thread::scope(|scope| {
-            let workers = [0, 1].map(|id| {
-                let (topology, opts, format) = (&topology, &opts, &format);
-                scope.spawn(move || serve(topology, id, opts, format))
-            });
-            let (proof, _) = coordinate(&topology, || {
-                prove_block_whir_with(&elf, &[], &opts, &format, &options, &Deviations::default())
-            })
-            .expect("host cluster proves");
-            for worker in workers {
-                worker.join().unwrap().expect("worker completed");
-            }
-            assert!(verify_block_whir(&proof, &elf, &opts, &format).unwrap());
-        });
-    }
-
     /// The wait for a repeated worker's later attempts: the topology's
     /// `next-attempt-ms`, else [`NEXT_ATTEMPT_WAIT`]; a zero, an out-of-range
     /// or a second value is refused.
@@ -7087,7 +6309,7 @@ mod tests {
     fn the_next_attempt_wait_is_the_topologys_or_the_default() {
         let text = |extra: &str| {
             format!(
-                "coordinator 127.0.0.1:1\nworker 127.0.0.1:2 0 {}\n{extra}",
+                "coordinator 127.0.0.1:1\nworker 127.0.0.1:2 0 {}\nwindows 2\n{extra}",
                 "ab".repeat(32)
             )
         };
@@ -7109,8 +6331,8 @@ mod tests {
 
     /// ★ A worker serving two attempts serves the second when the
     /// coordinator starts it well after the worker's startup limit, as it
-    /// does after proving the join and checking its file: both proofs verify
-    /// and the worker ends cleanly.
+    /// does after proving the join and checking its file: both range files
+    /// check and the worker ends cleanly.
     ///
     /// Mutation: the worker waits only startup for the second attempt, gives
     /// up before it is dialed, and the second proof fails.
@@ -7122,43 +6344,41 @@ mod tests {
             .each_ref()
             .map(|socket| socket.local_addr().unwrap());
         let topology = Topology::parse(&format!(
-            "coordinator {coordinator}\nworker {worker} 0 {}\ndeadlines-ms 3000 10000 25000",
+            "coordinator {coordinator}\nworker {worker} 0 {}\ndeadlines-ms 3000 60000 60000\n\
+             windows 2",
             "ab".repeat(32),
         ))
         .unwrap();
         drop(sockets);
-        let elf = crate::test_utils::asm_elf_bytes("test_commit_4");
-        let opts = ProofOptions::default_test_options();
-        let format = crate::tests::block_whir_b3_tests::many_groups(BaseFormat::B3_WHIR);
-        let mut options = crate::tests::block_whir_b3_tests::options(3);
-        options.window_log2 = Some(4);
-        options.max_rows.cpu = 16;
+        let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
+        let format = cluster_levels::range_block_format().unwrap();
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let mut options = BlockOptions::production();
+        options.max_rows = crate::MaxRowsConfig::small();
+        options.window_log2 = Some(2);
+        options.max_rows.cpu = 8;
+        options.drop_streamed_ops = true;
         // Longer than startup: the coordinator's work between two runs.
         let between = 2 * topology.startup + Duration::from_secs(1);
         std::thread::scope(|scope| {
             let worker =
                 scope.spawn(|| serve_attempts(&topology, 0, &opts, &format, 2.try_into().unwrap()));
             let prove = || {
-                coordinate(&topology, || {
-                    prove_block_whir_with(
-                        &elf,
-                        &[],
-                        &opts,
-                        &format,
-                        &options,
-                        &Deviations::default(),
-                    )
-                })
+                cluster_levels::prove_cluster_block_compression_unchecked(
+                    &elf,
+                    &[],
+                    &options,
+                    &topology,
+                    ProofCompression::DEFAULT,
+                )
+                .and_then(cluster_levels::check_shipment)
             };
-            let (first, _) = prove().expect("the first attempt proves");
+            prove().expect("the first attempt proves");
             std::thread::sleep(between);
             let second = prove();
             let served = worker.join().unwrap();
-            let (second, _) = second.expect("the second attempt, after the wait, proves");
+            second.expect("the second attempt, after the wait, proves");
             served.expect("the worker served both attempts");
-            for proof in [first, second] {
-                assert!(verify_block_whir(&proof, &elf, &opts, &format).unwrap());
-            }
         });
     }
 }

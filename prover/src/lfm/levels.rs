@@ -4620,6 +4620,7 @@ fn hand_on_lean(
 ///
 /// [`StreamedExecution::new_pieced`]: super::executor::StreamedExecution::new_pieced
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn prove_block_levels(
     elf: &[u8],
     input: &[u8],
@@ -4655,6 +4656,7 @@ pub(crate) fn prove_block_levels(
 /// checked against the one level 2 published before the run is returned
 /// ([`level1_points_checked`]).
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn prove_block_levels_bound(
     elf: &[u8],
     input: &[u8],
@@ -4680,7 +4682,8 @@ pub(crate) fn prove_block_levels_bound(
     )
 }
 
-/// The levels driver for the head and the range reference's mapless chain.
+/// The levels driver with level 1 bound per `binding` (tests).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prove_block_levels_with(
     elf: &[u8],
@@ -4731,10 +4734,6 @@ pub(super) fn prove_block_levels_format(
     use super::executor::{ArenaPiece, StreamedExecution};
     use super::word::LfmWord;
 
-    #[cfg(not(test))]
-    if crate::block_whir::cluster_tcp::range_coordinator_selected() {
-        return Err("range topologies require prove_cluster_block_compression_unchecked".into());
-    }
     crate::base_only::refuse_recursion()?;
     check_base(&format.zf.base)?;
     check_binding(binding, stop)?;

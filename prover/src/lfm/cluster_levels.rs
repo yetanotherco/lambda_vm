@@ -16,8 +16,7 @@ use super::{
     last_level::{
         CLUSTER_COMPRESSION_FILE_VERSION, LAST_FILE_MAGIC, LAST_FILE_VERSION_COMPRESSION,
         LastLevel, ProofCompression, TIGHT_WIRE_CODE, compression_file, compression_file_parts,
-        encode_wrap, last_level_file, last_wire, put_group_point_sets, take_group_point_sets,
-        wrap_stream_setting,
+        encode_wrap, put_group_point_sets, take_group_point_sets, wrap_stream_setting,
     },
     levels::{self, Level, LevelStop, check_process_format, is_last_level, level_rounds},
     merkle_cap::CapMux,
@@ -39,12 +38,11 @@ use super::{
 use crate::{
     ProofOptions,
     block_whir::{
-        B3Rounds, BlockFormat, BlockOptions, BlockStatement, OwnedBlockStatement,
+        BlockFormat, BlockOptions, BlockStatement, OwnedBlockStatement,
         cluster::stages::Clock,
         cluster_tcp::{self, Topology},
     },
 };
-use multilinear::whir_chain::GroupFold;
 use multilinear::whir_commit::Commitment;
 
 /// Maximum fan-in of the range verifier.
@@ -226,11 +224,6 @@ pub fn range_block_format() -> Result<BlockFormat, String> {
     levels::check_published_last_level_words()?;
     check_process_format(LastLevel::pinned())?;
     levels::blake3_block_format()
-}
-
-/// The replica prover and worker use the replica verifier's compatibility format.
-pub fn replica_block_format() -> Result<BlockFormat, String> {
-    levels::pin_family(BlockFormat::pinned_with(GroupFold::Indexed), B3Rounds::Fri)
 }
 
 pub(crate) fn cluster_plan(
@@ -2352,7 +2345,7 @@ pub struct VerifiedClusterFile {
     statement: OwnedBlockStatement,
     file: Vec<u8>,
     clock: Clock,
-    published: Option<(ProofCompression, u8)>,
+    published: (ProofCompression, u8),
 }
 
 impl VerifiedClusterFile {
@@ -2364,18 +2357,15 @@ impl VerifiedClusterFile {
         (self.statement, self.file)
     }
 
-    /// The archive accepted by the coordinator's verifier.
+    /// The published file accepted by the coordinator's verifier.
     pub fn into_archive_bytes(self) -> Result<Vec<u8>, String> {
-        if let Some((compression, version)) = self.published {
-            super::levels_file::BlockLevelsFile::write_published(
-                &self.statement,
-                &self.file,
-                compression,
-                version,
-            )
-        } else {
-            legacy_archive_bytes(&(self.statement, self.file))
-        }
+        let (compression, version) = self.published;
+        super::levels_file::BlockLevelsFile::write_published(
+            &self.statement,
+            &self.file,
+            compression,
+            version,
+        )
     }
 }
 
@@ -2414,39 +2404,14 @@ pub struct UncheckedClusterFile<'elf> {
     join_level: Option<JoinLevel>,
 }
 
-enum ShipmentCheck {
-    Replica,
-    Compressed {
-        map: Option<LeafMap>,
-        compression: ProofCompression,
-    },
-}
-
-fn legacy_archive_bytes(archive: &(OwnedBlockStatement, Vec<u8>)) -> Result<Vec<u8>, String> {
-    rkyv::to_bytes::<rkyv::rancor::Error>(archive)
-        .map(|bytes| bytes.to_vec())
-        .map_err(|error| error.to_string())
+/// The published file a shipment's check reads: a 0x83 range file under
+/// `map`, or with no map (one range) a version-5 file.
+struct ShipmentCheck {
+    map: Option<LeafMap>,
+    compression: ProofCompression,
 }
 
 impl<'elf> UncheckedClusterFile<'elf> {
-    fn replica(
-        elf: &'elf [u8],
-        statement: OwnedBlockStatement,
-        proof: &WlfmProof,
-    ) -> Result<Self, String> {
-        let clock = Clock::default();
-        clock.mark("file-encode-start");
-        let file = last_level_file(proof, LastLevel::pinned(), last_wire()?)?;
-        clock.mark("inner-encode-done");
-        Ok(Self {
-            elf,
-            contents: (statement, file),
-            check: ShipmentCheck::Replica,
-            clock,
-            join_level: None,
-        })
-    }
-
     #[doc(hidden)]
     pub fn stage_clock(&self) -> Clock {
         self.clock
@@ -2464,21 +2429,17 @@ impl<'elf> UncheckedClusterFile<'elf> {
 
     /// Serialize the exact proof and statement used in the shipment check.
     pub fn to_archive_bytes(&self) -> Result<Vec<u8>, String> {
-        match &self.check {
-            ShipmentCheck::Compressed { compression, map } => {
-                super::levels_file::BlockLevelsFile::write_published(
-                    &self.contents.0,
-                    &self.contents.1,
-                    *compression,
-                    if map.is_some() {
-                        CLUSTER_COMPRESSION_FILE_VERSION
-                    } else {
-                        LAST_FILE_VERSION_COMPRESSION
-                    },
-                )
-            }
-            _ => legacy_archive_bytes(&self.contents),
-        }
+        let ShipmentCheck { compression, map } = &self.check;
+        super::levels_file::BlockLevelsFile::write_published(
+            &self.contents.0,
+            &self.contents.1,
+            *compression,
+            if map.is_some() {
+                CLUSTER_COMPRESSION_FILE_VERSION
+            } else {
+                LAST_FILE_VERSION_COMPRESSION
+            },
+        )
     }
 
     fn compressed(
@@ -2493,7 +2454,7 @@ impl<'elf> UncheckedClusterFile<'elf> {
         Self {
             elf,
             contents: (statement, file),
-            check: ShipmentCheck::Compressed { map, compression },
+            check: ShipmentCheck { map, compression },
             clock,
             join_level: None,
         }
@@ -2516,23 +2477,19 @@ pub(crate) fn check_shipment(
         join_level: _,
     } = shipment;
     let published = match check {
-        ShipmentCheck::Replica => {
-            levels::verify_block_levels_file(elf, statement.view(), &file)?;
-            None
-        }
-        ShipmentCheck::Compressed {
+        ShipmentCheck {
             map: None,
             compression,
         } => {
             levels::verify_blake3_block_compression(elf, statement.view(), &file, compression)?;
-            Some((compression, LAST_FILE_VERSION_COMPRESSION))
+            (compression, LAST_FILE_VERSION_COMPRESSION)
         }
-        ShipmentCheck::Compressed {
+        ShipmentCheck {
             map: Some(map),
             compression,
         } => {
             check_range_shipment(elf, statement.view(), &map, &file, compression)?;
-            Some((compression, CLUSTER_COMPRESSION_FILE_VERSION))
+            (compression, CLUSTER_COMPRESSION_FILE_VERSION)
         }
     };
     #[cfg(test)]
@@ -2740,39 +2697,6 @@ fn compressed_join_shipment<'elf>(
         compression,
         clock,
     ))
-}
-
-/// Assemble a one-leaf shipment with TCP replica proving or, with no topology,
-/// a fresh local run using the same fallback placement.
-pub(crate) fn prove_replica_levels_unchecked<'elf>(
-    elf: &'elf [u8],
-    input: &[u8],
-    options: &BlockOptions,
-    topology: Option<&Topology>,
-) -> Result<UncheckedClusterFile<'elf>, String> {
-    let format = replica_block_format()?;
-    let opts = super::proof::block_base_options_under(&format.zf);
-    let prove = || {
-        levels::prove_block_levels(
-            elf,
-            input,
-            &opts,
-            &format,
-            options,
-            LevelStop::DEFAULT,
-            true,
-            true,
-        )
-    };
-    let run = match topology {
-        Some(topology) => cluster_tcp::coordinate(topology, prove)?,
-        None => cluster_tcp::locally(prove)?,
-    };
-    let last = run
-        .proofs
-        .last()
-        .ok_or("the levels produced no final proof")?;
-    UncheckedClusterFile::replica(elf, run.base_proof.statement().to_owned(), last)
 }
 
 /// One-process reference for a range list under `compression`. Its map is
