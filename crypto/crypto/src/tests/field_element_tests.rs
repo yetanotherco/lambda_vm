@@ -15,6 +15,7 @@ fn hash_data_field_element_backend_works_with_keccak_256() {
     let proof = merkle_tree.get_proof_by_pos(0).unwrap();
     assert!(proof.verify::<FieldElementBackend<F, Keccak256, 32>>(
         &merkle_tree.root,
+        3,
         0,
         &values[0]
     ));

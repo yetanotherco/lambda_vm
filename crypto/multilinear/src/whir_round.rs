@@ -1403,13 +1403,20 @@ mod tests {
                         merkle_path: honest.proof.merkle_path[1..].to_vec(),
                     },
                 };
-                assert!(
-                    crypto::merkle_tree::proof::verify_merkle_path_from_leaf_hash::<B>(
-                        &forged.proof.merkle_path,
-                        &root,
-                        q0,
-                        B::hash_data(&forged.values)
-                    ),
+                // The bare fold, written out (the crate's is private): it
+                // reads only the index's low bits and takes any path length.
+                let folded_root = forged.proof.merkle_path.iter().enumerate().fold(
+                    B::hash_data(&forged.values),
+                    |node, (level, sibling)| {
+                        if (q0 >> level) % 2 == 0 {
+                            B::hash_new_parent(&node, sibling)
+                        } else {
+                            B::hash_new_parent(sibling, &node)
+                        }
+                    },
+                );
+                assert_eq!(
+                    folded_root, root,
                     "the raw fold must accept the short path, or the fixture tests nothing"
                 );
                 assert!(!crate::whir_commit::verify_opening::<F, KeccakWhir>(

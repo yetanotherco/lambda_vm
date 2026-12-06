@@ -25,7 +25,7 @@
 //!    data), never read from the proof.
 //!
 //! At `c = 0` the cap is `[root]` and the capped check is exactly
-//! [`verify_merkle_path_from_leaf_hash`] plus the two exact-length checks.
+//! [`super::proof::verify_merkle_path_from_leaf_hash`]: the exact length and the index range.
 //!
 //! **Wire encoding (the owner path).** A tree's cap rides at the end of the
 //! authentication path of that tree's first opening in proof order
@@ -37,7 +37,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::str::FromStr;
 
-use super::proof::{Proof, verify_merkle_path_from_leaf_hash};
+use super::proof::{Proof, fold_merkle_path};
 use super::traits::IsMerkleTreeBackend;
 
 /// The tallest cap any policy may ask for. A proof-size guard: a cap costs
@@ -155,7 +155,7 @@ pub fn verify_cap<B: IsMerkleTreeBackend>(
 ///
 /// `c = log2(cap.len())`. Accepts iff
 /// `siblings.len() == depth − c`, `index < 2^depth`, `cap.len() == 2^c ≤ 2^depth`,
-/// and the existing fold ([`verify_merkle_path_from_leaf_hash`], unchanged)
+/// and the existing fold ([`fold_merkle_path`], unchanged)
 /// of `leaf_hash` along `siblings` lands on `cap[index >> (depth − c)]`.
 ///
 /// It does NOT check the cap against a root — that is [`verify_cap`], once per
@@ -173,7 +173,7 @@ pub fn verify_merkle_path_to_cap_from_leaf_hash<B: IsMerkleTreeBackend>(
     if !shape_ok(depth, c) || siblings.len() != depth - c || index >> depth != 0 {
         return false;
     }
-    verify_merkle_path_from_leaf_hash::<B>(siblings, &cap[index >> (depth - c)], index, leaf_hash)
+    fold_merkle_path::<B>(siblings, &cap[index >> (depth - c)], index, leaf_hash)
 }
 
 /// Split an owner path (the wire encoding) into `(siblings, cap)`.
@@ -577,8 +577,8 @@ mod tests {
                         return false;
                     }
                     if c == 0 {
-                        assert!(verify_merkle_path_from_leaf_hash::<K>(
-                            &full, &t.root, p, leaf
+                        assert!(super::super::proof::verify_merkle_path_from_leaf_hash::<K>(
+                            &full, &t.root, d, p, leaf
                         ));
                     }
                 }
@@ -946,7 +946,7 @@ mod tests {
         fn mutant(s: &[u64], cap: &[u64], d: usize, i: usize, l: u64) -> bool {
             let c = cap.len().ilog2() as usize;
             // Mutation: no `siblings.len() == depth − c` check.
-            verify_merkle_path_from_leaf_hash::<IdentityLeaf>(s, &cap[i >> (d - c)], i, l)
+            fold_merkle_path::<IdentityLeaf>(s, &cap[i >> (d - c)], i, l)
         }
         assert!(!rejects_short_path_forgery(mutant));
     }
@@ -961,7 +961,7 @@ mod tests {
             }
             // Mutation: `index >> (D − c − 1)` instead of `index >> (D − c)`.
             cap.get(i >> (d - c - 1))
-                .is_some_and(|node| verify_merkle_path_from_leaf_hash::<K>(s, node, i, l))
+                .is_some_and(|node| fold_merkle_path::<K>(s, node, i, l))
         }
         assert!(!every_leaf_verifies(mutant));
     }
@@ -1055,7 +1055,7 @@ mod tests {
                 // The length-agnostic fold accepts the forgery: no other check
                 // stands between it and acceptance.
                 assert!(
-                    verify_merkle_path_from_leaf_hash::<K>(forged, &cap[pos >> (d - c)], pos, node),
+                    fold_merkle_path::<K>(forged, &cap[pos >> (d - c)], pos, node),
                     "c={c} pos={pos}: fixture precondition, the fold alone accepts"
                 );
                 // The real check refuses it.
@@ -1065,8 +1065,77 @@ mod tests {
                 );
                 if c == 0 {
                     assert!(!CappedRoot::uncapped(&t.root, d).verify::<K>(forged, pos, node));
+                    // The public plain entry holds the path to its length too.
+                    assert!(
+                        !super::super::proof::verify_merkle_path_from_leaf_hash::<K>(
+                            forged, &t.root, d, pos, node
+                        ),
+                        "pos={pos}: the plain entry took an internal node for a leaf"
+                    );
                 }
             }
+        }
+    }
+
+    /// The public plain entries refuse what the bare fold accepts: a path of
+    /// another length, and an index past the tree (the fold reads only the
+    /// index's low bits, so `pos + 2^d` folds like `pos`).
+    #[test]
+    fn the_plain_entries_hold_the_path_length_and_the_index() {
+        use super::super::proof::{verify_merkle_path, verify_merkle_path_from_leaf_hash};
+        let t = tree(64, 5);
+        let d = t.depth().unwrap();
+        let data = leaves(64, 5);
+        for pos in [0usize, 17, (1 << d) - 1] {
+            let proof = t.get_proof_by_pos(pos).unwrap();
+            let leaf = K::hash_data(&data[pos]);
+            assert!(proof.verify::<K>(&t.root, d, pos, &data[pos]));
+            assert!(verify_merkle_path::<K>(
+                &proof.merkle_path,
+                &t.root,
+                d,
+                pos,
+                &data[pos]
+            ));
+            for far in [
+                pos + (1 << d),
+                pos | (1 << 40),
+                pos | (1 << (usize::BITS - 1)),
+            ] {
+                assert!(fold_merkle_path::<K>(
+                    &proof.merkle_path,
+                    &t.root,
+                    far,
+                    leaf
+                ));
+                assert!(
+                    !verify_merkle_path_from_leaf_hash::<K>(
+                        &proof.merkle_path,
+                        &t.root,
+                        d,
+                        far,
+                        leaf
+                    ),
+                    "pos={pos} far={far}: an index past the tree"
+                );
+            }
+            let mut long = proof.merkle_path.clone();
+            long.push(t.root);
+            for (path, depth) in [(&proof.merkle_path[..], d + 1), (&long[..], d)] {
+                assert!(
+                    !verify_merkle_path_from_leaf_hash::<K>(path, &t.root, depth, pos, leaf),
+                    "pos={pos}: {} siblings at depth {depth}",
+                    path.len()
+                );
+            }
+            // A depth past the word refuses rather than shifting out of range.
+            assert!(!verify_merkle_path_from_leaf_hash::<K>(
+                &proof.merkle_path,
+                &t.root,
+                200,
+                pos,
+                leaf
+            ));
         }
     }
 

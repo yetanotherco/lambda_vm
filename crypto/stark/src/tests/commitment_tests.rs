@@ -231,7 +231,13 @@ fn blake3_commitments_open_and_verify() {
             .get_proof_by_pos(i)
             .expect("proof for an in-range leaf");
         assert!(
-            verify_merkle_path_from_leaf_hash::<Batched>(&proof.merkle_path, &root, i, *leaf),
+            verify_merkle_path_from_leaf_hash::<Batched>(
+                &proof.merkle_path,
+                &root,
+                proof.merkle_path.len(),
+                i,
+                *leaf
+            ),
             "the honest opening of leaf {i} must verify"
         );
 
@@ -239,7 +245,13 @@ fn blake3_commitments_open_and_verify() {
         // leaf, or "verify" above would be measuring nothing.
         let other = leaves[(i + 1) % leaves.len()];
         assert!(
-            !verify_merkle_path_from_leaf_hash::<Batched>(&proof.merkle_path, &root, i, other),
+            !verify_merkle_path_from_leaf_hash::<Batched>(
+                &proof.merkle_path,
+                &root,
+                proof.merkle_path.len(),
+                i,
+                other
+            ),
             "a path must not authenticate a leaf it is not for, at {i}"
         );
     }

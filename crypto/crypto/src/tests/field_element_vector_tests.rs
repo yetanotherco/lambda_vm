@@ -28,6 +28,7 @@ fn hash_data_field_element_backend_works_with_sha3_256() {
     let proof = merkle_tree.get_proof_by_pos(0).unwrap();
     assert!(proof.verify::<FieldElementVectorBackend<F, Sha3_256, 32>>(
         &merkle_tree.root,
+        merkle_tree.depth().unwrap(),
         0,
         &values[0]
     ));
@@ -50,6 +51,7 @@ fn hash_data_field_element_backend_works_with_keccak256() {
     let proof = merkle_tree.get_proof_by_pos(0).unwrap();
     assert!(proof.verify::<FieldElementVectorBackend<F, Keccak256, 32>>(
         &merkle_tree.root,
+        merkle_tree.depth().unwrap(),
         0,
         &values[0]
     ));
@@ -72,6 +74,7 @@ fn hash_data_field_element_backend_works_with_sha3_512() {
     let proof = merkle_tree.get_proof_by_pos(0).unwrap();
     assert!(proof.verify::<FieldElementVectorBackend<F, Sha3_512, 64>>(
         &merkle_tree.root,
+        merkle_tree.depth().unwrap(),
         0,
         &values[0]
     ));
@@ -94,6 +97,7 @@ fn hash_data_field_element_backend_works_with_keccak512() {
     let proof = merkle_tree.get_proof_by_pos(0).unwrap();
     assert!(proof.verify::<FieldElementVectorBackend<F, Keccak512, 64>>(
         &merkle_tree.root,
+        merkle_tree.depth().unwrap(),
         0,
         &values[0]
     ));
@@ -116,6 +120,7 @@ fn hash_data_field_element_backend_works_with_sha2_512() {
     let proof = merkle_tree.get_proof_by_pos(0).unwrap();
     assert!(proof.verify::<FieldElementVectorBackend<F, Sha512, 64>>(
         &merkle_tree.root,
+        merkle_tree.depth().unwrap(),
         0,
         &values[0]
     ));

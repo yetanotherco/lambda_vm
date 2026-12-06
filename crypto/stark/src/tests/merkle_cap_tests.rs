@@ -14,7 +14,7 @@
 //!   only the exact-length check rejects.
 
 use crypto::fiat_shamir::default_transcript::DefaultTranscript;
-use crypto::merkle_tree::cap::{CapPolicy, verify_cap};
+use crypto::merkle_tree::cap::{CapPolicy, verify_cap, verify_merkle_path_to_cap_from_leaf_hash};
 use crypto::merkle_tree::proof::verify_merkle_path_from_leaf_hash;
 use crypto::merkle_tree::traits::IsMerkleTreeBackend;
 use math::field::element::FieldElement;
@@ -541,9 +541,7 @@ fn main_query_index(proof: &Proof, q: usize, d: usize, c: usize) -> (usize, usiz
     let siblings = &opening.proof.merkle_path[..d - c];
     let leaf = Leaf::hash_data_from_slices(&opening.evaluations, &opening.evaluations_sym);
     let hits: Vec<usize> = (0..1usize << d)
-        .filter(|&i| {
-            verify_merkle_path_from_leaf_hash::<Leaf>(siblings, &cap[i >> (d - c)], i, leaf)
-        })
+        .filter(|&i| verify_merkle_path_to_cap_from_leaf_hash::<Leaf>(siblings, cap, d, i, leaf))
         .collect();
     assert_eq!(
         hits.len(),
@@ -609,6 +607,7 @@ fn an_internal_node_passed_as_a_leaf_is_rejected_by_the_length_check_alone() {
                         verify_merkle_path_from_leaf_hash::<Leaf>(
                             &opening.proof.merkle_path,
                             &proof.lde_trace_main_merkle_root,
+                            d,
                             i,
                             leaf,
                         )
@@ -636,7 +635,15 @@ fn an_internal_node_passed_as_a_leaf_is_rejected_by_the_length_check_alone() {
                     .merkle_path[d - c + (iota >> (d - c))]
             };
             assert!(
-                verify_merkle_path_from_leaf_hash::<Leaf>(forged, &target, iota >> 1, node),
+                // The bare fold reads only the index's low bits: the plain
+                // entry at the forged path's own length and those bits.
+                verify_merkle_path_from_leaf_hash::<Leaf>(
+                    forged,
+                    &target,
+                    forged.len(),
+                    (iota >> 1) % (1 << forged.len()),
+                    node
+                ),
                 "{policy} q={q}: precondition, the fold alone accepts the forgery"
             );
             assert!(

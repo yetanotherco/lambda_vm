@@ -41,15 +41,16 @@ const PREFIX: [u8; 8] = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xed];
 ///
 /// # Returns
 ///
-/// `true` if the number of leading zeros is at least `grinding_factor`, and `false` otherwise.
+/// `true` if the number of leading zeros is at least `grinding_factor`, and `false` otherwise,
+/// and `false` for a `grinding_factor` outside `1..=64` in every build: the limit's shift
+/// would otherwise wrap (the bits enforced would be `grinding_factor mod 64`).
 pub fn is_valid_nonce<D>(seed: &[u8; 32], nonce: u64, grinding_factor: u8) -> bool
 where
     D: Digest + OutputSizeUser<OutputSize = U32> + 'static,
 {
-    debug_assert!(
-        (1..=64).contains(&grinding_factor),
-        "grinding_factor must be in 1..=64, got {grinding_factor}"
-    );
+    if !grinding_factor_in_range(grinding_factor) {
+        return false;
+    }
     let inner_hash = get_inner_hash::<D>(seed, grinding_factor);
     let limit = grinding_limit(grinding_factor);
     is_valid_nonce_for_inner_hash::<D>(&inner_hash, nonce, limit)
@@ -108,15 +109,15 @@ pub fn deterministic() -> bool {
 ///
 /// # Returns
 ///
-/// A `nonce` satisfying the required condition.
+/// A `nonce` satisfying the required condition; `None` for a `grinding_factor` outside
+/// `1..=64`.
 pub fn generate_nonce<D>(seed: &[u8; 32], grinding_factor: u8) -> Option<u64>
 where
     D: Digest + OutputSizeUser<OutputSize = U32> + 'static,
 {
-    debug_assert!(
-        (1..=64).contains(&grinding_factor),
-        "grinding_factor must be in 1..=64, got {grinding_factor}"
-    );
+    if !grinding_factor_in_range(grinding_factor) {
+        return None;
+    }
     if deterministic() {
         return generate_nonce_smallest::<D>(seed, grinding_factor);
     }
@@ -159,10 +160,9 @@ pub fn generate_nonce_smallest<D>(seed: &[u8; 32], grinding_factor: u8) -> Optio
 where
     D: Digest + OutputSizeUser<OutputSize = U32> + 'static,
 {
-    debug_assert!(
-        (1..=64).contains(&grinding_factor),
-        "grinding_factor must be in 1..=64, got {grinding_factor}"
-    );
+    if !grinding_factor_in_range(grinding_factor) {
+        return None;
+    }
     let inner_hash = get_inner_hash::<D>(seed, grinding_factor);
     let limit = grinding_limit(grinding_factor);
 
@@ -322,10 +322,9 @@ pub fn generate_nonce_maybe_gpu<D>(seed: &[u8; 32], grinding_factor: u8) -> Opti
 where
     D: GrindDigest,
 {
-    debug_assert!(
-        (1..=64).contains(&grinding_factor),
-        "grinding_factor must be in 1..=64, got {grinding_factor}"
-    );
+    if !grinding_factor_in_range(grinding_factor) {
+        return None;
+    }
     // `LAMBDA_VM_NO_GPU_GRIND` (a `diagnostics` build only) forces the CPU
     // search: the way to time the grind on its own. Read once.
     #[cfg(any(test, feature = "diagnostics"))]
@@ -415,6 +414,13 @@ where
     digest_prefix_below_limit(&digest, limit)
 }
 
+/// The bit counts a grind can demand. Outside them `1 << (64 - factor)` wraps
+/// (or shifts by 64), so every entry refuses such a factor before it gets here.
+#[inline(always)]
+fn grinding_factor_in_range(factor: u8) -> bool {
+    (1..=64).contains(&factor)
+}
+
 #[inline(always)]
 fn grinding_limit(factor: u8) -> u64 {
     1 << (64 - factor)
@@ -438,6 +444,45 @@ fn the_hash_prefix_limit_is_strict_at_the_first_and_last_factors() {
             !digest_prefix_below_limit(&digest, limit),
             "factor {factor}"
         );
+    }
+}
+
+/// A bit count outside `1..=64` validates no nonce and grinds none, in every
+/// build profile (a release build used to enforce `factor mod 64`: about half
+/// of all nonces passed at 65). The validity check runs first, so a regression
+/// fails here before a search at a wrapped factor can start.
+#[cfg(test)]
+#[test]
+fn an_out_of_range_grind_factor_validates_no_nonce() {
+    use crate::hash::blake3::chain::Blake3Std;
+    let seed = [7u8; 32];
+    // 0 last: under a wrapped shift it demands 64 bits, and a search there
+    // would not end.
+    for factor in [65u8, 70, 82, 128, 255, 0] {
+        assert!(
+            (0..4096).all(|n| !is_valid_nonce::<Blake3Std>(&seed, n, factor)),
+            "factor {factor} validated a nonce"
+        );
+        assert_eq!(
+            generate_nonce::<Blake3Std>(&seed, factor),
+            None,
+            "factor {factor}"
+        );
+        assert_eq!(
+            generate_nonce_smallest::<Blake3Std>(&seed, factor),
+            None,
+            "factor {factor}"
+        );
+        assert_eq!(
+            generate_nonce_maybe_gpu::<Blake3Std>(&seed, factor),
+            None,
+            "factor {factor}"
+        );
+    }
+    // The ends of the range still grind and validate.
+    for factor in [1u8, 8] {
+        let nonce = generate_nonce::<Blake3Std>(&seed, factor).expect("a nonce");
+        assert!(is_valid_nonce::<Blake3Std>(&seed, nonce, factor));
     }
 }
 

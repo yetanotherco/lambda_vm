@@ -23,12 +23,14 @@ pub struct Proof<T: PartialEq + Eq> {
     pub merkle_path: Vec<T>,
 }
 
-/// Verifies a Merkle inclusion proof given the leaf's *already-hashed* value.
-/// This is the single source of truth for the root-recomputation fold; callers
-/// that have the leaf hash in hand (e.g. from a two-slice hash that avoids a
-/// concat allocation) use this directly, while [`verify_merkle_path`] first
-/// hashes the leaf value and delegates here.
-pub fn verify_merkle_path_from_leaf_hash<B>(
+/// The root-recomputation fold, UNCHECKED: it folds whatever path it is given
+/// and reads only the low `merkle_path.len()` bits of `index`, so a short path
+/// starting at an internal node, or an index past the tree, can land on the
+/// root. Crate-private on purpose: the capped check
+/// ([`super::cap::verify_merkle_path_to_cap_from_leaf_hash`]) calls it after
+/// holding the path to its exact length and the index to the tree, and the
+/// checked entries below do the same for a plain root.
+pub(crate) fn fold_merkle_path<B>(
     merkle_path: &[B::Node],
     root_hash: &B::Node,
     mut index: usize,
@@ -50,29 +52,65 @@ where
     root_hash == &hashed_value
 }
 
-/// Verifies a Merkle inclusion proof given the authentication path as a borrowed
-/// slice. Shared by [`Proof::verify`] (owned) and the zero-copy verifier (which
-/// reads the path straight from an rkyv-archived proof buffer) so both compute
-/// the identical root.
+/// Whether a path of `path_len` siblings and `index` are exactly the shape of
+/// one opening of a tree of `depth` levels: `path_len == depth` and
+/// `index < 2^depth`.
+fn plain_shape_ok(path_len: usize, depth: usize, index: usize) -> bool {
+    path_len == depth && index.checked_shr(depth as u32).unwrap_or(0) == 0
+}
+
+/// Verifies a Merkle inclusion proof given the leaf's *already-hashed* value,
+/// for a tree of `depth` levels (a verifier constant, never read from the
+/// proof): refused unless the path holds exactly `depth` siblings and
+/// `index < 2^depth`, then folded ([`fold_merkle_path`]).
+pub fn verify_merkle_path_from_leaf_hash<B>(
+    merkle_path: &[B::Node],
+    root_hash: &B::Node,
+    depth: usize,
+    index: usize,
+    hashed_value: B::Node,
+) -> bool
+where
+    B: IsMerkleTreeBackend,
+{
+    plain_shape_ok(merkle_path.len(), depth, index)
+        && fold_merkle_path::<B>(merkle_path, root_hash, index, hashed_value)
+}
+
+/// [`verify_merkle_path_from_leaf_hash`] with the leaf's value hashed here.
 pub fn verify_merkle_path<B>(
     merkle_path: &[B::Node],
     root_hash: &B::Node,
+    depth: usize,
     index: usize,
     value: &B::Data,
 ) -> bool
 where
     B: IsMerkleTreeBackend,
 {
-    verify_merkle_path_from_leaf_hash::<B>(merkle_path, root_hash, index, B::hash_data(value))
+    verify_merkle_path_from_leaf_hash::<B>(
+        merkle_path,
+        root_hash,
+        depth,
+        index,
+        B::hash_data(value),
+    )
 }
 
 impl<T: PartialEq + Eq> Proof<T> {
-    /// Verifies a Merkle inclusion proof for the value contained at leaf index.
-    pub fn verify<B>(&self, root_hash: &B::Node, index: usize, value: &B::Data) -> bool
+    /// Verifies a Merkle inclusion proof for the value contained at leaf index
+    /// of a tree of `depth` levels ([`verify_merkle_path`]).
+    pub fn verify<B>(
+        &self,
+        root_hash: &B::Node,
+        depth: usize,
+        index: usize,
+        value: &B::Data,
+    ) -> bool
     where
         B: IsMerkleTreeBackend<Node = T>,
     {
-        verify_merkle_path::<B>(&self.merkle_path, root_hash, index, value)
+        verify_merkle_path::<B>(&self.merkle_path, root_hash, depth, index, value)
     }
 }
 
