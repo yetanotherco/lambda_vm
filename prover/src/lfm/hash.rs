@@ -5,7 +5,8 @@
 //! socket's tag byte, which `wlfm_program_id` folds into every level's
 //! identity ([`crate::hash_pin::LEVELS_HASH_SOCKET`]), so no id moves.
 
-/// The `LFM_HASH` socket a program was derived under — its tag only.
+/// Tag of the retired levels hash socket; hashed into the program id so ids
+/// don't move. It selects no hash: nothing in the machine computes one with it.
 ///
 /// The discriminant is written out and `#[repr(u8)]` because [`as_tag`] feeds
 /// `wlfm_program_id`'s preimage: the wire value must never follow declaration
@@ -16,8 +17,8 @@
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[repr(u8)]
 pub enum HasherKind {
-    /// ZisK's Poseidon1 at width 16: the levels' socket. No instruction emits a
-    /// row for it; its tag remains part of the BLAKE3 levels program identity.
+    /// The retired width-16 Poseidon1 socket's tag (5), the one every level
+    /// program's id folds. No instruction emits a row for it.
     #[default]
     Poseidon1W16 = 5,
 }
