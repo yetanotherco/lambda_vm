@@ -2303,11 +2303,13 @@ fn two_leaf_program_ids_are_pinned() {
             "e3dc8d9908a117ec7053553d899af7fe35922205c17a07707251111e76c84702",
         ]
     );
+    // The shipped join: the default profile's stop and last level, as the
+    // 0x83 file's verifier derives it.
     let join = join_level(
         &children,
         &f.plan.child_layout(),
-        LevelStop::DEFAULT,
-        LAST,
+        ProofCompression::DEFAULT.stop(),
+        ProofCompression::DEFAULT.last(),
         level_rounds(&f.plan),
         true,
         Some(cluster_bounds(&f.plan).unwrap().join),
@@ -2328,7 +2330,7 @@ fn two_leaf_program_ids_are_pinned() {
         [
             "f06046c2884cb9508d8cee9cbb5c689898294dad8e6b92841efa8517f8e52c57",
             "75b531110c350d871e6a8e7ffe0f5c5206a8e3a4a12707064b0bd4c4f34cf5c1",
-            "173cd2c01167c51bbfa5b16746563ce51529a26ecfbd65657fae1f3d91fdbc55",
+            "8d6465c3b728b6927c5c8d6101ae1c2470a05d0936713cc40b976fa87adaa56e",
         ]
     );
     // No leaf and no join carries `LFM_HASH`: no W-LFM program has a hash row.
