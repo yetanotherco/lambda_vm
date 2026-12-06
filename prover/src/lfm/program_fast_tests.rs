@@ -77,11 +77,6 @@ fn sources() -> Vec<(&'static str, SourceFn)> {
             "permute coverage",
             Box::new(p::permute_coverage_program_source),
         ),
-        ("keccak chain", Box::new(p::keccak_chain_program_source)),
-        (
-            "keccak sponge",
-            Box::new(|| p::keccak_sponge_program_source(700)),
-        ),
         (
             "blake3 sponge",
             Box::new(|| p::blake3_sponge_program_source(700)),

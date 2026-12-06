@@ -167,12 +167,7 @@ fn hash_rows(program: &LfmProgram) -> (usize, usize) {
     let other = program
         .instrs
         .iter()
-        .filter(|i| {
-            matches!(
-                i,
-                Instr::Hash { .. } | Instr::KeccakF(_) | Instr::Blake3(_) | Instr::B3l(_)
-            )
-        })
+        .filter(|i| matches!(i, Instr::Hash { .. } | Instr::Blake3(_) | Instr::B3l(_)))
         .count()
         - blake3;
     (blake3, other)
@@ -1262,20 +1257,6 @@ mod chain {
                 );
             }
         });
-    }
-
-    /// A final polynomial is emitted under BLAKE3 alone: the same shape on a
-    /// Keccak builder (two-word digests, binary trees too) is refused at
-    /// emission, so no other hash's final round runs ungated.
-    #[test]
-    #[should_panic(expected = "the BLAKE3 base's binary trees only")]
-    fn a_final_polynomial_under_another_hash_is_refused_at_emission() {
-        use multilinear::whir_chain::FinalPoly;
-        let mut cfg = config(5, 4, CapPolicy::Fixed(2), LeafOrder::Coset, Some(6));
-        cfg.format.final_poly = FinalPoly::vars(2).expect("a final width");
-        let shape = ChainShape::for_hash(&cfg, 10, WrapHash::Keccak);
-        assert!(shape.final_at.is_some());
-        program_with(LfmBuilder::new().with_wrap_hash(WrapHash::Keccak), &shape);
     }
 
     /// The cap height on one production chain under the BLAKE3 base's format

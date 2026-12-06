@@ -13,7 +13,7 @@ use super::blake3_chip::Blake3Values;
 use super::compiler::{LfmColumnGroups, LfmProgram};
 use super::exec_schedule::{self, LevelSchedule};
 use super::hash::{HASH_STATE_FELTS, LfmHasher};
-use super::instr::{Addr, ArenaId, BaseOp, ExtOp, HashMode, Instr, KeccakMode};
+use super::instr::{Addr, ArenaId, BaseOp, ExtOp, HashMode, Instr};
 use super::word::{LfmWord, base_word, ext_word};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,15 +30,9 @@ pub enum LfmExecError {
     NotBaseWord(u64),
     /// An ext-typed read found a nonzero lane 3.
     NotExtWord(u64),
-    /// A Keccak or BLAKE3 input lane exceeds `u32`. The hash chips' BITWISE-bound recompositions
-    /// would reject it.
+    /// A BLAKE3 input lane exceeds `u32`. The chip's BITWISE-bound recompositions would reject
+    /// it.
     NotU32Half {
-        addr: u64,
-        lane: usize,
-    },
-    /// A `KeccakF` input word's unused top lane (the state is 50 halves in 52
-    /// slots) was nonzero; the bus pins those slots to zero as tuple constants.
-    KeccakSpareLaneNonZero {
         addr: u64,
         lane: usize,
     },
@@ -157,23 +151,6 @@ pub struct HashRow {
     pub outs: [FE; HASH_STATE_FELTS],
 }
 
-/// One `LFM_KECCAK` row. The 400 byte columns are derived from these two
-/// states; the tag is the row ordinal (`layout::keccak::tag_for_row`), so it is
-/// not recorded here — it is program data, not witness.
-#[derive(Debug, Clone)]
-pub struct KeccakRow {
-    pub mode: KeccakMode,
-    /// The state as received from memory.
-    pub state: [u64; 25],
-    /// The 136-byte rate block as received (all zero on `Permute` rows, where
-    /// the block columns are dead — nothing reads them).
-    pub block: [u8; 136],
-    /// What actually enters the permutation: `state` with `block` XORed into
-    /// its rate region on absorb rows, `state` unchanged on permute rows.
-    pub perm_in: [u64; 25],
-    pub output: [u64; 25],
-}
-
 #[derive(Debug, Default)]
 pub struct LfmRecords {
     pub num_consts: usize,
@@ -182,7 +159,6 @@ pub struct LfmRecords {
     pub select: Vec<SelectRow>,
     pub bitdec: Vec<BitDecRow>,
     pub hash: Vec<HashRow>,
-    pub keccak: Vec<KeccakRow>,
     /// One `LFM_BLAKE3` row. Values only, like every other record: the chip's
     /// addresses and multiplicities are preprocessed program data.
     pub blake3: Vec<Blake3Values>,
@@ -211,7 +187,6 @@ impl LfmRecords {
             select: Vec::with_capacity(groups.select.real_rows),
             bitdec: Vec::with_capacity(groups.bitdec.real_rows),
             hash: Vec::with_capacity(groups.hash.real_rows),
-            keccak: Vec::with_capacity(groups.keccak.real_rows),
             blake3: Vec::with_capacity(groups.blake3.real_rows),
             lanes: Vec::with_capacity(groups.lanes.real_rows),
             hint: Vec::with_capacity(groups.hint.real_rows),
@@ -260,8 +235,7 @@ impl LfmRecords {
             )+};
         }
         commit!(
-            balu, xalu, select, bitdec, hash, keccak, blake3, lanes, hint, public, b3l, mux, cap,
-            cap_read
+            balu, xalu, select, bitdec, hash, blake3, lanes, hint, public, b3l, mux, cap, cap_read
         );
     }
 
@@ -272,7 +246,6 @@ impl LfmRecords {
             + groups.select.real_rows * size_of::<SelectRow>()
             + groups.bitdec.real_rows * size_of::<BitDecRow>()
             + groups.hash.real_rows * size_of::<HashRow>()
-            + groups.keccak.real_rows * size_of::<KeccakRow>()
             + groups.blake3.real_rows * size_of::<Blake3Values>()
             + groups.b3l.real_rows * size_of::<B3lValues>()
             + groups.mux.real_rows * size_of::<MuxRow>()
@@ -899,104 +872,10 @@ fn step(
                 hash_apply(&mut m.memory, *mode, outs, &row)?;
                 sink.put(&mut records.hash, row);
             }
-            Instr::KeccakF(op) => {
-                use super::layout::keccak as k;
-                // 13 words × 4 lanes → 50 u32 halves (+ 2 must-be-zero slots).
-                let mut halves = [0u32; k::NUM_HALVES];
-                for (j, cell) in op.ins.iter().enumerate() {
-                    let w = m.read_word(*cell)?;
-                    for (l, lane) in w.iter().enumerate() {
-                        let h = 4 * j + l;
-                        let v = GoldilocksField::canonical(lane.value());
-                        if h >= k::NUM_HALVES {
-                            if v != 0 {
-                                return Err(LfmExecError::KeccakSpareLaneNonZero {
-                                    addr: cell.0,
-                                    lane: l,
-                                });
-                            }
-                        } else if v >= 1u64 << 32 {
-                            return Err(LfmExecError::NotU32Half {
-                                addr: cell.0,
-                                lane: l,
-                            });
-                        } else {
-                            halves[h] = v as u32;
-                        }
-                    }
-                }
-                let state = super::keccak_adapter::halves_to_state(&halves);
-
-                // Absorb: XOR the rate block into the state's first 136 bytes.
-                // Block byte k is byte k % 8 of lane k / 8, which is exactly
-                // state byte offset k — rate bytes are lane-major and
-                // little-endian within a lane, same as the byte columns.
-                let mut block = [0u8; k::RATE_BYTES];
-                let mut perm_in = state;
-                if op.mode == KeccakMode::Absorb {
-                    let mut bh = [0u32; k::BLOCK_HALVES];
-                    for (j, cell) in op.block.iter().enumerate() {
-                        let w = m.read_word(*cell)?;
-                        for (l, lane) in w.iter().enumerate() {
-                            let h = 4 * j + l;
-                            let v = GoldilocksField::canonical(lane.value());
-                            if h >= k::BLOCK_HALVES {
-                                if v != 0 {
-                                    return Err(LfmExecError::KeccakSpareLaneNonZero {
-                                        addr: cell.0,
-                                        lane: l,
-                                    });
-                                }
-                            } else if v >= 1u64 << 32 {
-                                return Err(LfmExecError::NotU32Half {
-                                    addr: cell.0,
-                                    lane: l,
-                                });
-                            } else {
-                                bh[h] = v as u32;
-                            }
-                        }
-                    }
-                    for (h, half) in bh.iter().enumerate() {
-                        block[4 * h..4 * h + 4].copy_from_slice(&half.to_le_bytes());
-                    }
-                    for lane in 0..k::RATE_LANES {
-                        let mut chunk = [0u8; 8];
-                        chunk.copy_from_slice(&block[lane * 8..lane * 8 + 8]);
-                        perm_in[lane] ^= u64::from_le_bytes(chunk);
-                    }
-                }
-
-                let output = super::keccak_adapter::permute(perm_in);
-                for (cell, w) in op
-                    .outs
-                    .iter()
-                    .zip(super::keccak_adapter::state_to_words(&output))
-                {
-                    m.write(*cell, w)?;
-                }
-                if let Some(rev) = &op.rev {
-                    let words = super::keccak_adapter::reversed_digest_words(&output);
-                    for (cell, w) in rev.outs.iter().zip(words) {
-                        m.write(*cell, w)?;
-                    }
-                }
-                sink.put(
-                    &mut records.keccak,
-                    KeccakRow {
-                        mode: op.mode,
-                        state,
-                        block,
-                        perm_in,
-                        output,
-                    },
-                );
-            }
             Instr::Blake3(op) => {
                 use super::layout::blake3 as l;
                 // 7 words × 4 lanes → the 28 input `u32` words, with no spare
-                // slots: 28 divides by 4 exactly, so unlike `KeccakF` there is
-                // no must-be-zero tail lane to police.
+                // slots: 28 divides by 4 exactly.
                 let mut words = [0u32; l::IN_U32];
                 for (j, cell) in op.ins.iter().enumerate() {
                     let w = m.read_word(*cell)?;
@@ -1318,7 +1197,6 @@ fn execute_inner(
             records.select.len(),
             records.bitdec.len(),
             records.hash.len(),
-            records.keccak.len(),
             records.blake3.len(),
             records.lanes.len(),
             records.hint.len(),
@@ -1331,7 +1209,6 @@ fn execute_inner(
             program.groups.select.real_rows,
             program.groups.bitdec.real_rows,
             program.groups.hash.real_rows,
-            program.groups.keccak.real_rows,
             program.groups.blake3.real_rows,
             program.groups.lanes.real_rows,
             program.groups.hint.real_rows,

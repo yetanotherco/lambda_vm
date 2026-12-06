@@ -7,16 +7,15 @@ use stark::trace::TraceTable;
 
 use crate::tables::types::{FE, GoldilocksExtension, GoldilocksField, zeroed_fe_vec};
 
-use crate::tables::{bitwise, keccak_rc, keccak_rnd};
+use crate::tables::bitwise;
 
 use super::blake3_chip;
 use super::blake3_socket;
-use super::chips::{balu, bitdec, const_, hash, hint, keccak, lanes, public, select, xalu};
+use super::chips::{balu, bitdec, const_, hash, hint, lanes, public, select, xalu};
 use super::compiler::{ColumnGroup, LfmProgram};
 use super::executor::LfmRecords;
 use super::hash::{HasherKind, LfmHasher};
 use super::instr::{HashMode, Instr};
-use super::keccak_adapter::{self, KeccakAdapterOperation};
 use super::layout;
 use super::merge::{MergeChip, MergePlan, MergedLayout, PartShape};
 
@@ -33,7 +32,6 @@ pub struct LfmTraces {
     /// `LFM_HASH` chunks 1.. — empty unless the program's policy split
     /// the table (`chunking::HashChunking`); [`Self::hash`] is then chunk 0.
     pub hash_tail: Vec<TraceTable<F, E>>,
-    pub keccak: TraceTable<F, E>,
     /// One trace per `LFM_BLAKE3` chunk (see [`super::chunking::Blake3Chunking`]).
     /// A `Vec` even when the policy is the default single table, so the prove and
     /// verify paths have one shape to walk rather than two.
@@ -42,16 +40,8 @@ pub struct LfmTraces {
     pub hint: TraceTable<F, E>,
     pub public: TraceTable<F, E>,
     pub range: TraceTable<F, E>,
-    /// The three production keccak-family tables, proved unchanged. They carry
-    /// no LFM instruction column group: `KECCAK_RND` has no preprocessed
-    /// columns at all, and the other two have fixed, program-independent ones.
-    ///
-    /// `KECCAK_RND` is one trace per chunk (see [`super::chunking`]); the
-    /// other two stay single shared instances whose multiplicities count the
-    /// lookups from *every* chunk — including `LFM_BLAKE3`'s, which `BITWISE`
-    /// receives whole however that chip's rows were split.
-    pub keccak_rnd: Vec<TraceTable<F, E>>,
-    pub keccak_rc: TraceTable<F, E>,
+    /// The hosted `BITWISE` table: one shared instance whose multiplicities
+    /// count the lookups from every `LFM_BLAKE3` chunk.
     pub bitwise: TraceTable<F, E>,
     /// The merged tables (`LAMBDA_VM_ZF_LFM_MERGE`), one per group of
     /// [`Self::merge_plan`], in its order: the group's chips side by side
@@ -452,30 +442,6 @@ pub(super) fn build_traces_merged(
         })
         .collect();
 
-    // Use the compiler's `layout::keccak::tag_for_row` for the matching Keccak bus tags. The family
-    // sees the post-XOR permutation input on absorb rows.
-    let keccak_ops: Vec<KeccakAdapterOperation> = records
-        .keccak
-        .iter()
-        .enumerate()
-        .map(|(row, r)| KeccakAdapterOperation {
-            tag: layout::keccak::tag_for_row(row),
-            input: r.perm_in,
-        })
-        .collect();
-
-    // The round operations split across `KECCAK_RND` chunks; the chip has no
-    // row-to-row constraints, so a chunk is just a slice of the permutations
-    // (see `chunking`). The chunk *count* is program shape, so this uses the
-    // program's pinned policy rather than anything derived here.
-    let round_ops = keccak_adapter::round_operations(&keccak_ops);
-    let keccak_rnd_traces: Vec<_> = program
-        .chunking
-        .split(&round_ops)
-        .into_iter()
-        .map(keccak_rnd::generate_keccak_rnd_trace)
-        .collect();
-
     // Slice BLAKE3 records and their preprocessed instruction group at the same chunk boundaries.
     // Materialize each group only while filling its trace.
     let blake3_traces: Vec<TraceTable<F, E>> = (0..program.blake3_chunk_count())
@@ -491,31 +457,15 @@ pub(super) fn build_traces_merged(
         })
         .collect();
 
-    // KECCAK_RC and BITWISE are single shared tables: their multiplicities are
-    // totals over the whole proof, so they are fed the complete operation list
-    // regardless of how the round rows were chunked.
-    let mut keccak_rc_trace = keccak_rc::generate_keccak_rc_trace();
-    keccak_rc::update_multiplicities(&mut keccak_rc_trace, keccak_ops.len());
-
+    // BITWISE is a single shared table: its multiplicities are totals over the
+    // whole proof, so it is fed the complete operation list regardless of how
+    // the rows were chunked.
     let mut histogram = bitwise::BitwiseHistogram::new();
-    histogram.add_ops(&keccak_adapter::bitwise_ops_for(&keccak_ops));
-    // A KECCAK_RND padding row sends the round's byte checks as `ARE_BYTES[0, 0]`
-    // (`keccak_rnd::ARE_BYTES_PER_ROW` a row): each chunk's padding rows. A
-    // program without keccak ops has one empty chunk, which counts none: the
-    // chip is not instantiated then ([`super::airs::ChipSet::keccak`]).
-    for ops in program.chunking.split(&round_ops) {
-        histogram.bump_n(
-            bitwise::BitwiseOperation::byte_op(bitwise::BitwiseOperationType::AreBytes, 0, 0),
-            keccak_rnd::padding_are_bytes(ops.len()),
-        );
-    }
     // `LFM_BLAKE3` is a BITWISE consumer on every row — ~1,248 lookups per
     // compression. Unconditional, unlike the socket's below: the chip is a
     // member of the fixed set, so its lookups are a property of the program,
     // not of the hash choice.
     histogram.add_ops(&blake3_chip::bitwise_ops_for(&records.blake3));
-    // Absorb rows additionally send one BYTE_ALU[XOR] lookup per rate byte.
-    histogram.add_ops(&keccak_adapter::absorb_bitwise_ops(&records.keccak));
     // Under BLAKE3 the hash chip is a BITWISE consumer too — over a thousand
     // lookups per compression. Every other hasher sends none, so this is the
     // one place the shared table's multiplicities depend on the hash choice.
@@ -658,20 +608,6 @@ pub(super) fn build_traces_merged(
         }),
         hash: hash_trace(0),
         hash_tail: (1..hash_count).map(hash_trace).collect(),
-        keccak: chip_trace(walk, &g.keccak, keccak::cols::NUM_COLUMNS, |row, out| {
-            let r = &records.keccak[row];
-            for lane in 0..25 {
-                for b in 0..8 {
-                    let byte = |v: u64| FE::from(u64::from((v >> (8 * b)) as u8));
-                    out[keccak::cols::state_byte(lane, b)] = byte(r.state[lane]);
-                    out[keccak::cols::perm_in_byte(lane, b)] = byte(r.perm_in[lane]);
-                    out[keccak::cols::out_byte(lane, b)] = byte(r.output[lane]);
-                }
-            }
-            for (k, &v) in r.block.iter().enumerate() {
-                out[keccak::cols::BLOCK + k] = FE::from(u64::from(v));
-            }
-        }),
         blake3: blake3_traces,
         lanes: own(MergeChip::Lanes, &g.lanes),
         hint: own(MergeChip::Hint, &g.hint),
@@ -688,8 +624,6 @@ pub(super) fn build_traces_merged(
                 |_, _| {},
             )
         }),
-        keccak_rnd: keccak_rnd_traces,
-        keccak_rc: keccak_rc_trace,
         bitwise: bitwise_trace,
         merged,
         merge_plan: plan.clone(),

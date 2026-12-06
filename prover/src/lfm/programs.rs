@@ -77,46 +77,6 @@ pub fn permute_coverage_program() -> LfmProgram {
     compile(permute_coverage_program_source())
 }
 
-/// Number of arena words the keccak-chain program ingests: one full state.
-pub const KECCAK_CHAIN_ARENA_WORDS: u32 = super::layout::keccak::NUM_WORDS as u32;
-
-/// Chain two Keccak permutations so the second reads the first's state words directly. This checks
-/// both the `u32` lane layout and the two zero padding lanes.
-pub fn keccak_chain_program_source() -> LfmProgramSource {
-    let mut b = LfmBuilder::new().with_wrap_hash(WrapHash::Keccak);
-
-    let arena = b.declare_arena(KECCAK_CHAIN_ARENA_WORDS);
-    let state: [Cell; 13] = core::array::from_fn(|i| b.hint_word(arena, i as u32));
-
-    let once = b.keccak_f(state);
-    let twice = b.keccak_f(once);
-
-    // Expose enough to pin both permutations: the intermediate state's first
-    // word and the final state's first two.
-    b.public(once[0]);
-    b.public(twice[0]);
-    b.public(twice[1]);
-
-    b.finish()
-}
-
-/// Publish Keccak over `len_bytes` hinted bytes. The byte length fixes the instruction count and
-/// program identity.
-pub fn keccak_sponge_program_source(len_bytes: usize) -> LfmProgramSource {
-    let mut b = LfmBuilder::new().with_wrap_hash(WrapHash::Keccak);
-    let num_halves = super::keccak_host::num_stream_halves(len_bytes) as u32;
-    let arena = b.declare_arena(num_halves);
-    let stream: Vec<_> = (0..num_halves).map(|i| b.hint_felt(arena, i)).collect();
-    let digest = super::edsl::keccak256(&mut b, &stream, len_bytes);
-    b.public(digest[0]);
-    b.public(digest[1]);
-    b.finish()
-}
-
-pub fn keccak_sponge_program(len_bytes: usize) -> LfmProgram {
-    compile(keccak_sponge_program_source(len_bytes))
-}
-
 /// Publish a BLAKE3 chain digest over `len_bytes` hinted bytes. This unregistered fixture pins the
 /// builder to the BLAKE3 path.
 pub fn blake3_sponge_program_source(len_bytes: usize) -> LfmProgramSource {
@@ -151,8 +111,8 @@ pub const TRANSCRIPT_SEED: &[u8] = b"lfm-transcript-replay-v0";
 /// First absorb: 32 bytes, the shape a commitment root arrives in.
 pub const TRANSCRIPT_ABSORB_A: usize = 32;
 
-/// Second absorb: one full keccak rate, chosen so the segment it lands in
-/// (32 reversed-digest bytes + 136) needs TWO rate blocks — the multi-block
+/// Second absorb: 136 bytes, chosen so the segment it lands in (32
+/// reversed-digest bytes + 136) needs several hash blocks — the multi-block
 /// path inside a replay, which no earlier test reaches.
 pub const TRANSCRIPT_ABSORB_B: usize = 136;
 
@@ -231,25 +191,6 @@ pub fn transcript_replay_program_source() -> LfmProgramSource {
     b.public(s[0]);
     b.public(s[1]);
     b.public(f3.as_cell());
-    b.finish()
-}
-
-/// Absorb a computed digest and sample a challenge to check the root lane ordering against the host
-/// transcript.
-pub fn transcript_absorb_digest_program_source(len_bytes: usize) -> LfmProgramSource {
-    use super::builder::Felt;
-    use super::transcript_replay::TranscriptReplay;
-
-    let mut b = LfmBuilder::new().with_wrap_hash(WrapHash::Blake3);
-    let num_halves = super::keccak_host::num_stream_halves(len_bytes) as u32;
-    let arena = b.declare_arena(num_halves);
-    let stream: Vec<Felt> = (0..num_halves).map(|i| b.hint_felt(arena, i)).collect();
-    let digest = super::edsl::keccak256(&mut b, &stream, len_bytes);
-
-    let mut t = TranscriptReplay::new(TRANSCRIPT_SEED);
-    t.append_digest(&mut b, &digest);
-    let f = t.sample_felt(&mut b);
-    b.public(f.as_cell());
     b.finish()
 }
 

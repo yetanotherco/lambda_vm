@@ -19,7 +19,7 @@
 //! the registry is the record. There is no off-switch, and there must never
 //! be one.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use math::field::traits::IsPrimeField;
 
@@ -61,18 +61,6 @@ pub enum LfmViolation {
     DirtyPadding { chip: &'static str, row: usize },
     /// Check 7 — a `Hint` outside the declared arena schema.
     ArenaOutOfBounds { arena: u32, index: u32 },
-    /// Check 8 — two `LFM_KECCAK` rows carry the same tag.
-    ///
-    /// The tag is the only thing binding a permutation's request token to its
-    /// reply token: with a duplicate, a prover can swap the two rows' output
-    /// states and the `Keccak` bus still balances. This is not theoretical —
-    /// `keccak_probe::duplicate_tag_output_swap_accepts_demonstrating_hazard`
-    /// exhibits the forgery against the raw family. Tags are preprocessed
-    /// program data, so this check is what makes them trustworthy.
-    DuplicateKeccakTag { tag: (u64, u64) },
-    /// Check 8 — a tag half at or above `2^32`, so it cannot equal the
-    /// `DWordWL` timestamp any `KECCAK_RND` row carries.
-    MalformedKeccakTag { row: usize },
     /// Check 9 — a multiplicity column outside the legal range.
     ///
     /// A multiplicity is a static read count: a small non-negative integer.
@@ -114,22 +102,20 @@ pub fn validate(program: &LfmProgram) -> Result<(), LfmViolation> {
     check_multiplicities(program)?;
     check_arenas(program)?;
     check_groups(program)?;
-    check_keccak_tags(&program.groups.keccak)?;
     Ok(())
 }
 
-/// [`validate`]'s five checks at once, each on a thread of its own: the same
+/// [`validate`]'s four checks at once, each on a thread of its own: the same
 /// checks over the same program, so the same verdict. Of several failures,
 /// the one [`validate`] reports, the earliest check's in its order, is the
 /// answer (every check runs to its end; none is skipped).
 pub fn validate_at_once(program: &LfmProgram) -> Result<(), LfmViolation> {
     type Check = fn(&LfmProgram) -> Result<(), LfmViolation>;
-    const CHECKS: [Check; 5] = [
+    const CHECKS: [Check; 4] = [
         check_writes_and_reads,
         check_multiplicities,
         check_arenas,
         check_groups,
-        |p: &LfmProgram| check_keccak_tags(&p.groups.keccak),
     ];
     let verdicts: Vec<Result<(), LfmViolation>> = std::thread::scope(|scope| {
         let others: Vec<_> = CHECKS[1..]
@@ -148,25 +134,6 @@ pub fn validate_at_once(program: &LfmProgram) -> Result<(), LfmViolation> {
         out
     });
     verdicts.into_iter().collect()
-}
-
-/// Check 8: `LFM_KECCAK` tags are well-formed and pairwise distinct.
-///
-/// Padding rows are skipped: their `IS_REAL` is zero, so they emit no bus
-/// tokens and their all-zero tag binds nothing.
-pub(crate) fn check_keccak_tags(group: &ColumnGroup) -> Result<(), LfmViolation> {
-    let mut seen = HashSet::new();
-    for row in 0..group.real_rows {
-        let lo = GoldilocksField::canonical(group.at(row, layout::keccak::TAG_LO).value());
-        let hi = GoldilocksField::canonical(group.at(row, layout::keccak::TAG_HI).value());
-        if lo >= 1u64 << 32 || hi >= 1u64 << 32 {
-            return Err(LfmViolation::MalformedKeccakTag { row });
-        }
-        if !seen.insert((lo, hi)) {
-            return Err(LfmViolation::DuplicateKeccakTag { tag: (lo, hi) });
-        }
-    }
-    Ok(())
 }
 
 /// Checks 1–3: uniqueness, read-has-writer, acyclicity.
@@ -351,16 +318,6 @@ pub(crate) fn check_instr_multiplicities(
                 return Err(LfmViolation::CompressSlotNotPlaceholder { instr: idx });
             }
         }
-        Instr::KeccakF(k) => {
-            for i in 0..layout::keccak::NUM_WORDS {
-                check(k.outs[i], k.mults[i])?;
-            }
-            if let Some(rev) = &k.rev {
-                for i in 0..layout::keccak::DIGEST_WORDS {
-                    check(rev.outs[i], rev.mults[i])?;
-                }
-            }
-        }
         Instr::Blake3(k) => {
             for i in 0..layout::blake3::OUT_WORDS {
                 check(k.outs[i], k.mults[i])?;
@@ -424,7 +381,6 @@ fn check_groups(program: &LfmProgram) -> Result<(), LfmViolation> {
         ("LFM_SELECT", &g.select),
         ("LFM_BITDEC", &g.bitdec),
         ("LFM_HASH", &g.hash),
-        ("LFM_KECCAK", &g.keccak),
         ("LFM_BLAKE3", &g.blake3),
         ("LFM_LANES", &g.lanes),
         ("LFM_HINT", &g.hint),
@@ -467,7 +423,6 @@ pub(crate) fn check_group_shapes(
     chip_real("LFM_SELECT", &g.select, counts.select)?;
     chip_real("LFM_BITDEC", &g.bitdec, counts.bitdec)?;
     chip_real("LFM_HASH", &g.hash, counts.hash)?;
-    chip_real("LFM_KECCAK", &g.keccak, counts.keccak)?;
     chip_real("LFM_BLAKE3", &g.blake3, counts.blake3)?;
     chip_real("LFM_LANES", &g.lanes, counts.lanes)?;
     chip_real("LFM_HINT", &g.hint, counts.hint)?;
@@ -526,7 +481,6 @@ pub(crate) fn check_rows(
         layout::hash::NUM_SELECTORS,
     )?;
     one_hot(&g.lanes, "LFM_LANES", layout::lanes::MODE_PACK, 2)?;
-    one_hot(&g.keccak, "LFM_KECCAK", layout::keccak::MODE_PERM, 2)?;
     // `LFM_BLAKE3` has ONE mode, so its is-real flag is a flag rather than a
     // one-hot run — the same shape `LFM_SELECT` and `LFM_BITDEC` have. The AIR
     // keeps its own ungated `IS_BIT(MU)` belt-over-suspenders; this is what
@@ -544,8 +498,7 @@ pub(crate) fn check_rows(
 }
 
 /// The hard ceiling on any multiplicity, independent of the per-chip
-/// accounting below and of how that accounting might drift: `2^32`, the same
-/// canonical-range shape check 8 uses on the keccak tags. Under it no
+/// accounting below and of how that accounting might drift: `2^32`. Under it no
 /// multiplicity can reach the half of the field the bus reads as negative, and
 /// no sum of them over a program of any buildable size can wrap the modulus —
 /// which is what the LogUp argument needs in order to mean what it says.
@@ -567,17 +520,13 @@ fn mult_bound(g: &LfmColumnGroups) -> u64 {
 /// [`LfmColumnGroups::as_array`]'s order: all it reads.
 pub(crate) fn mult_bound_of_rows(rows: &[usize; super::compiler::NUM_CHIPS]) -> u64 {
     use super::compiler::chip;
-    let receives_per_row: [(usize, u64); 15] = [
-        (chip::CONST, 0),  // reads nothing
-        (chip::BALU, 3),   // A, B, C
-        (chip::XALU, 3),   // A, B, C
-        (chip::SELECT, 3), // BIT, IN_L, IN_R
-        (chip::BITDEC, 1), // IN
-        (chip::HASH, 3),   // IN0..IN2
-        (
-            chip::KECCAK,
-            (layout::keccak::NUM_WORDS + layout::keccak::BLOCK_WORDS) as u64,
-        ), // state + rate block
+    let receives_per_row: [(usize, u64); super::compiler::NUM_CHIPS] = [
+        (chip::CONST, 0),                                // reads nothing
+        (chip::BALU, 3),                                 // A, B, C
+        (chip::XALU, 3),                                 // A, B, C
+        (chip::SELECT, 3),                               // BIT, IN_L, IN_R
+        (chip::BITDEC, 1),                               // IN
+        (chip::HASH, 3),                                 // IN0..IN2
         (chip::BLAKE3, layout::blake3::IN_WORDS as u64), // h | m | params
         (chip::LANES, 5),  // the word (Unpack) or the four lanes (Pack)
         (chip::HINT, 0),   // reads nothing
@@ -604,7 +553,7 @@ pub(crate) fn mult_bound_of_rows(rows: &[usize; super::compiler::NUM_CHIPS]) -> 
 /// pinned to `{0,1}` on real rows by check 5 and to 0 on padding rows by
 /// check 6 — the send gates listed here are the only unbounded ones.
 pub(crate) fn mult_columns(g: &LfmColumnGroups) -> Vec<(&'static str, &ColumnGroup, Vec<usize>)> {
-    use layout::{balu, bitdec, blake3, const_, hash, hint, keccak, lanes, select, xalu};
+    use layout::{balu, bitdec, blake3, const_, hash, hint, lanes, select, xalu};
     vec![
         ("LFM_CONST", &g.const_, vec![const_::MULT]),
         ("LFM_BALU", &g.balu, vec![balu::MULT]),
@@ -629,14 +578,6 @@ pub(crate) fn mult_columns(g: &LfmColumnGroups) -> Vec<(&'static str, &ColumnGro
             "LFM_HASH",
             &g.hash,
             vec![hash::MULT0, hash::MULT1, hash::MULT2],
-        ),
-        (
-            "LFM_KECCAK",
-            &g.keccak,
-            (0..keccak::NUM_WORDS)
-                .map(keccak::mult)
-                .chain((0..keccak::DIGEST_WORDS).map(keccak::rev_mult))
-                .collect(),
         ),
         (
             "LFM_BLAKE3",
@@ -672,8 +613,8 @@ pub(crate) fn mult_columns(g: &LfmColumnGroups) -> Vec<(&'static str, &ColumnGro
 /// words under the IV, no third or fourth block word under a felt block).
 ///
 /// The tag is what binds a head row to its seven round rows on the round
-/// chain, as `LFM_KECCAK`'s tag binds a request to its reply: two equal tags
-/// would let a prover swap two compressions' round rows. It is the row
+/// chain: two equal tags would let a prover swap two compressions' round
+/// rows. It is the row
 /// ordinal + 1 by construction ([`layout::b3l::tag_for_row`]); this is what
 /// makes that a checked property of the program. `group` holds the rows
 /// from the program's row `first` on.
@@ -828,7 +769,6 @@ pub(crate) struct PartitionCounts {
     select: usize,
     bitdec: usize,
     hash: usize,
-    keccak: usize,
     blake3: usize,
     lanes: usize,
     hint: usize,
@@ -848,7 +788,6 @@ fn partition_counts(instrs: &[Instr]) -> PartitionCounts {
         select: 0,
         bitdec: 0,
         hash: 0,
-        keccak: 0,
         blake3: 0,
         lanes: 0,
         hint: 0,
@@ -866,7 +805,6 @@ fn partition_counts(instrs: &[Instr]) -> PartitionCounts {
             Instr::Select { .. } => c.select += 1,
             Instr::BitDec { .. } => c.bitdec += 1,
             Instr::Hash { .. } => c.hash += 1,
-            Instr::KeccakF(_) => c.keccak += 1,
             Instr::Blake3(_) => c.blake3 += 1,
             Instr::B3l(_) => c.b3l += 1,
             Instr::Mux { .. } => c.mux += 1,

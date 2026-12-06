@@ -139,7 +139,6 @@ pub(crate) fn census_program(index: usize, program: &super::compiler::LfmProgram
         use std::mem::{size_of, size_of_val};
         match i {
             Instr::BitDec { bits, .. } => bits.capacity() * size_of::<(super::instr::Addr, u64)>(),
-            Instr::KeccakF(k) => size_of_val(&**k),
             Instr::Blake3(k) => size_of_val(&**k),
             Instr::B3l(k) => size_of_val(&**k),
             Instr::CapTable(c) => {
@@ -173,7 +172,6 @@ pub(crate) fn census_program(index: usize, program: &super::compiler::LfmProgram
         ("SELECT", &g.select),
         ("BITDEC", &g.bitdec),
         ("HASH", &g.hash),
-        ("KECCAK", &g.keccak),
         ("BLAKE3", &g.blake3),
         ("LANES", &g.lanes),
         ("HINT", &g.hint),

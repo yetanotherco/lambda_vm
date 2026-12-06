@@ -49,8 +49,8 @@ impl ChipKind {
     ];
 
     /// The chip an LFM AIR's name names, if its tables can be held as
-    /// records (`None` for `LFM_HASH`, the keccak and BLAKE3 chips, and any
-    /// other table).
+    /// records (`None` for `LFM_HASH`, the BLAKE3 chip, and any other
+    /// table).
     pub(crate) fn of_air(name: &str) -> Option<Self> {
         Some(match name {
             "LFM_CONST" => ChipKind::Const,

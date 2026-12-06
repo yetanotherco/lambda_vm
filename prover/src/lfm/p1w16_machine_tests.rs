@@ -158,7 +158,7 @@ fn the_air_set_under_the_socket_carries_the_socket_chip() {
     use super::chips::hash;
     let opts = super::proof::aggregation_wrap_options();
     let roots = [[0u8; 32]; NUM_LFM_CHIPS];
-    let airs = LfmAirs::new_with_hasher(&roots, &opts, 1, HasherKind::Poseidon1W16, ChipSet::FULL);
+    let airs = LfmAirs::new_with_hasher(&roots, &opts, HasherKind::Poseidon1W16, ChipSet::FULL);
     let names: Vec<&str> = airs.air_refs().iter().map(|a| a.name()).collect();
     assert!(names.contains(&"LFM_HASH"));
     assert_eq!(hash::num_columns(HasherKind::Poseidon1W16), 329);

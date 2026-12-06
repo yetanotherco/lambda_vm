@@ -1088,13 +1088,7 @@ fn emit_chain(
     // The run's `eq(ρ, p)`s, once round 0 has drawn `ρ`; none for one tree.
     let mut eqs: Vec<Ext> = Vec::new();
     // Under a final polynomial: the values it was sent as, and the challenges
-    // of the sumchecks after it, where it is evaluated for `f(α)`. Only the
-    // binary BLAKE3 trees' chains take one (the BLAKE3 base's format): no
-    // other hash's final round is gated.
-    assert!(
-        shape.final_at.is_none() || b.wrap_hash() == WrapHash::Blake3,
-        "a final polynomial is emitted under the BLAKE3 base's binary trees only"
-    );
+    // of the sumchecks after it, where it is evaluated for `f(α)`.
     let mut final_sent: Option<&[Ext]> = None;
     let mut tail_alphas: Vec<Ext> = Vec::new();
     // Under the round form, each query's shift claim: its `γ^{j+1}`, its point
@@ -3165,7 +3159,7 @@ pub struct ChipRows {
     pub bitdec: usize,
     pub consts: usize,
     pub public: usize,
-    /// `KeccakF` and `Blake3`: none in a WHIR leaf.
+    /// `Blake3` and `B3l`.
     pub accel: usize,
 }
 
@@ -3264,7 +3258,7 @@ impl ChipRows {
                 Instr::BitDec { .. } => &mut rows.bitdec,
                 Instr::Const { .. } => &mut rows.consts,
                 Instr::Public { .. } => &mut rows.public,
-                Instr::KeccakF(_) | Instr::Blake3(_) | Instr::B3l(_) => &mut rows.accel,
+                Instr::Blake3(_) | Instr::B3l(_) => &mut rows.accel,
             };
             *chip += 1;
         }

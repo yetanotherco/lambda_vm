@@ -17,8 +17,8 @@
 use crate::tables::types::FE;
 
 use super::builder::{ArenaSchema, LfmProgramSource};
-use super::chunking::{Blake3Chunking, HashChunking, KeccakChunking};
-use super::instr::{Addr, BaseOp, ExtOp, HashMode, Instr, KeccakMode};
+use super::chunking::{Blake3Chunking, HashChunking};
+use super::instr::{Addr, BaseOp, ExtOp, HashMode, Instr};
 use super::layout::{self, padded_rows};
 
 /// One chip's instruction column group: a row-major matrix, zero-padded to a
@@ -59,9 +59,9 @@ impl ColumnGroupBuilder {
         }
     }
 
-    /// The ordinal the next row will take in the whole group. `LFM_KECCAK`
-    /// and the lean head bind it into the row as a structural tag, so it has
-    /// to be read before [`Self::open_row`].
+    /// The ordinal the next row will take in the whole group. The lean head
+    /// binds it into the row as a structural tag, so it has to be read before
+    /// [`Self::open_row`].
     fn next_row(&self) -> usize {
         self.first + self.real_rows
     }
@@ -119,7 +119,7 @@ impl ColumnGroup {
 
 /// The program-dependent instruction column groups, in the frozen chip order.
 /// (`LFM_RANGE`'s group is program-independent and materialized at commitment
-/// time; the three hosted keccak-family tables carry no LFM group at all.)
+/// time.)
 #[derive(Debug, Clone)]
 pub struct LfmColumnGroups {
     pub const_: ColumnGroup,
@@ -128,7 +128,6 @@ pub struct LfmColumnGroups {
     pub select: ColumnGroup,
     pub bitdec: ColumnGroup,
     pub hash: ColumnGroup,
-    pub keccak: ColumnGroup,
     pub blake3: ColumnGroup,
     pub lanes: ColumnGroup,
     pub hint: ColumnGroup,
@@ -150,7 +149,7 @@ pub struct LfmColumnGroups {
 }
 
 /// The chips with an instruction group, in [`LfmColumnGroups`]' order.
-pub(crate) const NUM_CHIPS: usize = 15;
+pub(crate) const NUM_CHIPS: usize = 14;
 
 /// Each chip's index in [`LfmColumnGroups`]' order ([`LfmColumnGroups::as_array`]).
 pub(crate) mod chip {
@@ -160,15 +159,14 @@ pub(crate) mod chip {
     pub(crate) const SELECT: usize = 3;
     pub(crate) const BITDEC: usize = 4;
     pub(crate) const HASH: usize = 5;
-    pub(crate) const KECCAK: usize = 6;
-    pub(crate) const BLAKE3: usize = 7;
-    pub(crate) const LANES: usize = 8;
-    pub(crate) const HINT: usize = 9;
-    pub(crate) const PUBLIC: usize = 10;
-    pub(crate) const B3L: usize = 11;
-    pub(crate) const MUX: usize = 12;
-    pub(crate) const CAP: usize = 13;
-    pub(crate) const CAP_READ: usize = 14;
+    pub(crate) const BLAKE3: usize = 6;
+    pub(crate) const LANES: usize = 7;
+    pub(crate) const HINT: usize = 8;
+    pub(crate) const PUBLIC: usize = 9;
+    pub(crate) const B3L: usize = 10;
+    pub(crate) const MUX: usize = 11;
+    pub(crate) const CAP: usize = 12;
+    pub(crate) const CAP_READ: usize = 13;
 }
 
 impl LfmColumnGroups {
@@ -182,7 +180,6 @@ impl LfmColumnGroups {
             select,
             bitdec,
             hash,
-            keccak,
             blake3,
             lanes,
             hint,
@@ -199,7 +196,6 @@ impl LfmColumnGroups {
             select,
             bitdec,
             hash,
-            keccak,
             blake3,
             lanes,
             hint,
@@ -220,7 +216,6 @@ impl LfmColumnGroups {
             &self.select,
             &self.bitdec,
             &self.hash,
-            &self.keccak,
             &self.blake3,
             &self.lanes,
             &self.hint,
@@ -244,7 +239,6 @@ pub(crate) fn chip_rows_of(instr: &Instr) -> (usize, usize) {
         Instr::Select { .. } => (chip::SELECT, 1),
         Instr::BitDec { .. } => (chip::BITDEC, 1),
         Instr::Hash { .. } => (chip::HASH, 1),
-        Instr::KeccakF(_) => (chip::KECCAK, 1),
         Instr::Blake3(_) => (chip::BLAKE3, 1),
         Instr::Pack { .. } | Instr::Unpack { .. } => (chip::LANES, 1),
         Instr::Hint { .. } => (chip::HINT, 1),
@@ -265,10 +259,6 @@ pub struct LfmProgram {
     pub arena_schema: ArenaSchema,
     pub public_len: u32,
     pub groups: LfmColumnGroups,
-    /// How this program's permutations are spread over `KECCAK_RND`
-    /// instances. Program shape, not a runtime knob: it is fixed here, bound
-    /// into the program digest and pinned in the registry.
-    pub chunking: KeccakChunking,
     /// BLAKE3 chunking affects program shape because each chunk has its own instruction commitment.
     pub blake3_chunking: Blake3Chunking,
     /// How this program's hash rows are spread over `LFM_HASH` instances — one
@@ -292,13 +282,6 @@ impl LfmProgram {
     /// hasher its caller names (the levels' socket for a W-LFM level).
     pub fn hasher(&self, default: super::hash::HasherKind) -> super::hash::HasherKind {
         default
-    }
-
-    /// Change how the Keccak round rows are distributed across AIR instances. The compiled rows
-    /// stay the same.
-    pub fn with_keccak_chunking(mut self, chunking: KeccakChunking) -> Self {
-        self.chunking = chunking;
-        self
     }
 
     /// Change the BLAKE3 partition after compilation. Recompute each chunk's instruction-group root
@@ -440,16 +423,6 @@ pub(crate) fn backfill(instr: &mut Instr, take_mult: &mut impl FnMut(Addr) -> u6
                 mults[i] = take_mult(outs[i]);
             }
         }
-        Instr::KeccakF(k) => {
-            for i in 0..layout::keccak::NUM_WORDS {
-                k.mults[i] = take_mult(k.outs[i]);
-            }
-            if let Some(rev) = &mut k.rev {
-                for i in 0..layout::keccak::DIGEST_WORDS {
-                    rev.mults[i] = take_mult(rev.outs[i]);
-                }
-            }
-        }
         Instr::Blake3(k) => {
             for i in 0..layout::blake3::OUT_WORDS {
                 k.mults[i] = take_mult(k.outs[i]);
@@ -562,7 +535,6 @@ pub fn compile(source: LfmProgramSource) -> LfmProgram {
         num_addrs,
         arena_schema,
         public_len,
-        chunking: KeccakChunking::default(),
         blake3_chunking: Blake3Chunking::default(),
         // The hash split: read once at compile time, so every program this
         // process compiles carries the same policy.
@@ -648,39 +620,33 @@ pub(crate) fn compile_parallel_sliced(source: LfmProgramSource, slice: usize) ->
     drop(read_counts);
     let multiplicities = t.elapsed().as_secs_f64();
     let t = std::time::Instant::now();
-    // Pass 2: each slice's rows from where its ordinal-bound groups start.
-    let counts: Vec<(usize, usize)> = instrs
+    // Pass 2: each slice's rows from where its ordinal-bound group starts.
+    let counts: Vec<usize> = instrs
         .par_chunks(slice)
-        .map(|c| {
-            c.iter().fold((0, 0), |(k, b), i| match i {
-                Instr::KeccakF(_) => (k + 1, b),
-                Instr::B3l(_) => (k, b + 1),
-                _ => (k, b),
-            })
-        })
+        .map(|c| c.iter().filter(|i| matches!(i, Instr::B3l(_))).count())
         .collect();
-    let mut at = (0usize, 0usize);
-    let starts: Vec<(usize, usize)> = counts
+    let mut at = 0usize;
+    let starts: Vec<usize> = counts
         .iter()
-        .map(|&(k, b)| {
+        .map(|&b| {
             let start = at;
-            at = (at.0 + k, at.1 + b);
+            at += b;
             start
         })
         .collect();
-    let mut parts: Vec<[ColumnGroupBuilder; 15]> = instrs
+    let mut parts: Vec<[ColumnGroupBuilder; NUM_CHIPS]> = instrs
         .par_chunks(slice)
         .zip(starts.par_iter())
-        .map(|(c, &(k, b))| emit_rows(c, k, b).into_array())
+        .map(|(c, &b)| emit_rows(c, b).into_array())
         .collect();
     if parts.is_empty() {
-        parts.push(emit_rows(&[], 0, 0).into_array());
+        parts.push(emit_rows(&[], 0).into_array());
     }
     let rows = t.elapsed().as_secs_f64();
     let t = std::time::Instant::now();
     // Chip by chip, the slices' rows in order, padded: each cell copied once,
     // in parallel, into the group's one buffer.
-    let mut by_chip: Vec<Vec<ColumnGroupBuilder>> = (0..15).map(|_| Vec::new()).collect();
+    let mut by_chip: Vec<Vec<ColumnGroupBuilder>> = (0..NUM_CHIPS).map(|_| Vec::new()).collect();
     for part in parts {
         for (chip, builder) in part.into_iter().enumerate() {
             by_chip[chip].push(builder);
@@ -695,7 +661,6 @@ pub(crate) fn compile_parallel_sliced(source: LfmProgramSource, slice: usize) ->
         num_addrs,
         arena_schema,
         public_len,
-        chunking: KeccakChunking::default(),
         blake3_chunking: Blake3Chunking::default(),
         hash_chunking: HashChunking::for_process(groups.hash.real_rows),
         groups,
@@ -715,7 +680,6 @@ pub(crate) struct GroupBuilders {
     select: ColumnGroupBuilder,
     bitdec: ColumnGroupBuilder,
     hash: ColumnGroupBuilder,
-    keccak: ColumnGroupBuilder,
     blake3: ColumnGroupBuilder,
     lanes: ColumnGroupBuilder,
     hint: ColumnGroupBuilder,
@@ -728,7 +692,7 @@ pub(crate) struct GroupBuilders {
 
 impl GroupBuilders {
     /// The chips' builders in [`LfmColumnGroups`]' order.
-    pub(crate) fn into_array(self) -> [ColumnGroupBuilder; 15] {
+    pub(crate) fn into_array(self) -> [ColumnGroupBuilder; NUM_CHIPS] {
         [
             self.const_,
             self.balu,
@@ -736,7 +700,6 @@ impl GroupBuilders {
             self.select,
             self.bitdec,
             self.hash,
-            self.keccak,
             self.blake3,
             self.lanes,
             self.hint,
@@ -752,7 +715,7 @@ impl GroupBuilders {
     #[cfg(feature = "parallel")]
     fn groups_from(groups: Vec<ColumnGroup>) -> LfmColumnGroups {
         let mut groups = groups.into_iter();
-        let mut next = || groups.next().expect("fifteen chips");
+        let mut next = || groups.next().expect("every chip's group");
         LfmColumnGroups {
             const_: next(),
             balu: next(),
@@ -760,7 +723,6 @@ impl GroupBuilders {
             select: next(),
             bitdec: next(),
             hash: next(),
-            keccak: next(),
             blake3: next(),
             lanes: next(),
             hint: next(),
@@ -780,7 +742,6 @@ impl GroupBuilders {
             select: self.select.finish(),
             bitdec: self.bitdec.finish(),
             hash: self.hash.finish(),
-            keccak: self.keccak.finish(),
             blake3: self.blake3.finish(),
             lanes: self.lanes.finish(),
             hint: self.hint.finish(),
@@ -796,20 +757,18 @@ impl GroupBuilders {
 /// Pass 2: partition instructions per chip (program order preserved) and lay
 /// out each chip's instruction fields per [`super::layout`].
 fn emit_column_groups(instrs: &[Instr], _public_len: u32) -> LfmColumnGroups {
-    emit_rows(instrs, 0, 0).finish()
+    emit_rows(instrs, 0).finish()
 }
 
-/// Pass 2 over a slice of a program whose `LFM_KECCAK` rows start at the
-/// group's row `keccak_first` and whose lean head rows at `b3l_first` (the
-/// two groups whose rows bind their ordinal).
-pub(crate) fn emit_rows(instrs: &[Instr], keccak_first: usize, b3l_first: usize) -> GroupBuilders {
+/// Pass 2 over a slice of a program whose lean head rows start at the group's
+/// row `b3l_first` (the one group whose rows bind their ordinal).
+pub(crate) fn emit_rows(instrs: &[Instr], b3l_first: usize) -> GroupBuilders {
     let mut const_ = ColumnGroupBuilder::new(layout::const_::PREP_WIDTH);
     let mut balu = ColumnGroupBuilder::new(layout::balu::PREP_WIDTH);
     let mut xalu = ColumnGroupBuilder::new(layout::xalu::PREP_WIDTH);
     let mut select = ColumnGroupBuilder::new(layout::select::PREP_WIDTH);
     let mut bitdec = ColumnGroupBuilder::new(layout::bitdec::PREP_WIDTH);
     let mut hash = ColumnGroupBuilder::new(layout::hash::PREP_WIDTH);
-    let mut keccak = ColumnGroupBuilder::starting_at(layout::keccak::PREP_WIDTH, keccak_first);
     let mut blake3 = ColumnGroupBuilder::new(layout::blake3::PREP_WIDTH);
     let mut lanes = ColumnGroupBuilder::new(layout::lanes::PREP_WIDTH);
     let mut hint = ColumnGroupBuilder::new(layout::hint::PREP_WIDTH);
@@ -946,36 +905,6 @@ pub(crate) fn emit_rows(instrs: &[Instr], keccak_first: usize, b3l_first: usize)
                 hash.set(r, l::MULT0, fe(mults[0]));
                 hash.set(r, l::MULT1, fe(mults[1]));
                 hash.set(r, l::MULT2, fe(mults[2]));
-            }
-            Instr::KeccakF(op) => {
-                use layout::keccak as k;
-                // The tag is the row ordinal, so uniqueness is structural and
-                // the prover has no say (it is preprocessed data). See
-                // `layout::keccak::tag_for_row`.
-                let tag = k::tag_for_row(keccak.next_row());
-                let r = keccak.open_row();
-                keccak.set(r, k::TAG_LO, fe(tag & 0xFFFF_FFFF));
-                keccak.set(r, k::TAG_HI, fe(tag >> 32));
-                for j in 0..k::NUM_WORDS {
-                    keccak.set(r, k::in_addr(j), fe(op.ins[j].0));
-                    keccak.set(r, k::out_addr(j), fe(op.outs[j].0));
-                    keccak.set(r, k::mult(j), fe(op.mults[j]));
-                }
-                if let Some(rev) = &op.rev {
-                    for w in 0..k::DIGEST_WORDS {
-                        keccak.set(r, k::rev_addr(w), fe(rev.outs[w].0));
-                        keccak.set(r, k::rev_mult(w), fe(rev.mults[w]));
-                    }
-                }
-                match op.mode {
-                    KeccakMode::Permute => keccak.set(r, k::MODE_PERM, FE::one()),
-                    KeccakMode::Absorb => {
-                        keccak.set(r, k::MODE_ABSORB, FE::one());
-                        for j in 0..k::BLOCK_WORDS {
-                            keccak.set(r, k::block_addr(j), fe(op.block[j].0));
-                        }
-                    }
-                }
             }
             Instr::Blake3(op) => {
                 use layout::blake3 as l;
@@ -1130,7 +1059,6 @@ pub(crate) fn emit_rows(instrs: &[Instr], keccak_first: usize, b3l_first: usize)
         select,
         bitdec,
         hash,
-        keccak,
         blake3,
         lanes,
         hint,

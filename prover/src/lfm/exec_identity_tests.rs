@@ -123,7 +123,6 @@ pub(super) fn assert_executions_identical(
     assert_rows_identical(case, "LFM_SELECT", &ra.select, &rb.select);
     assert_rows_identical(case, "LFM_BITDEC", &ra.bitdec, &rb.bitdec);
     assert_rows_identical(case, "LFM_HASH", &ra.hash, &rb.hash);
-    assert_rows_identical(case, "LFM_KECCAK", &ra.keccak, &rb.keccak);
     assert_rows_identical(case, "LFM_BLAKE3", &ra.blake3, &rb.blake3);
     assert_rows_identical(case, "LFM_LANES", &ra.lanes, &rb.lanes);
     assert_rows_identical(case, "LFM_HINT", &ra.hint, &rb.hint);
@@ -226,7 +225,6 @@ fn the_parallel_executor_is_byte_identical_to_the_serial_reference() {
             ("LFM_SELECT", r.select.len()),
             ("LFM_BITDEC", r.bitdec.len()),
             ("LFM_HASH", r.hash.len()),
-            ("LFM_KECCAK", r.keccak.len()),
             ("LFM_BLAKE3", r.blake3.len()),
             ("LFM_LANES", r.lanes.len()),
             ("LFM_HINT", r.hint.len()),
@@ -293,8 +291,8 @@ fn the_parallel_executor_is_byte_identical_to_the_serial_reference() {
 
 /// ⛔ The laptop's case list is a TOY next to a wrap (17,627 wide and 2,237 deep
 /// on the 2026-09-12 reading; these cases measure **15 wide and 14 deep**, and
-/// only the `FriToyV0` case has any `Instr::Hash` at all — the two sponge
-/// programs drive the keccak and BLAKE3 chips, which are not hash rows). The
+/// only the `FriToyV0` case has any `Instr::Hash` at all — the sponge program
+/// drives the BLAKE3 chip, which is not hash rows). The
 /// floors below are what the list does provide, held against shrinkage; they are
 /// not a claim that this gate covers production shapes. The gate that does is
 /// the tree-scale `IDENTITY:` diff.
@@ -317,7 +315,6 @@ const RECORDED_CHIPS: &[&str] = &[
     "LFM_SELECT",
     "LFM_BITDEC",
     "LFM_HASH",
-    "LFM_KECCAK",
     "LFM_BLAKE3",
     "LFM_LANES",
     "LFM_HINT",
@@ -355,7 +352,7 @@ fn a_hash_record_slot_is_192_bytes() {
 #[test]
 fn the_record_rows_are_the_widths_the_sizing_assumes() {
     use super::blake3_chip::Blake3Values;
-    use super::executor::{BaluRow, BitDecRow, HashRow, KeccakRow, SelectRow, XaluRow};
+    use super::executor::{BaluRow, BitDecRow, HashRow, SelectRow, XaluRow};
     use super::word::LfmWord;
     use std::mem::size_of;
 
@@ -365,7 +362,6 @@ fn the_record_rows_are_the_widths_the_sizing_assumes() {
         ("SelectRow", size_of::<SelectRow>(), 136),
         ("BitDecRow", size_of::<BitDecRow>(), 528),
         ("HashRow", size_of::<HashRow>(), 192),
-        ("KeccakRow", size_of::<KeccakRow>(), 744),
         ("Blake3Values", size_of::<Blake3Values>(), 112),
         ("LfmWord", size_of::<LfmWord>(), 32),
     ] {

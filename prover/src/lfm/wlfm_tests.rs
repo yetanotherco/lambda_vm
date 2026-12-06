@@ -1115,34 +1115,33 @@ fn the_wlfm_format_reads_no_environment() {
 // No `LFM_HASH` table
 // =============================================================================
 
-/// ★ The chip-set tag is injective over all sixteen masks, and every mask
-/// that keeps `LFM_HASH` keeps the byte it had before the table became
-/// conditional (bit 3 rides inverted, like `BITWISE`'s bit 2). The W-LFM mask
-/// (no family, no `BITWISE`, no `LFM_HASH`) is `0b1100`.
+/// ★ The chip-set tag is injective over all eight masks, and every mask that
+/// keeps `LFM_HASH` keeps the byte it had before the table became conditional
+/// (bit 3 rides inverted, like `BITWISE`'s bit 2; bit 0, the retired keccak
+/// family's, is always zero). The W-LFM mask (no `LFM_BLAKE3`, no `BITWISE`,
+/// no `LFM_HASH`) is `0b1100`.
 #[test]
 fn the_chip_set_tag_is_injective_and_keeps_the_byte_of_every_mask_with_the_hash_table() {
     use super::airs::ChipSet;
     let mut tags = std::collections::BTreeMap::new();
-    for bits in 0u8..16 {
+    for bits in 0u8..8 {
         let mask = ChipSet {
-            keccak: bits & 1 != 0,
-            blake3: bits & 2 != 0,
-            bitwise: bits & 4 != 0,
-            hash: bits & 8 != 0,
+            blake3: bits & 1 != 0,
+            bitwise: bits & 2 != 0,
+            hash: bits & 4 != 0,
         };
         let tag = mask.as_tag();
         if let Some(other) = tags.insert(tag, mask) {
             panic!("{mask:?} and {other:?} share the tag {tag:#06b}");
         }
+        assert_eq!(tag & 1, 0, "{mask:?}: the retired keccak bit stays zero");
         if mask.hash {
-            let before =
-                (mask.keccak as u8) | ((mask.blake3 as u8) << 1) | ((!mask.bitwise as u8) << 2);
+            let before = ((mask.blake3 as u8) << 1) | ((!mask.bitwise as u8) << 2);
             assert_eq!(tag, before, "{mask:?} keeps its byte");
         }
     }
-    assert_eq!(ChipSet::FULL.as_tag(), 0b0011, "the full set's byte");
+    assert_eq!(ChipSet::FULL.as_tag(), 0b0010, "the full set's byte");
     let wlfm = ChipSet {
-        keccak: false,
         blake3: false,
         bitwise: false,
         hash: false,
@@ -1164,7 +1163,7 @@ fn with_a_hash_row() -> LfmProgram {
 
 /// ⛔ A W-LFM program with a hash row is refused by name, before any column
 /// is built: the levels' socket executes none, so the W-LFM chip set has no
-/// `LFM_HASH` and one AIR set (no keccak, no BLAKE3, no `BITWISE`, no
+/// `LFM_HASH` and one AIR set (no BLAKE3, no `BITWISE`, no
 /// `LFM_HASH`, tag `0b1100`, hasher tag 5) for every program it admits.
 #[test]
 fn a_wlfm_program_with_a_hash_row_is_refused_by_name() {
@@ -1206,7 +1205,6 @@ fn a_wlfm_program_under_another_hasher_is_refused_by_name() {
     }
     // The control: the W-LFM mask under the socket is admitted.
     let wlfm = ChipSet {
-        keccak: false,
         blake3: false,
         bitwise: false,
         hash: false,

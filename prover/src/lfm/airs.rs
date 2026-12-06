@@ -1,4 +1,4 @@
-//! `LfmAirs` — the machine's fixed 15-chip AIR set, a sibling of `VmAirs`.
+//! `LfmAirs` — the machine's fixed chip AIR set, a sibling of `VmAirs`.
 //!
 //! The chip set never varies; only heights do (per program). Programs are
 //! supplied preprocessed roots (resolved from `LFM_REGISTRY` at verify time),
@@ -18,10 +18,10 @@ use stark::traits::AIR;
 
 use crate::tables::types::{GoldilocksExtension, GoldilocksField};
 
-use crate::tables::{bitwise, keccak_rc, keccak_rnd};
+use crate::tables::bitwise;
 
 use super::blake3_chip;
-use super::chips::{balu, bitdec, const_, hash, hint, keccak, lanes, public, range, select, xalu};
+use super::chips::{balu, bitdec, const_, hash, hint, lanes, public, range, select, xalu};
 use super::hash::HasherKind;
 use super::layout;
 use super::merge::{LfmMerge, MergePlan, MergedConstraints, MergedLayout, SlotRole};
@@ -35,21 +35,11 @@ pub type DynLfmAir<'a> = &'a dyn AIR<Field = F, FieldExtension = E, PublicInputs
 
 /// The frozen chip order — everywhere: roots, digests, traces, proofs.
 ///
-/// Slots 12–14 are the production keccak family, hosted unchanged. They belong
-/// to the *fixed* machine, so **every** LFM proof carries them — including the
-/// 2^20-row BITWISE table, which costs a few seconds of prove time even for a
-/// program containing no keccak at all. That is the deliberate price of the
-/// fixed-machine principle: the chip set never varies with the program, only
-/// heights do, so a program stays nothing but a vector of preprocessed roots
-/// plus a registry entry. Making the set program-dependent would move shape
-/// negotiation onto the verify path, which this design refuses.
-///
 /// This is the count of chip *classes*, and the width of the roots and
-/// log-heights arrays. `KECCAK_RND` (slot 12) and `LFM_BLAKE3` (slot 11) may
-/// each be instantiated more than once — see [`num_lfm_airs`] — but their chunk
-/// counts are program shape read from the registry, not shape negotiated on the
-/// verify path, so the principle above holds.
-pub const NUM_LFM_CHIPS: usize = 15;
+/// log-heights arrays. `LFM_BLAKE3` (slot 10) and `LFM_HASH` (slot 5) may each
+/// be instantiated more than once — see [`ChipSet::num_airs`] — but their chunk
+/// counts are program shape, not shape negotiated on the verify path.
+pub const NUM_LFM_CHIPS: usize = 12;
 pub const LFM_CHIP_NAMES: [&str; NUM_LFM_CHIPS] = [
     "LFM_CONST",
     "LFM_BALU",
@@ -57,86 +47,54 @@ pub const LFM_CHIP_NAMES: [&str; NUM_LFM_CHIPS] = [
     "LFM_SELECT",
     "LFM_BITDEC",
     "LFM_HASH",
-    "LFM_KECCAK",
     "LFM_LANES",
     "LFM_HINT",
     "LFM_PUBLIC",
     "LFM_RANGE",
     "LFM_BLAKE3",
-    "KECCAK_RND",
-    "KECCAK_RC",
     "BITWISE",
 ];
 
-/// Slot of `KECCAK_RND`, the one AIR in the set with **no** preprocessed
-/// columns — it has no root to supply, pin, or bind into the program digest.
-/// It is also the one slot that expands into several AIR instances; the
-/// chunks sit contiguously at 12.., so `KECCAK_RC` and `BITWISE` follow them
-/// in the AIR list while keeping chip-class indices 13 and 14 in the roots
-/// and log-heights arrays.
-///
-/// `LFM_BLAKE3` was placed at 11 — last of the LFM chips, before the hosted
-/// family — rather than appended at 14, so this constant stays the boundary
-/// between "chips this machine owns" and "tables it hosts". Appending would
-/// have left the count arithmetic below untouched at the cost of putting a
-/// program-dependent group after two fixed tables, which is the shape every
-/// index expression here is written against.
-pub const KECCAK_RND_SLOT: usize = 12;
-
-/// The hash-family slots [`ChipSet`] gates. `BITWISE` (14) is deliberately not
-/// among them: both families send to its `ByteAlu`/`AreBytes` buses, so it is
-/// shared infrastructure rather than either family's chip.
-///
-/// `BLAKE3_SLOT` is the machine's SECOND splittable slot
-/// ([`super::chunking::Blake3Chunking`]): its chunks sit contiguously at 11..,
-/// before `KECCAK_RND`'s at 12+chunks... , so the frozen order is the class
-/// order with each splittable class expanded in place. Unlike `KECCAK_RND`, the
-/// chip has preprocessed columns, so chunk 0's root is the roots array's slot-11
-/// entry and the rest ride
-/// [`LfmArtifacts`](super::registry::LfmArtifacts::blake3_chunk_roots).
 /// Slot of `LFM_HASH`, the class the hash split may divide in two
 /// ([`super::chunking::HashChunking`]): chunk 0 is this slot's AIR, root and
 /// height, and chunk 1 follows it in the AIR order.
 pub const HASH_SLOT: usize = 5;
-pub const KECCAK_SLOT: usize = 6;
-pub const BLAKE3_SLOT: usize = 11;
-pub const KECCAK_RC_SLOT: usize = 13;
-/// Slot of `BITWISE`, the one class [`ChipSet::bitwise`] gates.
-pub const BITWISE_SLOT: usize = 14;
+/// Slot of `LFM_BLAKE3`, the machine's second splittable class
+/// ([`super::chunking::Blake3Chunking`]): its chunks sit contiguously at 10..,
+/// so the frozen order is the class order with each splittable class expanded
+/// in place.
+pub const BLAKE3_SLOT: usize = 10;
+/// Slot of `BITWISE`, the one class [`ChipSet::bitwise`] gates. Not a family
+/// chip: `LFM_BLAKE3` and the BLAKE3 hash socket send to it.
+pub const BITWISE_SLOT: usize = 11;
+/// The slots of the four chips the merge may take (`super::merge`).
+pub const BALU_SLOT: usize = 1;
+pub const SELECT_SLOT: usize = 3;
+pub const LANES_SLOT: usize = 6;
+pub const HINT_SLOT: usize = 7;
 
-/// AIR instances (and sub-proofs) in a proof whose `KECCAK_RND` is split into
-/// `keccak_rnd_chunks` instances and whose `LFM_BLAKE3` is split into
+/// AIR instances (and sub-proofs) in a proof whose `LFM_BLAKE3` is split into
 /// `blake3_chunks`.
-pub const fn num_lfm_airs(keccak_rnd_chunks: usize, blake3_chunks: usize) -> usize {
-    ChipSet::FULL.num_airs(keccak_rnd_chunks, blake3_chunks)
+pub const fn num_lfm_airs(blake3_chunks: usize) -> usize {
+    ChipSet::FULL.num_airs(blake3_chunks)
 }
 
-/// ★ Which hash-family chip groups a program instantiates.
+/// ★ Which optional chip groups a program instantiates.
 ///
-/// The machine hosts two hash families, and a program uses at most one of them.
-/// Carrying the other is a whole AIR per chip — commitment, Merkle tree,
-/// opening, FRI — for zero rows. On a real block that bill was measured: the
-/// always-on BLAKE3 RV64 table cost the recursion wrap +31.2% of its trace
-/// cells and +44% of its peak memory while carrying 0.035% of the epoch's own
-/// cells (`thoughts/shared/block-compression/WRAP-GROWTH-BISECT.md`). Whichever
-/// hash is not in use should not be paying for a chip group — in **both**
-/// directions, which is why this is one mask and not two special cases.
+/// A chip group a program does not use is a whole AIR per chip — commitment,
+/// Merkle tree, opening — for zero rows, so it is dropped.
 ///
-/// ## Scope: the hash families only
+/// ## Scope: the optional chips only
 ///
 /// Deliberately NOT "drop any chip with no rows". Most programs leave several
 /// chips at the four-row floor (`TrivialV0` leaves eight), and dropping those
-/// would dissolve the fixed-machine property for every program instead of
-/// retiring two mutually-exclusive families. `BITWISE` is excluded for a
-/// second reason: both families send to its `ByteAlu`/`AreBytes` buses, so it
-/// is shared infrastructure, not part of either family.
+/// would dissolve the fixed-machine property for every program.
 ///
 /// ## Why this does not negotiate shape on the verify path
 ///
 /// `airs.rs`' header refuses a program-dependent chip set *negotiated from the
 /// proof*, and names the exception: shape "read from the registry, not
-/// negotiated on the verify path" is legitimate, which is how `KECCAK_RND`'s
-/// chunk count already works. This is that. The mask is computed from the
+/// negotiated on the verify path" is legitimate. The mask is computed from the
 /// compiled program at bless time, stored in the registry entry, and folded
 /// into `program_id` via [`Self::as_tag`] — so a verifier takes it from the
 /// entry it resolved, never from the prover. There is no prover assertion here
@@ -145,25 +103,20 @@ pub const fn num_lfm_airs(keccak_rnd_chunks: usize, blake3_chunks: usize) -> usi
 ///
 /// ## What decides it
 ///
-/// A program's own compiled groups. The builder's wrap hash is the upstream
-/// cause — it is what makes an authenticating program's keccak group empty
-/// once the commitment hash is BLAKE3 — but it is not the predicate: programs
-/// that are ABOUT a hash (`KeccakChainV0`, `KeccakSpongeV0`) name keccak
-/// directly and keep the keccak family no matter what the production hash is.
-/// Keying off the global would have silently broken exactly those.
+/// A program's own compiled groups.
 ///
 /// ## `BITWISE`
 ///
-/// [`Self::bitwise`] is the third bit, and it is NOT a family: it is on exactly
-/// when some chip this mask instantiates has an interaction on a bus `BITWISE`
-/// receives ([`Self::bitwise_required`]), or for every program under
-/// [`KEEP_BITWISE_ENV`]. Derived from the chips' own interaction lists rather
-/// than from the two family bits, because the hash chip is a `BITWISE` sender
-/// under one hasher (`HasherKind::Blake3`) and not under the others.
+/// [`Self::bitwise`] is on exactly when some chip this mask instantiates has an
+/// interaction on a bus `BITWISE` receives ([`Self::bitwise_required`]), or for
+/// every program under [`KEEP_BITWISE_ENV`]. Derived from the chips' own
+/// interaction lists rather than from the `LFM_BLAKE3` bit, because the hash
+/// chip is a `BITWISE` sender under one hasher (`HasherKind::Blake3`) and not
+/// under the others.
 ///
 /// ## `LFM_HASH`
 ///
-/// [`Self::hash`] is the fourth bit, not a family either: it is on exactly
+/// [`Self::hash`] is on exactly
 /// when the program has a hash row. A program with none has an all-padding
 /// `LFM_HASH` group (validator check 6), and every interaction of the chip has
 /// a preprocessed multiplicity, so the table adds an exact zero to the
@@ -174,8 +127,6 @@ pub const fn num_lfm_airs(keccak_rnd_chunks: usize, blake3_chunks: usize) -> usi
 /// mask from the program's rows, never from a proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChipSet {
-    /// `LFM_KECCAK`, every `KECCAK_RND` chunk, and `KECCAK_RC`.
-    pub keccak: bool,
     /// `LFM_BLAKE3`.
     pub blake3: bool,
     /// `BITWISE`, the fixed `2^20`-row byte-lookup table. Off for a program
@@ -192,12 +143,9 @@ pub struct ChipSet {
 ///
 /// By default a program carries `BITWISE` only when one of its instantiated
 /// chips sends it a lookup ([`ChipSet::bitwise_required`]). Every recursion
-/// program of the WHIR pipeline sends none, and so do the nodes, the global
-/// parent and the root of the STARK pipeline (its wraps keep the table: their
-/// `program_id` fold is a keccak permutation). Each of those proves one
+/// program of the WHIR pipeline sends none. Each of those proves one
 /// sub-proof fewer and its parent re-verifies one fewer — a `2^20`-row table,
-/// 26.2 M census cells a proof. Measured on block 25368371 (one RTX 5090,
-/// ABBA): WHIR −4.70 s, STARK −5.30 s.
+/// 26.2 M census cells a proof.
 ///
 /// Read ONCE per process, at program-emission time, like the chunking
 /// policies: the mask is stored in the artifacts and folded into `program_id`,
@@ -248,9 +196,8 @@ pub fn announce(line: &str) {
 }
 
 impl ChipSet {
-    /// Both families — the shape every program had before this was conditional.
+    /// Every optional chip.
     pub const FULL: Self = Self {
-        keccak: true,
         blake3: true,
         bitwise: true,
         hash: true,
@@ -280,7 +227,6 @@ impl ChipSet {
         drop_unused_bitwise: bool,
     ) -> Self {
         Self::for_rows_under(
-            program.groups.keccak.real_rows > 0,
             program.groups.blake3.real_rows > 0,
             program.groups.hash.real_rows > 0,
             hasher,
@@ -288,17 +234,15 @@ impl ChipSet {
         )
     }
 
-    /// [`Self::for_program_under`] from whether the program has keccak rows,
-    /// BLAKE3 rows and hash rows, the only three of its facts the mask reads.
+    /// [`Self::for_program_under`] from whether the program has BLAKE3 rows
+    /// and hash rows, the only two of its facts the mask reads.
     pub fn for_rows_under(
-        keccak: bool,
         blake3: bool,
         hash: bool,
         hasher: HasherKind,
         drop_unused_bitwise: bool,
     ) -> Self {
         let families = Self {
-            keccak,
             blake3,
             bitwise: true,
             hash,
@@ -326,8 +270,8 @@ impl ChipSet {
     }
 
     /// Every interaction of every chip class this mask instantiates, `BITWISE`
-    /// excluded. One `KECCAK_RND` instance stands for all its chunks: they are
-    /// the identical AIR.
+    /// excluded. One `LFM_BLAKE3` instance stands for all its chunks: they are
+    /// the identical AIR up to their roots.
     fn instantiated_interactions(self, hasher: HasherKind) -> Vec<BusInteraction> {
         let mut all = Vec::new();
         all.extend(const_::bus_interactions());
@@ -342,11 +286,6 @@ impl ChipSet {
         all.extend(hint::bus_interactions());
         all.extend(public::bus_interactions());
         all.extend(range::bus_interactions());
-        if self.keccak {
-            all.extend(keccak::bus_interactions());
-            all.extend(keccak_rnd::bus_interactions());
-            all.extend(keccak_rc::bus_interactions());
-        }
         if self.blake3 {
             all.extend(blake3_chip::bus_interactions());
         }
@@ -354,16 +293,11 @@ impl ChipSet {
     }
 
     /// Sub-proofs a proof under this mask carries.
-    pub const fn num_airs(self, keccak_rnd_chunks: usize, blake3_chunks: usize) -> usize {
-        // The classes no family owns: all 15 less KECCAK_RND (counted per
-        // chunk below), less LFM_KECCAK and KECCAK_RC (keccak's), less
-        // LFM_BLAKE3 (blake3's, counted per chunk below). BITWISE is among
-        // them and leaves when no instantiated chip sends it a lookup, and
-        // LFM_HASH (one instance here) leaves with the program's hash rows.
-        let mut n = NUM_LFM_CHIPS - 4;
-        if self.keccak {
-            n += 2 + keccak_rnd_chunks;
-        }
+    pub const fn num_airs(self, blake3_chunks: usize) -> usize {
+        // Every class less LFM_BLAKE3 (counted per chunk below). BITWISE is
+        // among them and leaves when no instantiated chip sends it a lookup,
+        // and LFM_HASH (one instance here) leaves with the program's hash rows.
+        let mut n = NUM_LFM_CHIPS - 1;
         if self.blake3 {
             n += blake3_chunks;
         }
@@ -376,14 +310,9 @@ impl ChipSet {
         n
     }
 
-    /// `KECCAK_RND` instances under this mask. Zero when the family is absent —
+    /// `LFM_BLAKE3` instances under this mask. Zero when the chip is absent —
     /// the chunking policy's own floor of one exists to keep an unused chip
     /// present, which is the decision this reverses.
-    pub fn keccak_rnd_chunks(self, policy_chunks: usize) -> usize {
-        if self.keccak { policy_chunks } else { 0 }
-    }
-
-    /// `LFM_BLAKE3` instances under this mask, on exactly the same terms.
     pub fn blake3_chunks(self, policy_chunks: usize) -> usize {
         if self.blake3 { policy_chunks } else { 0 }
     }
@@ -392,42 +321,15 @@ impl ChipSet {
     /// build under a different mask is a different program identity by name —
     /// not merely by a root that happens to differ.
     ///
-    /// `BITWISE` rides bit 2 INVERTED — set when the table is dropped — so every
-    /// mask that keeps it has the tag it had before the table became
-    /// conditional: a program that sends `BITWISE` lookups, and every program
-    /// under [`KEEP_BITWISE_ENV`], keeps its digest. `LFM_HASH` rides bit 3,
-    /// inverted for the same reason: a mask that keeps the table keeps its
-    /// byte, and the W-LFM mask (no family, no `BITWISE`, no `LFM_HASH`) is
-    /// `0b1100`.
+    /// The bit layout is frozen: bit 0 belonged to the retired keccak family
+    /// and is always zero. `BITWISE` rides bit 2 INVERTED — set when the table
+    /// is dropped — so every mask that keeps it has the tag it had before the
+    /// table became conditional. `LFM_HASH` rides bit 3, inverted for the same
+    /// reason: a mask that keeps the table keeps its byte, and the W-LFM mask
+    /// (no `LFM_BLAKE3`, no `BITWISE`, no `LFM_HASH`) is `0b1100`.
     pub const fn as_tag(self) -> u8 {
-        (self.keccak as u8)
-            | ((self.blake3 as u8) << 1)
-            | ((!self.bitwise as u8) << 2)
-            | ((!self.hash as u8) << 3)
+        ((self.blake3 as u8) << 1) | ((!self.bitwise as u8) << 2) | ((!self.hash as u8) << 3)
     }
-}
-
-/// Permutations in each `KECCAK_RND` chunk, in chunk order.
-pub fn keccak_rnd_chunk_permutations(program: &super::compiler::LfmProgram) -> Vec<usize> {
-    let total = program.groups.keccak.real_rows;
-    let per = program.chunking.permutations_per_chunk();
-    (0..program.chunking.chunk_count(total))
-        .map(|i| total.saturating_sub(i * per).min(per))
-        .collect()
-}
-
-/// Each `KECCAK_RND` chunk's trace height: 24 rows per permutation, padded —
-/// the same `.next_power_of_two().max(4)` rule `generate_keccak_rnd_trace`
-/// applies, now once per chunk.
-pub fn keccak_rnd_chunk_rows(program: &super::compiler::LfmProgram) -> Vec<usize> {
-    keccak_rnd_chunk_permutations(program)
-        .into_iter()
-        .map(|perms| {
-            (perms * super::chunking::KECCAK_RND_ROWS_PER_PERMUTATION)
-                .next_power_of_two()
-                .max(4)
-        })
-        .collect()
 }
 
 /// Each `LFM_BLAKE3` chunk's trace height: one row per compression, padded to
@@ -458,8 +360,7 @@ pub enum HeightRule {
     /// is about to double. It cannot move with the workload at all.
     Fixed,
     /// One chunk of a split table. The chunking policy caps a chunk at or just
-    /// under a power of two (`KECCAK_RND`: 21,845 permutations = 524,280 of
-    /// 524,288 rows; `LFM_BLAKE3` at a `2^k` row cap: exactly full), so a full
+    /// under a power of two (`LFM_BLAKE3` at a `2^k` row cap: exactly full), so a full
     /// chunk permanently reads ~0% headroom and yet can never cross one — the
     /// policy emits another chunk instead. Watching these would be watching a
     /// false alarm that is always on.
@@ -470,7 +371,7 @@ pub enum HeightRule {
 ///
 /// The per-chip decomposition of [`lfm_cell_counts`] — that function sums
 /// exactly these rows, so a census and a total can never disagree. `name` is not
-/// unique: every `KECCAK_RND` chunk reports under the same chip name, which is
+/// unique: every `LFM_BLAKE3` chunk reports under the same chip name, which is
 /// the point (they are the same AIR at different heights).
 #[derive(Clone, Copy, Debug)]
 pub struct LfmChipCells {
@@ -534,7 +435,7 @@ impl LfmChipCells {
 }
 
 /// Per-chip trace geometry for a compiled program, in the frozen AIR order
-/// (`KECCAK_RND`'s chunks expanded, so the vector has one entry per sub-proof).
+/// (the split chips' chunks expanded, so the vector has one entry per sub-proof).
 ///
 /// Extracted from [`lfm_cell_counts`] rather than written beside it: a second
 /// copy of this table is how a census would come to describe a different machine
@@ -607,8 +508,8 @@ pub fn lfm_chip_census_masked(
         prep,
         interactions,
     };
-    // Every chip class except `KECCAK_RND`, which is counted per chunk below.
-    let per_chip: [ChipShape; NUM_LFM_CHIPS - 1] = [
+    // Every chip class, in slot order.
+    let per_chip: [ChipShape; NUM_LFM_CHIPS] = [
         sized(
             &g.const_,
             const_::cols::NUM_COLUMNS,
@@ -646,12 +547,6 @@ pub fn lfm_chip_census_masked(
             hash::bus_interactions(hasher).len(),
         ),
         sized(
-            &g.keccak,
-            keccak::cols::NUM_COLUMNS,
-            layout::keccak::PREP_WIDTH,
-            keccak::bus_interactions().len(),
-        ),
-        sized(
             &g.lanes,
             lanes::cols::NUM_COLUMNS,
             layout::lanes::PREP_WIDTH,
@@ -681,13 +576,6 @@ pub fn lfm_chip_census_masked(
             layout::blake3::PREP_WIDTH,
             blake3_chip::bus_interactions().len(),
         ),
-        // The keccak family's two fixed tables. `KECCAK_RND`'s chunks follow.
-        lookup(
-            keccak_rc::NUM_ROWS as u64,
-            keccak_rc::cols::NUM_COLUMNS,
-            keccak_rc::NUM_PRECOMPUTED_COLS,
-            keccak_rc::bus_interactions().len(),
-        ),
         lookup(
             bitwise::NUM_ROWS as u64,
             bitwise::cols::NUM_COLUMNS,
@@ -695,49 +583,14 @@ pub fn lfm_chip_census_masked(
             bitwise::bus_interactions().len(),
         ),
     ];
-    // The frozen AIR order is `air_refs`': chip classes 0..=11 (`LFM_BLAKE3` is
-    // the last of them), then every `KECCAK_RND` chunk, then `KECCAK_RC` and
-    // `BITWISE`. `per_chip` above lists the classes with the last two at the
-    // end, so the chunks are spliced in before them rather than appended.
-    let rnd_interactions = keccak_rnd::bus_interactions().len();
     // The census reports the chips the machine actually instantiates, so it
     // gates on the same mask `air_refs` does — a census that counted an absent
-    // family would describe a different machine than the one being proved,
+    // chip would describe a different machine than the one being proved,
     // which is precisely what this function's doc promises it cannot.
-    let mut census = Vec::with_capacity(
-        per_chip.len()
-            + program.chunking.chunk_count(g.keccak.real_rows)
-            + program.blake3_chunk_count(),
-    );
-    for (slot, shape) in per_chip.into_iter().enumerate() {
-        if slot == KECCAK_RND_SLOT && chip_set.keccak {
-            for (perms, rows) in keccak_rnd_chunk_permutations(program)
-                .into_iter()
-                .zip(keccak_rnd_chunk_rows(program))
-            {
-                census.push(LfmChipCells {
-                    name: LFM_CHIP_NAMES[KECCAK_RND_SLOT],
-                    rows: rows as u64,
-                    // `keccak_rnd_chunk_rows` pads exactly this product, so the
-                    // pair is the chunk's real-vs-committed height.
-                    real_rows: (perms * super::chunking::KECCAK_RND_ROWS_PER_PERMUTATION) as u64,
-                    height_rule: HeightRule::Chunked,
-                    main_cols: keccak_rnd::cols::NUM_COLUMNS,
-                    aux_cols: rnd_interactions.div_ceil(2),
-                });
-            }
-        }
-        // `per_chip`'s last two entries are chip classes 13 and 14, which sit
-        // at indices 12 and 13 of that array — hence the shift past the
-        // `KECCAK_RND` slot rather than a plain index.
-        let class = if slot >= KECCAK_RND_SLOT {
-            slot + 1
-        } else {
-            slot
-        };
+    let mut census = Vec::with_capacity(per_chip.len() + program.blake3_chunk_count());
+    for (class, shape) in per_chip.into_iter().enumerate() {
         let present = match class {
             HASH_SLOT => chip_set.hash,
-            KECCAK_SLOT | KECCAK_RC_SLOT => chip_set.keccak,
             BLAKE3_SLOT => chip_set.blake3,
             BITWISE_SLOT => chip_set.bitwise,
             _ => true,
@@ -753,8 +606,8 @@ pub fn lfm_chip_census_masked(
             prep,
             interactions,
         } = shape;
-        // `LFM_BLAKE3` expands in place, like `KECCAK_RND` above but at its own
-        // slot: the class is one entry per chunk, at the chunk's own height.
+        // `LFM_BLAKE3` expands in place: the class is one entry per chunk, at
+        // the chunk's own height.
         // A single-chunk program keeps the `Workload` rule — it IS the
         // workload-sized table, and its headroom is a real cliff — while a split
         // one reads `Chunked` for the reason [`HeightRule::Chunked`] gives.
@@ -854,27 +707,17 @@ pub struct LfmAirs {
     /// for an unsplit program. Placed right after [`Self::hash`] in the frozen
     /// order, as the `LFM_BLAKE3` chunks are expanded in place.
     hash_tail: Vec<LfmAir<hash::HashConstraints>>,
-    keccak: LfmAir<keccak::KeccakAdapterConstraints>,
     lanes: LfmAir<EmptyConstraints>,
     hint: LfmAir<EmptyConstraints>,
     public: LfmAir<EmptyConstraints>,
     range: LfmAir<EmptyConstraints>,
-    /// The BLAKE3 compression chip — a real constrained chip, unlike
-    /// `LFM_KECCAK`, which is an adapter that delegates its permutation to the
-    /// hosted family. Its AIR and its trace filler live in
-    /// [`super::blake3_chip`] rather than in `chips.rs` for that reason: there
-    /// is nothing here to adapt, only a chip to name.
+    /// The BLAKE3 compression chip. Its AIR and its trace filler live in
+    /// [`super::blake3_chip`].
     ///
-    /// One instance per chunk (see [`super::chunking::Blake3Chunking`]). Unlike
-    /// `KECCAK_RND`'s vector below, the instances are NOT identical: each carries
-    /// its own chunk's preprocessed root, so they are built from the supplied
-    /// root slice rather than in a loop over one argument set.
+    /// One instance per chunk (see [`super::chunking::Blake3Chunking`]). The
+    /// instances are NOT identical: each carries its own chunk's preprocessed
+    /// root, so they are built from the supplied root slice.
     blake3: Vec<LfmAir<blake3_chip::Blake3LfmConstraints>>,
-    /// One instance per `KECCAK_RND` chunk. Every instance is the identical
-    /// AIR — chunking changes only how many rows each one carries — so they
-    /// are built in a loop rather than named individually.
-    keccak_rnd: Vec<LfmAir<keccak_rnd::KeccakRndConstraints>>,
-    keccak_rc: LfmAir<EmptyConstraints>,
     bitwise: LfmAir<EmptyConstraints>,
     /// Which hash families this set instantiates. An unused family's AIRs may
     /// still be BUILT (construction is free — there is no keygen here) but are
@@ -888,24 +731,6 @@ pub struct LfmAirs {
     /// built, like an absent family's, and never offered: the merged AIR stands
     /// at its first chip's place in the frozen order and the rest leave it.
     merge_plan: MergePlan,
-}
-
-/// Builds an AIR with **no** preprocessed columns — `KECCAK_RND` only.
-fn build_air_no_prep<CS: ConstraintSet<F, E> + 'static>(
-    num_columns: usize,
-    interactions: Vec<BusInteraction>,
-    options: &ProofOptions,
-    constraint_set: CS,
-    name: &'static str,
-) -> LfmAir<CS> {
-    AirWithBuses::new(
-        num_columns,
-        AuxiliaryTraceBuildData { interactions },
-        options,
-        1,
-        constraint_set,
-    )
-    .with_name(name)
 }
 
 /// [`build_air`] for a table outside the fixed chip set (the lean BLAKE3
@@ -954,30 +779,9 @@ fn build_air<CS: ConstraintSet<F, E> + 'static>(
 }
 
 impl LfmAirs {
-    /// Builds the chip set against the supplied (registry-resolved or
-    /// freshly built) instruction-column-group roots, in the frozen order,
-    /// with `KECCAK_RND` instantiated `keccak_rnd_chunks` times and `LFM_BLAKE3`
-    /// once.
-    ///
-    /// A zero chunk count builds no `KECCAK_RND` at all; callers on the verify
-    /// path must reject that shape before getting here rather than relying on
-    /// the resulting AIR-count mismatch (`verify_against` does).
-    pub fn new(
-        roots: &[Commitment; NUM_LFM_CHIPS],
-        options: &ProofOptions,
-        keccak_rnd_chunks: usize,
-        chip_set: ChipSet,
-    ) -> Self {
-        Self::new_with_hasher(
-            roots,
-            options,
-            keccak_rnd_chunks,
-            HasherKind::default(),
-            chip_set,
-        )
-    }
-
-    /// [`LfmAirs::new`] with the `LFM_HASH` permutation chosen explicitly.
+    /// Builds the chip set against the supplied instruction-column-group roots,
+    /// in the frozen order, with `LFM_BLAKE3` once, under the `LFM_HASH`
+    /// permutation `hasher`.
     ///
     /// The hasher is a construction-time property of the AIR set because the
     /// chip bakes its round constants into its constraints: the same `hasher`
@@ -989,18 +793,16 @@ impl LfmAirs {
     pub fn new_with_hasher(
         roots: &[Commitment; NUM_LFM_CHIPS],
         options: &ProofOptions,
-        keccak_rnd_chunks: usize,
         hasher: HasherKind,
         chip_set: ChipSet,
     ) -> Self {
-        // The unchunked `LFM_BLAKE3`: slot 11's root IS chunk 0's root, so a
+        // The unchunked `LFM_BLAKE3`: its slot's root IS chunk 0's root, so a
         // one-element window over the array is the whole of what a single-table
         // program supplies. See [`Self::new_chunked`].
         Self::new_chunked(
             roots,
             &roots[BLAKE3_SLOT..=BLAKE3_SLOT],
             options,
-            keccak_rnd_chunks,
             hasher,
             chip_set,
         )
@@ -1022,7 +824,6 @@ impl LfmAirs {
         roots: &[Commitment; NUM_LFM_CHIPS],
         blake3_roots: &[Commitment],
         options: &ProofOptions,
-        keccak_rnd_chunks: usize,
         hasher: HasherKind,
         chip_set: ChipSet,
     ) -> Self {
@@ -1030,7 +831,7 @@ impl LfmAirs {
             blake3_roots
                 .first()
                 .is_none_or(|first| *first == roots[BLAKE3_SLOT]),
-            "LFM_BLAKE3 chunk 0's root must be the roots array's slot-11 entry — \
+            "LFM_BLAKE3 chunk 0's root must be the roots array's BLAKE3_SLOT entry — \
              the digest binds chunk 0 there and the rest as a tail, so a pair that \
              disagrees describes two different programs"
         );
@@ -1090,22 +891,13 @@ impl LfmAirs {
                 layout::hash::PREP_WIDTH,
             ),
             hash_tail: Vec::new(),
-            keccak: build_air(
-                keccak::cols::NUM_COLUMNS,
-                keccak::bus_interactions(),
-                options,
-                keccak::KeccakAdapterConstraints,
-                LFM_CHIP_NAMES[6],
-                roots[6],
-                layout::keccak::PREP_WIDTH,
-            ),
             lanes: build_air(
                 lanes::cols::NUM_COLUMNS,
                 lanes::bus_interactions(),
                 options,
                 EmptyConstraints,
-                LFM_CHIP_NAMES[7],
-                roots[7],
+                LFM_CHIP_NAMES[6],
+                roots[6],
                 layout::lanes::PREP_WIDTH,
             ),
             hint: build_air(
@@ -1113,8 +905,8 @@ impl LfmAirs {
                 hint::bus_interactions(),
                 options,
                 EmptyConstraints,
-                LFM_CHIP_NAMES[8],
-                roots[8],
+                LFM_CHIP_NAMES[7],
+                roots[7],
                 layout::hint::PREP_WIDTH,
             ),
             public: build_air(
@@ -1122,8 +914,8 @@ impl LfmAirs {
                 public::bus_interactions(),
                 options,
                 EmptyConstraints,
-                LFM_CHIP_NAMES[9],
-                roots[9],
+                LFM_CHIP_NAMES[8],
+                roots[8],
                 layout::public::PREP_WIDTH,
             ),
             range: build_air(
@@ -1131,8 +923,8 @@ impl LfmAirs {
                 range::bus_interactions(),
                 options,
                 EmptyConstraints,
-                LFM_CHIP_NAMES[10],
-                roots[10],
+                LFM_CHIP_NAMES[9],
+                roots[9],
                 layout::range::PREP_WIDTH,
             ),
             blake3: blake3_roots
@@ -1149,39 +941,13 @@ impl LfmAirs {
                     )
                 })
                 .collect(),
-            // KECCAK_RND has no preprocessed columns: `roots[KECCAK_RND_SLOT]`
-            // is the all-zero sentinel and is never consulted. Its correctness
-            // is entirely its own constraints plus bus balance, both
-            // program-independent, so there is nothing for a root to pin —
-            // and nothing that differs between chunks either, which is why
-            // every instance is built from the same arguments.
-            keccak_rnd: (0..keccak_rnd_chunks)
-                .map(|_| {
-                    build_air_no_prep(
-                        keccak_rnd::cols::NUM_COLUMNS,
-                        keccak_rnd::bus_interactions(),
-                        options,
-                        keccak_rnd::KeccakRndConstraints,
-                        LFM_CHIP_NAMES[KECCAK_RND_SLOT],
-                    )
-                })
-                .collect(),
-            keccak_rc: build_air(
-                keccak_rc::cols::NUM_COLUMNS,
-                keccak_rc::bus_interactions(),
-                options,
-                EmptyConstraints,
-                LFM_CHIP_NAMES[13],
-                roots[13],
-                keccak_rc::NUM_PRECOMPUTED_COLS,
-            ),
             bitwise: build_air(
                 bitwise::cols::NUM_COLUMNS,
                 bitwise::bus_interactions(),
                 options,
                 EmptyConstraints,
-                LFM_CHIP_NAMES[14],
-                roots[14],
+                LFM_CHIP_NAMES[BITWISE_SLOT],
+                roots[BITWISE_SLOT],
                 bitwise::NUM_PRECOMPUTED_COLS,
             ),
             chip_set,
@@ -1255,11 +1021,6 @@ impl LfmAirs {
         }
     }
 
-    /// Number of `KECCAK_RND` instances this set was built with.
-    pub fn keccak_rnd_chunks(&self) -> usize {
-        self.keccak_rnd.len()
-    }
-
     /// Number of `LFM_BLAKE3` instances this set was built with.
     pub fn blake3_chunks(&self) -> usize {
         self.blake3.len()
@@ -1306,29 +1067,22 @@ impl LfmAirs {
         let mut refs: Vec<DynLfmAir<'_>> = vec![&self.const_];
         // A merged chip gives its place to its merged AIR, or leaves the
         // order; with no merge every chip pushes its own AIR, as always.
-        self.push_ref(&mut refs, 1, &self.balu);
+        self.push_ref(&mut refs, BALU_SLOT, &self.balu);
         refs.push(&self.xalu);
-        self.push_ref(&mut refs, 3, &self.select);
+        self.push_ref(&mut refs, SELECT_SLOT, &self.select);
         refs.push(&self.bitdec);
-        // The frozen order is unchanged; an absent family (or `LFM_HASH`)
-        // leaves a hole in it rather than moving anything after it.
+        // The frozen order is unchanged; an absent optional chip leaves a hole
+        // in it rather than moving anything after it.
         if self.chip_set.hash {
             refs.push(&self.hash);
             refs.extend(self.hash_tail.iter().map(|a| a as DynLfmAir<'_>));
         }
-        if self.chip_set.keccak {
-            refs.push(&self.keccak);
-        }
-        self.push_ref(&mut refs, 7, &self.lanes);
-        self.push_ref(&mut refs, 8, &self.hint);
+        self.push_ref(&mut refs, LANES_SLOT, &self.lanes);
+        self.push_ref(&mut refs, HINT_SLOT, &self.hint);
         refs.push(&self.public);
         refs.push(&self.range);
         if self.chip_set.blake3 {
             refs.extend(self.blake3.iter().map(|a| a as DynLfmAir<'_>));
-        }
-        if self.chip_set.keccak {
-            refs.extend(self.keccak_rnd.iter().map(|a| a as DynLfmAir<'_>));
-            refs.push(&self.keccak_rc);
         }
         if self.chip_set.bitwise {
             refs.push(&self.bitwise);
@@ -1338,28 +1092,17 @@ impl LfmAirs {
 
     /// Prove-side projection, frozen order (must match `air_refs`).
     ///
-    /// When the keccak family is present, `traces.keccak_rnd` must have exactly
-    /// one trace per chunk; a mismatch would silently shorten the pair list
-    /// under `zip`, so it is asserted. When the family is ABSENT the counts
-    /// legitimately differ: trace building is mask-blind (the chunk split
-    /// always yields at least one, empty, trace), and the mask simply never
-    /// pairs it — so the assert is gated, or every keccak-less program would
-    /// panic any debug-profile prove while release proved fine.
-    ///
-    /// `traces.blake3` is asserted the same way and gated for the same reason:
-    /// slot 11's group is committed for every program, so the split always
-    /// yields at least one trace, and a BLAKE3-less program simply never pairs
-    /// it.
+    /// When `LFM_BLAKE3` is present, `traces.blake3` must have exactly one
+    /// trace per chunk; a mismatch would silently shorten the pair list under
+    /// `zip`, so it is asserted. When the chip is ABSENT the counts
+    /// legitimately differ: its group is committed for every program, so the
+    /// split always yields at least one trace, and a BLAKE3-less program simply
+    /// never pairs it — so the assert is gated.
     #[allow(clippy::type_complexity)]
     pub fn air_trace_pairs<'a>(
         &'a self,
         traces: &'a mut LfmTraces,
     ) -> Vec<(DynLfmAir<'a>, &'a mut TraceTable<F, E>, &'a ())> {
-        debug_assert!(
-            !self.chip_set.keccak || self.keccak_rnd.len() == traces.keccak_rnd.len(),
-            "KECCAK_RND chunk count differs between the AIR set and the traces \
-             — artifacts and traces were built from different chunking policies"
-        );
         debug_assert!(
             !self.chip_set.blake3 || self.blake3.len() == traces.blake3.len(),
             "LFM_BLAKE3 chunk count differs between the AIR set and the traces \
@@ -1402,9 +1145,9 @@ impl LfmAirs {
                 SlotRole::Member => {}
             }
         };
-        push(&mut pairs, 1, &self.balu, &mut traces.balu);
+        push(&mut pairs, BALU_SLOT, &self.balu, &mut traces.balu);
         pairs.push((&self.xalu, &mut traces.xalu, &()));
-        push(&mut pairs, 3, &self.select, &mut traces.select);
+        push(&mut pairs, SELECT_SLOT, &self.select, &mut traces.select);
         pairs.push((&self.bitdec, &mut traces.bitdec, &()));
         // The trace builder fills `LFM_HASH` (its four padding rows, for a
         // program with no hash row) whatever the mask; a set without the
@@ -1426,11 +1169,8 @@ impl LfmAirs {
         }
         // Same gating as `air_refs`, in the same order — these two ARE the
         // proof's layout and must move together.
-        if self.chip_set.keccak {
-            pairs.push((&self.keccak, &mut traces.keccak, &()));
-        }
-        push(&mut pairs, 7, &self.lanes, &mut traces.lanes);
-        push(&mut pairs, 8, &self.hint, &mut traces.hint);
+        push(&mut pairs, LANES_SLOT, &self.lanes, &mut traces.lanes);
+        push(&mut pairs, HINT_SLOT, &self.hint, &mut traces.hint);
         pairs.push((&self.public, &mut traces.public, &()));
         pairs.push((&self.range, &mut traces.range, &()));
         if self.chip_set.blake3 {
@@ -1440,15 +1180,6 @@ impl LfmAirs {
                     .zip(traces.blake3.iter_mut())
                     .map(|(air, trace)| (air as DynLfmAir<'a>, trace, &())),
             );
-        }
-        if self.chip_set.keccak {
-            pairs.extend(
-                self.keccak_rnd
-                    .iter()
-                    .zip(traces.keccak_rnd.iter_mut())
-                    .map(|(air, trace)| (air as DynLfmAir<'a>, trace, &())),
-            );
-            pairs.push((&self.keccak_rc, &mut traces.keccak_rc, &()));
         }
         if self.chip_set.bitwise {
             pairs.push((&self.bitwise, &mut traces.bitwise, &()));

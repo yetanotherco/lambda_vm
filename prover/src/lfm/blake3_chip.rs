@@ -1038,8 +1038,7 @@ impl ConstraintSet<F, E> for Blake3LfmConstraints {
         }
 
         // Ungated booleanity of the is-real flag. Preprocessed, so the
-        // registrar already vouches for it; kept because `chips::keccak` keeps
-        // its mode-sum booleanity for the same belt-over-suspenders reason.
+        // registrar already vouches for it; kept belt-over-suspenders.
         emit_is_bit(b, idx, cols::MU, None);
     }
 }

@@ -1,82 +1,6 @@
-//! Split the Keccak round, BLAKE3, base-ALU and hash rows into AIR instances under the program's
+//! Split the BLAKE3, base-ALU and hash rows into AIR instances under the program's
 //! chunking policies. Trace and artifact construction must use the same boundaries so their table
 //! commitments agree.
-
-/// Trace rows one permutation occupies in `KECCAK_RND` — one per round.
-pub const KECCAK_RND_ROWS_PER_PERMUTATION: usize = 24;
-
-/// Default Keccak round-chunk target. Smaller chunks reduce per-chunk device memory while adding
-/// sub-proofs.
-pub const KECCAK_RND_MAX_CHUNK_ROWS: usize = 1 << 19;
-
-/// How a program's permutations are distributed over `KECCAK_RND` instances.
-///
-/// Carried on [`LfmProgram`](super::compiler::LfmProgram), so trace generation
-/// and artifact building read the same policy and cannot disagree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KeccakChunking {
-    permutations_per_chunk: usize,
-}
-
-impl KeccakChunking {
-    /// The policy that fills chunks to at most `max_rows` trace rows.
-    ///
-    /// Panics at compile time (it is `const`) if `max_rows` cannot hold a
-    /// single permutation.
-    pub const fn from_max_rows(max_rows: usize) -> Self {
-        let permutations_per_chunk = max_rows / KECCAK_RND_ROWS_PER_PERMUTATION;
-        assert!(
-            permutations_per_chunk > 0,
-            "a KECCAK_RND chunk must hold at least one permutation (24 rows)"
-        );
-        Self {
-            permutations_per_chunk,
-        }
-    }
-
-    /// The policy that puts at most `permutations_per_chunk` permutations in
-    /// each chunk. The small-limit constructor tests use to force several
-    /// chunks out of a tiny program.
-    pub const fn from_permutations(permutations_per_chunk: usize) -> Self {
-        assert!(
-            permutations_per_chunk > 0,
-            "a KECCAK_RND chunk must hold at least one permutation"
-        );
-        Self {
-            permutations_per_chunk,
-        }
-    }
-
-    pub const fn permutations_per_chunk(self) -> usize {
-        self.permutations_per_chunk
-    }
-
-    /// Number of `KECCAK_RND` instances a program with `num_permutations`
-    /// permutations gets — never zero, so the chip is present (and its
-    /// constraints verified) even for a program containing no keccak at all.
-    pub fn chunk_count(self, num_permutations: usize) -> usize {
-        num_permutations
-            .div_ceil(self.permutations_per_chunk)
-            .max(1)
-    }
-
-    /// Splits per-permutation records into exactly [`Self::chunk_count`]
-    /// slices. The single rule both trace generation and the artifact/AIR
-    /// shape derive from; `split_agrees_with_chunk_count` pins the agreement.
-    pub fn split<T>(self, permutations: &[T]) -> Vec<&[T]> {
-        if permutations.is_empty() {
-            vec![&permutations[..0]]
-        } else {
-            permutations.chunks(self.permutations_per_chunk).collect()
-        }
-    }
-}
-
-impl Default for KeccakChunking {
-    fn default() -> Self {
-        Self::from_max_rows(KECCAK_RND_MAX_CHUNK_ROWS)
-    }
-}
 
 /// Chunks `total` one-row records need at `per` records per chunk — never
 /// zero, so a chip stays present for an empty program. The one rule
@@ -192,7 +116,7 @@ impl Blake3Chunking {
     }
 
     /// Splits per-compression records into exactly [`Self::chunk_count`]
-    /// slices — the analogue of [`KeccakChunking::split`].
+    /// slices.
     pub fn split<T>(self, compressions: &[T]) -> Vec<&[T]> {
         (0..self.chunk_count(compressions.len()))
             .map(|c| &compressions[self.chunk_range(compressions.len(), c)])
@@ -260,7 +184,7 @@ pub const BALU_TARGET_CHUNK_ROWS_LOG2: u32 = 22;
 ///
 /// # Why splitting the rows is free
 ///
-/// The property [`KeccakChunking`] and [`Blake3Chunking`] rest on, checked on
+/// The property [`Blake3Chunking`] rests on, checked on
 /// this chip: every constraint `BaluConstraints` emits reads `main(0, ..)` —
 /// no row-to-row coupling — and every bus interaction is a within-row `LfmMem`
 /// token gated by the row's own selector or multiplicity column. Operands and
@@ -521,51 +445,6 @@ impl Default for HashChunking {
 mod tests {
     use super::*;
 
-    #[test]
-    fn default_policy_is_the_documented_geometry() {
-        let c = KeccakChunking::default();
-        assert_eq!(c.permutations_per_chunk(), 21845);
-        assert!(
-            c.permutations_per_chunk() * KECCAK_RND_ROWS_PER_PERMUTATION
-                <= KECCAK_RND_MAX_CHUNK_ROWS
-        );
-        // One chunk up to the limit, two past it.
-        assert_eq!(c.chunk_count(21845), 1);
-        assert_eq!(c.chunk_count(21846), 2);
-        // The ~460k-permutation wrap the design targets.
-        assert_eq!(c.chunk_count(460_000), 22);
-    }
-
-    /// `split` and `chunk_count` are the same rule seen twice; if they ever
-    /// disagree the prover builds a different number of traces than the
-    /// verifier builds AIRs.
-    #[test]
-    fn split_agrees_with_chunk_count() {
-        for per in [1usize, 2, 3, 5, 24] {
-            let c = KeccakChunking::from_permutations(per);
-            for n in 0..40usize {
-                let ops: Vec<usize> = (0..n).collect();
-                let split = c.split(&ops);
-                assert_eq!(
-                    split.len(),
-                    c.chunk_count(n),
-                    "per={per} n={n}: split and chunk_count disagree"
-                );
-                assert_eq!(
-                    split.iter().map(|s| s.len()).sum::<usize>(),
-                    n,
-                    "per={per} n={n}: split lost or duplicated permutations"
-                );
-                assert!(
-                    split.iter().all(|s| s.len() <= per),
-                    "per={per} n={n}: a chunk exceeded the limit"
-                );
-            }
-        }
-    }
-
-    /// The default is ONE table at any scale — the property that makes the
-    /// knob-unset machine the machine that was there before.
     #[test]
     fn the_blake3_default_is_a_single_table() {
         let c = Blake3Chunking::default();

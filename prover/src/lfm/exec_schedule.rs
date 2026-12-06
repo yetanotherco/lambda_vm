@@ -221,7 +221,6 @@ struct ChipRows {
     select: u32,
     bitdec: u32,
     hash: u32,
-    keccak: u32,
     blake3: u32,
     lanes: u32,
     hint: u32,
@@ -251,7 +250,6 @@ impl ChipRows {
             Instr::Select { .. } => &mut self.select,
             Instr::BitDec { .. } => &mut self.bitdec,
             Instr::Hash { .. } => &mut self.hash,
-            Instr::KeccakF(_) => &mut self.keccak,
             Instr::Blake3(_) => &mut self.blake3,
             // Pack and Unpack are one chip: both open an `LFM_LANES` row.
             Instr::Pack { .. } | Instr::Unpack { .. } => &mut self.lanes,
@@ -276,7 +274,6 @@ impl ChipRows {
             self.select,
             self.bitdec,
             self.hash,
-            self.keccak,
             self.blake3,
             self.lanes,
             self.hint,
@@ -293,7 +290,6 @@ impl ChipRows {
             g.select.real_rows,
             g.bitdec.real_rows,
             g.hash.real_rows,
-            g.keccak.real_rows,
             g.blake3.real_rows,
             g.lanes.real_rows,
             g.hint.real_rows,
@@ -308,7 +304,7 @@ impl ChipRows {
             census,
             "the schedule handed out a different number of record rows than the \
              compiler emitted column-group rows (order: const, balu, xalu, \
-             select, bitdec, hash, keccak, blake3, lanes, hint, public, b3l, mux, cap, \
+             select, bitdec, hash, blake3, lanes, hint, public, b3l, mux, cap, \
              cap_read)"
         );
     }

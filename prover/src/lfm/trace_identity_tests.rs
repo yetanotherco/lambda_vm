@@ -10,7 +10,7 @@
 //! ## What is checked
 //!
 //! 1. **Byte identity**, cell for cell, over every table in `LfmTraces` — the
-//!    chip traces the walk fills, and also the keccak-family ones it does not,
+//!    chip traces the walk fills, and also the hosted `BITWISE` it does not,
 //!    since a regression there would be just as fatal and costs nothing to see.
 //! 2. **Coverage**: the cases must, between them, give every chip with a
 //!    non-empty fill at least one real row. Without this the identity assertion
@@ -86,8 +86,8 @@ fn fri_arenas(inner: &super::fixture::FriToyProof) -> Vec<Vec<LfmWord>> {
 ///
 /// `FriToyV0` is a real verification program over real FRI data and is what
 /// gives the value chips their rows, under the BLAKE3 socket filler (the one
-/// that reads its domain back off the row). The two sponge programs are the
-/// smallest things that give `LFM_BLAKE3` and `LFM_KECCAK` rows.
+/// that reads its domain back off the row). The sponge program is the
+/// smallest thing that gives `LFM_BLAKE3` rows.
 pub(super) fn cases() -> Vec<Case> {
     let msg = message(202);
     vec![
@@ -105,12 +105,6 @@ pub(super) fn cases() -> Vec<Case> {
             arenas: sponge_arenas(&msg),
             hasher: HasherKind::Test,
         },
-        Case {
-            name: "Keccak256(202)",
-            program: super::programs::keccak_sponge_program(202),
-            arenas: sponge_arenas(&msg),
-            hasher: HasherKind::Test,
-        },
     ]
 }
 
@@ -124,19 +118,14 @@ fn tables(t: &LfmTraces) -> Vec<(String, &TraceTable<F, E>)> {
         ("LFM_SELECT".into(), &t.select),
         ("LFM_BITDEC".into(), &t.bitdec),
         ("LFM_HASH".into(), &t.hash),
-        ("LFM_KECCAK".into(), &t.keccak),
         ("LFM_LANES".into(), &t.lanes),
         ("LFM_HINT".into(), &t.hint),
         ("LFM_PUBLIC".into(), &t.public),
         ("LFM_RANGE".into(), &t.range),
-        ("KECCAK_RC".into(), &t.keccak_rc),
         ("BITWISE".into(), &t.bitwise),
     ];
     for (c, tr) in t.blake3.iter().enumerate() {
         out.push((format!("LFM_BLAKE3[{c}]"), tr));
-    }
-    for (c, tr) in t.keccak_rnd.iter().enumerate() {
-        out.push((format!("KECCAK_RND[{c}]"), tr));
     }
     out
 }
@@ -151,9 +140,9 @@ fn cells(t: &LfmTraces) -> u64 {
 
 /// The share of [`cells`] the row walk actually fills.
 ///
-/// The three keccak-family tables do not go through `chip_trace` — `BITWISE`
-/// alone is a fixed 2^20 rows whatever the program is — so at fixture scale they
-/// are most of the census and all of the wall. Printing the split is what keeps
+/// `BITWISE` does not go through `chip_trace` — it is a fixed 2^20 rows whatever
+/// the program is — so at fixture scale it is most of the census and all of the
+/// wall. Printing the split is what keeps
 /// the timing column below from being read as a fill measurement; the fill
 /// measurement is the scale probe.
 fn walked_cells(t: &LfmTraces) -> u64 {
@@ -284,7 +273,6 @@ const FILLED_CHIPS: &[&str] = &[
     "LFM_SELECT",
     "LFM_BITDEC",
     "LFM_HASH",
-    "LFM_KECCAK",
     "LFM_BLAKE3",
     "LFM_LANES",
     "LFM_HINT",
@@ -300,7 +288,6 @@ fn named_groups(p: &LfmProgram) -> Vec<(&'static str, &ColumnGroup)> {
         ("LFM_SELECT", &g.select),
         ("LFM_BITDEC", &g.bitdec),
         ("LFM_HASH", &g.hash),
-        ("LFM_KECCAK", &g.keccak),
         ("LFM_BLAKE3", &g.blake3),
         ("LFM_LANES", &g.lanes),
         ("LFM_HINT", &g.hint),

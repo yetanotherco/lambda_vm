@@ -41,7 +41,6 @@ pub mod executor;
 pub mod fixture;
 pub mod hash;
 pub mod instr;
-pub mod keccak_adapter;
 pub mod keccak_host;
 /// The last level's own format (the proof the host verifies).
 #[cfg(feature = "parallel")]
@@ -111,7 +110,6 @@ pub mod word;
 
 pub use airs::{LfmAirs, NUM_LFM_CHIPS, num_lfm_airs};
 pub use builder::{ArenaSchema, LfmBuilder, LfmProgramSource};
-pub use chunking::{KECCAK_RND_MAX_CHUNK_ROWS, KeccakChunking};
 pub use commit::{commit_columns, commit_group, commit_lde_columns, lde_columns};
 pub use compiler::{ColumnGroup, LfmColumnGroups, LfmProgram, compile};
 pub use executor::{LfmExecError, LfmExecution, LfmRecords, execute};

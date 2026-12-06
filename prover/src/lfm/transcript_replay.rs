@@ -16,7 +16,7 @@ use crate::tables::types::FE;
 use super::builder::{Bit, Cell, Ext, Felt, LfmBuilder};
 use super::edsl::{self, ByteWrapHash, WrapHash};
 use super::keccak_host::{BYTES_PER_HALF, SQUEEZE_LEN};
-use super::layout::keccak::DIGEST_WORDS;
+use super::layout::b3l::DIGEST_WORDS;
 
 /// `u32` halves in one 32-byte squeeze.
 const SQUEEZE_HALVES: usize = SQUEEZE_LEN / BYTES_PER_HALF;
@@ -99,8 +99,8 @@ pub struct TranscriptReplay {
     /// The pending appends — the hasher's unfinalized input. Turned into halves
     /// at the squeeze, never at the append.
     segment: Vec<Append>,
-    /// The segment's length in BYTES: what drives keccak's length-dependent
-    /// padding, and what decides where every half boundary falls.
+    /// The segment's length in BYTES: what decides the final block's length
+    /// and where every half boundary falls.
     segment_len: usize,
     buf: Option<SqueezeBuf>,
     /// Bytes already handed out of the buffer; `SQUEEZE_LEN` means "empty, the
@@ -235,7 +235,7 @@ impl TranscriptReplay {
         edsl::WrapDigest::from_pair(rev[0], rev[1])
     }
 
-    /// One squeeze: emits the keccak row over the current segment, sets the
+    /// One squeeze: emits the hash rows over the current segment, sets the
     /// segment to the reversed digest, and hands back both digests — the plain
     /// one because candidates are read off it, the reversed one because it is
     /// what `sample()` returns.
@@ -311,8 +311,7 @@ impl TranscriptReplay {
         lanes[l]
     }
 
-    /// Follow the host's [`candidates_per_coordinate`]. Keccak consumes one candidate in the
-    /// straight-line program. A fixed schedule consumes all `n` candidates and takes the first
+    /// Follow the host's [`candidates_per_coordinate`]. A fixed schedule consumes all `n` candidates and takes the first
     /// canonical one. If every candidate misses, the host redraws and the program has no witness.
     /// Fixed consumption keeps refills synchronized. Power-of-two draws use one raw candidate.
     pub fn sample_felt(&mut self, b: &mut LfmBuilder) -> Felt {
@@ -370,8 +369,8 @@ impl TranscriptReplay {
 /// is nonzero. `LFM_BALU` enforces `B·OUT = A`, so dividing `lo` by the gap from maximal `hi`
 /// forces `lo = 0` exactly when the gap vanishes.
 ///
-/// The hash chip supplies the half bounds through byte recomposition: BITWISE for Keccak and
-/// BLAKE3, and feed-forward XOR for the lean head. Selection preserves that bound. A hinted half
+/// The hash chip supplies the half bounds through byte recomposition: BITWISE for the wide
+/// BLAKE3 chip, and feed-forward XOR for the lean head. Selection preserves that bound. A hinted half
 /// needs its own check at the consumer, or the field predicate need not represent the integer
 /// comparison.
 pub fn assert_canonical(b: &mut LfmBuilder, c: Candidate) {
@@ -539,9 +538,7 @@ impl Packer {
 
     fn finish(mut self, b: &mut LfmBuilder) -> Vec<Felt> {
         match self.partial {
-            // A trailing partial half's unused high bytes are zero either way,
-            // which is the property `edsl::keccak256` needs to merge the padding
-            // constant with an `add`.
+            // A trailing partial half's unused high bytes are zero either way.
             Partial::Const(v) if v.is_empty() => {}
             Partial::Const(v) => {
                 let c = b.felt_const(FE::from(le_value(&v)));
@@ -644,14 +641,6 @@ impl ByteString {
         self.len == 0
     }
 
-    /// Keccak over the assembled bytes. `recursion::program_id_from_digest` names
-    /// `PlatformKeccak256`, so changing this to the configured wrap hash would break program
-    /// identity for attestation consumers.
-    pub fn keccak256(&self, b: &mut LfmBuilder) -> [Cell; DIGEST_WORDS] {
-        let packed = pack_pieces(&self.pieces, b);
-        edsl::keccak256(b, &packed, self.len)
-    }
-
     /// Hash with the configured byte hash, as grinding does through `GrindingDigest<H>`. An
     /// algebraic caller handles its encoding before constructing a byte string.
     pub fn wrap_hash(&self, b: &mut LfmBuilder, h: ByteWrapHash) -> edsl::WrapDigest {
@@ -663,11 +652,8 @@ impl ByteString {
 /// Read the draw schedule from the host `TranscriptHash` implementations. For an unbounded host
 /// loop, [`TranscriptReplay::sample_felt`] emits one draw and a canonicity assertion.
 fn candidates_per_coordinate(hash: WrapHash) -> usize {
-    use crypto::fiat_shamir::transcript_hash::{
-        Blake3TranscriptHash, KeccakTranscriptHash, TranscriptHash,
-    };
+    use crypto::fiat_shamir::transcript_hash::{Blake3TranscriptHash, TranscriptHash};
     let schedule = match hash {
-        WrapHash::Keccak => KeccakTranscriptHash::CANDIDATES_PER_COORDINATE,
         // The STARK pipeline's BLAKE3 sponge and the 7-round base's
         // (`Blake3StdTranscriptHash`, the WHIR base proof's transcript) share
         // one schedule: the const below refuses a build where they part.

@@ -348,9 +348,7 @@ fn kind_of_violation(v: &LfmViolation) -> Kind {
         | V::GroupShapeMismatch { .. }
         | V::MalformedB3lRow { .. }
         | V::MalformedCapRow { .. }
-        | V::CapWithoutLeanTables
-        | V::DuplicateKeccakTag { .. }
-        | V::MalformedKeccakTag { .. } => Kind::Rows,
+        | V::CapWithoutLeanTables => Kind::Rows,
         V::MultOutOfRange { .. } => Kind::Bound,
         V::ArenaOutOfBounds { .. } => Kind::Arena,
     }
@@ -1302,26 +1300,12 @@ impl Hand {
         let rows = ProgramRows {
             greedy_lean_tail: false,
             real: totals,
-            width: super::compiler::emit_rows(&[], 0, 0)
+            width: super::compiler::emit_rows(&[], 0)
                 .into_array()
                 .map(|b| b.width),
             hash_chunking: super::chunking::HashChunking::for_process(totals[chip::HASH]),
         };
-        let (mut tables, _, _) = table_rows(&rows, wlfm_chunk_log());
-        // A level's tables hold no keccak rows (its chip set is refused
-        // first); a hand-built program's get one table, so their tags are
-        // checked as a piece's rows.
-        if totals[chip::KECCAK] > 0 {
-            tables.push(super::wlfm::TableRows {
-                source: super::wlfm::TableSource::Chip {
-                    chip: chip::KECCAK,
-                    from: 0,
-                    real: totals[chip::KECCAK],
-                },
-                width: rows.width[chip::KECCAK],
-                padded: super::layout::padded_rows(totals[chip::KECCAK]),
-            });
-        }
+        let (tables, _, _) = table_rows(&rows, wlfm_chunk_log());
         let counts: Vec<usize> = tables.iter().map(|t| t.width).collect();
         let num_vars: Vec<u8> = tables
             .iter()
@@ -1555,8 +1539,7 @@ fn the_fronts_select_pass_is_decided_from_its_whole_count() {
 
 /// ★ The checks no level-1 fixture carries, on hand-built pieces against
 /// `validate` on the whole program: cap tables in two pieces (honest, a
-/// tag skipped at the boundary, a tag changed in the rows), `LFM_KECCAK`
-/// rows in two pieces (honest, a tag repeated across pieces), both hash
+/// tag skipped at the boundary, a tag changed in the rows), both hash
 /// widths in two pieces, and a compress row's spare output slot. Each
 /// refused in pieces as whole, by the same kind of check.
 #[test]
@@ -1595,31 +1578,6 @@ fn the_checks_no_fixture_carries_refuse_in_pieces_as_whole() {
         Some((1, chip::CAP, 0, super::layout::cap::TAG, 0)),
     );
     println!("HAND a cap tag changed in a later piece's rows: whole {whole:?} · pieces {pieces:?}");
-    assert_eq!(whole, Some(Kind::Rows));
-    assert_eq!(
-        pieces.as_ref().err().map(kind_of),
-        Some(Kind::Rows),
-        "{pieces:?}"
-    );
-
-    // Keccak rows, one a piece.
-    let mut b = super::builder::LfmBuilder::new();
-    let arena = b.declare_arena(13);
-    let mut hand = Hand::new(&b);
-    let state: [super::builder::Cell; 13] = core::array::from_fn(|i| b.hint_word(arena, i as u32));
-    let out = b.keccak_f(state);
-    hand.cut(&mut b, &[]);
-    let _ = b.keccak_f(out);
-    hand.cut(&mut b, &[]);
-    let (whole, pieces) = hand.verdicts(|_, _| {}, None);
-    println!("HAND keccak rows in two pieces: whole {whole:?} · pieces {pieces:?}");
-    assert!(whole.is_none() && pieces.is_ok(), "honest");
-    let first_tag = 1u64; // the first row's tag half: its ordinal + 1.
-    let (whole, pieces) = hand.verdicts(
-        |_, _| {},
-        Some((1, chip::KECCAK, 0, super::layout::keccak::TAG_LO, first_tag)),
-    );
-    println!("HAND a keccak tag repeated across pieces: whole {whole:?} · pieces {pieces:?}");
     assert_eq!(whole, Some(Kind::Rows));
     assert_eq!(
         pieces.as_ref().err().map(kind_of),

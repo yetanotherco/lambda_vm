@@ -3276,7 +3276,7 @@ fn pieces_costs(
         let rows = super::wlfm::ProgramRows {
             greedy_lean_tail: false,
             real: pieces.totals,
-            width: super::compiler::emit_rows(&[], 0, 0)
+            width: super::compiler::emit_rows(&[], 0)
                 .into_array()
                 .map(|b| b.width),
             hash_chunking: super::chunking::HashChunking::for_process(

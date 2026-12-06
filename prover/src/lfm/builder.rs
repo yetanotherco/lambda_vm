@@ -14,7 +14,7 @@ use math::field::traits::IsPrimeField;
 use crate::tables::types::{FE, FEE, GoldilocksField};
 
 use super::edsl::WrapHash;
-use super::instr::{Addr, ArenaId, BaseOp, ExtOp, HashMode, Instr, KeccakMode};
+use super::instr::{Addr, ArenaId, BaseOp, ExtOp, HashMode, Instr};
 use super::layout;
 use super::word::{LfmWord, base_word, ext_word};
 
@@ -644,70 +644,6 @@ impl LfmBuilder {
     pub fn pack_ext(&mut self, a0: Felt, a1: Felt, a2: Felt) -> Ext {
         let zero = self.felt_const(FE::zero());
         Ext(self.pack_word([a0, a1, a2, zero]).0)
-    }
-
-    // ---- keccak-f[1600] (LFM_KECCAK) ----
-
-    /// A Keccak state is 50 low/high `u32` halves packed into 13 words in lane order. Zero the last
-    /// word's unused two lanes so the adapter and permutation agree on the state.
-    pub fn keccak_f(&mut self, state: [Cell; layout::keccak::NUM_WORDS]) -> [Cell; 13] {
-        self.emit_keccak(KeccakMode::Permute, state, [Cell(Addr(0)); 9], false)
-            .0
-    }
-
-    /// One sponge absorb step: XOR a 136-byte rate block (9 words of `u32`
-    /// halves, the top two half slots unused and zero) into the state's rate
-    /// region, then permute.
-    pub fn keccak_absorb(
-        &mut self,
-        state: [Cell; layout::keccak::NUM_WORDS],
-        block: [Cell; layout::keccak::BLOCK_WORDS],
-    ) -> [Cell; 13] {
-        self.emit_keccak(KeccakMode::Absorb, state, block, false).0
-    }
-
-    /// Absorb, and additionally materialize the byte-REVERSED digest of the
-    /// resulting state as two words — the production transcript's `sample()`,
-    /// which both returns those bytes and re-absorbs them as the next segment's
-    /// prefix. Free on the bus (see `layout::keccak::REV_ADDR0`).
-    pub fn keccak_absorb_rev(
-        &mut self,
-        state: [Cell; layout::keccak::NUM_WORDS],
-        block: [Cell; layout::keccak::BLOCK_WORDS],
-    ) -> ([Cell; 13], [Cell; 2]) {
-        let (outs, rev) = self.emit_keccak(KeccakMode::Absorb, state, block, true);
-        (outs, rev.expect("requested"))
-    }
-
-    fn emit_keccak(
-        &mut self,
-        mode: KeccakMode,
-        state: [Cell; layout::keccak::NUM_WORDS],
-        block: [Cell; layout::keccak::BLOCK_WORDS],
-        want_rev: bool,
-    ) -> ([Cell; 13], Option<[Cell; 2]>) {
-        for c in &state {
-            self.read(c.0);
-        }
-        if mode == KeccakMode::Absorb {
-            for c in &block {
-                self.read(c.0);
-            }
-        }
-        let outs: [Addr; 13] = core::array::from_fn(|_| self.alloc());
-        let rev_outs: Option<[Addr; 2]> = want_rev.then(|| core::array::from_fn(|_| self.alloc()));
-        self.push_instr(Instr::KeccakF(Box::new(super::instr::KeccakOperands {
-            mode,
-            ins: state.map(|c| c.0),
-            block: block.map(|c| c.0),
-            outs,
-            mults: [0; 13],
-            rev: rev_outs.map(|outs| super::instr::KeccakReversedDigest {
-                outs,
-                mults: [0; 2],
-            }),
-        })));
-        (outs.map(Cell), rev_outs.map(|r| r.map(Cell)))
     }
 
     // ---- BLAKE3 compression (LFM_BLAKE3) ----

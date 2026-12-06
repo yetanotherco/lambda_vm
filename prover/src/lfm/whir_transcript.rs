@@ -174,11 +174,10 @@ const fn byte_hash_compressions(len: usize) -> usize {
 
 impl SpongeEntry {
     /// The empty transcript of a program built under `hash`: the empty byte
-    /// sponge (`DefaultTranscript::new(&[])`: no bytes, no squeeze in hand),
-    /// under either byte hash.
+    /// sponge (`DefaultTranscript::new(&[])`: no bytes, no squeeze in hand).
     pub const fn fresh_for(hash: WrapHash) -> Self {
         match hash {
-            WrapHash::Blake3 | WrapHash::Keccak => Self::Bytes(ByteSpongeEntry {
+            WrapHash::Blake3 => Self::Bytes(ByteSpongeEntry {
                 segment: 0,
                 out_pos: CANDIDATES_PER_SQUEEZE,
             }),

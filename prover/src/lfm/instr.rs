@@ -117,57 +117,14 @@ impl HashMode {
     }
 }
 
-/// Operands of a [`Instr::KeccakF`]: 13 words of `u32`-half keccak state in,
-/// 13 out, plus each output's static read count.
-///
-/// The state's 25 `u64` lanes are not felt-representable (values in `[p, 2^64)`
-/// exist), so they travel as 50 `u32` halves packed four to a word; the last
-/// word's top two lanes are unused and must be zero. The permutation itself is
-/// proved by the production `KECCAK_RND` / `KECCAK_RC` / `BITWISE` chips —
-/// `LFM_KECCAK` only binds these words to the `Keccak` bus tokens.
-#[derive(Debug, Clone)]
-pub struct KeccakOperands {
-    pub mode: KeccakMode,
-    pub ins: [Addr; 13],
-    /// Rate-block words, read only in [`KeccakMode::Absorb`]; `Addr(0)`
-    /// placeholders otherwise (the receives are gated by the mode selector, so
-    /// the placeholders are never read).
-    pub block: [Addr; 9],
-    pub outs: [Addr; 13],
-    pub mults: [u64; 13],
-    /// When set, the row ALSO writes the byte-reversed first 32 bytes of the
-    /// output state as two words — the production transcript's `sample()`.
-    pub rev: Option<KeccakReversedDigest>,
-}
-
-/// The reversed-digest outputs of a keccak row (see `layout::keccak::REV_ADDR0`).
-#[derive(Debug, Clone)]
-pub struct KeccakReversedDigest {
-    pub outs: [Addr; 2],
-    pub mults: [u64; 2],
-}
-
-/// `Absorb` XORs one 136-byte rate block into the state using the round family's BITWISE table
-/// before permutation. `Permute` takes the state directly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeccakMode {
-    Permute,
-    Absorb,
-}
-
 /// Operands of an [`Instr::Blake3`]: 7 words of `u32` input in, 4 words of
 /// compression output out, plus each output's static read count.
 ///
 /// The 28 input `u32` words are `h[8] ‖ m[16] ‖ t_lo ‖ t_hi ‖ block_len ‖
 /// flags`, four to a machine word — so word 0–1 carry `h`, words 2–5 carry `m`,
 /// and word 6 is `(t_lo, t_hi, block_len, flags)`. 28 divides by 4 exactly,
-/// so unlike [`KeccakOperands`] there are no unused lane slots. Every lane of
-/// every input word must be a canonical value below `2^32`.
-///
-/// Unlike `KeccakF`, the compression is proved **here** — `LFM_BLAKE3` carries
-/// its own AIR — rather than delegated to a hosted family, so there is no tag
-/// binding a request token to a reply token and nothing for the admission
-/// validator to check for uniqueness.
+/// so there are no unused lane slots. Every lane of every input word must be a
+/// canonical value below `2^32`.
 #[derive(Debug, Clone)]
 pub struct Blake3Operands {
     pub ins: [Addr; layout::blake3::IN_WORDS],
@@ -373,22 +330,16 @@ pub enum Instr {
         outs: [Addr; 4],
         mults: [u64; 4],
     },
-    /// One `keccak-f[1600]` permutation over 13 words of `u32`-half state.
-    ///
-    /// Boxed: the 13-wide operand arrays are 312 bytes, four times the next
-    /// largest variant, and inlining them would quadruple every instruction in
-    /// the program vector.
-    KeccakF(Box<KeccakOperands>),
     /// One BLAKE3 compression over 7 input words, writing 4 output words.
     ///
-    /// Boxed for the reason `KeccakF` is: the operand arrays are ~150 bytes,
-    /// twice the next largest variant, and inlining them would grow every
-    /// instruction in the program vector.
+    /// Boxed: the operand arrays are ~150 bytes, twice the next largest
+    /// variant, and inlining them would grow every instruction in the program
+    /// vector.
     Blake3(Box<Blake3Operands>),
     /// One standard 7-round BLAKE3 compression on the lean tables (`B3L_HEAD`,
     /// `B3L_ROUND`, `B3L_XOR`), which only the block prover (W-LFM) proves.
     ///
-    /// Boxed for the reason `KeccakF` is.
+    /// Boxed for the reason `Blake3` is.
     B3l(Box<B3lOperands>),
     Public {
         addr: Addr,
@@ -408,12 +359,6 @@ impl Instr {
             | Instr::Hint { out: a, .. }
             | Instr::Pack { out: a, .. } => out.push(*a),
             Instr::Unpack { outs, .. } => out.extend_from_slice(outs),
-            Instr::KeccakF(k) => {
-                out.extend_from_slice(&k.outs);
-                if let Some(rev) = &k.rev {
-                    out.extend_from_slice(&rev.outs);
-                }
-            }
             Instr::Blake3(k) => {
                 out.extend_from_slice(&k.outs);
                 if let Some(rev) = &k.rev {
@@ -487,12 +432,6 @@ impl Instr {
             Instr::Hash { mode, ins, .. } => out.extend_from_slice(&ins[..mode.num_input_cells()]),
             Instr::Pack { lanes, .. } => out.extend_from_slice(lanes),
             Instr::Unpack { input, .. } => out.push(*input),
-            Instr::KeccakF(k) => {
-                out.extend_from_slice(&k.ins);
-                if k.mode == KeccakMode::Absorb {
-                    out.extend_from_slice(&k.block);
-                }
-            }
             // Every input word is read on every row: the chip has one mode, so
             // there is no gated operand and no placeholder to exclude.
             Instr::Blake3(k) => out.extend_from_slice(&k.ins),

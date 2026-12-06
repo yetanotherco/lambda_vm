@@ -5,7 +5,7 @@
 //! Preserve the admission checks across the split. Each piece checks unique writes, ordered
 //! operands, valid reads and hint bounds. Recount multiplicities after the select pass and verify
 //! row partition, selectors, tags and flags. The join checks address tiling, cross-piece reads and
-//! counts, global hash width, Keccak tag uniqueness, total rows and multiplicity bounds. Implicit
+//! counts, global hash width, total rows and multiplicity bounds. Implicit
 //! padding contributes zero. A failed check returns an error.
 
 use std::collections::{HashMap, HashSet};
@@ -204,7 +204,6 @@ pub(crate) struct PieceOut {
     pub(crate) declared: HashMap<u64, (CountAt, u64)>,
     /// Its addresses no instruction writes, ascending.
     pub(crate) unwritten: Vec<u64>,
-    pub(crate) keccak_tags: Vec<(u64, u64)>,
     /// The largest arena index each arena's hints name.
     pub(crate) max_hint: HashMap<u32, u32>,
     /// Its reads recounted (its own and its outside ones), and the
@@ -447,11 +446,7 @@ pub(crate) fn consume(
     #[cfg(test)]
     timing.lap(3);
     // Pass 2: the rows, from the piece's first row in each chip.
-    let rows = emit_rows(
-        &piece.instrs,
-        start.rows[chip::KECCAK],
-        start.rows[chip::B3L],
-    );
+    let rows = emit_rows(&piece.instrs, start.rows[chip::B3L]);
     #[cfg(not(test))]
     let groups = LfmColumnGroups::from_array(rows.into_array().map(|b| b.unpadded()));
     // A test's fault: one cell of this piece's rows changed.
@@ -482,16 +477,6 @@ pub(crate) fn consume(
         frame.lean_tables,
     )?;
     validator::check_mult_ranges_under(&groups, frame.mult_bound)?;
-    validator::check_keccak_tags(&groups.keccak)?;
-    let keccak_tags: Vec<(u64, u64)> = (0..groups.keccak.real_rows)
-        .map(|row| {
-            let at = |col| GoldilocksField::canonical(groups.keccak.at(row, col).value());
-            (
-                at(super::layout::keccak::TAG_LO),
-                at(super::layout::keccak::TAG_HI),
-            )
-        })
-        .collect();
     #[cfg(test)]
     timing.lap(5);
     // Every multiplicity the rows hold: the validator's send gates.
@@ -535,7 +520,6 @@ pub(crate) fn consume(
         consts,
         declared: declared_at,
         unwritten,
-        keccak_tags,
         max_hint,
         reads_total,
         mults_total,
@@ -549,7 +533,7 @@ fn count_column(instr: &Instr, cell: Addr) -> Result<usize, Refusal> {
     let row = |m: u64| {
         let mut one = instr.clone();
         backfill(&mut one, &mut |a| if a == cell { m } else { 0 });
-        let groups = emit_rows(std::slice::from_ref(&one), 0, 0).into_array();
+        let groups = emit_rows(std::slice::from_ref(&one), 0).into_array();
         groups
             .into_iter()
             .find(|g| g.real_rows > 0)
@@ -698,7 +682,6 @@ pub(crate) struct Joiner {
     /// Every piece's reads of cells below it, added up by cell.
     outside: HashMap<u64, u64>,
     scheduled: HashSet<u64>,
-    tags: HashSet<(u64, u64)>,
     max_hint: HashMap<u32, u32>,
     reads_total: u64,
     mults_total: u64,
@@ -712,7 +695,6 @@ impl Joiner {
             kept: Vec::new(),
             outside: HashMap::new(),
             scheduled: HashSet::new(),
-            tags: HashSet::new(),
             max_hint: HashMap::new(),
             reads_total: 0,
             mults_total: 0,
@@ -733,7 +715,6 @@ impl Joiner {
             consts,
             declared,
             unwritten,
-            keccak_tags,
             max_hint,
             reads_total,
             mults_total,
@@ -754,11 +735,6 @@ impl Joiner {
             *self.outside.entry(a).or_insert(0) += n;
         }
         self.scheduled.extend(outside_scheduled);
-        for tag in keccak_tags {
-            if !self.tags.insert(tag) {
-                return Err(LfmViolation::DuplicateKeccakTag { tag }.into());
-            }
-        }
         for (arena, index) in max_hint {
             let m = self.max_hint.entry(arena).or_insert(index);
             *m = (*m).max(index);
@@ -1225,7 +1201,7 @@ pub(crate) mod row_faults {
 /// thread ([`consume`]): the written-once check, the select pass and the
 /// read checks; the recount; the backfill and the multiplicity check; the
 /// constants' and declared cells' counts; the row emission; the row checks
-/// (selectors, flags, tags, multiplicity ranges, keccak tags); the
+/// (selectors, flags, tags, multiplicity ranges); the
 /// multiplicity sum; the fold.
 #[cfg(test)]
 pub(crate) mod consume_timing {

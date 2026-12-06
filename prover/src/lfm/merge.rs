@@ -70,10 +70,10 @@ impl MergeChip {
     /// The chip's slot in the frozen chip order (`airs::LFM_CHIP_NAMES`).
     pub const fn slot(self) -> usize {
         match self {
-            Self::Balu => 1,
-            Self::Select => 3,
-            Self::Lanes => 7,
-            Self::Hint => 8,
+            Self::Balu => super::airs::BALU_SLOT,
+            Self::Select => super::airs::SELECT_SLOT,
+            Self::Lanes => super::airs::LANES_SLOT,
+            Self::Hint => super::airs::HINT_SLOT,
         }
     }
 }

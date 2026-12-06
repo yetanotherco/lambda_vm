@@ -820,7 +820,7 @@ impl LeafArtifacts {
         Self {
             program_id: a.program_id,
             hash_chunks: a.hash_chunks,
-            chips: [a.chip_set.keccak, a.chip_set.blake3, a.chip_set.bitwise],
+            chips: [false, a.chip_set.blake3, a.chip_set.bitwise],
             lfm_chunks: a.lfm_chunks.clone(),
             b3l: a.b3l.clone(),
             prepared: a.stacks.iter().map(|s| s.roots.clone()).collect(),
@@ -909,10 +909,14 @@ impl LeafArtifacts {
         mut stack_roots: impl FnMut(usize) -> Result<Vec<Commitment>, String>,
     ) -> Result<WlfmArtifacts, String> {
         let [keccak, blake3, bitwise] = self.chips;
+        // The frame's first bit is the retired keccak family's: no W-LFM
+        // program has one, so the bit is refused by name.
+        if keccak {
+            return Err("worker leaf states a keccak chip family; a W-LFM program has none".into());
+        }
         // No W-LFM program has a hash row ([`check_chip_set`]), so the bit
         // is not the worker's to state: the frame carries three bits.
         let chip_set = ChipSet {
-            keccak,
             blake3,
             bitwise,
             hash: false,
@@ -2785,7 +2789,6 @@ pub(crate) fn wlfm_shape(
     // `LFM_HASH` is kept by the predicate the table order reads
     // ([`keeps_hash_table`]), and refused just below.
     let chip_set = ChipSet::for_rows_under(
-        rows.real[chip::KECCAK] > 0,
         rows.real[chip::BLAKE3] > 0,
         keeps_hash_table(rows.real[chip::HASH]),
         hasher,
@@ -4961,13 +4964,11 @@ fn verify_block_under<H: WhirHash>(
 // ============================ the AIR set helpers ===========================
 
 /// ⛔ The chip sets a W-LFM program may carry: the WHIR recursion programs'
-/// chips with no keccak family, no BLAKE3 family, no `BITWISE` and no
-/// `LFM_HASH`.
+/// chips with no wide `LFM_BLAKE3`, no `BITWISE` and no `LFM_HASH`.
 ///
-/// The families carry FIXED preprocessed tables (`KECCAK_RC`, `BITWISE`) and a
-/// chip with none at all (`KECCAK_RND`); none of that has a route through the
-/// prepared stack here, so a program that instantiates them is refused rather
-/// than proved with columns nothing binds. `LFM_HASH` is on only for a program
+/// `BITWISE` is a FIXED preprocessed table with no route through the prepared
+/// stack here, so a program that instantiates it is refused rather than proved
+/// with columns nothing binds. `LFM_HASH` is on only for a program
 /// with a hash row, and the levels' socket executes none
 /// (`hash::Poseidon1W16Narrow::admits`): such a program is refused by name,
 /// so every W-LFM program has one AIR set without the table.
@@ -4983,10 +4984,10 @@ pub fn check_chip_set(chip_set: ChipSet, hasher: HasherKind) -> Result<(), Strin
              is under {hasher:?}"
         ));
     }
-    if chip_set.keccak || chip_set.blake3 || chip_set.bitwise {
+    if chip_set.blake3 || chip_set.bitwise {
         return Err(format!(
-            "a W-LFM program carries the WHIR recursion chip set (no keccak, no BLAKE3, no \
-             BITWISE), and this one is {chip_set:?}"
+            "a W-LFM program carries the WHIR recursion chip set (no BLAKE3, no BITWISE), and \
+             this one is {chip_set:?}"
         ));
     }
     #[cfg(test)]
@@ -5064,7 +5065,7 @@ pub fn whir_lfm_airs(
     options: &ProofOptions,
 ) -> LfmAirs {
     let zero = [[0u8; 32]; NUM_LFM_CHIPS];
-    let airs = LfmAirs::new_chunked(&zero, &[], options, 0, hasher, chip_set);
+    let airs = LfmAirs::new_chunked(&zero, &[], options, hasher, chip_set);
     // With no `LFM_HASH` table there is no tail to build.
     if !chip_set.hash {
         return airs;

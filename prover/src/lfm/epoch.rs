@@ -5,7 +5,7 @@
 use crate::tables::types::FE;
 
 use super::builder::{Bit, Felt, LfmBuilder};
-use super::layout::keccak::DIGEST_WORDS;
+use super::layout::b3l::DIGEST_WORDS;
 use super::transcript_replay::{ByteString, TranscriptReplay};
 
 /// The grinding prefix, `crypto/stark/src/grinding.rs`'s `PREFIX`.
@@ -86,7 +86,7 @@ impl RootCells {
         self.lanes.iter().flatten().copied().collect()
     }
 
-    /// Intern roots that depend only on proof options, such as BITWISE and KECCAK_RC. A per-proof
+    /// Intern roots that depend only on proof options. A per-proof
     /// root in program text would change program identity with each proof.
     pub fn constant(b: &mut LfmBuilder, root: &[u8; 4 * 4 * DIGEST_WORDS]) -> Self {
         let halves: Vec<Felt> = root
@@ -115,7 +115,7 @@ impl RootCells {
 
 /// Verify the grinding nonce — `grinding::is_valid_nonce`.
 ///
-/// Two keccaks: the inner hash over `PREFIX ‖ state ‖ factor` (41 bytes) and
+/// Two hashes: the inner hash over `PREFIX ‖ state ‖ factor` (41 bytes) and
 /// the outer over `inner ‖ nonce_be` (40 bytes).
 ///
 /// The predicate is `u64::from_be_bytes(digest[..8]) < 2^(64 − g)` — "the top

@@ -1200,7 +1200,6 @@ pub(crate) fn forged_for_test(program: LfmProgram) -> LfmProgram {
         arena_schema: program.arena_schema.clone(),
         public_len: program.public_len,
     });
-    forged.chunking = program.chunking;
     forged.blake3_chunking = program.blake3_chunking;
     forged.hash_chunking = program.hash_chunking;
     forged
@@ -2043,7 +2042,6 @@ pub(crate) fn take_program(p: &mut LfmProgram, sizes: &mut Vec<(usize, usize)>) 
         &mut g.select,
         &mut g.bitdec,
         &mut g.hash,
-        &mut g.keccak,
         &mut g.blake3,
         &mut g.lanes,
         &mut g.hint,
@@ -3964,7 +3962,7 @@ fn level1_with_points<'a>(
         *first += 1;
     }
     lap.stamp("level 1 count pass");
-    let widths = super::compiler::emit_rows(&[], 0, 0)
+    let widths = super::compiler::emit_rows(&[], 0)
         .into_array()
         .map(|b| b.width);
     let rows = super::wlfm::ProgramRows {

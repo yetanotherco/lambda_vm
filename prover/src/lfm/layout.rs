@@ -156,95 +156,19 @@ pub mod hash {
     pub const PREP_WIDTH: usize = 13;
 }
 
-/// `LFM_KECCAK` — the keccak-f[1600] adapter: binds 13 machine words of state
-/// to the production `KECCAK_RND` family's two `Keccak`-bus tokens.
-///
-/// A keccak lane is a `u64`, which is **not** felt-representable (values in
-/// `[p, 2^64)` exist), so machine-side keccak state travels as `u32` halves,
-/// one half per felt lane: 25 lanes = 50 halves = 13 words of 4 lanes, with the
-/// last word's top two lanes unused (tuple constants — see `chips::keccak`).
-pub mod keccak {
-    /// Low 32 bits of the row's tag (matches `KECCAK_RND`'s `DWordWL` timestamp).
-    pub const TAG_LO: usize = 0;
-    /// High 32 bits of the row's tag.
-    pub const TAG_HI: usize = 1;
-    /// Machine words per keccak state: `ceil(50 / 4)`.
-    pub const NUM_WORDS: usize = 13;
-    /// `u32` halves per keccak state: `2 × 25`.
-    pub const NUM_HALVES: usize = 50;
-    /// Half slots the words provide: `4 × NUM_WORDS`. The top
-    /// `WORD_SLOTS − NUM_HALVES = 2` are unused and pinned to zero on the bus.
-    pub const WORD_SLOTS: usize = 4 * NUM_WORDS;
-    /// Sponge rate for keccak256: 136 bytes = 17 lanes = 34 halves.
-    pub const RATE_BYTES: usize = 136;
-    pub const RATE_LANES: usize = 17;
-    pub const BLOCK_HALVES: usize = RATE_BYTES / 4; // 34
-    /// Machine words per rate block: `ceil(34 / 4)`. The top
-    /// `4 * BLOCK_WORDS − BLOCK_HALVES = 2` half slots are unused.
-    pub const BLOCK_WORDS: usize = BLOCK_HALVES.div_ceil(4); // 9
-
-    pub const IN_ADDR0: usize = 2; // ..IN_ADDR12 = 14
-    pub const OUT_ADDR0: usize = IN_ADDR0 + NUM_WORDS; // 15 ..27
-    pub const MULT0: usize = OUT_ADDR0 + NUM_WORDS; // 28 ..40
-    pub const BLOCK_ADDR0: usize = MULT0 + NUM_WORDS; // 41 ..49
-    /// One-hot mode selectors. Their sum is the row's is-real flag, so a
-    /// padding row (both zero) emits no bus tokens.
-    pub const MODE_PERM: usize = BLOCK_ADDR0 + BLOCK_WORDS; // 50
-    pub const MODE_ABSORB: usize = MODE_PERM + 1; // 51
-    /// Send the digest with byte order reversed for the transcript's return value and next prefix.
-    /// The existing byte recomposition supplies the reversed words.
-    pub const REV_ADDR0: usize = MODE_ABSORB + 1; // 52
-    pub const REV_ADDR1: usize = REV_ADDR0 + 1; // 53
-    pub const REV_MULT0: usize = REV_ADDR1 + 1; // 54
-    pub const REV_MULT1: usize = REV_MULT0 + 1; // 55
-    pub const PREP_WIDTH: usize = REV_MULT1 + 1; // 56
-
-    /// Machine words in a keccak256 digest: 32 bytes = 8 halves.
-    pub const DIGEST_WORDS: usize = 2;
-
-    pub const fn rev_addr(word: usize) -> usize {
-        REV_ADDR0 + word
-    }
-    pub const fn rev_mult(word: usize) -> usize {
-        REV_MULT0 + word
-    }
-
-    pub const fn in_addr(word: usize) -> usize {
-        IN_ADDR0 + word
-    }
-    pub const fn out_addr(word: usize) -> usize {
-        OUT_ADDR0 + word
-    }
-    /// Write-multiplicity of output word `word`.
-    pub const fn mult(word: usize) -> usize {
-        MULT0 + word
-    }
-    /// Address of rate-block word `word` (absorb rows only).
-    pub const fn block_addr(word: usize) -> usize {
-        BLOCK_ADDR0 + word
-    }
-
-    /// Use the preprocessed row ordinal to bind each Keccak request to its reply. Tags must be
-    /// unique or replies can swap while the bus balances. The admission validator checks uniqueness
-    /// independently.
-    pub const fn tag_for_row(row: usize) -> u64 {
-        row as u64 + 1
-    }
-}
-
 /// `LFM_BLAKE3` — the BLAKE3 compression chip: seven machine words of
 /// `h[8] ‖ m[16] ‖ (t_lo, t_hi, block_len, flags)` in, four words of
 /// `out[0..16]` out.
 ///
 /// Every input `u32` travels as one felt lane, four lanes to a machine word,
-/// and 28 divides by 4 exactly — so unlike [`keccak`] there are **no spare half
-/// slots** to pin as tuple constants and no `KeccakSpareLaneNonZero` analogue.
+/// and 28 divides by 4 exactly — so there are **no spare lane slots** to pin as
+/// tuple constants.
 /// A lane at or above `2^32` is still rejected: the chip recomposes each `u32`
 /// from four BITWISE-constrained byte columns, so no such value exists on the
 /// AIR side.
 ///
 /// This module holds the *instruction column group* — addresses,
-/// multiplicities, the is-real flag — the same split [`keccak`] uses. The
+/// multiplicities, the is-real flag. The
 /// mixing core's value columns stay with the chip, in `blake3_chip::cols`,
 /// which re-exports everything here so there is one set of constants.
 pub mod blake3 {

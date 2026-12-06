@@ -240,19 +240,12 @@ pub fn merkle_walk(
     current
 }
 
-// ===================== production keccak Merkle =====================
+// ===================== production BLAKE3 Merkle =====================
 
 /// A 32-byte digest as it lives in the machine: two words of four `u32` halves
-/// each, half `h` carrying digest bytes `4h..4h+4`.
-///
-/// ★ **One type for both production hashes, and that is load-bearing rather
-/// than a coincidence.** `keccak256`'s digest is the state's first 32 bytes and
-/// `Blake3Chain`'s is `out[0..8]` little-endian, so under both hashes digest
-/// byte `j` is byte `j % 4` of half `j / 4`. Every arena stride, every
-/// `siblings: Vec<...>` width and every proof shape is therefore identical
-/// across the two, which is what lets the constructions below be parameterized
-/// on the hash rather than duplicated per hash. The `LFM_HASH` socket would
-/// NOT have this property — its digest is 128 bits, one cell.
+/// each, half `h` carrying digest bytes `4h..4h+4`. `Blake3Chain`'s digest is
+/// `out[0..8]` little-endian, so digest byte `j` is byte `j % 4` of half
+/// `j / 4`.
 /// The largest number of cells any wrap digest occupies — two, for the byte
 /// hashes' 32 bytes.
 pub const MAX_DIGEST_CELLS: usize = 2;
@@ -329,9 +322,6 @@ impl core::ops::Deref for WrapDigest {
     }
 }
 
-/// A 32-byte keccak digest. See [`WrapDigest`].
-pub type KeccakDigest = WrapDigest;
-
 /// A 32-byte BLAKE3 digest. See [`WrapDigest`].
 pub type Blake3Digest = WrapDigest;
 
@@ -396,12 +386,8 @@ pub fn leaf_stream(b: &mut LfmBuilder, values: &[Felt]) -> (Vec<Felt>, usize) {
 /// goes through [`digest_halves`], which is the byte digest's view — a
 /// one-cell digest has no `u32` halves to stream.
 ///
-/// Across the TWO byte hashes it genuinely is uniform: `hash_new_parent`
-/// streams the two 32-byte nodes with no domain separation and no ordering
-/// flag under either. What differs is what 64 bytes COSTS — one keccak
-/// permutation (inside the 136-byte rate) and one BLAKE3 compression (exactly
-/// one 64-byte block). Both are one invocation, which is why the parent layer
-/// is 1:1 across that switch and the whole win there is per-compression cost.
+/// `hash_new_parent` streams the two 32-byte nodes with no domain separation
+/// and no ordering flag: one BLAKE3 compression (exactly one 64-byte block).
 fn parent_stream(b: &mut LfmBuilder, left: WrapDigest, right: WrapDigest) -> Vec<Felt> {
     let left_halves = digest_halves(b, left);
     let right_halves = digest_halves(b, right);
@@ -413,27 +399,14 @@ fn parent_stream(b: &mut LfmBuilder, left: WrapDigest, right: WrapDigest) -> Vec
 
 // ===================== the wrap's commitment hash =====================
 
-/// Which byte hash the wrap's commitment layer runs.
+/// Which byte hash the wrap's commitment layer runs: BLAKE3, the one hash the
+/// recursion VM proves with.
 ///
-/// ★ **A parameter, not a switch.** The whole construction layer below —
-/// leaves, parents, path walks, whole-tree builds — is written ONCE and
-/// dispatches only at the two places a hash actually appears: hashing a byte
-/// stream, and hashing a 64-byte parent. That is possible because
-/// [`WrapDigest`] is the same shape under both, so no call site's types move.
-///
-/// Two consequences worth stating because they are the reason for the shape:
-///
-/// - A batched (mixed-height, per-matrix) leaf adds ONE construction, not one
-///   per hash — which is what the MMCS lane's emitter step needs.
-/// - Switching the wrap's hash is a value flowing through the emitters, so an
-///   honest-path control (keccak still proves and verifies through the same
-///   code) is a real control rather than a different code path.
-///
-/// The default is [`Blake3`](WrapHash::Blake3); every published builder still
-/// names its hash.
+/// The construction layer below — leaves, parents, path walks, whole-tree
+/// builds — dispatches only at the two places a hash actually appears: hashing
+/// a byte stream, and hashing a 64-byte parent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WrapHash {
-    Keccak,
     #[default]
     Blake3,
 }
@@ -442,7 +415,6 @@ impl WrapHash {
     /// This configuration's byte-stream hash.
     pub const fn byte_hash(self) -> ByteWrapHash {
         match self {
-            WrapHash::Keccak => ByteWrapHash::Keccak,
             WrapHash::Blake3 => ByteWrapHash::Blake3,
         }
     }
@@ -450,9 +422,7 @@ impl WrapHash {
     /// The Merkle LEAF hash of a row pair, in the production commitment layout.
     ///
     /// See [`leaf_stream`] for what the bytes are and what they cost; this adds
-    /// only the hash. The rate penalty the campaign prices lands here and
-    /// nowhere else: a leaf absorbs 136 bytes per keccak permutation against 64
-    /// per BLAKE3 compression.
+    /// only the hash.
     pub fn leaf_hash(self, b: &mut LfmBuilder, values: &[Felt]) -> WrapDigest {
         match self.byte_hash() {
             ByteWrapHash::Blake3 if b.b3_lean() => {
@@ -468,8 +438,7 @@ impl WrapHash {
 
     /// The production Merkle PARENT hash: `hash(left ‖ right)`.
     ///
-    /// One invocation under every hash — 64 bytes fits inside keccak's 136-byte
-    /// rate and IS exactly one BLAKE3 block, built through `parent_stream`
+    /// One invocation — 64 bytes IS exactly one BLAKE3 block, built through `parent_stream`
     /// (or as the lean block's four lanes). This is the step
     /// [`WrapHash::merkle_walk`] performs once per level after its `Select`, and
     /// the step a whole-tree build performs once per internal node with no
@@ -671,25 +640,18 @@ pub fn fri_fold(b: &mut LfmBuilder, lo: Ext, hi: Ext, zeta: Ext, inv_x: Felt) ->
 /// entries have no algebraic meaning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ByteWrapHash {
-    Keccak,
     Blake3,
 }
 
 impl ByteWrapHash {
     /// The hash of a byte stream supplied as `u32`-half felts.
     ///
-    /// Both hashes take the SAME packing — four bytes per felt, little-endian
-    /// ([`super::keccak_host::pack_stream`]) — because a BLAKE3 message word is
-    /// itself a little-endian `u32` of four consecutive message bytes. So a
-    /// stream built for one is a stream for the other, and only the framing
-    /// above it changes: 136-byte rate blocks with `pad10*1` against 64-byte
-    /// blocks with zero padding and an explicit `block_len`.
+    /// Four bytes per felt, little-endian ([`super::keccak_host::pack_stream`]):
+    /// a BLAKE3 message word is itself a little-endian `u32` of four
+    /// consecutive message bytes. 64-byte blocks with zero padding and an
+    /// explicit `block_len`.
     pub fn hash_bytes(self, b: &mut LfmBuilder, stream: &[Felt], len_bytes: usize) -> WrapDigest {
         match self {
-            ByteWrapHash::Keccak => {
-                let d = keccak256(b, stream, len_bytes);
-                WrapDigest::from_pair(d[0], d[1])
-            }
             ByteWrapHash::Blake3 => {
                 let d = blake3_256(b, stream, len_bytes);
                 WrapDigest::from_pair(d[0], d[1])
@@ -700,10 +662,9 @@ impl ByteWrapHash {
     /// [`ByteWrapHash::hash_bytes`] returning BOTH the digest and its byte-REVERSED
     /// form — what `DefaultTranscript::sample()` returns and re-absorbs.
     ///
-    /// Free under both hashes, for the same reason: the bus recomposes each
-    /// `u32` lane from four byte columns, so the reversal is a second `Linear`
-    /// over the same columns (`layout::keccak::REV_ADDR0`,
-    /// `layout::blake3::REV_ADDR0`).
+    /// Free: the bus recomposes each `u32` lane from four byte columns, so the
+    /// reversal is a second `Linear` over the same columns
+    /// (`layout::blake3::REV_ADDR0`).
     pub fn hash_bytes_with_rev(
         self,
         b: &mut LfmBuilder,
@@ -711,10 +672,6 @@ impl ByteWrapHash {
         len_bytes: usize,
     ) -> (WrapDigest, [Cell; 2]) {
         match self {
-            ByteWrapHash::Keccak => {
-                let (d, rev) = keccak256_with_rev(b, stream, len_bytes);
-                (WrapDigest::from_pair(d[0], d[1]), rev)
-            }
             ByteWrapHash::Blake3 => {
                 let (d, rev) = blake3_256_with_rev(b, stream, len_bytes);
                 (WrapDigest::from_pair(d[0], d[1]), rev)
@@ -726,10 +683,7 @@ impl ByteWrapHash {
 // ============ the configured hash, as free functions ============
 //
 // Every construction below reads `b.wrap_hash()`. Call sites take no hash
-// parameter, so there is no site to forget at the flip — and the emitters that
-// must NOT follow the configuration (the keccak instruments in `programs.rs`)
-// keep naming `keccak256` and friends directly, which makes a grep for the
-// pinned hash in `lfm/` return exactly the deliberate exceptions.
+// parameter.
 
 /// [`ByteWrapHash::hash_bytes`] under a hash the CALLER has already established
 /// is a byte hash.
@@ -813,42 +767,6 @@ pub fn is_nonzero(b: &mut LfmBuilder, x: Felt) -> Bit {
     Bit(b.mul(x, q).0)
 }
 
-// ============================== keccak256 ==============================
-
-/// `keccak256` over a byte stream supplied as `u32`-half felts (four bytes
-/// each, little-endian — see [`super::keccak_host::pack_stream`]). Returns the
-/// 32-byte digest as two machine words of halves.
-///
-/// Shapes are compile-time, as everywhere in this machine: `len_bytes` fixes
-/// the block count and the padding positions, so `pad10*1` is emitted as
-/// interned program CONSTANTS rather than computed. A different length is a
-/// different program with a different digest — which is the straight-line
-/// discipline working as intended, not a limitation to route around.
-///
-/// The digest is the state's first 32 bytes = halves 0..7 = words 0 and 1 of
-/// the state's word representation, which is exactly `PlatformKeccak256`'s
-/// output byte order (byte `j` = byte `j % 4` of half `j / 4`).
-pub fn keccak256(b: &mut LfmBuilder, stream: &[Felt], len_bytes: usize) -> [Cell; 2] {
-    let (state, _) = keccak256_absorb_all(b, stream, len_bytes, false);
-    [state[0], state[1]]
-}
-
-/// `keccak256` returning BOTH digests — plain and byte-reversed — off the one
-/// keccak row that produces them.
-///
-/// The transcript replay needs both at once and they are not interchangeable:
-/// the reversed digest is what `sample()` returns and re-absorbs, while
-/// candidates are read off the PLAIN digest (the reversal and the big-endian
-/// candidate read cancel — see [`super::keccak_host::candidate_from_state`]).
-pub fn keccak256_with_rev(
-    b: &mut LfmBuilder,
-    stream: &[Felt],
-    len_bytes: usize,
-) -> ([Cell; 2], [Cell; 2]) {
-    let (state, rev) = keccak256_absorb_all(b, stream, len_bytes, true);
-    ([state[0], state[1]], rev.expect("requested"))
-}
-
 /// `Σ_i 2^i · bits[i]`, bits low-to-high — the value a bit decomposition stands
 /// for. Horner from the top: one `MulAdd` per bit after the first.
 pub fn bits_to_felt(b: &mut LfmBuilder, bits: &[Bit]) -> Felt {
@@ -863,9 +781,9 @@ pub fn bits_to_felt(b: &mut LfmBuilder, bits: &[Bit]) -> Felt {
 
 // ============================== Blake3Chain ==============================
 
-/// `Blake3Chain` over a byte stream supplied as `u32`-half felts — the same
-/// packing [`keccak256`] takes, because a BLAKE3 message word IS a
-/// little-endian `u32` of four consecutive message bytes.
+/// `Blake3Chain` over a byte stream supplied as `u32`-half felts (four bytes
+/// each, little-endian — see [`super::keccak_host::pack_stream`]): a BLAKE3
+/// message word IS a little-endian `u32` of four consecutive message bytes.
 ///
 /// Returns the 32-byte digest as two machine words. The digest is the
 /// compression's output words 0 and 1 (`out[0..8]` little-endian), so reading it
@@ -1038,16 +956,14 @@ pub fn blake3_256_with_rev(
 
 /// The `Blake3Chain` framing, emitted.
 ///
-/// Three differences from [`keccak256_absorb_all`], each a place a port goes
-/// wrong silently, so each is named:
+/// Three properties, each a place a port goes wrong silently, so each is
+/// named:
 ///
-/// - **No padding constants.** BLAKE3 zero-pads. There is no `pad10*1`, no
-///   `pad_half`, and nothing analogous to keccak's `stream[g] + pad` merge —
-///   a half past the message is the shared zero cell, full stop.
+/// - **No padding constants.** BLAKE3 zero-pads: a half past the message is
+///   the shared zero cell, full stop.
 /// - **`block_len` is data, not shape-implied.** The final block carries the
-///   true byte count where keccak encoded the same information positionally in
-///   its pad. Compile-time known, so it is an interned constant — but it must be
-///   *emitted*.
+///   true byte count. Compile-time known, so it is an interned constant — but it
+///   must be *emitted*.
 /// - **Flags are a three-value schedule, not a constant.** First / interior /
 ///   last, with a single-block message carrying both ends at once
 ///   (`CHUNK_START | CHUNK_END | ROOT`), which is exactly the parent form.
@@ -1180,70 +1096,4 @@ fn blake3_chain_from(
         ChainStart::Words([d0, d1]) => (WrapDigest::from_pair(d0, d1), rev),
         ChainStart::Iv => unreachable!("a chain compresses at least one block"),
     }
-}
-
-fn keccak256_absorb_all(
-    b: &mut LfmBuilder,
-    stream: &[Felt],
-    len_bytes: usize,
-    want_rev: bool,
-) -> ([Cell; 13], Option<[Cell; 2]>) {
-    use super::keccak_host::{num_blocks, num_stream_halves, pad_half};
-    use super::layout::keccak::{BLOCK_HALVES, BLOCK_WORDS, NUM_WORDS};
-
-    assert_eq!(
-        stream.len(),
-        num_stream_halves(len_bytes),
-        "stream must hold exactly ceil(len_bytes / 4) halves"
-    );
-
-    let zero = b.felt_const(FE::zero());
-    let mut state: [Cell; NUM_WORDS] = [zero.as_cell(); NUM_WORDS];
-    let mut rev: Option<[Cell; 2]> = None;
-
-    for block in 0..num_blocks(len_bytes) {
-        // Half `h` of this block is half `block * BLOCK_HALVES + h` of the
-        // padded message; both the rate (136 bytes) and a half (4 bytes) divide
-        // evenly, so the two indexings line up with no straddling across blocks.
-        let halves: Vec<Felt> = (0..BLOCK_HALVES)
-            .map(|h| {
-                let g = block * BLOCK_HALVES + h;
-                let pad = pad_half(len_bytes, g);
-                match (g < num_stream_halves(len_bytes), pad) {
-                    // Entirely inside the message.
-                    (true, 0) => stream[g],
-                    // Straddles the end: the stream half's high bytes are zero
-                    // by the packing convention, so adding merges the padding in
-                    // without carrying.
-                    (true, p) => {
-                        let c = b.felt_const(FE::from(p));
-                        b.add(stream[g], c)
-                    }
-                    // Entirely padding (possibly all-zero).
-                    (false, p) => b.felt_const(FE::from(p)),
-                }
-            })
-            .collect();
-
-        // 34 halves into 9 words; the last word's top two slots are the unused
-        // half slots the chip pins to zero.
-        let block_words: [Cell; BLOCK_WORDS] = core::array::from_fn(|w| {
-            let lane = |l: usize| {
-                let h = 4 * w + l;
-                if h < BLOCK_HALVES { halves[h] } else { zero }
-            };
-            b.pack_word([lane(0), lane(1), lane(2), lane(3)])
-        });
-
-        let last = block + 1 == num_blocks(len_bytes);
-        if last && want_rev {
-            let (next, rev_words) = b.keccak_absorb_rev(state, block_words);
-            state = next;
-            rev = Some(rev_words);
-        } else {
-            state = b.keccak_absorb(state, block_words);
-        }
-    }
-
-    (state, rev)
 }
