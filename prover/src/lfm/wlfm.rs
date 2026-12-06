@@ -917,7 +917,8 @@ impl LeafArtifacts {
             bitwise,
             hash: false,
         };
-        check_chip_set(chip_set)?;
+        let hasher = crate::hash_pin::LEVELS_HASH_SOCKET;
+        check_chip_set(chip_set, hasher)?;
         // With no `LFM_HASH` table the chunk count describes nothing, and it
         // is folded into the id: one value, so one AIR set has one id.
         if self.hash_chunks != 1 {
@@ -927,7 +928,6 @@ impl LeafArtifacts {
                 self.hash_chunks
             ));
         }
-        let hasher = crate::hash_pin::LEVELS_HASH_SOCKET;
         let lfm = whir_lfm_airs(hasher, chip_set, self.hash_chunks, &air_options());
         let lean_rows = self
             .b3l
@@ -2791,7 +2791,7 @@ pub(crate) fn wlfm_shape(
         hasher,
         true,
     );
-    check_chip_set(chip_set)?;
+    check_chip_set(chip_set, hasher)?;
     let hash_chunks = rows.hash_chunk_count();
     if !chip_set.hash && hash_chunks != 1 {
         return Err(format!(
@@ -4971,7 +4971,18 @@ fn verify_block_under<H: WhirHash>(
 /// with a hash row, and the levels' socket executes none
 /// (`hash::Poseidon1W16Narrow::admits`): such a program is refused by name,
 /// so every W-LFM program has one AIR set without the table.
-pub fn check_chip_set(chip_set: ChipSet) -> Result<(), String> {
+///
+/// With no `LFM_HASH` table the hasher selects nothing, yet its tag enters
+/// the id: any hasher but [`crate::hash_pin::LEVELS_HASH_SOCKET`] is refused
+/// by name, so one AIR set has one id.
+pub fn check_chip_set(chip_set: ChipSet, hasher: HasherKind) -> Result<(), String> {
+    let socket = crate::hash_pin::LEVELS_HASH_SOCKET;
+    if hasher != socket {
+        return Err(format!(
+            "a W-LFM program is built under the levels' hash socket ({socket:?}), and this one \
+             is under {hasher:?}"
+        ));
+    }
     if chip_set.keccak || chip_set.blake3 || chip_set.bitwise {
         return Err(format!(
             "a W-LFM program carries the WHIR recursion chip set (no keccak, no BLAKE3, no \

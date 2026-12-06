@@ -1186,6 +1186,34 @@ fn a_wlfm_program_with_a_hash_row_is_refused_by_name() {
     assert_eq!(a.hash_chunks, 1, "the one stated count");
 }
 
+/// ⛔ A W-LFM program under any hasher but the levels' socket is refused by
+/// name: with no `LFM_HASH` table the hasher selects nothing, so another one
+/// would give the same AIR set a second id (its tag enters the id).
+#[test]
+fn a_wlfm_program_under_another_hasher_is_refused_by_name() {
+    use super::airs::ChipSet;
+    use super::wlfm::check_chip_set;
+    let socket = crate::hash_pin::LEVELS_HASH_SOCKET;
+    for hasher in [HasherKind::Blake3, HasherKind::Test] {
+        assert_ne!(hasher, socket);
+        let refused = build_wlfm(&honest(), hasher, WlfmRate::Two)
+            .map(|_| ())
+            .expect_err("a W-LFM program under another hasher is refused");
+        assert!(
+            refused.contains("levels' hash socket") && refused.contains(&format!("{hasher:?}")),
+            "{refused}"
+        );
+    }
+    // The control: the W-LFM mask under the socket is admitted.
+    let wlfm = ChipSet {
+        keccak: false,
+        blake3: false,
+        bitwise: false,
+        hash: false,
+    };
+    assert_eq!(check_chip_set(wlfm, socket), Ok(()));
+}
+
 /// The tables of a program with no hash row, in every order that lays them
 /// out: the AIR set, the rows' tables ([`super::wlfm::table_rows`]), the
 /// committed groups and their origins. None is `LFM_HASH`, and all agree; the
