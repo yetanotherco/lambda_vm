@@ -38,7 +38,6 @@ One entry per proof kind; everything else is crate-private.
 | `lfm::levels::verify_block_levels_file`, `lfm::cluster_levels::verify_cluster_block_levels_file` (and their `_with_chain_config` forms) | The proof-only verifiers of a last-level file and of a range file; the `_with_chain_config` forms add the ethrex chain-configuration check. |
 | `cluster_runner::{prove, verify}` | Prove and verify across machines. |
 | `block_whir::{prove_block_whir_observed_groups, prove_block_whir_local_observed_groups, verify_block_whir}` | The base proof alone. |
-| `count_elements(elf, private)` | Build traces and return `(main, aux)` field-element counts without running the proof step. |
 
 ## Features
 

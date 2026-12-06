@@ -234,14 +234,6 @@ Proves the WHIR base and verifies it on the host. The base uses BLAKE3.
 Use the format flags above and `BLOCK_WHIR_MEMORY=split|fused|words` to select the
 base format. An optional output contains the base proof archive.
 
-### Count Elements
-
-Build traces and print main-trace and aux-trace field element counts **without** running the proof step. Useful for sizing.
-
-```sh
-cargo run -p cli --release -- count-elements <PROGRAM.elf> [--private-input <FILE>]
-```
-
 ## Examples
 
 ```sh
@@ -267,8 +259,8 @@ are deprecated aliases.
 
 The `prove` and `verify` commands refuse the retired `--blowup`, `--cells`,
 `--cycles`, `--elements`, `--whir`, `--continuations`, and `--epoch-size-log2`
-flags. Use `prove-base --blowup` to select a base-only blowup, `execute
---cycles` for cycle counts, and `count-elements` for trace sizes.
+flags. Use `prove-base --blowup` to select a base-only blowup and `execute
+--cycles` for cycle counts.
 
 ## Guest Program Flamegraphs
 

@@ -3128,23 +3128,6 @@ fn test_tampered_next_pc_rejected() {
 // Security: private-input tamper tests
 // =============================================================================
 
-/// Regression test: both main and aux field element counts must be nonzero for any real ELF.
-/// Guards against silent under-count if a table is added to `Traces` but not enumerated in
-/// `total_field_elements` or `total_auxiliary_field_elements`.
-#[test]
-fn test_count_elements_nonzero() {
-    let elf_bytes = crate::test_utils::asm_elf_bytes("addi_one");
-    let (main, aux) = crate::count_elements(&elf_bytes, &[]).expect("count_elements failed");
-    assert!(
-        main > 0,
-        "total_field_elements should be nonzero (got {main})"
-    );
-    assert!(
-        aux > 0,
-        "total_auxiliary_field_elements should be nonzero (got {aux})"
-    );
-}
-
 /// Prove and verify the FIRST continuation epoch in isolation. Epoch 0 starts
 /// from the program's initial memory/registers (so its init is correct) and does
 /// not terminate, so it is proven with the HALT table excluded (`include_halt = false`).

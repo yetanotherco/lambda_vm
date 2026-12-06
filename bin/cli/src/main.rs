@@ -462,17 +462,6 @@ enum Commands {
         #[arg(long, value_parser = ["each", "one"])]
         trees: Option<String>,
     },
-
-    /// Count main-trace and aux-trace field elements without proving
-    CountElements {
-        /// Path to the ELF file
-        #[arg(value_parser, value_hint = ValueHint::FilePath)]
-        elf: PathBuf,
-
-        /// Path to the private input file
-        #[arg(long, value_hint = ValueHint::FilePath)]
-        private_input: Option<PathBuf>,
-    },
 }
 
 fn block_pipeline(value: &str) -> Result<String, String> {
@@ -670,7 +659,6 @@ fn main() -> ExitCode {
             &leaves,
             trees.as_deref(),
         ),
-        Commands::CountElements { elf, private_input } => cmd_count_elements(elf, private_input),
     }
 }
 
@@ -1516,36 +1504,6 @@ fn cmd_execute(
     }
 
     ExitCode::SUCCESS
-}
-
-fn cmd_count_elements(elf_path: PathBuf, private_input_path: Option<PathBuf>) -> ExitCode {
-    let elf_data = match std::fs::read(&elf_path) {
-        Ok(data) => data,
-        Err(e) => {
-            eprintln!("Failed to read ELF file: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let private_inputs = match read_private_input(private_input_path.as_ref()) {
-        Ok(inputs) => inputs,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    match prover::count_elements(&elf_data, &private_inputs) {
-        Ok((main, aux)) => {
-            println!("Elements: {}", main);
-            println!("Aux elements (EF-cols): {}", aux);
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("Failed to count elements: {:?}", e);
-            ExitCode::FAILURE
-        }
-    }
 }
 
 #[cfg(test)]

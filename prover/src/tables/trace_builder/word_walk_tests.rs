@@ -81,7 +81,7 @@ fn run_rust(name: &str) -> (Elf, Vec<Log>) {
         .join(format!("{name}.elf"));
     let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let program = Elf::load(&bytes).expect("the ELF loads");
-    let logs = crate::Executor::new(&program, Vec::new())
+    let logs = executor::vm::execution::Executor::new(&program, Vec::new())
         .expect("the executor starts")
         .run()
         .expect("the program runs")
