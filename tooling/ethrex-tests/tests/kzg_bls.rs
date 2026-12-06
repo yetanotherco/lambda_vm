@@ -16,6 +16,11 @@ use executor::elf::Elf;
 use executor::vm::execution::Executor;
 use sha2::{Digest, Sha256};
 
+// The corpus schema, shared with the host provider's tests (`crypto/ethrex-crypto`).
+#[path = "common/corpus.rs"]
+mod corpus;
+use corpus::unhex;
+
 const CASES_ELF: &str = "../../executor/program_artifacts/rust/kzg_bls_cases.elf";
 const TESTDATA: &str = "../../crypto/ethrex-crypto/testdata";
 const START_GAS: u64 = 1 << 40;
@@ -35,16 +40,6 @@ struct Call {
     address: u8,
     input: Vec<u8>,
     want: Outcome,
-}
-
-/// Bytes from hex digits (an optional `0x` prefix).
-fn unhex(hex: &str) -> Vec<u8> {
-    let hex = hex.strip_prefix("0x").unwrap_or(hex);
-    assert!(hex.len().is_multiple_of(2), "odd hex length");
-    (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex digit"))
-        .collect()
 }
 
 /// `calls` in one guest run: their outcomes, and the run's cycles.
@@ -176,30 +171,26 @@ fn json_calls(path: &str, address: u8) -> Vec<Call> {
 }
 
 fn json_vector_calls(path: &str, address: u8, json: &[u8]) -> Vec<Call> {
-    let cases: serde_json::Value = serde_json::from_slice(json).unwrap();
-    cases
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|case| json_call(path, address, case))
+    corpus::parse_vectors(path, json)
+        .into_iter()
+        .map(|vector| vector_call(path, address, vector))
         .collect()
 }
 
 fn json_call(path: &str, address: u8, case: &serde_json::Value) -> Call {
-    let text = |key: &str| case.get(key).and_then(|v| v.as_str());
-    let name = text("Name").unwrap();
-    let want = match (text("Expected"), text("ExpectedError")) {
-        (Some(output), None) => Outcome::Success {
-            output: unhex(output),
-            gas: case.get("Gas").and_then(|g| g.as_u64()).unwrap(),
-        },
-        (None, Some(_)) => Outcome::Halt,
-        _ => panic!("{path}: {name}: neither or both of Expected and ExpectedError"),
+    vector_call(path, address, corpus::parse_vector(path, case))
+}
+
+/// A corpus vector as a call to the precompile at `address`, named by its file.
+fn vector_call(path: &str, address: u8, vector: corpus::Vector) -> Call {
+    let want = match vector.expected {
+        Some((output, gas)) => Outcome::Success { output, gas },
+        None => Outcome::Halt,
     };
     Call {
-        name: format!("{path}: {name}"),
+        name: format!("{path}: {}", vector.name),
         address,
-        input: unhex(text("Input").unwrap()),
+        input: vector.input,
         want,
     }
 }
