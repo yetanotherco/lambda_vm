@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # Compare verifier times by alternating A/B/B/A measurements.
 # Measures BLAKE3 levels proofs of the pinned ethrex block fixture.
+#
+# A CPU build: the verifier runs on the CPU (nobody verifies on a card), so
+# both CLIs are built WITHOUT the cuda feature (default BENCH_FEATURES is
+# jemalloc-stats) and every verify time this prints is a CPU-build time. A
+# BENCH_FEATURES naming cuda (or nvtx, which implies it) is refused. The
+# proofs are made by the same CPU builds.
 # Usage: scripts/bench_verify.sh REF_A [REF_B=origin/main] [PAIRS=20]
 
 set -euo pipefail
@@ -14,6 +20,11 @@ REF_A="$1"
 REF_B="${2:-origin/main}"
 N_PAIRS="${3:-20}"
 BENCH_FEATURES="${BENCH_FEATURES:-jemalloc-stats}"
+case "$BENCH_FEATURES" in
+  *cuda*|*nvtx*)
+    echo "ERROR: BENCH_FEATURES=$BENCH_FEATURES builds the CUDA CLI; verify is benchmarked on a CPU build only." >&2
+    exit 2 ;;
+esac
 ELF_REL="executor/program_artifacts/rust/ethrex.elf"
 WORK="/tmp/verify_run"
 WT="/tmp/verify_wt"
