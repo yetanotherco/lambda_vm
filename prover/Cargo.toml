@@ -116,8 +116,10 @@ tiny-keccak = { version = "2.0", features = ["keccak"] }
 # the chip is silently checked against instead of the vectors.
 blake3 = { version = "1.8.5", default-features = false, features = ["std", "pure"] }
 # Enable stark's test-utils so cross-crate tests can reach
-# `compute_precomputed_commitment_for_testing`. Only active under cargo test/bench.
-stark = { path = "../crypto/stark", features = ["test-utils"] }
+# `compute_precomputed_commitment_for_testing`, and its test-faults so they can
+# name a partial `VerifierChecks` (sealed outside a test build). Only active
+# under cargo test/bench.
+stark = { path = "../crypto/stark", features = ["test-utils", "test-faults"] }
 # Device-resident LDE handles for the cuda-gated GPU constraint-interp parity
 # test (`tests/gpu_constraint_interp_real.rs`). Its build.rs stubs an empty cubin
 # when nvcc is absent, so this compiles on CPU-only hosts too; the test itself is

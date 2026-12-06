@@ -1331,3 +1331,96 @@ fn the_default_batched_argue_proves_todays_bytes() {
         assert_eq!(state, state_pin, "{fixture}: the transcript");
     }
 }
+
+/// ⛔ The verifier's checks are sealed: no shipped source of the proving
+/// crates builds a partial `VerifierChecks` (a struct literal, a struct
+/// update from `ALL`, or a field written). Inside `stark` the fields are
+/// crate-private, so the compiler alone would let this crate's own code do
+/// it; outside, only a test build sees them (the `compile_fail` example on
+/// the type). Test files and every `#[cfg(test)]` module's tail are skipped.
+#[test]
+fn no_shipped_source_builds_a_partial_verifier_check() {
+    fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read_dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|n| n == "tests") {
+                    continue;
+                }
+                files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let name = path.file_name().unwrap().to_string_lossy().to_string();
+                if !name.ends_with("_tests.rs") && name != "tests.rs" {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut sources = Vec::new();
+    for dir in ["crypto/stark/src", "prover/src", "bin/cli/src"] {
+        files(&root.join(dir), &mut sources);
+    }
+    assert!(
+        sources.len() > 100,
+        "{} sources: wrong root?",
+        sources.len()
+    );
+    let mut hits = Vec::new();
+    for path in &sources {
+        let text = std::fs::read_to_string(path).expect("read");
+        let shipped = text.split("\n#[cfg(test)]").next().unwrap_or("");
+        for (n, line) in shipped.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            // The type's own `compile_fail` example is not code.
+            if code.trim_start().starts_with("doc = ") {
+                continue;
+            }
+            let literal = code.contains("VerifierChecks {")
+                && !code.contains("pub struct VerifierChecks {")
+                && !code.contains("impl VerifierChecks {");
+            let update = code.contains("..VerifierChecks::ALL") || code.contains("..Self::ALL");
+            if literal || update || sealed_field_write(code) {
+                hits.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "a partial VerifierChecks in shipped code (production passes ALL):\n{}",
+        hits.join("\n")
+    );
+    // The type's own impl builds `ALL` and nothing else.
+    let batched =
+        std::fs::read_to_string(root.join("crypto/stark/src/multilinear_table/batched.rs"))
+            .expect("read batched.rs");
+    let imp = batched
+        .split("\nimpl VerifierChecks {")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("VerifierChecks' impl");
+    assert_eq!(imp.matches("Self {").count(), 1, "one value, ALL:\n{imp}");
+    assert!(!imp.contains("false"), "ALL runs every check:\n{imp}");
+}
+
+/// `checks.<field> =` (a write, not a comparison) for one of the sealed fields.
+fn sealed_field_write(code: &str) -> bool {
+    const FIELDS: [&str; 10] = [
+        "residual",
+        "constraint",
+        "balance",
+        "reduce_shape",
+        "preprocessed",
+        "commit_ood",
+        "local_balance",
+        "local_receivers",
+        "local_binding",
+        "local_state",
+    ];
+    FIELDS.iter().any(|f| {
+        code.split(&format!(".{f}")).skip(1).any(|rest| {
+            let rest = rest.trim_start();
+            rest.starts_with('=') && !rest.starts_with("==")
+        }) && code.contains("checks")
+    })
+}

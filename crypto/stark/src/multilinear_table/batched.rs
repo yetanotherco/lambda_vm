@@ -506,36 +506,59 @@ where
     argue_plan_packed(&shapes, bin_log_cells, pack).bins.len()
 }
 
-/// Which of the batched verifier's checks run. Every one, except in the
-/// mutation tests that show each is load-bearing.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug)]
-pub struct VerifierChecks {
-    /// Each ladder step's residual.
-    pub residual: bool,
-    /// The constraint sumcheck's final equation.
-    pub constraint: bool,
-    /// `Σ p_T/q_T == expected`.
-    pub balance: bool,
-    /// A reduction present exactly for a table with a shifted read.
-    pub reduce_shape: bool,
-    /// The preprocessed columns at `r_{<n_T}`.
-    pub preprocessed: bool,
-    /// A block's commit-time out-of-domain answers batched into its chains
-    /// (`multilinear_block::commit_ood_point`); off, the answers are absorbed
-    /// and counted but no chain carries them.
-    pub commit_ood: bool,
-    /// Under local lookups: each group's local outputs sum to zero.
-    pub local_balance: bool,
-    /// Under local lookups: every receiver on a local bus reads its values
-    /// from verifier-fixed (preprocessed) columns only.
-    pub local_receivers: bool,
-    /// Under local lookups: what each group's local transcript binds.
-    pub local_binding: LocalBinding,
-    /// Under local lookups: each group's fork absorbs its local transcript's
-    /// state before anything else.
-    pub local_state: bool,
+/// `VerifierChecks`, with its fields' visibility as the caller says: `pub`
+/// in a test build, `pub(crate)` otherwise.
+macro_rules! verifier_checks {
+    ($vis:vis) => {
+        /// Which of the batched verifier's checks run. Every one
+        /// ([`VerifierChecks::ALL`]), except in the mutation tests that show
+        /// each is load-bearing.
+        ///
+        /// ⛔ SEALED. Outside a test build (`cfg(test)` or the `test-faults`
+        /// feature, which `make check-production-binaries` keeps out of every
+        /// shipped binary) the fields are crate-private and `ALL` is the only
+        /// value another crate can name, so a release verifier runs every
+        /// check whoever calls it. A partial form does not compile:
+        ///
+        #[cfg_attr(
+            not(feature = "test-faults"),
+            doc = "```compile_fail\nlet _ = stark::multilinear_table::batched::VerifierChecks {\n    residual: false,\n    ..stark::multilinear_table::batched::VerifierChecks::ALL\n};\n```"
+        )]
+        #[doc(hidden)]
+        #[derive(Clone, Copy, Debug)]
+        pub struct VerifierChecks {
+            /// Each ladder step's residual.
+            $vis residual: bool,
+            /// The constraint sumcheck's final equation.
+            $vis constraint: bool,
+            /// `Σ p_T/q_T == expected`.
+            $vis balance: bool,
+            /// A reduction present exactly for a table with a shifted read.
+            $vis reduce_shape: bool,
+            /// The preprocessed columns at `r_{<n_T}`.
+            $vis preprocessed: bool,
+            /// A block's commit-time out-of-domain answers batched into its
+            /// chains (`multilinear_block::commit_ood_point`); off, the
+            /// answers are absorbed and counted but no chain carries them.
+            $vis commit_ood: bool,
+            /// Under local lookups: each group's local outputs sum to zero.
+            $vis local_balance: bool,
+            /// Under local lookups: every receiver on a local bus reads its
+            /// values from verifier-fixed (preprocessed) columns only.
+            $vis local_receivers: bool,
+            /// Under local lookups: what each group's local transcript binds.
+            $vis local_binding: LocalBinding,
+            /// Under local lookups: each group's fork absorbs its local
+            /// transcript's state before anything else.
+            $vis local_state: bool,
+        }
+    };
 }
+
+#[cfg(any(test, feature = "test-faults"))]
+verifier_checks!(pub);
+#[cfg(not(any(test, feature = "test-faults")))]
+verifier_checks!(pub(crate));
 
 impl VerifierChecks {
     pub const ALL: Self = Self {
@@ -3236,6 +3259,9 @@ where
                 heights.push(plan.tree_vars(t));
             }
         }
+        // Outside a test build `checks` is `ALL` (sealed), and the
+        // residual's switch is not compiled.
+        #[cfg(any(test, feature = "test-faults"))]
         let inputs = gkr_lockstep::verify_with(
             steps,
             &outputs,
@@ -3244,6 +3270,11 @@ where
             transcript,
             checks.residual,
         )?;
+        #[cfg(not(any(test, feature = "test-faults")))]
+        let inputs = {
+            debug_assert!(checks.residual, "sealed: every check outside a test build");
+            gkr_lockstep::verify(steps, &outputs, &heights, ladder, transcript)?
+        };
         let mut at_tree = 0;
         for &t in bin {
             let count = plan.chunks[t].count;

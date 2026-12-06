@@ -1922,13 +1922,31 @@ where
     F: IsField + 'static,
     T: IsTranscript<F>,
 {
-    verify_with(proof, outputs, input_vars, form, transcript, true)
+    verify_checked(proof, outputs, input_vars, form, transcript, true)
 }
 
 /// [`verify`], with the step residual's check switchable — `false` only in
-/// the mutation test that shows the check is load-bearing.
+/// the mutation tests that show the check is load-bearing. A test build's
+/// only (`cfg(test)` or `test-faults`): a release verifier cannot turn the
+/// check off.
+#[cfg(any(test, feature = "test-faults"))]
 #[doc(hidden)]
 pub fn verify_with<F, T>(
+    proof: &LockstepProof<F>,
+    outputs: &[(FieldElement<F>, FieldElement<F>)],
+    input_vars: &[usize],
+    form: GkrLadder,
+    transcript: &mut T,
+    check_residual: bool,
+) -> Result<Vec<GkrClaim<F>>, Error>
+where
+    F: IsField + 'static,
+    T: IsTranscript<F>,
+{
+    verify_checked(proof, outputs, input_vars, form, transcript, check_residual)
+}
+
+fn verify_checked<F, T>(
     proof: &LockstepProof<F>,
     outputs: &[(FieldElement<F>, FieldElement<F>)],
     input_vars: &[usize],
