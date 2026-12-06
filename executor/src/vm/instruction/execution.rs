@@ -7,11 +7,15 @@ use crate::vm::{
 
 const REGULAR_PC_UPDATE: u64 = 4;
 
-/// Declares `SyscallNumbers` and derives `ALL` from the same variant list, so a
-/// syscall added to the enum is enumerated by everything driven off `ALL` (the
-/// CLI's accelerator-parity test) without a second list to keep in sync.
+/// Declares `SyscallNumbers` with each variant's raw `a7` number, and derives
+/// `ALL`, `raw` and `TryFrom<u64>` from that one list: a syscall added to the
+/// enum is enumerated by everything driven off `ALL` (the CLI's
+/// accelerator-parity test) and encoded and decoded without a second list to
+/// keep in sync. A variant without `=> number` is invoked with its
+/// discriminant; the accelerator numbers exceed `isize::MAX`, so they cannot
+/// be discriminants and are given after `=>`.
 macro_rules! syscall_numbers {
-    ($($(#[$meta:meta])* $variant:ident = $discriminant:literal,)+) => {
+    ($($(#[$meta:meta])* $variant:ident = $discriminant:literal $(=> $raw:expr)?,)+) => {
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
         pub enum SyscallNumbers {
             $($(#[$meta])* $variant = $discriminant,)+
@@ -20,74 +24,90 @@ macro_rules! syscall_numbers {
         impl SyscallNumbers {
             /// Every variant, generated alongside the enum.
             pub const ALL: &'static [SyscallNumbers] = &[$(SyscallNumbers::$variant,)+];
+
+            /// The raw `a7` value this syscall is invoked with.
+            pub const fn raw(self) -> u64 {
+                match self {
+                    $(SyscallNumbers::$variant => syscall_numbers!(@raw $variant $($raw)?),)+
+                }
+            }
+        }
+
+        impl TryFrom<u64> for SyscallNumbers {
+            type Error = ();
+            fn try_from(value: u64) -> Result<Self, Self::Error> {
+                $(if value == SyscallNumbers::$variant.raw() {
+                    return Ok(SyscallNumbers::$variant);
+                })+
+                Err(())
+            }
         }
     };
+    (@raw $variant:ident) => { SyscallNumbers::$variant as u64 };
+    (@raw $variant:ident $raw:expr) => { $raw };
 }
 
+// No two syscalls share a raw number, so decoding is unambiguous.
+const _: () = {
+    let all = SyscallNumbers::ALL;
+    let mut i = 0;
+    while i < all.len() {
+        let mut j = i + 1;
+        while j < all.len() {
+            assert!(
+                all[i].raw() != all[j].raw(),
+                "two syscalls share a raw number"
+            );
+            j += 1;
+        }
+        i += 1;
+    }
+};
+
 syscall_numbers! {
-    /// Placeholder discriminant. The actual syscall value is `KECCAK_SYSCALL_NUMBER`.
-    KeccakPermute = 0,
+    KeccakPermute = 0 => KECCAK_SYSCALL_NUMBER,
     Print = 1,
     Panic = 2,
-    // Placeholder discriminant. The actual syscall value is BLAKE3_SYSCALL_NUMBER.
-    Blake3Compress = 3,
-    // Placeholder discriminant. The actual syscall value is
-    // BLAKE3_ABSORB_SYSCALL_NUMBER.
-    Blake3Absorb = 4,
+    Blake3Compress = 3 => BLAKE3_SYSCALL_NUMBER,
+    Blake3Absorb = 4 => BLAKE3_ABSORB_SYSCALL_NUMBER,
     Commit = 64,
     Halt = 93,
-    /// Placeholder discriminant. The actual syscall value is `ECSM_SYSCALL_NUMBER`.
-    Ecsm = 94,
-    /// Placeholder discriminant. The actual syscall value is
-    /// `HINT_SYSCALL_NUMBER`. Non-constraining hint (host computes modular
-    /// inverse/sqrt, guest verifies).
-    Hint = 95,
-    /// Placeholder discriminant. The actual syscall value is
-    /// `DMA_MEMCPY_SYSCALL_NUMBER`. `memcpy` and `memmove` chunks are proven by
-    /// the COPY table.
-    DmaMemcpy = 96,
-    /// Placeholder discriminant. The actual syscall value is
-    /// `DMA_MEMSET_SYSCALL_NUMBER`. `memset` chunks are proven by the same
-    /// COPY table, which derives the inverted timestamp order from this number.
-    DmaMemset = 97,
-    /// Placeholder discriminant. The actual syscall value is
-    /// `KECCAK256_SYSCALL_NUMBER`: Keccak-256 of a guest buffer, proven by the
-    /// KECCAK table's sponge mode.
-    Keccak256 = 98,
-    /// Placeholder discriminant. The actual syscall value is `ECREC_SYSCALL_NUMBER`.
-    Ecrec = 99,
-    /// Placeholder discriminant. The actual syscall value is
-    /// `SHA256_SYSCALL_NUMBER`: one SHA-256 compression, proven by the SHA256
-    /// table and its round, schedule and constant tables.
-    Sha256 = 100,
-    /// Placeholder discriminant. The actual syscall value is
-    /// `ARITH256_SYSCALL_NUMBER`: one 256-bit modular multiply, add or subtract,
-    /// proven by the ARITH256 table (`crate::arith`).
-    Arith256 = 101,
-    /// Placeholder discriminant. The actual syscall value is
-    /// `ARITH256_WIDE_SYSCALL_NUMBER`: a 256-bit multiply-add split at `2^256`,
-    /// proven by the ARITH256_WIDE table.
-    Arith256Wide = 102,
-    /// Placeholder discriminant. The actual syscall value is
-    /// `ARITH256_DIV_SYSCALL_NUMBER`: a 512-by-256-bit division, proven by the
-    /// ARITH256_DIV table.
-    Arith256Div = 103,
-    /// Placeholder discriminant. The actual syscall value is
-    /// `BN254_SYSCALL_NUMBER`: one bn254 G1 scalar multiplication, proven by
-    /// the BN254 table and its step table, ECDAS_BN254 (`crate::bn254`).
-    Bn254 = 105,
-    /// Placeholder discriminant. The actual syscall value is
-    /// `FP381_SYSCALL_NUMBER`: one multiply, add, subtract or invert in BLS12-381's
-    /// base field, proven by the FP381 table (`crate::fp381`).
-    Fp381 = 107,
-    /// Placeholder discriminant. The actual syscall value is
-    /// `FP2_381_SYSCALL_NUMBER`: the same in the field's quadratic extension,
-    /// proven by the FP2_381 table.
-    Fp2Bls381 = 108,
-    /// Placeholder for the FP254 call in BN254's base field.
-    Fp254 = 109,
-    /// Placeholder for the FP2_254 call in BN254's quadratic extension.
-    Fp2Bn254 = 110,
+    Ecsm = 94 => ECSM_SYSCALL_NUMBER,
+    /// Non-constraining hint (host computes modular inverse/sqrt, guest
+    /// verifies).
+    Hint = 95 => HINT_SYSCALL_NUMBER,
+    /// `memcpy` and `memmove` chunks, proven by the COPY table.
+    DmaMemcpy = 96 => DMA_MEMCPY_SYSCALL_NUMBER,
+    /// `memset` chunks, proven by the same COPY table, which derives the
+    /// inverted timestamp order from this number.
+    DmaMemset = 97 => DMA_MEMSET_SYSCALL_NUMBER,
+    /// Keccak-256 of a guest buffer, proven by the KECCAK table's sponge mode.
+    Keccak256 = 98 => KECCAK256_SYSCALL_NUMBER,
+    Ecrec = 99 => ECREC_SYSCALL_NUMBER,
+    /// One SHA-256 compression, proven by the SHA256 table and its round,
+    /// schedule and constant tables.
+    Sha256 = 100 => SHA256_SYSCALL_NUMBER,
+    /// One 256-bit modular multiply, add or subtract, proven by the ARITH256
+    /// table (`crate::arith`).
+    Arith256 = 101 => ARITH256_SYSCALL_NUMBER,
+    /// A 256-bit multiply-add split at `2^256`, proven by the ARITH256_WIDE
+    /// table.
+    Arith256Wide = 102 => ARITH256_WIDE_SYSCALL_NUMBER,
+    /// A 512-by-256-bit division, proven by the ARITH256_DIV table.
+    Arith256Div = 103 => ARITH256_DIV_SYSCALL_NUMBER,
+    /// One bn254 G1 scalar multiplication, proven by the BN254 table and its
+    /// step table, ECDAS_BN254 (`crate::bn254`).
+    Bn254 = 105 => BN254_SYSCALL_NUMBER,
+    /// One multiply, add, subtract or invert in BLS12-381's base field, proven
+    /// by the FP381 table (`crate::fp381`).
+    Fp381 = 107 => FP381_SYSCALL_NUMBER,
+    /// The same in BLS12-381's quadratic extension, proven by the FP2_381
+    /// table.
+    Fp2Bls381 = 108 => FP2_381_SYSCALL_NUMBER,
+    /// The FP254 call in BN254's base field.
+    Fp254 = 109 => FP254_SYSCALL_NUMBER,
+    /// The FP2_254 call in BN254's quadratic extension.
+    Fp2Bn254 = 110 => FP2_254_SYSCALL_NUMBER,
 }
 
 pub use crate::arith::{
@@ -403,37 +423,6 @@ const _: () = {
 /// largest per-access offset is added: the 32-byte operands reach offset +31 (last byte).
 const LOW_LIMB: u64 = 1 << 32;
 
-impl TryFrom<u64> for SyscallNumbers {
-    type Error = ();
-    fn try_from(value: u64) -> Result<Self, Self::Error> {
-        match value {
-            1 => Ok(SyscallNumbers::Print),
-            2 => Ok(SyscallNumbers::Panic),
-            64 => Ok(SyscallNumbers::Commit),
-            93 => Ok(SyscallNumbers::Halt),
-            v if v == KECCAK_SYSCALL_NUMBER => Ok(SyscallNumbers::KeccakPermute),
-            v if v == KECCAK256_SYSCALL_NUMBER => Ok(SyscallNumbers::Keccak256),
-            v if v == BLAKE3_SYSCALL_NUMBER => Ok(SyscallNumbers::Blake3Compress),
-            v if v == BLAKE3_ABSORB_SYSCALL_NUMBER => Ok(SyscallNumbers::Blake3Absorb),
-            v if v == ECSM_SYSCALL_NUMBER => Ok(SyscallNumbers::Ecsm),
-            v if v == ECREC_SYSCALL_NUMBER => Ok(SyscallNumbers::Ecrec),
-            v if v == SHA256_SYSCALL_NUMBER => Ok(SyscallNumbers::Sha256),
-            v if v == ARITH256_SYSCALL_NUMBER => Ok(SyscallNumbers::Arith256),
-            v if v == ARITH256_WIDE_SYSCALL_NUMBER => Ok(SyscallNumbers::Arith256Wide),
-            v if v == ARITH256_DIV_SYSCALL_NUMBER => Ok(SyscallNumbers::Arith256Div),
-            v if v == BN254_SYSCALL_NUMBER => Ok(SyscallNumbers::Bn254),
-            v if v == FP381_SYSCALL_NUMBER => Ok(SyscallNumbers::Fp381),
-            v if v == FP254_SYSCALL_NUMBER => Ok(SyscallNumbers::Fp254),
-            v if v == FP2_381_SYSCALL_NUMBER => Ok(SyscallNumbers::Fp2Bls381),
-            v if v == FP2_254_SYSCALL_NUMBER => Ok(SyscallNumbers::Fp2Bn254),
-            v if v == DMA_MEMCPY_SYSCALL_NUMBER => Ok(SyscallNumbers::DmaMemcpy),
-            v if v == DMA_MEMSET_SYSCALL_NUMBER => Ok(SyscallNumbers::DmaMemset),
-            v if v == HINT_SYSCALL_NUMBER => Ok(SyscallNumbers::Hint),
-            _ => Err(()),
-        }
-    }
-}
-
 /// A syscall that drives a specialized in-circuit accelerator chip.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Accelerator {
@@ -468,35 +457,6 @@ pub enum Accelerator {
 }
 
 impl SyscallNumbers {
-    /// The raw `a7` value this syscall is invoked with. The accelerator numbers
-    /// exceed `isize::MAX`, so they can't be enum discriminants.
-    pub fn raw(self) -> u64 {
-        match self {
-            SyscallNumbers::KeccakPermute => KECCAK_SYSCALL_NUMBER,
-            SyscallNumbers::Keccak256 => KECCAK256_SYSCALL_NUMBER,
-            SyscallNumbers::Blake3Compress => BLAKE3_SYSCALL_NUMBER,
-            SyscallNumbers::Blake3Absorb => BLAKE3_ABSORB_SYSCALL_NUMBER,
-            SyscallNumbers::Ecsm => ECSM_SYSCALL_NUMBER,
-            SyscallNumbers::Ecrec => ECREC_SYSCALL_NUMBER,
-            SyscallNumbers::Sha256 => SHA256_SYSCALL_NUMBER,
-            SyscallNumbers::Arith256 => ARITH256_SYSCALL_NUMBER,
-            SyscallNumbers::Arith256Wide => ARITH256_WIDE_SYSCALL_NUMBER,
-            SyscallNumbers::Arith256Div => ARITH256_DIV_SYSCALL_NUMBER,
-            SyscallNumbers::Bn254 => BN254_SYSCALL_NUMBER,
-            SyscallNumbers::Fp381 => FP381_SYSCALL_NUMBER,
-            SyscallNumbers::Fp254 => FP254_SYSCALL_NUMBER,
-            SyscallNumbers::Fp2Bls381 => FP2_381_SYSCALL_NUMBER,
-            SyscallNumbers::Fp2Bn254 => FP2_254_SYSCALL_NUMBER,
-            SyscallNumbers::DmaMemcpy => DMA_MEMCPY_SYSCALL_NUMBER,
-            SyscallNumbers::DmaMemset => DMA_MEMSET_SYSCALL_NUMBER,
-            SyscallNumbers::Hint => HINT_SYSCALL_NUMBER,
-            SyscallNumbers::Print => SyscallNumbers::Print as u64,
-            SyscallNumbers::Panic => SyscallNumbers::Panic as u64,
-            SyscallNumbers::Commit => SyscallNumbers::Commit as u64,
-            SyscallNumbers::Halt => SyscallNumbers::Halt as u64,
-        }
-    }
-
     /// The accelerator this syscall drives, if any. Exhaustive `match self`:
     /// adding a `SyscallNumbers` variant is a compile error here, so a new
     /// accelerator can't be silently missed by counters that consume this.

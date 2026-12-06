@@ -16,13 +16,38 @@ fn raw_round_trips_through_try_from() {
     }
 }
 
-/// Two syscalls sharing an `a7` would make `TryFrom` pick one and leave the other
-/// unreachable, and `ALL` is what the CLI parity test enumerates.
+/// The `a7` numbers as the ABI documents them, written here as literals so a
+/// pin stands apart from the one list `raw` and `TryFrom` are generated from.
+/// (Two syscalls sharing an `a7` is refused at compile time, next to the enum.)
 #[test]
-fn every_syscall_has_a_distinct_a7() {
-    let mut raws: Vec<u64> = SyscallNumbers::ALL.iter().map(|s| s.raw()).collect();
-    let listed = raws.len();
-    raws.sort_unstable();
-    raws.dedup();
-    assert_eq!(raws.len(), listed, "two syscalls share an a7 value");
+fn the_a7_numbers_are_the_documented_abi() {
+    use SyscallNumbers::*;
+    let abi: [(SyscallNumbers, i64); 22] = [
+        (Print, 1),
+        (Panic, 2),
+        (Commit, 64),
+        (Halt, 93),
+        (Sha256, -1),
+        (KeccakPermute, -2),
+        (Blake3Compress, -3),
+        (Blake3Absorb, -4),
+        (Keccak256, -5),
+        (Ecsm, -11),
+        (Ecrec, -12),
+        (Arith256, -13),
+        (Arith256Wide, -14),
+        (Arith256Div, -15),
+        (Bn254, -17),
+        (Fp381, -19),
+        (Fp2Bls381, -20),
+        (Fp254, -21),
+        (Fp2Bn254, -22),
+        (DmaMemcpy, -30),
+        (DmaMemset, -31),
+        (Hint, -32),
+    ];
+    assert_eq!(abi.len(), SyscallNumbers::ALL.len(), "every syscall pinned");
+    for (syscall, a7) in abi {
+        assert_eq!(syscall.raw(), a7 as u64, "{syscall:?}");
+    }
 }
