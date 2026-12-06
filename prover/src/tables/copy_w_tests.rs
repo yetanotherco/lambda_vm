@@ -26,7 +26,7 @@ use super::types::{BusId, FE};
 use super::word_memory::{WORD_BYTES, column};
 use super::word_memory_tests::{
     Bench, ELF_BASE, Eval, INPUT_BASE, Piece, STACK_BASE, Table, census_table, census_table_with,
-    chain_of, constraint_values, page_name, page_piece, pages, table, verdict,
+    chain_of, constraint_values, multiplicity, page_name, page_piece, pages, table, verdict,
 };
 use executor::vm::instruction::execution::{DMA_MEMCPY_SYSCALL_NUMBER, DMA_MEMSET_SYSCALL_NUMBER};
 
@@ -2648,4 +2648,98 @@ fn a_commit_whose_index_key_passes_the_last_word_is_refused_by_its_limb_check() 
             .iter()
             .all(|&(i, _)| (index..index + n).contains(&i))
     );
+}
+
+// ---- the call's constants ----
+
+/// ★ A commit reads x10 at the file descriptor 1 (stdout) and writes the
+/// count back into it: the one MEMW access weighted by `FIRST_WRITE` at x10's
+/// address (20), old value `(1, 0)`, new value x12's. That constant is the
+/// table's whole "stdout only" check.
+///
+/// Mutation: the 1 changed to 2 in `copy_w::bus_interactions`, and this test
+/// fails.
+#[test]
+fn a_commit_reads_the_file_descriptor_1_from_x10() {
+    let honest = copy_w::bus_interactions();
+    let register_reads = |address: u64, weight: usize| -> Vec<&BusInteraction> {
+        honest
+            .iter()
+            .filter(|bi| {
+                bi.bus_id == u64::from(BusId::Memw)
+                    && bi.is_sender
+                    && bi.values[9] == BusValue::constant(address)
+                    && matches!(bi.multiplicity, Multiplicity::Column(c) if c == weight)
+            })
+            .collect()
+    };
+    let fd = register_reads(20, cw::FIRST_WRITE);
+    assert_eq!(fd.len(), 1, "one x10 access weighted by FIRST_WRITE");
+    let fd = fd[0];
+    assert_eq!(fd.values.len(), 24);
+    assert_eq!(
+        fd.values[0..2],
+        [BusValue::constant(1), BusValue::constant(0)],
+        "x10 is read at the file descriptor 1"
+    );
+    assert_eq!(fd.values[8], BusValue::constant(1), "a register access");
+    let count = register_reads(24, cw::FIRST);
+    assert_eq!(count.len(), 1, "one x12 access weighted by FIRST");
+    assert_eq!(
+        fd.values[11..13],
+        count[0].values[11..13],
+        "x10 is written the count x12 holds"
+    );
+}
+
+/// ★ COPY_W's ECALL receive decodes its two flags to the number of the call
+/// each functionality runs: memcpy `u64::MAX − 29`, memset `u64::MAX − 30`,
+/// the commit 64, read on the first row the production rows write for one
+/// call of each, at the call's timestamp.
+///
+/// Mutation: memset's low-word term on `IS_WRITE` instead of `IS_SET`, and
+/// this test fails.
+#[test]
+fn the_ecall_receive_decodes_each_call_to_its_number() {
+    let honest = copy_w::bus_interactions();
+    let ecalls: Vec<&BusInteraction> = honest
+        .iter()
+        .filter(|bi| bi.bus_id == u64::from(BusId::Ecall))
+        .collect();
+    assert_eq!(ecalls.len(), 1, "one ECALL interaction");
+    let ecall = ecalls[0];
+    assert!(!ecall.is_sender, "received");
+    assert!(matches!(ecall.multiplicity, Multiplicity::Column(c) if c == cw::FIRST));
+    assert_eq!(ecall.values.len(), 4);
+    assert_eq!(ecall.values[0], column(cw::TIMESTAMP));
+    assert_eq!(ecall.values[1], BusValue::constant(0));
+    let mut run = Run::new();
+    let calls = [
+        (run.copy(ELF, LOW + 0x400, 9), u64::MAX - 29),
+        (run.set(LOW + 0x100, 9), u64::MAX - 30),
+        (run.commit(ELF, 9), 64),
+    ];
+    assert_eq!(
+        calls.each_ref().map(|(_, number)| *number),
+        [
+            DMA_MEMCPY_SYSCALL_NUMBER,
+            DMA_MEMSET_SYSCALL_NUMBER,
+            COMMIT_CALL
+        ]
+    );
+    let trace = copy_w::generate_copy_w_trace_as(&run.rows, TraceForm::Wide);
+    for (rows, number) in calls {
+        let row = rows.start;
+        let g = |c: usize| *trace.get_main(row, c);
+        let half = |v: &BusValue| match v {
+            BusValue::Linear(terms) => {
+                multiplicity(&Multiplicity::Linear(terms.clone()), &g).canonical_u64()
+            }
+            other => panic!("a linear number, not {other:?}"),
+        };
+        let (lo, hi) = (half(&ecall.values[2]), half(&ecall.values[3]));
+        assert_eq!(g(cw::FIRST), FE::one(), "row {row} starts its call");
+        assert!(lo < 1 << 32 && hi < 1 << 32, "row {row}: ({lo}, {hi})");
+        assert_eq!(lo | hi << 32, number, "row {row}");
+    }
 }

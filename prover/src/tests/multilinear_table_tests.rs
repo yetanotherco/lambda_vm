@@ -423,8 +423,8 @@ fn a_prepared_commitment_aimed_at_no_table_is_rejected() {
 ///
 /// DECODE's prepared commitment covers ONE table's leading preprocessed columns,
 /// so every column in it shares that table's single reduced point. The
-/// cross-epoch genesis opening covers one GLOBAL_MEMORY table PER DENSE PAGE,
-/// each with a reduced point of its own — which is why
+/// block's genesis opening covers one PAGE_W table PER DENSE PAGE, each with a
+/// reduced point of its own — which is why
 /// [`multilinear_table::Prepared`] names a LIST of
 /// [`multilinear_table::PreparedColumn`] rather than a table and a count.
 ///

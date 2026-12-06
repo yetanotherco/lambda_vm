@@ -1232,10 +1232,33 @@ fn imm_from_instruction(instruction: Instruction) -> u64 {
     }
 }
 
+/// The ids of removed buses, kept unused so a stale artifact never decodes as
+/// a new bus: 3–5 (the byte AND/OR/XOR buses), 10–13 (the per-chip ALU
+/// buses), 15, 20 (CommitNextByte), 29, 31 (the cross-epoch memory bus) and 36
+/// (the byte COPY chain).
+#[cfg(test)]
+pub(crate) const REMOVED_BUS_IDS: [u64; 12] = [3, 4, 5, 10, 11, 12, 13, 15, 20, 29, 31, 36];
+
 #[cfg(test)]
 mod bus_id_tests {
-    use super::BusId;
+    use super::{BusId, REMOVED_BUS_IDS};
     use std::collections::BTreeSet;
+
+    /// ★ No removed bus's id decodes: a bus added at one of them fails here
+    /// (and every AIR of the word census is held to the decoded ids by
+    /// `word_memory_tests::every_census_air_uses_a_live_bus_id`).
+    ///
+    /// Mutation: `Bit` renumbered from 30 to 31, and this test fails while
+    /// [`every_bus_has_its_own_id_and_name`] holds.
+    #[test]
+    fn no_removed_bus_id_decodes() {
+        for id in REMOVED_BUS_IDS {
+            assert!(
+                BusId::try_from(id).is_err(),
+                "bus id {id} is a removed bus's and must stay unused"
+            );
+        }
+    }
 
     /// ★ `BusId` is one registry of distinct ids: every id below 256 that
     /// decodes decodes to the bus whose id it is, no two buses share a name

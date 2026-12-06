@@ -3760,10 +3760,7 @@ fn word_format_census_stating(
     for air in &set {
         let name = air.name();
         let interactions = air.bus_interactions();
-        // c8: no cross-epoch table; no byte page.
-        if name.starts_with("LOCAL_TO_GLOBAL") || name.starts_with("GLOBAL_MEMORY") {
-            return Err(format!("{name}: a cross-epoch table under the word format"));
-        }
+        // c8: no byte page.
         if name.starts_with("PAGE:") {
             return Err(format!("{name}: a byte page under the word format"));
         }
@@ -3945,6 +3942,32 @@ fn census_frame() -> block_whir::BlockFrame {
     let format = block_whir::BlockFormat::pinned().with_page_run(0);
     let statement = words_statement_calling(&format, &words_counts(), [1; 7], &landed_calls());
     frame_with_chips(&statement, &format).expect("the census frame")
+}
+
+/// ★ Every interaction of every AIR in the census's set is on a bus id that
+/// decodes, so none is on a removed bus's id
+/// ([`super::types::REMOVED_BUS_IDS`], 31 and 36 among them).
+///
+/// Mutation: `Bit` renumbered from 30 to 31, and this test fails (ECSM's and
+/// ECDAS's `Bit` interactions land on 31).
+#[test]
+fn every_census_air_uses_a_live_bus_id() {
+    let frame = census_frame();
+    let set = frame.airs.air_refs();
+    let mut used = BTreeSet::new();
+    for air in &set {
+        for bi in air.bus_interactions() {
+            assert!(
+                BusId::try_from(bi.bus_id).is_ok()
+                    && !super::types::REMOVED_BUS_IDS.contains(&bi.bus_id),
+                "{} uses bus id {}, which no live bus holds",
+                air.name(),
+                bi.bus_id
+            );
+            used.insert(bi.bus_id);
+        }
+    }
+    println!("CENSUS BUS IDS {} tables: {used:?}", set.len());
 }
 
 /// A table's family: its AIR's name up to the index or the page.

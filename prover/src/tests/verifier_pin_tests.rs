@@ -76,7 +76,10 @@ fn a_chain_on_a_domain_off_its_rate_is_refused() {
 /// tallest stack: 229 from 23 variables, 228 from 15 to 22, fewer below. A
 /// one-column table of `n` variables has a stack of `n`, so `[(1, n)]` makes
 /// the tallest stack exactly `n`; BITWISE (21 columns of 2^20 rows) stacks to
-/// 25.
+/// 25; KECCAK_W and COPY_W at their block caps are charged 28.
+///
+/// Mutation: `ChainConfig::rounds` giving 28 variables one round more, and
+/// the 28 rows fail (230) while every row up to 27 holds.
 #[test]
 #[cfg_attr(feature = "test-security", ignore = "requires production posture")]
 fn the_query_count_by_tallest_stack_at_the_default() {
@@ -91,6 +94,18 @@ fn the_query_count_by_tallest_stack_at_the_default() {
     // BITWISE at 2^17: a stack of 22, the first height at 228.
     assert_eq!(q(&[(21, 18)]), 229);
     assert_eq!(q(&[(21, 17)]), 228);
+    // The word tables at their block caps take two polynomials and are
+    // charged 28: KECCAK_W (1031 columns) at 2^17, 17 + 11; COPY_W (80) at
+    // 2^21, 21 + 7. Still seven rounds of `first6`, so still 229.
+    assert_eq!(q(&[(1031, 17)]), 229);
+    assert_eq!(q(&[(80, 21)]), 229);
+    // The same at the block's own format (blowup 4): 28 is charged what
+    // BITWISE's 25 is.
+    let block = &BlockFormat::DEFAULT.zf;
+    let q_block = |shapes: &[(usize, usize)]| chain_config_under(block, shapes).num_queries;
+    for shapes in [&[(1031, 17)][..], &[(80, 21)]] {
+        assert_eq!(q_block(shapes), q_block(&[(21, 20)]), "{shapes:?}");
+    }
 }
 
 /// ★ Every WHIR format `ZfFormat::from_lookup` accepts that moves the query

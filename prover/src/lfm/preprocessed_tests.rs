@@ -523,7 +523,7 @@ fn the_timestamp_ramp_emits_its_closed_form() {
 }
 
 // =============================================================================
-// The SPARSE leg — the cross-epoch proof's page INIT columns
+// The SPARSE leg — a PAGE_W page's INIT columns
 // =============================================================================
 
 /// The sparse leg alone, over one column, publishing its one value.
@@ -550,31 +550,43 @@ fn sparse_only_program(column: &[FE], num_vars: usize, leg: bool) -> LfmProgram 
     program
 }
 
-/// A byte page's genesis column: the bytes an ELF data page loads, zero to the
-/// end of the page. Mostly zero with a short nonzero prefix: the shape the
-/// sparse route is for.
-fn real_genesis_column(bytes: &[u8]) -> Vec<FE> {
-    assert!(bytes.len() <= crate::tables::page::DEFAULT_PAGE_SIZE);
-    let mut column = crate::tables::types::zeroed_fe_vec(crate::tables::page::DEFAULT_PAGE_SIZE);
-    for (slot, &byte) in column.iter_mut().zip(bytes) {
-        *slot = FE::from(u64::from(byte));
+/// A PAGE_W page's first `INIT` column, as `page_w::preprocessed_columns`
+/// builds it: the low 16-bit half of each word of an ELF data page whose word
+/// `k` has low half `halves[k]` and zero above, zero to the end of the page.
+/// Mostly zero with a short nonzero prefix: the shape the sparse route is for.
+fn page_w_init_column(halves: &[u16]) -> Vec<FE> {
+    use crate::tables::page::PageConfig;
+    use crate::tables::page_w;
+    let mut data = vec![0u8; 8 * halves.len()];
+    for (word, half) in data.chunks_exact_mut(8).zip(halves) {
+        word[..2].copy_from_slice(&half.to_le_bytes());
+    }
+    let config = PageConfig::with_data(0, data);
+    // `OFFSET`, then the four `INIT` halves, low first.
+    let column = page_w::preprocessed_columns(&config).swap_remove(1);
+    assert_eq!(column.len(), page_w::ROWS);
+    for (row, value) in column.iter().enumerate() {
+        let half = halves.get(row).copied().unwrap_or(0);
+        assert_eq!(*value, FE::from(u64::from(half)), "row {row}");
     }
     column
 }
 
 /// ★★ THE SPARSE LEG AGAINST THE FOLD IT REPLACES, AND AGAINST A THIRD
-/// DERIVATION — the ramp's own pattern, over a real page's INIT column.
+/// DERIVATION — the ramp's own pattern, over a PAGE_W page's INIT column.
 ///
 /// Three derivations and no two share an author: `Mle::evaluate_in` over the
-/// real `2^18` column (the host fold this leg exists to avoid), the host's own
+/// page's `2^15` column (the host fold this leg exists to avoid), the host's own
 /// [`super::preprocessed::sparse_mle_at`] (the arithmetic being claimed), and
 /// the EMITTED program's published value.
 #[test]
 fn the_sparse_leg_computes_what_the_hosts_genesis_fold_computes() {
-    // Eight nonzero bytes with no repeats, so the distinct-coefficient pool is
-    // eight and a dropped entry moves the answer.
-    let bytes = [0xF0u8, 0xDE, 0xBC, 0x9A, 0x78, 0x56, 0x34, 0x12];
-    let column = real_genesis_column(&bytes);
+    // Eight nonzero halves with no repeats, so the distinct-coefficient pool
+    // is eight and a dropped entry moves the answer.
+    let halves = [
+        0xDEF0u16, 0x9ABC, 0x5678, 0x1234, 0xF00D, 0xBEEF, 0xCAFE, 0x0F1E,
+    ];
+    let column = page_w_init_column(&halves);
     let num_vars = column.len().trailing_zeros() as usize;
     assert_eq!(
         1usize << num_vars,
@@ -584,8 +596,8 @@ fn the_sparse_leg_computes_what_the_hosts_genesis_fold_computes() {
     let entries = super::preprocessed::sparse_entries(&[column.as_slice()]);
     assert_eq!(
         entries,
-        bytes.len(),
-        "the support this arm is written against: every genesis byte is nonzero \
+        halves.len(),
+        "the support this arm is written against: every genesis half is nonzero \
          and the rest of the page is zero"
     );
 
@@ -634,7 +646,7 @@ fn the_sparse_leg_computes_what_the_hosts_genesis_fold_computes() {
 /// reversed and the comment claiming it would be the only thing holding it.
 #[test]
 fn the_sparse_legs_bit_order_is_observable() {
-    let column = real_genesis_column(&[0x01u8, 0x02, 0x03, 0x04]);
+    let column = page_w_init_column(&[0x01u16, 0x02, 0x03, 0x04]);
     let num_vars = column.len().trailing_zeros() as usize;
     let mle = Mle::new(column.clone()).expect("a power-of-two column");
     let program = sparse_only_program(&column, num_vars, true);
@@ -678,8 +690,8 @@ fn the_sparse_legs_bit_order_is_observable() {
 /// leg — and the constant pool is asserted BOTH ways, by count and by value.
 #[test]
 fn the_sparse_leg_emits_its_row_form() {
-    for bytes in [vec![0xABu8, 0xCD, 0xEF], Vec::new(), vec![7u8; 5]] {
-        let column = real_genesis_column(&bytes);
+    for halves in [vec![0xABu16, 0xCD, 0xEF], Vec::new(), vec![7u16; 5]] {
+        let column = page_w_init_column(&halves);
         let num_vars = column.len().trailing_zeros() as usize;
         let leg = sparse_only_program(&column, num_vars, true);
         let control = sparse_only_program(&column, num_vars, false);
@@ -689,17 +701,17 @@ fn the_sparse_leg_emits_its_row_form() {
         let predicted = super::preprocessed::sparse_mle_rows(&[column.as_slice()], num_vars);
         let constants = super::preprocessed::sparse_mle_constants(&[column.as_slice()]);
         println!(
-            "sparse leg over {} genesis bytes at {num_vars} vars: {emitted} rows emitted, \
+            "sparse leg over {} genesis halves at {num_vars} vars: {emitted} rows emitted, \
              {predicted} predicted, {} constants named, {} interned",
-            bytes.len(),
+            halves.len(),
             constants.len(),
             const_rows(&leg),
         );
         assert_eq!(
             emitted,
             predicted,
-            "the sparse leg's row form missed the emitter over {} genesis bytes",
-            bytes.len()
+            "the sparse leg's row form missed the emitter over {} genesis halves",
+            halves.len()
         );
         // ⚠ The control interns the ZERO it publishes, and the leg interns it
         // too when the column is empty — so the pools are compared by the form's

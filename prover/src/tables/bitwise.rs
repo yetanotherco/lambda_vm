@@ -467,8 +467,7 @@ pub fn generate_bitwise_trace() -> TraceTable<GoldilocksField, GoldilocksExtensi
                 table.set_half(row_idx, cols::SLLC, sllc as u16);
 
                 // Multiplicity columns start at zero. They are filled by
-                // `BitwiseHistogram::fill_multiplicities`; `update_multiplicities`
-                // only tops up the continuation L2G lookups afterward.
+                // `BitwiseHistogram::fill_multiplicities`.
             }
         }
     }
@@ -481,27 +480,6 @@ pub fn generate_bitwise_trace() -> TraceTable<GoldilocksField, GoldilocksExtensi
 pub fn row_index(x: u8, y: u8, z: u8) -> usize {
     debug_assert!(z < 16, "Z must be in range [0, 16)");
     (x as usize) + (y as usize) * 256 + (z as usize) * 256 * 256
-}
-
-/// Updates multiplicity columns based on lookups from other tables.
-///
-/// This function should be called after all other tables have recorded their lookups.
-///
-/// # Arguments
-/// * `trace` - The BITWISE trace table to update
-/// * `ops` - Vector of BitwiseOperation requests
-pub fn update_multiplicities(
-    trace: &mut TraceTable<GoldilocksField, GoldilocksExtension>,
-    ops: &[BitwiseOperation],
-) {
-    for op in ops {
-        let row = row_index(op.x, op.y, op.z);
-        let mu_col = mu_column(op.lookup_type);
-
-        // Increment multiplicity
-        let current = trace.main_table.get_row(row)[mu_col];
-        trace.main_table.set_fe(row, mu_col, current + FE::one());
-    }
 }
 
 /// Takes `count` lookups of `op` back off the multiplicity columns: lookups the
@@ -583,9 +561,7 @@ const MU_COLUMNS: [usize; NUM_LOOKUP_TYPES] = [
     cols::MU_BYTE_ALU_XOR, // ByteAluXor
 ];
 
-/// Multiplicity column for a lookup type. Used by the per-op path
-/// ([`update_multiplicities`]), which is still live production code: continuation
-/// epochs add their L2G lookups through it on top of the histogram-filled trace.
+/// Multiplicity column for a lookup type ([`take_back_multiplicity`]'s).
 #[inline]
 pub(crate) const fn mu_column(t: BitwiseOperationType) -> usize {
     MU_COLUMNS[lookup_type_index(t)]
@@ -634,8 +610,8 @@ const _: () = {
 ///
 /// The histogram is a commutative monoid: increments and [`merge`](Self::merge)
 /// are order-independent, so per-thread histograms can be tree-reduced and the
-/// resulting multiplicities are byte-identical to the serial per-op count that
-/// [`update_multiplicities`] produces (both just sum the same lookups per cell).
+/// resulting multiplicities are byte-identical to a serial per-op count (both
+/// just sum the same lookups per cell).
 ///
 /// Memory: `NUM_ROWS * NUM_LOOKUP_TYPES * 8` bytes = 2^20 * 10 * 8 = 80 MiB.
 pub(crate) struct BitwiseHistogram {
@@ -759,11 +735,8 @@ impl BitwiseHistogram {
     ///
     /// OVERWRITES each nonzero cell with its count (it does not add to what is
     /// there), so it assumes the MU columns are still zero — true for a fresh
-    /// [`generate_bitwise_trace`] output, where it produces exactly the same MU
-    /// columns as calling [`update_multiplicities`] with the full op vector.
-    /// Callers that layer additional lookups on top (continuation epochs add
-    /// their L2G lookups via `update_multiplicities`, which increments) must do
-    /// so strictly AFTER this fill, never before.
+    /// [`generate_bitwise_trace`] output, where it produces exactly the MU
+    /// columns a per-op count of the same lookups would.
     pub(crate) fn fill_multiplicities(
         &self,
         trace: &mut TraceTable<GoldilocksField, GoldilocksExtension>,

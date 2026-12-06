@@ -5175,57 +5175,107 @@ fn the_block_caps_the_chunked_tables_heights() {
     }
 }
 
-/// ★ Every chunked table's cap is the tallest power of two at which its
-/// columns fill at most one polynomial of the format's 2^27 stack:
-/// KECCAK_RND 1,480 × 2^16, ECSM 667 × 2^17,
-/// ECDAS 521 × 2^17 (515 × 2^17 in its limb form). One doubling past a cap
-/// would stack the table into two polynomials.
+/// The main width of each chunked table's AIR as the block verifier builds it
+/// ([`crate::block_airs`] under `format`'s forms), read at its
+/// [`block_whir::chunked_table_ranges`] slots, with the range's cap:
+/// `(table, width, cap)` for COPY (COPY_W), KECCAK (KECCAK_W), KECCAK_RND,
+/// ECSM and ECDAS.
+fn chunked_widths_at_their_caps(format: &BlockFormat) -> Vec<(&'static str, usize, usize)> {
+    use executor::elf::Elf;
+    let opts = ProofOptions::default_test_options();
+    let elf = asm_elf_bytes("poc_rodata_commit");
+    let program = Elf::load(&elf).expect("load the ELF");
+    let counts = chunked_counts();
+    let inputs = crate::BlockAirInputs::new(&opts, &program, vec![4; counts.cpu], &[])
+        .expect("the block's AIR inputs");
+    let airs = crate::block_airs(
+        &program,
+        &opts,
+        &counts,
+        &inputs,
+        format.keccak_rnd,
+        format.registers,
+        format.ecdas,
+    );
+    let refs = airs.air_refs();
+    block_whir::chunked_table_ranges(&counts)
+        .into_iter()
+        .map(|(name, range, cap)| {
+            let widths: Vec<usize> = refs[range].iter().map(|a| a.trace_layout().0).collect();
+            assert!(
+                widths.windows(2).all(|w| w[0] == w[1]),
+                "{name}: one width for all its tables, {widths:?}"
+            );
+            (name, widths[0], cap)
+        })
+        .collect()
+}
+
+/// ★ Every chunked table at its cap stacks into at most
+/// [`block_whir::BLOCK_GROUP_POLYS`] polynomials of the format's 2^27 stack,
+/// at the widths of the AIRs the block verifier builds, so a width change is
+/// seen here. COPY_W (80 columns) and KECCAK_W (1031) take two polynomials at
+/// their caps (2^21 and 2^17): a table may span polynomials, placed column by
+/// column, and its query count is charged at its height plus the log of its
+/// width, 28 for both
+/// (`verifier_pin_tests::the_query_count_by_tallest_stack_at_the_default`).
+/// KECCAK_RND, ECSM and ECDAS take one, and each cap is the tallest power of
+/// two at which the table's full-width form fits one: KECCAK_RND 1,480 ×
+/// 2^16, ECSM 667 × 2^17, ECDAS 521 × 2^17 (515 × 2^17 in its limb form).
 ///
-/// Mutation (laptop): the KECCAK or the ECSM cap lifted, and this test fails
-/// (the caps test reads the constants, so it cannot see a lifted cap).
+/// Mutation: `BLOCK_COPY_MAX_VARS` 21 → 23 (COPY_W in five polynomials), and
+/// this test fails; the caps test reads the constants, so it cannot see it.
 #[test]
-fn every_chunked_cap_is_the_tallest_table_one_stacked_polynomial_holds() {
+fn every_chunked_table_at_its_cap_fits_a_groups_polynomials() {
     use crate::tables::{ecdas, ecsm, keccak_rnd};
+    use stark::multilinear_table::global_layout;
+    for format in [BlockFormat::DEFAULT, BlockFormat::pinned()] {
+        let stack = format.zf.whir_stack;
+        let polys = |width: usize, vars: usize| {
+            global_layout(&[(width, vars)], stack)
+                .expect("a table no taller than the stack")
+                .num_polys()
+        };
+        for (name, width, cap) in chunked_widths_at_their_caps(&format) {
+            let at_cap = polys(width, cap);
+            println!(
+                "BLOCK WHIR CAP {name}: {width} columns × 2^{cap} = {at_cap} polynomials of 2^{}",
+                stack.get()
+            );
+            assert!(
+                at_cap <= block_whir::BLOCK_GROUP_POLYS,
+                "{name}: {width} columns at 2^{cap} rows take {at_cap} polynomials, more than a \
+                 group's {}",
+                block_whir::BLOCK_GROUP_POLYS
+            );
+            if matches!(name, "KECCAK_RND" | "ECSM" | "ECDAS") {
+                assert_eq!(at_cap, 1, "{name}: one polynomial at its cap");
+            }
+        }
+    }
     let stack = ZfFormat::DEFAULT.whir_stack.get();
-    let widths = [
+    let full_widths = [
         ("KECCAK_RND", keccak_rnd::cols::NUM_COLUMNS),
         ("ECSM", ecsm::cols::NUM_COLUMNS),
         ("ECDAS", ecdas::cols::NUM_COLUMNS),
+        ("ECDAS", ecdas::halves_cols::NUM_COLUMNS),
     ];
-    // COPY's and KECCAK's caps were set for the retired byte tables' widths;
-    // the COPY_W and KECCAK_W tables those counts hold are not checked here.
-    for ((name, _, cap), (table, width)) in block_whir::chunked_table_ranges(&chunked_counts())
-        .into_iter()
-        .filter(|(name, _, _)| !matches!(*name, "COPY" | "KECCAK"))
-        .zip(widths)
-    {
-        assert_eq!(name, table);
+    let ranges = block_whir::chunked_table_ranges(&chunked_counts());
+    for (table, width) in full_widths {
+        let (_, _, cap) = ranges
+            .iter()
+            .find(|(name, ..)| *name == table)
+            .expect("a chunked table's range");
         let cells = |vars: usize| width << vars;
         assert!(
-            cells(cap) <= 1 << stack,
-            "{name}: {width} columns at 2^{cap} rows must fit one polynomial of 2^{stack}"
+            cells(*cap) <= 1 << stack,
+            "{table}: {width} columns at 2^{cap} rows must fit one polynomial of 2^{stack}"
         );
         assert!(
             cells(cap + 1) > 1 << stack,
-            "{name}: 2^{cap} rows must be the tallest that fits one polynomial of 2^{stack}"
-        );
-        println!(
-            "BLOCK WHIR CAP {name}: {width} columns × 2^{cap} = {} ≤ 2^{stack} < {width} × 2^{}",
-            cells(cap),
-            cap + 1
+            "{table}: 2^{cap} rows must be the tallest that fits one polynomial of 2^{stack}"
         );
     }
-    // ECDAS's limb form (the block presets'): 515 columns, the same cap.
-    let (_, _, cap) = block_whir::chunked_table_ranges(&chunked_counts())
-        .into_iter()
-        .find(|(name, ..)| *name == "ECDAS")
-        .expect("ECDAS's range");
-    let width = ecdas::halves_cols::NUM_COLUMNS;
-    assert!(width << cap <= 1 << stack, "the limb form at its cap");
-    assert!(
-        width << (cap + 1) > 1 << stack,
-        "the limb form one doubling past it"
-    );
 }
 
 /// ★ G2: no table may be stated taller than [`block_whir::BLOCK_MAX_TABLE_VARS`]

@@ -28,13 +28,13 @@ pub const BLOCK_MAX_COPY: usize = 1 << 12;
 /// is checked.
 pub const BLOCK_MAX_ECREC: usize = crate::lfm::cluster_levels::MAX_CLUSTER_LEAVES;
 
-/// The rows each COPY table holds at most — a prover's choice, under the
-/// format's cap [`BLOCK_COPY_MAX_VARS`]. COPY is one row per eight bytes a
-/// copy, memset or `write` moves (a row per byte for the last seven), so a
-/// median mainnet block makes millions, which one table would pad to the next
-/// power of two. A call's rows may straddle two tables: they chain only
-/// through the CopyNext bus, keyed by the call's timestamp and its running
-/// `(src, dst, count)`. At 2^20 rows a table is 41 columns of 2^20.
+/// The rows each COPY table (COPY_W's) holds at most — a prover's choice,
+/// under the format's cap [`BLOCK_COPY_MAX_VARS`]. COPY_W is about one row per
+/// word a copy, memset or commit moves, so a median mainnet block makes
+/// millions, which one table would pad to the next power of two. A call's rows
+/// may straddle two tables: they chain only through the CopyWordNext bus,
+/// keyed by the call's timestamp and its running keys and count. At 2^20 rows
+/// a table is 80 columns of 2^20, one polynomial of a 2^27 stack.
 pub const BLOCK_COPY_ROWS_LOG2: usize = 20;
 
 /// The rows each KECCAK_RND table holds at most — a prover's choice, under
@@ -61,13 +61,14 @@ pub const BLOCK_ECDAS_ROWS_LOG2: usize = 17;
 /// keccak-heavy block at the gas limit makes ≈ 16 at 2^17 rows).
 pub const BLOCK_MAX_KECCAK: usize = 1 << 12;
 
-/// The rows each KECCAK table holds at most — a prover's choice, under the
-/// format's cap [`BLOCK_KECCAK_MAX_VARS`]. KECCAK is one row per permutation,
-/// so a cut falls between permutations; the rows of one Keccak-256 call may
-/// straddle two tables, chained only through the KeccakSponge bus keyed by the
-/// call's timestamp and the block index. A keccak-heavy block at the gas limit
-/// makes ≈ 2^21 permutations, whose one table would stack into many
-/// polynomials of a 2^27 stack; at 2^17 rows its 907 columns fit one.
+/// The rows each KECCAK table (KECCAK_W's) holds at most — a prover's choice,
+/// under the format's cap [`BLOCK_KECCAK_MAX_VARS`]. KECCAK_W is one row per
+/// permutation, so a cut falls between permutations; the rows of one
+/// Keccak-256 call may straddle two tables, chained only through the
+/// KeccakSponge bus keyed by the call's timestamp and the block index. A
+/// keccak-heavy block at the gas limit makes ≈ 2^21 permutations, whose one
+/// table would stack into many polynomials of a 2^27 stack; at 2^17 rows its
+/// 1031 columns take two.
 pub const BLOCK_KECCAK_ROWS_LOG2: usize = 17;
 
 /// The most ECSM tables a block statement may declare: a bound on what the
@@ -92,8 +93,11 @@ pub const BLOCK_KECCAK_RND_MAX_VARS: usize = 16;
 pub const BLOCK_ECDAS_MAX_VARS: usize = 17;
 
 /// The tallest KECCAK table a block statement may state, in variables: a
-/// verifier constant ([`check_chunked_heights`]), so no statement makes one
-/// KECCAK table stack into more than one polynomial of a 2^27 stack.
+/// verifier constant ([`check_chunked_heights`]), the block's chunk height. At
+/// it a KECCAK_W table (1031 columns) stacks into two polynomials of a 2^27
+/// stack, within a group's [`BLOCK_GROUP_POLYS`], and is charged 28 variables
+/// in the query count, which gives the count BITWISE's 25 does
+/// (`verifier_pin_tests::the_query_count_by_tallest_stack_at_the_default`).
 pub const BLOCK_KECCAK_MAX_VARS: usize = 17;
 
 /// The tallest ECSM table a block statement may state, in variables: a
@@ -102,8 +106,11 @@ pub const BLOCK_KECCAK_MAX_VARS: usize = 17;
 pub const BLOCK_ECSM_MAX_VARS: usize = 17;
 
 /// The tallest COPY table a block statement may state, in variables: a
-/// verifier constant ([`check_chunked_heights`]), the block's chunk height
-/// (`BlockOptions::production`'s 2^21).
+/// verifier constant ([`check_chunked_heights`]), one doubling above the
+/// block's chunk height ([`BLOCK_COPY_ROWS_LOG2`]). At it a COPY_W table (80
+/// columns) stacks into two polynomials of a 2^27 stack, within a group's
+/// [`BLOCK_GROUP_POLYS`], and is charged 28 variables in the query count,
+/// which gives the count BITWISE's 25 does.
 pub const BLOCK_COPY_MAX_VARS: usize = 21;
 
 /// The tallest CPU table a block statement may state, in variables: a

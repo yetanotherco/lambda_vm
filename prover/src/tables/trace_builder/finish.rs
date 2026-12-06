@@ -360,9 +360,8 @@ fn count_bitwise(
     };
     // BITWISE counts combine by addition, so collect independent sources in parallel and sum the
     // histograms. MUL and DVRM deduplicate inside each table. Keep the same chunk sizes or their
-    // per-instance sign and range sends will disagree with the counts. Continuation PAGE counts
-    // belong to L2G. Count dense sources directly into the histogram to avoid building a full
-    // lookup list.
+    // per-instance sign and range sends will disagree with the counts. Count dense sources
+    // directly into the histogram to avoid building a full lookup list.
     type Collector<'a> = Box<dyn Fn(&mut bitwise::BitwiseHistogram) + Sync + 'a>;
     let mul_chunk = max_rows.mul;
     let dvrm_chunk = max_rows.dvrm;
@@ -1296,8 +1295,7 @@ impl<'a> FinishPlan<'a> {
 
         let register_final_state = register_state.to_final_state_map();
 
-        // The PAGE layout: none in a continuation epoch (the L2G table owns every
-        // touched cell's Memory init/fini there) or without an image.
+        // The PAGE layout: none without an image.
         // The second page layout, timed on the build marks (the hoisted
         // layout's move or copy when `pages` is on).
         let layout_t = std::time::Instant::now();

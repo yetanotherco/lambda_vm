@@ -140,8 +140,8 @@ pub(crate) fn nonzero_entries(config: &PageConfig) -> usize {
 /// One page as the genesis routing decision sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PageRoute {
-    /// Its index in the AIR set, bookends included — the index a
-    /// `PreparedColumn` names.
+    /// Its index among the AIR set's pages — the index a `PreparedColumn`
+    /// names.
     pub table: usize,
     pub page_base: u64,
     pub nonzero: usize,
@@ -175,18 +175,14 @@ pub(crate) struct GenesisStackPlan {
     pub savings: usize,
 }
 
-/// Derive the routing from page configs and the AIR order. `num_bookends` counts the L2G tables
-/// before the genesis pages in `WhirGlobalAirs`. Prepared column indices must follow that order
-/// because prover and verifier match them positionally.
+/// Derive the routing from page configs: a page's route `table` is its index in `configs`, the AIR
+/// set's own page order. Prepared column indices must follow that order because prover and verifier
+/// match them positionally.
 ///
 /// First total the savings of eligible pages, then route every candidate if the total pays for the
 /// shared chain. Routing during the first pass would make the plan depend on iteration order.
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
-pub(crate) fn genesis_stack_plan(
-    configs: &[PageConfig],
-    num_bookends: usize,
-    num_vars: usize,
-) -> GenesisStackPlan {
+pub(crate) fn genesis_stack_plan(configs: &[PageConfig], num_vars: usize) -> GenesisStackPlan {
     // Both passes charge at the height implied by the public genesis count, before any page is
     // selected.
     let n_fixed = fixed_stack_vars(num_vars, genesis_page_count(configs));
@@ -204,7 +200,7 @@ pub(crate) fn genesis_stack_plan(
             savings += page_savings(num_vars, n_fixed, nonzero);
         }
         routes.push(PageRoute {
-            table: num_bookends + page,
+            table: page,
             page_base: config.page_base,
             nonzero,
             has_init,

@@ -57,8 +57,9 @@ impl PageConfig {
 
     /// Create a page with initial values from private input data.
     ///
-    /// These pages are built NON-preprocessed, so INIT is a committed main-trace column
-    /// enforced by the GlobalMemory bus rather than recomputed from the ELF. Privacy comes
+    /// These pages are built NON-preprocessed, so INIT is committed main-trace columns
+    /// (PAGE_W's four `INIT` halves, each held to 16 bits by an `IS_HALF` lookup) rather
+    /// than recomputed from the ELF. Privacy comes
     /// from that (the raw input is neither bundled nor recomputed by the verifier), NOT from
     /// this constructor: the verifier rebuilds the config from the ELF alone and never consults
     /// the `data` argument for a private page (it passes an empty vec). Not a ZK/hiding claim —

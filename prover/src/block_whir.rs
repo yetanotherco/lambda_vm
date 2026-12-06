@@ -848,8 +848,8 @@ impl BlockOptions {
             && multilinear::gpu::card_memory(0).is_some()
     }
 
-    /// Every chunked table at 2^21 rows, KECCAK_RND at 2^16, ECDAS at 2^17,
-    /// KECCAK at 2^18, ECSM at 2^17, windows of 2^20 cycles.
+    /// Every table at most 2^21 rows, COPY at 2^20, KECCAK at 2^17,
+    /// KECCAK_RND at 2^16, ECSM at 2^17, ECDAS at 2^17, windows of 2^20 cycles.
     pub fn production() -> Self {
         Self {
             max_rows: MaxRowsConfig::uniform(BLOCK_MAX_ROWS),
@@ -3718,7 +3718,7 @@ pub(crate) fn decode_table_index(
 /// The tables a block opens out of band, in [`VmAirs::air_refs`] order, with
 /// the columns each opening settles:
 /// - DECODE: its ELF-derived columns, all of them;
-/// - every genesis page the cross-epoch rule stacks
+/// - every genesis page the genesis rule stacks
 ///   ([`crate::genesis::genesis_stack_plan`]): both its columns.
 ///
 /// These are the columns an in-guest verifier cannot evaluate: five columns of
@@ -3754,7 +3754,7 @@ pub(crate) fn prepared_tables(
     let num_vars = crate::tables::page_w::NUM_VARS;
     // The rule reads the pages, never the tables: the page count it is
     // charged at and each page's candidacy are the same at any page run.
-    let plan = crate::genesis::genesis_stack_plan(page_configs, 0, num_vars);
+    let plan = crate::genesis::genesis_stack_plan(page_configs, num_vars);
     #[cfg(test)]
     let forced = DENSE_PAGES_FORCED.with(std::cell::Cell::get);
     #[cfg(not(test))]
@@ -4966,7 +4966,7 @@ pub(crate) fn split_keccak(traces: &mut Traces, rows_log2: usize, padding: CutPa
 
 /// Cuts every COPY table into tables of at most `2^rows_log2` rows, as many as
 /// `padding` keeps ([`split_cut`]): a cut may fall inside one call, whose rows
-/// chain through the CopyNext bus alone ([`BLOCK_COPY_ROWS_LOG2`]).
+/// chain through the CopyWordNext bus alone ([`BLOCK_COPY_ROWS_LOG2`]).
 pub(crate) fn split_copy(traces: &mut Traces, rows_log2: usize, padding: CutPadding) {
     let rows = 1usize << rows_log2;
     // COPY's tables are COPY_W's.

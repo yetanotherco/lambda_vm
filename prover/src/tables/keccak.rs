@@ -2,9 +2,10 @@
 //! ([`KeccakOperation`], [`sponge_ops`]), the row cap the counting argument needs
 //! ([`SPONGE_MAX_ROWS`]) and the sponge rules ([`emit_sponge_rules`]).
 //!
-//! The FULL and PART selectors form a byte prefix. They gate memory reads and force unused MSG
-//! cells to zero. The first gap inserts 0x01 and LAST inserts 0x80 on byte 135, combining when both
-//! land there. Thus the XOR absorbs exactly the padded input.
+//! The FULL and PART selectors form a byte prefix and gate memory reads; KECCAK_W's placement
+//! writes the MSG cells past the input as zero ([`emit_sponge_rules`]). The first gap inserts 0x01
+//! and LAST inserts 0x80 on byte 135, combining when both land there. Thus the XOR absorbs exactly
+//! the padded input.
 //!
 //! The high length word is zero. COUNT drops by 136, and the last row's mask has COUNT bytes, at
 //! most 135. Both block and STARK table height caps keep the chain below [`SPONGE_MAX_ROWS`]. This

@@ -136,7 +136,7 @@ impl MainTraceOpening {
     }
 }
 
-// ==================== the cross-epoch L2G binding ====================
+// ==================== a commitment as arena words ====================
 
 /// A 32-byte commitment as the arena words the machine reads it under the wrap
 /// hash `hash`: two words of `u32` halves, half `h` = bytes `4h..4h+4`
