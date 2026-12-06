@@ -3894,7 +3894,14 @@ impl GroupStack {
             source,
         })?;
         let borrowed = multilinear::stacking::borrow(&self.columns);
-        let budget = multilinear::gpu::reserve_budget();
+        // The card's budget is read only for a commit that may use the card:
+        // reading it starts the backend, and a host commit (the verifier's)
+        // must not reach the card at all.
+        let budget = if on_host {
+            0
+        } else {
+            multilinear::gpu::reserve_budget()
+        };
         // Packed ahead (the level's host part) when it fits these columns; else
         // packed here.
         let mut packed = (narrow_staged.is_some()
