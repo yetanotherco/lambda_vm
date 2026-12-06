@@ -8,7 +8,7 @@
 
 use multilinear::whir_chain::{ChainProof, RoundNonces};
 
-use crate::test_utils::{E, F};
+use crate::table_airs::{E, F};
 
 /// Use a fixed Keccak-256 so the same digest function compares proofs across hash configurations.
 type Line = crypto::hash::platform_keccak::PlatformKeccak256;

@@ -46,13 +46,13 @@ use crate::multilinear_prove::{
     verifier_preprocessed_mles,
 };
 use crate::statement::{self, MULTILINEAR_BLOCK_TAG};
+use crate::table_airs::{E, F};
 use crate::tables::gpack::{self, TraceForm};
 use crate::tables::local_bytes::{self, LocalCounts};
 use crate::tables::trace_builder::{
     ChunkJob, CutPadding, FinishEarly, HostHoist, RowFamilies, StreamTable, Traces, WalkCuts,
     WindowStamps, WindowedTraceBuilder, exec_pad_probe, head_log, pad_write, parallel,
 };
-use crate::test_utils::{E, F};
 use crate::zf_format::ZfFormat;
 use crate::{
     BlockAirInputs, Error, FIXED_TABLE_COUNT, MaxRowsConfig, ProofOptions, RuntimePageRange,
@@ -5705,8 +5705,8 @@ impl StreamAirs {
         memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder,
         registers: crate::tables::register::RegisterFormat,
     ) -> Self {
+        use crate::table_airs::*;
         use crate::tables::register::RegisterFormat;
-        use crate::test_utils::*;
         // As many CPU tables as a run's rows allow (`tables::cpu::MAX_CPU_ROWS`).
         let most = (crate::tables::cpu::MAX_CPU_ROWS as usize).div_ceil(cpu_rows.max(1));
         Self {
@@ -5734,13 +5734,13 @@ impl StreamAirs {
             mem_load: Box::new(create_mem_load_air(opts)),
             mem_store: Box::new(create_mem_store_air(opts)),
             words: [
-                Box::new(crate::test_utils::create_mem_load8_air(opts)),
-                Box::new(crate::test_utils::create_mem_store8_air(opts)),
-                Box::new(crate::test_utils::create_mem_loadw_air(opts)),
-                Box::new(crate::test_utils::create_mem_storew_air(opts)),
-                Box::new(crate::test_utils::create_mem_load2w_air(opts)),
-                Box::new(crate::test_utils::create_mem_store2w_air(opts)),
-                Box::new(crate::test_utils::create_memw_w_air(opts)),
+                Box::new(crate::table_airs::create_mem_load8_air(opts)),
+                Box::new(crate::table_airs::create_mem_store8_air(opts)),
+                Box::new(crate::table_airs::create_mem_loadw_air(opts)),
+                Box::new(crate::table_airs::create_mem_storew_air(opts)),
+                Box::new(crate::table_airs::create_mem_load2w_air(opts)),
+                Box::new(crate::table_airs::create_mem_store2w_air(opts)),
+                Box::new(crate::table_airs::create_memw_w_air(opts)),
             ],
             keccak_rnd_form: keccak_rnd,
             local_bytes: Box::new(create_local_bytes_air(opts)),
@@ -5788,13 +5788,13 @@ impl StreamAirs {
                 let cols = crate::tables::cpu::NUM_PRECOMPUTED_COLS;
                 match self.registers {
                     crate::tables::register::RegisterFormat::Tokens32 => Box::new(
-                        crate::test_utils::create_cpu_air(opts, ts_base)
+                        crate::table_airs::create_cpu_air(opts, ts_base)
                             .with_name(&name)
                             .with_lazy_preprocessed_columns(commitment, cols, columns),
                     )
                         as crate::VmAir,
                     crate::tables::register::RegisterFormat::InRow => Box::new(
-                        crate::test_utils::create_cpu_air_inrow(opts, ts_base)
+                        crate::table_airs::create_cpu_air_inrow(opts, ts_base)
                             .with_name(&name)
                             .with_lazy_preprocessed_columns(commitment, cols, columns),
                     ),
@@ -6935,7 +6935,7 @@ pub(crate) fn estimate_groups(
         .filter(|key| matches!(key, Key::Local(_)))
         .count();
     let groups = group_indices(keys, &indices, base)?;
-    let air = crate::test_utils::create_local_bytes_air(opts);
+    let air = crate::table_airs::create_local_bytes_air(opts);
     let (main, aux) = air.trace_layout();
     for i in 0..local_count {
         tables.push(TableShape {
@@ -8308,7 +8308,7 @@ fn lay_out_rest_streamed<'a>(
                     .map(|i| {
                         let i = if early.misnamed { i + 1 } else { i };
                         Box::new(
-                            crate::test_utils::create_keccak_rnd_air_for(opts, keccak_rnd)
+                            crate::table_airs::create_keccak_rnd_air_for(opts, keccak_rnd)
                                 .with_name(&format!("KECCAK_RND[{i}]")),
                         ) as crate::VmAir
                     })

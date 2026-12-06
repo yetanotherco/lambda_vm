@@ -48,6 +48,7 @@ pub mod security_posture;
 #[cfg(feature = "parallel")]
 pub mod setup;
 mod statement;
+pub mod table_airs;
 pub mod tables;
 pub mod test_utils;
 #[cfg(test)]
@@ -89,14 +90,7 @@ use executor::vm::execution::Executor;
 use math::field::element::FieldElement;
 use stark::traits::AIR;
 
-pub use crate::tables::MaxRowsConfig;
-use crate::tables::bitwise;
-use crate::tables::decode;
-use crate::tables::page;
-use crate::tables::register;
-use crate::tables::trace_builder::Traces;
-use crate::tables::types::BusId;
-use crate::test_utils::{
+use crate::table_airs::{
     E, F, VmAir, create_bitwise_air, create_blake3_air, create_branch_air, create_bytewise_air,
     create_copy_air, create_cpu_air, create_cpu32_air, create_decode_air, create_dvrm_air,
     create_ecdas_air, create_ecrec_air, create_ecsm_air, create_eq_air, create_halt_air,
@@ -105,6 +99,13 @@ use crate::test_utils::{
     create_memw_aligned_air, create_memw_register_air, create_mul_air, create_page_air,
     create_register_air, create_shift_air, create_store_air,
 };
+pub use crate::tables::MaxRowsConfig;
+use crate::tables::bitwise;
+use crate::tables::decode;
+use crate::tables::page;
+use crate::tables::register;
+use crate::tables::trace_builder::Traces;
+use crate::tables::types::BusId;
 
 #[cfg(test)]
 thread_local! {
@@ -639,7 +640,7 @@ pub(crate) fn block_airs(
         airs.keccak_rnds = (0..airs.keccak_rnds.len())
             .map(|i| {
                 Box::new(
-                    crate::test_utils::create_keccak_rnd_air_for(opts, keccak_rnd)
+                    crate::table_airs::create_keccak_rnd_air_for(opts, keccak_rnd)
                         .with_name(&format!("KECCAK_RND[{i}]")),
                 ) as VmAir
             })
@@ -649,7 +650,7 @@ pub(crate) fn block_airs(
         airs.memw_aligneds = (0..airs.memw_aligneds.len())
             .map(|i| {
                 Box::new(
-                    crate::test_utils::create_memw_aligned_air_for(opts, memw_aligned)
+                    crate::table_airs::create_memw_aligned_air_for(opts, memw_aligned)
                         .with_name(&format!("MEMW_A[{i}]")),
                 ) as VmAir
             })
@@ -660,7 +661,7 @@ pub(crate) fn block_airs(
     }
     if ecdas != crate::tables::ecdas::EcdasForm::Bytes {
         airs.ecdases = (0..airs.ecdases.len())
-            .map(|i| crate::test_utils::create_ecdas_air_for(opts, ecdas, &format!("ECDAS[{i}]")))
+            .map(|i| crate::table_airs::create_ecdas_air_for(opts, ecdas, &format!("ECDAS[{i}]")))
             .collect();
     }
     airs
@@ -681,7 +682,7 @@ impl VmAirs {
             .enumerate()
             .map(|(i, (&height, ts_base))| {
                 Box::new(
-                    crate::test_utils::create_cpu_air_inrow(
+                    crate::table_airs::create_cpu_air_inrow(
                         opts,
                         ts_base + cpu::TIMESTAMP_STRIDE * inputs.cpu_start as u64,
                     )
@@ -697,7 +698,7 @@ impl VmAirs {
         self.memw_registers = (0..self.memw_registers.len())
             .map(|i| {
                 Box::new(
-                    crate::test_utils::create_register_residual_air(opts)
+                    crate::table_airs::create_register_residual_air(opts)
                         .with_name(&format!("MEMW_R[{i}]")),
                 ) as VmAir
             })
@@ -707,7 +708,7 @@ impl VmAirs {
         let files = inputs.register.preprocessed();
         let (init, fini) = (files.init.to_vec(), files.fini.to_vec());
         self.register = Box::new(
-            crate::test_utils::create_register_air_inrow(opts, final_pc_ts)
+            crate::table_airs::create_register_air_inrow(opts, final_pc_ts)
                 .with_name("REGISTER")
                 .with_lazy_preprocessed_columns(
                     register::inrow::lazy_commitment(opts, &init, &fini),
@@ -715,7 +716,7 @@ impl VmAirs {
                     Arc::new(move || register::inrow::preprocessed_columns(&init, &fini)),
                 ),
         );
-        self.halt = Box::new(crate::test_utils::create_halt_air_inrow(opts).with_name("HALT"));
+        self.halt = Box::new(crate::table_airs::create_halt_air_inrow(opts).with_name("HALT"));
     }
 }
 
@@ -1521,12 +1522,12 @@ impl VmAirs {
                     LOCAL_BYTES_INTERACTIONS_FOR_TEST.with(|c| c.borrow().clone())
                 {
                     return Box::new(
-                        crate::test_utils::create_local_bytes_air_with(opts, interactions)
+                        crate::table_airs::create_local_bytes_air_with(opts, interactions)
                             .with_name(&format!("LOCAL_BYTES[{j}]")),
                     ) as VmAir;
                 }
                 Box::new(
-                    crate::test_utils::create_local_bytes_air(opts)
+                    crate::table_airs::create_local_bytes_air(opts)
                         .with_name(&format!("LOCAL_BYTES[{j}]")),
                 ) as VmAir
             })
@@ -1542,7 +1543,7 @@ impl VmAirs {
         self.mem_loads = (0..counts[0])
             .map(|i| {
                 Box::new(
-                    crate::test_utils::create_mem_load_air(opts)
+                    crate::table_airs::create_mem_load_air(opts)
                         .with_name(&format!("MEM_LOAD[{i}]")),
                 ) as VmAir
             })
@@ -1550,7 +1551,7 @@ impl VmAirs {
         self.mem_stores = (0..counts[1])
             .map(|i| {
                 Box::new(
-                    crate::test_utils::create_mem_store_air(opts)
+                    crate::table_airs::create_mem_store_air(opts)
                         .with_name(&format!("MEM_STORE[{i}]")),
                 ) as VmAir
             })
@@ -1602,7 +1603,7 @@ impl VmAirs {
             .map_err(Error::Prover)?;
         self.pages = tables
             .iter()
-            .map(|table| crate::test_utils::create_page_table_air(opts, table, page_configs))
+            .map(|table| crate::table_airs::create_page_table_air(opts, table, page_configs))
             .collect::<Result<_, _>>()
             .map_err(Error::Prover)?;
         let mut word_tables: [Vec<VmAir>; 7] = std::array::from_fn(|_| Vec::new());
@@ -1615,24 +1616,24 @@ impl VmAirs {
                 let name = format!("{family}[{i}]");
                 let air: VmAir = match *family {
                     "MEM_LOAD8" => {
-                        Box::new(crate::test_utils::create_mem_load8_air(opts).with_name(&name))
+                        Box::new(crate::table_airs::create_mem_load8_air(opts).with_name(&name))
                     }
                     "MEM_STORE8" => {
-                        Box::new(crate::test_utils::create_mem_store8_air(opts).with_name(&name))
+                        Box::new(crate::table_airs::create_mem_store8_air(opts).with_name(&name))
                     }
                     "MEM_LOADW" => {
-                        Box::new(crate::test_utils::create_mem_loadw_air(opts).with_name(&name))
+                        Box::new(crate::table_airs::create_mem_loadw_air(opts).with_name(&name))
                     }
                     "MEM_STOREW" => {
-                        Box::new(crate::test_utils::create_mem_storew_air(opts).with_name(&name))
+                        Box::new(crate::table_airs::create_mem_storew_air(opts).with_name(&name))
                     }
                     "MEM_LOAD2W" => {
-                        Box::new(crate::test_utils::create_mem_load2w_air(opts).with_name(&name))
+                        Box::new(crate::table_airs::create_mem_load2w_air(opts).with_name(&name))
                     }
                     "MEM_STORE2W" => {
-                        Box::new(crate::test_utils::create_mem_store2w_air(opts).with_name(&name))
+                        Box::new(crate::table_airs::create_mem_store2w_air(opts).with_name(&name))
                     }
-                    _ => Box::new(crate::test_utils::create_memw_w_air(opts).with_name(&name)),
+                    _ => Box::new(crate::table_airs::create_memw_w_air(opts).with_name(&name)),
                 };
                 tables.push(air);
             }
@@ -1643,7 +1644,7 @@ impl VmAirs {
         self.ecrecs = (0..self.ecrecs.len())
             .map(|i| {
                 Box::new(
-                    crate::test_utils::create_ecrec_w_air(opts)
+                    crate::table_airs::create_ecrec_w_air(opts)
                         .with_name(&format!("{}[{i}]", crate::tables::ecrec_w::NAME)),
                 ) as VmAir
             })
@@ -1651,7 +1652,7 @@ impl VmAirs {
         self.keccaks = (0..self.keccaks.len())
             .map(|i| {
                 Box::new(
-                    crate::test_utils::create_keccak_w_air(opts)
+                    crate::table_airs::create_keccak_w_air(opts)
                         .with_name(&format!("{}[{i}]", crate::tables::keccak_w::NAME)),
                 ) as VmAir
             })
@@ -1659,7 +1660,7 @@ impl VmAirs {
         self.copies = (0..self.copies.len())
             .map(|i| {
                 Box::new(
-                    crate::test_utils::create_copy_w_air(opts)
+                    crate::table_airs::create_copy_w_air(opts)
                         .with_name(&format!("{}[{i}]", crate::tables::copy_w::NAME)),
                 ) as VmAir
             })

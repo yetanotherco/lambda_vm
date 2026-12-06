@@ -608,18 +608,18 @@ pub(crate) fn call_table_air(
     kind: CallTable,
     i: usize,
     opts: &stark::proof::options::ProofOptions,
-) -> Result<crate::test_utils::VmAir, Error> {
+) -> Result<crate::table_airs::VmAir, Error> {
     #[cfg(test)]
     if kind.caps().is_none() && CALL_TABLES_UNCHECKED.with(std::cell::Cell::get) {
         return Ok(stand_in_air(kind, i, opts));
     }
-    use crate::tables::sha256;
-    use crate::test_utils::{
+    use crate::table_airs::{
         create_arith256_air, create_arith256_div_air, create_arith256_wide_air,
     };
+    use crate::tables::sha256;
     if let Some(field) = kind.field() {
         return Ok(Box::new(
-            crate::test_utils::create_fp381_air(opts, field)
+            crate::table_airs::create_fp381_air(opts, field)
                 .with_name(&format!("{}[{i}]", kind.name())),
         ));
     }
@@ -643,12 +643,12 @@ pub(crate) fn call_table_air(
         }
         CallTable::Bn254Steps => {
             return Ok(Box::new(
-                crate::test_utils::create_bn254_steps_air(opts).with_name(&indexed),
+                crate::table_airs::create_bn254_steps_air(opts).with_name(&indexed),
             ));
         }
         CallTable::Bn254 => {
             return Ok(Box::new(
-                crate::test_utils::create_bn254_air(opts).with_name(&indexed),
+                crate::table_airs::create_bn254_air(opts).with_name(&indexed),
             ));
         }
         _ => {}
@@ -666,12 +666,12 @@ pub(crate) fn stand_in_air(
     kind: CallTable,
     i: usize,
     opts: &stark::proof::options::ProofOptions,
-) -> crate::test_utils::VmAir {
+) -> crate::table_airs::VmAir {
     let name = match STAND_IN_NAME.with(std::cell::Cell::get) {
         Some(named) => named(kind, i),
         None => format!("{}[{i}]", kind.name()),
     };
-    let air = crate::test_utils::create_hint_air(opts).with_name(&name);
+    let air = crate::table_airs::create_hint_air(opts).with_name(&name);
     match STAND_IN_DECLARED.with(std::cell::Cell::get) {
         Some(count) => Box::new(air.with_preprocessed([0u8; 32], count)),
         None => Box::new(air),

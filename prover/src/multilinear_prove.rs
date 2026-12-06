@@ -7,7 +7,7 @@ use stark::multilinear_table::{self, TableLayout};
 use stark::traits::AIR;
 
 use crate::statement;
-use crate::test_utils::{E, F};
+use crate::table_airs::{E, F};
 use crate::{Error, RuntimePageRange, TableCounts};
 
 /// One table's height and main width — the shape the verifier needs to rebuild

@@ -405,7 +405,7 @@ pub fn bitwise_ops(ops: &[Operation]) -> Vec<super::bitwise::BitwiseOperation> {
 /// The SHA256 AIR.
 pub fn air(
     options: &stark::proof::options::ProofOptions,
-) -> crate::test_utils::ConcreteVmAir<Constraints> {
+) -> crate::table_airs::ConcreteVmAir<Constraints> {
     stark::lookup::AirWithBuses::new(
         WIDTH,
         stark::lookup::AuxiliaryTraceBuildData {
@@ -421,7 +421,7 @@ pub fn air(
 /// The SHA256_ROUND AIR.
 pub fn round_air(
     options: &stark::proof::options::ProofOptions,
-) -> crate::test_utils::ConcreteVmAir<super::sha256_round::Constraints> {
+) -> crate::table_airs::ConcreteVmAir<super::sha256_round::Constraints> {
     stark::lookup::AirWithBuses::new(
         super::sha256_round::WIDTH,
         stark::lookup::AuxiliaryTraceBuildData {
@@ -437,7 +437,7 @@ pub fn round_air(
 /// The SHA256_SCHEDULE AIR.
 pub fn schedule_air(
     options: &stark::proof::options::ProofOptions,
-) -> crate::test_utils::ConcreteVmAir<super::sha256_schedule::Constraints> {
+) -> crate::table_airs::ConcreteVmAir<super::sha256_schedule::Constraints> {
     stark::lookup::AirWithBuses::new(
         super::sha256_schedule::WIDTH,
         stark::lookup::AuxiliaryTraceBuildData {
@@ -453,7 +453,7 @@ pub fn schedule_air(
 /// The SHA256_K AIR, its two leading columns preprocessed.
 pub fn k_air(
     options: &stark::proof::options::ProofOptions,
-) -> crate::test_utils::ConcreteVmAir<stark::constraints::builder::EmptyConstraints> {
+) -> crate::table_airs::ConcreteVmAir<stark::constraints::builder::EmptyConstraints> {
     use super::sha256_k;
     stark::lookup::AirWithBuses::new(
         sha256_k::WIDTH,

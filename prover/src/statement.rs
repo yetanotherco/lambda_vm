@@ -16,7 +16,7 @@ use digest::Digest;
 #[cfg(test)]
 use crate::RuntimePageRange;
 use crate::TableCounts;
-use crate::test_utils::E;
+use crate::table_airs::E;
 
 /// Domain-separation tag. Bump the suffix (`_V2`, ...) on any encoding change.
 /// V4 appended `TableCounts::blake3`, which made the BLAKE3 table conditional.
