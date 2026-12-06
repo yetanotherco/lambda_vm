@@ -508,6 +508,7 @@ pub fn last_level_knobs_from_env() -> Result<LastLevelKnobs, String> {
 /// The last level's format in this process under `family`: a test's
 /// override on this thread, else the environment's knobs (read once) over
 /// the family's pinned format ([`LastLevelKnobs::resolve`]).
+#[cfg(test)]
 pub fn last_level() -> Result<LastLevel, String> {
     #[cfg(test)]
     if let Some(last) = test_last::get() {

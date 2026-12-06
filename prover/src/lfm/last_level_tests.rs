@@ -291,17 +291,6 @@ fn a_two_lever_last_level_is_refused_until_it_is_tested() {
     );
 }
 
-/// One binary, one format: the verifier's named last level must be the
-/// process's, both ways; equal passes.
-#[test]
-fn the_process_last_level_must_be_the_verifiers_named_one() {
-    use super::levels::check_last_level_knobs;
-    check_last_level_knobs(LastLevel::OFF, LastLevel::OFF).expect("every lever off");
-    check_last_level_knobs(ALL_ON, ALL_ON).expect("the same named format");
-    assert!(check_last_level_knobs(ALL_ON, LastLevel::OFF).is_err());
-    assert!(check_last_level_knobs(LastLevel::OFF, ALL_ON).is_err());
-}
-
 /// Which level is the last: by its index under `Levels`, by its group count
 /// under `Groups`, and at [`MAX_LEVELS`] at the latest.
 #[test]

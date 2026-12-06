@@ -60,7 +60,6 @@ use crate::{
         cluster_levels::{
             UncheckedClusterFile, VerifiedClusterFile, check_shipment,
             prove_cluster_block_compression_unchecked, prove_range_compression_reference_unchecked,
-            range_block_format,
         },
         last_level::{ProofCompression, compression_setting},
         levels_file::{BlockLevelsFile, MAX_PUBLISHED_BYTES},
@@ -86,7 +85,7 @@ struct ProveSettings {
 /// (`BlockOptions::production`'s tree drop), so a range command installs it
 /// first, as the default block prover does.
 fn install_range_format() -> Result<BlockFormat, RunError> {
-    let format = range_block_format()?;
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     ZfFormat::install(format.zf)?;
     Ok(format)
 }

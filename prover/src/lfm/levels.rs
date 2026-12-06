@@ -49,7 +49,6 @@ use super::wlfm::{
 use super::wlfm_leg::{WlfmChild, levels_leg_program, levels_leg_program_marked, wlfm_leg_arena};
 use crate::block_whir::cluster::stages::Clock;
 use crate::zf_format::ZfFormat;
-use multilinear::whir_chain::GroupFold;
 use stark::proof::options::BaseFormat;
 use std::sync::{
     Mutex,
@@ -2850,78 +2849,6 @@ pub(crate) fn prove_levels<L: crate::block_whir::LocalPart>(
 /// The last-level format of the CLI's BLAKE3 block proof.
 pub const DEFAULT_BLOCK_LAST: LastLevel = LastLevel::pinned();
 
-/// The format the CLI's BLAKE3 prover and verifier both name.
-pub(crate) fn blake3_block_format() -> Result<crate::block_whir::BlockFormat, String> {
-    use crate::block_whir::{B3Rounds, BlockFormat};
-    use crate::tables::fused_memory::MemoryFormat;
-
-    let format = BlockFormat {
-        zf: blake3_levels_zf(ZfFormat::DEFAULT),
-        memory: MemoryFormat::Words,
-        ..BlockFormat::pinned_with(GroupFold::Indexed)
-    };
-    pin_family(format, B3Rounds::WHIR3)
-}
-
-/// The format words the default block reads nowhere, so refuses in its
-/// environment as the tree pipeline refuses its own: every `LAMBDA_VM_ZF_*`
-/// word ([`crate::zf_format::ENV_KNOBS`]), the leaves' query word, and the
-/// BLAKE3 base's group size, round
-/// form and GKR ladder. Each selects another format for
-/// `BlockFormat::production`; the default entries name
-/// [`blake3_block_format`] instead, so a word set here would otherwise be
-/// ignored without a word. The words the default path does read are refused
-/// off their pinned values instead ([`check_process_format`]).
-pub fn default_block_refused_words() -> Vec<&'static str> {
-    crate::zf_format::ENV_KNOBS
-        .iter()
-        .copied()
-        .chain([
-            super::whir_block::LEAF_QUERY_ENV,
-            crate::block_whir::B3_BASE_GROUP_ENV,
-            crate::block_whir::B3_BASE_ROUNDS_ENV,
-            crate::block_whir::B3_BASE_GKR_ENV,
-        ])
-        .collect()
-}
-
-/// The refusal of the first of [`default_block_refused_words`] that `set`
-/// says is set, or `None`.
-pub fn refused_default_block_word(set: impl Fn(&str) -> bool) -> Option<String> {
-    default_block_refused_words()
-        .into_iter()
-        .find(|word| set(word))
-        .map(|word| {
-            format!(
-                "{word} is set: the default block pins its format and reads no such word; \
-                 unset it"
-            )
-        })
-}
-
-/// Refuses a process whose environment sets one of
-/// [`default_block_refused_words`]; both default entries call it first.
-pub fn check_default_block_words() -> Result<(), String> {
-    match refused_default_block_word(|word| std::env::var_os(word).is_some()) {
-        Some(refusal) => Err(refusal),
-        None => Ok(()),
-    }
-}
-
-/// Refuse measurement settings before reading a published proof's format.
-pub fn check_published_last_level_words() -> Result<(), String> {
-    use super::last_level::{LAST_LEVEL_BLOWUP_ENV, LAST_LEVEL_SHRINK_ENV};
-
-    for name in [LAST_LEVEL_BLOWUP_ENV, LAST_LEVEL_SHRINK_ENV] {
-        if std::env::var_os(name).is_some() {
-            return Err(format!(
-                "{name} is a prover measurement setting and must be unset for verification"
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// Verify a version-5 file under the profile named by its header.
 ///
 /// Proof only: no chain configuration policy is applied. For the ethrex
@@ -2937,15 +2864,12 @@ pub(crate) fn verify_blake3_block_compression(
         LAST_FILE_VERSION_COMPRESSION, compression_file_parts, take_group_point_sets,
     };
 
-    check_default_block_words()?;
-    check_published_last_level_words()?;
-    check_process_format(DEFAULT_BLOCK_LAST)?;
     let mut lap = Lap::start();
     let body = compression_file_parts(file, compression, LAST_FILE_VERSION_COMPRESSION)?;
     let (sets, body) = take_group_point_sets(body, 1, MAX_LEVELS - 1)?;
     lap.stamp("decode group points");
     let points: Vec<_> = sets.iter().map(Vec::as_slice).collect();
-    let format = blake3_block_format()?;
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     let last = compression.last();
     check_last_level_format(last)?;
     refuse_a_panic(|| {
@@ -2971,7 +2895,9 @@ pub(crate) fn verify_blake3_block_compression(
 /// ([`crate::block_whir::B3_BASE_GKR_DEFAULT`]), KECCAK_RND's form (its byte
 /// lookups argued per group, [`crate::block_whir::B3_BASE_KECCAK_RND`]) and
 /// the round form `rounds` — never their environment knobs. The leaf order and round-0 trees are
-/// re-checked against the new base.
+/// re-checked against the new base. Test-only: the tests' formats on the
+/// BLAKE3 base ([`crate::block_whir::BlockFormat::DEFAULT`] is the product's).
+#[cfg(test)]
 pub fn pin_family(
     mut format: crate::block_whir::BlockFormat,
     rounds: crate::block_whir::B3Rounds,
@@ -2999,8 +2925,7 @@ pub fn pin_family(
 /// prepared roots committed on the host (`None`), the base's options under
 /// `format.zf` (never the process's), the share form `p · (1/q)` and the cap
 /// check `cap_mux`, named before any program is emitted. Neither the share
-/// form nor the cap check is read from the environment; the knobs that
-/// remain are refused by [`check_process_format`] in the public entries.
+/// form nor the cap check is read from the environment.
 pub(crate) fn verifier_level_plan(
     elf: &[u8],
     format: &crate::block_whir::BlockFormat,
@@ -3120,48 +3045,6 @@ fn stamp_plan(secs: f64) {
     );
 }
 
-/// One binary, one format: the public entries refuse a process whose knobs
-/// would select another honest configuration than the pinned one —
-/// under the BLAKE3 base its cap height and final polynomial
-/// (`LAMBDA_VM_B3_BASE_CAP`, `LAMBDA_VM_B3_BASE_FINAL`, which the base's
-/// chains and its statement tag read), and the `LFM_HASH` split (`LAMBDA_VM_LFM_HASH_SPLIT`,
-/// which every level program's compiler reads). Under BLAKE3 a lean program
-/// has no hash row for the split to cut, but that is pinned at one format
-/// only, so the split is refused there too rather than argued inert.
-///
-/// The last level's own format (`LAMBDA_VM_LAST_LEVEL_EVALUATED`,
-/// `LAMBDA_VM_LAST_LEVEL_FIRST_FOLD`, `LAMBDA_VM_LAST_LEVEL_FINAL`,
-/// [`super::last_level`]) must be the verifier's named one (`last_level`):
-/// a process whose knobs resolve to another is refused
-/// ([`check_last_level_knobs`]).
-///
-/// Each knob's word is parsed first, from the environment, by the knob's own
-/// parser so a malformed word returns an error. The process-wide settings
-/// are read after the words have been checked.
-pub(crate) fn check_process_format(last_level: LastLevel) -> Result<(), String> {
-    check_last_level_knobs(super::last_level::last_level()?, last_level)?;
-    knob_word(
-        crate::block_whir::B3_BASE_CAP_ENV,
-        crate::block_whir::b3_base_cap_setting,
-    )?;
-    knob_word(
-        crate::block_whir::B3_BASE_FINAL_ENV,
-        crate::block_whir::b3_base_final_setting,
-    )?;
-    // Parsed for its refusal alone: the comparison below reads the cell.
-    knob_word(super::chunking::HASH_SPLIT_ENV, hash_split_word)?;
-    // The words above are parsed first, so a malformed one is an `Err` and
-    // the cells below never abort; the hash split is then compared on the
-    // cell the compiler reads (`chunking::hash_split_enabled`) under either
-    // family, not on the word.
-    let (cap, final_poly, hash_split) = (
-        crate::block_whir::b3_base_cap(),
-        crate::block_whir::b3_base_final(),
-        super::chunking::hash_split_enabled(),
-    );
-    check_format_knobs(cap, final_poly, hash_split)
-}
-
 /// A knob's word in this process, through its own refusing parser: unset is
 /// the parser's `None`, and a word that is not Unicode is refused by name.
 fn knob_word<T>(name: &str, parse: fn(Option<&str>) -> Result<T, String>) -> Result<T, String> {
@@ -3170,69 +3053,6 @@ fn knob_word<T>(name: &str, parse: fn(Option<&str>) -> Result<T, String>) -> Res
         Err(std::env::VarError::NotPresent) => parse(None),
         Err(std::env::VarError::NotUnicode(word)) => Err(format!("{name}={word:?}: not a word")),
     }
-}
-
-/// `LAMBDA_VM_LFM_HASH_SPLIT`'s word as `chunking::hash_split_setting` reads
-/// it (a switch), refused rather than panicked on.
-fn hash_split_word(raw: Option<&str>) -> Result<bool, String> {
-    Ok(
-        math::env_word::switch_word(super::chunking::HASH_SPLIT_ENV, raw)?
-            .unwrap_or(super::chunking::HASH_SPLIT_DEFAULT),
-    )
-}
-
-/// [`check_process_format`] at the family's pinned last level, for the tests
-/// that run it in a process of their own.
-#[cfg(test)]
-pub(crate) fn check_process_format_for_tests() -> Result<(), String> {
-    check_process_format(LastLevel::pinned())
-}
-
-/// One binary, one format, for the last level: the process's last-level
-/// knobs (`process`, [`super::last_level::last_level`]) must name the
-/// verifier's own `named` format. The derivation takes `named`, never the
-/// process's; a process that would prove another last level is refused.
-pub(crate) fn check_last_level_knobs(process: LastLevel, named: LastLevel) -> Result<(), String> {
-    if process != named {
-        return Err(format!(
-            "the process asks for the last level {process:?}: the levels verifier checks \
-             {named:?}"
-        ));
-    }
-    Ok(())
-}
-
-/// [`check_process_format`] on given values.
-pub(crate) fn check_format_knobs(
-    cap: u8,
-    final_poly: multilinear::whir_chain::FinalPoly,
-    hash_split: bool,
-) -> Result<(), String> {
-    let pinned_cap = crate::block_whir::b3_base_cap_setting(None)?;
-    if cap != pinned_cap {
-        return Err(format!(
-            "{} asks for a cap of height {cap}: the levels verifier checks the pinned \
-                     {pinned_cap}",
-            crate::block_whir::B3_BASE_CAP_ENV
-        ));
-    }
-    let pinned_final = crate::block_whir::b3_base_final_setting(None)?;
-    if final_poly != pinned_final {
-        return Err(format!(
-            "{} asks for {final_poly:?}: the levels verifier checks the pinned \
-                     {pinned_final:?}",
-            crate::block_whir::B3_BASE_FINAL_ENV
-        ));
-    }
-    if hash_split != super::chunking::HASH_SPLIT_DEFAULT {
-        return Err(format!(
-            "{} asks for another LFM_HASH split: the levels verifier checks the \
-                     pinned one",
-            super::chunking::HASH_SPLIT_ENV
-        ));
-    }
-
-    Ok(())
 }
 
 /// The levels' verifier under a format and proof options of the caller's:
@@ -4112,9 +3932,7 @@ pub fn prove_blake3_block_compression(
             "block compression proving requires a test subprocess with {DEFAULT_BLOCK_CHILD_ENV}"
         ));
     }
-    check_default_block_words()?;
-    let format = blake3_block_format()?;
-    check_process_format(DEFAULT_BLOCK_LAST)?;
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     if knob_word(
         super::merkle_cap::CAP_MUX_ENV,
         super::merkle_cap::cap_mux_setting,
@@ -4142,9 +3960,10 @@ pub fn prove_blake3_block_compression(
 }
 
 /// The default block's base as `cli prove` proves it, for `cli prove-base`,
-/// which times that base alone: the default format ([`blake3_block_format`],
-/// installed as the process format), the base's proof options under it and
-/// the production block options.
+/// which times that base alone: the default format
+/// ([`crate::block_whir::BlockFormat::DEFAULT`], installed as the process
+/// format), the base's proof options under it and the production block
+/// options.
 pub fn default_block_base() -> Result<
     (
         crate::block_whir::BlockFormat,
@@ -4153,8 +3972,7 @@ pub fn default_block_base() -> Result<
     ),
     String,
 > {
-    check_default_block_words()?;
-    let format = blake3_block_format()?;
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     ZfFormat::install(format.zf)?;
     let opts = super::proof::block_base_options_under(&format.zf);
     Ok((format, opts, crate::block_whir::BlockOptions::production()))

@@ -787,7 +787,7 @@ fn the_plan_derivations_refuse_a_kind_that_has_not_landed_by_name() {
         "{:?}",
         refused.err()
     );
-    let default = crate::lfm::levels::blake3_block_format().expect("the default format");
+    let default = crate::block_whir::BlockFormat::DEFAULT;
     let chip_free = words_statement(&default, &chip_free_counts(), CPU_WORD_TABLES);
     let stated = with_kinds(&chip_free, &[CallTable::Blake2b]);
     let refused = crate::lfm::levels::verifier_level_plan(

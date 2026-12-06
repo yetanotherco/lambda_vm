@@ -1410,6 +1410,7 @@ pub const BLOCK_REST_BUILD_BYTES: usize = 8 << 30;
 /// [`BlockOptions::rest_build_bytes`]; unset leaves production's
 /// ([`BLOCK_REST_BUILD_BYTES`]). Anything but a positive MiB count is an
 /// error; the gate's own budget is no cap beyond the gate.
+#[cfg(test)]
 fn parse_rest_build(value: Option<&str>) -> Result<Option<usize>, String> {
     match value.map(str::trim) {
         None => Ok(None),
@@ -1423,6 +1424,7 @@ fn parse_rest_build(value: Option<&str>) -> Result<Option<usize>, String> {
 /// `BLOCK_WHIR_REST_LAYOUT=all|<MiB>` and `BLOCK_WHIR_REST_BUILD=<MiB>`: the
 /// real-block tests' choice of [`BlockOptions::rest_layout_bytes`] and
 /// [`BlockOptions::rest_build_bytes`]; unset leaves the production ones.
+#[cfg(test)]
 pub(crate) fn rest_layout_from_env(options: &mut BlockOptions) {
     match parse_rest_build(std::env::var("BLOCK_WHIR_REST_BUILD").ok().as_deref()) {
         Ok(Some(bytes)) => options.rest_build_bytes = Some(bytes),
@@ -1444,6 +1446,7 @@ pub(crate) fn rest_layout_from_env(options: &mut BlockOptions) {
 
 /// `BLOCK_WHIR_NARROW=wide|card|host`: the real-block tests' choice of
 /// [`BlockOptions::narrow`]; `None` leaves the production one.
+#[cfg(test)]
 pub(crate) fn narrow_from_env() -> Option<multilinear_block::Narrowing> {
     use multilinear_block::Narrowing;
     match std::env::var("BLOCK_WHIR_NARROW").as_deref().map(str::trim) {
@@ -1460,6 +1463,7 @@ pub(crate) fn narrow_from_env() -> Option<multilinear_block::Narrowing> {
 /// `BLOCK_WHIR_COPY_LOG2=k` (0..=[`BLOCK_COPY_MAX_VARS`]): the real-block
 /// tests' KECCAK, ECSM and COPY cuts, to force a split on a block whose tables
 /// fit one; unset leaves the production ones.
+#[cfg(test)]
 pub(crate) fn chunk_cuts_from_env(options: &mut BlockOptions) {
     for (name, cap, rows_log2) in [
         (

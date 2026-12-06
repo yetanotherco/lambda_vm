@@ -264,7 +264,7 @@ fn fixture_block(name: &str, input: &[u8]) -> RangeBlock {
 
 fn fixture_block_cut(name: &str, input: &[u8], cuts: &[usize]) -> RangeBlock {
     let elf = crate::test_utils::asm_elf_bytes(name);
-    let format = range_block_format().unwrap();
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     assert!(format.local_lookups());
     assert!(matches!(
         format.argue,
@@ -307,7 +307,7 @@ fn moved_map(map: &LeafMap) -> LeafMap {
 }
 
 fn plan_for(elf: &[u8], base: &AnyBlockWhirProof, map: Option<&LeafMap>) -> WhirBlockPlan {
-    let format = range_block_format().unwrap();
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
     cluster_plan(elf, &opts, &format, base.statement(), None, map).unwrap()
 }
@@ -1136,9 +1136,9 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
             .map(|rest| rest.split(['(', '<']).next().unwrap())
             .collect()
     };
-    // The public surface: the range format. The range file's public
-    // verifiers are `BlockLevelsFile`'s.
-    assert_eq!(named("pub fn "), ["range_block_format"]);
+    // No public entry: the range format is `BlockFormat::DEFAULT`, and the
+    // range file's public verifiers are `BlockLevelsFile`'s.
+    assert_eq!(named("pub fn "), Vec::<&str>::new());
     // Every other prove and verify entry is crate-private.
     let private = named("pub(crate) fn ");
     for entry in [
@@ -1286,7 +1286,7 @@ fn verifier_view(elf: &[u8], statement: BlockStatement<'_>, file: &[u8]) -> Stri
         let mut reader = Reader::new(body);
         let size = reader.length(statement.groups.len())?;
         let map = LeafMap::decode(reader.take(size)?, statement.groups.len())?;
-        let format = range_block_format()?;
+        let format = crate::block_whir::BlockFormat::DEFAULT;
         let (plan, children, join) = derive_join(elf, &format, statement, &map, PROFILE, true)?;
         let leaves: Vec<_> = children
             .iter()
@@ -1687,7 +1687,7 @@ fn the_join_refuses_leaves_over_bases_of_other_labels() {
 /// (`range_and_default_readers_refuse_other_versions_before_derivation`).
 fn a_base_labelled_by_place_and_one_labelled_by_owner_are_not_read_as_each_other() {
     let f = fixture();
-    let format = range_block_format().unwrap();
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
     let verdict = |base: &AnyBlockWhirProof| {
         crate::block_whir::verify_block_whir_traced(
@@ -1771,7 +1771,7 @@ fn ecrec_base_verdict(
     checks: &[VerifierChecks],
 ) -> Vec<Result<(), String>> {
     let elf = crate::test_utils::asm_elf_bytes(ECREC_PROGRAM);
-    let format = range_block_format().unwrap().with_memory(memory);
+    let format = crate::block_whir::BlockFormat::DEFAULT.with_memory(memory);
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
     let previous = crate::block_whir::ECREC_TAMPER.with(|t| t.replace(tamper));
     // The default block verifier reads each group under its place: the base
@@ -1825,7 +1825,7 @@ fn ecrec_range_block(
     tamper: Option<crate::block_whir::EcrecTamper>,
 ) -> (Vec<u8>, AnyBlockWhirProof, WhirBlockPlan) {
     let elf = crate::test_utils::asm_elf_bytes(ECREC_PROGRAM);
-    let format = range_block_format().unwrap();
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
     let previous = crate::block_whir::ECREC_TAMPER.with(|t| t.replace(tamper));
     let proved = prove_range_reference(
@@ -1876,7 +1876,7 @@ const SPLIT: crate::tables::fused_memory::MemoryFormat =
 fn bn254_calls_in_two_ranges_verify() {
     use crate::call_tables::CallTable;
     let elf = crate::test_utils::asm_elf_bytes("test_bn254_mul");
-    let format = range_block_format().unwrap();
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
     let labels = LABEL_FAULT.with(|f| f.replace(Some(LabelFault::ByPlace)));
     let proved = prove_range_reference(
@@ -2080,7 +2080,7 @@ const CALLS_PROGRAM: &str = "calls_in_two_ranges";
 /// owner otherwise (a range file's).
 fn calls_range_block(cut: usize, over: bool, by_place: bool) -> RangeBlock {
     let elf = crate::test_utils::asm_elf_bytes(CALLS_PROGRAM);
-    let format = range_block_format().unwrap();
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
     let previous = crate::block_whir::SHA256_COUNT_OVER.with(|o| o.replace(over));
     let labels = LABEL_FAULT.with(|f| f.replace(by_place.then_some(LabelFault::ByPlace)));
@@ -2123,7 +2123,7 @@ fn a_sha256_count_the_coordinator_passes_is_refused_by_the_verifiers() {
         balance: false,
         ..VerifierChecks::ALL
     };
-    let format = range_block_format().unwrap();
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     for cut in [9, 18] {
         let verdicts = |over: bool, checks: &[VerifierChecks]| {
             let (elf, base, map) = calls_range_block(cut, over, true);
@@ -2309,7 +2309,7 @@ fn calls_blocks_statements_programs_and_files_are_pinned() {
     }
     let elf = crate::test_utils::asm_elf_bytes(CALLS_PROGRAM);
     super::pin_process::check_pinned_calls_elf(&elf);
-    let format = range_block_format().unwrap();
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
     let mut observed = Vec::new();
     for cut in [9, 18] {
@@ -2451,7 +2451,7 @@ fn range_and_default_readers_refuse_other_versions_before_derivation() {
 fn a_join_with_either_format_pin_changed_is_refused() {
     use crate::tables::fused_memory::MemoryFormat;
     let f = fixture();
-    let new = range_block_format().unwrap();
+    let new = crate::block_whir::BlockFormat::DEFAULT;
     let proof = join_proof();
     let verdict = |format: &BlockFormat| {
         derive_join(&f.elf, format, f.base.statement(), &f.map, PROFILE, true).and_then(
@@ -2481,7 +2481,7 @@ fn a_join_with_either_format_pin_changed_is_refused() {
 fn a_join_derived_with_the_greedy_lean_tail_is_refused() {
     let f = fixture();
     let proof = join_proof();
-    let format = range_block_format().unwrap();
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
     let plan_with = |greedy: bool| {
         let mut plan = cluster_plan(
@@ -3283,7 +3283,7 @@ mod tcp {
         let path = std::env::var_os("LV_S5B_TOPOLOGY").unwrap();
         let topology = Topology::read(std::path::Path::new(&path)).unwrap();
         let id = std::env::var("LV_S5B_WORKER").unwrap().parse().unwrap();
-        let format = range_block_format().unwrap();
+        let format = crate::block_whir::BlockFormat::DEFAULT;
         let opts = crate::lfm::proof::block_base_options_under(&format.zf);
         serve(&topology, id, &opts, &format).unwrap();
     }

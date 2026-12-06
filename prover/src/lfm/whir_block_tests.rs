@@ -742,7 +742,7 @@ fn assert_estimate_heights(elf: &[u8], input: Vec<u8>) {
     let start = Instant::now();
     let estimate = estimate_layout(&guest, input.clone()).unwrap();
     println!("COUNT_SECONDS {:.3}", start.elapsed().as_secs_f64());
-    let format = super::levels::blake3_block_format().unwrap();
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     let (stamps, drained) = block_whir::trace_block_host_only(
         elf,
         &input,

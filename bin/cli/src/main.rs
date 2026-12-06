@@ -689,10 +689,9 @@ fn cmd_prove_block_levels(
     digest: bool,
     compression: Option<ProofCompression>,
 ) -> Result<(), String> {
-    use prover::lfm::levels::{check_default_block_words, prove_blake3_block_compression};
+    use prover::lfm::levels::prove_blake3_block_compression;
     use prover::lfm::levels_file::BlockLevelsFile;
 
-    check_default_block_words()?;
     let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
     let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
@@ -753,12 +752,9 @@ fn cmd_verify_block_levels(
     chain_config_hash: Option<ChainConfigHash>,
     expected: Option<ProofCompression>,
 ) -> Result<(), String> {
-    use prover::lfm::levels::{check_default_block_words, check_published_last_level_words};
     use prover::lfm::levels_file::{BlockLevelsFile, MAX_PUBLISHED_BYTES};
     use prover::lfm::verify_stamps;
 
-    check_default_block_words()?;
-    check_published_last_level_words()?;
     let read = Instant::now();
     let mut bytes = Vec::new();
     File::open(proof)
@@ -872,32 +868,20 @@ fn cmd_prove_block_base(
     eprintln!("{}", base_line(&format.zf.base));
     if format.zf.base == BaseFormat::B3_WHIR {
         eprintln!(
-            "BLOCK BASE FINAL POLY: {:?} ({} reads on, 9, off or 0)",
-            prover::block_whir::b3_base_final(),
-            prover::block_whir::B3_BASE_FINAL_ENV
+            "BLOCK BASE FINAL POLY: {:?}",
+            prover::block_whir::B3_BASE_FINAL
         );
+        eprintln!("BLOCK BASE CAP: {}", prover::block_whir::B3_BASE_CAP);
         eprintln!(
-            "BLOCK BASE CAP: {} ({} reads 3 to 8)",
-            prover::block_whir::b3_base_cap(),
-            prover::block_whir::B3_BASE_CAP_ENV
-        );
-        eprintln!(
-            "BLOCK BASE GROUP POLYS: {} ({} reads 4 or 3) · tag {}",
+            "BLOCK BASE GROUP POLYS: {} · tag {}",
             format.group_polys,
-            prover::block_whir::B3_BASE_GROUP_ENV,
             String::from_utf8_lossy(&prover::block_whir::block_format_tag(&format))
         );
         eprintln!(
-            "BLOCK BASE ROUNDS: {:?} ({} reads 0, fri, 1 or w3) · card drop {}",
-            format.b3_rounds,
-            prover::block_whir::B3_BASE_ROUNDS_ENV,
-            options.drop_levels
+            "BLOCK BASE ROUNDS: {:?} · card drop {}",
+            format.b3_rounds, options.drop_levels
         );
-        eprintln!(
-            "BLOCK BASE GKR LADDER: {:?} ({} reads 0, single, 1 or double)",
-            format.argue.ladder(),
-            prover::block_whir::B3_BASE_GKR_ENV
-        );
+        eprintln!("BLOCK BASE GKR LADDER: {:?}", format.argue.ladder());
     }
     eprintln!(
         "BLOCK BASE ONLY: base {:?} · group {:?} · blowup {} · leaves {:?} · trees {:?} · memory \

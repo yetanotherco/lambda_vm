@@ -1,17 +1,41 @@
-//! The default block pipeline pins its format, so both `prove` and
-//! `verify` refuse every format word in their environment
-//! (`prover::lfm::levels::default_block_refused_words`) by name, before they
-//! read a file. Both commands run the block's production posture.
+//! The default block pipeline reads its format from one constant
+//! (`BlockFormat::DEFAULT`): a retired format word is refused by name before
+//! either command reads a file, and a format word only the tests read moves
+//! nothing. Both commands run the block's production posture.
 
-use prover::lfm::{last_level::COMPRESSION_ENV, levels::default_block_refused_words};
+use prover::lfm::last_level::COMPRESSION_ENV;
 use std::process::Command;
 
-/// The CLI on the default pipeline, every refused word removed from its
+/// The format words a block command once read and this build reads nowhere:
+/// each is refused as a word this build does not read.
+const RETIRED: [&str; 8] = [
+    "LAMBDA_VM_B3_BASE_CAP",
+    "LAMBDA_VM_B3_BASE_FINAL",
+    "LAMBDA_VM_B3_BASE_GROUP",
+    "LAMBDA_VM_B3_BASE_ROUNDS",
+    "LAMBDA_VM_B3_BASE_GKR",
+    "LAMBDA_VM_WHIR_LEAF_QUERY",
+    "LAMBDA_VM_LFM_HASH_SPLIT",
+    "LAMBDA_VM_LAST_LEVEL_WIRE",
+];
+
+/// The format words only the prover's tests read (the process WHIR format's
+/// and the last level's): a production build reads none of them.
+const TEST_ONLY: [(&str, &str); 6] = [
+    ("LAMBDA_VM_ZF_WHIR_BLOWUP", "4"),
+    ("LAMBDA_VM_ZF_WHIR_STACK", "26"),
+    ("LAMBDA_VM_ZF_WHIR_GRIND_BITS", "20"),
+    ("LAMBDA_VM_LAST_LEVEL_BLOWUP", "8"),
+    ("LAMBDA_VM_LAST_LEVEL_SHRINK", "2"),
+    ("LAMBDA_VM_LAST_LEVEL_EVALUATED", "0"),
+];
+
+/// The CLI on the default pipeline, every word above removed from its
 /// environment and then `extra` set.
 fn run(args: &[&str], extra: &[(&str, &str)]) -> (bool, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cli"));
     cmd.args(args).env_remove(COMPRESSION_ENV);
-    for word in default_block_refused_words() {
+    for word in RETIRED.into_iter().chain(TEST_ONLY.map(|(word, _)| word)) {
         cmd.env_remove(word);
     }
     for (name, value) in extra {
@@ -25,7 +49,7 @@ fn run(args: &[&str], extra: &[(&str, &str)]) -> (bool, String) {
 }
 
 #[test]
-fn the_default_block_commands_refuse_every_format_word_by_name() {
+fn the_default_block_commands_refuse_retired_format_words_and_read_no_other() {
     let dir = tempfile::tempdir().expect("a scratch directory");
     let missing = dir.path().join("missing");
     let missing = missing.to_str().expect("a UTF-8 path");
@@ -35,8 +59,6 @@ fn the_default_block_commands_refuse_every_format_word_by_name() {
         ("prove", vec!["prove", missing, "-o", proof]),
         ("verify", vec!["verify", missing, missing]),
     ];
-    let words = default_block_refused_words();
-    assert!(words.len() >= 16, "{words:?}");
     for (name, args) in &commands {
         // No word set: the command goes on to read its file, which is missing.
         let (ok, stderr) = run(args, &[]);
@@ -45,16 +67,26 @@ fn the_default_block_commands_refuse_every_format_word_by_name() {
             stderr.contains("Failed to read"),
             "{name}: the file is read when no word is set\n{stderr}"
         );
-        for &word in &words {
+        for word in RETIRED {
             let (ok, stderr) = run(args, &[(word, "1")]);
             assert!(!ok, "{name} under {word}");
             assert!(
-                stderr.contains(word) && stderr.contains("the default block pins its format"),
+                stderr.contains(word) && stderr.contains("is not a word this build reads"),
                 "{name} under {word}: the refusal names it\n{stderr}"
             );
             assert!(
                 !stderr.contains("Failed to read"),
                 "{name} under {word}: refused before any file is read\n{stderr}"
+            );
+        }
+        // A test-only format word moves nothing: the command goes on to its
+        // file, as with no word set.
+        for (word, value) in TEST_ONLY {
+            let (ok, stderr) = run(args, &[(word, value)]);
+            assert!(!ok, "{name} under {word}: the missing file");
+            assert!(
+                stderr.contains("Failed to read"),
+                "{name} under {word}: the file is read\n{stderr}"
             );
         }
     }
@@ -179,16 +211,4 @@ fn the_compression_flag_overrides_the_prover_word_and_the_verifier_ignores_it() 
         !ok && stderr.contains("Failed to read block proof"),
         "{stderr}"
     );
-}
-
-#[test]
-fn verify_refuses_last_level_measurement_words() {
-    for (name, value) in [
-        ("LAMBDA_VM_LAST_LEVEL_BLOWUP", "8"),
-        ("LAMBDA_VM_LAST_LEVEL_SHRINK", "3"),
-        ("LAMBDA_VM_LAST_LEVEL_BLOWUP", ""),
-    ] {
-        let (ok, stderr) = run(&["verify", "missing", "missing"], &[(name, value)]);
-        assert!(!ok && stderr.contains(name), "{stderr}");
-    }
 }

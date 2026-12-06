@@ -249,13 +249,13 @@ fn the_frame_refuses_a_bitwise_table_off_its_fixed_height() {
 }
 
 /// Format knobs a verifier's process could carry, each off the default: the
-/// WHIR blowup, grind bits and folds, the leaves' query check and the leaves'
-/// share form.
+/// WHIR blowup, grind bits and folds, the leaves' query check (a retired word)
+/// and the leaves' share form.
 const OFF_DEFAULT: [(&str, &str); 5] = [
     (crate::zf_format::ENV_WHIR_BLOWUP, "4"),
     (crate::zf_format::ENV_WHIR_GRIND_BITS, "20"),
     (crate::zf_format::ENV_WHIR_FOLDS, "uniform4"),
-    (crate::lfm::whir_block::LEAF_QUERY_ENV, "v1"),
+    ("LAMBDA_VM_WHIR_LEAF_QUERY", "v1"),
     ("LFM_WHIR_SHARE_INVERSE", "0"),
 ];
 
@@ -311,7 +311,8 @@ fn the_pinned_presets_hold_under_an_environment_off_the_default() {
     assert_eq!(production.zf.whir_blowup, 4);
     assert_eq!(production.zf.whir_grind_bits, 20);
     assert_ne!(production.zf.whir_folds, ZfFormat::DEFAULT.whir_folds);
-    assert_eq!(production.leaf_query, LeafQuery::V1);
+    // The leaves' query word is retired: no process reads it.
+    assert_eq!(production.leaf_query, LeafQuery::Lean);
     assert!(!share_inverse());
     assert_eq!(
         production.memory,

@@ -113,7 +113,7 @@ fn dedup_tables<T: Clone>(
 /// as the prover. Keep only one window of the walk's records at a time,
 /// except for the compact ALU lists whose chunking precedes deduplication.
 pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, Error> {
-    let format = crate::lfm::levels::blake3_block_format().map_err(Error::Prover)?;
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     let options = BlockOptions::production();
     let max = &options.max_rows;
     let instructions =

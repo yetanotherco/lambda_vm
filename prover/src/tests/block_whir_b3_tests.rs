@@ -79,7 +79,7 @@ fn the_recursion_entry_points_refuse_a_base_only_process() {
         (
             cluster,
             "fn prove_range_compression_reference_unchecked",
-            "range_block_format()",
+            "BlockFormat::DEFAULT",
         ),
     ] {
         let body = source.split_once(entry).expect("the entry point").1;
@@ -254,138 +254,7 @@ fn a_blake3_base_commits_one_tree_a_run_and_refuses_its_tampers() {
     });
 }
 
-/// The BLAKE3 base's final-polynomial knob: unset and its two words are the
-/// base's width, its two others turn it off, and anything else is refused.
-#[test]
-fn the_blake3_base_final_knob_reads_its_words_and_refuses_the_rest() {
-    use crate::block_whir::{B3_BASE_FINAL_VARS, b3_base_final_setting};
-    use multilinear::whir_chain::FinalPoly;
-    let on = FinalPoly::Vars(B3_BASE_FINAL_VARS);
-    for (word, want) in [
-        (None, on),
-        (Some("on"), on),
-        (Some("9"), on),
-        (Some(" ON "), on),
-        (Some("off"), FinalPoly::Off),
-        (Some("0"), FinalPoly::Off),
-    ] {
-        assert_eq!(b3_base_final_setting(word), Ok(want), "{word:?}");
-    }
-    for word in ["", "1", "6", "10", "yes"] {
-        assert!(b3_base_final_setting(Some(word)).is_err(), "{word:?}");
-    }
-}
-
-/// The BLAKE3 base's group-size knob: unset and `4` are the base's four, `3`
-/// is Poseidon1's three, and anything else is refused.
-#[test]
-fn the_blake3_base_group_knob_reads_its_words_and_refuses_the_rest() {
-    use crate::block_whir::{B3_BASE_GROUP_POLYS, b3_base_group_setting};
-    assert_eq!(B3_BASE_GROUP_POLYS, 4);
-    for (word, want) in [(None, 4), (Some("4"), 4), (Some(" 4 "), 4), (Some("3"), 3)] {
-        assert_eq!(b3_base_group_setting(word), Ok(want), "{word:?}");
-    }
-    for word in ["", "2", "5", "four", "0"] {
-        assert!(b3_base_group_setting(Some(word)).is_err(), "{word:?}");
-    }
-}
-
-/// The BLAKE3 base's cap knob: unset is the base's 2^8, a height from 3 to 8
-/// is that height, and anything else is refused.
-#[test]
-fn the_blake3_base_cap_knob_reads_its_words_and_refuses_the_rest() {
-    use crate::block_whir::{B3_BASE_CAP, b3_base_cap, b3_base_cap_setting};
-    assert_eq!(b3_base_cap(), B3_BASE_CAP, "no test sets the knob");
-    assert_eq!(b3_base_cap_setting(None), Ok(8));
-    for c in 3u8..=8 {
-        assert_eq!(b3_base_cap_setting(Some(&c.to_string())), Ok(c));
-    }
-    assert_eq!(b3_base_cap_setting(Some(" 6 ")), Ok(6));
-    for word in ["", "2", "9", "0", "eight", "-1"] {
-        assert!(b3_base_cap_setting(Some(word)).is_err(), "{word:?}");
-    }
-}
-
 // ───────────────────────────── the WHIR round form ───────────────────────────
-
-/// The BLAKE3 base defaults to WHIR3 and still accepts the explicit FRI form.
-/// Other bases and the pinned tree verifier retain their round form.
-#[test]
-fn the_blake3_base_rounds_knob_reads_its_words_and_refuses_the_rest() {
-    use crate::block_whir::{B3Rounds, b3_base_rounds, b3_base_rounds_setting};
-    for (word, want) in [
-        (None, B3Rounds::WHIR3),
-        (Some("0"), B3Rounds::Fri),
-        (Some("fri"), B3Rounds::Fri),
-        (Some(" FRI "), B3Rounds::Fri),
-        (Some("1"), B3Rounds::WHIR3),
-        (Some("w3"), B3Rounds::WHIR3),
-        (Some(" W3 "), B3Rounds::WHIR3),
-    ] {
-        assert_eq!(b3_base_rounds_setting(word), Ok(want), "{word:?}");
-    }
-    for word in [
-        "", "2", "3", "on", "true", "whir", "w0", "w1", "w2", "w4", "w", "yes",
-    ] {
-        assert!(b3_base_rounds_setting(Some(word)).is_err(), "{word:?}");
-    }
-    assert_eq!(b3_base_rounds(), B3Rounds::WHIR3, "no test sets the knob");
-    assert_eq!(BlockFormat::pinned().b3_rounds, B3Rounds::Fri);
-    assert_eq!(BlockFormat::production().b3_rounds, B3Rounds::Fri);
-    assert_eq!(BlockFormat::base_production().b3_rounds, B3Rounds::WHIR3);
-    assert_eq!(B3Rounds::Fri.tag_word(), "");
-    assert_eq!(B3Rounds::WHIR3.tag_word(), "/W3/Cq");
-    assert_eq!(
-        B3Rounds::Whir {
-            shrink: 3,
-            caps_by_q: false
-        }
-        .tag_word(),
-        "/W3"
-    );
-}
-
-/// The BLAKE3 base's GKR ladder knob reads `0`/`single` and `1`/`double`
-/// (any case, trimmed), unset is the base's default, and every other word is
-/// refused. The BLAKE3 base's default is two tree layers a step; any other
-/// base's production format, and the pinned verifier's, argue one layer a
-/// step. No test sets the knob.
-#[test]
-fn the_blake3_base_gkr_knob_reads_its_words_and_refuses_the_rest() {
-    use crate::block_whir::{
-        B3_BASE_GKR_DEFAULT, b3_base_gkr, b3_base_gkr_setting, gkr_ladder_tag_word,
-    };
-    use multilinear::whir_chain::GkrLadder;
-    for (word, want) in [
-        (None, None),
-        (Some("0"), Some(GkrLadder::Single)),
-        (Some("single"), Some(GkrLadder::Single)),
-        (Some(" SINGLE "), Some(GkrLadder::Single)),
-        (Some("1"), Some(GkrLadder::Double)),
-        (Some("double"), Some(GkrLadder::Double)),
-        (Some(" Double\n"), Some(GkrLadder::Double)),
-    ] {
-        assert_eq!(b3_base_gkr_setting(word), Ok(want), "{word:?}");
-    }
-    for word in [
-        "", "2", "on", "off", "true", "yes", "l2", "two", "doubles", "0x1", "-1",
-    ] {
-        assert!(b3_base_gkr_setting(Some(word)).is_err(), "{word:?}");
-    }
-    assert_eq!(b3_base_gkr(), None, "no test sets the knob");
-    assert_eq!(
-        B3_BASE_GKR_DEFAULT,
-        GkrLadder::Double,
-        "the BLAKE3 base's default"
-    );
-    assert_eq!(BlockFormat::pinned().argue.ladder(), GkrLadder::Single);
-    assert_eq!(
-        BlockFormat::base_production().argue.ladder(),
-        GkrLadder::Double
-    );
-    assert_eq!(gkr_ladder_tag_word(GkrLadder::Single), "");
-    assert_eq!(gkr_ladder_tag_word(GkrLadder::Double), "/L2");
-}
 
 /// ★ The two-layer ladder is a format of its own: the statement tag ends
 /// `/L2` where today's ends without it (after the round form's word, under

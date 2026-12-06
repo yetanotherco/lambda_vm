@@ -28,7 +28,9 @@ type Shape = (usize, usize);
 /// `whir_grind=query`, `whir_grind_bits=18`); the five knobs at their off
 /// spellings give the legacy config. The stack reaches every layout
 /// through this config ([`stacks`], `CommittedTables::commit_grouped`), on the
-/// prover's side and the verifier's alike.
+/// prover's side and the verifier's alike. Tests only: production builds
+/// name their format ([`chain_config_under`]).
+#[cfg(test)]
 pub fn chain_config(shapes: &[Shape]) -> ChainConfig {
     chain_config_under(crate::zf_format::ZfFormat::global(), shapes)
 }

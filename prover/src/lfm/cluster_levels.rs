@@ -18,7 +18,7 @@ use super::{
         LastLevel, ProofCompression, TIGHT_WIRE_CODE, compression_file, compression_file_parts,
         encode_wrap, put_group_point_sets, take_group_point_sets, wrap_stream_setting,
     },
-    levels::{self, Level, LevelStop, check_process_format, is_last_level, level_rounds},
+    levels::{self, Level, LevelStop, is_last_level, level_rounds},
     merkle_cap::CapMux,
     proof::LfmFilled,
     whir_block::{
@@ -216,14 +216,6 @@ pub(crate) fn cluster_bounds(plan: &WhirBlockPlan) -> Result<ClusterBounds, Stri
             .collect(),
         join: bound(CLUSTER_JOIN_BOUND_TAG, None),
     })
-}
-
-/// The range coordinator, workers and verifier share the default BLAKE3 block format.
-pub fn range_block_format() -> Result<BlockFormat, String> {
-    levels::check_default_block_words()?;
-    levels::check_published_last_level_words()?;
-    check_process_format(LastLevel::pinned())?;
-    levels::blake3_block_format()
 }
 
 pub(crate) fn cluster_plan(
@@ -1420,7 +1412,7 @@ fn check_range_compression(
         map.num_leaves() + levels::MAX_LEVELS - 2,
     )?;
     lap.stamp("range decode leaf map and points");
-    let format = range_block_format()?;
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     let options = super::proof::block_base_options_under(&format.zf);
     lap.stamp("range format check");
     levels::refuse_a_panic(|| {
@@ -2604,7 +2596,7 @@ pub(crate) fn prove_cluster_block_compression_unchecked<'elf>(
     topology: &Topology,
     compression: ProofCompression,
 ) -> Result<UncheckedClusterFile<'elf>, String> {
-    let format = range_block_format()?;
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     #[cfg(not(test))]
     crate::zf_format::ZfFormat::install(format.zf)?;
     let opts = super::proof::block_base_options_under(&format.zf);
@@ -2767,7 +2759,7 @@ pub(crate) fn prove_range_compression_reference_unchecked<'elf>(
     compression: ProofCompression,
 ) -> Result<UncheckedClusterFile<'elf>, String> {
     crate::base_only::refuse_recursion()?;
-    let format = range_block_format()?;
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     #[cfg(not(test))]
     crate::zf_format::ZfFormat::install(format.zf)?;
     let opts = super::proof::block_base_options_under(&format.zf);
@@ -2836,7 +2828,7 @@ pub(crate) fn prove_range_compression_reference_unchecked<'elf>(
 #[cfg(all(test, feature = "cuda"))]
 fn assert_card_artifacts_match_host(elf: &[u8], statement: BlockStatement<'_>, map: &LeafMap) {
     let derive = |on_host| {
-        let format = range_block_format().unwrap();
+        let format = crate::block_whir::BlockFormat::DEFAULT;
         let (plan, leaves, join) = derive_join(
             elf,
             &format,

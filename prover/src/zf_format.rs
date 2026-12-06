@@ -381,8 +381,10 @@ impl ZfFormat {
         lfm_merge: true,
     };
 
-    /// The legacy format: every lever off. What all twelve knobs at their
-    /// OFF spellings select, and what the crypto crates' own defaults are.
+    /// Tests only: the legacy format, every lever off. What all twelve knobs
+    /// at their OFF spellings select, and what the crypto crates' own
+    /// defaults are.
+    #[cfg(test)]
     pub const LEGACY: Self = Self {
         cap: CapPolicy::Off,
         whir_cap: CapPolicy::Off,
@@ -407,7 +409,8 @@ impl ZfFormat {
     }
 
     /// True when every lever is off: the format proves exactly what the
-    /// prover proved before any lever existed.
+    /// prover proved before any lever existed. Tests only.
+    #[cfg(test)]
     pub fn is_legacy(&self) -> bool {
         self.cap.is_off()
             && self.whir_cap.is_off()
@@ -573,6 +576,8 @@ impl ZfFormat {
 
     /// [`from_lookup`](Self::from_lookup) over the process environment. A
     /// variable that is set but not valid Unicode is an error, not "unset".
+    /// Tests only: a production build reads no format word.
+    #[cfg(test)]
     pub fn from_env() -> Result<Self, String> {
         let non_unicode = std::cell::Cell::new(None);
         let format = Self::from_lookup(|name| match std::env::var(name) {
@@ -622,19 +627,34 @@ impl ZfFormat {
     /// or a lever this build does not implement — see the module header.
     pub fn global() -> &'static Self {
         PROCESS_FORMAT.get_or_init(|| {
-            let format = Self::from_env().unwrap_or_else(|e| {
-                // eprintln then abort rather than a panic: a configuration
-                // error at startup, and the operator needs the accepted
-                // values, not a backtrace through the prover.
-                eprintln!("ZF FORMAT: {e}");
-                std::process::abort()
-            });
+            let format = Self::uninstalled();
             if let Err(e) = format.check_implemented() {
                 eprintln!("{e}");
                 std::process::abort()
             }
             format.announce();
             format
+        })
+    }
+
+    /// The process format when no caller installed one: [`Self::DEFAULT`]. A
+    /// production build reads no format word.
+    #[cfg(not(test))]
+    fn uninstalled() -> Self {
+        Self::DEFAULT
+    }
+
+    /// Tests only: the process format when no caller installed one, from the
+    /// environment's format words ([`Self::from_env`]), so a test's child
+    /// process proves under the arm its words name.
+    #[cfg(test)]
+    fn uninstalled() -> Self {
+        Self::from_env().unwrap_or_else(|e| {
+            // eprintln then abort rather than a panic: a configuration
+            // error at startup, and the operator needs the accepted
+            // values, not a backtrace through the prover.
+            eprintln!("ZF FORMAT: {e}");
+            std::process::abort()
         })
     }
 

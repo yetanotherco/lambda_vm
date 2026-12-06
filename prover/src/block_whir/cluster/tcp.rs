@@ -5945,7 +5945,7 @@ mod repeat_tests {
     #[ignore = "GPU tier: a refused attempt stops the repeated worker"]
     fn refused_first_attempt_stops_worker() {
         let topology = topology("windows 2");
-        let format = cluster_levels::range_block_format().unwrap();
+        let format = crate::block_whir::BlockFormat::DEFAULT;
         let opts = crate::lfm::proof::block_base_options_under(&format.zf);
         std::thread::scope(|scope| {
             let worker =
@@ -5999,7 +5999,7 @@ mod repeat_tests {
     #[ignore = "GPU tier: replay an earlier input on a repeated worker"]
     fn repeated_worker_discards_an_earlier_attempt_frame() {
         let topology = topology("windows 2");
-        let format = cluster_levels::range_block_format().unwrap();
+        let format = crate::block_whir::BlockFormat::DEFAULT;
         let opts = crate::lfm::proof::block_base_options_under(&format.zf);
         let mut options = BlockOptions::production();
         options.window_log2 = Some(2);
@@ -6242,7 +6242,7 @@ mod tests {
 
     #[test]
     fn cluster_host_rejects_invalid_start_before_execution() {
-        let format = cluster_levels::range_block_format().unwrap();
+        let format = crate::block_whir::BlockFormat::DEFAULT;
         let opts = crate::lfm::proof::block_base_options_under(&format.zf);
         for (window, elf_len, want) in [
             (63, 1, "window_log2 exceeds worker limits"),
@@ -6351,7 +6351,7 @@ mod tests {
         .unwrap();
         drop(sockets);
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-        let format = cluster_levels::range_block_format().unwrap();
+        let format = crate::block_whir::BlockFormat::DEFAULT;
         let opts = crate::lfm::proof::block_base_options_under(&format.zf);
         let mut options = BlockOptions::production();
         options.max_rows = crate::MaxRowsConfig::small();

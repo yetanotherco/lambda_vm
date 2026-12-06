@@ -4414,9 +4414,8 @@ fn no_production_code_builds_weakened_verifier_checks() {
 /// ★ The published file's verifier derives its own plan, in a test GitHub CI
 /// runs. Read from the source, every function on the entry's path down to
 /// the plan and the level children, whitespace collapsed:
-/// - the entry (`verify_blake3_block_compression`) refuses the process's
-///   format words (`check_process_format`), derives its plan through
-///   `verifier_level_plan` under the packed cap check, and verifies the tight
+/// - the entry (`verify_blake3_block_compression`) derives its plan through
+///   `verifier_level_plan` under the packed cap check and verifies the tight
 ///   last proof through `verify_levels_with_points`;
 /// - each link of the path: `verifier_level_plan` calls
 ///   `verifier_level_plan_with`, which calls `level_plan_with(.., None, true,
@@ -4454,10 +4453,6 @@ fn the_levels_verifier_derives_its_plan_and_takes_none() {
     let links = [
         (
             "verify_blake3_block_compression",
-            "check_process_format(DEFAULT_BLOCK_LAST)?;",
-        ),
-        (
-            "verify_blake3_block_compression",
             "verifier_level_plan(elf, &format, statement, CapMux::Packed)?",
         ),
         (
@@ -4474,7 +4469,6 @@ fn the_levels_verifier_derives_its_plan_and_takes_none() {
         ("level_plan_with", "derive_blake3_with_share("),
         ("level_plan_with", "share_inverse, cap_mux, )"),
         ("child_of_build", "cap_mux: plan.cap_mux()"),
-        ("check_process_format", "check_format_knobs("),
     ];
     for (function, call) in links {
         assert!(
@@ -4538,103 +4532,6 @@ fn the_levels_verifier_derives_its_plan_and_takes_none() {
         );
     }
     assert!(!src.contains("\npub fn verify_levels"));
-}
-
-/// The scenarios [`the_levels_verifier_reads_no_knob_in_a_process_off_the_defaults`]
-/// runs in processes of their own: an environment, and its child test's name.
-const KNOB_CHILDREN: [(&str, &[(&str, &str)]); 6] = [
-    (
-        "cap",
-        &[
-            ("LAMBDA_VM_B3_BASE_CAP", "5"),
-            ("LAMBDA_VM_B3_BASE_GROUP", "3"),
-            ("LAMBDA_VM_B3_BASE_GKR", "single"),
-            ("LAMBDA_VM_LFM_HASH_SPLIT", "1"),
-        ],
-    ),
-    ("final", &[("LAMBDA_VM_B3_BASE_FINAL", "off")]),
-    (
-        "malformed",
-        &[
-            ("LAMBDA_VM_B3_BASE_CAP", "banana"),
-            ("LAMBDA_VM_B3_BASE_FINAL", "sometimes"),
-            ("LAMBDA_VM_LFM_HASH_SPLIT", "maybe"),
-        ],
-    ),
-    (
-        "last-level",
-        &[
-            ("LAMBDA_VM_LAST_LEVEL_EVALUATED", "0"),
-            ("LAMBDA_VM_LAST_LEVEL_FIRST_FOLD", "off"),
-            ("LAMBDA_VM_LAST_LEVEL_FINAL", "off"),
-        ],
-    ),
-    ("last-level-on", &[("LAMBDA_VM_LAST_LEVEL_EVALUATED", "1")]),
-    ("last-level-word", &[("LAMBDA_VM_LAST_LEVEL_FINAL", "5")]),
-];
-
-/// The public verifier keeps the pinned BLAKE3 format in each of the
-/// child processes, including when their environment knobs conflict.
-#[test]
-fn the_levels_verifier_reads_no_knob_in_a_process_off_the_defaults() {
-    let name = "lfm::levels_tests::the_levels_pins_hold_under_knobs_off_the_default";
-    for (scenario, env) in KNOB_CHILDREN {
-        let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
-            .args([
-                "--exact",
-                name,
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .envs(env.iter().copied())
-            .env("LEVELS_KNOB_SCENARIO", scenario)
-            .output()
-            .expect("the test binary runs");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            out.status.success() && stdout.contains("1 passed"),
-            "the child under the {scenario} knobs:\n{stdout}\n{stderr}"
-        );
-    }
-}
-
-#[test]
-#[ignore = "run in a process of its own by the_levels_verifier_reads_no_knob_in_a_process_off_the_defaults"]
-fn the_levels_pins_hold_under_knobs_off_the_default() {
-    use super::last_level::LastLevel;
-    use crate::block_whir::{B3_BASE_GKR_DEFAULT, B3_BASE_GROUP_POLYS, B3Rounds, BlockFormat};
-    use multilinear::whir_chain::GroupFold;
-    let scenario = std::env::var("LEVELS_KNOB_SCENARIO").expect("run by its parent");
-    let plain = BlockFormat::pinned_with(GroupFold::Indexed);
-    let pinned = super::levels::pin_family(plain, B3Rounds::Fri).expect("the pin");
-    let check = super::levels::check_process_format_for_tests;
-    let expected = match scenario.as_str() {
-        "cap" => {
-            assert_eq!(crate::block_whir::b3_base_group_polys(), 3, "the knob took");
-            assert_eq!(pinned.group_polys, B3_BASE_GROUP_POLYS);
-            assert_eq!(pinned.argue, plain.argue.with_ladder(B3_BASE_GKR_DEFAULT));
-            "LAMBDA_VM_B3_BASE_CAP"
-        }
-        "malformed" => "LAMBDA_VM_B3_BASE_CAP",
-        "final" => "LAMBDA_VM_B3_BASE_FINAL",
-        "last-level" => {
-            let named = super::last_level::last_level().expect("the knobs read");
-            assert_eq!(named, LastLevel::OFF);
-            super::levels::check_last_level_knobs(named, named).expect("the named format");
-            "the process asks for the last level"
-        }
-        "last-level-on" => {
-            assert_eq!(super::last_level::last_level(), Ok(LastLevel::ON));
-            check().expect("the pinned BLAKE3 format");
-            return;
-        }
-        "last-level-word" => "LAMBDA_VM_LAST_LEVEL_FINAL",
-        other => panic!("no scenario {other}"),
-    };
-    let refused = check().expect_err("the process does not match the pinned format");
-    assert!(refused.contains(expected), "{scenario}: {refused}");
 }
 
 #[test]
@@ -4748,12 +4645,11 @@ fn two_compact_blake3_levels_verify_at_test_security() {
 fn the_wrap_checks_each_digest_and_streams_level_three() {
     use super::last_level::ProofCompression;
     use super::levels::{
-        blake3_block_format, prove_block_levels_format, verifier_level_plan,
-        verify_levels_with_digests,
+        prove_block_levels_format, verifier_level_plan, verify_levels_with_digests,
     };
     use super::merkle_cap::CapMux;
 
-    let format = blake3_block_format().expect("default base config");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     let mode = ProofCompression::Three;
     let last = mode.last();
     let fixture = std::env::var_os("LAMBDA_VM_TEST_WRAP_INPUT");

@@ -70,37 +70,6 @@ use super::whir_table::{TableProofWires, TableShape, table_verify_cost};
 use super::whir_transcript::{SpongeEntry, WhirTranscript};
 use super::word::{LfmWord, base_word};
 
-/// [`leaf_query_from_env`]'s knob: unset or `lean` is [`LeafQuery::Lean`] (the
-/// default), `v1` is [`LeafQuery::V1`].
-pub const LEAF_QUERY_ENV: &str = "LAMBDA_VM_WHIR_LEAF_QUERY";
-
-/// A value of [`LEAF_QUERY_ENV`]: unset or empty is the default
-/// ([`LeafQuery::Lean`]); `lean` is [`LeafQuery::Lean`], `v1` is
-/// [`LeafQuery::V1`]; anything else is an error.
-pub fn leaf_query_setting(value: Option<&str>) -> Result<LeafQuery, String> {
-    match value.map(str::trim) {
-        None | Some("") => Ok(LeafQuery::default()),
-        Some("v1") => Ok(LeafQuery::V1),
-        Some("lean") => Ok(LeafQuery::Lean),
-        Some(v) => Err(format!(
-            "{LEAF_QUERY_ENV} must be `v1` or `lean`, got `{v}`"
-        )),
-    }
-}
-
-/// The environment's leaf query check ([`LEAF_QUERY_ENV`]). A format knob: the
-/// block's verifier must be given the same one.
-pub fn leaf_query_from_env() -> Result<LeafQuery, String> {
-    leaf_query_setting(std::env::var(LEAF_QUERY_ENV).ok().as_deref())
-}
-
-/// [`leaf_query_from_env`], read once per process: what
-/// [`BlockFormat::production`] holds.
-pub(crate) fn process_leaf_query() -> LeafQuery {
-    static QUERY: std::sync::OnceLock<LeafQuery> = std::sync::OnceLock::new();
-    *QUERY.get_or_init(|| leaf_query_from_env().unwrap_or_else(|e| panic!("{e}")))
-}
-
 /// The leaf that subtracts the COMMIT-bus target.
 pub const CARRIER: usize = 0;
 

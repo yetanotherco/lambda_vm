@@ -2360,7 +2360,7 @@ fn the_pinned_blake3_local_leaf_is_pinned_without_a_proof() {
 /// every word chip, a local group, two zero pages and a private page.
 pub(crate) fn default_level_1_fixture_plan() -> WhirBlockPlan {
     let (elf, owned) = default_level_1_fixture_statement();
-    let format = super::super::levels::blake3_block_format().expect("the default format");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     super::super::levels::verifier_level_plan(
         elf,
         &format,
@@ -2375,7 +2375,7 @@ pub(crate) fn default_level_1_fixture_plan() -> WhirBlockPlan {
 /// chips), two zero pages and a private page.
 pub(crate) fn small_words_default_plan() -> WhirBlockPlan {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let format = super::super::levels::blake3_block_format().expect("the default format");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let owned = mix_statement(elf, &opts, &format, SMALL_WORDS, 2, 1);
     super::super::levels::verifier_level_plan(
@@ -2392,7 +2392,7 @@ pub(crate) fn small_words_default_plan() -> WhirBlockPlan {
 /// own.
 pub(crate) fn several_groups_default_plan() -> WhirBlockPlan {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let format = super::super::levels::blake3_block_format().expect("the default format");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_WORDS.to_vec();
     let cpus: &[(usize, usize)] = &[(1 << 12, 4)];
@@ -2412,7 +2412,7 @@ pub(crate) fn several_groups_default_plan() -> WhirBlockPlan {
 /// [`default_level_1_fixture_plan`]'s ELF and statement.
 pub(crate) fn default_level_1_fixture_statement() -> (&'static [u8], OwnedBlockStatement) {
     let elf: &'static [u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let format = super::super::levels::blake3_block_format().expect("the default format");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let one: &[(usize, usize)] = &[(1 << 4, 1)];
     let rnd: &[(usize, usize)] = &[(1 << 8, 1)];
@@ -2489,7 +2489,7 @@ fn the_census_cuts_level_1_at_its_front_and_each_group() {
 fn the_default_blocks_level_1_program_with_the_word_chips_is_pinned() {
     use super::local_faults::{self, Fault as LocalFault};
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let format = super::super::levels::blake3_block_format().expect("the default format");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     assert!(format.local_lookups(), "the default argues local lookups");
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let one: &[(usize, usize)] = &[(1 << 4, 1)];
@@ -2602,7 +2602,7 @@ fn the_default_blocks_level_1_program_with_the_word_chips_is_pinned() {
 fn the_default_blocks_level_1_program_with_the_sha256_tables_is_pinned() {
     use crate::call_tables::{CallTable, sha256_tables};
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let format = super::super::levels::blake3_block_format().expect("the default format");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let calls = sha256_tables(1);
     assert_eq!(
@@ -2711,7 +2711,7 @@ fn the_default_blocks_level_1_program_with_the_sha256_tables_is_pinned() {
 fn the_default_blocks_level_1_program_with_the_arithmetic_tables_is_pinned() {
     use crate::call_tables::CallTable;
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let format = super::super::levels::blake3_block_format().expect("the default format");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let calls = [
         (CallTable::Arith256, 1),
@@ -2793,7 +2793,7 @@ fn the_default_blocks_level_1_program_with_the_arithmetic_tables_is_pinned() {
 fn the_default_blocks_level_1_program_with_the_field_tables_is_pinned() {
     use crate::call_tables::CallTable;
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let format = super::super::levels::blake3_block_format().expect("the default format");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let calls = [
         (CallTable::Fp381, 1),
@@ -2875,7 +2875,7 @@ fn level_1_digest_with_calls(
     calls: &[(crate::call_tables::CallTable, usize)],
 ) -> (Vec<[u64; 2]>, Vec<String>, String, usize) {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let format = super::super::levels::blake3_block_format().expect("the default format");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let four: &[(usize, usize)] = &[(1 << 2, 1)];
     let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_WORDS.to_vec();

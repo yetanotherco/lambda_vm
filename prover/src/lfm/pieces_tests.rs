@@ -959,9 +959,7 @@ fn the_count_pass_is_the_same_on_any_number_of_threads() {
 #[test]
 fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
     use super::levels::test_hooks::{self, PiecesFault};
-    use super::levels::{
-        blake3_block_format, refuse_a_panic, verifier_level_plan, verify_levels_digested,
-    };
+    use super::levels::{refuse_a_panic, verifier_level_plan, verify_levels_digested};
     let w = whole_level1(31);
     let (elf, statement) = super::whir_block::words_tests::default_level_1_fixture_statement();
     let entries: Vec<super::wlfm::DigestedTable<'_>> = w
@@ -999,7 +997,7 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
         commit_ood: Vec::new(),
         public_words: words,
     };
-    let format = blake3_block_format().expect("the default format");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     let verify = |points: &[Vec<FEE>]| -> (String, Vec<String>) {
         let (verdict, stamps) = super::verify_stamps::record(|| {
             refuse_a_panic(|| {

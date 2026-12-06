@@ -1,9 +1,11 @@
 //! Settings shared by block proving entry points and the levels harnesses.
 
+#[cfg(test)]
 use multilinear::whir_chain::GroupFold;
 
-use super::whir_block::leaf_query_from_env;
+#[cfg(test)]
 use crate::block_whir::{self, BlockFormat, BlockOptions};
+#[cfg(test)]
 use crate::tables::fused_memory::MemoryFormat;
 
 /// The `BLOCK BASE:` line: the base hash the format names, the block path's
@@ -12,7 +14,9 @@ pub fn base_line(base: &stark::proof::options::BaseFormat) -> String {
     format!("BLOCK BASE: {:?}", base.hash)
 }
 
-/// The block base format and prover options selected by the environment.
+/// Tests only: a fixture format and the prover options' knobs from the
+/// environment (the product's format is [`BlockFormat::DEFAULT`]).
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub struct BlockSettings {
     pub format: BlockFormat,
@@ -20,10 +24,12 @@ pub struct BlockSettings {
 }
 
 /// A count knob: unset is `None`; anything but a count is an error.
+#[cfg(test)]
 fn count_knob(name: &str) -> Result<Option<usize>, String> {
     math::env_word::number_word(name, math::env_word::read(name).as_deref())
 }
 
+#[cfg(test)]
 impl BlockSettings {
     /// The production format (its group, memory, registers and the rest
     /// fixed) and the prover options' knobs from the environment. A value a
@@ -33,7 +39,6 @@ impl BlockSettings {
     }
 
     /// The standalone BLAKE3 base's tunable format, for the base harnesses.
-    #[cfg(test)]
     pub(crate) fn from_env_for_base() -> Result<Self, String> {
         Self::from_env_with_defaults(BlockFormat::base_production(), false)
     }
@@ -59,7 +64,7 @@ impl BlockSettings {
             BlockFormat::pinned().memory
         };
         let format = BlockFormat {
-            leaf_query: leaf_query_from_env()?,
+            leaf_query: crate::lfm::whir_chain::LeafQuery::Lean,
             group: GroupFold::Indexed,
             memw_aligned: BlockFormat::pinned().memw_aligned,
             ecdas: BlockFormat::pinned().ecdas,

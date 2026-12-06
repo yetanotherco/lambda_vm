@@ -181,42 +181,6 @@ impl Default for BaluChunking {
     }
 }
 
-/// The retired `LFM_HASH` split's default. The table is gone (no W-LFM program
-/// has a hash row); the word stays only so the levels' format check refuses it
-/// set, until the format words go.
-pub const HASH_SPLIT_DEFAULT: bool = false;
-
-/// `LAMBDA_VM_LFM_HASH_SPLIT`: a switch; unset is [`HASH_SPLIT_DEFAULT`].
-/// Anything else stops the run.
-pub const HASH_SPLIT_ENV: &str = "LAMBDA_VM_LFM_HASH_SPLIT";
-
-/// [`HASH_SPLIT_ENV`]'s reading of a raw value (a switch,
-/// [`math::env_word::switch_word`]); anything else stops the run.
-pub fn hash_split_setting(raw: Option<&str>) -> bool {
-    math::env_word::switch_word(HASH_SPLIT_ENV, raw)
-        .unwrap_or_else(|why| panic!("{why}"))
-        .unwrap_or(HASH_SPLIT_DEFAULT)
-}
-
-/// [`HASH_SPLIT_ENV`] as this process reads it. Read once; the setting is
-/// named on stderr either way.
-pub fn hash_split_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let raw = std::env::var(HASH_SPLIT_ENV).ok();
-        let on = hash_split_setting(raw.as_deref());
-        let source = match raw.as_deref().map(str::trim) {
-            Some(v) if !v.is_empty() => HASH_SPLIT_ENV,
-            _ => "the pipeline default",
-        };
-        super::airs::announce(&format!(
-            "LFM HASH SPLIT: {} ({source})",
-            if on { "on" } else { "off" }
-        ));
-        on
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

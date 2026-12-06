@@ -503,6 +503,8 @@ pub(crate) fn expected_public_balance(
     )
 }
 
+/// Tests only: [`aggregation_wrap_options_under`] the process format.
+#[cfg(test)]
 pub fn aggregation_wrap_options() -> ProofOptions {
     aggregation_wrap_options_under(crate::zf_format::ZfFormat::global())
 }
@@ -528,8 +530,9 @@ pub const LFM_QUERIES: usize = 112;
 /// The STARK block's base-epoch options: the blowup-4 preset the production
 /// tree proves its epochs under, with the process's
 /// [`ZfFormat`](crate::zf_format::ZfFormat) stamped on — a PRODUCTION FORMAT
-/// SITE, like [`aggregation_wrap_options`].
-///
+/// SITE. Tests only: production builds name their format
+/// ([`block_base_options_under`]).
+#[cfg(test)]
 pub fn block_base_options() -> ProofOptions {
     block_base_options_under(crate::zf_format::ZfFormat::global())
 }

@@ -17,7 +17,7 @@ fn two_leaf_program_ids_are_pinned_at_the_production_posture() {
     }
     let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
     pin_process::check_pinned_elf(&elf);
-    let format = range_block_format().unwrap();
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let mut options = super::super::whir_block_tests::small_block_options();
     options.window_log2 = Some(2);

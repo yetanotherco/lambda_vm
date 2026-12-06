@@ -24,8 +24,20 @@ const NOT_WORDS: &[&str] = &[
     "LFM_XALU",
 ];
 
-/// Unregistered words a test names on purpose, to show they refuse.
-const REFUSED_EXAMPLES: &[&str] = &["LAMBDA_VM_BLOCK_SPILL_TARGET_GIB", "BLOCK_WHIR_BASE"];
+/// Unregistered words a test names on purpose, to show they refuse: among
+/// them the format words the block once read (the CLI's test).
+const REFUSED_EXAMPLES: &[&str] = &[
+    "LAMBDA_VM_BLOCK_SPILL_TARGET_GIB",
+    "BLOCK_WHIR_BASE",
+    "LAMBDA_VM_B3_BASE_CAP",
+    "LAMBDA_VM_B3_BASE_FINAL",
+    "LAMBDA_VM_B3_BASE_GKR",
+    "LAMBDA_VM_B3_BASE_GROUP",
+    "LAMBDA_VM_B3_BASE_ROUNDS",
+    "LAMBDA_VM_LAST_LEVEL_WIRE",
+    "LAMBDA_VM_LFM_HASH_SPLIT",
+    "LAMBDA_VM_WHIR_LEAF_QUERY",
+];
 
 #[test]
 fn the_registry_is_sorted_unique_and_documented() {

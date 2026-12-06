@@ -533,11 +533,14 @@ fn wlfm_config_first(
     if let Some(bits) = grind {
         zf.whir_grind_bits = bits;
     }
-    let format = crate::block_whir::BlockFormat {
-        zf,
-        ..crate::block_whir::BlockFormat::pinned()
-    };
-    let mut config = format.group_chain_config(shapes);
+    // The levels' chains: the WHIR format's, one batched argue a group on
+    // the one-layer ladder, one chain a run of a group's polynomials, the
+    // format's round-0 leaf order and trees.
+    let mut config = crate::multilinear_prove::chain_config_under(&zf, shapes);
+    config.format.argue = multilinear::whir_chain::ArgueFormat::BATCHED;
+    config.format.group = multilinear::whir_chain::GroupFold::Indexed;
+    config.format.leaves = zf.whir_leaves;
+    config.format.round0 = zf.whir_trees;
     #[cfg(test)]
     {
         config = test_format::apply_driver_options(config);

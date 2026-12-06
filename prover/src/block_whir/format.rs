@@ -415,8 +415,8 @@ pub fn checked_base_only(base: &BaseFormat) -> Result<(), Error> {
 pub fn block_statement_tag(_: &BaseFormat) -> Vec<u8> {
     let mut tag = block_tag_prefix().to_vec();
     tag.extend_from_slice(B3_BASE_TAG_SUFFIX);
-    tag.extend_from_slice(format!("/C{}", b3_base_cap()).as_bytes());
-    let final_vars = match b3_base_final() {
+    tag.extend_from_slice(format!("/C{B3_BASE_CAP}").as_bytes());
+    let final_vars = match B3_BASE_FINAL {
         FinalPoly::Off => 0,
         FinalPoly::Vars(v) => v,
     };
@@ -464,105 +464,22 @@ pub const B3_BASE_TAG_SUFFIX: &[u8] = b"/B3R7";
 /// proof carries the cap's nodes (≈ 8 KB a tree).
 pub const B3_BASE_CAP: u8 = 8;
 
-/// The knob that proves and verifies the BLAKE3 base at another binary cap
-/// height than [`B3_BASE_CAP`] (a measurement: the cap's in-guest mux is
-/// `2^c − 1` `Select` rows a digest word an opening, so the recursion's cells
-/// and its compressions move in opposite directions with `c`). Both sides of
-/// one process read it, and the tag names it: see [`b3_base_cap_setting`].
-pub const B3_BASE_CAP_ENV: &str = "LAMBDA_VM_B3_BASE_CAP";
-
-/// [`B3_BASE_CAP_ENV`]'s value: unset is [`B3_BASE_CAP`] (the base's format);
-/// a height `3` to `8` is that height. Anything else is refused.
-pub fn b3_base_cap_setting(value: Option<&str>) -> Result<u8, String> {
-    match value.map(str::trim) {
-        None => Ok(B3_BASE_CAP),
-        Some(v) => match v.parse::<u8>() {
-            Ok(c @ 3..=8) => Ok(c),
-            _ => Err(format!(
-                "{B3_BASE_CAP_ENV}={v:?}: expected a height from 3 to 8"
-            )),
-        },
-    }
-}
-
-/// The BLAKE3 base's binary cap height in this process
-/// ([`b3_base_cap_setting`] of [`B3_BASE_CAP_ENV`]), read once; a refused
-/// value aborts the process at its first read, as [`b3_base_final`] does.
-pub fn b3_base_cap() -> u8 {
-    static CAP: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        let value = match std::env::var(B3_BASE_CAP_ENV) {
-            Ok(v) => Some(v),
-            Err(std::env::VarError::NotPresent) => None,
-            Err(std::env::VarError::NotUnicode(v)) => {
-                eprintln!("{B3_BASE_CAP_ENV}={v:?}: expected a height from 3 to 8");
-                std::process::abort()
-            }
-        };
-        b3_base_cap_setting(value.as_deref()).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::abort()
-        })
-    })
-}
-
 /// The 7-round BLAKE3 base's final polynomial: each chain stops committing at
 /// the first round past round 0, short of the last, after which at most `9`
 /// variables remain (`ChainConfig::final_round`; round 3 of a `2^27` stack's
 /// `[6, 4, 4, 4, 4, 4, 1]`). That round sends the folded polynomial's `2^9`
 /// values, checks its queries against their encoding, and the rounds after it
-/// are sumchecks alone. A verifier-side constant (the base's
-/// [`b3_base_final`] unless [`B3_BASE_FINAL_ENV`] says otherwise), named in the
-/// statement tag ([`block_statement_tag`]).
+/// are sumchecks alone. A verifier-side constant ([`B3_BASE_FINAL`]), named in
+/// the statement tag ([`block_statement_tag`]).
 ///
 /// ★ Why: the recursion's leaf opens no successor at the final round and no
 /// tree after it, for `2^9` values absorbed once and their encoding a query
 /// (`lfm::whir_chain::emit_final_poly_phase`).
 pub const B3_BASE_FINAL_VARS: u8 = 9;
 
-/// The knob that proves and verifies the BLAKE3 base's chains with or without
-/// their final polynomial (a measurement of what it costs the base; both sides
-/// of one process read it, and the tag names it): see [`b3_base_final_setting`].
-pub const B3_BASE_FINAL_ENV: &str = "LAMBDA_VM_B3_BASE_FINAL";
-
-/// [`B3_BASE_FINAL_ENV`]'s value: unset, `on` or `9` is [`FinalPoly::Vars`] at
-/// [`B3_BASE_FINAL_VARS`] (the base's format); `0` or `off` is
-/// [`FinalPoly::Off`], every round committed. Anything else is refused.
-pub fn b3_base_final_setting(value: Option<&str>) -> Result<FinalPoly, String> {
-    let on = FinalPoly::Vars(B3_BASE_FINAL_VARS);
-    match value.map(|v| v.trim().to_ascii_lowercase()) {
-        None => Ok(on),
-        Some(v) => match v.as_str() {
-            "on" | "9" => Ok(on),
-            "0" | "off" => Ok(FinalPoly::Off),
-            other => Err(format!(
-                "{B3_BASE_FINAL_ENV}={other:?}: expected on, 9, off or 0"
-            )),
-        },
-    }
-}
-
-/// The BLAKE3 base's final polynomial in this process ([`b3_base_final_setting`]
-/// of [`B3_BASE_FINAL_ENV`]), read once. A value it refuses aborts the process
-/// at its first read, as the process format does (`ZfFormat::global`): a
-/// configuration error, before anything is proved or verified.
-pub fn b3_base_final() -> FinalPoly {
-    static FINAL: std::sync::OnceLock<FinalPoly> = std::sync::OnceLock::new();
-    *FINAL.get_or_init(|| {
-        let value = match std::env::var(B3_BASE_FINAL_ENV) {
-            Ok(v) => Some(v),
-            Err(std::env::VarError::NotPresent) => None,
-            Err(std::env::VarError::NotUnicode(v)) => {
-                eprintln!("{B3_BASE_FINAL_ENV}={v:?}: expected on, 9, off or 0");
-                std::process::abort()
-            }
-        };
-        b3_base_final_setting(value.as_deref()).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::abort()
-        })
-    })
-}
+/// The 7-round BLAKE3 base's final polynomial, [`B3_BASE_FINAL_VARS`]
+/// variables at most.
+pub const B3_BASE_FINAL: FinalPoly = FinalPoly::Vars(B3_BASE_FINAL_VARS);
 
 /// How this process's WHIR final rounds read their message so far,
 /// `(host, one copy off a card, per point)`
@@ -576,49 +493,10 @@ pub fn final_message_reads() -> (usize, usize, usize) {
 /// group (Poseidon1's is [`BLOCK_GROUP_POLYS`], three). A quarter fewer
 /// groups for the recursion to verify, each a run of four polynomials in one
 /// chain: about 10.7 k compressions a polynomial against 13.7 k in a run of
-/// three at the binary default cap (by closed form). The production format's
-/// ([`BlockFormat::production`] under the BLAKE3 base, the base's
-/// [`b3_base_group_polys`] unless [`B3_BASE_GROUP_ENV`] says otherwise); the
-/// statement tag names a BLAKE3 format's group size ([`block_format_tag`]).
+/// three at the binary default cap (by closed form). The default format's
+/// ([`BlockFormat::DEFAULT`]); the statement tag names a BLAKE3 format's group
+/// size ([`block_format_tag`]).
 pub const B3_BASE_GROUP_POLYS: usize = 4;
-
-/// The knob that proves and verifies the BLAKE3 base at three polynomials a
-/// group instead of [`B3_BASE_GROUP_POLYS`] (a measurement of what four cost
-/// the base; both sides of one process read it, and the tag names it): see
-/// [`b3_base_group_setting`].
-pub const B3_BASE_GROUP_ENV: &str = "LAMBDA_VM_B3_BASE_GROUP";
-
-/// [`B3_BASE_GROUP_ENV`]'s value: unset or `4` is [`B3_BASE_GROUP_POLYS`]
-/// (the base's format); `3` is Poseidon1's group size. Anything else is
-/// refused.
-pub fn b3_base_group_setting(value: Option<&str>) -> Result<usize, String> {
-    match value.map(str::trim) {
-        None | Some("4") => Ok(B3_BASE_GROUP_POLYS),
-        Some("3") => Ok(3),
-        Some(other) => Err(format!("{B3_BASE_GROUP_ENV}={other:?}: expected 4 or 3")),
-    }
-}
-
-/// The BLAKE3 base's group size in this process ([`b3_base_group_setting`]
-/// of [`B3_BASE_GROUP_ENV`]), read once; a refused value aborts the process
-/// at its first read, as [`b3_base_final`] does.
-pub fn b3_base_group_polys() -> usize {
-    static GROUP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *GROUP.get_or_init(|| {
-        let value = match std::env::var(B3_BASE_GROUP_ENV) {
-            Ok(v) => Some(v),
-            Err(std::env::VarError::NotPresent) => None,
-            Err(std::env::VarError::NotUnicode(v)) => {
-                eprintln!("{B3_BASE_GROUP_ENV}={v:?}: expected 4 or 3");
-                std::process::abort()
-            }
-        };
-        b3_base_group_setting(value.as_deref()).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::abort()
-        })
-    })
-}
 
 /// How the 7-round BLAKE3 base's chains check the successors they commit
 /// ([`BlockFormat::b3_rounds`]).
@@ -635,17 +513,15 @@ pub fn b3_base_group_polys() -> usize {
 /// every tree.
 ///
 /// ★ A FORMAT VALUE. The prover and the verifier of one block take it from
-/// their [`BlockFormat`] (production: [`b3_base_rounds`], the base's knob,
-/// unset the round form [`B3Rounds::WHIR3`]; the CLI's default block:
-/// [`B3Rounds::WHIR3`], a constant); it reaches the proof through the chains'
+/// their [`BlockFormat`] (the default block's: [`B3Rounds::WHIR3`], a
+/// constant); it reaches the proof through the chains'
 /// config ([`BlockFormat::chain_config`], bound by the fold word) and the
 /// statement tag (`/W<shrink>` and the cap rule, `/Cq` for caps by Q, both
 /// from [`B3Rounds::tag_word`], [`block_format_tag`]). Never read from a
 /// proof. The BLAKE3 base's alone: a Poseidon1 format's chains are `Fri`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum B3Rounds {
-    /// Every query opens the successor: the form before the round form, and
-    /// its rollback (`LAMBDA_VM_B3_BASE_ROUNDS=fri`).
+    /// Every query opens the successor: the form before the round form.
     #[default]
     Fri,
     /// The WHIR round form at this shrink (1 to 3); each tree's cap by its
@@ -691,101 +567,10 @@ pub const B3_ROUND_FORM_STACK_BOUND: usize = 27;
 const _: () = assert!(B3_ROUND_FORM_STACK_BOUND >= BLOCK_MAX_TABLE_VARS);
 const _: () = assert!(B3_ROUND_FORM_STACK_BOUND >= multilinear::whir_chain::StackVars::WIDEST);
 
-/// The knob that proves and verifies the BLAKE3 base under the WHIR round
-/// form ([`B3Rounds`]); both sides of one process read it, and the tag names
-/// it: see [`b3_base_rounds_setting`]. Read here, never by the format module
-/// (`zf_format`), whose knobs a pinned verifier refuses.
-pub const B3_BASE_ROUNDS_ENV: &str = "LAMBDA_VM_B3_BASE_ROUNDS";
-
-/// [`B3_BASE_ROUNDS_ENV`]'s value: unset, `1` or `w3` is [`B3Rounds::WHIR3`]
-/// (shrink 3, caps by Q); `0` or `fri` selects [`B3Rounds::Fri`].
-pub fn b3_base_rounds_setting(value: Option<&str>) -> Result<B3Rounds, String> {
-    match value.map(|v| v.trim().to_ascii_lowercase()) {
-        None => Ok(B3Rounds::WHIR3),
-        Some(v) => match v.as_str() {
-            "0" | "fri" => Ok(B3Rounds::Fri),
-            "1" | "w3" => Ok(B3Rounds::WHIR3),
-            other => Err(format!(
-                "{B3_BASE_ROUNDS_ENV}={other:?}: expected 0, fri, 1 or w3"
-            )),
-        },
-    }
-}
-
-/// The BLAKE3 base's round form in this process ([`b3_base_rounds_setting`]
-/// of [`B3_BASE_ROUNDS_ENV`]), read once; a refused value aborts the process
-/// at its first read, as [`b3_base_final`] does.
-pub fn b3_base_rounds() -> B3Rounds {
-    b3_base_rounds_override().unwrap_or(B3Rounds::WHIR3)
-}
-
-fn b3_base_rounds_override() -> Option<B3Rounds> {
-    static ROUNDS: std::sync::OnceLock<Option<B3Rounds>> = std::sync::OnceLock::new();
-    *ROUNDS.get_or_init(|| {
-        let value = match std::env::var(B3_BASE_ROUNDS_ENV) {
-            Ok(v) => v,
-            Err(std::env::VarError::NotPresent) => return None,
-            Err(std::env::VarError::NotUnicode(v)) => {
-                eprintln!("{B3_BASE_ROUNDS_ENV}={v:?}: expected 0, fri, 1 or w3");
-                std::process::abort()
-            }
-        };
-        Some(b3_base_rounds_setting(Some(&value)).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::abort()
-        }))
-    })
-}
-
-/// The knob that chooses the GKR ladder of the BLAKE3 base's batched argues:
-/// one tree layer a step ([`GkrLadder::Single`]) or two
-/// ([`GkrLadder::Double`]: each step proves a tree layer against its
-/// grandchildren). Both sides of one process read it, and the tag names a
-/// two-layer ladder: see [`b3_base_gkr_setting`]. Read here, never by the
-/// format module (`zf_format`), whose knobs a pinned verifier refuses.
-pub const B3_BASE_GKR_ENV: &str = "LAMBDA_VM_B3_BASE_GKR";
-
-/// The BLAKE3 base's GKR ladder when [`B3_BASE_GKR_ENV`] is unset: two tree
-/// layers a step. Any other base argues one layer a step.
+/// The BLAKE3 base's GKR ladder: two tree layers a step (each step proves a
+/// tree layer against its grandchildren). Any other base argues one layer a
+/// step.
 pub const B3_BASE_GKR_DEFAULT: GkrLadder = GkrLadder::Double;
-
-/// [`B3_BASE_GKR_ENV`]'s value: unset is `None` (the base's default,
-/// [`B3_BASE_GKR_DEFAULT`] under BLAKE3); `0` or `single` is
-/// [`GkrLadder::Single`]; `1` or `double` is [`GkrLadder::Double`]. Only these
-/// words are read: anything else is refused.
-pub fn b3_base_gkr_setting(value: Option<&str>) -> Result<Option<GkrLadder>, String> {
-    match value.map(|v| v.trim().to_ascii_lowercase()) {
-        None => Ok(None),
-        Some(v) => match v.as_str() {
-            "0" | "single" => Ok(Some(GkrLadder::Single)),
-            "1" | "double" => Ok(Some(GkrLadder::Double)),
-            other => Err(format!(
-                "{B3_BASE_GKR_ENV}={other:?}: expected 0, single, 1 or double"
-            )),
-        },
-    }
-}
-
-/// The GKR ladder [`B3_BASE_GKR_ENV`] names in this process
-/// ([`b3_base_gkr_setting`]), `None` when unset; read once; a refused value
-/// aborts the process at its first read, as [`b3_base_rounds`] does.
-pub fn b3_base_gkr() -> Option<GkrLadder> {
-    static LADDER: std::sync::OnceLock<Option<GkrLadder>> = std::sync::OnceLock::new();
-    *LADDER.get_or_init(|| {
-        let value = match std::env::var(B3_BASE_GKR_ENV) {
-            Ok(v) => Some(v),
-            Err(std::env::VarError::NotPresent) => None,
-            Err(std::env::VarError::NotUnicode(v)) => {
-                eprintln!("{B3_BASE_GKR_ENV}={v:?}: expected 0, single, 1 or double");
-                std::process::abort()
-            }
-        };
-        b3_base_gkr_setting(value.as_deref()).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::abort()
-        })
-    })
-}
 
 /// The statement tag's word for a batched argue's GKR ladder: nothing for
 /// today's one-layer steps, `/L2` for two layers a step.
@@ -877,31 +662,53 @@ thread_local! {
 }
 
 impl BlockFormat {
-    /// The process's WHIR format (as [`crate::multilinear_prove::chain_config`]
-    /// reads it), [`BLOCK_GROUP_POLYS`], [`BLOCK_MAX_GROUPS`], each group's
-    /// tables argued together ([`ArgueFormat::BATCHED`]; Mauro 10-02: "batch the
-    /// constraints"), and one WHIR chain per run of a group's stacked
-    /// polynomials ([`GroupFold::Indexed`]). `ArgueFormat::PerTable` and
-    /// [`GroupFold::PerPoly`] stay formats to measure against. The leaves'
-    /// query check is the environment's
-    /// (`LAMBDA_VM_WHIR_LEAF_QUERY`; unset,
-    /// [`LeafQuery::Lean`](crate::lfm::whir_chain::LeafQuery::Lean); `v1`, the
-    /// check before it).
+    /// ★ THE block format: what `cli prove` proves, `cli verify` checks and
+    /// the cluster's range file states, every field a constant. The BLAKE3
+    /// base over the levels' WHIR format
+    /// ([`crate::lfm::levels::blake3_levels_zf`]: binary trees, blowup 2,
+    /// coset leaves, one round-0 tree a run), four polynomials a group, the
+    /// WHIR round form ([`B3Rounds::WHIR3`]), the batched argue on the
+    /// two-layer GKR ladder, KECCAK_RND's byte lookups argued per group,
+    /// word memory with in-row registers, ECDAS in halves and page runs of
+    /// 16. A verifier reads its format from here alone, never from its
+    /// environment or the proof.
+    pub const DEFAULT: Self = Self {
+        zf: crate::lfm::levels::blake3_levels_zf(ZfFormat::DEFAULT),
+        group_polys: B3_BASE_GROUP_POLYS,
+        b3_rounds: B3Rounds::WHIR3,
+        max_groups: BLOCK_MAX_GROUPS,
+        prepared: true,
+        leaf_query: crate::lfm::whir_chain::LeafQuery::Lean,
+        argue: ArgueFormat::BATCHED.with_ladder(B3_BASE_GKR_DEFAULT),
+        group: GroupFold::Indexed,
+        keccak_rnd: B3_BASE_KECCAK_RND,
+        memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder::Limbs,
+        registers: crate::tables::register::RegisterFormat::InRow,
+        memory: crate::tables::fused_memory::MemoryFormat::Words,
+        ecdas: crate::tables::ecdas::EcdasForm::Halves,
+        page_run_log2: BLOCK_PAGE_RUN_LOG2,
+    };
+
+    /// Tests only: the process's WHIR format ([`ZfFormat::global`]) on
+    /// [`pinned`](Self::pinned)'s fields with the fused memory format: the
+    /// fixtures' format before the word memory format.
+    #[cfg(test)]
     pub fn production() -> Self {
         Self {
             zf: *ZfFormat::global(),
-            leaf_query: crate::lfm::whir_block::process_leaf_query(),
             memory: crate::tables::fused_memory::MemoryFormat::Fused,
             ..Self::pinned()
         }
     }
 
-    /// The tunable BLAKE3 format used by the base command and timing harnesses.
+    /// Tests only: [`production`](Self::production) on the BLAKE3 base's
+    /// group size, round form, ladder and KECCAK_RND form.
+    #[cfg(test)]
     pub(crate) fn base_production() -> Self {
         Self {
-            group_polys: b3_base_group_polys(),
-            b3_rounds: b3_base_rounds(),
-            argue: ArgueFormat::BATCHED.with_ladder(b3_base_gkr().unwrap_or(B3_BASE_GKR_DEFAULT)),
+            group_polys: B3_BASE_GROUP_POLYS,
+            b3_rounds: B3Rounds::WHIR3,
+            argue: ArgueFormat::BATCHED.with_ladder(B3_BASE_GKR_DEFAULT),
             keccak_rnd: B3_BASE_KECCAK_RND,
             ..Self::production()
         }
@@ -917,16 +724,12 @@ impl BlockFormat {
         self.keccak_rnd.byte_lookups_local()
     }
 
-    /// ★ The block VERIFIER's production format, every field a constant:
-    /// [`ZfFormat::DEFAULT`] (blowup, folds, stack, grind placement and bits,
-    /// the caps, the round-0 leaf order),
-    /// [`LeafQuery::Lean`](crate::lfm::whir_chain::LeafQuery::Lean), and
-    /// [`production`](Self::production)'s group size, group cap, argue and
-    /// group opening. Where [`production`](Self::production) is the process's
-    /// format (its environment knobs, for the prover and its experiments),
-    /// this reads nothing from the environment: a verifier's environment
-    /// cannot choose the format, and with it the security, it checks a proof
-    /// against. Its memory format is split.
+    /// Tests only: the fixtures' format before the BLAKE3 base's family:
+    /// [`ZfFormat::DEFAULT`],
+    /// [`LeafQuery::Lean`](crate::lfm::whir_chain::LeafQuery::Lean), three
+    /// polynomials a group, the one-layer ladder, FRI rounds and the split
+    /// memory format. [`DEFAULT`](Self::DEFAULT) is the product's.
+    #[cfg(test)]
     pub fn pinned() -> Self {
         Self {
             zf: ZfFormat::DEFAULT,
@@ -949,6 +752,7 @@ impl BlockFormat {
 
     /// [`pinned`](Self::pinned) with each group's stacked polynomials opened
     /// per `group`, the verifier's named choice.
+    #[cfg(test)]
     pub fn pinned_with(group: GroupFold) -> Self {
         Self {
             group,
@@ -959,6 +763,7 @@ impl BlockFormat {
     /// This format with KECCAK_RND's byte checks as `keccak_rnd` sends them:
     /// a named constant the prover and
     /// the verifier of one block both take, never read from a proof.
+    #[cfg(test)]
     pub fn with_keccak_rnd(self, keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm) -> Self {
         Self { keccak_rnd, ..self }
     }
@@ -966,6 +771,7 @@ impl BlockFormat {
     /// This format with MEMW_A's timestamp order in `memw_aligned`'s form: a
     /// named constant the prover and the verifier of one block both take,
     /// never read from a proof.
+    #[cfg(test)]
     pub fn with_memw_aligned(
         self,
         memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder,
@@ -979,6 +785,7 @@ impl BlockFormat {
     /// This format with the CPU's loads and stores checked as `memory` says: a
     /// named constant the prover and the verifier of one block both take,
     /// never read from a proof.
+    #[cfg(test)]
     pub fn with_memory(self, memory: crate::tables::fused_memory::MemoryFormat) -> Self {
         Self { memory, ..self }
     }
@@ -986,6 +793,7 @@ impl BlockFormat {
     /// This format with its page tables at runs of up to `2^page_run_log2`
     /// pages ([`Self::page_run_log2`]): a named constant the prover and the
     /// verifier of one block both take, never read from a proof.
+    #[cfg(test)]
     pub fn with_page_run(self, page_run_log2: u8) -> Self {
         Self {
             page_run_log2,
@@ -1010,6 +818,7 @@ impl BlockFormat {
     /// is [`GkrPack::PRODUCTION`](multilinear::whir_chain::GkrPack::PRODUCTION);
     /// [`GkrPack::Off`](multilinear::whir_chain::GkrPack::Off) is one tree a
     /// table. A per-table argue has no trees to pack and is returned as it is.
+    #[cfg(test)]
     pub fn with_pack(self, pack: multilinear::whir_chain::GkrPack) -> Self {
         let argue = match self.argue {
             ArgueFormat::Batched {
@@ -1047,8 +856,8 @@ impl BlockFormat {
     pub fn chain_config(&self, shapes: &[(usize, usize)]) -> ChainConfig {
         let mut config = self.group_chain_config(shapes);
         if self.zf.base == BaseFormat::B3_WHIR {
-            config.format.cap = CapPolicy::Fixed(b3_base_cap());
-            config.format.final_poly = b3_base_final();
+            config.format.cap = CapPolicy::Fixed(B3_BASE_CAP);
+            config.format.final_poly = B3_BASE_FINAL;
         }
         // ★ The BLAKE3 base's round form ([`B3Rounds`]): every round's count,
         // round 0's among them, derived for the 128-bit target over ONE union

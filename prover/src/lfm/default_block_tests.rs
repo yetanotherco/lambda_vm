@@ -18,7 +18,7 @@
 //! environment scrubbed of the format words ([`child`]).
 
 use super::last_level::{LAST_FILE_HEADER, LastLevel, ProofCompression};
-use super::levels::{DEFAULT_BLOCK_LAST, LevelStop, blake3_block_format};
+use super::levels::{DEFAULT_BLOCK_LAST, LevelStop};
 use super::levels_file::BlockLevelsFile;
 use crate::block_whir::BlockFormat;
 use stark::proof::options::BaseFormat;
@@ -148,7 +148,7 @@ fn first_difference(a: &BlockFormat, b: &BlockFormat) -> Option<String> {
 }
 
 /// ★ The default block's format, constant by constant: the fields of
-/// [`blake3_block_format`] (every one named, so a new field fails to compile
+/// [`BlockFormat::DEFAULT`] (every one named, so a new field fails to compile
 /// until it is pinned here), the statement tag it gives, the process cells it
 /// refuses off their values (the BLAKE3 base's cap, final polynomial and
 /// local lookups), the last level's format and file, the chain's stop, the
@@ -156,7 +156,7 @@ fn first_difference(a: &BlockFormat, b: &BlockFormat) -> Option<String> {
 /// security target. A silent change of any of them fails here by name.
 #[test]
 fn the_default_block_format_is_pinned_constant_by_constant() {
-    let f = blake3_block_format().expect("the default format");
+    let f = crate::block_whir::BlockFormat::DEFAULT;
     // Literals, so a change inside the base's constant fails here too.
     assert_eq!(
         format!("{:?}", f.zf.base),
@@ -215,21 +215,19 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
         "KECCAK_RND's byte lookups argued per group"
     );
 
-    // The BLAKE3 base's process cells: the verifier refuses a process off
-    // these values (`check_process_format`).
-    assert_eq!(crate::block_whir::b3_base_cap_setting(None), Ok(8));
+    // The BLAKE3 base's cap and final polynomial, constants the chains and
+    // the tag read. `black_box`: the constant is what is pinned.
+    assert_eq!(std::hint::black_box(crate::block_whir::B3_BASE_CAP), 8);
     assert_eq!(
-        format!("{:?}", crate::block_whir::b3_base_final_setting(None)),
-        "Ok(Vars(9))"
+        format!(
+            "{:?}",
+            std::hint::black_box(crate::block_whir::B3_BASE_FINAL)
+        ),
+        "Vars(9)"
     );
-    // `black_box`: the constant is what is pinned.
     assert!(
         std::hint::black_box(crate::block_whir::B3_BASE_LOCAL_DEFAULT),
         "local lookups on"
-    );
-    assert!(
-        !std::hint::black_box(super::chunking::HASH_SPLIT_DEFAULT),
-        "no LFM_HASH split"
     );
 
     // The chain and its last level.
@@ -392,7 +390,7 @@ const CHAINS_AT_27: [&str; 3] = [
 ];
 
 /// The CLI's prover and verifier name one format: both default entries take
-/// [`blake3_block_format`], the last level's format and encoding the file
+/// [`BlockFormat::DEFAULT`], the last level's format and encoding the file
 /// carries are the constants pinned above, and the CLI writes and reads its
 /// file through [`BlockLevelsFile`] alone. Read from the source.
 #[test]
@@ -410,8 +408,7 @@ fn the_default_entries_and_the_cli_name_one_format() {
         (
             "verify_blake3_block_compression",
             &[
-                "check_default_block_words()?;",
-                "let format = blake3_block_format()?;",
+                "let format = crate::block_whir::BlockFormat::DEFAULT;",
                 "let last = compression.last();",
                 "compression.stop(),",
                 "CapMux::Packed",
@@ -420,9 +417,7 @@ fn the_default_entries_and_the_cli_name_one_format() {
         (
             "prove_blake3_block_compression",
             &[
-                "check_default_block_words()?;",
-                "let format = blake3_block_format()?;",
-                "check_process_format(DEFAULT_BLOCK_LAST)?;",
+                "let format = crate::block_whir::BlockFormat::DEFAULT;",
                 "compression.stop(),",
                 "compression.last(),",
             ][..],
@@ -441,7 +436,6 @@ fn the_default_entries_and_the_cli_name_one_format() {
     let cli = include_str!("../../../bin/cli/src/main.rs");
     let prove = body(cli, "cmd_prove_block_levels");
     for call in [
-        "check_default_block_words()?;",
         "prove_blake3_block_compression(&elf, &input, level, stream_wrap)",
         "BlockLevelsFile::of_compression(&run, level)?",
         "file.to_published_bytes(level)?",
@@ -450,53 +444,11 @@ fn the_default_entries_and_the_cli_name_one_format() {
     }
     let verify = body(cli, "cmd_verify_block_levels");
     for call in [
-        "check_default_block_words()?;",
         "BlockLevelsFile::from_published(&bytes, expected)?",
         "file.verify_range_compression_ethrex(&elf, level, chain_config_hash)",
         "file.verify_compression_ethrex(&elf, level, chain_config_hash)",
     ] {
         assert!(verify.contains(call), "verify must contain `{call}`");
-    }
-}
-
-/// The default block refuses each format word it reads nowhere, by name,
-/// and nothing else: every `LAMBDA_VM_ZF_*` word, the harness's block-format
-/// words and the BLAKE3 base's group, round-form and ladder words; not the
-/// words it refuses by value (the base's cap, final polynomial and local
-/// lookups, the last level's, the hash split), nor the prover's scheduling
-/// words. The CLI's test (`bin/cli/tests/default_block_words.rs`) runs both
-/// commands under each word.
-#[test]
-fn the_default_block_refuses_the_format_words_it_does_not_read() {
-    use super::levels::{default_block_refused_words, refused_default_block_word};
-    assert_eq!(refused_default_block_word(|_| false), None);
-    let words = default_block_refused_words();
-    for knob in crate::zf_format::ENV_KNOBS {
-        assert!(words.contains(&knob), "{knob}");
-    }
-    for word in [
-        "LAMBDA_VM_WHIR_LEAF_QUERY",
-        "LAMBDA_VM_B3_BASE_GROUP",
-        "LAMBDA_VM_B3_BASE_ROUNDS",
-        "LAMBDA_VM_B3_BASE_GKR",
-    ] {
-        let refusal = refused_default_block_word(|w| w == word).expect("refused");
-        assert!(
-            refusal.starts_with(word) && refusal.contains("the default block pins its format"),
-            "{refusal}"
-        );
-    }
-    for read in [
-        "LAMBDA_VM_B3_BASE_CAP",
-        "LAMBDA_VM_B3_BASE_FINAL",
-        "LAMBDA_VM_LAST_LEVEL_EVALUATED",
-        "LAMBDA_VM_LFM_HASH_SPLIT",
-        "LAMBDA_VM_LFM_CAP_MUX",
-        "LFM_WHIR_SHARE_INVERSE",
-        "LAMBDA_VM_LEVELS_COLUMNS_TILED",
-        "BLOCK_WHIR_ELF",
-    ] {
-        assert!(!words.contains(&read), "{read} is not refused by presence");
     }
 }
 
@@ -615,7 +567,7 @@ pub(super) fn rta_blake3_config() -> super::block_settings::BlockSettings {
 
 /// ★ The timing harness proves the CLI's format: in a process with no format
 /// word set, the harness's BLAKE3 format ([`rta_blake3_config`]) is
-/// [`blake3_block_format`] field for field, under the same base options,
+/// [`BlockFormat::DEFAULT`] field for field, under the same base options,
 /// last level, cap check and share form the default prover requires. So a
 /// harness timing and a `prove` run prove the same bytes' format, and
 /// the two cannot drift apart silently.
@@ -638,7 +590,7 @@ fn the_timing_harness_format_in_its_own_process() {
         "run by its parent"
     );
     let cfg = rta_blake3_config();
-    let cli = blake3_block_format().expect("the default format");
+    let cli = crate::block_whir::BlockFormat::DEFAULT;
     assert_eq!(
         first_difference(&cfg.format, &cli),
         None,
@@ -1396,7 +1348,7 @@ struct Change {
 impl Change {
     fn none() -> Self {
         Self {
-            format: blake3_block_format().expect("the default format"),
+            format: crate::block_whir::BlockFormat::DEFAULT,
             stop: ProofCompression::DEFAULT.stop(),
             last: ProofCompression::DEFAULT.last(),
             level_rate_four: false,
@@ -1571,10 +1523,11 @@ fn bins_25(c: &mut Change) {
 /// and a change the prover itself refuses (a constant that cannot move
 /// alone) is named with its refusal.
 /// Rows: 1 memory and registers, 2 round form, 3 blowup, 4 leaf order and
-/// round-0 trees, 5 fold schedule, 6 stack cap, 7 grind, 8 the BLAKE3 base's
-/// cap and final polynomial, 9 group size, 10 the argue's ladder, packing and
-/// bins, 11 KECCAK_RND's form, 12 ECDAS's form, 13 page runs, 14 leaf query,
-/// share form, cap check and hash split, 15 chain stop, 16 the last level's
+/// round-0 trees, 5 fold schedule, 6 stack cap, 7 grind, (8 the BLAKE3 base's
+/// cap and final polynomial: constants since the format froze, no mutant), 9
+/// group size, 10 the argue's ladder, packing and bins, 11 KECCAK_RND's form,
+/// 12 ECDAS's form, 13 page runs, 14 leaf query, share form and cap check, 15
+/// chain stop, 16 the last level's
 /// levers, 17 the levels' rate, 18 the WHIR format's STARK fields and the
 /// prepared tables, 19 level 1's binding (a level forged, the leg's digest
 /// faulted, or the prover's own level-1 columns),
@@ -1739,24 +1692,6 @@ const MUTANTS: &[Mutant] = &[
             "the test posture grinds at most 8 bits whatever the format says, so 18 and 20 \
              give one chain",
         ),
-    },
-    Mutant {
-        name: "base-cap-7",
-        row: 8,
-        guest: ACCEPT_GUEST,
-        input: Input::None,
-        env: &[("LAMBDA_VM_B3_BASE_CAP", "7")],
-        change: |_| {},
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
-    },
-    Mutant {
-        name: "base-final-off",
-        row: 8,
-        guest: ACCEPT_GUEST,
-        input: Input::None,
-        env: &[("LAMBDA_VM_B3_BASE_FINAL", "off")],
-        change: |_| {},
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
     },
     Mutant {
         name: "group-3",
@@ -2187,18 +2122,6 @@ const MUTANTS: &[Mutant] = &[
         expect: Expect::ProverRefuses(&["ArgueFormatMismatch"]),
     },
     Mutant {
-        name: "hash-split-on",
-        row: 14,
-        guest: ACCEPT_GUEST,
-        input: Input::None,
-        env: &[("LAMBDA_VM_LFM_HASH_SPLIT", "1")],
-        change: |_| {},
-        expect: Expect::Inert(
-            "a lean BLAKE3 level program has no hash row for the split to cut; the verifier \
-             refuses the word in its own process",
-        ),
-    },
-    Mutant {
         name: "control-fib-2m",
         row: 0,
         guest: HUGE_GUEST,
@@ -2622,7 +2545,7 @@ fn the_default_block_file_rejects_test_posture() {
     let elf = crate::test_utils::asm_elf_bytes(ACCEPT_GUEST);
     let level = ProofCompression::DEFAULT;
     let bytes = if crate::security_posture::TEST_POSTURE {
-        let format = blake3_block_format().expect("the default format");
+        let format = crate::block_whir::BlockFormat::DEFAULT;
         let run = super::levels::prove_block_levels_format(
             &elf,
             &[],
@@ -2664,9 +2587,9 @@ fn the_default_block_file_rejects_test_posture() {
 // ================== the verifier's derivation reads no word ==================
 
 /// The scheduling words a level's column build reads in a prover's process,
-/// and the `LFM_HASH` split, each in a child of
-/// [`the_verifiers_level_columns_read_no_word`]: its name and environment.
-const COLUMN_WORD_CHILDREN: [(&str, &[(&str, &str)]); 6] = [
+/// each in a child of [`the_verifiers_level_columns_read_no_word`]: its name
+/// and environment.
+const COLUMN_WORD_CHILDREN: [(&str, &[(&str, &str)]); 5] = [
     ("default", &[]),
     ("tiled-off", &[("LAMBDA_VM_LEVELS_COLUMNS_TILED", "0")]),
     ("tiled-on", &[("LAMBDA_VM_LEVELS_COLUMNS_TILED", "1")]),
@@ -2678,7 +2601,6 @@ const COLUMN_WORD_CHILDREN: [(&str, &[(&str, &str)]); 6] = [
         ],
     ),
     ("layouts-off", &[("LAMBDA_VM_LEVELS_PREPARE_PARALLEL", "0")]),
-    ("hash-split", &[("LAMBDA_VM_LFM_HASH_SPLIT", "1")]),
 ];
 
 /// ★ The verifier's level derivation reads no scheduling word: in processes
@@ -2688,8 +2610,7 @@ const COLUMN_WORD_CHILDREN: [(&str, &[(&str, &str)]); 6] = [
 /// built from one program (the stacked binding of level 1 and the evaluated
 /// one of the last level, chips cut into several chunks) have the default
 /// process's identities and stack roots, and the prover's build under the
-/// word has them too. A process asking for the `LFM_HASH` split is refused by
-/// the default entries' format check under BLAKE3.
+/// word has them too.
 #[test]
 fn the_verifiers_level_columns_read_no_word() {
     // The derivation's level build passes the verifier's column build on the
@@ -2760,7 +2681,7 @@ fn the_verifiers_level_columns_in_a_process_of_its_own() {
     let process = ColumnBuild::process();
     let took = match scenario.as_str() {
         // Unset: by tiles on one thread, prove layouts made beside.
-        "default" | "hash-split" => {
+        "default" => {
             process
                 == ColumnBuild {
                     layouts: true,
@@ -2774,13 +2695,6 @@ fn the_verifiers_level_columns_in_a_process_of_its_own() {
         other => panic!("no scenario {other}"),
     };
     assert!(took, "{scenario}: the prover's column build {process:?}");
-    let refused = super::levels::check_process_format_for_tests();
-    if scenario == "hash-split" {
-        let refused = refused.expect_err("the hash split under BLAKE3");
-        assert!(refused.contains("LAMBDA_VM_LFM_HASH_SPLIT"), "{refused}");
-    } else {
-        refused.expect("the default process format");
-    }
     let _chunks = super::wlfm::test_format::set_chunk_log(2);
     let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
     let mut line = Vec::new();
@@ -2879,7 +2793,7 @@ fn the_default_verifiers_plan_with_and_without_measuring_on_a_real_block() {
         .expect("the block proves");
     let file = BlockLevelsFile::of_compression(&run, level).expect("the block's file");
     drop(run);
-    let format = blake3_block_format().expect("the default format");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     let opts = super::proof::block_base_options_under(&format.zf);
     for round in 1..=2 {
         for measure in [true, false] {
@@ -2943,7 +2857,7 @@ fn level_1_in_pieces_is_the_whole_derivation_on_a_real_block() {
     let group_points = published_level_1_points(&file);
     let plan = super::levels::verifier_level_plan(
         &elf,
-        &blake3_block_format().expect("the default format"),
+        &crate::block_whir::BlockFormat::DEFAULT,
         file.statement.view(),
         super::merkle_cap::CapMux::Packed,
     )
@@ -3076,7 +2990,7 @@ fn level_1_in_pieces_costs_on_a_real_block() {
     let points = published_level_1_points(&file);
     let plan = super::levels::verifier_level_plan(
         &elf,
-        &blake3_block_format().expect("the default format"),
+        &crate::block_whir::BlockFormat::DEFAULT,
         file.statement.view(),
         super::merkle_cap::CapMux::Packed,
     )
@@ -3290,7 +3204,7 @@ fn default_plan(
 ) -> super::whir_block::WhirBlockPlan {
     super::levels::verifier_level_plan(
         elf,
-        &blake3_block_format().expect("the default format"),
+        &crate::block_whir::BlockFormat::DEFAULT,
         statement,
         super::merkle_cap::CapMux::Packed,
     )
@@ -3305,7 +3219,7 @@ fn base_verdict<L: crate::block_whir::LocalPart>(
     elf: &[u8],
     checks: stark::multilinear_table::batched::VerifierChecks,
 ) -> String {
-    let format = blake3_block_format().expect("the default format");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
     let opts = super::proof::block_base_options_under(&format.zf);
     match crate::block_whir::verify_block_whir_traced(proof, elf, &opts, &format, false, checks) {
         Ok(Ok(())) => "ACCEPTED".to_string(),
@@ -3424,7 +3338,7 @@ fn the_word_chips_in_their_own_process() {
             let _alone = ECREC_FORGE_TEST_LOCK
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            let format = blake3_block_format().expect("the default format");
+            let format = crate::block_whir::BlockFormat::DEFAULT;
             crate::zf_format::ZfFormat::install(format.zf).expect("install the format");
             let opts = super::proof::block_base_options_under(&format.zf);
             let elf = crate::test_utils::asm_elf_bytes("test_ecrec");

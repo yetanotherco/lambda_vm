@@ -2306,7 +2306,7 @@ mod tests {
     #[test]
     fn local_bytes_tables_of_two_ranges_meet_the_verifiers_group_rule() {
         let mut f = fixture_of("keccak256_calls_in_two_ranges");
-        f.format = crate::lfm::cluster_levels::range_block_format().unwrap();
+        f.format = crate::block_whir::BlockFormat::DEFAULT;
         assert!(
             f.format.local_lookups(),
             "the cluster format's local lookups"

@@ -828,10 +828,6 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
         ("prove_block_levels_format", "check_stop(stop)?;"),
         (
             "verify_blake3_block_compression",
-            "check_default_block_words()?;",
-        ),
-        (
-            "verify_blake3_block_compression",
             "compression_file_parts(file, compression, LAST_FILE_VERSION_COMPRESSION)?",
         ),
         (
@@ -1010,13 +1006,6 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
             );
         }
     }
-    // The retired `LFM_HASH` split's word: the public entries refuse a
-    // process whose split word is set (`check_process_format`).
-    assert!(
-        body("check_process_format").contains("LFM_HASH_SPLIT")
-            || body("check_process_format").contains("hash_split"),
-        "the public entries refuse a set hash split"
-    );
     // Any other use of a switch outside a test item would not compile: the
     // definitions above exist only under `cfg(test)` (the lint's non-test
     // passes build the lib without them).

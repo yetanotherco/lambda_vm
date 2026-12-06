@@ -1372,16 +1372,11 @@ fn the_last_levels_levers_reach_the_last_level_alone() {
         "the pinned last level by default"
     );
     assert_eq!(derived[0].build.artifacts.program_id, t1.program_id);
-    super::levels::check_process_format_for_tests()
-        .expect("the default process is the pinned format");
     {
         let _last = set_last_level_for_test(LastLevel::OFF);
         let derived = derive_levels_to(&plan, stop, true).expect("derives");
         assert_eq!(derived[1].build.artifacts.program_id, t2.program_id);
         assert_eq!(derived[0].build.artifacts.program_id, t1.program_id);
-        let e = super::levels::check_process_format_for_tests()
-            .expect_err("the pinned verifier's process check");
-        assert!(e.contains("last level"), "{e}");
     }
     // Stopped by group count: the levers go to whichever level is the last.
     let groups = LevelStop::Groups(1);
