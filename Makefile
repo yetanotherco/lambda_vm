@@ -476,11 +476,11 @@ test: compile-programs test-syscalls test-ethrex-crypto
 	# The hash counters compile to nothing unless the feature is on, so their
 	# own tests only execute here. See the `lint` target for why an instrument
 	# nobody runs is worth a line in the build.
+	# The transcript counters ("which sponge ran") run in this line too: they are
+	# their own integration binary, so their own process, because the counters are
+	# process-global and a parallel neighbour's reset would land inside another
+	# test's measurement window.
 	cargo test -p crypto --features hash-metrics
-	# The transcript counters answer "which sponge ran". Their own integration
-	# binary, because the counters are process-global and a parallel neighbour's
-	# reset would land inside another test's measurement window.
-	cargo test -p crypto --features hash-metrics --test transcript_counters
 	# And the system test that reads them through a real prove: it is the one
 	# that says the PROVER picked the configuration's sponge, which the
 	# type-level test next to it cannot observe.
@@ -1056,30 +1056,17 @@ clippy:
 	# "blake3-absorb"))` and this is a host pass, so what compiles is its
 	# `cfg(not(...))` stub.
 	cargo clippy -p crypto --all-targets --features blake3-absorb -- -D warnings -A clippy::op_ref
+	# The test security posture (`security_posture`): its test-only half is
+	# `cfg(all(test, feature = "test-security"))`, which no other pass compiles.
 	cargo clippy -p lambda-vm-prover --all-targets --features test-security -- -D warnings -A clippy::op_ref
 
 fmt:
 	cargo fmt --all
 
-# Run clippy + fmt check (used by CI)
+# Run the fmt check, the `clippy` passes and the passes below (used by CI)
 lint:
 	cargo fmt --check --all
-	cargo clippy --workspace --all-targets -- -D warnings -A clippy::op_ref
-	cargo clippy --workspace --all-targets --no-default-features --features lambda-vm-prover/debug-checks -- -D warnings -A clippy::op_ref
-	# BLAKE3 at SIX rounds — the internal variant, `crypto` alone.
-	#
-	# Seven is the default: every BLAKE3 in a default build is standard, and
-	# every blessed constant is seven. So the pass that needs writing down is the
-	# six-round one, which nothing else compiles. Scoped to `crypto`, and it has to
-	# be: `stark::config` refuses the commitment configuration at six rounds, so a
-	# workspace build with the feature does not compile by design.
-	cargo clippy -p crypto --all-targets --features blake3-6round -- -D warnings -A clippy::op_ref
-	# The chained-absorb guest arm's feature graph, `crypto` alone for the same
-	# reason (the feature implies six rounds). ⚠ This does NOT compile the guest
-	# absorb arm — that arm is `cfg(all(target_arch = "riscv64", feature =
-	# "blake3-absorb"))` and this is a host pass, so what compiles is its
-	# `cfg(not(...))` stub.
-	cargo clippy -p crypto --all-targets --features blake3-absorb -- -D warnings -A clippy::op_ref
+	$(MAKE) clippy
 	# The cuda feature gates whole modules + cuda-only integration tests. build.rs emits empty
 	# cubin stubs when nvcc is absent, so this checks on a GPU-less host (CI lint runner, dev laptop)
 	# too — no GPU required. Catches cuda-gated breakage that the non-cuda passes above miss.
@@ -1100,9 +1087,6 @@ lint:
 	# the whole model. No GPU needed;
 	# cuda clippy builds against the cubin stubs like the pass above.
 	cargo clippy -p lambda-vm-prover --all-targets --features cuda,hash-metrics -- -D warnings -A clippy::op_ref
-	# The test security posture (`security_posture`): its test-only half is
-	# `cfg(all(test, feature = "test-security"))`, which no pass above compiles.
-	cargo clippy -p lambda-vm-prover --all-targets --features test-security -- -D warnings -A clippy::op_ref
 	# The shipped binary's shape: no `--all-targets`, so no dev-dependency turns
 	# `test-faults` on. Every pass above lints the crates with it on (their
 	# tests' dev-dependencies ask for it), so the release form of each

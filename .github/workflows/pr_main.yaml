@@ -87,39 +87,11 @@ jobs:
             . -> target
             tooling/ethrex-tests -> target
 
-      - name: Cache compiled ASM ELF artifacts
-        id: cache-asm-elfs
-        uses: actions/cache@v4
+      - name: Restore or build the guest ELFs
+        uses: ./.github/actions/guest-elfs
         with:
-          path: executor/program_artifacts/asm
-          key: asm-elf-artifacts-${{ hashFiles('executor/programs/asm/**', 'Makefile') }}
-
-      - name: Compile ASM programs to ELF
-        if: steps.cache-asm-elfs.outputs.cache-hit != 'true'
-        run: |
-          make compile-programs-asm
-
-      # The key hashes every source a Rust guest build reads: the guest crates, the guest
-      # runtime (syscalls), the crypto crates guests depend on by path (ethrex-crypto for the
-      # ethrex guest; crypto and math for keccak_transcript_pattern), the target spec and the
-      # Makefile's recipe. An exact hit skips the compile step below, so a change confined to
-      # one of them that the key missed would run every test on a stale ELF. The same key
-      # appears in each job that restores these ELFs.
-      - name: Cache compiled Rust ELF artifacts and build cache
-        id: cache-rust-elfs
-        uses: actions/cache@v4
-        with:
-          path: |
-            executor/program_artifacts/rust
-            executor/shared_target
-          key: rust-elf-artifacts-${{ hashFiles('executor/programs/rust/**', 'executor/programs/riscv64im-lambda-vm-elf.json', 'syscalls/**', 'crypto/ethrex-crypto/src/**', 'crypto/ethrex-crypto/Cargo.toml', 'crypto/crypto/src/**', 'crypto/crypto/Cargo.toml', 'crypto/math/src/**', 'crypto/math/Cargo.toml', 'Makefile') }}
-          restore-keys: |
-            rust-elf-artifacts-
-
-      - name: Compile Rust programs to ELF
-        if: steps.cache-rust-elfs.outputs.cache-hit != 'true'
-        run: |
-          make compile-programs-rust
+          install-clang: "false"
+          setup-rust: "false"
 
       - name: Run asm tests (no compile)
         run: |
@@ -375,59 +347,10 @@ jobs:
       - name: Checkout sources
         uses: actions/checkout@v4
 
-      - name: Cache compiled ASM ELF artifacts
-        id: cache-asm-elfs
-        uses: actions/cache@v4
+      - name: Restore or build the guest ELFs
+        uses: ./.github/actions/guest-elfs
         with:
-          path: executor/program_artifacts/asm
-          key: asm-elf-artifacts-${{ hashFiles('executor/programs/asm/**', 'Makefile') }}
-
-      - name: Install clang and lld
-        if: steps.cache-asm-elfs.outputs.cache-hit != 'true'
-        run: sudo apt-get update && sudo apt-get install -y clang lld
-
-      - name: Compile ASM programs to ELF
-        if: steps.cache-asm-elfs.outputs.cache-hit != 'true'
-        run: |
-          make compile-programs-asm
-
-      - name: Cache compiled Rust ELF artifacts and build cache
-        id: cache-rust-elfs
-        uses: actions/cache@v4
-        with:
-          path: |
-            executor/program_artifacts/rust
-            executor/shared_target
-          key: rust-elf-artifacts-${{ hashFiles('executor/programs/rust/**', 'executor/programs/riscv64im-lambda-vm-elf.json', 'syscalls/**', 'crypto/ethrex-crypto/src/**', 'crypto/ethrex-crypto/Cargo.toml', 'crypto/crypto/src/**', 'crypto/crypto/Cargo.toml', 'crypto/math/src/**', 'crypto/math/Cargo.toml', 'Makefile') }}
-          restore-keys: |
-            rust-elf-artifacts-
-
-      - name: Setup Rust Environment
-        if: steps.cache-rust-elfs.outputs.cache-hit != 'true'
-        uses: ./.github/actions/setup-rust
-
-      - name: Compile Rust programs to ELF
-        if: steps.cache-rust-elfs.outputs.cache-hit != 'true'
-        run: |
-          make compile-programs-rust
-
-      - name: Cache compiled recursion guest ELF artifacts
-        id: cache-recursion-elfs
-        uses: actions/cache@v4
-        with:
-          path: executor/program_artifacts/recursion
-          key: recursion-elf-artifacts-${{ hashFiles('bench_vs/lambda/**', 'prover/src/**', 'prover/Cargo.toml', 'crypto/**/src/**', 'crypto/**/Cargo.toml', 'executor/src/**', 'executor/Cargo.toml', 'syscalls/**', 'executor/programs/riscv64im-lambda-vm-elf.json', 'Makefile') }}
-          restore-keys: |
-            recursion-elf-artifacts-
-
-      - name: Setup Rust Environment (recursion ELFs)
-        if: steps.cache-recursion-elfs.outputs.cache-hit != 'true' && steps.cache-rust-elfs.outputs.cache-hit == 'true'
-        uses: ./.github/actions/setup-rust
-
-      - name: Compile recursion guest ELFs
-        if: steps.cache-recursion-elfs.outputs.cache-hit != 'true'
-        run: |
-          make compile-recursion-elfs
+          recursion: "true"
 
       - name: Install nextest
         uses: taiki-e/install-action@v2
@@ -467,41 +390,10 @@ jobs:
       - name: Checkout sources
         uses: actions/checkout@v4
 
-      - name: Cache compiled ASM ELF artifacts
-        id: cache-asm-elfs
-        uses: actions/cache@v4
+      - name: Restore or build the guest ELFs
+        uses: ./.github/actions/guest-elfs
         with:
-          path: executor/program_artifacts/asm
-          key: asm-elf-artifacts-${{ hashFiles('executor/programs/asm/**', 'Makefile') }}
-
-      - name: Install clang and lld
-        if: steps.cache-asm-elfs.outputs.cache-hit != 'true'
-        run: sudo apt-get update && sudo apt-get install -y clang lld
-
-      - name: Compile ASM programs to ELF
-        if: steps.cache-asm-elfs.outputs.cache-hit != 'true'
-        run: |
-          make compile-programs-asm
-
-      - name: Cache compiled Rust ELF artifacts and build cache
-        id: cache-rust-elfs
-        uses: actions/cache@v4
-        with:
-          path: |
-            executor/program_artifacts/rust
-            executor/shared_target
-          key: rust-elf-artifacts-${{ hashFiles('executor/programs/rust/**', 'executor/programs/riscv64im-lambda-vm-elf.json', 'syscalls/**', 'crypto/ethrex-crypto/src/**', 'crypto/ethrex-crypto/Cargo.toml', 'crypto/crypto/src/**', 'crypto/crypto/Cargo.toml', 'crypto/math/src/**', 'crypto/math/Cargo.toml', 'Makefile') }}
-          restore-keys: |
-            rust-elf-artifacts-
-
-      - name: Setup Rust Environment
-        if: steps.cache-rust-elfs.outputs.cache-hit != 'true'
-        uses: ./.github/actions/setup-rust
-
-      - name: Compile Rust programs to ELF
-        if: steps.cache-rust-elfs.outputs.cache-hit != 'true'
-        run: |
-          make compile-programs-rust
+          recursion: "true"
 
       - name: Install nextest
         uses: taiki-e/install-action@v2
@@ -512,24 +404,6 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: prover-tests
-
-      - name: Cache compiled recursion guest ELF artifacts
-        id: cache-recursion-elfs
-        uses: actions/cache@v4
-        with:
-          path: executor/program_artifacts/recursion
-          key: recursion-elf-artifacts-${{ hashFiles('bench_vs/lambda/**', 'prover/src/**', 'prover/Cargo.toml', 'crypto/**/src/**', 'crypto/**/Cargo.toml', 'executor/src/**', 'executor/Cargo.toml', 'syscalls/**', 'executor/programs/riscv64im-lambda-vm-elf.json', 'Makefile') }}
-          restore-keys: |
-            recursion-elf-artifacts-
-
-      - name: Setup Rust Environment (recursion ELFs)
-        if: steps.cache-recursion-elfs.outputs.cache-hit != 'true' && steps.cache-rust-elfs.outputs.cache-hit == 'true'
-        uses: ./.github/actions/setup-rust
-
-      - name: Compile recursion guest ELFs
-        if: steps.cache-recursion-elfs.outputs.cache-hit != 'true'
-        run: |
-          make compile-recursion-elfs
 
       - name: Run comprehensive prover tests
         run: |
@@ -557,53 +431,7 @@ jobs:
       - name: Checkout sources
         uses: actions/checkout@v4
 
-      - name: Cache compiled ASM ELF artifacts
-        id: cache-asm-elfs
-        uses: actions/cache@v4
+      - name: Restore or build the guest ELFs
+        uses: ./.github/actions/guest-elfs
         with:
-          path: executor/program_artifacts/asm
-          key: asm-elf-artifacts-${{ hashFiles('executor/programs/asm/**', 'Makefile') }}
-
-      - name: Install clang and lld
-        if: steps.cache-asm-elfs.outputs.cache-hit != 'true'
-        run: sudo apt-get update && sudo apt-get install -y clang lld
-
-      - name: Compile ASM programs to ELF
-        if: steps.cache-asm-elfs.outputs.cache-hit != 'true'
-        run: make compile-programs-asm
-
-      - name: Cache compiled Rust ELF artifacts and build cache
-        id: cache-rust-elfs
-        uses: actions/cache@v4
-        with:
-          path: |
-            executor/program_artifacts/rust
-            executor/shared_target
-          key: rust-elf-artifacts-${{ hashFiles('executor/programs/rust/**', 'executor/programs/riscv64im-lambda-vm-elf.json', 'syscalls/**', 'crypto/ethrex-crypto/src/**', 'crypto/ethrex-crypto/Cargo.toml', 'crypto/crypto/src/**', 'crypto/crypto/Cargo.toml', 'crypto/math/src/**', 'crypto/math/Cargo.toml', 'Makefile') }}
-          restore-keys: |
-            rust-elf-artifacts-
-
-      - name: Setup Rust Environment
-        if: steps.cache-rust-elfs.outputs.cache-hit != 'true'
-        uses: ./.github/actions/setup-rust
-
-      - name: Compile Rust programs to ELF
-        if: steps.cache-rust-elfs.outputs.cache-hit != 'true'
-        run: make compile-programs-rust
-
-      - name: Cache compiled recursion guest ELF artifacts
-        id: cache-recursion-elfs
-        uses: actions/cache@v4
-        with:
-          path: executor/program_artifacts/recursion
-          key: recursion-elf-artifacts-${{ hashFiles('bench_vs/lambda/**', 'prover/src/**', 'prover/Cargo.toml', 'crypto/**/src/**', 'crypto/**/Cargo.toml', 'executor/src/**', 'executor/Cargo.toml', 'syscalls/**', 'executor/programs/riscv64im-lambda-vm-elf.json', 'Makefile') }}
-          restore-keys: |
-            recursion-elf-artifacts-
-
-      - name: Setup Rust Environment (recursion ELFs)
-        if: steps.cache-recursion-elfs.outputs.cache-hit != 'true' && steps.cache-rust-elfs.outputs.cache-hit == 'true'
-        uses: ./.github/actions/setup-rust
-
-      - name: Compile recursion guest ELFs
-        if: steps.cache-recursion-elfs.outputs.cache-hit != 'true'
-        run: make compile-recursion-elfs
+          recursion: "true"
