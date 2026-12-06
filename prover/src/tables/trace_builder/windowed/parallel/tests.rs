@@ -574,36 +574,20 @@ fn an_entry_stamped_0_must_carry_the_images_value() {
     );
 }
 
-/// The bytes each value-only reader reads in a walked window: HINT's input,
-/// ECSM's operands, KECCAK's and BLAKE3's states, a Keccak-256 call's blocks,
-/// the absorb's control block and message. (The bytes COPY moves, the committed output's among them, are
+/// The bytes each value-only reader reads in a walked window: ECREC's
+/// operands and a Keccak-256 call's blocks. (The bytes COPY moves, the committed output's among them, are
 /// read and written through MEMW ops like any load's.)
 fn value_reads(window: &WalkedWindow) -> Vec<(&'static str, u64, u64)> {
     let w = &window.walk;
     let mut out = Vec::new();
-    out.extend(w.hint_ops.iter().map(|o| ("HINT input", o.in_addr, 32)));
-    for o in &w.ecsm_ops {
-        out.push(("ECSM xG", o.addr_xg, 32));
-        out.push(("ECSM k", o.addr_k, 32));
-    }
     for o in &w.ecrec_ops {
         out.push(("ECREC signature", o.addr_sig, 64));
         out.push(("ECREC hash", o.addr_msg, 32));
     }
     for o in &w.keccak_ops {
-        match &o.sponge {
-            None => out.push(("KECCAK lanes", o.state_addr, 200)),
-            Some(s) => out.push(("KECCAK256 block", s.src, s.taken() as u64)),
+        if let Some(s) = &o.sponge {
+            out.push(("KECCAK256 block", s.src, s.taken() as u64));
         }
-    }
-    out.extend(
-        w.blake3_ops
-            .iter()
-            .map(|o| ("BLAKE3 state", o.state_addr, 112)),
-    );
-    for o in &w.blake3_absorb_ops {
-        out.push(("absorb control", o.ctrl_addr, 32));
-        out.push(("absorb message", o.msg_addr, 64 * o.blocks.len() as u64));
     }
     out
 }
@@ -612,8 +596,7 @@ fn value_reads(window: &WalkedWindow) -> Vec<(&'static str, u64, u64)> {
 /// that mark a byte the window's state does not hold: for each kind (ECREC's
 /// signature and hash, a Keccak-256 call's blocks), an entry inside that
 /// reader's bytes, dropped, is refused before anything is computed from it (no
-/// panic, no tables). HINT, ECSM, KECCAK's permute mode and BLAKE3 are refused
-/// by the word walk itself.
+/// panic, no tables).
 #[test]
 fn a_dropped_entry_a_value_only_reader_reads_is_refused() {
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();

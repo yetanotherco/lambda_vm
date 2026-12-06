@@ -71,17 +71,6 @@ pub const BLOCK_MAX_KECCAK: usize = 1 << 12;
 /// 1031 columns take two.
 pub const BLOCK_KECCAK_ROWS_LOG2: usize = 17;
 
-/// The most ECSM tables a block statement may declare: a bound on what the
-/// verifier builds before anything is checked, far above any block.
-pub const BLOCK_MAX_ECSM: usize = 1 << 12;
-
-/// The rows each ECSM table holds at most — a prover's choice, under the
-/// format's cap [`BLOCK_ECSM_MAX_VARS`]. ECSM is one row per scalar
-/// multiplication, so a cut falls between calls (a call's double/add steps are
-/// ECDAS rows, reached through the Ecdas bus keyed by the call's timestamp). At
-/// 2^17 rows its 667 columns fit one polynomial of a 2^27 stack.
-pub const BLOCK_ECSM_ROWS_LOG2: usize = 17;
-
 /// The tallest KECCAK_RND table a block statement may state, in variables: a
 /// verifier constant ([`check_chunked_heights`]), so no statement makes the
 /// argument's tree taller than a 2^16-row table's.
@@ -99,11 +88,6 @@ pub const BLOCK_ECDAS_MAX_VARS: usize = 17;
 /// in the query count, which gives the count BITWISE's 25 does
 /// (`verifier_pin_tests::the_query_count_by_tallest_stack_at_the_default`).
 pub const BLOCK_KECCAK_MAX_VARS: usize = 17;
-
-/// The tallest ECSM table a block statement may state, in variables: a
-/// verifier constant ([`check_chunked_heights`]), so no statement makes one
-/// ECSM table stack into more than one polynomial of a 2^27 stack.
-pub const BLOCK_ECSM_MAX_VARS: usize = 17;
 
 /// The tallest COPY table a block statement may state, in variables: a
 /// verifier constant ([`check_chunked_heights`]), one doubling above the
@@ -134,7 +118,6 @@ const _: () = assert!(BLOCK_KECCAK_ROWS_LOG2 <= BLOCK_KECCAK_MAX_VARS);
 const _: () = assert!(
     (BLOCK_MAX_KECCAK as u128) << BLOCK_KECCAK_MAX_VARS <= crate::tables::keccak::SPONGE_MAX_ROWS
 );
-const _: () = assert!(BLOCK_ECSM_ROWS_LOG2 <= BLOCK_ECSM_MAX_VARS);
 const _: () = assert!(BLOCK_COPY_ROWS_LOG2 <= BLOCK_COPY_MAX_VARS);
 
 /// Tree levels a group keeps OFF the host between its commit and its opening,

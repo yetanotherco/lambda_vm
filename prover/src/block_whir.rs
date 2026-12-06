@@ -86,9 +86,6 @@ pub struct BlockOptions {
     /// KECCAK's tables are cut at 2^`keccak_rows_log2` rows
     /// ([`BLOCK_KECCAK_ROWS_LOG2`] in production).
     pub keccak_rows_log2: usize,
-    /// ECSM's tables are cut at 2^`ecsm_rows_log2` rows
-    /// ([`BLOCK_ECSM_ROWS_LOG2`] in production).
-    pub ecsm_rows_log2: usize,
     /// COPY's tables are cut at 2^`copy_rows_log2` rows
     /// ([`BLOCK_COPY_ROWS_LOG2`] in production).
     pub copy_rows_log2: usize,
@@ -142,11 +139,11 @@ pub struct BlockOptions {
     /// same. Production: on (BIG 561: the split's copy is the finish's last
     /// ≈ 6 GiB at 4.13×). A cut under 32 rows (tests) takes the split.
     pub finish_keccak_rnd_chunks: bool,
-    /// With windows: the finish builds KECCAK, ECSM and ECDAS as their
-    /// 2^`keccak_rows_log2` / 2^`ecsm_rows_log2` / 2^`ecdas_rows_log2`-row
+    /// With windows: the finish builds KECCAK and ECDAS as their
+    /// 2^`keccak_rows_log2` / 2^`ecdas_rows_log2`-row
     /// tables ([`WindowedTraceBuilder::cuts_at_finish`]), each packed as it is
     /// built with [`Self::pack_finished`], instead of one wide table each that
-    /// [`split_keccak`], [`split_ecsm`] and [`split_ecdas`] then copy apart;
+    /// [`split_keccak`] and [`split_ecdas`] then copy apart;
     /// the tables are the same. Production: on (off, a test's A arm: built
     /// whole and wide, then split). At p90 the three are the rest's only wide tables (5.09 GiB) and
     /// the rest's layout transposes them into fresh pages (+4.7 GiB VmRSS, BIG
@@ -185,7 +182,7 @@ pub struct BlockOptions {
     /// columns need as the table is generated
     /// ([`WindowedTraceBuilder::pack_finished_tables`]), and the table is laid
     /// out narrow from that, committed from the card and never held wide on
-    /// the host. KECCAK, ECSM, ECDAS and an unchunked KECCAK_RND stay wide.
+    /// the host. KECCAK, ECDAS and an unchunked KECCAK_RND stay wide.
     /// The proof's bytes are the same. Production: on.
     pub pack_finished: bool,
     /// G-pack (`tables::gpack`): the generators write each table packed as
@@ -849,14 +846,13 @@ impl BlockOptions {
     }
 
     /// Every table at most 2^21 rows, COPY at 2^20, KECCAK at 2^17,
-    /// KECCAK_RND at 2^16, ECSM at 2^17, ECDAS at 2^17, windows of 2^20 cycles.
+    /// KECCAK_RND at 2^16, ECDAS at 2^17, windows of 2^20 cycles.
     pub fn production() -> Self {
         Self {
             max_rows: MaxRowsConfig::uniform(BLOCK_MAX_ROWS),
             keccak_rnd_rows_log2: BLOCK_KECCAK_RND_ROWS_LOG2,
             ecdas_rows_log2: BLOCK_ECDAS_ROWS_LOG2,
             keccak_rows_log2: BLOCK_KECCAK_ROWS_LOG2,
-            ecsm_rows_log2: BLOCK_ECSM_ROWS_LOG2,
             copy_rows_log2: BLOCK_COPY_ROWS_LOG2,
             drop_levels: tree_drop_from_env(),
             window_log2: Some(BLOCK_WINDOW_LOG2),
@@ -1437,10 +1433,9 @@ pub(crate) fn narrow_from_env() -> Option<multilinear_block::Narrowing> {
     }
 }
 
-/// `BLOCK_WHIR_KECCAK_LOG2=k` (0..=[`BLOCK_KECCAK_MAX_VARS`]),
-/// `BLOCK_WHIR_ECSM_LOG2=k` (0..=[`BLOCK_ECSM_MAX_VARS`]) and
+/// `BLOCK_WHIR_KECCAK_LOG2=k` (0..=[`BLOCK_KECCAK_MAX_VARS`]) and
 /// `BLOCK_WHIR_COPY_LOG2=k` (0..=[`BLOCK_COPY_MAX_VARS`]): the real-block
-/// tests' KECCAK, ECSM and COPY cuts, to force a split on a block whose tables
+/// tests' KECCAK and COPY cuts, to force a split on a block whose tables
 /// fit one; unset leaves the production ones.
 #[cfg(test)]
 pub(crate) fn chunk_cuts_from_env(options: &mut BlockOptions) {
@@ -1449,11 +1444,6 @@ pub(crate) fn chunk_cuts_from_env(options: &mut BlockOptions) {
             "BLOCK_WHIR_KECCAK_LOG2",
             BLOCK_KECCAK_MAX_VARS,
             &mut options.keccak_rows_log2,
-        ),
-        (
-            "BLOCK_WHIR_ECSM_LOG2",
-            BLOCK_ECSM_MAX_VARS,
-            &mut options.ecsm_rows_log2,
         ),
         (
             "BLOCK_WHIR_COPY_LOG2",
@@ -2850,17 +2840,16 @@ pub(crate) fn block_cpu_heights(
 }
 
 /// The counts a block statement may declare: [`TableCounts::validate`], with
-/// COPY, KECCAK, KECCAK_RND, ECSM and ECDAS chunked (at most
-/// [`BLOCK_MAX_COPY`], [`BLOCK_MAX_KECCAK`], [`BLOCK_MAX_KECCAK_RND`],
-/// [`BLOCK_MAX_ECSM`] and [`BLOCK_MAX_ECDAS`] tables) and ECREC at most
-/// [`BLOCK_MAX_ECREC`] tables, one a range. HINT, BLAKE3 and IS_WH stay at one
-/// table.
+/// COPY, KECCAK, KECCAK_RND and ECDAS chunked (at most [`BLOCK_MAX_COPY`],
+/// [`BLOCK_MAX_KECCAK`], [`BLOCK_MAX_KECCAK_RND`] and [`BLOCK_MAX_ECDAS`]
+/// tables) and ECREC at most [`BLOCK_MAX_ECREC`] tables, one a range. The
+/// retired chips' counts (ECSM, HINT, BLAKE3, IS_WH) stay at one table here
+/// and are refused when nonzero ([`chip_tables`]).
 pub fn validate_block_counts(counts: &TableCounts) -> Result<(), Error> {
     for (name, count, max) in [
         ("copy", counts.copy, BLOCK_MAX_COPY),
         ("keccak", counts.keccak, BLOCK_MAX_KECCAK),
         ("keccak_rnd", counts.keccak_rnd, BLOCK_MAX_KECCAK_RND),
-        ("ecsm", counts.ecsm, BLOCK_MAX_ECSM),
         ("ecdas", counts.ecdas, BLOCK_MAX_ECDAS),
         ("ecrec", counts.ecrec, BLOCK_MAX_ECREC),
     ] {
@@ -2874,7 +2863,6 @@ pub fn validate_block_counts(counts: &TableCounts) -> Result<(), Error> {
     rest.copy = rest.copy.min(1);
     rest.keccak = rest.keccak.min(1);
     rest.keccak_rnd = rest.keccak_rnd.min(1);
-    rest.ecsm = rest.ecsm.min(1);
     rest.ecdas = rest.ecdas.min(1);
     rest.ecrec = rest.ecrec.min(1);
     rest.validate()
@@ -2882,22 +2870,22 @@ pub fn validate_block_counts(counts: &TableCounts) -> Result<(), Error> {
 
 /// The proof-order index range of each chunked table, with its height cap in
 /// variables. The order is [`VmAirs::air_refs`]'s: the [`FIXED_TABLE_COUNT`]
-/// fixed tables, then COPY, KECCAK, KECCAK_RND, ECSM, ECDAS, … (pinned
+/// fixed tables, then COPY, KECCAK, KECCAK_RND, ECDAS, … (pinned
 /// against the AIR names by `chunked_table_ranges_name_the_chunked_airs`).
 /// Counts whose total passed [`TableCounts::total`] cannot overflow these sums.
+/// The retired chips' counts are zero here ([`chip_tables`] refuses any other
+/// first), so they place no table.
 pub(crate) fn chunked_table_ranges(
     counts: &TableCounts,
-) -> [(&'static str, std::ops::Range<usize>, usize); 5] {
+) -> [(&'static str, std::ops::Range<usize>, usize); 4] {
     let copy = FIXED_TABLE_COUNT;
     let keccak = copy + counts.copy;
     let keccak_rnd = keccak + counts.keccak;
-    let ecsm = keccak_rnd + counts.keccak_rnd;
-    let ecdas = ecsm + counts.ecsm;
+    let ecdas = keccak_rnd + counts.keccak_rnd;
     [
         ("COPY", copy..keccak, BLOCK_COPY_MAX_VARS),
         ("KECCAK", keccak..keccak_rnd, BLOCK_KECCAK_MAX_VARS),
-        ("KECCAK_RND", keccak_rnd..ecsm, BLOCK_KECCAK_RND_MAX_VARS),
-        ("ECSM", ecsm..ecdas, BLOCK_ECSM_MAX_VARS),
+        ("KECCAK_RND", keccak_rnd..ecdas, BLOCK_KECCAK_RND_MAX_VARS),
         ("ECDAS", ecdas..ecdas + counts.ecdas, BLOCK_ECDAS_MAX_VARS),
     ]
 }
@@ -2942,9 +2930,9 @@ pub(crate) fn check_bitwise_height(table_num_vars: &[u8]) -> Result<(), Error> {
 
 /// Every chunked table under its cap, against the statement's heights: COPY
 /// at most [`BLOCK_COPY_MAX_VARS`] variables, KECCAK
-/// [`BLOCK_KECCAK_MAX_VARS`], KECCAK_RND [`BLOCK_KECCAK_RND_MAX_VARS`], ECSM
-/// [`BLOCK_ECSM_MAX_VARS`] and ECDAS [`BLOCK_ECDAS_MAX_VARS`]. Run once the heights are known to be one per
-/// table.
+/// [`BLOCK_KECCAK_MAX_VARS`], KECCAK_RND [`BLOCK_KECCAK_RND_MAX_VARS`] and
+/// ECDAS [`BLOCK_ECDAS_MAX_VARS`]. Run once the heights are known to be one per
+/// table, after [`chip_tables`].
 pub(crate) fn check_chunked_heights(
     counts: &TableCounts,
     table_num_vars: &[u8],
@@ -3061,12 +3049,12 @@ pub(crate) fn retired_tables(counts: &TableCounts) -> Result<(), Error> {
     }
 }
 
-/// The tables of the chips the word format takes no call of yet, by name:
-/// the accelerators' counts in a statement but COPY's (COPY_W's under the
-/// word format), KECCAK's (KECCAK_W's: keccak256 alone) and its round
-/// chip's, ECREC's (ECREC_W's) and ECDAS's (no memory: ECREC's chains),
-/// whose word messages MEMW_W takes. IS_WH holds the permute mode's
-/// pointers, which KECCAK_W has not.
+/// The tables of the retired chips, by name: the accelerators' counts in a
+/// statement but COPY's (COPY_W's under the word format), KECCAK's
+/// (KECCAK_W's: keccak256 alone) and its round chip's, ECREC's (ECREC_W's)
+/// and ECDAS's (no memory: ECREC's chains), whose word messages MEMW_W
+/// takes. No AIR of a retired chip is left; the statement keeps their counts
+/// as it always has.
 fn chip_counts(counts: &TableCounts, _words: [u64; 7]) -> [(&'static str, u64); 4] {
     // Every count named, so a table added to the counts is placed here before
     // the verifier builds: refused below, or one of the format's.
@@ -3093,7 +3081,7 @@ fn chip_counts(counts: &TableCounts, _words: [u64; 7]) -> [(&'static str, u64); 
         keccak_rnd: _,
         ecrec: _,
         ecdas: _,
-        // The chips it takes no call of yet.
+        // The retired chips.
         is_wh,
         blake3,
         ecsm,
@@ -3107,12 +3095,10 @@ fn chip_counts(counts: &TableCounts, _words: [u64; 7]) -> [(&'static str, u64); 
     ]
 }
 
-/// Refuses a statement that states a table of a chip the word memory format
-/// takes no call of yet: IS_WH (KECCAK's permute mode), BLAKE3, ECSM, HINT.
-/// Those chips still read and write memory by byte messages, which nothing
-/// receives under the word format: a block that calls one is not provable
-/// under it, and the verifier says so by its counts instead of leaving it to
-/// the bus. COPY's tables (COPY_W's), KECCAK's (KECCAK_W's) and its round
+/// Refuses a statement that states a table of a retired chip: IS_WH, BLAKE3,
+/// ECSM, HINT. No AIR of them is left and the executor refuses their calls;
+/// the verifier refuses their counts by name before it places any table
+/// from the counts. COPY's tables (COPY_W's), KECCAK's (KECCAK_W's) and its round
 /// chip's, ECREC's (ECREC_W's) and ECDAS's, and MEMW_W's, which takes their
 /// word messages, are the format's.
 pub(crate) fn chip_tables(counts: &TableCounts, words: [u64; 7]) -> Result<(), Error> {
@@ -3354,7 +3340,7 @@ pub(crate) fn split_rows(table: TraceTable<F, E>, rows: usize) -> Vec<TraceTable
 }
 
 /// [`split_rows`] for a family the block cuts at a fixed number of rows
-/// (KECCAK_RND, KECCAK, ECSM, ECDAS), keeping as many pieces as `padding`
+/// (KECCAK_RND, KECCAK, ECDAS), keeping as many pieces as `padding`
 /// counts ([`CutPadding::tables`]) of the table's real rows: its rows up to the
 /// last one whose `mu` (the family's multiplicity column, zero on a padding
 /// row) is set. Under [`CutPadding::LastTable`] the pieces of padding rows
@@ -4974,18 +4960,6 @@ pub(crate) fn split_copy(traces: &mut Traces, rows_log2: usize, padding: CutPadd
     // COPY's tables are COPY_W's.
     let mu = crate::tables::copy_w::cols::MU;
     traces.copies = std::mem::take(&mut traces.copies)
-        .into_iter()
-        .flat_map(|table| split_cut(table, rows, mu, padding))
-        .collect();
-}
-
-/// Cuts every ECSM table into tables of at most `2^rows_log2` rows, as many as
-/// `padding` keeps ([`split_cut`]): a row is one whole scalar multiplication,
-/// so a cut falls between calls ([`BLOCK_ECSM_ROWS_LOG2`]).
-pub(crate) fn split_ecsm(traces: &mut Traces, rows_log2: usize, padding: CutPadding) {
-    let rows = 1usize << rows_log2;
-    let mu = crate::tables::ecsm::cols::MU;
-    traces.ecsms = std::mem::take(&mut traces.ecsms)
         .into_iter()
         .flat_map(|table| split_cut(table, rows, mu, padding))
         .collect();
@@ -9314,7 +9288,6 @@ fn prove_streamed_on_host<'a>(
                 if options.finish_cuts {
                     builder = builder.cuts_at_finish(
                         1usize << options.keccak_rows_log2,
-                        1usize << options.ecsm_rows_log2,
                         1usize << options.ecdas_rows_log2,
                         1usize << options.copy_rows_log2,
                     )?;
@@ -9850,7 +9823,6 @@ fn prove_streamed_on_host<'a>(
                 if !options.finish_cuts {
                     split_ecdas(&mut rest, options.ecdas_rows_log2, padding, format.ecdas);
                     split_keccak(&mut rest, options.keccak_rows_log2, padding);
-                    split_ecsm(&mut rest, options.ecsm_rows_log2, padding);
                     split_copy(&mut rest, options.copy_rows_log2, padding);
                 }
                 if deviations.omit_first_keccak_rnd && !rest.keccak_rnds.is_empty() {

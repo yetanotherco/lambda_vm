@@ -781,7 +781,6 @@ pub(in crate::block_whir) fn validate_options(options: &BlockOptions) -> WireRes
         (options.keccak_rnd_rows_log2, BLOCK_KECCAK_RND_ROWS_LOG2),
         (options.ecdas_rows_log2, BLOCK_ECDAS_ROWS_LOG2),
         (options.keccak_rows_log2, BLOCK_KECCAK_ROWS_LOG2),
-        (options.ecsm_rows_log2, BLOCK_ECSM_ROWS_LOG2),
         (options.copy_rows_log2, BLOCK_COPY_ROWS_LOG2),
     ]
     .into_iter()

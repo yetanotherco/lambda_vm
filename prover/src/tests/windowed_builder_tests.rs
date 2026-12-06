@@ -150,9 +150,7 @@ pub(crate) fn same_traces(a: &Traces, b: &Traces) {
     same_list("COPY", &a.copies, &b.copies);
     same_list("KECCAK", &a.keccaks, &b.keccaks);
     same_list("KECCAK_RND", &a.keccak_rnds, &b.keccak_rnds);
-    same_list("ECSM", &a.ecsms, &b.ecsms);
     same_list("ECDAS", &a.ecdases, &b.ecdases);
-    same_list("HINT", &a.hints, &b.hints);
     same_list("PAGE", &a.pages, &b.pages);
     same_list("LT", &a.lts, &b.lts);
     same_list("MUL", &a.muls, &b.muls);
@@ -168,9 +166,7 @@ pub(crate) fn same_traces(a: &Traces, b: &Traces) {
     same("REGISTER", &a.register, &b.register);
     same("HALT", &a.halt, &b.halt);
     same("KECCAK_RC", &a.keccak_rc, &b.keccak_rc);
-    same("BLAKE3", &a.blake3, &b.blake3);
     assert_eq!(a.public_output_bytes, b.public_output_bytes);
-    assert_eq!(a.num_blake3_ops, b.num_blake3_ops);
     assert_eq!(a.page_configs.len(), b.page_configs.len());
     assert_eq!(
         format!("{:?}", a.table_counts()),
@@ -419,9 +415,9 @@ fn nightly_windowed_split_table_matrix() {
 
 #[cfg(feature = "parallel")]
 fn check_split_tables(cuts: &[usize], windows: &[usize]) {
-    use crate::block_whir::{split_copy, split_ecdas, split_ecsm, split_keccak};
+    use crate::block_whir::{split_copy, split_ecdas, split_keccak};
     let max_rows = MaxRowsConfig::small();
-    let mut cut_any = [false; 4];
+    let mut cut_any = [false; 3];
     for name in [
         "test_keccak256",
         "test_ecrec",
@@ -434,14 +430,8 @@ fn check_split_tables(cuts: &[usize], windows: &[usize]) {
         for &log2 in cuts {
             let rows = 1usize << log2;
             let mut want = reference.clone();
-            let counts = [
-                want.keccaks.len(),
-                want.ecsms.len(),
-                want.ecdases.len(),
-                want.copies.len(),
-            ];
+            let counts = [want.keccaks.len(), want.ecdases.len(), want.copies.len()];
             split_keccak(&mut want, log2, padding());
-            split_ecsm(&mut want, log2, padding());
             split_ecdas(
                 &mut want,
                 log2,
@@ -451,7 +441,6 @@ fn check_split_tables(cuts: &[usize], windows: &[usize]) {
             split_copy(&mut want, log2, padding());
             for (any, (before, after)) in cut_any.iter_mut().zip(counts.iter().zip([
                 want.keccaks.len(),
-                want.ecsms.len(),
                 want.ecdases.len(),
                 want.copies.len(),
             ])) {
@@ -461,27 +450,25 @@ fn check_split_tables(cuts: &[usize], windows: &[usize]) {
                 let (cut, _) = windowed_with(&program, &logs, &max_rows, window, true, |b| {
                     b.drop_streamed_ops()
                         .expect("before any window")
-                        .cuts_at_finish(rows, rows, rows, rows)
+                        .cuts_at_finish(rows, rows, rows)
                         .expect("powers of two")
                 });
                 same_traces(&want, &cut);
             }
         }
     }
-    // ECSM is not: the word walk refuses its calls, so no program here has
-    // an ECSM row.
     assert_eq!(
         cut_any,
-        [true, false, true, true],
-        "every family the word walk takes was cut into several tables"
+        [true, true, true],
+        "every family was cut into several tables"
     );
-    for (keccak, ecsm, ecdas, copy) in [(6, 4, 4, 4), (4, 0, 4, 4), (4, 4, 12, 4), (4, 4, 4, 6)] {
+    for (keccak, ecdas, copy) in [(6, 4, 4), (0, 4, 4), (4, 12, 4), (4, 4, 6)] {
         assert!(
             WindowedTraceBuilder::new(&run("test_keccak256").0, &[], &max_rows)
                 .expect("the builder")
-                .cuts_at_finish(keccak, ecsm, ecdas, copy)
+                .cuts_at_finish(keccak, ecdas, copy)
                 .is_err(),
-            "{keccak}/{ecsm}/{ecdas}/{copy} is refused"
+            "{keccak}/{ecdas}/{copy} is refused"
         );
     }
 }
@@ -1052,7 +1039,7 @@ fn a_chunk_is_only_put_back_into_its_placeholder() {
 fn table_digests(t: &Traces) -> Vec<(String, String)> {
     use rayon::prelude::*;
     let mut tables: Vec<(String, &Table)> = Vec::new();
-    let lists: [(&str, &Vec<Table>); 17] = [
+    let lists: [(&str, &Vec<Table>); 15] = [
         ("CPU", &t.cpus),
         ("MEMW_R", &t.memw_registers),
         ("SHIFT", &t.shifts),
@@ -1060,9 +1047,7 @@ fn table_digests(t: &Traces) -> Vec<(String, String)> {
         ("COPY", &t.copies),
         ("KECCAK", &t.keccaks),
         ("KECCAK_RND", &t.keccak_rnds),
-        ("ECSM", &t.ecsms),
         ("ECDAS", &t.ecdases),
-        ("HINT", &t.hints),
         ("PAGE", &t.pages),
         ("LT", &t.lts),
         ("MUL", &t.muls),
@@ -1082,7 +1067,6 @@ fn table_digests(t: &Traces) -> Vec<(String, String)> {
         ("REGISTER", &t.register),
         ("HALT", &t.halt),
         ("KECCAK_RC", &t.keccak_rc),
-        ("BLAKE3", &t.blake3),
     ] {
         tables.push((name.to_string(), table));
     }

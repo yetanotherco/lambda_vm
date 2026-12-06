@@ -15,7 +15,6 @@
 use executor::vm::instruction::execution::KECCAK256_RATE_BYTES;
 use stark::constraints::builder::ConstraintBuilder;
 
-use super::is_wh::IsWhKey;
 use super::types::{GoldilocksExtension, GoldilocksField};
 
 /// Bytes of a block (the rate).
@@ -144,20 +143,6 @@ pub fn sponge_ops(t: u64, ptr: u64, out: u64, input: &[u8]) -> Vec<KeccakOperati
             }
         })
         .collect()
-}
-
-/// The `IS_WH` sends of the KECCAK table: one per lane of every permute row, the top
-/// 48 bits of `state_ptr[lane] = state_addr + 8·lane` (`keccak:c:range_state_ptr`).
-pub fn is_wh_keys(ops: &[KeccakOperation]) -> impl Iterator<Item = IsWhKey> + '_ {
-    ops.iter().filter(|op| op.sponge.is_none()).flat_map(|op| {
-        (0..25u64).map(move |lane_idx| {
-            let ptr = op
-                .state_addr
-                .checked_add(lane_idx * 8)
-                .expect("keccak state address range must be validated by the executor");
-            IsWhKey::of_dword(ptr)
-        })
-    })
 }
 
 /// The most KECCAK rows one proof may hold for the sponge mode's counting

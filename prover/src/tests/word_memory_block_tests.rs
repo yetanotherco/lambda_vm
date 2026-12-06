@@ -276,39 +276,49 @@ fn assert_moved_word_row_refused(family: usize, ts: usize) {
     );
 }
 
-/// ★ A hand-built word block stating the table of a chip the format takes no
-/// call of yet is refused by the chip rule alone: an honest chip-free build
-/// with one HINT table of padding rows added (every interaction at
-/// multiplicity zero, so every bus still balances) proves, and the verifier
-/// refuses it for stating HINT; with the chip rule taken out (a control
-/// mutant) it verifies. The verifier does not leave such a chip's table under
-/// the word format to the bus.
+/// ★ An honest word block restated to state one table of a retired chip
+/// (ECSM, HINT, BLAKE3 or IS_WH) is refused by the chip rule, by name; with
+/// the chip rule taken out (a control mutant) it is still refused, by another
+/// check: no AIR of the chip exists, so the stated tables no longer line up
+/// with the frame's. Never verified.
 #[test]
-fn a_word_block_stating_a_chip_table_is_refused_by_the_chip_rule_alone() {
+fn a_word_block_stating_a_retired_chip_table_is_refused() {
     let words = format();
     let elf = asm_elf_bytes("fused_mem_cases");
-    let mut forged = word_build(&elf, &words);
-    forged.hints = vec![crate::tables::hint::generate_hint_trace(&[])];
-    let proof = prove_built(&elf, &mut forged, &words).expect("the forged build proves");
-    assert_eq!(
-        proof.table_counts.hint, 1,
-        "the proof states one HINT table"
-    );
-    let refused = verify_block_whir(&proof, &elf, &ProofOptions::default_test_options(), &words);
-    assert!(
-        matches!(&refused, Err(crate::Error::InvalidTableCounts(why)) if why.contains("no HINT table")),
-        "refused by the chip rule: {refused:?}"
-    );
-    CHIP_COUNTS_UNCHECKED.with(|c| c.set(true));
-    let control = verifies(&proof, &elf, &words);
-    CHIP_COUNTS_UNCHECKED.with(|c| c.set(false));
-    assert!(control, "without the chip rule the forged block verifies");
+    let mut built = word_build(&elf, &words);
+    let proof = prove_built(&elf, &mut built, &words).expect("the honest build proves");
+    assert!(verifies(&proof, &elf, &words), "the honest block verifies");
+    type Field = fn(&mut crate::TableCounts) -> &mut usize;
+    let chips: [(&str, Field); 4] = [
+        ("ECSM", |c| &mut c.ecsm),
+        ("HINT", |c| &mut c.hint),
+        ("BLAKE3", |c| &mut c.blake3),
+        ("IS_WH", |c| &mut c.is_wh),
+    ];
+    for (name, field) in chips {
+        let mut forged = proof.clone();
+        *field(&mut forged.table_counts) = 1;
+        let refused =
+            verify_block_whir(&forged, &elf, &ProofOptions::default_test_options(), &words);
+        assert!(
+            matches!(&refused, Err(crate::Error::InvalidTableCounts(why))
+                if why.contains(&format!("no {name} table"))),
+            "{name}: refused by the chip rule: {refused:?}"
+        );
+        CHIP_COUNTS_UNCHECKED.with(|c| c.set(true));
+        let control = verifies(&forged, &elf, &words);
+        CHIP_COUNTS_UNCHECKED.with(|c| c.set(false));
+        assert!(
+            !control,
+            "{name}: without the chip rule it is still refused"
+        );
+    }
 }
 
 /// ★ A hand-built word block stating a call table whose kind has not landed
 /// is refused by the call-table rule alone: an honest chip-free build with
 /// one stand-in table of padding rows added as the BLAKE2B kind's (the
-/// stand-in AIR is HINT's under the kind's name, every interaction at
+/// stand-in AIR under the kind's name, every interaction at
 /// multiplicity zero, so every bus still balances) is refused by the prover
 /// by name, proves with the rule taken out, and the verifier refuses it by
 /// name; with the rule taken out (the control mutant) it verifies. The
@@ -321,7 +331,7 @@ fn a_word_block_stating_a_call_table_is_refused_by_the_call_rule_alone() {
     let mut forged = word_build(&elf, &words);
     forged.call_tables = vec![(
         CallTable::Blake2b,
-        vec![crate::tables::hint::generate_hint_trace(&[])],
+        vec![crate::table_airs::create_stand_in_trace()],
     )];
     let why = "the word memory format takes no BLAKE2B call yet: no BLAKE2B table, not 1";
     let refused = prove_built(&elf, &mut forged, &words);
@@ -365,8 +375,8 @@ fn the_verifiers_preprocessed_columns_are_the_airs_declared_count() {
     use crate::multilinear_prove::verifier_preprocessed_mles;
     use crate::tables::types::FE;
     let opts = ProofOptions::default_test_options();
-    let hint = || crate::test_utils::create_hint_air(&opts);
-    let plain = verifier_preprocessed_mles(&hint()).expect("no columns declared, none handed");
+    let stand_in = || crate::table_airs::create_stand_in_air(&opts, "STAND_IN");
+    let plain = verifier_preprocessed_mles(&stand_in()).expect("no columns declared, none handed");
     assert!(plain.is_empty());
     let k = crate::tables::sha256::k_air(&opts);
     assert_eq!(
@@ -374,20 +384,20 @@ fn the_verifiers_preprocessed_columns_are_the_airs_declared_count() {
         Some(2),
         "SHA256_K hands the two columns it declares"
     );
-    let count_alone = hint().with_preprocessed([0u8; 32], 1);
+    let count_alone = stand_in().with_preprocessed([0u8; 32], 1);
     let refused = verifier_preprocessed_mles(&count_alone).map(|c| c.len());
     assert!(
         matches!(&refused, Err(crate::Error::InvalidTableCounts(why))
-            if why == "HINT: the AIR declares 1 preprocessed columns and hands 0"),
+            if why == "STAND_IN: the AIR declares 1 preprocessed columns and hands 0"),
         "a count with no columns: {refused:?}"
     );
     let two: std::sync::Arc<dyn Fn() -> Vec<Vec<FE>> + Send + Sync> =
         std::sync::Arc::new(|| vec![vec![FE::zero(); 4], vec![FE::zero(); 4]]);
-    let more = hint().with_preprocessed_columns([0u8; 32], 1, two);
+    let more = stand_in().with_preprocessed_columns([0u8; 32], 1, two);
     let refused = verifier_preprocessed_mles(&more).map(|c| c.len());
     assert!(
         matches!(&refused, Err(crate::Error::InvalidTableCounts(why))
-            if why == "HINT: the AIR declares 1 preprocessed columns and hands 2"),
+            if why == "STAND_IN: the AIR declares 1 preprocessed columns and hands 2"),
         "more columns than declared: {refused:?}"
     );
 }
@@ -395,7 +405,7 @@ fn the_verifiers_preprocessed_columns_are_the_airs_declared_count() {
 /// ★ A hand-built word block whose call table's AIR declares a preprocessed
 /// column by count alone (no column builder, so it hands the verifier no copy)
 /// is refused by the block verifier by name, before any proof byte is read:
-/// the stand-in table of the BLAKE2B kind (HINT's AIR under the kind's name,
+/// the stand-in table of the BLAKE2B kind (the stand-in AIR under the kind's name,
 /// under the call-table control mutant so the kind is taken) declaring one
 /// fixed column proves, and the verifier refuses it for the column it was
 /// not handed. Taken as handed, the statement would check no column and the
@@ -409,7 +419,7 @@ fn a_call_table_declaring_fixed_columns_it_does_not_hand_is_refused() {
     let mut forged = word_build(&elf, &words);
     forged.call_tables = vec![(
         CallTable::Blake2b,
-        vec![crate::tables::hint::generate_hint_trace(&[])],
+        vec![crate::table_airs::create_stand_in_trace()],
     )];
     CALL_TABLES_UNCHECKED.with(|c| c.set(true));
     STAND_IN_DECLARED.with(|c| c.set(Some(1)));
@@ -889,17 +899,14 @@ fn prove_with(
 /// `ecrecover_cases` guest) proves and verifies under the word memory format
 /// on a valid signature, a zero hash, an r that is no curve x and r or s out of
 /// range ([`ethrex_ecrecover_input`]), at aligned and unaligned operands: one
-/// ECREC call a case with r and s in range and no HINT or ECSM call (no HINT or
-/// ECSM table), the valid signature's key and the zero hash's recovered by the
+/// ECREC call a case with r and s in range, the valid signature's key and the zero hash's recovered by the
 /// ECREC call, `r = 5` answered "no key" by it (`RecoveryFailed`), and `r` or `s`
 /// at 0 or N refused by the guest before any call (`InvalidSignature`), the
 /// public output the run's.
 #[test]
 fn a_word_block_decides_every_ecrecover_in_software_or_by_ecrec() {
     use executor::vm::instruction::decoding::Instruction;
-    use executor::vm::instruction::execution::{
-        ECREC_SYSCALL_NUMBER, ECSM_SYSCALL_NUMBER, HINT_SYSCALL_NUMBER,
-    };
+    use executor::vm::instruction::execution::ECREC_SYSCALL_NUMBER;
     let elf = rust_elf_bytes("ecrecover_cases");
     let input = ethrex_ecrecover_input();
     let program = executor::elf::Elf::load(&elf).expect("the ELF loads");
@@ -920,16 +927,11 @@ fn a_word_block_decides_every_ecrecover_in_software_or_by_ecrec() {
             .count()
     };
     assert_eq!(
-        [
-            ECREC_SYSCALL_NUMBER,
-            HINT_SYSCALL_NUMBER,
-            ECSM_SYSCALL_NUMBER
-        ]
-        .map(calls),
+        calls(ECREC_SYSCALL_NUMBER),
         // 9 → 5: the guest refuses r or s out of range (the four cases at 0 or
         // N) before any call, as the software path does.
-        [5, 0, 0],
-        "one ECREC call a case with r and s in range, no HINT or ECSM call"
+        5,
+        "one ECREC call a case with r and s in range"
     );
     let output = &run.return_values.memory_values;
     let tags: Vec<u8> = output.chunks(33).map(|answer| answer[0]).collect();
@@ -946,10 +948,7 @@ fn a_word_block_decides_every_ecrecover_in_software_or_by_ecrec() {
     let proof = prove_with(&elf, &input, &words).expect("the word block proves");
     assert!(verifies(&proof, &elf, &words), "the word block verifies");
     let c = &proof.table_counts;
-    assert!(
-        c.ecrec > 0 && c.hint == 0 && c.ecsm == 0,
-        "ECREC_W, no HINT or ECSM table: {c:?}"
-    );
+    assert!(c.ecrec > 0, "ECREC_W: {c:?}");
     assert_eq!(&proof.public_output, output, "the run's public output");
     println!(
         "WORD ECRECOVER BLOCK: {} cycles, ECREC_W {} ECDAS {}, word tables {:?}",
@@ -1029,8 +1028,7 @@ fn a_word_block_recovers_a_key_with_no_chain_row() {
 /// `verify` runs, accepts its last-level file; the public output is
 /// `RecoveryFailed`, the valid key's address hash, the transfer's sender's,
 /// then `RecoveryFailed`; the run is short (a software recovery alone is
-/// about 1.6 M cycles); the statement holds word tables and ECREC_W, no HINT
-/// or ECSM table. The same file is refused for a statement with another
+/// about 1.6 M cycles); the statement holds word tables and ECREC_W. The same file is refused for a statement with another
 /// public output, by the last proof (the block's words and level 1's
 /// columns digest are its public input).
 /// The default prover installs the process format, so the block is proved
@@ -1102,10 +1100,7 @@ fn a_block_with_a_bailing_ecrecover_in_a_process_of_its_own() {
     output.extend_from_slice(&[0u8; 32]);
     assert_eq!(statement.public_output, output, "the answers");
     let c = statement.table_counts;
-    assert!(
-        c.ecrec > 0 && c.hint == 0 && c.ecsm == 0,
-        "ECREC_W, no HINT or ECSM table: {c:?}"
-    );
+    assert!(c.ecrec > 0, "ECREC_W: {c:?}");
     assert!(
         statement.word_memory.iter().any(|&n| n > 0),
         "word tables: {:?}",
@@ -2700,8 +2695,7 @@ fn point_evaluation_input() -> Vec<u8> {
 /// block guest's crypto provider, as a block runs it) on a valid proof of the
 /// consensus specs' vectors, built under the word memory format and proved
 /// from its traces. The run makes the call's base-field and extension calls,
-/// the SHA-256 compressions of the commitment's versioned hash, and no HINT
-/// or ECSM call; the proof states the four SHA-256 kinds, FP381 and FP2_381
+/// the SHA-256 compressions of the commitment's versioned hash; the proof states the four SHA-256 kinds, FP381 and FP2_381
 /// through the call-table list and verifies; its public output is the run's: success,
 /// 50,000 gas, the precompile's 64 bytes. Run on a build server:
 ///   cargo test -p lambda-vm-prover --release --features test-security --lib \
@@ -2753,8 +2747,6 @@ fn a_kzg_point_evaluation_proves_with_the_field_call_tables() {
         ]
         .map(|kind| [kind.id(), 1])
     );
-    let c = &proof.table_counts;
-    assert!(c.hint == 0 && c.ecsm == 0, "no HINT or ECSM table: {c:?}");
     let start = std::time::Instant::now();
     assert!(verifies(&proof, &elf, &words), "the block verifies");
     assert_eq!(&proof.public_output, output, "the run's public output");

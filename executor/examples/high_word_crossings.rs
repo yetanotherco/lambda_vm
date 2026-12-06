@@ -15,9 +15,8 @@ use executor::elf::Elf;
 use executor::vm::engine::{Engine, EngineKind};
 use executor::vm::history::{ECALL, NO_ACCESS, WORD_BYTES};
 use executor::vm::instruction::execution::{
-    BLAKE3_ABSORB_SYSCALL_NUMBER, BLAKE3_SYSCALL_NUMBER, DMA_MEMCPY_SYSCALL_NUMBER,
-    DMA_MEMSET_SYSCALL_NUMBER, ECREC_SYSCALL_NUMBER, ECSM_SYSCALL_NUMBER, HINT_SYSCALL_NUMBER,
-    KECCAK_SYSCALL_NUMBER, KECCAK256_SYSCALL_NUMBER,
+    DMA_MEMCPY_SYSCALL_NUMBER, DMA_MEMSET_SYSCALL_NUMBER, ECREC_SYSCALL_NUMBER,
+    KECCAK256_SYSCALL_NUMBER,
 };
 use executor::vm::memory::PRIVATE_INPUT_START_INDEX;
 use std::collections::BTreeMap;
@@ -31,15 +30,10 @@ fn syscall_name(number: u64) -> String {
     match number {
         64 => "commit".into(),
         93 => "halt".into(),
-        KECCAK_SYSCALL_NUMBER => "keccak-permute".into(),
         KECCAK256_SYSCALL_NUMBER => "keccak256".into(),
-        BLAKE3_SYSCALL_NUMBER => "blake3".into(),
-        BLAKE3_ABSORB_SYSCALL_NUMBER => "blake3-absorb".into(),
-        ECSM_SYSCALL_NUMBER => "ecsm".into(),
         ECREC_SYSCALL_NUMBER => "ecrec".into(),
         DMA_MEMCPY_SYSCALL_NUMBER => "memcpy".into(),
         DMA_MEMSET_SYSCALL_NUMBER => "memset".into(),
-        HINT_SYSCALL_NUMBER => "hint".into(),
         other => format!("{other:#x}"),
     }
 }

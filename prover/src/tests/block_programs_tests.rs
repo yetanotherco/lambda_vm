@@ -1,72 +1,51 @@
 //! The programs the classic whole-run prover's tests proved (`prove_elfs_tests`, deleted with that
 //! builder), each proved and verified through the block path: the windowed build, the word
-//! memory format, the in-row register format (`BlockFormat::production()`). A program that calls
-//! a chip the word format takes no call of yet (BLAKE3, ECSM, KECCAK's permute mode through
-//! IS_WH) is refused by the word walk instead, naming the syscall (`word_walk::refuse_syscall`;
-//! the verifier refuses those chips' counts too, `block_whir::chip_tables`); a refusal of any
-//! other kind fails the test.
+//! memory format, the in-row register format (`BlockFormat::production()`).
 
 use crate::block_whir::{BlockFormat, Deviations, prove_block_whir_with, verify_block_whir};
 use crate::tables::MaxRowsConfig;
 use crate::test_utils::asm_elf_bytes;
 use stark::proof::options::ProofOptions;
 
-/// What a program's block prove does: it proves and verifies, or it is refused because it
-/// calls a chip the word format does not take yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Outcome {
-    Proves,
-    ChipRefused,
-}
-
-use Outcome::{ChipRefused, Proves};
-
-/// Every program the deleted `prove_elfs_tests` proved, and its outcome under the block path.
-const PROGRAMS: [(&str, Outcome); 38] = [
-    ("sub", Proves),
-    ("sub_neg_result", Proves),
-    ("comprehensive_test", Proves),
-    ("sign_ext_edge_cases_8", Proves),
-    ("misalign_lh", Proves),
-    ("misalign_lhu", Proves),
-    ("misalign_lw", Proves),
-    ("misalign_lwu", Proves),
-    ("misalign_ld", Proves),
-    ("misalign_sh", Proves),
-    ("misalign_sw", Proves),
-    ("misalign_sd", Proves),
-    ("mulw_overflow", Proves),
-    ("divuw_high_bit", Proves),
-    ("remuw_high_bit", Proves),
-    ("divw_zero", Proves),
-    ("remw_overflow", Proves),
-    ("remw_zero", Proves),
-    ("fence", Proves),
-    ("test_lb_lh_8", Proves),
-    ("test_sb_sh_8", Proves),
-    ("lw_sw", Proves),
-    ("test_memw_split_ts", Proves),
-    ("all_branches_16", Proves),
-    ("all_loadstore_32", Proves),
-    ("arith_8", Proves),
-    ("test_add_8", Proves),
-    ("deep_stack", Proves),
-    ("heap_alloc", Proves),
-    ("test_commit_4", Proves),
-    ("test_keccak256", Proves),
-    ("test_ecrec", Proves),
-    ("test_keccak", ChipRefused),
-    ("test_keccak_multi", ChipRefused),
-    ("test_blake3", ChipRefused),
-    ("test_blake3_absorb", ChipRefused),
-    ("test_ecsm", ChipRefused),
-    ("test_ecsm_multi", ChipRefused),
+/// Every program the deleted `prove_elfs_tests` proved that still exists.
+const PROGRAMS: [&str; 32] = [
+    "sub",
+    "sub_neg_result",
+    "comprehensive_test",
+    "sign_ext_edge_cases_8",
+    "misalign_lh",
+    "misalign_lhu",
+    "misalign_lw",
+    "misalign_lwu",
+    "misalign_ld",
+    "misalign_sh",
+    "misalign_sw",
+    "misalign_sd",
+    "mulw_overflow",
+    "divuw_high_bit",
+    "remuw_high_bit",
+    "divw_zero",
+    "remw_overflow",
+    "remw_zero",
+    "fence",
+    "test_lb_lh_8",
+    "test_sb_sh_8",
+    "lw_sw",
+    "test_memw_split_ts",
+    "all_branches_16",
+    "all_loadstore_32",
+    "arith_8",
+    "test_add_8",
+    "deep_stack",
+    "heap_alloc",
+    "test_commit_4",
+    "test_keccak256",
+    "test_ecrec",
 ];
 
-/// Each program proves and verifies as a block (or is refused by name, see the module docs).
+/// Each program proves and verifies as a block.
 ///
-/// Mutation: a program's outcome flipped in the table fails it (a proof where a refusal was
-/// expected, or the other way).
+/// Mutation: a program the block path refuses or does not verify fails it.
 #[test]
 fn the_classic_provers_programs_prove_and_verify_as_blocks() {
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
@@ -74,7 +53,7 @@ fn the_classic_provers_programs_prove_and_verify_as_blocks() {
     let options = super::block_whir_tests::options(MaxRowsConfig::small(), 3);
     let proof_options = ProofOptions::default_test_options();
     let mut wrong = Vec::new();
-    for (name, outcome) in PROGRAMS {
+    for name in PROGRAMS {
         let elf = asm_elf_bytes(name);
         let proved = prove_block_whir_with(
             &elf,
@@ -84,44 +63,25 @@ fn the_classic_provers_programs_prove_and_verify_as_blocks() {
             &options,
             &Deviations::default(),
         );
-        let got = match proved {
+        match proved {
             Ok((proof, _)) => match verify_block_whir(&proof, &elf, &proof_options, &format) {
-                Ok(true) => Proves,
-                other => {
-                    wrong.push(format!("{name}: proved but did not verify: {other:?}"));
-                    continue;
-                }
+                Ok(true) => eprintln!("BLOCK PROGRAM {name}: proves"),
+                other => wrong.push(format!("{name}: proved but did not verify: {other:?}")),
             },
-            Err(e)
-                if e.to_string()
-                    .contains("the word memory format proves no syscall but")
-                    && e.to_string().contains(
-                        "HINT, ECSM, BLAKE3 and Keccak permutation calls are not provable",
-                    ) =>
-            {
-                ChipRefused
-            }
-            Err(e) => {
-                wrong.push(format!("{name}: refused, not by a chip: {e}"));
-                continue;
-            }
-        };
-        eprintln!("BLOCK PROGRAM {name}: {got:?}");
-        if got != outcome {
-            wrong.push(format!("{name}: {got:?}, expected {outcome:?}"));
+            Err(e) => wrong.push(format!("{name}: refused: {e}")),
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// (f) The six Ecall receivers carry pairwise-distinct syscall numbers.
+/// (f) The Ecall receivers carry pairwise-distinct syscall numbers.
 ///
 /// This is the premise the whole omission argument rests on: CPU sends the
-/// syscall number as trace data, each receiver matches its own constant, and
-/// BLAKE3's is matched by no other table — so removing BLAKE3 leaves its sends
-/// unreceivable rather than absorbed by a neighbour. That is currently true by
-/// inspection of six literals in five files, which is exactly the kind of fact
-/// that stops being true silently.
+/// syscall number as trace data, each receiver matches its own constant, and no
+/// receiver's is matched by another table — so removing a table leaves its sends
+/// unreceivable rather than absorbed by a neighbour. That is true by inspection
+/// of literals in several files, which is exactly the kind of fact that stops
+/// being true silently.
 ///
 /// A collision here would not be a failed test so much as a soundness break: two
 /// tables sharing a number could receive each other's sends, and a workload
@@ -129,8 +89,8 @@ fn the_classic_provers_programs_prove_and_verify_as_blocks() {
 #[test]
 fn the_ecall_receiver_syscall_numbers_are_pairwise_distinct() {
     use executor::vm::instruction::execution::{
-        BLAKE3_SYSCALL_NUMBER, DMA_MEMCPY_SYSCALL_NUMBER, DMA_MEMSET_SYSCALL_NUMBER,
-        ECSM_SYSCALL_NUMBER, HINT_SYSCALL_NUMBER, KECCAK_SYSCALL_NUMBER,
+        DMA_MEMCPY_SYSCALL_NUMBER, DMA_MEMSET_SYSCALL_NUMBER, ECREC_SYSCALL_NUMBER,
+        KECCAK256_SYSCALL_NUMBER, SHA256_SYSCALL_NUMBER,
     };
 
     // HALT and COPY's `write` spell their numbers inline in their receivers
@@ -143,10 +103,9 @@ fn the_ecall_receiver_syscall_numbers_are_pairwise_distinct() {
         ("COPY write", WRITE_SYSCALL_NUMBER),
         ("COPY memcpy", DMA_MEMCPY_SYSCALL_NUMBER),
         ("COPY memset", DMA_MEMSET_SYSCALL_NUMBER),
-        ("KECCAK", KECCAK_SYSCALL_NUMBER),
-        ("BLAKE3", BLAKE3_SYSCALL_NUMBER),
-        ("ECSM", ECSM_SYSCALL_NUMBER),
-        ("HINT", HINT_SYSCALL_NUMBER),
+        ("KECCAK_W", KECCAK256_SYSCALL_NUMBER),
+        ("ECREC", ECREC_SYSCALL_NUMBER),
+        ("SHA256", SHA256_SYSCALL_NUMBER),
     ];
 
     for (i, (name_a, a)) in receivers.iter().enumerate() {

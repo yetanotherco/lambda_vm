@@ -16,9 +16,6 @@ use stark::traits::AIR;
 
 use crate::constraints::cpu::CpuConstraints;
 use crate::tables::bitwise::{bus_interactions as bitwise_bus_interactions, cols as bitwise_cols};
-use crate::tables::blake3::{
-    Blake3Constraints, bus_interactions as blake3_bus_interactions, cols as blake3_cols,
-};
 use crate::tables::branch::{
     BranchConstraints, bus_interactions as branch_bus_interactions, cols as branch_cols,
 };
@@ -39,15 +36,8 @@ use crate::tables::ecdas::{
 use crate::tables::ecrec::{
     EcrecConstraints, bus_interactions as ecrec_bus_interactions, cols as ecrec_cols,
 };
-use crate::tables::ecsm::{
-    EcsmConstraints, bus_interactions as ecsm_bus_interactions, cols as ecsm_cols,
-};
 use crate::tables::eq::{EqConstraints, bus_interactions as eq_bus_interactions, cols as eq_cols};
 use crate::tables::halt::{bus_interactions as halt_bus_interactions, cols as halt_cols};
-use crate::tables::hint::{
-    HintConstraints, bus_interactions as hint_bus_interactions, cols as hint_cols,
-};
-use crate::tables::is_wh::{bus_interactions as is_wh_bus_interactions, cols as is_wh_cols};
 use crate::tables::keccak_rc::{
     bus_interactions as keccak_rc_bus_interactions, cols as keccak_rc_cols,
 };
@@ -91,7 +81,7 @@ pub type ConcreteVmAir<CS> = AirWithBuses<F, E, NullBoundaryConstraintBuilder, (
 /// Process-wide cache of pre-built, pre-captured AIR prototypes, keyed by
 /// `(table name, proof options)`. Constructing an [`AirWithBuses`] runs every
 /// constraint body through a MetaBuilder, and its first `constraint_program()`
-/// runs them again for the IR capture — for the big tables (ECDAS/ECSM/
+/// runs them again for the IR capture — for the big tables (ECDAS/
 /// KECCAK_RND, 16-25K IR nodes) that is by far the dominant cost of building
 /// an AIR. Continuation epochs rebuild the full table set per epoch and shard
 /// tables build one instance per shard, so without this cache the same walks
@@ -572,33 +562,6 @@ pub fn create_halt_air(proof_options: &ProofOptions) -> ConcreteVmAir<EmptyConst
     )
 }
 
-/// Create HINT AIR: a receiver for the `hint` ecall (Ecall receive, the x10/x11/x12
-/// register reads, the three ALU `LT` operand range-checks, four output MEMW writes,
-/// output byte range-checks) with a single boolean constraint on the multiplicity
-/// column `mu`.
-pub fn create_hint_air(proof_options: &ProofOptions) -> ConcreteVmAir<HintConstraints> {
-    build_air(
-        hint_cols::NUM_COLUMNS,
-        hint_bus_interactions(),
-        proof_options,
-        1,
-        HintConstraints,
-        "HINT",
-    )
-}
-
-/// Create IS_WH AIR (range check of `DWordWHH` top 48 bits; bus interactions only).
-pub fn create_is_wh_air(proof_options: &ProofOptions) -> ConcreteVmAir<EmptyConstraints> {
-    build_air(
-        is_wh_cols::NUM_COLUMNS,
-        is_wh_bus_interactions(),
-        proof_options,
-        1,
-        EmptyConstraints,
-        "IS_WH",
-    )
-}
-
 pub fn create_arith256_air(
     proof_options: &ProofOptions,
 ) -> ConcreteVmAir<crate::tables::arith256::Arith256Constraints> {
@@ -746,18 +709,6 @@ pub fn create_register_air(
     )
 }
 
-/// Create the BLAKE3 6-round compression AIR (syscall variant, one row per call).
-pub fn create_blake3_air(proof_options: &ProofOptions) -> ConcreteVmAir<Blake3Constraints> {
-    build_air(
-        blake3_cols::NUM_COLUMNS,
-        blake3_bus_interactions(),
-        proof_options,
-        1,
-        Blake3Constraints,
-        "BLAKE3",
-    )
-}
-
 /// Create KECCAK_RND AIR with pi constraints and bus interactions.
 pub fn create_keccak_rnd_air(proof_options: &ProofOptions) -> ConcreteVmAir<KeccakRndConstraints> {
     create_keccak_rnd_air_for(
@@ -863,18 +814,6 @@ pub fn create_keccak_rc_air(proof_options: &ProofOptions) -> ConcreteVmAir<Empty
     )
 }
 
-/// Create ECSM core AIR (secp256k1 scalar-multiplication orchestrator).
-pub fn create_ecsm_air(proof_options: &ProofOptions) -> ConcreteVmAir<EcsmConstraints> {
-    build_air(
-        ecsm_cols::NUM_COLUMNS,
-        ecsm_bus_interactions(),
-        proof_options,
-        1,
-        EcsmConstraints,
-        "ECSM",
-    )
-}
-
 /// Create ECDAS AIR (per-step double/add of the scalar-multiplication sequence).
 pub fn create_ecdas_air(proof_options: &ProofOptions) -> ConcreteVmAir<EcdasConstraints> {
     build_air(
@@ -928,4 +867,36 @@ pub fn create_ecrec_air(proof_options: &ProofOptions) -> ConcreteVmAir<EcrecCons
         EcrecConstraints,
         "ECREC",
     )
+}
+
+/// A test stand-in AIR named `name`: two columns, one Ecall receive at
+/// multiplicity column 0 and no constraint, so a table of zero rows proves with
+/// every interaction at multiplicity zero.
+#[cfg(test)]
+pub(crate) fn create_stand_in_air(
+    proof_options: &ProofOptions,
+    name: &str,
+) -> ConcreteVmAir<EmptyConstraints> {
+    use stark::lookup::{BusInteraction, BusValue, Multiplicity};
+    build_air(
+        2,
+        vec![BusInteraction::receiver(
+            crate::tables::types::BusId::Ecall,
+            Multiplicity::Column(0),
+            vec![BusValue::column(1)],
+        )],
+        proof_options,
+        1,
+        EmptyConstraints,
+        "STAND_IN",
+    )
+    .with_name(name)
+}
+
+/// A table of [`create_stand_in_air`]'s: four rows of zeros, so its one
+/// receive is taken at multiplicity zero.
+#[cfg(test)]
+pub(crate) fn create_stand_in_trace()
+-> stark::trace::TraceTable<GoldilocksField, GoldilocksExtension> {
+    stark::trace::TraceTable::from_columns_main(vec![vec![FieldElement::zero(); 4]; 2], 1)
 }

@@ -101,14 +101,7 @@ fn differences(a: &WalkedWindow, b: &WalkedWindow) -> Vec<&'static str> {
         ("bitwise", same(&x.bitwise_ops, &y.bitwise_ops)),
         ("cpu32", same(&x.cpu32_ops, &y.cpu32_ops)),
         ("keccak", same(&x.keccak_ops, &y.keccak_ops)),
-        ("blake3", same(&x.blake3_ops, &y.blake3_ops)),
-        (
-            "blake3_absorb",
-            same(&x.blake3_absorb_ops, &y.blake3_absorb_ops),
-        ),
-        ("ecsm", same(&x.ecsm_ops, &y.ecsm_ops)),
         ("ecdas", same(&x.ecdas_ops, &y.ecdas_ops)),
-        ("hint", same(&x.hint_ops, &y.hint_ops)),
         ("ecrec", same(&x.ecrec_ops, &y.ecrec_ops)),
     ]
     .into_iter()

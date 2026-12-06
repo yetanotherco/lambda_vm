@@ -745,8 +745,8 @@ fn the_block_register_sends_the_final_pc_token_at_its_clocks_end() {
 
 /// ⛔ The CPU tables' position is checked in every build, not only under
 /// `debug_assert`: a table set read with counts that place the CPU tables
-/// elsewhere (one more COPY table, one fewer CPU table, or HALT counted) is
-/// refused with an error, and the counts it was built from pass.
+/// elsewhere (one more COPY table, one fewer CPU table, or one more ECDAS
+/// table) is refused with an error, and the counts it was built from pass.
 #[test]
 fn the_cpu_tables_are_refused_where_their_heights_are_not_read() {
     let opts = stark::proof::options::ProofOptions::default_test_options();
@@ -771,11 +771,11 @@ fn the_cpu_tables_are_refused_where_their_heights_are_not_read() {
     let mut fewer = counts.clone();
     fewer.cpu = 1;
     let mut wider = counts.clone();
-    wider.blake3 = 1;
+    wider.ecdas = 1;
     for (what, other) in [
         ("a COPY table", shifted),
         ("one CPU table", fewer),
-        ("BLAKE3", wider),
+        ("an ECDAS table", wider),
     ] {
         assert!(
             matches!(

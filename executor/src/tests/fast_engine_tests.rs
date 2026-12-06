@@ -10,9 +10,8 @@ use crate::vm::fast::FastExecutor;
 use crate::vm::flat_memory::{FlatLayout, FlatMemory};
 use crate::vm::history::NO_ACCESS;
 use crate::vm::instruction::execution::{
-    BLAKE3_ABSORB_SYSCALL_NUMBER, BLAKE3_SYSCALL_NUMBER, BN254_SYSCALL_NUMBER,
-    DMA_MEMCPY_SYSCALL_NUMBER, DMA_MEMSET_SYSCALL_NUMBER, ECREC_SYSCALL_NUMBER,
-    ECSM_SYSCALL_NUMBER, HINT_SYSCALL_NUMBER, KECCAK_SYSCALL_NUMBER, KECCAK256_SYSCALL_NUMBER,
+    BN254_SYSCALL_NUMBER, DMA_MEMCPY_SYSCALL_NUMBER, DMA_MEMSET_SYSCALL_NUMBER,
+    ECREC_SYSCALL_NUMBER, KECCAK256_SYSCALL_NUMBER,
 };
 use crate::vm::logs::Log;
 use crate::vm::memory::{GuestMemory, Memory, MemoryError};
@@ -87,15 +86,17 @@ const SYSCALLS: [u64; 17] = [
     2,
     64,
     93,
-    KECCAK_SYSCALL_NUMBER,
+    // The retired calls' numbers (the Keccak permutation, BLAKE3's two, ECSM,
+    // HINT): both engines must refuse them alike.
+    u64::MAX - 1,
     KECCAK256_SYSCALL_NUMBER,
-    BLAKE3_SYSCALL_NUMBER,
-    BLAKE3_ABSORB_SYSCALL_NUMBER,
-    ECSM_SYSCALL_NUMBER,
+    u64::MAX - 2,
+    u64::MAX - 3,
+    u64::MAX - 10,
     ECREC_SYSCALL_NUMBER,
     DMA_MEMCPY_SYSCALL_NUMBER,
     DMA_MEMSET_SYSCALL_NUMBER,
-    HINT_SYSCALL_NUMBER,
+    u64::MAX - 31,
     BN254_SYSCALL_NUMBER,
     0,
     77,
@@ -1642,15 +1643,11 @@ proptest! {
 /// A program making every ECALL the executor accepts once, each with
 /// operands it accepts, then a halt: (number, x10, x11, x12, x13) a call.
 fn every_ecall_program() -> Elf {
-    let calls: [(u64, [u64; 4]); 11] = [
+    let calls: [(u64, [u64; 4]); 7] = [
         (64, [1, 0x2000, 24, 0]),
-        (KECCAK_SYSCALL_NUMBER, [0x3000, 0, 0, 0]),
         (KECCAK256_SYSCALL_NUMBER, [0x2003, 150, 0x4000, 0]),
-        (BLAKE3_SYSCALL_NUMBER, [0x5000, 0, 0, 0]),
-        (BLAKE3_ABSORB_SYSCALL_NUMBER, [0x6000, 0x6100, 2, 0]),
         (DMA_MEMCPY_SYSCALL_NUMBER, [0x7005, 0x2001, 77, 0]),
         (DMA_MEMSET_SYSCALL_NUMBER, [0x7108, 0x7100, 40, 0]),
-        (HINT_SYSCALL_NUMBER, [1, 0x2000, 0x8000, 0]),
         (ECREC_SYSCALL_NUMBER, [0x9000, 0x9100, 0x9200, 1]),
         (1, [0x2000, 0, 0, 0]),
         (64, [1, 0x7005, 9, 0]),
@@ -1682,8 +1679,8 @@ fn every_accepted_ecall_replays_to_its_log() {
         let (cycles, ecalls) = same_lean(&elf, vec![], FlatLayout::GUEST, &windows, 10_000, 3)
             .unwrap_or_else(|e| panic!("windows {windows:?}: {e}"));
         // The prologue, five loads, the call and the add a call, the halt.
-        assert_eq!(ecalls, 12, "windows {windows:?}: every call and the halt");
-        assert_eq!(cycles, 31 + 11 * 7 + 2, "windows {windows:?}");
+        assert_eq!(ecalls, 8, "windows {windows:?}: every call and the halt");
+        assert_eq!(cycles, 31 + 7 * 7 + 2, "windows {windows:?}");
     }
 }
 
@@ -1743,7 +1740,7 @@ fn a_replay_refuses_records_out_of_step() {
     let windows = lean_windows(&elf, 1 << 10);
     assert_eq!(windows.len(), 1);
     let h = &windows[0];
-    assert!(h.word_accesses.len() > 10 && h.groups.len() == 12);
+    assert!(h.word_accesses.len() > 10 && h.groups.len() == 8);
     replay_window(&elf, h).expect("the honest window replays");
     let refused = |what: &str, h: &crate::vm::history::WindowHistory| {
         let got = replay_window(&elf, h);

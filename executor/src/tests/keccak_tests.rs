@@ -1,45 +1,4 @@
-//! Tests for the Keccak-f[1600] permutation and the Keccak syscall.
-
-use crate::vm::instruction::decoding::Instruction;
-use crate::vm::instruction::execution::{ExecutionError, KECCAK_SYSCALL_NUMBER};
-use crate::vm::memory::Memory;
-use crate::vm::registers::Registers;
-
-#[test]
-fn test_keccak_syscall_rejects_unaligned_state_addr() {
-    let mut pc = 0;
-    let mut registers = Registers::default();
-    let mut memory = Memory::default();
-
-    registers.write(17, KECCAK_SYSCALL_NUMBER).unwrap();
-    registers.write(10, 0x1001).unwrap();
-
-    let err = Instruction::EcallEbreak
-        .run(&mut pc, &mut registers, &mut memory)
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        ExecutionError::UnalignedKeccakStateAddress(0x1001)
-    ));
-}
-
-#[test]
-fn test_keccak_syscall_rejects_overflowing_state_range() {
-    let mut pc = 0;
-    let mut registers = Registers::default();
-    let mut memory = Memory::default();
-
-    registers.write(17, KECCAK_SYSCALL_NUMBER).unwrap();
-    registers.write(10, u64::MAX - 191).unwrap();
-
-    let err = Instruction::EcallEbreak
-        .run(&mut pc, &mut registers, &mut memory)
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        ExecutionError::KeccakStateAddressOverflow(addr) if addr == u64::MAX - 191
-    ));
-}
+//! Tests for the Keccak-256 syscall.
 
 // =============================================================================
 // Keccak-256 of a guest buffer (KECCAK256_SYSCALL_NUMBER)

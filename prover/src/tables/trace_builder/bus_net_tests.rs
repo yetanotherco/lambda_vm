@@ -287,7 +287,7 @@ fn assert_windowed_buses_balance(max_rows: &MaxRowsConfig, window: usize, progra
             Box::new(|b| {
                 b.keccak_rnd_chunks_at_finish(32)
                     .expect("rows")
-                    .cuts_at_finish(2, 4, 2, 2)
+                    .cuts_at_finish(2, 2, 2)
                     .expect("rows")
                     .cut_padding(CutPadding::LastTable)
                     .drop_streamed_ops()

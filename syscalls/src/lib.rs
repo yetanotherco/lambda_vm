@@ -10,7 +10,6 @@ pub mod ef_io;
 pub mod entrypoint;
 pub mod fp254;
 pub mod fp381;
-pub mod keccak;
 // Host model of the runtime's `memcmp` in `entrypoint.rs`, swept natively.
 #[cfg(test)]
 mod memcmp_model;

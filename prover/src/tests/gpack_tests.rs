@@ -91,7 +91,7 @@ fn block_build(
 
 /// Every table of `t`, named by kind and instance.
 fn tables(t: &Traces) -> Vec<(String, &Table)> {
-    let lists: [(&str, &Vec<Table>); 17] = [
+    let lists: [(&str, &Vec<Table>); 15] = [
         ("CPU", &t.cpus),
         ("MEMW_R", &t.memw_registers),
         ("SHIFT", &t.shifts),
@@ -99,9 +99,7 @@ fn tables(t: &Traces) -> Vec<(String, &Table)> {
         ("COPY", &t.copies),
         ("KECCAK", &t.keccaks),
         ("KECCAK_RND", &t.keccak_rnds),
-        ("ECSM", &t.ecsms),
         ("ECDAS", &t.ecdases),
-        ("HINT", &t.hints),
         ("PAGE", &t.pages),
         ("LT", &t.lts),
         ("MUL", &t.muls),
@@ -127,7 +125,6 @@ fn tables(t: &Traces) -> Vec<(String, &Table)> {
         ("REGISTER", &t.register),
         ("HALT", &t.halt),
         ("KECCAK_RC", &t.keccak_rc),
-        ("BLAKE3", &t.blake3),
     ] {
         out.push((name.to_string(), table));
     }

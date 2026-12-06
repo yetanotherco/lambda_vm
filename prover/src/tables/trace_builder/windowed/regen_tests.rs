@@ -113,15 +113,8 @@ fn the_regeneration_walk_is_the_walk_on_its_streamed_lists() {
                     format!("{:?}", full.bitwise_ops),
                     "{name}, windows of {window}, window {k}: the slots' steps"
                 );
-                let rest = |w: &WalkOutputs| {
-                    w.keccak_ops.len()
-                        + w.blake3_ops.len()
-                        + w.blake3_absorb_ops.len()
-                        + w.cpu32_ops.len()
-                        + w.ecsm_ops.len()
-                        + w.ecdas_ops.len()
-                        + w.hint_ops.len()
-                };
+                let rest =
+                    |w: &WalkOutputs| w.keccak_ops.len() + w.cpu32_ops.len() + w.ecdas_ops.len();
                 assert_eq!(
                     rest(&lite),
                     0,

@@ -18,10 +18,8 @@ use super::{
     flat_memory::{FlatLayout, Region},
     instruction::decoding::Instruction,
     instruction::execution::{
-        BLAKE3_ABSORB_CV_OUT_DWORD, BLAKE3_ABSORB_MAX_BLOCKS, BLAKE3_ABSORB_SYSCALL_NUMBER,
-        BLAKE3_BLOCK_BYTES, BLAKE3_SYSCALL_NUMBER, DMA_MEMCPY_MAX_BYTES, DMA_MEMCPY_SYSCALL_NUMBER,
-        DMA_MEMSET_SYSCALL_NUMBER, ECREC_SYSCALL_NUMBER, ECSM_SYSCALL_NUMBER, HINT_SYSCALL_NUMBER,
-        KECCAK_SYSCALL_NUMBER, KECCAK256_SYSCALL_NUMBER, SHA256_SYSCALL_NUMBER, copy_row_width,
+        DMA_MEMCPY_MAX_BYTES, DMA_MEMCPY_SYSCALL_NUMBER, DMA_MEMSET_SYSCALL_NUMBER,
+        ECREC_SYSCALL_NUMBER, KECCAK256_SYSCALL_NUMBER, SHA256_SYSCALL_NUMBER, copy_row_width,
     },
     logs::Log,
     memory::{
@@ -1032,25 +1030,11 @@ fn ecall_registers(cells: &mut RegisterCells, log: &Log, ts: u64, before: &mut V
         }
         n if n == DMA_MEMCPY_SYSCALL_NUMBER
             || n == DMA_MEMSET_SYSCALL_NUMBER
-            || n == KECCAK256_SYSCALL_NUMBER
-            || n == HINT_SYSCALL_NUMBER =>
+            || n == KECCAK256_SYSCALL_NUMBER =>
         {
             for reg in [10, 11, 12] {
                 keep(cells, before, reg, ts);
             }
-        }
-        n if n == KECCAK_SYSCALL_NUMBER || n == BLAKE3_SYSCALL_NUMBER => {
-            keep(cells, before, 10, ts)
-        }
-        n if n == BLAKE3_ABSORB_SYSCALL_NUMBER => {
-            for reg in [10, 11, 12, 13] {
-                keep(cells, before, reg, ts);
-            }
-        }
-        n if n == ECSM_SYSCALL_NUMBER => {
-            keep(cells, before, 11, ts);
-            keep(cells, before, 12, ts + 1);
-            keep(cells, before, 10, ts + 2);
         }
         n if n == ECREC_SYSCALL_NUMBER
             || n == BN254_SYSCALL_NUMBER
@@ -1096,7 +1080,6 @@ pub fn ecall_accesses(
         n if (n == DMA_MEMCPY_SYSCALL_NUMBER || n == DMA_MEMSET_SYSCALL_NUMBER)
             && too_long(r(12), DMA_MEMCPY_MAX_BYTES) => {}
         n if n == KECCAK256_SYSCALL_NUMBER && too_long(r(11), u64::from(u32::MAX)) => {}
-        n if n == BLAKE3_ABSORB_SYSCALL_NUMBER && too_long(r(12), BLAKE3_ABSORB_MAX_BLOCKS) => {}
         n if n == DMA_MEMCPY_SYSCALL_NUMBER => {
             let (dst, src, count) = (r(10), r(11), r(12));
             access(src, count, Some(ts));
@@ -1112,41 +1095,11 @@ pub fn ecall_accesses(
                 offset += width;
             }
         }
-        n if n == KECCAK_SYSCALL_NUMBER => access(log.src2_val, 200, Some(ts)),
         n if n == KECCAK256_SYSCALL_NUMBER => {
             let (ptr, len, out) = (r(10), r(11), r(12));
             access(ptr, len, Some(ts));
             for i in 0..4u64 {
                 access(out.wrapping_add(8 * i), 8, Some(ts + 1));
-            }
-        }
-        n if n == BLAKE3_SYSCALL_NUMBER => access(log.src2_val, 176, Some(ts)),
-        n if n == BLAKE3_ABSORB_SYSCALL_NUMBER => {
-            let (ctrl, msg, blocks) = (r(10), r(11), r(12));
-            access(ctrl, 32, Some(ts));
-            for b in 0..blocks {
-                access(
-                    msg.wrapping_add(b.wrapping_mul(BLAKE3_BLOCK_BYTES)),
-                    64,
-                    Some(ts),
-                );
-            }
-            access(
-                ctrl.wrapping_add(BLAKE3_ABSORB_CV_OUT_DWORD * 8),
-                32,
-                Some(ts),
-            );
-        }
-        n if n == ECSM_SYSCALL_NUMBER => {
-            let (xr, xg, k) = (r(10), r(11), r(12));
-            for i in 0..32u64 {
-                access(xg.wrapping_add(i), 1, None);
-                access(k.wrapping_add(i), 1, None);
-            }
-            for (address, at) in [(xg, ts), (k, ts + 1), (xr, ts + 2)] {
-                for i in 0..4u64 {
-                    access(address.wrapping_add(8 * i), 8, Some(at));
-                }
             }
         }
         n if n == ECREC_SYSCALL_NUMBER => {
@@ -1178,13 +1131,6 @@ pub fn ecall_accesses(
             access(point, POINT_BYTES, Some(ts));
             access(scalar, SCALAR_BYTES, Some(ts + 1));
             access(out, POINT_BYTES, Some(ts + 2));
-        }
-        n if n == HINT_SYSCALL_NUMBER => {
-            let (input, out) = (r(11), r(12));
-            access(input, 32, None);
-            for i in 0..4u64 {
-                access(out.wrapping_add(8 * i), 8, Some(ts));
-            }
         }
         n => {
             if let Some(field) = Field::from_syscall(n) {

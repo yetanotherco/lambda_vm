@@ -476,7 +476,7 @@ fn every_table_meets_the_base_field_precondition() {
 fn stage1_sends_todays_messages_on_every_table() {
     let vm = vm_airs();
     let airs = every_air(&vm);
-    assert_eq!(airs.len(), 18, "18 VM tables");
+    assert_eq!(airs.len(), 16, "16 VM tables");
     for (at, (air, label)) in airs.iter().enumerate() {
         for n in [1usize, 2, 3, 5] {
             let mut rng = Rng::new((at * 100 + n) as u64);
@@ -1655,7 +1655,7 @@ fn the_split_grid_matches_the_whole_grid_on_every_cubic_program() {
         eprintln!("{label}: split grid matches");
         tested += 1;
     }
-    assert_eq!(tested, 21);
+    assert_eq!(tested, 20);
 }
 
 #[cfg(feature = "cuda")]

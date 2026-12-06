@@ -31,7 +31,7 @@ runs:
 
     # The key hashes every source a Rust guest build reads: the guest crates, the guest
     # runtime (syscalls), the crypto crates guests depend on by path (ethrex-crypto for the
-    # ethrex guest; crypto and math for keccak_transcript_pattern), the target spec and the
+    # ethrex guest; crypto and math for any guest that reads them), the target spec and the
     # Makefile's recipe. An exact hit skips the compile step below, so a change confined to
     # one of them that the key missed would run every test on a stale ELF.
     - name: Cache compiled Rust ELF artifacts and build cache

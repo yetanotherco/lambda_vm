@@ -117,7 +117,7 @@ fn configs() -> Vec<(&'static str, Configure)> {
     fn cut(b: WindowedTraceBuilder<'_>) -> WindowedTraceBuilder<'_> {
         b.keccak_rnd_chunks_at_finish(32)
             .expect("rows")
-            .cuts_at_finish(1, 1, 16, 1)
+            .cuts_at_finish(1, 16, 1)
             .expect("rows")
             .pack_finished_tables()
             .generate_packed()

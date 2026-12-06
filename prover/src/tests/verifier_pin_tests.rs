@@ -180,7 +180,6 @@ fn small_options() -> BlockOptions {
         keccak_rnd_rows_log2: 16,
         ecdas_rows_log2: block_whir::BLOCK_ECDAS_ROWS_LOG2,
         keccak_rows_log2: block_whir::BLOCK_KECCAK_ROWS_LOG2,
-        ecsm_rows_log2: block_whir::BLOCK_ECSM_ROWS_LOG2,
         copy_rows_log2: block_whir::BLOCK_COPY_ROWS_LOG2,
         drop_levels: multilinear::whir_commit::TreeDrop::uniform(3),
         window_log2: Some(crate::block_whir::BLOCK_WINDOW_LOG2),
@@ -581,8 +580,7 @@ fn frame_counts(
 
 /// ★ The block's caps on its chunked families hold through the frame, not only
 /// in the helper: a statement one table over the cap of COPY, KECCAK,
-/// KECCAK_RND, ECSM or ECDAS is refused by the frame, by name (the caps are
-/// checked before the word format's refusal of an ECSM table), while the same
+/// KECCAK_RND or ECDAS is refused by the frame, by name, while the same
 /// statement at one table of each the word format takes frames.
 #[test]
 fn the_frame_refuses_a_chunked_family_over_its_cap() {
@@ -604,7 +602,7 @@ fn the_frame_refuses_a_chunked_family_over_its_cap() {
         cpu32: 1,
         keccak: 1,
         keccak_rnd: 1,
-        // The chips the word format takes no call of yet (`chip_tables`).
+        // The retired chips (`chip_tables`).
         ecsm: 0,
         ecdas: 1,
         hint: 0,
@@ -615,13 +613,12 @@ fn the_frame_refuses_a_chunked_family_over_its_cap() {
     };
     frame_counts(&elf, &one_each).expect("one table of each frames");
     type Count = fn(&mut crate::TableCounts) -> &mut usize;
-    let families: [(&str, usize, Count); 5] = [
+    let families: [(&str, usize, Count); 4] = [
         ("copy", block_whir::BLOCK_MAX_COPY, |c| &mut c.copy),
         ("keccak", block_whir::BLOCK_MAX_KECCAK, |c| &mut c.keccak),
         ("keccak_rnd", block_whir::BLOCK_MAX_KECCAK_RND, |c| {
             &mut c.keccak_rnd
         }),
-        ("ecsm", block_whir::BLOCK_MAX_ECSM, |c| &mut c.ecsm),
         ("ecdas", block_whir::BLOCK_MAX_ECDAS, |c| &mut c.ecdas),
     ];
     for (name, cap, count) in families {

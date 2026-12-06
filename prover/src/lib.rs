@@ -86,10 +86,9 @@ use math::field::element::FieldElement;
 use stark::traits::AIR;
 
 use crate::table_airs::{
-    E, F, VmAir, create_bitwise_air, create_blake3_air, create_branch_air, create_bytewise_air,
-    create_cpu_air, create_cpu32_air, create_decode_air, create_dvrm_air, create_ecdas_air,
-    create_ecrec_air, create_ecsm_air, create_eq_air, create_halt_air, create_hint_air,
-    create_is_wh_air, create_keccak_rc_air, create_keccak_rnd_air, create_lt_air,
+    E, F, VmAir, create_bitwise_air, create_branch_air, create_bytewise_air, create_cpu_air,
+    create_cpu32_air, create_decode_air, create_dvrm_air, create_ecdas_air, create_ecrec_air,
+    create_eq_air, create_halt_air, create_keccak_rc_air, create_keccak_rnd_air, create_lt_air,
     create_memw_register_air, create_mul_air, create_register_air, create_shift_air,
 };
 pub use crate::tables::MaxRowsConfig;
@@ -138,15 +137,14 @@ pub struct RuntimePageRange {
 /// workload never touches it (the EC-campaign lesson, PR #871). BLAKE3 was
 /// always-on for one release and that bill came due: on a real block it cost
 /// the recursion wrap +31.2% of its trace cells and +44% of its peak memory,
-/// out of a table carrying 0.035% of the epoch's own cells. It left this count
-/// for [`TableCounts::blake3`], and the six accelerator chips followed it for
-/// the same reason — see that field for why omitting such a table is sound
-/// (`thoughts/shared/block-compression/WRAP-GROWTH-BISECT.md`).
+/// out of a table carrying 0.035% of the epoch's own cells. It left this count,
+/// and the accelerator chips became counted tables for the same reason
+/// ([`TableCounts::validate`] says why omitting such a table is sound).
 pub const FIXED_TABLE_COUNT: usize = 5;
 
 /// How many sub-proofs each counted table contributes. Chunked chips report
-/// their chunk count; the six accelerators and IS_WH are not chunked and report
-/// 0 or 1 (see `validate`). The verifier needs this to reconstruct matching AIRs.
+/// their chunk count; the accelerators are not chunked and report 0 or 1 (see
+/// `validate`). The verifier needs this to reconstruct matching AIRs.
 #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct TableCounts {
     pub cpu: usize,
@@ -180,60 +178,12 @@ pub struct TableCounts {
     /// verifier closes the Commit bus from the public output, so a run that
     /// wrote or copied anything cannot omit the table.
     pub copy: usize,
-    /// ★ BLAKE3 tables: **0 or 1**, not a chunk count — 1 iff the workload
-    /// executed at least one BLAKE3 syscall.
-    ///
-    /// ## Why a zero here is sound, when a zero anywhere else is not
-    ///
-    /// Every other field in this struct is rejected at zero by
-    /// [`TableCounts::validate`], because dropping (say) the LT table would
-    /// delete its constraints while the CPU rows that depend on them stay in
-    /// the proof — the classic remove-the-checker forgery. BLAKE3 is different,
-    /// and the difference is a bus argument, not a convention:
-    ///
-    /// - CPU is the sole SENDER on [`tables::types::BusId::Ecall`], with
-    ///   multiplicity `Column(cols::ECALL)` and tuple
-    ///   `[timestamp, 0, rv1]`, where `rv1` is the syscall number read out of
-    ///   the guest's register — **trace data**, not a constant
-    ///   (`tables/cpu.rs`, the ECALL sender).
-    /// - Each syscall table RECEIVES on that same bus with its own syscall
-    ///   number as a hardcoded constant in the tuple. The BLAKE3 table has TWO
-    ///   such receivers, one per mode: the single-compression receive carries
-    ///   `BLAKE3_SYSCALL_NUMBER` (`tables/blake3.rs`, interaction 1) and the
-    ///   absorb receive carries `BLAKE3_ABSORB_SYSCALL_NUMBER` (gated on the
-    ///   group's FIRST row). No other receiver in the machine carries either
-    ///   constant, so the argument covers both syscalls: omitting the table
-    ///   strands compress sends and absorb sends alike.
-    ///
-    /// So a workload that executes a BLAKE3 syscall — either mode — necessarily
-    /// puts a send on the Ecall bus whose tuple only the BLAKE3 table can match. Omit the
-    /// table and that send has no receiver: the global LogUp sum is non-zero,
-    /// and `multi_verify` rejects on bus balance before any constraint is
-    /// evaluated. A prover claiming `blake3: 0` for an epoch that used BLAKE3
-    /// is therefore not saving work — it is producing a proof that cannot
-    /// verify. The count is a size hint the bus already enforces, not a
-    /// permission the verifier grants.
-    ///
-    /// ## Why it must still be bound into the statement
-    ///
-    /// `include_halt` is NOT a precedent for leaving this unbound: `is_final`
-    /// is known to the verifier a priori, whereas "this epoch used BLAKE3" is
-    /// asserted by the prover. Unbound, prover and verifier could build
-    /// different AIR sets from the same bytes. It is bound the same way every
-    /// other count is — absorbed into the Fiat-Shamir transcript by
-    /// `statement::absorb_statement_with_digest`, so a disagreement diverges
-    /// every derived challenge — and cross-checked against the sub-proof count
-    /// in `verify_proof_parts`.
-    ///
-    /// Bounded above by 1 in [`TableCounts::validate`]: extra BLAKE3 tables buy
-    /// an attacker nothing, but an unbounded count would let a malformed proof
-    /// make the verifier build arbitrarily many AIRs before any other check.
+    /// The retired BLAKE3 accelerator's tables: none exists. The field stays in
+    /// the statement's encoding, and a block's verifier refuses any count but 0
+    /// (`block_whir::chip_tables`), as it does `ecsm`, `hint` and `is_wh`.
     pub blake3: usize,
-    /// IS_WH: the range check for the top 48 bits of the `DWordWHH` addresses
-    /// a chip sends it (today only KECCAK's state address). One table when any
-    /// is sent, none otherwise; at most one ([`TableCounts::validate`]), which is
-    /// what bounds its multiplicity sum. Zero is sound by the same bus argument
-    /// as COPY's: KECCAK's `IS_WH` sends have no other receiver.
+    /// The retired IS_WH range check's tables: none exists (see
+    /// [`TableCounts::blake3`]).
     pub is_wh: usize,
     /// ECREC tables (ECDSA public-key recovery): 0 or 1, like the other
     /// accelerators. Zero is sound by the same Ecall-bus argument: ECREC is the
@@ -296,9 +246,7 @@ impl TableCounts {
     /// mandatory tables do constrain boundaries — that is part of why they are
     /// mandatory.) A prover that omits a table whose operations *did* execute
     /// leaves its counterparty's sends unmatched, and the bus-balance check —
-    /// summed over the tables that are present — rejects the proof. For BLAKE3
-    /// the same argument is spelled out end to end on [`TableCounts::blake3`],
-    /// down to the two Ecall receivers that make it airtight.
+    /// summed over the tables that are present — rejects the proof.
     ///
     /// Two things that argument needs, both pinned by tests. Each omitted table
     /// must be a bus participant (`every_table_participates_in_the_bus`), and
@@ -321,20 +269,16 @@ impl TableCounts {
                 )));
             }
         }
-        // The accelerators and IS_WH are not chunked: `generate_optional` emits
+        // The accelerators are not chunked: `generate_optional` emits
         // one table or none, so a count above 1 is a shape no prover can produce.
         // The sub-proof cross-check constrains only the *total*, so on its own it
         // lets an inflated count through whenever another count is
         // lowered to match; this pins the per-field shape instead. It is not
         // load-bearing for memory safety — both verifiers run the cross-check
         // before any count sizes an AIR set — and if one of them ever becomes
-        // chunked, this list is what changes. IS_WH is the exception, see its
-        // entry: for it the bound is soundness, not shape.
-        //
-        // BLAKE3 belongs to the same list for the same reason, and had its own
-        // bound before these six existed: nothing is gained by claiming more
-        // than one BLAKE3 table, and an unbounded count would have the verifier
-        // allocate AIRs off a number the proof has not been checked against.
+        // chunked, this list is what changes. The retired tables' counts
+        // (`ecsm`, `hint`, `blake3`, `is_wh`) stay listed: a block's verifier
+        // refuses any count of them but 0 (`block_whir::chip_tables`).
         let at_most_one = [
             ("keccak", self.keccak),
             ("keccak_rnd", self.keccak_rnd),
@@ -344,11 +288,6 @@ impl TableCounts {
             ("ecrec", self.ecrec),
             ("copy", self.copy),
             ("blake3", self.blake3),
-            // Load-bearing for soundness: this is what bounds the IS_WH
-            // multiplicity sum per proof. One table of at most 2^k rows, each
-            // μ < 2^20, stays far below p, so no stack of repeated rows reaches
-            // μ = −1 (spec verifier.typ TODO). Chunking IS_WH needs a bound on
-            // its total row count in place of this one.
             ("is_wh", self.is_wh),
         ];
         for (name, count) in at_most_one {
@@ -427,9 +366,8 @@ pub type AirTracePair<'a> = (
 
 /// Sub-proof index of the first CPU table: [`VmAirs::air_refs`] puts the four
 /// fixed tables (BITWISE, DECODE, KECCAK_RC, REGISTER), HALT (when included),
-/// the counted COPY, KECCAK, KECCAK_RND, ECSM, ECDAS, HINT and ECREC tables, BLAKE3
-/// and IS_WH first.
-fn cpu_start(include_halt: bool, counted: [usize; 9]) -> usize {
+/// the counted COPY, KECCAK, KECCAK_RND, ECDAS and ECREC tables first.
+fn cpu_start(include_halt: bool, counted: [usize; 5]) -> usize {
     4 + usize::from(include_halt) + counted.iter().sum::<usize>()
 }
 
@@ -441,12 +379,8 @@ pub(crate) fn cpu_proof_start(include_halt: bool, table_counts: &TableCounts) ->
             table_counts.copy,
             table_counts.keccak,
             table_counts.keccak_rnd,
-            table_counts.ecsm,
             table_counts.ecdas,
-            table_counts.hint,
             table_counts.ecrec,
-            table_counts.blake3,
-            table_counts.is_wh,
         ],
     )
 }
@@ -481,12 +415,8 @@ pub(crate) struct VmAirs {
     pub keccaks: Vec<VmAir>,
     pub keccak_rnds: Vec<VmAir>,
     pub keccak_rc: VmAir,
-    pub blake3: VmAir,
-    pub ecsms: Vec<VmAir>,
     pub ecdases: Vec<VmAir>,
-    pub hints: Vec<VmAir>,
     pub ecrecs: Vec<VmAir>,
-    pub is_whs: Vec<VmAir>,
     pub register: VmAir,
     /// The page tables ([`Self::with_word_memory_at`]): PAGE_W's, one a
     /// page table of the block's page list.
@@ -495,16 +425,6 @@ pub(crate) struct VmAirs {
     /// Whether the HALT table participates in this proof. False for intermediate
     /// continuation epochs, which do not terminate the program.
     pub include_halt: bool,
-    /// Whether the BLAKE3 table participates in this proof — `table_counts
-    /// .blake3 == 1`, i.e. the workload executed a BLAKE3 syscall.
-    ///
-    /// Unlike `include_halt`, this is NOT verifier-known a priori: `is_final`
-    /// follows from the epoch's position, while "did this workload use BLAKE3"
-    /// is asserted by the prover. Honouring that assertion is safe only because
-    /// a false one cannot verify — see [`TableCounts::blake3`] for the
-    /// Ecall-bus argument. Both sides derive this from the same bound count, so
-    /// they cannot silently build different AIR sets.
-    pub include_blake3: bool,
     // Auxiliary ALU / memory / CPU32 dispatch chips
     pub eqs: Vec<VmAir>,
     pub bytewises: Vec<VmAir>,
@@ -704,11 +624,8 @@ impl VmAirs {
                 self.copies.len(),
                 self.keccaks.len(),
                 self.keccak_rnds.len(),
-                self.ecsms.len(),
                 self.ecdases.len(),
-                self.hints.len(),
                 self.ecrecs.len(),
-                self.is_whs.len(),
                 self.pages.len(),
                 self.memw_registers.len(),
                 self.eqs.len(),
@@ -727,11 +644,8 @@ impl VmAirs {
                 traces.copies.len(),
                 traces.keccaks.len(),
                 traces.keccak_rnds.len(),
-                traces.ecsms.len(),
                 traces.ecdases.len(),
-                traces.hints.len(),
                 traces.ecrecs.len(),
-                traces.is_whs.len(),
                 traces.pages.len(),
                 traces.memw_registers.len(),
                 traces.eqs.len(),
@@ -764,34 +678,12 @@ impl VmAirs {
         for (air, trace) in self.keccak_rnds.iter().zip(traces.keccak_rnds.iter_mut()) {
             pairs.push((air.as_ref(), trace, &()));
         }
-        for (air, trace) in self.ecsms.iter().zip(traces.ecsms.iter_mut()) {
-            pairs.push((air.as_ref(), trace, &()));
-        }
         for (air, trace) in self.ecdases.iter().zip(traces.ecdases.iter_mut()) {
-            pairs.push((air.as_ref(), trace, &()));
-        }
-        for (air, trace) in self.hints.iter().zip(traces.hints.iter_mut()) {
             pairs.push((air.as_ref(), trace, &()));
         }
         for (air, trace) in self.ecrecs.iter().zip(traces.ecrecs.iter_mut()) {
             pairs.push((air.as_ref(), trace, &()));
         }
-        // ★ BLAKE3 closes the accelerator group rather than keeping the slot it
-        // held between KECCAK_RC and ECSM. That slot no longer exists: the six
-        // accelerators stopped being always-on tables in the leading block and
-        // became counted ones here, and BLAKE3 is the same kind of chip — 0 or 1
-        // by `TableCounts::blake3`. Its position is a layout choice, and the only
-        // obligation is that `air_refs` below makes the identical one: those two
-        // orders ARE the proof's sub-proof layout.
-        if self.include_blake3 {
-            pairs.push((self.blake3.as_ref(), &mut traces.blake3, &()));
-        }
-        // IS_WH (0 or 1, main's range check for KECCAK's state addresses) after
-        // the accelerators, in both orders.
-        for (air, trace) in self.is_whs.iter().zip(traces.is_whs.iter_mut()) {
-            pairs.push((air.as_ref(), trace, &()));
-        }
-
         for (air, trace) in self.cpus.iter().zip(traces.cpus.iter_mut()) {
             pairs.push((air.as_ref(), trace, &()));
         }
@@ -898,28 +790,12 @@ impl VmAirs {
         for air in &self.keccak_rnds {
             refs.push(air.as_ref());
         }
-        for air in &self.ecsms {
-            refs.push(air.as_ref());
-        }
         for air in &self.ecdases {
-            refs.push(air.as_ref());
-        }
-        for air in &self.hints {
             refs.push(air.as_ref());
         }
         for air in &self.ecrecs {
             refs.push(air.as_ref());
         }
-        // The same slot as `air_trace_pairs`: these two orders ARE the proof's
-        // layout, and must move together.
-        if self.include_blake3 {
-            refs.push(self.blake3.as_ref());
-        }
-        // IS_WH after the accelerators that send to it, in both orders.
-        for air in &self.is_whs {
-            refs.push(air.as_ref());
-        }
-
         debug_assert_eq!(
             refs.len(),
             cpu_start(
@@ -928,12 +804,8 @@ impl VmAirs {
                     self.copies.len(),
                     self.keccaks.len(),
                     self.keccak_rnds.len(),
-                    self.ecsms.len(),
                     self.ecdases.len(),
-                    self.hints.len(),
                     self.ecrecs.len(),
-                    usize::from(self.include_blake3),
-                    self.is_whs.len(),
                 ],
             ),
             "cpu_proof_start must match the air_refs layout"
@@ -1171,7 +1043,6 @@ impl VmAirs {
                 ) as VmAir
             })
             .collect();
-        let blake3: VmAir = Box::new(create_blake3_air(proof_options));
         // The columns, not just the commitment: the multilinear path checks the
         // precomputed columns' claimed openings rather than comparing a root, so
         // without the generator it cannot tell a real preprocessed table from a
@@ -1183,29 +1054,14 @@ impl VmAirs {
                 Arc::new(tables::keccak_rc::preprocessed_columns),
             ),
         );
-        let ecsms: Vec<_> = (0..table_counts.ecsm)
-            .map(|i| {
-                Box::new(create_ecsm_air(proof_options).with_name(&format!("ECSM[{i}]"))) as VmAir
-            })
-            .collect();
         let ecdases: Vec<_> = (0..table_counts.ecdas)
             .map(|i| {
                 Box::new(create_ecdas_air(proof_options).with_name(&format!("ECDAS[{i}]"))) as VmAir
             })
             .collect();
-        let hints: Vec<_> = (0..table_counts.hint)
-            .map(|i| {
-                Box::new(create_hint_air(proof_options).with_name(&format!("HINT[{i}]"))) as VmAir
-            })
-            .collect();
         let ecrecs: Vec<_> = (0..table_counts.ecrec)
             .map(|i| {
                 Box::new(create_ecrec_air(proof_options).with_name(&format!("ECREC[{i}]"))) as VmAir
-            })
-            .collect();
-        let is_whs: Vec<_> = (0..table_counts.is_wh)
-            .map(|i| {
-                Box::new(create_is_wh_air(proof_options).with_name(&format!("IS_WH[{i}]"))) as VmAir
             })
             .collect();
         // ⚠ THE COLUMNS, NOT ONLY THE COMMITMENT. `with_preprocessed` alone
@@ -1275,17 +1131,12 @@ impl VmAirs {
             keccaks,
             keccak_rnds,
             keccak_rc,
-            blake3,
-            ecsms,
             ecdases,
-            hints,
             ecrecs,
-            is_whs,
             register,
             pages: Vec::new(),
             memw_registers,
             include_halt,
-            include_blake3: table_counts.blake3 == 1,
             eqs,
             bytewises,
             cpu32s,

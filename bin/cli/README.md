@@ -44,7 +44,7 @@ cargo run -p cli --release -- execute <PROGRAM.elf> [--private-input <FILE>] [--
 | `--flamegraph-raw` | Key the folded stacks by raw hex address instead of resolving them through the ELF symbol table (pairs with `scripts/enrich_flamegraph.py`). Needs `--flamegraph`. |
 | `--flamegraph-checkpoint-cycles <N>` | Write the folded output to `--flamegraph` every N cycles, so a killed run still leaves partial output. Needs `--flamegraph`. |
 | `--cycle-budget <N>` | Stop execution early once at least N cycles have run. |
-| `--cycles` | Count instructions during execution and print the dynamic instruction count. Also reports `Keccak calls` / `Ecsm calls` / `Dma calls` (accelerator syscall invocations), plus `Dma bytes` copied and the `Dma rows` those copies add to the trace before its power-of-two padding. One guest `memcpy` is chunked into several DMA ecalls, so the byte and row lines, not the call count, are what the copies cost. The lines cover `memcpy`, `memmove` and `memset`, which share one ecall path and one table; the commit byte loop lives in that same table but is not tallied here. Combined with `--flamegraph`, the accelerator lines are omitted (the flamegraph path exposes no per-log data). |
+| `--cycles` | Count instructions during execution and print the dynamic instruction count. Also reports `Keccak calls` / `Ecrec calls` / `Dma calls` (accelerator syscall invocations), plus `Dma bytes` copied and the `Dma rows` those copies add to the trace before its power-of-two padding. One guest `memcpy` is chunked into several DMA ecalls, so the byte and row lines, not the call count, are what the copies cost. The lines cover `memcpy`, `memmove` and `memset`, which share one ecall path and one table; the commit byte loop lives in that same table but is not tallied here. Combined with `--flamegraph`, the accelerator lines are omitted (the flamegraph path exposes no per-log data). |
 
 ### Estimate proving cost
 
@@ -138,9 +138,8 @@ stdout carries the public output and the requested numbers; the run's progress l
 
 The word memory format supports halt, `memcpy`, `memmove`, `memset`, commit, `keccak256`,
 ECREC, SHA-256 compression, MULMOD, MODEXP, the BLS12-381 and BN254 base and
-extension field calls, and the bn254 G1 scalar multiplication. The prover names any
-unsupported syscall: guests that call HINT, ECSM, BLAKE3 compression or the Keccak
-permutation are not provable by this build.
+extension field calls, and the bn254 G1 scalar multiplication. The executor refuses any
+other syscall number as unknown.
 
 The block commands and the cluster runner install the production settings in
 `prover/src/setup.rs` as the library's defaults for any unset posture knobs; nothing is

@@ -9,12 +9,11 @@
 /// For ECALL instructions, these fields are repurposed (since decode sets read_register1/2=false,
 /// write_register=false, so src/dst are unconstrained):
 /// - `src1_val` = syscall number (from x17): 64=Commit, 93=Halt, etc.
-/// - `src2_val` = Commit: buf_addr (x11); Keccak: state_addr; ECSM: addr_xG;
-///   Hint: input addr; DMA memcpy and DMA memset: the number of COPY rows the
-///   call produces. 0 for every other syscall.
-/// - `dst_val` = Commit: count (x12); ECSM: addr_k; Hint: output addr;
-///   DMA memcpy and DMA memset: byte count. 0 for every other syscall, Keccak
-///   included.
+/// - `src2_val` = Commit: buf_addr (x11); Keccak-256: the call's permutation
+///   count; DMA memcpy and DMA memset: the number of COPY rows the call
+///   produces. 0 for every other syscall.
+/// - `dst_val` = Commit: count (x12); Keccak-256: the input address; DMA memcpy
+///   and DMA memset: byte count. 0 for every other syscall.
 ///
 /// The row count is carried rather than recomputed downstream so that trace sizing
 /// and the CLI's accelerator report share one formula, `copy_trace_rows`, which the

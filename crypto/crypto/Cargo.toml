@@ -28,9 +28,6 @@ rkyv = { version = "0.8.10", default-features = false, features = [
 # GPU dispatch for the proof-of-work grind — only linked when `cuda` is enabled.
 math-cuda = { path = "../math-cuda", optional = true }
 
-[target.'cfg(target_arch = "riscv64")'.dependencies]
-lambda-vm-syscalls = { path = "../../syscalls" }
-
 [dev-dependencies]
 math = { path = "../math", features = ["test-utils"] }
 sha2 = { version = "0.10", default-features = false }
@@ -66,7 +63,7 @@ rkyv = ["dep:rkyv", "math/rkyv"]
 # `stark::config`'s round-count assertion makes a build that turns this on a
 # compile error rather than a drift failure: the commitment configuration's
 # blessed roots exist at seven rounds only. What still compiles at six is this
-# crate alone (`make lint`'s six-round pass) and the guest accelerator arm.
+# crate alone (`make lint`'s six-round pass).
 #
 # This is the host tree's single round-count knob: `lambda-vm-prover`'s feature
 # of the same name forwards to it, so the `LFM_BLAKE3` chip, the `LFM_HASH`
@@ -76,18 +73,6 @@ rkyv = ["dep:rkyv", "math/rkyv"]
 # exercises both, and `math_cuda::blake3::device_rounds` makes the match
 # assertable rather than discoverable as a wrong root.
 blake3-6round = []
-# Let `Blake3Chain::update` reach the chained-absorb ecall — one call per run of
-# whole blocks instead of one per block. Implies `blake3-6round`: the absorb
-# accelerator, like the compression one, implements six rounds and nothing else.
-#
-# ⚠ SEPARATE FROM `blake3-6round` ON PURPOSE, and not for tuning. A guest that
-# emits this ecall puts an `Ecall` bus tuple on the bus that only the prover's
-# BLAKE3 absorb mode can receive. Until that mode lands, a guest built with this
-# feature produces a trace whose LogUp argument cannot balance — a proof that
-# fails with no algebraic pointer to the cause. Keeping the guest arm behind its
-# own switch means flipping `blake3-6round` to a default cannot turn the absorb
-# path on by accident.
-blake3-absorb = ["blake3-6round"]
 # The device nonce search behind `generate_nonce_maybe_gpu`.
 cuda = ["dep:math-cuda", "std"]
 # Host-only diagnostic: count keccak finalizes during verify (see `hash_metrics`).

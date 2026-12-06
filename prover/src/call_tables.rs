@@ -642,8 +642,8 @@ pub(crate) fn call_table_air(
 }
 
 /// The test-only stand-in AIR for `kind`'s `i`-th table under the control
-/// mutant ([`CALL_TABLES_UNCHECKED`]): HINT's AIR under the kind's name, so a
-/// table of padding rows alone proves, every interaction at multiplicity zero.
+/// mutant ([`CALL_TABLES_UNCHECKED`]): a table of padding rows alone proves,
+/// every interaction at multiplicity zero (`create_stand_in_air`).
 #[cfg(test)]
 pub(crate) fn stand_in_air(
     kind: CallTable,
@@ -654,7 +654,7 @@ pub(crate) fn stand_in_air(
         Some(named) => named(kind, i),
         None => format!("{}[{i}]", kind.name()),
     };
-    let air = crate::table_airs::create_hint_air(opts).with_name(&name);
+    let air = crate::table_airs::create_stand_in_air(opts, &name);
     match STAND_IN_DECLARED.with(std::cell::Cell::get) {
         Some(count) => Box::new(air.with_preprocessed([0u8; 32], count)),
         None => Box::new(air),

@@ -63,7 +63,6 @@ pub(crate) fn options(max_rows: MaxRowsConfig, keccak_rnd_rows_log2: usize) -> B
         keccak_rnd_rows_log2,
         ecdas_rows_log2: block_whir::BLOCK_ECDAS_ROWS_LOG2,
         keccak_rows_log2: block_whir::BLOCK_KECCAK_ROWS_LOG2,
-        ecsm_rows_log2: block_whir::BLOCK_ECSM_ROWS_LOG2,
         copy_rows_log2: block_whir::BLOCK_COPY_ROWS_LOG2,
         drop_levels: multilinear::whir_commit::TreeDrop::uniform(3),
         window_log2: Some(crate::block_whir::BLOCK_WINDOW_LOG2),
@@ -3677,12 +3676,13 @@ fn census_air_set(
         cpu32: 1,
         keccak: 1,
         keccak_rnd: 1,
-        ecsm: 1,
+        // The retired chips have no AIR.
+        ecsm: 0,
         ecdas: 1,
-        hint: 1,
+        hint: 0,
         copy: 1,
-        blake3: 1,
-        is_wh: 1,
+        blake3: 0,
+        is_wh: 0,
         ecrec: 1,
     };
     let pages = crate::tables::trace_builder::Traces::page_configs_from_elf_and_runtime(
@@ -3735,13 +3735,13 @@ fn census_air_set(
 /// the verifier accepts: the bus balances once a block, so its support counts
 /// every group, and a group's most fractions are a table alone at
 /// 2^[`block_whir::BLOCK_MAX_TABLE_VARS`] rows times the most bus interactions
-/// any block AIR carries a row (BLAKE3's 1475). The error is
+/// any block AIR carries a row (1347). The error is
 /// (len + 1)(|supp| − 1)/|F| with len the longest bus message and |F| = p³, a
 /// committed word decoding to one codeword.
 ///
 /// Under the word memory format len is 217: KECCAK_W's sponge link, which
 /// carries KECCAK's 207 values plus the call's input offset and the eight
-/// bytes of the word two blocks share. 136.705 bits at 1024 groups, 140.705
+/// bytes of the word two blocks share. 136.836 bits at 1024 groups, 140.836
 /// at 64. Every other AIR of the word set carries at most 208.
 ///
 /// The census reads both constants from the format's AIRs, so a wider AIR or
@@ -3787,7 +3787,7 @@ fn block_wide_logup_at_the_group_maximum_is_pinned() {
         let words = census(registers);
         assert_eq!(
             most(&words),
-            (1475, 217),
+            (1347, 217),
             "the census under the word memory format, {registers:?}"
         );
         // The 217 is KECCAK_W's sponge link alone.
@@ -3803,15 +3803,15 @@ fn block_wide_logup_at_the_group_maximum_is_pinned() {
         );
     }
     let bits = |groups: usize, len: usize| {
-        let support = groups as f64 * 2f64.powi(block_whir::BLOCK_MAX_TABLE_VARS as i32) * 1475f64;
+        let support = groups as f64 * 2f64.powi(block_whir::BLOCK_MAX_TABLE_VARS as i32) * 1347f64;
         let field_log2 = 3.0 * (0xFFFF_FFFF_0000_0001u64 as f64).log2();
         field_log2 - ((len as f64 + 1.0) * (support - 1.0)).log2()
     };
     assert_eq!(
         format!("{:.3}", bits(block_whir::BLOCK_MAX_GROUPS, 217)),
-        "136.705"
+        "136.836"
     );
-    assert_eq!(format!("{:.3}", bits(64, 217)), "140.705");
+    assert_eq!(format!("{:.3}", bits(64, 217)), "140.836");
 }
 
 /// ★ Every `Ecall` receiver of the word format's AIR set (one table of every
@@ -4408,10 +4408,9 @@ fn an_inflated_keccak_rnd_count_is_refused() {
     assert!(block_whir::validate_block_counts(&counts).is_err());
 }
 
-/// Every accelerator present, KECCAK, KECCAK_RND and ECSM in two tables each
-/// and ECDAS in three: in proof order (`VmAirs::air_refs`) the five fixed
-/// tables, COMMIT 5, KECCAK 6–7, KECCAK_RND 8–9, ECSM 10–11, ECDAS 12–14,
-/// HINT 15, CPU 16–17, MEMW_R 18.
+/// COPY, KECCAK and KECCAK_RND in two tables each and ECDAS in three: in
+/// proof order (`VmAirs::air_refs`) the five fixed tables, COPY 5–6, KECCAK
+/// 7–8, KECCAK_RND 9–10, ECDAS 11–13, CPU 14–15, MEMW_R 16.
 fn chunked_counts() -> crate::TableCounts {
     crate::TableCounts {
         cpu: 2,
@@ -4430,9 +4429,9 @@ fn chunked_counts() -> crate::TableCounts {
         cpu32: 0,
         keccak: 2,
         keccak_rnd: 2,
-        ecsm: 2,
+        ecsm: 0,
         ecdas: 3,
-        hint: 1,
+        hint: 0,
         copy: 2,
         blake3: 0,
         is_wh: 0,
@@ -4454,26 +4453,24 @@ fn an_inflated_ecdas_count_is_refused() {
     assert!(block_whir::validate_block_counts(&counts).is_err());
 }
 
-/// ★ COPY, KECCAK and ECSM are chunked in the block: any count up to
-/// [`block_whir::BLOCK_MAX_COPY`] / [`block_whir::BLOCK_MAX_KECCAK`] /
-/// [`block_whir::BLOCK_MAX_ECSM`] passes, one more is refused before the
-/// verifier builds an AIR off it. Every other verifier keeps them to one table
-/// ([`crate::TableCounts::validate`]).
+/// ★ COPY and KECCAK are chunked in the block: any count up to
+/// [`block_whir::BLOCK_MAX_COPY`] / [`block_whir::BLOCK_MAX_KECCAK`] passes,
+/// one more is refused before the verifier builds an AIR off it. Every other
+/// verifier keeps them to one table ([`crate::TableCounts::validate`]).
 ///
 /// Mutations (laptop): the bound dropped and `KECCAK: MAX + 1` passes; the
-/// one-table bound left on KECCAK or ECSM and `2` is refused.
+/// one-table bound left on KECCAK and `2` is refused.
 #[test]
-fn keccak_and_ecsm_counts_are_bounded_by_the_block() {
+fn copy_and_keccak_counts_are_bounded_by_the_block() {
     type Field = fn(&mut crate::TableCounts) -> &mut usize;
-    let tables: [(&str, usize, Field); 3] = [
+    let tables: [(&str, usize, Field); 2] = [
         ("COPY", block_whir::BLOCK_MAX_COPY, |c| &mut c.copy),
         ("KECCAK", block_whir::BLOCK_MAX_KECCAK, |c| &mut c.keccak),
-        ("ECSM", block_whir::BLOCK_MAX_ECSM, |c| &mut c.ecsm),
     ];
     for (name, max, field) in tables {
         let mut single = chunked_counts();
         (single.copy, single.keccak, single.keccak_rnd) = (1, 1, 1);
-        (single.ecsm, single.ecdas) = (1, 1);
+        single.ecdas = 1;
         assert!(single.validate().is_ok());
         *field(&mut single) = 2;
         assert!(
@@ -4497,14 +4494,15 @@ fn keccak_and_ecsm_counts_are_bounded_by_the_block() {
 /// [`block_whir::BLOCK_MAX_ECREC`] (the most ranges, and leaves, a cluster
 /// cuts a run into) pass, one more is refused by name before the verifier
 /// builds an AIR off it. Every other verifier keeps ECREC to one table
-/// ([`crate::TableCounts::validate`]), and a block keeps HINT, BLAKE3 and
-/// IS_WH to one table each.
+/// ([`crate::TableCounts::validate`]), and a block keeps the retired ECSM,
+/// HINT, BLAKE3 and IS_WH counts to one table each here (the word format
+/// refuses any of them but 0 later, `block_whir::chip_tables`).
 ///
 /// Mutations: the ECREC bound dropped and `MAX + 1` passes; ECREC left out of
-/// the block's clamp and `2` is refused; HINT, BLAKE3 or IS_WH clamped like
-/// ECREC and its `2` passes.
+/// the block's clamp and `2` is refused; ECSM, HINT, BLAKE3 or IS_WH clamped
+/// like ECREC and its `2` passes.
 #[test]
-fn a_block_takes_one_ecrec_table_a_range_and_one_hint_blake3_and_is_wh_table() {
+fn a_block_takes_one_ecrec_table_a_range_and_one_table_of_each_retired_chip() {
     assert_eq!(
         block_whir::BLOCK_MAX_ECREC,
         crate::lfm::cluster_levels::MAX_CLUSTER_LEAVES
@@ -4512,7 +4510,7 @@ fn a_block_takes_one_ecrec_table_a_range_and_one_hint_blake3_and_is_wh_table() {
     assert_eq!(block_whir::BLOCK_MAX_ECREC, 8);
     let mut single = chunked_counts();
     (single.copy, single.keccak, single.keccak_rnd) = (1, 1, 1);
-    (single.ecsm, single.ecdas) = (1, 1);
+    single.ecdas = 1;
     single.ecrec = 1;
     assert!(single.validate().is_ok());
     single.ecrec = 2;
@@ -4545,7 +4543,8 @@ fn a_block_takes_one_ecrec_table_a_range_and_one_hint_blake3_and_is_wh_table() {
         "refused by name, got {refused}"
     );
     type Field = fn(&mut crate::TableCounts) -> &mut usize;
-    let one_table: [(&str, Field); 3] = [
+    let one_table: [(&str, Field); 4] = [
+        ("ecsm", |c| &mut c.ecsm),
         ("hint", |c| &mut c.hint),
         ("blake3", |c| &mut c.blake3),
         ("is_wh", |c| &mut c.is_wh),
@@ -4568,7 +4567,7 @@ fn a_block_takes_one_ecrec_table_a_range_and_one_hint_blake3_and_is_wh_table() {
 }
 
 /// ★ With two ECREC tables the statement's order keeps its other tables in
-/// place: ECREC[0] and ECREC[1] after HINT, then BLAKE3, IS_WH, and the CPU
+/// place: ECREC[0] and ECREC[1] right after ECDAS's range, then the CPU
 /// tables where [`crate::cpu_proof_start`] (the verifier's reader of the CPU
 /// heights) puts them; the chunked tables' ranges are unchanged.
 #[test]
@@ -4577,7 +4576,7 @@ fn the_tables_after_two_ecrec_tables_keep_their_places() {
     let elf = asm_elf_bytes("poc_rodata_commit");
     let program = Elf::load(&elf).expect("load the ELF");
     let mut counts = chunked_counts();
-    (counts.ecrec, counts.blake3, counts.is_wh) = (2, 1, 1);
+    counts.ecrec = 2;
     block_whir::validate_block_counts(&counts).expect("a block takes two ECREC tables");
     let airs = crate::VmAirs::new(
         &program,
@@ -4599,32 +4598,25 @@ fn the_tables_after_two_ecrec_tables_keep_their_places() {
         .iter()
         .map(|a| a.name().to_string())
         .collect();
-    let hint = names
-        .iter()
-        .position(|n| n.starts_with("HINT"))
-        .expect("a HINT table");
-    assert_eq!(names.iter().filter(|n| n.starts_with("HINT")).count(), 1);
-    assert_eq!(names[hint + 1], "ECREC[0]");
-    assert_eq!(names[hint + 2], "ECREC[1]");
-    assert_eq!(
-        names.iter().filter(|n| n.starts_with("ECREC")).count(),
-        2,
-        "{names:?}"
-    );
-    assert!(names[hint + 3].starts_with("BLAKE3"), "{names:?}");
-    assert!(names[hint + 4].starts_with("IS_WH"), "{names:?}");
-    let cpu = crate::cpu_proof_start(true, &counts);
-    assert_eq!(cpu, hint + 5);
-    for k in 0..counts.cpu {
-        assert_eq!(names[cpu + k], format!("CPU[{k}]"), "{names:?}");
-    }
-    assert!(!names[cpu + counts.cpu].starts_with("CPU"));
     let ecdas = block_whir::chunked_table_ranges(&counts)
         .into_iter()
         .find(|(name, ..)| *name == "ECDAS")
         .expect("ECDAS's range")
         .1;
-    assert_eq!(ecdas.end, hint, "ECDAS's range ends at HINT");
+    assert!(names[ecdas.end - 1].starts_with("ECDAS"), "{names:?}");
+    assert_eq!(names[ecdas.end], "ECREC[0]");
+    assert_eq!(names[ecdas.end + 1], "ECREC[1]");
+    assert_eq!(
+        names.iter().filter(|n| n.starts_with("ECREC")).count(),
+        2,
+        "{names:?}"
+    );
+    let cpu = crate::cpu_proof_start(true, &counts);
+    assert_eq!(cpu, ecdas.end + 2);
+    for k in 0..counts.cpu {
+        assert_eq!(names[cpu + k], format!("CPU[{k}]"), "{names:?}");
+    }
+    assert!(!names[cpu + counts.cpu].starts_with("CPU"));
 }
 
 /// ★ End to end: a proof restated with one ECREC table past the block's
@@ -5121,39 +5113,34 @@ mod ecrec_table_bound_premises {
 /// ★ The statement's heights are capped for the chunked tables, and only
 /// theirs: a COPY table over [`block_whir::BLOCK_COPY_MAX_VARS`], a KECCAK
 /// table over [`block_whir::BLOCK_KECCAK_MAX_VARS`], a KECCAK_RND table over
-/// [`block_whir::BLOCK_KECCAK_RND_MAX_VARS`], an ECSM table over
-/// [`block_whir::BLOCK_ECSM_MAX_VARS`] and an ECDAS table over
+/// [`block_whir::BLOCK_KECCAK_RND_MAX_VARS`] and an ECDAS table over
 /// [`block_whir::BLOCK_ECDAS_MAX_VARS`] are refused; every other table far over
-/// every cap passes. The controls next to the ranges (HALT before COPY, HINT
+/// every cap passes. The controls next to the ranges (HALT before COPY, CPU[0]
 /// after ECDAS) are what an off-by-one in the ranges would cap instead; each
 /// table at its own cap passing pins which cap each range carries.
 #[test]
 fn the_block_caps_the_chunked_tables_heights() {
     let counts = chunked_counts();
     let n = counts.total().expect("fits") + crate::FIXED_TABLE_COUNT;
-    assert_eq!(n, 20);
+    assert_eq!(n, 17);
     let check = |vars: &[u8]| block_whir::check_chunked_heights(&counts, vars);
     let honest = vec![10u8; n];
     assert!(check(&honest).is_ok());
     let copy_cap = block_whir::BLOCK_COPY_MAX_VARS as u8;
-    let (keccak_cap, keccak_rnd_cap, ecsm_cap, ecdas_cap) = (
+    let (keccak_cap, keccak_rnd_cap, ecdas_cap) = (
         block_whir::BLOCK_KECCAK_MAX_VARS as u8,
         block_whir::BLOCK_KECCAK_RND_MAX_VARS as u8,
-        block_whir::BLOCK_ECSM_MAX_VARS as u8,
         block_whir::BLOCK_ECDAS_MAX_VARS as u8,
     );
     let mut at_caps = honest.clone();
     at_caps[5..7].fill(copy_cap);
     at_caps[7..9].fill(keccak_cap);
     at_caps[9..11].fill(keccak_rnd_cap);
-    at_caps[11..13].fill(ecsm_cap);
-    at_caps[13..16].fill(ecdas_cap);
+    at_caps[11..14].fill(ecdas_cap);
     assert!(check(&at_caps).is_ok(), "a table at its cap passes");
     for (what, idx, vars) in [
-        ("ECDAS[2] over its cap", 15, ecdas_cap + 1),
-        ("ECDAS[0] over its cap", 13, ecdas_cap + 1),
-        ("ECSM[1] over its cap", 12, ecsm_cap + 1),
-        ("ECSM[0] over its cap", 11, ecsm_cap + 1),
+        ("ECDAS[2] over its cap", 13, ecdas_cap + 1),
+        ("ECDAS[0] over its cap", 11, ecdas_cap + 1),
         ("KECCAK_RND[1] over its cap", 10, keccak_rnd_cap + 1),
         ("KECCAK_RND[0] over its cap", 9, keccak_rnd_cap + 1),
         ("KECCAK[1] over its cap", 8, keccak_cap + 1),
@@ -5167,7 +5154,7 @@ fn the_block_caps_the_chunked_tables_heights() {
         assert!(refused.is_err(), "the block must refuse {what}");
         println!("BLOCK WHIR refuses {what}: {:?}", refused.err());
     }
-    for (what, idx) in [("HALT", 4), ("HINT", 16), ("CPU[0]", 17), ("MEMW_R[0]", 19)] {
+    for (what, idx) in [("HALT", 4), ("CPU[0]", 14), ("MEMW_R[0]", 16)] {
         let mut stated = honest.clone();
         stated[idx] = 22;
         assert!(
@@ -5180,8 +5167,8 @@ fn the_block_caps_the_chunked_tables_heights() {
 /// The main width of each chunked table's AIR as the block verifier builds it
 /// ([`crate::block_airs`] under `format`'s forms), read at its
 /// [`block_whir::chunked_table_ranges`] slots, with the range's cap:
-/// `(table, width, cap)` for COPY (COPY_W), KECCAK (KECCAK_W), KECCAK_RND,
-/// ECSM and ECDAS.
+/// `(table, width, cap)` for COPY (COPY_W), KECCAK (KECCAK_W), KECCAK_RND
+/// and ECDAS.
 fn chunked_widths_at_their_caps(format: &BlockFormat) -> Vec<(&'static str, usize, usize)> {
     use executor::elf::Elf;
     let opts = ProofOptions::default_test_options();
@@ -5221,15 +5208,15 @@ fn chunked_widths_at_their_caps(format: &BlockFormat) -> Vec<(&'static str, usiz
 /// column, and its query count is charged at its height plus the log of its
 /// width, 28 for both
 /// (`verifier_pin_tests::the_query_count_by_tallest_stack_at_the_default`).
-/// KECCAK_RND, ECSM and ECDAS take one, and each cap is the tallest power of
+/// KECCAK_RND and ECDAS take one, and each cap is the tallest power of
 /// two at which the table's full-width form fits one: KECCAK_RND 1,480 ×
-/// 2^16, ECSM 667 × 2^17, ECDAS 521 × 2^17 (515 × 2^17 in its limb form).
+/// 2^16, ECDAS 521 × 2^17 (515 × 2^17 in its limb form).
 ///
 /// Mutation: `BLOCK_COPY_MAX_VARS` 21 → 23 (COPY_W in five polynomials), and
 /// this test fails; the caps test reads the constants, so it cannot see it.
 #[test]
 fn every_chunked_table_at_its_cap_fits_a_groups_polynomials() {
-    use crate::tables::{ecdas, ecsm, keccak_rnd};
+    use crate::tables::{ecdas, keccak_rnd};
     use stark::multilinear_table::global_layout;
     for format in [BlockFormat::DEFAULT, BlockFormat::pinned()] {
         let stack = format.zf.whir_stack;
@@ -5250,7 +5237,7 @@ fn every_chunked_table_at_its_cap_fits_a_groups_polynomials() {
                  group's {}",
                 block_whir::BLOCK_GROUP_POLYS
             );
-            if matches!(name, "KECCAK_RND" | "ECSM" | "ECDAS") {
+            if matches!(name, "KECCAK_RND" | "ECDAS") {
                 assert_eq!(at_cap, 1, "{name}: one polynomial at its cap");
             }
         }
@@ -5258,7 +5245,6 @@ fn every_chunked_table_at_its_cap_fits_a_groups_polynomials() {
     let stack = ZfFormat::DEFAULT.whir_stack.get();
     let full_widths = [
         ("KECCAK_RND", keccak_rnd::cols::NUM_COLUMNS),
-        ("ECSM", ecsm::cols::NUM_COLUMNS),
         ("ECDAS", ecdas::cols::NUM_COLUMNS),
         ("ECDAS", ecdas::halves_cols::NUM_COLUMNS),
     ];
@@ -5354,7 +5340,7 @@ fn chunked_table_ranges_name_the_chunked_airs() {
     let ranges = block_whir::chunked_table_ranges(&counts);
     assert_eq!(
         ranges.each_ref().map(|(table, ..)| *table),
-        ["COPY", "KECCAK", "KECCAK_RND", "ECSM", "ECDAS"],
+        ["COPY", "KECCAK", "KECCAK_RND", "ECDAS"],
         "the chunked tables in AIR order"
     );
     for (table, range, _) in ranges {
@@ -5520,7 +5506,7 @@ fn split_block_accepts(tamper: impl Fn(&mut crate::tables::trace_builder::Traces
 ///   and both rows have `NEXT_OP = 0` (their `Bit` sends are off): only the
 ///   Ecdas tuples moved, and the block is refused.
 ///
-/// Mutation (box script): drop the timestamp from `ecsm::ecdas_tuple` and the
+/// Mutation (box script): drop the timestamp from `ecdas::ecdas_tuple` and the
 /// negative verifies — the call key is what refuses it.
 #[test]
 fn a_split_ecdas_call_is_keyed_on_the_bus() {
@@ -5791,7 +5777,7 @@ fn split_copy_chains_are_keyed_on_the_bus() {
 }
 
 /// ★ The verifier refuses a statement that gives a chunked table (KECCAK,
-/// KECCAK_RND or ECDAS; ECSM takes no call under the word memory format) a
+/// KECCAK_RND or ECDAS) a
 /// height over its cap, at the frame (before any AIR is built), with the cap's
 /// own error; the honest proofs verify.
 ///
@@ -5891,8 +5877,7 @@ fn block_whir_on_a_real_block() {
     if let Some(narrow) = crate::block_whir::narrow_from_env() {
         options.narrow = narrow;
     }
-    // `BLOCK_WHIR_KECCAK_LOG2=k`, `BLOCK_WHIR_ECSM_LOG2=k`: force a KECCAK or
-    // ECSM split (production 2^18 / 2^17).
+    // `BLOCK_WHIR_KECCAK_LOG2=k`: force a KECCAK split (production 2^18).
     crate::block_whir::chunk_cuts_from_env(&mut options);
     println!("BLOCK UPLOAD AHEAD: {}", options.upload_ahead);
     // `BLOCK_WHIR_REST_LAYOUT=all|<MiB>` (production 8192): the rest's layout
@@ -5980,10 +5965,9 @@ fn block_whir_on_a_real_block() {
     };
     println!("BLOCK SHAPE DIGEST: {shape:016x}");
     println!(
-        "BLOCK CHUNKED: {} (cuts KECCAK 2^{} · ECSM 2^{} · COPY 2^{})",
+        "BLOCK CHUNKED: {} (cuts KECCAK 2^{} · COPY 2^{})",
         block_whir::chunked_census(&proof.table_counts, &proof.table_num_vars),
         options.keccak_rows_log2,
-        options.ecsm_rows_log2,
         options.copy_rows_log2,
     );
     // The proof's bytes: two processes prove the same ones under

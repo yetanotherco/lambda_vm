@@ -657,20 +657,6 @@ test-blake3-second-source:
 	tooling/blake3-second-source/reference-impl/build.sh
 	python3 tooling/blake3-second-source/reference-impl/check.py
 
-# z3/SMT gate for the BLAKE3 chained-absorb mode's row-local constraints: the
-# compression equivalence under the absorb framing, the flags schedule, the mode
-# gating, the countdown/END logic, and the byte-width assumptions.
-#
-# Read `formal_verification/blake3_absorb/README.md` before extending it. The 6
-# rounds are verified ONE AT A TIME because the composed query does not close —
-# a composed run measured 145 minutes and returned `unknown` — and the negative controls
-# are what make a green board mean anything.
-#
-# z3's Python bindings are the only dependency. No cargo, no GPU, ~25 seconds.
-test-blake3-absorb-fv:
-	python3 formal_verification/blake3_absorb/test_ref.py
-	python3 formal_verification/blake3_absorb/z3_absorb_verify.py
-
 # Prover and STARK device coverage (requires NVIDIA GPU, nvcc and nextest).
 # The cuda profile schedules fresh processes so dispatch counters and cached settings are
 # private to each test. It bounds the number of tests sharing the card.
@@ -1024,12 +1010,6 @@ clippy:
 	# be: `stark::config` refuses the commitment configuration at six rounds, so a
 	# workspace build with the feature does not compile by design.
 	cargo clippy -p crypto --all-targets --features blake3-6round -- -D warnings -A clippy::op_ref
-	# The chained-absorb guest arm's feature graph, `crypto` alone for the same
-	# reason (the feature implies six rounds). ⚠ This does NOT compile the guest
-	# absorb arm — that arm is `cfg(all(target_arch = "riscv64", feature =
-	# "blake3-absorb"))` and this is a host pass, so what compiles is its
-	# `cfg(not(...))` stub.
-	cargo clippy -p crypto --all-targets --features blake3-absorb -- -D warnings -A clippy::op_ref
 	# The test security posture (`security_posture`): its test-only half is
 	# `cfg(all(test, feature = "test-security"))`, which no other pass compiles.
 	cargo clippy -p lambda-vm-prover --all-targets --features test-security -- -D warnings -A clippy::op_ref

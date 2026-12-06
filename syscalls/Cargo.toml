@@ -33,8 +33,3 @@ dlmalloc-alloc = ["dep:dlmalloc", "dep:critical-section"]
 # contract it keeps, and the tests that sweep it. No guest in this tree turns it on.
 fast-memcpy = []
 
-[dev-dependencies]
-keccak = "0.1"
-# Stable stream across versions (unlike StdRng), so fuzz-case seeds stay reproducible.
-rand_chacha = "0.9"
-sha3 = "0.10"

@@ -76,7 +76,6 @@ pub mod ecdas_rows_kat_tests;
 pub mod ecdas_tests;
 pub mod ecrec_tests;
 #[cfg(test)]
-pub mod ecsm_tests;
 #[cfg(test)]
 pub mod eq_tests;
 #[cfg(test)]
@@ -86,12 +85,10 @@ pub mod gpack_tests;
 #[cfg(test)]
 pub mod halt_pc_forgery_poc;
 #[cfg(test)]
-pub mod hint_tests;
 #[cfg(test)]
 #[cfg(feature = "parallel")]
 pub mod host_hoist_block_tests;
 #[cfg(test)]
-pub mod is_wh_tests;
 #[cfg(test)]
 pub mod keccak_rnd_tests;
 pub mod lean_program_census;

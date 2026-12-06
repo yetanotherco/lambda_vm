@@ -290,9 +290,9 @@ fn touched_words(
 /// Refuses an ECALL under the word memory format that is neither the halt,
 /// nor a COPY chip's call (memcpy and memmove, memset, the commit syscall),
 /// nor keccak256, ECREC, SHA-256, arithmetic, a field call or a bn254
-/// multiplication:
-/// the other chips' memory messages have no receiver under it yet, and the
-/// verifier refuses their tables (`block_whir::chip_tables_under`).
+/// multiplication: no table receives any other call's messages (the
+/// executor refuses every other number as unknown; a log that carries one
+/// anyway is refused here).
 pub(super) fn refuse_syscall(op: CpuOp<'_>) -> Result<(), Error> {
     let halt = executor::vm::instruction::execution::SyscallNumbers::Halt as u64;
     let copy = op.ecall_commit() || op.ecall_dma_memcpy() || op.ecall_dma_memset();
@@ -309,9 +309,7 @@ pub(super) fn refuse_syscall(op: CpuOp<'_>) -> Result<(), Error> {
         return Err(Error::Prover(format!(
             "the word memory format proves no syscall but the halt, the COPY chip's, \
              keccak256, ECREC, SHA-256, arithmetic, the field calls and the bn254 \
-             multiplication yet: \
-             syscall {:#x} at timestamp {}; HINT, ECSM, BLAKE3 and Keccak permutation \
-             calls are not provable by this build",
+             multiplication: syscall {:#x} at timestamp {}",
             op.rv1, op.timestamp
         )));
     }

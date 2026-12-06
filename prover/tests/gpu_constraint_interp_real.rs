@@ -263,10 +263,7 @@ fn all_table_programs_gpu_match_cpu_oracle() {
     check_air(&create_keccak_w_air(&opts), "KECCAK_W");
     check_air(&create_keccak_rnd_air(&opts), "KECCAK_RND");
     check_air(&create_keccak_rc_air(&opts), "KECCAK_RC");
-    check_air(&create_ecsm_air(&opts), "ECSM");
     check_air(&create_ecdas_air(&opts), "ECDAS");
     check_air(&create_ecdas_halves_air(&opts), "ECDAS~halves");
     check_air(&create_copy_w_air(&opts), "COPY_W");
-    check_air(&create_hint_air(&opts), "HINT");
-    check_air(&create_is_wh_air(&opts), "IS_WH");
 }

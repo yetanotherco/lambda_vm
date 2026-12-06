@@ -23,7 +23,6 @@ pub(crate) struct RestHeader {
     /// One a PAGE table, in their order (none in a continuation epoch).
     pub(crate) page_configs: Vec<PageConfig>,
     pub(crate) public_output_bytes: Vec<u8>,
-    pub(crate) num_blake3_ops: usize,
     /// The CPU tables' heights, in order: what fixes each one's timestamp base
     /// and the final PC timestamp (`tables::cpu::timestamp_bases`), so a block's
     /// AIRs can be built before its tables are.
@@ -102,14 +101,11 @@ pub(super) fn counts_of(c: &crate::TableCounts) -> [usize; 23] {
 struct LtLists {
     /// The walk's LT ops not streamed and what DVRM implies, in blocks.
     walk: BlockVec<LtOperation>,
-    /// HINT's range checks.
-    from_hints: Vec<LtOperation>,
 }
 
 impl LtLists {
     fn segments(&self) -> Segmented<'_, LtOperation> {
-        let mut parts: Vec<Part<'_, LtOperation>> = self.walk.parts().map(Part::Ops).collect();
-        parts.push(Part::Ops(&self.from_hints));
+        let parts: Vec<Part<'_, LtOperation>> = self.walk.parts().map(Part::Ops).collect();
         Segmented { parts }
     }
 
@@ -174,25 +170,18 @@ pub(super) struct FinishPlan<'a> {
     mul_ops: BlockVec<(MulOperation, bool)>,
     dvrm_ops: BlockVec<(DvrmOperation, bool)>,
     keccak_ops: BlockVec<KeccakOperation>,
-    blake3_ops: BlockVec<Blake3Operation>,
-    blake3_absorb_ops: BlockVec<blake3::Blake3AbsorbOperation>,
     eq_ops: CompactEq,
     bytewise_ops: CompactBytewise,
     cpu32_ops: BlockVec<cpu32::Cpu32Operation>,
-    ecsm_ops: BlockVec<ecsm::EcsmOperation>,
     ecdas_ops: BlockVec<ecdas::CompactEcdasOp>,
     /// ECDAS's rows' BITWISE lookups, counted where the ECREC witnesses were
     /// computed (`LAMBDA_VM_FINISH_EARLY=ecdas-count`,
     /// [`ecrec::EcdasCount`]): phase 4 adds these instead of counting the
     /// rows. `None`: it counts the rows.
     ecdas_planes: Option<std::sync::Arc<Vec<bitwise::BitwisePlane>>>,
-    hint_ops: BlockVec<hint::HintOperation>,
     ecrec_ops: BlockVec<ecrec::EcrecOperation>,
     /// The word memory format's CPU word-table rows; empty under any other.
     word_rows: super::WordRows,
-    /// IS_WH's rows ([`is_wh::dedup_is_wh_rows`] over KECCAK's state addresses),
-    /// shared by its BITWISE lookups and its table.
-    is_wh_rows: Vec<(is_wh::IsWhKey, u64)>,
     bitwise: BitwiseCount<'a>,
     num_padding_rows: usize,
     halt_timestamp: u64,
@@ -221,10 +210,6 @@ struct P4Lists<'s> {
     ecdas_ops: &'s BlockVec<ecdas::CompactEcdasOp>,
     /// [`FinishPlan::ecdas_planes`]: added instead of `ecdas_ops` counted.
     ecdas_planes: Option<&'s [bitwise::BitwisePlane]>,
-    blake3_ops: &'s BlockVec<Blake3Operation>,
-    blake3_absorb_ops: &'s BlockVec<blake3::Blake3AbsorbOperation>,
-    ecsm_ops: &'s BlockVec<ecsm::EcsmOperation>,
-    hint_ops: &'s BlockVec<hint::HintOperation>,
     ecrec_ops: &'s BlockVec<ecrec::EcrecOperation>,
     /// The SHA-256 calls' records (the SHA256 tables' rows).
     sha256_ops: &'s [super::super::sha256::Operation],
@@ -233,7 +218,6 @@ struct P4Lists<'s> {
     field_calls: [&'s [Fp381Operation]; Field::ALL.len()],
     /// The bn254 multiplications ([`super::WordRows::bn254`]).
     bn254: &'s [bn254::Bn254Operation],
-    is_wh_rows: &'s [(is_wh::IsWhKey, u64)],
     max_rows: &'s crate::tables::MaxRowsConfig,
     num_padding_rows: usize,
     /// The byte checks SHIFT's and KECCAK_RND's padding rows send
@@ -316,16 +300,11 @@ fn count_bitwise(
         keccak_ops,
         ecdas_ops,
         ecdas_planes,
-        blake3_ops,
-        blake3_absorb_ops,
-        ecsm_ops,
-        hint_ops,
         ecrec_ops,
         sha256_ops,
         arithmetic,
         field_calls,
         bn254,
-        is_wh_rows,
         max_rows,
         num_padding_rows,
         padding_byte_checks,
@@ -505,25 +484,14 @@ fn count_bitwise(
             }));
         }
     }
-    for (k, name) in ["BLAKE3", "ECSM", "HINT", "ECREC", "PADDING"]
-        .into_iter()
-        .enumerate()
-    {
+    for (k, name) in ["ECREC", "PADDING"].into_iter().enumerate() {
         starts.push((name, collectors.len() + k));
     }
     collectors.extend([
         // Small lists, one block each at a block's size: whole.
         Box::new(|h: &mut bitwise::BitwiseHistogram| {
-            if !strip_blake3_side_effects() {
-                h.add_ops(&collect_bitwise_from_blake3(
-                    &blake3_ops.whole(),
-                    &blake3_absorb_ops.whole(),
-                ));
-            }
+            h.add_ops(&collect_bitwise_from_ecrec(&ecrec_ops.whole()))
         }) as Collector,
-        Box::new(|h| h.add_ops(&collect_bitwise_from_ecsm(&ecsm_ops.whole()))),
-        Box::new(|h| h.add_ops(&collect_bitwise_from_hint(&hint_ops.whole()))),
-        Box::new(|h| h.add_ops(&collect_bitwise_from_ecrec(&ecrec_ops.whole()))),
         Box::new(|h| add_padding_byte_checks(h, num_padding_rows)),
     ]);
     // The SHA-256 tables' lookups (~1.7 k a call): a collector a block of
@@ -657,10 +625,6 @@ fn count_bitwise(
             BitwiseOperation::byte_op(BitwiseOperationType::AreBytes, 0, 0),
             padding_byte_checks,
         )
-    }));
-    starts.push(("IS_WH", collectors.len()));
-    collectors.push(Box::new(|h| {
-        is_wh::collect_bitwise_from_is_wh(is_wh_rows, h)
     }));
     starts.push(("PAGE", collectors.len()));
     if let Some(page) = page {
@@ -859,16 +823,11 @@ struct P4Shared {
     keccak_ops: std::sync::Arc<BlockVec<KeccakOperation>>,
     ecdas_ops: std::sync::Arc<BlockVec<ecdas::CompactEcdasOp>>,
     ecdas_planes: Option<std::sync::Arc<Vec<bitwise::BitwisePlane>>>,
-    blake3_ops: std::sync::Arc<BlockVec<Blake3Operation>>,
-    blake3_absorb_ops: std::sync::Arc<BlockVec<blake3::Blake3AbsorbOperation>>,
-    ecsm_ops: std::sync::Arc<BlockVec<ecsm::EcsmOperation>>,
-    hint_ops: std::sync::Arc<BlockVec<hint::HintOperation>>,
     ecrec_ops: std::sync::Arc<BlockVec<ecrec::EcrecOperation>>,
     sha256_ops: std::sync::Arc<Vec<super::super::sha256::Operation>>,
     arithmetic: std::sync::Arc<ArithmeticRows>,
     field_calls: [std::sync::Arc<Vec<Fp381Operation>>; Field::ALL.len()],
     bn254: std::sync::Arc<Vec<bn254::Bn254Operation>>,
-    is_wh_rows: std::sync::Arc<Vec<(is_wh::IsWhKey, u64)>>,
 }
 
 impl P4Shared {
@@ -892,16 +851,11 @@ impl P4Shared {
             keccak_ops: &self.keccak_ops,
             ecdas_ops: &self.ecdas_ops,
             ecdas_planes: self.ecdas_planes.as_deref().map(Vec::as_slice),
-            blake3_ops: &self.blake3_ops,
-            blake3_absorb_ops: &self.blake3_absorb_ops,
-            ecsm_ops: &self.ecsm_ops,
-            hint_ops: &self.hint_ops,
             ecrec_ops: &self.ecrec_ops,
             sha256_ops: &self.sha256_ops,
             arithmetic: &self.arithmetic,
             field_calls: self.field_calls.each_ref().map(|ops| ops.as_slice()),
             bn254: &self.bn254,
-            is_wh_rows: &self.is_wh_rows,
             max_rows,
             num_padding_rows,
             padding_byte_checks,
@@ -1050,14 +1004,10 @@ impl<'a> FinishPlan<'a> {
             mul_ops,
             dvrm_ops,
             keccak_ops,
-            blake3_ops,
-            blake3_absorb_ops,
             eq_ops,
             bytewise_ops,
             cpu32_ops,
-            ecsm_ops,
             mut ecdas_ops,
-            hint_ops,
             mut ecrec_ops,
             word_rows,
         } = ops;
@@ -1099,34 +1049,15 @@ impl<'a> FinishPlan<'a> {
         // =====================================================================
         // PHASE 3: MEMW → LT (timestamp ordering and overflow checks)
         // =====================================================================
-        // LT's list is these segments in this order, kept apart: concatenating them
-        // into one list reallocated multi-GiB copies at a block's finish.
-        // HINT range-checks: selector < 3 and both address low limbs < 2^32 - 31 (matching
-        // the executor's HintUnknownSelector / HintAddressOverflow rejections). Three LT ops
-        // per hint call; the HINT table sends the matching ALU LT interactions.
-        let lt_from_hints: Vec<LtOperation> = hint_ops
-            .iter()
-            .flat_map(|op| {
-                [
-                    LtOperation::new(op.hint_id, hint::HINT_SELECTOR_BOUND, false),
-                    LtOperation::new(op.in_addr & 0xFFFF_FFFF, hint::HINT_ADDR_LIMB_BOUND, false),
-                    LtOperation::new(op.out_addr & 0xFFFF_FFFF, hint::HINT_ADDR_LIMB_BOUND, false),
-                ]
-            })
-            .collect();
+        // LT's list is the walk's blocks, kept apart: concatenating them into
+        // one list reallocated multi-GiB copies at a block's finish.
         let lt = if skip.concat_lt {
-            // The A arm: one list, each segment appended and then freed, as before.
-            let mut all = lt_walk.into_vec();
-            all.extend(lt_from_hints);
+            // The A arm: one list, as before.
             LtLists {
-                walk: BlockVec::from_vec(all),
-                ..LtLists::default()
+                walk: BlockVec::from_vec(lt_walk.into_vec()),
             }
         } else {
-            LtLists {
-                walk: lt_walk,
-                from_hints: lt_from_hints,
-            }
+            LtLists { walk: lt_walk }
         };
 
         build_stamps::mark("p3 lt");
@@ -1165,10 +1096,6 @@ impl<'a> FinishPlan<'a> {
 
         let streamed_last_ecall = pre.as_ref().and_then(|pre| pre.last_ecall);
         let cpu_decoded = pre.as_ref().map_or(0, |pre| pre.cpu_decoded);
-        // IS_WH's rows from the `IS_WH` sends of every `IS_WHH` caller (today only
-        // KECCAK's state pointers), deduplicated once and shared by its BITWISE
-        // lookups and its table, so the two read the same rows by construction.
-        let is_wh_rows = is_wh::dedup_is_wh_rows(keccak_ops.parts().flat_map(keccak::is_wh_keys));
         // With the page layout hoisted (`LAMBDA_VM_HOST_HOIST=pages`), it is
         // computed once, here, from the image's whole pages, and both its
         // readers below take it: the same configs as computing it twice.
@@ -1236,16 +1163,11 @@ impl<'a> FinishPlan<'a> {
                 keccak_ops: &keccak_ops,
                 ecdas_ops: &ecdas_ops,
                 ecdas_planes: ecdas_planes.as_deref().map(Vec::as_slice),
-                blake3_ops: &blake3_ops,
-                blake3_absorb_ops: &blake3_absorb_ops,
-                ecsm_ops: &ecsm_ops,
-                hint_ops: &hint_ops,
                 ecrec_ops: &ecrec_ops,
                 sha256_ops: &word_rows.sha256,
                 arithmetic: &word_rows.arithmetic,
                 field_calls: word_rows.field_calls.each_ref().map(Vec::as_slice),
                 bn254: &word_rows.bn254,
-                is_wh_rows: &is_wh_rows,
                 max_rows,
                 num_padding_rows,
                 padding_byte_checks: padding_byte_checks(
@@ -1314,7 +1236,6 @@ impl<'a> FinishPlan<'a> {
         // the pages.
         super::super::page_w::page_tables(&page_configs, skip.page_run_log2)
             .map_err(Error::Prover)?;
-        let num_blake3_ops = blake3_ops.len() + blake3_absorb_ops.len();
 
         // Every table the plan builds, counted without building one.
         let tails = skip.tails;
@@ -1383,14 +1304,15 @@ impl<'a> FinishPlan<'a> {
             cpu32: chunked(cpu32_ops.len(), max_rows.cpu32, 0, false, true)?,
             keccak: accelerator(keccak_ops.len(), skip.keccak_rows),
             keccak_rnd,
-            ecsm: accelerator(ecsm_ops.len(), skip.ecsm_rows),
             ecdas: accelerator(ecdas_ops.len(), skip.ecdas_rows),
-            hint: usize::from(!hint_ops.is_empty()),
             // COPY's tables are COPY_W's.
             copy: accelerator(word_rows.copy.len(), skip.copy_rows),
-            blake3: usize::from(num_blake3_ops > 0),
-            is_wh: usize::from(!is_wh_rows.is_empty()),
             ecrec: usize::from(!ecrec_ops.is_empty()),
+            // The retired chips' tables: never built (`block_whir::chip_tables`).
+            ecsm: 0,
+            hint: 0,
+            blake3: 0,
+            is_wh: 0,
         };
         // The word tables, each family cut at the streamed chunk's rows, those the
         // walk streamed ([`super::StreamSkip::words`]) first.
@@ -1468,7 +1390,6 @@ impl<'a> FinishPlan<'a> {
                 keccak_ops.len() * 24,
                 table_counts.keccak_rnd,
             ),
-            ("ECSM", skip.ecsm_rows, ecsm_ops.len(), table_counts.ecsm),
             (
                 "ECDAS",
                 skip.ecdas_rows,
@@ -1518,18 +1439,13 @@ impl<'a> FinishPlan<'a> {
             mul_ops,
             dvrm_ops,
             keccak_ops,
-            blake3_ops,
-            blake3_absorb_ops,
             eq_ops,
             bytewise_ops,
             cpu32_ops,
-            ecsm_ops,
             ecdas_ops,
             ecdas_planes,
-            hint_ops,
             ecrec_ops,
             word_rows,
-            is_wh_rows,
             bitwise,
             num_padding_rows,
             halt_timestamp,
@@ -1539,7 +1455,6 @@ impl<'a> FinishPlan<'a> {
                 table_counts,
                 page_configs,
                 public_output_bytes,
-                num_blake3_ops,
                 cpu_heights,
                 bitwise_last: false,
                 bitwise_from_tables: false,
@@ -1634,18 +1549,13 @@ impl<'a> FinishPlan<'a> {
             mul_ops,
             dvrm_ops,
             keccak_ops,
-            blake3_ops,
-            blake3_absorb_ops,
             eq_ops,
             bytewise_ops,
             cpu32_ops,
-            ecsm_ops,
             ecdas_ops,
             ecdas_planes,
-            hint_ops,
             ecrec_ops,
             mut word_rows,
-            is_wh_rows,
             bitwise,
             num_padding_rows,
             halt_timestamp,
@@ -1670,16 +1580,11 @@ impl<'a> FinishPlan<'a> {
                     keccak_ops: &keccak_ops,
                     ecdas_ops: &ecdas_ops,
                     ecdas_planes: ecdas_planes.as_deref().map(Vec::as_slice),
-                    blake3_ops: &blake3_ops,
-                    blake3_absorb_ops: &blake3_absorb_ops,
-                    ecsm_ops: &ecsm_ops,
-                    hint_ops: &hint_ops,
                     ecrec_ops: &ecrec_ops,
                     sha256_ops: &word_rows.sha256,
                     arithmetic: &word_rows.arithmetic,
                     field_calls: word_rows.field_calls.each_ref().map(Vec::as_slice),
                     bn254: &word_rows.bn254,
-                    is_wh_rows: &is_wh_rows,
                     max_rows,
                     num_padding_rows,
                     padding_byte_checks: padding_byte_checks(
@@ -1927,12 +1832,6 @@ impl<'a> FinishPlan<'a> {
                 form,
             )
         };
-        let gen_blake3 = || {
-            packed_if(
-                pack,
-                blake3::generate_blake3_trace(&blake3_ops.whole(), &blake3_absorb_ops.whole()),
-            )
-        };
         let gen_keccak_rc = || {
             let mut keccak_rc_trace = keccak_rc::generate_keccak_rc_trace();
             keccak_rc::update_multiplicities(&mut keccak_rc_trace, keccak_ops.len());
@@ -1970,22 +1869,6 @@ impl<'a> FinishPlan<'a> {
         };
         let gen_register = || register_for_finish(skip, pack, &register_final_state, register_init);
         let gen_halt = || halt_for_finish(skip, pack, halt_timestamp, halt_next_pc);
-        // ECSM accelerator traces. A program that does not use ECSM carries no ECSM
-        // and no ECDAS table at all — not a padded one.
-        let gen_ecsms = || {
-            if skip.ecsm_rows > 0 {
-                return cut_tables(
-                    &ecsm_ops,
-                    skip.ecsm_rows,
-                    skip.cut_padding,
-                    pack,
-                    form,
-                    ecsm::rows_written_packed,
-                    ecsm::generate_ecsm_rows_as,
-                );
-            }
-            generate_optional(&ecsm_ops.whole(), ecsm::generate_ecsm_trace)
-        };
         let ecdas_form = skip.ecdas_form;
         let gen_ecdases = || {
             // Under the limb form each table's fill refuses a step it cannot
@@ -2025,13 +1908,6 @@ impl<'a> FinishPlan<'a> {
                 None => Ok(tables),
             }
         };
-        // HINT table. Absent entirely for programs that make no hint ecalls.
-        let gen_hints = || {
-            generate_optional(
-                &hint_ops.whole(),
-                packed_by(pack, |ops| hint::generate_hint_trace_as(ops, form)),
-            )
-        };
         // ECREC_W's table. Absent entirely for programs that make no ECREC call.
         let gen_ecrecs = || {
             generate_optional(&ecrec_ops.whole(), |ops| {
@@ -2045,12 +1921,10 @@ impl<'a> FinishPlan<'a> {
             (None, None, None, None);
         let (mut copies_slot, mut keccaks_slot, mut keccak_rnds_slot, mut keccak_rc_slot) =
             (None, None, None, None);
-        let mut blake3_slot = None;
         let (mut pages_slot, mut register_slot, mut halt_slot) = (None, None, None);
         let (mut eqs_slot, mut bytewises_slot, mut cpu32s_slot) = (None, None, None);
         let mut word_tables_slot = None;
-        let (mut ecsms_slot, mut ecdases_slot) = (None, None);
-        let mut hints_slot = None;
+        let mut ecdases_slot = None;
         let mut ecrecs_slot = None;
 
         let sequential = cfg!(not(feature = "parallel"));
@@ -2081,16 +1955,13 @@ impl<'a> FinishPlan<'a> {
                 spawn_into!(keccaks_slot, gen_keccaks);
                 spawn_into!(keccak_rnds_slot, gen_keccak_rnds);
                 spawn_into!(keccak_rc_slot, gen_keccak_rc);
-                spawn_into!(blake3_slot, gen_blake3);
                 spawn_into!(copies_slot, gen_copies);
                 spawn_into!(register_slot, gen_register);
                 spawn_into!(halt_slot, gen_halt);
                 spawn_into!(eqs_slot, gen_eqs);
                 spawn_into!(bytewises_slot, gen_bytewises);
                 spawn_into!(cpu32s_slot, gen_cpu32s);
-                spawn_into!(ecsms_slot, gen_ecsms);
                 spawn_into!(ecdases_slot, gen_ecdases);
-                spawn_into!(hints_slot, gen_hints);
                 spawn_into!(ecrecs_slot, gen_ecrecs);
                 spawn_into!(word_tables_slot, gen_word_tables);
             });
@@ -2108,16 +1979,13 @@ impl<'a> FinishPlan<'a> {
             keccaks_slot = Some(gen_keccaks());
             keccak_rnds_slot = Some(gen_keccak_rnds());
             keccak_rc_slot = Some(gen_keccak_rc());
-            blake3_slot = Some(gen_blake3());
             pages_slot = Some(gen_pages());
             register_slot = Some(gen_register());
             halt_slot = Some(gen_halt());
             eqs_slot = Some(gen_eqs());
             bytewises_slot = Some(gen_bytewises());
             cpu32s_slot = Some(gen_cpu32s());
-            ecsms_slot = Some(gen_ecsms());
             ecdases_slot = Some(gen_ecdases());
-            hints_slot = Some(gen_hints());
             ecrecs_slot = Some(gen_ecrecs());
             word_tables_slot = Some(gen_word_tables());
         }
@@ -2142,28 +2010,22 @@ impl<'a> FinishPlan<'a> {
         let keccaks = keccaks_slot.expect(PHASE5_RAN)?;
         let keccak_rnds = keccak_rnds_slot.expect(PHASE5_RAN)?;
         let keccak_rc_trace = keccak_rc_slot.expect(PHASE5_RAN);
-        let blake3_trace = blake3_slot.expect(PHASE5_RAN);
         #[allow(unused_mut)]
         let mut pages = pages_slot.expect(PHASE5_RAN)?;
         #[allow(unused_mut)]
         let mut register_trace = register_slot.expect(PHASE5_RAN);
         #[allow(unused_mut)]
         let mut halt_trace = halt_slot.expect(PHASE5_RAN);
-        let ecsms = ecsms_slot.expect(PHASE5_RAN)?;
         let ecdases = ecdases_slot.expect(PHASE5_RAN)?;
-        let hints = hints_slot.expect(PHASE5_RAN)?;
         let ecrecs = ecrecs_slot.expect(PHASE5_RAN)?;
         let [load8s, store8s, loadws, storews, load2ws, store2ws, memw_ws] =
             word_tables_slot.expect(PHASE5_RAN)?;
-        // IS_WH: one table of its rows, none when nothing sent `IS_WH`.
-        let is_whs = generate_optional(&is_wh_rows, packed_by(pack, is_wh::generate_is_wh_trace))?;
         #[cfg(feature = "instruments")]
         drop(__sp);
         let RestHeader {
             table_counts,
             page_configs,
             public_output_bytes,
-            num_blake3_ops,
             cpu_heights: _,
             bitwise_last: _,
             bitwise_from_tables: _,
@@ -2241,14 +2103,9 @@ impl<'a> FinishPlan<'a> {
             copies,
             keccaks,
             keccak_rnds,
-            blake3: blake3_trace,
-            num_blake3_ops,
             keccak_rc: keccak_rc_trace,
-            ecsms,
             ecdases,
-            hints,
             ecrecs,
-            is_whs,
             memw_registers,
             eqs,
             bytewises,
@@ -2490,7 +2347,7 @@ pub(crate) struct Emitted {
 /// The rest's families in AIR order (`VmAirs::air_refs`), each with its
 /// columns at eight bytes a cell: what a family's first table is estimated
 /// at, before one of them has been built.
-const FAMILIES: [(&str, usize); 41 + Field::ALL.len()] = [
+const FAMILIES: [(&str, usize); 37 + Field::ALL.len()] = [
     ("BITWISE", bitwise::cols::NUM_COLUMNS),
     ("DECODE", decode::cols::NUM_COLUMNS),
     ("KECCAK_RC", keccak_rc::cols::NUM_COLUMNS),
@@ -2499,12 +2356,8 @@ const FAMILIES: [(&str, usize); 41 + Field::ALL.len()] = [
     ("COPY", copy_w::cols::NUM_COLUMNS),
     ("KECCAK", super::super::keccak_w::cols::NUM_COLUMNS),
     ("KECCAK_RND", keccak_rnd::cols::NUM_COLUMNS),
-    ("ECSM", ecsm::cols::NUM_COLUMNS),
     ("ECDAS", ecdas::cols::NUM_COLUMNS),
-    ("HINT", hint::cols::NUM_COLUMNS),
     ("ECREC", ecrec::cols::NUM_COLUMNS),
-    ("BLAKE3", blake3::cols::NUM_COLUMNS),
-    ("IS_WH", is_wh::cols::NUM_COLUMNS),
     ("CPU", cpu::cols::NUM_COLUMNS),
     ("LT", lt::cols::NUM_COLUMNS),
     ("SHIFT", shift::cols::NUM_COLUMNS),
@@ -2902,18 +2755,13 @@ impl<'a> FinishPlan<'a> {
             mul_ops,
             dvrm_ops,
             keccak_ops,
-            blake3_ops,
-            blake3_absorb_ops,
             eq_ops,
             bytewise_ops,
             cpu32_ops,
-            ecsm_ops,
             ecdas_ops,
             ecdas_planes,
-            hint_ops,
             ecrec_ops,
             mut word_rows,
-            is_wh_rows,
             bitwise,
             num_padding_rows,
             halt_timestamp,
@@ -2983,16 +2831,11 @@ impl<'a> FinishPlan<'a> {
             keccak_ops: Arc::new(keccak_ops),
             ecdas_ops: Arc::new(ecdas_ops),
             ecdas_planes,
-            blake3_ops: Arc::new(blake3_ops),
-            blake3_absorb_ops: Arc::new(blake3_absorb_ops),
-            ecsm_ops: Arc::new(ecsm_ops),
-            hint_ops: Arc::new(hint_ops),
             ecrec_ops: Arc::new(ecrec_ops),
             sha256_ops: Arc::new(std::mem::take(&mut word_rows.sha256)),
             arithmetic: Arc::new(std::mem::take(&mut word_rows.arithmetic)),
             field_calls: std::mem::take(&mut word_rows.field_calls).map(Arc::new),
             bn254: Arc::new(std::mem::take(&mut word_rows.bn254)),
-            is_wh_rows: Arc::new(is_wh_rows),
         };
 
         // BITWISE, DECODE, KECCAK_RC, REGISTER, HALT. Counted beside the rest's
@@ -3122,7 +2965,7 @@ impl<'a> FinishPlan<'a> {
             job: Box::new(move || Ok(halt_for_finish(skip, pack, halt_timestamp, halt_next_pc))),
         });
 
-        // COPY, KECCAK, KECCAK_RND, ECSM, ECDAS, HINT, BLAKE3. COPY's tables
+        // COPY, KECCAK, KECCAK_RND, ECDAS, ECREC. COPY's tables
         // are COPY_W's, from the word rows.
         {
             use super::super::copy_w;
@@ -3180,18 +3023,6 @@ impl<'a> FinishPlan<'a> {
             regen.keccak_ops = Some(Arc::clone(&keccak_ops));
         }
         drop(keccak_ops);
-        let ecsm_ops = Arc::clone(&shared.ecsm_ops);
-        units.extend(cut_units(
-            family("ECSM"),
-            &ecsm_ops,
-            skip.ecsm_rows,
-            skip.cut_padding,
-            pack,
-            form,
-            Arc::new(ecsm::generate_ecsm_rows_as),
-            |ops| Box::new(move || Ok(ecsm::generate_ecsm_trace(&ops.whole()))),
-        )?);
-        drop(ecsm_ops);
         let ecdas_ops = Arc::clone(&shared.ecdas_ops);
         let ecdas_form = skip.ecdas_form;
         // Under the limb form each ECDAS table's job refuses a step its fill
@@ -3208,15 +3039,6 @@ impl<'a> FinishPlan<'a> {
             |ops| ecdas_whole_job(ops, ecdas_form),
         )?);
         drop(ecdas_ops);
-        let hint_ops = Arc::clone(&shared.hint_ops);
-        units.extend(optional_unit(family("HINT"), hint_ops.len(), || {
-            Box::new(move || {
-                Ok(packed_if(
-                    pack,
-                    hint::generate_hint_trace_as(&hint_ops.whole(), form),
-                ))
-            })
-        }));
         let ecrec_ops = Arc::clone(&shared.ecrec_ops);
         units.extend(optional_unit(family("ECREC"), ecrec_ops.len(), || {
             Box::new(move || {
@@ -3226,38 +3048,6 @@ impl<'a> FinishPlan<'a> {
                 ))
             })
         }));
-        // BLAKE3 is a table of the proof only when it has ops (`VmAirs`'
-        // `include_blake3` from the counts), whatever the build makes of it
-        // otherwise. Read off the ops, so a miscounted header is refused below.
-        let (blake3_ops, blake3_absorb_ops) = (
-            Arc::clone(&shared.blake3_ops),
-            Arc::clone(&shared.blake3_absorb_ops),
-        );
-        let num_blake3 = blake3_ops.len() + blake3_absorb_ops.len();
-        if num_blake3 > 0 {
-            // An absorb takes a row a block and its end row
-            // ([`blake3::generate_blake3_trace`]).
-            let absorb_rows: usize = blake3_absorb_ops.iter().map(|op| op.blocks.len() + 1).sum();
-            let rows = rows_of(blake3_ops.len() + absorb_rows);
-            units.push(Unit::Build {
-                family: family("BLAKE3"),
-                rows,
-                job: Box::new(move || {
-                    Ok(packed_if(
-                        pack,
-                        blake3::generate_blake3_trace(
-                            &blake3_ops.whole(),
-                            &blake3_absorb_ops.whole(),
-                        ),
-                    ))
-                }),
-            });
-        }
-        let is_wh_rows = Arc::clone(&shared.is_wh_rows);
-        units.extend(optional_unit(family("IS_WH"), is_wh_rows.len(), || {
-            Box::new(move || Ok(packed_if(pack, is_wh::generate_is_wh_trace(&is_wh_rows))))
-        }));
-
         // An empty CPU table uses the same register format as the AIR.
         units.extend(chunked_units(
             family("CPU"),
@@ -4150,13 +3940,14 @@ fn check_units(
         cpu32: of("CPU32"),
         keccak: of("KECCAK"),
         keccak_rnd: of("KECCAK_RND"),
-        ecsm: of("ECSM"),
         ecdas: of("ECDAS"),
-        hint: of("HINT"),
         copy: of("COPY"),
-        blake3: of("BLAKE3"),
-        is_wh: of("IS_WH"),
         ecrec: of("ECREC"),
+        // The retired chips' tables: never built.
+        ecsm: 0,
+        hint: 0,
+        blake3: 0,
+        is_wh: 0,
     };
     let fixed = ["BITWISE", "DECODE", "KECCAK_RC", "REGISTER", "HALT"];
     let units_words = [

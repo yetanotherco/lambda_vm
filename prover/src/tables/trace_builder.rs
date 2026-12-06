@@ -36,7 +36,6 @@ use rayon::prelude::*;
 use stark::trace::TraceTable;
 
 use super::bitwise::{self, BitwiseOperation, BitwiseOperationType};
-use super::blake3::{self, Blake3Operation};
 use super::branch::{self, BranchOperation};
 use super::bytewise;
 use super::copy_w;
@@ -47,12 +46,9 @@ use super::decode::DecodeTable;
 use super::dvrm::{self, DvrmOperation};
 use super::ecdas;
 use super::ecrec;
-use super::ecsm;
 use super::eq;
 use super::gpack::TraceForm;
 use super::halt;
-use super::hint;
-use super::is_wh;
 use super::keccak::{self, KeccakOperation};
 use super::keccak_rc;
 use super::keccak_rnd::{self, KeccakRndForm, KeccakRoundOperation};
@@ -145,42 +141,6 @@ mod direct_count_tests {
         let mut ops = Vec::new();
 
         for kop in keccak_ops {
-            let state_addr = kop.state_addr;
-
-            ops.push(BitwiseOperation::byte_op(
-                BitwiseOperationType::ByteAluAnd,
-                (state_addr & 0xFF) as u8,
-                7,
-            ));
-
-            // Range-check addr bytes (paired with the permute mode's ARE_BYTES
-            // sends): without this the field-element value of
-            // the addr_lo / addr_hi linear combinations is unconstrained per byte.
-            // 4 paired ops matching the (addr[2i], addr[2i+1]) sender pairing.
-            for i in 0..4 {
-                let lo = ((state_addr >> (2 * i * 8)) & 0xFF) as u8;
-                let hi = ((state_addr >> ((2 * i + 1) * 8)) & 0xFF) as u8;
-                ops.push(BitwiseOperation::byte_op(
-                    BitwiseOperationType::AreBytes,
-                    lo,
-                    hi,
-                ));
-            }
-
-            // IS_HALF for state_ptr half_lo (25 per call). The top 48 bits go to
-            // IS_WH through `IS_WHH`; that table counts its own checks.
-            for lane_idx in 0..25 {
-                let ptr = state_addr
-                    .checked_add(lane_idx as u64 * 8)
-                    .expect("keccak state address range must be validated by the executor");
-                let half = (ptr & 0xFFFF) as u16;
-                ops.push(BitwiseOperation::halfword(
-                    BitwiseOperationType::IsHalf,
-                    (half & 0xFF) as u8,
-                    ((half >> 8) & 0xFF) as u8,
-                ));
-            }
-
             // Replay keccak round computation to extract bitwise lookups
             let mut state = kop.input;
             for round in 0..24 {
@@ -420,9 +380,10 @@ mod direct_count_tests {
         assert!(lists == want, "LT's lists");
     }
 
-    /// ★ At the finish's slice (2^11 permutations), KECCAK's lookups counted
+    /// ★ At the finish's slice (2^11 permutations), KECCAK_RND's lookups counted
     /// straight into the histogram are the reference lists' (every round of
-    /// every permutation replayed), and so are the rollback's lists.
+    /// every permutation replayed), and so are the rollback's lists. The ops
+    /// are bare permutations (no sponge row), so only the round lookups count.
     #[test]
     fn keccak_lookups_counted_directly_are_the_lists() {
         let mut x = 11u64;
@@ -2142,12 +2103,8 @@ pub(crate) struct WalkOutputs {
     shift_ops: Vec<ShiftOperation>,
     bitwise_ops: Vec<BitwiseOperation>,
     keccak_ops: Vec<KeccakOperation>,
-    blake3_ops: Vec<Blake3Operation>,
-    blake3_absorb_ops: Vec<blake3::Blake3AbsorbOperation>,
     cpu32_ops: Vec<cpu32::Cpu32Operation>,
-    ecsm_ops: Vec<ecsm::EcsmOperation>,
     ecdas_ops: Vec<ecdas::EcdasOperation>,
-    hint_ops: Vec<hint::HintOperation>,
     ecrec_ops: Vec<ecrec::EcrecOperation>,
     /// Under the in-row register format, one record a CPU op (its register
     /// slots' previous timestamps and `rd`'s old value), in the ops' order;
@@ -2179,12 +2136,8 @@ impl WalkOutputs {
             shift_ops: Vec::with_capacity(cpu_ops / 10 + 1),
             bitwise_ops: Vec::with_capacity(if lookups { cpu_ops * 4 } else { 0 }),
             keccak_ops: Vec::new(),
-            blake3_ops: Vec::new(),
-            blake3_absorb_ops: Vec::new(),
             cpu32_ops: Vec::new(),
-            ecsm_ops: Vec::new(),
             ecdas_ops: Vec::new(),
-            hint_ops: Vec::new(),
             ecrec_ops: Vec::new(),
             cpu_side: Vec::new(),
             word_rows: WordRows::default(),
@@ -2249,17 +2202,8 @@ impl WalkOutputs {
             + self.word_rows.heap_bytes()
             + vec_heap_bytes(&self.bitwise_ops)
             + vec_heap_bytes(&self.keccak_ops)
-            + vec_heap_bytes(&self.blake3_ops)
-            + vec_heap_bytes(&self.blake3_absorb_ops)
             + vec_heap_bytes(&self.cpu32_ops)
-            + vec_heap_bytes(&self.ecsm_ops)
-            + self
-                .ecsm_ops
-                .iter()
-                .map(ecsm::EcsmOperation::steps_heap_bytes)
-                .sum::<usize>()
             + vec_heap_bytes(&self.ecdas_ops)
-            + vec_heap_bytes(&self.hint_ops)
             + vec_heap_bytes(&self.ecrec_ops)
             + self
                 .ecrec_ops
@@ -2387,7 +2331,7 @@ fn collect_window_ops_into(
 /// the in-walk lookups, reading and advancing the same state through the same
 /// code, but emitting only the lists of the tables a windowed build streams
 /// (MEMW_R, MEMW_A, MEMW, LOAD, LT, SHIFT). Everything only the finish reads
-/// (CPU32, COPY, KECCAK, BLAKE3, ECSM, ECDAS and HINT ops) is left out, and
+/// (CPU32, COPY, KECCAK and ECDAS ops) is left out, and
 /// those lists stay empty.
 fn collect_streamed_ops_from_cpu_into(
     cpu_ops: &[CpuOperation],
@@ -2429,12 +2373,8 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
         shift_ops,
         bitwise_ops,
         keccak_ops,
-        blake3_ops,
-        blake3_absorb_ops,
         cpu32_ops,
-        ecsm_ops,
         ecdas_ops,
-        hint_ops,
         ecrec_ops,
         cpu_side,
         word_rows,
@@ -2581,41 +2521,6 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
             );
         }
 
-        // Collect KeccakPermute ECALL operations
-        if op.ecall_keccak() {
-            let state_addr = op.keccak_state_addr();
-            let mut input = [0u64; 25];
-            for (i, lane) in input.iter_mut().enumerate() {
-                let addr = state_addr
-                    .checked_add(i as u64 * 8)
-                    .expect("keccak state address range must be validated by the executor");
-                let mut val = 0u64;
-                for b in 0..8 {
-                    let byte_addr = addr
-                        .checked_add(b as u64)
-                        .expect("keccak state address range must be validated by the executor");
-                    let (byte_val, _ts) = memory_state.read_byte(byte_addr);
-                    val |= (byte_val as u64) << (b * 8);
-                }
-                *lane = val;
-            }
-            let mut output = input;
-            executor::vm::instruction::execution::keccak_f1600(&mut output);
-            // collect_keccak_memw_ops handles memory_state + register_state updates
-            let keccak_memw_ops =
-                collect_keccak_memw_ops(op, &input, &output, memory_state, register_state);
-            memw.extend_ops(keccak_memw_ops);
-            if REST {
-                keccak_ops.push(KeccakOperation {
-                    timestamp: op.timestamp,
-                    state_addr,
-                    input,
-                    output,
-                    sponge: None,
-                });
-            }
-        }
-
         // Keccak256 ECALL: one KECCAK_W row per block of the input, its
         // memory as words.
         if op.ecall_keccak256() {
@@ -2629,96 +2534,6 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
             memw.extend_ops(register_memw);
             if REST {
                 keccak_ops.extend(rows);
-            }
-        }
-
-        // Collect Blake3Compress ECALL operations
-        if op.ecall_blake3() {
-            let state_addr = op.blake3_state_addr();
-            // 14 input dwords: h | m | t | (block_len, flags), LE words.
-            let mut words = [0u32; 28];
-            for k in 0..14usize {
-                let dword_addr = state_addr
-                    .checked_add(k as u64 * 8)
-                    .expect("blake3 state address range must be validated by the executor");
-                let mut dw = 0u64;
-                for b in 0..8 {
-                    let byte_addr = dword_addr
-                        .checked_add(b as u64)
-                        .expect("blake3 state address range must be validated by the executor");
-                    let (byte_val, _ts) = memory_state.read_byte(byte_addr);
-                    dw |= (byte_val as u64) << (b * 8);
-                }
-                words[2 * k] = dw as u32;
-                words[2 * k + 1] = (dw >> 32) as u32;
-            }
-            let h: [u32; 8] = words[0..8].try_into().unwrap();
-            let m: [u32; 16] = words[8..24].try_into().unwrap();
-            let t = (words[24] as u64) | ((words[25] as u64) << 32);
-            let block_len = words[26];
-            let flags = words[27];
-            let out = executor::vm::instruction::execution::blake3_compress_6round(
-                &h, &m, t, block_len, flags,
-            );
-            // Previous content of the out region, read BEFORE the write ops
-            // below advance memory_state (only the BLAKE3 op holds it).
-            let mut old_out = [0u8; 64];
-            if REST {
-                for (b, byte) in old_out.iter_mut().enumerate() {
-                    let byte_addr = state_addr
-                        .checked_add(112 + b as u64)
-                        .expect("blake3 state address range must be validated by the executor");
-                    let (v, _ts) = memory_state.read_byte(byte_addr);
-                    *byte = v;
-                }
-            }
-            let blake3_memw_ops =
-                collect_blake3_memw_ops(op, &words, &out, memory_state, register_state);
-            if !strip_blake3_side_effects() {
-                memw.extend_ops(blake3_memw_ops);
-            }
-            if REST {
-                blake3_ops.push(Blake3Operation {
-                    timestamp: op.timestamp,
-                    state_addr,
-                    h,
-                    m,
-                    t,
-                    block_len,
-                    flags,
-                    old_out,
-                    out,
-                });
-            }
-        }
-
-        // Collect Blake3Absorb ECALL operations. One ecall becomes a whole GROUP
-        // of `num_blocks + 1` BLAKE3 rows, so unlike every other accelerator the
-        // chip op collected here is a group rather than a row.
-        if op.ecall_blake3_absorb() {
-            let (absorb_memw, absorb_op) =
-                collect_blake3_absorb_ops(op, memory_state, register_state);
-            // Same strip gate as the single-compression MEMW above: the switch
-            // promises "MEMW and BITWISE left out" for BOTH modes, and an
-            // ungated arm here would silently reintroduce a MEMW imbalance the
-            // moment the omission forgery is retargeted at an absorb workload.
-            if !strip_blake3_side_effects() {
-                memw.extend_ops(absorb_memw);
-            }
-            if REST {
-                blake3_absorb_ops.push(absorb_op);
-            }
-        }
-
-        // Collect ECSM ecall operations (memory I/O + the two table row sets)
-        if op.ecall_ecsm()
-            && let Some((ecsm_memw, ecsm_op, ecdas_rows)) =
-                collect_ecsm_ops(op, memory_state, register_state)
-        {
-            memw.extend_ops(ecsm_memw);
-            if REST {
-                ecsm_ops.push(ecsm_op);
-                ecdas_ops.extend(ecdas_rows);
             }
         }
 
@@ -2899,15 +2714,6 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
             }
         }
 
-        // Collect Hint ecall operations (the 32-byte output write).
-        if op.ecall_hint() {
-            let (hint_memw, hint_op) = collect_hint_ops(op, memory_state, register_state);
-            memw.extend_ops(hint_memw);
-            if REST {
-                hint_ops.push(hint_op);
-            }
-        }
-
         // --- ALU chip dispatch (no state tracking) ---
         // Word (`*W`) instructions are delegated to CPU32 (which itself drives
         // the ALU chips); the main CPU does not send the ALU bus for them, so we
@@ -2964,143 +2770,6 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
         "COPY should move exactly the committed byte count"
     );
     memw.refusal()
-}
-
-/// Collects all MEMW ops and the ECSM / ECDAS table ops for one ECSM ecall;
-/// `None`, with nothing collected, when an operand byte is one the memory state
-/// does not hold (a window walked from entries that miss it: the window is
-/// refused, and its witness is not computed from operands that are not the
-/// run's).
-///
-/// Timestamp scheme: `x11` register read and `xG` memory reads at `T`;
-/// `x12` register read and `k` memory reads at `T + 1`; `x10` register read and
-/// `xR` memory writes at `T + 2`. Every read advances
-/// `memory_state` / `register_state` (the offline read-old + write-new model), so later
-/// accesses always observe a strictly smaller old timestamp.
-#[allow(clippy::needless_range_loop)]
-fn collect_ecsm_ops(
-    op: CpuOp<'_>,
-    memory_state: &mut MemoryState,
-    register_state: &mut RegisterState,
-) -> Option<(
-    Vec<MemwOperation>,
-    ecsm::EcsmOperation,
-    Vec<ecdas::EcdasOperation>,
-)> {
-    let t = op.timestamp;
-    let addr_xr = register_state.read(10).0;
-    let addr_xg = register_state.read(11).0;
-    let addr_k = register_state.read(12).0;
-
-    // Read the xG and k operands (32 little-endian bytes each) from memory.
-    let mut xg = [0u8; 32];
-    let mut k = [0u8; 32];
-    for i in 0..32 {
-        xg[i] = memory_state.read_byte(addr_xg.wrapping_add(i as u64)).0;
-        k[i] = memory_state.read_byte(addr_k.wrapping_add(i as u64)).0;
-    }
-    if memory_state.is_missing() {
-        return None;
-    }
-
-    let mut witness = ::ecsm::compute_witness(&k, &xg)
-        .expect("ECSM witness: executor validates 0 < k < N and xG on curve");
-
-    let mut memw_ops = Vec::with_capacity(15);
-
-    // x11 -> addr_xG (register read at T), x12 -> addr_k (register read at T+1).
-    {
-        let (val, old_ts) = register_state.read(11);
-        let value = pack_register_value(val);
-        memw_ops.push(
-            MemwOperation::new(true, 2 * 11, value, t, 2, true)
-                .with_old(value, [old_ts, old_ts, 0, 0, 0, 0, 0, 0]),
-        );
-        register_state.write(11, val, t);
-    }
-
-    // xG: 4 doubleword reads at T.
-    for i in 0..4 {
-        let addr = addr_xg.wrapping_add((8 * i) as u64);
-        let mut value = [0u32; 8];
-        let mut dword = 0u64;
-        for j in 0..8 {
-            value[j] = witness.x_g[8 * i + j] as u32;
-            dword |= (witness.x_g[8 * i + j] as u64) << (8 * j);
-        }
-        let (_old, old_ts) = memory_state.read_bytes(addr, 8);
-        memw_ops.push(MemwOperation::new(false, addr, value, t, 8, true).with_old(value, old_ts));
-        memory_state.write_bytes(addr, dword, 8, t);
-    }
-
-    // x12 -> addr_k (register read at T+1).
-    {
-        let (val, old_ts) = register_state.read(12);
-        let value = pack_register_value(val);
-        memw_ops.push(
-            MemwOperation::new(true, 2 * 12, value, t + 1, 2, true)
-                .with_old(value, [old_ts, old_ts, 0, 0, 0, 0, 0, 0]),
-        );
-        register_state.write(12, val, t + 1);
-    }
-
-    // k: 4 doubleword reads at T+1.
-    for i in 0..4 {
-        let addr = addr_k.wrapping_add((8 * i) as u64);
-        let mut value = [0u32; 8];
-        let mut dword = 0u64;
-        for j in 0..8 {
-            value[j] = witness.k[8 * i + j] as u32;
-            dword |= (witness.k[8 * i + j] as u64) << (8 * j);
-        }
-        let (_old, old_ts) = memory_state.read_bytes(addr, 8);
-        memw_ops
-            .push(MemwOperation::new(false, addr, value, t + 1, 8, true).with_old(value, old_ts));
-        memory_state.write_bytes(addr, dword, 8, t + 1);
-    }
-
-    // x10 -> addr_xR (register read at T + 2, grouped with xR writes per spec ecsm.toml:658).
-    {
-        let (val, old_ts) = register_state.read(10);
-        let value = pack_register_value(val);
-        memw_ops.push(
-            MemwOperation::new(true, 2 * 10, value, t + 2, 2, true)
-                .with_old(value, [old_ts, old_ts, 0, 0, 0, 0, 0, 0]),
-        );
-        register_state.write(10, val, t + 2);
-    }
-
-    // xR writes at T + 2 (4 doublewords).
-    for i in 0..4 {
-        let addr = addr_xr.wrapping_add((8 * i) as u64);
-        let mut value = [0u32; 8];
-        let mut dword = 0u64;
-        for j in 0..8 {
-            value[j] = witness.x_r[8 * i + j] as u32;
-            dword |= (witness.x_r[8 * i + j] as u64) << (8 * j);
-        }
-        let (old_vals, old_ts) = memory_state.read_bytes(addr, 8);
-        memw_ops.push(
-            MemwOperation::new(false, addr, value, t + 2, 8, false).with_old(old_vals, old_ts),
-        );
-        memory_state.write_bytes(addr, dword, 8, t + 2);
-    }
-
-    // The steps become the ECDAS ops; the ECSM op keeps none (its table and
-    // its lookups read the witness's other fields alone).
-    let ecdas_ops = std::mem::take(&mut witness.steps)
-        .into_iter()
-        .map(|step| ecdas::EcdasOperation { timestamp: t, step })
-        .collect();
-    let ecsm_op = ecsm::EcsmOperation {
-        timestamp: t,
-        addr_xg,
-        addr_k,
-        addr_xr,
-        witness,
-    };
-
-    Some((memw_ops, ecsm_op, ecdas_ops))
 }
 
 /// Test-only forgery switch: while set, the ECREC call whose `r` is
@@ -3528,7 +3197,9 @@ pub(crate) fn bn254_call_tables(
 
 /// Collects all MEMW ops, the ECREC op and the ECDAS ops for one ECREC ecall;
 /// `None`, with nothing collected, when an operand byte is one the memory state
-/// does not hold (as [`collect_ecsm_ops`]).
+/// does not hold (a window walked from entries that miss it: the window is
+/// refused, and its witness is not computed from operands that are not the
+/// run's).
 ///
 /// Timestamp scheme: `x11` register read and the signature reads (8 doublewords)
 /// at `T`; `x12` and `x13` register reads and the hash reads (4 doublewords) at
@@ -3978,81 +3649,6 @@ fn collect_keccak256_word_ops(
     Ok((memw_ops, rows))
 }
 
-/// Collects the memory operations for a `Hint` ecall.
-///
-/// The `hint` ecall writes a 32-byte value (a modular inverse / sqrt) to guest
-/// memory *directly* — bypassing the CPU load/store decode — so the trace builder
-/// must reproduce that write itself: the value is not carried in the CPU log. We
-/// re-derive the operand addresses from the register state (a0/a1/a2 = x10/x11/x12,
-/// like ECSM), read the input from the replayed memory, recompute the output with
-/// the executor's `compute_hint` (deterministic, same k256 arithmetic), then emit
-/// four 8-byte MEMW writes at `out_addr` +0/8/16/24 and advance `memory_state`.
-///
-/// The input read is intentionally not modeled (a read leaves the value unchanged;
-/// the guest supplied the input via ordinary stores). The value itself is
-/// unconstrained — soundness lives in the guest's in-circuit verify.
-fn collect_hint_ops(
-    op: CpuOp<'_>,
-    memory_state: &mut MemoryState,
-    register_state: &mut RegisterState,
-) -> (Vec<MemwOperation>, hint::HintOperation) {
-    let t = op.timestamp;
-    let hint_id = register_state.read(10).0;
-    let in_addr = register_state.read(11).0;
-    let out_addr = register_state.read(12).0;
-
-    let mut memw_ops = Vec::with_capacity(7);
-
-    // Bind a0/a1/a2 (x10/x11/x12) at ts through the memory argument. x12 ties the
-    // output-write base below to the ecall's a2; x10 (selector) and x11 (in_addr) pin
-    // the operands the HINT table range-checks against the executor's accepted set, so
-    // the AIR cannot prove a hint the executor would reject. All three are register
-    // reads (old == value; a read leaves the register unchanged). See `tables::hint`.
-    for (reg, value) in [(10u8, hint_id), (11, in_addr), (12, out_addr)] {
-        let reg_value = pack_register_value(value);
-        let (_old_val, old_ts) = register_state.read(reg);
-        memw_ops.push(
-            MemwOperation::new(true, 2 * reg as u64, reg_value, t, 2, true)
-                .with_old(reg_value, [old_ts, old_ts, 0, 0, 0, 0, 0, 0]),
-        );
-        register_state.write(reg, value, t);
-    }
-
-    // Read the 32-byte big-endian input from the replayed memory.
-    let mut input = [0u8; 32];
-    for (i, b) in input.iter_mut().enumerate() {
-        *b = memory_state.read_byte(in_addr.wrapping_add(i as u64)).0;
-    }
-
-    // Recompute the output exactly as the executor did (the value isn't in the log).
-    let out_bytes = executor::vm::instruction::execution::compute_hint(hint_id, &input);
-
-    // Emit the 32-byte output as four 8-byte MEMW writes at ts = T.
-    for i in 0..4 {
-        let addr = out_addr.wrapping_add((8 * i) as u64);
-        let mut value = [0u32; 8];
-        let mut dword = 0u64;
-        for j in 0..8 {
-            let byte = out_bytes[8 * i + j];
-            value[j] = byte as u32;
-            dword |= (byte as u64) << (8 * j);
-        }
-        let (old_vals, old_ts) = memory_state.read_bytes(addr, 8);
-        memw_ops
-            .push(MemwOperation::new(false, addr, value, t, 8, false).with_old(old_vals, old_ts));
-        memory_state.write_bytes(addr, dword, 8, t);
-    }
-
-    let hint_op = hint::HintOperation {
-        timestamp: t,
-        out_addr,
-        out_bytes,
-        hint_id,
-        in_addr,
-    };
-    (memw_ops, hint_op)
-}
-
 /// The largest step a CPU row's register slot takes under the in-row register
 /// format: its `IS_HALF[ts − prev − 1]` check.
 pub(crate) const IN_ROW_MAX_STEP: u64 = 1 << 16;
@@ -4452,112 +4048,6 @@ fn collect_halt_ops(register_state: &mut RegisterState) -> Vec<MemwOperation> {
     ops
 }
 
-// =============================================================================
-// Phase 3: MEMW → LT
-// =============================================================================
-
-/// Collects LT operations from MEMW for timestamp ordering.
-/// Collect MEMW operations for a KeccakPermute ECALL.
-///
-/// Generates 25 read operations (input lanes at timestamp) and 25 write
-/// operations (output lanes at timestamp+1). Each operation is 8 bytes wide.
-fn collect_keccak_memw_ops(
-    op: CpuOp<'_>,
-    input: &[u64; 25],
-    output: &[u64; 25],
-    memory_state: &mut MemoryState,
-    register_state: &mut RegisterState,
-) -> Vec<MemwOperation> {
-    let ts = op.timestamp;
-    let state_addr = op.keccak_state_addr();
-    let mut memw_ops = Vec::with_capacity(26); // 1 register read + 25 lane ops
-
-    // Per spec (keccak:c:read_addr): read register x10 to get state_addr
-    {
-        let reg_value = pack_register_value(state_addr);
-        let reg_addr = 2 * 10u64; // x10 → address 20
-        let (_old_val, old_ts) = register_state.read(10);
-        let old_timestamps = [old_ts, old_ts, 0, 0, 0, 0, 0, 0];
-        let memw_op = MemwOperation::new(true, reg_addr, reg_value, ts, 2, true)
-            .with_old(reg_value, old_timestamps);
-        memw_ops.push(memw_op);
-        register_state.write(10, state_addr, ts);
-    }
-
-    // Per spec (keccak:c:load_store_state): single combined read+write MEMW per lane.
-    // input = [0, state_ptr, output_state, timestamp, 0, 0, 1], output = input_state
-    // The MEMW table sees: old=input_state, value=output_state, is_read=true.
-    for (lane_idx, (&in_lane, &out_lane)) in input.iter().zip(output.iter()).enumerate() {
-        let lane_addr = state_addr
-            .checked_add(lane_idx as u64 * 8)
-            .expect("keccak state address range must be validated by the executor");
-
-        let mut old_bytes = [0u32; 8];
-        let mut old_timestamps = [0u64; 8];
-        for b in 0..8 {
-            old_bytes[b] = ((in_lane >> (b * 8)) & 0xFF) as u32;
-            let byte_addr = lane_addr
-                .checked_add(b as u64)
-                .expect("keccak state address range must be validated by the executor");
-            let (_old_val, old_ts) = memory_state.read_byte(byte_addr);
-            old_timestamps[b] = old_ts;
-        }
-
-        let mut value_bytes = [0u32; 8];
-        for (b, byte) in value_bytes.iter_mut().enumerate() {
-            *byte = ((out_lane >> (b * 8)) & 0xFF) as u32;
-        }
-
-        let memw_op = MemwOperation::new(false, lane_addr, value_bytes, ts, 8, true)
-            .with_old(old_bytes, old_timestamps);
-        memw_ops.push(memw_op);
-
-        // Update memory state
-        for (b, &val) in value_bytes.iter().enumerate() {
-            let byte_addr = lane_addr
-                .checked_add(b as u64)
-                .expect("keccak state address range must be validated by the executor");
-            memory_state.write_byte(byte_addr, val as u8, ts);
-        }
-    }
-
-    memw_ops
-}
-
-#[cfg(test)]
-thread_local! {
-    /// ★ TEST-ONLY — suppresses BLAKE3's *side* contributions to the shared tables.
-    ///
-    /// A BLAKE3 syscall touches four things: the BLAKE3 table itself, the Ecall bus
-    /// (CPU sends, BLAKE3 receives), MEMW (it reads and writes the state region),
-    /// and BITWISE (its XORs and byte checks). Omitting the BLAKE3 table from a
-    /// proof therefore unbalances FOUR buses at once, and the resulting rejection
-    /// says nothing about which one did the work — the omission forgery would be
-    /// rejected identically if the Ecall receiver did not exist at all.
-    ///
-    /// Setting this builds the trace with the MEMW and BITWISE contributions left
-    /// out, so those two balance without the table and **Ecall is the only
-    /// unmatched interaction left**. That is what makes a forgery test over it
-    /// a test of the Ecall argument rather than of arithmetic that would hold
-    /// anyway.
-    ///
-    /// It exists behind `cfg(test)` because it builds a trace that does not
-    /// describe the execution: nothing may prove under it except a deliberate
-    /// forgery.
-    pub(crate) static STRIP_BLAKE3_SIDE_EFFECTS: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-}
-
-#[cfg(test)]
-pub(crate) fn strip_blake3_side_effects() -> bool {
-    STRIP_BLAKE3_SIDE_EFFECTS.with(|c| c.get())
-}
-
-#[cfg(not(test))]
-pub(crate) fn strip_blake3_side_effects() -> bool {
-    false
-}
-
 /// Phase 4's per-op BITWISE sources, cut into slices of whole ops ([`p4_slice_len`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum P4Source {
@@ -4586,206 +4076,6 @@ fn p4_slice_len(source: P4Source, mul_chunk: usize, dvrm_chunk: usize) -> usize 
             1 << 20
         }
     }
-}
-
-/// Collect the MEMW operations and the chip group for one Blake3Absorb ECALL.
-///
-/// The four operands come from the register state the way ECSM's and HINT's do
-/// — the CPU row carries nothing useful for an ecall that expands to a group.
-/// Every access happens at the ecall's single timestamp, which is why the ABI
-/// requires the control and message regions to be disjoint — an overlap would
-/// touch one address twice at one timestamp, and no trace can do that:
-///
-///   Per address, MEMW's genesis and finalization tokens have cardinality one,
-///   so that address's accesses form a perfect matching between produced and
-///   consumed tokens — a disjoint union of paths and cycles. Every edge carries
-///   `old_ts < ts` strictly, so no cycle closes, leaving a single strictly
-///   increasing path. Its timestamps are pairwise distinct, for ANY pair of
-///   accesses rather than only adjacent ones.
-///
-/// (The shorter form — "the pair would need `LT(T, T) → 1`" — is not enough on
-/// its own: the second access could consume an OLDER token instead of the one
-/// the first produced. The matching argument is what rules that out.)
-///
-/// The message is read but never written, so `memory_state` is untouched by the
-/// block reads; only `cv_out` advances it.
-fn collect_blake3_absorb_ops(
-    op: CpuOp<'_>,
-    memory_state: &mut MemoryState,
-    register_state: &mut RegisterState,
-) -> (Vec<MemwOperation>, blake3::Blake3AbsorbOperation) {
-    use executor::vm::instruction::execution::{BLAKE3_ABSORB_CV_OUT_DWORD, BLAKE3_BLOCK_BYTES};
-
-    let ts = op.timestamp;
-    let ctrl_addr = register_state.read(10).0;
-    let msg_addr = register_state.read(11).0;
-    let num_blocks = register_state.read(12).0;
-    let first_flags = register_state.read(13).0;
-    let num_blocks_usize =
-        usize::try_from(num_blocks).expect("absorb block count must be validated by the executor");
-
-    // 4 register reads + 4 cv_in dwords + 8 dwords per block + 4 cv_out dwords.
-    let mut memw_ops = Vec::with_capacity(12 + num_blocks_usize * 8);
-
-    // Bind x10..x13 at ts through the memory argument (reads: old == value).
-    for (reg, value) in [
-        (10u8, ctrl_addr),
-        (11, msg_addr),
-        (12, num_blocks),
-        (13, first_flags),
-    ] {
-        let reg_value = pack_register_value(value);
-        let (_old_val, old_ts) = register_state.read(reg);
-        memw_ops.push(
-            MemwOperation::new(true, 2 * reg as u64, reg_value, ts, 2, true)
-                .with_old(reg_value, [old_ts, old_ts, 0, 0, 0, 0, 0, 0]),
-        );
-        register_state.write(reg, value, ts);
-    }
-
-    // A pure 8-byte read: `old == value`, the content unchanged. It still
-    // advances the address's timestamp, because MEMW models every access as
-    // consuming the (addr, old_ts, old_value) token and producing (addr, ts,
-    // value) — a read that left the token alone would leave the next access
-    // claiming an `old_timestamp` no longer in flight.
-    let mut read_dword = |addr: u64, memw_ops: &mut Vec<MemwOperation>| -> u64 {
-        let (vals, old_ts) = memory_state.read_bytes(addr, 8);
-        let mut dw = 0u64;
-        for (b, &v) in vals.iter().enumerate() {
-            dw |= (v as u64) << (8 * b);
-        }
-        memw_ops.push(MemwOperation::new(false, addr, vals, ts, 8, true).with_old(vals, old_ts));
-        memory_state.write_bytes(addr, dw, 8, ts);
-        dw
-    };
-
-    // cv_in: control dwords 0..4, read into the same `h` columns single mode uses.
-    let mut cv_in = [0u32; 8];
-    for k in 0..4u64 {
-        let dw = read_dword(ctrl_addr + k * 8, &mut memw_ops);
-        cv_in[2 * k as usize] = dw as u32;
-        cv_in[2 * k as usize + 1] = (dw >> 32) as u32;
-    }
-
-    // The message blocks, read in place.
-    let mut blocks = Vec::with_capacity(num_blocks_usize);
-    for i in 0..num_blocks {
-        let block_addr = msg_addr + i * BLAKE3_BLOCK_BYTES;
-        let mut m = [0u32; 16];
-        for k in 0..8u64 {
-            let dw = read_dword(block_addr + k * 8, &mut memw_ops);
-            m[2 * k as usize] = dw as u32;
-            m[2 * k as usize + 1] = (dw >> 32) as u32;
-        }
-        blocks.push(m);
-    }
-
-    let mut absorb_op = blake3::Blake3AbsorbOperation {
-        timestamp: ts,
-        ctrl_addr,
-        msg_addr,
-        first_flags: first_flags as u32,
-        cv_in,
-        blocks,
-        old_cv_out: [0; 32],
-    };
-
-    // cv_out: control dwords 4..8, written on the group's END row with the
-    // chaining value the chain bus delivers there. `expand_absorb` is the same
-    // function the trace filler runs, so this cannot disagree with the row it
-    // is the write for.
-    let rows = blake3::expand_absorb(&absorb_op);
-    let final_cv = rows.last().expect("an absorb group has at least 2 rows").h;
-    for k in 0..4u64 {
-        let addr = ctrl_addr + (BLAKE3_ABSORB_CV_OUT_DWORD + k) * 8;
-        let dw = (final_cv[2 * k as usize] as u64) | ((final_cv[2 * k as usize + 1] as u64) << 32);
-        let mut value = [0u32; 8];
-        for (j, slot) in value.iter_mut().enumerate() {
-            *slot = ((dw >> (8 * j)) & 0xFF) as u32;
-        }
-        let (old_vals, old_ts) = memory_state.read_bytes(addr, 8);
-        for (j, &v) in old_vals.iter().enumerate() {
-            absorb_op.old_cv_out[k as usize * 8 + j] = v as u8;
-        }
-        memw_ops
-            .push(MemwOperation::new(false, addr, value, ts, 8, true).with_old(old_vals, old_ts));
-        memory_state.write_bytes(addr, dw, 8, ts);
-    }
-
-    (memw_ops, absorb_op)
-}
-
-/// Collect MEMW operations for a Blake3Compress ECALL.
-///
-/// One register read of x10 plus 22 dword ops at the call's timestamp: the 14
-/// input dwords are pure reads (old = value = the input bytes, re-written at
-/// `ts` like a LOAD), the 8 output dwords write the compression output over
-/// the previous content.
-fn collect_blake3_memw_ops(
-    op: CpuOp<'_>,
-    words: &[u32; 28],
-    out: &[u32; 16],
-    memory_state: &mut MemoryState,
-    register_state: &mut RegisterState,
-) -> Vec<MemwOperation> {
-    let ts = op.timestamp;
-    let state_addr = op.blake3_state_addr();
-    let mut memw_ops = Vec::with_capacity(23); // 1 register read + 22 dword ops
-
-    // Read register x10 to bind state_addr (same as keccak:c:read_addr).
-    {
-        let reg_value = pack_register_value(state_addr);
-        let reg_addr = 2 * 10u64; // x10 -> address 20
-        let (_old_val, old_ts) = register_state.read(10);
-        let old_timestamps = [old_ts, old_ts, 0, 0, 0, 0, 0, 0];
-        let memw_op = MemwOperation::new(true, reg_addr, reg_value, ts, 2, true)
-            .with_old(reg_value, old_timestamps);
-        memw_ops.push(memw_op);
-        register_state.write(10, state_addr, ts);
-    }
-
-    for k in 0..22usize {
-        let dword_addr = state_addr
-            .checked_add(k as u64 * 8)
-            .expect("blake3 state address range must be validated by the executor");
-
-        // The dword's new value: input dwords re-write their own bytes, output
-        // dwords write the compression output.
-        let dw = if k < 14 {
-            (words[2 * k] as u64) | ((words[2 * k + 1] as u64) << 32)
-        } else {
-            let o = k - 14;
-            (out[2 * o] as u64) | ((out[2 * o + 1] as u64) << 32)
-        };
-        let mut value_bytes = [0u32; 8];
-        for (b, byte) in value_bytes.iter_mut().enumerate() {
-            *byte = ((dw >> (b * 8)) & 0xFF) as u32;
-        }
-
-        let mut old_bytes = [0u32; 8];
-        let mut old_timestamps = [0u64; 8];
-        for b in 0..8 {
-            let byte_addr = dword_addr
-                .checked_add(b as u64)
-                .expect("blake3 state address range must be validated by the executor");
-            let (old_val, old_ts) = memory_state.read_byte(byte_addr);
-            old_bytes[b] = old_val as u32;
-            old_timestamps[b] = old_ts;
-        }
-
-        let memw_op = MemwOperation::new(false, dword_addr, value_bytes, ts, 8, true)
-            .with_old(old_bytes, old_timestamps);
-        memw_ops.push(memw_op);
-
-        for (b, &val) in value_bytes.iter().enumerate() {
-            let byte_addr = dword_addr
-                .checked_add(b as u64)
-                .expect("blake3 state address range must be validated by the executor");
-            memory_state.write_byte(byte_addr, val as u8, ts);
-        }
-    }
-
-    memw_ops
 }
 
 // =============================================================================
@@ -4952,7 +4242,7 @@ pub(crate) type LtMergedParts = Option<std::ops::Range<usize>>;
 /// count of their per-row lookup `ARE_BYTES[μ, 0]`, so the two cannot drift
 /// apart. Without merged parts, [`dedup_rows`] of the range, as always. With
 /// them, the ops of the other parts (the CPU's comparisons, which do repeat
-/// across a run, DVRM's and HINT's) go through one map, and the merged parts'
+/// across a run, and DVRM's) go through one map, and the merged parts'
 /// ops are merged with their equal neighbours in list order
 /// ([`merge_rows_into`]), their rows after the map's. Every row's μ is in
 /// 1..=MU_MAX either way, and each op's μ summed over the chunk's rows is its
@@ -6190,27 +5480,6 @@ pub(crate) fn build_init_page_data<I: ImageSource>(image: &I) -> HashMap<u64, Ve
     crate::paged_mem::init_page_data_by_byte(image)
 }
 
-/// BITWISE lookups sent by the HINT table: `ARE_BYTES[out[2i], out[2i+1]]` for the
-/// 32 output cells, paired exactly as `hint::bus_interactions` pairs its senders, so
-/// the BITWISE receiver multiplicities account for them.
-fn collect_bitwise_from_hint(hint_ops: &[hint::HintOperation]) -> Vec<BitwiseOperation> {
-    let mut lookups = Vec::with_capacity(16 * hint_ops.len());
-    for op in hint_ops {
-        for i in 0..16 {
-            lookups.push(BitwiseOperation::byte_op(
-                BitwiseOperationType::AreBytes,
-                op.out_bytes[2 * i],
-                op.out_bytes[2 * i + 1],
-            ));
-        }
-    }
-    lookups
-}
-
-// =============================================================================
-// BITWISE lookup helpers
-// =============================================================================
-
 /// IS_HALF lookup for a value `v in [0, 2^16)` (split into low/high bytes).
 fn is_half_op(v: u16) -> BitwiseOperation {
     BitwiseOperation::halfword(
@@ -6223,48 +5492,6 @@ fn is_half_op(v: u16) -> BitwiseOperation {
 /// IS_BYTE lookup for a single byte (sent as `AreBytes[byte, 0]`).
 fn is_byte_op(b: u8) -> BitwiseOperation {
     BitwiseOperation::byte_op(BitwiseOperationType::AreBytes, b, 0)
-}
-
-/// BITWISE lookups sent by the ECSM core table (range checks + the `k != 0` ZERO check),
-/// so the BITWISE receiver multiplicities account for them.
-#[allow(clippy::needless_range_loop)]
-pub(crate) fn collect_bitwise_from_ecsm(ops: &[ecsm::EcsmOperation]) -> Vec<BitwiseOperation> {
-    let mut out = Vec::new();
-    for op in ops {
-        let w = &op.witness;
-        // IS_BYTE on x2, q0, yG (32 bytes each) and q1 (33 bytes: 0..=32).
-        // x2/q0/y_g loop stays at 0..32; q1[32] is outside because q1 is 33 bytes
-        // while the others are 32. Do NOT merge into a single loop — extending the
-        // loop bound would push q1[32] twice and break AreBytes bus balance.
-        for i in 0..32 {
-            out.push(is_byte_op(w.x2[i]));
-            out.push(is_byte_op(w.q0[i]));
-            out.push(is_byte_op(w.y_g[i]));
-            out.push(is_byte_op(w.q1[i]));
-        }
-        out.push(is_byte_op(w.q1[32])); // q1[32]: 33rd byte, not covered by the loop above
-        // IS_HALF on the shifted carries (i = 0..62).
-        for i in 0..63 {
-            out.push(is_half_op((w.c0[i] + ecsm::CARRY_OFFSET_X2) as u16));
-            out.push(is_half_op((w.c1[i] + ecsm::CARRY_OFFSET_YG) as u16));
-        }
-        // IS_HALF on the U256HL limbs of xG_sub_p, k_sub_N and xR_sub_p.
-        for i in 0..16 {
-            out.push(is_half_op(
-                w.x_g_sub_p[2 * i] as u16 + ((w.x_g_sub_p[2 * i + 1] as u16) << 8),
-            ));
-            out.push(is_half_op(
-                w.k_sub_n[2 * i] as u16 + ((w.k_sub_n[2 * i + 1] as u16) << 8),
-            ));
-            out.push(is_half_op(
-                w.x_r_sub_p[2 * i] as u16 + ((w.x_r_sub_p[2 * i + 1] as u16) << 8),
-            ));
-        }
-        // ZERO: assert k != 0 (sum of k's bytes).
-        let sum: u32 = w.k.iter().map(|&b| b as u32).sum();
-        out.push(BitwiseOperation::zero(sum));
-    }
-    out
 }
 
 /// BITWISE lookups sent by the ECREC table, in the order and under the gate
@@ -6287,8 +5514,8 @@ pub(crate) fn collect_bitwise_from_ecrec(ops: &[ecrec::EcrecOperation]) -> Vec<B
             }
             out.extend(w.q1.iter().map(|&b| is_byte_op(b)));
             for (carries, offset) in [
-                (&w.c0, ecsm::CARRY_OFFSET_X2),
-                (&w.c1, ecsm::CARRY_OFFSET_YG),
+                (&w.c0, ecdas::CARRY_OFFSET_X2),
+                (&w.c1, ecdas::CARRY_OFFSET_YG),
             ] {
                 for c in carries.iter().take(63) {
                     out.push(is_half_op((c + offset) as u16));
@@ -6308,8 +5535,8 @@ pub(crate) fn collect_bitwise_from_ecrec(ops: &[ecrec::EcrecOperation]) -> Vec<B
             (&w.cw, ecrec::CARRY_OFFSET_MODN),
             (&w.cz, ecrec::CARRY_OFFSET_MODN),
             (&w.cu, ecrec::CARRY_OFFSET_MODN),
-            (&w.c0, ecsm::CARRY_OFFSET_X2),
-            (&w.c1, ecsm::CARRY_OFFSET_YG),
+            (&w.c0, ecdas::CARRY_OFFSET_X2),
+            (&w.c1, ecdas::CARRY_OFFSET_YG),
         ] {
             for c in carries.iter().take(63) {
                 out.push(is_half_op((c + offset) as u16));
@@ -6433,244 +5660,6 @@ fn ecdas_lookups(op: &ecdas::EcdasOperation, out: &mut Vec<BitwiseOperation>) {
     }
 }
 
-/// Collect BITWISE lookups generated by the BLAKE3 chip.
-///
-/// Mirrors `blake3::bus_interactions` send-for-send: the alignment AND, the
-/// addr AreBytes pairs, the pointer IS_HALFs, the mixing-core / feed-forward
-/// ByteAlu XORs and shift-halfword AreBytes (both via `blake3::ValueFlow`,
-/// the same canonical enumeration the senders are built from), the message
-/// AreBytes and the OLD_OUT AreBytes.
-///
-/// The absorb mode's rows are mirrored the same way, off the same
-/// `blake3::expand_absorb` the trace filler uses, so a row and the
-/// multiplicities it consumes cannot come from two different enumerations.
-pub(crate) fn collect_bitwise_from_blake3(
-    blake3_ops: &[Blake3Operation],
-    absorb_ops: &[blake3::Blake3AbsorbOperation],
-) -> Vec<BitwiseOperation> {
-    let mut ops = Vec::new();
-
-    /// The four halfword range checks of one DWordHL pointer.
-    fn is_half_dword(ops: &mut Vec<BitwiseOperation>, ptr: u64) {
-        for shift in [0, 16, 32, 48] {
-            let half = ((ptr >> shift) & 0xFFFF) as u16;
-            ops.push(BitwiseOperation::halfword(
-                BitwiseOperationType::IsHalf,
-                (half & 0xFF) as u8,
-                ((half >> 8) & 0xFF) as u8,
-            ));
-        }
-    }
-
-    for bop in blake3_ops {
-        let state_addr = bop.state_addr;
-
-        // Alignment: addr[0] & 7 = 0.
-        ops.push(BitwiseOperation::byte_op(
-            BitwiseOperationType::ByteAluAnd,
-            (state_addr & 0xFF) as u8,
-            7,
-        ));
-
-        // Addr byte range checks: (addr[2i], addr[2i+1]) pairs.
-        for i in 0..4 {
-            let lo = ((state_addr >> (2 * i * 8)) & 0xFF) as u8;
-            let hi = ((state_addr >> ((2 * i + 1) * 8)) & 0xFF) as u8;
-            ops.push(BitwiseOperation::byte_op(
-                BitwiseOperationType::AreBytes,
-                lo,
-                hi,
-            ));
-        }
-
-        // IS_HALF for the 22 pointers' halfwords.
-        for k in 0..blake3::STATE_DWORDS {
-            let ptr = state_addr
-                .checked_add(k as u64 * 8)
-                .expect("blake3 state address range must be validated by the executor");
-            for shift in [0, 16, 32, 48] {
-                let half = ((ptr >> shift) & 0xFFFF) as u16;
-                ops.push(BitwiseOperation::halfword(
-                    BitwiseOperationType::IsHalf,
-                    (half & 0xFF) as u8,
-                    ((half >> 8) & 0xFF) as u8,
-                ));
-            }
-        }
-
-        // Mixing core + feed-forward, in the senders' canonical order.
-        let flow = blake3::ValueFlow::compute(&bop.h, &bop.m, bop.t, bop.block_len, bop.flags);
-        for &(a, b, _out) in &flow.xors {
-            for byte in 0..4 {
-                ops.push(BitwiseOperation::byte_op(
-                    BitwiseOperationType::ByteAluXor,
-                    ((a >> (8 * byte)) & 0xFF) as u8,
-                    ((b >> (8 * byte)) & 0xFF) as u8,
-                ));
-            }
-        }
-        for &(sll_lo, sllc_lo, sll_hi, sllc_hi, _y) in &flow.rots {
-            for hw in [sll_lo, sllc_lo, sll_hi, sllc_hi] {
-                ops.push(BitwiseOperation::byte_op(
-                    BitwiseOperationType::AreBytes,
-                    (hw & 0xFF) as u8,
-                    (hw >> 8) as u8,
-                ));
-            }
-        }
-
-        // Message AreBytes: (byte 2p, byte 2p+1) of each m word.
-        for m in bop.m {
-            for p in 0..2 {
-                ops.push(BitwiseOperation::byte_op(
-                    BitwiseOperationType::AreBytes,
-                    ((m >> (16 * p)) & 0xFF) as u8,
-                    ((m >> (16 * p + 8)) & 0xFF) as u8,
-                ));
-            }
-        }
-
-        // OLD_OUT AreBytes pairs.
-        for p in 0..32 {
-            ops.push(BitwiseOperation::byte_op(
-                BitwiseOperationType::AreBytes,
-                bop.old_out[2 * p],
-                bop.old_out[2 * p + 1],
-            ));
-        }
-    }
-
-    // ---- absorb mode ----
-    for aop in absorb_ops {
-        let rows = blake3::expand_absorb(aop);
-        let n_rows = rows.len();
-        for (i, r) in rows.iter().enumerate() {
-            let compressing = !r.end;
-            // Gated on μ: every row of the group.
-            ops.push(BitwiseOperation::byte_op(
-                BitwiseOperationType::ByteAluAnd,
-                (aop.ctrl_addr & 0xFF) as u8,
-                7,
-            ));
-            for p in 0..4 {
-                let lo = ((aop.ctrl_addr >> (2 * p * 8)) & 0xFF) as u8;
-                let hi = ((aop.ctrl_addr >> ((2 * p + 1) * 8)) & 0xFF) as u8;
-                ops.push(BitwiseOperation::byte_op(
-                    BitwiseOperationType::AreBytes,
-                    lo,
-                    hi,
-                ));
-            }
-            // Only the control region's pointers: ptr[8..22] are MU_S-gated.
-            for k in 0..blake3::CTRL_DWORDS {
-                is_half_dword(
-                    &mut ops,
-                    aop.ctrl_addr
-                        .checked_add(k as u64 * 8)
-                        .expect("absorb control region range must be validated by the executor"),
-                );
-            }
-            // OLD_OUT is all-zero except on the END row, where it carries the
-            // previous content of cv_out; the check itself is μ-gated either way.
-            for p in 0..32 {
-                let (lo, hi) = if r.end {
-                    (aop.old_cv_out.get(2 * p), aop.old_cv_out.get(2 * p + 1))
-                } else {
-                    (None, None)
-                };
-                ops.push(BitwiseOperation::byte_op(
-                    BitwiseOperationType::AreBytes,
-                    lo.copied().unwrap_or(0),
-                    hi.copied().unwrap_or(0),
-                ));
-            }
-            // ZERO[REMAINING] -> END, on every absorb row.
-            ops.push(BitwiseOperation::zero(r.remaining));
-            // M_BASE halfwords, on every absorb row (it rides the chain to END).
-            is_half_dword(&mut ops, r.m_base);
-            if r.first {
-                // IS_HALF[Q]: the x11 8-alignment witness, `M_BASE[0] / 8`.
-                let q = (r.m_base & 0xFFFF) / 8;
-                ops.push(BitwiseOperation::halfword(
-                    BitwiseOperationType::IsHalf,
-                    (q & 0xFF) as u8,
-                    ((q >> 8) & 0xFF) as u8,
-                ));
-            }
-
-            if compressing {
-                // ZERO[REM_DECR] -> NEXT_IS_END, on compressing rows only.
-                ops.push(BitwiseOperation::zero(r.remaining - 1));
-                // The mixing core, in the senders' canonical order.
-                let flow = blake3::ValueFlow::compute(&r.h, &r.m, 0, 64, r.flags);
-                for &(a, b, _out) in &flow.xors {
-                    for byte in 0..4 {
-                        ops.push(BitwiseOperation::byte_op(
-                            BitwiseOperationType::ByteAluXor,
-                            ((a >> (8 * byte)) & 0xFF) as u8,
-                            ((b >> (8 * byte)) & 0xFF) as u8,
-                        ));
-                    }
-                }
-                for &(sll_lo, sllc_lo, sll_hi, sllc_hi, _y) in &flow.rots {
-                    for hw in [sll_lo, sllc_lo, sll_hi, sllc_hi] {
-                        ops.push(BitwiseOperation::byte_op(
-                            BitwiseOperationType::AreBytes,
-                            (hw & 0xFF) as u8,
-                            (hw >> 8) as u8,
-                        ));
-                    }
-                }
-                for m in r.m {
-                    for p in 0..2 {
-                        ops.push(BitwiseOperation::byte_op(
-                            BitwiseOperationType::AreBytes,
-                            ((m >> (16 * p)) & 0xFF) as u8,
-                            ((m >> (16 * p + 8)) & 0xFF) as u8,
-                        ));
-                    }
-                }
-                // M_BASE_INCR and the 8 message dword pointers.
-                is_half_dword(&mut ops, r.m_base.wrapping_add(64));
-                for j in 0..blake3::MSG_DWORDS {
-                    is_half_dword(
-                        &mut ops,
-                        r.m_base
-                            .checked_add(j as u64 * 8)
-                            .expect("absorb message range must be validated by the executor"),
-                    );
-                }
-            } else {
-                // END row: `h`'s bytes are range-checked here instead of by the
-                // mixing core, which is gated off (soundness ledger 14).
-                for p in 0..16 {
-                    let w = r.h[p / 2];
-                    let shift = 16 * (p % 2);
-                    ops.push(BitwiseOperation::byte_op(
-                        BitwiseOperationType::AreBytes,
-                        ((w >> shift) & 0xFF) as u8,
-                        ((w >> (shift + 8)) & 0xFF) as u8,
-                    ));
-                }
-            }
-
-            if r.first {
-                // The in-circuit block cap: IsB20[REM_DECR · 2^10].
-                let value = (r.remaining as u64 - 1) * blake3::ABSORB_CAP_SCALE;
-                ops.push(BitwiseOperation::b20(
-                    (value & 0xFF) as u8,
-                    ((value >> 8) & 0xFF) as u8,
-                    ((value >> 16) & 0xF) as u8,
-                ));
-            }
-            debug_assert_eq!(r.first, i == 0, "FIRST is the group's first row");
-            debug_assert_eq!(r.end, i + 1 == n_rows, "END is the group's last row");
-        }
-    }
-
-    ops
-}
-
 /// Collect BITWISE lookups generated by the keccak chips.
 ///
 /// The keccak round chip sends BYTE_ALU and ARE_BYTES interactions (the θ/ρ
@@ -6725,8 +5714,6 @@ fn for_each_keccak_lookup(
     for kop in keccak_ops {
         if let Some(sponge) = &kop.sponge {
             emit_sponge_lookups(kop, sponge, &mut emit);
-        } else {
-            emit_permute_lookups(kop, &mut emit);
         }
         // Local byte lookups are received by each group's LOCAL_BYTES table,
         // never by BITWISE.
@@ -6770,48 +5757,6 @@ fn emit_sponge_lookups(
     // and its words' bytes.
     if let Some(words) = sponge.words.as_deref() {
         super::keccak_w::extra_bitwise_ops(kop, sponge, words, emit);
-    }
-}
-
-/// The BITWISE lookups a permute row of KECCAK sends: the alignment AND, the
-/// address bytes and the low halves of the lane pointers.
-fn emit_permute_lookups(kop: &KeccakOperation, emit: &mut impl FnMut(BitwiseOperation)) {
-    {
-        let state_addr = kop.state_addr;
-
-        emit(BitwiseOperation::byte_op(
-            BitwiseOperationType::ByteAluAnd,
-            (state_addr & 0xFF) as u8,
-            7,
-        ));
-
-        // Range-check addr bytes (paired with the permute mode's ARE_BYTES
-        // sends): without this the field-element value of
-        // the addr_lo / addr_hi linear combinations is unconstrained per byte.
-        // 4 paired ops matching the (addr[2i], addr[2i+1]) sender pairing.
-        for i in 0..4 {
-            let lo = ((state_addr >> (2 * i * 8)) & 0xFF) as u8;
-            let hi = ((state_addr >> ((2 * i + 1) * 8)) & 0xFF) as u8;
-            emit(BitwiseOperation::byte_op(
-                BitwiseOperationType::AreBytes,
-                lo,
-                hi,
-            ));
-        }
-
-        // IS_HALF for state_ptr half_lo (25 per call). The top 48 bits go to
-        // IS_WH through `IS_WHH`; that table counts its own checks.
-        for lane_idx in 0..25 {
-            let ptr = state_addr
-                .checked_add(lane_idx as u64 * 8)
-                .expect("keccak state address range must be validated by the executor");
-            let half = (ptr & 0xFFFF) as u16;
-            emit(BitwiseOperation::halfword(
-                BitwiseOperationType::IsHalf,
-                (half & 0xFF) as u8,
-                ((half >> 8) & 0xFF) as u8,
-            ));
-        }
     }
 }
 
@@ -7202,39 +6147,13 @@ pub struct Traces {
     /// KECCAK_RC precomputed round constant table (32 rows)
     pub keccak_rc: TraceTable<GoldilocksField, GoldilocksExtension>,
 
-    /// BLAKE3 6-round compression table (one row per compression call)
-    pub blake3: TraceTable<GoldilocksField, GoldilocksExtension>,
-
-    /// BLAKE3 compressions the workload actually performed.
-    ///
-    /// Not derivable from `blake3` above: that trace pads to a 4-row minimum,
-    /// so an unused table and a table with four compressions are the same
-    /// height. This is what decides whether the proof carries the table at all
-    /// (`crate::TableCounts::blake3`).
-    ///
-    /// ⚠ The six accelerator tables beside it are `Vec`s and say the same thing
-    /// with their length, so they need no companion count. BLAKE3 keeps one
-    /// because its trace is still a single padded table rather than a vector.
-    pub num_blake3_ops: usize,
-
-    /// ECSM core table (one row per scalar-multiplication ecall). Empty when the
-    /// run makes no ECSM call.
-    pub ecsms: Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
-
-    /// ECDAS double/add table (variable rows per ecall). Empty alongside ECSM.
+    /// ECDAS double/add table (variable rows per ecall). Empty when the run
+    /// makes no ECREC call.
     pub ecdases: Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
-
-    /// HINT table (one row per non-constraining hint ecall). Empty when the run
-    /// makes no hint ecall.
-    pub hints: Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
 
     /// ECREC table (one row per ECDSA public-key recovery ecall). Empty when the
     /// run makes no ECREC call; its ECDAS rows are in `ecdases`.
     pub ecrecs: Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
-
-    /// IS_WH table (one row per distinct `(Word, Half)` address pair sent through
-    /// `IS_WHH`). Empty when no chip sends one.
-    pub is_whs: Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
 
     /// MEMW_R register-only fast-path traces (split into chunks of max_rows::MEMW_R)
     pub memw_registers: Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
@@ -7275,20 +6194,15 @@ struct CollectedOps {
     mul_ops: BlockVec<(MulOperation, bool)>,
     dvrm_ops: BlockVec<(DvrmOperation, bool)>,
     keccak_ops: BlockVec<KeccakOperation>,
-    blake3_ops: BlockVec<Blake3Operation>,
-    blake3_absorb_ops: BlockVec<blake3::Blake3AbsorbOperation>,
     // Auxiliary ALU / memory / CPU32 dispatch chips (driven by the CPU ALU/MEMORY dispatch).
     /// Delta-coded ([`CompactEq`]).
     eq_ops: CompactEq,
     /// Delta-coded ([`CompactBytewise`]).
     bytewise_ops: CompactBytewise,
     cpu32_ops: BlockVec<cpu32::Cpu32Operation>,
-    // EC scalar-multiplication accelerator chips. ECDAS's rows held compact
-    // (their carries in 16 bits), widened as each is read.
-    ecsm_ops: BlockVec<ecsm::EcsmOperation>,
+    // ECREC's double/add rows, held compact (their carries in 16 bits),
+    // widened as each is read.
     ecdas_ops: BlockVec<ecdas::CompactEcdasOp>,
-    // Non-constraining hint ecall.
-    hint_ops: BlockVec<hint::HintOperation>,
     // ECDSA public-key recovery.
     ecrec_ops: BlockVec<ecrec::EcrecOperation>,
     /// The word memory format's CPU word-table rows; empty under any other.
@@ -7322,12 +6236,11 @@ pub struct StreamSkip {
     ///
     /// [`WindowedTraceBuilder::stream_keccak_rnd_records`]: windowed::WindowedTraceBuilder::stream_keccak_rnd_records
     pub keccak_rnd_records: bool,
-    /// Rows per KECCAK, ECSM, ECDAS and COPY table when the build cuts them
+    /// Rows per KECCAK, ECDAS and COPY table when the build cuts them
     /// into the tables the block's split makes ([`cut_tables`], each packed as
     /// it is built with [`Self::pack`]); zero builds each whole, as every build
     /// but the block's.
     pub keccak_rows: usize,
-    pub ecsm_rows: usize,
     pub ecdas_rows: usize,
     pub copy_rows: usize,
     /// Rows per bn254 step table when a test cuts them smaller than the
@@ -7337,7 +6250,7 @@ pub struct StreamSkip {
     /// Pack each table the build generates at the bytes its columns need as
     /// soon as it is generated (`TraceTable::pack_main_narrow`), so the build
     /// never holds its tables at eight bytes a cell; the words are the same.
-    /// A whole KECCAK_RND, and KECCAK, ECSM, ECDAS and COPY when not cut at
+    /// A whole KECCAK_RND, and KECCAK, ECDAS and COPY when not cut at
     /// the build (`keccak_rows` and the rest zero), stay wide: the block cuts
     /// them after the build. `false` everywhere but the WHIR block's windowed
     /// finish.
@@ -7371,7 +6284,7 @@ pub struct StreamSkip {
     /// The LT tables the table phase builds make the rows of the timestamp
     /// comparisons phase 3 derives from MEMW and MEMW_A ops by merging equal
     /// neighbours instead of through a map ([`lt_chunk_rows`]); the CPU's,
-    /// DVRM's and HINT's comparisons keep their map (the block's prove always
+    /// DVRM's comparisons keep their map (the block's prove always
     /// sets it). The chunks are the same; their
     /// rows, and so LT's tables and BITWISE's multiplicities, are not, while
     /// every op's μ summed over LT's rows is. With [`Self::concat_lt`] the
@@ -7445,7 +6358,7 @@ pub struct StreamSkip {
     /// tables, their hand-on order and the groups are the same. In waves it
     /// changes nothing.
     pub late_first: bool,
-    /// How the tables cut at `keccak_rnd_rows`, `keccak_rows`, `ecsm_rows`,
+    /// How the tables cut at `keccak_rnd_rows`, `keccak_rows`,
     /// `ecdas_rows` and `copy_rows` are padded ([`CutPadding`]): the table
     /// phase's counts, its
     /// tables and the tables built again from its lists all read it here. The
@@ -9026,13 +7939,8 @@ impl Traces {
             keccaks,
             keccak_rnds,
             keccak_rc,
-            blake3,
-            num_blake3_ops: _,
-            ecsms,
             ecdases,
-            hints,
             ecrecs,
-            is_whs,
             memw_registers,
             eqs,
             bytewises,
@@ -9053,11 +7961,8 @@ impl Traces {
                 copies,
                 keccaks,
                 keccak_rnds,
-                ecsms,
                 ecdases,
-                hints,
                 ecrecs,
-                is_whs,
                 memw_registers,
                 eqs,
                 bytewises,
@@ -9066,7 +7971,7 @@ impl Traces {
             .into_iter()
             .map(|ts| all(ts))
             .sum::<usize>()
-            + [bitwise, decode, register, halt, keccak_rc, blake3]
+            + [bitwise, decode, register, halt, keccak_rc]
                 .into_iter()
                 .map(one)
                 .sum::<usize>()
@@ -9083,7 +7988,6 @@ impl Traces {
     pub fn total_field_elements(&self) -> u64 {
         use super::bitwise::NUM_PRECOMPUTED_COLS as BITWISE_PRECOMPUTED;
         use super::bitwise::cols::NUM_COLUMNS as BITWISE_COLS;
-        use super::blake3::cols::NUM_COLUMNS as BLAKE3_COLS;
         use super::branch::cols::NUM_COLUMNS as BRANCH_COLS;
         use super::bytewise::cols::NUM_COLUMNS as BYTEWISE_COLS;
         use super::cpu::cols::NUM_COLUMNS as CPU_COLS;
@@ -9091,11 +7995,8 @@ impl Traces {
         use super::decode::NUM_PRECOMPUTED_COLS as DECODE_PRECOMPUTED;
         use super::decode::cols::NUM_COLUMNS as DECODE_COLS;
         use super::dvrm::cols::NUM_COLUMNS as DVRM_COLS;
-        use super::ecsm::cols::NUM_COLUMNS as ECSM_COLS;
         use super::eq::cols::NUM_COLUMNS as EQ_COLS;
         use super::halt::cols::NUM_COLUMNS as HALT_COLS;
-        use super::hint::cols::NUM_COLUMNS as HINT_COLS;
-        use super::is_wh::cols::NUM_COLUMNS as IS_WH_COLS;
         use super::keccak_rc::NUM_PRECOMPUTED_COLS as KECCAK_RC_PRECOMPUTED;
         use super::keccak_rc::cols::NUM_COLUMNS as KECCAK_RC_COLS;
         use super::keccak_rnd::cols::NUM_COLUMNS as KECCAK_RND_COLS;
@@ -9111,7 +8012,6 @@ impl Traces {
 
         let Traces {
             cpus,
-            num_blake3_ops,
             bitwise,
             lts,
             shifts,
@@ -9125,13 +8025,9 @@ impl Traces {
             keccaks,
             keccak_rnds,
             keccak_rc,
-            blake3,
-            ecsms,
             ecdases,
-            hints,
             ecrecs,
             copies,
-            is_whs,
             memw_registers,
             eqs,
             bytewises,
@@ -9178,11 +8074,6 @@ impl Traces {
             total += (t.num_rows() * KECCAK_RND_COLS) as u64;
         }
         total += (keccak_rc.num_rows() * (KECCAK_RC_COLS - KECCAK_RC_PRECOMPUTED)) as u64;
-        // Counted only when the proof carries the table (`table_counts().blake3`);
-        // an unused BLAKE3 trace is padding the prover never commits.
-        if *num_blake3_ops > 0 {
-            total += (blake3.num_rows() * BLAKE3_COLS) as u64;
-        }
         for t in eqs {
             total += (t.num_rows() * EQ_COLS) as u64;
         }
@@ -9198,25 +8089,16 @@ impl Traces {
                 total += (t.num_rows() * columns) as u64;
             }
         }
-        for t in ecsms {
-            total += (t.num_rows() * ECSM_COLS) as u64;
-        }
         // ECDAS at its own table's width: the byte form's 521 columns or the
         // limb form's 515, whichever the table was built in.
         for t in ecdases {
             total += (t.num_rows() * t.main_table.width) as u64;
-        }
-        for t in hints {
-            total += (t.num_rows() * HINT_COLS) as u64;
         }
         for t in ecrecs {
             total += (t.num_rows() * super::ecrec::cols::NUM_COLUMNS) as u64;
         }
         for t in copies {
             total += (t.num_rows() * super::copy_w::cols::NUM_COLUMNS) as u64;
-        }
-        for t in is_whs {
-            total += (t.num_rows() * IS_WH_COLS) as u64;
         }
         // A call table at its own table's width.
         for t in call_tables.iter().flat_map(|(_, ts)| ts) {
@@ -9244,16 +8126,15 @@ impl Traces {
             cpu32: self.cpu32s.len(),
             keccak: self.keccaks.len(),
             keccak_rnd: self.keccak_rnds.len(),
-            ecsm: self.ecsms.len(),
             ecdas: self.ecdases.len(),
-            hint: self.hints.len(),
             ecrec: self.ecrecs.len(),
             copy: self.copies.len(),
-            // 0 or 1: the table is carried only when the workload used it. The
-            // six above read their own `Vec` length; this one cannot, because a
-            // BLAKE3 trace pads to four rows whether or not it was used.
-            blake3: usize::from(self.num_blake3_ops > 0),
-            is_wh: self.is_whs.len(),
+            // The retired chips' tables (ECSM, HINT, BLAKE3, IS_WH): never built,
+            // and refused by the verifier when stated (`block_whir::chip_tables`).
+            ecsm: 0,
+            hint: 0,
+            blake3: 0,
+            is_wh: 0,
         }
     }
 
@@ -9894,7 +8775,7 @@ mod cut_tests {
     use super::cut_padding_tests::is_today_without_its_padding_tables;
     use super::{
         BlockVec, CutPadding, Error, GoldilocksExtension, GoldilocksField, KeccakOperation,
-        TraceForm, cut_tables, ecdas, ecsm,
+        TraceForm, cut_tables, ecdas,
     };
     use stark::lookup::BusInteraction;
     use stark::trace::TraceTable;
@@ -9992,34 +8873,6 @@ mod cut_tests {
             .map(|i| ecdas::EcdasOperation {
                 timestamp: 4 * i as u64 + 3,
                 step: ecdas_step(i),
-            })
-            .collect()
-    }
-
-    fn ecsm_ops(n: usize) -> Vec<ecsm::EcsmOperation> {
-        (0..n)
-            .map(|i| ecsm::EcsmOperation {
-                timestamp: 4 * i as u64 + 2,
-                addr_xg: 0x2000 + 0x40 * i as u64,
-                addr_k: 0x3000 + 0x40 * i as u64,
-                addr_xr: 0x4000 + 0x40 * i as u64,
-                witness: ::ecsm::EcsmWitness {
-                    x_g: bytes(i, 11),
-                    y_g: bytes(i, 12),
-                    k: bytes(i, 13),
-                    x2: bytes(i, 14),
-                    q0: bytes(i, 15),
-                    c0: carries(i),
-                    q1: bytes(i, 16),
-                    c1: carries(i + 3),
-                    x_g_sub_p: bytes(i, 17),
-                    k_sub_n: bytes(i, 18),
-                    x_r_sub_p: bytes(i, 19),
-                    len_k: (i % 256) as u8,
-                    x_r: bytes(i, 20),
-                    y_r: bytes(i, 21),
-                    steps: Vec::new(),
-                },
             })
             .collect()
     }
@@ -10147,18 +9000,6 @@ mod cut_tests {
             keccak_w::rows_written_packed,
             keccak_w::generate_keccak_w_rows_as,
             &keccak_w::bus_interactions(),
-        );
-    }
-
-    #[test]
-    fn ecsm_cuts_are_the_split_of_the_whole_table() {
-        cuts_are_the_split(
-            "ECSM",
-            ecsm_ops,
-            ecsm::generate_ecsm_trace,
-            ecsm::rows_written_packed,
-            ecsm::generate_ecsm_rows_as,
-            &ecsm::bus_interactions(),
         );
     }
 
@@ -10391,100 +9232,5 @@ mod ecrec_ops_tests {
             .collect();
         assert_eq!(&written[..64], &key[..]);
         assert_eq!(&written[64..], &[0u8; 8]);
-    }
-}
-
-#[cfg(test)]
-mod ecsm_steps_tests {
-    use super::{
-        CpuOperation, GoldilocksExtension, GoldilocksField, MemoryState, RegisterState,
-        collect_ecsm_ops, ecdas, ecsm,
-    };
-    use stark::trace::TraceTable;
-
-    /// A table's main trace as words, row-major.
-    fn words(table: &TraceTable<GoldilocksField, GoldilocksExtension>) -> Vec<u64> {
-        let main = &table.main_table;
-        (0..main.height)
-            .flat_map(|r| (0..main.width).map(move |c| *main.get(r, c).value()))
-            .collect()
-    }
-
-    /// An ECSM call's ECDAS rows are its witness's steps, moved out of the ECSM
-    /// op: the ECDAS table of the ops the builder collects is the table of the
-    /// steps a fresh witness computes, the ECSM table is the fresh witness's,
-    /// and the ECSM op keeps no steps.
-    #[test]
-    fn an_ecsm_calls_ecdas_rows_are_its_witness_steps() {
-        let mut gx = [
-            0x79, 0xBE, 0x66, 0x7E, 0xF9, 0xDC, 0xBB, 0xAC, 0x55, 0xA0, 0x62, 0x95, 0xCE, 0x87,
-            0x0B, 0x07, 0x02, 0x9B, 0xFC, 0xDB, 0x2D, 0xCE, 0x28, 0xD9, 0x59, 0xF2, 0x81, 0x5B,
-            0x16, 0xF8, 0x17, 0x98,
-        ];
-        gx.reverse();
-        let mut big = [0xA5u8; 32];
-        big[31] = 0x7F;
-        let scalars: Vec<[u8; 32]> = [1u64, 2, 5, 0xFFFF, 1_000_003]
-            .iter()
-            .map(|v| {
-                let mut k = [0u8; 32];
-                k[..8].copy_from_slice(&v.to_le_bytes());
-                k
-            })
-            .chain([big])
-            .collect();
-        let (addr_xr, addr_xg, addr_k) = (0x1000u64, 0x2000u64, 0x3000u64);
-        for (i, k) in scalars.iter().enumerate() {
-            let mut memory_state = MemoryState::new();
-            let mut register_state = RegisterState::new(0);
-            register_state.write(10, addr_xr, 1);
-            register_state.write(11, addr_xg, 1);
-            register_state.write(12, addr_k, 1);
-            for d in 0..4 {
-                let dword = |bytes: &[u8; 32]| {
-                    u64::from_le_bytes(bytes[8 * d..8 * d + 8].try_into().expect("8 bytes"))
-                };
-                memory_state.write_bytes(addr_xg + 8 * d as u64, dword(&gx), 8, 1);
-                memory_state.write_bytes(addr_k + 8 * d as u64, dword(k), 8, 1);
-            }
-            let t = 100 + 10 * i as u64;
-            let decode = crate::tables::types::DecodeEntry::default();
-            let op = CpuOperation {
-                timestamp: t,
-                ..Default::default()
-            };
-            let (_, ecsm_op, ecdas_ops) = collect_ecsm_ops(
-                super::CpuOp::new(&decode, &op),
-                &mut memory_state,
-                &mut register_state,
-            )
-            .expect("the operands are held");
-            let fresh = ::ecsm::compute_witness(k, &gx).expect("a valid scalar and point");
-            assert!(ecsm_op.witness.steps.is_empty(), "scalar {i}: steps kept");
-            assert_eq!(ecdas_ops.len(), fresh.steps.len(), "scalar {i}");
-            let want: Vec<ecdas::EcdasOperation> = fresh
-                .steps
-                .iter()
-                .cloned()
-                .map(|step| ecdas::EcdasOperation { timestamp: t, step })
-                .collect();
-            assert_eq!(
-                words(&ecdas::generate_ecdas_trace(&ecdas_ops)),
-                words(&ecdas::generate_ecdas_trace(&want)),
-                "scalar {i}: ECDAS rows"
-            );
-            let whole = ecsm::EcsmOperation {
-                timestamp: t,
-                addr_xg,
-                addr_k,
-                addr_xr,
-                witness: fresh,
-            };
-            assert_eq!(
-                words(&ecsm::generate_ecsm_trace(&[ecsm_op])),
-                words(&ecsm::generate_ecsm_trace(&[whole])),
-                "scalar {i}: ECSM row"
-            );
-        }
     }
 }

@@ -34,19 +34,6 @@ const KECCAK_SYSCALL_NUMBER: usize = usize::MAX - 1;
 #[cfg(target_arch = "riscv64")]
 const KECCAK256_SYSCALL_NUMBER: usize = usize::MAX - 4;
 
-/// Syscall number for the BLAKE3 6-round compression accelerator (u64::MAX - 2).
-#[cfg(target_arch = "riscv64")]
-const BLAKE3_SYSCALL_NUMBER: usize = usize::MAX - 2;
-
-/// Syscall number for the BLAKE3 6-round chained-absorb accelerator
-/// (u64::MAX - 3).
-#[cfg(target_arch = "riscv64")]
-const BLAKE3_ABSORB_SYSCALL_NUMBER: usize = usize::MAX - 3;
-
-/// Syscall number for the ECSM secp256k1 scalar-multiply accelerator (-11 as usize).
-#[cfg(target_arch = "riscv64")]
-const ECSM_SYSCALL_NUMBER: usize = usize::MAX - 10;
-
 /// Syscall number for the ECDSA public-key recovery accelerator (-12 as usize). Must match
 /// the executor's `ECREC_SYSCALL_NUMBER`.
 #[cfg(target_arch = "riscv64")]
@@ -64,16 +51,6 @@ pub(crate) const DMA_MEMCPY_MAX_BYTES: usize = 256;
 /// `memset` syscall number (-31 as usize). Must match the executor.
 #[cfg(all(target_arch = "riscv64", not(feature = "fast-memcpy")))]
 pub(crate) const DMA_MEMSET_SYSCALL_NUMBER: usize = usize::MAX - 30;
-
-/// Syscall number for the non-constraining Hint ecall (-32 as usize).
-/// Must match `executor::...::execution::HINT_SYSCALL_NUMBER` (u64::MAX - 31).
-#[cfg(target_arch = "riscv64")]
-const HINT_SYSCALL_NUMBER: usize = usize::MAX - 31;
-
-/// Hint selectors passed in `a0` (must match the executor's `HINT_*`).
-pub const HINT_FIELD_INV: usize = 0;
-pub const HINT_SCALAR_INV: usize = 1;
-pub const HINT_FIELD_SQRT: usize = 2;
 
 /// Keep this a no-op. The Ecall bus has no Print receiver, so emitting the call
 /// would leave LogUp unbalanced and fail verification.
@@ -243,87 +220,6 @@ pub fn keccak256(_input: &[u8], _out: &mut [u8; 32]) {
     unimplemented!("syscalls are only implemented for riscv64 targets");
 }
 
-#[cfg(target_arch = "riscv64")]
-/// BLAKE3 compression using the internal six-round variant.
-///
-/// `state` is the 176-byte region as 22 dwords: `h[8 words] | m[16 words] |
-/// t | (block_len, flags) | out[16 words]`, all words little-endian, two per
-/// dword. The accelerator reads dwords 0..14 and writes `out` to dwords 14..22.
-/// Using `[u64; 22]` guarantees the 8-byte alignment the ecall requires.
-pub fn blake3_compress_6round(state: &mut [u64; 22]) {
-    unsafe {
-        asm!(
-            "ecall",
-            in("a0") state.as_mut_ptr(),
-            in("a7") BLAKE3_SYSCALL_NUMBER,
-        )
-    }
-}
-
-#[cfg(not(target_arch = "riscv64"))]
-/// BLAKE3 6-round compression via the accelerator (internal variant).
-pub fn blake3_compress_6round(_state: &mut [u64; 22]) {
-    unimplemented!("syscalls are only implemented for riscv64 targets");
-}
-
-/// Dwords in the BLAKE3 absorb control region: `cv_in[8 words] | cv_out[8]`.
-/// Mirrors `BLAKE3_ABSORB_CTRL_DWORDS` in `executor::vm::instruction::execution`.
-pub const BLAKE3_ABSORB_CTRL_DWORDS: usize = 8;
-
-#[cfg(target_arch = "riscv64")]
-/// Fold whole 64-byte blocks into a six-round BLAKE3 chaining value
-/// ([`blake3_compress_6round`]). The aligned `ctrl` carries the input CV in
-/// dwords `0..4` and receives the output CV in `4..8`. Only the first block
-/// uses `first_flags`.
-///
-/// The executor requires a nonempty whole-block message, 8-byte alignment
-/// and disjoint control and message regions. Keep the block count within the
-/// executor's `BLAKE3_ABSORB_MAX_BLOCKS` or the call traps.
-pub fn blake3_absorb(ctrl: &mut [u64; BLAKE3_ABSORB_CTRL_DWORDS], blocks: &[u8], first_flags: u32) {
-    unsafe {
-        asm!(
-            "ecall",
-            in("a0") ctrl.as_mut_ptr(),
-            in("a1") blocks.as_ptr(),
-            in("a2") blocks.len() / 64,
-            in("a3") first_flags as usize,
-            in("a7") BLAKE3_ABSORB_SYSCALL_NUMBER,
-        )
-    }
-}
-
-#[cfg(not(target_arch = "riscv64"))]
-/// Fold whole 64-byte blocks into a BLAKE3 6-round chaining value in one ecall.
-pub fn blake3_absorb(
-    _ctrl: &mut [u64; BLAKE3_ABSORB_CTRL_DWORDS],
-    _blocks: &[u8],
-    _first_flags: u32,
-) {
-    unimplemented!("syscalls are only implemented for riscv64 targets");
-}
-
-#[cfg(target_arch = "riscv64")]
-/// Compute `xR = (k·G)_x` on secp256k1 via the ECSM accelerator. All values are 32-byte
-/// little-endian. Requires `0 < k < N` and a canonical valid `xG` curve coordinate.
-/// `xG` and `k` must not overlap; `xR` may alias either input.
-pub fn ecsm_mul(xr: &mut [u8; 32], xg: &[u8; 32], k: &[u8; 32]) {
-    unsafe {
-        asm!(
-            "ecall",
-            in("a0") xr.as_mut_ptr(), // x10 = address to write xR
-            in("a1") xg.as_ptr(),     // x11 = address of xG
-            in("a2") k.as_ptr(),      // x12 = address of k
-            in("a7") ECSM_SYSCALL_NUMBER,
-        )
-    }
-}
-
-#[cfg(not(target_arch = "riscv64"))]
-/// Compute `xR = (k·G)_x` on secp256k1 via the ECSM accelerator (32-byte little-endian values).
-pub fn ecsm_mul(_xr: &mut [u8; 32], _xg: &[u8; 32], _k: &[u8; 32]) {
-    unimplemented!("syscalls are only implemented for riscv64 targets");
-}
-
 /// Check the ECREC executor's address bounds before calling [`ecrecover`].
 /// Each operand (72-byte output, 64-byte signature and 32-byte hash) must be
 /// 8-aligned and stay within one `2^32` address word. Signature and hash must
@@ -378,28 +274,6 @@ pub fn ecrecover(out: &mut [u8; 72], sig: &[u8; 64], msg: &[u8; 32], parity: u64
 #[cfg(not(target_arch = "riscv64"))]
 /// Recover the secp256k1 public key of an ECDSA signature via the ECREC accelerator.
 pub fn ecrecover(_out: &mut [u8; 72], _sig: &[u8; 64], _msg: &[u8; 32], _parity: u64) {
-    unimplemented!("syscalls are only implemented for riscv64 targets");
-}
-
-/// Request an inverse or square root selected by [`HINT_FIELD_INV`],
-/// [`HINT_SCALAR_INV`] or [`HINT_FIELD_SQRT`]. The 32-byte operands are
-/// big-endian. The ecall supplies no correctness constraint, so verify the
-/// result in the guest and recompute in software if the check fails.
-#[cfg(target_arch = "riscv64")]
-pub fn hint(hint_id: usize, out: &mut [u8; 32], input: &[u8; 32]) {
-    unsafe {
-        asm!(
-            "ecall",
-            in("a0") hint_id,           // x10 = hint selector
-            in("a1") input.as_ptr(),    // x11 = input address (32-byte BE)
-            in("a2") out.as_mut_ptr(),  // x12 = output address (32-byte BE)
-            in("a7") HINT_SYSCALL_NUMBER,
-        )
-    }
-}
-
-#[cfg(not(target_arch = "riscv64"))]
-pub fn hint(_hint_id: usize, _out: &mut [u8; 32], _input: &[u8; 32]) {
     unimplemented!("syscalls are only implemented for riscv64 targets");
 }
 

@@ -10,7 +10,6 @@
 //! - **DECODE**: Instruction decode table
 //! - **BRANCH**: Branch target calculation table
 //! - **HALT**: Single-row halt table
-//! - **IS_WH**: Range check for the top 48 bits of `DWordWHH` addresses (one row per distinct pair)
 //!
 //! ## Memory Tables
 //!
@@ -27,7 +26,6 @@ pub mod arith256;
 pub mod arith256_div;
 pub mod arith256_wide;
 pub mod bitwise;
-pub mod blake3;
 pub mod bn254;
 pub mod bn254_steps;
 pub mod branch;
@@ -46,12 +44,9 @@ pub mod ecrec;
 pub mod ecrec_w;
 #[cfg(test)]
 mod ecrec_w_tests;
-pub mod ecsm;
 pub mod eq;
 pub mod fp381;
 pub mod halt;
-pub mod hint;
-pub mod is_wh;
 pub mod keccak;
 pub mod keccak_rc;
 pub mod keccak_rnd;

@@ -12,11 +12,9 @@
 //! `PlatformKeccak256 = sha3::Keccak256` and every counter call compiles to
 //! nothing, so the prover is provably unchanged. With the feature on (host only),
 //! the host `PlatformKeccak256` wrapper counts, per keccak op:
-//! * `perms` — keccak-f permutations, THE unit the recursion guest pays (one
-//!   `keccak_permute` syscall each): `sum over hashes of (absorbed_bytes / 136 + 1)`.
-//!   Guest-faithful regardless of host call shape — a 64-byte Merkle parent is 1 perm
-//!   here (2 updates + finalize) and 1 on the guest (`keccak256_pair`) — so it is
-//!   self-validatable against a measured `keccak_permute` census. Keccak only: the
+//! * `perms` — keccak-f permutations: `sum over hashes of (absorbed_bytes / 136 + 1)`,
+//!   whatever the host call shape (a 64-byte Merkle parent is 1 perm: 2 updates +
+//!   finalize). Keccak only: the
 //!   algebraic sponge's finalizes arrive through [`count_total`] and bump nothing here;
 //! * `total` — every finalize (leaf / node / transcript squeeze / program-id fold);
 //!   `merkle`/`merkle_nodes`/`grinding` split it (keccak-only, disjoint subsets);
@@ -35,7 +33,7 @@
 /// feature / on the guest). `total` is finalizes; `absorb_*` is absorption.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
-    /// keccak-f permutations — the unit the guest pays (one `keccak_permute` each).
+    /// keccak-f permutations, one per 136-byte block a hash absorbs.
     /// Keccak-only, so it is zero on an all-algebraic configuration.
     pub perms: u64,
     /// Every keccak-256 finalize.
@@ -143,7 +141,7 @@ impl Counts {
     }
 }
 
-#[cfg(all(not(target_arch = "riscv64"), feature = "hash-metrics"))]
+#[cfg(feature = "hash-metrics")]
 mod imp {
     use super::Counts;
     use core::sync::atomic::{AtomicU64, Ordering};
@@ -363,8 +361,8 @@ mod imp {
     }
 }
 
-// Feature off, or the riscv64 guest: every entry compiles to nothing.
-#[cfg(any(target_arch = "riscv64", not(feature = "hash-metrics")))]
+// Feature off: every entry compiles to nothing.
+#[cfg(not(feature = "hash-metrics"))]
 mod imp {
     use super::Counts;
 

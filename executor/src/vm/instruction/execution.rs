@@ -65,17 +65,10 @@ const _: () = {
 };
 
 syscall_numbers! {
-    KeccakPermute = 0 => KECCAK_SYSCALL_NUMBER,
     Print = 1,
     Panic = 2,
-    Blake3Compress = 3 => BLAKE3_SYSCALL_NUMBER,
-    Blake3Absorb = 4 => BLAKE3_ABSORB_SYSCALL_NUMBER,
     Commit = 64,
     Halt = 93,
-    Ecsm = 94 => ECSM_SYSCALL_NUMBER,
-    /// Non-constraining hint (host computes modular inverse/sqrt, guest
-    /// verifies).
-    Hint = 95 => HINT_SYSCALL_NUMBER,
     /// `memcpy` and `memmove` chunks, proven by the COPY table.
     DmaMemcpy = 96 => DMA_MEMCPY_SYSCALL_NUMBER,
     /// `memset` chunks, proven by the same COPY table, which derives the
@@ -131,12 +124,6 @@ pub use crate::bn254::BN254_SYSCALL_NUMBER;
 pub use crate::fp381::{
     FP2_254_SYSCALL_NUMBER, FP2_381_SYSCALL_NUMBER, FP254_SYSCALL_NUMBER, FP381_SYSCALL_NUMBER,
 };
-
-/// Syscall number for KeccakPermute (u64::MAX - 1 = 0xFFFF_FFFF_FFFF_FFFE).
-///
-/// Cannot be an enum discriminant because it exceeds isize::MAX.
-pub const KECCAK_SYSCALL_NUMBER: u64 = u64::MAX - 1;
-const KECCAK_STATE_BYTES: u64 = 25 * 8;
 
 /// Syscall number for Keccak-256 of a guest buffer (`u64::MAX - 4`, ECALL `-5`,
 /// in the hash group `-1 ..= -10`).
@@ -235,89 +222,6 @@ pub fn keccak256_digest(input: &[u8]) -> [u8; 32] {
     digest
 }
 
-/// BLAKE3 six-round compression syscall (`u64::MAX - 2`). Merkle and Fiat–Shamir
-/// uses of this variant assume collision resistance of six-round compression.
-///
-/// ABI: `x10` = 8-byte-aligned pointer to a 176-byte state region laid out as
-/// consecutive little-endian dwords at `addr + 8k`:
-///
-/// | dword k | contents                                   |
-/// |---------|--------------------------------------------|
-/// | 0..=3   | `h[0..8]` chaining value (2 u32 words/dword) |
-/// | 4..=11  | `m[0..16]` message block                     |
-/// | 12      | `t` counter (`t_lo = low u32 → v[12]`, `t_hi = high u32 → v[13]`) |
-/// | 13      | `block_len` (low u32) \| `flags` (high u32)  |
-/// | 14..=21 | `out[0..16]` — written by the syscall        |
-pub const BLAKE3_SYSCALL_NUMBER: u64 = u64::MAX - 2;
-/// Bytes of the BLAKE3 state region: 112 input + 64 output.
-const BLAKE3_STATE_BYTES: u64 = 22 * 8;
-/// Dword offset of `out[0..16]` inside the BLAKE3 state region.
-const BLAKE3_OUT_DWORDS: u64 = 14;
-
-/// Syscall number for the BLAKE3 6-round **chained absorb** accelerator
-/// (u64::MAX - 3 = 0xFFFF_FFFF_FFFF_FFFC).
-///
-/// Same 6-round internal compression as [`BLAKE3_SYSCALL_NUMBER`], but one ecall
-/// folds a run of `num_blocks` consecutive 64-byte message blocks into the
-/// chaining value instead of one. That is the whole point: a guest hashing a
-/// 1 KiB message pays one ecall and one marshaling round-trip rather than
-/// sixteen, and the prover receives one `Ecall` bus tuple per absorb rather than
-/// one per compression.
-///
-/// ABI:
-///
-/// | register | contents |
-/// |----------|----------|
-/// | `x10` | 8-byte-aligned pointer to the 64-byte control region |
-/// | `x11` | 8-byte-aligned pointer to `num_blocks * 64` message bytes |
-/// | `x12` | `num_blocks`, in `1..=`[`BLAKE3_ABSORB_MAX_BLOCKS`] |
-/// | `x13` | `first_flags`, the flag word of the run's FIRST block (`< 2^32`) |
-///
-/// Control region, as consecutive little-endian dwords at `ctrl + 8k`:
-///
-/// | dword k | contents |
-/// |---------|----------|
-/// | 0..=3   | `cv_in[0..8]` — the incoming chaining value (read) |
-/// | 4..=7   | `cv_out[0..8]` — the outgoing chaining value (written) |
-///
-/// `cv_in` and `cv_out` are disjoint on purpose: every memory access of one
-/// absorb happens at a single timestamp, and the chip reads `cv_in` and writes
-/// `cv_out` through SEPARATE `Memw` interactions (one gated on the group's first
-/// row, one on its last). Two separate interactions at one timestamp on one
-/// address are a pair the MEMW consistency argument cannot order, so the two
-/// halves have to be disjoint — and for the same reason the control and message
-/// regions must not overlap ([`ExecutionError::Blake3AbsorbRegionOverlap`]).
-///
-/// Note this is a consequence of the chip's interaction layout, NOT a blanket
-/// property of the machine: a single COMBINED read+write interaction on one
-/// address at one timestamp is fine, and is exactly what keccak does for its 25
-/// lanes and what the single-compression BLAKE3 mode does for its output region
-/// (the `old_out` columns). Stated broadly the rule would imply keccak is
-/// broken, which it is not.
-///
-/// The block schedule this applies — `t = 0`, `block_len = 64` on every block,
-/// `first_flags` on block 0 and `0` on every later block — is a SECOND statement
-/// of the flag framing that `crypto`'s `Blake3Chain` owns (this crate cannot
-/// call it: `executor` does not depend on `crypto/crypto`). It is therefore
-/// parity-gated against `Blake3Chain` over exhaustive message lengths rather
-/// than trusted; see [`blake3_absorb_chain_6round`].
-pub const BLAKE3_ABSORB_SYSCALL_NUMBER: u64 = u64::MAX - 3;
-/// Bytes of one BLAKE3 message block.
-pub const BLAKE3_BLOCK_BYTES: u64 = 64;
-/// Dwords in the absorb control region: 4 for `cv_in`, 4 for `cv_out`.
-pub const BLAKE3_ABSORB_CTRL_DWORDS: u64 = 8;
-/// Dword offset of `cv_out` inside the absorb control region.
-pub const BLAKE3_ABSORB_CV_OUT_DWORD: u64 = 4;
-/// Bound one chained absorb to 1024 blocks. The BLAKE3 chip's field countdown
-/// relies on a bounded count to fix the row count. The cap also bounds
-/// `num_blocks * 64` and the trace growth from a single CPU cycle, since windows
-/// split on cycles and the BLAKE3 table has no separate sizing limit.
-pub const BLAKE3_ABSORB_MAX_BLOCKS: u64 = 1 << 10;
-
-/// ECSM syscall `-11`. The ECSM table sends its unsigned limbs on the Ecall bus
-/// as `[2^32 - 11, 2^32 - 1]`.
-pub const ECSM_SYSCALL_NUMBER: u64 = u64::MAX - 10;
-
 /// Syscall number for the ECDSA public-key recovery accelerator (secp256k1).
 ///
 /// The spec uses ECALL number `-12`, i.e. `u64::MAX - 11 = 0xFFFF_FFFF_FFFF_FFF4`, which
@@ -383,55 +287,15 @@ pub const DMA_MEMSET_SYSCALL_NUMBER: u64 = u64::MAX - 30;
 /// would equate a write to its own read and leave all eight value lanes free.
 pub const DMA_MEMSET_GAP: u64 = 8;
 
-/// Hint syscall `-32` computes an inverse or square root. Its circuit does not
-/// constrain the result. The guest must verify it and recompute on failure so
-/// a prover-chosen hint cannot affect the answer.
-pub const HINT_SYSCALL_NUMBER: u64 = u64::MAX - 31;
-
-/// Hint operation selector passed in `a0`.
-pub const HINT_FIELD_INV: u64 = 0; // secp256k1 base-field inverse (mod p)
-pub const HINT_SCALAR_INV: u64 = 1; // secp256k1 scalar-field inverse (mod n)
-pub const HINT_FIELD_SQRT: u64 = 2; // secp256k1 base-field square root
-
-/// One past the largest valid hint selector. The prover's HINT table range-checks
-/// `a0 < HINT_SELECTOR_BOUND` on the ALU bus to accept exactly the set
-/// [`is_valid_hint_selector`] accepts, so both live here rather than being restated
-/// independently in the AIR.
-pub const HINT_SELECTOR_BOUND: u64 = 3;
-
-/// Whether `hint_id` names a hint [`compute_hint`] can produce. The ecall rejects
-/// anything else up front with [`ExecutionError::HintUnknownSelector`].
-pub const fn is_valid_hint_selector(hint_id: u64) -> bool {
-    matches!(hint_id, HINT_FIELD_INV | HINT_SCALAR_INV | HINT_FIELD_SQRT)
-}
-
-// The AIR's range-check and the executor's accepted set must denote the same set: every
-// selector below the bound is valid, and the bound itself is not. Appending a selector
-// without moving the bound (or vice versa) fails to compile here, instead of making the
-// HINT table assert `LT(selector, bound) = 1` against an LT row the builder emits as 0 —
-// an unbalanced ALU bus with no algebraic pointer to the cause.
-const _: () = {
-    let mut id = 0;
-    while id < HINT_SELECTOR_BOUND {
-        assert!(is_valid_hint_selector(id));
-        id += 1;
-    }
-    assert!(!is_valid_hint_selector(HINT_SELECTOR_BOUND));
-};
-
-/// `2^32`. ECSM memory operands must not overflow their lower 32-bit address limb when the
-/// largest per-access offset is added: the 32-byte operands reach offset +31 (last byte).
+/// `2^32`. A call's memory operands must not overflow their lower 32-bit address limb when
+/// the largest per-access offset is added.
 const LOW_LIMB: u64 = 1 << 32;
 
 /// A syscall that drives a specialized in-circuit accelerator chip.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Accelerator {
-    Keccak,
-    /// Keccak-256 of a buffer: the KECCAK chip again, `keccak256_blocks(len)`
-    /// rows a call rather than one.
+    /// Keccak-256 of a buffer: `keccak256_blocks(len)` KECCAK_W rows a call.
     Keccak256,
-    Blake3,
-    Ecsm,
     Ecrec,
     /// A BLS12-381 base-field operation: one FP381 row a call.
     Fp381,
@@ -462,16 +326,9 @@ impl SyscallNumbers {
     /// accelerator can't be silently missed by counters that consume this.
     pub fn accelerator(self) -> Option<Accelerator> {
         match self {
-            SyscallNumbers::KeccakPermute => Some(Accelerator::Keccak),
-            // The same chip, one row per permutation of the call; counters read
-            // the permutation count from the log (`src2_val`).
+            // One row per permutation of the call; counters read the
+            // permutation count from the log (`src2_val`).
             SyscallNumbers::Keccak256 => Some(Accelerator::Keccak256),
-            SyscallNumbers::Blake3Compress => Some(Accelerator::Blake3),
-            // Both BLAKE3 syscalls drive the same chip, so they count as one
-            // accelerator — a counter that split them would report "BLAKE3
-            // calls" that no longer track BLAKE3 rows.
-            SyscallNumbers::Blake3Absorb => Some(Accelerator::Blake3),
-            SyscallNumbers::Ecsm => Some(Accelerator::Ecsm),
             SyscallNumbers::Ecrec => Some(Accelerator::Ecrec),
             SyscallNumbers::Sha256 => Some(Accelerator::Sha256),
             SyscallNumbers::Arith256 => Some(Accelerator::Arith256),
@@ -486,80 +343,8 @@ impl SyscallNumbers {
             SyscallNumbers::Print
             | SyscallNumbers::Panic
             | SyscallNumbers::Commit
-            | SyscallNumbers::Halt
-            | SyscallNumbers::Hint => None,
+            | SyscallNumbers::Halt => None,
         }
-    }
-}
-
-/// Reads a 256-bit little-endian value as four doublewords at `addr + 8i`.
-fn load_u256_le<M: GuestMemory>(memory: &M, addr: u64) -> Result<[u8; 32], MemoryError> {
-    let mut out = [0u8; 32];
-    for i in 0..4 {
-        let dw = memory.load_doubleword(addr + (i as u64) * 8)?;
-        out[i * 8..i * 8 + 8].copy_from_slice(&dw.to_le_bytes());
-    }
-    Ok(out)
-}
-
-/// Writes a 256-bit little-endian value as four doublewords at `addr + 8i`.
-fn store_u256_le<M: GuestMemory>(
-    memory: &mut M,
-    addr: u64,
-    bytes: &[u8; 32],
-) -> Result<(), MemoryError> {
-    for i in 0..4 {
-        let mut dw = [0u8; 8];
-        dw.copy_from_slice(&bytes[i * 8..i * 8 + 8]);
-        memory.store_doubleword(addr + (i as u64) * 8, u64::from_le_bytes(dw))?;
-    }
-    Ok(())
-}
-
-/// Compute a non-constraining hint (modular inverse / sqrt) with the same k256
-/// arithmetic the guest verifies against. Input/output are 32-byte big-endian,
-/// k256's own serialization — unlike the ECSM ABI, which is little-endian because
-/// its chip consumes little-endian limbs. The HINT table only copies these bytes
-/// into memory writes, so the order is free to match the consumers.
-///
-/// On a numeric failure (non-canonical input, no inverse/sqrt) returns zeros. This
-/// is NOT a loud failure and must not be treated as one: a guest that takes a hint
-/// must check it and recompute the value in software when the check fails, so a
-/// zero/garbage hint only costs it extra work — it can never change the guest's
-/// result. An *unknown* `hint_id` never reaches here: the ecall
-/// dispatch rejects it up front with [`ExecutionError::HintUnknownSelector`], so the
-/// `_` arm below is defensive only.
-///
-/// `pub` so the prover's `collect_hint_ops` can reproduce the exact output value
-/// the executor wrote to guest memory (the value is not carried in the CPU log).
-pub fn compute_hint(hint_id: u64, in_be: &[u8; 32]) -> [u8; 32] {
-    use k256::elliptic_curve::PrimeField;
-    let mut fb = k256::FieldBytes::default();
-    fb.copy_from_slice(in_be);
-
-    match hint_id {
-        HINT_FIELD_INV => {
-            let x: Option<k256::FieldElement> = Option::from(k256::FieldElement::from_bytes(&fb));
-            match x.and_then(|x| Option::<k256::FieldElement>::from(x.invert())) {
-                Some(inv) => inv.to_bytes().into(),
-                None => [0u8; 32],
-            }
-        }
-        HINT_SCALAR_INV => {
-            let x: Option<k256::Scalar> = Option::from(k256::Scalar::from_repr(fb));
-            match x.and_then(|x| Option::<k256::Scalar>::from(x.invert())) {
-                Some(inv) => inv.to_bytes().into(),
-                None => [0u8; 32],
-            }
-        }
-        HINT_FIELD_SQRT => {
-            let x: Option<k256::FieldElement> = Option::from(k256::FieldElement::from_bytes(&fb));
-            match x.and_then(|x| Option::<k256::FieldElement>::from(x.sqrt())) {
-                Some(r) => r.to_bytes().into(),
-                None => [0u8; 32],
-            }
-        }
-        _ => [0u8; 32],
     }
 }
 
@@ -567,7 +352,7 @@ pub fn compute_hint(hint_id: u64, in_be: &[u8; 32]) -> [u8; 32] {
 /// `(addr mod 2^32) + max_offset < 2^32`. Tables that send an address to the memory
 /// bus as a `[lo32, hi32]` pair with the per-access offset added to `lo32` alone
 /// cannot represent a carry into `hi32`, so an operand straddling the limb boundary
-/// makes the trace unprovable. Used by the ECSM and Hint ecalls.
+/// makes the trace unprovable. Used by the ECREC, SHA256 and Keccak-256 ecalls.
 fn addr_limb_ok(addr: u64, max_offset: u64) -> bool {
     (addr % LOW_LIMB) + max_offset < LOW_LIMB
 }
@@ -920,31 +705,6 @@ impl Instruction {
                         // program that the prover cannot prove.
                         // (`ecall_log` gives x10 = count, written below.)
                     }
-                    SyscallNumbers::KeccakPermute => {
-                        // keccak-f[1600] permutation on 200 bytes (25 × u64) at address in x10
-                        let state_addr = registers.read(10)?;
-                        if !state_addr.is_multiple_of(8) {
-                            return Err(ExecutionError::UnalignedKeccakStateAddress(state_addr));
-                        }
-                        state_addr
-                            .checked_add(KECCAK_STATE_BYTES - 1)
-                            .ok_or(ExecutionError::KeccakStateAddressOverflow(state_addr))?;
-
-                        let mut state = [0u64; 25];
-                        for (i, lane) in state.iter_mut().enumerate() {
-                            let lane_addr = state_addr
-                                .checked_add((i as u64) * 8)
-                                .ok_or(ExecutionError::KeccakStateAddressOverflow(state_addr))?;
-                            *lane = memory.load_doubleword(lane_addr)?;
-                        }
-                        keccak_f1600(&mut state);
-                        for (i, &lane) in state.iter().enumerate() {
-                            let lane_addr = state_addr
-                                .checked_add((i as u64) * 8)
-                                .ok_or(ExecutionError::KeccakStateAddressOverflow(state_addr))?;
-                            memory.store_doubleword(lane_addr, lane)?;
-                        }
-                    }
                     SyscallNumbers::Keccak256 => {
                         // Keccak-256 of [x10, x10 + x11) written to [x12, x12 + 32).
                         // See KECCAK256_SYSCALL_NUMBER for the ABI.
@@ -964,151 +724,7 @@ impl Instruction {
                         // the input address (its alignment decides which memory
                         // table the chip's reads land in). Inert for the CPU row:
                         // `EcallEbreak` writes no register, and the trace builder
-                        // recovers x10..x12 from the register state, like ECSM and
-                        // HINT.
-                    }
-                    SyscallNumbers::Blake3Compress => {
-                        // BLAKE3 6-round compression on a 176-byte region at the
-                        // address in x10 (layout: see BLAKE3_SYSCALL_NUMBER docs).
-                        let state_addr = registers.read(10)?;
-                        if !state_addr.is_multiple_of(8) {
-                            return Err(ExecutionError::UnalignedBlake3StateAddress(state_addr));
-                        }
-                        state_addr
-                            .checked_add(BLAKE3_STATE_BYTES - 1)
-                            .ok_or(ExecutionError::Blake3StateAddressOverflow(state_addr))?;
-
-                        // Input: 14 dwords = h[8] | m[16] | t | (block_len, flags),
-                        // each dword two little-endian u32 words.
-                        let mut words = [0u32; 28];
-                        for k in 0..14 {
-                            let dw = memory.load_doubleword(state_addr + (k as u64) * 8)?;
-                            words[2 * k] = dw as u32;
-                            words[2 * k + 1] = (dw >> 32) as u32;
-                        }
-                        let h: [u32; 8] = words[0..8].try_into().unwrap();
-                        let m: [u32; 16] = words[8..24].try_into().unwrap();
-                        let t = (words[24] as u64) | ((words[25] as u64) << 32);
-                        let block_len = words[26];
-                        let flags = words[27];
-
-                        let out = blake3_compress_6round(&h, &m, t, block_len, flags);
-                        for k in 0..8 {
-                            let dw = (out[2 * k] as u64) | ((out[2 * k + 1] as u64) << 32);
-                            memory.store_doubleword(
-                                state_addr + (BLAKE3_OUT_DWORDS + k as u64) * 8,
-                                dw,
-                            )?;
-                        }
-                    }
-                    SyscallNumbers::Blake3Absorb => {
-                        // Chained absorb: fold `num_blocks` consecutive 64-byte
-                        // blocks into the chaining value in one ecall. Layout and
-                        // register roles: see BLAKE3_ABSORB_SYSCALL_NUMBER.
-                        let ctrl_addr = registers.read(10)?;
-                        let msg_addr = registers.read(11)?;
-                        let num_blocks = registers.read(12)?;
-                        let first_flags = registers.read(13)?;
-
-                        if !ctrl_addr.is_multiple_of(8) {
-                            return Err(ExecutionError::UnalignedBlake3AbsorbAddress(ctrl_addr));
-                        }
-                        if !msg_addr.is_multiple_of(8) {
-                            return Err(ExecutionError::UnalignedBlake3AbsorbAddress(msg_addr));
-                        }
-                        if num_blocks == 0 || num_blocks > BLAKE3_ABSORB_MAX_BLOCKS {
-                            return Err(ExecutionError::Blake3AbsorbBlockCountOutOfRange(
-                                num_blocks,
-                            ));
-                        }
-                        // The chip's flags column is one 32-bit word.
-                        if first_flags > u32::MAX as u64 {
-                            return Err(ExecutionError::Blake3AbsorbFlagsOutOfRange(first_flags));
-                        }
-
-                        let ctrl_bytes = BLAKE3_ABSORB_CTRL_DWORDS * 8;
-                        // Keep the checked multiply so raising the block cap cannot wrap the byte
-                        // length.
-                        let msg_bytes = num_blocks
-                            .checked_mul(BLAKE3_BLOCK_BYTES)
-                            .ok_or(ExecutionError::Blake3AbsorbAddressOverflow(msg_addr))?;
-                        // Use inclusive end addresses for overlap. An exclusive end of `2^64`
-                        // would overflow and could hide a real overlap.
-                        let ctrl_last = ctrl_addr
-                            .checked_add(ctrl_bytes - 1)
-                            .ok_or(ExecutionError::Blake3AbsorbAddressOverflow(ctrl_addr))?;
-                        let msg_last = msg_addr
-                            .checked_add(msg_bytes - 1)
-                            .ok_or(ExecutionError::Blake3AbsorbAddressOverflow(msg_addr))?;
-
-                        // One absorb uses one timestamp. Overlap would touch the same addresses
-                        // twice at that timestamp, which MEMW cannot order.
-                        if ctrl_addr <= msg_last && msg_addr <= ctrl_last {
-                            return Err(ExecutionError::Blake3AbsorbRegionOverlap);
-                        }
-
-                        // cv_in: dwords 0..4 of the control region.
-                        let mut cv = [0u32; 8];
-                        for k in 0..4u64 {
-                            let dw = memory.load_doubleword(ctrl_addr + k * 8)?;
-                            cv[2 * k as usize] = dw as u32;
-                            cv[2 * k as usize + 1] = (dw >> 32) as u32;
-                        }
-
-                        for i in 0..num_blocks {
-                            let block_addr = msg_addr + i * BLAKE3_BLOCK_BYTES;
-                            let mut m = [0u32; 16];
-                            for k in 0..8u64 {
-                                let dw = memory.load_doubleword(block_addr + k * 8)?;
-                                m[2 * k as usize] = dw as u32;
-                                m[2 * k as usize + 1] = (dw >> 32) as u32;
-                            }
-                            cv = blake3_absorb_step_6round(
-                                &cv,
-                                &m,
-                                if i == 0 { first_flags as u32 } else { 0 },
-                            );
-                        }
-
-                        // cv_out: dwords 4..8 of the control region.
-                        for k in 0..4u64 {
-                            let dw = (cv[2 * k as usize] as u64)
-                                | ((cv[2 * k as usize + 1] as u64) << 32);
-                            memory.store_doubleword(
-                                ctrl_addr + (BLAKE3_ABSORB_CV_OUT_DWORD + k) * 8,
-                                dw,
-                            )?;
-                        }
-
-                        // `EcallEbreak` decode writes no register. Only Commit consumes `dst_val`
-                        // in `CpuOperation::from_log`.
-                    }
-                    SyscallNumbers::Ecsm => {
-                        // ECSM(-11): k×G on secp256k1.
-                        // x10 = addr to write xR, x11 = addr of xG, x12 = addr of k.
-                        // xG, k, xR are 32-byte little-endian values; xG and xR must be
-                        // canonical field elements and k must be in [1, N).
-                        let addr_xr = registers.read(10)?;
-                        let addr_xg = registers.read(11)?;
-                        let addr_k = registers.read(12)?;
-                        if !addr_limb_ok(addr_xg, 31)
-                            || !addr_limb_ok(addr_xr, 31)
-                            || !addr_limb_ok(addr_k, 31)
-                        {
-                            return Err(ExecutionError::EcsmAddressOverflow);
-                        }
-                        // Require disjoint `xG` and `k` for the trace builder's unaligned MEMW
-                        // reads at `T` and `T+1`. Overlap would break the MEMW access chain.
-                        // `xR` may alias either operand because it is written later.
-                        if addr_xg.abs_diff(addr_k) < 32 {
-                            return Err(ExecutionError::EcsmOperandOverlap);
-                        }
-                        let xg = load_u256_le(memory, addr_xg)?;
-                        let k = load_u256_le(memory, addr_k)?;
-                        let xr = ecsm::scalar_mul_x(&k, &xg)?;
-                        store_u256_le(memory, addr_xr, &xr)?;
-                        // Carry addr_xG/addr_k in the CPU log; addr_xR is recovered from x10
-                        // by the ECSM register-read path in the trace builder.
+                        // recovers x10..x12 from the register state, like ECREC.
                     }
                     SyscallNumbers::Ecrec => {
                         // ECREC(-12): ECDSA public-key recovery on secp256k1.
@@ -1132,7 +748,7 @@ impl Instruction {
                         }
                         // The signature is read at T and the hash at T + 1, as unaligned
                         // doubleword MEMW accesses: the two regions must be disjoint, for
-                        // the same trace-provability reason as ECSM's operands.
+                        // the same trace-provability reason as the other calls' operands.
                         if addr_sig < addr_msg.wrapping_add(32)
                             && addr_msg < addr_sig.wrapping_add(64)
                         {
@@ -1359,40 +975,6 @@ impl Instruction {
                             }
                         }
                     }
-                    SyscallNumbers::Hint => {
-                        // Non-constraining hint: host computes a modular inverse/sqrt
-                        // and writes it to the guest, which verifies it (and falls back
-                        // to software on failure). a0 = hint_id, a1 = input addr
-                        // (32-byte BE), a2 = output addr. The `_le` helpers only move
-                        // bytes in address order, which is what a raw big-endian buffer
-                        // needs.
-                        let hint_id = registers.read(10)?;
-                        let in_addr = registers.read(11)?;
-                        let out_addr = registers.read(12)?;
-                        // Reject an unrecognized selector up front: an unknown `hint_id`
-                        // would otherwise silently produce a zero output (see
-                        // `compute_hint`), indistinguishable from a legitimate numeric
-                        // failure. Fail loudly instead so a guest bug surfaces here.
-                        if !is_valid_hint_selector(hint_id) {
-                            return Err(ExecutionError::HintUnknownSelector(hint_id));
-                        }
-                        // Both operands are bounded so their 32-byte ranges cannot cross the
-                        // 2^32 limb boundary, and the HINT table range-checks both low limbs
-                        // against the same bound (`HINT_ADDR_LIMB_BOUND`) so the AIR accepts
-                        // exactly what this rejects. The memory bus does not do that job on
-                        // its own: it bounds `out_addr` only to 2^32 - 25, because the write
-                        // bases are `out_addr_lo + 8i` and MEMW's carry columns resolve the
-                        // bytes past the largest base. `in_addr` is not on the bus at all
-                        // (the input read is not modeled). Bounding both also keeps
-                        // `load_u256_le`/`store_u256_le` from overflowing their address
-                        // arithmetic.
-                        if !addr_limb_ok(in_addr, 31) || !addr_limb_ok(out_addr, 31) {
-                            return Err(ExecutionError::HintAddressOverflow);
-                        }
-                        let input = load_u256_le(memory, in_addr)?;
-                        let output = compute_hint(hint_id, &input);
-                        store_u256_le(memory, out_addr, &output)?;
-                    }
                     SyscallNumbers::Halt => {
                         // halt: `ecall_log` sets the next pc to 0 and logs a7.
                     }
@@ -1447,12 +1029,8 @@ pub fn ecall_log(pc: u64, regs: &[u64; 32]) -> Option<(Log, Option<u64>)> {
             return Some((log, None));
         }
         SyscallNumbers::Commit => (r(11), r(12), Some(r(12))),
-        SyscallNumbers::KeccakPermute | SyscallNumbers::Blake3Compress => (r(10), 0, None),
         SyscallNumbers::Keccak256 => (keccak256_blocks(r(11)), r(10), None),
-        SyscallNumbers::Blake3Absorb => (r(10), r(11), None),
-        SyscallNumbers::Ecsm
-        | SyscallNumbers::Ecrec
-        | SyscallNumbers::Hint
+        SyscallNumbers::Ecrec
         | SyscallNumbers::Arith256
         | SyscallNumbers::Arith256Wide
         | SyscallNumbers::Arith256Div
@@ -1622,32 +1200,10 @@ pub enum ExecutionError {
     InvalidWSuffixOperation(ArithOp),
     #[error("Invalid commit fd: expected 1 (stdout), got {0}")]
     InvalidCommitFd(u64),
-    #[error("Unaligned Keccak state address: {0:#018x}")]
-    UnalignedKeccakStateAddress(u64),
-    #[error("Keccak state address range overflows: {0:#018x}")]
-    KeccakStateAddressOverflow(u64),
     #[error(
         "Keccak-256 operands cross a 2^32 address-word boundary: ptr {ptr:#x}, len {len}, out {out:#x}"
     )]
     Keccak256AddressOverflow { ptr: u64, len: u64, out: u64 },
-    #[error("Unaligned BLAKE3 state address: {0:#018x}")]
-    UnalignedBlake3StateAddress(u64),
-    #[error("BLAKE3 state address range overflows: {0:#018x}")]
-    Blake3StateAddressOverflow(u64),
-    #[error("Unaligned BLAKE3 absorb address: {0:#018x}")]
-    UnalignedBlake3AbsorbAddress(u64),
-    #[error("BLAKE3 absorb address range overflows: {0:#018x}")]
-    Blake3AbsorbAddressOverflow(u64),
-    #[error("BLAKE3 absorb block count out of range: {0}")]
-    Blake3AbsorbBlockCountOutOfRange(u64),
-    #[error("BLAKE3 absorb first_flags exceeds 32 bits: {0:#018x}")]
-    Blake3AbsorbFlagsOutOfRange(u64),
-    #[error("BLAKE3 absorb control and message regions overlap")]
-    Blake3AbsorbRegionOverlap,
-    #[error("ECSM address range overflows the lower 32-bit limb")]
-    EcsmAddressOverflow,
-    #[error("ECSM xG and k operand ranges overlap")]
-    EcsmOperandOverlap,
     #[error("ECREC address range overflows the lower 32-bit limb")]
     EcrecAddressOverflow,
     #[error("ECREC signature and message hash ranges overlap")]
@@ -1664,12 +1220,6 @@ pub enum ExecutionError {
     DmaChunkTooLarge(u64),
     #[error("DMA memset needs dst == src + {DMA_MEMSET_GAP}; got src {src:#x}, dst {dst:#x}")]
     DmaMemsetBadGap { src: u64, dst: u64 },
-    #[error("Hint address range overflows the lower 32-bit limb")]
-    HintAddressOverflow,
-    #[error("Unknown hint selector: {0}")]
-    HintUnknownSelector(u64),
-    #[error("ECSM scalar multiplication error: {0}")]
-    Ecsm(#[from] ecsm::EcsmError),
     #[error("{0}")]
     Arith256(crate::arith::ArithRefusal),
     #[error("{0}")]
@@ -1758,140 +1308,4 @@ pub fn keccak_f1600(state: &mut [u64; 25]) {
         // ι (iota)
         state[0] ^= rc;
     }
-}
-
-// Six-round BLAKE3 compression, checked against
-// `tooling/blake3-second-source/blake3-oracle/canonical_6round_vectors.json`.
-
-/// The BLAKE3 IV (identical to SHA-256's initial state). `IV[0..4]` seeds
-/// `v[8..12]` of the compression working state.
-pub const BLAKE3_IV: [u32; 8] = [
-    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
-];
-
-/// The BLAKE3 message-schedule permutation, applied between rounds
-/// (`m'[i] = m[MSG_PERMUTATION[i]]`).
-pub const BLAKE3_MSG_PERMUTATION: [usize; 16] =
-    [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
-
-/// Rounds of the internal variant. 6, per the design; standard BLAKE3 is 7.
-pub const BLAKE3_ROUNDS: usize = 6;
-
-/// The BLAKE3 quarter-round G (spec §2.1).
-#[inline]
-fn blake3_g(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
-    v[a] = v[a].wrapping_add(v[b]).wrapping_add(mx);
-    v[d] = (v[d] ^ v[a]).rotate_right(16);
-    v[c] = v[c].wrapping_add(v[d]);
-    v[b] = (v[b] ^ v[c]).rotate_right(12);
-    v[a] = v[a].wrapping_add(v[b]).wrapping_add(my);
-    v[d] = (v[d] ^ v[a]).rotate_right(8);
-    v[c] = v[c].wrapping_add(v[d]);
-    v[b] = (v[b] ^ v[c]).rotate_right(7);
-}
-
-/// The BLAKE3 compression function `f` at 6 rounds (spec §2.2, oracle §2.4).
-///
-/// State init: `v[0..8] = h`, `v[8..12] = IV[0..4]`, `v[12] = t as u32`,
-/// `v[13] = (t >> 32) as u32`, `v[14] = block_len`, `v[15] = flags`. Six
-/// rounds of 8 G-calls (4 columns then 4 diagonals), permuting the message
-/// schedule between rounds (`r < rounds - 1`, i.e. 5 permutes — the trailing
-/// permute is never consumed). Feed-forward: `out[i] = v[i] ^ v[i+8]`,
-/// `out[i+8] = v[i+8] ^ h[i]`. The truncated chaining value is `out[0..8]`.
-pub fn blake3_compress_6round(
-    h: &[u32; 8],
-    m: &[u32; 16],
-    t: u64,
-    block_len: u32,
-    flags: u32,
-) -> [u32; 16] {
-    let mut v: [u32; 16] = [
-        h[0],
-        h[1],
-        h[2],
-        h[3],
-        h[4],
-        h[5],
-        h[6],
-        h[7],
-        BLAKE3_IV[0],
-        BLAKE3_IV[1],
-        BLAKE3_IV[2],
-        BLAKE3_IV[3],
-        t as u32,
-        (t >> 32) as u32,
-        block_len,
-        flags,
-    ];
-
-    let mut m = *m;
-    for r in 0..BLAKE3_ROUNDS {
-        // Mix the columns.
-        blake3_g(&mut v, 0, 4, 8, 12, m[0], m[1]);
-        blake3_g(&mut v, 1, 5, 9, 13, m[2], m[3]);
-        blake3_g(&mut v, 2, 6, 10, 14, m[4], m[5]);
-        blake3_g(&mut v, 3, 7, 11, 15, m[6], m[7]);
-        // Mix the diagonals.
-        blake3_g(&mut v, 0, 5, 10, 15, m[8], m[9]);
-        blake3_g(&mut v, 1, 6, 11, 12, m[10], m[11]);
-        blake3_g(&mut v, 2, 7, 8, 13, m[12], m[13]);
-        blake3_g(&mut v, 3, 4, 9, 14, m[14], m[15]);
-        // Permute between rounds; the permute after the last round is never
-        // consumed (oracle: `r < rounds - 1`).
-        if r < BLAKE3_ROUNDS - 1 {
-            let prev = m;
-            for (i, &p) in BLAKE3_MSG_PERMUTATION.iter().enumerate() {
-                m[i] = prev[p];
-            }
-        }
-    }
-
-    let mut out = [0u32; 16];
-    for i in 0..8 {
-        out[i] = v[i] ^ v[i + 8];
-        out[i + 8] = v[i + 8] ^ h[i];
-    }
-    out
-}
-
-/// One block of a chained absorb: compress `m` into `cv` under the absorb
-/// schedule and return the truncated chaining value.
-///
-/// The schedule — `t = 0`, `block_len = 64` — is the absorb ABI's, applied to
-/// every block of a run. It is the interior shape of `crypto`'s `Blake3Chain`
-/// framing, restated here because `executor` does not depend on `crypto`;
-/// [`blake3_absorb_chain_6round`] is where that restatement is gated.
-pub fn blake3_absorb_step_6round(cv: &[u32; 8], m: &[u32; 16], flags: u32) -> [u32; 8] {
-    let out = blake3_compress_6round(cv, m, 0, BLAKE3_BLOCK_BYTES as u32, flags);
-    let mut next = [0u32; 8];
-    next.copy_from_slice(&out[..8]);
-    next
-}
-
-/// ★ The absorb ecall's semantics, as a pure function over whole blocks.
-///
-/// `first_flags` lands on block 0 and every later block carries `0`. The syscall
-/// handler is this loop reading its blocks out of VM memory, and the prover's
-/// trace builder is this loop again over one row per block — so this is the
-/// single object all three agree on, and the one a parity test can drive.
-///
-/// **This is a second framing and is treated as one.** `crypto`'s `Blake3Chain`
-/// owns the flag schedule (`block_flags`: `CHUNK_START` on the first block,
-/// `CHUNK_END | ROOT` and the true byte count on the last). This function
-/// restates the *interior* of that schedule — full blocks, no flags after the
-/// first — because `executor` cannot call `crypto`. What makes the restatement
-/// safe is not that it looks right: it is that a guest's `Blake3Chain` drives
-/// this for every block but its last, and the parity tests check the composite
-/// against `Blake3Chain` over exhaustive message lengths. A drift in either the
-/// flags or the `block_len` moves the digest and fails those tests.
-pub fn blake3_absorb_chain_6round(
-    cv_in: &[u32; 8],
-    blocks: &[[u32; 16]],
-    first_flags: u32,
-) -> [u32; 8] {
-    let mut cv = *cv_in;
-    for (i, m) in blocks.iter().enumerate() {
-        cv = blake3_absorb_step_6round(&cv, m, if i == 0 { first_flags } else { 0 });
-    }
-    cv
 }

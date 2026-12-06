@@ -17,7 +17,6 @@ use super::{
         RegisterCells, WORD_BYTES, WindowHistory, WordHistory, WordHistoryFinal, cycle_timestamp,
         step_registers,
     },
-    instruction::execution::{BLAKE3_SYSCALL_NUMBER, KECCAK_SYSCALL_NUMBER},
     instruction::{
         decoding::{ArithOp, Comparison, Instruction, LoadStoreWidth},
         execution::{
@@ -1007,11 +1006,7 @@ fn run_kept<K: Keeper, S: RecordSink>(
                 current_pc: pc,
                 next_pc: 0,
                 src1_val: a7,
-                src2_val: match a7 {
-                    64 => regs[11],
-                    n if n == KECCAK_SYSCALL_NUMBER || n == BLAKE3_SYSCALL_NUMBER => regs[10],
-                    _ => 0,
-                },
+                src2_val: if a7 == 64 { regs[11] } else { 0 },
                 dst_val: if a7 == 64 { regs[12] } else { 0 },
             };
             history.before_ecall(memory, &provisional, ts)

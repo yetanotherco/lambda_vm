@@ -274,7 +274,7 @@ enum Commands {
         cycle_budget: Option<u64>,
 
         /// Print the dynamic instruction (cycle) count, plus `Keccak calls` /
-        /// `Ecsm calls` / `Dma calls` (accelerator syscall invocations), and for
+        /// `Ecrec calls` / `Dma calls` (accelerator syscall invocations), and for
         /// DMA the `Dma bytes` copied and the `Dma rows` those copies add to the
         /// trace before its power-of-two padding. One `memcpy` is chunked into
         /// several DMA ecalls, so the byte and row lines, not the call count, are
@@ -1058,13 +1058,10 @@ struct FlamegraphCliOptions {
 /// One tally per [`Accelerator`] variant, printed by `execute --cycles`.
 #[derive(Default)]
 struct AccelCounts {
-    /// KECCAK rows: one per `keccak_permute` call, `⌊len / 136⌋ + 1` per
-    /// Keccak-256 call.
+    /// KECCAK rows: `⌊len / 136⌋ + 1` per Keccak-256 call.
     keccak: u64,
     /// Keccak-256 (buffer) calls; their permutations are counted in `keccak`.
     keccak256: u64,
-    blake3: u64,
-    ecsm: u64,
     ecrec: u64,
     /// SHA-256 compressions: one call each.
     sha256: u64,
@@ -1079,8 +1076,8 @@ struct AccelCounts {
     arith256_div: u64,
     /// bn254 G1 scalar multiplications.
     bn254: u64,
-    /// Bytes copied and DMA table rows those copies consume. Keccak and ECSM
-    /// cost the same per call, so DMA is the only accelerator whose report needs
+    /// Bytes copied and DMA table rows those copies consume. ECREC costs the
+    /// same per call, so DMA is the only accelerator whose report needs
     /// a size next to its count: one `memcpy` becomes as many ecalls as the
     /// guest stub chunks it into, which makes `dma` alone a poor cost proxy.
     dma_bytes: u64,
@@ -1097,15 +1094,12 @@ impl AccelCounts {
     /// reads both ends' residues and a future one may.
     fn tally(&mut self, accelerator: Accelerator, dst_val: u64, rows: u64) {
         match accelerator {
-            Accelerator::Keccak => self.keccak += 1,
             // `rows` is the call's permutation count (the executor logs it in
             // `src2_val`).
             Accelerator::Keccak256 => {
                 self.keccak256 += 1;
                 self.keccak += rows;
             }
-            Accelerator::Blake3 => self.blake3 += 1,
-            Accelerator::Ecsm => self.ecsm += 1,
             Accelerator::Ecrec => self.ecrec += 1,
             Accelerator::Sha256 => self.sha256 += 1,
             Accelerator::Arith256 => self.arith256 += 1,
@@ -1129,7 +1123,7 @@ impl AccelCounts {
 ///
 /// Delegates to the executor's canonical `SyscallNumbers::accelerator()` so the
 /// CLI's counts equal the prover's chip-trigger counts by construction: the
-/// prover sets `ecall_keccak`/`ecall_ecsm` from `f.ecall && log.src1_val ==
+/// prover sets its call flags from `f.ecall && log.src1_val ==
 /// <SYSCALL_NUMBER>`. Here `f.ecall` is the instruction at the log's
 /// `current_pc` being `EcallEbreak`, and `src1_val` carries a7 (the syscall
 /// number) on ECALL logs. (`get_private_input` is a memory-mapped read, not a
@@ -1304,8 +1298,6 @@ fn cmd_execute(
         if let Some(counts) = accel_counts {
             println!("Keccak calls: {}", counts.keccak);
             println!("Keccak256 calls: {}", counts.keccak256);
-            println!("Blake3 calls: {}", counts.blake3);
-            println!("Ecsm calls: {}", counts.ecsm);
             println!("Ecrec calls: {}", counts.ecrec);
             println!("Sha256 calls: {}", counts.sha256);
             println!("Fp381 calls: {}", counts.fp381);
@@ -1562,11 +1554,7 @@ mod tests {
     /// executor's macro generates from the enum, so a new syscall fails the test
     /// until it gets a row here.
     const EXPECTED_ACCELERATORS: &[(SyscallNumbers, Option<Accelerator>)] = &[
-        (SyscallNumbers::KeccakPermute, Some(Accelerator::Keccak)),
         (SyscallNumbers::Keccak256, Some(Accelerator::Keccak256)),
-        (SyscallNumbers::Blake3Compress, Some(Accelerator::Blake3)),
-        (SyscallNumbers::Blake3Absorb, Some(Accelerator::Blake3)),
-        (SyscallNumbers::Ecsm, Some(Accelerator::Ecsm)),
         (SyscallNumbers::Ecrec, Some(Accelerator::Ecrec)),
         (SyscallNumbers::Sha256, Some(Accelerator::Sha256)),
         (SyscallNumbers::Arith256, Some(Accelerator::Arith256)),
@@ -1586,10 +1574,6 @@ mod tests {
         (SyscallNumbers::Panic, None),
         (SyscallNumbers::Commit, None),
         (SyscallNumbers::Halt, None),
-        // `hint` drives its own HINT table, but the executor maps it to no
-        // `Accelerator`: the ecall adds no correctness constraint, so there is no
-        // accelerated work to attribute. `execute --cycles` reports no hint line.
-        (SyscallNumbers::Hint, None),
     ];
 
     // `accelerator_of` must match the prover's `CpuOperation::from_log`: count an
@@ -1641,8 +1625,6 @@ mod tests {
             assert_eq!(
                 counts.keccak
                     + counts.keccak256
-                    + counts.blake3
-                    + counts.ecsm
                     + counts.ecrec
                     + counts.sha256
                     + counts.dma
@@ -1658,10 +1640,7 @@ mod tests {
                 "{accelerator:?} must increment exactly one counter"
             );
             let expected = match accelerator {
-                Accelerator::Keccak => counts.keccak,
                 Accelerator::Keccak256 => counts.keccak256,
-                Accelerator::Blake3 => counts.blake3,
-                Accelerator::Ecsm => counts.ecsm,
                 Accelerator::Ecrec => counts.ecrec,
                 Accelerator::Sha256 => counts.sha256,
                 Accelerator::Fp381 => counts.fp381,
@@ -1702,8 +1681,8 @@ mod tests {
 
         // The other accelerators must leave the DMA size lines alone.
         let mut others = AccelCounts::default();
-        others.tally(Accelerator::Keccak, 200, 0);
-        others.tally(Accelerator::Ecsm, 32, 0);
+        others.tally(Accelerator::Keccak256, 200, 2);
+        others.tally(Accelerator::Ecrec, 72, 0);
         assert_eq!((others.dma, others.dma_bytes, others.dma_rows), (0, 0, 0));
     }
 }

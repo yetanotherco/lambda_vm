@@ -270,9 +270,9 @@ pub struct WindowedTraceBuilder<'a> {
     /// [`Self::keccak_rnd_chunks_at_finish`]: rows per KECCAK_RND table `finish`
     /// builds, 0 for one table.
     finish_keccak_rnd_rows: usize,
-    /// [`Self::cuts_at_finish`]: rows per KECCAK, ECSM, ECDAS and COPY table
+    /// [`Self::cuts_at_finish`]: rows per KECCAK, ECDAS and COPY table
     /// `finish` builds, 0 for one table each.
-    finish_cut_rows: (usize, usize, usize, usize),
+    finish_cut_rows: (usize, usize, usize),
     /// [`Self::pack_finished_tables`].
     pack_finished: bool,
     /// [`Self::generate_packed`].
@@ -609,7 +609,7 @@ impl<'a> WindowedTraceBuilder<'a> {
             kept: None,
             lean,
             finish_keccak_rnd_rows: 0,
-            finish_cut_rows: (0, 0, 0, 0),
+            finish_cut_rows: (0, 0, 0),
             pack_finished: false,
             gpack: false,
             cut_padding: CutPadding::LastTable,
@@ -969,8 +969,8 @@ impl<'a> WindowedTraceBuilder<'a> {
         Ok(self)
     }
 
-    /// `finish` builds KECCAK, ECSM, ECDAS and COPY as the tables of `keccak`,
-    /// `ecsm`, `ecdas` and `copy` rows the block's split makes of each whole
+    /// `finish` builds KECCAK, ECDAS and COPY as the tables of `keccak`,
+    /// `ecdas` and `copy` rows the block's split makes of each whole
     /// table — each cut
     /// built from the ops that reach it, and packed as it is built with
     /// [`Self::pack_finished_tables`] — instead of one wide table each that the
@@ -980,29 +980,23 @@ impl<'a> WindowedTraceBuilder<'a> {
     pub fn cuts_at_finish(
         mut self,
         keccak: usize,
-        ecsm: usize,
         ecdas: usize,
         copy: usize,
     ) -> Result<Self, Error> {
-        for (name, rows) in [
-            ("KECCAK", keccak),
-            ("ECSM", ecsm),
-            ("ECDAS", ecdas),
-            ("COPY", copy),
-        ] {
+        for (name, rows) in [("KECCAK", keccak), ("ECDAS", ecdas), ("COPY", copy)] {
             if !rows.is_power_of_two() {
                 return Err(Error::Prover(format!(
                     "{name} cut at {rows} rows: a power of two is needed"
                 )));
             }
         }
-        self.finish_cut_rows = (keccak, ecsm, ecdas, copy);
+        self.finish_cut_rows = (keccak, ecdas, copy);
         Ok(self)
     }
 
     /// `finish` packs each table it builds at the bytes its columns need as soon
     /// as the table is generated ([`StreamSkip::pack`]), so it never holds its
-    /// tables at eight bytes a cell; the words are the same. KECCAK, ECSM and
+    /// tables at eight bytes a cell; the words are the same. KECCAK and
     /// ECDAS stay wide (a block cuts them afterwards). The streamed chunks are
     /// the caller's.
     pub fn pack_finished_tables(mut self) -> Self {
@@ -1816,7 +1810,7 @@ impl<'a> WindowedTraceBuilder<'a> {
         } else {
             emitted
         };
-        let (keccak_rows, ecsm_rows, ecdas_rows, copy_rows) = finish_cut_rows;
+        let (keccak_rows, ecdas_rows, copy_rows) = finish_cut_rows;
         let emitted = StreamSkip {
             pack: pack_finished,
             gpack: pack_finished && gpack,
@@ -1824,7 +1818,6 @@ impl<'a> WindowedTraceBuilder<'a> {
             #[cfg(test)]
             card_fill_fault,
             keccak_rows,
-            ecsm_rows,
             ecdas_rows,
             copy_rows,
             cut_padding,
@@ -2392,19 +2385,15 @@ impl WalkedWindow {
         let w = &self.walk;
         let _ = write!(
             d,
-            "{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
+            "{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
             self.cpu_ops,
             w.memw.register_rows,
             w.lt_ops,
             w.shift_ops,
             w.cpu_side,
             w.keccak_ops,
-            w.blake3_ops,
-            w.blake3_absorb_ops,
             w.cpu32_ops,
-            w.ecsm_ops,
             w.ecdas_ops,
-            w.hint_ops,
             w.ecrec_ops,
             w.word_rows,
         );
@@ -4234,13 +4223,9 @@ struct Kept {
 pub(super) struct KeptRest {
     bitwise_ops: BlockVec<super::BitwiseOperation>,
     keccak_ops: BlockVec<super::keccak::KeccakOperation>,
-    blake3_ops: BlockVec<super::Blake3Operation>,
-    blake3_absorb_ops: BlockVec<super::blake3::Blake3AbsorbOperation>,
     cpu32_ops: BlockVec<super::cpu32::Cpu32Operation>,
-    ecsm_ops: BlockVec<super::ecsm::EcsmOperation>,
     /// Held compact (their carries in 16 bits), widened as each is read.
     ecdas_ops: BlockVec<super::ecdas::CompactEcdasOp>,
-    hint_ops: BlockVec<super::hint::HintOperation>,
     ecrec_ops: BlockVec<super::ecrec::EcrecOperation>,
 }
 
@@ -4257,12 +4242,8 @@ impl KeptRest {
         Self {
             bitwise_ops: list(usize::MAX),
             keccak_ops: list(usize::MAX),
-            blake3_ops: list(usize::MAX),
-            blake3_absorb_ops: list(usize::MAX),
             cpu32_ops: list(m.cpu32),
-            ecsm_ops: list(usize::MAX),
             ecdas_ops: BlockVec::new(ECDAS_BLOCK_ROWS),
-            hint_ops: list(usize::MAX),
             ecrec_ops: list(usize::MAX),
         }
     }
@@ -4273,36 +4254,23 @@ impl KeptRest {
         Self {
             bitwise_ops: BlockVec::from_vec(std::mem::take(&mut walk.bitwise_ops)),
             keccak_ops: BlockVec::from_vec(std::mem::take(&mut walk.keccak_ops)),
-            blake3_ops: BlockVec::from_vec(std::mem::take(&mut walk.blake3_ops)),
-            blake3_absorb_ops: BlockVec::from_vec(std::mem::take(&mut walk.blake3_absorb_ops)),
             cpu32_ops: BlockVec::from_vec(std::mem::take(&mut walk.cpu32_ops)),
-            ecsm_ops: BlockVec::from_vec(std::mem::take(&mut walk.ecsm_ops)),
             ecdas_ops: BlockVec::from_vec(
                 walk.ecdas_ops
                     .iter()
                     .map(super::ecdas::CompactEcdasOp::from_op)
                     .collect(),
             ),
-            hint_ops: BlockVec::from_vec(std::mem::take(&mut walk.hint_ops)),
             ecrec_ops: BlockVec::from_vec(std::mem::take(&mut walk.ecrec_ops)),
         }
     }
 
-    /// Each list's (name, heap bytes, largest single allocation). ECSM's
+    /// Each list's (name, heap bytes, largest single allocation). ECREC's
     /// counts the steps' buffer each op's witness owns as well.
-    fn sizes(&self) -> [(&'static str, usize, usize); 9] {
+    fn sizes(&self) -> [(&'static str, usize, usize); 5] {
         fn of<T>(name: &'static str, list: &BlockVec<T>) -> (&'static str, usize, usize) {
             (name, list.heap_bytes(), list.largest_bytes())
         }
-        let ecsm = {
-            let (name, bytes, largest) = of("ecsm", &self.ecsm_ops);
-            let (steps, most) = self
-                .ecsm_ops
-                .iter()
-                .map(super::ecsm::EcsmOperation::steps_heap_bytes)
-                .fold((0, 0), |(sum, most), b| (sum + b, most.max(b)));
-            (name, bytes + steps, largest.max(most))
-        };
         let ecrec = {
             let (name, bytes, largest) = of("ecrec", &self.ecrec_ops);
             let (steps, most) = self
@@ -4315,12 +4283,8 @@ impl KeptRest {
         [
             of("bitwise", &self.bitwise_ops),
             of("keccak", &self.keccak_ops),
-            of("blake3", &self.blake3_ops),
-            of("blake3_absorb", &self.blake3_absorb_ops),
             of("cpu32", &self.cpu32_ops),
-            ecsm,
             of("ecdas", &self.ecdas_ops),
-            of("hint", &self.hint_ops),
             ecrec,
         ]
     }
@@ -4487,12 +4451,8 @@ impl Kept {
             shift_ops,
             bitwise_ops,
             keccak_ops,
-            blake3_ops,
-            blake3_absorb_ops,
             cpu32_ops,
-            ecsm_ops,
             ecdas_ops,
-            hint_ops,
             ecrec_ops,
             cpu_side,
             word_rows,
@@ -4521,13 +4481,9 @@ impl Kept {
         let rest = &mut self.rest;
         rest.bitwise_ops.extend(bitwise_ops);
         rest.keccak_ops.extend(keccak_ops);
-        rest.blake3_ops.extend(blake3_ops);
-        rest.blake3_absorb_ops.extend(blake3_absorb_ops);
         rest.cpu32_ops.extend(cpu32_ops);
-        rest.ecsm_ops.extend(ecsm_ops);
         rest.ecdas_ops
             .extend(ecdas_ops.iter().map(super::ecdas::CompactEcdasOp::from_op));
-        rest.hint_ops.extend(hint_ops);
         rest.ecrec_ops.extend(ecrec_ops);
     }
 
@@ -5300,12 +5256,8 @@ fn concatenate(
     let mut shift = Vec::with_capacity(n);
     let mut bitwise = Vec::with_capacity(n);
     let mut keccak = Vec::with_capacity(n);
-    let mut blake3 = Vec::with_capacity(n);
-    let mut blake3_absorb = Vec::with_capacity(n);
     let mut cpu32 = Vec::with_capacity(n);
-    let mut ecsm = Vec::with_capacity(n);
     let mut ecdas = Vec::with_capacity(n);
-    let mut hint = Vec::with_capacity(n);
     let mut ecrec = Vec::with_capacity(n);
     let mut cpu_side = Vec::with_capacity(n);
     let mut word_rows = Vec::with_capacity(n);
@@ -5318,12 +5270,8 @@ fn concatenate(
         shift.push(walk.shift_ops);
         bitwise.push(walk.bitwise_ops);
         keccak.push(walk.keccak_ops);
-        blake3.push(walk.blake3_ops);
-        blake3_absorb.push(walk.blake3_absorb_ops);
         cpu32.push(walk.cpu32_ops);
-        ecsm.push(walk.ecsm_ops);
         ecdas.push(walk.ecdas_ops);
-        hint.push(walk.hint_ops);
         ecrec.push(walk.ecrec_ops);
     }
     let ((cpu, register_rows), (bitwise, (lt, shift))) = join(
@@ -5346,12 +5294,8 @@ fn concatenate(
         shift_ops: shift,
         bitwise_ops: bitwise,
         keccak_ops: cat(keccak),
-        blake3_ops: cat(blake3),
-        blake3_absorb_ops: cat(blake3_absorb),
         cpu32_ops: cat(cpu32),
-        ecsm_ops: cat(ecsm),
         ecdas_ops: cat(ecdas),
-        hint_ops: cat(hint),
         ecrec_ops: cat(ecrec),
     };
     (cpu, walk)
@@ -6018,12 +5962,8 @@ fn assemble(
     let KeptRest {
         bitwise_ops,
         keccak_ops,
-        blake3_ops,
-        blake3_absorb_ops,
         cpu32_ops,
-        ecsm_ops,
         ecdas_ops,
-        hint_ops,
         ecrec_ops,
     } = rest;
     let MemwBuckets {
@@ -6081,14 +6021,10 @@ fn assemble(
         mul_ops,
         dvrm_ops,
         keccak_ops,
-        blake3_ops,
-        blake3_absorb_ops,
         eq_ops,
         bytewise_ops,
         cpu32_ops,
-        ecsm_ops,
         ecdas_ops,
-        hint_ops,
         ecrec_ops,
         word_rows,
     })
@@ -6441,43 +6377,6 @@ mod walk_cuts_tests;
 
 #[cfg(test)]
 mod tail_tests;
-
-#[cfg(all(test, feature = "parallel"))]
-mod block_tests {
-    /// The kept ECSM ops' size counts the steps' buffer each witness owns, so
-    /// the memory log names it.
-    #[test]
-    fn the_kept_ecsm_size_counts_the_witness_steps() {
-        let mut gx = [
-            0x79, 0xBE, 0x66, 0x7E, 0xF9, 0xDC, 0xBB, 0xAC, 0x55, 0xA0, 0x62, 0x95, 0xCE, 0x87,
-            0x0B, 0x07, 0x02, 0x9B, 0xFC, 0xDB, 0x2D, 0xCE, 0x28, 0xD9, 0x59, 0xF2, 0x81, 0x5B,
-            0x16, 0xF8, 0x17, 0x98,
-        ];
-        gx.reverse();
-        let mut k = [0u8; 32];
-        k[..8].copy_from_slice(&1_000_003u64.to_le_bytes());
-        let witness = ::ecsm::compute_witness(&k, &gx).expect("a valid scalar and point");
-        let mut rest = super::KeptRest::new(&crate::tables::MaxRowsConfig::default());
-        let op = crate::tables::ecsm::EcsmOperation {
-            timestamp: 7,
-            addr_xg: 0x2000,
-            addr_k: 0x3000,
-            addr_xr: 0x1000,
-            witness,
-        };
-        let kept = op.clone();
-        let steps = kept.witness.steps.capacity() * std::mem::size_of::<::ecsm::EcdasStep>();
-        assert!(steps > 0);
-        rest.ecsm_ops.push(kept);
-        let mut bare = op;
-        bare.witness.steps = Vec::new();
-        rest.ecsm_ops.push(bare);
-        let (name, bytes, largest) = rest.sizes()[5];
-        assert_eq!(name, "ecsm");
-        assert_eq!(bytes, rest.ecsm_ops.heap_bytes() + steps);
-        assert_eq!(largest, rest.ecsm_ops.largest_bytes().max(steps));
-    }
-}
 
 /// A measurement, never a byte of the proof: when each KECCAK_RND table of the
 /// run's cut (`rows` rows, 24 an operation) has all its operations, as the

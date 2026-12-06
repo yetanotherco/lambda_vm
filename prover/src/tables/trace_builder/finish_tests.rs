@@ -63,7 +63,7 @@ pub(super) fn main_words_match(a: &Table, b: &Table) -> bool {
 
 /// The tables outside BITWISE, named, and what the statement reads off the build.
 pub(super) fn contents_without_bitwise(t: &Traces) -> Vec<(String, String)> {
-    let lists: [(&str, &[Table]); 17] = [
+    let lists: [(&str, &[Table]); 15] = [
         ("CPU", &t.cpus),
         ("MEMW_R", &t.memw_registers),
         ("SHIFT", &t.shifts),
@@ -71,9 +71,7 @@ pub(super) fn contents_without_bitwise(t: &Traces) -> Vec<(String, String)> {
         ("COPY", &t.copies),
         ("KECCAK", &t.keccaks),
         ("KECCAK_RND", &t.keccak_rnds),
-        ("ECSM", &t.ecsms),
         ("ECDAS", &t.ecdases),
-        ("HINT", &t.hints),
         ("PAGE", &t.pages),
         ("LT", &t.lts),
         ("MUL", &t.muls),
@@ -107,7 +105,6 @@ pub(super) fn contents_without_bitwise(t: &Traces) -> Vec<(String, String)> {
         ("REGISTER", &t.register),
         ("HALT", &t.halt),
         ("KECCAK_RC", &t.keccak_rc),
-        ("BLAKE3", &t.blake3),
     ] {
         let (cols, rows, words) = shape_and_words(table);
         out.push((
@@ -119,7 +116,6 @@ pub(super) fn contents_without_bitwise(t: &Traces) -> Vec<(String, String)> {
         "public output".into(),
         format!("{:?}", t.public_output_bytes),
     ));
-    out.push(("blake3 ops".into(), t.num_blake3_ops.to_string()));
     out.push(("counts".into(), format!("{:?}", t.table_counts())));
     out.push((
         "runtime pages".into(),

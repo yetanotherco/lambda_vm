@@ -56,11 +56,9 @@ pub(crate) fn vm_airs() -> Vec<(VmAir, &'static str)> {
         (Box::new(create_dvrm_air(&opts)), "DVRM"),
         (Box::new(create_branch_air(&opts)), "BRANCH"),
         (Box::new(create_halt_air(&opts)), "HALT"),
-        (Box::new(create_hint_air(&opts)), "HINT"),
         (Box::new(create_register_air(&opts, 0)), "REGISTER"),
         (Box::new(create_keccak_rnd_air(&opts)), "KECCAK_RND"),
         (Box::new(create_keccak_rc_air(&opts)), "KECCAK_RC"),
-        (Box::new(create_ecsm_air(&opts)), "ECSM"),
         (Box::new(create_ecdas_air(&opts)), "ECDAS"),
     ]
 }
@@ -138,7 +136,7 @@ fn batch_of(
 
 /// ★ Host parity, every VM table: each zerocheck batch on demand is the same
 /// polynomial as today's at random points, and holds no more values a thread.
-/// The three big batches — and only they — are over the gate, and on demand
+/// The two big batches — and only they — are over the gate, and on demand
 /// every one of them falls under it: a first round of at least 64 k threads.
 /// The byte gate's EQ fixture is not big, so it keeps today's program.
 #[test]
@@ -178,10 +176,10 @@ fn every_vm_batch_on_demand_is_the_same_program() {
             big.push(label);
         }
     }
-    assert_eq!(big, ["KECCAK_RND", "ECSM", "ECDAS"], "the big batches");
+    assert_eq!(big, ["KECCAK_RND", "ECDAS"], "the big batches");
 }
 
-/// ★ Device parity, every big batch — the VM's three, found
+/// ★ Device parity, every big batch — the VM's two, found
 /// by the gate: on the card, the program on demand — its slot file sized for
 /// every node from the first round — gives today's round sums, round by round
 /// from a 2^14 cube (whose first round is past KECCAK_RND's 8,096-thread
@@ -293,5 +291,5 @@ fn every_big_batch_rounds_the_same_on_demand_on_the_card() {
             thread_ceiling(demand.num_slots),
         );
     }
-    assert_eq!(big, ["KECCAK_RND", "ECSM", "ECDAS"], "the big batches");
+    assert_eq!(big, ["KECCAK_RND", "ECDAS"], "the big batches");
 }

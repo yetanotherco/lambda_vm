@@ -1,4 +1,4 @@
-//! ECDAS proves one double or add in the scalar multiplication. ECSM seeds and drains the Ecdas
+//! ECDAS proves one double or add in the scalar multiplication. ECREC seeds and drains the Ecdas
 //! chain, which carries the accumulator, base point, round and operation flag. The Bit lookup
 //! supplies the scalar bit for a following add. The three carry relations bind the slope and
 //! output coordinates to the selected operation.
@@ -13,12 +13,15 @@ use stark::trace::TraceTable;
 
 use super::gpack::{TraceForm, WidthHint, generate_main};
 use super::types::{BusId, FE, GoldilocksExtension, GoldilocksField, VmTable};
-use crate::tables::ecsm::ecdas_tuple;
 use ecsm::{EcdasStep, P_BYTES};
 
 pub(crate) use ecsm::R_BYTES;
 
 // Bias signed convolution carries into IsHalfword [0, 2^16); see spec ecsm.typ "Carry offsets" (@ecsm-limb_carry).
+// The convolution carries' offsets of the ECDAS bus's senders, biasing signed
+// carries into IsHalfword `[0, 2^16)`.
+pub(crate) const CARRY_OFFSET_X2: i64 = 8160;
+pub(crate) const CARRY_OFFSET_YG: i64 = 16319;
 pub(crate) const CARRY_OFFSET_LAMBDA: i64 = 32636;
 pub(crate) const CARRY_OFFSET_XR: i64 = 8161;
 pub(crate) const CARRY_OFFSET_YR: i64 = 16320;
@@ -355,6 +358,38 @@ pub(crate) fn widen(row: &CompactEcdasOp) -> Cow<'_, EcdasOperation> {
 // =========================================================================
 // Bus interactions
 // =========================================================================
+
+/// The 32 bytes of a U256BL coordinate as bus elements (the ECDAS bus's shape).
+pub fn point_coord_busvalues(col: usize) -> Vec<BusValue> {
+    (0..32).map(|b| packed(col + b)).collect()
+}
+
+/// Builds the ECDAS bus tuple `[id, ts_lo, ts_hi, accX(32), accY(32), genX(32), genY(32),
+/// round, op]`. `id` is the curve identifier (0 = secp256k1). Shared so every sender and
+/// the ECDAS receiver pack it identically.
+#[allow(clippy::too_many_arguments)]
+pub fn ecdas_tuple(
+    acc_x: usize,
+    acc_y: usize,
+    gen_x: usize,
+    gen_y: usize,
+    round: BusValue,
+    op: BusValue,
+    ts_lo: BusValue,
+    ts_hi: BusValue,
+) -> Vec<BusValue> {
+    let mut v = Vec::with_capacity(1 + 2 + 4 * 32 + 2);
+    v.push(BusValue::constant(0)); // id = 0 (secp256k1)
+    v.push(ts_lo);
+    v.push(ts_hi);
+    v.extend(point_coord_busvalues(acc_x));
+    v.extend(point_coord_busvalues(acc_y));
+    v.extend(point_coord_busvalues(gen_x));
+    v.extend(point_coord_busvalues(gen_y));
+    v.push(round);
+    v.push(op);
+    v
+}
 
 fn packed(col: usize) -> BusValue {
     BusValue::Packed {

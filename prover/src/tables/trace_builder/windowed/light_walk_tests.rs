@@ -127,7 +127,7 @@ fn walked(
 }
 
 /// Every list a walked window emits, as text.
-pub(super) fn lists(w: &WalkedWindow) -> [(&'static str, String); 15] {
+pub(super) fn lists(w: &WalkedWindow) -> [(&'static str, String); 11] {
     let l = &w.walk;
     [
         ("CPU", dbg(&w.cpu_ops)),
@@ -138,12 +138,8 @@ pub(super) fn lists(w: &WalkedWindow) -> [(&'static str, String); 15] {
         ("side records", dbg(&l.cpu_side)),
         ("in-walk lookups", dbg(&l.bitwise_ops)),
         ("KECCAK", dbg(&l.keccak_ops)),
-        ("BLAKE3", dbg(&l.blake3_ops)),
-        ("BLAKE3 absorb", dbg(&l.blake3_absorb_ops)),
         ("CPU32", dbg(&l.cpu32_ops)),
-        ("ECSM", dbg(&l.ecsm_ops)),
         ("ECDAS", dbg(&l.ecdas_ops)),
-        ("HINT", dbg(&l.hint_ops)),
         ("word rows", dbg(&l.word_rows)),
     ]
 }

@@ -824,7 +824,6 @@ pub(crate) fn options(drop_levels: usize) -> BlockOptions {
         keccak_rnd_rows_log2: 16,
         ecdas_rows_log2: block_whir::BLOCK_ECDAS_ROWS_LOG2,
         keccak_rows_log2: block_whir::BLOCK_KECCAK_ROWS_LOG2,
-        ecsm_rows_log2: block_whir::BLOCK_ECSM_ROWS_LOG2,
         copy_rows_log2: block_whir::BLOCK_COPY_ROWS_LOG2,
         drop_levels: multilinear::whir_commit::TreeDrop::uniform(drop_levels),
         window_log2: Some(crate::block_whir::BLOCK_WINDOW_LOG2),

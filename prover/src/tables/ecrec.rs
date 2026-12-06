@@ -22,7 +22,7 @@
 //!   `s·w − u2 − qu·N = 0`, with `u1, u2` as 256 bit columns each, `u1, u2 < N`,
 //!   `u2 ≠ 0`, and `Z0` exactly "`u1 = 0`" (the `Zero` lookup of `u1`'s bytes
 //!   returns it);
-//! - `R = (r, yR)` on the curve (ECSM's two relations on `(r, yR)`), `yR < p`, and
+//! - `R = (r, yR)` on the curve (two convolution relations on `(r, yR)`), `yR < p`, and
 //!   `yR[0] = 2·H + PAR` with `PAR` the `x13` value: the requested root;
 //! - `B = u2·R` through the `Ecdas`/`Bit` chain keyed at `TS + 1` (ECDAS
 //!   unchanged), and unless `Z0`, `A = u1·G` through the chain keyed at `TS`;
@@ -40,7 +40,7 @@
 //!
 //! Under `NQR` (`NQR·(1 − MU + OK) = 0`: only on a written row that did not
 //! compute the key) the row proves that `r` is no curve point's x:
-//! ECSM's two relations on `(r, yR)` with two signs switched, `r² + x2 − q0·p =
+//! the two relations on `(r, yR)` with two signs switched, `r² + x2 − q0·p =
 //! 0` and `yR² + p² − r·x2 + 7 − q1·p = 0`, so `yR² ≡ −(r³ + 7)`. p is 3 mod 4,
 //! so −1 is no square, and `r³ + 7` is never 0 (no point has y = 0: the group
 //! has odd order); so `−(r³ + 7)` is a square exactly when `r³ + 7` is not.
@@ -51,7 +51,7 @@
 //! column is `4·(i + 1)`, and each CPU table adds its base `4·S_k`, four times the
 //! rows of the tables before it (`cpu::timestamp_bases`, computed by the verifier
 //! from the heights). So `TS`, `TS + 1` and `TS + 2` never meet another call's keys
-//! on the two buses only ECSM, ECDAS and ECREC use (the offsets are tied to the
+//! on the two buses only ECDAS and ECREC use (the offsets are tied to the
 //! stride by a compile-time check below).
 //!
 //! The witness is `ecsm::compute_ecrec_witness`; padding rows are all zero.
@@ -60,8 +60,8 @@ use executor::vm::instruction::execution::ECREC_SYSCALL_NUMBER;
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity, Packing};
 use stark::trace::TraceTable;
 
+use super::ecdas::{CARRY_OFFSET_X2, CARRY_OFFSET_YG, point_coord_busvalues};
 use super::ecdas::{CompactEcdasOp, EcdasOperation};
-use super::ecsm::{CARRY_OFFSET_X2, CARRY_OFFSET_YG, point_coord_busvalues};
 use super::gpack::{TraceForm, WidthHint, generate_main};
 use super::types::{BusId, FE, GoldilocksExtension, GoldilocksField, VmTable};
 use crate::constraints::templates::INV_SHIFT_32;
@@ -864,7 +864,7 @@ fn be_byte(col: usize, m: usize) -> BusValue {
 }
 
 /// The `Ecdas` tuple `[0, ts_lo, ts_hi, acc_x, acc_y, gen_x, gen_y, round, op]` with
-/// any bus values (ECSM's [`super::ecsm::ecdas_tuple`] takes columns only).
+/// any bus values ([`super::ecdas::ecdas_tuple`] takes columns only).
 #[allow(clippy::too_many_arguments)]
 fn ecdas_tuple(
     acc_x: Vec<BusValue>,
@@ -877,7 +877,7 @@ fn ecdas_tuple(
     ts_hi: BusValue,
 ) -> Vec<BusValue> {
     let mut v = Vec::with_capacity(1 + 2 + 4 * 32 + 2);
-    v.push(BusValue::constant(0)); // curve id 0 = secp256k1, as ECSM and ECDAS
+    v.push(BusValue::constant(0)); // curve id 0 = secp256k1, as ECDAS
     v.push(ts_lo);
     v.push(ts_hi);
     v.extend(acc_x);
@@ -1284,7 +1284,7 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
 
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
 
-/// The `< m` checks, as ECSM's overflow chains: `m + sub = v + 2^256` with a carry out.
+/// The `< m` checks, as overflow chains: `m + sub = v + 2^256` with a carry out.
 /// Each is load-bearing (`tests::ecrec_tests::*_is_refused_only_by_its_bound`).
 #[derive(Clone, Copy, Debug)]
 pub enum Bound {

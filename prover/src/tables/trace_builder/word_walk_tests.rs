@@ -604,68 +604,40 @@ fn a_run_copying_across_two_to_the_32_carries_its_keys() {
 
 /// ★ The word format proves no syscall but the halt, the COPY chip's,
 /// keccak256, ECREC, SHA-256, arithmetic, the field calls and the bn254
-/// multiplication yet: every test program that permutes a Keccak state,
-/// compresses or absorbs with BLAKE3, multiplies a curve point (ECSM) or asks
-/// for a hint is refused by the walk, with this exact text naming its first
-/// such syscall, before any table is built (refused, not mis-proved).
+/// multiplication: an ECALL of any other number in a log (the retired Keccak
+/// permutation, BLAKE3 compress and absorb, ECSM and HINT numbers, which the
+/// executor refuses as unknown, or any other) is refused by the walk with this
+/// exact text naming it, before any table is built (refused, not mis-proved).
 ///
-/// Mutation: a refused syscall let through `refuse_syscall` fails its row
-/// (the run builds, or is refused elsewhere with another text).
+/// Mutation: a number let through `refuse_syscall` fails its row.
 #[test]
-fn every_program_calling_a_refused_chip_is_refused_by_the_word_walk() {
-    use super::windowed::WindowedTraceBuilder;
-    use executor::vm::instruction::execution::SyscallNumbers;
+fn every_ecall_the_word_format_has_no_table_for_is_refused_by_the_walk() {
+    use crate::tables::cpu::{CpuOp, CpuOperation};
+    use crate::tables::types::DecodeEntry;
     const HEAD: &str = "the word memory format proves no syscall but the halt, the COPY chip's, \
                         keccak256, ECREC, SHA-256, arithmetic, the field calls and the bn254 \
-                        multiplication yet: syscall ";
-    const TAIL: &str =
-        "; HINT, ECSM, BLAKE3 and Keccak permutation calls are not provable by this build";
-    let programs = [
-        ("test_keccak", SyscallNumbers::KeccakPermute),
-        ("test_keccak_multi", SyscallNumbers::KeccakPermute),
-        ("test_keccak_64k", SyscallNumbers::KeccakPermute),
-        ("test_ecsm", SyscallNumbers::Ecsm),
-        ("test_ecsm_multi", SyscallNumbers::Ecsm),
-        ("test_ecsm_split", SyscallNumbers::Ecsm),
-        ("test_blake3", SyscallNumbers::Blake3Compress),
-        ("test_blake3_absorb", SyscallNumbers::Blake3Absorb),
-        ("hint_min", SyscallNumbers::Hint),
-    ];
-    for (name, syscall) in programs {
-        let (program, logs) = if name == "hint_min" {
-            run_rust(name)
-        } else {
-            run(name)
+                        multiplication: syscall ";
+    let mut decode = DecodeEntry::default();
+    decode.fields.ecall = true;
+    for number in [
+        -2i64 as u64,
+        -3i64 as u64,
+        -4i64 as u64,
+        -11i64 as u64,
+        -32i64 as u64,
+        0x1234,
+    ] {
+        let op = CpuOperation {
+            timestamp: 77,
+            rv1: number,
+            ..Default::default()
         };
-        let mut builder = WindowedTraceBuilder::new(&program, &[], &MaxRowsConfig::small())
-            .expect("the builder")
-            .register_format(RegisterFormat::InRow)
-            .expect("before any window");
-        let body = logs.len() - 1;
-        let mut refused = None;
-        for w in logs[..body].chunks(1000) {
-            if let Err(e) = builder.push(w) {
-                refused = Some(e);
-                break;
+        match super::word_walk::refuse_syscall(CpuOp::new(&decode, &op)) {
+            Err(crate::Error::Prover(why)) => {
+                assert_eq!(why, format!("{HEAD}{number:#x} at timestamp 77"))
             }
+            other => panic!("{number:#x}: not refused by the walk: {other:?}"),
         }
-        let refused = match refused {
-            Some(e) => Err(e),
-            None => builder.finish(&logs[body..]).map(|_| ()),
-        };
-        let why = match &refused {
-            Err(crate::Error::Prover(why)) => why.as_str(),
-            other => panic!("{name}: not refused by the walk: {other:?}"),
-        };
-        let at = format!("{HEAD}{:#x} at timestamp ", syscall.raw());
-        let stamp = why
-            .strip_prefix(at.as_str())
-            .and_then(|rest| rest.strip_suffix(TAIL))
-            .unwrap_or_else(|| panic!("{name}: {why}"));
-        assert!(
-            !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit()),
-            "{name}: {why}"
-        );
     }
 }
 

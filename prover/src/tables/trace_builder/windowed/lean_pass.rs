@@ -7,7 +7,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use executor::vm::instruction::execution::{BLAKE3_ABSORB_CV_OUT_DWORD, BLAKE3_BLOCK_BYTES};
 use executor::vm::logs::Log;
 use executor::vm::memory::MemorySnapshot;
 use rayon::prelude::*;
@@ -390,11 +389,6 @@ fn ecall(memory: &mut impl Accesses, regs: &mut Registers, op: CpuOp<'_>, ts: u6
             }
         }
     }
-    if op.ecall_keccak() {
-        let state = op.keccak_state_addr();
-        regs.write(10, state, ts);
-        memory.access(state, 200, Some(ts));
-    }
     // Keccak-256 of a buffer (`collect_keccak256_ops`): x10, x11 and x12 read back
     // at T, every input byte read at T, the 32-byte digest written at T + 1.
     if op.ecall_keccak256() {
@@ -409,45 +403,6 @@ fn ecall(memory: &mut impl Accesses, regs: &mut Registers, op: CpuOp<'_>, ts: u6
         memory.access(ptr, len as usize, Some(ts));
         for i in 0..4u64 {
             memory.access(out.wrapping_add(8 * i), 8, Some(ts + 1));
-        }
-    }
-    if op.ecall_blake3() {
-        let state = op.blake3_state_addr();
-        regs.write(10, state, ts);
-        memory.access(state, 176, Some(ts));
-    }
-    if op.ecall_blake3_absorb() {
-        let (ctrl, msg) = (regs.value(10), regs.value(11));
-        let (blocks, first_flags) = (regs.value(12), regs.value(13));
-        for (reg, value) in [(10u8, ctrl), (11, msg), (12, blocks), (13, first_flags)] {
-            regs.write(reg, value, ts);
-        }
-        memory.access(ctrl, 32, Some(ts));
-        for b in 0..blocks {
-            memory.access(
-                msg.wrapping_add(b.wrapping_mul(BLAKE3_BLOCK_BYTES)),
-                64,
-                Some(ts),
-            );
-        }
-        memory.access(
-            ctrl.wrapping_add(BLAKE3_ABSORB_CV_OUT_DWORD * 8),
-            32,
-            Some(ts),
-        );
-    }
-    if op.ecall_ecsm() {
-        let (xr, xg, k) = (regs.value(10), regs.value(11), regs.value(12));
-        for i in 0..32u64 {
-            memory.access(xg.wrapping_add(i), 1, None);
-            memory.access(k.wrapping_add(i), 1, None);
-        }
-        for (reg, address, at) in [(11u8, xg, ts), (12, k, ts + 1), (10, xr, ts + 2)] {
-            let value = regs.value(reg);
-            regs.write(reg, value, at);
-            for i in 0..4u64 {
-                memory.access(address.wrapping_add(8 * i), 8, Some(at));
-            }
         }
     }
     if op.ecall_ecrec() {
@@ -530,16 +485,6 @@ fn ecall(memory: &mut impl Accesses, regs: &mut Registers, op: CpuOp<'_>, ts: u6
             }
         }
         regs.write(13, operation, ts + 1);
-    }
-    if op.ecall_hint() {
-        let (id, input, out) = (regs.value(10), regs.value(11), regs.value(12));
-        for (reg, value) in [(10u8, id), (11, input), (12, out)] {
-            regs.write(reg, value, ts);
-        }
-        memory.access(input, 32, None);
-        for i in 0..4u64 {
-            memory.access(out.wrapping_add(8 * i), 8, Some(ts));
-        }
     }
 }
 

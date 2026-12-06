@@ -696,7 +696,7 @@ fn a_chain_x_at_p_is_refused_only_by_its_bound() {
 // root `p − y`, and recovers the key of −R.
 // =============================================================================
 
-use crate::tables::ecsm::{CARRY_OFFSET_X2, CARRY_OFFSET_YG};
+use crate::tables::ecdas::{CARRY_OFFSET_X2, CARRY_OFFSET_YG};
 
 /// Little-endian bytes of a big-endian hex string of `len` bytes.
 fn le_hex(s: &str, len: usize) -> Vec<u8> {
@@ -2024,10 +2024,9 @@ fn a_doubling_then_an_add_at_the_finishing_key_leaves_its_bit_unanswered() {
 }
 
 /// ★ The `Bit` census: every `Bit` receiver of every table (the production
-/// tables, the word tables, ECDAS in both forms) is ECSM's, ECREC's or
-/// ECREC_W's, and is keyed at the row's timestamp column plus a constant:
-/// 0 for ECSM (its ECALL), 0 and `CHAIN2_KEY` for ECREC and ECREC_W (the two
-/// chains). None is keyed at `ADD_KEY`, so a finishing row's `Bit` message is
+/// tables, the word tables, ECDAS in both forms) is ECREC's or ECREC_W's,
+/// and is keyed at the row's timestamp column plus a constant: 0 and
+/// `CHAIN2_KEY` (the two chains). None is keyed at `ADD_KEY`, so a finishing row's `Bit` message is
 /// never answered ([`a_doubling_then_an_add_at_the_finishing_key_leaves_its_bit_unanswered`]).
 #[test]
 fn no_bit_receiver_sits_at_the_finishing_key() {
@@ -2071,7 +2070,6 @@ fn no_bit_receiver_sits_at_the_finishing_key() {
     let want: BTreeMap<String, BTreeSet<u64>> = [
         ("ECREC".to_string(), chains.clone()),
         ("ECREC_W".to_string(), chains),
-        ("ECSM".to_string(), [0].into()),
     ]
     .into();
     assert_eq!(keys, want);

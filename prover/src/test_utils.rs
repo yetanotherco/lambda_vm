@@ -307,11 +307,8 @@ pub fn production_airs(proof_options: &ProofOptions) -> Vec<LabeledAir> {
         ("REGISTER", Box::new(create_register_air(proof_options, 0))),
         ("KECCAK_RND", Box::new(create_keccak_rnd_air(proof_options))),
         ("KECCAK_RC", Box::new(create_keccak_rc_air(proof_options))),
-        ("ECSM", Box::new(create_ecsm_air(proof_options))),
         ("ECDAS", Box::new(create_ecdas_air(proof_options))),
-        ("HINT", Box::new(create_hint_air(proof_options))),
         ("ECREC", Box::new(create_ecrec_air(proof_options))),
-        ("IS_WH", Box::new(create_is_wh_air(proof_options))),
     ]
 }
 
@@ -321,7 +318,7 @@ pub fn production_airs(proof_options: &ProofOptions) -> Vec<LabeledAir> {
 /// point: the list is hand-maintained, so without it a table added to
 /// `table_airs` and forgotten here escapes every per-table suite at once and
 /// silently. Bump it deliberately when a table is genuinely added or removed.
-pub const NUM_PRODUCTION_AIRS: usize = 21;
+pub const NUM_PRODUCTION_AIRS: usize = 18;
 
 /// TEST-ONLY: the environment word a test's own process carries, the name of
 /// the one test it runs ([`run_test_alone`]).

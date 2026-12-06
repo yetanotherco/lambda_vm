@@ -353,29 +353,13 @@ pub enum BusId {
     /// consumer-computed balance (the COMMIT-bus pattern).
     LfmPublic = 34,
 
-    // =========================================================================
-    // BLAKE3 chained absorb
-    // =========================================================================
-    /// BLAKE3 absorb self-referencing chain (row N → row N+1 of one absorb
-    /// group): `(timestamp, remaining, msg_base, ctrl_addr, cv[0..8])`.
-    ///
-    /// ID 35 rather than 29: 29 is a gap left by a removed bus and reusing it
-    /// would make a stale artifact decode as this one.
-    Blake3Absorb = 35,
+    // IDs 35 (the BLAKE3 absorb chain) and 37 (IS_WH) are reserved for removed
+    // buses.
 
     // =========================================================================
     // Unified copy primitive
     // =========================================================================
     // ID 36 is reserved for the removed byte COPY chain bus.
-
-    // =========================================================================
-    // Address range checks
-    // =========================================================================
-    /// `IS_WH[Word, Half]`: range check that the top 48 bits of a `DWordWHH`
-    /// are a valid `(Word, Half)` pair. Callers send it through the `IS_WHH`
-    /// template; the IS_WH table receives it. Main numbers it 32, which the LFM
-    /// buses hold here; 37 is the next free ID (20 and 29 stay unused).
-    IsWh = 37,
 
     // =========================================================================
     // Keccak-256 of a buffer
@@ -499,8 +483,6 @@ impl BusId {
             BusId::LfmMem => "LfmMem",
             BusId::LfmRange => "LfmRange",
             BusId::LfmPublic => "LfmPublic",
-            BusId::Blake3Absorb => "Blake3Absorb",
-            BusId::IsWh => "IsWh",
             BusId::MemWord => "MemWord",
             BusId::MemWordMsg => "MemWordMsg",
             BusId::CopyWordNext => "CopyWordNext",
@@ -547,10 +529,8 @@ impl TryFrom<u64> for BusId {
             32 => Ok(BusId::LfmMem),
             33 => Ok(BusId::LfmRange),
             34 => Ok(BusId::LfmPublic),
-            35 => Ok(BusId::Blake3Absorb),
             38 => Ok(BusId::KeccakSponge),
             39 => Ok(BusId::Reg),
-            37 => Ok(BusId::IsWh),
             40 => Ok(BusId::MemWord),
             41 => Ok(BusId::MemWordMsg),
             42 => Ok(BusId::CopyWordNext),
@@ -1234,10 +1214,10 @@ fn imm_from_instruction(instruction: Instruction) -> u64 {
 
 /// The ids of removed buses, kept unused so a stale artifact never decodes as
 /// a new bus: 3–5 (the byte AND/OR/XOR buses), 10–13 (the per-chip ALU
-/// buses), 15, 20 (CommitNextByte), 29, 31 (the cross-epoch memory bus) and 36
-/// (the byte COPY chain).
+/// buses), 15, 20 (CommitNextByte), 29, 31 (the cross-epoch memory bus), 35
+/// (the BLAKE3 absorb chain), 36 (the byte COPY chain) and 37 (IS_WH).
 #[cfg(test)]
-pub(crate) const REMOVED_BUS_IDS: [u64; 12] = [3, 4, 5, 10, 11, 12, 13, 15, 20, 29, 31, 36];
+pub(crate) const REMOVED_BUS_IDS: [u64; 14] = [3, 4, 5, 10, 11, 12, 13, 15, 20, 29, 31, 35, 36, 37];
 
 #[cfg(test)]
 mod bus_id_tests {

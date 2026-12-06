@@ -68,18 +68,18 @@ mod keccak_tests {
             .count();
 
         assert_eq!(xor, 24 * 608, "ByteAluXor count");
-        assert_eq!(and, 24 * 200 + 1, "ByteAluAnd count");
+        assert_eq!(and, 24 * 200, "ByteAluAnd count");
         // Cxz_right Byte→Bit (spec d75944ee): drops 40 ARE_BYTES per round.
         // Spec emits one IS_BYTE template per byte; ops pair adjacent bytes
-        // into ARE_BYTES (20 cxz_left + 200 rho per round, 4 addr per call).
-        assert_eq!(are_bytes, 24 * 220 + 4, "AreBytes count");
+        // into ARE_BYTES (20 cxz_left + 200 rho per round).
+        assert_eq!(are_bytes, 24 * 220, "AreBytes count");
         // θ/ρ halfword shifts are enforced by inline μ-gated identities on the
         // keccak_rnd chip, so no HWSL lookups are emitted (was 24 * 120).
         assert_eq!(hwsl, 0, "Hwsl count");
-        // IS_HALF only on each lane's state_ptr half_lo; the top 48 bits go to
-        // IS_WH (IS_WHH template), whose own checks the IS_WH collector counts.
-        assert_eq!(is_half, 25, "IsHalf count");
-        assert_eq!(ops.len(), 30 + 24 * 1028, "Total bitwise ops");
+        // A bare permutation (no sponge row) sends only its rounds' lookups:
+        // no address checks.
+        assert_eq!(is_half, 0, "IsHalf count");
+        assert_eq!(ops.len(), 24 * 1028, "Total bitwise ops");
     }
 }
 

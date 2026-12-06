@@ -3553,7 +3553,7 @@ fn zero_counts() -> crate::TableCounts {
 }
 
 /// Counts the word-format frames take: one table of every family that is
-/// not retired (LOAD, STORE, MEMW, MEMW_A at 0).
+/// not retired (LOAD, STORE, MEMW, MEMW_A and the retired chips at 0).
 fn words_counts() -> crate::TableCounts {
     crate::TableCounts {
         cpu: 1,
@@ -3568,20 +3568,17 @@ fn words_counts() -> crate::TableCounts {
         cpu32: 1,
         keccak: 1,
         keccak_rnd: 1,
-        ecsm: 1,
         ecdas: 1,
-        hint: 1,
         copy: 1,
-        blake3: 1,
-        is_wh: 1,
         ecrec: 1,
+        // The retired chips (ECSM, HINT, BLAKE3, IS_WH) have no AIR to frame.
         ..zero_counts()
     }
 }
 
 /// [`words_counts`] with no chip's table: a word-format frame with no chip
-/// call (`block_whir::chip_tables` refuses IS_WH, BLAKE3, ECSM and
-/// HINT; the others are left out here too).
+/// call (`block_whir::chip_tables` refuses the retired IS_WH, BLAKE3, ECSM
+/// and HINT; the others are left out here too).
 pub(super) fn chip_free_counts() -> crate::TableCounts {
     crate::TableCounts {
         keccak: 0,
@@ -4029,11 +4026,6 @@ const PINNED_HALF_WORD_SENDERS: &[(&str, &str, &str)] = &[
     ("ARITH256", "Column(8)", "MU, a bit column"),
     ("ARITH256_DIV", "Column(8)", "MU, a bit column"),
     ("ARITH256_WIDE", "Column(10)", "MU, a bit column"),
-    ("BLAKE3", "Column(3218)", "a bit column"),
-    ("BLAKE3", "Column(3219)", "a bit column"),
-    ("BLAKE3", "Column(3220)", "a bit column"),
-    ("BLAKE3", "Column(3221)", "a bit column"),
-    ("BLAKE3", "Column(3222)", "a bit column"),
     ("BN254", "Column(8)", "MU, a bit column"),
     (
         "BRANCH",
@@ -4077,13 +4069,11 @@ const PINNED_HALF_WORD_SENDERS: &[(&str, &str, &str)] = &[
         "OK + NQR, a bit: OK and NQR are bits (IS_BIT) and NQR·(1 − MU + OK) = 0, whose \
          factor is 1 when OK = 1, so never both (ECREC's constraints, which ECREC_W runs)",
     ),
-    ("ECSM", "Column(666)", "a bit column"),
     ("EQ", "Column(11)", "a bit column"),
     ("FP254", "Column(8)", "MU, a bit column"),
     ("FP2_254", "Column(8)", "MU, a bit column"),
     ("FP2_381", "Column(8)", "MU, a bit column"),
     ("FP381", "Column(8)", "MU, a bit column"),
-    ("IS_WH", "Column(3)", "μ, 20 bits by IS_B20 at weight 1"),
     ("KECCAK_W", "Column(402)", "μ, a bit column"),
     ("KECCAK_W", "Column(404)", "LAST, a bit column"),
     (
@@ -4477,12 +4467,13 @@ fn the_word_format_frame_holds_its_rules() {
     );
 }
 
-/// ★ Under the word memory format the table of every chip the format takes
-/// no call of yet is refused by count, each by name: IS_WH (KECCAK's permute
-/// mode), BLAKE3, ECSM and HINT. A chip-free statement frames; the same
-/// statement stating one table of one chip (its heights carried, the set
-/// built with it) is refused, and with the refusal taken out (a control
-/// mutant) it frames, so the rule alone is what refuses it. COPY's tables
+/// ★ Under the word memory format the table of every retired chip is refused
+/// by count, each by name: IS_WH, BLAKE3, ECSM and HINT (no AIR of them is
+/// left). A chip-free statement frames; the same statement stating one table
+/// of one retired chip is refused by name, and with that refusal taken out
+/// (a control mutant) it is still refused, later and by another check: the
+/// count places a table no AIR set builds, so the stated tables no longer
+/// line up with the frame's. COPY's tables
 /// (COPY_W's under the word format), KECCAK's (KECCAK_W's) and its round
 /// chip's, ECREC's (ECREC_W's) and ECDAS's, and MEMW_W's are the format's: a
 /// statement stating them frames.
@@ -4513,9 +4504,11 @@ fn the_word_format_refuses_every_chip_table() {
             "{table}: {:?}",
             refused.err()
         );
+        let control = frame_with_chips(&statement, &format);
         assert!(
-            frame_with_chips(&statement, &format).is_ok(),
-            "{table}: without the refusal it frames"
+            matches!(&control, Err(e) if !e.to_string().contains("call yet")),
+            "{table}: without the refusal it is refused by another check: {:?}",
+            control.err()
         );
         assert!(block_whir::chip_tables(&counts, words).is_err(), "{table}");
     }

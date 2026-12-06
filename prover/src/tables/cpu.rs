@@ -342,9 +342,8 @@ pub struct CpuOperation {
     /// ALU result (or memory address for LOAD/STORE).
     pub res: u64,
     /// An ECALL's operands from its log: `[x11, x12]` for COMMIT (buffer
-    /// address, byte count), `[x10, 0]` for KECCAK and BLAKE3 (state address),
-    /// zero otherwise. ECSM, HINT, BLAKE3 absorb and the two copy ecalls read
-    /// theirs from the register state in the trace builder.
+    /// address, byte count), zero otherwise. Every other call reads its
+    /// operands from the register state in the trace builder.
     ///
     /// The rest of what a row needs (the decode, `arg2`, the branch decision,
     /// the ECALL's syscall) is a function of these fields: [`CpuOp`]'s methods,
@@ -465,63 +464,17 @@ impl<'a> CpuOp<'a> {
         }
     }
 
-    /// Whether this ECALL is a KeccakPermute syscall.
-    #[inline]
-    pub fn ecall_keccak(&self) -> bool {
-        self.ecall_of(executor::vm::instruction::execution::KECCAK_SYSCALL_NUMBER)
-    }
-
-    /// For KeccakPermute ECALLs: state address from x10.
-    #[inline]
-    pub fn keccak_state_addr(&self) -> u64 {
-        if self.ecall_keccak() {
-            self.ecall_args[0]
-        } else {
-            0
-        }
-    }
-
     /// Whether this ECALL is a Keccak256 (Keccak-256 of a buffer) syscall. Its
     /// operands (x10..x12) are recovered from the register state in the trace
-    /// builder, like ECSM and HINT.
+    /// builder.
     #[inline]
     pub fn ecall_keccak256(&self) -> bool {
         self.ecall_of(executor::vm::instruction::execution::KECCAK256_SYSCALL_NUMBER)
     }
 
-    /// Whether this ECALL is a Blake3Compress syscall.
-    #[inline]
-    pub fn ecall_blake3(&self) -> bool {
-        self.ecall_of(executor::vm::instruction::execution::BLAKE3_SYSCALL_NUMBER)
-    }
-
-    /// For Blake3Compress ECALLs: state address from x10.
-    #[inline]
-    pub fn blake3_state_addr(&self) -> u64 {
-        if self.ecall_blake3() {
-            self.ecall_args[0]
-        } else {
-            0
-        }
-    }
-
-    /// Whether this ECALL is a Blake3Absorb (chained-absorb) syscall. Its four
-    /// operands (x10..x13) are recovered from the register state in the trace
-    /// builder, exactly like ECSM and HINT.
-    #[inline]
-    pub fn ecall_blake3_absorb(&self) -> bool {
-        self.ecall_of(executor::vm::instruction::execution::BLAKE3_ABSORB_SYSCALL_NUMBER)
-    }
-
-    /// Whether this ECALL is an ECSM (elliptic-curve scalar multiply) syscall.
-    #[inline]
-    pub fn ecall_ecsm(&self) -> bool {
-        self.ecall_of(executor::vm::instruction::execution::ECSM_SYSCALL_NUMBER)
-    }
-
     /// Whether this ECALL is an ECREC (ECDSA public-key recovery) syscall. Its
     /// operands (x10..x13) are recovered from the register state in the trace
-    /// builder, like ECSM's.
+    /// builder.
     #[inline]
     pub fn ecall_ecrec(&self) -> bool {
         self.ecall_of(executor::vm::instruction::execution::ECREC_SYSCALL_NUMBER)
@@ -560,14 +513,6 @@ impl<'a> CpuOp<'a> {
     #[inline]
     pub fn ecall_bn254(&self) -> bool {
         self.ecall_of(executor::bn254::BN254_SYSCALL_NUMBER)
-    }
-
-    /// Whether this ECALL is a non-constraining Hint syscall. The hint operand
-    /// addresses (x10/x11/x12) are recovered from the register state in the
-    /// trace builder, exactly like ECSM.
-    #[inline]
-    pub fn ecall_hint(&self) -> bool {
-        self.ecall_of(executor::vm::instruction::execution::HINT_SYSCALL_NUMBER)
     }
 
     /// Whether this ECALL is a DMA memcpy (also serving `memmove`). Operands are
@@ -692,15 +637,9 @@ impl CpuOperation {
         let instruction_length = 2 * f.half_instruction_length as u64;
 
         // An ECALL's operands from the log (rv1 = a7 = syscall number): COMMIT's
-        // buffer and count, KECCAK's and BLAKE3's state address.
-        let ecall_args = if !f.ecall {
-            [0, 0]
-        } else if log.src1_val == SyscallNumbers::Commit as u64 {
+        // buffer and count.
+        let ecall_args = if f.ecall && log.src1_val == SyscallNumbers::Commit as u64 {
             [log.src2_val, log.dst_val]
-        } else if log.src1_val == executor::vm::instruction::execution::KECCAK_SYSCALL_NUMBER
-            || log.src1_val == executor::vm::instruction::execution::BLAKE3_SYSCALL_NUMBER
-        {
-            [log.src2_val, 0]
         } else {
             [0, 0]
         };
@@ -1534,7 +1473,7 @@ pub fn bus_interactions(ts_base: u64) -> Vec<BusInteraction> {
     }
 
     // -------------------------------------------------------------------------
-    // ECALL: system-call bus (HALT/COPY/KECCAK/ECSM/HINT receive). mult = ECALL.
+    // ECALL: system-call bus (HALT and the call tables receive). mult = ECALL.
     // ECALL[timestamp, rv1].
     // -------------------------------------------------------------------------
     interactions.push(BusInteraction::sender(

@@ -19,17 +19,6 @@ use super::{BLAKE3_IV, BLAKE3_ROUNDS, blake3_compress_rounds};
 /// Bytes in one BLAKE3 message block.
 pub const BLOCK_LEN: usize = 64;
 
-/// Dwords in the accelerator's state region: `h[8] | m[16] | t |
-/// (block_len, flags) | out[16]`, two little-endian `u32` words per dword.
-/// Mirrors `BLAKE3_STATE_BYTES / 8` in
-/// `executor::vm::instruction::execution`.
-pub const SYSCALL_STATE_DWORDS: usize = 22;
-
-/// First dword of the output region — the accelerator reads dwords `0..14` and
-/// writes `out[0..16]` into `14..22`. Mirrors the executor's
-/// `BLAKE3_OUT_DWORDS`.
-pub const SYSCALL_OUT_DWORD: usize = 14;
-
 /// This block begins the chunk. Set on the first block only.
 const CHUNK_START: u32 = 1;
 /// This block ends the chunk. Set on the last block only.
@@ -101,120 +90,6 @@ pub const fn block_len_of(index: usize, len_bytes: usize) -> u32 {
     }
 }
 
-// -------------------------------------------------------------------------
-// The bulk-absorb accelerator path
-// -------------------------------------------------------------------------
-
-/// Dwords in the absorb accelerator's control region: `cv_in[8 words] |
-/// cv_out[8 words]`, two little-endian `u32` words per dword. Mirrors
-/// `BLAKE3_ABSORB_CTRL_DWORDS` in `executor::vm::instruction::execution`.
-pub const ABSORB_CTRL_DWORDS: usize = 8;
-
-/// First dword of `cv_out` inside the control region — the accelerator reads
-/// dwords `0..4` and writes the outgoing chaining value into `4..8`.
-pub const ABSORB_CV_OUT_DWORD: usize = 4;
-
-/// Largest block run one absorb ecall accepts — 1 024 blocks, 64 KiB. Mirrors
-/// the executor's `BLAKE3_ABSORB_MAX_BLOCKS` (a test pins them equal); a longer
-/// message simply takes several calls, because the chaining value travels
-/// through the control region.
-///
-/// The binding reason for the value is trace height, not guest cost: the ecall
-/// is one CPU cycle and up to this many chip rows, which breaks the
-/// one-cycle-to-one-row ratio every other accelerator keeps and that epoch
-/// splitting relies on. See the executor constant for the full argument. It
-/// costs the guest nothing — absorb cost is flat in message length past about
-/// four blocks.
-pub const ABSORB_MAX_BLOCKS: usize = 1 << 10;
-
-/// How many whole blocks of `input` a bulk absorb may take, given `pending`
-/// bytes already held in the block buffer and whether `input` is 8-byte aligned.
-///
-/// Zero means "take the ordinary buffered path". Three conditions have to hold
-/// for the accelerator to be usable at all, and each is a correctness condition
-/// rather than a tuning choice:
-///
-/// - **`pending == 0`** — the ecall reads whole blocks straight out of the
-///   caller's slice, so a half-filled buffer would put the block boundary
-///   somewhere the slice does not start.
-/// - **`aligned`** — the accelerator reads the message as doublewords.
-/// - **at least one byte left over** — the LAST block of a message carries
-///   `CHUNK_END | ROOT` and the true byte count, and which block is last is not
-///   known until the message ends. Leaving a byte behind keeps that block in
-///   `finalize_digest`'s hands, so the ecall never has to know the final
-///   framing. It is why `input_len` of exactly one block absorbs nothing.
-///
-/// Compiled on every target and unit-tested on the host, so the schedule this
-/// picks is checkable without a guest — the riscv64 arm below is then only the
-/// ecall around it.
-///
-/// # ⚠ Read this before routing NEW data through the absorb ecall
-///
-/// The cost of an absorb is asymmetric between the guest and the prover, and the
-/// asymmetry is large. One absorb ecall is **one CPU cycle** but up to **1,025
-/// BLAKE3 chip rows and ~8,196 MEMW operations** — against keccak's one cycle to
-/// one row and 25 lane accesses. A loop of capped absorbs therefore inflates an
-/// epoch's BLAKE3 row count by roughly **170×** over what the cycle-keyed epoch
-/// splitter believes it is scheduling: the splitter counts cycles, and this is
-/// the one accelerator whose row count is not a function of them.
-///
-/// Nothing enforces a per-epoch absorb budget today. That is a bet on the CALL
-/// SITES, not a proof of safety, and it is worth stating which bet:
-///
-/// * Absorb ecalls are emitted only by OUR guest code — the recursion verifier's
-///   leaf hashing and runtime paths hashing our own buffers. The block counts
-///   are functions of proof shape and internal buffer sizes, not of anything an
-///   adversary supplies.
-/// * Untrusted input executed INSIDE a guest (EVM bytecode and calldata under
-///   ethrex, say) never reaches this function; that code hashes through the
-///   ordinary path and cannot name this syscall.
-///
-/// So adversarial exposure is bounded today by construction of the call graph.
-///
-/// ★ **The condition that makes a hard budget REQUIRED rather than optional:**
-/// any new call site where untrusted input can drive the absorb COUNT or the
-/// blocks per absorb. From that moment an attacker picks an epoch's BLAKE3 table
-/// height independently of its cycle budget, and the splitter's assumption stops
-/// being an approximation and becomes exploitable. If you are adding that
-/// surface, add the budget in the same change — a per-epoch cap on absorbed
-/// blocks, enforced where epochs are cut, not here.
-pub const fn bulk_absorb_blocks(pending: usize, input_len: usize, aligned: bool) -> usize {
-    if pending != 0 || !aligned {
-        return 0;
-    }
-    let n = input_len.saturating_sub(1) / BLOCK_LEN;
-    if n > ABSORB_MAX_BLOCKS {
-        ABSORB_MAX_BLOCKS
-    } else {
-        n
-    }
-}
-
-/// Lay a chaining value out as the absorb accelerator's control region.
-///
-/// The guest side of the absorb ABI, and the only place this crate encodes it.
-/// `cv_out` is left zero; the accelerator fills it.
-pub fn pack_absorb_ctrl(cv: &[u32; 8]) -> [u64; ABSORB_CTRL_DWORDS] {
-    let mut ctrl = [0u64; ABSORB_CTRL_DWORDS];
-    for (k, dword) in ctrl[..ABSORB_CV_OUT_DWORD].iter_mut().enumerate() {
-        *dword = (cv[2 * k] as u64) | ((cv[2 * k + 1] as u64) << 32);
-    }
-    ctrl
-}
-
-/// Read the chaining value the accelerator wrote into [`pack_absorb_ctrl`]'s
-/// region. The inverse of that layout, over dwords `4..8`.
-pub fn unpack_absorb_cv(ctrl: &[u64; ABSORB_CTRL_DWORDS]) -> [u32; 8] {
-    core::array::from_fn(|i| {
-        let dword = ctrl[ABSORB_CV_OUT_DWORD + i / 2];
-        if i.is_multiple_of(2) {
-            dword as u32
-        } else {
-            (dword >> 32) as u32
-        }
-    })
-}
-
 /// [`Blake3Chain`] as a one-shot over a byte slice.
 ///
 /// The streaming type and this agree by construction — this *is* the streaming
@@ -237,90 +112,10 @@ pub fn blake3_chain_rounds(data: &[u8], rounds: usize) -> [u8; 32] {
     chain.finalize_digest()
 }
 
-/// Lay a compression's inputs out as the accelerator's 22-dword state region.
-///
-/// The guest side of the syscall ABI, and the *only* place this crate encodes
-/// it. The output dwords are left zero; the accelerator fills `14..22`.
-///
-/// Compiled on every target although only the riscv64 arm of [`compress_block`]
-/// calls it, so the packing can be checked on the host against the executor's
-/// handler — which is ordinary host code — rather than only inside a guest. The
-/// executor's unpacking is the mirror of this, and
-/// `prover::tables::blake3::executor_syscall_packing` drives the two against
-/// each other through a real `EcallEbreak`.
-pub fn pack_syscall_state(
-    h: &[u32; 8],
-    m: &[u32; 16],
-    t: u64,
-    block_len: u32,
-    flags: u32,
-) -> [u64; SYSCALL_STATE_DWORDS] {
-    let mut words = [0u32; 2 * SYSCALL_OUT_DWORD];
-    words[0..8].copy_from_slice(h);
-    words[8..24].copy_from_slice(m);
-    words[24] = t as u32;
-    words[25] = (t >> 32) as u32;
-    words[26] = block_len;
-    words[27] = flags;
-
-    let mut state = [0u64; SYSCALL_STATE_DWORDS];
-    for (k, dword) in state[..SYSCALL_OUT_DWORD].iter_mut().enumerate() {
-        *dword = (words[2 * k] as u64) | ((words[2 * k + 1] as u64) << 32);
-    }
-    state
-}
-
-/// Read the 16 output words the accelerator wrote into [`pack_syscall_state`]'s
-/// region. The inverse of the low half of that layout, over dwords `14..22`.
-pub fn unpack_syscall_out(state: &[u64; SYSCALL_STATE_DWORDS]) -> [u32; 16] {
-    core::array::from_fn(|i| {
-        let dword = state[SYSCALL_OUT_DWORD + i / 2];
-        if i.is_multiple_of(2) {
-            dword as u32
-        } else {
-            (dword >> 32) as u32
-        }
-    })
-}
-
-/// ★ The chain's single entry into the compression function.
-///
-/// Both the interior step and the finalization go through here, so there is one
-/// place where a guest reaches the accelerator and one framing above it. Adding
-/// a second call to [`blake3_compress_rounds`] in this file would put a
-/// compression outside the accelerator's reach on the guest and split the two
-/// paths silently.
-///
-/// `t` is not a parameter: the construction is a single chunk that never ends,
-/// so the counter is 0 at every block (§1.7). The syscall ABI still carries a
-/// full 64-bit counter, and this is where it is pinned to zero.
-#[cfg(all(target_arch = "riscv64", feature = "blake3-6round"))]
-fn compress_block(
-    cv: &[u32; 8],
-    block: &[u32; 16],
-    block_len: u32,
-    flags: u32,
-    rounds: usize,
-) -> [u32; 16] {
-    // `with_rounds` can hand this any count — it exists so the 7-round anchor
-    // is reachable from one build — while the accelerator implements six and
-    // nothing else. Anything but the crate-global count takes the software
-    // path, so the anchor constructor cannot be answered at the wrong round
-    // count by a machine that has the precompile.
-    if rounds != BLAKE3_ROUNDS {
-        return blake3_compress_rounds(cv, block, 0, block_len, flags, rounds);
-    }
-    let mut state = pack_syscall_state(cv, block, 0, block_len, flags);
-    lambda_vm_syscalls::syscalls::blake3_compress_6round(&mut state);
-    unpack_syscall_out(&state)
-}
-
-/// The chain's single entry into the compression function, in software.
-///
-/// See the riscv64 arm above for what this is one of two of. Every host build
-/// takes this path, and so does a guest built without `blake3-6round`: the
-/// accelerator is 6-round only, so at 7 rounds there is nothing to dispatch to.
-#[cfg(not(all(target_arch = "riscv64", feature = "blake3-6round")))]
+/// The chain's single entry into the compression function: the interior step
+/// and the finalization both go through here. `t` is not a parameter: the
+/// construction is a single chunk that never ends, so the counter is 0 at every
+/// block (§1.7).
 fn compress_block(
     cv: &[u32; 8],
     block: &[u32; 16],
@@ -330,25 +125,6 @@ fn compress_block(
 ) -> [u32; 16] {
     blake3_compress_rounds(cv, block, 0, block_len, flags, rounds)
 }
-
-/// The accelerator is **six rounds, hard-coded**: `BLAKE3_ROUNDS` in
-/// `executor::vm::instruction::execution` is a plain `6` with no feature behind
-/// it, and the chip's columns are laid out for that width. So the syscall arm
-/// above computes the host prover's hash only while this crate is at six rounds
-/// too, and the coupling is compile-time rather than a comment: inverting
-/// `blake3-6round`'s polarity must fail the build, not surface later as a root
-/// the verifier rejects.
-///
-/// Gated on the feature alone, not on the target, although only the riscv64 arm
-/// dispatches to the accelerator: a `target_arch` gate would put it out of reach
-/// of every host build, including `make lint`'s `blake3-6round` pass, which is
-/// the one place CI compiles this feature at all.
-#[cfg(feature = "blake3-6round")]
-const _: () = assert!(
-    BLAKE3_ROUNDS == super::BLAKE3_SIX_ROUNDS,
-    "the BLAKE3 accelerator implements 6 rounds only, but `blake3-6round` did \
-     not select 6 — the guest would hash differently from the host prover"
-);
 
 /// The single-chunk BLAKE3 chain as an incremental hasher.
 ///
@@ -410,25 +186,6 @@ impl Blake3Chain {
         }
     }
 
-    /// Resume the chain from a chaining value computed outside it — what the
-    /// absorb accelerator returns after folding a run of whole blocks.
-    ///
-    /// `started` is set, because a resumed chain has already compressed at
-    /// least one block: `CHUNK_START` is spent and the next block is interior.
-    /// ★ This is the single statement of that fact. The riscv64 bulk-absorb arm
-    /// resumes through here, and so does the parity test that gates the
-    /// accelerator against this hasher — so the test cannot agree with the
-    /// guest about the flag schedule by restating it.
-    pub fn resume_with_rounds(cv: [u32; 8], rounds: usize) -> Self {
-        Self {
-            cv,
-            block: [0u8; BLOCK_LEN],
-            block_len: 0,
-            started: true,
-            rounds,
-        }
-    }
-
     /// The pending block as 16 little-endian message words.
     fn block_words(&self) -> [u32; 16] {
         core::array::from_fn(|i| {
@@ -470,52 +227,6 @@ impl Blake3Chain {
         self.started = true;
     }
 
-    /// Fold whole blocks of `input` into the chaining value with ONE ecall,
-    /// reading them in place. Returns the bytes consumed, `0` if the
-    /// accelerator was not usable here ([`bulk_absorb_blocks`] says when).
-    ///
-    /// This is the only reason the absorb ABI exists: the block-at-a-time path
-    /// below marshals 112 bytes and pays an ecall per 64 bytes of message,
-    /// which is what makes a long BLAKE3 absorb cost more in-guest than the
-    /// same absorb under keccak.
-    ///
-    /// The flag word handed over is `self.flags(false)` — the streaming
-    /// hasher's own schedule, evaluated before `started` moves — so the run's
-    /// first block carries exactly what it would have carried block by block.
-    /// The accelerator supplies `0` for every later block, and *that* half of
-    /// the schedule is the executor's restatement, gated by the parity tests
-    /// rather than trusted.
-    #[cfg(all(target_arch = "riscv64", feature = "blake3-absorb"))]
-    fn bulk_absorb(&mut self, input: &[u8]) -> usize {
-        // Same reasoning as `compress_block`: the accelerator is 6-round only,
-        // so an anchoring instance at another count takes the software path.
-        if self.rounds != BLAKE3_ROUNDS {
-            return 0;
-        }
-        let aligned = (input.as_ptr() as usize).is_multiple_of(8);
-        let blocks = bulk_absorb_blocks(self.block_len, input.len(), aligned);
-        if blocks == 0 {
-            return 0;
-        }
-        let taken = blocks * BLOCK_LEN;
-        let mut ctrl = pack_absorb_ctrl(&self.cv);
-        lambda_vm_syscalls::syscalls::blake3_absorb(&mut ctrl, &input[..taken], self.flags(false));
-        // The pending block is empty here (`bulk_absorb_blocks` required it), so
-        // resuming replaces the whole state rather than only the chaining value.
-        *self = Self::resume_with_rounds(unpack_absorb_cv(&ctrl), self.rounds);
-        taken
-    }
-
-    /// The bulk-absorb path, absent. See the riscv64 arm above for what this is
-    /// one of two of: every host build, and any guest without the accelerator,
-    /// hashes block at a time. Returning `0` makes the caller's fast path
-    /// vanish, so the streaming semantics are identical on every target — which
-    /// is what lets the host tests cover the result of taking it.
-    #[cfg(not(all(target_arch = "riscv64", feature = "blake3-absorb")))]
-    fn bulk_absorb(&mut self, _input: &[u8]) -> usize {
-        0
-    }
-
     /// Absorb more message. Identical results for any split of the same bytes —
     /// `streaming_splits_agree_with_one_shot`.
     pub fn update(&mut self, mut input: &[u8]) {
@@ -523,23 +234,6 @@ impl Blake3Chain {
             // Only now is the pending block known not to be the last one.
             if self.block_len == BLOCK_LEN {
                 self.compress_pending();
-            }
-            // With an empty pending block, whole blocks of `input` are blocks
-            // of the message and the accelerator can take them in one call.
-            //
-            // The length test is what keeps the parent path free. A 64-byte
-            // message — a Merkle parent, the shape FRI query paths are made of
-            // — can never absorb anything, because the run always leaves the
-            // final block behind; without this guard it would still pay for the
-            // call and its checks, which measured at 22 cycles on 432, a 5%
-            // regression on the hash this accelerator is best at. `>` and not
-            // `>=`: at exactly one block there is nothing to take.
-            if input.len() > BLOCK_LEN {
-                let bulk = self.bulk_absorb(input);
-                if bulk != 0 {
-                    input = &input[bulk..];
-                    continue;
-                }
             }
             let take = (BLOCK_LEN - self.block_len).min(input.len());
             self.block[self.block_len..self.block_len + take].copy_from_slice(&input[..take]);
@@ -579,18 +273,8 @@ impl Blake3Chain {
 /// per-byte copy into a pending block, no runtime decision about which flags a
 /// block carries.
 ///
-/// It is worth its own function because of what the guest measurement showed:
-/// at 64 bytes the accelerated hash costs ~556 cycles of which only ~248 is the
-/// compression, so roughly 55% is digest-layer plumbing around one ecall. A
-/// Merkle parent is the shape a FRI query path is made of, so that overhead is
-/// paid per path step per query.
-///
-/// ⚠ **ONE FRAMING.** It goes through [`compress_block`], the same dispatch
-/// every other block in this file uses, so on a guest with the accelerator this
-/// is the ecall and at any other round count it is the software path. Writing a
-/// second call to `blake3_compress_rounds` here would put a compression outside
-/// the accelerator's reach and split the two paths silently — the trap the
-/// dispatch's own doc names.
+/// It goes through [`compress_block`], the one compression every other block in
+/// this file uses.
 pub fn blake3_parent_rounds(left: &[u8; 32], right: &[u8; 32], rounds: usize) -> [u8; 32] {
     // Same little-endian word packing as `block_words`, over the concatenation.
     let byte = |i: usize| if i < 32 { left[i] } else { right[i - 32] };
@@ -666,10 +350,6 @@ impl FixedOutputReset for Blake3Chain {
 /// For a message of at most 1024 bytes it is `blake3::hash`
 /// (`blake3_std_is_the_blake3_crate`). Past one chunk it keeps the chain's own
 /// framing (one chunk that never ends), as [`Blake3Chain`] does.
-///
-/// On a guest with the 6-round accelerator it takes the software path: the
-/// dispatch in `compress_block` sends every count but the crate-global one
-/// there, so the accelerator never answers a 7-round compression.
 #[derive(Clone)]
 pub struct Blake3Std(Blake3Chain);
 
@@ -1215,79 +895,6 @@ mod tests {
         Reset::reset(&mut chain);
         chain.update(&message(7));
         assert_eq!(chain.finalize_digest(), blake3_chain(&message(7)));
-    }
-
-    /// ★ The bulk-absorb schedule always leaves a block for `finalize_digest`.
-    ///
-    /// This is the property the whole absorb path rests on: the accelerator
-    /// never sees the message's last block, so it never has to know
-    /// `CHUNK_END | ROOT` or the true byte count, and the final framing stays
-    /// where `Blake3Chain` already had it. If this could ever return every
-    /// block, a full-block message would finalize on a block that had already
-    /// been compressed under interior flags — a different hash.
-    #[test]
-    fn a_bulk_absorb_always_leaves_the_final_block() {
-        for len in 0..=600usize {
-            let blocks = bulk_absorb_blocks(0, len, true);
-            let taken = blocks * BLOCK_LEN;
-            assert!(taken < len || len == 0, "length {len} absorbed everything");
-            // What is left is a whole message tail, never a negative remainder.
-            assert!(taken <= len.saturating_sub(1), "length {len}");
-            // And it is maximal: one more block would not have fit.
-            assert!(taken + BLOCK_LEN > len.saturating_sub(1), "length {len}");
-        }
-    }
-
-    /// The two conditions that make the ecall unusable, and the cap.
-    #[test]
-    fn a_bulk_absorb_declines_what_it_cannot_read() {
-        // A half-filled pending block: whole blocks of `input` are not blocks
-        // of the message.
-        for pending in 1..BLOCK_LEN {
-            assert_eq!(
-                bulk_absorb_blocks(pending, 4096, true),
-                0,
-                "pending {pending}"
-            );
-        }
-        // Unaligned: the accelerator reads doublewords.
-        assert_eq!(bulk_absorb_blocks(0, 4096, false), 0);
-        // One block exactly is the message's last block; nothing to absorb.
-        assert_eq!(bulk_absorb_blocks(0, BLOCK_LEN, true), 0);
-        assert_eq!(bulk_absorb_blocks(0, BLOCK_LEN + 1, true), 1);
-        // The cap holds, and a longer message just takes another call.
-        let huge = (ABSORB_MAX_BLOCKS + 10) * BLOCK_LEN;
-        assert_eq!(bulk_absorb_blocks(0, huge, true), ABSORB_MAX_BLOCKS);
-    }
-
-    /// The control region round-trips a chaining value through the layout the
-    /// executor reads and writes — the absorb ABI's counterpart to
-    /// `pack_syscall_state`/`unpack_syscall_out`, checkable without a guest.
-    #[test]
-    fn the_absorb_control_region_round_trips() {
-        let cv: [u32; 8] = core::array::from_fn(|i| (i as u32).wrapping_mul(0x9E37_79B9) ^ 0xA5A5);
-        let mut ctrl = pack_absorb_ctrl(&cv);
-        // `cv_in` occupies the low half and `cv_out` is left for the accelerator.
-        assert_eq!(&ctrl[ABSORB_CV_OUT_DWORD..], &[0u64; 4]);
-        // Simulate the accelerator writing the outgoing value.
-        for k in 0..4 {
-            ctrl[ABSORB_CV_OUT_DWORD + k] = ctrl[k];
-        }
-        assert_eq!(unpack_absorb_cv(&ctrl), cv);
-    }
-
-    /// NEGATIVE CONTROL: the round-trip discriminates word ORDER within a
-    /// dword, which is the likeliest thing to transpose and the one a
-    /// symmetric test would miss.
-    #[test]
-    fn the_absorb_control_region_is_word_order_sensitive() {
-        let cv: [u32; 8] = core::array::from_fn(|i| i as u32 + 1);
-        let ctrl = pack_absorb_ctrl(&cv);
-        let mut swapped = [0u64; ABSORB_CTRL_DWORDS];
-        for k in 0..4 {
-            swapped[ABSORB_CV_OUT_DWORD + k] = ctrl[k].rotate_left(32);
-        }
-        assert_ne!(unpack_absorb_cv(&swapped), cv);
     }
 
     /// Past one chunk, `Blake3Std` is the `blake3` crate's own chunk state run

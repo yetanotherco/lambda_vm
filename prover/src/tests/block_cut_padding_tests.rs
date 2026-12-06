@@ -60,7 +60,6 @@ fn options(
         max_rows,
         keccak_rnd_rows_log2: 5,
         keccak_rows_log2: 0,
-        ecsm_rows_log2: 0,
         ecdas_rows_log2: 4,
         drop_levels: multilinear::whir_commit::TreeDrop::uniform(3),
         window_log2,
@@ -110,7 +109,6 @@ fn traces_as(
         .expect("rows")
         .cuts_at_finish(
             1 << o.keccak_rows_log2,
-            1 << o.ecsm_rows_log2,
             1 << o.ecdas_rows_log2,
             1 << o.copy_rows_log2,
         )
@@ -409,7 +407,6 @@ fn a_streamed_block_counts_the_tables_of_the_rule_in_effect() {
     ] {
         let o = BlockOptions {
             keccak_rows_log2: block_whir::BLOCK_KECCAK_ROWS_LOG2,
-            ecsm_rows_log2: block_whir::BLOCK_ECSM_ROWS_LOG2,
             ecdas_rows_log2: block_whir::BLOCK_ECDAS_ROWS_LOG2,
             regen,
             ..options(MaxRowsConfig::small(), Some(3), layout_workers)

@@ -82,8 +82,7 @@ pub(crate) fn block_frame_laps(
     // MEMW_A), and the word tables' counts.
     retired_tables(statement.table_counts)?;
     let words = stated_word_counts(statement.word_memory)?;
-    // No table of a chip the word memory format takes no call of (IS_WH,
-    // BLAKE3, ECSM, HINT).
+    // No table of a retired chip (IS_WH, BLAKE3, ECSM, HINT).
     chip_tables(statement.table_counts, statement.word_memory)?;
     // The call tables: only kinds this build knows and whose table has
     // landed, in increasing order, each under its cap.
