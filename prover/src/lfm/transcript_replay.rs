@@ -14,7 +14,7 @@
 use crate::tables::types::FE;
 
 use super::builder::{Bit, Cell, Ext, Felt, LfmBuilder};
-use super::edsl::{self, ByteWrapHash, WrapHash};
+use super::edsl::{self, WrapHash};
 use super::keccak_host::{BYTES_PER_HALF, SQUEEZE_LEN};
 use super::layout::b3l::DIGEST_WORDS;
 
@@ -228,8 +228,7 @@ impl TranscriptReplay {
     /// The byte squeeze resets the segment to the reversed digest and returns those same bytes. It
     /// also invalidates the output buffer.
     pub fn sample(&mut self, b: &mut LfmBuilder) -> edsl::WrapDigest {
-        let h = b.wrap_hash().byte_hash();
-        let (_plain, rev) = self.squeeze(b, h);
+        let (_plain, rev) = self.squeeze(b);
         self.buf = None;
         self.out_pos = SQUEEZE_LEN;
         edsl::WrapDigest::from_pair(rev[0], rev[1])
@@ -239,13 +238,9 @@ impl TranscriptReplay {
     /// segment to the reversed digest, and hands back both digests — the plain
     /// one because candidates are read off it, the reversed one because it is
     /// what `sample()` returns.
-    fn squeeze(
-        &mut self,
-        b: &mut LfmBuilder,
-        h: ByteWrapHash,
-    ) -> (edsl::WrapDigest, [Cell; DIGEST_WORDS]) {
+    fn squeeze(&mut self, b: &mut LfmBuilder) -> (edsl::WrapDigest, [Cell; DIGEST_WORDS]) {
         let packed = self.pack_segment(b);
-        let (plain, rev) = edsl::wrap_hash_bytes_with_rev(b, h, &packed, self.segment_len);
+        let (plain, rev) = edsl::wrap_hash_bytes_with_rev(b, &packed, self.segment_len);
         // The transcript absorbs the reversed bytes into a freshly reset hasher,
         // so they are the WHOLE of the next segment, not a suffix of this one.
         let mut halves = Vec::with_capacity(SQUEEZE_HALVES);
@@ -261,8 +256,8 @@ impl TranscriptReplay {
     }
 
     /// Refill the output buffer with one squeeze, as `next_sample_u64` does.
-    fn refill(&mut self, b: &mut LfmBuilder, h: ByteWrapHash) {
-        let (plain, _rev) = self.squeeze(b, h);
+    fn refill(&mut self, b: &mut LfmBuilder) {
+        let (plain, _rev) = self.squeeze(b);
         self.buf = Some(SqueezeBuf {
             words: plain,
             lanes: [None; DIGEST_WORDS],
@@ -273,9 +268,9 @@ impl TranscriptReplay {
     /// Take one 64-bit byte-stream candidate, refilling as needed. Keep two `u32` halves until
     /// [`TranscriptReplay::sample_felt`] checks canonicity. Candidates at or above `p` have no
     /// single-felt representation; power-of-two draws can still read their low bits.
-    pub fn next_candidate(&mut self, b: &mut LfmBuilder, h: ByteWrapHash) -> Candidate {
+    pub fn next_candidate(&mut self, b: &mut LfmBuilder) -> Candidate {
         if self.out_pos + CANDIDATE_BYTES > SQUEEZE_LEN {
-            self.refill(b, h);
+            self.refill(b);
         }
         debug_assert_eq!(
             self.out_pos % CANDIDATE_BYTES,
@@ -315,9 +310,8 @@ impl TranscriptReplay {
     /// canonical one. If every candidate misses, the host redraws and the program has no witness.
     /// Fixed consumption keeps refills synchronized. Power-of-two draws use one raw candidate.
     pub fn sample_felt(&mut self, b: &mut LfmBuilder) -> Felt {
-        let h = b.wrap_hash().byte_hash();
         let n = candidates_per_coordinate(b.wrap_hash());
-        let candidates: Vec<Candidate> = (0..n).map(|_| self.next_candidate(b, h)).collect();
+        let candidates: Vec<Candidate> = (0..n).map(|_| self.next_candidate(b)).collect();
         felt_of_candidates(b, &candidates)
     }
 
@@ -341,17 +335,15 @@ impl TranscriptReplay {
             "sample_u64_pow2: nbits must be at most 32, got {nbits} — above 32 the \
              answer would span both halves of the candidate"
         );
-        let h = b.wrap_hash().byte_hash();
-        let c = self.next_candidate(b, h);
+        let c = self.next_candidate(b);
         b.bit_dec(c.lo, nbits)
     }
 
     /// Read the digest without advancing the segment or output cursor. Grinding reads this state
     /// before absorbing the nonce.
     pub fn state(&mut self, b: &mut LfmBuilder) -> edsl::WrapDigest {
-        let h = b.wrap_hash().byte_hash();
         let packed = self.pack_segment(b);
-        edsl::wrap_hash_bytes(b, h, &packed, self.segment_len)
+        edsl::wrap_hash_bytes(b, &packed, self.segment_len)
     }
 
     /// Emit-time buffer position, for tests that pin the consumption schedule.
@@ -643,9 +635,9 @@ impl ByteString {
 
     /// Hash with the configured byte hash, as grinding does through `GrindingDigest<H>`. An
     /// algebraic caller handles its encoding before constructing a byte string.
-    pub fn wrap_hash(&self, b: &mut LfmBuilder, h: ByteWrapHash) -> edsl::WrapDigest {
+    pub fn wrap_hash(&self, b: &mut LfmBuilder) -> edsl::WrapDigest {
         let packed = pack_pieces(&self.pieces, b);
-        edsl::wrap_hash_bytes(b, h, &packed, self.len)
+        edsl::wrap_hash_bytes(b, &packed, self.len)
     }
 }
 

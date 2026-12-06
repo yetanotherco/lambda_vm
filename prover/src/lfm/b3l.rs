@@ -94,8 +94,7 @@ pub fn digest_bytes(d: &[u32; 8]) -> [u8; 32] {
 }
 
 /// The digest's bytes reversed, as two words of four `u32` lanes, each lane
-/// four of the reversed bytes little-endian: `LFM_BLAKE3`'s reversed digest,
-/// lane for lane.
+/// four of the reversed bytes little-endian.
 pub fn reversed_digest_words(d: &[u32; 8]) -> [LfmWord; 2] {
     let mut bytes = digest_bytes(d);
     bytes.reverse();
@@ -335,8 +334,7 @@ mod tests {
         assert_eq!((op.block_len, op.flags), (64, flags));
     }
 
-    /// The reversed digest is the digest's bytes back to front, lane for lane
-    /// `LFM_BLAKE3`'s.
+    /// The reversed digest is the digest's bytes back to front.
     #[test]
     fn the_reversed_digest_is_the_digest_backwards() {
         let bytes = message(64, 9);

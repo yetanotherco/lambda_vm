@@ -4825,8 +4825,7 @@ fn no_other_table_or_program_uses_the_word_buses() {
     assert!(!on_word_buses(&local_to_global::memory_bus_interactions()));
     assert!(!on_word_buses(&global_memory::bus_interactions(0)));
     let opts = ProofOptions::default_test_options();
-    use crate::lfm::airs::ChipSet;
-    let airs = crate::lfm::wlfm::whir_lfm_airs(ChipSet::FULL, &opts);
+    let airs = crate::lfm::wlfm::whir_lfm_airs(&opts);
     for air in airs.air_refs() {
         assert!(
             !on_word_buses(air.bus_interactions()),

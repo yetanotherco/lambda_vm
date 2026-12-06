@@ -21,7 +21,7 @@ pub const COORDINATES_PER_EXT: usize = 3;
 const BYTES_PER_FELT: usize = 8;
 
 /// Words a byte hash's 32-byte digest occupies: two of four `u32` lanes.
-const BYTE_DIGEST_WORDS: usize = super::layout::blake3::DIGEST_WORDS;
+const BYTE_DIGEST_WORDS: usize = super::layout::b3l::DIGEST_WORDS;
 
 /// The WHIR transcript, replayed: the byte sponge (`TranscriptReplay`) under
 /// the builder's byte hash. A clone is a fork: the host's

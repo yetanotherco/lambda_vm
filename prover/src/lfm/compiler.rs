@@ -17,7 +17,6 @@
 use crate::tables::types::FE;
 
 use super::builder::{ArenaSchema, LfmProgramSource};
-use super::chunking::Blake3Chunking;
 use super::instr::{Addr, BaseOp, ExtOp, Instr};
 use super::layout::{self, padded_rows};
 
@@ -127,7 +126,6 @@ pub struct LfmColumnGroups {
     pub xalu: ColumnGroup,
     pub select: ColumnGroup,
     pub bitdec: ColumnGroup,
-    pub blake3: ColumnGroup,
     pub lanes: ColumnGroup,
     pub hint: ColumnGroup,
     pub public: ColumnGroup,
@@ -148,7 +146,7 @@ pub struct LfmColumnGroups {
 }
 
 /// The chips with an instruction group, in [`LfmColumnGroups`]' order.
-pub(crate) const NUM_CHIPS: usize = 13;
+pub(crate) const NUM_CHIPS: usize = 12;
 
 /// Each chip's index in [`LfmColumnGroups`]' order ([`LfmColumnGroups::as_array`]).
 pub(crate) mod chip {
@@ -157,14 +155,13 @@ pub(crate) mod chip {
     pub(crate) const XALU: usize = 2;
     pub(crate) const SELECT: usize = 3;
     pub(crate) const BITDEC: usize = 4;
-    pub(crate) const BLAKE3: usize = 5;
-    pub(crate) const LANES: usize = 6;
-    pub(crate) const HINT: usize = 7;
-    pub(crate) const PUBLIC: usize = 8;
-    pub(crate) const B3L: usize = 9;
-    pub(crate) const MUX: usize = 10;
-    pub(crate) const CAP: usize = 11;
-    pub(crate) const CAP_READ: usize = 12;
+    pub(crate) const LANES: usize = 5;
+    pub(crate) const HINT: usize = 6;
+    pub(crate) const PUBLIC: usize = 7;
+    pub(crate) const B3L: usize = 8;
+    pub(crate) const MUX: usize = 9;
+    pub(crate) const CAP: usize = 10;
+    pub(crate) const CAP_READ: usize = 11;
 }
 
 impl LfmColumnGroups {
@@ -177,7 +174,6 @@ impl LfmColumnGroups {
             xalu,
             select,
             bitdec,
-            blake3,
             lanes,
             hint,
             public,
@@ -192,7 +188,6 @@ impl LfmColumnGroups {
             xalu,
             select,
             bitdec,
-            blake3,
             lanes,
             hint,
             public,
@@ -211,7 +206,6 @@ impl LfmColumnGroups {
             &self.xalu,
             &self.select,
             &self.bitdec,
-            &self.blake3,
             &self.lanes,
             &self.hint,
             &self.public,
@@ -233,7 +227,6 @@ pub(crate) fn chip_rows_of(instr: &Instr) -> (usize, usize) {
         Instr::ExtAlu { .. } => (chip::XALU, 1),
         Instr::Select { .. } => (chip::SELECT, 1),
         Instr::BitDec { .. } => (chip::BITDEC, 1),
-        Instr::Blake3(_) => (chip::BLAKE3, 1),
         Instr::Pack { .. } | Instr::Unpack { .. } => (chip::LANES, 1),
         Instr::Hint { .. } => (chip::HINT, 1),
         Instr::Public { .. } => (chip::PUBLIC, 1),
@@ -253,8 +246,6 @@ pub struct LfmProgram {
     pub arena_schema: ArenaSchema,
     pub public_len: u32,
     pub groups: LfmColumnGroups,
-    /// BLAKE3 chunking affects program shape because each chunk has its own instruction commitment.
-    pub blake3_chunking: Blake3Chunking,
     /// The cluster's version 2 and mapless range reference use the original
     /// greedy cuts for lean tables. The entry point fixes this policy.
     pub(crate) greedy_lean_tail: bool,
@@ -271,51 +262,6 @@ impl LfmProgram {
     /// its caller names (the levels' socket for a W-LFM level).
     pub fn hasher(&self, default: super::hash::HasherKind) -> super::hash::HasherKind {
         default
-    }
-
-    /// Change the BLAKE3 partition after compilation. Recompute each chunk's instruction-group root
-    /// because the partition changes those commitments.
-    pub fn with_blake3_chunking(mut self, chunking: Blake3Chunking) -> Self {
-        self.blake3_chunking = chunking;
-        self
-    }
-
-    /// `LFM_BLAKE3` instances this program's policy asks for — at least one,
-    /// even with no compressions at all. The chip MASK is what drops an unused
-    /// family; see [`ChipSet::blake3_chunks`](super::airs::ChipSet::blake3_chunks).
-    pub fn blake3_chunk_count(&self) -> usize {
-        self.blake3_chunking
-            .chunk_count(self.groups.blake3.real_rows)
-    }
-
-    /// Compressions in each `LFM_BLAKE3` chunk, in chunk order.
-    pub fn blake3_chunk_real_rows(&self) -> Vec<usize> {
-        let total = self.groups.blake3.real_rows;
-        (0..self.blake3_chunk_count())
-            .map(|c| self.blake3_chunking.chunk_range(total, c).len())
-            .collect()
-    }
-
-    /// Re-pad just the requested chunk's rows to its power-of-two height. Materialize one group at
-    /// a time to keep the whole partition out of memory.
-    pub fn blake3_chunk_group(&self, chunk: usize) -> ColumnGroup {
-        let count = self.blake3_chunk_count();
-        assert!(
-            chunk < count,
-            "LFM_BLAKE3 chunk {chunk} requested of a {count}-chunk program"
-        );
-        let group = &self.groups.blake3;
-        let rows = self.blake3_chunking.chunk_range(group.real_rows, chunk);
-        let real_rows = rows.len();
-        let padded_rows = padded_rows(real_rows);
-        let mut data = group.data[rows.start * group.width..rows.end * group.width].to_vec();
-        data.resize(padded_rows * group.width, FE::zero());
-        ColumnGroup {
-            width: group.width,
-            real_rows,
-            padded_rows,
-            data,
-        }
     }
 }
 
@@ -361,16 +307,6 @@ pub(crate) fn backfill(instr: &mut Instr, take_mult: &mut impl FnMut(Addr) -> u6
         Instr::Unpack { outs, mults, .. } => {
             for i in 0..4 {
                 mults[i] = take_mult(outs[i]);
-            }
-        }
-        Instr::Blake3(k) => {
-            for i in 0..layout::blake3::OUT_WORDS {
-                k.mults[i] = take_mult(k.outs[i]);
-            }
-            if let Some(rev) = &mut k.rev {
-                for i in 0..layout::blake3::DIGEST_WORDS {
-                    rev.mults[i] = take_mult(rev.outs[i]);
-                }
             }
         }
         Instr::Select {
@@ -467,7 +403,6 @@ pub fn compile(source: LfmProgramSource) -> LfmProgram {
         num_addrs,
         arena_schema,
         public_len,
-        blake3_chunking: Blake3Chunking::default(),
         groups,
     }
 }
@@ -590,7 +525,6 @@ pub(crate) fn compile_parallel_sliced(source: LfmProgramSource, slice: usize) ->
         num_addrs,
         arena_schema,
         public_len,
-        blake3_chunking: Blake3Chunking::default(),
         groups,
     }
 }
@@ -607,7 +541,6 @@ pub(crate) struct GroupBuilders {
     xalu: ColumnGroupBuilder,
     select: ColumnGroupBuilder,
     bitdec: ColumnGroupBuilder,
-    blake3: ColumnGroupBuilder,
     lanes: ColumnGroupBuilder,
     hint: ColumnGroupBuilder,
     public: ColumnGroupBuilder,
@@ -626,7 +559,6 @@ impl GroupBuilders {
             self.xalu,
             self.select,
             self.bitdec,
-            self.blake3,
             self.lanes,
             self.hint,
             self.public,
@@ -648,7 +580,6 @@ impl GroupBuilders {
             xalu: next(),
             select: next(),
             bitdec: next(),
-            blake3: next(),
             lanes: next(),
             hint: next(),
             public: next(),
@@ -666,7 +597,6 @@ impl GroupBuilders {
             xalu: self.xalu.finish(),
             select: self.select.finish(),
             bitdec: self.bitdec.finish(),
-            blake3: self.blake3.finish(),
             lanes: self.lanes.finish(),
             hint: self.hint.finish(),
             public: self.public.finish(),
@@ -692,7 +622,6 @@ pub(crate) fn emit_rows(instrs: &[Instr], b3l_first: usize) -> GroupBuilders {
     let mut xalu = ColumnGroupBuilder::new(layout::xalu::PREP_WIDTH);
     let mut select = ColumnGroupBuilder::new(layout::select::PREP_WIDTH);
     let mut bitdec = ColumnGroupBuilder::new(layout::bitdec::PREP_WIDTH);
-    let mut blake3 = ColumnGroupBuilder::new(layout::blake3::PREP_WIDTH);
     let mut lanes = ColumnGroupBuilder::new(layout::lanes::PREP_WIDTH);
     let mut hint = ColumnGroupBuilder::new(layout::hint::PREP_WIDTH);
     let mut public = ColumnGroupBuilder::new(layout::public::PREP_WIDTH);
@@ -800,24 +729,6 @@ pub(crate) fn emit_rows(instrs: &[Instr], b3l_first: usize) -> GroupBuilders {
                     bitdec.set(r, l::HALF1_ADDR, fe(h1.0.0));
                     bitdec.set(r, l::HALF1_MULT, fe(h1.1));
                 }
-            }
-            Instr::Blake3(op) => {
-                use layout::blake3 as l;
-                let r = blake3.open_row();
-                for j in 0..l::IN_WORDS {
-                    blake3.set(r, l::in_addr(j), fe(op.ins[j].0));
-                }
-                for j in 0..l::OUT_WORDS {
-                    blake3.set(r, l::out_addr(j), fe(op.outs[j].0));
-                    blake3.set(r, l::mult(j), fe(op.mults[j]));
-                }
-                if let Some(rev) = &op.rev {
-                    for w in 0..l::DIGEST_WORDS {
-                        blake3.set(r, l::rev_addr(w), fe(rev.outs[w].0));
-                        blake3.set(r, l::rev_mult(w), fe(rev.mults[w]));
-                    }
-                }
-                blake3.set(r, l::MU, FE::one());
             }
             Instr::Mux {
                 bit,
@@ -953,7 +864,6 @@ pub(crate) fn emit_rows(instrs: &[Instr], b3l_first: usize) -> GroupBuilders {
         xalu,
         select,
         bitdec,
-        blake3,
         lanes,
         hint,
         public,

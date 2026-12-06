@@ -3157,7 +3157,7 @@ pub struct ChipRows {
     pub bitdec: usize,
     pub consts: usize,
     pub public: usize,
-    /// `Blake3` and `B3l`.
+    /// `B3l`, the lean compressions.
     pub accel: usize,
 }
 
@@ -3251,7 +3251,7 @@ impl ChipRows {
                 Instr::BitDec { .. } => &mut rows.bitdec,
                 Instr::Const { .. } => &mut rows.consts,
                 Instr::Public { .. } => &mut rows.public,
-                Instr::Blake3(_) | Instr::B3l(_) => &mut rows.accel,
+                Instr::B3l(_) => &mut rows.accel,
             };
             *chip += 1;
         }

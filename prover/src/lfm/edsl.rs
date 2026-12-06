@@ -110,47 +110,14 @@ impl core::ops::Deref for WrapDigest {
 /// A 32-byte BLAKE3 digest. See [`WrapDigest`].
 pub type Blake3Digest = WrapDigest;
 
-/// Halves in a 32-byte digest.
-pub const DIGEST_HALVES: usize = 8;
-
-/// The eight halves of a BYTE digest, ready to be streamed into another hash.
-///
-/// ⛔ **NOT hash-agnostic, whatever an earlier version of this comment said.**
-/// It indexes `d[1]`, and an algebraic `WrapDigest` is ONE cell whose second
-/// slot REPEATS the first ([`WrapDigest::from_cell`]) — so on that arm this
-/// would return `lo ‖ lo`: eight plausible halves, four of them a duplicate,
-/// with nothing to notice. The assert below is what makes that loud instead.
-///
-/// ✓ VERIFIED unreachable on the algebraic arm today: the only caller is
-/// `parent_stream`, inside [`WrapHash::hash_pair`]'s `Some(byte_hash)` arm. The
-/// assert is for the NEXT caller, since the stale claim is exactly what would
-/// invite one. The felt view of an algebraic digest is
-/// `epoch::RootCells::byte_halves`, which renders each felt big-endian rather
-/// than pretending the cells are `u32` lanes.
-pub fn digest_halves(b: &mut LfmBuilder, d: WrapDigest) -> [Felt; DIGEST_HALVES] {
-    assert_eq!(
-        d.cells().len(),
-        DIGEST_HALVES / 4,
-        "digest_halves is the BYTE digest's view; an algebraic digest's felts \
-         are not `u32` halves and go through RootCells::byte_halves"
-    );
-    let lo = b.unpack(d[0]);
-    let hi = b.unpack(d[1]);
-    core::array::from_fn(|h| if h < 4 { lo[h] } else { hi[h - 4] })
-}
-
 /// The byte stream a Merkle LEAF hashes, and the shape it covers.
 ///
-/// Split out of [`WrapHash::leaf_hash`] so the group's boundary is explicit
-/// data rather than a length the hash call happens to receive: the batched
-/// (mixed-height, per-matrix) leaf the MMCS lane needs adds a header to
-/// exactly this, and can do so without re-cutting the emitter.
-///
-/// Every element is a base field element rendered as its canonical `u64` in
+/// The leaf hash itself takes the values as `Felts` blocks
+/// ([`WrapHash::leaf_hash`]); this byte rendering is the same message for a
+/// caller that needs it as halves. Every element is a base field element rendered as its canonical `u64` in
 /// BIG-endian bytes (`FieldElement<GoldilocksField>::stream_bytes`), so each
 /// costs one [`super::transcript_replay::felt_be_halves`]: one `LFM_BITDEC` row
-/// and 64 `LFM_BALU` rows. The byte content is the hash's input and is
-/// identical under both wrap hashes — only the framing above it differs.
+/// and 64 `LFM_BALU` rows.
 pub fn leaf_stream(b: &mut LfmBuilder, values: &[Felt]) -> (Vec<Felt>, usize) {
     use super::keccak_host::BYTES_PER_HALF;
     use super::transcript_replay::felt_be_halves;
@@ -162,24 +129,6 @@ pub fn leaf_stream(b: &mut LfmBuilder, values: &[Felt]) -> (Vec<Felt>, usize) {
     }
     let len_bytes = BYTES_PER_HALF * stream.len();
     (stream, len_bytes)
-}
-
-/// The 16 halves a BYTE-hash Merkle PARENT hashes: `left ‖ right`, 64 bytes.
-///
-/// ⛔ **Byte arms only, and this doc used to say "hash-agnostic".** It is
-/// reached solely from [`WrapHash::hash_pair`]'s `Some(byte_hash)` arm, and it
-/// goes through [`digest_halves`], which is the byte digest's view — a
-/// one-cell digest has no `u32` halves to stream.
-///
-/// `hash_new_parent` streams the two 32-byte nodes with no domain separation
-/// and no ordering flag: one BLAKE3 compression (exactly one 64-byte block).
-fn parent_stream(b: &mut LfmBuilder, left: WrapDigest, right: WrapDigest) -> Vec<Felt> {
-    let left_halves = digest_halves(b, left);
-    let right_halves = digest_halves(b, right);
-    let mut stream = Vec::with_capacity(2 * DIGEST_HALVES);
-    stream.extend(left_halves);
-    stream.extend(right_halves);
-    stream
 }
 
 // ===================== the wrap's commitment hash =====================
@@ -197,59 +146,35 @@ pub enum WrapHash {
 }
 
 impl WrapHash {
-    /// This configuration's byte-stream hash.
-    pub const fn byte_hash(self) -> ByteWrapHash {
-        match self {
-            WrapHash::Blake3 => ByteWrapHash::Blake3,
-        }
-    }
-
-    /// The Merkle LEAF hash of a row pair, in the production commitment layout.
-    ///
-    /// See [`leaf_stream`] for what the bytes are and what they cost; this adds
-    /// only the hash.
+    /// The Merkle LEAF hash of a row pair, in the production commitment layout:
+    /// the values' canonical big-endian bytes ([`leaf_stream`]'s message),
+    /// eight a `Felts` block on the lean tables.
     pub fn leaf_hash(self, b: &mut LfmBuilder, values: &[Felt]) -> WrapDigest {
-        match self.byte_hash() {
-            ByteWrapHash::Blake3 if b.b3_lean() => {
-                assert!(!values.is_empty(), "a leaf covers at least one column");
-                b3_felt_chain(b, ChainStart::Iv, 0, values, 8 * values.len())
-            }
-            h => {
-                let (stream, len_bytes) = leaf_stream(b, values);
-                h.hash_bytes(b, &stream, len_bytes)
-            }
-        }
+        assert!(!values.is_empty(), "a leaf covers at least one column");
+        b3_felt_chain(b, ChainStart::Iv, 0, values, 8 * values.len())
     }
 
     /// The production Merkle PARENT hash: `hash(left ‖ right)`.
     ///
-    /// One invocation — 64 bytes IS exactly one BLAKE3 block, built through `parent_stream`
-    /// (or as the lean block's four lanes). This is the step
+    /// One invocation — 64 bytes IS exactly one BLAKE3 block, the lean block's
+    /// four lanes. This is the step
     /// [`WrapHash::merkle_walk`] performs once per level after its `Select`, and
     /// the step a whole-tree build performs once per internal node with no
     /// `Select` at all: a tree's child ORDER is known when the program is
     /// emitted. Keeping the two callers on one primitive is what makes "the walk
     /// and the build hash the same way" a property of the code.
     pub fn hash_pair(self, b: &mut LfmBuilder, left: WrapDigest, right: WrapDigest) -> WrapDigest {
-        match self.byte_hash() {
-            ByteWrapHash::Blake3 if b.b3_lean() => {
-                // One block, the two digests' four words as they stand: no
-                // `Unpack` or `Pack`, the head range-checks every lane.
-                let (out, _) = b3_lean_compress(
-                    b,
-                    ChainStart::Iv,
-                    super::builder::B3Block::Lanes([left[0], left[1], right[0], right[1]]),
-                    (2 * COMMITMENT_BYTES) as u32,
-                    super::blake3::chain::FLAGS_ONE_BLOCK,
-                    false,
-                );
-                WrapDigest::from_pair(out[0], out[1])
-            }
-            h => {
-                let stream = parent_stream(b, left, right);
-                h.hash_bytes(b, &stream, 2 * COMMITMENT_BYTES)
-            }
-        }
+        // One block, the two digests' four words as they stand: no `Unpack`
+        // or `Pack`, the head range-checks every lane.
+        let (out, _) = b3_lean_compress(
+            b,
+            ChainStart::Iv,
+            super::builder::B3Block::Lanes([left[0], left[1], right[0], right[1]]),
+            (2 * COMMITMENT_BYTES) as u32,
+            super::blake3::chain::FLAGS_ONE_BLOCK,
+            false,
+        );
+        WrapDigest::from_pair(out[0], out[1])
     }
 
     /// Walk one Merkle authentication path under the production hash.
@@ -405,92 +330,27 @@ pub fn fri_fold(b: &mut LfmBuilder, lo: Ext, hi: Ext, zeta: Ext, inv_x: Felt) ->
     b.eadd(sum, scaled)
 }
 
-/// A configuration that hashes a BYTE STREAM — the two incumbents, and only
-/// them.
-///
-/// ★ It exists so that "this hash has a 32-byte digest" is a TYPE rather than a
-/// runtime check. [`WrapHash::byte_hash`] is the only way in, and it cannot
-/// produce one from an algebraic configuration — so the byte-stream
-/// constructions below are unreachable from the algebraic path by construction,
-/// which is what let the emit-time panic that used to guard them be deleted
-/// rather than retained.
-///
-/// The Merkle constructions (`leaf_hash`, `hash_pair`, `merkle_walk`) stay on
-/// [`WrapHash`] and are NOT split, because they are shape-generic: they take and
-/// return [`WrapDigest`], which carries its own width. Only the byte-STREAM
-/// entries have no algebraic meaning.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ByteWrapHash {
-    Blake3,
-}
-
-impl ByteWrapHash {
-    /// The hash of a byte stream supplied as `u32`-half felts.
-    ///
-    /// Four bytes per felt, little-endian ([`super::keccak_host::pack_stream`]):
-    /// a BLAKE3 message word is itself a little-endian `u32` of four
-    /// consecutive message bytes. 64-byte blocks with zero padding and an
-    /// explicit `block_len`.
-    pub fn hash_bytes(self, b: &mut LfmBuilder, stream: &[Felt], len_bytes: usize) -> WrapDigest {
-        match self {
-            ByteWrapHash::Blake3 => {
-                let d = blake3_256(b, stream, len_bytes);
-                WrapDigest::from_pair(d[0], d[1])
-            }
-        }
-    }
-
-    /// [`ByteWrapHash::hash_bytes`] returning BOTH the digest and its byte-REVERSED
-    /// form — what `DefaultTranscript::sample()` returns and re-absorbs.
-    ///
-    /// Free: the bus recomposes each `u32` lane from four byte columns, so the
-    /// reversal is a second `Linear` over the same columns
-    /// (`layout::blake3::REV_ADDR0`).
-    pub fn hash_bytes_with_rev(
-        self,
-        b: &mut LfmBuilder,
-        stream: &[Felt],
-        len_bytes: usize,
-    ) -> (WrapDigest, [Cell; 2]) {
-        match self {
-            ByteWrapHash::Blake3 => {
-                let (d, rev) = blake3_256_with_rev(b, stream, len_bytes);
-                (WrapDigest::from_pair(d[0], d[1]), rev)
-            }
-        }
-    }
-}
-
 // ============ the configured hash, as free functions ============
 //
 // Every construction below reads `b.wrap_hash()`. Call sites take no hash
 // parameter.
 
-/// [`ByteWrapHash::hash_bytes`] under a hash the CALLER has already established
-/// is a byte hash.
-///
-/// ⚠ It takes the hash rather than reading `b.wrap_hash()`, and that asymmetry
-/// with the other free functions here is deliberate: the rest are total over
-/// every configuration, this one is not. A caller reaches it by matching on
-/// [`WrapHash::byte_hash`].
-pub fn wrap_hash_bytes(
-    b: &mut LfmBuilder,
-    h: ByteWrapHash,
-    stream: &[Felt],
-    len_bytes: usize,
-) -> WrapDigest {
-    h.hash_bytes(b, stream, len_bytes)
+/// The hash of a byte stream supplied as `u32`-half felts: four bytes per
+/// felt, little-endian ([`super::keccak_host::pack_stream`]), 64-byte blocks
+/// with zero padding and an explicit `block_len` ([`blake3_256`]).
+pub fn wrap_hash_bytes(b: &mut LfmBuilder, stream: &[Felt], len_bytes: usize) -> WrapDigest {
+    blake3_256(b, stream, len_bytes)
 }
 
-/// [`ByteWrapHash::hash_bytes_with_rev`], on the same terms as
-/// [`wrap_hash_bytes`].
+/// [`wrap_hash_bytes`] returning BOTH the digest and its byte-REVERSED form —
+/// what `DefaultTranscript::sample()` returns and re-absorbs. Free on the bus:
+/// the lean head relabels the digest's bytes.
 pub fn wrap_hash_bytes_with_rev(
     b: &mut LfmBuilder,
-    h: ByteWrapHash,
     stream: &[Felt],
     len_bytes: usize,
 ) -> (WrapDigest, [Cell; 2]) {
-    h.hash_bytes_with_rev(b, stream, len_bytes)
+    blake3_256_with_rev(b, stream, len_bytes)
 }
 
 /// [`WrapHash::leaf_hash`] under the builder's configured hash.
@@ -619,9 +479,8 @@ fn midstate_words(b: &mut LfmBuilder, cv: &[u32; 8]) -> [Cell; 2] {
 
 /// [`blake3_256_resumed`] over FELTS rather than their halves: `Blake3Std(
 /// prefix ‖ values)`, each value its canonical eight big-endian bytes, the
-/// prefix's `skip` blocks already the chaining value `midstate`. On a lean
-/// builder the values enter as `Felts` blocks (no `BitDec` a value); otherwise
-/// through [`leaf_stream`].
+/// prefix's `skip` blocks already the chaining value `midstate`. The values
+/// enter as `Felts` blocks (no `BitDec` a value).
 pub fn blake3_felts_resumed(
     b: &mut LfmBuilder,
     midstate: &[u32; 8],
@@ -629,23 +488,19 @@ pub fn blake3_felts_resumed(
     values: &[Felt],
 ) -> Blake3Digest {
     use super::blake3::chain::BLOCK_LEN;
-    if b.b3_lean() {
-        let _ = b.felt_const(FE::zero());
-        let h = midstate_words(b, midstate);
-        return b3_felt_chain(
-            b,
-            ChainStart::Words(h),
-            skip,
-            values,
-            skip * BLOCK_LEN + 8 * values.len(),
-        );
-    }
-    let (stream, len_bytes) = leaf_stream(b, values);
-    blake3_256_resumed(b, midstate, skip, &stream, skip * BLOCK_LEN + len_bytes)
+    let _ = b.felt_const(FE::zero());
+    let h = midstate_words(b, midstate);
+    b3_felt_chain(
+        b,
+        ChainStart::Words(h),
+        skip,
+        values,
+        skip * BLOCK_LEN + 8 * values.len(),
+    )
 }
 
-/// Where a BLAKE3 chain starts: BLAKE3's IV, or a chaining value held in two
-/// words (constants: the IV interned, or a prefix's midstate).
+/// Where a BLAKE3 chain starts: BLAKE3's IV (the lean head reads none), or a
+/// chaining value held in two words (a digest, or a prefix's midstate).
 #[derive(Clone, Copy)]
 enum ChainStart {
     Iv,
@@ -761,30 +616,16 @@ fn blake3_absorb_all(
     len_bytes: usize,
     want_rev: bool,
 ) -> (Blake3Digest, Option<[Cell; 2]>) {
-    use super::blake3::BLAKE3_IV;
-
-    // The zero cell first, then the IV: interning emits a `Const` at first use,
-    // so this order is the program's (the chain's own lookup below is a hit).
+    // The zero cell first: interning emits a `Const` at first use, so this
+    // order is the program's (the chain's own lookup below is a hit). The lean
+    // IV row reads no chaining value: nothing to intern.
     let _ = b.felt_const(FE::zero());
-    if b.b3_lean() {
-        // The lean IV row reads no chaining value: nothing to intern.
-        return blake3_chain_from(b, ChainStart::Iv, 0, stream, len_bytes, want_rev);
-    }
-    // The initial chaining value: `BLAKE3_IV` as two interned constants. `h` is
-    // `u32` words 0..8, so word 0 is `IV[0..4]` and word 1 is `IV[4..8]`.
-    let iv_word = |b: &mut LfmBuilder, w: usize| -> Cell {
-        b.digest_const(core::array::from_fn(|l| {
-            FE::from(u64::from(BLAKE3_IV[4 * w + l]))
-        }))
-        .as_cell()
-    };
-    let h: [Cell; 2] = [iv_word(b, 0), iv_word(b, 1)];
-    blake3_chain_from(b, ChainStart::Words(h), 0, stream, len_bytes, want_rev)
+    blake3_chain_from(b, ChainStart::Iv, 0, stream, len_bytes, want_rev)
 }
 
 /// The chain of [`blake3_absorb_all`] from chaining value `h` at block
 /// `first`: blocks `first..` of a `len_bytes`-byte message whose halves from
-/// byte `64 · first` on are `stream`. At `first = 0` with `h` the IV it is the
+/// byte `64 · first` on are `stream`. At `first = 0` from the IV it is the
 /// whole message's chain, row for row.
 fn blake3_chain_from(
     b: &mut LfmBuilder,
@@ -811,7 +652,6 @@ fn blake3_chain_from(
     let zero = b.felt_const(FE::zero());
     let blocks = num_blocks(len_bytes);
     let mut rev: Option<[Cell; 2]> = None;
-    let lean = b.b3_lean();
     let mut cv = start;
 
     for block in first..blocks {
@@ -828,49 +668,20 @@ fn blake3_chain_from(
         });
 
         let last = block + 1 == blocks;
-        if lean {
-            // The lean tables' row: `block_len` and the flags are the row's
-            // constants, the chaining value the IV or the last digest.
-            let (out, rev_words) = b3_lean_compress(
-                b,
-                cv,
-                super::builder::B3Block::Lanes(message),
-                block_len_of(block, len_bytes),
-                block_flags(block, blocks),
-                last && want_rev,
-            );
-            if rev_words.is_some() {
-                rev = rev_words;
-            }
-            cv = ChainStart::Words(out);
-            continue;
+        // The lean tables' row: `block_len` and the flags are the row's
+        // constants, the chaining value the IV or the last digest.
+        let (out, rev_words) = b3_lean_compress(
+            b,
+            cv,
+            super::builder::B3Block::Lanes(message),
+            block_len_of(block, len_bytes),
+            block_flags(block, blocks),
+            last && want_rev,
+        );
+        if rev_words.is_some() {
+            rev = rev_words;
         }
-        let ChainStart::Words(h) = cv else {
-            unreachable!("LFM_BLAKE3 reads its chaining value from two words")
-        };
-
-        // `(t_lo, t_hi, block_len, flags)`. `t = 0` at every block: the
-        // construction is a single chunk that never ends (PA-PLAN §1.7, F1).
-        let params = b
-            .digest_const([
-                FE::zero(),
-                FE::zero(),
-                FE::from(u64::from(block_len_of(block, len_bytes))),
-                FE::from(u64::from(block_flags(block, blocks))),
-            ])
-            .as_cell();
-
-        let out = if block + 1 == blocks && want_rev {
-            let (out, rev_words) = b.blake3_compress_rev(h, message, params);
-            rev = Some(rev_words);
-            out
-        } else {
-            b.blake3_compress(h, message, params)
-        };
-        // The next block's chaining value is `out[0..8]` — output words 0 and 1
-        // — and so is the digest when this was the last block. One and the same,
-        // which is what the truncation to `[out[0], out[1]]` says.
-        cv = ChainStart::Words([out[0], out[1]]);
+        cv = ChainStart::Words(out);
     }
 
     match cv {

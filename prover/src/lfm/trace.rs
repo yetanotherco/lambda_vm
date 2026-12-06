@@ -7,9 +7,6 @@ use stark::trace::TraceTable;
 
 use crate::tables::types::{FE, GoldilocksExtension, GoldilocksField, zeroed_fe_vec};
 
-use crate::tables::bitwise;
-
-use super::blake3_chip;
 use super::chips::{balu, bitdec, const_, hint, lanes, public, select, xalu};
 use super::compiler::{ColumnGroup, LfmProgram};
 use super::executor::LfmRecords;
@@ -25,17 +22,10 @@ pub struct LfmTraces {
     pub xalu: TraceTable<F, E>,
     pub select: TraceTable<F, E>,
     pub bitdec: TraceTable<F, E>,
-    /// One trace per `LFM_BLAKE3` chunk (see [`super::chunking::Blake3Chunking`]).
-    /// A `Vec` even when the policy is the default single table, so the prove and
-    /// verify paths have one shape to walk rather than two.
-    pub blake3: Vec<TraceTable<F, E>>,
     pub lanes: TraceTable<F, E>,
     pub hint: TraceTable<F, E>,
     pub public: TraceTable<F, E>,
     pub range: TraceTable<F, E>,
-    /// The hosted `BITWISE` table: one shared instance whose multiplicities
-    /// count the lookups from every `LFM_BLAKE3` chunk.
-    pub bitwise: TraceTable<F, E>,
     /// The merged tables (`LAMBDA_VM_ZF_LFM_MERGE`), one per group of
     /// [`Self::merge_plan`], in its order: the group's chips side by side
     /// ([`super::merge`]). A merged chip's own field above is then an empty
@@ -274,8 +264,7 @@ fn chip_row(
 
 /// [`Walk::Parallel`]: the rows, chunked across the pool the rest of the prover
 /// already uses. No second pool — `rayon`'s global one, entered through the
-/// crate's `parallel` feature, exactly as `tables::bitwise` and
-/// `tables::trace_builder` enter it.
+/// crate's `parallel` feature, exactly as `tables::trace_builder` enters it.
 #[cfg(feature = "parallel")]
 fn fill_rows(
     data: &mut [FE],
@@ -372,38 +361,6 @@ pub(super) fn build_traces_merged(
     );
     let g = &program.groups;
 
-    // Slice BLAKE3 records and their preprocessed instruction group at the same chunk boundaries.
-    // Materialize each group only while filling its trace.
-    let blake3_traces: Vec<TraceTable<F, E>> = (0..program.blake3_chunk_count())
-        .map(|c| {
-            let group = program.blake3_chunk_group(c);
-            let base = program
-                .blake3_chunking
-                .chunk_range(g.blake3.real_rows, c)
-                .start;
-            chip_trace(walk, &group, blake3_chip::cols::NUM_COLUMNS, |row, out| {
-                blake3_chip::fill_blake3_witness(out, &records.blake3[base + row]);
-            })
-        })
-        .collect();
-
-    // BITWISE is a single shared table: its multiplicities are totals over the
-    // whole proof, so it is fed the complete operation list regardless of how
-    // the rows were chunked.
-    let mut histogram = bitwise::BitwiseHistogram::new();
-    // `LFM_BLAKE3` is a BITWISE consumer on every row — ~1,248 lookups per
-    // compression.
-    histogram.add_ops(&blake3_chip::bitwise_ops_for(&records.blake3));
-    // Omit BITWISE only if no instantiated chip sends to it. The empty placeholder then represents
-    // the zero histogram.
-    let bitwise_trace = if super::airs::ChipSet::for_program(program).bitwise {
-        let mut trace = bitwise::generate_bitwise_trace();
-        histogram.fill_multiplicities(&mut trace);
-        trace
-    } else {
-        TraceTable::new_main(Vec::new(), bitwise::cols::NUM_COLUMNS, 1)
-    };
-
     // The four chips a merge may take, as fillers both walks can run: a chip's
     // own `chip_trace`, or its part of a merged table.
     let balu_fill = |row: usize, out: &mut [FE]| {
@@ -487,7 +444,6 @@ pub(super) fn build_traces_merged(
                 out[bitdec::cols::GINV] = r.ginv;
             })
         }),
-        blake3: blake3_traces,
         lanes: own(MergeChip::Lanes, &g.lanes),
         hint: own(MergeChip::Hint, &g.hint),
         public: held(public::cols::NUM_COLUMNS, &|| {
@@ -503,7 +459,6 @@ pub(super) fn build_traces_merged(
                 |_, _| {},
             )
         }),
-        bitwise: bitwise_trace,
         merged,
         merge_plan: plan.clone(),
     }

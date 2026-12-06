@@ -126,8 +126,8 @@ type StreamPin = (&'static [usize], usize, (usize, u64));
 /// selectors run past `k0`. A pin moves only with the emitted program; move it
 /// in both files together.
 const GROUPED_LEG_STREAMS: [StreamPin; 2] = [
-    (&[8; 5], 8, (9261, 0x84d9_d1a1_64aa_4ce6)),
-    (&[8, 3, 8, 2, 4, 8], 8, (9254, 0x2b72_14f6_ed41_1bba)),
+    (&[8; 5], 8, (7343, 0x85e0_16b3_3a06_9b4a)),
+    (&[8, 3, 8, 2, 4, 8], 8, (7337, 0xc13d_e188_5a8d_fe53)),
 ];
 
 #[test]

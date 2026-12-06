@@ -9,7 +9,6 @@ use math::field::traits::IsPrimeField;
 use crate::tables::types::{FE, FEE, GoldilocksField};
 
 use super::b3l::B3lValues;
-use super::blake3_chip::Blake3Values;
 use super::compiler::{LfmColumnGroups, LfmProgram};
 use super::exec_schedule::{self, LevelSchedule};
 use super::instr::{Addr, ArenaId, BaseOp, ExtOp, Instr};
@@ -29,8 +28,8 @@ pub enum LfmExecError {
     NotBaseWord(u64),
     /// An ext-typed read found a nonzero lane 3.
     NotExtWord(u64),
-    /// A BLAKE3 input lane exceeds `u32`. The chip's BITWISE-bound recompositions would reject
-    /// it.
+    /// A lean BLAKE3 input lane exceeds `u32`. The head's range-checked byte recompositions
+    /// would reject it.
     NotU32Half {
         addr: u64,
         lane: usize,
@@ -144,9 +143,6 @@ pub struct LfmRecords {
     pub xalu: Vec<XaluRow>,
     pub select: Vec<SelectRow>,
     pub bitdec: Vec<BitDecRow>,
-    /// One `LFM_BLAKE3` row. Values only, like every other record: the chip's
-    /// addresses and multiplicities are preprocessed program data.
-    pub blake3: Vec<Blake3Values>,
     /// One word per Pack/Unpack row (the shared value columns).
     pub lanes: Vec<LfmWord>,
     pub hint: Vec<LfmWord>,
@@ -171,7 +167,6 @@ impl LfmRecords {
             xalu: Vec::with_capacity(groups.xalu.real_rows),
             select: Vec::with_capacity(groups.select.real_rows),
             bitdec: Vec::with_capacity(groups.bitdec.real_rows),
-            blake3: Vec::with_capacity(groups.blake3.real_rows),
             lanes: Vec::with_capacity(groups.lanes.real_rows),
             hint: Vec::with_capacity(groups.hint.real_rows),
             public: Vec::with_capacity(groups.public.real_rows),
@@ -219,7 +214,7 @@ impl LfmRecords {
             )+};
         }
         commit!(
-            balu, xalu, select, bitdec, blake3, lanes, hint, public, b3l, mux, cap, cap_read
+            balu, xalu, select, bitdec, lanes, hint, public, b3l, mux, cap, cap_read
         );
     }
 
@@ -229,7 +224,6 @@ impl LfmRecords {
             + groups.xalu.real_rows * size_of::<XaluRow>()
             + groups.select.real_rows * size_of::<SelectRow>()
             + groups.bitdec.real_rows * size_of::<BitDecRow>()
-            + groups.blake3.real_rows * size_of::<Blake3Values>()
             + groups.b3l.real_rows * size_of::<B3lValues>()
             + groups.mux.real_rows * size_of::<MuxRow>()
             + groups.cap_read.real_rows * size_of::<CapReadRow>()
@@ -766,56 +760,6 @@ fn step(
                     },
                 );
             }
-            Instr::Blake3(op) => {
-                use super::layout::blake3 as l;
-                // 7 words × 4 lanes → the 28 input `u32` words, with no spare
-                // slots: 28 divides by 4 exactly.
-                let mut words = [0u32; l::IN_U32];
-                for (j, cell) in op.ins.iter().enumerate() {
-                    let w = m.read_word(*cell)?;
-                    for (lane, value) in w.iter().enumerate() {
-                        let v = GoldilocksField::canonical(value.value());
-                        if v >= 1u64 << 32 {
-                            return Err(LfmExecError::NotU32Half { addr: cell.0, lane });
-                        }
-                        words[4 * j + lane] = v as u32;
-                    }
-                }
-                let values = Blake3Values {
-                    h: core::array::from_fn(|i| words[i]),
-                    m: core::array::from_fn(|i| words[8 + i]),
-                    t: u64::from(words[24]) | (u64::from(words[25]) << 32),
-                    block_len: words[26],
-                    flags: words[27],
-                };
-
-                let out = values.output_words();
-                for (j, cell) in op.outs.iter().enumerate() {
-                    let word: LfmWord =
-                        core::array::from_fn(|lane| FE::from(u64::from(out[4 * j + lane])));
-                    m.write(*cell, word)?;
-                }
-                if let Some(rev) = &op.rev {
-                    // The 32-byte digest is `out[0..8]` little-endian; reversing
-                    // it is reading those bytes back-to-front, which is what the
-                    // chip's flipped-coefficient send computes on the AIR side.
-                    let mut digest = [0u8; 32];
-                    for i in 0..8 {
-                        digest[4 * i..4 * i + 4].copy_from_slice(&out[i].to_le_bytes());
-                    }
-                    digest.reverse();
-                    for (w, cell) in rev.outs.iter().enumerate() {
-                        let word: LfmWord = core::array::from_fn(|lane| {
-                            let h = 4 * w + lane;
-                            let mut b = [0u8; 4];
-                            b.copy_from_slice(&digest[4 * h..4 * h + 4]);
-                            FE::from(u64::from(u32::from_le_bytes(b)))
-                        });
-                        m.write(*cell, word)?;
-                    }
-                }
-                sink.put(&mut records.blake3, values);
-            }
             Instr::B3l(op) => {
                 let (values, digest) = b3l_compute(&m.memory, op)?;
                 b3l_apply(&mut m.memory, op, &digest)?;
@@ -1076,7 +1020,6 @@ fn execute_inner(
             records.xalu.len(),
             records.select.len(),
             records.bitdec.len(),
-            records.blake3.len(),
             records.lanes.len(),
             records.hint.len(),
             records.public.len(),
@@ -1087,7 +1030,6 @@ fn execute_inner(
             program.groups.xalu.real_rows,
             program.groups.select.real_rows,
             program.groups.bitdec.real_rows,
-            program.groups.blake3.real_rows,
             program.groups.lanes.real_rows,
             program.groups.hint.real_rows,
             program.groups.public.real_rows,

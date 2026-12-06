@@ -38,32 +38,6 @@ pub enum ExtOp {
     MulBase,
 }
 
-/// Operands of an [`Instr::Blake3`]: 7 words of `u32` input in, 4 words of
-/// compression output out, plus each output's static read count.
-///
-/// The 28 input `u32` words are `h[8] ‖ m[16] ‖ t_lo ‖ t_hi ‖ block_len ‖
-/// flags`, four to a machine word — so word 0–1 carry `h`, words 2–5 carry `m`,
-/// and word 6 is `(t_lo, t_hi, block_len, flags)`. 28 divides by 4 exactly,
-/// so there are no unused lane slots. Every lane of every input word must be a
-/// canonical value below `2^32`.
-#[derive(Debug, Clone)]
-pub struct Blake3Operands {
-    pub ins: [Addr; layout::blake3::IN_WORDS],
-    pub outs: [Addr; layout::blake3::OUT_WORDS],
-    pub mults: [u64; layout::blake3::OUT_WORDS],
-    /// When set, the row ALSO writes the byte-reversed 32-byte digest as two
-    /// words — the production transcript's `sample()`. Free on the bus (see
-    /// `layout::blake3::REV_ADDR0`).
-    pub rev: Option<Blake3ReversedDigest>,
-}
-
-/// The reversed-digest outputs of a BLAKE3 row (see `layout::blake3::REV_ADDR0`).
-#[derive(Debug, Clone)]
-pub struct Blake3ReversedDigest {
-    pub outs: [Addr; layout::blake3::DIGEST_WORDS],
-    pub mults: [u64; layout::blake3::DIGEST_WORDS],
-}
-
 /// The chaining value an [`Instr::B3l`] compression starts from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum B3lCv {
@@ -241,16 +215,11 @@ pub enum Instr {
         outs: [Addr; 4],
         mults: [u64; 4],
     },
-    /// One BLAKE3 compression over 7 input words, writing 4 output words.
-    ///
-    /// Boxed: the operand arrays are ~150 bytes, twice the next largest
-    /// variant, and inlining them would grow every instruction in the program
-    /// vector.
-    Blake3(Box<Blake3Operands>),
     /// One standard 7-round BLAKE3 compression on the lean tables (`B3L_HEAD`,
     /// `B3L_ROUND`, `B3L_XOR`), which only the block prover (W-LFM) proves.
     ///
-    /// Boxed for the reason `Blake3` is.
+    /// Boxed: the operand arrays would grow every instruction in the program
+    /// vector.
     B3l(Box<B3lOperands>),
     Public {
         addr: Addr,
@@ -270,12 +239,6 @@ impl Instr {
             | Instr::Hint { out: a, .. }
             | Instr::Pack { out: a, .. } => out.push(*a),
             Instr::Unpack { outs, .. } => out.extend_from_slice(outs),
-            Instr::Blake3(k) => {
-                out.extend_from_slice(&k.outs);
-                if let Some(rev) = &k.rev {
-                    out.extend_from_slice(&rev.outs);
-                }
-            }
             Instr::Select { out_l, out_r, .. } => {
                 out.push(*out_l);
                 out.push(*out_r);
@@ -339,9 +302,6 @@ impl Instr {
             }
             Instr::Pack { lanes, .. } => out.extend_from_slice(lanes),
             Instr::Unpack { input, .. } => out.push(*input),
-            // Every input word is read on every row: the chip has one mode, so
-            // there is no gated operand and no placeholder to exclude.
-            Instr::Blake3(k) => out.extend_from_slice(&k.ins),
             // The chaining value's words unless the IV, then the block's words:
             // exactly the head's memory receives, each gated by its mode.
             Instr::B3l(k) => out.extend(k.read_words()),

@@ -100,24 +100,18 @@ fn run_leaf<L: crate::block_whir::LocalPart>(
         .map_err(|e| format!("{e:?}"))
 }
 
-/// The BLAKE3 rows a program emits, by chip: `(lean, LFM_BLAKE3, any other
-/// hash row)`.
-fn hash_rows(program: &LfmProgram) -> (usize, usize, usize) {
-    let mut out = (0, 0, 0);
-    for instr in &program.instrs {
-        match instr {
-            Instr::B3l(_) => out.0 += 1,
-            Instr::Blake3(_) => out.1 += 1,
-            _ => {}
-        }
-    }
-    out
+/// The lean BLAKE3 rows a program emits: the machine's one hash instruction.
+fn hash_rows(program: &LfmProgram) -> usize {
+    program
+        .instrs
+        .iter()
+        .filter(|i| matches!(i, Instr::B3l(_)))
+        .count()
 }
 
 /// ★ THE LEAF GATE. Under the BLAKE3 base, one tree a polynomial and one a run
 /// (joint leaves), at one, two and three leaves: every leaf executes over the
-/// honest proof under both lowerings (the lean tables' rows, then
-/// `LFM_BLAKE3`'s), hashing with that lowering's rows alone; every leaf
+/// honest proof, hashing with the lean tables' rows; every leaf
 /// publishes the plan's id, one state (two words) and the output; and the
 /// leaves' bus shares cancel — the block's bus, checked once over every table,
 /// closes across them, which only a leaf that verified every group against
@@ -139,11 +133,11 @@ fn blake3_leaves_execute_and_close_the_bus() {
             ("test_keccak", 1),
         ] {
             let (elf, proof) = b3_block(name, &format, 3);
-            for lean in [true, false] {
-                let plan = b3_plan(&elf, &proof, &format, leaves).with_b3_lean(lean);
+            {
+                let plan = b3_plan(&elf, &proof, &format, leaves);
                 let layout = plan.child_layout();
                 assert_eq!(plan.digest_words(), 2, "a BLAKE3 root is two words");
-                let label = format!("{name} {group:?}/{trees:?} lean {lean}");
+                let label = format!("{name} {group:?}/{trees:?}");
                 for g in 0..plan.num_groups() {
                     let (polys, n_stack) = plan.group_stack(g);
                     println!(
@@ -156,17 +150,12 @@ fn blake3_leaves_execute_and_close_the_bus() {
                 let mut words = Vec::new();
                 for k in 0..plan.partition().num_leaves() {
                     let program = plan.leaf_program(k).expect("the leaf emits");
-                    let (b3l, blake3, other) = hash_rows(&program);
-                    assert_eq!(other, 0, "{label} leaf {k}: no felt-sponge row");
-                    if lean {
-                        assert!(b3l > 0 && blake3 == 0, "{label} leaf {k}: lean rows only");
-                    } else {
-                        assert!(blake3 > 0 && b3l == 0, "{label} leaf {k}: LFM_BLAKE3 only");
-                    }
+                    let b3l = hash_rows(&program);
+                    assert!(b3l > 0, "{label} leaf {k}: lean rows");
                     println!(
                         "B3 LEAF {label} {k}: groups {:?} · compressions {} · instructions {} · rows {:?}",
                         plan.partition().leaf(k),
-                        b3l + blake3,
+                        b3l,
                         program.instrs.len(),
                         ChipRows::of(&program)
                     );
@@ -436,9 +425,8 @@ fn blake3_level0_census_on_a_real_block() {
     for k in 0..plan.partition().num_leaves() {
         let g = plan.partition().leaf(k)[0];
         let program = plan.leaf_program(k).expect("the leaf emits");
-        let (leaf_b3l, blake3, other) = hash_rows(&program);
+        let leaf_b3l = hash_rows(&program);
         let b3l = loads[g].accel;
-        assert_eq!((blake3, other), (0, 0), "group {g}: lean rows only");
         let chips = super::airs::lfm_chip_census(&program);
         // The leaf's one-output selects are LEAN_MUX rows (a lean table, outside
         // the chip census): their cells belong to the field side too.
@@ -539,7 +527,7 @@ fn blake3_level0_census_on_a_real_block() {
             WhirBlockPlan::derive_blake3(&elf, &opts, &cfg.format, proof.statement(), 1, None)
                 .expect("the one-leaf plan");
         let program = whole.leaf_program(0).expect("the whole block's leaf");
-        let (b3l, _, _) = hash_rows(&program);
+        let b3l = hash_rows(&program);
         let t = std::time::Instant::now();
         let ok = run_leaf(&whole, &proof, 0).is_ok();
         println!(
@@ -649,20 +637,19 @@ fn blake3_round_form_leaves_execute_and_refuse_the_other_form() {
             "{name}: the leaf's statement is the host's"
         );
 
-        // Every leaf executes, under both lowerings.
-        for lean in [true, false] {
-            let plan = b3_plan(&elf, &honest, &w, leaves).with_b3_lean(lean);
+        // Every leaf executes.
+        {
             let layout = plan.child_layout();
             let id = id_words(plan.id());
             let mut sum = FEE::zero();
             for k in 0..plan.partition().num_leaves() {
                 let words = run_leaf(&plan, &honest, k)
-                    .unwrap_or_else(|e| panic!("{name} lean {lean} leaf {k}: refused: {e}"));
+                    .unwrap_or_else(|e| panic!("{name} leaf {k}: refused: {e}"));
                 assert_eq!(words[layout.id(0)], id[0]);
                 assert_eq!(words[layout.id(1)], id[1]);
                 sum += word_as_ext(&words[layout.sum()]).expect("an extension share");
             }
-            assert_eq!(sum, FEE::zero(), "{name} lean {lean}: the shares cancel");
+            assert_eq!(sum, FEE::zero(), "{name}: the shares cancel");
         }
 
         // Each form's leaves refuse the other's proof.

@@ -17,7 +17,6 @@ pub mod airs;
 pub mod b3l;
 pub mod b3l_tables;
 pub mod blake3;
-pub mod blake3_chip;
 pub mod blake3_lean;
 pub mod block_node;
 #[cfg(feature = "parallel")]
@@ -105,7 +104,7 @@ pub mod wlfm_knobs;
 pub mod wlfm_leg;
 pub mod word;
 
-pub use airs::{LfmAirs, NUM_LFM_CHIPS, num_lfm_airs};
+pub use airs::{LfmAirs, NUM_LFM_CHIPS};
 pub use builder::{ArenaSchema, LfmBuilder, LfmProgramSource};
 pub use commit::{commit_columns, commit_group, commit_lde_columns, lde_columns};
 pub use compiler::{ColumnGroup, LfmColumnGroups, LfmProgram, compile};

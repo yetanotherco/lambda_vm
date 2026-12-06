@@ -252,8 +252,8 @@ mod device_parity {
     fn the_device_commit_matches_the_host_commit_above_the_floor() {
         let options = GoldilocksCubicProofOptions::with_blowup(4).expect("options");
         // 4,096 · 4 = 16,384 is exactly the floor; 8,192 clears it with margin.
-        // The widths are the production extremes: 1 (LFM_RANGE), 20
-        // (LFM_BLAKE3), 134 (LFM_BITDEC, the widest prep group there is).
+        // The widths: 1 (LFM_RANGE), 20 (a mid-width group), 134 (LFM_BITDEC,
+        // the widest prep group there is).
         for (rows, width) in [(4_096usize, 1usize), (8_192, 20), (4_096, 134)] {
             let g = group(rows, width);
             let lde = rows * options.blowup_factor as usize;

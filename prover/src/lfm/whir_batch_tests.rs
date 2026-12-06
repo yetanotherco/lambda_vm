@@ -968,17 +968,12 @@ fn the_leg_is_the_host(run: &RunView<'_>, what: &str) {
     assert_eq!(got, want, "{what}: the leg's verdict is the host's");
 }
 
-/// BLAKE3 compressions a program emits, whichever lowering it took.
+/// BLAKE3 compressions a program emits.
 fn blake3_compressions(program: &LfmProgram) -> usize {
     program
         .instrs
         .iter()
-        .filter(|i| {
-            matches!(
-                i,
-                super::instr::Instr::Blake3(_) | super::instr::Instr::B3l(_)
-            )
-        })
+        .filter(|i| matches!(i, super::instr::Instr::B3l(_)))
         .count()
 }
 

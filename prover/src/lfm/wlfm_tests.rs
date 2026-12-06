@@ -1115,54 +1115,14 @@ fn the_wlfm_format_reads_no_environment() {
 // The chip-set tag
 // =============================================================================
 
-/// ★ The chip-set tag keeps its frozen bit layout: injective over the four
-/// masks, bit 0 (the retired keccak family's) always zero, bit 3 (the retired
-/// `LFM_HASH` table's, inverted: set when the table is absent) always one. The
-/// W-LFM mask (no `LFM_BLAKE3`, no `BITWISE`) is `0b1100`, the byte every
-/// level program's identity folds.
+/// ★ The chip-set byte every W-LFM program's identity folds keeps the retired
+/// mask's frozen layout (`0b1100`: no keccak family, no `LFM_BLAKE3`, `BITWISE`
+/// and `LFM_HASH` dropped), and a build states it under the levels' socket's
+/// tag (5, unchanged): the two bytes `wlfm_program_id` folds after its tag.
 #[test]
-fn the_chip_set_tag_keeps_its_bit_layout() {
-    use super::airs::ChipSet;
-    let mut tags = std::collections::BTreeMap::new();
-    for bits in 0u8..4 {
-        let mask = ChipSet {
-            blake3: bits & 1 != 0,
-            bitwise: bits & 2 != 0,
-        };
-        let tag = mask.as_tag();
-        if let Some(other) = tags.insert(tag, mask) {
-            panic!("{mask:?} and {other:?} share the tag {tag:#06b}");
-        }
-        let expected = ((mask.blake3 as u8) << 1) | ((!mask.bitwise as u8) << 2) | 0b1000;
-        assert_eq!(tag, expected, "{mask:?}");
-    }
-    let wlfm = ChipSet {
-        blake3: false,
-        bitwise: false,
-    };
-    assert_eq!(wlfm.as_tag(), 0b1100, "the W-LFM mask's byte");
-}
-
-/// ⛔ A W-LFM chip set with `LFM_BLAKE3` or `BITWISE` is refused by name; the
-/// W-LFM mask is admitted, and a build states it under the levels' socket's
-/// tag (5, unchanged).
-#[test]
-fn the_wlfm_chip_set_is_the_only_one_admitted() {
-    use super::airs::ChipSet;
-    use super::wlfm::check_chip_set;
-    for (blake3, bitwise) in [(true, false), (false, true), (true, true)] {
-        let refused = check_chip_set(ChipSet { blake3, bitwise })
-            .expect_err("a chip set with BLAKE3 or BITWISE is refused");
-        assert!(refused.contains("WHIR recursion chip set"), "{refused}");
-    }
-    let wlfm = ChipSet {
-        blake3: false,
-        bitwise: false,
-    };
-    assert_eq!(check_chip_set(wlfm), Ok(()));
+fn a_wlfm_build_folds_the_frozen_chip_and_socket_bytes() {
+    assert_eq!(super::airs::WLFM_CHIP_TAG, 0b1100, "the W-LFM chip byte");
     let a = build(&honest(), WlfmRate::Two).artifacts;
     assert_eq!(a.hasher, crate::hash_pin::LEVELS_HASH_SOCKET);
     assert_eq!(a.hasher.as_tag(), 5, "the levels' socket's tag");
-    assert_eq!(a.chip_set, wlfm, "the W-LFM mask");
-    assert_eq!(a.chip_set.as_tag(), 0b1100, "the W-LFM mask's tag");
 }

@@ -2468,7 +2468,6 @@ fn two_leaf_program_ids_are_pinned() {
             .map(|air| air.name().to_string())
             .collect();
         assert!(!names.iter().any(|n| n == "LFM_HASH"), "{names:?}");
-        assert_eq!(artifacts.chip_set.as_tag(), 0b1100);
     }
 }
 

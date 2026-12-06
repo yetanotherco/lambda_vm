@@ -121,7 +121,6 @@ pub(super) fn assert_executions_identical(
     assert_rows_identical(case, "LFM_XALU", &ra.xalu, &rb.xalu);
     assert_rows_identical(case, "LFM_SELECT", &ra.select, &rb.select);
     assert_rows_identical(case, "LFM_BITDEC", &ra.bitdec, &rb.bitdec);
-    assert_rows_identical(case, "LFM_BLAKE3", &ra.blake3, &rb.blake3);
     assert_rows_identical(case, "LFM_LANES", &ra.lanes, &rb.lanes);
     assert_rows_identical(case, "LFM_HINT", &ra.hint, &rb.hint);
     assert_rows_identical(case, "LFM_PUBLIC", &ra.public, &rb.public);
@@ -220,7 +219,6 @@ fn the_parallel_executor_is_byte_identical_to_the_serial_reference() {
             ("LFM_XALU", r.xalu.len()),
             ("LFM_SELECT", r.select.len()),
             ("LFM_BITDEC", r.bitdec.len()),
-            ("LFM_BLAKE3", r.blake3.len()),
             ("LFM_LANES", r.lanes.len()),
             ("LFM_HINT", r.hint.len()),
             ("LFM_PUBLIC", r.public.len()),
@@ -309,7 +307,6 @@ const RECORDED_CHIPS: &[&str] = &[
     "LFM_XALU",
     "LFM_SELECT",
     "LFM_BITDEC",
-    "LFM_BLAKE3",
     "LFM_LANES",
     "LFM_HINT",
     "LFM_PUBLIC",
@@ -324,7 +321,6 @@ const RECORDED_CHIPS: &[&str] = &[
 /// would go on quoting the old one.
 #[test]
 fn the_record_rows_are_the_widths_the_sizing_assumes() {
-    use super::blake3_chip::Blake3Values;
     use super::executor::{BaluRow, BitDecRow, SelectRow, XaluRow};
     use super::word::LfmWord;
     use std::mem::size_of;
@@ -334,7 +330,6 @@ fn the_record_rows_are_the_widths_the_sizing_assumes() {
         ("XaluRow", size_of::<XaluRow>(), 96),
         ("SelectRow", size_of::<SelectRow>(), 136),
         ("BitDecRow", size_of::<BitDecRow>(), 528),
-        ("Blake3Values", size_of::<Blake3Values>(), 112),
         ("LfmWord", size_of::<LfmWord>(), 32),
     ] {
         assert_eq!(
@@ -460,14 +455,14 @@ fn merging_adjacent_levels_fails_at_one_address_every_run() {
 /// little work over all three (as a node's cross-child checks are).
 fn three_children_program(len_bytes: usize) -> super::compiler::LfmProgram {
     use super::builder::LfmBuilder;
-    use super::edsl::{ByteWrapHash, WrapHash, wrap_hash_bytes};
+    use super::edsl::{WrapHash, wrap_hash_bytes};
     let mut b = LfmBuilder::new().with_wrap_hash(WrapHash::Blake3);
     let halves = super::keccak_host::num_stream_halves(len_bytes) as u32;
     let mut firsts = Vec::new();
     for _ in 0..3 {
         let arena = b.declare_arena(halves);
         let stream: Vec<_> = (0..halves).map(|i| b.hint_felt(arena, i)).collect();
-        let digest = wrap_hash_bytes(&mut b, ByteWrapHash::Blake3, &stream, len_bytes);
+        let digest = wrap_hash_bytes(&mut b, &stream, len_bytes);
         b.public(digest[0]);
         b.public(digest[1]);
         firsts.push(stream[0]);
@@ -600,7 +595,7 @@ fn a_streamed_execution_refuses_an_incomplete_or_malformed_landing() {
 /// in the last run.
 fn one_arena_case() -> (Case, u32) {
     use super::builder::LfmBuilder;
-    use super::edsl::{ByteWrapHash, WrapHash, wrap_hash_bytes};
+    use super::edsl::{WrapHash, wrap_hash_bytes};
     let len = 202;
     let mut b = LfmBuilder::new().with_wrap_hash(WrapHash::Blake3);
     let halves = super::keccak_host::num_stream_halves(len) as u32;
@@ -610,7 +605,7 @@ fn one_arena_case() -> (Case, u32) {
         let stream: Vec<_> = (0..halves)
             .map(|i| b.hint_felt(arena, run * halves + i))
             .collect();
-        let digest = wrap_hash_bytes(&mut b, ByteWrapHash::Blake3, &stream, len);
+        let digest = wrap_hash_bytes(&mut b, &stream, len);
         b.public(digest[0]);
         b.public(digest[1]);
         firsts.push(stream[0]);
@@ -1259,7 +1254,7 @@ fn a_word_of_a_piece_not_landed_or_in_no_piece_is_refused() {
 /// merge.
 fn uneven_children_case(counts: &[usize]) -> Case {
     use super::builder::LfmBuilder;
-    use super::edsl::{ByteWrapHash, WrapHash, wrap_hash_bytes};
+    use super::edsl::{WrapHash, wrap_hash_bytes};
     let len = 202;
     let mut b = LfmBuilder::new().with_wrap_hash(WrapHash::Blake3);
     let halves = super::keccak_host::num_stream_halves(len) as u32;
@@ -1267,7 +1262,7 @@ fn uneven_children_case(counts: &[usize]) -> Case {
     for _ in 0..counts.iter().sum::<usize>() {
         let arena = b.declare_arena(halves);
         let stream: Vec<_> = (0..halves).map(|i| b.hint_felt(arena, i)).collect();
-        let digest = wrap_hash_bytes(&mut b, ByteWrapHash::Blake3, &stream, len);
+        let digest = wrap_hash_bytes(&mut b, &stream, len);
         b.public(digest[0]);
         firsts.push(stream[0]);
     }

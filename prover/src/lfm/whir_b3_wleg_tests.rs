@@ -52,19 +52,13 @@ fn b3_child(rate: WlfmRate) -> (WlfmChild, WlfmProof, LfmProgram, Vec<LfmWord>) 
     (child, proof, leg, arena)
 }
 
-/// The leg's hash rows: `(lean BLAKE3, any other hash row)`.
-fn hash_rows(program: &LfmProgram) -> (usize, usize) {
-    let lean = program
+/// The leg's hash rows: lean BLAKE3, the machine's one hash instruction.
+fn hash_rows(program: &LfmProgram) -> usize {
+    program
         .instrs
         .iter()
         .filter(|i| matches!(i, Instr::B3l(_)))
-        .count();
-    let other = program
-        .instrs
-        .iter()
-        .filter(|i| matches!(i, Instr::Blake3(_)))
-        .count();
-    (lean, other)
+        .count()
 }
 
 /// ★ THE GATE. The BLAKE3 leg executes an honest BLAKE3 child's arena and
@@ -77,9 +71,8 @@ fn the_blake3_leg_executes_an_honest_child_and_refuses_tampered_ones() {
     let _small = test_format::set(Some(12));
     for rate in [WlfmRate::Two, WlfmRate::Sixteen] {
         let (_, proof, leg, arena) = b3_child(rate);
-        let (lean, other) = hash_rows(&leg);
+        let lean = hash_rows(&leg);
         assert!(lean > 0, "{rate:?}: the leg hashes with the lean rows");
-        assert_eq!(other, 0, "{rate:?}: and with nothing else");
         assert_eq!(leg.arena_schema.lens, vec![arena.len() as u32]);
         let published =
             runs(&leg, arena.clone()).unwrap_or_else(|e| panic!("the honest leg at {rate:?}: {e}"));

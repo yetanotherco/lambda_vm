@@ -44,7 +44,7 @@ use super::super::whir_open::RootLanes;
 use super::super::whir_poly::emit_eq_eval;
 use super::super::whir_transcript::{SpongeEntry, WhirTranscript};
 use super::super::word::{LfmWord, ext_word, word_as_ext};
-use super::{HostTranscript, builder, hash_rows, under_both};
+use super::{HostTranscript, builder, hash_rows, under_lean};
 
 type F = GoldilocksField;
 type E = GoldilocksExtension;
@@ -372,7 +372,7 @@ pub(super) fn runs(program: &LfmProgram, words: Vec<LfmWord>) -> bool {
 /// the closed form's — fewer than the same chain's under today's form.
 #[test]
 fn a_round_form_blake3_chain_executes_and_costs_its_closed_form() {
-    under_both(|lowering| {
+    under_lean(|lowering| {
         for c in cases() {
             let f = fixture(&c);
             let leg = program(&f.shape);
@@ -558,7 +558,7 @@ fn host_weight(f: &Fixture, draws: &[HostDraw]) -> FEE {
 /// host's draws; and the claim is that weight times the final value.
 #[test]
 fn a_round_form_blake3_chain_draws_the_hosts_stream_and_closes_on_its_weight() {
-    under_both(|lowering| {
+    under_lean(|lowering| {
         for c in cases().into_iter().flat_map(|c| [c, c.fri()]) {
             let f = fixture(&c);
             let (leg, published, _) = emit(&f.shape, true);
@@ -654,7 +654,7 @@ fn current_mut(
 /// refused by the arena before the leaf runs.
 #[test]
 fn a_tampered_round_form_blake3_chain_cannot_execute() {
-    under_both(|lowering| {
+    under_lean(|lowering| {
         for c in cases().into_iter().filter(|c| c.grind > 0 || c.caps_by_q) {
             let f = fixture(&c);
             let leg = program(&f.shape);
@@ -788,7 +788,7 @@ fn a_tampered_round_form_blake3_chain_cannot_execute() {
 /// shape is not the one the program reads.
 #[test]
 fn a_round_form_program_refuses_another_shrink_and_the_other_form() {
-    under_both(|lowering| {
+    under_lean(|lowering| {
         let base = Case {
             n: 12,
             lb: 1,
@@ -1144,7 +1144,7 @@ fn the_out_of_domain_check_takes_the_successors_domain() {
 #[test]
 fn a_lean_round_form_chain_has_no_tail_round_and_executes() {
     use super::super::whir_chain::LeafQuery;
-    under_both(|lowering| {
+    under_lean(|lowering| {
         let c = Case {
             n: 9,
             lb: 1,

@@ -9,9 +9,7 @@
 //!
 //! ## What is checked
 //!
-//! 1. **Byte identity**, cell for cell, over every table in `LfmTraces` — the
-//!    chip traces the walk fills, and also the hosted `BITWISE` it does not,
-//!    since a regression there would be just as fatal and costs nothing to see.
+//! 1. **Byte identity**, cell for cell, over every table in `LfmTraces`.
 //! 2. **Coverage**: the cases must, between them, give every chip with a
 //!    non-empty fill at least one real row. Without this the identity assertion
 //!    passes vacuously on a chip nothing exercised.
@@ -38,9 +36,8 @@ use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
 
 use super::compiler::{ColumnGroup, LfmProgram};
 use super::executor::execute;
-use super::keccak_host::pack_stream;
 use super::trace::{LfmTraces, Walk, build_traces_walked};
-use super::word::{LfmWord, base_word};
+use super::word::LfmWord;
 
 type F = GoldilocksField;
 type E = GoldilocksExtension;
@@ -55,18 +52,6 @@ pub(super) struct Case {
     pub(super) name: &'static str,
     pub(super) program: LfmProgram,
     pub(super) arenas: Vec<Vec<LfmWord>>,
-}
-
-/// The message the sponge cases run over: byte `i` is `37i + 11`, the generator
-/// `crypto`'s own chain KATs use.
-fn message(len: usize) -> Vec<u8> {
-    (0..len)
-        .map(|i| (i as u8).wrapping_mul(37).wrapping_add(11))
-        .collect()
-}
-
-fn sponge_arenas(msg: &[u8]) -> Vec<Vec<LfmWord>> {
-    vec![pack_stream(msg).into_iter().map(base_word).collect()]
 }
 
 /// A program that gives every value chip rows, and lean BLAKE3 compressions
@@ -126,29 +111,20 @@ fn value_chips_program() -> (LfmProgram, Vec<Vec<LfmWord>>) {
 /// The cases, chosen for coverage rather than for size.
 ///
 /// The value-chips program gives every value chip its rows and the level
-/// schedule lean compressions to fork over; the sponge program is the
-/// smallest thing that gives `LFM_BLAKE3` rows.
+/// schedule lean compressions to fork over.
 pub(super) fn cases() -> Vec<Case> {
-    let msg = message(202);
     let (program, arenas) = value_chips_program();
-    vec![
-        Case {
-            name: "ValueChips",
-            program,
-            arenas,
-        },
-        Case {
-            name: "Blake3Chain(202)",
-            program: super::programs::blake3_sponge_program(202),
-            arenas: sponge_arenas(&msg),
-        },
-    ]
+    vec![Case {
+        name: "ValueChips",
+        program,
+        arenas,
+    }]
 }
 
 /// Every table in an `LfmTraces`, paired with the chip's name, in one flat list
 /// so the comparison walks both sides in lockstep and can say which chip moved.
 fn tables(t: &LfmTraces) -> Vec<(String, &TraceTable<F, E>)> {
-    let mut out: Vec<(String, &TraceTable<F, E>)> = vec![
+    vec![
         ("LFM_CONST".into(), &t.const_),
         ("LFM_BALU".into(), &t.balu),
         ("LFM_XALU".into(), &t.xalu),
@@ -158,33 +134,13 @@ fn tables(t: &LfmTraces) -> Vec<(String, &TraceTable<F, E>)> {
         ("LFM_HINT".into(), &t.hint),
         ("LFM_PUBLIC".into(), &t.public),
         ("LFM_RANGE".into(), &t.range),
-        ("BITWISE".into(), &t.bitwise),
-    ];
-    for (c, tr) in t.blake3.iter().enumerate() {
-        out.push((format!("LFM_BLAKE3[{c}]"), tr));
-    }
-    out
+    ]
 }
 
 /// Total main-trace cells across every table — the census figure.
 fn cells(t: &LfmTraces) -> u64 {
     tables(t)
         .iter()
-        .map(|(_, tr)| tr.main_table.row_major_data().len() as u64)
-        .sum()
-}
-
-/// The share of [`cells`] the row walk actually fills.
-///
-/// `BITWISE` does not go through `chip_trace` — it is a fixed 2^20 rows whatever
-/// the program is — so at fixture scale it is most of the census and all of the
-/// wall. Printing the split is what keeps
-/// the timing column below from being read as a fill measurement; the fill
-/// measurement is the scale probe.
-fn walked_cells(t: &LfmTraces) -> u64 {
-    tables(t)
-        .iter()
-        .filter(|(name, _)| name.starts_with("LFM_"))
         .map(|(_, tr)| tr.main_table.row_major_data().len() as u64)
         .sum()
 }
@@ -259,19 +215,12 @@ fn the_parallel_row_walk_is_byte_identical_to_the_serial_reference() {
             "{}: the census moved with the walk",
             case.name
         );
-        assert_eq!(
-            walked_cells(&par),
-            walked_cells(&seq),
-            "{}: the walked share of the census moved",
-            case.name
-        );
         println!(
-            "{:<18} {:>3}t  cells {:>10} (walked {:>9})  instrs {:>5}  \
+            "{:<18} {:>3}t  cells {:>10}  instrs {:>5}  \
              build: parallel {:>7.1} ms  serial {:>7.1} ms",
             case.name,
             threads(),
             cells(&par),
-            walked_cells(&par),
             instrs,
             t_par.as_secs_f64() * 1e3,
             t_seq.as_secs_f64() * 1e3,
@@ -303,7 +252,6 @@ const FILLED_CHIPS: &[&str] = &[
     "LFM_XALU",
     "LFM_SELECT",
     "LFM_BITDEC",
-    "LFM_BLAKE3",
     "LFM_LANES",
     "LFM_HINT",
     "LFM_PUBLIC",
@@ -317,7 +265,6 @@ fn named_groups(p: &LfmProgram) -> Vec<(&'static str, &ColumnGroup)> {
         ("LFM_XALU", &g.xalu),
         ("LFM_SELECT", &g.select),
         ("LFM_BITDEC", &g.bitdec),
-        ("LFM_BLAKE3", &g.blake3),
         ("LFM_LANES", &g.lanes),
         ("LFM_HINT", &g.hint),
         ("LFM_PUBLIC", &g.public),

@@ -114,64 +114,6 @@ pub mod bitdec {
     pub const PREP_WIDTH: usize = 2 + 2 * NUM_BITS + 4; // 134
 }
 
-/// `LFM_BLAKE3` — the BLAKE3 compression chip: seven machine words of
-/// `h[8] ‖ m[16] ‖ (t_lo, t_hi, block_len, flags)` in, four words of
-/// `out[0..16]` out.
-///
-/// Every input `u32` travels as one felt lane, four lanes to a machine word,
-/// and 28 divides by 4 exactly — so there are **no spare lane slots** to pin as
-/// tuple constants.
-/// A lane at or above `2^32` is still rejected: the chip recomposes each `u32`
-/// from four BITWISE-constrained byte columns, so no such value exists on the
-/// AIR side.
-///
-/// This module holds the *instruction column group* — addresses,
-/// multiplicities, the is-real flag. The
-/// mixing core's value columns stay with the chip, in `blake3_chip::cols`,
-/// which re-exports everything here so there is one set of constants.
-pub mod blake3 {
-    /// `u32` words the chip reads: `h[8] | m[16] | t_lo | t_hi | block_len | flags`.
-    pub const IN_U32: usize = 28;
-    /// `u32` words the chip writes: the full 16-word compression output.
-    pub const OUT_U32: usize = 16;
-    /// Machine words read (four `u32` lanes each). 28 / 4 divides exactly.
-    pub const IN_WORDS: usize = IN_U32 / 4; // 7
-    /// Machine words written. 16 / 4 divides exactly.
-    pub const OUT_WORDS: usize = OUT_U32 / 4; // 4
-
-    /// The 32-byte digest is the low eight output lanes, in the first two machine words.
-    pub const DIGEST_WORDS: usize = 2;
-
-    pub const IN_ADDR0: usize = 0; // ..IN_ADDR6 = 6
-    pub const OUT_ADDR0: usize = IN_ADDR0 + IN_WORDS; // 7 ..10
-    /// Read count of each output word (its LogUp send multiplicity).
-    pub const MULT0: usize = OUT_ADDR0 + OUT_WORDS; // 11 ..14
-    /// Send two reversed digest words for the transcript's squeeze return and reabsorption. Reuse
-    /// the existing byte columns.
-    pub const REV_ADDR0: usize = MULT0 + OUT_WORDS; // 15, 16
-    pub const REV_MULT0: usize = REV_ADDR0 + DIGEST_WORDS; // 17, 18
-    /// Is-real flag: gates every constraint, every read and every write.
-    pub const MU: usize = REV_MULT0 + DIGEST_WORDS; // 19
-    pub const PREP_WIDTH: usize = MU + 1; // 20
-
-    pub const fn in_addr(word: usize) -> usize {
-        IN_ADDR0 + word
-    }
-    pub const fn out_addr(word: usize) -> usize {
-        OUT_ADDR0 + word
-    }
-    /// Write-multiplicity of output word `word`.
-    pub const fn mult(word: usize) -> usize {
-        MULT0 + word
-    }
-    pub const fn rev_addr(word: usize) -> usize {
-        REV_ADDR0 + word
-    }
-    pub const fn rev_mult(word: usize) -> usize {
-        REV_MULT0 + word
-    }
-}
-
 /// `B3L_HEAD` — one standard 7-round BLAKE3 compression on the lean tables
 /// ([`super::instr::Instr::B3l`]): the head row's instruction group. One row a
 /// compression; the round rows' group ([`b3l::round`]) follows from it.
@@ -204,8 +146,7 @@ pub mod b3l {
     pub const OADDR0: usize = 13; // ..15
     pub const OCNT0: usize = 15; // ..17
     /// The byte-reversed digest's two words and their read counts: 0 on a row
-    /// that writes none. Free on the bus (a relabel of the digest's bytes), as
-    /// `LFM_BLAKE3`'s `REV_ADDR0`.
+    /// that writes none. Free on the bus (a relabel of the digest's bytes).
     pub const RADDR0: usize = 17; // ..19
     pub const RCNT0: usize = 19; // ..21
     pub const PREP_WIDTH: usize = 21;

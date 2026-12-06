@@ -361,10 +361,6 @@ pub struct WhirBlockPlan {
     frame: BlockFrame,
     /// The statement's `append_bytes` calls replayed by the leaves.
     statement_calls: Vec<Vec<u8>>,
-    /// Whether the programs' BLAKE3 compressions are the lean tables' rows
-    /// ([`LfmBuilder::with_b3_lean`]): on for a BLAKE3 plan, whose programs
-    /// only the block prover proves; meaningless under any other hash.
-    b3_lean: bool,
     pub(crate) greedy_lean_tail: bool,
     /// The cap check its programs' BLAKE3 openings take, when the deriver
     /// named it; `None` takes the process's knob.
@@ -921,7 +917,6 @@ impl WhirBlockPlan {
         let mut plan = Self {
             frame,
             statement_calls,
-            b3_lean: true,
             greedy_lean_tail: false,
             // Named here, before the measuring probes below emit any program,
             // so a verifier that names it reads no knob on its derivation.
@@ -1019,7 +1014,7 @@ impl WhirBlockPlan {
     fn leaf_builder(&self) -> LfmBuilder {
         let b = LfmBuilder::new()
             .with_wrap_hash(self.wrap_hash())
-            .with_b3_lean(self.b3_lean);
+            .with_b3_lean(true);
         match self.cap_mux {
             Some(mode) => b.with_cap_mux(mode),
             None => b,
@@ -1046,15 +1041,6 @@ impl WhirBlockPlan {
     #[cfg(test)]
     pub(crate) fn with_share_inverse(mut self, inverse: bool) -> Self {
         self.share_inverse = inverse;
-        self
-    }
-
-    /// Test only: this plan with its BLAKE3 compressions lowered to
-    /// `LFM_BLAKE3`'s rows (`lean = false`) or the lean tables' — the same
-    /// digests, so a leaf executes the same arena either way.
-    #[cfg(test)]
-    pub(crate) fn with_b3_lean(mut self, lean: bool) -> Self {
-        self.b3_lean = lean;
         self
     }
 

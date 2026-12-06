@@ -278,16 +278,6 @@ pub(crate) fn check_instr_multiplicities(
                 check(*addr, *mult)?;
             }
         }
-        Instr::Blake3(k) => {
-            for i in 0..layout::blake3::OUT_WORDS {
-                check(k.outs[i], k.mults[i])?;
-            }
-            if let Some(rev) = &k.rev {
-                for i in 0..layout::blake3::DIGEST_WORDS {
-                    check(rev.outs[i], rev.mults[i])?;
-                }
-            }
-        }
         Instr::B3l(k) => {
             for i in 0..layout::b3l::DIGEST_WORDS {
                 check(k.outs[i], k.mults[i])?;
@@ -340,7 +330,6 @@ fn check_groups(program: &LfmProgram) -> Result<(), LfmViolation> {
         ("LFM_XALU", &g.xalu),
         ("LFM_SELECT", &g.select),
         ("LFM_BITDEC", &g.bitdec),
-        ("LFM_BLAKE3", &g.blake3),
         ("LFM_LANES", &g.lanes),
         ("LFM_HINT", &g.hint),
         ("LFM_PUBLIC", &g.public),
@@ -381,7 +370,6 @@ pub(crate) fn check_group_shapes(
     chip_real("LFM_XALU", &g.xalu, counts.xalu)?;
     chip_real("LFM_SELECT", &g.select, counts.select)?;
     chip_real("LFM_BITDEC", &g.bitdec, counts.bitdec)?;
-    chip_real("LFM_BLAKE3", &g.blake3, counts.blake3)?;
     chip_real("LFM_LANES", &g.lanes, counts.lanes)?;
     chip_real("LFM_HINT", &g.hint, counts.hint)?;
     chip_real("LFM_PUBLIC", &g.public, counts.public)?;
@@ -433,11 +421,6 @@ pub(crate) fn check_rows(
         layout::xalu::NUM_SELECTORS,
     )?;
     one_hot(&g.lanes, "LFM_LANES", layout::lanes::MODE_PACK, 2)?;
-    // `LFM_BLAKE3` has ONE mode, so its is-real flag is a flag rather than a
-    // one-hot run — the same shape `LFM_SELECT` and `LFM_BITDEC` have. The AIR
-    // keeps its own ungated `IS_BIT(MU)` belt-over-suspenders; this is what
-    // makes MU = 1 on every real row a checked property of the program.
-    flag_is_one(&g.blake3, "LFM_BLAKE3", layout::blake3::MU)?;
     flag_is_one(&g.select, "LFM_SELECT", layout::select::IS_REAL)?;
     flag_is_one(&g.bitdec, "LFM_BITDEC", layout::bitdec::IS_REAL)?;
     flag_is_one(&g.public, "LFM_PUBLIC", layout::public::IS_REAL)?;
@@ -473,12 +456,11 @@ fn mult_bound(g: &LfmColumnGroups) -> u64 {
 pub(crate) fn mult_bound_of_rows(rows: &[usize; super::compiler::NUM_CHIPS]) -> u64 {
     use super::compiler::chip;
     let receives_per_row: [(usize, u64); super::compiler::NUM_CHIPS] = [
-        (chip::CONST, 0),                                // reads nothing
-        (chip::BALU, 3),                                 // A, B, C
-        (chip::XALU, 3),                                 // A, B, C
-        (chip::SELECT, 3),                               // BIT, IN_L, IN_R
-        (chip::BITDEC, 1),                               // IN
-        (chip::BLAKE3, layout::blake3::IN_WORDS as u64), // h | m | params
+        (chip::CONST, 0),  // reads nothing
+        (chip::BALU, 3),   // A, B, C
+        (chip::XALU, 3),   // A, B, C
+        (chip::SELECT, 3), // BIT, IN_L, IN_R
+        (chip::BITDEC, 1), // IN
         (chip::LANES, 5),  // the word (Unpack) or the four lanes (Pack)
         (chip::HINT, 0),   // reads nothing
         (chip::PUBLIC, 1), // the published cell
@@ -504,7 +486,7 @@ pub(crate) fn mult_bound_of_rows(rows: &[usize; super::compiler::NUM_CHIPS]) -> 
 /// pinned to `{0,1}` on real rows by check 5 and to 0 on padding rows by
 /// check 6 — the send gates listed here are the only unbounded ones.
 pub(crate) fn mult_columns(g: &LfmColumnGroups) -> Vec<(&'static str, &ColumnGroup, Vec<usize>)> {
-    use layout::{balu, bitdec, blake3, const_, hint, lanes, select, xalu};
+    use layout::{balu, bitdec, const_, hint, lanes, select, xalu};
     vec![
         ("LFM_CONST", &g.const_, vec![const_::MULT]),
         ("LFM_BALU", &g.balu, vec![balu::MULT]),
@@ -523,14 +505,6 @@ pub(crate) fn mult_columns(g: &LfmColumnGroups) -> Vec<(&'static str, &ColumnGro
             (0..bitdec::NUM_BITS)
                 .map(bitdec::bit_mult)
                 .chain([bitdec::HALF0_MULT, bitdec::HALF1_MULT])
-                .collect(),
-        ),
-        (
-            "LFM_BLAKE3",
-            &g.blake3,
-            (0..blake3::OUT_WORDS)
-                .map(blake3::mult)
-                .chain((0..blake3::DIGEST_WORDS).map(blake3::rev_mult))
                 .collect(),
         ),
         (
@@ -714,7 +688,6 @@ pub(crate) struct PartitionCounts {
     xalu: usize,
     select: usize,
     bitdec: usize,
-    blake3: usize,
     lanes: usize,
     hint: usize,
     public: usize,
@@ -732,7 +705,6 @@ fn partition_counts(instrs: &[Instr]) -> PartitionCounts {
         xalu: 0,
         select: 0,
         bitdec: 0,
-        blake3: 0,
         lanes: 0,
         hint: 0,
         public: 0,
@@ -748,7 +720,6 @@ fn partition_counts(instrs: &[Instr]) -> PartitionCounts {
             Instr::ExtAlu { .. } => c.xalu += 1,
             Instr::Select { .. } => c.select += 1,
             Instr::BitDec { .. } => c.bitdec += 1,
-            Instr::Blake3(_) => c.blake3 += 1,
             Instr::B3l(_) => c.b3l += 1,
             Instr::Mux { .. } => c.mux += 1,
             Instr::CapTable(t) => c.cap += t.nodes.len(),

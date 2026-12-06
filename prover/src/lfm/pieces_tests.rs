@@ -1848,7 +1848,7 @@ fn a_sealed_builder_refuses_a_program_shape_change() {
     });
     assert!(hash.contains("the wrap hash is program shape"), "{hash:?}");
     assert!(
-        lean.contains("the BLAKE3 chip is program shape"),
+        lean.contains("the lean tables are program shape"),
         "{lean:?}"
     );
     assert!(cap.contains("the cap check is program shape"), "{cap:?}");

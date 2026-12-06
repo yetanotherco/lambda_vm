@@ -368,9 +368,9 @@ fn a_forged_range_bit_through_the_lean_mux_is_refused() {
 /// ★ COUNT PIN: a sampled coordinate costs exactly 12 `LFM_BALU` rows, no
 /// `LFM_BITDEC` row and two selects: the range test's nine, the assert's two
 /// and the recomposition's one. Pinned on the selection alone and on an
-/// extension challenge drawn from the transcript under both BLAKE3 lowerings
-/// (whose squeezes emit no base ALU row), where a lean program's selects are
-/// one-output muxes.
+/// extension challenge drawn from the transcript with and without the lean
+/// select pass (the squeezes emit no base ALU row), where a lean program's
+/// selects are one-output muxes.
 #[test]
 fn a_coordinate_costs_twelve_balu_rows_no_bitdec_and_two_selects() {
     let count = |program: &LfmProgram| {

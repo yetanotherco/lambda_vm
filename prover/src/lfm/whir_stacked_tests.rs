@@ -650,7 +650,7 @@ fn the_stacked_verify_emits_its_closed_form() {
         let compressions = program
             .instrs
             .iter()
-            .filter(|i| matches!(i, Instr::Blake3(_)))
+            .filter(|i| matches!(i, Instr::B3l(_)))
             .count();
         println!(
             "stacked [{}]: {compressions} compressions, {} predicted; {} instructions",

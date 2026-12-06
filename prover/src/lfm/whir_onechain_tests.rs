@@ -715,7 +715,7 @@ fn grouped_openings_emit_their_closed_form() {
             .instrs
             .iter()
             .filter(|i| match f.base {
-                Base::B3 => matches!(i, Instr::Blake3(_)),
+                Base::B3 => matches!(i, Instr::B3l(_)),
             })
             .count();
         assert_eq!(perms, cost.perms(), "{}: permutations", f.name);
@@ -1506,8 +1506,8 @@ type StreamPin = (&'static [usize], usize, (usize, u64));
 /// selectors run past `k0`. A pin moves only with the emitted program; move it
 /// in both files together.
 const GROUPED_LEG_STREAMS: [StreamPin; 2] = [
-    (&[8; 5], 8, (9261, 0x84d9_d1a1_64aa_4ce6)),
-    (&[8, 3, 8, 2, 4, 8], 8, (9254, 0x2b72_14f6_ed41_1bba)),
+    (&[8; 5], 8, (7343, 0x85e0_16b3_3a06_9b4a)),
+    (&[8, 3, 8, 2, 4, 8], 8, (7337, 0xc13d_e188_5a8d_fe53)),
 ];
 
 /// Under `Fault::None`, and with the step marks recorded or not, the test
@@ -1516,6 +1516,7 @@ const GROUPED_LEG_STREAMS: [StreamPin; 2] = [
 /// to as well: the test build's program is the release build's.
 #[test]
 fn the_grouped_leg_stream_of_a_test_build() {
+    let mut streams = Vec::new();
     for (heights, n, pin) in GROUPED_LEG_STREAMS {
         let plain = grouped_leg_stream(heights, n);
         let (marked, marks) = onechain_steps::record(|| {
@@ -1529,6 +1530,9 @@ fn the_grouped_leg_stream_of_a_test_build() {
             "ONECHAIN STREAM heights={heights:?}: {} instructions, digest {:016x}",
             plain.0, plain.1
         );
+        streams.push((heights, plain, pin));
+    }
+    for (heights, plain, pin) in streams {
         assert_eq!(plain, pin, "heights={heights:?}: the pinned stream");
     }
 }

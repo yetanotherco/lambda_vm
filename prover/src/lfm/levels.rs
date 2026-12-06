@@ -1193,15 +1193,13 @@ pub(crate) fn forged_for_test(program: LfmProgram) -> LfmProgram {
             read_counts[a.0 as usize] += 1;
         }
     }
-    let mut forged = super::compiler::compile(super::builder::LfmProgramSource {
+    super::compiler::compile(super::builder::LfmProgramSource {
         instrs,
         num_addrs: program.num_addrs,
         read_counts,
         arena_schema: program.arena_schema.clone(),
         public_len: program.public_len,
-    });
-    forged.blake3_chunking = program.blake3_chunking;
-    forged
+    })
 }
 
 /// Level 1's admission validator over `program`: its five checks in series,
@@ -2040,7 +2038,6 @@ pub(crate) fn take_program(p: &mut LfmProgram, sizes: &mut Vec<(usize, usize)>) 
         &mut g.xalu,
         &mut g.select,
         &mut g.bitdec,
-        &mut g.blake3,
         &mut g.lanes,
         &mut g.hint,
         &mut g.public,

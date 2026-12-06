@@ -141,8 +141,6 @@ pub(super) fn emit_grinding_check(
         "a grinding factor is in 1..=64 (grinding.rs:22-25), got {factor}"
     );
 
-    let byte_hash = b.wrap_hash().byte_hash();
-
     let nonce_halves = nonce_halves(b, nonce);
     let mut inner = ByteString::new();
     inner.push_const(&GRINDING_PREFIX);
@@ -152,7 +150,7 @@ pub(super) fn emit_grinding_check(
     }
     inner.push_halves(&seed_halves);
     inner.push_const(&[factor]);
-    let inner_hash = inner.wrap_hash(b, byte_hash);
+    let inner_hash = inner.wrap_hash(b);
 
     let mut outer = ByteString::new();
     let mut inner_halves = Vec::with_capacity(8);
@@ -161,7 +159,7 @@ pub(super) fn emit_grinding_check(
     }
     outer.push_halves(&inner_halves);
     outer.push_halves(&nonce_halves);
-    let digest = outer.wrap_hash(b, byte_hash);
+    let digest = outer.wrap_hash(b);
 
     // The zero bits, as `(byte, bit-within-byte)` pairs of the big-endian run:
     // `factor / 8` whole leading bytes, then the top `factor % 8` bits of the

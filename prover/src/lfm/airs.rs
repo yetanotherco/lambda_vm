@@ -18,9 +18,6 @@ use stark::traits::AIR;
 
 use crate::tables::types::{GoldilocksExtension, GoldilocksField};
 
-use crate::tables::bitwise;
-
-use super::blake3_chip;
 use super::chips::{balu, bitdec, const_, hint, lanes, public, range, select, xalu};
 use super::layout;
 use super::merge::{LfmMerge, MergePlan, MergedConstraints, MergedLayout, SlotRole};
@@ -34,11 +31,9 @@ pub type DynLfmAir<'a> = &'a dyn AIR<Field = F, FieldExtension = E, PublicInputs
 
 /// The frozen chip order — everywhere: roots, digests, traces, proofs.
 ///
-/// This is the count of chip *classes*, and the width of the roots and
-/// log-heights arrays. `LFM_BLAKE3` may be instantiated more than once — see
-/// [`ChipSet::num_airs`] — but its chunk count is program shape, not shape
-/// negotiated on the verify path.
-pub const NUM_LFM_CHIPS: usize = 11;
+/// This is the count of chip classes, and the width of the roots and
+/// log-heights arrays.
+pub const NUM_LFM_CHIPS: usize = 9;
 pub const LFM_CHIP_NAMES: [&str; NUM_LFM_CHIPS] = [
     "LFM_CONST",
     "LFM_BALU",
@@ -49,117 +44,25 @@ pub const LFM_CHIP_NAMES: [&str; NUM_LFM_CHIPS] = [
     "LFM_HINT",
     "LFM_PUBLIC",
     "LFM_RANGE",
-    "LFM_BLAKE3",
-    "BITWISE",
 ];
 
-/// Slot of `LFM_BLAKE3`, the machine's splittable class
-/// ([`super::chunking::Blake3Chunking`]): its chunks sit contiguously at its
-/// slot, so the frozen order is the class order with the class expanded in
-/// place.
-pub const BLAKE3_SLOT: usize = 9;
-/// Slot of `BITWISE`, the one class [`ChipSet::bitwise`] gates. `LFM_BLAKE3`
-/// sends to it.
-pub const BITWISE_SLOT: usize = 10;
 /// The slots of the four chips the merge may take (`super::merge`).
 pub const BALU_SLOT: usize = 1;
 pub const SELECT_SLOT: usize = 3;
 pub const LANES_SLOT: usize = 5;
 pub const HINT_SLOT: usize = 6;
 
-/// AIR instances (and sub-proofs) in a proof whose `LFM_BLAKE3` is split into
-/// `blake3_chunks`.
-pub const fn num_lfm_airs(blake3_chunks: usize) -> usize {
-    ChipSet::FULL.num_airs(blake3_chunks)
-}
-
-/// ★ Which optional chip groups a program instantiates.
+/// ★ The byte every W-LFM program's identity folds for its chip set.
 ///
-/// A chip group a program does not use is a whole AIR per chip — commitment,
-/// Merkle tree, opening — for zero rows, so it is dropped.
-///
-/// ## Scope: the optional chips only
-///
-/// Deliberately NOT "drop any chip with no rows". Most programs leave several
-/// chips at the four-row floor (`TrivialV0` leaves eight), and dropping those
-/// would dissolve the fixed-machine property for every program.
-///
-/// ## Why this does not negotiate shape on the verify path
-///
-/// `airs.rs`' header refuses a program-dependent chip set *negotiated from the
-/// proof*, and names the exception: shape "read from the registry, not
-/// negotiated on the verify path" is legitimate. The mask is computed from the
-/// compiled program at bless time, stored in the registry entry, and folded
-/// into `program_id` via [`Self::as_tag`] — so a verifier takes it from the
-/// entry it resolved, never from the prover. There is no prover assertion here
-/// to attack, which makes this a strictly stronger position than the RV64
-/// side's conditional BLAKE3 table.
-///
-/// ## What decides it
-///
-/// A program's own compiled groups.
-///
-/// ## `BITWISE`
-///
-/// [`Self::bitwise`] is on exactly when some chip this mask instantiates has an
-/// interaction on a bus `BITWISE` receives ([`Self::bitwise_required`]), or for
-/// every program under [`KEEP_BITWISE_ENV`]. Derived from the chips' own
-/// interaction lists rather than from the `LFM_BLAKE3` bit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ChipSet {
-    /// `LFM_BLAKE3`.
-    pub blake3: bool,
-    /// `BITWISE`, the fixed `2^20`-row byte-lookup table. Off for a program
-    /// whose chips send it nothing, unless [`KEEP_BITWISE_ENV`] keeps it.
-    pub bitwise: bool,
-}
-
-/// ★ `LAMBDA_VM_LFM_KEEP_BITWISE=1` keeps `BITWISE` in every program this
-/// process builds: the machine as it was before the table became conditional,
-/// every tag, AIR list, trace and `program_id` byte for byte — the A/B arm and
-/// the rollback switch.
-///
-/// By default a program carries `BITWISE` only when one of its instantiated
-/// chips sends it a lookup ([`ChipSet::bitwise_required`]). Every recursion
-/// program of the WHIR pipeline sends none. Each of those proves one
-/// sub-proof fewer and its parent re-verifies one fewer — a `2^20`-row table,
-/// 26.2 M census cells a proof.
-///
-/// Read ONCE per process, at program-emission time, like the chunking
-/// policies: the mask is stored in the artifacts and folded into `program_id`,
-/// and every verifier takes it from there, never from a proof. Registry rows
-/// carry the mask they were blessed with (the default), whatever this process
-/// reads. Proving does not depend on the setting either: a trace set whose
-/// builder dropped the table gets it back, all zero, when the artifacts keep
-/// it ([`LfmAirs::air_trace_pairs`]).
-///
-/// Why dropping is sound: `BITWISE` only RECEIVES, with prover-chosen
-/// multiplicity columns. With no sender in the proof, the honest multiplicities
-/// are all zero and the table contributes nothing to the LogUp sum, so its
-/// presence constrains nothing its absence leaves open. What must never happen
-/// is the other direction — a sender left without its receiver — and
-/// [`ChipSet::bitwise_required`] is the predicate that keeps it unreachable: it
-/// reads every instantiated chip's interactions, and the verifier re-checks it
-/// against the mask it was handed (`proof::verify_against_chunked_with`).
-pub const KEEP_BITWISE_ENV: &str = "LAMBDA_VM_LFM_KEEP_BITWISE";
-
-/// Whether this process keeps `BITWISE` in every program it builds
-/// ([`KEEP_BITWISE_ENV`]). Read once; prints the setting either way — to stderr,
-/// so a generator's stdout stays its output — and a log states which programs
-/// it proved.
-pub fn keep_bitwise() -> bool {
-    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *KEEP.get_or_init(|| {
-        // Unset keeps the default: drop the table where nothing sends to it.
-        let keep = math::env_word::switch_or(KEEP_BITWISE_ENV, false);
-        announce(&if keep {
-            format!("LFM BITWISE: kept in every program ({KEEP_BITWISE_ENV}=1)")
-        } else {
-            "LFM BITWISE: only where a chip sends it a lookup (the default)".to_string()
-        });
-        keep
-    })
-}
+/// The machine once had optional chip groups (the keccak family, the wide
+/// `LFM_BLAKE3` chip, the hosted `BITWISE` table, `LFM_HASH`), each a bit of a
+/// mask folded into `program_id`. Every BLAKE3 compression is now a lean
+/// table's ([`super::b3l_tables`]), so the set has no optional chip left. The
+/// byte keeps the mask's frozen bit layout, so no level identity moves: bit 0
+/// (the keccak family) and bit 1 (`LFM_BLAKE3`) are zero; bit 2 (`BITWISE`,
+/// inverted: set when the table is dropped) and bit 3 (`LFM_HASH`, inverted)
+/// are one.
+pub const WLFM_CHIP_TAG: u8 = 0b1100;
 
 /// Writes a setting's one-line banner to stderr in ONE write.
 ///
@@ -171,128 +74,6 @@ pub fn keep_bitwise() -> bool {
 pub fn announce(line: &str) {
     use std::io::Write;
     let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
-}
-
-impl ChipSet {
-    /// Every optional chip.
-    pub const FULL: Self = Self {
-        blake3: true,
-        bitwise: true,
-    };
-
-    /// The mask a compiled program gets: whether it uses `LFM_BLAKE3`, and
-    /// whether it keeps `BITWISE` (see [`KEEP_BITWISE_ENV`]).
-    pub fn for_program(program: &super::compiler::LfmProgram) -> Self {
-        Self::for_program_under(program, !keep_bitwise())
-    }
-
-    /// [`Self::for_program`] with the `BITWISE` setting supplied rather than
-    /// read from the environment, so a test can build both masks in one
-    /// process.
-    pub fn for_program_under(
-        program: &super::compiler::LfmProgram,
-        drop_unused_bitwise: bool,
-    ) -> Self {
-        Self::for_rows_under(program.groups.blake3.real_rows > 0, drop_unused_bitwise)
-    }
-
-    /// [`Self::for_program_under`] from whether the program has BLAKE3 rows,
-    /// the one of its facts the mask reads.
-    pub fn for_rows_under(blake3: bool, drop_unused_bitwise: bool) -> Self {
-        let chips = Self {
-            blake3,
-            bitwise: true,
-        };
-        Self {
-            bitwise: !drop_unused_bitwise || chips.bitwise_required(),
-            ..chips
-        }
-    }
-
-    /// Whether a chip this mask instantiates, other than `BITWISE` itself, has
-    /// an interaction on a bus `BITWISE` receives — i.e. whether a proof
-    /// without `BITWISE` would leave a lookup with no receiver.
-    ///
-    /// Read off the interaction lists, not off the chip bits: a chip that
-    /// gains a byte lookup tomorrow makes this true without anyone editing it.
-    pub fn bitwise_required(self) -> bool {
-        let received: Vec<u64> = bitwise::bus_interactions()
-            .iter()
-            .map(|i| i.bus_id)
-            .collect();
-        self.instantiated_interactions()
-            .iter()
-            .any(|i| received.contains(&i.bus_id))
-    }
-
-    /// Every interaction of every chip class this mask instantiates, `BITWISE`
-    /// excluded. One `LFM_BLAKE3` instance stands for all its chunks: they are
-    /// the identical AIR up to their roots.
-    fn instantiated_interactions(self) -> Vec<BusInteraction> {
-        let mut all = Vec::new();
-        all.extend(const_::bus_interactions());
-        all.extend(balu::bus_interactions());
-        all.extend(xalu::bus_interactions());
-        all.extend(select::bus_interactions());
-        all.extend(bitdec::bus_interactions());
-        all.extend(lanes::bus_interactions());
-        all.extend(hint::bus_interactions());
-        all.extend(public::bus_interactions());
-        all.extend(range::bus_interactions());
-        if self.blake3 {
-            all.extend(blake3_chip::bus_interactions());
-        }
-        all
-    }
-
-    /// Sub-proofs a proof under this mask carries.
-    pub const fn num_airs(self, blake3_chunks: usize) -> usize {
-        // Every class less LFM_BLAKE3 (counted per chunk below). BITWISE is
-        // among them and leaves when no instantiated chip sends it a lookup.
-        let mut n = NUM_LFM_CHIPS - 1;
-        if self.blake3 {
-            n += blake3_chunks;
-        }
-        if !self.bitwise {
-            n -= 1;
-        }
-        n
-    }
-
-    /// `LFM_BLAKE3` instances under this mask. Zero when the chip is absent —
-    /// the chunking policy's own floor of one exists to keep an unused chip
-    /// present, which is the decision this reverses.
-    pub fn blake3_chunks(self, policy_chunks: usize) -> usize {
-        if self.blake3 { policy_chunks } else { 0 }
-    }
-
-    /// One byte, folded into `program_id`. The mask is program shape, so a
-    /// build under a different mask is a different program identity by name —
-    /// not merely by a root that happens to differ.
-    ///
-    /// The bit layout is frozen. Bit 0 belonged to the retired keccak family
-    /// and is always zero. `BITWISE` rides bit 2 INVERTED — set when the table
-    /// is dropped. Bit 3 belonged to the retired `LFM_HASH` table, also
-    /// inverted (set when the table is absent), so it is always one. The W-LFM
-    /// mask (no `LFM_BLAKE3`, no `BITWISE`) is `0b1100`.
-    pub const fn as_tag(self) -> u8 {
-        ((self.blake3 as u8) << 1) | ((!self.bitwise as u8) << 2) | (1 << 3)
-    }
-}
-
-/// Each `LFM_BLAKE3` chunk's trace height: one row per compression, padded to
-/// the `padded_rows` rule the compiler applies to every group — now once per
-/// chunk, which is exactly what
-/// [`LfmProgram::blake3_chunk_group`](super::compiler::LfmProgram::blake3_chunk_group)
-/// materializes. Arithmetic rather than a walk of the groups, so a census costs
-/// nothing on a program whose chunks are millions of rows;
-/// `the_blake3_chunk_arithmetic_is_the_group_split` pins the agreement.
-pub fn blake3_chunk_rows(program: &super::compiler::LfmProgram) -> Vec<usize> {
-    program
-        .blake3_chunk_real_rows()
-        .into_iter()
-        .map(super::layout::padded_rows)
-        .collect()
 }
 
 /// What sets a chip's trace height, and therefore whether the padding below its
@@ -307,20 +88,12 @@ pub enum HeightRule {
     /// real, so it reports zero headroom — because it is full, not because it
     /// is about to double. It cannot move with the workload at all.
     Fixed,
-    /// One chunk of a split table. The chunking policy caps a chunk at or just
-    /// under a power of two (`LFM_BLAKE3` at a `2^k` row cap: exactly full), so a full
-    /// chunk permanently reads ~0% headroom and yet can never cross one — the
-    /// policy emits another chunk instead. Watching these would be watching a
-    /// false alarm that is always on.
-    Chunked,
 }
 
 /// One chip instance's trace geometry, as the cell instrument sees it.
 ///
 /// The per-chip decomposition of [`lfm_cell_counts`] — that function sums
-/// exactly these rows, so a census and a total can never disagree. `name` is not
-/// unique: every `LFM_BLAKE3` chunk reports under the same chip name, which is
-/// the point (they are the same AIR at different heights).
+/// exactly these rows, so a census and a total can never disagree.
 #[derive(Clone, Copy, Debug)]
 pub struct LfmChipCells {
     pub name: &'static str,
@@ -382,16 +155,6 @@ impl LfmChipCells {
     }
 }
 
-/// Per-chip trace geometry for a compiled program, in the frozen AIR order
-/// (the split chips' chunks expanded, so the vector has one entry per sub-proof).
-///
-/// Extracted from [`lfm_cell_counts`] rather than written beside it: a second
-/// copy of this table is how a census would come to describe a different machine
-/// than the one the totals describe.
-pub fn lfm_chip_census(program: &super::compiler::LfmProgram) -> Vec<LfmChipCells> {
-    lfm_chip_census_masked(program, ChipSet::for_program(program))
-}
-
 /// One entry of [`lfm_chip_census`]'s per-chip table: a chip class's
 /// two heights plus its width decomposition.
 ///
@@ -408,12 +171,13 @@ struct ChipShape {
     interactions: usize,
 }
 
-/// [`lfm_chip_census`] under a supplied mask rather than the one the process
-/// derives, so a test can take the census of both masks at once.
-pub fn lfm_chip_census_masked(
-    program: &super::compiler::LfmProgram,
-    chip_set: ChipSet,
-) -> Vec<LfmChipCells> {
+/// Per-chip trace geometry for a compiled program, in the frozen AIR order (one
+/// entry per sub-proof).
+///
+/// Extracted from [`lfm_cell_counts`] rather than written beside it: a second
+/// copy of this table is how a census would come to describe a different machine
+/// than the one the totals describe.
+pub fn lfm_chip_census(program: &super::compiler::LfmProgram) -> Vec<LfmChipCells> {
     let g = &program.groups;
     // A workload-sized chip: the compiler already computed both heights, and
     // `padded_rows` is `real_rows.next_power_of_two()`, so the gap between them
@@ -495,75 +259,19 @@ pub fn lfm_chip_census_masked(
             layout::range::PREP_WIDTH,
             range::bus_interactions().len(),
         ),
-        sized(
-            &g.blake3,
-            blake3_chip::cols::NUM_COLUMNS,
-            layout::blake3::PREP_WIDTH,
-            blake3_chip::bus_interactions().len(),
-        ),
-        lookup(
-            bitwise::NUM_ROWS as u64,
-            bitwise::cols::NUM_COLUMNS,
-            bitwise::NUM_PRECOMPUTED_COLS,
-            bitwise::bus_interactions().len(),
-        ),
     ];
-    // The census reports the chips the machine actually instantiates, so it
-    // gates on the same mask `air_refs` does — a census that counted an absent
-    // chip would describe a different machine than the one being proved,
-    // which is precisely what this function's doc promises it cannot.
-    let mut census = Vec::with_capacity(per_chip.len() + program.blake3_chunk_count());
-    for (class, shape) in per_chip.into_iter().enumerate() {
-        let present = match class {
-            BLAKE3_SLOT => chip_set.blake3,
-            BITWISE_SLOT => chip_set.bitwise,
-            _ => true,
-        };
-        if !present {
-            continue;
-        }
-        let ChipShape {
-            real_rows,
-            padded_rows,
-            height_rule,
-            num_cols,
-            prep,
-            interactions,
-        } = shape;
-        // `LFM_BLAKE3` expands in place: the class is one entry per chunk, at
-        // the chunk's own height.
-        // A single-chunk program keeps the `Workload` rule — it IS the
-        // workload-sized table, and its headroom is a real cliff — while a split
-        // one reads `Chunked` for the reason [`HeightRule::Chunked`] gives.
-        if class == BLAKE3_SLOT {
-            let chunk_rows = program.blake3_chunk_real_rows();
-            let rule = if chunk_rows.len() > 1 {
-                HeightRule::Chunked
-            } else {
-                height_rule
-            };
-            for real in chunk_rows {
-                census.push(LfmChipCells {
-                    name: LFM_CHIP_NAMES[BLAKE3_SLOT],
-                    rows: super::layout::padded_rows(real) as u64,
-                    real_rows: real as u64,
-                    height_rule: rule,
-                    main_cols: num_cols - prep,
-                    aux_cols: interactions.div_ceil(2),
-                });
-            }
-            continue;
-        }
-        census.push(LfmChipCells {
+    per_chip
+        .into_iter()
+        .enumerate()
+        .map(|(class, shape)| LfmChipCells {
             name: LFM_CHIP_NAMES[class],
-            rows: padded_rows,
-            real_rows,
-            height_rule,
-            main_cols: num_cols - prep,
-            aux_cols: interactions.div_ceil(2),
-        });
-    }
-    census
+            rows: shape.padded_rows,
+            real_rows: shape.real_rows,
+            height_rule: shape.height_rule,
+            main_cols: shape.num_cols - shape.prep,
+            aux_cols: shape.interactions.div_ceil(2),
+        })
+        .collect()
 }
 
 /// Trace-cell counts for a compiled program, the LFM analogue of the VM's
@@ -600,24 +308,12 @@ pub struct LfmAirs {
     hint: LfmAir<EmptyConstraints>,
     public: LfmAir<EmptyConstraints>,
     range: LfmAir<EmptyConstraints>,
-    /// The BLAKE3 compression chip. Its AIR and its trace filler live in
-    /// [`super::blake3_chip`].
-    ///
-    /// One instance per chunk (see [`super::chunking::Blake3Chunking`]). The
-    /// instances are NOT identical: each carries its own chunk's preprocessed
-    /// root, so they are built from the supplied root slice.
-    blake3: Vec<LfmAir<blake3_chip::Blake3LfmConstraints>>,
-    bitwise: LfmAir<EmptyConstraints>,
-    /// Which optional chips this set instantiates. An unused chip's AIRs may
-    /// still be BUILT (construction is free — there is no keygen here) but are
-    /// not offered to the prover or the verifier, so a proof never carries them.
-    chip_set: ChipSet,
     /// The merged AIRs (`LAMBDA_VM_ZF_LFM_MERGE`), one per group of
     /// [`Self::merge_plan`], in its order. Empty until [`Self::with_merge`]
     /// adds them: one AIR a chip.
     merged: Vec<LfmAir<MergedConstraints>>,
     /// Which chips each merged AIR holds. A merged chip's own AIR is still
-    /// built, like an absent family's, and never offered: the merged AIR stands
+    /// built and never offered: the merged AIR stands
     /// at its first chip's place in the frozen order and the rest leave it.
     merge_plan: MergePlan,
 }
@@ -669,32 +365,8 @@ fn build_air<CS: ConstraintSet<F, E> + 'static>(
 
 impl LfmAirs {
     /// Builds the chip set against the supplied instruction-column-group roots,
-    /// in the frozen order, with `LFM_BLAKE3` instantiated once per supplied
-    /// chunk root.
-    ///
-    /// `blake3_roots` is a slice rather than a count
-    /// because the chunks are not interchangeable: each commits its own slice of
-    /// the instruction column group, so each AIR needs its own preprocessed
-    /// root. `blake3_roots[0]` must be `roots[BLAKE3_SLOT]` — the digest binds
-    /// chunk 0 through the roots array and the rest through
-    /// [`LfmArtifacts::blake3_chunk_roots`](super::registry::LfmArtifacts::blake3_chunk_roots)
-    /// — and an empty slice builds no instance at all, which is the shape an
-    /// absent BLAKE3 family has.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_chunked(
-        roots: &[Commitment; NUM_LFM_CHIPS],
-        blake3_roots: &[Commitment],
-        options: &ProofOptions,
-        chip_set: ChipSet,
-    ) -> Self {
-        debug_assert!(
-            blake3_roots
-                .first()
-                .is_none_or(|first| *first == roots[BLAKE3_SLOT]),
-            "LFM_BLAKE3 chunk 0's root must be the roots array's BLAKE3_SLOT entry — \
-             the digest binds chunk 0 there and the rest as a tail, so a pair that \
-             disagrees describes two different programs"
-        );
+    /// in the frozen order.
+    pub fn new(roots: &[Commitment; NUM_LFM_CHIPS], options: &ProofOptions) -> Self {
         LfmAirs {
             const_: build_air(
                 const_::cols::NUM_COLUMNS,
@@ -777,30 +449,6 @@ impl LfmAirs {
                 roots[8],
                 layout::range::PREP_WIDTH,
             ),
-            blake3: blake3_roots
-                .iter()
-                .map(|root| {
-                    build_air(
-                        blake3_chip::cols::NUM_COLUMNS,
-                        blake3_chip::bus_interactions(),
-                        options,
-                        blake3_chip::Blake3LfmConstraints,
-                        LFM_CHIP_NAMES[BLAKE3_SLOT],
-                        *root,
-                        layout::blake3::PREP_WIDTH,
-                    )
-                })
-                .collect(),
-            bitwise: build_air(
-                bitwise::cols::NUM_COLUMNS,
-                bitwise::bus_interactions(),
-                options,
-                EmptyConstraints,
-                LFM_CHIP_NAMES[BITWISE_SLOT],
-                roots[BITWISE_SLOT],
-                bitwise::NUM_PRECOMPUTED_COLS,
-            ),
-            chip_set,
             merged: Vec::new(),
             merge_plan: Vec::new(),
         }
@@ -871,11 +519,6 @@ impl LfmAirs {
         }
     }
 
-    /// Number of `LFM_BLAKE3` instances this set was built with.
-    pub fn blake3_chunks(&self) -> usize {
-        self.blake3.len()
-    }
-
     /// Verify-side projection, frozen order (must match `air_trace_pairs`).
     pub fn air_refs(&self) -> Vec<DynLfmAir<'_>> {
         let mut refs: Vec<DynLfmAir<'_>> = vec![&self.const_];
@@ -885,49 +528,19 @@ impl LfmAirs {
         refs.push(&self.xalu);
         self.push_ref(&mut refs, SELECT_SLOT, &self.select);
         refs.push(&self.bitdec);
-        // The frozen order is unchanged; an absent optional chip leaves a hole
-        // in it rather than moving anything after it.
         self.push_ref(&mut refs, LANES_SLOT, &self.lanes);
         self.push_ref(&mut refs, HINT_SLOT, &self.hint);
         refs.push(&self.public);
         refs.push(&self.range);
-        if self.chip_set.blake3 {
-            refs.extend(self.blake3.iter().map(|a| a as DynLfmAir<'_>));
-        }
-        if self.chip_set.bitwise {
-            refs.push(&self.bitwise);
-        }
         refs
     }
 
     /// Prove-side projection, frozen order (must match `air_refs`).
-    ///
-    /// When `LFM_BLAKE3` is present, `traces.blake3` must have exactly one
-    /// trace per chunk; a mismatch would silently shorten the pair list under
-    /// `zip`, so it is asserted. When the chip is ABSENT the counts
-    /// legitimately differ: its group is committed for every program, so the
-    /// split always yields at least one trace, and a BLAKE3-less program simply
-    /// never pairs it — so the assert is gated.
     #[allow(clippy::type_complexity)]
     pub fn air_trace_pairs<'a>(
         &'a self,
         traces: &'a mut LfmTraces,
     ) -> Vec<(DynLfmAir<'a>, &'a mut TraceTable<F, E>, &'a ())> {
-        debug_assert!(
-            !self.chip_set.blake3 || self.blake3.len() == traces.blake3.len(),
-            "LFM_BLAKE3 chunk count differs between the AIR set and the traces \
-             — artifacts and traces were built from different chunking policies"
-        );
-        // The trace builder skips BITWISE's `2^20`-row fill when the mask IT
-        // derives drops the table, and it drops the table only for a program
-        // whose chips send it nothing — so every multiplicity would be zero. A
-        // set whose artifacts keep BITWISE for such a program (built under
-        // `KEEP_BITWISE_ENV`, or under a different setting than this process)
-        // gets exactly that all-zero table here: which programs keep BITWISE is
-        // the artifacts' decision, and no proof depends on the process setting.
-        if self.chip_set.bitwise && traces.bitwise.num_rows() == 0 {
-            traces.bitwise = crate::tables::bitwise::generate_bitwise_trace();
-        }
         // The merged tables, one per merged AIR, in its order: a trace set
         // filled under another merge is the caller's to refuse
         // (`proof::prove_traces_under`), so only a debug build checks here.
@@ -959,23 +572,12 @@ impl LfmAirs {
         pairs.push((&self.xalu, &mut traces.xalu, &()));
         push(&mut pairs, SELECT_SLOT, &self.select, &mut traces.select);
         pairs.push((&self.bitdec, &mut traces.bitdec, &()));
-        // Same gating as `air_refs`, in the same order — these two ARE the
-        // proof's layout and must move together.
+        // The same order as `air_refs` — these two ARE the proof's layout and
+        // must move together.
         push(&mut pairs, LANES_SLOT, &self.lanes, &mut traces.lanes);
         push(&mut pairs, HINT_SLOT, &self.hint, &mut traces.hint);
         pairs.push((&self.public, &mut traces.public, &()));
         pairs.push((&self.range, &mut traces.range, &()));
-        if self.chip_set.blake3 {
-            pairs.extend(
-                self.blake3
-                    .iter()
-                    .zip(traces.blake3.iter_mut())
-                    .map(|(air, trace)| (air as DynLfmAir<'a>, trace, &())),
-            );
-        }
-        if self.chip_set.bitwise {
-            pairs.push((&self.bitwise, &mut traces.bitwise, &()));
-        }
         pairs
     }
 }

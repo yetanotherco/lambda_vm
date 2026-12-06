@@ -76,8 +76,8 @@ use crate::multilinear_prove::{layout_of, stacks};
 use crate::tables::types::{GoldilocksExtension, GoldilocksField};
 use crate::zf_format::ZfFormat;
 
-use super::airs::{ChipSet, LfmAirs};
 use super::airs::{DynLfmAir, NUM_LFM_CHIPS};
+use super::airs::{LfmAirs, WLFM_CHIP_TAG};
 use super::b3l_tables::{B3lAirs, B3lShape, B3lTraces, b3l_prep_groups};
 use super::compiler::ColumnGroup;
 use super::compiler::LfmProgram;
@@ -743,8 +743,6 @@ pub struct WlfmArtifacts {
     pub rate: WlfmRate,
     /// The hash socket the program was derived under: its tag enters the id.
     pub hasher: HasherKind,
-    /// The WHIR recursion chip set ([`check_chip_set`]).
-    pub chip_set: ChipSet,
     /// Each table's height in variables: the program's padded rows.
     pub table_num_vars: Vec<u8>,
     /// Each table's preprocessed count, from its AIR.
@@ -817,7 +815,7 @@ impl LeafArtifacts {
         Self {
             program_id: a.program_id,
             hash_chunks: 1,
-            chips: [false, a.chip_set.blake3, a.chip_set.bitwise],
+            chips: [false; 3],
             lfm_chunks: a.lfm_chunks.clone(),
             b3l: a.b3l.clone(),
             prepared: a.stacks.iter().map(|s| s.roots.clone()).collect(),
@@ -905,15 +903,17 @@ impl LeafArtifacts {
         bound: Option<Commitment>,
         mut stack_roots: impl FnMut(usize) -> Result<Vec<Commitment>, String>,
     ) -> Result<WlfmArtifacts, String> {
-        let [keccak, blake3, bitwise] = self.chips;
-        // The frame's first bit is the retired keccak family's: no W-LFM
-        // program has one, so the bit is refused by name.
-        if keccak {
-            return Err("worker leaf states a keccak chip family; a W-LFM program has none".into());
+        // The frame's three bits are the retired optional chips' (the keccak
+        // family, `LFM_BLAKE3`, `BITWISE`): no W-LFM program has one, so a set
+        // bit is refused by name.
+        if self.chips.iter().any(|&on| on) {
+            return Err(format!(
+                "worker leaf states the optional chips {:?}; a W-LFM program has none (the \
+                 keccak family, LFM_BLAKE3 and BITWISE are retired)",
+                self.chips
+            ));
         }
-        let chip_set = ChipSet { blake3, bitwise };
         let hasher = crate::hash_pin::LEVELS_HASH_SOCKET;
-        check_chip_set(chip_set)?;
         // The frame's `LFM_HASH` instance count is the retired table's: no
         // W-LFM program has one, and the id folds the one value it states.
         if self.hash_chunks != 1 {
@@ -923,7 +923,7 @@ impl LeafArtifacts {
                 self.hash_chunks
             ));
         }
-        let lfm = whir_lfm_airs(chip_set, &air_options());
+        let lfm = whir_lfm_airs(&air_options());
         let lean_rows = self
             .b3l
             .rounds
@@ -1006,7 +1006,6 @@ impl LeafArtifacts {
         Ok(WlfmArtifacts {
             rate,
             hasher,
-            chip_set,
             table_num_vars,
             counts,
             sizes,
@@ -1049,7 +1048,7 @@ impl WlfmArtifacts {
     /// its lean BLAKE3 tables after them.
     pub fn airs(&self) -> WlfmAirs {
         WlfmAirs {
-            lfm: whir_lfm_airs(self.chip_set, &air_options()),
+            lfm: whir_lfm_airs(&air_options()),
             lfm_chunks: self.lfm_chunks.clone(),
             b3l: B3lAirs::new(&self.b3l, &air_options()),
         }
@@ -1092,7 +1091,6 @@ impl WlfmArtifacts {
         let WlfmArtifacts {
             rate,
             hasher,
-            chip_set,
             table_num_vars,
             counts,
             sizes,
@@ -1116,7 +1114,6 @@ impl WlfmArtifacts {
         WlfmArtifacts {
             rate: *rate,
             hasher: *hasher,
-            chip_set: *chip_set,
             table_num_vars: table_num_vars.clone(),
             counts: counts.clone(),
             sizes: sizes.clone(),
@@ -2714,7 +2711,6 @@ pub(crate) fn table_rows(
 /// A W-LFM program's shape: everything [`WlfmArtifacts`] holds that is not a
 /// column, a stack or an identity, with its tables' rows.
 pub(crate) struct WlfmShape {
-    pub(crate) chip_set: ChipSet,
     pub(crate) b3l: B3lShape,
     pub(crate) lfm_chunks: Vec<Vec<usize>>,
     pub(crate) tables: Vec<TableRows>,
@@ -2728,7 +2724,7 @@ pub(crate) struct WlfmShape {
 /// ★ A W-LFM program's shape from its rows alone ([`ProgramRows`]), under
 /// `rate`, `levers` and the round form `rounds`, its LFM chips cut
 /// at `2^cut` rows: what [`prepare_wlfm_built`] derives before it reads a
-/// column, with the same refusals in the same order (the chip set, the AIR
+/// column, with the same refusals in the same order (the AIR
 /// set against the tables, each table's width against its AIR's count and
 /// its height a power of two, the config, the groups).
 pub(crate) fn wlfm_shape(
@@ -2738,13 +2734,8 @@ pub(crate) fn wlfm_shape(
     rounds: Option<u8>,
     cut: u32,
 ) -> Result<WlfmShape, String> {
-    use super::compiler::chip;
-    // The mask with `BITWISE` dropped where nothing sends it: the default, as a
-    // constant (`for_program` reads it from the environment).
-    let chip_set = ChipSet::for_rows_under(rows.real[chip::BLAKE3] > 0, true);
-    check_chip_set(chip_set)?;
     let (tables, lfm_chunks, b3l) = table_rows(rows, cut);
-    let lfm = whir_lfm_airs(chip_set, &air_options());
+    let lfm = whir_lfm_airs(&air_options());
     let chip_count = lfm.air_refs().len();
     if chip_count != lfm_chunks.len() {
         return Err(format!(
@@ -2803,7 +2794,6 @@ pub(crate) fn wlfm_shape(
             .collect()
     };
     Ok(WlfmShape {
-        chip_set,
         b3l,
         lfm_chunks,
         tables,
@@ -2843,7 +2833,6 @@ pub(crate) fn prepare_wlfm_shape(
         ));
     }
     let WlfmShape {
-        chip_set,
         b3l,
         lfm_chunks,
         tables: _,
@@ -2856,7 +2845,6 @@ pub(crate) fn prepare_wlfm_shape(
     let artifacts = WlfmArtifacts {
         rate,
         hasher,
-        chip_set,
         table_num_vars,
         counts,
         sizes,
@@ -2925,7 +2913,6 @@ pub(crate) fn prepare_wlfm_built(
     // their heights and counts, the config and the groups.
     let cut = chunk_log();
     let WlfmShape {
-        chip_set,
         b3l,
         lfm_chunks,
         tables,
@@ -3017,7 +3004,7 @@ pub(crate) fn prepare_wlfm_built(
     }
     let groups_secs = t.elapsed().as_secs_f64();
     let airs = WlfmAirs {
-        lfm: whir_lfm_airs(chip_set, &air_options()),
+        lfm: whir_lfm_airs(&air_options()),
         lfm_chunks: lfm_chunks.clone(),
         b3l: B3lAirs::new(&b3l, &air_options()),
     };
@@ -3104,7 +3091,6 @@ pub(crate) fn prepare_wlfm_built(
         let mut artifacts = WlfmArtifacts {
             rate,
             hasher,
-            chip_set,
             table_num_vars,
             counts,
             sizes,
@@ -3153,7 +3139,6 @@ pub(crate) fn prepare_wlfm_built(
     let artifacts = WlfmArtifacts {
         rate,
         hasher,
-        chip_set,
         table_num_vars,
         counts,
         sizes,
@@ -3688,7 +3673,7 @@ pub fn wlfm_program_id(a: &WlfmArtifacts) -> Commitment {
     let mut h = Keccak256::new();
     h.update(WLFM_PROGRAM_TAG);
     h.update(LFM_MACHINE_VERSION.to_le_bytes());
-    h.update([a.hasher.as_tag(), a.chip_set.as_tag()]);
+    h.update([a.hasher.as_tag(), WLFM_CHIP_TAG]);
     h.update(<WlfmB3Hash as WhirHash>::NAME.as_bytes());
     h.update((a.rate.factor() as u64).to_le_bytes());
     // The retired `LFM_HASH` table's instance count: one, for every program.
@@ -4893,22 +4878,6 @@ fn verify_block_under<H: WhirHash>(
 
 // ============================ the AIR set helpers ===========================
 
-/// ⛔ The chip sets a W-LFM program may carry: the WHIR recursion programs'
-/// chips with no wide `LFM_BLAKE3` and no `BITWISE`.
-///
-/// `BITWISE` is a FIXED preprocessed table with no route through the prepared
-/// stack here, so a program that instantiates it is refused rather than proved
-/// with columns nothing binds.
-pub fn check_chip_set(chip_set: ChipSet) -> Result<(), String> {
-    if chip_set.blake3 || chip_set.bitwise {
-        return Err(format!(
-            "a W-LFM program carries the WHIR recursion chip set (no BLAKE3, no BITWISE), and \
-             this one is {chip_set:?}"
-        ));
-    }
-    Ok(())
-}
-
 /// The W-LFM AIR set: the program's chips, unmerged, with NO STARK
 /// preprocessed roots.
 ///
@@ -4921,9 +4890,8 @@ pub fn check_chip_set(chip_set: ChipSet) -> Result<(), String> {
 /// ([`WlfmPrep::Digested`], [`check_digested`]). ⚠ So this set must never reach a STARK prover or
 /// verifier, which is why it is built here and nowhere else. `options` is inert
 /// on this path (it only reaches the STARK context of each AIR).
-pub fn whir_lfm_airs(chip_set: ChipSet, options: &ProofOptions) -> LfmAirs {
-    let zero = [[0u8; 32]; NUM_LFM_CHIPS];
-    LfmAirs::new_chunked(&zero, &[], options, chip_set)
+pub fn whir_lfm_airs(options: &ProofOptions) -> LfmAirs {
+    LfmAirs::new(&[[0u8; 32]; NUM_LFM_CHIPS], options)
 }
 
 /// Each table's preprocessed prefix as the program commits it, in

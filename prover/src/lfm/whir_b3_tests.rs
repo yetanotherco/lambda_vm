@@ -33,16 +33,11 @@ std::thread_local! {
     static LEAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Runs `f` once under each lowering — `LFM_BLAKE3`'s rows, then the lean
-/// tables' — with the lowering's name: the digests and every refusal must not
-/// depend on which chip proves a compression.
-fn under_both(mut f: impl FnMut(&str)) {
-    for lean in [false, true] {
-        LEAN.with(|c| c.set(lean));
-        let name = if lean { "lean" } else { "LFM_BLAKE3" };
-        println!("lowering: {name}");
-        f(name);
-    }
+/// Runs `f` under the lean lowering, the one BLAKE3 the machine has, with the
+/// lowering's name.
+fn under_lean(mut f: impl FnMut(&str)) {
+    LEAN.with(|c| c.set(true));
+    f("lean");
     LEAN.with(|c| c.set(false));
 }
 
@@ -152,24 +147,16 @@ fn publish_digest(b: &mut LfmBuilder, d: WrapDigest) {
     }
 }
 
-/// Instructions of each hash kind a program emits: (BLAKE3 rows of this
-/// thread's lowering, every other hash row). The BLAKE3 arm emits no
-/// felt-sponge row, and one lowering's rows only.
+/// Instructions of each hash kind a program emits: (lean BLAKE3 rows, every
+/// other hash row). The lean compression is the machine's one hash
+/// instruction, so the second is always zero.
 fn hash_rows(program: &LfmProgram) -> (usize, usize) {
-    let lean = LEAN.with(std::cell::Cell::get);
-    let ours = |i: &&Instr| match i {
-        Instr::Blake3(_) => !lean,
-        Instr::B3l(_) => lean,
-        _ => false,
-    };
-    let blake3 = program.instrs.iter().filter(ours).count();
-    let other = program
+    let lean = program
         .instrs
         .iter()
-        .filter(|i| matches!(i, Instr::Blake3(_) | Instr::B3l(_)))
-        .count()
-        - blake3;
-    (blake3, other)
+        .filter(|i| matches!(i, Instr::B3l(_)))
+        .count();
+    (lean, 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -284,7 +271,7 @@ fn observe(script: &Script, emitted: &Emitted) -> Observed {
 /// wrong reversal, a missing re-absorb or a misplaced byte moves it.
 #[test]
 fn the_blake3_arm_replays_the_blake3_std_transcript() {
-    under_both(|_lowering| {
+    under_lean(|_lowering| {
         for script in super::whir_transcript_kat_tests::scripts() {
             let emitted = emit_script(script);
             let machine = observe(script, &emitted);
@@ -305,7 +292,7 @@ fn the_blake3_arm_replays_the_blake3_std_transcript() {
 /// `append_bytes(root)`, `append_field_element`, `append_bytes(nonce_be)`.
 #[test]
 fn roots_values_and_nonces_enter_as_the_host_absorbs_them() {
-    under_both(|_lowering| {
+    under_lean(|_lowering| {
         let root: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(5));
         let root2: [u8; 32] = core::array::from_fn(|i| 0xFF - (i as u8).wrapping_mul(11));
         let value = ext_from(0xABCD_EF01);
@@ -385,7 +372,7 @@ fn roots_values_and_nonces_enter_as_the_host_absorbs_them() {
 /// challenge after it moves. (The words are the digest's byte order, not a set.)
 #[test]
 fn a_root_absorbed_with_its_words_swapped_moves_the_challenge() {
-    under_both(|_lowering| {
+    under_lean(|_lowering| {
         let root: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(29).wrapping_add(3));
         let mut host = HostTranscript::new(&[]);
         host.append_bytes(&root);
@@ -413,7 +400,7 @@ fn a_root_absorbed_with_its_words_swapped_moves_the_challenge() {
 /// segment is spliced and the stream is the host's.
 #[test]
 fn a_runtime_value_after_an_odd_constant_run_is_the_hosts_stream() {
-    under_both(|_lowering| {
+    under_lean(|_lowering| {
         let root: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(41).wrapping_add(9));
         let value = ext_from(0x5151_7272);
         for lead in [1usize, 2, 3, 5, 7] {
@@ -582,7 +569,7 @@ fn a_double_miss_has_no_execution_and_every_other_draw_is_the_hosts() {
 /// `is_valid_nonce::<Blake3Std>` rejects.
 #[test]
 fn the_blake3_grind_accepts_what_the_host_accepts_and_refuses_the_rest() {
-    under_both(|_lowering| {
+    under_lean(|_lowering| {
         let seed_felts = 5usize;
         let values: Vec<FE> = (0..seed_felts)
             .map(|i| FE::from(0xFFFF_FFFF_0000_0000u64 - 977 * i as u64))
@@ -644,7 +631,7 @@ fn the_blake3_grind_accepts_what_the_host_accepts_and_refuses_the_rest() {
 /// nonce absorb): the program equals one with no grind call.
 #[test]
 fn a_zero_bit_blake3_grind_touches_nothing() {
-    under_both(|_lowering| {
+    under_lean(|_lowering| {
         let with_zero = grind_program(4, 0);
         let mut b = builder();
         let arena = b.declare_arena(5);
@@ -663,7 +650,7 @@ fn a_zero_bit_blake3_grind_touches_nothing() {
 /// make before the grind refuses the host's nonce (the seed moved).
 #[test]
 fn a_grind_over_another_state_refuses_the_hosts_nonce() {
-    under_both(|_lowering| {
+    under_lean(|_lowering| {
         let bits = 10u8;
         let value = FE::from(0x1234_5678u64);
         let mut host = HostTranscript::new(&[]);
@@ -935,7 +922,7 @@ mod chain {
     /// stream comparison. It hashes with BLAKE3 rows and nothing else.
     #[test]
     pub(super) fn a_blake3_chain_executes_on_a_proof_the_host_accepts() {
-        super::under_both(|_lowering| {
+        super::under_lean(|_lowering| {
             for (num_vars, cfg) in cases() {
                 let f = fixture(num_vars, cfg);
                 let program = program(&f.shape);
@@ -959,7 +946,7 @@ mod chain {
     /// gate runs.
     #[test]
     pub(super) fn a_blake3_chain_emits_its_compression_closed_form() {
-        super::under_both(|_lowering| {
+        super::under_lean(|_lowering| {
             use super::super::whir_chain::chain_perms;
             use super::super::whir_transcript::SpongeEntry;
             for (num_vars, cfg) in cases() {
@@ -1011,7 +998,7 @@ mod chain {
     /// a cap node, and the root itself.
     #[test]
     pub(super) fn a_tampered_blake3_chain_cannot_execute() {
-        super::under_both(|_lowering| {
+        super::under_lean(|_lowering| {
             for leaves in [LeafOrder::Natural, LeafOrder::Coset] {
                 for cap in [CapPolicy::Off, CapPolicy::Fixed(2)] {
                     let f = fixture(10, config(4, 6, cap, leaves, Some(6)));
@@ -1095,7 +1082,7 @@ mod chain {
     pub(super) fn a_lean_blake3_chain_checks_its_tail_once_a_leaf() {
         use super::super::whir_chain::{LeafQuery, chain_perms, tail_faults};
         use super::super::whir_transcript::SpongeEntry;
-        super::under_both(|_lowering| {
+        super::under_lean(|_lowering| {
             // Folds of one after the first, so three small trees lie wholly in
             // their caps at 400 queries: three tail rounds, two of them with a
             // tail successor.
@@ -1162,7 +1149,7 @@ mod chain {
         use super::super::whir_chain::chain_perms;
         use super::super::whir_transcript::SpongeEntry;
         use multilinear::whir_chain::FinalPoly;
-        super::under_both(|_lowering| {
+        super::under_lean(|_lowering| {
             for (num_vars, v) in [(10usize, 2u8), (12, 4), (12, 2)] {
                 let mut cfg = config(5, 4, CapPolicy::Fixed(2), LeafOrder::Coset, Some(6));
                 cfg.format.final_poly = FinalPoly::vars(v).expect("a final width");
@@ -1340,7 +1327,7 @@ mod chain {
         use crate::zf_format::ZfFormat;
         use multilinear::whir_chain::FinalPoly;
         use stark::proof::options::BaseFormat;
-        super::under_both(|lowering| {
+        super::under_lean(|lowering| {
             let zf = ZfFormat::DEFAULT.with_base(BaseFormat::B3_WHIR);
             let format = BlockFormat {
                 zf,
@@ -1393,7 +1380,7 @@ mod chain {
     /// fold is pinned (whir_open's obligation, under BLAKE3).
     #[test]
     fn a_round0_value_with_an_upper_lane_is_refused() {
-        super::under_both(|_lowering| {
+        super::under_lean(|_lowering| {
             let f = fixture(6, config(3, 0, CapPolicy::Off, LeafOrder::Natural, None));
             let program = program(&f.shape);
             let words = arena(&f, &f.proof);
@@ -1421,7 +1408,7 @@ mod chain {
     /// so does the host): round 0's walks are wired to the order.
     #[test]
     fn a_coset_blake3_program_refuses_a_natural_proof() {
-        super::under_both(|_lowering| {
+        super::under_lean(|_lowering| {
             let coset = config(9, 0, CapPolicy::Off, LeafOrder::Coset, Some(6));
             let natural = config(9, 0, CapPolicy::Off, LeafOrder::Natural, Some(6));
             let made_coset = fixture(11, coset);
@@ -2027,7 +2014,7 @@ mod kats {
     /// two-wide tail's 48 bytes in one partial block).
     #[test]
     fn the_leaf_is_the_hosts_blake3_std_leaf() {
-        super::under_both(|_lowering| {
+        super::under_lean(|_lowering| {
             for n in [2usize, 3, 8, 16, 21, 64] {
                 let values = felts(n, n as u64);
                 let want =
@@ -2072,7 +2059,7 @@ mod kats {
     /// and equals the whole chain over `prefix ‖ values` from the IV.
     #[test]
     fn the_joint_leaf_from_its_midstate_is_the_hosts() {
-        super::under_both(|_lowering| {
+        super::under_lean(|_lowering| {
             use crypto::merkle_tree::backends::blake3_joint::{
                 JOINT_LEAF_PREFIX_LEN, joint_leaf_prefix,
             };
@@ -2098,7 +2085,7 @@ mod kats {
                         let (stream, len) = edsl::leaf_stream(b, &fs);
                         assert_eq!(len + JOINT_LEAF_PREFIX_LEN, prefix.len() + 8 * fs.len());
                         t.push_halves(&stream);
-                        t.wrap_hash(b, edsl::ByteWrapHash::Blake3)
+                        t.wrap_hash(b)
                     });
                     assert_eq!(whole, want, "{blocks} blocks of {per_block}, from the IV");
                 }
@@ -2111,7 +2098,7 @@ mod kats {
     /// shape's own count matches the host's.
     #[test]
     fn the_joint_leaf_binds_its_block_count() {
-        super::under_both(|_lowering| {
+        super::under_lean(|_lowering| {
             let values = felts(4 * 16, 7);
             let words: Vec<LfmWord> = values
                 .iter()
@@ -2194,7 +2181,7 @@ mod kats {
     /// two digests' 64 bytes, in order.
     #[test]
     fn the_parent_is_the_hosts() {
-        super::under_both(|_lowering| {
+        super::under_lean(|_lowering| {
             let left: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(13) ^ 0x5A);
             let right: [u8; 32] = core::array::from_fn(|i| 0xC3 ^ (i as u8).wrapping_mul(7));
             let want =
@@ -2655,7 +2642,7 @@ mod stacked {
     /// is the host's, and it hashes with BLAKE3 alone.
     #[test]
     pub(super) fn a_blake3_group_opening_executes_on_proofs_the_host_accepts() {
-        super::under_both(|_lowering| {
+        super::under_lean(|_lowering| {
             for (name, case) in cases() {
                 let f = build(&case);
                 let joint = f
@@ -2689,7 +2676,7 @@ mod stacked {
     /// word are refused by the host and have no execution.
     #[test]
     pub(super) fn a_tampered_joint_blake3_leg_cannot_execute() {
-        super::under_both(|_lowering| {
+        super::under_lean(|_lowering| {
             for leaves in [LeafOrder::Natural, LeafOrder::Coset] {
                 for cap in [CapPolicy::Off, CapPolicy::Fixed(2)] {
                     let case = Case {
@@ -2776,7 +2763,7 @@ mod stacked {
             picked.iter().any(|(_, c)| c.whir.is_some()),
             "a round-form case"
         );
-        super::under_both(|lowering| {
+        super::under_lean(|lowering| {
             for (name, case) in &picked {
                 let honest = build_with(case, Some(FEE::zero()));
                 let first = honest.shape.chains(honest.layout.num_polys())[0].clone();
@@ -2801,7 +2788,7 @@ mod stacked {
     /// A joint leg and a per-tree leg refuse each other's proofs.
     #[test]
     fn a_joint_blake3_leg_and_a_per_tree_one_refuse_each_others_proofs() {
-        super::under_both(|_lowering| {
+        super::under_lean(|_lowering| {
             let at = |round0| Case {
                 heights: vec![9; 3],
                 n_stack: 9,
@@ -2854,7 +2841,7 @@ mod stacked {
     /// hashes with BLAKE3 alone, fewer compressions than today's form.
     #[test]
     fn a_round_form_blake3_group_opening_executes_on_proofs_the_host_accepts() {
-        super::under_both(|lowering| {
+        super::under_lean(|lowering| {
             for (name, case) in round_form_cases() {
                 let f = build(&case);
                 assert!(f.shape.whir(), "{name}: the round form");
@@ -2884,7 +2871,7 @@ mod stacked {
     /// arena too.
     #[test]
     fn a_tampered_round_form_joint_blake3_leg_cannot_execute() {
-        super::under_both(|lowering| {
+        super::under_lean(|lowering| {
             for leaves in [LeafOrder::Natural, LeafOrder::Coset] {
                 let case = Case {
                     heights: vec![9; 3],
@@ -2955,50 +2942,6 @@ mod stacked {
             }
         });
     }
-}
-
-// ---------------------------------------------------------------------------
-// The two lowerings side by side.
-// ---------------------------------------------------------------------------
-
-/// ★ What the lean lowering changes is the chip and the byte work, never the
-/// compressions: a chain emits the same number of compressions either way,
-/// all of them `B3l` rows and none `LFM_BLAKE3` rows under the lean builder,
-/// and its leaves take no `BitDec` a value (the head renders the bytes), so the
-/// lean program has fewer `BitDec` rows by at least the leaf values hashed.
-#[test]
-fn the_lean_lowering_moves_the_chip_and_the_byte_work_only() {
-    use super::whir_chain::ChipRows;
-    use multilinear::whir_chain::{CapPolicy, LeafOrder};
-    let cfg = chain::config(4, 6, CapPolicy::Fixed(2), LeafOrder::Coset, Some(6));
-    let shape = super::whir_chain::ChainShape::for_hash(&cfg, 10, WrapHash::Blake3);
-    let mut programs = Vec::new();
-    under_both(|_| programs.push(chain::program(&shape)));
-    let [plain, lean] = [&programs[0], &programs[1]];
-    let count = |p: &LfmProgram, f: fn(&Instr) -> bool| p.instrs.iter().filter(|i| f(i)).count();
-    let plain_rows = count(plain, |i| matches!(i, Instr::Blake3(_)));
-    let lean_rows = count(lean, |i| matches!(i, Instr::B3l(_)));
-    assert_eq!(plain_rows, lean_rows, "the same compressions");
-    assert_eq!(count(lean, |i| matches!(i, Instr::Blake3(_))), 0);
-    assert_eq!(count(plain, |i| matches!(i, Instr::B3l(_))), 0);
-    let (p, l) = (ChipRows::of(plain), ChipRows::of(lean));
-    // Round 0's base values alone: Q queries of a 64-value block.
-    let round0_values = shape.num_queries * 64;
-    assert!(
-        p.bitdec >= l.bitdec + round0_values,
-        "lean leaves render no value with a BitDec: {} against {}",
-        l.bitdec,
-        p.bitdec
-    );
-    assert!(lean.instrs.len() < plain.instrs.len());
-    println!(
-        "chain S=10: {plain_rows} compressions; instructions {} (LFM_BLAKE3) vs {} (lean); \
-         BitDec {} vs {}",
-        plain.instrs.len(),
-        lean.instrs.len(),
-        p.bitdec,
-        l.bitdec
-    );
 }
 
 /// The production chain's compressions under BLAKE3, by closed form (the cost
@@ -3303,7 +3246,7 @@ fn the_packed_cap_compare_admits_the_node_and_its_partners_only() {
         words.push(base_word(FE::from(idx)));
         execute(&program, &[words]).is_ok()
     };
-    under_both(|_lowering| {
+    under_lean(|_lowering| {
         for packed in [CapMux::Plain, CapMux::Packed, CapMux::Indexed] {
             for idx in 0..4u64 {
                 assert!(
@@ -3362,8 +3305,8 @@ fn the_cap_mux_knob_reads_its_words_and_refuses_the_rest() {
 
 /// ★ THE INDEXED CAP READ GATE. Every BLAKE3 chain and group gate again with
 /// the cap checked by an indexed read of a lookup table of its packed nodes
-/// (`LAMBDA_VM_LFM_CAP_MUX=indexed`): under the lean lowering the reads replace
-/// the mux, under `LFM_BLAKE3` the packed mux stands in. Honest proofs execute,
+/// (`LAMBDA_VM_LFM_CAP_MUX=indexed`): in a lean program the reads replace
+/// the mux, otherwise the packed mux stands in. Honest proofs execute,
 /// every tamper has no execution, the compressions are the closed form's.
 #[test]
 fn every_blake3_gate_holds_under_the_indexed_cap_read() {
@@ -3395,7 +3338,7 @@ fn the_indexed_cap_read_replaces_the_mux_in_a_lean_program() {
     let selects = |i: &Instr| matches!(i, Instr::Select { .. } | Instr::Mux { .. });
     let tables = |i: &Instr| matches!(i, Instr::CapTable(_));
     let reads = |i: &Instr| matches!(i, Instr::CapRead { .. });
-    under_both(|lowering| {
+    under_lean(|lowering| {
         let (mut packed, mut indexed) = (None, None);
         with_cap_mux(CapMux::Packed, || packed = Some(chain::program(&shape)));
         with_cap_mux(CapMux::Indexed, || indexed = Some(chain::program(&shape)));
@@ -3460,7 +3403,7 @@ fn emission_digest(program: &LfmProgram) -> [u8; 32] {
 
 /// ★ TODAY'S FORM EMITS WHAT IT EMITTED. Every chain program the suites above
 /// gate under today's form (`RoundForm::Fri`) — the BLAKE3 chain cases under
-/// both lowerings, the lean tail chain, the final-polynomial chains, and the
+/// the lean lowering, the lean tail chain, the final-polynomial chains, and the
 /// grouped and joint group openings — hashed instruction for instruction into
 /// one digest, pinned at the value the emitter gave before the round form's
 /// in-guest verifier existed. Shape only: no proof is read but the group
@@ -3474,7 +3417,7 @@ fn todays_chain_programs_are_byte_identical() {
         all.extend_from_slice(&emission_digest(program));
         count += 1;
     };
-    under_both(|_| {
+    under_lean(|_| {
         for (num_vars, cfg) in chain::cases() {
             push(&chain::program(&super::whir_chain::ChainShape::for_hash(
                 &cfg,
@@ -3512,16 +3455,17 @@ fn todays_chain_programs_are_byte_identical() {
 }
 
 /// [`todays_chain_programs_are_byte_identical`]'s programs.
-const TODAYS_CHAIN_PROGRAMS: usize = 112;
+const TODAYS_CHAIN_PROGRAMS: usize = 56;
 
 /// [`todays_chain_programs_are_byte_identical`]'s digest, as the emitter gave
 /// it before the round form's in-guest verifier (the same test run against
 /// that emitter printed this value), re-pinned when the BLAKE3 sampler's
 /// range test moved to the nonzero gadget (every chain draws challenges), and
-/// again when the eight felt-sponge chain programs left the set (the emitter
-/// unchanged).
+/// again when the eight felt-sponge chain programs left the set, and when the
+/// wide `LFM_BLAKE3` lowering's 56 left it (the value is the lean half's digest
+/// before, the emitter unchanged).
 const TODAYS_CHAIN_DIGEST: &str =
-    "94af221b01e787f20c70b014967b0905f1f6164039ead6fc09358f6b9ab21763";
+    "7973bdb7a8007653106c601f28f377de358b8c3a9a5040ffd7b496bade4a5bf7";
 
 // ---------------------------------------------------------------------------
 // The WHIR round form's in-guest verifier, against the host.

@@ -1,10 +1,9 @@
-//! Split the BLAKE3 and base-ALU rows into AIR instances under the program's
+//! Split the base-ALU rows into AIR instances under the program's
 //! chunking policies. Trace and artifact construction must use the same boundaries so their table
 //! commitments agree.
 
 /// Chunks `total` one-row records need at `per` records per chunk — never
-/// zero, so a chip stays present for an empty program. The one rule
-/// [`Blake3Chunking`] and [`BaluChunking`] share.
+/// zero, so a chip stays present for an empty program.
 fn row_chunk_count(per: usize, total: usize) -> usize {
     total.div_ceil(per).max(1)
 }
@@ -15,119 +14,6 @@ fn row_chunk_range(per: usize, total: usize, chunk: usize) -> core::ops::Range<u
     let start = per.saturating_mul(chunk).min(total);
     let end = start.saturating_add(per).min(total);
     start..end
-}
-
-/// Read at emission. Value `k` caps BLAKE3 chunks at `2^k` compressions. Unset uses one table.
-pub const BLAKE3_MAX_CHUNK_ROWS_LOG2_ENV: &str = "LFM_BLAKE3_MAX_CHUNK_ROWS_LOG2";
-
-/// One trace row per standalone BLAKE3 compression.
-pub const BLAKE3_ROWS_PER_COMPRESSION: usize = 1;
-
-/// Trace and artifact construction share this BLAKE3 policy on
-/// [`LfmProgram`](super::compiler::LfmProgram). The program digest binds the resulting chunks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Blake3Chunking {
-    compressions_per_chunk: usize,
-}
-
-impl Blake3Chunking {
-    /// Use one table for any compression count.
-    pub const fn unbounded() -> Self {
-        Self {
-            compressions_per_chunk: usize::MAX,
-        }
-    }
-
-    /// The policy that fills chunks to at most `max_rows` trace rows.
-    pub const fn from_max_rows(max_rows: usize) -> Self {
-        let compressions_per_chunk = max_rows / BLAKE3_ROWS_PER_COMPRESSION;
-        assert!(
-            compressions_per_chunk > 0,
-            "an LFM_BLAKE3 chunk must hold at least one compression"
-        );
-        Self {
-            compressions_per_chunk,
-        }
-    }
-
-    /// The policy that puts at most `compressions_per_chunk` compressions in
-    /// each chunk. The small-limit constructor tests use to force several chunks
-    /// out of a tiny program.
-    pub const fn from_compressions(compressions_per_chunk: usize) -> Self {
-        assert!(
-            compressions_per_chunk > 0,
-            "an LFM_BLAKE3 chunk must hold at least one compression"
-        );
-        Self {
-            compressions_per_chunk,
-        }
-    }
-
-    /// The policy [`BLAKE3_MAX_CHUNK_ROWS_LOG2_ENV`] names, or `None` when it is
-    /// unset.
-    ///
-    /// `None` rather than [`Self::unbounded`] so a caller can tell "the operator
-    /// chose one table" from "the operator said nothing" and print accordingly;
-    /// both produce the same shape.
-    ///
-    /// # Panics
-    ///
-    /// On a value that is not a `u32`, or one at or above `usize::BITS`. This is
-    /// read once, at program-emission time, by a driver an operator launched —
-    /// a typo there must stop the run, not silently prove a different shape than
-    /// the one asked for.
-    pub fn from_env() -> Option<Self> {
-        Self::from_env_value(
-            std::env::var(BLAKE3_MAX_CHUNK_ROWS_LOG2_ENV)
-                .ok()
-                .as_deref(),
-        )
-    }
-
-    /// Parse a supplied value so tests can avoid mutating process-global environment state.
-    pub fn from_env_value(raw: Option<&str>) -> Option<Self> {
-        let raw = raw?;
-        let log2: u32 = raw.parse().unwrap_or_else(|_| {
-            panic!("{BLAKE3_MAX_CHUNK_ROWS_LOG2_ENV} must be a base-2 row exponent, got {raw:?}")
-        });
-        assert!(
-            log2 < usize::BITS,
-            "{BLAKE3_MAX_CHUNK_ROWS_LOG2_ENV}={log2} is not a representable row count"
-        );
-        Some(Self::from_max_rows(1usize << log2))
-    }
-
-    pub const fn compressions_per_chunk(self) -> usize {
-        self.compressions_per_chunk
-    }
-
-    /// Return at least one instance. The
-    /// [`ChipSet::blake3_chunks`](super::airs::ChipSet::blake3_chunks) mask decides whether to omit
-    /// the family.
-    pub fn chunk_count(self, num_compressions: usize) -> usize {
-        row_chunk_count(self.compressions_per_chunk, num_compressions)
-    }
-
-    /// The half-open row range chunk `chunk` covers, clamped to
-    /// `num_compressions`. The single rule the group split, the record split and
-    /// the census heights all read, so they cannot disagree about a boundary.
-    pub fn chunk_range(self, num_compressions: usize, chunk: usize) -> core::ops::Range<usize> {
-        row_chunk_range(self.compressions_per_chunk, num_compressions, chunk)
-    }
-
-    /// Splits per-compression records into exactly [`Self::chunk_count`]
-    /// slices.
-    pub fn split<T>(self, compressions: &[T]) -> Vec<&[T]> {
-        (0..self.chunk_count(compressions.len()))
-            .map(|c| &compressions[self.chunk_range(compressions.len(), c)])
-            .collect()
-    }
-}
-
-impl Default for Blake3Chunking {
-    fn default() -> Self {
-        Self::unbounded()
-    }
 }
 
 /// Read at emission. Value `k` caps base-ALU chunks at `2^k` operations. Unset uses one table.
@@ -184,8 +70,7 @@ pub const BALU_TARGET_CHUNK_ROWS_LOG2: u32 = 22;
 ///
 /// # Why splitting the rows is free
 ///
-/// The property [`Blake3Chunking`] rests on, checked on
-/// this chip: every constraint `BaluConstraints` emits reads `main(0, ..)` —
+/// The property row chunking rests on, checked on this chip: every constraint `BaluConstraints` emits reads `main(0, ..)` —
 /// no row-to-row coupling — and every bus interaction is a within-row `LfmMem`
 /// token gated by the row's own selector or multiplicity column. Operands and
 /// results travel by address matching, and the addresses are PREPROCESSED
@@ -193,14 +78,11 @@ pub const BALU_TARGET_CHUNK_ROWS_LOG2: u32 = 22;
 ///
 /// # What it costs
 ///
-/// Like `LFM_BLAKE3` and unlike `KECCAK_RND`, this chip carries a preprocessed
-/// instruction group, so **each chunk is its own committed matrix with its
-/// own root and its own height**: a chunked program is a different program
-/// identity by name, and the chunk roots ride the artifacts and fold into
-/// `program_id` exactly as the BLAKE3 chunk roots do. Wiring — the program
+/// This chip carries a preprocessed instruction group, so **each chunk is its
+/// own committed matrix with its own root and its own height**: a chunked
+/// program is a different program identity by name. Wiring — the program
 /// field, the per-chunk group, the AIR instances, the artifact roots and the
-/// slot map — follows the BLAKE3 template one for one and is not in this
-/// module.
+/// slot map — is not in this module.
 ///
 /// `LFM_LANES` (4 value + 12 preprocessed, `2^24` rows in the 110-query wrap)
 /// is the next chip of this shape; its device set at `2^24` is ~23 GiB under
@@ -213,8 +95,7 @@ pub struct BaluChunking {
 impl BaluChunking {
     /// One table, whatever the operation count — **the default**, and the
     /// machine as it stands before the aggregator is emitted chunked.
-    /// `usize::MAX` rather than an `Option` for [`Blake3Chunking::unbounded`]'s
-    /// reason: one code path.
+    /// `usize::MAX` rather than an `Option`: one code path.
     pub const fn unbounded() -> Self {
         Self {
             ops_per_chunk: usize::MAX,
@@ -249,8 +130,7 @@ impl BaluChunking {
     }
 
     /// The policy [`BALU_MAX_CHUNK_ROWS_LOG2_ENV`] names, or `None` when it is
-    /// unset — on [`Blake3Chunking::from_env`]'s terms, including the panic on
-    /// a value that is not a row exponent.
+    /// unset, panicking on a value that is not a row exponent.
     pub fn from_env() -> Option<Self> {
         Self::from_env_value(std::env::var(BALU_MAX_CHUNK_ROWS_LOG2_ENV).ok().as_deref())
     }
@@ -341,97 +221,6 @@ pub fn hash_split_enabled() -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_blake3_default_is_a_single_table() {
-        let c = Blake3Chunking::default();
-        assert_eq!(c, Blake3Chunking::unbounded());
-        for n in [0usize, 1, 1_000, 1_390_000, usize::MAX - 1] {
-            assert_eq!(c.chunk_count(n), 1, "n={n} must stay one table");
-        }
-    }
-
-    /// `2^k` rows is `2^k` compressions: the chip is one row per compression, so
-    /// the row knob and the compression count are the same number.
-    #[test]
-    fn the_blake3_row_cap_is_a_compression_cap() {
-        for log2 in [3usize, 10, 18] {
-            let c = Blake3Chunking::from_max_rows(1 << log2);
-            assert_eq!(c.compressions_per_chunk(), 1 << log2);
-            assert_eq!(c.chunk_count(1 << log2), 1);
-            assert_eq!(c.chunk_count((1 << log2) + 1), 2);
-        }
-        // The aggregation program's shape at the 2^18 target.
-        assert_eq!(
-            Blake3Chunking::from_max_rows(1 << 18).chunk_count(1_390_000),
-            6
-        );
-    }
-
-    /// `split`, `chunk_count` and `chunk_range` are one rule seen three times;
-    /// if they ever disagree the prover builds a different number of traces than
-    /// the verifier builds AIRs, or a chunk's rows and its records come from
-    /// different boundaries.
-    #[test]
-    fn blake3_split_agrees_with_chunk_count_and_range() {
-        for per in [1usize, 2, 3, 5, 8] {
-            let c = Blake3Chunking::from_compressions(per);
-            for n in 0..40usize {
-                let ops: Vec<usize> = (0..n).collect();
-                let split = c.split(&ops);
-                assert_eq!(
-                    split.len(),
-                    c.chunk_count(n),
-                    "per={per} n={n}: split and chunk_count disagree"
-                );
-                assert_eq!(
-                    split.iter().map(|s| s.len()).sum::<usize>(),
-                    n,
-                    "per={per} n={n}: split lost or duplicated compressions"
-                );
-                assert!(
-                    split.iter().all(|s| s.len() <= per),
-                    "per={per} n={n}: a chunk exceeded the limit"
-                );
-                for (i, s) in split.iter().enumerate() {
-                    let r = c.chunk_range(n, i);
-                    assert_eq!(
-                        &ops[r], *s,
-                        "per={per} n={n} chunk {i}: chunk_range and split disagree"
-                    );
-                }
-            }
-        }
-    }
-
-    /// The knob's own parse: unset is one table, and a value is a row exponent.
-    #[test]
-    fn the_blake3_env_knob_parses_a_row_exponent() {
-        assert_eq!(Blake3Chunking::from_env_value(None), None);
-        for log2 in [0usize, 3, 18, 21] {
-            assert_eq!(
-                Blake3Chunking::from_env_value(Some(&log2.to_string())),
-                Some(Blake3Chunking::from_max_rows(1 << log2)),
-                "{log2} must name 2^{log2} rows per chunk"
-            );
-        }
-        // The aggregation program's target: 1.39M compressions at 2^18.
-        assert_eq!(
-            Blake3Chunking::from_env_value(Some("18"))
-                .expect("set")
-                .chunk_count(1_390_000),
-            6
-        );
-    }
-
-    /// A typo stops the run rather than silently proving a different shape.
-    #[test]
-    #[should_panic(expected = "must be a base-2 row exponent")]
-    fn a_malformed_blake3_knob_panics() {
-        let _ = Blake3Chunking::from_env_value(Some("2^18"));
-    }
-
-    /// The default is ONE `LFM_BALU` table at any scale — the machine as it
-    /// stands.
     #[test]
     fn the_balu_default_is_a_single_table() {
         let c = BaluChunking::default();
