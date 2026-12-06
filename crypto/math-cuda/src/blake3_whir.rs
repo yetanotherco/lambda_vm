@@ -124,45 +124,22 @@ pub(crate) fn launch_cfg(threads: u64) -> LaunchConfig {
 }
 
 /// Fill the inner nodes of a binary tree whose `leaves_len` leaves are in the
-/// tail of `nodes_dev` (the host layout: root at node 0), at 7 rounds.
-/// `crate::blake3::build_inner_tree_levels`' walk on this module's handles.
+/// tail of `nodes_dev` (the host layout: root at node 0), at 7 rounds:
+/// [`crate::merkle::walk_inner_levels`] on this module's handles.
 pub(crate) fn build_inner_tree_levels(
     stream: &CudaStream,
     nodes_dev: &mut CudaSlice<u8>,
     leaves_len: usize,
 ) -> Result<()> {
     let k = kernels()?;
-    const TAIL_MAX_PAIRS: u64 = BLOCK_DIM as u64;
-    let mut level_begin: u64 = (leaves_len - 1) as u64;
-    while level_begin != 0 {
-        let new_begin = level_begin / 2;
-        let n_pairs = level_begin - new_begin;
-        if n_pairs <= TAIL_MAX_PAIRS {
-            let cfg = LaunchConfig {
-                grid_dim: (1, 1, 1),
-                block_dim: (BLOCK_DIM, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            unsafe {
-                stream
-                    .launch_builder(&k.merkle_tail)
-                    .arg(&mut *nodes_dev)
-                    .arg(&level_begin)
-                    .launch(cfg)?;
-            }
-            return Ok(());
-        }
-        unsafe {
-            stream
-                .launch_builder(&k.merkle_level)
-                .arg(&mut *nodes_dev)
-                .arg(&new_begin)
-                .arg(&n_pairs)
-                .launch(launch_cfg(n_pairs))?;
-        }
-        level_begin = new_begin;
-    }
-    Ok(())
+    crate::merkle::walk_inner_levels(
+        stream,
+        nodes_dev,
+        leaves_len,
+        &k.merkle_level,
+        &k.merkle_tail,
+        BLOCK_DIM,
+    )
 }
 
 /// The chaining value the joint-leaf kernel starts every leaf's chain from,

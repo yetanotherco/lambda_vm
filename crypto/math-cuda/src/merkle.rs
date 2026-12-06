@@ -16,7 +16,9 @@
 //! and the kernel reads three u64s per column in component order 0,1,2
 //! to match `FieldElement::<Ext3>::write_bytes_be`.
 
-use cudarc::driver::{CudaSlice, CudaStream, CudaViewMut, LaunchConfig, PushKernelArg};
+use cudarc::driver::{
+    CudaFunction, CudaSlice, CudaStream, CudaViewMut, LaunchConfig, PushKernelArg,
+};
 use std::sync::Arc;
 
 use crate::Result;
@@ -147,12 +149,7 @@ pub(crate) fn keccak_launch_cfg(num_rows: u64) -> LaunchConfig {
     }
 }
 
-/// Walk the inner Merkle tree on device. `nodes_dev` already has the
-/// `leaves_len` hashed leaves written into the tail; this loops
-/// `log2(leaves_len)` times invoking `keccak_merkle_level` to fill in the
-/// inner nodes from the bottom up. Mirrors the CPU `build(nodes, leaves_len)`
-/// scan in `crypto/crypto/src/merkle_tree/merkle.rs`.
-/// Build every inner level of a Merkle tree, under the hash `hash` names.
+/// Build every inner level of a Keccak Merkle tree.
 ///
 /// The two kernel families have identical signatures and identical node layout,
 /// so the dispatch is a choice of handle and nothing else — which is the whole
@@ -176,33 +173,67 @@ pub(crate) fn build_inner_tree_levels(
             other.name()
         ),
     };
-    // Build the remaining levels in one block with barriers once there is at
-    // most one Keccak pair per thread. A wider cutoff would serialize work
-    // on one SM and delay the host's root read.
-    const TAIL_MAX_PAIRS: u64 = KECCAK_BLOCK_DIM as u64;
+    // At most one Keccak pair per thread in the tail: a wider cutoff would
+    // serialize work on one SM and delay the host's root read.
+    walk_inner_levels(
+        stream,
+        nodes_dev,
+        leaves_len,
+        level_fn,
+        tail_fn,
+        KECCAK_BLOCK_DIM,
+    )
+}
+
+/// Fill the inner nodes of a binary tree whose `leaves_len` leaves are already
+/// hashed into the tail of `nodes_dev` (root at node 0, the layout of the CPU
+/// `build(nodes, leaves_len)` in `crypto/crypto/src/merkle_tree/merkle.rs`),
+/// bottom-up: one `level` launch a level, one thread a pair in blocks of
+/// `block_dim`, until a level has at most `block_dim` pairs; then one
+/// single-block `tail` launch builds the rest with barriers. There the
+/// per-level launch overhead dominates the work, and the tail's grid-striding
+/// adds no serialization over the launches it replaces.
+///
+/// Shared by the Keccak, BLAKE3 and WHIR BLAKE3 trees: each passes its own
+/// handles and block size. `level` takes `(nodes, new_begin, n_pairs)`, `tail`
+/// takes `(nodes, level_begin)`.
+pub(crate) fn walk_inner_levels(
+    stream: &CudaStream,
+    nodes_dev: &mut CudaSlice<u8>,
+    leaves_len: usize,
+    level: &CudaFunction,
+    tail: &CudaFunction,
+    block_dim: u32,
+) -> Result<()> {
+    let tail_max_pairs = block_dim as u64;
     let mut level_begin: u64 = (leaves_len - 1) as u64;
     while level_begin != 0 {
         let new_begin = level_begin / 2;
         let n_pairs = level_begin - new_begin;
-        if n_pairs <= TAIL_MAX_PAIRS {
+        if n_pairs <= tail_max_pairs {
             let cfg = LaunchConfig {
                 grid_dim: (1, 1, 1),
-                block_dim: (KECCAK_BLOCK_DIM, 1, 1),
+                block_dim: (block_dim, 1, 1),
                 shared_mem_bytes: 0,
             };
             unsafe {
                 stream
-                    .launch_builder(tail_fn)
+                    .launch_builder(tail)
                     .arg(&mut *nodes_dev)
                     .arg(&level_begin)
                     .launch(cfg)?;
             }
             return Ok(());
         }
-        let cfg = keccak_launch_cfg(n_pairs);
+        debug_assert!(n_pairs <= u32::MAX as u64, "merkle level: {n_pairs} pairs");
+        let cfg = LaunchConfig {
+            grid_dim: ((n_pairs as u32).div_ceil(block_dim), 1, 1),
+            block_dim: (block_dim, 1, 1),
+            shared_mem_bytes: 0,
+        };
         unsafe {
             stream
-                .launch_builder(level_fn)
+                .launch_builder(level)
                 .arg(&mut *nodes_dev)
                 .arg(&new_begin)
                 .arg(&n_pairs)

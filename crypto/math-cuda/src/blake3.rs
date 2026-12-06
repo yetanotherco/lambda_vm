@@ -496,51 +496,23 @@ pub(crate) fn launch_fri_leaves_ext3(
     Ok(())
 }
 
-/// Walk the inner Merkle tree on device under BLAKE3. `nodes_dev` already has
-/// the `leaves_len` hashed leaves written into the tail; this fills in the inner
-/// nodes bottom-up. Twin of [`crate::merkle::build_inner_tree_levels`], and the
-/// tail cutover has the same rationale: one single-block launch takes over once a
-/// level is no wider than the block, where per-level launch overhead dominates
-/// the work and the tail's grid-striding adds no serialization over the launches
-/// it replaces.
+/// Fill the inner nodes of a BLAKE3 Merkle tree whose `leaves_len` hashed
+/// leaves are in the tail of `nodes_dev`: [`crate::merkle::walk_inner_levels`]
+/// on this module's handles.
 pub(crate) fn build_inner_tree_levels(
     stream: &CudaStream,
     be: &Backend,
     nodes_dev: &mut CudaSlice<u8>,
     leaves_len: usize,
 ) -> Result<()> {
-    const TAIL_MAX_PAIRS: u64 = BLAKE3_BLOCK_DIM as u64;
-    let mut level_begin: u64 = (leaves_len - 1) as u64;
-    while level_begin != 0 {
-        let new_begin = level_begin / 2;
-        let n_pairs = level_begin - new_begin;
-        if n_pairs <= TAIL_MAX_PAIRS {
-            let cfg = LaunchConfig {
-                grid_dim: (1, 1, 1),
-                block_dim: (BLAKE3_BLOCK_DIM, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            unsafe {
-                stream
-                    .launch_builder(&be.blake3_merkle_tail)
-                    .arg(&mut *nodes_dev)
-                    .arg(&level_begin)
-                    .launch(cfg)?;
-            }
-            return Ok(());
-        }
-        let cfg = blake3_launch_cfg(n_pairs);
-        unsafe {
-            stream
-                .launch_builder(&be.blake3_merkle_level)
-                .arg(&mut *nodes_dev)
-                .arg(&new_begin)
-                .arg(&n_pairs)
-                .launch(cfg)?;
-        }
-        level_begin = new_begin;
-    }
-    Ok(())
+    crate::merkle::walk_inner_levels(
+        stream,
+        nodes_dev,
+        leaves_len,
+        &be.blake3_merkle_level,
+        &be.blake3_merkle_tail,
+        BLAKE3_BLOCK_DIM,
+    )
 }
 
 /// Given `hashed_leaves` of length `leaves_len * 32`, build the full BLAKE3
