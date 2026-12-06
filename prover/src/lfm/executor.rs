@@ -12,8 +12,7 @@ use super::b3l::B3lValues;
 use super::blake3_chip::Blake3Values;
 use super::compiler::{LfmColumnGroups, LfmProgram};
 use super::exec_schedule::{self, LevelSchedule};
-use super::hash::{HASH_STATE_FELTS, LfmHasher};
-use super::instr::{Addr, ArenaId, BaseOp, ExtOp, HashMode, Instr};
+use super::instr::{Addr, ArenaId, BaseOp, ExtOp, Instr};
 use super::word::{LfmWord, base_word, ext_word};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,9 +48,6 @@ pub enum LfmExecError {
         arena: u32,
         index: u32,
     },
-    /// The selected hasher rejected the hash mode or input representation through
-    /// `LfmHasher::admits`.
-    HasherRejected(&'static str),
     /// A cap read's handle names no cap table executed before it (`tag`).
     NoCapTable(u64),
     /// A cap read's index has no node in its table: the lookup has no row to
@@ -141,16 +137,6 @@ pub struct BitDecRow {
     pub ginv: FE,
 }
 
-#[derive(Debug, Clone)]
-pub struct HashRow {
-    /// The 12 input columns: full state for `Permute`; `[a ‖ b ‖ 0⁴]` for the
-    /// two-to-one modes (lanes 8–11 are unconstrained on those rows — the AIR
-    /// injects the IV there via the mode selector).
-    pub ins: [FE; HASH_STATE_FELTS],
-    /// The full permuted state.
-    pub outs: [FE; HASH_STATE_FELTS],
-}
-
 #[derive(Debug, Default)]
 pub struct LfmRecords {
     pub num_consts: usize,
@@ -158,7 +144,6 @@ pub struct LfmRecords {
     pub xalu: Vec<XaluRow>,
     pub select: Vec<SelectRow>,
     pub bitdec: Vec<BitDecRow>,
-    pub hash: Vec<HashRow>,
     /// One `LFM_BLAKE3` row. Values only, like every other record: the chip's
     /// addresses and multiplicities are preprocessed program data.
     pub blake3: Vec<Blake3Values>,
@@ -186,7 +171,6 @@ impl LfmRecords {
             xalu: Vec::with_capacity(groups.xalu.real_rows),
             select: Vec::with_capacity(groups.select.real_rows),
             bitdec: Vec::with_capacity(groups.bitdec.real_rows),
-            hash: Vec::with_capacity(groups.hash.real_rows),
             blake3: Vec::with_capacity(groups.blake3.real_rows),
             lanes: Vec::with_capacity(groups.lanes.real_rows),
             hint: Vec::with_capacity(groups.hint.real_rows),
@@ -235,7 +219,7 @@ impl LfmRecords {
             )+};
         }
         commit!(
-            balu, xalu, select, bitdec, hash, blake3, lanes, hint, public, b3l, mux, cap, cap_read
+            balu, xalu, select, bitdec, blake3, lanes, hint, public, b3l, mux, cap, cap_read
         );
     }
 
@@ -245,7 +229,6 @@ impl LfmRecords {
             + groups.xalu.real_rows * size_of::<XaluRow>()
             + groups.select.real_rows * size_of::<SelectRow>()
             + groups.bitdec.real_rows * size_of::<BitDecRow>()
-            + groups.hash.real_rows * size_of::<HashRow>()
             + groups.blake3.real_rows * size_of::<Blake3Values>()
             + groups.b3l.real_rows * size_of::<B3lValues>()
             + groups.mux.real_rows * size_of::<MuxRow>()
@@ -459,87 +442,6 @@ impl Machine<'_> {
     }
 }
 
-/// Compute a hash using shared memory reads. Hashes at one level are independent, and only the
-/// owning thread applies their outputs.
-fn hash_compute(
-    memory: &WriteOnceMemory,
-    hasher: &impl LfmHasher,
-    mode: HashMode,
-    ins: &[Addr; 3],
-) -> Result<HashRow, LfmExecError> {
-    let mut state: [FE; HASH_STATE_FELTS] = core::array::from_fn(|_| FE::zero());
-    let mut in_cols: [FE; HASH_STATE_FELTS] = core::array::from_fn(|_| FE::zero());
-    if mode.num_input_cells() == 2 {
-        // Read the two cells consumed by the `LfmMem` tuples. The hasher and the chip determine
-        // whether cell 1 is a digest or a leaf's felts.
-        let a = memory.read(ins[0])?;
-        let b = memory.read(ins[1])?;
-        state[0..4].clone_from_slice(&a);
-        state[4..8].clone_from_slice(&b);
-        // The capacity is the MODE's, not always the compress one: a hasher that
-        // domain-separates through the capacity makes a transcript step
-        // and a parent different functions here, and the chip's `S8` copy
-        // constraint agrees because both read `LfmHasher::mode_iv`.
-        state[8..12].clone_from_slice(&hasher.mode_iv(mode));
-        in_cols[0..4].clone_from_slice(&a);
-        in_cols[4..8].clone_from_slice(&b);
-        // lanes 8–11 of the IN columns stay zero on two-cell rows
-    } else {
-        for (cell, chunk) in ins.iter().zip(state.chunks_exact_mut(4)) {
-            chunk.clone_from_slice(&memory.read(*cell)?);
-        }
-        in_cols = state;
-    }
-    // A hasher whose socket does not cover this row says so here, with a reason,
-    // rather than producing a witness no AIR accepts.
-    hasher
-        .admits(mode, &state)
-        .map_err(LfmExecError::HasherRejected)?;
-    let out_state = match mode {
-        // Use the socket's mode-specific output methods. BLAKE3 injects the IV through `h` and uses
-        // distinct transcript and parent domains.
-        HashMode::Compress | HashMode::Transcript => {
-            let a: LfmWord = core::array::from_fn(|i| state[i]);
-            let b: LfmWord = core::array::from_fn(|i| state[4 + i]);
-            if mode == HashMode::Compress {
-                hasher.compress_out(&a, &b)
-            } else {
-                hasher.transcript_out(&a, &b)
-            }
-        }
-        HashMode::Leaf => {
-            let acc: LfmWord = core::array::from_fn(|i| state[i]);
-            let f: LfmWord = core::array::from_fn(|i| state[4 + i]);
-            hasher.leaf_out(&acc, &f)
-        }
-        HashMode::Permute => hasher.permute(state),
-    };
-    Ok(HashRow {
-        ins: in_cols,
-        outs: out_state,
-    })
-}
-
-/// Apply hash outputs on the memory-owning thread. The occupancy bitset and duplicate-write check
-/// need no synchronization.
-fn hash_apply(
-    memory: &mut WriteOnceMemory,
-    mode: HashMode,
-    outs: &[Addr; 3],
-    row: &HashRow,
-) -> Result<(), LfmExecError> {
-    if mode.num_output_cells() == 1 {
-        let digest: LfmWord = core::array::from_fn(|i| row.outs[i]);
-        memory.write(outs[0], digest)?;
-    } else {
-        for (cell, chunk) in outs.iter().zip(row.outs.chunks_exact(4)) {
-            let w: LfmWord = core::array::from_fn(|i| chunk[i]);
-            memory.write(*cell, w)?;
-        }
-    }
-    Ok(())
-}
-
 /// One lean BLAKE3 compression's read-only half: its chaining value and block
 /// read from memory (every `u32` lane below 2^32: the head recomposes each
 /// from range-checked bytes, so no larger value exists on the AIR side), and
@@ -615,7 +517,6 @@ fn step(
     records: &mut LfmRecords,
     public_words: &mut Vec<(u32, LfmWord)>,
     instr: &Instr,
-    hasher: &impl LfmHasher,
     sink: Sink,
 ) -> Result<(), LfmExecError> {
     {
@@ -865,13 +766,6 @@ fn step(
                     },
                 );
             }
-            Instr::Hash {
-                mode, ins, outs, ..
-            } => {
-                let row = hash_compute(&m.memory, hasher, *mode, ins)?;
-                hash_apply(&mut m.memory, *mode, outs, &row)?;
-                sink.put(&mut records.hash, row);
-            }
             Instr::Blake3(op) => {
                 use super::layout::blake3 as l;
                 // 7 words × 4 lanes → the 28 input `u32` words, with no spare
@@ -1028,10 +922,9 @@ impl ExecSplit {
 pub fn execute_scheduled(
     program: &LfmProgram,
     arenas: &[Vec<LfmWord>],
-    hasher: &(impl LfmHasher + Sync),
     schedule: Schedule,
 ) -> Result<LfmExecution, LfmExecError> {
-    execute_inner(program, arenas, hasher, schedule, 1)
+    execute_inner(program, arenas, schedule, 1)
 }
 
 /// The production entry point. Signature unchanged; the schedule comes from the
@@ -1040,9 +933,8 @@ pub fn execute_scheduled(
 pub fn execute(
     program: &LfmProgram,
     arenas: &[Vec<LfmWord>],
-    hasher: &(impl LfmHasher + Sync),
 ) -> Result<LfmExecution, LfmExecError> {
-    execute_inner(program, arenas, hasher, default_schedule(), 1)
+    execute_inner(program, arenas, default_schedule(), 1)
 }
 
 /// `LFM_EXEC_PARALLEL=0` selects the serial loop. The setting is cached per process, so tests
@@ -1068,23 +960,20 @@ pub fn default_schedule() -> Schedule {
 pub fn execute_serial(
     program: &LfmProgram,
     arenas: &[Vec<LfmWord>],
-    hasher: &(impl LfmHasher + Sync),
 ) -> Result<LfmExecution, LfmExecError> {
-    execute_inner(program, arenas, hasher, Schedule::Serial, 1)
+    execute_inner(program, arenas, Schedule::Serial, 1)
 }
 
 #[cfg(test)]
 pub fn execute_with_merged_levels(
     program: &LfmProgram,
     arenas: &[Vec<LfmWord>],
-    hasher: &(impl LfmHasher + Sync),
     coalesce_below: usize,
     merge: u32,
 ) -> Result<LfmExecution, LfmExecError> {
     execute_inner(
         program,
         arenas,
-        hasher,
         Schedule::LevelParallel { coalesce_below },
         merge,
     )
@@ -1093,7 +982,6 @@ pub fn execute_with_merged_levels(
 fn execute_inner(
     program: &LfmProgram,
     arenas: &[Vec<LfmWord>],
-    hasher: &(impl LfmHasher + Sync),
     schedule: Schedule,
     merge: u32,
 ) -> Result<LfmExecution, LfmExecError> {
@@ -1147,14 +1035,7 @@ fn execute_inner(
         None => {
             let t = Instant::now();
             for instr in &program.instrs {
-                step(
-                    &mut m,
-                    &mut records,
-                    &mut public_words,
-                    instr,
-                    hasher,
-                    Sink::Push,
-                )?;
+                step(&mut m, &mut records, &mut public_words, instr, Sink::Push)?;
             }
             split.residue = t.elapsed().as_secs_f64();
         }
@@ -1166,7 +1047,6 @@ fn execute_inner(
             run_levels(
                 program,
                 levels,
-                hasher,
                 coalesce_below,
                 &mut m,
                 &mut records,
@@ -1196,7 +1076,6 @@ fn execute_inner(
             records.xalu.len(),
             records.select.len(),
             records.bitdec.len(),
-            records.hash.len(),
             records.blake3.len(),
             records.lanes.len(),
             records.hint.len(),
@@ -1208,7 +1087,6 @@ fn execute_inner(
             program.groups.xalu.real_rows,
             program.groups.select.real_rows,
             program.groups.bitdec.real_rows,
-            program.groups.hash.real_rows,
             program.groups.blake3.real_rows,
             program.groups.lanes.real_rows,
             program.groups.hint.real_rows,
@@ -1250,9 +1128,8 @@ pub struct ArenaPiece {
 
 /// Execute a wave as soon as its last required arena group lands. The remaining instructions wait
 /// for their own inputs.
-pub struct StreamedExecution<'p, 'a, H: LfmHasher + Sync> {
+pub struct StreamedExecution<'p, 'a> {
     program: &'p LfmProgram,
-    hasher: &'p H,
     levels: LevelSchedule,
     need: Vec<u64>,
     /// Each arena's group (empty for a pieced execution).
@@ -1407,15 +1284,11 @@ impl WaveBuckets {
     }
 }
 
-impl<'p, 'a, H: LfmHasher + Sync> StreamedExecution<'p, 'a, H> {
+impl<'p, 'a> StreamedExecution<'p, 'a> {
     /// A streamed execution of `program`, its arenas in groups (`group_of[a]` is
     /// arena `a`'s group, at most 64 groups); runs everything that reads no
     /// arena now.
-    pub fn new(
-        program: &'p LfmProgram,
-        group_of: Vec<usize>,
-        hasher: &'p H,
-    ) -> Result<Self, LfmExecError> {
+    pub fn new(program: &'p LfmProgram, group_of: Vec<usize>) -> Result<Self, LfmExecError> {
         let schema = &program.arena_schema.lens;
         if group_of.len() != schema.len() {
             return Err(LfmExecError::ArenaCountMismatch {
@@ -1436,7 +1309,6 @@ impl<'p, 'a, H: LfmHasher + Sync> StreamedExecution<'p, 'a, H> {
         let groups = group_of.iter().fold(0u64, |a, &g| a | (1u64 << g));
         Self::start(
             program,
-            hasher,
             need,
             group_of,
             Vec::new(),
@@ -1461,9 +1333,8 @@ impl<'p, 'a, H: LfmHasher + Sync> StreamedExecution<'p, 'a, H> {
     pub fn new_pieced(
         program: &'p LfmProgram,
         pieces: Vec<ArenaPiece>,
-        hasher: &'p H,
     ) -> Result<Self, LfmExecError> {
-        Self::new_pieced_tapped(program, pieces, hasher, false)
+        Self::new_pieced_tapped(program, pieces, false)
     }
 
     /// [`Self::new_pieced_tapped`] whose waves walk only the instructions the
@@ -1473,11 +1344,10 @@ impl<'p, 'a, H: LfmHasher + Sync> StreamedExecution<'p, 'a, H> {
     pub fn new_pieced_bucketed(
         program: &'p LfmProgram,
         pieces: Vec<ArenaPiece>,
-        hasher: &'p H,
         lean_tap: bool,
         bucketed: bool,
     ) -> Result<Self, LfmExecError> {
-        Self::pieced_with(program, pieces, hasher, lean_tap, bucketed, false, false)
+        Self::pieced_with(program, pieces, lean_tap, bucketed, false, false)
     }
 
     /// Optionally build the level schedule alongside the arena dependency pass. The fast setup must
@@ -1485,14 +1355,11 @@ impl<'p, 'a, H: LfmHasher + Sync> StreamedExecution<'p, 'a, H> {
     pub fn new_pieced_setup(
         program: &'p LfmProgram,
         pieces: Vec<ArenaPiece>,
-        hasher: &'p H,
         lean_tap: bool,
         bucketed: bool,
         setup_fast: bool,
     ) -> Result<Self, LfmExecError> {
-        Self::pieced_with(
-            program, pieces, hasher, lean_tap, bucketed, setup_fast, false,
-        )
+        Self::pieced_with(program, pieces, lean_tap, bucketed, setup_fast, false)
     }
 
     /// Optionally execute a wave in program order instead of by hash levels. In both cases a wave
@@ -1500,15 +1367,12 @@ impl<'p, 'a, H: LfmHasher + Sync> StreamedExecution<'p, 'a, H> {
     pub fn new_pieced_in_order(
         program: &'p LfmProgram,
         pieces: Vec<ArenaPiece>,
-        hasher: &'p H,
         lean_tap: bool,
         bucketed: bool,
         setup_fast: bool,
         in_order: bool,
     ) -> Result<Self, LfmExecError> {
-        Self::pieced_with(
-            program, pieces, hasher, lean_tap, bucketed, setup_fast, in_order,
-        )
+        Self::pieced_with(program, pieces, lean_tap, bucketed, setup_fast, in_order)
     }
 
     /// [`Self::new_pieced`] with, when `lean_tap`, a copy of every lean BLAKE3
@@ -1518,17 +1382,15 @@ impl<'p, 'a, H: LfmHasher + Sync> StreamedExecution<'p, 'a, H> {
     pub fn new_pieced_tapped(
         program: &'p LfmProgram,
         pieces: Vec<ArenaPiece>,
-        hasher: &'p H,
         lean_tap: bool,
     ) -> Result<Self, LfmExecError> {
-        Self::pieced_with(program, pieces, hasher, lean_tap, false, false, false)
+        Self::pieced_with(program, pieces, lean_tap, false, false, false)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn pieced_with(
         program: &'p LfmProgram,
         pieces: Vec<ArenaPiece>,
-        hasher: &'p H,
         lean_tap: bool,
         bucketed: bool,
         setup_fast: bool,
@@ -1612,7 +1474,6 @@ impl<'p, 'a, H: LfmHasher + Sync> StreamedExecution<'p, 'a, H> {
         };
         let mut streamed = Self::start(
             program,
-            hasher,
             need,
             Vec::new(),
             sorted,
@@ -1681,7 +1542,6 @@ impl<'p, 'a, H: LfmHasher + Sync> StreamedExecution<'p, 'a, H> {
     #[allow(clippy::too_many_arguments)]
     fn start(
         program: &'p LfmProgram,
-        hasher: &'p H,
         need: Vec<u64>,
         group_of: Vec<usize>,
         pieces: Vec<ArenaPiece>,
@@ -1731,7 +1591,6 @@ impl<'p, 'a, H: LfmHasher + Sync> StreamedExecution<'p, 'a, H> {
         split.record_bytes = LfmRecords::bytes(&program.groups);
         let mut streamed = Self {
             program,
-            hasher,
             levels,
             need,
             group_of,
@@ -1840,7 +1699,6 @@ impl<'p, 'a, H: LfmHasher + Sync> StreamedExecution<'p, 'a, H> {
         self.ran += run_levels(
             self.program,
             &self.levels,
-            self.hasher,
             PRODUCTION_COALESCE_BELOW,
             &mut self.m,
             &mut self.records,
@@ -1921,7 +1779,6 @@ impl<'p, 'a, H: LfmHasher + Sync> StreamedExecution<'p, 'a, H> {
             ran += run_level(
                 self.program,
                 &self.levels,
-                self.hasher,
                 PRODUCTION_COALESCE_BELOW,
                 &mut self.m,
                 &mut self.records,
@@ -1977,8 +1834,8 @@ impl<'p, 'a, H: LfmHasher + Sync> StreamedExecution<'p, 'a, H> {
                 let instr = &self.program.instrs[i];
                 let slot = self.levels.record_row(i);
                 match instr {
-                    Instr::Hash { .. } | Instr::B3l(_) => {
-                        let out = hash_one(&self.m.memory, self.hasher, instr)?;
+                    Instr::B3l(_) => {
+                        let out = hash_one(&self.m.memory, instr)?;
                         apply_hash_out(
                             &mut self.m,
                             &mut self.records,
@@ -1994,7 +1851,6 @@ impl<'p, 'a, H: LfmHasher + Sync> StreamedExecution<'p, 'a, H> {
                         &mut self.records,
                         &mut self.public_words,
                         instr,
-                        self.hasher,
                         Sink::Slot(slot),
                     )?,
                 }
@@ -2106,7 +1962,6 @@ impl<'p, 'a, H: LfmHasher + Sync> StreamedExecution<'p, 'a, H> {
 fn run_levels(
     program: &LfmProgram,
     levels: &LevelSchedule,
-    hasher: &(impl LfmHasher + Sync),
     coalesce_below: usize,
     m: &mut Machine<'_>,
     records: &mut LfmRecords,
@@ -2148,7 +2003,6 @@ fn run_levels(
         ran += run_level(
             program,
             levels,
-            hasher,
             coalesce_below,
             m,
             records,
@@ -2170,7 +2024,6 @@ fn run_levels(
 fn run_level(
     program: &LfmProgram,
     levels: &LevelSchedule,
-    hasher: &(impl LfmHasher + Sync),
     coalesce_below: usize,
     m: &mut Machine<'_>,
     records: &mut LfmRecords,
@@ -2194,13 +2047,13 @@ fn run_level(
         computed.clear();
         for &row in rows {
             let instr = &program.instrs[levels.instr_of_row(row)];
-            computed.push(hash_one(&m.memory, hasher, instr));
+            computed.push(hash_one(&m.memory, instr));
         }
         // Time the hashes evaluated on this thread as a serial reference for the parallel phase.
         split.serial_hashes += rows.len();
         split.serial_hash_secs += t.elapsed().as_secs_f64();
     } else {
-        compute_level(&m.memory, hasher, program, levels, rows, computed);
+        compute_level(&m.memory, program, levels, rows, computed);
         split.parallel_levels += 1;
         split.parallel_hashes += rows.len();
     }
@@ -2235,7 +2088,6 @@ fn run_level(
             records,
             public_words,
             &program.instrs[i],
-            hasher,
             Sink::Slot(levels.record_row(i)),
         )?;
     }
@@ -2254,16 +2106,9 @@ fn apply_hash_out(
     slot: u32,
     out: &HashOut,
 ) -> Result<(), LfmExecError> {
-    // The hash chip's row goes through the same slot write as every
-    // other chip's: the vector's length is zero until `commit_slots`.
+    // A compression goes through the same slot write as every other
+    // chip's row: the vector's length is zero until `commit_slots`.
     match (instr, out) {
-        // Each entry's slot is its own chip's record row: a level holds
-        // the hash chip's rows and the lean compressions' together, so
-        // an entry's position among them is neither chip's row.
-        (Instr::Hash { mode, outs, .. }, HashOut::Narrow(r)) => {
-            hash_apply(&mut m.memory, *mode, outs, r)?;
-            Sink::Slot(slot).put(&mut records.hash, r.clone());
-        }
         (Instr::B3l(op), HashOut::Lean(values, digest)) => {
             b3l_apply(&mut m.memory, op, digest)?;
             if let Some(tap) = lean_tap {
@@ -2280,23 +2125,15 @@ fn apply_hash_out(
     Ok(())
 }
 
-/// A level's computed hash row: a twelve-felt one.
+/// A level's computed hash row: a lean BLAKE3 compression's values and
+/// digest.
 enum HashOut {
-    Narrow(HashRow),
-    /// A lean BLAKE3 compression's values and digest.
     Lean(B3lValues, [u32; 8]),
 }
 
 /// One hash instruction's read-only half, dispatched from a program index.
-fn hash_one(
-    memory: &WriteOnceMemory,
-    hasher: &impl LfmHasher,
-    instr: &Instr,
-) -> Result<HashOut, LfmExecError> {
+fn hash_one(memory: &WriteOnceMemory, instr: &Instr) -> Result<HashOut, LfmExecError> {
     match instr {
-        Instr::Hash { mode, ins, .. } => {
-            hash_compute(memory, hasher, *mode, ins).map(HashOut::Narrow)
-        }
         Instr::B3l(op) => b3l_compute(memory, op).map(|(v, d)| HashOut::Lean(v, d)),
         _ => Err(LfmExecError::Internal(
             "the schedule listed a non-hash instruction as a hash row",
@@ -2308,7 +2145,6 @@ fn hash_one(
 #[cfg(feature = "parallel")]
 fn compute_level(
     memory: &WriteOnceMemory,
-    hasher: &(impl LfmHasher + Sync),
     program: &LfmProgram,
     levels: &LevelSchedule,
     rows: &[u32],
@@ -2321,13 +2157,13 @@ fn compute_level(
         // off counts its L3 once; the rows and their order are the same.
         rows.par_iter()
             .map_init(super::placement::note_job, |_, &row| {
-                hash_one(memory, hasher, &program.instrs[levels.instr_of_row(row)])
+                hash_one(memory, &program.instrs[levels.instr_of_row(row)])
             })
             .collect_into_vec(out);
         return;
     }
     rows.par_iter()
-        .map(|&row| hash_one(memory, hasher, &program.instrs[levels.instr_of_row(row)]))
+        .map(|&row| hash_one(memory, &program.instrs[levels.instr_of_row(row)]))
         .collect_into_vec(out);
 }
 
@@ -2338,7 +2174,6 @@ fn compute_level(
 #[cfg(not(feature = "parallel"))]
 fn compute_level(
     memory: &WriteOnceMemory,
-    hasher: &(impl LfmHasher + Sync),
     program: &LfmProgram,
     levels: &LevelSchedule,
     rows: &[u32],
@@ -2347,7 +2182,7 @@ fn compute_level(
     out.clear();
     out.extend(
         rows.iter()
-            .map(|&row| hash_one(memory, hasher, &program.instrs[levels.instr_of_row(row)])),
+            .map(|&row| hash_one(memory, &program.instrs[levels.instr_of_row(row)])),
     );
 }
 
@@ -2368,7 +2203,6 @@ pub fn locate_addr(program: &LfmProgram, addr: u64) -> String {
                 .map(|(a, _)| a.0)
                 .chain(halves.iter().flatten().map(|(a, _)| a.0))
                 .collect(),
-            Instr::Hash { outs, .. } => outs.iter().map(|a| a.0).collect(),
             Instr::Unpack { outs, .. } => outs.iter().map(|a| a.0).collect(),
             Instr::Pack { out, .. } => vec![out.0],
             _ => Vec::new(),

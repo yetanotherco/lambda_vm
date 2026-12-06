@@ -28,7 +28,7 @@ fn cases() -> Vec<(String, LfmChipRecords)> {
     let program = every_chip(37, 77);
     let mut built = build_wlfm(&program, HASHER, WlfmRate::Two).expect("builds");
     built.hold_chip_prefixes().expect("the prefixes pack");
-    let mut exec = execute(&program, &arenas(), &HASHER).expect("executes");
+    let mut exec = execute(&program, &arenas()).expect("executes");
     let values = LfmChipValues::take(&mut exec.records);
     let a = &built.artifacts;
     let airs = a.airs();

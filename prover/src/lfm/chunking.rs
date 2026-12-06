@@ -1,4 +1,4 @@
-//! Split the BLAKE3, base-ALU and hash rows into AIR instances under the program's
+//! Split the BLAKE3 and base-ALU rows into AIR instances under the program's
 //! chunking policies. Trace and artifact construction must use the same boundaries so their table
 //! commitments agree.
 
@@ -301,11 +301,13 @@ impl Default for BaluChunking {
     }
 }
 
-/// Enable [`HashChunking::for_rows`] when the pipeline's default or override asks for it.
+/// The retired `LFM_HASH` split's default. The table is gone (no W-LFM program
+/// has a hash row); the word stays only so the levels' format check refuses it
+/// set, until the format words go.
 pub const HASH_SPLIT_DEFAULT: bool = false;
 
-/// `LAMBDA_VM_LFM_HASH_SPLIT`: `0` keeps one table, `1` splits by the rule,
-/// unset is [`HASH_SPLIT_DEFAULT`]. Anything else stops the run.
+/// `LAMBDA_VM_LFM_HASH_SPLIT`: a switch; unset is [`HASH_SPLIT_DEFAULT`].
+/// Anything else stops the run.
 pub const HASH_SPLIT_ENV: &str = "LAMBDA_VM_LFM_HASH_SPLIT";
 
 /// [`HASH_SPLIT_ENV`]'s reading of a raw value (a switch,
@@ -316,8 +318,8 @@ pub fn hash_split_setting(raw: Option<&str>) -> bool {
         .unwrap_or(HASH_SPLIT_DEFAULT)
 }
 
-/// Whether this process splits `LFM_HASH` by the rule. Read once; the setting is
-/// named on stderr either way, so a log states which programs it proved.
+/// [`HASH_SPLIT_ENV`] as this process reads it. Read once; the setting is
+/// named on stderr either way.
 pub fn hash_split_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -333,112 +335,6 @@ pub fn hash_split_enabled() -> bool {
         ));
         on
     })
-}
-
-/// Require a minimum padding reduction so the saved rows justify an additional sub-proof.
-pub const HASH_SPLIT_MIN_SAVING_LOG2: u32 = 15;
-
-/// How a program's hash rows are spread over `LFM_HASH` instances — at most
-/// two, split at a power of two.
-///
-/// # Why this chip, and why this rule
-///
-/// `LFM_HASH` is the widest chip every recursion proof carries and its height is a power of two like every other, so a
-/// program with `R` hash rows pays for `R.next_power_of_two()` of them. On the
-/// block that is 56 % fill in the typical STARK wrap — 293,778 rows committed as
-/// 524,288, 75.8 M cells of padding. Two
-/// instances of `2^a` and `(R − 2^a).next_power_of_two()` rows, `2^a` the largest
-/// power of two below `R`, commit 294,912 rows for the same program.
-///
-/// The split is taken only when it removes at least
-/// `2^`[`HASH_SPLIT_MIN_SAVING_LOG2`] rows, so a table that is already mostly
-/// full (`R` above three quarters of its padded height) stays one instance.
-///
-/// # Why splitting the rows is free
-///
-/// The property [`Blake3Chunking`] rests on, checked on this chip: every
-/// constraint `HashConstraints` emits reads the current row only — one
-/// permutation (or leaf absorb) per row, no row-to-row coupling — and every bus
-/// interaction is a within-row `LfmMem` token gated by the row's own mode and
-/// multiplicity columns, whose addresses are PREPROCESSED program data. Which
-/// instance a row lives in is invisible to the balance.
-///
-/// # What it costs
-///
-/// Like `LFM_BLAKE3`, the chip carries a preprocessed instruction group, so each
-/// chunk is its own committed matrix with its own root and height: chunk 0 is
-/// slot 5's entry, chunk 1 rides the artifacts and folds into `program_id` as a
-/// tail. A split program is a different program identity by name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HashChunking {
-    /// Rows of chunk 0 — the split point — or `None` for one table.
-    split: Option<usize>,
-}
-
-impl HashChunking {
-    /// One table, whatever the row count — **the default**.
-    pub const fn unbounded() -> Self {
-        Self { split: None }
-    }
-
-    /// Chunk 0 holds exactly `rows` rows and chunk 1 the rest. The constructor
-    /// tests use to force a split of a tiny program.
-    pub const fn split_at(rows: usize) -> Self {
-        assert!(rows > 0, "an LFM_HASH chunk must hold at least one row");
-        Self { split: Some(rows) }
-    }
-
-    /// The split rule for a program with `real_rows` hash rows: split at the
-    /// largest power of two below `real_rows` when that removes at least
-    /// `2^HASH_SPLIT_MIN_SAVING_LOG2` padded rows, else one table.
-    pub fn for_rows(real_rows: usize) -> Self {
-        if real_rows <= 1 || real_rows.is_power_of_two() {
-            return Self::unbounded();
-        }
-        let first = 1usize << (usize::BITS - 1 - real_rows.leading_zeros());
-        let one_table = super::layout::padded_rows(real_rows);
-        let split = first + super::layout::padded_rows(real_rows - first);
-        if one_table.saturating_sub(split) >= 1usize << HASH_SPLIT_MIN_SAVING_LOG2 {
-            Self::split_at(first)
-        } else {
-            Self::unbounded()
-        }
-    }
-
-    /// The policy this process compiles under: [`Self::for_rows`] when it splits
-    /// ([`hash_split_enabled`]), one table otherwise.
-    pub fn for_process(real_rows: usize) -> Self {
-        if hash_split_enabled() {
-            Self::for_rows(real_rows)
-        } else {
-            Self::unbounded()
-        }
-    }
-
-    /// `LFM_HASH` instances for `num_rows` hash rows — one or two, never zero.
-    pub fn chunk_count(self, num_rows: usize) -> usize {
-        match self.split {
-            Some(first) if num_rows > first => 2,
-            _ => 1,
-        }
-    }
-
-    /// The half-open row range chunk `chunk` covers, clamped to `num_rows` — the
-    /// single rule the group split, the record split and the census read.
-    pub fn chunk_range(self, num_rows: usize, chunk: usize) -> core::ops::Range<usize> {
-        match (self.split, chunk) {
-            (Some(first), 0) => 0..first.min(num_rows),
-            (Some(first), 1) => first.min(num_rows)..num_rows,
-            (None, 0) => 0..num_rows,
-            _ => num_rows..num_rows,
-        }
-    }
-}
-
-impl Default for HashChunking {
-    fn default() -> Self {
-        Self::unbounded()
-    }
 }
 
 #[cfg(test)]

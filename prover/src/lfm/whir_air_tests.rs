@@ -281,7 +281,7 @@ fn the_combine_leg_computes_what_the_host_computes() {
                         .map(ext_word)
                         .collect::<Vec<_>>(),
                 ];
-                let exec = execute(&program, &arenas, &crate::hash_pin::LEVELS_HASH_SOCKET)
+                let exec = execute(&program, &arenas)
                     .unwrap_or_else(|e| panic!("{name}: the combine leg must execute: {e:?}"));
                 let got =
                     word_as_ext(&exec.public_words[0].1).expect("a published extension value");

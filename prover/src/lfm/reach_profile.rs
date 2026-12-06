@@ -3,8 +3,8 @@
 //!
 //! # Why this exists
 //!
-//! When the executor's time is dominated by one software permutation per
-//! `Instr::Hash`, "run the permutations in parallel" is the largest lever on
+//! When the executor's time is dominated by one software compression per
+//! hash instruction (`Instr::B3l`), "run the permutations in parallel" is the largest lever on
 //! the host — and the case for it rests on *reading the emitters*: the per-table legs are transcript-forked, the
 //! per-query blocks are contiguous, so the hash DAG "should be" ~10⁴ wide and
 //! ~60 deep.
@@ -21,7 +21,7 @@
 //! program IS a topologically sorted DAG and one forward pass suffices.
 //!
 //! For each instruction the pass carries `hash_depth` = the length of the
-//! longest chain of *dependent `Instr::Hash` instructions* ending there. Group
+//! longest chain of *dependent hash instructions* ending there. Group
 //! the hash instructions by that number and the groups have a property no
 //! partition heuristic can claim:
 //!
@@ -50,7 +50,7 @@ use super::instr::Instr;
 pub struct ReachProfile {
     pub instrs: usize,
     pub num_addrs: u64,
-    /// `Instr::Hash` count — the permutations the executor runs.
+    /// `Instr::B3l` count — the compressions the executor runs.
     pub hash_rows: usize,
     /// Longest chain of DEPENDENT hash instructions. The serial floor.
     pub hash_depth: usize,
@@ -121,7 +121,7 @@ pub fn profile(program: &LfmProgram) -> ReachProfile {
             hd = hd.max(hash_depth[w as usize]);
             id = id.max(instr_depth[w as usize]);
         }
-        let is_hash = matches!(instr, Instr::Hash { .. });
+        let is_hash = matches!(instr, Instr::B3l(_));
         if is_hash {
             hash_rows += 1;
             hd += 1;
@@ -180,8 +180,8 @@ mod tests {
         let y = b.felt_const(FE::from(5));
         let s = b.add(x, y);
         let _ = b.mul(s, y);
-        let d = b.digest_const(word(3));
-        let _ = b.compress(d, d);
+        let d = b.digest_const(word(3)).as_cell();
+        b.public(d);
         let program = compile(b.finish());
 
         let mut consts = 0;

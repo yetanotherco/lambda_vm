@@ -72,7 +72,7 @@ fn child_of(build: &WlfmBuild, words: usize) -> WlfmChild {
 }
 
 fn runs(program: &LfmProgram, arena: Vec<LfmWord>) -> Result<Vec<(u32, LfmWord)>, String> {
-    execute(program, &[arena], &HASHER)
+    execute(program, &[arena])
         .map(|e| e.public_words)
         .map_err(|e| format!("{e:?}"))
 }
@@ -99,7 +99,7 @@ fn faulted_digest(
     };
     let mut arenas = vec![wlfm_leg_arena(child, proof)?];
     arenas.extend(fresh);
-    let words: Vec<LfmWord> = execute(&leg, &arenas, &HASHER)
+    let words: Vec<LfmWord> = execute(&leg, &arenas)
         .map_err(|e| format!("{e:?}"))?
         .public_words
         .into_iter()
@@ -1089,16 +1089,8 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
             );
         }
     }
-    // The one process cell the derivation in pieces reads: the `LFM_HASH`
-    // split, as `compile` reads it for the whole program; the public entries
-    // refuse a process whose split word is set (`check_process_format`).
-    assert_eq!(
-        body("level1_with_points")
-            .matches("super::chunking::HashChunking::for_process(")
-            .count(),
-        1,
-        "level1_in_pieces reads the hash split once"
-    );
+    // The retired `LFM_HASH` split's word: the public entries refuse a
+    // process whose split word is set (`check_process_format`).
     assert!(
         body("check_process_format").contains("LFM_HASH_SPLIT")
             || body("check_process_format").contains("hash_split"),

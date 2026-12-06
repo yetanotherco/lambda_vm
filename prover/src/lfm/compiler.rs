@@ -17,8 +17,8 @@
 use crate::tables::types::FE;
 
 use super::builder::{ArenaSchema, LfmProgramSource};
-use super::chunking::{Blake3Chunking, HashChunking};
-use super::instr::{Addr, BaseOp, ExtOp, HashMode, Instr};
+use super::chunking::Blake3Chunking;
+use super::instr::{Addr, BaseOp, ExtOp, Instr};
 use super::layout::{self, padded_rows};
 
 /// One chip's instruction column group: a row-major matrix, zero-padded to a
@@ -127,7 +127,6 @@ pub struct LfmColumnGroups {
     pub xalu: ColumnGroup,
     pub select: ColumnGroup,
     pub bitdec: ColumnGroup,
-    pub hash: ColumnGroup,
     pub blake3: ColumnGroup,
     pub lanes: ColumnGroup,
     pub hint: ColumnGroup,
@@ -149,7 +148,7 @@ pub struct LfmColumnGroups {
 }
 
 /// The chips with an instruction group, in [`LfmColumnGroups`]' order.
-pub(crate) const NUM_CHIPS: usize = 14;
+pub(crate) const NUM_CHIPS: usize = 13;
 
 /// Each chip's index in [`LfmColumnGroups`]' order ([`LfmColumnGroups::as_array`]).
 pub(crate) mod chip {
@@ -158,15 +157,14 @@ pub(crate) mod chip {
     pub(crate) const XALU: usize = 2;
     pub(crate) const SELECT: usize = 3;
     pub(crate) const BITDEC: usize = 4;
-    pub(crate) const HASH: usize = 5;
-    pub(crate) const BLAKE3: usize = 6;
-    pub(crate) const LANES: usize = 7;
-    pub(crate) const HINT: usize = 8;
-    pub(crate) const PUBLIC: usize = 9;
-    pub(crate) const B3L: usize = 10;
-    pub(crate) const MUX: usize = 11;
-    pub(crate) const CAP: usize = 12;
-    pub(crate) const CAP_READ: usize = 13;
+    pub(crate) const BLAKE3: usize = 5;
+    pub(crate) const LANES: usize = 6;
+    pub(crate) const HINT: usize = 7;
+    pub(crate) const PUBLIC: usize = 8;
+    pub(crate) const B3L: usize = 9;
+    pub(crate) const MUX: usize = 10;
+    pub(crate) const CAP: usize = 11;
+    pub(crate) const CAP_READ: usize = 12;
 }
 
 impl LfmColumnGroups {
@@ -179,7 +177,6 @@ impl LfmColumnGroups {
             xalu,
             select,
             bitdec,
-            hash,
             blake3,
             lanes,
             hint,
@@ -195,7 +192,6 @@ impl LfmColumnGroups {
             xalu,
             select,
             bitdec,
-            hash,
             blake3,
             lanes,
             hint,
@@ -215,7 +211,6 @@ impl LfmColumnGroups {
             &self.xalu,
             &self.select,
             &self.bitdec,
-            &self.hash,
             &self.blake3,
             &self.lanes,
             &self.hint,
@@ -238,7 +233,6 @@ pub(crate) fn chip_rows_of(instr: &Instr) -> (usize, usize) {
         Instr::ExtAlu { .. } => (chip::XALU, 1),
         Instr::Select { .. } => (chip::SELECT, 1),
         Instr::BitDec { .. } => (chip::BITDEC, 1),
-        Instr::Hash { .. } => (chip::HASH, 1),
         Instr::Blake3(_) => (chip::BLAKE3, 1),
         Instr::Pack { .. } | Instr::Unpack { .. } => (chip::LANES, 1),
         Instr::Hint { .. } => (chip::HINT, 1),
@@ -261,11 +255,6 @@ pub struct LfmProgram {
     pub groups: LfmColumnGroups,
     /// BLAKE3 chunking affects program shape because each chunk has its own instruction commitment.
     pub blake3_chunking: Blake3Chunking,
-    /// How this program's hash rows are spread over `LFM_HASH` instances — one
-    /// table unless the hash split divides it ([`HashChunking`]). Program shape on
-    /// [`Self::blake3_chunking`]'s terms: each chunk commits its own
-    /// instruction group, and the split is bound into `program_id`.
-    pub hash_chunking: HashChunking,
     /// The cluster's version 2 and mapless range reference use the original
     /// greedy cuts for lean tables. The entry point fixes this policy.
     pub(crate) greedy_lean_tail: bool,
@@ -278,8 +267,8 @@ impl LfmProgram {
         self
     }
 
-    /// The `LFM_HASH` permutation this program proves under: `default`, the
-    /// hasher its caller names (the levels' socket for a W-LFM level).
+    /// The hash socket this program is derived under: `default`, the hasher
+    /// its caller names (the levels' socket for a W-LFM level).
     pub fn hasher(&self, default: super::hash::HasherKind) -> super::hash::HasherKind {
         default
     }
@@ -297,55 +286,6 @@ impl LfmProgram {
     pub fn blake3_chunk_count(&self) -> usize {
         self.blake3_chunking
             .chunk_count(self.groups.blake3.real_rows)
-    }
-
-    /// Replaces the `LFM_HASH` chunking policy — on
-    /// [`Self::with_blake3_chunking`]'s terms, fresh artifacts included.
-    pub fn with_hash_chunking(mut self, chunking: HashChunking) -> Self {
-        self.hash_chunking = chunking;
-        self
-    }
-
-    /// `LFM_HASH` instances this program's policy asks for — one or two.
-    pub fn hash_chunk_count(&self) -> usize {
-        self.hash_chunking.chunk_count(self.groups.hash.real_rows)
-    }
-
-    /// Hash rows in each `LFM_HASH` chunk, in chunk order.
-    pub fn hash_chunk_real_rows(&self) -> Vec<usize> {
-        let total = self.groups.hash.real_rows;
-        (0..self.hash_chunk_count())
-            .map(|c| self.hash_chunking.chunk_range(total, c).len())
-            .collect()
-    }
-
-    /// One `LFM_HASH` chunk's instruction column group, re-padded to its own
-    /// power-of-two height — [`Self::blake3_chunk_group`] for the hash chip.
-    ///
-    /// # Panics
-    ///
-    /// On a chunk index at or past [`Self::hash_chunk_count`].
-    pub fn hash_chunk_group(&self, chunk: usize) -> ColumnGroup {
-        let count = self.hash_chunk_count();
-        assert!(
-            chunk < count,
-            "LFM_HASH chunk {chunk} requested of a {count}-chunk program"
-        );
-        let group = &self.groups.hash;
-        if count == 1 {
-            return group.clone();
-        }
-        let rows = self.hash_chunking.chunk_range(group.real_rows, chunk);
-        let real_rows = rows.len();
-        let padded_rows = padded_rows(real_rows);
-        let mut data = group.data[rows.start * group.width..rows.end * group.width].to_vec();
-        data.resize(padded_rows * group.width, FE::zero());
-        ColumnGroup {
-            width: group.width,
-            real_rows,
-            padded_rows,
-            data,
-        }
     }
 
     /// Compressions in each `LFM_BLAKE3` chunk, in chunk order.
@@ -459,14 +399,6 @@ pub(crate) fn backfill(instr: &mut Instr, take_mult: &mut impl FnMut(Addr) -> u6
                 }
             }
         }
-        Instr::Hash {
-            mode, outs, mults, ..
-        } => {
-            let num_outs = mode.num_output_cells();
-            for i in 0..num_outs {
-                mults[i] = take_mult(outs[i]);
-            }
-        }
         Instr::B3l(k) => {
             for i in 0..layout::b3l::DIGEST_WORDS {
                 k.mults[i] = take_mult(k.outs[i]);
@@ -536,9 +468,6 @@ pub fn compile(source: LfmProgramSource) -> LfmProgram {
         arena_schema,
         public_len,
         blake3_chunking: Blake3Chunking::default(),
-        // The hash split: read once at compile time, so every program this
-        // process compiles carries the same policy.
-        hash_chunking: HashChunking::for_process(groups.hash.real_rows),
         groups,
     }
 }
@@ -662,7 +591,6 @@ pub(crate) fn compile_parallel_sliced(source: LfmProgramSource, slice: usize) ->
         arena_schema,
         public_len,
         blake3_chunking: Blake3Chunking::default(),
-        hash_chunking: HashChunking::for_process(groups.hash.real_rows),
         groups,
     }
 }
@@ -679,7 +607,6 @@ pub(crate) struct GroupBuilders {
     xalu: ColumnGroupBuilder,
     select: ColumnGroupBuilder,
     bitdec: ColumnGroupBuilder,
-    hash: ColumnGroupBuilder,
     blake3: ColumnGroupBuilder,
     lanes: ColumnGroupBuilder,
     hint: ColumnGroupBuilder,
@@ -699,7 +626,6 @@ impl GroupBuilders {
             self.xalu,
             self.select,
             self.bitdec,
-            self.hash,
             self.blake3,
             self.lanes,
             self.hint,
@@ -722,7 +648,6 @@ impl GroupBuilders {
             xalu: next(),
             select: next(),
             bitdec: next(),
-            hash: next(),
             blake3: next(),
             lanes: next(),
             hint: next(),
@@ -741,7 +666,6 @@ impl GroupBuilders {
             xalu: self.xalu.finish(),
             select: self.select.finish(),
             bitdec: self.bitdec.finish(),
-            hash: self.hash.finish(),
             blake3: self.blake3.finish(),
             lanes: self.lanes.finish(),
             hint: self.hint.finish(),
@@ -768,7 +692,6 @@ pub(crate) fn emit_rows(instrs: &[Instr], b3l_first: usize) -> GroupBuilders {
     let mut xalu = ColumnGroupBuilder::new(layout::xalu::PREP_WIDTH);
     let mut select = ColumnGroupBuilder::new(layout::select::PREP_WIDTH);
     let mut bitdec = ColumnGroupBuilder::new(layout::bitdec::PREP_WIDTH);
-    let mut hash = ColumnGroupBuilder::new(layout::hash::PREP_WIDTH);
     let mut blake3 = ColumnGroupBuilder::new(layout::blake3::PREP_WIDTH);
     let mut lanes = ColumnGroupBuilder::new(layout::lanes::PREP_WIDTH);
     let mut hint = ColumnGroupBuilder::new(layout::hint::PREP_WIDTH);
@@ -877,34 +800,6 @@ pub(crate) fn emit_rows(instrs: &[Instr], b3l_first: usize) -> GroupBuilders {
                     bitdec.set(r, l::HALF1_ADDR, fe(h1.0.0));
                     bitdec.set(r, l::HALF1_MULT, fe(h1.1));
                 }
-            }
-            Instr::Hash {
-                mode,
-                ins,
-                outs,
-                mults,
-            } => {
-                // One-hot over the three modes. The AIR pins only the SUM to a
-                // bit; exactly-one-of is this emitter's job, re-checked by the
-                // admission validator.
-                use layout::hash as l;
-                let r = hash.open_row();
-                hash.set(r, l::IN_ADDR0, fe(ins[0].0));
-                hash.set(r, l::IN_ADDR1, fe(ins[1].0));
-                hash.set(r, l::IN_ADDR2, fe(ins[2].0));
-                hash.set(r, l::OUT_ADDR0, fe(outs[0].0));
-                hash.set(r, l::OUT_ADDR1, fe(outs[1].0));
-                hash.set(r, l::OUT_ADDR2, fe(outs[2].0));
-                let mode_col = match mode {
-                    HashMode::Compress => l::MODE_C,
-                    HashMode::Transcript => l::MODE_T,
-                    HashMode::Leaf => l::MODE_L,
-                    HashMode::Permute => l::MODE_P,
-                };
-                hash.set(r, mode_col, FE::one());
-                hash.set(r, l::MULT0, fe(mults[0]));
-                hash.set(r, l::MULT1, fe(mults[1]));
-                hash.set(r, l::MULT2, fe(mults[2]));
             }
             Instr::Blake3(op) => {
                 use layout::blake3 as l;
@@ -1058,7 +953,6 @@ pub(crate) fn emit_rows(instrs: &[Instr], b3l_first: usize) -> GroupBuilders {
         xalu,
         select,
         bitdec,
-        hash,
         blake3,
         lanes,
         hint,

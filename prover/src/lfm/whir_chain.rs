@@ -3147,8 +3147,6 @@ pub fn byte_digest_words(node: &Commitment) -> [LfmWord; 2] {
 /// a leaf's is at most its parts' sum.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ChipRows {
-    /// The socket (`Hash`).
-    pub hash: usize,
     pub select: usize,
     pub balu: usize,
     pub xalu: usize,
@@ -3165,8 +3163,7 @@ pub struct ChipRows {
 
 impl ChipRows {
     /// The chips' names, in [`Self::to_array`]'s order.
-    pub const NAMES: [&'static str; 10] = [
-        "socket",
+    pub const NAMES: [&'static str; 9] = [
         "Select",
         "base-ALU",
         "ext-ALU",
@@ -3178,9 +3175,8 @@ impl ChipRows {
         "accelerator",
     ];
 
-    pub fn to_array(self) -> [usize; 10] {
+    pub fn to_array(self) -> [usize; 9] {
         [
-            self.hash,
             self.select,
             self.balu,
             self.xalu,
@@ -3193,9 +3189,8 @@ impl ChipRows {
         ]
     }
 
-    pub fn from_array(a: [usize; 10]) -> Self {
+    pub fn from_array(a: [usize; 9]) -> Self {
         let [
-            hash,
             select,
             balu,
             xalu,
@@ -3207,7 +3202,6 @@ impl ChipRows {
             accel,
         ] = a;
         Self {
-            hash,
             select,
             balu,
             xalu,
@@ -3245,7 +3239,6 @@ impl ChipRows {
                 continue;
             }
             let chip = match instr {
-                Instr::Hash { .. } => &mut rows.hash,
                 // A one-output select is a select row of a narrower table.
                 Instr::Select { .. } | Instr::Mux { .. } | Instr::CapRead { .. } => {
                     &mut rows.select

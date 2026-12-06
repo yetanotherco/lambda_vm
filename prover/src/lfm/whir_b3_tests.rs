@@ -53,8 +53,7 @@ fn builder() -> LfmBuilder {
 }
 
 fn run_program(program: &LfmProgram, arenas: &[Vec<LfmWord>]) -> Vec<LfmWord> {
-    let exec = execute(program, arenas, &crate::hash_pin::LEVELS_HASH_SOCKET)
-        .expect("the replay must execute");
+    let exec = execute(program, arenas).expect("the replay must execute");
     exec.public_words.iter().map(|(_, word)| *word).collect()
 }
 
@@ -85,7 +84,7 @@ fn digest_words(bytes: &[u8; 32]) -> [LfmWord; 2] {
 }
 
 /// The lean field tables' cells for `program`, which
-/// `airs::lfm_chip_census_with_hasher` does not count (it lists the LFM chips;
+/// `airs::lfm_chip_census` does not count (it lists the LFM chips;
 /// the lean tables are apart): `LEAN_MUX` (a lean BLAKE3 program's one-output
 /// selects, 13 value columns), and under the indexed cap read `LEAN_CAP` (one
 /// row a cap node) and `LEAN_CAP_READ` (one row a read). Every census that
@@ -167,7 +166,7 @@ fn hash_rows(program: &LfmProgram) -> (usize, usize) {
     let other = program
         .instrs
         .iter()
-        .filter(|i| matches!(i, Instr::Hash { .. } | Instr::Blake3(_) | Instr::B3l(_)))
+        .filter(|i| matches!(i, Instr::Blake3(_) | Instr::B3l(_)))
         .count()
         - blake3;
     (blake3, other)
@@ -541,7 +540,7 @@ fn a_double_miss_has_no_execution_and_every_other_draw_is_the_hosts() {
             .flat_map(|c| [*c & 0xFFFF_FFFF, *c >> 32])
             .map(|half| base_word(FE::from(half)))
             .collect();
-        execute(&program, &[words], &crate::hash_pin::LEVELS_HASH_SOCKET)
+        execute(&program, &[words])
             .ok()
             .map(|e| GoldilocksField::canonical(e.public_words[0].1[0].value()))
     };
@@ -625,7 +624,7 @@ fn the_blake3_grind_accepts_what_the_host_accepts_and_refuses_the_rest() {
                 let mut forged = arena.clone();
                 forged[seed_felts] = [FE::from(candidate), FE::zero(), FE::zero(), FE::zero()];
                 assert!(
-                    execute(&program, &[forged], &crate::hash_pin::LEVELS_HASH_SOCKET).is_err(),
+                    execute(&program, &[forged]).is_err(),
                     "{bits} bits, nonce {candidate}: the host rejects it, so must the machine"
                 );
                 refused += 1;
@@ -692,12 +691,7 @@ fn a_grind_over_another_state_refuses_the_hosts_nonce() {
         // ≈ 2^-10 that the host's nonce is also valid for the other seed; this
         // seed and value are fixed, so the outcome is deterministic.
         assert!(
-            execute(
-                &program,
-                &[arena_words],
-                &crate::hash_pin::LEVELS_HASH_SOCKET
-            )
-            .is_err(),
+            execute(&program, &[arena_words]).is_err(),
             "the nonce was ground for another state"
         );
     });
@@ -913,7 +907,7 @@ mod chain {
     }
 
     fn runs(program: &LfmProgram, words: Vec<LfmWord>) -> bool {
-        execute(program, &[words], &crate::hash_pin::LEVELS_HASH_SOCKET).is_ok()
+        execute(program, &[words]).is_ok()
     }
 
     /// The shapes: odd and even depths, one to three rounds, natural and coset
@@ -948,12 +942,7 @@ mod chain {
                 let (blake3, other) = hash_rows(&program);
                 assert!(blake3 > 0);
                 assert_eq!(other, 0, "the chain hashes with BLAKE3 alone");
-                execute(
-                    &program,
-                    &[arena(&f, &f.proof)],
-                    &crate::hash_pin::LEVELS_HASH_SOCKET,
-                )
-                .unwrap_or_else(|e| {
+                execute(&program, &[arena(&f, &f.proof)]).unwrap_or_else(|e| {
                     panic!(
                         "S={num_vars} {:?} caps {:?} grind {:?} leaves {:?}: refused an \
                              accepted proof: {e:?}",
@@ -1181,12 +1170,9 @@ mod chain {
                 let f = fixture(num_vars, cfg);
                 assert_eq!(f.shape.final_at, Some((final_r, rem)));
                 let leg = program(&f.shape);
-                execute(
-                    &leg,
-                    &[arena(&f, &f.proof)],
-                    &crate::hash_pin::LEVELS_HASH_SOCKET,
-                )
-                .unwrap_or_else(|e| panic!("S={num_vars} v={v}: refused an accepted proof: {e:?}"));
+                execute(&leg, &[arena(&f, &f.proof)]).unwrap_or_else(|e| {
+                    panic!("S={num_vars} v={v}: refused an accepted proof: {e:?}")
+                });
                 let (emitted, other) = hash_rows(&leg);
                 assert_eq!(other, 0);
                 assert_eq!(
@@ -1305,10 +1291,7 @@ mod chain {
                 compressions,
                 chain_perms(&shape, SpongeEntry::fresh_for(WrapHash::Blake3))
             );
-            let chips = super::super::airs::lfm_chip_census_with_hasher(
-                &leg,
-                leg.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
-            );
+            let chips = super::super::airs::lfm_chip_census(&leg);
             // The lean program's one-output selects are LEAN_MUX rows, outside
             // the chip census: counted with the field side and the selects.
             let muxes = super::lean_mux_cells(&leg);
@@ -1426,8 +1409,7 @@ mod chain {
             );
             let mut forged = words.clone();
             forged[at][2] = FE::one();
-            let err = execute(&program, &[forged], &crate::hash_pin::LEVELS_HASH_SOCKET)
-                .expect_err("a lifted lane must be refused");
+            let err = execute(&program, &[forged]).expect_err("a lifted lane must be refused");
             assert!(
                 matches!(err, super::super::executor::LfmExecError::NotBaseWord(_)),
                 "refused as a non-base word, got {err:?}"
@@ -2590,8 +2572,7 @@ mod stacked {
     }
 
     fn runs(program: &LfmProgram, words: Vec<LfmWord>) -> Result<FEE, String> {
-        let exec = execute(program, &[words], &crate::hash_pin::LEVELS_HASH_SOCKET)
-            .map_err(|e| format!("{e:?}"))?;
+        let exec = execute(program, &[words]).map_err(|e| format!("{e:?}"))?;
         word_as_ext(&exec.public_words[0].1).ok_or_else(|| "no published draw".to_string())
     }
 
@@ -3320,7 +3301,7 @@ fn the_packed_cap_compare_admits_the_node_and_its_partners_only() {
         words.extend(digest_words(&leaf));
         words.extend(digest_words(&root));
         words.push(base_word(FE::from(idx)));
-        execute(&program, &[words], &crate::hash_pin::LEVELS_HASH_SOCKET).is_ok()
+        execute(&program, &[words]).is_ok()
     };
     under_both(|_lowering| {
         for packed in [CapMux::Plain, CapMux::Packed, CapMux::Indexed] {

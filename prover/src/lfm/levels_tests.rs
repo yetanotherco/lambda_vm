@@ -115,18 +115,16 @@ fn the_closed_block_program_verifies_a_small_block() {
             .closed_block_program()
             .expect("the closed program emits");
         let arenas = block_leaf_arena(&plan, &proof, 0).expect("the arena");
-        let hasher = program.hasher(super::hash::HasherKind::Poseidon1W16);
-        let exec = execute(&program, &arenas, &hasher).expect("the closed program accepts");
+        let exec = execute(&program, &arenas).expect("the closed program accepts");
         assert_eq!(exec.public_words.len(), plan.top_layout().total());
         assert!(
             top_claims(&plan, &exec.public_words),
             "{name}: the words claim the block"
         );
         println!(
-            "LEVEL 1 {name}: {} groups, {} instructions, {} hash rows, {} lean compressions",
+            "LEVEL 1 {name}: {} groups, {} instructions, {} lean compressions",
             plan.num_groups(),
             program.instrs.len(),
-            program.groups.hash.real_rows,
             program.groups.b3l.real_rows
         );
     }
@@ -148,18 +146,17 @@ fn the_closed_bus_assert_refuses_an_open_bus() {
         target: false,
         ..LeafChecks::ALL
     };
-    let hasher = super::hash::HasherKind::Poseidon1W16;
     let closed = plan
         .closed_block_program_with(no_target, true)
         .expect("emits");
     assert!(
-        execute(&closed, &arenas, &hasher).is_err(),
+        execute(&closed, &arenas).is_err(),
         "an open bus is refused by the assert"
     );
     let open = plan
         .closed_block_program_with(no_target, false)
         .expect("emits");
-    let exec = execute(&open, &arenas, &hasher).expect("without the assert it executes");
+    let exec = execute(&open, &arenas).expect("without the assert it executes");
     let sum = exec.public_words.last().expect("the sum").1;
     assert!(
         sum.iter().any(|v| *v != crate::tables::types::FE::zero()),
@@ -187,11 +184,10 @@ fn the_blake3_levels_prove_a_small_block_to_its_last_level() {
     for (k, level) in levels.iter().enumerate() {
         let rows = &level.program.groups;
         assert!(
-            rows.b3l.real_rows > 0 && rows.hash.real_rows == 0,
-            "level {}: lean compressions only ({} lean, {} felt-sponge rows)",
+            rows.b3l.real_rows > 0,
+            "level {}: lean compressions ({} lean)",
             k + 1,
-            rows.b3l.real_rows,
-            rows.hash.real_rows
+            rows.b3l.real_rows
         );
     }
     let (proofs, secs) = prove_levels(&plan, &levels, &proof).expect("every level proves");
@@ -4007,7 +4003,7 @@ fn prove_first_groups<L: crate::block_whir::LocalPart>(
     let prefix_pack = level.build.chip_prefix_secs();
     let hasher = level.build.artifacts.hasher;
     let t = Instant::now();
-    let execution = execute(&level.program, &arenas, &hasher)
+    let execution = execute(&level.program, &arenas)
         .map_err(|e| format!("the first {k} groups' level executes: {e:?}"))?;
     let execute_secs = t.elapsed().as_secs_f64();
     let t = Instant::now();
@@ -4480,9 +4476,8 @@ fn the_first_groups_level_proves_and_publishes_their_bus_sum() {
     // Over every group, executed only: the same sum as the closed program's
     // with the target left out and the bus open.
     let (every, _) = plan.first_groups_program_marked(n).expect("emits");
-    let hasher = every.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
     let arenas = first_groups_arena(&plan, &proof, n).expect("the arena");
-    let exec = execute(&every, &arenas, &hasher).expect("executes");
+    let exec = execute(&every, &arenas).expect("executes");
     let sum = first_groups_bus_sum(&plan, &proof, n).expect("the host's sum");
     assert_eq!(exec.public_words.last().expect("a sum").1, sum);
     let open = plan
@@ -4495,7 +4490,7 @@ fn the_first_groups_level_proves_and_publishes_their_bus_sum() {
         )
         .expect("emits");
     let closed_arenas = block_leaf_arena(&plan, &proof, 0).expect("the arena");
-    let exec = execute(&open, &closed_arenas, &hasher).expect("executes");
+    let exec = execute(&open, &closed_arenas).expect("executes");
     assert_eq!(exec.public_words.last().expect("a sum").1, sum);
 }
 
@@ -5055,14 +5050,7 @@ fn the_public_levels_verifier_accepts_at_the_pinned_format() {
     .expect("the verifier's plan derives");
     assert_eq!(plan.cap_mux(), Some(super::merkle_cap::CapMux::Packed));
     let levels = derive_levels_to(&plan, LevelStop::DEFAULT, true).expect("the levels derive");
-    for (k, level) in levels.iter().enumerate() {
-        assert_eq!(
-            level.program.groups.hash.real_rows,
-            0,
-            "level {}: a BLAKE3 level program's hash rows",
-            k + 1
-        );
-    }
+    assert!(!levels.is_empty(), "the levels derive");
     let foreign = super::wlfm::WlfmProof {
         proof: stark::multilinear_table::MultiProof {
             roots: Vec::new(),

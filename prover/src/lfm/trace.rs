@@ -10,12 +10,9 @@ use crate::tables::types::{FE, GoldilocksExtension, GoldilocksField, zeroed_fe_v
 use crate::tables::bitwise;
 
 use super::blake3_chip;
-use super::blake3_socket;
-use super::chips::{balu, bitdec, const_, hash, hint, lanes, public, select, xalu};
+use super::chips::{balu, bitdec, const_, hint, lanes, public, select, xalu};
 use super::compiler::{ColumnGroup, LfmProgram};
 use super::executor::LfmRecords;
-use super::hash::{HasherKind, LfmHasher};
-use super::instr::{HashMode, Instr};
 use super::layout;
 use super::merge::{MergeChip, MergePlan, MergedLayout, PartShape};
 
@@ -28,10 +25,6 @@ pub struct LfmTraces {
     pub xalu: TraceTable<F, E>,
     pub select: TraceTable<F, E>,
     pub bitdec: TraceTable<F, E>,
-    pub hash: TraceTable<F, E>,
-    /// `LFM_HASH` chunks 1.. — empty unless the program's policy split
-    /// the table (`chunking::HashChunking`); [`Self::hash`] is then chunk 0.
-    pub hash_tail: Vec<TraceTable<F, E>>,
     /// One trace per `LFM_BLAKE3` chunk (see [`super::chunking::Blake3Chunking`]).
     /// A `Vec` even when the policy is the default single table, so the prove and
     /// verify paths have one shape to walk rather than two.
@@ -231,9 +224,7 @@ pub(super) enum Walk {
 /// one, and both are load-bearing:
 ///
 /// * A row's body is its prefix copy *then* its `fill` — the order the two
-///   serial loops gave any single row. The hash arm reads back what the copy
-///   wrote: `blake3_socket`'s filler takes its domain off the row's own mode
-///   columns, and every `fill_*_witness` reads the `IN`/`S` cells.
+///   serial loops gave any single row.
 /// * No chip's body touches another row. Each closure reads `records[row]` and
 ///   writes only the slice it is handed, so the chunks' writes are disjoint.
 ///   `fill` is `Fn + Sync`, not `FnMut`, so a closure that wants to carry state
@@ -333,87 +324,36 @@ fn fill_rows_serial_reference(
     }
 }
 
-/// Fill the shared hash prefix and its mode-dependent capacity, then write the selected hasher's
-/// witness.
-pub(super) fn fill_hash_row(
-    hasher: HasherKind,
-    r: &super::executor::HashRow,
-    mode: HashMode,
-    out: &mut [FE],
-) {
-    out[hash::cols::IN0..hash::cols::IN0 + 12].copy_from_slice(&r.ins);
-    for k in 0..4 {
-        // S_i = MODE_P·IN_i + (MODE_C + MODE_T + MODE_L)·IV_i, materialized.
-        // Every mode but the permutation takes the IV. The capacity a row takes
-        // is its MODE's, not one value for the whole trace: a hasher may
-        // separate its socket domains through the capacity, so a transcript
-        // row and a parent row can carry different constants. `mode_iv` is the one rule the executor
-        // reads too.
-        out[hash::cols::S8 + k] = if mode == HashMode::Permute {
-            r.ins[8 + k]
-        } else {
-            hasher.mode_iv(mode)[k]
-        };
-    }
-    out[hash::cols::OUT0..hash::cols::OUT0 + 12].copy_from_slice(&r.outs);
-    match hasher {
-        HasherKind::Test => {}
-        // The domain is read off the row's own mode columns, which `chip_trace`
-        // populated before calling this — the same discipline
-        // `fill_poseidon_witness` follows for its input.
-        HasherKind::Blake3 => blake3_socket::fill_socket_witness(out),
-        // No twelve-felt row exists under the width-16 socket: the executor's
-        // `admits` refuses one, so its program's `hash` records are empty.
-        HasherKind::Poseidon1W16 => {}
-    }
-}
-
 pub fn build_traces(program: &LfmProgram, records: &LfmRecords) -> LfmTraces {
-    build_traces_with_hasher(program, records, HasherKind::default())
+    build_traces_walked(program, records, Walk::Parallel)
 }
 
-/// Use the same hasher for execution, trace and AIR construction. The choice determines witness
-/// widths and round constants.
-pub fn build_traces_with_hasher(
-    program: &LfmProgram,
-    records: &LfmRecords,
-    hasher: HasherKind,
-) -> LfmTraces {
-    build_traces_walked(program, records, hasher, Walk::Parallel)
-}
-
-/// [`build_traces_with_hasher`] with the chips of each group of `plan` filled
-/// straight into one merged table ([`super::merge`]), their own tables left
-/// empty. An empty `plan` is [`build_traces_with_hasher`].
+/// [`build_traces`] with the chips of each group of `plan` filled straight into
+/// one merged table ([`super::merge`]), their own tables left empty. An empty
+/// `plan` is [`build_traces`].
 pub fn build_traces_with_merge(
     program: &LfmProgram,
     records: &LfmRecords,
-    hasher: HasherKind,
     plan: &MergePlan,
 ) -> LfmTraces {
-    build_traces_merged(program, records, hasher, Walk::Parallel, plan, false)
+    build_traces_merged(program, records, Walk::Parallel, plan, false)
 }
 
-/// [`build_traces_with_hasher`] for the W-LFM prover with the chips it holds
-/// as records ([`super::chip_records::ChipKind`]: every chip of its set but
-/// `LFM_HASH`) left as empty tables, their records kept by the caller
+/// [`build_traces`] for the W-LFM prover with the chips it holds as records
+/// ([`super::chip_records::ChipKind`]: every chip of its set) left as empty
+/// tables, their records kept by the caller
 /// ([`super::chip_records::LfmChipValues`]) and no longer in `records`.
-pub(crate) fn build_traces_chips_held(
-    program: &LfmProgram,
-    records: &LfmRecords,
-    hasher: HasherKind,
-) -> LfmTraces {
-    build_traces_merged(program, records, hasher, Walk::Parallel, &Vec::new(), true)
+pub(crate) fn build_traces_chips_held(program: &LfmProgram, records: &LfmRecords) -> LfmTraces {
+    build_traces_merged(program, records, Walk::Parallel, &Vec::new(), true)
 }
 
 /// Let tests compare complete serial and parallel traces through the same production fill closures.
 pub(super) fn build_traces_walked(
     program: &LfmProgram,
     records: &LfmRecords,
-    hasher: HasherKind,
     walk: Walk,
 ) -> LfmTraces {
-    build_traces_merged(program, records, hasher, walk, &Vec::new(), false)
+    build_traces_merged(program, records, walk, &Vec::new(), false)
 }
 
 /// [`build_traces_walked`] under the merge `plan` ([`build_traces_with_merge`]);
@@ -422,7 +362,6 @@ pub(super) fn build_traces_walked(
 pub(super) fn build_traces_merged(
     program: &LfmProgram,
     records: &LfmRecords,
-    hasher: HasherKind,
     walk: Walk,
     plan: &MergePlan,
     chips_held: bool,
@@ -432,15 +371,6 @@ pub(super) fn build_traces_merged(
         "chips held as records are never merged"
     );
     let g = &program.groups;
-
-    let hash_modes: Vec<HashMode> = program
-        .instrs
-        .iter()
-        .filter_map(|i| match i {
-            Instr::Hash { mode, .. } => Some(*mode),
-            _ => None,
-        })
-        .collect();
 
     // Slice BLAKE3 records and their preprocessed instruction group at the same chunk boundaries.
     // Materialize each group only while filling its trace.
@@ -462,65 +392,16 @@ pub(super) fn build_traces_merged(
     // the rows were chunked.
     let mut histogram = bitwise::BitwiseHistogram::new();
     // `LFM_BLAKE3` is a BITWISE consumer on every row — ~1,248 lookups per
-    // compression. Unconditional, unlike the socket's below: the chip is a
-    // member of the fixed set, so its lookups are a property of the program,
-    // not of the hash choice.
+    // compression.
     histogram.add_ops(&blake3_chip::bitwise_ops_for(&records.blake3));
-    // Under BLAKE3 the hash chip is a BITWISE consumer too — over a thousand
-    // lookups per compression. Every other hasher sends none, so this is the
-    // one place the shared table's multiplicities depend on the hash choice.
-    if hasher == HasherKind::Blake3 {
-        let rows: Vec<([u32; blake3_socket::cols::NUM_LANES], u32)> = records
-            .hash
-            .iter()
-            .zip(&hash_modes)
-            .map(|(r, mode)| {
-                let cell =
-                    |k: usize| -> super::word::LfmWord { core::array::from_fn(|i| r.ins[k + i]) };
-                // Split lanes through the same function as the BLAKE3 filler so leaf halves and
-                // digest lanes produce the matching lookup multiplicities.
-                let lanes = blake3_socket::lanes_from_cells(
-                    *mode == HashMode::Leaf,
-                    &[cell(0), cell(4), cell(8)],
-                );
-                (
-                    lanes,
-                    // The row's DOMAIN, not a fixed tag: the lookups a row sends
-                    // are values downstream of the tag word, so a transcript row and a
-                    // compress row over the same cells send different bytes.
-                    blake3_socket::tag_for_mode(*mode)
-                        .expect("BLAKE3 admits no permute row (its AIR pins MODE_P = 0)"),
-                )
-            })
-            .collect();
-        histogram.add_ops(&blake3_socket::bitwise_ops_for(&rows));
-    }
     // Omit BITWISE only if no instantiated chip sends to it. The empty placeholder then represents
     // the zero histogram.
-    let bitwise_trace = if super::airs::ChipSet::for_program_with_hasher(program, hasher).bitwise {
+    let bitwise_trace = if super::airs::ChipSet::for_program(program).bitwise {
         let mut trace = bitwise::generate_bitwise_trace();
         histogram.fill_multiplicities(&mut trace);
         trace
     } else {
         TraceTable::new_main(Vec::new(), bitwise::cols::NUM_COLUMNS, 1)
-    };
-
-    // `LFM_HASH` is filled per chunk, each from its own slice of the
-    // group and of the records. An unsplit program fills the whole group in
-    // place, as before; a split one materializes one chunk group at a time.
-    let hash_count = program.hash_chunk_count();
-    let hash_trace = |c: usize| {
-        let chunk = (hash_count > 1).then(|| program.hash_chunk_group(c));
-        let base = program.hash_chunking.chunk_range(g.hash.real_rows, c).start;
-        let group = chunk.as_ref().unwrap_or(&g.hash);
-        chip_trace(walk, group, hash::num_columns(hasher), |row, out| {
-            fill_hash_row(
-                hasher,
-                &records.hash[base + row],
-                hash_modes[base + row],
-                out,
-            )
-        })
     };
 
     // The four chips a merge may take, as fillers both walks can run: a chip's
@@ -606,8 +487,6 @@ pub(super) fn build_traces_merged(
                 out[bitdec::cols::GINV] = r.ginv;
             })
         }),
-        hash: hash_trace(0),
-        hash_tail: (1..hash_count).map(hash_trace).collect(),
         blake3: blake3_traces,
         lanes: own(MergeChip::Lanes, &g.lanes),
         hint: own(MergeChip::Hint, &g.hint),

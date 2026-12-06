@@ -232,7 +232,7 @@ fn a_non_canonical_felt_encoding_needs_the_canonicity_check() {
     b.b3_compress(B3Cv::Iv, B3Block::Felts([w0, w1]), 64, 11);
     let program = compile(b.finish());
     let forged_fill = || {
-        let mut exec = execute(&program, &[], &HASHER).expect("executes");
+        let mut exec = execute(&program, &[]).expect("executes");
         // Felt 0 is `v`; write it as the eight big-endian bytes of `v + p`.
         let p = 0xFFFF_FFFF_0000_0001u64;
         exec.records.b3l[0].block[..8].copy_from_slice(&(v + p).to_be_bytes());
@@ -361,7 +361,7 @@ fn the_direct_narrow_fill_is_the_wide_fill() {
     }
     let program = compile(b.finish());
     super::validator::validate(&program).expect("admissible");
-    let exec = execute(&program, &[], &HASHER).expect("executes");
+    let exec = execute(&program, &[]).expect("executes");
     let wide = build_b3l_traces_held(&program, &exec.records.b3l, B3lHold::Wide).expect("tables");
     let narrow =
         build_b3l_traces_held(&program, &exec.records.b3l, B3lHold::Narrow).expect("tables");
@@ -486,7 +486,7 @@ fn several_lean_chunks_and_padded_tails_fill_alike_in_every_holding() {
     );
     for (name, program) in [("several", &several), ("padded", &padded_tails())] {
         super::validator::validate(program).expect("admissible");
-        let exec = execute(program, &[], &HASHER).expect("executes");
+        let exec = execute(program, &[]).expect("executes");
         let held = |hold| {
             build_b3l_traces_held(program, &exec.records.b3l, hold).expect("the lean tables")
         };
@@ -632,7 +632,7 @@ fn a_cut_chip_round_trips_and_is_another_identity() {
     };
     let leg = super::wlfm_leg::wlfm_leg_program(&child).expect("the leg emits");
     let arena = super::wlfm_leg::wlfm_leg_arena(&child, &proof).expect("the leg's arena");
-    execute(&leg, &[arena], &HASHER).expect("the leg accepts the cut child");
+    execute(&leg, &[arena]).expect("the leg accepts the cut child");
 }
 
 /// A forged constant in a cut chip's LAST chunk, proved against the honest
@@ -1136,7 +1136,7 @@ fn a_felt_block_hashed_off_its_felt_is_refused_by_the_byte_pair_lookup() {
     let w1 = b.digest_const([FE::from(10u64); 4]).as_cell();
     b.b3_compress(B3Cv::Iv, B3Block::Felts([w0, w1]), 64, 11);
     let program = compile(b.finish());
-    let mut exec = execute(&program, &[], &HASHER).expect("executes");
+    let mut exec = execute(&program, &[]).expect("executes");
     assert_eq!(exec.records.b3l[0].block[..8], v_mem.to_be_bytes());
     exec.records.b3l[0].block[..8].copy_from_slice(&v_hash.to_be_bytes());
     let mut filled =
@@ -1605,7 +1605,7 @@ fn a_padded_lean_rows_cells_are_bound_under_the_digested_binding() {
             let proof = prove_wlfm_traces(&build, padded_fill(&program, edit), false)
                 .expect("the prover does not check");
             let arena = wlfm_leg_arena(&child(&proof), &proof)?;
-            let words: Vec<LfmWord> = execute(&leg, &[arena], &HASHER)
+            let words: Vec<LfmWord> = execute(&leg, &[arena])
                 .map_err(|e| format!("{LEG_REFUSES}{e:?}"))?
                 .public_words
                 .into_iter()

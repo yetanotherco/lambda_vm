@@ -63,7 +63,7 @@ fn build(program: &LfmProgram) -> WlfmBuild {
 /// and only the mux's choice constraint stands between the forger and a
 /// false word.
 fn forged_proof(build: &WlfmBuild, program: &LfmProgram) -> super::wlfm::WlfmProof {
-    let mut exec = execute(program, &[], &HASHER).expect("executes");
+    let mut exec = execute(program, &[]).expect("executes");
     let left = exec.records.mux[0].in_l;
     assert_ne!(
         exec.records.mux[0].out, left,
@@ -102,7 +102,7 @@ fn a_tampered_mux_output_is_refused() {
     let _fast = test_format::set(Some(2));
     let program = lean();
     let build = build(&program);
-    let mut exec = execute(&program, &[], &HASHER).expect("executes");
+    let mut exec = execute(&program, &[]).expect("executes");
     exec.records.mux[1].out[0] += FE::one();
     let filled = super::proof::lfm_fill_executed_under(&program, exec, HASHER, 0.0, &Vec::new());
     let proof = prove_wlfm_traces(&build, filled, true).expect("the prover does not check");
@@ -145,7 +145,7 @@ fn the_blake3_w_leg_takes_its_muxes_as_mux_rows() {
     assert!(muxes > 0, "the leg's muxes are mux rows");
     assert_eq!(unread_selects, 0, "no select keeps an unread output");
     let arena = super::wlfm_leg::wlfm_leg_arena(&child, &proof).expect("the leg's arena");
-    execute(&leg, &[arena], &leg.hasher(HASHER)).expect("the leg executes over the child");
+    execute(&leg, &[arena]).expect("the leg executes over the child");
 }
 
 /// ★ The BLAKE3 W-leg over the lean child, pinned by its program's digest.
@@ -177,9 +177,6 @@ fn the_blake3_w_leg_program_is_pinned() {
         leg.instrs.len()
     );
     assert_eq!(digest, DIGEST, "the BLAKE3 W-leg's program");
-    // The LFM_HASH split is inert on a BLAKE3 leg: it has no hash row at all,
-    // so `LAMBDA_VM_LFM_HASH_SPLIT` moves no BLAKE3 program.
-    assert_eq!(leg.groups.hash.real_rows, 0, "a BLAKE3 leg's hash rows");
     // The cap check named by the deriver: the default's own (the same
     // program), and another (another program).
     let named = |mode| {

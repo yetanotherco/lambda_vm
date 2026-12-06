@@ -81,10 +81,6 @@ fn plan(elf: &[u8], proof: &BlockWhirProof, format: &BlockFormat) -> WhirBlockPl
     .expect("the BLAKE3 plan derives")
 }
 
-fn hasher(program: &super::compiler::LfmProgram) -> super::hash::HasherKind {
-    program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET)
-}
-
 /// What one form's level 1 costs over a block.
 struct Census {
     groups: usize,
@@ -99,14 +95,14 @@ struct Census {
 fn level_1_executes(plan: &WhirBlockPlan, proof: &BlockWhirProof) -> Census {
     let program = plan.closed_block_program().expect("level 1 emits");
     let arenas = block_leaf_arena(plan, proof, 0).expect("the arena");
-    let exec = execute(&program, &arenas, &hasher(&program)).expect("level 1 accepts the base");
+    let exec = execute(&program, &arenas).expect("level 1 accepts the base");
     assert!(
         top_claims(plan, &exec.public_words),
         "level 1's words claim the block"
     );
     let (first, _) = plan.first_groups_program_marked(1).expect("emits");
     let arenas = first_groups_arena(plan, proof, 1).expect("the arena");
-    let exec = execute(&first, &arenas, &hasher(&first)).expect("group 0's program accepts");
+    let exec = execute(&first, &arenas).expect("group 0's program accepts");
     let sum = first_groups_bus_sum(plan, proof, 1).expect("the host's sum");
     assert_eq!(
         exec.public_words.last().expect("a sum").1,
@@ -235,14 +231,13 @@ fn assert_level_1_round_form(folds: WhirFolds) {
     );
 
     let program = w3_plan.closed_block_program().expect("emits");
-    let hasher = hasher(&program);
     let (c, r) = later_round(&honest);
     for (what, edit) in tampers(c, r) {
         let mut proof = honest.clone();
         edit(&mut proof);
         let arenas = block_leaf_arena(&w3_plan, &proof, 0)
             .unwrap_or_else(|e| panic!("{what}: the arena builds: {e}"));
-        let why = execute(&program, &arenas, &hasher);
+        let why = execute(&program, &arenas);
         println!(
             "LEVEL 1 ROUND FORM TAMPER {folds:?} {what}: {:?}",
             why.as_ref().err()
@@ -286,14 +281,13 @@ fn level_1_executes_over_a_two_layer_blake3_base_and_refuses_ladder_tampers() {
         census.groups, census.instructions, census.compressions
     );
     let program = plan.closed_block_program().expect("emits");
-    let hasher = hasher(&program);
     let tampers = ladder_tampers(&proof);
     for (what, edit) in [0usize, 7, 8, 9].map(|k| &tampers[k]) {
         let mut forged = proof.clone();
         edit(&mut forged);
         let arenas = block_leaf_arena(&plan, &forged, 0)
             .unwrap_or_else(|e| panic!("{what}: the arena builds: {e}"));
-        let why = execute(&program, &arenas, &hasher);
+        let why = execute(&program, &arenas);
         println!("LEVEL 1 TWO-LAYER TAMPER {what}: {:?}", why.as_ref().err());
         assert!(why.is_err(), "{what}: level 1 accepted it");
     }
@@ -461,7 +455,7 @@ fn rf_level_1_over_a_real_block() {
     let arenas = block_leaf_arena(&plan, &proof, 0).expect("the arena");
     let arena = t.elapsed().as_secs_f64();
     let t = Instant::now();
-    let exec = execute(&program, &arenas, &hasher(&program));
+    let exec = execute(&program, &arenas);
     let execute_secs = t.elapsed().as_secs_f64();
     let claims = exec
         .as_ref()
@@ -485,9 +479,8 @@ fn rf_level_1_over_a_real_block() {
 
     // Group 0's own program, executed honest and tampered.
     let (first, _) = plan.first_groups_program_marked(1).expect("emits");
-    let hasher = hasher(&first);
     let arenas = first_groups_arena(&plan, &proof, 1).expect("the arena");
-    let exec = execute(&first, &arenas, &hasher);
+    let exec = execute(&first, &arenas);
     let sum = first_groups_bus_sum(&plan, &proof, 1).expect("the host's sum");
     let summed = exec
         .as_ref()
@@ -506,7 +499,7 @@ fn rf_level_1_over_a_real_block() {
         edit(&mut forged);
         let why = match first_groups_arena(&plan, &forged, 1) {
             Err(e) => format!("arena refused: {e}"),
-            Ok(arenas) => match execute(&first, &arenas, &hasher) {
+            Ok(arenas) => match execute(&first, &arenas) {
                 Err(e) => format!("execution refused: {e:?}"),
                 Ok(_) => "ACCEPTED".to_string(),
             },
@@ -684,7 +677,6 @@ fn the_round_form_levels_prove_a_small_block_to_its_last_level() {
     // Level 2 over a level-1 proof with one value of a later round changed.
     let child = super::levels::child_of(&plan, &levels[0]);
     let program = wlfm_leg_program(&child).expect("level 2 emits");
-    let hasher = levels[1].build.artifacts.hasher;
     let mut tampered = proofs[0].clone();
     let (g, c, r) = tampered
         .proof
@@ -711,7 +703,7 @@ fn the_round_form_levels_prove_a_small_block_to_its_last_level() {
         other => panic!("an extension round: {other:?}"),
     }
     let arena = wlfm_leg_arena(&child, &tampered).expect("the arena builds");
-    let why = execute(&program, &[arena], &hasher);
+    let why = execute(&program, &[arena]);
     println!(
         "LEVEL ROUND FORM TAMPER level 1 round {r}: {:?}",
         why.as_ref().err()
@@ -789,14 +781,13 @@ fn level_1_executes_over_a_words_blake3_base_and_refuses_its_tampers() {
         c_w3.groups, c_w3.instructions, c_fri.instructions, c_w3.compressions, c_fri.compressions,
     );
     let program = w3_plan.closed_block_program().expect("emits");
-    let hasher = hasher(&program);
     let (c, r) = later_round(&honest);
     for (what, edit) in tampers(c, r) {
         let mut proof = honest.clone();
         edit(&mut proof);
         let arenas = block_leaf_arena(&w3_plan, &proof, 0)
             .unwrap_or_else(|e| panic!("{what}: the arena builds: {e}"));
-        let why = execute(&program, &arenas, &hasher);
+        let why = execute(&program, &arenas);
         println!("LEVEL 1 WORDS TAMPER {what}: {:?}", why.as_ref().err());
         assert!(why.is_err(), "{what}: level 1 accepted it");
     }
@@ -1280,20 +1271,18 @@ fn level_1_executes_over_a_two_layer_blake3_base_and_refuses_its_tampers() {
         ("a one-layer plan over a two-layer proof", &one_plan, &two),
     ] {
         let program = plan.closed_block_program().expect("emits");
-        let refused = block_leaf_arena(plan, proof, 0).map_or(true, |arenas| {
-            execute(&program, &arenas, &hasher(&program)).is_err()
-        });
+        let refused = block_leaf_arena(plan, proof, 0)
+            .map_or(true, |arenas| execute(&program, &arenas).is_err());
         assert!(refused, "{what}");
     }
 
     let program = two_plan.closed_block_program().expect("emits");
-    let hasher = hasher(&program);
     for (what, edit) in ladder_tampers(&two) {
         let mut proof = two.clone();
         edit(&mut proof);
         let arenas = block_leaf_arena(&two_plan, &proof, 0)
             .unwrap_or_else(|e| panic!("{what}: the arena builds: {e}"));
-        let why = execute(&program, &arenas, &hasher);
+        let why = execute(&program, &arenas);
         println!("LEVEL 1 TWO-LAYER TAMPER {what}: {:?}", why.as_ref().err());
         assert!(why.is_err(), "{what}: level 1 accepted it");
     }
@@ -1567,6 +1556,6 @@ fn round_form_level_pins() {
             .map(|air| air.name().to_string())
             .collect();
         assert!(!names.iter().any(|n| n == "LFM_HASH"), "{names:?}");
-        assert!(!a.chip_set.hash);
+        assert_eq!(a.chip_set.as_tag(), 0b1100);
     }
 }

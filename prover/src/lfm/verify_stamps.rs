@@ -171,7 +171,6 @@ pub(crate) fn census_program(index: usize, program: &super::compiler::LfmProgram
         ("XALU", &g.xalu),
         ("SELECT", &g.select),
         ("BITDEC", &g.bitdec),
-        ("HASH", &g.hash),
         ("BLAKE3", &g.blake3),
         ("LANES", &g.lanes),
         ("HINT", &g.hint),

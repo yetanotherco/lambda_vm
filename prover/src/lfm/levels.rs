@@ -1201,7 +1201,6 @@ pub(crate) fn forged_for_test(program: LfmProgram) -> LfmProgram {
         public_len: program.public_len,
     });
     forged.blake3_chunking = program.blake3_chunking;
-    forged.hash_chunking = program.hash_chunking;
     forged
 }
 
@@ -2041,7 +2040,6 @@ pub(crate) fn take_program(p: &mut LfmProgram, sizes: &mut Vec<(usize, usize)>) 
         &mut g.xalu,
         &mut g.select,
         &mut g.bitdec,
-        &mut g.hash,
         &mut g.blake3,
         &mut g.lanes,
         &mut g.hint,
@@ -2623,7 +2621,6 @@ pub(super) fn stream_level_over_arenas(
         let mut ex = StreamedExecution::new_pieced_in_order(
             program,
             arena_pieces,
-            &hasher,
             false,
             // Bucketed waves and the fast setup: the same execution and proofs.
             true,
@@ -3969,9 +3966,6 @@ fn level1_with_points<'a>(
         greedy_lean_tail: false,
         real: pieces.totals,
         width: widths,
-        hash_chunking: super::chunking::HashChunking::for_process(
-            pieces.totals[super::compiler::chip::HASH],
-        ),
     };
     let build = build_level_shape(
         &rows,
@@ -4582,8 +4576,8 @@ pub(crate) fn level1_pieces(marks: &[u32]) -> Vec<(std::ops::Range<u32>, std::op
 
 /// The compressions level 1's waves wrote since the last call, handed to the
 /// lean fill beside the execution (`to`, when it runs).
-fn hand_on_lean<H: super::hash::LfmHasher + Sync>(
-    ex: &mut super::executor::StreamedExecution<'_, '_, H>,
+fn hand_on_lean(
+    ex: &mut super::executor::StreamedExecution<'_, '_>,
     to: Option<&std::sync::mpsc::Sender<Vec<(u32, super::b3l::B3lValues)>>>,
 ) {
     if let Some(to) = to {
@@ -5100,7 +5094,6 @@ pub(super) fn prove_block_levels_format(
                 StreamedExecution::new_pieced_in_order(
                     program,
                     arena_pieces,
-                    &hasher,
                     lean_beside,
                     true,
                     true,

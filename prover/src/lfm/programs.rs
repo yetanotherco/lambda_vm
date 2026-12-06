@@ -8,8 +8,7 @@ use super::builder::{Cell, LfmBuilder, LfmProgramSource};
 use super::compiler::{LfmProgram, compile};
 use super::edsl::WrapHash;
 
-/// Exercise the machine's arithmetic, bit decomposition, selects, chained compression, hints and
-/// public output. The registered program uses compression modes supported by BLAKE3.
+/// Exercise the machine's arithmetic, bit decomposition, selects, hints and public output.
 pub fn trivial_program_source() -> LfmProgramSource {
     let mut b = LfmBuilder::new();
 
@@ -36,15 +35,9 @@ pub fn trivial_program_source() -> LfmProgramSource {
     let (l, _r) = b.select(bits[4], h[0], h[1]); // bit 4 of 112 = 1 → swap
     let (l2, _r2) = b.select(bits[0], l, h[2]); // bit 0 = 0 → pass through
 
-    // Feed each digest back into the next compression to check that socket outputs are valid
-    // inputs. This chain uses digest inputs; its BLAKE3 arena lanes must fit `u32`.
-    let d0 = b.compress(h[0].as_digest(), h[1].as_digest());
-    let d1 = b.compress(d0, l2.as_digest());
-    let d2 = b.compress(d1, h[3].as_digest());
-
-    // Public output: two chained digests and one ALU result.
-    b.public(d1.as_cell());
-    b.public(d2.as_cell());
+    // Public output: the selected words and one ALU result.
+    b.public(l2);
+    b.public(h[3]);
     b.public(m.as_cell());
 
     b.finish()
@@ -52,29 +45,6 @@ pub fn trivial_program_source() -> LfmProgramSource {
 
 pub fn trivial_program() -> LfmProgram {
     compile(trivial_program_source())
-}
-
-/// Keep this permutation fixture outside the registry. It exercises the three-cell contract under
-/// Test and Poseidon; BLAKE3 pins `MODE_P` to zero.
-#[cfg(test)]
-pub fn permute_coverage_program_source() -> LfmProgramSource {
-    let mut b = LfmBuilder::new();
-    let arena = b.declare_arena(3);
-    let h: Vec<Cell> = (0..3).map(|i| b.hint_word(arena, i)).collect();
-
-    // Two permutations chained, so an output cell is also an input cell.
-    let s0 = b.permute([h[0], h[1], h[2]]);
-    let s1 = b.permute([s0[2], s0[0], s0[1]]);
-
-    for c in s1 {
-        b.public(c);
-    }
-    b.finish()
-}
-
-#[cfg(test)]
-pub fn permute_coverage_program() -> LfmProgram {
-    compile(permute_coverage_program_source())
 }
 
 /// Publish a BLAKE3 chain digest over `len_bytes` hinted bytes. This unregistered fixture pins the
@@ -327,136 +297,4 @@ pub fn canonicity_guard_program_source() -> LfmProgramSource {
     let v = candidate_to_felt(&mut b, c);
     b.public(v.as_cell());
     b.finish()
-}
-
-/// Verify the fixture's FRI opening with the transcript replay, Merkle openings, batching Horner,
-/// two unnormalized folds and terminal check.
-pub fn fri_toy_program_source() -> LfmProgramSource {
-    use super::builder::Cell;
-    use super::edsl::{self, SpongeVar};
-    use super::fixture::{domain_constants, shape};
-
-    let (omega, offset) = domain_constants();
-    let omega_inv = omega.inv().expect("root of unity is invertible");
-    let offset_inv = offset.inv().expect("coset offset is invertible");
-    // Fold-0 point inverses over q0's bits: x = c·ω^{q0} ⇒ factors ω^{-2^i}.
-    let invx_factors: Vec<FE> = (0..shape::QUERY_BITS)
-        .map(|i| omega_inv.pow(1u64 << i))
-        .collect();
-    // Fold-1 over j = q0 mod 8: y = c²·ω^{2j} ⇒ factors ω^{-2·2^i}, scale c⁻².
-    let invy_factors: Vec<FE> = (0..3).map(|i| omega_inv.pow(2u64 << i)).collect();
-    let offset2_inv = offset_inv.square();
-    // Terminal point y₂ = c⁴·ω^{4j}.
-    let y2_factors: Vec<FE> = (0..3).map(|i| omega.pow(4u64 << i)).collect();
-    let offset4 = offset.square().square();
-
-    let mut b = LfmBuilder::new();
-    let commits = b.declare_arena(4);
-    let opens = b.declare_arena((shape::NUM_QUERIES * shape::WORDS_PER_QUERY) as u32);
-
-    let mut sponge = SpongeVar::new(&mut b);
-    let main_root = b.hint_word(commits, 0);
-    sponge.absorb(&mut b, main_root);
-    let alpha = sponge.squeeze_ext(&mut b);
-    let zeta0 = sponge.squeeze_ext(&mut b);
-    let l1_root = b.hint_word(commits, 1);
-    sponge.absorb(&mut b, l1_root);
-    let zeta1 = sponge.squeeze_ext(&mut b);
-    let t0w = b.hint_word(commits, 2);
-    let t1w = b.hint_word(commits, 3);
-    // The terminal coefficients are field DATA, not digests, so they enter the
-    // transcript through the leaf encoding — the same rule the trees follow.
-    sponge.absorb_felts(&mut b, t0w);
-    sponge.absorb_felts(&mut b, t1w);
-    let t0 = t0w.as_ext();
-    let t1 = t1w.as_ext();
-
-    // Hoisted reference lanes for the per-query root comparisons.
-    let main_root_lanes = b.unpack(main_root);
-    let l1_root_lanes = b.unpack(l1_root);
-
-    for q in 0..shape::NUM_QUERIES {
-        let off = (q * shape::WORDS_PER_QUERY) as u32;
-        let bits = sponge.squeeze_bits(&mut b, shape::QUERY_BITS); // q0 = b0..b3
-        let zero_bit = b.bit_const(false);
-        let one_bit = b.bit_const(true);
-        let path_a = [bits[1], bits[2], bits[3], zero_bit];
-        let path_b = [bits[1], bits[2], bits[3], one_bit];
-
-        // Main-tree opening A (rows 2·l_A, 2·l_A+1 with l_A = q0 >> 1).
-        let row_a_even = b.hint_word(opens, off);
-        let row_a_odd = b.hint_word(opens, off + 1);
-        let leaf_a = edsl::leaf_hash_pair(&mut b, row_a_even, row_a_odd);
-        let sibs_a: Vec<Cell> = (0..4).map(|i| b.hint_word(opens, off + 2 + i)).collect();
-        let root_a = edsl::merkle_walk(&mut b, leaf_a, &path_a, &sibs_a);
-        edsl::assert_word_eq_lanes(&mut b, root_a.as_cell(), &main_root_lanes);
-
-        // Main-tree opening B (leaf l_A + 8, i.e. rows q0+16's pair).
-        let row_b_even = b.hint_word(opens, off + 6);
-        let row_b_odd = b.hint_word(opens, off + 7);
-        let leaf_b = edsl::leaf_hash_pair(&mut b, row_b_even, row_b_odd);
-        let sibs_b: Vec<Cell> = (0..4).map(|i| b.hint_word(opens, off + 8 + i)).collect();
-        let root_b = edsl::merkle_walk(&mut b, leaf_b, &path_b, &sibs_b);
-        edsl::assert_word_eq_lanes(&mut b, root_b.as_cell(), &main_root_lanes);
-
-        // Row parity: q0 and q0+16 share bit 0.
-        let (row_a, _) = b.select(bits[0], row_a_even, row_a_odd);
-        let (row_b, _) = b.select(bits[0], row_b_even, row_b_odd);
-
-        // g0 at the two points: α-combination of the opened row columns.
-        let la = b.unpack(row_a);
-        let lo = edsl::horner_ext(
-            &mut b,
-            alpha,
-            &[
-                la[0].as_ext(),
-                la[1].as_ext(),
-                la[2].as_ext(),
-                la[3].as_ext(),
-            ],
-        );
-        let lb = b.unpack(row_b);
-        let hi = edsl::horner_ext(
-            &mut b,
-            alpha,
-            &[
-                lb[0].as_ext(),
-                lb[1].as_ext(),
-                lb[2].as_ext(),
-                lb[3].as_ext(),
-            ],
-        );
-
-        // Fold 0 → must equal the opened g1[q0].
-        let inv_x = edsl::pow_bits(&mut b, &bits, &invx_factors, offset_inv);
-        let v1 = edsl::fri_fold(&mut b, lo, hi, zeta0, inv_x);
-
-        let l1_lo = b.hint_word(opens, off + 12);
-        let l1_hi = b.hint_word(opens, off + 13);
-        let l1_leaf = edsl::leaf_hash_pair(&mut b, l1_lo, l1_hi);
-        let l1_sibs: Vec<Cell> = (0..3).map(|i| b.hint_word(opens, off + 14 + i)).collect();
-        let l1_path = [bits[0], bits[1], bits[2]];
-        let l1_root_c = edsl::merkle_walk(&mut b, l1_leaf, &l1_path, &l1_sibs);
-        edsl::assert_word_eq_lanes(&mut b, l1_root_c.as_cell(), &l1_root_lanes);
-
-        let (g1_at_q0, _) = b.select(bits[3], l1_lo, l1_hi);
-        b.assert_eq_ext(v1, g1_at_q0.as_ext());
-
-        // Fold 1 → must equal the terminal polynomial at y₂.
-        let inv_y = edsl::pow_bits(&mut b, &bits[0..3], &invy_factors, offset2_inv);
-        let v2 = edsl::fri_fold(&mut b, l1_lo.as_ext(), l1_hi.as_ext(), zeta1, inv_y);
-
-        let y2 = edsl::pow_bits(&mut b, &bits[0..3], &y2_factors, offset4);
-        let t1y = b.emul_base(t1, y2);
-        let t_eval = b.eadd(t0, t1y);
-        b.assert_eq_ext(v2, t_eval);
-    }
-
-    b.public(main_root);
-    b.public(l1_root);
-    b.finish()
-}
-
-pub fn fri_toy_program() -> LfmProgram {
-    compile(fri_toy_program_source())
 }

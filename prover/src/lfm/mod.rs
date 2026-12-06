@@ -19,7 +19,6 @@ pub mod b3l_tables;
 pub mod blake3;
 pub mod blake3_chip;
 pub mod blake3_lean;
-pub mod blake3_socket;
 pub mod block_node;
 #[cfg(feature = "parallel")]
 pub mod block_settings;
@@ -38,7 +37,6 @@ pub mod edsl;
 pub mod epoch;
 pub mod exec_schedule;
 pub mod executor;
-pub mod fixture;
 pub mod hash;
 pub mod instr;
 pub mod keccak_host;
@@ -54,7 +52,6 @@ pub mod levels;
 pub mod levels_file;
 pub mod merge;
 pub mod merkle_cap;
-pub mod p1w16_socket;
 pub mod per_table_aggregator;
 /// A level program checked and evaluated piece by piece.
 #[cfg(feature = "parallel")]
@@ -113,8 +110,8 @@ pub use builder::{ArenaSchema, LfmBuilder, LfmProgramSource};
 pub use commit::{commit_columns, commit_group, commit_lde_columns, lde_columns};
 pub use compiler::{ColumnGroup, LfmColumnGroups, LfmProgram, compile};
 pub use executor::{LfmExecError, LfmExecution, LfmRecords, execute};
-pub use hash::{HasherKind, LfmHasher, TestPermutation};
-pub use instr::{Addr, ArenaId, BaseOp, ExtOp, HashMode, Instr};
+pub use hash::HasherKind;
+pub use instr::{Addr, ArenaId, BaseOp, ExtOp, Instr};
 pub use statement::LFM_MACHINE_VERSION;
 pub use transcript_replay::{Candidate, TranscriptReplay};
 pub use validator::{LfmViolation, validate};
@@ -153,11 +150,6 @@ mod levels_probe;
 #[cfg(all(test, feature = "parallel"))]
 mod levels_tests;
 
-#[cfg(test)]
-mod p1w16_machine_tests;
-
-#[cfg(test)]
-mod p1w16_socket_tests;
 #[cfg(test)]
 mod preprocessed_tests;
 #[cfg(all(test, feature = "parallel"))]

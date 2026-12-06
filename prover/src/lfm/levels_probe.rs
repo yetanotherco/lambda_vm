@@ -184,8 +184,8 @@ fn rtp_a_level_sized_lean_program_on_the_card() {
             if !prove_it {
                 for run in 0..=runs {
                     let t = Instant::now();
-                    let execution = super::executor::execute(&program, &arenas, &HASHER)
-                        .expect("the program executes");
+                    let execution =
+                        super::executor::execute(&program, &arenas).expect("the program executes");
                     let execute = t.elapsed().as_secs_f64();
                     let t = Instant::now();
                     let filled = super::proof::lfm_fill_executed_under(
@@ -241,8 +241,8 @@ fn rtp_a_level_sized_lean_program_on_the_card() {
             );
             for run in 0..=runs {
                 let t = Instant::now();
-                let execution = super::executor::execute(&program, &arenas, &HASHER)
-                    .expect("the program executes");
+                let execution =
+                    super::executor::execute(&program, &arenas).expect("the program executes");
                 let execute = t.elapsed().as_secs_f64();
                 let t = Instant::now();
                 let filled = super::proof::lfm_fill_executed_under(

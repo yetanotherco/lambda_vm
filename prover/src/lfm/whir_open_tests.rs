@@ -24,9 +24,6 @@ use super::word::{LfmWord, ext_word};
 type F = GoldilocksField;
 type E = GoldilocksExtension;
 
-/// The executor's socket; a BLAKE3 leg has no socket row.
-const SOCKET: super::hash::HasherKind = crate::hash_pin::LEVELS_HASH_SOCKET;
-
 fn builder() -> LfmBuilder {
     LfmBuilder::new().with_wrap_hash(WrapHash::Blake3)
 }
@@ -206,8 +203,7 @@ fn a_tampered_opening_cannot_execute() {
                 &honest_siblings,
                 honest_root,
                 index
-            )],
-            &SOCKET
+            )]
         )
         .is_ok(),
         "the untouched opening must execute, or the arm below proves nothing"
@@ -224,8 +220,7 @@ fn a_tampered_opening_cannot_execute() {
     assert!(
         execute(
             &program,
-            &[opening_arena(&values, &honest_siblings, honest_root, index)],
-            &SOCKET
+            &[opening_arena(&values, &honest_siblings, honest_root, index)]
         )
         .is_err(),
         "the machine must refuse a corrupted value"
@@ -246,8 +241,7 @@ fn a_tampered_opening_cannot_execute() {
                 &siblings_of(&forged),
                 honest_root,
                 index
-            )],
-            &SOCKET
+            )]
         )
         .is_err(),
         "the machine must refuse a corrupted sibling"
@@ -268,8 +262,7 @@ fn a_tampered_opening_cannot_execute() {
                 &honest_siblings,
                 &wrong_root,
                 index
-            )],
-            &SOCKET
+            )]
         )
         .is_err(),
         "the machine must refuse a wrong root"
@@ -291,8 +284,7 @@ fn a_tampered_opening_cannot_execute() {
                 &honest_siblings,
                 honest_root,
                 elsewhere
-            )],
-            &SOCKET
+            )]
         )
         .is_err(),
         "the machine must refuse an opening claimed at the wrong index"
@@ -335,12 +327,7 @@ fn the_leaf_pins_a_hinted_base_value_to_its_low_lane() {
 
     let honest: Vec<LfmWord> = opening.values.iter().copied().map(base_word).collect();
     assert!(
-        execute(
-            &program,
-            &[opening_arena(&honest, &siblings, &root, index)],
-            &SOCKET
-        )
-        .is_ok(),
+        execute(&program, &[opening_arena(&honest, &siblings, &root, index)]).is_ok(),
         "the control must execute, or the refusal below is a refusal of nothing"
     );
 
@@ -349,7 +336,6 @@ fn the_leaf_pins_a_hinted_base_value_to_its_low_lane() {
     let refusal = execute(
         &program,
         &[opening_arena(&smuggled, &siblings, &root, index)],
-        &SOCKET,
     )
     .expect_err(
         "a base opening value with a nonzero lane 1 must have no execution: the leaf's \
@@ -470,12 +456,8 @@ fn the_cap_mux_selects_every_index() {
         let all: Vec<usize> = (0..64).collect();
         let (openings, cap) = open_capped(&commitment, c, &all);
         let program = capped_program(depth, c, all.len());
-        execute(
-            &program,
-            &[capped_arena(&commitment, c, &openings, &cap)],
-            &SOCKET,
-        )
-        .unwrap_or_else(|e| panic!("c={c}: the machine refused honest capped openings: {e:?}"));
+        execute(&program, &[capped_arena(&commitment, c, &openings, &cap)])
+            .unwrap_or_else(|e| panic!("c={c}: the machine refused honest capped openings: {e:?}"));
 
         // Right leaf and path, claimed in another subtree.
         let (index, opening) = &openings[5];
@@ -499,12 +481,7 @@ fn the_cap_mux_selects_every_index() {
         let program = capped_program(depth, c, 1);
         let forged = vec![(elsewhere, opening.clone())];
         assert!(
-            execute(
-                &program,
-                &[capped_arena(&commitment, c, &forged, &cap)],
-                &SOCKET
-            )
-            .is_err(),
+            execute(&program, &[capped_arena(&commitment, c, &forged, &cap)]).is_err(),
             "c={c}: the machine must refuse the wrong subtree"
         );
     }
@@ -524,14 +501,14 @@ fn a_tampered_cap_word_cannot_execute() {
     let program = capped_program(depth, c, 2);
     let honest = capped_arena(&commitment, c, &openings, &cap);
     assert!(
-        execute(&program, std::slice::from_ref(&honest), &SOCKET).is_ok(),
+        execute(&program, std::slice::from_ref(&honest)).is_ok(),
         "the untouched arena must execute, or the arm proves nothing"
     );
     for node in [5usize, 0] {
         let mut forged = honest.clone();
         forged[2 * node + 1][1] += FE::one();
         assert!(
-            execute(&program, &[forged], &SOCKET).is_err(),
+            execute(&program, &[forged]).is_err(),
             "cap word {node} tampered: the machine must refuse"
         );
     }

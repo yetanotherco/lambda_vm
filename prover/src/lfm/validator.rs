@@ -45,16 +45,6 @@ pub enum LfmViolation {
         expected: u64,
         found: u64,
     },
-    /// Check 4 — a `Compress` row whose spare output slots are not the
-    /// documented placeholders.
-    ///
-    /// `Instr::writes()` reports only `outs[0]` for `Compress` (`instr.rs`),
-    /// so checks 1 and 4 never see slots 1–2 — but `emit_column_groups` copies
-    /// them into the committed group unconditionally and `chips::hash` sends
-    /// all three slots. `instr.rs`'s field conventions call them "`Addr(0)`
-    /// placeholders with `mults` fixed to 0"; this is what makes that a rule
-    /// rather than a comment.
-    CompressSlotNotPlaceholder { instr: usize },
     /// Check 5 — opcode selectors not one-hot / flags not boolean on a real row.
     NonOneHotSelector { chip: &'static str, row: usize },
     /// Check 6 — nonzero data beyond the program length.
@@ -245,16 +235,15 @@ fn check_multiplicities_with(program: &LfmProgram, dense: bool) -> Result<(), Lf
         Ok(())
     };
     let mut check = check;
-    for (idx, instr) in program.instrs.iter().enumerate() {
-        check_instr_multiplicities(idx, instr, &mut check)?;
+    for instr in &program.instrs {
+        check_instr_multiplicities(instr, &mut check)?;
     }
     Ok(())
 }
 
-/// Check 4 on one instruction (`instrs[idx]`): `check` on each written cell
-/// and its multiplicity, and a one-output hash row's spare slots.
+/// Check 4 on one instruction: `check` on each written cell and its
+/// multiplicity.
 pub(crate) fn check_instr_multiplicities(
-    idx: usize,
     instr: &Instr,
     check: &mut impl FnMut(Addr, u64) -> Result<(), LfmViolation>,
 ) -> Result<(), LfmViolation> {
@@ -287,35 +276,6 @@ pub(crate) fn check_instr_multiplicities(
             }
             for (addr, mult) in halves.iter().flatten() {
                 check(*addr, *mult)?;
-            }
-        }
-        Instr::Hash {
-            mode,
-            ins,
-            outs,
-            mults,
-        } => {
-            let num_outs = mode.num_output_cells();
-            for i in 0..num_outs {
-                check(outs[i], mults[i])?;
-            }
-            // A one-output row's spare slots are outside `writes()` and so
-            // outside checks 1 and 4 — but they are inside the committed
-            // group and inside the bus. Pin them to the placeholders
-            // `instr.rs` documents, so "slot 0 only" is a checked property
-            // of the program and not a convention the emitter happens to
-            // follow.
-            if mode.num_output_cells() == 1
-                && (mults[1] != 0 || mults[2] != 0 || outs[1] != Addr(0) || outs[2] != Addr(0))
-            {
-                return Err(LfmViolation::CompressSlotNotPlaceholder { instr: idx });
-            }
-            // The same for the INPUT slots a mode does not read. A leaf row
-            // reads one cell, so its second and third slots reach the bus as
-            // addresses nothing receives; pinning them keeps "reads exactly
-            // `num_input_cells`" a checked property too.
-            if ins[mode.num_input_cells()..].iter().any(|a| *a != Addr(0)) {
-                return Err(LfmViolation::CompressSlotNotPlaceholder { instr: idx });
             }
         }
         Instr::Blake3(k) => {
@@ -380,7 +340,6 @@ fn check_groups(program: &LfmProgram) -> Result<(), LfmViolation> {
         ("LFM_XALU", &g.xalu),
         ("LFM_SELECT", &g.select),
         ("LFM_BITDEC", &g.bitdec),
-        ("LFM_HASH", &g.hash),
         ("LFM_BLAKE3", &g.blake3),
         ("LFM_LANES", &g.lanes),
         ("LFM_HINT", &g.hint),
@@ -422,7 +381,6 @@ pub(crate) fn check_group_shapes(
     chip_real("LFM_XALU", &g.xalu, counts.xalu)?;
     chip_real("LFM_SELECT", &g.select, counts.select)?;
     chip_real("LFM_BITDEC", &g.bitdec, counts.bitdec)?;
-    chip_real("LFM_HASH", &g.hash, counts.hash)?;
     chip_real("LFM_BLAKE3", &g.blake3, counts.blake3)?;
     chip_real("LFM_LANES", &g.lanes, counts.lanes)?;
     chip_real("LFM_HINT", &g.hint, counts.hint)?;
@@ -474,12 +432,6 @@ pub(crate) fn check_rows(
         layout::xalu::SEL_ADD,
         layout::xalu::NUM_SELECTORS,
     )?;
-    one_hot(
-        &g.hash,
-        "LFM_HASH",
-        layout::hash::MODE_C,
-        layout::hash::NUM_SELECTORS,
-    )?;
     one_hot(&g.lanes, "LFM_LANES", layout::lanes::MODE_PACK, 2)?;
     // `LFM_BLAKE3` has ONE mode, so its is-real flag is a flag rather than a
     // one-hot run — the same shape `LFM_SELECT` and `LFM_BITDEC` have. The AIR
@@ -526,7 +478,6 @@ pub(crate) fn mult_bound_of_rows(rows: &[usize; super::compiler::NUM_CHIPS]) -> 
         (chip::XALU, 3),                                 // A, B, C
         (chip::SELECT, 3),                               // BIT, IN_L, IN_R
         (chip::BITDEC, 1),                               // IN
-        (chip::HASH, 3),                                 // IN0..IN2
         (chip::BLAKE3, layout::blake3::IN_WORDS as u64), // h | m | params
         (chip::LANES, 5),  // the word (Unpack) or the four lanes (Pack)
         (chip::HINT, 0),   // reads nothing
@@ -553,7 +504,7 @@ pub(crate) fn mult_bound_of_rows(rows: &[usize; super::compiler::NUM_CHIPS]) -> 
 /// pinned to `{0,1}` on real rows by check 5 and to 0 on padding rows by
 /// check 6 — the send gates listed here are the only unbounded ones.
 pub(crate) fn mult_columns(g: &LfmColumnGroups) -> Vec<(&'static str, &ColumnGroup, Vec<usize>)> {
-    use layout::{balu, bitdec, blake3, const_, hash, hint, lanes, select, xalu};
+    use layout::{balu, bitdec, blake3, const_, hint, lanes, select, xalu};
     vec![
         ("LFM_CONST", &g.const_, vec![const_::MULT]),
         ("LFM_BALU", &g.balu, vec![balu::MULT]),
@@ -573,11 +524,6 @@ pub(crate) fn mult_columns(g: &LfmColumnGroups) -> Vec<(&'static str, &ColumnGro
                 .map(bitdec::bit_mult)
                 .chain([bitdec::HALF0_MULT, bitdec::HALF1_MULT])
                 .collect(),
-        ),
-        (
-            "LFM_HASH",
-            &g.hash,
-            vec![hash::MULT0, hash::MULT1, hash::MULT2],
         ),
         (
             "LFM_BLAKE3",
@@ -768,7 +714,6 @@ pub(crate) struct PartitionCounts {
     xalu: usize,
     select: usize,
     bitdec: usize,
-    hash: usize,
     blake3: usize,
     lanes: usize,
     hint: usize,
@@ -787,7 +732,6 @@ fn partition_counts(instrs: &[Instr]) -> PartitionCounts {
         xalu: 0,
         select: 0,
         bitdec: 0,
-        hash: 0,
         blake3: 0,
         lanes: 0,
         hint: 0,
@@ -804,7 +748,6 @@ fn partition_counts(instrs: &[Instr]) -> PartitionCounts {
             Instr::ExtAlu { .. } => c.xalu += 1,
             Instr::Select { .. } => c.select += 1,
             Instr::BitDec { .. } => c.bitdec += 1,
-            Instr::Hash { .. } => c.hash += 1,
             Instr::Blake3(_) => c.blake3 += 1,
             Instr::B3l(_) => c.b3l += 1,
             Instr::Mux { .. } => c.mux += 1,

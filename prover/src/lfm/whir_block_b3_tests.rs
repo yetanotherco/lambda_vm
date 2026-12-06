@@ -95,13 +95,9 @@ fn run_leaf<L: crate::block_whir::LocalPart>(
         vec![arenas[0].len() as u32],
         "the leaf hints exactly the words its arena holds"
     );
-    execute(
-        &program,
-        &arenas,
-        &program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
-    )
-    .map(|e| e.public_words.iter().map(|(_, w)| *w).collect())
-    .map_err(|e| format!("{e:?}"))
+    execute(&program, &arenas)
+        .map(|e| e.public_words.iter().map(|(_, w)| *w).collect())
+        .map_err(|e| format!("{e:?}"))
 }
 
 /// The BLAKE3 rows a program emits, by chip: `(lean, LFM_BLAKE3, any other
@@ -112,7 +108,6 @@ fn hash_rows(program: &LfmProgram) -> (usize, usize, usize) {
         match instr {
             Instr::B3l(_) => out.0 += 1,
             Instr::Blake3(_) => out.1 += 1,
-            Instr::Hash { .. } => out.2 += 1,
             _ => {}
         }
     }
@@ -444,10 +439,7 @@ fn blake3_level0_census_on_a_real_block() {
         let (leaf_b3l, blake3, other) = hash_rows(&program);
         let b3l = loads[g].accel;
         assert_eq!((blake3, other), (0, 0), "group {g}: lean rows only");
-        let chips = super::airs::lfm_chip_census_with_hasher(
-            &program,
-            program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
-        );
+        let chips = super::airs::lfm_chip_census(&program);
         // The leaf's one-output selects are LEAN_MUX rows (a lean table, outside
         // the chip census): their cells belong to the field side too.
         let muxes = super::whir_b3_tests::lean_mux_cells(&program);
@@ -578,12 +570,7 @@ fn leaf_refuses<L: crate::block_whir::LocalPart>(
     let program = plan.leaf_program(k).expect("the leaf emits");
     match block_leaf_arena(plan, proof, k) {
         Err(_) => true,
-        Ok(arenas) => execute(
-            &program,
-            &arenas,
-            &program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
-        )
-        .is_err(),
+        Ok(arenas) => execute(&program, &arenas).is_err(),
     }
 }
 

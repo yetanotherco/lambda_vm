@@ -38,85 +38,6 @@ pub enum ExtOp {
     MulBase,
 }
 
-/// The four hash-chiplet modes. `Compress`: two digest cells → one digest
-/// cell. `Transcript`: the same shape in the Fiat–Shamir domain. `Leaf`: one
-/// cell of four FIELD ELEMENTS → one digest cell. `Permute`: three state cells
-/// → three state cells.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HashMode {
-    Compress,
-    /// One step of the Fiat–Shamir transcript chain.
-    ///
-    /// Structurally identical to [`HashMode::Compress`] — two cells in, one
-    /// cell out, same socket, same columns — and DIFFERENT in exactly one
-    /// thing: the hash domain. Under BLAKE3 the row's domain tag is the
-    /// message word immediately after the lanes (`m[12]` at the RATE-4 lane
-    /// count), selected by the preprocessed mode columns, so a
-    /// transcript step cannot be replayed as a Merkle parent or the reverse.
-    /// Hashers with a single domain (`Test`, `Poseidon`) compute the same
-    /// function in both modes; the separation is a property of the hasher, not
-    /// of the machine.
-    Transcript,
-    /// A Merkle LEAF over four arbitrary field elements.
-    ///
-    /// **This mode implies felt-input semantics**, by decision rather than by
-    /// inference. The other modes read both their input cells as digests — four
-    /// `u32` lanes each; this one reads its FIRST cell that way, as a chaining
-    /// accumulator, and its SECOND as four Goldilocks elements, splitting each
-    /// into a checked `lo`/`hi` `u32` pair so eight halves fill the message
-    /// lanes above the accumulator. That is what lets FRI data — LDE evaluations
-    /// and folded extension elements, none of them `u32` — reach a hash whose
-    /// inputs must be `u32`, and it absorbs four felts per compression because
-    /// the chaining rides in the message rather than in a separate fold.
-    ///
-    /// It is also what retires obligation O5 — **under a hasher that separates
-    /// the domains.** BLAKE3 does: a leaf is `BLAKE3(…‖"LFML")` and a parent is
-    /// `BLAKE3(…‖"LFMC")`, so an internal node cannot be replayed as a leaf
-    /// whatever the tree's shape, where before that rested on every eDSL circuit
-    /// being fixed-depth — true, but enforced by nothing.
-    ///
-    /// ⚠ The mode is a machine-level shape, not a guarantee. A single-domain
-    /// hasher computes the same function in both modes, so under `Test` and
-    /// `Poseidon` O5 still rests on fixed depth exactly as it did before. The
-    /// separation is a property of the HASHER; see `LfmHasher::leaf_out`.
-    Leaf,
-    Permute,
-}
-
-impl HashMode {
-    /// Match the shared two-input, one-output shape of Compress and Transcript. Each keeps its own
-    /// domain.
-    pub const fn is_two_to_one(self) -> bool {
-        matches!(self, HashMode::Compress | HashMode::Transcript)
-    }
-
-    /// Input cells this mode reads from memory: 2 or 3.
-    ///
-    /// The `LFM_HASH` bus receives are gated by exactly this, so a mode that
-    /// reads fewer cells must not receive the ones it does not read — a row
-    /// receiving a cell it never reads would claim a memory read it never makes.
-    ///
-    /// A `Leaf` reads TWO: its chaining accumulator, then the four felts it
-    /// absorbs. It read one until the leaf RATE put the accumulator in the
-    /// message rather than in a separate `"LFMC"` fold (COMMIT.md §1.2), which
-    /// is what took leaf absorption from 2 felts per compression to 4.
-    pub const fn num_input_cells(self) -> usize {
-        match self {
-            HashMode::Compress | HashMode::Transcript | HashMode::Leaf => 2,
-            HashMode::Permute => 3,
-        }
-    }
-
-    /// Output cells this mode writes: 1 for every hashing mode, 3 for a
-    /// permutation.
-    pub const fn num_output_cells(self) -> usize {
-        match self {
-            HashMode::Permute => 3,
-            _ => 1,
-        }
-    }
-}
-
 /// Operands of an [`Instr::Blake3`]: 7 words of `u32` input in, 4 words of
 /// compression output out, plus each output's static read count.
 ///
@@ -223,10 +144,6 @@ pub struct CapTableOperands {
 /// - `c` on the ALU ops is meaningful iff the op is `MulAdd` (and is emitted
 ///   as address 0 otherwise — the corresponding bus receive is gated by the
 ///   `MulAdd` selector, so the placeholder is never read).
-/// - `Hash` uses `ins[..num_input_cells()]` and `outs[..num_output_cells()]`
-///   only — 2/1 for `Compress` and `Transcript`, 1/1 for `Leaf`, 3/3 for
-///   `Permute`; the remaining slots are `Addr(0)` placeholders with `mults`
-///   fixed to 0, and the validator checks both ends.
 /// - `BitDec.bits` lists, low-to-high from bit 0, exactly the bit cells the
 ///   program consumes; bits beyond `bits.len()` exist as constrained witness
 ///   columns but get no memory cell.
@@ -302,12 +219,6 @@ pub enum Instr {
         /// so they cost no extra row and no ALU work.
         halves: Option<[(Addr, u64); 2]>,
     },
-    Hash {
-        mode: HashMode,
-        ins: [Addr; 3],
-        outs: [Addr; 3],
-        mults: [u64; 3],
-    },
     Hint {
         arena: ArenaId,
         index: u32,
@@ -376,9 +287,6 @@ impl Instr {
                 out.extend(bits.iter().map(|(a, _)| *a));
                 out.extend(halves.iter().flat_map(|hs| hs.iter().map(|(a, _)| *a)));
             }
-            Instr::Hash { mode, outs, .. } => {
-                out.extend_from_slice(&outs[..mode.num_output_cells()])
-            }
             Instr::B3l(k) => {
                 out.extend_from_slice(&k.outs);
                 if let Some(rev) = &k.rev {
@@ -429,7 +337,6 @@ impl Instr {
                 out.push(*handle);
                 out.push(*index);
             }
-            Instr::Hash { mode, ins, .. } => out.extend_from_slice(&ins[..mode.num_input_cells()]),
             Instr::Pack { lanes, .. } => out.extend_from_slice(lanes),
             Instr::Unpack { input, .. } => out.push(*input),
             // Every input word is read on every row: the chip has one mode, so

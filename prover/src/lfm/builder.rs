@@ -14,7 +14,7 @@ use math::field::traits::IsPrimeField;
 use crate::tables::types::{FE, FEE, GoldilocksField};
 
 use super::edsl::WrapHash;
-use super::instr::{Addr, ArenaId, BaseOp, ExtOp, HashMode, Instr};
+use super::instr::{Addr, ArenaId, BaseOp, ExtOp, Instr};
 use super::layout;
 use super::word::{LfmWord, base_word, ext_word};
 
@@ -90,7 +90,7 @@ impl Bit {
 }
 
 impl Cell {
-    /// Reinterpret as a digest cell (e.g. hint words feeding `compress`).
+    /// Reinterpret as a digest cell.
     pub fn as_digest(&self) -> DigestVal {
         DigestVal(self.0)
     }
@@ -551,63 +551,6 @@ impl LfmBuilder {
             halves: Some(halves),
         });
         [Felt(halves[0].0), Felt(halves[1].0)]
-    }
-
-    // ---- hash ----
-
-    /// Two digest cells → one digest cell.
-    pub fn compress(&mut self, a: DigestVal, b: DigestVal) -> DigestVal {
-        self.two_to_one(HashMode::Compress, a, b)
-    }
-
-    /// Absorb a felt cell into the leaf accumulator. Checked `u32` halves let a lane-restricted
-    /// hash accept all canonical Goldilocks values.
-    pub fn leaf(&mut self, acc: DigestVal, felts: Cell) -> DigestVal {
-        self.read(acc.0);
-        self.read(felts.0);
-        let out = self.alloc();
-        self.push_instr(Instr::Hash {
-            mode: HashMode::Leaf,
-            ins: [acc.0, felts.0, Addr(0)],
-            outs: [out, Addr(0), Addr(0)],
-            mults: [0, 0, 0],
-        });
-        DigestVal(out)
-    }
-
-    /// Emit a transcript step through the shared hash socket. Its preprocessed selector supplies
-    /// domain separation from a Merkle parent.
-    pub fn transcript_step(&mut self, a: DigestVal, b: DigestVal) -> DigestVal {
-        self.two_to_one(HashMode::Transcript, a, b)
-    }
-
-    fn two_to_one(&mut self, mode: HashMode, a: DigestVal, b: DigestVal) -> DigestVal {
-        debug_assert!(mode.is_two_to_one());
-        self.read(a.0);
-        self.read(b.0);
-        let out = self.alloc();
-        self.push_instr(Instr::Hash {
-            mode,
-            ins: [a.0, b.0, Addr(0)],
-            outs: [out, Addr(0), Addr(0)],
-            mults: [0, 0, 0],
-        });
-        DigestVal(out)
-    }
-
-    /// Full three-cell state permutation.
-    pub fn permute(&mut self, state: [Cell; 3]) -> [Cell; 3] {
-        for c in &state {
-            self.read(c.0);
-        }
-        let outs = [self.alloc(), self.alloc(), self.alloc()];
-        self.push_instr(Instr::Hash {
-            mode: HashMode::Permute,
-            ins: [state[0].0, state[1].0, state[2].0],
-            outs,
-            mults: [0, 0, 0],
-        });
-        outs.map(Cell)
     }
 
     // ---- lane conversion (LFM_LANES) ----

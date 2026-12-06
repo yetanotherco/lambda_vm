@@ -4826,20 +4826,13 @@ fn no_other_table_or_program_uses_the_word_buses() {
     assert!(!on_word_buses(&global_memory::bus_interactions(0)));
     let opts = ProofOptions::default_test_options();
     use crate::lfm::airs::ChipSet;
-    use crate::lfm::hash::HasherKind;
-    for hasher in [
-        HasherKind::Test,
-        HasherKind::Blake3,
-        HasherKind::Poseidon1W16,
-    ] {
-        let airs = crate::lfm::wlfm::whir_lfm_airs(hasher, ChipSet::FULL, 2, &opts);
-        for air in airs.air_refs() {
-            assert!(
-                !on_word_buses(air.bus_interactions()),
-                "{hasher:?}: {} touches a word bus",
-                air.name()
-            );
-        }
+    let airs = crate::lfm::wlfm::whir_lfm_airs(ChipSet::FULL, &opts);
+    for air in airs.air_refs() {
+        assert!(
+            !on_word_buses(air.bus_interactions()),
+            "{} touches a word bus",
+            air.name()
+        );
     }
 }
 

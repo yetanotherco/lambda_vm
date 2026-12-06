@@ -3,165 +3,12 @@
 //! loop-shaped reaches the machine; shapes (path depths, query counts,
 //! domain parameters) are compile-time constants of the emitted program.
 //!
-//! The Fiat–Shamir transcript here is the machine side of the protocol loop and
-//! is mirrored bit-exactly by `fixture::HostSponge`. Since option B1 it is a
-//! **compress chain**, specified in
-//! `thoughts/shared/lfm-real-hash/transcript-spec/`; see [`SpongeVar`].
+//! Every hash here is BLAKE3: Merkle leaves, parents and walks over
+//! [`WrapDigest`]s, and the byte transcript in `transcript_replay`.
 
 use crate::tables::types::FE;
 
-use super::builder::{Bit, Cell, DigestVal, Ext, Felt, LfmBuilder};
-
-/// The advance marker `"SQZ0"`, read as one little-endian `u32`.
-///
-/// Lane 0 of the constant cell a squeeze advances with. It distinguishes an
-/// advance operand from an absorbed digest as **defence in depth only** — the
-/// load-bearing absorb/squeeze separation is that the operation sequence is a
-/// compile-time constant of the program (see [`SpongeVar`]).
-pub const SQUEEZE_MARK: u32 = u32::from_le_bytes(*b"SQZ0");
-
-/// The Fiat–Shamir transcript over `LFM_HASH`: a **compress chain**, state = 1
-/// cell.
-///
-/// ```text
-/// absorb(c)        state ← T(state, c)                       1 step
-/// absorb2(c0, c1)  state ← T(T(state, c0), c1)               2 steps
-/// squeeze()        out = state ; state ← T(state, SQ(i))     1 step
-/// ```
-///
-/// where `T` is one `LFM_HASH` two-to-one step in the TRANSCRIPT domain
-/// ([`LfmBuilder::transcript_step`]) and `SQ(i) = [SQUEEZE_MARK, i, 0, 0]`.
-/// Squeeze outputs BEFORE advancing.
-///
-/// # Why a chain and not a sponge
-///
-/// This replaced an overwrite-rate duplex over a 3-cell permutation (option B1,
-/// ratified 2026-08-11). A chain over a collision-resistant compression is the
-/// textbook Fiat–Shamir transcript and needs no assumption beyond the one the
-/// hash already carries — no T-sponge theorem, no capacity argument. It needs no
-/// *permutation* either, which is what lets the machine's real hash have a
-/// compress socket and no permute socket at all. Being public-coin is what makes
-/// this legitimate: every absorbed value is a public commitment and every
-/// squeezed value a public challenge, so there is no secret for a capacity to
-/// protect.
-///
-/// The state is one cell = 128 bits, so ~**64-bit collision resistance** by the
-/// birthday bound. That is `HASH_DIGEST_FELTS = 4` speaking, not this
-/// construction: the digest already had that bound.
-///
-/// # Why the squeeze counter, and why it is free
-///
-/// The eDSL fully unrolls, so `i` is a compile-time constant and `SQ(i)` is a
-/// program constant pinned by `program_id` — a constant cell was going to be
-/// emitted either way, and this one carries a counter. What it buys: without it
-/// a run of consecutive squeezes iterates ONE fixed public non-injective map,
-/// whose functional graph an adversary can precompute — the structure the
-/// FSE-2014 T-sponge attacks on GLUON-64 exploit. With it every step is a
-/// different map and no single functional graph exists.
-///
-/// ⚠ **Squeeze runs still lose entropy, and the bound scales with the query
-/// count.** A run of `k` consecutive squeezes shrinks the reachable state by
-/// `−log₂ α_k` bits, `α_k ~ 2/k`: 1.7 bits at `k = 4`, 7 at `k = 256`, 15 at
-/// `k = 2^16`. The counter does not change those numbers (composing distinct
-/// random maps obeys the same recursion) — it removes the attack structure. The
-/// FRI query loop squeezes once per query with no absorb between, so **its run
-/// length IS the query count**. A program whose runs exceed `k = 2^16` must
-/// revisit the analysis in the transcript spec §4.2; below that the 64-bit
-/// collision bound above dominates and this changes nothing.
-#[derive(Clone, Copy, Debug)]
-pub struct SpongeVar {
-    state: Cell,
-    /// The next squeeze's index — host-side bookkeeping, so it appears in the
-    /// program only as the constant it selects.
-    squeeze_index: u32,
-}
-
-impl SpongeVar {
-    pub fn new(b: &mut LfmBuilder) -> Self {
-        SpongeVar {
-            state: b.felt_const(FE::zero()).as_cell(),
-            squeeze_index: 0,
-        }
-    }
-
-    /// Absorb one cell: one transcript step against the current state.
-    pub fn absorb(&mut self, b: &mut LfmBuilder, c: Cell) {
-        self.state = b
-            .transcript_step(self.state.as_digest(), c.as_digest())
-            .as_cell();
-    }
-
-    /// Absorb a cell of four arbitrary FIELD ELEMENTS.
-    ///
-    /// Data enters the transcript the same way it enters a Merkle tree: through
-    /// the LEAF encoding. The cell is hashed to a digest in the `"LFML"` domain
-    /// and that digest is absorbed, so the chain binds the data up to the leaf
-    /// hash's collision resistance.
-    ///
-    /// ⚠ **Use this for DATA and [`SpongeVar::absorb`] for DIGESTS.** Absorbing
-    /// raw field elements would hand the socket lanes that are not `u32`, which
-    /// under the machine's real hash is not a preference but an unprovable row
-    /// (obligation O1). A transcript that absorbs commitments needs `absorb`; one
-    /// that absorbs polynomial coefficients, evaluations or any other field data
-    /// needs this.
-    pub fn absorb_felts(&mut self, b: &mut LfmBuilder, c: Cell) {
-        let acc = leaf_chain_start(b);
-        let d = b.leaf(acc, c);
-        self.absorb(b, d.as_cell());
-    }
-
-    /// Absorb two cells, in order. Two steps, not one: the chain takes one
-    /// operand per step, and the ORDER is what the transcript binds.
-    pub fn absorb2(&mut self, b: &mut LfmBuilder, c0: Cell, c1: Cell) {
-        self.absorb(b, c0);
-        self.absorb(b, c1);
-    }
-
-    /// The chain's state cell as it stands, WITHOUT advancing.
-    ///
-    /// Observation only: nothing here absorbs or squeezes, so a later step sees
-    /// the state this returned. That is the same contract
-    /// `DefaultTranscript::state` has on the byte side, where production
-    /// finalizes a CLONE of the hasher rather than the hasher.
-    pub fn state(&self) -> Cell {
-        self.state
-    }
-
-    /// Squeeze one cell: the current state, then advance past it with `SQ(i)`.
-    ///
-    /// Output-then-advance rather than advance-then-output, so no squeezed
-    /// value is ever the state a later step absorbs into.
-    pub fn squeeze_cell(&mut self, b: &mut LfmBuilder) -> Cell {
-        let out = self.state;
-        // `SQ(i)`, interned like every other program constant — one `LFM_CONST`
-        // row per distinct squeeze index, and nothing else.
-        let sq = b.digest_const([
-            FE::from(u64::from(SQUEEZE_MARK)),
-            FE::from(u64::from(self.squeeze_index)),
-            FE::zero(),
-            FE::zero(),
-        ]);
-        self.state = b.transcript_step(self.state.as_digest(), sq).as_cell();
-        self.squeeze_index += 1;
-        out
-    }
-
-    /// Squeeze an ext challenge: lanes 0–2 of a squeezed cell.
-    pub fn squeeze_ext(&mut self, b: &mut LfmBuilder) -> Ext {
-        let c = self.squeeze_cell(b);
-        let [l0, l1, l2, _] = b.unpack(c);
-        b.pack_ext(l0, l1, l2)
-    }
-
-    /// Squeeze `nbits` index bits: the canonical bit decomposition of lane 0
-    /// of a squeezed cell (masking to a power-of-two bound, so no rejection
-    /// loop — the convention the RV64 verifier's query sampling already uses).
-    pub fn squeeze_bits(&mut self, b: &mut LfmBuilder, nbits: usize) -> Vec<Bit> {
-        let c = self.squeeze_cell(b);
-        let [l0, _, _, _] = b.unpack(c);
-        b.bit_dec(l0, nbits)
-    }
-}
+use super::builder::{Bit, Cell, Ext, Felt, LfmBuilder};
 
 /// Arena words one commitment DIGEST occupies: two, a byte hash's 32 bytes.
 /// The single definition of that stride.
@@ -176,68 +23,6 @@ pub fn hint_digest(b: &mut LfmBuilder, arena: super::instr::ArenaId, base: u32) 
         .map(|i| b.hint_word(arena, base + i))
         .collect();
     WrapDigest::from_cells(&cells)
-}
-
-/// Where a leaf chain starts: the zero cell.
-///
-/// ⚠ **This is a chain START, not a shape HEADER.** COMMIT.md §1.3 opens the
-/// chain at `[LEAF_MARK, num_cols, kind, rows_per_leaf]` so that the leaf's
-/// width and element kind are bound *inside* the hash — the whole point of that
-/// construction. Nothing here has a width to bind: these leaves are fixed-shape
-/// by the program that builds them, exactly as they were before the chain
-/// existed. The commitment layer that hashes arbitrary-width openings supplies
-/// the header instead of this, and it must, or its leaves bind no shape.
-///
-/// Interned like every other program constant, so a program's whole leaf traffic
-/// costs one `LFM_CONST` row for this.
-pub fn leaf_chain_start(b: &mut LfmBuilder) -> DigestVal {
-    b.digest_const([FE::zero(); 4])
-}
-
-/// The Merkle LEAF digest of a pair of data cells — eight field elements.
-///
-/// **Two compressions, and the shape is the point:** the cells are absorbed in
-/// order into one `"LFML"` chain, four felts per hash, each step chaining the
-/// last. So a leaf's *data* never enters a compress as a digest, and a parent
-/// never enters as data — which is what makes an internal node un-replayable as
-/// a leaf regardless of the tree's depth (obligation O5, discharged by the tag
-/// rather than by fixed depth).
-///
-/// It cost THREE while the accumulator was not in the message: each cell hashed
-/// to its own leaf digest and an `"LFMC"` parent folded the two. Absorbing and
-/// chaining in the same compression is what took leaf absorption from 2 felts
-/// per hash to 4 (COMMIT.md §1.4.1), and leaf absorption is ~70% of a recursion
-/// tower node's bill. The chain binds the cells' ORDER for free, where the fold
-/// bound it through the parent's operand order.
-///
-/// Before either, this was `compress(cell0, cell1)` — one compression that
-/// treated arbitrary field elements as if they were `u32` digest lanes. Under a
-/// hash whose lanes must BE `u32` that is not merely undesirable, it is
-/// unprovable, which is why FRI data could not be hashed at all before the leaf
-/// mode existed.
-pub fn leaf_hash_pair(b: &mut LfmBuilder, c0: Cell, c1: Cell) -> DigestVal {
-    let acc = leaf_chain_start(b);
-    let d0 = b.leaf(acc, c0);
-    b.leaf(d0, c1)
-}
-
-/// Walk one Merkle authentication path. `bits` are the leaf-index bits
-/// low-to-high (level 0 first): bit = 0 ⇒ the current node is the LEFT
-/// child. Sibling digests come as (arena-hinted) cells; every hinted value
-/// ends up inside a `compress`, which is what authenticates it.
-pub fn merkle_walk(
-    b: &mut LfmBuilder,
-    leaf: DigestVal,
-    bits: &[Bit],
-    siblings: &[Cell],
-) -> DigestVal {
-    assert_eq!(bits.len(), siblings.len(), "one sibling per level");
-    let mut current = leaf;
-    for (bit, sibling) in bits.iter().zip(siblings) {
-        let (left, right) = b.select(*bit, current.as_cell(), *sibling);
-        current = b.compress(left.as_digest(), right.as_digest());
-    }
-    current
 }
 
 // ===================== production BLAKE3 Merkle =====================
@@ -478,10 +263,6 @@ impl WrapHash {
     /// A loop over the siblings it is given, with no arity or height assumption
     /// beyond the one-sibling-per-level assert — deliberately, so a batched path
     /// that injects at mixed heights extends this rather than replacing it.
-    ///
-    /// Not interchangeable with [`merkle_walk`], which compresses with
-    /// `LFM_HASH`/`TestPermutation`, the deliberately non-cryptographic
-    /// Milestone-C placeholder.
     pub fn merkle_walk(
         self,
         b: &mut LfmBuilder,

@@ -159,13 +159,9 @@ fn run_leaf(
         vec![arenas[0].len() as u32],
         "the leaf hints exactly the words its arena holds"
     );
-    execute(
-        &program,
-        &arenas,
-        &program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
-    )
-    .map(|e| e.public_words.iter().map(|(_, w)| *w).collect())
-    .map_err(|e| format!("{e:?}"))
+    execute(&program, &arenas)
+        .map(|e| e.public_words.iter().map(|(_, w)| *w).collect())
+        .map_err(|e| format!("{e:?}"))
 }
 
 fn leaves_words(plan: &WhirBlockPlan, proof: &BlockWhirProof) -> Vec<Vec<LfmWord>> {
@@ -416,7 +412,7 @@ fn a_zero_denominator_has_no_satisfying_assignment() {
             super::word::ext_word(&FEE::from(p)),
             super::word::ext_word(&FEE::from(q)),
         ];
-        execute(&program, &[words], &crate::hash_pin::LEVELS_HASH_SOCKET).map(|_| ())
+        execute(&program, &[words]).map(|_| ())
     };
     for inverse in [false, true] {
         assert!(run(7, 3, inverse).is_ok(), "inverse {inverse}: 7/3");
@@ -944,14 +940,10 @@ fn a_block_leaf_at_20_bits_refuses_a_block_ground_at_18() {
             arenas[0].len(),
             program.arena_schema.lens
         ),
-        Ok(arenas) => match execute(&program, &arenas, &socket) {
+        Ok(arenas) => match execute(&program, &arenas) {
             Err(e) => {
                 assert!(
-                    !matches!(
-                        e,
-                        super::executor::LfmExecError::HasherRejected(_)
-                            | super::executor::LfmExecError::Internal(_)
-                    ),
+                    !matches!(e, super::executor::LfmExecError::Internal(_)),
                     "the leaf at 20 refused for another reason than the proof: {e:?}"
                 );
                 format!("the execution: {e:?}")
@@ -999,7 +991,6 @@ fn a_block_leaf_at_one_blowup_refuses_a_block_at_the_other() {
         );
         let program =
             leaf_program_with(&wrong, 0, LeafChecks::ALL).expect("the leaf at the other blowup");
-        let socket = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
         let refusal = match block_leaf_arena(&wrong, &proof, 0) {
             Err(e) => format!("the arena: {e}"),
             Ok(arenas) if program.arena_schema.lens != vec![arenas[0].len() as u32] => format!(
@@ -1007,14 +998,10 @@ fn a_block_leaf_at_one_blowup_refuses_a_block_at_the_other() {
                 arenas[0].len(),
                 program.arena_schema.lens
             ),
-            Ok(arenas) => match execute(&program, &arenas, &socket) {
+            Ok(arenas) => match execute(&program, &arenas) {
                 Err(e) => {
                     assert!(
-                        !matches!(
-                            e,
-                            super::executor::LfmExecError::HasherRejected(_)
-                                | super::executor::LfmExecError::Internal(_)
-                        ),
+                        !matches!(e, super::executor::LfmExecError::Internal(_)),
                         "the leaf at blowup {other} refused for another reason than the \
                          proof: {e:?}"
                     );
@@ -1051,16 +1038,12 @@ pub(crate) fn front_draws_the_hosts_challenges(
     .remove(0);
     let draws = |fault: Fault| -> Vec<FEE> {
         let program = ood_faults::with(fault, || super::whir_block::front_program(&plan, g));
-        execute(
-            &program,
-            std::slice::from_ref(&arena),
-            &program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
-        )
-        .expect("the front executes")
-        .public_words
-        .iter()
-        .map(|(_, w)| ext_of(w))
-        .collect()
+        execute(&program, std::slice::from_ref(&arena))
+            .expect("the front executes")
+            .public_words
+            .iter()
+            .map(|(_, w)| ext_of(w))
+            .collect()
     };
     let machine = draws(Fault::None);
     let opts = ProofOptions::default_test_options();
@@ -1256,7 +1239,6 @@ fn an_indexed_blocks_leaves_at_one_blowup_refuse_a_block_at_the_other() {
         assert_ne!(wrong.id(), plan.id(), "another statement at blowup {other}");
         let program =
             leaf_program_with(&wrong, 0, LeafChecks::ALL).expect("the leaf at the other blowup");
-        let socket = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
         let refusal = match block_leaf_arena(&wrong, &proof, 0) {
             Err(e) => format!("the arena: {e}"),
             Ok(arenas) if program.arena_schema.lens != vec![arenas[0].len() as u32] => format!(
@@ -1264,14 +1246,10 @@ fn an_indexed_blocks_leaves_at_one_blowup_refuse_a_block_at_the_other() {
                 arenas[0].len(),
                 program.arena_schema.lens
             ),
-            Ok(arenas) => match execute(&program, &arenas, &socket) {
+            Ok(arenas) => match execute(&program, &arenas) {
                 Err(e) => {
                     assert!(
-                        !matches!(
-                            e,
-                            super::executor::LfmExecError::HasherRejected(_)
-                                | super::executor::LfmExecError::Internal(_)
-                        ),
+                        !matches!(e, super::executor::LfmExecError::Internal(_)),
                         "the leaf at blowup {other} refused for another reason than the \
                          proof: {e:?}"
                     );
@@ -1326,13 +1304,9 @@ fn a_leaf_of_one_group_opening_refuses_the_others_base() {
                     program.arena_schema.lens
                 ));
             }
-            execute(
-                &program,
-                &arenas,
-                &program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
-            )
-            .map(|_| ())
-            .map_err(|e| format!("{e:?}"))
+            execute(&program, &arenas)
+                .map(|_| ())
+                .map_err(|e| format!("{e:?}"))
         };
         // A hint builder that cannot read the other mode's openings may stop
         // by a panic rather than an error: the leaf has no arena either way.
@@ -1485,11 +1459,10 @@ fn indexed_leaves_execute_and_refuse_a_grouped_forgery(argue: ArgueFormat) {
     let (program, marks) = onechain_steps::record(|| {
         leaf_program_with(&plan, k, LeafChecks::ALL).expect("the leaf emits")
     });
-    let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
     let honest = block_leaf_arena(&plan, &proof, k).expect("the honest arena");
-    super::executor::execute_serial(&program, &honest, &hasher).expect("the honest leaf executes");
+    super::executor::execute_serial(&program, &honest).expect("the honest leaf executes");
     let forged_arena = block_leaf_arena(&plan, &forged, k).expect("the forged arena");
-    let error = super::executor::execute_serial(&program, &forged_arena, &hasher)
+    let error = super::executor::execute_serial(&program, &forged_arena)
         .expect_err("the leaf refuses the forgery");
     assert_eq!(
         onechain_steps::failed_at(&program, &marks, &error),
@@ -1626,11 +1599,10 @@ fn forged_prepared_chain(
     let (program, marks) = onechain_steps::record(|| {
         leaf_program_with(&plan, leaf, LeafChecks::ALL).expect("the leaf emits")
     });
-    let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
     let honest = block_leaf_arena(&plan, &proof, leaf).expect("the honest arena");
-    super::executor::execute_serial(&program, &honest, &hasher).expect("the honest leaf executes");
+    super::executor::execute_serial(&program, &honest).expect("the honest leaf executes");
     let forged_arena = block_leaf_arena(&plan, &forged, leaf).expect("the forged arena");
-    let error = super::executor::execute_serial(&program, &forged_arena, &hasher)
+    let error = super::executor::execute_serial(&program, &forged_arena)
         .expect_err("the leaf refuses the forgery");
     assert_eq!(
         onechain_steps::failed_at(&program, &marks, &error),

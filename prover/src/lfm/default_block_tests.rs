@@ -3279,9 +3279,6 @@ fn pieces_costs(
             width: super::compiler::emit_rows(&[], 0)
                 .into_array()
                 .map(|b| b.width),
-            hash_chunking: super::chunking::HashChunking::for_process(
-                pieces.totals[super::compiler::chip::HASH],
-            ),
         };
         let (tables, _, _) = super::wlfm::table_rows(&rows, super::wlfm::wlfm_chunk_log());
         let counts_of: Vec<usize> = {
@@ -3380,8 +3377,7 @@ fn level_1_runs<L: crate::block_whir::LocalPart>(
 ) -> Result<(), String> {
     let program = plan.closed_block_program()?;
     let arenas = super::whir_block::block_leaf_arena(plan, proof, 0)?;
-    let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
-    super::executor::execute(&program, &arenas, &hasher)
+    super::executor::execute(&program, &arenas)
         .map(|_| ())
         .map_err(|e| format!("{e:?}"))
 }

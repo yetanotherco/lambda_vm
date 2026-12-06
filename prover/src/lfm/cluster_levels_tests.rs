@@ -347,7 +347,7 @@ fn fixture() -> &'static Fixture {
 }
 
 fn leaf_words(program: &LfmProgram, arena: &[Vec<LfmWord>]) -> Vec<LfmWord> {
-    execute(program, arena, &crate::hash_pin::LEVELS_HASH_SOCKET)
+    execute(program, arena)
         .unwrap()
         .public_words
         .into_iter()
@@ -385,7 +385,7 @@ fn bindings(
         .collect();
     bind_and_publish_with(&mut b, &legs, layout, true, checks);
     let program = finish_program(b)?;
-    execute(&program, words, &crate::hash_pin::LEVELS_HASH_SOCKET)
+    execute(&program, words)
         .map(|e| e.public_words.into_iter().map(|(_, word)| word).collect())
         .map_err(|e| format!("{e:?}"))
 }
@@ -731,7 +731,7 @@ fn the_join_refuses_a_root_changed_in_another_leafs_group() {
         crate::lfm::proof_arena::commitment_words_for(&other.proof.roots[root], f.plan.wrap_hash());
     arena[0][2 * root..2 * root + 2].copy_from_slice(&replacement);
     let program = f.plan.leaf_program(leaf).unwrap();
-    assert!(execute(&program, &arena, &crate::hash_pin::LEVELS_HASH_SOCKET).is_err());
+    assert!(execute(&program, &arena).is_err());
 
     let other_plan = plan_for(&f.elf, other, Some(&f.map));
     let mut mixed = f.words.clone();
@@ -791,7 +791,7 @@ fn run_join(
         .zip(proofs)
         .map(|(child, proof)| wlfm_leg_arena(child, proof))
         .collect::<Result<Vec<_>, _>>()?;
-    execute(program, &arenas, &crate::hash_pin::LEVELS_HASH_SOCKET)
+    execute(program, &arenas)
         .map(|_| ())
         .map_err(|e| format!("{e:?}"))
 }
@@ -1678,7 +1678,6 @@ fn run_leaf(
     execute(
         &plan.leaf_program(leaf).unwrap(),
         &block_leaf_arena(plan, base, leaf).unwrap(),
-        &crate::hash_pin::LEVELS_HASH_SOCKET,
     )
     .map(drop)
 }
@@ -2469,7 +2468,7 @@ fn two_leaf_program_ids_are_pinned() {
             .map(|air| air.name().to_string())
             .collect();
         assert!(!names.iter().any(|n| n == "LFM_HASH"), "{names:?}");
-        assert!(!artifacts.chip_set.hash);
+        assert_eq!(artifacts.chip_set.as_tag(), 0b1100);
     }
 }
 

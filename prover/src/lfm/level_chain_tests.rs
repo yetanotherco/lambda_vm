@@ -118,7 +118,7 @@ fn tapped_prefill(program: &LfmProgram) -> (LfmExecution, super::b3l_tables::Lea
         len: words.len() as u32,
         group: 0,
     };
-    let mut ex = StreamedExecution::new_pieced_tapped(program, vec![piece], &HASHER, true)
+    let mut ex = StreamedExecution::new_pieced_tapped(program, vec![piece], true)
         .expect("a tapped pieced execution starts");
     let mut fill = LeanFillBeside::new(program);
     fill.feed(&ex.take_lean_tap());
@@ -283,8 +283,7 @@ fn the_fill_parts_at_once_are_the_fill_in_series() {
                     let (exec, lean) = tapped_prefill(&program);
                     (exec, Some(lean))
                 } else {
-                    let exec =
-                        execute(&program, std::slice::from_ref(&words), &HASHER).expect("executes");
+                    let exec = execute(&program, std::slice::from_ref(&words)).expect("executes");
                     (exec, None)
                 };
                 let filled = fill(&program, exec, hold_chips, lean, at_once);
@@ -335,7 +334,7 @@ fn the_fill_parts_at_once_without_lean_tables_are_the_fill_in_series() {
     );
     let words = arena();
     let [series, at_once] = [false, true].map(|at_once| {
-        let exec = execute(&program, std::slice::from_ref(&words), &HASHER).expect("executes");
+        let exec = execute(&program, std::slice::from_ref(&words)).expect("executes");
         let mut filled = fill(&program, exec, true, None, at_once);
         assert!(filled.b3l_mut().is_none(), "no lean tables");
         filled
@@ -355,7 +354,7 @@ fn a_failing_part_fails_the_fill_at_once_as_in_series() {
     let program = program(true);
     let words = arena();
     let message = |at_once: bool| -> String {
-        let mut exec = execute(&program, std::slice::from_ref(&words), &HASHER).expect("executes");
+        let mut exec = execute(&program, std::slice::from_ref(&words)).expect("executes");
         exec.records.mux.pop().expect("a mux record");
         let caller = std::thread::current().id();
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -886,16 +885,9 @@ fn tapped_compressions(program: &LfmProgram, order: &[usize], in_order: bool) ->
             }
         })
         .collect();
-    let mut ex = StreamedExecution::new_pieced_in_order(
-        program,
-        pieces.clone(),
-        &HASHER,
-        true,
-        true,
-        true,
-        in_order,
-    )
-    .expect("starts");
+    let mut ex =
+        StreamedExecution::new_pieced_in_order(program, pieces.clone(), true, true, true, in_order)
+            .expect("starts");
     let mut tapped = ex.take_lean_tap();
     for &i in order {
         let p = pieces[i];

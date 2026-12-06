@@ -5,7 +5,7 @@
 //! Preserve the admission checks across the split. Each piece checks unique writes, ordered
 //! operands, valid reads and hint bounds. Recount multiplicities after the select pass and verify
 //! row partition, selectors, tags and flags. The join checks address tiling, cross-piece reads and
-//! counts, global hash width, total rows and multiplicity bounds. Implicit
+//! counts, total rows and multiplicity bounds. Implicit
 //! padding contributes zero. A failed check returns an error.
 
 use std::collections::{HashMap, HashSet};
@@ -384,8 +384,8 @@ pub(crate) fn consume(
     }
     // Check 4: each multiplicity against the recount; check 4b.
     let mut max_hint: HashMap<u32, u32> = HashMap::new();
-    for (idx, instr) in piece.instrs.iter().enumerate() {
-        validator::check_instr_multiplicities(idx, instr, &mut |a, found| {
+    for instr in &piece.instrs {
+        validator::check_instr_multiplicities(instr, &mut |a, found| {
             let expected = recount[(a.0 - first) as usize];
             if expected != found {
                 return Err(LfmViolation::MultMismatch {

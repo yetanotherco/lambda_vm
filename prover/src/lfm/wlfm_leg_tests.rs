@@ -13,7 +13,7 @@ use super::compiler::LfmProgram;
 use super::executor::execute;
 use super::wlfm::{
     WlfmBuild, WlfmLevers, WlfmPrep, WlfmProof, WlfmRate, execute_and_fill_unmerged,
-    hash_table_for_test, prove_wlfm_traces, test_format, verify_wlfm,
+    prove_wlfm_traces, test_format, verify_wlfm,
 };
 use super::wlfm_leg::{WlfmChild, faults, wlfm_leg_arena, wlfm_leg_program};
 use super::wlfm_tests::{HASHER, arenas, build, honest, prove, under};
@@ -28,7 +28,7 @@ fn child_of(build: &WlfmBuild, words: usize) -> WlfmChild {
 }
 
 fn runs(program: &LfmProgram, arena: Vec<LfmWord>) -> Result<Vec<(u32, LfmWord)>, String> {
-    execute(program, &[arena], &HASHER)
+    execute(program, &[arena])
         .map(|e| e.public_words)
         .map_err(|e| format!("{e:?}"))
 }
@@ -233,50 +233,4 @@ fn the_legs_public_balance_refuses_a_false_word_the_transcript_carries() {
         panic!("without its closure the leg accepts the false word (else the test isolates nothing): {e}")
     });
     assert_eq!(published, forged.public_words);
-}
-
-/// ★ The W-leg of a child with no `LFM_HASH` table has no execution over the
-/// arena of the same program proved with the table (the machine before the
-/// table became conditional, [`hash_table_for_test`]), and the leg of the
-/// child with the table none over today's arena: the leg absorbs its child's
-/// identity first and walks the tables its artifacts name. The same proof
-/// read into the arena of the child without the table is refused by the
-/// shapes or has no execution.
-#[test]
-fn the_leg_of_a_child_without_the_hash_table_refuses_one_with_it_and_back() {
-    let _small = test_format::set(Some(12));
-    let program = honest();
-    let rate = WlfmRate::Two;
-    let without = build(&program, rate);
-    let with = hash_table_for_test::with(|| build(&program, rate));
-    let proof_without = prove(&program, &without);
-    let proof_with = hash_table_for_test::with(|| prove(&program, &with));
-    let child_without = child_of(&without, proof_without.public_words.len());
-    let child_with = child_of(&with, proof_with.public_words.len());
-    let leg_without = wlfm_leg_program(&child_without)
-        .unwrap_or_else(|e| panic!("the leg of the child without the table: {e}"));
-    let leg_with = hash_table_for_test::with(|| wlfm_leg_program(&child_with))
-        .unwrap_or_else(|e| panic!("the leg of the child with the table: {e}"));
-    let arena_without = wlfm_leg_arena(&child_without, &proof_without)
-        .unwrap_or_else(|e| panic!("the arena without the table: {e}"));
-    let arena_with = hash_table_for_test::with(|| wlfm_leg_arena(&child_with, &proof_with))
-        .unwrap_or_else(|e| panic!("the arena with the table: {e}"));
-    runs(&leg_without, arena_without.clone())
-        .unwrap_or_else(|e| panic!("the leg without the table executes its own arena: {e}"));
-    runs(&leg_with, arena_with.clone())
-        .unwrap_or_else(|e| panic!("the leg with the table executes its own arena: {e}"));
-    assert!(
-        runs(&leg_without, arena_with).is_err(),
-        "the leg without the table has no execution over a proof with it"
-    );
-    assert!(
-        runs(&leg_with, arena_without).is_err(),
-        "the leg with the table has no execution over a proof without it"
-    );
-    if let Ok(arena) = wlfm_leg_arena(&child_without, &proof_with) {
-        assert!(
-            runs(&leg_without, arena).is_err(),
-            "a proof with the table, read into the arena without it, has no execution"
-        );
-    }
 }

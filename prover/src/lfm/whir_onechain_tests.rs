@@ -28,7 +28,6 @@ use super::builder::{Cell, Ext, LfmBuilder};
 use super::compiler::{LfmProgram, compile};
 use super::edsl::WrapHash;
 use super::executor::{LfmExecError, execute, execute_serial};
-use super::hash::HasherKind;
 use super::instr::Instr;
 use super::validator::validate;
 use super::whir_chain::onechain_steps::{self, Step};
@@ -321,11 +320,6 @@ fn host_accepts(f: &Fixture, proof: &StackedProof<F, E>) -> bool {
     }
 }
 
-/// The executor's socket: the levels' one. A BLAKE3 leg has no socket row.
-fn socket(_base: Base) -> HasherKind {
-    crate::hash_pin::LEVELS_HASH_SOCKET
-}
-
 /// A root's arena words: two under BLAKE3.
 fn root_words(base: Base, root: &Commitment) -> Vec<LfmWord> {
     match base {
@@ -477,8 +471,8 @@ fn arena_under(f: &Fixture, roots: &[Commitment], proof: &StackedProof<F, E>) ->
     words
 }
 
-fn machine_runs(f: &Fixture, program: &LfmProgram, words: Vec<LfmWord>) -> Result<FEE, String> {
-    let exec = execute(program, &[words], &socket(f.base)).map_err(|e| format!("{e:?}"))?;
+fn machine_runs(program: &LfmProgram, words: Vec<LfmWord>) -> Result<FEE, String> {
+    let exec = execute(program, &[words]).map_err(|e| format!("{e:?}"))?;
     word_as_ext(&exec.public_words[0].1).ok_or_else(|| "no published challenge".to_string())
 }
 
@@ -500,12 +494,12 @@ fn machine_refusal(
     words: Vec<LfmWord>,
 ) -> Option<Refused> {
     assert_eq!(
-        execute(program, std::slice::from_ref(&words), &socket(f.base)).is_ok(),
-        execute_serial(program, std::slice::from_ref(&words), &socket(f.base)).is_ok(),
+        execute(program, std::slice::from_ref(&words)).is_ok(),
+        execute_serial(program, std::slice::from_ref(&words)).is_ok(),
         "{}: both schedules give one verdict",
         f.name
     );
-    let error = execute_serial(program, &[words], &socket(f.base)).err()?;
+    let error = execute_serial(program, &[words]).err()?;
     Some(match onechain_steps::failed_at(program, marks, &error) {
         Some((chain, step)) => Refused::At(chain, step),
         None => Refused::Other(error),
@@ -606,7 +600,7 @@ fn grouped_openings_execute_on_proofs_the_host_accepts() {
     for case in cases() {
         let f = fixture(&case);
         let program = program(&f);
-        let gamma = machine_runs(&f, &program, arena(&f, &f.proof))
+        let gamma = machine_runs(&program, arena(&f, &f.proof))
             .unwrap_or_else(|e| panic!("{}: the machine refused an accepted proof: {e}", f.name));
         if let Some(host) = f.gamma {
             assert_eq!(
@@ -658,7 +652,7 @@ fn grouped_openings_at_blowup_2_execute_and_are_refused_at_blowup_4() {
             "{}: the stack's domain at blowup 2",
             half.name
         );
-        machine_runs(&half, &program(&half), arena(&half, &half.proof)).unwrap_or_else(|e| {
+        machine_runs(&program(&half), arena(&half, &half.proof)).unwrap_or_else(|e| {
             panic!(
                 "{}: the machine at blowup 2 refused an accepted proof: {e}",
                 half.name
@@ -687,7 +681,6 @@ fn grouped_openings_at_blowup_2_execute_and_are_refused_at_blowup_4() {
         assert!(host, "{}: the host at blowup 4 must refuse it", half.name);
         assert!(
             machine_runs(
-                &four,
                 &program(&four),
                 arena_under(&four, &half.roots, &half.proof)
             )
@@ -772,14 +765,14 @@ fn every_slots_round_zero_value_is_pinned_to_its_low_lane() {
         let f = fixture(&case);
         let program = program(&f);
         let honest = arena(&f, &f.proof);
-        assert!(machine_runs(&f, &program, honest.clone()).is_ok());
+        assert!(machine_runs(&program, honest.clone()).is_ok());
         let trees = f.shape.chains(f.layout.num_polys())[0].len();
         for p in 0..trees {
             let mut smuggled = honest.clone();
             let at = round0_value_at(&f, 1, p, 2);
             assert_eq!(smuggled[at][1], FE::zero(), "{}: a base word", f.name);
             smuggled[at][1] = FE::one();
-            let refusal = execute(&program, &[smuggled], &socket(f.base))
+            let refusal = execute(&program, &[smuggled])
                 .expect_err("a lifted value with a nonzero lane 1 must have no execution");
             assert!(
                 matches!(refusal, LfmExecError::NotBaseWord(_)),
@@ -1063,7 +1056,7 @@ fn round_zero_caps_are_bound_per_tree_in_guest() {
         let f = fixture(&case);
         let (program, marks) = traced_program(&f);
         let honest = arena(&f, &f.proof);
-        assert!(machine_runs(&f, &program, honest.clone()).is_ok());
+        assert!(machine_runs(&program, honest.clone()).is_ok());
         let at = Arena::new(&f);
         let runs = f.shape.chains(f.layout.num_polys());
         let shape = f.shape.run(runs[0].len());
@@ -1078,8 +1071,8 @@ fn round_zero_caps_are_bound_per_tree_in_guest() {
             traded.swap(caps + w, caps + words + w);
         }
         assert_ne!(traded, honest, "{}: two trees, two caps", f.name);
-        let error = execute_serial(&program, &[traded], &socket(f.base))
-            .expect_err("traded caps must have no execution");
+        let error =
+            execute_serial(&program, &[traded]).expect_err("traded caps must have no execution");
         let LfmExecError::DivByZero { addr } = error else {
             panic!("{}: a failed assert, got {error:?}", f.name);
         };
@@ -1375,17 +1368,13 @@ fn a_tree_committing_another_polynomial_has_no_execution() {
             );
             let words = arena(&forged, &proof);
             if capped {
-                let Err(error) = execute_serial(
-                    &traced.0,
-                    std::slice::from_ref(&words),
-                    &socket(forged.base),
-                ) else {
+                let Err(error) = execute_serial(&traced.0, std::slice::from_ref(&words)) else {
                     panic!(
                         "{} slot {slot}: a tree's cap off its root was executed",
                         case.name
                     );
                 };
-                assert!(execute(&traced.0, &[words], &socket(forged.base)).is_err());
+                assert!(execute(&traced.0, &[words]).is_err());
                 assert_eq!(
                     refused_in_prologue(&traced, &error),
                     Some(0),

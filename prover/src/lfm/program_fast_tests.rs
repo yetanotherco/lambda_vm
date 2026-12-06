@@ -50,8 +50,8 @@ fn an_inadmissible_program_is_refused_by_the_beside_validator() {
 /// A program source, made afresh at each call.
 type SourceFn = Box<dyn Fn() -> super::builder::LfmProgramSource>;
 
-/// Program sources the compile is checked over: the trivial program, every
-/// opcode, a keccak chain (its rows bind their ordinal), a BLAKE3 sponge, and
+/// Program sources the compile is checked over: the trivial program, a BLAKE3
+/// sponge, and
 /// the BLAKE3 W-leg over a lean program's build (lean head rows, which bind
 /// theirs, and muxes; ≈ 0.7 M instructions).
 fn sources() -> Vec<(&'static str, SourceFn)> {
@@ -73,10 +73,6 @@ fn sources() -> Vec<(&'static str, SourceFn)> {
     };
     vec![
         ("trivial", Box::new(p::trivial_program_source)),
-        (
-            "permute coverage",
-            Box::new(p::permute_coverage_program_source),
-        ),
         (
             "blake3 sponge",
             Box::new(|| p::blake3_sponge_program_source(700)),

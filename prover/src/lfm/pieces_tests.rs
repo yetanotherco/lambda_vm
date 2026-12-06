@@ -342,7 +342,7 @@ fn kind_of_violation(v: &LfmViolation) -> Kind {
         V::ReadOfUnwritten { .. } | V::AddressOutOfRange { .. } | V::CyclicRead { .. } => {
             Kind::Read
         }
-        V::MultMismatch { .. } | V::CompressSlotNotPlaceholder { .. } => Kind::Count,
+        V::MultMismatch { .. } => Kind::Count,
         V::NonOneHotSelector { .. }
         | V::DirtyPadding { .. }
         | V::GroupShapeMismatch { .. }
@@ -1303,7 +1303,6 @@ impl Hand {
             width: super::compiler::emit_rows(&[], 0)
                 .into_array()
                 .map(|b| b.width),
-            hash_chunking: super::chunking::HashChunking::for_process(totals[chip::HASH]),
         };
         let (tables, _, _) = table_rows(&rows, wlfm_chunk_log());
         let counts: Vec<usize> = tables.iter().map(|t| t.width).collect();
@@ -1539,9 +1538,8 @@ fn the_fronts_select_pass_is_decided_from_its_whole_count() {
 
 /// ★ The checks no level-1 fixture carries, on hand-built pieces against
 /// `validate` on the whole program: cap tables in two pieces (honest, a
-/// tag skipped at the boundary, a tag changed in the rows), both hash
-/// widths in two pieces, and a compress row's spare output slot. Each
-/// refused in pieces as whole, by the same kind of check.
+/// tag skipped at the boundary, a tag changed in the rows). Each refused in
+/// pieces as whole, by the same kind of check.
 #[test]
 fn the_checks_no_fixture_carries_refuse_in_pieces_as_whole() {
     use super::instr::Instr;
@@ -1582,38 +1580,6 @@ fn the_checks_no_fixture_carries_refuse_in_pieces_as_whole() {
     assert_eq!(
         pieces.as_ref().err().map(kind_of),
         Some(Kind::Rows),
-        "{pieces:?}"
-    );
-
-    // A compress row's spare slot.
-    let mut b = super::builder::LfmBuilder::new();
-    let arena = b.declare_arena(2);
-    let mut hand = Hand::new(&b);
-    let d0 = b.hint_word(arena, 0).as_digest();
-    let d1 = b.hint_word(arena, 1).as_digest();
-    hand.cut(&mut b, &[]);
-    let c = b.compress(d0, d1);
-    b.public(c.as_cell());
-    hand.cut(&mut b, &[]);
-    let (whole, pieces) = hand.verdicts(|_, _| {}, None);
-    assert!(
-        whole.is_none() && pieces.is_ok(),
-        "honest: {whole:?} {pieces:?}"
-    );
-    let spare = |p: &mut Vec<SealedPiece>, _: &mut Vec<Vec<u64>>| {
-        for i in &mut p[1].instrs {
-            if let Instr::Hash { outs, .. } = i {
-                outs[1] = Addr(0);
-                outs[2] = Addr(1);
-            }
-        }
-    };
-    let (whole, pieces) = hand.verdicts(spare, None);
-    println!("HAND a compress row's spare slot: whole {whole:?} · pieces {pieces:?}");
-    assert_eq!(whole, Some(Kind::Count));
-    assert_eq!(
-        pieces.as_ref().err().map(kind_of),
-        Some(Kind::Count),
         "{pieces:?}"
     );
 }
@@ -1937,14 +1903,13 @@ fn the_lean_shape_from_row_counts_is_the_programs() {
 /// dropping what they emitted every few instructions) is the count pass
 /// over each part held whole: every part's addresses, rows by chip,
 /// constants in first-use order, one-output selects, cap tables, arena
-/// words, bus fractions, hash width and reads of the front's cells, so the
+/// words, bus fractions and reads of the front's cells, so the
 /// same first addresses and starts; on the three default-format fixtures,
 /// at chunks of 64 k, 1,000, 7 and 1 instructions (at 1, every read is a
 /// later chunk's), on one and four threads. Each fixture has a group with a
 /// one-output select, a part reading the front and a part with constants of
 /// its own, and no builder holds more than a chunk, the tail's included.
-/// The cap tables and the width-16 hash, which no default-format program
-/// has, are [`a_hand_built_part_counted_a_chunk_at_a_time_is_its_held_count`]'s.
+/// The cap tables, which no default-format program has, are [`a_hand_built_part_counted_a_chunk_at_a_time_is_its_held_count`]'s.
 #[test]
 fn the_count_pass_counted_a_chunk_at_a_time_is_the_whole_count() {
     use super::whir_block::words_tests::{

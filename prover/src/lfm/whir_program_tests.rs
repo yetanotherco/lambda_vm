@@ -181,8 +181,7 @@ fn the_constraint_leg_computes_what_the_host_computes() {
             let want = shape.program.eval(&values, &mut scratch);
 
             let arena: Vec<_> = values.iter().map(ext_word).collect();
-            let exec = execute(&emitted, &[arena], &crate::hash_pin::LEVELS_HASH_SOCKET)
-                .expect("the constraint leg executes");
+            let exec = execute(&emitted, &[arena]).expect("the constraint leg executes");
             let got = word_as_ext(&exec.public_words[0].1).expect("a published value");
             assert_eq!(
                 got, want,

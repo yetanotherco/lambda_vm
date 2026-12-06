@@ -138,7 +138,7 @@ fn leg_program(
 /// Executes the leg at `point` with `values`.
 fn run_leg(program: &LfmProgram, point: &[FEE], values: &[FEE]) -> bool {
     let arena: Vec<_> = point.iter().chain(values).map(ext_word).collect();
-    execute(program, &[arena], &crate::hash_pin::LEVELS_HASH_SOCKET).is_ok()
+    execute(program, &[arena]).is_ok()
 }
 
 /// The host's values: each of `columns` (the table's own preprocessed
@@ -1160,13 +1160,9 @@ fn run_leaf(
 ) -> Result<Vec<LfmWord>, String> {
     let program = leaf_program_with(plan, k, checks)?;
     let arenas = block_leaf_arena(plan, proof, k)?;
-    execute(
-        &program,
-        &arenas,
-        &program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
-    )
-    .map(|e| e.public_words.iter().map(|(_, w)| *w).collect())
-    .map_err(|e| format!("{e:?}"))
+    execute(&program, &arenas)
+        .map(|e| e.public_words.iter().map(|(_, w)| *w).collect())
+        .map_err(|e| format!("{e:?}"))
 }
 
 /// Every leaf over `proof`, or the first that does not execute.

@@ -598,18 +598,14 @@ impl RunView<'_> {
     fn execute_with(&self, stream: bool) -> Result<Vec<FEE>, String> {
         let program = self.program_with(true, stream);
         validate(&program).map_err(|e| format!("invalid: {e:?}"))?;
-        execute(
-            &program,
-            &words(&self.values()),
-            &crate::hash_pin::LEVELS_HASH_SOCKET,
-        )
-        .map(|exec| {
-            exec.public_words
-                .iter()
-                .map(|(_, word)| word_as_ext(word).expect("a published extension value"))
-                .collect()
-        })
-        .map_err(|e| format!("{e:?}"))
+        execute(&program, &words(&self.values()))
+            .map(|exec| {
+                exec.public_words
+                    .iter()
+                    .map(|(_, word)| word_as_ext(word).expect("a published extension value"))
+                    .collect()
+            })
+            .map_err(|e| format!("{e:?}"))
     }
 }
 

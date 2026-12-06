@@ -306,12 +306,8 @@ fn empty_program(shape: &Inputs) -> LfmProgram {
 }
 
 fn run(program: &LfmProgram, shape: &Inputs, name: &str) -> Vec<FEE> {
-    let exec = execute(
-        program,
-        &shape.words(),
-        &crate::hash_pin::LEVELS_HASH_SOCKET,
-    )
-    .unwrap_or_else(|e| panic!("{name}: the bus leg must execute: {e:?}"));
+    let exec = execute(program, &shape.words())
+        .unwrap_or_else(|e| panic!("{name}: the bus leg must execute: {e:?}"));
     exec.public_words
         .iter()
         .map(|(_, word)| word_as_ext(word).expect("a published extension value"))

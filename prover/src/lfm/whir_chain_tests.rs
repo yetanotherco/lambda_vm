@@ -58,7 +58,7 @@ fn refusal_program(which: &str) -> LfmProgram {
 
 fn runs(program: &LfmProgram, words: [FEE; 3]) -> bool {
     let arena: Vec<LfmWord> = words.iter().map(ext_word).collect();
-    execute(program, &[arena], &crate::hash_pin::LEVELS_HASH_SOCKET).is_ok()
+    execute(program, &[arena]).is_ok()
 }
 
 /// ★ The two refusals a chain-level gate CANNOT exercise, driven directly.

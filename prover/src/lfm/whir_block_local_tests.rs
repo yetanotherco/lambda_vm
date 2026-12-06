@@ -172,13 +172,9 @@ fn execute_leaf<L: LocalPart>(
         vec![arenas[0].len() as u32],
         "the leaf hints exactly the words its arena holds"
     );
-    execute(
-        program,
-        &arenas,
-        &program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
-    )
-    .map(|e| e.public_words.iter().map(|(_, w)| *w).collect())
-    .map_err(|e| format!("{e:?}"))
+    execute(program, &arenas)
+        .map(|e| e.public_words.iter().map(|(_, w)| *w).collect())
+        .map_err(|e| format!("{e:?}"))
 }
 
 /// Leaf `k` (real, no fault) over `proof`.
@@ -275,16 +271,12 @@ fn each_groups_local_challenges_are_the_host_verifiers() {
     let draws = |g: usize, fault: Fault| -> Vec<FEE> {
         let program = local_faults::with(fault, || local_challenges_program(&plan, g))
             .expect("the program emits");
-        execute(
-            &program,
-            &arena,
-            &program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
-        )
-        .expect("the local challenges execute")
-        .public_words
-        .iter()
-        .map(|(_, w)| word_as_ext(w).expect("an extension draw"))
-        .collect()
+        execute(&program, &arena)
+            .expect("the local challenges execute")
+            .public_words
+            .iter()
+            .map(|(_, w)| word_as_ext(w).expect("an extension draw"))
+            .collect()
     };
     let config = &frame.config;
     for g in local_groups(&proof) {
@@ -705,16 +697,12 @@ fn the_local_bytes_closed_form_is_its_columns_extension() {
             b.public(v.as_cell());
         }
         let program = super::compiler::compile(b.finish());
-        execute(
-            &program,
-            &[],
-            &program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
-        )
-        .expect("the closed form executes")
-        .public_words
-        .iter()
-        .map(|(_, w)| word_as_ext(w).expect("an extension value"))
-        .collect()
+        execute(&program, &[])
+            .expect("the closed form executes")
+            .public_words
+            .iter()
+            .map(|(_, w)| word_as_ext(w).expect("an extension value"))
+            .collect()
     };
     for seed in [1u64, 2, 0xdead_beef] {
         let at = point(seed);
@@ -873,13 +861,9 @@ fn the_local_transcript_reads_the_fronts_cells_not_hints() {
         vec![words]
     };
     let run = |arenas: &[Vec<LfmWord>]| {
-        execute(
-            &mutant,
-            arenas,
-            &mutant.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
-        )
-        .map(|_| ())
-        .map_err(|e| format!("{e:?}"))
+        execute(&mutant, arenas)
+            .map(|_| ())
+            .map_err(|e| format!("{e:?}"))
     };
     run(&with_copies(false)).expect("the mutant over the honest copies executes");
     assert!(

@@ -25,8 +25,8 @@ use super::wlfm::{WLFM_B4_QUERIES, WLFM_B64_STACK};
 use super::wlfm::{
     WLFM_B16_STACK, WlfmBuild, WlfmHash, WlfmLevers, WlfmPrep, WlfmProof, WlfmRate,
     absorb_wlfm_statement, build_wlfm, build_wlfm_on_host, build_wlfm_under, check_coverage,
-    execute_and_fill_unmerged, hash_table_for_test, prepare_wlfm, prove_wlfm, prove_wlfm_traces,
-    test_format, verify_wlfm, verify_wlfm_with, wlfm_config, wlfm_config_under, wlfm_program_id,
+    execute_and_fill_unmerged, prepare_wlfm, prove_wlfm, prove_wlfm_traces, test_format,
+    verify_wlfm, verify_wlfm_with, wlfm_config, wlfm_config_under, wlfm_program_id,
 };
 use super::word::LfmWord;
 
@@ -1112,196 +1112,57 @@ fn the_wlfm_format_reads_no_environment() {
 }
 
 // =============================================================================
-// No `LFM_HASH` table
+// The chip-set tag
 // =============================================================================
 
-/// ★ The chip-set tag is injective over all eight masks, and every mask that
-/// keeps `LFM_HASH` keeps the byte it had before the table became conditional
-/// (bit 3 rides inverted, like `BITWISE`'s bit 2; bit 0, the retired keccak
-/// family's, is always zero). The W-LFM mask (no `LFM_BLAKE3`, no `BITWISE`,
-/// no `LFM_HASH`) is `0b1100`.
+/// ★ The chip-set tag keeps its frozen bit layout: injective over the four
+/// masks, bit 0 (the retired keccak family's) always zero, bit 3 (the retired
+/// `LFM_HASH` table's, inverted: set when the table is absent) always one. The
+/// W-LFM mask (no `LFM_BLAKE3`, no `BITWISE`) is `0b1100`, the byte every
+/// level program's identity folds.
 #[test]
-fn the_chip_set_tag_is_injective_and_keeps_the_byte_of_every_mask_with_the_hash_table() {
+fn the_chip_set_tag_keeps_its_bit_layout() {
     use super::airs::ChipSet;
     let mut tags = std::collections::BTreeMap::new();
-    for bits in 0u8..8 {
+    for bits in 0u8..4 {
         let mask = ChipSet {
             blake3: bits & 1 != 0,
             bitwise: bits & 2 != 0,
-            hash: bits & 4 != 0,
         };
         let tag = mask.as_tag();
         if let Some(other) = tags.insert(tag, mask) {
             panic!("{mask:?} and {other:?} share the tag {tag:#06b}");
         }
-        assert_eq!(tag & 1, 0, "{mask:?}: the retired keccak bit stays zero");
-        if mask.hash {
-            let before = ((mask.blake3 as u8) << 1) | ((!mask.bitwise as u8) << 2);
-            assert_eq!(tag, before, "{mask:?} keeps its byte");
-        }
+        let expected = ((mask.blake3 as u8) << 1) | ((!mask.bitwise as u8) << 2) | 0b1000;
+        assert_eq!(tag, expected, "{mask:?}");
     }
-    assert_eq!(ChipSet::FULL.as_tag(), 0b0010, "the full set's byte");
     let wlfm = ChipSet {
         blake3: false,
         bitwise: false,
-        hash: false,
     };
     assert_eq!(wlfm.as_tag(), 0b1100, "the W-LFM mask's byte");
 }
 
-/// A compiled program with one hash row: a compress of two hinted words,
-/// published.
-fn with_a_hash_row() -> LfmProgram {
-    let mut b = LfmBuilder::new();
-    let arena = b.declare_arena(2);
-    let d0 = b.hint_word(arena, 0).as_digest();
-    let d1 = b.hint_word(arena, 1).as_digest();
-    let c = b.compress(d0, d1);
-    b.public(c.as_cell());
-    compile(b.finish())
-}
-
-/// ⛔ A W-LFM program with a hash row is refused by name, before any column
-/// is built: the levels' socket executes none, so the W-LFM chip set has no
-/// `LFM_HASH` and one AIR set (no BLAKE3, no `BITWISE`, no
-/// `LFM_HASH`, tag `0b1100`, hasher tag 5) for every program it admits.
+/// ⛔ A W-LFM chip set with `LFM_BLAKE3` or `BITWISE` is refused by name; the
+/// W-LFM mask is admitted, and a build states it under the levels' socket's
+/// tag (5, unchanged).
 #[test]
-fn a_wlfm_program_with_a_hash_row_is_refused_by_name() {
-    let program = with_a_hash_row();
-    assert_eq!(program.groups.hash.real_rows, 1, "one hash row");
-    let refused = build_wlfm(&program, HASHER, WlfmRate::Two)
-        .map(|_| ())
-        .expect_err("a W-LFM program with a hash row is refused");
-    assert!(
-        refused.contains("LFM_HASH") && refused.contains("hash: true"),
-        "{refused}"
-    );
-    // The control: a program with none builds, without the table, under the
-    // levels' socket's tag (5, unchanged) and the W-LFM mask's.
-    let a = build(&honest(), WlfmRate::Two).artifacts;
-    assert_eq!(a.hasher, crate::hash_pin::LEVELS_HASH_SOCKET);
-    assert_eq!(a.hasher.as_tag(), 5, "the levels' socket's tag");
-    assert_eq!(a.chip_set.as_tag(), 0b1100, "the W-LFM mask's tag");
-    assert_eq!(a.hash_chunks, 1, "the one stated count");
-}
-
-/// ⛔ A W-LFM program under any hasher but the levels' socket is refused by
-/// name: with no `LFM_HASH` table the hasher selects nothing, so another one
-/// would give the same AIR set a second id (its tag enters the id).
-#[test]
-fn a_wlfm_program_under_another_hasher_is_refused_by_name() {
+fn the_wlfm_chip_set_is_the_only_one_admitted() {
     use super::airs::ChipSet;
     use super::wlfm::check_chip_set;
-    let socket = crate::hash_pin::LEVELS_HASH_SOCKET;
-    for hasher in [HasherKind::Blake3, HasherKind::Test] {
-        assert_ne!(hasher, socket);
-        let refused = build_wlfm(&honest(), hasher, WlfmRate::Two)
-            .map(|_| ())
-            .expect_err("a W-LFM program under another hasher is refused");
-        assert!(
-            refused.contains("levels' hash socket") && refused.contains(&format!("{hasher:?}")),
-            "{refused}"
-        );
+    for (blake3, bitwise) in [(true, false), (false, true), (true, true)] {
+        let refused = check_chip_set(ChipSet { blake3, bitwise })
+            .expect_err("a chip set with BLAKE3 or BITWISE is refused");
+        assert!(refused.contains("WHIR recursion chip set"), "{refused}");
     }
-    // The control: the W-LFM mask under the socket is admitted.
     let wlfm = ChipSet {
         blake3: false,
         bitwise: false,
-        hash: false,
     };
-    assert_eq!(check_chip_set(wlfm, socket), Ok(()));
-}
-
-/// The tables of a program with no hash row, in every order that lays them
-/// out: the AIR set, the rows' tables ([`super::wlfm::table_rows`]), the
-/// committed groups and their origins. None is `LFM_HASH`, and all agree; the
-/// machine before the table became conditional ([`hash_table_for_test`]) has
-/// it in each, at its old place.
-#[test]
-fn a_program_with_no_hash_row_has_no_hash_table_in_any_order() {
-    use super::compiler::chip;
-    use super::wlfm::{
-        ProgramRows, TableSource, prep_group_origins, program_prep_groups, table_rows,
-        wlfm_chunk_log,
-    };
-    let program = honest();
-    assert_eq!(program.groups.hash.real_rows, 0);
-    // The LFM chips' names in AIR order, and whether the rows' tables, the
-    // groups' origins name the hash chip.
-    let orders = || {
-        let a = build(&program, WlfmRate::Two).artifacts;
-        let names: Vec<String> = a
-            .airs()
-            .lfm
-            .air_refs()
-            .iter()
-            .map(|air| air.name().to_string())
-            .collect();
-        let (tables, lfm_chunks, _) = table_rows(&ProgramRows::of(&program), wlfm_chunk_log());
-        assert_eq!(lfm_chunks.len(), names.len(), "{names:?}");
-        assert_eq!(
-            a.lfm_chunks, lfm_chunks,
-            "the artifacts' chunks are the rows'"
-        );
-        assert_eq!(
-            program_prep_groups(&program).len(),
-            names.len(),
-            "{names:?}"
-        );
-        let origins = prep_group_origins(&program);
-        assert_eq!(origins.len(), names.len(), "{names:?}");
-        let tabled = tables
-            .iter()
-            .any(|t| matches!(t.source, TableSource::Chip { chip: c, .. } if c == chip::HASH));
-        let origin = origins.iter().any(|&(c, _)| c == Some(chip::HASH));
-        assert_eq!(
-            tabled, origin,
-            "the rows' tables and the groups' origins agree"
-        );
-        assert_eq!(
-            tabled,
-            names.iter().any(|n| n == "LFM_HASH"),
-            "the rows' tables and the AIR set agree: {names:?}"
-        );
-        names
-    };
-    let names = orders();
-    assert!(!names.iter().any(|n| n == "LFM_HASH"), "{names:?}");
-    let before = hash_table_for_test::with(orders);
-    assert_eq!(before[5], "LFM_HASH", "{before:?}");
-    let mut dropped = before.clone();
-    dropped.remove(5);
-    assert_eq!(names, dropped, "only LFM_HASH leaves the order");
-}
-
-/// ★ A proof with the `LFM_HASH` table (the machine before the table became
-/// conditional, [`hash_table_for_test`]) is refused by the artifacts a
-/// verifier derives today, and today's proof by the artifacts with the table.
-/// The mask and the table list are in the identity, and the verifier walks the
-/// tables its artifacts name, never the proof's.
-#[test]
-fn proofs_with_and_without_the_hash_table_are_refused_by_each_others_artifacts() {
-    let _small = test_format::set(Some(12));
-    let program = honest();
-    let without = build(&program, WlfmRate::Two);
-    let with = hash_table_for_test::with(|| build(&program, WlfmRate::Two));
-    let proof_without = prove(&program, &without);
-    let proof_with = hash_table_for_test::with(|| prove(&program, &with));
-    verify_wlfm(
-        &without.artifacts,
-        &proof_without,
-        &proof_without.public_words,
-    )
-    .unwrap_or_else(|e| panic!("the proof without the table verifies: {e}"));
-    verify_wlfm(&with.artifacts, &proof_with, &proof_with.public_words)
-        .unwrap_or_else(|e| panic!("the proof with the table verifies under its own: {e}"));
-    assert!(
-        verify_wlfm(&without.artifacts, &proof_with, &proof_with.public_words).is_err(),
-        "a proof with the table is refused by the artifacts without it"
-    );
-    assert!(
-        verify_wlfm(&with.artifacts, &proof_without, &proof_without.public_words).is_err(),
-        "a proof without the table is refused by the artifacts with it"
-    );
-    assert_ne!(without.artifacts.program_id, with.artifacts.program_id);
+    assert_eq!(check_chip_set(wlfm), Ok(()));
+    let a = build(&honest(), WlfmRate::Two).artifacts;
+    assert_eq!(a.hasher, crate::hash_pin::LEVELS_HASH_SOCKET);
+    assert_eq!(a.hasher.as_tag(), 5, "the levels' socket's tag");
+    assert_eq!(a.chip_set, wlfm, "the W-LFM mask");
+    assert_eq!(a.chip_set.as_tag(), 0b1100, "the W-LFM mask's tag");
 }

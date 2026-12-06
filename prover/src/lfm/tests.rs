@@ -9,8 +9,7 @@ use crate::tables::types::{FE, GoldilocksField};
 use super::builder::{LfmBuilder, LfmProgramSource};
 use super::compiler::{LfmProgram, compile};
 use super::executor::{LfmExecError, LfmExecution, execute};
-use super::hash::TestPermutation;
-use super::instr::{Addr, HashMode, Instr};
+use super::instr::{Addr, Instr};
 use super::layout;
 use super::validator::{LfmViolation, validate};
 use super::word::{LfmWord, base_word};
@@ -23,7 +22,7 @@ fn fe(v: u64) -> FE {
 
 fn run(program: &LfmProgram, arenas: &[Vec<LfmWord>]) -> LfmExecution {
     validate(program).expect("valid program");
-    execute(program, arenas, &TestPermutation).expect("execution succeeds")
+    execute(program, arenas).expect("execution succeeds")
 }
 
 fn cell(exec: &LfmExecution, addr: Addr) -> LfmWord {
@@ -53,7 +52,7 @@ fn div_zero_conventions() {
     let _ = b.div(x, z);
     let program = compile(b.finish());
     validate(&program).expect("structurally valid");
-    let err = execute(&program, &[], &TestPermutation).unwrap_err();
+    let err = execute(&program, &[]).unwrap_err();
     assert!(matches!(err, LfmExecError::DivByZero { .. }));
 }
 
@@ -73,7 +72,7 @@ fn assert_lowering_pass_and_fail() {
     let y = b.felt_const(fe(5));
     b.assert_eq(x, y);
     let program = compile(b.finish());
-    let err = execute(&program, &[], &TestPermutation).unwrap_err();
+    let err = execute(&program, &[]).unwrap_err();
     assert!(matches!(err, LfmExecError::DivByZero { .. }));
 }
 
@@ -89,7 +88,7 @@ fn non_boolean_select_bit_rejected() {
     let two = b.felt_const(fe(2));
     let (_, _) = b.select(super::builder::Bit(two.addr()), l.as_cell(), r.as_cell());
     let program = compile(b.finish());
-    let err = execute(&program, &[], &TestPermutation).unwrap_err();
+    let err = execute(&program, &[]).unwrap_err();
     assert!(matches!(err, LfmExecError::NonBooleanBit(_)));
 }
 
@@ -108,7 +107,7 @@ fn arena_out_of_bounds_rejected_by_validator_and_executor() {
         validate(&program).unwrap_err(),
         LfmViolation::ArenaOutOfBounds { arena: 0, index: 5 }
     );
-    let err = execute(&program, &[vec![base_word(fe(1)); 2]], &TestPermutation).unwrap_err();
+    let err = execute(&program, &[vec![base_word(fe(1)); 2]]).unwrap_err();
     assert!(matches!(err, LfmExecError::ArenaOutOfBounds { .. }));
 }
 
@@ -155,7 +154,7 @@ fn validator_rejects_double_write() {
         LfmViolation::DoubleWrite { addr: add_out.0 }
     );
     // The executor independently catches it.
-    let err = execute(&program, &[], &TestPermutation).unwrap_err();
+    let err = execute(&program, &[]).unwrap_err();
     assert_eq!(err, LfmExecError::DoubleWrite(add_out.0));
 }
 
@@ -207,7 +206,7 @@ fn executor_rejects_read_before_write() {
             *a = mul_out;
         }
     }
-    let err = execute(&program, &[], &TestPermutation).unwrap_err();
+    let err = execute(&program, &[]).unwrap_err();
     assert_eq!(err, LfmExecError::ReadBeforeWrite(mul_out.0));
 }
 
@@ -229,7 +228,7 @@ fn executor_rejects_addresses_outside_the_program() {
         }
     }
     assert_eq!(
-        execute(&program, &[], &TestPermutation).unwrap_err(),
+        execute(&program, &[]).unwrap_err(),
         LfmExecError::ReadBeforeWrite(past.0)
     );
 
@@ -246,7 +245,7 @@ fn executor_rejects_addresses_outside_the_program() {
         }
     }
     assert_eq!(
-        execute(&program, &[], &TestPermutation).unwrap_err(),
+        execute(&program, &[]).unwrap_err(),
         LfmExecError::Internal("address out of range")
     );
 }
@@ -363,72 +362,6 @@ fn validator_rejects_oversized_multiplicity() {
     ));
 }
 
-/// The forgery this pair of checks exists for: a `Compress` row whose two
-/// *spare* output slots carry a `−1` / `+1` pair aimed at one address.
-///
-/// `Instr::writes()` hides those slots for `Compress`, so checks 1 and 4 never
-/// look at them — yet `emit_column_groups` copies them into the committed
-/// group and `chips::hash` sends all three slots gated only by their own
-/// `MULT`, with no mode factor. The negative send cancels the victim cell's
-/// honest write and the positive one re-supplies it with the row's own
-/// permutation output, so the token count is preserved exactly and the reader
-/// observes a word nobody committed. This was executed end to end against the
-/// real prover and verifier, and accepted, before these checks existed.
-#[test]
-fn validator_rejects_compress_ghost_slot_forgery() {
-    let konst = |out: u64, v: u64| Instr::Const {
-        out: Addr(out),
-        value: [fe(v), FE::zero(), FE::zero(), FE::zero()],
-        mult: 0,
-    };
-    let source = LfmProgramSource {
-        instrs: vec![
-            konst(0, 1),
-            konst(1, 2),
-            konst(2, 3), // the victim: a program constant the ghost pair replaces
-            Instr::Hash {
-                mode: HashMode::Compress,
-                ins: [Addr(0), Addr(1), Addr(0)],
-                outs: [Addr(3), Addr(2), Addr(2)],
-                mults: [0, GOLDILOCKS_P - 1, 1],
-            },
-            Instr::Public {
-                addr: Addr(2),
-                index: 0,
-            },
-        ],
-        num_addrs: 4,
-        read_counts: vec![1, 1, 1, 0],
-        arena_schema: Default::default(),
-        public_len: 1,
-    };
-    let mut program = compile(source);
-
-    // Leg 1: the point check on `instr.rs`'s placeholder convention.
-    assert_eq!(
-        validate(&program).unwrap_err(),
-        LfmViolation::CompressSlotNotPlaceholder { instr: 3 }
-    );
-
-    // Leg 2: and check 9 denies it on its own. Repair the INSTRUCTION list —
-    // the object checks 1–4 read — and leave the COMMITTED group hostile,
-    // which is precisely the divergence that made the forgery admissible.
-    let Instr::Hash { outs, mults, .. } = &mut program.instrs[3] else {
-        panic!("instruction 3 is the hash row");
-    };
-    *outs = [Addr(3), Addr(0), Addr(0)];
-    *mults = [0, 0, 0];
-    assert!(matches!(
-        validate(&program).unwrap_err(),
-        LfmViolation::MultOutOfRange {
-            chip: "LFM_HASH",
-            row: 0,
-            col: layout::hash::MULT1,
-            ..
-        }
-    ));
-}
-
 #[test]
 fn validator_rejects_read_of_unwritten() {
     let mut program = small_valid_program();
@@ -536,7 +469,7 @@ fn splice_rejects_a_non_u32_half() {
             .collect(),
     ];
     arenas[0][0][0] = FE::from(1u64 << 32);
-    match execute(&program, &arenas, &TestPermutation) {
+    match execute(&program, &arenas) {
         Err(LfmExecError::DivByZero { .. }) => {}
         other => panic!(
             "a half at 2^32 must fail the splice's recomposition assert, got {:?}",

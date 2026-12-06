@@ -160,7 +160,7 @@ fn the_free_quotient_gives_nothing() {
             let value = FE::from(v);
             let exec = {
                 let _choice = test_alu::zero_over_zero(value);
-                execute_serial(&program, &[arena(&[lo, hi])], &HASHER)
+                execute_serial(&program, &[arena(&[lo, hi])])
                     .unwrap_or_else(|e| panic!("({hi:#x}, {lo:#x}) at 0/0 = {v}: {e:?}"))
             };
             let at_zero = division_rows
@@ -193,7 +193,7 @@ fn a_forged_product_at_zero_is_refused_by_the_multiplication_constraint() {
     let program = selection_program();
     let bit = first_select_bit(&program);
     let arenas = [pair_arena([7, 9])];
-    let honest = execute_serial(&program, &arenas, &HASHER).expect("executes");
+    let honest = execute_serial(&program, &arenas).expect("executes");
     assert_eq!(published(&honest), 7, "the host's challenge");
     let run = |drop: bool| {
         let _mutant = test_mutant::set(BaluConstraints {
@@ -203,7 +203,7 @@ fn a_forged_product_at_zero_is_refused_by_the_multiplication_constraint() {
         let build = build(&program);
         let exec = {
             let _forged = test_alu::forge(&[(bit, FE::one())]);
-            execute_serial(&program, &arenas, &HASHER).expect("the forged witness executes")
+            execute_serial(&program, &arenas).expect("the forged witness executes")
         };
         assert_eq!(published(&exec), 9, "the forgery claims candidate 1");
         let proof = prove_execution(&build, &program, exec);
@@ -237,7 +237,7 @@ fn a_forged_quotient_at_nonzero_is_refused_by_the_division_constraint() {
         let build = build(&program);
         let exec = {
             let _forged = test_alu::forge(&[(divisions[0], FE::zero())]);
-            execute_serial(&program, &arenas, &HASHER).expect("the forged witness executes")
+            execute_serial(&program, &arenas).expect("the forged witness executes")
         };
         assert_eq!(published(&exec), 9, "the forgery claims candidate 1");
         let proof = prove_execution(&build, &program, exec);
@@ -269,7 +269,7 @@ fn an_out_of_range_selection_requires_bypassing_both_division_checks() {
     let divisions = division_cells(&program);
     assert_eq!(divisions.len(), 3, "two gadgets, then the assert");
     let arenas = [pair_arena([P + 5, 9])];
-    let honest = execute_serial(&program, &arenas, &HASHER).expect("executes");
+    let honest = execute_serial(&program, &arenas).expect("executes");
     assert_eq!(published(&honest), 9, "the host's challenge");
     let run = |drop: bool| {
         let _mutant = test_mutant::set(BaluConstraints {
@@ -280,7 +280,7 @@ fn an_out_of_range_selection_requires_bypassing_both_division_checks() {
         let exec = {
             let _forged =
                 test_alu::forge(&[(divisions[1], FE::zero()), (divisions[2], FE::zero())]);
-            execute_serial(&program, &arenas, &HASHER).expect("the forged witness executes")
+            execute_serial(&program, &arenas).expect("the forged witness executes")
         };
         assert_eq!(published(&exec), 5, "the forgery claims p + 5 mod p");
         let proof = prove_execution(&build, &program, exec);
@@ -294,7 +294,7 @@ fn an_out_of_range_selection_requires_bypassing_both_division_checks() {
     // The gadget's division alone forged: the assertion has no execution.
     let gadget_only = {
         let _forged = test_alu::forge(&[(divisions[1], FE::zero())]);
-        execute_serial(&program, &arenas, &HASHER)
+        execute_serial(&program, &arenas)
     };
     assert!(
         matches!(gadget_only, Err(LfmExecError::DivByZero { .. })),
@@ -339,7 +339,7 @@ fn a_forged_range_bit_through_the_lean_mux_is_refused() {
         "the lean program lowers the sampler's selection to the mux: {first:?}"
     );
     let bit = first_select_bit(&program);
-    let honest = execute_serial(&program, &[], &HASHER).expect("executes");
+    let honest = execute_serial(&program, &[]).expect("executes");
     let run = |drop: bool| {
         let _mutant = test_mutant::set(BaluConstraints {
             drop_mul: drop,
@@ -348,7 +348,7 @@ fn a_forged_range_bit_through_the_lean_mux_is_refused() {
         let build = build(&program);
         let exec = {
             let _forged = test_alu::forge(&[(bit, FE::one())]);
-            execute_serial(&program, &[], &HASHER).expect("the forged witness executes")
+            execute_serial(&program, &[]).expect("the forged witness executes")
         };
         assert_ne!(
             published(&exec),

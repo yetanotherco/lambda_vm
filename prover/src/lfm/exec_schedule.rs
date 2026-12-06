@@ -1,5 +1,5 @@
 //! Compute parallel levels in one forward pass because instruction order is topological. A level
-//! records the longest chain of dependent [`Instr::Hash`] instructions. Two hashes at the same
+//! records the longest chain of dependent hash ([`Instr::B3l`]) instructions. Two hashes at the same
 //! depth cannot depend on each other, and a hash increments the depth of every input path.
 //!
 //! A non-hash instruction may read work at its own depth. Run those instructions in program order
@@ -117,9 +117,9 @@ pub fn build_with_merge(program: &LfmProgram, merge: u32) -> LevelSchedule {
             // instead of the schedule panicking.
             d = d.max(addr_depth.get(r.0 as usize).copied().unwrap_or(0));
         }
-        // A lean BLAKE3 compression runs in the levels as a hash does: a
-        // recursion level is mostly them, in long independent chains.
-        let is_hash = matches!(instr, Instr::Hash { .. } | Instr::B3l(_));
+        // A lean BLAKE3 compression is the levels' hash: a recursion level is
+        // mostly them, in long independent chains.
+        let is_hash = matches!(instr, Instr::B3l(_));
         if is_hash {
             d += 1;
         }
@@ -187,7 +187,7 @@ pub fn build_with_merge(program: &LfmProgram, merge: u32) -> LevelSchedule {
     for (i, instr) in program.instrs.iter().enumerate() {
         let level = depth[i] as usize;
         record_row[i] = chip_rows.take(instr);
-        if matches!(instr, Instr::Hash { .. } | Instr::B3l(_)) {
+        if matches!(instr, Instr::B3l(_)) {
             hash_instr[row as usize] = i as u32;
             let at = &mut hash_cursor[level];
             hash_rows[*at as usize] = row;
@@ -220,7 +220,6 @@ struct ChipRows {
     xalu: u32,
     select: u32,
     bitdec: u32,
-    hash: u32,
     blake3: u32,
     lanes: u32,
     hint: u32,
@@ -249,7 +248,6 @@ impl ChipRows {
             Instr::ExtAlu { .. } => &mut self.xalu,
             Instr::Select { .. } => &mut self.select,
             Instr::BitDec { .. } => &mut self.bitdec,
-            Instr::Hash { .. } => &mut self.hash,
             Instr::Blake3(_) => &mut self.blake3,
             // Pack and Unpack are one chip: both open an `LFM_LANES` row.
             Instr::Pack { .. } | Instr::Unpack { .. } => &mut self.lanes,
@@ -273,7 +271,6 @@ impl ChipRows {
             self.xalu,
             self.select,
             self.bitdec,
-            self.hash,
             self.blake3,
             self.lanes,
             self.hint,
@@ -289,7 +286,6 @@ impl ChipRows {
             g.xalu.real_rows,
             g.select.real_rows,
             g.bitdec.real_rows,
-            g.hash.real_rows,
             g.blake3.real_rows,
             g.lanes.real_rows,
             g.hint.real_rows,
@@ -304,7 +300,7 @@ impl ChipRows {
             census,
             "the schedule handed out a different number of record rows than the \
              compiler emitted column-group rows (order: const, balu, xalu, \
-             select, bitdec, hash, blake3, lanes, hint, public, b3l, mux, cap, \
+             select, bitdec, blake3, lanes, hint, public, b3l, mux, cap, \
              cap_read)"
         );
     }
@@ -330,16 +326,20 @@ mod tests {
     /// ★ The gate: a program whose parallel structure is known by construction,
     /// and the schedule must report exactly it.
     ///
-    /// Four independent chains of three compressions over a shared seed. The
-    /// right answer is a depth-0 level holding the two constants and no hashes,
-    /// then three levels of four hashes each.
+    /// Four independent chains of three lean compressions, each over its own
+    /// block of constants. The right answer is a depth-0 level holding the
+    /// constants and no hashes, then three levels of four hashes each.
     fn four_chains_of_three() -> crate::lfm::compiler::LfmProgram {
+        use crate::lfm::builder::{B3Block, B3Cv};
         let mut b = LfmBuilder::new();
-        let seed = b.digest_const(word(1));
         for chain in 0..4u64 {
-            let mut acc = b.digest_const(word(100 + chain));
+            let w: Vec<_> = (0..4u64)
+                .map(|k| b.digest_const(word(100 * chain + k)).as_cell())
+                .collect();
+            let mut cv = B3Cv::Iv;
             for _ in 0..3 {
-                acc = b.compress(acc, seed);
+                let d = b.b3_compress(cv, B3Block::Lanes([w[0], w[1], w[2], w[3]]), 64, 0);
+                cv = B3Cv::Words(d);
             }
         }
         compile(b.finish())

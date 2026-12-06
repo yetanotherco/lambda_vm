@@ -122,7 +122,7 @@ fn tapped(
     order: &[usize],
 ) -> (LfmExecution, Vec<Vec<(u32, B3lValues)>>) {
     let pieces = pieces();
-    let mut ex = StreamedExecution::new_pieced_tapped(program, pieces.clone(), &HASHER, true)
+    let mut ex = StreamedExecution::new_pieced_tapped(program, pieces.clone(), true)
         .expect("a tapped pieced execution starts");
     let mut waves = vec![ex.take_lean_tap()];
     for &i in order {
@@ -226,7 +226,7 @@ fn the_lean_fill_beside_follows_the_tail_and_its_own_knob_is_on_for_one_alone() 
 fn the_lean_fill_beside_is_the_records_fill_column_for_column() {
     let program = program();
     let words = arena();
-    let reference = execute(&program, std::slice::from_ref(&words), &HASHER).expect("executes");
+    let reference = execute(&program, std::slice::from_ref(&words)).expect("executes");
     let n = program.groups.b3l.real_rows;
     assert_eq!(n, 5 + CHAINS * STEPS);
     let records = build_b3l_traces_held(&program, &reference.records.b3l, B3lHold::Records)
@@ -329,7 +329,7 @@ fn the_level_proof_is_the_same_bytes_with_the_lean_fill_beside() {
         (false, WlfmProving::Streamed),
         (true, WlfmProving::Streamed),
     ] {
-        let exec = execute(&program, arenas, &HASHER).expect("executes");
+        let exec = execute(&program, arenas).expect("executes");
         let after = proof_bytes(&program, &built, exec, None, hold_chips, proving)
             .expect("the fill after the execution proves and verifies");
         let (exec, waves) = tapped(&program, &words, &[3, 1, 0, 2]);

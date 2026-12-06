@@ -109,8 +109,8 @@ fn chip_records_host_fill_is_chip_trace() {
     let mut built = build(&program);
     built.hold_chip_prefixes().expect("the prefixes pack");
     let a = &built.artifacts;
-    let exec = execute(&program, &arenas(), &HASHER).expect("executes");
-    let mut traces = super::trace::build_traces_with_hasher(&program, &exec.records, HASHER);
+    let exec = execute(&program, &arenas()).expect("executes");
+    let mut traces = super::trace::build_traces(&program, &exec.records);
     let mut exec = exec;
     let values = LfmChipValues::take(&mut exec.records);
     let airs = a.airs();
@@ -296,7 +296,7 @@ fn a_forged_value_word_in_the_records_is_refused() {
     let program = every_chip(5, 9);
     let built = build(&program);
     let forged = |by: u64| {
-        let mut exec = execute(&program, &arenas(), &HASHER).expect("executes");
+        let mut exec = execute(&program, &arenas()).expect("executes");
         let out = &mut exec.records.balu[2].out;
         *out += FE::from(by);
         super::proof::lfm_fill_executed_holding(&program, exec, HASHER, 0.0, &Vec::new(), true)

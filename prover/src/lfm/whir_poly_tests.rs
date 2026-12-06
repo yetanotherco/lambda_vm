@@ -128,12 +128,7 @@ fn eq_over_no_variables_is_the_empty_product() {
     );
 
     let program = eq_only_program(0);
-    let exec = execute(
-        &program,
-        &[Vec::new()],
-        &crate::hash_pin::LEVELS_HASH_SOCKET,
-    )
-    .expect("the eq leg executes over an empty point");
+    let exec = execute(&program, &[Vec::new()]).expect("the eq leg executes over an empty point");
     let got = word_as_ext(&exec.public_words[0].1).expect("a published extension value");
     let want = eq_eval::<GoldilocksExtension>(&[], &[]).expect("the host agrees on the width");
     assert_eq!(
@@ -255,8 +250,7 @@ fn a_degree_zero_rule_is_verified_at_degree_one() {
         arena.push(ext_word(r));
     }
     let program = sumcheck_program(1, rounds);
-    let exec = execute(&program, &[arena], &crate::hash_pin::LEVELS_HASH_SOCKET)
-        .expect("the sumcheck leg executes at the clamped width");
+    let exec = execute(&program, &[arena]).expect("the sumcheck leg executes at the clamped width");
     let got = word_as_ext(&exec.public_words[0].1).expect("a published claim");
     assert_eq!(
         got, host.expected_evaluation,
@@ -332,8 +326,7 @@ fn the_shift_leg_computes_what_the_host_computes() {
             let x = sample(seed, n);
             let y = sample(seed ^ 0xFFFF, n);
             let arenas = vec![x.iter().chain(y.iter()).map(ext_word).collect::<Vec<_>>()];
-            let exec = execute(&program, &arenas, &crate::hash_pin::LEVELS_HASH_SOCKET)
-                .expect("the shift leg executes");
+            let exec = execute(&program, &arenas).expect("the shift leg executes");
             let got = word_as_ext(&exec.public_words[0].1).expect("a published extension value");
             let want = shift_eval(&x, &y, k).expect("the host agrees on the width");
             assert_eq!(got, want, "shift_{k} over {n} variables at seed {seed:#x}");

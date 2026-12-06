@@ -114,48 +114,6 @@ pub mod bitdec {
     pub const PREP_WIDTH: usize = 2 + 2 * NUM_BITS + 4; // 134
 }
 
-/// `LFM_HASH` — the hash chiplet (frozen tuple contract).
-///
-/// Four mode selectors, all preprocessed, at most one of them set:
-///
-/// | selector | shape | domain |
-/// |---|---|---|
-/// | `MODE_C` | 2 cells → 1 | Merkle parent / 2-to-1 compress |
-/// | `MODE_T` | 2 cells → 1 | a Fiat–Shamir transcript step |
-/// | `MODE_L` | **1 cell → 1** | a **leaf** over four arbitrary FIELD ELEMENTS† |
-/// | `MODE_P` | 3 cells → 3 | the full permutation |
-///
-/// Being preprocessed is what makes them trustworthy: a row's mode is fixed by
-/// its position in the committed instruction group, so a prover chooses neither
-/// which domain a row hashes in nor which input semantics it has.
-///
-/// † The mode is a shape the machine offers; whether a leaf and a parent are
-/// actually different FUNCTIONS is the hasher's business. BLAKE3 separates them
-/// by tag, and a single-domain hasher does not — see `LfmHasher::leaf_out`.
-pub mod hash {
-    pub const IN_ADDR0: usize = 0;
-    pub const IN_ADDR1: usize = 1;
-    pub const IN_ADDR2: usize = 2;
-    pub const OUT_ADDR0: usize = 3;
-    pub const OUT_ADDR1: usize = 4;
-    pub const OUT_ADDR2: usize = 5;
-    pub const MODE_C: usize = 6;
-    pub const MODE_P: usize = 7;
-    /// Keep the transcript selector in the selector run. Permute retains its own meaning under
-    /// hashers that support it.
-    pub const MODE_T: usize = 8;
-    /// Select felt-input leaf semantics. BLAKE3 hashes the checked halves of four arbitrary
-    /// Goldilocks elements under `"LFML"`. Keep this column in the selector run.
-    pub const MODE_L: usize = 9;
-    /// Mode selectors, contiguous from [`MODE_C`]: exactly one is set on a real
-    /// row.
-    pub const NUM_SELECTORS: usize = 4;
-    pub const MULT0: usize = 10;
-    pub const MULT1: usize = 11;
-    pub const MULT2: usize = 12;
-    pub const PREP_WIDTH: usize = 13;
-}
-
 /// `LFM_BLAKE3` — the BLAKE3 compression chip: seven machine words of
 /// `h[8] ‖ m[16] ‖ (t_lo, t_hi, block_len, flags)` in, four words of
 /// `out[0..16]` out.

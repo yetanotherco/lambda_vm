@@ -158,12 +158,8 @@ fn the_lean_fold_moves_with_every_input() {
     let honest = fold_coset::<F, E, E>(&values, &domain, index, &alphas).expect("host");
     let run = |values: &[FEE], alphas: &[FEE]| -> FEE {
         let words: Vec<LfmWord> = values.iter().map(ext_word).collect();
-        let exec = execute(
-            &program,
-            &[fold_arena(&words, alphas, index)],
-            &crate::hash_pin::LEVELS_HASH_SOCKET,
-        )
-        .expect("the lean fold executes");
+        let exec = execute(&program, &[fold_arena(&words, alphas, index)])
+            .expect("the lean fold executes");
         word_as_ext(&exec.public_words[0].1).expect("a value")
     };
     assert_eq!(run(&values, &alphas), honest);

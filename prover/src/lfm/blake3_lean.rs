@@ -802,7 +802,7 @@ impl ConstraintSet<F, E> for HeadConstraints {
             }
         }
         // `v < p ⟺ ¬(hi = 2³²−1 ∧ lo ≠ 0)` for halves already known u32:
-        // the socket's Z/GINV idiom (`blake3_socket.rs`, LEAF mode).
+        // the Z/GINV idiom (`BITDEC`'s canonicity check).
         for f in 0..8 {
             if self.drop_canonicity {
                 for k in 0..3 {

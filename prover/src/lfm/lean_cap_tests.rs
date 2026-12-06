@@ -98,14 +98,14 @@ fn a_read_at_a_wrong_index_is_refused() {
     let program = program();
     let build = build(&program);
     // The control: the same path, untampered, verifies.
-    let exec = execute(&program, &[], &HASHER).expect("executes");
+    let exec = execute(&program, &[]).expect("executes");
     assert!(verifies(&build, &prove(&build, &program, exec)));
 
-    let mut exec = execute(&program, &[], &HASHER).expect("executes");
+    let mut exec = execute(&program, &[]).expect("executes");
     forge_read(&mut exec, 0, word(A[4]));
     assert!(!verifies(&build, &prove(&build, &program, exec)));
 
-    let mut exec = execute(&program, &[], &HASHER).expect("executes");
+    let mut exec = execute(&program, &[]).expect("executes");
     forge_read(&mut exec, 0, word(A[4]));
     exec.records.cap_read[0].index = FE::from(4u64);
     assert!(!verifies(&build, &prove(&build, &program, exec)));
@@ -156,7 +156,7 @@ fn a_table_word_off_its_cell_is_refused_and_the_cell_read_is_load_bearing() {
         });
         let program = if drop { unbound(program()) } else { program() };
         let build = build(&program);
-        let mut exec = execute(&program, &[], &HASHER).expect("executes");
+        let mut exec = execute(&program, &[]).expect("executes");
         exec.records.cap[5] = forged;
         forge_read(&mut exec, 0, forged);
         forge_read(&mut exec, 2, forged);
@@ -179,7 +179,7 @@ fn a_read_through_one_trees_handle_is_not_answered_from_another() {
     let _fast = test_format::set(Some(2));
     let program = program();
     let build = build(&program);
-    let mut exec = execute(&program, &[], &HASHER).expect("executes");
+    let mut exec = execute(&program, &[]).expect("executes");
     forge_read(&mut exec, 1, word(B[3]));
     exec.records.cap_read[1].tag = FE::one();
     assert!(!verifies(&build, &prove(&build, &program, exec)));
@@ -217,7 +217,7 @@ fn a_dropped_multiplicity_is_refused() {
     let _fast = test_format::set(Some(2));
     let program = program();
     let build = build(&program);
-    let exec = execute(&program, &[], &HASHER).expect("executes");
+    let exec = execute(&program, &[]).expect("executes");
     let mut filled =
         super::proof::lfm_fill_executed_under(&program, exec, HASHER, 0.0, &Vec::new());
     let (t, r) = cap_chunk(&mut filled, 5);
@@ -249,7 +249,7 @@ fn a_padding_rows_offer_is_refused_and_its_gate_is_load_bearing() {
             ..Default::default()
         });
         let build = build(&program);
-        let mut exec = execute(&program, &[], &HASHER).expect("executes");
+        let mut exec = execute(&program, &[]).expect("executes");
         forge_read(&mut exec, 4, forged);
         let mut filled =
             super::proof::lfm_fill_executed_under(&program, exec, HASHER, 0.0, &Vec::new());
@@ -287,7 +287,7 @@ fn a_read_past_the_table_does_not_execute() {
     b.public(out);
     let program = compile(b.finish());
     assert!(matches!(
-        execute(&program, &[], &HASHER),
+        execute(&program, &[]),
         Err(LfmExecError::CapIndexOutOfRange { tag: 0, index: 4 })
     ));
 }

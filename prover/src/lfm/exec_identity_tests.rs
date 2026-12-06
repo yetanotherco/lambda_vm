@@ -55,7 +55,7 @@ const GATE_COALESCE_BELOW: usize = 2;
 
 /// The serial reference: the interpreter as it stands.
 fn reference(case: &Case) -> LfmExecution {
-    execute_scheduled(&case.program, &case.arenas, &case.hasher, Schedule::Serial)
+    execute_scheduled(&case.program, &case.arenas, Schedule::Serial)
         .unwrap_or_else(|e| panic!("{}: the reference must execute: {e:?}", case.name))
 }
 
@@ -64,7 +64,6 @@ fn candidate(case: &Case) -> LfmExecution {
     execute_scheduled(
         &case.program,
         &case.arenas,
-        &case.hasher,
         Schedule::LevelParallel {
             coalesce_below: GATE_COALESCE_BELOW,
         },
@@ -122,7 +121,6 @@ pub(super) fn assert_executions_identical(
     assert_rows_identical(case, "LFM_XALU", &ra.xalu, &rb.xalu);
     assert_rows_identical(case, "LFM_SELECT", &ra.select, &rb.select);
     assert_rows_identical(case, "LFM_BITDEC", &ra.bitdec, &rb.bitdec);
-    assert_rows_identical(case, "LFM_HASH", &ra.hash, &rb.hash);
     assert_rows_identical(case, "LFM_BLAKE3", &ra.blake3, &rb.blake3);
     assert_rows_identical(case, "LFM_LANES", &ra.lanes, &rb.lanes);
     assert_rows_identical(case, "LFM_HINT", &ra.hint, &rb.hint);
@@ -171,12 +169,10 @@ fn lean_compressions_run_in_levels_identically() {
     }
     let program = super::compiler::compile(b.finish());
     super::validator::validate(&program).expect("admissible");
-    let hasher = super::hash::HasherKind::Poseidon1W16;
-    let a = execute_scheduled(&program, &[], &hasher, Schedule::Serial).expect("serial");
+    let a = execute_scheduled(&program, &[], Schedule::Serial).expect("serial");
     let c = execute_scheduled(
         &program,
         &[],
-        &hasher,
         Schedule::LevelParallel {
             coalesce_below: GATE_COALESCE_BELOW,
         },
@@ -224,7 +220,6 @@ fn the_parallel_executor_is_byte_identical_to_the_serial_reference() {
             ("LFM_XALU", r.xalu.len()),
             ("LFM_SELECT", r.select.len()),
             ("LFM_BITDEC", r.bitdec.len()),
-            ("LFM_HASH", r.hash.len()),
             ("LFM_BLAKE3", r.blake3.len()),
             ("LFM_LANES", r.lanes.len()),
             ("LFM_HINT", r.hint.len()),
@@ -249,7 +244,7 @@ fn the_parallel_executor_is_byte_identical_to_the_serial_reference() {
             case.name,
             case.program.num_addrs,
             case.program.instrs.len(),
-            r.hash.len(),
+            r.b3l.len(),
             r.balu.len() + r.xalu.len() + r.select.len() + r.bitdec.len() + r.lanes.len(),
             a.public_words.len(),
             p.hash_depth,
@@ -291,8 +286,8 @@ fn the_parallel_executor_is_byte_identical_to_the_serial_reference() {
 
 /// ⛔ The laptop's case list is a TOY next to a wrap (17,627 wide and 2,237 deep
 /// on the 2026-09-12 reading; these cases measure **15 wide and 14 deep**, and
-/// only the `FriToyV0` case has any `Instr::Hash` at all — the sponge program
-/// drives the BLAKE3 chip, which is not hash rows). The
+/// only the value-chips case has lean compressions, the levels' hashes — the
+/// sponge program drives the wide BLAKE3 chip, which is not a level hash). The
 /// floors below are what the list does provide, held against shrinkage; they are
 /// not a claim that this gate covers production shapes. The gate that does is
 /// the tree-scale `IDENTITY:` diff.
@@ -314,33 +309,11 @@ const RECORDED_CHIPS: &[&str] = &[
     "LFM_XALU",
     "LFM_SELECT",
     "LFM_BITDEC",
-    "LFM_HASH",
     "LFM_BLAKE3",
     "LFM_LANES",
     "LFM_HINT",
     "LFM_PUBLIC",
 ];
-
-/// The record-slot plan's unit cost, pinned.
-///
-/// A level-parallel executor pre-sizes `records.hash` and has each hash write
-/// its own slot, so the vector's footprint is the plan's memory cost and is
-/// quoted in the design note. It is twelve `IN` felts and twelve `OUT` felts of
-/// eight bytes with nothing else in the struct; pinning it here is what stops
-/// that quote from becoming a stale number if a column is ever added.
-#[test]
-fn a_hash_record_slot_is_192_bytes() {
-    assert_eq!(
-        std::mem::size_of::<super::executor::HashRow>(),
-        192,
-        "a hash record is 24 Goldilocks felts and nothing else"
-    );
-    assert_eq!(
-        std::mem::size_of::<crate::tables::types::FE>(),
-        8,
-        "a Goldilocks felt is one u64, which is what the 192 above is built on"
-    );
-}
 
 /// Every record row's width, pinned.
 ///
@@ -352,7 +325,7 @@ fn a_hash_record_slot_is_192_bytes() {
 #[test]
 fn the_record_rows_are_the_widths_the_sizing_assumes() {
     use super::blake3_chip::Blake3Values;
-    use super::executor::{BaluRow, BitDecRow, HashRow, SelectRow, XaluRow};
+    use super::executor::{BaluRow, BitDecRow, SelectRow, XaluRow};
     use super::word::LfmWord;
     use std::mem::size_of;
 
@@ -361,7 +334,6 @@ fn the_record_rows_are_the_widths_the_sizing_assumes() {
         ("XaluRow", size_of::<XaluRow>(), 96),
         ("SelectRow", size_of::<SelectRow>(), 136),
         ("BitDecRow", size_of::<BitDecRow>(), 528),
-        ("HashRow", size_of::<HashRow>(), 192),
         ("Blake3Values", size_of::<Blake3Values>(), 112),
         ("LfmWord", size_of::<LfmWord>(), 32),
     ] {
@@ -395,7 +367,6 @@ fn a_failed_walk_yields_no_records_at_all() {
         let out = super::executor::execute_with_merged_levels(
             &case.program,
             &case.arenas,
-            &case.hasher,
             GATE_COALESCE_BELOW,
             2,
         );
@@ -436,7 +407,6 @@ fn merging_adjacent_levels_fails_at_one_address_every_run() {
             let err = super::executor::execute_with_merged_levels(
                 &case.program,
                 &case.arenas,
-                &case.hasher,
                 GATE_COALESCE_BELOW,
                 2,
             )
@@ -459,7 +429,7 @@ fn merging_adjacent_levels_fails_at_one_address_every_run() {
                 .iter()
                 .find(|i| i.writes().iter().any(|a| a.0 == addr));
             assert!(
-                matches!(writer, Some(super::instr::Instr::Hash { .. })),
+                matches!(writer, Some(super::instr::Instr::B3l(_))),
                 "{}: the premature read was of address {addr}, which is written \
                  by {writer:?} rather than by a hash — the mutation broke some \
                  other ordering",
@@ -513,7 +483,7 @@ fn three_children_program(len_bytes: usize) -> super::compiler::LfmProgram {
 fn streamed(case: &Case, order: &[usize]) -> (LfmExecution, Vec<usize>) {
     use super::executor::StreamedExecution;
     let groups: Vec<usize> = (0..case.arenas.len()).collect();
-    let mut ex = StreamedExecution::new(&case.program, groups, &case.hasher)
+    let mut ex = StreamedExecution::new(&case.program, groups)
         .unwrap_or_else(|e| panic!("{}: a streamed execution starts: {e:?}", case.name));
     let mut ran = vec![ex.ran()];
     for &g in order {
@@ -542,7 +512,6 @@ fn three_children_case() -> Case {
         name: "ThreeChildren(202)",
         program: three_children_program(len),
         arenas: vec![arena(0), arena(1), arena(2)],
-        hasher: super::hash::HasherKind::Test,
     }
 }
 
@@ -596,8 +565,7 @@ fn a_streamed_execution_is_byte_identical_in_any_landing_order() {
 fn a_streamed_execution_refuses_an_incomplete_or_malformed_landing() {
     use super::executor::StreamedExecution;
     let node = three_children_case();
-    let start =
-        || StreamedExecution::new(&node.program, vec![0, 1, 2], &node.hasher).expect("starts");
+    let start = || StreamedExecution::new(&node.program, vec![0, 1, 2]).expect("starts");
 
     let mut ex = start();
     ex.land(0, std::slice::from_ref(&node.arenas[0]))
@@ -669,7 +637,6 @@ fn one_arena_case() -> (Case, u32) {
         name: "OneArenaThreeRuns(202)",
         program: super::compiler::compile(b.finish()),
         arenas: vec![words],
-        hasher: super::hash::HasherKind::Test,
     };
     (case, halves)
 }
@@ -706,7 +673,7 @@ fn pieced(
     order: &[usize],
 ) -> (LfmExecution, Vec<usize>) {
     use super::executor::StreamedExecution;
-    let mut ex = StreamedExecution::new_pieced(&case.program, pieces.to_vec(), &case.hasher)
+    let mut ex = StreamedExecution::new_pieced(&case.program, pieces.to_vec())
         .unwrap_or_else(|e| panic!("{}: a pieced execution starts: {e:?}", case.name));
     let mut ran = vec![ex.ran()];
     for &i in order {
@@ -730,14 +697,9 @@ fn pieced_bucketed(
     order: &[usize],
 ) -> (LfmExecution, Vec<usize>) {
     use super::executor::StreamedExecution;
-    let mut ex = StreamedExecution::new_pieced_bucketed(
-        &case.program,
-        pieces.to_vec(),
-        &case.hasher,
-        false,
-        true,
-    )
-    .unwrap_or_else(|e| panic!("{}: a bucketed execution starts: {e:?}", case.name));
+    let mut ex =
+        StreamedExecution::new_pieced_bucketed(&case.program, pieces.to_vec(), false, true)
+            .unwrap_or_else(|e| panic!("{}: a bucketed execution starts: {e:?}", case.name));
     let mut ran = vec![ex.ran()];
     for &i in order {
         let p = pieces[i];
@@ -862,15 +824,9 @@ fn bucketed_waves_run_each_level_in_the_levels_own_order() {
 fn a_fast_setup_runs_the_same_waves() {
     use super::executor::{StreamedExecution, wave_trace};
     let run = |case: &Case, pieces: &[super::executor::ArenaPiece], order: &[usize], fast: bool| {
-        let mut ex = StreamedExecution::new_pieced_setup(
-            &case.program,
-            pieces.to_vec(),
-            &case.hasher,
-            false,
-            true,
-            fast,
-        )
-        .unwrap_or_else(|e| panic!("{}: starts: {e:?}", case.name));
+        let mut ex =
+            StreamedExecution::new_pieced_setup(&case.program, pieces.to_vec(), false, true, fast)
+                .unwrap_or_else(|e| panic!("{}: starts: {e:?}", case.name));
         for &i in order {
             let p = pieces[i];
             let words =
@@ -927,7 +883,6 @@ fn pieced_in_order(
     let mut ex = StreamedExecution::new_pieced_in_order(
         &case.program,
         pieces.to_vec(),
-        &case.hasher,
         false,
         true,
         fast,
@@ -1061,7 +1016,6 @@ fn the_in_order_buckets_are_the_buckets() {
                 StreamedExecution::new_pieced_in_order(
                     &case.program,
                     pieces.clone(),
-                    &case.hasher,
                     false,
                     true,
                     fast,
@@ -1095,16 +1049,9 @@ fn an_in_order_execution_refuses_what_the_pieced_one_refuses() {
     };
     let pieces = vec![piece(0, h, 0), piece(h, h, 1), piece(2 * h, h, 2)];
     let words = |k: u32| &leaf.arenas[0][(k * h) as usize..((k + 1) * h) as usize];
-    let mut ex = StreamedExecution::new_pieced_in_order(
-        &leaf.program,
-        pieces,
-        &leaf.hasher,
-        false,
-        true,
-        true,
-        true,
-    )
-    .expect("starts");
+    let mut ex =
+        StreamedExecution::new_pieced_in_order(&leaf.program, pieces, false, true, true, true)
+            .expect("starts");
     ex.land_piece(1, words(1)).expect("lands");
     assert!(
         matches!(ex.land_piece(1, words(1)), Err(LfmExecError::Internal(_))),
@@ -1192,7 +1139,7 @@ fn a_pieced_execution_refuses_bad_pieces_and_bad_landings() {
     };
     let refused = |pieces: Vec<ArenaPiece>| {
         matches!(
-            StreamedExecution::new_pieced(&leaf.program, pieces, &leaf.hasher),
+            StreamedExecution::new_pieced(&leaf.program, pieces),
             Err(LfmExecError::Internal(_))
         )
     };
@@ -1236,9 +1183,7 @@ fn a_pieced_execution_refuses_bad_pieces_and_bad_landings() {
 
     let pieces = vec![piece(0, h, 0), piece(h, h, 1), piece(2 * h, h, 2)];
     let words = |k: u32| &leaf.arenas[0][(k * h) as usize..((k + 1) * h) as usize];
-    let start = || {
-        StreamedExecution::new_pieced(&leaf.program, pieces.clone(), &leaf.hasher).expect("starts")
-    };
+    let start = || StreamedExecution::new_pieced(&leaf.program, pieces.clone()).expect("starts");
     let mut ex = start();
     ex.land_piece(1, words(1)).expect("lands");
     assert!(
@@ -1272,8 +1217,7 @@ fn a_pieced_execution_refuses_bad_pieces_and_bad_landings() {
         ),
         "a pieced execution lands pieces only"
     );
-    let mut plain =
-        StreamedExecution::new(&leaf.program, vec![0], &leaf.hasher).expect("starts unpieced");
+    let mut plain = StreamedExecution::new(&leaf.program, vec![0]).expect("starts unpieced");
     assert!(
         matches!(
             plain.land_piece(0, words(0)),
@@ -1342,7 +1286,6 @@ fn uneven_children_case(counts: &[usize]) -> Case {
         name: "UnevenChildren(202)",
         program: super::compiler::compile(b.finish()),
         arenas: (0..counts.iter().sum::<usize>()).map(arena).collect(),
-        hasher: super::hash::HasherKind::Test,
     }
 }
 
@@ -1352,7 +1295,6 @@ pub(super) fn streamed_top_over(
     words: &[Vec<Vec<super::word::LfmWord>>],
     split: &[usize],
     order: &[usize],
-    hasher: &(impl super::hash::LfmHasher + Sync),
 ) -> Result<LfmExecution, String> {
     let children = words.len();
     let arenas = program.arena_schema.lens.len();
@@ -1366,8 +1308,8 @@ pub(super) fn streamed_top_over(
         .enumerate()
         .flat_map(|(child, &count)| std::iter::repeat_n(child, count))
         .collect();
-    let mut execution = super::executor::StreamedExecution::new(program, group_of, hasher)
-        .map_err(|e| format!("{e:?}"))?;
+    let mut execution =
+        super::executor::StreamedExecution::new(program, group_of).map_err(|e| format!("{e:?}"))?;
     for &child in order {
         execution
             .land(child, &words[child])
@@ -1391,7 +1333,7 @@ fn streamed_top(
             case.arenas[at - n..at].to_vec()
         })
         .collect();
-    streamed_top_over(&case.program, &words, split, order, &case.hasher)
+    streamed_top_over(&case.program, &words, split, order)
 }
 
 /// ★ A streamed top splits its arenas by what each child supplies, not
@@ -1476,12 +1418,10 @@ fn lean_muxes_run_in_levels_identically() {
     }
     let program = super::compiler::compile(b.finish());
     super::validator::validate(&program).expect("admissible");
-    let hasher = super::hash::HasherKind::Poseidon1W16;
-    let a = execute_scheduled(&program, &[], &hasher, Schedule::Serial).expect("serial");
+    let a = execute_scheduled(&program, &[], Schedule::Serial).expect("serial");
     let c = execute_scheduled(
         &program,
         &[],
-        &hasher,
         Schedule::LevelParallel {
             coalesce_below: GATE_COALESCE_BELOW,
         },
@@ -1535,12 +1475,10 @@ fn lean_cap_reads_run_in_levels_identically() {
     }
     let program = super::compiler::compile(b.finish());
     super::validator::validate(&program).expect("admissible");
-    let hasher = super::hash::HasherKind::Poseidon1W16;
-    let a = execute_scheduled(&program, &[], &hasher, Schedule::Serial).expect("serial");
+    let a = execute_scheduled(&program, &[], Schedule::Serial).expect("serial");
     let c = execute_scheduled(
         &program,
         &[],
-        &hasher,
         Schedule::LevelParallel {
             coalesce_below: GATE_COALESCE_BELOW,
         },

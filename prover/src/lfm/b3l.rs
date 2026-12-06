@@ -142,7 +142,6 @@ mod tests {
     use crate::lfm::builder::{B3Block, B3Cv, Cell, LfmBuilder};
     use crate::lfm::compiler::{LfmProgram, compile};
     use crate::lfm::executor::{LfmExecError, execute};
-    use crate::lfm::hash::HasherKind;
     use crypto::hash::blake3::Blake3Std;
     use crypto::hash::blake3::chain::{BLOCK_LEN, block_flags, block_len_of, num_blocks};
     use crypto::merkle_tree::backends::blake3_joint::{joint_leaf, joint_leaf_midstate};
@@ -224,7 +223,7 @@ mod tests {
     }
 
     fn run(program: &LfmProgram) -> crate::lfm::executor::LfmExecution {
-        execute(program, &[], &HasherKind::Test).expect("the program executes")
+        execute(program, &[]).expect("the program executes")
     }
 
     /// The digest the machine wrote at `cells`, as `Blake3Std`'s bytes.
@@ -378,7 +377,7 @@ mod tests {
             .as_cell();
         b.b3_compress(B3Cv::Iv, B3Block::Lanes([ok, bad, ok, ok]), 64, 11);
         let program = compile(b.finish());
-        let err = execute(&program, &[], &HasherKind::Test).expect_err("refused");
+        let err = execute(&program, &[]).expect_err("refused");
         assert!(
             matches!(err, LfmExecError::NotU32Half { lane: 1, .. }),
             "{err:?}"
@@ -389,7 +388,7 @@ mod tests {
         b.b3_compress(B3Cv::Words([ok, bad]), B3Block::Lanes([ok; 4]), 64, 11);
         let program = compile(b.finish());
         assert!(matches!(
-            execute(&program, &[], &HasherKind::Test),
+            execute(&program, &[]),
             Err(LfmExecError::NotU32Half { lane: 3, .. })
         ));
     }

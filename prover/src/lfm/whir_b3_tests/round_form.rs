@@ -364,7 +364,7 @@ fn arena_as(shape: &ChainShape, f: &Fixture, proof: &ChainProof<F, E>) -> Vec<Lf
 }
 
 pub(super) fn runs(program: &LfmProgram, words: Vec<LfmWord>) -> bool {
-    execute(program, &[words], &crate::hash_pin::LEVELS_HASH_SOCKET).is_ok()
+    execute(program, &[words]).is_ok()
 }
 
 /// ★ THE ROUND-FORM GATE. Every round-form chain the host accepts executes,
@@ -376,12 +376,8 @@ fn a_round_form_blake3_chain_executes_and_costs_its_closed_form() {
         for c in cases() {
             let f = fixture(&c);
             let leg = program(&f.shape);
-            execute(
-                &leg,
-                &[arena(&f, &f.proof)],
-                &crate::hash_pin::LEVELS_HASH_SOCKET,
-            )
-            .unwrap_or_else(|e| panic!("{lowering} {c:?}: refused an accepted proof: {e:?}"));
+            execute(&leg, &[arena(&f, &f.proof)])
+                .unwrap_or_else(|e| panic!("{lowering} {c:?}: refused an accepted proof: {e:?}"));
             let (emitted, other) = hash_rows(&leg);
             assert_eq!(other, 0, "{c:?}: BLAKE3 alone");
             assert_eq!(
@@ -566,12 +562,8 @@ fn a_round_form_blake3_chain_draws_the_hosts_stream_and_closes_on_its_weight() {
         for c in cases().into_iter().flat_map(|c| [c, c.fri()]) {
             let f = fixture(&c);
             let (leg, published, _) = emit(&f.shape, true);
-            let exec = execute(
-                &leg,
-                &[arena(&f, &f.proof)],
-                &crate::hash_pin::LEVELS_HASH_SOCKET,
-            )
-            .unwrap_or_else(|e| panic!("{lowering} {c:?}: refused an accepted proof: {e:?}"));
+            let exec = execute(&leg, &[arena(&f, &f.proof)])
+                .unwrap_or_else(|e| panic!("{lowering} {c:?}: refused an accepted proof: {e:?}"));
             let words: Vec<LfmWord> = exec.public_words.iter().map(|(_, w)| *w).collect();
             let mut at = 0usize;
             let machine: Vec<HostDraw> = published
@@ -1040,10 +1032,7 @@ fn the_round_form_census_of_a_blake3_base_group() {
             chain_perms(&shape, entry),
             "{name}: the closed form"
         );
-        let chips = super::super::airs::lfm_chip_census_with_hasher(
-            &leg,
-            leg.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
-        );
+        let chips = super::super::airs::lfm_chip_census(&leg);
         let muxes = super::lean_mux_cells(&leg);
         let field: u64 = chips
             .iter()
@@ -1195,7 +1184,7 @@ fn a_lean_round_form_chain_has_no_tail_round_and_executes() {
         );
         let leg = program(&lean);
         let words = arena_as(&lean, &f, &f.proof);
-        execute(&leg, &[words], &crate::hash_pin::LEVELS_HASH_SOCKET)
+        execute(&leg, &[words])
             .unwrap_or_else(|e| panic!("{lowering}: the lean round-form chain refused: {e:?}"));
         assert_eq!(
             hash_rows(&leg).0,

@@ -35,7 +35,7 @@ use super::word::LfmWord;
 pub struct ProveSplit {
     /// `execute` — the LFM interpreter's walk over the program.
     pub execute: f64,
-    /// `build_traces_with_hasher` — the chip trace fill.
+    /// `build_traces` — the chip trace fill.
     pub fill: f64,
     /// `prove_traces_with_hasher` — AIR construction, the transcript and
     /// `multi_prove` itself, NET of any wait for the card.
@@ -232,8 +232,8 @@ pub(crate) fn lfm_fill_executed_parts(
     let chips = (hold_chips && plan.is_empty())
         .then(|| super::chip_records::LfmChipValues::take(&mut records));
     let traces = match chips {
-        Some(_) => super::trace::build_traces_chips_held(program, &records, hasher),
-        None => build_traces_with_merge(program, &records, hasher, plan),
+        Some(_) => super::trace::build_traces_chips_held(program, &records),
+        None => build_traces_with_merge(program, &records, plan),
     };
     let chips_secs = t.elapsed().as_secs_f64();
     let t_lean = Instant::now();
@@ -350,8 +350,8 @@ fn lfm_fill_parts_at_once(
             let chips = (hold_chips && plan.is_empty())
                 .then(|| super::chip_records::LfmChipValues::take(&mut records));
             let traces = match chips {
-                Some(_) => super::trace::build_traces_chips_held(program, &records, hasher),
-                None => build_traces_with_merge(program, &records, hasher, plan),
+                Some(_) => super::trace::build_traces_chips_held(program, &records),
+                None => build_traces_with_merge(program, &records, plan),
             };
             let chips_secs = t.elapsed().as_secs_f64();
             // The chips' records are dead once their traces exist.

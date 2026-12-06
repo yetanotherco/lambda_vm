@@ -232,8 +232,7 @@ fn the_weight_leg_computes_what_the_host_computes() {
 
                 let program = weight_program(&shape, poly);
                 let arena = weight_arena(&at, &points, &weights);
-                let exec = execute(&program, &[arena], &crate::hash_pin::LEVELS_HASH_SOCKET)
-                    .expect("the weight leg executes");
+                let exec = execute(&program, &[arena]).expect("the weight leg executes");
                 let got = word_as_ext(&exec.public_words[0].1).expect("a published weight");
                 assert_eq!(
                     got, want,
@@ -605,13 +604,12 @@ fn the_stacked_verify_executes_on_a_proof_the_host_accepts() {
         let fixture = fixture(&group);
         let program = stacked_program(&fixture);
         let arena = stacked_arena(&fixture, &fixture.proof);
-        let exec = execute(&program, &[arena], &crate::hash_pin::LEVELS_HASH_SOCKET)
-            .unwrap_or_else(|e| {
-                panic!(
-                    "{}: the machine must execute the host's proof: {e:?}",
-                    fixture.name
-                )
-            });
+        let exec = execute(&program, &[arena]).unwrap_or_else(|e| {
+            panic!(
+                "{}: the machine must execute the host's proof: {e:?}",
+                fixture.name
+            )
+        });
         let gamma = word_as_ext(&exec.public_words[0].1).expect("a published challenge");
         assert_eq!(
             gamma, fixture.gamma,
@@ -622,12 +620,7 @@ fn the_stacked_verify_executes_on_a_proof_the_host_accepts() {
         let last = forged.polys.len() - 1;
         forged.polys[last].final_value += FEE::one();
         assert!(
-            execute(
-                &program,
-                &[stacked_arena(&fixture, &forged)],
-                &crate::hash_pin::LEVELS_HASH_SOCKET
-            )
-            .is_err(),
+            execute(&program, &[stacked_arena(&fixture, &forged)]).is_err(),
             "{}: the last chain's final value off must have no execution",
             fixture.name
         );

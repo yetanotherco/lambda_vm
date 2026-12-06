@@ -132,7 +132,7 @@ pub const MAIN_COLUMNS: usize = cols::NUM_COLUMNS - cols::PREP_WIDTH;
 /// independent settings could desynchronize lookup sends and multiplicities.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FlowConfig {
-    /// Rounds of 8 G-calls. 6 for this chip; [`super::blake3_socket`] sweeps.
+    /// Rounds of 8 G-calls. 6 for this chip.
     pub rounds: usize,
     /// How many of the eight `out[i] = v[i] ^ v[i+8]` words to produce — the
     /// truncation window. 8 here; 4 for the socket, whose digest is one cell.
@@ -255,49 +255,28 @@ pub(crate) fn run_flow<T: Blake3Flow>(f: &mut T, cfg: FlowConfig) {
 // Wire interpretation (columns)
 // =========================================================================
 
-/// A 32-bit word as wiring: four byte columns (LSB first), a constant, or a
-/// constant selected by preprocessed mode columns.
+/// A 32-bit word as wiring: four byte columns (LSB first) or a constant.
 /// Constants only ever appear as the IV `v[c]` operands of round-0 add2s.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WordRef {
     Cols([usize; 4]),
     Const(u32),
-    /// Select the domain tag from preprocessed columns. This linear form adds no witness or range
-    /// check and keeps the degree of `add3` unchanged.
-    ModeSelected(&'static [(usize, u32)]),
 }
 
 impl WordRef {
     /// Byte `b` for a byte-granular consumer such as `ByteAlu[XOR]`.
-    ///
-    /// # Panics
-    ///
-    /// For [`WordRef::ModeSelected`], which has no committed bytes. The tag is a message word and
-    /// reaches only `add3`.
     pub(crate) fn byte(self, b: usize) -> ByteRef {
         match self {
             WordRef::Cols(c) => ByteRef::Col(c[b]),
             WordRef::Const(w) => ByteRef::Const(((w >> (8 * b)) & 0xFF) as u8),
-            WordRef::ModeSelected(_) => unreachable!(
-                "a mode-selected word is a whole-word value: it reaches add3 and \
-                 nothing byte-granular, so it has no byte columns to name"
-            ),
         }
     }
 
     /// Rotate by whole bytes using constant arithmetic or column relabeling.
-    ///
-    /// # Panics
-    ///
-    /// For [`WordRef::ModeSelected`], which has no bytes to permute.
     pub(crate) fn rotr_bytes(self, bytes: usize) -> WordRef {
         match self {
             WordRef::Cols(c) => WordRef::Cols(core::array::from_fn(|j| c[(j + bytes) % 4])),
             WordRef::Const(v) => WordRef::Const(v.rotate_right(8 * bytes as u32)),
-            WordRef::ModeSelected(_) => unreachable!(
-                "a mode-selected word is a whole-word value: it has no byte \
-                 columns to rotate"
-            ),
         }
     }
 }
@@ -654,7 +633,7 @@ fn set_word_bytes(row: &mut [FE], col: usize, w: u32) {
     }
 }
 
-/// Share the value layout between the probe and [`super::trace::build_traces_with_hasher`] so both
+/// Share the value layout between the probe and [`super::trace::build_traces`] so both
 /// fill the columns the constraints read.
 pub fn fill_blake3_witness(row: &mut [FE], v: &Blake3Values) {
     for (i, &w) in v.input_words().iter().enumerate() {
@@ -931,12 +910,6 @@ pub(crate) fn word_expr<B: ConstraintBuilder<F, E>>(b: &B, w: &WordRef) -> B::Ex
                 + b.main(0, c[3]) * b.const_base(16777216)
         }
         WordRef::Const(v) => b.const_base(*v as u64),
-        WordRef::ModeSelected(terms) => {
-            let mut iter = terms.iter();
-            let term = |b: &B, (col, tag): (usize, u32)| b.main(0, col) * b.const_base(tag as u64);
-            let &first = iter.next().expect("a mode-selected word selects something");
-            iter.fold(term(b, first), |acc, &t| acc + term(b, t))
-        }
     }
 }
 
@@ -1002,7 +975,7 @@ impl ConstraintSet<F, E> for Blake3LfmConstraints {
         for rw in &wires.rots {
             let (xlo, xhi) = match &rw.input {
                 WordRef::Cols(c) => (half_expr(b, &[c[0], c[1]]), half_expr(b, &[c[2], c[3]])),
-                WordRef::Const(_) | WordRef::ModeSelected(_) => {
+                WordRef::Const(_) => {
                     unreachable!("shift inputs are always committed XOR outputs")
                 }
             };

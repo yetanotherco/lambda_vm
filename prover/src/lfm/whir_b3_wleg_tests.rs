@@ -16,7 +16,7 @@ use super::executor::execute;
 use super::instr::Instr;
 use super::wlfm::{WlfmBuild, WlfmLevers, WlfmProof, WlfmRate, test_format, verify_wlfm};
 use super::wlfm_leg::{WlfmChild, wlfm_leg_arena, wlfm_leg_program};
-use super::wlfm_tests::{HASHER, honest, prove, under};
+use super::wlfm_tests::{honest, prove, under};
 use super::word::LfmWord;
 
 fn b3_build(program: &LfmProgram, rate: WlfmRate) -> WlfmBuild {
@@ -32,7 +32,7 @@ fn child_of(build: &WlfmBuild, words: usize) -> WlfmChild {
 }
 
 fn runs(program: &LfmProgram, arena: Vec<LfmWord>) -> Result<Vec<(u32, LfmWord)>, String> {
-    execute(program, &[arena], &HASHER)
+    execute(program, &[arena])
         .map(|e| e.public_words)
         .map_err(|e| format!("{e:?}"))
 }
@@ -62,7 +62,7 @@ fn hash_rows(program: &LfmProgram) -> (usize, usize) {
     let other = program
         .instrs
         .iter()
-        .filter(|i| matches!(i, Instr::Hash { .. } | Instr::Blake3(_)))
+        .filter(|i| matches!(i, Instr::Blake3(_)))
         .count();
     (lean, other)
 }
