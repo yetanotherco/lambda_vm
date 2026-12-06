@@ -33,11 +33,14 @@
 //!
 //! # Where the format goes
 //!
-//! Parsed ONCE per process ([`ZfFormat::global`]) and read only where a
-//! production format value is built — [`crate::lfm::proof::aggregation_wrap_options`]
-//! (every LFM proof: wraps, nodes, the root), [`crate::multilinear_prove::chain_config`]
-//! (the WHIR base proofs) and [`crate::lfm::proof::block_base_options`] (the
-//! STARK block's base epochs). From there it travels inside the option types
+//! Parsed ONCE per process ([`ZfFormat::global`]) and read only where a format
+//! value is built from the process: [`BlockFormat::production`](crate::block_whir::BlockFormat::production)
+//! and its tree drop, and [`crate::lfm::proof::block_base_options`] (the base
+//! `cli prove-base` proves). [`crate::lfm::proof::aggregation_wrap_options`] and
+//! [`crate::multilinear_prove::chain_config`] read it too; only tests call them.
+//! The default block fixes its format in code
+//! ([`default_block_refused_words`](crate::lfm::levels::default_block_refused_words)
+//! refuses these words when set). From there it travels inside the option types
 //! the crypto crates already take — `stark::ProofOptions` and
 //! `multilinear::ChainConfig` — which never read the environment themselves.
 //! Host verification reads nothing global: it uses the options it is given.
@@ -378,9 +381,8 @@ impl ZfFormat {
         lfm_merge: true,
     };
 
-    /// The legacy format: every lever off. What all ten knobs at their
-    /// OFF spellings select, what the crypto crates' own defaults are, and the
-    /// only format the RV64 recursion guest verifies.
+    /// The legacy format: every lever off. What all twelve knobs at their
+    /// OFF spellings select, and what the crypto crates' own defaults are.
     pub const LEGACY: Self = Self {
         cap: CapPolicy::Off,
         whir_cap: CapPolicy::Off,

@@ -1,19 +1,17 @@
 //! LFM — the Lambda Field Machine.
 //!
 //! A fixed, straight-line, field-native recursion machine for verifying
-//! Lambda VM STARK proofs: the SP1 v4 mechanism (the program is the machine's
+//! Lambda VM proofs: the SP1 v4 mechanism (the program is the machine's
 //! preprocessed columns; write-once memory closed by pure LogUp balance; no
 //! pc, no branches, no fetch/decode) with on-demand registration instead of
 //! exhaustive shape enumeration — our framework has no keygen, so a program
-//! is nothing but a vector of supplied preprocessed roots plus a registry
-//! entry.
+//! is nothing but a vector of supplied preprocessed roots.
 //!
-//! Design authority: `others/lfm-design.md` (v0). This module is the
-//! software layer (Milestone A): word model, instruction set, eDSL builder,
-//! straight-line compiler, executor/witness generator, admission validator,
-//! and the hash interface with a placeholder permutation. The chips and prover
-//! integration follow (Milestone B); the fixed AIR set is 14 chips, the last
-//! three being the production keccak family hosted unchanged (see `airs`).
+//! The module holds the word model, instruction set, eDSL builder,
+//! straight-line compiler, executor/witness generator, admission validator
+//! and hash interface; the chips and their fixed AIR set (`chips`, `airs`);
+//! and the W-LFM prover and verifier (`wlfm`) that the block's recursion
+//! levels (`levels`) run on.
 
 pub mod airs;
 pub mod b3l;
