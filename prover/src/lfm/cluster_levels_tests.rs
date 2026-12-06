@@ -2445,23 +2445,16 @@ fn range_and_default_readers_refuse_other_versions_before_derivation() {
         [0x80, 0x83, 0xff, 4, 0].map(version_name),
         ["0x80", "0x83", "0xff", "4", "0"]
     );
-    // The range file handed to each default reader is refused by its
+    // The range file handed to the version-1 reader is refused by its
     // version, named.
-    for error in [
-        levels::verify_blake3_block_levels_file(&f.elf, f.base.statement(), &file).unwrap_err(),
-        crate::lfm::last_level::read_last_level_file(&file, LAST)
-            .map(drop)
-            .unwrap_err(),
-        crate::lfm::last_level::read_last_level_file_with_points(&file, LAST)
-            .map(drop)
-            .unwrap_err(),
-    ] {
-        assert!(
-            error.contains("file version 0x83, this verifier reads")
-                && error.contains("(version 0x83: a range file"),
-            "{error}"
-        );
-    }
+    let error = crate::lfm::last_level::read_last_level_file(&file, LAST)
+        .map(drop)
+        .unwrap_err();
+    assert!(
+        error.contains("file version 0x83, this verifier reads")
+            && error.contains("(version 0x83: a range file"),
+        "{error}"
+    );
     let error = levels::verify_blake3_block_compression(&f.elf, f.base.statement(), &file, PROFILE)
         .unwrap_err();
     assert!(

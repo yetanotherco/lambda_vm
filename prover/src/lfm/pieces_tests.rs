@@ -893,11 +893,12 @@ fn the_verifiers_level_1_in_pieces_is_the_whole_derivation() {
     for seed in [21u64, 22] {
         let w = whole_level1(seed);
         let mut lap = super::verify_stamps::Lap::start();
-        let (build, tables, values) = super::levels::level1_in_pieces(
+        let ((build, tables, values), _) = super::levels::level1_in_pieces(
             &w.plan,
             LevelStop::DEFAULT,
             DEFAULT_BLOCK_LAST,
             &w.points,
+            false,
             &mut lap,
         )
         .expect("level 1 in pieces");
@@ -941,22 +942,26 @@ fn the_count_pass_is_the_same_on_any_number_of_threads() {
     assert_eq!(predicted.first_addrs, firsts, "each part's first address");
 }
 
-/// ★ Tests 4 and 5 through the default verifier's public entry, with no
+/// ★ Tests 4 and 5 through the default verifier's derivation (its plan
+/// under the default format, refused panics, level 1 in pieces), with no
 /// proof: a last level whose words carry the honest columns digest of the
-/// fixture's level 1 at seeded points (and nothing else true). Honest, level
-/// 1 passes and the last proof is refused; each rule's mutant is refused by
-/// its own rule: the count pass's addresses off (the piece's addresses
-/// against them), a declared cell left out (by name), a cross-piece read
-/// dropped (the integer balance), a cross-piece count read at another row
-/// (the comparison alone: with the comparison left out it passes level 1),
-/// a panic while a piece is checked (a refusal, not a crash); and the
-/// file's points wrong in count or height, refused before any piece is
-/// folded.
+/// fixture's level 1 at seeded points (and nothing else true), checked on
+/// the comparison path (`verify_levels_digested`; the published file's
+/// verifier derives level 1 the same way and feeds its digest to the last
+/// proof). Honest, level 1 passes and the last proof is refused; each rule's
+/// mutant is refused by its own rule: the count pass's addresses off (the
+/// piece's addresses against them), a declared cell left out (by name), a
+/// cross-piece read dropped (the integer balance), a cross-piece count read
+/// at another row (the comparison alone: with the comparison left out it
+/// passes level 1), a panic while a piece is checked (a refusal, not a
+/// crash); and the points wrong in count or height, refused before any piece
+/// is folded.
 #[test]
 fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
-    use super::last_level::{LAST_WIRE_DEFAULT, last_level_file_with_points};
     use super::levels::test_hooks::{self, PiecesFault};
-    use super::levels::verify_blake3_block_levels_file;
+    use super::levels::{
+        blake3_block_format, refuse_a_panic, verifier_level_plan, verify_levels_digested,
+    };
     let w = whole_level1(31);
     let (elf, statement) = super::whir_block::words_tests::default_level_1_fixture_statement();
     let entries: Vec<super::wlfm::DigestedTable<'_>> = w
@@ -994,20 +999,30 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
         commit_ood: Vec::new(),
         public_words: words,
     };
-    let file_with = |points: &[Vec<FEE>]| {
-        last_level_file_with_points(&proof, points, DEFAULT_BLOCK_LAST, LAST_WIRE_DEFAULT)
-            .expect("a file")
-    };
-    let file = file_with(&w.points);
-    let verify = |file: &[u8]| -> (String, Vec<String>) {
+    let format = blake3_block_format().expect("the default format");
+    let verify = |points: &[Vec<FEE>]| -> (String, Vec<String>) {
         let (verdict, stamps) = super::verify_stamps::record(|| {
-            verify_blake3_block_levels_file(elf, statement.view(), file)
+            refuse_a_panic(|| {
+                let plan = verifier_level_plan(
+                    elf,
+                    &format,
+                    statement.view(),
+                    super::merkle_cap::CapMux::Packed,
+                )?;
+                verify_levels_digested(
+                    &plan,
+                    LevelStop::DEFAULT,
+                    DEFAULT_BLOCK_LAST,
+                    &proof,
+                    points,
+                )
+            })
         });
         let refused = verdict.expect_err("no proof is accepted");
         (refused, stamps.into_iter().map(|s| s.step).collect())
     };
     const LAST_PROOF: &str = "the last level does not verify";
-    let (honest, steps) = verify(&file);
+    let (honest, steps) = verify(&w.points);
     println!("PIECES ENTRY honest: {honest}");
     assert!(honest.contains(LAST_PROOF), "{honest}");
     assert!(
@@ -1033,7 +1048,7 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
     ] {
         let (refused, _) = {
             let _fault = test_hooks::pieces_fault(fault);
-            verify(&file)
+            verify(&w.points)
         };
         println!("PIECES ENTRY {fault:?}: {refused}");
         assert!(refused.contains(want), "{fault:?}: {refused}");
@@ -1042,7 +1057,7 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
     let (unchecked, _) = {
         let _fault = test_hooks::pieces_fault(PiecesFault::CountMoved);
         let _skip = test_hooks::skip_digested_check();
-        verify(&file)
+        verify(&w.points)
     };
     assert!(unchecked.contains(LAST_PROOF), "{unchecked}");
     // The points wrong: refused before any piece is folded.
@@ -1058,7 +1073,7 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
             "coordinates; the table is",
         ),
     ] {
-        let (refused, steps) = verify(&file_with(&points));
+        let (refused, steps) = verify(&points);
         println!("PIECES ENTRY {name}: {refused}");
         assert!(refused.contains(want), "{name}: {refused}");
         assert!(

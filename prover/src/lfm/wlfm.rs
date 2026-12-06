@@ -3489,7 +3489,9 @@ fn check_digested_point_shapes(
 /// `tables`' order, as [`check_digested_points`] returns them), digested as
 /// the parent digests them ([`digested_columns_digest`]) and compared with
 /// the two words its parent published. Refuses a value count other than the
-/// table's column count.
+/// table's column count. Tests only: the published file's verifier feeds the
+/// derived digest to the last proof instead ([`digest_of_values`]).
+#[cfg(test)]
 pub(crate) fn compare_digested(
     a: &WlfmArtifacts,
     tables: &[(usize, u8, usize)],

@@ -29,7 +29,6 @@ use crate::tables::types::{FE, FEE};
 
 use super::compiler::LfmProgram;
 use super::executor::execute;
-use super::levels::Level1Binding;
 use super::wlfm::{
     DIGESTED_COLUMNS_TAG, DIGESTED_TABLE_HEAD, DigestedTable, StackPlace, WlfmBuild, WlfmLevers,
     WlfmPrep, WlfmProof, WlfmRate, check_claims_against_columns, check_digested, digest_words,
@@ -681,66 +680,6 @@ fn a_bound_last_level_is_bound_to_its_program_by_the_hosts_evaluation() {
     assert!(e.contains("not evaluated"), "{e}");
 }
 
-/// ★ A points file (version 4) round-trips its proof and its points; each
-/// binding's reader refuses the other's version by name, and the points
-/// reader the retired versions 3 (the same layout before the sampler's range
-/// test by division) and 2 (before the lean tail rule).
-#[test]
-fn a_points_file_carries_the_points_and_each_reader_refuses_the_other() {
-    use super::last_level::{
-        LAST_WIRE_DEFAULT, LastLevel, last_level_file, last_level_file_with_points,
-        read_last_level_file, read_last_level_file_with_points,
-    };
-    let _small = test_format::set(Some(12));
-    let program = honest();
-    let build = digested(&program, WlfmRate::Two, STATEMENT);
-    let proof = prove(&program, &build);
-    let points = points_of(&build, &proof);
-    let format = LastLevel::OFF;
-    let v4 = last_level_file_with_points(&proof, &points, format, LAST_WIRE_DEFAULT)
-        .expect("a version-4 file");
-    assert_eq!(v4[4], 4, "the points file's version byte");
-    let (read, read_points) =
-        read_last_level_file_with_points(&v4, format).expect("the version-4 reader");
-    assert_eq!(read_points, points);
-    assert!(
-        last_level_file_with_points(&read, &read_points, format, LAST_WIRE_DEFAULT)
-            .expect("the file again")
-            == v4,
-        "the same proof and points, byte for byte"
-    );
-    verify_wlfm(&build.artifacts, &read, &read.public_words)
-        .unwrap_or_else(|e| panic!("the read proof verifies: {e}"));
-    let e = read_last_level_file(&v4, format).expect_err("the version-1 reader");
-    assert!(
-        e.contains("last-level file version 4, this verifier reads 1"),
-        "{e}"
-    );
-    let v1 = last_level_file(&proof, format, LAST_WIRE_DEFAULT).expect("a version-1 file");
-    let e = read_last_level_file_with_points(&v1, format).expect_err("the version-4 reader");
-    assert!(
-        e.contains("last-level file version 1, this verifier reads 4"),
-        "{e}"
-    );
-    // Files of the retired versions: the same bytes with version 3, then 2.
-    let mut v3 = v4.clone();
-    v3[4] = 3;
-    let e = read_last_level_file_with_points(&v3, format).expect_err("a retired version");
-    assert!(
-        e.contains("last-level file version 3, this verifier reads 4")
-            && e.contains("range on 32-bit decompositions (retired)"),
-        "{e}"
-    );
-    let mut v2 = v4.clone();
-    v2[4] = 2;
-    let e = read_last_level_file_with_points(&v2, format).expect_err("a retired version");
-    assert!(
-        e.contains("last-level file version 2, this verifier reads 4")
-            && e.contains("cut before the tail rule (retired)"),
-        "{e}"
-    );
-}
-
 /// ⛔ The levels' leg program, the one entry that emits a digested child's
 /// leg (whose digest words bind nothing until a verifier compares them), is
 /// reached from the levels' and the range chain's drivers and verifiers
@@ -851,20 +790,21 @@ fn only_the_levels_call_the_digesting_leg_program() {
     assert!(!tests.is_empty(), "the tests that name them were seen");
 }
 
-/// ★ One constant selects the default entries' binding, and the evaluation
-/// binding's verifier path reads no knob. Read from the source, whitespace
+/// ★ The default entries bind level 1 by evaluation, and the published
+/// file's verifier path reads no knob. Read from the source, whitespace
 /// collapsed:
-/// - the default prover, the default verifier and the default file writer
-///   each pass [`super::levels::DEFAULT_BLOCK_BINDING`], the evaluation
-///   binding;
-/// - the binding-taking verifier reads a version-4 file for the evaluation
-///   binding, and its body refuses the process's format knobs, derives the
-///   verifier's plan and calls the digested body with the file's points;
+/// - the default prover passes the evaluation binding;
+/// - the published file's verifier refuses the process's format words,
+///   reads the version-5 header, the group points and the tight body,
+///   derives the verifier's plan and calls the digested body with the
+///   file's points;
 /// - the digested body derives level 1 bound to the plan's id in pieces
 ///   (never the whole program or its columns; the file's points checked
-///   before anything is folded), runs the host's comparison before it
-///   derives level 2, verifies the last proof against level 2 and reads the
-///   block's claim off the words before the digest;
+///   before anything is folded), derives level 1's digest before it derives
+///   level 2 (and, on the test-only comparison path, compares it first),
+///   decodes the tight last proof with the derived words and digests as its
+///   public input, verifies it against level 2 and reads the block's claim
+///   off the words before the digest;
 /// - the prover checks level 1's replayed claims against its own level-1
 ///   columns beside level 2, and their digest against level 2's words;
 /// - the switches that leave the host's check out, forge a level, fault
@@ -873,8 +813,6 @@ fn only_the_levels_call_the_digesting_leg_program() {
 /// - no function on the path reads a knob.
 #[test]
 fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
-    use super::levels::DEFAULT_BLOCK_BINDING;
-    assert_eq!(DEFAULT_BLOCK_BINDING, Level1Binding::Evaluated);
     let src = include_str!("levels.rs");
     const LEG: &str = include_str!("wlfm_leg.rs");
     let body = |name: &str| -> String {
@@ -888,40 +826,37 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
     };
     for (function, call) in [
         (
-            "prove_blake3_block_levels",
-            "prove_blake3_block_levels_as(elf, input, DEFAULT_BLOCK_BINDING)",
+            "prove_blake3_block_compression",
+            "Level1Binding::Evaluated,",
         ),
         (
-            "verify_blake3_block_levels_file",
-            "verify_blake3_block_levels_file_as(elf, statement, file, DEFAULT_BLOCK_BINDING)",
+            "verify_blake3_block_compression",
+            "check_default_block_words()?;",
         ),
         (
-            "blake3_block_last_level_file",
-            "block_last_level_file(run, DEFAULT_BLOCK_BINDING)",
+            "verify_blake3_block_compression",
+            "compression_file_parts(file, compression, LAST_FILE_VERSION_COMPRESSION)?",
         ),
         (
-            "verify_blake3_block_levels_file_as",
-            "read_last_level_file_with_points(file, last_format)?",
+            "verify_blake3_block_compression",
+            "take_group_point_sets(body, 1, MAX_LEVELS - 1)?",
         ),
         (
-            "verify_blake3_block_levels_file_as",
-            "verify_block_levels_pinned_digested(",
+            "verify_blake3_block_compression",
+            "verifier_level_plan(elf, &format, statement, CapMux::Packed)?",
         ),
+        ("verify_blake3_block_compression", "LastProof::Tight(body),"),
         (
-            "verify_block_levels_pinned_digested",
-            "check_process_format(last_level)?;",
-        ),
-        (
-            "verify_block_levels_pinned_digested",
+            "verify_levels_with_points",
             "check_binding(Level1Binding::Evaluated, stop)?;",
         ),
         (
-            "verify_block_levels_pinned_digested",
-            "verifier_level_plan(",
+            "verify_levels_with_points",
+            "LastProof::Tight(_) => digests.extend(super::wlfm::digest_of_values(",
         ),
         (
-            "verify_block_levels_pinned_digested",
-            "verify_levels_digested(&plan, stop, last_level, last, points)",
+            "verify_levels_with_points",
+            "super::wire::decode_tight(body, &shape, words, state)?",
         ),
         (
             "verify_levels_with_points",
@@ -946,10 +881,6 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
         (
             "verify_levels_with_points",
             "top_claims(plan, &last.public_words[..top])",
-        ),
-        (
-            "verify_levels_with_points",
-            "#[cfg(not(test))] let skip = false;",
         ),
         // The bound entry is the levels driver with the greedy lean tail off;
         // the driver holds the checks.
@@ -994,12 +925,11 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
         );
     }
     let digested = body("verify_levels_with_points");
-    let check = digested.find("compare_digested(").expect("the check");
     let level2 = digested.find("levels_leg_program(").expect("level 2");
-    assert!(
-        check < level2,
-        "the host's check runs before level 2 is derived"
-    );
+    for step in ["compare_digested(", "digest_of_values("] {
+        let at = digested.find(step).expect("level 1's digest");
+        assert!(at < level2, "`{step}` runs before level 2 is derived");
+    }
     // Level 1 is derived in pieces: the verifier's path holds neither the
     // whole program nor its columns, and checks the file's points before it
     // folds anything.
@@ -1038,7 +968,7 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
         (
             "levels.rs",
             src,
-            "let skip = test_hooks::get().skip_digested_check;",
+            "LastProof::Legacy(proof) if !test_hooks::get().skip_digested_check",
             1,
         ),
         ("levels.rs", src, "let fault = test_hooks::get().pieces;", 1),
@@ -1114,9 +1044,8 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
         })
     };
     for function in [
-        "verify_blake3_block_levels_file_as",
-        "verify_block_levels_pinned_digested",
-        "verify_levels_digested",
+        "verify_blake3_block_compression",
+        "verify_levels_with_points",
         "level1_with_points",
         "build_level_shape",
         "derive_levels_bound",

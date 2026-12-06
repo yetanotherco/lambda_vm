@@ -662,7 +662,6 @@ mod tests {
         };
         let junk = vec![9u8; 64];
         let one = BlockLevelsFile {
-            magic: BlockLevelsFile::MAGIC,
             statement: statement.clone(),
             last_level: junk.clone(),
         }

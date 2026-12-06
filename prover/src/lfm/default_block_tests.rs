@@ -1,6 +1,6 @@
-//! The default block pipeline: [`super::levels::prove_blake3_block_levels`],
-//! the CLI's file ([`BlockLevelsFile`]) and
-//! [`super::levels::verify_blake3_block_levels_file`].
+//! The default block pipeline: [`super::levels::prove_blake3_block_compression`],
+//! the CLI's published file ([`BlockLevelsFile`]) and
+//! [`BlockLevelsFile::verify_compression`].
 //!
 //! - The format both entries name, pinned constant by constant, and the
 //!   statement tag byte for byte, so a change of any constant fails a test by
@@ -17,9 +17,7 @@
 //! a parent test starts this binary again on one child test, under an
 //! environment scrubbed of the format words ([`child`]).
 
-use super::last_level::{
-    LAST_FILE_HEADER, LAST_WIRE_DEFAULT, LastLevel, last_level_file, last_level_file_with_points,
-};
+use super::last_level::{LAST_FILE_HEADER, LAST_WIRE_DEFAULT, LastLevel, ProofCompression};
 use super::levels::{
     DEFAULT_BLOCK_BINDING, DEFAULT_BLOCK_LAST, Level1Binding, LevelStop, blake3_block_format,
 };
@@ -252,10 +250,25 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     assert_eq!(super::last_level::LAST_FILE_MAGIC, *b"LVLF");
     assert_eq!(super::last_level::LAST_FILE_VERSION, 1);
     assert_eq!(LAST_FILE_HEADER, 7);
-    // Level 1 bound by evaluation: the file's version 4 (3 retired: the same
-    // layout before the sampler's range test by division; 2 retired: before
-    // the lean tail rule) and its points' caps,
-    // the columns digest's tag and its two published words (256 bits).
+    // The published file: `LVBLOCK3`, version 5, the default profile's code,
+    // its last level's tight body; the profile's chain stop and last level.
+    assert!(BlockLevelsFile::is_published(b"LVBLOCK3"));
+    assert_eq!(super::last_level::LAST_FILE_VERSION_COMPRESSION, 5);
+    assert_eq!(super::last_level::TIGHT_WIRE_CODE, 3);
+    assert_eq!(ProofCompression::DEFAULT, ProofCompression::One);
+    assert_eq!(ProofCompression::DEFAULT.code(), 1);
+    assert_eq!(ProofCompression::DEFAULT.stop(), LevelStop::DEFAULT);
+    assert_eq!(
+        ProofCompression::DEFAULT.last(),
+        LastLevel {
+            rate: super::wlfm::WlfmRate::Four,
+            shrink: Some(2),
+            ..DEFAULT_BLOCK_LAST
+        }
+    );
+    // Level 1 bound by evaluation: the retired points file's versions (4,
+    // and before it 3 and 2), the points' caps, the columns digest's tag and
+    // its two published words (256 bits).
     assert_eq!(DEFAULT_BLOCK_BINDING, Level1Binding::Evaluated);
     assert_eq!(super::last_level::LAST_FILE_VERSION_POINTS, 4);
     assert_eq!(
@@ -280,7 +293,6 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     assert_eq!(super::b3l_tables::CHUNK_LOG, 19);
     assert_eq!(super::b3l_tables::MUX_CHUNK_LOG, 22);
     assert_eq!(super::b3l_tables::MIN_CHUNK_LOG, 3);
-    assert_eq!(BlockLevelsFile::MAGIC, *b"LVBLOCK2");
     assert_eq!(format!("{:?}", super::levels::LEVEL_RATE), "Two");
     assert_eq!(super::wlfm::WLFM_GROUP_POLYS, 4);
     assert_eq!(super::wlfm::WLFM_CHUNK_LOG, 22);
@@ -405,44 +417,24 @@ fn the_default_entries_and_the_cli_name_one_format() {
     };
     for (entry, calls) in [
         (
-            "verify_blake3_block_levels_file",
-            &["verify_blake3_block_levels_file_as(elf, statement, file, DEFAULT_BLOCK_BINDING)"][..],
-        ),
-        (
-            "verify_blake3_block_levels_file_as",
+            "verify_blake3_block_compression",
             &[
                 "check_default_block_words()?;",
-                "read_last_level_file(file, last_format)?",
-                "read_last_level_file_with_points(file, last_format)?",
-                "&blake3_block_format()?",
-                "LevelStop::DEFAULT",
-                "let last_format = DEFAULT_BLOCK_LAST;",
+                "let format = blake3_block_format()?;",
+                "let last = compression.last();",
+                "compression.stop(),",
                 "CapMux::Packed",
             ][..],
         ),
         (
-            "prove_blake3_block_levels",
-            &["prove_blake3_block_levels_as(elf, input, DEFAULT_BLOCK_BINDING)"][..],
-        ),
-        (
-            "prove_blake3_block_levels_as",
+            "prove_blake3_block_compression",
             &[
                 "check_default_block_words()?;",
                 "let format = blake3_block_format()?;",
-                "check_process_format(block_last_level_format()?)?;",
-                "LevelStop::DEFAULT",
-                "binding,",
-            ][..],
-        ),
-        (
-            "blake3_block_last_level_file",
-            &["block_last_level_file(run, DEFAULT_BLOCK_BINDING)"][..],
-        ),
-        (
-            "block_last_level_file",
-            &[
-                "last_level_file(last, last_format, LAST_WIRE_DEFAULT)",
-                "last_level_file_with_points(last, points, last_format, LAST_WIRE_DEFAULT)",
+                "check_process_format(DEFAULT_BLOCK_LAST)?;",
+                "compression.stop(),",
+                "Level1Binding::Evaluated,",
+                "compression.last(),",
             ][..],
         ),
     ] {
@@ -453,9 +445,8 @@ fn the_default_entries_and_the_cli_name_one_format() {
     }
     let file = include_str!("levels_file.rs");
     assert!(
-        body(file, "of_run").contains("last_level: blake3_block_last_level_file(run)?"),
-        "the file holds the default last level in the default encoding, at the default \
-         binding's version"
+        body(file, "of_compression").contains("last_level: compression_file(run, compression)?"),
+        "the file holds the profile's last level in the tight encoding"
     );
     let cli = include_str!("../../../bin/cli/src/main.rs");
     let prove = body(cli, "cmd_prove_block_levels");
@@ -529,11 +520,12 @@ fn the_default_prover_refuses_the_shared_test_process() {
         println!("a child process: the guard does not apply");
         return;
     }
-    let refused = super::levels::prove_blake3_block_levels(&[], &[])
-        .err()
-        .expect("refused in the shared test process");
+    let refused =
+        super::levels::prove_blake3_block_compression(&[], &[], ProofCompression::DEFAULT, true)
+            .err()
+            .expect("refused in the shared test process");
     assert!(
-        refused.contains("installs the process format")
+        refused.contains("requires a test subprocess")
             && refused.contains(super::levels::DEFAULT_BLOCK_CHILD_ENV),
         "{refused}"
     );
@@ -547,23 +539,17 @@ fn the_default_prover_refuses_the_shared_test_process() {
 /// and nothing panics. Nothing is proved.
 #[test]
 fn a_panic_in_the_default_verifiers_derivation_is_a_refusal() {
-    use super::levels::{DERIVATION_PANICS_FOR_TEST, verify_blake3_block_levels_file};
-    let empty = super::wlfm::WlfmProof {
-        proof: stark::multilinear_table::MultiProof {
-            roots: Vec::new(),
-            tables: Vec::new(),
-            columns: Vec::new(),
-            preprocessed: None,
-        },
-        argues: Vec::new(),
-        prepared: Vec::new(),
-        commit_ood: Vec::new(),
-        public_words: Vec::new(),
-    };
-    // The default binding's version, so the version check does not refuse
-    // first.
-    let file = last_level_file_with_points(&empty, &[], DEFAULT_BLOCK_LAST, LAST_WIRE_DEFAULT)
-        .expect("a file");
+    use super::levels::{DERIVATION_PANICS_FOR_TEST, verify_blake3_block_compression};
+    // A version-5 header and one empty group-point set, so the file's reader
+    // does not refuse before the derivation.
+    let level = ProofCompression::DEFAULT;
+    let mut file = super::last_level::LAST_FILE_MAGIC.to_vec();
+    file.extend_from_slice(&[
+        super::last_level::LAST_FILE_VERSION_COMPRESSION,
+        level.code(),
+        super::last_level::TIGHT_WIRE_CODE,
+    ]);
+    super::last_level::put_group_point_sets(&mut file, &[Vec::new()]).expect("one empty set");
     let counts = crate::TableCounts {
         cpu: 0,
         lt: 0,
@@ -602,7 +588,7 @@ fn a_panic_in_the_default_verifiers_derivation_is_a_refusal() {
     };
     let elf = crate::test_utils::asm_elf_bytes(ACCEPT_GUEST);
     DERIVATION_PANICS_FOR_TEST.with(|c| c.set(true));
-    let panicked = verify_blake3_block_levels_file(&elf, statement.view(), &file);
+    let panicked = verify_blake3_block_compression(&elf, statement.view(), &file, level);
     DERIVATION_PANICS_FOR_TEST.with(|c| c.set(false));
     let refused = panicked.expect_err("a panicking derivation is refused");
     assert!(
@@ -610,7 +596,7 @@ fn a_panic_in_the_default_verifiers_derivation_is_a_refusal() {
             && refused.contains("a test's derivation panic"),
         "{refused}"
     );
-    let framed = verify_blake3_block_levels_file(&elf, statement.view(), &file)
+    let framed = verify_blake3_block_compression(&elf, statement.view(), &file, level)
         .expect_err("an empty statement is refused");
     assert!(
         !framed.contains("panicked"),
@@ -650,101 +636,6 @@ fn the_timing_harness_proves_the_default_format() {
         &[("DEFAULT_BLOCK_CHILD", "harness".to_string())],
     );
     assert!(ok, "the harness's format child:\n{stdout}\n{stderr}");
-}
-
-#[cfg(all(feature = "cuda", feature = "test-security"))]
-#[test]
-#[ignore = "card: proves the default block with each measurement rate"]
-fn the_default_block_refuses_mismatched_last_level_rate_or_shrink() {
-    use super::last_level::{LAST_LEVEL_BLOWUP_ENV, LAST_LEVEL_SHRINK_ENV};
-
-    const CHILD: &str = "lfm::default_block_tests::last_level_rate_and_shrink_child";
-    let dir = std::env::temp_dir().join(format!("last-level-knobs-{}", std::process::id()));
-    std::fs::create_dir(&dir).expect("proof directory");
-    for (rate, code, other_rate) in [("4", 55, "8"), ("8", 31, "4")] {
-        let file = dir.join(rate).display().to_string();
-        for (mode, selected_rate, shrink) in [
-            ("prove", Some(rate), Some("2")),
-            ("refuse", Some(rate), Some("2")),
-            ("refuse", Some("2"), None),
-            ("refuse", None, Some("3")),
-            ("refuse", Some(""), None),
-            ("refuse", None, None),
-            ("refuse", Some(other_rate), Some("2")),
-            ("refuse", Some(rate), Some("3")),
-        ] {
-            let mut env = vec![
-                ("DEFAULT_BLOCK_CHILD", mode.to_string()),
-                ("LAST_LEVEL_TEST_FILE", file.clone()),
-                ("LAST_LEVEL_TEST_CODE", code.to_string()),
-            ];
-            if let Some(rate) = selected_rate {
-                env.push((LAST_LEVEL_BLOWUP_ENV, rate.to_string()));
-            }
-            if let Some(shrink) = shrink {
-                env.push((LAST_LEVEL_SHRINK_ENV, shrink.to_string()));
-            }
-            let (ok, stdout, stderr) = child(CHILD, &env);
-            assert!(
-                ok,
-                "{mode} {selected_rate:?} {shrink:?}:\n{stdout}\n{stderr}"
-            );
-            for line in stdout
-                .lines()
-                .filter(|line| line.starts_with("LAST LEVEL KNOBS"))
-            {
-                println!("{line}");
-            }
-        }
-    }
-    for rate in ["4", "8"] {
-        std::fs::remove_file(dir.join(rate)).expect("remove the test proof");
-    }
-    std::fs::remove_dir(dir).expect("remove the empty test directory");
-}
-
-#[cfg(all(feature = "cuda", feature = "test-security"))]
-#[test]
-#[ignore = "run by the_default_block_refuses_mismatched_last_level_rate_or_shrink"]
-fn last_level_rate_and_shrink_child() {
-    let elf = crate::test_utils::asm_elf_bytes(ACCEPT_GUEST);
-    let path = std::env::var_os("LAST_LEVEL_TEST_FILE").expect("test proof path");
-    let mode = std::env::var("DEFAULT_BLOCK_CHILD").expect("test mode");
-    let code: u8 = std::env::var("LAST_LEVEL_TEST_CODE")
-        .expect("test format code")
-        .parse()
-        .expect("numeric format code");
-    if mode == "prove" {
-        let run = super::levels::prove_blake3_block_levels(&elf, &[]).expect("prove");
-        let file = BlockLevelsFile::of_run(&run).expect("build the file");
-        assert_eq!(&file.last_level[..5], b"LVLF\x04");
-        assert_eq!(file.last_level[5], code);
-        std::fs::write(path, file.to_bytes().expect("encode the file")).expect("write the file");
-        println!("LAST LEVEL KNOBS wrote format {code}");
-        return;
-    }
-    let bytes = std::fs::read(path).expect("read the file");
-    let mut file = BlockLevelsFile::from_bytes(&bytes).expect("decode the outer file");
-    assert_eq!(mode, "refuse");
-    let err = file.verify(&elf).expect_err("wrong verifier");
-    let measurement_word = [
-        super::last_level::LAST_LEVEL_BLOWUP_ENV,
-        super::last_level::LAST_LEVEL_SHRINK_ENV,
-    ]
-    .into_iter()
-    .find(|name| std::env::var_os(name).is_some());
-    if let Some(name) = measurement_word {
-        assert!(err.contains(name), "{err}");
-    } else {
-        assert!(
-            err.contains(&format!("proof is in format {code} (")),
-            "{err}"
-        );
-        assert!(err.contains("this verifier checks format "), "{err}");
-    }
-    file.last_level.truncate(LAST_FILE_HEADER);
-    assert_eq!(file.verify(&elf).expect_err("header only"), err);
-    println!("LAST LEVEL KNOBS refused {err}");
 }
 
 /// Run by [`the_timing_harness_proves_the_default_format`].
@@ -816,20 +707,30 @@ const ACCEPT_GUEST: &str = "test_commit_4";
 /// ★ The default entries accept their own file, and refuse every tamper of
 /// the verifier's input by name. At the test posture, in a process of its
 /// own (the default prover installs the process format): a small block
-/// proved by [`super::levels::prove_blake3_block_levels`], written as
-/// `prove` writes it and read as `verify` reads it
-/// ([`BlockLevelsFile`]), is accepted by
-/// [`super::levels::verify_blake3_block_levels_file`]; then, sharing that one
-/// proof:
-/// - one value of the last level's proof changed (a public word, a root's
-///   byte) and its bytes re-encoded, and one byte of its body flipped;
-/// - the last level's header: its magic, versions 0, 1, 2, 3 and 5, format 6,
-///   encoding 3, a
-///   trailing byte, every truncation of the header; the outer file's magic
-///   and a truncated archive;
-/// - each statement field: an output byte, a height, a count, two groups
-///   swapped, the private input's page count, a page range, a word count, a
-///   non-zero fused pair, and 1,025 groups.
+/// proved by [`super::levels::prove_blake3_block_compression`] at the
+/// default profile, published as `prove` writes it and read as `verify`
+/// reads it ([`BlockLevelsFile::from_published`]), is accepted by
+/// [`BlockLevelsFile::verify_compression`]; then, sharing that one proof:
+/// - one value of the last proof changed (a state word's lane, a root's
+///   byte, a commit-time answer) and the proof re-encoded; one byte of its
+///   tight body flipped, a trailing byte, the body cut;
+/// - the inner header: its magic, versions 0 to 4 and 0x83, another
+///   profile's code and an unknown one, every other wire code, every
+///   truncation;
+/// - level 1's group point (this block's level 1 is one group): its first
+///   and last coordinates changed, the point left out, a second added, a
+///   coordinate added or dropped, a coordinate at the modulus, the set count
+///   and the point count above their caps, no set, two sets, the points cut
+///   short;
+/// - each statement field: an output byte, a height, a count, two tables of a
+///   group swapped, a group cut in two, the private input's page count, a
+///   page range, a word count, a non-zero fused pair, 1,025 groups, and
+///   hostile shapes;
+/// - another ELF, and a statement and a last level swapped between two
+///   blocks;
+/// - the published bytes: the outer magic, its version, its profile code
+///   (against the inner one, unknown, and against the reader's expected
+///   one), a byte cut, a trailing byte, sixteen bytes before the file.
 ///
 /// Each refusal's text is asserted, so a change that makes the entry refuse
 /// everything, or refuse at another check, fails here.
@@ -853,21 +754,24 @@ fn the_default_block_entry_accepts_its_own_file_and_refuses_every_tamper() {
 #[test]
 #[ignore = "run in a process of its own by the_default_block_entry_accepts_its_own_file_and_refuses_every_tamper"]
 fn the_default_block_entry_in_its_own_process() {
-    use super::last_level::read_last_level_file_with_points;
+    use super::last_level::{encode_wrap, put_group_point_sets, take_group_point_sets};
     use crate::tables::types::{FE, FEE};
     assert_eq!(
         std::env::var("DEFAULT_BLOCK_CHILD").as_deref(),
         Ok("accept"),
         "run by its parent"
     );
+    let level = ProofCompression::DEFAULT;
     let elf = crate::test_utils::asm_elf_bytes(ACCEPT_GUEST);
-    let run = super::levels::prove_blake3_block_levels(&elf, &[])
+    let run = super::levels::prove_blake3_block_compression(&elf, &[], level, true)
         .unwrap_or_else(|e| panic!("the default prover proves {ACCEPT_GUEST}: {e}"));
-    let bytes = BlockLevelsFile::of_run(&run)
-        .and_then(|f| f.to_bytes())
+    let bytes = BlockLevelsFile::of_compression(&run, level)
+        .and_then(|f| f.to_published_bytes(level))
         .expect("the CLI's file");
-    let file = BlockLevelsFile::from_bytes(&bytes).expect("the CLI reads its own file");
-    file.verify(&elf)
+    let (read, file) =
+        BlockLevelsFile::from_published(&bytes, None).expect("the CLI reads its own file");
+    assert_eq!(read, level, "the file names its profile");
+    file.verify_compression(&elf, level)
         .expect("the default verifier accepts the honest file");
     assert_eq!(
         file.statement.public_output, run.base_proof.public_output,
@@ -902,75 +806,88 @@ fn the_default_block_entry_in_its_own_process() {
 
     // A second honest block, for the swaps between two blocks.
     let other_elf = crate::test_utils::asm_elf_bytes(SECOND_GUEST);
-    let other = super::levels::prove_blake3_block_levels(&other_elf, &[])
-        .and_then(|run| BlockLevelsFile::of_run(&run))
+    let other = super::levels::prove_blake3_block_compression(&other_elf, &[], level, true)
+        .and_then(|run| BlockLevelsFile::of_compression(&run, level))
         .unwrap_or_else(|e| panic!("the default prover proves {SECOND_GUEST}: {e}"));
     other
-        .verify(&other_elf)
+        .verify_compression(&other_elf, level)
         .expect("the default verifier accepts the second block");
 
-    // The last level's proof and level 1's points (a version-4 file: level 1
-    // bound by evaluation), decoded, one value changed, re-encoded.
-    let (proof, points) = read_last_level_file_with_points(&file.last_level, DEFAULT_BLOCK_LAST)
-        .expect("the honest proof");
-    let with = |p: &super::wlfm::WlfmProof,
-                points: &[Vec<FEE>],
-                wire: super::wire::WireFormat|
-     -> BlockLevelsFile {
+    // The last level's parts: its header, level 1's group points (profile 1
+    // carries one set), the tight final proof.
+    let after_header = &file.last_level[LAST_FILE_HEADER..];
+    let (sets, tight) = take_group_point_sets(after_header, 1, super::levels::MAX_LEVELS - 1)
+        .expect("the honest points");
+    assert_eq!(
+        sets.len(),
+        1,
+        "profile 1 carries level 1's group points alone"
+    );
+    let points = sets[0].clone();
+    let points_len = after_header.len() - tight.len();
+    let body = tight.len();
+    let prefix = LAST_FILE_HEADER + points_len;
+    // The final proof re-encoded as the prover encodes it: the block's words
+    // and the digests are the verifier's (derived), the state words carried.
+    let proof = run.proofs.last().expect("a last proof").clone();
+    let artifacts = &run.levels.last().expect("a last level").build.artifacts;
+    let top = run.plan.top_layout().total();
+    let digests: Vec<super::LfmWord> = proof.public_words[top..].iter().map(|(_, w)| *w).collect();
+    let (_, state) = super::whir_block::tight_public_words(&run.plan, &digests);
+    let with_body = |tight: Vec<u8>| -> BlockLevelsFile {
+        let mut last_level = file.last_level[..prefix].to_vec();
+        last_level.extend_from_slice(&tight);
         BlockLevelsFile {
-            last_level: last_level_file_with_points(p, points, DEFAULT_BLOCK_LAST, wire)
-                .expect("re-encode"),
+            last_level,
             ..file.clone()
         }
     };
     let reencoded = |edit: &dyn Fn(&mut super::wlfm::WlfmProof)| -> BlockLevelsFile {
         let mut p = proof.clone();
         edit(&mut p);
-        with(&p, &points, LAST_WIRE_DEFAULT)
+        with_body(encode_wrap(&run.plan, artifacts, &p, &digests).expect("re-encode"))
     };
+    assert_eq!(
+        reencoded(&|_| {}).last_level,
+        file.last_level,
+        "the honest proof re-encodes to its own bytes"
+    );
     let repointed = |edit: &dyn Fn(&mut Vec<Vec<FEE>>)| -> BlockLevelsFile {
         let mut q = points.clone();
         edit(&mut q);
-        with(&proof, &q, LAST_WIRE_DEFAULT)
+        let mut last_level = file.last_level[..LAST_FILE_HEADER].to_vec();
+        put_group_point_sets(&mut last_level, &[q]).expect("the points re-encoded");
+        last_level.extend_from_slice(tight);
+        BlockLevelsFile {
+            last_level,
+            ..file.clone()
+        }
     };
-    let in_wire = |wire: super::wire::WireFormat| with(&proof, &points, wire);
     // Each row: what changed, the verdict, and the one text that names the
     // check that owns it (or ACCEPTED).
-    let v = |f: &BlockLevelsFile| verdict(f.verify(&elf));
-    // The points' bytes after the header: a u32 count, then a byte and 24
-    // bytes a coordinate a point; the proof's body after them.
-    let points_len = 4 + points.iter().map(|p| 1 + 24 * p.len()).sum::<usize>();
-    let body = file.last_level.len() - LAST_FILE_HEADER - points_len;
-    let top = proof.public_words.len() - super::wlfm_leg::DIGEST_PUBLIC_WORDS;
-    let heights: Vec<usize> = points.iter().map(Vec::len).collect();
-    let pairs = || (0..points.len()).flat_map(|a| (a + 1..points.len()).map(move |b| (a, b)));
-    // Tables of one height share their reduced point here, so any reorder
-    // that moves a value puts a point on a table of another height.
-    let shared = pairs()
-        .filter(|&(a, b)| heights[a] == heights[b])
-        .all(|(a, b)| points[a] == points[b]);
-    println!(
-        "DEFAULT BLOCK POINTS: {} points · {} coordinates · tables of one height share their \
-         point: {shared}",
-        points.len(),
-        heights.iter().sum::<usize>()
-    );
-    let (a, b) = pairs()
-        .find(|&(a, b)| points[a] != points[b])
-        .expect("two level-1 tables at different points");
-    let swap_owner = if heights[a] == heights[b] {
-        DIGEST_DIFFERS
-    } else {
-        HEIGHT_DIFFERS
-    };
-    let (taller, _) = pairs()
-        .find(|&(a, b)| heights[a] != heights[b])
-        .expect("two level-1 tables of different heights");
+    let v = |f: &BlockLevelsFile| verdict(f.verify_compression(&elf, level));
+    // Level 1 of this block is one group: the file states one point, every
+    // table of the group takes a prefix of it in the verifier's own table
+    // order (`wlfm::expand_group_points`), so there is no order of points
+    // in the file to swap, reverse or repeat.
+    assert_eq!(points.len(), 1, "level 1 is one group");
+    let height = points[0].len();
+    println!("DEFAULT BLOCK POINTS: 1 group point · {height} coordinates");
+    // The first coordinate's bytes: the set count, the point count, the
+    // first point's height and its prefix reference (no prefix), each a
+    // one-byte varint here.
+    assert!(height < 128, "one-byte varints");
+    let first_coordinate = LAST_FILE_HEADER + 4;
     let mut cases: Vec<(&str, String, &str)> = vec![
         // The proof's values.
         (
-            "a public word",
-            v(&reencoded(&|p| p.public_words[0].1[0] += FE::one())),
+            "a state word's lane",
+            v(&reencoded(&|p| {
+                use math::field::traits::IsPrimeField;
+                let lane = &mut p.public_words[state.start].1[0];
+                let value = crate::tables::types::GoldilocksField::canonical(lane.value());
+                *lane = FE::from(value ^ 1);
+            })),
             DOES_NOT_VERIFY,
         ),
         (
@@ -980,188 +897,190 @@ fn the_default_block_entry_in_its_own_process() {
         ),
         (
             "a commit-time answer",
-            v(&reencoded(&|p| {
-                p.commit_ood[0] += crate::tables::types::FEE::one()
-            })),
+            v(&reencoded(&|p| p.commit_ood[0] += FEE::one())),
             DOES_NOT_VERIFY,
         ),
         (
             "the body's middle byte flipped",
-            v(&with_last_level(&file, |b| {
-                b[LAST_FILE_HEADER + points_len + body / 2] ^= 0x10
-            })),
+            v(&with_last_level(&file, |b| b[prefix + body / 2] ^= 0x10)),
             LAST_LEVEL,
         ),
-        // The body's last bytes are the last public word: the columns
-        // digest's, which the host's comparison reads first.
         (
             "the body's last byte flipped",
             v(&with_last_level(&file, |b| {
                 let at = b.len() - 1;
                 b[at] ^= 0x10
             })),
-            DIGEST_DIFFERS,
-        ),
-        // The same proof in each encoding: the file picks its encoding.
-        (
-            "the proof re-encoded as rkyv",
-            v(&in_wire(super::wire::WireFormat::Rkyv)),
-            "ACCEPTED",
+            LAST_LEVEL,
         ),
         (
-            "the proof re-encoded as compact",
-            v(&in_wire(super::wire::WireFormat::Compact)),
-            "ACCEPTED",
-        ),
-        // The last level's header and encoding.
-        (
-            "the header's magic",
-            v(&with_last_level(&file, |b| b[0] ^= 1)),
-            "not a last-level file: no LVLF header",
-        ),
-        (
-            "version 0",
-            v(&with_last_level(&file, |b| b[4] = 0)),
-            "last-level file version 0, this verifier reads 4",
-        ),
-        (
-            "version 1",
-            v(&with_last_level(&file, |b| b[4] = 1)),
-            "last-level file version 1, this verifier reads 4",
-        ),
-        (
-            "version 2",
-            v(&with_last_level(&file, |b| b[4] = 2)),
-            "last-level file version 2, this verifier reads 4 (version 2: level 1's points, \
-             its lean tables cut before the tail rule (retired)",
-        ),
-        (
-            "version 3",
-            v(&with_last_level(&file, |b| b[4] = 3)),
-            "last-level file version 3, this verifier reads 4 (version 3: level 1's points, \
-             the levels' sampler testing a candidate's range on 32-bit decompositions (retired)",
-        ),
-        (
-            "version 5",
-            v(&with_last_level(&file, |b| b[4] = 5)),
-            "last-level file version 5, this verifier reads 4",
-        ),
-        (
-            "format 6",
-            v(&with_last_level(&file, |b| b[5] = 6)),
-            "the last-level file's proof is in format 6",
-        ),
-        (
-            "encoding 3",
-            v(&with_last_level(&file, |b| b[6] = 3)),
-            "the last-level file's encoding 3 is unknown",
-        ),
-        (
-            "the compact code over the dedup body",
-            v(&with_last_level(&file, |b| b[6] = 1)),
-            DECODER,
-        ),
-        (
-            "the rkyv code over the dedup body",
-            v(&with_last_level(&file, |b| b[6] = 0)),
-            "the last level's archive:",
-        ),
-        (
-            "a trailing byte after the dedup body",
+            "a trailing byte after the tight body",
             v(&with_last_level(&file, |b| b.push(0))),
             "1 trailing bytes",
         ),
         (
             "the body cut in half",
-            v(&with_last_level(&file, |b| {
-                b.truncate(LAST_FILE_HEADER + points_len + body / 2)
-            })),
+            v(&with_last_level(&file, |b| b.truncate(prefix + body / 2))),
             TRUNCATED,
         ),
-        // Level 1's points and the columns digest, each refused by the check
-        // that owns it: the points' reader (bytes), the binding check's shape
-        // test (count, height: before anything is evaluated), the host's
-        // comparison (a value moved), or the last level's own words.
+        // The inner header.
+        (
+            "the header's magic",
+            v(&with_last_level(&file, |b| b[0] ^= 1)),
+            "missing LVLF compression header",
+        ),
+        (
+            "version 0",
+            v(&with_last_level(&file, |b| b[4] = 0)),
+            "LVLF version 0, expected version 5",
+        ),
+        (
+            "version 1",
+            v(&with_last_level(&file, |b| b[4] = 1)),
+            "LVLF version 1, expected version 5",
+        ),
+        (
+            "version 2",
+            v(&with_last_level(&file, |b| b[4] = 2)),
+            "LVLF version 2, expected version 5",
+        ),
+        (
+            "version 3",
+            v(&with_last_level(&file, |b| b[4] = 3)),
+            "LVLF version 3, expected version 5",
+        ),
+        (
+            "version 4",
+            v(&with_last_level(&file, |b| b[4] = 4)),
+            "LVLF version 4, expected version 5",
+        ),
+        (
+            "version 0x83",
+            v(&with_last_level(&file, |b| b[4] = 0x83)),
+            "LVLF version 131, expected version 5",
+        ),
+        (
+            "profile 2's code",
+            v(&with_last_level(&file, |b| b[5] = 2)),
+            "LVLF compression level 2, expected 1",
+        ),
+        (
+            "an unknown profile code",
+            v(&with_last_level(&file, |b| b[5] = 9)),
+            "unknown proof compression level 9",
+        ),
+    ];
+    for (wire, refusal) in [
+        (0u8, "LVLF wire code 0, expected tight (3)"),
+        (1, "LVLF wire code 1, expected tight (3)"),
+        (2, "LVLF wire code 2, expected tight (3)"),
+        (4, "LVLF wire code 4, expected tight (3)"),
+    ] {
+        cases.push((
+            "another wire code",
+            v(&with_last_level(&file, |b| b[6] = wire)),
+            refusal,
+        ));
+    }
+    for cut in 0..LAST_FILE_HEADER {
+        cases.push((
+            "the header truncated",
+            v(&with_last_level(&file, |b| b.truncate(cut))),
+            "truncated LVLF compression header",
+        ));
+    }
+    // Level 1's group points, each refused by the check that owns it: the
+    // points' reader (bytes), the expansion's shape test (count, height:
+    // before anything is evaluated), or the last proof, whose public input
+    // the digest of level 1's columns at the points is (a value moved).
+    cases.extend([
         (
             "a point's coordinate changed",
             v(&repointed(&|q| q[0][0] += FEE::one())),
-            DIGEST_DIFFERS,
+            DOES_NOT_VERIFY,
         ),
         (
-            "two tables' points swapped",
-            v(&repointed(&|q| q.swap(a, b))),
-            swap_owner,
-        ),
-        (
-            "the points in reverse order",
-            v(&repointed(&|q| q.reverse())),
-            HEIGHT_DIFFERS,
-        ),
-        (
-            "one table's point repeated for every table",
+            "the point's last coordinate changed",
             v(&repointed(&|q| {
-                let first = q[taller].clone();
-                q.iter_mut().for_each(|p| *p = first.clone());
+                let last = q[0].len() - 1;
+                q[0][last] += FEE::one()
             })),
-            HEIGHT_DIFFERS,
+            DOES_NOT_VERIFY,
         ),
         (
             "a point left out",
             v(&repointed(&|q| {
                 q.pop();
             })),
-            COUNT_DIFFERS,
+            GROUP_COUNT_DIFFERS,
         ),
         (
-            "a point for a table with no instruction columns",
+            "a point added",
             v(&repointed(&|q| q.push(q[0].clone()))),
-            COUNT_DIFFERS,
+            GROUP_COUNT_DIFFERS,
         ),
         (
             "a coordinate added",
             v(&repointed(&|q| q[0].push(FEE::one()))),
-            HEIGHT_DIFFERS,
+            GROUP_HEIGHT_DIFFERS,
+        ),
+        (
+            "a coordinate dropped",
+            v(&repointed(&|q| {
+                q[0].pop();
+            })),
+            GROUP_HEIGHT_DIFFERS,
         ),
         (
             "a coordinate at the modulus",
             v(&with_last_level(&file, |b| {
-                let at = LAST_FILE_HEADER + 5;
-                b[at..at + 8].copy_from_slice(&0xFFFF_FFFF_0000_0001u64.to_le_bytes());
+                b[first_coordinate..first_coordinate + 8]
+                    .copy_from_slice(&0xFFFF_FFFF_0000_0001u64.to_le_bytes());
             })),
             "at or above the modulus",
         ),
         (
+            "a set count above the cap",
+            v(&with_last_level(&file, |b| {
+                b[LAST_FILE_HEADER] = super::levels::MAX_LEVELS as u8
+            })),
+            "a length of 8, past the limit 7",
+        ),
+        (
             "a point count above the cap",
             v(&with_last_level(&file, |b| {
-                b[LAST_FILE_HEADER..LAST_FILE_HEADER + 4].copy_from_slice(&u32::MAX.to_le_bytes())
+                b[LAST_FILE_HEADER + 1] = 0x81;
+                b.insert(LAST_FILE_HEADER + 2, 0x20);
             })),
-            "more than any level 1 has",
+            "a length of 4097, past the limit 4096",
+        ),
+        (
+            "no point set",
+            v(&with_last_level(&file, |b| b[LAST_FILE_HEADER] = 0)),
+            "file carries 0 group-point sets, expected at least 1",
+        ),
+        (
+            "a second point set",
+            v(&{
+                let mut last_level = file.last_level[..LAST_FILE_HEADER].to_vec();
+                put_group_point_sets(&mut last_level, &[points.clone(), points.clone()])
+                    .expect("two sets");
+                last_level.extend_from_slice(tight);
+                BlockLevelsFile {
+                    last_level,
+                    ..file.clone()
+                }
+            }),
+            "the chain has 1 digested levels, file carries 2",
         ),
         (
             "the points cut short",
             v(&with_last_level(&file, |b| {
-                b.truncate(LAST_FILE_HEADER + 5 + 24)
+                b.truncate(first_coordinate + 24)
             })),
-            "cut short",
+            "the encoding ends at byte",
         ),
-        (
-            "a digest word changed",
-            v(&reencoded(&|p| p.public_words[top].1[0] += FE::one())),
-            DIGEST_DIFFERS,
-        ),
-        (
-            "the digest's words cut",
-            v(&reencoded(&|p| p.public_words.truncate(top))),
-            "the last level publishes",
-        ),
-    ];
-    for cut in 0..LAST_FILE_HEADER {
-        cases.push((
-            "the header truncated",
-            v(&with_last_level(&file, |b| b.truncate(cut))),
-            "not a last-level file: shorter than its header",
-        ));
-    }
+    ]);
     // Each statement field. Group 0 holds at least two tables and the block
     // states a page range, so every row below runs; a test-sized block is
     // one group at the default format, so two groups cannot be swapped.
@@ -1180,12 +1099,12 @@ fn the_default_block_entry_in_its_own_process() {
     );
     let tables = file.statement.table_num_vars.len() as u32;
     cases.extend([
-        // The output moves the block's id, so level 1's identity: the host's
-        // comparison, which runs before the last level's check, refuses it.
+        // The output moves the block's id, so level 1's identity and the
+        // last proof's public words: the last proof refuses it.
         (
             "an output byte",
             v(&with_statement(&file, |s| s.public_output[0] ^= 1)),
-            DIGEST_DIFFERS,
+            DOES_NOT_VERIFY,
         ),
         (
             "a height",
@@ -1224,12 +1143,12 @@ fn the_default_block_entry_in_its_own_process() {
             })),
             "MalformedPageLayout",
         ),
-        // A partition moves level 1's program, so its columns (the host's
-        // comparison) or its table set (the points' count).
+        // A partition moves level 1's program, so its columns (the last
+        // proof) or its group point's shape (here its group's tallest table).
         (
             "a group's first two tables swapped",
             v(&with_statement(&file, |s| s.groups[0].swap(0, 1))),
-            DIGEST_DIFFERS,
+            DOES_NOT_VERIFY,
         ),
         (
             "a group cut in two",
@@ -1239,7 +1158,7 @@ fn the_default_block_entry_in_its_own_process() {
                 s.groups.insert(0, b.to_vec());
                 s.groups.insert(0, a.to_vec());
             })),
-            COUNT_DIFFERS,
+            GROUP_HEIGHT_DIFFERS,
         ),
         // Hostile statement shapes: refused, and none panics the verifier.
         (
@@ -1281,10 +1200,11 @@ fn the_default_block_entry_in_its_own_process() {
             "the statement's counts imply 4294967304 tables besides its pages",
         ),
         // The public claim is the ELF: another program's ELF, and a
-        // statement and a last level swapped between two blocks.
+        // statement and a last level swapped between two blocks (the last
+        // proof read under the other block's shape: its tight decoder).
         (
             "another ELF",
-            verdict(file.verify(&other_elf)),
+            verdict(file.verify_compression(&other_elf, level)),
             "its prepared columns are",
         ),
         (
@@ -1293,7 +1213,7 @@ fn the_default_block_entry_in_its_own_process() {
                 last_level: other.last_level.clone(),
                 ..file.clone()
             }),
-            "the last level publishes",
+            LAST_LEVEL,
         ),
         (
             "the other block's statement with this last level",
@@ -1302,47 +1222,70 @@ fn the_default_block_entry_in_its_own_process() {
                     last_level: file.last_level.clone(),
                     ..other.clone()
                 }
-                .verify(&other_elf),
+                .verify_compression(&other_elf, level),
             ),
-            "the last level publishes",
+            LAST_LEVEL,
         ),
     ]);
-    // The outer file: its magic, a truncated archive, a byte after it and
-    // sixteen before it (rkyv reads its root from the buffer's end).
-    let outer = |b: &[u8]| match BlockLevelsFile::from_bytes(b) {
-        Ok(f) => verdict(f.verify(&elf)),
-        Err(e) => format!("REFUSED: {e}"),
+    // The published bytes, read as `verify` reads them (its profile from the
+    // header unless the caller names one).
+    let published =
+        |b: &[u8], expected: Option<ProofCompression>| match BlockLevelsFile::from_published(
+            b, expected,
+        ) {
+            Ok((level, f)) => verdict(f.verify_compression(&elf, level)),
+            Err(e) => format!("REFUSED: {e}"),
+        };
+    let with_bytes = |edit: &dyn Fn(&mut Vec<u8>)| {
+        let mut b = bytes.clone();
+        edit(&mut b);
+        b
     };
-    let mut magic = file.clone();
-    magic.magic[7] ^= 1;
-    let mut trailing = bytes.clone();
-    trailing.push(0);
-    let mut prefixed = vec![0u8; 16];
-    prefixed.extend_from_slice(&bytes);
     cases.extend([
         (
             "the outer magic",
-            outer(&magic.to_bytes().expect("bytes")),
-            "the block proof has no BLAKE3 levels file header",
+            published(&with_bytes(&|b| b[7] ^= 1), None),
+            "missing LVBLOCK3 header",
         ),
         (
-            "the outer archive truncated",
-            outer(&bytes[..bytes.len() - 1]),
-            "Failed to read the block proof",
+            "the outer version 4",
+            published(&with_bytes(&|b| b[8] = 4), None),
+            "block proof version 0x4, expected 0x5",
         ),
         (
-            "a byte after the outer archive",
-            outer(&trailing),
-            "Failed to read the block proof",
+            "the outer version 0x83",
+            published(&with_bytes(&|b| b[8] = 0x83), None),
+            "block proof version 0x83, expected 0x5",
         ),
-        // rkyv reads the archive's root from the buffer's end, so bytes in
-        // front of it are bytes no pointer reaches: the file has no
-        // canonical encoding (a format tag and one encoding are open work),
-        // and these sixteen are accepted.
         (
-            "sixteen bytes before the outer archive",
-            outer(&prefixed),
-            "ACCEPTED",
+            "the outer profile 2 over the inner profile 1",
+            published(&with_bytes(&|b| b[9] = 2), None),
+            "LVLF compression level 1, expected 2",
+        ),
+        (
+            "an unknown outer profile",
+            published(&with_bytes(&|b| b[9] = 9), None),
+            "unknown proof compression level 9",
+        ),
+        (
+            "profile 2 expected by the reader",
+            published(&bytes, Some(ProofCompression::Two)),
+            "block proof compression level 1, expected 2",
+        ),
+        (
+            "the published file cut by a byte",
+            published(&bytes[..bytes.len() - 1], None),
+            TRUNCATED,
+        ),
+        (
+            "a byte after the published file",
+            published(&with_bytes(&|b| b.push(0)), None),
+            "1 trailing bytes",
+        ),
+        (
+            "sixteen bytes before the published file",
+            published(&[&[0u8; 16][..], &bytes[..]].concat(), None),
+            "missing LVBLOCK3 header",
         ),
     ]);
     let mut wrong = Vec::new();
@@ -1351,8 +1294,8 @@ fn the_default_block_entry_in_its_own_process() {
         let matched = if *expected == "ACCEPTED" {
             got == "ACCEPTED"
         } else if *expected == TRUNCATED {
-            // Where half the body ends falls on the proof's bytes, which move
-            // with the guest's build: inside a field (the bytes end) or right
+            // Where the cut falls is on the proof's bytes, which move with
+            // the guest's build: inside a field (the bytes end) or right
             // after a length that claims more elements than bytes are left
             // (refused as a length past the limit the bytes left allow).
             got.starts_with("REFUSED")
@@ -1360,22 +1303,16 @@ fn the_default_block_entry_in_its_own_process() {
                     || (got.contains(" elements in ") && got.contains(" bytes"))
                     || (got.contains("a length of ") && got.contains(", past the limit ")))
         } else if *expected == LAST_LEVEL {
-            // A raw byte of the body: what it is (a value, a sibling, a
-            // length, a reference into the dedup table) falls on the proof's
-            // bytes, which move with the program and with the grind's nonces.
-            // Its owner is the last level's own reading: the decoder or the
-            // last proof's check, before the statement's frame and the digest.
+            // A raw byte of the tight body: what it is (a value, a sibling, a
+            // length, a reference into the dedup table, a presence bit) falls
+            // on the proof's bytes, which move with the program and with the
+            // grind's nonces. Its owner is the last proof's own reading: the
+            // decoder or the last proof's check, after the statement's frame
+            // and level 1's points.
             got.starts_with("REFUSED")
                 && !got.contains("statement:")
-                && !got.contains(DIGEST_DIFFERS)
-        } else if *expected == DECODER {
-            // The decoder's message names the field the misread bytes broke,
-            // which moves with the proof's bytes: the owner is that it
-            // refused before the statement's frame and the proof's check.
-            got.starts_with("REFUSED")
-                && !got.contains(DOES_NOT_VERIFY)
-                && !got.contains("statement:")
-                && !got.contains(DIGEST_DIFFERS)
+                && !got.contains(GROUP_COUNT_DIFFERS)
+                && !got.contains(GROUP_HEIGHT_DIFFERS)
         } else {
             got.starts_with("REFUSED") && got.contains(expected)
         };
@@ -1393,14 +1330,9 @@ fn the_default_block_entry_in_its_own_process() {
     );
 }
 
-/// A tamper row's owner when the last level's decoder refuses bytes read
-/// under another encoding: the decoder, whatever field its message names.
-#[cfg(feature = "test-security")]
-const DECODER: &str = "the decoder";
-
-/// A tamper row's owner when one raw byte of the last level's body is
-/// changed: the last level's own reading, its decoder or the last proof's
-/// check, whichever the byte's field meets.
+/// A tamper row's owner when one raw byte of the last level's tight body is
+/// changed, or the body is another block's: the last proof's own reading,
+/// its decoder or its check, whichever the byte's field meets.
 #[cfg(feature = "test-security")]
 const LAST_LEVEL: &str = "the last level's decoder or its check";
 
@@ -1422,48 +1354,37 @@ const SECOND_GUEST: &str = "basic_program";
 /// What the default verifier must say: the refusal's text holds one of these.
 const DOES_NOT_VERIFY: &str = "the last level does not verify";
 
-/// The host's comparison of level 1's columns at the file's points with the
-/// digest the last level published ([`super::wlfm::check_digested`]).
-const DIGEST_DIFFERS: &str = "the published columns digest differs";
+/// The published file's group points against level 1's groups: their count
+/// (`wlfm::expand_group_points`).
+const GROUP_COUNT_DIFFERS: &str = "group points, expected";
 
-/// The binding check's count of the file's points against level 1's tables
-/// with instruction columns.
-const COUNT_DIFFERS: &str = "points for level 1's";
+/// The published file's group points against level 1's groups: a point's
+/// length against its group's tallest table (`wlfm::expand_group_points`).
+const GROUP_HEIGHT_DIFFERS: &str = "coordinates, expected";
 
 /// The last proof's check refusing at the host's evaluation of the last
 /// level's own instruction columns (`check_preprocessed`).
 const LAST_COLUMNS_DIFFER: &str = "a proof made in another is refused): PreprocessedMismatch";
 
-/// The last proof's check refusing at the argue's GKR layers.
-const LAST_ARGUE_DIFFERS: &str = "a proof made in another is refused): LayerRelationMismatch";
-
-/// The binding check's length of a point against its table's height.
-const HEIGHT_DIFFERS: &str = "coordinates; the table is";
-
-/// The host's check of level 1 against the file's statement
-/// (`wlfm::check_digested`), by whichever of its three comparisons first
-/// sees a moved level 1: the count of points, a point's length, the digest.
-/// For a row on a guest whose trace moves with its build (its bytes depend
-/// on the directory it was compiled in): the same constant then changes
-/// level 1's table count on one build, a height or only its columns on
-/// another, so the row pins the check, not the comparison.
-const LEVEL1_HOST_CHECK: &[&str] = &[COUNT_DIFFERS, HEIGHT_DIFFERS, DIGEST_DIFFERS];
+/// The prover's file writer refusing a last level the tight encoding cannot
+/// state (`wire::TightShape::of`): the published file carries the evaluated
+/// round form alone.
+const NOT_TIGHT: &str = "tight proof encoding needs the evaluated BLAKE3 round form";
 
 /// The statement's own check of its table count against its heights, with
 /// no count named (they are the guest's).
 const STATEMENT_COUNTS_DIFFER: &str = "InvalidTableCounts(\"the statement implies ";
 
 /// What a prover moves off the default block: its format, the chain's stop,
-/// the last level's format (written in the file under its own code, and a
-/// second file with the default's code forged), and the levels' rate.
+/// the last level's format (the file names the default profile, whose last
+/// level the verifier takes), and the levels' rate.
 #[derive(Clone, Copy)]
 struct Change {
     format: BlockFormat,
     stop: LevelStop,
     last: LastLevel,
     level_rate_four: bool,
-    /// How level 1's columns are bound; its file is written in that
-    /// binding's version.
+    /// How level 1's columns are bound.
     binding: Level1Binding,
     /// A level's program forged (1 or 2): its first zero-divisor assertion
     /// made a multiply (`levels::test_hooks::forge_level`), its shape
@@ -1480,8 +1401,8 @@ struct Change {
     /// (`b3l_tables::TAIL_LOG`) in the prover alone (0: the greedy cut before
     /// the rule), `b3l_tables::test_tail`.
     tail_log: Option<u32>,
-    /// The last-level file's version byte written in place of the binding's
-    /// (`None`: the binding's own, which the child asserts).
+    /// The last level's version byte written in place of the published
+    /// file's (`None`: version 5, which the child asserts).
     file_version: Option<u8>,
 }
 
@@ -1489,8 +1410,8 @@ impl Change {
     fn none() -> Self {
         Self {
             format: blake3_block_format().expect("the default format"),
-            stop: LevelStop::DEFAULT,
-            last: DEFAULT_BLOCK_LAST,
+            stop: ProofCompression::DEFAULT.stop(),
+            last: ProofCompression::DEFAULT.last(),
             level_rate_four: false,
             binding: DEFAULT_BLOCK_BINDING,
             forge_level: None,
@@ -1559,25 +1480,30 @@ enum Expect {
     /// Accepted: the constant is inert at this format, for the reason given
     /// (a named survivor).
     Inert(&'static str),
-    /// Refused at production as [`Expect::Refused`]; inert at the test
-    /// posture, for the reason given.
-    RefusedAtProduction(&'static [&'static str], &'static str),
-    /// Not a proof the prover makes: it refuses the change, its text holding
-    /// one of these (the constant cannot move alone).
+    /// Refused at production as the first expectation says; inert at the
+    /// test posture, for the reason given.
+    RefusedAtProduction(&'static Expect, &'static str),
+    /// Not a proof the prover makes, or not one the published file can
+    /// state: the prover or its file writer refuses the change, its text
+    /// holding one of these (the constant cannot move alone).
     ProverRefuses(&'static [&'static str]),
-    /// Refused as [`Expect::Refused`], and accepted with the host's check of
-    /// level 1's columns left out (`levels::test_hooks::skip_digested_check`):
-    /// that check, and nothing else, refuses it.
-    RefusedByTheDigestCheck(&'static [&'static str]),
-    /// Refused as [`Expect::Refused`] with the first texts, and with the
-    /// host's check of level 1's columns left out refused again, its text
-    /// holding one of the second: two checks refuse it, each on its own.
-    RefusedWithAndWithoutTheDigestCheck(&'static [&'static str], &'static [&'static str]),
+    /// Refused by the last proof's own reading: its tight decoder (a proof
+    /// of another shape than the verifier's last level: a level below moved
+    /// its shape) or its check, after the statement's frame, the file's
+    /// header and level 1's points passed.
+    RefusedByTheLastProof,
+    /// Refused after the statement's frame and the file's header: by level
+    /// 1's group points' shape (their count, a point's length) or by the
+    /// last proof's reading. For a row on a guest whose trace moves with its
+    /// build (its bytes depend on the directory it was compiled in): the
+    /// same constant then moves level 1's group shape on one build, or only
+    /// its columns or a later level's shape on another, so the row pins the
+    /// checks, not one comparison.
+    RefusedByLevel1OrTheLastProof,
     /// A tail row: refused by the owner of the levels its child measured
-    /// moving (`TAIL_MOVES`): level 1 moving, the points' count (a different
-    /// cut never ties on a level's table count, and every lean table has
-    /// fixed columns); level 2 alone, the last proof's check (whichever of
-    /// its shape checks comes first). No measured line: never matched.
+    /// moving (`TAIL_MOVES`): level 1 moving,
+    /// [`Expect::RefusedByLevel1OrTheLastProof`]; level 2 alone, the last
+    /// proof's reading. No measured line: never matched.
     RefusedByTheMovedLevels,
 }
 
@@ -1702,7 +1628,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.b3_rounds = crate::block_whir::B3Rounds::Fri,
-        expect: Expect::Refused(&[COUNT_DIFFERS]),
+        expect: Expect::ProverRefuses(&["an explicit shrink requires the WHIR round form"]),
     },
     Mutant {
         name: "rounds-caps-by-base",
@@ -1716,7 +1642,7 @@ const MUTANTS: &[Mutant] = &[
                 caps_by_q: false,
             }
         },
-        expect: Expect::Refused(&[COUNT_DIFFERS]),
+        expect: Expect::RefusedByTheLastProof,
     },
     Mutant {
         name: "rounds-shrink-2",
@@ -1730,7 +1656,7 @@ const MUTANTS: &[Mutant] = &[
                 caps_by_q: true,
             }
         },
-        expect: Expect::Refused(&[HEIGHT_DIFFERS]),
+        expect: Expect::RefusedByTheLastProof,
     },
     Mutant {
         name: "blowup-4",
@@ -1739,15 +1665,12 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.zf.whir_blowup = 4,
-        expect: Expect::Refused(&[HEIGHT_DIFFERS]),
+        expect: Expect::RefusedByTheLastProof,
     },
-    // A base format whose level 1 keeps the honest shape (the rows marked
-    // `RefusedWithAndWithoutTheDigestCheck`: leaf order, round-0 trees, the
-    // base's cap, the group size): refused first by the host's comparison of
-    // level 1's columns, and with that comparison left out by the last
-    // proof's check, at the argue's GKR layers (the prover's level 2 is not
-    // the one the verifier derives). The share form keeps level 2 too: the comparison alone
-    // refuses it (`share-division`).
+    // A base format whose level 1 keeps the honest shape (leaf order, round-0
+    // trees, the base's cap, the group size): its columns move, so their
+    // digest, the last proof's public input, and the last proof refuses it.
+    // The share form keeps level 2 too (`share-division`).
     Mutant {
         name: "leaves-natural",
         row: 4,
@@ -1758,10 +1681,7 @@ const MUTANTS: &[Mutant] = &[
             c.format.zf.whir_leaves = crate::zf_format::LeafOrder::Natural;
             c.format.zf.whir_trees = crate::zf_format::Round0Trees::Each;
         },
-        expect: Expect::RefusedWithAndWithoutTheDigestCheck(
-            &[DIGEST_DIFFERS],
-            &[LAST_ARGUE_DIFFERS],
-        ),
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
     },
     Mutant {
         name: "trees-each",
@@ -1770,10 +1690,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.zf.whir_trees = crate::zf_format::Round0Trees::Each,
-        expect: Expect::RefusedWithAndWithoutTheDigestCheck(
-            &[DIGEST_DIFFERS],
-            &[LAST_ARGUE_DIFFERS],
-        ),
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
     },
     Mutant {
         name: "first-fold-5",
@@ -1786,7 +1703,7 @@ const MUTANTS: &[Mutant] = &[
                 multilinear::whir_chain::FirstFold::new(5).expect("a fold of 5"),
             )
         },
-        expect: Expect::Refused(&[HEIGHT_DIFFERS]),
+        expect: Expect::RefusedByTheLastProof,
     },
     Mutant {
         name: "folds-uniform",
@@ -1795,7 +1712,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.zf.whir_folds = multilinear::whir_chain::WhirFolds::Uniform,
-        expect: Expect::Refused(&[COUNT_DIFFERS]),
+        expect: Expect::RefusedByTheLastProof,
     },
     Mutant {
         name: "stack-26",
@@ -1820,7 +1737,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.zf.whir_grind = crate::zf_format::WhirGrind::All,
-        expect: Expect::Refused(&[DIGEST_DIFFERS]),
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
     },
     Mutant {
         name: "grind-bits-20",
@@ -1829,10 +1746,10 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.zf.whir_grind_bits = 20,
-        // At production a 20-bit grind moves level 1's tables: the points'
-        // count refuses it first.
+        // At production a 20-bit grind moves level 1's tables: level 1's
+        // group points or the last proof's reading refuses it.
         expect: Expect::RefusedAtProduction(
-            &[COUNT_DIFFERS],
+            &Expect::RefusedByLevel1OrTheLastProof,
             "the test posture grinds at most 8 bits whatever the format says, so 18 and 20 \
              give one chain",
         ),
@@ -1844,10 +1761,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[("LAMBDA_VM_B3_BASE_CAP", "7")],
         change: |_| {},
-        expect: Expect::RefusedWithAndWithoutTheDigestCheck(
-            &[DIGEST_DIFFERS],
-            &[LAST_ARGUE_DIFFERS],
-        ),
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
     },
     Mutant {
         name: "base-final-off",
@@ -1856,7 +1770,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[("LAMBDA_VM_B3_BASE_FINAL", "off")],
         change: |_| {},
-        expect: Expect::Refused(&[DIGEST_DIFFERS]),
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
     },
     Mutant {
         name: "group-3",
@@ -1865,10 +1779,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.group_polys = 3,
-        expect: Expect::RefusedWithAndWithoutTheDigestCheck(
-            &[DIGEST_DIFFERS],
-            &[LAST_ARGUE_DIFFERS],
-        ),
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
     },
     Mutant {
         name: "ladder-single",
@@ -1882,7 +1793,7 @@ const MUTANTS: &[Mutant] = &[
                 .argue
                 .with_ladder(multilinear::whir_chain::GkrLadder::Single)
         },
-        expect: Expect::Refused(&[COUNT_DIFFERS]),
+        expect: Expect::RefusedByTheLastProof,
     },
     Mutant {
         name: "pack-off",
@@ -1948,7 +1859,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: pack_21,
-        expect: Expect::Refused(LEVEL1_HOST_CHECK),
+        expect: Expect::RefusedByLevel1OrTheLastProof,
     },
     Mutant {
         name: "bins-25-1m",
@@ -1957,7 +1868,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: bins_25,
-        expect: Expect::Refused(LEVEL1_HOST_CHECK),
+        expect: Expect::RefusedByLevel1OrTheLastProof,
     },
     Mutant {
         name: "control-keccak256",
@@ -1993,7 +1904,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.ecdas = crate::tables::ecdas::EcdasForm::Bytes,
-        expect: Expect::Refused(LEVEL1_HOST_CHECK),
+        expect: Expect::RefusedByLevel1OrTheLastProof,
     },
     Mutant {
         name: "control-page-runs",
@@ -2048,8 +1959,9 @@ const MUTANTS: &[Mutant] = &[
     },
     // The share's division form with its inverse off leaves the share free: a
     // level-1 program of the honest shape that checks less. Its level 1's
-    // identity and its level 2 are the honest ones, so the host's comparison
-    // of level 1's columns is all that refuses it.
+    // identity and its level 2 are the honest ones, so the digest of level
+    // 1's columns the verifier derives, the last proof's public input, is all
+    // that refuses it.
     Mutant {
         name: "share-division",
         row: 14,
@@ -2057,7 +1969,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[("LFM_WHIR_SHARE_INVERSE", "0")],
         change: |_| {},
-        expect: Expect::RefusedByTheDigestCheck(&[DIGEST_DIFFERS]),
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
     },
     Mutant {
         name: "cap-plain",
@@ -2066,7 +1978,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[("LAMBDA_VM_LFM_CAP_MUX", "plain")],
         change: |_| {},
-        expect: Expect::Refused(&[COUNT_DIFFERS]),
+        expect: Expect::RefusedByTheLastProof,
     },
     Mutant {
         name: "cap-indexed",
@@ -2075,7 +1987,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[("LAMBDA_VM_LFM_CAP_MUX", "indexed")],
         change: |_| {},
-        expect: Expect::Refused(&[COUNT_DIFFERS]),
+        expect: Expect::RefusedByTheLastProof,
     },
     Mutant {
         name: "stop-1",
@@ -2102,7 +2014,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.last = LastLevel::OFF,
-        expect: Expect::Refused(&["is in format 0"]),
+        expect: Expect::ProverRefuses(&[NOT_TIGHT]),
     },
     Mutant {
         name: "last-evaluated-only",
@@ -2116,7 +2028,7 @@ const MUTANTS: &[Mutant] = &[
                 ..LastLevel::OFF
             }
         },
-        expect: Expect::Refused(&["is in format 1"]),
+        expect: Expect::RefusedByTheLastProof,
     },
     Mutant {
         name: "last-first-fold-only",
@@ -2130,7 +2042,7 @@ const MUTANTS: &[Mutant] = &[
                 ..LastLevel::OFF
             }
         },
-        expect: Expect::Refused(&["is in format 2"]),
+        expect: Expect::ProverRefuses(&[NOT_TIGHT]),
     },
     Mutant {
         name: "last-final-only",
@@ -2144,7 +2056,7 @@ const MUTANTS: &[Mutant] = &[
                 ..LastLevel::OFF
             }
         },
-        expect: Expect::Refused(&["is in format 4"]),
+        expect: Expect::ProverRefuses(&[NOT_TIGHT]),
     },
     Mutant {
         name: "last-evaluated-off",
@@ -2154,6 +2066,26 @@ const MUTANTS: &[Mutant] = &[
         env: &[],
         change: |c| c.last.evaluated = false,
         expect: Expect::ProverRefuses(&["has not been proved end to end"]),
+    },
+    // The last level at another rate or shrink than the profile's: the file
+    // names profile 1, whose last level the verifier takes.
+    Mutant {
+        name: "last-rate-2-unshrunk",
+        row: 16,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.last = DEFAULT_BLOCK_LAST,
+        expect: Expect::RefusedByTheLastProof,
+    },
+    Mutant {
+        name: "last-rate-8",
+        row: 16,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.last.rate = super::wlfm::WlfmRate::Eight,
+        expect: Expect::RefusedByTheLastProof,
     },
     Mutant {
         name: "level-rate-4",
@@ -2183,7 +2115,7 @@ const MUTANTS: &[Mutant] = &[
             c.format.zf.whir_stack =
                 multilinear::whir_chain::StackVars::new(22).expect("a stack of 22")
         },
-        expect: Expect::Refused(LEVEL1_HOST_CHECK),
+        expect: Expect::RefusedByLevel1OrTheLastProof,
     },
     Mutant {
         name: "group-per-poly",
@@ -2192,10 +2124,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.group = multilinear::whir_chain::GroupFold::PerPoly,
-        expect: Expect::RefusedWithAndWithoutTheDigestCheck(
-            &[DIGEST_DIFFERS],
-            &[LAST_ARGUE_DIFFERS],
-        ),
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
     },
     Mutant {
         name: "zf-cap-off",
@@ -2299,7 +2228,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: pack_off,
-        expect: Expect::Refused(LEVEL1_HOST_CHECK),
+        expect: Expect::RefusedByLevel1OrTheLastProof,
     },
     Mutant {
         name: "control-page-runs-32",
@@ -2328,7 +2257,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.binding = Level1Binding::Prepared,
-        expect: Expect::Refused(&["last-level file version 1, this verifier reads 4"]),
+        expect: Expect::ProverRefuses(&["needs the points of every digested level"]),
     },
     Mutant {
         name: "level1-forged",
@@ -2337,7 +2266,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.forge_level = Some(1),
-        expect: Expect::RefusedByTheDigestCheck(&[DIGEST_DIFFERS]),
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
     },
     Mutant {
         name: "memw-a-lt",
@@ -2365,15 +2294,12 @@ const MUTANTS: &[Mutant] = &[
     },
     // The lean tables cut by another tail rule in the prover: the greedy cut
     // before the rule (0), and the rule one log under the format's and one
-    // and two over, each file in today's version (3), so only its cut
+    // and two over, each file in today's version (5), so only its cut
     // differs. The child measures, from the level programs' own row counts,
     // the levels whose cut moves (each family printed) and refuses to hand
     // over a vacuous row (no level moves: an honest file); the owner follows
     // from them (`Expect::RefusedByTheMovedLevels`), so no row depends on
-    // the counts of one build of the guest. On the reference guest (level 1:
-    // 26,628 round rows, 3,804 heads, 9,881 selects) levels 1 and 2 move at
-    // 0, 11 and 14 (the points' count refuses) and level 2 alone at 13 (no
-    // level-1 family in 4,097..=8,191 mod 2^13: the last proof's check).
+    // the counts of one build of the guest.
     Mutant {
         name: "lean-tail-greedy",
         row: 20,
@@ -2410,8 +2336,8 @@ const MUTANTS: &[Mutant] = &[
         change: |c| c.tail_log = Some(14),
         expect: Expect::RefusedByTheMovedLevels,
     },
-    // A file as a prover before the tail rule writes it: the greedy cut in
-    // the retired version 2, refused by name before anything is derived.
+    // The greedy cut's file under a retired last-level version (2): refused
+    // by its version before anything is derived.
     Mutant {
         name: "lean-tail-version-2",
         row: 20,
@@ -2422,7 +2348,7 @@ const MUTANTS: &[Mutant] = &[
             c.tail_log = Some(0);
             c.file_version = Some(2);
         },
-        expect: Expect::Refused(&["last-level file version 2, this verifier reads 4"]),
+        expect: Expect::Refused(&["LVLF version 2, expected version 5"]),
     },
     // One cell of the prover's own level-1 columns changed after level 1's
     // prove (its columns and its trace's prefix disagree, as under a fill
@@ -2438,9 +2364,8 @@ const MUTANTS: &[Mutant] = &[
         expect: Expect::ProverRefuses(&["the proof's trace is not its program's"]),
     },
     // The prover's leg leaving the second table's last column out of its
-    // digest: refused by the host's check of level 1's columns, and with that
-    // check left out by the last proof's check (the verifier's level 2 is
-    // the honest leg, not the prover's): two barriers, each on its own.
+    // digest: its last proof publishes another digest than the one the
+    // verifier derives, so the last proof refuses it.
     Mutant {
         name: "leg-omits-a-column",
         row: 19,
@@ -2448,10 +2373,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.digest_fault = super::wlfm_leg::faults::DigestFault::OmitColumn(1),
-        expect: Expect::RefusedWithAndWithoutTheDigestCheck(
-            &[DIGEST_DIFFERS],
-            &[LAST_COLUMNS_DIFFER],
-        ),
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
     },
 ];
 
@@ -2461,12 +2383,12 @@ const MUTANTS: &[Mutant] = &[
 /// survivors (inert at this format) are accepted. Each mutant is proved in a
 /// process of its own, under its environment (the process cells: the BLAKE3
 /// base's cap and final polynomial, the share form, the cap check), its
-/// format installed as the CLI does, its file written as the CLI writes it;
-/// this process, every format word unset, verifies each file through
-/// [`BlockLevelsFile`]. A last-level mutant's file is refused by its header's
-/// code, and the same proof under the default's code forged is refused by
-/// the proof's check. A change the prover refuses is asserted refused there,
-/// by its text. `DEFAULT_BLOCK_MUTANTS=a,b` runs those alone. Prints a
+/// format installed as the CLI does, its file published as the CLI writes it
+/// at the default profile; this process, every format word unset, reads and
+/// verifies each file as `verify` does ([`BlockLevelsFile`]). A last-level
+/// mutant's file names the default profile, whose last level the verifier
+/// takes: the last proof's reading refuses it. A change the prover or its
+/// file writer refuses is asserted refused there, by its text. `DEFAULT_BLOCK_MUTANTS=a,b` runs those alone. Prints a
 /// `DEFAULT BLOCK MUTANT` line a mutant. The GPU tier runs it alone
 /// (`.config/cuda-identity-tests.txt`); at production the posture-bound rows
 /// run in [`the_production_mutants_are_refused_by_the_default_verifier`].
@@ -2543,7 +2465,10 @@ fn run_mutants(only: Option<Vec<String>>) {
         let elf = crate::test_utils::asm_elf_bytes(m.guest);
         let check = |path: &std::path::Path| -> String {
             let bytes = std::fs::read(path).expect("the mutant's file");
-            verdict(BlockLevelsFile::from_bytes(&bytes).and_then(|f| f.verify(&elf)))
+            verdict(
+                BlockLevelsFile::from_published(&bytes, None)
+                    .and_then(|(level, f)| f.verify_compression(&elf, level)),
+            )
         };
         let t = std::time::Instant::now();
         let got = if ok {
@@ -2555,17 +2480,6 @@ fn run_mutants(only: Option<Vec<String>>) {
                 .find_map(|l| l.find("PROVER REFUSED").map(|at| l[at..].to_string()))
                 .unwrap_or_else(|| "the child failed without a reason".to_string())
         };
-        let forged = path.with_extension("forged");
-        let forged_got = forged.exists().then(|| check(&forged));
-        // With the host's check of level 1's columns left out.
-        let unchecked = matches!(
-            m.expect,
-            Expect::RefusedByTheDigestCheck(_) | Expect::RefusedWithAndWithoutTheDigestCheck(..)
-        )
-        .then(|| {
-            let _skip = super::levels::test_hooks::skip_digested_check();
-            check(&path)
-        });
         let verify_secs = t.elapsed().as_secs_f64();
         // The levels a tail row's child measured moving: level 1 among them.
         let level_1_moved = stdout
@@ -2576,10 +2490,10 @@ fn run_mutants(only: Option<Vec<String>>) {
             Expect::RefusedAtProduction(_, why) if crate::security_posture::TEST_POSTURE => {
                 Expect::Inert(why)
             }
-            Expect::RefusedAtProduction(texts, _) => Expect::Refused(texts),
+            Expect::RefusedAtProduction(want, _) => *want,
             Expect::RefusedByTheMovedLevels => match level_1_moved {
-                Some(true) => Expect::Refused(&[COUNT_DIFFERS]),
-                Some(false) => Expect::Refused(&[DOES_NOT_VERIFY]),
+                Some(true) => Expect::RefusedByLevel1OrTheLastProof,
+                Some(false) => Expect::RefusedByTheLastProof,
                 None => Expect::Refused(&[]),
             },
             other => other,
@@ -2597,40 +2511,28 @@ fn run_mutants(only: Option<Vec<String>>) {
                     && !path.exists(),
                 "",
             ),
-            Expect::RefusedByTheDigestCheck(texts) => (
+            Expect::RefusedByTheLastProof => (
                 got.starts_with("REFUSED")
-                    && texts.iter().any(|t| got.contains(t))
-                    && unchecked.as_deref() == Some("ACCEPTED"),
+                    && !got.contains("statement:")
+                    && !got.contains(GROUP_COUNT_DIFFERS)
+                    && !got.contains(GROUP_HEIGHT_DIFFERS)
+                    && !got.contains("LVLF"),
                 "",
             ),
-            Expect::RefusedWithAndWithoutTheDigestCheck(texts, without) => (
-                got.starts_with("REFUSED")
-                    && texts.iter().any(|t| got.contains(t))
-                    && unchecked.as_deref().is_some_and(|u| {
-                        u.starts_with("REFUSED") && without.iter().any(|t| u.contains(t))
-                    }),
+            Expect::RefusedByLevel1OrTheLastProof => (
+                got.starts_with("REFUSED") && !got.contains("statement:") && !got.contains("LVLF"),
                 "",
             ),
             Expect::RefusedAtProduction(..) | Expect::RefusedByTheMovedLevels => {
                 unreachable!("resolved above")
             }
         };
-        let matched = matched
-            && forged_got
-                .as_ref()
-                .is_none_or(|f| f.starts_with("REFUSED") && f.contains(DOES_NOT_VERIFY));
         println!(
-            "DEFAULT BLOCK MUTANT {} (row {}, {}): {got}{} · expected {want:?}{} · {} · prove \
+            "DEFAULT BLOCK MUTANT {} (row {}, {}): {got} · expected {want:?}{} · {} · prove \
              {prove_secs:.1}s verify {verify_secs:.1}s",
             m.name,
             m.row,
             m.guest,
-            forged_got
-                .as_ref()
-                .map_or(String::new(), |f| format!(" · code 7 forged: {f}"))
-                + &unchecked.as_ref().map_or(String::new(), |u| {
-                    format!(" · the host's check left out: {u}")
-                }),
             if reason.is_empty() {
                 String::new()
             } else {
@@ -2682,7 +2584,7 @@ fn a_default_block_mutant_in_its_own_process() {
     let input = m.input.bytes();
     let run = crate::zf_format::ZfFormat::install(c.format.zf)
         .and_then(|_| {
-            super::levels::prove_block_levels_bound(
+            super::levels::prove_block_levels_format(
                 &elf,
                 &input,
                 &super::proof::block_base_options_under(&c.format.zf),
@@ -2692,6 +2594,9 @@ fn a_default_block_mutant_in_its_own_process() {
                 true,
                 true,
                 c.binding,
+                false,
+                c.last,
+                true,
             )
         })
         .unwrap_or_else(|e| panic!("PROVER REFUSED: {e}"));
@@ -2708,81 +2613,76 @@ fn a_default_block_mutant_in_its_own_process() {
             "{name}: no level's lean cut moves at {t}: the row is vacuous"
         );
     }
-    let last = run.proofs.last().expect("a last level");
-    let last_level = match (c.binding, run.level1_points.as_deref()) {
-        (Level1Binding::Evaluated, Some(points)) => {
-            last_level_file_with_points(last, points, c.last, LAST_WIRE_DEFAULT)
-        }
-        (Level1Binding::Evaluated, None) => Err("a digested run carries its points".into()),
-        (Level1Binding::Prepared, _) => last_level_file(last, c.last, LAST_WIRE_DEFAULT),
-    };
-    let mut file = BlockLevelsFile {
-        magic: BlockLevelsFile::MAGIC,
-        statement: run.base_proof.statement().to_owned(),
-        last_level: last_level.unwrap_or_else(|e| panic!("PROVER REFUSED: the file: {e}")),
-    };
-    // The binding's version byte (a tail row's file keeps today's version, so
-    // only its cut differs), or the row's own in its place.
-    let binding_version = match c.binding {
-        Level1Binding::Evaluated => super::last_level::LAST_FILE_VERSION_POINTS,
-        Level1Binding::Prepared => super::last_level::LAST_FILE_VERSION,
-    };
+    // The file as `prove` publishes it at the default profile (a tail row's
+    // keeps today's version, so only its cut differs), or with the row's own
+    // version byte in its place.
+    let level = ProofCompression::DEFAULT;
+    let mut file = BlockLevelsFile::of_compression(&run, level)
+        .unwrap_or_else(|e| panic!("PROVER REFUSED: the file: {e}"));
     assert_eq!(
-        file.last_level[4], binding_version,
-        "{name}: the binding's version"
+        file.last_level[4],
+        super::last_level::LAST_FILE_VERSION_COMPRESSION,
+        "{name}: the published version"
     );
     if let Some(v) = c.file_version {
         file.last_level[4] = v;
     }
-    std::fs::write(&path, file.to_bytes().expect("bytes")).expect("write the mutant's file");
-    if c.last != DEFAULT_BLOCK_LAST {
-        file.last_level[5] = DEFAULT_BLOCK_LAST.code().expect("a code");
-        let forged = std::path::Path::new(&path).with_extension("forged");
-        std::fs::write(forged, file.to_bytes().expect("bytes")).expect("write the forged file");
-    }
+    let bytes = file
+        .to_published_bytes(level)
+        .unwrap_or_else(|e| panic!("PROVER REFUSED: the published file: {e}"));
+    std::fs::write(&path, bytes).expect("write the mutant's file");
 }
 
 /// ★ Cross-posture (`make test-cross-posture`): the default block proved and
-/// accepted by the test build is refused by the production build's default
-/// verifier, its statement the same block's: by the first check under the
-/// evaluation binding, the points' count (the production build's level 1
-/// has other tables than the test build's). The test build proves without
-/// installing the process format (the other exchanges share its process).
+/// published by the test build, and accepted by it, is refused by the
+/// production build's default verifier, its statement the same block's: by
+/// the first check of level 1, its group points' shape (the production
+/// build's level 1 has other tables than the test build's), or the last
+/// proof. The test build proves without installing the process format (the
+/// other exchanges share its process).
 #[test]
 #[ignore = "proves a small default block in the test build; run make test-cross-posture"]
 fn the_default_block_file_rejects_test_posture() {
     let elf = crate::test_utils::asm_elf_bytes(ACCEPT_GUEST);
+    let level = ProofCompression::DEFAULT;
     let bytes = if crate::security_posture::TEST_POSTURE {
         let format = blake3_block_format().expect("the default format");
-        let run = super::levels::prove_block_levels_bound(
+        let run = super::levels::prove_block_levels_format(
             &elf,
             &[],
             &super::proof::block_base_options_under(&format.zf),
             &format,
             &crate::block_whir::BlockOptions::production(),
-            LevelStop::DEFAULT,
+            level.stop(),
             true,
             true,
-            DEFAULT_BLOCK_BINDING,
+            Level1Binding::Evaluated,
+            false,
+            level.last(),
+            true,
         )
         .expect("the test build proves the default block");
-        let bytes = BlockLevelsFile::of_run(&run)
-            .and_then(|f| f.to_bytes())
+        let bytes = BlockLevelsFile::of_compression(&run, level)
+            .and_then(|f| f.to_published_bytes(level))
             .expect("the file");
-        BlockLevelsFile::from_bytes(&bytes)
-            .and_then(|f| f.verify(&elf))
+        BlockLevelsFile::from_published(&bytes, Some(level))
+            .and_then(|(level, f)| f.verify_compression(&elf, level))
             .expect("the test build accepts its own default block");
         bytes
     } else {
         Vec::new()
     };
     crate::security_posture::exchange_test_proof("default-block", &bytes, |foreign| {
-        let file = BlockLevelsFile::from_bytes(foreign).expect("decode the TEST file");
+        let (level, file) =
+            BlockLevelsFile::from_published(foreign, Some(level)).expect("decode the TEST file");
         let refused = file
-            .verify(&elf)
+            .verify_compression(&elf, level)
             .expect_err("production accepted the TEST default block");
         println!("DEFAULT BLOCK CROSS POSTURE: {refused}");
-        assert!(refused.contains(COUNT_DIFFERS), "{refused}");
+        assert!(
+            !refused.contains("statement:") && !refused.contains("LVLF"),
+            "refused by level 1 or the last proof: {refused}"
+        );
     });
 }
 
@@ -2999,8 +2899,10 @@ fn the_default_verifiers_plan_with_and_without_measuring_on_a_real_block() {
             .unwrap_or_else(|e| panic!("{word}: {e}"))
     };
     let (elf, input) = (read("BLOCK_WHIR_ELF"), read("BLOCK_WHIR_INPUT"));
-    let run = super::levels::prove_blake3_block_levels(&elf, &input).expect("the block proves");
-    let file = BlockLevelsFile::of_run(&run).expect("the block's file");
+    let level = ProofCompression::DEFAULT;
+    let run = super::levels::prove_blake3_block_compression(&elf, &input, level, true)
+        .expect("the block proves");
+    let file = BlockLevelsFile::of_compression(&run, level).expect("the block's file");
     drop(run);
     let format = blake3_block_format().expect("the default format");
     let opts = super::proof::block_base_options_under(&format.zf);
@@ -3026,13 +2928,14 @@ fn the_default_verifiers_plan_with_and_without_measuring_on_a_real_block() {
         }
     }
     let t = std::time::Instant::now();
-    file.verify(&elf)
+    file.verify_compression(&elf, level)
         .expect("the default verifier accepts the block");
     println!("VERIFY WHOLE: {:.3}s", t.elapsed().as_secs_f64());
 }
 
-/// Instrument (box): level 1 of a real block's levels file
-/// (`VERIFY_PIECES_FILE`, as `prove` writes it, and `BLOCK_WHIR_ELF`)
+/// Instrument (box): level 1 of a real block's published file
+/// (`VERIFY_PIECES_FILE`, as `prove` writes it at the default profile, and
+/// `BLOCK_WHIR_ELF`)
 /// derived both ways from the file's statement: the whole program built with
 /// its columns, and in pieces as the verifier derives it
 /// ([`super::levels::level1_in_pieces`]). The shape field by field, the
@@ -3059,11 +2962,10 @@ fn level_1_in_pieces_is_the_whole_derivation_on_a_real_block() {
             .unwrap_or_else(|| "n/a".into())
     };
     let (elf, bytes) = (read("BLOCK_WHIR_ELF"), read("VERIFY_PIECES_FILE"));
-    let file = BlockLevelsFile::from_bytes(&bytes).expect("a levels file");
+    let (level, file) =
+        BlockLevelsFile::from_published(&bytes, Some(ProofCompression::DEFAULT)).expect("a file");
     drop(bytes);
-    let (_, file_points) =
-        super::last_level::read_last_level_file_with_points(&file.last_level, DEFAULT_BLOCK_LAST)
-            .expect("a last level with points");
+    let group_points = published_level_1_points(&file);
     let plan = super::levels::verifier_level_plan(
         &elf,
         &blake3_block_format().expect("the default format"),
@@ -3073,6 +2975,21 @@ fn level_1_in_pieces_is_the_whole_derivation_on_a_real_block() {
     .expect("the default verifier's plan");
     let t0 = std::time::Instant::now();
     let mut lap = super::verify_stamps::Lap::start();
+    let t = std::time::Instant::now();
+    let (from_file, file_points) = super::levels::level1_in_pieces(
+        &plan,
+        LevelStop::DEFAULT,
+        DEFAULT_BLOCK_LAST,
+        &group_points,
+        true,
+        &mut lap,
+    )
+    .expect("level 1 in pieces at the file's points");
+    println!(
+        "PIECES ORACLE pieces: {:.3}s · peak {}",
+        t.elapsed().as_secs_f64(),
+        peak()
+    );
     let seeded: Vec<Vec<crate::tables::types::FEE>> = file_points
         .iter()
         .enumerate()
@@ -3088,25 +3005,25 @@ fn level_1_in_pieces_is_the_whole_derivation_on_a_real_block() {
                 .collect()
         })
         .collect();
-    let mut pieces = Vec::new();
-    for points in [&file_points, &seeded] {
-        let t = std::time::Instant::now();
-        pieces.push(
-            super::levels::level1_in_pieces(
-                &plan,
-                LevelStop::DEFAULT,
-                DEFAULT_BLOCK_LAST,
-                points,
-                &mut lap,
-            )
-            .expect("level 1 in pieces"),
-        );
-        println!(
-            "PIECES ORACLE pieces: {:.3}s · peak {}",
-            t.elapsed().as_secs_f64(),
-            peak()
-        );
-    }
+    let t = std::time::Instant::now();
+    let pieces = [
+        from_file,
+        super::levels::level1_in_pieces(
+            &plan,
+            LevelStop::DEFAULT,
+            DEFAULT_BLOCK_LAST,
+            &seeded,
+            false,
+            &mut lap,
+        )
+        .expect("level 1 in pieces at seeded points")
+        .0,
+    ];
+    println!(
+        "PIECES ORACLE pieces: {:.3}s · peak {}",
+        t.elapsed().as_secs_f64(),
+        peak()
+    );
     let t_whole = std::time::Instant::now();
     let whole = super::levels::build_level_bound(
         plan.closed_block_program().expect("level 1"),
@@ -3141,7 +3058,7 @@ fn level_1_in_pieces_is_the_whole_derivation_on_a_real_block() {
     }
     drop(whole);
     let t = std::time::Instant::now();
-    file.verify(&elf)
+    file.verify_compression(&elf, level)
         .expect("the default verifier accepts the block");
     println!(
         "PIECES ORACLE: {} tables agree at the file's and seeded points · verify {:.3}s · all \
@@ -3178,11 +3095,10 @@ fn level_1_in_pieces_costs_on_a_real_block() {
         .and_then(|w| w.parse().ok());
     super::levels::FOLD_WORKERS_FOR_TEST.with(|c| c.set(fold_workers));
     let (elf, bytes) = (read("BLOCK_WHIR_ELF"), read("VERIFY_PIECES_FILE"));
-    let file = BlockLevelsFile::from_bytes(&bytes).expect("a levels file");
+    let (_, file) =
+        BlockLevelsFile::from_published(&bytes, Some(ProofCompression::DEFAULT)).expect("a file");
     drop(bytes);
-    let (_, points) =
-        super::last_level::read_last_level_file_with_points(&file.last_level, DEFAULT_BLOCK_LAST)
-            .expect("a last level with points");
+    let points = published_level_1_points(&file);
     let plan = super::levels::verifier_level_plan(
         &elf,
         &blake3_block_format().expect("the default format"),
@@ -3190,14 +3106,27 @@ fn level_1_in_pieces_costs_on_a_real_block() {
         super::merkle_cap::CapMux::Packed,
     )
     .expect("the default verifier's plan");
-    pieces_costs(&plan, &points, workers);
+    pieces_costs(&plan, &points, true, workers);
+}
+
+/// Level 1's group points as a published file carries them (one a group).
+fn published_level_1_points(file: &BlockLevelsFile) -> Vec<Vec<crate::tables::types::FEE>> {
+    let (mut sets, _) = super::last_level::take_group_point_sets(
+        &file.last_level[LAST_FILE_HEADER..],
+        1,
+        super::levels::MAX_LEVELS - 1,
+    )
+    .expect("the file's group points");
+    sets.swap_remove(0)
 }
 
 /// [`level_1_in_pieces_costs_on_a_real_block`]'s measurements on `plan` at
-/// `points`, the count pass on `workers` threads.
+/// `points` (one a group when `grouped`), the count pass on `workers`
+/// threads.
 fn pieces_costs(
     plan: &super::whir_block::WhirBlockPlan,
     points: &[Vec<crate::tables::types::FEE>],
+    grouped: bool,
     workers: usize,
 ) {
     let memory = || {
@@ -3250,6 +3179,7 @@ fn pieces_costs(
             LevelStop::DEFAULT,
             DEFAULT_BLOCK_LAST,
             points,
+            grouped,
             &mut lap,
         )
         .map(|_| ())
@@ -3358,7 +3288,7 @@ fn level_1_in_pieces_costs_on_the_fixture() {
         })
         .collect();
     drop(level);
-    pieces_costs(&plan, &points, 4);
+    pieces_costs(&plan, &points, false, 4);
 }
 
 // ============== the word chips through the default entry ====================
@@ -3414,7 +3344,7 @@ fn base_verdict<L: crate::block_whir::LocalPart>(
 /// ([`child`]):
 /// - `test_keccak256` (KECCAK_W, KECCAK_RND and its LOCAL_BYTES) and
 ///   `test_ecrec` (ECREC_W and ECDAS) proved by
-///   [`super::levels::prove_blake3_block_levels`] and their CLI files
+///   [`super::levels::prove_blake3_block_compression`] and their CLI files
 ///   accepted; level 1's program, as the default verifier derives it,
 ///   executes over each honest base; one value of the chip's table in the base
 ///   proof (its first committed factor's value at the argue's point) changed
@@ -3463,13 +3393,14 @@ fn the_word_chips_in_their_own_process() {
                 ("test_ecrec", crate::tables::ecrec_w::NAME),
             ] {
                 let elf = crate::test_utils::asm_elf_bytes(guest);
-                let run = super::levels::prove_blake3_block_levels(&elf, &[])
+                let level = ProofCompression::DEFAULT;
+                let run = super::levels::prove_blake3_block_compression(&elf, &[], level, true)
                     .unwrap_or_else(|e| panic!("{guest}: the default entry proves: {e}"));
-                let bytes = BlockLevelsFile::of_run(&run)
-                    .and_then(|f| f.to_bytes())
+                let bytes = BlockLevelsFile::of_compression(&run, level)
+                    .and_then(|f| f.to_published_bytes(level))
                     .expect("the file");
-                BlockLevelsFile::from_bytes(&bytes)
-                    .and_then(|f| f.verify(&elf))
+                BlockLevelsFile::from_published(&bytes, None)
+                    .and_then(|(level, f)| f.verify_compression(&elf, level))
                     .unwrap_or_else(|e| panic!("{guest}: the default verifier accepts: {e}"));
                 let statement = run.base_proof.statement();
                 let plan = default_plan(&elf, statement);
@@ -3532,7 +3463,13 @@ fn the_word_chips_in_their_own_process() {
             )
             .expect("the forged base proves")
             .0;
-            let entry = super::levels::prove_blake3_block_levels(&elf, &[]).err();
+            let entry = super::levels::prove_blake3_block_compression(
+                &elf,
+                &[],
+                ProofCompression::DEFAULT,
+                true,
+            )
+            .err();
             FORGE_ECREC_SWAPPED_CHAINS.store(false, Ordering::SeqCst);
             assert!(
                 forged.table_counts.ecrec > 0,

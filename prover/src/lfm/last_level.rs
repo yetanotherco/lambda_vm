@@ -44,7 +44,7 @@ use multilinear::whir_chain::FinalPoly;
 
 use super::wire::WireFormat;
 use super::wlfm::{WlfmLevers, WlfmPrep, WlfmRate};
-use crate::tables::types::{FE, FEE};
+use crate::tables::types::FEE;
 
 /// `LAMBDA_VM_LAST_LEVEL_EVALUATED=0|1`: `1` (the BLAKE3 levels' pinned
 /// value) evaluates the last level's instruction columns in the verifier,
@@ -560,16 +560,11 @@ pub const LAST_FILE_MAGIC: [u8; 4] = *b"LVLF";
 /// mean. A reader reads this version alone.
 pub const LAST_FILE_VERSION: u8 = 1;
 
-/// The last-level file's version when level 1 is bound by evaluation
-/// (`levels::Level1Binding::Evaluated`): [`LAST_FILE_VERSION`]'s header, then
-/// level 1's points ([`last_level_file_with_points`]), then the same body. A
-/// reader reads one version alone, the one its binding names. Version 4:
-/// the levels' challenge sampler tests a candidate's range with three-row
-/// nonzero tests (`edsl::is_nonzero`), so both levels' programs differ from
-/// version 3's. The same layout made before it,
-/// [`LAST_FILE_VERSION_POINTS_DECOMPOSED_RANGE`], and the one before that,
-/// [`LAST_FILE_VERSION_POINTS_GREEDY`], are refused by name before anything
-/// is derived.
+/// The retired last-level file of level 1 bound by evaluation:
+/// [`LAST_FILE_VERSION`]'s header, then level 1's points, then the proof's
+/// whole body (the published file, [`LAST_FILE_VERSION_COMPRESSION`],
+/// replaced it). No reader reads it; it is named so that its refusal says
+/// what it holds.
 pub const LAST_FILE_VERSION_POINTS: u8 = 4;
 
 /// Inner compression-profile file: an ordered group-point list for every
@@ -595,6 +590,7 @@ pub const MAX_FILE_POINTS: usize = 1 << 12;
 pub const MAX_POINT_COORDINATES: usize = 64;
 
 /// The Goldilocks modulus: a coordinate's canonical value is below it.
+#[cfg(test)]
 const GOLDILOCKS: u64 = 0xFFFF_FFFF_0000_0001;
 
 /// The range files take versions of their own, from [`CLUSTER_FILE_VERSIONS`]
@@ -654,34 +650,6 @@ pub fn last_level_file(
     format: LastLevel,
     wire: WireFormat,
 ) -> Result<Vec<u8>, String> {
-    file_of(proof, FilePrefix::None, format, wire)
-}
-
-/// [`last_level_file`] in version [`LAST_FILE_VERSION_POINTS`]: the header,
-/// then level 1's `points` (a u32 LE count, then each point as a one-byte
-/// coordinate count and each coordinate's three canonical u64 LE values),
-/// then the same body. The points are where the host evaluates level 1's
-/// instruction columns (`wlfm::check_digested`).
-pub fn last_level_file_with_points(
-    proof: &super::wlfm::WlfmProof,
-    points: &[Vec<FEE>],
-    format: LastLevel,
-    wire: WireFormat,
-) -> Result<Vec<u8>, String> {
-    file_of(proof, FilePrefix::Points(points), format, wire)
-}
-
-enum FilePrefix<'a> {
-    None,
-    Points(&'a [Vec<FEE>]),
-}
-
-fn file_of(
-    proof: &super::wlfm::WlfmProof,
-    prefix: FilePrefix<'_>,
-    format: LastLevel,
-    wire: WireFormat,
-) -> Result<Vec<u8>, String> {
     let code = format
         .code()
         .ok_or_else(|| format!("the last level's format ({format}) has no file code"))?;
@@ -691,17 +659,9 @@ fn file_of(
             .map(|b| b.to_vec())
             .map_err(|e| format!("the last level's archive: {e}"))?,
     };
-    let version = match prefix {
-        FilePrefix::None => LAST_FILE_VERSION,
-        FilePrefix::Points(_) => LAST_FILE_VERSION_POINTS,
-    };
     let mut file = Vec::with_capacity(LAST_FILE_HEADER + body.len());
     file.extend_from_slice(&LAST_FILE_MAGIC);
-    file.extend_from_slice(&[version, code, wire_code(wire)]);
-    match prefix {
-        FilePrefix::None => {}
-        FilePrefix::Points(points) => put_points(&mut file, points)?,
-    }
+    file.extend_from_slice(&[LAST_FILE_VERSION, code, wire_code(wire)]);
     file.extend_from_slice(&body);
     Ok(file)
 }
@@ -943,90 +903,6 @@ pub(crate) fn compression_file_parts(
     Ok(rest)
 }
 
-/// Level 1's points as a points file ([`LAST_FILE_VERSION_POINTS`]) carries
-/// them.
-fn put_points(out: &mut Vec<u8>, points: &[Vec<FEE>]) -> Result<(), String> {
-    if points.len() > MAX_FILE_POINTS {
-        return Err(format!(
-            "{} points, more than a file carries ({MAX_FILE_POINTS})",
-            points.len()
-        ));
-    }
-    out.extend_from_slice(&(points.len() as u32).to_le_bytes());
-    put_point_values(out, points)
-}
-
-fn put_point_values(out: &mut Vec<u8>, points: &[Vec<FEE>]) -> Result<(), String> {
-    use math::field::traits::IsPrimeField;
-    for point in points {
-        if point.len() > MAX_POINT_COORDINATES {
-            return Err(format!(
-                "a point of {} coordinates, more than a file carries ({MAX_POINT_COORDINATES})",
-                point.len()
-            ));
-        }
-        out.push(point.len() as u8);
-        for coordinate in point {
-            for c in coordinate.value() {
-                let v = crate::tables::types::GoldilocksField::canonical(c.value());
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Level 1's points from the front of `bytes`, and the bytes after them.
-/// Refused, never panicked on: a count or a point above its cap, a truncated
-/// point, a coordinate value at or above the modulus.
-fn take_points(bytes: &[u8]) -> Result<(Vec<Vec<FEE>>, &[u8]), String> {
-    let Some((count, rest)) = bytes.split_at_checked(4) else {
-        return Err("the last-level file's points: no count".into());
-    };
-    let count = u32::from_le_bytes(count.try_into().map_err(|_| "a count")?) as usize;
-    if count > MAX_FILE_POINTS {
-        return Err(format!(
-            "the last-level file carries {count} points, more than any level 1 has ({MAX_FILE_POINTS})"
-        ));
-    }
-    take_point_values(rest, count)
-}
-
-fn take_point_values(mut rest: &[u8], count: usize) -> Result<(Vec<Vec<FEE>>, &[u8]), String> {
-    let mut points = Vec::with_capacity(count);
-    for p in 0..count {
-        let Some((&len, after)) = rest.split_first() else {
-            return Err(format!("the last-level file's point {p} is cut short"));
-        };
-        let len = usize::from(len);
-        if len > MAX_POINT_COORDINATES {
-            return Err(format!(
-                "the last-level file's point {p} has {len} coordinates, more than any table ({MAX_POINT_COORDINATES})"
-            ));
-        }
-        let Some((coordinates, after)) = after.split_at_checked(len * 24) else {
-            return Err(format!("the last-level file's point {p} is cut short"));
-        };
-        let mut point = Vec::with_capacity(len);
-        for coordinate in coordinates.chunks_exact(24) {
-            let mut lanes = [FE::zero(), FE::zero(), FE::zero()];
-            for (lane, bytes) in lanes.iter_mut().zip(coordinate.chunks_exact(8)) {
-                let v = u64::from_le_bytes(bytes.try_into().map_err(|_| "a coordinate")?);
-                if v >= GOLDILOCKS {
-                    return Err(format!(
-                        "the last-level file's point {p} has a coordinate at or above the modulus"
-                    ));
-                }
-                *lane = FE::from(v);
-            }
-            point.push(FEE::new(lanes));
-        }
-        points.push(point);
-        rest = after;
-    }
-    Ok((points, rest))
-}
-
 /// The proof a last-level file holds ([`last_level_file`]), for a verifier
 /// that checks the last level's format `format`. Refused before anything is
 /// decoded unless the file opens with the magic, is of [`LAST_FILE_VERSION`]
@@ -1039,21 +915,8 @@ pub fn read_last_level_file(
     bytes: &[u8],
     format: LastLevel,
 ) -> Result<super::wlfm::WlfmProof, String> {
-    read_file(bytes, format, LAST_FILE_VERSION).map(|(proof, _)| proof)
-}
-
-/// [`read_last_level_file`] for a file of [`LAST_FILE_VERSION_POINTS`]
-/// ([`last_level_file_with_points`]): the proof and level 1's points. A file
-/// of any other version (1, or the retired 2 and 3) is refused by name. The
-/// points are untrusted: their count
-/// and their lengths are checked against level 1 by the caller
-/// (`wlfm::check_digested`), their values here.
-pub fn read_last_level_file_with_points(
-    bytes: &[u8],
-    format: LastLevel,
-) -> Result<(super::wlfm::WlfmProof, Vec<Vec<FEE>>), String> {
-    read_file(bytes, format, LAST_FILE_VERSION_POINTS)
-        .map(|(proof, points)| (proof, points.unwrap_or_default()))
+    let (wire, body) = file_header(bytes, format, LAST_FILE_VERSION)?;
+    decode_body(wire, body)
 }
 
 /// What each version's file holds, for a refusal's text.
@@ -1072,8 +935,8 @@ fn version_holds(version: u8) -> &'static str {
     match version {
         LAST_FILE_VERSION => "level 1 bound by its prepared roots, no points",
         LAST_FILE_VERSION_POINTS => {
-            "level 1's points: level 1 bound by evaluation, its lean tables' tails folded, \
-             the levels' sampler testing a candidate's range by division"
+            "level 1's points and the whole last proof: level 1 bound by evaluation \
+             (retired: the published file is version 5)"
         }
         LAST_FILE_VERSION_POINTS_DECOMPOSED_RANGE => {
             "level 1's points, the levels' sampler testing a candidate's range on 32-bit \
@@ -1100,20 +963,6 @@ fn version_holds(version: u8) -> &'static str {
         }
         _ => "a layout no verifier reads",
     }
-}
-
-/// A file's proof, and its points when its version carries them.
-type FileRead = (super::wlfm::WlfmProof, Option<Vec<Vec<FEE>>>);
-
-fn read_file(bytes: &[u8], format: LastLevel, read: u8) -> Result<FileRead, String> {
-    let (wire, body) = file_header(bytes, format, read)?;
-    let (points, body) = if read == LAST_FILE_VERSION_POINTS {
-        let (points, body) = take_points(body)?;
-        (Some(points), body)
-    } else {
-        (None, body)
-    };
-    Ok((decode_body(wire, body)?, points))
 }
 
 fn file_header(bytes: &[u8], format: LastLevel, read: u8) -> Result<(u8, &[u8]), String> {
@@ -1192,75 +1041,5 @@ pub(crate) mod test_last {
 
     pub(super) fn get() -> Option<LastLevel> {
         LAST.with(Cell::get)
-    }
-}
-
-#[cfg(test)]
-mod points_tests {
-    use super::{GOLDILOCKS, MAX_FILE_POINTS, MAX_POINT_COORDINATES, put_points, take_points};
-    use crate::tables::types::{FE, FEE};
-
-    fn points() -> Vec<Vec<FEE>> {
-        (0..3u64)
-            .map(|p| {
-                (0..(p as usize + 2))
-                    .map(|k| {
-                        let k = k as u64;
-                        FEE::new([FE::from(p + k), FE::from(GOLDILOCKS - 1), FE::from(k)])
-                    })
-                    .collect()
-            })
-            .collect()
-    }
-
-    /// ★ The points as untrusted input: written and read back, with the bytes
-    /// after them left; refused, never panicked on, when cut at any byte,
-    /// when the count or a point's length is above its cap, and when a
-    /// coordinate's value is the modulus or above (the largest canonical
-    /// value is taken).
-    #[test]
-    fn the_points_round_trip_and_every_malformed_point_is_refused() {
-        let points = points();
-        let mut bytes = Vec::new();
-        put_points(&mut bytes, &points).expect("written");
-        let end = bytes.len();
-        bytes.extend_from_slice(b"BODY");
-        let (read, rest) = take_points(&bytes).expect("read");
-        assert_eq!(read, points);
-        assert_eq!(rest, b"BODY");
-        for cut in 0..end {
-            let e = take_points(&bytes[..cut]).expect_err("a cut");
-            assert!(
-                e.contains("cut short") || e.contains("no count"),
-                "{cut}: {e}"
-            );
-        }
-        let mut count = bytes.clone();
-        count[..4].copy_from_slice(&(MAX_FILE_POINTS as u32 + 1).to_le_bytes());
-        assert!(
-            take_points(&count)
-                .expect_err("a count")
-                .contains("more than")
-        );
-        let mut long = bytes.clone();
-        long[4] = MAX_POINT_COORDINATES as u8 + 1;
-        assert!(
-            take_points(&long)
-                .expect_err("a length")
-                .contains("more than")
-        );
-        for (lane, value) in [(0usize, GOLDILOCKS), (2, u64::MAX)] {
-            let mut high = bytes.clone();
-            let at = 5 + 8 * lane;
-            high[at..at + 8].copy_from_slice(&value.to_le_bytes());
-            let e = take_points(&high).expect_err("a coordinate at the modulus");
-            assert!(e.contains("modulus"), "{e}");
-        }
-        let too_many = vec![Vec::new(); MAX_FILE_POINTS + 1];
-        assert!(put_points(&mut Vec::new(), &too_many).is_err());
-        let too_long = vec![vec![FEE::zero(); MAX_POINT_COORDINATES + 1]];
-        assert!(put_points(&mut Vec::new(), &too_long).is_err());
-        let (none, rest) = take_points(&[0, 0, 0, 0]).expect("no point");
-        assert!(none.is_empty() && rest.is_empty());
     }
 }

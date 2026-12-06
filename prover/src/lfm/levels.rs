@@ -32,7 +32,8 @@
 //! roots), or by evaluation: level 2 publishes a digest of level 1's tables'
 //! points and claimed prefix values, the last level's file carries the
 //! points, and the verifier evaluates its own derived columns there and
-//! compares ([`verify_levels_digested`]), committing nothing.
+//! feeds their digest to the last proof as its public input
+//! ([`verify_blake3_block_compression`]), committing nothing.
 //!
 //! # The format is a constant
 //!
@@ -143,11 +144,10 @@ pub enum Level1Binding {
 }
 
 /// ★ The binding the default block's entries name
-/// ([`prove_blake3_block_levels`], [`verify_blake3_block_levels_file`], the
-/// file [`blake3_block_last_level_file`] writes): the one place that selects
-/// it. Level 1 bound by evaluation: the default verifier commits no prepared
-/// stack of its own, and reads a version-4 last-level file
-/// ([`super::last_level::LAST_FILE_VERSION_POINTS`]).
+/// ([`prove_blake3_block_compression`], [`verify_blake3_block_compression`]):
+/// level 1 bound by evaluation. The default verifier commits no prepared
+/// stack of its own, and reads a version-5 last-level file
+/// ([`super::last_level::LAST_FILE_VERSION_COMPRESSION`]).
 pub const DEFAULT_BLOCK_BINDING: Level1Binding = Level1Binding::Evaluated;
 
 /// Where `binding` is taken: [`Level1Binding::Evaluated`] under BLAKE3 at the
@@ -2898,7 +2898,8 @@ pub(crate) fn prove_levels<L: crate::block_whir::LocalPart>(
 /// Proof only: it does not check the chain configuration an ethrex block was
 /// executed under. A consumer of an ethrex block calls
 /// [`verify_block_levels_file_with_chain_config`] (a replica file) or
-/// [`super::levels_file::BlockLevelsFile::verify_ethrex`] (the CLI's file).
+/// [`super::levels_file::BlockLevelsFile::verify_compression_ethrex`] (the
+/// CLI's file).
 pub(crate) fn verify_block_levels(
     elf: &[u8],
     statement: crate::block_whir::BlockStatement<'_>,
@@ -2960,20 +2961,6 @@ pub fn verify_block_levels_file_with_chain_config(
 /// The last-level format of the CLI's BLAKE3 block proof.
 pub const DEFAULT_BLOCK_LAST: LastLevel = LastLevel::pinned();
 
-/// The default block's last-level format, with only the measurement
-/// knobs allowed to vary. The legacy knobs are still checked separately.
-#[cfg(test)]
-fn block_last_level_format() -> Result<LastLevel, String> {
-    let selected = super::last_level::last_level()?;
-    let last = LastLevel {
-        rate: selected.rate,
-        shrink: selected.shrink,
-        ..DEFAULT_BLOCK_LAST
-    };
-    check_last_level_format(last)?;
-    Ok(last)
-}
-
 /// The format the CLI's BLAKE3 prover and verifier both name.
 pub(crate) fn blake3_block_format() -> Result<crate::block_whir::BlockFormat, String> {
     use crate::block_whir::{B3Rounds, BlockFormat};
@@ -3029,71 +3016,6 @@ pub fn check_default_block_words() -> Result<(), String> {
     match refused_default_block_word(|word| std::env::var_os(word).is_some()) {
         Some(refusal) => Err(refusal),
         None => Ok(()),
-    }
-}
-
-/// Verify the default BLAKE3 block's last-level file against the trusted ELF
-/// and the claimed statement, level 1 bound as the default block binds it
-/// ([`DEFAULT_BLOCK_BINDING`]).
-///
-/// Proof only: it does not check the chain configuration an ethrex block was
-/// executed under. A consumer of an ethrex block calls
-/// [`super::levels_file::BlockLevelsFile::verify_ethrex`].
-pub(crate) fn verify_blake3_block_levels_file(
-    elf: &[u8],
-    statement: crate::block_whir::BlockStatement<'_>,
-    file: &[u8],
-) -> Result<(), String> {
-    verify_blake3_block_levels_file_as(elf, statement, file, DEFAULT_BLOCK_BINDING)
-}
-
-/// [`verify_blake3_block_levels_file`] with level 1 bound per `binding`, a
-/// verifier constant: the prepared binding reads a version-1 file, the
-/// evaluation binding a version-4 file and its points
-/// ([`super::last_level::read_last_level_file_with_points`]); each refuses
-/// the other's file by name before anything is derived.
-///
-/// Proof only, like [`verify_blake3_block_levels_file`]: it does not check
-/// the chain configuration.
-pub(crate) fn verify_blake3_block_levels_file_as(
-    elf: &[u8],
-    statement: crate::block_whir::BlockStatement<'_>,
-    file: &[u8],
-    binding: Level1Binding,
-) -> Result<(), String> {
-    check_default_block_words()?;
-    check_published_last_level_words()?;
-    let last_format = DEFAULT_BLOCK_LAST;
-    let mut lap = Lap::start();
-    match binding {
-        Level1Binding::Prepared => {
-            let last = super::last_level::read_last_level_file(file, last_format)?;
-            lap.stamp("decode last level");
-            verify_block_levels_pinned(
-                elf,
-                &blake3_block_format()?,
-                statement,
-                LevelStop::DEFAULT,
-                last_format,
-                CapMux::Packed,
-                &last,
-            )
-        }
-        Level1Binding::Evaluated => {
-            let (last, points) =
-                super::last_level::read_last_level_file_with_points(file, last_format)?;
-            lap.stamp("decode last level");
-            verify_block_levels_pinned_digested(
-                elf,
-                &blake3_block_format()?,
-                statement,
-                LevelStop::DEFAULT,
-                last_format,
-                CapMux::Packed,
-                &last,
-                &points,
-            )
-        }
     }
 }
 
@@ -3153,43 +3075,6 @@ pub(crate) fn verify_blake3_block_compression(
         lap.stamp("free plan");
         verdict
     })
-}
-
-/// The default block's last-level file for `run`, as `prove` writes it:
-/// in the default block's binding's version ([`DEFAULT_BLOCK_BINDING`],
-/// [`block_last_level_file`]).
-pub fn blake3_block_last_level_file(run: &LevelsRun) -> Result<Vec<u8>, String> {
-    block_last_level_file(run, DEFAULT_BLOCK_BINDING)
-}
-
-/// `run`'s last level's file in the default block's last-level format and
-/// encoding, for a verifier of `binding`: version 1 under the prepared
-/// binding, version 4 with level 1's points under the evaluation binding
-/// (refused when the run carries none).
-pub fn block_last_level_file(run: &LevelsRun, binding: Level1Binding) -> Result<Vec<u8>, String> {
-    use super::last_level::{LAST_WIRE_DEFAULT, last_level_file, last_level_file_with_points};
-    let last = run.proofs.last().ok_or("Block proof has no last level")?;
-    let artifacts = &run
-        .levels
-        .last()
-        .ok_or("Block proof has no last level")?
-        .build
-        .artifacts;
-    let last_format = LastLevel {
-        rate: artifacts.rate,
-        shrink: artifacts.shrink,
-        ..DEFAULT_BLOCK_LAST
-    };
-    match (binding, run.level1_points.as_deref()) {
-        (Level1Binding::Prepared, None) => last_level_file(last, last_format, LAST_WIRE_DEFAULT),
-        (Level1Binding::Evaluated, Some(points)) => {
-            last_level_file_with_points(last, points, last_format, LAST_WIRE_DEFAULT)
-        }
-        (binding, points) => Err(format!(
-            "a file for level 1 bound {binding:?} from a run with {} level-1 points",
-            points.map_or_else(|| "no".to_string(), |p| p.len().to_string())
-        )),
-    }
 }
 
 /// ★ The block's public verifier over its last level, at the pinned format
@@ -3399,38 +3284,6 @@ thread_local! {
     /// test).
     pub(crate) static DERIVATION_PANICS_FOR_TEST: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
-}
-
-/// [`verify_block_levels_pinned`] with level 1 bound by evaluation: the same
-/// refusals and the same plan, then [`verify_levels_digested`] over the
-/// file's `points`.
-#[allow(clippy::too_many_arguments)]
-fn verify_block_levels_pinned_digested(
-    elf: &[u8],
-    format: &crate::block_whir::BlockFormat,
-    statement: crate::block_whir::BlockStatement<'_>,
-    stop: LevelStop,
-    last_level: LastLevel,
-    cap_mux: CapMux,
-    last: &WlfmProof,
-    points: &[Vec<crate::tables::types::FEE>],
-) -> Result<(), String> {
-    let mut lap = Lap::start();
-    check_process_format(last_level)?;
-    check_last_level_format(last_level)?;
-    check_binding(Level1Binding::Evaluated, stop)?;
-    lap.stamp("format check");
-    // As the prepared binding's body: a statement that makes the derivation
-    // panic is refused, not a crash of the verifier.
-    refuse_a_panic(|| {
-        let plan = verifier_level_plan(elf, format, statement, cap_mux)?;
-        stamp_plan(lap.take());
-        let verdict = verify_levels_digested(&plan, stop, last_level, last, points);
-        lap.take();
-        drop(plan);
-        lap.stamp("free plan");
-        verdict
-    })
 }
 
 /// The verifier's level plan, just derived in `secs`, stamped by part
@@ -3667,7 +3520,9 @@ pub(super) fn verify_derived_level(
 /// statement's id, so a file whose statement is not the proved one is
 /// refused by the comparison ("the published columns digest differs"),
 /// before the last proof's check or the claim check would see it; its text
-/// names both causes.
+/// names both causes. Tests only: the published file's verifier reads the
+/// tight final proof ([`verify_blake3_block_compression`]).
+#[cfg(test)]
 pub(crate) fn verify_levels_digested(
     plan: &WhirBlockPlan,
     stop: LevelStop,
@@ -3681,7 +3536,9 @@ pub(crate) fn verify_levels_digested(
 type TablePoints = Vec<Vec<crate::tables::types::FEE>>;
 
 /// Derive and pay every ordinary level's column digest before verifying the
-/// final proof. The stopping rule is applied to derived layouts.
+/// final proof. The stopping rule is applied to derived layouts. Tests only:
+/// the published file's last proof is tight ([`LastProof::Tight`]).
+#[cfg(test)]
 pub(crate) fn verify_levels_with_digests(
     plan: &WhirBlockPlan,
 
@@ -3700,7 +3557,11 @@ pub(crate) fn verify_levels_with_digests(
     )
 }
 
+/// The last proof as the verifier reads it: the published file's tight body
+/// (its block words and digests derived, not carried), or, in tests, a whole
+/// proof whose published digests are compared with the derived ones.
 enum LastProof<'a> {
+    #[cfg(test)]
     Legacy(&'a WlfmProof),
     Tight(&'a [u8]),
 }
@@ -3719,6 +3580,7 @@ fn verify_levels_with_points(
     if !(1..MAX_LEVELS).contains(&points.len()) {
         return Err("invalid digested level count".into());
     }
+    #[cfg(test)]
     if let LastProof::Legacy(proof) = last
         && proof.public_words.len() != top + digest_words * points.len()
     {
@@ -3728,6 +3590,7 @@ fn verify_levels_with_points(
             digest_words * points.len()
         ));
     }
+    #[cfg(test)]
     let published = |proof: &WlfmProof, index: usize| {
         let from = top + digest_words * (index - 1);
         proof.public_words[from..from + digest_words]
@@ -3739,25 +3602,25 @@ fn verify_levels_with_points(
     let mut lap = Lap::start();
     let ((level1, tables, values), level1_points) =
         level1_with_points(plan, stop, last_level, points[0], grouped, &mut lap)?;
-    #[cfg(test)]
-    let skip = test_hooks::get().skip_digested_check;
-    #[cfg(not(test))]
-    let skip = false;
     match last {
-        LastProof::Legacy(proof) if !skip => super::wlfm::compare_digested(
-            &level1.artifacts,
-            &tables,
-            &level1_points,
-            &values,
-            &published(proof, 1),
-        )?,
+        #[cfg(test)]
+        LastProof::Legacy(proof) if !test_hooks::get().skip_digested_check => {
+            super::wlfm::compare_digested(
+                &level1.artifacts,
+                &tables,
+                &level1_points,
+                &values,
+                &published(proof, 1),
+            )?
+        }
+        #[cfg(test)]
+        LastProof::Legacy(_) => {}
         LastProof::Tight(_) => digests.extend(super::wlfm::digest_of_values(
             &level1.artifacts,
             &tables,
             &level1_points,
             &values,
         )?),
-        LastProof::Legacy(_) => {}
     }
     lap.stamp("level 1 digested check");
     let mut child = child_of_build(plan, &level1, 1);
@@ -3790,6 +3653,7 @@ fn verify_levels_with_points(
             }
             let decoded;
             let last = match last {
+                #[cfg(test)]
                 LastProof::Legacy(proof) => proof,
                 LastProof::Tight(body) => {
                     let shape = super::wire::TightShape::of(&build.artifacts)?;
@@ -3819,6 +3683,7 @@ fn verify_levels_with_points(
             .ok_or_else(|| format!("the file carries no points for digested level {index}"))?;
         let at = points_for_tables(&build.artifacts, at, grouped)?;
         match last {
+            #[cfg(test)]
             LastProof::Legacy(proof) => {
                 super::wlfm::check_digested(&build.artifacts, &at, &published(proof, index))
                     .map_err(|e| format!("level {index} digested check: {e}"))?
@@ -3867,17 +3732,20 @@ const PIECES_WAITING: usize = 2;
 ///    ([`super::pieces::Joiner`]) with the front finished last.
 ///
 /// Returns level 1's shape-only build, its tables with instruction columns
-/// and each one's column values at its point, in table order. Every refusal
-/// is an error.
+/// and each one's column values at its point, in table order, and the
+/// points a table (`points` are one a group when `grouped`, as the
+/// published file carries them). Every refusal is an error.
 #[cfg(test)]
 pub(crate) fn level1_in_pieces(
     plan: &WhirBlockPlan,
     stop: LevelStop,
     last_level: LastLevel,
     points: &[Vec<crate::tables::types::FEE>],
+    grouped: bool,
     lap: &mut Lap,
-) -> Result<Level1Pieces, String> {
-    level1_with_points(plan, stop, last_level, points, false, lap).map(|(pieces, _)| pieces)
+) -> Result<(Level1Pieces, TablePoints), String> {
+    level1_with_points(plan, stop, last_level, points, grouped, lap)
+        .map(|(pieces, points)| (pieces, points.into_owned()))
 }
 
 type PointsForTables<'a> = std::borrow::Cow<'a, [Vec<crate::tables::types::FEE>]>;
@@ -4377,8 +4245,7 @@ pub struct LevelsRun {
     pub proofs: Vec<WlfmProof>,
     pub times: LevelsTimes,
     /// Under [`Level1Binding::Evaluated`]: each level-1 table's reduced
-    /// point, one a table with instruction columns in table order, the points
-    /// the last level's file carries ([`block_last_level_file`]). `None`
+    /// point, one a table with instruction columns in table order. `None`
     /// under the prepared binding.
     pub level1_points: Option<TablePoints>,
     /// Reduced points of the digested levels in order, one per table with
@@ -4421,66 +4288,9 @@ impl LevelsRun {
 /// test started it on one child test (`default_block_tests::child`). The
 /// default prover installs the process format, so a test calls it only in
 /// such a process, never in the shared test process
-/// ([`prove_blake3_block_levels`] refuses by name otherwise).
+/// ([`prove_blake3_block_compression`] refuses by name otherwise).
 #[cfg(test)]
 pub(crate) const DEFAULT_BLOCK_CHILD_ENV: &str = "DEFAULT_BLOCK_CHILD";
-
-/// Prove a block in the CLI's BLAKE3 format, with level 1's execution and
-/// preparation beside phase B and both levels on the default chain.
-#[cfg(test)]
-pub(crate) fn prove_blake3_block_levels(elf: &[u8], input: &[u8]) -> Result<LevelsRun, String> {
-    prove_blake3_block_levels_as(elf, input, DEFAULT_BLOCK_BINDING)
-}
-
-/// [`prove_blake3_block_levels`] with level 1 bound per `binding`
-/// ([`prove_block_levels_bound`]): the default block's format, levers and
-/// refusals, and the binding the caller names.
-#[cfg(test)]
-pub(crate) fn prove_blake3_block_levels_as(
-    elf: &[u8],
-    input: &[u8],
-    binding: Level1Binding,
-) -> Result<LevelsRun, String> {
-    use crate::block_whir::BlockOptions;
-
-    // In the lib's tests, only a process of its own may install the process
-    // format: in the shared test process it would refuse or move every later
-    // test onto the BLAKE3 base.
-    #[cfg(test)]
-    if std::env::var_os(DEFAULT_BLOCK_CHILD_ENV).is_none() {
-        return Err(format!(
-            "prove_blake3_block_levels installs the process format: a test calls it in a \
-             process of its own ({DEFAULT_BLOCK_CHILD_ENV} set, default_block_tests::child), \
-             never in the shared test process"
-        ));
-    }
-
-    check_default_block_words()?;
-    let format = blake3_block_format()?;
-    check_process_format(block_last_level_format()?)?;
-    let cap_mux = knob_word(
-        super::merkle_cap::CAP_MUX_ENV,
-        super::merkle_cap::cap_mux_setting,
-    )?;
-    if cap_mux != CapMux::Packed {
-        return Err("the default block requires the packed cap check".into());
-    }
-    if !super::whir_block::share_inverse() {
-        return Err("the default block requires LFM_WHIR_SHARE_INVERSE=1".into());
-    }
-    ZfFormat::install(format.zf)?;
-    prove_block_levels_bound(
-        elf,
-        input,
-        &super::proof::block_base_options_under(&format.zf),
-        &format,
-        &BlockOptions::production(),
-        LevelStop::DEFAULT,
-        true,
-        true,
-        binding,
-    )
-}
 
 /// Prove a block under a fixed compression profile. The streaming choice
 /// changes when the wrap executes and leaves its proof format unchanged.

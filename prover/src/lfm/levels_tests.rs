@@ -3428,9 +3428,6 @@ fn rta_one_run(
             if verify == RtaRunVerify::Full && binding == Level1Binding::Evaluated {
                 // The evaluation binding's block check: the verifier's own plan,
                 // level 1 evaluated at the run's points, the last level checked.
-                use super::last_level::{
-                    last_level_file_with_points, last_wire, read_last_level_file_with_points,
-                };
                 use super::levels::{verifier_level_plan, verify_levels_digested};
                 let t = std::time::Instant::now();
                 let format = super::last_level::last_level().unwrap_or_else(|e| panic!("{e}"));
@@ -3447,32 +3444,9 @@ fn rta_one_run(
                     .map_err(|e| println!("RTA BLOCK REFUSED: {e}"))
                     .is_ok();
                 let block_s = t.elapsed().as_secs_f64();
-                let t = std::time::Instant::now();
-                let wire = last_wire().unwrap_or_else(|e| panic!("{e}"));
-                let bytes = last_level_file_with_points(last, &points, format, wire)
-                    .unwrap_or_else(|e| panic!("{e}"));
-                let ok_file = match read_last_level_file_with_points(&bytes, format) {
-                    Ok((back, back_points)) => {
-                        verify_levels_digested(&plan, stop, format, &back, &back_points).is_ok()
-                    }
-                    Err(e) => {
-                        println!("RTA LAST FILE REFUSED: {e}");
-                        false
-                    }
-                };
-                println!(
-                    "RTA LAST FILE: wire {wire:?} · {} B · {} level-1 points · read back and \
-                 verified {ok_file}",
-                    bytes.len(),
-                    points.len()
-                );
-                (
-                    ok_last.to_string(),
-                    block_s,
-                    ok_last && ok_file,
-                    t.elapsed().as_secs_f64(),
-                    "",
-                )
+                // No file: the published file (version 5) is the compression
+                // profile's, which this harness's chain need not be.
+                (ok_last.to_string(), block_s, ok_last, 0.0, "")
             } else if verify == RtaRunVerify::Full {
                 use super::levels::{derive_levels_last, verifier_level_plan};
                 let t = std::time::Instant::now();
@@ -4911,19 +4885,20 @@ fn the_pinned_blake3_base_and_both_levels_verify_at_test_security() {
     }
     super::levels::verify_block_levels(&elf, run.base_proof.statement(), &run.proofs[1])
         .expect("the public verifier accepts the last level");
-    let file = super::last_level::last_level_file(
-        &run.proofs[1],
-        super::last_level::LastLevel::pinned(),
-        super::last_level::LAST_WIRE_DEFAULT,
-    )
-    .expect("the split-memory FRI proof has a last-level file");
-    // The CLI's format under the binding this prepared file was made for, so
-    // what refuses is the format, not the file's version.
-    let refused = super::levels::verify_blake3_block_levels_file_as(
+    // The CLI's verifier, its file's header and one group-point set well
+    // formed, so what refuses is the statement's format, not the file.
+    let mut file = super::last_level::LAST_FILE_MAGIC.to_vec();
+    file.extend_from_slice(&[
+        super::last_level::LAST_FILE_VERSION_COMPRESSION,
+        super::last_level::ProofCompression::DEFAULT.code(),
+        super::last_level::TIGHT_WIRE_CODE,
+    ]);
+    super::last_level::put_group_point_sets(&mut file, &[Vec::new()]).expect("one empty set");
+    let refused = super::levels::verify_blake3_block_compression(
         &elf,
         run.base_proof.statement(),
         &file,
-        super::levels::Level1Binding::Prepared,
+        super::last_level::ProofCompression::DEFAULT,
     )
     .expect_err("the CLI verifier refuses split-memory FRI");
     // A split-memory statement's tables are not the word format's: the

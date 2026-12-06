@@ -213,9 +213,9 @@ fn the_providers_sha256_proves_as_a_word_block() {
 }
 
 /// ★ The default block entry over a run that calls SHA-256 (`test_sha256`):
-/// `prove_blake3_block_levels` (what `prove` runs: the base under the
+/// `prove_blake3_block_compression` (what `prove` runs: the base under the
 /// word memory format and its two levels) proves it, and
-/// `verify_blake3_block_levels_file` (what `verify` runs) accepts the
+/// `verify_blake3_block_compression` (what `verify` runs) accepts the
 /// last level's file; the same file is refused for a statement with another
 /// public output. In a process of its own, as the default prover installs
 /// the process format.
@@ -242,23 +242,25 @@ fn a_block_with_sha256_calls_proves_through_the_default_entry() {
 #[test]
 #[ignore = "run in a process of its own by a_block_with_sha256_calls_proves_through_the_default_entry"]
 fn a_block_with_sha256_calls_in_a_process_of_its_own() {
+    use crate::lfm::last_level::{ProofCompression, compression_file};
     use crate::lfm::levels::{
-        DEFAULT_BLOCK_CHILD_ENV, blake3_block_last_level_file, prove_blake3_block_levels,
-        verify_blake3_block_levels_file,
+        DEFAULT_BLOCK_CHILD_ENV, prove_blake3_block_compression, verify_blake3_block_compression,
     };
+    let level = ProofCompression::DEFAULT;
     assert_eq!(
         std::env::var(DEFAULT_BLOCK_CHILD_ENV).as_deref(),
         Ok("sha256"),
         "run by its parent"
     );
     let elf = asm_elf_bytes("test_sha256");
-    let run = prove_blake3_block_levels(&elf, &[]).expect("the default entry proves the block");
+    let run = prove_blake3_block_compression(&elf, &[], level, true)
+        .expect("the default entry proves the block");
     assert_eq!(run.proofs.len(), 2, "both recursive levels prove");
     let statement = run.base_proof.statement();
     assert_eq!(statement.public_output, test_sha256_output(), "the state");
     assert_eq!(statement.call_tables, sha256_pairs().as_slice());
-    let file = blake3_block_last_level_file(&run).expect("the file");
-    verify_blake3_block_levels_file(&elf, statement, &file)
+    let file = compression_file(&run, level).expect("the file");
+    verify_blake3_block_compression(&elf, statement, &file, level)
         .expect("the default verifier accepts the block");
     let mut other = test_sha256_output();
     other[0] ^= 1;
@@ -266,7 +268,7 @@ fn a_block_with_sha256_calls_in_a_process_of_its_own() {
         public_output: &other,
         ..statement
     };
-    let refused = verify_blake3_block_levels_file(&elf, claimed, &file);
+    let refused = verify_blake3_block_compression(&elf, claimed, &file, level);
     assert!(refused.is_err(), "another public output is refused");
     println!(
         "DEFAULT ENTRY SHA256 BLOCK: {} levels, last-level file {} bytes, call tables {:?}; \
@@ -361,17 +363,19 @@ fn a_block_with_sha256_and_arithmetic_calls_proves_through_the_default_entry() {
 #[test]
 #[ignore = "run in a process of its own by a_block_with_sha256_and_arithmetic_calls_proves_through_the_default_entry"]
 fn a_block_with_sha256_and_arithmetic_calls_in_a_process_of_its_own() {
+    use crate::lfm::last_level::{ProofCompression, compression_file};
     use crate::lfm::levels::{
-        DEFAULT_BLOCK_CHILD_ENV, blake3_block_last_level_file, prove_blake3_block_levels,
-        verify_blake3_block_levels_file,
+        DEFAULT_BLOCK_CHILD_ENV, prove_blake3_block_compression, verify_blake3_block_compression,
     };
+    let level = ProofCompression::DEFAULT;
     assert_eq!(
         std::env::var(DEFAULT_BLOCK_CHILD_ENV).as_deref(),
         Ok("sha256-arith"),
         "run by its parent"
     );
     let elf = asm_elf_bytes("test_sha256_arith256");
-    let run = prove_blake3_block_levels(&elf, &[]).expect("the default entry proves the block");
+    let run = prove_blake3_block_compression(&elf, &[], level, true)
+        .expect("the default entry proves the block");
     assert_eq!(run.proofs.len(), 2, "both recursive levels prove");
     let statement = run.base_proof.statement();
     assert_eq!(statement.public_output, sha256_and_arithmetic_output());
@@ -379,8 +383,8 @@ fn a_block_with_sha256_and_arithmetic_calls_in_a_process_of_its_own() {
         statement.call_tables,
         sha256_and_arithmetic_pairs().as_slice()
     );
-    let file = blake3_block_last_level_file(&run).expect("the file");
-    verify_blake3_block_levels_file(&elf, statement, &file)
+    let file = compression_file(&run, level).expect("the file");
+    verify_blake3_block_compression(&elf, statement, &file, level)
         .expect("the default verifier accepts the block");
     let mut other = sha256_and_arithmetic_output();
     other[64] ^= 1;
@@ -388,7 +392,7 @@ fn a_block_with_sha256_and_arithmetic_calls_in_a_process_of_its_own() {
         public_output: &other,
         ..statement
     };
-    let refused = verify_blake3_block_levels_file(&elf, claimed, &file);
+    let refused = verify_blake3_block_compression(&elf, claimed, &file, level);
     assert!(refused.is_err(), "another public output is refused");
     println!(
         "DEFAULT ENTRY TWO-FAMILY BLOCK: {} levels, last-level file {} bytes, call tables {:?}; \

@@ -1240,15 +1240,16 @@ fn a_word_block_recovers_a_key_with_no_chain_row() {
 /// point's x: "no key", status 2), [`VALID_SIGNATURE`] (a chord), a transfer
 /// signed by `d = −2z/r` (equal chain points: the doubling finishing row,
 /// [`doubling_key_transfer_case`]) and opposite chain points (`INF`: "no
-/// key", [`opposite_points_case`]). `prove_blake3_block_levels`, what
+/// key", [`opposite_points_case`]). `prove_blake3_block_compression`, what
 /// `prove` runs (the BLAKE3 base under the word memory format and its
-/// two levels), proves the block; `verify_blake3_block_levels_file`, what
+/// two levels), proves the block; `verify_blake3_block_compression`, what
 /// `verify` runs, accepts its last-level file; the public output is
 /// `RecoveryFailed`, the valid key's address hash, the transfer's sender's,
 /// then `RecoveryFailed`; the run is short (a software recovery alone is
 /// about 1.6 M cycles); the statement holds word tables and ECREC_W, no HINT
 /// or ECSM table. The same file is refused for a statement with another
-/// public output, at the level 1 columns digest check.
+/// public output, by the last proof (the block's words and level 1's
+/// columns digest are its public input).
 /// The default prover installs the process format, so the block is proved
 /// in a process of its own
 /// ([`a_block_with_a_bailing_ecrecover_in_a_process_of_its_own`]).
@@ -1275,10 +1276,11 @@ fn a_block_with_a_bailing_ecrecover_proves_through_the_default_entry() {
 #[test]
 #[ignore = "run in a process of its own by a_block_with_a_bailing_ecrecover_proves_through_the_default_entry"]
 fn a_block_with_a_bailing_ecrecover_in_a_process_of_its_own() {
+    use crate::lfm::last_level::{ProofCompression, compression_file};
     use crate::lfm::levels::{
-        DEFAULT_BLOCK_CHILD_ENV, blake3_block_last_level_file, prove_blake3_block_levels,
-        verify_blake3_block_levels_file,
+        DEFAULT_BLOCK_CHILD_ENV, prove_blake3_block_compression, verify_blake3_block_compression,
     };
+    let level = ProofCompression::DEFAULT;
     assert_eq!(
         std::env::var(DEFAULT_BLOCK_CHILD_ENV).as_deref(),
         Ok("ecrecover"),
@@ -1304,7 +1306,8 @@ fn a_block_with_a_bailing_ecrecover_in_a_process_of_its_own() {
         cycles < 200_000,
         "{cycles} cycles: no software recovery (one is about 1.6 M)"
     );
-    let run = prove_blake3_block_levels(&elf, &input).expect("the default entry proves the block");
+    let run = prove_blake3_block_compression(&elf, &input, level, true)
+        .expect("the default entry proves the block");
     let statement = run.base_proof.statement();
     let mut output = vec![2u8];
     output.extend_from_slice(&[0u8; 32]);
@@ -1325,8 +1328,8 @@ fn a_block_with_a_bailing_ecrecover_in_a_process_of_its_own() {
         "word tables: {:?}",
         statement.word_memory
     );
-    let file = blake3_block_last_level_file(&run).expect("the file");
-    verify_blake3_block_levels_file(&elf, statement, &file)
+    let file = compression_file(&run, level).expect("the file");
+    verify_blake3_block_compression(&elf, statement, &file, level)
         .expect("the default verifier accepts the block");
     let mut other = output.clone();
     other[0] = 1;
@@ -1334,12 +1337,13 @@ fn a_block_with_a_bailing_ecrecover_in_a_process_of_its_own() {
         public_output: &other,
         ..statement
     };
-    let refused = verify_blake3_block_levels_file(&elf, claimed, &file);
+    let refused = verify_blake3_block_compression(&elf, claimed, &file, level);
     assert!(
         refused
             .as_ref()
-            .is_err_and(|e| e.starts_with("the published columns digest differs from the host's:")),
-        "another public output is refused by the level 1 columns digest check: {refused:?}"
+            .is_err_and(|e| e.starts_with("the last level does not verify")),
+        "another public output is refused by the last proof, whose public input it moves: \
+         {refused:?}"
     );
     println!(
         "DEFAULT ENTRY ECRECOVER BLOCK: {cycles} cycles, {} levels, last-level file {} bytes, \
@@ -2168,17 +2172,17 @@ fn an_arithmetic_block_proves_through_the_default_entry() {
 #[test]
 #[ignore = "run by an_arithmetic_block_proves_through_the_default_entry"]
 fn an_arithmetic_block_in_its_own_process() {
-    use crate::lfm::levels::{
-        blake3_block_last_level_file, prove_blake3_block_levels, verify_blake3_block_levels_file,
-    };
+    use crate::lfm::last_level::{ProofCompression, compression_file};
+    use crate::lfm::levels::{prove_blake3_block_compression, verify_blake3_block_compression};
+    let level = ProofCompression::DEFAULT;
     let elf = asm_elf_bytes("test_arith256");
-    let run = prove_blake3_block_levels(&elf, &[]).expect("default entry");
+    let run = prove_blake3_block_compression(&elf, &[], level, true).expect("default entry");
     assert_eq!(run.proofs.len(), 2);
     let statement = run.base_proof.statement();
     assert_eq!(statement.call_tables, arithmetic_counts());
     assert_eq!(statement.public_output, arithmetic_output());
-    let file = blake3_block_last_level_file(&run).expect("last-level file");
-    verify_blake3_block_levels_file(&elf, statement, &file).expect("verify both levels");
+    let file = compression_file(&run, level).expect("last-level file");
+    verify_blake3_block_compression(&elf, statement, &file, level).expect("verify both levels");
 
     let mut tampered = arithmetic_output();
     tampered[0] ^= 1;
@@ -2187,7 +2191,7 @@ fn an_arithmetic_block_in_its_own_process() {
         ..statement
     };
     let refused =
-        verify_blake3_block_levels_file(&elf, claimed, &file).expect_err("tampered output");
+        verify_blake3_block_compression(&elf, claimed, &file, level).expect_err("tampered output");
     println!(
         "ARITHMETIC BLOCK: {} levels, {} bytes, {:?}; tampered output: {refused}",
         run.proofs.len(),
