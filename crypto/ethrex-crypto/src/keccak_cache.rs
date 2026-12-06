@@ -130,8 +130,10 @@ impl KeccakCache {
 #[cfg(target_arch = "riscv64")]
 ///
 /// The guest is a single hart with no threads (the target is `singlethread`) and
-/// nothing here re-enters: `hash` is the sponge, which never calls back into the
-/// provider. So at most one `&mut` to the cell's contents exists at a time.
+/// nothing here re-enters: `hash` is the `keccak256` VM call, on heap copies when
+/// the call refuses the caller's buffer; neither the call nor those allocations
+/// call back into the provider. So at most one `&mut` to the cell's contents
+/// exists at a time.
 pub(crate) struct GuestCache(UnsafeCell<Option<KeccakCache>>);
 
 // SAFETY: see the type's documentation; the guest never shares it between threads.

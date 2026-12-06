@@ -46,8 +46,6 @@ num-bigint = "0.4"
 # default uses (adds no package; ethrex-crypto already links it with these features).
 p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa", "arithmetic"] }
 ark-bn254 = { version = "=0.5.0", default-features = false, features = ["curve"] }
-# Trusted software Keccak-f[1600] used to cross-check keccak256_with_permute in tests.
-keccak = "0.1"
 # k256's own ECDSA recovery (`VerifyingKey::recover_from_prehash`), the second
 # implementation the provider's recovery is checked against. Same crate and version
 # as above; the feature adds no package (ethrex-crypto already turns it on).

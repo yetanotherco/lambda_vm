@@ -1026,3 +1026,31 @@ fn test_ecrecover_geth_vectors() {
         }
     }
 }
+
+/// ★ The ethrex guest's crypto provider hashes a buffer the `keccak256` call
+/// refuses through heap copies: the guest's last 100 private-input bytes end 60
+/// bytes below `2^32`, so the call's rule refuses them in place (the guest
+/// commits that refusal), and the digest the provider returns is the host's
+/// Keccak-256 of those bytes.
+#[test]
+fn test_keccak_heap_copy_hashes_a_refused_buffer() {
+    use tiny_keccak::{Hasher, Keccak};
+    // The data starts at 0xFF00_0004 (after the length word) and ends 60 bytes
+    // below 2^32.
+    let len = (1usize << 24) - 4 - 60;
+    let input: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+    let mut want = [0u8; 32];
+    let mut hasher = Keccak::v256();
+    hasher.update(&input[len - 100..]);
+    hasher.finalize(&mut want);
+    let out = run_program_without_expect("./program_artifacts/rust/keccak_heap_copy.elf", input)
+        .expect("the guest runs")
+        .memory_values;
+    assert_eq!(out.len(), 33);
+    assert_eq!(out[0], 0, "the call's rule refuses the buffer in place");
+    assert_eq!(
+        out[1..],
+        want,
+        "the provider's digest of the refused buffer"
+    );
+}

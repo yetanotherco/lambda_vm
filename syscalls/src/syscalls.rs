@@ -25,10 +25,6 @@ pub enum SyscallNumbers {
     Halt = 93,
 }
 
-/// Syscall number for KeccakPermute (u64::MAX - 1).
-#[cfg(target_arch = "riscv64")]
-const KECCAK_SYSCALL_NUMBER: usize = usize::MAX - 1;
-
 /// Syscall number for Keccak-256 of a buffer (u64::MAX - 4). Must match
 /// `executor::...::execution::KECCAK256_SYSCALL_NUMBER`.
 #[cfg(target_arch = "riscv64")]
@@ -164,38 +160,39 @@ pub fn sys_halt() -> ! {
     unimplemented!("syscalls are only implemented for riscv64 targets");
 }
 
-#[cfg(target_arch = "riscv64")]
-/// Apply the Keccak-f[1600] permutation to a 25-element u64 state in-place.
-pub fn keccak_permute(state: &mut [u64; 25]) {
-    unsafe {
-        asm!(
-            "ecall",
-            in("a0") state.as_mut_ptr(),
-            in("a7") KECCAK_SYSCALL_NUMBER,
-        )
-    }
-}
-
-#[cfg(not(target_arch = "riscv64"))]
-/// Apply the Keccak-f[1600] permutation to a 25-element u64 state in-place.
-pub fn keccak_permute(_state: &mut [u64; 25]) {
-    unimplemented!("syscalls are only implemented for riscv64 targets");
-}
-
 /// Whether [`keccak256`] accepts these addresses — a sufficient form of the
 /// executor's `keccak256_addresses_ok`, cheap enough to run before every call:
 /// every input block's 136-byte window, and the 32-byte output, stay below one
 /// `2^32` boundary of the low address word. (`136·(⌊len/136⌋ + 1) ≤ len + 136`,
-/// so this refuses at most a few calls the VM would take; a caller falls back to
-/// the sponge over [`keccak_permute`] for those.)
+/// so this refuses at most a few calls the VM would take; a caller hashes heap
+/// copies for those, which always fit: [`HEAP_COPIES_FIT`].)
 #[inline(always)]
 pub fn keccak256_fits(input: &[u8], out: &[u8; 32]) -> bool {
-    const TOP: u64 = 1 << 32;
-    let ptr_lo = (input.as_ptr() as u64) & (TOP - 1);
-    let out_lo = (out.as_ptr() as u64) & (TOP - 1);
-    // `len < 2^32` first, so the sum below cannot overflow.
-    (input.len() as u64) < TOP && ptr_lo + input.len() as u64 + 136 <= TOP && out_lo + 32 <= TOP
+    keccak256_addresses_ok(
+        input.as_ptr() as u64,
+        input.len() as u64,
+        out.as_ptr() as u64,
+    )
 }
+
+/// [`keccak256_fits`] on raw addresses: the input at `ptr`, `len` bytes, and
+/// the digest at `out`.
+#[inline(always)]
+pub fn keccak256_addresses_ok(ptr: u64, len: u64, out: u64) -> bool {
+    const TOP: u64 = 1 << 32;
+    let ptr_lo = ptr & (TOP - 1);
+    let out_lo = out & (TOP - 1);
+    // `len < 2^32` first, so the sum below cannot overflow.
+    len < TOP && ptr_lo + len + 136 <= TOP && out_lo + 32 <= TOP
+}
+
+/// Every heap buffer and heap digest [`keccak256_fits`]: the heap ends at
+/// `MAX_MEMORY_SIZE` (0xC000_0000), 136 bytes and more below `2^32`, so a
+/// heap allocation's last block window and a heap digest stay in the low
+/// address word. What lets a caller hash heap copies of the buffers the call
+/// refuses.
+pub const HEAP_COPIES_FIT: bool = (crate::allocator::MAX_MEMORY_SIZE as u64) + 136 <= 1 << 32;
+const _: () = assert!(HEAP_COPIES_FIT);
 
 #[cfg(target_arch = "riscv64")]
 /// Keccak-256 of `input` into `out`, in one VM call (the KECCAK table's sponge
@@ -308,6 +305,50 @@ pub unsafe extern "C" fn sys_argc() -> usize {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sys_argv(_buf: *mut u32, _buf_nwords: usize, _arg_idx: usize) -> usize {
     panic!("sys_argv is not supported: command-line arguments are not available in Lambda VM");
+}
+
+#[cfg(test)]
+mod keccak256_fits_tests {
+    use super::keccak256_addresses_ok as ok;
+
+    const TOP: u64 = 1 << 32;
+
+    /// A buffer at a synthetic pointer near `2^32` (the private input's region
+    /// ends there) whose last 136-byte block window crosses the boundary is
+    /// refused, even when the buffer itself ends below it; so is a digest that
+    /// crosses it. The same addresses one byte lower fit.
+    #[test]
+    fn a_window_or_a_digest_across_the_low_word_boundary_does_not_fit() {
+        assert!(ok(TOP - 136 - 100, 100, 0x2000));
+        assert!(!ok(TOP - 135 - 100, 100, 0x2000));
+        // The buffer ends within 136 bytes below 2^32.
+        assert!(!ok(TOP - 200, 100, 0x2000));
+        assert!(ok(TOP - 136, 0, 0x2000));
+        assert!(!ok(TOP - 135, 0, 0x2000));
+        assert!(ok(0x1000, 100, TOP - 32));
+        assert!(!ok(0x1000, 100, TOP - 31));
+        // The same at a nonzero high word, and a length of 2^32.
+        assert!(!ok(3 * TOP - 200, 100, 0x2000));
+        assert!(!ok(0, TOP, 0x2000));
+    }
+
+    /// Any buffer and digest inside the heap (`[0, MAX_MEMORY_SIZE)`) fit: the
+    /// fallback's heap copies are always taken.
+    #[test]
+    fn every_heap_buffer_fits() {
+        let end = crate::allocator::MAX_MEMORY_SIZE as u64;
+        assert!(super::HEAP_COPIES_FIT);
+        for len in [0, 1, 135, 136, 137, 1 << 20, end / 2, end - 0x1000] {
+            assert!(
+                ok(end - len, len, end - 32),
+                "{len} bytes ending at the heap's end"
+            );
+            assert!(
+                ok(0x1000, len.min(end - 0x1000), 0x1000),
+                "{len} bytes at the heap's start"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

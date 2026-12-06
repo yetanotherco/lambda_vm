@@ -1,6 +1,6 @@
 use riscv as _;
 
-const MAX_MEMORY_SIZE: usize = 0xC000_0000;
+pub(crate) const MAX_MEMORY_SIZE: usize = 0xC000_0000;
 
 /// Kept for the accelerated `memset`, though its soundness no longer depends on it.
 ///

@@ -6,9 +6,9 @@
 //! accelerator changes don't require an ethrex PR.
 //!
 //! Accelerated today:
-//! - `keccak256`: one `keccak256` VM call per hash (riscv64; the sponge over the
-//!   `keccak_permute` precompile for the rare buffer the call refuses; on host
-//!   software keccak for tests), with a bounded cache of
+//! - `keccak256`: one `keccak256` VM call per hash (riscv64; on heap copies for
+//!   the rare buffer the call refuses; on host software keccak for tests), with
+//!   a bounded cache of
 //!   repeated 20-, 32- and 64-byte inputs and the empty input (`keccak_cache`).
 //! - `secp256k1_ecrecover`: one ECREC precompile call recovers the key, or
 //!   proves that there is none (riscv64), after `r` and `s` are checked in
