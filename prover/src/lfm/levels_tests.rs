@@ -4677,7 +4677,7 @@ fn the_levels_verifier_derives_its_plan_and_takes_none() {
 
 /// The scenarios [`the_levels_verifier_reads_no_knob_in_a_process_off_the_defaults`]
 /// runs in processes of their own: an environment, and its child test's name.
-const KNOB_CHILDREN: [(&str, &[(&str, &str)]); 8] = [
+const KNOB_CHILDREN: [(&str, &[(&str, &str)]); 6] = [
     (
         "cap",
         &[
@@ -4688,8 +4688,6 @@ const KNOB_CHILDREN: [(&str, &[(&str, &str)]); 8] = [
         ],
     ),
     ("final", &[("LAMBDA_VM_B3_BASE_FINAL", "off")]),
-    ("local-off", &[("LAMBDA_VM_B3_BASE_LOCAL", "off")]),
-    ("local-word", &[("LAMBDA_VM_B3_BASE_LOCAL", "sometimes")]),
     (
         "malformed",
         &[
@@ -4756,11 +4754,6 @@ fn the_levels_pins_hold_under_knobs_off_the_default() {
         }
         "malformed" => "LAMBDA_VM_B3_BASE_CAP",
         "final" => "LAMBDA_VM_B3_BASE_FINAL",
-        "local-off" => {
-            assert_eq!(pinned.keccak_rnd, crate::block_whir::B3_BASE_KECCAK_RND);
-            "LAMBDA_VM_B3_BASE_LOCAL"
-        }
-        "local-word" => "LAMBDA_VM_B3_BASE_LOCAL",
         "last-level" => {
             let named = super::last_level::last_level().expect("the knobs read");
             assert_eq!(named, LastLevel::OFF);

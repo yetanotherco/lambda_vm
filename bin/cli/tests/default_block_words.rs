@@ -36,7 +36,7 @@ fn the_default_block_commands_refuse_every_format_word_by_name() {
         ("verify", vec!["verify", missing, missing]),
     ];
     let words = default_block_refused_words();
-    assert!(words.len() >= 26, "{words:?}");
+    assert!(words.len() >= 16, "{words:?}");
     for (name, args) in &commands {
         // No word set: the command goes on to read its file, which is missing.
         let (ok, stderr) = run(args, &[]);

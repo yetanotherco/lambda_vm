@@ -249,30 +249,15 @@ fn the_frame_refuses_a_bitwise_table_off_its_fixed_height() {
 }
 
 /// Format knobs a verifier's process could carry, each off the default: the
-/// WHIR blowup, grind bits and folds, the leaves' query check and scale, the
-/// leaves' share form, the GKR packing, the KECCAK_RND, MEMW_A and ECDAS forms, the
-/// register format and the memory format. The memory word is `split`, off the
-/// production format's fused tables; the parent also runs the child under
-/// `fused` ([`MEMORY_WORDS`]), off the verifier's pinned split format, so each
-/// side sees a word off its own default.
-const OFF_DEFAULT: [(&str, &str); 12] = [
+/// WHIR blowup, grind bits and folds, the leaves' query check and the leaves'
+/// share form.
+const OFF_DEFAULT: [(&str, &str); 5] = [
     (crate::zf_format::ENV_WHIR_BLOWUP, "4"),
     (crate::zf_format::ENV_WHIR_GRIND_BITS, "20"),
     (crate::zf_format::ENV_WHIR_FOLDS, "uniform4"),
     (crate::lfm::whir_block::LEAF_QUERY_ENV, "v1"),
     ("LFM_WHIR_SHARE_INVERSE", "0"),
-    ("BLOCK_WHIR_ARGUE_PACK", "off"),
-    ("BLOCK_WHIR_KECCAK_RND", "full"),
-    ("BLOCK_WHIR_MEMW_A", "lt"),
-    ("BLOCK_WHIR_ECDAS", "bytes"),
-    ("BLOCK_WHIR_REGISTERS", "tokens32"),
-    ("BLOCK_WHIR_MEMORY", "split"),
-    ("BLOCK_WHIR_PAGE_RUN", "2"),
 ];
-
-/// The memory words the child runs under: `split`, off the production
-/// format's default, and `fused`, off the pinned format's.
-const MEMORY_WORDS: [&str; 2] = ["split", "fused"];
 
 /// ★ The block verifier reads no format from its environment. In a process of
 /// its own whose environment sets every knob in [`OFF_DEFAULT`]
@@ -287,26 +272,23 @@ const MEMORY_WORDS: [&str; 2] = ["split", "fused"];
 fn the_block_verifier_reads_no_format_from_its_environment() {
     let name =
         "tests::verifier_pin_tests::the_pinned_presets_hold_under_an_environment_off_the_default";
-    for memory in MEMORY_WORDS {
-        let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
-            .args([
-                "--exact",
-                name,
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .envs(OFF_DEFAULT)
-            .env("BLOCK_WHIR_MEMORY", memory)
-            .output()
-            .expect("the test binary runs");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            out.status.success() && stdout.contains("1 passed"),
-            "the child under the knobs, BLOCK_WHIR_MEMORY={memory}:\n{stdout}\n{stderr}"
-        );
-    }
+    let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args([
+            "--exact",
+            name,
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .envs(OFF_DEFAULT)
+        .output()
+        .expect("the test binary runs");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "the child under the knobs:\n{stdout}\n{stderr}"
+    );
 }
 
 /// Run by [`the_block_verifier_reads_no_format_from_its_environment`] in a
@@ -318,19 +300,12 @@ fn the_pinned_presets_hold_under_an_environment_off_the_default() {
     use crate::lfm::whir_chain::LeafQuery;
     use crate::zf_format::WhirBlowup;
     use multilinear::whir_chain::LeafOrder;
-    let memory = std::env::var("BLOCK_WHIR_MEMORY").unwrap_or_default();
     assert!(
         OFF_DEFAULT
             .iter()
-            .filter(|(k, _)| *k != "BLOCK_WHIR_MEMORY")
-            .all(|(k, v)| std::env::var(k).as_deref() == Ok(*v))
-            && MEMORY_WORDS.contains(&memory.as_str()),
+            .all(|(k, v)| std::env::var(k).as_deref() == Ok(*v)),
         "run by its parent, under the knobs"
     );
-    let knob = match memory.as_str() {
-        "split" => crate::tables::fused_memory::MemoryFormat::Split,
-        _ => crate::tables::fused_memory::MemoryFormat::Fused,
-    };
     // The prover's format is the environment's.
     let production = BlockFormat::production();
     assert_eq!(production.zf.whir_blowup, 4);
@@ -338,73 +313,10 @@ fn the_pinned_presets_hold_under_an_environment_off_the_default() {
     assert_ne!(production.zf.whir_folds, ZfFormat::DEFAULT.whir_folds);
     assert_eq!(production.leaf_query, LeafQuery::V1);
     assert!(!share_inverse());
-    let harness = crate::lfm::block_settings::BlockSettings::from_env().expect("the knobs read");
-    assert_eq!(
-        harness.format.argue,
-        multilinear::whir_chain::ArgueFormat::Batched {
-            bin_log_cells: 26,
-            pack: multilinear::whir_chain::GkrPack::Off,
-            ladder: multilinear::whir_chain::GkrLadder::Single,
-        },
-        "the harness's argue follows its packing knob"
-    );
-    assert_eq!(
-        harness.format.keccak_rnd,
-        crate::tables::keccak_rnd::KeccakRndForm::Full,
-        "the harness's KECCAK_RND follows its knob"
-    );
-    assert_eq!(
-        harness.format.memw_aligned,
-        crate::tables::memw_aligned::MemwAlignedOrder::Lt,
-        "the harness's MEMW_A follows its knob"
-    );
-    assert_eq!(
-        production.memw_aligned,
-        crate::tables::memw_aligned::MemwAlignedOrder::Limbs,
-        "the prover's own production format reads no MEMW_A knob"
-    );
-    assert_eq!(
-        harness.format.ecdas,
-        crate::tables::ecdas::EcdasForm::Bytes,
-        "the harness's ECDAS form follows its knob"
-    );
-    assert_eq!(
-        production.ecdas,
-        crate::tables::ecdas::EcdasForm::Halves,
-        "the prover's own production format reads no ECDAS knob"
-    );
-    assert_eq!(
-        harness.format.registers,
-        crate::tables::register::RegisterFormat::Tokens32,
-        "the harness's register format follows its knob"
-    );
-    assert_eq!(
-        production.registers,
-        crate::tables::register::RegisterFormat::InRow,
-        "the prover's own production format reads no register knob"
-    );
-    assert_eq!(
-        harness.format.memory, knob,
-        "the harness's memory format follows its knob"
-    );
-    assert_eq!(
-        crate::lfm::block_settings::memory_setting(Some(&memory), true),
-        Ok(knob),
-        "a base-only process's memory format follows its knob"
-    );
     assert_eq!(
         production.memory,
         crate::tables::fused_memory::MemoryFormat::Fused,
         "the prover's own production format reads no memory knob"
-    );
-    assert_eq!(
-        harness.format.page_run_log2, 2,
-        "the harness's page runs follow their knob"
-    );
-    assert_eq!(
-        production.page_run_log2,
-        crate::block_whir::BLOCK_PAGE_RUN_LOG2,
-        "the prover's own production format reads no page-run knob"
     );
 
     // The verifier's is not.

@@ -79,22 +79,6 @@ fn the_byte_forms_air_is_pinned() {
     );
 }
 
-/// `BLOCK_WHIR_ECDAS`: unset is the pinned preset's form, `halves` and
-/// `bytes` name a form, anything else is refused.
-#[test]
-fn the_ecdas_knob_reads_halves_or_bytes() {
-    use crate::lfm::block_settings::ecdas_setting;
-    assert_eq!(
-        ecdas_setting(None),
-        Ok(crate::block_whir::BlockFormat::pinned().ecdas)
-    );
-    assert_eq!(ecdas_setting(Some("halves")), Ok(EcdasForm::Halves));
-    assert_eq!(ecdas_setting(Some(" bytes ")), Ok(EcdasForm::Bytes));
-    for bad in ["", "1", "on", "Halves", "half", "limbs"] {
-        assert!(ecdas_setting(Some(bad)).is_err(), "{bad:?}");
-    }
-}
-
 /// The two forms' shapes, each its own AIR prototype however they are built
 /// in one process, both named `ECDAS`.
 #[test]

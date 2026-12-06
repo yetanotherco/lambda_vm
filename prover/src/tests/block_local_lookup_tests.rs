@@ -10,8 +10,8 @@
 //! `--ignored --test-threads=1`, which shares one proof per format.
 
 use crate::block_whir::{
-    self, BlockFormat, BlockWhirProof, Deviations, LocalArgues, b3_base_local_setting,
-    block_format_tag, local_lane_retry_setting, local_lane_setting, prove_block_whir_local_with,
+    self, BlockFormat, BlockWhirProof, Deviations, LocalArgues, block_format_tag,
+    local_lane_retry_setting, local_lane_setting, prove_block_whir_local_with,
     prove_block_whir_with, verify_block_whir,
 };
 use crate::tables::keccak_rnd::KeccakRndForm;
@@ -103,32 +103,18 @@ fn verify<L: block_whir::LocalPart>(
     verify_block_whir(proof, elf, &opts(), f).unwrap_or(false)
 }
 
-/// `LAMBDA_VM_B3_BASE_LOCAL`: unset is the base's default (on for the
-/// BLAKE3 base, `B3_BASE_LOCAL_DEFAULT`), `0` or `off` is off, `keccak` argues
-/// KECCAK_RND's byte lookups per group; anything else is refused. The
-/// standalone base command uses local lookups. The verifier
-/// preset keeps the plain lean form.
+/// The BLAKE3 base argues KECCAK_RND's byte lookups per group
+/// (`B3_BASE_LOCAL_DEFAULT`): the standalone base command uses local lookups;
+/// the verifier preset keeps the plain lean form.
 #[test]
-fn the_local_knob_reads_off_or_keccak() {
+fn the_blake3_base_argues_its_byte_lookups_locally() {
     use crate::block_whir::{B3_BASE_KECCAK_RND, B3_BASE_LOCAL_DEFAULT};
     use crate::tables::keccak_rnd::KeccakRndForm;
-    assert_eq!(b3_base_local_setting(None), Ok(None));
-    assert_eq!(b3_base_local_setting(Some("0")), Ok(Some(false)));
-    assert_eq!(b3_base_local_setting(Some(" off ")), Ok(Some(false)));
-    assert_eq!(b3_base_local_setting(Some("keccak")), Ok(Some(true)));
-    for bad in ["", "1", "on", "all", "lean"] {
-        assert!(b3_base_local_setting(Some(bad)).is_err(), "{bad:?}");
-    }
     const { assert!(B3_BASE_LOCAL_DEFAULT) };
     assert_eq!(B3_BASE_KECCAK_RND, KeccakRndForm::LeanLocal);
     assert!(!BlockFormat::pinned().local_lookups());
     assert!(local().local_lookups());
     assert!(!lean().local_lookups());
-    assert_eq!(
-        crate::block_whir::b3_base_local(),
-        None,
-        "no test sets the knob"
-    );
     assert!(!BlockFormat::production().local_lookups());
     assert!(BlockFormat::base_production().local_lookups());
 }

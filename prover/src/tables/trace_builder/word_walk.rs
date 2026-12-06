@@ -312,7 +312,7 @@ pub(super) fn refuse_syscall(op: CpuOp<'_>) -> Result<(), Error> {
              keccak256, ECREC, SHA-256, arithmetic, the field calls and the bn254 \
              multiplication yet: \
              syscall {:#x} at timestamp {}; HINT, ECSM, BLAKE3 and Keccak permutation \
-             calls can use `BLOCK_WHIR_MEMORY=split cli prove-base`",
+             calls are not provable by this build",
             op.rv1, op.timestamp
         )));
     }

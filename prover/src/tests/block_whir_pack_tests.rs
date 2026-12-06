@@ -12,7 +12,6 @@
 use crate::block_whir::{
     BlockFormat, BlockWhirProof, Deviations, prove_block_whir_with, verify_block_whir,
 };
-use crate::lfm::block_settings::pack_setting;
 use crate::test_utils::asm_elf_bytes;
 use crate::tests::block_whir_b3_tests::{many_groups, options};
 use math::field::element::FieldElement;
@@ -51,25 +50,10 @@ fn verify(proof: &BlockWhirProof, elf: &[u8], format: &BlockFormat) -> bool {
     verify_block_whir(proof, elf, &ProofOptions::default_test_options(), format).unwrap_or(false)
 }
 
-/// `BLOCK_WHIR_ARGUE_PACK`: unset is production's, `off` one tree a table, a
-/// count to 40 a price, anything else refused. Production is τ = 22, and the
-/// batched format at any cap is packed at it.
+/// Production is τ = 22, and the batched format at any cap is packed at it.
 #[test]
-fn the_pack_knob_reads_off_or_a_price() {
-    assert_eq!(pack_setting(None), Ok(GkrPack::PRODUCTION));
+fn the_batched_argue_is_packed_at_production() {
     assert_eq!(GkrPack::PRODUCTION, GkrPack::Chunks { tree_log_cells: 22 });
-    assert_eq!(pack_setting(Some("off")), Ok(GkrPack::Off));
-    assert_eq!(
-        pack_setting(Some(" 22 ")),
-        Ok(GkrPack::Chunks { tree_log_cells: 22 })
-    );
-    assert_eq!(
-        pack_setting(Some("0")),
-        Ok(GkrPack::Chunks { tree_log_cells: 0 })
-    );
-    for bad in ["41", "-1", "on", "", "2^22"] {
-        assert!(pack_setting(Some(bad)).is_err(), "{bad:?}");
-    }
     assert_eq!(ArgueFormat::BATCHED, ArgueFormat::batched(26));
     for cap in [0, 20, 26, 27] {
         assert!(matches!(

@@ -139,9 +139,8 @@ stdout carries the public output and the requested numbers; the run's progress l
 The word memory format supports halt, `memcpy`, `memmove`, `memset`, commit, `keccak256`,
 ECREC, SHA-256 compression, MULMOD, MODEXP, the BLS12-381 and BN254 base and
 extension field calls, and the bn254 G1 scalar multiplication. The prover names any
-unsupported syscall. Guests that call HINT,
-ECSM, BLAKE3 compression or the Keccak permutation can use
-`BLOCK_WHIR_MEMORY=split cli prove-base` to prove and verify the base.
+unsupported syscall: guests that call HINT, ECSM, BLAKE3 compression or the Keccak
+permutation are not provable by this build.
 
 The block commands and the cluster runner install the production settings in
 `prover/src/setup.rs` as the library's defaults for any unset posture knobs; nothing is
@@ -225,14 +224,11 @@ configuration policy.
 ### Prove a WHIR base
 
 ```sh
-cli prove-base <PROGRAM.elf> [--input <INPUT.bin>] [--output <FILE>]
-    [--base b3] [--group indexed|per-poly] [--blowup 2|4]
-    [--leaves coset|natural] [--trees each|one]
+cli prove-base <PROGRAM.elf> [--input <INPUT.bin>] [--output <FILE>] [--base b3]
 ```
 
-Proves the WHIR base and verifies it on the host. The base uses BLAKE3.
-Use the format flags above and `BLOCK_WHIR_MEMORY=split|fused|words` to select the
-base format. An optional output contains the base proof archive.
+Proves the WHIR base `prove` proves under its levels, in the same format, and
+verifies it on the host. An optional output contains the base proof archive.
 
 ## Examples
 
@@ -259,8 +255,7 @@ are deprecated aliases.
 
 The `prove` and `verify` commands refuse the retired `--blowup`, `--cells`,
 `--cycles`, `--elements`, `--whir`, `--continuations`, and `--epoch-size-log2`
-flags. Use `prove-base --blowup` to select a base-only blowup and `execute
---cycles` for cycle counts.
+flags. Use `execute --cycles` for cycle counts.
 
 ## Guest Program Flamegraphs
 

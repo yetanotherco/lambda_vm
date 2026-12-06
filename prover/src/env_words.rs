@@ -19,24 +19,15 @@ pub const PREFIXES: [&str; 3] = ["BLOCK_WHIR_", "LAMBDA_VM_", "LFM_"];
 /// The registered words, sorted, each with its one-line description.
 #[rustfmt::skip]
 pub const WORDS: &[(&str, &str)] = &[
-    ("BLOCK_WHIR_ARGUE", "the block's argue: `per-table` or `batched`"),
-    ("BLOCK_WHIR_ARGUE_CAP", "number: the batched argue's cap"),
-    ("BLOCK_WHIR_ARGUE_PACK", "the batched argue's pack: `off` or a count in 0..=40"),
     ("BLOCK_WHIR_COPY_LOG2", "number: COPY's chunk rows (log2)"),
-    ("BLOCK_WHIR_ECDAS", "ECDAS's form: `halves` or `bytes`"),
     ("BLOCK_WHIR_ECSM_LOG2", "number: ECSM's chunk rows (log2)"),
     ("BLOCK_WHIR_ELF", "test only: the guest ELF a block test proves"),
     ("BLOCK_WHIR_INPUT", "test only: the private input a block test proves"),
     ("BLOCK_WHIR_KECCAK_LOG2", "number: KECCAK's chunk rows (log2)"),
-    ("BLOCK_WHIR_KECCAK_RND", "KECCAK_RND's form: `full` or `lean`"),
     ("BLOCK_WHIR_LAYOUT_AHEAD", "the layout's look-ahead"),
     ("BLOCK_WHIR_LAYOUT_WORKERS", "number: the layout's workers"),
-    ("BLOCK_WHIR_MEMORY", "the memory format: `split`, `fused` or `words`"),
-    ("BLOCK_WHIR_MEMW_A", "MEMW_A's order: `limbs` or `lt`"),
     ("BLOCK_WHIR_NARROW", "where the narrowing runs: `wide`, `card` or `host`"),
-    ("BLOCK_WHIR_PAGE_RUN", "number: the page run (log2)"),
     ("BLOCK_WHIR_PREPARED", "test only: the prepared openings on (default) or `0` off, for a pricing arm"),
-    ("BLOCK_WHIR_REGISTERS", "the register format: `tokens32` or `in-row`"),
     ("BLOCK_WHIR_REST_BUILD", "number: the rest's build budget in MiB"),
     ("BLOCK_WHIR_REST_LAYOUT", "the rest's layout"),
     ("LAMBDA_VM_ALLOC_PURGE", "jemalloc purge points: `auto` (default), `off`, or a comma list of points that always purge"),
@@ -56,7 +47,6 @@ pub const WORDS: &[(&str, &str)] = &[
     ("LAMBDA_VM_B3_BASE_FINAL", "measurement: the BLAKE3 base's chains with or without their final polynomial"),
     ("LAMBDA_VM_B3_BASE_GKR", "measurement: the GKR ladder of the BLAKE3 base's batched argues"),
     ("LAMBDA_VM_B3_BASE_GROUP", "measurement: polynomials per group in the BLAKE3 base"),
-    ("LAMBDA_VM_B3_BASE_LOCAL", "the BLAKE3 base's KECCAK_RND byte lookups argued locally per group"),
     ("LAMBDA_VM_B3_BASE_ROUNDS", "measurement: the BLAKE3 base's WHIR round form"),
     ("LAMBDA_VM_BASE_SPLIT", "switch: print the WHIR base's stage timings"),
     ("LAMBDA_VM_BLOCK_CARD_FILL", "which families' tables the card fills from records"),
@@ -261,7 +251,6 @@ pub const WORDS: &[(&str, &str)] = &[
     ("LAMBDA_VM_TWO_CARD_SPLIT", "phase B's groups split over two cards: `auto`, `on` or `off`"),
     ("LAMBDA_VM_VRAM_BUDGET_MB", "number: the card's memory budget in MiB"),
     ("LAMBDA_VM_WALK_CUTS", "the walk's cuts, as a list"),
-    ("LAMBDA_VM_WHIR_GROUP", "the WHIR grouping: `indexed` (default) or `per-poly` (the harness's; the CLI takes --group)"),
     ("LAMBDA_VM_WHIR_LEAF_QUERY", "the WHIR leaf query form"),
     ("LAMBDA_VM_WHIR_LEAN_ROUNDS", "the stacked opening's lean rounds (`auto` by default)"),
     ("LAMBDA_VM_WHIR_LEAN_TILES", "the tiles of a stacked opening's lean rounds"),
@@ -385,7 +374,6 @@ impl Value {
 /// (`TABLE_PARALLELISM`, test words); the other words name a form and keep
 /// their own parsers.
 pub const VALUES: &[(&str, Value)] = &[
-    ("BLOCK_WHIR_ARGUE_CAP", Value::Count),
     ("BLOCK_WHIR_LAYOUT_WORKERS", Value::Count),
     ("DEBUG_BUS_ID", Value::Count),
     ("LAMBDA_VM_ARGUE_FUSED_XCHECK", Value::Switch),

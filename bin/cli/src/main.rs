@@ -411,18 +411,12 @@ enum Commands {
 
     /// Prove a program's WHIR base and verify it on the host
     ///
-    /// The production base uses 7-round BLAKE3. Its chains use the WHIR
-    /// round form unless `LAMBDA_VM_B3_BASE_ROUNDS=fri`.
-    /// The process declares itself base-only before anything is proved, so no
-    /// recursion runs. Prints the phase stamps, the
-    /// base's seconds, its serialized bytes, the host verifier's seconds and
-    /// verdict. Needs a `--features cuda` build to run on the card. The base
-    /// checks an aligned CPU load or store in one row with its memory tokens
-    /// (the production format); `BLOCK_WHIR_MEMORY=split` proves the split
-    /// format instead, and
-    /// `BLOCK_WHIR_MEMORY=words` RAM checked by aligned 8-byte words (its
-    /// word families streamed as the walk fills them unless
-    /// `LAMBDA_VM_WORD_STREAM=0`, which builds them at the finish).
+    /// The base `prove` proves under its levels, in the same format (7-round
+    /// BLAKE3, RAM checked by aligned 8-byte words). The process declares
+    /// itself base-only before anything is proved, so no recursion runs.
+    /// Prints the phase stamps, the base's seconds, its serialized bytes, the
+    /// host verifier's seconds and verdict. Needs a `--features cuda` build to
+    /// run on the card.
     #[command(alias = "prove-block-base")]
     ProveBase {
         /// Path to the guest ELF
@@ -443,24 +437,6 @@ enum Commands {
         /// The base hash (b3).
         #[arg(long, value_parser = block_base_family, default_value = "b3")]
         base: String,
-
-        /// Open the stacked polynomials together per run (`indexed`) or one at a time.
-        #[arg(long, value_parser = ["per-poly", "indexed"], default_value = "indexed")]
-        group: String,
-
-        /// The WHIR base code's blowup.
-        #[arg(long, value_parser = ["2", "4"], default_value = "2")]
-        blowup: String,
-
-        /// Round-0 commitment leaves in coset or natural order.
-        #[arg(long, value_parser = ["natural", "coset"], default_value = "coset")]
-        leaves: String,
-
-        /// Round-0 commitments: unset is the format's default (one tree
-        /// a run) under both bases, whose trees both have a joint leaf;
-        /// `each` is the rollback.
-        #[arg(long, value_parser = ["each", "one"])]
-        trees: Option<String>,
     },
 }
 
@@ -642,23 +618,8 @@ fn main() -> ExitCode {
             compression,
         )),
         Commands::ProveBase {
-            elf,
-            input,
-            output,
-            group,
-            blowup,
-            leaves,
-            trees,
-            ..
-        } => cmd_prove_block_base(
-            elf,
-            input,
-            output,
-            &group,
-            &blowup,
-            &leaves,
-            trees.as_deref(),
-        ),
+            elf, input, output, ..
+        } => cmd_prove_block_base(elf, input, output),
     }
 }
 
@@ -875,47 +836,20 @@ fn print_verify_steps(read: f64, stamps: &[prover::lfm::verify_stamps::VerifySta
     );
 }
 
-fn round0_choice(
-    trees: Option<&str>,
-    leaves: prover::zf_format::LeafOrder,
-) -> Result<prover::zf_format::Round0Trees, String> {
-    match (trees, leaves) {
-        (None, prover::zf_format::LeafOrder::Natural) => Ok(prover::zf_format::Round0Trees::Each),
-        (word, _) => prover::lfm::block_settings::trees_setting(word),
-    }
-}
-
-/// The three format choices the block commands name: the blowup, the round-0
-/// leaf order and the round-0 trees.
-type FormatChoices = (
-    prover::zf_format::WhirBlowup,
-    prover::zf_format::LeafOrder,
-    prover::zf_format::Round0Trees,
-);
-
-/// `prove-base`: the program's BLAKE3 base proof, then its
-/// host verification. The process declares base-only first
-/// (`prover::base_only`), so its recursion entry points refuse to run.
-#[allow(clippy::too_many_arguments)]
+/// `prove-base`: the default block's base proof (the one `prove` proves
+/// under its levels), then its host verification. The process declares
+/// base-only first (`prover::base_only`), so its recursion entry points
+/// refuse to run.
 fn cmd_prove_block_base(
     elf_path: PathBuf,
     input_path: Option<PathBuf>,
     output_path: Option<PathBuf>,
-    group: &str,
-    blowup: &str,
-    leaves: &str,
-    trees: Option<&str>,
 ) -> ExitCode {
-    use prover::lfm::block_settings::{BlockSettings, base_line, group_setting};
+    use prover::lfm::block_settings::base_line;
     use stark::proof::options::BaseFormat;
     prover::base_only::declare();
-    let base = BaseFormat::B3_WHIR;
-    if std::env::var_os("LAMBDA_VM_WHIR_GROUP").is_some() {
-        eprintln!("LAMBDA_VM_WHIR_GROUP is the harness's knob: give the CLI --group instead");
-        return ExitCode::FAILURE;
-    }
-    let (blowup, order, round0) = match install_block_format(blowup, leaves, trees) {
-        Ok(choices) => choices,
+    let (format, opts, options) = match prover::lfm::levels::default_block_base() {
+        Ok(base) => base,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::FAILURE;
@@ -935,33 +869,8 @@ fn cmd_prove_block_base(
             return ExitCode::FAILURE;
         }
     };
-    let mut cfg = match BlockSettings::from_env_for_base() {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    cfg.format.group = match group_setting(Some(group)) {
-        Ok(group) => group,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    assert_eq!(
-        (
-            cfg.format.zf.base,
-            cfg.format.zf.whir_blowup,
-            cfg.format.zf.whir_leaves,
-            cfg.format.zf.whir_trees
-        ),
-        (base, blowup.factor(), order, round0),
-        "the base's format is the installed one"
-    );
-    let opts = prover::lfm::proof::block_base_options();
-    eprintln!("{}", base_line(&cfg.format.zf.base));
-    if cfg.format.zf.base == BaseFormat::B3_WHIR {
+    eprintln!("{}", base_line(&format.zf.base));
+    if format.zf.base == BaseFormat::B3_WHIR {
         eprintln!(
             "BLOCK BASE FINAL POLY: {:?} ({} reads on, 9, off or 0)",
             prover::block_whir::b3_base_final(),
@@ -974,26 +883,31 @@ fn cmd_prove_block_base(
         );
         eprintln!(
             "BLOCK BASE GROUP POLYS: {} ({} reads 4 or 3) · tag {}",
-            cfg.format.group_polys,
+            format.group_polys,
             prover::block_whir::B3_BASE_GROUP_ENV,
-            String::from_utf8_lossy(&prover::block_whir::block_format_tag(&cfg.format))
+            String::from_utf8_lossy(&prover::block_whir::block_format_tag(&format))
         );
         eprintln!(
             "BLOCK BASE ROUNDS: {:?} ({} reads 0, fri, 1 or w3) · card drop {}",
-            cfg.format.b3_rounds,
+            format.b3_rounds,
             prover::block_whir::B3_BASE_ROUNDS_ENV,
-            cfg.options.drop_levels
+            options.drop_levels
         );
         eprintln!(
             "BLOCK BASE GKR LADDER: {:?} ({} reads 0, single, 1 or double)",
-            cfg.format.argue.ladder(),
+            format.argue.ladder(),
             prover::block_whir::B3_BASE_GKR_ENV
         );
     }
     eprintln!(
-        "BLOCK BASE ONLY: base {:?} · group {group} · blowup {blowup} · leaves {leaves} · trees \
-         {round0:?} · no recursion in this process",
-        cfg.format.zf.base.hash
+        "BLOCK BASE ONLY: base {:?} · group {:?} · blowup {} · leaves {:?} · trees {:?} · memory \
+         {:?} · no recursion in this process",
+        format.zf.base.hash,
+        format.group,
+        format.zf.whir_blowup,
+        format.zf.whir_leaves,
+        format.zf.whir_trees,
+        format.memory,
     );
     #[cfg(feature = "cuda")]
     stark::grinding::reset_gpu_grind_calls();
@@ -1001,31 +915,17 @@ fn cmd_prove_block_base(
     // (`LAMBDA_VM_ALLOC_WATERMARK`), so the base's memory behaves as there.
     let watermark = prover::alloc_purge::start_watermark(prover::block_whir::memory_target_bytes());
     let t = Instant::now();
-    // A format that argues local lookups per group has a proof type of its
-    // own (it carries every group's local argue).
-    let proved = if cfg.format.local_lookups() {
-        prover::block_whir::prove_block_whir_local_observed_groups(
-            &elf_data,
-            &input,
-            &opts,
-            &cfg.format,
-            &cfg.options,
-            &|_, _| {},
-            &|_| {},
-        )
-        .map(|(proof, stamps)| (BaseProof::Local(proof), stamps))
-    } else {
-        prover::block_whir::prove_block_whir_observed_groups(
-            &elf_data,
-            &input,
-            &opts,
-            &cfg.format,
-            &cfg.options,
-            &|_, _| {},
-            &|_| {},
-        )
-        .map(|(proof, stamps)| (BaseProof::Today(proof), stamps))
-    };
+    // The default format argues local lookups per group: its proof type
+    // carries every group's local argue.
+    let proved = prover::block_whir::prove_block_whir_local_observed_groups(
+        &elf_data,
+        &input,
+        &opts,
+        &format,
+        &options,
+        &|_, _| {},
+        &|_| {},
+    );
     let base_secs = t.elapsed().as_secs_f64();
     // The base's allocator peak (`ALLOC PEAK base`, as `prove` prints it).
     if let Some(peak) = prover::alloc_purge::peak_window() {
@@ -1051,12 +951,12 @@ fn cmd_prove_block_base(
         "BLOCK BASE HOST COMMITS: {} (stacked commits the card declined)",
         prover::block_whir::host_commit_fallbacks()
     );
-    if cfg.format.zf.base == BaseFormat::B3_WHIR {
+    if format.zf.base == BaseFormat::B3_WHIR {
         let (host_encodes, claim_batches, tiled) = prover::block_whir::round_form_counts();
         eprintln!(
             "BLOCK BASE ROUND FORM: {:?} · successors encoded on the host {host_encodes} · \
              shift-claim batches on the card {claim_batches} · row-tiled {tiled}",
-            cfg.format.b3_rounds
+            format.b3_rounds
         );
         let (from_stacks, reencoded) = prover::block_whir::coset_counts();
         eprintln!(
@@ -1071,8 +971,8 @@ fn cmd_prove_block_base(
              rounds' message reads)"
         );
     }
-    let bytes = match proof.bytes() {
-        Ok(bytes) => bytes,
+    let bytes = match rkyv::to_bytes::<rkyv::rancor::Error>(&proof) {
+        Ok(bytes) => bytes.to_vec(),
         Err(e) => {
             eprintln!("Failed to serialize the base proof: {e}");
             return ExitCode::FAILURE;
@@ -1086,7 +986,7 @@ fn cmd_prove_block_base(
         return ExitCode::FAILURE;
     }
     let t = Instant::now();
-    let verified = proof.verify(&elf_data, &opts, &cfg.format);
+    let verified = prover::block_whir::verify_block_whir(&proof, &elf_data, &opts, &format);
     let verify_secs = t.elapsed().as_secs_f64();
     let verdict = match &verified {
         Ok(true) => "verified".to_string(),
@@ -1097,7 +997,7 @@ fn cmd_prove_block_base(
         "BLOCK BASE ONLY RESULT: base {:?} · prove {base_secs:.3} s · phase A {:.3} s · phase B \
          {:.3} s · proof {} bytes (blake3 {}) · host verify {verify_secs:.3} s {verdict} · peak \
          VmHWM {}",
-        cfg.format.zf.base.hash,
+        format.zf.base.hash,
         stamps.phase_a,
         stamps.phase_b,
         bytes.len(),
@@ -1111,36 +1011,6 @@ fn cmd_prove_block_base(
     }
 }
 
-/// A base proof as `prove-base` proved it: today's, or one that argues
-/// local lookups per group.
-enum BaseProof {
-    Today(prover::block_whir::BlockWhirProof),
-    Local(prover::block_whir::BlockWhirProof<prover::block_whir::LocalArgues>),
-}
-
-impl BaseProof {
-    /// Its archived bytes.
-    fn bytes(&self) -> Result<Vec<u8>, rkyv::rancor::Error> {
-        match self {
-            Self::Today(proof) => rkyv::to_bytes::<rkyv::rancor::Error>(proof).map(|b| b.to_vec()),
-            Self::Local(proof) => rkyv::to_bytes::<rkyv::rancor::Error>(proof).map(|b| b.to_vec()),
-        }
-    }
-
-    /// The host verifier's reading of it under `format`.
-    fn verify(
-        &self,
-        elf: &[u8],
-        opts: &stark::proof::options::ProofOptions,
-        format: &prover::block_whir::BlockFormat,
-    ) -> Result<bool, prover::Error> {
-        match self {
-            Self::Today(proof) => prover::block_whir::verify_block_whir(proof, elf, opts, format),
-            Self::Local(proof) => prover::block_whir::verify_block_whir(proof, elf, opts, format),
-        }
-    }
-}
-
 /// This process's peak resident set (`VmHWM`, Linux), as `/proc` prints it.
 fn vm_hwm() -> Option<String> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
@@ -1148,40 +1018,6 @@ fn vm_hwm() -> Option<String> {
         .lines()
         .find(|l| l.starts_with("VmHWM:"))
         .map(|l| l["VmHWM:".len()..].trim().to_string())
-}
-
-/// Install the standalone block base format.
-fn install_block_format(
-    blowup: &str,
-    leaves: &str,
-    trees: Option<&str>,
-) -> Result<FormatChoices, String> {
-    use prover::zf_format::{ENV_WHIR_BLOWUP, ENV_WHIR_LEAVES, ENV_WHIR_TREES, ZfFormat};
-    for (knob, flag) in [
-        (ENV_WHIR_BLOWUP, "--blowup"),
-        (ENV_WHIR_LEAVES, "--leaves"),
-        (ENV_WHIR_TREES, "--trees"),
-    ] {
-        if std::env::var_os(knob).is_some() {
-            return Err(format!(
-                "{knob} is the harness's knob: give the CLI {flag} instead"
-            ));
-        }
-    }
-    let blowup = prover::lfm::block_settings::blowup_setting(Some(blowup))?;
-    let leaves = prover::lfm::block_settings::leaves_setting(Some(leaves))?;
-    let trees = round0_choice(trees, leaves)?;
-    let format = ZfFormat {
-        whir_blowup: blowup.factor(),
-        whir_leaves: leaves,
-        whir_trees: trees,
-        base: stark::proof::options::BaseFormat::B3_WHIR,
-        ..ZfFormat::from_env()?
-    };
-    format.check_leaves()?;
-    format.check_trees()?;
-    ZfFormat::install(format)?;
-    Ok((blowup, leaves, trees))
 }
 
 fn read_private_input(path: Option<&PathBuf>) -> Result<Vec<u8>, String> {
@@ -1649,19 +1485,19 @@ mod tests {
         }
     }
 
+    /// `prove-base` proves the default block's base: it takes no format flag.
     #[test]
-    fn the_base_only_command_keeps_its_format_flags() {
+    fn the_base_only_command_takes_no_format_flag() {
         let command = &["cli", "prove-base", "guest.elf"][..];
-        for (flag, words, rejected) in [
-            ("--group", ["indexed", "per-poly"], "index"),
-            ("--blowup", ["2", "4"], "8"),
-            ("--leaves", ["coset", "natural"], "Coset"),
-            ("--trees", ["each", "one"], "joint"),
-        ] {
-            for word in words {
-                assert!(Cli::try_parse_from([command, &[flag, word]].concat()).is_ok());
-            }
-            assert!(Cli::try_parse_from([command, &[flag, rejected]].concat()).is_err());
+        for flag in ["--group", "--blowup", "--leaves", "--trees"] {
+            let error = Cli::try_parse_from([command, &[flag, "x"]].concat())
+                .err()
+                .expect("the flag is absent");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{flag}"
+            );
         }
     }
 
@@ -1688,32 +1524,6 @@ mod tests {
         for cmd in [&prove[..], &verify[..]] {
             assert!(!ok(&[cmd, &["--base", "b3"]].concat()));
         }
-    }
-
-    #[test]
-    fn the_base_only_command_reads_its_round0_trees() {
-        use prover::zf_format::{LeafOrder, Round0Trees, ZfFormat};
-        let base = ["cli", "prove-base", "guest.elf"];
-        for word in ["each", "one"] {
-            assert!(Cli::try_parse_from([&base[..], &["--trees", word]].concat()).is_ok());
-        }
-        assert!(Cli::try_parse_from([&base[..], &["--trees", "two"]].concat()).is_err());
-        assert_eq!(
-            round0_choice(None, LeafOrder::Coset),
-            Ok(ZfFormat::DEFAULT.whir_trees)
-        );
-        assert_eq!(
-            round0_choice(None, LeafOrder::Natural),
-            Ok(Round0Trees::Each)
-        );
-        assert_eq!(
-            round0_choice(Some("one"), LeafOrder::Coset),
-            Ok(Round0Trees::One)
-        );
-        assert_eq!(
-            round0_choice(Some("each"), LeafOrder::Coset),
-            Ok(Round0Trees::Each)
-        );
     }
 
     /// The binary runs the allocator posture it compiles in: jemalloc never

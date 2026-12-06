@@ -13,7 +13,6 @@
 use crate::block_whir::{
     BlockFormat, BlockWhirProof, Deviations, prove_block_whir_with, verify_block_whir,
 };
-use crate::lfm::block_settings::keccak_rnd_setting;
 use crate::tables::keccak_rnd::{self, KeccakRndForm, cols};
 use crate::tables::types::BusId;
 use crate::test_utils::asm_elf_bytes;
@@ -25,20 +24,10 @@ use stark::proof::options::{BaseFormat, ProofOptions};
 
 type F = crate::tables::types::GoldilocksField;
 
-/// `BLOCK_WHIR_KECCAK_RND`: unset is the pinned preset's form, `full` and
-/// `lean` name a form, anything else is refused. The type's own default stays
-/// `Full`, the form of every build outside the block format.
+/// The type's own default stays `Full`, the form of every build outside the
+/// block format.
 #[test]
-fn the_keccak_rnd_knob_reads_full_or_lean() {
-    assert_eq!(
-        keccak_rnd_setting(None),
-        Ok(BlockFormat::pinned().keccak_rnd)
-    );
-    assert_eq!(keccak_rnd_setting(Some("full")), Ok(KeccakRndForm::Full));
-    assert_eq!(keccak_rnd_setting(Some(" lean ")), Ok(KeccakRndForm::Lean));
-    for bad in ["", "1", "on", "Lean", "off"] {
-        assert!(keccak_rnd_setting(Some(bad)).is_err(), "{bad:?}");
-    }
+fn the_keccak_rnd_form_defaults_to_full() {
     assert_eq!(KeccakRndForm::default(), KeccakRndForm::Full);
 }
 

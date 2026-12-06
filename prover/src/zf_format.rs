@@ -639,8 +639,8 @@ impl ZfFormat {
     }
 
     /// Makes `format` this process's format ([`Self::global`]) before
-    /// anything has read it, for a caller that is given a format field on its
-    /// command line, such as `prove-base --blowup`. The banner prints `format` once, as
+    /// anything has read it, for a caller that proves or verifies under a
+    /// fixed format (the default block's). The banner prints `format` once, as
     /// `global` would have printed the environment's: every reader of the
     /// process format and the log agree with what the caller proves or
     /// verifies under. Refused if the process format was already read under

@@ -649,7 +649,7 @@ fn a_run_calling_a_chip_is_refused_by_the_word_walk() {
         };
         assert!(
             matches!(&refused, Err(crate::Error::Prover(why)) if why.contains("no syscall but the halt")
-                && why.contains("BLOCK_WHIR_MEMORY=split cli prove-base")),
+                && why.contains("not provable by this build")),
             "{name}: {refused:?}"
         );
     }

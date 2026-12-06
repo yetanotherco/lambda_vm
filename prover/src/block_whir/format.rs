@@ -797,20 +797,8 @@ pub fn gkr_ladder_tag_word(ladder: GkrLadder) -> &'static str {
     }
 }
 
-/// The knob over the BLAKE3 base's KECCAK_RND byte lookups: argued per group
-/// ([`KeccakRndForm::LeanLocal`], the default, [`B3_BASE_LOCAL_DEFAULT`]) or
-/// in the global bus (`off`, [`KeccakRndForm::Lean`]); both sides of one
-/// process read it, and the tag names local lookups (`/LL1`): see
-/// [`b3_base_local_setting`]. The BLAKE3 base's alone: asking for local
-/// lookups on another base is a configuration error.
-///
-/// [`KeccakRndForm::LeanLocal`]: crate::tables::keccak_rnd::KeccakRndForm::LeanLocal
-/// [`KeccakRndForm::Lean`]: crate::tables::keccak_rnd::KeccakRndForm::Lean
-pub const B3_BASE_LOCAL_ENV: &str = "LAMBDA_VM_B3_BASE_LOCAL";
-
-/// Whether the BLAKE3 base argues KECCAK_RND's byte lookups per group when
-/// [`B3_BASE_LOCAL_ENV`] is unset: yes. The levels verifier pins the same
-/// value ([`B3_BASE_KECCAK_RND`]).
+/// Whether the BLAKE3 base argues KECCAK_RND's byte lookups per group: yes.
+/// The levels verifier pins the same value ([`B3_BASE_KECCAK_RND`]).
 pub const B3_BASE_LOCAL_DEFAULT: bool = true;
 
 /// KECCAK_RND's form on the BLAKE3 base at the default
@@ -850,44 +838,6 @@ pub fn local_lane_setting(value: Option<&str>) -> Result<bool, String> {
              default) or 0 (phase B runs them)"
         )),
     }
-}
-
-/// [`B3_BASE_LOCAL_ENV`]'s value: unset is `None` (the base's default,
-/// [`B3_BASE_LOCAL_DEFAULT`] on the BLAKE3 base, off on any other); `0` or
-/// `off` is off (KECCAK_RND's byte lookups in the global bus); `keccak`
-/// argues them per group. Anything else is refused.
-pub fn b3_base_local_setting(value: Option<&str>) -> Result<Option<bool>, String> {
-    match value.map(|v| v.trim().to_ascii_lowercase()) {
-        None => Ok(None),
-        Some(v) => match v.as_str() {
-            "0" | "off" => Ok(Some(false)),
-            "keccak" => Ok(Some(true)),
-            other => Err(format!(
-                "{B3_BASE_LOCAL_ENV}={other:?}: expected 0, off or keccak"
-            )),
-        },
-    }
-}
-
-/// The BLAKE3 base's local lookups in this process ([`b3_base_local_setting`]
-/// of [`B3_BASE_LOCAL_ENV`]; `None` unset), read once; a refused value aborts
-/// the process at its first read, as [`b3_base_rounds`] does.
-pub fn b3_base_local() -> Option<bool> {
-    static LOCAL: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    *LOCAL.get_or_init(|| {
-        let value = match std::env::var(B3_BASE_LOCAL_ENV) {
-            Ok(v) => Some(v),
-            Err(std::env::VarError::NotPresent) => None,
-            Err(std::env::VarError::NotUnicode(v)) => {
-                eprintln!("{B3_BASE_LOCAL_ENV}={v:?}: expected 0, off or keccak");
-                std::process::abort()
-            }
-        };
-        b3_base_local_setting(value.as_deref()).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::abort()
-        })
-    })
 }
 
 /// The statement tag's word for local lookups: `/LL1` when the format argues
@@ -953,11 +903,7 @@ impl BlockFormat {
             group_polys: b3_base_group_polys(),
             b3_rounds: b3_base_rounds(),
             argue: ArgueFormat::BATCHED.with_ladder(b3_base_gkr().unwrap_or(B3_BASE_GKR_DEFAULT)),
-            keccak_rnd: match b3_base_local() {
-                None => B3_BASE_KECCAK_RND,
-                Some(true) => crate::tables::keccak_rnd::KeccakRndForm::LeanLocal,
-                Some(false) => crate::tables::keccak_rnd::KeccakRndForm::Lean,
-            },
+            keccak_rnd: B3_BASE_KECCAK_RND,
             ..Self::production()
         }
     }

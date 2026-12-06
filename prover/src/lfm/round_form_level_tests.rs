@@ -396,8 +396,8 @@ fn rf_level_1_over_a_real_block() {
     };
     let on_group = |_: stark::multilinear_block::GroupOpened<'_, _, _>| {};
     let t = Instant::now();
-    // The BLAKE3 base argues KECCAK_RND's byte lookups per group unless
-    // `LAMBDA_VM_B3_BASE_LOCAL=off`: either kind of proof, held as one type.
+    // The BLAKE3 base argues KECCAK_RND's byte lookups per group: either kind
+    // of proof, held as one type.
     let proof: crate::block_whir::AnyBlockWhirProof = {
         if format.local_lookups() {
             crate::block_whir::prove_block_whir_local_observed_groups(

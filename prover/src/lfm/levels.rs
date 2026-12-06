@@ -2989,9 +2989,8 @@ pub(crate) fn blake3_block_format() -> Result<crate::block_whir::BlockFormat, St
 
 /// The format words the default block reads nowhere, so refuses in its
 /// environment as the tree pipeline refuses its own: every `LAMBDA_VM_ZF_*`
-/// word ([`crate::zf_format::ENV_KNOBS`]), the block format's words of the
-/// harness (`LAMBDA_VM_WHIR_GROUP`, the format's `BLOCK_WHIR_*` words), the
-/// leaves' scale and query words, and the BLAKE3 base's group size, round
+/// word ([`crate::zf_format::ENV_KNOBS`]), the leaves' query word, and the
+/// BLAKE3 base's group size, round
 /// form and GKR ladder. Each selects another format for
 /// `BlockFormat::production`; the default entries name
 /// [`blake3_block_format`] instead, so a word set here would otherwise be
@@ -3002,16 +3001,6 @@ pub fn default_block_refused_words() -> Vec<&'static str> {
         .iter()
         .copied()
         .chain([
-            "LAMBDA_VM_WHIR_GROUP",
-            "BLOCK_WHIR_ARGUE",
-            "BLOCK_WHIR_ARGUE_CAP",
-            "BLOCK_WHIR_ARGUE_PACK",
-            "BLOCK_WHIR_KECCAK_RND",
-            "BLOCK_WHIR_MEMW_A",
-            "BLOCK_WHIR_ECDAS",
-            "BLOCK_WHIR_REGISTERS",
-            "BLOCK_WHIR_MEMORY",
-            "BLOCK_WHIR_PAGE_RUN",
             super::whir_block::LEAF_QUERY_ENV,
             crate::block_whir::B3_BASE_GROUP_ENV,
             crate::block_whir::B3_BASE_ROUNDS_ENV,
@@ -3475,9 +3464,7 @@ fn stamp_plan(secs: f64) {
 /// would select another honest configuration than the pinned one —
 /// under the BLAKE3 base its cap height and final polynomial
 /// (`LAMBDA_VM_B3_BASE_CAP`, `LAMBDA_VM_B3_BASE_FINAL`, which the base's
-/// chains and its statement tag read) and its local lookups
-/// (`LAMBDA_VM_B3_BASE_LOCAL` off, which the prover's format reads),
-/// and the `LFM_HASH` split (`LAMBDA_VM_LFM_HASH_SPLIT`,
+/// chains and its statement tag read), and the `LFM_HASH` split (`LAMBDA_VM_LFM_HASH_SPLIT`,
 /// which every level program's compiler reads). Under BLAKE3 a lean program
 /// has no hash row for the split to cut, but that is pinned at one format
 /// only, so the split is refused there too rather than argued inert.
@@ -3504,21 +3491,16 @@ pub(crate) fn check_process_format(last_level: LastLevel) -> Result<(), String> 
     )?;
     // Parsed for its refusal alone: the comparison below reads the cell.
     knob_word(super::chunking::HASH_SPLIT_ENV, hash_split_word)?;
-    knob_word(
-        crate::block_whir::B3_BASE_LOCAL_ENV,
-        crate::block_whir::b3_base_local_setting,
-    )?;
     // The words above are parsed first, so a malformed one is an `Err` and
     // the cells below never abort; the hash split is then compared on the
     // cell the compiler reads (`chunking::hash_split_enabled`) under either
     // family, not on the word.
-    let (cap, final_poly, hash_split, local) = (
+    let (cap, final_poly, hash_split) = (
         crate::block_whir::b3_base_cap(),
         crate::block_whir::b3_base_final(),
         super::chunking::hash_split_enabled(),
-        crate::block_whir::b3_base_local(),
     );
-    check_format_knobs(cap, final_poly, hash_split, local)
+    check_format_knobs(cap, final_poly, hash_split)
 }
 
 /// A knob's word in this process, through its own refusing parser: unset is
@@ -3562,23 +3544,12 @@ pub(crate) fn check_last_level_knobs(process: LastLevel, named: LastLevel) -> Re
     Ok(())
 }
 
-/// [`check_process_format`] on given values; `local` is the local-lookups
-/// knob's word (`None` unset).
+/// [`check_process_format`] on given values.
 pub(crate) fn check_format_knobs(
     cap: u8,
     final_poly: multilinear::whir_chain::FinalPoly,
     hash_split: bool,
-    local: Option<bool>,
 ) -> Result<(), String> {
-    if local.unwrap_or(crate::block_whir::B3_BASE_LOCAL_DEFAULT)
-        != crate::block_whir::B3_BASE_LOCAL_DEFAULT
-    {
-        return Err(format!(
-            "{} turns local lookups off: the levels verifier checks the pinned \
-                     KECCAK_RND form, its byte lookups argued per group",
-            crate::block_whir::B3_BASE_LOCAL_ENV
-        ));
-    }
     let pinned_cap = crate::block_whir::b3_base_cap_setting(None)?;
     if cap != pinned_cap {
         return Err(format!(
@@ -4553,6 +4524,25 @@ pub fn prove_blake3_block_compression(
         compression.last(),
         stream_wrap,
     )
+}
+
+/// The default block's base as `cli prove` proves it, for `cli prove-base`,
+/// which times that base alone: the default format ([`blake3_block_format`],
+/// installed as the process format), the base's proof options under it and
+/// the production block options.
+pub fn default_block_base() -> Result<
+    (
+        crate::block_whir::BlockFormat,
+        crate::ProofOptions,
+        crate::block_whir::BlockOptions,
+    ),
+    String,
+> {
+    check_default_block_words()?;
+    let format = blake3_block_format()?;
+    ZfFormat::install(format.zf)?;
+    let opts = super::proof::block_base_options_under(&format.zf);
+    Ok((format, opts, crate::block_whir::BlockOptions::production()))
 }
 
 /// The arena pieces level 1's streamed execution lands: the front, then the

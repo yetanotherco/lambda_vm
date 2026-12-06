@@ -494,10 +494,6 @@ fn the_default_block_refuses_the_format_words_it_does_not_read() {
         assert!(words.contains(&knob), "{knob}");
     }
     for word in [
-        "LAMBDA_VM_WHIR_GROUP",
-        "BLOCK_WHIR_MEMORY",
-        "BLOCK_WHIR_PAGE_RUN",
-        "BLOCK_WHIR_ARGUE_PACK",
         "LAMBDA_VM_WHIR_LEAF_QUERY",
         "LAMBDA_VM_B3_BASE_GROUP",
         "LAMBDA_VM_B3_BASE_ROUNDS",
@@ -512,7 +508,6 @@ fn the_default_block_refuses_the_format_words_it_does_not_read() {
     for read in [
         "LAMBDA_VM_B3_BASE_CAP",
         "LAMBDA_VM_B3_BASE_FINAL",
-        "LAMBDA_VM_B3_BASE_LOCAL",
         "LAMBDA_VM_LAST_LEVEL_EVALUATED",
         "LAMBDA_VM_LFM_HASH_SPLIT",
         "LAMBDA_VM_LFM_CAP_MUX",
