@@ -634,8 +634,8 @@ mod tests {
     /// refused without the trusted hash and, with it, reaches the proof check
     /// (here a junk last level, refused for itself); ethrex's 160-byte output
     /// without the hash is refused. `verify`'s entries (version 4,
-    /// version 5 and the 0x83 range file), the two-machine library entry for
-    /// a range file and the one for a replica file.
+    /// version 5 and the 0x83 range file) and the library entry for a replica
+    /// file.
     /// The file's public verifiers: `verify_compression` for any guest (the
     /// proof only) and the three ethrex forms that check the chain
     /// configuration first. The other verifiers stay crate-private.
@@ -666,7 +666,6 @@ mod tests {
 
     #[test]
     fn the_ethrex_entries_check_the_chain_configuration_before_the_proof() {
-        use crate::lfm::cluster_levels::verify_cluster_block_levels_file_with_chain_config;
         use crate::lfm::last_level::ProofCompression;
         use crate::lfm::levels::verify_block_levels_file_with_chain_config;
         use executor::ethrex_output::{ChainConfigHash, KNOWN_CHAINS};
@@ -689,13 +688,6 @@ mod tests {
         };
         let all = |file: &BlockLevelsFile, flag: Option<ChainConfigHash>| {
             let levels = file.verify_ethrex(&[], flag).map(|_| ());
-            let cluster = verify_cluster_block_levels_file_with_chain_config(
-                &[],
-                file.statement.view(),
-                &file.last_level,
-                flag,
-            )
-            .map(|_| ());
             let replica = verify_block_levels_file_with_chain_config(
                 &[],
                 file.statement.view(),
@@ -708,7 +700,7 @@ mod tests {
             let range = file
                 .verify_range_compression_ethrex(&[], level, flag)
                 .map(|_| ());
-            [levels, cluster, replica, one, range]
+            [levels, replica, one, range]
         };
         let (_, _, mainnet) = KNOWN_CHAINS[0];
         let mut doctored = mainnet;

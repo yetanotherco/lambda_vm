@@ -4733,7 +4733,7 @@ pub(super) fn prove_block_levels_format(
 
     #[cfg(not(test))]
     if crate::block_whir::cluster_tcp::range_coordinator_selected() {
-        return Err("range topologies require prove_cluster_block_levels".into());
+        return Err("range topologies require prove_cluster_block_compression_unchecked".into());
     }
     crate::base_only::refuse_recursion()?;
     check_base(&format.zf.base)?;

@@ -113,7 +113,6 @@ pub const WORDS: &[(&str, &str)] = &[
     ("LAMBDA_VM_CLUSTER_PREFIXES_PREBUILT", "cluster: workers prebuild program prefixes"),
     ("LAMBDA_VM_CLUSTER_PREPARED_ON_OWN_CARD", "cluster: prepare on the coordinator's own card"),
     ("LAMBDA_VM_CLUSTER_PREPARED_ROOTS_BESIDE", "cluster: prepared roots beside the build"),
-    ("LAMBDA_VM_CLUSTER_PUBLISH_FIRST", "cluster: publish the file before checking it"),
     ("LAMBDA_VM_CLUSTER_RECEIPT_PREP_BESIDE", "cluster: prepare receipts beside the build"),
     ("LAMBDA_VM_CLUSTER_ROOTS_FROM_BIND", "cluster: take the roots from the bind"),
     ("LAMBDA_VM_CLUSTER_STREAM_JOIN", "cluster: stream the join"),

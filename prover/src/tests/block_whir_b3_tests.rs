@@ -77,12 +77,12 @@ fn the_recursion_entry_points_refuse_a_base_only_process() {
         ),
         (
             cluster,
-            "fn prove_cluster_block_levels_unchecked",
+            "fn prove_cluster_block_compression_unchecked",
             "cluster_tcp::prove_range_levels",
         ),
         (
             cluster,
-            "fn prove_range_levels_reference_unchecked",
+            "fn prove_range_compression_reference_unchecked",
             "range_block_format()",
         ),
     ] {

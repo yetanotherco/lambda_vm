@@ -804,13 +804,12 @@ CLUSTER_ALONE_TESTS := alone_proves_a_small_block_alone_and_the_worker_stands_do
 	alone_splits_a_block_over_its_threshold_at_the_rules_cut \
 	alone_never_stands_down_a_fixed_cut_list
 # The newer opt-in words (the worker's leaf chain at Assign, the prepared
-# roots from Bind, the leaf proof first, publication first, the join's proofs
-# after the fill): each alone on two leaves, then all of them with the cut and
+# roots from Bind, the leaf proof first, the join's proofs after the fill): each alone on two leaves, then all of them with the cut and
 # pieces knobs and the counts at the finish on two and four leaves; the chain's
 # and the roots' own tests, and a worker error beside a chain waiting for
 # Bind's roots.
 CLUSTER_NEWER_WORDS := LAMBDA_VM_CLUSTER_CHAIN_AT_ASSIGN=1 LAMBDA_VM_CLUSTER_ROOTS_FROM_BIND=1 \
-	LAMBDA_VM_CLUSTER_LEAF_PROOF_FIRST=1 LAMBDA_VM_CLUSTER_PUBLISH_FIRST=1 \
+	LAMBDA_VM_CLUSTER_LEAF_PROOF_FIRST=1 \
 	LAMBDA_VM_CLUSTER_JOIN_PROOFS_AFTER_FILL=1
 CLUSTER_NEWER_UNION_TESTS := two_leaf_tcp_matches_one_process_reference \
 	four_leaf_tcp_matches_one_process_reference

@@ -100,16 +100,28 @@ fn two_leaf_program_ids_are_pinned_at_the_production_posture() {
     );
 }
 
-/// The ELF and the runner's published (statement, file) archive.
-fn read_shipped_cluster_file() -> (Vec<u8>, OwnedBlockStatement, Vec<u8>) {
+/// The ELF, and the runner's published 0x83 range file: its statement, its
+/// last-level bytes and its profile.
+fn read_shipped_cluster_file() -> (Vec<u8>, OwnedBlockStatement, Vec<u8>, ProofCompression) {
     let var = |name| std::env::var_os(name).unwrap_or_else(|| panic!("{name} is unset"));
     let elf = std::fs::read(var("LAMBDA_VM_CLUSTER_CHECK_ELF")).unwrap();
     let output = std::fs::read(var("LAMBDA_VM_CLUSTER_CHECK_OUTPUT")).unwrap();
-    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(output.len());
-    aligned.extend_from_slice(&output);
-    let (statement, file) =
-        rkyv::from_bytes::<(OwnedBlockStatement, Vec<u8>), rkyv::rancor::Error>(&aligned).unwrap();
-    (elf, statement, file)
+    let (compression, file) =
+        crate::lfm::levels_file::BlockLevelsFile::from_range_published(&output, None).unwrap();
+    (elf, file.statement, file.last_level, compression)
+}
+
+/// A 0x83 file's leaf map and the bytes after it (its point sets and body).
+fn range_map_and_rest(
+    file: &[u8],
+    compression: ProofCompression,
+    groups: usize,
+) -> (LeafMap, &[u8]) {
+    let body = compression_file_parts(file, compression, CLUSTER_COMPRESSION_FILE_VERSION).unwrap();
+    let mut reader = Reader::new(body);
+    let size = reader.length(groups).unwrap();
+    let map = LeafMap::decode(reader.take(size).unwrap(), groups).unwrap();
+    (map, reader.rest())
 }
 
 /// The file verifies, and the same proof under a map with one group moved
@@ -117,18 +129,15 @@ fn read_shipped_cluster_file() -> (Vec<u8>, OwnedBlockStatement, Vec<u8>) {
 #[test]
 #[ignore = "GPU tier: reads a cluster runner's output named in the environment"]
 fn a_shipped_cluster_file_verifies_and_refuses_a_moved_map() {
-    let (elf, statement, file) = read_shipped_cluster_file();
-    let last = LastLevel::pinned();
+    let (elf, statement, file, compression) = read_shipped_cluster_file();
     let start = std::time::Instant::now();
-    verify_cluster_vm_file(&elf, statement.view(), &file).unwrap();
+    verify_range_compression(&elf, statement.view(), &file, compression).unwrap();
     eprintln!(
         "CLUSTER SHIPPED FILE VERIFY {:.3}s ({} bytes)",
         start.elapsed().as_secs_f64(),
         file.len()
     );
-    let (map, points, wire, body) =
-        cluster_file_parts(&file, last, statement.groups.len()).unwrap();
-    let map = map.expect("a file with several leaves");
+    let (map, rest) = range_map_and_rest(&file, compression, statement.groups.len());
     let leaves = map.partition(statement.groups.len()).unwrap().num_leaves();
     // One group moved to the next leaf over, each leaf's groups still one
     // run: the last leaf's first group to the leaf before it, or that leaf's
@@ -144,182 +153,31 @@ fn a_shipped_cluster_file_verifies_and_refuses_a_moved_map() {
         first_of_last - 1
     };
     let moved = LeafMap::decode(&moved, moved.len()).unwrap();
-    let wire = match wire {
-        0 => WireFormat::Rkyv,
-        1 => WireFormat::Compact,
-        _ => WireFormat::Dedup,
-    };
-    let altered = encode_file(
-        &decode_body(file[6], body).unwrap(),
-        last,
-        wire,
-        Some(&moved),
-        &points,
-    )
-    .unwrap();
+    let mut altered = range_compression_header(compression, &moved);
+    altered.extend_from_slice(rest);
     let start = std::time::Instant::now();
-    let error = verify_cluster_vm_file(&elf, statement.view(), &altered).unwrap_err();
+    let error =
+        verify_range_compression(&elf, statement.view(), &altered, compression).unwrap_err();
     eprintln!(
         "CLUSTER MOVED MAP REFUSED {:.3}s: {leaves} leaves, group {group} moved: {error}",
         start.elapsed().as_secs_f64()
     );
     // Under the moved map each leaf is another program bound to another
-    // statement: refused at a leaf's check, before the join's proof.
-    assert!(error.starts_with("leaf "), "{error}");
+    // statement: refused at a leaf's points or by the final proof.
+    assert!(
+        error.starts_with("range leaf ") || error.contains("the range wrap does not verify"),
+        "{error}"
+    );
 }
 
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "GPU tier: requires a production cluster reference 58 archive and its ELF"]
 fn median_reference_card_artifacts_match_host() {
-    let (elf, statement, file) = read_shipped_cluster_file();
-    let last = LastLevel::pinned();
-    let (map, _, _, _) = cluster_file_parts(&file, last, statement.groups.len()).unwrap();
-    let map = map.expect("two-leaf range reference");
+    let (elf, statement, file, compression) = read_shipped_cluster_file();
+    let (map, _) = range_map_and_rest(&file, compression, statement.groups.len());
     assert_eq!(map.partition.num_leaves(), 2);
     assert_card_artifacts_match_host(&elf, statement.view(), &map);
-}
-
-/// Capability instrument, not a gate: one block cut in ranges, proved through
-/// the range reference's steps in this process under the port's range format
-/// (split memory, FRI rounds, greedy lean tails) and under the range format
-/// (`range_block_format`), with each leaf's and the join's committed cells
-/// (main width × rows over every table), table count and proof bytes, and,
-/// under the range format, the file check's verdict. The block is
-/// `LV_CLFMT_ELF`, `LV_CLFMT_INPUT` and `LV_CLFMT_CUTS` (comma-separated
-/// windows) under the production block options, or the pin test's fixture.
-#[test]
-#[ignore = "capability: the range format's leaf and join cells and proof sizes"]
-fn capability_range_format_cells_and_sizes() {
-    let last = LastLevel::pinned();
-    let (elf, input, cuts, options) = match std::env::var_os("LV_CLFMT_ELF") {
-        Some(path) => {
-            let var = |name| std::env::var_os(name).unwrap_or_else(|| panic!("{name} is unset"));
-            let cuts = var("LV_CLFMT_CUTS")
-                .to_str()
-                .unwrap()
-                .split(',')
-                .map(|cut| cut.parse().unwrap())
-                .collect::<Vec<usize>>();
-            (
-                std::fs::read(path).unwrap(),
-                std::fs::read(var("LV_CLFMT_INPUT")).unwrap(),
-                cuts,
-                crate::block_whir::BlockOptions::production(),
-            )
-        }
-        None => {
-            let mut options = super::super::whir_block_tests::small_block_options();
-            options.window_log2 = Some(2);
-            options.max_rows.cpu = 8;
-            options.drop_streamed_ops = true;
-            (
-                crate::test_utils::asm_elf_bytes("test_commit_split"),
-                vec![0x11],
-                vec![2, 4],
-                options,
-            )
-        }
-    };
-    let cost = |artifacts: &super::super::wlfm::WlfmArtifacts| {
-        let shapes = artifacts.shapes(&artifacts.airs());
-        let cells: u64 = shapes.iter().map(|&(w, h)| (w * h) as u64).sum();
-        (cells, shapes.len())
-    };
-    for (arm, format, greedy) in [
-        // Leaves bound as this tree binds them under both formats.
-        ("old-format", replica_block_format().unwrap(), true),
-        ("range", range_block_format().unwrap(), false),
-    ] {
-        let opts = super::super::proof::block_base_options_under(&format.zf);
-        let start = Instant::now();
-        let (base, prepared, (map, _)) = crate::block_whir::prove_range_reference(
-            &elf,
-            &input,
-            &opts,
-            &format,
-            &options,
-            &cuts,
-            Clock::default(),
-        )
-        .unwrap();
-        let map = map.expect("a range block with several leaves");
-        eprintln!(
-            "CLFMT {arm} base {:.3}s groups={} memory={:?} rounds={:?}",
-            start.elapsed().as_secs_f64(),
-            base.groups.len(),
-            format.memory,
-            format.b3_rounds
-        );
-        let mut plan = cluster_plan(
-            &elf,
-            &opts,
-            &format,
-            base.statement(),
-            Some(&prepared),
-            Some(&map),
-        )
-        .unwrap();
-        plan.greedy_lean_tail = greedy;
-        let mut leaves = Vec::new();
-        for leaf in 0..plan.partition().num_leaves() {
-            let start = Instant::now();
-            let arena = block_leaf_arena(&plan, &base, leaf).unwrap();
-            let (child, proof) = prove_leaf_staged(&plan, leaf, &arena, Clock::default()).unwrap();
-            let (cells, tables) = cost(&child.artifacts);
-            eprintln!(
-                "CLFMT {arm} leaf {leaf} groups={} cells={cells} tables={tables} bytes={} {:.3}s",
-                plan.partition().leaf(leaf).len(),
-                super::super::wire::encode(&proof).len(),
-                start.elapsed().as_secs_f64()
-            );
-            leaves.push((child, proof));
-        }
-        let start = Instant::now();
-        let (children, proofs): (Vec<_>, Vec<_>) = leaves.into_iter().unzip();
-        let program = join_program(&children, &plan.child_layout())
-            .unwrap()
-            .with_greedy_lean_tail(greedy);
-        let level = levels::build_level_bound(
-            program,
-            level_rounds(&plan),
-            false,
-            (LevelStop::DEFAULT, 2),
-            last,
-            Some(cluster_bounds(&plan).unwrap().join),
-        )
-        .unwrap();
-        let (cells, tables) = cost(&level.build.artifacts);
-        let (join, points, _) = prove_built_join(
-            &level,
-            &children,
-            proofs,
-            Clock::default(),
-            JoinFormat::legacy(last),
-        )
-        .unwrap();
-        drop(level);
-        eprintln!(
-            "CLFMT {arm} join cells={cells} tables={tables} bytes={} {:.3}s",
-            super::super::wire::encode(&join).len(),
-            start.elapsed().as_secs_f64()
-        );
-        if arm == "range" {
-            let file = encode_file(&join, last, last_wire().unwrap(), Some(&map), &points).unwrap();
-            let start = Instant::now();
-            let verdict = verify_cluster_vm_file(&elf, base.statement(), &file);
-            eprintln!(
-                "CLFMT {arm} file bytes={} check {:.3}s: {}",
-                file.len(),
-                start.elapsed().as_secs_f64(),
-                match &verdict {
-                    Ok(()) => "ACCEPTED".to_string(),
-                    Err(e) => format!("REFUSED {e}"),
-                }
-            );
-            verdict.unwrap();
-        }
-    }
 }
 
 /// ★ A real block's 0x83 file whose join is digested (a further level

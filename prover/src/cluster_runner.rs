@@ -3,21 +3,21 @@
 //!
 //! `cli prove --topology` publishes each run's proof file at OUTPUT first and
 //! checks it right after, including when a range join uses early leaf
-//! artifacts. Neither OUTPUT nor its marker carries trust. A consumer reads the
-//! `(OwnedBlockStatement, file)` pair, compares the statement with the one it
-//! expects (program, input, outputs), and verifies the file itself:
-//! `verify_cluster_block_levels_file` for a range topology's file (it also
-//! reads a one-leaf file), `verify_block_levels_file_with_chain_config` for a
-//! replica file. Both check the ethrex output's chain configuration hash
-//! against the known networks before the proof (the `_with_chain_config`
-//! forms take a trusted hash for any other chain). `verify_cluster_vm_file`
-//! and `verify_block_levels_file` check the proof alone.
+//! artifacts. Neither OUTPUT nor its marker carries trust. A range topology
+//! publishes a 0x83 range file (a version-5 file when the block ends as one
+//! range); a consumer compares its statement with the one it expects
+//! (program, input, outputs) and verifies it with
+//! `BlockLevelsFile::verify_range_compression_ethrex` (or
+//! `verify_compression_ethrex` for a version-5 file), which checks the ethrex
+//! output's chain configuration hash before the proof. A replica topology
+//! publishes the legacy (statement, file) archive, read by
+//! `verify_block_levels_file_with_chain_config`.
 //! `cli verify FILE ELF --statement STATEMENT` ([`verify`]) checks a published
-//! range file and the statement the consumer expects on the command line with
-//! `verify_cluster_vm_file`: the proof only, for any guest. It applies no
-//! chain configuration policy; its accept line names the chain configuration
-//! the verified output states ([`chain_config_report`]), which an ethrex
-//! block's consumer compares with the configuration it trusts (or runs
+//! file and the statement the consumer expects on the command line: the proof
+//! only, for any guest. It applies no chain configuration policy; its accept
+//! line names the chain configuration the verified output states
+//! ([`chain_config_report`]), which an ethrex block's consumer compares with
+//! the configuration it trusts (or runs
 //! `executor::ethrex_output::EthrexOutput::check_chain_config` on the output).
 //!
 //! When the check refuses run k's file, the runner adds the line
@@ -61,10 +61,8 @@ use crate::{
     lfm::{
         cluster_levels::{
             UncheckedClusterFile, VerifiedClusterFile, check_shipment,
-            prove_cluster_block_compression_unchecked, prove_cluster_block_levels_unchecked,
-            prove_range_compression_reference_unchecked, prove_range_levels_reference_unchecked,
+            prove_cluster_block_compression_unchecked, prove_range_compression_reference_unchecked,
             prove_replica_levels_unchecked, range_block_format, replica_block_format,
-            verify_cluster_vm_file,
         },
         last_level::{ProofCompression, compression_setting},
         levels_file::{BlockLevelsFile, MAX_PUBLISHED_BYTES},
@@ -77,7 +75,7 @@ use crate::{
 pub type RunError = Box<dyn std::error::Error>;
 
 #[cfg(all(test, feature = "test-security"))]
-use crate::lfm::cluster_levels::prove_range_levels_reference;
+use crate::lfm::cluster_levels::prove_range_compression_reference;
 
 #[derive(Clone, Copy)]
 struct ProveSettings {
@@ -236,26 +234,24 @@ fn chain_config_report(public_output: &[u8]) -> (&'static str, String) {
     }
 }
 
-/// `cli verify FILE ELF --statement STATEMENT`: FILE as `cli prove
-/// --topology` publishes it (one archive of the statement and the proof file),
-/// STATEMENT the statement the caller expects in the same encoding (an
-/// archived `OwnedBlockStatement`), or `-` for the statement published with
-/// FILE, whose public output the caller then compares with what it expects
-/// (printed on acceptance). A FILE published for another statement is
-/// refused; then the public range verifier alone decides: a 0x83 file by
-/// `verify_range_compression` under the profile its header names, any other
-/// by `verify_cluster_vm_file`, which reads a range file of one leaf or of
-/// several, and refuses any other file by its version (a default one-machine
-/// file among them) before deriving anything. Both check the proof only, for
-/// any guest: an ethrex block's consumer compares the chain configuration the
-/// accept line reports ([`chain_config_report`]) with the one it trusts.
-/// Returns the statement the file was accepted for.
+/// `cli verify FILE ELF --statement STATEMENT`: FILE a published block proof
+/// (`LVBLOCK3`: a 0x83 range file, or a version-5 file), STATEMENT the
+/// statement the caller expects as an archived `OwnedBlockStatement`, or `-`
+/// for the statement published with FILE, whose public output the caller
+/// then compares with what it expects (printed on acceptance). Any other
+/// FILE is refused before anything is derived, and so is a FILE published
+/// for another statement; then the public verifier alone decides: a 0x83
+/// file by `verify_range_compression`, a version-5 file by
+/// `verify_blake3_block_compression`, each under the profile its header
+/// names. Both check the proof only, for any guest: an ethrex block's
+/// consumer compares the chain configuration the accept line reports
+/// ([`chain_config_report`]) with the one it trusts. Returns the statement
+/// the file was accepted for.
 fn verify_published(
     elf: &[u8],
     statement: &OsStr,
     file: &Path,
 ) -> Result<OwnedBlockStatement, RunError> {
-    type Published = (OwnedBlockStatement, Vec<u8>);
     let mut file_bytes = Vec::new();
     use std::io::Read;
     fs::File::open(file)?
@@ -265,17 +261,15 @@ fn verify_published(
         return Err(format!("the published proof exceeds {MAX_PUBLISHED_BYTES} bytes").into());
     }
     let file = file_bytes;
-    let (published, proof, compression) = if BlockLevelsFile::is_range_published(&file) {
-        let (compression, file) = BlockLevelsFile::from_range_published(&file, None)?;
-        (file.statement, file.last_level, Some(compression))
+    let range = BlockLevelsFile::is_range_published(&file);
+    let (compression, published) = if range {
+        BlockLevelsFile::from_range_published(&file, None)?
     } else if BlockLevelsFile::is_published(&file) {
-        let (compression, file) = BlockLevelsFile::from_published(&file, None)?;
-        (file.statement, file.last_level, Some(compression))
+        BlockLevelsFile::from_published(&file, None)?
     } else {
-        let (statement, proof) =
-            rkyv::from_bytes::<Published, rkyv::rancor::Error>(&aligned(&file))?;
-        (statement, proof, None)
+        return Err("FILE is not a published block proof (no LVBLOCK3 header)".into());
     };
+    let (published, proof) = (published.statement, published.last_level);
     let statement = if statement == OsStr::new("-") {
         published
     } else {
@@ -289,24 +283,20 @@ fn verify_published(
         }
         expected
     };
-    if let Some(compression) = compression {
-        if BlockLevelsFile::is_range_published(&file) {
-            crate::lfm::cluster_levels::verify_range_compression(
-                elf,
-                statement.view(),
-                &proof,
-                compression,
-            )?;
-        } else {
-            crate::lfm::levels::verify_blake3_block_compression(
-                elf,
-                statement.view(),
-                &proof,
-                compression,
-            )?;
-        }
+    if range {
+        crate::lfm::cluster_levels::verify_range_compression(
+            elf,
+            statement.view(),
+            &proof,
+            compression,
+        )?;
     } else {
-        verify_cluster_vm_file(elf, statement.view(), &proof)?;
+        crate::lfm::levels::verify_blake3_block_compression(
+            elf,
+            statement.view(),
+            &proof,
+            compression,
+        )?;
     }
     Ok(statement)
 }
@@ -332,10 +322,9 @@ fn prove_runs(
         let start = Instant::now();
         let fallbacks = local_fallbacks();
         let alone = alone_runs();
+        // `prove` takes a profile exactly when the topology has range cuts.
         let mut shipment = if let Some(compression) = settings.compression {
             prove_cluster_block_compression_unchecked(elf, input, options, topology, compression)?
-        } else if cuts.is_some() {
-            prove_cluster_block_levels_unchecked(elf, input, options, topology)?
         } else {
             prove_replica_levels_unchecked(elf, input, options, Some(topology))?
         };
@@ -379,10 +368,7 @@ fn prove_runs(
                                 compression,
                             )
                         }
-                        (Some(cuts), None) => {
-                            prove_range_levels_reference_unchecked(elf, input, options, cuts)
-                        }
-                        (None, _) => prove_replica_levels_unchecked(elf, input, options, None),
+                        _ => prove_replica_levels_unchecked(elf, input, options, None),
                     }?;
                     let checked = check_replacement(number, output, local)?;
                     checked.into_archive_bytes()
@@ -960,16 +946,24 @@ mod tests {
             let alone = cuts == ALONE_AUTO;
             // Proved alone: the one-range file, the reference with no cut.
             let reference_cuts = if alone { &[][..] } else { cuts };
+            // A range topology publishes at the default profile.
+            let compression = (!cuts.is_empty()).then_some(ProofCompression::DEFAULT);
             let expected = (!crate::security_posture::TEST_POSTURE).then(|| {
-                let reference = if cuts.is_empty() {
-                    check_shipment(
+                let reference = match compression {
+                    None => check_shipment(
                         prove_replica_levels_unchecked(&elf, &[], &options, None).unwrap(),
                     )
-                    .unwrap()
-                } else {
-                    prove_range_levels_reference(&elf, &[], &options, reference_cuts).unwrap()
+                    .unwrap(),
+                    Some(compression) => prove_range_compression_reference(
+                        &elf,
+                        &[],
+                        &options,
+                        reference_cuts,
+                        compression,
+                    )
+                    .unwrap(),
                 };
-                rkyv::to_bytes::<rkyv::rancor::Error>(&reference.into_parts()).unwrap()
+                reference.into_archive_bytes().unwrap()
             });
 
             let reserve = || TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1039,10 +1033,7 @@ mod tests {
                     probe.refuse_replacement = Some(number);
                 }
             });
-            let settings = ProveSettings {
-                runs,
-                compression: None,
-            };
+            let settings = ProveSettings { runs, compression };
             let result = prove_runs(&topology, &elf, &[], &options, settings, &output);
             let probe = PROBE.with_borrow_mut(std::mem::take);
             if result.is_err() {
@@ -1116,7 +1107,7 @@ mod tests {
                 assert_eq!(final_inode, published_inode);
                 assert!(!marker.exists());
             }
-            if cuts.is_empty() || matches!(refusal, Refusal::Shipment(_)) {
+            if cuts.is_empty() {
                 let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
                 aligned.extend_from_slice(&bytes);
                 let (statement, file) = rkyv::from_bytes::<
@@ -1124,11 +1115,9 @@ mod tests {
                     rkyv::rancor::Error,
                 >(&aligned)
                 .unwrap();
-                if cuts.is_empty() {
-                    verify_block_levels_file(&elf, statement.view(), &file).unwrap();
-                } else {
-                    verify_cluster_vm_file(&elf, statement.view(), &file).unwrap();
-                }
+                verify_block_levels_file(&elf, statement.view(), &file).unwrap();
+            } else if matches!(refusal, Refusal::Shipment(_)) {
+                verify_published(&elf, OsStr::new("-"), &output).unwrap();
             }
             fs::remove_dir_all(dir).unwrap();
         }
@@ -1145,39 +1134,26 @@ mod tests {
             compare_runs(&[2], Refusal::None);
         }
 
-        /// Where a range file of several leaves keeps its parts
-        /// (`last_level::cluster_file_parts`' layout: magic, version, format
-        /// code and encoding, the map's length, the map, its 32-byte
-        /// checksum, one points block a leaf, the proof): the map's first
-        /// byte, leaf 0's first point's first coordinate, the proof's first
-        /// byte.
-        fn range_file_parts(file: &[u8]) -> (usize, usize, usize) {
-            let u32_at =
-                |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
-            let (map, len) = (11, u32_at(7));
-            assert!(len > 0, "a file of several leaves");
-            let leaves = usize::from(*file[map..map + len].iter().max().unwrap()) + 1;
-            let mut at = map + len + 32;
-            // Leaf 0's point count, then its first point's coordinate count.
-            let point = at + 4 + 1;
-            for _ in 0..leaves {
-                let points = u32_at(at);
-                at += 4;
-                for _ in 0..points {
-                    // A coordinate count, then three u64 a coordinate.
-                    at += 1 + usize::from(file[at]) * 24;
-                }
-            }
-            (map, point, at)
+        /// Where a published 0x83 file keeps its parts: the leaf map's first
+        /// byte (after the `LVBLOCK3` header, the statement, the last-level
+        /// header and the map's one-byte length), and the final body's
+        /// middle byte.
+        fn range_file_parts(published: &[u8], last_level: &[u8], groups: usize) -> (usize, usize) {
+            assert!(groups < 128, "a one-byte map length");
+            let last = published.len() - last_level.len();
+            (
+                last + crate::lfm::last_level::LAST_FILE_HEADER + 1,
+                published.len() - last_level.len() / 4,
+            )
         }
 
-        /// ★ `cli verify FILE ELF --statement STATEMENT`: the range file of two
-        /// leaves the one-process range prover publishes is accepted, under
-        /// the statement given and under `-` (the statement published with
-        /// it); one byte flipped in its leaf map, in leaf 0's first point or
-        /// in the join's proof is refused, and so is the file under another
-        /// block's statement; a default one-machine file (a replica proof's)
-        /// is refused by its version's name before anything is derived.
+        /// ★ `cli verify FILE ELF --statement STATEMENT`: the 0x83 range file
+        /// of two leaves the one-process range prover publishes is accepted,
+        /// under the statement given and under `-` (the statement published
+        /// with it); one byte flipped in its leaf map or in its final proof is
+        /// refused, and so is the file under another block's statement; a
+        /// replica's legacy archive is refused as not a published file before
+        /// anything is derived.
         #[test]
         #[ignore = "one range proof and one replica proof of the test program"]
         fn verify_accepts_a_published_range_file_and_refuses_each_flipped_part() {
@@ -1193,13 +1169,17 @@ mod tests {
             let replica_options = options.clone();
             options.window_log2 = Some(2);
             options.max_rows.cpu = 8;
-            let range = prove_range_levels_reference(&elf, &[], &options, &[2])
-                .unwrap()
-                .into_parts();
-            let published = rkyv::to_bytes::<rkyv::rancor::Error>(&range)
-                .unwrap()
-                .to_vec();
-            let (statement, file) = range;
+            let range = prove_range_compression_reference(
+                &elf,
+                &[],
+                &options,
+                &[2],
+                ProofCompression::DEFAULT,
+            )
+            .unwrap();
+            let published = range.into_archive_bytes().unwrap();
+            let (_, read) = BlockLevelsFile::from_range_published(&published, None).unwrap();
+            let (statement, file) = (read.statement, read.last_level);
             let statement_path = dir.join("statement");
             fs::write(
                 &statement_path,
@@ -1223,18 +1203,10 @@ mod tests {
                 "{}",
                 accepted_line(&statement.public_output)
             );
-            let (map, point, proof) = range_file_parts(&file);
-            let half = proof + (file.len() - proof) / 2;
-            for (part, at, why) in [
-                ("map", map, "altered leaf map"),
-                ("point", point, "leaf 0"),
-                ("proof", half, ""),
-            ] {
-                let mut flipped = file.clone();
+            let (map, body) = range_file_parts(&published, &file, statement.groups.len());
+            for (part, at, why) in [("map", map, ""), ("proof", body, "")] {
+                let mut flipped = published.clone();
                 flipped[at] ^= 1;
-                let flipped =
-                    rkyv::to_bytes::<rkyv::rancor::Error>(&(statement.view().to_owned(), flipped))
-                        .unwrap();
                 let error = verify(&statement_path, &flipped).expect_err(part);
                 assert!(error.contains(why), "{part}: {error}");
                 println!("VERIFY REFUSED flipped {part}: {error}");
@@ -1243,12 +1215,17 @@ mod tests {
                 prove_replica_levels_unchecked(&elf, &[], &replica_options, None).unwrap();
             let default = rkyv::to_bytes::<rkyv::rancor::Error>(replica.contents()).unwrap();
             let error = verify(Path::new("-"), &default).expect_err("a default file");
-            assert!(
-                error.contains("a default last-level file, not a range file"),
-                "{error}"
-            );
+            assert!(error.contains("not a published block proof"), "{error}");
             println!("VERIFY REFUSED default file: {error}");
-            let error = verify(&statement_path, &default).expect_err("another statement");
+            let mut other = statement.clone();
+            other.public_output.push(0);
+            let other_path = dir.join("other-statement");
+            fs::write(
+                &other_path,
+                rkyv::to_bytes::<rkyv::rancor::Error>(&other).unwrap(),
+            )
+            .unwrap();
+            let error = verify(&other_path, &published).expect_err("another statement");
             assert!(error.contains("published for another statement"), "{error}");
             fs::remove_dir_all(dir).unwrap();
         }
@@ -1493,7 +1470,6 @@ mod tests {
             }
             for word in [
                 "LAMBDA_VM_CLUSTER_LEAF_PROOF_FIRST",
-                "LAMBDA_VM_CLUSTER_PUBLISH_FIRST",
                 "LAMBDA_VM_CLUSTER_JOIN_PROOFS_AFTER_FILL",
                 "LAMBDA_VM_CLUSTER_LEAF_PIECES",
                 "LAMBDA_VM_CLUSTER_OWN_LEAF_PIECES",

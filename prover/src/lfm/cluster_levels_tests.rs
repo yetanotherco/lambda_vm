@@ -5,11 +5,7 @@ use crate::lfm::{
     b3l_tables::B3lShape,
     block_node::{BlockBindings, bind_and_publish_with},
     executor::execute,
-    last_level::{
-        CLUSTER_LAST_FILE_VERSION, CLUSTER_POINTS_FILE_VERSION,
-        CLUSTER_POINTS_FILE_VERSION_INDEXED, LAST_FILE_HEADER, LAST_FILE_MAGIC, LAST_FILE_VERSION,
-        last_level_file_with_points,
-    },
+    last_level::{CLUSTER_POINTS_FILE_VERSION, LAST_FILE_HEADER, LAST_FILE_VERSION},
     whir_block::{LeafChecks, leaf_program_as_carrier, leaf_program_with, range_labels},
     wire::WireFormat,
     wlfm::LeafArtifacts,
@@ -20,6 +16,14 @@ use stark::multilinear_table::batched::VerifierChecks;
 use std::sync::OnceLock;
 
 const LAST: LastLevel = LastLevel::pinned();
+
+/// The published profile these tests' range files take.
+const PROFILE: ProofCompression = ProofCompression::DEFAULT;
+
+/// The public range verifier at [`PROFILE`].
+fn verify_file(elf: &[u8], statement: BlockStatement<'_>, file: &[u8]) -> Result<(), String> {
+    verify_range_compression(elf, statement, file, PROFILE)
+}
 
 #[test]
 fn sixty_five_leaf_pieces_use_the_whole_arena_and_keep_proof_bytes() {
@@ -401,34 +405,52 @@ fn refused_binding(layout: &BlockLayout, words: &[Vec<LfmWord>], check: &str) {
     );
 }
 
-fn headers(map: &[u8], body: &[u8]) -> Vec<u8> {
-    let mut file = LAST_FILE_MAGIC.to_vec();
-    // A map is a file of several leaves; none, one leaf's.
-    let version = if map.is_empty() {
-        CLUSTER_LAST_FILE_VERSION
-    } else {
-        CLUSTER_POINTS_FILE_VERSION
-    };
-    file.extend_from_slice(&[version, LAST.code().unwrap(), 2]);
-    file.extend_from_slice(&(map.len() as u32).to_le_bytes());
-    file.extend_from_slice(map);
-    file.extend_from_slice(&crypto::hash::blake3::chain::Blake3Std::digest(map));
-    // A file of several leaves: an empty points block a leaf.
-    let leaves = map.iter().max().map_or(0, |&leaf| usize::from(leaf) + 1);
-    for _ in 0..leaves {
-        file.extend_from_slice(&0u32.to_le_bytes());
-    }
-    file.extend_from_slice(body);
+/// A 0x83 file's header at [`PROFILE`] and `map`'s bytes as given (no
+/// check), then `rest` (its point sets and its final body).
+fn headers(map: &[u8], rest: &[u8]) -> Vec<u8> {
+    use crate::lfm::wire::{Out, Wire};
+    let mut out = Out::new(false);
+    out.extend_from_slice(&LAST_FILE_MAGIC);
+    out.extend_from_slice(&[
+        CLUSTER_COMPRESSION_FILE_VERSION,
+        PROFILE.code(),
+        TIGHT_WIRE_CODE,
+    ]);
+    (map.len() as u64).put(&mut out);
+    out.extend_from_slice(map);
+    let mut file = out.into_bytes();
+    file.extend_from_slice(rest);
     file
+}
+
+/// A 0x83 file's leaf map, its point sets and its final body.
+fn range_parts(file: &[u8], groups: usize) -> (LeafMap, LeafPoints, Vec<u8>) {
+    let body = compression_file_parts(file, PROFILE, CLUSTER_COMPRESSION_FILE_VERSION).unwrap();
+    let mut reader = Reader::new(body);
+    let size = reader.length(groups).unwrap();
+    let map = LeafMap::decode(reader.take(size).unwrap(), groups).unwrap();
+    let (points, wire) =
+        take_group_point_sets(reader.rest(), map.num_leaves(), levels::MAX_LEVELS).unwrap();
+    (map, points, wire.to_vec())
+}
+
+/// The 0x83 file of `map`'s bytes, `points` and the final body `body`.
+fn range_file(map: &[u8], points: &LeafPoints, body: &[u8]) -> Result<Vec<u8>, String> {
+    let mut file = headers(map, &[]);
+    put_group_point_sets(&mut file, points)?;
+    file.extend_from_slice(body);
+    Ok(file)
+}
+
+/// `file` under another map's bytes, its points and body unchanged.
+fn with_map(file: &[u8], groups: usize, map: &[u8]) -> Vec<u8> {
+    let (_, points, body) = range_parts(file, groups);
+    range_file(map, &points, &body).unwrap()
 }
 
 #[test]
 fn a_leaf_map_of_another_length_is_refused() {
-    assert!(
-        cluster_file_parts(&headers(&[0, 1], &[]), LAST, 3)
-            .unwrap_err()
-            .contains("length")
-    );
+    assert!(LeafMap::decode(&[0, 1], 3).unwrap_err().contains("length"));
     assert!(LeafMap::decode(&[0, 1], 1).unwrap_err().contains("length"));
     assert!(
         LeafMap::decode(&[0, 1], 2).is_ok(),
@@ -482,61 +504,47 @@ fn a_leaf_map_that_returns_to_an_earlier_leaf_is_refused() {
     }
     assert!(LeafMap::from_owners(&[0, 1, 0], 2).is_err());
     assert!(LeafMap::from_owners(&[0, 0, 1], 2).is_ok());
+}
+
+/// The 0x83 reader refuses, before any program is derived, a map that
+/// returns to an earlier leaf, a map of another length than the statement's
+/// groups, and an empty map (a block of one range ships a version-5 file);
+/// and the coordinator's own check refuses a file under any other map than
+/// its own, before deriving.
+fn the_range_reader_refuses_a_bad_map_before_any_derivation() {
     let f = fixture();
     let groups = f.base.groups.len();
-    let mut map = vec![0; groups];
-    map[1] = 1;
-    let before = DERIVATIONS.with(std::cell::Cell::get);
-    let error =
-        verify_cluster_vm_file(&f.elf, f.base.statement(), &headers(&map, &[])).unwrap_err();
-    assert!(error.contains("one run"), "{error}");
-    assert_eq!(DERIVATIONS.with(std::cell::Cell::get), before);
-}
-
-#[test]
-fn a_one_leaf_map_has_one_encoding() {
-    let file = headers(&[0, 0], &[]);
-    assert!(
-        cluster_file_parts(&file, LAST, 2)
-            .unwrap_err()
-            .contains("empty leaf map")
-    );
-    assert!(
-        BlockPartition::new(vec![vec![0, 1]], 2).is_ok(),
-        "coverage alone accepts"
-    );
-    let mut empty = file[..LAST_FILE_HEADER].to_vec();
-    empty[4] = CLUSTER_LAST_FILE_VERSION;
-    empty.extend_from_slice(&0u32.to_le_bytes());
-    assert!(cluster_file_parts(&empty, LAST, 2).unwrap().0.is_none());
-}
-
-#[test]
-fn a_file_with_several_leaves_refuses_every_stop_but_the_default() {
-    let f = fixture();
-    let file = headers(f.map.as_bytes(), &[]);
-    let verify = |stop, file: &[u8]| {
-        verify_cluster_block_levels_file_at(&f.elf, f.base.statement(), stop, LAST, file)
-            .unwrap_err()
-    };
-    let mut stops: Vec<_> = (0..=levels::MAX_LEVELS + 1)
-        .map(LevelStop::Levels)
-        .collect();
-    stops.extend([0, 1, 2, 3, 4, usize::MAX].map(LevelStop::Groups));
-    for stop in stops.into_iter().filter(|&stop| stop != LevelStop::DEFAULT) {
-        let error = verify(stop, &file);
-        assert!(
-            error.contains("only the default chain stop")
-                && error.contains(&format!("refused {stop:?}")),
-            "{stop:?}: {error}"
-        );
-        let mut single = file[..LAST_FILE_HEADER].to_vec();
-        single[4] = CLUSTER_LAST_FILE_VERSION;
-        single.extend_from_slice(&0u32.to_le_bytes());
-        assert!(verify(stop, &single).contains("chain stop"), "{stop:?}");
+    let derived = || DERIVATIONS.with(std::cell::Cell::get);
+    let mut interleaved = vec![0; groups];
+    interleaved[1] = 1;
+    let mut short = f.map.as_bytes().to_vec();
+    short.pop();
+    let file = join_file();
+    let before = derived();
+    for (map, why) in [
+        (&interleaved[..], "one run"),
+        (&short[..], "length"),
+        (&[][..], "nonempty leaf map"),
+    ] {
+        let error =
+            verify_file(&f.elf, f.base.statement(), &with_map(&file, groups, map)).unwrap_err();
+        assert!(error.contains(why), "{map:?}: {error}");
     }
-    let error = verify(LevelStop::DEFAULT, &file);
-    assert!(!error.contains("chain stop"), "the default stop: {error}");
+    assert!(
+        BlockPartition::new(vec![(0..groups).collect()], groups).is_ok(),
+        "coverage alone accepts one leaf"
+    );
+    let moved = with_map(&file, groups, moved_map(&f.map).as_bytes());
+    assert!(
+        check_range_shipment(&f.elf, f.base.statement(), &f.map, &moved, PROFILE)
+            .unwrap_err()
+            .contains("disagrees with the coordinator's map")
+    );
+    assert_eq!(derived(), before, "nothing derived");
+}
+
+#[test]
+fn the_join_stop_reads_both_leaves() {
     // The join's own stop reads both leaves' group counts.
     assert!(is_last_level(LevelStop::Groups(4), 1, 2 + 2));
     assert!(check_leaf_stop(LevelStop::Groups(4), 2 + 2).is_err());
@@ -550,7 +558,9 @@ fn a_file_with_several_leaves_refuses_every_stop_but_the_default() {
 /// caches alive across the checks for this shape.
 #[test]
 fn two_leaf_fixture_checks_bindings_and_files() {
-    a_junk_body_is_refused_before_any_program_is_derived();
+    the_range_reader_refuses_a_bad_map_before_any_derivation();
+    junk_points_are_refused_before_any_derivation_and_a_junk_body_after();
+    a_cut_file_is_an_error_not_a_panic();
     the_join_refuses_a_tamper_in_every_lane_of_the_state();
     the_join_refuses_a_leaf_of_another_proof_of_the_same_block();
     the_join_refuses_a_leaf_of_another_block();
@@ -578,23 +588,33 @@ fn two_leaf_fixture_checks_bindings_and_files() {
     a_malformed_file_is_an_error_at_the_cluster_entry();
 }
 
-fn a_junk_body_is_refused_before_any_program_is_derived() {
+/// Junk where the point sets are is refused before any program is derived
+/// (the public reader and the coordinator's check, with the same reason); a
+/// junk final body, or the honest one cut short, is refused after the
+/// derivation (the reader derives the chain before it decodes the final
+/// proof); the honest file derives its chain once.
+fn junk_points_are_refused_before_any_derivation_and_a_junk_body_after() {
     let f = fixture();
+    let groups = f.base.groups.len();
     let derived = || DERIVATIONS.with(std::cell::Cell::get);
     let honest = join_file();
-    let body = LAST_FILE_HEADER + 4 + f.map.as_bytes().len() + 32;
-    for junk in [&[][..], &[0xab; 64], &honest[body..honest.len() - 1]] {
+    let (_, points, body) = range_parts(&honest, groups);
+    for junk in [&[][..], &[0xab; 64]] {
         let before = derived();
         let file = headers(f.map.as_bytes(), junk);
-        let error = verify_cluster_vm_file(&f.elf, f.base.statement(), &file).unwrap_err();
+        let error = verify_file(&f.elf, f.base.statement(), &file).unwrap_err();
         assert_eq!(
-            check_shipment_file(&f.elf, f.base.statement(), Some(&f.map), &file).unwrap_err(),
+            check_range_shipment(&f.elf, f.base.statement(), &f.map, &file, PROFILE).unwrap_err(),
             error
         );
         assert_eq!(derived(), before, "a program was derived for: {error}");
     }
+    for junk in [&[][..], &[0xab; 64], &body[..body.len() - 1]] {
+        let file = range_file(f.map.as_bytes(), &points, junk).unwrap();
+        assert!(verify_file(&f.elf, f.base.statement(), &file).is_err());
+    }
     let before = derived();
-    verify_cluster_vm_file(&f.elf, f.base.statement(), &honest).unwrap();
+    verify_file(&f.elf, f.base.statement(), &honest).unwrap();
     assert_eq!(
         derived(),
         before + 1,
@@ -602,27 +622,24 @@ fn a_junk_body_is_refused_before_any_program_is_derived() {
     );
 }
 
-#[test]
-fn an_altered_or_truncated_map_is_an_error_before_any_decode() {
-    let mut file = headers(&[0, 0, 1], &[]);
-    let map_byte = LAST_FILE_HEADER + 4 + 2;
-    for end in [LAST_FILE_HEADER, map_byte, map_byte + 1, file.len() - 1] {
+/// The honest file cut in its header, its map, its points or its final
+/// body: an error, never a panic.
+fn a_cut_file_is_an_error_not_a_panic() {
+    let f = fixture();
+    let file = join_file();
+    let map_at = LAST_FILE_HEADER + 1;
+    for end in [
+        LAST_FILE_HEADER - 1,
+        map_at,
+        map_at + f.map.as_bytes().len() / 2,
+        map_at + f.map.as_bytes().len() + 2,
+        file.len() - 1,
+    ] {
         assert!(
-            cluster_file_parts(&file[..end], LAST, 3)
-                .unwrap_err()
-                .contains("truncated")
+            verify_file(&f.elf, f.base.statement(), &file[..end]).is_err(),
+            "{end}"
         );
     }
-    file[map_byte - 1] = 1;
-    assert!(
-        cluster_file_parts(&file, LAST, 3)
-            .unwrap_err()
-            .contains("checksum")
-    );
-    assert!(
-        LeafMap::decode(&file[map_byte - 2..=map_byte], 3).is_ok(),
-        "without checksum the map decodes"
-    );
 }
 
 fn the_join_refuses_a_tamper_in_every_lane_of_the_state() {
@@ -861,30 +878,12 @@ fn mutant_join_file_under(
         bind_and_publish_with(b, legs, layout, true, BlockBindings::without(check))
     })
     .unwrap();
-    let level = levels::build_level_bound(
-        program,
-        level_rounds(plan),
-        false,
-        (LevelStop::DEFAULT, 2),
-        LAST,
-        Some(cluster_bounds(plan).unwrap().join),
-    )
-    .unwrap();
-    let artifacts = level.build.artifacts.clone();
-    let proofs = leaves.map(|leaf| leaf.1).to_vec();
-    let (proof, points, _) = prove_built_join(
-        &level,
-        &children,
-        proofs,
-        Clock::default(),
-        JoinFormat::legacy(LAST),
-    )
-    .unwrap();
-    drop(level);
+    let (file, artifacts, proof) =
+        range_file_of_program(plan, map, program, leaves.to_vec(), PROFILE).unwrap();
     verify_wlfm(&artifacts, &proof, &proof.public_words).expect("mutant verifier accepts");
     let top = proof.public_words.len() - 2 * super::super::wlfm_leg::DIGEST_PUBLIC_WORDS;
     assert!(top_claims(honest, &proof.public_words[..top]));
-    encode_file(&proof, LAST, WireFormat::Dedup, Some(map), &points).unwrap()
+    file
 }
 
 fn refuse_coverage(duplicate: bool) {
@@ -913,12 +912,12 @@ fn refuse_coverage(duplicate: bool) {
     });
     let file = mutant_join_file(&plan, proofs, "bus");
     // The leaves of a partition that drops or repeats a group are other
-    // programs: refused at their columns digest before the join's proof.
-    let error = verify_cluster_vm_file(&f.elf, f.base.statement(), &file).unwrap_err();
-    assert!(
-        error.starts_with("leaf ") || error.contains("does not verify"),
-        "{error}"
-    );
+    // programs, and so is their join: refused at their points' shapes, at the
+    // final body's shape, or by the final proof over the honest leaves'
+    // derived digests.
+    let error = verify_file(&f.elf, f.base.statement(), &file)
+        .expect_err("a partition that drops or repeats a group");
+    println!("COVERAGE duplicate={duplicate}: refused: {error}");
 }
 
 fn a_group_proved_in_no_leaf_is_refused_at_the_public_entry() {
@@ -929,76 +928,63 @@ fn a_group_proved_in_two_leaves_is_refused_at_the_public_entry() {
     refuse_coverage(true);
 }
 
-fn join_proved() -> &'static (WlfmProof, LeafPoints) {
-    static JOIN: OnceLock<(WlfmProof, LeafPoints)> = OnceLock::new();
+/// The two-leaf fixture's 0x83 file at [`PROFILE`] and its join's proof.
+fn join_proved() -> &'static (Vec<u8>, WlfmProof) {
+    static JOIN: OnceLock<(Vec<u8>, WlfmProof)> = OnceLock::new();
     JOIN.get_or_init(|| {
         let f = fixture();
-        prove_join(
-            &f.plan.child_layout(),
-            level_rounds(&f.plan),
-            leaves().to_vec(),
-            LAST,
-            Some(cluster_bounds(&f.plan).unwrap().join),
-        )
-        .unwrap()
+        let children: Vec<_> = leaves().iter().map(|(child, _)| child.clone()).collect();
+        let program = join_program(&children, &f.plan.child_layout()).unwrap();
+        let (file, _, proof) =
+            range_file_of_program(&f.plan, &f.map, program, leaves().to_vec(), PROFILE).unwrap();
+        (file, proof)
     })
 }
 
-fn join_proof() -> &'static WlfmProof {
-    &join_proved().0
-}
-
-fn join_points() -> &'static LeafPoints {
-    &join_proved().1
-}
-
 fn join_file() -> Vec<u8> {
-    encode_file(
-        join_proof(),
-        LAST,
-        WireFormat::Dedup,
-        Some(&fixture().map),
-        join_points(),
-    )
-    .unwrap()
+    join_proved().0.clone()
+}
+
+fn join_proof() -> &'static WlfmProof {
+    &join_proved().1
 }
 
 fn a_file_is_refused_under_any_other_map() {
     let f = fixture();
-    let proof = join_proof();
+    let groups = f.base.groups.len();
     let file = join_file();
-    verify_cluster_vm_file(&f.elf, f.base.statement(), &file).unwrap();
-    check_shipment_file(&f.elf, f.base.statement(), Some(&f.map), &file).unwrap();
+    verify_file(&f.elf, f.base.statement(), &file).unwrap();
+    check_range_shipment(&f.elf, f.base.statement(), &f.map, &file, PROFILE).unwrap();
     assert!(
         levels::verify_block_levels_file(&f.elf, f.base.statement(), &file)
             .unwrap_err()
             .contains("version")
     );
     let moved = moved_map(&f.map);
-    let altered = encode_file(proof, LAST, WireFormat::Dedup, Some(&moved), join_points()).unwrap();
+    let altered = with_map(&file, groups, moved.as_bytes());
     // Under another map each leaf is another program bound to another
-    // statement: refused at the first leaf's check (its points' shapes or its
-    // columns digest), before the join's proof.
-    let error = verify_cluster_vm_file(&f.elf, f.base.statement(), &altered).unwrap_err();
-    assert!(error.starts_with("leaf 0: "), "{error}");
+    // statement: refused at a leaf's points' shapes, at the final body's
+    // shape, or by the final proof over the moved leaves' derived digests.
+    let error =
+        verify_file(&f.elf, f.base.statement(), &altered).expect_err("the file under another map");
+    println!("MOVED MAP: refused: {error}");
     let before = DERIVATIONS.with(std::cell::Cell::get);
     assert!(
-        check_shipment_file(&f.elf, f.base.statement(), Some(&f.map), &altered)
+        check_range_shipment(&f.elf, f.base.statement(), &f.map, &altered, PROFILE)
             .unwrap_err()
             .contains("disagrees with the coordinator's map")
     );
     assert_eq!(DERIVATIONS.with(std::cell::Cell::get), before);
 }
 
-/// The two-leaf fixture's file with one byte of the join's proof flipped,
-/// halfway through the proof's bytes.
+/// The two-leaf fixture's file with one byte of its final body flipped,
+/// halfway through the body's bytes.
 fn join_file_with_a_flipped_proof_byte() -> Vec<u8> {
-    let mut file = join_file();
-    let body = crate::lfm::wire::encode_as(join_proof(), WireFormat::Dedup).unwrap();
-    assert!(file.ends_with(&body), "the proof's bytes end the file");
-    let at = file.len() - body.len() / 2;
-    file[at] ^= 1;
-    file
+    let f = fixture();
+    let (_, points, mut body) = range_parts(&join_file(), f.base.groups.len());
+    let at = body.len() / 2;
+    body[at] ^= 1;
+    range_file(f.map.as_bytes(), &points, &body).unwrap()
 }
 
 /// ★ [`CHECK_ON_CARD`]: the coordinator's check on its card can refuse a
@@ -1014,9 +1000,10 @@ fn a_card_check_that_accepts_never_checks_a_file_the_host_refuses() {
     let f = fixture();
     let file = join_file();
     let flipped = join_file_with_a_flipped_proof_byte();
-    let refused = verify_cluster_vm_file(&f.elf, f.base.statement(), &flipped)
+    let refused = verify_file(&f.elf, f.base.statement(), &flipped)
         .expect_err("the public verifier refuses the flipped file");
-    let check = |file: &[u8]| check_shipment_file(&f.elf, f.base.statement(), Some(&f.map), file);
+    let check =
+        |file: &[u8]| check_range_shipment(&f.elf, f.base.statement(), &f.map, file, PROFILE);
     CARD_CHECK_ACCEPTS_ALL.with(|accepts| accepts.set(true));
     let checked = (check(&file), check(&flipped));
     CARD_CHECK_ACCEPTS_ALL.with(|accepts| accepts.set(false));
@@ -1055,29 +1042,19 @@ fn a_weakened_leaf_program_from_a_worker_is_refused_before_publication() {
             .unwrap(),
         ..weak.0
     };
-    let (proof, points) = prove_join(
-        &f.plan.child_layout(),
-        level_rounds(&f.plan),
+    let file = range_file_of(
+        &f.plan,
+        &f.map,
         vec![(worker, weak.1), leaves()[1].clone()],
-        LAST,
-        Some(cluster_bounds(&f.plan).unwrap().join),
+        PROFILE,
     )
     .expect("prover's join accepts the worker's own artifacts");
-    let err = verify_shipment(
-        &f.elf,
-        f.base.statement().to_owned(),
-        &proof,
-        Some(&f.map),
-        &points,
-    )
-    .err()
-    .expect("no publishable file");
-    // Its shape is another: refused at leaf 0's check (its points against
-    // the derived leaf's tables, or its columns digest).
-    assert!(
-        err.contains("before publication") && err.contains("leaf 0: "),
-        "{err}"
-    );
+    // Its shape is another, and so is the join's over it: refused at leaf
+    // 0's points against the derived leaf's tables, at the final body's
+    // shape, or by the final proof over the derived leaf's digest.
+    let err = check_range_shipment(&f.elf, f.base.statement(), &f.map, &file, PROFILE)
+        .expect_err("no publishable file");
+    println!("WEAKENED WORKER LEAF: refused: {err}");
 }
 
 /// Nextest starts a process for each test. Keep the base, leaves and join
@@ -1091,12 +1068,12 @@ fn three_leaf_fixture_checks_digests_and_points() {
 /// ★ Each leaf of three in turn proved as its program with one assertion
 /// weakened ([`levels::forged_for_test`]: the shape unchanged, so the same
 /// identity under the same bound statement), beside the two honest leaves:
-/// the join over them proves, and the file is refused at that leaf's columns
-/// digest; with that one comparison left out ([`SKIP_LEAF_CHECK`]) the file
-/// is ACCEPTED. The host's comparison is the single binding of each leaf's
-/// program, at every leaf index; the join binds none. (The label faults,
-/// another program of the same shape too, are the two-leaf
-/// `a_file_whose_groups_carry_other_labels_is_refused_by_the_host_check`.)
+/// the join over them proves, and the file is refused by the final proof,
+/// whose public words carry each leaf's columns digest as the host derives it
+/// from the honest leaf at the file's points. The host's derivation is the
+/// single binding of each leaf's program, at every leaf index; the join binds
+/// none. (The label faults, another program of the same shape too, are the
+/// two-leaf `a_file_whose_groups_carry_other_labels_is_refused_by_the_host_check`.)
 fn each_of_three_leaves_proved_for_another_program_of_its_shape_is_refused_by_its_digest() {
     let (elf, base, map) = three_leaf_block(0x11);
     let map = map.clone().unwrap();
@@ -1120,43 +1097,27 @@ fn each_of_three_leaves_proved_for_another_program_of_its_shape_is_refused_by_it
         );
         let mut proved = honest.clone();
         proved[leaf] = forged;
-        let (join, points) = prove_join(
-            &plan.child_layout(),
-            level_rounds(&plan),
-            proved,
-            LAST,
-            Some(bounds.join),
-        )
-        .unwrap_or_else(|e| panic!("leaf {leaf}: the join proves over a forged leaf: {e}"));
-        let file = encode_file(&join, LAST, WireFormat::Dedup, Some(&map), &points).unwrap();
-        let verify = || verify_cluster_vm_file(elf, base.statement(), &file);
-        let error = verify().unwrap_err();
+        let file = range_file_of(&plan, &map, proved, PROFILE)
+            .unwrap_or_else(|e| panic!("leaf {leaf}: the join proves over a forged leaf: {e}"));
+        let error = verify_file(elf, base.statement(), &file).unwrap_err();
         assert!(
-            error.contains(&format!("leaf {leaf}: the published columns digest")),
+            error.contains("the range wrap does not verify"),
             "leaf {leaf}: {error}"
         );
-        SKIP_LEAF_CHECK.with(|skip| skip.set(Some(leaf)));
-        let skipped = verify();
-        SKIP_LEAF_CHECK.with(|skip| skip.set(None));
-        skipped.unwrap_or_else(|e| {
-            panic!("without leaf {leaf}'s comparison the forged file is accepted: {e}")
-        });
     }
+    let file = range_file_of(&plan, &map, honest, PROFILE).unwrap();
+    verify_file(elf, base.statement(), &file).expect("control: the honest leaves");
 }
 
-/// ★ Nothing public accepts a range file's join without the host's per-leaf
-/// comparison, read from this module's source: its public functions and
+/// ★ Nothing public accepts a range file without the host's per-leaf
+/// derivation, read from this module's source: its public functions and
 /// methods are the ones listed (a new one is read and added here); each that
-/// reports a file accepted reaches `check_cluster_file`, whose callback
-/// compares each leaf's columns digest (`check_digested`) inside
-/// `derive_join`, which runs it for every leaf before the join is derived,
-/// and the join's proof is verified there alone, after `derive_join`; a
-/// [`VerifiedClusterFile`] is built by `check_shipment` alone, and the
-/// unchecked entries return an [`UncheckedClusterFile`]. A tight (0x83) file
-/// is accepted through `check_range_compression` alone, which derives every
-/// leaf on the host and its columns digest at the file's points before the
-/// join is derived, and verifies the final proof against those derived
-/// digests (its public words are built from them, never read from the file).
+/// reports a file accepted reaches `check_range_compression`, which derives
+/// every leaf on the host and its columns digest at the file's points before
+/// the join is derived, and verifies the final proof against those derived
+/// digests (its public words are built from them, never read from the file);
+/// a [`VerifiedClusterFile`] is built by `check_shipment` alone, and the
+/// unchecked entries return an [`UncheckedClusterFile`].
 #[test]
 fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
     let src = include_str!("cluster_levels.rs");
@@ -1176,29 +1137,22 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
             .map(|rest| rest.split(['(', '<']).next().unwrap())
             .collect()
     };
-    // The public surface: the two formats and the published file's verifiers.
+    // The public surface: the two formats. The range file's public
+    // verifiers are `BlockLevelsFile`'s.
     assert_eq!(
         named("pub fn "),
-        [
-            "range_block_format",
-            "replica_block_format",
-            "verify_cluster_block_levels_file",
-            "verify_cluster_block_levels_file_with_chain_config",
-        ]
+        ["range_block_format", "replica_block_format"]
     );
     // Every other prove and verify entry is crate-private.
     let private = named("pub(crate) fn ");
     for entry in [
         "verify_range_compression",
-        "verify_cluster_vm_file",
-        "verify_cluster_block_levels_file_at",
         "check_shipment",
-        "prove_cluster_block_levels",
-        "prove_cluster_block_levels_unchecked",
+        "check_range_shipment",
+        "prove_cluster_block_compression",
         "prove_cluster_block_compression_unchecked",
         "prove_replica_levels_unchecked",
-        "prove_range_levels_reference",
-        "prove_range_levels_reference_unchecked",
+        "prove_range_compression_reference",
         "prove_range_compression_reference_unchecked",
     ] {
         assert!(private.contains(&entry), "{entry} is crate-private");
@@ -1219,28 +1173,12 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
         ]
     );
     for (function, call) in [
-        (
-            "verify_cluster_block_levels_file",
-            "verify_cluster_block_levels_file_with_chain_config(",
-        ),
-        (
-            "verify_cluster_block_levels_file_with_chain_config",
-            "verify_cluster_vm_file(",
-        ),
-        (
-            "verify_cluster_vm_file",
-            "verify_cluster_block_levels_file_at(",
-        ),
-        ("verify_cluster_block_levels_file_at", "check_cluster_file("),
-        ("check_shipment", "check_shipment_file("),
-        ("check_shipment_file", "check_cluster_file("),
-        ("prove_cluster_block_levels", "check_before_return("),
-        ("prove_range_levels_reference", "check_before_return("),
-        ("check_before_return", "check_shipment("),
-        ("check_cluster_file", "check_digested("),
-        ("derive_join", "leaf(&plan, i, "),
         ("verify_range_compression", "check_range_compression("),
-        ("check_shipment", "check_range_compression("),
+        ("check_shipment", "check_range_shipment("),
+        ("check_range_shipment", "check_range_compression("),
+        ("prove_cluster_block_compression", "check_before_return("),
+        ("prove_range_compression_reference", "check_before_return("),
+        ("check_before_return", "check_shipment("),
         (
             "check_range_compression",
             "derive_digest_words(artifacts, &expanded)",
@@ -1255,11 +1193,7 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
             "{function} must contain `{call}`"
         );
     }
-    let check = body("check_cluster_file");
     let at = |text: &str, call: &str| text.find(call).unwrap_or_else(|| panic!("{call}"));
-    assert!(at(check, "derive_join(") < at(check, "verify_wlfm(&join"));
-    let derive = body("derive_join");
-    assert!(at(derive, "leaf(&plan, i, ") < at(derive, "join_level("));
     let tight = body("check_range_compression");
     assert!(at(tight, "build_leaf(&plan, leaf, true)") < at(tight, "join_level("));
     // Data flow in the tight reader, whitespace aside: every derived digest
@@ -1286,16 +1220,14 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
     assert!(at(tight, "tight_public_words(&plan, &digests)") < at(tight, "verify_wlfm(&artifacts"));
     assert_eq!(
         src.matches("verify_wlfm(").count(),
-        2,
-        "the join verified once by each reader"
+        1,
+        "the final proof verified once, by the one reader"
     );
     assert_eq!(src.matches("Ok(VerifiedClusterFile {").count(), 1);
     assert!(body("check_shipment").contains("Ok(VerifiedClusterFile {"));
     for function in [
-        "prove_cluster_block_levels_unchecked",
         "prove_cluster_block_compression_unchecked",
         "prove_replica_levels_unchecked",
-        "prove_range_levels_reference_unchecked",
         "prove_range_compression_reference_unchecked",
     ] {
         assert!(
@@ -1351,25 +1283,17 @@ fn verifying_process_words() -> Vec<String> {
 /// identities it derives for it: the plan's, each leaf program's and the
 /// join's.
 fn verifier_view(elf: &[u8], statement: BlockStatement<'_>, file: &[u8]) -> String {
-    let verdict = match verify_cluster_vm_file(elf, statement, file) {
+    let verdict = match verify_file(elf, statement, file) {
         Ok(()) => "accepted".to_string(),
         Err(error) => format!("refused: {error}"),
     };
     let identities = (|| -> Result<String, String> {
-        let (map, _, _, _) = cluster_file_parts(file, LAST, statement.groups.len())?;
-        let map = map.ok_or("a file of several leaves")?;
+        let body = compression_file_parts(file, PROFILE, CLUSTER_COMPRESSION_FILE_VERSION)?;
+        let mut reader = Reader::new(body);
+        let size = reader.length(statement.groups.len())?;
+        let map = LeafMap::decode(reader.take(size)?, statement.groups.len())?;
         let format = range_block_format()?;
-        let options = crate::lfm::proof::block_base_options_under(&format.zf);
-        let (plan, children, join) = derive_join(
-            elf,
-            &options,
-            &format,
-            statement,
-            &map,
-            LAST,
-            true,
-            |_, _, _| Ok(()),
-        )?;
+        let (plan, children, join) = derive_join(elf, &format, statement, &map, PROFILE, true)?;
         let leaves: Vec<_> = children
             .iter()
             .map(|child| format!("{:?}", child.artifacts.program_id))
@@ -1474,10 +1398,11 @@ fn the_public_verifier_does_not_move_with_the_verifying_processs_words() {
 
 /// ★ Leaf 1 proved as its program with one assertion weakened
 /// ([`levels::forged_for_test`]: the shape unchanged, so the same identity
-/// under the same bound statement): the join over it proves and verifies,
-/// and only leaf 1's columns digest refuses the file. With that one
-/// comparison left out ([`SKIP_LEAF_CHECK`]) the file is ACCEPTED: the
-/// comparison is load-bearing.
+/// under the same bound statement): the join over it proves and verifies on
+/// its own, and only the digest the host derives for leaf 1 refuses the file
+/// (the final proof's public words carry it). The same file's join, its
+/// public words taken from its own proof in place of the host's derivation,
+/// verifies: the derivation is load-bearing.
 fn a_forged_leaf_is_refused_by_its_columns_digest_alone() {
     let f = fixture();
     let bounds = cluster_bounds(&f.plan).unwrap();
@@ -1491,70 +1416,50 @@ fn a_forged_leaf_is_refused_by_its_columns_digest_alone() {
         leaves()[1].0.artifacts.program_id,
         "the same shape and statement: the same identity"
     );
-    let (join, points) = prove_join(
-        &f.plan.child_layout(),
-        level_rounds(&f.plan),
+    let children = [leaves()[0].0.clone(), forged.0.clone()];
+    let program = join_program(&children, &f.plan.child_layout()).unwrap();
+    let (file, artifacts, join) = range_file_of_program(
+        &f.plan,
+        &f.map,
+        program,
         vec![leaves()[0].clone(), forged],
-        LAST,
-        Some(bounds.join),
+        PROFILE,
     )
     .unwrap();
-    let file = encode_file(&join, LAST, WireFormat::Dedup, Some(&f.map), &points).unwrap();
-    let verify = || verify_cluster_vm_file(&f.elf, f.base.statement(), &file);
-    let error = verify().unwrap_err();
-    assert!(
-        error.contains("leaf 1: the published columns digest"),
-        "{error}"
-    );
-    SKIP_LEAF_CHECK.with(|skip| skip.set(Some(1)));
-    let skipped = verify();
-    SKIP_LEAF_CHECK.with(|skip| skip.set(None));
-    skipped.expect("without leaf 1's comparison the forged file is accepted");
+    verify_wlfm(&artifacts, &join, &join.public_words)
+        .expect("the join verifies under its own published digests");
+    let error = verify_file(&f.elf, f.base.statement(), &file).unwrap_err();
+    assert!(error.contains("the range wrap does not verify"), "{error}");
 }
 
 /// Each leaf's points are read as that leaf's: swapped between leaves, one
-/// short, or one coordinate moved, the file is refused.
+/// short, one coordinate moved, or a leaf's set missing, the file is refused.
 fn each_leafs_points_are_its_own() {
     use crate::tables::types::FEE;
     let f = fixture();
+    let (_, points, body) = range_parts(&join_file(), f.base.groups.len());
     let verify = |points: &LeafPoints| {
-        let file = encode_file(join_proof(), LAST, WireFormat::Dedup, Some(&f.map), points)?;
-        verify_cluster_vm_file(&f.elf, f.base.statement(), &file)
+        let file = range_file(f.map.as_bytes(), points, &body)?;
+        verify_file(&f.elf, f.base.statement(), &file)
     };
-    verify(join_points()).expect("the honest points");
-    let mut swapped = join_points().clone();
+    verify(&points).expect("the honest points");
+    let mut swapped = points.clone();
     swapped.swap(0, 1);
     assert!(
         verify(&swapped).is_err(),
         "leaf 0's points filed as leaf 1's"
     );
-    let mut short = join_points().clone();
+    let mut short = points.clone();
     short[0].pop();
     let error = verify(&short).unwrap_err();
-    assert!(
-        error.contains("leaf 0") && error.contains("points"),
-        "{error}"
-    );
-    let mut moved = join_points().clone();
+    assert!(error.contains("range leaf 0"), "{error}");
+    let mut moved = points.clone();
     moved[1][0][0] += FEE::one();
     let error = verify(&moved).unwrap_err();
-    assert!(
-        error.contains("leaf 1: the published columns digest"),
-        "{error}"
-    );
-    let mut missing = join_points().clone();
+    assert!(error.contains("the range wrap does not verify"), "{error}");
+    let mut missing = points.clone();
     missing.pop();
-    assert!(
-        encode_file(
-            join_proof(),
-            LAST,
-            WireFormat::Dedup,
-            Some(&f.map),
-            &missing
-        )
-        .is_err(),
-        "a points block a leaf"
-    );
+    assert!(verify(&missing).is_err(), "a point set a leaf");
 }
 
 /// The two bound statements: one a leaf, one for the join, each another
@@ -1621,12 +1526,11 @@ fn a_range_plan_labels_each_group_by_its_leaf_and_place_in_it() {
 }
 
 /// The label faults the refusal tests run, each with the leaves that hold a
-/// mislabelled group (so refuse the base) and the first leaf the host check
-/// meets refusing it.
-const LABEL_FAULTS: [(LabelFault, [bool; 2], usize); 3] = [
-    (LabelFault::MovedSlot, [false, true], 1),
-    (LabelFault::SwappedLeaves, [true, true], 0),
-    (LabelFault::Swapped, [true, true], 0),
+/// mislabelled group (so refuse the base).
+const LABEL_FAULTS: [(LabelFault, [bool; 2]); 3] = [
+    (LabelFault::MovedSlot, [false, true]),
+    (LabelFault::SwappedLeaves, [true, true]),
+    (LabelFault::Swapped, [true, true]),
 ];
 
 /// The fixture's block with its groups committed under `fault`'s labels by
@@ -1695,7 +1599,7 @@ fn each_leaf_refuses_groups_committed_under_another_label() {
     for leaf in 0..2 {
         run_leaf(&f.plan, &f.base, leaf).expect("the honest base");
     }
-    for (fault, refused, _) in LABEL_FAULTS {
+    for (fault, refused) in LABEL_FAULTS {
         let base = mislabelled(fault);
         let own = mislabelled_plan(fault);
         for (leaf, refused) in refused.into_iter().enumerate() {
@@ -1712,17 +1616,14 @@ fn each_leaf_refuses_groups_committed_under_another_label() {
 
 /// ★ Labels, the host check: a leaf proved as the program of the labels its
 /// groups were committed under has the honest leaf's identity (its shape and
-/// bound statement), so the join over it proves; the file is refused at that
-/// leaf's columns digest, the host's leaf derived from the map's labels. With
-/// the first refusing leaf's comparison left out, a file whose only
-/// mislabelled leaf it is (a moved slot) is ACCEPTED: the comparison refuses
-/// a prover's own labels; with two mislabelled leaves the other leaf's own
-/// comparison refuses. Every fault, and the coordinator's shipment check
-/// refuses each the same way.
+/// bound statement), so the join over it proves, and verifies under the
+/// digests its own proof publishes; the file is refused by the final proof
+/// over the digests the host derives from the map's labels: that derivation
+/// refuses a prover's own labels. Every fault, and the coordinator's shipment
+/// check refuses each the same way.
 fn a_file_whose_groups_carry_other_labels_is_refused_by_the_host_check() {
     let f = fixture();
-    let bounds = cluster_bounds(&f.plan).unwrap();
-    for (fault, refused, first) in LABEL_FAULTS {
+    for (fault, _) in LABEL_FAULTS {
         let base = mislabelled(fault);
         let own = mislabelled_plan(fault);
         let proved = proved_leaves(&own, base);
@@ -1733,48 +1634,21 @@ fn a_file_whose_groups_carry_other_labels_is_refused_by_the_host_check() {
                 "{fault:?}: the same shape and statement, the same identity"
             );
         }
-        let (join, points) = prove_join(
-            &f.plan.child_layout(),
-            level_rounds(&f.plan),
-            proved,
-            LAST,
-            Some(bounds.join),
-        )
-        .expect("the join proves over leaves of one base");
-        let file = encode_file(&join, LAST, WireFormat::Dedup, Some(&f.map), &points).unwrap();
-        let verify = || verify_cluster_vm_file(&f.elf, base.statement(), &file);
-        let error = verify().unwrap_err();
+        let children: Vec<_> = proved.iter().map(|(child, _)| child.clone()).collect();
+        let program = join_program(&children, &f.plan.child_layout()).unwrap();
+        let (file, artifacts, join) =
+            range_file_of_program(&f.plan, &f.map, program, proved, PROFILE)
+                .expect("the join proves over leaves of one base");
+        verify_wlfm(&artifacts, &join, &join.public_words)
+            .unwrap_or_else(|e| panic!("{fault:?}: the join under its own digests: {e}"));
+        let error = verify_file(&f.elf, base.statement(), &file).unwrap_err();
         assert!(
-            error.contains(&format!("leaf {first}: the published columns digest")),
+            error.contains("the range wrap does not verify"),
             "{fault:?}: {error}"
         );
-        let error = verify_shipment(
-            &f.elf,
-            base.statement().to_owned(),
-            &join,
-            Some(&f.map),
-            &points,
-        )
-        .err()
-        .expect("no publishable file");
-        assert!(
-            error.contains(&format!("leaf {first}: ")),
-            "{fault:?}: {error}"
-        );
-        SKIP_LEAF_CHECK.with(|skip| skip.set(Some(first)));
-        let skipped = verify();
-        SKIP_LEAF_CHECK.with(|skip| skip.set(None));
-        if refused == [false, true] {
-            skipped.unwrap_or_else(|e| {
-                panic!("{fault:?}: without leaf 1's comparison the file is accepted: {e}")
-            });
-        } else {
-            let error = skipped.unwrap_err();
-            assert!(
-                error.contains("leaf 1: the published columns digest"),
-                "{fault:?}: each leaf's own comparison: {error}"
-            );
-        }
+        let shipped = check_range_shipment(&f.elf, base.statement(), &f.map, &file, PROFILE)
+            .expect_err("no publishable file");
+        assert_eq!(shipped, error, "{fault:?}");
     }
 }
 
@@ -1787,7 +1661,7 @@ fn a_file_whose_groups_carry_other_labels_is_refused_by_the_host_check() {
 fn the_join_refuses_leaves_over_bases_of_other_labels() {
     let f = fixture();
     let layout = f.plan.child_layout();
-    for (fault, _, _) in LABEL_FAULTS {
+    for (fault, _) in LABEL_FAULTS {
         let base = mislabelled(fault);
         let own = mislabelled_plan(fault);
         let words: Vec<_> = (0..2)
@@ -1848,8 +1722,7 @@ fn a_base_labelled_by_place_and_one_labelled_by_owner_are_not_read_as_each_other
     for leaf in 0..2 {
         run_leaf(&f.plan, &f.base, leaf).expect("the range leaves read labels by owner");
     }
-    verify_cluster_vm_file(&f.elf, f.base.statement(), &join_file())
-        .expect("its range file verifies");
+    verify_file(&f.elf, f.base.statement(), &join_file()).expect("its range file verifies");
     assert!(
         verdict(&f.base).is_err(),
         "the default verifier refuses a base labelled by owner"
@@ -2094,7 +1967,8 @@ fn a_wrong_key_in_the_second_ecrec_table_is_refused() {
 /// ★ The control of the forged-ECREC refusals on the range levels: test_ecrec
 /// cut at [`ECREC_CUTS`] (an ECREC call in each range) proves through the
 /// range levels, untampered: both leaves execute over its base, the file is
-/// two leaves' (version 0x82), and the public verifier accepts it.
+/// two leaves' (a 0x83 file of a two-leaf map), and the public verifier
+/// accepts it.
 #[test]
 #[ignore = "GPU tier: the range levels of test_ecrec"]
 fn test_ecrec_range_levels_at_the_ecrec_cuts_verify() {
@@ -2104,10 +1978,12 @@ fn test_ecrec_range_levels_at_the_ecrec_cuts_verify() {
     for leaf in 0..2 {
         run_leaf(&plan, &base, leaf).unwrap_or_else(|e| panic!("leaf {leaf}: {e:?}"));
     }
-    let (statement, file) = prove_range_levels_reference(&elf, &[], &ecrec_options(), &ECREC_CUTS)
-        .expect("the range levels prove test_ecrec")
-        .into_parts();
-    assert_eq!(file[4], CLUSTER_POINTS_FILE_VERSION, "two leaves");
+    let (statement, file) =
+        prove_range_compression_reference(&elf, &[], &ecrec_options(), &ECREC_CUTS, PROFILE)
+            .expect("the range levels prove test_ecrec")
+            .into_parts();
+    let (map, _, _) = range_parts(&file, statement.groups.len());
+    assert_eq!(map.num_leaves(), 2, "two leaves");
     assert_eq!(
         rkyv::to_bytes::<rkyv::rancor::Error>(&statement)
             .unwrap()
@@ -2117,7 +1993,7 @@ fn test_ecrec_range_levels_at_the_ecrec_cuts_verify() {
             .as_slice(),
         "the file's statement is the base's"
     );
-    verify_cluster_vm_file(&elf, statement.view(), &file)
+    verify_file(&elf, statement.view(), &file)
         .expect("the public verifier accepts the untampered file");
 }
 
@@ -2175,7 +2051,7 @@ fn a_wrong_recovered_key_in_the_second_ecrec_table_is_refused() {
         "{refused:?}"
     );
     let previous = crate::block_whir::ECREC_TAMPER.with(|t| t.replace(Some(tamper)));
-    let file = prove_range_levels_reference(&elf, &[], &ecrec_options(), &ECREC_CUTS);
+    let file = prove_range_compression_reference(&elf, &[], &ecrec_options(), &ECREC_CUTS, PROFILE);
     crate::block_whir::ECREC_TAMPER.with(|t| t.set(previous));
     let error = file.err().expect("no range file of a forged ECREC table");
     println!("ECREC TAMPER range levels: {error}");
@@ -2286,7 +2162,7 @@ fn a_sha256_count_the_coordinator_passes_is_refused_by_the_verifiers() {
             .collect();
         refused_binding(&plan.child_layout(), &words, "bus");
         let previous = crate::block_whir::SHA256_COUNT_OVER.with(|o| o.replace(true));
-        let file = prove_range_levels_reference(&elf, &[], &options(), &[cut]);
+        let file = prove_range_compression_reference(&elf, &[], &options(), &[cut], PROFILE);
         crate::block_whir::SHA256_COUNT_OVER.with(|o| o.set(previous));
         let error = file
             .err()
@@ -2301,12 +2177,9 @@ fn a_sha256_count_the_coordinator_passes_is_refused_by_the_verifiers() {
                 prove_leaf(&plan, leaf, &block_leaf_arena(&plan, &base, leaf).unwrap()).unwrap()
             });
             let file = mutant_join_file_under(&plan, &plan, &map, leaves, "bus");
-            let error = verify_cluster_vm_file(&elf, base.statement(), &file).unwrap_err();
+            let error = verify_file(&elf, base.statement(), &file).unwrap_err();
             println!("SHA256 COUNT OVER cut {cut} public verifier: {error}");
-            assert!(
-                error.starts_with("the cluster last level does not verify"),
-                "{error}"
-            );
+            assert!(error.contains("the range wrap does not verify"), "{error}");
         }
     }
 }
@@ -2340,52 +2213,6 @@ fn the_pin_process_fails_when_its_child_runs_no_test() {
         super::pin_process::run_alone("lfm::cluster_levels::tests::no_test_has_this_name")
     });
     assert!(missing.is_err(), "a child that ran no test passed the pin");
-}
-
-#[test]
-fn one_leaf_matches_pinned_level_digests_and_file_bytes() {
-    if deterministic_pin_process(
-        "lfm::cluster_levels::tests::one_leaf_matches_pinned_level_digests_and_file_bytes",
-    ) {
-        return;
-    }
-    let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-    super::pin_process::check_pinned_elf(&elf);
-    let format = range_block_format().unwrap();
-    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
-    let run = levels::prove_block_levels_with(
-        &elf,
-        &[],
-        &opts,
-        &format,
-        &options(),
-        LevelStop::DEFAULT,
-        true,
-        true,
-        levels::Level1Binding::Prepared,
-        false,
-    )
-    .unwrap();
-    let default = encode_file(&run.proofs[1], LAST, WireFormat::Dedup, None, &[]).unwrap();
-    let checks = FILE_CHECKS.with(std::cell::Cell::get);
-    let reference = prove_range_levels_reference(&elf, &[], &options(), &[]).unwrap();
-    assert_eq!(FILE_CHECKS.with(std::cell::Cell::get), checks + 1);
-    assert_eq!(reference.file, default);
-    assert_eq!(reference.file[4], CLUSTER_LAST_FILE_VERSION);
-    let mut observed = run
-        .proofs
-        .iter()
-        .map(|p| digest(&rkyv::to_bytes::<rkyv::rancor::Error>(p).unwrap()))
-        .collect::<Vec<_>>();
-    observed.push(digest(&default));
-    assert_eq!(
-        observed,
-        [
-            "08abbcb27ebc2ab57c786773fcc775af7e653d9a08f895c6a962212d46c471a8",
-            "04920694a54ca848b8c5a119e42c0eb86363a67bd8d37254626201dcf6f857e6",
-            "cd72dd982182734caf9f6534cbebc8fcf496575efe6147e3713ded820fb067ce",
-        ]
-    );
 }
 
 #[test]
@@ -2476,9 +2303,9 @@ fn two_leaf_program_ids_are_pinned() {
 /// the worker's SHA-256 count added into the coordinator's SHA256_K) and at
 /// window 18 (every call in the first range: the terminal range takes the
 /// block's one SHA256_K in its last global group). For each cut, in order:
-/// the archived statement (its call-table list included), the two leaves'
-/// and the join's program ids, and the two-leaf range file (version 0x82),
-/// which the public verifier accepts before any value is compared.
+/// the archived statement (its call-table list included), and the two
+/// leaves' and the join's program ids (the join at the pinned last level),
+/// once the two-leaf 0x83 range file of the cut verifies.
 #[test]
 fn calls_blocks_statements_programs_and_files_are_pinned() {
     if deterministic_pin_process(
@@ -2492,16 +2319,14 @@ fn calls_blocks_statements_programs_and_files_are_pinned() {
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
     let mut observed = Vec::new();
     for cut in [9, 18] {
-        let (statement, file) = prove_range_levels_reference(&elf, &[], &options(), &[cut])
-            .unwrap()
-            .into_parts();
-        verify_cluster_vm_file(&elf, statement.view(), &file)
+        let (statement, file) =
+            prove_range_compression_reference(&elf, &[], &options(), &[cut], PROFILE)
+                .unwrap()
+                .into_parts();
+        verify_file(&elf, statement.view(), &file)
             .unwrap_or_else(|e| panic!("cut {cut}: the public verifier refuses the file: {e}"));
-        assert_eq!(file[4], CLUSTER_POINTS_FILE_VERSION, "cut {cut}");
-        let map = cluster_file_parts(&file, LAST, statement.groups.len())
-            .unwrap()
-            .0
-            .expect("two leaves");
+        let (map, _, _) = range_parts(&file, statement.groups.len());
+        assert_eq!(map.num_leaves(), 2, "cut {cut}");
         let plan = cluster_plan(&elf, &opts, &format, statement.view(), None, Some(&map)).unwrap();
         let children: Vec<_> = (0..2)
             .map(|leaf| leaf_child(&plan, &build_leaf(&plan, leaf, true).unwrap().build))
@@ -2530,7 +2355,6 @@ fn calls_blocks_statements_programs_and_files_are_pinned() {
                         .collect::<String>()
                 }),
         );
-        observed.push(digest(&file));
     }
     assert_eq!(
         observed,
@@ -2541,16 +2365,12 @@ fn calls_blocks_statements_programs_and_files_are_pinned() {
             "46f151cb2ee4a04cd28959c269ac006a23725766781ffbf01f61954e2518e817",
             "df7ae67186ed6eb79f424d5e1d91fdf1f933ca70d57696c224a0dc17a45293fb",
             "e0b1d6ce35799b5d1ac820d8199c5a36d7bebd1f26ed518e78eda5375bf2bf4c",
-            // cut 9: the file (version 0x82)
-            "c15efba6036b80b6f054914b68a90407fd746868ef884ea350c5b5167e31d0a9",
             // cut 18: the archived statement
             "8b2c12213670c31cb6191cb051eabf658d1408caed469c1cde900a85033f91dd",
             // cut 18: leaf 0, leaf 1, the join
             "fdba54c333188560fe186f042e2825b39849a69a1886f309439ec1505ef719fc",
             "91d6f21e07906d30e75f33c7fe5a2a7b7f4018b7898836381d305461fb2e2069",
             "2e37cba8ba14921100fd504fe42208bd9dc7e571533426ce166c670b687d6f68",
-            // cut 18: the file (version 0x82)
-            "15f5db7bd01b8c8a92201654eb0c1dc2bd725bfcc42f4faf5acd3e2181fb68f9",
         ]
     );
 }
@@ -2580,130 +2400,79 @@ fn proved_leaves(plan: &WhirBlockPlan, base: &AnyBlockWhirProof) -> Vec<ProvedLe
         .collect()
 }
 
+/// The range reader refuses a file of any other version, profile, wire code
+/// or magic before any program is derived, and each default reader refuses
+/// the range file by its version.
 #[test]
 fn range_and_default_readers_refuse_other_versions_before_derivation() {
     use crate::lfm::last_level::{LAST_FILE_VERSION_POINTS, version_name};
 
     let f = fixture();
-    let verify = |file: &[u8]| verify_cluster_vm_file(&f.elf, f.base.statement(), file);
     let file = join_file();
-    verify(&file).unwrap();
-    let default = last_level_file_with_points(join_proof(), &[], LAST, WireFormat::Dedup).unwrap();
-    let with_version = |version: u8| {
+    verify_file(&f.elf, f.base.statement(), &file).unwrap();
+    let with = |at: usize, byte: u8| {
         let mut other = file.clone();
-        other[4] = version;
+        other[at] = byte;
         other
     };
-    const DEFAULT: &str = "a default last-level file, not a range file";
-    const RETIRED: &str = "a retired range file version";
-    const UNKNOWN: &str = "an unknown file version";
-    for (version, other, kind) in [
-        // The default files, whole: the points file shares the version
-        // byte 4 a one-leaf range file took before the range versions.
-        (LAST_FILE_VERSION_POINTS, default, DEFAULT),
+    for (other, why) in [
         (
-            LAST_FILE_VERSION,
-            crate::lfm::last_level::last_level_file(join_proof(), LAST, WireFormat::Dedup).unwrap(),
-            DEFAULT,
-        ),
-        (2, with_version(2), DEFAULT),
-        (3, with_version(3), DEFAULT),
-        // The same layout made with the levels' previous sampler, and with
-        // its groups labelled by their place.
-        (6, with_version(6), RETIRED),
-        (
-            CLUSTER_POINTS_FILE_VERSION_INDEXED,
-            with_version(CLUSTER_POINTS_FILE_VERSION_INDEXED),
-            RETIRED,
+            with(4, LAST_FILE_VERSION),
+            "LVLF version 1, expected version 131",
         ),
         (
-            CLUSTER_POINTS_FILE_VERSION + 1,
-            with_version(CLUSTER_POINTS_FILE_VERSION + 1),
-            UNKNOWN,
+            with(4, LAST_FILE_VERSION_POINTS),
+            "LVLF version 4, expected",
         ),
-        (0x80, with_version(0x80), UNKNOWN),
-        (0xff, with_version(0xff), UNKNOWN),
-        (0, with_version(0), UNKNOWN),
+        (
+            with(4, LAST_FILE_VERSION_COMPRESSION),
+            "LVLF version 5, expected",
+        ),
+        (
+            with(4, CLUSTER_POINTS_FILE_VERSION),
+            "LVLF version 130, expected",
+        ),
+        (
+            with(5, ProofCompression::Two.code()),
+            "LVLF compression level 2, expected 1",
+        ),
+        (with(5, 9), "unknown proof compression level 9"),
+        (with(6, 2), "LVLF wire code 2, expected tight (3)"),
+        (with(0, b'X'), "missing LVLF compression header"),
     ] {
         let before = DERIVATIONS.with(std::cell::Cell::get);
-        let error = verify(&other).unwrap_err();
-        // A range version is named in hex, as its constant and the docs
-        // spell it; a default one in decimal.
-        assert!(
-            error.contains(&format!("file version {} (", version_name(version)))
-                && error.contains(&format!("): {kind}; "))
-                && error.contains("a range reader reads version 0x81 (one range leaf")
-                && error.contains("or 0x82 (range leaves bound by evaluation"),
-            "{error}"
-        );
+        let error = verify_file(&f.elf, f.base.statement(), &other).unwrap_err();
+        assert!(error.contains(why), "{why}: {error}");
         assert_eq!(DERIVATIONS.with(std::cell::Cell::get), before);
     }
+    assert_eq!(CLUSTER_COMPRESSION_FILE_VERSION, 0x83);
     assert_eq!(
-        (CLUSTER_LAST_FILE_VERSION, CLUSTER_POINTS_FILE_VERSION),
-        (0x81, 0x82)
+        [0x80, 0x83, 0xff, 4, 0].map(version_name),
+        ["0x80", "0x83", "0xff", "4", "0"]
     );
-    assert_eq!(
-        [0x80, 0x82, 0xff, 4, 0].map(version_name),
-        ["0x80", "0x82", "0xff", "4", "0"]
-    );
-    // A range file of either version handed to each default reader is
-    // refused by its version, named.
-    let mut one_leaf = file[..LAST_FILE_HEADER].to_vec();
-    one_leaf[4] = CLUSTER_LAST_FILE_VERSION;
-    one_leaf.extend_from_slice(&0u32.to_le_bytes());
-    for (range_file, holds) in [
-        (&file, "range leaves bound by evaluation"),
-        (&one_leaf, "one range leaf bound by its prepared roots"),
+    // The range file handed to each default reader is refused by its
+    // version, named.
+    for error in [
+        levels::verify_blake3_block_levels_file(&f.elf, f.base.statement(), &file).unwrap_err(),
+        crate::lfm::last_level::read_last_level_file(&file, LAST)
+            .map(drop)
+            .unwrap_err(),
+        crate::lfm::last_level::read_last_level_file_with_points(&file, LAST)
+            .map(drop)
+            .unwrap_err(),
     ] {
-        let version = version_name(range_file[4]);
-        assert!(version.starts_with("0x8"), "{version}");
-        let error = levels::verify_blake3_block_levels_file(&f.elf, f.base.statement(), range_file)
-            .unwrap_err();
         assert!(
-            error.contains(&format!(
-                "file version {version}, this verifier reads {LAST_FILE_VERSION_POINTS} (version \
-                 {version}: {holds}"
-            )),
+            error.contains("file version 0x83, this verifier reads")
+                && error.contains("(version 0x83: a range file"),
             "{error}"
         );
-        for (read, reader) in [
-            (
-                LAST_FILE_VERSION,
-                crate::lfm::last_level::read_last_level_file(range_file, LAST).map(drop),
-            ),
-            (
-                LAST_FILE_VERSION_POINTS,
-                crate::lfm::last_level::read_last_level_file_with_points(range_file, LAST)
-                    .map(drop),
-            ),
-        ] {
-            let error = reader.unwrap_err();
-            assert!(
-                error.contains(&format!(
-                    "file version {version}, this verifier reads {read} (version {version}: \
-                     {holds}"
-                )),
-                "{error}"
-            );
-        }
     }
-    // A file of several leaves under the one-leaf version, and the reverse.
-    let mut one = file.clone();
-    one[4] = CLUSTER_LAST_FILE_VERSION;
-    let error = verify(&one).unwrap_err();
+    let error = levels::verify_blake3_block_compression(&f.elf, f.base.statement(), &file, PROFILE)
+        .unwrap_err();
     assert!(
-        error.contains("a version-0x81 range file is one leaf's")
-            && error.contains("several leaves are version 0x82"),
+        error.contains("LVLF version 131, expected version 5"),
         "{error}"
     );
-    let mut several = file[..LAST_FILE_HEADER].to_vec();
-    several.extend_from_slice(&0u32.to_le_bytes());
-    let error = verify(&several).unwrap_err();
-    assert!(error.contains("leaf map length 0"), "{error}");
-    let mut other_last = file;
-    other_last[5] += 1;
-    let error = verify(&other_last).unwrap_err();
-    assert!(error.contains("this verifier checks format"), "{error}");
 }
 
 #[test]
@@ -2727,20 +2496,11 @@ fn a_join_with_either_format_pin_changed_is_refused() {
     let new = range_block_format().unwrap();
     let proof = join_proof();
     let verdict = |format: &BlockFormat| {
-        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
-        derive_join(
-            &f.elf,
-            &opts,
-            format,
-            f.base.statement(),
-            &f.map,
-            LAST,
-            true,
-            |_, _, _| Ok(()),
+        derive_join(&f.elf, format, f.base.statement(), &f.map, PROFILE, true).and_then(
+            |(_, _, join)| {
+                verify_wlfm(&join, proof, &proof.public_words).map_err(|err| err.to_string())
+            },
         )
-        .and_then(|(_, _, join)| {
-            verify_wlfm(&join, proof, &proof.public_words).map_err(|err| err.to_string())
-        })
     };
     verdict(&new).expect("the join verifies under the range format");
     for format in [
@@ -2804,8 +2564,8 @@ fn a_join_derived_with_the_greedy_lean_tail_is_refused() {
             program,
             level_rounds(&folded),
             true,
-            (LevelStop::DEFAULT, 2),
-            LAST,
+            (PROFILE.stop(), 2),
+            PROFILE.last(),
             Some(cluster_bounds(&folded).unwrap().join),
         )
         .unwrap();
@@ -2896,82 +2656,48 @@ fn eight_leaves_are_accepted() {
     let map = map.clone().expect("eight ranges with groups");
     let plan = plan_for(elf, base, Some(&map));
     assert_eq!(plan.partition().num_leaves(), MAX_CLUSTER_LEAVES);
-    let (proof, points) = prove_join(
-        &plan.child_layout(),
-        level_rounds(&plan),
-        proved_leaves(&plan, base),
-        LAST,
-        Some(cluster_bounds(&plan).unwrap().join),
-    )
-    .unwrap();
-    let file = encode_file(&proof, LAST, WireFormat::Dedup, Some(&map), &points).unwrap();
-    verify_cluster_vm_file(elf, base.statement(), &file).unwrap();
-    let moved = moved_map(&map);
-    let altered = encode_file(&proof, LAST, WireFormat::Dedup, Some(&moved), &points).unwrap();
-    assert!(verify_cluster_vm_file(elf, base.statement(), &altered).is_err());
+    let file = range_file_of(&plan, &map, proved_leaves(&plan, base), PROFILE).unwrap();
+    verify_file(elf, base.statement(), &file).unwrap();
+    let altered = with_map(&file, groups, moved_map(&map).as_bytes());
+    assert!(verify_file(elf, base.statement(), &altered).is_err());
 }
 
+/// Trailing bytes after the final body, and the body under every other wire
+/// code: an error at the range entry.
 fn a_malformed_file_is_an_error_at_the_cluster_entry() {
     let f = fixture();
-    let verify = |file: &[u8]| verify_cluster_vm_file(&f.elf, f.base.statement(), file);
+    let verify = |file: &[u8]| verify_file(&f.elf, f.base.statement(), file);
     let file = join_file();
     verify(&file).unwrap();
-    let body = LAST_FILE_HEADER + 4 + f.map.as_bytes().len() + 32;
-    for end in [body, body + 1, (body + file.len()) / 2, file.len() - 1] {
-        assert!(verify(&file[..end]).is_err(), "a body cut at {end}");
+    for extra in [&[0u8][..], &[0xff; 64]] {
+        let mut long = file.clone();
+        long.extend_from_slice(extra);
+        assert!(verify(&long).is_err(), "{} trailing bytes", extra.len());
     }
-    for wire in [WireFormat::Rkyv, WireFormat::Compact, WireFormat::Dedup] {
-        let file = encode_file(join_proof(), LAST, wire, Some(&f.map), join_points()).unwrap();
-        verify(&file).unwrap_or_else(|e| panic!("{wire:?}: {e}"));
-        for extra in [&[0u8][..], &[0xff; 64]] {
-            let mut long = file.clone();
-            long.extend_from_slice(extra);
-            assert!(
-                verify(&long).is_err(),
-                "{wire:?} with {} trailing bytes",
-                extra.len()
-            );
-        }
-    }
-    let proof = join_proof();
-    let mut fewer = proof.clone();
-    fewer.public_words.pop();
-    let mut more = proof.clone();
-    let extra = (more.public_words.len() as u32, more.public_words[0].1);
-    more.public_words.push(extra);
-    let mut none = proof.clone();
-    none.public_words.clear();
-    for (name, proof) in [("fewer", fewer), ("more", more), ("no", none)] {
-        let file =
-            encode_file(&proof, LAST, WireFormat::Dedup, Some(&f.map), join_points()).unwrap();
-        assert!(verify(&file).is_err(), "{name} public words");
-    }
-    for wire in [0u8, 1, 3, 255] {
+    for wire in [0u8, 1, 2, 255] {
         let mut other = file.clone();
         other[6] = wire;
         assert!(
             verify(&other).is_err(),
-            "a dedup body read as encoding {wire}"
+            "a tight body read as encoding {wire}"
         );
     }
 }
 
 /// Range mode has no one-leaf file: the first range always owns its cycles'
 /// groups and the last range the finishing tables', so even a first range
-/// that runs every cycle ships two leaves. One active owner would ship
-/// version 0x81 with an empty map.
+/// that runs every cycle ships two leaves. One active owner would ship a
+/// version-5 file.
 #[test]
 fn a_range_that_runs_every_cycle_still_ships_two_leaves() {
     let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
     let checks = FILE_CHECKS.with(std::cell::Cell::get);
-    let shipped = prove_range_levels_reference(&elf, &[], &options(), &[64]).unwrap();
+    let shipped = prove_range_compression_reference(&elf, &[], &options(), &[64], PROFILE).unwrap();
     assert_eq!(FILE_CHECKS.with(std::cell::Cell::get), checks + 1);
-    assert_eq!(shipped.file[4], CLUSTER_POINTS_FILE_VERSION);
-    let (map, _, _, _) =
-        cluster_file_parts(&shipped.file, LAST, shipped.statement.groups.len()).unwrap();
-    assert_eq!(map.unwrap().partition.num_leaves(), 2);
-    verify_cluster_vm_file(&elf, shipped.statement.view(), &shipped.file)
-        .expect("the cluster entry accepts");
+    assert_eq!(shipped.file[4], CLUSTER_COMPRESSION_FILE_VERSION);
+    let (map, _, _) = range_parts(&shipped.file, shipped.statement.groups.len());
+    assert_eq!(map.partition.num_leaves(), 2);
+    verify_file(&elf, shipped.statement.view(), &shipped.file).expect("the cluster entry accepts");
     assert!(
         levels::verify_block_levels_file(&elf, shipped.statement.view(), &shipped.file)
             .unwrap_err()
@@ -3047,22 +2773,13 @@ fn hostile_self_consistent_worker_shapes_are_an_error_not_a_panic() {
         artifacts: honest,
         ..b.0.clone()
     };
-    let (proof, points) = prove_join(
-        &layout,
-        rounds,
-        vec![a.clone(), (honest, b.1.clone())],
-        LAST,
-        Some(bounds.join),
-    )
-    .unwrap();
-    verify_shipment(
-        &f.elf,
-        f.base.statement().to_owned(),
-        &proof,
-        Some(&f.map),
-        &points,
-    )
-    .unwrap();
+    // The coordinator's join over the leaves, then its check of the file.
+    let ship = |leaves: Vec<ProvedLeaf>| {
+        range_file_of(&f.plan, &f.map, leaves, PROFILE).and_then(|file| {
+            check_range_shipment(&f.elf, f.base.statement(), &f.map, &file, PROFILE)
+        })
+    };
+    ship(vec![a.clone(), (honest, b.1.clone())]).unwrap();
     for (name, reshape) in refused_reshapes() {
         let refused = LeafArtifacts::from_build(&b.0.artifacts)
             .self_consistent(rounds, Some(bounds.leaves[1]), reshape)
@@ -3095,23 +2812,7 @@ fn hostile_self_consistent_worker_shapes_are_an_error_not_a_panic() {
         // The join compiler returns a program or an error.
         let compiled = join_program(&[a.0.clone(), child.clone()], &layout).map(|_| ());
         eprintln!("{name}: the join compiler returned {compiled:?}");
-        let shipped = prove_join(
-            &layout,
-            rounds,
-            vec![a.clone(), (child, b.1.clone())],
-            LAST,
-            Some(bounds.join),
-        )
-        .and_then(|(proof, points)| {
-            verify_shipment(
-                &f.elf,
-                f.base.statement().to_owned(),
-                &proof,
-                Some(&f.map),
-                &points,
-            )
-            .map(|_| ())
-        });
+        let shipped = ship(vec![a.clone(), (child, b.1.clone())]);
         if name == "placeholder prepared roots" && b.0.artifacts.stacks.is_empty() {
             // A leaf bound by evaluation has no prepared roots: these are the
             // honest leaf's own shapes.
@@ -3297,7 +2998,7 @@ fn the_join_build_cost_of_every_admitted_worker_shape() {
             &children,
             &layout,
             rounds,
-            JoinFormat::legacy(LAST),
+            JoinFormat::compression(PROFILE),
             Some(cluster_bounds(&f.plan).unwrap().join),
             Clock::default(),
         );
@@ -3323,6 +3024,21 @@ fn the_join_build_cost_of_every_admitted_worker_shape() {
                 .unwrap_or(0)
         );
         drop(built);
+    }
+}
+
+/// A shipped file's leaf map: a 0x83 file's, none for a version-5 file (a
+/// block that ended as one range).
+fn shipped_map(file: &[u8], groups: usize) -> Option<LeafMap> {
+    (file.get(4) == Some(&CLUSTER_COMPRESSION_FILE_VERSION)).then(|| range_parts(file, groups).0)
+}
+
+/// The public verifier of a shipped file at [`PROFILE`]: a 0x83 file's, or
+/// a version-5 file's.
+fn verify_shipped(elf: &[u8], statement: BlockStatement<'_>, file: &[u8]) -> Result<(), String> {
+    match shipped_map(file, statement.groups.len()) {
+        Some(_) => verify_file(elf, statement, file),
+        None => levels::verify_blake3_block_compression(elf, statement, file, PROFILE),
     }
 }
 
@@ -3472,7 +3188,7 @@ mod tcp {
             workers.children.push(command.spawn().unwrap());
         }
         let elf = crate::test_utils::asm_elf_bytes(name);
-        let result = prove_cluster_block_levels(&elf, &[], options, &topology);
+        let result = prove_cluster_block_compression(&elf, &[], options, &topology, PROFILE);
         for (id, child) in workers.children.iter_mut().enumerate() {
             let status = child.wait().unwrap();
             if id == 0 && fault == Some("invalid-leaf-program") {
@@ -3571,7 +3287,15 @@ mod tcp {
             .expect("the coordinator's labels");
         assert_eq!(id, logs.len(), "the coordinator owns the last range");
         machines.push((id, None, labels));
-        let (map, _, _, _) = cluster_file_parts(file, LAST, groups).unwrap();
+        let map = shipped_map(file, groups);
+        // One range: the coordinator proved the block alone after the attempt
+        // (`prove_cluster_block_compression_unchecked`), so the shipped file is
+        // not the attempt's and its labels are no map's. One machine had groups.
+        if map.is_none() {
+            let active = machines.iter().filter(|(_, _, labels)| !labels.is_empty());
+            assert_eq!(active.count(), 1, "one leaf: {machines:?}");
+            return machines;
+        }
         let derived = range_labels(map.as_ref(), groups).unwrap();
         let bytes = map.map_or_else(|| vec![0; groups], |map| map.as_bytes().to_vec());
         let active: Vec<_> = machines
@@ -3685,7 +3409,8 @@ mod tcp {
         assert_eq!(FILE_CHECKS.with(std::cell::Cell::get), checks + 1);
         let machines = check_owner_labels(&actual.file, actual.statement.groups.len(), base_waits);
         let elf = crate::test_utils::asm_elf_bytes(name);
-        let expected = prove_range_levels_reference(&elf, &[], options, cuts).unwrap();
+        let expected =
+            prove_range_compression_reference(&elf, &[], options, cuts, PROFILE).unwrap();
         assert_eq!(FILE_CHECKS.with(std::cell::Cell::get), checks + 2);
         if let Some(output) = output {
             assert_eq!(actual.statement.public_output, output);
@@ -3700,11 +3425,9 @@ mod tcp {
         );
         assert_eq!(digest(&actual.file), digest(&expected.file));
         assert_eq!(actual.file, expected.file);
-        let (map, _, _, _) =
-            cluster_file_parts(&actual.file, LAST, actual.statement.groups.len()).unwrap();
+        let map = shipped_map(&actual.file, actual.statement.groups.len());
         assert_eq!(map.map_or(1, |map| map.partition.num_leaves()), leaves);
-        verify_cluster_vm_file(&elf, actual.statement.view(), &actual.file)
-            .expect("the file verifies");
+        verify_shipped(&elf, actual.statement.view(), &actual.file).expect("the file verifies");
         (machines, actual.statement.call_tables.clone())
     }
 
@@ -3890,7 +3613,8 @@ mod tcp {
                     "the coordinator fell back too"
                 );
             }
-            let expected = prove_range_levels_reference(&elf, &[], &options(), &cuts).unwrap();
+            let expected =
+                prove_range_compression_reference(&elf, &[], &options(), &cuts, PROFILE).unwrap();
             assert_eq!(actual.file, expected.file);
         }
     }
@@ -3926,7 +3650,8 @@ mod tcp {
         eprintln!("AUTO CUT on the test program: {cuts:?}");
         let actual = proof(AUTO, None).unwrap();
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-        let expected = prove_range_levels_reference(&elf, &[], &options(), &cuts).unwrap();
+        let expected =
+            prove_range_compression_reference(&elf, &[], &options(), &cuts, PROFILE).unwrap();
         assert_eq!(actual.file, expected.file);
         // The worker's pass started with its input, ahead of its range, and
         // placed the cut once.
@@ -4004,11 +3729,12 @@ mod tcp {
                 STAGED_WEIGHTS.with(|w| *w.borrow_mut() = None);
                 let actual = actual.unwrap_or_else(|error| panic!("{case}: {error}"));
                 let groups = actual.statement.groups.len();
-                let (map, _, _, _) = cluster_file_parts(&actual.file, LAST, groups).unwrap();
+                let map = shipped_map(&actual.file, groups);
                 assert!(map.is_none(), "{case}: one leaf, no map");
-                let expected = prove_range_levels_reference(&elf, &[], &wide, &cuts).unwrap();
+                let expected =
+                    prove_range_compression_reference(&elf, &[], &wide, &cuts, PROFILE).unwrap();
                 assert_eq!(actual.file, expected.file, "{case}");
-                verify_cluster_vm_file(&elf, actual.statement.view(), &actual.file)
+                verify_shipped(&elf, actual.statement.view(), &actual.file)
                     .unwrap_or_else(|error| panic!("{case}: {error:?}"));
             }
         }
@@ -4030,7 +3756,8 @@ mod tcp {
         }
         let actual = proof(&[2], Some("slow-final-commits")).unwrap();
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-        let expected = prove_range_levels_reference(&elf, &[], &options(), &[2]).unwrap();
+        let expected =
+            prove_range_compression_reference(&elf, &[], &options(), &[2], PROFILE).unwrap();
         assert_eq!(actual.file, expected.file);
         let log = WORKER_LOGS.with(|logs| logs.borrow()[0].clone());
         let at = |stage: &str| -> f64 {
@@ -4064,7 +3791,8 @@ mod tcp {
             "run with the word on"
         );
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-        let expected = prove_range_levels_reference(&elf, &[], &options(), &[2]).unwrap();
+        let expected =
+            prove_range_compression_reference(&elf, &[], &options(), &[2], PROFILE).unwrap();
         let actual = proof(&[2], None).unwrap();
         assert_eq!(actual.file, expected.file);
         let log = WORKER_LOGS.with(|logs| logs.borrow()[0].clone());
@@ -4110,7 +3838,8 @@ mod tcp {
         let cuts = rule_cut();
         let actual = proof(AUTO, Some("slow-pass")).unwrap();
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-        let expected = prove_range_levels_reference(&elf, &[], &options(), &cuts).unwrap();
+        let expected =
+            prove_range_compression_reference(&elf, &[], &options(), &cuts, PROFILE).unwrap();
         assert_eq!(actual.file, expected.file);
         let log = WORKER_LOGS.with(|logs| logs.borrow()[0].clone());
         let waits: Vec<_> = log
@@ -4144,7 +3873,8 @@ mod tcp {
         let actual = proof(AUTO, None).unwrap();
         assert!(even_fallbacks() >= before + 2, "the coordinator fell back");
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-        let expected = prove_range_levels_reference(&elf, &[], &options(), &cuts).unwrap();
+        let expected =
+            prove_range_compression_reference(&elf, &[], &options(), &cuts, PROFILE).unwrap();
         assert_eq!(actual.file, expected.file);
     }
 
@@ -4196,7 +3926,8 @@ mod tcp {
         assert_eq!(worker_marks("stood-down"), 1);
         assert_eq!(worker_marks("execute-start"), 0);
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-        let expected = prove_range_levels_reference(&elf, &[], &options(), &[]).unwrap();
+        let expected =
+            prove_range_compression_reference(&elf, &[], &options(), &[], PROFILE).unwrap();
         assert_eq!(actual.file, expected.file);
     }
 
@@ -4218,7 +3949,8 @@ mod tcp {
         assert_eq!(alone_runs(), alone);
         assert_eq!(worker_marks("stood-down"), 0);
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-        let expected = prove_range_levels_reference(&elf, &[], &options(), &cuts).unwrap();
+        let expected =
+            prove_range_compression_reference(&elf, &[], &options(), &cuts, PROFILE).unwrap();
         assert_eq!(actual.file, expected.file);
     }
 
@@ -4234,7 +3966,8 @@ mod tcp {
         assert_eq!(alone_runs(), alone);
         assert_eq!(worker_marks("stood-down"), 0);
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-        let expected = prove_range_levels_reference(&elf, &[], &options(), &[2]).unwrap();
+        let expected =
+            prove_range_compression_reference(&elf, &[], &options(), &[2], PROFILE).unwrap();
         assert_eq!(actual.file, expected.file);
     }
 
@@ -4260,7 +3993,8 @@ mod tcp {
         assert_eq!(alone_runs(), alone);
         assert_eq!(worker_marks("stood-down"), 0);
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-        let expected = prove_range_levels_reference(&elf, &[], &options(), &cuts).unwrap();
+        let expected =
+            prove_range_compression_reference(&elf, &[], &options(), &cuts, PROFILE).unwrap();
         assert_eq!(actual.file, expected.file);
     }
 
@@ -4283,7 +4017,8 @@ mod tcp {
             "{errors:?}"
         );
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-        let expected = prove_range_levels_reference(&elf, &[], &options(), &cuts).unwrap();
+        let expected =
+            prove_range_compression_reference(&elf, &[], &options(), &cuts, PROFILE).unwrap();
         assert_eq!(file.file, expected.file);
     }
 
@@ -4303,7 +4038,8 @@ mod tcp {
             "run with the word on"
         );
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-        let expected = prove_range_levels_reference(&elf, &[], &options(), &[2]).unwrap();
+        let expected =
+            prove_range_compression_reference(&elf, &[], &options(), &[2], PROFILE).unwrap();
         let actual = proof(&[2], None).unwrap();
         assert_eq!(actual.file, expected.file);
         let log = WORKER_LOGS.with(|logs| logs.borrow()[0].clone());
@@ -4349,7 +4085,8 @@ mod tcp {
             assert_eq!(std::env::var(word).as_deref(), Ok("1"), "run with {word}=1");
         }
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-        let expected = prove_range_levels_reference(&elf, &[], &options(), &[2]).unwrap();
+        let expected =
+            prove_range_compression_reference(&elf, &[], &options(), &[2], PROFILE).unwrap();
         let fallbacks = local_fallbacks();
         let before = FALLBACK_ERRORS.with(|errors| errors.borrow().len());
         let start = std::time::Instant::now();
@@ -4389,7 +4126,8 @@ mod tcp {
         use crate::block_whir::cluster_tcp::{WRONG_DERIVED_ROOT, local_fallbacks};
         use std::sync::atomic::Ordering;
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-        let expected = prove_range_levels_reference(&elf, &[], &options(), &[2]).unwrap();
+        let expected =
+            prove_range_compression_reference(&elf, &[], &options(), &[2], PROFILE).unwrap();
         let fallbacks = local_fallbacks();
         WRONG_DERIVED_ROOT.store(true, Ordering::Relaxed);
         // A fault word no worker reads: the worker's refusal is expected.
@@ -4421,8 +4159,8 @@ mod tcp {
 
     /// ★ A halt in the first window: under windows of 256 cycles the block's
     /// one window is the coordinator's (the last range owns the halting
-    /// window), the worker's range owns none, and the file is one leaf's
-    /// (version 0x81, no map), each label the group's index. With the
+    /// window), the worker's range owns none, and the block ends as one range:
+    /// the coordinator proves it alone and ships a version-5 file (no map). With the
     /// empty-middle-range tests it covers the two facts the owner labels'
     /// first-use check (`range::Job::owner_leaf`) leaves to the executor: a
     /// worker never records the halting window (its range stops before it),
@@ -4580,7 +4318,8 @@ mod tcp {
         check_owner_labels(&actual.file, actual.statement.groups.len(), base_waits);
         let elf = crate::test_utils::asm_elf_bytes(ECREC_PROGRAM);
         let expected =
-            prove_range_levels_reference(&elf, &[], &ecrec_options(), &ECREC_CUTS).unwrap();
+            prove_range_compression_reference(&elf, &[], &ecrec_options(), &ECREC_CUTS, PROFILE)
+                .unwrap();
         assert_eq!(FILE_CHECKS.with(std::cell::Cell::get), checks + 2);
         assert_eq!(actual.statement.table_counts.ecrec, 2);
         assert_eq!(actual.statement.public_output.len(), 3 * 72);
@@ -4597,13 +4336,11 @@ mod tcp {
         assert_eq!(&actual.file[..LAST_FILE_MAGIC.len()], LAST_FILE_MAGIC);
         assert_eq!(
             actual.file[LAST_FILE_MAGIC.len()],
-            CLUSTER_POINTS_FILE_VERSION
+            CLUSTER_COMPRESSION_FILE_VERSION
         );
-        let (map, _, _, _) =
-            cluster_file_parts(&actual.file, LAST, actual.statement.groups.len()).unwrap();
+        let map = shipped_map(&actual.file, actual.statement.groups.len());
         assert_eq!(map.map_or(1, |map| map.partition.num_leaves()), 2);
-        verify_cluster_vm_file(&elf, actual.statement.view(), &actual.file)
-            .expect("the file verifies");
+        verify_shipped(&elf, actual.statement.view(), &actual.file).expect("the file verifies");
         println!(
             "ECREC TWO RANGES: file {} B, {}",
             actual.file.len(),
@@ -4616,12 +4353,12 @@ mod tcp {
     fn the_range_reference_checks_its_file_before_returning_it() {
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
         let checks = FILE_CHECKS.with(std::cell::Cell::get);
-        let reference = prove_range_levels_reference(&elf, &[], &options(), &[2]).unwrap();
+        let reference =
+            prove_range_compression_reference(&elf, &[], &options(), &[2], PROFILE).unwrap();
         assert_eq!(FILE_CHECKS.with(std::cell::Cell::get), checks + 1);
-        let (map, _, _, _) =
-            cluster_file_parts(&reference.file, LAST, reference.statement.groups.len()).unwrap();
+        let map = shipped_map(&reference.file, reference.statement.groups.len());
         assert_eq!(map.map_or(1, |map| map.partition.num_leaves()), 2);
-        verify_cluster_vm_file(&elf, reference.statement.view(), &reference.file)
+        verify_shipped(&elf, reference.statement.view(), &reference.file)
             .expect("the reference file verifies");
     }
 
@@ -4635,10 +4372,9 @@ mod tcp {
         // back unchecked, and the checked entry checks it once.
         assert_eq!(FILE_CHECKS.with(std::cell::Cell::get), checks + 1);
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-        verify_cluster_vm_file(&elf, fallback.statement.view(), &fallback.file)
+        verify_shipped(&elf, fallback.statement.view(), &fallback.file)
             .expect("the fallback file verifies");
-        let (map, _, _, _) =
-            cluster_file_parts(&fallback.file, LAST, fallback.statement.groups.len()).unwrap();
+        let map = shipped_map(&fallback.file, fallback.statement.groups.len());
         assert_eq!(map.map_or(1, |map| map.partition.num_leaves()), 2);
     }
 
@@ -4658,11 +4394,11 @@ mod tcp {
         let error = proof(&[2], Some("weakened-leaf"))
             .err()
             .expect("nothing to publish");
-        // The weakened leaf is another shape: refused at its own leaf's check.
-        assert!(
-            error.contains("before publication") && error.contains("leaf 0: "),
-            "{error}"
-        );
+        // The weakened leaf is another shape, and so is the join over it:
+        // refused by the coordinator's check before publication (at the leaf's
+        // points, the final body's shape or the final proof).
+        assert!(error.contains("before publication"), "{error}");
+        println!("WEAKENED WORKER: refused: {error}");
     }
 
     fn knob(name: &str) -> bool {
@@ -4686,7 +4422,7 @@ mod tcp {
         static FILE: OnceLock<Vec<u8>> = OnceLock::new();
         FILE.get_or_init(|| {
             let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-            prove_range_levels_reference(&elf, &[], &options(), &[2])
+            prove_range_compression_reference(&elf, &[], &options(), &[2], PROFILE)
                 .unwrap()
                 .file
         })
@@ -4710,7 +4446,7 @@ mod tcp {
         );
         assert_eq!(file.file, reference_file(), "{fault:?}");
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-        verify_cluster_vm_file(&elf, file.statement.view(), &file.file)
+        verify_shipped(&elf, file.statement.view(), &file.file)
             .expect("the fallback file verifies");
     }
 

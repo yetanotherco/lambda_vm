@@ -104,8 +104,6 @@ const LEAF_CHECKS_BESIDE_JOIN: &str = "LAMBDA_VM_CLUSTER_LEAF_CHECKS_BESIDE_JOIN
 /// Opt-in (`=1`): deliver the worker proof to the socket and the local
 /// proof to the streamed join before releasing their leaf levels.
 const LEAF_PROOF_FIRST: &str = "LAMBDA_VM_CLUSTER_LEAF_PROOF_FIRST";
-/// Opt-in (`=1`): keep the join level through publication.
-pub(crate) const PUBLISH_FIRST: &str = "LAMBDA_VM_CLUSTER_PUBLISH_FIRST";
 /// Opt-in (`=1`, with leaf pieces): read the proof after the fill when all
 /// of the leaf's pieces landed on their own.
 const JOIN_PROOFS_AFTER_FILL: &str = "LAMBDA_VM_CLUSTER_JOIN_PROOFS_AFTER_FILL";
@@ -290,7 +288,7 @@ struct Endpoint {
 /// The `cli prove --topology` runner publishes each file before checking it, so a
 /// published file may not have been checked yet. Consumers must compare the
 /// file's statement with the one they expect and verify the file themselves
-/// (`verify_cluster_block_levels_file` for a range file,
+/// (`BlockLevelsFile::verify_range_compression_ethrex` for a range file,
 /// `verify_block_levels_file` for a replica file). After a refusal, the
 /// runner adds `run k: <reason>` to `OUTPUT.refused` before anything else,
 /// then makes a fresh local proof regardless of the `fallback` setting; a
@@ -618,10 +616,9 @@ pub(crate) const BUILD_SETTINGS: &[&str] = &[
     ROOTS_FROM_BIND,
     // Optional suffix. Disabled words leave the original Start payload intact.
     LEAF_PROOF_FIRST,
-    PUBLISH_FIRST,
     JOIN_PROOFS_AFTER_FILL,
 ];
-const REQUIRED_BUILD_SETTINGS: usize = BUILD_SETTINGS.len() - 3;
+const REQUIRED_BUILD_SETTINGS: usize = BUILD_SETTINGS.len() - 2;
 
 thread_local! {
     static SETTINGS: RefCell<Option<Arc<[Option<String>]>>> = const { RefCell::new(None) };
@@ -3053,9 +3050,10 @@ fn open_levels(
         coordinator.peers.iter().map(|_| None).collect();
     let mut received_artifacts = vec![None; coordinator.peers.len()];
     let last = LastLevel::pinned();
-    let join_format = coordinator.compression.map_or_else(
-        || cluster_levels::JoinFormat::legacy(last),
-        cluster_levels::JoinFormat::compression,
+    let join_format = cluster_levels::JoinFormat::compression(
+        coordinator
+            .compression
+            .ok_or_else(|| fail("a range join needs a compression profile"))?,
     );
     enum Local {
         Closed(WlfmProof),
@@ -3369,13 +3367,7 @@ fn open_levels(
     })?;
     let with_plan = |result: Result<(WlfmProof, cluster_levels::LeafPoints), String>, plan| {
         result
-            .map(|(proof, points)| {
-                (
-                    proof,
-                    points,
-                    coordinator.compression.map(|_| Box::new(plan)),
-                )
-            })
+            .map(|(proof, points)| (proof, points, Some(Box::new(plan))))
             .map_err(fail)
     };
     let local = match local {
@@ -4953,7 +4945,7 @@ pub(crate) fn prove_range_levels<A>(
     opts: &ProofOptions,
     format: &BlockFormat,
     options: &BlockOptions,
-    compression: Option<ProofCompression>,
+    compression: ProofCompression,
     alone: impl FnOnce(Clock) -> Result<A, String>,
 ) -> Result<RangeRun<A>, String> {
     let cuts = topology
@@ -5056,7 +5048,7 @@ pub(crate) fn prove_range_levels<A>(
                 }
             }
         };
-        coordinator.compression = compression;
+        coordinator.compression = Some(compression);
         let _close = CloseOnDrop(&coordinator.peers);
         let beside = coordinator.start.input_shipped && input_beside();
         let result = std::thread::scope(|scope| {
