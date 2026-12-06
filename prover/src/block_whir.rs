@@ -7044,6 +7044,7 @@ pub enum EarlyFault {
     PublicOutput,
 }
 
+#[cfg(test)]
 std::thread_local! {
     /// A test's [`EarlyFault`] for the proves this thread starts.
     static EARLY_FAULT_FOR_TEST: std::cell::Cell<EarlyFault> =
@@ -7052,9 +7053,18 @@ std::thread_local! {
 
 /// Tests only: the early statement's fault for the proves this thread starts
 /// ([`EarlyFault::None`]: none).
-#[doc(hidden)]
+#[cfg(test)]
 pub fn set_early_fault_for_test(fault: EarlyFault) {
     EARLY_FAULT_FOR_TEST.with(|c| c.set(fault));
+}
+
+/// The early statement's fault a test set for this thread
+/// ([`set_early_fault_for_test`]); outside tests, none.
+fn early_fault() -> EarlyFault {
+    #[cfg(test)]
+    return EARLY_FAULT_FOR_TEST.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    EarlyFault::None
 }
 
 /// The streamed chunks as the packer placed them, in order: each one's table,
@@ -9435,7 +9445,7 @@ fn prove_streamed_on_host<'a>(
         let early_to = early_statement_to
             .filter(|_| matches!(pass, cluster::Pass::Local) && options.layout_workers != 0);
         let early_on = early_to.is_some();
-        let early_fault = EARLY_FAULT_FOR_TEST.with(std::cell::Cell::get);
+        let early_fault = early_fault();
         let (early_streamed_tx, early_streamed_rx) = match early_on {
             true => {
                 let (t, r) = std::sync::mpsc::sync_channel::<EarlyStreamed>(1);
