@@ -364,36 +364,6 @@ pub fn digest_halves(b: &mut LfmBuilder, d: WrapDigest) -> [Felt; DIGEST_HALVES]
     core::array::from_fn(|h| if h < 4 { lo[h] } else { hi[h - 4] })
 }
 
-/// The Merkle LEAF hash of a row pair, in the production commitment layout.
-///
-/// `values` is `evaluations ‖ evaluations_sym` — the two bit-reversed rows the
-/// leaf covers, each written column by column. Every element is a base field
-/// element rendered as its canonical `u64` in BIG-endian bytes
-/// (`FieldElement<GoldilocksField>::stream_bytes`), so each costs one
-/// [`super::transcript_replay::felt_be_halves`]: one `LFM_BITDEC` row and 64
-/// `LFM_BALU` rows. The hash itself is `keccak256` over `8 · values.len()`
-/// bytes.
-///
-/// ## The byteswapping is NOT what this costs — measured, against expectation
-///
-/// A `c`-column table gives `2c` elements, so `2c` decompositions and `128c`
-/// ALU rows against only `⌈(16c + 1) / 136⌉` permutations. On row counts the
-/// byteswapping looks overwhelming, which is what the R1f handoff predicted.
-/// That reading is wrong: rows of different chips are not comparable units. An
-/// `LFM_BALU` row carries 4 non-preprocessed columns, while one permutation
-/// expands into 24 `KECCAK_RND` rounds of 1480 columns — so in main-trace cells
-/// a permutation costs 113 byteswaps, and the hash term dominates at every
-/// table width. `machine_tests::keccak_merkle_opening_cost` measures it and
-/// asserts the inequality holds.
-///
-/// The swap is real work regardless, and it is not avoidable by pre-swapping in
-/// the arena: the same opened values are consumed as FIELD ELEMENTS by the FRI
-/// algebra and as BYTES by this hash, so something has to connect the two
-/// representations, and only the machine can do it in a way the proof binds.
-pub fn keccak_leaf_hash(b: &mut LfmBuilder, values: &[Felt]) -> KeccakDigest {
-    WrapHash::Keccak.leaf_hash(b, values)
-}
-
 /// The byte stream a Merkle LEAF hashes, and the shape it covers.
 ///
 /// Split out of [`WrapHash::leaf_hash`] so the group's boundary is explicit
@@ -419,54 +389,6 @@ pub fn leaf_stream(b: &mut LfmBuilder, values: &[Felt]) -> (Vec<Felt>, usize) {
     (stream, len_bytes)
 }
 
-/// Walk one Merkle authentication path under the PRODUCTION hash.
-///
-/// This is the keccak counterpart of [`merkle_walk`], and the two are not
-/// interchangeable: `merkle_walk` compresses with `LFM_HASH`/`TestPermutation`,
-/// the deliberately non-cryptographic Milestone-C placeholder, so it can only
-/// ever authenticate the Milestone-C fixture tree. Production trees are keccak
-/// throughout, and this is the walk that authenticates them.
-///
-/// `bits` are the leaf index low-to-high, level 0 first; `bit = 0` means the
-/// current node is the LEFT child, matching `verify_merkle_path_from_leaf_hash`
-/// (`index % 2 == 0 ⇒ hash(current, sibling)`).
-///
-/// ## The parent step
-///
-/// `hash_new_parent(l, r) = keccak(l ‖ r)` — 64 bytes, no domain separation and
-/// no ordering flag, so the ordering is carried entirely by the index bit. 64
-/// bytes sits inside one 136-byte rate block, so a level is exactly ONE
-/// permutation. Per level the machine pays two `Select`s (a digest is two words
-/// and both must swap on the same bit), four `Unpack`s and that permutation.
-pub fn keccak_merkle_walk(
-    b: &mut LfmBuilder,
-    leaf: KeccakDigest,
-    bits: &[Bit],
-    siblings: &[KeccakDigest],
-) -> KeccakDigest {
-    WrapHash::Keccak.merkle_walk(b, leaf, bits, siblings)
-}
-
-/// The production Merkle PARENT hash: `keccak(left ‖ right)`.
-///
-/// `hash_new_parent` streams the two 32-byte nodes into one digest with no
-/// domain separation and no ordering flag, so 64 bytes sit inside a single
-/// 136-byte rate block and a parent is exactly ONE permutation.
-///
-/// This is the step [`keccak_merkle_walk`] performs once per level after its
-/// `Select`, and the step a whole-tree build performs once per internal node
-/// with no `Select` at all — a tree's child ORDER is known when the program is
-/// emitted, so there is no bit to swap on. Keeping the two callers on one
-/// primitive is what makes "the walk and the build hash the same way" a
-/// property of the code rather than of a comment.
-pub fn keccak_hash_pair(
-    b: &mut LfmBuilder,
-    left: KeccakDigest,
-    right: KeccakDigest,
-) -> KeccakDigest {
-    WrapHash::Keccak.hash_pair(b, left, right)
-}
-
 /// The 16 halves a BYTE-hash Merkle PARENT hashes: `left ‖ right`, 64 bytes.
 ///
 /// ⛔ **Byte arms only, and this doc used to say "hash-agnostic".** It is
@@ -487,28 +409,6 @@ fn parent_stream(b: &mut LfmBuilder, left: WrapDigest, right: WrapDigest) -> Vec
     stream.extend(left_halves);
     stream.extend(right_halves);
     stream
-}
-
-/// Build a whole Merkle TREE bottom-up and return its root.
-///
-/// The counterpart of [`keccak_merkle_walk`]: the walk authenticates ONE leaf
-/// against a root it is given, this CONSTRUCTS the root from every leaf. A
-/// derivation needs the second — there is no root to authenticate against,
-/// producing it is the point.
-///
-/// Cost is `leaves − 1` permutations on top of the leaves' own, so a tree over
-/// `L` leaves is `2L − 1` permutations in total.
-///
-/// ## Power-of-two leaves
-///
-/// `MerkleTree::build_from_hashed_leaves` runs `complete_until_power_of_two`
-/// first, which pads by REPEATING the last leaf. This asserts a power of two
-/// instead of emitting that padding: leaf counts here are shape (an LDE row
-/// count over `ROWS_PER_LEAF`), so a non-power-of-two is a caller bug rather
-/// than a case to handle, and emitting duplicate-leaf padding no production
-/// commitment can reach would be dead program text.
-pub fn keccak_merkle_tree_root(b: &mut LfmBuilder, leaves: &[KeccakDigest]) -> KeccakDigest {
-    WrapHash::Keccak.merkle_tree_root(b, leaves)
 }
 
 // ===================== the wrap's commitment hash =====================
@@ -933,17 +833,6 @@ pub fn keccak256(b: &mut LfmBuilder, stream: &[Felt], len_bytes: usize) -> [Cell
     [state[0], state[1]]
 }
 
-/// `keccak256`, additionally returning the byte-REVERSED digest — the value the
-/// production `DefaultTranscript::sample()` both returns as the challenge and
-/// re-absorbs as the next segment's prefix.
-///
-/// `sample()` is byte-for-byte identical before and after #841, so this is
-/// independent of which transcript revision the caller targets.
-pub fn keccak256_rev(b: &mut LfmBuilder, stream: &[Felt], len_bytes: usize) -> [Cell; 2] {
-    let (_, rev) = keccak256_absorb_all(b, stream, len_bytes, true);
-    rev.expect("requested")
-}
-
 /// `keccak256` returning BOTH digests — plain and byte-reversed — off the one
 /// keccak row that produces them.
 ///
@@ -990,15 +879,6 @@ pub fn bits_to_felt(b: &mut LfmBuilder, bits: &[Bit]) -> Felt {
 /// [`blake3_absorb_all`].
 pub fn blake3_256(b: &mut LfmBuilder, stream: &[Felt], len_bytes: usize) -> Blake3Digest {
     blake3_absorb_all(b, stream, len_bytes, false).0
-}
-
-/// [`blake3_256`], returning the byte-REVERSED digest instead — the value the
-/// production `DefaultTranscript::sample()` both returns as the challenge and
-/// re-absorbs as the next segment's prefix.
-pub fn blake3_256_rev(b: &mut LfmBuilder, stream: &[Felt], len_bytes: usize) -> [Cell; 2] {
-    blake3_absorb_all(b, stream, len_bytes, true)
-        .1
-        .expect("requested")
 }
 
 /// `Blake3Std` over `prefix ‖ rest`, where the `skip` 64-byte blocks of

@@ -86,11 +86,6 @@ impl RootCells {
         self.lanes.iter().flatten().copied().collect()
     }
 
-    /// [`RootCells::absorb`] where the segment cursor is not 4-byte aligned.
-    pub fn absorb_misaligned(&self, b: &mut LfmBuilder, t: &mut TranscriptReplay) {
-        t.append_root_cells_misaligned(b, self.digest.cells());
-    }
-
     /// Intern roots that depend only on proof options, such as BITWISE and KECCAK_RC. A per-proof
     /// root in program text would change program identity with each proof.
     pub fn constant(b: &mut LfmBuilder, root: &[u8; 4 * 4 * DIGEST_WORDS]) -> Self {

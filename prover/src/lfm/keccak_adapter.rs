@@ -55,21 +55,15 @@
 //! uniqueness, so a prover cannot choose them at all.
 
 use stark::lookup::{BusInteraction, BusValue, Multiplicity, Packing};
-use stark::trace::TraceTable;
 
 use crate::tables::bitwise::{BitwiseOperation, BitwiseOperationType};
 use crate::tables::keccak_rnd::{KeccakRndForm, KeccakRoundOperation};
 use crate::tables::trace_builder::emit_keccak_rnd_rounds;
 use crate::tables::types::BusId;
-use crate::tables::types::{
-    FE, GoldilocksExtension, GoldilocksField, VmTable, dword_wl, zeroed_fe_vec,
-};
+use crate::tables::types::FE;
 
 use super::layout;
 use super::word::LfmWord;
-
-type F = GoldilocksField;
-type E = GoldilocksExtension;
 
 /// Column layout: `[TAG_LO, TAG_HI, IN[200], OUT[200], MU]`.
 pub mod cols {
@@ -169,34 +163,6 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
     }
 
     interactions
-}
-
-/// One row per permutation; padding rows are all-zero (so `MU = 0` and they
-/// send nothing).
-pub fn generate_adapter_trace(ops: &[KeccakAdapterOperation]) -> TraceTable<F, E> {
-    let n_rows = ops.len().next_power_of_two().max(4);
-    let mut trace = TraceTable::new_main(
-        zeroed_fe_vec(n_rows * cols::NUM_COLUMNS),
-        cols::NUM_COLUMNS,
-        1,
-    );
-    let table = &mut trace.main_table;
-
-    for (row, op) in ops.iter().enumerate() {
-        let [lo, hi] = dword_wl(op.tag);
-        table.set_fe(row, cols::TAG_LO, lo);
-        table.set_fe(row, cols::TAG_HI, hi);
-
-        let output = permute(op.input);
-        for (lane, (&in_lane, &out_lane)) in op.input.iter().zip(output.iter()).enumerate() {
-            table.set_dword_bl(row, cols::IN + lane * 8, in_lane);
-            table.set_dword_bl(row, cols::OUT + lane * 8, out_lane);
-        }
-
-        table.set_fe(row, cols::MU, FE::one());
-    }
-
-    trace
 }
 
 /// `keccak-f[1600]` as the VM defines it — the same primitive the production

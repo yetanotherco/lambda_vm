@@ -36,7 +36,6 @@ use super::whir_transcript::{
     COORDINATES_PER_EXT, SpongeEntry, SpongeSchedule, WhirTranscript, absorb_unpack_rows,
     sample_ext_rows,
 };
-use super::word::{LfmWord, ext_word};
 
 /// Use the caller's shared `γ` powers as column weights. They must come from the challenge drawn
 /// after the column-value absorbs.
@@ -495,19 +494,6 @@ impl StackedCost {
 
     pub fn schedule(&self) -> &SpongeSchedule {
         &self.schedule
-    }
-
-    /// ★ The `LFM_CONST` words this leg OWNS: `FEE::one()`, ONE row for the
-    /// whole program. [`emit_challenge_powers`] seeds its accumulator with it,
-    /// [`emit_weight_at`] reaches for it for `1 − at_j` and for a full-height
-    /// column's empty indicator, and every chain's `emit_verify_weighted`
-    /// interns it as its `one`; the pool is keyed on the canonical word
-    /// (`builder.rs:170-181`), so they are one row between them.
-    ///
-    /// The chains' OTHER constants are not named here, for the same reason
-    /// `chain_rows` does not name them.
-    pub fn own_constants(&self) -> Vec<LfmWord> {
-        vec![ext_word(&FEE::one())]
     }
 }
 

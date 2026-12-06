@@ -100,15 +100,6 @@ pub fn commit_columns(columns: &[Vec<FE>], options: &ProofOptions) -> Commitment
     commit_lde_columns(&lde_columns(columns, options))
 }
 
-/// [`commit_columns`] under an explicit leaf layout.
-pub fn commit_columns_with(
-    columns: &[Vec<FE>],
-    options: &ProofOptions,
-    layout: LeafLayout,
-) -> Commitment {
-    commit_lde_columns_with(&lde_columns(columns, options), layout)
-}
-
 /// A [`ColumnGroup`]'s data, column-major (the commit pipeline's input shape).
 ///
 /// A strided gather: the group is row-major, so column `c` is read with stride
@@ -127,34 +118,7 @@ pub fn group_columns(group: &ColumnGroup) -> Vec<Vec<FE>> {
     }
 }
 
-/// The largest device working set any artifact commit has asked for in this
-/// process, in bytes. Zero when nothing has gone to the card.
-///
-/// ⓘ This is the ADMISSION's own accounting (`stark::device_set`), term by term:
-/// one LDE buffer, the trace-domain snapshot, one full Merkle node buffer and
-/// the small scratch — not a sampler reading. It is what the artifact build
-/// asked the card for, which is the number that decides whether it is admitted;
-/// an external sampler is what says what the process actually held.
-pub fn device_artifact_peak_bytes() -> u64 {
-    DEVICE_PEAK_BYTES.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-static DEVICE_PEAK_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static DEVICE_GROUPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static HOST_GROUPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// How many committed groups took the device path and how many the host, over
-/// the life of the process.
-///
-/// ⛔ THE NUMBER THAT ATTRIBUTES O1's SAVING. `gpu_lde` admits on
-/// `padded_rows · blowup >= 2^14`, so a program's SHORT groups stay on the host
-/// whatever the card is doing. Without this split, "the artifact build got
-/// faster" cannot distinguish "the big groups moved to the device" from "the
-/// device took everything" — and the two imply different residual host time.
-pub fn device_host_group_counts() -> (u64, u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    (DEVICE_GROUPS.load(Relaxed), HOST_GROUPS.load(Relaxed))
-}
 
 /// Commit one instruction column group — on the device where there is one, on
 /// the host otherwise.
@@ -217,14 +181,6 @@ pub fn commit_group_device_or_host_under<S: StarkHash>(
 ) -> Commitment {
     #[cfg(feature = "cuda")]
     if group.padded_rows > 0 && group.width > 0 {
-        let set = stark::device_set::commit_device_set_rpl(
-            group.padded_rows,
-            group.width,
-            options.blowup_factor as usize,
-            true,
-            layout.rows_per_leaf(),
-        );
-        DEVICE_PEAK_BYTES.fetch_max(set.total(), std::sync::atomic::Ordering::Relaxed);
         let committed = stark::gpu_lde::try_commit_row_major_with::<
             GoldilocksField,
             S::Batched<GoldilocksField>,
@@ -238,7 +194,6 @@ pub fn commit_group_device_or_host_under<S: StarkHash>(
             layout.rows_per_leaf(),
         );
         if let Some(root) = committed {
-            DEVICE_GROUPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return root;
         }
     }

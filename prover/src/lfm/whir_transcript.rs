@@ -66,11 +66,6 @@ impl WhirTranscript {
         self.absorb_digest_lanes(b, &lanes);
     }
 
-    /// `append_bytes(root, 32)` of a root already unpacked into its four lanes.
-    pub fn absorb_root_lanes(&mut self, b: &mut LfmBuilder, lanes: &[Felt; 4]) {
-        self.absorb_digest_lanes(b, std::slice::from_ref(lanes));
-    }
-
     /// Absorb one 32-byte root: eight little-endian halves.
     pub fn absorb_digest_lanes(&mut self, _b: &mut LfmBuilder, lanes: &[[Felt; 4]]) {
         assert_eq!(
@@ -139,11 +134,6 @@ pub const fn absorb_unpack_rows() -> usize {
 
 /// INSTRUCTIONS `sample_ext` emits beyond its squeezes: one `Pack`.
 pub const fn sample_ext_rows() -> usize {
-    1
-}
-
-/// INSTRUCTIONS `sample_u64_pow2` emits beyond its squeezes: one `BitDec`.
-pub const fn sample_u64_rows() -> usize {
     1
 }
 
@@ -320,10 +310,4 @@ pub const fn grind_check_rows(bits: usize) -> usize {
     let digest_unpack = 1;
     let range = 1 + 2 * bits;
     seed_unpack + inner + outer + digest_unpack + range
-}
-
-/// Count the prefix and factor constants for one grind. For a program pool, union the values across
-/// distinct bit counts. Repeated grinds share these and their capacity words.
-pub const fn grind_check_const_felts() -> usize {
-    2
 }

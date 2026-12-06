@@ -100,10 +100,6 @@ pub fn keccak_chain_program_source() -> LfmProgramSource {
     b.finish()
 }
 
-/// The registered 202-byte message crosses the rate boundary and shares its last `u32` half with
-/// the first padding byte.
-pub const KECCAK_SPONGE_LEN: usize = 202;
-
 /// Publish Keccak over `len_bytes` hinted bytes. The byte length fixes the instruction count and
 /// program identity.
 pub fn keccak_sponge_program_source(len_bytes: usize) -> LfmProgramSource {
@@ -238,10 +234,6 @@ pub fn transcript_replay_program_source() -> LfmProgramSource {
     b.finish()
 }
 
-pub fn transcript_replay_program() -> LfmProgram {
-    compile(transcript_replay_program_source())
-}
-
 /// Absorb a computed digest and sample a challenge to check the root lane ordering against the host
 /// transcript.
 pub fn transcript_absorb_digest_program_source(len_bytes: usize) -> LfmProgramSource {
@@ -259,10 +251,6 @@ pub fn transcript_absorb_digest_program_source(len_bytes: usize) -> LfmProgramSo
     let f = t.sample_felt(&mut b);
     b.public(f.as_cell());
     b.finish()
-}
-
-pub fn transcript_absorb_digest_program(len_bytes: usize) -> LfmProgram {
-    compile(transcript_absorb_digest_program_source(len_bytes))
 }
 
 // ============ R1e slice a: field elements on the wire (big-endian) ============
@@ -283,10 +271,6 @@ pub fn append_felt_program_source() -> LfmProgramSource {
     b.finish()
 }
 
-pub fn append_felt_program() -> LfmProgram {
-    compile(append_felt_program_source())
-}
-
 /// The same for one CUBIC-EXTENSION element: coordinates 0, 1, 2, each 8 bytes
 /// big-endian, 24 bytes total.
 pub fn append_ext_program_source() -> LfmProgramSource {
@@ -302,10 +286,6 @@ pub fn append_ext_program_source() -> LfmProgramSource {
     b.public(s[0]);
     b.public(s[1]);
     b.finish()
-}
-
-pub fn append_ext_program() -> LfmProgram {
-    compile(append_ext_program_source())
 }
 
 // ==================== R1e slice b: the byte-level splice ====================
@@ -379,10 +359,6 @@ pub fn splice_alternating_program_source() -> LfmProgramSource {
     b.finish()
 }
 
-pub fn splice_alternating_program() -> LfmProgram {
-    compile(splice_alternating_program_source())
-}
-
 // ============ R1e slices c+d: the epoch statement and Phase A ============
 
 /// Public-output length of the acceptance shape. Deliberately NOT a multiple of
@@ -394,19 +370,6 @@ pub const STMT_PUBLIC_OUTPUT_LEN: usize = 14;
 /// purpose: the verifier absorbs a preprocessed commitment only for the airs
 /// that have one, so a replay that absorbs unconditionally must diverge.
 pub const STMT_PREPROCESSED: [bool; 3] = [true, false, true];
-
-/// Halves per 32-byte commitment.
-const ROOT_HALVES: u32 = 8;
-
-/// Arena halves the statement-replay program reads.
-pub fn stmt_arena_halves() -> u32 {
-    let vars = ROOT_HALVES + STMT_PUBLIC_OUTPUT_LEN.div_ceil(4) as u32 + 2;
-    let roots: u32 = STMT_PREPROCESSED
-        .iter()
-        .map(|&p| if p { 2 * ROOT_HALVES } else { ROOT_HALVES })
-        .sum();
-    vars + roots
-}
 
 /// Exercise the canonicity guard on hinted halves. The guard assumes `u32` halves, so this harness
 /// alone does not range-check the hints.
@@ -423,10 +386,6 @@ pub fn canonicity_guard_program_source() -> LfmProgramSource {
     let v = candidate_to_felt(&mut b, c);
     b.public(v.as_cell());
     b.finish()
-}
-
-pub fn canonicity_guard_program() -> LfmProgram {
-    compile(canonicity_guard_program_source())
 }
 
 /// Verify the fixture's FRI opening with the transcript replay, Merkle openings, batching Horner,

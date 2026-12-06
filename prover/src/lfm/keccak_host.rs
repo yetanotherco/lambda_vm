@@ -151,12 +151,6 @@ impl TranscriptModel {
         u64::from_be_bytes(bytes)
     }
 
-    /// Whether the next `next_u64` would refill (the emitter needs this to know
-    /// where to place a keccak row).
-    pub fn would_refill(&self) -> bool {
-        self.pos + 8 > SQUEEZE_LEN
-    }
-
     pub fn pos(&self) -> usize {
         self.pos
     }

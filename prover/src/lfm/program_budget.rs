@@ -30,11 +30,6 @@ pub enum BudgetSetting {
     Bytes(u64),
 }
 
-/// [`PROGRAM_BUDGET_ENV`], parsed.
-pub fn setting_from_env() -> Result<BudgetSetting, String> {
-    parse_setting(std::env::var(PROGRAM_BUDGET_ENV).ok().as_deref())
-}
-
 /// A value of [`PROGRAM_BUDGET_ENV`]; nonsense is an error, not a default.
 pub fn parse_setting(value: Option<&str>) -> Result<BudgetSetting, String> {
     match value.map(str::trim) {
@@ -58,11 +53,6 @@ pub const ROOM_SHARE: f64 = 0.75;
 /// [`ROOM_SHARE`]'s knob: a share in (0, 1]; `1.0` puts the line at the
 /// target (the budget before the share).
 pub const ROOM_SHARE_ENV: &str = "LAMBDA_VM_TREE_PROGRAM_BUDGET_SHARE";
-
-/// [`ROOM_SHARE_ENV`], parsed.
-pub fn share_from_env() -> Result<f64, String> {
-    parse_share(std::env::var(ROOM_SHARE_ENV).ok().as_deref())
-}
 
 /// A value of [`ROOM_SHARE_ENV`]: unset or empty is [`ROOM_SHARE`]; nonsense
 /// is an error.

@@ -142,22 +142,9 @@ pub fn socket_digest_rounds(a: &[u32; 4], b: &[u32; 4], rounds: usize) -> [u32; 
     socket_digest_rounds_tagged(a, b, rounds, TAG_LFMC)
 }
 
-/// [`socket_digest_rounds`] at the compiled-in round count — what a `Compress`
-/// row proves, and what [`Blake3Permutation::compress`] computes.
-pub fn socket_digest(a: &[u32; 4], b: &[u32; 4]) -> [u32; 4] {
-    socket_digest_rounds(a, b, SOCKET_ROUNDS)
-}
-
 /// One transcript step at an explicit round count — the `"LFMT"` domain.
 pub fn transcript_digest_rounds(state: &[u32; 4], operand: &[u32; 4], rounds: usize) -> [u32; 4] {
     socket_digest_rounds_tagged(state, operand, rounds, TAG_LFMT)
-}
-
-/// [`transcript_digest_rounds`] at the compiled-in round count — what a
-/// `Transcript` row proves, and what [`Blake3Permutation::transcript`]
-/// computes.
-pub fn transcript_digest(state: &[u32; 4], operand: &[u32; 4]) -> [u32; 4] {
-    transcript_digest_rounds(state, operand, SOCKET_ROUNDS)
 }
 
 /// Shared executor, filler and histogram tag mapping. [`TAG_SELECTOR`] expresses the same mapping

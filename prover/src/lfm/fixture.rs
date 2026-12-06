@@ -192,13 +192,7 @@ fn row_word(cols: &[Vec<FE>; shape::NUM_COLS], i: usize) -> LfmWord {
     core::array::from_fn(|k| cols[k][i])
 }
 
-/// Runs the fixture prover over the honest columns, under the machine's
-/// default hasher.
-pub fn fixture_prove() -> FriToyProof {
-    fixture_prove_columns(&fixture_columns())
-}
-
-/// [`fixture_prove`] under an explicitly chosen hasher.
+/// The fixture's proof under an explicitly chosen hasher.
 pub fn fixture_prove_with_hasher(hasher: HasherKind) -> FriToyProof {
     fixture_prove_columns_with_hasher(&fixture_columns(), hasher)
 }
@@ -322,11 +316,6 @@ pub fn fixture_prove_columns_with_hasher(
         ],
         openings,
     }
-}
-
-/// A word with lane 0 bumped — the tamper helper.
-pub fn bump_lane0(w: &LfmWord) -> LfmWord {
-    [&w[0] + FE::one(), w[1], w[2], w[3]]
 }
 
 /// Re-exported for the emitter: ω and the coset offset as constants.

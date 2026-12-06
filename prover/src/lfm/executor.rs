@@ -1142,15 +1142,6 @@ impl ExecSplit {
         }
         self.serial_hash_secs / self.serial_hashes as f64
     }
-
-    /// The width the pool actually delivered during the hash phase.
-    pub fn effective_width(&self) -> f64 {
-        let per = self.secs_per_perm();
-        if per <= 0.0 || self.hash_phase <= 0.0 {
-            return 0.0;
-        }
-        self.parallel_hashes as f64 * per / self.hash_phase
-    }
 }
 
 /// Emit the witness in serial or by depth level. See [`super::exec_schedule`] for dependency order

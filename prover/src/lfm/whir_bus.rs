@@ -117,12 +117,6 @@ impl Cost {
         }
     }
 
-    /// The distinct words interned, for a caller that has to union them with
-    /// its own.
-    pub fn constant_values(&self) -> &[LfmWord] {
-        &self.constants
-    }
-
     /// The instructions the leg emits.
     pub fn rows(&self) -> usize {
         self.operations + self.constants.len()

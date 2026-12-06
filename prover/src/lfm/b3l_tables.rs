@@ -714,17 +714,6 @@ impl B3lTraces {
         }
         None
     }
-
-    /// Every table in table order.
-    pub fn tables_mut(&mut self) -> impl Iterator<Item = &mut HeldTable> {
-        self.rounds
-            .iter_mut()
-            .chain(self.heads.iter_mut())
-            .chain(core::iter::once(&mut self.table))
-            .chain(self.muxes.iter_mut())
-            .chain(self.caps.iter_mut())
-            .chain(self.cap_reads.iter_mut())
-    }
 }
 
 /// The round rows' instruction columns at round-table row `i` of `n`

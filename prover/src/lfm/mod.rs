@@ -47,7 +47,6 @@ pub mod keccak_host;
 #[cfg(feature = "parallel")]
 pub mod last_level;
 pub mod layout;
-pub mod lde;
 /// The block's recursion as levels: each one W-LFM proof of one program.
 #[cfg(feature = "parallel")]
 pub mod levels;

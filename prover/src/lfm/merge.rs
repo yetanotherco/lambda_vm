@@ -36,7 +36,7 @@ use stark::config::Commitment;
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet, Nil, RowDomain};
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity};
 
-use crate::tables::types::{FE, GoldilocksExtension, GoldilocksField};
+use crate::tables::types::{GoldilocksExtension, GoldilocksField};
 
 use super::airs::{LFM_CHIP_NAMES, NUM_LFM_CHIPS};
 use super::chips::{balu, hint, lanes, select};
@@ -76,11 +76,6 @@ impl MergeChip {
             Self::Hint => 8,
         }
     }
-
-    /// The candidate at chip slot `slot`, if it is one.
-    pub fn at_slot(slot: usize) -> Option<Self> {
-        MERGE_CANDIDATES.into_iter().find(|c| c.slot() == slot)
-    }
 }
 
 /// One merged AIR of a program: the chips it holds, in slot order, their common
@@ -115,23 +110,13 @@ impl LfmMerge {
         self.tables.iter().map(|t| t.chips.clone()).collect()
     }
 
-    /// How many AIRs the merge removes from a proof: a table of `k` chips is
-    /// one AIR where there were `k`.
-    pub fn airs_saved(&self) -> usize {
-        self.tables
-            .iter()
-            .map(|t| t.chips.len().saturating_sub(1))
-            .sum()
-    }
-
     /// Whether this merge is one a program can have, against the program's
     /// per-slot `log_heights`: every merged AIR holds two or more chips in
     /// strictly increasing slot order, no chip sits in two merged AIRs, and
     /// every chip's height is its merged AIR's `log_height` (equal heights
     /// only, the premise every part's next-row window rests on).
     ///
-    /// [`plan_for_heights`] only ever builds such a merge; this is the check
-    /// every AIR-set build runs (`LfmAirs::with_merge`), so a hand-made or
+    /// This is the check every AIR-set build runs (`LfmAirs::with_merge`), so a hand-made or
     /// corrupted one is refused on the prove, the host-verify and the leg's
     /// derivation path alike rather than built.
     pub fn check(&self, log_heights: &[u8; NUM_LFM_CHIPS]) -> Result<(), String> {
@@ -186,39 +171,6 @@ pub fn role(plan: &[Vec<MergeChip>], slot: usize) -> SlotRole {
         Some(g) if plan[g].first().map(|c| c.slot()) == Some(slot) => SlotRole::First(g),
         Some(_) => SlotRole::Member,
     }
-}
-
-/// The merge plan for chips at `log_heights` (the artifacts' per-slot
-/// log-heights): the candidates grouped by log-height in slot order, every
-/// class of two or more one merged AIR, ordered by its first chip. Empty when
-/// `on` is false.
-pub fn plan_for_heights(log_heights: &[u8; NUM_LFM_CHIPS], on: bool) -> MergePlan {
-    if !on {
-        return Vec::new();
-    }
-    let mut groups: MergePlan = Vec::new();
-    for chip in MERGE_CANDIDATES {
-        let h = log_heights[chip.slot()];
-        match groups
-            .iter_mut()
-            .find(|g| g.first().is_some_and(|c| log_heights[c.slot()] == h))
-        {
-            Some(g) => g.push(chip),
-            None => groups.push(vec![chip]),
-        }
-    }
-    groups.retain(|g| g.len() > 1);
-    groups
-}
-
-/// The merge plan for a compiled program, from its groups' padded heights —
-/// what [`plan_for_heights`] reads off the artifacts the same program builds.
-pub fn plan_for_program(program: &LfmProgram, on: bool) -> MergePlan {
-    let mut heights = [0u8; NUM_LFM_CHIPS];
-    for chip in MERGE_CANDIDATES {
-        heights[chip.slot()] = group_of_program(program, chip).padded_rows.trailing_zeros() as u8;
-    }
-    plan_for_heights(&heights, on)
 }
 
 /// A candidate chip's instruction column group in `program`.
@@ -698,50 +650,3 @@ pub fn merged_interactions(layout: &MergedLayout) -> Result<Vec<BusInteraction>,
 }
 
 // ======================== the preprocessed columns =========================
-
-/// The parts' instruction column groups side by side, row for row: the merged
-/// AIR's preprocessed prefix, committed once (its root is [`MergedTable::root`]).
-/// The groups must share their padded height.
-pub fn merged_group(groups: &[&ColumnGroup]) -> ColumnGroup {
-    let rows = groups.first().map_or(0, |g| g.padded_rows);
-    debug_assert!(groups.iter().all(|g| g.padded_rows == rows));
-    let width: usize = groups.iter().map(|g| g.width).sum();
-    let mut data = crate::tables::types::zeroed_fe_vec(rows * width);
-    let fill_row = |row: usize, out: &mut [FE]| {
-        let mut at = 0;
-        for g in groups {
-            out[at..at + g.width].copy_from_slice(&g.data[row * g.width..(row + 1) * g.width]);
-            at += g.width;
-        }
-    };
-    #[cfg(feature = "parallel")]
-    {
-        use rayon::prelude::*;
-        data.par_chunks_mut(width)
-            .enumerate()
-            .for_each(|(row, out)| fill_row(row, out));
-    }
-    #[cfg(not(feature = "parallel"))]
-    for (row, out) in data.chunks_mut(width).enumerate() {
-        fill_row(row, out);
-    }
-    ColumnGroup {
-        width,
-        real_rows: groups.iter().map(|g| g.real_rows).max().unwrap_or(0),
-        padded_rows: rows,
-        data,
-    }
-}
-
-/// [`merged_group`] for each group of `plan`, from `program`'s groups.
-pub fn merged_groups(program: &LfmProgram, plan: &[Vec<MergeChip>]) -> Vec<ColumnGroup> {
-    plan.iter()
-        .map(|chips| {
-            let groups: Vec<&ColumnGroup> = chips
-                .iter()
-                .map(|&c| group_of_program(program, c))
-                .collect();
-            merged_group(&groups)
-        })
-        .collect()
-}

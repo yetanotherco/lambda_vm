@@ -139,13 +139,6 @@ impl TranscriptReplay {
         self.buf = None;
     }
 
-    /// Append a word of four `u32` halves. Byte-hash bus range checks reject full felts in these
-    /// lanes.
-    pub fn append_word(&mut self, b: &mut LfmBuilder, w: Cell) {
-        let lanes = b.unpack(w);
-        self.append_halves(&lanes);
-    }
-
     /// Absorb one 32-byte commitment: its words' `u32` halves.
     pub fn append_root_cells(&mut self, b: &mut LfmBuilder, cells: &[Cell]) {
         let mut halves = Vec::with_capacity(4 * cells.len());
@@ -218,23 +211,6 @@ impl TranscriptReplay {
             byte_len: BYTES_PER_HALF * halves.len(),
         });
         self.segment_len += BYTES_PER_HALF * halves.len();
-        self.out_pos = SQUEEZE_LEN;
-        self.buf = None;
-    }
-
-    /// Absorb exactly `byte_len` bytes from `ceil(byte_len / 4)` halves. [`Packer::push_masked`]
-    /// pins unused high bytes to zero so partial public output has the claimed length.
-    pub fn append_bytes_misaligned(&mut self, halves: &[Felt], byte_len: usize) {
-        assert_eq!(
-            halves.len(),
-            byte_len.div_ceil(BYTES_PER_HALF),
-            "byte_len must match the supplied halves"
-        );
-        self.segment.push(Append::Bytes {
-            halves: halves.to_vec(),
-            byte_len,
-        });
-        self.segment_len += byte_len;
         self.out_pos = SQUEEZE_LEN;
         self.buf = None;
     }
@@ -656,25 +632,6 @@ impl ByteString {
     pub fn push_halves(&mut self, halves: &[Felt]) {
         self.pieces.push(SegPiece::Halves(halves.to_vec()));
         self.len += BYTES_PER_HALF * halves.len();
-    }
-
-    /// Append `byte_len` machine-computed bytes carried in
-    /// `ceil(byte_len / 4)` halves, masking the trailing partial half.
-    pub fn push_bytes(&mut self, halves: &[Felt], byte_len: usize) {
-        assert_eq!(
-            halves.len(),
-            byte_len.div_ceil(BYTES_PER_HALF),
-            "byte_len must match the supplied halves"
-        );
-        let full = byte_len / BYTES_PER_HALF;
-        let rem = byte_len % BYTES_PER_HALF;
-        if full > 0 {
-            self.pieces.push(SegPiece::Halves(halves[..full].to_vec()));
-        }
-        if rem > 0 {
-            self.pieces.push(SegPiece::Partial(halves[full], rem));
-        }
-        self.len += byte_len;
     }
 
     /// Bytes the string will hash — its own accounting, so a test can pin the

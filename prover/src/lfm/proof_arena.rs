@@ -11,7 +11,6 @@
 //! That bug cost real debugging time in R1e and it is silent — the halves count
 //! still comes out right, only the values are wrong.
 
-use crypto::merkle_tree::proof::verify_merkle_path_from_leaf_hash;
 // Through the TRAIT rather than the byte backend's inherent method: the pinned
 // backend is whichever `hash_pin` names, and only the trait form is common to
 // all of them.
@@ -22,7 +21,7 @@ use stark::config::Commitment;
 use crate::tables::types::GoldilocksField;
 
 use super::keccak_host::pack_stream;
-use super::word::{LfmWord, base_word};
+use super::word::LfmWord;
 
 type FE = FieldElement<GoldilocksField>;
 
@@ -47,22 +46,6 @@ type MainBackend = BlockBatched<GoldilocksField>;
 
 /// Halves in one 32-byte commitment.
 pub const ROOT_HALVES: usize = 8;
-
-/// Packs commitments into arena halves, each root into its OWN eight halves.
-pub fn roots_to_halves(roots: &[Commitment]) -> Vec<FE> {
-    let mut out = Vec::with_capacity(roots.len() * ROOT_HALVES);
-    for root in roots {
-        let halves = pack_stream(root);
-        debug_assert_eq!(halves.len(), ROOT_HALVES);
-        out.extend(halves);
-    }
-    out
-}
-
-/// Wraps packed halves as arena words.
-pub fn halves_to_arena(halves: Vec<FE>) -> Vec<LfmWord> {
-    halves.into_iter().map(base_word).collect()
-}
 
 /// Arena words one commitment occupies, HOST side: two, a byte digest's. The
 /// counterpart of `edsl::digest_words`, the machine side's reader.
@@ -151,119 +134,9 @@ impl MainTraceOpening {
             &self.values[self.num_columns..],
         )
     }
-
-    /// Whether production's own path check accepts this opening at `index`.
-    pub fn verifies_at(&self, index: usize) -> bool {
-        verify_merkle_path_from_leaf_hash::<MainBackend>(
-            &self.siblings,
-            &self.root,
-            index,
-            self.leaf_hash(),
-        )
-    }
-
-    /// Every leaf index at which this opening authenticates.
-    ///
-    /// ## Why a search, and why that is honest
-    ///
-    /// The index is the FRI query challenge `iota`, and it is NOT in the proof —
-    /// the verifier derives it from the transcript, which needs the epoch's
-    /// statement and its AIR set, neither of which a byte blob carries (the
-    /// preprocessed commitments come from `air.precomputed_commitment()`). Since
-    /// the path, the leaf and the root are all fixed by the proof, the index is
-    /// nonetheless determined by them, so recovering it by exhaustion asks the
-    /// proof. Each fold uses the same parent hash and child order as
-    /// production's `verify_merkle_path_from_leaf_hash`.
-    ///
-    /// The result is a LIST because a degenerate tree has several: a table
-    /// whose trace is mostly padding commits identical rows, so identical
-    /// leaves sit under identical subtrees and many indices verify. Any opening
-    /// used for an index-tamper vector must have exactly one — otherwise
-    /// "flip an index bit" is not a tamper at all. Callers assert that.
-    ///
-    /// Compute each binary path prefix once. Indices that share low bits
-    /// follow the same folds until the first bit where they differ.
-    pub fn indices_that_verify(&self) -> Vec<usize> {
-        use crypto::merkle_tree::traits::IsMerkleTreeBackend;
-
-        let leaf = self.leaf_hash();
-
-        fn search(
-            node: Commitment,
-            siblings: &[Commitment],
-            root: &Commitment,
-            index: usize,
-            bit: usize,
-            matches: &mut Vec<usize>,
-        ) {
-            if let Some((sibling, rest)) = siblings.split_first() {
-                search(
-                    MainBackend::hash_new_parent(&node, sibling),
-                    rest,
-                    root,
-                    index,
-                    bit + 1,
-                    matches,
-                );
-                search(
-                    MainBackend::hash_new_parent(sibling, &node),
-                    rest,
-                    root,
-                    index | (1 << bit),
-                    bit + 1,
-                    matches,
-                );
-            } else if &node == root {
-                matches.push(index);
-            }
-        }
-
-        let mut matches = Vec::new();
-        search(leaf, &self.siblings, &self.root, 0, 0, &mut matches);
-        matches.sort_unstable();
-        matches
-    }
-
-    /// The leaf's field elements as arena words: one base word each, since the
-    /// machine byteswaps them itself (they are full felts, not `u32` halves).
-    pub fn leaf_arena(&self) -> Vec<LfmWord> {
-        self.values.iter().copied().map(base_word).collect()
-    }
-}
-
-/// Host mirror of the machine's walk, returning the root it reaches.
-///
-/// Production's checker returns a bool, so it cannot supply the root a TAMPERED
-/// input folds to — which a coherent forgery needs (the forged run must claim a
-/// root consistent with its own inputs, or it fails in-machine before the
-/// interesting check). Built from the production parent hash, so the only thing
-/// local about it is the loop.
-pub fn walk_to_root(leaf: Commitment, index: usize, siblings: &[Commitment]) -> Commitment {
-    use crypto::merkle_tree::traits::IsMerkleTreeBackend;
-    let mut node = leaf;
-    let mut index = index;
-    for sibling in siblings {
-        node = if index.is_multiple_of(2) {
-            MainBackend::hash_new_parent(&node, sibling)
-        } else {
-            MainBackend::hash_new_parent(sibling, &node)
-        };
-        index >>= 1;
-    }
-    node
 }
 
 // ==================== the cross-epoch L2G binding ====================
-
-/// Commitments as arena words, in order, at the width of the wrap hash
-/// `hash`: the arena stride is the BUILDER's digest width, so the host feeding
-/// a program serialises roots at that builder's hash.
-pub fn commitments_to_arena_for(roots: &[Commitment], hash: super::edsl::WrapHash) -> Vec<LfmWord> {
-    roots
-        .iter()
-        .flat_map(|c| commitment_words_for(c, hash))
-        .collect()
-}
 
 /// A 32-byte commitment as the arena words the machine reads it under the wrap
 /// hash `hash`: two words of `u32` halves, half `h` = bytes `4h..4h+4`

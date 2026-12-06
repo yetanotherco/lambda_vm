@@ -4,7 +4,6 @@
 //! and openings.
 
 use multilinear::claim_reduce::FactorSource;
-use multilinear::constraint_argument::FactorKind;
 use multilinear::gkr_lockstep::{LadderStep, Relation, ladder_steps};
 use multilinear::whir_chain::GkrLadder;
 use stark::multilinear_table::{ArguePlan, weight_slots};
@@ -994,14 +993,6 @@ fn finish_cost(mut leg: Cost, schedule: SpongeSchedule, degrees: Vec<usize>) -> 
         }
     }
     TableCost { leg, schedule }
-}
-
-/// The kinds a table's factors read — for a caller holding only the layout.
-pub fn is_shifted(kinds: &[FactorKind]) -> bool {
-    kinds
-        .iter()
-        .filter_map(FactorKind::source)
-        .any(|source| source.offset != 0)
 }
 
 // ============================ inside a block leaf ===========================
