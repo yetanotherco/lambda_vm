@@ -46,15 +46,6 @@ pub fn identity_line(proof: &MultiProof) -> Result<[u8; 32], String> {
     Ok(digest.into())
 }
 
-/// The identity line as lowercase hex — what a box run prints and a coordinator
-/// diffs.
-pub fn identity_hex(proof: &MultiProof) -> Result<String, String> {
-    Ok(identity_line(proof)?
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
-}
-
 /// Serialized byte length. All [`multilinear::whir_hash::WhirHash`] configurations use 32-byte
 /// commitments, so changing the hash should preserve this length.
 pub fn serialized_len(proof: &MultiProof) -> Result<usize, String> {

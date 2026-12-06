@@ -2,11 +2,9 @@
 
 use crypto::hash::platform_keccak::PlatformKeccak256 as Keccak256;
 use digest::Digest;
-use executor::elf::Elf;
 
 use crate::statement::elf_digest;
-use crate::tables::trace_builder::Traces;
-use crate::{Commitment, Error, ProofOptions};
+use crate::{Commitment, ProofOptions};
 
 /// Proof options for the small LFM fixture (blowup 2, one query).
 pub const MIN_PROOF_OPTIONS: ProofOptions = ProofOptions {
@@ -67,32 +65,6 @@ impl Preset {
     }
 }
 
-/// Precompute the DECODE and ELF-data-page preprocessed roots for `elf_bytes`
-/// under `opts` — the values the guest receives via private input instead of
-/// recomputing in-VM, and the values [`expected_program_id`] recomputes
-/// natively. Selection matches the verifier's page construction: every ELF
-/// data page (`init_values.is_some()`), keyed by `page_base`; zero-init pages
-/// use a compile-time constant and are never listed.
-pub fn precomputed_commitments(
-    elf_bytes: &[u8],
-    opts: &ProofOptions,
-) -> Result<(Commitment, Vec<(u64, Commitment)>), Error> {
-    let elf = Elf::load(elf_bytes).map_err(|e| Error::ElfLoad(format!("{e}")))?;
-    let decode_commitment = crate::tables::decode::commitment_from_elf(&elf, opts)
-        .map_err(|e| Error::Recursion(format!("DECODE commitment from ELF: {e}")))?;
-    let page_commitments: Vec<(u64, Commitment)> = Traces::page_configs_from_elf(&elf)
-        .iter()
-        .filter(|c| c.init_values.is_some())
-        .map(|c| {
-            (
-                c.page_base,
-                crate::tables::page::compute_precomputed_commitment(c, opts),
-            )
-        })
-        .collect();
-    Ok((decode_commitment, page_commitments))
-}
-
 /// Domain tag for [`program_id`].
 /// Domain tag for the attestation's program id.
 ///
@@ -147,19 +119,4 @@ pub fn program_id(
         decode_commitment,
         page_commitments,
     )
-}
-
-/// [`program_id`] with `pc_start` taken from `elf_bytes`' entry point.
-pub fn program_id_from_elf(
-    elf_bytes: &[u8],
-    decode_commitment: &Commitment,
-    page_commitments: &[(u64, Commitment)],
-) -> Result<[u8; 32], Error> {
-    let elf = Elf::load(elf_bytes).map_err(|e| Error::ElfLoad(format!("{e}")))?;
-    Ok(program_id(
-        elf_bytes,
-        elf.entry_point,
-        decode_commitment,
-        page_commitments,
-    ))
 }

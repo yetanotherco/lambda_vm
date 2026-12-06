@@ -258,7 +258,6 @@ pub const WORDS: &[(&str, &str)] = &[
     ("LAMBDA_VM_TIMELINE_JSON", "a path the instruments write a span timeline to"),
     ("LAMBDA_VM_TOP_PATHS_HOST", "diagnostics: open the kept-top paths on the host"),
     ("LAMBDA_VM_TRACE", "the optional reports, a comma list (`math::trace`)"),
-    ("LAMBDA_VM_TREE_LEVEL_PURGE", "purge the allocator between recursion levels"),
     ("LAMBDA_VM_TREE_PROGRAM_BUDGET", "the recursion programs admitted past the room"),
     ("LAMBDA_VM_TREE_PROGRAM_BUDGET_SHARE", "number: the room share of the recursion programs' budget"),
     ("LAMBDA_VM_TWO_CARD_LEVELS", "the recursion levels on a second card: `auto`, `on` or `off`"),
