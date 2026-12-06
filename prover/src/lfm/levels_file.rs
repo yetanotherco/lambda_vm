@@ -251,9 +251,7 @@ impl BlockLevelsFile {
         check_published_len(bytes)?;
         let mut reader = Reader::new(bytes);
         if reader.take(FILE_MAGIC.len())? != FILE_MAGIC {
-            return Err(
-                "missing LVBLOCK3 header; legacy LVLF versions 4 and 0x82 are refused".into(),
-            );
+            return Err("missing LVBLOCK3 header".into());
         }
         let header = reader.take(2)?;
         if header[0] != version {

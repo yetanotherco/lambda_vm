@@ -149,11 +149,11 @@ fn first_difference(a: &BlockFormat, b: &BlockFormat) -> Option<String> {
 
 /// ★ The default block's format, constant by constant: the fields of
 /// [`BlockFormat::DEFAULT`] (every one named, so a new field fails to compile
-/// until it is pinned here), the statement tag it gives, the process cells it
-/// refuses off their values (the BLAKE3 base's cap, final polynomial and
-/// local lookups), the last level's format and file, the chain's stop, the
-/// levels' rate, group size and chunk cap, the statement's caps and the
-/// security target. A silent change of any of them fails here by name.
+/// until it is pinned here), the statement tag it gives, the BLAKE3 base's
+/// constants (its cap, final polynomial and local lookups), the last level's
+/// format and file, the chain's stop, the levels' rate, group size and chunk
+/// cap, the statement's caps and the security target. A silent change of any
+/// of them fails here by name.
 #[test]
 fn the_default_block_format_is_pinned_constant_by_constant() {
     let f = crate::block_whir::BlockFormat::DEFAULT;
@@ -1343,6 +1343,10 @@ struct Change {
     /// The last level's version byte written in place of the published
     /// file's (`None`: version 5, which the child asserts).
     file_version: Option<u8>,
+    /// The BLAKE3 base's cap height and final polynomial moved in the prover
+    /// alone (`block_whir::test_base`; `None`: the format's constants).
+    base_cap: Option<u8>,
+    base_final: Option<multilinear::whir_chain::FinalPoly>,
 }
 
 impl Change {
@@ -1357,7 +1361,27 @@ impl Change {
             fault_level1_columns: false,
             tail_log: None,
             file_version: None,
+            base_cap: None,
+            base_final: None,
         }
+    }
+}
+
+/// The line a digest-control row's child prints: its own last proof
+/// verified under the public words it publishes.
+const DIGEST_CONTROL: &str = "DIGEST CONTROL";
+
+/// The digest control: the run's last proof verified under its own public
+/// words, the digests its prover published (what the verifier would accept
+/// with its derivation of the digests left out), printed as
+/// `DIGEST CONTROL accepted` or `DIGEST CONTROL refused: ...`.
+fn digest_control(run: &super::levels::LevelsRun) -> String {
+    let (Some(level), Some(proof)) = (run.levels.last(), run.proofs.last()) else {
+        return format!("{DIGEST_CONTROL} refused: no last level");
+    };
+    match super::wlfm::verify_wlfm(&level.build.artifacts, proof, &proof.public_words) {
+        Ok(()) => format!("{DIGEST_CONTROL} accepted"),
+        Err(e) => format!("{DIGEST_CONTROL} refused: {e}"),
     }
 }
 
@@ -1443,6 +1467,13 @@ enum Expect {
     /// [`Expect::RefusedByLevel1OrTheLastProof`]; level 2 alone, the last
     /// proof's reading. No measured line: never matched.
     RefusedByTheMovedLevels,
+    /// Refused as "the last level does not verify" while its child's own
+    /// last proof verifies under the digests it publishes
+    /// ([`digest_control`]): only the digest the verifier derives from its
+    /// own level columns refuses the file (the range path's control). RED
+    /// target: the derived digests the tight arm of
+    /// `levels::verify_levels_with_points` hands `tight_public_words`.
+    RefusedByTheDerivedDigest,
 }
 
 /// A guest's private input.
@@ -1523,15 +1554,14 @@ fn bins_25(c: &mut Change) {
 /// and a change the prover itself refuses (a constant that cannot move
 /// alone) is named with its refusal.
 /// Rows: 1 memory and registers, 2 round form, 3 blowup, 4 leaf order and
-/// round-0 trees, 5 fold schedule, 6 stack cap, 7 grind, (8 the BLAKE3 base's
-/// cap and final polynomial: constants since the format froze, no mutant), 9
-/// group size, 10 the argue's ladder, packing and bins, 11 KECCAK_RND's form,
-/// 12 ECDAS's form, 13 page runs, 14 leaf query, share form and cap check, 15
-/// chain stop, 16 the last level's
-/// levers, 17 the levels' rate, 18 the WHIR format's STARK fields and the
-/// prepared tables, 19 level 1's binding (a level forged, the leg's digest
-/// faulted, or the prover's own level-1 columns),
-/// 20 the lean tables' tail rule.
+/// round-0 trees, 5 fold schedule, 6 stack cap, 7 grind, 8 the BLAKE3 base's
+/// cap and final polynomial (constants, moved in the prover alone), 9 group
+/// size, 10 the argue's ladder, packing and bins, 11 KECCAK_RND's form, 12
+/// ECDAS's form, 13 page runs, 14 leaf query, share form and cap check, 15
+/// chain stop, 16 the last level's levers, 17 the levels' rate, 18 the WHIR
+/// format's STARK fields and the prepared tables, 19 level 1's binding (a
+/// level forged, the leg's digest faulted, or the prover's own level-1
+/// columns), 20 the lean tables' tail rule.
 const MUTANTS: &[Mutant] = &[
     Mutant {
         name: "control",
@@ -1692,6 +1722,31 @@ const MUTANTS: &[Mutant] = &[
             "the test posture grinds at most 8 bits whatever the format says, so 18 and 20 \
              give one chain",
         ),
+    },
+    // The BLAKE3 base's cap height and final polynomial, constants of the
+    // format the chains and the statement tag read, moved in the prover
+    // alone: level 1's program verifies another base, so the digest the
+    // verifier derives from its own level-1 columns refuses the file. RED
+    // target: `BlockFormat::chain_config`'s cap and final polynomial and the
+    // statement tag's `/C` and `/F` words (block_whir/format.rs), read from
+    // the constants on the verifier's side.
+    Mutant {
+        name: "base-cap-7",
+        row: 8,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.base_cap = Some(7),
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+    },
+    Mutant {
+        name: "base-final-off",
+        row: 8,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.base_final = Some(multilinear::whir_chain::FinalPoly::Off),
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
     },
     Mutant {
         name: "group-3",
@@ -2166,7 +2221,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.forge_level = Some(1),
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+        expect: Expect::RefusedByTheDerivedDigest,
     },
     Mutant {
         name: "memw-a-lt",
@@ -2273,7 +2328,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.digest_fault = super::wlfm_leg::faults::DigestFault::OmitColumn(1),
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+        expect: Expect::RefusedByTheDerivedDigest,
     },
 ];
 
@@ -2281,11 +2336,10 @@ const MUTANTS: &[Mutant] = &[
 /// the prover alone is refused by the default verifier, with the refusal's
 /// text asserted; a control per guest (no change) is accepted, and the named
 /// survivors (inert at this format) are accepted. Each mutant is proved in a
-/// process of its own, under its environment (the process cells: the BLAKE3
-/// base's cap and final polynomial, the share form, the cap check), its
-/// format installed as the CLI does, its file published as the CLI writes it
-/// at the default profile; this process, every format word unset, reads and
-/// verifies each file as `verify` does ([`BlockLevelsFile`]). A last-level
+/// process of its own, under its environment (the process cells: the share
+/// form, the cap check), its format installed as the CLI does, its file
+/// published as the CLI writes it at the default profile; this process, every format word unset, reads and verifies each file as
+/// `verify` does ([`BlockLevelsFile`]). A last-level
 /// mutant's file names the default profile, whose last level the verifier
 /// takes: the last proof's reading refuses it. A change the prover or its
 /// file writer refuses is asserted refused there, by its text. `DEFAULT_BLOCK_MUTANTS=a,b` runs those alone. Prints a
@@ -2358,8 +2412,12 @@ fn run_mutants(only: Option<Vec<String>>) {
             &env,
         );
         let prove_secs = t.elapsed().as_secs_f64();
-        // A tail row's lean row counts a level, as its child printed them.
-        for line in stdout.lines().filter(|l| l.starts_with("LEAN TAIL")) {
+        // A tail row's lean row counts a level and a digest row's control, as
+        // its child printed them.
+        for line in stdout
+            .lines()
+            .filter(|l| l.starts_with("LEAN TAIL") || l.starts_with(DIGEST_CONTROL))
+        {
             println!("DEFAULT BLOCK MUTANT {} {line}", m.name);
         }
         let elf = crate::test_utils::asm_elf_bytes(m.guest);
@@ -2423,6 +2481,14 @@ fn run_mutants(only: Option<Vec<String>>) {
                 got.starts_with("REFUSED") && !got.contains("statement:") && !got.contains("LVLF"),
                 "",
             ),
+            Expect::RefusedByTheDerivedDigest => (
+                got.starts_with("REFUSED")
+                    && got.contains(DOES_NOT_VERIFY)
+                    && stdout
+                        .lines()
+                        .any(|l| l == format!("{DIGEST_CONTROL} accepted")),
+                "",
+            ),
             Expect::RefusedAtProduction(..) | Expect::RefusedByTheMovedLevels => {
                 unreachable!("resolved above")
             }
@@ -2479,6 +2545,9 @@ fn a_default_block_mutant_in_its_own_process() {
     if let Some(t) = c.tail_log {
         super::b3l_tables::test_tail::set_in_a_mutant_process(t);
     }
+    if c.base_cap.is_some() || c.base_final.is_some() {
+        crate::block_whir::test_base::set_in_a_mutant_process(c.base_cap, c.base_final);
+    }
     let _last = super::last_level::set_last_level_for_test(c.last);
     let elf = crate::test_utils::asm_elf_bytes(m.guest);
     let input = m.input.bytes();
@@ -2511,6 +2580,18 @@ fn a_default_block_mutant_in_its_own_process() {
             !levels.is_empty(),
             "{name}: no level's lean cut moves at {t}: the row is vacuous"
         );
+    }
+    if matches!(m.expect, Expect::RefusedByTheDerivedDigest) {
+        // The forged level a digested one: its columns are digested at the
+        // file's points, not checked as the last level's own.
+        if let Some(k) = c.forge_level {
+            assert!(
+                run.digested_points.len() >= k,
+                "{name}: level {k} is not digested ({} digested levels): the row is vacuous",
+                run.digested_points.len()
+            );
+        }
+        println!("{}", digest_control(&run));
     }
     // The file as `prove` publishes it at the default profile (a tail row's
     // keeps today's version, so only its cut differs), or with the row's own

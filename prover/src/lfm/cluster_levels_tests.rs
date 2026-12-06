@@ -186,6 +186,61 @@ fn the_range_fixture_refuses_a_changed_point_in_either_leaf() {
     }
 }
 
+/// ★ The shipped 0x83 range fixture's point sets are read as their leaves'
+/// own, in order: each leaf's digest is derived at its own set. The fixture
+/// states one group point a leaf (16 and 17 coordinates), so: the two sets
+/// swapped is refused by leaf 0's point shape, and the two points' common
+/// 16-coordinate prefixes exchanged (each leaf given the other's point, the
+/// shapes kept) by the final proof. (No small block's level 1 has two W-LFM
+/// groups, so the default file's group order has no row at the test
+/// posture.) RED target: any reading that takes a leaf's set by content or
+/// out of order before `expand_group_points` / `derive_digest_words` in
+/// `verify_range_compression`.
+#[test]
+fn the_range_fixture_refuses_its_leaves_points_exchanged() {
+    let elf = include_bytes!("testdata/range-levels-v83.elf");
+    let bytes = include_bytes!("testdata/range-levels-v83.wproof");
+    let edits: Vec<PointsEdit> = vec![
+        Box::new(|points: &mut LeafPoints| points.swap(0, 1)),
+        Box::new(|points: &mut LeafPoints| {
+            let n = points[0][0].len().min(points[1][0].len());
+            let (a, b) = points.split_at_mut(1);
+            a[0][0][..n].swap_with_slice(&mut b[0][0][..n]);
+        }),
+    ];
+    let (leaves, points, verdicts) =
+        range_file_with_edited_points(elf, bytes, RANGE_FIXTURE_PROFILE, &edits);
+    let lengths: Vec<Vec<usize>> = points[..leaves]
+        .iter()
+        .map(|set| set.iter().map(Vec::len).collect())
+        .collect();
+    assert_eq!(
+        lengths,
+        [vec![16], vec![17]],
+        "the fixture's point sets: one group point a leaf"
+    );
+    assert_ne!(
+        points[0][0][..16],
+        points[1][0][..16],
+        "the prefixes differ"
+    );
+    let rows = [
+        (
+            "the leaves' point sets swapped",
+            "range leaf 0: group point 0 has 17 coordinates, expected 16",
+        ),
+        (
+            "the leaves' points' common prefixes exchanged",
+            "the range wrap does not verify",
+        ),
+    ];
+    for ((row, owner), verdict) in rows.into_iter().zip(verdicts) {
+        let error = verdict.expect_err(row);
+        println!("{row}: refused ({error})");
+        assert!(error.contains(owner), "{row}: {error}");
+    }
+}
+
 /// Generates the shipped range fixture (`testdata/range-levels-v83.wproof`
 /// and its ELF, into `LAMBDA_VM_TEST_RANGE_FIXTURE_DIR`) at test security.
 /// With `LAMBDA_VM_TEST_RANGE_ELF`, `LAMBDA_VM_TEST_RANGE_INPUT` and
@@ -2394,12 +2449,14 @@ fn proved_leaves(plan: &WhirBlockPlan, base: &AnyBlockWhirProof) -> Vec<ProvedLe
         .collect()
 }
 
-/// The range reader refuses a file of any other version, profile, wire code
-/// or magic before any program is derived, and the default reader refuses
-/// the range file by its version.
+/// The range reader refuses a file of any other version (the retired range
+/// files 0x81 and 0x82 among them), profile, wire code or magic before any
+/// program is derived, and the default reader refuses the range file and the
+/// retired range files by their version. RED target: the version check of
+/// `last_level::compression_file_parts`.
 #[test]
 fn range_and_default_readers_refuse_other_versions_before_derivation() {
-    use crate::lfm::last_level::LAST_FILE_VERSION_POINTS;
+    use crate::lfm::last_level::{CLUSTER_LAST_FILE_VERSION, LAST_FILE_VERSION_POINTS};
 
     let f = fixture();
     let file = join_file();
@@ -2423,8 +2480,12 @@ fn range_and_default_readers_refuse_other_versions_before_derivation() {
             "LVLF version 5, expected",
         ),
         (
+            with(4, CLUSTER_LAST_FILE_VERSION),
+            "LVLF version 129, expected version 131",
+        ),
+        (
             with(4, CLUSTER_POINTS_FILE_VERSION),
-            "LVLF version 130, expected",
+            "LVLF version 130, expected version 131",
         ),
         (
             with(5, ProofCompression::Two.code()),
@@ -2440,12 +2501,26 @@ fn range_and_default_readers_refuse_other_versions_before_derivation() {
         assert_eq!(DERIVATIONS.with(std::cell::Cell::get), before);
     }
     assert_eq!(CLUSTER_COMPRESSION_FILE_VERSION, 0x83);
+    assert_eq!(CLUSTER_LAST_FILE_VERSION, 0x81);
     let error = levels::verify_blake3_block_compression(&f.elf, f.base.statement(), &file, PROFILE)
         .unwrap_err();
     assert!(
         error.contains("LVLF version 131, expected version 5"),
         "{error}"
     );
+    for version in [CLUSTER_LAST_FILE_VERSION, CLUSTER_POINTS_FILE_VERSION] {
+        let error = levels::verify_blake3_block_compression(
+            &f.elf,
+            f.base.statement(),
+            &with(4, version),
+            PROFILE,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains(&format!("LVLF version {version}, expected version 5")),
+            "{error}"
+        );
+    }
 }
 
 fn a_join_with_either_format_pin_changed_is_refused() {
@@ -2709,15 +2784,39 @@ fn hostile_reshapes() -> [(&'static str, Reshape); 5] {
 }
 
 /// Shapes no W-LFM leaf has, each refused by the shapes alone (an error, not
-/// a panic): two `LFM_HASH` instances (the count describes no table and is in
-/// the id, so one AIR set would have two ids) and a stated `LFM_HASH` table
-/// (one LFM table more than the set has).
-fn refused_reshapes() -> [(&'static str, Reshape); 2] {
+/// a panic), with the refusal's text where one check owns it: two `LFM_HASH`
+/// instances (the count describes no table and is in the id, so one AIR set
+/// would have two ids), a stated `LFM_HASH` table (one LFM table more than
+/// the set has), and each retired optional chip's bit set alone (RED target:
+/// the frame's chip-bit check in `LeafArtifacts::shaped`).
+fn refused_reshapes() -> [(&'static str, Reshape, Option<&'static str>); 5] {
+    const CHIPS: &str = "states the optional chips";
     [
-        ("two LFM_HASH instances", |hash, _, _, _| *hash = 2),
-        ("an LFM_HASH table stated", |_, _, chunks, _| {
-            chunks.insert(5, vec![4])
-        }),
+        (
+            "two LFM_HASH instances",
+            |hash, _, _, _| *hash = 2,
+            Some("LFM_HASH instances; a W-LFM program has no LFM_HASH table"),
+        ),
+        (
+            "an LFM_HASH table stated",
+            |_, _, chunks, _| chunks.insert(5, vec![4]),
+            None,
+        ),
+        (
+            "the keccak family's chip bit",
+            |_, chips, _, _| chips[0] = true,
+            Some(CHIPS),
+        ),
+        (
+            "LFM_BLAKE3's chip bit",
+            |_, chips, _, _| chips[1] = true,
+            Some(CHIPS),
+        ),
+        (
+            "BITWISE's chip bit",
+            |_, chips, _, _| chips[2] = true,
+            Some(CHIPS),
+        ),
     ]
 }
 
@@ -2743,12 +2842,15 @@ fn hostile_self_consistent_worker_shapes_are_an_error_not_a_panic() {
         })
     };
     ship(vec![a.clone(), (honest, b.1.clone())]).unwrap();
-    for (name, reshape) in refused_reshapes() {
+    for (name, reshape, text) in refused_reshapes() {
         let refused = LeafArtifacts::from_build(&b.0.artifacts)
             .self_consistent(rounds, Some(bounds.leaves[1]), reshape)
             .map(|_| ())
             .expect_err(name);
         eprintln!("{name}: refused ({refused})");
+        if let Some(text) = text {
+            assert!(refused.contains(text), "{name}: {refused}");
+        }
     }
     let mut admitted = 0;
     for (name, reshape) in hostile_reshapes() {

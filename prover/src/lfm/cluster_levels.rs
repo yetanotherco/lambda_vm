@@ -1110,6 +1110,10 @@ impl JoinFormat {
     }
 }
 
+/// A test's edit of a 0x83 file's point sets ([`range_file_with_edited_points`]).
+#[cfg(test)]
+type PointsEdit = Box<dyn Fn(&mut LeafPoints)>;
+
 /// A 0x83 file's leaf map, point sets and final body, after checking that it
 /// verifies under `level`; then each point set in `sets`, one coordinate
 /// changed, verified again: the refusals in order.
@@ -1120,6 +1124,32 @@ fn range_file_with_a_changed_point(
     level: ProofCompression,
     sets: &[usize],
 ) -> (usize, usize, Vec<String>) {
+    let edits: Vec<PointsEdit> = sets
+        .iter()
+        .map(|&set| {
+            Box::new(move |points: &mut LeafPoints| {
+                points[set][0][0] += crate::tables::types::FEE::one();
+            }) as PointsEdit
+        })
+        .collect();
+    let (leaves, points, verdicts) = range_file_with_edited_points(elf, bytes, level, &edits);
+    let refusals = verdicts
+        .into_iter()
+        .map(|verdict| verdict.expect_err("a changed point is refused"))
+        .collect();
+    (leaves, points.len(), refusals)
+}
+
+/// A 0x83 file's leaf count and point sets, after checking that it verifies
+/// under `level`; then the file with each of `edits` applied to its point
+/// sets (its map and final body kept), verified again: the verdicts in order.
+#[cfg(test)]
+fn range_file_with_edited_points(
+    elf: &[u8],
+    bytes: &[u8],
+    level: ProofCompression,
+    edits: &[PointsEdit],
+) -> (usize, LeafPoints, Vec<Result<(), String>>) {
     use crate::lfm::levels_file::BlockLevelsFile;
     let (level, file) =
         BlockLevelsFile::from_range_published(bytes, Some(level)).expect("read the range file");
@@ -1134,19 +1164,18 @@ fn range_file_with_a_changed_point(
     // The verifier's bound: one set a leaf, then one a level after the join.
     let (points, wire) =
         take_group_point_sets(reader.rest(), leaves, leaves + levels::MAX_LEVELS - 2).unwrap();
-    let refusals = sets
+    let verdicts = edits
         .iter()
-        .map(|&set| {
+        .map(|edit| {
             let mut changed = points.clone();
-            changed[set][0][0] += crate::tables::types::FEE::one();
+            edit(&mut changed);
             let mut body = range_compression_header(level, &map);
             put_group_point_sets(&mut body, &changed).unwrap();
             body.extend_from_slice(wire);
             verify_range_compression(elf, file.statement.view(), &body, level)
-                .expect_err("a changed point is refused")
         })
         .collect();
-    (leaves, points.len(), refusals)
+    (leaves, points, verdicts)
 }
 
 fn range_compression_header(compression: ProofCompression, map: &LeafMap) -> Vec<u8> {

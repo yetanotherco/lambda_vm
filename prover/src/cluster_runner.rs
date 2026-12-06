@@ -624,7 +624,91 @@ mod tests {
         use crate::lfm::last_level::CLUSTER_COMPRESSION_FILE_VERSION;
         use executor::ethrex_output::KNOWN_CHAINS;
         let (_, _, mainnet) = KNOWN_CHAINS[0];
-        let statement = OwnedBlockStatement {
+        let statement = mainnet_statement();
+        let junk = vec![9u8; 64];
+        let one = BlockLevelsFile {
+            statement: statement.clone(),
+            last_level: junk.clone(),
+        }
+        .to_published_bytes(ProofCompression::One)
+        .unwrap();
+        let mut range = one.clone();
+        range[8] = CLUSTER_COMPRESSION_FILE_VERSION;
+        let archive = rkyv::to_bytes::<rkyv::rancor::Error>(&(statement, junk))
+            .unwrap()
+            .to_vec();
+        let dir = scratch("refused-config");
+        for (name, bytes) in [("0x83", range), ("v5", one), ("0x82", archive)] {
+            let path = dir.join(name);
+            fs::write(&path, bytes).unwrap();
+            let error = verify_line(b"not an elf", OsStr::new("-"), &path)
+                .expect_err(name)
+                .to_string();
+            for word in [
+                "chain_config",
+                "chain configuration",
+                "mainnet",
+                &mainnet.to_string(),
+                "CLUSTER VERIFY ACCEPTED",
+            ] {
+                assert!(!error.contains(word), "{name}: `{word}` in {error}");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// ★ A published file whose outer version is a retired one (the
+    /// uncompressed range files 0x81 and 0x82, the rkyv-era version 4) is
+    /// refused by that version before anything is derived, by both readers
+    /// and by `cli verify --statement`'s ([`verify_published`]), each naming
+    /// the version it read and the one it takes. RED target: the version
+    /// checks of `BlockLevelsFile::read_published`.
+    #[test]
+    fn a_retired_outer_version_is_refused_by_number_before_any_derivation() {
+        use crate::lfm::cluster_levels::DERIVATIONS;
+        use crate::lfm::last_level::{CLUSTER_LAST_FILE_VERSION, CLUSTER_POINTS_FILE_VERSION};
+        let one = BlockLevelsFile {
+            statement: mainnet_statement(),
+            last_level: vec![9u8; 64],
+        }
+        .to_published_bytes(ProofCompression::One)
+        .unwrap();
+        let derived = || DERIVATIONS.with(std::cell::Cell::get);
+        let before = derived();
+        let dir = scratch("retired-outer");
+        for version in [CLUSTER_LAST_FILE_VERSION, CLUSTER_POINTS_FILE_VERSION, 4] {
+            let mut bytes = one.clone();
+            bytes[8] = version;
+            let error = BlockLevelsFile::from_published(&bytes, None).unwrap_err();
+            assert_eq!(
+                error,
+                format!("block proof version {version:#x}, expected 0x5")
+            );
+            let error = BlockLevelsFile::from_range_published(&bytes, None).unwrap_err();
+            assert_eq!(
+                error,
+                format!("block proof version {version:#x}, expected 0x83")
+            );
+            let path = dir.join(format!("{version:#x}"));
+            fs::write(&path, &bytes).unwrap();
+            let error = verify_published(b"not an elf", OsStr::new("-"), &path)
+                .map(|_| ())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("block proof version {version:#x}, expected 0x5")),
+                "{version:#x}: {error}"
+            );
+        }
+        assert_eq!(derived(), before, "nothing derived");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A statement stating mainnet's ethrex output, for files a test refuses.
+    fn mainnet_statement() -> OwnedBlockStatement {
+        use executor::ethrex_output::KNOWN_CHAINS;
+        let (_, _, mainnet) = KNOWN_CHAINS[0];
+        OwnedBlockStatement {
             table_num_vars: vec![21, 16, 6],
             runtime_page_ranges: Vec::new(),
             table_counts: crate::TableCounts {
@@ -658,37 +742,7 @@ mod tests {
             fused_memory: [0; 2],
             word_memory: [0; 7],
             call_tables: Vec::new(),
-        };
-        let junk = vec![9u8; 64];
-        let one = BlockLevelsFile {
-            statement: statement.clone(),
-            last_level: junk.clone(),
         }
-        .to_published_bytes(ProofCompression::One)
-        .unwrap();
-        let mut range = one.clone();
-        range[8] = CLUSTER_COMPRESSION_FILE_VERSION;
-        let archive = rkyv::to_bytes::<rkyv::rancor::Error>(&(statement, junk))
-            .unwrap()
-            .to_vec();
-        let dir = scratch("refused-config");
-        for (name, bytes) in [("0x83", range), ("v5", one), ("0x82", archive)] {
-            let path = dir.join(name);
-            fs::write(&path, bytes).unwrap();
-            let error = verify_line(b"not an elf", OsStr::new("-"), &path)
-                .expect_err(name)
-                .to_string();
-            for word in [
-                "chain_config",
-                "chain configuration",
-                "mainnet",
-                &mainnet.to_string(),
-                "CLUSTER VERIFY ACCEPTED",
-            ] {
-                assert!(!error.contains(word), "{name}: `{word}` in {error}");
-            }
-        }
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A fresh directory for one test, named by the test and the pid.

@@ -415,13 +415,81 @@ pub fn checked_base_only(base: &BaseFormat) -> Result<(), Error> {
 pub fn block_statement_tag(_: &BaseFormat) -> Vec<u8> {
     let mut tag = block_tag_prefix().to_vec();
     tag.extend_from_slice(B3_BASE_TAG_SUFFIX);
-    tag.extend_from_slice(format!("/C{B3_BASE_CAP}").as_bytes());
-    let final_vars = match B3_BASE_FINAL {
+    tag.extend_from_slice(format!("/C{}", b3_base_cap()).as_bytes());
+    let final_vars = match b3_base_final() {
         FinalPoly::Off => 0,
         FinalPoly::Vars(v) => v,
     };
     tag.extend_from_slice(format!("/F{final_vars}").as_bytes());
     tag
+}
+
+/// The BLAKE3 base's cap height: [`B3_BASE_CAP`], or in a mutant's own test
+/// process the prover's override ([`test_base`]).
+fn b3_base_cap() -> u8 {
+    #[cfg(test)]
+    if let Some(cap) = test_base::cap() {
+        return cap;
+    }
+    B3_BASE_CAP
+}
+
+/// The BLAKE3 base's final polynomial: [`B3_BASE_FINAL`], or in a mutant's
+/// own test process the prover's override ([`test_base`]).
+fn b3_base_final() -> FinalPoly {
+    #[cfg(test)]
+    if let Some(final_poly) = test_base::final_poly() {
+        return final_poly;
+    }
+    B3_BASE_FINAL
+}
+
+/// TEST ONLY: the BLAKE3 base's cap height and final polynomial moved for
+/// the rest of a default-block mutant's own process, where only the prover
+/// runs (its verifier runs in the parent, at the constants): a base proved
+/// under another cap or final polynomial than the format's must be refused.
+#[cfg(test)]
+pub(crate) mod test_base {
+    use super::FinalPoly;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    const UNSET: u8 = u8::MAX;
+    static CAP: AtomicU8 = AtomicU8::new(UNSET);
+    /// The final polynomial's variables, [`FINAL_OFF`] for none.
+    static FINAL: AtomicU8 = AtomicU8::new(UNSET);
+    const FINAL_OFF: u8 = u8::MAX - 1;
+
+    /// Moves the cap and the final polynomial (`None`: the format's) for the
+    /// rest of this process. Refuses unless the process is a mutant's own.
+    pub(crate) fn set_in_a_mutant_process(cap: Option<u8>, final_poly: Option<FinalPoly>) {
+        assert_eq!(
+            std::env::var("DEFAULT_BLOCK_CHILD").as_deref(),
+            Ok("mutant"),
+            "the base's cap and final polynomial move in a mutant's process of its own"
+        );
+        CAP.store(cap.unwrap_or(UNSET), Ordering::Relaxed);
+        let fin = match final_poly {
+            None => UNSET,
+            Some(FinalPoly::Off) => FINAL_OFF,
+            Some(FinalPoly::Vars(v)) => v,
+        };
+        FINAL.store(fin, Ordering::Relaxed);
+    }
+
+    pub(super) fn cap() -> Option<u8> {
+        match CAP.load(Ordering::Relaxed) {
+            UNSET => None,
+            c => Some(c),
+        }
+    }
+
+    pub(super) fn final_poly() -> Option<FinalPoly> {
+        match FINAL.load(Ordering::Relaxed) {
+            UNSET => None,
+            FINAL_OFF => Some(FinalPoly::Off),
+            v => Some(FinalPoly::Vars(v)),
+        }
+    }
 }
 
 /// The block statement tag's leading part: [`MULTILINEAR_BLOCK_TAG`], or the
@@ -856,8 +924,8 @@ impl BlockFormat {
     pub fn chain_config(&self, shapes: &[(usize, usize)]) -> ChainConfig {
         let mut config = self.group_chain_config(shapes);
         if self.zf.base == BaseFormat::B3_WHIR {
-            config.format.cap = CapPolicy::Fixed(B3_BASE_CAP);
-            config.format.final_poly = B3_BASE_FINAL;
+            config.format.cap = CapPolicy::Fixed(b3_base_cap());
+            config.format.final_poly = b3_base_final();
         }
         // ★ The BLAKE3 base's round form ([`B3Rounds`]): every round's count,
         // round 0's among them, derived for the 128-bit target over ONE union
