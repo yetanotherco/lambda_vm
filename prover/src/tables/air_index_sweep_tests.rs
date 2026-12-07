@@ -18,15 +18,17 @@
 //! set: the LFM chips, every merged AIR the merge can build, and the lean
 //! BLAKE3 tables.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use stark::constraint_ir::Dim;
 use stark::constraints::builder::{ConstraintMeta, MetaBuilder, RootKind, check_dense_index_set};
-use stark::lookup::{LogUpLayout, emit_logup_constraints};
+use stark::lookup::{
+    BusInteraction, BusValue, LinearTerm, LogUpLayout, Multiplicity, emit_logup_constraints,
+};
 use stark::proof::options::ProofOptions;
 use stark::traits::AIR;
 
-use super::types::{GoldilocksExtension as E, GoldilocksField as F};
+use super::types::{BusId, GoldilocksExtension as E, GoldilocksField as F};
 use super::word_memory_tests::{
     frame_with_chips, landed_calls, words_counts, words_statement_calling,
 };
@@ -98,19 +100,6 @@ fn family(name: &str) -> String {
     name.split(['[', ':']).next().unwrap_or("").to_string()
 }
 
-/// Checks every AIR of `airs`, recording each body as `(family, base
-/// constraints)` in `bodies`; the failures, by name.
-fn sweep(label: &str, airs: &[DynAir<'_>], bodies: &mut BTreeSet<(String, usize)>) -> Vec<String> {
-    let mut failures = Vec::new();
-    for air in airs {
-        if let Err(e) = index_faults(*air) {
-            failures.push(format!("{label}: {}: {e}", air.name()));
-        }
-        bodies.insert((family(air.name()), air.num_base_transition_constraints()));
-    }
-    failures
-}
-
 /// The non-mutant `impl ... ConstraintSet<` sites in this crate's non-test
 /// sources: the constraint bodies that exist.
 fn constraint_set_impls() -> usize {
@@ -144,18 +133,29 @@ fn constraint_set_impls() -> usize {
     count
 }
 
-/// ★ Every production AIR's constraint indices are dense, emitted once, base
-/// first and LogUp after, and its captured program has a root of the right
-/// field at each: the block's set under every register, ECDAS and KECCAK_RND
-/// form, and the recursion machine's chips, merged AIRs and lean tables. The
-/// count of distinct bodies checked is at least the count of constraint sets
-/// the crate defines.
-#[test]
-fn every_production_air_emits_each_constraint_index_once() {
+/// Which machine an AIR belongs to: bus ids are each machine's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Machine {
+    Block,
+    Recursion,
+}
+
+/// Calls `f` on every production AIR, with its machine and the set it came
+/// from, building each set from its live constructors: the block's set as the
+/// word census frames it (one table of every family, the word tables, the
+/// chips' and every landed call kind's) under each register, ECDAS and
+/// KECCAK_RND form; the hand-kept `production_airs`; the local-lookup
+/// KECCAK_RND and LOCAL_BYTES; the recursion machine's chips, every merged AIR
+/// the merge can build, and the lean BLAKE3 tables. Returns the AIRs visited.
+fn for_every_production_air(f: &mut dyn FnMut(Machine, &str, DynAir<'_>)) -> usize {
     let opts = ProofOptions::default_test_options();
-    let mut bodies = BTreeSet::new();
-    let mut failures = Vec::new();
-    let mut airs_checked = 0usize;
+    let mut visited = 0usize;
+    let mut visit = |machine: Machine, label: &str, set: &[DynAir<'_>]| {
+        for air in set {
+            f(machine, label, *air);
+        }
+        visited += set.len();
+    };
 
     // The block: the census frame under each AIR-shaping format field.
     for registers in [RegisterFormat::InRow, RegisterFormat::Tokens32] {
@@ -171,10 +171,8 @@ fn every_production_air_emits_each_constraint_index_once() {
                     words_statement_calling(&format, &words_counts(), [1; 7], &landed_calls());
                 let frame = frame_with_chips(&statement, &format)
                     .unwrap_or_else(|e| panic!("{registers:?}/{ecdas:?}/{keccak_rnd:?}: {e:?}"));
-                let set = frame.airs.air_refs();
-                airs_checked += set.len();
                 let label = format!("block {registers:?}/{ecdas:?}/{keccak_rnd:?}");
-                failures.extend(sweep(&label, &set, &mut bodies));
+                visit(Machine::Block, &label, &frame.airs.air_refs());
             }
         }
     }
@@ -182,20 +180,15 @@ fn every_production_air_emits_each_constraint_index_once() {
     // retires (the byte-format REGISTER, ECREC outside its word wrapper).
     let listed = crate::test_utils::production_airs(&opts);
     let set: Vec<DynAir<'_>> = listed.iter().map(|(_, air)| air.as_ref()).collect();
-    airs_checked += set.len();
-    failures.extend(sweep("production_airs", &set, &mut bodies));
+    visit(Machine::Block, "production_airs", &set);
     // Local lookups: KECCAK_RND sending on the local buses, and LOCAL_BYTES.
     let local_rnd = crate::table_airs::create_keccak_rnd_air_for(&opts, KeccakRndForm::LeanLocal);
     let local_bytes = crate::table_airs::create_local_bytes_air(&opts);
-    let local: [DynAir<'_>; 2] = [&local_rnd, &local_bytes];
-    airs_checked += local.len();
-    failures.extend(sweep("local lookups", &local, &mut bodies));
+    visit(Machine::Block, "local lookups", &[&local_rnd, &local_bytes]);
 
     // The recursion machine: the chips, as the W-LFM levels build them.
     let chips = crate::lfm::wlfm::whir_lfm_airs(&opts);
-    let set = chips.air_refs();
-    airs_checked += set.len();
-    failures.extend(sweep("lfm chips", &set, &mut bodies));
+    visit(Machine::Recursion, "lfm chips", &chips.air_refs());
     // Every merged AIR a merge can hold: each set of two or more candidates.
     let heights = [10u8; NUM_LFM_CHIPS];
     for mask in 0u32..(1 << MERGE_CANDIDATES.len()) {
@@ -218,16 +211,45 @@ fn every_production_air_emits_each_constraint_index_once() {
         let merged = crate::lfm::wlfm::whir_lfm_airs(&opts)
             .with_merge(&merge, &heights, &opts)
             .unwrap_or_else(|e| panic!("merge {parts:?}: {e}"));
-        let set = merged.air_refs();
-        airs_checked += set.len();
-        failures.extend(sweep(&format!("lfm merge {parts:?}"), &set, &mut bodies));
+        visit(
+            Machine::Recursion,
+            &format!("lfm merge {parts:?}"),
+            &merged.air_refs(),
+        );
     }
     // The lean BLAKE3 tables: one chunk of each family.
     let lean = B3lAirs::new(&B3lShape::of_rows(1, 1, 1, 1), &opts);
     let set = lean.refs();
     assert!(set.len() >= 6, "the lean set has {} tables", set.len());
-    airs_checked += set.len();
-    failures.extend(sweep("lean tables", &set, &mut bodies));
+    visit(Machine::Recursion, "lean tables", &set);
+    visited
+}
+
+/// ★ Every production AIR's constraint indices are dense, emitted once, base
+/// first and LogUp after, and its captured program has a root of the right
+/// field at each ([`for_every_production_air`]'s sets). The count of distinct
+/// bodies checked is at least the count of constraint sets the crate defines.
+/// Each AIR is also one the multilinear layout takes: the layout's own check
+/// (`check_captured_constraints`) and its boundary-constraint refusal pass.
+#[test]
+fn every_production_air_emits_each_constraint_index_once() {
+    let mut bodies = BTreeSet::new();
+    let mut failures = Vec::new();
+    let airs_checked = for_every_production_air(&mut |_, label, air| {
+        if let Err(e) = index_faults(air) {
+            failures.push(format!("{label}: {}: {e}", air.name()));
+        }
+        if let Err(e) = stark::constraints::builder::check_captured_constraints(
+            air.constraint_program(),
+            air.constraints_meta(),
+        ) {
+            failures.push(format!("{label}: {}: the layout's check: {e}", air.name()));
+        }
+        if let Err(e) = crate::multilinear_prove::refuse_boundary_constraints(air, 2) {
+            failures.push(format!("{label}: {}: {e}", air.name()));
+        }
+        bodies.insert((family(air.name()), air.num_base_transition_constraints()));
+    });
 
     let with_body: Vec<&(String, usize)> = bodies.iter().filter(|(_, n)| *n > 0).collect();
     println!(
@@ -262,8 +284,10 @@ fn every_production_air_emits_each_constraint_index_once() {
 }
 
 /// The sweep's check refuses a body that emits one index twice and another
-/// never, a body with an extension constraint, and a captured program whose
-/// root at an index is the zero node: the sweep is not vacuous.
+/// never and a body with an extension constraint: the sweep is not vacuous.
+/// Release only: a debug build's `AirWithBuses::new` asserts on these bodies
+/// before the sweep's check can answer.
+#[cfg(not(debug_assertions))]
 #[test]
 fn the_index_sweep_refuses_each_fault() {
     use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
@@ -307,4 +331,363 @@ fn the_index_sweep_refuses_each_fault() {
     );
     let ext = air(vec![(0, false), (1, true)]);
     index_faults(&ext).expect_err("an extension constraint in the body");
+}
+
+// ---- the bus shapes of every production AIR ----
+
+/// Goldilocks' order, to compare constants as field elements.
+const P: i128 = 0xFFFF_FFFF_0000_0001;
+
+/// An interaction's bus elements in order: each the constant it is, reduced
+/// into the field, or `None` where it reads a column.
+fn elements(bi: &BusInteraction) -> Vec<Option<i128>> {
+    let mut out = Vec::new();
+    for v in &bi.values {
+        match v {
+            BusValue::Linear(terms)
+                if terms.iter().all(|t| matches!(t, LinearTerm::Constant(_))) =>
+            {
+                let sum: i128 = terms
+                    .iter()
+                    .map(|t| match t {
+                        LinearTerm::Constant(c) => i128::from(*c),
+                        _ => 0,
+                    })
+                    .sum();
+                out.push(Some(sum.rem_euclid(P)));
+            }
+            other => out.extend(std::iter::repeat_n(None, other.num_bus_elements())),
+        }
+    }
+    out
+}
+
+/// The element index at which shapes `a` and `b` hold two different
+/// constants, if any: what keeps a tuple of one length from matching one of
+/// the other, the fingerprint having no length term.
+fn separator(a: &[Option<i128>], b: &[Option<i128>]) -> Option<usize> {
+    a.iter()
+        .zip(b)
+        .position(|(x, y)| matches!((x, y), (Some(x), Some(y)) if x != y))
+}
+
+/// One machine's interactions grouped by bus id: per id, each distinct shape
+/// (its elements) with the first table that has it.
+type Shapes = BTreeMap<u64, BTreeMap<Vec<Option<i128>>, String>>;
+
+/// The ids of `shapes` that carry more than one length, each with the
+/// element indices that separate its shapes of different lengths, and a
+/// fault for each pair of lengths on an id that no constant separates.
+fn length_census(shapes: &Shapes) -> (BTreeMap<u64, BTreeSet<usize>>, BTreeSet<String>) {
+    let mut multi = BTreeMap::new();
+    let mut faults = BTreeSet::new();
+    for (&bus, by_shape) in shapes {
+        let lengths: BTreeSet<usize> = by_shape.keys().map(Vec::len).collect();
+        if lengths.len() < 2 {
+            continue;
+        }
+        let mut at = BTreeSet::new();
+        for (a, name_a) in by_shape {
+            for (b, name_b) in by_shape {
+                if a.len() >= b.len() {
+                    continue;
+                }
+                match separator(a, b) {
+                    Some(k) => {
+                        at.insert(k);
+                    }
+                    None => {
+                        faults.insert(format!(
+                            "bus {bus}: {name_a}'s {} elements and {name_b}'s {} share no \
+                             separating constant",
+                            a.len(),
+                            b.len()
+                        ));
+                    }
+                }
+            }
+        }
+        multi.insert(bus, at);
+    }
+    (multi, faults)
+}
+
+/// Every production AIR set's interactions, grouped by bus id: each block
+/// frame on its own (a block proof is one frame), the local-lookup pair on
+/// its own, and the recursion machine's sets together (a level holds its
+/// chips, merged or not, and its lean tables). `production_airs` is left
+/// out: a hand-kept list, not a set one proof holds (it keeps the byte-format
+/// REGISTER and ECREC the word format retires).
+fn production_shapes() -> BTreeMap<(Machine, String), Shapes> {
+    let mut shapes: BTreeMap<(Machine, String), Shapes> = BTreeMap::new();
+    for_every_production_air(&mut |machine, label, air| {
+        let group = match machine {
+            _ if label == "production_airs" => return,
+            Machine::Block => label.to_string(),
+            Machine::Recursion => "recursion".to_string(),
+        };
+        for bi in air.bus_interactions() {
+            shapes
+                .entry((machine, group.clone()))
+                .or_default()
+                .entry(bi.bus_id)
+                .or_default()
+                .entry(elements(bi))
+                .or_insert_with(|| air.name().to_string());
+        }
+    });
+    shapes
+}
+
+/// The bus ids that carry more than one length, each with the element at
+/// which every shape holds a constant that is a function of its length
+/// alone, one length to one constant:
+/// - `Memw` (14), the byte messages: a 16-element write holds 0 at element 8,
+///   a 24-element read 1 (its register flag, after the eight old bytes);
+/// - `MemWordMsg` (41), the word messages: their kind first, 1 on the
+///   6-element write ([`super::word_memory`]'s `MESSAGE_WRITE`), 0 on the
+///   8-element access (`MESSAGE_ACCESS`);
+/// - `B3lXor` (43), the lean BLAKE3 tables' byte operations: the operation
+///   first, a different one for each length.
+const PINNED_TWO_LENGTH_BUSES: [(Machine, BusId, usize); 3] = [
+    (Machine::Block, BusId::Memw, 8),
+    (Machine::Block, BusId::MemWordMsg, 0),
+    (Machine::Recursion, BusId::B3lXor, 0),
+];
+
+/// Each length's constant at element `k` of `by_shape`'s shapes, or why
+/// element `k` does not separate them: a shape with no constant there, one
+/// length with two constants, or two lengths with one.
+fn constants_at(
+    by_shape: &BTreeMap<Vec<Option<i128>>, String>,
+    k: usize,
+) -> Result<BTreeMap<usize, i128>, String> {
+    let mut of_length = BTreeMap::new();
+    for (shape, name) in by_shape {
+        let Some(&Some(c)) = shape.get(k) else {
+            return Err(format!("{name}: no constant at element {k}"));
+        };
+        if *of_length.entry(shape.len()).or_insert(c) != c {
+            return Err(format!(
+                "{name}: {} elements with two constants at {k}",
+                shape.len()
+            ));
+        }
+    }
+    let distinct: BTreeSet<i128> = of_length.values().copied().collect();
+    if distinct.len() != of_length.len() {
+        return Err(format!(
+            "two lengths share a constant at {k}: {of_length:?}"
+        ));
+    }
+    Ok(of_length)
+}
+
+/// ★ One message length per bus id in each production AIR set, but the
+/// pinned ones ([`PINNED_TWO_LENGTH_BUSES`]), and on those one element holds a
+/// constant that tells the lengths apart. The fingerprint has no length term:
+/// `(e_1..e_k)` and `(e_1..e_k, 0..0)` are one polynomial in alpha, so two
+/// shapes of different lengths on one id must differ in a constant. Every
+/// pair of different lengths is also checked for a separating constant
+/// anywhere.
+#[test]
+fn each_bus_id_carries_one_length_or_a_pinned_separating_constant() {
+    let shapes = production_shapes();
+    let pinned: BTreeMap<(Machine, u64), usize> = PINNED_TWO_LENGTH_BUSES
+        .iter()
+        .map(|&(machine, bus, k)| ((machine, bus as u64), k))
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut faults = Vec::new();
+    for ((machine, group), by_bus) in &shapes {
+        let (multi, unseparated) = length_census(by_bus);
+        faults.extend(unseparated.into_iter().map(|f| format!("{group}: {f}")));
+        for bus in multi.keys() {
+            let Some(&k) = pinned.get(&(*machine, *bus)) else {
+                faults.push(format!("{group}: bus {bus} carries two lengths, unpinned"));
+                continue;
+            };
+            seen.insert((*machine, *bus));
+            match constants_at(&by_bus[bus], k) {
+                Ok(of_length) => {
+                    println!("TWO-LENGTH BUS {group} {bus}: at element {k}, {of_length:?}")
+                }
+                Err(e) => faults.push(format!("{group}: bus {bus}: {e}")),
+            }
+        }
+    }
+    assert!(faults.is_empty(), "{faults:#?}");
+    let pinned_ids: BTreeSet<(Machine, u64)> = pinned.keys().copied().collect();
+    assert_eq!(seen, pinned_ids, "a pinned bus carries one length now");
+    // The word messages' kinds, by name.
+    for ((_, group), by_bus) in &shapes {
+        if let Some(words) = by_bus.get(&(BusId::MemWordMsg as u64)) {
+            let of_length = constants_at(words, 0).expect("the kinds separate");
+            assert_eq!(
+                of_length,
+                BTreeMap::from([
+                    (6, i128::from(super::word_memory::MESSAGE_WRITE)),
+                    (8, i128::from(super::word_memory::MESSAGE_ACCESS)),
+                ]),
+                "{group}"
+            );
+        }
+    }
+}
+
+/// The census refuses the word messages with their kind dropped from the
+/// write (`write_message` without its leading constant): its 5 elements
+/// then match the access's first 5 wherever the access's are zero.
+#[test]
+fn the_length_census_refuses_a_write_without_its_kind() {
+    use super::word_memory::{access_message, write_message};
+    let col = |c: usize| BusValue::column(c);
+    let write = write_message([col(0), col(1)], col(2), [col(3), col(4)]);
+    let access = access_message([col(0), col(1)], col(2), [col(3), col(4)], [col(5), col(6)]);
+    let shapes_of = |write: Vec<BusValue>| -> Shapes {
+        let mut by_shape = BTreeMap::new();
+        for (name, values) in [("WRITER", write), ("ACCESSOR", access.clone())] {
+            let bi = BusInteraction::new(BusId::MemWordMsg, Multiplicity::One, values, true);
+            by_shape.insert(elements(&bi), name.to_string());
+        }
+        BTreeMap::from([(BusId::MemWordMsg as u64, by_shape)])
+    };
+    let (honest, faults) = length_census(&shapes_of(write.clone()));
+    assert!(faults.is_empty(), "{faults:?}");
+    assert_eq!(
+        honest,
+        BTreeMap::from([(BusId::MemWordMsg as u64, BTreeSet::from([0]))])
+    );
+    constants_at(&shapes_of(write.clone())[&(BusId::MemWordMsg as u64)], 0)
+        .expect("the kinds at element 0");
+    let stripped = shapes_of(write[1..].to_vec());
+    let (_, faults) = length_census(&stripped);
+    assert_eq!(faults.len(), 1, "no kind on the write: {faults:?}");
+    constants_at(&stripped[&(BusId::MemWordMsg as u64)], 0)
+        .expect_err("no kind at the write's element 0");
+    assert!(
+        faults
+            .iter()
+            .all(|f| f.contains("share no separating constant")),
+        "{faults:?}"
+    );
+}
+
+/// What an interaction of `name` reads past its AIR's `width` main columns.
+fn width_faults(name: &str, width: usize, interactions: &[BusInteraction]) -> Vec<String> {
+    interactions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, bi)| {
+            let last = *bi.columns_read().last()?;
+            (last >= width)
+                .then(|| format!("{name}: interaction {i} reads column {last} of {width}"))
+        })
+        .collect()
+}
+
+/// ★ Every production interaction reads only columns inside its AIR's main
+/// width: past it, the multilinear bus would read the column as zero on the
+/// prover and the verifier alike, tying nothing to the bus.
+#[test]
+fn every_production_interaction_reads_inside_its_width() {
+    let mut faults = Vec::new();
+    let mut interactions = 0usize;
+    let airs = for_every_production_air(&mut |_, label, air| {
+        interactions += air.bus_interactions().len();
+        faults.extend(
+            width_faults(air.name(), air.trace_layout().0, air.bus_interactions())
+                .into_iter()
+                .map(|f| format!("{label}: {f}")),
+        );
+    });
+    println!(
+        "IN-WIDTH: {airs} AIRs, {interactions} interactions, {} faults",
+        faults.len()
+    );
+    assert!(faults.is_empty(), "{faults:#?}");
+    assert!(interactions > 1000, "{interactions} interactions");
+}
+
+/// The width check flags an interaction whose value or multiplicity reads the
+/// first column past the width.
+#[test]
+fn the_width_check_flags_a_column_past_the_width() {
+    let inside = vec![BusInteraction::new(
+        BusId::Memw,
+        Multiplicity::Column(2),
+        vec![BusValue::column(0), BusValue::column(1)],
+        true,
+    )];
+    assert!(width_faults("T", 3, &inside).is_empty());
+    let value_past = vec![BusInteraction::new(
+        BusId::Memw,
+        Multiplicity::One,
+        vec![BusValue::column(0), BusValue::column(3)],
+        true,
+    )];
+    assert_eq!(
+        width_faults("T", 3, &value_past),
+        ["T: interaction 0 reads column 3 of 3"]
+    );
+    let multiplicity_past = vec![BusInteraction::new(
+        BusId::Memw,
+        Multiplicity::Column(3),
+        vec![BusValue::column(0)],
+        true,
+    )];
+    assert_eq!(width_faults("T", 3, &multiplicity_past).len(), 1);
+}
+
+/// ★ The multilinear layout refuses an AIR that declares a boundary
+/// constraint (the statement never reads one), and takes the same AIR without
+/// it: the LogUp accumulator's own start is let through.
+#[test]
+fn the_layout_refuses_an_air_with_a_boundary_constraint() {
+    use math::field::element::FieldElement;
+    use stark::constraints::boundary::BoundaryConstraint;
+    use stark::constraints::builder::EmptyConstraints;
+    use stark::lookup::{AirWithBuses, AuxiliaryTraceBuildData, BoundaryConstraintBuilder};
+
+    struct PinFirstRow;
+    impl BoundaryConstraintBuilder<F, E, ()> for PinFirstRow {
+        fn boundary_constraints(_: &(), _: &[FieldElement<E>]) -> Vec<BoundaryConstraint<E>> {
+            vec![BoundaryConstraint::new_main(
+                0,
+                0,
+                FieldElement::<E>::zero(),
+            )]
+        }
+    }
+    let opts = ProofOptions::default_test_options();
+    let interactions = || AuxiliaryTraceBuildData {
+        interactions: vec![BusInteraction::new(
+            BusId::Memw,
+            Multiplicity::One,
+            vec![BusValue::column(0)],
+            true,
+        )],
+    };
+    let honest = AirWithBuses::<F, E, stark::lookup::NullBoundaryConstraintBuilder, (), _>::new(
+        2,
+        interactions(),
+        &opts,
+        1,
+        EmptyConstraints,
+    );
+    crate::multilinear_prove::layout_of(&honest, 2, 3).expect("no declared boundary");
+    let pinned = AirWithBuses::<F, E, PinFirstRow, (), _>::new(
+        2,
+        interactions(),
+        &opts,
+        1,
+        EmptyConstraints,
+    );
+    match crate::multilinear_prove::layout_of(&pinned, 2, 3) {
+        Err(multilinear::Error::MalformedConstraints(e)) => {
+            assert!(e.contains("1 boundary constraints"), "{e}")
+        }
+        Err(e) => panic!("refused for another reason: {e:?}"),
+        Ok(_) => panic!("a declared boundary constraint laid out"),
+    }
 }

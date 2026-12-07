@@ -33,6 +33,42 @@ fn test_constant_helper() {
     }
 }
 
+/// The one bus element a constant contributes, evaluated over no columns.
+fn value_of(v: &BusValue) -> FE {
+    let elements = v.combine_from(|_| FE::zero());
+    assert_eq!(elements.len(), 1);
+    elements[0]
+}
+
+/// ★ A constant of 2^63 or more is itself, not `value - 2^64` (which an `i64`
+/// cast would give: `value - 2^32 + 1` in Goldilocks); one below 2^63 keeps
+/// its single `Constant` term, so no existing interaction changes shape.
+#[test]
+fn a_constant_at_or_past_two_to_the_63_is_itself() {
+    for value in [
+        1u64 << 63,
+        (1 << 63) + 1,
+        0xFFFF_FFFF_0000_0000,
+        0xFFFF_FFFF_0000_0001,
+        u64::MAX - 1,
+        u64::MAX,
+    ] {
+        assert_eq!(
+            value_of(&BusValue::constant(value)),
+            FE::from(value),
+            "constant({value:#x})"
+        );
+    }
+    for value in [0u64, 1, 0x42, (1 << 32) - 1, (1 << 63) - 1] {
+        let v = BusValue::constant(value);
+        assert_eq!(
+            v,
+            BusValue::Linear(vec![LinearTerm::Constant(value as i64)])
+        );
+        assert_eq!(value_of(&v), FE::from(value));
+    }
+}
+
 // =============================================================================
 // Metadata tests
 // =============================================================================

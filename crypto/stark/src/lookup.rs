@@ -569,11 +569,29 @@ pub enum BusValue {
 }
 
 impl BusValue {
-    /// Creates a constant value (no columns).
+    /// Creates a constant value (no columns): `value` itself, every `u64`.
     ///
     /// Example: `BusValue::constant(0x42)` for a table ID or opcode.
+    ///
+    /// Below 2^63 it is the one term `Constant(value)`. At or past it, an
+    /// `i64` would wrap to `value - 2^64`, which in a field of order below
+    /// 2^64 is not `value` (in Goldilocks it is `value - 2^32 + 1`), so the
+    /// value is written as three non-negative terms that each fit an `i64`
+    /// and sum to it exactly.
     pub fn constant(value: u64) -> Self {
-        BusValue::Linear(vec![LinearTerm::Constant(value as i64)])
+        match i64::try_from(value) {
+            Ok(v) => BusValue::Linear(vec![LinearTerm::Constant(v)]),
+            Err(_) => {
+                let third = value / 3;
+                // `third < 2^63` and `value - 2 * third <= third + 2 < 2^63`.
+                let rest = value - 2 * third;
+                BusValue::Linear(vec![
+                    LinearTerm::Constant(third as i64),
+                    LinearTerm::Constant(third as i64),
+                    LinearTerm::Constant(rest as i64),
+                ])
+            }
+        }
     }
 
     /// Creates a single column value with coefficient 1.

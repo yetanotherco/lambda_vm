@@ -258,6 +258,7 @@ pub(crate) fn layout_of<'a>(
     width: usize,
     num_vars: usize,
 ) -> Result<TableLayout<'a, F, E>, multilinear::Error> {
+    refuse_boundary_constraints(air, num_vars)?;
     TableLayout::<F, E>::new(
         air.constraint_program(),
         air.constraints_meta(),
@@ -271,6 +272,42 @@ pub(crate) fn layout_of<'a>(
         // the verifier's digests take it.
         layout.with_preprocessed_count(declared_preprocessed_count(air))
     })
+}
+
+/// Refuses an AIR that declares a boundary constraint: the multilinear
+/// statement is the transition constraints and the bus, and never reads
+/// [`AIR::boundary_constraints`], so a declared one would be dropped, on the
+/// prover and the verifier alike. The one constraint an `AirWithBuses` adds
+/// itself, its LogUp accumulator's start (the last auxiliary column at 0 on
+/// the first row), belongs to the auxiliary columns the bus replaces, and is
+/// let through.
+pub(crate) fn refuse_boundary_constraints(
+    air: &dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>,
+    num_vars: usize,
+) -> Result<(), multilinear::Error> {
+    use math::field::element::FieldElement;
+    let challenges = [FieldElement::<E>::zero(), FieldElement::<E>::zero()];
+    let aux = air.trace_layout().1;
+    let declared = air
+        .boundary_constraints(&(), &challenges, None, 1 << num_vars)
+        .constraints
+        .into_iter()
+        .filter(|bc| {
+            let accumulator_start = bc.is_aux
+                && aux > 0
+                && bc.col == aux - 1
+                && bc.step == 0
+                && bc.value == FieldElement::<E>::zero();
+            !accumulator_start
+        })
+        .count();
+    if declared > 0 {
+        return Err(multilinear::Error::MalformedConstraints(format!(
+            "{}: {declared} boundary constraints, which the multilinear statement does not take",
+            air.name()
+        )));
+    }
+    Ok(())
 }
 
 /// The number of preprocessed columns `air` DECLARES: its
