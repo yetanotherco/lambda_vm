@@ -4399,14 +4399,13 @@ fn no_production_code_builds_weakened_verifier_checks() {
 ///   `verifier_level_plan` under the packed cap check and verifies the tight
 ///   last proof through `verify_levels_with_points`;
 /// - each link of the path: `verifier_level_plan` calls
-///   `verifier_level_plan_with`, which calls `level_plan_with(.., None, true,
-///   Some(cap_mux), false)`: no prepared roots, the inverse share form, the
-///   named cap check and no chip rows measured (one leaf reads none), before
-///   anything is emitted;
+///   `verifier_level_plan_with`, which calls `level_plan_with(.., None,
+///   Some(cap_mux), false)`: no prepared roots, the named cap check and no
+///   chip rows measured (one leaf reads none), before anything is emitted;
 /// - `level_plan_with` derives through the share-taking derivations only and
 ///   passes the cap check on;
 /// - every later level's child carries the plan's cap check;
-/// - no function on the path reads `share_inverse()`, `cap_mux()`,
+/// - no function on the path reads `cap_mux()`,
 ///   `plan_lean()`, the process's last level or a BLAKE3 base knob
 ///   (`b3_base_…`), and `pin_family` reads no environment;
 /// - the plan-taking calls and the unbound chain are test-only.
@@ -4424,7 +4423,6 @@ fn the_levels_verifier_derives_its_plan_and_takes_none() {
     };
     // `last_level(` is the process's last-level knob.
     let knobs = [
-        "share_inverse()",
         "cap_mux()",
         "b3_base_",
         "std::env",
@@ -4442,13 +4440,12 @@ fn the_levels_verifier_derives_its_plan_and_takes_none() {
         ),
         ("verifier_level_plan", "verifier_level_plan_with("),
         ("verifier_level_plan_with", "level_plan_with("),
-        ("verifier_level_plan_with", "None, true, Some(cap_mux)"),
+        ("verifier_level_plan_with", "None, Some(cap_mux), false"),
         // A verifier's plan measures no chip rows, whatever the prover's
         // lean-plan knob says: nothing on its path reads them.
         ("verifier_level_plan_with", "Some(cap_mux), false, )"),
-        ("level_plan_with", "measure, share_inverse, cap_mux, )"),
         ("level_plan_with", "derive_blake3_with_share("),
-        ("level_plan_with", "share_inverse, cap_mux, )"),
+        ("level_plan_with", "measure, cap_mux, )"),
         ("child_of_build", "cap_mux: plan.cap_mux()"),
     ];
     for (function, call) in links {

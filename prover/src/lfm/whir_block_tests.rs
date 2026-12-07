@@ -387,13 +387,12 @@ fn whir_block_leaves_execute_and_close_the_bus() {
     }
 }
 
-/// ★ W1: the leaf's bus share ([`emit_share`]). Under the inverse form (the
-/// default) a zero `q` has no satisfying assignment whatever `p` is —
-/// `q · inv = 1` — which is the host's `contribution() = None` refusal. The
-/// former `ediv(p, q)` (`emit_share(.., false)`) refuses `q = 0` only when
-/// `p ≠ 0`: at `p = q = 0` its constraint `q · out = p` holds for every `out`
-/// (the executor writes 1), so the share is free — the gap the inverse form
-/// closes.
+/// ★ W1: the leaf's bus share ([`emit_share`]): a zero `q` has no satisfying
+/// assignment whatever `p` is — `q · inv = 1` — which is the host's
+/// `contribution() = None` refusal. The quotient `ediv(p, q)`, emitted here
+/// as the mutant, refuses `q = 0` only when `p ≠ 0`: at `p = q = 0` its
+/// constraint `q · out = p` holds for every `out` (the executor writes 1), so
+/// the share would be free — the gap the inverse form closes.
 #[test]
 fn a_zero_denominator_has_no_satisfying_assignment() {
     let run = |p: u64, q: u64, inverse: bool| {
@@ -401,7 +400,11 @@ fn a_zero_denominator_has_no_satisfying_assignment() {
         let a = b.declare_arena(2);
         let p_wire = b.hint_word(a, 0).as_ext();
         let q_wire = b.hint_word(a, 1).as_ext();
-        let share = emit_share(&mut b, p_wire, q_wire, inverse);
+        let share = if inverse {
+            emit_share(&mut b, p_wire, q_wire)
+        } else {
+            b.ediv(p_wire, q_wire)
+        };
         b.public(share.as_cell());
         let program = compile(b.finish());
         let words = vec![
@@ -420,7 +423,7 @@ fn a_zero_denominator_has_no_satisfying_assignment() {
     );
     assert!(
         run(0, 0, false).is_ok(),
-        "the default ediv(p, q) executes p = q = 0 (its share is free): the gap"
+        "the quotient ediv(p, q) executes p = q = 0 (its share is free): the gap"
     );
 }
 
@@ -590,7 +593,6 @@ fn a_block_leaf_refuses_wrong_prepared_openings() {
             wrong.statement(),
             1,
             Some(&prover_roots),
-            true,
             true,
             None,
         )

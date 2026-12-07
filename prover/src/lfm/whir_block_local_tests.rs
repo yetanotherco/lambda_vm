@@ -874,39 +874,3 @@ fn the_local_transcript_reads_the_fronts_cells_not_hints() {
     );
 }
 
-/// ★ The local balance's shares are `p · (1/q)` whatever the leaves' share
-/// knob: under the quotient form (`share_inverse` off) the leaf emits the
-/// same local balance as under the inverse form, and the mutant whose local
-/// shares follow the knob emits one product fewer per local tree there —
-/// a quotient share is free at `p = q = 0`. Under the inverse form the
-/// mutant is the leaf.
-#[test]
-#[ignore = "proves a small block under local lookups; box tier"]
-fn the_local_balance_divides_p_by_q_whatever_the_share_knob() {
-    let format = b3_local();
-    let proof = honest(&format);
-    let plan = plan_under(&format, proof.statement()).expect("the plan derives");
-    let g = local_groups(&proof)[0];
-    let k = leaf_of(&plan, g);
-    let trees: usize = plan
-        .partition()
-        .leaf(k)
-        .iter()
-        .map(|&h| proof.local[h].bus_outputs.len())
-        .sum();
-    assert!(trees > 0);
-    let quotient = plan.with_share_inverse(false);
-    let real = leaf_under(&quotient, k, Fault::None);
-    let knob = leaf_under(&quotient, k, Fault::LocalShareKnob);
-    assert_eq!(
-        real.instrs.len(),
-        knob.instrs.len() + trees,
-        "one product (p · 1/q) a local tree that the knob's quotient form drops"
-    );
-    let inverse = quotient.with_share_inverse(true);
-    assert_eq!(
-        leaf_under(&inverse, k, Fault::None).instrs.len(),
-        leaf_under(&inverse, k, Fault::LocalShareKnob).instrs.len(),
-        "under the inverse form the mutant is the leaf"
-    );
-}

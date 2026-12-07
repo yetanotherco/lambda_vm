@@ -1010,7 +1010,6 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
     // definitions above exist only under `cfg(test)` (the lint's non-test
     // passes build the lib without them).
     let knobs = [
-        "share_inverse()",
         "cap_mux()",
         "b3_base_",
         "std::env",

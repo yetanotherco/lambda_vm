@@ -248,7 +248,6 @@ pub(crate) fn cluster_plan_from(
         1,
         prepared,
         false,
-        true,
         Some(CapMux::Packed),
     )?;
     match map {

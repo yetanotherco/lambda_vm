@@ -676,7 +676,7 @@ fn emit_wlfm_leg_digesting(
     // ---- 4. the closure, against the PUBLIC balance of the hinted words.
     let mut sum = b.ext_const(&FEE::zero());
     for (p, q) in &outputs {
-        let share = emit_share(b, *p, *q, true);
+        let share = emit_share(b, *p, *q);
         sum = b.eadd(sum, share);
     }
     let target = emit_public_balance(b, &publics, z, alpha);

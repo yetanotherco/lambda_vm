@@ -73,19 +73,14 @@ use super::word::{LfmWord, base_word};
 /// The leaf that subtracts the COMMIT-bus target.
 pub const CARRIER: usize = 0;
 
-/// One table's share `p/q` of the block's bus sum. XALU division constrains
-/// `q · out = p`, so `ediv(p, q)` has no satisfying assignment when `q = 0`
-/// and `p ≠ 0`, but leaves `out` free when `p = q = 0`. With `inverse`, the
-/// share is `p · ediv(1, q)`: `q · inv = 1` has no assignment for any `q = 0`,
-/// whatever `p` is — the host's `contribution() = None` refusal.
-pub fn emit_share(b: &mut LfmBuilder, p: Ext, q: Ext, inverse: bool) -> Ext {
-    if inverse {
-        let one = b.ext_const(&FEE::one());
-        let inv = b.ediv(one, q);
-        b.emul(p, inv)
-    } else {
-        b.ediv(p, q)
-    }
+/// One table's share `p/q` of the block's bus sum, as `p · ediv(1, q)`:
+/// `q · inv = 1` has no assignment for any `q = 0`, whatever `p` is — the
+/// host's `contribution() = None` refusal. Never `ediv(p, q)`: XALU division
+/// constrains `q · out = p`, which leaves `out` free at `p = q = 0`.
+pub fn emit_share(b: &mut LfmBuilder, p: Ext, q: Ext) -> Ext {
+    let one = b.ext_const(&FEE::one());
+    let inv = b.ediv(one, q);
+    b.emul(p, inv)
 }
 
 /// Which groups each leaf verifies: lists of group indices that together cover
@@ -349,9 +344,6 @@ pub struct WhirBlockPlan {
     commit_labels: Option<Vec<usize>>,
     /// How the leaves check each chain's queries: the format's.
     leaf_query: LeafQuery,
-    /// Whether a leaf's bus share is `p · (1/q)` ([`emit_share`]): always on
-    /// outside a test's mutant ([`Self::with_share_inverse`]).
-    share_inverse: bool,
     /// A digest of the statement, published by each range leaf or closed level.
     id: [u8; 32],
     /// Local lookups ([`BlockFormat::local_lookups`]), the deriver's own: the
@@ -386,17 +378,6 @@ fn local_state_first() -> bool {
     {
         true
     }
-}
-
-/// The local balance's share form: `p · (1/q)` always, whatever the leaves'
-/// share knob `knob` says — but under a test's mutant, which follows it.
-#[cfg_attr(not(test), allow(unused_variables))]
-fn local_share_inverse(knob: bool) -> bool {
-    #[cfg(test)]
-    if local_faults::get() == local_faults::Fault::LocalShareKnob {
-        return knob;
-    }
-    true
 }
 
 /// A plan's local lookups: the format's local buses
@@ -479,7 +460,6 @@ impl WhirBlockPlan {
             num_leaves.unwrap_or(1),
             None,
             true,
-            true,
             None,
         )
     }
@@ -512,15 +492,13 @@ impl WhirBlockPlan {
             num_leaves,
             prepared_roots,
             true,
-            true,
             None,
         )
     }
 
-    /// [`Self::derive_blake3`] with the leaves' share form named
-    /// (`share_inverse`, [`emit_share`]): the
-    /// pinned levels verifier's derivation. `measure` as
-    /// the emitted program's measurement switch.
+    /// [`Self::derive_blake3`] with the programs' cap check named (`cap_mux`):
+    /// the pinned levels verifier's derivation. `measure` as the emitted
+    /// program's measurement switch.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn derive_blake3_with_share(
         elf_bytes: &[u8],
@@ -530,7 +508,6 @@ impl WhirBlockPlan {
         num_leaves: usize,
         prepared_roots: Option<&[(usize, Vec<Commitment>)]>,
         measure: bool,
-        share_inverse: bool,
         cap_mux: Option<super::merkle_cap::CapMux>,
     ) -> Result<Self, String> {
         Self::derive_blake3_with_share_from(
@@ -541,7 +518,6 @@ impl WhirBlockPlan {
             num_leaves,
             prepared_roots.into(),
             measure,
-            share_inverse,
             cap_mux,
         )
     }
@@ -557,7 +533,6 @@ impl WhirBlockPlan {
         num_leaves: usize,
         prepared_roots: PreparedRootsFrom<'_>,
         measure: bool,
-        share_inverse: bool,
         cap_mux: Option<super::merkle_cap::CapMux>,
     ) -> Result<Self, String> {
         if format.zf.base != stark::proof::options::BaseFormat::B3_WHIR {
@@ -574,7 +549,6 @@ impl WhirBlockPlan {
             num_leaves,
             prepared_roots,
             measure,
-            share_inverse,
             cap_mux,
         )
     }
@@ -594,7 +568,6 @@ impl WhirBlockPlan {
         num_leaves: usize,
         prepared_roots: PreparedRootsFrom<'_>,
         measure: bool,
-        share_inverse: bool,
         cap_mux: Option<super::merkle_cap::CapMux>,
     ) -> Result<Self, String> {
         let wrap_hash = super::edsl::WrapHash::Blake3;
@@ -882,7 +855,6 @@ impl WhirBlockPlan {
             partition,
             commit_labels: None,
             leaf_query: format.leaf_query,
-            share_inverse,
             id,
             local,
         };
@@ -984,14 +956,6 @@ impl WhirBlockPlan {
             .as_ref()
             .and_then(|local| local.classes.get(g))
             .and_then(Option::as_ref)
-    }
-
-    /// Test only: this plan with its leaves' share form `inverse`
-    /// ([`emit_share`]) instead of the derivation's.
-    #[cfg(test)]
-    pub(crate) fn with_share_inverse(mut self, inverse: bool) -> Self {
-        self.share_inverse = inverse;
-        self
     }
 
     /// The chain shape of a stack of `n_stack` variables, at the base's tree
@@ -1794,13 +1758,10 @@ pub(crate) struct VerifierPresets {
     pub(crate) base_options: crate::ProofOptions,
     #[cfg(test)]
     pub(crate) wrap_options: crate::ProofOptions,
-    #[cfg(test)]
-    pub(crate) share_inverse: bool,
 }
 
 /// The presets for a verifier that checks under `format`: the options under
-/// `format.zf` (never the process's format) and the share form `p · (1/q)`
-/// (always the inverse form).
+/// `format.zf` (never the process's format).
 #[cfg(test)]
 pub(crate) fn verifier_presets(format: BlockFormat) -> VerifierPresets {
     VerifierPresets {
@@ -1808,8 +1769,6 @@ pub(crate) fn verifier_presets(format: BlockFormat) -> VerifierPresets {
         base_options: super::proof::block_base_options_under(&format.zf),
         #[cfg(test)]
         wrap_options: super::proof::aggregation_wrap_options_under(&format.zf),
-        #[cfg(test)]
-        share_inverse: true,
         format,
     }
 }
@@ -1835,7 +1794,6 @@ pub(crate) fn verifier_plan(
         1,
         None,
         true,
-        presets.share_inverse,
         None,
     )
 }
@@ -2829,12 +2787,10 @@ fn emit_local_argue(
     );
     // The local balance, over every local tree's output (a cut table's chunks
     // each), as the host sums them, in an accumulator of its own (never the
-    // leaf's published share). Each share is `p · (1/q)` whatever the
-    // process's share knob: `ediv(p, q)` would leave a share free at
-    // `p = q = 0`.
+    // leaf's published share). Each share is `p · (1/q)` ([`emit_share`]).
     let mut sum: Option<Ext> = None;
     for (p, q) in &store.bus_outputs {
-        let share = emit_share(b, *p, *q, local_share_inverse(plan.share_inverse));
+        let share = emit_share(b, *p, *q);
         sum = Some(match sum {
             None => share,
             Some(running) => b.eadd(running, share),
@@ -3458,9 +3414,8 @@ fn emit_leaf_tail(
     // ---- 3. the leaf's share of the bus: Σ p/q, less the COMMIT-bus target on
     // the carrier (commits are indexed from 0 in a block).
     let mut sum: Option<Ext> = None;
-    let inverse = plan.share_inverse;
     for (p, q) in outputs {
-        let share = emit_share(b, *p, *q, inverse);
+        let share = emit_share(b, *p, *q);
         sum = Some(match sum {
             None => share,
             Some(running) => b.eadd(running, share),
@@ -3988,8 +3943,6 @@ pub(crate) mod local_faults {
         /// The local transcript reads its roots and answers from hints of
         /// its own (the group's first words), not the front's cells.
         HintedLocalCells,
-        /// The local balance's shares follow the process's share knob.
-        LocalShareKnob,
         /// The class split's key leaves out the tables' digests (their
         /// families, degrees and factor counts only), so groups of one
         /// family list at different heights share one split.

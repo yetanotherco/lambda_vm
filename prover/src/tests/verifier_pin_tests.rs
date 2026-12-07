@@ -367,7 +367,6 @@ fn the_pinned_presets_hold_under_an_environment_off_the_default() {
         crate::block_whir::BLOCK_PAGE_RUN_LOG2,
         "the verifier's page runs are its named constant, not the environment's"
     );
-    assert!(pinned.share_inverse);
     assert_eq!(
         debug(&pinned.base_options),
         debug(&crate::lfm::proof::block_base_options_under(
@@ -413,7 +412,6 @@ fn the_pinned_presets_hold_under_an_environment_off_the_default() {
         crate::tables::keccak_rnd::KeccakRndForm::Lean,
         "the named-choice presets hold the pinned KECCAK_RND form"
     );
-    assert!(at.share_inverse);
 
     // The concrete case: a blowup-4 proof is not taken for a production block
     // proof. Over one statement (the median mix's), the plan the verifier

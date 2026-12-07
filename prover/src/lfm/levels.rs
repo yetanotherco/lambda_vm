@@ -386,14 +386,12 @@ pub(crate) fn level_plan_measured(
         format,
         statement,
         prepared_roots,
-        true,
         None,
         measure,
     )
 }
 
-/// [`level_plan`] with the leaves' share form named (`share_inverse`,
-/// `whir_block::emit_share`), and the programs' cap check named (`cap_mux`;
+/// [`level_plan`] with the programs' cap check named (`cap_mux`;
 /// `None` is [`CapMux::Packed`])
 /// before the derivation emits anything; `measure` as
 /// [`level_plan_measured`]'s (a verifier never measures).
@@ -404,7 +402,6 @@ fn level_plan_with(
     format: &crate::block_whir::BlockFormat,
     statement: crate::block_whir::BlockStatement<'_>,
     prepared_roots: Option<&[(usize, Vec<multilinear::whir_commit::Commitment>)]>,
-    share_inverse: bool,
     cap_mux: Option<CapMux>,
     measure: bool,
 ) -> Result<WhirBlockPlan, String> {
@@ -418,7 +415,6 @@ fn level_plan_with(
         1,
         prepared_roots,
         measure,
-        share_inverse,
         cap_mux,
     )?;
     Ok(plan)
@@ -2969,7 +2965,6 @@ fn verifier_level_plan_with(
         format,
         statement,
         None,
-        true,
         Some(cap_mux),
         false,
     )

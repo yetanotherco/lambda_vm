@@ -436,7 +436,10 @@ impl LfmBuilder {
     pub fn mul(&mut self, a: Felt, b: Felt) -> Felt {
         self.balu(BaseOp::Mul, a, b, None)
     }
-    /// `a / b` under the machine convention `0/0 = 1`, `x/0 = error`.
+    /// `a / b`, constrained as `b · out = a`: `x/0` (x ≠ 0) has no proof, and at
+    /// `0/0` the proof leaves `out` free (the executor writes 1, a convention
+    /// the proof does not enforce). Never divide by a value that can be 0
+    /// where `0/0` could be read.
     pub fn div(&mut self, a: Felt, b: Felt) -> Felt {
         self.balu(BaseOp::Div, a, b, None)
     }
@@ -474,7 +477,10 @@ impl LfmBuilder {
     pub fn emul(&mut self, a: Ext, b: Ext) -> Ext {
         self.xalu(ExtOp::Mul, a.0, b.0, None)
     }
-    /// `a / b` under `0/0 = (1, 0, 0)`, `x/0 = error`.
+    /// `a / b`, constrained as `b · out = a`: `x/0` (x ≠ 0) has no proof, and at
+    /// `0/0` the proof leaves `out` free (the executor writes `(1, 0, 0)`, a
+    /// convention the proof does not enforce). A divisor that can be 0 takes
+    /// `a · ediv(1, b)` instead (`whir_block::emit_share`).
     pub fn ediv(&mut self, a: Ext, b: Ext) -> Ext {
         self.xalu(ExtOp::Div, a.0, b.0, None)
     }
