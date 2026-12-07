@@ -101,7 +101,6 @@ fn format_fields(f: &BlockFormat) -> Vec<(&'static str, String)> {
         whir_blowup,
         whir_leaves,
         whir_trees,
-        lfm_merge,
         base,
     } = zf;
     vec![
@@ -116,7 +115,6 @@ fn format_fields(f: &BlockFormat) -> Vec<(&'static str, String)> {
         ("zf.whir_blowup", format!("{whir_blowup:?}")),
         ("zf.whir_leaves", format!("{whir_leaves:?}")),
         ("zf.whir_trees", format!("{whir_trees:?}")),
-        ("zf.lfm_merge", format!("{lfm_merge:?}")),
         ("zf.base", format!("{base:?}")),
         ("group_polys", format!("{group_polys:?}")),
         ("b3_rounds", format!("{b3_rounds:?}")),
@@ -157,7 +155,7 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
         "BaseFormat { hash: Blake3 }",
         "the 7-round BLAKE3 base over binary trees"
     );
-    let golden: [(&str, &str); 23] = [
+    let golden: [(&str, &str); 22] = [
         ("zf.cap", "Auto"),
         ("zf.whir_cap", "Auto"),
         ("zf.fri", "Dp"),
@@ -169,7 +167,6 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
         ("zf.whir_blowup", "2"),
         ("zf.whir_leaves", "Coset"),
         ("zf.whir_trees", "One"),
-        ("zf.lfm_merge", "true"),
         ("zf.base", "BaseFormat { hash: Blake3 }"),
         ("group_polys", "4"),
         ("b3_rounds", "Whir { shrink: 3, caps_by_q: true }"),
@@ -2068,18 +2065,8 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.zf.one_row = stark::proof::options::OneRowMode::On,
-        expect: Expect::ProverRefuses(&["the merged LFM tables have no one-row layout"]),
-    },
-    Mutant {
-        name: "zf-lfm-merge-off",
-        row: 18,
-        guest: ACCEPT_GUEST,
-        input: Input::None,
-        env: &[],
-        change: |c| c.format.zf.lfm_merge = false,
         expect: Expect::Inert(
-            "the LFM proofs' merged chips: the default block's levels are W-LFM proofs, whose \
-             AIR set does not read it",
+            "the univariate STARK proofs' one-row openings: the default block proves no STARK proof",
         ),
     },
     Mutant {

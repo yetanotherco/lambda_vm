@@ -12,18 +12,16 @@
 //! LAMBDA_VM_ZF_WHIR_BLOWUP  4 | 2                     WHIR base code blowup (rate 1/4 or 1/2); Q follows from the rate
 //! LAMBDA_VM_ZF_WHIR_LEAVES  natural | coset           WHIR round-0 leaf order (coset: BLAKE3 trees only)
 //! LAMBDA_VM_ZF_WHIR_TREES   each | one                WHIR round-0 trees of a block group's run: one a polynomial, or one (the default)
-//! LAMBDA_VM_ZF_LFM_MERGE   0 | 1                  LFM chips of equal padded height proved as one AIR
 //! ```
 //!
 //! ★ Every unset knob is [`ZfFormat::DEFAULT`], the MEASURED configuration:
 //! `cap=auto whir_cap=auto fri=dp one_row=0 whir_folds=first6 whir_stack=27 whir_grind=query
 //! whir_grind_bits=18`, the WHIR base code at blowup 2, the block's round-0 trees in the coset order
-//! and one a group's run, the LFM proofs' equal-height chips merged (`lfm_merge=1`, off beside one-row
-//! openings).
+//! and one a group's run.
 //! Each lever was measured net positive on block runs before it became the default. Every knob keeps
 //! its OFF spelling (`cap=off`, `whir_cap=off`, `fri=pair`, `one_row=0`, `whir_folds=uniform4`,
 //! `whir_stack=25`, `whir_grind=all`, `whir_grind_bits=20`, `whir_blowup=4`,
-//! `whir_leaves=natural`, `whir_trees=each`, `lfm_merge=0`), so setting all twelve to off reproduces
+//! `whir_leaves=natural`, `whir_trees=each`), so setting all eleven to off reproduces
 //! [`ZfFormat::LEGACY`] — the format
 //! before any lever, byte for byte — for rollback and for A/B arms. The crypto crates' own defaults
 //! (`stark::proof::options::ProofFormat::DEFAULT`,
@@ -101,19 +99,10 @@ pub const ENV_WHIR_LEAVES: &str = "LAMBDA_VM_ZF_WHIR_LEAVES";
 /// A proof format: the roots, the paths and the in-guest walks follow it.
 /// Seven-round BLAKE3 trees and grouped chains only.
 pub const ENV_WHIR_TREES: &str = "LAMBDA_VM_ZF_WHIR_TREES";
-/// Whether the recursion's LFM proofs put their equal-height chips into one
-/// AIR (`1`, the default) or keep one AIR a chip (`0`, the rollback). A proof
-/// format of the recursion alone: the program ids, the artifacts, the in-guest
-/// verifiers and the proofs follow it; no base proof moves. Measured on a 7950X
-/// (knob on against off, same binary): recursion −0.60 s median, −1.18 s large;
-/// whole block −0.70 / −1.04 s; the top proof ×0.79–0.88. Unset beside one-row
-/// openings (`LAMBDA_VM_ZF_ONE_ROW` on or auto) it is off, since a merged AIR
-/// has no one-row layout; set to `1` there it is refused.
-pub const ENV_LFM_MERGE: &str = "LAMBDA_VM_ZF_LFM_MERGE";
 
 /// Every knob above, in banner order: what a verifier that pins its format
 /// refuses to find in its environment (`verify`).
-pub const ENV_KNOBS: [&str; 12] = [
+pub const ENV_KNOBS: [&str; 11] = [
     ENV_CAP,
     ENV_WHIR_CAP,
     ENV_FRI,
@@ -125,7 +114,6 @@ pub const ENV_KNOBS: [&str; 12] = [
     ENV_WHIR_BLOWUP,
     ENV_WHIR_LEAVES,
     ENV_WHIR_TREES,
-    ENV_LFM_MERGE,
 ];
 
 /// The uniform WHIR schedule's fold, as production configures it
@@ -249,9 +237,6 @@ pub struct ZfFormat {
     /// ([`ENV_WHIR_TREES`]): one a run at the default, one a polynomial in the
     /// legacy format.
     pub whir_trees: Round0Trees,
-    /// Whether the LFM proofs merge their equal-height chips into one AIR
-    /// ([`ENV_LFM_MERGE`]). On at the default, off in the legacy format.
-    pub lfm_merge: bool,
     /// Commitment format for the WHIR block base ([`crate::hash_pin::BLOCK_BASE`]).
     pub base: BaseFormat,
 }
@@ -360,11 +345,7 @@ impl ZfFormat {
     /// its rollback. `whir_leaves` is the coset order: the block's
     /// round-0 trees put each query's coset together, so a revived group's
     /// openings are evaluated from its stack instead of re-encoding it
-    /// (`LAMBDA_VM_ZF_WHIR_LEAVES=natural` is its rollback). `lfm_merge` proves
-    /// each LFM program's equal-height chips as one AIR (`LAMBDA_VM_ZF_LFM_MERGE=0`
-    /// is its rollback): fewer sub-proofs per recursion proof and fewer paths per
-    /// child at its parent, measured faster on a 7950X at both block sizes. It moves the block's
-    /// roots, paths and in-guest walks, not a bit count.
+    /// (`LAMBDA_VM_ZF_WHIR_LEAVES=natural` is its rollback).
     pub const DEFAULT: Self = Self {
         cap: CapPolicy::Auto,
         whir_cap: CapPolicy::Auto,
@@ -378,10 +359,9 @@ impl ZfFormat {
         base: crate::hash_pin::BLOCK_BASE,
         whir_leaves: LeafOrder::Coset,
         whir_trees: Round0Trees::One,
-        lfm_merge: true,
     };
 
-    /// Tests only: the legacy format, every lever off. What all twelve knobs
+    /// Tests only: the legacy format, every lever off. What all eleven knobs
     /// at their OFF spellings select, and what the crypto crates' own
     /// defaults are.
     #[cfg(test)]
@@ -398,7 +378,6 @@ impl ZfFormat {
         base: crate::hash_pin::BLOCK_BASE,
         whir_leaves: LeafOrder::Natural,
         whir_trees: Round0Trees::Each,
-        lfm_merge: false,
     };
 
     /// This format with `base` as the WHIR block's base hash. The block path
@@ -424,7 +403,6 @@ impl ZfFormat {
             && self.whir_leaves == LeafOrder::Natural
             && self.whir_trees == Round0Trees::Each
             && self.base == crate::hash_pin::BLOCK_BASE
-            && !self.lfm_merge
     }
 
     /// The grind bits the WHIR chains run at: [`WhirGrind`]'s placement with
@@ -508,23 +486,8 @@ impl ZfFormat {
             }
             None => {}
         }
-        match get(ENV_LFM_MERGE) {
-            Some(v) => {
-                format.lfm_merge = match v.as_str() {
-                    "0" => false,
-                    "1" => true,
-                    _ => return Err(format!("{ENV_LFM_MERGE}={v:?}: expected `0` or `1`")),
-                };
-            }
-            // Unset beside one-row openings, the merge is off: a merged AIR has
-            // no one-row layout, and the one-row knob is the STARK pipeline's
-            // recommended setting, which must keep parsing on its own.
-            None if format.one_row != OneRowMode::Off => format.lfm_merge = false,
-            None => {}
-        }
         format.check_leaves()?;
         format.check_trees()?;
-        format.check_lfm_merge()?;
         Ok(format)
     }
 
@@ -544,20 +507,6 @@ impl ZfFormat {
                  the order {leaves:?}"
             )),
         }
-    }
-
-    /// Refuses the LFM merge beside one-row openings: a merged AIR is committed
-    /// with row-pair leaves only (its artifacts build no one-row root), so the
-    /// pair is refused by name rather than proved under one of the two.
-    pub fn check_lfm_merge(&self) -> Result<(), String> {
-        if self.lfm_merge && self.one_row != OneRowMode::Off {
-            return Err(format!(
-                "{ENV_LFM_MERGE}=1 with {ENV_ONE_ROW}={}: the merged LFM tables have no one-row \
-                 layout",
-                self.one_row
-            ));
-        }
-        Ok(())
     }
 
     /// Refuses a round-0 leaf order the base's trees do not take: the coset
@@ -671,7 +620,6 @@ impl ZfFormat {
         // were read. One tree a run is checked again
         // on the format being installed, before anything is installed.
         format.check_trees()?;
-        format.check_lfm_merge()?;
         let mut installed = false;
         let got = PROCESS_FORMAT.get_or_init(|| {
             installed = true;
@@ -746,11 +694,6 @@ impl ZfFormat {
             // choice: under the natural order one a polynomial is the only one.
             (Round0Trees::One, _) | (Round0Trees::Each, LeafOrder::Natural) => "",
             (Round0Trees::Each, LeafOrder::Coset) => " whir_trees=each",
-        } + if self.lfm_merge {
-            ""
-        } else {
-            // Printed only off the default (on).
-            " lfm_merge=0"
         }
     }
 
@@ -780,7 +723,6 @@ impl ZfFormat {
             one_row: self.one_row,
             // A test hook only; no knob sets it.
             fri_schedule_override: None,
-            merge_equal_height_tables: self.lfm_merge,
         }
     }
 
@@ -1065,7 +1007,6 @@ mod tests {
                 base: crate::hash_pin::BLOCK_BASE,
                 whir_leaves: LeafOrder::Coset,
                 whir_trees: Round0Trees::One,
-                lfm_merge: true,
             }
         );
         assert_eq!(
@@ -1224,7 +1165,6 @@ mod tests {
             (ENV_WHIR_GRIND_BITS, "20"),
             (ENV_WHIR_BLOWUP, "4"),
             (ENV_WHIR_LEAVES, "natural"),
-            (ENV_LFM_MERGE, "0"),
         ];
         // The trees' off spelling, named, is what the natural order reads unset.
         assert_eq!(
@@ -1237,7 +1177,7 @@ mod tests {
         assert_eq!(
             f.banner(),
             "ZF FORMAT: cap=off whir_cap=off fri=pair one_row=0 whir_folds=uniform4 whir_stack=25 \
-             whir_grind=all whir_grind_bits=20 whir_blowup=4 whir_leaves=natural lfm_merge=0"
+             whir_grind=all whir_grind_bits=20 whir_blowup=4 whir_leaves=natural"
         );
         assert!(f.unimplemented_levers().is_empty());
         assert!(f.proof_format().is_legacy());
@@ -1469,12 +1409,11 @@ mod tests {
             base: crate::hash_pin::BLOCK_BASE,
             whir_leaves: LeafOrder::Natural,
             whir_trees: Round0Trees::Each,
-            lfm_merge: false,
         };
         assert_eq!(
             f.banner(),
             "ZF FORMAT: cap=auto whir_cap=2 fri=dp one_row=auto whir_folds=first6 whir_stack=26 \
-             whir_grind=all whir_grind_bits=18 whir_blowup=4 whir_leaves=natural lfm_merge=0"
+             whir_grind=all whir_grind_bits=18 whir_blowup=4 whir_leaves=natural"
         );
         // Every banner value is a spelling its knob accepts, back to the same
         // format.
@@ -1495,7 +1434,6 @@ mod tests {
             (ENV_WHIR_GRIND_BITS, fields["whir_grind_bits"]),
             (ENV_WHIR_BLOWUP, fields["whir_blowup"]),
             (ENV_WHIR_LEAVES, fields["whir_leaves"]),
-            (ENV_LFM_MERGE, fields["lfm_merge"]),
         ])
         .unwrap();
         assert_eq!(back, f);
@@ -1540,10 +1478,8 @@ mod tests {
             parse(&[(ENV_ONE_ROW, "auto"), (ENV_FRI, "dp")])
                 .unwrap()
                 .banner(),
-            // Beside one-row openings the LFM merge is off (it has no one-row
-            // layout), and the banner says so.
             "ZF FORMAT: cap=auto whir_cap=auto fri=dp one_row=auto whir_folds=first6 whir_stack=27 \
-             whir_grind=query whir_grind_bits=18 lfm_merge=0"
+             whir_grind=query whir_grind_bits=18"
         );
     }
 
