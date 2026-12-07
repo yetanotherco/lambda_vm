@@ -482,7 +482,6 @@ fn canonical_rows(program: &executor::elf::Elf, traces: &mut crate::tables::trac
         false,
         &counts,
         &crate::cpu_heights_from_traces(traces),
-        None,
         true,
         crate::test_utils::halted_register_commitment(
             &ProofOptions::default_test_options(),

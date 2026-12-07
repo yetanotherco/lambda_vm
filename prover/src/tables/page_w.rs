@@ -14,10 +14,7 @@
 
 use std::collections::HashMap;
 
-use stark::config::Commitment;
-use stark::leaf_layout::LeafLayout;
-use stark::lookup::{BusInteraction, BusValue, LazyCommitment, LinearTerm, Multiplicity};
-use stark::proof::options::ProofOptions;
+use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity};
 use stark::trace::TraceTable;
 
 use super::bitwise::{BitwiseOperation, BitwiseOperationType};
@@ -635,25 +632,6 @@ pub fn num_preprocessed_cols(config: &PageConfig) -> usize {
     }
 }
 
-/// The page's preprocessed root under `layout`, from [`preprocessed_columns_of`].
-pub fn commitment(config: &PageConfig, options: &ProofOptions, layout: LeafLayout) -> Commitment {
-    super::page::commit_preprocessed_columns(
-        &preprocessed_columns_of(config),
-        ROWS,
-        options,
-        layout,
-    )
-}
-
-/// The page's preprocessed commitment for both leaf layouts, each computed on
-/// first use ([`commitment`]).
-pub fn lazy_commitment(config: &PageConfig, options: &ProofOptions) -> LazyCommitment {
-    let (c, o) = (config.clone(), options.clone());
-    let base = LazyCommitment::deferred(move || commitment(&c, &o, LeafLayout::RowPair));
-    let (c, o) = (config.clone(), options.clone());
-    base.with_one_row(move || Some(commitment(&c, &o, LeafLayout::Row)))
-}
-
 /// A page table's preprocessed columns: a page's
 /// ([`preprocessed_columns_of`]), or a block's `OFFSET` at its height alone.
 /// Refuses a table [`check_page_table`] refuses or whose pages are not its own.
@@ -681,28 +659,6 @@ pub fn page_table_num_preprocessed_cols(
         PageTableKind::Page => num_preprocessed_cols(&pages[0]),
         PageTableKind::Zero | PageTableKind::Private => NUM_PREPROCESSED_COLS_BLOCK,
     })
-}
-
-/// A page table's preprocessed commitment for both leaf layouts, each computed
-/// on first use: a page's [`lazy_commitment`], a block's of its `OFFSET`.
-pub fn page_table_lazy_commitment(
-    table: &PageTable,
-    configs: &[PageConfig],
-    options: &ProofOptions,
-) -> Result<LazyCommitment, String> {
-    check_page_table(table)?;
-    let pages = table.configs(configs)?;
-    if table.kind == PageTableKind::Page {
-        return Ok(lazy_commitment(&pages[0], options));
-    }
-    let rows = table.rows();
-    let commit = move |o: &ProofOptions, layout| {
-        super::page::commit_preprocessed_columns(&[offset_column_of(rows)], rows, o, layout)
-    };
-    let o = options.clone();
-    let base = LazyCommitment::deferred(move || commit(&o, LeafLayout::RowPair));
-    let o = options.clone();
-    Ok(base.with_one_row(move || Some(commit(&o, LeafLayout::Row))))
 }
 
 // =========================================================================

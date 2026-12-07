@@ -60,14 +60,12 @@ fn records_are_laid_out_only_for_their_row_index_columns() {
     // A streamed CPU chunk's AIR, as the block builds it: its TIMESTAMP
     // column preprocessed.
     let height = 1usize << 4;
-    let cpu = create_cpu_air(&opts, 0).with_lazy_preprocessed_columns(
-        cpu::lazy_timestamp_commitment(&opts, height),
+    let cpu = create_cpu_air(&opts, 0).with_preprocessed_columns(
         cpu::NUM_PRECOMPUTED_COLS,
         Arc::new(move || vec![cpu::timestamp_column(height)]),
     );
     let memw_r = create_register_residual_air(&opts);
-    let rc =
-        create_keccak_rc_air(&opts).with_preprocessed([0; 32], keccak_rc::NUM_PRECOMPUTED_COLS);
+    let rc = create_keccak_rc_air(&opts).with_preprocessed(keccak_rc::NUM_PRECOMPUTED_COLS);
     let shape = |cols| (height, cols);
     assert!(
         laid_out(

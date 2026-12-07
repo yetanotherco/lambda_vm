@@ -327,6 +327,8 @@ pub(crate) fn build_lfm_air<CS: ConstraintSet<F, E> + 'static>(
     )
 }
 
+/// `_root` is not read: only the removed univariate verifier compared a
+/// preprocessed root against the proof.
 #[allow(clippy::too_many_arguments)]
 fn build_air<CS: ConstraintSet<F, E> + 'static>(
     num_columns: usize,
@@ -334,7 +336,7 @@ fn build_air<CS: ConstraintSet<F, E> + 'static>(
     options: &ProofOptions,
     constraint_set: CS,
     name: &'static str,
-    root: Commitment,
+    _root: Commitment,
     num_prep: usize,
 ) -> LfmAir<CS> {
     AirWithBuses::new(
@@ -345,7 +347,7 @@ fn build_air<CS: ConstraintSet<F, E> + 'static>(
         constraint_set,
     )
     .with_name(name)
-    .with_preprocessed(root, num_prep)
+    .with_preprocessed(num_prep)
 }
 
 impl LfmAirs {

@@ -617,8 +617,7 @@ fn records_chunks_are_laid_out_for_their_tables_airs() {
     let decode = Arc::new(CardDecode::new(Arc::clone(&builder.decode)).expect("a program"));
     let opts = ProofOptions::default_test_options();
     let height = 32usize;
-    let cpu_air = create_cpu_air(&opts, 0).with_lazy_preprocessed_columns(
-        cpu::lazy_timestamp_commitment(&opts, height),
+    let cpu_air = create_cpu_air(&opts, 0).with_preprocessed_columns(
         cpu::NUM_PRECOMPUTED_COLS,
         Arc::new(move || vec![cpu::timestamp_column(height)]),
     );

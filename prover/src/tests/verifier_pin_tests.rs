@@ -776,7 +776,6 @@ fn median_statement(
         false,
         &counts,
         &vec![4; counts.cpu],
-        None,
         true,
         crate::test_utils::halted_register_commitment(opts, &elf, &[]).preprocessed(),
     );

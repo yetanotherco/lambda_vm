@@ -4209,7 +4209,6 @@ fn the_prepared_set_is_decode_and_the_dense_pages() {
         false,
         &counts,
         &vec![4; counts.cpu],
-        None,
         true,
         crate::test_utils::halted_register_commitment(&opts, &program, &[]).preprocessed(),
     );
@@ -4682,7 +4681,6 @@ fn the_tables_after_two_ecrec_tables_keep_their_places() {
         false,
         &counts,
         &vec![4; counts.cpu],
-        None,
         true,
         crate::test_utils::halted_register_commitment(
             &ProofOptions::default_test_options(),
@@ -5479,7 +5477,6 @@ fn chunked_table_ranges_name_the_chunked_airs() {
         false,
         &counts,
         &vec![4; counts.cpu],
-        None,
         true,
         crate::test_utils::halted_register_commitment(
             &ProofOptions::default_test_options(),

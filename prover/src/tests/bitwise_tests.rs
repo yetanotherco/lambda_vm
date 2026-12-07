@@ -1,25 +1,14 @@
 //! Tests for the BITWISE precomputed table.
 
-use crate::tables::bitwise::{
-    NUM_PRECOMPUTED_COLS, generate_bitwise_row, is_preprocessed, preprocessed_commitment,
-};
+use crate::tables::bitwise::{NUM_PRECOMPUTED_COLS, generate_bitwise_row, is_preprocessed};
 use crate::tables::types::{FE, GoldilocksExtension};
 use math::field::element::FieldElement;
 use stark::constraints::builder::EmptyConstraints;
-use stark::proof::options::ProofOptions;
 
 #[test]
 fn test_is_preprocessed() {
     // Bitwise table should be marked as preprocessed
     assert!(is_preprocessed());
-}
-
-#[test]
-fn test_preprocessed_commitment_is_deterministic() {
-    let options = ProofOptions::default_test_options();
-    let c1 = preprocessed_commitment(&options);
-    let c2 = preprocessed_commitment(&options);
-    assert_eq!(c1, c2, "Preprocessed commitment must be deterministic");
 }
 
 // =============================================================================
@@ -346,15 +335,4 @@ fn the_bitwise_preprocessed_closed_form_agrees_with_the_row_generator_on_the_cub
             );
         }
     }
-}
-
-#[test]
-fn test_preprocessed_commitment_is_nonzero() {
-    let options = ProofOptions::default_test_options();
-    // The commitment should not be all zeros
-    let commitment = preprocessed_commitment(&options);
-    assert!(
-        commitment.iter().any(|&b| b != 0),
-        "Preprocessed commitment should not be all zeros"
-    );
 }

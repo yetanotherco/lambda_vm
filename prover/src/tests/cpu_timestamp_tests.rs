@@ -54,7 +54,6 @@ fn cpu_proof_start_matches_air_refs_layout() {
                     false,
                     &counts,
                     &vec![4; counts.cpu],
-                    None,
                     include_halt,
                     register.preprocessed(),
                 );

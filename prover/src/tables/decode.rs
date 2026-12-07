@@ -34,12 +34,7 @@
 use executor::elf::Elf;
 use executor::vm::instruction::decoding::{Instruction, InstructionError};
 use executor::vm::memory::U64HashMap;
-use math::polynomial::Polynomial;
-use stark::config::Commitment;
-use stark::leaf_layout::LeafLayout;
 use stark::lookup::{BusInteraction, BusValue, Multiplicity, Packing};
-use stark::proof::options::ProofOptions;
-use stark::prover::evaluate_polynomial_on_lde_domain;
 use stark::trace::TraceTable;
 
 use super::types::{BusId, FE, GoldilocksExtension, GoldilocksField, VmTable};
@@ -433,83 +428,6 @@ pub fn preprocessed_columns(instructions: &U64HashMap<Instruction>) -> Vec<Vec<F
         .collect()
 }
 
-/// Commit the LDE of the five preprocessed DECODE columns using the trace options. Canonical PC
-/// order lets the verifier reconstruct the same root from the ELF. The verifier must match that
-/// root or the prover could choose the instruction stream.
-pub fn compute_precomputed_commitment(
-    instructions: &U64HashMap<Instruction>,
-    options: &ProofOptions,
-) -> Commitment {
-    compute_precomputed_commitment_with(instructions, options, LeafLayout::RowPair)
-}
-
-/// [`compute_precomputed_commitment`] under an explicit trace-tree leaf layout
-/// (S2). DECODE is program-dependent, so a one-row DECODE root is computed at
-/// run time, like the row-pair one.
-pub fn compute_precomputed_commitment_with(
-    instructions: &U64HashMap<Instruction>,
-    options: &ProofOptions,
-    layout: LeafLayout,
-) -> Commitment {
-    let columns = preprocessed_columns(instructions);
-    let num_rows = columns[0].len();
-
-    // Interpolate each column to a polynomial
-    let polys: Vec<Polynomial<FE>> = columns
-        .iter()
-        .map(|col| {
-            Polynomial::interpolate_fft::<GoldilocksField>(col)
-                .expect("FFT interpolation failed for decode column")
-        })
-        .collect();
-
-    // Evaluate polynomials on LDE domain (N * blowup_factor points)
-    let blowup_factor = options.blowup_factor as usize;
-    let coset_offset = FE::from(options.coset_offset);
-    let lde_columns: Vec<Vec<FE>> = polys
-        .iter()
-        .map(|poly| {
-            evaluate_polynomial_on_lde_domain(poly, blowup_factor, num_rows, &coset_offset)
-                .expect("LDE evaluation failed for decode polynomial")
-        })
-        .collect();
-
-    // ★ Through the LFM commit helper, which commits under the BLOCK PATH's pin
-    // rather than `stark`'s default aliases. This root is a PREPROCESSED
-    // commitment the prover recomputes and compares against, so building it with
-    // a different hash than the path commits under fails at prove time with
-    // `PrecomputedCommitmentMismatch` — which is exactly how it was found.
-    crate::lfm::commit::commit_lde_columns_with(&lde_columns, layout)
-}
-
-/// DECODE's commitment source for both leaf layouts: the row-pair root
-/// `supplied` by the caller (the recursion guest's) or computed on first use,
-/// and the one-row root computed on first use (program-dependent: no static
-/// twin; a supplied root never stands in for the other layout).
-pub fn lazy_commitment(
-    instructions: std::sync::Arc<U64HashMap<Instruction>>,
-    options: &ProofOptions,
-    supplied: Option<Commitment>,
-) -> stark::lookup::LazyCommitment {
-    let base = match supplied {
-        Some(c) => stark::lookup::LazyCommitment::ready(c),
-        None => {
-            let (instructions, options) = (instructions.clone(), options.clone());
-            stark::lookup::LazyCommitment::deferred(move || {
-                compute_precomputed_commitment(&instructions, &options)
-            })
-        }
-    };
-    let options = options.clone();
-    base.with_one_row(move || {
-        Some(compute_precomputed_commitment_with(
-            &instructions,
-            &options,
-            LeafLayout::Row,
-        ))
-    })
-}
-
 // =========================================================================
 // ELF to Instructions (for verifier)
 // =========================================================================
@@ -568,19 +486,3 @@ pub(crate) const TRAP_AS_NOP: Instruction = Instruction::ArithImm {
     imm: 0,
     op: executor::vm::instruction::decoding::ArithOp::Add,
 };
-
-/// Compute DECODE commitment directly from an ELF.
-///
-/// Thin convenience wrapper around [`instructions_from_elf`] + [`compute_precomputed_commitment`].
-/// Pure library function — no caching, always recomputes. Callers that need
-/// caching, hardcoding, or a different policy should wrap this call at their
-/// site (see [`compute_precomputed_commitment`] for the policy options).
-///
-/// This is what the verifier uses — no executor needed.
-pub fn commitment_from_elf(
-    elf: &Elf,
-    options: &ProofOptions,
-) -> Result<Commitment, InstructionError> {
-    let instructions = instructions_from_elf(elf)?;
-    Ok(compute_precomputed_commitment(&instructions, options))
-}

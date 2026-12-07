@@ -780,107 +780,6 @@ impl BusValue {
 /// table's base-field transition constraints, and the framework appends the
 /// LogUp constraints (generated from [`Self::logup`]) after them. One body
 /// serves the compiled prover folder, the verifier folder, and IR capture.
-/// A preprocessed table's commitment, computed when someone asks for it.
-///
-/// The univariate path compares it against the proof's root and so always
-/// does; the multilinear one has no separate root and checks the claimed
-/// openings against [`precomputed_columns`] instead, so on that path nobody
-/// ever asks. On a real program the ones that are not compiled-in constants —
-/// the ELF's data pages and its instruction table — are an LDE and a Merkle
-/// tree each, and there are two dozen of them.
-///
-/// [`precomputed_columns`]: crate::traits::AIR::precomputed_columns
-///
-/// # One root per leaf layout (S2)
-///
-/// The root depends on the trace trees' leaf layout
-/// ([`crate::leaf_layout::LeafLayout`]), so a commitment carries a separate,
-/// separately cached source for the one-row layout. [`get`](Self::get) is
-/// today's (row-pair) root, unchanged; [`get_for`](Self::get_for) serves
-/// either and returns `None` for a layout this commitment has no source for
-/// (the prover then refuses and the verifier rejects; never a silent recompute).
-#[derive(Clone)]
-pub struct LazyCommitment {
-    value: std::sync::Arc<std::sync::OnceLock<crate::config::Commitment>>,
-    #[allow(clippy::type_complexity)]
-    build: std::sync::Arc<dyn Fn() -> crate::config::Commitment + Send + Sync>,
-    /// The one-row root: `None` = no source (every constructor but
-    /// [`with_one_row`](Self::with_one_row)).
-    #[allow(clippy::type_complexity)]
-    one_row: Option<(
-        std::sync::Arc<std::sync::OnceLock<Option<crate::config::Commitment>>>,
-        std::sync::Arc<dyn Fn() -> Option<crate::config::Commitment> + Send + Sync>,
-    )>,
-}
-
-impl std::fmt::Debug for LazyCommitment {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LazyCommitment")
-            .field("computed", &self.value.get().is_some())
-            .field("one_row_source", &self.one_row.is_some())
-            .finish()
-    }
-}
-
-impl LazyCommitment {
-    /// One that is already known — a compiled-in constant, or a caller's.
-    pub fn ready(value: crate::config::Commitment) -> Self {
-        let cell = std::sync::OnceLock::new();
-        let _ = cell.set(value);
-        Self {
-            value: std::sync::Arc::new(cell),
-            build: std::sync::Arc::new(|| [0u8; 32]),
-            one_row: None,
-        }
-    }
-
-    /// One that costs something, computed on the first [`get`](Self::get) and
-    /// shared by every clone of the AIR from then on.
-    pub fn deferred(build: impl Fn() -> crate::config::Commitment + Send + Sync + 'static) -> Self {
-        Self {
-            value: std::sync::Arc::new(std::sync::OnceLock::new()),
-            build: std::sync::Arc::new(build),
-            one_row: None,
-        }
-    }
-
-    /// This commitment plus a source for the ONE-ROW layout's root, computed
-    /// on the first [`get_for`](Self::get_for)`(Row)` and cached like the
-    /// row-pair one. The source returns `None` when it has no root for that
-    /// layout (e.g. a static table with no one-row entry): a hard miss, never
-    /// a fallback to the row-pair root.
-    pub fn with_one_row(
-        mut self,
-        build: impl Fn() -> Option<crate::config::Commitment> + Send + Sync + 'static,
-    ) -> Self {
-        self.one_row = Some((
-            std::sync::Arc::new(std::sync::OnceLock::new()),
-            std::sync::Arc::new(build),
-        ));
-        self
-    }
-
-    /// Today's (row-pair) root.
-    pub fn get(&self) -> crate::config::Commitment {
-        *self.value.get_or_init(|| (self.build)())
-    }
-
-    /// The root under `layout`; `None` when this commitment has no source for
-    /// it.
-    pub fn get_for(
-        &self,
-        layout: crate::leaf_layout::LeafLayout,
-    ) -> Option<crate::config::Commitment> {
-        match layout {
-            crate::leaf_layout::LeafLayout::RowPair => Some(self.get()),
-            crate::leaf_layout::LeafLayout::Row => {
-                let (cell, build) = self.one_row.as_ref()?;
-                *cell.get_or_init(|| build())
-            }
-        }
-    }
-}
-
 pub struct AirWithBuses<
     F: IsFFTField + IsSubFieldOf<E> + IsPrimeField + Send + Sync,
     E: IsField + Send + Sync,
@@ -919,9 +818,6 @@ pub struct AirWithBuses<
     precaptured_program: Option<crate::constraint_ir::ConstraintProgram<F, E>>,
     auxiliary_trace_build_data: AuxiliaryTraceBuildData,
     boundary_constraint_builder: PhantomData<(B, PI)>,
-    /// Commitment to precomputed columns (if this is a preprocessed table),
-    /// computed on demand — see [`LazyCommitment`].
-    preprocessed_commitment: Option<LazyCommitment>,
     /// Number of precomputed columns (columns 0..n are precomputed, rest are multiplicities)
     num_precomputed_cols: Option<usize>,
     /// Builds the precomputed columns on demand. Only the multilinear path asks
@@ -963,7 +859,6 @@ impl<
             precaptured_program: self.precaptured_program.clone(),
             auxiliary_trace_build_data: self.auxiliary_trace_build_data.clone(),
             boundary_constraint_builder: PhantomData,
-            preprocessed_commitment: self.preprocessed_commitment.clone(),
             num_precomputed_cols: self.num_precomputed_cols,
             precomputed_columns: self.precomputed_columns.clone(),
             name: self.name.clone(),
@@ -1051,7 +946,6 @@ impl<
             precaptured_program: None,
             auxiliary_trace_build_data,
             boundary_constraint_builder: PhantomData,
-            preprocessed_commitment: None,
             num_precomputed_cols: None,
             precomputed_columns: None,
             name: None,
@@ -1059,49 +953,10 @@ impl<
         }
     }
 
-    /// Marks this AIR as a preprocessed table with a hardcoded commitment.
-    ///
-    /// Preprocessed tables have columns that are fully deterministic and known
-    /// to both prover and verifier (e.g., bitwise lookup tables). The verifier
-    /// uses the hardcoded commitment instead of trusting the prover.
-    ///
-    /// # Arguments
-    /// * `commitment` - The Merkle root commitment to the precomputed columns
-    /// * `num_precomputed_cols` - Number of precomputed columns (0..n are precomputed,
-    ///   remaining columns are multiplicities that vary per proof)
-    ///
-    /// # Example
-    /// ```ignore
-    /// let air = AirWithBuses::new(num_cols, aux_data, opts, 1, constraints)
-    ///     .with_preprocessed(bitwise::preprocessed_commitment(), bitwise::NUM_PRECOMPUTED_COLS);
-    /// ```
-    pub fn with_preprocessed(
-        self,
-        commitment: crate::config::Commitment,
-        num_precomputed_cols: usize,
-    ) -> Self {
-        self.with_lazy_preprocessed(LazyCommitment::ready(commitment), num_precomputed_cols)
-    }
-
-    /// The same for a commitment nobody may end up needing.
-    pub fn with_lazy_preprocessed(
-        mut self,
-        commitment: LazyCommitment,
-        num_precomputed_cols: usize,
-    ) -> Self {
-        self.preprocessed_commitment = Some(commitment);
+    /// Marks columns `0..num_precomputed_cols` as preprocessed, with no
+    /// columns for the verifier to compare against.
+    pub fn with_preprocessed(mut self, num_precomputed_cols: usize) -> Self {
         self.num_precomputed_cols = Some(num_precomputed_cols);
-        self
-    }
-
-    /// Give this AIR's preprocessed commitment a ONE-ROW (S2) root: `root` is
-    /// what [`AIR::precomputed_commitment_for`](crate::traits::AIR::precomputed_commitment_for)
-    /// returns for [`LeafLayout::Row`](crate::leaf_layout::LeafLayout::Row)
-    /// (`None` = a hard miss). A no-op on an AIR that is not preprocessed.
-    pub fn with_one_row_commitment(mut self, root: Option<crate::config::Commitment>) -> Self {
-        if let Some(c) = self.preprocessed_commitment.take() {
-            self.preprocessed_commitment = Some(c.with_one_row(move || root));
-        }
         self
     }
 
@@ -1142,35 +997,16 @@ impl<
         self
     }
 
-    /// The same, plus a generator for the columns themselves.
-    ///
-    /// Needed by the multilinear path, which checks the claimed openings of the
-    /// precomputed columns instead of comparing a commitment. Without it that
-    /// path cannot tell a real preprocessed table from a forged one.
+    /// Marks columns `0..num_precomputed_cols` as preprocessed and gives the
+    /// verifier their values to compare the claimed openings against.
     pub fn with_preprocessed_columns(
-        self,
-        commitment: crate::config::Commitment,
+        mut self,
         num_precomputed_cols: usize,
         columns: std::sync::Arc<dyn Fn() -> Vec<Vec<FieldElement<F>>> + Send + Sync>,
     ) -> Self {
-        self.with_lazy_preprocessed_columns(
-            LazyCommitment::ready(commitment),
-            num_precomputed_cols,
-            columns,
-        )
-    }
-
-    /// The same with the commitment deferred: the multilinear path checks the
-    /// columns and never forces it.
-    pub fn with_lazy_preprocessed_columns(
-        self,
-        commitment: LazyCommitment,
-        num_precomputed_cols: usize,
-        columns: std::sync::Arc<dyn Fn() -> Vec<Vec<FieldElement<F>>> + Send + Sync>,
-    ) -> Self {
-        let mut air = self.with_lazy_preprocessed(commitment, num_precomputed_cols);
-        air.precomputed_columns = Some(columns);
-        air
+        self.num_precomputed_cols = Some(num_precomputed_cols);
+        self.precomputed_columns = Some(columns);
+        self
     }
 
     /// Set a debug name for this AIR (for per-table bus sum tracking).
@@ -1362,13 +1198,6 @@ where
         let trace_len = trace.num_rows();
         let _table_name = self.name.as_deref().unwrap_or("UNKNOWN");
 
-        // Device-resident trace-domain main columns from the R1 main LDE, cloned
-        // (Arc, cheap) into a local so no borrow of `trace` is held across the
-        // `set_aux_resident` mutable borrow below. When present, the resident aux
-        // build reads them in place and skips the ~3 GB main re-upload.
-        #[cfg(all(feature = "cuda", not(feature = "debug-checks")))]
-        let resident_main = trace.main_trace_dev.clone();
-
         // Split interactions: committed pairs get term columns, last 1-2 are absorbed (virtual)
         let (num_committed_pairs, absorbed_count) = split_interactions(num_interactions);
 
@@ -1376,97 +1205,54 @@ where
         // for cache locality. Short traces have one chunk, so parallelize across pairs.
         let interactions = &self.auxiliary_trace_build_data.interactions;
 
-        // GPU-resident aux build (Goldilocks + ext3, not debug-checks):
-        // build the aux columns on device and keep them resident
-        // for the aux LDE (no term-column download). Returns the table
-        // contribution; the host set_aux + CPU accumulate below are skipped.
-        #[cfg(all(feature = "cuda", not(feature = "debug-checks")))]
-        if trace.resident_aux_ok()
-            && let Some(ra) = crate::logup_gpu::try_build_aux_resident_gpu::<F, E>(
-                interactions,
-                trace.num_main_columns,
-                || {
-                    main_cols_cell
-                        .get_or_init(|| trace.columns_main())
-                        .as_slice()
-                },
-                resident_main.as_ref().map(|r| (r.buf.as_ref(), r.rows)),
-                trace_len,
-                challenges,
-            )
-        {
-            let table_contribution = crate::gpu_lde::u64_to_ext3_vec::<E>(&ra.table_contribution)
-                .pop()
-                .expect("one ext3 element");
-            trace.set_aux_resident(ra);
-            return Some(BusPublicInputs { table_contribution });
-        }
-
         let main_segment_cols = main_cols_cell.get_or_init(|| trace.columns_main());
 
-        // GPU aux build (Goldilocks + ext3 + above threshold) computes all term
-        // columns on device, byte identical, and falls back to the CPU build.
-        #[cfg(feature = "cuda")]
-        let gpu_term_cols = crate::logup_gpu::try_build_term_columns_gpu::<F, E>(
-            interactions,
-            main_segment_cols,
-            trace_len,
-            challenges,
-        );
-        #[cfg(not(feature = "cuda"))]
-        #[allow(clippy::type_complexity)]
-        let gpu_term_cols: Option<(Vec<Vec<FieldElement<E>>>, Vec<FieldElement<E>>)> = None;
+        let (committed_columns, virtual_column) = {
+            let build_pair = |i: usize| {
+                compute_logup_term_column(
+                    &[&interactions[i * 2], &interactions[i * 2 + 1]],
+                    main_segment_cols,
+                    trace_len,
+                    challenges,
+                    _table_name,
+                )
+            };
 
-        let (committed_columns, virtual_column) = match gpu_term_cols {
-            Some(cols) => cols,
-            None => {
-                let build_pair = |i: usize| {
-                    compute_logup_term_column(
-                        &[&interactions[i * 2], &interactions[i * 2 + 1]],
-                        main_segment_cols,
-                        trace_len,
-                        challenges,
-                        _table_name,
-                    )
-                };
+            #[cfg(feature = "parallel")]
+            let committed_columns: Vec<Vec<FieldElement<E>>> = if trace_len <= LOGUP_CHUNK_SIZE {
+                (0..num_committed_pairs)
+                    .into_par_iter()
+                    .map(build_pair)
+                    .collect()
+            } else {
+                (0..num_committed_pairs).map(build_pair).collect()
+            };
+            #[cfg(not(feature = "parallel"))]
+            let committed_columns: Vec<Vec<FieldElement<E>>> =
+                (0..num_committed_pairs).map(build_pair).collect();
 
-                #[cfg(feature = "parallel")]
-                let committed_columns: Vec<Vec<FieldElement<E>>> = if trace_len <= LOGUP_CHUNK_SIZE
-                {
-                    (0..num_committed_pairs)
-                        .into_par_iter()
-                        .map(build_pair)
-                        .collect()
-                } else {
-                    (0..num_committed_pairs).map(build_pair).collect()
-                };
-                #[cfg(not(feature = "parallel"))]
-                let committed_columns: Vec<Vec<FieldElement<E>>> =
-                    (0..num_committed_pairs).map(build_pair).collect();
-
-                // Virtual column for absorbed interactions (NOT written to trace).
-                let virtual_column = if absorbed_count == 2 {
-                    compute_logup_term_column(
-                        &[
-                            &interactions[num_interactions - 2],
-                            &interactions[num_interactions - 1],
-                        ],
-                        main_segment_cols,
-                        trace_len,
-                        challenges,
-                        _table_name,
-                    )
-                } else {
-                    compute_logup_term_column(
-                        &[&interactions[num_interactions - 1]],
-                        main_segment_cols,
-                        trace_len,
-                        challenges,
-                        _table_name,
-                    )
-                };
-                (committed_columns, virtual_column)
-            }
+            // Virtual column for absorbed interactions (NOT written to trace).
+            let virtual_column = if absorbed_count == 2 {
+                compute_logup_term_column(
+                    &[
+                        &interactions[num_interactions - 2],
+                        &interactions[num_interactions - 1],
+                    ],
+                    main_segment_cols,
+                    trace_len,
+                    challenges,
+                    _table_name,
+                )
+            } else {
+                compute_logup_term_column(
+                    &[&interactions[num_interactions - 1]],
+                    main_segment_cols,
+                    trace_len,
+                    challenges,
+                    _table_name,
+                )
+            };
+            (committed_columns, virtual_column)
         };
 
         // Write only committed columns to trace
@@ -1539,30 +1325,11 @@ where
     }
 
     fn is_preprocessed(&self) -> bool {
-        self.preprocessed_commitment.is_some()
+        self.num_precomputed_cols.is_some()
     }
 
     fn num_precomputed_columns(&self) -> usize {
         self.num_precomputed_cols.unwrap_or(0)
-    }
-
-    fn precomputed_commitment(&self) -> crate::config::Commitment {
-        self.preprocessed_commitment
-            .as_ref()
-            .map(LazyCommitment::get)
-            .unwrap_or([0u8; 32])
-    }
-
-    fn precomputed_commitment_for(
-        &self,
-        layout: crate::leaf_layout::LeafLayout,
-    ) -> Option<crate::config::Commitment> {
-        match &self.preprocessed_commitment {
-            Some(c) => c.get_for(layout),
-            // Not preprocessed: the row-pair answer is the trait's zero root
-            // (never compared); there is no one-row root to give.
-            None => (!layout.is_one_row()).then_some([0u8; 32]),
-        }
     }
 
     fn precomputed_columns(&self) -> Vec<Vec<FieldElement<F>>> {

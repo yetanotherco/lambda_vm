@@ -9,7 +9,6 @@
 //! `ProofOptions` not covered by the static table).
 
 use stark::lookup::{BusInteraction, BusValue, Multiplicity, Packing};
-use stark::proof::options::ProofOptions;
 use stark::trace::TraceTable;
 
 use executor::vm::instruction::execution::KECCAK_RC;
@@ -81,13 +80,6 @@ pub fn preprocessed_columns() -> Vec<Vec<FE>> {
         }
     }
     columns
-}
-
-/// The table's root, computed on first use. The WHIR verifier checks these
-/// columns directly against [`preprocessed_columns`] and never forces it; the
-/// univariate prover recomputes it and refuses a mismatch.
-pub fn lazy_commitment(options: &ProofOptions) -> stark::lookup::LazyCommitment {
-    crate::tables::page::deferred_root(preprocessed_columns, options)
 }
 
 // =========================================================================

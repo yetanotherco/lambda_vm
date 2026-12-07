@@ -28,7 +28,6 @@ pub mod chips;
 /// Opt-in, range-owned block levels and their file verifier.
 #[cfg(feature = "parallel")]
 pub mod cluster_levels;
-pub mod commit;
 pub mod compiler;
 pub mod device_permit;
 pub mod edsl;
@@ -117,8 +116,6 @@ pub use word::{LfmWord, base_word, ext_word};
 // design — so the gate follows them rather than failing to compile there.
 #[cfg(all(test, feature = "parallel"))]
 mod b3l_wlfm_tests;
-#[cfg(test)]
-mod blake3_lean_probe;
 #[cfg(all(test, feature = "cuda", feature = "parallel"))]
 mod chip_records_card_tests;
 #[cfg(all(test, feature = "parallel"))]

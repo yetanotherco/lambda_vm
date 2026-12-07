@@ -559,7 +559,6 @@ pub(crate) fn block_airs(
         false,
         table_counts,
         &inputs.cpu_heights,
-        None,
         true,
         inputs.register.preprocessed(),
         inputs.cpu_start,
@@ -838,22 +837,13 @@ impl VmAirs {
     /// word memory tables and the page tables come from
     /// [`Self::with_word_memory_at`].
     ///
-    /// `decode_commitment`, when `Some`, is used directly (skipping the FFT +
-    /// Merkle build) for the DECODE root; `None` recomputes it from the ELF.
-    ///
-    /// Supplied roots are used verbatim and NOT checked against `elf`. A wrong
-    /// caller-constant root is rejected (mismatches the proof root or diverges
-    /// Fiat-Shamir); a consistent prover-supplied mismatch is NOT — such
-    /// callers must bind identity externally (as in the LFM program identity).
-    ///
-    /// `register_commitment` is the REGISTER preprocessed root (OFFSET, INIT,
-    /// FINI, IS_PC): [`register::halted_commitment`] for a monolithic proof, or the
-    /// epoch's `R_i`/`R_{i+1}` for a continuation epoch.
+    /// `register_preprocessed` is the REGISTER table's INIT and FINI columns
+    /// (its OFFSET and IS_PC are fixed).
     ///
     /// `cpu_heights` are the CPU tables' heights, in order (`table_counts.cpu` of
     /// them; the trace heights on the prove side, the sub-proofs' trace lengths on
     /// the verify side). They fix each CPU
-    /// table's preprocessed TIMESTAMP commitment and timestamp base, and the final
+    /// table's preprocessed TIMESTAMP column and timestamp base, and the final
     /// PC timestamp REGISTER consumes x255 at. Callers check them with
     /// [`tables::cpu::validate_heights`] first.
     #[allow(clippy::too_many_arguments)]
@@ -864,7 +854,6 @@ impl VmAirs {
         minimal_bitwise: bool,
         table_counts: &TableCounts,
         cpu_heights: &[usize],
-        decode_commitment: Option<Commitment>,
         include_halt: bool,
         register_preprocessed: RegisterPreprocessed<'_>,
     ) -> Self {
@@ -875,7 +864,6 @@ impl VmAirs {
             minimal_bitwise,
             table_counts,
             cpu_heights,
-            decode_commitment,
             include_halt,
             register_preprocessed,
             0,
@@ -890,7 +878,6 @@ impl VmAirs {
         minimal_bitwise: bool,
         table_counts: &TableCounts,
         cpu_heights: &[usize],
-        decode_commitment: Option<Commitment>,
         include_halt: bool,
         register_preprocessed: RegisterPreprocessed<'_>,
         cpu_start: usize,
@@ -913,8 +900,7 @@ impl VmAirs {
                         ts_base + tables::cpu::TIMESTAMP_STRIDE * cpu_start as u64,
                     )
                     .with_name(&format!("CPU[{i}]"))
-                    .with_lazy_preprocessed_columns(
-                        tables::cpu::lazy_timestamp_commitment(proof_options, height),
+                    .with_preprocessed_columns(
                         tables::cpu::NUM_PRECOMPUTED_COLS,
                         Arc::new(move || vec![tables::cpu::timestamp_column(height)]),
                     ),
@@ -940,13 +926,10 @@ impl VmAirs {
             // own preprocessed commitment first.
             Box::new(create_bitwise_air(proof_options))
         } else {
-            Box::new(
-                create_bitwise_air(proof_options).with_lazy_preprocessed_columns(
-                    bitwise::lazy_commitment(proof_options),
-                    bitwise::NUM_PRECOMPUTED_COLS,
-                    Arc::new(bitwise::preprocessed_columns),
-                ),
-            )
+            Box::new(create_bitwise_air(proof_options).with_preprocessed_columns(
+                bitwise::NUM_PRECOMPUTED_COLS,
+                Arc::new(bitwise::preprocessed_columns),
+            ))
         };
         let lts: Vec<_> = (0..table_counts.lt)
             .map(|i| {
@@ -969,20 +952,10 @@ impl VmAirs {
                     decode::instructions_from_elf(elf).expect("the ELF decodes into instructions"),
                 )
             });
-            // Deferred: the commitment is an LDE and a Merkle tree over the
-            // program's whole instruction table, and only the univariate path
-            // compares it — the multilinear one checks the columns instead.
-            // Both leaf layouts (S2): the one-row root is computed on first
-            // use, never taken from a supplied row-pair root.
-            let decode_root =
-                decode::lazy_commitment(instructions.clone(), proof_options, decode_commitment);
-            Box::new(
-                create_decode_air(proof_options).with_lazy_preprocessed_columns(
-                    decode_root,
-                    decode::NUM_PRECOMPUTED_COLS,
-                    Arc::new(move || decode::preprocessed_columns(&instructions)),
-                ),
-            )
+            Box::new(create_decode_air(proof_options).with_preprocessed_columns(
+                decode::NUM_PRECOMPUTED_COLS,
+                Arc::new(move || decode::preprocessed_columns(&instructions)),
+            ))
         };
         let muls: Vec<_> = (0..table_counts.mul)
             .map(|i| {
@@ -1030,8 +1003,7 @@ impl VmAirs {
         // without the generator it cannot tell a real preprocessed table from a
         // forged one. The univariate path ignores the extra argument.
         let keccak_rc: VmAir = Box::new(
-            create_keccak_rc_air(proof_options).with_lazy_preprocessed_columns(
-                tables::keccak_rc::lazy_commitment(proof_options),
+            create_keccak_rc_air(proof_options).with_preprocessed_columns(
                 tables::keccak_rc::NUM_PRECOMPUTED_COLS,
                 Arc::new(tables::keccak_rc::preprocessed_columns),
             ),
@@ -1063,8 +1035,7 @@ impl VmAirs {
         let register: VmAir = Box::new(
             create_register_air(proof_options, final_pc_ts)
                 .with_name("REGISTER")
-                .with_lazy_preprocessed_columns(
-                    register::inrow::lazy_commitment(proof_options, &init, &fini),
+                .with_preprocessed_columns(
                     register::inrow::NUM_PREPROCESSED_COLS,
                     Arc::new(move || register::inrow::preprocessed_columns(&init, &fini)),
                 ),

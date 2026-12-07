@@ -412,8 +412,7 @@ pub fn create_page_w_air(
         &format!("{}0x{:x}", page_w::NAME_PREFIX, config.page_base),
     );
     let columns = config.clone();
-    Ok(Box::new(air.with_lazy_preprocessed_columns(
-        page_w::lazy_commitment(config, proof_options),
+    Ok(Box::new(air.with_preprocessed_columns(
         page_w::num_preprocessed_cols(config),
         std::sync::Arc::new(move || page_w::preprocessed_columns_of(&columns)),
     )))
@@ -444,8 +443,7 @@ pub fn create_page_table_air(
         &table.name(),
     );
     let rows = table.rows();
-    Ok(Box::new(air.with_lazy_preprocessed_columns(
-        page_w::page_table_lazy_commitment(table, configs, proof_options)?,
+    Ok(Box::new(air.with_preprocessed_columns(
         page_w::page_table_num_preprocessed_cols(table, configs)?,
         std::sync::Arc::new(move || vec![page_w::offset_column_of(rows)]),
     )))
@@ -719,8 +717,7 @@ pub fn create_local_bytes_air_with(
         "LOCAL_BYTES",
     )
     .with_name("LOCAL_BYTES")
-    .with_lazy_preprocessed_columns(
-        stark::lookup::LazyCommitment::deferred(|| [0u8; 32]),
+    .with_preprocessed_columns(
         local_bytes::NUM_PRECOMPUTED_COLS,
         std::sync::Arc::new(local_bytes::preprocessed_columns),
     )

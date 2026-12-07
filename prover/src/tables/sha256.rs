@@ -465,8 +465,7 @@ pub fn k_air(
         stark::constraints::builder::EmptyConstraints,
     )
     .with_name(sha256_k::NAME)
-    .with_lazy_preprocessed_columns(
-        sha256_k::lazy_commitment(options),
+    .with_preprocessed_columns(
         sha256_k::NUM_PRECOMPUTED_COLS,
         std::sync::Arc::new(sha256_k::preprocessed_columns),
     )

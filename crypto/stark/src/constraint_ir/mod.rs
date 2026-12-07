@@ -32,8 +32,6 @@
 pub mod artifact;
 pub mod builder;
 pub mod device;
-#[cfg(feature = "cuda")]
-pub mod gpu_interp;
 pub mod interp;
 pub mod ir;
 

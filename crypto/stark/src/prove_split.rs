@@ -150,7 +150,7 @@ static GRIND_GPU_SEEN: AtomicU64 = AtomicU64::new(0);
 /// `on device` delta of.
 pub fn device_grinds_now() -> u64 {
     #[cfg(feature = "cuda")]
-    return crate::gpu_lde::gpu_grind_calls();
+    return crypto::grinding::gpu_grind_calls();
     #[cfg(not(feature = "cuda"))]
     return 0;
 }

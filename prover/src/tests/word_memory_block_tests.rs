@@ -381,7 +381,7 @@ fn the_verifiers_preprocessed_columns_are_the_airs_declared_count() {
         Some(2),
         "SHA256_K hands the two columns it declares"
     );
-    let count_alone = stand_in().with_preprocessed([0u8; 32], 1);
+    let count_alone = stand_in().with_preprocessed(1);
     let refused = verifier_preprocessed_mles(&count_alone).map(|c| c.len());
     assert!(
         matches!(&refused, Err(crate::Error::InvalidTableCounts(why))
@@ -390,7 +390,7 @@ fn the_verifiers_preprocessed_columns_are_the_airs_declared_count() {
     );
     let two: std::sync::Arc<dyn Fn() -> Vec<Vec<FE>> + Send + Sync> =
         std::sync::Arc::new(|| vec![vec![FE::zero(); 4], vec![FE::zero(); 4]]);
-    let more = stand_in().with_preprocessed_columns([0u8; 32], 1, two);
+    let more = stand_in().with_preprocessed_columns(1, two);
     let refused = verifier_preprocessed_mles(&more).map(|c| c.len());
     assert!(
         matches!(&refused, Err(crate::Error::InvalidTableCounts(why))

@@ -93,27 +93,18 @@ pub fn posture_plan(env: impl Fn(&str) -> Option<String>, target: impl Fn() -> u
     plan
 }
 
-/// Install the posture as the library's defaults, once per process, and
-/// return its plan: `TABLE_PARALLELISM` and the precomputed-tree cache's cap
-/// go to the STARK prover; the other four knobs' library defaults are already
-/// their posture values (`the_other_posture_knobs_are_library_defaults`).
-/// A knob the environment sets is left to the environment.
+/// The posture's plan, once per process. The knobs the block path reads have
+/// their posture values as library defaults
+/// (`the_other_posture_knobs_are_library_defaults`); `TABLE_PARALLELISM` and
+/// the precomputed-tree cache's cap fed the removed univariate prover and are
+/// read by nothing now. A knob the environment sets is left to the environment.
 pub fn install() -> &'static PosturePlan {
     static PLAN: OnceLock<PosturePlan> = OnceLock::new();
     PLAN.get_or_init(|| {
-        let plan = posture_plan(
+        posture_plan(
             |name| std::env::var(name).ok(),
             crate::block_whir::memory_target_bytes,
-        );
-        for &(name, value) in &plan.set {
-            let n: usize = value.parse().expect("a posture value is a count");
-            match name {
-                "TABLE_PARALLELISM" => stark::prover::set_table_parallelism_default(n),
-                POSTURE_TREE_CACHE_KNOB => stark::prover::set_precomputed_tree_cache_cap_default(n),
-                _ => {}
-            }
-        }
-        plan
+        )
     })
 }
 
@@ -155,21 +146,11 @@ mod tests {
         assert_eq!(set.env, vec![format!("{CAP}=32")]);
     }
 
-    /// [`install`] sets the two knobs it owns and leaves the other four to
-    /// the library: each of those reads its posture value when unset (read
-    /// from the source, so the test does not depend on the process's
+    /// The knobs the block path reads take their posture value when unset
+    /// (read from the source, so the test does not depend on the process's
     /// environment).
     #[test]
     fn the_other_posture_knobs_are_library_defaults() {
-        let install_src = include_str!("setup.rs");
-        assert!(
-            install_src.contains(
-                "\"TABLE_PARALLELISM\" => stark::prover::set_table_parallelism_default(n)"
-            )
-        );
-        assert!(install_src.contains(
-            "POSTURE_TREE_CACHE_KNOB => stark::prover::set_precomputed_tree_cache_cap_default(n)"
-        ));
         let whir = include_str!("../../crypto/math-cuda/src/whir.rs");
         assert!(whir.contains("math::env_word::switch_or(\"LFM_WHIR_RETENTION\", true)"));
         let executor = include_str!("lfm/executor.rs");

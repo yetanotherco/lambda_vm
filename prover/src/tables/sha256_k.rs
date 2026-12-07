@@ -16,11 +16,7 @@ use super::{
     sha256_common::*,
     types::{BusId, FE, GoldilocksExtension, GoldilocksField},
 };
-use math::polynomial::Polynomial;
-use stark::config::Commitment;
-use stark::leaf_layout::LeafLayout;
-use stark::prover::evaluate_polynomial_on_lde_domain;
-use stark::{lookup::BusInteraction, proof::options::ProofOptions, trace::TraceTable};
+use stark::{lookup::BusInteraction, trace::TraceTable};
 
 pub const WIDTH: usize = 3;
 /// One row per round constant. Already a power of two, so the main trace and
@@ -61,55 +57,4 @@ pub fn preprocessed_columns() -> Vec<Vec<FE>> {
             .map(|&k| FE::from(u64::from(k)))
             .collect(),
     ]
-}
-
-/// The Merkle root of the preprocessed columns' low-degree extension under
-/// `layout`, committed with the hash the block path commits under.
-#[doc(hidden)]
-pub fn compute_preprocessed_commitment_with(
-    options: &ProofOptions,
-    layout: LeafLayout,
-) -> Commitment {
-    compute_preprocessed_commitment_under::<stark::config::DefaultStarkHash>(options, layout)
-}
-
-/// [`compute_preprocessed_commitment_with`] under the commitment configuration
-/// `S`.
-#[doc(hidden)]
-pub fn compute_preprocessed_commitment_under<S: stark::config::StarkHash>(
-    options: &ProofOptions,
-    layout: LeafLayout,
-) -> Commitment {
-    let coset_offset = FE::from(options.coset_offset);
-    let lde: Vec<Vec<FE>> = preprocessed_columns()
-        .iter()
-        .map(|column| {
-            let poly = Polynomial::interpolate_fft::<GoldilocksField>(column)
-                .expect("a 64-row column interpolates");
-            evaluate_polynomial_on_lde_domain(
-                &poly,
-                options.blowup_factor as usize,
-                NUM_ROWS,
-                &coset_offset,
-            )
-            .expect("a 64-row column extends")
-        })
-        .collect();
-    crate::lfm::commit::commit_lde_columns_under::<S>(&lde, layout)
-}
-
-/// The AIR's commitment source for both leaf layouts, each computed on first
-/// use.
-pub fn lazy_commitment(options: &ProofOptions) -> stark::lookup::LazyCommitment {
-    let row_pair = options.clone();
-    let one_row = options.clone();
-    stark::lookup::LazyCommitment::deferred(move || {
-        compute_preprocessed_commitment_with(&row_pair, LeafLayout::RowPair)
-    })
-    .with_one_row(move || {
-        Some(compute_preprocessed_commitment_with(
-            &one_row,
-            LeafLayout::Row,
-        ))
-    })
 }

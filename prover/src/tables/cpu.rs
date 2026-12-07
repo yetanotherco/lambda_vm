@@ -34,12 +34,7 @@ use executor::vm::{
     logs::Log,
     memory::U64HashMap,
 };
-use math::polynomial::Polynomial;
-use stark::config::Commitment;
-use stark::leaf_layout::LeafLayout;
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity, Packing};
-use stark::proof::options::ProofOptions;
-use stark::prover::evaluate_polynomial_on_lde_domain;
 use stark::trace::TraceTable;
 
 /// PC value used for CPU padding rows. Per spec this is an odd address
@@ -137,63 +132,6 @@ pub fn timestamp_column(height: usize) -> Vec<FE> {
     (0..height as u64)
         .map(|i| FE::from(TIMESTAMP_STRIDE * (i + 1)))
         .collect()
-}
-
-/// The preprocessed `TIMESTAMP` commitment of a CPU table of `height` rows,
-/// for the univariate verifier: computed under the block path's pin on first
-/// use, for both leaf layouts ([`LeafLayout`]). Main ships a table of static
-/// roots for its own hash; under this branch's pin they would be other bytes,
-/// so none is carried, and the multilinear path never asks for one.
-pub fn lazy_timestamp_commitment(
-    options: &ProofOptions,
-    height: usize,
-) -> stark::lookup::LazyCommitment {
-    debug_assert!(
-        height.is_power_of_two(),
-        "CPU table height {height} must be checked by validate_heights first"
-    );
-    let (o, one_row) = (options.clone(), options.clone());
-    stark::lookup::LazyCommitment::deferred(move || {
-        compute_timestamp_commitment_with(&o, height, LeafLayout::RowPair)
-    })
-    .with_one_row(move || {
-        Some(compute_timestamp_commitment_with(
-            &one_row,
-            height,
-            LeafLayout::Row,
-        ))
-    })
-}
-
-/// The preprocessed `TIMESTAMP` commitment of a CPU table of `height` rows: the
-/// column `4·(i + 1)`, low-degree extended and committed exactly as the prover
-/// commits a table's precomputed columns, under the trace-tree leaf `layout`.
-pub fn compute_timestamp_commitment_with(
-    options: &ProofOptions,
-    height: usize,
-    layout: LeafLayout,
-) -> Commitment {
-    commit_timestamp_column(options, &timestamp_column(height), layout)
-}
-
-/// Commits a CPU `TIMESTAMP` column as the prover commits a table's precomputed
-/// columns, under the block path's pin. Soundness tests use it to commit a
-/// forged column.
-pub(crate) fn commit_timestamp_column(
-    options: &ProofOptions,
-    column: &[FE],
-    layout: LeafLayout,
-) -> Commitment {
-    let poly = Polynomial::interpolate_fft::<GoldilocksField>(column)
-        .expect("FFT interpolation failed for CPU timestamp column");
-    let lde = evaluate_polynomial_on_lde_domain(
-        &poly,
-        options.blowup_factor as usize,
-        column.len(),
-        &FE::from(options.coset_offset),
-    )
-    .expect("LDE evaluation failed for CPU timestamp column");
-    crate::lfm::commit::commit_lde_columns_with(&[lde], layout)
 }
 
 // =========================================================================

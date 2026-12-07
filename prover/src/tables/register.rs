@@ -8,12 +8,7 @@
 
 use std::collections::HashMap;
 
-use math::polynomial::Polynomial;
-use stark::config::Commitment;
-use stark::leaf_layout::LeafLayout;
 use stark::lookup::{BusInteraction, BusValue, Multiplicity, Packing};
-use stark::proof::options::ProofOptions;
-use stark::prover::evaluate_polynomial_on_lde_domain;
 use stark::trace::TraceTable;
 
 use super::page::STACK_TOP;
@@ -158,41 +153,6 @@ pub fn fini_from_final_state(final_state: &FinalRegisterStateMap, init: &[u32]) 
 // Preprocessed commitment
 // =========================================================================
 
-/// LDE + bit-reverse + Merkle-commit the given preprocessed columns (in column
-/// order).
-fn commit_register_columns(
-    options: &ProofOptions,
-    columns: Vec<Vec<FE>>,
-    layout: LeafLayout,
-) -> Commitment {
-    // Every column has the table's rows (a power of two).
-    let num_rows = columns.first().map_or(0, Vec::len);
-    let polys: Vec<Polynomial<FE>> = columns
-        .iter()
-        .map(|col| {
-            Polynomial::interpolate_fft::<GoldilocksField>(col)
-                .expect("FFT interpolation failed for register column")
-        })
-        .collect();
-
-    let blowup_factor = options.blowup_factor as usize;
-    let coset_offset = FE::from(options.coset_offset);
-    let lde_columns: Vec<Vec<FE>> = polys
-        .iter()
-        .map(|poly| {
-            evaluate_polynomial_on_lde_domain(poly, blowup_factor, num_rows, &coset_offset)
-                .expect("LDE evaluation failed for register polynomial")
-        })
-        .collect();
-
-    // ★ Through the LFM commit helper, which commits under the BLOCK PATH's pin
-    // rather than `stark`'s default aliases. This root is a PREPROCESSED
-    // commitment the prover recomputes and compares against, so building it with
-    // a different hash than the path commits under fails at prove time with
-    // `PrecomputedCommitmentMismatch` — which is exactly how it was found.
-    crate::lfm::commit::commit_lde_columns_with(&lde_columns, layout)
-}
-
 // =========================================================================
 // Helper functions
 // =========================================================================
@@ -305,28 +265,6 @@ pub mod inrow {
             table.set_u64(row, cols::TS, ts);
         }
         trace
-    }
-
-    /// The preprocessed columns' commitment for both leaf layouts, computed on
-    /// first use (the univariate verifier's root; the block reads the columns).
-    pub fn lazy_commitment(
-        options: &ProofOptions,
-        init: &[u32],
-        fini: &[u32],
-    ) -> stark::lookup::LazyCommitment {
-        let (o, one_row) = (options.clone(), options.clone());
-        let (i0, f0) = (init.to_vec(), fini.to_vec());
-        let (i1, f1) = (init.to_vec(), fini.to_vec());
-        stark::lookup::LazyCommitment::deferred(move || {
-            commit_register_columns(&o, preprocessed_columns(&i0, &f0), LeafLayout::RowPair)
-        })
-        .with_one_row(move || {
-            Some(commit_register_columns(
-                &one_row,
-                preprocessed_columns(&i1, &f1),
-                LeafLayout::Row,
-            ))
-        })
     }
 
     fn column(c: usize) -> BusValue {

@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use crypto::fiat_shamir::is_transcript::IsStarkTranscript;
 use math::field::{
     element::FieldElement,
@@ -9,55 +7,13 @@ use math::field::{
 use crate::{
     constraint_ir::ConstraintProgram,
     constraints::builder::ConstraintMeta,
-    domain::Domain,
     lookup::{BusInteraction, BusPublicInputs},
 };
 
 use super::{
-    config::Commitment, constraints::boundary::BoundaryConstraints, context::AirContext,
-    frame::Frame, frame::RowFrame, proof::options::ProofOptions, trace::TraceTable,
+    constraints::boundary::BoundaryConstraints, context::AirContext, frame::Frame, frame::RowFrame,
+    proof::options::ProofOptions, trace::TraceTable,
 };
-
-/// Deduplicated zerofier evaluations: unique zerofier vectors indexed by constraint.
-///
-/// Multiple constraints often share the same zerofier (same period, offset, and exemptions).
-/// Instead of cloning a `Vec<FieldElement<F>>` per constraint, this struct stores each unique
-/// zerofier vector once and maps each constraint index to its group.
-pub struct ZerofierEvaluations<F: IsField> {
-    /// Unique zerofier evaluation vectors (deduplicated).
-    pub groups: Vec<Vec<FieldElement<F>>>,
-    /// constraint_idx → group index.
-    pub constraint_to_group: Vec<usize>,
-}
-
-impl<F: IsField> ZerofierEvaluations<F> {
-    #[inline]
-    pub fn get(&self, constraint_idx: usize, lde_idx: usize) -> &FieldElement<F> {
-        let group = &self.groups[self.constraint_to_group[constraint_idx]];
-        &group[lde_idx % group.len()]
-    }
-
-    /// Returns true if all constraints share the same zerofier group.
-    pub fn is_uniform(&self) -> bool {
-        self.groups.len() == 1
-    }
-
-    /// Fast path for uniform case: all constraints share one zerofier.
-    #[inline]
-    pub fn get_uniform(&self, lde_idx: usize) -> &FieldElement<F> {
-        let group = &self.groups[0];
-        &group[lde_idx % group.len()]
-    }
-}
-
-/// Key identifying a unique zerofier shape — constraints with the same key share
-/// the same zerofier evaluations on the extended domain. Every constraint
-/// applies to every row, so the shape is fully determined by its end
-/// exemptions.
-#[derive(Clone, Copy, Hash, Eq, PartialEq)]
-struct ZerofierGroupKey {
-    end_exemptions: usize,
-}
 
 /// This enum is necessary because, while both the prover and verifier perform the same operations
 ///  to compute transition constraints, their frames differ.
@@ -203,38 +159,10 @@ pub trait AIR: Send + Sync {
         0
     }
 
-    /// Returns the hardcoded commitment to the precomputed columns.
-    ///
-    /// Only meaningful if `is_preprocessed()` returns true.
-    fn precomputed_commitment(&self) -> Commitment {
-        [0u8; 32]
-    }
-
-    /// The hardcoded commitment to the precomputed columns under the trace
-    /// trees' leaf `layout` (S2). The root depends on the layout (a one-row
-    /// leaf hashes different bytes), so each layout has its own trust anchor.
-    ///
-    /// `None` = this AIR has no root for `layout`: the prover refuses to prove
-    /// and the verifier rejects (never a silent recompute, never
-    /// the other layout's root). The default serves today's layout only.
-    /// Only meaningful if `is_preprocessed()` returns true.
-    fn precomputed_commitment_for(
-        &self,
-        layout: crate::leaf_layout::LeafLayout,
-    ) -> Option<Commitment> {
-        match layout {
-            crate::leaf_layout::LeafLayout::RowPair => Some(self.precomputed_commitment()),
-            crate::leaf_layout::LeafLayout::Row => None,
-        }
-    }
-
     /// The precomputed columns themselves, `0..num_precomputed_columns()`.
     ///
-    /// Empty unless `is_preprocessed()`. The univariate path never needs these
-    /// — it compares [`precomputed_commitment`](Self::precomputed_commitment)
-    /// against the proof's root — but the multilinear one has no separate root
-    /// to compare, so it checks the claimed openings against these directly.
-    /// Generating them is the same work recomputing that commitment costs.
+    /// Empty unless `is_preprocessed()`. The verifier has no separate root to
+    /// compare, so it checks the claimed openings against these directly.
     fn precomputed_columns(&self) -> Vec<Vec<FieldElement<Self::Field>>> {
         Vec::new()
     }
@@ -382,42 +310,5 @@ pub trait AIR: Send + Sync {
 
     fn num_transition_constraints(&self) -> usize {
         self.context().num_transition_constraints
-    }
-
-    /// Compute zerofier evaluations as deduplicated groups with index mapping.
-    ///
-    /// Each unique zerofier (keyed by period/offset/exemption parameters) is
-    /// computed once and constraints map to group indices, avoiding the
-    /// per-constraint Vec clone that an unindexed layout would require.
-    fn transition_zerofier_evaluations_grouped(
-        &self,
-        domain: &Domain<Self::Field>,
-    ) -> ZerofierEvaluations<Self::Field> {
-        let meta = self.constraints_meta();
-        let num_constraints = meta.len();
-        let mut constraint_to_group = vec![0usize; num_constraints];
-        let mut zerofier_groups_map: HashMap<ZerofierGroupKey, usize> = HashMap::new();
-        let mut groups: Vec<Vec<FieldElement<Self::Field>>> = Vec::new();
-
-        meta.iter().for_each(|m| {
-            let key = ZerofierGroupKey {
-                end_exemptions: m.end_exemptions,
-            };
-            let group_idx = *zerofier_groups_map.entry(key).or_insert_with(|| {
-                let idx = groups.len();
-                groups.push(
-                    crate::constraints::zerofier::zerofier_evaluations_on_extended_domain(
-                        m, domain,
-                    ),
-                );
-                idx
-            });
-            constraint_to_group[m.constraint_idx] = group_idx;
-        });
-
-        ZerofierEvaluations {
-            groups,
-            constraint_to_group,
-        }
     }
 }

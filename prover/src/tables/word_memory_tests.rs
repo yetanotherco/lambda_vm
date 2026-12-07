@@ -890,13 +890,11 @@ fn an_elf_page_init_word_is_the_verifiers() {
     let v = verdict(&forged);
     assert_eq!(v.preprocessed, vec![(name.clone(), 5, pw::OFFSET)], "{v:?}");
 
-    let opts = ProofOptions::default_test_options();
     let config = PageConfig::with_data(ELF_BASE, vec![1, 2, 3]);
     let other = PageConfig::with_data(ELF_BASE, vec![1, 2, 4]);
-    use stark::leaf_layout::LeafLayout;
     assert_ne!(
-        page_w::commitment(&config, &opts, LeafLayout::RowPair),
-        page_w::commitment(&other, &opts, LeafLayout::RowPair)
+        page_w::preprocessed_columns_of(&config),
+        page_w::preprocessed_columns_of(&other)
     );
 }
 

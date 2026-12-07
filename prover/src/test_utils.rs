@@ -13,7 +13,6 @@
 
 use std::path::PathBuf;
 
-use crypto::fiat_shamir::is_transcript::IsStarkTranscript;
 use executor::elf::Elf;
 use executor::vm::execution::Executor;
 use executor::vm::instruction::decoding::Instruction;
@@ -21,13 +20,10 @@ use executor::vm::logs::Log;
 use executor::vm::memory::U64HashMap;
 use stark::constraints::builder::{ConstraintSet, EmptyConstraints};
 use stark::debug::validate_trace;
-use stark::domain::Domain;
 use stark::lookup::{
     AirWithBuses, AuxiliaryTraceBuildData, BusInteraction, BusValue, NullBoundaryConstraintBuilder,
 };
 use stark::proof::options::ProofOptions;
-use stark::proof::stark::MultiProof;
-use stark::prover::{IsStarkProver, ProvingError};
 use stark::trace::TraceTable;
 use stark::traits::AIR;
 
@@ -37,26 +33,6 @@ use crate::tables::decode::DecodeTable;
 use crate::tables::types::BusId;
 
 pub use crate::table_airs::*;
-
-type GoldilocksPair<'a, PI> = (
-    &'a dyn AIR<Field = F, FieldExtension = E, PublicInputs = PI>,
-    &'a mut TraceTable<F, E>,
-    &'a PI,
-);
-
-pub fn multi_prove_ram<PI>(
-    air_trace_pairs: Vec<GoldilocksPair<'_, PI>>,
-    transcript: &mut (impl IsStarkTranscript<E, F> + Clone + Send),
-) -> Result<MultiProof<F, E, PI>, ProvingError>
-where
-    PI: Send + Sync + Clone,
-{
-    stark::prover::Prover::<F, E, PI>::multi_prove(
-        air_trace_pairs,
-        transcript,
-        stark::residency_mode::ResidencyMode::Retain,
-    )
-}
 
 // =============================================================================
 // Soundness regression helpers (negative AIR tests)
@@ -86,8 +62,7 @@ pub fn busless_air<CS: ConstraintSet<F, E> + 'static>(
 /// Run `validate_trace` for a bus-less chip AIR over a main-only trace.
 /// Returns `true` iff every transition constraint holds on every row.
 pub fn validate_busless(air: &VmAir, trace: &TraceTable<F, E>) -> bool {
-    let domain = Domain::new(air.as_ref(), trace.num_rows());
-    validate_trace(air.as_ref(), &(), trace, &domain, &[], None)
+    validate_trace(air.as_ref(), &(), trace, &[], None)
 }
 
 /// Number of transition constraints a production builder registers on top of its

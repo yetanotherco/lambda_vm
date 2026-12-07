@@ -4,13 +4,7 @@
 //! (`super::page_w`) share. The byte PAGE table these were written for is
 //! retired.
 
-use math::polynomial::Polynomial;
-use stark::config::Commitment;
-use stark::leaf_layout::LeafLayout;
-use stark::proof::options::ProofOptions;
-use stark::prover::evaluate_polynomial_on_lde_domain;
-
-use super::types::{FE, GoldilocksField};
+use super::types::FE;
 
 /// Default page size in bytes (256KB).
 pub const DEFAULT_PAGE_SIZE: usize = 1 << 18;
@@ -149,64 +143,6 @@ pub(crate) fn max_private_input_pages() -> usize {
 /// address forges a second memory history for it.
 pub fn offset_column() -> Vec<FE> {
     (0..DEFAULT_PAGE_SIZE as u64).map(FE::from).collect()
-}
-
-/// LDE + Merkle-commit a set of preprocessed page columns: one pipeline for
-/// every page table's preprocessed root, so the verifier's recomputation
-/// matches the prover's tree.
-pub(crate) fn commit_preprocessed_columns(
-    columns: &[Vec<FE>],
-    num_rows: usize,
-    options: &ProofOptions,
-    layout: LeafLayout,
-) -> Commitment {
-    let polys: Vec<Polynomial<FE>> = columns
-        .iter()
-        .map(|col| {
-            Polynomial::interpolate_fft::<GoldilocksField>(col)
-                .expect("FFT interpolation failed for page column")
-        })
-        .collect();
-
-    let blowup_factor = options.blowup_factor as usize;
-    let coset_offset = FE::from(options.coset_offset);
-    let lde_columns: Vec<Vec<FE>> = polys
-        .iter()
-        .map(|poly| {
-            evaluate_polynomial_on_lde_domain(poly, blowup_factor, num_rows, &coset_offset)
-                .expect("LDE evaluation failed for page polynomial")
-        })
-        .collect();
-
-    // ★ Through the LFM commit helper, which commits under the BLOCK PATH's pin
-    // rather than `stark`'s default aliases. This root is a PREPROCESSED
-    // commitment the block path's verifier absorbs, so it has to be built with
-    // the hash that path commits under: a root left on the alias would be built
-    // under another hash than the proof's, and it would fail as a root nothing
-    // reconstructs.
-    crate::lfm::commit::commit_lde_columns_with(&lde_columns, layout)
-}
-
-/// A preprocessed root computed on first use, in both leaf layouts, from the
-/// columns `columns` returns (each as tall as the table). The WHIR path checks
-/// these columns by value and never forces it; the univariate prover
-/// recomputes the root from its trace and refuses a mismatch.
-pub(crate) fn deferred_root(
-    columns: impl Fn() -> Vec<Vec<FE>> + Send + Sync + 'static,
-    options: &ProofOptions,
-) -> stark::lookup::LazyCommitment {
-    let columns = std::sync::Arc::new(columns);
-    let commit = move |columns: &dyn Fn() -> Vec<Vec<FE>>, options: &ProofOptions, layout| {
-        let columns = columns();
-        let rows = columns.first().map_or(0, Vec::len);
-        commit_preprocessed_columns(&columns, rows, options, layout)
-    };
-    let (pair, pair_options) = (columns.clone(), options.clone());
-    let (row, row_options) = (columns, options.clone());
-    stark::lookup::LazyCommitment::deferred(move || {
-        commit(&*pair, &pair_options, LeafLayout::RowPair)
-    })
-    .with_one_row(move || Some(commit(&*row, &row_options, LeafLayout::Row)))
 }
 
 // =========================================================================

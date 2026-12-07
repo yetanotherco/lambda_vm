@@ -656,7 +656,7 @@ pub(crate) fn stand_in_air(
     };
     let air = crate::table_airs::create_stand_in_air(opts, &name);
     match STAND_IN_DECLARED.with(std::cell::Cell::get) {
-        Some(count) => Box::new(air.with_preprocessed([0u8; 32], count)),
+        Some(count) => Box::new(air.with_preprocessed(count)),
         None => Box::new(air),
     }
 }

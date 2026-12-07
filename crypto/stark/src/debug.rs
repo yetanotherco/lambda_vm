@@ -1,4 +1,3 @@
-use super::domain::Domain;
 use super::lookup::BusPublicInputs;
 use super::trace::TraceTable;
 use super::traits::{AIR, TransitionEvaluationContext};
@@ -23,7 +22,6 @@ pub fn validate_trace<
     air: &dyn AIR<Field = Field, FieldExtension = FieldExtension, PublicInputs = PI>,
     pub_inputs: &PI,
     trace: &TraceTable<Field, FieldExtension>,
-    domain: &Domain<Field>,
     rap_challenges: &[FieldElement<FieldExtension>],
     bus_public_inputs: Option<&BusPublicInputs<FieldExtension>>,
 ) -> bool {
@@ -51,7 +49,7 @@ pub fn validate_trace<
         LDETraceTable::from_columns(main_trace_columns, aux_trace_columns, air.step_size(), 1);
 
     // --------- VALIDATE BOUNDARY CONSTRAINTS ------------
-    let trace_length = domain.interpolation_domain_size;
+    let trace_length = trace.num_rows();
     air.boundary_constraints(pub_inputs, rap_challenges, bus_public_inputs, trace_length)
         .constraints
         .iter()

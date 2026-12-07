@@ -25,12 +25,7 @@
 //! All lookups are provided as receivers with negative multiplicity,
 //! meaning other tables send to this table.
 
-use math::polynomial::Polynomial;
-use stark::config::Commitment;
-use stark::leaf_layout::LeafLayout;
 use stark::lookup::{BusInteraction, BusValue, Multiplicity, Packing};
-use stark::proof::options::ProofOptions;
-use stark::prover::evaluate_polynomial_on_lde_domain;
 use stark::trace::TraceTable;
 
 #[cfg(feature = "parallel")]
@@ -330,84 +325,6 @@ where
     }
 
     Some([x, y, z, and, or, xor, msb8, msb16, is_zero, sll, sllc])
-}
-
-/// The table's preprocessed root (row pairs).
-pub fn preprocessed_commitment(options: &ProofOptions) -> Commitment {
-    compute_preprocessed_commitment_under::<stark::config::DefaultStarkHash>(
-        options,
-        LeafLayout::RowPair,
-    )
-}
-
-fn compute_preprocessed_commitment_under<S: stark::config::StarkHash>(
-    options: &ProofOptions,
-    layout: LeafLayout,
-) -> Commitment {
-    let columns = preprocessed_columns();
-
-    // Interpolate each column to a polynomial (parallel)
-    #[cfg(feature = "parallel")]
-    let polys: Vec<Polynomial<FE>> = columns
-        .par_iter()
-        .map(|col| {
-            Polynomial::interpolate_fft::<GoldilocksField>(col)
-                .expect("FFT interpolation failed for bitwise column")
-        })
-        .collect();
-
-    #[cfg(not(feature = "parallel"))]
-    let polys: Vec<Polynomial<FE>> = columns
-        .iter()
-        .map(|col| {
-            Polynomial::interpolate_fft::<GoldilocksField>(col)
-                .expect("FFT interpolation failed for bitwise column")
-        })
-        .collect();
-
-    // Evaluate polynomials on LDE domain (parallel)
-    let blowup_factor = options.blowup_factor as usize;
-    let coset_offset = FE::from(options.coset_offset);
-
-    #[cfg(feature = "parallel")]
-    let lde_columns: Vec<Vec<FE>> = polys
-        .par_iter()
-        .map(|poly| {
-            evaluate_polynomial_on_lde_domain(poly, blowup_factor, NUM_ROWS, &coset_offset)
-                .expect("LDE evaluation failed for bitwise polynomial")
-        })
-        .collect();
-
-    #[cfg(not(feature = "parallel"))]
-    let lde_columns: Vec<Vec<FE>> = polys
-        .iter()
-        .map(|poly| {
-            evaluate_polynomial_on_lde_domain(poly, blowup_factor, NUM_ROWS, &coset_offset)
-                .expect("LDE evaluation failed for bitwise polynomial")
-        })
-        .collect();
-
-    // ★ Through the LFM commit helper, which commits under the BLOCK PATH's pin
-    // rather than `stark`'s default aliases. This root is a PREPROCESSED
-    // commitment the block path's verifier absorbs, so it has to be built with
-    // the hash that path commits under: a root left on the alias would be built
-    // under another hash than the proof's, and it would fail as a root nothing
-    // reconstructs.
-    crate::lfm::commit::commit_lde_columns_under::<S>(&lde_columns, layout)
-}
-
-/// The table's root, computed on first use. The WHIR verifier checks these
-/// columns directly against [`preprocessed_columns`] and never forces it; the
-/// univariate prover recomputes it and refuses a mismatch.
-pub fn lazy_commitment(options: &ProofOptions) -> stark::lookup::LazyCommitment {
-    let (pair, row) = (options.clone(), options.clone());
-    stark::lookup::LazyCommitment::deferred(move || preprocessed_commitment(&pair)).with_one_row(
-        move || {
-            Some(compute_preprocessed_commitment_under::<
-                stark::config::DefaultStarkHash,
-            >(&row, LeafLayout::Row))
-        },
-    )
 }
 
 // =========================================================================

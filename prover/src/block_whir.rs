@@ -5332,7 +5332,6 @@ impl StreamAirs {
                     * (cpu_start + index * self.cpu_rows) as u64;
                 let opts = &self.opts;
                 let name = format!("CPU[{index}]");
-                let commitment = crate::tables::cpu::lazy_timestamp_commitment(opts, height);
                 let columns: std::sync::Arc<
                     dyn Fn() -> Vec<Vec<crate::tables::types::FE>> + Send + Sync,
                 > = std::sync::Arc::new(move || vec![crate::tables::cpu::timestamp_column(height)]);
@@ -5340,7 +5339,7 @@ impl StreamAirs {
                 Box::new(
                     crate::table_airs::create_cpu_air(opts, ts_base)
                         .with_name(&name)
-                        .with_lazy_preprocessed_columns(commitment, cols, columns),
+                        .with_preprocessed_columns(cols, columns),
                 ) as crate::VmAir
             })
             .as_ref())

@@ -88,17 +88,3 @@ demangle-name-section = true
 dwarf-debug-info = false
 # Should we omit the default import path
 omit-default-module-path = false
-
-[[example]]
-name = "examples_cli"
-required-features = ["test-utils"]
-
-[[bench]]
-name = "prover_benchmark"
-harness = false
-required-features = ["test-utils"]
-
-[[bench]]
-name = "profile_prover"
-harness = false
-required-features = ["test-utils"]
