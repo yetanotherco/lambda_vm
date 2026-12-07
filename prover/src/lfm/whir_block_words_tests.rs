@@ -2385,7 +2385,7 @@ fn the_default_blocks_level_1_program_with_the_word_chips_is_pinned() {
     // Re-bless with two builds (production and `test-security`) when the
     // program changes on purpose.
     // Last moved by the CPU's JAL/JALR link binding and its `word_instr·ALU` (constraints 38-40)
-    // and CPU32's `(1 − μ)·ALU` (its 32nd), both builds.
+    // and CPU32's `(1 − μ)·ALU` (its constraint 32), both builds.
     const PIN_PRODUCTION: &str = "5031a937e3488264675d8f458cff324091bd21e2eeb48413baa8268b2b7deb07";
     const PIN_TEST: &str = "0c13a18e3598f41f130325624fd36ffba7d1943f8c338fe2be95e85acc18c273";
     let pin = if crate::security_posture::TEST_POSTURE {
