@@ -10,9 +10,8 @@
 //! `--ignored --test-threads=1`, which shares one proof per format.
 
 use crate::block_whir::{
-    self, BlockFormat, BlockWhirProof, Deviations, LocalArgues, block_format_tag,
-    local_lane_retry_setting, local_lane_setting, prove_block_whir_local_with,
-    prove_block_whir_with, verify_block_whir,
+    self, BlockFormat, BlockWhirProof, Deviations, block_format_tag, local_lane_retry_setting,
+    local_lane_setting, prove_block_whir_local_with, prove_block_whir_with, verify_block_whir,
 };
 use crate::tables::keccak_rnd::KeccakRndForm;
 use crate::tables::local_bytes;
@@ -52,8 +51,8 @@ fn elf() -> Vec<u8> {
 }
 
 /// The block proved once under local lookups, shared by every test here.
-fn prove_local(_elf: &[u8]) -> BlockWhirProof<LocalArgues> {
-    static PROOF: std::sync::OnceLock<BlockWhirProof<LocalArgues>> = std::sync::OnceLock::new();
+fn prove_local(_elf: &[u8]) -> BlockWhirProof {
+    static PROOF: std::sync::OnceLock<BlockWhirProof> = std::sync::OnceLock::new();
     PROOF
         .get_or_init(|| {
             let t = std::time::Instant::now();
@@ -95,11 +94,7 @@ fn prove_lean(_elf: &[u8]) -> BlockWhirProof {
         .clone()
 }
 
-fn verify<L: block_whir::LocalPart>(
-    proof: &BlockWhirProof<L>,
-    elf: &[u8],
-    f: &BlockFormat,
-) -> bool {
+fn verify(proof: &BlockWhirProof, elf: &[u8], f: &BlockFormat) -> bool {
     verify_block_whir(proof, elf, &opts(), f).unwrap_or(false)
 }
 
@@ -218,9 +213,8 @@ fn each_formats_verifier_refuses_the_others_proof() {
     assert!(verify(&todays, &elf, &lean()), "today's proof verifies");
     assert!(!verify(&todays, &elf, &local()), "the local verifier");
     // Today's proof carrying empty local argues is still today's statement.
-    let padded = todays
-        .clone()
-        .with_local(vec![Default::default(); todays.groups.len()]);
+    let mut padded = todays.clone();
+    padded.local = vec![Default::default(); todays.groups.len()];
     assert!(!verify(&padded, &elf, &local()));
     assert!(!verify(&padded, &elf, &lean()));
     // A local format is proved by its own entry point only.
@@ -302,7 +296,7 @@ fn the_frame_refuses_local_bytes_out_of_place() {
     let plain = (0..honest.groups.len())
         .find(|g| !k.contains(g))
         .expect("a group with no local sender");
-    let plan_of = |p: &BlockWhirProof<LocalArgues>| {
+    let plan_of = |p: &BlockWhirProof| {
         crate::lfm::whir_block::WhirBlockPlan::derive(
             &elf,
             &opts(),
@@ -315,7 +309,7 @@ fn the_frame_refuses_local_bytes_out_of_place() {
         plan_of(&honest).is_ok(),
         "the honest statement's plan derives"
     );
-    let refused = |edit: &dyn Fn(&mut BlockWhirProof<LocalArgues>), what: &str| {
+    let refused = |edit: &dyn Fn(&mut BlockWhirProof), what: &str| {
         let mut p = honest.clone();
         edit(&mut p);
         assert!(
@@ -458,7 +452,7 @@ fn the_local_lane_moves_no_byte_on_a_real_block() {
     };
     let (on, on_stamps) = prove_with(true);
     let (off, off_stamps) = prove_with(false);
-    let bytes = |proof: &BlockWhirProof<LocalArgues>| {
+    let bytes = |proof: &BlockWhirProof| {
         rkyv::to_bytes::<rkyv::rancor::Error>(proof)
             .expect("serialize")
             .to_vec()
@@ -536,7 +530,7 @@ fn local_lookups_survive_live_regeneration() {
         crypto::grinding::deterministic(),
         "export LAMBDA_VM_DETERMINISTIC_GRIND=1"
     );
-    let bytes = |proof: &BlockWhirProof<LocalArgues>| {
+    let bytes = |proof: &BlockWhirProof| {
         rkyv::to_bytes::<rkyv::rancor::Error>(proof)
             .expect("serialize")
             .to_vec()

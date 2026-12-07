@@ -3505,9 +3505,9 @@ fn emit_leaf_tail(
 /// Leaf `k`'s arena from the block proof — the witness — in the order
 /// [`emit_block_leaf`] hints it. Refuses a proof whose argument does not have
 /// the shapes the plan derived (a count the leaf would misread).
-pub fn block_leaf_arena<L: crate::block_whir::LocalPart>(
+pub fn block_leaf_arena(
     plan: &WhirBlockPlan,
-    proof: &BlockWhirProof<L>,
+    proof: &BlockWhirProof,
     k: usize,
 ) -> Result<Vec<Vec<LfmWord>>, String> {
     let groups = block_leaf_groups(plan, proof, k)?;
@@ -3522,24 +3522,24 @@ pub fn block_leaf_arena<L: crate::block_whir::LocalPart>(
 /// Leaf `k`'s groups' words from the block proof, in the leaf's group order
 /// ([`group_arena_words`] each): [`block_leaf_arena`]'s arena is the roots and
 /// their commit-time answers, then these. Refuses what it refuses.
-pub fn block_leaf_groups<L: crate::block_whir::LocalPart>(
+pub fn block_leaf_groups(
     plan: &WhirBlockPlan,
-    proof: &BlockWhirProof<L>,
+    proof: &BlockWhirProof,
     k: usize,
 ) -> Result<Vec<Vec<LfmWord>>, String> {
     // The plan's format decides whether a proof carries local argues, never
     // the proof: the other kind is refused.
-    let local = match (plan.local.is_some(), proof.local.local_argues()) {
-        (true, Some(argues)) if argues.len() == plan.groups.len() => Some(argues),
-        (false, None) => None,
+    let local = match (plan.local.is_some(), proof.local.as_slice()) {
+        (true, argues) if argues.len() == plan.groups.len() => Some(argues),
+        (false, []) => None,
         (true, other) => {
             return Err(format!(
                 "a plan under local lookups over a proof carrying {} local argues for {} groups",
-                other.map_or("no".to_string(), |a| a.len().to_string()),
+                other.len(),
                 plan.groups.len()
             ));
         }
-        (false, Some(_)) => {
+        (false, _) => {
             return Err("a proof carrying local argues under a plan without local lookups".into());
         }
     };
@@ -3598,9 +3598,9 @@ pub fn block_leaf_groups<L: crate::block_whir::LocalPart>(
 /// program over `k` groups: the front (every root and its commit-time
 /// answers, as leaf 0's), then the first `k` groups' words.
 #[cfg(test)]
-pub(crate) fn first_groups_arena<L: crate::block_whir::LocalPart>(
+pub(crate) fn first_groups_arena(
     plan: &WhirBlockPlan,
-    proof: &BlockWhirProof<L>,
+    proof: &BlockWhirProof,
     k: usize,
 ) -> Result<Vec<Vec<LfmWord>>, String> {
     plan.first_groups(k)?;
@@ -3619,9 +3619,9 @@ pub(crate) fn first_groups_arena<L: crate::block_whir::LocalPart>(
 /// or each batched argue's), as one published word: what
 /// [`WhirBlockPlan::first_groups_program_marked`]'s program publishes last.
 #[cfg(test)]
-pub(crate) fn first_groups_bus_sum<L>(
+pub(crate) fn first_groups_bus_sum(
     plan: &WhirBlockPlan,
-    proof: &BlockWhirProof<L>,
+    proof: &BlockWhirProof,
     k: usize,
 ) -> Result<LfmWord, String> {
     use stark::multilinear_table::contribution;

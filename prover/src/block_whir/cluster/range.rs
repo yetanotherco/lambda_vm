@@ -1777,7 +1777,7 @@ pub(in crate::block_whir) fn prove_local(
     stamps: &mut BlockStamps,
     cluster_map: Option<&mut crate::lfm::cluster_levels::LeafOwners>,
     clock: Clock,
-) -> Result<BlockWhirProof<LocalArgues>, Error> {
+) -> Result<BlockWhirProof, Error> {
     validate_cuts(cuts, window, options.max_rows.cpu)?;
     if cluster_map.is_some() && workers.is_some() {
         // In-process workers check each group under its index.
@@ -2023,14 +2023,8 @@ pub(in crate::block_whir) fn prove_local(
         if !verify_base {
             return Ok(proof);
         }
-        let mut proof = proof;
-        let local = format
-            .local_lookups()
-            .then(|| std::mem::take(&mut proof.local));
-        let mut proof = proof.with_local(local);
         verify_cluster_base(&proof, elf, opts, format)?;
-        let local = proof.local.take().unwrap_or_default();
-        Ok(proof.with_local(local))
+        Ok(proof)
     }
 }
 

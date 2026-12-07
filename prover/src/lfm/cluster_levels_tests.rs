@@ -1,5 +1,5 @@
 use super::*;
-use crate::block_whir::{AnyBlockWhirProof, LABEL_FAULT, LabelFault, prove_range_reference};
+use crate::block_whir::{BlockWhirProof, LABEL_FAULT, LabelFault, prove_range_reference};
 use crate::lfm::{
     LfmWord,
     b3l_tables::B3lShape,
@@ -310,7 +310,7 @@ const RANGE_FIXTURE_PROFILE: ProofCompression = ProofCompression::Three;
 /// A range block: the ELF, its base as the one-process range reference
 /// proves it (each group committed under its label by owner) and the map the
 /// owners number (none for one leaf). A base verifies only under its own map.
-type RangeBlock = (Vec<u8>, AnyBlockWhirProof, Option<LeafMap>);
+type RangeBlock = (Vec<u8>, BlockWhirProof, Option<LeafMap>);
 
 /// Program `name` cut at window 2: two ranges, two leaves.
 fn fixture_block(name: &str, input: &[u8]) -> RangeBlock {
@@ -361,7 +361,7 @@ fn moved_map(map: &LeafMap) -> LeafMap {
     panic!("no group of {bytes:?} can move");
 }
 
-fn plan_for(elf: &[u8], base: &AnyBlockWhirProof, map: Option<&LeafMap>) -> WhirBlockPlan {
+fn plan_for(elf: &[u8], base: &BlockWhirProof, map: Option<&LeafMap>) -> WhirBlockPlan {
     let format = crate::block_whir::BlockFormat::DEFAULT;
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
     cluster_plan(elf, &opts, &format, base.statement(), None, map).unwrap()
@@ -369,7 +369,7 @@ fn plan_for(elf: &[u8], base: &AnyBlockWhirProof, map: Option<&LeafMap>) -> Whir
 
 struct Fixture {
     elf: Vec<u8>,
-    base: AnyBlockWhirProof,
+    base: BlockWhirProof,
     map: LeafMap,
     plan: WhirBlockPlan,
     words: [Vec<LfmWord>; 2],
@@ -1575,8 +1575,8 @@ const LABEL_FAULTS: [(LabelFault, [bool; 2]); 3] = [
 /// is the fixture's; only the labels its commit-time points were drawn
 /// under are not the map's (`ByPlace`: each group's place, the default
 /// format's labels).
-fn mislabelled(fault: LabelFault) -> &'static AnyBlockWhirProof {
-    static BASES: [OnceLock<AnyBlockWhirProof>; 4] = [
+fn mislabelled(fault: LabelFault) -> &'static BlockWhirProof {
+    static BASES: [OnceLock<BlockWhirProof>; 4] = [
         OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
@@ -1613,7 +1613,7 @@ fn mislabelled_plan(fault: LabelFault) -> WhirBlockPlan {
 
 fn run_leaf(
     plan: &WhirBlockPlan,
-    base: &AnyBlockWhirProof,
+    base: &BlockWhirProof,
     leaf: usize,
 ) -> Result<(), crate::lfm::executor::LfmExecError> {
     execute(
@@ -1732,7 +1732,7 @@ fn a_base_labelled_by_place_and_one_labelled_by_owner_are_not_read_as_each_other
     let f = fixture();
     let format = crate::block_whir::BlockFormat::DEFAULT;
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
-    let verdict = |base: &AnyBlockWhirProof| {
+    let verdict = |base: &BlockWhirProof| {
         crate::block_whir::verify_block_whir_traced(
             base,
             &f.elf,
@@ -1843,7 +1843,7 @@ fn ecrec_base_verdict(
 /// error before the checks.
 fn base_verdicts(
     elf: &[u8],
-    base: &AnyBlockWhirProof,
+    base: &BlockWhirProof,
     format: &BlockFormat,
     checks: &[VerifierChecks],
 ) -> Vec<Result<(), String>> {
@@ -1864,7 +1864,7 @@ fn base_verdicts(
 /// map. The caller holds the ECREC forgery lock.
 fn ecrec_range_block(
     tamper: Option<crate::block_whir::EcrecTamper>,
-) -> (Vec<u8>, AnyBlockWhirProof, WhirBlockPlan) {
+) -> (Vec<u8>, BlockWhirProof, WhirBlockPlan) {
     let elf = crate::test_utils::asm_elf_bytes(ECREC_PROGRAM);
     let format = crate::block_whir::BlockFormat::DEFAULT;
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
@@ -2407,7 +2407,7 @@ fn columns_digest(artifacts: &crate::lfm::wlfm::WlfmArtifacts) -> String {
     )
 }
 
-fn proved_leaves(plan: &WhirBlockPlan, base: &AnyBlockWhirProof) -> Vec<ProvedLeaf> {
+fn proved_leaves(plan: &WhirBlockPlan, base: &BlockWhirProof) -> Vec<ProvedLeaf> {
     (0..plan.partition().num_leaves())
         .map(|leaf| prove_leaf(plan, leaf, &block_leaf_arena(plan, base, leaf).unwrap()).unwrap())
         .collect()

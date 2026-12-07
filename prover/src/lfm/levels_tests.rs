@@ -107,7 +107,7 @@ fn pipelined_options() -> crate::block_whir::BlockOptions {
 
 /// Level 1's BLAKE3 plan, as a verifier derives it (prepared roots on the
 /// host).
-fn b3_plan<L>(elf: &[u8], proof: &BlockWhirProof<L>, format: &BlockFormat) -> WhirBlockPlan {
+fn b3_plan(elf: &[u8], proof: &BlockWhirProof, format: &BlockFormat) -> WhirBlockPlan {
     level_plan(
         elf,
         &ProofOptions::default_test_options(),
@@ -376,8 +376,6 @@ fn the_blake3_levels_driver_proves_a_local_base_to_its_last_level() {
     let locals = run
         .base_proof
         .local
-        .as_ref()
-        .expect("a base of the local kind")
         .iter()
         .filter(|a| !a.is_empty())
         .count();
@@ -3755,7 +3753,7 @@ fn write_identity_files(
             aligned.extend_from_slice(&bytes);
             aligned
         };
-        let base = rkyv::from_bytes::<crate::block_whir::AnyBlockWhirProof, rkyv::rancor::Error>(
+        let base = rkyv::from_bytes::<crate::block_whir::BlockWhirProof, rkyv::rancor::Error>(
             &read("base"),
         )
         .expect("decode base archive");
@@ -3825,9 +3823,9 @@ struct FirstGroupsRun {
 /// prover runs a level: emitted, its prepared stacks built where `stacks`
 /// says (as the levels' prover places them when `None`), executed over the
 /// base proof's witness, filled, and proved streamed. Not verified here.
-fn prove_first_groups<L: crate::block_whir::LocalPart>(
+fn prove_first_groups(
     plan: &WhirBlockPlan,
-    proof: &BlockWhirProof<L>,
+    proof: &BlockWhirProof,
     k: usize,
     stacks: Option<StackPlace>,
 ) -> Result<FirstGroupsRun, String> {
@@ -4065,7 +4063,7 @@ fn rta_first_groups(
     // Either kind of base (local lookups are the BLAKE3 base's default),
     // held as one type.
     let prove_base = || -> Result<
-        (crate::block_whir::AnyBlockWhirProof, crate::block_whir::BlockStamps),
+        (crate::block_whir::BlockWhirProof, crate::block_whir::BlockStamps),
         crate::Error,
     > {
         if cfg.format.local_lookups() {
@@ -4078,10 +4076,6 @@ fn rta_first_groups(
                 &observe,
                 &on_group,
             )
-            .map(|(mut proof, stamps)| {
-                let local = std::mem::take(&mut proof.local);
-                (proof.with_local(Some(local)), stamps)
-            })
         } else {
             crate::block_whir::prove_block_whir_observed_groups(
                 elf,
@@ -4092,7 +4086,6 @@ fn rta_first_groups(
                 &observe,
                 &on_group,
             )
-            .map(|(proof, stamps)| (proof.with_local(None), stamps))
         }
     };
     let (proof, s) = prove_base().unwrap_or_else(|e| panic!("the base proves: {e}"));

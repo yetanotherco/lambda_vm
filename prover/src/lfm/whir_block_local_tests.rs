@@ -24,10 +24,7 @@
 //! --test-threads=1`. The faults are thread-local; the prover's
 //! (`Deviations`) are the prove's own.
 
-use crate::block_whir::{
-    self, AnyBlockWhirProof, BlockFormat, BlockWhirProof, Deviations, LocalArgues, LocalBytesFault,
-    LocalPart,
-};
+use crate::block_whir::{self, BlockFormat, BlockWhirProof, Deviations, LocalBytesFault};
 
 use crate::tables::keccak_rnd::KeccakRndForm;
 use crate::tables::types::{FE, FEE, GoldilocksExtension};
@@ -80,7 +77,7 @@ fn permitted<R>(_format: &BlockFormat, f: impl FnOnce() -> R) -> R {
 fn prove_local(
     format: &BlockFormat,
     deviations: &Deviations,
-) -> Result<BlockWhirProof<LocalArgues>, crate::Error> {
+) -> Result<BlockWhirProof, crate::Error> {
     permitted(format, || {
         block_whir::prove_block_whir_local_with(
             &elf(),
@@ -95,8 +92,15 @@ fn prove_local(
 }
 
 /// The honest block under `format`, proved once a format.
-fn honest(format: &BlockFormat) -> BlockWhirProof<LocalArgues> {
-    static PROOF: std::sync::OnceLock<BlockWhirProof<LocalArgues>> = std::sync::OnceLock::new();
+/// `proof` with its local argues stripped.
+fn stripped(proof: &BlockWhirProof) -> BlockWhirProof {
+    let mut proof = proof.clone();
+    proof.local.clear();
+    proof
+}
+
+fn honest(format: &BlockFormat) -> BlockWhirProof {
+    static PROOF: std::sync::OnceLock<BlockWhirProof> = std::sync::OnceLock::new();
     PROOF
         .get_or_init(|| {
             let t = std::time::Instant::now();
@@ -114,7 +118,7 @@ fn honest(format: &BlockFormat) -> BlockWhirProof<LocalArgues> {
 /// The host verifier's reading of `proof` under `format`: `Ok` it accepts,
 /// else why not (a refusal before the proof is read, or the check that
 /// refused it).
-fn host<L: LocalPart>(proof: &BlockWhirProof<L>, format: &BlockFormat) -> Result<(), String> {
+fn host(proof: &BlockWhirProof, format: &BlockFormat) -> Result<(), String> {
     match permitted(format, || {
         block_whir::verify_block_whir_traced(
             proof,
@@ -139,7 +143,7 @@ fn plan_under(
 }
 
 /// The groups that argue local lookups: those carrying a local argue.
-fn local_groups(proof: &BlockWhirProof<LocalArgues>) -> Vec<usize> {
+fn local_groups(proof: &BlockWhirProof) -> Vec<usize> {
     (0..proof.groups.len())
         .filter(|&g| !proof.local[g].is_empty())
         .collect()
@@ -159,10 +163,10 @@ fn leaf_under(plan: &WhirBlockPlan, k: usize, fault: Fault) -> LfmProgram {
 
 /// `program` executed over leaf `k`'s arena from `proof`: its published
 /// words, or why not.
-fn execute_leaf<L: LocalPart>(
+fn execute_leaf(
     program: &LfmProgram,
     plan: &WhirBlockPlan,
-    proof: &BlockWhirProof<L>,
+    proof: &BlockWhirProof,
     k: usize,
 ) -> Result<Vec<LfmWord>, String> {
     let arenas = block_leaf_arena(plan, proof, k)?;
@@ -177,9 +181,9 @@ fn execute_leaf<L: LocalPart>(
 }
 
 /// Leaf `k` (real, no fault) over `proof`.
-fn run_leaf<L: LocalPart>(
+fn run_leaf(
     plan: &WhirBlockPlan,
-    proof: &BlockWhirProof<L>,
+    proof: &BlockWhirProof,
     k: usize,
 ) -> Result<Vec<LfmWord>, String> {
     execute_leaf(&leaf_under(plan, k, Fault::None), plan, proof, k)
@@ -518,7 +522,7 @@ fn faulted_and_tampered_local_argues_are_refused() {
     let format = b3_local();
     let honest = honest(&format);
     let g = local_groups(&honest)[0];
-    let mut sites: Vec<(String, BlockWhirProof<LocalArgues>)> = Vec::new();
+    let mut sites: Vec<(String, BlockWhirProof)> = Vec::new();
     let faulted = prove_local(
         &format,
         &Deviations {
@@ -574,7 +578,7 @@ fn the_local_argues_shape_is_the_plans() {
         .find(|h| honest.local[*h].is_empty())
         .expect("a group with no local lookup");
     let k = leaf_of(&plan, g);
-    let mut edits: Vec<(&str, BlockWhirProof<LocalArgues>)> = Vec::new();
+    let mut edits: Vec<(&str, BlockWhirProof)> = Vec::new();
     let mut p = honest.clone();
     p.local[g].bus_outputs.pop();
     edits.push(("a local tree short", p));
@@ -604,9 +608,9 @@ fn the_local_argues_shape_is_the_plans() {
 /// ★ Format confusion, both ways: a plan under local lookups refuses today's
 /// proof (and the local proof stripped of its local argues); today's plan
 /// refuses a statement under local lookups (its LOCAL_BYTES tables are not
-/// in today's frame) and today's proof carrying local argues; and either
-/// kind held as one type ([`AnyBlockWhirProof`]) is read by its own plan
-/// only. The leaf's format is the deriver's, never the proof's.
+/// in today's frame) and today's proof carrying local argues; and each
+/// proof is read by its own plan only. The leaf's format is the
+/// deriver's, never the proof's.
 #[test]
 #[ignore = "proves two small blocks; box tier"]
 fn each_formats_plan_refuses_the_others_base() {
@@ -648,18 +652,17 @@ fn each_formats_plan_refuses_the_others_base() {
         );
     }
     assert!(
-        block_leaf_arena(&local_plan, &local_proof.clone().with_local(()), 0).is_err(),
+        block_leaf_arena(&local_plan, &stripped(&local_proof), 0).is_err(),
         "a local plan over a local proof stripped of its local argues"
     );
-    let padded = todays
-        .clone()
-        .with_local(vec![Default::default(); todays.groups.len()]);
+    let mut padded = todays.clone();
+    padded.local = vec![Default::default(); todays.groups.len()];
     assert!(
         block_leaf_arena(&lean_plan, &padded, 0).is_err(),
         "today's plan over today's proof carrying local argues"
     );
-    let any_local: AnyBlockWhirProof = local_proof.clone().with_local(Some(local_proof.local));
-    let any_todays: AnyBlockWhirProof = todays.clone().with_local(None);
+    let any_local: BlockWhirProof = local_proof.clone();
+    let any_todays: BlockWhirProof = todays.clone();
     run_leaf(&local_plan, &any_local, 0).expect("either kind: the local base");
     run_leaf(&lean_plan, &any_todays, 0).expect("either kind: today's base");
     assert!(block_leaf_arena(&local_plan, &any_todays, 0).is_err());

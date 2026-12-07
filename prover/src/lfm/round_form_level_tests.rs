@@ -120,7 +120,7 @@ fn level_1_executes(plan: &WhirBlockPlan, proof: &BlockWhirProof) -> Census {
 
 /// Group 0's first chain with a round after round 0 that opens its tree:
 /// (chain, round).
-fn later_round<L>(proof: &BlockWhirProof<L>) -> (usize, usize) {
+fn later_round(proof: &BlockWhirProof) -> (usize, usize) {
     proof.proof.columns[0]
         .polys
         .iter()
@@ -140,16 +140,16 @@ fn later_round<L>(proof: &BlockWhirProof<L>) -> (usize, usize) {
         .expect("a later round of group 0 opens its tree")
 }
 
-/// A one-value edit of a base proof (of either kind, `L`).
-type Tamper<L = ()> = Box<dyn Fn(&mut BlockWhirProof<L>)>;
+/// A one-value edit of a base proof.
+type Tamper = Box<dyn Fn(&mut BlockWhirProof)>;
 
 /// Three one-value tampers in group 0's chain `c`: round `r`'s first opened
 /// value, round 0's out-of-domain answer and round 0's first opened value.
-fn tampers<L: 'static>(c: usize, r: usize) -> Vec<(&'static str, Tamper<L>)> {
+fn tampers(c: usize, r: usize) -> Vec<(&'static str, Tamper)> {
     vec![
         (
             "a later round's opened value",
-            Box::new(move |p: &mut BlockWhirProof<L>| {
+            Box::new(move |p: &mut BlockWhirProof| {
                 match &mut p.proof.columns[0].polys[c].rounds[r].openings {
                     RoundOpenings::Extension(o) => {
                         o.current[0].values[0] += FieldElement::<E>::one()
@@ -160,7 +160,7 @@ fn tampers<L: 'static>(c: usize, r: usize) -> Vec<(&'static str, Tamper<L>)> {
         ),
         (
             "round 0's out-of-domain answer",
-            Box::new(move |p: &mut BlockWhirProof<L>| {
+            Box::new(move |p: &mut BlockWhirProof| {
                 let round = &mut p.proof.columns[0].polys[c].rounds[0];
                 let value = round.ood_value.as_mut().expect("round 0 has a successor");
                 *value += FieldElement::<E>::one();
@@ -168,7 +168,7 @@ fn tampers<L: 'static>(c: usize, r: usize) -> Vec<(&'static str, Tamper<L>)> {
         ),
         (
             "a round-0 opened value",
-            Box::new(move |p: &mut BlockWhirProof<L>| {
+            Box::new(move |p: &mut BlockWhirProof| {
                 match &mut p.proof.columns[0].polys[c].rounds[0].openings {
                     RoundOpenings::Base(o) => o.current[0].values[0] += FE::one(),
                     RoundOpenings::BaseGrouped(o) => o.current[0][0].values[0] += FE::one(),
@@ -395,9 +395,8 @@ fn rf_level_1_over_a_real_block() {
     };
     let on_group = |_: stark::multilinear_block::GroupOpened<'_, _, _>| {};
     let t = Instant::now();
-    // The BLAKE3 base argues KECCAK_RND's byte lookups per group: either kind
-    // of proof, held as one type.
-    let proof: crate::block_whir::AnyBlockWhirProof = {
+    // The BLAKE3 base argues KECCAK_RND's byte lookups per group.
+    let proof: crate::block_whir::BlockWhirProof = {
         if format.local_lookups() {
             crate::block_whir::prove_block_whir_local_observed_groups(
                 &elf,
@@ -408,10 +407,7 @@ fn rf_level_1_over_a_real_block() {
                 &observe,
                 &on_group,
             )
-            .map(|(mut proof, _)| {
-                let local = std::mem::take(&mut proof.local);
-                proof.with_local(Some(local))
-            })
+            .map(|(proof, _)| proof)
         } else {
             crate::block_whir::prove_block_whir_observed_groups(
                 &elf,
@@ -422,7 +418,7 @@ fn rf_level_1_over_a_real_block() {
                 &observe,
                 &on_group,
             )
-            .map(|(proof, _)| proof.with_local(None))
+            .map(|(proof, _)| proof)
         }
     }
     .unwrap_or_else(|e| panic!("the base proves: {e}"));

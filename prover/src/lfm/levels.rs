@@ -2812,10 +2812,10 @@ pub struct LevelSecs {
 /// each next level over the previous level's proof. Returns every level's
 /// proof, the last first-class (the one a verifier checks).
 #[cfg(test)]
-pub(crate) fn prove_levels<L: crate::block_whir::LocalPart>(
+pub(crate) fn prove_levels(
     plan: &WhirBlockPlan,
     levels: &[Level],
-    base: &BlockWhirProof<L>,
+    base: &BlockWhirProof,
 ) -> Result<(Vec<WlfmProof>, Vec<LevelSecs>), String> {
     let mut proofs: Vec<WlfmProof> = Vec::with_capacity(levels.len());
     let mut secs = Vec::with_capacity(levels.len());
@@ -3855,8 +3855,8 @@ pub struct LevelBuild {
 
 /// A block proved to its last level.
 pub struct LevelsRun {
-    /// The base proof, of either kind (`None` local argues in today's format).
-    pub base_proof: crate::block_whir::AnyBlockWhirProof,
+    /// The base proof (no local argues under a format without local lookups).
+    pub base_proof: crate::block_whir::BlockWhirProof,
     pub base_stamps: crate::block_whir::BlockStamps,
     pub plan: WhirBlockPlan,
     pub levels: Vec<Level>,
@@ -4655,8 +4655,8 @@ pub(super) fn prove_block_levels_format(
                 (plan_split, compile_split),
             ))
         });
-        // A format that argues local lookups proves a proof of its own kind
-        // (it carries every group's local argue), held as either kind.
+        // A format that argues local lookups is proved by its own entry point
+        // (its proof carries every group's local argue).
         let prove_base = || {
             let early: Option<crate::block_whir::StatementObserver<'_>> =
                 statement_early_on.then_some(&observe_early);
@@ -4671,10 +4671,6 @@ pub(super) fn prove_block_levels_format(
                     early,
                     &on_group,
                 )
-                .map(|(mut proof, stamps)| {
-                    let local = std::mem::take(&mut proof.local);
-                    (proof.with_local(Some(local)), stamps)
-                })
             } else {
                 crate::block_whir::prove_block_whir_observed_early(
                     elf,
@@ -4686,7 +4682,6 @@ pub(super) fn prove_block_levels_format(
                     early,
                     &on_group,
                 )
-                .map(|(proof, stamps)| (proof.with_local(None), stamps))
             }
         };
         // A BLAKE3 base is admitted for its own levels' prove alone: the

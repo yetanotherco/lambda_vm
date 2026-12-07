@@ -377,8 +377,8 @@ pub(crate) fn check_local_groups(
 
 /// Verifies a proof from [`prove_block_whir`] under `format` — the verifier's
 /// own constants, never the proof's.
-pub fn verify_block_whir<L: LocalPart>(
-    proof: &BlockWhirProof<L>,
+pub fn verify_block_whir(
+    proof: &BlockWhirProof,
     elf_bytes: &[u8],
     proof_options: &ProofOptions,
     format: &BlockFormat,
@@ -389,8 +389,8 @@ pub fn verify_block_whir<L: LocalPart>(
 /// [`verify_block_whir`] with the prepared openings, the batched argue's checks
 /// and the bus balance switched by `argue_checks` — mutations, for the tests
 /// that show each check is what refuses its forgery.
-pub(crate) fn verify_block_whir_with<L: LocalPart>(
-    proof: &BlockWhirProof<L>,
+pub(crate) fn verify_block_whir_with(
+    proof: &BlockWhirProof,
     elf_bytes: &[u8],
     proof_options: &ProofOptions,
     format: &BlockFormat,
@@ -415,8 +415,8 @@ pub(crate) enum BlockRefusal {
 
 /// [`verify_block_whir_with`], a refusal carrying the check that refused: what
 /// a negative test asserts, so it cannot pass on another error.
-pub(crate) fn verify_block_whir_traced<L: LocalPart>(
-    proof: &BlockWhirProof<L>,
+pub(crate) fn verify_block_whir_traced(
+    proof: &BlockWhirProof,
     elf_bytes: &[u8],
     proof_options: &ProofOptions,
     format: &BlockFormat,
@@ -424,13 +424,13 @@ pub(crate) fn verify_block_whir_traced<L: LocalPart>(
 ) -> Result<Result<(), BlockRefusal>, Error> {
     // Local lookups by the verifier's format: a local argue a group under
     // it, none in today's — the other kind of proof is refused.
-    let local_argues = match (format.local_lookups(), proof.local.local_argues()) {
-        (true, Some(argues)) if argues.len() == proof.groups.len() => Some(argues),
-        (false, None) => None,
+    let local_argues = match (format.local_lookups(), proof.local.as_slice()) {
+        (true, argues) if argues.len() == proof.groups.len() => Some(argues),
+        (false, []) => None,
         (local, argues) => {
             return Err(Error::InvalidTableCounts(format!(
                 "the proof carries {} local argues for {} groups; its format {} local lookups",
-                argues.map_or("no".to_string(), |a| a.len().to_string()),
+                argues.len(),
                 proof.groups.len(),
                 if local { "argues" } else { "has no" },
             )));

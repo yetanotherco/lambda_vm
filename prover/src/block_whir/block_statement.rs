@@ -129,27 +129,7 @@ impl BlockStatement<'_> {
     }
 }
 
-impl<L> BlockWhirProof<L> {
-    /// The same proof carrying `local` for its local lookups.
-    pub fn with_local<M>(self, local: M) -> BlockWhirProof<M> {
-        BlockWhirProof {
-            proof: self.proof,
-            table_num_vars: self.table_num_vars,
-            runtime_page_ranges: self.runtime_page_ranges,
-            table_counts: self.table_counts,
-            public_output: self.public_output,
-            num_private_input_pages: self.num_private_input_pages,
-            groups: self.groups,
-            prepared: self.prepared,
-            argues: self.argues,
-            commit_ood: self.commit_ood,
-            fused_memory: self.fused_memory,
-            word_memory: self.word_memory,
-            call_tables: self.call_tables,
-            local,
-        }
-    }
-
+impl BlockWhirProof {
     /// The proof's statement.
     pub fn statement(&self) -> BlockStatement<'_> {
         BlockStatement {

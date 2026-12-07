@@ -3180,9 +3180,9 @@ fn level_1_in_pieces_costs_on_the_fixture() {
 /// Level 1's closed program over `proof` executed: its execution's verdict
 /// (the in-guest verifier of the base).
 #[cfg(feature = "test-security")]
-fn level_1_runs<L: crate::block_whir::LocalPart>(
+fn level_1_runs(
     plan: &super::whir_block::WhirBlockPlan,
-    proof: &crate::block_whir::BlockWhirProof<L>,
+    proof: &crate::block_whir::BlockWhirProof,
 ) -> Result<(), String> {
     let program = plan.closed_block_program()?;
     let arenas = super::whir_block::block_leaf_arena(plan, proof, 0)?;
@@ -3209,8 +3209,8 @@ fn default_plan(
 /// The host verifier's verdict on a default-format base `proof` under
 /// `checks`.
 #[cfg(feature = "test-security")]
-fn base_verdict<L: crate::block_whir::LocalPart>(
-    proof: &crate::block_whir::BlockWhirProof<L>,
+fn base_verdict(
+    proof: &crate::block_whir::BlockWhirProof,
     elf: &[u8],
     checks: stark::multilinear_table::batched::VerifierChecks,
 ) -> String {

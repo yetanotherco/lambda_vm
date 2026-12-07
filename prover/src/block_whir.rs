@@ -1489,14 +1489,8 @@ pub const BLOCK_LAYOUT_AHEAD: usize = 8;
 /// A block proved in one proof.
 ///
 /// The verifier reads the proof under the block's forked schedule.
-///
-/// `L` is what the proof carries for local lookups ([`LocalPart`]): nothing
-/// (`()`, today's format and type, archived byte for byte as before it), or
-/// every group's local argue ([`LocalArgues`], under
-/// [`BlockFormat::local_lookups`]). A verifier reads it under its own format,
-/// never the proof's: a proof of the other kind is refused.
 #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-pub struct BlockWhirProof<L = ()> {
+pub struct BlockWhirProof {
     pub proof: MultiProof<F, E>,
     /// Each table's height in variables, in [`VmAirs::air_refs`] order.
     pub table_num_vars: Vec<u8>,
@@ -1541,46 +1535,17 @@ pub struct BlockWhirProof<L = ()> {
     /// [`VmAirs::air_refs`] order. Absorbed into the statement after the word
     /// counts ([`crate::call_tables::call_tables_of`]).
     pub call_tables: Vec<[u64; 2]>,
-    /// Local lookups' messages ([`LocalPart`]): `()` in today's format, which
-    /// archives as nothing, so today's proof keeps its bytes.
-    pub local: L,
+    /// Every group's local argue, in group order, under
+    /// [`BlockFormat::local_lookups`] (the default format); empty under a
+    /// format without local lookups. A verifier reads it under its own
+    /// format, never the proof's: any other count is refused.
+    pub local: LocalArgues,
 }
 
 /// Every group's local argue, in group order (empty for a group with no
 /// local interaction): what a proof under [`BlockFormat::local_lookups`]
 /// carries in [`BlockWhirProof::local`].
 pub type LocalArgues = Vec<LocalArgue<E>>;
-
-/// What a [`BlockWhirProof`] carries for local lookups: nothing, or every
-/// group's local argue.
-pub trait LocalPart {
-    /// The local argues, or `None` for a proof of today's format.
-    fn local_argues(&self) -> Option<&[LocalArgue<E>]>;
-}
-
-impl LocalPart for () {
-    fn local_argues(&self) -> Option<&[LocalArgue<E>]> {
-        None
-    }
-}
-
-impl LocalPart for LocalArgues {
-    fn local_argues(&self) -> Option<&[LocalArgue<E>]> {
-        Some(self)
-    }
-}
-
-/// A proof of either kind, as a pipeline that proves either format carries
-/// it: `None` for today's, the local argues under local lookups.
-impl LocalPart for Option<LocalArgues> {
-    fn local_argues(&self) -> Option<&[LocalArgue<E>]> {
-        self.as_deref()
-    }
-}
-
-/// A block proof of either kind ([`LocalPart`] for `Option<LocalArgues>`):
-/// what the recursion's pipelines hold, whichever format they proved.
-pub type AnyBlockWhirProof = BlockWhirProof<Option<LocalArgues>>;
 
 /// Where a block's prove spent its time, for the readout. Seconds.
 #[derive(Clone, Debug, Default)]
@@ -4378,14 +4343,14 @@ pub(crate) fn prove_block_whir_with(
 /// A proof of today's format, from the prove chain's: one under local
 /// lookups is [`prove_block_whir_local`]'s, never handed out as today's.
 fn todays(
-    (proof, stamps): (BlockWhirProof<LocalArgues>, BlockStamps),
+    (proof, stamps): (BlockWhirProof, BlockStamps),
 ) -> Result<(BlockWhirProof, BlockStamps), Error> {
     if !proof.local.is_empty() {
         return Err(Error::Prover(
             "a block under local lookups is proved by prove_block_whir_local".to_string(),
         ));
     }
-    Ok((proof.with_local(()), stamps))
+    Ok((proof, stamps))
 }
 
 /// [`prove_block_whir`] under a format that argues local lookups per group
@@ -4398,7 +4363,7 @@ pub(crate) fn prove_block_whir_local(
     proof_options: &ProofOptions,
     format: &BlockFormat,
     options: &BlockOptions,
-) -> Result<(BlockWhirProof<LocalArgues>, BlockStamps), Error> {
+) -> Result<(BlockWhirProof, BlockStamps), Error> {
     prove_block_whir_local_with(
         elf_bytes,
         private_inputs,
@@ -4418,7 +4383,7 @@ pub(crate) fn prove_block_whir_local_with(
     format: &BlockFormat,
     options: &BlockOptions,
     deviations: &Deviations,
-) -> Result<(BlockWhirProof<LocalArgues>, BlockStamps), Error> {
+) -> Result<(BlockWhirProof, BlockStamps), Error> {
     if !format.local_lookups() {
         return Err(Error::Prover(
             "prove_block_whir_local proves a format with local lookups".to_string(),
@@ -4449,7 +4414,7 @@ pub fn prove_block_whir_local_observed_groups(
     options: &BlockOptions,
     on_statement: StatementObserver<'_>,
     on_group: GroupObserver<'_>,
-) -> Result<(BlockWhirProof<LocalArgues>, BlockStamps), Error> {
+) -> Result<(BlockWhirProof, BlockStamps), Error> {
     prove_block_whir_local_observed_early(
         elf_bytes,
         private_inputs,
@@ -4477,7 +4442,7 @@ pub(crate) fn prove_block_whir_local_observed_early(
     on_statement: StatementObserver<'_>,
     early: Option<StatementObserver<'_>>,
     on_group: GroupObserver<'_>,
-) -> Result<(BlockWhirProof<LocalArgues>, BlockStamps), Error> {
+) -> Result<(BlockWhirProof, BlockStamps), Error> {
     if !format.local_lookups() {
         return Err(Error::Prover(
             "prove_block_whir_local proves a format with local lookups".to_string(),
@@ -4676,7 +4641,7 @@ fn prove_block_whir_inner(
     on_statement: StatementObserver<'_>,
     early: Option<StatementObserver<'_>>,
     on_group: GroupObserver<'_>,
-) -> Result<(BlockWhirProof<LocalArgues>, BlockStamps), Error> {
+) -> Result<(BlockWhirProof, BlockStamps), Error> {
     let inproc = inproc_workers()?;
     if inproc.is_none()
         && options.calibrated_memory(format)
@@ -4750,18 +4715,13 @@ fn prove_block_whir_inner(
     if inproc.is_none() {
         return proved;
     }
-    let (mut proof, stamps) = proved?;
-    let local = format
-        .local_lookups()
-        .then(|| std::mem::take(&mut proof.local));
-    let mut proof = proof.with_local(local);
+    let (proof, stamps) = proved?;
     verify_cluster_base(&proof, elf_bytes, proof_options, format)?;
-    let local = proof.local.take().unwrap_or_default();
-    Ok((proof.with_local(local), stamps))
+    Ok((proof, stamps))
 }
 
 fn verify_cluster_base(
-    proof: &BlockWhirProof<impl LocalPart>,
+    proof: &BlockWhirProof,
     elf_bytes: &[u8],
     proof_options: &ProofOptions,
     format: &BlockFormat,
@@ -4832,7 +4792,7 @@ fn prove_block_whir_body(
     on_statement: StatementObserver<'_>,
     early: Option<StatementObserver<'_>>,
     on_group: GroupObserver<'_>,
-) -> Result<(BlockWhirProof<LocalArgues>, BlockStamps), Error> {
+) -> Result<(BlockWhirProof, BlockStamps), Error> {
     let mut stamps = BlockStamps::default();
     check_memory_format(format)?;
     let program = Elf::load(elf_bytes).map_err(|e| Error::ElfLoad(format!("{e}")))?;
@@ -5251,7 +5211,7 @@ fn prove_traces_with_cluster(
         fused_memory,
         word_memory,
         call_tables,
-        local: (),
+        local: Vec::new(),
     })
 }
 
@@ -8168,7 +8128,7 @@ pub(crate) fn prove_range_reference(
     clock: cluster::stages::Clock,
 ) -> Result<
     (
-        AnyBlockWhirProof,
+        BlockWhirProof,
         Vec<PreparedRoots>,
         crate::lfm::cluster_levels::LeafOwners,
     ),
@@ -8202,14 +8162,10 @@ pub(crate) fn prove_range_reference(
             clock,
         )
     }?;
-    let mut proof = proof;
-    let local = format
-        .local_lookups()
-        .then(|| std::mem::take(&mut proof.local));
     let roots = roots
         .into_inner()
         .ok_or_else(|| Error::Prover("missing reference prepared roots".into()))?;
-    Ok((proof.with_local(local), roots, owners))
+    Ok((proof, roots, owners))
 }
 
 /// The block's proof with the build streamed into phase A: a builder thread
@@ -8234,7 +8190,7 @@ fn prove_streamed(
     early_statement_to: Option<StatementObserver<'_>>,
     on_group: GroupObserver<'_>,
     stamps: &mut BlockStamps,
-) -> Result<BlockWhirProof<LocalArgues>, Error> {
+) -> Result<BlockWhirProof, Error> {
     #[cfg(test)]
     if !deviations.host_only
         && let Some(cuts) = cluster::range::configured()?

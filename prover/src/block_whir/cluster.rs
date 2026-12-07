@@ -71,7 +71,7 @@ pub(super) type Owned<'a> = Vec<(usize, Committed<'a>)>;
 
 #[allow(clippy::large_enum_variant)]
 pub(super) enum Run<'a> {
-    Proof(BlockWhirProof<LocalArgues>),
+    Proof(BlockWhirProof),
     Worker(Owned<'a>),
     Range(range::Built<'a>),
 }

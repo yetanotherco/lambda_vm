@@ -124,9 +124,9 @@ fn small_block_cut(
     (elf, proof)
 }
 
-pub(super) fn plan_of<L>(
+pub(super) fn plan_of(
     elf: &[u8],
-    proof: &BlockWhirProof<L>,
+    proof: &BlockWhirProof,
     format: &BlockFormat,
     leaves: Option<usize>,
 ) -> WhirBlockPlan {
