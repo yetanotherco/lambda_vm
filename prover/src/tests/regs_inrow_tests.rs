@@ -267,7 +267,8 @@ mod an_in_row_block_proves_and_verifies {
 }
 
 /// The in-row build of `logs` as the block prover's windowed build makes it
-/// under `format` (its KECCAK_RND form), at the small chunks.
+/// under `format` (its KECCAK_RND and ECDAS forms and its page runs), at the
+/// small chunks.
 fn in_row_build_as(
     program: &executor::elf::Elf,
     logs: &[executor::vm::logs::Log],
@@ -286,6 +287,7 @@ fn in_row_build_with_rows(
     let mut builder = WindowedTraceBuilder::new(program, &[], max_rows)
         .map(|b| b.keccak_rnd_form(format.keccak_rnd))
         .map(|b| b.ecdas_form(format.ecdas))
+        .and_then(|b| b.page_run_log2(format.page_run_log2))
         .expect("the builder");
     let window = 1000;
     let body = logs.len() - 1;
