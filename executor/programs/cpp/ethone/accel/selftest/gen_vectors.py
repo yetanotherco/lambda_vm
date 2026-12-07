@@ -379,6 +379,42 @@ for name, a, b, m in triples:
         add("u256", "%s_op%d" % (name, op),
             op.to_bytes(8, "little") + a.to_bytes(32, "little") + b.to_bytes(32, "little") + m.to_bytes(32, "little"), out)
 
+# JUMPDEST analysis (vectors_jumpdest.h, for selftest_jumpdest.c): in = the code,
+# padded to whole words with JUMPDEST bytes the call must ignore; out = the
+# bitmap's words, little-endian. Written separately: only an executor with the
+# call (ECALL -23) runs them.
+def jump_dests(code):
+    bits, i = [], 0
+    while i < len(code):
+        op = code[i]
+        if op == 0x5B:
+            bits.append(i)
+        if 0x60 <= op <= 0x7F:
+            i += op - 0x5F
+        i += 1
+    words = [0] * ((len(code) + 63) // 64)
+    for b in bits:
+        words[b // 64] |= 1 << (b % 64)
+    return b"".join(w.to_bytes(8, "little") for w in words)
+
+
+def bytecode(n, seed):
+    out, x = bytearray(), seed
+    while len(out) < n:
+        x = (x * 6364136223846793005 + 1442695040888963407) % 2**64
+        r = x >> 56
+        out.append(0x5B if r < 64 else 0x60 + (r % 32) if r < 96 else r)
+    return bytes(out[:n])
+
+
+jd = []
+for n, seed in [(1, 1), (7, 2), (63, 3), (64, 4), (65, 5), (200, 6), (1000, 7)]:
+    code = bytecode(n, seed)
+    jd.append(("random_%d" % n, code, jump_dests(code)))
+jd.append(("push32_cut_by_end", b"\x5b" * 10 + b"\x7f" + b"\x5b" * 5, jump_dests(b"\x5b" * 10 + b"\x7f" + b"\x5b" * 5)))
+jd.append(("all_jumpdests_130", b"\x5b" * 130, jump_dests(b"\x5b" * 130)))
+assert jump_dests(b"\x60\x5b\x5b") == (4).to_bytes(8, "little")
+
 # ---- write vectors.h --------------------------------------------------------------------
 
 
@@ -404,4 +440,16 @@ for fam, vs in families.items():
     lines.append("};")
     lines.append("#define N_%s %d" % (fam.upper(), len(vs)))
 open(os.path.join(HERE, "vectors.h"), "w").write("\n".join(lines) + "\n")
+
+lines = lines[:4]
+for idx, (name, code, bitmap) in enumerate(jd):
+    padded = code + b"\x5b" * (-len(code) % 8)
+    lines.append("static const uint8_t jd_in_%d[] __attribute__((aligned(8))) = %s;" % (idx, carr(padded)))
+    lines.append("static const uint8_t jd_out_%d[] __attribute__((aligned(8))) = %s;" % (idx, carr(bitmap)))
+lines.append("static const vec_t VEC_JUMPDEST[] = {")
+for idx, (name, code, bitmap) in enumerate(jd):
+    lines.append('  {"%s", jd_in_%d, %d, jd_out_%d, %d, 1},' % (name, idx, len(code), idx, len(bitmap)))
+lines.append("};")
+lines.append("#define N_JUMPDEST %d" % len(jd))
+open(os.path.join(HERE, "vectors_jumpdest.h"), "w").write("\n".join(lines) + "\n")
 print("vectors.h:", {f: len(v) for f, v in families.items()})

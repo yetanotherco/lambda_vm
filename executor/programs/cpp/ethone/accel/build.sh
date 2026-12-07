@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Builds out/liblambda_accel.a (the C ABI of include/zkvm_accelerators.h and
-# include/zkvm_evm.h for the C++ guest) and out/selftest.elf (its known-answer
-# test; run it with `cli execute out/selftest.elf`, exit code 0 = pass).
+# Builds out/liblambda_accel.a (the C ABI of include/zkvm_accelerators.h,
+# zkvm_evm.h and zkvm_u256_le.h for the C++ guest) and its known-answer tests:
+# out/selftest.elf (everything but JUMPDEST) and out/selftest_jumpdest.elf (needs
+# an executor with ECALL -23). Run each with `cli execute`; exit code 0 = pass.
 #
 # Needs: rustup's nightly-2026-02-01 (the Rust guests' toolchain), clang-18,
 # ld.lld-18 and llvm-objcopy-18, and the guest sysroot (SYSROOT_DIR, default
@@ -46,4 +47,6 @@ CFLAGS=(--target=riscv64 -march=rv64im -mabi=lp64 -mcmodel=medany -mno-relax -O2
     -I "$HERE/include" -I "$SYSROOT/include")
 "$CLANG" "${CFLAGS[@]}" -I "$HERE/selftest" -c "$HERE/selftest/selftest.c" -o "$OUT/selftest.o"
 "$LLD" -static --gc-sections -e _start -o "$OUT/selftest.elf" "$OUT/selftest.o" "$OUT/liblambda_accel.a"
-echo "built $OUT/liblambda_accel.a $OUT/selftest.elf"
+"$CLANG" "${CFLAGS[@]}" -I "$HERE/selftest" -c "$HERE/selftest/selftest_jumpdest.c" -o "$OUT/selftest_jumpdest.o"
+"$LLD" -static --gc-sections -e _start -o "$OUT/selftest_jumpdest.elf" "$OUT/selftest_jumpdest.o" "$OUT/liblambda_accel.a"
+echo "built $OUT/liblambda_accel.a $OUT/selftest.elf $OUT/selftest_jumpdest.elf"
