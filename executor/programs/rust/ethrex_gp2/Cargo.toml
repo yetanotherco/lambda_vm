@@ -28,14 +28,16 @@ edition = "2024"
 # Pinned to yetanotherco/ethrex, branch lambda-vm/gp2-levers: ethrex's f0bbb995
 # plus, in order: the evm crate's `extern-arith` feature, through which the opcode
 # hooks in src/crypto.rs take ADDMOD, MULMOD, DIV, MOD, SDIV and SMOD; and the
-# JUMPDEST analysis unrolled eight opcodes a step.
+# JUMPDEST analysis unrolled eight opcodes a step; and the `tail-calls` feature,
+# with which the threaded interpreter's handlers hand over with guaranteed tail
+# calls (`become`), as on ZisK, which this guest's nightly lowers on riscv64.
 [dependencies]
-gp2-crypto = { git = "https://github.com/yetanotherco/ethrex.git", rev = "d6ed3d2363d9639f54255408178b63f9f4cf38f6", package = "crypto" }
-gp2-primitives = { git = "https://github.com/yetanotherco/ethrex.git", rev = "d6ed3d2363d9639f54255408178b63f9f4cf38f6", package = "primitives" }
-gp2-evm = { git = "https://github.com/yetanotherco/ethrex.git", rev = "d6ed3d2363d9639f54255408178b63f9f4cf38f6", package = "evm", features = ["extern-arith"] }
-gp2-ssz = { git = "https://github.com/yetanotherco/ethrex.git", rev = "d6ed3d2363d9639f54255408178b63f9f4cf38f6", package = "ssz" }
-gp2-stateless = { git = "https://github.com/yetanotherco/ethrex.git", rev = "d6ed3d2363d9639f54255408178b63f9f4cf38f6", package = "stateless" }
-gp2-trie = { git = "https://github.com/yetanotherco/ethrex.git", rev = "d6ed3d2363d9639f54255408178b63f9f4cf38f6", package = "trie" }
+gp2-crypto = { git = "https://github.com/yetanotherco/ethrex.git", rev = "8a35aafa0784f753aebb847e857e452dce4f24d8", package = "crypto" }
+gp2-primitives = { git = "https://github.com/yetanotherco/ethrex.git", rev = "8a35aafa0784f753aebb847e857e452dce4f24d8", package = "primitives" }
+gp2-evm = { git = "https://github.com/yetanotherco/ethrex.git", rev = "8a35aafa0784f753aebb847e857e452dce4f24d8", package = "evm", features = ["extern-arith", "tail-calls"] }
+gp2-ssz = { git = "https://github.com/yetanotherco/ethrex.git", rev = "8a35aafa0784f753aebb847e857e452dce4f24d8", package = "ssz" }
+gp2-stateless = { git = "https://github.com/yetanotherco/ethrex.git", rev = "8a35aafa0784f753aebb847e857e452dce4f24d8", package = "stateless" }
+gp2-trie = { git = "https://github.com/yetanotherco/ethrex.git", rev = "8a35aafa0784f753aebb847e857e452dce4f24d8", package = "trie" }
 
 [target.'cfg(target_arch = "riscv64")'.dependencies]
 lambda-vm-syscalls = { path = "../../../../syscalls" }
