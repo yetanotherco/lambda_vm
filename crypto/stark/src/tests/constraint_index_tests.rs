@@ -124,3 +124,144 @@ fn a_dense_set_passes() {
     let meta: Vec<_> = (0..64).map(base).collect();
     check_dense_index_set(&meta, 64).expect("0..64 with no repeats is dense");
 }
+
+// ---- the layout refuses a captured program whose indices are wrong ----
+
+/// A body of base constraints `x0 - x1 + c` at the indices given, and an
+/// extension constraint at `ext`, if any.
+struct Body {
+    base: Vec<usize>,
+    ext: Option<usize>,
+}
+
+impl ConstraintSet<F, E> for Body {
+    fn eval<B: ConstraintBuilder<F, E>>(&self, b: &mut B) {
+        for (k, &idx) in self.base.iter().enumerate() {
+            let x = b.main(0, 0) - b.main(0, 1) + b.const_base(k as u64 + 1);
+            b.emit_base(idx, x);
+        }
+        if let Some(idx) = self.ext {
+            let y = b.challenge(0);
+            b.emit_ext(idx, y);
+        }
+    }
+}
+
+/// One sender of column 0 on bus 1: a layout needs a bus.
+fn one_send() -> Vec<crate::lookup::BusInteraction> {
+    vec![crate::lookup::BusInteraction::new(
+        1u64,
+        crate::lookup::Multiplicity::One,
+        vec![crate::lookup::BusValue::column(0)],
+        true,
+    )]
+}
+
+/// `body` captured and laid out the way `AirWithBuses` does (its meta, its
+/// base prefix, the LogUp constraints after it), without the AIR's
+/// debug-build asserts, so the layout's own check is what answers.
+fn lay_out(body: &Body) -> Result<(), multilinear::Error> {
+    use crate::constraints::builder::{CaptureBuilder, MetaBuilder};
+    use crate::lookup::{LogUpLayout, emit_logup_constraints};
+    let interactions = one_send();
+    let logup = LogUpLayout::from_interactions(interactions.clone());
+    let mut meta = body.meta();
+    let num_base = meta.iter().take_while(|m| m.kind == RootKind::Base).count();
+    let mut mb = MetaBuilder::new();
+    emit_logup_constraints::<F, E, _>(&mut mb, &logup, num_base);
+    meta.extend(mb.into_meta());
+    let mut cb = CaptureBuilder::<F, E>::new();
+    body.eval(&mut cb);
+    emit_logup_constraints::<F, E, _>(&mut cb, &logup, num_base);
+    let (program, _) = cb.finish(num_base);
+    crate::multilinear_table::TableLayout::<F, E>::new(
+        &program,
+        &meta,
+        &interactions,
+        2,
+        3,
+        crate::multilinear_air::Uniforms::default(),
+    )
+    .map(|_| ())
+}
+
+/// ★ The layout refuses, in every build, a body that emits an index twice
+/// and another never, one that leaves a gap, and one that emits an extension
+/// constraint among its own; the honest body lays out.
+#[test]
+fn the_layout_refuses_a_body_with_a_repeated_missing_or_extension_index() {
+    lay_out(&Body {
+        base: vec![0, 1, 2],
+        ext: None,
+    })
+    .expect("a dense base body lays out");
+    let refused = |body: Body, what: &str| match lay_out(&body) {
+        Err(multilinear::Error::MalformedConstraints(e)) => e,
+        other => panic!("{what}: {other:?}"),
+    };
+    let e = refused(
+        Body {
+            base: vec![0, 1, 1],
+            ext: None,
+        },
+        "1 twice, 2 never",
+    );
+    assert!(e.contains("emitted twice [1]"), "{e}");
+    let e = refused(
+        Body {
+            base: vec![0, 2, 3],
+            ext: None,
+        },
+        "a gap at 1",
+    );
+    assert!(e.contains("never emitted [1]"), "{e}");
+    refused(
+        Body {
+            base: vec![0, 2],
+            ext: Some(1),
+        },
+        "an extension constraint in the body",
+    );
+}
+
+/// ★ `IrBuilder::emit` refuses a second write to an index: the first
+/// expression stays, the index is recorded with any index never emitted, and
+/// the layout's check refuses the program. A constraint that is the constant
+/// zero (a test's constraint taken out) is not a fault.
+#[test]
+fn a_second_emit_to_an_index_is_recorded_and_refused() {
+    use crate::constraint_ir::IrBuilder;
+    use crate::constraints::builder::check_captured_constraints;
+    let meta: Vec<_> = (0..4).map(base).collect();
+    let mut b = IrBuilder::<F, E>::new();
+    let x = b.main(0, 0);
+    let y = b.main(0, 1);
+    let zero = b.const_base(0);
+    b.emit(0, x);
+    b.emit(1, y);
+    b.emit(2, zero);
+    b.emit(3, x);
+    let honest = b.finish(4);
+    assert!(honest.emit_faults.is_empty());
+    check_captured_constraints(&honest, &meta).expect("each index once, one of them zero");
+
+    let mut b = IrBuilder::<F, E>::new();
+    let x = b.main(0, 0);
+    let y = b.main(0, 1);
+    b.emit(0, x);
+    b.emit(1, x);
+    b.emit(1, y);
+    b.emit(1, x);
+    b.emit(3, y);
+    let program = b.finish(4);
+    assert_eq!(
+        program.roots[1], program.roots[0],
+        "the first write (x) stays"
+    );
+    assert_eq!(program.emit_faults, [1, 2], "1 three times, 2 never");
+    let e = check_captured_constraints(&program, &meta).expect_err("refused");
+    assert!(
+        e.contains("emitted constraints [1, 2] other than once"),
+        "{e}"
+    );
+}

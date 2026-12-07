@@ -468,6 +468,7 @@ impl ConstraintArtifact {
                 .collect(),
             roots: self.roots.clone(),
             num_base: self.num_base as usize,
+            emit_faults: Vec::new(),
         }
     }
 

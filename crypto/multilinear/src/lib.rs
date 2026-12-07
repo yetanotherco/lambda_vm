@@ -256,6 +256,11 @@ pub enum Error {
     RecomputedCodewordMismatch { block: usize },
     /// A constraint program's constant has an extension part, so the program
     /// cannot run in the base field (`fused`).
+    /// A table's captured constraints are not the dense, once-emitted,
+    /// base-first set a layout pairs with its selectors
+    /// (`stark::constraints::builder::check_captured_constraints`).
+    #[error("malformed constraint program: {0}")]
+    MalformedConstraints(String),
     #[error("step {step} of the constraint program is not a base-field constant")]
     NotBaseField { step: usize },
     /// The trace breaks its constraints at a row the stage-1 rounds would have

@@ -330,6 +330,62 @@ pub fn check_dense_index_set(
     ))
 }
 
+/// What a layout requires of a captured program and its AIR's metadata
+/// before it pairs them, checked wherever it is called from (no `cfg`):
+///
+/// - `meta` is dense and idx-ordered, `meta[i].constraint_idx == i`, so every
+///   index of `0..meta.len()` was emitted exactly once ([`check_dense_index_set`]
+///   names the repeats and the gaps);
+/// - its `RootKind::Base` entries are exactly the first `program.num_base`
+///   (a table's own constraints are base-field, the LogUp ones follow);
+/// - the program has a root for every index, and its capture saw each index
+///   emitted exactly once ([`ConstraintProgram::emit_faults`]: an index never
+///   emitted is left at the zero node, and [`IrBuilder::emit`] refuses a
+///   second write);
+/// - every base root is a base-field node.
+///
+/// The layout pairs `meta[i]` with `program.roots[i]` by position, so a body
+/// that broke any of these would have a constraint enforced by nothing, or
+/// over another constraint's rows, with prover and verifier agreeing.
+pub fn check_captured_constraints<F: IsField, E: IsField>(
+    program: &ConstraintProgram<F, E>,
+    meta: &[ConstraintMeta],
+) -> Result<(), String> {
+    let n = meta.len();
+    let num_base = program.num_base;
+    if num_base > n {
+        return Err(format!("{num_base} base constraints and {n} in all"));
+    }
+    if meta.iter().enumerate().any(|(i, m)| m.constraint_idx != i) {
+        check_dense_index_set(meta, n)?;
+        return Err("constraint meta is not idx-ordered".to_string());
+    }
+    if let Some(i) = (0..n).find(|&i| (meta[i].kind == RootKind::Base) != (i < num_base)) {
+        return Err(format!(
+            "constraint {i} is {:?} with {num_base} base constraints first",
+            meta[i].kind
+        ));
+    }
+    if program.roots.len() != n {
+        return Err(format!(
+            "the program has {} roots for {n} constraints",
+            program.roots.len()
+        ));
+    }
+    if !program.emit_faults.is_empty() {
+        return Err(format!(
+            "the capture emitted constraints {:?} other than once",
+            program.emit_faults
+        ));
+    }
+    for (i, &root) in program.roots[..num_base].iter().enumerate() {
+        if program.dims.get(root as usize) != Some(&Dim::Base) {
+            return Err(format!("constraint {i}'s root is not a base-field node"));
+        }
+    }
+    Ok(())
+}
+
 /// A [`ConstraintSet`] with no transition constraints — for tables whose
 /// soundness rests entirely on their bus (LogUp) interactions (e.g. BITWISE,
 /// PAGE, REGISTER, the continuation GLOBAL_MEMORY / global L2G sub-tables).

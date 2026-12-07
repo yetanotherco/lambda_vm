@@ -116,6 +116,10 @@ where
                 got: meta.len(),
             });
         }
+        // Nothing below would notice an index emitted twice or never: the
+        // selectors pair with the roots by position.
+        crate::constraints::builder::check_captured_constraints(program, meta)
+            .map_err(MlError::MalformedConstraints)?;
 
         let roots = program.roots[..program.num_base].to_vec();
         let live = live_nodes(program, &roots);

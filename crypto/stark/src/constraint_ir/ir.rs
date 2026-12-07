@@ -90,6 +90,13 @@ pub struct ConstraintProgram<F: IsField = GoldilocksField, E: IsField = Goldiloc
     /// The prover interpreter writes these into `base_evals`; the rest (LogUp,
     /// always [`Dim::Ext`]) go into `ext_evals[num_base..]`.
     pub num_base: usize,
+    /// The indices below `roots.len()` the capture saw emitted more than once
+    /// (their root is the first expression) or never (their root the zero
+    /// node), in increasing order: empty for a well-formed body. A layout
+    /// refuses a program with any
+    /// ([`crate::constraints::builder::check_captured_constraints`]). A
+    /// program read back from an artifact carries none.
+    pub emit_faults: Vec<usize>,
 }
 
 impl<F: IsField, E: IsField> ConstraintProgram<F, E> {
