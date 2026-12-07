@@ -3,9 +3,9 @@
 //! A fixed, straight-line, field-native recursion machine for verifying
 //! Lambda VM proofs: the SP1 v4 mechanism (the program is the machine's
 //! preprocessed columns; write-once memory closed by pure LogUp balance; no
-//! pc, no branches, no fetch/decode) with on-demand registration instead of
-//! exhaustive shape enumeration — our framework has no keygen, so a program
-//! is nothing but a vector of supplied preprocessed roots.
+//! pc, no branches, no fetch/decode) with programs derived on demand instead
+//! of exhaustive shape enumeration — our framework has no keygen, so a
+//! program is nothing but the preprocessed columns its verifier derives.
 //!
 //! The module holds the word model, instruction set, eDSL builder,
 //! straight-line compiler, executor/witness generator, admission validator

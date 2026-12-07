@@ -12,13 +12,13 @@ holding addresses, opcode selectors and multiplicities. They are
 **preprocessed**: the verifier derives them from the program, never from a
 proof. What binds a proof to them (`wlfm.rs` module doc):
 
-- each table's preprocessed prefix count comes from the AIR, and
-  `check_coverage` refuses any plan in which a prefix is not settled exactly
-  once;
+- each table's preprocessed prefix count comes from the AIR;
 - the prefixes are settled by a prepared stack whose roots the verifier
-  derives, or by EVALUATION (`WlfmPrep::Evaluated`, `Digested`): the host
-  evaluates its own derived columns at each table's reduced point and compares
-  them with the proof's claims;
+  derives (`WlfmPrep::Stacked`: the plan passes `check_coverage`, every prefix
+  settled exactly once), or by EVALUATION (`Evaluated`, `EvaluatedBound`,
+  `Digested`: the plan passes `check_evaluated`): the host evaluates its own
+  derived columns at each table's reduced point and compares them with the
+  proof's claims;
 - `wlfm_program_id` folds the prepared roots and the chain format. Under the
   digested and bound bindings it names a statement and a shape, not a program:
   there the host's evaluation of its own columns is the pin.
@@ -36,6 +36,12 @@ extension, `D` the interaction count):
 > **(B) Balance.** The multiset of sent tokens with multiplicity equals the
 > multiset of received tokens with multiplicity.
 
+(B) holds only if every main column is bound before the LogUp challenges are
+drawn: each group's roots, then its commit-time out-of-domain point and every
+carried polynomial's answer there are absorbed before `(z, α)`
+(`whir_block.rs` header, item 2; `WlfmProof::commit_ood`). Otherwise a prover
+could pick each table's codeword after seeing the challenges.
+
 ## 2. What is vouched, and by whom
 
 | obligation | enforced by |
@@ -45,12 +51,20 @@ extension, `D` the interaction count):
 | **(U) uniqueness**: no address written twice | admission validator (`validator.rs`) |
 | **(A) acyclicity**: operand address < destination address | admission validator |
 | **(M) mult-equality**: `mult(a)` = number of emitted reads of `a` | admission validator |
+| **bounded multiplicities**: every committed multiplicity in range | admission validator (check 9, `MultOutOfRange`) |
 | **(S) selector one-hot-ness** | admission validator |
 | **(P) padding rows all-zero** (mult = 0, is_real = 0) | admission validator |
 | arena discipline (§5) | emitter review |
 
-The validator runs in release builds on every program the builder and compiler
-produce; it is complete for those, not for an arbitrary hand-built
+Bounded multiplicities are load-bearing: balance is a field identity, so a send
+gated by `p − 1` subtracts a token. For a program the verifier derives with its
+own `compile`, (M) implies the bound; the validator checks it on the committed
+columns directly. `validator.rs`'s header names the premises it leans on most:
+uniqueness, acyclicity and bounded multiplicities.
+
+The validator runs in release builds on every program a prover proves and every
+program a verifier derives (`compile` itself does not validate). It is complete
+for what the builder and compiler produce, not for an arbitrary hand-built
 `LfmProgram`.
 
 ## 3. The claim
@@ -98,8 +112,10 @@ to the canonical representative (without it, bits summing to `v + p` would also
 
 Division is reversed multiplication (`B·OUT = A`): for `B ≠ 0` it gives the one
 quotient, `x / 0` with `x ≠ 0` has no proof, and `0 / 0` leaves the quotient
-free. No emitter reads a quotient whose divisor can be zero; an `assert_eq` is
-built on exactly that (a nonzero difference divided by zero has no proof).
+free. No emitter reads a quotient that can be `0/0`: a read quotient has a
+nonzero numerator (`1/q`, unprovable at `q = 0`, `whir_block::emit_share`) or a
+divisor nonzero by construction; the `0/0` forms (`assert_eq`) discard their
+quotient (a nonzero difference divided by zero has no proof).
 
 ## 5. Arenas
 
@@ -115,7 +131,8 @@ obligation; the theorem above only guarantees that reads see what was hinted.
 candidate at or above `p`; a straight-line program cannot. The emitted
 schedule takes two candidates a coordinate and is unprovable when both miss,
 so a transcript that would have rejected yields no proof rather than a wrong
-one (`reject_probability_per_proof` in `transcript_replay.rs` gives the bound).
+one. `reject_probability_per_proof` in `transcript_replay.rs` is the
+one-candidate union bound: a loose upper bound for this schedule.
 
 ## 6. Reviewer checklist (reject if any fails)
 
@@ -130,11 +147,15 @@ one (`reject_probability_per_proof` in `transcript_replay.rs` gives the bound).
    the host's evaluation of its own columns (§1)?
 5. Is every hinted word absorbed, hashed or asserted before it can steer a
    challenge (§5)?
+6. Is every group's main trace bound before `(z, α)`: its roots, then its
+   commit-time point and answers absorbed first (§1)?
 
 ## 7. Production WHIR security
 
-**128-bit target.** The weakest round has a proven bound of 129.06 bits given
-mutual correlated agreement up to the Johnson radius. Summing all errors in the
-default published block proof gives about 123 bits. BLAKE3's 256-bit output
-caps the claim at 128 bits.
+**128-bit target.** The weakest round has 129.06 bits under
 [BCHKS25 Theorem 4.6](https://www.math.toronto.edu/swastik/rs-proximity-gaps-2025.pdf#page=28)
+(mutual correlated agreement up to the Johnson radius), whose bound is proven
+in [DKT26 Theorem 5.12](https://eprint.iacr.org/2026/2056) and machine-checked
+in [ArkLib](https://github.com/Verified-zkEVM/ArkLib). Summing all errors in
+the default published block proof gives about 123 bits. BLAKE3's 256-bit output
+caps the claim at 128 bits.

@@ -1684,8 +1684,6 @@ fn worker_group_parts(#[cfg_attr(not(test), allow(unused_mut))] mut parts: Parts
     #[cfg(test)]
     if fault_is("group-verification") {
         parts.opening.polys[0].rounds.clear();
-    } else if fault_is("group-shape") {
-        parts.tables.pop().expect("per-table fixture");
     }
     parts
 }

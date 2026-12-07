@@ -15,8 +15,8 @@
 //!   constant-zero high lanes *in the tuple*, so a base cell cannot smuggle
 //!   extension lanes;
 //! - in-AIR checks are per-op algebra plus belt-over-suspenders booleanity;
-//!   uniqueness/acyclicity/mult-equality/one-hot-ness are the registrar's
-//!   (admission validator), per the soundness split.
+//!   uniqueness/acyclicity/mult-equality/one-hot-ness are the admission
+//!   validator's (`SOUNDNESS.md` §2).
 
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity, Packing};
@@ -200,7 +200,7 @@ pub mod balu {
             b.emit_base(3, div);
             // idx 4: mul-add — sel·(a·b + c − out) (the Horner step)
             b.emit_base(4, sel(b, 4) * (a * bb + c - out));
-            // idx 5: selector sum-boolean (belt; one-hot is the registrar's)
+            // idx 5: selector sum-boolean (belt; one-hot is the validator's)
             let sum = (1..cols::NUM_SELECTORS).fold(sel(b, 0), |acc, i| acc + sel(b, i));
             let one = b.one();
             b.emit_base(5, sum.clone() * (one - sum));

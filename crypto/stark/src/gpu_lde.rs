@@ -1233,12 +1233,10 @@ pub(crate) static GPU_LEAF_HASH_CALLS: AtomicU64 = AtomicU64::new(0);
 /// Committing every program's instruction column groups on the HOST —
 /// interpolate, coset-expand, Merkle — was the largest phase of the recursion
 /// pipeline while the card sat idle. The identical operation on the main trace
-/// already runs on the device inside `r1_main_commit`. This is the entry point
-/// that lets the artifact build reach it
-/// (`prover::lfm::commit::commit_group_device_or_host`), and it is a `pub`
-/// wrapper rather than a visibility
-/// change because the caller lives in another crate and should see one named
-/// function, not the dispatch layer's internals.
+/// already runs on the device inside `r1_main_commit`. This was the entry
+/// point that let the artifact build reach it; that caller (the prover's LFM
+/// column-group commit) is deleted, and nothing in the workspace calls this
+/// function today.
 ///
 /// # What it returns, and what it does NOT
 ///
