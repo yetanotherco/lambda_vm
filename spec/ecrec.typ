@@ -40,8 +40,10 @@ is not the $x$ of a curve point or when $u_1 G = -u_2 R$ ($Q$ at infinity), and
 bails exactly when $r$ or $s$ is not in $[1, N)$. It computes the key for
 $z equiv 0 mod N$ ($Q = u_2 R$) and for $u_1 G = u_2 R$ ($Q = 2 u_1 G$). It
 stops with an error when `x13` is
-above 1, when the signature and hash regions overlap, or when an address's low
-32-bit limb plus its operand's last offset (71, 63, 31) reaches $2^32$.
+above 1, or when an address's low
+32-bit limb plus its operand's last offset (71, 63, 31) reaches $2^32$. The
+signature and hash regions may overlap: the signature is read at $T$ and the
+hash at $T + 1$, both as memory holds them.
 It also stops with an error when any of the three addresses (`x10`, `x11`,
 `x12`) is not a multiple of 8, under every memory format. The guest wrapper
 takes its software path for such buffers, so a guest built before this rule

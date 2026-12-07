@@ -246,8 +246,19 @@ thread_local! {
 /// `[2^32 - 30, 2^32 - 1]`. Match the number in `syscalls/src/syscalls.rs`.
 pub const DMA_MEMCPY_SYSCALL_NUMBER: u64 = u64::MAX - 29;
 /// Executor cap for one DMA call. The guest chunks larger copies and this cap
-/// sizes the snapshot scratch buffer. The COPY AIR admits larger counts.
+/// sizes the snapshot scratch buffer. A host limit, not a rule of the proof:
+/// the COPY_W AIR is the specification and proves larger counts (below 2^32),
+/// and a range ending exactly at 2^64, with the natural result; the executor
+/// refuses both, so the honest prover never builds such a call.
 pub const DMA_MEMCPY_MAX_BYTES: u64 = 256;
+
+/// The first source word a memcpy from `src` to `dst` reads: the COPY_W walk
+/// aligns the destination to its word and reads the source shifted by the
+/// same amount. `None` when that word is below address 0 (`src` at most 14):
+/// a call the prover's walk has no row for, so the executor refuses it too.
+pub fn dma_first_source_word(src: u64, dst: u64) -> Option<u64> {
+    src.checked_sub(dst % 8 + src.wrapping_sub(dst) % 8)
+}
 
 /// Width of a COPY row: eight bytes when possible, one byte for the tail.
 /// The AIR permits single-byte rows at any count. Splitting to reach alignment
@@ -281,8 +292,9 @@ pub fn copy_trace_rows(src: u64, dst: u64, count: u64, is_write: bool) -> u64 {
 /// `is_set` and `is_write` to restrict syscall numbers to `64`, `-30` and `-31`.
 pub const DMA_MEMSET_SYSCALL_NUMBER: u64 = u64::MAX - 30;
 
-/// A DMA memset row writes at `T` and reads at `T+1`. The COPY AIR's ADD lookup
-/// pins `dst = src + 8` across the address limbs, so the read sees the same call's
+/// A DMA memset row writes at `T` and reads at `T+1`. Two COPY_W constraints (the
+/// destination key is the source key plus 8, with the source's carry) pin
+/// `dst = src + 8` across the address limbs on every memset row, so the read sees the same call's
 /// earlier writes and propagates the seed. With `dst == src`, the memory argument
 /// would equate a write to its own read and leave all eight value lanes free.
 pub const DMA_MEMSET_GAP: u64 = 8;
@@ -735,7 +747,11 @@ impl Instruction {
                         // Status 0: the key. Status 2: no key exists (the key bytes are
                         // zero). Status 1: the call bailed (the key bytes are zero) and
                         // the guest recovers the key itself; see `ecsm::ecrec` for
-                        // exactly when.
+                        // exactly when this executor bails (r or s outside [1, N)).
+                        // The contract is wider than this executor: the AIR lets a
+                        // prover bail on any call, a valid signature included, so
+                        // status 1 means "recompute in software", never "invalid"
+                        // (the ECREC AIR's module doc; `syscalls::ecrecover`).
                         let addr_out = registers.read(10)?;
                         let addr_sig = registers.read(11)?;
                         let addr_msg = registers.read(12)?;
@@ -746,14 +762,9 @@ impl Instruction {
                         {
                             return Err(ExecutionError::EcrecAddressOverflow);
                         }
-                        // The signature is read at T and the hash at T + 1, as unaligned
-                        // doubleword MEMW accesses: the two regions must be disjoint, for
-                        // the same trace-provability reason as the other calls' operands.
-                        if addr_sig < addr_msg.wrapping_add(32)
-                            && addr_msg < addr_sig.wrapping_add(64)
-                        {
-                            return Err(ExecutionError::EcrecOperandOverlap);
-                        }
+                        // The signature and the hash may overlap: the AIR reads the
+                        // signature's words at T and the hash's at T + 1, so a shared
+                        // word is read twice and both reads see memory as it is.
                         if parity > 1 {
                             return Err(ExecutionError::EcrecParityOutOfRange(parity));
                         }
@@ -901,11 +912,16 @@ impl Instruction {
                         let dst = registers.read(10)?;
                         let src = registers.read(11)?;
                         let n = registers.read(12)?;
+                        // The size cap and the end below 2^64 are host limits
+                        // (see DMA_MEMCPY_MAX_BYTES); the AIR admits both.
                         if n > DMA_MEMCPY_MAX_BYTES {
                             return Err(ExecutionError::DmaChunkTooLarge(n));
                         }
                         dst.checked_add(n).ok_or(MemoryError::AddressOverflow)?;
                         src.checked_add(n).ok_or(MemoryError::AddressOverflow)?;
+                        if n > 0 && dma_first_source_word(src, dst).is_none() {
+                            return Err(ExecutionError::DmaSourceBelowZero { src, dst });
+                        }
 
                         // The fixed-size scratch avoids a heap allocation on every
                         // hot-path ecall while preserving snapshot semantics.
@@ -938,6 +954,7 @@ impl Instruction {
                         let dst = registers.read(10)?;
                         let src = registers.read(11)?;
                         let n = registers.read(12)?;
+                        // Host limits, as memcpy's (see DMA_MEMCPY_MAX_BYTES).
                         if n > DMA_MEMCPY_MAX_BYTES {
                             return Err(ExecutionError::DmaChunkTooLarge(n));
                         }
@@ -946,9 +963,9 @@ impl Instruction {
 
                         // The operand contract, enforced unconditionally so that the
                         // executions this accepts are exactly the ones the AIR can
-                        // prove. `copy:c:set_gap` is a full 64-bit `ADD`, carries and
-                        // all, so a range whose low limb carries into the high one is
-                        // provable and needs no guard of its own here.
+                        // prove. COPY_W's gap constraints take the source key's carry
+                        // into the high word, so a range whose low limb carries into the
+                        // high one is provable and needs no guard of its own here.
                         if src.checked_add(DMA_MEMSET_GAP) != Some(dst) {
                             return Err(ExecutionError::DmaMemsetBadGap { src, dst });
                         }
@@ -1215,8 +1232,6 @@ pub enum ExecutionError {
     Keccak256AddressOverflow { ptr: u64, len: u64, out: u64 },
     #[error("ECREC address range overflows the lower 32-bit limb")]
     EcrecAddressOverflow,
-    #[error("ECREC signature and message hash ranges overlap")]
-    EcrecOperandOverlap,
     #[error("ECREC parity must be 0 or 1, got {0}")]
     EcrecParityOutOfRange(u64),
     #[error("ECREC operands must be 8-aligned")]
@@ -1229,6 +1244,8 @@ pub enum ExecutionError {
     DmaChunkTooLarge(u64),
     #[error("DMA memset needs dst == src + {DMA_MEMSET_GAP}; got src {src:#x}, dst {dst:#x}")]
     DmaMemsetBadGap { src: u64, dst: u64 },
+    #[error("DMA memcpy from {src:#x} to {dst:#x} reads a source word below address 0")]
+    DmaSourceBelowZero { src: u64, dst: u64 },
     #[error("{0}")]
     Arith256(crate::arith::ArithRefusal),
     #[error("{0}")]

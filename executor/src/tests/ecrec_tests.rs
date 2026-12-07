@@ -150,17 +150,33 @@ fn ecrec_syscall_rejects_a_parity_above_one() {
     }
 }
 
+/// ★ A hash overlapping the signature runs, with the natural answer: the call
+/// reads the signature and the hash as memory holds them (the AIR reads the
+/// signature at T and the hash at T + 1, both before the output's write), so
+/// it equals the call on the same bytes at disjoint addresses.
 #[test]
-fn ecrec_syscall_rejects_overlapping_operands_and_address_overflow() {
+fn ecrec_syscall_reads_overlapping_operands_as_memory_holds_them() {
     let msg = [0x33u8; 32];
     let (sig, parity, _) = sign(5, 7, &msg);
-    // The hash overlapping the signature (64 bytes at 0x2000).
+    // The hash overlapping the signature (64 bytes at 0x2000); `run_at`
+    // stores the hash last.
     for addr_msg in [0x2000u64, 0x2020, 0x2038, 0x1FE8] {
-        assert!(matches!(
-            run_at(&sig, &msg, parity, 0x1000, 0x2000, addr_msg),
-            Err(ExecutionError::EcrecOperandOverlap)
-        ));
+        let mut image = [0u8; 0x100];
+        let at = |addr: u64| (addr - 0x1FE0) as usize;
+        image[at(0x2000)..at(0x2040)].copy_from_slice(&sig);
+        image[at(addr_msg)..at(addr_msg + 32)].copy_from_slice(&msg);
+        let held: [u8; 64] = image[at(0x2000)..at(0x2040)].try_into().unwrap();
+        let overlapping = run_at(&sig, &msg, parity, 0x1000, 0x2000, addr_msg)
+            .unwrap_or_else(|e| panic!("hash at {addr_msg:#x}: {e}"));
+        let apart = run_at(&held, &msg, parity, 0x1000, 0x2000, 0x3000).expect("disjoint");
+        assert_eq!(overlapping, apart, "hash at {addr_msg:#x}");
     }
+}
+
+#[test]
+fn ecrec_syscall_rejects_address_overflow() {
+    let msg = [0x33u8; 32];
+    let (sig, parity, _) = sign(5, 7, &msg);
     run_at(&sig, &msg, parity, 0x1000, 0x2000, 0x2040).expect("hash right after the signature");
     run_at(&sig, &msg, parity, 0x1000, 0x2000, 0x1FE0).expect("hash right before it");
     run_at(&sig, &msg, parity, 0x2000, 0x2000, 0x3000).expect("output aliasing the signature");

@@ -29,6 +29,15 @@
 //! A_j)`. The biased key is the running x254 index minus the source offset plus eight, keeping the
 //! key nonnegative. The walk rejects out-of-range keys or counts and a commit index crossing
 //! `2^32`.
+//!
+//! ## The executor's host limits
+//!
+//! This AIR is the specification. It proves, with the natural result, two kinds of call the
+//! executor refuses as host limits: more than `DMA_MEMCPY_MAX_BYTES` (256) bytes in one call (the
+//! executor's snapshot buffer; the guest chunks), and a range ending exactly at `2^64`. The public
+//! output's 1 MiB cap is the verifier's too (`BlockAirInputs::new`). A memcpy whose first source
+//! word would sit below address 0 has no row here and no execution (`dma_first_source_word`, one
+//! rule for the walk and the executor).
 
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity};
@@ -416,7 +425,9 @@ pub(crate) fn call_rows(
     } else {
         let offset = dst % WORD_BYTES;
         let shift = src.wrapping_sub(dst) % WORD_BYTES;
-        let Some(src_key) = src.checked_sub(offset + shift) else {
+        // The executor refuses the same calls (one rule for both).
+        let Some(src_key) = executor::vm::instruction::execution::dma_first_source_word(src, dst)
+        else {
             return Err(format!(
                 "a copy from {src:#x} (offset {offset}, shift {shift}) whose first source \
                  word is below address 0"

@@ -40,6 +40,31 @@ fn dma_memcpy_rejects_oversized_direct_ecall() {
     ));
 }
 
+/// ★ A memcpy whose first source word sits below address 0 is refused, as
+/// the prover's COPY_W walk refuses it (one rule, `dma_first_source_word`):
+/// the destination's word offset plus the shift is more than `src`. One whose
+/// first source word is address 0, and a zero-length one, run.
+#[test]
+fn dma_memcpy_refuses_a_source_word_below_address_zero() {
+    let mut memory = Memory::default();
+    // dst % 8 = 7, shift (3 - 7) % 8 = 4: the first word is 3 - 11.
+    for (dst, src) in [(7, 3), (0x1007, 3), (0x1007, 2)] {
+        assert!(
+            matches!(
+                run_dma(&mut memory, dst, src, 8),
+                Err(ExecutionError::DmaSourceBelowZero { .. })
+            ),
+            "dst {dst:#x}, src {src:#x}"
+        );
+    }
+    for (dst, src, n) in [(0x1007, 11, 8), (0x1007, 10, 8), (0, 0, 8), (7, 3, 0)] {
+        assert!(
+            run_dma(&mut memory, dst, src, n).is_ok(),
+            "dst {dst:#x}, src {src:#x}, n {n}"
+        );
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
