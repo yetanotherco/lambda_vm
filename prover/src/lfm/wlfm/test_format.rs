@@ -116,20 +116,6 @@ pub(super) fn chunk_log() -> Option<u32> {
     CHUNK_LOG.with(Cell::get)
 }
 
-/// Every W-LFM prove on this thread packs its chips narrow (`Some(true)`)
-/// or not until the guard drops.
-pub(crate) struct NarrowOverride(Option<bool>);
-
-impl Drop for NarrowOverride {
-    fn drop(&mut self) {
-        NARROW_CHIPS.with(|c| c.set(self.0));
-    }
-}
-
-pub(crate) fn set_narrow_chips(on: bool) -> NarrowOverride {
-    NarrowOverride(NARROW_CHIPS.with(|c| c.replace(Some(on))))
-}
-
 pub(crate) fn narrow_chips() -> Option<bool> {
     NARROW_CHIPS.with(Cell::get)
 }

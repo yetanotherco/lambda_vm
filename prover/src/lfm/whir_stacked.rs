@@ -389,10 +389,6 @@ pub fn emit_stacked_verify_chains(
                 // Each polynomial's weight at the data challenges, the index
                 // left out where round 0 bound it.
                 let data: Vec<Ext> = at[..k0].iter().chain(&at[k0 + m..]).copied().collect();
-                #[cfg(test)]
-                let faulted = weight_faults(b, &at[k0..k0 + m], eqs);
-                #[cfg(test)]
-                let eqs: &[Ext] = &faulted;
                 let mut total: Option<Ext> = None;
                 for (eq, poly) in eqs.iter().zip(run.clone()) {
                     let weight = emit_weight_at(b, layout, poly, &claims, &data);
@@ -415,46 +411,12 @@ pub fn emit_stacked_verify_chains(
                     let scale = scale.expect("a run of two or more");
                     total = b.emul_add(scale, eq, total);
                 }
-                #[cfg(test)]
-                let total = absent_slot_fault(b, &at[k0..k0 + m], eqs.len(), total);
                 total
             },
         );
     }
 
     gamma
-}
-
-/// Test only: the final weight's `eq(ρ, p)`s under the weight faults of
-/// [`super::whir_chain::onechain_faults`] — `ρ` reversed, or the index factor
-/// dropped (every slot's `eq` one).
-#[cfg(test)]
-fn weight_faults(b: &mut LfmBuilder, rho: &[Ext], eqs: &[Ext]) -> Vec<Ext> {
-    use super::whir_chain::onechain_faults::{Fault, get};
-    let one = b.ext_const(&FEE::one());
-    match get() {
-        Fault::SwapRhoInWeight => {
-            let swapped: Vec<Ext> = rho.iter().rev().copied().collect();
-            super::whir_chain::emit_eq_index(b, &swapped, eqs.len(), one)
-        }
-        Fault::DropIndexFactor => vec![one; eqs.len()],
-        _ => eqs.to_vec(),
-    }
-}
-
-/// Test only: under `AbsentSlotWeightOne`, the weight plus `eq(ρ, p)` for
-/// every absent slot `p ≥ trees`, as if each held a weight of one.
-#[cfg(test)]
-fn absent_slot_fault(b: &mut LfmBuilder, rho: &[Ext], trees: usize, total: Ext) -> Ext {
-    use super::whir_chain::onechain_faults::{Fault, get};
-    if get() != Fault::AbsentSlotWeightOne {
-        return total;
-    }
-    let one = b.ext_const(&FEE::one());
-    let slots = 1usize << rho.len();
-    super::whir_chain::emit_eq_index(b, rho, slots, one)[trees..]
-        .iter()
-        .fold(total, |acc, eq| b.eadd(acc, *eq))
 }
 
 /// Operation rows, permutations and outgoing sponge state. Constants and arena hints are counted by

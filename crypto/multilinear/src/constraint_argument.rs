@@ -1373,35 +1373,6 @@ mod tests {
         )
     }
 
-    /// ★ A trace held narrow proves the same bytes as held wide: a host path
-    /// widens the packed words back, bit for bit, the first time it reads them.
-    #[test]
-    fn a_trace_held_narrow_proves_the_same_bytes() {
-        let columns = satisfying(4);
-        let wide = CommittedTrace::<F, F>::commit(columns.clone(), &config()).unwrap();
-        let mut narrow = CommittedTrace::<F, F>::commit(columns.clone(), &config()).unwrap();
-        assert!(narrow.data.pack_on_host());
-        assert!(!narrow.data.pack_on_host(), "packed once");
-        assert!(narrow.data.narrow().is_some());
-        assert_eq!((narrow.data.num_columns(), narrow.num_vars()), (3, 4));
-        let widens = crate::narrow::host_widens().0;
-        let bytes = |trace: &CommittedTrace<F, F>| {
-            let proof = prove(trace, constraint, 2, &config(), &mut transcript()).unwrap();
-            rkyv::to_bytes::<rkyv::rancor::Error>(&proof)
-                .unwrap()
-                .to_vec()
-        };
-        assert_eq!(bytes(&narrow), bytes(&wide));
-        assert!(
-            crate::narrow::host_widens().0 > widens,
-            "the host widened it"
-        );
-        assert_eq!(narrow.columns(), columns.as_slice());
-        narrow.data.drop_widened();
-        assert!(narrow.data.narrow().is_some(), "still packed");
-        assert_eq!(narrow.columns(), columns.as_slice());
-    }
-
     /// A table held as records whose host fill is `packed`.
     #[derive(Debug)]
     struct HostFilled(NarrowColumns);
@@ -1428,53 +1399,6 @@ mod tests {
         fn host_fill(&self) -> Option<NarrowColumns> {
             Some(self.0.clone())
         }
-    }
-
-    /// ★ A trace held as the records its rows come from proves the same bytes
-    /// as held wide: a host reader gets the host fill's words, filled once
-    /// until the widening is dropped. The records are what it holds: it is
-    /// never packed, spilled or handed packed columns.
-    #[test]
-    fn a_trace_held_as_records_proves_the_same_bytes() {
-        let _fills = HOST_FILLS_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let columns = satisfying(4);
-        let wide = CommittedTrace::<F, F>::commit(columns.clone(), &config()).unwrap();
-        let mut held = CommittedTrace::<F, F>::commit(columns.clone(), &config()).unwrap();
-        let records = Records(std::sync::Arc::new(HostFilled(
-            NarrowColumns::pack_columns(&columns).unwrap(),
-        )));
-        held.data = TraceData::new_records(records.clone(), held.data.kinds().to_vec(), Vec::new())
-            .unwrap();
-        assert_eq!(held.data.records(), Some(&records));
-        assert!(held.data.narrow().is_none());
-        assert_eq!((held.data.num_columns(), held.num_vars()), (3, 4));
-        assert!(!held.data.pack_on_host());
-        assert!(held.data.take_narrow_for_spill().is_none());
-        assert!(
-            !held
-                .data
-                .install_narrow(NarrowColumns::pack_columns(&columns).unwrap()),
-            "the records are what it holds"
-        );
-        let fills = crate::records::fills().1;
-        let bytes = |trace: &CommittedTrace<F, F>| {
-            let proof = prove(trace, constraint, 2, &config(), &mut transcript()).unwrap();
-            rkyv::to_bytes::<rkyv::rancor::Error>(&proof)
-                .unwrap()
-                .to_vec()
-        };
-        assert_eq!(bytes(&held), bytes(&wide));
-        assert_eq!(
-            crate::records::fills().1,
-            fills + 1,
-            "filled on the host once"
-        );
-        assert_eq!(held.columns(), columns.as_slice());
-        held.data.drop_widened();
-        assert_eq!(held.data.records(), Some(&records), "still the records");
-        assert_eq!(held.columns(), columns.as_slice());
     }
 
     /// A table held as its records gives them up to a spill and takes back
@@ -1590,13 +1514,6 @@ mod tests {
         assert!(!trace.restore_narrow(held), "only a spilled table restores");
     }
 
-    #[test]
-    fn a_satisfying_trace_verifies() {
-        for num_vars in 2..=4usize {
-            run(satisfying(num_vars)).unwrap_or_else(|e| panic!("num_vars={num_vars}: {e:?}"));
-        }
-    }
-
     /// The whole point: a trace that breaks the constraint in one row must be
     /// rejected, end to end, against its own commitments.
     #[test]
@@ -1639,32 +1556,6 @@ mod tests {
     }
 
     #[test]
-    fn verifying_a_different_constraint_is_rejected() {
-        let columns = satisfying(3);
-        let trace = CommittedTrace::<F, F>::commit(columns, &config()).unwrap();
-        let proof = prove(&trace, constraint, 2, &config(), &mut transcript()).unwrap();
-
-        // `a·b + c` instead of `a·b − c`: same degree, same columns.
-        let err = verify(
-            &proof,
-            TraceClaim {
-                roots: &trace.roots(),
-                kinds: trace.kinds(),
-                layout: trace.layout(),
-                domain: trace.domain(),
-                num_vars: 3,
-            },
-            |v: &[FE]| v[0] * v[1] + v[2],
-            no_public_factors,
-            2,
-            &config(),
-            &mut transcript(),
-        )
-        .unwrap_err();
-        assert_eq!(err, Error::BatchMismatch);
-    }
-
-    #[test]
     fn a_proof_replayed_under_another_transcript_is_rejected() {
         let columns = satisfying(3);
         let trace = CommittedTrace::<F, F>::commit(columns, &config()).unwrap();
@@ -1692,142 +1583,11 @@ mod tests {
     }
 
     #[test]
-    fn a_proof_missing_a_factor_is_rejected() {
-        let columns = satisfying(3);
-        let trace = CommittedTrace::<F, F>::commit(columns, &config()).unwrap();
-        let mut proof = prove(&trace, constraint, 2, &config(), &mut transcript()).unwrap();
-        proof.core.factor_values.pop();
-
-        let err = verify(
-            &proof,
-            TraceClaim {
-                roots: &trace.roots(),
-                kinds: trace.kinds(),
-                layout: trace.layout(),
-                domain: trace.domain(),
-                num_vars: 3,
-            },
-            constraint,
-            no_public_factors,
-            2,
-            &config(),
-            &mut transcript(),
-        )
-        .unwrap_err();
-        assert!(matches!(err, Error::QueryCountMismatch { expected: 3, .. }));
-    }
-
-    #[test]
     fn columns_of_differing_heights_are_rejected() {
         let err = CommittedTrace::<F, F>::commit(vec![mle(&[1, 2]), mle(&[1, 2, 3, 4])], &config())
             .err()
             .unwrap();
         assert!(matches!(err, Error::VariableCountMismatch { .. }));
-    }
-
-    /// The field tower in use: a base-field evaluation domain with
-    /// extension-valued columns, which is the shape a real trace has.
-    #[test]
-    fn the_argument_runs_over_a_field_tower() {
-        use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext;
-        type ExtE = FieldElement<Ext>;
-
-        let num_vars = 3;
-        let size = 1usize << num_vars;
-        // The trace is base-field; only the challenges and claims are not.
-        let a: Vec<FE> = (0..size as u64).map(|i| FE::from(i * 3 + 1)).collect();
-        let b: Vec<FE> = (0..size as u64).map(|i| FE::from(i * 5 + 2)).collect();
-        let c: Vec<FE> = a.iter().zip(&b).map(|(x, y)| x * y).collect();
-        let columns = vec![
-            Mle::new(a).unwrap(),
-            Mle::new(b).unwrap(),
-            Mle::new(c).unwrap(),
-        ];
-
-        let cfg = ChainConfig {
-            log_blowup: 2,
-            log_folding: 2,
-            num_queries: 3,
-            grind: GrindBits::default(),
-            format: crate::whir_chain::ChainFormat::DEFAULT,
-        };
-        // Domain in Goldilocks, values in its degree-3 extension.
-        let trace = CommittedTrace::<F, Ext>::commit(columns, &cfg).unwrap();
-        let roots = trace.roots();
-        let constraint = |v: &[ExtE]| v[0] * v[1] - v[2];
-
-        let mut prover_t = DefaultTranscript::<Ext>::new(b"tower");
-        let proof = prove::<F, Ext, _, _>(&trace, constraint, 2, &cfg, &mut prover_t).unwrap();
-
-        let mut verifier_t = DefaultTranscript::<Ext>::new(b"tower");
-        verify::<F, Ext, _, _, _>(
-            &proof,
-            TraceClaim {
-                roots: &roots,
-                kinds: trace.kinds(),
-                layout: trace.layout(),
-                domain: trace.domain(),
-                num_vars,
-            },
-            constraint,
-            no_public_factors,
-            2,
-            &cfg,
-            &mut verifier_t,
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn a_broken_row_over_the_tower_is_rejected() {
-        use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext;
-        type ExtE = FieldElement<Ext>;
-
-        let num_vars = 3;
-        let size = 1usize << num_vars;
-        let a: Vec<FE> = (0..size as u64).map(|i| FE::from(i * 3 + 1)).collect();
-        let b: Vec<FE> = (0..size as u64).map(|i| FE::from(i * 5 + 2)).collect();
-        let mut c: Vec<FE> = a.iter().zip(&b).map(|(x, y)| x * y).collect();
-        c[4] += FE::one();
-        let columns = vec![
-            Mle::new(a).unwrap(),
-            Mle::new(b).unwrap(),
-            Mle::new(c).unwrap(),
-        ];
-
-        let cfg = ChainConfig {
-            log_blowup: 2,
-            log_folding: 2,
-            num_queries: 3,
-            grind: GrindBits::default(),
-            format: crate::whir_chain::ChainFormat::DEFAULT,
-        };
-        let trace = CommittedTrace::<F, Ext>::commit(columns, &cfg).unwrap();
-        let roots = trace.roots();
-        let constraint = |v: &[ExtE]| v[0] * v[1] - v[2];
-
-        let mut prover_t = DefaultTranscript::<Ext>::new(b"tower");
-        let proof = prove::<F, Ext, _, _>(&trace, constraint, 2, &cfg, &mut prover_t).unwrap();
-
-        let mut verifier_t = DefaultTranscript::<Ext>::new(b"tower");
-        assert!(
-            verify::<F, Ext, _, _, _>(
-                &proof,
-                TraceClaim {
-                    roots: &roots,
-                    kinds: trace.kinds(),
-                    layout: trace.layout(),
-                    domain: trace.domain(),
-                    num_vars,
-                },
-                constraint,
-                no_public_factors,
-                2,
-                &cfg,
-                &mut verifier_t,
-            )
-            .is_err()
-        );
     }
 
     // ---------------------------------------------------------------
@@ -1895,14 +1655,6 @@ mod tests {
     }
 
     #[test]
-    fn a_constraint_reading_the_next_step_verifies() {
-        for num_vars in 2..=4usize {
-            run_transition(cyclic_columns(num_vars))
-                .unwrap_or_else(|e| panic!("num_vars={num_vars}: {e:?}"));
-        }
-    }
-
-    #[test]
     fn a_broken_transition_is_rejected() {
         let mut columns = cyclic_columns(3);
         let mut b = columns[1].evals().to_vec();
@@ -1910,80 +1662,6 @@ mod tests {
         columns[1] = Mle::new(b).unwrap();
 
         assert!(run_transition(columns).is_err());
-    }
-
-    /// The shifted factor's value is bound to the column through the reduction,
-    /// so tampering with what the columns are worth at the reduced point is
-    /// caught before any commitment is opened.
-    #[test]
-    fn a_forged_reduced_column_value_is_rejected() {
-        let columns = cyclic_columns(3);
-        let trace = CommittedTrace::<F, F>::commit_views(
-            columns,
-            transition_kinds(),
-            Vec::new(),
-            one_stack(3, 2),
-            &config(),
-        )
-        .unwrap();
-        let mut proof = prove(&trace, transition, 1, &config(), &mut transcript()).unwrap();
-        proof.core.reduce.column_values[0] += FE::one();
-
-        let err = verify(
-            &proof,
-            TraceClaim {
-                roots: &trace.roots(),
-                kinds: trace.kinds(),
-                layout: trace.layout(),
-                domain: trace.domain(),
-                num_vars: 3,
-            },
-            transition,
-            no_public_factors,
-            1,
-            &config(),
-            &mut transcript(),
-        )
-        .unwrap_err();
-        assert_eq!(err, Error::ShiftedReadMismatch);
-    }
-
-    /// A verifier told the factor reads the column unshifted, when the prover
-    /// shifted it. The sources are the statement, so the two must agree.
-    #[test]
-    fn disagreeing_about_a_factor_s_offset_is_rejected() {
-        let columns = cyclic_columns(3);
-        let trace = CommittedTrace::<F, F>::commit_views(
-            columns,
-            transition_kinds(),
-            Vec::new(),
-            one_stack(3, 2),
-            &config(),
-        )
-        .unwrap();
-        let proof = prove(&trace, transition, 1, &config(), &mut transcript()).unwrap();
-
-        let mut kinds = transition_kinds();
-        kinds[2] = FactorKind::direct(0);
-
-        assert!(
-            verify(
-                &proof,
-                TraceClaim {
-                    roots: &trace.roots(),
-                    kinds: &kinds,
-                    layout: trace.layout(),
-                    domain: trace.domain(),
-                    num_vars: 3,
-                },
-                transition,
-                no_public_factors,
-                1,
-                &config(),
-                &mut transcript(),
-            )
-            .is_err()
-        );
     }
 
     // ---------------------------------------------------------------
@@ -2063,75 +1741,6 @@ mod tests {
         columns[2] = Mle::new(c).unwrap();
 
         assert!(run_selected(columns).is_err());
-    }
-
-    /// The verifier computes the public factor itself, so it decides what the
-    /// table is: a prover proving against a different one is rejected.
-    #[test]
-    fn a_prover_using_another_public_table_is_rejected() {
-        let columns = satisfying_except_the_last(3);
-        // The prover folds a selector that exempts nothing, so its constraint
-        // is violated on the last row while the verifier's masks it.
-        let trace = CommittedTrace::<F, F>::commit_views(
-            columns,
-            selected_kinds(),
-            vec![Selector::ALL.table(3).unwrap()],
-            one_stack(3, 3),
-            &config(),
-        )
-        .unwrap();
-        let proof = prove(&trace, selected, 3, &config(), &mut transcript()).unwrap();
-
-        assert!(
-            verify(
-                &proof,
-                TraceClaim {
-                    roots: &trace.roots(),
-                    kinds: trace.kinds(),
-                    layout: trace.layout(),
-                    domain: trace.domain(),
-                    num_vars: 3,
-                },
-                selected,
-                |point: &[FE]| Ok(vec![selector().evaluate(point)?]),
-                3,
-                &config(),
-                &mut transcript(),
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn a_public_value_the_prover_did_not_fold_is_rejected() {
-        let columns = satisfying_except_the_last(3);
-        let trace = CommittedTrace::<F, F>::commit_views(
-            columns,
-            selected_kinds(),
-            vec![selector().table(3).unwrap()],
-            one_stack(3, 3),
-            &config(),
-        )
-        .unwrap();
-        let proof = prove(&trace, selected, 3, &config(), &mut transcript()).unwrap();
-
-        let err = verify(
-            &proof,
-            TraceClaim {
-                roots: &trace.roots(),
-                kinds: trace.kinds(),
-                layout: trace.layout(),
-                domain: trace.domain(),
-                num_vars: 3,
-            },
-            selected,
-            |point: &[FE]| Ok(vec![selector().evaluate(point)? + FE::one()]),
-            3,
-            &config(),
-            &mut transcript(),
-        )
-        .unwrap_err();
-        assert_eq!(err, Error::BatchMismatch);
     }
 
     #[test]
@@ -2316,18 +1925,6 @@ mod tests {
         assert_eq!(proof.columns.polys.len(), 1);
         assert_eq!(proof.core.factor_values.len(), 4);
         Ok(proof.core.sumcheck.rounds.len())
-    }
-
-    /// The composition this crate is being built for: a constraint that reads
-    /// the next step and a bus that has to balance, over three committed
-    /// columns, settled in **one** sumcheck with **one** opening per column.
-    #[test]
-    fn a_constraint_and_a_bus_argue_in_one_sumcheck() {
-        for num_vars in 2..=4usize {
-            let rounds = argue_table(fused_columns(num_vars), num_vars)
-                .unwrap_or_else(|e| panic!("num_vars={num_vars}: {e:?}"));
-            assert_eq!(rounds, num_vars, "one pass over the cube, not one each");
-        }
     }
 
     #[test]

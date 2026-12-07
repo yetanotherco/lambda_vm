@@ -206,36 +206,6 @@ pub mod balu {
             b.emit_base(5, sum.clone() * (one - sum));
         }
     }
-
-    /// A TEST-ONLY override of the constraint set every `LFM_BALU` AIR built
-    /// on this thread takes (prover and verifier alike), restored when the
-    /// guard drops: a mutation. No production build reaches it.
-    #[cfg(test)]
-    pub(crate) mod test_mutant {
-        use std::cell::Cell;
-
-        use super::BaluConstraints;
-
-        thread_local! {
-            static BALU: Cell<Option<BaluConstraints>> = const { Cell::new(None) };
-        }
-
-        pub(crate) struct Override(Option<BaluConstraints>);
-
-        impl Drop for Override {
-            fn drop(&mut self) {
-                BALU.with(|c| c.set(self.0));
-            }
-        }
-
-        pub(crate) fn set(constraints: BaluConstraints) -> Override {
-            Override(BALU.with(|c| c.replace(Some(constraints))))
-        }
-
-        pub(crate) fn get() -> Option<BaluConstraints> {
-            BALU.with(Cell::get)
-        }
-    }
 }
 
 // =========================================================================

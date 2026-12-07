@@ -1665,38 +1665,11 @@ fn stack_of(p: &WlfmPrepared) -> WlfmStack {
 
 #[cfg(test)]
 impl WlfmBuild {
-    /// The build with every prepared stack dropped, artifacts and prover alike:
-    /// the shape a verifier that counted no preprocessed columns would accept.
-    pub(crate) fn without_stacks(mut self) -> Self {
-        self.artifacts.stacks.clear();
-        self.stacks.clear();
-        self.chip_prefixes.clear();
-        self
-    }
-
     /// The prefixes [`Self::hold_chip_prefixes`] packed, by table position.
     pub(crate) fn chip_prefixes(
         &self,
     ) -> &[Option<std::sync::Arc<multilinear::narrow::NarrowColumns>>] {
         &self.chip_prefixes
-    }
-
-    /// The build with its first prepared stack's first column changed at
-    /// row 0 AFTER its commit: a prover whose stack's columns are not the
-    /// committed ones. Returns whether there was one.
-    pub(crate) fn with_prepared_column_moved(mut self) -> (Self, bool) {
-        fn moved(stacks: &mut [WlfmPrepared]) -> bool {
-            let Some(column) = stacks.first_mut().and_then(|s| s.columns.first_mut()) else {
-                return false;
-            };
-            let mut evals =
-                core::mem::replace(column, Mle::constant(FieldElement::zero())).into_evals();
-            evals[0] += FieldElement::<F>::one();
-            *column = Mle::new(evals).expect("the same length");
-            true
-        }
-        let done = moved(&mut self.stacks);
-        (self, done)
     }
 
     /// Phase B's overlap a streamed prove of this build takes.
@@ -1708,16 +1681,6 @@ impl WlfmBuild {
     /// on the card beside a group's commit (phase A) and its argue (phase B).
     pub(crate) fn uploads_beside(&self) -> bool {
         uploads_beside(&self.stacks)
-    }
-
-    /// The build with table `t`'s held prefix replaced: a test's forgery.
-    pub(crate) fn with_chip_prefix(
-        mut self,
-        t: usize,
-        prefix: multilinear::narrow::NarrowColumns,
-    ) -> Self {
-        self.chip_prefixes[t] = Some(std::sync::Arc::new(prefix));
-        self
     }
 }
 
@@ -4350,7 +4313,7 @@ pub(crate) fn prove_wlfm(
 }
 
 /// [`prove_wlfm`] held and streamed as `proving` says.
-#[cfg(test)]
+#[cfg(all(test, feature = "test-security"))]
 pub(crate) fn prove_wlfm_as(
     program: &LfmProgram,
     build: &WlfmBuild,

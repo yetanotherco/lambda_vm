@@ -142,12 +142,3 @@ pub(crate) fn prove_and_verify(tables: &[MlTable<'_>]) -> Result<(), multilinear
 pub(crate) fn verifies(tables: &[MlTable<'_>]) -> bool {
     prove_and_verify(tables).is_ok()
 }
-
-/// The table's leading `count` main columns as the verifier's preprocessed
-/// copies.
-pub(crate) fn leading_mles(trace: &TraceTable<F, E>, count: usize) -> Vec<Mle<F>> {
-    trace.columns_main()[..count]
-        .iter()
-        .map(|c| Mle::new(c.clone()).expect("a power-of-two column"))
-        .collect()
-}

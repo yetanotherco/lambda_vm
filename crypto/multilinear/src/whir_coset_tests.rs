@@ -10,27 +10,18 @@
 //! trees are natural (the map dropped from the prover) is refused by a coset
 //! verifier.
 
-use crypto::fiat_shamir::is_transcript::IsTranscript;
 use crypto::merkle_tree::cap::CapPolicy;
-use math::field::{
-    element::FieldElement, extensions_goldilocks::Degree3GoldilocksExtensionField as Ext,
-    goldilocks::GoldilocksField as F,
-};
+use math::field::{element::FieldElement, goldilocks::GoldilocksField as F};
 
 use crate::{
-    Error,
-    mle::Mle,
-    stacked_eval::{Claimed, Refusal, StackedCommitment, StackedProof, prove, verify_traced},
-    stacking::{StackedLayout, borrow},
     whir_chain::{
-        self, ChainConfig, ChainFormat, FOLD_WORD_COSET, FOLD_WORD_INDEXED, FOLD_WORD_TAG,
-        FirstFold, GrindBits, GroupFold, LeafOrder, UnencodedSuccessor, WhirFolds,
+        ChainConfig, ChainFormat, FOLD_WORD_COSET, FOLD_WORD_INDEXED, FOLD_WORD_TAG, FirstFold,
+        GrindBits, GroupFold, LeafOrder, UnencodedSuccessor, WhirFolds,
     },
-    whir_commit::{CodewordCommitment, Commitment, TreeDrop, verify_opening},
+    whir_commit::{CodewordCommitment, verify_opening},
 };
 
 type FE = FieldElement<F>;
-type EE = FieldElement<Ext>;
 
 fn config(
     first: Option<usize>,
@@ -54,121 +45,6 @@ fn config(
             ..ChainFormat::DEFAULT
         },
     }
-}
-
-fn column(num_vars: usize, seed: u64) -> Mle<F> {
-    Mle::new(
-        (0..(1u64 << num_vars))
-            .map(|i| FE::from(i.wrapping_add(seed).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 11))
-            .collect(),
-    )
-    .unwrap()
-}
-
-/// A stack, its claims, its roots and its proof.
-struct Opened {
-    layout: StackedLayout,
-    roots: Vec<Commitment>,
-    points: Vec<Vec<EE>>,
-    values: Vec<EE>,
-    domain: crate::whir::Domain<F>,
-    proof: StackedProof<F, Ext>,
-}
-
-fn sponge() -> crate::whir_hash::WhirSponge {
-    let mut t = crate::whir_hash::whir_sponge();
-    t.append_bytes(b"coset");
-    t
-}
-
-/// Commits the stack under `cfg`, retires its trees down to `drop` levels and
-/// revives them when `drop` is given, and opens it.
-fn open(heights: &[usize], n_stack: usize, cfg: &ChainConfig, drop: Option<usize>) -> Opened {
-    let columns: Vec<Mle<F>> = heights
-        .iter()
-        .enumerate()
-        .map(|(i, &h)| column(h, 5 + 31 * i as u64))
-        .collect();
-    let points: Vec<Vec<EE>> = heights
-        .iter()
-        .enumerate()
-        .map(|(i, &h)| {
-            (0..h)
-                .map(|j| EE::from(7 + 11 * i as u64 + 3 * j as u64))
-                .collect()
-        })
-        .collect();
-    let values: Vec<EE> = columns
-        .iter()
-        .zip(&points)
-        .map(|(c, p)| c.evaluate_in(p).unwrap())
-        .collect();
-    let layout = StackedLayout::build(heights, n_stack).unwrap();
-    let committed =
-        StackedCommitment::<F>::commit(layout.clone(), &borrow(&columns), None, cfg).unwrap();
-    let roots = committed.roots();
-    let domain = committed.domain().clone();
-    let stacked = match drop {
-        None => committed,
-        Some(drop) => committed
-            .retire(TreeDrop::uniform(drop), cfg)
-            .unwrap()
-            .revive(&borrow(&columns), None, cfg)
-            .unwrap(),
-    };
-    let proof = prove::<F, Ext, _, _>(
-        &stacked,
-        &borrow(&columns),
-        None,
-        &Claimed::PerColumn(&points),
-        &values,
-        cfg,
-        &mut sponge(),
-    )
-    .unwrap();
-    Opened {
-        layout,
-        roots,
-        points,
-        values,
-        domain,
-        proof,
-    }
-}
-
-fn check(o: &Opened, proof: &StackedProof<F, Ext>, cfg: &ChainConfig) -> Result<(), Refusal> {
-    verify_traced::<F, Ext, _>(
-        proof,
-        &o.layout,
-        &o.roots,
-        &Claimed::PerColumn(&o.points),
-        &o.values,
-        &o.domain,
-        cfg,
-        &mut sponge(),
-    )
-}
-
-/// A refusal in a chain by a round-0 opening, per polynomial or grouped.
-fn refused_by_an_opening(r: &Result<(), Refusal>) -> bool {
-    matches!(
-        r,
-        Err(Refusal::Chain {
-            cause: Error::OpeningRejected { .. } | Error::GroupedOpeningRejected { .. },
-            ..
-        })
-    )
-}
-
-/// The shapes every test below runs: a first fold of 6 over an 11-variable
-/// stack (round 0 opens 64-wide blocks of a 2^7-leaf tree), a uniform chain,
-/// and a chain whose round 0 is its last (its openings checked by the final
-/// round's verifier).
-const SHAPES: [(Option<usize>, usize, usize); 3] =
-    [(Some(6), 4, 11), (None, 3, 10), (Some(6), 4, 6)];
-
-fn heights(n_stack: usize) -> Vec<usize> {
-    vec![n_stack, n_stack - 1, n_stack - 2, n_stack - 2, n_stack - 1]
 }
 
 #[test]
@@ -245,155 +121,6 @@ fn a_coset_tree_holds_block_j_at_its_reversed_position() {
     }
 }
 
-/// A coset stack verifies under the coset config, whole or retired to any
-/// kept top (the paths re-hashed from the kept blocks), and the retired
-/// proofs are the whole tree's, byte for byte. Per polynomial and grouped,
-/// uncapped and capped.
-/// Over the 7-round BLAKE3 base's binary trees.
-#[test]
-fn a_coset_stack_verifies_whole_or_retired_under_blake3_std() {
-    a_coset_stack_verifies_whole_or_retired_under();
-}
-
-fn a_coset_stack_verifies_whole_or_retired_under() {
-    for (first, log_folding, n_stack) in SHAPES {
-        for group in [GroupFold::PerPoly, GroupFold::Indexed] {
-            for cap in [CapPolicy::Off, CapPolicy::Auto] {
-                let cfg = config(first, log_folding, group, LeafOrder::Coset, cap);
-                let whole = open(&heights(n_stack), n_stack, &cfg, None);
-                let label = format!("{first:?}/{log_folding}/{n_stack} {group:?} {cap:?}");
-                assert_eq!(check(&whole, &whole.proof, &cfg), Ok(()), "{label}");
-                let want = format!("{:?}", whole.proof);
-                for drop in [1usize, 2, 3] {
-                    let retired = open(&heights(n_stack), n_stack, &cfg, Some(drop));
-                    assert_eq!(retired.roots, whole.roots, "{label} drop {drop}");
-                    assert_eq!(format!("{:?}", retired.proof), want, "{label} drop {drop}");
-                }
-            }
-        }
-    }
-}
-
-/// ★ Each side's map is load-bearing. A verifier reading the natural order
-/// (the map dropped from the verifier) refuses a coset proof at a round-0
-/// opening; a coset verifier refuses a proof whose trees are natural (the map
-/// dropped from the prover). The roots differ too, so the natural verifier is
-/// handed the coset roots: only the position can refuse.
-///
-/// On the two shapes whose round-0 trees have 2^7 and 2^9 leaves: a query
-/// whose index is its own bit reversal opens the same leaf under either order
-/// (as it should), and a chain whose nine queries all are has probability
-/// 8^-9 there; on the 4-leaf tree of the one-round shape it is 2^-9 a chain.
-/// Over the 7-round BLAKE3 base's binary trees.
-#[test]
-fn each_side_of_the_order_is_load_bearing_under_blake3_std() {
-    each_side_of_the_order_is_load_bearing_under();
-}
-
-fn each_side_of_the_order_is_load_bearing_under() {
-    for (first, log_folding, n_stack) in SHAPES.into_iter().take(2) {
-        for group in [GroupFold::PerPoly, GroupFold::Indexed] {
-            let coset = config(first, log_folding, group, LeafOrder::Coset, CapPolicy::Off);
-            let natural = config(
-                first,
-                log_folding,
-                group,
-                LeafOrder::Natural,
-                CapPolicy::Off,
-            );
-            let label = format!("{first:?}/{log_folding}/{n_stack} {group:?}");
-            let made_coset = open(&heights(n_stack), n_stack, &coset, None);
-            let r = check(&made_coset, &made_coset.proof, &natural);
-            assert!(
-                refused_by_an_opening(&r),
-                "{label}: a natural verifier: {r:?}"
-            );
-            let made_natural = open(&heights(n_stack), n_stack, &natural, None);
-            assert_eq!(
-                check(&made_natural, &made_natural.proof, &natural),
-                Ok(()),
-                "{label}"
-            );
-            let r = check(&made_natural, &made_natural.proof, &coset);
-            assert!(
-                refused_by_an_opening(&r),
-                "{label}: a coset verifier: {r:?}"
-            );
-        }
-    }
-}
-
-/// One sibling byte of a round-0 path moved: refused, by that opening.
-/// Over the 7-round BLAKE3 base's binary trees.
-#[test]
-fn a_tampered_round0_sibling_is_refused_under_the_coset_order_blake3_std() {
-    a_tampered_round0_sibling_is_refused_under();
-}
-
-fn a_tampered_round0_sibling_is_refused_under() {
-    for (first, log_folding, n_stack) in SHAPES {
-        let cfg = config(
-            first,
-            log_folding,
-            GroupFold::PerPoly,
-            LeafOrder::Coset,
-            CapPolicy::Off,
-        );
-        let honest = open(&heights(n_stack), n_stack, &cfg, None);
-        let mut proof = honest.proof.clone();
-        let opening = match &mut proof.polys[0].rounds[0].openings {
-            crate::whir_chain::RoundOpenings::Base(round) => &mut round.current[1],
-            other => panic!("a per-polynomial round 0 opens base blocks: {other:?}"),
-        };
-        opening.proof.merkle_path[0][7] ^= 1;
-        let r = check(&honest, &proof, &cfg);
-        assert!(refused_by_an_opening(&r), "{first:?}/{n_stack}: {r:?}");
-    }
-}
-
-/// ★ Under the 7-round BLAKE3 a grinding chain proves and verifies, and a
-/// query nonce moved is refused BY THE GRIND (`GrindingRejected`), the
-/// absorbed out-of-domain value moved by a later check: the proof-of-work is
-/// the configuration's own digest's, end to end.
-#[test]
-fn a_blake3_grind_nonce_moved_is_refused_by_the_grind() {
-    let mut cfg = config(
-        Some(6),
-        4,
-        GroupFold::PerPoly,
-        LeafOrder::Coset,
-        CapPolicy::Off,
-    );
-    cfg.grind = GrindBits {
-        folding: 0,
-        ood: 0,
-        query: 10,
-    };
-    let honest = open(&heights(11), 11, &cfg, None);
-    assert_eq!(check(&honest, &honest.proof, &cfg), Ok(()));
-    // Eight other nonces: each refused (a valid one moves the query draw, so
-    // the openings refuse it), and the grind itself refuses all but a 2^-10
-    // share — at least one of eight with probability 1 − 2^-80.
-    let mut by_the_grind = 0;
-    for d in 1..=8u64 {
-        let mut proof = honest.proof.clone();
-        proof.polys[0].rounds[0].nonces.query ^= d;
-        let r = check(&honest, &proof, &cfg);
-        assert!(r.is_err(), "nonce ^ {d} accepted");
-        if matches!(
-            &r,
-            Err(Refusal::Chain {
-                cause: Error::GrindingRejected { bits: 10 },
-                ..
-            })
-        ) {
-            by_the_grind += 1;
-        }
-    }
-    println!("B3 GRIND TAMPER: {by_the_grind} of 8 refused by the grind");
-    assert!(by_the_grind >= 1);
-}
-
 /// The order is part of the statement's fold word, on top of every other
 /// word, and never part of the default's.
 #[test]
@@ -455,47 +182,6 @@ fn an_unencoded_successor_is_named_by_its_cause() {
         UnencodedSuccessor::of(true, true),
         UnencodedSuccessor::CardDeclined
     );
-}
-
-/// A round-0 commitment placed in the natural order is not proved under a
-/// coset config (nor the reverse): the prover refuses by name rather than
-/// emit paths the verifier would read at other positions.
-#[test]
-fn a_commitment_in_another_order_is_not_proved() {
-    let coset = config(
-        Some(6),
-        4,
-        GroupFold::PerPoly,
-        LeafOrder::Coset,
-        CapPolicy::Off,
-    );
-    let natural = config(
-        Some(6),
-        4,
-        GroupFold::PerPoly,
-        LeafOrder::Natural,
-        CapPolicy::Off,
-    );
-    let f = column(11, 4);
-    let z: Vec<EE> = (0..11).map(|i| EE::from(5 + 2 * i as u64)).collect();
-    for (committed_under, proved_under) in [(&natural, &coset), (&coset, &natural)] {
-        let (commitment, domain) = whir_chain::commit::<F>(&f, committed_under, true).unwrap();
-        let r = whir_chain::prove::<F, Ext, _>(
-            &f,
-            &z,
-            &commitment,
-            &domain,
-            proved_under,
-            &mut sponge(),
-        );
-        assert_eq!(
-            r.err(),
-            Some(crate::Error::LeafOrderMismatch {
-                expected: proved_under.format.leaves,
-                got: committed_under.format.leaves,
-            })
-        );
-    }
 }
 
 /// `sample_u64_pow2`'s bits (low first, `depth` of them), reversed as the

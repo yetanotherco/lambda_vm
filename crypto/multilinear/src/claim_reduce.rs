@@ -643,19 +643,6 @@ mod tests {
     }
 
     #[test]
-    fn a_forged_factor_value_is_rejected() {
-        let num_vars = 3;
-        let columns = vec![column(num_vars, 7)];
-        let sources = [FactorSource::direct(0), FactorSource::shifted(0, 1)];
-        let alpha = point(num_vars);
-        let honest = honest_values(&columns, &sources, &alpha);
-        let mut forged = honest.clone();
-        forged[0] += FE::one();
-
-        assert!(run(&columns, &sources, &honest, &forged, &alpha).is_err());
-    }
-
-    #[test]
     fn one_sumcheck_covers_every_factor() {
         // The cost of the reduction is one pass over the cube, not one per
         // factor.

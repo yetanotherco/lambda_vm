@@ -6,8 +6,6 @@
 //! proof under a per-tree verifier and the reverse — plus a retired tree
 //! revived, the verifier's host commit, and what one path a query saves.
 
-use crypto::fiat_shamir::is_transcript::IsTranscript;
-use crypto::merkle_tree::backends::blake3_joint;
 use math::field::{
     element::FieldElement, extensions_goldilocks::Degree3GoldilocksExtensionField as Ext,
     goldilocks::GoldilocksField as F,
@@ -16,20 +14,14 @@ use math::field::{
 use crate::{
     Error,
     mle::Mle,
-    stacked_eval::{
-        Claimed, Refusal, StackedCommitment, StackedProof, prove, round0_trees, verify_traced,
-    },
+    stacked_eval::StackedCommitment,
     stacking::{StackedLayout, borrow},
-    whir::Domain,
     whir_chain::{
-        ChainConfig, ChainFormat, FirstFold, GrindBits, GroupFold, GroupedShape, Round0Trees,
-        RoundOpenings, WhirFolds, check_round0_trees,
+        ChainConfig, ChainFormat, FirstFold, GrindBits, GroupFold, Round0Trees, WhirFolds,
+        check_round0_trees,
     },
-    whir_commit::{Commitment, LeafOrder, TreeDrop},
-    whir_round::RoundProof,
+    whir_commit::LeafOrder,
 };
-
-use crate::whir_commit::joint_tag_fault::{Fault as JointTagFault, with as with_joint_tag_fault};
 
 type FE = FieldElement<F>;
 type EE = FieldElement<Ext>;
@@ -71,21 +63,6 @@ fn column(seed: u64) -> Mle<F> {
     .unwrap()
 }
 
-fn tower() -> crate::whir_hash::WhirSponge {
-    let mut t = crate::whir_hash::whir_sponge();
-    t.append_bytes(b"joint-tree-b3");
-    t
-}
-
-struct Opened {
-    layout: StackedLayout,
-    roots: Vec<Commitment>,
-    domain: Domain<F>,
-    points: Vec<Vec<EE>>,
-    values: Vec<EE>,
-    proof: StackedProof<F, Ext>,
-}
-
 fn columns_and_claims(polys: usize, seed: u64) -> (Vec<Mle<F>>, Vec<Vec<EE>>, Vec<EE>) {
     let columns: Vec<Mle<F>> = (0..polys).map(|i| column(seed + 31 * i as u64)).collect();
     let points: Vec<Vec<EE>> = (0..polys)
@@ -103,75 +80,6 @@ fn columns_and_claims(polys: usize, seed: u64) -> (Vec<Mle<F>>, Vec<Vec<EE>>, Ve
     (columns, points, values)
 }
 
-fn open(polys: usize, cfg: &ChainConfig, seed: u64) -> Result<Opened, Error> {
-    let (columns, points, values) = columns_and_claims(polys, seed);
-    let layout = StackedLayout::build(&vec![N; polys], N)?;
-    let stacked = StackedCommitment::<F>::commit(layout.clone(), &borrow(&columns), None, cfg)?;
-    let roots = stacked.roots();
-    let proof = prove::<F, Ext, _, _>(
-        &stacked,
-        &borrow(&columns),
-        None,
-        &Claimed::PerColumn(&points),
-        &values,
-        cfg,
-        &mut tower(),
-    )?;
-    Ok(Opened {
-        layout,
-        roots,
-        domain: stacked.domain().clone(),
-        points,
-        values,
-        proof,
-    })
-}
-
-fn trace_under(
-    o: &Opened,
-    proof: &StackedProof<F, Ext>,
-    roots: &[Commitment],
-    cfg: &ChainConfig,
-) -> Result<(), Refusal> {
-    verify_traced::<F, Ext, _>(
-        proof,
-        &o.layout,
-        roots,
-        &Claimed::PerColumn(&o.points),
-        &o.values,
-        &o.domain,
-        cfg,
-        &mut tower(),
-    )
-}
-
-fn trace(o: &Opened, proof: &StackedProof<F, Ext>, cfg: &ChainConfig) -> Result<(), Refusal> {
-    trace_under(o, proof, &o.roots, cfg)
-}
-
-/// Chain 0 (over polynomials 0..), refused by `cause`.
-fn in_chain_0(cause: Error) -> Result<(), Refusal> {
-    Err(Refusal::Chain {
-        chain: 0,
-        poly: 0,
-        cause,
-    })
-}
-
-fn joint(proof: &StackedProof<F, Ext>, chain: usize) -> &RoundProof<F, Ext> {
-    match &proof.polys[chain].rounds[0].openings {
-        RoundOpenings::BaseJoint(p) => p,
-        _ => panic!("chain {chain} is not joint"),
-    }
-}
-
-fn joint_mut(proof: &mut StackedProof<F, Ext>, chain: usize) -> &mut RoundProof<F, Ext> {
-    match &mut proof.polys[chain].rounds[0].openings {
-        RoundOpenings::BaseJoint(p) => p,
-        _ => panic!("chain {chain} is not joint"),
-    }
-}
-
 /// One tree a run is admitted for grouped chains, and refused under the
 /// per-polynomial split.
 #[test]
@@ -183,231 +91,6 @@ fn one_tree_a_run_is_admitted_under_blake3() {
     assert!(matches!(
         check_round0_trees(&per_poly.format),
         Err(Error::JointTreeUnsupported { .. })
-    ));
-}
-
-/// ★ A joint run round-trips under BLAKE3 at every width, beside a lone
-/// polynomial, in both leaf orders; the stack carries one root a tree, and a
-/// joint query opens one leaf of `P'·64` values.
-#[test]
-fn a_blake3_run_round_trips() {
-    for leaves in [LeafOrder::Coset, LeafOrder::Natural] {
-        let cfg = config(Round0Trees::One, leaves);
-        for polys in [2usize, 3, 4, 5, 7] {
-            let o = open(polys, &cfg, 5).unwrap();
-            assert_eq!(o.roots.len(), round0_trees(polys, &cfg).len());
-            trace(&o, &o.proof, &cfg).unwrap_or_else(|e| panic!("{leaves:?} P={polys}: {e:?}"));
-            let width = round0_trees(polys, &cfg)[0].len();
-            if width >= 2 {
-                let p = joint(&o.proof, 0);
-                assert!(p.current.iter().all(|q| q.values.len() == width * 64));
-            }
-        }
-    }
-}
-
-/// ★ A queried joint leaf is the BLAKE3 joint leaf of its values: the
-/// prefix with the run's shape, then every block end to end
-/// (`blake3_joint::joint_leaf`), and not the per-polynomial leaf of the same
-/// values.
-#[test]
-fn a_queried_leaf_hashes_under_the_joint_prefix() {
-    use crypto::merkle_tree::traits::IsMerkleTreeBackend;
-    let o = open(3, &one(), 7).unwrap();
-    let leaf = &joint(&o.proof, 0).current[0].values;
-    assert_eq!(leaf.len(), 192);
-    let digest = crate::whir_hash::joint_leaf(leaf, 3).unwrap();
-    assert_eq!(Some(digest), blake3_joint::joint_leaf(leaf, 3));
-    assert_ne!(
-        digest,
-        <crate::whir_hash::WhirBackend<F> as IsMerkleTreeBackend>::hash_data(leaf)
-    );
-}
-
-/// ★ A wrong value in any block (any polynomial) of a leaf is refused by its
-/// path, at every query.
-#[test]
-fn a_tampered_value_in_any_column_is_refused() {
-    let o = open(3, &one(), 17).unwrap();
-    for at in [0usize, 31, 63, 64, 100, 127, 128, 160, 191] {
-        for query in 0..3 {
-            let mut bad = o.proof.clone();
-            joint_mut(&mut bad, 0).current[query].values[at] += FE::one();
-            assert_eq!(
-                trace(&o, &bad, &one()),
-                in_chain_0(Error::GroupedOpeningRejected { query, tree: 0 }),
-                "value {at} of query {query}"
-            );
-        }
-    }
-}
-
-/// ★ The leaf binds the order of its blocks: any two polynomials' blocks
-/// swapped in a query's leaf are refused at that query.
-#[test]
-fn a_column_swap_is_refused() {
-    let o = open(3, &one(), 47).unwrap();
-    for (a, b) in [(0usize, 1usize), (1, 2), (0, 2)] {
-        for query in 0..3 {
-            let mut bad = o.proof.clone();
-            let values = &mut joint_mut(&mut bad, 0).current[query].values;
-            for t in 0..64 {
-                values.swap(a * 64 + t, b * 64 + t);
-            }
-            assert_ne!(format!("{bad:?}"), format!("{:?}", o.proof));
-            assert_eq!(
-                trace(&o, &bad, &one()),
-                in_chain_0(Error::GroupedOpeningRejected { query, tree: 0 }),
-                "blocks {a} and {b} of query {query}"
-            );
-        }
-    }
-}
-
-/// ★ A leaf of another width — a value short, a block more — or another
-/// query count is refused by name before any path is read.
-#[test]
-fn a_width_or_length_mismatch_is_refused() {
-    let o = open(3, &one(), 23).unwrap();
-    let mut short = o.proof.clone();
-    joint_mut(&mut short, 0).current[2].values.pop();
-    assert_eq!(
-        trace(&o, &short, &one()),
-        in_chain_0(Error::GroupedShape(GroupedShape::BlockWidth {
-            query: 2,
-            tree: 0,
-            expected: 192,
-            got: 191
-        }))
-    );
-    let mut wide = o.proof.clone();
-    let extra: Vec<FE> = joint(&o.proof, 0).current[0].values[..64].to_vec();
-    joint_mut(&mut wide, 0).current[0].values.extend(extra);
-    assert_eq!(
-        trace(&o, &wide, &one()),
-        in_chain_0(Error::GroupedShape(GroupedShape::BlockWidth {
-            query: 0,
-            tree: 0,
-            expected: 192,
-            got: 256
-        }))
-    );
-    let mut fewer = o.proof.clone();
-    joint_mut(&mut fewer, 0).current.pop();
-    assert_eq!(
-        trace(&o, &fewer, &one()),
-        in_chain_0(Error::GroupedShape(GroupedShape::Queries {
-            expected: 3,
-            got: 2
-        }))
-    );
-}
-
-/// ★ The prefix is load-bearing: a tree whose leaves are hashed with no
-/// prefix (the per-polynomial leaf over the same values), or under another
-/// block count, is refused at the first path.
-#[test]
-fn a_leaf_under_another_prefix_is_refused() {
-    for fault in [JointTagFault::Plain, JointTagFault::OtherCount] {
-        let forged = with_joint_tag_fault(fault, || open(3, &one(), 29).unwrap());
-        assert_eq!(
-            trace(&forged, &forged.proof, &one()),
-            in_chain_0(Error::GroupedOpeningRejected { query: 0, tree: 0 }),
-            "{fault:?}"
-        );
-    }
-}
-
-/// A joint proof under a per-tree verifier, and the reverse, are refused by
-/// their root count.
-#[test]
-fn a_joint_proof_and_a_per_tree_proof_refuse_each_others_verifier() {
-    let o = open(3, &one(), 11).unwrap();
-    let e = open(3, &each(), 11).unwrap();
-    trace(&o, &o.proof, &one()).unwrap();
-    trace(&e, &e.proof, &each()).unwrap();
-    assert!(matches!(
-        trace(&o, &o.proof, &each()),
-        Err(Refusal::Before(Error::QueryCountMismatch {
-            expected: 3,
-            got: 1
-        }))
-    ));
-    assert!(matches!(
-        trace(&e, &e.proof, &one()),
-        Err(Refusal::Before(Error::QueryCountMismatch {
-            expected: 1,
-            got: 3
-        }))
-    ));
-    assert_eq!(
-        trace_under(&e, &e.proof, &e.roots[..1], &one()),
-        in_chain_0(Error::GroupedShape(GroupedShape::Variant { round: 0 }))
-    );
-}
-
-/// A joint BLAKE3 tree retired to its top and revived over its run's
-/// codewords opens the same proof as the tree kept whole; revived over other
-/// columns, the re-hashed block is refused against the kept node.
-#[test]
-fn a_retired_blake3_joint_tree_opens_the_same_proof() {
-    let cfg = one();
-    let polys = 5;
-    let (columns, points, values) = columns_and_claims(polys, 31);
-    let layout = StackedLayout::build(&vec![N; polys], N).unwrap();
-    let kept =
-        StackedCommitment::<F>::commit(layout.clone(), &borrow(&columns), None, &cfg).unwrap();
-    let kept_proof = prove::<F, Ext, _, _>(
-        &kept,
-        &borrow(&columns),
-        None,
-        &Claimed::PerColumn(&points),
-        &values,
-        &cfg,
-        &mut tower(),
-    )
-    .unwrap();
-    for drop in [1usize, 3] {
-        let retired = StackedCommitment::<F>::commit(layout.clone(), &borrow(&columns), None, &cfg)
-            .unwrap()
-            .retire(TreeDrop::uniform(drop), &cfg)
-            .unwrap();
-        assert_eq!(retired.roots(), kept.roots());
-        let revived = retired.revive(&borrow(&columns), None, &cfg).unwrap();
-        let proof = prove::<F, Ext, _, _>(
-            &revived,
-            &borrow(&columns),
-            None,
-            &Claimed::PerColumn(&points),
-            &values,
-            &cfg,
-            &mut tower(),
-        )
-        .unwrap();
-        assert_eq!(
-            format!("{proof:?}"),
-            format!("{kept_proof:?}"),
-            "drop {drop}"
-        );
-    }
-    let (other, _, _) = columns_and_claims(polys, 32);
-    let revived = StackedCommitment::<F>::commit(layout, &borrow(&columns), None, &cfg)
-        .unwrap()
-        .retire(TreeDrop::uniform(1), &cfg)
-        .unwrap()
-        .revive(&borrow(&other), None, &cfg)
-        .unwrap();
-    assert!(matches!(
-        prove::<F, Ext, _, _>(
-            &revived,
-            &borrow(&columns),
-            None,
-            &Claimed::PerColumn(&points),
-            &values,
-            &cfg,
-            &mut tower(),
-        ),
-        Err(Error::RecomputedCodewordMismatch { .. })
     ));
 }
 

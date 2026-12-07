@@ -118,10 +118,6 @@ pub(super) fn const_rows(program: &LfmProgram) -> usize {
     count_rows(program, |i| matches!(i, super::instr::Instr::Const { .. }))
 }
 
-pub(super) fn hint_rows(program: &LfmProgram) -> usize {
-    count_rows(program, |i| matches!(i, super::instr::Instr::Hint { .. }))
-}
-
 /// The genesis routing constants, pinned by value. Both are ROUTING
 /// thresholds the prover, the verifier and the emitter agree on, not soundness
 /// bounds; they were priced on the old felt-sponge cost form and are fixed.

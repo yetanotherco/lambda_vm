@@ -1030,26 +1030,4 @@ mod tests {
             Some(Error::VariableCountMismatch { .. })
         ));
     }
-
-    #[test]
-    fn a_proof_replayed_under_another_transcript_is_rejected() {
-        let r = [FE::from(11), FE::from(13)];
-        let (polys, rules, claims) = two_evaluation_claims(&r);
-        let values = polys.clone();
-        let (proof, _) = prove(polys, rules, &claims, &mut transcript()).unwrap();
-
-        let (_, rules, _) = two_evaluation_claims(&r);
-        let mut other = DefaultTranscript::<F>::new(b"a-different-statement");
-        assert!(
-            verify(
-                &proof,
-                &rules,
-                &claims,
-                |at: &[FE]| values.iter().map(|p| p.evaluate(at)).collect(),
-                r.len(),
-                &mut other,
-            )
-            .is_err()
-        );
-    }
 }

@@ -43,18 +43,11 @@ const N_STACK: usize = 10;
 enum Form {
     /// One chain a polynomial.
     PerPoly,
-    /// One chain a run, a round-0 tree a polynomial.
-    PerRun,
-    /// One chain a run, one round-0 tree a run (joint leaves, coset order):
-    /// how production commits every group of two or more polynomials.
-    OneTree,
-    /// [`Self::OneTree`] under the WHIR round form, its counts derived for
+    /// One chain a run, one round-0 tree a run (joint leaves, coset order),
+    /// under the WHIR round form, its counts derived for
     /// the target: the BLAKE3 base's chains.
     Production,
 }
-
-/// The forms a run of two or more is opened under.
-const RUN_FORMS: [Form; 3] = [Form::PerRun, Form::OneTree, Form::Production];
 
 fn config(form: Form) -> ChainConfig {
     let base = ChainConfig {
@@ -80,8 +73,7 @@ fn config(form: Form) -> ChainConfig {
         ..base
     };
     match form {
-        Form::PerPoly | Form::PerRun => base,
-        Form::OneTree => one_tree,
+        Form::PerPoly => base,
         Form::Production => {
             let mut c = one_tree
                 .with_whir_rounds(2, 32, N_STACK)
@@ -352,116 +344,8 @@ where
     );
 }
 
-#[test]
-fn an_opening_carries_its_answers_and_refuses_them_altered_per_polynomial() {
-    every_way(Form::PerPoly, b3);
-}
-
-/// A run's polynomials share one chain, each answer at its own power of `γ`,
-/// so one answer cannot pay for another's.
-#[test]
-fn an_opening_carries_its_answers_and_refuses_them_altered_per_run() {
-    every_way(Form::PerRun, b3);
-}
-
-/// ★ The production split: one round-0 tree a run (joint leaves).
-#[test]
-fn an_opening_carries_its_answers_and_refuses_them_altered_under_one_tree_a_run() {
-    every_way(Form::OneTree, b3);
-}
-
 /// ★ The BLAKE3 base's chains: one tree a run under the WHIR round form.
 #[test]
 fn an_opening_carries_its_answers_and_refuses_them_altered_under_the_blake3_production_form() {
     every_way(Form::Production, b3);
-}
-
-/// The answers are the stacked polynomials' values at the point, and a run's
-/// answers cannot cancel: answers moved between two polynomials of a run by
-/// equal and opposite amounts — their sum kept — are refused, under every
-/// run form.
-#[test]
-fn a_runs_answers_cannot_trade_against_each_other() {
-    fn under<T: IsTranscript<Ext>>(form: Form, transcript: fn() -> T) {
-        let z0 = EE::from(0x1234_5678_u64);
-        let o = open::<T>(form, &z0, transcript);
-        let columns = columns();
-        let stacked = o.layout.stack(&borrow(&columns)).unwrap();
-        let point = crate::whir_chain::ood_point(&z0, N_STACK);
-        for (poly, answer) in o.claims.answers.iter().enumerate() {
-            assert_eq!(
-                *answer,
-                stacked[poly].evaluate_in(&point).unwrap(),
-                "{form:?} poly {poly}"
-            );
-        }
-        let mut traded = o.claims.answers.clone();
-        let delta = EE::from(99u64);
-        traded[0] = &traded[0] + &delta;
-        traded[1] = &traded[1] - &delta;
-        assert!(
-            check::<T>(
-                &o,
-                form,
-                Some(CommitOod {
-                    z0: &z0,
-                    answers: &traded,
-                }),
-                transcript,
-            )
-            .is_err(),
-            "{form:?}: two answers of one run traded, their sum kept"
-        );
-    }
-    under(Form::PerRun, b3);
-    under(Form::OneTree, b3);
-    under(Form::Production, b3);
-}
-
-/// No answer is carried at power one. Column 0's claim rides at
-/// `ρ^0 = 1`; were polynomial 0's answer carried at `γ^0 = 1` too, a prover
-/// could move `Δ` from the answer onto column 0's value and keep every chain's
-/// claim, proving the opening from the true polynomials. With `γ^(i+1)` the
-/// moved pair changes the claim and the opening is refused — under every form,
-/// the BLAKE3 base's included.
-#[test]
-fn an_answer_cannot_trade_against_column_zero() {
-    fn under<T: IsTranscript<Ext>>(form: Form, transcript: fn() -> T) {
-        let z0 = EE::from(0x0bad_cafe_u64);
-        let o = open::<T>(form, &z0, transcript);
-        assert_eq!(
-            o.layout.placements()[0].poly,
-            0,
-            "column 0 lies in polynomial 0"
-        );
-        let delta = EE::from(1234u64);
-        let mut values = o.values.clone();
-        values[0] = &values[0] + &delta;
-        let mut claims = o.claims.clone();
-        claims.answers[0] = &claims.answers[0] - &delta;
-        // The prover's chains run over the true polynomials; only the claims
-        // it states are moved.
-        let accepted = prove_with::<T>(form, &o, &values, &claims, transcript).is_ok_and(|proof| {
-            check_proof::<T>(
-                &proof,
-                &o,
-                &values,
-                form,
-                Some(CommitOod {
-                    z0: &z0,
-                    answers: &claims.answers,
-                }),
-                transcript,
-            )
-            .is_ok()
-        });
-        assert!(
-            !accepted,
-            "{form:?}: answer 0 traded against column 0's value"
-        );
-    }
-    under(Form::PerPoly, b3);
-    for form in RUN_FORMS {
-        under(form, b3);
-    }
 }

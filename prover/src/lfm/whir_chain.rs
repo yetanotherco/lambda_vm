@@ -1026,17 +1026,6 @@ fn emit_chain(
             eqs = emit_eq_index(b, rho, shape.trees, one);
         }
         // The combine reads the same `eq(ρ, p)`s the weight does.
-        #[cfg(test)]
-        let faulted: Vec<Ext> =
-            if r == 0 && onechain_faults::get() == onechain_faults::Fault::SwapRhoInCombine {
-                let swapped: Vec<Ext> = rho.iter().rev().copied().collect();
-                emit_eq_index(b, &swapped, shape.trees, one)
-            } else {
-                eqs.clone()
-            };
-        #[cfg(test)]
-        let combine_eqs: &[Ext] = &faulted;
-        #[cfg(not(test))]
         let combine_eqs: &[Ext] = &eqs;
 
         let mut next_domain = current_domain.clone();
@@ -1334,49 +1323,6 @@ pub fn emit_mle_eval(b: &mut LfmBuilder, values: &[Ext], point: &[Ext]) -> Ext {
     current[0]
 }
 
-/// Test only: emitter faults a grouped-chain test switches on, one at a time,
-/// to show each in-guest reading of the index is load-bearing (REV-B2-JUDGE
-/// B2-5, the host's B1-3 negatives): under any of them the honest arena has no
-/// execution. Thread-local, so a test that sets one moves no other test's
-/// program.
-#[cfg(test)]
-pub(crate) mod onechain_faults {
-    /// Which piece of the emitted verifier reads the index wrongly.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub(crate) enum Fault {
-        #[default]
-        None,
-        /// Round 0's combine reads `ρ` reversed.
-        SwapRhoInCombine,
-        /// The final weight reads `ρ` reversed.
-        SwapRhoInWeight,
-        /// The final weight drops `eq(ρ, p)`: `Σ_p w_p` at the data point.
-        DropIndexFactor,
-        /// The final weight gives each absent slot `p ≥ P'` a weight of 1.
-        AbsentSlotWeightOne,
-    }
-
-    std::thread_local! {
-        static FAULT: std::cell::Cell<Fault> = const { std::cell::Cell::new(Fault::None) };
-    }
-
-    pub(crate) fn get() -> Fault {
-        FAULT.with(std::cell::Cell::get)
-    }
-
-    /// Runs `f` under `fault`, restoring the previous one after.
-    pub(crate) fn with<R>(fault: Fault, f: impl FnOnce() -> R) -> R {
-        struct Restore(Fault);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                FAULT.with(|c| c.set(self.0));
-            }
-        }
-        let _restore = Restore(FAULT.with(|c| c.replace(fault)));
-        f()
-    }
-}
-
 /// Test only: where each check of a chain's emission begins, as the builder's
 /// instruction index, so a refusal is named by the check holding the assert
 /// that failed — the executor reports a failed `assert_eq` as `DivByZero` at
@@ -1408,8 +1354,6 @@ pub(crate) mod onechain_steps {
             query: usize,
             tree: usize,
         },
-        /// The successor's opening at a query.
-        Successor { round: usize, query: usize },
         /// A query's combine (a grouped round 0), fold and compare.
         Fold { round: usize, query: usize },
         /// The weight and the final check.

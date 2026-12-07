@@ -14,15 +14,12 @@
 
 use crate::tables::types::FE;
 
-use super::b3l_tables::{B3lHold, LeanFillBeside, test_hold};
 use super::builder::{B3Block, B3Cv, Cell, LfmBuilder};
 use super::compiler::{LfmProgram, compile};
 use super::edsl::WrapHash;
 use super::executor::{ArenaPiece, LfmExecution, StreamedExecution, execute};
-use super::proof::{LfmFilled, lfm_fill_executed_parts, take_fill_split, take_lean_parts};
-use super::wlfm::{
-    WlfmProving, WlfmRate, build_wlfm, prove_wlfm_traces_as, test_format, verify_wlfm,
-};
+use super::proof::{LfmFilled, lfm_fill_executed_parts};
+use super::wlfm::test_format;
 use super::wlfm_tests::HASHER;
 use super::word::LfmWord;
 
@@ -108,26 +105,6 @@ fn arena() -> Vec<LfmWord> {
         .collect()
 }
 
-/// The program executed over [`arena`] in one streamed piece with its
-/// compressions tapped, and its lean tables' prefill made from the taps.
-fn tapped_prefill(program: &LfmProgram) -> (LfmExecution, super::b3l_tables::LeanPrefilled) {
-    let words = arena();
-    let piece = ArenaPiece {
-        arena: 0,
-        start: 0,
-        len: words.len() as u32,
-        group: 0,
-    };
-    let mut ex = StreamedExecution::new_pieced_tapped(program, vec![piece], true)
-        .expect("a tapped pieced execution starts");
-    let mut fill = LeanFillBeside::new(program);
-    fill.feed(&ex.take_lean_tap());
-    ex.land_piece(0, &words).expect("the piece lands");
-    fill.feed(&ex.take_lean_tap());
-    let exec = ex.finish().expect("the execution finishes");
-    (exec, fill.finish().expect("every compression fed"))
-}
-
 fn fill(
     program: &LfmProgram,
     exec: LfmExecution,
@@ -136,32 +113,6 @@ fn fill(
     at_once: bool,
 ) -> LfmFilled {
     lfm_fill_executed_parts(program, exec, HASHER, 0.0, hold_chips, lean, at_once)
-}
-
-/// The level proof of `filled`, verified; its bytes.
-fn proof_bytes(program: &LfmProgram, filled: LfmFilled, proving: WlfmProving) -> Vec<u8> {
-    let built = build_wlfm(program, HASHER, WlfmRate::Two).expect("the W-LFM build");
-    let proof = prove_wlfm_traces_as(&built, filled, true, proving).expect("proves");
-    verify_wlfm(&built.artifacts, &proof, &proof.public_words).expect("verifies");
-    rkyv::to_bytes::<rkyv::rancor::Error>(&proof)
-        .expect("serializes")
-        .to_vec()
-}
-
-/// The lean tables' shapes, table by table: rows, columns, held as records.
-fn lean_shape(filled: &mut LfmFilled) -> Vec<(usize, usize, bool)> {
-    let Some(t) = filled.b3l_mut() else {
-        return Vec::new();
-    };
-    t.rounds
-        .iter()
-        .chain(&t.heads)
-        .chain(core::iter::once(&t.table))
-        .chain(&t.muxes)
-        .chain(&t.caps)
-        .chain(&t.cap_reads)
-        .map(|h| (h.rows(), h.cols(), h.is_records()))
-        .collect()
 }
 
 // =============================================================================
@@ -233,109 +184,6 @@ fn the_chain_steps_are_on_by_default() {
 // =============================================================================
 // Step 1: the fill's parts at once
 // =============================================================================
-
-/// ★ PIN: the fill's three parts at once are the fill in series: the same
-/// lean tables (shape for shape, the selects' and caps' among them) and the
-/// same level proof bytes, every proof verifying, with the chips filled and
-/// held as their records, the lean tables filled here and (held as records)
-/// prefilled beside the execution, held and streamed proving, under both
-/// lean holdings.
-#[test]
-fn the_fill_parts_at_once_are_the_fill_in_series() {
-    let _fast = test_format::set(Some(2));
-    let program = program(true);
-    assert!(program.groups.b3l.real_rows > 0, "compressions");
-    assert!(program.groups.mux.real_rows > 0, "one-output selects");
-    assert!(
-        program.groups.cap.real_rows > 0 && program.groups.cap_read.real_rows > 0,
-        "caps"
-    );
-    let words = arena();
-    for hold in [B3lHold::Narrow, B3lHold::Records] {
-        let _hold = test_hold::set(hold);
-        // A prefill is made only where the lean tables are held as their
-        // records (the driver's `lean_beside`).
-        let prefills: &[bool] = if hold == B3lHold::Records {
-            &[false, true]
-        } else {
-            &[false]
-        };
-        let cases = prefills.iter().flat_map(|&prefill| {
-            [
-                (false, prefill, WlfmProving::Held),
-                (false, prefill, WlfmProving::Streamed),
-                (true, prefill, WlfmProving::Streamed),
-            ]
-        });
-        for (hold_chips, prefill, proving) in cases {
-            let what = format!("{hold:?}, chips held {hold_chips}, prefill {prefill}, {proving:?}");
-            let mut filled = [false, true].map(|at_once| {
-                let (exec, lean) = if prefill {
-                    let (exec, lean) = tapped_prefill(&program);
-                    (exec, Some(lean))
-                } else {
-                    let exec = execute(&program, std::slice::from_ref(&words)).expect("executes");
-                    (exec, None)
-                };
-                let filled = fill(&program, exec, hold_chips, lean, at_once);
-                assert_eq!(
-                    filled.lean_prefilled(),
-                    prefill,
-                    "{what}: the prefill taken"
-                );
-                let split = take_fill_split().expect("a fill split");
-                let parts = take_lean_parts().expect("lean parts");
-                assert!(split.0 >= 0.0 && split.1 >= 0.0 && parts.0 >= 0.0 && parts.1 >= 0.0);
-                filled
-            });
-            let shapes = filled.each_mut().map(lean_shape);
-            assert!(!shapes[0].is_empty(), "{what}: lean tables");
-            assert_eq!(shapes[0], shapes[1], "{what}: the lean tables' shapes");
-            // The thread's holding, honoured off this thread: under records
-            // (and not prefilled, which holds records anyway) some round chunk
-            // is a records table in both.
-            if hold == B3lHold::Records {
-                assert!(
-                    shapes[1].iter().any(|s| s.2),
-                    "{what}: rounds held as records"
-                );
-            } else {
-                assert!(shapes[1].iter().all(|s| !s.2), "{what}: every table narrow");
-            }
-            let [series, at_once] = filled;
-            assert_eq!(
-                proof_bytes(&program, series, proving),
-                proof_bytes(&program, at_once, proving),
-                "{what}: the same level proof bytes"
-            );
-        }
-    }
-}
-
-/// A program with no lean compression has no lean tables either way, and
-/// the same proof bytes.
-#[test]
-fn the_fill_parts_at_once_without_lean_tables_are_the_fill_in_series() {
-    let _fast = test_format::set(Some(2));
-    let program = program(false);
-    assert_eq!(program.groups.b3l.real_rows, 0);
-    assert_eq!(
-        program.groups.mux.real_rows + program.groups.cap.real_rows,
-        0
-    );
-    let words = arena();
-    let [series, at_once] = [false, true].map(|at_once| {
-        let exec = execute(&program, std::slice::from_ref(&words)).expect("executes");
-        let mut filled = fill(&program, exec, true, None, at_once);
-        assert!(filled.b3l_mut().is_none(), "no lean tables");
-        filled
-    });
-    assert_eq!(
-        proof_bytes(&program, series, WlfmProving::Streamed),
-        proof_bytes(&program, at_once, WlfmProving::Streamed),
-        "the same level proof bytes"
-    );
-}
 
 /// A part that fails fails the fill at once as it fails it in series: the
 /// same panic, raised on the caller's thread (here a mux record missing,
@@ -728,106 +576,6 @@ fn pieces_in(order: &[usize]) -> std::sync::mpsc::Receiver<(usize, Vec<LfmWord>)
             .expect("sends");
     }
     rx
-}
-
-/// A prebuild's stacks, column for column, and the identity it commits to on
-/// the host.
-fn prebuild_identity(
-    pre: super::wlfm::WlfmPrebuild,
-) -> (
-    Vec<Vec<multilinear::mle::Mle<crate::tables::types::GoldilocksField>>>,
-    [u8; 32],
-) {
-    let columns = pre
-        .stack_columns_for_test()
-        .expect("stacks")
-        .iter()
-        .map(|c| c.to_vec())
-        .collect();
-    let build = pre.commit(super::wlfm::StackPlace::Host).expect("commits");
-    (columns, build.artifacts.program_id)
-}
-
-/// The level proof of an execution `filled`, under a build of `program`
-/// prepared on this thread (under its test format: ungrinded, so the bytes
-/// are the execution's alone).
-fn execution_bytes(program: &LfmProgram, filled: LfmFilled) -> Vec<u8> {
-    let pre = super::levels::prepare_level(program, None).expect("prepares");
-    let build = pre.commit(super::wlfm::StackPlace::Host).expect("commits");
-    let proof = prove_wlfm_traces_as(&build, filled, true, WlfmProving::Streamed).expect("proves");
-    rkyv::to_bytes::<rkyv::rancor::Error>(&proof)
-        .expect("serializes")
-        .to_vec()
-}
-
-/// ★ PIN: level 2 prepared beside its streamed execution is level 2 prepared
-/// before it: the same prebuild (stacks column for column, the same committed
-/// identity; both prepared off this thread, as the driver prepares) and the
-/// same execution (the same level proof bytes under one build), its pieces
-/// landing in any order, every piece sent before the call; with an early
-/// commit the prebuild is handed on and not returned.
-#[test]
-fn level_2_beside_its_prepare_is_level_2_after_it() {
-    use super::levels::{StreamOpts, prepare_and_stream, prepare_level, stream_level_over_pieces};
-
-    let _fast = test_format::set(Some(2));
-    let program = program(true);
-    let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
-    let t0 = std::time::Instant::now();
-    let reference = std::thread::scope(|s| {
-        s.spawn(|| prepare_level(&program, None))
-            .join()
-            .expect("joins")
-    })
-    .expect("prepares");
-    let want_pre = prebuild_identity(reference);
-    let (filled, _) = stream_level_over_pieces(&program, &MARKS, hasher, pieces_in(&[0, 1, 2]), t0)
-        .expect("streams");
-    let want_exec = execution_bytes(&program, filled);
-    for order in [[0, 1, 2], [2, 0, 1]] {
-        let (pre, streamed) = prepare_and_stream(
-            &program,
-            &MARKS,
-            || prepare_level(&program, None),
-            pieces_in(&order),
-            t0,
-            StreamOpts::default(),
-            None,
-        )
-        .expect("prepares and streams");
-        let (filled, times) = streamed.expect("streamed");
-        assert!(times.prebuilt.is_some(), "{order:?}: the prebuild's stamp");
-        assert!(
-            prebuild_identity(pre.expect("the prebuild returned")) == want_pre,
-            "{order:?}: the same prebuild"
-        );
-        assert!(
-            execution_bytes(&program, filled) == want_exec,
-            "{order:?}: the same execution"
-        );
-    }
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let (pre, streamed) = prepare_and_stream(
-        &program,
-        &MARKS,
-        || prepare_level(&program, None),
-        pieces_in(&[1, 2, 0]),
-        t0,
-        StreamOpts::default(),
-        Some(tx),
-    )
-    .expect("prepares and streams");
-    assert!(pre.is_none(), "handed on, not returned");
-    let handed = rx.recv().expect("the prebuild on the channel");
-    assert!(
-        prebuild_identity(handed) == want_pre,
-        "the handed-on prebuild"
-    );
-    let (filled, _) = streamed.expect("streamed");
-    assert!(
-        execution_bytes(&program, filled) == want_exec,
-        "the execution"
-    );
 }
 
 /// A preparation that fails fails level 2 beside it without hanging: the

@@ -2426,22 +2426,6 @@ pub(super) fn prepare_and_stream(
     })
 }
 
-/// `program`'s execution over one arena cut at `marks` (each piece's end:
-/// the front is piece 0, a child's group `g` is piece `g + 1`), each piece
-/// landed as `pieces` hands it on, in any order, and filled once the last has
-/// landed: [`super::wlfm::execute_and_fill`]'s traces over the
-/// pieces joined. The channel closing before every piece came refuses.
-#[cfg(test)]
-pub(super) fn stream_level_over_pieces(
-    program: &LfmProgram,
-    marks: &[u32],
-    hasher: super::HasherKind,
-    pieces: mpsc::Receiver<(usize, Vec<LfmWord>)>,
-    t0: std::time::Instant,
-) -> Result<(super::proof::LfmFilled, NextStream), String> {
-    stream_level_over_pieces_parts(program, marks, hasher, pieces, t0, StreamOpts::default())
-}
-
 /// [`stream_level_over_pieces`] with its fill's parts at once and its waves
 /// in program order as `opts` says ([`fill_parts`], [`waves_in_order`]).
 fn stream_level_over_pieces_parts(

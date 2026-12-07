@@ -255,9 +255,6 @@ pub struct B3lAirs {
 
 impl B3lAirs {
     pub fn new(shape: &B3lShape, options: &ProofOptions) -> Self {
-        #[cfg(test)]
-        let (rounds, heads) = test_drops::get();
-        #[cfg(not(test))]
         let (rounds, heads) = (RoundConstraints::default(), HeadConstraints::default());
         Self::with_constraints(shape, options, rounds, heads)
     }
@@ -798,15 +795,6 @@ pub fn b3l_prep_groups(program: &LfmProgram) -> Vec<ColumnGroup> {
 /// The cap tables' constraint set and whether their node read is dropped:
 /// today's, or a test's mutant.
 fn cap_mutant() -> (CapConstraints, bool) {
-    #[cfg(test)]
-    if let Some(m) = test_cap::get() {
-        return (
-            CapConstraints {
-                drop_real_gate: m.drop_real_gate,
-            },
-            m.drop_node_read,
-        );
-    }
     (CapConstraints::default(), false)
 }
 
@@ -909,10 +897,6 @@ pub fn build_cap_tables(
 
 /// The mux tables' constraint set: today's, or a test's mutant.
 fn mux_constraints() -> MuxConstraints {
-    #[cfg(test)]
-    if let Some(c) = test_mux::get() {
-        return c;
-    }
     MuxConstraints::default()
 }
 
@@ -1803,97 +1787,5 @@ pub(crate) mod test_hold {
 
     pub(super) fn get() -> Option<B3lHold> {
         HOLD.with(Cell::get)
-    }
-}
-
-/// Thread-local constraint overrides used by rejection tests. The guard restores the prior sets on
-/// drop.
-#[cfg(test)]
-pub(crate) mod test_mux {
-    use std::cell::Cell;
-
-    use super::MuxConstraints;
-
-    thread_local! {
-        static MUX: Cell<Option<MuxConstraints>> = const { Cell::new(None) };
-    }
-
-    pub(crate) struct Override(Option<MuxConstraints>);
-
-    impl Drop for Override {
-        fn drop(&mut self) {
-            MUX.with(|c| c.set(self.0));
-        }
-    }
-
-    pub(crate) fn set(constraints: MuxConstraints) -> Override {
-        Override(MUX.with(|c| c.replace(Some(constraints))))
-    }
-
-    pub(super) fn get() -> Option<MuxConstraints> {
-        MUX.with(Cell::get)
-    }
-}
-
-/// A TEST-ONLY mutant of the cap tables (their padding gate, or their node
-/// read, dropped), per thread, restored when the guard drops; it reaches
-/// prover and verifier alike.
-#[cfg(test)]
-pub(crate) mod test_cap {
-    use std::cell::Cell;
-
-    #[derive(Clone, Copy, Debug, Default)]
-    pub(crate) struct CapMutant {
-        pub(crate) drop_real_gate: bool,
-        pub(crate) drop_node_read: bool,
-    }
-
-    thread_local! {
-        static CAP: Cell<Option<CapMutant>> = const { Cell::new(None) };
-    }
-
-    pub(crate) struct Override(Option<CapMutant>);
-
-    impl Drop for Override {
-        fn drop(&mut self) {
-            CAP.with(|c| c.set(self.0));
-        }
-    }
-
-    pub(crate) fn set(mutant: CapMutant) -> Override {
-        Override(CAP.with(|c| c.replace(Some(mutant))))
-    }
-
-    pub(super) fn get() -> Option<CapMutant> {
-        CAP.with(Cell::get)
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod test_drops {
-    use std::cell::Cell;
-
-    use super::{HeadConstraints, RoundConstraints};
-
-    thread_local! {
-        static DROPS: Cell<(RoundConstraints, HeadConstraints)> =
-            Cell::new((RoundConstraints::default(), HeadConstraints::default()));
-    }
-
-    /// The override, restored when dropped.
-    pub(crate) struct Override((RoundConstraints, HeadConstraints));
-
-    impl Drop for Override {
-        fn drop(&mut self) {
-            DROPS.with(|c| c.set(self.0));
-        }
-    }
-
-    pub(crate) fn set(rounds: RoundConstraints, heads: HeadConstraints) -> Override {
-        Override(DROPS.with(|c| c.replace((rounds, heads))))
-    }
-
-    pub(super) fn get() -> (RoundConstraints, HeadConstraints) {
-        DROPS.with(Cell::get)
     }
 }

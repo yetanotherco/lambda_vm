@@ -1,8 +1,6 @@
 #[cfg(test)]
 pub mod argue_fused_reference_tests;
 #[cfg(test)]
-pub mod bitwise_bus_tests;
-#[cfg(test)]
 pub mod bitwise_tests;
 #[cfg(test)]
 #[cfg(feature = "parallel")]

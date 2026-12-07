@@ -529,11 +529,6 @@ fn step(
                 } else {
                     FE::zero()
                 };
-                // A test's forged output for this cell, written in place of the
-                // computed one (and of its error); never in a production build.
-                #[cfg(test)]
-                let forged = test_alu::forged(*out);
-                #[cfg(not(test))]
                 let forged: Option<FE> = None;
                 let ov = match (forged, op) {
                     (Some(v), _) => v,
@@ -2183,82 +2178,7 @@ pub fn locate_addr(program: &LfmProgram, addr: u64) -> String {
 /// a program decides rests on it.
 #[inline]
 fn zero_over_zero() -> FE {
-    #[cfg(test)]
-    if let Some(v) = test_alu::zero_over_zero_value() {
-        return v;
-    }
     FE::one()
-}
-
-/// TEST-ONLY witness choices for `LFM_BALU` rows, per thread, restored when
-/// the guard drops. They reach the executor's own arm, so the records,
-/// memory and every later instruction follow the chosen value: a coherent
-/// witness whose only possible violation is the chosen row's own constraint.
-/// The serial schedule ([`execute_serial`]) runs every instruction on the
-/// calling thread, which is the one that sees them.
-#[cfg(test)]
-pub(crate) mod test_alu {
-    use std::cell::{Cell, RefCell};
-
-    use crate::tables::types::FE;
-
-    use super::Addr;
-
-    std::thread_local! {
-        static ZERO_OVER_ZERO: Cell<Option<FE>> = const { Cell::new(None) };
-        static FORGED: RefCell<Vec<(u64, FE)>> = const { RefCell::new(Vec::new()) };
-    }
-
-    /// Restores the previous choices when dropped.
-    pub(crate) struct Guard {
-        zero_over_zero: Option<FE>,
-        forged: Vec<(u64, FE)>,
-    }
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            ZERO_OVER_ZERO.with(|c| c.set(self.zero_over_zero));
-            FORGED.with(|f| *f.borrow_mut() = std::mem::take(&mut self.forged));
-        }
-    }
-
-    fn guard() -> Guard {
-        Guard {
-            zero_over_zero: ZERO_OVER_ZERO.with(Cell::get),
-            forged: FORGED.with(|f| f.borrow().clone()),
-        }
-    }
-
-    /// Every base `0 / 0` writes `v` instead of `1` until the guard drops: an
-    /// honest witness, since the division constraint holds for any quotient
-    /// there.
-    pub(crate) fn zero_over_zero(v: FE) -> Guard {
-        let g = guard();
-        ZERO_OVER_ZERO.with(|c| c.set(Some(v)));
-        g
-    }
-
-    /// The base ALU rows writing these cells write these values instead,
-    /// whatever their inputs (a division by zero included), until the guard
-    /// drops: a forged witness.
-    pub(crate) fn forge(cells: &[(Addr, FE)]) -> Guard {
-        let g = guard();
-        FORGED.with(|f| *f.borrow_mut() = cells.iter().map(|(a, v)| (a.0, *v)).collect());
-        g
-    }
-
-    pub(super) fn zero_over_zero_value() -> Option<FE> {
-        ZERO_OVER_ZERO.with(Cell::get)
-    }
-
-    pub(super) fn forged(out: Addr) -> Option<FE> {
-        FORGED.with(|f| {
-            f.borrow()
-                .iter()
-                .find(|(a, _)| *a == out.0)
-                .map(|(_, v)| *v)
-        })
-    }
 }
 
 /// A test's record of what each level's share of each wave ran, in the order

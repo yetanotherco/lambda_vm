@@ -284,10 +284,6 @@ pub fn lfm_cell_counts(program: &super::compiler::LfmProgram) -> (u64, u64) {
 /// `LFM_BALU`'s constraint set: today's, or a test's mutant
 /// (`balu::test_mutant`).
 fn balu_constraints() -> balu::BaluConstraints {
-    #[cfg(test)]
-    if let Some(c) = balu::test_mutant::get() {
-        return c;
-    }
     balu::BaluConstraints::default()
 }
 

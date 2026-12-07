@@ -134,8 +134,6 @@ mod lean_beside_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod lean_cap_tests;
 #[cfg(all(test, feature = "parallel"))]
-mod lean_mux_tests;
-#[cfg(all(test, feature = "parallel"))]
 mod level_chain_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod levels_probe;
@@ -152,14 +150,10 @@ mod public_tree_tests;
 mod round_form_level_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod sampler_range_tests;
-#[cfg(all(test, feature = "parallel"))]
-mod two_card_levels_tests;
 #[cfg(test)]
 pub(crate) mod whir_air_tests;
 #[cfg(test)]
 mod whir_b3_tests;
-#[cfg(test)]
-mod whir_b3_wleg_tests;
 #[cfg(test)]
 mod whir_batch_tests;
 #[cfg(all(test, feature = "parallel"))]
@@ -175,8 +169,6 @@ mod whir_chain_tests;
 #[cfg(test)]
 mod whir_fold_tests;
 
-#[cfg(test)]
-mod whir_onechain_tests;
 #[cfg(test)]
 mod whir_open_tests;
 

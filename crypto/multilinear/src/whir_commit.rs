@@ -764,20 +764,10 @@ where
         }
         let num_leaves = 1usize << (log_domain_size - log_folding);
         let block = 1usize << log_folding;
-        #[cfg(test)]
-        let fault = joint_tag_fault::get();
         let hash_leaf = |buffer: &mut Vec<FieldElement<F>>, j: usize| {
             buffer.clear();
             for codeword in std::iter::once(&first).chain(&others) {
                 buffer.extend((0..block).map(|t| codeword[j + t * num_leaves].clone()));
-            }
-            #[cfg(test)]
-            match fault {
-                joint_tag_fault::Fault::None => {}
-                joint_tag_fault::Fault::Plain => return Some(Backend::<F>::hash_data(buffer)),
-                joint_tag_fault::Fault::OtherCount => {
-                    return crate::whir_hash::joint_leaf(buffer, blocks + 1);
-                }
             }
             crate::whir_hash::joint_leaf(buffer, blocks)
         };
@@ -2042,43 +2032,6 @@ where
     match crate::whir_hash::joint_leaf(&opening.values, blocks) {
         Some(leaf) => check.verify::<Backend<F>>(siblings, index, leaf),
         None => false,
-    }
-}
-
-/// Test only: a joint tree whose leaves a test hashes under the wrong tag, to
-/// show the verifier's joint tag is load-bearing. Read once on the committing
-/// thread, so a test that sets it moves no other test's tree.
-#[cfg(test)]
-pub(crate) mod joint_tag_fault {
-    /// Which wrong tag the committed leaves carry.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub(crate) enum Fault {
-        #[default]
-        None,
-        /// The plain leaf's tag: no block count.
-        Plain,
-        /// One block more than the leaf holds.
-        OtherCount,
-    }
-
-    std::thread_local! {
-        static FAULT: std::cell::Cell<Fault> = const { std::cell::Cell::new(Fault::None) };
-    }
-
-    pub(crate) fn get() -> Fault {
-        FAULT.with(std::cell::Cell::get)
-    }
-
-    /// Runs `f` under `fault`, restoring the previous one after.
-    pub(crate) fn with<R>(fault: Fault, f: impl FnOnce() -> R) -> R {
-        struct Restore(Fault);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                FAULT.with(|c| c.set(self.0));
-            }
-        }
-        let _restore = Restore(FAULT.with(|c| c.replace(fault)));
-        f()
     }
 }
 

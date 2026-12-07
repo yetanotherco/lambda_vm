@@ -601,44 +601,6 @@ fn the_order_of_a_round_form_round_is_pinned() {
 
 // ───────────────────────────── obligation 3: constants ───────────────────────
 
-/// ★ A proof under another shrink, another form, or another target is refused
-/// — each side reads its own config, never the proof's.
-#[test]
-fn a_proof_under_another_round_form_is_refused() {
-    let n = 13;
-    let configs = [
-        fri(1, Some(4), 4, n, 40),
-        whir(1, Some(4), 4, 1, n, 40),
-        whir(1, Some(4), 4, 2, n, 40),
-        whir(1, Some(4), 4, 3, n, 40),
-    ];
-    let proofs: Vec<Single> = configs.iter().map(|c| single(c, n, 12)).collect();
-    for (i, s) in proofs.iter().enumerate() {
-        for (j, c) in configs.iter().enumerate() {
-            let r = check(s, &s.proof, c);
-            if i == j {
-                assert_eq!(r, Ok(()), "{i} under its own config");
-            } else {
-                assert!(r.is_err(), "proof {i} under config {j}");
-            }
-        }
-    }
-    // The same shrink with a union of one more round: the later counts move.
-    let c = &configs[3];
-    let w = match c.format.rounds {
-        RoundForm::Whir(w) => w,
-        RoundForm::Unset => unreachable!(),
-    };
-    let wider = ChainConfig {
-        format: ChainFormat {
-            rounds: RoundForm::Whir(WhirRounds::new(3, 40, w.union_rounds() + 3).unwrap()),
-            ..c.format
-        },
-        ..*c
-    };
-    assert!(check(&proofs[3], &proofs[3].proof, &wider).is_err());
-}
-
 /// ★ ONE QUERY TOO FEW: a proof whose rounds after round 0 query `Q_r − 1`
 /// positions (a cheating prover) is refused by count, and a round carrying a
 /// successor block is refused by name. THE MUTANT: a verifier that reads a

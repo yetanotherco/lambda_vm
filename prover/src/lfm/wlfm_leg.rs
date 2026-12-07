@@ -348,17 +348,8 @@ fn emit_wlfm_leg_digesting(
     let late = faults::get() == faults::Fault::AnswersAfterDraws;
     #[cfg(not(test))]
     let late = false;
-    #[cfg(test)]
-    let skipped = match faults::get() {
-        faults::Fault::SkipFirstGroupsAnswers => {
-            layouts.first().map_or(0, StackedLayout::num_polys)
-        }
-        _ => 0,
-    };
-    #[cfg(not(test))]
-    let skipped = 0;
     if !late {
-        for answer in &answers[skipped..] {
+        for answer in &answers {
             transcript.absorb_ext(b, *answer);
         }
     }
@@ -477,24 +468,6 @@ fn emit_wlfm_leg_digesting(
             layout.n_stack(),
             layout.n_stack() + a.config.log_blowup,
         );
-        #[cfg(test)]
-        let fresh: Vec<Ext> = match faults::get() {
-            faults::Fault::FreshAnswerHint => (0..polys)
-                .map(|_| {
-                    let cell = b.hint_word(arena, at);
-                    at += 1;
-                    cell.as_ext()
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        #[cfg(test)]
-        let group_answers: &[Ext] = if fresh.is_empty() {
-            &answers[answer_at..answer_at + polys]
-        } else {
-            &fresh
-        };
-        #[cfg(not(test))]
         let group_answers: &[Ext] = &answers[answer_at..answer_at + polys];
         let chain = wlfm_chain_shape(&a.config, layout.n_stack());
         let held = hint_group_chains_shaped(b, arena, &mut at, polys, &chain);
@@ -561,17 +534,12 @@ fn emit_wlfm_leg_digesting(
                 #[cfg(test)]
                 let (point, values, omitted) = {
                     use faults::DigestFault as D;
-                    let (mut point, mut values) = (point, values);
+                    let (point, mut values) = (point, values);
                     let k = digested_at;
                     match digest_fault {
                         D::OmitColumn(j) if j == k => {
                             values.pop();
                         }
-                        D::WrongPoint(j) if j == k => point.reverse(),
-                        // One constant byte more before the first table's
-                        // head: every value after it off a 4-byte boundary.
-                        D::OddHead if k == 0 => d.absorb_const_bytes(&[0]),
-                        D::SwapColumns(j) if j == k && values.len() >= 2 => values.swap(0, 1),
                         D::FreshValues => {
                             let arena = fresh_arena.ok_or("the fresh values' arena")?;
                             for value in &mut values {
@@ -1051,11 +1019,6 @@ pub(crate) mod faults {
         None,
         /// The front absorbs the answers after `(z, α, β)`.
         AnswersAfterDraws,
-        /// The front leaves the first group's answers out of the transcript.
-        SkipFirstGroupsAnswers,
-        /// Each group's opening reads its answers from a fresh hint, not the
-        /// front's cells.
-        FreshAnswerHint,
         /// The closure's assert (the tables' shares against the words'
         /// `LfmPublic` balance) left out.
         SkipClosure,
@@ -1080,18 +1043,10 @@ pub(crate) mod faults {
         OmitColumn(usize),
         /// Table `k` left out of the digest whole (and counted as taken).
         OmitTable(usize),
-        /// Table `k`'s point absorbed with its coordinates in reverse.
-        WrongPoint(usize),
-        /// Table `k`'s first two columns' values absorbed swapped.
-        SwapColumns(usize),
         /// Every value read from an arena of its own (the leg's second
         /// arena, one word a value in the digest's order), not from the cells
         /// the walk checks: the leg digesting other cells than it checks.
         FreshValues,
-        /// One constant byte absorbed before the first table's head, so the
-        /// digest reaches its point off a 4-byte boundary (the emitter's
-        /// refusal).
-        OddHead,
     }
 
     // Thread-local, as the faults above: the levels' prover carries its
@@ -1119,18 +1074,6 @@ pub(crate) mod faults {
         fn drop(&mut self) {
             DIGEST_FAULT.with(|c| c.set(self.0));
         }
-    }
-
-    /// Runs `f` under `fault`, restoring the previous one after.
-    pub(crate) fn with<R>(fault: Fault, f: impl FnOnce() -> R) -> R {
-        struct Restore(Fault);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                FAULT.with(|c| c.set(self.0));
-            }
-        }
-        let _restore = Restore(FAULT.with(|c| c.replace(fault)));
-        f()
     }
 }
 

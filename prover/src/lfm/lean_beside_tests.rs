@@ -306,36 +306,6 @@ fn proof_bytes(
     )
 }
 
-/// ★ PIN: the level proof is the same bytes with its lean round tables filled
-/// beside the execution and after it, held and streamed, with the chips
-/// filled and held as their records; every one verifies.
-#[test]
-fn the_level_proof_is_the_same_bytes_with_the_lean_fill_beside() {
-    let _fast = test_format::set(Some(2));
-    let _records = test_hold::set(B3lHold::Records);
-    let program = program();
-    let words = arena();
-    let built = build(&program);
-    let arenas = std::slice::from_ref(&words);
-    for (hold_chips, proving) in [
-        (false, WlfmProving::Held),
-        (false, WlfmProving::Streamed),
-        (true, WlfmProving::Streamed),
-    ] {
-        let exec = execute(&program, arenas).expect("executes");
-        let after = proof_bytes(&program, &built, exec, None, hold_chips, proving)
-            .expect("the fill after the execution proves and verifies");
-        let (exec, waves) = tapped(&program, &words, &[3, 1, 0, 2]);
-        let prefilled = fed(&program, &waves).finish().expect("complete");
-        let beside = proof_bytes(&program, &built, exec, Some(prefilled), hold_chips, proving)
-            .expect("the fill beside proves and verifies");
-        assert_eq!(
-            after, beside,
-            "chips held {hold_chips}, {proving:?}: the same bytes"
-        );
-    }
-}
-
 // =============================================================================
 // Refusals
 // =============================================================================

@@ -315,15 +315,6 @@ pub(crate) fn combine_weights<N: IsField>(
     rho: &[FieldElement<N>],
     trees: usize,
 ) -> Vec<FieldElement<N>> {
-    #[cfg(test)]
-    if crate::whir_chain::grouped_faults::get()
-        == crate::whir_chain::grouped_faults::Fault::SwapRhoInCombine
-    {
-        let swapped: Vec<FieldElement<N>> = rho.iter().rev().cloned().collect();
-        return (0..trees)
-            .map(|p| crate::whir_chain::eq_index(&swapped, p))
-            .collect();
-    }
     (0..trees)
         .map(|p| crate::whir_chain::eq_index(rho, p))
         .collect()
