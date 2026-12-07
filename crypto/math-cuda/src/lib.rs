@@ -54,7 +54,6 @@ pub mod blake3;
 pub mod blake3_whir;
 pub mod card_rows;
 pub mod columns;
-pub mod constraint_interp;
 pub mod deep;
 pub mod deep_inv;
 pub mod device;

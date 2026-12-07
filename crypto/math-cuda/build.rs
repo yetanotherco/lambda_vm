@@ -199,12 +199,6 @@ fn main() {
     compile_kernel("fri.cu", "fri.cubin", have_nvcc, &[]);
     compile_kernel("inverse.cu", "inverse.cubin", have_nvcc, &[]);
     compile_kernel("logup.cu", "logup.cubin", have_nvcc, &[]);
-    compile_kernel(
-        "constraint_interp.cu",
-        "constraint_interp.cubin",
-        have_nvcc,
-        &[],
-    );
     // The BLAKE3 kernels' round count is a compile-time knob with the same
     // polarity as the host tree's `blake3-6round` feature: 7 rounds (standard
     // BLAKE3) unless the feature selects the 6-round variant. The `.cu` defaults

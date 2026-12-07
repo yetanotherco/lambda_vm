@@ -192,8 +192,6 @@ const DEEP_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/deep.cubin")
 const FRI_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fri.cubin"));
 const INVERSE_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/inverse.cubin"));
 const LOGUP_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/logup.cubin"));
-const CONSTRAINT_INTERP_CUBIN: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/constraint_interp.cubin"));
 const BLAKE3_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blake3.cubin"));
 const SUMCHECK_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sumcheck.cubin"));
 const WHIR_FOLD_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/whir_fold.cubin"));
@@ -462,12 +460,6 @@ pub struct Backend {
     /// encoded from its bound message, `whir::encode_successor`).
     pub ext3_limb_gather: CudaFunction,
     pub ext3_limb_scatter: CudaFunction,
-
-    // constraint_interp.cubin
-    pub constraint_interp_kernel: CudaFunction,
-    pub constraint_composition_kernel: CudaFunction,
-    pub decompose_d2_kernel: CudaFunction,
-    pub comp_h_to_slabs_kernel: CudaFunction,
 
     // Twiddle caches keyed by log_n.
     fwd_twiddles: Mutex<Vec<Option<Arc<CudaSlice<u64>>>>>,
@@ -1156,8 +1148,6 @@ impl Backend {
         let fri = ctx.load_module(Ptx::from_binary(FRI_CUBIN.to_vec()))?;
         let inverse = ctx.load_module(Ptx::from_binary(INVERSE_CUBIN.to_vec()))?;
         let logup = ctx.load_module(Ptx::from_binary(LOGUP_CUBIN.to_vec()))?;
-        let constraint_interp =
-            ctx.load_module(Ptx::from_binary(CONSTRAINT_INTERP_CUBIN.to_vec()))?;
         let blake3 = ctx.load_module(Ptx::from_binary(BLAKE3_CUBIN.to_vec()))?;
         let sumcheck = ctx.load_module(Ptx::from_binary(SUMCHECK_CUBIN.to_vec()))?;
         let whir_fold = ctx.load_module(Ptx::from_binary(WHIR_FOLD_CUBIN.to_vec()))?;
@@ -1459,12 +1449,6 @@ impl Backend {
             eq_dot_base_ext3_many: sumcheck.load_function("eq_dot_base_ext3_many")?,
             batched_column_ext3: sumcheck.load_function("batched_column_ext3")?,
             gather_factor_heads_ext3: sumcheck.load_function("gather_factor_heads_ext3")?,
-            constraint_interp_kernel: constraint_interp
-                .load_function("constraint_interp_kernel")?,
-            constraint_composition_kernel: constraint_interp
-                .load_function("constraint_composition_kernel")?,
-            decompose_d2_kernel: constraint_interp.load_function("decompose_d2_ext3")?,
-            comp_h_to_slabs_kernel: constraint_interp.load_function("comp_h_to_slabs_ext3")?,
             fwd_twiddles: Mutex::new(vec![None; max_log]),
             inv_twiddles: Mutex::new(vec![None; max_log]),
             ctx,
