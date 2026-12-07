@@ -73,15 +73,6 @@ use super::word::{LfmWord, base_word};
 /// The leaf that subtracts the COMMIT-bus target.
 pub const CARRIER: usize = 0;
 
-/// `LFM_WHIR_SHARE_INVERSE`: unset or `1` emits a leaf's bus share as
-/// `p · (1/q)` ([`emit_share`]); `0` keeps the former `ediv(p, q)` leaf programs
-/// (and their tree ids). Read once per process. Both sides derive the leaf
-/// programs, so the verifier's setting is part of the tree identity it derives.
-pub fn share_inverse() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| math::env_word::switch_or("LFM_WHIR_SHARE_INVERSE", true))
-}
-
 /// One table's share `p/q` of the block's bus sum. XALU division constrains
 /// `q · out = p`, so `ediv(p, q)` has no satisfying assignment when `q = 0`
 /// and `p ≠ 0`, but leaves `out` free when `p = q = 0`. With `inverse`, the
@@ -358,9 +349,8 @@ pub struct WhirBlockPlan {
     commit_labels: Option<Vec<usize>>,
     /// How the leaves check each chain's queries: the format's.
     leaf_query: LeafQuery,
-    /// Whether a leaf's bus share is `p · (1/q)` ([`emit_share`]): the
-    /// process's knob for a prover ([`share_inverse`]), always on for the
-    /// pinned verifier.
+    /// Whether a leaf's bus share is `p · (1/q)` ([`emit_share`]): always on
+    /// outside a test's mutant ([`Self::with_share_inverse`]).
     share_inverse: bool,
     /// A digest of the statement, published by each range leaf or closed level.
     id: [u8; 32],
@@ -488,7 +478,7 @@ impl WhirBlockPlan {
             num_leaves.unwrap_or(1),
             None,
             true,
-            share_inverse(),
+            true,
             None,
         )
     }
@@ -521,13 +511,13 @@ impl WhirBlockPlan {
             num_leaves,
             prepared_roots,
             true,
-            share_inverse(),
+            true,
             None,
         )
     }
 
     /// [`Self::derive_blake3`] with the leaves' share form named
-    /// (`share_inverse`, [`emit_share`]) rather than the process's knob: the
+    /// (`share_inverse`, [`emit_share`]): the
     /// pinned levels verifier's derivation. `measure` as
     /// the emitted program's measurement switch.
     #[allow(clippy::too_many_arguments)]
@@ -1809,7 +1799,7 @@ pub(crate) struct VerifierPresets {
 
 /// The presets for a verifier that checks under `format`: the options under
 /// `format.zf` (never the process's format) and the share form `p · (1/q)`
-/// (never `LFM_WHIR_SHARE_INVERSE`).
+/// (always the inverse form).
 #[cfg(test)]
 pub(crate) fn verifier_presets(format: BlockFormat) -> VerifierPresets {
     VerifierPresets {

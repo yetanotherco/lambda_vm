@@ -597,11 +597,6 @@ fn the_timing_harness_format_in_its_own_process() {
         "the harness's base options and the CLI's"
     );
     assert_eq!(super::last_level::last_level(), Ok(DEFAULT_BLOCK_LAST));
-    assert_eq!(
-        super::merkle_cap::cap_mux(),
-        super::merkle_cap::CapMux::Packed
-    );
-    assert!(super::whir_block::share_inverse());
 }
 
 /// What a verification of a changed input said: accepted, or refused with
@@ -1903,38 +1898,6 @@ const MUTANTS: &[Mutant] = &[
             "the lean check differs from v1 outside the round form only \
              (`ChainShape::tail_round`): the default base's chains take the round form",
         ),
-    },
-    // The share's division form with its inverse off leaves the share free: a
-    // level-1 program of the honest shape that checks less. Its level 1's
-    // identity and its level 2 are the honest ones, so the digest of level
-    // 1's columns the verifier derives, the last proof's public input, is all
-    // that refuses it.
-    Mutant {
-        name: "share-division",
-        row: 14,
-        guest: ACCEPT_GUEST,
-        input: Input::None,
-        env: &[("LFM_WHIR_SHARE_INVERSE", "0")],
-        change: |_| {},
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
-    },
-    Mutant {
-        name: "cap-plain",
-        row: 14,
-        guest: ACCEPT_GUEST,
-        input: Input::None,
-        env: &[("LAMBDA_VM_LFM_CAP_MUX", "plain")],
-        change: |_| {},
-        expect: Expect::RefusedByTheLastProof,
-    },
-    Mutant {
-        name: "cap-indexed",
-        row: 14,
-        guest: ACCEPT_GUEST,
-        input: Input::None,
-        env: &[("LAMBDA_VM_LFM_CAP_MUX", "indexed")],
-        change: |_| {},
-        expect: Expect::RefusedByTheLastProof,
     },
     Mutant {
         name: "stop-1",

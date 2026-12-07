@@ -273,14 +273,13 @@ fn the_frame_refuses_a_bitwise_table_off_its_fixed_height() {
 }
 
 /// Format knobs a verifier's process could carry, each off the default: the
-/// WHIR blowup, grind bits and folds, the leaves' query check (a retired word)
-/// and the leaves' share form.
-const OFF_DEFAULT: [(&str, &str); 5] = [
+/// WHIR blowup, grind bits and folds and the leaves' query check (a retired
+/// word).
+const OFF_DEFAULT: [(&str, &str); 4] = [
     (crate::zf_format::ENV_WHIR_BLOWUP, "4"),
     (crate::zf_format::ENV_WHIR_GRIND_BITS, "20"),
     (crate::zf_format::ENV_WHIR_FOLDS, "uniform4"),
     ("LAMBDA_VM_WHIR_LEAF_QUERY", "v1"),
-    ("LFM_WHIR_SHARE_INVERSE", "0"),
 ];
 
 /// ★ The block verifier reads no format from its environment. In a process of
@@ -320,7 +319,7 @@ fn the_block_verifier_reads_no_format_from_its_environment() {
 #[test]
 #[ignore = "run in a process of its own by the_block_verifier_reads_no_format_from_its_environment"]
 fn the_pinned_presets_hold_under_an_environment_off_the_default() {
-    use crate::lfm::whir_block::{pinned_verifier_presets, share_inverse, verifier_presets_at};
+    use crate::lfm::whir_block::{pinned_verifier_presets, verifier_presets_at};
     use crate::lfm::whir_chain::LeafQuery;
     use crate::zf_format::WhirBlowup;
     use multilinear::whir_chain::LeafOrder;
@@ -337,7 +336,6 @@ fn the_pinned_presets_hold_under_an_environment_off_the_default() {
     assert_ne!(production.zf.whir_folds, ZfFormat::DEFAULT.whir_folds);
     // The leaves' query word is retired: no process reads it.
     assert_eq!(production.leaf_query, LeafQuery::Lean);
-    assert!(!share_inverse());
 
     // The verifier's is not.
     let debug = |o: &ProofOptions| format!("{o:?}");

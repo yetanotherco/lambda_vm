@@ -3420,7 +3420,7 @@ fn rta_one_run(
                 &elf,
                 &cfg.format,
                 run.base_proof.statement(),
-                super::merkle_cap::cap_mux(),
+                super::merkle_cap::CapMux::Packed,
             )
             .expect("derive the verifier's block plan");
             let points: Vec<_> = run.digested_points.iter().map(Vec::as_slice).collect();

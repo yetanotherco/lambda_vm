@@ -3127,10 +3127,9 @@ fn with_cap_mux(mode: super::merkle_cap::CapMux, f: impl FnOnce()) {
     super::merkle_cap::CAP_MUX_OVERRIDE.with(|c| c.set(None));
 }
 
-/// ★ THE ROLLBACK MUX GATE. The cap is checked over packed digests by default
-/// (`LAMBDA_VM_LFM_CAP_MUX` unset), so every gate above runs packed; this runs
-/// every BLAKE3 chain and group gate again with the plain mux
-/// (`LAMBDA_VM_LFM_CAP_MUX=plain`, the rollback): honest proofs execute, every
+/// ★ THE PLAIN MUX GATE. The cap is checked over packed digests, so every
+/// gate above runs packed; this runs every BLAKE3 chain and group gate again
+/// with the plain mux: honest proofs execute, every
 /// tamper has no execution, the compressions are the closed form's, under
 /// both lowerings.
 #[test]
@@ -3279,33 +3278,9 @@ fn the_packed_cap_compare_admits_the_node_and_its_partners_only() {
     });
 }
 
-/// The cap mux's knob: unset and `packed` are the packed mux (the default),
-/// `plain` the rollback, and anything else is refused.
-#[test]
-fn the_cap_mux_knob_reads_its_words_and_refuses_the_rest() {
-    use super::merkle_cap::{CapMux, cap_mux, cap_mux_setting};
-    assert_eq!(
-        cap_mux(),
-        CapMux::Packed,
-        "no test sets the knob: the default is packed"
-    );
-    for (word, want) in [
-        (None, CapMux::Packed),
-        (Some("plain"), CapMux::Plain),
-        (Some(" packed "), CapMux::Packed),
-        (Some("packed"), CapMux::Packed),
-        (Some("indexed"), CapMux::Indexed),
-    ] {
-        assert_eq!(cap_mux_setting(word), Ok(want), "{word:?}");
-    }
-    for word in ["", "on", "1", "Packed", "pack", "index", "Indexed"] {
-        assert!(cap_mux_setting(Some(word)).is_err(), "{word:?}");
-    }
-}
-
 /// ★ THE INDEXED CAP READ GATE. Every BLAKE3 chain and group gate again with
 /// the cap checked by an indexed read of a lookup table of its packed nodes
-/// (`LAMBDA_VM_LFM_CAP_MUX=indexed`): in a lean program the reads replace
+/// (`CapMux::Indexed`): in a lean program the reads replace
 /// the mux, otherwise the packed mux stands in. Honest proofs execute,
 /// every tamper has no execution, the compressions are the closed form's.
 #[test]

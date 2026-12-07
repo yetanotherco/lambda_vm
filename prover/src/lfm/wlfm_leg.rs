@@ -102,7 +102,7 @@ pub struct WlfmChild {
     pub artifacts: WlfmArtifacts,
     pub num_public_words: usize,
     /// The cap check the leg's BLAKE3 openings take, when the deriver named
-    /// it; `None` takes the process's knob (`merkle_cap::cap_mux`).
+    /// it; `None` takes the packed check (`merkle_cap::CapMux::Packed`).
     pub cap_mux: Option<super::merkle_cap::CapMux>,
 }
 

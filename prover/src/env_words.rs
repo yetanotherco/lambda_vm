@@ -170,7 +170,6 @@ pub const WORDS: &[(&str, &str)] = &[
     ("LAMBDA_VM_LEVELS_UNTRIMMED", "switch: the levels' card readings without trimming the pool"),
     ("LAMBDA_VM_LEVELS_VALIDATE_AFTER_FILL", "switch: validate level 1's program after its fill, before the prove"),
     ("LAMBDA_VM_LEVELS_VALIDATE_AT_ONCE", "switch: run level 1's validator checks at once"),
-    ("LAMBDA_VM_LFM_CAP_MUX", "how a BLAKE3 opening is checked against its cap"),
     ("LAMBDA_VM_LIGHT_WALK", "the walkers' light walk: `1` or `2` (default)"),
     ("LAMBDA_VM_LOCAL_LANE", "under local lookups, phase A's lane runs the local argues beside the commits"),
     ("LAMBDA_VM_LOCAL_LANE_RETRY", "a commit lane retries local argues deferred for memory"),
@@ -267,7 +266,6 @@ pub const WORDS: &[(&str, &str)] = &[
     ("LFM_PRECOMPUTED_TREE_CACHE_CAP", "number: entries of the precomputed-tree cache (default: the posture's)"),
     ("LFM_TRACE_PROBE_LOG_ROWS", "test only: the trace probe's rows (log2)"),
     ("LFM_WHIR_RETENTION", "switch: keep WHIR leaf layers for reuse (default on)"),
-    ("LFM_WHIR_SHARE_INVERSE", "switch: the share form's inverse (default on)"),
 ];
 
 /// Whether `name` is under a registered prefix ([`PREFIXES`]).
@@ -491,7 +489,6 @@ pub const VALUES: &[(&str, Value)] = &[
     ("LFM_EXEC_PARALLEL", Value::Switch),
     ("LFM_PRECOMPUTED_TREE_CACHE_CAP", Value::Count),
     ("LFM_WHIR_RETENTION", Value::Switch),
-    ("LFM_WHIR_SHARE_INVERSE", Value::Switch),
     ("LV_CUT_PASS_REFUSES", Value::Switch),
     ("TABLE_PARALLELISM", Value::Count),
 ];

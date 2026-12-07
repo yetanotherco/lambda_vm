@@ -149,7 +149,7 @@ pub struct LfmBuilder {
     b3_lean: bool,
     /// How a BLAKE3 opening is checked against its tree's cap, when the
     /// program's deriver names it ([`Self::with_cap_mux`]); `None` takes the
-    /// process's knob (`merkle_cap::cap_mux`).
+    /// packed check ([`super::merkle_cap::CapMux::Packed`]).
     cap_mux: Option<super::merkle_cap::CapMux>,
     /// Cap tables emitted so far ([`Self::cap_table`]): the next one's tag.
     cap_tables: u32,

@@ -386,15 +386,15 @@ pub(crate) fn level_plan_measured(
         format,
         statement,
         prepared_roots,
-        super::whir_block::share_inverse(),
+        true,
         None,
         measure,
     )
 }
 
 /// [`level_plan`] with the leaves' share form named (`share_inverse`,
-/// `whir_block::emit_share`) rather than the process's knob, and the
-/// programs' cap check named (`cap_mux`; `None` reads the process's knob)
+/// `whir_block::emit_share`), and the programs' cap check named (`cap_mux`;
+/// `None` is [`CapMux::Packed`])
 /// before the derivation emits anything; `measure` as
 /// [`level_plan_measured`]'s (a verifier never measures).
 #[allow(clippy::too_many_arguments)]
@@ -2949,13 +2949,7 @@ pub(crate) fn verifier_level_plan_for_test(
     format: &crate::block_whir::BlockFormat,
     statement: crate::block_whir::BlockStatement<'_>,
 ) -> Result<WhirBlockPlan, String> {
-    verifier_level_plan_with(
-        elf,
-        proof_options,
-        format,
-        statement,
-        super::merkle_cap::cap_mux(),
-    )
+    verifier_level_plan_with(elf, proof_options, format, statement, CapMux::Packed)
 }
 
 /// [`verifier_level_plan`] under the caller's proof options: the fixture
@@ -3070,13 +3064,7 @@ pub(crate) fn verify_block_levels_under(
     last: &WlfmProof,
     points: &[TablePoints],
 ) -> Result<(), String> {
-    let plan = verifier_level_plan_with(
-        elf,
-        proof_options,
-        format,
-        statement,
-        super::merkle_cap::cap_mux(),
-    )?;
+    let plan = verifier_level_plan_with(elf, proof_options, format, statement, CapMux::Packed)?;
     let points: Vec<_> = points.iter().map(Vec::as_slice).collect();
     verify_levels_with_digests(&plan, stop, super::last_level::last_level()?, last, &points)
 }
@@ -3933,16 +3921,6 @@ pub fn prove_blake3_block_compression(
         ));
     }
     let format = crate::block_whir::BlockFormat::DEFAULT;
-    if knob_word(
-        super::merkle_cap::CAP_MUX_ENV,
-        super::merkle_cap::cap_mux_setting,
-    )? != CapMux::Packed
-    {
-        return Err("block compression requires the packed cap check".into());
-    }
-    if !super::whir_block::share_inverse() {
-        return Err("block compression requires LFM_WHIR_SHARE_INVERSE=1".into());
-    }
     ZfFormat::install(format.zf)?;
     prove_block_levels_format(
         elf,

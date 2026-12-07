@@ -41,7 +41,8 @@ pub fn cap_root_permutations(nodes: usize) -> usize {
     nodes - 1
 }
 
-/// How a BLAKE3 opening is checked against its tree's cap ([`CAP_MUX_ENV`]).
+/// How a BLAKE3 opening is checked against its tree's cap: [`CapMux::Packed`]
+/// unless a deriver names another (`LfmBuilder::with_cap_mux`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CapMux {
     /// A balanced `Select` tree over both digest words: `2·(2^c − 1)` rows an
@@ -58,58 +59,17 @@ pub enum CapMux {
     Indexed,
 }
 
-/// The knob that chooses how a BLAKE3 opening is checked against its cap
-/// ([`CapMux`]). Read by the in-guest verifier alone (the proof does not move;
-/// the leaf programs do): see [`cap_mux_setting`].
-pub const CAP_MUX_ENV: &str = "LAMBDA_VM_LFM_CAP_MUX";
-
-/// [`CAP_MUX_ENV`]'s value: unset or `packed` is [`CapMux::Packed`] (the
-/// default); `plain` is [`CapMux::Plain`]; `indexed` is [`CapMux::Indexed`].
-/// Anything else is refused.
-pub fn cap_mux_setting(value: Option<&str>) -> Result<CapMux, String> {
-    match value.map(str::trim) {
-        None | Some("packed") => Ok(CapMux::Packed),
-        Some("plain") => Ok(CapMux::Plain),
-        Some("indexed") => Ok(CapMux::Indexed),
-        Some(other) => Err(format!(
-            "{CAP_MUX_ENV}={other:?}: expected plain, packed or indexed"
-        )),
-    }
-}
-
-/// [`CAP_MUX_ENV`] in this process, read once; a refused value aborts the
-/// process at its first read (a configuration error, before any program is
-/// emitted), as the process format does.
-pub fn cap_mux() -> CapMux {
-    static MODE: std::sync::OnceLock<CapMux> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
-        let value = match std::env::var(CAP_MUX_ENV) {
-            Ok(v) => Some(v),
-            Err(std::env::VarError::NotPresent) => None,
-            Err(std::env::VarError::NotUnicode(v)) => {
-                eprintln!("{CAP_MUX_ENV}={v:?}: expected plain, packed or indexed");
-                std::process::abort()
-            }
-        };
-        cap_mux_setting(value.as_deref()).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::abort()
-        })
-    })
-}
-
 #[cfg(test)]
 thread_local! {
     /// Test only: on this thread, the cap check takes this mode whatever the
-    /// knob says.
+    /// deriver named.
     pub(crate) static CAP_MUX_OVERRIDE: std::cell::Cell<Option<CapMux>> = const { std::cell::Cell::new(None) };
 }
 
 /// The mode a cap authenticated on `b` checks its openings in: the one `b`'s
-/// deriver named (`LfmBuilder::with_cap_mux`), else [`cap_mux`]'s (two `u32`-lane words a
-/// digest), and [`CapMux::Packed`] in place of [`CapMux::Indexed`] in a program that is not lean.
+/// deriver named (`LfmBuilder::with_cap_mux`), else [`CapMux::Packed`], and [`CapMux::Packed`] in place of [`CapMux::Indexed`] in a program that is not lean.
 fn mode(b: &LfmBuilder) -> CapMux {
-    let named = || b.cap_mux().unwrap_or_else(cap_mux);
+    let named = || b.cap_mux().unwrap_or(CapMux::Packed);
     #[cfg(test)]
     let chosen = CAP_MUX_OVERRIDE
         .with(std::cell::Cell::get)
