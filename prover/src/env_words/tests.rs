@@ -110,8 +110,8 @@ fn a_production_build_refuses_the_test_build_words_by_name() {
     assert_eq!(TEST_BUILD_ONLY, expected.as_slice());
     assert_eq!(
         TEST_BUILD_ONLY.len(),
-        18,
-        "12 format, 5 last-level, 1 cluster"
+        17,
+        "11 format, 5 last-level, 1 cluster"
     );
     for &word in TEST_BUILD_ONLY {
         let doc = WORDS

@@ -30,4 +30,3 @@ pub fn word_as_base(w: &LfmWord) -> Option<FE> {
 pub fn word_as_ext(w: &LfmWord) -> Option<FEE> {
     (w[3] == FE::zero()).then(|| FEE::new([w[0], w[1], w[2]]))
 }
-

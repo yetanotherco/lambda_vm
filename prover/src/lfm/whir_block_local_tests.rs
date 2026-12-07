@@ -873,4 +873,3 @@ fn the_local_transcript_reads_the_fronts_cells_not_hints() {
         "a changed copy moves the mutant's local challenges"
     );
 }
-

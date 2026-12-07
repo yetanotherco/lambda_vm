@@ -60,4 +60,3 @@ impl Preset {
         options
     }
 }
-

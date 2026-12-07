@@ -963,30 +963,6 @@ fn mutation_top_bit_booleanity_is_load_bearing() {
 }
 
 // =========================================================================
-// A parent's child check, from widths × queries
-// =========================================================================
-
-/// The tables of an S4-shaped program: round chunks, head, table, mirror, as
-/// `(name, air, trace rows)`. Roots are placeholders: shapes do not read them.
-fn s4_shape_tables(log_n: u32, max_chunk_log: u32) -> (Airs, Vec<usize>) {
-    let n = 1usize << log_n;
-    let chunks = lean::chunk_rows(ROUNDS * n, max_chunk_log, lean::MIN_CHUNK_LOG);
-    let roots = Roots {
-        rounds: vec![[0u8; 32]; chunks.len()],
-        head: [0u8; 32],
-        table: [0u8; 32],
-    };
-    let a = airs(&roots, &options(), Drops::default());
-    // The S4 mix (`mixed_ops`): per 24 compressions, 8 leaf blocks (7 chained)
-    // and 16 parents — about 7.1 memory words a compression.
-    let mirror_rows = ((n as f64 * (8.0 * 4.0 + 7.0 * 2.0 + 16.0 * 6.0) / 24.0).ceil() as usize)
-        .next_power_of_two();
-    let mut rows = chunks;
-    rows.extend([n, table::ROWS, mirror_rows]);
-    (a, rows)
-}
-
-// =========================================================================
 // S4: the card
 // =========================================================================
 

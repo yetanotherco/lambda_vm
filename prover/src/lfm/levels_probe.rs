@@ -188,12 +188,8 @@ fn rtp_a_level_sized_lean_program_on_the_card() {
                         super::executor::execute(&program, &arenas).expect("the program executes");
                     let execute = t.elapsed().as_secs_f64();
                     let t = Instant::now();
-                    let filled = super::proof::lfm_fill_executed_under(
-                        &program,
-                        execution,
-                        HASHER,
-                        execute,
-                    );
+                    let filled =
+                        super::proof::lfm_fill_executed_under(&program, execution, HASHER, execute);
                     let fill = t.elapsed().as_secs_f64();
                     drop(filled);
                     let (chips, lean) = super::proof::take_fill_split().unwrap_or_default();
@@ -244,12 +240,8 @@ fn rtp_a_level_sized_lean_program_on_the_card() {
                     super::executor::execute(&program, &arenas).expect("the program executes");
                 let execute = t.elapsed().as_secs_f64();
                 let t = Instant::now();
-                let filled = super::proof::lfm_fill_executed_under(
-                    &program,
-                    execution,
-                    HASHER,
-                    execute,
-                );
+                let filled =
+                    super::proof::lfm_fill_executed_under(&program, execution, HASHER, execute);
                 let fill = t.elapsed().as_secs_f64();
                 let (chips, lean) = super::proof::take_fill_split().unwrap_or_default();
                 let t = Instant::now();

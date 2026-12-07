@@ -294,14 +294,8 @@ fn proof_bytes(
     proving: WlfmProving,
 ) -> Option<Vec<u8>> {
     let expect = lean.is_some();
-    let filled = lfm_fill_executed_prefilled(
-        program,
-        exec,
-        built.artifacts.hasher,
-        0.0,
-        hold_chips,
-        lean,
-    );
+    let filled =
+        lfm_fill_executed_prefilled(program, exec, built.artifacts.hasher, 0.0, hold_chips, lean);
     assert_eq!(filled.lean_prefilled(), expect, "the prefill taken");
     let proof = prove_wlfm_traces_as(built, filled, true, proving).ok()?;
     verify_wlfm(&built.artifacts, &proof, &proof.public_words).ok()?;

@@ -16,9 +16,8 @@ use super::compiler::{LfmProgram, compile};
 use super::executor::execute;
 use super::layout;
 use super::wlfm::{
-    CHIP_RECORDS_ENV, WlfmBuild, WlfmProving, WlfmRate, build_wlfm, chip_records,
-    execute_and_fill, prove_wlfm_as, prove_wlfm_traces, take_wlfm_stamps, test_format,
-    verify_wlfm,
+    CHIP_RECORDS_ENV, WlfmBuild, WlfmProving, WlfmRate, build_wlfm, chip_records, execute_and_fill,
+    prove_wlfm_as, prove_wlfm_traces, take_wlfm_stamps, test_format, verify_wlfm,
 };
 use super::wlfm_tests::{HASHER, arenas};
 

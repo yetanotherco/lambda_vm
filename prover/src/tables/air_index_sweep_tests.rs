@@ -352,7 +352,7 @@ fn every_production_air_emits_each_constraint_index_once() {
         failures.len()
     );
     assert!(
-        defined.len() >= 41,
+        defined.len() >= 40,
         "{} constraint-set impls: the source census lost some",
         defined.len()
     );

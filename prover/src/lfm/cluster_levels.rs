@@ -430,11 +430,8 @@ fn prove_level_staged(
     clock: Clock,
     stage: &str,
 ) -> Result<WlfmProof, String> {
-    let filled = super::wlfm::execute_and_fill(
-        &level.program,
-        arena,
-        level.build.artifacts.hasher,
-    )?;
+    let filled =
+        super::wlfm::execute_and_fill(&level.program, arena, level.build.artifacts.hasher)?;
     mark_filled_level(&filled, clock, stage);
     prove_filled_level(level, filled, clock, stage)
 }
@@ -1649,15 +1646,12 @@ fn prove_built_join(
                 .map(|(child, proof)| super::wlfm::wlfm_reduced_claims(&child.artifacts, proof))
                 .collect::<Result<Vec<_>, String>>()
         });
-        let proof = super::wlfm::execute_and_fill(
-            &level.program,
-            &arenas,
-            level.build.artifacts.hasher,
-        )
-        .and_then(|filled| {
-            mark_filled_level(&filled, clock, "join");
-            prove_filled_join(level, filled, clock, format)
-        });
+        let proof =
+            super::wlfm::execute_and_fill(&level.program, &arenas, level.build.artifacts.hasher)
+                .and_then(|filled| {
+                    mark_filled_level(&filled, clock, "join");
+                    prove_filled_join(level, filled, clock, format)
+                });
         let claims = claims
             .join()
             .unwrap_or_else(|_| Err("a leaf's replay panicked".into()));

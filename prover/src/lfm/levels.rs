@@ -2824,11 +2824,8 @@ pub(crate) fn prove_levels(
         };
         let arena = t.elapsed().as_secs_f64();
         let t = std::time::Instant::now();
-        let filled = super::wlfm::execute_and_fill(
-            &level.program,
-            &arenas,
-            level.build.artifacts.hasher,
-        )?;
+        let filled =
+            super::wlfm::execute_and_fill(&level.program, &arenas, level.build.artifacts.hasher)?;
         let proof =
             prove_wlfm_traces_as(&level.build, filled, prefix_check(), WlfmProving::Streamed)
                 .map_err(|e| format!("level {}: {e}", k + 1))?;
@@ -5148,8 +5145,7 @@ pub(super) fn prove_block_levels_format(
                     let child = child_of_build(&plan, &levels[k - 1].build, k);
                     let arena = wlfm_leg_arena(&child, &proofs[k - 1])?;
                     let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
-                    let filled =
-                        super::wlfm::execute_and_fill(&program, &[arena], hasher)?;
+                    let filled = super::wlfm::execute_and_fill(&program, &[arena], hasher)?;
                     let (_, fill) = filled.execute_and_fill_secs();
                     (filled, now() - fill, fill)
                 }

@@ -218,8 +218,7 @@ fn a_dropped_multiplicity_is_refused() {
     let program = program();
     let build = build(&program);
     let exec = execute(&program, &[]).expect("executes");
-    let mut filled =
-        super::proof::lfm_fill_executed_under(&program, exec, HASHER, 0.0);
+    let mut filled = super::proof::lfm_fill_executed_under(&program, exec, HASHER, 0.0);
     let (t, r) = cap_chunk(&mut filled, 5);
     assert_eq!(
         *t.get_main(r, cols::M),
@@ -251,8 +250,7 @@ fn a_padding_rows_offer_is_refused_and_its_gate_is_load_bearing() {
         let build = build(&program);
         let mut exec = execute(&program, &[]).expect("executes");
         forge_read(&mut exec, 4, forged);
-        let mut filled =
-            super::proof::lfm_fill_executed_under(&program, exec, HASHER, 0.0);
+        let mut filled = super::proof::lfm_fill_executed_under(&program, exec, HASHER, 0.0);
         let (t, r) = cap_chunk(&mut filled, 0);
         assert_eq!(*t.get_main(r, cols::M), FE::one(), "one read of A's node 0");
         t.set_main(r, cols::M, FE::zero());

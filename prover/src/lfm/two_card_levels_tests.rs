@@ -15,8 +15,8 @@
 
 use super::wlfm::{
     StackPlace, WlfmBuild, WlfmLevers, WlfmProof, WlfmProving, WlfmRate, build_wlfm_placed,
-    execute_and_fill, prove_wlfm_traces_as, set_levels_split_on_host_for_test,
-    take_wlfm_stamps, test_format, verify_wlfm,
+    execute_and_fill, prove_wlfm_traces_as, set_levels_split_on_host_for_test, take_wlfm_stamps,
+    test_format, verify_wlfm,
 };
 use crate::lfm::HasherKind;
 

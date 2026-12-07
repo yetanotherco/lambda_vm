@@ -105,8 +105,7 @@ pub(super) fn prove(program: &LfmProgram, build: &WlfmBuild) -> WlfmProof {
 /// `program`'s execution proved against `build`, WITHOUT the prover's prefix
 /// check: the forger's prover.
 fn forge(program: &LfmProgram, build: &WlfmBuild) -> WlfmProof {
-    let filled =
-        execute_and_fill(program, &arenas(), HASHER).expect("the program executes");
+    let filled = execute_and_fill(program, &arenas(), HASHER).expect("the program executes");
     prove_wlfm_traces(build, filled, false).unwrap_or_else(|e| panic!("the forger's prover: {e}"))
 }
 

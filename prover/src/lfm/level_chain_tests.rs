@@ -135,15 +135,7 @@ fn fill(
     lean: Option<super::b3l_tables::LeanPrefilled>,
     at_once: bool,
 ) -> LfmFilled {
-    lfm_fill_executed_parts(
-        program,
-        exec,
-        HASHER,
-        0.0,
-        hold_chips,
-        lean,
-        at_once,
-    )
+    lfm_fill_executed_parts(program, exec, HASHER, 0.0, hold_chips, lean, at_once)
 }
 
 /// The level proof of `filled`, verified; its bytes.

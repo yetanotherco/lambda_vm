@@ -141,14 +141,7 @@ pub(crate) fn lfm_fill_executed_holding(
     execute_secs: f64,
     hold_chips: bool,
 ) -> LfmFilled {
-    lfm_fill_executed_prefilled(
-        program,
-        execution,
-        hasher,
-        execute_secs,
-        hold_chips,
-        None,
-    )
+    lfm_fill_executed_prefilled(program, execution, hasher, execute_secs, hold_chips, None)
 }
 
 /// [`lfm_fill_executed_holding`] with, when `lean` is given, the lean round
@@ -197,14 +190,7 @@ pub(crate) fn lfm_fill_executed_parts(
     at_once: bool,
 ) -> LfmFilled {
     if at_once {
-        return lfm_fill_parts_at_once(
-            program,
-            execution,
-            hasher,
-            execute_secs,
-            hold_chips,
-            lean,
-        );
+        return lfm_fill_parts_at_once(program, execution, hasher, execute_secs, hold_chips, lean);
     }
     let LfmExecution {
         mut records,
@@ -222,8 +208,7 @@ pub(crate) fn lfm_fill_executed_parts(
     drop(memory);
 
     let t = Instant::now();
-    let chips = hold_chips
-        .then(|| super::chip_records::LfmChipValues::take(&mut records));
+    let chips = hold_chips.then(|| super::chip_records::LfmChipValues::take(&mut records));
     let traces = match chips {
         Some(_) => super::trace::build_traces_chips_held(program, &records),
         None => super::trace::build_traces(program, &records),
@@ -339,8 +324,7 @@ fn lfm_fill_parts_at_once(
                 })
             });
             let t = Instant::now();
-            let chips = hold_chips
-                .then(|| super::chip_records::LfmChipValues::take(&mut records));
+            let chips = hold_chips.then(|| super::chip_records::LfmChipValues::take(&mut records));
             let traces = match chips {
                 Some(_) => super::trace::build_traces_chips_held(program, &records),
                 None => super::trace::build_traces(program, &records),

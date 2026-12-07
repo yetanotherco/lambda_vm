@@ -13,8 +13,8 @@ use super::executor::execute;
 use super::hash::HasherKind;
 use super::layout::b3l as l;
 use super::wlfm::{
-    WlfmBuild, WlfmProof, WlfmRate, build_wlfm, execute_and_fill, prove_wlfm,
-    prove_wlfm_traces, test_format, verify_wlfm,
+    WlfmBuild, WlfmProof, WlfmRate, build_wlfm, execute_and_fill, prove_wlfm, prove_wlfm_traces,
+    test_format, verify_wlfm,
 };
 use super::word::LfmWord;
 
@@ -182,8 +182,7 @@ fn a_forged_head_instruction_column_is_refused_by_the_prepared_opening() {
     let honest = honest();
     let forged = program(crypto::hash::blake3::chain::FLAGS_ONE_BLOCK as u8 ^ 0x10);
     let build = build(&honest);
-    let filled =
-        execute_and_fill(&forged, &[], HASHER).expect("the forged program executes");
+    let filled = execute_and_fill(&forged, &[], HASHER).expect("the forged program executes");
     let proof = prove_wlfm_traces(&build, filled, false).expect("the forger's prover");
     let err = verify_wlfm(&build.artifacts, &proof, &proof.public_words)
         .expect_err("a forged flags column must be refused");
@@ -200,8 +199,7 @@ fn a_corrupted_round_witness_is_refused() {
     let build = build(&program);
     let _wide = super::b3l_tables::test_hold::set(super::b3l_tables::B3lHold::Wide);
     let corrupt = || {
-        let mut filled =
-            execute_and_fill(&program, &[], HASHER).expect("the program executes");
+        let mut filled = execute_and_fill(&program, &[], HASHER).expect("the program executes");
         let t = filled.b3l_mut().expect("lean tables").rounds[0]
             .wide_mut()
             .expect("held wide");
@@ -886,8 +884,7 @@ fn the_legs_arena_in_pieces_is_its_arena_under_both_families() {
             false,
         )
         .expect("builds");
-        let filled =
-            super::wlfm::execute_and_fill(&level, &arenas, hasher).expect("executes");
+        let filled = super::wlfm::execute_and_fill(&level, &arenas, hasher).expect("executes");
         let proof = super::wlfm::prove_wlfm_traces_as(
             &build,
             filled,
@@ -931,9 +928,8 @@ fn an_observed_prove_hands_out_the_next_levels_arena_group_by_group() {
         )
         .expect("builds");
         for proving in [WlfmProving::Streamed, WlfmProving::Held] {
-            let filled = || {
-                super::wlfm::execute_and_fill(&level, &arenas, hasher).expect("executes")
-            };
+            let filled =
+                || super::wlfm::execute_and_fill(&level, &arenas, hasher).expect("executes");
             let first = filled();
             let public = first.public_words().to_vec();
             let child = WlfmChild {
@@ -1062,8 +1058,8 @@ fn assert_the_streamed_next_level() {
     let (streamed, times) = streamed.expect("the next level streams");
     assert_eq!(times.pieces, marks.len(), "BLAKE3: every piece landed");
     let arena = wlfm_leg_arena(&child, &proof).expect("the arena");
-    let plain = execute_and_fill(&leg, std::slice::from_ref(&arena), leg_hasher)
-        .expect("the leg executes");
+    let plain =
+        execute_and_fill(&leg, std::slice::from_ref(&arena), leg_hasher).expect("the leg executes");
     assert!(
         streamed.public_words() == plain.public_words(),
         "BLAKE3: the streamed level publishes the same words"
@@ -1139,8 +1135,7 @@ fn a_felt_block_hashed_off_its_felt_is_refused_by_the_byte_pair_lookup() {
     let mut exec = execute(&program, &[]).expect("executes");
     assert_eq!(exec.records.b3l[0].block[..8], v_mem.to_be_bytes());
     exec.records.b3l[0].block[..8].copy_from_slice(&v_hash.to_be_bytes());
-    let mut filled =
-        super::proof::lfm_fill_executed_under(&program, exec, HASHER, 0.0);
+    let mut filled = super::proof::lfm_fill_executed_under(&program, exec, HASHER, 0.0);
     let t = filled.b3l_mut().expect("lean tables").heads[0]
         .wide_mut()
         .expect("held wide");
