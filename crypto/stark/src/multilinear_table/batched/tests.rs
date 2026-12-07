@@ -1492,7 +1492,8 @@ fn every_table_rule_pair_gets_its_own_batching_power() {
 
 /// ⛔ The other mutation switches are sealed like `VerifierChecks`: each
 /// prover answer fault exists only in a test build, the constants-blind
-/// digest is crate-private, `LocalBinding`'s fields and `LocalPhaseA`'s
+/// digest and the verifier's statement digests (raw `constants`) are
+/// crate-private, `LocalBinding`'s fields and `LocalPhaseA`'s
 /// binding are public only in a test build, and no shipped source builds a
 /// partial `LocalBinding`. (The `compile_fail` examples on `LocalBinding`,
 /// `table_digest_with` and `LocalPhaseA::new` show the same from another
@@ -1531,6 +1532,11 @@ fn every_other_mutation_switch_is_sealed_outside_test_builds() {
         block.contains("pub(crate) fn table_digest_with<")
             && !block.contains("pub fn table_digest_with<"),
         "the constants-blind digest is crate-private"
+    );
+    assert!(
+        block.contains("pub(crate) fn statement_digests<")
+            && !block.contains("pub fn statement_digests<"),
+        "the verifier's statement digests take `constants` raw: crate-private"
     );
     let batched = read("multilinear_table/batched.rs");
     assert!(

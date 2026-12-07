@@ -895,8 +895,9 @@ where
 /// not.
 ///
 /// ⛔ Crate-private: another crate names only [`table_digest`] (every
-/// constant in) and [`statement_digests`] (constants as the sealed
-/// [`LocalBinding::constants`] says, `true` outside a test build).
+/// constant in). The block verifier's [`statement_digests`] (crate-private
+/// too) passes the sealed [`LocalBinding::constants`], `true` outside a test
+/// build.
 ///
 /// ```compile_fail
 /// use stark::multilinear_block::table_digest_with;
@@ -1171,7 +1172,7 @@ where
 /// format's local buses — the verifier's own — and the proof's local argues,
 /// one a group (empty for a group with no local interaction). The tables'
 /// digests are not an input: the verifier computes each from the statement
-/// it checks the table against ([`statement_digests`]).
+/// it checks the table against (`statement_digests`, crate-private).
 pub struct BlockLocalCheck<'a, E: IsField> {
     pub buses: &'a [u64],
     pub argues: &'a [LocalArgue<E>],
@@ -1193,7 +1194,9 @@ impl<E: IsField> Copy for BlockLocalCheck<'_, E> {}
 /// a local group's transcript, so the definitions the group's local lookups
 /// read are the ones it verifies, whoever calls it. `constants` is
 /// [`LocalBinding::constants`]: true but in the test that drops them.
-pub fn statement_digests<F, E, T>(
+///
+/// ⛔ Crate-private, like [`table_digest_with`]: it takes `constants` raw.
+pub(crate) fn statement_digests<F, E, T>(
     statements: &[TableStatement<'_, F, E>],
     constants: bool,
 ) -> Vec<[u8; 32]>
@@ -7409,7 +7412,7 @@ where
 /// Under it, before anything else every receiver on a local bus must read
 /// verifier-fixed columns only ([`batched::check_local_receivers`]); then each
 /// group with a local interaction computes its tables' digests from its
-/// statements ([`statement_digests`]), rebuilds its local transcript
+/// statements (`statement_digests`), rebuilds its local transcript
 /// ([`local_challenges`]), checks its local argue and local balance
 /// ([`batched::verify_local`]), absorbs the local state into its fork, and
 /// argues its global class with the local pairs

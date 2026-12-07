@@ -5426,7 +5426,7 @@ fn local_counts_under(
 /// preprocessed count is the AIR's. Read by the prover's check of its own
 /// digests, the cluster coordinator and the recursion's plan; the host
 /// verifier computes each local group's digests from its own statements
-/// ([`multilinear_block::statement_digests`]), which carry the same words.
+/// (`multilinear_block::statement_digests`), which carry the same words.
 pub(crate) fn local_digests<'r, T>(
     groups: &[Vec<u32>],
     shapes: &[(usize, usize)],
