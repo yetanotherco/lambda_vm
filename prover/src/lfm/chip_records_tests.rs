@@ -13,11 +13,24 @@ use super::builder::{Cell, LfmBuilder};
 use super::chip_records::{ChipKind, LfmChipValues};
 use super::compiler::{LfmProgram, compile};
 use super::executor::execute;
+use super::hash::HasherKind;
 use super::layout;
 use super::wlfm::{
     CHIP_RECORDS_ENV, WlfmBuild, WlfmRate, build_wlfm, chip_records, execute_and_fill, test_format,
 };
-use super::wlfm_tests::{HASHER, arenas};
+use super::word::LfmWord;
+
+pub(super) const HASHER: HasherKind = HasherKind::Poseidon1W16;
+
+/// Four arbitrary words.
+pub(super) fn arenas() -> Vec<Vec<LfmWord>> {
+    let word = |seed: u64| -> LfmWord {
+        core::array::from_fn(|i| {
+            crate::tables::types::FE::from(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ i as u64)
+        })
+    };
+    vec![(0..4u64).map(|i| word(1_000 + i)).collect()]
+}
 
 const P_MINUS_ONE: u64 = 0xFFFF_FFFF_0000_0000;
 

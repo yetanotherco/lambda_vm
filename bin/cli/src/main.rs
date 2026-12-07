@@ -1504,7 +1504,7 @@ mod tests {
             .err()
             .expect("the removed base is refused");
         assert!(old.to_string().contains("was removed"));
-        for word in ["rpx", "blake3", "keccak", ""] {
+        for word in ["blake3", "keccak", ""] {
             assert!(!ok(&[&base[..], &["--base", word]].concat()), "{word:?}");
         }
         match Cli::try_parse_from(base).map(|c| c.command) {

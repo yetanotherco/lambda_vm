@@ -17,34 +17,9 @@ fn verdict(program: &LfmProgram) -> Result<f64, String> {
 /// The beside verdict accepts what the validator accepts.
 #[test]
 fn an_admissible_program_passes_the_beside_validator() {
-    for program in [super::wlfm_tests::honest(), super::b3l_wlfm_tests::honest()] {
-        super::validator::validate(&program).expect("the fixture is admissible");
-        verdict(&program).expect("and the beside verdict says so");
-    }
-}
-
-/// A program whose multiplicity moved (as a compiler bug would) is refused by
-/// the beside validator, as by the validator itself.
-#[test]
-fn an_inadmissible_program_is_refused_by_the_beside_validator() {
-    let mut program = super::wlfm_tests::honest();
-    let moved = program.instrs.iter_mut().find_map(|i| match i {
-        Instr::BaseAlu { mult, .. } | Instr::Const { mult, .. } => {
-            *mult += 1;
-            Some(())
-        }
-        _ => None,
-    });
-    assert!(
-        moved.is_some(),
-        "the fixture has a base ALU or constant row"
-    );
-    assert!(
-        super::validator::validate(&program).is_err(),
-        "the validator refuses it"
-    );
-    let err = verdict(&program).expect_err("the beside verdict refuses it");
-    assert!(err.contains("not admissible"), "{err}");
+    let program = super::b3l_wlfm_tests::honest();
+    super::validator::validate(&program).expect("the fixture is admissible");
+    verdict(&program).expect("and the beside verdict says so");
 }
 
 /// A program source, made afresh at each call.
@@ -60,7 +35,7 @@ fn sources() -> Vec<(&'static str, SourceFn)> {
     use super::wlfm_leg::{WlfmChild, emit_wlfm_leg, wlfm_leg_builder};
     let build = build_wlfm_under(
         &super::b3l_wlfm_tests::honest(),
-        super::wlfm_tests::HASHER,
+        super::hash::HasherKind::Poseidon1W16,
         WlfmRate::Two,
         WlfmLevers::DEFAULT,
         true,

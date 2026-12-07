@@ -22,8 +22,9 @@ use super::wlfm::{
     LEAN_BESIDE_ENV, WlfmBuild, WlfmProving, WlfmRate, build_wlfm, lean_beside,
     prove_wlfm_traces_as, test_format, verify_wlfm,
 };
-use super::wlfm_tests::HASHER;
 use super::word::LfmWord;
+
+const HASHER: super::hash::HasherKind = super::hash::HasherKind::Poseidon1W16;
 
 /// Chains of compressions over hinted words, `per_piece` chains a piece of
 /// the one arena (four words a chain), and one chain over constants that

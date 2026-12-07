@@ -16,9 +16,9 @@ use multilinear::records::{LfmValues, Records, RecordsFill, TableRecords};
 
 use super::chip_records::{ChipKind, LfmChipRecords, LfmChipValues};
 use super::chip_records_tests::every_chip;
+use super::chip_records_tests::{HASHER, arenas};
 use super::executor::execute;
 use super::wlfm::{WlfmRate, build_wlfm, test_format};
-use super::wlfm_tests::{HASHER, arenas};
 
 /// Every chip table of [`every_chip`] cut at 2^4 rows, held as records: at
 /// most the first two and the last of a chip's tables (`LFM_RANGE` is 4,096

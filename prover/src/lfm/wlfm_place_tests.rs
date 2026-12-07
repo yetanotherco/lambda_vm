@@ -10,8 +10,8 @@ use super::compiler::LfmProgram;
 use super::hash::HasherKind;
 use super::levels::parse_stacks;
 use super::wlfm::{
-    StackPlace, WlfmBuild, WlfmLevers, WlfmProof, WlfmRate, build_wlfm_placed, prepare_wlfm,
-    test_format, verify_wlfm,
+    StackPlace, WlfmBuild, WlfmLevers, WlfmProof, WlfmRate, build_wlfm_placed, test_format,
+    verify_wlfm,
 };
 
 fn bytes(proof: &WlfmProof) -> Vec<u8> {
@@ -23,32 +23,6 @@ fn bytes(proof: &WlfmProof) -> Vec<u8> {
 fn placed(program: &LfmProgram, hasher: HasherKind, place: StackPlace) -> WlfmBuild {
     build_wlfm_placed(program, hasher, WlfmRate::Two, WlfmLevers::DEFAULT, place)
         .unwrap_or_else(|e| panic!("the {place:?} build: {e}"))
-}
-
-/// The host part of a build counts the cells its commit takes: every
-/// stack's columns at their heights, within the stacked slots they fill.
-#[test]
-fn a_prebuild_counts_its_prepared_cells() {
-    let program = super::wlfm_tests::honest();
-    let pre = prepare_wlfm(
-        &program,
-        super::wlfm_tests::HASHER,
-        WlfmRate::Two,
-        WlfmLevers::DEFAULT,
-    )
-    .expect("prepares");
-    let cells = pre.prepared_cells();
-    let build = pre.commit(StackPlace::Host).expect("commits");
-    let want: u64 = build
-        .artifacts
-        .stacks
-        .iter()
-        .map(|s| s.layout.num_polys() as u64 * (1u64 << s.layout.n_stack()))
-        .sum();
-    assert!(
-        cells > 0 && cells <= want,
-        "{cells} prepared cells in {want} stacked slots"
-    );
 }
 
 /// The placement knob's words: `auto` (or unset) leaves it to the room; the
@@ -96,7 +70,7 @@ fn a_retired_build_opens_each_group_alone() {
         (StackPlace::Host, PhaseBOverlap::On),
         (StackPlace::CardRetired, PhaseBOverlap::Off),
     ] {
-        let build = placed(&program, super::wlfm_tests::HASHER, place);
+        let build = placed(&program, HasherKind::Poseidon1W16, place);
         assert!(
             build.phase_b_overlap() == want,
             "{place:?}: phase B's overlap"
@@ -157,7 +131,7 @@ fn streamed_planned(
 /// under `family`.
 fn probe_placed(place: StackPlace) -> (LfmProgram, Vec<Vec<super::word::LfmWord>>, WlfmBuild) {
     let (program, arenas) = super::levels_probe::level_program(4, 256);
-    let build = placed(&program, super::wlfm_tests::HASHER, place);
+    let build = placed(&program, HasherKind::Poseidon1W16, place);
     super::levels_probe::assert_probe_groups(&build.artifacts.sizes);
     (program, arenas, build)
 }

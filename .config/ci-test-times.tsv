@@ -96,12 +96,10 @@
 4.541	lambda-vm-prover	tables::trace_builder::word_walk_tests::record_mode_with_streamed_word_families_builds_the_finish_built_tables
 4.487	lambda-vm-prover	lfm::two_card_levels_tests::a_level_split_over_two_drivers_proves_the_same_bytes
 4.350	lambda-vm-prover	tables::trace_builder::finish::stream_tests::the_finish_streams_exact_and_late_table_heights
-4.161	lambda-vm-prover	lfm::digested_tests::two_tables_points_of_one_height_swapped_are_refused_by_the_digest
 4.112	lambda-vm-prover	lfm::whir_block::words_tests::the_default_blocks_level_1_program_with_the_word_chips_is_pinned
 4.016	lambda-vm-prover	lfm::b3l_wlfm_tests::the_legs_arena_in_pieces_is_its_arena_under_both_families
 3.756	lambda-vm-prover	tables::trace_builder::windowed::light_walk_tests::the_light_walk_emits_today_s_lists_under_the_word_format
 3.552	lambda-vm-prover	tables::trace_builder::bus_net_tests::the_windowed_tables_balance_every_inner_bus
-3.551	lambda-vm-prover	lfm::wlfm_tests::the_dedup_encoding_round_trips_every_wlfm_proof
 3.533	lambda-vm-prover	tables::trace_builder::windowed::count_made_tests::the_levers_stack_on_the_lt_merge
 3.506	lambda-vm-prover	tables::trace_builder::in_row_forgery_tests::two_slots_consuming_each_others_tokens_are_refused_by_the_range_check
 3.461	lambda-vm-prover	lfm::last_level_tests::the_lean_fixture_proves_under_each_last_level_lever
@@ -121,19 +119,16 @@
 2.460	lambda-vm-prover	tables::trace_builder::finish::stream_tests::the_finish_streams_the_small_keccak_guest_in_waves_and_sliding
 2.434	lambda-vm-prover	lfm::b3l_wlfm_tests::wide_narrow_and_streamed_prove_the_same_bytes
 2.358	lambda-vm-prover	lfm::program_fast_tests::the_parallel_compile_is_the_compile_at_every_slicing
-2.296	lambda-vm-prover	lfm::wlfm_tests::the_byte_minimising_schedule_round_trips_smaller_and_is_another_identity
 2.290	lambda-vm-prover	tables::trace_builder::in_row_forgery_tests::a_step_past_the_slots_reach_without_its_keep_alive_is_refused
 2.280	lambda-vm-prover	tables::copy_w_tests::the_census_holds_copy_w_to_its_call
 2.262	lambda-vm-prover	lfm::chip_records_tests::a_forged_prefix_word_in_a_later_chunk_is_refused
 2.232	lambda-vm-prover	tables::word_cpu_tests::every_word_table_constraint_breaks_alone_on_some_row
 2.155	lambda-vm-prover	lfm::pieces_tests::each_admission_check_refuses_in_pieces_as_in_the_whole_program
 2.153	lambda-vm-prover	tables::trace_builder::windowed::ecrec_defer_tests::a_windowed_build_counting_ecdas_beside_the_witnesses_builds_the_whole_run_tables
-2.120	lambda-vm-prover	lfm::wlfm_place_tests::every_stack_place_proves_the_same_bytes_under_blake3
 2.057	lambda-vm-prover	tables::trace_builder::windowed::card_records_tests::in_row_cpu_chunks_held_as_records_are_the_runs_tables
 2.021	lambda-vm-prover	lfm::pieces_tests::level_1_in_pieces_is_the_whole_program_at_every_point
 2.021	lambda-vm-prover	lfm::pieces_tests::the_count_pass_counted_a_chunk_at_a_time_is_the_whole_count
 1.977	lambda-vm-prover	lfm::b3l_wlfm_tests::a_cut_chip_round_trips_and_is_another_identity
-1.946	lambda-vm-prover	lfm::wlfm_tests::the_compact_encoding_round_trips_every_wlfm_proof_and_is_smaller
 1.936	stark	multilinear_table::batched::tests::pack::the_card_proves_the_host_references_packed_bytes
 1.934	lambda-vm-prover	tables::copy_w_tests::every_byte_pair_refuses_a_word_split_across_a_window_edge
 1.930	lambda-vm-prover	lfm::pieces_tests::the_default_verifier_refuses_each_pieces_mutant_by_its_rule
@@ -142,7 +137,6 @@
 1.867	lambda-vm-prover	lfm::b3l_wlfm_tests::the_direct_narrow_fill_is_the_wide_fill
 1.842	lambda-vm-prover	lfm::level_chain_tests::level_2_beside_its_prepare_is_level_2_after_it
 1.835	lambda-vm-prover	tests::windowed_builder_tests::windowed_builds_the_cut_tables_as_the_split_whole_run_tables
-1.798	lambda-vm-prover	lfm::wlfm_tests::the_final_polynomial_round_trips_smaller_and_is_another_identity
 1.776	lambda-vm-prover	tables::page_run_tests::a_private_blocks_init_word_past_32_bits_is_refused_by_its_half_check
 1.772	lambda-vm-prover	tables::trace_builder::windowed::ecrec_defer_tests::joined_deferred_calls_are_the_computed_calls
 1.769	lambda-vm-prover	tables::trace_builder::in_row_forgery_tests::every_register_runs_one_path_from_its_initial_token_to_its_final_one
@@ -181,7 +175,6 @@
 1.242	lambda-vm-prover	lfm::pieces_tests::the_joins_fences_refuse_what_they_hold
 1.207	lambda-vm-prover	lfm::lean_cap_tests::a_padding_rows_offer_is_refused_and_its_gate_is_load_bearing
 1.172	lambda-vm-prover	tables::trace_builder::finish::stream_tests::with_pages_first_the_sliding_stream_hands_the_pages_on_next
-1.171	lambda-vm-prover	lfm::wlfm_tests::the_evaluated_binding_round_trips_with_no_prepared_chain_and_is_another_identity
 1.143	lambda-vm-prover	lfm::b3l_wlfm_tests::a_non_canonical_felt_encoding_needs_the_canonicity_check
 1.105	lambda-vm-prover	lfm::lean_cap_tests::a_table_word_off_its_cell_is_refused_and_the_cell_read_is_load_bearing
 1.102	stark	multilinear_table::batched::tests::pack::a_bin_that_hands_back_proves_the_carried_bytes
@@ -226,11 +219,9 @@
 0.725	lambda-vm-prover	tables::trace_builder::word_walk_tests::ecrec_calls_build_balanced_traces_under_the_word_walk
 0.724	lambda-vm-prover	tables::trace_builder::windowed::parallel::tests::windows_walked_from_their_entries_build_the_whole_run_tables
 0.708	lambda-vm-prover	tables::trace_builder::finish::stream_tests::with_bitwise_from_tables_phase_bs_lt_jobs_build_the_tables_again
-0.697	lambda-vm-prover	lfm::wlfm_tests::the_host_build_is_the_provers_build
 0.696	lambda-vm-prover	tests::windowed_builder_tests::windowed_builds_keccak_rnd_at_finish_as_the_split_whole_run_table
 0.695	lambda-vm-prover	tables::trace_builder::in_row_forgery_tests::the_cpu_and_cpu32_constraints_read_zero_on_every_honest_row
 0.692	lambda-vm-prover	lfm::cluster_levels::tests::the_range_fixture_refuses_a_changed_point_in_either_leaf
-0.683	lambda-vm-prover	lfm::wlfm_leg_tests::the_leg_executes_an_honest_child_and_refuses_tampered_ones
 0.682	lambda-vm-prover	lfm::lean_mux_tests::the_blake3_w_leg_program_is_pinned
 0.681	lambda-vm-prover	tables::trace_builder::finish::stream_tests::a_miscounted_header_is_refused_by_the_stream
 0.680	lambda-vm-prover	block_whir::cluster::range::tests::cluster_compact_counts_decode_equals_the_dense_encoding
@@ -245,7 +236,6 @@
 0.636	lambda-vm-prover	tables::trace_builder::word_walk_tests::a_word_family_cut_into_several_tables_balances
 0.626	lambda-vm-prover	tables::trace_builder::word_walk_tests::word_chunks_handed_out_in_place_copy_no_row
 0.614	lambda-vm-prover	lfm::whir_block::words_tests::the_default_blocks_level_1_program_with_the_sha256_tables_is_pinned
-0.614	lambda-vm-prover	lfm::wlfm_place_tests::a_prepared_column_moved_after_its_commit_is_refused_in_every_place
 0.610	lambda-vm-prover	tables::trace_builder::windowed::parallel::history_tests::the_executors_history_is_the_lean_passs
 0.609	lambda-vm-prover	lfm::lean_cap_tests::a_read_through_one_trees_handle_is_not_answered_from_another
 0.606	stark	multilinear_block::spill_tests::a_regenerator_started_early_waits_for_each_tables_fate
@@ -255,10 +245,8 @@
 0.573	lambda-vm-prover	tables::page_run_tests::a_taller_block_would_mint_the_next_pages_words_twice
 0.571	stark	multilinear_table::tests::the_argument_proves_the_same_bytes_with_its_tables_on_the_card
 0.569	lambda-vm-prover	tests::constraint_set_tests_a::ecdas::ecdas_constraint_set_folder_capture_agree
-0.568	lambda-vm-prover	lfm::whir_b3_wleg_tests::the_blake3_leg_executes_an_honest_child_and_refuses_tampered_ones
 0.567	lambda-vm-prover	tests::block_whir_tests::an_early_keccak_rnd_table_laid_out_with_another_air_is_refused
 0.561	lambda-vm-prover	lfm::last_level_tests::a_changed_final_polynomial_value_is_refused
-0.559	lambda-vm-prover	lfm::whir_b3_wleg_tests::the_blake3_leg_refuses_a_tampered_opening
 0.555	lambda-vm-prover	lfm::pieces_tests::sealed_pieces_are_the_unsealed_program
 0.554	lambda-vm-prover	lfm::lean_cap_tests::a_dropped_multiplicity_is_refused
 0.553	lambda-vm-prover	tables::trace_builder::windowed::parallel::tests::a_dropped_entry_a_value_only_reader_reads_is_refused
@@ -274,13 +262,11 @@
 0.523	lambda-vm-prover	lfm::whir_block::words_tests::the_default_blocks_level_1_program_with_the_bn254_call_table_alone_is_pinned
 0.520	lambda-vm-prover	tables::copy_w_tests::a_carry_of_two_is_refused_by_its_bit
 0.514	ecsm	bn254::tests::bn_mainnet_frames_match
-0.513	lambda-vm-prover	lfm::wlfm_tests::the_blowup_16_arm_round_trips_and_is_another_identity
 0.512	lambda-vm-prover	tables::trace_builder::direct_count_tests::keccak_lookups_counted_directly_are_the_lists
 0.508	lambda-vm-prover	block_whir::regen::tests::the_early_window_keeps_its_frontier_until_the_finish_ends
 0.508	lambda-vm-prover	lfm::cluster_levels::tests::the_range_fixture_refuses_its_leaves_points_exchanged
 0.506	stark	regen::tests::a_deposit_waits_for_room_in_the_window
 0.504	lambda-vm-prover	tables::sha256_tests::a_round_byte_of_c_f_or_g_that_is_no_byte_forges_a_round
-0.493	lambda-vm-prover	lfm::wlfm_leg_tests::the_leg_absorbs_every_answer_before_the_draws_and_reads_the_fronts_cells
 0.486	lambda-vm-prover	tests::finish_direct_tests::bitwise_in_one_packed_pass_is_todays_packed_bitwise
 0.485	lambda-vm-prover	tables::trace_builder::windowed::lean_pass::tests::a_window_walked_without_one_of_its_entries_is_another_walk
 0.484	lambda-vm-prover	tables::call_tables_tests::a_chip_word_message_past_its_calls_t_plus_2_is_refused_by_the_census
@@ -292,13 +278,11 @@
 0.467	lambda-vm-prover	tests::ecdas_halves_tests::real_steps_hold_in_both_forms
 0.459	lambda-vm-prover	tables::trace_builder::finish::stream_tests::the_build_cap_bounds_the_tables_building_at_once
 0.451	lambda-vm-prover	tables::trace_builder::windowed::ecrec_defer_tests::the_join_refuses_what_does_not_pair_up
-0.449	lambda-vm-prover	lfm::wlfm_leg_tests::the_legs_public_balance_refuses_a_false_word_the_transcript_carries
 0.446	lambda-vm-prover	lfm::chip_records_tests::chip_records_host_fill_is_chip_trace
 0.444	lambda-vm-prover	tables::trace_builder::windowed::parallel::history_tests::rust_guests_walked_from_history_build_the_whole_run_tables
 0.440	lambda-vm-prover	tables::trace_builder::windowed::parallel::tests::windows_counted_where_made_build_the_whole_run_tables
 0.436	lambda-vm-prover	tables::trace_builder::windowed::lean_pass::tests::the_pass_keeps_the_walks_timestamps_registers_and_entries
 0.432	lambda-vm-prover	tables::trace_builder::windowed::light_walk_tests::the_light_walk_builds_the_same_tables
-0.430	lambda-vm-prover	lfm::wlfm_leg_tests::the_leg_refuses_a_tampered_opening
 0.427	lambda-vm-prover	tables::trace_builder::in_row_forgery_tests::the_pc_chain_cannot_run_past_the_exit_call
 0.427	lambda-vm-prover	tests::constraint_artifact_tests::all_table_artifacts_roundtrip_and_match_folders
 0.423	lambda-vm-prover	lfm::whir_block::words_tests::the_default_blocks_level_1_program_with_the_bn254_tables_is_pinned
@@ -316,7 +300,6 @@
 0.394	lambda-vm-prover	tables::sha256_tests::a_pointer_that_is_not_its_register_is_refused
 0.391	lambda-vm-prover	tables::trace_builder::in_row_forgery_tests::an_honest_nonzero_exit_is_refused_by_halts_read_of_x10
 0.389	lambda-vm-prover	tables::trace_builder::windowed::parallel::tests::an_entry_stamped_0_must_carry_the_images_value
-0.388	lambda-vm-prover	lfm::digested_tests::a_bound_levels_shape_from_its_rows_is_its_builds
 0.384	lambda-vm-prover	tables::page_run_tests::a_page_of_data_in_a_zero_block_is_refused_by_the_verifiers_cut
 0.383	lambda-vm-prover	tests::lt_multiplicity_poc::regression_negative_mu_twin_cannot_forge_5_lt_3
 0.379	lambda-vm-prover	tables::ecrec_w_tests::a_status_word_not_the_calls_is_refused_by_its_constraint
@@ -337,7 +320,6 @@
 0.338	lambda-vm-prover	tests::lt_multiplicity_poc::regression_negative_mu_twin_cannot_absorb_victim
 0.334	lambda-vm-prover	tables::trace_builder::in_row_forgery_tests::a_slot_consuming_its_own_token_is_refused_by_its_range_check
 0.329	lambda-vm-prover	lfm::whir_b3_tests::todays_chain_programs_are_byte_identical
-0.327	lambda-vm-prover	lfm::digested_tests::the_provers_own_columns_refuse_a_trace_whose_prefix_is_not_its_programs
 0.326	lambda-vm-prover	tables::copy_w_tests::an_operand_carry_cleared_is_refused_by_the_register_read
 0.326	lambda-vm-prover	tables::trace_builder::finish::stream_tests::a_records_fault_moves_every_keccak_rnd_table_with_a_row
 0.325	lambda-vm-prover	tables::copy_w_tests::an_edge_write_changing_an_untouched_byte_is_refused_by_its_identity
@@ -408,7 +390,6 @@
 0.227	lambda-vm-prover	tables::sha256_tests::a_schedule_half_or_carry_out_of_range_is_refused
 0.226	lambda-vm-prover	tables::keccak_w_tests::a_word_placed_but_not_read_is_refused_by_its_read_rule
 0.220	lambda-vm-prover	tables::word_cpu_tests::a_crossing_load_taken_as_one_word_is_refused_by_the_window
-0.219	lambda-vm-prover	lfm::digested_tests::a_bound_last_level_is_bound_to_its_program_by_the_hosts_evaluation
 0.219	lambda-vm-prover	tables::trace_builder::in_row_forgery_tests::the_pc_edge_rests_on_the_pc_double_read_bit_alone
 0.216	lambda-vm-prover	tables::trace_builder::in_row_forgery_tests::a_residual_read_consuming_its_own_token_is_refused_by_its_high_limb
 0.215	lambda-vm-prover	tables::copy_w_tests::an_operand_carry_claimed_below_the_line_is_refused_by_the_register_read
@@ -418,7 +399,6 @@
 0.213	stark	tests::local_lane_tests::a_local_retry_waits_for_store_room
 0.211	lambda-vm-prover	tables::word_cpu_tests::a_crossing_store_of_a_non_canonical_word_is_refused_by_its_value_pairs
 0.211	lambda-vm-prover	tests::block_whir_tests::every_air_program_is_its_unsimplified_walk
-0.210	lambda-vm-prover	lfm::digested_tests::every_fault_of_the_legs_digest_is_refused_by_the_host
 0.210	lambda-vm-prover	tables::copy_w_tests::a_memset_four_gib_below_its_gap_is_refused_by_the_gap_rule_s_carry
 0.210	lambda-vm-prover	tables::copy_w_tests::a_shift_changed_mid_call_is_refused_by_the_chain
 0.208	lambda-vm-prover	tables::bn254::tests::bn_address_bound_relaxed_by_eight_bytes_is_taken
@@ -498,7 +478,6 @@
 0.158	lambda-vm-prover	tables::sha256_tests::a_carry_that_is_no_bit_forges_a_result
 0.158	lambda-vm-prover	tables::sha256_tests::mu_that_is_no_bit_is_refused
 0.156	lambda-vm-prover	block_whir::cluster::tcp::tests::cluster_host_rejects_invalid_start_before_execution
-0.155	lambda-vm-prover	lfm::digested_tests::a_forged_digested_level_passes_its_leg_and_only_the_hosts_check_refuses_it
 0.155	lambda-vm-prover	tables::copy_w_tests::rows_after_the_first_at_another_time_are_refused_by_the_chain
 0.155	lambda-vm-prover	tables::keccak_w_tests::an_edge_word_split_between_an_unused_and_an_input_byte_is_refused_by_its_pair
 0.153	ecsm	tests::ecrec_tests::equal_chain_points_double_and_opposite_ones_have_no_key
@@ -506,8 +485,6 @@
 0.152	lambda-vm-prover	tables::sha256_tests::a_compression_without_its_call_is_refused
 0.152	lambda-vm-prover	tables::trace_builder::windowed::ecrec_defer_tests::ecdas_lookups_counted_beside_the_witnesses_are_the_rows_counted
 0.152	lambda-vm-prover	tables::word_cpu_tests::a_narrow_load_reading_a_split_byte_is_refused_by_its_pair
-0.151	lambda-vm-prover	lfm::digested_tests::one_cell_of_any_hosts_column_changed_is_refused
-0.150	lambda-vm-prover	lfm::wlfm_tests::a_stacked_proof_refuses_tampers
 0.150	lambda-vm-prover	tables::trace_builder::segmented_tests::a_list_with_compact_segments_chunks_as_its_concatenation
 0.150	stark	tests::phase_b_split_tests::two_drivers_prove_the_bytes_of_one
 0.149	lambda-vm-prover	tables::sha256_tests::a_block_byte_that_is_no_byte_forges_the_block
@@ -516,27 +493,21 @@
 0.147	lambda-vm-prover	tables::word_cpu_tests::a_narrow_store_splitting_its_bytes_across_the_halves_is_refused_by_its_second_pair
 0.146	lambda-vm-prover	tables::trace_builder::in_row_forgery_tests::a_word_delegate_row_sending_an_alu_lookup_is_refused_by_its_constraint_alone
 0.146	lambda-vm-prover	tables::word_cpu_tests::a_store_with_an_empty_one_hot_is_refused_by_its_sum
-0.145	lambda-vm-prover	lfm::digested_tests::a_leg_that_digests_other_cells_than_it_checks_would_let_a_forgery_through
 0.144	lambda-vm-prover	tests::bn254_block_tests::a_moved_result_in_the_finish_is_refused_by_name
 0.143	lambda-vm-prover	tables::trace_builder::windowed::head_tests::the_builder_walks_from_the_state_seeded_from_the_map
 0.142	lambda-vm-prover	tables::copy_w_tests::a_copy_of_2_to_the_32_bytes_or_more_is_refused_by_the_count_read
 0.142	lambda-vm-prover	tables::sha256_tests::a_round_byte_that_is_no_byte_forges_maj
-0.141	lambda-vm-prover	lfm::digested_tests::the_digested_check_refuses_each_tamper_by_its_reason
 0.141	lambda-vm-prover	tests::argue_fused_reference_tests::the_lowered_grid_parts_sum_to_the_whole_on_random_rows
 0.139	lambda-vm-prover	tables::sha256_tests::a_forged_result_breaks_the_feed_forward
 0.139	lambda-vm-prover	tables::trace_builder::word_walk_tests::a_run_crossing_two_to_the_32_carries_into_the_high_word
-0.137	lambda-vm-prover	lfm::wlfm_tests::the_fixture_round_trips_at_the_production_config
 0.136	lambda-vm-prover	block_whir::cluster::tests::replica_divergence_is_refused_before_observers
 0.136	lambda-vm-prover	tables::word_cpu_tests::a_store_writing_a_split_register_byte_is_refused_by_its_pair
-0.135	lambda-vm-prover	lfm::wlfm_place_tests::a_released_build_proves_no_more_and_keeps_its_artifacts
-0.133	lambda-vm-prover	lfm::wlfm_tests::the_count_trap_binds_nothing_at_count_zero_and_is_refused_at_the_airs_count
 0.133	lambda-vm-prover	tables::bn254::tests::bn_round_update_and_tickets_are_bound
 0.132	lambda-vm-prover	security_posture::tests::v5_refuses_a_changed_level_one_point
 0.132	lambda-vm-prover	tables::keccak_w_tests::a_count_changed_mid_call_is_refused_by_the_link
 0.132	lambda-vm-prover	tables::trace_builder::word_walk_tests::a_run_copying_across_two_to_the_32_carries_its_keys
 0.131	lambda-vm-prover	lfm::whir_block::words_tests::every_route_of_a_plan_with_page_blocks_is_held_and_its_leaves_emit
 0.130	lambda-vm-prover	lfm::last_level_tests::a_w_leg_refuses_a_child_under_the_last_levels_levers
-0.130	lambda-vm-prover	lfm::wlfm_tests::a_forged_instruction_column_is_refused_by_the_prepared_opening
 0.130	lambda-vm-prover	tables::sha256_tests::a_state_byte_that_is_no_byte_forges_the_state
 0.129	lambda-vm-prover	tables::word_memory_tests::a_packed_address_lets_a_low_pointer_read_the_stack
 0.129	stark	multilinear_table::batched::tests::pack::a_wrong_chunk_output_is_refused
@@ -546,7 +517,6 @@
 0.124	ecsm	tests::ecrec_tests::a_hash_of_zero_or_n_takes_the_second_chain
 0.124	lambda-vm-prover	lfm::whir_block::words_tests::a_word_plan_derives_and_every_leaf_emits
 0.122	lambda-vm-prover	tables::fp381::tests::an_unaligned_operand_reads_words_nothing_minted
-0.121	lambda-vm-prover	lfm::wlfm_leg_tests::the_leg_refuses_a_child_only_the_host_can_check
 0.121	lambda-vm-prover	tables::bn254::tests::bn_raw_zero_residue_is_refused
 0.119	lambda-vm-prover	lfm::cluster_levels::tests::range_leaf_uses_the_local_levels_stack_placement
 0.118	lambda-vm-prover	lfm::whir_bus_tests::every_interaction_is_what_the_host_probes
@@ -559,7 +529,6 @@
 0.115	lambda-vm-prover	tables::trace_builder::finish::stream_tests::a_one_byte_budget_streams_the_finish
 0.110	lambda-vm-prover	tables::bn254::tests::bn_chain_binds_the_call_time
 0.110	lambda-vm-prover	tables::trace_builder::row_count_tests::the_per_row_lookups_counted_on_the_pool_are_the_lists
-0.109	lambda-vm-prover	lfm::digested_tests::a_digested_levels_leg_publishes_the_hosts_digest_of_its_columns
 0.109	lambda-vm-prover	tests::constraint_set_tests_a::ecdas::ecdas_halves_constraint_set_folder_capture_agree
 0.107	lambda-vm-prover	lfm::whir_block::words_tests::the_word_statement_absorbs_its_seven_counts
 0.107	lambda-vm-prover	tables::air_index_sweep_tests::each_bus_id_carries_one_length_or_a_pinned_separating_constant
@@ -589,7 +558,6 @@
 0.091	lambda-vm-prover	tables::sha256_tests::a_state_replaced_at_t_cannot_take_an_overlapping_block
 0.090	lambda-vm-prover	tables::trace_builder::windowed::ecrec_defer_tests::an_opposite_points_call_is_deferred_and_joins_as_the_computed_call
 0.090	lambda-vm-prover	tests::ecrec_tests::the_counted_lookups_are_the_tables_sends
-0.089	lambda-vm-prover	lfm::wlfm_tests::a_forged_instruction_column_is_refused_by_the_evaluated_columns
 0.088	lambda-vm-prover	tables::air_index_sweep_tests::every_production_interaction_reads_inside_its_width
 0.088	lambda-vm-prover	tables::bn254::tests::bn_unreduced_scalar_r_plus_two_is_refused
 0.087	lambda-vm-prover	tables::fp381::tests::a_call_of_the_other_field_is_not_taken
@@ -607,7 +575,6 @@
 0.081	lambda-vm-prover	tests::block_whir_tests::block_wide_logup_at_the_group_maximum_is_pinned
 0.080	lambda-vm-prover	tables::arith256::tests::the_ecall_binds_one_row_to_the_cpus_call
 0.080	lambda-vm-prover	tables::arith256_wide::tests::the_ecall_binds_one_row_to_the_cpus_multiply_add
-0.079	lambda-vm-prover	lfm::digested_tests::only_the_levels_call_the_digesting_leg_program
 0.079	lambda-vm-prover	lfm::whir_b3_tests::chain::a_lean_blake3_chain_checks_its_tail_once_a_leaf
 0.079	lambda-vm-prover	tables::trace_builder::finish::stream_tests::a_header_counting_a_call_table_is_refused_by_the_stream
 0.078	lambda-vm-prover	block_whir::cluster::range::tests::cluster_compact_counts_preserve_dense_merge
@@ -750,7 +717,6 @@
 0.030	lambda-vm-prover	tests::commit_ood_host_tests::a_narrow_tables_answers_end_and_match_its_widened_columns
 0.030	stark	tests::phase_a_cs_probe_tests::the_merge_probe_runs_after_each_argue_and_moves_no_byte
 0.030	stark	tests::phase_a_cs_probe_tests::the_probe_runs_after_each_commit_and_moves_no_byte
-0.029	lambda-vm-prover	lfm::digested_tests::a_digest_reaching_a_point_off_a_word_boundary_is_refused_at_emit_time
 0.029	lambda-vm-prover	tables::local_bytes::tests::local_counts_from_records_equal_the_tables_columns
 0.029	lambda-vm-prover	tests::ecrec_tests::inf_on_a_valid_key_with_mirrored_y_is_refused_only_by_x_equality
 0.029	stark	tests::phase_b_overlap_tests::the_planned_overlap_under_retired_stacks_proves_the_same_bytes
@@ -786,7 +752,6 @@
 0.024	lambda-vm-prover	tests::ecrec_tests::the_other_root_of_r_is_refused
 0.024	lambda-vm-prover	tests::lean_diff::lean_diff_bitwise
 0.024	stark	tests::phase_b_overlap_tests::a_re_ranking_that_is_not_a_permutation_is_refused
-0.023	lambda-vm-prover	lfm::digested_tests::a_digested_child_is_verified_only_by_a_leg_that_publishes_its_digest
 0.023	lambda-vm-prover	lfm::whir_b3_tests::chain::a_blake3_chain_at_one_blowup_is_refused_by_the_verifier_at_the_other
 0.023	lambda-vm-prover	lfm::whir_b3_tests::round_form::the_out_of_domain_check_takes_the_successors_domain
 0.023	lambda-vm-prover	lfm::whir_batch_tests::the_packed_leg_computes_what_the_host_computes
@@ -805,8 +770,6 @@
 0.022	lambda-vm-prover	tests::ecrec_tests::wrong_scalars_are_refused
 0.022	stark	tests::phase_b_split_tests::a_failed_argue_on_either_driver_is_the_proves_error
 0.021	lambda-vm-prover	lfm::exec_identity_tests::in_order_waves_are_the_pieced_execution_in_any_landing_order
-0.021	lambda-vm-prover	lfm::wlfm_place_tests::a_prebuild_counts_its_prepared_cells
-0.021	lambda-vm-prover	lfm::wlfm_tests::a_wlfm_build_folds_the_frozen_chip_and_socket_bytes
 0.021	lambda-vm-prover	tables::keccak_w_tests::the_keccak_and_word_chip_constraint_programs_are_pinned
 0.021	lambda-vm-prover	tables::shift::count_direct_tests::count_direct_shift_lookups_match_the_listed_lookups_on_10000_rows
 0.021	lambda-vm-prover	tests::ecrec_tests::r_at_or_above_n_is_refused
@@ -816,7 +779,6 @@
 0.020	lambda-vm-prover	cluster_runner::tests::a_reason_cannot_add_an_entry_for_another_run
 0.020	lambda-vm-prover	lfm::whir_block::words_tests::an_elf_page_on_the_private_route_leaves_its_init_unchecked
 0.020	lambda-vm-prover	lfm::whir_onechain_tests::grouped_openings_execute_on_proofs_the_host_accepts
-0.020	lambda-vm-prover	lfm::wlfm_tests::every_field_of_the_round_form_moves_the_wlfm_identity
 0.020	lambda-vm-prover	tables::bn254::tests::bn_intermediate_infinity_is_refused
 0.020	lambda-vm-prover	tables::bn254::tests::bn_step_base_cannot_change_mid_chain
 0.020	stark	tests::phase_b_overlap_tests::a_failure_beside_an_argue_is_the_proves_error
@@ -825,7 +787,6 @@
 0.019	lambda-vm-prover	lfm::lean_beside_tests::a_prefill_of_another_size_is_not_taken
 0.019	lambda-vm-prover	lfm::whir_b3_tests::chain::a_blake3_chain_with_a_final_polynomial_executes_and_refuses_its_tampers
 0.019	lambda-vm-prover	lfm::whir_batch_tests::the_batched_leg_refuses_what_the_host_rejects
-0.019	lambda-vm-prover	lfm::wlfm_leg_tests::the_leg_refuses_a_child_whose_stacks_leave_a_prefix_unbound
 0.019	lambda-vm-prover	tables::arith256::tests::the_counted_lookups_are_the_tables_sends
 0.019	lambda-vm-prover	tables::call_tables_tests::every_string_the_reader_takes_re_encodes_to_itself
 0.019	lambda-vm-prover	tables::trace_builder::windowed::light_walk_tests::the_light_walk_takes_levels_0_to_2
@@ -920,7 +881,6 @@
 0.013	stark	tests::local_lane_tests::phase_as_end_cuts_a_local_retry_short
 0.013	stark	tests::local_lookup_tests::a_constant_chosen_after_the_local_challenges_is_refused_by_the_digests
 0.013	stark	tests::phase_b_overlap_tests::a_refusal_turns_the_rest_of_phase_b_serial
-0.012	lambda-vm-prover	lfm::digested_tests::one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob
 0.012	lambda-vm-prover	lfm::pieces_tests::no_emitter_reads_the_instructions_it_emitted
 0.012	lambda-vm-prover	lfm::whir_b3_tests::stacked::a_joint_blake3_leg_and_a_per_tree_one_refuse_each_others_proofs
 0.012	lambda-vm-prover	lfm::whir_block::words_tests::a_page_blocks_leg_holds_its_offset_at_the_blocks_height
@@ -968,7 +928,6 @@
 0.010	crypto	tests::grinding_determinism_tests::the_unpinned_search_returns_a_valid_nonce_no_smaller_than_the_smallest
 0.010	ecsm	bn254::tests::bn_field_matches_num_bigint
 0.010	lambda-vm-prover	cluster_runner::tests::a_marker_that_cannot_be_written_stops_before_the_replacement
-0.010	lambda-vm-prover	lfm::digested_tests::every_column_is_evaluated_at_its_point_as_its_extension
 0.010	lambda-vm-prover	lfm::exec_identity_tests::a_fast_setup_runs_the_same_waves
 0.010	lambda-vm-prover	lfm::exec_identity_tests::the_in_order_buckets_are_the_buckets
 0.010	lambda-vm-prover	lfm::pieces_tests::the_fronts_select_pass_is_decided_from_its_whole_count
@@ -1192,7 +1151,6 @@
 0.007	lambda-vm-prover	lfm::cluster_levels::tests::a_leaf_map_that_returns_to_an_earlier_leaf_is_refused
 0.007	lambda-vm-prover	lfm::default_block_tests::the_default_block_format_is_pinned_constant_by_constant
 0.007	lambda-vm-prover	lfm::device_permit::tests::armed_an_open_latch_or_a_dropped_guard_does_not_delay_a_prove
-0.007	lambda-vm-prover	lfm::digested_tests::the_test_switches_reach_no_other_thread_unless_carried
 0.007	lambda-vm-prover	lfm::exec_identity_tests::a_failed_walk_yields_no_records_at_all
 0.007	lambda-vm-prover	lfm::exec_identity_tests::a_pieced_execution_refuses_bad_pieces_and_bad_landings
 0.007	lambda-vm-prover	lfm::exec_identity_tests::a_streamed_execution_refuses_an_incomplete_or_malformed_landing
@@ -1424,7 +1382,6 @@
 0.006	lambda-vm-prover	lfm::device_permit::tests::armed_with_no_deferral_nothing_waits_and_an_unwaited_opener_is_harmless
 0.006	lambda-vm-prover	lfm::device_permit::tests::the_permit_line_reports_occupancy_against_the_level_wall
 0.006	lambda-vm-prover	lfm::device_permit::tests::unarmed_a_deferral_is_ignored
-0.006	lambda-vm-prover	lfm::digested_tests::the_columns_digest_keeps_every_value_on_a_word_boundary
 0.006	lambda-vm-prover	lfm::exec_identity_tests::a_word_of_a_piece_not_landed_or_in_no_piece_is_refused
 0.006	lambda-vm-prover	lfm::exec_identity_tests::public_words_short_of_the_programs_rows_are_refused
 0.006	lambda-vm-prover	lfm::last_level_tests::a_two_lever_last_level_is_refused_until_it_is_tested
@@ -1457,7 +1414,6 @@
 0.006	lambda-vm-prover	lfm::program_budget::tests::the_live_reading_takes_off_what_a_purge_could_return_and_no_more
 0.006	lambda-vm-prover	lfm::program_budget::tests::the_share_knob_reads_a_share_and_refuses_nonsense
 0.006	lambda-vm-prover	lfm::program_budget::tests::the_streaming_emitter_stops_at_an_error
-0.006	lambda-vm-prover	lfm::program_fast_tests::an_inadmissible_program_is_refused_by_the_beside_validator
 0.006	lambda-vm-prover	lfm::program_fast_tests::the_beside_nice_knob_is_named_and_off_by_default
 0.006	lambda-vm-prover	lfm::reach_profile::tests::a_const_depends_on_nothing_so_hoisting_it_is_sound
 0.006	lambda-vm-prover	lfm::tests::canonical_helper_sanity
@@ -1497,9 +1453,6 @@
 0.006	lambda-vm-prover	lfm::wlfm_leg::ladder_tests::a_wlfm_child_argues_one_layer_a_step
 0.006	lambda-vm-prover	lfm::wlfm_place_tests::the_card_budget_knob_reads_a_percent_and_refuses_nonsense
 0.006	lambda-vm-prover	lfm::wlfm_place_tests::the_stacks_knob_reads_its_words_and_refuses_nonsense
-0.006	lambda-vm-prover	lfm::wlfm_tests::the_coverage_rule_refuses_every_unbound_plan
-0.006	lambda-vm-prover	lfm::wlfm_tests::the_identity_text_of_a_one_layer_ladder_is_unmoved
-0.006	lambda-vm-prover	lfm::wlfm_tests::the_wlfm_query_rule_uses_the_test_posture
 0.006	lambda-vm-prover	security_posture::tests::the_posture_never_raises_a_grind
 0.006	lambda-vm-prover	security_posture::tests::with_the_feature_the_posture_is_test
 0.006	lambda-vm-prover	setup::tests::the_posture_sets_only_unset_knobs
@@ -1871,8 +1824,6 @@
 0.005	lambda-vm-prover	lfm::wlfm_place_tests::the_narrow_commit_knob_is_named_and_on_by_default
 0.005	lambda-vm-prover	lfm::wlfm_place_tests::the_narrow_store_knob_is_named_and_on_by_default
 0.005	lambda-vm-prover	lfm::wlfm_place_tests::the_phase_b_plan_steps_are_on_by_default
-0.005	lambda-vm-prover	lfm::wlfm_tests::only_an_opted_in_wlfm_proof_stops_at_a_final_polynomial
-0.005	lambda-vm-prover	lfm::wlfm_tests::the_wlfm_format_reads_no_environment
 0.005	lambda-vm-prover	security_posture::tests::range_83_refuses_a_v5_proof_with_an_empty_map
 0.005	lambda-vm-prover	tables::arith256::tests::a_forged_add_is_refused_only_by_f_adds_bit_rule
 0.005	lambda-vm-prover	tables::arith256::tests::a_limb_split_out_of_range_is_refused_by_its_check

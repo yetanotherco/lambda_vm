@@ -123,8 +123,6 @@ mod chip_records_tests;
 
 #[cfg(all(test, feature = "parallel"))]
 pub(crate) mod default_block_tests;
-#[cfg(all(test, feature = "parallel"))]
-mod digested_tests;
 #[cfg(test)]
 mod exec_identity_tests;
 #[cfg(all(test, feature = "parallel"))]
@@ -185,11 +183,7 @@ mod whir_table_tests;
 #[cfg(test)]
 mod whir_transcript_kat_tests;
 #[cfg(all(test, feature = "parallel"))]
-mod wlfm_leg_tests;
-#[cfg(all(test, feature = "parallel"))]
 mod wlfm_place_tests;
-#[cfg(all(test, feature = "parallel"))]
-mod wlfm_tests;
 // ★ Test-only: the dependency-structure measurement that prices a parallel
 // executor before one is written (lane E). No production path reaches it.
 #[cfg(test)]

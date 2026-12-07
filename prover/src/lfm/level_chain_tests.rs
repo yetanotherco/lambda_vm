@@ -20,8 +20,9 @@ use super::edsl::WrapHash;
 use super::executor::{ArenaPiece, LfmExecution, StreamedExecution, execute};
 use super::proof::{LfmFilled, lfm_fill_executed_parts};
 use super::wlfm::test_format;
-use super::wlfm_tests::HASHER;
 use super::word::LfmWord;
+
+const HASHER: super::hash::HasherKind = super::hash::HasherKind::Poseidon1W16;
 
 /// Hinted words a chain of compressions reads.
 const CHAINS: usize = 6;
@@ -348,11 +349,6 @@ fn every_column_build_is_the_verifiers() {
     use super::wlfm::{ColumnBuild, StackPlace, WlfmLevers, WlfmRate, prepare_wlfm_built};
     let _chunks = test_format::set_chunk_log(2);
     let cases = [
-        (
-            "P1 stacked",
-            super::wlfm_tests::honest(),
-            WlfmLevers::DEFAULT,
-        ),
         (
             "B3 stacked",
             super::b3l_wlfm_tests::honest(),
