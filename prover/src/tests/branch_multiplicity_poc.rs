@@ -221,20 +221,28 @@ fn prove_and_verify(rows: &[Row], victim: Option<u64>) -> bool {
 }
 
 /// Positive control: an honest BRANCH row answering the CPU verifies.
-#[test]
 fn control_honest_row_verifies() {
     assert!(prove_and_verify(&[honest_row()], None));
 }
 
 /// Control: an out-of-range IS_HALFWORD send with no twin has no receiver.
-#[test]
 fn control_out_of_range_victim_is_rejected() {
     assert!(!prove_and_verify(&[honest_row()], Some(HALF)));
 }
 
 /// Regression: the `μ = −1` twin can no longer absorb the victim's
 /// IS_HALFWORD[2^16] (accepted before BRANCH's μ was bounded).
-#[test]
 fn regression_negative_mu_twin_cannot_absorb_victim() {
     assert!(!prove_and_verify(&[honest_row(), twin_row()], Some(HALF)));
+}
+
+/// Each control above is accepted and each forgery refused, one case per
+/// test function; a failure names every case that failed.
+#[test]
+fn branch_multiplicity_poc_cases_hold() {
+    crate::tables::run_cases!(
+        control_honest_row_verifies,
+        control_out_of_range_victim_is_rejected,
+        regression_negative_mu_twin_cannot_absorb_victim,
+    );
 }

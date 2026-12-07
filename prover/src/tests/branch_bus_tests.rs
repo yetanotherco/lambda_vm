@@ -432,7 +432,6 @@ fn test_border_jalr_with_negative_offset() {
 // Soundness Tests (invalid lookups should be rejected)
 // =============================================================================
 
-#[test]
 fn test_soundness_wrong_next_pc() {
     // Sender expects next_pc = 0x1004, but receiver has wrong value
     let ops = vec![BranchOperation::new(0x1000, 4, 0, false)];
@@ -449,7 +448,6 @@ fn test_soundness_wrong_next_pc() {
     assert!(!prove_and_verify_custom(&ops, &receiver_rows));
 }
 
-#[test]
 fn test_soundness_wrong_jalr_flag() {
     // Sender expects JALR=false, receiver has JALR=true
     let ops = vec![BranchOperation::new(0x1000, 4, 0, false)];
@@ -468,7 +466,6 @@ fn test_soundness_wrong_jalr_flag() {
     assert!(!prove_and_verify_custom(&ops, &receiver_rows));
 }
 
-#[test]
 fn test_soundness_multiplicity_mismatch() {
     // Sender has 2 lookups, receiver only has 1
     let ops = vec![
@@ -489,7 +486,6 @@ fn test_soundness_multiplicity_mismatch() {
     assert!(!prove_and_verify_custom(&ops, &receiver_rows));
 }
 
-#[test]
 fn test_soundness_missing_receiver_row() {
     // Sender requests two different operations, receiver only has one
     let ops = vec![
@@ -511,7 +507,6 @@ fn test_soundness_missing_receiver_row() {
     assert!(!prove_and_verify_custom(&ops, &receiver_rows));
 }
 
-#[test]
 fn test_soundness_wrong_offset() {
     // Sender expects offset=4, receiver has different offset
     let ops = vec![BranchOperation::new(0x1000, 4, 0, false)];
@@ -635,4 +630,17 @@ mod mu_bound {
             );
         }
     }
+}
+
+/// Each branch bus forgery is refused. One case per forgery above (its doc comment says
+/// which check refuses it); a failure names every case that failed.
+#[test]
+fn branch_bus_forgeries_are_refused() {
+    crate::tables::run_cases!(
+        test_soundness_wrong_next_pc,
+        test_soundness_wrong_jalr_flag,
+        test_soundness_multiplicity_mismatch,
+        test_soundness_missing_receiver_row,
+        test_soundness_wrong_offset,
+    );
 }

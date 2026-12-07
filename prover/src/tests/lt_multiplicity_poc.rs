@@ -259,7 +259,6 @@ fn p_minus_1_carrier() -> (LtOperation, Row) {
 
 /// Positive control: honest LT rows answering the CPU verify. Without this, a
 /// "rejected" below would say nothing.
-#[test]
 fn control_honest_rows_verify() {
     let ops = [
         LtOperation::new(5, 3, false),
@@ -271,7 +270,6 @@ fn control_honest_rows_verify() {
 }
 
 /// Control: an out-of-range IS_HALFWORD send with no twin has no receiver.
-#[test]
 fn control_out_of_range_victim_is_rejected() {
     let op = LtOperation::new(HALF, 0, false);
     assert!(!prove_and_verify(
@@ -282,7 +280,6 @@ fn control_out_of_range_victim_is_rejected() {
 }
 
 /// Control: a twin whose carry no longer holds is rejected by `LtConstraints`.
-#[test]
 fn control_twin_with_broken_carry_is_rejected() {
     let op = LtOperation::new(HALF, 0, false);
     let mut twin = twin_row(&op, HALF);
@@ -292,7 +289,6 @@ fn control_twin_with_broken_carry_is_rejected() {
 
 /// Regression: a `μ = −1` twin absorbing another table's out-of-range
 /// IS_HALFWORD[2^16] (accepted before LT's μ was bounded).
-#[test]
 fn regression_negative_mu_twin_cannot_absorb_victim() {
     let op = LtOperation::new(HALF, 0, false);
     assert!(!prove_and_verify(
@@ -310,7 +306,6 @@ fn regression_negative_mu_twin_cannot_absorb_victim() {
 /// LT constraint holds, but `sub_3` is not a halfword. Twin C (`μ = −1`, op
 /// `2^16 − 0`) absorbs IS_HALFWORD[2^16]; D, the honest `2^16 − 0` row, cancels
 /// C on the ALU bus.
-#[test]
 fn regression_negative_mu_twin_cannot_forge_5_lt_3() {
     let op = LtOperation::new(5, 3, false);
     assert_eq!(honest_out(&op), 0);
@@ -337,7 +332,6 @@ fn regression_negative_mu_twin_cannot_forge_5_lt_3() {
 /// With the bound on ARE_BYTES, T's `μ=p−1` send lands on `ARE_BYTES[p−1]` (out
 /// of byte range, no receiver) and C's `IS_HALF[p−1]` is now itself uncancelled:
 /// both buses reject. A limb (IS_HALF) carrier can no longer reach the bound.
-#[test]
 fn are_bytes_bound_resists_in_table_carrier() {
     let op_a = LtOperation::new(5, 3, false);
     let mut a = honest_row(&op_a);
@@ -359,5 +353,19 @@ fn are_bytes_bound_resists_in_table_carrier() {
     assert!(
         !verified,
         "carrier no longer defeats the ARE_BYTES-bus bound"
+    );
+}
+
+/// Each control above is accepted and each forgery refused, one case per
+/// test function; a failure names every case that failed.
+#[test]
+fn lt_multiplicity_poc_cases_hold() {
+    crate::tables::run_cases!(
+        control_honest_rows_verify,
+        control_out_of_range_victim_is_rejected,
+        control_twin_with_broken_carry_is_rejected,
+        regression_negative_mu_twin_cannot_absorb_victim,
+        regression_negative_mu_twin_cannot_forge_5_lt_3,
+        are_bytes_bound_resists_in_table_carrier,
     );
 }

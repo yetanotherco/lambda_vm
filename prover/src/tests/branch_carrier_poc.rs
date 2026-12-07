@@ -265,7 +265,6 @@ fn forged_lt_rows() -> (LtOperation, Vec<Row>) {
 }
 
 /// Control: honest LT + honest BRANCH verify, so a rejection below means something.
-#[test]
 fn control_honest_lt_and_branch_verify() {
     let op = LtOperation::new(5, 3, false);
     let (b, _) = branch_carrier();
@@ -279,7 +278,6 @@ fn control_honest_lt_and_branch_verify() {
 }
 
 /// Control: the carrier row alone is rejected (its ARE_BYTES[p−1, 0] has no receiver).
-#[test]
 fn control_branch_carrier_alone_is_rejected() {
     let op = LtOperation::new(5, 3, false);
     let (honest, c) = branch_carrier();
@@ -298,7 +296,6 @@ fn control_branch_carrier_alone_is_rejected() {
 
 /// `5 < 3 = 1` with a real BRANCH carrier must be rejected. FAILS on 2c1335db5:
 /// the carrier's ARE_BYTES[p−1, 0] (+1) cancels T's bound send (−1).
-#[test]
 fn lt_forgery_with_branch_carrier_is_rejected() {
     let (op_a, lt_rows) = forged_lt_rows();
     let (honest, c) = branch_carrier();
@@ -335,7 +332,6 @@ fn branch_reencoded(offset: u64, honest_low1: u64, mu: FE) -> (Row, Row) {
 /// them on the BRANCH bus, and everything else lands in range. Batching the two
 /// byte checks into one `ARE_BYTES[μ, next_pc_low_1]` with multiplicity 1
 /// leaves B and C each with an uncancellable `+1` on an out-of-range tuple.
-#[test]
 fn lt_forgery_with_branch_cycle_is_rejected() {
     let (op_a, lt_rows) = forged_lt_rows();
     let (honest_b, b) = branch_reencoded(0xFF00, 255, -FE::from(2u64));
@@ -362,7 +358,6 @@ fn lt_forgery_with_branch_cycle_is_rejected() {
 /// a count a cheating prover may set to any field element. So every ARE_BYTES send
 /// of a dedup table must have the constant multiplicity 1, and together they must
 /// cover each of its μ columns.
-#[test]
 fn dedup_tables_bound_every_mu_with_constant_are_bytes_sends() {
     use crate::tables::{bytewise, dvrm, mul};
     let tables: [(&str, Vec<BusInteraction>, Vec<usize>); 5] = [
@@ -408,4 +403,17 @@ fn dedup_tables_bound_every_mu_with_constant_are_bytes_sends() {
             );
         }
     }
+}
+
+/// Each control above is accepted and each forgery refused, one case per
+/// test function; a failure names every case that failed.
+#[test]
+fn branch_carrier_poc_cases_hold() {
+    crate::tables::run_cases!(
+        control_honest_lt_and_branch_verify,
+        control_branch_carrier_alone_is_rejected,
+        lt_forgery_with_branch_carrier_is_rejected,
+        lt_forgery_with_branch_cycle_is_rejected,
+        dedup_tables_bound_every_mu_with_constant_are_bytes_sends,
+    );
 }

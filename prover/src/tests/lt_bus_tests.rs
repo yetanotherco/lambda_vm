@@ -282,7 +282,6 @@ fn prove_and_verify_custom(ops: &[LtOperation], receiver_rows: &[CustomLtRow]) -
 // Soundness Tests - Invalid lookups should be REJECTED
 // =============================================================================
 
-#[test]
 fn test_soundness_wrong_lt_result() {
     // Sender claims 5 < 10 = false (WRONG! Should be true)
     let ops = vec![LtOperation::new(5, 10, UNSIGNED)];
@@ -299,7 +298,6 @@ fn test_soundness_wrong_lt_result() {
     assert!(!prove_and_verify_custom(&ops, &receiver));
 }
 
-#[test]
 fn test_soundness_wrong_signed_result() {
     // Sender: -5 < 5 (signed) = true
     let lhs = (-5i64) as u64;
@@ -317,7 +315,6 @@ fn test_soundness_wrong_signed_result() {
     assert!(!prove_and_verify_custom(&ops, &receiver));
 }
 
-#[test]
 fn test_soundness_multiplicity_mismatch() {
     // Sender sends 2 lookups, receiver has multiplicity 1
     let ops = vec![
@@ -336,7 +333,6 @@ fn test_soundness_multiplicity_mismatch() {
     assert!(!prove_and_verify_custom(&ops, &receiver));
 }
 
-#[test]
 fn test_soundness_missing_receiver_row() {
     // Sender looks up (100, 200), receiver only has (5, 10)
     let ops = vec![LtOperation::new(100, 200, UNSIGNED)];
@@ -352,7 +348,6 @@ fn test_soundness_missing_receiver_row() {
     assert!(!prove_and_verify_custom(&ops, &receiver));
 }
 
-#[test]
 fn test_soundness_swapped_operands() {
     // Sender: 5 < 10, Receiver has 10 < 5
     let ops = vec![LtOperation::new(5, 10, UNSIGNED)];
@@ -368,7 +363,6 @@ fn test_soundness_swapped_operands() {
     assert!(!prove_and_verify_custom(&ops, &receiver));
 }
 
-#[test]
 fn test_soundness_wrong_signed_flag() {
     // Sender: unsigned comparison, receiver has signed
     let ops = vec![LtOperation::new(5, 10, UNSIGNED)];
@@ -382,4 +376,18 @@ fn test_soundness_wrong_signed_flag() {
     }];
 
     assert!(!prove_and_verify_custom(&ops, &receiver));
+}
+
+/// Each LT bus forgery is refused. One case per forgery above (its doc comment says
+/// which check refuses it); a failure names every case that failed.
+#[test]
+fn lt_bus_forgeries_are_refused() {
+    crate::tables::run_cases!(
+        test_soundness_wrong_lt_result,
+        test_soundness_wrong_signed_result,
+        test_soundness_multiplicity_mismatch,
+        test_soundness_missing_receiver_row,
+        test_soundness_swapped_operands,
+        test_soundness_wrong_signed_flag,
+    );
 }

@@ -223,7 +223,6 @@ fn prove_and_verify(rows: &[Vec<FE>], extra_half: Option<u64>) -> bool {
 }
 
 /// Positive control: honest `3 * 5 = 15` answering the CPU verifies.
-#[test]
 fn control_honest_mul_verifies() {
     let honest = generate_mul_trace(&[(MulOperation::new(3, false, 5, false), false)]);
     let row = honest.main_table.get_row(0).to_vec();
@@ -234,7 +233,6 @@ fn control_honest_mul_verifies() {
 /// `+1` at `ARE_BYTES[1, p−1]` (out of byte range, no receiver), which is why an
 /// IS_HALFWORD carrier cannot cancel it. The IS_HALFWORD bus carries no
 /// out-of-range residue from the bound.
-#[test]
 fn forgery_bound_residue_is_on_are_bytes() {
     let half: u64 = BusId::IsHalfword.into();
     let byte: u64 = BusId::AreBytes.into();
@@ -254,7 +252,6 @@ fn forgery_bound_residue_is_on_are_bytes() {
 }
 
 /// Known attack, no carrier: rejected (matches `multiplicity_forgery_poc`).
-#[test]
 fn forgery_without_carrier_is_rejected() {
     assert!(!prove_and_verify(&forged_mul_rows(), None));
 }
@@ -264,10 +261,21 @@ fn forgery_without_carrier_is_rejected() {
 /// can no longer cancel the twin's `μ_hi = −1` bound send (it lands on
 /// ARE_BYTES[1, p−1], out of byte range, with no receiver). The forgery is
 /// rejected even WITH the carrier.
-#[test]
 fn is_halfword_carrier_no_longer_defeats_byte_bound() {
     assert!(
         !prove_and_verify(&forged_mul_rows(), Some(minus_one())),
         "ARE_BYTES bound must resist an IS_HALFWORD carrier"
+    );
+}
+
+/// Each control above is accepted and each forgery refused, one case per
+/// test function; a failure names every case that failed.
+#[test]
+fn mul_mu_carrier_poc_cases_hold() {
+    crate::tables::run_cases!(
+        control_honest_mul_verifies,
+        forgery_bound_residue_is_on_are_bytes,
+        forgery_without_carrier_is_rejected,
+        is_halfword_carrier_no_longer_defeats_byte_bound,
     );
 }
