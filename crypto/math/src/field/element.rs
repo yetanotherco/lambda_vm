@@ -5,49 +5,45 @@ use crate::traits::ByteConversion;
 use crate::unsigned_integer::traits::IsUnsignedInteger;
 #[cfg(feature = "alloc")]
 use alloc::{format, string::String};
-#[cfg(any(
-    feature = "lambdaworks-serde-binary",
-    feature = "lambdaworks-serde-string"
-))]
+#[cfg(feature = "lambdaworks-serde-binary")]
 use core::fmt;
 use core::fmt::Debug;
 use core::iter::Sum;
-#[cfg(any(
-    feature = "lambdaworks-serde-binary",
-    feature = "lambdaworks-serde-string"
-))]
+#[cfg(feature = "lambdaworks-serde-binary")]
 use core::marker::PhantomData;
 use core::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Sub};
 use num_bigint::BigUint;
 use num_traits::Num;
-#[cfg(any(
-    feature = "lambdaworks-serde-binary",
-    feature = "lambdaworks-serde-string"
-))]
+#[cfg(feature = "lambdaworks-serde-binary")]
 use serde::Deserialize;
-#[cfg(any(
-    feature = "lambdaworks-serde-binary",
-    feature = "lambdaworks-serde-string"
-))]
+#[cfg(feature = "lambdaworks-serde-binary")]
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
-#[cfg(any(
-    feature = "lambdaworks-serde-binary",
-    feature = "lambdaworks-serde-string"
-))]
+#[cfg(feature = "lambdaworks-serde-binary")]
 use serde::ser::{Serialize, SerializeStruct, Serializer};
 
-use super::traits::{IsPrimeField, IsSubFieldOf, LegendreSymbol};
+use super::traits::{IsPrimeField, IsSubFieldOf};
 
 /// A field element with operations algorithms defined in `F`
 ///
 /// `#[repr(transparent)]` makes `FieldElement<F>` byte-identical to
 /// `F::BaseType`. Changing the `repr` or adding fields breaks any code that
 /// reinterprets a `FieldElement<F>` as its base type.
-#[allow(clippy::derived_hash_with_manual_eq)]
 #[repr(transparent)]
-#[derive(Debug, Clone, Hash, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct FieldElement<F: IsField> {
     value: F::BaseType,
+}
+
+/// Hashes the canonical value ([`IsField::canonicalize`]), as equality
+/// compares it: two encodings of one value hash alike. For a canonical value
+/// it is the derived hash of the base value, unchanged.
+impl<F: IsField> core::hash::Hash for FieldElement<F>
+where
+    F::BaseType: core::hash::Hash,
+{
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        F::canonicalize(&self.value).hash(state);
+    }
 }
 
 #[cfg(feature = "alloc")]
@@ -648,18 +644,6 @@ impl<F: IsPrimeField> FieldElement<F> {
         F::canonical(self.value())
     }
 
-    /// Returns the two square roots of a field element, provided it exists
-    /// The function returns the roots whenever the field element is a quadratic residue modulo p
-    pub fn sqrt(&self) -> Option<(Self, Self)> {
-        let sqrts = F::sqrt(&self.value);
-        sqrts.map(|(sqrt1, sqrt2)| (Self { value: sqrt1 }, Self { value: sqrt2 }))
-    }
-
-    /// Returns the Legendre symbol of a field element modulo p
-    pub fn legendre_symbol(&self) -> LegendreSymbol {
-        F::legendre_symbol(&self.value)
-    }
-
     /// Creates a `FieldElement` from a hexstring. It can contain `0x` or not.
     /// Returns an `CreationError::InvalidHexString`if the value is not a hexstring.
     /// Returns a `CreationError::EmptyString` if the input string is empty.
@@ -695,22 +679,6 @@ where
         let mut state = serializer.serialize_struct("FieldElement", 1)?;
         let data = self.value().to_bytes_be();
         state.serialize_field("value", &data)?;
-        state.end()
-    }
-}
-
-#[cfg(all(
-    feature = "lambdaworks-serde-string",
-    not(feature = "lambdaworks-serde-binary")
-))]
-impl<F: IsPrimeField> Serialize for FieldElement<F> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        use crate::alloc::string::ToString;
-        let mut state = serializer.serialize_struct("FieldElement", 1)?;
-        state.serialize_field("value", &F::canonical(self.value()).to_string())?;
         state.end()
     }
 }
@@ -756,8 +724,7 @@ where
                     }
                 }
                 let value = value.ok_or_else(|| de::Error::missing_field("value"))?;
-                let val = F::BaseType::from_bytes_be(&value).unwrap();
-                Ok(FieldElement::from_raw(val))
+                decode_value::<F, _>(&value)
             }
 
             fn visit_seq<S>(self, mut seq: S) -> Result<FieldElement<F>, S::Error>
@@ -772,8 +739,7 @@ where
                     value = Some(val);
                 }
                 let value = value.ok_or_else(|| de::Error::missing_field("value"))?;
-                let val = F::BaseType::from_bytes_be(&value).unwrap();
-                Ok(FieldElement::from_raw(val))
+                decode_value::<F, _>(&value)
             }
         }
 
@@ -782,68 +748,16 @@ where
     }
 }
 
-#[cfg(all(
-    feature = "lambdaworks-serde-string",
-    not(feature = "lambdaworks-serde-binary")
-))]
-impl<'de, F: IsPrimeField> Deserialize<'de> for FieldElement<F> {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(field_identifier, rename_all = "lowercase")]
-        enum Field {
-            Value,
-        }
-
-        struct FieldElementVisitor<F>(PhantomData<fn() -> F>);
-
-        impl<'de, F: IsPrimeField> Visitor<'de> for FieldElementVisitor<F> {
-            type Value = FieldElement<F>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-                formatter.write_str("struct FieldElement")
-            }
-
-            fn visit_map<M>(self, mut map: M) -> Result<FieldElement<F>, M::Error>
-            where
-                M: MapAccess<'de>,
-            {
-                let mut value: Option<&str> = None;
-                while let Some(key) = map.next_key()? {
-                    match key {
-                        Field::Value => {
-                            if value.is_some() {
-                                return Err(de::Error::duplicate_field("value"));
-                            }
-                            value = Some(map.next_value()?);
-                        }
-                    }
-                }
-                let value = value.ok_or_else(|| de::Error::missing_field("value"))?;
-                FieldElement::from_hex(&value).map_err(|_| de::Error::custom("invalid hex"))
-            }
-
-            fn visit_seq<S>(self, mut seq: S) -> Result<FieldElement<F>, S::Error>
-            where
-                S: SeqAccess<'de>,
-            {
-                let mut value: Option<&str> = None;
-                while let Some(val) = seq.next_element()? {
-                    if value.is_some() {
-                        return Err(de::Error::duplicate_field("value"));
-                    }
-                    value = Some(val);
-                }
-                let value = value.ok_or_else(|| de::Error::missing_field("value"))?;
-                FieldElement::from_hex(&value).map_err(|_| de::Error::custom("invalid hex"))
-            }
-        }
-
-        const FIELDS: &[&str] = &["value"];
-        deserializer.deserialize_struct("FieldElement", FIELDS, FieldElementVisitor(PhantomData))
-    }
+/// A decoded `value`: refused (an error, never a panic) when it is too short
+/// for the base type, and held as its canonical value
+/// ([`IsField::canonicalize`]), so a raw word at or above the modulus decodes
+/// to its residue. Bytes past the base type's width are ignored, as before.
+#[cfg(feature = "lambdaworks-serde-binary")]
+fn decode_value<F: IsField, E: de::Error>(bytes: &[u8]) -> Result<FieldElement<F>, E> {
+    let value = F::BaseType::from_bytes_be(bytes).map_err(|_| {
+        E::invalid_length(bytes.len(), &"the field's base type in big-endian bytes")
+    })?;
+    Ok(FieldElement::from_raw(F::canonicalize(&value)))
 }
 
 // ============================================================================

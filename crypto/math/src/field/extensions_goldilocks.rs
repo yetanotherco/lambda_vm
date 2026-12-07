@@ -11,31 +11,49 @@ use crate::field::{
 };
 use crate::traits::{AsBytes, ByteConversion};
 
+/// The two limbs as the cubic's three are written: big-endian from the top
+/// limb, little-endian from the bottom one.
 impl ByteConversion for [FpE; 2] {
     const BYTE_LEN: usize = 16;
 
     #[cfg(feature = "alloc")]
     fn to_bytes_be(&self) -> alloc::vec::Vec<u8> {
-        unimplemented!()
+        let mut bytes = ByteConversion::to_bytes_be(&self[1]);
+        bytes.extend(ByteConversion::to_bytes_be(&self[0]));
+        bytes
     }
 
     #[cfg(feature = "alloc")]
     fn to_bytes_le(&self) -> alloc::vec::Vec<u8> {
-        unimplemented!()
+        let mut bytes = ByteConversion::to_bytes_le(&self[0]);
+        bytes.extend(ByteConversion::to_bytes_le(&self[1]));
+        bytes
     }
 
-    fn from_bytes_be(_bytes: &[u8]) -> Result<Self, crate::errors::ByteConversionError>
+    fn from_bytes_be(bytes: &[u8]) -> Result<Self, crate::errors::ByteConversionError>
     where
         Self: Sized,
     {
-        unimplemented!()
+        const N: usize = 8;
+        if bytes.len() < N * 2 {
+            return Err(crate::errors::ByteConversionError::FromBEBytesError);
+        }
+        let x1 = FieldElement::from_bytes_be(&bytes[0..N])?;
+        let x0 = FieldElement::from_bytes_be(&bytes[N..N * 2])?;
+        Ok([x0, x1])
     }
 
-    fn from_bytes_le(_bytes: &[u8]) -> Result<Self, crate::errors::ByteConversionError>
+    fn from_bytes_le(bytes: &[u8]) -> Result<Self, crate::errors::ByteConversionError>
     where
         Self: Sized,
     {
-        unimplemented!()
+        const N: usize = 8;
+        if bytes.len() < N * 2 {
+            return Err(crate::errors::ByteConversionError::FromLEBytesError);
+        }
+        let x0 = FieldElement::from_bytes_le(&bytes[0..N])?;
+        let x1 = FieldElement::from_bytes_le(&bytes[N..N * 2])?;
+        Ok([x0, x1])
     }
 }
 
@@ -191,6 +209,10 @@ impl IsField for Degree2GoldilocksExtensionField {
 
     fn from_base_type(x: Self::BaseType) -> Self::BaseType {
         x
+    }
+
+    fn canonicalize(a: &Self::BaseType) -> Self::BaseType {
+        a.map(|limb| FpE::from_raw(limb.canonical_u64()))
     }
 
     fn double(a: &Self::BaseType) -> Self::BaseType {
@@ -410,6 +432,10 @@ impl IsField for Degree3GoldilocksExtensionField {
 
     fn from_base_type(x: Self::BaseType) -> Self::BaseType {
         x
+    }
+
+    fn canonicalize(a: &Self::BaseType) -> Self::BaseType {
+        a.map(|limb| FpE::from_raw(limb.canonical_u64()))
     }
 
     fn double(a: &Self::BaseType) -> Self::BaseType {

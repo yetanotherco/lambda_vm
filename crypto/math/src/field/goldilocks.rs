@@ -183,6 +183,10 @@ impl IsField for GoldilocksField {
         x
     }
 
+    fn canonicalize(a: &u64) -> u64 {
+        Self::canonical(a)
+    }
+
     #[inline(always)]
     fn double(a: &u64) -> u64 {
         Self::add(a, a)
