@@ -312,7 +312,7 @@ mod local_sender_multiplicity {
     }
 }
 
-// ★ Rounds past the last (audit wave 3, T4 F1). KECCAK_RC holds 32 rows: the 24
+// ★ Rounds past the last. KECCAK_RC holds 32 rows: the 24
 // round constants and eight padding rows `(24..31, rc = 0)`, all of them
 // tuples the KeccakRc bus balances at any multiplicity (the table's
 // multiplicities are the prover's). So a KECCAK_RND row at ROUND 24..31 with
