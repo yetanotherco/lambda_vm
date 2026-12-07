@@ -50,7 +50,11 @@ jobs:
       - name: Build programs
         if: ${{ steps.cache.outputs.cache-hit != 'true' }}
         run: |
+          # A partial cache hit (restore-keys) restores an older set of ELFs;
+          # empty the directory so a benchmark program the branch deleted is
+          # not run, nor saved back into the cache.
           mkdir -p ${{ matrix.branch }}_programs
+          find ${{ matrix.branch }}_programs -mindepth 1 -delete
           make -j compile-bench
           cp executor/program_artifacts/bench/*.elf ${{ matrix.branch }}_programs
 
