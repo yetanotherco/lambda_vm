@@ -6,7 +6,7 @@ pub mod ef_io;
 // with the host C runtime / test harness (Linux errors with "entry symbol
 // `main` declared multiple times"; macOS happens to tolerate it, which is why
 // host tests passed locally). Same treatment as the global allocator gating.
-#[cfg(target_arch = "riscv64")]
+#[cfg(all(target_arch = "riscv64", not(feature = "external-runtime")))]
 pub mod entrypoint;
 pub mod fp254;
 pub mod fp381;

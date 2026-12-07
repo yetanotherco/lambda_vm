@@ -10,8 +10,9 @@ make compile-cpp-ethone          # -> executor/program_artifacts/cpp/ethone.elf
 cli execute executor/program_artifacts/cpp/ethone.elf --private-input <block>.zeg0 --cycles --print-output
 ```
 
-Needs clang-18 and ld.lld-18, cmake, git, curl, a bare-metal `riscv64-unknown-elf-gcc`
-(its RV64IM libgcc only) and the LambdaVM sysroot (`make prepare-sysroot`), whose
+Needs clang-18 and ld.lld-18, cmake, git, curl, the Rust guest toolchain
+(`nightly-2026-02-01`), a bare-metal `riscv64-unknown-elf-gcc` (its RV64IM libgcc
+only) and the LambdaVM sysroot (`make prepare-sysroot`), whose
 newlib and GNU libstdc++ headers the guest compiles against. It links no libc or
 libstdc++: `platform/runtime.cpp` supplies what the guest uses.
 
@@ -45,9 +46,17 @@ libstdc++: `platform/runtime.cpp` supplies what the guest uses.
 - `runtime.cpp`: allocator (ziskethone's two-ended bump arena), EF I/O, libstdc++ ABI.
 - `mem.S`: `memcpy`/`memmove`/`memset` on the copy calls, `memcmp`, as the Rust guests.
 - `accel.cpp`: Keccak-256, SHA-256 and secp256k1 recovery on LambdaVM calls.
-  MODEXP, BLS12-381 and KZG point evaluation are not implemented yet and stop the run
-  with a panic when reached. RIPEMD-160, BLAKE2F, BN254 and P-256 are evmone's software.
-- `zkvm_u256_le_lambda.h`: the U256 ABI of ziskethone's evmone patches, in intx.
+  RIPEMD-160 and BLAKE2F are evmone's software.
+- `zkvm_u256_le_lambda.h`: the U256 ABI of ziskethone's evmone patches: the crypto
+  library's opcode hooks for DIV, SDIV, MOD, SMOD, ADDMOD and MULMOD, intx otherwise.
+
+## Crypto library (`crypto/`)
+
+A Rust static library on the ethrex guest's provider (`crypto/ethrex-crypto`): MODEXP,
+BN254 (G1 add, G1 mul, pairing), the EIP-2537 BLS12-381 operations, KZG point
+evaluation and P-256 as the EF `zkvm_*` functions, plus the U256 opcode hooks. It
+builds `lambda-vm-syscalls` with `external-runtime`: the C++ runtime keeps the entry,
+the memory routines and the heap (Rust allocates through `malloc`).
 
 Build options: ziskethone's evmone backend, software JUMPDEST analysis
 (`ZEG_JUMPDEST_SW`), block-hash public output mode (no EIP-8025 root).

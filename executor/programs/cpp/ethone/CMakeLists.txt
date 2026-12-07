@@ -4,6 +4,7 @@
 #   EVMONE_SRC      evmone with ziskethone's evmone patches applied
 #   INTX_INCLUDE    intx's include/ directory
 #   ETHONE_SYSROOT  the LambdaVM sysroot (newlib C and GNU libstdc++ headers)
+#   ETHONE_CRYPTO_LIB  the Rust crypto library (crypto/, a static library)
 #
 # Derived from ziskethone's cpp-guest/zisk/CMakeLists.txt. The guest sources and
 # evmone are compiled as there; the ZisK platform layer (startup, runtime, memory
@@ -38,14 +39,13 @@ list(FILTER GUEST_SRC EXCLUDE REGEX "/ffi\\.cpp$|/main\\.cpp$")
 file(GLOB EVMONE_CORE ${EVMONE_SRC}/lib/evmone/*.cpp)
 list(FILTER EVMONE_CORE EXCLUDE REGEX "/cpu_check\\.cpp$|/tracing\\.cpp$")
 
-# evmone's software precompiles, for every family with no LambdaVM call here:
-# RIPEMD-160, BLAKE2F, BN254 (with its pairing), P-256 and the secp256k1 software
-# recovery (the fallback of platform/accel.cpp). The families with a LambdaVM
-# call (Keccak, SHA-256, secp256k1 recovery) or with no implementation yet
-# (MODEXP, BLS12-381, KZG) go through ziskethone's EF-ABI wrappers below.
+# evmone's software precompiles where LambdaVM has nothing better: RIPEMD-160,
+# BLAKE2F and the secp256k1 software recovery (the fallback of platform/accel.cpp).
+# Every other family goes through ziskethone's EF-ABI wrappers below, onto
+# platform/accel.cpp (Keccak, SHA-256, secp256k1 recovery) or the Rust crypto
+# library (MODEXP, BN254, BLS12-381, KZG, P-256).
 file(GLOB PRECOMP_SRC ${EVMONE_SRC}/lib/evmone_precompiles/*.cpp)
-list(FILTER PRECOMP_SRC EXCLUDE REGEX "/bls\\.cpp$|/kzg\\.cpp$|/kzg_precomputed_lines\\.cpp$|/modexp\\.cpp$|/sha256\\.cpp$")
-file(GLOB PAIRING_SRC ${EVMONE_SRC}/lib/evmone_precompiles/pairing/bn254/*.cpp)
+list(FILTER PRECOMP_SRC EXCLUDE REGEX "/bls\\.cpp$|/kzg\\.cpp$|/kzg_precomputed_lines\\.cpp$|/modexp\\.cpp$|/bn254\\.cpp$|/secp256r1\\.cpp$|/sha256\\.cpp$")
 set(STATE_SRC ${EVMONE_SRC}/test/state/precompiles.cpp)
 
 set(ZISK_WRAPPERS
@@ -55,6 +55,8 @@ set(ZISK_WRAPPERS
   ${ZK}/modexp_zisk.cpp
   ${ZK}/bls12_381_eip2537.cpp
   ${ZK}/bls12_381_kzg.cpp
+  ${ZK}/bn254_eip196.cpp
+  ${ZK}/secp256r1_p256.cpp
   ${ZK}/stdcxx_stubs.cpp
   ${ZK}/tracer_stubs.cpp)
 
@@ -66,7 +68,7 @@ set(PLATFORM_SRC
   ${PLATFORM}/accel.cpp)
 
 add_executable(ethone.elf
-  ${GUEST_SRC} ${EVMONE_CORE} ${PRECOMP_SRC} ${PAIRING_SRC} ${STATE_SRC}
+  ${GUEST_SRC} ${EVMONE_CORE} ${PRECOMP_SRC} ${STATE_SRC}
   ${ZISK_WRAPPERS} ${PLATFORM_SRC})
 
 # ZEG_ZISK selects the guest paths of ziskethone (in-memory input, bump-allocator
@@ -82,6 +84,11 @@ target_compile_definitions(ethone.elf PRIVATE
   PROJECT_VERSION="0.24.0")
 target_compile_options(ethone.elf PRIVATE ${ETHONE_OPT_LIST}
   -Wno-unknown-attributes $<$<COMPILE_LANGUAGE:CXX>:-nostdinc++>)
+
+# ECADD reaches evmone's generic add_affine inside precompiles.cpp: the BN254
+# specialization routes it to zkvm_bn254_g1_add (as in ziskethone's ZisK build).
+set_source_files_properties(${STATE_SRC} PROPERTIES
+  COMPILE_OPTIONS "-include;${ZK}/bn254/add_affine_spec.hpp")
 
 # runtime.cpp's allocator copies with memcpy: keep it an out-of-line call.
 set_source_files_properties(${PLATFORM}/runtime.cpp PROPERTIES COMPILE_OPTIONS "-fno-builtin")
@@ -112,4 +119,7 @@ endif()
 target_link_options(ethone.elf PRIVATE
   -fuse-ld=lld -nostdlib -static
   -Wl,--gc-sections -Wl,-e,_start -Wl,-Map,${CMAKE_CURRENT_BINARY_DIR}/ethone.map)
-target_link_libraries(ethone.elf PRIVATE ${ETHONE_LIBGCC})
+if(NOT ETHONE_CRYPTO_LIB)
+  message(FATAL_ERROR "ETHONE_CRYPTO_LIB is not set (run build.sh)")
+endif()
+target_link_libraries(ethone.elf PRIVATE ${ETHONE_CRYPTO_LIB} ${ETHONE_LIBGCC})

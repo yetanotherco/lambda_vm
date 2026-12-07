@@ -11,8 +11,8 @@
 // 0xC000_0000, so operands are staged in static buffers when they do not qualify
 // (stack buffers near the top of the address space, unaligned pointers).
 //
-// The families still without a LambdaVM implementation (MODEXP, BLS12-381, KZG)
-// stop the run with a panic when reached: never a made-up result.
+// MODEXP, BN254, BLS12-381, KZG point evaluation and P-256 are the Rust crypto
+// library's (crypto/, the ethrex guest's provider).
 
 #include <cstddef>
 #include <cstdint>
@@ -24,15 +24,9 @@
 
 #include "zkvm_accelerators.h"
 
-extern "C" [[noreturn]] void zeg_lambda_panic(const char* msg, size_t len);
-
 namespace {
 
 constexpr uint64_t kTop = uint64_t{1} << 32;
-
-[[noreturn]] void unsupported(const char* what) {
-    zeg_lambda_panic(what, std::strlen(what));
-}
 
 inline bool below_boundary(uintptr_t addr, uint64_t last) {
     return (addr & (kTop - 1)) + last < kTop;
@@ -169,39 +163,6 @@ zkvm_status zkvm_secp256k1_ecrecover(const zkvm_secp256k1_hash* msg,
     if (!pt.has_value()) return ZKVM_EFAIL;
     pt->to_bytes(std::span<uint8_t, 64>{output->data, 64});
     return ZKVM_EOK;
-}
-
-// ---- not yet on LambdaVM calls: stop the run if reached ----------------------------
-zkvm_status zkvm_modexp(const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*, size_t,
-                        uint8_t*) {
-    unsupported("guest: MODEXP is not implemented on LambdaVM yet");
-}
-zkvm_status zkvm_kzg_point_eval(const zkvm_kzg_commitment*, const zkvm_kzg_field_element*,
-                                const zkvm_kzg_field_element*, const zkvm_kzg_proof*, bool*) {
-    unsupported("guest: KZG point evaluation is not implemented on LambdaVM yet");
-}
-zkvm_status zkvm_bls12_g1_add(const zkvm_bls12_381_g1_point*, const zkvm_bls12_381_g1_point*,
-                              zkvm_bls12_381_g1_point*) {
-    unsupported("guest: BLS12-381 is not implemented on LambdaVM yet");
-}
-zkvm_status zkvm_bls12_g1_msm(const zkvm_bls12_381_g1_msm_pair*, size_t, zkvm_bls12_381_g1_point*) {
-    unsupported("guest: BLS12-381 is not implemented on LambdaVM yet");
-}
-zkvm_status zkvm_bls12_g2_add(const zkvm_bls12_381_g2_point*, const zkvm_bls12_381_g2_point*,
-                              zkvm_bls12_381_g2_point*) {
-    unsupported("guest: BLS12-381 is not implemented on LambdaVM yet");
-}
-zkvm_status zkvm_bls12_g2_msm(const zkvm_bls12_381_g2_msm_pair*, size_t, zkvm_bls12_381_g2_point*) {
-    unsupported("guest: BLS12-381 is not implemented on LambdaVM yet");
-}
-zkvm_status zkvm_bls12_pairing(const zkvm_bls12_381_pairing_pair*, size_t, bool*) {
-    unsupported("guest: BLS12-381 is not implemented on LambdaVM yet");
-}
-zkvm_status zkvm_bls12_map_fp_to_g1(const zkvm_bls12_381_fp*, zkvm_bls12_381_g1_point*) {
-    unsupported("guest: BLS12-381 is not implemented on LambdaVM yet");
-}
-zkvm_status zkvm_bls12_map_fp2_to_g2(const zkvm_bls12_381_fp2*, zkvm_bls12_381_g2_point*) {
-    unsupported("guest: BLS12-381 is not implemented on LambdaVM yet");
 }
 
 }  // extern "C"
