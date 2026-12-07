@@ -2266,7 +2266,6 @@ fn range_leaf_inputs(
                 group_arena_words(
                     &plan,
                     group,
-                    &parts.tables,
                     parts.argue.as_ref(),
                     parts.local.as_ref(),
                     &parts.opening,

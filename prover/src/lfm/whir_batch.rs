@@ -1409,7 +1409,8 @@ pub(crate) fn emit_batched_walk_classed(
 /// ★ A block group's tables, batched: [`emit_batched_argue`] on the group's
 /// fork, then each table's preprocessed leg at the point its columns are
 /// claimed at — the host's `check_preprocessed` after `verify_argue`, which
-/// `block_verify_with` runs per table — leaving what the per-table walk leaves.
+/// `block_verify_with` runs per table — leaving a
+/// [`TableWalk`](super::whir_epoch::TableWalk).
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_batched_walk(

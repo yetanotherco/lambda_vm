@@ -6,13 +6,13 @@ use multilinear::stacking::StackedLayout;
 use multilinear::whir::Domain;
 
 use crate::tables::bitwise::NUM_PRECOMPUTED_COLS;
-use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
+use crate::tables::types::{FE, FEE, GoldilocksField};
 
 use super::builder::{Cell, Ext, LfmBuilder};
 use super::preprocessed::{emit_bitwise_preprocessed, emit_const_mle_at};
 use super::whir_chain::ChainShape;
 use super::whir_stacked::{StackedChainWires, emit_stacked_verify_chains};
-use super::whir_table::{TableProofWires, TableShape, TableVerdictWires, emit_table_verify};
+use super::whir_table::{TableShape, TableVerdictWires};
 use super::whir_transcript::WhirTranscript;
 use super::word::LfmWord;
 
@@ -94,7 +94,7 @@ pub(crate) fn emit_expected(
 }
 
 // =============================================================================
-// The per-table walk
+// Each table's preprocessed leg and the walk's result
 // =============================================================================
 
 /// Select the preprocessing check by AIR name, as in the host's DECODE lookup. A table's position
@@ -197,42 +197,6 @@ impl TableWalk {
     pub fn column_at(&self, index: usize) -> usize {
         self.widths[..index].iter().sum()
     }
-}
-
-/// Verify tables in host order, threading the transcript and immediately checking each table's
-/// preprocessing at its reduced point.
-#[allow(clippy::too_many_arguments)]
-pub fn emit_table_walk(
-    b: &mut LfmBuilder,
-    transcript: &mut WhirTranscript,
-    tables: &[TableProofWires<'_>],
-    shapes: &[TableShape<'_>],
-    plans: &[PreprocessedPlan<'_>],
-    slots: &[&[usize]],
-    z: Ext,
-    alpha_powers: &[Ext],
-    beta: Ext,
-) -> TableWalk {
-    assert_eq!(tables.len(), shapes.len(), "one shape per table proof");
-    assert_eq!(tables.len(), plans.len(), "one preprocessed plan per table");
-    assert_eq!(tables.len(), slots.len(), "one slot map per table");
-
-    let mut walk = TableWalk {
-        outputs: Vec::with_capacity(tables.len()),
-        points: Vec::with_capacity(tables.len()),
-        widths: Vec::with_capacity(tables.len()),
-        values: Vec::new(),
-    };
-
-    for (index, ((proof, shape), plan)) in tables.iter().zip(shapes).zip(plans).enumerate() {
-        let verdict = emit_table_verify(b, transcript, proof, shape, z, alpha_powers, beta);
-        emit_preprocessed_leg(b, plan, slots[index], shape, &verdict);
-        walk.outputs.push(verdict.bus_output);
-        walk.widths.push(verdict.column_values.len());
-        walk.values.extend(verdict.column_values.iter().copied());
-        walk.points.push(verdict.point);
-    }
-    walk
 }
 
 /// A table's reduced point and column values, borrowed.
@@ -460,127 +424,6 @@ pub(crate) const REGISTER_NAME: &str = "REGISTER";
 /// closed-form route.
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
 pub(crate) const CPU_NAME_PREFIX: &str = "CPU[";
-
-/// Keep proof-word order synchronized with [`hint_table_wires_shaped`] so each hint names its
-/// intended proof value.
-#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
-pub(crate) fn push_table_words(
-    words: &mut Vec<LfmWord>,
-    table: &stark::multilinear_table::TableProof<GoldilocksExtension>,
-) {
-    let ext = super::word::ext_word;
-    words.push(ext(&table.bus_output.0));
-    words.push(ext(&table.bus_output.1));
-    for layer in &table.gkr.layers {
-        for round in &layer.sumcheck.rounds {
-            words.extend(round.evaluations.iter().map(ext));
-        }
-        for value in [&layer.p_lo, &layer.p_hi, &layer.q_lo, &layer.q_hi] {
-            words.push(ext(value));
-        }
-    }
-    for round in &table.constraint.sumcheck.rounds {
-        words.extend(round.evaluations.iter().map(ext));
-    }
-    words.extend(table.constraint.factor_values.iter().map(ext));
-    for round in &table.constraint.reduce.sumcheck.rounds {
-        words.extend(round.evaluations.iter().map(ext));
-    }
-    words.extend(table.constraint.reduce.column_values.iter().map(ext));
-}
-
-/// One table's hinted wires, OWNED, because `TableProofWires` borrows them.
-#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
-pub(crate) struct TableWires {
-    bus_output: (Ext, Ext),
-    gkr: Vec<super::whir_gkr::GkrLayerWires>,
-    sumcheck: Vec<Vec<Ext>>,
-    factor_values: Vec<Ext>,
-    reduce_sumcheck: Vec<Vec<Ext>>,
-    column_values: Vec<Ext>,
-}
-
-impl TableWires {
-    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
-    pub(crate) fn borrow(&self) -> TableProofWires<'_> {
-        TableProofWires {
-            bus_output: self.bus_output,
-            gkr: &self.gkr,
-            sumcheck: &self.sumcheck,
-            factor_values: &self.factor_values,
-            reduce: super::whir_reduce::ReduceWires {
-                sumcheck: &self.reduce_sumcheck,
-                column_values: &self.column_values,
-            },
-        }
-    }
-}
-
-/// How many words [`push_table_words`] writes for a table of `shape`: the
-/// counts [`hint_table_wires_shaped`] hints, from the shape alone.
-#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
-pub(crate) fn table_words(shape: &TableShape<'_>) -> usize {
-    use super::whir_gkr::GKR_SUMCHECK_DEGREE;
-    use super::whir_reduce::REDUCE_DEGREE;
-    let layers = shape.gkr_layers();
-    let gkr: usize = (0..layers).map(|i| i * GKR_SUMCHECK_DEGREE + 4).sum();
-    2 + gkr
-        + shape.num_vars * shape.sumcheck_degree()
-        + shape.sources().len()
-        + shape.num_vars * REDUCE_DEGREE
-        + shape.num_columns
-}
-
-/// Derive hint counts from the AIR and stated table height. A proof cannot choose how many
-/// constraints or rounds this program reads.
-#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
-pub(crate) fn hint_table_wires_shaped(
-    b: &mut LfmBuilder,
-    arena: super::instr::ArenaId,
-    at: &mut u32,
-    shape: &TableShape<'_>,
-) -> TableWires {
-    use super::whir_gkr::GKR_SUMCHECK_DEGREE;
-    use super::whir_reduce::REDUCE_DEGREE;
-    let mut take = |b: &mut LfmBuilder, count: usize| -> Vec<Ext> {
-        (0..count)
-            .map(|_| {
-                let wire = b.hint_word(arena, *at).as_ext();
-                *at += 1;
-                wire
-            })
-            .collect()
-    };
-    let output = take(b, 2);
-    let gkr = (0..shape.gkr_layers())
-        .map(|i| {
-            let sumcheck: Vec<Vec<Ext>> = (0..i).map(|_| take(b, GKR_SUMCHECK_DEGREE)).collect();
-            let halves = take(b, 4);
-            super::whir_gkr::GkrLayerWires {
-                sumcheck,
-                p_lo: halves[0],
-                p_hi: halves[1],
-                q_lo: halves[2],
-                q_hi: halves[3],
-            }
-        })
-        .collect();
-    let degree = shape.sumcheck_degree();
-    let sumcheck: Vec<Vec<Ext>> = (0..shape.num_vars).map(|_| take(b, degree)).collect();
-    let factor_values = take(b, shape.sources().len());
-    let reduce_sumcheck: Vec<Vec<Ext>> = (0..shape.num_vars)
-        .map(|_| take(b, REDUCE_DEGREE))
-        .collect();
-    let column_values = take(b, shape.num_columns);
-    TableWires {
-        bus_output: (output[0], output[1]),
-        gkr,
-        sumcheck,
-        factor_values,
-        reduce_sumcheck,
-        column_values,
-    }
-}
 
 /// A group's chains, hinted for a stack of `polys` polynomials under `shape`: one
 /// chain per run of [`ChainShape::chains`], each at its run's shape — the count

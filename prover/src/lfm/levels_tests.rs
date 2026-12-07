@@ -14,9 +14,13 @@ use super::wlfm::{StackPlace, verify_wlfm};
 use crate::block_whir::{BlockFormat, BlockWhirProof};
 use stark::proof::options::{BaseFormat, ProofOptions};
 
-/// The small blocks' format over the 7-round BLAKE3 base.
+/// The small blocks' format over the 7-round BLAKE3 base, argued batched (the
+/// in-guest verifier's one argue).
 fn b3_format() -> BlockFormat {
-    crate::tests::block_whir_b3_tests::many_groups(BaseFormat::B3_WHIR)
+    BlockFormat {
+        argue: multilinear::whir_chain::ArgueFormat::BATCHED,
+        ..crate::tests::block_whir_b3_tests::many_groups(BaseFormat::B3_WHIR)
+    }
 }
 
 /// Each level of a driver's run against its own artifacts: a digested
@@ -355,7 +359,6 @@ fn the_blake3_levels_driver_proves_a_small_block() {
 fn the_blake3_levels_driver_proves_a_local_base_to_its_last_level() {
     use super::levels::prove_block_levels;
     let format = BlockFormat {
-        argue: multilinear::whir_chain::ArgueFormat::BATCHED,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::LeanLocal,
         ..b3_format()
     };

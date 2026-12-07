@@ -1030,7 +1030,7 @@ pub const DIGEST_PUBLIC_WORDS: usize = 2;
 pub(crate) fn child_planning(
     config: &multilinear::whir_chain::ChainConfig,
 ) -> Result<super::whir_block::BatchedPlanning, String> {
-    let planning = batched_cap(config)?.ok_or("a W-LFM child argues batched")?;
+    let planning = batched_cap(config)?;
     if planning.ladder() != multilinear::whir_chain::GkrLadder::Single {
         return Err(format!(
             "a W-LFM child argues its GKR ladders one tree layer a step, not {:?}",

@@ -20,7 +20,7 @@ use crate::block_whir::{
 
 use crate::tables::types::{FE, FEE};
 use crate::test_utils::asm_elf_bytes;
-use crate::tests::block_whir_b3_tests::{many_groups, options};
+use crate::tests::block_whir_b3_tests::options;
 use multilinear::whir_chain::{GroupFold, Round0Trees, RoundOpenings};
 use stark::proof::options::{BaseFormat, ProofOptions};
 
@@ -30,6 +30,15 @@ use super::instr::Instr;
 use super::whir_block::{WhirBlockPlan, block_leaf_arena, id_words, out_halves};
 use super::whir_chain::ChipRows;
 use super::word::{LfmWord, base_word, word_as_ext};
+
+/// The small BLAKE3 blocks' format (`block_whir_b3_tests::many_groups`), argued
+/// batched: the in-guest verifier's one argue.
+fn many_groups(base: BaseFormat) -> BlockFormat {
+    BlockFormat {
+        argue: multilinear::whir_chain::ArgueFormat::BATCHED,
+        ..crate::tests::block_whir_b3_tests::many_groups(base)
+    }
+}
 
 /// A small block proved under the BLAKE3 base (the base-only permit held for
 /// the prove alone) and accepted by the host verifier.

@@ -17,8 +17,8 @@
 //!    forks from the same `S_post`.
 //! 2. Per group of its own: its commit-time point, drawn from a fresh sponge
 //!    over its own roots — the front's cells — and refused in its domain
-//!    ([`emit_commit_ood_point`]); the fork, each table's argument with its
-//!    preprocessed leg ([`emit_table_walk`]), the group's opening with its
+//!    ([`emit_commit_ood_point`]); the fork, the group's batched argue with
+//!    each table's preprocessed leg, the group's opening with its
 //!    answers carried — the front's cells again ([`emit_group_walk_chains`]),
 //!    each prepared table's opening — #1010's epoch legs, on the fork.
 //! 3. Publishes the block layout ([`BlockLayout::child`]): the block's id, the
@@ -33,8 +33,8 @@
 //!
 //! [`WhirBlockPlan`] takes the statement's fields through the host
 //! verifier's own checks ([`crate::block_whir::block_frame`]); every shape comes
-//! from the AIR at the stated height, every count a leaf hints from that shape
-//! ([`hint_table_wires_shaped`]), every derived root from the program; the leaf
+//! from the AIR at the stated height, every count a leaf hints from that shape,
+//! every derived root from the program; the leaf
 //! partition and its carrier are the plan's. The proof is read only to fill a
 //! leaf's arena — the witness.
 
@@ -59,14 +59,13 @@ use super::compiler::{LfmProgram, compile};
 use super::whir_chain::{ChainShape, ChipRows, LeafQuery};
 use super::whir_epoch::{
     BITWISE_NAME, DECODE_NAME, GroupChainWires, KECCAK_RC_NAME, PreprocessedPlan,
-    PreprocessedRoute, REGISTER_NAME, TableWires, emit_absorb_roots, emit_expected,
-    emit_group_walk_chains, emit_table_walk, group_columns, hint_group_chains_shaped,
-    hint_table_wires_shaped, push_table_words, table_words,
+    PreprocessedRoute, REGISTER_NAME, emit_absorb_roots, emit_expected, emit_group_walk_chains,
+    group_columns, hint_group_chains_shaped,
 };
 use super::whir_stacked::{
     OodWires, StackedChainWires, stacked_verify_cost, stacked_verify_cost_ood,
 };
-use super::whir_table::{TableProofWires, TableShape, table_verify_cost};
+use super::whir_table::TableShape;
 use super::whir_transcript::{SpongeEntry, WhirTranscript};
 use super::word::{LfmWord, base_word};
 
@@ -587,6 +586,8 @@ impl WhirBlockPlan {
         let frame = block_frame(statement, elf_bytes, proof_options, format)
             .map_err(|e| format!("statement: {e:?}"))?;
         lap(0);
+        // Refused before anything else is derived: the leaves argue batched.
+        let planning = batched_cap(&frame.config)?;
         let round_form = matches!(
             frame.config.format.rounds,
             multilinear::whir_chain::RoundForm::Whir(_)
@@ -723,8 +724,8 @@ impl WhirBlockPlan {
                 }
                 _ => None,
             };
-            let classes = match (local_group, batched_cap(config)?) {
-                (Some(local), Some(planning)) => {
+            let classes = match local_group {
+                Some(local) => {
                     let start = groups[..g].iter().map(Vec::len).sum::<usize>();
                     let key = class_key(
                         list,
@@ -743,57 +744,45 @@ impl WhirBlockPlan {
                     };
                     Some(classes)
                 }
-                _ => None,
+                None => None,
             };
             group_classes.push(classes.clone());
-            let (tables, local_perms): (usize, Option<usize>) =
-                match (batched_cap(config)?, local_group) {
-                    (None, None) => (
-                        shapes
-                            .iter()
-                            .map(|shape| table_verify_cost(shape, entry).perms())
-                            .sum(),
-                        None,
-                    ),
-                    (Some(planning), None) => (
-                        super::whir_batch::batched_argue_cost(
+            let (tables, local_perms): (usize, Option<usize>) = match local_group {
+                None => (
+                    super::whir_batch::batched_argue_cost(
+                        &shapes,
+                        &owned.argue_plan(planning),
+                        planning.ladder(),
+                        entry,
+                    )
+                    .perms(),
+                    None,
+                ),
+                Some(local) => {
+                    let classes = classes.as_ref().expect("a local group's classes");
+                    let start = groups[..g].iter().map(Vec::len).sum::<usize>();
+                    let layout = &frame.stack_layouts[g];
+                    let own = local_transcript_perms(
+                        multilinear::stacked_eval::round0_trees(layout.num_polys(), config).len(),
+                        layout.num_polys(),
+                        local.digests[start..start + list.len()].len(),
+                        &classes.local.plan,
+                        planning.ladder(),
+                    );
+                    (
+                        super::whir_batch::batched_argue_cost_classed(
                             &shapes,
                             &owned.argue_plan(planning),
+                            &classes.global.plan,
+                            &classes.cost_pairs(),
                             planning.ladder(),
                             entry,
                         )
                         .perms(),
-                        None,
-                    ),
-                    (Some(planning), Some(local)) => {
-                        let classes = classes.as_ref().expect("a local group's classes");
-                        let start = groups[..g].iter().map(Vec::len).sum::<usize>();
-                        let layout = &frame.stack_layouts[g];
-                        let own = local_transcript_perms(
-                            multilinear::stacked_eval::round0_trees(layout.num_polys(), config)
-                                .len(),
-                            layout.num_polys(),
-                            local.digests[start..start + list.len()].len(),
-                            &classes.local.plan,
-                            planning.ladder(),
-                        );
-                        (
-                            super::whir_batch::batched_argue_cost_classed(
-                                &shapes,
-                                &owned.argue_plan(planning),
-                                &classes.global.plan,
-                                &classes.cost_pairs(),
-                                planning.ladder(),
-                                entry,
-                            )
-                            .perms(),
-                            Some(own),
-                        )
-                    }
-                    (None, Some(_)) => {
-                        return Err("local lookups are argued batched alone".to_string());
-                    }
-                };
+                        Some(own),
+                    )
+                }
+            };
             let group_shapes: Vec<(usize, usize)> = list.iter().map(|&t| frame.shapes[t]).collect();
             let (_, group_of) = group_columns(&group_shapes);
             let layout = &frame.stack_layouts[g];
@@ -2098,25 +2087,31 @@ fn local_transcript_perms(
     cost.perms()
 }
 
-/// The batched argue's planning constants when the block's format batches its
-/// groups: its bin cap, its GKR packing and its GKR ladder, all the format's.
+/// The batched argue's planning constants: its bin cap, its GKR packing and
+/// its GKR ladder, all the format's. The in-guest verifier argues each group
+/// batched; a per-table format is refused here, so no leaf or level plan
+/// derives under it.
 pub(crate) fn batched_cap(
     config: &multilinear::whir_chain::ChainConfig,
-) -> Result<Option<BatchedPlanning>, String> {
+) -> Result<BatchedPlanning, String> {
     use multilinear::whir_chain::ArgueFormat;
     match config.format.argue {
         ArgueFormat::Batched {
             bin_log_cells,
             pack,
             ladder,
-        } => Ok(Some(BatchedPlanning {
+        } => Ok(BatchedPlanning {
             bin_log_cells,
             pack,
             ladder,
-        })),
-        ArgueFormat::PerTable => Ok(None),
+        }),
+        ArgueFormat::PerTable => Err(PER_TABLE_REFUSED.to_string()),
     }
 }
+
+/// [`batched_cap`]'s refusal of a format that argues each table alone.
+pub(crate) const PER_TABLE_REFUSED: &str =
+    "the in-guest verifier argues each group batched: ArgueFormat::PerTable is refused";
 
 /// What plans a batched group, the format's three constants: the bin cap and
 /// how a table's interactions are laid into trees (the host's
@@ -3134,10 +3129,9 @@ fn emit_leaf_group(
     let group_roots = &carried[dw * root_at..dw * (root_at + trees.len())];
     // A group under local lookups argues its local class first, on its
     // own transcript: its commit-time one, continued.
-    // (The plan derived each local group's classes, batched: a local
-    // format argued per table is refused at derive.)
-    let local = match (&plan.local, batched_cap(config)?, plan.local_classes(g)) {
-        (Some(local), Some(planning), Some(classes)) => Some(emit_local_argue(
+    let planning = batched_cap(config)?;
+    let local = match (&plan.local, plan.local_classes(g)) {
+        (Some(local), Some(classes)) => Some(emit_local_argue(
             b,
             plan,
             g,
@@ -3162,9 +3156,9 @@ fn emit_leaf_group(
     {
         fork.absorb_root(b, local.state);
     }
-    let walk = match (batched_cap(config)?, &local) {
-        (Some(planning), Some(local)) => {
-            let argue_plan = owned.argue_plan(planning);
+    let argue_plan = owned.argue_plan(planning);
+    let walk = match &local {
+        Some(local) => {
             let store = super::whir_batch::hint_batched_classed(
                 b,
                 arena,
@@ -3207,20 +3201,8 @@ fn emit_leaf_group(
                 beta,
             )
         }
-        (None, Some(_)) => unreachable!("a local group argues batched"),
-        (None, None) => {
-            let store: Vec<TableWires> = shapes
-                .iter()
-                .map(|shape| hint_table_wires_shaped(b, arena, at, shape))
-                .collect();
-            let wires: Vec<TableProofWires<'_>> = store.iter().map(TableWires::borrow).collect();
-            emit_table_walk(
-                b, &mut fork, &wires, &shapes, &plans, &slots, z, &ladder, beta,
-            )
-        }
         // The group's tables in one batched argue, its bins the host's.
-        (Some(planning), None) => {
-            let argue_plan = owned.argue_plan(planning);
+        None => {
             let store = super::whir_batch::hint_batched_shaped(
                 b,
                 arena,
@@ -3500,15 +3482,6 @@ pub fn block_leaf_groups(
     };
     let mut groups = Vec::with_capacity(plan.partition.leaf(k).len());
     for &g in plan.partition.leaf(k) {
-        let start = plan.group_start(g);
-        let tables = match batched_cap(&plan.frame.config)? {
-            None => proof
-                .proof
-                .tables
-                .get(start..start + plan.groups[g].len())
-                .ok_or("the proof is short of tables")?,
-            Some(_) => &[],
-        };
         let prepared = match plan.prepared.iter().position(|p| p.group == g) {
             Some(index) => Some(
                 proof
@@ -3526,7 +3499,6 @@ pub fn block_leaf_groups(
         groups.push(group_arena_words(
             plan,
             g,
-            tables,
             proof.argues.get(g),
             local.map(|argues| &argues[g]),
             opening,
@@ -3570,8 +3542,8 @@ pub(crate) fn first_groups_arena(
 }
 
 /// Test only: the host's sum of `p/q` over the first `k` groups' bus outputs,
-/// read from the base proof as its verifier reads them (each table's output,
-/// or each batched argue's), as one published word: what
+/// read from the base proof as its verifier reads them (each batched argue's),
+/// as one published word: what
 /// [`WhirBlockPlan::first_groups_program_marked`]'s program publishes last.
 #[cfg(test)]
 pub(crate) fn first_groups_bus_sum(
@@ -3582,26 +3554,11 @@ pub(crate) fn first_groups_bus_sum(
     use stark::multilinear_table::contribution;
     let mut sum = FEE::zero();
     for &g in plan.first_groups(k)? {
-        let outputs: Vec<&(FEE, FEE)> = match batched_cap(&plan.frame.config)? {
-            None => {
-                let start = plan.group_start(g);
-                proof
-                    .proof
-                    .tables
-                    .get(start..start + plan.groups[g].len())
-                    .ok_or("the proof is short of tables")?
-                    .iter()
-                    .map(|t| &t.bus_output)
-                    .collect()
-            }
-            Some(_) => proof
-                .argues
-                .get(g)
-                .ok_or("the proof is short of batched argues")?
-                .bus_outputs
-                .iter()
-                .collect(),
-        };
+        let outputs = &proof
+            .argues
+            .get(g)
+            .ok_or("the proof is short of batched argues")?
+            .bus_outputs;
         for output in outputs {
             sum += contribution(output).ok_or(format!("group {g}: a bus denominator is zero"))?;
         }
@@ -3629,18 +3586,16 @@ pub fn leaf_arena_under(
 }
 
 /// Group `g`'s words of a leaf's arena, from its share of the proof alone: its
-/// tables' proofs (the per-table format) or its local argue (under local
-/// lookups, a group that argues them) then its batched argue, its opening and
+/// local argue (under local lookups, a group that argues them) then its
+/// batched argue, its opening and
 /// its prepared opening. A group's words depend on nothing else, so a leaf can
 /// be fed each group as phase B finishes it. Refuses the shapes the plan does
 /// not derive, as [`block_leaf_arena`] does: under local lookups a local
 /// group's local argue of the plan's shape, an empty one (or none, as phase B
 /// hands a group over) for any other group; none at all without them.
-#[allow(clippy::too_many_arguments)]
 pub fn group_arena_words(
     plan: &WhirBlockPlan,
     g: usize,
-    tables: &[stark::multilinear_table::TableProof<GoldilocksExtension>],
     argue: Option<&stark::multilinear_table::BatchedArgue<GoldilocksExtension>>,
     local: Option<&stark::multilinear_table::batched::LocalArgue<GoldilocksExtension>>,
     opening: &multilinear::stacked_eval::StackedProof<GoldilocksField, GoldilocksExtension>,
@@ -3653,92 +3608,73 @@ pub fn group_arena_words(
     let group_tables = plan.groups.get(g).ok_or("a group the plan does not hold")?;
     let owned = Shapes::build(&refs, &frame.shapes, group_tables)?;
     let mut words = Vec::new();
-    match batched_cap(&frame.config)? {
-        None => {
-            for (slot, shape) in owned.table_shapes().iter().enumerate() {
-                let table = tables.get(slot).ok_or("the proof is short of tables")?;
-                let before = words.len();
-                push_table_words(&mut words, table);
-                if words.len() - before != table_words(shape) {
-                    return Err(format!(
-                        "table {} carries {} words, its shape {}",
-                        group_tables[slot],
-                        words.len() - before,
-                        table_words(shape)
-                    ));
-                }
-            }
+    let planning = batched_cap(&frame.config)?;
+    let argue = argue.ok_or("the proof is short of batched argues")?;
+    let shapes = owned.table_shapes();
+    // A local group's local argue first, then its global class's
+    // argue; any other group argues as today, with an empty local
+    // argue under local lookups.
+    let global_plan = match (&plan.local, local) {
+        (None, None) => None,
+        (None, Some(_)) => {
+            return Err(format!(
+                "group {g} carries a local argue under a plan without local lookups"
+            ));
         }
-        Some(planning) => {
-            let argue = argue.ok_or("the proof is short of batched argues")?;
-            let shapes = owned.table_shapes();
-            // A local group's local argue first, then its global class's
-            // argue; any other group argues as today, with an empty local
-            // argue under local lookups.
-            let global_plan = match (&plan.local, local) {
-                (None, None) => None,
-                (None, Some(_)) => {
-                    return Err(format!(
-                        "group {g} carries a local argue under a plan without local lookups"
-                    ));
-                }
-                // A group's share as phase B hands it over carries no local
-                // argue for a group that argues no local lookup.
-                (Some(_), None) if plan.local_classes(g).is_none() => None,
-                (Some(_), None) => {
-                    return Err(format!(
-                        "group {g} argues local lookups and carries no local argue"
-                    ));
-                }
-                (Some(_), Some(local)) if plan.local_classes(g).is_some() => {
-                    let classes = plan.local_classes(g).expect("a local group's classes");
-                    let expected =
-                        super::whir_batch::local_words(&classes.local.plan, planning.ladder());
-                    if local.bus_outputs.len() != classes.local.plan.trees()
-                        || local.gkr.len() != classes.local.plan.bins.len()
-                    {
-                        return Err(format!(
-                            "group {g}'s local argue carries {} trees and {} ladders, its plan {} and {}",
-                            local.bus_outputs.len(),
-                            local.gkr.len(),
-                            classes.local.plan.trees(),
-                            classes.local.plan.bins.len()
-                        ));
-                    }
-                    super::whir_batch::push_local_words(&mut words, local);
-                    if words.len() != expected {
-                        return Err(format!(
-                            "group {g}'s local argue carries {} words, its plan {expected}",
-                            words.len()
-                        ));
-                    }
-                    Some(classes.global.plan.clone())
-                }
-                (Some(_), Some(local)) => {
-                    if !local.is_empty() {
-                        return Err(format!(
-                            "group {g} argues no local lookup and carries a local argue"
-                        ));
-                    }
-                    None
-                }
-            };
-            let before = words.len();
-            let argue_plan = owned.argue_plan(planning);
-            let expected = super::whir_batch::batched_words_classed(
-                &shapes,
-                &argue_plan,
-                global_plan.as_ref().unwrap_or(&argue_plan),
-                planning.ladder(),
-            );
-            super::whir_batch::push_batched_words(&mut words, argue);
-            if words.len() - before != expected {
+        // A group's share as phase B hands it over carries no local
+        // argue for a group that argues no local lookup.
+        (Some(_), None) if plan.local_classes(g).is_none() => None,
+        (Some(_), None) => {
+            return Err(format!(
+                "group {g} argues local lookups and carries no local argue"
+            ));
+        }
+        (Some(_), Some(local)) if plan.local_classes(g).is_some() => {
+            let classes = plan.local_classes(g).expect("a local group's classes");
+            let expected = super::whir_batch::local_words(&classes.local.plan, planning.ladder());
+            if local.bus_outputs.len() != classes.local.plan.trees()
+                || local.gkr.len() != classes.local.plan.bins.len()
+            {
                 return Err(format!(
-                    "group {g}'s batched argue carries {} words, its shapes {expected}",
-                    words.len() - before
+                    "group {g}'s local argue carries {} trees and {} ladders, its plan {} and {}",
+                    local.bus_outputs.len(),
+                    local.gkr.len(),
+                    classes.local.plan.trees(),
+                    classes.local.plan.bins.len()
                 ));
             }
+            super::whir_batch::push_local_words(&mut words, local);
+            if words.len() != expected {
+                return Err(format!(
+                    "group {g}'s local argue carries {} words, its plan {expected}",
+                    words.len()
+                ));
+            }
+            Some(classes.global.plan.clone())
         }
+        (Some(_), Some(local)) => {
+            if !local.is_empty() {
+                return Err(format!(
+                    "group {g} argues no local lookup and carries a local argue"
+                ));
+            }
+            None
+        }
+    };
+    let before = words.len();
+    let argue_plan = owned.argue_plan(planning);
+    let expected = super::whir_batch::batched_words_classed(
+        &shapes,
+        &argue_plan,
+        global_plan.as_ref().unwrap_or(&argue_plan),
+        planning.ladder(),
+    );
+    super::whir_batch::push_batched_words(&mut words, argue);
+    if words.len() - before != expected {
+        return Err(format!(
+            "group {g}'s batched argue carries {} words, its shapes {expected}",
+            words.len() - before
+        ));
     }
     let layout = &frame.stack_layouts[g];
     let chain = plan.chain_shape(layout.n_stack());
@@ -3982,8 +3918,7 @@ mod pack_tests {
         use multilinear::whir_chain::GkrLadder;
         for ladder in [GkrLadder::Single, GkrLadder::Double] {
             let planning = super::batched_cap(&config(ArgueFormat::BATCHED.with_ladder(ladder)))
-                .expect("batched")
-                .expect("a batched plan");
+                .expect("batched");
             assert_eq!(planning.ladder(), ladder);
         }
         assert_eq!(
@@ -4006,19 +3941,23 @@ mod pack_tests {
     }
 
     /// ★ The in-guest verifier plans a batched group by the format's two
-    /// constants — its cap and its packing — and reads no other.
+    /// constants — its cap and its packing — and reads no other; a per-table
+    /// format is refused by name.
     #[test]
     fn the_recursion_plans_by_the_formats_cap_and_packing() {
         let production = super::batched_cap(&config(ArgueFormat::BATCHED)).expect("batched");
         assert_eq!(
             production,
-            Some(super::BatchedPlanning {
+            super::BatchedPlanning {
                 bin_log_cells: 26,
                 pack: GkrPack::PRODUCTION,
                 ladder: multilinear::whir_chain::GkrLadder::Single,
-            })
+            }
         );
-        assert_eq!(super::batched_cap(&config(ArgueFormat::PerTable)), Ok(None));
+        assert_eq!(
+            super::batched_cap(&config(ArgueFormat::PerTable)),
+            Err(super::PER_TABLE_REFUSED.to_string())
+        );
         let pack = GkrPack::Off;
         let packed = ArgueFormat::Batched {
             bin_log_cells: 26,
@@ -4027,11 +3966,11 @@ mod pack_tests {
         };
         assert_eq!(
             super::batched_cap(&config(packed)),
-            Ok(Some(super::BatchedPlanning {
+            Ok(super::BatchedPlanning {
                 bin_log_cells: 26,
                 pack,
                 ladder: multilinear::whir_chain::GkrLadder::Single,
-            }))
+            })
         );
     }
 }

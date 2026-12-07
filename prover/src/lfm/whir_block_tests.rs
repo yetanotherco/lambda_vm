@@ -32,7 +32,7 @@ pub(super) fn small_format() -> BlockFormat {
         b3_rounds: crate::block_whir::B3Rounds::Fri,
         max_groups: block_whir::BLOCK_MAX_GROUPS,
         prepared: true,
-        argue: ArgueFormat::PerTable,
+        argue: ArgueFormat::BATCHED,
         group: multilinear::whir_chain::GroupFold::PerPoly,
 
         leaf_query: crate::lfm::whir_chain::LeafQuery::V1,
@@ -175,7 +175,6 @@ struct ObservedGroup {
     roots: Vec<multilinear::whir_commit::Commitment>,
     /// Every carried polynomial's commit-time answer, in root order.
     commit_ood: Vec<crate::tables::types::FEE>,
-    tables: Vec<stark::multilinear_table::TableProof<crate::tables::types::GoldilocksExtension>>,
     argue:
         Option<stark::multilinear_table::BatchedArgue<crate::tables::types::GoldilocksExtension>>,
     /// The group's local argue under local lookups (empty for a group with
@@ -197,7 +196,7 @@ struct ObservedGroup {
 
 /// ★ What phase B hands over as each group's opening ends is the finished
 /// proof's share of that group: built from the observer's groups alone, every
-/// leaf's arena is the one the proof gives, under both argue formats, for a
+/// leaf's arena is the one the proof gives, for a
 /// streamed block (the production path).
 ///
 /// At blowup 4 ([`at_blowup_4`]): the test format's small stack makes a lone
@@ -211,8 +210,7 @@ struct ObservedGroup {
 fn the_groups_phase_b_hands_over_build_every_leafs_arena() {
     for (format, name) in [
         (at_blowup_4(small_format()), "all_instructions_64"),
-        (at_blowup_4(small_batched()), "all_instructions_64"),
-        (at_blowup_4(small_batched()), "test_keccak256"),
+        (at_blowup_4(small_format()), "test_keccak256"),
         // At blowup 2, the shipped rate: the lean leaf holds this format's
         // widest groups (0.82 of a leaf), where V1's do not.
         (lean_format(small_format()), "all_instructions_64"),
@@ -231,7 +229,6 @@ fn the_groups_phase_b_hands_over_build_every_leafs_arena() {
                 group: opened.group,
                 roots: opened.roots.to_vec(),
                 commit_ood: opened.commit_ood.to_vec(),
-                tables: opened.tables.to_vec(),
                 argue: opened.argue.cloned(),
                 local: opened.local.cloned(),
                 opening: opened.opening.clone(),
@@ -265,7 +262,6 @@ fn the_groups_phase_b_hands_over_build_every_leafs_arena() {
                 group_arena_words(
                     &plan,
                     m.group,
-                    &m.tables,
                     m.argue.as_ref(),
                     m.local.as_ref(),
                     &m.opening,
@@ -297,7 +293,6 @@ fn the_groups_phase_b_hands_over_build_every_leafs_arena() {
             let swapped = group_arena_words(
                 &plan,
                 0,
-                &seen[0].tables,
                 seen[0].argue.as_ref(),
                 seen[0].local.as_ref(),
                 &seen[1].opening,
@@ -436,7 +431,7 @@ fn dense_format() -> BlockFormat {
         b3_rounds: crate::block_whir::B3Rounds::Fri,
         max_groups: block_whir::BLOCK_MAX_GROUPS,
         prepared: true,
-        argue: ArgueFormat::PerTable,
+        argue: ArgueFormat::BATCHED,
         group: multilinear::whir_chain::GroupFold::PerPoly,
 
         leaf_query: crate::lfm::whir_chain::LeafQuery::V1,
@@ -629,7 +624,7 @@ fn lean_format(format: BlockFormat) -> BlockFormat {
 fn lean_block_leaves_execute_and_refuse_a_tampered_witness() {
     use super::instr::Instr;
     use multilinear::whir_chain::RoundOpenings;
-    let indexed = indexed_format(crate::hash_pin::BLOCK_BASE, ArgueFormat::PerTable);
+    let indexed = indexed_format(crate::hash_pin::BLOCK_BASE);
     for (format, name) in [
         (small_format(), "test_commit_4"),
         (indexed, "all_instructions_64"),
@@ -766,19 +761,10 @@ fn assert_estimate_heights(elf: &[u8], input: Vec<u8>) {
     println!("EXACT_HEIGHTS {}", expected.len());
 }
 
-/// [`small_format`] with each group's tables argued together at the format's
-/// cap.
-fn small_batched() -> BlockFormat {
-    BlockFormat {
-        argue: ArgueFormat::BATCHED,
-        ..small_format()
-    }
-}
-
 /// ★ Under the batched format every leaf executes over an honest block proof,
 /// publishing the plan's id, state and output, and their shares cancel: the
-/// batched groups close the block's bus across the leaves. Each group costs the
-/// leaf less than its tables argued one by one.
+/// batched groups close the block's bus across the leaves. A plan under the
+/// per-table format is refused at derive, by name.
 ///
 /// At blowup 4 ([`at_blowup_4`]): the test format's small stack makes a lone
 /// wide table that production cannot form, and at blowup 2 its leaf rows
@@ -786,7 +772,7 @@ fn small_batched() -> BlockFormat {
 #[test]
 #[ignore = "executes block leaves over small block proofs; box tier"]
 fn batched_block_leaves_execute_and_close_the_bus() {
-    let format = at_blowup_4(small_batched());
+    let format = at_blowup_4(small_format());
     for (name, leaves) in [
         ("all_instructions_64", Some(3)),
         ("test_commit_4", Some(2)),
@@ -796,17 +782,12 @@ fn batched_block_leaves_execute_and_close_the_bus() {
         let (elf, proof) = small_block(name, &format);
         assert_eq!(proof.argues.len(), proof.groups.len());
         let plan = plan_of(&elf, &proof, &format, leaves);
-        let per_table = plan_of(&elf, &proof, &at_blowup_4(small_format()), leaves);
         println!(
-            "WHIR BLOCK BATCHED LEAVES {name}: {} groups, costs {:?} (per table {:?}), partition {:?}",
+            "WHIR BLOCK BATCHED LEAVES {name}: {} groups, costs {:?}, partition {:?}",
             plan.num_groups(),
             plan.costs(),
-            per_table.costs(),
             plan.partition().leaves(),
         );
-        for (g, (batched, each)) in plan.costs().iter().zip(per_table.costs()).enumerate() {
-            assert!(batched <= each, "{name} group {g}: {batched} > {each}");
-        }
         let layout = plan.child_layout();
         let words = leaves_words(&plan, &proof);
         let id = id_words(plan.id());
@@ -818,9 +799,23 @@ fn batched_block_leaves_execute_and_close_the_bus() {
             sum += ext_of(&w[layout.sum()]);
         }
         assert_eq!(sum, FEE::zero(), "{name}: the leaves' shares cancel");
-        // The format is the plan's: a per-table plan has no reading of a
-        // batched proof, and a batched plan none of a per-table one.
-        assert!(block_leaf_arena(&per_table, &proof, 0).is_err());
+        let per_table = BlockFormat {
+            argue: ArgueFormat::PerTable,
+            ..format
+        };
+        let refused = WhirBlockPlan::derive(
+            &elf,
+            &ProofOptions::default_test_options(),
+            &per_table,
+            proof.statement(),
+            leaves,
+        )
+        .err();
+        assert_eq!(
+            refused.as_deref(),
+            Some(super::whir_block::PER_TABLE_REFUSED),
+            "{name}: a per-table plan is refused by name"
+        );
     }
 }
 
@@ -832,7 +827,7 @@ fn batched_block_leaves_execute_and_close_the_bus() {
 #[test]
 #[ignore = "executes block leaves over small block proofs; box tier"]
 fn a_batched_block_leaf_refuses_a_tampered_witness() {
-    let format = small_batched();
+    let format = small_format();
     let (elf, proof) = small_block("test_commit_4", &format);
     let plan = plan_of(&elf, &proof, &format, Some(1));
     run_leaf(&plan, &proof, 0, LeafChecks::ALL).expect("the honest leaf executes");
@@ -1160,15 +1155,13 @@ fn a_walk_reads_its_answers_from_the_fronts_cells() {
 
 // ============ D-ONECHAIN B2: the leaves over an `Indexed` block ============
 
-/// [`small_format`] at three polynomials a group under `base`, each group's
-/// tables argued per `argue` and its stacked polynomials opened by one chain
-/// per run of them (`GroupFold::Indexed`).
-fn indexed_format(base: stark::proof::options::BaseFormat, argue: ArgueFormat) -> BlockFormat {
+/// [`small_format`] at three polynomials a group under `base`, its stacked
+/// polynomials opened by one chain per run of them (`GroupFold::Indexed`).
+fn indexed_format(base: stark::proof::options::BaseFormat) -> BlockFormat {
     let small = small_format();
     BlockFormat {
         zf: small.zf.with_base(base),
         group_polys: 3,
-        argue,
         group: multilinear::whir_chain::GroupFold::Indexed,
         ..small
     }
@@ -1183,16 +1176,7 @@ fn indexed_format(base: stark::proof::options::BaseFormat, argue: ArgueFormat) -
 #[test]
 #[ignore = "executes block leaves over small block proofs; box tier"]
 fn an_indexed_blocks_leaves_execute_and_refuse_a_grouped_forgery() {
-    indexed_leaves_execute_and_refuse_a_grouped_forgery(ArgueFormat::PerTable);
-}
-
-/// [`an_indexed_blocks_leaves_execute_and_refuse_a_grouped_forgery`] with each
-/// group's tables argued together (`ArgueFormat::BATCHED`), the argue
-/// production runs: the pairing a default would ship, every leaf executed.
-#[test]
-#[ignore = "executes block leaves over small block proofs; box tier"]
-fn an_indexed_blocks_leaves_execute_under_the_batched_argue() {
-    indexed_leaves_execute_and_refuse_a_grouped_forgery(ArgueFormat::BATCHED);
+    indexed_leaves_execute_and_refuse_a_grouped_forgery();
 }
 
 /// ★ The base code's rate is the leaf's constant under one chain a run too, at
@@ -1205,7 +1189,7 @@ fn an_indexed_blocks_leaves_execute_under_the_batched_argue() {
 #[ignore = "executes block leaves over small block proofs; box tier"]
 fn an_indexed_blocks_leaves_at_one_blowup_refuse_a_block_at_the_other() {
     let at = |blowup: u8| {
-        let mut f = indexed_format(crate::hash_pin::BLOCK_BASE, ArgueFormat::BATCHED);
+        let mut f = indexed_format(crate::hash_pin::BLOCK_BASE);
         f.zf.whir_blowup = blowup;
         f
     };
@@ -1258,7 +1242,7 @@ fn an_indexed_blocks_leaves_at_one_blowup_refuse_a_block_at_the_other() {
 fn a_leaf_of_one_group_opening_refuses_the_others_base() {
     use multilinear::whir_chain::GroupFold;
     let base = crate::hash_pin::BLOCK_BASE;
-    let indexed = indexed_format(base, ArgueFormat::BATCHED);
+    let indexed = indexed_format(base);
     let per_poly = BlockFormat {
         group: GroupFold::PerPoly,
         ..indexed
@@ -1343,12 +1327,12 @@ fn a_leaf_of_one_group_opening_refuses_the_others_base() {
     }
 }
 
-fn indexed_leaves_execute_and_refuse_a_grouped_forgery(argue: ArgueFormat) {
+fn indexed_leaves_execute_and_refuse_a_grouped_forgery() {
     use multilinear::whir_chain::RoundOpenings;
     let base = crate::hash_pin::BLOCK_BASE;
     // A grouped opening holds one round-0 tree a polynomial; one tree a run's
     // block leaves are `lean_block_leaves_execute_and_refuse_a_tampered_witness`'s.
-    let mut format = indexed_format(base, argue);
+    let mut format = indexed_format(base);
     format.zf.whir_trees = multilinear::whir_chain::Round0Trees::Each;
     let (elf, proof) = small_block("all_instructions_64", &format);
     let plan = plan_of(&elf, &proof, &format, Some(2));
@@ -1478,14 +1462,13 @@ fn indexed_leaves_execute_and_refuse_a_grouped_forgery(argue: ArgueFormat) {
 /// executes.
 fn forged_prepared_chain(
     base: stark::proof::options::BaseFormat,
-    argue: ArgueFormat,
     stack: usize,
     group_polys: usize,
     pick: impl Fn(&[(usize, usize, usize)]) -> Option<(usize, usize, usize)>,
 ) {
     use super::whir_chain::onechain_steps::{self, Step};
     use multilinear::whir_chain::{GroupFold, RoundOpenings};
-    let small = indexed_format(base, argue);
+    let small = indexed_format(base);
     let mut zf = small.zf;
     zf.whir_stack = StackVars::new(stack).expect("a valid stack");
     // The forged tree is one of a grouped opening's, one a polynomial.
@@ -1614,11 +1597,9 @@ fn forged_prepared_chain(
 #[test]
 #[ignore = "proves small blocks and executes their leaves; box tier"]
 fn a_grouped_prepared_stack_verifies_and_its_leaf_refuses_a_forgery() {
-    for argue in [ArgueFormat::PerTable, ArgueFormat::BATCHED] {
-        forged_prepared_chain(crate::hash_pin::BLOCK_BASE, argue, 8, 12, |chains| {
-            chains.iter().copied().find(|&(_, _, width)| width >= 2)
-        });
-    }
+    forged_prepared_chain(crate::hash_pin::BLOCK_BASE, 8, 12, |chains| {
+        chains.iter().copied().find(|&(_, _, width)| width >= 2)
+    });
 }
 
 /// The code review's M-g: a prepared stack SPLIT into two chains. Under a stack
@@ -1629,13 +1610,11 @@ fn a_grouped_prepared_stack_verifies_and_its_leaf_refuses_a_forgery() {
 #[test]
 #[ignore = "proves small blocks and executes their leaves; box tier"]
 fn a_split_prepared_stack_refuses_a_forgery_in_its_last_chain() {
-    for argue in [ArgueFormat::PerTable, ArgueFormat::BATCHED] {
-        split_prepared_stack_refuses_a_forgery_in_its_last_chain(argue);
-    }
+    split_prepared_stack_refuses_a_forgery_in_its_last_chain();
 }
 
-fn split_prepared_stack_refuses_a_forgery_in_its_last_chain(argue: ArgueFormat) {
-    forged_prepared_chain(crate::hash_pin::BLOCK_BASE, argue, 7, 24, |chains| {
+fn split_prepared_stack_refuses_a_forgery_in_its_last_chain() {
+    forged_prepared_chain(crate::hash_pin::BLOCK_BASE, 7, 24, |chains| {
         chains.iter().copied().rfind(|&(k, i, _)| {
             i >= 1
                 && chains

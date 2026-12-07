@@ -4181,7 +4181,6 @@ pub(super) fn prove_block_levels_format(
         usize,
         Vec<multilinear::whir_commit::Commitment>,
         Vec<crate::tables::types::FEE>,
-        Vec<stark::multilinear_table::TableProof<crate::tables::types::GoldilocksExtension>>,
         Option<stark::multilinear_table::BatchedArgue<crate::tables::types::GoldilocksExtension>>,
         Option<
             stark::multilinear_table::batched::LocalArgue<
@@ -4207,7 +4206,6 @@ pub(super) fn prove_block_levels_format(
                 opened.group,
                 opened.roots.to_vec(),
                 opened.commit_ood.to_vec(),
-                opened.tables.to_vec(),
                 opened.argue.cloned(),
                 opened.local.cloned(),
                 opened.opening.clone(),
@@ -4483,7 +4481,7 @@ pub(super) fn prove_block_levels_format(
             } else {
                 Box::new(prx.iter().collect::<Vec<_>>().into_iter())
             };
-            for (g, roots, answers, tables, argue, local, opening, prepared) in parts {
+            for (g, roots, answers, argue, local, opening, prepared) in parts {
                 landing.arrivals.push((g, now()));
                 if !landed[0] {
                     let front = super::whir_block::leaf_arena_under(
@@ -4508,7 +4506,6 @@ pub(super) fn prove_block_levels_format(
                 let words = super::whir_block::group_arena_words(
                     plan,
                     g,
-                    &tables,
                     argue.as_ref(),
                     local.as_ref(),
                     &opening,

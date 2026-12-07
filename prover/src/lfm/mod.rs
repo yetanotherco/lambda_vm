@@ -79,7 +79,6 @@ pub mod whir_bus;
 pub mod whir_chain;
 pub mod whir_epoch;
 pub mod whir_fold;
-pub mod whir_gkr;
 pub mod whir_open;
 pub mod whir_poly;
 pub mod whir_program;
@@ -179,8 +178,6 @@ mod whir_bus_tests;
 mod whir_chain_tests;
 #[cfg(test)]
 mod whir_fold_tests;
-#[cfg(test)]
-mod whir_gkr_tests;
 
 #[cfg(test)]
 mod whir_onechain_tests;

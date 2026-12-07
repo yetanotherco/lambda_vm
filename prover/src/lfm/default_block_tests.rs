@@ -2085,7 +2085,9 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.argue = multilinear::whir_chain::ArgueFormat::PerTable,
-        expect: Expect::ProverRefuses(&["ArgueFormatMismatch"]),
+        // The base prover's refusal, or the leaf plan's (whichever the driver
+        // reaches first).
+        expect: Expect::ProverRefuses(&["ArgueFormatMismatch", "ArgueFormat::PerTable is refused"]),
     },
     Mutant {
         name: "control-fib-2m",

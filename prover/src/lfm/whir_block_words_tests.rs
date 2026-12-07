@@ -2926,9 +2926,7 @@ fn class_split_findings(fault: super::local_faults::Fault) -> (Vec<String>, Vec<
         Ok(plan) => plan,
         Err(e) => return (vec![format!("derive refused: {e}")], Vec::new(), 0),
     };
-    let planning = super::batched_cap(&plan.frame.config)
-        .expect("a config")
-        .expect("batched");
+    let planning = super::batched_cap(&plan.frame.config).expect("batched");
     let local = plan.local.as_ref().expect("a local plan");
     let refs = plan.frame.airs.air_refs();
     let mut found = Vec::new();
