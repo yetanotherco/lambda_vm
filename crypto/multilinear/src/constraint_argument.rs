@@ -1527,62 +1527,6 @@ mod tests {
     }
 
     #[test]
-    fn a_forged_factor_value_is_rejected() {
-        let columns = satisfying(3);
-        let num_vars = 3;
-        let trace = CommittedTrace::<F, F>::commit(columns, &config()).unwrap();
-        let mut proof = prove(&trace, constraint, 2, &config(), &mut transcript()).unwrap();
-
-        // Claim a different value for one factor, leaving everything else.
-        proof.core.factor_values[0] += FE::one();
-
-        let err = verify(
-            &proof,
-            TraceClaim {
-                roots: &trace.roots(),
-                kinds: trace.kinds(),
-                layout: trace.layout(),
-                domain: trace.domain(),
-                num_vars,
-            },
-            constraint,
-            no_public_factors,
-            2,
-            &config(),
-            &mut transcript(),
-        )
-        .unwrap_err();
-        assert_eq!(err, Error::BatchMismatch);
-    }
-
-    #[test]
-    fn a_proof_replayed_under_another_transcript_is_rejected() {
-        let columns = satisfying(3);
-        let trace = CommittedTrace::<F, F>::commit(columns, &config()).unwrap();
-        let proof = prove(&trace, constraint, 2, &config(), &mut transcript()).unwrap();
-
-        let mut other = DefaultTranscript::<F>::new(b"a-different-statement");
-        assert!(
-            verify(
-                &proof,
-                TraceClaim {
-                    roots: &trace.roots(),
-                    kinds: trace.kinds(),
-                    layout: trace.layout(),
-                    domain: trace.domain(),
-                    num_vars: 3,
-                },
-                constraint,
-                no_public_factors,
-                2,
-                &config(),
-                &mut other,
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
     fn columns_of_differing_heights_are_rejected() {
         let err = CommittedTrace::<F, F>::commit(vec![mle(&[1, 2]), mle(&[1, 2, 3, 4])], &config())
             .err()

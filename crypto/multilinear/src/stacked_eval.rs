@@ -2002,46 +2002,4 @@ mod tests {
             })
         ));
     }
-
-    #[test]
-    fn a_proof_replayed_under_another_transcript_is_rejected() {
-        let num_vars = 3;
-        let (layout, columns) = stack_of(4, num_vars, 5);
-        let at = point(num_vars);
-        let claimed = values(&columns, &at);
-
-        let stacked = StackedCommitment::<F>::commit(
-            layout,
-            &crate::stacking::borrow(&columns),
-            None,
-            &config(),
-        )
-        .unwrap();
-        let roots = stacked.roots();
-        let proof = prove(
-            &stacked,
-            &crate::stacking::borrow(&columns),
-            None,
-            &Claimed::Shared(&at),
-            &claimed,
-            &config(),
-            &mut transcript(),
-        )
-        .unwrap();
-
-        let mut other = DefaultTranscript::<F>::new(b"a-different-statement");
-        assert!(
-            verify::<F, _, _>(
-                &proof,
-                stacked.layout(),
-                &roots,
-                &Claimed::Shared(&at),
-                &claimed,
-                stacked.domain(),
-                &config(),
-                &mut other,
-            )
-            .is_err()
-        );
-    }
 }

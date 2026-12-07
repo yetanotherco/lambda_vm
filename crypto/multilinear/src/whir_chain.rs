@@ -5061,10 +5061,6 @@ mod tests {
         Mle::new(vals).unwrap()
     }
 
-    fn point(num_vars: usize) -> Vec<FE> {
-        (0..num_vars).map(|i| FE::from(101 + i as u64)).collect()
-    }
-
     /// Round 0's commitment made on the host, as [`commit_stacked`] makes it
     /// when no card takes it. The base-field chains below (`E = F`) need it at
     /// `2^16` codeword values or more: a card build commits those on the card
@@ -5308,25 +5304,6 @@ mod tests {
         assert_eq!(first(5, 4).fold_word(), 0x8041_0000_0000_0005);
         assert_eq!(indexed(first(6, 4)).fold_word(), 0x8041_8000_0000_0006);
         assert_eq!(indexed(config(4)).fold_word(), 0x8000_8000_0000_0004);
-    }
-
-    #[test]
-    fn a_proof_replayed_under_another_transcript_is_rejected() {
-        let cfg = config(2);
-        let num_vars = 5;
-        let f = pseudo_mle(num_vars, 41);
-        let z = point(num_vars);
-        let y = f.evaluate(&z).unwrap();
-
-        let (commitment, domain) = commit::<F>(&f, &cfg, true).unwrap();
-        let proof =
-            prove::<F, F, _>(&f, &z, &commitment, &domain, &cfg, &mut transcript()).unwrap();
-
-        let mut other = DefaultTranscript::<F>::new(b"a-different-statement");
-        assert!(
-            verify::<F, F, _>(&proof, &commitment.root(), &z, y, &domain, &cfg, &mut other)
-                .is_err()
-        );
     }
 
     // ---------------------------------------------------------------

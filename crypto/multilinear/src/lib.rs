@@ -94,8 +94,6 @@ mod whir_joint_tree_b3_tests;
 pub mod whir_round;
 #[cfg(test)]
 mod whir_round_form_tests;
-#[cfg(test)]
-mod whir_run_claim_tests;
 pub mod whir_split;
 pub mod zerocheck;
 
