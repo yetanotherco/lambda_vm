@@ -4128,6 +4128,13 @@ const PINNED_HALF_WORD_SENDERS: &[(&str, &str, &str)] = &[
     ("FP2_254", "Column(8)", "MU, a bit column"),
     ("FP2_381", "Column(8)", "MU, a bit column"),
     ("FP381", "Column(8)", "MU, a bit column"),
+    // All five of JUMPDEST's: the bytes left (RLO) and the code's and the
+    // bitmap's low address limbs, each at the row's A.
+    (
+        "JUMPDEST",
+        "Column(0)",
+        "A, a bit column (IS_BIT, constraint 0, `jumpdest::constraint::FLAG_BITS`)",
+    ),
     ("KECCAK_W", "Column(402)", "μ, a bit column"),
     ("KECCAK_W", "Column(404)", "LAST, a bit column"),
     (
