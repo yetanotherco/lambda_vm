@@ -1,0 +1,146 @@
+diff --git a/cpp-guest/include/zeg/run.hpp b/cpp-guest/include/zeg/run.hpp
+index 8d23fb8..1557bd4 100644
+--- a/cpp-guest/include/zeg/run.hpp
++++ b/cpp-guest/include/zeg/run.hpp
+@@ -33,7 +33,20 @@ constexpr int kRunNoHashPartialStage = 2;
+ // 0. Returns `kRunNoHashPartialStage` (nonzero, outputs untouched) only when
+ // the ZEG_STAGE debug selector requested a partial run. Bad witnesses fatal
+ // via zeg::fatal rather than returning.
++//
++// `statement`, when non-null, receives what a full run established, for a public
++// statement wider than `out`: the parent state root the witness was checked
++// against, the post-execution state root, the execution block hash, the number
++// of transactions and the block timestamp.
++struct RunStatement {
++    uint8_t  parent_state_root[32];
++    uint8_t  state_root[32];
++    uint8_t  block_hash[32];
++    uint64_t tx_count;
++    uint64_t timestamp;
++};
++
+ int run(const uint8_t* input, size_t len, uint8_t out[32],
+-        uint8_t block_hash_out[32] = nullptr);
++        uint8_t block_hash_out[32] = nullptr, RunStatement* statement = nullptr);
+ 
+ } // namespace zeg
+diff --git a/cpp-guest/include/zeg/zisk_io.hpp b/cpp-guest/include/zeg/zisk_io.hpp
+index 9c2b917..0d02b93 100644
+--- a/cpp-guest/include/zeg/zisk_io.hpp
++++ b/cpp-guest/include/zeg/zisk_io.hpp
+@@ -18,6 +18,11 @@
+ 
+ #include "zkvm_io.h"
+ 
++#if defined(ZEG_LAMBDA)
++// LambdaVM: debug bytes go to the message the panic call carries (platform/runtime.cpp).
++extern "C" void zeg_lambda_putc(char c);
++#endif
++
+ namespace zeg::zisk {
+ 
+ struct Input {
+@@ -41,8 +46,12 @@ inline void set_output_bytes32(const uint8_t bytes[32]) { ::write_output(bytes,
+ 
+ // UART debug: write one byte to the console.
+ inline void uart_putc(char c) {
++#if defined(ZEG_LAMBDA)
++    zeg_lambda_putc(c);
++#else
+     *reinterpret_cast<volatile unsigned char *>(0xC0400200) =
+         static_cast<unsigned char>(c);
++#endif
+ }
+ 
+ // UART debug: write a NUL-terminated string.
+diff --git a/cpp-guest/src/run.cpp b/cpp-guest/src/run.cpp
+index 7004301..0fc6bbc 100644
+--- a/cpp-guest/src/run.cpp
++++ b/cpp-guest/src/run.cpp
+@@ -58,7 +58,8 @@ bool is_london_activation([[maybe_unused]] const intx::uint256& parent_base_fee)
+ 
+ } // namespace
+ 
+-int run(const uint8_t* input, size_t len, uint8_t out[32], uint8_t block_hash_out[32]) {
++int run(const uint8_t* input, size_t len, uint8_t out[32], uint8_t block_hash_out[32],
++        RunStatement* statement) {
+     // 1. Validate the ZEG0 magic + version directly on the in-memory buffer
+     //    (mirrors read_input_stream) and position the cursor past the 8-byte
+     //    magic+version prefix so it stays 8-byte aligned for the typed reads
+@@ -518,6 +519,13 @@ int run(const uint8_t* input, size_t len, uint8_t out[32], uint8_t block_hash_ou
+     if (block_hash_out != nullptr) {
+         std::memcpy(block_hash_out, execution_block_hash.bytes, 32);
+     }
++    if (statement != nullptr) {
++        std::memcpy(statement->parent_state_root, state_root.old_state_root().bytes, 32);
++        std::memcpy(statement->state_root, new_state_root.bytes, 32);
++        std::memcpy(statement->block_hash, execution_block_hash.bytes, 32);
++        statement->tx_count  = transactions.size();
++        statement->timestamp = consensus.timestamp();
++    }
+ #if defined(ZEG_HEAP_STATS)
+     // Only in heap-stats builds: even as a no-op the call changes the deployed
+     // ELF's code (and so its program VK).
+diff --git a/cpp-guest/zisk/zkvm_accelerators.h b/cpp-guest/zisk/zkvm_accelerators.h
+index 0ffeff5..a3c52d0 100644
+--- a/cpp-guest/zisk/zkvm_accelerators.h
++++ b/cpp-guest/zisk/zkvm_accelerators.h
+@@ -101,7 +101,7 @@ zkvm_status zkvm_keccak256(const uint8_t* data, size_t len, zkvm_keccak256_hash*
+  * a state that is not 8-byte aligned, so such a state is DMA-copied (CSR 0x813,
+  * one step each way) to an aligned local and back; an aligned one costs one
+  * test, or none when the compiler can see its alignment. */
+-#if defined(__riscv)
++#if defined(__riscv) && !defined(ZEG_LAMBDA)
+ static inline zkvm_status zkvm_keccak_f1600(uint64_t* state) {
+     if (__builtin_expect(((uintptr_t)state & 7) == 0, 1)) {
+         __asm__ volatile("csrs 0x800, %0" : : "r"(state) : "memory");
+diff --git a/cpp-guest/zisk/zkvm_mem.h b/cpp-guest/zisk/zkvm_mem.h
+index d777bf0..7df98ec 100644
+--- a/cpp-guest/zisk/zkvm_mem.h
++++ b/cpp-guest/zisk/zkvm_mem.h
+@@ -32,7 +32,7 @@ extern "C" {
+  * out-of-line path of zkvm_memset for a fill byte known only at run time. */
+ void* zkvm_memset_any(void* dst, int c, size_t n);
+ 
+-#if defined(__riscv)
++#if defined(__riscv) && !defined(ZEG_LAMBDA)
+ 
+ #define ZKVM_MEM_I static inline __attribute__((always_inline))
+ 
+@@ -82,6 +82,13 @@ ZKVM_MEM_I void* zkvm_memset(void* dst, int c, size_t n) {
+ #undef ZKVM_MEM_IMM
+ #undef ZKVM_MEM_I
+ 
++#elif defined(ZEG_LAMBDA)
++
++/* LambdaVM: the libc routines (platform/mem.S); constant small sizes inline. */
++static inline void* zkvm_memcpy(void* dst, const void* src, size_t n) { return __builtin_memmove(dst, src, n); }
++static inline int zkvm_memcmp(const void* a, const void* b, size_t n) { return __builtin_memcmp(a, b, n); }
++static inline void* zkvm_memset(void* dst, int c, size_t n) { return __builtin_memset(dst, c, n); }
++
+ #else /* !__riscv */
+ 
+ void* zkvm_memcpy(void* dst, const void* src, size_t n);
+diff --git a/cpp-guest/zisk/zkvm_u256_le.h b/cpp-guest/zisk/zkvm_u256_le.h
+index 769cf3f..10f0a49 100644
+--- a/cpp-guest/zisk/zkvm_u256_le.h
++++ b/cpp-guest/zisk/zkvm_u256_le.h
+@@ -27,6 +27,11 @@
+ #ifndef ZKVM_U256_LE_H
+ #define ZKVM_U256_LE_H
+ 
++#if defined(ZEG_LAMBDA)
++/* LambdaVM: portable implementations (platform/zkvm_u256_le_lambda.h). */
++#include "zkvm_u256_le_lambda.h"
++#else
++
+ #include "zkvm_accelerators.h"
+ 
+ #ifdef __cplusplus
+@@ -439,4 +444,6 @@ ZKVM_U256_LE_I zkvm_status zkvm_u256_le_signextend(const zkvm_u256_le* b,
+ } /* extern "C" */
+ #endif
+ 
++#endif /* ZEG_LAMBDA */
++
+ #endif /* ZKVM_U256_LE_H */
