@@ -31,7 +31,7 @@ mod jumpdest;
 mod keccakf;
 mod u256;
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::alloc::{GlobalAlloc, Layout};
 
 use ethrex_crypto::{Crypto, CryptoError};
 use lambda_vm_ethrex_crypto::LambdaVmEcsmCrypto;
@@ -39,18 +39,32 @@ use lambda_vm_ethrex_crypto::LambdaVmEcsmCrypto;
 const EOK: i32 = 0;
 const EFAIL: i32 = -1;
 
-static HEAP_READY: AtomicBool = AtomicBool::new(false);
-
-/// Points the archive's allocator (the Rust guest's bump allocator) at
-/// `[_end, 0xC000_0000)`. Every function here calls it first; a runtime whose
-/// `malloc` is `sys_alloc_aligned` calls it before its first allocation.
-/// Idempotent.
-#[unsafe(no_mangle)]
-pub extern "C" fn lambda_accel_init() {
-    if !HEAP_READY.swap(true, Ordering::Relaxed) {
-        lambda_vm_syscalls::allocator::init_allocator();
-    }
+unsafe extern "C" {
+    fn malloc(size: usize) -> *mut u8;
+    fn aligned_alloc(alignment: usize, size: usize) -> *mut u8;
 }
+
+/// Every Rust allocation in the archive comes from the C++ runtime's heap
+/// (`malloc`, 16-byte aligned; `aligned_alloc` above that), so the guest's heap
+/// has one owner. Nothing is freed: the runtime's heap is a bump allocator.
+struct CAlloc;
+
+unsafe impl GlobalAlloc for CAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        unsafe {
+            if layout.align() <= 16 {
+                malloc(layout.size())
+            } else {
+                aligned_alloc(layout.align(), layout.size())
+            }
+        }
+    }
+
+    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
+}
+
+#[global_allocator]
+static ALLOC: CAlloc = CAlloc;
 
 /// `len` bytes at `p`.
 unsafe fn input<'a>(p: *const u8, len: usize) -> &'a [u8] {
@@ -122,7 +136,6 @@ unsafe fn check(r: Result<bool, CryptoError>, verified: *mut bool) -> i32 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zkvm_keccak256(data: *const u8, len: usize, output: *mut u8) -> i32 {
-    lambda_accel_init();
     let h = LambdaVmEcsmCrypto.keccak256(unsafe { input(data, len) });
     unsafe { write(output, &h) };
     EOK
@@ -140,7 +153,6 @@ pub unsafe extern "C" fn zkvm_keccak_f1600(state: *mut u64) -> i32 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zkvm_sha256(data: *const u8, len: usize, output: *mut u8) -> i32 {
-    lambda_accel_init();
     let h = LambdaVmEcsmCrypto.sha256(unsafe { input(data, len) });
     unsafe { write(output, &h) };
     EOK
@@ -150,7 +162,6 @@ pub unsafe extern "C" fn zkvm_sha256(data: *const u8, len: usize, output: *mut u
 /// first (the EVM word).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zkvm_ripemd160(data: *const u8, len: usize, output: *mut u8) -> i32 {
-    lambda_accel_init();
     let h = LambdaVmEcsmCrypto.ripemd160(unsafe { input(data, len) });
     unsafe { write(output, &h) };
     EOK
@@ -169,7 +180,6 @@ pub unsafe extern "C" fn zkvm_secp256k1_ecrecover(
     recid: u8,
     output: *mut u8,
 ) -> i32 {
-    lambda_accel_init();
     let (msg, sig) = unsafe { (read::<32>(msg), read::<64>(sig)) };
     unsafe { status(ecrecover::recover_key(&sig, recid, &msg), output) }
 }
@@ -196,7 +206,6 @@ pub unsafe extern "C" fn zkvm_secp256r1_verify(
     pubkey: *const u8,
     verified: *mut bool,
 ) -> i32 {
-    lambda_accel_init();
     let (msg, sig, pk) = unsafe { (read::<32>(msg), read::<64>(sig), read::<64>(pubkey)) };
     let ok = LambdaVmEcsmCrypto.secp256r1_verify(&msg, &sig, &pk);
     unsafe { *verified = ok };
@@ -217,7 +226,6 @@ pub unsafe extern "C" fn zkvm_modexp(
     mod_len: usize,
     output: *mut u8,
 ) -> i32 {
-    lambda_accel_init();
     let r = unsafe {
         LambdaVmEcsmCrypto.modexp(
             input(base, base_len),
@@ -242,7 +250,6 @@ pub unsafe extern "C" fn zkvm_modexp(
 /// curve (the all-zero point is the identity).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zkvm_bn254_g1_add(p1: *const u8, p2: *const u8, result: *mut u8) -> i32 {
-    lambda_accel_init();
     let (a, b) = unsafe { (read::<64>(p1), read::<64>(p2)) };
     unsafe { status(LambdaVmEcsmCrypto.bn254_g1_add(&a, &b), result) }
 }
@@ -254,7 +261,6 @@ pub unsafe extern "C" fn zkvm_bn254_g1_mul(
     scalar: *const u8,
     result: *mut u8,
 ) -> i32 {
-    lambda_accel_init();
     let (p, k) = unsafe { (read::<64>(point), read::<32>(scalar)) };
     unsafe { status(LambdaVmEcsmCrypto.bn254_g1_mul(&p, &k), result) }
 }
@@ -268,7 +274,6 @@ pub unsafe extern "C" fn zkvm_bn254_pairing(
     num_pairs: usize,
     verified: *mut bool,
 ) -> i32 {
-    lambda_accel_init();
     let Some(len) = num_pairs.checked_mul(192) else {
         unsafe { *verified = false };
         return EFAIL;
@@ -297,7 +302,6 @@ pub unsafe extern "C" fn zkvm_blake2f(
     if f > 1 {
         return EFAIL;
     }
-    lambda_accel_init();
     fn words<const N: usize>(b: &[u8]) -> [u64; N] {
         core::array::from_fn(|i| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().unwrap()))
     }
@@ -325,7 +329,6 @@ pub unsafe extern "C" fn zkvm_kzg_point_eval(
     proof: *const u8,
     verified: *mut bool,
 ) -> i32 {
-    lambda_accel_init();
     let (c, z, y, p) = unsafe {
         (
             read::<48>(commitment),
@@ -346,14 +349,12 @@ pub unsafe extern "C" fn zkvm_kzg_point_eval(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zkvm_bls12_g1_add(p1: *const u8, p2: *const u8, result: *mut u8) -> i32 {
-    lambda_accel_init();
     let (a, b) = unsafe { (read::<96>(p1), read::<96>(p2)) };
     unsafe { status(LambdaVmEcsmCrypto.bls12_381_g1_add(g1(&a), g1(&b)), result) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zkvm_bls12_g2_add(p1: *const u8, p2: *const u8, result: *mut u8) -> i32 {
-    lambda_accel_init();
     let (a, b) = unsafe { (read::<192>(p1), read::<192>(p2)) };
     unsafe { status(LambdaVmEcsmCrypto.bls12_381_g2_add(g2(&a), g2(&b)), result) }
 }
@@ -366,7 +367,6 @@ pub unsafe extern "C" fn zkvm_bls12_g1_msm(
     num_pairs: usize,
     result: *mut u8,
 ) -> i32 {
-    lambda_accel_init();
     let Some(len) = num_pairs.checked_mul(128) else {
         return EFAIL;
     };
@@ -383,7 +383,6 @@ pub unsafe extern "C" fn zkvm_bls12_g2_msm(
     num_pairs: usize,
     result: *mut u8,
 ) -> i32 {
-    lambda_accel_init();
     let Some(len) = num_pairs.checked_mul(224) else {
         return EFAIL;
     };
@@ -401,7 +400,6 @@ pub unsafe extern "C" fn zkvm_bls12_pairing(
     num_pairs: usize,
     verified: *mut bool,
 ) -> i32 {
-    lambda_accel_init();
     let Some(len) = num_pairs.checked_mul(288) else {
         unsafe { *verified = false };
         return EFAIL;
@@ -415,7 +413,6 @@ pub unsafe extern "C" fn zkvm_bls12_pairing(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zkvm_bls12_map_fp_to_g1(field_element: *const u8, result: *mut u8) -> i32 {
-    lambda_accel_init();
     let u = unsafe { read::<48>(field_element) };
     unsafe { status(LambdaVmEcsmCrypto.bls12_381_fp_to_g1(&u), result) }
 }
@@ -426,7 +423,6 @@ pub unsafe extern "C" fn zkvm_bls12_map_fp2_to_g2(
     field_element: *const u8,
     result: *mut u8,
 ) -> i32 {
-    lambda_accel_init();
     let u = unsafe { read::<96>(field_element) };
     unsafe {
         status(

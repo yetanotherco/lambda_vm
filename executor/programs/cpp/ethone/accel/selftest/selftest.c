@@ -16,14 +16,6 @@
 #include "zkvm_u256_le.h"
 #include "vectors.h"
 
-static __attribute__((noreturn)) void halt(long code) {
-    register long a0 __asm__("a0") = code;
-    register long a7 __asm__("a7") = 93;
-    __asm__ volatile("ecall" : : "r"(a0), "r"(a7) : "memory");
-    for (;;) {
-    }
-}
-
 static long first_fail;
 static long checks;
 
@@ -261,9 +253,4 @@ int main(void) {
     }
 
     return first_fail ? (int)first_fail : (checks > 0 ? 0 : 999);
-}
-
-void _start(void) {
-    lambda_accel_init();
-    halt(main());
 }

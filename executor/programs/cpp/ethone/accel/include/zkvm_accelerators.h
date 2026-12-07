@@ -17,7 +17,10 @@
  *   - zkvm_secp256k1_verify always returns ZKVM_EFAIL (nothing in the guest
  *     calls it).
  *   - zkvm_modexp has no 1056-byte operand limit.
- *   - lambda_accel_init (below) is extra.
+ * The archive allocates through the guest runtime's malloc, calloc (which must
+ * zero-fill: LLVM turns Rust's zeroed allocations into it) and aligned_alloc, and
+ * expects the runtime's _start and memcpy/memmove/memset/memcmp (its Rust runtime
+ * crate is built with the external-runtime feature).
  * Status: ZKVM_EOK with the result written; ZKVM_EFAIL for an input the
  * precompile refuses. A check that runs and fails (a pairing, a signature, a
  * KZG proof that does not verify) is ZKVM_EOK with *verified = false.
@@ -97,14 +100,6 @@ typedef zkvm_bytes_16  zkvm_blake2f_offset;
 typedef zkvm_bytes_48 zkvm_kzg_commitment;
 typedef zkvm_bytes_48 zkvm_kzg_proof;
 typedef zkvm_bytes_32 zkvm_kzg_field_element;
-
-/* ---- LambdaVM ----------------------------------------------------------- */
-/* Points the archive's allocator (the Rust guest's bump allocator) at
- * [_end, 0xC0000000). Every zkvm_* function calls it first, so a runtime with its
- * own heap (disjoint from that range) never needs it. A runtime whose malloc is
- * the archive's `void* sys_alloc_aligned(size_t bytes, size_t align)` calls it
- * once before its first allocation. Idempotent. */
-void lambda_accel_init(void);
 
 /* ---- functions --------------------------------------------------------- */
 zkvm_status zkvm_keccak256(const uint8_t* data, size_t len, zkvm_keccak256_hash* output);

@@ -24,10 +24,10 @@ extern "C" {
  * last one in full (bits past size zero). The call reads code in whole 8-byte
  * words, up to size rounded up to 8; the bytes past size are ignored.
  *
- * ZKVM_EFAIL, nothing written, when the call does not take the operands: size 0
- * or above 131072, code or bitmap not 8-byte aligned or across a 2^32 boundary,
- * or the run's bitmap-word budget spent. The caller then analyses the code
- * itself. ZKVM_EOK otherwise. */
+ * ZKVM_EFAIL, nothing written, only when size is 0 or code or bitmap is not
+ * 8-byte aligned (what ziskethone's caller checks first). Code the call does not
+ * take (above 131072 bytes, an operand across a 2^32 boundary, the run's
+ * bitmap-word budget spent) is analysed in software: ZKVM_EOK, same bitmap. */
 zkvm_status zkvm_evm_jumpdest_bitmap(const uint8_t* code, size_t size, uint64_t* bitmap);
 
 #ifdef __cplusplus

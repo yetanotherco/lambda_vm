@@ -19,7 +19,8 @@ crate-type = ["staticlib"]
 path = "src/lib.rs"
 
 [dependencies]
-lambda-vm-syscalls = { path = "../../../../../../syscalls" }
+# The C++ runtime owns `_start`, the memory routines and the heap.
+lambda-vm-syscalls = { path = "../../../../../../syscalls", features = ["external-runtime"] }
 # The Rust block guest's crypto provider: every binding but ECRECOVER calls it.
 lambda-vm-ethrex-crypto = { path = "../../../../../../crypto/ethrex-crypto" }
 # The `Crypto` trait, same rev and patch as the ethrex guest. `std` as there

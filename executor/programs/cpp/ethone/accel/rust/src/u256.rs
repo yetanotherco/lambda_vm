@@ -198,7 +198,6 @@ macro_rules! binary {
     ($name:ident, $f:expr) => {
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn $name(a: *const u64, b: *const u64, result: *mut u64) -> i32 {
-            super::lambda_accel_init();
             let (a, b) = unsafe { (ld(a), ld(b)) };
             unsafe { st(result, $f(&a, &b)) };
             EOK
@@ -215,7 +214,6 @@ macro_rules! modular {
             n: *const u64,
             result: *mut u64,
         ) -> i32 {
-            super::lambda_accel_init();
             let (a, b, n) = unsafe { (ld(a), ld(b), ld(n)) };
             unsafe { st(result, $f(&a, &b, &n)) };
             EOK
@@ -232,7 +230,6 @@ macro_rules! pair {
             quotient: *mut u64,
             remainder: *mut u64,
         ) -> i32 {
-            super::lambda_accel_init();
             let (a, b) = unsafe { (ld(a), ld(b)) };
             let (q, r) = ($q(&a, &b), $r(&a, &b));
             unsafe {
@@ -269,7 +266,6 @@ pub unsafe extern "C" fn lambda_accel_u256_fallback(
     m: *const u64,
     result: *mut u64,
 ) -> i32 {
-    super::lambda_accel_init();
     let (a, b, m) = unsafe { (ld(a), ld(b), ld(m)) };
     let r = match op {
         0 => add(&a, &b).0,

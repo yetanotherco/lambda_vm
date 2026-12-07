@@ -4,16 +4,13 @@
 # out/selftest.elf (everything but JUMPDEST) and out/selftest_jumpdest.elf (needs
 # an executor with ECALL -23). Run each with `cli execute`; exit code 0 = pass.
 #
-# Needs: rustup's nightly-2026-02-01 (the Rust guests' toolchain), clang-18,
-# ld.lld-18 and llvm-objcopy-18, and the guest sysroot (SYSROOT_DIR, default
+# Needs: rustup's nightly-2026-02-01 (the Rust guests' toolchain), clang-18
+# and ld.lld-18, and the guest sysroot (SYSROOT_DIR, default
 # ~/.lambda-vm-sysroot; `make prepare-sysroot SYSROOT_DIR=...` provides it).
 #
-# The archive carries the Rust guest runtime (lambda-vm-syscalls). Its symbols
-# a C++ runtime also defines are adjusted here:
-#   _start                         local: the C++ runtime keeps its own entry;
-#   main                           weak reference (that _start's callee);
-#   memcpy memmove memset memcmp   weak: the runtime's own strong ones win, else
-#                                  these (the COPY accelerator) are used.
+# The archive expects the guest's runtime (the C++ guest's platform/, or
+# selftest/runtime.c here) to provide _start, malloc, calloc (zero-filling), aligned_alloc and the
+# memory routines: lambda-vm-syscalls is built with its external-runtime feature.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -22,7 +19,6 @@ SYSROOT=${SYSROOT_DIR:-$HOME/.lambda-vm-sysroot}
 OUT=${OUT:-$HERE/out}
 CLANG=${CLANG:-clang-18}
 LLD=${LLD:-ld.lld-18}
-OBJCOPY=${OBJCOPY:-llvm-objcopy-18}
 TARGET=riscv64im-lambda-vm-elf
 
 mkdir -p "$OUT"
@@ -36,17 +32,14 @@ mkdir -p "$OUT"
         -Z json-target-spec \
         --lib
 )
-"$OBJCOPY" \
-    --localize-symbol=_start \
-    --weaken-symbol=main \
-    --weaken-symbol=memcpy --weaken-symbol=memmove --weaken-symbol=memset --weaken-symbol=memcmp \
-    "$HERE/rust/target/$TARGET/release/liblambda_accel.a" "$OUT/liblambda_accel.a"
+cp "$HERE/rust/target/$TARGET/release/liblambda_accel.a" "$OUT/liblambda_accel.a"
 
 CFLAGS=(--target=riscv64 -march=rv64im -mabi=lp64 -mcmodel=medany -mno-relax -O2
     -ffreestanding -fno-builtin -fno-strict-aliasing -nostdlib -Wall -Wextra -Werror
     -I "$HERE/include" -I "$SYSROOT/include")
-"$CLANG" "${CFLAGS[@]}" -I "$HERE/selftest" -c "$HERE/selftest/selftest.c" -o "$OUT/selftest.o"
-"$LLD" -static --gc-sections -e _start -o "$OUT/selftest.elf" "$OUT/selftest.o" "$OUT/liblambda_accel.a"
-"$CLANG" "${CFLAGS[@]}" -I "$HERE/selftest" -c "$HERE/selftest/selftest_jumpdest.c" -o "$OUT/selftest_jumpdest.o"
-"$LLD" -static --gc-sections -e _start -o "$OUT/selftest_jumpdest.elf" "$OUT/selftest_jumpdest.o" "$OUT/liblambda_accel.a"
+"$CLANG" "${CFLAGS[@]}" -c "$HERE/selftest/runtime.c" -o "$OUT/runtime.o"
+for t in selftest selftest_jumpdest; do
+    "$CLANG" "${CFLAGS[@]}" -I "$HERE/selftest" -c "$HERE/selftest/$t.c" -o "$OUT/$t.o"
+    "$LLD" -static --gc-sections -e _start -o "$OUT/$t.elf" "$OUT/$t.o" "$OUT/runtime.o" "$OUT/liblambda_accel.a"
+done
 echo "built $OUT/liblambda_accel.a $OUT/selftest.elf $OUT/selftest_jumpdest.elf"
