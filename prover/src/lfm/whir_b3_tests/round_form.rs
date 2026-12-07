@@ -263,7 +263,6 @@ pub(super) fn fixture(c: &Case) -> Fixture {
         host_accepts(&fx, &fx.proof),
         "{c:?}: the host accepts its own proof"
     );
-    assert_eq!(fx.shape.whir(), c.shrink.is_some());
     fx
 }
 
@@ -520,7 +519,7 @@ fn host_weight(f: &Fixture, draws: &[HostDraw]) -> FEE {
                     other => panic!("draw {at}: a position expected, got {other:?}"),
                 })
                 .collect();
-            if shape.whir() && shape.next_depth(r).is_some() {
+            if shape.next_depth(r).is_some() {
                 let gamma = take_ext(&mut at);
                 let mut power = gamma;
                 for &q in &qs {
@@ -531,14 +530,12 @@ fn host_weight(f: &Fixture, draws: &[HostDraw]) -> FEE {
             }
         }
         alphas.extend(point);
-        domain = if shape.whir() {
+        domain = {
             let mut d = domain.clone();
             for _ in 0..shape.shrink(r) {
                 d = d.squared().expect("a successor domain");
             }
             d
-        } else {
-            folded
         };
     }
     assert_eq!(at, draws.len(), "every host draw is spent by the walk");
@@ -1133,64 +1130,6 @@ fn the_out_of_domain_check_takes_the_successors_domain() {
         !refused(10, 7),
         "the folded domain's check would let the successor's point through"
     );
-}
-
-/// ★ The lean all-leaf tail check stays off under the round form: its claims
-/// sit at the sampled positions, and the tail check reads a successor on the
-/// folded domain. A lean round-form chain whose later trees lie wholly in
-/// their caps with enough queries a leaf (today's form would check them once
-/// a leaf) has no tail round, and its honest proof executes.
-#[test]
-fn a_lean_round_form_chain_has_no_tail_round_and_executes() {
-    use super::super::whir_chain::LeafQuery;
-    under_lean(|lowering| {
-        let c = Case {
-            n: 9,
-            lb: 1,
-            first: Some(6),
-            k: 1,
-            shrink: Some(6),
-            bits: 50,
-            grind: 0,
-            cap: CapPolicy::Fixed(4),
-            leaves: LeafOrder::Coset,
-            final_vars: None,
-            caps_by_q: false,
-        };
-        let f = fixture(&c);
-        let lean = ChainShape {
-            query: LeafQuery::Lean,
-            ..f.shape.clone()
-        };
-        let as_today = ChainShape {
-            form: multilinear::whir_chain::RoundForm::Fri,
-            round_queries: Vec::new(),
-            ..lean.clone()
-        };
-        let shaped: Vec<usize> = (0..lean.rounds())
-            .filter(|&r| as_today.tail_round(r))
-            .collect();
-        assert!(
-            !shaped.is_empty(),
-            "{c:?}: rounds {:?} caps {:?} Q {}: a tail-shaped round",
-            lean.domain_log,
-            lean.caps,
-            lean.num_queries
-        );
-        assert!(
-            (0..lean.rounds()).all(|r| !lean.tail_round(r)),
-            "no tail round under the round form"
-        );
-        let leg = program(&lean);
-        let words = arena_as(&lean, &f, &f.proof);
-        execute(&leg, &[words])
-            .unwrap_or_else(|e| panic!("{lowering}: the lean round-form chain refused: {e:?}"));
-        assert_eq!(
-            hash_rows(&leg).0,
-            chain_perms(&lean, SpongeEntry::fresh_for(WrapHash::Blake3))
-        );
-        println!("LEAN ROUND FORM {lowering}: tail-shaped rounds {shaped:?} checked per query");
-    });
 }
 
 /// ★ Nor is a chain emitted that is longer than the union its counts were

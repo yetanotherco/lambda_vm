@@ -377,12 +377,12 @@ type Mix<'a> = &'a [(&'a str, &'a [(usize, usize)])];
 
 const RUNTIME_PAGE_BASE: u64 = 0x4000_0000;
 
-/// The production format with one table per page.
+/// The production format with one table per page, under the WHIR round form.
 fn word_test_format() -> BlockFormat {
     BlockFormat {
         page_run_log2: 0,
         group_polys: crate::block_whir::BLOCK_GROUP_POLYS,
-        b3_rounds: crate::block_whir::B3Rounds::Fri,
+        b3_rounds: crate::block_whir::B3Rounds::WHIR3,
         argue: multilinear::whir_chain::ArgueFormat::BATCHED,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Lean,
         ..BlockFormat::production()

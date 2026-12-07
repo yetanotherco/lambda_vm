@@ -5094,7 +5094,10 @@ fn the_census_holds_a_stores_new_word_and_the_sets_byte_messages() {
 /// leaves would otherwise assert while emitting).
 #[test]
 fn the_block_tree_refuses_a_word_block_with_a_fixed_table_off_its_height() {
-    let format = block_whir::BlockFormat::production().with_page_run(0);
+    let format = block_whir::BlockFormat {
+        b3_rounds: block_whir::B3Rounds::WHIR3,
+        ..block_whir::BlockFormat::production().with_page_run(0)
+    };
     let statement = words_statement(&format, &chip_free_counts(), CPU_WORD_TABLES);
     frame_of(&statement, &format).expect("the verifier frames it");
     let elf = crate::test_utils::asm_elf_bytes("all_instructions_64");

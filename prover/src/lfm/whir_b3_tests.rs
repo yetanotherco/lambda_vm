@@ -782,16 +782,6 @@ mod chain {
         pub(super) shape: ChainShape,
     }
 
-    impl Fixture {
-        /// This fixture's shape under the per-query check.
-        fn shape_v1(&self) -> ChainShape {
-            ChainShape {
-                query: super::super::whir_chain::LeafQuery::V1,
-                ..self.shape.clone()
-            }
-        }
-    }
-
     /// One chain proved over `whir_hash`, accepted by the host.
     pub(super) fn fixture(num_vars: usize, cfg: ChainConfig) -> Fixture {
         let f = pseudo_mle(num_vars, 11);
@@ -1065,72 +1055,6 @@ mod chain {
                     );
                 }
             }
-        });
-    }
-
-    /// ★ Under the lean query check a BLAKE3 chain's tail rounds — a tree
-    /// wholly in its binary cap with [`TAIL_QUERIES_A_LEAF`] queries a leaf —
-    /// are checked once a leaf: the honest proof
-    /// executes, the compressions are the closed form's (fewer than the
-    /// per-query check's), a tail block's value off has no execution, and the
-    /// tail's compare reading the neighbouring slot refuses the honest proof.
-    ///
-    /// [`TAIL_QUERIES_A_LEAF`]: super::super::whir_chain::TAIL_QUERIES_A_LEAF
-    #[test]
-    pub(super) fn a_lean_blake3_chain_checks_its_tail_once_a_leaf() {
-        use super::super::whir_chain::{LeafQuery, chain_perms, tail_faults};
-        use super::super::whir_transcript::SpongeEntry;
-        super::under_lean(|_lowering| {
-            // Folds of one after the first, so three small trees lie wholly in
-            // their caps at 400 queries: three tail rounds, two of them with a
-            // tail successor.
-            let mut cfg = config(400, 0, CapPolicy::Fixed(4), LeafOrder::Coset, Some(6));
-            cfg.log_folding = 1;
-            let f = fixture(9, cfg);
-            let lean = ChainShape {
-                query: LeafQuery::Lean,
-                ..f.shape.clone()
-            };
-            let tails: Vec<usize> = (0..lean.rounds()).filter(|&r| lean.tail_round(r)).collect();
-            assert!(
-                tails.len() >= 2,
-                "a tail round at {:?} caps {:?}",
-                lean.schedule,
-                lean.caps
-            );
-            let lean_fx = Fixture {
-                shape: lean.clone(),
-                ..f
-            };
-            let leg = program(&lean);
-            let words = arena(&lean_fx, &lean_fx.proof);
-            assert!(runs(&leg, words.clone()), "the honest proof executes");
-            let (emitted, other) = hash_rows(&leg);
-            assert_eq!(other, 0);
-            let predicted = chain_perms(&lean, SpongeEntry::fresh_for(WrapHash::Blake3));
-            assert_eq!(emitted, predicted, "the closed form, tail and all");
-            let v1 = program(&lean_fx.shape_v1());
-            assert!(
-                hash_rows(&v1).0 > emitted,
-                "the tail saves compressions: {} against {emitted}",
-                hash_rows(&v1).0
-            );
-            // A tail block's value: the arena's last words are the last tail
-            // round's blocks, so the last word is one of its values.
-            let mut forged = words.clone();
-            let last = forged.len() - 1;
-            forged[last][0] += FE::one();
-            assert!(!runs(&leg, forged), "a tail value off");
-            let slot_off = tail_faults::with_slot_off(|| program(&lean));
-            assert!(
-                !runs(&slot_off, words),
-                "the tail's compare reads the slot its position names"
-            );
-            println!(
-                "BLAKE3 TAIL: rounds {tails:?} of {:?} · {emitted} compressions (per query {})",
-                lean.schedule,
-                hash_rows(&v1).0
-            );
         });
     }
 
@@ -2840,7 +2764,6 @@ mod stacked {
         super::under_lean(|lowering| {
             for (name, case) in round_form_cases() {
                 let f = build(&case);
-                assert!(f.shape.whir(), "{name}: the round form");
                 let program = program(&f);
                 let (blake3, other) = hash_rows(&program);
                 assert_eq!(other, 0, "{name}: BLAKE3 alone");
@@ -2977,144 +2900,6 @@ fn the_production_blake3_run_costs_its_closed_form() {
     }
 }
 
-/// ★ The BLAKE3 base's own format, by closed form: its block format's chain
-/// config (the binary cap [`crate::block_whir::B3_BASE_CAP`] and the final
-/// polynomial [`crate::block_whir::B3_BASE_FINAL_VARS`], every other setting
-/// production's) under the leaf's lean query check. A run of three 2^27
-/// polynomials, one tree a run: the final round is round 3, so rounds 4 to 6
-/// open nothing. Against the same config without the final polynomial (the
-/// tail rounds 5 and 6 then checked once a leaf: 30,962) and today's 41,109
-/// (cap 3, every round per query).
-#[test]
-#[cfg_attr(feature = "test-security", ignore = "requires production posture")]
-fn the_blake3_base_format_run_costs_its_closed_form() {
-    use super::whir_chain::{
-        ChainShape, LeafQuery, chain_cap_perms, chain_grind_perms, chain_opening_perms, chain_perms,
-    };
-    use super::whir_transcript::SpongeEntry;
-    use crate::block_whir::{B3_BASE_CAP, B3_BASE_FINAL_VARS, BlockFormat};
-    use crate::zf_format::ZfFormat;
-    use multilinear::whir_chain::FinalPoly;
-    use stark::proof::options::BaseFormat;
-    let zf = ZfFormat::DEFAULT.with_base(BaseFormat::B3_WHIR);
-    let format = BlockFormat {
-        zf,
-        ..BlockFormat::production()
-    };
-    let n = zf.whir_stack.get();
-    let config = format.chain_config(&[(3, n)]);
-    assert_eq!(
-        config.format.cap,
-        multilinear::whir_chain::CapPolicy::Fixed(B3_BASE_CAP)
-    );
-    assert_eq!(
-        config.format.final_poly,
-        FinalPoly::Vars(B3_BASE_FINAL_VARS)
-    );
-    assert_eq!(config.final_round(n), Some((3, 9)), "round 3, 2^9 values");
-    let lean = |config: &multilinear::whir_chain::ChainConfig| {
-        ChainShape {
-            query: LeafQuery::Lean,
-            ..ChainShape::for_hash(config, n, WrapHash::Blake3)
-        }
-        .run(3)
-    };
-    let shape = lean(&config);
-    let mut unfinal = config;
-    unfinal.format.final_poly = FinalPoly::Off;
-    let without = lean(&unfinal);
-    let tails: Vec<usize> = (0..without.rounds())
-        .filter(|&r| without.tail_round(r))
-        .collect();
-    assert_eq!(tails, vec![5, 6], "rounds 5 and 6 lie wholly in their caps");
-    assert!(
-        (0..shape.rounds()).all(|r| !shape.tail_round(r)),
-        "no tail round past a final polynomial"
-    );
-    let total = chain_perms(&shape, SpongeEntry::fresh_for(WrapHash::Blake3));
-    let without_total = chain_perms(&without, SpongeEntry::fresh_for(WrapHash::Blake3));
-    let per_query = chain_perms(
-        &ChainShape {
-            query: LeafQuery::V1,
-            ..without.clone()
-        },
-        SpongeEntry::fresh_for(WrapHash::Blake3),
-    );
-    let sponge = |s: &ChainShape| {
-        chain_perms(s, SpongeEntry::fresh_for(WrapHash::Blake3))
-            - chain_opening_perms(s)
-            - chain_grind_perms(s)
-    };
-    println!(
-        "BLAKE3 BASE FORMAT RUN x3: caps {:?} · final round {:?} · {total} compressions (openings \
-         {} incl. caps {}, grinds {}, transcript {}) · without the final polynomial {without_total} \
-         (openings {} incl. caps {}, grinds {}, transcript {}; tail rounds {tails:?}) · without the \
-         tail too {per_query} · today's 41109",
-        shape.caps,
-        shape.final_at,
-        chain_opening_perms(&shape),
-        chain_cap_perms(&shape),
-        chain_grind_perms(&shape),
-        sponge(&shape),
-        chain_opening_perms(&without),
-        chain_cap_perms(&without),
-        chain_grind_perms(&without),
-        sponge(&without),
-    );
-    // The final polynomial alone against today's chain (the binary default
-    // cap, every round per query): the lever measured on its own control.
-    let mut today = unfinal;
-    today.format.cap = crate::multilinear_prove::chain_config_under(&zf, &[(3, n)])
-        .format
-        .cap;
-    let today_shape = ChainShape {
-        query: LeafQuery::V1,
-        ..ChainShape::for_hash(&today, n, WrapHash::Blake3)
-    }
-    .run(3);
-    let mut alone = today;
-    alone.format.final_poly = FinalPoly::Vars(B3_BASE_FINAL_VARS);
-    let alone_shape = ChainShape {
-        query: LeafQuery::V1,
-        ..ChainShape::for_hash(&alone, n, WrapHash::Blake3)
-    }
-    .run(3);
-    let today_total = chain_perms(&today_shape, SpongeEntry::fresh_for(WrapHash::Blake3));
-    let alone_total = chain_perms(&alone_shape, SpongeEntry::fresh_for(WrapHash::Blake3));
-    println!(
-        "BLAKE3 FINAL POLYNOMIAL ALONE: today's {today_total} (caps {:?}) -> {alone_total} ({:+}); on the base's \
-         cap and tail: {without_total} -> {total} ({:+})",
-        today_shape.caps,
-        alone_total as i64 - today_total as i64,
-        total as i64 - without_total as i64
-    );
-    // Four polynomials a group (`B3_BASE_GROUP_POLYS`): one run of four.
-    let four = ChainShape {
-        query: LeafQuery::Lean,
-        ..ChainShape::for_hash(&format.chain_config(&[(4, n)]), n, WrapHash::Blake3)
-    }
-    .run(4);
-    let four_total = chain_perms(&four, SpongeEntry::fresh_for(WrapHash::Blake3));
-    println!(
-        "BLAKE3 BASE FORMAT RUN x4: {four_total} compressions ({} a polynomial) against the run of three's \
-         {total} ({} a polynomial): {:+.1} % a group, {:+.1} % a polynomial",
-        four_total / 4,
-        total / 3,
-        100.0 * (four_total as f64 / total as f64 - 1.0),
-        100.0 * ((four_total as f64 / 4.0) / (total as f64 / 3.0) - 1.0)
-    );
-    assert!(
-        four_total > total && four_total * 3 < total * 4,
-        "a run of four costs less a polynomial"
-    );
-    assert_eq!(today_total, 41_109, "today's chain");
-    assert_eq!(
-        without_total, 30_962,
-        "the format before its final polynomial"
-    );
-    assert!(total < without_total && without_total < per_query && per_query < 41_109);
-}
-
 /// Runs `f` with this thread's cap check in `mode` whatever the deriver named
 /// (`merkle_cap::CAP_MUX_OVERRIDE`), then clears the override.
 fn with_cap_mux(mode: super::merkle_cap::CapMux, f: impl FnOnce()) {
@@ -3134,7 +2919,6 @@ fn every_blake3_gate_holds_under_the_plain_cap_mux() {
         chain::a_blake3_chain_executes_on_a_proof_the_host_accepts();
         chain::a_blake3_chain_emits_its_compression_closed_form();
         chain::a_tampered_blake3_chain_cannot_execute();
-        chain::a_lean_blake3_chain_checks_its_tail_once_a_leaf();
         chain::a_blake3_chain_with_a_final_polynomial_executes_and_refuses_its_tampers();
         stacked::a_blake3_group_opening_executes_on_proofs_the_host_accepts();
         stacked::a_tampered_joint_blake3_leg_cannot_execute();
@@ -3285,7 +3069,6 @@ fn every_blake3_gate_holds_under_the_indexed_cap_read() {
         chain::a_blake3_chain_executes_on_a_proof_the_host_accepts();
         chain::a_blake3_chain_emits_its_compression_closed_form();
         chain::a_tampered_blake3_chain_cannot_execute();
-        chain::a_lean_blake3_chain_checks_its_tail_once_a_leaf();
         chain::a_blake3_chain_with_a_final_polynomial_executes_and_refuses_its_tampers();
         stacked::a_blake3_group_opening_executes_on_proofs_the_host_accepts();
         stacked::a_tampered_joint_blake3_leg_cannot_execute();

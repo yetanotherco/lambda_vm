@@ -50,6 +50,7 @@ fn format(base: BaseFormat, form: KeccakRndForm) -> BlockFormat {
     BlockFormat {
         argue: ArgueFormat::BATCHED,
         keccak_rnd: form,
+        b3_rounds: crate::block_whir::B3Rounds::WHIR3,
         ..many_groups(base)
     }
 }

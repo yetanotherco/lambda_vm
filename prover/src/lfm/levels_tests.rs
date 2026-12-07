@@ -14,11 +14,12 @@ use super::wlfm::{StackPlace, verify_wlfm};
 use crate::block_whir::{BlockFormat, BlockWhirProof};
 use stark::proof::options::{BaseFormat, ProofOptions};
 
-/// The small blocks' format over the 7-round BLAKE3 base, argued batched (the
-/// in-guest verifier's one argue).
+/// The small blocks' format over the 7-round BLAKE3 base, argued batched under
+/// the WHIR round form (the in-guest verifier's one argue and one round form).
 fn b3_format() -> BlockFormat {
     BlockFormat {
         argue: multilinear::whir_chain::ArgueFormat::BATCHED,
+        b3_rounds: crate::block_whir::B3Rounds::WHIR3,
         ..crate::tests::block_whir_b3_tests::many_groups(BaseFormat::B3_WHIR)
     }
 }

@@ -32,10 +32,12 @@ use super::whir_chain::ChipRows;
 use super::word::{LfmWord, base_word, word_as_ext};
 
 /// The small BLAKE3 blocks' format (`block_whir_b3_tests::many_groups`), argued
-/// batched: the in-guest verifier's one argue.
+/// batched under the WHIR round form: the in-guest verifier's one argue and
+/// one round form.
 fn many_groups(base: BaseFormat) -> BlockFormat {
     BlockFormat {
         argue: multilinear::whir_chain::ArgueFormat::BATCHED,
+        b3_rounds: crate::block_whir::B3Rounds::WHIR3,
         ..crate::tests::block_whir_b3_tests::many_groups(base)
     }
 }
@@ -569,8 +571,9 @@ fn leaf_refuses(plan: &WhirBlockPlan, proof: &BlockWhirProof, k: usize) -> bool 
 ///   form's bit and the caps-by-Q bit;
 /// - every leaf executes over the honest proof under both lowerings, publishes
 ///   the plan's id, and the leaves' shares cancel;
-/// - each form's leaves refuse the other form's proof of the same block
-///   (in-guest, by execution), and their ids differ;
+/// - the round form's leaves refuse the FRI form's proof of the same block
+///   (in-guest, by execution), and the two statements' ids differ (no leaf
+///   emits the FRI form's chains);
 /// - a later round's opened value (the fold value its shift claim carries) is
 ///   refused by the leaf holding its group, and by the host.
 #[test]
@@ -578,7 +581,10 @@ fn leaf_refuses(plan: &WhirBlockPlan, proof: &BlockWhirProof, k: usize) -> bool 
 fn blake3_round_form_leaves_execute_and_refuse_the_other_form() {
     use crate::block_whir::{B3Rounds, block_format_tag, block_frame, block_statement_bytes};
     use multilinear::whir_chain::{FOLD_WORD_WHIR, FOLD_WORD_WHIR_CAPS_BY_Q, RoundForm, WhirFolds};
-    let mut fri = many_groups(BaseFormat::B3_WHIR);
+    let mut fri = BlockFormat {
+        b3_rounds: B3Rounds::Fri,
+        ..many_groups(BaseFormat::B3_WHIR)
+    };
     fri.group = GroupFold::Indexed;
     fri.zf.whir_trees = Round0Trees::One;
     fri.zf.whir_folds = WhirFolds::Uniform;
@@ -649,17 +655,22 @@ fn blake3_round_form_leaves_execute_and_refuse_the_other_form() {
             assert_eq!(sum, FEE::zero(), "{name}: the shares cancel");
         }
 
-        // Each form's leaves refuse the other's proof.
-        let fri_plan = b3_plan(&elf, &today, &fri, leaves);
-        assert_ne!(fri_plan.id(), plan.id(), "{name}: the forms' ids differ");
-        for k in 0..fri_plan.partition().num_leaves() {
-            run_leaf(&fri_plan, &today, k)
-                .unwrap_or_else(|e| panic!("{name}: today's leaf {k} refused today's: {e}"));
-            assert!(
-                leaf_refuses(&fri_plan, &honest, k),
-                "{name}: today's leaf {k} on a round-form proof"
-            );
-        }
+        // The FRI form's statement is another id, and the round form's leaves
+        // refuse its proof (no leaf emits the FRI form's chains).
+        let fri_config = block_frame(today.statement(), &elf, &opts, &fri)
+            .expect("the FRI form's frame")
+            .config;
+        let fri_bytes = block_statement_bytes(
+            today.statement(),
+            &block_format_tag(&fri),
+            &crate::statement::elf_digest(&elf),
+            &fri_config,
+        );
+        assert_ne!(
+            &crate::statement::elf_digest(&fri_bytes),
+            plan.id(),
+            "{name}: the forms' ids differ"
+        );
         for k in 0..plan.partition().num_leaves() {
             assert!(
                 leaf_refuses(&plan, &today, k),

@@ -175,17 +175,15 @@ pub struct ChainShape {
     /// under the WHIR round form `D_{r+1} = D_r − min(shrink, k_r)`).
     pub domain_log: Vec<usize>,
     pub num_vars: usize,
-    /// Round 0's query count: every round's under [`RoundForm::Fri`].
+    /// Round 0's query count.
     pub num_queries: usize,
-    /// How a round checks its successor: the config's own. Under
-    /// [`RoundForm::Whir`] no successor is opened; each query's fold value is
-    /// a claim on the successor, and the rounds query
+    /// How a round checks its successor: always [`RoundForm::Whir`] here
+    /// ([`Self::new`] refuses the FRI form). No successor is opened; each
+    /// query's fold value is a claim on the successor, and the rounds query
     /// [`Self::round_queries`].
     pub form: RoundForm,
-    /// Each round's query count under [`RoundForm::Whir`]
-    /// (`ChainConfig::round_queries`, the host's own); empty under
-    /// [`RoundForm::Fri`], whose every round queries [`Self::num_queries`].
-    /// Read through [`Self::queries`].
+    /// Each round's query count (`ChainConfig::round_queries`, the host's
+    /// own). Read through [`Self::queries`].
     pub round_queries: Vec<usize>,
     pub grind: (usize, usize, usize),
     /// Each tree's Merkle cap height (W1): tree `r` is round `r`'s current
@@ -226,36 +224,17 @@ pub struct ChainShape {
 
 /// How a block's recursion leaf checks a chain's queries: a verifier
 /// constant (`BlockFormat::leaf_query`) the prover's arena and the leaf
-/// program both follow, never read from a proof.
+/// program both follow, never read from a proof. Under the WHIR round form,
+/// the only one the recursion verifier runs, both values check every round's
+/// queries one by one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LeafQuery {
-    /// Every round's queries opened and folded one by one. Selectable by name
-    /// (`v1`); the leaves' check before [`Self::Lean`].
+    /// Every round's queries opened and folded one by one.
     V1,
-    /// As [`Self::V1`], except the chain's tail rounds
-    /// ([`ChainShape::tail_round`]): a round whose current tree lies wholly in
-    /// its cap, with at least [`TAIL_QUERIES_A_LEAF`] queries a leaf, is
-    /// checked at EVERY leaf once, each leaf's block hashed against its cap
-    /// node, folded at its constant position and compared with the successor
-    /// block (or the final value). A superset of the sampled positions, so a
-    /// leaf accepts only what the host verifier's query checks for those
-    /// rounds accept. The rounds' query draws stay in the transcript, their
-    /// bits unused. The default; under the WHIR round form
-    /// (`BlockFormat::DEFAULT`'s) or a final polynomial no round is a tail
-    /// round, so it checks every round as [`Self::V1`] does.
+    /// The default; the same check as [`Self::V1`].
     #[default]
     Lean,
 }
-
-/// Queries a tail tree's leaf ([`ChainShape::tail_round`]) needs at least.
-///
-/// The arena takes a tail tree's every block from the proof, which opens the
-/// tree at `2Q` uniform positions (the round before's successor openings and
-/// the round's own). A tree of `L` leaves misses one with probability at most
-/// `L · (1 − 1/L)^(2Q) ≤ L · e^(−2Q/L)`; at `Q ≥ 24 L` that is `L · e^(−48)`,
-/// below `2^−63` for every tree of at most 64 leaves. A miss leaves an honest
-/// proof without an arena (completeness, never soundness).
-pub const TAIL_QUERIES_A_LEAF: usize = 24;
 
 impl ChainShape {
     pub fn new(config: &ChainConfig, num_vars: usize) -> Self {
@@ -272,13 +251,17 @@ impl ChainShape {
         }
         let schedule = config.schedule(num_vars);
         // The host's own domains and counts: each round's domain shrinks by
-        // its fold under `Fri` and by `min(shrink, k)` under the round form.
+        // `min(shrink, k)` a round.
         let domain_log = config.round_domain_logs(num_vars);
         debug_assert_eq!(domain_log.len(), schedule.len(), "one domain a round");
-        let round_queries = match config.format.rounds {
-            RoundForm::Fri => Vec::new(),
-            RoundForm::Whir(_) => config.round_queries(num_vars),
+        // The recursion verifier runs the WHIR round form only, every
+        // production chain's; a chain in the FRI form is refused by name.
+        let RoundForm::Whir(_) = config.format.rounds else {
+            panic!(
+                "no chain is emitted for a FRI round-form config: the recursion verifier runs the WHIR round form only"
+            );
         };
+        let round_queries = config.round_queries(num_vars);
         let caps = config.tree_caps(num_vars);
         debug_assert_eq!(caps.len(), schedule.len(), "one cap height per tree");
         Self {
@@ -333,73 +316,25 @@ impl ChainShape {
         self.schedule.len()
     }
 
-    /// Whether the chain runs the WHIR round form ([`RoundForm::Whir`]): a
-    /// round with a successor opens its current tree alone, and each query's
-    /// fold value becomes a claim on the successor at `pow(y_j)`.
-    pub fn whir(&self) -> bool {
-        matches!(self.form, RoundForm::Whir(_))
-    }
-
-    /// ★ Round `r`'s query count: [`Self::num_queries`] every round under
-    /// [`RoundForm::Fri`], the count for the round's own rate under the round
-    /// form (`ChainConfig::round_queries`, a verifier constant of the config).
+    /// ★ Round `r`'s query count: the count for the round's own rate
+    /// (`ChainConfig::round_queries`, a verifier constant of the config).
     pub fn queries(&self, r: usize) -> usize {
-        match self.form {
-            RoundForm::Fri => self.num_queries,
-            RoundForm::Whir(_) => self.round_queries[r],
-        }
+        self.round_queries[r]
     }
 
-    /// `log2` of how much round `r`'s domain shrinks into its successor's: its
-    /// fold `k_r` under [`RoundForm::Fri`], `min(shrink, k_r)` under the round
-    /// form (`ChainConfig::shrink_of`).
+    /// `log2` of how much round `r`'s domain shrinks into its successor's:
+    /// `min(shrink, k_r)` (`ChainConfig::shrink_of`).
     pub fn shrink(&self, r: usize) -> usize {
         match self.form {
-            RoundForm::Fri => self.schedule[r],
             RoundForm::Whir(w) => w.shrink().min(self.schedule[r]),
+            RoundForm::Fri => unreachable!("ChainShape::new refuses the FRI round form"),
         }
     }
 
     /// Whether round `r` owns its current tree, whose first opening then
-    /// carries the tree's cap: round 0 always; under the round form every
-    /// queried round (no successor opening came before it). Under
-    /// [`RoundForm::Fri`] a later tree's cap rides on the round before's first
-    /// successor opening.
+    /// carries the tree's cap: round 0 and every queried round.
     pub fn owns_current(&self, r: usize) -> bool {
-        r == 0 || (self.whir() && self.queried(r))
-    }
-
-    /// ★ Whether round `r` is a tail round under [`LeafQuery::Lean`]: checked
-    /// at every leaf of its current tree once instead of at each query. Round
-    /// `r ≥ 1`, and it and every later round have a single current tree lying
-    /// wholly in its cap (no walked level, `mux_bits` = the depth) with
-    /// at least [`TAIL_QUERIES_A_LEAF`] queries a leaf: a suffix of the chain,
-    /// so a tail round's successor is a tail round too. Derived from the shape
-    /// alone, so the arena, the leaf and the cost model agree.
-    pub fn tail_round(&self, r: usize) -> bool {
-        self.query == LeafQuery::Lean
-            && self.final_at.is_none()
-            && !self.whir()
-            && r >= 1
-            && r < self.rounds()
-            && (r..self.rounds()).all(|t| self.tail_shaped(t))
-    }
-
-    /// Round `r` has one binary BLAKE3 tree whose cap contains every leaf,
-    /// with at least [`TAIL_QUERIES_A_LEAF`] queries per leaf.
-    fn tail_shaped(&self, r: usize) -> bool {
-        let depth = self.current_depth(r);
-        let c = self.caps[r];
-        self.digest_words == 2
-            && self.trees_at(r) == 1
-            && c > 0
-            && super::merkle_cap::mux_bits(depth, c) == depth
-            && TAIL_QUERIES_A_LEAF << depth <= self.num_queries
-    }
-
-    /// Leaves of round `r`'s current tree: the blocks a tail round checks.
-    pub fn current_leaves(&self, r: usize) -> usize {
-        1usize << self.current_depth(r)
+        r == 0 || self.queried(r)
     }
 
     /// The chains a stack of `num_polys` polynomials is opened by, each a range
@@ -579,12 +514,7 @@ impl ChainShape {
 /// They are [`chain_schedule_perms`], and the grinds' two-apiece are
 /// [`chain_grind_perms`]; [`chain_perms`] is the sum of the three.
 pub fn chain_opening_perms(shape: &ChainShape) -> usize {
-    let mut per_query = 0;
-    // A tail round ([`ChainShape::tail_round`]) hashes each leaf's block once
-    // (no walked level) and opens no successor a query.
-    let mut tail = 0;
-    // Under the round form each round opens its current tree alone, at its
-    // own count of queries.
+    // Each round opens its current tree alone, at its own count of queries.
     let mut by_round = 0;
     for r in 0..shape.rounds() {
         if !shape.queried(r) {
@@ -595,20 +525,9 @@ pub fn chain_opening_perms(shape: &ChainShape) -> usize {
             shape.current_depth(r),
             shape.caps[r],
         );
-        if shape.tail_round(r) {
-            tail += shape.current_leaves(r) * current;
-            continue;
-        }
-        if shape.whir() {
-            by_round += shape.queries(r) * shape.trees_at(r) * current;
-            continue;
-        }
-        per_query += shape.trees_at(r) * current;
-        if let Some(depth) = shape.next_depth(r) {
-            per_query += shape.opening_perms(3 << shape.schedule[r + 1], depth, shape.caps[r + 1]);
-        }
+        by_round += shape.queries(r) * shape.trees_at(r) * current;
     }
-    shape.num_queries * per_query + by_round + tail + chain_cap_perms(shape)
+    by_round + chain_cap_perms(shape)
 }
 
 /// PERMUTATIONS the chain's cap checks cost: each capped tree's cap hashed up
@@ -644,18 +563,6 @@ pub fn chain_query_rows(shape: &ChainShape) -> usize {
             1usize << shape.schedule[r]
         };
         let depth = shape.current_depth(r);
-        if shape.tail_round(r) {
-            // A tail round ([`emit_tail_phase`]): the draws, then per leaf its
-            // block's leaf, the compare with its cap node (both cells
-            // unpacked, four lowered asserts), the fold at its constant
-            // position and `folded == claimed`.
-            let leaf = super::whir_open::block_leaf_rows(felts, unpacks) + 2 + 2 * 4;
-            per_round += shape.num_queries
-                + shape.current_leaves(r)
-                    * (leaf + fold_coset_rows_lean(1usize << shape.schedule[r], depth) + 2);
-            per_round += lean_prepare_rows(shape.schedule[r]);
-            continue;
-        }
         // The index draw, the current opening (one a tree), the trees' blocks
         // combined (a grouped round 0), and the fold.
         let mut q = 1
@@ -663,22 +570,11 @@ pub fn chain_query_rows(shape: &ChainShape) -> usize {
             + combine_rows(shape, r)
             + fold_coset_rows_lean(1usize << shape.schedule[r], depth);
         match shape.next_depth(r) {
-            Some(_) if shape.whir() => {
+            Some(_) => {
                 let n_next = shape.chain_vars() - shape.bound(r);
                 q += 2 * depth + n_next.saturating_sub(1) + 1;
                 // `γ`'s `Pack`, then its powers.
                 per_round += 1 + shape.queries(r).saturating_sub(1);
-            }
-            Some(next_depth) => {
-                let next_block = 1usize << shape.schedule[r + 1];
-                // The successor opening, the slot mux, and `folded == claimed`.
-                q += verify_opening_rows_capped(
-                    3 * next_block,
-                    next_block,
-                    next_depth,
-                    shape.caps[r + 1],
-                ) + (next_block - 1)
-                    + 2;
             }
             // The final-polynomial round: the position's power (a `Select` and a
             // `Mul` a bit), the encoding's Horner (one `MulAdd` a coefficient)
@@ -720,8 +616,7 @@ pub fn chain_fixed_rows(shape: &ChainShape) -> usize {
         }
         match shape.next_depth(r) {
             Some(_) => {
-                // The successor's domain: the folded one under `Fri`, round
-                // `r`'s shrunk by `min(shrink, k)` under the round form.
+                // The successor's domain: round `r`'s shrunk by `min(shrink, k)`.
                 let next_domain_log = shape.domain_log[r] - shape.shrink(r);
                 // The successor root: one `Unpack` into four absorbed felts.
                 rows += 1;
@@ -775,10 +670,10 @@ pub fn chain_fixed_rows(shape: &ChainShape) -> usize {
 /// ([`emit_shift_weight`]): `1 − α_i` and `2α_i − 1` once a challenge any claim
 /// reads, then per claim over `n` variables `n` `MulAdd`s (each factor
 /// `(1 − α_i) + (2α_i − 1)·y^(2^i)`), `n − 1` products and the `MulAdd` into the
-/// weight. None under [`RoundForm::Fri`].
+/// weight.
 pub fn shift_claim_tail_rows(shape: &ChainShape) -> usize {
     let rounds: Vec<usize> = (0..shape.rounds())
-        .filter(|&r| shape.whir() && shape.next_depth(r).is_some())
+        .filter(|&r| shape.next_depth(r).is_some())
         .collect();
     let Some(&first) = rounds.first() else {
         return 0;
@@ -914,7 +809,7 @@ pub fn chain_sponge(shape: &ChainShape, sponge: &mut SpongeSchedule) {
             }
             // The round form's `γ`, drawn after every position of a round
             // with a successor.
-            if shape.whir() && shape.next_depth(r).is_some() {
+            if shape.next_depth(r).is_some() {
                 sponge.draw_ext();
             }
         }
@@ -1153,10 +1048,9 @@ fn emit_chain(
                 .squared()
                 .expect("the schedule never folds past the domain");
         }
-        // The successor's domain: the folded one under `Fri`; round `r`'s
-        // squared `min(shrink, k)` times under the round form, where the
-        // queries' points stay on the folded one (`next_domain`).
-        let successor_domain = if shape.whir() {
+        // The successor's domain: round `r`'s squared `min(shrink, k)` times,
+        // while the queries' points stay on the folded one (`next_domain`).
+        let successor_domain = {
             let mut d = current_domain.clone();
             for _ in 0..shape.shrink(r) {
                 d = d
@@ -1164,8 +1058,6 @@ fn emit_chain(
                     .expect("the schedule never shrinks past the domain");
             }
             d
-        } else {
-            next_domain.clone()
         };
         let bound = alphas.len() + sent;
 
@@ -1251,18 +1143,13 @@ fn emit_chain(
                 ood.push((gamma, ood_point, bound));
 
                 emit_spent_grind(b, transcript, grind_query, round.nonces.query);
-                // The successor's cap: carried by this round's successor side
-                // under `Fri`, by the successor's own round under the round
-                // form (its first opening owns the tree).
-                let next_cap = if shape.whir() {
-                    assert!(
-                        round.next_cap.is_empty(),
-                        "round {r} opens no successor under the round form"
-                    );
-                    rounds[r + 1].current_cap
-                } else {
-                    round.next_cap
-                };
+                // The successor's cap: carried by the successor's own round
+                // (its first opening owns the tree).
+                assert!(
+                    round.next_cap.is_empty(),
+                    "round {r} opens no successor under the round form"
+                );
+                let next_cap = rounds[r + 1].current_cap;
                 Some(tree_auth(b, shape.caps[r + 1], next_cap, &lanes))
             }
             (None, None, None) => {
@@ -1277,21 +1164,7 @@ fn emit_chain(
             ),
         };
 
-        if shape.tail_round(r) {
-            let next_blocks = rounds.get(r + 1).map(|next| next.current);
-            emit_tail_phase(
-                b,
-                transcript,
-                round,
-                shape,
-                r,
-                &current_domain,
-                data,
-                &current_trees,
-                next_blocks,
-                final_value,
-            );
-        } else if shape.whir() && next_tree.is_some() {
+        if next_tree.is_some() {
             // The round form: the current trees opened alone, each query's
             // fold value a claim on the successor.
             let folds = emit_claim_queries(
@@ -1327,7 +1200,6 @@ fn emit_chain(
                 data,
                 &current_trees,
                 if r == 0 { combine_eqs } else { &[] },
-                next_tree.as_ref(),
                 final_value,
             );
         }
@@ -1349,7 +1221,7 @@ fn emit_chain(
         weight = b.emul_add(*gamma, eq, weight);
     }
     // The round form's shift claims, each `γ^{j+1}·eq(pow(y_j), α_{bound..})`
-    // as the host's final weight sums them; none under `Fri`.
+    // as the host's final weight sums them.
     weight = emit_shift_weight(b, &shift, &alphas, weight, one);
     #[cfg(test)]
     chain_draws::closing(claim, weight);
@@ -1799,7 +1671,6 @@ fn emit_query_phase(
     alphas: &[Ext],
     current_trees: &[TreeAuth],
     eqs: &[Ext],
-    next_tree: Option<&TreeAuth>,
     final_value: Ext,
 ) {
     let depth = shape.current_depth(r);
@@ -1837,83 +1708,28 @@ fn emit_query_phase(
     // than once per query.
     let fold = RoundFold::prepare(b, alphas);
 
-    match (next_tree, shape.next_depth(r)) {
-        (Some(next_tree), Some(next_depth)) => {
-            let next_block = 1usize << shape.schedule[r + 1];
-            assert!(!shape.whir(), "the round form opens no successor");
-            assert_eq!(round.next.len(), shape.num_queries);
-            for (q, bits) in queries.iter().enumerate() {
-                // Each tree's block at the query's one position, against that
-                // tree's own check.
-                let blocks = &round.current[q * trees..(q + 1) * trees];
-                for (p, current) in blocks.iter().enumerate() {
-                    #[cfg(test)]
-                    onechain_steps::mark(b, onechain_steps::opening(r, q, p));
-                    if joint {
-                        current_trees[p].verify_joint_opening(
-                            b,
-                            current.values,
-                            shape.trees,
-                            &walks[q],
-                            current.siblings,
-                        );
-                    } else {
-                        current_trees[p].verify_opening(
-                            b,
-                            current.values,
-                            &walks[q],
-                            current.siblings,
-                        );
-                    }
-                }
-                let next = &round.next[q];
-                // `leaf_and_slot`: the low `next_depth` bits index the successor
-                // leaf and the high ones choose the slot inside it. Both bounds
-                // are powers of two, so this is a partition of the bits.
-                let (leaf_bits, slot_bits) = bits.split_at(next_depth);
-                #[cfg(test)]
-                onechain_steps::mark(b, onechain_steps::Step::Successor { round: r, query: q });
-                next_tree.verify_opening(b, next.values, leaf_bits, next.siblings);
-
-                #[cfg(test)]
-                onechain_steps::mark(b, onechain_steps::Step::Fold { round: r, query: q });
-                let block = folded_block(b, blocks, eqs);
-                let folded = fold.fold(b, &block, current_domain, bits);
-                let claimed = emit_slot_mux(b, &block_ext(next.values), slot_bits);
-                b.assert_eq_ext(folded, claimed);
-                debug_assert_eq!(1usize << slot_bits.len(), next_block);
+    for (q, bits) in queries.iter().enumerate() {
+        let blocks = &round.current[q * trees..(q + 1) * trees];
+        for (p, current) in blocks.iter().enumerate() {
+            #[cfg(test)]
+            onechain_steps::mark(b, onechain_steps::opening(r, q, p));
+            if joint {
+                current_trees[p].verify_joint_opening(
+                    b,
+                    current.values,
+                    shape.trees,
+                    &walks[q],
+                    current.siblings,
+                );
+            } else {
+                current_trees[p].verify_opening(b, current.values, &walks[q], current.siblings);
             }
         }
-        _ => {
-            for (q, bits) in queries.iter().enumerate() {
-                let blocks = &round.current[q * trees..(q + 1) * trees];
-                for (p, current) in blocks.iter().enumerate() {
-                    #[cfg(test)]
-                    onechain_steps::mark(b, onechain_steps::opening(r, q, p));
-                    if joint {
-                        current_trees[p].verify_joint_opening(
-                            b,
-                            current.values,
-                            shape.trees,
-                            &walks[q],
-                            current.siblings,
-                        );
-                    } else {
-                        current_trees[p].verify_opening(
-                            b,
-                            current.values,
-                            &walks[q],
-                            current.siblings,
-                        );
-                    }
-                }
-                #[cfg(test)]
-                onechain_steps::mark(b, onechain_steps::Step::Fold { round: r, query: q });
-                let block = folded_block(b, blocks, eqs);
-                let folded = fold.fold(b, &block, current_domain, bits);
-                b.assert_eq_ext(folded, final_value);
-            }
-        }
+        #[cfg(test)]
+        onechain_steps::mark(b, onechain_steps::Step::Fold { round: r, query: q });
+        let block = folded_block(b, blocks, eqs);
+        let folded = fold.fold(b, &block, current_domain, bits);
+        b.assert_eq_ext(folded, final_value);
     }
 }
 
@@ -1940,7 +1756,6 @@ fn emit_claim_queries(
     let depth = shape.current_depth(r);
     let trees = shape.trees_at(r);
     let count = shape.queries(r);
-    assert!(shape.whir(), "round {r}: claims are the round form's");
     assert_eq!(current_trees.len(), trees, "round {r} opens {trees} trees");
     assert_eq!(round.current.len(), count * trees);
     assert!(
@@ -2157,147 +1972,6 @@ pub(crate) mod chain_draws {
     }
 }
 
-/// ★ A tail round's check ([`ChainShape::tail_round`], [`LeafQuery::Lean`]):
-/// the query draws, as [`emit_query_phase`] makes them, then EVERY leaf of the
-/// current tree at once.
-///
-/// Each leaf's block is hashed and must equal its cap node: the tree lies
-/// wholly in its cap, already authenticated against the root as the round
-/// before's successor, so the positions are program constants and no node is
-/// muxed. Each block folds at its constant position, and the fold must equal
-/// the successor's value at that position — successor block `i mod 2^d'`,
-/// slot `i >> d'`, read from the successor tail round's own hinted blocks
-/// (`next_blocks`), which that round authenticates the same way — or the
-/// final value at the last round.
-///
-/// Every sampled position is one of these, so the leaf accepts only what the
-/// host's checks at the sampled positions accept; an honest proof passes at
-/// every position (WHIR's completeness is perfect). The draws stay where the
-/// host's transcript takes them, and their bits go unused.
-#[allow(clippy::too_many_arguments)]
-fn emit_tail_phase(
-    b: &mut LfmBuilder,
-    transcript: &mut WhirTranscript,
-    round: &ChainRoundWires<'_>,
-    shape: &ChainShape,
-    r: usize,
-    current_domain: &Domain<GoldilocksField>,
-    alphas: &[Ext],
-    current_trees: &[TreeAuth],
-    next_blocks: Option<&[QueryOpening<'_>]>,
-    final_value: Ext,
-) {
-    let depth = shape.current_depth(r);
-    let leaves = shape.current_leaves(r);
-    assert!(shape.tail_round(r), "round {r} is not a tail round");
-    assert_eq!(
-        round.current.len(),
-        leaves,
-        "a tail round hints every leaf once"
-    );
-    assert!(
-        round.next.is_empty(),
-        "a tail round opens no successor block a query"
-    );
-    for _ in 0..shape.num_queries {
-        let _bits = transcript.sample_u64_pow2(b, depth);
-        #[cfg(test)]
-        chain_draws::index(&_bits);
-    }
-    let fold = RoundFold::prepare(b, alphas);
-    let [TreeAuth::Cap(cap)] = current_trees else {
-        panic!("a tail round's one current tree is capped")
-    };
-    let digests: Vec<WrapDigest> = round
-        .current
-        .iter()
-        .map(|block| super::whir_open::emit_block_leaf(b, block.values))
-        .collect();
-    #[cfg(test)]
-    let unchecked = tail_faults::leaves_unchecked();
-    #[cfg(not(test))]
-    let unchecked = false;
-    if !unchecked {
-        cap.verify_every_leaf(b, &digests);
-    }
-    let next = match (next_blocks, shape.next_depth(r)) {
-        (Some(blocks), Some(next_depth)) => {
-            debug_assert!(
-                shape.tail_round(r + 1),
-                "a tail round's successor is a tail round"
-            );
-            assert_eq!(
-                blocks.len(),
-                1usize << next_depth,
-                "the successor's every leaf"
-            );
-            Some((blocks, next_depth))
-        }
-        (None, None) => None,
-        _ => panic!("round {r}: successor blocks exactly where the schedule has a successor"),
-    };
-    for (i, block) in round.current.iter().enumerate() {
-        let bits: Vec<Bit> = (0..depth).map(|t| b.bit_const((i >> t) & 1 == 1)).collect();
-        let folded = fold.fold(b, &block_ext(block.values), current_domain, &bits);
-        let claimed = match next {
-            Some((blocks, next_depth)) => {
-                let successor = &blocks[i % (1usize << next_depth)];
-                let slot = i >> next_depth;
-                #[cfg(test)]
-                let slot = if tail_faults::slot_off() {
-                    slot ^ 1
-                } else {
-                    slot
-                };
-                block_ext(successor.values)[slot]
-            }
-            None => final_value,
-        };
-        b.assert_eq_ext(folded, claimed);
-    }
-}
-
-/// Test only, two faults. `slot_off`: a tail round's compare reads the
-/// successor's NEIGHBOURING slot, so an honest proof has no execution — the
-/// compare is live and reads the slot the position names. `leaves_unchecked`:
-/// a tail round's blocks are not compared with their cap nodes, so blocks
-/// that only fold consistently execute — the cap compare is what binds them.
-/// Thread-local, as [`onechain_faults`] is.
-#[cfg(test)]
-pub(crate) mod tail_faults {
-    std::thread_local! {
-        static SLOT_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        static LEAVES_UNCHECKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-
-    pub(crate) fn slot_off() -> bool {
-        SLOT_OFF.with(std::cell::Cell::get)
-    }
-
-    pub(crate) fn leaves_unchecked() -> bool {
-        LEAVES_UNCHECKED.with(std::cell::Cell::get)
-    }
-
-    /// Runs `f` with the fault on, restoring it after.
-    pub(crate) fn with_slot_off<R>(f: impl FnOnce() -> R) -> R {
-        with(&SLOT_OFF, f)
-    }
-
-    fn with<R>(
-        fault: &'static std::thread::LocalKey<std::cell::Cell<bool>>,
-        f: impl FnOnce() -> R,
-    ) -> R {
-        struct Restore(&'static std::thread::LocalKey<std::cell::Cell<bool>>, bool);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                self.0.with(|c| c.set(self.1));
-            }
-        }
-        let _restore = Restore(fault, fault.with(|c| c.replace(true)));
-        f()
-    }
-}
-
 /// The bits round `r`'s current trees are walked on for a query of index bits
 /// `bits` (low first): the index itself, or at round 0 under
 /// [`LeafOrder::Coset`] the position the order puts the block at, the index
@@ -2354,37 +2028,6 @@ fn block_ext(values: BlockValues<'_>) -> Vec<Ext> {
         BlockValues::Base(felts) => felts.iter().map(|f| f.as_ext()).collect(),
         BlockValues::Ext(cells) => cells.to_vec(),
     }
-}
-
-/// `values[slot]` where `slot` is given as bits, LOW first: a balanced mux,
-/// `values.len() − 1` `Select` rows.
-///
-/// `Select` returns both arms for one row (`builder.rs:298-314`), so a level
-/// that halves `2m` values into `m` costs `m` rows and the whole mux costs
-/// `values.len() − 1`.
-///
-/// ⚠ The pairing is `(2t, 2t + 1)` and not `(t, t + half)`, because the bits
-/// arrive low first. `t` against `t + half` differs in the HIGH bit, so pairing
-/// that way while consuming the low bit first reads the index backwards — it
-/// agrees at every palindromic slot and nowhere else, which is the shape of a
-/// bug a small fixture hides.
-fn emit_slot_mux(b: &mut LfmBuilder, values: &[Ext], bits: &[Bit]) -> Ext {
-    assert_eq!(
-        values.len(),
-        1usize << bits.len(),
-        "a slot mux covers the whole successor block"
-    );
-    let mut level: Vec<Ext> = values.to_vec();
-    for bit in bits {
-        level = level
-            .chunks_exact(2)
-            .map(|pair| {
-                let (chosen, _) = b.select(*bit, pair[0].as_cell(), pair[1].as_cell());
-                chosen.as_ext()
-            })
-            .collect();
-    }
-    level[0]
 }
 
 /// The half of a chain's cost that does not depend on the sponge's schedule.
@@ -2532,12 +2175,9 @@ impl RoundStorage {
             // felts where the committer hashed sixteen and the root would never
             // match — which is exactly how this test first failed.
             // A grouped round 0: one block and path a tree, query-major.
-            // A tail round: every leaf's block once, in leaf order, no path.
             // After a final-polynomial round: a sumcheck alone, no opening.
             let openings = if !shape.queried(r) {
                 0
-            } else if shape.tail_round(r) {
-                shape.current_leaves(r)
             } else {
                 shape.queries(r) * shape.trees_at(r)
             };
@@ -2557,11 +2197,7 @@ impl RoundStorage {
                             (0..block).map(|_| next_word(b, &mut at).as_ext()).collect(),
                         )
                     };
-                    let path = if shape.tail_round(r) {
-                        PathStore(Vec::new())
-                    } else {
-                        next_path(b, &mut at, depth)
-                    };
+                    let path = next_path(b, &mut at, depth);
                     (values, path)
                 })
                 .collect();
@@ -2570,37 +2206,10 @@ impl RoundStorage {
                 // The round form opens no successor: its root and its
                 // out-of-domain value alone (the successor's round carries
                 // its cap).
-                Some(_) if shape.whir() => {
+                Some(_) => {
                     let nr = next_digest(b, &mut at);
                     let ov = next_word(b, &mut at).as_ext();
                     (Some(nr), Some(ov), Vec::new(), Vec::new())
-                }
-                Some(next_depth) => {
-                    let nr = next_digest(b, &mut at);
-                    let ov = next_word(b, &mut at).as_ext();
-                    // W1: the successor's cap, after its root and ood value.
-                    let next_cap: Vec<WrapDigest> = (0..shape
-                        .cap_words(next_depth, shape.caps[r + 1]))
-                        .map(|_| next_digest(b, &mut at))
-                        .collect();
-                    let next_depth = shape.path_words(next_depth, shape.caps[r + 1]);
-                    let next_block = 1usize << shape.schedule[r + 1];
-                    // A tail round opens no successor block a query.
-                    let next_openings = if shape.tail_round(r) {
-                        0
-                    } else {
-                        shape.num_queries
-                    };
-                    let next: Vec<(Vec<Ext>, PathStore)> = (0..next_openings)
-                        .map(|_| {
-                            let values: Vec<Ext> = (0..next_block)
-                                .map(|_| next_word(b, &mut at).as_ext())
-                                .collect();
-                            let path = next_path(b, &mut at, next_depth);
-                            (values, path)
-                        })
-                        .collect();
-                    (Some(nr), Some(ov), next, next_cap)
                 }
                 None => (None, None, Vec::new(), Vec::new()),
             };
@@ -2711,13 +2320,9 @@ pub fn round_words(shape: &ChainShape, r: usize) -> u32 {
     let dw = shape.digest_words;
     let depth = dw * shape.current_path(r);
     let block = shape.current_block(r);
-    if !shape.queried(r) {
-        // A sumcheck after a final-polynomial round: nothing more.
-    } else if shape.tail_round(r) {
-        // A tail round: every leaf's block once, in leaf order, and no path.
-        n += (shape.current_leaves(r) * block) as u32;
-    } else {
-        // A grouped round 0 opens each of its trees at every query.
+    if shape.queried(r) {
+        // A grouped round 0 opens each of its trees at every query; a
+        // sumcheck after a final-polynomial round opens nothing.
         n += (shape.queries(r) * shape.trees_at(r) * (block + depth)) as u32;
     }
     if shape.owns_current(r) {
@@ -2726,20 +2331,9 @@ pub fn round_words(shape: &ChainShape, r: usize) -> u32 {
         n += (dw * shape.trees_at(r) * shape.cap_words(shape.current_depth(r), shape.caps[r]))
             as u32;
     }
-    if shape.whir() && shape.next_depth(r).is_some() {
+    if shape.next_depth(r).is_some() {
         // The successor root and its out-of-domain value: no successor block.
         n += (dw + 1) as u32;
-    } else if let Some(next_depth) = shape.next_depth(r) {
-        // The successor root, its out-of-domain value, its cap, and per query
-        // its block and path.
-        let c = shape.caps[r + 1];
-        n += (dw + 1 + dw * shape.cap_words(next_depth, c)) as u32;
-        // A tail round reads its successor's blocks where that tail round
-        // hints them, so it opens none a query.
-        if !shape.tail_round(r) {
-            let next_block = 1usize << shape.schedule[r + 1];
-            n += (shape.num_queries * (next_block + dw * shape.path_words(next_depth, c))) as u32;
-        }
     }
     // The final-polynomial round's sent values.
     if let Some(rem) = shape.final_vars_at(r) {
@@ -2764,11 +2358,8 @@ pub fn push_round_words(
     let _ = try_push_round_words(words, shape, proof);
 }
 
-/// [`push_round_words`], refusing a proof whose tail round
-/// ([`ChainShape::tail_round`]) misses a leaf's block: every leaf of a tail
-/// tree is opened hundreds of times by an honest proof, so a missing one is a
-/// completeness failure (probability ≈ 4·(3/4)^(2Q)), and the words written
-/// before it stand.
+/// [`push_round_words`], refusing a proof whose openings do not have the
+/// round form's shape; the words written before the refusal stand.
 pub fn try_push_round_words(
     words: &mut Vec<LfmWord>,
     shape: &ChainShape,
@@ -2803,18 +2394,13 @@ pub fn try_push_round_words(
             cap: shape.caps[r],
             owner: shape.owns_current(r),
         };
-        if shape.whir() && shape.queried(r) {
+        // A sumcheck after a final-polynomial round carries no opening, and
+        // the arena none.
+        if shape.queried(r) {
             check_round_form_openings(shape, round, r)?;
+            push_openings(words, shape, round, current);
         }
-        if !shape.queried(r) {
-            // A sumcheck after a final-polynomial round: its proof carries no
-            // opening, and the arena none.
-        } else if shape.tail_round(r) {
-            push_tail_blocks(words, shape, proof, r)?;
-        } else {
-            push_openings(words, shape, round, true, current);
-        }
-        if let Some(next_depth) = shape.next_depth(r) {
+        if shape.next_depth(r).is_some() {
             let root = round
                 .next_root
                 .as_ref()
@@ -2826,23 +2412,7 @@ pub fn try_push_round_words(
             push_node(words, root, shape.digest_words);
             words.push(ext_word(ood));
             // The round form opens no successor: its round carries its cap.
-            if shape.whir() {
-                continue;
-            }
-            let next = PathSide {
-                depth: next_depth,
-                cap: shape.caps[r + 1],
-                owner: true,
-            };
-            if shape.tail_round(r) {
-                // The successor's cap, for its tail round to authenticate; its
-                // blocks are that round's own.
-                for node in tail_cap(shape, round, r + 1)? {
-                    push_node(words, &node, shape.digest_words);
-                }
-            } else {
-                push_openings(words, shape, round, false, next);
-            }
+            continue;
         }
         // The final-polynomial round's sent polynomial: its successor slot's one
         // block (no path), as the host verifier reads it.
@@ -2918,85 +2488,6 @@ fn next_openings(
     }
 }
 
-/// Tail round `t`'s tree's cap: the end of the first successor path of the
-/// round before (`round`), its owner (W1). Every leaf of a tail tree is a cap
-/// node, so the cap is the leaves' digests in leaf order.
-fn tail_cap(
-    shape: &ChainShape,
-    round: &ChainRound<GoldilocksField, GoldilocksExtension>,
-    t: usize,
-) -> Result<Vec<Commitment>, String> {
-    let owner = next_openings(round)
-        .first()
-        .ok_or_else(|| format!("tail round {t}: no successor opening carries its cap"))?;
-    let (siblings, cap) = super::merkle_cap::child_path_to_cap(
-        &owner.proof.merkle_path,
-        shape.current_depth(t),
-        shape.caps[t],
-        true,
-    )?;
-    match cap {
-        Some(cap) if siblings.is_empty() && cap.len() == shape.current_leaves(t) => Ok(cap),
-        _ => Err(format!(
-            "tail round {t}: the owner path is not a cap over every leaf"
-        )),
-    }
-}
-
-/// ★ Tail round `r`'s blocks, one a leaf in leaf order ([`ChainShape::tail_round`]).
-///
-/// The proof opens the tree at sampled positions only, and the host keeps no
-/// position. Each distinct opened block — round `r − 1`'s successor openings
-/// and round `r`'s own — is placed by its leaf hash among the cap's nodes, which
-/// are the leaves' digests: no index is needed, and the arena stays a function
-/// of the proof. A leaf no opening hits is a completeness failure, refused.
-/// The leaf checks every placed block against its cap node, so a misplaced one
-/// has no execution.
-fn push_tail_blocks(
-    words: &mut Vec<LfmWord>,
-    shape: &ChainShape,
-    proof: &ChainProof<GoldilocksField, GoldilocksExtension>,
-    r: usize,
-) -> Result<(), String> {
-    use crypto::merkle_tree::traits::IsMerkleTreeBackend;
-    type B3Leaf = multilinear::whir_hash::WhirBackend<GoldilocksExtension>;
-    let before = &proof.rounds[r - 1];
-    let cap = tail_cap(shape, before, r)?;
-    let current: &[multilinear::whir_commit::CosetOpening<GoldilocksExtension>] =
-        match &proof.rounds[r].openings {
-            RoundOpenings::Extension(p) => &p.current,
-            _ => {
-                return Err(format!(
-                    "tail round {r}: its openings are not extension-valued"
-                ));
-            }
-        };
-    let block = 1usize << shape.schedule[r];
-    let mut placed: Vec<Option<&[math::field::element::FieldElement<GoldilocksExtension>]>> =
-        vec![None; cap.len()];
-    for opening in next_openings(before).iter().chain(current) {
-        if opening.values.len() != block {
-            return Err(format!(
-                "tail round {r}: a block of {} values",
-                opening.values.len()
-            ));
-        }
-        let digest = B3Leaf::hash_data(&opening.values);
-        for (slot, node) in placed.iter_mut().zip(&cap) {
-            if slot.is_none() && *node == digest {
-                *slot = Some(&opening.values);
-            }
-        }
-    }
-    for (j, slot) in placed.iter().enumerate() {
-        let values = slot.ok_or_else(|| format!("tail round {r}: no opening of leaf {j}"))?;
-        for v in values {
-            words.push(ext_word(v));
-        }
-    }
-    Ok(())
-}
-
 /// One side's tree, as its openings' paths are laid out: its index bits, its
 /// cap height, and whether its first opening is the tree's owner (carries the
 /// cap after its siblings, W1).
@@ -3007,7 +2498,7 @@ struct PathSide {
     owner: bool,
 }
 
-/// One round's query openings, current or successor, block then path.
+/// One round's current-tree query openings, block then path.
 ///
 /// The side's FIRST opening, when it is the owner, carries the cap's words at
 /// the end of its path (the owner-path encoding, W1): they are written first,
@@ -3018,7 +2509,6 @@ fn push_openings(
     words: &mut Vec<LfmWord>,
     shape: &ChainShape,
     round: &ChainRound<GoldilocksField, GoldilocksExtension>,
-    current: bool,
     tree: PathSide,
 ) {
     let owner_cap = if tree.owner {
@@ -3061,57 +2551,46 @@ fn push_openings(
     match &round.openings {
         // A joint round 0 lays out as a polynomial's own: one leaf a query.
         RoundOpenings::Base(p) | RoundOpenings::BaseJoint(p) => {
-            if current {
-                // A base value arrives as `(v, 0, 0, 0)`.
-                side(words, &p.current, owner_cap, dw, |v| {
-                    [*v, FE::zero(), FE::zero(), FE::zero()]
-                });
-            } else {
-                side(words, &p.next, owner_cap, dw, ext_word);
-            }
+            // A base value arrives as `(v, 0, 0, 0)`.
+            side(words, &p.current, owner_cap, dw, |v| {
+                [*v, FE::zero(), FE::zero(), FE::zero()]
+            });
         }
-        RoundOpenings::Extension(p) => {
-            let openings = if current { &p.current } else { &p.next };
-            side(words, openings, owner_cap, dw, ext_word);
-        }
+        RoundOpenings::Extension(p) => side(words, &p.current, owner_cap, dw, ext_word),
         // A grouped round 0 (D-ONECHAIN): every tree's cap off its owner
         // (query 0's opening of it), in tree order; then per query each
         // tree's block and path.
         RoundOpenings::BaseGrouped(p) => {
-            if current {
-                let owner_splits: Vec<usize> = p
-                    .current
-                    .first()
-                    .map(|row| {
-                        row.iter()
-                            .map(|owner| {
-                                let path = &owner.proof.merkle_path;
-                                let split = path.len().saturating_sub(owner_cap);
-                                for node in &path[split..] {
-                                    push_node(words, node, dw);
-                                }
-                                split
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                for (i, row) in p.current.iter().enumerate() {
-                    for (tree, opening) in row.iter().enumerate() {
-                        for v in &opening.values {
-                            words.push([*v, FE::zero(), FE::zero(), FE::zero()]);
-                        }
-                        let path = &opening.proof.merkle_path;
-                        let path = match (i, owner_splits.get(tree)) {
-                            (0, Some(&split)) => &path[..split],
-                            _ => &path[..],
-                        };
-                        for node in path {
-                            push_node(words, node, dw);
-                        }
+            let owner_splits: Vec<usize> = p
+                .current
+                .first()
+                .map(|row| {
+                    row.iter()
+                        .map(|owner| {
+                            let path = &owner.proof.merkle_path;
+                            let split = path.len().saturating_sub(owner_cap);
+                            for node in &path[split..] {
+                                push_node(words, node, dw);
+                            }
+                            split
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (i, row) in p.current.iter().enumerate() {
+                for (tree, opening) in row.iter().enumerate() {
+                    for v in &opening.values {
+                        words.push([*v, FE::zero(), FE::zero(), FE::zero()]);
+                    }
+                    let path = &opening.proof.merkle_path;
+                    let path = match (i, owner_splits.get(tree)) {
+                        (0, Some(&split)) => &path[..split],
+                        _ => &path[..],
+                    };
+                    for node in path {
+                        push_node(words, node, dw);
                     }
                 }
-            } else {
-                side(words, &p.next, owner_cap, dw, ext_word);
             }
         }
     }

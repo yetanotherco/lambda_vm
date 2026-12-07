@@ -243,8 +243,8 @@ impl CapCells {
 
     /// `cap[index >> (depth − mux_bits)]` from the index's top bits, LOW
     /// first: a balanced mux, `cap.len() − 1` `Select` rows a digest cell.
-    /// Pairs are `(2t, 2t + 1)` because the bits arrive low first (the slot
-    /// mux's reason, `whir_chain::emit_slot_mux`).
+    /// Pairs are `(2t, 2t + 1)` because the bits arrive low first: pairing
+    /// `(t, t + half)` would read the index backwards.
     fn select(&self, b: &mut LfmBuilder, top_bits: &[Bit]) -> WrapDigest {
         assert_eq!(top_bits.len(), self.mux_bits, "one mux level per index bit");
         let mut level: Vec<WrapDigest> = self.cap.clone();
