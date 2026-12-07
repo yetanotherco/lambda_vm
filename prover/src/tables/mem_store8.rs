@@ -1,7 +1,7 @@
 //! MEM_STORE8 receives an SD dispatch and replaces the word at its PAGE_W-aligned key. The dispatch
-//! supplies packed register words, and registers such as a jump return value can be noncanonical.
-//! Keep the four IsHalfword lookups on the new value so a store cannot pass such a value through
-//! memory to a later load.
+//! supplies packed register words. Every register write the CPU makes today is canonical (a jump's
+//! return value included, bound to `res`'s checked halves), but the four IsHalfword lookups on the
+//! new value stay: they keep memory canonical on their own, whatever a register holds.
 
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
 use stark::lookup::{BusInteraction, BusValue, Multiplicity};

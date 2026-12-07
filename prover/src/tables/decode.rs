@@ -249,13 +249,18 @@ impl DecodeTable {
         Self { entries, runs }
     }
 
-    /// The DECODE row of the instruction at `pc`, if the program has one.
+    /// The DECODE row of the instruction at `pc`, if the program has one: the
+    /// last run starting at or below `pc`, if it holds it (the runs ascend and
+    /// do not overlap), as the card's fill finds it
+    /// (`multilinear::records::DecodeRecords::row`). A binary search: trap
+    /// words split a program into many runs, and the walk asks once a cycle.
     #[inline]
     pub fn row(&self, pc: u64) -> Option<u32> {
-        self.runs.iter().find_map(|&(first, row, len)| {
-            let offset = pc.wrapping_sub(first);
-            (offset % 4 == 0 && offset / 4 < len as u64).then(|| row + (offset / 4) as u32)
-        })
+        let at = self.runs.partition_point(|&(first, _, _)| first <= pc);
+        let &(first, row, len) = self.runs.get(at.checked_sub(1)?)?;
+        let offset = pc - first;
+        let index = offset / 4;
+        (offset.is_multiple_of(4) && index < u64::from(len)).then(|| row + index as u32)
     }
 
     /// The table as the card's CPU fill reads it

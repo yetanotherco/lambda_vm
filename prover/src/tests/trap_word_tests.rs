@@ -158,6 +158,34 @@ fn a_trap_word_stops_the_run_and_has_no_decode_row() {
     );
 }
 
+/// A pc's DECODE row is found by binary search over the runs: on a program
+/// that trap words split into many runs, every pc around and inside them gets
+/// the row a plain search of the entries gives (none for a gap, a trap word or
+/// a pc off the 4-byte grid).
+#[test]
+fn a_decode_row_is_found_by_run_on_a_program_split_by_trap_words() {
+    let program = Elf::load(&asm_elf_bytes("all_instructions_64")).expect("the ELF loads");
+    let mut instructions = decode::instructions_from_elf(&program).expect("it decodes");
+    let mut pcs: Vec<u64> = instructions.keys().copied().collect();
+    pcs.sort_unstable();
+    let trap = Instruction::parse(UNIMP).expect("unimp parses");
+    // A trap word every seventh instruction, and a gap after the program.
+    for &pc in pcs.iter().step_by(7) {
+        instructions.insert(pc, trap);
+    }
+    let last = *pcs.last().expect("a program");
+    let nop = *instructions.get(&pcs[1]).expect("an instruction");
+    instructions.insert(last + 64, nop);
+    let table = DecodeTable::from_instructions(&instructions);
+    assert!(table.runs().len() > 10, "{} runs", table.runs().len());
+    let entries = table.entries();
+    let first = pcs[0];
+    for pc in first.saturating_sub(16)..=last + 80 {
+        let plain = entries.iter().position(|e| e.pc == pc).map(|r| r as u32);
+        assert_eq!(table.row(pc), plain, "pc {pc:#x}");
+    }
+}
+
 /// ★ The forged run through the trap word proves; a verifier that derives
 /// DECODE with the trap word's old no-op row accepts it (the finding); the
 /// verifier refuses it, for the row it derives no more.

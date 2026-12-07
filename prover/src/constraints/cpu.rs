@@ -229,6 +229,12 @@ pub fn emit_branch_cond<B: ConstraintBuilder<GoldilocksField, GoldilocksExtensio
 
 /// `(1 − branch_cond) · carry · (1 − carry) = 0` for
 /// `next_pc = pc + instruction_length` (two instances at `idx`, `idx + 1`).
+///
+/// Like a jump's link before it was bound to `res`, `next_pc` is held here by
+/// the carry pair alone. That is enough because nothing reads it as a value:
+/// it becomes the next row's `pc` only through the PC token, which the next
+/// row consumes at its own `pc`, a DECODE row's canonical pc, and the last
+/// token is REGISTER's constant.
 pub fn emit_next_pc_add_pair<B: ConstraintBuilder<GoldilocksField, GoldilocksExtension>>(
     b: &mut B,
     idx: usize,
