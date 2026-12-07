@@ -58,9 +58,8 @@ fn regs_equal(a: &RegisterState, b: &RegisterState) -> bool {
 fn history_is_the_lean_passs(name: &str, program: &Elf, input: &[u8], window: usize) -> usize {
     let builder =
         WindowedTraceBuilder::new(program, input, &MaxRowsConfig::small()).expect("the builder");
-    let mut pass = LeanPass::new(Arc::clone(&builder.decode), &builder.register_state)
-        .expect("the pass")
-        .words(true);
+    let mut pass =
+        LeanPass::new(Arc::clone(&builder.decode), &builder.register_state).expect("the pass");
     let mut reference = Executor::new(program, input.to_vec()).expect("the executor");
     let mut fast = FastExecutor::new(program, input.to_vec()).expect("the fast engine");
     fast.enable_word_history().expect("history mode");

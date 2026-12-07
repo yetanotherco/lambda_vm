@@ -86,7 +86,6 @@ fn format_fields(f: &BlockFormat) -> Vec<(&'static str, String)> {
         argue,
         group,
         keccak_rnd,
-        registers,
         ecdas,
         page_run_log2,
     } = f;
@@ -127,7 +126,6 @@ fn format_fields(f: &BlockFormat) -> Vec<(&'static str, String)> {
         ("argue", format!("{argue:?}")),
         ("group", format!("{group:?}")),
         ("keccak_rnd", format!("{keccak_rnd:?}")),
-        ("registers", format!("{registers:?}")),
         ("ecdas", format!("{ecdas:?}")),
         ("page_run_log2", format!("{page_run_log2:?}")),
     ]
@@ -159,7 +157,7 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
         "BaseFormat { hash: Blake3 }",
         "the 7-round BLAKE3 base over binary trees"
     );
-    let golden: [(&str, &str); 24] = [
+    let golden: [(&str, &str); 23] = [
         ("zf.cap", "Auto"),
         ("zf.whir_cap", "Auto"),
         ("zf.fri", "Dp"),
@@ -184,7 +182,6 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
         ),
         ("group", "Indexed"),
         ("keccak_rnd", "LeanLocal"),
-        ("registers", "InRow"),
         ("ecdas", "Halves"),
         ("page_run_log2", "4"),
     ];
@@ -1545,7 +1542,7 @@ fn bins_25(c: &mut Change) {
 /// accepted) for each guest. Survivors are named with why they are inert,
 /// and a change the prover itself refuses (a constant that cannot move
 /// alone) is named with its refusal.
-/// Rows: 1 memory and registers, 2 round form, 3 blowup, 4 leaf order and
+/// Rows: 1 memory and registers (no mutant: one format each is left), 2 round form, 3 blowup, 4 leaf order and
 /// round-0 trees, 5 fold schedule, 6 stack cap, 7 grind, 8 the BLAKE3 base's
 /// cap and final polynomial (constants, moved in the prover alone), 9 group
 /// size, 10 the argue's ladder, packing and bins, 11 KECCAK_RND's form, 12
@@ -2045,15 +2042,6 @@ const MUTANTS: &[Mutant] = &[
         env: &[],
         change: |c| c.level_rate_four = true,
         expect: Expect::ProverRefuses(&["the round form is taken at blowup 2"]),
-    },
-    Mutant {
-        name: "registers-tokens32",
-        row: 1,
-        guest: ACCEPT_GUEST,
-        input: Input::None,
-        env: &[],
-        change: |c| c.format.registers = crate::tables::register::RegisterFormat::Tokens32,
-        expect: Expect::ProverRefuses(&["the word memory format needs the in-row register format"]),
     },
     Mutant {
         name: "stack-22-1m",

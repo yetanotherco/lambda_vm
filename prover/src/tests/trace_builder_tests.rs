@@ -82,30 +82,3 @@ mod keccak_tests {
         assert_eq!(ops.len(), 24 * 1028, "Total bitwise ops");
     }
 }
-
-mod routing_tests {
-    use crate::tables::memw::MemwOperation;
-    use crate::tables::trace_builder::*;
-
-    fn make_register_op(timestamp: u64, old_timestamp: u64) -> MemwOperation {
-        MemwOperation::new(true, 2, [1, 0, 0, 0, 0, 0, 0, 0], timestamp, 2, false)
-            .with_old([0; 8], [old_timestamp, old_timestamp, 0, 0, 0, 0, 0, 0])
-    }
-
-    #[test]
-    fn test_is_register_op_delta_zero_falls_back() {
-        // delta = 0: ts[0] not strictly greater than old_ts[0]
-        let op = make_register_op(5, 5);
-        assert!(!is_register_op(&op), "delta = 0 should not route to MEMW_R");
-    }
-
-    #[test]
-    fn test_is_register_op_upper_limb_mismatch_falls_back() {
-        // ts_hi != old_ts_hi: shared upper limb assumption violated
-        let op = make_register_op(0x1_0000_0001, 0x0_0000_0000);
-        assert!(
-            !is_register_op(&op),
-            "different upper limbs should not route to MEMW_R"
-        );
-    }
-}

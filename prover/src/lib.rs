@@ -89,7 +89,7 @@ use crate::table_airs::{
     E, F, VmAir, create_bitwise_air, create_branch_air, create_bytewise_air, create_cpu_air,
     create_cpu32_air, create_decode_air, create_dvrm_air, create_ecdas_air, create_ecrec_air,
     create_eq_air, create_halt_air, create_keccak_rc_air, create_keccak_rnd_air, create_lt_air,
-    create_memw_register_air, create_mul_air, create_register_air, create_shift_air,
+    create_mul_air, create_register_air, create_register_residual_air, create_shift_air,
 };
 pub use crate::tables::MaxRowsConfig;
 use crate::tables::bitwise;
@@ -509,8 +509,8 @@ impl BlockAirInputs {
 
 /// A block's AIRs: every table of `table_counts`, HALT included, the CPU
 /// tables at `inputs`' heights, REGISTER's FINI pinned to the halted file,
-/// KECCAK_RND's byte checks as `keccak_rnd` sends them, the registers in
-/// `registers`' and ECDAS's relations in `ecdas`' (the block format's). No
+/// KECCAK_RND's byte checks as `keccak_rnd` sends them and ECDAS's relations
+/// in `ecdas`' (the block format's). No
 /// page table: [`VmAirs::with_word_memory_at`] adds them.
 pub(crate) fn block_airs(
     program: &Elf,
@@ -518,7 +518,6 @@ pub(crate) fn block_airs(
     table_counts: &TableCounts,
     inputs: &BlockAirInputs,
     keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm,
-    registers: crate::tables::register::RegisterFormat,
     ecdas: crate::tables::ecdas::EcdasForm,
 ) -> VmAirs {
     let mut airs = VmAirs::new_at(
@@ -542,68 +541,12 @@ pub(crate) fn block_airs(
             })
             .collect();
     }
-    if registers == crate::tables::register::RegisterFormat::InRow {
-        airs.swap_in_row_registers(opts, inputs);
-    }
     if ecdas != crate::tables::ecdas::EcdasForm::Bytes {
         airs.ecdases = (0..airs.ecdases.len())
             .map(|i| crate::table_airs::create_ecdas_air_for(opts, ecdas, &format!("ECDAS[{i}]")))
             .collect();
     }
     airs
-}
-
-impl VmAirs {
-    /// The in-row register format's four families in place of today's
-    /// (`tables::register::RegisterFormat::InRow`): CPU at its 42 columns and
-    /// in-row interactions, the residual register table in MEMW_R's slot (the same names and counts:
-    /// the block's routes and its statement read them), REGISTER a register a
-    /// row, HALT with its PC bridge on the REG bus.
-    pub(crate) fn swap_in_row_registers(&mut self, opts: &ProofOptions, inputs: &BlockAirInputs) {
-        use crate::tables::{cpu, register};
-        let heights = &inputs.cpu_heights;
-        self.cpus = heights
-            .iter()
-            .zip(cpu::timestamp_bases(heights))
-            .enumerate()
-            .map(|(i, (&height, ts_base))| {
-                Box::new(
-                    crate::table_airs::create_cpu_air_inrow(
-                        opts,
-                        ts_base + cpu::TIMESTAMP_STRIDE * inputs.cpu_start as u64,
-                    )
-                    .with_name(&format!("CPU[{i}]"))
-                    .with_lazy_preprocessed_columns(
-                        cpu::lazy_timestamp_commitment(opts, height),
-                        cpu::NUM_PRECOMPUTED_COLS,
-                        Arc::new(move || vec![cpu::timestamp_column(height)]),
-                    ),
-                ) as VmAir
-            })
-            .collect();
-        self.memw_registers = (0..self.memw_registers.len())
-            .map(|i| {
-                Box::new(
-                    crate::table_airs::create_register_residual_air(opts)
-                        .with_name(&format!("MEMW_R[{i}]")),
-                ) as VmAir
-            })
-            .collect();
-        let rows: u64 = heights.iter().map(|&h| h as u64).sum();
-        let final_pc_ts = cpu::final_pc_timestamp(rows + inputs.cpu_start as u64);
-        let files = inputs.register.preprocessed();
-        let (init, fini) = (files.init.to_vec(), files.fini.to_vec());
-        self.register = Box::new(
-            crate::table_airs::create_register_air_inrow(opts, final_pc_ts)
-                .with_name("REGISTER")
-                .with_lazy_preprocessed_columns(
-                    register::inrow::lazy_commitment(opts, &init, &fini),
-                    register::inrow::NUM_PREPROCESSED_COLS,
-                    Arc::new(move || register::inrow::preprocessed_columns(&init, &fini)),
-                ),
-        );
-        self.halt = Box::new(crate::table_airs::create_halt_air_inrow(opts).with_name("HALT"));
-    }
 }
 
 impl VmAirs {
@@ -934,7 +877,7 @@ impl VmAirs {
                         proof_options,
                         ts_base + tables::cpu::TIMESTAMP_STRIDE * cpu_start as u64,
                     )
-                    .with_name(&format!("CPU[{}]", i))
+                    .with_name(&format!("CPU[{i}]"))
                     .with_lazy_preprocessed_columns(
                         tables::cpu::lazy_timestamp_commitment(proof_options, height),
                         tables::cpu::NUM_PRECOMPUTED_COLS,
@@ -1018,7 +961,7 @@ impl VmAirs {
                     as VmAir
             })
             .collect();
-        let halt: VmAir = Box::new(create_halt_air(proof_options));
+        let halt: VmAir = Box::new(create_halt_air(proof_options).with_name("HALT"));
         // KECCAK's and COPY's counts are KECCAK_W's and COPY_W's tables.
         let copies: Vec<_> = (0..table_counts.copy)
             .map(|i| {
@@ -1070,29 +1013,24 @@ impl VmAirs {
         // FINI (the epoch's `R_i` and `R_{i+1}`, or a monolithic proof's entry
         // file and halted file) bind only through the columns on that path.
         let RegisterPreprocessed { init, fini } = register_preprocessed;
-        let (init, fini) = (Arc::new(init.to_vec()), Arc::new(fini.to_vec()));
-        let root = {
-            let (init, fini) = (Arc::clone(&init), Arc::clone(&fini));
-            tables::page::deferred_root(
-                move || register::preprocessed_columns(&init, &fini),
-                proof_options,
-            )
-        };
+        let (init, fini) = (init.to_vec(), fini.to_vec());
         // Named "REGISTER" whatever `final_pc_ts` is, as CPU tables are named by
         // position: the block's routes, stream names and families read the name.
         let register: VmAir = Box::new(
             create_register_air(proof_options, final_pc_ts)
                 .with_name("REGISTER")
                 .with_lazy_preprocessed_columns(
-                    root,
-                    register::NUM_PREPROCESSED_COLS,
-                    Arc::new(move || register::preprocessed_columns(&init, &fini)),
+                    register::inrow::lazy_commitment(proof_options, &init, &fini),
+                    register::inrow::NUM_PREPROCESSED_COLS,
+                    Arc::new(move || register::inrow::preprocessed_columns(&init, &fini)),
                 ),
         );
+        // MEMW_R's slots hold the residual register tables (the same names and
+        // counts: the block's routes and its statement read them).
         let memw_registers: Vec<_> = (0..table_counts.memw_register)
             .map(|i| {
                 Box::new(
-                    create_memw_register_air(proof_options).with_name(&format!("MEMW_R[{}]", i)),
+                    create_register_residual_air(proof_options).with_name(&format!("MEMW_R[{i}]")),
                 ) as VmAir
             })
             .collect();

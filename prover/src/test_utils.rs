@@ -245,7 +245,6 @@ pub(crate) fn word_airs(
         table_counts,
         &inputs,
         crate::tables::keccak_rnd::KeccakRndForm::Full,
-        crate::tables::register::RegisterFormat::InRow,
         crate::tables::ecdas::EcdasForm::Bytes,
     );
     airs.with_word_memory_at(opts, word_counts, page_configs, 0)
@@ -298,7 +297,10 @@ pub fn production_airs(proof_options: &ProofOptions) -> Vec<LabeledAir> {
         ("EQ", Box::new(create_eq_air(proof_options))),
         ("BYTEWISE", Box::new(create_bytewise_air(proof_options))),
         ("CPU32", Box::new(create_cpu32_air(proof_options))),
-        ("MEMW_R", Box::new(create_memw_register_air(proof_options))),
+        (
+            "MEMW_R",
+            Box::new(create_register_residual_air(proof_options)),
+        ),
         ("DECODE", Box::new(create_decode_air(proof_options))),
         ("MUL", Box::new(create_mul_air(proof_options))),
         ("DVRM", Box::new(create_dvrm_air(proof_options))),

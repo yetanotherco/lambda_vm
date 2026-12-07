@@ -13,41 +13,24 @@
 //! - `words` (the default): `order`, and the card keeps the CPU chunks' logs
 //!   it receives (an LRU cache of whole CPU tables,
 //!   `LAMBDA_VM_CARD_ROWS_CACHE_MIB`, default 768, each entry promised to the
-//!   backend's ledger), fills a CPU table it already holds without copying
-//!   its logs again, and builds MEMW_R on the card from the cached logs
-//!   (`derive_registers_from_cache`, `kernels/card_rows.cu`) and the 8-byte words the
-//!   walk writes in place of the 32-byte rows (`prover`'s `register_words`),
-//!   with no host pass at the upload; the rows of cycles the card will not
-//!   hold are decoded on the host and sent whole. A build that cannot write
-//!   words (no record mode, no CPU logs kept) sends MEMW_R as rows. Measured
-//!   on whole blocks against `order` (when LOAD and STORE were derived too):
-//!   −0.42 s on a median one, −1.66 s on a large one (the trace built −0.28 /
-//!   −0.62 s).
+//!   backend's ledger) and fills a CPU table it already holds without copying
+//!   its logs again (phase B's re-uploads).
 //!
-//! Nothing the verifier reads moves: the same tables, the same words. A row
-//! whose cycle is not held, or whose log is not that family's op, is counted
-//! into the upload's check, which declines the group (its readers take the
-//! host's columns, as for a CPU log with no DECODE row). The cache is
-//! emptied at a block's start and end ([`begin`], [`end`]) and only ever
-//! holds a table's logs while every upload that read them has synchronized:
-//! `words`' uploads take the cache's lock for their whole length (`order`'s
-//! take none).
+//! Nothing the verifier reads moves: the same tables, the same words. The
+//! cache is emptied at a block's start and end ([`begin`], [`end`]) and only
+//! ever holds a table's logs while every upload that read them has
+//! synchronized: `words`' uploads take the cache's lock for their whole
+//! length (`order`'s take none).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use cudarc::driver::{
-    CudaFunction, CudaModule, CudaSlice, DevicePtr, DeviceRepr, LaunchConfig, PushKernelArg,
-};
-use cudarc::nvrtc::Ptx;
+use cudarc::driver::{CudaSlice, DevicePtr};
 
 use crate::columns::{DeviceColumns, TableClock, TableUpload};
 use crate::device::{DeviceReservation, alloc_or_trim, backend};
-use crate::fill::{CardDecode, CpuLogsOnCard, FillChecks, LogC, RecordsInput, RegRowC, Staged};
-
-const CARD_ROWS_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/card_rows.cubin"));
-const ROW_BLOCK: u32 = 256;
+use crate::fill::{CardDecode, CpuLogsOnCard, FillChecks, LogC, RecordsInput, Staged};
 
 /// The knob's word.
 pub const CARD_ROWS_ENV: &str = "LAMBDA_VM_CARD_ROWS";
@@ -63,9 +46,7 @@ pub enum Mode {
     Off,
     /// Every copy, then every kernel.
     Order,
-    /// [`Mode::Order`], CPU logs kept on the card, LOAD and STORE derived,
-    /// and MEMW_R's register rows built on the card from the words the walk
-    /// writes in their place: the default.
+    /// [`Mode::Order`] and CPU logs kept on the card: the default.
     Words,
 }
 
@@ -94,16 +75,10 @@ impl Mode {
         }
     }
 
-    /// Whether the card keeps CPU logs and derives tables from them.
+    /// Whether the card keeps CPU logs.
     pub fn derives(self) -> bool {
         matches!(self, Self::Words)
     }
-}
-
-/// Whether the walk writes MEMW_R's register rows as words for the card to
-/// build them from ([`Mode::Words`]).
-pub fn builds_words() -> bool {
-    mode() == Mode::Words
 }
 
 /// A test's override of the knob (0: none; 1 + the mode's index).
@@ -150,20 +125,6 @@ pub fn set_mode_override(mode: Option<Mode>) {
     OVERRIDE.store(v, Ordering::Relaxed);
 }
 
-/// A card test's mutants of the card-built register rows' kernel, one bit
-/// each (0: none). The test must see other words, or the group declined.
-#[doc(hidden)]
-pub static FAULT_REGISTERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-/// The kernel reads `rs2`'s row as `rs1`'s: its register and its value.
-#[doc(hidden)]
-pub const REGISTER_FAULT_SLOT: u32 = 1;
-/// The kernel reads a write's old value as the written value of the cycle
-/// its old timestamp names, whatever the slot.
-#[doc(hidden)]
-pub const REGISTER_FAULT_VALUE_AT: u32 = 2;
-/// The kernel's faults (no other bit is read).
-const KERNEL_FAULTS: u32 = REGISTER_FAULT_SLOT | REGISTER_FAULT_VALUE_AT;
-
 fn budget_bytes() -> u64 {
     static BYTES: OnceLock<u64> = OnceLock::new();
     *BYTES.get_or_init(|| {
@@ -187,15 +148,6 @@ struct Counters {
     list_bytes: AtomicU64,
     records_bytes_spared: AtomicU64,
     log_bytes_spared: AtomicU64,
-    derived_memw_r: AtomicU64,
-    register_words: AtomicU64,
-    whole_not_held: AtomicU64,
-    whole_other: AtomicU64,
-    register_word_bytes: AtomicU64,
-    register_whole_bytes: AtomicU64,
-    register_records_spared: AtomicU64,
-    plan_ns: AtomicU64,
-    plan_wall_ns: AtomicU64,
 }
 
 static COUNTERS: OnceLock<Counters> = OnceLock::new();
@@ -218,27 +170,10 @@ pub struct Stats {
     pub cpu_copies: u64,
     pub cpu_kept: u64,
     pub evicted: u64,
-    /// Bytes of cycle lists sent; of records not sent (MEMW_R's included);
-    /// of CPU logs not sent.
+    /// Bytes of cycle lists sent; of records not sent; of CPU logs not sent.
     pub list_bytes: u64,
     pub records_bytes_spared: u64,
     pub log_bytes_spared: u64,
-    /// MEMW_R tables built on the card.
-    pub derived_memw_r: u64,
-    /// Register rows sent as their words; sent whole, by why
-    /// ([`WholeRows`]).
-    pub register_words: u64,
-    pub whole: WholeRows,
-    /// Bytes of the register rows' words sent; of the rows sent whole; of
-    /// MEMW_R's records not sent (in `records_bytes_spared` too).
-    pub register_word_bytes: u64,
-    pub register_whole_bytes: u64,
-    pub register_records_spared: u64,
-    /// Seconds the host spent planning MEMW_R's tables ([`plan_words`]),
-    /// summed over the tables; and the uploads' own wait for those plans,
-    /// summed.
-    pub plan_secs: f64,
-    pub plan_wall_secs: f64,
 }
 
 pub fn stats() -> Stats {
@@ -255,17 +190,6 @@ pub fn stats() -> Stats {
         list_bytes: l(&c.list_bytes),
         records_bytes_spared: l(&c.records_bytes_spared),
         log_bytes_spared: l(&c.log_bytes_spared),
-        derived_memw_r: l(&c.derived_memw_r),
-        register_words: l(&c.register_words),
-        whole: WholeRows {
-            not_held: l(&c.whole_not_held),
-            other: l(&c.whole_other),
-        },
-        register_word_bytes: l(&c.register_word_bytes),
-        register_whole_bytes: l(&c.register_whole_bytes),
-        register_records_spared: l(&c.register_records_spared),
-        plan_secs: l(&c.plan_ns) as f64 * 1e-9,
-        plan_wall_secs: l(&c.plan_wall_ns) as f64 * 1e-9,
     }
 }
 
@@ -315,8 +239,7 @@ struct Cache {
 static CACHE: crate::device::PerBackend<Mutex<Option<Cache>>> = crate::device::PerBackend::new();
 
 /// Whether uploads keep CPU logs past their own group: only between a
-/// block's [`begin`] and [`end`]. Outside one, a group still derives its
-/// LOAD and STORE tables from its own CPU tables' logs, and keeps nothing.
+/// block's [`begin`] and [`end`]. Outside one, a group keeps nothing.
 static KEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A block's prove starts: the cache emptied, the counters zeroed, and logs
@@ -366,46 +289,18 @@ pub fn clear() {
         &c.list_bytes,
         &c.records_bytes_spared,
         &c.log_bytes_spared,
-        &c.derived_memw_r,
-        &c.register_words,
-        &c.whole_not_held,
-        &c.whole_other,
-        &c.register_word_bytes,
-        &c.register_whole_bytes,
-        &c.register_records_spared,
-        &c.plan_ns,
-        &c.plan_wall_ns,
     ] {
         counter.store(0, Ordering::Relaxed);
     }
 }
 
 /// The block's report line (`BLOCK CARD ROWS: …`), from the counters and the
-/// cache as they stand. Under [`Mode::Words`] it ends with MEMW_R's part
-/// (` · MEMW_R derived …`).
+/// cache as they stand.
 pub fn report_line() -> String {
     let s = stats();
     let (entries, bytes) = held();
-    let registers = if mode() == Mode::Words {
-        let w = s.whole;
-        format!(
-            " · MEMW_R derived {} · register rows as words {} · whole {} (not held {}, other {}) · MEMW_R records not sent {} B · words {} B · whole rows {} B · planned in {:.3} s summed, {:.3} s waited",
-            s.derived_memw_r,
-            s.register_words,
-            w.total(),
-            w.not_held,
-            w.other,
-            s.register_records_spared,
-            s.register_word_bytes,
-            s.register_whole_bytes,
-            s.plan_secs,
-            s.plan_wall_secs,
-        )
-    } else {
-        String::new()
-    };
     format!(
-        "BLOCK CARD ROWS: mode {} · groups {} (order refused {}, declined {}) · CPU tables from the cache {}, copied {}, kept {}, let go {} · cycle lists {} B · records not sent {} B · CPU logs not sent {} B · cache {} entries, {} B, budget {} B{registers}",
+        "BLOCK CARD ROWS: mode {} · groups {} (order refused {}, declined {}) · CPU tables from the cache {}, copied {}, kept {}, let go {} · cycle lists {} B · records not sent {} B · CPU logs not sent {} B · cache {} entries, {} B, budget {} B",
         mode().name(),
         s.groups,
         s.order_refused,
@@ -435,89 +330,6 @@ pub fn held() -> (usize, u64) {
 }
 
 // ---------------------------------------------------------------------------
-// Pure parts, tested on the host.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// The register rows: which cross as their words, which whole.
-// ---------------------------------------------------------------------------
-
-/// Why register rows cross whole instead of as their words.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WholeRows {
-    /// A row whose cycle's logs the card does not hold (decoded on the host).
-    pub not_held: u64,
-    /// A row the walk wrote whole (its marker's).
-    pub other: u64,
-}
-
-impl WholeRows {
-    pub fn total(&self) -> u64 {
-        self.not_held + self.other
-    }
-}
-
-// ---------------------------------------------------------------------------
-// The kernel.
-// ---------------------------------------------------------------------------
-
-/// `card_rows.cu`'s `CachedLogsC`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-struct CachedLogsC {
-    first: u64,
-    n: u64,
-    logs: u64,
-}
-
-/// `card_rows.cu`'s `RegistersTableC`: a MEMW_R table built on the card,
-/// its words and whole rows ([`WordsPlan`]).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-struct RegistersTableC {
-    words: u64,
-    whole: u64,
-    rows: u64,
-    height: u64,
-    out: u64,
-    before: u64,
-    /// The run index of `whole`'s first row (a marker's high half less this
-    /// indexes `whole`).
-    whole_base: u64,
-}
-
-const _: () = {
-    assert!(std::mem::size_of::<CachedLogsC>() == 24);
-    assert!(std::mem::size_of::<RegistersTableC>() == 56);
-};
-
-// SAFETY: plain `#[repr(C)]` data of `u64`s, as the kernel reads them.
-unsafe impl DeviceRepr for CachedLogsC {}
-unsafe impl DeviceRepr for RegistersTableC {}
-
-struct Module {
-    _module: Arc<CudaModule>,
-    registers: CudaFunction,
-}
-
-fn module() -> crate::Result<&'static Module> {
-    static MODULE: crate::device::PerBackend<Module> = crate::device::PerBackend::new();
-    let cell = MODULE.current()?;
-    if let Some(m) = cell.get() {
-        return Ok(m);
-    }
-    let be = backend()?;
-    let module = be
-        .ctx
-        .load_module(Ptx::from_binary(CARD_ROWS_CUBIN.to_vec()))?;
-    let m = Module {
-        registers: module.load_function("derive_registers_from_cache")?,
-        _module: module,
-    };
-    Ok(cell.get_or_init(|| m))
-}
-
-// ---------------------------------------------------------------------------
 // The upload.
 // ---------------------------------------------------------------------------
 
@@ -529,141 +341,6 @@ enum Plan {
     Records,
     /// A CPU table the cache holds: filled from its logs, nothing copied.
     CpuHit(u64),
-    /// A MEMW_R table built from the walk's words and the cached logs.
-    Words(WordsPlan),
-}
-
-/// A MEMW_R table in words mode as it goes up: the word ranges whose cycles'
-/// logs the card does not hold, decoded on the host into `extra` (sent whole,
-/// after the table's own whole rows, their words patched to markers).
-struct WordsPlan {
-    ranges: Vec<(usize, usize)>,
-    extra: Vec<RegRowC>,
-    n_whole: usize,
-    whole_base: u64,
-    n: usize,
-    span: (u64, u64),
-    /// Markers among the decoded ranges (their rows were whole already).
-    markers_decoded: usize,
-}
-
-/// [`WordsPlan`] of a table's `words` (pieces in order) against the CPU
-/// tables `held` (first cycle, count; ascending): the cycles not held form
-/// index ranges, found by binary search (a table's words are in cycle order),
-/// and decoded with `decode`. `None` (the table goes up as its decoded rows,
-/// today's fill) when no row's cycle is held: the card then holds no log the
-/// kernel could read, and a launch with no logs would decline the group.
-fn plan_words(
-    words: &[&[u64]],
-    whole: &[&[RegRowC]],
-    whole_base: u64,
-    held: &[(u64, u64)],
-    decode: &(dyn Fn(usize, usize) -> Vec<RegRowC> + Sync),
-) -> Option<WordsPlan> {
-    let starts: Vec<usize> = words
-        .iter()
-        .scan(0usize, |at, p| {
-            let s = *at;
-            *at += p.len();
-            Some(s)
-        })
-        .collect();
-    let n: usize = words.iter().map(|p| p.len()).sum();
-    if n == 0 {
-        return None;
-    }
-    let whole_flat: Vec<&RegRowC> = whole.iter().flat_map(|p| p.iter()).collect();
-    let word_at = |i: usize| -> u64 {
-        let k = starts.partition_point(|&s| s <= i) - 1;
-        words[k][i - starts[k]]
-    };
-    let cycle_of = |i: usize| -> Option<u64> {
-        let w = word_at(i);
-        let ts = if w as u32 == 0 {
-            whole_flat
-                .get(usize::try_from((w >> 32).checked_sub(whole_base)?).ok()?)?
-                .timestamp
-        } else {
-            w & 0xFFFF_FFFF
-        };
-        Some(ts.saturating_sub(4) / 4)
-    };
-    let (lo, hi) = (cycle_of(0)?, cycle_of(n - 1)?);
-    // The cycles of [lo, hi] no held CPU table covers.
-    let mut gaps = Vec::new();
-    let mut c = lo;
-    for &(f, len) in held {
-        if f + len <= c {
-            continue;
-        }
-        if f > hi {
-            break;
-        }
-        if f > c {
-            gaps.push((c, f - 1));
-        }
-        c = c.max(f + len);
-        if c > hi {
-            break;
-        }
-    }
-    if c <= hi {
-        gaps.push((c, hi));
-    }
-    let lower = |pred: &dyn Fn(u64) -> bool| -> Option<usize> {
-        // The first index whose cycle fails `pred` (cycles ascend).
-        let (mut a, mut b) = (0usize, n);
-        while a < b {
-            let m = (a + b) / 2;
-            if pred(cycle_of(m)?) {
-                a = m + 1;
-            } else {
-                b = m;
-            }
-        }
-        Some(a)
-    };
-    let mut ranges = Vec::new();
-    for (a, b) in gaps {
-        let s = lower(&|c| c < a)?;
-        let e = lower(&|c| c <= b)?;
-        if s < e {
-            ranges.push((s, e));
-        }
-    }
-    if ranges.iter().map(|&(s, e)| e - s).sum::<usize>() == n {
-        return None;
-    }
-    let mut extra = Vec::new();
-    let mut markers_decoded = 0usize;
-    for &(s, e) in &ranges {
-        markers_decoded += (s..e).filter(|&i| word_at(i) as u32 == 0).count();
-        let rows = decode(s, e);
-        if rows.len() != e - s {
-            return None;
-        }
-        extra.extend(rows);
-    }
-    Some(WordsPlan {
-        ranges,
-        extra,
-        n_whole: whole_flat.len(),
-        whole_base,
-        n,
-        span: (lo, hi),
-        markers_decoded,
-    })
-}
-
-/// Whether a group's plans build any table on the card from the logs it
-/// holds (MEMW_R built from words):
-/// then its cached logs go up as descriptors and the derive kernels launch.
-/// A table planned so and never launched would keep whatever its store held.
-fn launches_from_logs(plans: &[Plan]) -> bool {
-    plans.iter().any(|p| match p {
-        Plan::Words(_) => true,
-        Plan::Wide | Plan::Narrow | Plan::Records | Plan::CpuHit(_) => false,
-    })
 }
 
 /// A group's upload under [`Mode::Order`] or [`Mode::Words`]
@@ -693,10 +370,6 @@ pub(crate) fn upload_tables(tables: &[TableUpload<'_>]) -> Option<DeviceColumns>
 
     // ---- the plan: what each table sends ----
     let mut plans: Vec<Plan> = Vec::with_capacity(tables.len());
-    // This group's CPU tables' cycles and decode, for coverage below.
-    let mut group_cpu: BTreeMap<u64, u64> = BTreeMap::new();
-    let mut group_decode: Option<Arc<CardDecode>> = None;
-    let mut decode_mixed = false;
     for table in tables {
         let plan = match table {
             TableUpload::Wide(_) => Plan::Wide,
@@ -710,11 +383,6 @@ pub(crate) fn upload_tables(tables: &[TableUpload<'_>]) -> Option<DeviceColumns>
             }) if derive => {
                 let n: usize = logs.iter().map(|p| p.len()).sum();
                 let identity = Identity::of(logs);
-                group_cpu.insert(*first_cycle, n as u64);
-                match &group_decode {
-                    None => group_decode = Some(Arc::clone(decode)),
-                    Some(d) => decode_mixed |= !Arc::ptr_eq(d, decode),
-                }
                 match cache.entries.get_mut(first_cycle) {
                     Some(e)
                         if e.n == n
@@ -732,60 +400,6 @@ pub(crate) fn upload_tables(tables: &[TableUpload<'_>]) -> Option<DeviceColumns>
         };
         plans.push(plan);
     }
-    if derive && !decode_mixed {
-        // The cache's ranges as they will be once this group's CPU tables are
-        // in it, all read with one program's DECODE rows.
-        let mut held: BTreeMap<u64, u64> = group_cpu.clone();
-        for (&first, e) in &cache.entries {
-            let same = group_decode
-                .as_ref()
-                .is_none_or(|d| Arc::ptr_eq(d, &e.decode));
-            if same {
-                held.entry(first).or_insert(e.n as u64);
-            }
-        }
-        let one_decode = group_decode
-            .clone()
-            .or_else(|| cache.entries.values().next().map(|e| Arc::clone(&e.decode)));
-        let all_one = cache.entries.values().all(|e| {
-            one_decode
-                .as_ref()
-                .is_some_and(|d| Arc::ptr_eq(d, &e.decode))
-        });
-        // Words mode: MEMW_R's tables as the walk wrote them; the rows of
-        // cycles the card will not hold decoded on the host.
-        if mode == Mode::Words && all_one {
-            let held: Vec<(u64, u64)> = held.iter().map(|(&first, &n)| (first, n)).collect();
-            for (i, table) in tables.iter().enumerate() {
-                let TableUpload::Records(RecordsInput::MemwRWords {
-                    words,
-                    whole,
-                    whole_base,
-                    rows,
-                    decode,
-                }) = table
-                else {
-                    continue;
-                };
-                if words.iter().map(|p| p.len()).sum::<usize>() != *rows {
-                    continue;
-                }
-                let clock = std::time::Instant::now();
-                let plan = plan_words(words, whole, *whole_base, &held, *decode);
-                let ns = clock.elapsed().as_nanos() as u64;
-                add(&counters().plan_ns, ns);
-                add(&counters().plan_wall_ns, ns);
-                let Some(plan) = plan else { continue };
-                let (lo, hi) = plan.span;
-                for (&first, e) in cache.entries.range_mut(..=hi) {
-                    if first + e.n as u64 > lo {
-                        e.tick = tick;
-                    }
-                }
-                plans[i] = Plan::Words(plan);
-            }
-        }
-    }
 
     // ---- room: the table store, every copy held at once, kept logs ----
     let be = backend().ok()?;
@@ -798,10 +412,6 @@ pub(crate) fn upload_tables(tables: &[TableUpload<'_>]) -> Option<DeviceColumns>
         .zip(&plans)
         .map(|(table, plan)| match (table, plan) {
             (TableUpload::Records(records), Plan::Records) => records.bytes() as u64,
-            (_, Plan::Words(plan)) => {
-                (plan.n * 8 + (plan.n_whole + plan.extra.len()) * std::mem::size_of::<RegRowC>())
-                    as u64
-            }
             (TableUpload::Narrow(packed), Plan::Narrow) => packed.bytes() as u64,
             _ => 0,
         })
@@ -826,15 +436,11 @@ pub(crate) fn upload_tables(tables: &[TableUpload<'_>]) -> Option<DeviceColumns>
 
     // ---- pass 1: every copy ----
     let mut staged: Vec<Option<Staged<'_>>> = Vec::with_capacity(tables.len());
-    // A MEMW_R table built on the card: its words and whole rows up.
-    // (words, whole rows, the first whole row's run index, rows)
-    type RegistersUp = (CudaSlice<u64>, Option<CudaSlice<RegRowC>>, u64, u64);
-    let mut registers_up: Vec<Option<RegistersUp>> = Vec::with_capacity(tables.len());
     let mut at = 0usize;
     let mut offsets = Vec::with_capacity(tables.len());
     for (table, plan) in tables.iter().zip(&plans) {
         offsets.push(at);
-        let (mut s, mut r) = (None, None);
+        let mut s = None;
         match (table, plan) {
             (TableUpload::Wide(columns), _) => {
                 for column in columns.iter() {
@@ -849,7 +455,6 @@ pub(crate) fn upload_tables(tables: &[TableUpload<'_>]) -> Option<DeviceColumns>
                     at += column.len();
                 }
                 staged.push(None);
-                registers_up.push(None);
                 continue;
             }
             (TableUpload::Narrow(_), _) => {}
@@ -879,65 +484,6 @@ pub(crate) fn upload_tables(tables: &[TableUpload<'_>]) -> Option<DeviceColumns>
                     sides: crate::fill::upload_sides(&stream, sides, e.n).ok()?,
                 });
             }
-            (
-                TableUpload::Records(
-                    records @ RecordsInput::MemwRWords {
-                        words: pieces,
-                        whole,
-                        ..
-                    },
-                ),
-                Plan::Words(plan),
-            ) => {
-                let mut words =
-                    crate::pinned::with_source(crate::pinned::UploadSource::MemoryRows, || {
-                        crate::fill::upload_pieces(&stream, pieces)
-                    })
-                    .ok()?;
-                let mut k = plan.whole_base + plan.n_whole as u64;
-                for &(s, e) in &plan.ranges {
-                    let patch: Vec<u64> = (0..(e - s) as u64).map(|j| (k + j) << 32).collect();
-                    k += (e - s) as u64;
-                    stream
-                        .memcpy_htod(&patch, &mut words.slice_mut(s..e))
-                        .ok()?;
-                }
-                let mut wp: Vec<&[RegRowC]> = whole.to_vec();
-                if !plan.extra.is_empty() {
-                    wp.push(&plan.extra);
-                }
-                let total_whole = plan.n_whole + plan.extra.len();
-                let whole_dev = if total_whole == 0 {
-                    None
-                } else {
-                    Some(
-                        crate::pinned::with_source(crate::pinned::UploadSource::MemoryRows, || {
-                            crate::fill::upload_pieces(&stream, &wp)
-                        })
-                        .ok()?,
-                    )
-                };
-                r = Some((words, whole_dev, plan.whole_base, plan.n as u64));
-                let c = counters();
-                add(&c.derived_memw_r, 1);
-                let decoded: usize = plan.ranges.iter().map(|&(s, e)| e - s).sum();
-                add(
-                    &c.register_words,
-                    (plan.n - plan.n_whole.min(plan.n) - decoded + plan.markers_decoded) as u64,
-                );
-                add(&c.whole_other, (plan.n_whole - plan.markers_decoded) as u64);
-                add(&c.whole_not_held, decoded as u64);
-                add(&c.register_word_bytes, (plan.n * 8) as u64);
-                add(
-                    &c.register_whole_bytes,
-                    (total_whole * std::mem::size_of::<RegRowC>()) as u64,
-                );
-                let spared = (plan.n * std::mem::size_of::<RegRowC>()) as u64;
-                add(&c.records_bytes_spared, spared);
-                add(&c.register_records_spared, spared);
-                let _ = records;
-                s = Some(Staged::Elsewhere);
-            }
             (TableUpload::Records(records), _) => {
                 if matches!(records, RecordsInput::Cpu { .. }) && derive {
                     add(&counters().cpu_copies, 1);
@@ -953,94 +499,11 @@ pub(crate) fn upload_tables(tables: &[TableUpload<'_>]) -> Option<DeviceColumns>
         spans.extend((0..cols).map(|k| (at + k * rows, rows)));
         at += rows * cols;
         staged.push(s);
-        registers_up.push(r);
     }
-
-    // The derived launches' descriptors: the cache's entries and this group's
-    // CPU tables' logs, ascending; each family's tables.
-    let mut kernels_ok = true;
-    let derived_any = launches_from_logs(&plans);
-    let mut entry_descs: Vec<CachedLogsC> = Vec::new();
-    let mut register_descs: Vec<RegistersTableC> = Vec::new();
-    let mut decode_for: Option<Arc<CardDecode>> = None;
-    if derived_any {
-        let mut by_first: BTreeMap<u64, CachedLogsC> = BTreeMap::new();
-        for (first, e) in &cache.entries {
-            let (ptr, _record) = e.logs.device_ptr(&stream);
-            by_first.insert(
-                *first,
-                CachedLogsC {
-                    first: *first,
-                    n: e.n as u64,
-                    logs: ptr,
-                },
-            );
-            decode_for.get_or_insert_with(|| Arc::clone(&e.decode));
-        }
-        for (table, s) in tables.iter().zip(&staged) {
-            if let (
-                TableUpload::Records(RecordsInput::Cpu {
-                    first_cycle,
-                    decode,
-                    ..
-                }),
-                Some(Staged::Cpu {
-                    logs: CpuLogsOnCard::Owned(slice),
-                    n,
-                    ..
-                }),
-            ) = (table, s)
-            {
-                let (ptr, _record) = slice.device_ptr(&stream);
-                by_first.insert(
-                    *first_cycle,
-                    CachedLogsC {
-                        first: *first_cycle,
-                        n: *n as u64,
-                        logs: ptr,
-                    },
-                );
-                decode_for.get_or_insert_with(|| Arc::clone(decode));
-            }
-        }
-        entry_descs = by_first.into_values().collect();
-        let (base, _record) = buffer.device_ptr(&stream);
-        for ((table, plan), (up, &offset)) in tables
-            .iter()
-            .zip(&plans)
-            .zip(registers_up.iter().zip(&offsets))
-        {
-            if let (
-                Plan::Words(_),
-                Some((words, whole, whole_base, rows)),
-                TableUpload::Records(records),
-            ) = (plan, up, table)
-            {
-                let (words_at, _record) = words.device_ptr(&stream);
-                let whole_at = whole.as_ref().map_or(0, |w| w.device_ptr(&stream).0);
-                let before = register_descs.last().map_or(0, |t| t.before + t.rows);
-                register_descs.push(RegistersTableC {
-                    words: words_at,
-                    whole: whole_at,
-                    rows: *rows,
-                    height: records.rows() as u64,
-                    out: base + (offset * 8) as u64,
-                    before,
-                    whole_base: *whole_base,
-                });
-            }
-        }
-    }
-    let entries_dev = (!entry_descs.is_empty())
-        .then(|| stream.clone_htod(&entry_descs).ok())
-        .flatten();
-    let registers_dev = (!register_descs.is_empty())
-        .then(|| stream.clone_htod(&register_descs).ok())
-        .flatten();
 
     // ---- pass 2: every kernel ----
     // `LAMBDA_VM_TRACE=uploads` times each kernel here (its copy was
-    // made in pass 1), and a derived family's launch as one table.
+    // made in pass 1).
     let mut clocks = Vec::new();
     for ((table, s), &offset) in tables.iter().zip(&staged).zip(&offsets) {
         match table {
@@ -1055,9 +518,6 @@ pub(crate) fn upload_tables(tables: &[TableUpload<'_>]) -> Option<DeviceColumns>
             }
             TableUpload::Records(records) => {
                 let Some(s) = s else { continue };
-                if matches!(s, Staged::Elsewhere) {
-                    continue;
-                }
                 let (rows, cols) = (records.rows(), records.cols());
                 let mut slab = buffer.slice_mut(offset..offset + rows * cols);
                 let clock = TableClock::start(&stream, true);
@@ -1066,58 +526,9 @@ pub(crate) fn upload_tables(tables: &[TableUpload<'_>]) -> Option<DeviceColumns>
             }
         }
     }
-    if let (Some(entries), Some(decode)) = (&entries_dev, &decode_for) {
-        let m = module().ok()?;
-        let (dec, runs, nruns) = decode.parts();
-        let nentries = u32::try_from(entry_descs.len()).ok()?;
-        // The MEMW_R tables built on the card, one launch: a thread a row.
-        if let Some(last) = register_descs.last() {
-            let total_rows = last.before + last.rows;
-            let ntables = u32::try_from(register_descs.len()).ok()?;
-            let fault = FAULT_REGISTERS.load(Ordering::Relaxed) & KERNEL_FAULTS;
-            let missing = checks.missing(&stream).ok()?;
-            let config = LaunchConfig {
-                grid_dim: (
-                    u32::try_from(total_rows.div_ceil(u64::from(ROW_BLOCK))).ok()?,
-                    1,
-                    1,
-                ),
-                block_dim: (ROW_BLOCK, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            match &registers_dev {
-                None => kernels_ok = false,
-                Some(dev) => {
-                    let clock = TableClock::start(&stream, true);
-                    // SAFETY: as the launches above; the words and whole rows
-                    // are this group's copies, alive until the stream is
-                    // synchronized below.
-                    let launched = unsafe {
-                        stream
-                            .launch_builder(&m.registers)
-                            .arg(entries)
-                            .arg(&nentries)
-                            .arg(dev)
-                            .arg(&ntables)
-                            .arg(&total_rows)
-                            .arg(dec)
-                            .arg(runs)
-                            .arg(&nruns)
-                            .arg(&fault)
-                            .arg(missing)
-                            .launch(config)
-                    };
-                    kernels_ok &= launched.is_ok();
-                    clocks.extend(clock.filter(|c| c.done.record(&stream).is_ok()));
-                }
-            }
-        }
-    } else if derived_any {
-        kernels_ok = false;
-    }
     stream.synchronize().ok()?;
     clocks.into_iter().for_each(TableClock::add);
-    if !kernels_ok || !checks.passed(&stream).ok()? {
+    if !checks.passed(&stream).ok()? {
         add(&counters().declined, 1);
         crate::device::note_device_fallback();
         return None;
@@ -1310,72 +721,6 @@ mod tests {
         assert!(!Mode::Order.derives() && !Mode::Off.derives());
         assert!(Mode::Words.derives());
         assert_eq!(DEFAULT_CACHE_MIB, 768);
-    }
-
-    /// A row `(cycle, slot)`'s word, its old timestamp the slot before.
-    fn word(cycle: u64, slot: u64) -> u64 {
-        let ts = 4 * cycle + 4 + slot;
-        ts | (ts - 1) << 32
-    }
-
-    /// The words' plan: the rows of cycles no held CPU table covers are
-    /// decoded and sent whole, found by binary search over pieces; a table
-    /// none of whose cycles is held is not planned (it goes up as its decoded
-    /// rows), so no launch is made without logs.
-    #[test]
-    fn a_words_tables_unheld_rows_are_decoded_and_a_table_with_none_held_is_not_planned() {
-        // Cycles 0..20, two rows a cycle, one marker (run index 9) at cycle 5.
-        let mut words: Vec<u64> = (0..20).flat_map(|c| [word(c, 0), word(c, 1)]).collect();
-        words[10] = 9 << 32;
-        let whole = [RegRowC {
-            timestamp: 4 * 5 + 4,
-            ..RegRowC::default()
-        }];
-        let decoded = std::sync::Mutex::new(Vec::new());
-        let decode = |from: usize, to: usize| {
-            decoded.lock().expect("the calls").push((from, to));
-            vec![RegRowC::default(); to - from]
-        };
-        let (a, b) = words.split_at(7);
-        let plan = plan_words(&[a, b], &[&whole], 9, &[(8, 4)], &decode).expect("planned");
-        // Cycles 0..8 and 12..20 unheld: rows 0..16 and 24..40.
-        assert_eq!(plan.ranges, vec![(0, 16), (24, 40)]);
-        assert_eq!(plan.extra.len(), 32);
-        assert_eq!(plan.markers_decoded, 1);
-        assert_eq!((plan.n, plan.n_whole, plan.span), (40, 1, (0, 19)));
-        assert_eq!(*decoded.lock().expect("the calls"), vec![(0, 16), (24, 40)]);
-        // Every cycle held: nothing decoded.
-        let all = plan_words(&[&words], &[&whole], 9, &[(0, 32)], &decode).expect("planned");
-        assert!(all.ranges.is_empty() && all.extra.is_empty());
-        // No cycle held (a group before any CPU table's logs): not planned.
-        assert!(plan_words(&[&words], &[&whole], 9, &[(40, 8)], &decode).is_none());
-        assert!(plan_words(&[&words], &[&whole], 9, &[], &decode).is_none());
-    }
-
-    /// Every plan that builds a table from the logs launches the kernels (a
-    /// MEMW_R table built from words alone in its group included), and no
-    /// other plan does.
-    #[test]
-    fn every_table_built_from_the_logs_launches_the_kernels() {
-        let words = || {
-            Plan::Words(WordsPlan {
-                ranges: Vec::new(),
-                extra: Vec::new(),
-                n_whole: 0,
-                whole_base: 7,
-                n: 4,
-                span: (0, 0),
-                markers_decoded: 0,
-            })
-        };
-        assert!(launches_from_logs(&[Plan::Records, words()]));
-        assert!(launches_from_logs(&[words()]));
-        assert!(!launches_from_logs(&[
-            Plan::Wide,
-            Plan::Narrow,
-            Plan::Records,
-            Plan::CpuHit(0)
-        ]));
     }
 
     fn logs(n: u64) -> Vec<LogC> {

@@ -159,7 +159,6 @@ impl Setup {
         let (mut sizes, mut cycles, mut windows, mut secs) = (WalkSizes::default(), first, 0, 0.0);
         Walker {
             decode: &self.decode,
-            registers: crate::tables::register::RegisterFormat::InRow,
             lookups: self.lookups,
             keep_logs: false,
             batch: self.batch,
@@ -271,8 +270,7 @@ fn side_by_side(name: &str, elf: &Elf, window: usize, drop: bool) -> Seen {
         defer_ecrec: builder.defer_ecrec,
     };
     let mut pass = LeanPass::new(Arc::clone(&builder.decode), &builder.register_state)
-        .expect("the pass starts")
-        .words(true);
+        .expect("the pass starts");
     let mut runs = windows(elf, window);
     // The run's last window is the finish's.
     runs.pop();
@@ -465,12 +463,8 @@ fn the_pass_without_its_memory_keeps_the_same_registers() {
         let builder =
             WindowedTraceBuilder::new(&elf, &[], &MaxRowsConfig::small()).expect("the builder");
         let decode = Arc::clone(&builder.decode);
-        let mut full = LeanPass::new(Arc::clone(&decode), &builder.register_state)
-            .expect("a pass")
-            .words(true);
-        let mut bare = LeanPass::new(decode, &builder.register_state)
-            .expect("a pass")
-            .words(true);
+        let mut full = LeanPass::new(Arc::clone(&decode), &builder.register_state).expect("a pass");
+        let mut bare = LeanPass::new(decode, &builder.register_state).expect("a pass");
         assert!(full.dense_rows() && bare.dense_rows(), "{name}");
         let mut first = 0;
         for (k, (logs, _)) in windows(&elf, window).iter().enumerate() {
@@ -540,8 +534,7 @@ fn the_pass_refuses_a_window_past_its_marks() {
     let builder =
         WindowedTraceBuilder::new(&elf, &[], &MaxRowsConfig::small()).expect("the builder");
     let mut pass = LeanPass::new(Arc::clone(&builder.decode), &builder.register_state)
-        .expect("the pass starts")
-        .words(true);
+        .expect("the pass starts");
     assert!(pass.begin(UNTOUCHED as u32 - 1).is_ok());
     assert!(pass.begin(UNTOUCHED as u32).is_err());
 }

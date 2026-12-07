@@ -244,10 +244,6 @@ impl Registers {
 trait Accesses {
     /// `count` bytes from `base` accessed; with `write`, each then stamped.
     fn access(&mut self, base: u64, count: usize, write: Option<u64>);
-
-    /// A load or a store: the eight bytes at `base` read, the first `count`
-    /// stamped `ts`, as the walk's load and store collectors access them.
-    fn load_or_store(&mut self, base: u64, count: usize, ts: u64);
 }
 
 /// Every byte's cell, the window being passed and its entries.
@@ -300,33 +296,6 @@ impl Accesses for Bytes {
             }
         }
     }
-
-    #[inline]
-    fn load_or_store(&mut self, base: u64, count: usize, ts: u64) {
-        let off = (base & PAGE_MASK) as usize;
-        if off + 8 > PAGE {
-            self.access(base, 8, None);
-            self.access(base, count, Some(ts));
-            return;
-        }
-        let window = self.window;
-        let index = self.cells.page(base >> PAGE_BITS);
-        let cells: &mut [u64; 8] = (&mut self.cells.pages[index][off..off + 8])
-            .try_into()
-            .expect("eight cells");
-        if cells.iter().any(|&c| c & WINDOW_MASK != window) {
-            for (i, cell) in cells.iter_mut().enumerate() {
-                if *cell & WINDOW_MASK != window {
-                    self.entries.push((base + i as u64, *cell >> WINDOW_BITS));
-                    *cell = (*cell & !WINDOW_MASK) | window;
-                }
-            }
-        }
-        let stamped = (ts << WINDOW_BITS) | window;
-        for cell in &mut cells[..count] {
-            *cell = stamped;
-        }
-    }
 }
 
 /// The words `len` bytes from `address` cover, read: under the word memory
@@ -338,19 +307,16 @@ fn covering(memory: &mut impl Accesses, address: u64, len: u64) {
     }
 }
 
-/// An ECALL's register writes and accesses, as the walk makes them (`words`:
-/// under the word memory format, where a chip's accesses read the words its
-/// ranges cover).
-fn ecall(memory: &mut impl Accesses, regs: &mut Registers, op: CpuOp<'_>, ts: u64, words: bool) {
+/// An ECALL's register writes and accesses, as the walk makes them (under the
+/// word memory format a chip's accesses read the words its ranges cover).
+fn ecall(memory: &mut impl Accesses, regs: &mut Registers, op: CpuOp<'_>, ts: u64) {
     if op.ecall_commit() {
         let (buf, count) = (op.commit_buf_addr(), op.commit_count());
         regs.write(10, count, ts);
         regs.write(11, buf, ts);
         regs.write(12, count, ts);
         regs.index = (regs.index.0.wrapping_add(count as u32), ts);
-        if words {
-            covering(memory, buf, count);
-        }
+        covering(memory, buf, count);
         for k in 0..count {
             memory.access(buf.wrapping_add(k), 1, Some(ts));
         }
@@ -364,10 +330,8 @@ fn ecall(memory: &mut impl Accesses, regs: &mut Registers, op: CpuOp<'_>, ts: u6
         for (reg, value) in [(10u8, dst), (11, src), (12, count)] {
             regs.write(reg, value, ts);
         }
-        if words {
-            covering(memory, src, count);
-            covering(memory, dst, count);
-        }
+        covering(memory, src, count);
+        covering(memory, dst, count);
         if op.ecall_dma_memcpy() {
             memory.access(src, count as usize, Some(ts));
             memory.access(dst, count as usize, Some(ts + 1));
@@ -396,10 +360,8 @@ fn ecall(memory: &mut impl Accesses, regs: &mut Registers, op: CpuOp<'_>, ts: u6
         for (reg, value) in [(10u8, ptr), (11, len), (12, out)] {
             regs.write(reg, value, ts);
         }
-        if words {
-            covering(memory, ptr, len);
-            covering(memory, out, 32);
-        }
+        covering(memory, ptr, len);
+        covering(memory, out, 32);
         memory.access(ptr, len as usize, Some(ts));
         for i in 0..4u64 {
             memory.access(out.wrapping_add(8 * i), 8, Some(ts + 1));
@@ -436,10 +398,8 @@ fn ecall(memory: &mut impl Accesses, regs: &mut Registers, op: CpuOp<'_>, ts: u6
         for (reg, value) in [(10u8, state), (11, block)] {
             regs.write(reg, value, ts);
         }
-        if words {
-            covering(memory, block, 64);
-            covering(memory, state, 32);
-        }
+        covering(memory, block, 64);
+        covering(memory, state, 32);
         for i in 0..8u64 {
             memory.access(block.wrapping_add(8 * i), 8, Some(ts));
         }
@@ -518,16 +478,14 @@ impl Decode {
 }
 
 /// One window's logs from cycle `first`: the register cells kept in `regs`,
-/// and (with `MEMORY`) the memory's accesses sent to `memory`. Under the word
-/// memory format (`words`) a load or store reads the words it touches, as the
-/// walk reads them ([`word_access`]).
+/// and (with `MEMORY`) the memory's accesses sent to `memory`. A load or store
+/// reads the words it touches, as the word walk reads them ([`word_access`]).
 fn pass_window<M: Accesses, const MEMORY: bool>(
     decode: &Decode,
     memory: &mut M,
     regs: &mut Registers,
     logs: &[Log],
     first: usize,
-    words: bool,
 ) -> Result<(), Error> {
     let most = clock::window_max_timestamp(first, logs.len());
     clock::check_clock(most, "the lean pass")?;
@@ -547,11 +505,7 @@ fn pass_window<M: Accesses, const MEMORY: bool>(
         let op = CpuOperation::from_log(log, ts, entry, row);
         let f = &entry.fields;
         if MEMORY && f.memory {
-            if words {
-                word_access(memory, op.res, f.mem_bytes(), ts);
-            } else {
-                memory.load_or_store(op.res, f.mem_bytes(), ts);
-            }
+            word_access(memory, op.res, f.mem_bytes(), ts);
         }
         if f.read_register1 && f.rs1 != 0 {
             if f.rs1 == 255 {
@@ -568,7 +522,7 @@ fn pass_window<M: Accesses, const MEMORY: bool>(
         }
         regs.pc = (op.next_pc, ts + 1);
         if MEMORY && f.ecall {
-            ecall(memory, regs, CpuOp::new(entry, &op), ts, words);
+            ecall(memory, regs, CpuOp::new(entry, &op), ts);
         }
     }
     Ok(())
@@ -595,8 +549,6 @@ pub(crate) struct LeanPass {
     decode: Decode,
     bytes: Bytes,
     registers: Registers,
-    /// Loads and stores read the words they touch (the word memory format).
-    words: bool,
 }
 
 impl LeanPass {
@@ -608,16 +560,7 @@ impl LeanPass {
             decode: Decode::new(decode)?,
             bytes: Bytes::new(),
             registers: Registers::of(registers),
-            words: false,
         })
-    }
-
-    /// Under the word memory format (`on`): each load or store reads the
-    /// words it touches, so its entries are those words' bytes, as the word
-    /// walk reads them.
-    pub(crate) fn words(mut self, on: bool) -> Self {
-        self.words = on;
-        self
     }
 
     /// Starts window `window` (its entries cleared). Windows are numbered
@@ -634,7 +577,6 @@ impl LeanPass {
             &mut self.registers,
             logs,
             first,
-            self.words,
         )
     }
 
@@ -648,7 +590,6 @@ impl LeanPass {
             &mut self.registers,
             logs,
             first,
-            self.words,
         )
     }
 

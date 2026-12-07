@@ -3655,7 +3655,6 @@ pub(super) fn words_statement_calling(
         counts,
         &inputs,
         format.keccak_rnd,
-        format.registers,
         format.ecdas,
     );
     airs.with_word_memory(&opts, words.map(|n| n as usize), &pages)
@@ -3724,20 +3723,16 @@ pub(super) fn landed_calls() -> Vec<(CallTable, usize)> {
 /// table, no RAM token on the byte bus; the word bus PAGE_W's, MEMW_W's and
 /// the CPU word tables' alone; MEMW_W alone receiving word messages; every
 /// table's rules (c2–c12).
-fn word_format_census(registers: crate::tables::register::RegisterFormat) -> Result<(), String> {
-    word_format_census_stating(registers, &landed_calls())
+fn word_format_census() -> Result<(), String> {
+    word_format_census_stating(&landed_calls())
 }
 
 /// [`word_format_census`] over a frame stating the call tables `calls`; each
 /// landed kind's first table (`<NAME>[0]`) must be in the census's set,
 /// whatever `calls` states, so a kind that lands is under the census's rules
 /// (a chip's word messages at its call's `T..T+2`, c10) or the census fails.
-fn word_format_census_stating(
-    registers: crate::tables::register::RegisterFormat,
-    calls: &[(CallTable, usize)],
-) -> Result<(), String> {
+fn word_format_census_stating(calls: &[(CallTable, usize)]) -> Result<(), String> {
     let format = block_whir::BlockFormat {
-        registers,
         ..block_whir::BlockFormat::pinned().with_page_run(0)
     };
     let statement = words_statement_calling(&format, &words_counts(), [1; 7], calls);
@@ -3853,12 +3848,7 @@ fn check_set_member(name: &str, interactions: &[BusInteraction]) -> Result<(), S
 /// byte bus; no cross-epoch table.
 #[test]
 fn the_word_format_air_set_passes_the_census() {
-    for registers in [
-        crate::tables::register::RegisterFormat::InRow,
-        crate::tables::register::RegisterFormat::Tokens32,
-    ] {
-        word_format_census(registers).unwrap_or_else(|e| panic!("{registers:?}: {e}"));
-    }
+    word_format_census().unwrap_or_else(|e| panic!("{e}"));
 }
 
 /// ★ Every call kind whose table lands is under the census: the census
@@ -3868,7 +3858,6 @@ fn the_word_format_air_set_passes_the_census() {
 #[test]
 fn every_landed_call_kind_is_in_the_census() {
     use crate::call_tables::CALL_TABLES_UNCHECKED;
-    use crate::tables::register::RegisterFormat;
     assert_eq!(
         landed_calls(),
         [
@@ -3888,10 +3877,10 @@ fn every_landed_call_kind_is_in_the_census() {
         ],
         "the census states each landed kind's table"
     );
-    let none = word_format_census_stating(RegisterFormat::InRow, &[]);
+    let none = word_format_census_stating(&[]);
     CALL_TABLES_UNCHECKED.with(|c| c.set(true));
     let landed = landed_calls();
-    let all = word_format_census(RegisterFormat::InRow);
+    let all = word_format_census();
     CALL_TABLES_UNCHECKED.with(|c| c.set(false));
     assert_eq!(
         landed,
@@ -4561,8 +4550,7 @@ fn check_cpu_address_halves(interactions: &[BusInteraction]) -> Result<(), Strin
     Ok(())
 }
 
-/// ★ The CPU range-checks the address it dispatches, under both register
-/// formats: `IS_HALF` at one on each half of `res`, the dispatch's address
+/// ★ The CPU range-checks the address it dispatches: `IS_HALF` at one on each half of `res`, the dispatch's address
 /// `res`'s two words. The word tables take that address's low word as an
 /// integer below `2^32` (their one-hot is forced to the address's offset by
 /// PAGE_W's keys, which hold the address to a key range of their own as well).
@@ -4571,47 +4559,38 @@ fn check_cpu_address_halves(interactions: &[BusInteraction]) -> Result<(), Strin
 #[test]
 fn the_cpu_dispatches_a_range_checked_address() {
     use crate::tables::cpu;
-    for interactions in [cpu::bus_interactions(0), cpu::bus_interactions_inrow(0)] {
-        check_cpu_address_halves(&interactions).expect("the CPU's address halves");
-        for res in cpu::cols::RES {
-            let mutant: Vec<BusInteraction> = interactions
-                .iter()
-                .filter(|bi| {
-                    !(bi.bus_id == u64::from(BusId::IsHalfword) && bi.values == vec![column(res)])
-                })
-                .cloned()
-                .collect();
-            assert!(
-                check_cpu_address_halves(&mutant).is_err(),
-                "res {res} unchecked"
-            );
-        }
+    let interactions = cpu::bus_interactions(0);
+    check_cpu_address_halves(&interactions).expect("the CPU's address halves");
+    for res in cpu::cols::RES {
+        let mutant: Vec<BusInteraction> = interactions
+            .iter()
+            .filter(|bi| {
+                !(bi.bus_id == u64::from(BusId::IsHalfword) && bi.values == vec![column(res)])
+            })
+            .cloned()
+            .collect();
+        assert!(
+            check_cpu_address_halves(&mutant).is_err(),
+            "res {res} unchecked"
+        );
     }
     // The CPU tables of a word-format frame are those.
-    for registers in [
-        crate::tables::register::RegisterFormat::InRow,
-        crate::tables::register::RegisterFormat::Tokens32,
-    ] {
-        let format = block_whir::BlockFormat {
-            registers,
-            ..block_whir::BlockFormat::pinned().with_page_run(0)
-        };
-        let frame = frame_of(
-            &words_statement(&format, &chip_free_counts(), CPU_WORD_TABLES),
-            &format,
-        )
-        .expect("the frame");
-        let cpus: Vec<_> = frame
-            .airs
-            .air_refs()
-            .into_iter()
-            .filter(|air| air.name().starts_with("CPU["))
-            .collect();
-        assert!(!cpus.is_empty());
-        for air in cpus {
-            check_cpu_address_halves(air.bus_interactions())
-                .unwrap_or_else(|e| panic!("{registers:?} {}: {e}", air.name()));
-        }
+    let format = block_whir::BlockFormat::pinned().with_page_run(0);
+    let frame = frame_of(
+        &words_statement(&format, &chip_free_counts(), CPU_WORD_TABLES),
+        &format,
+    )
+    .expect("the frame");
+    let cpus: Vec<_> = frame
+        .airs
+        .air_refs()
+        .into_iter()
+        .filter(|air| air.name().starts_with("CPU["))
+        .collect();
+    assert!(!cpus.is_empty());
+    for air in cpus {
+        check_cpu_address_halves(air.bus_interactions())
+            .unwrap_or_else(|e| panic!("{}: {e}", air.name()));
     }
 }
 
@@ -4870,43 +4849,17 @@ fn the_census_refuses_each_mutant() {
 
 // ---- the format ----
 
-/// ★ The word memory format is the verifier's to read and the prover's to
-/// make under the in-row register format: the format check takes it (the
-/// verifier frames a statement under it), and the prove refuses it at its entry under the 32-bit register
-/// format, whose register accesses MEMW_R cannot take go to tables the format
-/// retires. Under it the fused pair is `[0, 0]`; its statement words are its
+/// ★ The word memory format passes the format check (the verifier frames a
+/// statement under it); the fused pair is `[0, 0]`; its statement words are its
 /// form word and each word family's count.
 #[test]
-fn the_word_format_is_proved_under_the_in_row_registers_alone() {
-    let words = block_whir::BlockFormat {
-        registers: crate::tables::register::RegisterFormat::Tokens32,
-        ..block_whir::BlockFormat::pinned().with_page_run(0)
-    };
-    assert!(block_whir::check_memory_format(&words).is_ok());
-    assert!(block_whir::refuse_unprovable(&words).is_err());
+fn the_word_format_is_checked_and_states_its_words() {
     let in_row = block_whir::BlockFormat::production().with_page_run(0);
     assert!(block_whir::check_memory_format(&in_row).is_ok());
-    assert!(block_whir::refuse_unprovable(&in_row).is_ok());
     assert!(block_whir::fused_tables([0, 0]).is_ok());
     for stated in [[1, 0], [0, 1]] {
         assert!(block_whir::fused_tables(stated).is_err());
     }
-    // The prove refuses the 32-bit register format at its entry, before
-    // anything runs.
-    let elf = crate::test_utils::asm_elf_bytes("all_instructions_64");
-    let refused = block_whir::prove_block_whir_with(
-        &elf,
-        &[],
-        &ProofOptions::default_test_options(),
-        &words,
-        &crate::tests::block_whir_tests::streamed(crate::tables::MaxRowsConfig::small(), 3, 9),
-        &block_whir::Deviations::default(),
-    );
-    assert!(
-        matches!(&refused, Err(crate::Error::Prover(why)) if why.contains("in-row register format")),
-        "the prover refuses the word format's 32-bit registers: {:?}",
-        refused.err()
-    );
     // Its statement words: its form word, then each family's count, then
     // the call tables' word and their number (none here).
     assert_eq!(
@@ -5092,8 +5045,7 @@ fn the_census_holds_a_stores_new_word_and_the_sets_byte_messages() {
         "{refused:?}"
     );
     // c14, c15 on the honest set and on two stand-ins.
-    word_format_census(crate::tables::register::RegisterFormat::InRow)
-        .unwrap_or_else(|e| panic!("{e}"));
+    word_format_census().unwrap_or_else(|e| panic!("{e}"));
     // A write's 16 values and a read's 24, the flag a column (any message)
     // or the constant 1 (a register's).
     let message = |flag: BusValue, read: bool| {
@@ -5298,81 +5250,66 @@ fn the_census_ties_each_dispatch_to_its_words_and_checks_every_placed_byte() {
 /// (`word_walk_tests::a_run_that_commits_stated_without_its_copy_tables_leaves_its_calls_on_the_syscall_bus`).
 #[test]
 fn the_chip_free_word_frame_has_one_syscall_receiver() {
-    for registers in [
-        crate::tables::register::RegisterFormat::InRow,
-        crate::tables::register::RegisterFormat::Tokens32,
-    ] {
-        let format = block_whir::BlockFormat {
-            registers,
-            ..block_whir::BlockFormat::pinned().with_page_run(0)
-        };
-        let frame = frame_of(
-            &words_statement(&format, &chip_free_counts(), CPU_WORD_TABLES),
-            &format,
-        )
-        .expect("the chip-free statement frames");
-        let mut ecall = Vec::new();
-        let mut ram_byte_senders = BTreeSet::new();
-        let mut memw_receives = Vec::new();
-        let mut commit = Vec::new();
-        for air in frame.airs.air_refs() {
-            let family = air.name().split('[').next().unwrap_or("").to_string();
-            for bi in air.bus_interactions() {
-                let at = |fill: u64| -> Vec<u64> {
-                    bi.values
-                        .iter()
-                        .flat_map(|v| v.combine_from(|_| FE::from(fill)))
-                        .map(|x: FE| x.canonical_u64())
-                        .collect()
-                };
-                let (zero, one) = (at(0), at(1));
-                // A position's constant, if it does not move with the columns.
-                let constant = |k: usize| (zero.get(k) == one.get(k)).then(|| zero[k]);
-                if bi.bus_id == u64::from(BusId::Ecall) {
-                    let constants: Vec<Option<u64>> = (0..zero.len()).map(constant).collect();
-                    ecall.push((family.clone(), bi.is_sender, constants));
-                }
-                if bi.bus_id == u64::from(BusId::Memw) {
-                    // The register flag: a read's ninth value, a write's first.
-                    let flag = if zero.len() == 24 { 8 } else { 0 };
-                    if bi.is_sender {
-                        if constant(flag) != Some(1) {
-                            ram_byte_senders.insert(family.clone());
-                        }
-                    } else {
-                        memw_receives.push((family.clone(), constant(flag)));
+    let format = block_whir::BlockFormat::pinned().with_page_run(0);
+    let frame = frame_of(
+        &words_statement(&format, &chip_free_counts(), CPU_WORD_TABLES),
+        &format,
+    )
+    .expect("the chip-free statement frames");
+    let mut ecall = Vec::new();
+    let mut ram_byte_senders = BTreeSet::new();
+    let mut memw_receives = Vec::new();
+    let mut commit = Vec::new();
+    for air in frame.airs.air_refs() {
+        let family = air.name().split('[').next().unwrap_or("").to_string();
+        for bi in air.bus_interactions() {
+            let at = |fill: u64| -> Vec<u64> {
+                bi.values
+                    .iter()
+                    .flat_map(|v| v.combine_from(|_| FE::from(fill)))
+                    .map(|x: FE| x.canonical_u64())
+                    .collect()
+            };
+            let (zero, one) = (at(0), at(1));
+            // A position's constant, if it does not move with the columns.
+            let constant = |k: usize| (zero.get(k) == one.get(k)).then(|| zero[k]);
+            if bi.bus_id == u64::from(BusId::Ecall) {
+                let constants: Vec<Option<u64>> = (0..zero.len()).map(constant).collect();
+                ecall.push((family.clone(), bi.is_sender, constants));
+            }
+            if bi.bus_id == u64::from(BusId::Memw) {
+                // The register flag: a read's ninth value, a write's first.
+                let flag = if zero.len() == 24 { 8 } else { 0 };
+                if bi.is_sender {
+                    if constant(flag) != Some(1) {
+                        ram_byte_senders.insert(family.clone());
                     }
-                }
-                if bi.bus_id == u64::from(BusId::Commit) {
-                    commit.push(family.clone());
+                } else {
+                    memw_receives.push((family.clone(), constant(flag)));
                 }
             }
+            if bi.bus_id == u64::from(BusId::Commit) {
+                commit.push(family.clone());
+            }
         }
-        let receivers: Vec<_> = ecall.iter().filter(|e| !e.1).collect();
-        assert_eq!(
-            receivers.len(),
-            1,
-            "{registers:?}: one Ecall receiver: {ecall:?}"
-        );
-        assert_eq!(receivers[0].0, "HALT", "{registers:?}");
-        assert!(
-            receivers[0].2.contains(&Some(93)),
-            "{registers:?}: HALT's receive carries the constant 93"
-        );
-        assert!(
-            ecall.iter().filter(|e| e.1).all(|e| e.0 == "CPU"),
-            "{registers:?}: the CPU alone sends a syscall"
-        );
-        assert!(
-            ram_byte_senders.is_empty(),
-            "{registers:?}: {ram_byte_senders:?}"
-        );
-        assert!(
-            memw_receives.iter().all(|(_, flag)| *flag == Some(1)),
-            "{registers:?}: every Memw receive a register's: {memw_receives:?}"
-        );
-        assert!(commit.is_empty(), "{registers:?}: {commit:?}");
     }
+    let receivers: Vec<_> = ecall.iter().filter(|e| !e.1).collect();
+    assert_eq!(receivers.len(), 1, "one Ecall receiver: {ecall:?}");
+    assert_eq!(receivers[0].0, "HALT");
+    assert!(
+        receivers[0].2.contains(&Some(93)),
+        "HALT's receive carries the constant 93"
+    );
+    assert!(
+        ecall.iter().filter(|e| e.1).all(|e| e.0 == "CPU"),
+        "the CPU alone sends a syscall"
+    );
+    assert!(ram_byte_senders.is_empty(), "{ram_byte_senders:?}");
+    assert!(
+        memw_receives.iter().all(|(_, flag)| *flag == Some(1)),
+        "every Memw receive a register's: {memw_receives:?}"
+    );
+    assert!(commit.is_empty(), "{commit:?}");
 }
 
 /// ★ The chip rule reads exactly the chips the word format takes no call of
@@ -5766,120 +5703,105 @@ fn the_word_frame_with_chips_has_their_receivers_and_no_ram_byte_sender() {
         FP2_254_SYSCALL_NUMBER, FP2_381_SYSCALL_NUMBER, FP254_SYSCALL_NUMBER, FP381_SYSCALL_NUMBER,
         KECCAK256_SYSCALL_NUMBER, SHA256_SYSCALL_NUMBER,
     };
-    for registers in [
-        crate::tables::register::RegisterFormat::InRow,
-        crate::tables::register::RegisterFormat::Tokens32,
-    ] {
-        let format = block_whir::BlockFormat {
-            registers,
-            ..block_whir::BlockFormat::pinned().with_page_run(0)
-        };
-        let mut counts = chip_free_counts();
-        counts.copy = 1;
-        counts.keccak = 1;
-        counts.keccak_rnd = 1;
-        counts.ecrec = 1;
-        counts.ecdas = 1;
-        let mut stated = CPU_WORD_TABLES;
-        stated[6] = 1;
-        let statement = words_statement_calling(&format, &counts, stated, &landed_calls());
-        let frame = frame_of(&statement, &format).expect("the statement frames");
-        let mut receivers: Vec<(String, BTreeSet<u64>)> = Vec::new();
-        let mut ram_byte_senders = BTreeSet::new();
-        let mut ram_byte_receivers = BTreeSet::new();
-        for air in frame.airs.air_refs() {
-            let family = air.name().split('[').next().unwrap_or("").to_string();
-            let width = air.trace_layout().0;
-            for bi in air.bus_interactions() {
-                let values = |row: &dyn Fn(usize) -> FE| -> Vec<u64> {
-                    bi.values
-                        .iter()
-                        .flat_map(|v| v.combine_from(row))
-                        .map(|x: FE| x.canonical_u64())
-                        .collect()
+    let format = block_whir::BlockFormat::pinned().with_page_run(0);
+    let mut counts = chip_free_counts();
+    counts.copy = 1;
+    counts.keccak = 1;
+    counts.keccak_rnd = 1;
+    counts.ecrec = 1;
+    counts.ecdas = 1;
+    let mut stated = CPU_WORD_TABLES;
+    stated[6] = 1;
+    let statement = words_statement_calling(&format, &counts, stated, &landed_calls());
+    let frame = frame_of(&statement, &format).expect("the statement frames");
+    let mut receivers: Vec<(String, BTreeSet<u64>)> = Vec::new();
+    let mut ram_byte_senders = BTreeSet::new();
+    let mut ram_byte_receivers = BTreeSet::new();
+    for air in frame.airs.air_refs() {
+        let family = air.name().split('[').next().unwrap_or("").to_string();
+        let width = air.trace_layout().0;
+        for bi in air.bus_interactions() {
+            let values = |row: &dyn Fn(usize) -> FE| -> Vec<u64> {
+                bi.values
+                    .iter()
+                    .flat_map(|v| v.combine_from(row))
+                    .map(|x: FE| x.canonical_u64())
+                    .collect()
+            };
+            if bi.bus_id == u64::from(BusId::Ecall) && !bi.is_sender {
+                // The numbers the receive takes: every flag column at 0,
+                // and each alone at 1.
+                let number = |row: &dyn Fn(usize) -> FE| {
+                    let v = values(row);
+                    let at = |k: usize| v.get(k).copied().unwrap_or(0) & 0xFFFF_FFFF;
+                    at(2) | at(3) << 32
                 };
-                if bi.bus_id == u64::from(BusId::Ecall) && !bi.is_sender {
-                    // The numbers the receive takes: every flag column at 0,
-                    // and each alone at 1.
-                    let number = |row: &dyn Fn(usize) -> FE| {
-                        let v = values(row);
-                        let at = |k: usize| v.get(k).copied().unwrap_or(0) & 0xFFFF_FFFF;
-                        at(2) | at(3) << 32
-                    };
-                    let mut numbers = BTreeSet::from([number(&|_| FE::zero())]);
-                    for c in 0..width {
-                        numbers.insert(number(&|k| if k == c { FE::one() } else { FE::zero() }));
-                    }
-                    receivers.push((family.clone(), numbers));
+                let mut numbers = BTreeSet::from([number(&|_| FE::zero())]);
+                for c in 0..width {
+                    numbers.insert(number(&|k| if k == c { FE::one() } else { FE::zero() }));
                 }
-                if bi.bus_id == u64::from(BusId::Memw) {
-                    let (zero, one) = (values(&|_| FE::zero()), values(&|_| FE::one()));
-                    let flag = if zero.len() == 24 { 8 } else { 0 };
-                    let register = zero.get(flag) == Some(&1) && one.get(flag) == Some(&1);
-                    if !register {
-                        if bi.is_sender {
-                            ram_byte_senders.insert(family.clone());
-                        } else {
-                            ram_byte_receivers.insert(family.clone());
-                        }
+                receivers.push((family.clone(), numbers));
+            }
+            if bi.bus_id == u64::from(BusId::Memw) {
+                let (zero, one) = (values(&|_| FE::zero()), values(&|_| FE::one()));
+                let flag = if zero.len() == 24 { 8 } else { 0 };
+                let register = zero.get(flag) == Some(&1) && one.get(flag) == Some(&1);
+                if !register {
+                    if bi.is_sender {
+                        ram_byte_senders.insert(family.clone());
+                    } else {
+                        ram_byte_receivers.insert(family.clone());
                     }
                 }
             }
         }
-        receivers.sort();
-        let families: Vec<&str> = receivers.iter().map(|(f, _)| f.as_str()).collect();
-        assert_eq!(
-            families,
-            [
-                "ARITH256",
-                "ARITH256_DIV",
-                "ARITH256_WIDE",
-                "BN254",
-                "COPY_W",
-                "ECREC_W",
-                "FP254",
-                "FP2_254",
-                "FP2_381",
-                "FP381",
-                "HALT",
-                "KECCAK_W",
-                "SHA256"
-            ],
-            "{registers:?}"
-        );
-        let takes = |family: &str| -> &BTreeSet<u64> {
-            &receivers
-                .iter()
-                .find(|(f, _)| f == family)
-                .expect("a receiver")
-                .1
-        };
-        for n in [DMA_MEMCPY_SYSCALL_NUMBER, DMA_MEMSET_SYSCALL_NUMBER, 64] {
-            assert!(takes("COPY_W").contains(&n), "COPY_W takes {n:#x}");
-        }
-        assert!(takes("KECCAK_W").contains(&KECCAK256_SYSCALL_NUMBER));
-        assert!(takes("ECREC_W").contains(&ECREC_SYSCALL_NUMBER));
-        for (family, number) in [
-            ("SHA256", SHA256_SYSCALL_NUMBER),
-            ("ARITH256", ARITH256_SYSCALL_NUMBER),
-            ("ARITH256_WIDE", ARITH256_WIDE_SYSCALL_NUMBER),
-            ("ARITH256_DIV", ARITH256_DIV_SYSCALL_NUMBER),
-            ("FP381", FP381_SYSCALL_NUMBER),
-            ("FP2_381", FP2_381_SYSCALL_NUMBER),
-            ("FP254", FP254_SYSCALL_NUMBER),
-            ("FP2_254", FP2_254_SYSCALL_NUMBER),
-            ("BN254", executor::bn254::BN254_SYSCALL_NUMBER),
-        ] {
-            assert_eq!(*takes(family), BTreeSet::from([number]), "{family}");
-        }
-        assert!(takes("HALT").contains(&93));
-        assert!(
-            ram_byte_senders.is_empty(),
-            "{registers:?}: {ram_byte_senders:?}"
-        );
-        assert!(
-            ram_byte_receivers.is_empty(),
-            "{registers:?}: {ram_byte_receivers:?}"
-        );
     }
+    receivers.sort();
+    let families: Vec<&str> = receivers.iter().map(|(f, _)| f.as_str()).collect();
+    assert_eq!(
+        families,
+        [
+            "ARITH256",
+            "ARITH256_DIV",
+            "ARITH256_WIDE",
+            "BN254",
+            "COPY_W",
+            "ECREC_W",
+            "FP254",
+            "FP2_254",
+            "FP2_381",
+            "FP381",
+            "HALT",
+            "KECCAK_W",
+            "SHA256"
+        ],
+    );
+    let takes = |family: &str| -> &BTreeSet<u64> {
+        &receivers
+            .iter()
+            .find(|(f, _)| f == family)
+            .expect("a receiver")
+            .1
+    };
+    for n in [DMA_MEMCPY_SYSCALL_NUMBER, DMA_MEMSET_SYSCALL_NUMBER, 64] {
+        assert!(takes("COPY_W").contains(&n), "COPY_W takes {n:#x}");
+    }
+    assert!(takes("KECCAK_W").contains(&KECCAK256_SYSCALL_NUMBER));
+    assert!(takes("ECREC_W").contains(&ECREC_SYSCALL_NUMBER));
+    for (family, number) in [
+        ("SHA256", SHA256_SYSCALL_NUMBER),
+        ("ARITH256", ARITH256_SYSCALL_NUMBER),
+        ("ARITH256_WIDE", ARITH256_WIDE_SYSCALL_NUMBER),
+        ("ARITH256_DIV", ARITH256_DIV_SYSCALL_NUMBER),
+        ("FP381", FP381_SYSCALL_NUMBER),
+        ("FP2_381", FP2_381_SYSCALL_NUMBER),
+        ("FP254", FP254_SYSCALL_NUMBER),
+        ("FP2_254", FP2_254_SYSCALL_NUMBER),
+        ("BN254", executor::bn254::BN254_SYSCALL_NUMBER),
+    ] {
+        assert_eq!(*takes(family), BTreeSet::from([number]), "{family}");
+    }
+    assert!(takes("HALT").contains(&93));
+    assert!(ram_byte_senders.is_empty(), "{ram_byte_senders:?}");
+    assert!(ram_byte_receivers.is_empty(), "{ram_byte_receivers:?}");
 }

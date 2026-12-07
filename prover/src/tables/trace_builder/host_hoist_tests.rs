@@ -110,9 +110,7 @@ type Table = TraceTable<GoldilocksField, GoldilocksExtension>;
 /// counted first.
 fn configs() -> Vec<(&'static str, Configure)> {
     fn words(b: WindowedTraceBuilder<'_>) -> WindowedTraceBuilder<'_> {
-        use crate::tables::register::RegisterFormat;
-        b.register_format(RegisterFormat::InRow)
-            .expect("before any window")
+        b
     }
     fn cut(b: WindowedTraceBuilder<'_>) -> WindowedTraceBuilder<'_> {
         b.keccak_rnd_chunks_at_finish(32)

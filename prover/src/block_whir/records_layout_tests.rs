@@ -50,12 +50,12 @@ fn laid_out(
 
 /// ★ A table held as records is laid out only for an AIR whose
 /// preprocessed columns are the ones its records fill from the row index:
-/// CPU's TIMESTAMP, none for MEMW_R, all nine of KECCAK_RC's for a records
+/// CPU's TIMESTAMP, none for the residual MEMW_R, all nine of KECCAK_RC's for a records
 /// table that declares them. Any other count is refused, either way.
 #[test]
 fn records_are_laid_out_only_for_their_row_index_columns() {
-    use crate::tables::{cpu, keccak_rc, memw_register};
-    use crate::test_utils::{create_cpu_air, create_keccak_rc_air, create_memw_register_air};
+    use crate::tables::{cpu, keccak_rc, register_residual};
+    use crate::test_utils::{create_cpu_air, create_keccak_rc_air, create_register_residual_air};
     let opts = ProofOptions::default_test_options();
     // A streamed CPU chunk's AIR, as the block builds it: its TIMESTAMP
     // column preprocessed.
@@ -65,21 +65,21 @@ fn records_are_laid_out_only_for_their_row_index_columns() {
         cpu::NUM_PRECOMPUTED_COLS,
         Arc::new(move || vec![cpu::timestamp_column(height)]),
     );
-    let memw_r = create_memw_register_air(&opts);
+    let memw_r = create_register_residual_air(&opts);
     let rc =
         create_keccak_rc_air(&opts).with_preprocessed([0; 32], keccak_rc::NUM_PRECOMPUTED_COLS);
     let shape = |cols| (height, cols);
     assert!(
         laid_out(
             &cpu,
-            shape(cpu::cols::NUM_COLUMNS),
+            shape(cpu::inrow_cols::NUM_COLUMNS_INROW),
             cpu::NUM_PRECOMPUTED_COLS
         )
         .is_ok()
     );
-    assert!(laid_out(&memw_r, shape(memw_register::cols::NUM_COLUMNS), 0).is_ok());
+    assert!(laid_out(&memw_r, shape(register_residual::cols::NUM_COLUMNS), 0).is_ok());
     for wrong in [0, 2] {
-        let refused = laid_out(&cpu, shape(cpu::cols::NUM_COLUMNS), wrong);
+        let refused = laid_out(&cpu, shape(cpu::inrow_cols::NUM_COLUMNS_INROW), wrong);
         assert!(
             matches!(&refused, Err(crate::Error::Prover(m)) if m.contains("preprocessed")),
             "CPU, {wrong} declared: {refused:?}"

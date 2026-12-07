@@ -1568,7 +1568,6 @@ pub(super) fn assemble(
         &table_counts,
         &inputs,
         format.keccak_rnd,
-        format.registers,
         format.ecdas,
     );
     airs.with_word_memory_at(opts, words, &page_configs, format.page_run_log2)?;
@@ -2787,7 +2786,6 @@ mod tests {
     #[test]
     fn in_row_cpu_finishes_empty_ranges() {
         let mut f = fixture();
-        f.format.registers = crate::tables::register::RegisterFormat::InRow;
         f.options.layout_workers = 2;
         f.options.keccak_rnd_rows_log2 = 5;
         let production_window = 1 << BLOCK_WINDOW_LOG2;

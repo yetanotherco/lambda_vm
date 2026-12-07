@@ -14,7 +14,6 @@ use executor::vm::logs::Log;
 use math::field::element::FieldElement;
 
 use crate::tables::MaxRowsConfig;
-use crate::tables::register::RegisterFormat;
 use crate::tables::trace_builder::{StreamedChunk, Traces};
 use crate::tables::types::GoldilocksField;
 use crate::tests::windowed_builder_tests::{run, same_traces, whole};
@@ -86,22 +85,12 @@ fn built(
     cpu: bool,
     listless: bool,
 ) -> (Traces, usize) {
-    built_in(
-        program,
-        logs,
-        max_rows,
-        window,
-        walk,
-        room,
-        (cpu, listless),
-        RegisterFormat::InRow,
-    )
+    built_in(program, logs, max_rows, window, walk, room, (cpu, listless))
 }
 
-/// [`built`] under the register format `registers`: under
-/// [`RegisterFormat::InRow`] MEMW_R's slot (the residual register table) is
-/// filled on the host, as the block asks, and each CPU chunk cut from its
-/// logs takes their side records with it.
+/// [`built`]'s body: MEMW_R's slot (the residual register table) is filled on
+/// the host, as the block asks, and each CPU chunk cut from its logs takes their
+/// side records with it.
 #[allow(clippy::too_many_arguments)]
 fn built_in(
     program: &Elf,
@@ -111,13 +100,10 @@ fn built_in(
     walk: Walk,
     room: RecordsRoom,
     (cpu, listless): (bool, bool),
-    registers: RegisterFormat,
 ) -> (Traces, usize) {
-    let memw_r = registers != RegisterFormat::InRow;
     let mut builder = WindowedTraceBuilder::new(program, &[], max_rows)
-        .and_then(|b| b.register_format(registers))
         .and_then(WindowedTraceBuilder::drop_streamed_ops)
-        .and_then(|b| b.card_fill_streamed(room, cpu, memw_r))
+        .and_then(|b| b.card_fill_streamed(room, cpu))
         .expect("the builder")
         .count_where_made(true)
         .drop_cpu_list(listless);
@@ -297,16 +283,8 @@ fn assert_in_row_listless_tables(window: usize) {
             Walk::History(3, 2),
         ] {
             for (what, room) in rooms() {
-                let (traces, without) = built_in(
-                    &program,
-                    &logs,
-                    &max_rows,
-                    window,
-                    walk,
-                    room,
-                    (true, true),
-                    RegisterFormat::InRow,
-                );
+                let (traces, without) =
+                    built_in(&program, &logs, &max_rows, window, walk, room, (true, true));
                 same_traces(&reference, &traces);
                 let body = (logs.len() - 1) / window;
                 assert!(

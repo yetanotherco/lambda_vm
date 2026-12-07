@@ -90,27 +90,6 @@ impl<L: Into<Arc<Vec<Log>>>> From<(L, Option<MemorySnapshot>)> for ExecWindow {
     }
 }
 
-/// A window's ECALL cycles in the run, ascending: the cycles whose history
-/// record names an ECALL (`HistExtra::side`). Cycles stay below 2^30 in
-/// history mode (`HISTORY_MAX_CYCLES`).
-pub(super) fn ecall_cycles(history: &WindowHistory) -> Vec<u32> {
-    use executor::vm::history::{ECALL, NO_ACCESS};
-    if history.lean {
-        return history
-            .ecall_at
-            .iter()
-            .map(|&at| (history.first + u64::from(at)) as u32)
-            .collect();
-    }
-    history
-        .extras
-        .iter()
-        .enumerate()
-        .filter(|(_, extra)| extra.side != NO_ACCESS && extra.side & ECALL != 0)
-        .map(|(i, _)| (history.first + i as u64) as u32)
-        .collect()
-}
-
 /// The walk's register cells, as the executor's history holds them.
 fn register_state(cells: &RegisterCells) -> RegisterState {
     RegisterState {
@@ -143,8 +122,6 @@ struct WindowJob {
 /// The walk's settings a window is walked with.
 struct WalkSettings {
     decode: Arc<DecodeTable>,
-    /// The run's register format ([`WindowedTraceBuilder::register_format`]).
-    registers: crate::tables::register::RegisterFormat,
     lookups: bool,
     batch: usize,
     /// [`WindowedTraceBuilder::defer_ecrec_witnesses`].
@@ -161,9 +138,6 @@ struct WalkSettings {
     key: u64,
     /// Keep each window's logs with it ([`WindowedTraceBuilder::keeps_logs`]).
     keep_logs: bool,
-    /// Record mode, words: each walker writes its window's register rows as
-    /// words, the CPU tables this long ([`WindowedTraceBuilder::writes_words`]).
-    words: Option<usize>,
     /// Record mode's check: where a walker sends the digest of a rechecked
     /// window's lists ([`check_thread`]).
     digests: Option<Mutex<std::sync::mpsc::Sender<(u32, u64)>>>,
@@ -332,16 +306,6 @@ impl WindowWalker {
         let settings = Arc::clone(&self.settings);
         let s = &*settings;
         let cycles = history.cycle_count();
-        // Words mode: the window's ECALL cycles, from its history, before the
-        // walk (its walker marks the rows the card cannot build).
-        let words = s.words.map(|table| {
-            super::super::register_words::WordWindow::new(
-                job.first as u64,
-                cycles,
-                table,
-                ecall_cycles(history).into_iter().map(u64::from),
-            )
-        });
         // A lean window: re-run here, a batch at a time, into a buffer of the
         // window's (kept for the card) or of a batch.
         let lean = match (history.lean, &s.lean) {
@@ -380,7 +344,6 @@ impl WindowWalker {
         };
         let walked = walk_window(
             &s.decode,
-            s.registers,
             s.lookups,
             s.batch,
             s.defer(),
@@ -393,7 +356,6 @@ impl WindowWalker {
             &mut self.registers,
             job.first,
             &mut source,
-            words,
         );
         let replayed = match source {
             LogSource::Replay { cursor, .. } => Some(cursor),
@@ -464,7 +426,6 @@ impl WindowWalker {
         let s = &*self.settings;
         let mut walked = walk_window(
             &s.decode,
-            s.registers,
             s.lookups,
             s.batch,
             s.defer(),
@@ -477,7 +438,6 @@ impl WindowWalker {
             &mut self.registers,
             job.first,
             &mut LogSource::Logs(&job.logs),
-            None,
         )?;
         if s.keep_logs {
             walked.keep_logs(Arc::clone(&job.logs));
@@ -897,7 +857,6 @@ fn walk_numbered<W: Into<ExecWindow> + Send>(
     let (digest_tx, digest_rx) = std::sync::mpsc::channel::<(u32, u64)>();
     let settings = Arc::new(WalkSettings {
         decode: Arc::clone(&builder.decode),
-        registers: builder.emitted.register_format,
         lookups: !builder.lean.lookups,
         batch: builder.walk_batch,
         defer_ecrec: builder.defer_ecrec,
@@ -906,7 +865,6 @@ fn walk_numbered<W: Into<ExecWindow> + Send>(
         listless: builder.cpu_listless(),
         key: std::collections::hash_map::RandomState::new().hash_one(0u64),
         keep_logs: builder.keeps_logs(),
-        words: builder.writes_words(),
         digests: (recheck > 0).then(|| Mutex::new(digest_tx)),
         light: builder.light_walks().0,
         route: builder.light_walks().1,
@@ -1246,7 +1204,7 @@ fn pass_thread<W: Into<ExecWindow>>(
     permits: SyncSender<()>,
 ) -> Result<PassEnd, Error> {
     let mut waits = HandoutWaits::default();
-    let mut pass = LeanPass::new(decode, start_registers)?.words(true);
+    let mut pass = LeanPass::new(decode, start_registers)?;
     let mut last: Option<(Arc<Vec<Log>>, Arc<MemoryState>, RegisterState)> = None;
     let mut waiting: Option<SyncSender<After>> = None;
     let (mut k, mut first, mut busy, mut entries, mut most) = (0u32, 0usize, 0.0, 0usize, 0usize);
@@ -1731,7 +1689,7 @@ fn check_thread(
     image: &PagedMem<u8>,
     windows: Receiver<CheckWindow>,
 ) -> Result<Vec<(u32, u64)>, Error> {
-    let mut pass = LeanPass::new(Arc::clone(&settings.decode), start_registers)?.words(true);
+    let mut pass = LeanPass::new(Arc::clone(&settings.decode), start_registers)?;
     let mut walker = WindowWalker::new(settings);
     // Its re-walks are compared, not counted.
     walker.counts = None;
@@ -1890,8 +1848,6 @@ fn finish_state(
 
 #[cfg(test)]
 mod history_tests;
-#[cfg(test)]
-mod register_rows_tests;
 #[cfg(test)]
 mod tests;
 

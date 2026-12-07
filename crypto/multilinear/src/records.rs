@@ -109,23 +109,6 @@ pub struct CpuSide {
     pub old_rd: [u32; 2],
 }
 
-/// One MEMW_R row as its fill reads it (the prover's register row, field for
-/// field): `address` the register index, `old_ts_lo` the old timestamp's low
-/// word, `is_read` 0 or 1, `pad` 0.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RegisterRow {
-    pub timestamp: u64,
-    pub val0: u32,
-    pub val1: u32,
-    pub old0: u32,
-    pub old1: u32,
-    pub old_ts_lo: u32,
-    pub address: u16,
-    pub is_read: u8,
-    pub pad: u8,
-}
-
 /// One SHIFT op as its fill reads it (the prover's shift op, field for
 /// field): the full shift amount, the input as four 16-bit halves, the
 /// amount's low byte, and flags 0 or 1.
@@ -181,11 +164,6 @@ const _: () = {
     assert!(offset_of!(CpuLog, dst_val) == 32);
     assert!(size_of::<CpuSide>() == 20);
     assert!(offset_of!(CpuSide, old_rd) == 12);
-    assert!(size_of::<RegisterRow>() == 32);
-    assert!(offset_of!(RegisterRow, old_ts_lo) == 24);
-    assert!(offset_of!(RegisterRow, address) == 28);
-    assert!(offset_of!(RegisterRow, is_read) == 30);
-    assert!(offset_of!(RegisterRow, pad) == 31);
     assert!(size_of::<DecodeRow>() == 32);
     assert!(offset_of!(DecodeRow, read_register1) == 16);
     assert!(offset_of!(DecodeRow, mem_flags) == 31);
@@ -335,8 +313,6 @@ pub enum RecordsFill<'a> {
         first_cycle: u64,
         decode: &'a DecodeRecords,
     },
-    /// MEMW_R's rows: the pieces in order, then zero rows.
-    MemwR { rows: Vec<&'a [RegisterRow]> },
     /// SHIFT's rows: one an op of the pieces in order, then padding rows.
     Shift { ops: Vec<&'a [ShiftOp]> },
     /// The lean BLAKE3 round table's rows `[skip, skip + rows)` of the table
@@ -414,7 +390,6 @@ impl RecordsFill<'_> {
                         .map(|p| std::mem::size_of_val(*p))
                         .sum::<usize>()
             }
-            Self::MemwR { rows } => rows.iter().map(|p| std::mem::size_of_val(*p)).sum(),
             Self::Shift { ops } => ops.iter().map(|p| std::mem::size_of_val(*p)).sum(),
             Self::B3lRound { ops, .. } => std::mem::size_of_val(*ops),
             Self::LfmChip { prefix, values, .. } => {
@@ -431,7 +406,6 @@ impl RecordsFill<'_> {
         match self {
             Self::KeccakRnd { ops, .. } => ops.len(),
             Self::Cpu { logs, .. } => logs.iter().map(|p| p.len()).sum(),
-            Self::MemwR { rows } => rows.iter().map(|p| p.len()).sum(),
             Self::Shift { ops } => ops.iter().map(|p| p.len()).sum(),
             Self::B3lRound { ops, .. } => ops.len(),
             Self::LfmChip { real, .. } => *real,
@@ -478,20 +452,6 @@ impl RecordsFill<'_> {
                     each(u64::from(side.prev_ts[0]) | u64::from(side.prev_ts[1]) << 32);
                     each(u64::from(side.prev_ts[2]) | u64::from(side.old_rd[0]) << 32);
                     each(u64::from(side.old_rd[1]));
-                }
-            }
-            Self::MemwR { rows } => {
-                each(2);
-                for row in rows.iter().flat_map(|piece| piece.iter()) {
-                    each(row.timestamp);
-                    each(u64::from(row.val0) | u64::from(row.val1) << 32);
-                    each(u64::from(row.old0) | u64::from(row.old1) << 32);
-                    each(
-                        u64::from(row.old_ts_lo)
-                            | u64::from(row.address) << 32
-                            | u64::from(row.is_read) << 48
-                            | u64::from(row.pad) << 56,
-                    );
                 }
             }
             Self::Shift { ops } => {
@@ -601,30 +561,6 @@ pub trait TableRecords: Send + Sync + std::fmt::Debug {
     fn return_pages(&mut self) -> PagesReturned {
         PagesReturned::default()
     }
-
-    /// A MEMW_R chunk held as the 8-byte words the card builds its rows from
-    /// (`math_cuda::card_rows`, `LAMBDA_VM_CARD_ROWS=words`); `None` (the
-    /// default) for rows and every other family. [`Self::fill`] still gives
-    /// the rows, decoded.
-    fn register_words(&self) -> Option<RegisterWords<'_>> {
-        None
-    }
-
-    /// Rows `from..to` of a MEMW_R chunk, decoded on the host (the rows the
-    /// card cannot build); empty for every other family.
-    fn decode_register_rows(&self, from: usize, to: usize) -> Vec<RegisterRow> {
-        let _ = (from, to);
-        Vec::new()
-    }
-}
-
-/// A MEMW_R chunk as words ([`TableRecords::register_words`]): a word a row,
-/// `timestamp | old_timestamp << 32`, or a marker (low half 0) whose high half
-/// is the run index of its row in `whole` (the first at `whole_base`).
-pub struct RegisterWords<'a> {
-    pub words: Vec<&'a [u64]>,
-    pub whole: Vec<&'a [RegisterRow]>,
-    pub whole_base: u64,
 }
 
 /// A table's records, shared: two are equal when they fill the same table
@@ -665,16 +601,6 @@ impl Records {
 
     pub fn host_fill(&self) -> Option<NarrowColumns> {
         self.0.host_fill()
-    }
-
-    /// [`TableRecords::register_words`].
-    pub fn register_words(&self) -> Option<RegisterWords<'_>> {
-        self.0.register_words()
-    }
-
-    /// [`TableRecords::decode_register_rows`].
-    pub fn decode_register_rows(&self, from: usize, to: usize) -> Vec<RegisterRow> {
-        self.0.decode_register_rows(from, to)
     }
 
     /// Lets the records go, first handing their buffers' pages back to the
@@ -961,12 +887,11 @@ mod tests {
         assert!(DecodeRecords::new(entries, past).is_none());
     }
 
-    /// CPU, MEMW_R or a row family's records in pieces.
+    /// CPU or a row family's records in pieces.
     #[derive(Debug)]
     enum Pieces {
         Cpu(Vec<Vec<CpuLog>>, u64, Arc<DecodeRecords>),
         CpuInRow(Vec<Vec<CpuLog>>, Vec<Vec<CpuSide>>, Arc<DecodeRecords>),
-        MemwR(Vec<Vec<RegisterRow>>),
         Shift(Vec<Vec<ShiftOp>>),
     }
 
@@ -979,7 +904,6 @@ mod tests {
             match self {
                 Self::Cpu(..) => 38,
                 Self::CpuInRow(..) => 43,
-                Self::MemwR(_) => 10,
                 Self::Shift(_) => 29,
             }
         }
@@ -997,9 +921,6 @@ mod tests {
                     sides: sides.iter().map(Vec::as_slice).collect(),
                     first_cycle: 0,
                     decode,
-                },
-                Self::MemwR(pieces) => RecordsFill::MemwR {
-                    rows: pieces.iter().map(Vec::as_slice).collect(),
                 },
                 Self::Shift(pieces) => RecordsFill::Shift {
                     ops: pieces.iter().map(Vec::as_slice).collect(),
@@ -1023,7 +944,7 @@ mod tests {
         pieces
     }
 
-    /// ★ A CPU or MEMW_R table's digest reads its records' words in order,
+    /// ★ A CPU table's digest reads its records' words in order,
     /// whatever pieces they lie in, and where the table starts: one bit moved
     /// in any field of any record, another first cycle, or a record fewer,
     /// moves it.
@@ -1057,40 +978,6 @@ mod tests {
                 };
                 *word ^= 1 << (at % 64);
                 assert_ne!(cpu(cut(&moved, &[3]), 7), whole, "log {at}, field {field}");
-            }
-        }
-        let rows: Vec<RegisterRow> = (0..5u32)
-            .map(|i| RegisterRow {
-                timestamp: 4 * u64::from(i) + 8,
-                val0: i,
-                val1: i + 1,
-                old0: i + 2,
-                old1: i + 3,
-                old_ts_lo: i + 4,
-                address: i as u16,
-                is_read: (i % 2) as u8,
-                pad: 0,
-            })
-            .collect();
-        let memw_r = |pieces| Records(Arc::new(Pieces::MemwR(pieces))).digest();
-        let whole = memw_r(cut(&rows, &[]));
-        assert_eq!(memw_r(cut(&rows, &[2])), whole);
-        for at in 0..rows.len() {
-            for field in 0..9 {
-                let mut moved = rows.clone();
-                let row = &mut moved[at];
-                match field {
-                    0 => row.timestamp ^= 1 << 40,
-                    1 => row.val0 ^= 1,
-                    2 => row.val1 ^= 1 << 31,
-                    3 => row.old0 ^= 1,
-                    4 => row.old1 ^= 1 << 31,
-                    5 => row.old_ts_lo ^= 1,
-                    6 => row.address ^= 1 << 15,
-                    7 => row.is_read ^= 1,
-                    _ => row.pad ^= 1,
-                }
-                assert_ne!(memw_r(cut(&moved, &[])), whole, "row {at}, field {field}");
             }
         }
     }
@@ -1228,12 +1115,12 @@ mod tests {
             decode: &decode,
         };
         assert_eq!((split.len(), split.bytes()), (6, 240));
-        let rows = [RegisterRow::default(); 3];
-        let memw_r = RecordsFill::MemwR {
-            rows: vec![&rows[..1], &rows[1..]],
+        let ops = [ShiftOp::default(); 3];
+        let shift = RecordsFill::Shift {
+            ops: vec![&ops[..1], &ops[1..]],
         };
-        assert_eq!((memw_r.len(), memw_r.bytes()), (3, 96));
-        assert!(!memw_r.is_empty());
-        assert!(RecordsFill::MemwR { rows: Vec::new() }.is_empty());
+        assert_eq!((shift.len(), shift.bytes()), (3, 72));
+        assert!(!shift.is_empty());
+        assert!(RecordsFill::Shift { ops: Vec::new() }.is_empty());
     }
 }

@@ -1280,7 +1280,6 @@ impl ShadowRun {
         window: usize,
         recipes: Vec<Recipe>,
         form: TraceForm,
-        registers: crate::tables::register::RegisterFormat,
         drop_one_op: Option<StreamTable>,
     ) -> Self {
         let started = Instant::now();
@@ -1301,9 +1300,7 @@ impl ShadowRun {
                         return report;
                     }
                 };
-                match RegenBuilder::new(&program, &private_input, &max_rows)
-                    .and_then(|b| b.register_format(registers))
-                {
+                match RegenBuilder::new(&program, &private_input, &max_rows) {
                     Ok(builder) => {
                         #[cfg(test)]
                         let builder = match drop_one_op {
@@ -2113,7 +2110,6 @@ impl LiveRun {
         producer: RegenProducer,
         dropped: Vec<(StreamKey, RegenSlot)>,
         form: TraceForm,
-        registers: crate::tables::register::RegisterFormat,
         faults: LiveFaults,
         policy: AheadPolicy,
         gate: Option<Arc<AtomicBool>>,
@@ -2160,7 +2156,6 @@ impl LiveRun {
                     .iter()
                     .any(|((table, _), slot)| *table == StreamTable::Cpu && slot.is_records());
                 match RegenBuilder::new(&program, &private_input, &max_rows)
-                    .and_then(|b| b.register_format(registers))
                     .and_then(|b| if cpu_logs { b.keep_cpu_logs() } else { Ok(b) })
                 {
                     Ok(builder) => {
@@ -2643,8 +2638,6 @@ pub(crate) struct LiveArgs {
     pub(crate) max_rows: crate::tables::MaxRowsConfig,
     pub(crate) window_cycles: usize,
     pub(crate) form: TraceForm,
-    /// The run's register format (phase A's).
-    pub(crate) registers: crate::tables::register::RegisterFormat,
     pub(crate) faults: LiveFaults,
     pub(crate) policy: AheadPolicy,
 }
@@ -2751,7 +2744,6 @@ impl EarlyStart {
                                 producer,
                                 keyed,
                                 live.form,
-                                live.registers,
                                 live.faults,
                                 live.policy,
                                 Some(gate),

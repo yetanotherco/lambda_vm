@@ -30,13 +30,7 @@ impl HostAirs {
             TraceForm::Wide
         };
         Self {
-            stream: StreamAirs::new(
-                opts,
-                form,
-                options.max_rows.cpu,
-                format.keccak_rnd,
-                format.registers,
-            ),
+            stream: StreamAirs::new(opts, form, options.max_rows.cpu, format.keccak_rnd),
             run: OnceLock::new(),
             early: OnceLock::new(),
             sha256_k: OnceLock::new(),

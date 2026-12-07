@@ -51,7 +51,6 @@ impl BlockSettings {
             leaf_query: crate::lfm::whir_chain::LeafQuery::Lean,
             group: GroupFold::Indexed,
             ecdas: BlockFormat::pinned().ecdas,
-            registers: BlockFormat::pinned().registers,
             page_run_log2: BlockFormat::pinned().page_run_log2,
             ..production
         };

@@ -161,7 +161,7 @@ pub(super) struct FinishPlan<'a> {
     max_rows: &'a crate::tables::MaxRowsConfig,
     skip: StreamSkip,
     cpu_ops: Vec<CpuOperation>,
-    /// One a CPU op under the in-row register format; empty otherwise.
+    /// One a CPU op, in the ops' order.
     cpu_side: Vec<super::super::cpu::CpuSide>,
     memw_register_rows: Vec<RegRow>,
     lt: LtLists,
@@ -669,7 +669,7 @@ fn count_bitwise(
         for slice in uncounted_reg.chunks(reg_chunk) {
             units.push((
                 "MEMW_R",
-                Box::new(move |h| memw_register::collect_bitwise_from_memw_register(slice, h)),
+                Box::new(move |h| register_residual::count_bitwise_from_residual(slice, h)),
             ));
         }
         let mut at = 0usize;
@@ -779,7 +779,7 @@ fn count_bitwise(
         for part in &uncounted_iw {
             base.add_ops(part);
         }
-        memw_register::collect_bitwise_from_memw_register(uncounted_reg, &mut base);
+        register_residual::count_bitwise_from_residual(uncounted_reg, &mut base);
         for f in &collectors {
             f(&mut base);
         }
@@ -1629,9 +1629,6 @@ impl<'a> FinishPlan<'a> {
                 skip.tails,
                 false,
                 packed_by(pack, |ops: &[CpuOperation]| {
-                    if skip.register_format == register::RegisterFormat::Tokens32 {
-                        return cpu::generate_cpu_trace_as(ops, decode_table, form);
-                    }
                     // A chunk of `cpu_ops`: its side records at the same place.
                     let start = if ops.is_empty() {
                         0
@@ -1657,9 +1654,7 @@ impl<'a> FinishPlan<'a> {
                 skip.memw_register,
                 skip.tails,
                 false,
-                packed_by(pack, |ops| {
-                    finished_register_rows(ops, skip.register_format, form)
-                }),
+                packed_by(pack, |ops| finished_register_rows(ops, form)),
             )
         };
         // Each table from its rows ([`lt_chunk_rows`]), the rows its per-row
@@ -2351,14 +2346,14 @@ const FAMILIES: [(&str, usize); 37 + Field::ALL.len()] = [
     ("BITWISE", bitwise::cols::NUM_COLUMNS),
     ("DECODE", decode::cols::NUM_COLUMNS),
     ("KECCAK_RC", keccak_rc::cols::NUM_COLUMNS),
-    ("REGISTER", register::cols::NUM_COLUMNS),
+    ("REGISTER", register::inrow::cols::NUM_COLUMNS),
     ("HALT", halt::cols::NUM_COLUMNS),
     ("COPY", copy_w::cols::NUM_COLUMNS),
     ("KECCAK", super::super::keccak_w::cols::NUM_COLUMNS),
     ("KECCAK_RND", keccak_rnd::cols::NUM_COLUMNS),
     ("ECDAS", ecdas::cols::NUM_COLUMNS),
     ("ECREC", ecrec::cols::NUM_COLUMNS),
-    ("CPU", cpu::cols::NUM_COLUMNS),
+    ("CPU", cpu::inrow_cols::NUM_COLUMNS_INROW),
     ("LT", lt::cols::NUM_COLUMNS),
     ("SHIFT", shift::cols::NUM_COLUMNS),
     ("MUL", mul::cols::NUM_COLUMNS),
@@ -2366,7 +2361,7 @@ const FAMILIES: [(&str, usize); 37 + Field::ALL.len()] = [
     ("BRANCH", branch::cols::NUM_COLUMNS),
     // PAGE_W's tables, in the page tables' place.
     ("PAGE", super::super::page_w::cols::NUM_COLUMNS),
-    ("MEMW_R", memw_register::cols::NUM_COLUMNS),
+    ("MEMW_R", register_residual::cols::NUM_COLUMNS),
     ("EQ", eq::cols::NUM_COLUMNS),
     ("BYTEWISE", bytewise::cols::NUM_COLUMNS),
     ("MEM_LOAD8", super::super::mem_load8::cols::NUM_COLUMNS),
@@ -2788,9 +2783,6 @@ impl<'a> FinishPlan<'a> {
         // none is built at 8 bytes a cell first ([`crate::tables::gpack_seeds`];
         // `LAMBDA_VM_FINISH_SEED_WIDTHS=0` rolls it back). The packed bytes are
         // the same.
-        if crate::tables::gpack_seeds::cpu_seed_base() {
-            build_stamps::mark("p5 cpu seed base");
-        }
         if crate::tables::gpack_seeds::seed_widths_on() {
             let seeded = crate::tables::gpack_seeds::seed_finish_widths();
             build_stamps::mark(&format!("p5 seeded {seeded} kinds"));
@@ -2816,7 +2808,6 @@ impl<'a> FinishPlan<'a> {
         });
         let cpu_ops = Arc::new(cpu_ops);
         let cpu_side = Arc::new(cpu_side);
-        let register_format = skip.register_format;
         // The lists phase 4 reads, shared by their units and, when it counts
         // beside them ([`StreamSkip::p4_beside`]), BITWISE's.
         let shared = P4Shared {
@@ -2949,7 +2940,7 @@ impl<'a> FinishPlan<'a> {
         });
         units.push(Unit::Build {
             family: family("REGISTER"),
-            rows: register_rows(register_format),
+            rows: register::inrow::NUM_ROWS,
             job: Box::new(move || {
                 Ok(register_for_finish(
                     skip,
@@ -3062,16 +3053,12 @@ impl<'a> FinishPlan<'a> {
                 Box::new(move || {
                     Ok(packed_if(
                         pack,
-                        if skip.register_format == register::RegisterFormat::Tokens32 {
-                            cpu::generate_cpu_trace_as(&ops[start..end], decode_table, form)
-                        } else {
-                            cpu::generate_cpu_trace_inrow_segments_as(
-                                &[&ops[start..end]],
-                                &[&side[start..end]],
-                                decode_table,
-                                form,
-                            )
-                        },
+                        cpu::generate_cpu_trace_inrow_segments_as(
+                            &[&ops[start..end]],
+                            &[&side[start..end]],
+                            decode_table,
+                            form,
+                        ),
                     ))
                 })
             },
@@ -3170,7 +3157,6 @@ impl<'a> FinishPlan<'a> {
                 }) as Job<'a>,
             }
         }));
-        let register_format = skip.register_format;
         units.extend(vec_units(
             family("MEMW_R"),
             Arc::clone(&shared.memw_register_rows),
@@ -3178,9 +3164,7 @@ impl<'a> FinishPlan<'a> {
             skip.memw_register,
             tails,
             false,
-            move |ops: &[RegRow]| {
-                packed_if(pack, finished_register_rows(ops, register_format, form))
-            },
+            move |ops: &[RegRow]| packed_if(pack, finished_register_rows(ops, form)),
         )?);
         units.extend(segmented_units(
             family("EQ"),
@@ -4698,16 +4682,12 @@ fn fixed_shape(width: usize, rows: usize) -> Table {
     table
 }
 
+/// The residual register table of `ops`.
 fn finished_register_rows(
     ops: &[RegRow],
-    registers: register::RegisterFormat,
     form: TraceForm,
 ) -> TraceTable<GoldilocksField, GoldilocksExtension> {
-    if registers == register::RegisterFormat::InRow {
-        super::super::register_residual::generate_residual_trace_segments_as(&[ops], form)
-    } else {
-        memw_register::generate_memw_register_trace_from_rows_as(ops, form)
-    }
+    super::super::register_residual::generate_residual_trace_segments_as(&[ops], form)
 }
 
 fn register_for_finish(
@@ -4716,15 +4696,13 @@ fn register_for_finish(
     state: &FinalRegisterStateMap,
     init: &[u32],
 ) -> Table {
-    let format = skip.register_format;
     if skip.range_prefix {
-        let width = match format {
-            register::RegisterFormat::Tokens32 => register::cols::NUM_COLUMNS,
-            register::RegisterFormat::InRow => register::inrow::cols::NUM_COLUMNS,
-        };
-        fixed_shape(width, register_rows(format))
+        fixed_shape(
+            register::inrow::cols::NUM_COLUMNS,
+            register::inrow::NUM_ROWS,
+        )
     } else {
-        packed_if(pack, register_trace(format, state, init))
+        packed_if(pack, register_trace(state, init))
     }
 }
 
@@ -4736,37 +4714,16 @@ fn halt_for_finish(skip: StreamSkip, pack: bool, timestamp: u64, next_pc: u64) -
     }
 }
 
-/// The rows [`register_trace`] builds REGISTER's table at under `format`.
-fn register_rows(format: super::super::register::RegisterFormat) -> usize {
-    match format {
-        super::super::register::RegisterFormat::Tokens32 => {
-            register::NUM_REGISTER_ADDRESSES.next_power_of_two()
-        }
-        super::super::register::RegisterFormat::InRow => register::inrow::NUM_ROWS,
-    }
-}
-
-/// REGISTER's trace in the run's register format: a word a row (today's), or
-/// a register a row under [`RegisterFormat::InRow`], its final timestamps the
-/// final state's and its final file the one the word rows would carry.
-///
-/// [`RegisterFormat::InRow`]: super::super::register::RegisterFormat::InRow
+/// REGISTER's trace, a register a row: its final timestamps the final
+/// state's, its final file the one `final_state` and `init` give.
 fn register_trace(
-    format: super::super::register::RegisterFormat,
     final_state: &register::FinalRegisterStateMap,
     init: &[u32],
 ) -> TraceTable<GoldilocksField, GoldilocksExtension> {
-    match format {
-        super::super::register::RegisterFormat::Tokens32 => {
-            register::generate_register_trace(final_state, init)
-        }
-        super::super::register::RegisterFormat::InRow => {
-            let fini = register::fini_from_final_state(final_state, init);
-            register::inrow::generate_trace(init, &fini, &|reg| {
-                final_state
-                    .get(&register::register_base_address(reg as u8))
-                    .map(|state| state.timestamp)
-            })
-        }
-    }
+    let fini = register::fini_from_final_state(final_state, init);
+    register::inrow::generate_trace(init, &fini, &|reg| {
+        final_state
+            .get(&register::register_base_address(reg as u8))
+            .map(|state| state.timestamp)
+    })
 }

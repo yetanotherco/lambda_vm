@@ -17,8 +17,6 @@ use crate::tables::decode::DecodeTable;
 /// One memory access the front recorded.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Access {
-    /// [`Accesses::load_or_store`].
-    LoadOrStore { base: u64, count: u8, ts: u64 },
     /// [`Accesses::access`].
     Bytes {
         base: u64,
@@ -36,14 +34,6 @@ impl Accesses for Recorder<'_> {
             base,
             count: count as u32,
             write,
-        });
-    }
-
-    fn load_or_store(&mut self, base: u64, count: usize, ts: u64) {
-        self.0.push(Access::LoadOrStore {
-            base,
-            count: count as u8,
-            ts,
         });
     }
 }
@@ -75,7 +65,6 @@ impl Front {
             &mut self.registers,
             logs,
             first,
-            false,
         )
     }
 
@@ -106,9 +95,6 @@ impl Back {
     pub(crate) fn apply(&mut self, accesses: &[Access]) {
         for &access in accesses {
             match access {
-                Access::LoadOrStore { base, count, ts } => {
-                    self.bytes.load_or_store(base, usize::from(count), ts)
-                }
                 Access::Bytes { base, count, write } => {
                     self.bytes.access(base, count as usize, write)
                 }

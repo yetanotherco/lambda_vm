@@ -1,15 +1,17 @@
 //! Tests for the CPU table.
 //!
 //! Unit tests for the reworked `CpuOperation::from_log` (arg2 multiplex, res,
-//! rvd, branch decision, word-instruction delegation), `generate_cpu_trace`
+//! rvd, branch decision, word-instruction delegation), the CPU table's fill
 //! (column layout, padding, word-row masking), `collect_bitwise_ops`, and the
 //! preprocessed timestamp layout (`timestamp_bases`, `validate_heights`).
 
 use crate::tables::cpu::{
     CPU_PADDING_PC, CpuOp, CpuOperation, MAX_CPU_ROWS, MAX_TABLE_ROWS, cols, final_pc_timestamp,
-    generate_cpu_trace, table_heights, timestamp_bases, validate_heights,
+    generate_cpu_trace_inrow_segments_as, inrow_cols, table_heights, timestamp_bases,
+    validate_heights,
 };
 use crate::tables::decode::DecodeTable;
+use crate::tables::gpack::{Trace, TraceForm};
 use crate::tables::max_rows;
 use crate::tables::types::DecodeEntry;
 
@@ -242,8 +244,14 @@ fn test_from_log_word_carries_real_register_values() {
 }
 
 // =========================================================================
-// generate_cpu_trace
+// The CPU table's fill
 // =========================================================================
+
+/// The CPU table of `ops`, every side record zero, at 8 bytes a cell.
+fn generate_cpu_trace(ops: &[CpuOperation], decode: &DecodeTable) -> Trace {
+    let sides = vec![Default::default(); ops.len()];
+    generate_cpu_trace_inrow_segments_as(&[ops], &[&sides], decode, TraceForm::Wide)
+}
 
 fn ops4(instr: Instruction) -> (Vec<CpuOperation>, DecodeTable) {
     let mut instructions = U64HashMap::default();
@@ -276,8 +284,9 @@ fn test_trace_width_and_real_row() {
         op: ArithOp::Add,
     });
     let trace = generate_cpu_trace(&ops, &decode);
-    assert_eq!(trace.main_table.width, cols::NUM_COLUMNS);
+    assert_eq!(trace.main_table.width, inrow_cols::NUM_COLUMNS_INROW);
     assert_eq!(cols::NUM_COLUMNS, 37);
+    assert_eq!(inrow_cols::NUM_COLUMNS_INROW, 42);
     assert_eq!(trace.main_table.height, 4);
     let row = trace.main_table.get_row(0);
     assert_eq!(row[cols::PC_0], (PC).into());
@@ -544,9 +553,12 @@ fn every_cpu_air_sends_its_own_timestamp_base() {
 ///
 /// The multilinear verifier checks a table's preprocessed openings against
 /// `precomputed_columns()`, and an AIR given only a root (`with_preprocessed`)
-/// returns none, so its TIMESTAMP or its FINI would be free main trace. Every
-/// CPU table must return its own height's `4·(row + 1)` column, and REGISTER
-/// its four columns over the halted file.
+/// returns none. Each CPU table must return its own height's `4·(row + 1)`
+/// clock, and REGISTER its six columns (the register index, both files a
+/// register a row, the PC flag) over the program's initial file and the
+/// halted one. Without them the verifier would check no preprocessed column
+/// of either table, and the clock, the files and the PC flag would be free
+/// main trace.
 #[test]
 fn the_cpu_and_register_airs_expose_the_columns_the_verifier_checks() {
     use crate::tables::{cpu, register};
@@ -566,64 +578,6 @@ fn the_cpu_and_register_airs_expose_the_columns_the_verifier_checks() {
         &counts,
         &inputs,
         crate::tables::keccak_rnd::KeccakRndForm::Full,
-        crate::tables::register::RegisterFormat::Tokens32,
-        crate::tables::ecdas::EcdasForm::Bytes,
-    );
-    let refs = airs.air_refs();
-    let start = crate::cpu_proof_start(true, &counts);
-    for (k, &height) in heights.iter().enumerate() {
-        let air = refs[start + k];
-        assert_eq!(air.name(), format!("CPU[{k}]"));
-        assert_eq!(air.num_precomputed_columns(), cpu::NUM_PRECOMPUTED_COLS);
-        assert_eq!(
-            air.precomputed_columns(),
-            vec![cpu::timestamp_column(height)],
-            "CPU[{k}]: the verifier would check another TIMESTAMP"
-        );
-    }
-    let register_air = refs
-        .iter()
-        .find(|air| air.name() == "REGISTER")
-        .expect("REGISTER is in the block");
-    let init = register::register_init_from_entry_point(program.entry_point);
-    let fini = register::halted_fini(output.len() as u32);
-    assert_eq!(
-        register_air.num_precomputed_columns(),
-        register::NUM_PREPROCESSED_COLS
-    );
-    assert_eq!(
-        register_air.precomputed_columns(),
-        register::preprocessed_columns(&init, &fini),
-        "REGISTER: the verifier would check another FINI"
-    );
-}
-
-/// ⛔ Under the in-row register format the CPU and REGISTER AIRs hand the
-/// verifier the columns it checks: each CPU table its own height's clock, and
-/// REGISTER its six columns (the register index, both files a register a row,
-/// the PC flag) over the program's initial file and the halted one. Without
-/// them the verifier would check no preprocessed column of either table, and
-/// the clock, the files and the PC flag would be free main trace.
-#[test]
-fn the_in_row_cpu_and_register_airs_expose_the_columns_the_verifier_checks() {
-    use crate::tables::{cpu, register};
-
-    let opts = stark::proof::options::ProofOptions::default_test_options();
-    let program =
-        executor::elf::Elf::load(&crate::test_utils::asm_elf_bytes("all_instructions_64"))
-            .expect("the ELF loads");
-    let heights = vec![16, 8, 4];
-    let counts = cpu_only_counts(heights.len());
-    let output = [7u8; 5];
-    let inputs = crate::BlockAirInputs::new(&opts, &program, heights.clone(), &output)
-        .expect("honest heights");
-    let airs = crate::block_airs(
-        &program,
-        &opts,
-        &counts,
-        &inputs,
-        crate::tables::keccak_rnd::KeccakRndForm::Full,
-        crate::tables::register::RegisterFormat::InRow,
         crate::tables::ecdas::EcdasForm::Bytes,
     );
     let refs = airs.air_refs();
@@ -704,7 +658,7 @@ fn the_block_register_sends_the_final_pc_token_at_its_clocks_end() {
     let program =
         executor::elf::Elf::load(&crate::test_utils::asm_elf_bytes("all_instructions_64"))
             .expect("the ELF loads");
-    let stale = messages_at_a_row(&register::bus_interactions(0));
+    let stale = messages_at_a_row(&register::inrow::bus_interactions(0));
     let mut seen = Vec::new();
     for heights in [vec![16, 8, 4], vec![1 << 21, 4]] {
         let counts = cpu_only_counts(heights.len());
@@ -716,7 +670,6 @@ fn the_block_register_sends_the_final_pc_token_at_its_clocks_end() {
             &counts,
             &inputs,
             crate::tables::keccak_rnd::KeccakRndForm::Full,
-            crate::tables::register::RegisterFormat::Tokens32,
             crate::tables::ecdas::EcdasForm::Bytes,
         );
         let refs = airs.air_refs();
@@ -728,7 +681,7 @@ fn the_block_register_sends_the_final_pc_token_at_its_clocks_end() {
         let sent = messages_at_a_row(register_air.bus_interactions());
         assert_eq!(
             sent,
-            messages_at_a_row(&register::bus_interactions(final_pc_timestamp(rows))),
+            messages_at_a_row(&register::inrow::bus_interactions(final_pc_timestamp(rows))),
             "{heights:?}: REGISTER sends another final PC timestamp than its CPU tables end at"
         );
         assert_ne!(
@@ -762,7 +715,6 @@ fn the_cpu_tables_are_refused_where_their_heights_are_not_read() {
         &counts,
         &inputs,
         crate::tables::keccak_rnd::KeccakRndForm::Full,
-        crate::tables::register::RegisterFormat::Tokens32,
         crate::tables::ecdas::EcdasForm::Bytes,
     );
     assert!(airs.check_cpu_position(&counts).is_ok());

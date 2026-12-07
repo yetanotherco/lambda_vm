@@ -127,7 +127,6 @@ fn the_early_keccak_rnd_airs_are_the_run_sets() {
             &counts,
             &inputs,
             form,
-            crate::tables::register::RegisterFormat::InRow,
             crate::tables::ecdas::EcdasForm::Bytes,
         );
         let refs = airs.air_refs();

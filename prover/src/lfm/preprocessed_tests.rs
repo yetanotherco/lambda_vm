@@ -122,7 +122,7 @@ fn const_mle_fixtures() -> Vec<(&'static str, Vec<Vec<FE>>)> {
         ),
         (
             "REGISTER",
-            crate::tables::register::preprocessed_columns(&init, &fini),
+            crate::tables::register::inrow::preprocessed_columns(&init, &fini),
         ),
     ]
 }

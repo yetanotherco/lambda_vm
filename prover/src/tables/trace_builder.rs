@@ -54,10 +54,10 @@ use super::keccak_rc;
 use super::keccak_rnd::{self, KeccakRndForm, KeccakRoundOperation};
 use super::lt::{self, LtOperation};
 use super::memw::MemwOperation;
-use super::memw_register::{self, RegRow};
 use super::mul::{self, MulOperation};
 use super::page::{self, PageConfig};
 use super::register::{self, FinalRegisterStateMap, FinalRegisterWordState};
+use super::register_residual::{self, RegRow};
 use super::shift::{self, ShiftOperation};
 use super::types::{
     GoldilocksExtension, GoldilocksField, dedup_rows, dedup_rows_of, merge_rows_into,
@@ -75,7 +75,6 @@ mod compact_bytewise;
 mod compact_eq;
 #[cfg(test)]
 pub(crate) mod in_row_forgery_tests;
-pub(crate) mod register_words;
 mod word_walk;
 #[cfg(test)]
 mod word_walk_tests;
@@ -1780,10 +1779,8 @@ impl WalkLean {
 /// Takes each `MemwOperation` the walk makes into its table at CREATION time,
 /// so no separate routing pass is needed downstream. Under the word memory
 /// format only register accesses reach it (the CPU's loads and stores are word
-/// tables' rows, the chips' memory MEMW_W's): under the in-row register format
-/// each is a residual register row, under the 32-bit token format a MEMW_R row
-/// when [`is_register_op`] admits it. Any other access is refused (MEMW and
-/// MEMW_A are retired). Push order is the walk's insertion order, which the
+/// tables' rows, the chips' memory MEMW_W's), each a residual register row. Any
+/// other access is refused (MEMW and MEMW_A are retired). Push order is the walk's insertion order, which the
 /// per-cell multiplicity counts rely on.
 ///
 /// ## Direct-to-column register fill
@@ -1793,16 +1790,10 @@ impl WalkLean {
 /// table's columns.
 #[derive(Default)]
 struct MemwBuckets {
-    /// Compact register rows (filled directly into the MEMW_R columns).
+    /// The residual register rows: every register access that reaches a
+    /// bucket (word instructions', the chips', HALT's and keep-alives),
+    /// whatever its step.
     register_rows: Vec<RegRow>,
-    /// Words mode (`LAMBDA_VM_CARD_ROWS=words`): the register rows as words
-    /// and whole rows instead of `register_rows`, which then stays empty.
-    words: Option<Box<register_words::WordState>>,
-    /// The run's register format: under
-    /// [`RegisterFormat::InRow`](super::register::RegisterFormat::InRow)
-    /// every register access that reaches a bucket is a residual register row (word
-    /// instructions', the chips', HALT's and keep-alives), whatever its step.
-    registers: super::register::RegisterFormat,
     /// The first access no table takes, returned by the walk as an error
     /// ([`Self::refusal`]) instead of a wrapped row.
     refused: Option<String>,
@@ -1812,16 +1803,8 @@ impl MemwBuckets {
     fn with_register_capacity(n: usize) -> Self {
         Self {
             register_rows: Vec::with_capacity(n),
-            words: None,
-            registers: super::register::RegisterFormat::InRow,
             refused: None,
         }
-    }
-
-    /// Whether register accesses are residual register rows (the in-row register format).
-    #[inline]
-    fn in_row(&self) -> bool {
-        self.registers == super::register::RegisterFormat::InRow
     }
 
     /// A register access's residual register row, or the refusal kept for the walk (an
@@ -1857,15 +1840,9 @@ impl MemwBuckets {
         }
     }
 
-    /// Words mode from here: `capacity` words, the window `window`.
-    fn set_words(&mut self, window: register_words::WordWindow, capacity: usize) {
-        self.register_rows = Vec::new();
-        self.words = Some(Box::new(register_words::WordState::new(window, capacity)));
-    }
-
-    /// The register rows made, in either form.
+    /// The register rows made.
     fn register_len(&self) -> usize {
-        self.register_rows.len() + self.words.as_ref().map_or(0, |w| w.words.len())
+        self.register_rows.len()
     }
 
     fn heap_bytes(&self) -> usize {
@@ -1874,13 +1851,8 @@ impl MemwBuckets {
 
     #[inline]
     fn push(&mut self, op: MemwOperation) {
-        if op.is_register && self.in_row() {
+        if op.is_register {
             self.push_residual(&op);
-        } else if is_register_op(&op) {
-            match self.words.as_deref_mut() {
-                Some(words) => words.push(RegRow::from_memw(&op)),
-                None => self.register_rows.push(RegRow::from_memw(&op)),
-            }
         } else {
             self.refused.get_or_insert(format!(
                 "the word memory format takes no MEMW access {op:?}: MEMW and MEMW_A are retired"
@@ -1899,14 +1871,8 @@ impl MemwBuckets {
 trait MemwSink {
     fn push_op(&mut self, op: MemwOperation);
 
-    /// Fast path for a 2-word register access (M1/M3/M5 and precompile register I/O).
-    ///
-    /// The caller passes the compact, pre-decomposed fields. The sink decides routing
-    /// (via the same predicate as `is_register_op`): if the timestamp delta admits the
-    /// op into MEMW_R it fills a compact [`RegRow`] DIRECTLY — no `MemwOperation` is
-    /// built. Only on the (rare) fallback (delta out of IS_HALF range, or upper-limb
-    /// mismatch) does it build the `MemwOperation` (via [`build_reg_fallback`]) and
-    /// route it to the aligned/general bucket exactly as before.
+    /// A 2-word register access (M1/M3/M5 and precompile register I/O), its fields
+    /// pre-decomposed: the walk's sink makes it a residual register row.
     ///
     /// `reg_addr` is `2 * reg_index`; `val`/`old` are the two 32-bit halves of the new
     /// and previous register words; `old_ts` is the (shared) old_timestamp of both words.
@@ -1948,36 +1914,15 @@ impl MemwSink for MemwBuckets {
         old_ts: u64,
         is_read: bool,
     ) {
-        // Under the in-row register format every such access is a residual register row.
-        if self.in_row() {
-            self.push_residual(&build_reg_fallback(
-                reg_addr, val, old, timestamp, old_ts, is_read,
-            ));
-            return;
-        }
-        // Mirror `is_register_op` for a width-2 register access whose two words share
-        // `old_ts` (always true here by construction). If it passes, fill a RegRow
-        // directly; otherwise the access is refused ([`MemwBuckets::push`]).
-        if reg_ts_delta_in_range(timestamp, old_ts) {
-            let row = RegRow::new(
-                reg_addr, timestamp, val[0], val[1], old[0], old[1], old_ts, is_read,
-            );
-            match self.words.as_deref_mut() {
-                Some(words) => words.push(row),
-                None => self.register_rows.push(row),
-            }
-        } else {
-            let op = build_reg_fallback(reg_addr, val, old, timestamp, old_ts, is_read);
-            debug_assert!(!is_register_op(&op), "reg fallback must not be MEMW_R");
-            self.push(op);
-        }
+        // Every such access is a residual register row.
+        self.push_residual(&build_reg_fallback(
+            reg_addr, val, old, timestamp, old_ts, is_read,
+        ));
     }
 }
 
-/// Materialize the aligned/general `MemwOperation` for a register access that does
-/// NOT fit the MEMW_R fast path. Register values pack as `[lo, hi, 0, …]` (see
-/// [`pack_register_value`]) and both words share `old_ts`, so this rebuilds exactly
-/// the op the fast-path callers would otherwise have routed to the buckets.
+/// The `MemwOperation` of a register access. Register values pack as `[lo, hi, 0, …]`
+/// (see [`pack_register_value`]) and both words share `old_ts`.
 fn build_reg_fallback(
     reg_addr: u64,
     val: [u32; 2],
@@ -2106,9 +2051,8 @@ pub(crate) struct WalkOutputs {
     cpu32_ops: Vec<cpu32::Cpu32Operation>,
     ecdas_ops: Vec<ecdas::EcdasOperation>,
     ecrec_ops: Vec<ecrec::EcrecOperation>,
-    /// Under the in-row register format, one record a CPU op (its register
-    /// slots' previous timestamps and `rd`'s old value), in the ops' order;
-    /// empty otherwise.
+    /// One record a CPU op (its register slots' previous timestamps and `rd`'s
+    /// old value), in the ops' order.
     cpu_side: Vec<super::cpu::CpuSide>,
     /// Every CPU load and store as its word table's row, in the ops' order.
     word_rows: WordRows,
@@ -2382,15 +2326,6 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
         field_call_counts,
         bn254_counts,
     } = out;
-    // The word memory format retires MEMW and MEMW_A, which take the register
-    // accesses MEMW_R cannot under the 32-bit token format: it needs the
-    // in-row register format, where every other register access is a residual
-    // register row.
-    if !memw.in_row() {
-        return Err(Error::Prover(
-            "the word memory format needs the in-row register format".to_string(),
-        ));
-    }
     // This call's COPY_W rows start here; earlier calls' are already in the
     // list.
     let copy_w_before = word_rows.copy.len();
@@ -3694,8 +3629,7 @@ impl LookupSink for bitwise::BitwiseHistogram {
     }
 }
 
-/// A non-word CPU row's register accesses under the in-row register format
-/// (`tables::register::RegisterFormat::InRow`): the row checks them itself, so
+/// A non-word CPU row's register accesses: the row checks them itself, so
 /// they make no MEMW op. Returns the row's [`super::cpu::CpuSide`]; a slot
 /// whose register was last accessed more than [`IN_ROW_MAX_STEP`] ago gets a
 /// keep-alive first, a residual register row moving the register's token, value unchanged,
@@ -4076,48 +4010,6 @@ fn p4_slice_len(source: P4Source, mul_chunk: usize, dvrm_chunk: usize) -> usize 
             1 << 20
         }
     }
-}
-
-// =============================================================================
-// Routing predicates (MEMW_R register fast path)
-// =============================================================================
-
-/// An operation routes to MEMW_R if:
-/// 1. It's a 2-word register access (is_register = true, width = 2)
-/// 2. Both words share the same old_timestamp (atomic register write)
-/// 3. timestamp[1] == old_timestamp[1] (upper limbs match)
-/// 4. timestamp[0] > old_timestamp[0] (lower limb ordering)
-/// 5. timestamp[0] - old_timestamp[0] <= 0x10000 (delta fits in IS_HALF range [1, 2^16])
-///
-/// Width-1 register ops stay in MEMW, which has
-/// dynamic write flags. MEMW_R hardcodes write2=1.
-pub(crate) fn is_register_op(op: &MemwOperation) -> bool {
-    if !op.is_register || op.width != 2 {
-        return false;
-    }
-    // Both words must share old_timestamp (atomic register write assumption)
-    if op.old_timestamp[0] != op.old_timestamp[1] {
-        return false;
-    }
-    reg_ts_delta_in_range(op.timestamp, op.old_timestamp[0])
-}
-
-/// The timestamp-delta admission test for MEMW_R (conditions 3-5 of `is_register_op`),
-/// factored out so the direct fast path (`push_reg_access`) and the `MemwOperation`
-/// classifier (`is_register_op`) share EXACTLY the same routing logic:
-/// - `ts_hi == old_ts_hi` (upper limbs match)
-/// - `ts_lo > old_ts_lo` (lower-limb ordering)
-/// - `ts_lo - old_ts_lo <= 2^16` (delta fits the IS_HALF range [1, 2^16])
-///
-/// The fast path only calls this for width-2 register accesses whose two words share
-/// `old_ts` by construction, so conditions 1-2 of `is_register_op` always hold there.
-#[inline]
-fn reg_ts_delta_in_range(timestamp: u64, old_ts: u64) -> bool {
-    let ts_lo = timestamp & 0xFFFF_FFFF;
-    let old_ts_lo = old_ts & 0xFFFF_FFFF;
-    let ts_hi = timestamp >> 32;
-    let old_ts_hi = old_ts >> 32;
-    ts_hi == old_ts_hi && ts_lo > old_ts_lo && (ts_lo - old_ts_lo) <= 0x10000
 }
 
 // =============================================================================
@@ -6182,7 +6074,7 @@ pub struct Traces {
 /// concatenated ([`blocks`]); a whole-run build's are one block each.
 struct CollectedOps {
     cpu_ops: Vec<CpuOperation>,
-    /// One a CPU op under the in-row register format; empty otherwise.
+    /// One a CPU op, in the ops' order.
     cpu_side: Vec<super::cpu::CpuSide>,
     /// Direct-fill MEMW_R rows (register fast path).
     memw_register_rows: Vec<RegRow>,
@@ -6372,15 +6264,6 @@ pub struct StreamSkip {
     /// block format's): the table's columns and the lookups BITWISE counts of
     /// it follow it. The default is today's table.
     pub ecdas_form: ecdas::EcdasForm,
-    /// How register accesses are checked ([`RegisterFormat`], the block
-    /// format's): under [`RegisterFormat::InRow`] the walk makes no MEMW op for
-    /// a CPU row's own register accesses (it writes the row's side record) and
-    /// every other register access is a residual register row; the finish builds REGISTER a
-    /// register a row. The default is the in-row format.
-    ///
-    /// [`RegisterFormat`]: super::register::RegisterFormat
-    /// [`RegisterFormat::InRow`]: super::register::RegisterFormat::InRow
-    pub register_format: super::register::RegisterFormat,
     /// The six CPU word families and MEMW_W are
     /// cut into chunks as the walk fills them
     /// ([`windowed::WindowedTraceBuilder::stream_word_tables`]); `false` (the
@@ -7983,14 +7866,14 @@ impl Traces {
     /// `main_area` — for apples-to-apples comparison with other zkVMs.
     ///
     /// Preprocessed columns (committed in a separate PCS round during setup, not at
-    /// proving time) are excluded: BITWISE (11), DECODE (5), REGISTER (4), PAGE_W
+    /// proving time) are excluded: BITWISE (11), DECODE (5), REGISTER (6), PAGE_W
     /// (5), CPU (1, `TIMESTAMP`).
     pub fn total_field_elements(&self) -> u64 {
         use super::bitwise::NUM_PRECOMPUTED_COLS as BITWISE_PRECOMPUTED;
         use super::bitwise::cols::NUM_COLUMNS as BITWISE_COLS;
         use super::branch::cols::NUM_COLUMNS as BRANCH_COLS;
         use super::bytewise::cols::NUM_COLUMNS as BYTEWISE_COLS;
-        use super::cpu::cols::NUM_COLUMNS as CPU_COLS;
+        use super::cpu::inrow_cols::NUM_COLUMNS_INROW as CPU_COLS;
         use super::cpu32::cols::NUM_COLUMNS as CPU32_COLS;
         use super::decode::NUM_PRECOMPUTED_COLS as DECODE_PRECOMPUTED;
         use super::decode::cols::NUM_COLUMNS as DECODE_COLS;
@@ -8002,12 +7885,12 @@ impl Traces {
         use super::keccak_rnd::cols::NUM_COLUMNS as KECCAK_RND_COLS;
         use super::keccak_w::cols::NUM_COLUMNS as KECCAK_COLS;
         use super::lt::cols::NUM_COLUMNS as LT_COLS;
-        use super::memw_register::cols::NUM_COLUMNS as MEMW_R_COLS;
         use super::mul::cols::NUM_COLUMNS as MUL_COLS;
         use super::page_w::NUM_PREPROCESSED_COLS as PAGE_PREPROCESSED;
         use super::page_w::cols::NUM_COLUMNS as PAGE_COLS;
-        use super::register::NUM_PREPROCESSED_COLS as REGISTER_PREPROCESSED;
-        use super::register::cols::NUM_COLUMNS as REGISTER_COLS;
+        use super::register::inrow::NUM_PREPROCESSED_COLS as REGISTER_PREPROCESSED;
+        use super::register::inrow::cols::NUM_COLUMNS as REGISTER_COLS;
+        use super::register_residual::cols::NUM_COLUMNS as MEMW_R_COLS;
         use super::shift::cols::NUM_COLUMNS as SHIFT_COLS;
 
         let Traces {
@@ -9080,12 +8963,10 @@ mod ecrec_ops_tests {
         let cpu_ops =
             super::collect_cpu_ops_from(&logs, &artifacts.decode, 0).expect("the CPU ops");
         let (before, ecall) = cpu_ops.split_at(cpu_ops.len() - 1);
-        let format = crate::block_whir::BlockFormat::production();
         let walk = |ops: &[CpuOperation],
                     memory_state: &mut MemoryState,
                     register_state: &mut RegisterState| {
             let mut out = super::WalkOutputs::with_capacity(ops.len());
-            out.memw.registers = format.registers;
             super::collect_ops_from_cpu_into(
                 ops,
                 &artifacts.decode,

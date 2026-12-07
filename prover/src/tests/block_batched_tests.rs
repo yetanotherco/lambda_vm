@@ -31,7 +31,6 @@ fn one_group(argue: ArgueFormat) -> BlockFormat {
 
         leaf_query: crate::lfm::whir_chain::LeafQuery::V1,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Full,
-        registers: crate::tables::register::RegisterFormat::InRow,
         ecdas: crate::tables::ecdas::EcdasForm::Bytes,
         page_run_log2: 0,
     }
@@ -53,7 +52,6 @@ fn many_groups(argue: ArgueFormat) -> BlockFormat {
 
         leaf_query: crate::lfm::whir_chain::LeafQuery::V1,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Full,
-        registers: crate::tables::register::RegisterFormat::InRow,
         ecdas: crate::tables::ecdas::EcdasForm::Bytes,
         page_run_log2: 0,
     }
@@ -671,7 +669,6 @@ fn the_card_argues_the_hosts_bytes() {
 
         leaf_query: crate::lfm::whir_chain::LeafQuery::V1,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Full,
-        registers: crate::tables::register::RegisterFormat::InRow,
         ecdas: crate::tables::ecdas::EcdasForm::Bytes,
         page_run_log2: 0,
     };

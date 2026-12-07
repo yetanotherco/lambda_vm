@@ -62,7 +62,6 @@ fn windowed_finish(
         .expect("the run")
         .logs;
     let mut builder = WindowedTraceBuilder::new(&program, &[], &MaxRowsConfig::small())
-        .and_then(|b| b.register_format(format.registers))
         .map(|b| b.keccak_rnd_form(format.keccak_rnd))
         .map(|b| b.ecdas_form(format.ecdas))
         .and_then(|b| b.page_run_log2(format.page_run_log2))

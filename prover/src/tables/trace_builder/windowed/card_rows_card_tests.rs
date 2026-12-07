@@ -43,7 +43,6 @@ impl Reset {
 
 impl Drop for Reset {
     fn drop(&mut self) {
-        card_rows::FAULT_REGISTERS.store(0, std::sync::atomic::Ordering::Relaxed);
         card_rows::set_mode_override(None);
         card_rows::end();
     }

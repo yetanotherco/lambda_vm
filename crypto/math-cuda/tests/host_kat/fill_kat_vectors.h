@@ -9,55 +9,6 @@
 #pragma once
 #include <cstdint>
 
-// MEMW_R: 13 rows, then zero rows to 16.
-inline constexpr uint64_t KAT_MEMW_R_N = 13;
-inline constexpr uint64_t KAT_MEMW_R_HEIGHT = 16;
-inline const RegRowC KAT_MEMW_R_ROWS[KAT_MEMW_R_N] = {
-    {634543647ull, 3275349215u, 129944420u, 215479676u, 2406529433u, 634519699u, 3, 1, 0},
-    {12619125296ull, 2868119902u, 2385902209u, 2212915922u, 2313682349u, 4029151156u, 93, 1, 0},
-    {1209625953ull, 3950022460u, 3223135919u, 3087992781u, 39700391u, 1209619787u, 227, 1, 0},
-    {8339747195ull, 578205858u, 3892543858u, 3604565851u, 566881254u, 4044731010u, 99, 1, 0},
-    {4991810409ull, 3600250396u, 1792327763u, 2619281666u, 3007122281u, 696803863u, 194, 1, 0},
-    {3977431703ull, 3271503573u, 3797432940u, 3303276053u, 1418444600u, 3977421190u, 204, 1, 0},
-    {12892639480ull, 2399297619u, 2856663987u, 1941055731u, 3994242571u, 7695437u, 173, 1, 0},
-    {9805258060ull, 1767392942u, 2598999003u, 2272726162u, 1445679030u, 1215311095u, 208, 1, 0},
-    {6188540510ull, 1022701490u, 250911734u, 2707595402u, 2727821415u, 1893511672u, 139, 0, 0},
-    {11187809324ull, 590819500u, 113990439u, 617484667u, 2156506046u, 2597833583u, 42, 0, 0},
-    {15122480225ull, 2791337564u, 3240115697u, 1202437322u, 931346773u, 2237568483u, 31, 1, 0},
-    {4289463752ull, 1811008214u, 2186692200u, 1812759666u, 728207178u, 4289452249u, 54, 1, 0},
-    {6373477900ull, 2117900341u, 3552637126u, 339731000u, 1990560270u, 2078475868u, 191, 0, 0},
-};
-// Column-major: column c's rows from c * KAT_MEMW_R_HEIGHT.
-inline const uint64_t KAT_MEMW_R_WORDS[] = {
-    3ull, 93ull, 227ull, 99ull, 194ull, 204ull,
-    173ull, 208ull, 139ull, 42ull, 31ull, 54ull,
-    191ull, 0ull, 0ull, 0ull, 634543647ull, 4029190704ull,
-    1209625953ull, 4044779899ull, 696843113ull, 3977431703ull, 7737592ull, 1215323468ull,
-    1893573214ull, 2597874732ull, 2237578337ull, 4289463752ull, 2078510604ull, 0ull,
-    0ull, 0ull, 0ull, 2ull, 0ull, 1ull,
-    1ull, 0ull, 3ull, 2ull, 1ull, 2ull,
-    3ull, 0ull, 1ull, 0ull, 0ull, 0ull,
-    3275349215ull, 2868119902ull, 3950022460ull, 578205858ull, 3600250396ull, 3271503573ull,
-    2399297619ull, 1767392942ull, 1022701490ull, 590819500ull, 2791337564ull, 1811008214ull,
-    2117900341ull, 0ull, 0ull, 0ull, 129944420ull, 2385902209ull,
-    3223135919ull, 3892543858ull, 1792327763ull, 3797432940ull, 2856663987ull, 2598999003ull,
-    250911734ull, 113990439ull, 3240115697ull, 2186692200ull, 3552637126ull, 0ull,
-    0ull, 0ull, 215479676ull, 2212915922ull, 3087992781ull, 3604565851ull,
-    2619281666ull, 3303276053ull, 1941055731ull, 2272726162ull, 2707595402ull, 617484667ull,
-    1202437322ull, 1812759666ull, 339731000ull, 0ull, 0ull, 0ull,
-    2406529433ull, 2313682349ull, 39700391ull, 566881254ull, 3007122281ull, 1418444600ull,
-    3994242571ull, 1445679030ull, 2727821415ull, 2156506046ull, 931346773ull, 728207178ull,
-    1990560270ull, 0ull, 0ull, 0ull, 634519699ull, 4029151156ull,
-    1209619787ull, 4044731010ull, 696803863ull, 3977421190ull, 7695437ull, 1215311095ull,
-    1893511672ull, 2597833583ull, 2237568483ull, 4289452249ull, 2078475868ull, 0ull,
-    0ull, 0ull, 1ull, 1ull, 1ull, 1ull,
-    1ull, 1ull, 1ull, 1ull, 0ull, 0ull,
-    1ull, 1ull, 0ull, 0ull, 0ull, 0ull,
-    0ull, 0ull, 0ull, 0ull, 0ull, 0ull,
-    0ull, 0ull, 1ull, 1ull, 0ull, 0ull,
-    1ull, 0ull, 0ull, 0ull,
-};
-
 // SHIFT: 123 ops (every direction, signedness and width at each edge amount),
 // then padding rows (ZBS 1) to 128.
 inline constexpr uint64_t KAT_SHIFT_N = 123;
@@ -1082,7 +1033,7 @@ inline const uint64_t KAT_CPU_WORDS[] = {
     0ull, 0ull,
 };
 
-// CPU under the in-row register format: the same logs, a side record each (a slot
+// CPU with side records: the same logs, a side record each (a slot
 // word random, zero or 2^32 - 1), in five more columns; the padding rows' zero.
 inline const CpuSideC KAT_CPU_SIDES[KAT_CPU_N] = {
     {{0u, 430341174u, 3341753642u}, {3637383203u, 4294967295u}},

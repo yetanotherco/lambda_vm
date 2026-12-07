@@ -168,7 +168,6 @@ fn small_format() -> BlockFormat {
 
         leaf_query: crate::lfm::whir_chain::LeafQuery::V1,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Full,
-        registers: crate::tables::register::RegisterFormat::InRow,
         ecdas: crate::tables::ecdas::EcdasForm::Bytes,
         page_run_log2: 0,
     }
@@ -360,11 +359,6 @@ fn the_pinned_presets_hold_under_an_environment_off_the_default() {
         pinned.format.ecdas,
         crate::tables::ecdas::EcdasForm::Halves,
         "the verifier's ECDAS form is its named constant, not the environment's"
-    );
-    assert_eq!(
-        pinned.format.registers,
-        crate::tables::register::RegisterFormat::InRow,
-        "the verifier's register format is its named constant, not the environment's"
     );
     assert_eq!(
         pinned.format.page_run_log2,
@@ -729,13 +723,12 @@ fn median_statement(
         is_wh: 0,
         ecrec: 0,
     };
-    let in_row = format.registers == crate::tables::register::RegisterFormat::InRow;
     let runs_of = |kind: &str| -> &[(usize, usize)] {
         let runs = MEDIAN_MIX
             .iter()
             .find(|(k, _)| *k == kind)
             .map_or(&[][..], |(_, runs)| *runs);
-        if in_row && kind == "MEMW_R" {
+        if kind == "MEMW_R" {
             MEDIAN_RESIDUAL
         } else if matches!(kind, "ECSM" | "HINT") {
             &[]
@@ -787,11 +780,6 @@ fn median_statement(
         true,
         crate::test_utils::halted_register_commitment(opts, &elf, &[]).preprocessed(),
     );
-    if in_row {
-        let inputs = crate::BlockAirInputs::new(opts, &elf, vec![4; counts.cpu], &[])
-            .expect("the block's inputs");
-        airs.swap_in_row_registers(opts, &inputs);
-    }
     if format.ecdas != crate::tables::ecdas::EcdasForm::Bytes {
         airs.ecdases = (0..airs.ecdases.len())
             .map(|i| {

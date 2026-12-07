@@ -22,7 +22,6 @@ use super::{
 use crate::tables::MaxRowsConfig;
 use crate::tables::bitwise::BitwiseHistogram;
 use crate::tables::decode::DecodeTable;
-use crate::tables::register::RegisterFormat;
 use crate::tables::trace_builder::Traces;
 use crate::tests::windowed_builder_tests::{run, same_traces};
 
@@ -85,7 +84,6 @@ pub(super) fn counted(counts: &WalkCounts) -> (BitwiseHistogram, Vec<u64>) {
 #[allow(clippy::too_many_arguments)]
 fn walked(
     decode: &DecodeTable,
-    format: RegisterFormat,
     batch: usize,
     (light, route): (bool, bool),
     counts: &mut WalkCounts,
@@ -106,7 +104,6 @@ fn walked(
     };
     let walked = walk_window(
         decode,
-        format,
         false,
         batch,
         false.into(),
@@ -119,7 +116,6 @@ fn walked(
         &mut registers,
         first,
         &mut super::LogSource::Logs(logs),
-        None,
     )
     .expect("the walk");
     let refused = record.take_missing();
@@ -151,15 +147,8 @@ pub(super) fn lists(w: &WalkedWindow) -> [(&'static str, String); 11] {
 /// route as today's accumulator routes. Over the run, the counts at level 1
 /// must be today's walk's, at level 2 today's with the routing's lookups of
 /// the CPU ops. Returns the windows compared.
-fn light_is_todays(
-    name: &str,
-    program: &Elf,
-    input: &[u8],
-    window: usize,
-    batch: usize,
-    format: RegisterFormat,
-) -> usize {
-    light_is_todays_under(name, program, input, (window, batch), format)
+fn light_is_todays(name: &str, program: &Elf, input: &[u8], window: usize, batch: usize) -> usize {
+    light_is_todays_under(name, program, input, (window, batch))
 }
 
 /// [`light_is_todays`] over `(window, batch)`: the run's history is the word
@@ -169,7 +158,6 @@ fn light_is_todays_under(
     program: &Elf,
     input: &[u8],
     (window, batch): (usize, usize),
-    format: RegisterFormat,
 ) -> usize {
     let max_rows = MaxRowsConfig::small();
     let builder = WindowedTraceBuilder::new(program, input, &max_rows).expect("the builder");
@@ -190,13 +178,12 @@ fn light_is_todays_under(
         if logs.last().is_some_and(|l| l.next_pc == 0) {
             break;
         }
-        let what = format!("{name}/{window}/{batch}/{format:?} window {k}");
+        let what = format!("{name}/{window}/{batch} window {k}");
         let history = Arc::new(history);
         let mut walks = Vec::with_capacity(3);
         for (i, level) in levels.into_iter().enumerate() {
             walks.push(walked(
                 &decode,
-                format,
                 batch,
                 level,
                 &mut counts[i],
@@ -247,7 +234,7 @@ fn light_is_todays_under(
     with_routing.merge(&today);
     with_routing.merge(&cpu_lookups);
     for (level, want) in [(1, &today), (2, &with_routing)] {
-        let what = format!("{name}/{window}/{batch}/{format:?} level {level}");
+        let what = format!("{name}/{window}/{batch} level {level}");
         let (histogram, rows) = counted(&counts[level]);
         assert!(histogram == *want, "{what}: the lookups are not today's");
         assert_eq!(rows, today_rows, "{what}: DECODE's rows");
@@ -265,17 +252,17 @@ mod the_light_walk_emits_today_s_lists {
     #[test]
     #[ignore = "nightly trace-builder equivalence matrix"]
     fn nightly_asm_in_row() {
-        assert_light_asm_walk(RegisterFormat::InRow);
+        assert_light_asm_walk();
     }
 }
 
-fn assert_light_asm_walk(format: RegisterFormat) {
+fn assert_light_asm_walk() {
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     let mut windows = 0;
     for name in PROGRAMS {
         let (program, _) = run(name);
         for (window, batch) in [(1, 2048), (7, 3), (33, 2048), (4096, 5), (4096, 2048)] {
-            windows += light_is_todays(name, &program, &[], window, batch, format);
+            windows += light_is_todays(name, &program, &[], window, batch);
         }
     }
     assert!(windows > 1000, "{windows} windows compared");
@@ -312,8 +299,7 @@ fn the_light_walk_emits_today_s_lists_under_the_word_format() {
     for name in WORD_PROGRAMS.into_iter().chain(["test_ecrec"]) {
         let (program, _) = run(name);
         for (window, batch) in [(1, 2048), (7, 3), (33, 2048), (4096, 5)] {
-            windows +=
-                light_is_todays_under(name, &program, &[], (window, batch), RegisterFormat::InRow);
+            windows += light_is_todays_under(name, &program, &[], (window, batch));
         }
     }
     assert!(windows > 500, "{windows} windows compared");
@@ -363,7 +349,6 @@ fn the_light_walk_refuses_a_word_history_without_the_access() {
     let walk = |history: &Arc<WindowHistory>, level| {
         walked(
             &decode,
-            RegisterFormat::InRow,
             2048,
             level,
             &mut WalkCounts::default(),
@@ -418,7 +403,7 @@ fn unheld(mut chunk: StreamedChunk) -> StreamedChunk {
     chunk
 }
 
-/// The run of `program` by windows of `window` cycles under `format`, walked
+/// The run of `program` by windows of `window` cycles, walked
 /// from the fast engine's history on `walkers` threads at light walk `level`
 /// with the walk's `cuts`, its CPU chunks held as their logs, counted where
 /// made, no CPU list: its traces (every chunk filled on the host) and the
@@ -429,17 +414,8 @@ pub(super) fn built(
     window: usize,
     walkers: usize,
     (level, cuts): (u8, crate::tables::trace_builder::WalkCuts),
-    format: RegisterFormat,
 ) -> (Traces, Vec<(StreamTable, usize)>) {
-    built_with_memory(
-        program,
-        &[],
-        max_rows,
-        window,
-        walkers,
-        (level, cuts),
-        format,
-    )
+    built_with_memory(program, &[], max_rows, window, walkers, (level, cuts))
 }
 
 pub(super) fn built_with_memory(
@@ -449,13 +425,11 @@ pub(super) fn built_with_memory(
     window: usize,
     walkers: usize,
     (level, cuts): (u8, crate::tables::trace_builder::WalkCuts),
-    format: RegisterFormat,
 ) -> (Traces, Vec<(StreamTable, usize)>) {
     let mut builder = WindowedTraceBuilder::new(program, input, max_rows)
-        .and_then(|b| b.register_format(format))
         .and_then(WindowedTraceBuilder::drop_streamed_ops)
         .and_then(WindowedTraceBuilder::stream_word_tables)
-        .and_then(|b| b.card_fill_streamed(always(), true, format != RegisterFormat::InRow))
+        .and_then(|b| b.card_fill_streamed(always(), true))
         .map(|b| b.count_where_made(true).drop_cpu_list(true))
         .and_then(|b| b.light_walk(level))
         .and_then(|b| b.walk_cuts(cuts))
@@ -511,11 +485,7 @@ pub(super) fn built_with_memory(
 /// three, under both register formats, hands its chunks out in today's order
 /// and builds today's tables, row for row: CPU's side records, MEMW_A, LOAD,
 /// BITWISE, DECODE, LT and the routed tables among them.
-fn assert_light_walk_builds_the_same_tables(
-    format: RegisterFormat,
-    window: usize,
-    programs: &[&str],
-) {
+fn assert_light_walk_builds_the_same_tables(window: usize, programs: &[&str]) {
     // Runs `test_ecrec`: the ECREC forgery switch stays off meanwhile.
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     let max_rows = MaxRowsConfig::small();
@@ -523,11 +493,11 @@ fn assert_light_walk_builds_the_same_tables(
     for &name in programs {
         let (program, _) = run(name);
         let none = crate::tables::trace_builder::WalkCuts::default();
-        let (want, want_order) = built(&program, &max_rows, window, 2, (0, none), format);
+        let (want, want_order) = built(&program, &max_rows, window, 2, (0, none));
         chunks += want_order.len();
         for (level, walkers) in [(1, 3), (2, 1), (2, 3)] {
-            let what = format!("{name}/{format:?}/{window}/level {level}/{walkers}");
-            let (got, order) = built(&program, &max_rows, window, walkers, (level, none), format);
+            let what = format!("{name}/{window}/level {level}/{walkers}");
+            let (got, order) = built(&program, &max_rows, window, walkers, (level, none));
             assert_eq!(order, want_order, "{what}: the hand-out");
             same_traces(&want, &got);
         }
@@ -536,20 +506,16 @@ fn assert_light_walk_builds_the_same_tables(
 }
 
 #[test]
-fn the_light_walk_builds_the_same_tables_in_each_register_format() {
-    // The word walk takes the in-row register format alone.
-    let format = RegisterFormat::InRow;
-    assert_light_walk_builds_the_same_tables(format, 7, &["all_instructions_64"]);
+fn the_light_walk_builds_the_same_tables() {
+    assert_light_walk_builds_the_same_tables(7, &["all_instructions_64"]);
 }
 
 #[test]
 #[ignore = "nightly trace-builder equivalence matrix"]
 fn nightly_light_walk_table_matrix() {
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
-    // The word walk takes the in-row register format alone.
-    let format = RegisterFormat::InRow;
     for window in [7, 33, 4096] {
-        assert_light_walk_builds_the_same_tables(format, window, &PROGRAMS);
+        assert_light_walk_builds_the_same_tables(window, &PROGRAMS);
     }
 }
 

@@ -27,7 +27,7 @@ use super::bus_net_tests::{Nets, named, nets_in};
 use super::finish_tests::{run, windowed};
 use crate::tables::MaxRowsConfig;
 use crate::tables::cpu::{self, cols as cpu_cols, inrow_cols};
-use crate::tables::register::{self, RegisterFormat, inrow};
+use crate::tables::register::{self, inrow};
 use crate::tables::register_residual::{self as residual, cols as res};
 use crate::tables::types::{BusId, FE, GoldilocksExtension, GoldilocksField};
 
@@ -40,10 +40,7 @@ const P: u64 = 0xFFFF_FFFF_0000_0001;
 /// The in-row build of `program`'s run: windows of 1000 cycles, the small
 /// chunks (every chunked table split), every table wide.
 pub(crate) fn in_row_build(program: &Elf, logs: &[Log]) -> Traces {
-    windowed(program, logs, &MaxRowsConfig::small(), 1000, &|b| {
-        b.register_format(RegisterFormat::InRow)
-            .expect("before any window")
-    })
+    windowed(program, logs, &MaxRowsConfig::small(), 1000, &|b| b)
 }
 
 fn get(t: &Table, row: usize, col: usize) -> u64 {
@@ -96,7 +93,7 @@ pub(crate) fn recount_is_half(program: &Elf, traces: &mut Traces) -> usize {
             .map(|(t, net)| (t[0], *net))
             .collect()
     };
-    let stale = in_range(&nets_in(program, traces, &|_| None, RegisterFormat::InRow));
+    let stale = in_range(&nets_in(program, traces, &|_| None));
     let col = bitwise::cols::MU_IS_HALF;
     let table = &mut traces.bitwise;
     for &(value, net) in &stale {
@@ -116,7 +113,7 @@ pub(crate) fn recount_is_half(program: &Elf, traces: &mut Traces) -> usize {
             table.main_table.set(row, col, FE::from(count));
         }
     }
-    let left = in_range(&nets_in(program, traces, &|_| None, RegisterFormat::InRow));
+    let left = in_range(&nets_in(program, traces, &|_| None));
     assert!(
         left.is_empty(),
         "no IS_HALF value under 2^16 is left after the recount: {left:?}"
@@ -350,7 +347,7 @@ pub(crate) fn left(
     over: &dyn Fn(&str) -> Option<Vec<BusInteraction>>,
 ) -> Left {
     with_verifier_files(program, traces);
-    Left::of(nets_in(program, traces, over, RegisterFormat::InRow))
+    Left::of(nets_in(program, traces, over))
 }
 
 /// The CPU tables' in-row interactions without slot `k`'s `IS_HALF` check: a
@@ -362,7 +359,7 @@ fn cpu_without_slot_range(traces: &Traces, k: usize) -> Over {
     let halfword = u64::from(BusId::IsHalfword);
     Box::new(move |name: &str| {
         let i: usize = name.strip_prefix("CPU[")?.strip_suffix(']')?.parse().ok()?;
-        let all = cpu::bus_interactions_inrow(bases[i]);
+        let all = cpu::bus_interactions(bases[i]);
         let kept: Vec<BusInteraction> = all
             .iter()
             .filter(|bi| {
@@ -920,7 +917,6 @@ fn every_is_half_sender_of_the_in_row_airs_weighs_a_bit() {
         &traces.table_counts(),
         &inputs,
         crate::block_whir::BlockFormat::production().keccak_rnd,
-        RegisterFormat::InRow,
         crate::block_whir::BlockFormat::production().ecdas,
     );
     let halfword = u64::from(BusId::IsHalfword);
@@ -1237,7 +1233,7 @@ fn two_full_cpu_tables_swapped_are_refused_by_their_timestamp_bases() {
 fn the_pc_chains_end_is_the_verifiers_constants() {
     use crate::tables::halt;
     use stark::lookup::BusValue;
-    let emit = halt::bus_interactions_inrow()
+    let emit = halt::bus_interactions()
         .into_iter()
         .filter(|bi| bi.bus_id == u64::from(BusId::Reg) && !bi.is_sender)
         .collect::<Vec<_>>();

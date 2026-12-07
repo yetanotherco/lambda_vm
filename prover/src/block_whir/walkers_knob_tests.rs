@@ -102,8 +102,8 @@ fn the_card_fill_knob_takes_off_and_on_and_refuses_anything_else() {
     ] {
         assert_eq!(parse_card_fill(value).ok(), Some(want), "{value:?}");
     }
-    // ★ Unset is every family (KECCAK_RND, CPU, MEMW_R and the row
-    // families) with a card, nothing without.
+    // ★ Unset is every family (KECCAK_RND, CPU and the row families) with a
+    // card, nothing without.
     assert_eq!(CardFill::DEFAULT, default);
     assert_eq!(
         CardFill::DEFAULT.rows.any(),
@@ -111,7 +111,7 @@ fn the_card_fill_knob_takes_off_and_on_and_refuses_anything_else() {
         "the row families by default with the card's kernels"
     );
     assert_eq!(none.name(), "off");
-    assert_eq!(every.name(), "keccak_rnd,cpu,memw_r,shift");
+    assert_eq!(every.name(), "keccak_rnd,cpu,shift");
     for value in [
         "1",
         "0",

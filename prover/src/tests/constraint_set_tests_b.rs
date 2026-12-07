@@ -147,16 +147,16 @@ mod eq {
 }
 
 // =============================================================================
-// memw_register.rs
+// register_residual.rs
 // =============================================================================
 
-mod memw_register {
+mod register_residual {
     use super::*;
-    use crate::tables::memw_register::{MemwRegisterConstraints, cols};
+    use crate::tables::register_residual::{ResidualConstraints, cols};
 
     #[test]
-    fn memw_register_constraint_set_folder_capture_agree() {
-        check_table("memw_register", &MemwRegisterConstraints, cols::NUM_COLUMNS);
+    fn register_residual_constraint_set_folder_capture_agree() {
+        check_table("register_residual", &ResidualConstraints, cols::NUM_COLUMNS);
     }
 }
 

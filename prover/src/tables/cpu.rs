@@ -298,8 +298,7 @@ pub mod cols {
     pub const RES: [usize; 4] = [RES_0, RES_1, RES_2, RES_3];
 }
 
-/// The columns the in-row register format
-/// (`tables::register::RegisterFormat::InRow`) adds after
+/// The columns the CPU row's register tokens add after
 /// [`cols::NUM_COLUMNS`]: each register slot's previous timestamp and `rd`'s
 /// old value. The token match and the step's range check pin them; no
 /// constraint reads them.
@@ -778,45 +777,7 @@ fn local_timestamp(row: usize) -> u64 {
     TIMESTAMP_STRIDE * (row as u64 + 1)
 }
 
-/// Generates the CPU trace table from a list of operations, each read with
-/// its entry of `decode`.
-///
-/// Each operation becomes one row; the table is padded to the next power of 2.
-pub fn generate_cpu_trace(
-    operations: &[CpuOperation],
-    decode: &DecodeTable,
-) -> TraceTable<GoldilocksField, GoldilocksExtension> {
-    generate_cpu_trace_as(operations, decode, TraceForm::Wide)
-}
-
-/// [`generate_cpu_trace`] in `form` (`tables::gpack`).
-pub fn generate_cpu_trace_as(
-    operations: &[CpuOperation],
-    decode: &DecodeTable,
-    form: TraceForm,
-) -> TraceTable<GoldilocksField, GoldilocksExtension> {
-    generate_cpu_trace_segments_as(&[operations], decode, form)
-}
-
-/// The widths CPU traces needed so far in this process (`tables::gpack`).
-pub(crate) static WIDTHS: WidthHint = WidthHint::new();
-
-/// [`generate_cpu_trace_as`] over `segments`, the operations one after
-/// another: a chunk handed out as the window parts it lies in.
-pub(crate) fn generate_cpu_trace_segments_as(
-    segments: &[&[CpuOperation]],
-    decode: &DecodeTable,
-    form: TraceForm,
-) -> TraceTable<GoldilocksField, GoldilocksExtension> {
-    let n: usize = segments.iter().map(|s| s.len()).sum();
-    let num_rows = n.next_power_of_two().max(4);
-    generate_main!(form, &WIDTHS, num_rows, cols::NUM_COLUMNS, |t| {
-        fill_cpu_rows(t, segments, decode, num_rows)
-    })
-}
-
-/// A CPU row's register slots under the in-row register format
-/// (`tables::register::RegisterFormat::InRow`): the previous timestamp of
+/// A CPU row's register slots: the previous timestamp of
 /// each of `rs1`, `rs2`, `rd` (0 for a slot the row does not use; after a
 /// keep-alive, the keep-alive's) and `rd`'s old value, low word then high
 /// word. The walk writes one a CPU op, in the ops' order; they fill
@@ -828,10 +789,12 @@ pub(crate) use multilinear::records::CpuSide;
 /// The widths in-row CPU traces needed so far in this process.
 pub(crate) static WIDTHS_INROW: WidthHint = WidthHint::new();
 
-/// [`generate_cpu_trace_segments_as`] under the in-row register format: the
-/// same rows at [`inrow_cols::NUM_COLUMNS_INROW`] columns, `sides` (one a CPU
-/// op, in the same pieces' order) filling the five slot columns; padding rows
-/// leave them zero.
+/// The CPU trace of `segments`, the operations one after another (a chunk
+/// handed out as the window parts it lies in), each read with its entry of
+/// `decode`, in `form` (`tables::gpack`): one row an operation, padded to the
+/// next power of two (at least 4), at [`inrow_cols::NUM_COLUMNS_INROW`]
+/// columns, `sides` (one a CPU op, in the same pieces' order) filling the five
+/// slot columns; padding rows leave them zero.
 pub(crate) fn generate_cpu_trace_inrow_segments_as(
     segments: &[&[CpuOperation]],
     sides: &[&[CpuSide]],
@@ -1054,26 +1017,23 @@ fn timestamp_slot(ts_base: u64, offset: i64) -> BusValue {
     BusValue::linear(timestamp_terms(ts_base, offset))
 }
 
-/// The CPU row under the in-row register format
-/// (`tables::register::RegisterFormat::InRow`), 24 interactions:
-/// [`bus_interactions`]' 13 that are not register or PC tokens (DECODE, ALU,
+/// The CPU row's 24 interactions: [`shared_interactions`]' 13 (DECODE, ALU,
 /// CPU32, MEMORY, BRANCH, the three ARE_BYTES, the four IS_HALF on `res`,
 /// ECALL), then, on [`BusId::Reg`], for each register slot (`rs1` at `ts`,
 /// `rs2` at `ts + 1`, `rd` at `ts + 2`, each on its read or write flag): consume
 /// `(reg, prev, old)`, produce `(reg, ts + k, new)` and range-check the step,
 /// `IS_HALF[ts + k − prev − 1]`; and the PC as one token, consumed at
-/// `ts − 3 + 3·pc_double_read` and produced at `ts + 1`. A read's old value is
+/// `ts − 3 + 3·pc_double_read` and produced at `ts + 1` (padding rows too: they
+/// carry PC = 1 and chain their timestamps, and HALT bridges the last real
+/// write to the padding chain). A read's old value is
 /// its new one; `rd`'s old value is [`inrow_cols::OLD_RD_0`]. A token is
 /// `(register, timestamp, value_lo, value_hi)`.
 ///
 /// `rs1 = x255` (AUIPC, JAL) reads the PC's token through slot 1 at `ts`, which
 /// is where `pc_double_read` moves the PC's own consume.
-pub fn bus_interactions_inrow(ts_base: u64) -> Vec<BusInteraction> {
+pub fn bus_interactions(ts_base: u64) -> Vec<BusInteraction> {
     use inrow_cols::*;
-    let mut interactions: Vec<BusInteraction> = bus_interactions(ts_base)
-        .into_iter()
-        .filter(|i| i.bus_id != BusId::Memw as u64 && i.bus_id != BusId::Memory as u64)
-        .collect();
+    let mut interactions = shared_interactions(ts_base);
     debug_assert_eq!(interactions.len(), 13);
     let column = |c: usize| BusValue::Packed {
         start_column: c,
@@ -1163,9 +1123,10 @@ pub fn bus_interactions_inrow(ts_base: u64) -> Vec<BusInteraction> {
     interactions
 }
 
-/// Returns the bus interactions for a CPU table whose timestamps start at
-/// `ts_base` (`4·S_k` for table `k`, see [`timestamp_bases`]).
-pub fn bus_interactions(ts_base: u64) -> Vec<BusInteraction> {
+/// The interactions every CPU row sends besides its register tokens
+/// ([`bus_interactions`]), for a CPU table whose timestamps start at `ts_base`
+/// (`4·S_k` for table `k`, see [`timestamp_bases`]).
+fn shared_interactions(ts_base: u64) -> Vec<BusInteraction> {
     use super::types::packed_decode_shrunk as pd;
 
     let mut interactions = Vec::with_capacity(24);
@@ -1251,57 +1212,6 @@ pub fn bus_interactions(ts_base: u64) -> Vec<BusInteraction> {
     ));
 
     // -------------------------------------------------------------------------
-    // Register reads/writes via MEMW (24-element read, 16-element write).
-    // rv1/rv2/rvd are DWordWL, so the value words are emitted directly.
-    // -------------------------------------------------------------------------
-    interactions.push(memw_register_read(
-        cols::READ_REGISTER1,
-        cols::RS1,
-        cols::RV1_0,
-        cols::RV1_1,
-        timestamp_slot(ts_base, 0),
-    ));
-    interactions.push(memw_register_read(
-        cols::READ_REGISTER2,
-        cols::RS2,
-        cols::RV2_0,
-        cols::RV2_1,
-        timestamp_slot(ts_base, 1),
-    ));
-    // Register write of rvd at timestamp+2 (16 elements, no `old`).
-    interactions.push(BusInteraction::sender(
-        BusId::Memw,
-        Multiplicity::Column(cols::WRITE_REGISTER),
-        vec![
-            BusValue::constant(1), // is_register
-            BusValue::linear(vec![LinearTerm::Column {
-                coefficient: 2,
-                column: cols::RD,
-            }]), // base_address[0] = 2*rd
-            BusValue::constant(0), // base_address[1]
-            BusValue::Packed {
-                start_column: cols::RVD_0,
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::RVD_1,
-                packing: Packing::Direct,
-            },
-            BusValue::constant(0),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            timestamp_slot(ts_base, 2),
-            BusValue::constant(0),
-            BusValue::constant(1), // write2 (register access = 2 words)
-            BusValue::constant(0),
-            BusValue::constant(0),
-        ],
-    ));
-
-    // -------------------------------------------------------------------------
     // MEMORY: high-level LOAD/STORE dispatch (mult = MEMORY).
     // MEMORY[timestamp, cast(res, WL) = address, rv2, mem_flags] -> rvd.
     // -------------------------------------------------------------------------
@@ -1326,68 +1236,6 @@ pub fn bus_interactions(ts_base: u64) -> Vec<BusInteraction> {
             }, // loaded value (output)
         ],
     ));
-
-    // -------------------------------------------------------------------------
-    // Inline PC memory tokens (mult = 1, per spec): read PC at the coordinated
-    // previous timestamp, write next_pc at timestamp+1. x255 lives at addresses
-    // 510/511. Padding rows participate too (they carry PC=1 and chain their
-    // timestamps); the HALT chip's consume_pc/emit_pc bridges the last real write
-    // to the padding chain.
-    //
-    // The timestamp is preprocessed, so `timestamp - 3` never underflows (the
-    // first row of an epoch reads the REGISTER init token at 1) and
-    // `pc_double_read` needs no constraint beyond IS_BIT (spec `cpu.typ`): with
-    // it set, the read lands on this row's own `rs1 = x255` read at `timestamp`,
-    // and nothing else writes x255 there.
-    // -------------------------------------------------------------------------
-    let pc_mult = Multiplicity::One;
-    // prev_ts = ts_base + timestamp - 3*(1 - pc_double_read)
-    let mut prev_ts_terms = timestamp_terms(ts_base, -3);
-    prev_ts_terms.push(LinearTerm::Column {
-        coefficient: 3,
-        column: cols::PC_DOUBLE_READ,
-    });
-    let prev_ts = BusValue::linear(prev_ts_terms);
-    for i in 0..2u64 {
-        let pc_col = if i == 0 { cols::PC_0 } else { cols::PC_1 };
-        let next_pc_col = if i == 0 {
-            cols::NEXT_PC_0
-        } else {
-            cols::NEXT_PC_1
-        };
-        // PC read (sender): consume the existing token.
-        interactions.push(BusInteraction::sender(
-            BusId::Memory,
-            pc_mult.clone(),
-            vec![
-                BusValue::constant(1),
-                BusValue::constant(510 + i),
-                BusValue::constant(0),
-                prev_ts.clone(),
-                BusValue::constant(0),
-                BusValue::Packed {
-                    start_column: pc_col,
-                    packing: Packing::Direct,
-                },
-            ],
-        ));
-        // PC write (receiver): emit the next token at timestamp+1.
-        interactions.push(BusInteraction::receiver(
-            BusId::Memory,
-            pc_mult.clone(),
-            vec![
-                BusValue::constant(1),
-                BusValue::constant(510 + i),
-                BusValue::constant(0),
-                timestamp_slot(ts_base, 1),
-                BusValue::constant(0),
-                BusValue::Packed {
-                    start_column: next_pc_col,
-                    packing: Packing::Direct,
-                },
-            ],
-        ));
-    }
 
     // -------------------------------------------------------------------------
     // BRANCH: target computation (mult = branch_cond).
@@ -1490,63 +1338,4 @@ pub fn bus_interactions(ts_base: u64) -> Vec<BusInteraction> {
     ));
 
     interactions
-}
-
-/// MEMW register-read interaction (24 elements: `old(8), is_register, base(2),
-/// value(8), timestamp(2), w2, w4, w8`). Register values are DWordWL (the two
-/// value words are read directly; the remaining 6 byte slots are 0).
-fn memw_register_read(
-    read_flag_col: usize,
-    rs_col: usize,
-    rv_lo_col: usize,
-    rv_hi_col: usize,
-    ts: BusValue,
-) -> BusInteraction {
-    let value_lo = || BusValue::Packed {
-        start_column: rv_lo_col,
-        packing: Packing::Direct,
-    };
-    let value_hi = || BusValue::Packed {
-        start_column: rv_hi_col,
-        packing: Packing::Direct,
-    };
-    BusInteraction::sender(
-        BusId::Memw,
-        Multiplicity::Column(read_flag_col),
-        vec![
-            // old[0..8] = rv (2 words) + 6 zeros
-            value_lo(),
-            value_hi(),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            // is_register = 1
-            BusValue::constant(1),
-            // base_address[0] = 2*rs, base_address[1] = 0
-            BusValue::linear(vec![LinearTerm::Column {
-                coefficient: 2,
-                column: rs_col,
-            }]),
-            BusValue::constant(0),
-            // value[0..8] = rv (2 words) + 6 zeros
-            value_lo(),
-            value_hi(),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            // timestamp[0..2]
-            ts,
-            BusValue::constant(0),
-            // write2 = 1, write4 = 0, write8 = 0 (register = 2 words)
-            BusValue::constant(1),
-            BusValue::constant(0),
-            BusValue::constant(0),
-        ],
-    )
 }

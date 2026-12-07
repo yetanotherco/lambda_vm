@@ -11,17 +11,16 @@
 // prover's `tables::card_fill_inputs`); nothing here computes them.
 //
 // WHAT IT COVERS:
-//   1. MEMW_R: thirteen register rows, then zero rows, every word.
-//   1a. SHIFT: 123 ops, every direction, signedness and width at sixteen edge
+//   1. SHIFT: 123 ops, every direction, signedness and width at sixteen edge
 //      amounts (bit shift 0, limb shifts, 32 and 64 bits, high amount bits),
 //      then padding rows (ZBS 1), every word.
 //   2. CPU: 29 logs over 24 decode entries in three runs (every op class the
 //      fill branches on, each entry in turn), then padding rows, every word;
 //      and a log whose pc no run holds, counted as missing with its row left
-//      zero. Both register formats: without side records (37 columns), and
-//      with one a log (the in-row format's five more columns, 37 to 41, slot
-//      words random, zero and 2^32 - 1; the padding rows' zero), each with the
-//      absent pc's row zero in every column.
+//      zero. Without side records (37 columns), and with one a log (five
+//      more columns, 37 to 41, slot words random, zero and 2^32 - 1; the
+//      padding rows' zero), each with the absent pc's row zero in every
+//      column.
 //   3. KECCAK_RND: a table cut into its first op, holding every round of the
 //      second and zero rows after it, and one cut at both ends: every row's
 //      fifteen column groups, by digest; the same through the entry that reads
@@ -135,14 +134,6 @@ uint64_t fnv1a(const uint64_t *words, uint64_t n, uint64_t stride) {
         }
     }
     return h;
-}
-
-void test_memw_r() {
-    const uint64_t height = KAT_MEMW_R_HEIGHT;
-    const uint64_t cols = memw_r_cols::NUM_COLUMNS;
-    auto out = table(height * cols);
-    each_row(height, 0, [&] { fill_memw_r(KAT_MEMW_R_ROWS, KAT_MEMW_R_N, height, out.data()); });
-    check_words("MEMW_R", out, KAT_MEMW_R_WORDS, height, cols);
 }
 
 void test_shift() {
@@ -348,7 +339,6 @@ void test_lfm_bitdec() {
 }  // namespace
 
 int main() {
-    test_memw_r();
     test_shift();
     test_cpu();
     test_cpu_in_row();

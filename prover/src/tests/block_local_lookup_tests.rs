@@ -551,7 +551,6 @@ fn local_lookups_survive_live_regeneration() {
         (block_whir::BLOCK_PAGE_RUN_LOG2, true),
     ] {
         let format = BlockFormat {
-            registers: crate::tables::register::RegisterFormat::InRow,
             ecdas: crate::tables::ecdas::EcdasForm::Halves,
             ..local()
         }
@@ -572,7 +571,7 @@ fn local_lookups_survive_live_regeneration() {
                 &o,
                 &Deviations {
                     card_fill: Some(false),
-                    card_fill_streamed: Some([false, false]),
+                    card_fill_streamed: Some(false),
                     stream_keccak_rnd: Some(stream_keccak_rnd),
                     word_stream: Some(true),
                     local_lane: Some(true),
@@ -614,7 +613,6 @@ fn live_regeneration_proves_the_same_bytes_under_lean_and_local_lookups() {
     for form in [KeccakRndForm::Lean, KeccakRndForm::LeanLocal] {
         for stream_keccak_rnd in [false, true] {
             let format = BlockFormat {
-                registers: crate::tables::register::RegisterFormat::InRow,
                 ecdas: crate::tables::ecdas::EcdasForm::Halves,
                 ..format(form)
             }
@@ -626,7 +624,7 @@ fn live_regeneration_proves_the_same_bytes_under_lean_and_local_lookups() {
             o.drop_streamed_ops = true;
             let deviations = Deviations {
                 card_fill: Some(false),
-                card_fill_streamed: Some([false, false]),
+                card_fill_streamed: Some(false),
                 stream_keccak_rnd: Some(stream_keccak_rnd),
                 word_stream: Some(true),
                 ..Deviations::default()

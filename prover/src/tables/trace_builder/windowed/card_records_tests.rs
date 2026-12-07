@@ -1,4 +1,4 @@
-//! CPU and MEMW_R chunks, and the row family's (SHIFT), handed out as the
+//! CPU chunks, and the row family's (SHIFT), handed out as the
 //! records their rows come from ([`WindowedTraceBuilder::card_fill_streamed`],
 //! [`WindowedTraceBuilder::card_fill_streamed_rows`]): their host fill is the
 //! table the build makes without it, whatever windows, walkers and room; the
@@ -18,7 +18,6 @@ use super::{
     WalkedWindow, WindowedTraceBuilder,
 };
 use crate::tables::MaxRowsConfig;
-use crate::tables::register::RegisterFormat;
 use crate::tables::trace_builder::Traces;
 use crate::tests::windowed_builder_tests::{run, same_traces, whole};
 
@@ -31,8 +30,8 @@ fn rows_max() -> MaxRowsConfig {
     }
 }
 
-/// [`rows_max`] with CPU chunks of eight rows: the in-row register format
-/// holds CPU chunks alone besides the row family (MEMW_R is filled on the
+/// [`rows_max`] with CPU chunks of eight rows: CPU chunks are held alone
+/// besides the row family (the residual register tables are filled on the
 /// host), so the small programs need short CPU chunks to fill several.
 fn short_cpu_rows() -> MaxRowsConfig {
     MaxRowsConfig {
@@ -46,10 +45,9 @@ fn row_table(table: StreamTable) -> bool {
     matches!(table, StreamTable::Shift)
 }
 
-/// Every family's `[as records, on the host]`: CPU, MEMW_R, then the row
-/// family.
-fn families(s: &CardFillStamps) -> [[usize; 2]; 3] {
-    [s.cpu, s.memw_r, s.shift]
+/// Every family's `[as records, on the host]`: CPU, then the row family.
+fn families(s: &CardFillStamps) -> [[usize; 2]; 2] {
+    [s.cpu, s.shift]
 }
 
 /// A room rule that admits every chunk.
@@ -106,12 +104,11 @@ pub(super) enum Walk {
     Threads(usize),
 }
 
-/// The run of `program` by windows of `window` cycles (the in-row register
-/// format: MEMW_R, the residual register table, is filled on the host), its
-/// CPU chunks (with `rows`, every row family's too) handed out as records
-/// while `room` admits them and each records chunk then filled on the host,
-/// with the chunks put back; how many chunks were records; and the builder's
-/// stamps.
+/// The run of `program` by windows of `window` cycles (the residual register
+/// tables are filled on the host), its CPU chunks (with their side records;
+/// with `rows`, every row family's too) handed out as records while `room`
+/// admits them and each records chunk then filled on the host, with the
+/// chunks put back; how many chunks were records; and the builder's stamps.
 fn held(
     program: &Elf,
     logs: &[Log],
@@ -121,38 +118,9 @@ fn held(
     room: RecordsRoom,
     rows: bool,
 ) -> (Traces, usize, CardFillStamps) {
-    held_in(
-        program,
-        logs,
-        max_rows,
-        window,
-        walk,
-        room,
-        rows,
-        RegisterFormat::InRow,
-    )
-}
-
-/// [`held`] under the register format `registers`: under
-/// [`RegisterFormat::InRow`] the CPU chunks go up with their side records and
-/// MEMW_R's slot (the residual register table) is filled on the host, as the
-/// block asks.
-#[allow(clippy::too_many_arguments)]
-fn held_in(
-    program: &Elf,
-    logs: &[Log],
-    max_rows: &MaxRowsConfig,
-    window: usize,
-    walk: Walk,
-    room: RecordsRoom,
-    rows: bool,
-    registers: RegisterFormat,
-) -> (Traces, usize, CardFillStamps) {
-    let in_row = registers == RegisterFormat::InRow;
     let builder = WindowedTraceBuilder::new(program, &[], max_rows)
-        .and_then(|b| b.register_format(registers))
         .and_then(WindowedTraceBuilder::drop_streamed_ops)
-        .and_then(|b| b.card_fill_streamed(room, true, !in_row))
+        .and_then(|b| b.card_fill_streamed(room, true))
         .and_then(|b| {
             if rows {
                 b.card_fill_streamed_rows(RowFamilies::ALL)
@@ -279,7 +247,7 @@ pub(super) fn held_by(
 /// table the whole-run build makes; every other table is the same, and no
 /// row family's chunk is held unless asked.
 #[test]
-fn cpu_and_memw_r_chunks_held_as_records_are_the_runs_tables() {
+fn cpu_chunks_held_as_records_are_the_runs_tables() {
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     chunks_held_as_records_are_the_runs_tables(false, &[7]);
 }
@@ -293,13 +261,12 @@ fn row_family_chunks_held_as_records_are_the_runs_tables() {
     chunks_held_as_records_are_the_runs_tables(true, &[7]);
 }
 
-/// ★ The in-row register format: every full CPU chunk handed out as its logs
-/// and their side records (20 B a cycle more), in the window parts it was cut
-/// from, walked by the builder or on 1 and 4 threads (where the walkers keep
-/// no CPU list and a chunk is cut from its logs alone), fills on the host to
-/// the table the in-row build makes without the card, 42 columns; every
-/// other table is the same, and MEMW_R's slot (the residual register table)
-/// is never held.
+/// ★ Every full CPU chunk handed out as its logs and their side records (20 B
+/// a cycle more), in the window parts it was cut from, walked by the builder
+/// or on 1 and 4 threads (where the walkers keep no CPU list and a chunk is
+/// cut from its logs alone), fills on the host to the table the build makes
+/// without the card, 42 columns; every other table is the same, and the
+/// residual register tables are never held.
 #[test]
 fn in_row_cpu_chunks_held_as_records_are_the_runs_tables() {
     check_in_row_cpu_records(&[7]);
@@ -331,16 +298,8 @@ fn check_in_row_cpu_records(windows: &[usize]) {
             let reference = in_row_windowed(&program, &logs, &max_rows, window);
             for &walk in &walks {
                 let what = format!("{name}, window {window}, {walk:?}");
-                let (traces, records, stamps) = held_in(
-                    &program,
-                    &logs,
-                    &max_rows,
-                    window,
-                    walk,
-                    always(),
-                    false,
-                    RegisterFormat::InRow,
-                );
+                let (traces, records, stamps) =
+                    held(&program, &logs, &max_rows, window, walk, always(), false);
                 same_traces(&reference, &traces);
                 assert!(
                     traces
@@ -375,9 +334,7 @@ pub(super) fn in_row_windowed(
     max_rows: &MaxRowsConfig,
     window: usize,
 ) -> Traces {
-    let mut builder = WindowedTraceBuilder::new(program, &[], max_rows)
-        .and_then(|b| b.register_format(RegisterFormat::InRow))
-        .expect("the builder");
+    let mut builder = WindowedTraceBuilder::new(program, &[], max_rows).expect("the builder");
     let body = logs.len() - 1;
     let cut = body - body % window;
     let mut chunks = Vec::new();
@@ -403,7 +360,7 @@ fn chunks_held_as_records_are_the_runs_tables(rows: bool, windows: &[usize]) {
     let mut walks = vec![Walk::Own];
     #[cfg(feature = "parallel")]
     walks.extend([Walk::Threads(1), Walk::Threads(4)]);
-    let mut held_most = [0usize; 3];
+    let mut held_most = [0usize; 2];
     let names = [
         "all_instructions_64",
         "test_keccak256",
@@ -422,7 +379,7 @@ fn chunks_held_as_records_are_the_runs_tables(rows: bool, windows: &[usize]) {
                 let families = families(&stamps);
                 assert!(families.iter().all(|f| f[1] == 0), "{what}: {stamps:?}");
                 if !rows {
-                    assert!(families[2..].iter().all(|f| f[0] == 0), "{what}");
+                    assert!(families[1..].iter().all(|f| f[0] == 0), "{what}");
                 }
                 assert_eq!(stamps.out_of_step, 0, "{what}");
                 assert_eq!(stamps.room_out, None, "{what}");
@@ -434,7 +391,6 @@ fn chunks_held_as_records_are_the_runs_tables(rows: bool, windows: &[usize]) {
                 for (most, family) in held_most.iter_mut().zip(families) {
                     *most = (*most).max(family[0]);
                 }
-                assert_eq!(stamps.memw_r[0], 0, "{what}: MEMW_R is filled on the host");
                 assert_eq!(
                     stamps.records_bytes,
                     stamps.cpu[0] * max_rows.cpu * (40 + 20)
@@ -444,9 +400,9 @@ fn chunks_held_as_records_are_the_runs_tables(rows: bool, windows: &[usize]) {
             }
         }
     }
-    // Every family held fills several: CPU, and with `rows` SHIFT (MEMW_R,
-    // the residual register table, is filled on the host in-row).
-    let asked: &[usize] = if rows { &[0, 2] } else { &[0] };
+    // Every family held fills several: CPU, and with `rows` SHIFT (the
+    // residual register tables are filled on the host).
+    let asked: &[usize] = if rows { &[0, 1] } else { &[0] };
     assert!(asked.iter().all(|&k| held_most[k] > 1), "{held_most:?}");
 }
 
@@ -465,7 +421,7 @@ fn a_row_family_asked_alone_is_the_only_one_held() {
     for k in 0..1 {
         let mut builder = WindowedTraceBuilder::new(&program, &[], &max_rows)
             .and_then(WindowedTraceBuilder::drop_streamed_ops)
-            .and_then(|b| b.card_fill_streamed(always(), false, false))
+            .and_then(|b| b.card_fill_streamed(always(), false))
             .and_then(|b| b.card_fill_streamed_rows(alone(k)))
             .expect("the builder");
         let body = logs.len() - 1;
@@ -490,7 +446,7 @@ fn a_row_family_asked_alone_is_the_only_one_held() {
             .insert_streamed(chunks)
             .expect("every chunk has a placeholder");
         same_traces(&reference, &traces);
-        let rows = &families(&stamps)[2..];
+        let rows = &families(&stamps)[1..];
         for (j, counts) in rows.iter().enumerate() {
             if j == k {
                 assert!(counts[0] > 0, "family {k}: {stamps:?}");
@@ -563,7 +519,7 @@ fn from_the_first_chunk_without_room_every_chunk_is_filled_on_the_host() {
         assert!(chunks > 4, "{all:?}");
         if rows {
             assert!(
-                families(&all)[2..].iter().filter(|f| f[0] > 0).count() >= 1,
+                families(&all)[1..].iter().filter(|f| f[0] > 0).count() >= 1,
                 "{all:?}"
             );
         }
@@ -601,7 +557,7 @@ fn from_the_first_chunk_without_room_every_chunk_is_filled_on_the_host() {
 #[test]
 fn only_a_whole_table_is_held_as_records() {
     use super::Segments;
-    use super::card_records::{CardDecode, CpuLogRecords, RegisterRowRecords, RowRecords};
+    use super::card_records::{CardDecode, CpuLogRecords, RowRecords};
     use crate::tables::shift::ShiftOperation;
     let (program, logs) = run("all_instructions_64");
     let builder =
@@ -609,26 +565,27 @@ fn only_a_whole_table_is_held_as_records() {
     let decode = Arc::new(CardDecode::new(Arc::clone(&builder.decode)).expect("a program"));
     for n in [0usize, 1, 2, 3, 5, 31, 33] {
         let some = Segments::one(logs[..n].to_vec());
+        let sides = Segments::one(vec![Default::default(); n]);
         assert!(
-            CpuLogRecords::new(some, 0, Arc::clone(&decode)).is_none(),
+            CpuLogRecords::new(some, sides, 0, Arc::clone(&decode)).is_none(),
             "{n} logs"
         );
     }
     for n in [4usize, 32] {
-        let some = Segments::one(logs[..n].to_vec());
+        let some = || Segments::one(logs[..n].to_vec());
+        let sides = |k: usize| Segments::one(vec![Default::default(); k]);
         assert!(
-            CpuLogRecords::new(some, 0, Arc::clone(&decode)).is_some(),
+            CpuLogRecords::new(some(), sides(n), 0, Arc::clone(&decode)).is_some(),
             "{n} logs"
         );
+        // A side record a log, no fewer, no more.
+        for k in [0, n - 1, n + 1] {
+            assert!(
+                CpuLogRecords::new(some(), sides(k), 0, Arc::clone(&decode)).is_none(),
+                "{n} logs, {k} side records"
+            );
+        }
     }
-    let row = crate::tables::memw_register::RegRow::new(0, 9, 0, 0, 0, 0, 8, false);
-    for n in [0usize, 3, 7] {
-        assert!(
-            RegisterRowRecords::new(Segments::one(vec![row; n])).is_err(),
-            "{n} rows"
-        );
-    }
-    assert!(RegisterRowRecords::new(Segments::one(vec![row; 8])).is_ok());
     let shift = ShiftOperation::new(0x1234_5678, 3, true, false, false);
     for n in [0usize, 2, 3, 7, 33] {
         assert!(
@@ -644,13 +601,13 @@ fn only_a_whole_table_is_held_as_records() {
 /// ★ A CPU chunk held as its logs is laid out for the CPU AIR the block lays a
 /// streamed chunk out with: the records declare the preprocessed TIMESTAMP
 /// column the fill writes from the row index, so the layout's check of it
-/// passes. A MEMW_R chunk declares none, as its AIR has none.
+/// passes.
 #[test]
 fn records_chunks_are_laid_out_for_their_tables_airs() {
     use super::Segments;
-    use super::card_records::{CardDecode, CpuLogRecords, RegisterRowRecords};
+    use super::card_records::{CardDecode, CpuLogRecords};
     use crate::tables::cpu;
-    use crate::test_utils::{create_cpu_air, create_memw_register_air};
+    use crate::test_utils::create_cpu_air;
     use multilinear::records::{Records, TableRecords};
     use stark::proof::options::ProofOptions;
 
@@ -677,16 +634,15 @@ fn records_chunks_are_laid_out_for_their_tables_airs() {
         crate::block_whir::table_of_records(air, &mut trace, (cols, rows.trailing_zeros() as usize))
             .map(|_| ())
     };
-    let cpu_records = CpuLogRecords::new(Segments::one(logs[..height].to_vec()), 0, decode)
-        .expect("a whole table");
+    let cpu_records = CpuLogRecords::new(
+        Segments::one(logs[..height].to_vec()),
+        Segments::one(vec![Default::default(); height]),
+        0,
+        decode,
+    )
+    .expect("a whole table");
     assert_eq!(cpu_records.row_index_columns(), cpu::NUM_PRECOMPUTED_COLS);
     lay_out(Records(Arc::new(cpu_records)), &cpu_air).expect("CPU laid out");
-    let row = crate::tables::memw_register::RegRow::new(0, 9, 0, 0, 0, 0, 8, false);
-    let Ok(memw_r) = RegisterRowRecords::new(Segments::one(vec![row; 8])) else {
-        panic!("8 rows are a whole table");
-    };
-    assert_eq!(memw_r.row_index_columns(), 0);
-    lay_out(Records(Arc::new(memw_r)), &create_memw_register_air(&opts)).expect("MEMW_R laid out");
 }
 
 /// ★ The test fault on a CPU chunk held as its logs (register values XORed,
@@ -706,6 +662,7 @@ fn the_cpu_records_fault_makes_a_table_the_run_did_not() {
     let chunk = |by: Option<u64>| {
         let records = CpuLogRecords::new(
             Segments::one(logs[rows..2 * rows].to_vec()),
+            Segments::one(vec![Default::default(); rows]),
             rows as u64,
             Arc::clone(&decode),
         )
@@ -793,7 +750,7 @@ fn a_chunk_held_as_records_has_a_rank_unless_records_are_kept() {
             let what = format!("keep {keep}, rows {rows}, admitted {admitted:?}");
             let mut builder = WindowedTraceBuilder::new(&program, &[], &max_rows)
                 .and_then(WindowedTraceBuilder::drop_streamed_ops)
-                .and_then(|b| b.card_fill_streamed(room, true, false))
+                .and_then(|b| b.card_fill_streamed(room, true))
                 .and_then(|b| {
                     if rows {
                         b.card_fill_streamed_rows(RowFamilies::ALL)
@@ -858,7 +815,7 @@ fn a_chunk_held_as_records_has_a_rank_unless_records_are_kept() {
 }
 
 /// ★ A chunk dropped as its records comes back as them: walked again from the
-/// same logs, with the CPU logs kept, every CPU, MEMW_R and row family's chunk
+/// same logs, with the CPU logs kept, every CPU and row family's chunk
 /// phase A held as records is rebuilt with records of the same digest, and the
 /// packed columns made from them are the host fill of phase A's records. A
 /// records slot takes those columns; with one log changed in the replay, the
@@ -887,7 +844,7 @@ fn a_chunk_dropped_as_records_is_rebuilt_as_them() {
         {
             let mut builder = WindowedTraceBuilder::new(&program, &[], &max_rows)
                 .and_then(WindowedTraceBuilder::drop_streamed_ops)
-                .and_then(|b| b.card_fill_streamed(always(), true, false))
+                .and_then(|b| b.card_fill_streamed(always(), true))
                 .and_then(|b| b.card_fill_streamed_rows(RowFamilies::ALL))
                 .expect("the builder");
             let (mut walker, mut accumulator) = builder.split();
@@ -1023,9 +980,8 @@ fn an_in_row_cpu_chunk_dropped_as_records_is_rebuilt_as_them() {
         let mut held: HashMap<usize, multilinear::records::Records> = HashMap::new();
         {
             let mut builder = WindowedTraceBuilder::new(&program, &[], &max_rows)
-                .and_then(|b| b.register_format(RegisterFormat::InRow))
                 .and_then(WindowedTraceBuilder::drop_streamed_ops)
-                .and_then(|b| b.card_fill_streamed(always(), true, false))
+                .and_then(|b| b.card_fill_streamed(always(), true))
                 .expect("the builder");
             let (mut walker, mut accumulator) = builder.split();
             for w in logs[..cut].chunks(window) {
@@ -1046,7 +1002,6 @@ fn an_in_row_cpu_chunk_dropped_as_records_is_rebuilt_as_them() {
         total += held.len();
         let replay = |tamper: Option<usize>| {
             let mut regen = RegenBuilder::new(&program, &[], &max_rows)
-                .and_then(|b| b.register_format(RegisterFormat::InRow))
                 .and_then(RegenBuilder::keep_cpu_logs)
                 .expect("the regenerator");
             let mut rebuilt = HashMap::new();
@@ -1111,26 +1066,28 @@ fn an_in_row_cpu_chunk_dropped_as_records_is_rebuilt_as_them() {
 #[test]
 fn a_records_chunk_hands_back_only_the_lists_it_alone_holds() {
     use super::Segments;
-    use super::card_records::RegisterRowRecords;
+    use super::card_records::RowRecords;
+    use crate::tables::shift::ShiftOperation;
     use multilinear::records::{PagesReturned, Records};
-    let row = crate::tables::memw_register::RegRow::new(0, 9, 0, 0, 0, 0, 8, false);
-    // 2^16 rows of 32 bytes: 2 MiB a list, whole pages inside it.
+    let row = ShiftOperation::new(0x1234_5678, 3, true, false, false);
+    let size = std::mem::size_of::<ShiftOperation>();
+    // 2^16 shifts: over a MiB a list, whole pages inside it.
     let n = 1usize << 16;
-    let shared = Arc::new(vec![row; n]);
+    let shared = Arc::new(vec![row.clone(); n]);
     let rows = |parts: Vec<(Arc<Vec<_>>, std::ops::Range<usize>)>| {
-        let Ok(records) = RegisterRowRecords::new(Segments { parts }) else {
+        let Ok(records) = RowRecords::new(Segments { parts }) else {
             panic!("a whole table");
         };
         records
     };
     let mut held = rows(vec![
-        (Arc::new(vec![row; n]), 0..n),
+        (Arc::new(vec![row.clone(); n]), 0..n),
         (Arc::clone(&shared), 0..n),
     ]);
     let got = multilinear::records::TableRecords::return_pages(&mut held);
     assert_eq!((got.buffers, got.shared, got.failed), (1, 1, 0), "{got:?}");
     if cfg!(target_os = "linux") {
-        assert!(got.bytes > 0 && got.bytes <= (n * 32) as u64, "{got:?}");
+        assert!(got.bytes > 0 && got.bytes <= (n * size) as u64, "{got:?}");
     } else {
         assert_eq!(got.bytes, 0, "{got:?}");
     }
@@ -1143,7 +1100,7 @@ fn a_records_chunk_hands_back_only_the_lists_it_alone_holds() {
 
     // Through the records' handle: a handle that is not the last returns
     // nothing, the last one hands its lists back.
-    let records = Records(Arc::new(rows(vec![(Arc::new(vec![row; n]), 0..n)])));
+    let records = Records(Arc::new(rows(vec![(Arc::new(vec![row.clone(); n]), 0..n)])));
     let other = records.clone();
     assert_eq!(records.return_pages(), PagesReturned::default());
     let got = other.return_pages();

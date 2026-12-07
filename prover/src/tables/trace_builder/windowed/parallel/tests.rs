@@ -78,7 +78,6 @@ fn walked_from_entries_with(
     }
     let settings = Arc::new(WalkSettings {
         decode: Arc::clone(&builder.decode),
-        registers: builder.emitted.register_format,
         lookups: !builder.lean.lookups,
         batch: builder.walk_batch,
         defer_ecrec: builder.defer_ecrec,
@@ -87,14 +86,13 @@ fn walked_from_entries_with(
         listless: builder.cpu_listless(),
         key: 0x5eed_1234_abcd_0042,
         keep_logs: builder.keeps_logs(),
-        words: builder.writes_words(),
         digests: None,
         light: false,
         route: false,
         cuts: builder.walk_cuts_on(),
         lean: None,
     });
-    let mut pass = LeanPass::new(Arc::clone(&builder.decode), &builder.register_state)?.words(true);
+    let mut pass = LeanPass::new(Arc::clone(&builder.decode), &builder.register_state)?;
     let mut executor =
         Executor::new(program, Vec::new()).map_err(|e| Error::Execution(format!("{e}")))?;
     let mut start = Arc::new(executor.memory().snapshot());
@@ -392,9 +390,8 @@ type Picks = (Vec<(u64, u64)>, bool, Vec<(u64, u64)>);
 fn entries_of(program: &Elf, window: usize) -> Vec<Picks> {
     let mut builder =
         WindowedTraceBuilder::new(program, &[], &MaxRowsConfig::small()).expect("builder");
-    let mut pass = LeanPass::new(Arc::clone(&builder.decode), &builder.register_state)
-        .expect("pass")
-        .words(true);
+    let mut pass =
+        LeanPass::new(Arc::clone(&builder.decode), &builder.register_state).expect("pass");
     let mut executor = Executor::new(program, Vec::new()).expect("the executor");
     let mut starts = vec![executor.memory().snapshot()];
     let mut windows = Vec::new();
@@ -616,9 +613,8 @@ fn a_dropped_entry_a_value_only_reader_reads_is_refused() {
         };
         let mut builder =
             WindowedTraceBuilder::new(&program, &[], &MaxRowsConfig::small()).expect("builder");
-        let mut pass = LeanPass::new(Arc::clone(&builder.decode), &builder.register_state)
-            .expect("pass")
-            .words(true);
+        let mut pass =
+            LeanPass::new(Arc::clone(&builder.decode), &builder.register_state).expect("pass");
         let mut executor = Executor::new(&program, Vec::new()).expect("the executor");
         let mut windows = Vec::new();
         while let Some(logs) = executor
@@ -680,9 +676,8 @@ fn the_state_built_for_the_finish_is_the_walks() {
         for window in [7, 33, logs.len()] {
             let mut builder =
                 WindowedTraceBuilder::new(&program, &[], &MaxRowsConfig::small()).expect("builder");
-            let mut pass = LeanPass::new(Arc::clone(&builder.decode), &builder.register_state)
-                .expect("pass")
-                .words(true);
+            let mut pass =
+                LeanPass::new(Arc::clone(&builder.decode), &builder.register_state).expect("pass");
             let mut executor = Executor::new(&program, Vec::new()).expect("the executor");
             let mut start = executor.memory().snapshot();
             let mut windows = Vec::new();
@@ -868,10 +863,9 @@ fn nightly_word_parallel_window_matrix() {
 
 fn check_word_windows_walked_on_threads(programs: &[&str], windows: &[usize], workers: &[usize]) {
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
-    use crate::tables::register::RegisterFormat;
     let max_rows = MaxRowsConfig::small();
     fn formats(b: WindowedTraceBuilder<'_>) -> Result<WindowedTraceBuilder<'_>, Error> {
-        b.register_format(RegisterFormat::InRow)
+        Ok(b)
     }
     for &name in programs {
         let (program, logs) = run(name);

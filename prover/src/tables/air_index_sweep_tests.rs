@@ -38,7 +38,6 @@ use crate::lfm::b3l_tables::{B3lAirs, B3lShape};
 use crate::lfm::merge::{LfmMerge, MERGE_CANDIDATES, MergeChip, MergedTable};
 use crate::tables::ecdas::EcdasForm;
 use crate::tables::keccak_rnd::KeccakRndForm;
-use crate::tables::register::RegisterFormat;
 
 type DynAir<'a> = &'a dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>;
 
@@ -143,8 +142,8 @@ enum Machine {
 /// Calls `f` on every production AIR, with its machine and the set it came
 /// from, building each set from its live constructors: the block's set as the
 /// word census frames it (one table of every family, the word tables, the
-/// chips' and every landed call kind's) under each register, ECDAS and
-/// KECCAK_RND form; the hand-kept `production_airs`; the local-lookup
+/// chips' and every landed call kind's) under each ECDAS and KECCAK_RND
+/// form; the hand-kept `production_airs`; the local-lookup
 /// KECCAK_RND and LOCAL_BYTES; the recursion machine's chips, every merged AIR
 /// the merge can build, and the lean BLAKE3 tables. Returns the AIRs visited.
 fn for_every_production_air(f: &mut dyn FnMut(Machine, &str, DynAir<'_>)) -> usize {
@@ -158,26 +157,23 @@ fn for_every_production_air(f: &mut dyn FnMut(Machine, &str, DynAir<'_>)) -> usi
     };
 
     // The block: the census frame under each AIR-shaping format field.
-    for registers in [RegisterFormat::InRow, RegisterFormat::Tokens32] {
-        for ecdas in [EcdasForm::Halves, EcdasForm::Bytes] {
-            for keccak_rnd in [KeccakRndForm::Lean, KeccakRndForm::Full] {
-                let format = block_whir::BlockFormat {
-                    registers,
-                    ecdas,
-                    keccak_rnd,
-                    ..block_whir::BlockFormat::pinned().with_page_run(0)
-                };
-                let statement =
-                    words_statement_calling(&format, &words_counts(), [1; 7], &landed_calls());
-                let frame = frame_with_chips(&statement, &format)
-                    .unwrap_or_else(|e| panic!("{registers:?}/{ecdas:?}/{keccak_rnd:?}: {e:?}"));
-                let label = format!("block {registers:?}/{ecdas:?}/{keccak_rnd:?}");
-                visit(Machine::Block, &label, &frame.airs.air_refs());
-            }
+    for ecdas in [EcdasForm::Halves, EcdasForm::Bytes] {
+        for keccak_rnd in [KeccakRndForm::Lean, KeccakRndForm::Full] {
+            let format = block_whir::BlockFormat {
+                ecdas,
+                keccak_rnd,
+                ..block_whir::BlockFormat::pinned().with_page_run(0)
+            };
+            let statement =
+                words_statement_calling(&format, &words_counts(), [1; 7], &landed_calls());
+            let frame = frame_with_chips(&statement, &format)
+                .unwrap_or_else(|e| panic!("{ecdas:?}/{keccak_rnd:?}: {e:?}"));
+            let label = format!("block {ecdas:?}/{keccak_rnd:?}");
+            visit(Machine::Block, &label, &frame.airs.air_refs());
         }
     }
     // The hand-kept list of table AIRs, which holds a few the word format
-    // retires (the byte-format REGISTER, ECREC outside its word wrapper).
+    // retires (ECREC outside its word wrapper).
     let listed = crate::test_utils::production_airs(&opts);
     let set: Vec<DynAir<'_>> = listed.iter().map(|(_, air)| air.as_ref()).collect();
     visit(Machine::Block, "production_airs", &set);
@@ -273,7 +269,7 @@ fn every_production_air_emits_each_constraint_index_once() {
     );
     let impls = constraint_set_impls();
     assert!(
-        impls >= 42,
+        impls >= 41,
         "{impls} constraint-set impls: the source census lost some"
     );
     assert!(

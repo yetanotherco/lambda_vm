@@ -5,14 +5,11 @@
 //! (`crypto/math-cuda/tests/host_kat/fill_kat_vectors.h`).
 //!
 //! The synthetic sets (splitmix64, seeds [`SEEDS`]):
-//! - **MEMW_R:** 2^21 register rows. Address < 256, timestamp in [8, 2^34),
-//!   the old timestamp's low word 1..=2^16 below the timestamp's with no 32-bit
-//!   wrap, random values and read flags.
 //! - **CPU:** 2^21 logs over a program's decode table from cycle 7·2^21. Each
 //!   log draws a decode row uniformly (the decode gathers' worst case) and takes
 //!   its pc. The next pc is pc + length, or a random aligned target on a branch
 //!   row. Register values are random, and one log in four has src2 = src1, so
-//!   conditional branches go both ways.
+//!   conditional branches go both ways. A side record a log ([`cpu_sides`]).
 //! - **KECCAK_RND:** 2,732 keccak operations on random states, the output their
 //!   permutation, timestamps increasing across 2^32. The table is 2^16 rows cut
 //!   16 rows into the first op, so the first and the last op are both cut.
@@ -22,20 +19,17 @@ use executor::vm::instruction::decoding::Instruction;
 use executor::vm::instruction::execution::keccak_f1600;
 use executor::vm::logs::Log;
 use executor::vm::memory::U64HashMap;
-use math_cuda::fill::{DecodeEntryC, DecodeRunC, KeccakOpC, LogC, ShiftOpC};
+use math_cuda::fill::{CpuSideC, DecodeEntryC, DecodeRunC, KeccakOpC, LogC, ShiftOpC};
 
-use super::cpu::{
-    CpuOperation, CpuSide, generate_cpu_trace_as, generate_cpu_trace_inrow_segments_as,
-};
+use super::cpu::{CpuOperation, CpuSide, generate_cpu_trace_inrow_segments_as};
 use super::decode::{DecodeTable, instructions_from_elf};
 use super::gpack::{Trace, TraceForm};
 use super::keccak_rnd::{self, KeccakRoundOperation, generate_keccak_rnd_rows_as};
-use super::memw_register::{RegRow, generate_memw_register_trace_from_rows_as};
 use super::shift::{self, ShiftOperation};
 
 /// The synthetic sets' seeds.
 pub(crate) const SEEDS: [u64; 3] = [1, 2, 3];
-/// Rows of a streamed CPU or MEMW_R chunk.
+/// Rows of a streamed CPU chunk.
 pub(crate) const CHUNK_ROWS: usize = 1 << 21;
 /// The synthetic CPU chunk's first cycle.
 pub(crate) const CPU_FIRST_CYCLE: u64 = 7 << 21;
@@ -125,37 +119,6 @@ pub(crate) fn keccak_record(op: &KeccakRoundOperation) -> KeccakOpC {
 // =========================================================================
 // The synthetic sets
 // =========================================================================
-
-/// `n` register rows from `seed` (the module docs).
-pub(crate) fn memw_r_rows(seed: u64, n: usize) -> Vec<RegRow> {
-    let mut rng = seed;
-    (0..n)
-        .map(|_| {
-            // The low word above 2^16, so the old one is below it with no wrap.
-            let timestamp = loop {
-                let t = 8 + splitmix(&mut rng) % ((1 << 34) - 8);
-                if t & 0xFFFF_FFFF > 1 << 16 {
-                    break t;
-                }
-            };
-            let delta = 1 + splitmix(&mut rng) % (1 << 16);
-            let old_timestamp = timestamp - delta;
-            let address = splitmix(&mut rng) % 256;
-            let [val0, val1, old0, old1] = std::array::from_fn(|_| splitmix(&mut rng) as u32);
-            let is_read = splitmix(&mut rng) & 1 == 1;
-            RegRow::new(
-                2 * address,
-                timestamp,
-                val0,
-                val1,
-                old0,
-                old1,
-                old_timestamp,
-                is_read,
-            )
-        })
-        .collect()
-}
 
 /// A log of the instruction at `entry` of `decode`, from `rng`; `equal` sets
 /// src2 = src1.
@@ -359,18 +322,8 @@ pub(crate) fn shift_host(ops: &[ShiftOperation], form: TraceForm) -> Trace {
     shift::generate_shift_trace_segments_as(&[ops], form)
 }
 
-/// MEMW_R's host fill of `rows`, in `form`.
-pub(crate) fn memw_r_host(rows: &[RegRow], form: TraceForm) -> Trace {
-    generate_memw_register_trace_from_rows_as(rows, form)
-}
-
-/// CPU's host fill of `ops`, in `form`.
-pub(crate) fn cpu_host(ops: &[CpuOperation], decode: &DecodeTable, form: TraceForm) -> Trace {
-    generate_cpu_trace_as(ops, decode, form)
-}
-
-/// CPU's host fill of `ops` under the in-row register format, `sides` (one an
-/// op) in its five slot columns, in `form`.
+/// CPU's host fill of `ops`, `sides` (one an op) in its five slot columns, in
+/// `form`.
 pub(crate) fn cpu_in_row_host(
     ops: &[CpuOperation],
     sides: &[CpuSide],
@@ -446,9 +399,6 @@ pub(crate) fn mismatches(want: &[u64], got: &[u64], rows: usize) -> Mismatches {
 /// The harness's vectors, relative to the workspace root.
 pub(crate) const HOST_KAT_VECTORS: &str = "crypto/math-cuda/tests/host_kat/fill_kat_vectors.h";
 
-/// The known-answer MEMW_R table: rows, then zero rows.
-const KAT_MEMW_R_ROWS: usize = 13;
-const KAT_MEMW_R_HEIGHT: usize = 16;
 /// The known-answer CPU table: three runs of eight instructions, every op
 /// class among them, and logs that take each in turn, then padding rows. The
 /// ops carry the run's timestamps from a cycle well into the run; the table's
@@ -465,10 +415,9 @@ const KAT_SHIFT_HEIGHT: usize = 128;
 const KAT_KECCAK_OPS: usize = 4;
 const KAT_KECCAK_CASES: [(usize, usize, usize, usize); 2] = [(0, 2, 21, 32), (2, 2, 10, 20)];
 
-/// The known-answer CPU table's side records under the in-row register
-/// format, one a log: each slot word seeded random, or zero (a slot the row
-/// does not use), or `u32::MAX`.
-fn kat_cpu_sides(seed: u64, n: usize) -> Vec<CpuSide> {
+/// `n` side records from `seed`, one a log: each slot word seeded random, or
+/// zero (a slot the row does not use), or `u32::MAX`.
+pub(crate) fn cpu_sides(seed: u64, n: usize) -> Vec<CpuSide> {
     let mut rng = seed;
     (0..n)
         .map(|i| {
@@ -483,6 +432,15 @@ fn kat_cpu_sides(seed: u64, n: usize) -> Vec<CpuSide> {
             }
         })
         .collect()
+}
+
+/// A side record as the card's CPU fill reads it, field for field.
+#[cfg(all(feature = "cuda", feature = "parallel"))]
+pub(crate) fn side_record(side: &CpuSide) -> CpuSideC {
+    CpuSideC {
+        prev_ts: side.prev_ts,
+        old_rd: side.old_rd,
+    }
 }
 
 /// The known-answer decode table (the CPU table's docs).
@@ -568,31 +526,6 @@ pub(crate) fn host_kat_vectors() -> String {
          #pragma once\n#include <cstdint>\n\n",
     );
 
-    // MEMW_R.
-    let rows = memw_r_rows(0x4D45_4D57, KAT_MEMW_R_ROWS);
-    let words = col_major(&memw_r_host(&rows, TraceForm::Wide));
-    assert_eq!(
-        words.len(),
-        KAT_MEMW_R_HEIGHT * math_cuda::fill::MEMW_R_COLUMNS
-    );
-    s += &format!(
-        "// MEMW_R: {KAT_MEMW_R_ROWS} rows, then zero rows to {KAT_MEMW_R_HEIGHT}.\n\
-         inline constexpr uint64_t KAT_MEMW_R_N = {KAT_MEMW_R_ROWS};\n\
-         inline constexpr uint64_t KAT_MEMW_R_HEIGHT = {KAT_MEMW_R_HEIGHT};\n\
-         inline const RegRowC KAT_MEMW_R_ROWS[KAT_MEMW_R_N] = {{\n"
-    );
-    for r in &rows {
-        let c = r.card_record();
-        s += &format!(
-            "    {{{}ull, {}u, {}u, {}u, {}u, {}u, {}, {}, {}}},\n",
-            c.timestamp, c.val0, c.val1, c.old0, c.old1, c.old_ts_lo, c.address, c.is_read, c.pad
-        );
-    }
-    s += "};\n// Column-major: column c's rows from c * KAT_MEMW_R_HEIGHT.\n";
-    s += "inline const uint64_t KAT_MEMW_R_WORDS[] = {\n";
-    s += &c_list(&u64s(words), 6);
-    s += "};\n\n";
-
     // SHIFT.
     let ops = shift_ops(0x5348_4946, KAT_SHIFT_OPS);
     let words = col_major(&shift_host(&ops, TraceForm::Wide));
@@ -631,8 +564,15 @@ pub(crate) fn host_kat_vectors() -> String {
         .map(|i| cpu_log(&mut rng, &decode, i % entries.len(), i % 3 == 0))
         .collect();
     let ops = cpu_ops(&logs, KAT_CPU_FIRST_CYCLE, &decode);
-    let words = col_major(&cpu_host(&ops, &decode, TraceForm::Wide));
-    assert_eq!(words.len(), KAT_CPU_HEIGHT * math_cuda::fill::CPU_COLUMNS);
+    // The table with a side record a log; its first columns are the table's
+    // without them (the card's fill without side records).
+    let sides = cpu_sides(0x5349_4445, KAT_CPU_LOGS);
+    let in_row = col_major(&cpu_in_row_host(&ops, &sides, &decode, TraceForm::Wide));
+    assert_eq!(
+        in_row.len(),
+        KAT_CPU_HEIGHT * math_cuda::fill::CPU_IN_ROW_COLUMNS
+    );
+    let words = &in_row[..KAT_CPU_HEIGHT * math_cuda::fill::CPU_COLUMNS];
     let absent = runs[0].first_pc + 2;
     assert_eq!(decode.row(absent), None);
     s += &format!(
@@ -689,19 +629,8 @@ pub(crate) fn host_kat_vectors() -> String {
     s += &c_list(&u64s(words.iter().copied()), 6);
     s += "};\n\n";
 
-    // CPU under the in-row register format: the same logs, a side record each.
-    let sides = kat_cpu_sides(0x5349_4445, KAT_CPU_LOGS);
-    let in_row = col_major(&cpu_in_row_host(&ops, &sides, &decode, TraceForm::Wide));
-    assert_eq!(
-        in_row.len(),
-        KAT_CPU_HEIGHT * math_cuda::fill::CPU_IN_ROW_COLUMNS
-    );
-    assert_eq!(
-        in_row[..words.len()],
-        words[..],
-        "the in-row table's first columns are the other format's"
-    );
-    s += "// CPU under the in-row register format: the same logs, a side record each (a slot\n\
+    // The same logs, a side record each.
+    s += "// CPU with side records: the same logs, a side record each (a slot\n\
           // word random, zero or 2^32 - 1), in five more columns; the padding rows' zero.\n\
           inline const CpuSideC KAT_CPU_SIDES[KAT_CPU_N] = {\n";
     for side in &sides {
@@ -769,19 +698,22 @@ pub(crate) fn host_kat_vectors() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tables::{cpu, memw_register};
+    use crate::tables::cpu;
 
     /// The card's column counts are the prover's tables', and a log is the
     /// record it uploads as.
     #[test]
     fn the_card_layouts_are_the_prover_tables() {
         use math_cuda::fill as f;
-        assert_eq!(f::MEMW_R_COLUMNS, memw_register::cols::NUM_COLUMNS);
         assert_eq!(f::SHIFT_COLUMNS, shift::cols::NUM_COLUMNS);
         assert_eq!(f::CPU_COLUMNS, cpu::cols::NUM_COLUMNS);
+        assert_eq!(f::CPU_IN_ROW_COLUMNS, cpu::inrow_cols::NUM_COLUMNS_INROW);
         assert_eq!(f::KECCAK_RND_COLUMNS, keccak_rnd::cols::NUM_COLUMNS);
         assert_eq!(std::mem::size_of::<Log>(), std::mem::size_of::<LogC>());
-        assert_eq!(std::mem::size_of::<f::RegRowC>(), 32);
+        assert_eq!(
+            std::mem::size_of::<CpuSide>(),
+            std::mem::size_of::<CpuSideC>()
+        );
         assert_eq!(std::mem::size_of::<KeccakOpC>(), 408);
     }
 
@@ -803,44 +735,6 @@ mod tests {
         // no padding between them (asserted by the callers' offsets), so every
         // byte read is initialized.
         unsafe { std::slice::from_raw_parts((value as *const T).cast::<u8>(), n) }.to_vec()
-    }
-
-    /// A register row's record: its fields, and its 32 bytes as uploaded.
-    #[test]
-    fn a_register_row_encodes_field_for_field() {
-        let row = RegRow::new(
-            2 * 37,
-            0x3_0000_0010,
-            0x1111_2222,
-            0x3333_4444,
-            0x5555_6666,
-            0x7777_8888,
-            0x3_0000_0001,
-            true,
-        );
-        let c = row.card_record();
-        let want = math_cuda::fill::RegRowC {
-            timestamp: 0x3_0000_0010,
-            val0: 0x1111_2222,
-            val1: 0x3333_4444,
-            old0: 0x5555_6666,
-            old1: 0x7777_8888,
-            old_ts_lo: 1,
-            address: 37,
-            is_read: 1,
-            pad: 0,
-        };
-        assert_eq!(c, want);
-        #[rustfmt::skip]
-        let bytes = [
-            0x10, 0, 0, 0, 3, 0, 0, 0,
-            0x22, 0x22, 0x11, 0x11, 0x44, 0x44, 0x33, 0x33,
-            0x66, 0x66, 0x55, 0x55, 0x88, 0x88, 0x77, 0x77,
-            1, 0, 0, 0, 37, 0, 1, 0,
-        ];
-        assert_eq!(bytes_of(&c), bytes);
-        let write = RegRow::new(0, 9, 0, 0, 0, 0, 8, false).card_record();
-        assert_eq!((write.is_read, write.address, write.old_ts_lo), (0, 0, 8));
     }
 
     /// A shift op's record: its fields, and its field bytes as uploaded (the
@@ -978,14 +872,6 @@ mod tests {
     /// The synthetic sets are what the module docs say.
     #[test]
     fn the_synthetic_sets_have_their_shapes() {
-        for r in memw_r_rows(SEEDS[0], 1 << 12)
-            .iter()
-            .map(RegRow::card_record)
-        {
-            let ts_lo = (r.timestamp & 0xFFFF_FFFF) as u32;
-            assert!((8..1 << 34).contains(&r.timestamp));
-            assert!(ts_lo > r.old_ts_lo && ts_lo - r.old_ts_lo <= 1 << 16);
-        }
         let decode = parsed_decode(SEEDS[0], 256);
         assert_eq!(decode.runs().len(), RUN_BASES.len());
         let logs = cpu_logs(SEEDS[0], 1 << 12, &decode);
@@ -1024,21 +910,15 @@ mod tests {
     fn every_synthetic_input_is_the_same_words_wide_and_packed() {
         let decode = program_decode();
         for seed in SEEDS {
-            let rows = memw_r_rows(seed, CHUNK_ROWS);
-            let m = packed_and_wide(
-                &memw_r_host(&rows, TraceForm::Narrow),
-                &memw_r_host(&rows, TraceForm::Wide),
-            );
-            assert_eq!(m, Mismatches::default(), "MEMW_R seed {seed}");
-
             let ops = cpu_ops(
                 &cpu_logs(seed, CHUNK_ROWS, &decode),
                 CPU_FIRST_CYCLE,
                 &decode,
             );
+            let sides = cpu_sides(seed, CHUNK_ROWS);
             let m = packed_and_wide(
-                &cpu_host(&ops, &decode, TraceForm::Narrow),
-                &cpu_host(&ops, &decode, TraceForm::Wide),
+                &cpu_in_row_host(&ops, &sides, &decode, TraceForm::Narrow),
+                &cpu_in_row_host(&ops, &sides, &decode, TraceForm::Wide),
             );
             assert_eq!(m, Mismatches::default(), "CPU seed {seed}");
 
@@ -1055,18 +935,20 @@ mod tests {
     /// where it is.
     #[test]
     fn one_changed_word_is_one_mismatch() {
-        let rows = memw_r_rows(SEEDS[1], 100);
-        let want = col_major(&memw_r_host(&rows, TraceForm::Wide));
-        let height = 128;
-        let mut got = col_major(&memw_r_host(&rows, TraceForm::Narrow));
+        let ops = shift_ops(SEEDS[1], 100);
+        let wide = shift_host(&ops, TraceForm::Wide);
+        let height = wide.num_rows();
+        let want = col_major(&wide);
+        let mut got = col_major(&shift_host(&ops, TraceForm::Narrow));
         assert_eq!(mismatches(&want, &got, height), Mismatches::default());
-        let at = memw_register::cols::OLD_1 * height + 41;
+        let column = 5;
+        let at = column * height + 41;
         got[at] ^= 1 << 7;
         assert_eq!(
             mismatches(&want, &got, height),
             Mismatches {
                 count: 1,
-                first: Some((memw_register::cols::OLD_1, 41, want[at], got[at])),
+                first: Some((column, 41, want[at], got[at])),
             }
         );
         assert_eq!(mismatches(&want, &got[..got.len() - 3], height).count, 4);
@@ -1074,8 +956,8 @@ mod tests {
 
     /// The harness's vectors are the host fills' of today: regenerated and
     /// compared with the committed file (`CARD_FILL_KAT_WRITE=1` writes it).
-    /// The CPU table's are in both register formats: without side records and
-    /// with them.
+    /// The CPU table's are without side records (its first columns) and with
+    /// them.
     #[test]
     fn the_host_kat_vectors_are_the_host_fills() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

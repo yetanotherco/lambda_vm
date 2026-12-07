@@ -102,8 +102,6 @@ pub mod lt_multiplicity_poc;
 #[cfg(test)]
 pub mod lt_tests;
 #[cfg(test)]
-pub mod memw_register_tests;
-#[cfg(test)]
 pub mod mul_mu_carrier_poc;
 #[cfg(test)]
 pub mod mul_tests;

@@ -64,7 +64,6 @@ pub mod mem_store2w;
 pub mod mem_store8;
 pub mod mem_storew;
 pub mod memw;
-pub mod memw_register;
 pub mod memw_w;
 pub mod mul;
 pub mod page;

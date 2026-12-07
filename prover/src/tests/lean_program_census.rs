@@ -50,7 +50,7 @@ pub(crate) fn vm_airs() -> Vec<(VmAir, &'static str)> {
         (Box::new(create_shift_air(&opts)), "SHIFT"),
         (Box::new(create_eq_air(&opts)), "EQ"),
         (Box::new(create_bytewise_air(&opts)), "BYTEWISE"),
-        (Box::new(create_memw_register_air(&opts)), "MEMW_R"),
+        (Box::new(create_register_residual_air(&opts)), "MEMW_R"),
         (Box::new(create_decode_air(&opts)), "DECODE"),
         (Box::new(create_mul_air(&opts)), "MUL"),
         (Box::new(create_dvrm_air(&opts)), "DVRM"),

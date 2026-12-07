@@ -78,7 +78,6 @@ fn word_build_rows(
         .expect("the run")
         .logs;
     let mut builder = WindowedTraceBuilder::new(&program, private, max_rows)
-        .and_then(|b| b.register_format(format.registers))
         .map(|b| b.keccak_rnd_form(format.keccak_rnd))
         .map(|b| b.ecdas_form(format.ecdas))
         .and_then(|b| b.page_run_log2(format.page_run_log2))
@@ -93,9 +92,7 @@ fn word_build_rows(
     traces
         .insert_streamed(chunks)
         .expect("every chunk has a placeholder");
-    if format.registers == crate::tables::register::RegisterFormat::InRow {
-        with_verifier_files(&program, &mut traces);
-    }
+    with_verifier_files(&program, &mut traces);
     traces
 }
 
@@ -2347,7 +2344,6 @@ fn field_capped_builder(
     use crate::tables::trace_builder::WindowedTraceBuilder;
     let words = format();
     let builder = WindowedTraceBuilder::new(program, &[], &MaxRowsConfig::small())
-        .and_then(|b| b.register_format(words.registers))
         .map(|b| b.keccak_rnd_form(words.keccak_rnd))
         .map(|b| b.ecdas_form(words.ecdas))
         .and_then(|b| b.page_run_log2(words.page_run_log2))

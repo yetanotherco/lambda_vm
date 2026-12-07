@@ -797,7 +797,6 @@ fn level_1_executes_over_a_words_blake3_base_and_refuses_its_tampers() {
 /// rounds; first fold 4.
 fn words_format(rounds: B3Rounds) -> BlockFormat {
     BlockFormat {
-        registers: crate::tables::register::RegisterFormat::InRow,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Lean,
         ..format(rounds, WhirFolds::Uniform)
     }

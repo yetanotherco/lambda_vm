@@ -1,6 +1,6 @@
-//! Under [`RegisterFormat::InRow`](super::register::RegisterFormat::InRow), CPU rows handle their
-//! own register tokens on [`BusId::Reg`]. This table receives Memw requests from CPU32, ECALL chips
-//! and HALT, and supplies register keep-alives when CPU's step range is too small.
+//! CPU rows handle their own register tokens on [`BusId::Reg`]. This table receives Memw requests
+//! from CPU32, ECALL chips and HALT, and supplies register keep-alives when CPU's step range is too
+//! small.
 //!
 //! Two IsHalfword limbs make each step positive and at most `2^32`. Keep-alives have no Memw
 //! requester, so `MU_KEEP` forces OLD = VAL to prevent invented writes. The verifier's
@@ -12,7 +12,6 @@ use stark::trace::TraceTable;
 
 use super::bitwise::{BitwiseHistogram, BitwiseOperation, BitwiseOperationType};
 use super::gpack::{TraceForm, WidthHint, generate_main};
-use super::memw_register::RegRow;
 use super::types::{BusId, GoldilocksExtension, GoldilocksField, VmTable};
 use crate::constraints::templates::emit_is_bit;
 
@@ -157,6 +156,89 @@ impl ConstraintSet<GoldilocksField, GoldilocksExtension> for ResidualConstraints
             let diff = b.main(0, old) - b.main(0, val);
             b.emit_base(4 + idx, keep * diff);
         }
+    }
+}
+
+/// One residual register row: a register access (any step in `[1, 2^32]`, both timestamps below
+/// `2^32`) or a keep-alive. 32 bytes: it is the largest persisted array of the walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RegRow {
+    timestamp: u64,
+    val: [u32; 2],
+    old: [u32; 2],
+    /// The old timestamp's low word; its high word is `timestamp`'s.
+    old_ts_lo: u32,
+    /// Register index 0..=255 (`base_address / 2`).
+    register: u16,
+    is_read: bool,
+    keep: bool,
+}
+
+const _: () = assert!(std::mem::size_of::<RegRow>() == 32);
+
+impl RegRow {
+    /// The row of an access to register `reg_addr / 2` (`reg_addr` is the even base address the
+    /// CPU sends) at `timestamp`, its value `val`, the old one `old` written at `old_ts`.
+    pub(crate) fn residual(
+        reg_addr: u64,
+        timestamp: u64,
+        val: [u32; 2],
+        old: [u32; 2],
+        old_ts: u64,
+        is_read: bool,
+    ) -> Self {
+        debug_assert_eq!(reg_addr % 2, 0, "register base_address must be even");
+        debug_assert!(
+            reg_addr / 2 <= u64::from(u16::MAX),
+            "register index exceeds u16"
+        );
+        RegRow {
+            timestamp,
+            val,
+            old,
+            old_ts_lo: old_ts as u32,
+            register: (reg_addr / 2) as u16,
+            is_read,
+            keep: false,
+        }
+    }
+
+    /// A keep-alive of register `reg_addr / 2`'s value `val`: its token at `old_ts` consumed and
+    /// produced again at `timestamp`.
+    pub(crate) fn keep_alive(reg_addr: u64, timestamp: u64, val: [u32; 2], old_ts: u64) -> Self {
+        RegRow {
+            keep: true,
+            ..Self::residual(reg_addr, timestamp, val, val, old_ts, true)
+        }
+    }
+
+    /// Whether the row is a keep-alive ([`Self::keep_alive`]).
+    pub(crate) fn is_keep(&self) -> bool {
+        self.keep
+    }
+
+    /// The register index.
+    pub(crate) fn register(&self) -> u16 {
+        self.register
+    }
+
+    pub(crate) fn timestamp(&self) -> u64 {
+        self.timestamp
+    }
+
+    pub(crate) fn is_read(&self) -> bool {
+        self.is_read
+    }
+
+    /// The new and the old value's two words.
+    pub(crate) fn words(&self) -> ([u32; 2], [u32; 2]) {
+        (self.val, self.old)
+    }
+
+    /// `timestamp − old timestamp`, the old one's high word the row's own.
+    pub(crate) fn step(&self) -> u64 {
+        let old = (self.timestamp & !0xFFFF_FFFF) | u64::from(self.old_ts_lo);
+        self.timestamp - old
     }
 }
 

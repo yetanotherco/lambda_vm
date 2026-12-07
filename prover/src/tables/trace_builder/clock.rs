@@ -112,13 +112,10 @@ mod tests {
         // The trace's last padded row writes the PC at the final PC token.
         // TIMESTAMP is the table's own clock `4·(row + 1)`; the AIR's base, four
         // times the rows before the table, puts it on the run's clock.
-        let trace = cpu::generate_cpu_trace(&ops, &artifacts.decode);
-        assert_eq!(trace.num_rows(), n + padding);
+        let rows = ops.len().next_power_of_two().max(4);
+        assert_eq!(rows, n + padding);
         let base = cpu::TIMESTAMP_STRIDE * first as u64;
-        let last_row = base
-            + *trace
-                .get_main(trace.num_rows() - 1, cpu::cols::TIMESTAMP)
-                .value();
+        let last_row = base + *cpu::timestamp_column(rows)[rows - 1].value();
         let final_pc = final_pc_timestamp(halt, padding);
         assert_eq!(last_row + 1, final_pc);
         assert!(final_pc >= CLOCK_LIMIT);

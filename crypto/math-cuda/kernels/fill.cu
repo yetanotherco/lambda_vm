@@ -1,10 +1,10 @@
 // A table's columns filled on the card from the records its rows come from,
 // instead of filled packed on the host and widened here (`widen_narrow_col_major`
-// in arith.cu): MEMW_R from its register rows, CPU from the executor's logs and
-// the program's decode table, KECCAK_RND from its keccak operations.
+// in arith.cu): CPU from the executor's logs and the program's decode table,
+// SHIFT from its ops, KECCAK_RND from its keccak operations.
 //
 // Each kernel writes exactly the words the prover's host fill writes for the
-// same rows (`prover/src/tables/{memw_register,cpu,keccak_rnd}.rs`), every one
+// same rows (`prover/src/tables/{cpu,shift,keccak_rnd}.rs`), every one
 // canonical as `FE::from(u64)` makes it, column-major (`out[col * height + row]`):
 // the layout a table's run of columns has in the multilinear prover's resident
 // store, which is the layout the widen writes. A kernel covers every row of the
@@ -43,25 +43,6 @@ struct CpuSideC {
 };
 static_assert(sizeof(CpuSideC) == 20, "CpuSideC is 20 bytes");
 static_assert(offsetof(CpuSideC, old_rd) == 12, "CpuSideC field order");
-
-// One MEMW_R row (`memw_register.rs`, `RegRow`): `address` is the register
-// index, `old_ts_lo` the old timestamp's low word (its high word is the
-// timestamp's), `is_read` 0 or 1, `pad` 0.
-struct RegRowC {
-    uint64_t timestamp;
-    uint32_t val0;
-    uint32_t val1;
-    uint32_t old0;
-    uint32_t old1;
-    uint32_t old_ts_lo;
-    uint16_t address;
-    uint8_t is_read;
-    uint8_t pad;
-};
-static_assert(sizeof(RegRowC) == 32, "RegRowC is 32 bytes");
-static_assert(offsetof(RegRowC, old_ts_lo) == 24, "RegRowC field order");
-static_assert(offsetof(RegRowC, address) == 28, "RegRowC field order");
-static_assert(offsetof(RegRowC, is_read) == 30, "RegRowC field order");
 
 // One DECODE row (`types.rs`, `DecodeEntry`): the pc, the extended immediate,
 // then `ShrunkDecode`'s fields as bytes (flags 0 or 1).
@@ -171,46 +152,6 @@ struct RowWriter {
 };
 
 }  // namespace fill
-
-// ---------------------------------------------------------------------------
-// MEMW_R (`memw_register.rs`, `generate_memw_register_trace_from_rows_as`)
-// ---------------------------------------------------------------------------
-
-namespace memw_r_cols {
-constexpr uint32_t ADDRESS = 0;
-constexpr uint32_t TIMESTAMP_0 = 1;
-constexpr uint32_t VAL_0 = 3;
-constexpr uint32_t VAL_1 = 4;
-constexpr uint32_t OLD_0 = 5;
-constexpr uint32_t OLD_1 = 6;
-constexpr uint32_t OLD_TIMESTAMP_LO = 7;
-constexpr uint32_t MU_READ = 8;
-constexpr uint32_t MU_WRITE = 9;
-constexpr uint32_t NUM_COLUMNS = 10;
-}  // namespace memw_r_cols
-
-// Rows `[0, n)` from `rows`, rows `[n, height)` zero. One thread a row.
-extern "C" __global__ void fill_memw_r(const RegRowC *rows, uint64_t n, uint64_t height,
-                                       uint64_t *out) {
-    namespace c = memw_r_cols;
-    uint64_t row = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= height) return;
-    const fill::RowWriter w{out, height, row};
-    if (row >= n) {
-        w.zeros(0, c::NUM_COLUMNS);
-        return;
-    }
-    const RegRowC r = rows[row];
-    w.word(c::ADDRESS, r.address);
-    w.dword_wl(c::TIMESTAMP_0, r.timestamp);
-    w.word(c::VAL_0, r.val0);
-    w.word(c::VAL_1, r.val1);
-    w.word(c::OLD_0, r.old0);
-    w.word(c::OLD_1, r.old1);
-    w.word(c::OLD_TIMESTAMP_LO, r.old_ts_lo);
-    w.word(c::MU_READ, r.is_read != 0);
-    w.word(c::MU_WRITE, r.is_read == 0);
-}
 
 // ---------------------------------------------------------------------------
 // SHIFT (`shift.rs`, `generate_shift_trace_segments_as` and

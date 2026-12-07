@@ -1,8 +1,7 @@
 //! A table's columns filled on the card from the records its rows come from
 //! (`kernels/fill.cu`), instead of filled packed on the host and widened on the
-//! card ([`crate::narrow`]): MEMW_R from its register rows, CPU from the
-//! executor's logs and the program's decode table, KECCAK_RND from its keccak
-//! operations.
+//! card ([`crate::narrow`]): CPU from the executor's logs and the program's
+//! decode table, SHIFT from its ops, KECCAK_RND from its keccak operations.
 //!
 //! Each kernel writes the words the prover's host fill writes for the same
 //! rows, padding rows included, column-major (`out[col · height + row]`): a
@@ -35,8 +34,6 @@ use crate::narrow::NarrowInput;
 
 const FILL_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fill.cubin"));
 
-/// MEMW_R's columns (`memw_register::cols::NUM_COLUMNS`).
-pub const MEMW_R_COLUMNS: usize = 10;
 /// SHIFT's columns (`shift::cols::NUM_COLUMNS`).
 pub const SHIFT_COLUMNS: usize = 29;
 /// CPU's columns (`cpu::cols::NUM_COLUMNS`).
@@ -85,22 +82,6 @@ const _: () = {
     assert!(std::mem::size_of::<CpuSideC>() == 20);
     assert!(std::mem::offset_of!(CpuSideC, old_rd) == 12);
 };
-
-/// One MEMW_R row (the prover's `RegRow`): `address` the register index,
-/// `old_ts_lo` the old timestamp's low word, `is_read` 0 or 1, `pad` 0.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RegRowC {
-    pub timestamp: u64,
-    pub val0: u32,
-    pub val1: u32,
-    pub old0: u32,
-    pub old1: u32,
-    pub old_ts_lo: u32,
-    pub address: u16,
-    pub is_read: u8,
-    pub pad: u8,
-}
 
 /// One DECODE row (the prover's `DecodeEntry`): the pc, the extended
 /// immediate, then `ShrunkDecode`'s fields as bytes (flags 0 or 1).
@@ -199,10 +180,6 @@ pub struct ShiftOpC {
 const _: () = {
     assert!(size_of::<LogC>() == 40);
     assert!(offset_of!(LogC, dst_val) == 32);
-    assert!(size_of::<RegRowC>() == 32);
-    assert!(offset_of!(RegRowC, old_ts_lo) == 24);
-    assert!(offset_of!(RegRowC, address) == 28);
-    assert!(offset_of!(RegRowC, is_read) == 30);
     assert!(size_of::<DecodeEntryC>() == 32);
     assert!(offset_of!(DecodeEntryC, read_register1) == 16);
     assert!(offset_of!(DecodeEntryC, mem_flags) == 31);
@@ -217,12 +194,11 @@ const _: () = {
     assert!(offset_of!(ShiftOpC, word_instr) == 19);
 };
 
-// SAFETY: each is `#[repr(C)]` plain data whose padding no kernel reads
-// (`RegRowC::pad` is a named field; the row families' structs end in
-// padding), so its bytes on the card are the struct the kernel declares.
+// SAFETY: each is `#[repr(C)]` plain data whose padding no kernel reads (the
+// row families' structs end in padding), so its bytes on the card are the
+// struct the kernel declares.
 unsafe impl DeviceRepr for LogC {}
 unsafe impl DeviceRepr for CpuSideC {}
-unsafe impl DeviceRepr for RegRowC {}
 unsafe impl DeviceRepr for DecodeEntryC {}
 unsafe impl DeviceRepr for DecodeRunC {}
 unsafe impl DeviceRepr for KeccakOpC {}
@@ -256,7 +232,6 @@ pub struct FillTimes {
 
 struct Module {
     _module: Arc<CudaModule>,
-    memw_r: CudaFunction,
     shift: CudaFunction,
     cpu: CudaFunction,
     keccak_rnd: CudaFunction,
@@ -275,7 +250,6 @@ fn module() -> Result<&'static Module> {
     let be = backend()?;
     let module = be.ctx.load_module(Ptx::from_binary(FILL_CUBIN.to_vec()))?;
     let m = Module {
-        memw_r: module.load_function("fill_memw_r")?,
         shift: module.load_function("fill_shift")?,
         cpu: module.load_function("fill_cpu_from_logs")?,
         keccak_rnd: module.load_function("fill_keccak_rnd")?,
@@ -338,46 +312,6 @@ fn row_grid(rows: usize, block: u32) -> Result<u32> {
     u32::try_from(rows.div_ceil(block as usize)).map_err(|_| crate::invalid_value())
 }
 
-/// MEMW_R's `height` rows into `dst` (`height × MEMW_R_COLUMNS` words,
-/// column-major): `rows`, then zero rows. All on `stream`; returns once the
-/// kernel is done.
-pub fn fill_memw_r_into(
-    stream: &Arc<CudaStream>,
-    rows: &[RegRowC],
-    height: usize,
-    dst: &mut CudaViewMut<u64>,
-) -> Result<FillTimes> {
-    ensure!(rows.len() <= height, "more rows than the table");
-    ensure_eq!(dst.len(), height * MEMW_R_COLUMNS, "the table's words");
-    if height == 0 {
-        return Ok(FillTimes {
-            upload_ms: 0.0,
-            kernel_ms: 0.0,
-            upload_bytes: 0,
-        });
-    }
-    let m = module()?;
-    let clock = Clock::start(stream)?;
-    let records = upload(stream, rows)?;
-    clock.uploaded.record(stream)?;
-    let (n, height_u64) = (rows.len() as u64, height as u64);
-    unsafe {
-        stream
-            .launch_builder(&m.memw_r)
-            .arg(&records)
-            .arg(&n)
-            .arg(&height_u64)
-            .arg(dst)
-            .launch(LaunchConfig {
-                grid_dim: (row_grid(height, ROW_BLOCK)?, 1, 1),
-                block_dim: (ROW_BLOCK, 1, 1),
-                shared_mem_bytes: 0,
-            })?;
-    }
-    clock.done.record(stream)?;
-    clock.finish(size_of_val(rows))
-}
-
 /// A program's decode table on the card, uploaded once: the entries in pc
 /// order and the runs of pcs 4 apart.
 pub struct CardDecode {
@@ -389,11 +323,6 @@ pub struct CardDecode {
 }
 
 impl CardDecode {
-    /// The entries, the runs and their count, as a kernel takes them.
-    pub(crate) fn parts(&self) -> (&CudaSlice<DecodeEntryC>, &CudaSlice<DecodeRunC>, u32) {
-        (&self.entries, &self.runs, self.nruns)
-    }
-
     /// `entries` and `runs` on `stream`. Refused unless the runs are ascending
     /// and disjoint and every row they name is an entry.
     pub fn upload(
@@ -625,24 +554,6 @@ pub enum RecordsInput<'a> {
         hold: Option<&'a Arc<dyn std::any::Any + Send + Sync>>,
         rows: usize,
     },
-    /// MEMW_R's `rows` rows: `records`' pieces in order, then zero rows.
-    MemwR {
-        records: &'a [&'a [RegRowC]],
-        rows: usize,
-    },
-    /// MEMW_R's `rows` rows as the walk wrote them in words mode
-    /// ([`crate::card_rows`], `LAMBDA_VM_CARD_ROWS=words`): a word a row,
-    /// `timestamp | old_timestamp << 32`, or a marker (low half 0) whose high
-    /// half less `whole_base` indexes `whole`. `decode(from, to)` gives rows
-    /// `from..to` decoded on the host (the rows the card cannot build, and
-    /// every row where the card does not build them).
-    MemwRWords {
-        words: &'a [&'a [u64]],
-        whole: &'a [&'a [RegRowC]],
-        whole_base: u64,
-        rows: usize,
-        decode: &'a (dyn Fn(usize, usize) -> Vec<RegRowC> + Sync),
-    },
     /// SHIFT's `rows` rows: `records`' pieces in order, then padding rows.
     Shift {
         records: &'a [&'a [ShiftOpC]],
@@ -707,8 +618,6 @@ impl std::fmt::Debug for RecordsInput<'_> {
         let family = match self {
             Self::KeccakRnd { .. } => "KECCAK_RND",
             Self::Cpu { .. } => "CPU",
-            Self::MemwR { .. } => "MEMW_R",
-            Self::MemwRWords { .. } => "MEMW_R (words)",
             Self::Shift { .. } => "SHIFT",
             Self::B3lRound { .. } => "B3L_ROUND",
             Self::LfmChip { .. } => "LFM_CHIP",
@@ -728,8 +637,6 @@ impl RecordsInput<'_> {
         match self {
             Self::KeccakRnd { rows, .. }
             | Self::Cpu { rows, .. }
-            | Self::MemwR { rows, .. }
-            | Self::MemwRWords { rows, .. }
             | Self::Shift { rows, .. }
             | Self::B3lRound { rows, .. }
             | Self::LfmChip { rows, .. } => *rows,
@@ -742,7 +649,6 @@ impl RecordsInput<'_> {
             Self::KeccakRnd { .. } => KECCAK_RND_COLUMNS,
             Self::Cpu { sides, .. } if sides.iter().all(|piece| piece.is_empty()) => CPU_COLUMNS,
             Self::Cpu { .. } => CPU_IN_ROW_COLUMNS,
-            Self::MemwR { .. } | Self::MemwRWords { .. } => MEMW_R_COLUMNS,
             Self::Shift { .. } => SHIFT_COLUMNS,
             Self::B3lRound { .. } => B3L_ROUND_COLUMNS,
             Self::LfmChip { prefix, kind, .. } => prefix.cols() + kind.cols(),
@@ -757,11 +663,6 @@ impl RecordsInput<'_> {
             Self::Cpu { logs, sides, .. } => {
                 logs.iter().map(|piece| size_of_val(*piece)).sum::<usize>()
                     + sides.iter().map(|piece| size_of_val(*piece)).sum::<usize>()
-            }
-            Self::MemwR { records, .. } => records.iter().map(|piece| size_of_val(*piece)).sum(),
-            Self::MemwRWords { words, whole, .. } => {
-                words.iter().map(|piece| size_of_val(*piece)).sum::<usize>()
-                    + whole.iter().map(|piece| size_of_val(*piece)).sum::<usize>()
             }
             Self::Shift { records, .. } => records.iter().map(|piece| size_of_val(*piece)).sum(),
             Self::B3lRound { ops, .. } => size_of_val(*ops),
@@ -780,8 +681,6 @@ impl RecordsInput<'_> {
         match self {
             Self::KeccakRnd { ops, .. } => ops.len(),
             Self::Cpu { logs, .. } => logs.iter().map(|piece| piece.len()).sum(),
-            Self::MemwR { records, .. } => records.iter().map(|piece| piece.len()).sum(),
-            Self::MemwRWords { words, .. } => words.iter().map(|piece| piece.len()).sum(),
             Self::Shift { records, .. } => records.iter().map(|piece| piece.len()).sum(),
             Self::B3lRound { ops, .. } => ops.len(),
             Self::LfmChip { real, .. } => *real,
@@ -1026,26 +925,6 @@ fn fill_col_major_into_counted(
             }
             Ok(())
         }
-        RecordsInput::MemwR {
-            records: pieces,
-            rows,
-            ..
-        } => {
-            let records_dev = upload_pieces(stream, pieces)?;
-            launch_rows(stream, &m.memw_r, &records_dev, records.len(), rows, dst)
-        }
-        // Words where the card does not build the rows: every row decoded on
-        // the host, then today's fill.
-        RecordsInput::MemwRWords { rows, decode, .. } => {
-            let n = records.len();
-            let decoded = decode(0, n);
-            // Rows that could not be decoded come back short: refused.
-            if decoded.len() != n {
-                return Err(crate::invalid_value());
-            }
-            let records_dev = upload_pieces(stream, &[&decoded[..]])?;
-            launch_rows(stream, &m.memw_r, &records_dev, n, rows, dst)
-        }
         RecordsInput::Shift {
             records: pieces,
             rows,
@@ -1140,7 +1019,6 @@ pub(crate) enum Staged<'a> {
         /// ([`RecordsInput::Cpu`]); never cached.
         sides: Option<CudaSlice<CpuSideC>>,
     },
-    MemwR(CudaSlice<RegRowC>, usize),
     Shift(CudaSlice<ShiftOpC>, usize),
     B3lRound {
         ops: CudaSlice<B3lOpC>,
@@ -1158,9 +1036,6 @@ pub(crate) enum Staged<'a> {
         kind: LfmValues,
         real: usize,
     },
-    /// Written by another launch (a derived table, [`crate::card_rows`]):
-    /// nothing to launch here.
-    Elsewhere,
 }
 
 /// `records` copied up on `stream`, as [`fill_col_major_into`] copies them;
@@ -1189,14 +1064,6 @@ fn stage_counted<'a>(stream: &Arc<CudaStream>, records: RecordsInput<'a>) -> Res
             decode: decode.as_ref(),
             sides: upload_sides(stream, sides, n)?,
         },
-        RecordsInput::MemwR { records, .. } => Staged::MemwR(upload_pieces(stream, records)?, n),
-        RecordsInput::MemwRWords { decode, .. } => {
-            let decoded = decode(0, n);
-            if decoded.len() != n {
-                return Err(crate::invalid_value());
-            }
-            Staged::MemwR(upload_pieces(stream, &[&decoded[..]])?, n)
-        }
         RecordsInput::Shift { records, .. } => Staged::Shift(upload_pieces(stream, records)?, n),
         RecordsInput::B3lRound { ops, skip, .. } => Staged::B3lRound {
             nops: u32::try_from(ops.len()).map_err(|_| crate::invalid_value())?,
@@ -1283,7 +1150,6 @@ pub(crate) fn launch_staged(
             }
             Ok(())
         }
-        Staged::MemwR(records, n) => launch_rows(stream, &m.memw_r, records, *n, rows, dst),
         Staged::Shift(records, n) => launch_rows(stream, &m.shift, records, *n, rows, dst),
         Staged::B3lRound { ops, nops, skip } => {
             launch_b3l_round(stream, &m.b3l_round, ops, *nops, *skip, rows, dst)
@@ -1311,7 +1177,6 @@ pub(crate) fn launch_staged(
             rows,
             dst,
         ),
-        Staged::Elsewhere => Ok(()),
     }
 }
 

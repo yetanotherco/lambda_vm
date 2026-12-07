@@ -63,13 +63,7 @@ pub(super) fn unbalanced_with(
     traces: &mut Traces,
     over: &dyn Fn(&str) -> Option<Vec<BusInteraction>>,
 ) -> BTreeMap<u64, Vec<(Vec<u64>, i128)>> {
-    unbalanced_in(
-        program,
-        traces,
-        over,
-        crate::tables::register::RegisterFormat::InRow,
-    )
-    .0
+    unbalanced_in(program, traces, over).0
 }
 
 /// Each bus's leftover tuples and their nets ([`unbalanced`]'s).
@@ -82,9 +76,8 @@ pub(super) fn unbalanced_in(
     program: &Elf,
     traces: &mut Traces,
     over: &dyn Fn(&str) -> Option<Vec<BusInteraction>>,
-    registers: crate::tables::register::RegisterFormat,
 ) -> (Leftovers, usize) {
-    let nets = nets_in(program, traces, over, registers);
+    let nets = nets_in(program, traces, over);
     (nets.left, nets.memory_register_tokens)
 }
 
@@ -107,13 +100,7 @@ pub(super) fn nets_in(
     program: &Elf,
     traces: &mut Traces,
     over: &dyn Fn(&str) -> Option<Vec<BusInteraction>>,
-    registers: crate::tables::register::RegisterFormat,
 ) -> Nets {
-    assert_eq!(
-        registers,
-        crate::tables::register::RegisterFormat::InRow,
-        "the word walk builds in-row register tables only"
-    );
     let options = ProofOptions::default_test_options();
     let airs = crate::test_utils::word_trace_airs(program, &options, traces);
     let memory = u64::from(BusId::Memory);
@@ -337,14 +324,13 @@ fn nightly_windowed_bus_balance_matrix() {
     }
 }
 
-/// ★ The in-row register format (`RegisterFormat::InRow`): on the same
+/// ★ The in-row register format: on the same
 /// windowed builds, with the CPU rows checking their own register accesses,
 /// the residual register table taking the rest and the keep-alives, REGISTER a register a row and
 /// HALT's PC bridge on the REG bus, every inner bus balances — the REG bus is
 /// one of them, closed by REGISTER's verifier-known files — and no table puts
 /// a register token on the Memory bus any more.
 fn assert_in_row_register_format_balances_every_inner_bus(window: usize) {
-    use crate::tables::register::RegisterFormat;
     type Configure = Box<dyn Fn(WindowedTraceBuilder<'_>) -> WindowedTraceBuilder<'_>>;
     let configs: Vec<(&str, Configure)> = vec![
         ("plain", Box::new(|b| b)),
@@ -361,13 +347,8 @@ fn assert_in_row_register_format_balances_every_inner_bus(window: usize) {
         for name in PROGRAMS {
             let (program, logs) = run(name);
             for (config, configure) in &configs {
-                let mut traces = windowed(&program, &logs, &max_rows, window, &|b| {
-                    configure(b)
-                        .register_format(RegisterFormat::InRow)
-                        .expect("before any window")
-                });
-                let (left, tokens) =
-                    unbalanced_in(&program, &mut traces, &|_| None, RegisterFormat::InRow);
+                let mut traces = windowed(&program, &logs, &max_rows, window, &|b| configure(b));
+                let (left, tokens) = unbalanced_in(&program, &mut traces, &|_| None);
                 if !left.is_empty() || tokens != 0 {
                     failed.push(format!(
                         "{name} {sizes} window {window} {config}: {} · register tokens on Memory {tokens}",

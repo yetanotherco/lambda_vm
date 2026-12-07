@@ -21,16 +21,14 @@ use super::{LogSource, WalkCounts, WalkedWindow, WindowedTraceBuilder, walk_wind
 use crate::Error;
 use crate::tables::MaxRowsConfig;
 use crate::tables::decode::DecodeTable;
-use crate::tables::register::RegisterFormat;
 use crate::tables::trace_builder::walk_cuts::each_part_and_all;
 use crate::tests::windowed_builder_tests::{run, same_traces};
 
 const FOUR_PARTS: &str = "prescan,const,one-loop,slots";
 
-/// How a window is walked: its formats and batch.
+/// How a window is walked: its batch.
 #[derive(Clone, Copy)]
 struct Shape {
-    format: RegisterFormat,
     batch: usize,
 }
 
@@ -61,7 +59,6 @@ fn walked(
     };
     let walked = walk_window(
         decode,
-        shape.format,
         false,
         shape.batch,
         false.into(),
@@ -74,7 +71,6 @@ fn walked(
         &mut registers,
         first,
         &mut LogSource::Logs(logs),
-        None,
     )?;
     let refused = record.take_missing();
     Ok((walked, refused))
@@ -132,10 +128,7 @@ fn cuts_are_todays(name: &str, program: &Elf, input: &[u8], window: usize, shape
     let windows = windows(program, input, window);
     for (k, (first, logs, history)) in windows.iter().enumerate() {
         for (l, &level) in levels.iter().enumerate() {
-            let what = format!(
-                "{name}/{window}/{}/{:?} window {k} level {level:?}",
-                shape.batch, shape.format
-            );
+            let what = format!("{name}/{window}/{} window {k} level {level:?}", shape.batch);
             let (today, refused) = walked(
                 &decode,
                 shape,
@@ -201,8 +194,8 @@ fn cuts_are_todays(name: &str, program: &Elf, input: &[u8], window: usize, shape
     windows.len()
 }
 
-fn shape(format: RegisterFormat, batch: usize) -> Shape {
-    Shape { format, batch }
+fn shape(batch: usize) -> Shape {
+    Shape { batch }
 }
 
 /// ★ Every asm program and Rust guest, and an ethrex fixture, at windows from
@@ -227,20 +220,14 @@ mod the_walk_cuts_emit_today_s_lists {
     #[test]
     #[ignore = "nightly trace-builder equivalence matrix"]
     fn nightly_asm_short_windows() {
-        let windows = asm_programs(&[
-            (7, shape(RegisterFormat::InRow, 3)),
-            (33, shape(RegisterFormat::InRow, 2048)),
-        ]);
+        let windows = asm_programs(&[(7, shape(3)), (33, shape(2048))]);
         assert!(windows > 1000, "{windows} windows compared");
     }
 
     #[test]
     #[ignore = "nightly trace-builder equivalence matrix"]
     fn nightly_asm_long_windows() {
-        asm_programs(&[
-            (4096, shape(RegisterFormat::InRow, 5)),
-            (4096, shape(RegisterFormat::InRow, 2048)),
-        ]);
+        asm_programs(&[(4096, shape(5)), (4096, shape(2048))]);
     }
 
     #[test]
@@ -249,7 +236,7 @@ mod the_walk_cuts_emit_today_s_lists {
         let mut windows = 0;
         for name in RUST_GUESTS {
             let program = rust_elf(name);
-            windows += cuts_are_todays(name, &program, &[], 4096, shape(RegisterFormat::InRow, 7));
+            windows += cuts_are_todays(name, &program, &[], 4096, shape(7));
         }
         assert!(windows > 0, "compared Rust guest windows");
     }
@@ -262,16 +249,7 @@ mod the_walk_cuts_emit_today_s_lists {
         for name in WORD_PROGRAMS.into_iter().chain(["test_ecrec"]) {
             let (program, _) = run(name);
             for (window, batch) in [(7, 3), (4096, 5)] {
-                windows += cuts_are_todays(
-                    name,
-                    &program,
-                    &[],
-                    window,
-                    Shape {
-                        format: RegisterFormat::InRow,
-                        batch,
-                    },
-                );
+                windows += cuts_are_todays(name, &program, &[], window, Shape { batch });
             }
         }
         assert!(windows > 0, "compared word-memory windows");
@@ -286,10 +264,7 @@ mod the_walk_cuts_emit_today_s_lists {
             &ethrex,
             &input,
             1 << 16,
-            Shape {
-                format: RegisterFormat::InRow,
-                batch: 2048,
-            },
+            Shape { batch: 2048 },
         );
         assert!(windows > 0, "compared ethrex windows");
     }
@@ -339,17 +314,8 @@ fn check_word_memory_tables(
         },
         WalkCuts::parse(None).unwrap(),
     ];
-    let build = |walkers, cuts| {
-        built_with_memory(
-            program,
-            input,
-            &max_rows,
-            window,
-            walkers,
-            (2, cuts),
-            RegisterFormat::InRow,
-        )
-    };
+    let build =
+        |walkers, cuts| built_with_memory(program, input, &max_rows, window, walkers, (2, cuts));
     let (want, want_order) = build(1, four_parts);
     assert!(!want_order.is_empty(), "{name}: streamed chunks");
     for walkers in [1, 3, 6] {
@@ -376,10 +342,7 @@ fn a_halting_cycle_before_the_last_window_is_refused_with_or_without_the_prescan
     let builder = WindowedTraceBuilder::new(&program, &[], &max_rows).expect("the builder");
     let decode = Arc::clone(&builder.decode);
     drop(builder);
-    let shape = Shape {
-        format: RegisterFormat::InRow,
-        batch: 3,
-    };
+    let shape = Shape { batch: 3 };
     let (first, logs, history) = windows(&program, &[], 7)
         .into_iter()
         .nth(1)
@@ -418,13 +381,9 @@ fn a_halting_cycle_before_the_last_window_is_refused_with_or_without_the_prescan
 }
 
 /// ★ A run built with each cut alone on three walkers and with every cut on
-/// one and on three, under both register formats, hands its chunks out in the order
+/// one and on three hands its chunks out in the order
 /// and builds the tables, row for row, the run without cuts does.
-fn assert_walk_cuts_build_the_same_tables(
-    format: RegisterFormat,
-    window: usize,
-    programs: &[&str],
-) {
+fn assert_walk_cuts_build_the_same_tables(window: usize, programs: &[&str]) {
     // Runs `test_ecrec`: the ECREC forgery switch stays off meanwhile.
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     let max_rows = MaxRowsConfig::small();
@@ -432,14 +391,14 @@ fn assert_walk_cuts_build_the_same_tables(
     let mut chunks = 0usize;
     for &name in programs {
         let (program, _) = run(name);
-        let (want, want_order) = built(&program, &max_rows, window, 2, (2, none), format);
+        let (want, want_order) = built(&program, &max_rows, window, 2, (2, none));
         chunks += want_order.len();
         for (arm, cuts) in each_part_and_all() {
             // Each part on three walkers; every part on one and three.
             let walkers: &[usize] = if arm == "all" { &[1, 3] } else { &[3] };
             for &walkers in walkers {
-                let what = format!("{name}/{format:?}/{window}/{arm}/{walkers}");
-                let (got, order) = built(&program, &max_rows, window, walkers, (2, cuts), format);
+                let what = format!("{name}/{window}/{arm}/{walkers}");
+                let (got, order) = built(&program, &max_rows, window, walkers, (2, cuts));
                 assert_eq!(order, want_order, "{what}: the hand-out");
                 same_traces(&want, &got);
             }
@@ -449,20 +408,16 @@ fn assert_walk_cuts_build_the_same_tables(
 }
 
 #[test]
-fn walk_cuts_build_the_same_tables_in_each_register_format() {
-    // The word walk takes the in-row register format alone.
-    let format = RegisterFormat::InRow;
-    assert_walk_cuts_build_the_same_tables(format, 7, &["test_keccak256"]);
+fn walk_cuts_build_the_same_tables() {
+    assert_walk_cuts_build_the_same_tables(7, &["test_keccak256"]);
 }
 
 #[test]
 #[ignore = "nightly trace-builder equivalence matrix"]
 fn nightly_walk_cuts_table_matrix() {
-    // The word walk takes the in-row register format alone.
-    let format = RegisterFormat::InRow;
     for window in [7, 4096] {
-        assert_walk_cuts_build_the_same_tables(format, window, &PROGRAMS[..7]);
-        assert_walk_cuts_build_the_same_tables(format, window, &PROGRAMS[7..]);
+        assert_walk_cuts_build_the_same_tables(window, &PROGRAMS[..7]);
+        assert_walk_cuts_build_the_same_tables(window, &PROGRAMS[7..]);
     }
 }
 

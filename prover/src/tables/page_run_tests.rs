@@ -779,7 +779,6 @@ fn statement_with_heap(format: &BlockFormat, heap: u64) -> (OwnedBlockStatement,
         &counts,
         &inputs,
         format.keccak_rnd,
-        format.registers,
         format.ecdas,
     );
     airs.with_word_memory_at(
@@ -1258,7 +1257,6 @@ fn prepared_over(pages: &[PageConfig], format: &BlockFormat) -> Vec<(String, Vec
         &counts,
         &inputs,
         format.keccak_rnd,
-        format.registers,
         format.ecdas,
     );
     airs.with_word_memory_at(

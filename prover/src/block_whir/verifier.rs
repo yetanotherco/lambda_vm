@@ -156,7 +156,6 @@ pub(crate) fn block_frame_laps(
         statement.table_counts,
         &inputs,
         format.keccak_rnd,
-        format.registers,
         format.ecdas,
     );
     airs.with_word_memory_at(proof_options, words, &page_configs, format.page_run_log2)?;
@@ -204,17 +203,14 @@ pub(crate) fn block_frame_laps(
             .zip(statement.table_num_vars)
             .map(|(air, &num_vars)| (air.name(), num_vars)),
     )?;
-    // Under the in-row register format MEMW_R's slot holds the residual register tables,
-    // their rows capped.
-    if format.registers == crate::tables::register::RegisterFormat::InRow {
-        check_residual_rows(
-            air_refs
-                .iter()
-                .zip(statement.table_num_vars)
-                .filter(|(air, _)| air.name().starts_with("MEMW_R["))
-                .map(|(_, &num_vars)| num_vars),
-        )?;
-    }
+    // MEMW_R's slots hold the residual register tables, their rows capped.
+    check_residual_rows(
+        air_refs
+            .iter()
+            .zip(statement.table_num_vars)
+            .filter(|(air, _)| air.name().starts_with("MEMW_R["))
+            .map(|(_, &num_vars)| num_vars),
+    )?;
     // Under local lookups: every receiver of a local bus is a LOCAL_BYTES
     // table, and every LOCAL_BYTES table is 2^16 rows.
     let local_base = format.local_lookups().then_some(expected);

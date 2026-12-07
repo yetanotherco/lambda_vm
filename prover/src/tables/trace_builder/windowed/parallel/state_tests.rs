@@ -19,7 +19,6 @@ use super::super::{ChunkJob, WindowedTraceBuilder};
 use super::{ExecWindow, RunEnd, finish_state, finish_state_hoisted, walk_windows_from_history};
 use crate::Error;
 use crate::tables::MaxRowsConfig;
-use crate::tables::register::RegisterFormat;
 use crate::tables::trace_builder::Traces;
 use crate::tables::trace_builder::host_hoist::calls;
 use crate::test_utils::asm_elf_bytes;
@@ -197,7 +196,6 @@ fn record_build(
     let mut builder =
         WindowedTraceBuilder::new_with(program, input, &max_rows, hoist)?.drop_streamed_ops()?;
     builder = builder
-        .register_format(RegisterFormat::InRow)?
         .keccak_rnd_form(crate::block_whir::BlockFormat::production().keccak_rnd)
         .ecdas_form(crate::block_whir::BlockFormat::production().ecdas)
         .light_walk(2)?;

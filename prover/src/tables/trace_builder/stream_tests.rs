@@ -551,9 +551,7 @@ fn the_stream_is_the_finish_under(
 /// configuration (cuts, packed, written packed, dropped, LT merged).
 fn word_configs() -> Vec<(&'static str, Configure)> {
     fn words(b: WindowedTraceBuilder<'_>) -> WindowedTraceBuilder<'_> {
-        use crate::tables::register::RegisterFormat;
-        b.register_format(RegisterFormat::InRow)
-            .expect("before any window")
+        b
     }
     vec![
         ("words", Box::new(words)),
@@ -625,7 +623,6 @@ fn the_word_format_tables_match_the_verifiers_air_shapes() {
         &header.table_counts,
         &inputs,
         crate::tables::keccak_rnd::KeccakRndForm::default(),
-        crate::tables::register::RegisterFormat::InRow,
         crate::tables::ecdas::EcdasForm::Bytes,
     );
     airs.with_word_memory(&opts, header.word_counts, &header.page_configs)
@@ -1898,10 +1895,7 @@ fn the_keccak_w_split_streams_the_same_tables() {
     use super::keccak_w_split_test;
     use crate::tables::gpack::split_fills;
     fn words(b: WindowedTraceBuilder<'_>, keccak_rows: usize) -> WindowedTraceBuilder<'_> {
-        use crate::tables::register::RegisterFormat;
-        b.register_format(RegisterFormat::InRow)
-            .expect("before any window")
-            .keccak_rnd_chunks_at_finish(32)
+        b.keccak_rnd_chunks_at_finish(32)
             .expect("rows")
             .cuts_at_finish(keccak_rows, 16, 1)
             .expect("rows")
@@ -2104,7 +2098,6 @@ fn streamed_rows(
 /// The block's builder flags over `b` (as `block_whir` sets them, KECCAK_RND
 /// filled on the card as records), under the word format's (`words`).
 fn block_like(b: WindowedTraceBuilder<'_>, words: bool) -> WindowedTraceBuilder<'_> {
-    use crate::tables::register::RegisterFormat;
     let b = cut(b, CutPadding::LastTable)
         .lt_merge()
         .p4_rows_on_pool()
@@ -2117,8 +2110,7 @@ fn block_like(b: WindowedTraceBuilder<'_>, words: bool) -> WindowedTraceBuilder<
     if !words {
         return b;
     }
-    b.register_format(RegisterFormat::InRow)
-        .expect("before any window")
+    b
 }
 
 #[test]

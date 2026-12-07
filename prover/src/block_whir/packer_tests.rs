@@ -16,7 +16,6 @@ use stark::proof::options::ProofOptions;
 #[test]
 fn streamed_chunks_are_laid_out_with_the_verifiers_airs() {
     use super::{BlockFormat, DynAir};
-    use crate::tables::register::RegisterFormat;
     let opts = ProofOptions::default_test_options();
     let elf = crate::test_utils::asm_elf_bytes("keep_alive_regs");
     let program = executor::elf::Elf::load(&elf).expect("the ELF loads");
@@ -98,52 +97,32 @@ fn streamed_chunks_are_laid_out_with_the_verifiers_airs() {
             interactions,
         )
     };
-    for registers in [RegisterFormat::Tokens32, RegisterFormat::InRow] {
-        let format = BlockFormat {
-            registers,
-            ..BlockFormat::production()
-        };
-        let airs = crate::block_airs(
-            &program,
-            &opts,
-            &counts,
-            &inputs,
-            format.keccak_rnd,
-            registers,
-            format.ecdas,
-        );
-        let stream = StreamAirs::new(
-            &opts,
-            TraceForm::Wide,
-            cpu_rows,
-            format.keccak_rnd,
-            registers,
-        );
-        for (i, &height) in heights.iter().enumerate() {
-            let laid = stream
-                .of_chunk(StreamTable::Cpu, i, height)
-                .expect("a CPU chunk's AIR");
-            assert_eq!(laid.name(), airs.cpus[i].name());
-            assert_eq!(
-                shape(laid),
-                shape(airs.cpus[i].as_ref()),
-                "{registers:?} CPU[{i}]"
-            );
-        }
-        for (table, verifier) in [
-            (StreamTable::MemwRegister, &airs.memw_registers),
-            (StreamTable::Lt, &airs.lts),
-            (StreamTable::Shift, &airs.shifts),
-            (StreamTable::KeccakRnd, &airs.keccak_rnds),
-        ] {
-            let laid = stream.of(table).expect("the family's AIR");
-            for (i, air) in verifier.iter().enumerate() {
-                assert_eq!(
-                    shape(laid),
-                    shape(air.as_ref()),
-                    "{registers:?} {table:?}[{i}]"
-                );
-            }
+    let format = BlockFormat::production();
+    let airs = crate::block_airs(
+        &program,
+        &opts,
+        &counts,
+        &inputs,
+        format.keccak_rnd,
+        format.ecdas,
+    );
+    let stream = StreamAirs::new(&opts, TraceForm::Wide, cpu_rows, format.keccak_rnd);
+    for (i, &height) in heights.iter().enumerate() {
+        let laid = stream
+            .of_chunk(StreamTable::Cpu, i, height)
+            .expect("a CPU chunk's AIR");
+        assert_eq!(laid.name(), airs.cpus[i].name());
+        assert_eq!(shape(laid), shape(airs.cpus[i].as_ref()), "CPU[{i}]");
+    }
+    for (table, verifier) in [
+        (StreamTable::MemwRegister, &airs.memw_registers),
+        (StreamTable::Lt, &airs.lts),
+        (StreamTable::Shift, &airs.shifts),
+        (StreamTable::KeccakRnd, &airs.keccak_rnds),
+    ] {
+        let laid = stream.of(table).expect("the family's AIR");
+        for (i, air) in verifier.iter().enumerate() {
+            assert_eq!(shape(laid), shape(air.as_ref()), "{table:?}[{i}]");
         }
     }
 }
@@ -159,7 +138,6 @@ fn the_packer_hands_phase_a_its_groups_in_order() {
         TraceForm::Wide,
         1 << 21,
         crate::tables::keccak_rnd::KeccakRndForm::Full,
-        crate::tables::register::RegisterFormat::Tokens32,
     );
     let air = airs.of(StreamTable::Lt).expect("LT's AIR is the family's");
     // Tables of 4, 8 and 16 rows, in an order that makes uneven groups.

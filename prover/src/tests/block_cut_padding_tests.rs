@@ -41,7 +41,6 @@ fn many_groups(argue: ArgueFormat) -> BlockFormat {
 
         leaf_query: crate::lfm::whir_chain::LeafQuery::V1,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Full,
-        registers: crate::tables::register::RegisterFormat::InRow,
         ecdas: crate::tables::ecdas::EcdasForm::Bytes,
         page_run_log2: 0,
     }
@@ -99,10 +98,8 @@ fn traces_as(
     let mut builder = WindowedTraceBuilder::new(&program, &[], &o.max_rows).expect("the builder");
     if let Some(format) = format {
         builder = builder
-            .register_format(format.registers)
-            .map(|b| b.keccak_rnd_form(format.keccak_rnd))
-            .map(|b| b.ecdas_form(format.ecdas))
-            .expect("the builder in the format's forms");
+            .keccak_rnd_form(format.keccak_rnd)
+            .ecdas_form(format.ecdas);
     }
     let mut builder = builder
         .keccak_rnd_chunks_at_finish(1 << o.keccak_rnd_rows_log2)

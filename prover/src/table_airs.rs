@@ -22,7 +22,6 @@ use crate::tables::branch::{
 use crate::tables::bytewise::{
     bus_interactions as bytewise_bus_interactions, cols as bytewise_cols,
 };
-use crate::tables::cpu::{bus_interactions as cpu_bus_interactions, cols as cpu_cols};
 use crate::tables::cpu32::{
     Cpu32Constraints, bus_interactions as cpu32_bus_interactions, cols as cpu32_cols,
 };
@@ -37,21 +36,14 @@ use crate::tables::ecrec::{
     EcrecConstraints, bus_interactions as ecrec_bus_interactions, cols as ecrec_cols,
 };
 use crate::tables::eq::{EqConstraints, bus_interactions as eq_bus_interactions, cols as eq_cols};
-use crate::tables::halt::{bus_interactions as halt_bus_interactions, cols as halt_cols};
+use crate::tables::halt::cols as halt_cols;
 use crate::tables::keccak_rc::{
     bus_interactions as keccak_rc_bus_interactions, cols as keccak_rc_cols,
 };
 use crate::tables::keccak_rnd::{KeccakRndConstraints, cols as keccak_rnd_cols};
 use crate::tables::lt::{LtConstraints, bus_interactions as lt_bus_interactions, cols as lt_cols};
-use crate::tables::memw_register::{
-    MemwRegisterConstraints, bus_interactions as memw_register_bus_interactions,
-    cols as memw_register_cols,
-};
 use crate::tables::mul::{
     MulConstraints, bus_interactions as mul_bus_interactions, cols as mul_cols,
-};
-use crate::tables::register::{
-    bus_interactions as register_bus_interactions, cols as register_cols,
 };
 use crate::tables::shift::{
     ShiftConstraints, bus_interactions as shift_bus_interactions, cols as shift_cols,
@@ -208,9 +200,10 @@ fn build_air_maybe_cached<CS: ConstraintSet<F, E> + Clone + Send + Sync + 'stati
     air
 }
 
-/// Create CPU AIR with all constraints and bus interactions, for a CPU table
-/// whose timestamps start at `ts_base` (see [`crate::tables::cpu::timestamp_bases`]).
-/// Not preprocessed: callers add the `TIMESTAMP` commitment with `with_preprocessed`.
+/// The CPU AIR for a CPU table whose timestamps start at `ts_base` (see
+/// [`crate::tables::cpu::timestamp_bases`]): 42 columns, the register accesses
+/// checked in the row on [`crate::tables::types::BusId::Reg`]. Not
+/// preprocessed: callers add the `TIMESTAMP` commitment.
 ///
 /// Only the bases an honest prover produces (multiples of a full table,
 /// `4·max_rows::CPU`, at most 2^11 of them) are cached; any other base is built
@@ -218,27 +211,8 @@ fn build_air_maybe_cached<CS: ConstraintSet<F, E> + Clone + Send + Sync + 'stati
 pub fn create_cpu_air(proof_options: &ProofOptions, ts_base: u64) -> ConcreteVmAir<CpuConstraints> {
     let full_table = crate::tables::cpu::TIMESTAMP_STRIDE * crate::tables::max_rows::CPU as u64;
     build_air_maybe_cached(
-        cpu_cols::NUM_COLUMNS,
-        cpu_bus_interactions(ts_base),
-        proof_options,
-        1,
-        CpuConstraints,
-        &format!("CPU@{ts_base}"),
-        ts_base.is_multiple_of(full_table),
-    )
-}
-
-/// The CPU AIR under the in-row register format
-/// ([`crate::tables::register::RegisterFormat::InRow`]): 42 columns, the
-/// in-row interactions, today's constraints.
-pub fn create_cpu_air_inrow(
-    proof_options: &ProofOptions,
-    ts_base: u64,
-) -> ConcreteVmAir<CpuConstraints> {
-    let full_table = crate::tables::cpu::TIMESTAMP_STRIDE * crate::tables::max_rows::CPU as u64;
-    build_air_maybe_cached(
         crate::tables::cpu::inrow_cols::NUM_COLUMNS_INROW,
-        crate::tables::cpu::bus_interactions_inrow(ts_base),
+        crate::tables::cpu::bus_interactions(ts_base),
         proof_options,
         1,
         CpuConstraints,
@@ -247,8 +221,8 @@ pub fn create_cpu_air_inrow(
     )
 }
 
-/// The residual register table's AIR (`tables::register_residual`), the in-row register format's table of the
-/// register accesses a CPU row does not check and of keep-alives.
+/// The residual register table's AIR (`tables::register_residual`): the
+/// register accesses a CPU row does not check, and keep-alives.
 pub fn create_register_residual_air(
     proof_options: &ProofOptions,
 ) -> ConcreteVmAir<crate::tables::register_residual::ResidualConstraints> {
@@ -262,8 +236,10 @@ pub fn create_register_residual_air(
     )
 }
 
-/// REGISTER under the in-row register format (`tables::register::inrow`).
-pub fn create_register_air_inrow(
+/// REGISTER (`tables::register::inrow`): a register a row, its final PC token
+/// at `final_pc_ts` (see [`crate::tables::cpu::final_pc_timestamp`]). Never
+/// cached: `final_pc_ts` changes with every proof's CPU row count.
+pub fn create_register_air(
     proof_options: &ProofOptions,
     final_pc_ts: u64,
 ) -> ConcreteVmAir<EmptyConstraints> {
@@ -278,11 +254,11 @@ pub fn create_register_air_inrow(
     )
 }
 
-/// HALT under the in-row register format (`tables::halt::bus_interactions_inrow`).
-pub fn create_halt_air_inrow(proof_options: &ProofOptions) -> ConcreteVmAir<EmptyConstraints> {
+/// HALT (`tables::halt::bus_interactions`), no transition constraints.
+pub fn create_halt_air(proof_options: &ProofOptions) -> ConcreteVmAir<EmptyConstraints> {
     build_air(
         halt_cols::NUM_COLUMNS,
-        crate::tables::halt::bus_interactions_inrow(),
+        crate::tables::halt::bus_interactions(),
         proof_options,
         1,
         EmptyConstraints,
@@ -359,20 +335,6 @@ pub fn create_cpu32_air(proof_options: &ProofOptions) -> ConcreteVmAir<Cpu32Cons
         1,
         Cpu32Constraints,
         "CPU32",
-    )
-}
-
-/// Create MEMW_R (register) AIR with constraints and bus interactions.
-pub fn create_memw_register_air(
-    proof_options: &ProofOptions,
-) -> ConcreteVmAir<MemwRegisterConstraints> {
-    build_air(
-        memw_register_cols::NUM_COLUMNS,
-        memw_register_bus_interactions(),
-        proof_options,
-        1,
-        MemwRegisterConstraints,
-        "MEMW_R",
     )
 }
 
@@ -550,18 +512,6 @@ pub fn create_branch_air(proof_options: &ProofOptions) -> ConcreteVmAir<BranchCo
     )
 }
 
-/// Create HALT AIR with bus interactions (no transition constraints).
-pub fn create_halt_air(proof_options: &ProofOptions) -> ConcreteVmAir<EmptyConstraints> {
-    build_air(
-        halt_cols::NUM_COLUMNS,
-        halt_bus_interactions(),
-        proof_options,
-        1,
-        EmptyConstraints,
-        "HALT",
-    )
-}
-
 pub fn create_arith256_air(
     proof_options: &ProofOptions,
 ) -> ConcreteVmAir<crate::tables::arith256::Arith256Constraints> {
@@ -683,29 +633,6 @@ pub fn create_copy_w_air(
         1,
         crate::tables::copy_w::CopyWordConstraints,
         crate::tables::copy_w::NAME,
-    )
-}
-
-/// Create REGISTER AIR with bus interactions; the final PC token is consumed at
-/// `final_pc_ts` (see [`crate::tables::cpu::final_pc_timestamp`]).
-///
-/// The REGISTER table provides initial and final tokens for register accesses
-/// on the Memory bus (is_register=1).
-///
-/// Never cached: `final_pc_ts` changes with every proof's CPU row count, and the
-/// table is small enough to build per proof.
-pub fn create_register_air(
-    proof_options: &ProofOptions,
-    final_pc_ts: u64,
-) -> ConcreteVmAir<EmptyConstraints> {
-    build_air_maybe_cached(
-        register_cols::NUM_COLUMNS,
-        register_bus_interactions(final_pc_ts),
-        proof_options,
-        1,
-        EmptyConstraints,
-        &format!("REGISTER@{final_pc_ts}"),
-        false,
     )
 }
 

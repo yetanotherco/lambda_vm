@@ -509,7 +509,6 @@ fn mix_statement_split(
         &counts,
         &inputs,
         format.keccak_rnd,
-        format.registers,
         format.ecdas,
     );
     airs.with_word_memory_at(opts, words, &page_configs, format.page_run_log2)
@@ -1133,7 +1132,6 @@ fn word_build(
         .expect("the run")
         .logs;
     let mut builder = WindowedTraceBuilder::new(&program, private, &MaxRowsConfig::small())
-        .and_then(|b| b.register_format(format.registers))
         .map(|b| b.keccak_rnd_form(format.keccak_rnd))
         .map(|b| b.ecdas_form(format.ecdas))
         .and_then(|b| b.page_run_log2(format.page_run_log2))

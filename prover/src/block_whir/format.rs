@@ -284,17 +284,6 @@ pub struct BlockFormat {
     /// variant a caller names). Its interactions, so its bus and its GKR trees,
     /// follow it.
     pub keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm,
-    /// How register accesses are checked
-    /// ([`RegisterFormat`](crate::tables::register::RegisterFormat)): in the
-    /// CPU row on one 64-bit token an access, the residual register table
-    /// taking the rest
-    /// ([`InRow`](crate::tables::register::RegisterFormat::InRow), the
-    /// production constant), or as 32-bit word tokens through MEMW_R
-    /// ([`Tokens32`](crate::tables::register::RegisterFormat::Tokens32), the
-    /// format before it, a variant a caller names). The CPU, MEMW_R's slot,
-    /// REGISTER and HALT, so their buses, the block's tables and the
-    /// recursion's programs, follow it.
-    pub registers: crate::tables::register::RegisterFormat,
     /// Which relations ECDAS proves its steps with
     /// ([`EcdasForm`](crate::tables::ecdas::EcdasForm)): at 16-bit limb
     /// positions ([`Halves`](crate::tables::ecdas::EcdasForm::Halves), the
@@ -715,7 +704,6 @@ impl BlockFormat {
         argue: ArgueFormat::BATCHED.with_ladder(B3_BASE_GKR_DEFAULT),
         group: GroupFold::Indexed,
         keccak_rnd: B3_BASE_KECCAK_RND,
-        registers: crate::tables::register::RegisterFormat::InRow,
         ecdas: crate::tables::ecdas::EcdasForm::Halves,
         page_run_log2: BLOCK_PAGE_RUN_LOG2,
     };
@@ -771,7 +759,6 @@ impl BlockFormat {
             argue: ArgueFormat::BATCHED,
             group: GroupFold::Indexed,
             keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Lean,
-            registers: crate::tables::register::RegisterFormat::InRow,
             ecdas: crate::tables::ecdas::EcdasForm::Halves,
             page_run_log2: BLOCK_PAGE_RUN_LOG2,
         }

@@ -374,7 +374,7 @@ pub enum BusId {
     /// Register tokens under the format that checks a CPU row's register
     /// accesses in the row itself: `(register, timestamp, value_lo, value_hi)`,
     /// the timestamp one field element, one token a 64-bit register
-    /// (`tables::register::RegisterFormat::InRow`).
+    /// (the in-row register format).
     Reg = 39,
 
     // =========================================================================

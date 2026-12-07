@@ -169,7 +169,6 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
             cpu.clear();
             collect_cpu_ops_into(&logs, &decode, cycles, &mut cpu)?;
             let mut walk = WalkOutputs::for_walk_sized(logs.len(), false, &sizes, true);
-            walk.memw.registers = format.registers;
             walk_cpu_ops::<true, true>(
                 &cpu,
                 &decode,
@@ -258,7 +257,6 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
     })?;
 
     let mut halt = MemwBuckets::with_register_capacity(0);
-    halt.registers = format.registers;
     halt.extend_ops(collect_halt_ops(&mut registers));
     halt.refusal()?;
     register_rows += halt.register_rows.len();
@@ -415,7 +413,6 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
         &table_counts,
         &inputs,
         format.keccak_rnd,
-        format.registers,
         format.ecdas,
     );
     airs.with_word_memory_at(&proof_options, words, &pages, format.page_run_log2)?;
@@ -452,7 +449,7 @@ pub fn instruction_equivalents(main_cell: f64, lookup_slot: f64) -> [(&'static s
     use crate::call_tables::{CallTable, call_table_air};
     use crate::tables::types::{GoldilocksExtension, GoldilocksField};
     use crate::test_utils::{
-        create_cpu_air_inrow, create_ecdas_air_for, create_ecrec_w_air, create_keccak_rnd_air_for,
+        create_cpu_air, create_ecdas_air_for, create_ecrec_w_air, create_keccak_rnd_air_for,
         create_keccak_w_air, create_mem_load8_air, create_mem_loadw_air, create_memw_w_air,
         create_register_residual_air,
     };
@@ -467,7 +464,7 @@ pub fn instruction_equivalents(main_cell: f64, lookup_slot: f64) -> [(&'static s
     >| {
         main_cell * air.trace_layout().0 as f64 + lookup_slot * air.bus_interactions().len() as f64
     };
-    let cpu = row(&create_cpu_air_inrow(&opts, 0));
+    let cpu = row(&create_cpu_air(&opts, 0));
     let memory = row(&create_memw_w_air(&opts));
     let register = row(&create_register_residual_air(&opts));
     let keccak = cpu

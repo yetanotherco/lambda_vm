@@ -3626,7 +3626,7 @@ fn cluster_stage2_test_commit_4() {
             options.drop_streamed_ops = true;
         }
         let elf = crate::test_utils::asm_elf_bytes("test_commit_4");
-        (elf, Vec::new(), cluster_archive_format(), options)
+        (elf, Vec::new(), b3_format(), options)
     };
     if std::env::var_os("LAMBDA_VM_TEST_CLUSTER_BASE_ONLY").is_some()
         || ethrex.is_some() && std::env::var_os("LAMBDA_VM_TEST_CLUSTER_ETHREX_LEVELS").is_none()
@@ -3672,17 +3672,6 @@ fn cluster_stage2_test_commit_4() {
 fn cluster_ethrex_format() -> BlockFormat {
     let mut format = BlockFormat::pinned();
     format.zf = format.zf.with_base(BaseFormat::B3_WHIR);
-    format
-}
-
-#[cfg(feature = "test-security")]
-fn cluster_archive_format() -> BlockFormat {
-    let mut format = b3_format();
-    // The boundary tampers alter a window's word history, which the word
-    // memory format (and so the in-row register format) reads.
-    if std::env::var_os("LAMBDA_VM_TEST_CLUSTER_BOUNDARY_WORDS").is_some() {
-        format.registers = crate::tables::register::RegisterFormat::InRow;
-    }
     format
 }
 

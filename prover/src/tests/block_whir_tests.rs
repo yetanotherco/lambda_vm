@@ -29,7 +29,6 @@ fn one_group() -> BlockFormat {
 
         leaf_query: crate::lfm::whir_chain::LeafQuery::V1,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Full,
-        registers: crate::tables::register::RegisterFormat::InRow,
         ecdas: crate::tables::ecdas::EcdasForm::Bytes,
         page_run_log2: 0,
     }
@@ -51,7 +50,6 @@ pub(super) fn many_groups() -> BlockFormat {
 
         leaf_query: crate::lfm::whir_chain::LeafQuery::V1,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Full,
-        registers: crate::tables::register::RegisterFormat::InRow,
         ecdas: crate::tables::ecdas::EcdasForm::Bytes,
         page_run_log2: 0,
     }
@@ -1209,7 +1207,7 @@ fn a_block_with_another_final_register_file_is_refused() {
     };
     assert!(at(|_| {}), "the honest traces verify");
     assert!(!at(|traces| {
-        let fini = crate::tables::register::cols::FINI;
+        let fini = crate::tables::register::inrow::cols::FINI_0;
         let table = &mut traces.register.main_table;
         let value = *table.get(2, fini);
         table.set(2, fini, value + Felt::one());
@@ -2324,13 +2322,13 @@ fn regenerated_with(
     o.regen = Some(mode);
     tune(&mut o);
     // KECCAK_RND built on the host unless a test asks otherwise: its tables
-    // are then droppable, and these tests rebuild them with LT's. CPU and
-    // MEMW_R likewise (a card build's default fills them from their records):
-    // these tests drop and rebuild them as packed chunks, and the records
-    // tests ask for theirs.
+    // are then droppable, and these tests rebuild them with LT's. CPU
+    // likewise (a card build's default fills it from its records): these
+    // tests drop and rebuild it as packed chunks, and the records tests ask
+    // for theirs.
     let deviations = Deviations {
         card_fill: deviations.card_fill.or(Some(false)),
-        card_fill_streamed: deviations.card_fill_streamed.or(Some([false, false])),
+        card_fill_streamed: deviations.card_fill_streamed.or(Some(false)),
         // KECCAK_RND built at the finish unless a test asks otherwise: the
         // rest's regenerator then rebuilds its tables with LT's.
         stream_keccak_rnd: deviations.stream_keccak_rnd.or(Some(false)),
@@ -3649,21 +3647,18 @@ fn the_prover_refuses_a_partition_over_the_group_maximum() {
     }
 }
 
-/// The AIR set the block verifier builds under the word memory format and
-/// `registers` over `all_instructions_64`, one table of every chunked family,
+/// The AIR set the block verifier builds under the word memory format over
+/// `all_instructions_64`, one table of every chunked family,
 /// with the pinned format's table forms and one table of every landed
 /// call-table kind, and the names of the tables the word format adds.
-fn census_air_set(
-    registers: crate::tables::register::RegisterFormat,
-) -> (crate::VmAirs, Vec<String>) {
-    census_air_set_with(registers, BlockFormat::pinned().keccak_rnd)
+fn census_air_set() -> (crate::VmAirs, Vec<String>) {
+    census_air_set_with(BlockFormat::pinned().keccak_rnd)
 }
 
 /// [`census_air_set`] with KECCAK_RND in `keccak_rnd`'s form, and the
 /// format's LOCAL_BYTES table when that form argues its byte lookups per
 /// group.
 fn census_air_set_with(
-    registers: crate::tables::register::RegisterFormat,
     keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm,
 ) -> (crate::VmAirs, Vec<String>) {
     let elf = asm_elf_bytes("all_instructions_64");
@@ -3705,17 +3700,9 @@ fn census_air_set_with(
     let inputs =
         crate::BlockAirInputs::new(&opts, &program, vec![1 << 10], &[]).expect("the AIR inputs");
     // The AIR set the block verifier builds, with the pinned format's table
-    // forms and the given register format.
+    // forms.
     let pinned = BlockFormat::pinned();
-    let mut airs = crate::block_airs(
-        &program,
-        &opts,
-        &counts,
-        &inputs,
-        keccak_rnd,
-        registers,
-        pinned.ecdas,
-    );
+    let mut airs = crate::block_airs(&program, &opts, &counts, &inputs, keccak_rnd, pinned.ecdas);
     if keccak_rnd.byte_lookups_local() {
         airs.with_local_bytes(&opts, 1);
     }
@@ -3760,16 +3747,15 @@ fn census_air_set_with(
 /// The census reads both constants from the format's AIRs, so a wider AIR or
 /// a larger maximum fails here before it moves a figure. The word set holds
 /// one table of every landed call-table kind (SHA-256, the 256-bit
-/// arithmetic and the field calls), so a wider call table fails here too. It holds under both
-/// register formats: the in-row one's AIRs (the CPU's 24 interactions, the
-/// residual table's 6, REGISTER's 3, the REG bus's 4-value tokens) move
-/// neither constant. The word set holds PAGE_W, the CPU's six word tables,
-/// MEMW_W and the word chips in their chips' places.
+/// arithmetic and the field calls), so a wider call table fails here too. The
+/// register AIRs (the CPU's 24 interactions, the residual table's 6,
+/// REGISTER's 3, the REG bus's 4-value tokens) move neither constant. The
+/// word set holds PAGE_W, the CPU's six word tables, MEMW_W and the word
+/// chips in their chips' places.
 #[test]
 fn block_wide_logup_at_the_group_maximum_is_pinned() {
-    let pinned = BlockFormat::pinned();
-    let census = |registers| -> Vec<(String, usize, usize)> {
-        let (airs, held) = census_air_set(registers);
+    let census = || -> Vec<(String, usize, usize)> {
+        let (airs, held) = census_air_set();
         let refs = airs.air_refs();
         for table in &held {
             assert!(
@@ -3793,28 +3779,23 @@ fn block_wide_logup_at_the_group_maximum_is_pinned() {
         airs.iter()
             .fold((0, 0), |(f, l), (_, f2, l2)| (f.max(*f2), l.max(*l2)))
     };
-    for registers in [
-        pinned.registers,
-        crate::tables::register::RegisterFormat::Tokens32,
-    ] {
-        let words = census(registers);
-        assert_eq!(
-            most(&words),
-            (1347, 217),
-            "the census under the word memory format, {registers:?}"
-        );
-        // The 217 is KECCAK_W's sponge link alone.
-        let longer: Vec<&str> = words
-            .iter()
-            .filter(|(_, _, len)| *len > 208)
-            .map(|(name, _, _)| name.as_str())
-            .collect();
-        assert_eq!(
-            longer,
-            [format!("{}[0]", crate::tables::keccak_w::NAME)],
-            "the word set's AIRs with a message longer than 208, {registers:?}"
-        );
-    }
+    let words = census();
+    assert_eq!(
+        most(&words),
+        (1347, 217),
+        "the census under the word memory format"
+    );
+    // The 217 is KECCAK_W's sponge link alone.
+    let longer: Vec<&str> = words
+        .iter()
+        .filter(|(_, _, len)| *len > 208)
+        .map(|(name, _, _)| name.as_str())
+        .collect();
+    assert_eq!(
+        longer,
+        [format!("{}[0]", crate::tables::keccak_w::NAME)],
+        "the word set's AIRs with a message longer than 208"
+    );
     let bits = |groups: usize, len: usize| {
         let support = groups as f64 * 2f64.powi(block_whir::BLOCK_MAX_TABLE_VARS as i32) * 1347f64;
         let field_log2 = 3.0 * (0xFFFF_FFFF_0000_0001u64 as f64).log2();
@@ -3841,8 +3822,7 @@ fn block_wide_logup_at_the_group_maximum_is_pinned() {
 /// columns among the AIRs. A group's LOCAL_BYTES table sits outside that
 /// budget, so its block-wide interactions are added at 2^27 rows. Local-bus
 /// interactions are a separate per-group sum and do not count. Under both
-/// KECCAK_RND forms (the pinned one and the default's local lookups) and
-/// both register formats.
+/// KECCAK_RND forms (the pinned one and the default's local lookups).
 ///
 /// Beside it, the floor from the hard caps alone (2^16 tables, each 2^27
 /// rows of 1347 interactions): 130.836 bits.
@@ -3857,63 +3837,58 @@ fn a_group_of_several_tables_stays_under_the_one_table_maximum() {
         .max(BlockFormat::DEFAULT.group_polys);
     let pinned = BlockFormat::pinned();
     for keccak_rnd in [pinned.keccak_rnd, BlockFormat::DEFAULT.keccak_rnd] {
-        for registers in [
-            pinned.registers,
-            crate::tables::register::RegisterFormat::Tokens32,
-        ] {
-            let (airs, _) = census_air_set_with(registers, keccak_rnd);
-            let refs = airs.air_refs();
-            // (name, committed columns, block-wide interactions)
-            let tables: Vec<(String, usize, usize)> = refs
-                .iter()
-                .map(|air| {
-                    let global = air
-                        .bus_interactions()
-                        .iter()
-                        .filter(|i| !LOCAL_BUSES.contains(&i.bus_id))
-                        .count();
-                    (air.name().to_string(), air.trace_layout().0, global)
-                })
-                .collect();
-            let local_bytes: usize = tables
-                .iter()
-                .filter(|(name, _, _)| name.starts_with("LOCAL_BYTES"))
-                .map(|(_, _, n)| *n)
-                .sum();
-            assert_eq!(
-                keccak_rnd.byte_lookups_local(),
-                tables.iter().any(|(n, _, _)| n.starts_with("LOCAL_BYTES")),
-                "a LOCAL_BYTES table exactly under local lookups"
-            );
-            let budgeted: Vec<&(String, usize, usize)> = tables
-                .iter()
-                .filter(|(name, _, _)| !name.starts_with("LOCAL_BYTES"))
-                .collect();
-            assert!(budgeted.iter().all(|(_, w, _)| *w > 0), "{budgeted:?}");
-            // The largest interactions-to-columns ratio, compared exactly.
-            let (name, width, count) = budgeted
-                .iter()
-                .max_by(|a, b| (a.2 * b.1).cmp(&(b.2 * a.1)))
-                .map(|t| (t.0.as_str(), t.1, t.2))
-                .expect("tables");
-            let worst = (group_polys * rows * count).div_ceil(width) + local_bytes * rows;
-            println!(
-                "census {keccak_rnd:?} {registers:?}: most interactions a column {name} \
-                 {count}/{width} = {:.3}; a multi-table group at most {worst} fractions, \
-                 {:.4} of {MOST}·2^27",
-                count as f64 / width as f64,
-                worst as f64 / (rows * MOST) as f64
-            );
-            assert!(
-                worst <= rows * MOST,
-                "{keccak_rnd:?} {registers:?}: a group of several tables can hold {worst} \
-                 fractions, more than one table alone ({MOST}·2^27): {name} {count}/{width}"
-            );
-            assert!(
-                tables.iter().all(|(_, _, n)| *n <= MOST),
-                "{keccak_rnd:?} {registers:?}: an AIR over {MOST}"
-            );
-        }
+        let (airs, _) = census_air_set_with(keccak_rnd);
+        let refs = airs.air_refs();
+        // (name, committed columns, block-wide interactions)
+        let tables: Vec<(String, usize, usize)> = refs
+            .iter()
+            .map(|air| {
+                let global = air
+                    .bus_interactions()
+                    .iter()
+                    .filter(|i| !LOCAL_BUSES.contains(&i.bus_id))
+                    .count();
+                (air.name().to_string(), air.trace_layout().0, global)
+            })
+            .collect();
+        let local_bytes: usize = tables
+            .iter()
+            .filter(|(name, _, _)| name.starts_with("LOCAL_BYTES"))
+            .map(|(_, _, n)| *n)
+            .sum();
+        assert_eq!(
+            keccak_rnd.byte_lookups_local(),
+            tables.iter().any(|(n, _, _)| n.starts_with("LOCAL_BYTES")),
+            "a LOCAL_BYTES table exactly under local lookups"
+        );
+        let budgeted: Vec<&(String, usize, usize)> = tables
+            .iter()
+            .filter(|(name, _, _)| !name.starts_with("LOCAL_BYTES"))
+            .collect();
+        assert!(budgeted.iter().all(|(_, w, _)| *w > 0), "{budgeted:?}");
+        // The largest interactions-to-columns ratio, compared exactly.
+        let (name, width, count) = budgeted
+            .iter()
+            .max_by(|a, b| (a.2 * b.1).cmp(&(b.2 * a.1)))
+            .map(|t| (t.0.as_str(), t.1, t.2))
+            .expect("tables");
+        let worst = (group_polys * rows * count).div_ceil(width) + local_bytes * rows;
+        println!(
+            "census {keccak_rnd:?}: most interactions a column {name} \
+             {count}/{width} = {:.3}; a multi-table group at most {worst} fractions, \
+             {:.4} of {MOST}·2^27",
+            count as f64 / width as f64,
+            worst as f64 / (rows * MOST) as f64
+        );
+        assert!(
+            worst <= rows * MOST,
+            "{keccak_rnd:?}: a group of several tables can hold {worst} \
+             fractions, more than one table alone ({MOST}·2^27): {name} {count}/{width}"
+        );
+        assert!(
+            tables.iter().all(|(_, _, n)| *n <= MOST),
+            "{keccak_rnd:?}: an AIR over {MOST}"
+        );
     }
     let floor = {
         let support = block_whir::BLOCK_MAX_TABLES as f64 * rows as f64 * MOST as f64;
@@ -3952,13 +3927,8 @@ fn every_air_program_is_its_unsimplified_walk() {
     let pinned = BlockFormat::pinned();
     let mut sets: Vec<(String, crate::VmAirs)> = Vec::new();
     for keccak_rnd in [pinned.keccak_rnd, BlockFormat::DEFAULT.keccak_rnd] {
-        for registers in [
-            pinned.registers,
-            crate::tables::register::RegisterFormat::Tokens32,
-        ] {
-            let (airs, _) = census_air_set_with(registers, keccak_rnd);
-            sets.push((format!("{keccak_rnd:?}/{registers:?}"), airs));
-        }
+        let (airs, _) = census_air_set_with(keccak_rnd);
+        sets.push((format!("{keccak_rnd:?}"), airs));
     }
     let lfm = crate::lfm::wlfm::whir_lfm_airs(&opts);
     let lean_shape = crate::lfm::b3l_tables::B3lShape {
@@ -4017,8 +3987,8 @@ fn every_air_program_is_its_unsimplified_walk() {
 }
 
 /// ★ Every `Ecall` receiver of the word format's AIR set (one table of every
-/// chunked family and of every landed call-table kind, both register
-/// formats) takes its own syscall numbers, read from the AIRs' interactions:
+/// chunked family and of every landed call-table kind) takes its own syscall
+/// numbers, read from the AIRs' interactions:
 /// a receiver's number words are constants, or linear in a few selector
 /// columns (COPY_W's `IS_SET` and `IS_WRITE`), enumerated over no selector
 /// and each selector alone; no two receivers share a `(lo32, hi32)` pair.
@@ -4030,75 +4000,68 @@ fn every_ecall_receiver_of_the_word_set_takes_its_own_numbers() {
     use crate::tables::types::{BusId, FE};
     use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
-    let pinned = BlockFormat::pinned();
-    for registers in [
-        pinned.registers,
-        crate::tables::register::RegisterFormat::Tokens32,
-    ] {
-        let (airs, held) = census_air_set(registers);
-        let refs = airs.air_refs();
-        for table in &held {
+    let (airs, held) = census_air_set();
+    let refs = airs.air_refs();
+    for table in &held {
+        assert!(
+            refs.iter().any(|air| air.name() == *table),
+            "the word set holds {table}"
+        );
+    }
+    let mut owner: BTreeMap<(u64, u64), String> = BTreeMap::new();
+    let mut receivers = 0usize;
+    for air in &refs {
+        for (k, bi) in air
+            .bus_interactions()
+            .iter()
+            .enumerate()
+            .filter(|(_, bi)| bi.bus_id == u64::from(BusId::Ecall) && !bi.is_sender)
+        {
+            receivers += 1;
+            let who = format!("{} receiver {k}", air.name());
+            assert!(bi.values.len() >= 4, "{who}: [ts_lo, ts_hi, lo32, hi32]");
+            // The columns the two number words read.
+            let read = RefCell::new(BTreeSet::new());
+            for v in &bi.values[2..4] {
+                v.combine_from(|c| {
+                    read.borrow_mut().insert(c);
+                    FE::zero()
+                });
+            }
+            let selectors: Vec<usize> = read.into_inner().into_iter().collect();
             assert!(
-                refs.iter().any(|air| air.name() == *table),
-                "the word set holds {table}"
+                selectors.len() <= 2,
+                "{who}: the numbers read {selectors:?}, not a constant or selectors"
             );
-        }
-        let mut owner: BTreeMap<(u64, u64), String> = BTreeMap::new();
-        let mut receivers = 0usize;
-        for air in &refs {
-            for (k, bi) in air
-                .bus_interactions()
-                .iter()
-                .enumerate()
-                .filter(|(_, bi)| bi.bus_id == u64::from(BusId::Ecall) && !bi.is_sender)
-            {
-                receivers += 1;
-                let who = format!("{} receiver {k}", air.name());
-                assert!(bi.values.len() >= 4, "{who}: [ts_lo, ts_hi, lo32, hi32]");
-                // The columns the two number words read.
-                let read = RefCell::new(BTreeSet::new());
-                for v in &bi.values[2..4] {
-                    v.combine_from(|c| {
-                        read.borrow_mut().insert(c);
-                        FE::zero()
-                    });
-                }
-                let selectors: Vec<usize> = read.into_inner().into_iter().collect();
-                assert!(
-                    selectors.len() <= 2,
-                    "{who}: the numbers read {selectors:?}, not a constant or selectors"
-                );
-                let mut pairs = BTreeSet::new();
-                for on in std::iter::once(None).chain(selectors.iter().copied().map(Some)) {
-                    let number = |v: &stark::lookup::BusValue| {
-                        let out =
-                            v.combine_from(|c| if Some(c) == on { FE::one() } else { FE::zero() });
-                        assert_eq!(out.len(), 1, "{who}: one element a number word");
-                        out[0].canonical()
-                    };
-                    pairs.insert((number(&bi.values[2]), number(&bi.values[3])));
-                }
-                for pair in pairs {
-                    if let Some(other) = owner.insert(pair, who.clone()) {
-                        panic!(
-                            "{other} and {who} both take the syscall number {pair:?}: \
-                             either could receive the other's calls, {registers:?}"
-                        );
-                    }
+            let mut pairs = BTreeSet::new();
+            for on in std::iter::once(None).chain(selectors.iter().copied().map(Some)) {
+                let number = |v: &stark::lookup::BusValue| {
+                    let out =
+                        v.combine_from(|c| if Some(c) == on { FE::one() } else { FE::zero() });
+                    assert_eq!(out.len(), 1, "{who}: one element a number word");
+                    out[0].canonical()
+                };
+                pairs.insert((number(&bi.values[2]), number(&bi.values[3])));
+            }
+            for pair in pairs {
+                if let Some(other) = owner.insert(pair, who.clone()) {
+                    panic!(
+                        "{other} and {who} both take the syscall number {pair:?}: \
+                         either could receive the other's calls,"
+                    );
                 }
             }
         }
-        assert!(
-            owner.len() >= receivers,
-            "every receiver contributes a number, {registers:?}"
-        );
-        println!(
-            "ECALL NUMBERS ({registers:?}): {receivers} receivers in {} AIRs, {} distinct \
-             numbers",
-            refs.len(),
-            owner.len()
-        );
     }
+    assert!(
+        owner.len() >= receivers,
+        "every receiver contributes a number,"
+    );
+    println!(
+        "ECALL NUMBERS: {receivers} receivers in {} AIRs, {} distinct numbers",
+        refs.len(),
+        owner.len()
+    );
 }
 
 /// ★ The group maximum's edge on the prover's plan: tables that fill a group each, at the
@@ -5385,7 +5348,6 @@ fn chunked_widths_at_their_caps(format: &BlockFormat) -> Vec<(&'static str, usiz
         &counts,
         &inputs,
         format.keccak_rnd,
-        format.registers,
         format.ecdas,
     );
     let refs = airs.air_refs();
@@ -6901,7 +6863,7 @@ pub(super) fn records_fill_lock() -> std::sync::MutexGuard<'static, ()> {
 /// held).
 pub(super) fn streamed_records(cpu: bool) -> Deviations {
     Deviations {
-        card_fill_streamed: Some([cpu, false]),
+        card_fill_streamed: Some(cpu),
         card_fill_rows: Some(RowFamilies::NONE),
         records_room: Some(std::sync::Arc::new(|_| true)),
         ..Deviations::default()
@@ -6915,8 +6877,7 @@ pub(super) fn streamed_records(cpu: bool) -> Deviations {
 /// proof verifies with the same partition, tables and statement, its bytes
 /// equal under the deterministic grind; alone and beside KECCAK_RND's; laid
 /// out inline and on workers; for programs whose chunks lie in several
-/// windows. The knob's `memw_r` is asked too and holds nothing: MEMW_R, the
-/// residual register table under the in-row format, is filled on the host.
+/// windows. MEMW_R, the residual register tables, is filled on the host.
 /// SHIFT's rows: [`assert_row_families_from_rows`].
 fn cpu_filled_from_records_moves_no_byte(
     name: &str,
@@ -6951,15 +6912,11 @@ fn cpu_filled_from_records_moves_no_byte(
     let host = baseline.get_or_init(|| {
         let (proof, host_stamps) = proved(Deviations {
             card_fill: Some(false),
-            card_fill_streamed: Some([false, false]),
+            card_fill_streamed: Some(false),
             ..finish_keccak_rnd()
         });
         let off = host_stamps.windows.card_fill;
-        assert_eq!(
-            (off.cpu, off.memw_r, off.records_bytes),
-            ([0, 0], [0, 0], 0),
-            "knob off"
-        );
+        assert_eq!((off.cpu, off.records_bytes), ([0, 0], 0), "knob off");
         assert_eq!(host_stamps.records_fills, (0, 0), "knob off");
         proof
     });
@@ -6974,15 +6931,14 @@ fn cpu_filled_from_records_moves_no_byte(
         card_fill: Some(keccak_rnd),
         records_keep: Some(true),
         stream_keccak_rnd: Some(false),
-        card_fill_streamed: Some([true, true]),
+        card_fill_streamed: Some(true),
         ..streamed_records(true)
     });
     let c = stamps.windows.card_fill;
     assert_eq!(c.out_of_step, 0, "{what}: {c:?}");
     assert_eq!(c.room_out, None, "{what}: {c:?}");
-    assert_eq!((c.cpu[1], c.memw_r[1]), (0, 0), "{what}: {c:?}");
+    assert_eq!(c.cpu[1], 0, "{what}: {c:?}");
     assert!(c.cpu[0] > 0, "{what}: {c:?}");
-    assert_eq!(c.memw_r[0], 0, "{what}: {c:?}");
     let held = (c.cpu[0] + stamps.layout.records_rest.0) as u64;
     let (on_card, on_host) = stamps.records_fills;
     if cfg!(feature = "cuda") {
@@ -7087,7 +7043,7 @@ fn counting_the_hand_out_on_its_own_thread_moves_no_byte(
             }
         } else {
             Deviations {
-                card_fill_streamed: Some([false, false]),
+                card_fill_streamed: Some(false),
                 card_fill_rows: Some(RowFamilies::NONE),
                 ..Deviations::default()
             }
@@ -7329,8 +7285,8 @@ fn parked_records_need_live_regeneration() {
         regenerated(&elf, &format, RegenMode::Off, streamed_records(true)).expect("prove");
     let c = stamps.windows.card_fill;
     assert_eq!(
-        (c.cpu, c.memw_r, c.records_bytes),
-        ([0, 0], [0, 0], 0),
+        (c.cpu, c.records_bytes),
+        ([0, 0], 0),
         "chunks handed to the streamed card fill with no live regeneration: {c:?}"
     );
     assert!(verify(&held, &elf, &format));
@@ -7563,7 +7519,7 @@ fn assert_row_families_from_rows(name: &str, workers: usize, fills: &[&str]) {
     };
     let (host, host_stamps) = proved(Deviations {
         card_fill: Some(false),
-        card_fill_streamed: Some([false, false]),
+        card_fill_streamed: Some(false),
         card_fill_rows: Some(RowFamilies::NONE),
         ..finish_keccak_rnd()
     });
@@ -7578,7 +7534,7 @@ fn assert_row_families_from_rows(name: &str, workers: usize, fills: &[&str]) {
         // Regeneration is off here, and parked records need it: kept.
         let (card, stamps) = proved(Deviations {
             card_fill: Some(rest),
-            card_fill_streamed: Some([rest, rest]),
+            card_fill_streamed: Some(rest),
             records_keep: Some(true),
             ..row_records(RowFamilies::ALL)
         });

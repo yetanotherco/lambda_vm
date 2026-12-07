@@ -5,7 +5,7 @@
 
 /// One memory or register access as the walk records it, its old values and
 /// timestamps filled by the memory model: the source of a residual register
-/// row ([`super::memw_register::RegRow`]).
+/// row ([`super::register_residual::RegRow`]).
 #[derive(Debug, Clone)]
 pub struct MemwOperation {
     /// Base address (64-bit)

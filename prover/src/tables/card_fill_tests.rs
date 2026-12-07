@@ -1,6 +1,6 @@
 //! ★ Box only (`--ignored`, a card): the card's table fills from records
 //! (`math_cuda::fill`) against today's path, the host's packed fill widened on
-//! the card, for MEMW_R, CPU and KECCAK_RND.
+//! the card, for CPU and KECCAK_RND.
 //!
 //! Each case runs both paths on the same rows:
 //! - **today:** the host fill in [`TraceForm::Narrow`] on this thread (timed),
@@ -19,22 +19,21 @@
 //!
 //! The inputs ([`super::card_fill_inputs`]):
 //! - three seeded sets a family, CPU's over the decode table of the guest at
-//!   `BLOCK_WHIR_ELF`;
+//!   `BLOCK_WHIR_ELF`, a seeded side record a log;
 //! - real chunks of the block at `BLOCK_WHIR_ELF` / `BLOCK_WHIR_INPUT`. The run
 //!   is executed and walked with one walker (the split builder, as the
 //!   streamed prove does) through window 65. The CPU chunk is chunk 32: the
-//!   logs of windows 64 and 65 against the walk's ops. The MEMW_R chunk is the
-//!   first full register chunk handed out after window 64;
+//!   logs of windows 64 and 65 against the walk's ops and side records;
 //! - one padded table a family, identity only.
 //!
 //! KECCAK_RND runs first, then prints its own `CARD FILL VERDICT KECCAK_RND`,
-//! so its rows stand even if the real block's capture fails. Then come CPU
-//! and MEMW_R, their real chunks before their synthetic sets, so the host
+//! so its rows stand even if the real block's capture fails. Then comes CPU,
+//! its real chunk before its synthetic sets, so the host
 //! fill's widths are learned from real rows as in a prove. A CPU fill with
 //! one log at a pc no DECODE row holds must be refused (`CARD FILL REFUSAL`),
 //! and on every CPU case a fault of column 0 (the table's preprocessed
 //! timestamp) alone on the card must be flagged there alone (`col0_fault`).
-//! The loaded cases repeat the first KECCAK_RND set's and the real chunks'
+//! The loaded cases repeat the first KECCAK_RND set's and the real chunk's
 //! uploads beside four threads copying 1 GiB buffers (a walker's memory
 //! traffic), as `CARD FILL LOADED` lines. `CARD FILL VERDICT` closes the run.
 //!
@@ -52,21 +51,19 @@ use std::time::Instant;
 use executor::elf::Elf;
 use executor::vm::execution::Executor;
 use executor::vm::logs::Log;
-use math_cuda::fill::{self, CardDecode, FillTimes, KeccakOpC, LogC, RegRowC};
+use math_cuda::fill::{self, CardDecode, CpuSideC, FillTimes, KeccakOpC, LogC};
 use math_cuda::narrow::NarrowInput;
 use math_cuda::{CudaSlice, CudaStream};
 
 use super::card_fill_inputs::{self as inputs, CHUNK_ROWS, KECCAK_RND_ROWS, KECCAK_RND_SKIP};
-use super::cpu::generate_cpu_trace_segments_as;
+use super::cpu::generate_cpu_trace_inrow_segments_as;
 use super::gpack::{Trace, TraceForm};
 use super::keccak_rnd::KeccakRoundOperation;
-use super::memw_register::generate_memw_register_trace_from_rows_segments_as;
 use super::trace_builder::{ChunkJob, StreamTable, WindowedTraceBuilder};
 
 const WARMUPS: usize = 3;
 const REPS: usize = 20;
-/// The real CPU chunk, and the window its MEMW_R chunk is handed out at or
-/// after: chunk 32 is windows 64 and 65.
+/// The real CPU chunk and its first window: chunk 32 is windows 64 and 65.
 const REAL_CPU_CHUNK: usize = 32;
 const REAL_FIRST_WINDOW: usize = 64;
 /// Rows a padded case leaves off a full table.
@@ -79,9 +76,9 @@ const LOAD_BYTES: usize = 1 << 30;
 
 /// What a case's card path fills from.
 enum Records<'a> {
-    MemwR(Vec<RegRowC>),
     Cpu {
         logs: Vec<LogC>,
+        sides: Vec<CpuSideC>,
         decode: &'a CardDecode,
     },
     KeccakRnd {
@@ -95,10 +92,11 @@ impl Records<'_> {
     fn fill(&self, stream: &Arc<CudaStream>, rows: usize, out: &mut CudaSlice<u64>) -> FillTimes {
         let dst = &mut out.slice_mut(..);
         match self {
-            Records::MemwR(records) => fill::fill_memw_r_into(stream, records, rows, dst),
-            Records::Cpu { logs, decode } => {
-                fill::fill_cpu_from_logs_into(stream, logs, decode, rows, dst)
-            }
+            Records::Cpu {
+                logs,
+                sides,
+                decode,
+            } => fill::fill_cpu_in_row_from_logs_into(stream, logs, sides, decode, rows, dst),
             Records::KeccakRnd { ops, skip } => {
                 fill::fill_keccak_rnd_into(stream, ops, *skip, rows, dst)
             }
@@ -117,23 +115,25 @@ impl Records<'_> {
         }
     }
 
-    /// The records with one changed where it moves a word: a register row's
-    /// value, a log's pc (to another instruction's), a keccak op's input lane.
+    /// The records with one changed where it moves a word: a log's pc (to
+    /// another instruction's), a keccak op's input lane.
     fn mutant(&self) -> Self {
         match self {
-            Records::MemwR(records) => {
-                let mut records = records.clone();
-                let at = records.len() / 2;
-                records[at].val0 ^= 1;
-                Records::MemwR(records)
-            }
-            Records::Cpu { logs, decode } => {
+            Records::Cpu {
+                logs,
+                sides,
+                decode,
+            } => {
                 let mut logs = logs.clone();
                 let at = (logs.len() / 2..logs.len() - 1)
                     .find(|&i| logs[i].current_pc != logs[i + 1].current_pc)
                     .expect("two logs at different pcs");
                 logs[at].current_pc = logs[at + 1].current_pc;
-                Records::Cpu { logs, decode }
+                Records::Cpu {
+                    logs,
+                    sides: sides.clone(),
+                    decode,
+                }
             }
             Records::KeccakRnd { ops, skip } => {
                 let mut ops = ops.clone();
@@ -464,7 +464,6 @@ struct RealChunks {
     /// Windows 64 and 65's logs.
     logs: Vec<Log>,
     first_cycle: u64,
-    memw_r: ChunkJob,
 }
 
 fn real_chunks(elf: &[u8]) -> RealChunks {
@@ -481,7 +480,7 @@ fn real_chunks(elf: &[u8]) -> RealChunks {
         .expect("before any window");
     let mut executor = Executor::new(&program, input.clone()).expect("the executor starts");
     let (mut walker, mut accumulator) = builder.split();
-    let (mut cpu, mut memw_r) = (None, None);
+    let mut cpu = None;
     let mut logs = Vec::with_capacity(2 * window);
     for w in 0..REAL_FIRST_WINDOW + 2 {
         let window_logs = executor
@@ -497,31 +496,21 @@ fn real_chunks(elf: &[u8]) -> RealChunks {
             .absorb(walked)
             .expect("a window under the field-call caps")
         {
-            match job.table {
-                StreamTable::Cpu if job.index == REAL_CPU_CHUNK => cpu = Some(job),
-                StreamTable::MemwRegister if w >= REAL_FIRST_WINDOW && memw_r.is_none() => {
-                    memw_r = Some(job)
-                }
-                _ => {}
+            if job.table == StreamTable::Cpu && job.index == REAL_CPU_CHUNK {
+                cpu = Some(job);
             }
         }
     }
-    let (cpu, memw_r) = (
-        cpu.expect("CPU chunk 32 handed out with window 65"),
-        memw_r.expect("a MEMW_R chunk handed out from window 64"),
-    );
+    let cpu = cpu.expect("CPU chunk 32 handed out with window 65");
     println!(
-        "CARD FILL CAPTURE windows={} secs={:.2} memw_r_chunk={} memw_r_rows={}",
+        "CARD FILL CAPTURE windows={} secs={:.2}",
         REAL_FIRST_WINDOW + 2,
         t.elapsed().as_secs_f64(),
-        memw_r.index,
-        memw_r.op_count()
     );
     RealChunks {
         cpu,
         logs,
         first_cycle: (REAL_FIRST_WINDOW * window) as u64,
-        memw_r,
     }
 }
 
@@ -616,7 +605,7 @@ fn the_card_fills_the_streamed_tables_as_the_host_does() {
     // The real chunks, before the synthetic sets, so the host fill's widths
     // are learned from real rows as in a prove.
     let real = real_chunks(&elf);
-    let (cpu_parts, real_decode) = real.cpu.cpu_parts().expect("a CPU chunk");
+    let (cpu_parts, side_parts, real_decode) = real.cpu.cpu_parts().expect("a CPU chunk");
     let real_ops: usize = cpu_parts.iter().map(|s| s.len()).sum();
     assert_eq!(real_ops, CHUNK_ROWS);
     assert_eq!(real.logs.len(), CHUNK_ROWS);
@@ -631,67 +620,41 @@ fn the_card_fills_the_streamed_tables_as_the_host_does() {
         family: "CPU",
         input: "real".into(),
         rows: CHUNK_ROWS,
-        cols: fill::CPU_COLUMNS,
-        host: Box::new(|form| generate_cpu_trace_segments_as(&cpu_parts, real_decode, form)),
+        cols: fill::CPU_IN_ROW_COLUMNS,
+        host: Box::new(|form| {
+            generate_cpu_trace_inrow_segments_as(&cpu_parts, &side_parts, real_decode, form)
+        }),
         records: Records::Cpu {
             logs: real.logs.iter().map(inputs::log_record).collect(),
+            sides: side_parts
+                .iter()
+                .flat_map(|s| s.iter())
+                .map(inputs::side_record)
+                .collect(),
             decode: &real_card_decode,
         },
         timed: true,
     };
     run(&real_cpu, false);
-    let reg_parts = real.memw_r.register_rows().expect("a MEMW_R chunk");
-    assert_eq!(
-        reg_parts.iter().map(|s| s.len()).sum::<usize>(),
-        CHUNK_ROWS,
-        "a full register chunk"
-    );
-    let real_memw_r = Case {
-        family: "MEMW_R",
-        input: "real".into(),
-        rows: CHUNK_ROWS,
-        cols: fill::MEMW_R_COLUMNS,
-        host: Box::new(|form| generate_memw_register_trace_from_rows_segments_as(&reg_parts, form)),
-        records: Records::MemwR(
-            reg_parts
-                .iter()
-                .flat_map(|s| s.iter())
-                .map(|r| r.card_record())
-                .collect(),
-        ),
-        timed: true,
-    };
-    run(&real_memw_r, false);
 
     // The synthetic sets, over the guest's decode table.
     let decode = inputs::program_decode();
     let (entries, runs) = inputs::decode_records(&decode);
     let card_decode = CardDecode::upload(&stream, &entries, &runs).expect("the decode");
     for s in inputs::SEEDS {
-        let rows = inputs::memw_r_rows(s, CHUNK_ROWS);
-        run(
-            &Case {
-                family: "MEMW_R",
-                input: format!("seed{s}"),
-                rows: CHUNK_ROWS,
-                cols: fill::MEMW_R_COLUMNS,
-                host: Box::new(|form| inputs::memw_r_host(&rows, form)),
-                records: Records::MemwR(rows.iter().map(|r| r.card_record()).collect()),
-                timed: true,
-            },
-            false,
-        );
         let logs = inputs::cpu_logs(s, CHUNK_ROWS, &decode);
         let ops = inputs::cpu_ops(&logs, inputs::CPU_FIRST_CYCLE, &decode);
+        let sides = inputs::cpu_sides(s, CHUNK_ROWS);
         run(
             &Case {
                 family: "CPU",
                 input: format!("seed{s}"),
                 rows: CHUNK_ROWS,
-                cols: fill::CPU_COLUMNS,
-                host: Box::new(|form| inputs::cpu_host(&ops, &decode, form)),
+                cols: fill::CPU_IN_ROW_COLUMNS,
+                host: Box::new(|form| inputs::cpu_in_row_host(&ops, &sides, &decode, form)),
                 records: Records::Cpu {
                     logs: logs.iter().map(inputs::log_record).collect(),
+                    sides: sides.iter().map(inputs::side_record).collect(),
                     decode: &card_decode,
                 },
                 timed: true,
@@ -719,10 +682,15 @@ fn the_card_fills_the_streamed_tables_as_the_host_does() {
         .map(inputs::log_record)
         .collect();
     logs[1234].current_pc = absent;
-    let mut out = poisoned(&stream, &poison, refusal_rows * fill::CPU_COLUMNS);
-    let refused = fill::fill_cpu_from_logs_into(
+    let sides: Vec<CpuSideC> = inputs::cpu_sides(seed, refusal_rows)
+        .iter()
+        .map(inputs::side_record)
+        .collect();
+    let mut out = poisoned(&stream, &poison, refusal_rows * fill::CPU_IN_ROW_COLUMNS);
+    let refused = fill::fill_cpu_in_row_from_logs_into(
         &stream,
         &logs,
+        &sides,
         &card_decode,
         refusal_rows,
         &mut out.slice_mut(..),
@@ -732,30 +700,19 @@ fn the_card_fills_the_streamed_tables_as_the_host_does() {
 
     // Padded tables, identity only.
     let short = CHUNK_ROWS - PADDED_SHORT;
-    let rows = inputs::memw_r_rows(seed, short);
-    run(
-        &Case {
-            family: "MEMW_R",
-            input: "padded".into(),
-            rows: CHUNK_ROWS,
-            cols: fill::MEMW_R_COLUMNS,
-            host: Box::new(|form| inputs::memw_r_host(&rows, form)),
-            records: Records::MemwR(rows.iter().map(|r| r.card_record()).collect()),
-            timed: false,
-        },
-        false,
-    );
     let logs = inputs::cpu_logs(seed, short, &decode);
     let ops = inputs::cpu_ops(&logs, inputs::CPU_FIRST_CYCLE, &decode);
+    let sides = inputs::cpu_sides(seed, short);
     run(
         &Case {
             family: "CPU",
             input: "padded".into(),
             rows: CHUNK_ROWS,
-            cols: fill::CPU_COLUMNS,
-            host: Box::new(|form| inputs::cpu_host(&ops, &decode, form)),
+            cols: fill::CPU_IN_ROW_COLUMNS,
+            host: Box::new(|form| inputs::cpu_in_row_host(&ops, &sides, &decode, form)),
             records: Records::Cpu {
                 logs: logs.iter().map(inputs::log_record).collect(),
+                sides: sides.iter().map(inputs::side_record).collect(),
                 decode: &card_decode,
             },
             timed: false,
@@ -763,9 +720,8 @@ fn the_card_fills_the_streamed_tables_as_the_host_does() {
         false,
     );
 
-    // The real chunks' uploads beside the host's memory traffic.
+    // The real chunk's uploads beside the host's memory traffic.
     run(&real_cpu, true);
-    run(&real_memw_r, true);
 
     let found = found.into_inner();
     let (mismatches, blind) = tally(&found);

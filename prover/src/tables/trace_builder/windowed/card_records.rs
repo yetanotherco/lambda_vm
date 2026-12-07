@@ -16,9 +16,8 @@ use multilinear::records::{DecodeRecords, PagesReturned, Records, RecordsFill, T
 use super::{Segments, StreamTable, Table};
 use crate::tables::decode::DecodeTable;
 use crate::tables::gpack::TraceForm;
-use crate::tables::memw_register::RegRow;
 use crate::tables::shift::ShiftOperation;
-use crate::tables::{cpu, memw_register, shift};
+use crate::tables::{cpu, shift};
 
 /// The program's DECODE table for the CPU chunks held as logs: the host's,
 /// which a host reader fills with, and its rows as the card reads them.
@@ -64,43 +63,30 @@ pub(super) fn whole_table(rows: usize) -> bool {
 /// A full CPU chunk held as the logs of its cycles, from `first_cycle` on.
 pub(crate) struct CpuLogRecords {
     logs: Segments<Log>,
-    /// Under the in-row register format, one side record a log, in the same
-    /// order (in pieces of their own); empty otherwise.
+    /// One side record a log, in the same order (in pieces of their own).
     sides: Segments<cpu::CpuSide>,
     first_cycle: u64,
     decode: Arc<CardDecode>,
 }
 
 impl CpuLogRecords {
-    /// The chunk the cycles of `logs` from `first_cycle` on make. Refused
-    /// (`None`) unless they are a whole table: a chunk of another height goes
-    /// to the host's fill, which pads it.
+    /// The chunk the cycles of `logs` from `first_cycle` on make, and their
+    /// side records, one a log (refused otherwise), the table's last five
+    /// columns filled from them. Refused (`None`) unless they are a whole
+    /// table: a chunk of another height goes to the host's fill, which pads
+    /// it.
     pub(crate) fn new(
-        logs: Segments<Log>,
-        first_cycle: u64,
-        decode: Arc<CardDecode>,
-    ) -> Option<Self> {
-        whole_table(logs.len()).then_some(Self {
-            logs,
-            sides: Segments { parts: Vec::new() },
-            first_cycle,
-            decode,
-        })
-    }
-
-    /// [`Self::new`] under the in-row register format: the chunk's logs and
-    /// their side records, one a log (refused otherwise), the table's five
-    /// more columns filled from them.
-    pub(crate) fn in_row(
         logs: Segments<Log>,
         sides: Segments<cpu::CpuSide>,
         first_cycle: u64,
         decode: Arc<CardDecode>,
     ) -> Option<Self> {
-        (sides.len() == logs.len() && sides.len() > 0)
-            .then(|| Self::new(logs, first_cycle, decode))
-            .flatten()
-            .map(|records| Self { sides, ..records })
+        (sides.len() == logs.len() && whole_table(logs.len())).then_some(Self {
+            logs,
+            sides,
+            first_cycle,
+            decode,
+        })
     }
 
     /// The table held as these records.
@@ -113,9 +99,9 @@ impl CpuLogRecords {
         &self.decode.table
     }
 
-    /// Its side records, under the in-row register format; `None` otherwise.
-    pub(crate) fn sides(&self) -> Option<&Segments<cpu::CpuSide>> {
-        (self.sides.len() > 0).then_some(&self.sides)
+    /// Its side records.
+    pub(crate) fn sides(&self) -> &Segments<cpu::CpuSide> {
+        &self.sides
     }
 
     /// A test's fault: the same chunk from a copy of its logs, each log's
@@ -160,11 +146,7 @@ impl TableRecords for CpuLogRecords {
     }
 
     fn cols(&self) -> usize {
-        if self.sides.len() == 0 {
-            cpu::cols::NUM_COLUMNS
-        } else {
-            cpu::inrow_cols::NUM_COLUMNS_INROW
-        }
+        cpu::inrow_cols::NUM_COLUMNS_INROW
     }
 
     fn fill(&self) -> RecordsFill<'_> {
@@ -196,16 +178,12 @@ impl TableRecords for CpuLogRecords {
             super::super::collect_cpu_ops_into(piece, &self.decode.table, first, &mut ops).ok()?;
             first += piece.len();
         }
-        let mut trace = if self.sides.len() == 0 {
-            cpu::generate_cpu_trace_as(&ops, &self.decode.table, TraceForm::Narrow)
-        } else {
-            cpu::generate_cpu_trace_inrow_segments_as(
-                &[&ops],
-                &self.sides.slices(),
-                &self.decode.table,
-                TraceForm::Narrow,
-            )
-        };
+        let mut trace = cpu::generate_cpu_trace_inrow_segments_as(
+            &[&ops],
+            &self.sides.slices(),
+            &self.decode.table,
+            TraceForm::Narrow,
+        );
         // Written packed, except in a build that holds every trace wide.
         trace.pack_main_narrow();
         trace.take_narrow_main()
@@ -215,183 +193,6 @@ impl TableRecords for CpuLogRecords {
         let mut got = self.logs.return_pages();
         got += self.sides.return_pages();
         got
-    }
-}
-
-/// A full MEMW_R chunk held as its register rows.
-pub(crate) struct RegisterRowRecords {
-    /// Its rows: as given, or decoded from `words` the first time a host
-    /// reader asks (an error when they cannot be: the run is then refused at
-    /// its finish, and the readers here get no rows, never a panic).
-    rows: std::sync::OnceLock<Result<Segments<RegRow>, String>>,
-    /// Words mode: the chunk as the walk wrote it, and the program's DECODE
-    /// rows its rows decode with.
-    words: Option<(super::WordChunk, Arc<DecodeTable>)>,
-}
-
-impl RegisterRowRecords {
-    /// The chunk `rows` make. Refused (the rows given back) unless they are a
-    /// whole table: a chunk of another height goes to the host's fill, which
-    /// pads it.
-    pub(crate) fn new(rows: Segments<RegRow>) -> Result<Self, Segments<RegRow>> {
-        if whole_table(rows.len()) {
-            Ok(Self {
-                rows: std::sync::OnceLock::from(Ok(rows)),
-                words: None,
-            })
-        } else {
-            Err(rows)
-        }
-    }
-
-    /// A full chunk in words mode: the card builds its rows from its words
-    /// and the logs it holds; every host reader gets them decoded.
-    pub(crate) fn from_words(chunk: super::WordChunk, decode: Arc<DecodeTable>) -> Self {
-        Self {
-            rows: std::sync::OnceLock::new(),
-            words: Some((chunk, decode)),
-        }
-    }
-
-    /// Its rows (decoded once, in words mode), or why they cannot be.
-    fn rows_held(&self) -> Result<&Segments<RegRow>, &str> {
-        self.rows
-            .get_or_init(|| match self.words.as_ref() {
-                Some((chunk, decode)) => chunk
-                    .decode(decode, 0..chunk.len())
-                    .map(Segments::one)
-                    .map_err(|e| format!("a MEMW_R chunk's words: {e}")),
-                None => Err("a MEMW_R chunk with neither rows nor words".to_string()),
-            })
-            .as_ref()
-            .map_err(String::as_str)
-    }
-
-    /// Its row count, without decoding.
-    fn len(&self) -> usize {
-        match (&self.words, self.rows.get()) {
-            (Some((chunk, _)), _) => chunk.len(),
-            (None, Some(Ok(rows))) => rows.len(),
-            (None, _) => 0,
-        }
-    }
-
-    /// The table held as these records.
-    pub(crate) fn into_trace(self) -> Table {
-        held(Records(Arc::new(self)))
-    }
-
-    /// The rows back.
-    pub(crate) fn into_rows(self) -> Segments<RegRow> {
-        // None when they cannot be decoded: the regenerated chunk's digest
-        // then differs and its slot refuses it.
-        let _ = self.rows_held();
-        match self.rows.into_inner() {
-            Some(Ok(rows)) => rows,
-            _ => Segments { parts: Vec::new() },
-        }
-    }
-}
-
-impl std::fmt::Debug for RegisterRowRecords {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "MEMW_R rows: {} ({})",
-            self.len(),
-            if self.words.is_some() {
-                "words"
-            } else {
-                "rows"
-            }
-        )
-    }
-}
-
-impl TableRecords for RegisterRowRecords {
-    fn rows(&self) -> usize {
-        self.len()
-    }
-
-    fn cols(&self) -> usize {
-        memw_register::cols::NUM_COLUMNS
-    }
-
-    fn fill(&self) -> RecordsFill<'_> {
-        RecordsFill::MemwR {
-            rows: self
-                .rows_held()
-                .map(Segments::slices)
-                .unwrap_or_default()
-                .into_iter()
-                .map(memw_register::card_rows)
-                .collect(),
-        }
-    }
-
-    /// The rows' bytes in either form (words mode reports the rows it decodes
-    /// to, so its digest is the rows' digest).
-    fn bytes(&self) -> usize {
-        self.len() * std::mem::size_of::<RegRow>()
-    }
-
-    fn host_fill(&self) -> Option<NarrowColumns> {
-        let mut trace = memw_register::generate_memw_register_trace_from_rows_segments_as(
-            &self.rows_held().ok()?.slices(),
-            TraceForm::Narrow,
-        );
-        // Written packed, except in a build that holds every trace wide.
-        trace.pack_main_narrow();
-        trace.take_narrow_main()
-    }
-
-    fn return_pages(&mut self) -> PagesReturned {
-        match (self.rows.get_mut(), self.words.as_mut()) {
-            (Some(Ok(rows)), _) => rows.return_pages(),
-            (None, Some((chunk, _))) => chunk.words.return_pages(),
-            _ => PagesReturned::default(),
-        }
-    }
-
-    fn register_words(&self) -> Option<multilinear::records::RegisterWords<'_>> {
-        let (chunk, _) = self.words.as_ref()?;
-        Some(multilinear::records::RegisterWords {
-            words: chunk.words.slices(),
-            whole: chunk
-                .whole
-                .slices()
-                .into_iter()
-                .map(memw_register::card_rows)
-                .collect(),
-            whole_base: chunk.whole_base,
-        })
-    }
-
-    fn decode_register_rows(
-        &self,
-        from: usize,
-        to: usize,
-    ) -> Vec<multilinear::records::RegisterRow> {
-        // Rows that cannot be decoded come back short: the card's fill then
-        // refuses the table, and the run is refused at its finish.
-        let Some((chunk, decode)) = self.words.as_ref() else {
-            return self
-                .rows_held()
-                .map(|rows| {
-                    rows.slices()
-                        .into_iter()
-                        .flat_map(memw_register::card_rows)
-                        .skip(from)
-                        .take(to - from)
-                        .copied()
-                        .collect()
-                })
-                .unwrap_or_default();
-        };
-        chunk
-            .decode(decode, from..to)
-            .map(|rows| memw_register::card_rows(&rows).to_vec())
-            .unwrap_or_default()
     }
 }
 

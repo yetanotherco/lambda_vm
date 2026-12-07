@@ -21,7 +21,6 @@ use super::bus_net_tests::multiplicity;
 use super::finish_tests::{run, windowed};
 use super::in_row_forgery_tests::with_verifier_files;
 use crate::tables::MaxRowsConfig;
-use crate::tables::register::RegisterFormat;
 use crate::tables::types::{BusId, FE, GoldilocksExtension, GoldilocksField};
 use crate::tables::{
     copy_w, ecrec_w, keccak_w, mem_load2w, mem_load8, mem_loadw, mem_store2w, mem_store8,
@@ -98,12 +97,10 @@ fn get(t: &Table, row: usize, col: usize) -> u64 {
 
 /// `program`'s run built by windows of `window` cycles under the word memory
 /// format, the registers in `registers`, the small chunks.
-fn word_build(program: &Elf, logs: &[Log], registers: RegisterFormat, window: usize) -> Traces {
+fn word_build(program: &Elf, logs: &[Log], window: usize) -> Traces {
     let keccak_rnd = crate::block_whir::BlockFormat::production().keccak_rnd;
     windowed(program, logs, &MaxRowsConfig::small(), window, &|b| {
-        b.register_format(registers)
-            .expect("before any window")
-            .keccak_rnd_form(keccak_rnd)
+        b.keccak_rnd_form(keccak_rnd)
             .ecdas_form(crate::block_whir::BlockFormat::production().ecdas)
     })
 }
@@ -122,14 +119,8 @@ fn committed(program: &Elf) -> Vec<u8> {
 /// What a build's nets leave over: every bus but the statement's with a
 /// tuple left over, its tuples and their signed nets (BITWISE's multiplicities
 /// read as the build counted them, so a range check left over shows here).
-fn left(
-    program: &Elf,
-    build: &mut Traces,
-    registers: RegisterFormat,
-) -> BTreeMap<u64, Vec<(Vec<u64>, i128)>> {
-    if registers == RegisterFormat::InRow {
-        with_verifier_files(program, build);
-    }
+fn left(program: &Elf, build: &mut Traces) -> BTreeMap<u64, Vec<(Vec<u64>, i128)>> {
+    with_verifier_files(program, build);
     let options = ProofOptions::default_test_options();
     let heights = crate::cpu_heights_from_traces(build);
     let inputs = crate::BlockAirInputs::new(&options, program, heights, &build.public_output_bytes)
@@ -141,7 +132,6 @@ fn left(
         &build.table_counts(),
         &inputs,
         format.keccak_rnd,
-        registers,
         format.ecdas,
     );
     airs.with_word_memory(&options, build.word_counts(), &build.page_configs)
@@ -350,15 +340,14 @@ fn pages_hold_the_verifiers_columns(build: &Traces) -> Result<(), String> {
 fn the_word_walk_builds_balanced_traces() {
     for name in PROGRAMS {
         let (program, logs) = run(name);
-        let registers = RegisterFormat::InRow;
         {
             for window in [1000, 7] {
-                let mut build = word_build(&program, &logs, registers, window);
+                let mut build = word_build(&program, &logs, window);
                 let counts = build.table_counts();
                 assert_eq!(
                     (counts.load, counts.store, counts.memw, counts.memw_aligned),
                     (0, 0, 0, 0),
-                    "{name} {registers:?} window {window}: the retired tables"
+                    "{name} window {window}: the retired tables"
                 );
                 assert_eq!(build.word_counts()[6], 0, "{name}: no MEMW_W");
                 assert!(
@@ -370,10 +359,10 @@ fn the_word_walk_builds_balanced_traces() {
                     "{name}: PAGE_W tables"
                 );
                 pages_hold_the_verifiers_columns(&build).unwrap_or_else(|e| panic!("{name}: {e}"));
-                let left = left(&program, &mut build, registers);
+                let left = left(&program, &mut build);
                 assert!(
                     left.is_empty(),
-                    "{name} {registers:?} window {window}: {}",
+                    "{name} window {window}: {}",
                     super::bus_net_tests::named(&left)
                 );
                 let broken = broken(&build);
@@ -400,9 +389,8 @@ fn copy_calls_build_balanced_traces_under_the_word_walk() {
         .chain(COPY_RUST.iter().map(|&name| (name, run_rust(name))));
     for (name, (program, logs)) in runs {
         let committed = committed(&program);
-        let registers = RegisterFormat::InRow;
         for window in [1000, 7] {
-            let mut build = word_build(&program, &logs, registers, window);
+            let mut build = word_build(&program, &logs, window);
             let counts = build.table_counts();
             assert_eq!(
                 (counts.load, counts.store, counts.memw, counts.memw_aligned),
@@ -426,7 +414,7 @@ fn copy_calls_build_balanced_traces_under_the_word_walk() {
                 "{name}: the public output"
             );
             pages_hold_the_verifiers_columns(&build).unwrap_or_else(|e| panic!("{name}: {e}"));
-            let left = left(&program, &mut build, registers);
+            let left = left(&program, &mut build);
             assert!(
                 left.is_empty(),
                 "{name} window {window}: {}",
@@ -451,9 +439,8 @@ fn keccak256_calls_build_balanced_traces_under_the_word_walk() {
     let name = "test_keccak256";
     let (program, logs) = run(name);
     let committed = committed(&program);
-    let registers = RegisterFormat::InRow;
     for window in [1000, 7] {
-        let mut build = word_build(&program, &logs, registers, window);
+        let mut build = word_build(&program, &logs, window);
         let counts = build.table_counts();
         assert_eq!(
             (counts.load, counts.store, counts.memw, counts.memw_aligned),
@@ -477,7 +464,7 @@ fn keccak256_calls_build_balanced_traces_under_the_word_walk() {
             "the digests committed"
         );
         pages_hold_the_verifiers_columns(&build).unwrap_or_else(|e| panic!("{e}"));
-        let left = left(&program, &mut build, registers);
+        let left = left(&program, &mut build);
         assert!(
             left.is_empty(),
             "window {window}: {}",
@@ -502,7 +489,7 @@ fn ecrec_calls_build_balanced_traces_under_the_word_walk() {
     let (program, logs) = run(name);
     let committed = committed(&program);
     for window in [1000, 7] {
-        let mut build = word_build(&program, &logs, RegisterFormat::InRow, window);
+        let mut build = word_build(&program, &logs, window);
         let counts = build.table_counts();
         assert!(
             counts.ecrec > 0 && counts.ecdas > 0 && build.word_counts()[6] > 0,
@@ -517,7 +504,7 @@ fn ecrec_calls_build_balanced_traces_under_the_word_walk() {
             "ECREC's tables are ECREC_W's"
         );
         assert_eq!(build.public_output_bytes, committed, "the keys committed");
-        let left = left(&program, &mut build, RegisterFormat::InRow);
+        let left = left(&program, &mut build);
         assert!(
             left.is_empty(),
             "window {window}: {}",
@@ -542,7 +529,7 @@ fn a_run_crossing_two_to_the_32_carries_into_the_high_word() {
     // sets a0 to 1).
     assert_eq!(logs[logs.len() - 3].dst_val, 0, "the program's checks hold");
     for window in [1000, 7] {
-        let build = word_build(&program, &logs, RegisterFormat::InRow, window);
+        let build = word_build(&program, &logs, window);
         let count = |family: usize, carry: usize, mu: usize, value: u64| -> usize {
             build.word_tables[family]
                 .iter()
@@ -579,7 +566,7 @@ fn a_run_copying_across_two_to_the_32_carries_its_keys() {
     let (program, logs) = run("copy_4gib");
     assert_eq!(logs[logs.len() - 3].dst_val, 0, "the program's checks hold");
     for window in [1000, 7] {
-        let build = word_build(&program, &logs, RegisterFormat::InRow, window);
+        let build = word_build(&program, &logs, window);
         for carry in [
             copy_w::cols::SRC_CARRY,
             copy_w::cols::DST_CARRY,
@@ -641,25 +628,6 @@ fn every_ecall_the_word_format_has_no_table_for_is_refused_by_the_walk() {
     }
 }
 
-/// ★ The word format needs the in-row register format: under the 32-bit
-/// token format a register access MEMW_R cannot take goes to MEMW or MEMW_A,
-/// which the format retires, so the walk refuses the run.
-#[test]
-fn the_word_walk_needs_the_in_row_register_format() {
-    use super::windowed::WindowedTraceBuilder;
-    let (program, logs) = run("fused_mem_cases");
-    let mut builder = WindowedTraceBuilder::new(&program, &[], &MaxRowsConfig::small())
-        .expect("the builder")
-        .register_format(RegisterFormat::Tokens32)
-        .expect("before any window");
-    let body = logs.len() - 1;
-    let refused = builder.push(&logs[..body]).map(|_| ());
-    assert!(
-        matches!(&refused, Err(crate::Error::Prover(why)) if why.contains("in-row register format")),
-        "{refused:?}"
-    );
-}
-
 fn set(t: &mut Table, row: usize, col: usize, value: u64) {
     assert!(t.narrow_main().is_none(), "the forgeries edit wide tables");
     t.main_table.set(row, col, FE::from(value));
@@ -671,13 +639,9 @@ fn set(t: &mut Table, row: usize, col: usize, value: u64) {
 /// row's final word changed (the last token it consumes is no one's).
 #[test]
 fn a_moved_word_row_or_a_changed_final_word_is_refused_on_the_buses() {
-    let registers = RegisterFormat::InRow;
     let (program, logs) = run("fused_mem_cases");
-    let mut honest = word_build(&program, &logs, registers, 7);
-    assert!(
-        left(&program, &mut honest, registers).is_empty(),
-        "the honest build"
-    );
+    let mut honest = word_build(&program, &logs, 7);
+    assert!(left(&program, &mut honest).is_empty(), "the honest build");
     let timestamps = [
         mem_load8::cols::TIMESTAMP,
         mem_store8::cols::TIMESTAMP,
@@ -687,11 +651,11 @@ fn a_moved_word_row_or_a_changed_final_word_is_refused_on_the_buses() {
         mem_store2w::cols::TIMESTAMP,
     ];
     for (family, &ts) in timestamps.iter().enumerate() {
-        let mut forged = word_build(&program, &logs, registers, 7);
+        let mut forged = word_build(&program, &logs, 7);
         let table = &mut forged.word_tables[family][0];
         let moved = get(table, 0, ts) + 16;
         set(table, 0, ts, moved);
-        let left = left(&program, &mut forged, registers);
+        let left = left(&program, &mut forged);
         assert!(
             left.contains_key(&u64::from(BusId::MemoryOp))
                 && left.contains_key(&u64::from(BusId::MemWord)),
@@ -700,7 +664,7 @@ fn a_moved_word_row_or_a_changed_final_word_is_refused_on_the_buses() {
         );
     }
     // The stack's last word written: its PAGE_W row's final word plus one.
-    let mut forged = word_build(&program, &logs, registers, 7);
+    let mut forged = word_build(&program, &logs, 7);
     let (page, row) = forged
         .pages
         .iter()
@@ -718,7 +682,7 @@ fn a_moved_word_row_or_a_changed_final_word_is_refused_on_the_buses() {
         page_w::cols::FINI_LO,
         fini ^ 1,
     );
-    let left = left(&program, &mut forged, registers);
+    let left = left(&program, &mut forged);
     assert!(
         left.contains_key(&u64::from(BusId::MemWord)),
         "{}",
@@ -767,7 +731,6 @@ fn word_record_build_with(
     use super::windowed::{ChunkJob, WindowedTraceBuilder};
     use executor::vm::fast::FastExecutor;
     let mut builder = WindowedTraceBuilder::new(program, &[], max_rows)?
-        .register_format(RegisterFormat::InRow)?
         .keccak_rnd_form(crate::block_whir::BlockFormat::production().keccak_rnd)
         .ecdas_form(crate::block_whir::BlockFormat::production().ecdas)
         .drop_streamed_ops()?
@@ -838,7 +801,7 @@ fn word_record_build_with(
 fn assert_word_record_mode_matches_windowed_tables(programs: &[&str]) {
     for &name in programs {
         let (program, logs) = run(name);
-        let want = word_build(&program, &logs, RegisterFormat::InRow, 7);
+        let want = word_build(&program, &logs, 7);
         for window in [7, 33] {
             for (walkers, level) in [(1, 0u8), (3, 0), (3, 2)] {
                 for recheck in [0, 2] {
@@ -847,7 +810,7 @@ fn assert_word_record_mode_matches_windowed_tables(programs: &[&str]) {
                             panic!("{name}/{window}/{walkers}/{level}/{recheck}: {e:?}")
                         });
                     crate::tests::windowed_builder_tests::same_traces(&want, &got);
-                    let left = left(&program, &mut got, RegisterFormat::InRow);
+                    let left = left(&program, &mut got);
                     assert!(
                         left.is_empty(),
                         "{name}/{window}: {}",
@@ -912,7 +875,7 @@ mod word_record_mode_matches_windowed_tables {
 #[test]
 fn a_run_that_commits_stated_without_its_copy_tables_leaves_its_calls_on_the_syscall_bus() {
     let (program, logs) = run("test_commit_split");
-    let mut honest = word_build(&program, &logs, RegisterFormat::InRow, 1000);
+    let mut honest = word_build(&program, &logs, 1000);
     let calls: usize = honest
         .copies
         .iter()
@@ -925,15 +888,15 @@ fn a_run_that_commits_stated_without_its_copy_tables_leaves_its_calls_on_the_sys
         })
         .sum();
     assert!(calls >= 2, "the run commits twice or more: {calls}");
-    let as_built = left(&program, &mut honest, RegisterFormat::InRow);
+    let as_built = left(&program, &mut honest);
     assert!(
         as_built.is_empty(),
         "the honest build balances: {as_built:?}"
     );
-    let mut forged = word_build(&program, &logs, RegisterFormat::InRow, 1000);
+    let mut forged = word_build(&program, &logs, 1000);
     forged.copies.clear();
     forged.public_output_bytes.clear();
-    let l = left(&program, &mut forged, RegisterFormat::InRow);
+    let l = left(&program, &mut forged);
     let ecall = l
         .get(&u64::from(BusId::Ecall))
         .expect("the syscall bus keeps the calls");
@@ -960,12 +923,9 @@ fn a_word_family_cut_into_several_tables_balances() {
     for name in ["fused_mem_cases", "all_loadstore_32"] {
         let (program, logs) = run(name);
         for window in [1000, 7] {
-            let mut build = windowed(&program, &logs, &tiny, window, &|b| {
-                b.register_format(RegisterFormat::InRow)
-                    .expect("before any window")
-            });
+            let mut build = windowed(&program, &logs, &tiny, window, &|b| b);
             let counts = build.word_counts();
-            let uncut = word_build(&program, &logs, RegisterFormat::InRow, window);
+            let uncut = word_build(&program, &logs, window);
             assert!(
                 counts.iter().any(|&n| n > 1),
                 "{name} {window}: a family is cut"
@@ -975,7 +935,7 @@ fn a_word_family_cut_into_several_tables_balances() {
                 word_accesses(&uncut),
                 "{name} {window}: the uncut build's rows"
             );
-            let l = left(&program, &mut build, RegisterFormat::InRow);
+            let l = left(&program, &mut build);
             assert!(l.is_empty(), "{name} {window}: {l:?}");
             assert!(broken(&build).is_empty(), "{name} {window}");
         }
@@ -1010,7 +970,6 @@ fn streamed_word_build(
     use super::windowed::WindowedTraceBuilder;
     let keccak_rnd = crate::block_whir::BlockFormat::production().keccak_rnd;
     let mut builder = WindowedTraceBuilder::new(program, &[], max_rows)
-        .and_then(|b| b.register_format(RegisterFormat::InRow))
         .map(|b| b.keccak_rnd_form(keccak_rnd))
         .map(|b| b.ecdas_form(crate::block_whir::BlockFormat::production().ecdas))
         .expect("the builder");
@@ -1159,7 +1118,7 @@ fn check_record_mode_with_streamed_word_families(programs: &[&str], windows: &[u
                 )
                 .unwrap_or_else(|e| panic!("{name}/{window}/{walkers}/{level}/{in_place}: {e:?}"));
                 crate::tests::windowed_builder_tests::same_traces(&want, &got);
-                let left = left(&program, &mut got, RegisterFormat::InRow);
+                let left = left(&program, &mut got);
                 assert!(
                     left.is_empty(),
                     "{name}: {}",
@@ -1266,7 +1225,6 @@ fn word_handout(
     use super::windowed::WindowedTraceBuilder;
     let keccak_rnd = crate::block_whir::BlockFormat::production().keccak_rnd;
     let mut builder = WindowedTraceBuilder::new(program, &[], max_rows)
-        .and_then(|b| b.register_format(RegisterFormat::InRow))
         .map(|b| b.keccak_rnd_form(keccak_rnd))
         .map(|b| b.ecdas_form(crate::block_whir::BlockFormat::production().ecdas))
         .and_then(WindowedTraceBuilder::stream_word_tables)
@@ -1372,11 +1330,10 @@ fn word_stream_build(
     use super::windowed::parallel::{ExecWindow, RunEnd, walk_windows_from_history};
     use executor::vm::fast::{FastExecutor, Replay};
     let mut builder = WindowedTraceBuilder::new(program, &[], &MaxRowsConfig::small())?
-        .register_format(RegisterFormat::InRow)?
         .keccak_rnd_form(crate::block_whir::BlockFormat::production().keccak_rnd)
         .ecdas_form(crate::block_whir::BlockFormat::production().ecdas)
         .drop_streamed_ops()?
-        .card_fill_streamed(std::sync::Arc::new(|_| true), true, false)?
+        .card_fill_streamed(std::sync::Arc::new(|_| true), true)?
         .light_walk(level)?;
     assert!(builder.keeps_logs(), "the CPU chunks keep their logs");
     if run.replay {
@@ -1523,7 +1480,7 @@ fn lean_stream_matches_the_full_stream(window: usize) -> usize {
             assert_eq!(got_chunks, want_chunks, "{what}");
             held += got_chunks.iter().filter(|(_, _, d)| d.is_some()).count();
             if window == 7 && walkers == 3 {
-                let left = left(&program, &mut got, RegisterFormat::InRow);
+                let left = left(&program, &mut got);
                 assert!(
                     left.is_empty(),
                     "{what}: {}",
@@ -1701,7 +1658,7 @@ fn a_lean_windows_tampered_records_are_refused() {
                 ..StreamRun::default()
             };
             if let Ok((mut traces, _)) = word_stream_build(&program, WINDOW, 2, 2, run) {
-                let left = left(&program, &mut traces, RegisterFormat::InRow);
+                let left = left(&program, &mut traces);
                 assert!(
                     !left.is_empty(),
                     "{name}: a dead load's changed word balanced every bus"

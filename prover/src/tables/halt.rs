@@ -133,24 +133,11 @@ fn halt_write_bus_values(base_addr: u64, value_lo: u64) -> Vec<BusValue> {
     ]
 }
 
-/// Creates all bus interactions for the HALT table.
-///
-/// - **ECALL receiver**: receives `[timestamp, cast(rv1, DWordWL)]` from CPU
-/// - **MEMW senders** (31 total): register finalization at `ts = 2^32-1`
-///   - x1-x9: write 0 (zeroize lo GPRs)
-///   - x10: read with old=0 (enforce exit_code=0)
-///   - x11-x31: write 0 (zeroize hi GPRs)
-/// - **`memory` bus (4 total)**: consume_pc (x2) + emit_pc (x2) at `ts = timestamp+1`,
-///   bridging the last real PC write to the PC=1 padding chain.
+/// HALT's interactions: the ECALL receiver, the 31 register finalizations
+/// (MEMW sends the residual register table takes), and the PC bridge on
+/// [`BusId::Reg`]: consume the CPU's last next PC at `T+1` and produce the
+/// sentinel PC 1, both on x255.
 pub fn bus_interactions() -> Vec<BusInteraction> {
-    let mut interactions = finalization_interactions();
-    pc_bridge_tokens32(&mut interactions);
-    interactions
-}
-
-/// In-row register format sends the finalization requests to the residual register table and
-/// bridges the PC on [`BusId::Reg`]. Both old and sentinel tokens use x255 at `T+1`.
-pub fn bus_interactions_inrow() -> Vec<BusInteraction> {
     let mut interactions = finalization_interactions();
     let ts_plus_one = || {
         BusValue::linear(vec![
@@ -243,60 +230,4 @@ fn finalization_interactions() -> Vec<BusInteraction> {
     }
 
     interactions
-}
-
-/// Today's PC bridge: two 32-bit word tokens on the Memory bus.
-fn pc_bridge_tokens32(interactions: &mut Vec<BusInteraction>) {
-    // PC finalization on the low-level `memory` token bus at ts = timestamp + 1
-    // (per spec halt:c:consume_pc / halt:c:emit_pc). The CPU's halting row wrote
-    // its real `next_pc` to x255 (addresses 510/511) at this same timestamp; we
-    // consume it (sender, +1) and re-emit pc=1 (receiver, -1) so the CPU padding
-    // rows — which all carry pc=1 — chain cleanly to the REGISTER final token.
-    // `value` layout on the bus: [is_register, addr_lo, addr_hi, ts_lo, ts_hi, value].
-    let ts_plus_one_lo = || {
-        BusValue::linear(vec![
-            LinearTerm::Column {
-                coefficient: 1,
-                column: cols::TIMESTAMP_0,
-            },
-            LinearTerm::Constant(1),
-        ])
-    };
-    let ts_hi = || BusValue::Packed {
-        start_column: cols::TIMESTAMP_1,
-        packing: Packing::Direct,
-    };
-    for (addr, pc_col) in [(510u64, cols::PC_0), (511u64, cols::PC_1)] {
-        // consume_pc (sender, +1): consume the real next_pc the CPU wrote.
-        interactions.push(BusInteraction::sender(
-            BusId::Memory,
-            Multiplicity::One,
-            vec![
-                BusValue::constant(1),
-                BusValue::constant(addr),
-                BusValue::constant(0),
-                ts_plus_one_lo(),
-                ts_hi(),
-                BusValue::Packed {
-                    start_column: pc_col,
-                    packing: Packing::Direct,
-                },
-            ],
-        ));
-    }
-    for (addr, value) in [(510u64, 1u64), (511u64, 0u64)] {
-        // emit_pc (receiver, -1): re-emit pc = 1 (value [1, 0]).
-        interactions.push(BusInteraction::receiver(
-            BusId::Memory,
-            Multiplicity::One,
-            vec![
-                BusValue::constant(1),
-                BusValue::constant(addr),
-                BusValue::constant(0),
-                ts_plus_one_lo(),
-                ts_hi(),
-                BusValue::constant(value),
-            ],
-        ));
-    }
 }

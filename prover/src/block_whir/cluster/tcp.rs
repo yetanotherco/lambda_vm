@@ -4077,7 +4077,6 @@ pub fn serve_attempts(
         )));
     }
     check_memory_format(format)?;
-    refuse_unprovable(format)?;
     lock_block_pool();
     let listener = TcpListener::bind(endpoint.address).map_err(fail)?;
     let context = topology.context(id, &profile(opts, format)).map_err(fail)?;
@@ -4385,7 +4384,6 @@ pub(crate) fn prove_range_levels<A>(
     }
     let window = validate_options(options).map_err(|e| e.to_string())?;
     check_memory_format(format).map_err(|e| e.to_string())?;
-    refuse_unprovable(format).map_err(|e| e.to_string())?;
     let program = Elf::load(elf).map_err(|e| e.to_string())?;
     let rule = alone_rule(cuts)?;
     lock_block_pool();

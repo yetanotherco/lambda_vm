@@ -77,15 +77,13 @@ use crate::paged_mem::PagedMem;
 use crate::tables::decode::DecodeTable;
 use crate::tables::{
     cpu, decode, keccak_rnd, lt, mem_load2w, mem_load8, mem_loadw, mem_store2w, mem_store8,
-    mem_storew, memw_register, memw_w, register, shift,
+    mem_storew, memw_w, register, register_residual, shift,
 };
 
 type Table = TraceTable<GoldilocksField, GoldilocksExtension>;
 
 mod card_records;
-use card_records::{
-    CardDecode, CpuLogRecords, RegisterRowRecords, RowChunk, RowFamily, RowRecords,
-};
+use card_records::{CardDecode, CpuLogRecords, RowChunk, RowFamily, RowRecords};
 
 mod handout_count;
 
@@ -123,12 +121,11 @@ impl RowFamilies {
 }
 
 /// [`WindowedTraceBuilder::card_fill_streamed`]: the program's DECODE rows
-/// as the card reads them when CPU chunks are held as logs, whether MEMW_R
-/// chunks are held as rows, which row families are
-/// ([`WindowedTraceBuilder::card_fill_streamed_rows`]), and the room rule.
+/// as the card reads them when CPU chunks are held as logs, which row families
+/// are held as rows ([`WindowedTraceBuilder::card_fill_streamed_rows`]), and
+/// the room rule.
 struct StreamedCardFill {
     cpu: Option<Arc<CardDecode>>,
-    memw_r: bool,
     rows: RowFamilies,
     room: RecordsRoom,
     /// A test's fault ([`WindowedTraceBuilder::card_fill_streamed_fault`]):
@@ -474,7 +471,7 @@ pub struct WindowStamps {
     pub count_thread: Option<CountThreadStamps>,
 }
 
-/// The CPU, MEMW_R and row families' chunks handed out under
+/// The CPU and row families' chunks handed out under
 /// [`WindowedTraceBuilder::card_fill_streamed`]: per family, `[as records,
 /// filled on the host]`; the records' bytes; the first chunk the room rule
 /// sent to the host; and the CPU chunks whose logs were not the ops' (each
@@ -482,7 +479,6 @@ pub struct WindowStamps {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CardFillStamps {
     pub cpu: [usize; 2],
-    pub memw_r: [usize; 2],
     pub shift: [usize; 2],
     pub records_bytes: usize,
     pub room_out: Option<(StreamTable, usize)>,
@@ -1048,27 +1044,6 @@ impl<'a> WindowedTraceBuilder<'a> {
         self
     }
 
-    /// How register accesses are checked ([`RegisterFormat`], the block
-    /// format's): under [`RegisterFormat::InRow`] the walk writes each CPU
-    /// row's side record instead of its register rows, the residual register table takes every other
-    /// register access and the keep-alives, and the finish builds REGISTER a
-    /// register a row. Before the first window only.
-    ///
-    /// [`RegisterFormat`]: super::super::register::RegisterFormat
-    /// [`RegisterFormat::InRow`]: super::super::register::RegisterFormat::InRow
-    pub fn register_format(
-        mut self,
-        format: super::super::register::RegisterFormat,
-    ) -> Result<Self, Error> {
-        if self.cycles > 0 {
-            return Err(Error::Prover(
-                "register_format after a window was walked".to_string(),
-            ));
-        }
-        self.emitted.register_format = format;
-        Ok(self)
-    }
-
     /// The page runs the finish cuts its pages at
     /// ([`StreamSkip::page_run_log2`], the block format's): one PAGE_W table
     /// a page at 0, the default. Before the first window only.
@@ -1164,21 +1139,14 @@ impl<'a> WindowedTraceBuilder<'a> {
         self
     }
 
-    /// With [`Self::drop_streamed_ops`], hand out each full chunk of CPU
-    /// (with `cpu`) and MEMW_R (with `memw_r`) as the records its rows come
-    /// from, for the card to fill its columns as its group uploads it: a CPU
-    /// chunk as the executor's logs of its cycles (each walked window then
-    /// keeps its logs, [`WalkedWindow::keep_logs`]), a MEMW_R chunk as its
-    /// register rows. Chunks are held so while `room` says the host has room
-    /// for their records' bytes, and from the first it refuses on are filled
-    /// here as without it. Before the first window only. The words are the
-    /// same.
-    pub fn card_fill_streamed(
-        mut self,
-        room: RecordsRoom,
-        cpu: bool,
-        memw_r: bool,
-    ) -> Result<Self, Error> {
+    /// With [`Self::drop_streamed_ops`], hand out each full CPU chunk (with
+    /// `cpu`) as the records its rows come from, for the card to fill its
+    /// columns as its group uploads it: the executor's logs of its cycles
+    /// (each walked window then keeps its logs, [`WalkedWindow::keep_logs`]).
+    /// Chunks are held so while `room` says the host has room for their
+    /// records' bytes, and from the first it refuses on are filled here as
+    /// without it. Before the first window only. The words are the same.
+    pub fn card_fill_streamed(mut self, room: RecordsRoom, cpu: bool) -> Result<Self, Error> {
         if self.cycles > 0 {
             return Err(Error::Prover(
                 "card_fill_streamed after a window was walked".to_string(),
@@ -1202,7 +1170,6 @@ impl<'a> WindowedTraceBuilder<'a> {
         };
         self.card_fill_streamed = Some(StreamedCardFill {
             cpu,
-            memw_r,
             rows: RowFamilies::NONE,
             room,
             #[cfg(test)]
@@ -1229,48 +1196,6 @@ impl<'a> WindowedTraceBuilder<'a> {
         };
         card.rows = rows;
         Ok(self)
-    }
-
-    /// Words mode (`LAMBDA_VM_CARD_ROWS=words`): with
-    /// [`Self::card_fill_streamed`] holding MEMW_R chunks as records and the
-    /// CPU logs kept, each record-mode walker writes its window's register
-    /// rows as the 8-byte words the card builds rows from
-    /// ([`super::register_words`]), and every host reader of a chunk's rows
-    /// decodes them from the logs. Windows walked without the history give
-    /// their rows whole. Before the first window only. The tables are the
-    /// same.
-    pub fn card_writes_words(mut self) -> Result<Self, Error> {
-        if self.cycles > 0 {
-            return Err(Error::Prover(
-                "card_writes_words after a window was walked".to_string(),
-            ));
-        }
-        if !self.card_fill_streamed.as_ref().is_some_and(|c| c.memw_r) {
-            return Err(Error::Prover(
-                "card_writes_words: card_fill_streamed with MEMW_R first".to_string(),
-            ));
-        }
-        if !self.keeps_logs() {
-            return Err(Error::Prover(
-                "card_writes_words: a build that keeps the CPU logs".to_string(),
-            ));
-        }
-        let Some(kept) = self.kept.as_mut() else {
-            return Err(Error::Prover(
-                "card_writes_words: a build that drops its streamed ops".to_string(),
-            ));
-        };
-        kept.words = Some(KeptWords::new());
-        Ok(self)
-    }
-
-    /// Whether the walkers write words ([`Self::card_writes_words`]): the CPU
-    /// tables' length in cycles, which bounds where a word's old access lies.
-    pub fn writes_words(&self) -> Option<usize> {
-        self.kept
-            .as_ref()
-            .is_some_and(|kept| kept.words.is_some())
-            .then_some(self.max_rows.cpu)
     }
 
     /// A test's fault: with [`Self::card_fill_streamed`], each CPU chunk held
@@ -1733,7 +1658,6 @@ impl<'a> WindowedTraceBuilder<'a> {
         let cpu_ops = super::collect_cpu_ops_from(logs, decode, self.cycles)?;
         self.cycles += logs.len();
         let mut walk = WalkOutputs::with_capacity(cpu_ops.len());
-        walk.memw.registers = self.emitted.register_format;
         // The last window's in-walk lookups are listed and counted by the
         // table phase, lean or not.
         collect_ops_from_cpu_into(
@@ -1826,7 +1750,7 @@ impl<'a> WindowedTraceBuilder<'a> {
         let (ops, decode_trace, skip, pre) = match kept {
             None => {
                 windows.push(last);
-                let (cpu_ops, mut walk) = concatenate(windows, emitted.register_format);
+                let (cpu_ops, mut walk) = concatenate(windows);
                 super::build_stamps::mark("p0 concatenate");
                 let rest = KeptRest::from_walk(&mut walk);
                 let ops = assemble(
@@ -1930,8 +1854,7 @@ impl<'a> WindowedTraceBuilder<'a> {
                     kept.listless = false;
                 }
                 kept.append(last, &decode);
-                let (cpu_ops, walk, rest, decode_trace) =
-                    kept.into_run(&decode, emitted.register_format)?;
+                let (cpu_ops, walk, rest, decode_trace) = kept.into_run()?;
                 super::build_stamps::mark("p0 concatenate");
                 let ops = assemble(
                     cpu_ops,
@@ -2060,7 +1983,6 @@ impl<'a> WindowedTraceBuilder<'a> {
         (
             Walker {
                 decode: &self.decode,
-                registers: self.emitted.register_format,
                 lookups: !self.lean.lookups,
                 keep_logs: self.keeps_logs(),
                 batch: self.walk_batch,
@@ -2423,8 +2345,6 @@ impl WalkedWindow {
 pub struct Walker<'b> {
     /// Each cycle's decode, by DECODE row.
     decode: &'b DecodeTable,
-    /// The run's register format ([`WindowedTraceBuilder::register_format`]).
-    registers: crate::tables::register::RegisterFormat,
     /// List the in-walk lookups (`false` under [`WalkLean::lookups`]).
     lookups: bool,
     /// Keep each window's logs ([`WindowedTraceBuilder::keeps_logs`]).
@@ -2463,7 +2383,6 @@ impl Walker<'_> {
         let t = std::time::Instant::now();
         let walked = walk_window(
             self.decode,
-            self.registers,
             self.lookups,
             self.batch,
             crate::tables::ecrec::EcrecDefer {
@@ -2479,7 +2398,6 @@ impl Walker<'_> {
             self.register_state,
             *self.cycles,
             &mut LogSource::Logs(logs),
-            None,
         )?;
         *self.cycles += logs.len();
         *self.walk_secs += t.elapsed().as_secs_f64();
@@ -2576,7 +2494,6 @@ impl LogSource<'_> {
 #[allow(clippy::too_many_arguments)]
 fn walk_window(
     decode: &DecodeTable,
-    register_format: crate::tables::register::RegisterFormat,
     lookups: bool,
     batch: usize,
     defer_ecrec: crate::tables::ecrec::EcrecDefer<'_>,
@@ -2589,7 +2506,6 @@ fn walk_window(
     registers: &mut RegisterState,
     first: usize,
     source: &mut LogSource<'_>,
-    words: Option<super::register_words::WordWindow>,
 ) -> Result<WalkedWindow, Error> {
     // Each part's seconds added to `times` when the walk is timed.
     let mut times = walk_times_on().then(WalkTimes::default);
@@ -2619,14 +2535,8 @@ fn walk_window(
     });
     // Without `lookups`, the accumulator counts them (`absorb`).
     let mut walk = WalkOutputs::for_walk_sized(cycles, lookups, sizes, cuts.rows_sized);
-    walk.memw.registers = register_format;
-    if register_format == crate::tables::register::RegisterFormat::InRow
-        && super::inrow_sides_pinned()
-    {
+    if super::inrow_sides_pinned() {
         walk.side_records_for_the_card(cycles);
-    }
-    if let Some(window) = words {
-        walk.memw.set_words(window, cycles * 3);
     }
     // The walk is a left fold over the CPU ops: walking each batch right
     // after collecting it gives the window's lists, with the batch's ops
@@ -2784,9 +2694,6 @@ fn batch_len(batch: usize, cycles: usize) -> usize {
 #[derive(Clone, Copy)]
 struct BatchMarks {
     register_rows: usize,
-    /// Words mode: the words and whole rows made so far.
-    words: usize,
-    whole: usize,
     shift: usize,
     /// The word memory format's rows made so far, list by list.
     word_rows: [usize; super::word_walk::WORD_ROW_LISTS],
@@ -2800,8 +2707,6 @@ impl BatchMarks {
         Self {
             bitwise: walk.bitwise_ops.len(),
             register_rows: walk.memw.register_rows.len(),
-            words: walk.memw.words.as_ref().map_or(0, |w| w.words.len()),
-            whole: walk.memw.words.as_ref().map_or(0, |w| w.whole.len()),
             shift: walk.shift_ops.len(),
             word_rows: walk.word_rows.lens(),
         }
@@ -2914,13 +2819,10 @@ impl WalkCounts {
             walk.word_rows
                 .count_bitwise_into::<false>(marks.word_rows, histogram);
         }
-        memw_register::collect_bitwise_from_memw_register(
+        register_residual::count_bitwise_from_residual(
             &walk.memw.register_rows[marks.register_rows..],
             histogram,
         );
-        if let Some(words) = walk.memw.words.as_deref() {
-            words.count_bitwise_from(marks.words, marks.whole, histogram);
-        }
         let t2 = t0.map(|_| std::time::Instant::now());
         let shifts = &walk.shift_ops[marks.shift..];
         if count_direct {
@@ -3337,7 +3239,7 @@ impl Accumulator<'_> {
             Ok(jobs)
         } else {
             // And the second, MEMW_R.
-            super::memw_register::collect_bitwise_from_memw_register(
+            super::register_residual::count_bitwise_from_residual(
                 &window.walk.memw.register_rows,
                 &mut self.counted.histogram,
             );
@@ -3431,18 +3333,13 @@ fn chunk_jobs(
             let index = e.cpu;
             let range = index * m.cpu..(index + 1) * m.cpu;
             let ops = Segments::one(gather(windows, list_cpu, range.clone()));
-            // Under the in-row register format the chunk carries its side
-            // records.
-            let ops = if e.register_format == super::super::register::RegisterFormat::InRow {
-                let side = Segments::one(gather(
-                    windows,
-                    |w: &WalkedWindow| w.walk.cpu_side.as_slice(),
-                    range,
-                ));
-                ChunkOps::CpuInRow(ops, side, Arc::clone(decode))
-            } else {
-                ChunkOps::Cpu(ops, Arc::clone(decode))
-            };
+            // The chunk carries its side records.
+            let side = Segments::one(gather(
+                windows,
+                |w: &WalkedWindow| w.walk.cpu_side.as_slice(),
+                range,
+            ));
+            let ops = ChunkOps::CpuInRow(ops, side, Arc::clone(decode));
             jobs.push(ChunkJob {
                 table: StreamTable::Cpu,
                 index,
@@ -3795,167 +3692,6 @@ impl<T: Clone> Tail<T> {
     }
 }
 
-/// The register rows in words mode ([`WindowedTraceBuilder::card_writes_words`]):
-/// the run's words and whole rows not yet handed out, where its markers lie,
-/// and the logs of the windows a chunk still to leave may decode from.
-struct KeptWords {
-    words: Tail<u64>,
-    whole: Tail<super::RegRow>,
-    /// Each marker's place among the run's words, ascending.
-    markers: VecDeque<u64>,
-    /// The windows' logs (first cycle, logs), ascending.
-    logs: VecDeque<(u64, Arc<Vec<Log>>)>,
-    /// Words and whole rows appended, and handed out, since the run began.
-    words_in: u64,
-    whole_in: u64,
-    words_out: u64,
-    whole_out: u64,
-    /// A window came without its logs: its rows cannot be decoded, so words
-    /// mode cannot hand the run out. Refused at the finish.
-    broken: Option<String>,
-}
-
-impl KeptWords {
-    fn new() -> Self {
-        Self {
-            words: Tail::new(),
-            whole: Tail::new(),
-            markers: VecDeque::new(),
-            logs: VecDeque::new(),
-            words_in: 0,
-            whole_in: 0,
-            words_out: 0,
-            whole_out: 0,
-            broken: None,
-        }
-    }
-
-    /// A walked window's register rows, in run order: its words (markers set
-    /// to their whole rows' run indices), or its rows as whole rows when its
-    /// walker wrote rows.
-    fn append(
-        &mut self,
-        first: u64,
-        words: Option<Box<super::register_words::WordState>>,
-        rows: Vec<super::RegRow>,
-        logs: Option<Arc<Vec<Log>>>,
-    ) {
-        // Only a window walked as words needs its logs: rows from a walker
-        // without words cross whole.
-        let as_words = words.is_some();
-        #[cfg(test)]
-        let logs = logs.filter(|_| {
-            !(super::register_words::DROP_LOGS.with(std::cell::Cell::get) && self.words_in > 0)
-        });
-        let mut state = match words {
-            Some(state) => *state,
-            None => {
-                // Rows from a walker without words: each crosses whole.
-                let mut state = super::register_words::WordState::new(
-                    super::register_words::WordWindow::new(first, 0, 1, []),
-                    rows.len(),
-                );
-                for row in rows {
-                    state.push_whole(row);
-                }
-                state
-            }
-        };
-        if state.words.is_empty() {
-            return;
-        }
-        match logs {
-            Some(logs) => self.logs.push_back((first, logs)),
-            None if as_words => {
-                self.broken.get_or_insert_with(|| {
-                    format!("window at cycle {first} came without its logs")
-                });
-            }
-            None => {}
-        }
-        super::register_words::set_markers(&mut state, self.whole_in);
-        self.markers.extend(
-            state
-                .markers
-                .iter()
-                .map(|&at| self.words_in + u64::from(at)),
-        );
-        self.words_in += state.words.len() as u64;
-        self.whole_in += state.whole.len() as u64;
-        self.words.push(state.words);
-        self.whole.push(state.whole);
-    }
-
-    /// The next `n` words as a chunk: its words, its whole rows (the first at
-    /// run index `whole_base`), and the logs its rows decode from.
-    fn take(&mut self, n: usize) -> WordChunk {
-        let (words, _) = self.words.take_counted(n);
-        let end = self.words_out + n as u64;
-        let mut k = 0usize;
-        while self.markers.front().is_some_and(|&at| at < end) {
-            self.markers.pop_front();
-            k += 1;
-        }
-        let whole = if k > 0 {
-            self.whole.take_counted(k).0
-        } else {
-            Segments { parts: Vec::new() }
-        };
-        let whole_base = self.whole_out;
-        self.words_out = end;
-        self.whole_out += k as u64;
-        let (lo, hi) =
-            super::register_words::cycle_span(&words.slices(), &whole.slices(), whole_base);
-        let logs: Vec<(u64, Arc<Vec<Log>>)> = self
-            .logs
-            .iter()
-            .filter(|(f, l)| *f <= hi && lo < f + l.len() as u64)
-            .map(|(f, l)| (*f, Arc::clone(l)))
-            .collect();
-        // Every cycle from the chunk's first word (not a marker: a whole row
-        // needs no log) to its last must lie in a window whose logs the chunk
-        // holds (a word's old access lies in its own window): else its rows
-        // cannot be decoded, and the run is refused at the finish.
-        let pieces = words.slices();
-        let word_cycle = |w: &u64| (*w as u32 != 0).then(|| ((*w & 0xFFFF_FFFF) - 4) / 4);
-        let first_word = pieces.iter().flat_map(|p| p.iter()).find_map(word_cycle);
-        let last_word = pieces
-            .iter()
-            .rev()
-            .flat_map(|p| p.iter().rev())
-            .find_map(word_cycle);
-        if let (Some(wlo), Some(whi)) = (first_word, last_word) {
-            let mut covered = wlo;
-            for (f, l) in &logs {
-                if *f > covered {
-                    break;
-                }
-                covered = covered.max(f + l.len() as u64);
-            }
-            if covered <= whi {
-                self.broken.get_or_insert_with(|| {
-                    format!("a MEMW_R chunk's words at cycles {wlo}..={whi}: logs held only to {covered}")
-                });
-            }
-        }
-        // The next chunk's rows start at this one's last cycle or later, and
-        // a word's old access lies in its own window.
-        while self
-            .logs
-            .front()
-            .is_some_and(|(f, l)| f + (l.len() as u64) <= hi)
-        {
-            self.logs.pop_front();
-        }
-        WordChunk {
-            words,
-            whole,
-            whole_base,
-            logs,
-        }
-    }
-}
-
 /// The word memory format's rows not yet handed out, under
 /// [`WindowedTraceBuilder::word_chunks_in_place`]: each streamed family's
 /// windows' lists moved in whole, a chunk handed out as the parts its rows lie
@@ -4129,57 +3865,6 @@ impl<T: Clone> Default for Tail<T> {
     }
 }
 
-/// A MEMW_R chunk in words mode: its words, the whole rows its markers name
-/// (the first at run index `whole_base`), and the logs of the windows its
-/// rows lie in (shared with the CPU tail and records).
-pub(crate) struct WordChunk {
-    pub(crate) words: Segments<u64>,
-    pub(crate) whole: Segments<super::RegRow>,
-    pub(crate) whole_base: u64,
-    pub(crate) logs: Vec<(u64, Arc<Vec<Log>>)>,
-}
-
-impl WordChunk {
-    pub(crate) fn len(&self) -> usize {
-        self.words.len()
-    }
-
-    /// The bytes it holds (words and whole rows; the logs are shared).
-    pub(crate) fn held_bytes(&self) -> usize {
-        self.words.op_bytes() + self.whole.op_bytes()
-    }
-
-    /// The walk's rows back, decoded from the logs
-    /// ([`super::register_words::decode_rows`]); `range` of its words only.
-    pub(crate) fn decode(
-        &self,
-        decode: &DecodeTable,
-        range: std::ops::Range<usize>,
-    ) -> Result<Vec<super::RegRow>, Error> {
-        let words = self.words.slices();
-        let flat: Vec<u64>;
-        let pieces: Vec<&[u64]> = if range == (0..self.len()) {
-            words
-        } else {
-            flat = words
-                .iter()
-                .flat_map(|p| p.iter())
-                .copied()
-                .skip(range.start)
-                .take(range.len())
-                .collect();
-            vec![&flat[..]]
-        };
-        super::register_words::decode_rows(
-            &pieces,
-            &self.whole.slices(),
-            self.whole_base,
-            &self.logs,
-            decode,
-        )
-    }
-}
-
 /// The run so far under [`WindowedTraceBuilder::drop_streamed_ops`].
 struct Kept {
     cpu: Tail<super::CpuOperation>,
@@ -4191,9 +3876,6 @@ struct Kept {
     /// `None` without, and from a window that came without its logs on.
     logs: Option<Tail<Log>>,
     register_rows: Tail<super::RegRow>,
-    /// Words mode ([`WindowedTraceBuilder::card_writes_words`]): the register
-    /// rows as words and whole rows, in place of `register_rows`.
-    words: Option<KeptWords>,
     lt: Tail<super::LtOperation>,
     shift: Tail<super::ShiftOperation>,
     /// The word memory format's rows, the run so far (the finish builds
@@ -4297,7 +3979,6 @@ impl Kept {
             cpu_side: Tail::new(),
             logs: None,
             register_rows: Tail::new(),
-            words: None,
             lt: Tail::new(),
             shift: Tail::new(),
             word_rows: super::WordRows::default(),
@@ -4428,8 +4109,6 @@ impl Kept {
                 }
             }
         }
-        // Words mode decodes a chunk's rows from its windows' logs (shared).
-        let logs_for_words = self.words.as_ref().and(logs.as_ref()).map(Arc::clone);
         if self.listless {
             // Its logs stand for its CPU ops (any list its walker kept goes).
             match (self.logs.as_mut(), logs) {
@@ -4468,10 +4147,7 @@ impl Kept {
         if !cpu_side.is_empty() {
             self.cpu_side.push(cpu_side);
         }
-        match self.words.as_mut() {
-            Some(kept) => kept.append(first as u64, memw.words, memw.register_rows, logs_for_words),
-            None => self.register_rows.push(memw.register_rows),
-        }
+        self.register_rows.push(memw.register_rows);
         self.lt.push(lt_ops);
         self.shift.push(shift_ops);
         match self.word_tails.as_mut() {
@@ -4489,17 +4165,12 @@ impl Kept {
 
     /// The run's lists with the handed-out ops left out (the streamed tables'
     /// tails in a walk's lists, the others in blocks), and DECODE.
-    fn into_run(
-        self,
-        decode_table: &DecodeTable,
-        registers: super::super::register::RegisterFormat,
-    ) -> Result<(Vec<super::CpuOperation>, WalkOutputs, KeptRest, Table), Error> {
+    fn into_run(self) -> Result<(Vec<super::CpuOperation>, WalkOutputs, KeptRest, Table), Error> {
         let Kept {
             cpu,
             cpu_side,
             logs: _,
             register_rows,
-            words,
             lt,
             shift,
             word_rows,
@@ -4511,20 +4182,7 @@ impl Kept {
         } = self;
         let mut walk = WalkOutputs::with_capacity(0);
         let parallel = finish_head_parallel();
-        // Words mode: the run's last register rows, decoded from the logs. A
-        // run whose words could not all be decoded (a window without its
-        // logs) is refused here: its prove fails, nothing panics.
-        let register_rows = match words {
-            Some(mut words) => {
-                let n = words.words.len;
-                let chunk = words.take(n);
-                if let Some(e) = &words.broken {
-                    return Err(Error::Prover(format!("words mode: {e}")));
-                }
-                chunk.decode(decode_table, 0..chunk.len())?
-            }
-            None => register_rows.into_vec(),
-        };
+        let register_rows = register_rows.into_vec();
         let join_word_rows = || {
             // Under the in-place hand-out `word_rows` holds nothing: the tails'
             // rows follow whatever it holds, so a row kept in both shows twice.
@@ -4540,8 +4198,6 @@ impl Kept {
         let (cpu_side, word_rows) = join_if(parallel, || cpu_side.into_vec(), join_word_rows);
         walk.memw = MemwBuckets {
             register_rows,
-            words: None,
-            registers,
             refused: None,
         };
         walk.cpu_side = cpu_side;
@@ -4651,7 +4307,7 @@ fn route_from_logs(
 /// otherwise.
 fn cpu_chunk_from_logs(
     logs: Segments<Log>,
-    sides: Option<Segments<super::super::cpu::CpuSide>>,
+    sides: Segments<super::super::cpu::CpuSide>,
     index: usize,
     rows: usize,
     decode_table: &Arc<DecodeTable>,
@@ -4661,7 +4317,7 @@ fn cpu_chunk_from_logs(
     if let Some((card, stamps)) = card
         && let Some(decode) = card.cpu.as_ref()
     {
-        let bytes = logs.op_bytes() + sides.as_ref().map_or(0, Segments::op_bytes);
+        let bytes = logs.op_bytes() + sides.op_bytes();
         if card.admits(bytes, (StreamTable::Cpu, index), stamps) {
             let records =
                 cpu_log_records(logs.clone(), sides.clone(), first_cycle, Arc::clone(decode));
@@ -4685,37 +4341,30 @@ fn cpu_chunk_from_logs(
     Ok(host_cpu_chunk(ops, sides, decode_table))
 }
 
-/// A CPU chunk the host fills: its ops, and under the in-row register format
-/// its side records.
+/// A CPU chunk the host fills: its ops and their side records.
 fn host_cpu_chunk(
     ops: Segments<super::CpuOperation>,
-    sides: Option<Segments<super::super::cpu::CpuSide>>,
+    sides: Segments<super::super::cpu::CpuSide>,
     decode_table: &Arc<DecodeTable>,
 ) -> ChunkOps {
-    match sides {
-        Some(sides) => ChunkOps::CpuInRow(ops, sides, Arc::clone(decode_table)),
-        None => ChunkOps::Cpu(ops, Arc::clone(decode_table)),
-    }
+    ChunkOps::CpuInRow(ops, sides, Arc::clone(decode_table))
 }
 
-/// A full CPU chunk held as its logs from `first_cycle` on, and under the
-/// in-row register format their side records ([`CpuLogRecords::in_row`]).
+/// A full CPU chunk held as its logs from `first_cycle` on and their side
+/// records ([`CpuLogRecords::new`]).
 fn cpu_log_records(
     logs: Segments<Log>,
-    sides: Option<Segments<super::super::cpu::CpuSide>>,
+    sides: Segments<super::super::cpu::CpuSide>,
     first_cycle: usize,
     decode: Arc<CardDecode>,
 ) -> Option<CpuLogRecords> {
-    match sides {
-        Some(sides) => CpuLogRecords::in_row(logs, sides, first_cycle as u64, decode),
-        None => CpuLogRecords::new(logs, first_cycle as u64, decode),
-    }
+    CpuLogRecords::new(logs, sides, first_cycle as u64, decode)
 }
 
 fn cpu_chunk_ops(
     ops: Segments<super::CpuOperation>,
     logs: Option<Segments<Log>>,
-    sides: Option<Segments<super::super::cpu::CpuSide>>,
+    sides: Segments<super::super::cpu::CpuSide>,
     index: usize,
     rows: usize,
     decode_table: &Arc<DecodeTable>,
@@ -4728,7 +4377,7 @@ fn cpu_chunk_ops(
         return host_cpu_chunk(ops, sides, decode_table);
     };
     let first_cycle = index * rows;
-    let side_bytes = sides.as_ref().map_or(0, Segments::op_bytes);
+    let side_bytes = sides.op_bytes();
     let records = match logs {
         Some(logs) if logs_in_step(&ops, &logs, first_cycle, decode_table) => card
             .admits(
@@ -4830,76 +4479,11 @@ fn row_regenerate<T: RowFamily>(
     }
 }
 
-/// A full MEMW_R chunk's rows as handed out: as the records the card fills it
-/// from while the host has room, to be filled on the host otherwise.
-fn memw_register_chunk_ops(
-    rows: Segments<super::RegRow>,
-    index: usize,
-    card: Option<(&StreamedCardFill, &mut CardFillStamps)>,
-) -> ChunkOps {
-    let Some((card, stamps)) = card.filter(|(card, _)| card.memw_r) else {
-        return ChunkOps::MemwRegister(rows);
-    };
-    let bytes = rows.op_bytes();
-    if !card.admits(bytes, (StreamTable::MemwRegister, index), stamps) {
-        stamps.memw_r[1] += 1;
-        return ChunkOps::MemwRegister(rows);
-    }
-    match RegisterRowRecords::new(rows) {
-        Ok(records) => {
-            stamps.memw_r[0] += 1;
-            stamps.records_bytes += bytes;
-            ChunkOps::MemwRegisterRecords(records)
-        }
-        Err(rows) => {
-            stamps.memw_r[1] += 1;
-            ChunkOps::MemwRegister(rows)
-        }
-    }
-}
-
-/// A full MEMW_R chunk in words mode, as handed out: held as its words (the
-/// card builds the rows) while the card fills MEMW_R and has room; otherwise
-/// its rows, decoded from the logs, to be filled on the host as today's.
-/// A chunk whose rows cannot be decoded goes out empty, and the error with it
-/// (the run is then refused at the finish).
-fn memw_register_words_chunk_ops(
-    chunk: WordChunk,
-    decode: &Arc<DecodeTable>,
-    index: usize,
-    card: Option<(&StreamedCardFill, &mut CardFillStamps)>,
-) -> (ChunkOps, Option<String>) {
-    let decoded = |chunk: &WordChunk| match chunk.decode(decode, 0..chunk.len()) {
-        Ok(rows) => (ChunkOps::MemwRegister(Segments::one(rows)), None),
-        Err(e) => (
-            ChunkOps::MemwRegister(Segments::one(Vec::new())),
-            Some(format!("MEMW_R chunk {index}: {e}")),
-        ),
-    };
-    let Some((card, stamps)) = card.filter(|(card, _)| card.memw_r) else {
-        return decoded(&chunk);
-    };
-    let bytes = chunk.held_bytes();
-    if !card_records::whole_table(chunk.len())
-        || !card.admits(bytes, (StreamTable::MemwRegister, index), stamps)
-    {
-        stamps.memw_r[1] += 1;
-        return decoded(&chunk);
-    }
-    stamps.memw_r[0] += 1;
-    // Counted as the records' bytes, as every family's are and as their
-    // release counts them (`TableRecords::bytes`: the rows the words stand
-    // for, so the digest is the rows'); the room above saw the bytes held.
-    let records = RegisterRowRecords::from_words(chunk, Arc::clone(decode));
-    stamps.records_bytes += multilinear::records::TableRecords::bytes(&records);
-    (ChunkOps::MemwRegisterRecords(records), None)
-}
-
 /// [`chunk_jobs`] under [`WindowedTraceBuilder::drop_streamed_ops`]: every full
 /// chunk taken out of the tails, and what the table phase reads from its ops
 /// counted as it leaves (`counted`, and DECODE in `kept`), each timed into
 /// `stamps`. With `card` ([`WindowedTraceBuilder::card_fill_streamed`]), CPU
-/// and MEMW_R chunks go out as records while the host has room. With
+/// chunks go out as records while the host has room. With
 /// `counter`, every count but STORE's is the counter's ([`handout_count`]): the
 /// chunk's parts go to it in the order they leave.
 #[allow(clippy::too_many_arguments)]
@@ -4949,8 +4533,8 @@ fn tail_jobs(
         let Some(logs) = kept.logs.as_mut().map(|tail| tail.take_segments(m.cpu)) else {
             break;
         };
-        // Under the in-row register format its side records leave with it.
-        let sides = (kept.cpu_side.len > 0).then(|| kept.cpu_side.take_segments(m.cpu));
+        // Its side records leave with it.
+        let sides = kept.cpu_side.take_segments(m.cpu);
         let taken = t.elapsed().as_secs_f64();
         let t = Instant::now();
         let ops = match cpu_chunk_from_logs(
@@ -4964,7 +4548,11 @@ fn tail_jobs(
             Ok(ops) => ops,
             Err(err) => {
                 kept.listless_broken.get_or_insert(format!("{err}"));
-                ChunkOps::Cpu(Segments { parts: Vec::new() }, Arc::clone(decode_table))
+                ChunkOps::CpuInRow(
+                    Segments { parts: Vec::new() },
+                    Segments { parts: Vec::new() },
+                    Arc::clone(decode_table),
+                )
             }
         };
         stamps.note(StreamTable::Cpu, taken, t.elapsed().as_secs_f64(), 0);
@@ -4994,10 +4582,10 @@ fn tail_jobs(
                 }
             }
         }
-        // The chunk's logs leave the logs' tail with its ops, and under the
-        // in-row register format its side records too.
+        // The chunk's logs leave the logs' tail with its ops, and its side
+        // records too.
         let logs = kept.logs.as_mut().map(|tail| tail.take_segments(m.cpu));
-        let sides = (kept.cpu_side.len > 0).then(|| kept.cpu_side.take_segments(m.cpu));
+        let sides = kept.cpu_side.take_segments(m.cpu);
         let ops = cpu_chunk_ops(
             ops,
             logs,
@@ -5015,44 +4603,6 @@ fn tail_jobs(
         });
         e.cpu += 1;
     }
-    while let Some(words) = kept
-        .words
-        .as_mut()
-        .filter(|words| words.words.len >= m.memw_register)
-    {
-        let t = Instant::now();
-        let chunk = words.take(m.memw_register);
-        let taken = t.elapsed().as_secs_f64();
-        let t = Instant::now();
-        if !walker_counted {
-            super::register_words::count_bitwise_pieces(
-                &chunk.words.slices(),
-                &chunk.whole.slices(),
-                &mut counted.histogram,
-            );
-        }
-        let (ops, broken) = memw_register_words_chunk_ops(
-            chunk,
-            decode_table,
-            e.memw_register,
-            card.as_mut().map(|(c, s)| (*c, &mut **s)),
-        );
-        if let (Some(e), Some(words)) = (broken, kept.words.as_mut()) {
-            words.broken.get_or_insert(e);
-        }
-        stamps.note(
-            StreamTable::MemwRegister,
-            taken,
-            t.elapsed().as_secs_f64(),
-            0,
-        );
-        jobs.push(ChunkJob {
-            table: StreamTable::MemwRegister,
-            index: e.memw_register,
-            ops,
-        });
-        e.memw_register += 1;
-    }
     while kept.register_rows.len >= m.memw_register {
         let t = Instant::now();
         let (rows, copied) = kept.register_rows.take_counted(m.memw_register);
@@ -5063,11 +4613,7 @@ fn tail_jobs(
             Some(counter) => counter.send(CountWork::MemwRegister(rows.clone())),
             None => handout_count::count_memw_register(&rows, &mut counted.histogram),
         }
-        let ops = memw_register_chunk_ops(
-            rows,
-            e.memw_register,
-            card.as_mut().map(|(c, s)| (*c, &mut **s)),
-        );
+        let ops = ChunkOps::MemwRegister(rows);
         stamps.note(
             StreamTable::MemwRegister,
             taken,
@@ -5211,10 +4757,7 @@ fn join_if<A: Send, B: Send>(
 
 /// The windows' lists concatenated into the run's, once: list by list in
 /// parallel, each window's list freed as it is copied.
-fn concatenate(
-    windows: Vec<WalkedWindow>,
-    registers: super::super::register::RegisterFormat,
-) -> (Vec<super::CpuOperation>, WalkOutputs) {
+fn concatenate(windows: Vec<WalkedWindow>) -> (Vec<super::CpuOperation>, WalkOutputs) {
     /// The windows' lists one after another, in window order. Under `parallel`
     /// each window's part is moved into its own disjoint slice of the output
     /// on a thread of its own: the copy and the first touch of a list of
@@ -5281,8 +4824,6 @@ fn concatenate(
     let walk = WalkOutputs {
         memw: MemwBuckets {
             register_rows,
-            words: None,
-            registers,
             refused: None,
         },
         cpu_side: cat(cpu_side),
@@ -5322,10 +4863,8 @@ pub struct ChunkJob {
 }
 
 enum ChunkOps {
-    /// The ops and the decode they are read with.
-    Cpu(Segments<super::CpuOperation>, Arc<DecodeTable>),
-    /// Under the in-row register format: the ops, their side records (one an
-    /// op, in step) and the decode; the host fills the CPU table's 42 columns.
+    /// The ops, their side records (one an op, in step) and the decode they
+    /// are read with; the host fills the CPU table's 42 columns.
     CpuInRow(
         Segments<super::CpuOperation>,
         Segments<super::super::cpu::CpuSide>,
@@ -5339,8 +4878,6 @@ enum ChunkOps {
         spent: Segments<super::CpuOperation>,
     },
     MemwRegister(Segments<super::RegRow>),
-    /// Its rows, for the card to fill it from.
-    MemwRegisterRecords(RegisterRowRecords),
     /// A row family's chunk as its rows, for the card to fill it from
     /// ([`WindowedTraceBuilder::card_fill_streamed_rows`]).
     Rows(Box<dyn RowChunk>),
@@ -5514,11 +5051,9 @@ impl DeferredChunk {
                 }
             }
             DeferredChunkData::Job(job) => match &job.ops {
-                ChunkOps::Cpu(ops, _) => digest.records(ops.iter()),
                 ChunkOps::CpuInRow(ops, sides, _) => digest.records(ops.iter().zip(sides.iter())),
                 ChunkOps::CpuRecords { records, .. } => digest.fill(records.fill()),
                 ChunkOps::MemwRegister(rows) => digest.records(rows.iter()),
-                ChunkOps::MemwRegisterRecords(records) => digest.fill(records.fill()),
                 ChunkOps::Shift(ops) => digest.records(ops.iter()),
                 ChunkOps::KeccakRnd {
                     ops,
@@ -5545,7 +5080,7 @@ impl ChunkJob {
 
         let ops = self.op_count();
         let spans_parts = match &self.ops {
-            ChunkOps::Cpu(ops, _) | ChunkOps::CpuInRow(ops, _, _) => ops.parts.len() > 1,
+            ChunkOps::CpuInRow(ops, _, _) => ops.parts.len() > 1,
             ChunkOps::CpuRecords { records, .. } => {
                 matches!(records.fill(), RecordsFill::Cpu { logs, .. } if logs.len() > 1)
             }
@@ -5618,15 +5153,11 @@ impl ChunkJob {
     pub fn op_bytes(&self) -> usize {
         use super::vec_heap_bytes as b;
         match &self.ops {
-            ChunkOps::Cpu(ops, _) => ops.op_bytes(),
             ChunkOps::CpuInRow(ops, side, _) => ops.op_bytes() + side.op_bytes(),
             ChunkOps::CpuRecords { records, spent } => {
                 multilinear::records::TableRecords::bytes(records) + spent.op_bytes()
             }
             ChunkOps::MemwRegister(ops) => ops.op_bytes(),
-            ChunkOps::MemwRegisterRecords(records) => {
-                multilinear::records::TableRecords::bytes(records)
-            }
             ChunkOps::Rows(records) => records.op_bytes(),
             ChunkOps::Lt(ops) => ops.op_bytes(),
             ChunkOps::Shift(ops) => ops.op_bytes(),
@@ -5639,13 +5170,9 @@ impl ChunkJob {
     /// its rows come from).
     pub fn op_count(&self) -> usize {
         match &self.ops {
-            ChunkOps::Cpu(ops, _) => ops.len(),
             ChunkOps::CpuInRow(ops, _, _) => ops.len(),
             ChunkOps::CpuRecords { spent, .. } => spent.len(),
             ChunkOps::MemwRegister(ops) => ops.len(),
-            ChunkOps::MemwRegisterRecords(records) => {
-                multilinear::records::TableRecords::rows(records)
-            }
             ChunkOps::Rows(records) => records.op_count(),
             ChunkOps::Lt(ops) => ops.len(),
             ChunkOps::Shift(ops) => ops.len(),
@@ -5669,11 +5196,7 @@ impl ChunkJob {
                 drop(spent);
                 records.into_trace()
             }
-            ChunkOps::MemwRegisterRecords(records) => records.into_trace(),
             ChunkOps::Rows(records) => records.into_trace(),
-            ChunkOps::Cpu(ops, decode) => {
-                cpu::generate_cpu_trace_segments_as(&ops.slices(), &decode, form)
-            }
             ChunkOps::CpuInRow(ops, side, decode) => cpu::generate_cpu_trace_inrow_segments_as(
                 &ops.slices(),
                 &side.slices(),
@@ -5681,10 +5204,7 @@ impl ChunkJob {
                 form,
             ),
             ChunkOps::MemwRegister(ops) => {
-                memw_register::generate_memw_register_trace_from_rows_segments_as(
-                    &ops.slices(),
-                    form,
-                )
+                register_residual::generate_residual_trace_segments_as(&ops.slices(), form)
             }
             ChunkOps::Lt(ops) => lt::generate_lt_trace_segments_as(&ops.slices(), form),
             ChunkOps::Shift(ops) => shift::generate_shift_trace_segments_as(&ops.slices(), form),
@@ -5738,8 +5258,8 @@ impl ChunkJob {
     /// The chunk filled here, packed in `form` as its ops make it, and, with
     /// `as_records` (it was dropped as its records), the digest of the records
     /// phase A held it as (`multilinear::records::digest_of`): a CPU chunk cut
-    /// with its logs ([`RegenBuilder::keep_cpu_logs`]), any full MEMW_R chunk
-    /// or full chunk of a row family. `None` for any other, and for every chunk without
+    /// with its logs ([`RegenBuilder::keep_cpu_logs`]) or a full chunk of a
+    /// row family. `None` for any other, and for every chunk without
     /// `as_records`: no chunk pays for a digest no slot checks. What a
     /// regenerator deposits for a chunk dropped as its records, checked by
     /// that digest.
@@ -5752,53 +5272,16 @@ impl ChunkJob {
         let (digest, trace) = match self.ops {
             ChunkOps::CpuRecords { records, spent } => {
                 let digest = as_records.then(|| multilinear::records::digest_of(&records));
-                // Under the in-row register format the records' side records
-                // fill the five columns, as the card fills them.
-                let trace = match records.sides() {
-                    Some(sides) => cpu::generate_cpu_trace_inrow_segments_as(
-                        &spent.slices(),
-                        &sides.slices(),
-                        records.decode_table(),
-                        form,
-                    ),
-                    None => cpu::generate_cpu_trace_segments_as(
-                        &spent.slices(),
-                        records.decode_table(),
-                        form,
-                    ),
-                };
-                (digest, trace)
-            }
-            ChunkOps::MemwRegisterRecords(records) => {
-                let digest = as_records.then(|| multilinear::records::digest_of(&records));
-                let rows = records.into_rows();
-                let trace = memw_register::generate_memw_register_trace_from_rows_segments_as(
-                    &rows.slices(),
+                // The records' side records fill the five columns, as the
+                // card fills them.
+                let trace = cpu::generate_cpu_trace_inrow_segments_as(
+                    &spent.slices(),
+                    &records.sides().slices(),
+                    records.decode_table(),
                     form,
                 );
                 (digest, trace)
             }
-            ChunkOps::MemwRegister(rows) if as_records => match RegisterRowRecords::new(rows) {
-                Ok(records) => {
-                    let digest = multilinear::records::digest_of(&records);
-                    let rows = records.into_rows();
-                    let trace = memw_register::generate_memw_register_trace_from_rows_segments_as(
-                        &rows.slices(),
-                        form,
-                    );
-                    (Some(digest), trace)
-                }
-                Err(rows) => (
-                    None,
-                    ChunkJob {
-                        table,
-                        index,
-                        ops: ChunkOps::MemwRegister(rows),
-                    }
-                    .generate_as(form)
-                    .trace,
-                ),
-            },
             ChunkOps::Rows(records) => records.regenerate(form, as_records),
             ChunkOps::Shift(ops) if as_records => {
                 row_regenerate(ops, form, ChunkOps::Shift, table, index)
@@ -5821,7 +5304,6 @@ impl ChunkJob {
         matches!(
             self.ops,
             ChunkOps::CpuRecords { .. }
-                | ChunkOps::MemwRegisterRecords(_)
                 | ChunkOps::Rows(_)
                 | ChunkOps::KeccakRnd { records: true, .. }
         )
@@ -5901,6 +5383,7 @@ fn deferred_listless_cpu_chunk_uses_the_log_height() {
         Segments {
             parts: vec![(Arc::clone(&logs), 0..4), (logs, 4..8)],
         },
+        Segments::one(vec![Default::default(); 8]),
         0,
         decode,
     )
@@ -5921,19 +5404,18 @@ fn deferred_listless_cpu_chunk_uses_the_log_height() {
 
 #[cfg(all(test, feature = "cuda", feature = "parallel"))]
 impl ChunkJob {
-    /// A CPU chunk's ops, window part by window part, and the decode they are
-    /// read with: what [`Self::generate_as`] fills it from.
-    pub(crate) fn cpu_parts(&self) -> Option<(Vec<&[super::CpuOperation]>, &DecodeTable)> {
+    /// A CPU chunk's ops and side records, window part by window part, and
+    /// the decode they are read with: what [`Self::generate_as`] fills it from.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn cpu_parts(
+        &self,
+    ) -> Option<(
+        Vec<&[super::CpuOperation]>,
+        Vec<&[super::super::cpu::CpuSide]>,
+        &DecodeTable,
+    )> {
         match &self.ops {
-            ChunkOps::Cpu(ops, decode) => Some((ops.slices(), decode)),
-            _ => None,
-        }
-    }
-
-    /// A MEMW_R chunk's register rows, window part by window part.
-    pub(crate) fn register_rows(&self) -> Option<Vec<&[super::RegRow]>> {
-        match &self.ops {
-            ChunkOps::MemwRegister(ops) => Some(ops.slices()),
+            ChunkOps::CpuInRow(ops, sides, decode) => Some((ops.slices(), sides.slices(), decode)),
             _ => None,
         }
     }
@@ -5968,15 +5450,11 @@ fn assemble(
     } = rest;
     let MemwBuckets {
         register_rows: mut memw_register_rows,
-        words: _,
-        registers,
         refused: _,
     } = memw;
-    // HALT's register ops land at the end of the register rows (the residual
-    // register table's rows under the in-row register format).
+    // HALT's register ops land at the end of the residual register rows.
     if terminal {
         let mut halt = MemwBuckets::with_register_capacity(0);
-        halt.registers = registers;
         halt.extend_ops(collect_halt_ops(register_state));
         halt.refusal()?;
         memw_register_rows.extend(halt.register_rows);
@@ -6103,21 +5581,6 @@ impl RegenBuilder {
         })
     }
 
-    /// [`WindowedTraceBuilder::register_format`], for the chunks this
-    /// regenerates. Before the first window only.
-    pub fn register_format(
-        mut self,
-        format: super::super::register::RegisterFormat,
-    ) -> Result<Self, Error> {
-        if self.cycles > 0 {
-            return Err(Error::Prover(
-                "register_format after a window was walked".to_string(),
-            ));
-        }
-        self.cut.register_format = format;
-        Ok(self)
-    }
-
     /// The slicer drops the first op of `table`'s list: a regeneration bug, for
     /// the tests that check it is caught.
     #[cfg(test)]
@@ -6182,7 +5645,6 @@ impl RegenBuilder {
         let mut cpu_ops = super::collect_cpu_ops_from(logs, &self.decode, self.cycles)?;
         self.cycles += logs.len();
         let mut walk = WalkOutputs::for_walk(cpu_ops.len(), false);
-        walk.memw.registers = self.cut.register_format;
         super::collect_streamed_ops_from_cpu_into(
             &cpu_ops,
             &self.decode,
@@ -6194,8 +5656,6 @@ impl RegenBuilder {
         #[cfg_attr(not(test), allow(unused_mut))]
         let MemwBuckets {
             mut register_rows,
-            words: _,
-            registers: _,
             refused: _,
         } = walk.memw;
         #[cfg_attr(not(test), allow(unused_mut))]
@@ -6256,9 +5716,8 @@ impl RegenBuilder {
         }
         while m.cpu > 0 && self.cpu.len >= m.cpu {
             let ops = self.cpu.take(m.cpu);
-            // Under the in-row register format the chunk carries its side
-            // records.
-            let sides = (self.cpu_side.len > 0).then(|| self.cpu_side.take(m.cpu));
+            // The chunk carries its side records.
+            let sides = self.cpu_side.take(m.cpu);
             // With the logs kept, the chunk carries the records phase A held
             // it as, when they are in step with its ops.
             let records = self.logs.as_mut().and_then(|(tail, decode)| {
@@ -6370,8 +5829,6 @@ mod cpu_listless_tests;
 
 #[cfg(all(test, feature = "parallel"))]
 mod light_walk_tests;
-#[cfg(test)]
-mod register_words_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod walk_cuts_tests;
 

@@ -253,7 +253,7 @@ fn all_table_programs_gpu_match_cpu_oracle() {
     check_air(&create_eq_air(&opts), "EQ");
     check_air(&create_bytewise_air(&opts), "BYTEWISE");
     check_air(&create_cpu32_air(&opts), "CPU32");
-    check_air(&create_memw_register_air(&opts), "MEMW_R");
+    check_air(&create_register_residual_air(&opts), "MEMW_R");
     check_air(&create_decode_air(&opts), "DECODE");
     check_air(&create_mul_air(&opts), "MUL");
     check_air(&create_dvrm_air(&opts), "DVRM");

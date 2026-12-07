@@ -1474,17 +1474,9 @@ fn grid_production_airs() -> Vec<crate::test_utils::LabeledAir> {
         .expect("blowup=2 valid");
     let mut airs = production_airs(&opts);
     assert_eq!(airs.len(), NUM_PRODUCTION_AIRS);
+    // The register AIRs (CPU, REGISTER and HALT a row each, MEMW_R the
+    // residual table) are the production list's own.
     let variants: Vec<LabeledAir> = vec![
-        ("CPU in-row", Box::new(create_cpu_air_inrow(&opts, 0))),
-        (
-            "REGISTER in-row",
-            Box::new(create_register_air_inrow(&opts, 0)),
-        ),
-        ("HALT in-row", Box::new(create_halt_air_inrow(&opts))),
-        (
-            "MEMW_R residual",
-            Box::new(create_register_residual_air(&opts)),
-        ),
         (
             "ECDAS halves",
             create_ecdas_air_for(&opts, EcdasForm::Halves, "ECDAS halves"),
@@ -1655,7 +1647,7 @@ fn the_split_grid_matches_the_whole_grid_on_every_cubic_program() {
         eprintln!("{label}: split grid matches");
         tested += 1;
     }
-    assert_eq!(tested, 20);
+    assert_eq!(tested, 19);
 }
 
 #[cfg(feature = "cuda")]
@@ -1685,11 +1677,11 @@ fn check_grid_dispatch(expect_split: bool) {
     );
     let (_, air) = grid_production_airs()
         .into_iter()
-        .find(|(label, _)| *label == "CPU in-row")
+        .find(|(label, _)| *label == "CPU")
         .unwrap();
     let n = 10;
     let mut rng = Rng::new(0xa215);
-    let table = Table::from_air(&*air, "CPU in-row", n, &mut rng);
+    let table = Table::from_air(&*air, "CPU", n, &mut rng);
     let zero = Mle::new(vec![FB::zero(); 1 << n]).unwrap();
     let session = table.session(vec![zero; table.num_columns], &mut rng);
     let claims = session.true_claims();

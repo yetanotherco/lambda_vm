@@ -25,7 +25,6 @@ use multilinear::records::Records;
 use super::card_records::{CardDecode, CpuLogRecords};
 use super::{RecordsRoom, RowFamilies, Segments, StreamTable, WindowedTraceBuilder};
 use crate::tables::MaxRowsConfig;
-use crate::tables::register::RegisterFormat;
 use crate::tests::windowed_builder_tests::run;
 
 pub(super) fn always() -> RecordsRoom {
@@ -52,17 +51,14 @@ pub(super) fn records_chunks(
         window,
         (from, windows),
         rows,
-        RegisterFormat::InRow,
         &mut |table, index, records| held.push((table, index, records)),
     );
     held
 }
 
-/// Each chunk [`records_chunks`] holds, handed to `each` as it is cut,
-/// under the register format `registers` too: under
-/// [`RegisterFormat::InRow`] the CPU chunks go up with their side records and
-/// MEMW_R's slot (the residual register table) stays on the host, as the
-/// block asks.
+/// Each chunk [`records_chunks`] holds, handed to `each` as it is cut: the
+/// CPU chunks go up with their side records and MEMW_R's slot (the residual
+/// register tables) stays on the host, as the block asks.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn for_each_records_chunk(
     program: &Elf,
@@ -71,14 +67,11 @@ pub(super) fn for_each_records_chunk(
     window: usize,
     (from, windows): (usize, Option<usize>),
     rows: bool,
-    registers: RegisterFormat,
     each: &mut dyn FnMut(StreamTable, usize, Records),
 ) {
-    let memw_r = registers != RegisterFormat::InRow;
     let mut builder = WindowedTraceBuilder::new(program, input, max_rows)
-        .and_then(|b| b.register_format(registers))
         .and_then(WindowedTraceBuilder::drop_streamed_ops)
-        .and_then(|b| b.card_fill_streamed(always(), true, memw_r))
+        .and_then(|b| b.card_fill_streamed(always(), true))
         .and_then(|b| {
             if rows {
                 b.card_fill_streamed_rows(RowFamilies::ALL)
@@ -202,7 +195,7 @@ fn side_moved(records: &Records, decode: &Arc<CardDecode>, field: usize) -> Reco
         _ => sides[at].old_rd[field - 3] ^= 1 << 3,
     }
     Records(Arc::new(
-        CpuLogRecords::in_row(
+        CpuLogRecords::new(
             Segments::one(logs),
             Segments::one(sides),
             first_cycle,
@@ -239,7 +232,6 @@ fn the_card_fills_in_row_cpu_chunks_from_their_records_as_the_host_does() {
                 window,
                 (0, None),
                 false,
-                RegisterFormat::InRow,
                 &mut |table, index, records| {
                     assert_eq!(table, StreamTable::Cpu, "only CPU is held under in-row");
                     assert_eq!(
@@ -387,8 +379,14 @@ fn a_cpu_log_at_a_pc_with_no_decode_row_declines_the_group() {
     let builder = WindowedTraceBuilder::new(&program, &[], &max_rows).expect("the builder");
     let decode = Arc::new(CardDecode::new(Arc::clone(&builder.decode)).expect("a program"));
     let rows = max_rows.cpu;
-    let honest = CpuLogRecords::new(Segments::one(logs[..rows].to_vec()), 0, Arc::clone(&decode))
-        .expect("a whole table");
+    let sides = || Segments::one(vec![Default::default(); rows]);
+    let honest = CpuLogRecords::new(
+        Segments::one(logs[..rows].to_vec()),
+        sides(),
+        0,
+        Arc::clone(&decode),
+    )
+    .expect("a whole table");
     let honest = Records(Arc::new(honest));
     assert!(upload_tables::<F>(&[TableColumns::Records(&honest)]).is_some());
     // A pc past every instruction, 4-aligned.
@@ -404,7 +402,7 @@ fn a_cpu_log_at_a_pc_with_no_decode_row_declines_the_group() {
     for at in [0, rows / 2, rows - 1] {
         let mut tampered = logs[..rows].to_vec();
         tampered[at].current_pc = absent;
-        let records = CpuLogRecords::new(Segments::one(tampered), 0, Arc::clone(&decode))
+        let records = CpuLogRecords::new(Segments::one(tampered), sides(), 0, Arc::clone(&decode))
             .expect("a whole table");
         let records = Records(Arc::new(records));
         assert!(
@@ -487,7 +485,10 @@ fn the_card_fills_a_real_blocks_cpu_chunk_as_the_host_does() {
         );
     }
     let multilinear::records::RecordsFill::Cpu {
-        logs, first_cycle, ..
+        logs,
+        sides,
+        first_cycle,
+        ..
     } = cpu.2.fill()
     else {
         panic!("CPU chunk 32 holds logs");
@@ -517,7 +518,18 @@ fn the_card_fills_a_real_blocks_cpu_chunk_as_the_host_does() {
     let at = tampered.len() / 3;
     tampered[at].current_pc = absent;
     let records = Records(Arc::new(
-        CpuLogRecords::new(Segments::one(tampered), first_cycle, decode).expect("a whole table"),
+        CpuLogRecords::new(
+            Segments::one(tampered),
+            Segments::one(
+                sides
+                    .iter()
+                    .flat_map(|piece| piece.iter().copied())
+                    .collect(),
+            ),
+            first_cycle,
+            decode,
+        )
+        .expect("a whole table"),
     ));
     assert!(
         upload_tables::<F>(&[TableColumns::Records(&records)]).is_none(),
@@ -551,7 +563,6 @@ fn the_card_fills_every_in_row_cpu_chunk_of_a_real_block_as_the_host_does() {
         window,
         (0, None),
         false,
-        RegisterFormat::InRow,
         &mut |table, index, records| {
             assert_eq!(table, StreamTable::Cpu, "only CPU is held under in-row");
             let c = std::time::Instant::now();
@@ -593,7 +604,7 @@ fn the_card_fills_a_real_blocks_row_family_chunks_as_the_host_does() {
     let t = std::time::Instant::now();
     let mut builder = WindowedTraceBuilder::new(&program, &input, &options.max_rows)
         .and_then(WindowedTraceBuilder::drop_streamed_ops)
-        .and_then(|b| b.card_fill_streamed(always(), false, false))
+        .and_then(|b| b.card_fill_streamed(always(), false))
         .and_then(|b| b.card_fill_streamed_rows(RowFamilies::ALL))
         .expect("the builder");
     let mut executor = Executor::new(&program, input.clone()).expect("the executor starts");

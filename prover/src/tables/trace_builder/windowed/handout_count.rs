@@ -17,7 +17,7 @@ use super::super::{
 use super::{Segments, StreamTable};
 use crate::Error;
 use crate::tables::decode::DecodeTable;
-use crate::tables::{memw_register, shift};
+use crate::tables::{register_residual, shift};
 
 /// The (timestamp, next pc) of the last ECALL among `ops`.
 pub(super) fn last_ecall(ops: &Segments<CpuOperation>, decode: &DecodeTable) -> Option<(u64, u64)> {
@@ -33,7 +33,7 @@ pub(super) fn count_memw_register(
     histogram: &mut bitwise::BitwiseHistogram,
 ) {
     for part in rows.slices() {
-        memw_register::collect_bitwise_from_memw_register(part, histogram)
+        register_residual::count_bitwise_from_residual(part, histogram)
     }
 }
 

@@ -5889,20 +5889,6 @@ pub enum TableColumns<'a, F: math::field::traits::IsField> {
     Records(&'a crate::records::Records),
 }
 
-/// A MEMW_R table's host decode of rows `from..to` (words mode).
-#[cfg(feature = "cuda")]
-type WordsDecode<'a> = dyn Fn(usize, usize) -> Vec<math_cuda::fill::RegRowC> + Sync + 'a;
-
-/// A MEMW_R table going up as words: its words, its whole rows as the card's
-/// struct, the first whole row's run index, and its host decode.
-#[cfg(feature = "cuda")]
-type WordsUp<'a> = (
-    Vec<&'a [u64]>,
-    Vec<&'a [math_cuda::fill::RegRowC]>,
-    u64,
-    Box<WordsDecode<'a>>,
-);
-
 /// A table's records as the card's fill reads them, before they go up: the
 /// fill, and a CPU table's DECODE rows on the card ([`records_input`] borrows
 /// both).
@@ -5919,11 +5905,6 @@ struct RecordsUp<'a> {
     /// A CPU table's side records (the in-row register format's), as the
     /// card's struct; empty without them.
     sides: Vec<&'a [math_cuda::fill::CpuSideC]>,
-    registers: Vec<&'a [math_cuda::fill::RegRowC]>,
-    /// Words mode: a MEMW_R table as the walk wrote it
-    /// ([`crate::records::Records::register_words`]), its whole rows as the
-    /// card's struct, and its host decode.
-    words: Option<WordsUp<'a>>,
     shifts: Vec<&'a [math_cuda::fill::ShiftOpC]>,
 }
 
@@ -5932,8 +5913,8 @@ impl<'a> RecordsUp<'a> {
     /// `records`' pieces as the card's structs; `None` when a CPU table's
     /// DECODE rows cannot go up.
     fn of(records: &'a crate::records::Records) -> Option<Self> {
-        use crate::records::{CpuLog, CpuSide, RecordsFill, RegisterRow, ShiftOp};
-        use math_cuda::fill::{CpuSideC, LogC, RegRowC, ShiftOpC};
+        use crate::records::{CpuLog, CpuSide, RecordsFill, ShiftOp};
+        use math_cuda::fill::{CpuSideC, LogC, ShiftOpC};
         const _: () = {
             use std::mem::{align_of, offset_of, size_of};
             assert!(size_of::<CpuSide>() == size_of::<CpuSideC>());
@@ -5943,12 +5924,6 @@ impl<'a> RecordsUp<'a> {
             assert!(align_of::<CpuLog>() == align_of::<LogC>());
             assert!(offset_of!(CpuLog, src2_val) == offset_of!(LogC, src2_val));
             assert!(offset_of!(CpuLog, dst_val) == offset_of!(LogC, dst_val));
-            assert!(size_of::<RegisterRow>() == size_of::<RegRowC>());
-            assert!(align_of::<RegisterRow>() == align_of::<RegRowC>());
-            assert!(offset_of!(RegisterRow, old_ts_lo) == offset_of!(RegRowC, old_ts_lo));
-            assert!(offset_of!(RegisterRow, address) == offset_of!(RegRowC, address));
-            assert!(offset_of!(RegisterRow, is_read) == offset_of!(RegRowC, is_read));
-            assert!(offset_of!(RegisterRow, pad) == offset_of!(RegRowC, pad));
             assert!(size_of::<ShiftOp>() == size_of::<ShiftOpC>());
             assert!(align_of::<ShiftOp>() == align_of::<ShiftOpC>());
             assert!(offset_of!(ShiftOp, in_halves) == offset_of!(ShiftOpC, in_halves));
@@ -5967,42 +5942,6 @@ impl<'a> RecordsUp<'a> {
                 .map(|p| unsafe { core::slice::from_raw_parts(p.as_ptr() as *const C, p.len()) })
                 .collect()
         }
-        // Words mode: a MEMW_R table held as words goes up as them, its rows
-        // not decoded (the card builds them).
-        if math_cuda::card_rows::builds_words()
-            && let Some(w) = records.register_words()
-        {
-            let whole = unsafe { cast::<RegisterRow, RegRowC>(&w.whole) };
-            let decode: Box<WordsDecode<'a>> = Box::new(move |from, to| {
-                records
-                    .decode_register_rows(from, to)
-                    .into_iter()
-                    .map(|r| RegRowC {
-                        timestamp: r.timestamp,
-                        val0: r.val0,
-                        val1: r.val1,
-                        old0: r.old0,
-                        old1: r.old1,
-                        old_ts_lo: r.old_ts_lo,
-                        address: r.address,
-                        is_read: r.is_read,
-                        pad: r.pad,
-                    })
-                    .collect()
-            });
-            return Some(Self {
-                rows: records.rows(),
-                cols: records.cols(),
-                fill: RecordsFill::MemwR { rows: Vec::new() },
-                decode: None,
-                hold: None,
-                logs: Vec::new(),
-                sides: Vec::new(),
-                registers: Vec::new(),
-                words: Some((w.words, whole, w.whole_base, decode)),
-                shifts: Vec::new(),
-            });
-        }
         let fill = records.fill();
         let mut up = Self {
             rows: records.rows(),
@@ -6012,8 +5951,6 @@ impl<'a> RecordsUp<'a> {
             hold: None,
             logs: Vec::new(),
             sides: Vec::new(),
-            registers: Vec::new(),
-            words: None,
             shifts: Vec::new(),
         };
         match &fill {
@@ -6034,9 +5971,6 @@ impl<'a> RecordsUp<'a> {
                 up.sides = unsafe { cast::<CpuSide, CpuSideC>(sides) };
             }
             // SAFETY: the same fields in the same order (asserted above).
-            RecordsFill::MemwR { rows } => {
-                up.registers = unsafe { cast::<RegisterRow, RegRowC>(rows) }
-            }
             RecordsFill::Shift { ops } => up.shifts = unsafe { cast::<ShiftOp, ShiftOpC>(ops) },
         }
         up.fill = fill;
@@ -6094,19 +6028,6 @@ pub fn card_rows_refusal_of(word: Option<&str>) -> Result<(), String> {
     math_cuda::card_rows::Mode::parse(word).map(|_| ())
 }
 
-/// Whether the walk writes MEMW_R's register rows as words for the card to
-/// build them from (`LAMBDA_VM_CARD_ROWS=words`). `false` without the card.
-pub fn card_rows_builds_words() -> bool {
-    #[cfg(feature = "cuda")]
-    {
-        math_cuda::card_rows::builds_words()
-    }
-    #[cfg(not(feature = "cuda"))]
-    {
-        false
-    }
-}
-
 /// A block's prove starts: the card-rows cache emptied, its counters zeroed,
 /// and CPU logs kept from here to [`card_rows_end`]. Nothing without the card.
 pub fn card_rows_begin() {
@@ -6150,20 +6071,6 @@ fn records_input<'a>(up: &'a RecordsUp<'a>) -> Option<math_cuda::fill::RecordsIn
             decode: up.decode.as_ref()?,
             first_cycle: *first_cycle,
             hold: up.hold.as_ref(),
-            rows: up.rows,
-        },
-        RecordsFill::MemwR { .. } if up.words.is_some() => {
-            let (words, whole, whole_base, decode) = up.words.as_ref()?;
-            RecordsInput::MemwRWords {
-                words,
-                whole,
-                whole_base: *whole_base,
-                rows: up.rows,
-                decode: &**decode,
-            }
-        }
-        RecordsFill::MemwR { .. } => RecordsInput::MemwR {
-            records: &up.registers,
             rows: up.rows,
         },
         RecordsFill::Shift { .. } => RecordsInput::Shift {

@@ -1,5 +1,5 @@
-//! The in-row register format (`tables::register::RegisterFormat::InRow`):
-//! its AIRs' shapes, the verifier's cap on the residual table's rows, and blocks proved and
+//! The register format (a CPU row's register accesses checked in the row
+//! itself, the rest in the residual tables): its AIRs' shapes, the verifier's cap on the residual table's rows, and blocks proved and
 //! verified under it (the proving tests run where a block can be proved: the
 //! box's lib run and CI). The inner buses' balance on the builders' traces is
 //! `tables::trace_builder::bus_net_tests`'.
@@ -7,7 +7,6 @@
 use crate::block_whir::{
     self, BlockFormat, Deviations, check_residual_rows, prove_block_whir_with, verify_block_whir,
 };
-use crate::tables::register::RegisterFormat;
 use crate::tables::types::BusId;
 use crate::tables::{MaxRowsConfig, cpu, halt, register_residual};
 use crate::test_utils::asm_elf_bytes;
@@ -32,13 +31,9 @@ fn slots(interactions: &[BusInteraction], num_vars: usize) -> usize {
 }
 
 #[test]
-fn the_in_row_cpu_row_takes_todays_gkr_slots_and_reads_its_columns() {
-    let today = cpu::bus_interactions(0);
-    let in_row = cpu::bus_interactions_inrow(0);
-    assert_eq!((today.len(), in_row.len()), (20, 24));
-    for num_vars in [21, 20, 10] {
-        assert_eq!(slots(&in_row, num_vars), slots(&today, num_vars));
-    }
+fn the_cpu_row_takes_its_gkr_slots_and_reads_its_columns() {
+    let in_row = cpu::bus_interactions(0);
+    assert_eq!(in_row.len(), 24);
     assert_eq!(slots(&in_row, 21), 24);
     let reg = u64::from(BusId::Reg);
     assert_eq!(in_row.iter().filter(|i| i.bus_id == reg).count(), 8);
@@ -65,7 +60,7 @@ fn the_residual_table_halt_and_register_take_the_reg_bus() {
     assert_eq!(residual.len(), 6);
     assert_eq!(slots(&residual, 21), 8);
     assert_eq!(residual.iter().filter(|i| i.bus_id == reg).count(), 2);
-    let halt = halt::bus_interactions_inrow();
+    let halt = halt::bus_interactions();
     assert_eq!(halt.len(), 1 + 31 + 2);
     assert_eq!(halt.iter().filter(|i| i.bus_id == reg).count(), 2);
     assert!(halt.iter().all(|i| i.bus_id != u64::from(BusId::Memory)));
@@ -214,7 +209,6 @@ fn the_block_frame_caps_the_rows_its_residual_register_tables_state() {
 /// The production format under the in-row register format.
 pub(crate) fn in_row() -> BlockFormat {
     BlockFormat {
-        registers: RegisterFormat::InRow,
         ..BlockFormat::production()
     }
 }
@@ -290,7 +284,6 @@ fn in_row_build_with_rows(
 ) -> crate::tables::trace_builder::Traces {
     use crate::tables::trace_builder::WindowedTraceBuilder;
     let mut builder = WindowedTraceBuilder::new(program, &[], max_rows)
-        .and_then(|b| b.register_format(RegisterFormat::InRow))
         .map(|b| b.keccak_rnd_form(format.keccak_rnd))
         .map(|b| b.ecdas_form(format.ecdas))
         .expect("the builder");
@@ -664,18 +657,12 @@ fn every_table_airs() -> crate::VmAirs {
     let inputs = crate::BlockAirInputs::new(&opts, &program, vec![1 << 10, 1 << 4], &[])
         .expect("the AIR inputs");
     let pinned = BlockFormat::pinned();
-    assert_eq!(
-        pinned.registers,
-        RegisterFormat::InRow,
-        "the pinned register format"
-    );
     let mut airs = crate::block_airs(
         &program,
         &opts,
         &counts,
         &inputs,
         pinned.keccak_rnd,
-        RegisterFormat::InRow,
         pinned.ecdas,
     );
     airs.with_word_memory(&opts, [1; 7], &pages)

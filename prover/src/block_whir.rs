@@ -1166,10 +1166,8 @@ pub(crate) struct CardFill {
     /// ([`WindowedTraceBuilder::card_fill_keccak_rnd`]).
     pub(crate) keccak_rnd: bool,
     /// Each full streamed CPU chunk, from the executor's logs of its cycles,
-    /// and each full MEMW_R chunk, from its register rows, while the host has
-    /// room ([`WindowedTraceBuilder::card_fill_streamed`]).
+    /// while the host has room ([`WindowedTraceBuilder::card_fill_streamed`]).
     pub(crate) cpu: bool,
-    pub(crate) memw_r: bool,
     /// Each full streamed chunk of these families, from its rows (SHIFT's
     /// ops), under the same room rule ([`WindowedTraceBuilder::card_fill_streamed_rows`]).
     pub(crate) rows: RowFamilies,
@@ -1177,24 +1175,21 @@ pub(crate) struct CardFill {
 
 impl CardFill {
     /// The families the card fills.
-    const NAMES: [&'static str; 4] = ["keccak_rnd", "cpu", "memw_r", "shift"];
+    const NAMES: [&'static str; 3] = ["keccak_rnd", "cpu", "shift"];
 
     /// Every family.
     const EVERY: Self = Self {
         keccak_rnd: true,
         cpu: true,
-        memw_r: true,
         rows: RowFamilies::ALL,
     };
 
-    /// Unset or empty: every family (KECCAK_RND, CPU, MEMW_R and the row
-    /// families) in a build with the card's kernels (the `cuda` feature),
+    /// Unset or empty: every family (KECCAK_RND, CPU and the row families) in a build with the card's kernels (the `cuda` feature),
     /// nothing in one without, where every fill from records would be the
     /// host's.
     const DEFAULT: Self = Self {
         keccak_rnd: cfg!(feature = "cuda"),
         cpu: cfg!(feature = "cuda"),
-        memw_r: cfg!(feature = "cuda"),
         rows: if cfg!(feature = "cuda") {
             RowFamilies::ALL
         } else {
@@ -1204,17 +1199,12 @@ impl CardFill {
 
     /// Whether any streamed family is asked of the card.
     fn streamed(self) -> bool {
-        self.cpu || self.memw_r || self.rows.any()
+        self.cpu || self.rows.any()
     }
 
     /// Each family's flag, in [`Self::NAMES`] order.
-    fn flags(&mut self) -> [&mut bool; 4] {
-        [
-            &mut self.keccak_rnd,
-            &mut self.cpu,
-            &mut self.memw_r,
-            &mut self.rows.shift,
-        ]
+    fn flags(&mut self) -> [&mut bool; 3] {
+        [&mut self.keccak_rnd, &mut self.cpu, &mut self.rows.shift]
     }
 
     fn name(mut self) -> String {
@@ -1233,7 +1223,7 @@ impl CardFill {
 }
 
 /// `LAMBDA_VM_BLOCK_CARD_FILL`: `on` has the card fill every family's tables
-/// ([`CardFill`]: KECCAK_RND, CPU, MEMW_R and the row families) from the
+/// ([`CardFill`]: KECCAK_RND, CPU and the row families) from the
 /// records their rows come from as their groups upload them, `off` none (the
 /// host builds every table). Unset or empty is [`CardFill::DEFAULT`]: every
 /// family in a build with the card's kernels, nothing without. Where the card
@@ -1256,9 +1246,9 @@ fn parse_card_fill(value: Option<&str>) -> Result<CardFill, Error> {
     }
 }
 
-/// Whether the streamed CPU and MEMW_R chunks may be held as their records,
-/// and why not when they may not. They need the card asked for at least one of
-/// the two families (`asked`), and G-pack's narrow chunks of a build that drops
+/// Whether the streamed CPU and row-family chunks may be held as their records,
+/// and why not when they may not. They need the card asked for at least one
+/// such family (`asked`), and G-pack's narrow chunks of a build that drops
 /// its streamed ops (`narrow_dropping`). And they need a way off the host:
 /// parked records drop only under live regeneration, so without it (a store,
 /// or regeneration off) every one admitted would stay resident to the prove's
@@ -2414,8 +2404,7 @@ impl BlockStamps {
             out.push_str(&format!(
                 "BLOCK CARD FILL: KECCAK_RND {} tables held as their records, {:.2} MiB · filled \
                  from records on the card {} · on the host {} · CPU chunks {} as records, {} \
-                 filled on the host · MEMW_R chunks {} as records, {} filled on the host · \
-                 streamed records {:.2} GiB · room ran out at {} · CPU logs out of step {} · \
+                 filled on the host · streamed records {:.2} GiB · room ran out at {} · CPU logs out of step {} · \
                  card upload (timed) packed {widens} tables {widen_s:.3} s, records {fills} \
                  tables {fill_s:.3} s · SHIFT chunks {} as records, {} filled on the host\n",
                 l.records_rest.0,
@@ -2424,8 +2413,6 @@ impl BlockStamps {
                 self.records_fills.1,
                 c.cpu[0],
                 c.cpu[1],
-                c.memw_r[0],
-                c.memw_r[1],
                 c.records_bytes as f64 / (1u64 << 30) as f64,
                 c.room_out
                     .map_or("never".to_string(), |(table, index)| format!(
@@ -2951,7 +2938,7 @@ pub(crate) fn check_chunked_heights(
     Ok(())
 }
 
-/// Under the in-row register format MEMW_R's slot holds the residual register tables, whose
+/// MEMW_R's slot holds the residual register tables, whose
 /// rows the verifier caps ([`crate::tables::register_residual::MAX_ROWS_TOTAL`]): a
 /// keep-alive has no requester, so without the cap a statement could state
 /// enough of them to carry a register's clock past the field.
@@ -4303,9 +4290,9 @@ pub(crate) struct Deviations {
     /// the same at both uploads and to any host reader.
     #[cfg(test)]
     pub card_fill_streamed_fault: u64,
-    /// Whether the card fills the streamed CPU and MEMW_R chunks from their
-    /// records (`[cpu, memw_r]`), instead of the knob.
-    pub card_fill_streamed: Option<[bool; 2]>,
+    /// Whether the card fills the streamed CPU chunks from their records,
+    /// instead of the knob.
+    pub card_fill_streamed: Option<bool>,
     /// Which row families' streamed chunks the card fills from their rows,
     /// instead of the knob; with both of the above set and this unset, none.
     pub card_fill_rows: Option<RowFamilies>,
@@ -4791,20 +4778,6 @@ fn verify_cluster_base(
     Ok(())
 }
 
-/// Refuses a block format no prove makes a proof under: any register format
-/// but the in-row one (the 32-bit token format sends some register accesses
-/// to MEMW and MEMW_A, which the word memory format retires). The prover's
-/// alone: a verifier reads any statement under the format and refuses, by
-/// its counts, the tables it retires.
-pub(crate) fn refuse_unprovable(format: &BlockFormat) -> Result<(), Error> {
-    match format.registers {
-        crate::tables::register::RegisterFormat::Tokens32 => Err(Error::Prover(
-            "the word memory format needs the in-row register format".to_string(),
-        )),
-        crate::tables::register::RegisterFormat::InRow => Ok(()),
-    }
-}
-
 /// Refuses page runs ([`BlockFormat::page_run_log2`]) past their cap. Its
 /// prover and its verifier refuse alike.
 pub(crate) fn check_memory_format(format: &BlockFormat) -> Result<(), Error> {
@@ -4864,7 +4837,6 @@ fn prove_block_whir_body(
 ) -> Result<(BlockWhirProof<LocalArgues>, BlockStamps), Error> {
     let mut stamps = BlockStamps::default();
     check_memory_format(format)?;
-    refuse_unprovable(format)?;
     let program = Elf::load(elf_bytes).map_err(|e| Error::ElfLoad(format!("{e}")))?;
 
     let Some(window_log2) = options.window_log2 else {
@@ -5047,7 +5019,6 @@ fn prove_traces_with_cluster(
         &table_counts,
         &inputs,
         format.keccak_rnd,
-        format.registers,
         format.ecdas,
     );
     airs.with_word_memory_at(
@@ -5313,13 +5284,9 @@ struct StreamAirs {
     /// The first CPU row of the range ([`Self::set_cpu_start`]): set before
     /// the first chunk is laid out, late under a count pass's cut.
     cpu_start: std::sync::atomic::AtomicUsize,
-    /// The run's register format: under
-    /// [`RegisterFormat::InRow`](crate::tables::register::RegisterFormat::InRow)
-    /// a CPU chunk is laid out with the in-row CPU AIR and MEMW_R's chunks
-    /// with the residual register table's, as [`crate::block_airs`] builds
-    /// them for the verifier.
-    registers: crate::tables::register::RegisterFormat,
     opts: ProofOptions,
+    /// MEMW_R's chunks' AIR: the residual register table's, as
+    /// [`crate::block_airs`] builds it for the verifier.
     memw_register: crate::VmAir,
     lt: crate::VmAir,
     shift: crate::VmAir,
@@ -5344,10 +5311,8 @@ impl StreamAirs {
         form: TraceForm,
         cpu_rows: usize,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm,
-        registers: crate::tables::register::RegisterFormat,
     ) -> Self {
         use crate::table_airs::*;
-        use crate::tables::register::RegisterFormat;
         // As many CPU tables as a run's rows allow (`tables::cpu::MAX_CPU_ROWS`).
         let most = (crate::tables::cpu::MAX_CPU_ROWS as usize).div_ceil(cpu_rows.max(1));
         Self {
@@ -5359,12 +5324,8 @@ impl StreamAirs {
                 .collect(),
             cpu_rows,
             cpu_start: std::sync::atomic::AtomicUsize::new(0),
-            registers,
             opts: opts.clone(),
-            memw_register: match registers {
-                RegisterFormat::Tokens32 => Box::new(create_memw_register_air(opts)),
-                RegisterFormat::InRow => Box::new(create_register_residual_air(opts)),
-            },
+            memw_register: Box::new(create_register_residual_air(opts)),
             lt: Box::new(create_lt_air(opts)),
             shift: Box::new(create_shift_air(opts)),
             keccak_rnd: Box::new(create_keccak_rnd_air_for(opts, keccak_rnd)),
@@ -5421,19 +5382,11 @@ impl StreamAirs {
                     dyn Fn() -> Vec<Vec<crate::tables::types::FE>> + Send + Sync,
                 > = std::sync::Arc::new(move || vec![crate::tables::cpu::timestamp_column(height)]);
                 let cols = crate::tables::cpu::NUM_PRECOMPUTED_COLS;
-                match self.registers {
-                    crate::tables::register::RegisterFormat::Tokens32 => Box::new(
-                        crate::table_airs::create_cpu_air(opts, ts_base)
-                            .with_name(&name)
-                            .with_lazy_preprocessed_columns(commitment, cols, columns),
-                    )
-                        as crate::VmAir,
-                    crate::tables::register::RegisterFormat::InRow => Box::new(
-                        crate::table_airs::create_cpu_air_inrow(opts, ts_base)
-                            .with_name(&name)
-                            .with_lazy_preprocessed_columns(commitment, cols, columns),
-                    ),
-                }
+                Box::new(
+                    crate::table_airs::create_cpu_air(opts, ts_base)
+                        .with_name(&name)
+                        .with_lazy_preprocessed_columns(commitment, cols, columns),
+                ) as crate::VmAir
             })
             .as_ref())
     }
@@ -7492,7 +7445,6 @@ fn lay_out_rest<'a>(
             &table_counts,
             &inputs,
             format.keccak_rnd,
-            format.registers,
             format.ecdas,
         );
         built = airs.with_word_memory_at(opts, words, &traces.page_configs, format.page_run_log2);
@@ -7750,7 +7702,6 @@ fn lay_out_rest_streamed<'a>(
     ledger: Option<&memlog::Ledger>,
     recorder: Option<&regen::Recorder>,
     keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm,
-    registers: crate::tables::register::RegisterFormat,
     ecdas: crate::tables::ecdas::EcdasForm,
     page_run_log2: u8,
     close_ahead: Option<std::sync::Arc<CloseAhead>>,
@@ -7823,7 +7774,6 @@ fn lay_out_rest_streamed<'a>(
                 &header.table_counts,
                 &inputs,
                 keccak_rnd,
-                registers,
                 ecdas,
             );
             let tables_secs = t.elapsed().as_secs_f64();
@@ -8214,7 +8164,6 @@ pub(crate) fn prove_range_reference(
     let window =
         cluster::tcp::validate_options(options).map_err(|e| Error::Prover(e.to_string()))?;
     check_memory_format(format)?;
-    refuse_unprovable(format)?;
     let program = Elf::load(elf).map_err(|e| Error::ElfLoad(e.to_string()))?;
     lock_block_pool();
     clock.mark("input-checked");
@@ -8409,16 +8358,14 @@ fn prove_streamed_on_host<'a>(
         cluster::tcp::setting("LAMBDA_VM_INROW_SIDES_PINNED").as_deref(),
     )
     .map_err(Error::Prover)?;
-    if format.registers == crate::tables::register::RegisterFormat::InRow {
-        eprintln!(
-            "★ BLOCK IN-ROW SIDES: {} (LAMBDA_VM_INROW_SIDES_PINNED)",
-            if sides_pinned {
-                "page-locked (the default)"
-            } else {
-                "heap (the rollback)"
-            }
-        );
-    }
+    eprintln!(
+        "★ BLOCK IN-ROW SIDES: {} (LAMBDA_VM_INROW_SIDES_PINNED)",
+        if sides_pinned {
+            "page-locked (the default)"
+        } else {
+            "heap (the rollback)"
+        }
+    );
     // The word families streamed in chunks as the walk fills them, or built
     // at the finish: a word it does not take refuses the prove. The tables
     // are the same either way.
@@ -8783,24 +8730,21 @@ fn prove_streamed_on_host<'a>(
             }
         );
         let from_tables = bitwise_from_tables_or_default(deviations.bitwise_from_tables);
-        let mut card_fill = match (
+        let card_fill = match (
             deviations.card_fill,
             deviations.card_fill_streamed,
             deviations.card_fill_rows,
         ) {
-            (Some(keccak_rnd), Some([cpu, memw_r]), rows) => CardFill {
+            (Some(keccak_rnd), Some(cpu), rows) => CardFill {
                 keccak_rnd,
                 cpu,
-                memw_r,
                 rows: rows.unwrap_or(RowFamilies::NONE),
             },
             (keccak_rnd, streamed, rows) => {
                 let knob = block_card_fill()?;
-                let [cpu, memw_r] = streamed.unwrap_or([knob.cpu, knob.memw_r]);
                 CardFill {
                     keccak_rnd: keccak_rnd.unwrap_or(knob.keccak_rnd),
-                    cpu,
-                    memw_r,
+                    cpu: streamed.unwrap_or(knob.cpu),
                     rows: rows.unwrap_or(knob.rows),
                 }
             }
@@ -8846,14 +8790,6 @@ fn prove_streamed_on_host<'a>(
         }
         if let (true, Some(recorder)) = (own_groups, recorder) {
             recorder.commits_out_of_order();
-        }
-        // Under the in-row register format MEMW_R's slot holds the residual
-        // register table, which the host builds (MEMW_R's kernel fills MEMW_R's
-        // columns, never the residual table's): MEMW_R's records, its words and
-        // what the card derives from them are off. The CPU chunks go up with
-        // their side records as the card fills them.
-        if format.registers == crate::tables::register::RegisterFormat::InRow {
-            card_fill.memw_r = false;
         }
         // The streamed chunks held as records ([`records_admission`]):
         // G-pack's narrow chunks only, from a build that drops its streamed
@@ -9335,7 +9271,6 @@ fn prove_streamed_on_host<'a>(
                 builder = builder.slide_rest();
                 builder = builder.keccak_rnd_form(format.keccak_rnd);
                 builder = builder.ecdas_form(format.ecdas);
-                builder = builder.register_format(format.registers)?;
                 builder = builder.page_run_log2(format.page_run_log2)?;
                 if word_stream {
                     builder = builder.stream_word_tables()?;
@@ -9357,28 +9292,9 @@ fn prove_streamed_on_host<'a>(
                     }
                 }
                 if let Some(room) = records_room.clone() {
-                    builder = builder.card_fill_streamed(room, card_fill.cpu, card_fill.memw_r)?;
+                    builder = builder.card_fill_streamed(room, card_fill.cpu)?;
                     if card_fill.rows.any() {
                         builder = builder.card_fill_streamed_rows(card_fill.rows)?;
-                    }
-                    // `LAMBDA_VM_CARD_ROWS=words`, the default: the walkers write
-                    // MEMW_R's rows as words the card builds them from. Needs record
-                    // mode (the ECALL cycles from the history) and the CPU logs kept;
-                    // without them MEMW_R goes up as rows (LOAD and STORE are still
-                    // derived).
-                    if multilinear::gpu::card_rows_builds_words() {
-                        let words = card_fill.memw_r && history && walkers > 0 && builder.keeps_logs();
-                        if words {
-                            builder = builder.card_writes_words()?;
-                        }
-                        eprintln!(
-                            "BLOCK CARD ROWS WORDS: {}",
-                            if words {
-                                "the walkers write MEMW_R's rows as words"
-                            } else {
-                                "off (no record mode, MEMW_R not held as records, or no CPU logs kept): MEMW_R goes up as rows"
-                            }
-                        );
                     }
                     #[cfg(test)]
                     if deviations.card_fill_streamed_fault > 0 {
@@ -9690,7 +9606,6 @@ fn prove_streamed_on_host<'a>(
                                     max_rows: options.max_rows.clone(),
                                     window_cycles: window,
                                     form: stream_form,
-                                    registers: format.registers,
                                     faults: deviations.regen_faults,
                                     policy: regen_ahead,
                                 },
@@ -9933,7 +9848,6 @@ fn prove_streamed_on_host<'a>(
                             ledger,
                             live_recorder,
                             format.keccak_rnd,
-                            format.registers,
                             format.ecdas,
                             format.page_run_log2,
                             close_ahead.clone(),
@@ -10703,7 +10617,6 @@ fn prove_streamed_on_host<'a>(
                 window,
                 recipes.clone(),
                 stream_form,
-                format.registers,
                 deviations.regen_drop_one_op,
             )
         });
@@ -10833,7 +10746,6 @@ fn prove_streamed_on_host<'a>(
                                 producer,
                                 keyed,
                                 stream_form,
-                                format.registers,
                                 deviations.regen_faults,
                                 regen_ahead,
                                 None,
@@ -11002,11 +10914,9 @@ fn prove_streamed_on_host<'a>(
         }
         // Phase B starts: an early start's windows go to their phase-B sizes.
         early_gate.store(true, std::sync::atomic::Ordering::Release);
-        // The card's `words` mode (the default): the card-built rows' counters as
-        // phase B starts (the block's end line holds both phases).
-        if multilinear::gpu::card_rows_builds_words()
-            && let Some(line) = multilinear::gpu::card_rows_report()
-        {
+        // The card-rows counters as phase B starts (the block's end line holds
+        // both phases); none under `LAMBDA_VM_CARD_ROWS=off`.
+        if let Some(line) = multilinear::gpu::card_rows_report() {
             eprintln!(
                 "BLOCK CARD ROWS AT PHASE B START: {}",
                 line.trim_start_matches("BLOCK CARD ROWS: ")
