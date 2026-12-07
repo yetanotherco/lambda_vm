@@ -28,9 +28,9 @@ set(PLATFORM ${CMAKE_CURRENT_SOURCE_DIR}/platform)
 
 # The guest's optimization flags (the Release flags, so -mllvm pairs stay together):
 # -O3 with the LLVM inlining and unrolling limits of the Rust guests' build
-# (executor/programs/rust/ethrex_gp2/.cargo/config.toml). Against -O2: -3.5 % cycles
-# on the 15 bench blocks.
-set(ETHONE_OPT "-O3 -mllvm -inline-threshold=4749 -mllvm -unroll-threshold=378 -mllvm -jump-threading-threshold=16 -mllvm -inline-instr-cost=1 -mllvm -inline-memaccess-cost=1 -mllvm -max-uses-for-sinking=119 -mllvm -early-ifcvt-limit=29"
+# (executor/programs/rust/ethrex_gp2/.cargo/config.toml), and full LTO. Against -O2:
+# -3.5 % cycles on the 15 bench blocks; LTO another -2.9 %.
+set(ETHONE_OPT "-O3 -flto -mllvm -inline-threshold=4749 -mllvm -unroll-threshold=378 -mllvm -jump-threading-threshold=16 -mllvm -inline-instr-cost=1 -mllvm -inline-memaccess-cost=1 -mllvm -max-uses-for-sinking=119 -mllvm -early-ifcvt-limit=29"
     CACHE STRING "Guest optimization flags")
 set(CMAKE_BUILD_TYPE Release)
 set(CMAKE_C_FLAGS_RELEASE "${ETHONE_OPT} -DNDEBUG")
