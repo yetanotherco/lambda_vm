@@ -8,7 +8,8 @@
 # this script, git-ignored) and patched there:
 #   - ziskethone (cpp-guest/) at ZISKETHONE_REV, plus patches/ziskethone.patch;
 #   - evmone at EVMONE_REV with ziskethone's evmone patch stack (cpp-guest/patches);
-#   - intx at INTX_VERSION (the version evmone's Hunter config pins).
+#   - intx at INTX_VERSION (the version evmone's Hunter config pins), plus
+#     patches/intx.patch.
 # The LambdaVM platform layer (startup, runtime, memory routines, accelerator calls)
 # is platform/; the Rust crypto library (MODEXP, BN254, BLS12-381, KZG, P-256 and the
 # U256 opcode hooks on the ethrex guest's provider) is crypto/. CMakeLists.txt lists
@@ -64,11 +65,18 @@ done
 
 # --- intx (header-only) --------------------------------------------------------
 IX=$WORK/intx-$INTX_VERSION
-if [ ! -f "$IX/include/intx/intx.hpp" ]; then
-    curl -fsSL "https://github.com/chfast/intx/archive/v$INTX_VERSION.tar.gz" -o "$WORK/intx.tar.gz"
-    echo "$INTX_SHA256  $WORK/intx.tar.gz" | sha256sum -c - >/dev/null
-    tar -xzf "$WORK/intx.tar.gz" -C "$WORK"
-    rm -f "$WORK/intx.tar.gz"
+if [ ! -f "$WORK/intx.tar.gz" ]; then
+    curl -fsSL "https://github.com/chfast/intx/archive/v$INTX_VERSION.tar.gz" -o "$WORK/intx.tar.gz.part"
+    mv "$WORK/intx.tar.gz.part" "$WORK/intx.tar.gz"
+fi
+echo "$INTX_SHA256  $WORK/intx.tar.gz" | sha256sum -c - >/dev/null
+# (Re)extract and patch when the patch changed, so an edited patch takes effect.
+stamp="$IX/.patched-$(sha256sum "$HERE/patches/intx.patch" | cut -c1-16)"
+if [ ! -f "$stamp" ]; then
+    mkdir -p "$IX"
+    tar -xzf "$WORK/intx.tar.gz" -C "$IX" --strip-components=1
+    patch -s -d "$IX" -p1 < "$HERE/patches/intx.patch"
+    touch "$stamp"
 fi
 
 # --- the Rust crypto library (crypto/) ------------------------------------------
@@ -86,12 +94,13 @@ CRYPTO_TARGET=$WORK/crypto-target
 CRYPTO_LIB=$CRYPTO_TARGET/riscv64im-lambda-vm-elf/release/libethone_crypto.a
 
 # --- build ---------------------------------------------------------------------
-BUILD=$WORK/build
+BUILD=${ETHONE_BUILD:-$WORK/build}
 cmake -S "$HERE" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_TOOLCHAIN_FILE="$HERE/toolchain.cmake" \
     -DCMAKE_C_COMPILER="$CLANG" -DCMAKE_CXX_COMPILER="$CLANGXX" -DCMAKE_ASM_COMPILER="$CLANG" \
     -DETHONE_SYSROOT="$SYSROOT_DIR" -DZISKETHONE_SRC="$ZE/cpp-guest" \
-    -DEVMONE_SRC="$EV" -DINTX_INCLUDE="$IX/include" -DETHONE_CRYPTO_LIB="$CRYPTO_LIB" >/dev/null
+    -DEVMONE_SRC="$EV" -DINTX_INCLUDE="$IX/include" -DETHONE_CRYPTO_LIB="$CRYPTO_LIB" \
+    ${ETHONE_OPT:+-DETHONE_OPT="$ETHONE_OPT"} >/dev/null
 cmake --build "$BUILD" -j "$JOBS"
 mkdir -p "$(dirname "$OUT")"
 cp "$BUILD/ethone.elf" "$OUT"

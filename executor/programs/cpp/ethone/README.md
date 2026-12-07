@@ -24,7 +24,7 @@ libstdc++: `platform/runtime.cpp` supplies what the guest uses.
 |---|---|
 | ziskethone | `d5c2900dfb762c9640093c75007021940a9dbe02`, plus `patches/ziskethone.patch` |
 | evmone | `v0.24.0` (`2a4decd05b7e`), plus ziskethone's evmone patches (`cpp-guest/patches/0*-1*.patch`) |
-| intx | `v0.15.0` (the version evmone's build pins), sha256-checked |
+| intx | `v0.15.0` (the version evmone's build pins), sha256-checked, plus `patches/intx.patch` (a byte swap without rev8) |
 
 `patches/ziskethone.patch`, every change to ziskethone's files:
 

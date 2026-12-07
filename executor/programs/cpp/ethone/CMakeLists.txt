@@ -26,8 +26,15 @@ set(ZE ${ZISKETHONE_SRC})
 set(ZK ${ZISKETHONE_SRC}/zisk)
 set(PLATFORM ${CMAKE_CURRENT_SOURCE_DIR}/platform)
 
-set(ETHONE_OPT "-O2" CACHE STRING "Guest optimization flags")
-separate_arguments(ETHONE_OPT_LIST UNIX_COMMAND "${ETHONE_OPT}")
+# The guest's optimization flags (the Release flags, so -mllvm pairs stay together):
+# -O3 with the LLVM inlining and unrolling limits of the Rust guests' build
+# (executor/programs/rust/ethrex_gp2/.cargo/config.toml). Against -O2: -3.5 % cycles
+# on the 15 bench blocks.
+set(ETHONE_OPT "-O3 -mllvm -inline-threshold=4749 -mllvm -unroll-threshold=378 -mllvm -jump-threading-threshold=16 -mllvm -inline-instr-cost=1 -mllvm -inline-memaccess-cost=1 -mllvm -max-uses-for-sinking=119 -mllvm -early-ifcvt-limit=29"
+    CACHE STRING "Guest optimization flags")
+set(CMAKE_BUILD_TYPE Release)
+set(CMAKE_C_FLAGS_RELEASE "${ETHONE_OPT} -DNDEBUG")
+set(CMAKE_CXX_FLAGS_RELEASE "${ETHONE_OPT} -DNDEBUG")
 
 # --- sources -----------------------------------------------------------------
 # The guest's block-validation pipeline. Its entry point is platform/main.cpp
@@ -81,7 +88,7 @@ target_compile_definitions(ethone.elf PRIVATE
   ZEG_PUBLIC_OUTPUT_BLOCK_HASH
   ZEG_ANALYSIS_CACHE_SLOTS=1152
   PROJECT_VERSION="0.24.0")
-target_compile_options(ethone.elf PRIVATE ${ETHONE_OPT_LIST}
+target_compile_options(ethone.elf PRIVATE
   -Wno-unknown-attributes $<$<COMPILE_LANGUAGE:CXX>:-nostdinc++>)
 
 # ECADD reaches evmone's generic add_affine inside precompiles.cpp: the BN254
