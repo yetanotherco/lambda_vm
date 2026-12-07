@@ -212,7 +212,7 @@ fn the_block_frame_caps_the_rows_its_residual_register_tables_state() {
 }
 
 /// The production format under the in-row register format.
-fn in_row() -> BlockFormat {
+pub(crate) fn in_row() -> BlockFormat {
     BlockFormat {
         registers: RegisterFormat::InRow,
         ..BlockFormat::production()
@@ -233,7 +233,11 @@ fn prove(elf: &[u8], format: &BlockFormat) -> block_whir::BlockWhirProof {
     .0
 }
 
-fn verifies(proof: &block_whir::BlockWhirProof, elf: &[u8], format: &BlockFormat) -> bool {
+pub(crate) fn verifies(
+    proof: &block_whir::BlockWhirProof,
+    elf: &[u8],
+    format: &BlockFormat,
+) -> bool {
     verify_block_whir(proof, elf, &ProofOptions::default_test_options(), format).unwrap_or(false)
 }
 
@@ -305,7 +309,7 @@ fn in_row_build_with_rows(
 }
 
 /// `traces` proved as a block under `format`: the prover takes any trace.
-fn prove_built(
+pub(crate) fn prove_built(
     program: &executor::elf::Elf,
     elf: &[u8],
     traces: &mut crate::tables::trace_builder::Traces,
@@ -412,7 +416,7 @@ fn refused_by(
 
 /// Build with the verifier's fixed register files, for the in-row
 /// forgeries below and their honest controls.
-fn forgery_fixture(
+pub(crate) fn forgery_fixture(
     elf: &[u8],
     logs: &[executor::vm::logs::Log],
     max_rows: &MaxRowsConfig,

@@ -959,10 +959,13 @@ impl ShrunkDecode {
                 d.read_register1 = true;
                 d.ecall = true;
             }
-            // FENCE and trap words are treated as no-ops (ADDI x0, x0, 0).
-            Instruction::Fence | Instruction::Trap { .. } => {
+            // FENCE is treated as a no-op (ADDI x0, x0, 0).
+            Instruction::Fence => {
                 d.add = true;
             }
+            // A trap word is never a DECODE row (`decode::rows_of` leaves it
+            // out); asked anyway, it gets the padding row's fields.
+            Instruction::Trap { .. } => return Self::default(),
         }
         d
     }

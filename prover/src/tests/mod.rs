@@ -134,6 +134,9 @@ pub mod sha256_block_tests;
 pub mod transcript_counts;
 #[cfg(test)]
 #[cfg(feature = "parallel")]
+pub mod trap_word_tests;
+#[cfg(test)]
+#[cfg(feature = "parallel")]
 pub mod two_card_openings_tests;
 #[cfg(test)]
 #[cfg(feature = "parallel")]

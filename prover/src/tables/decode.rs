@@ -88,6 +88,25 @@ pub const NUM_PRECOMPUTED_COLS: usize = 5;
 /// Map from PC to row index in the DECODE trace table.
 pub type PcToRow = U64HashMap<usize>;
 
+/// DECODE's instructions in row order, by pc, trap words left out: a trap
+/// word ([`Instruction::Trap`]: `unimp`, a CSR access, EBREAK, ...) has no
+/// row, as a pc outside the executable segments has none, so a CPU row at its
+/// pc has no DECODE row to look up and no proof steps through it. Every row
+/// builder reads this, whatever map it is given.
+///
+/// Sorted by the unique pc so the ELF-derived commitment depends only on the
+/// program: hash-map iteration would let a capacity or hasher change move a
+/// verifier's pinned root for the same ELF.
+fn rows_of(instructions: &U64HashMap<Instruction>) -> Vec<(u64, Instruction)> {
+    let mut rows: Vec<(u64, Instruction)> = instructions
+        .iter()
+        .filter(|(_, instr)| !instr.is_trap())
+        .map(|(&pc, &instr)| (pc, instr))
+        .collect();
+    rows.sort_unstable_by_key(|(pc, _)| *pc);
+    rows
+}
+
 /// Generates the DECODE trace table from the instructions map.
 ///
 /// Returns the trace table and a map from PC to row index for use with
@@ -100,14 +119,7 @@ pub type PcToRow = U64HashMap<usize>;
 pub fn generate_decode_trace(
     instructions: &U64HashMap<Instruction>,
 ) -> (TraceTable<GoldilocksField, GoldilocksExtension>, PcToRow) {
-    // Sort by the unique PC key so the ELF-derived commitment depends only on the program. Hash-map
-    // iteration would let a capacity or hasher change invalidate a verifier's pinned root for the
-    // same ELF.
-    let mut entries: Vec<(u64, Instruction)> = instructions
-        .iter()
-        .map(|(&pc, &instr)| (pc, instr))
-        .collect();
-    entries.sort_unstable_by_key(|(pc, _)| *pc);
+    let entries = rows_of(instructions);
 
     let mut pc_to_row = PcToRow::default();
     pc_to_row.reserve(instructions.len() + 1);
@@ -215,19 +227,18 @@ impl DecodeTable {
     /// # Panics
     /// If the program has 2^32 − 1 instructions or more (rows are `u32`).
     pub fn from_instructions(instructions: &U64HashMap<Instruction>) -> Self {
-        let mut pcs: Vec<u64> = instructions.keys().copied().collect();
-        // The order of `generate_decode_trace`'s rows.
-        pcs.sort_unstable();
+        // The rows of `generate_decode_trace`, in its order.
+        let rows = rows_of(instructions);
         assert!(
-            pcs.len() < u32::MAX as usize,
+            rows.len() < u32::MAX as usize,
             "{} instructions do not fit u32 DECODE rows",
-            pcs.len()
+            rows.len()
         );
-        let mut entries = Vec::with_capacity(pcs.len());
+        let mut entries = Vec::with_capacity(rows.len());
         let mut runs: Vec<(u64, u32, u32)> = Vec::new();
-        for pc in pcs {
+        for (pc, instruction) in rows {
             let row = entries.len() as u32;
-            entries.push(DecodeEntry::from_instruction(pc, instructions[&pc], 4));
+            entries.push(DecodeEntry::from_instruction(pc, instruction, 4));
             match runs.last_mut() {
                 Some((first, _, len)) if first.checked_add(4 * *len as u64) == Some(pc) => {
                     *len += 1
@@ -501,17 +512,49 @@ pub fn lazy_commitment(
 /// Extract instructions from an ELF without running the executor.
 ///
 /// This is the minimal computation needed for verifier to compute
-/// the DECODE commitment from the program.
+/// the DECODE commitment from the program. Prover and verifier both build
+/// DECODE from this map. A trap word is left out: it has no DECODE row
+/// ([`rows_of`]), so a run that steps through it has no proof.
 pub fn instructions_from_elf(elf: &Elf) -> Result<U64HashMap<Instruction>, InstructionError> {
     let mut map = U64HashMap::default();
     for seg in elf.data.iter().filter(|s| s.is_executable) {
+        #[cfg(test)]
+        let as_nops = TRAPS_AS_NOPS
+            .lock()
+            .is_ok_and(|segments| segments.contains(&seg.values));
         for (i, &word) in seg.values.iter().enumerate() {
             let pc = seg.base_addr + (i as u64 * 4);
-            map.insert(pc, Instruction::parse(word)?);
+            let instruction = Instruction::parse(word)?;
+            #[cfg(test)]
+            if as_nops && instruction.is_trap() {
+                map.insert(pc, TRAP_AS_NOP);
+                continue;
+            }
+            if !instruction.is_trap() {
+                map.insert(pc, instruction);
+            }
         }
     }
     Ok(map)
 }
+
+/// Tests only: executable segments, by their words, whose trap words
+/// [`instructions_from_elf`] keeps as [`TRAP_AS_NOP`]: the DECODE of a prover
+/// (or a verifier) that runs a trap as a no-op, for a forging test. Keyed by
+/// the words, so no other test's program is touched.
+#[cfg(test)]
+pub(crate) static TRAPS_AS_NOPS: std::sync::Mutex<Vec<Vec<u32>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Tests only: `addi x0, x0, 0`, the no-op row a trap word is given under
+/// [`TRAPS_AS_NOPS`].
+#[cfg(test)]
+pub(crate) const TRAP_AS_NOP: Instruction = Instruction::ArithImm {
+    dst: 0,
+    src: 0,
+    imm: 0,
+    op: executor::vm::instruction::decoding::ArithOp::Add,
+};
 
 /// Compute DECODE commitment directly from an ELF.
 ///
