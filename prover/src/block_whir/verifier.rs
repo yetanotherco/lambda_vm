@@ -546,17 +546,10 @@ pub(crate) fn verify_block_whir_traced<L: LocalPart>(
         else {
             return Ok(Err(BlockRefusal::Owed));
         };
-        // Each table's digest, the verifier's own, from its AIR set.
-        let digests =
-            match local_argues {
-                Some(_) => local_digests::<
-                    <BlockWhirHash as multilinear::whir_hash::WhirHash>::Sponge,
-                >(&proof.groups, shapes, |i| air_refs.get(i).copied())?,
-                None => Vec::new(),
-            };
+        // Each local group's digests are the block verifier's own, from the
+        // statements above (`multilinear_block::statement_digests`).
         let local = local_argues.map(|argues| multilinear_block::BlockLocalCheck {
             buses: &local_bytes::LOCAL_BUSES,
-            digests: &digests,
             argues,
         });
         multilinear_block::block_verify_with::<_, _, _, BlockWhirHash>(

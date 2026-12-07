@@ -472,15 +472,15 @@ pub(super) fn stacks(block: &Block, config: &ChainConfig) -> Vec<StackedLayout> 
 }
 
 /// The verifier's reading of `proved` against `airs` and its own fixed
-/// columns, with `checks` and local lookups over `digests` (or today's
-/// format, `None`).
+/// columns, with `checks`, under local lookups (`local`, the digests the
+/// verifier's own, from its statements) or today's format.
 fn verify(
     airs: &Airs,
     block: &Block,
     config: &ChainConfig,
     proved: &BlockProved<Fp, Ext>,
     checks: VerifierChecks,
-    digests: Option<&[[u8; 32]]>,
+    local: bool,
 ) -> Result<(), MlError> {
     let fixed: Vec<Mle<Fp>> = fixed_columns()
         .into_iter()
@@ -534,29 +534,21 @@ fn verify(
         config,
         &mut transcript,
         checks,
-        digests.map(|digests| BlockLocalCheck {
+        local.then_some(BlockLocalCheck {
             buses: &BUSES,
-            digests,
             argues: &proved.5,
         }),
     )
 }
 
-/// [`verify`] with every check, under the honest digests.
+/// [`verify`] with every check, under local lookups.
 pub(super) fn verify_local(
     airs: &Airs,
     block: &Block,
     config: &ChainConfig,
     proved: &BlockProved<Fp, Ext>,
 ) -> Result<(), MlError> {
-    verify(
-        airs,
-        block,
-        config,
-        proved,
-        VerifierChecks::ALL,
-        Some(&digests(airs, block, true)),
-    )
+    verify(airs, block, config, proved, VerifierChecks::ALL, true)
 }
 
 pub(super) fn bytes(proved: &BlockProved<Fp, Ext>) -> Vec<u8> {
@@ -808,15 +800,8 @@ fn a_false_local_lookup_is_refused_by_the_local_balance() {
         local_balance: false,
         ..VerifierChecks::ALL
     };
-    verify(
-        &airs,
-        &block,
-        &config,
-        &proved,
-        inert,
-        Some(&digests(&airs, &block, true)),
-    )
-    .expect("the mutant without the local balance accepts the false tuple");
+    verify(&airs, &block, &config, &proved, inert, true)
+        .expect("the mutant without the local balance accepts the false tuple");
 }
 
 /// A receiver of a local bus that reads committed columns (the verifier
@@ -840,15 +825,8 @@ fn a_dynamic_local_receiver_is_refused_by_the_static_check() {
         local_receivers: false,
         ..VerifierChecks::ALL
     };
-    verify(
-        &airs,
-        &block,
-        &config,
-        &proved,
-        inert,
-        Some(&digests(&airs, &block, true)),
-    )
-    .expect("the mutant without the static check accepts the false tuple");
+    verify(&airs, &block, &config, &proved, inert, true)
+        .expect("the mutant without the static check accepts the false tuple");
 }
 
 /// A RECV whose fixed column is wrong where a false tuple is received:
@@ -865,15 +843,8 @@ fn a_wrong_fixed_column_is_refused_by_the_preprocessed_check() {
         preprocessed: false,
         ..VerifierChecks::ALL
     };
-    verify(
-        &airs,
-        &block,
-        &config,
-        &proved,
-        inert,
-        Some(&digests(&airs, &block, true)),
-    )
-    .expect("the mutant without the preprocessed check accepts the wrong column");
+    verify(&airs, &block, &config, &proved, inert, true)
+        .expect("the mutant without the preprocessed check accepts the wrong column");
 }
 
 /// The coordinates of `x` over the base field.
@@ -965,7 +936,7 @@ fn local_challenges_drawn_before_the_roots_let_a_prover_fix_its_counts() {
     let blind = LocalBinding {
         roots: false,
         answers: false,
-        digests: true,
+        ..LocalBinding::ALL
     };
     // The mutant's challenges need nothing committed.
     let layout = &stacks(&block, &config)[1];
@@ -1013,7 +984,7 @@ fn local_challenges_drawn_before_the_roots_let_a_prover_fix_its_counts() {
         local_binding: blind,
         ..VerifierChecks::ALL
     };
-    verify(&airs, &block, &config, &forged, checks, Some(&digests))
+    verify(&airs, &block, &config, &forged, checks, true)
         .expect("the mutant binding accepts the forgery");
     assert!(verify_local(&airs, &block, &config, &forged).is_err());
     let honest_proof = prove(&airs, &block, &config, Some(local(&airs, &block)), honest()).unwrap();
@@ -1037,10 +1008,12 @@ fn as_constant(x: FE) -> i64 {
 }
 
 /// A statement constant a local lookup reads, left out of the digests (the
-/// mutant, on both sides): the prover sees `(z_g, α_g)`, then picks the three
-/// constants that balance a false tuple. The mutant accepts; the real
-/// digests bind the constants, so the same proof — and the same block
-/// proved under them — is refused.
+/// mutant, on both sides: the prover handed the blind digests, the verifier
+/// computing its own without constants): the prover sees `(z_g, α_g)`, then
+/// picks the three constants that balance a false tuple. The mutant accepts;
+/// the verifier's own digests, from its statements, bind the constants, so
+/// the same proof — and the same block proved under them — is refused. No
+/// caller can hand the verifier the blind digests: it takes none.
 #[test]
 fn a_constant_chosen_after_the_local_challenges_is_refused_by_the_digests() {
     let config = production();
@@ -1106,16 +1079,19 @@ fn a_constant_chosen_after_the_local_challenges_is_refused_by_the_digests() {
         honest(),
     )
     .unwrap();
-    verify(
-        &chosen,
-        &block,
-        &config,
-        &forged,
-        VerifierChecks::ALL,
-        Some(&blind),
-    )
-    .expect("the mutant digests accept the chosen constants");
-    assert!(verify_local(&chosen, &block, &config, &forged).is_err());
+    let blind_checks = VerifierChecks {
+        local_binding: LocalBinding {
+            constants: false,
+            ..LocalBinding::ALL
+        },
+        ..VerifierChecks::ALL
+    };
+    verify(&chosen, &block, &config, &forged, blind_checks, true)
+        .expect("the mutant digests accept the chosen constants");
+    assert!(
+        verify(&chosen, &block, &config, &forged, VerifierChecks::ALL, true).is_err(),
+        "the verifier's own digests refuse the chosen constants"
+    );
     let bound = prove(
         &chosen,
         &block,
@@ -1128,6 +1104,28 @@ fn a_constant_chosen_after_the_local_challenges_is_refused_by_the_digests() {
         verify_local(&chosen, &block, &config, &bound),
         Err(MlError::LocalImbalance { group: 1 })
     );
+}
+
+/// A prover that absorbs all-zero digests for every table (as a caller
+/// that wrote zeros for a local group would have handed the verifier) is
+/// refused: the verifier's digests are its statements', whatever the
+/// prover absorbed, so a local group's transcript never runs on zeros.
+#[test]
+fn zero_digests_for_a_local_group_are_refused() {
+    let airs = Airs::new(None);
+    let block = Block::honest();
+    let config = production();
+    let zeros = BlockLocal {
+        buses: BUSES.to_vec(),
+        digests: vec![[0u8; 32]; KINDS.len()],
+    };
+    let proved = prove(&airs, &block, &config, Some(zeros), honest()).unwrap();
+    assert!(
+        verify_local(&airs, &block, &config, &proved).is_err(),
+        "zero digests for a local group are refused"
+    );
+    let honest_proof = prove(&airs, &block, &config, Some(local(&airs, &block)), honest()).unwrap();
+    verify_local(&airs, &block, &config, &honest_proof).expect("the honest digests verify");
 }
 
 /// A forged local output that brings the group's local sum to zero, its
@@ -1184,15 +1182,8 @@ fn local_forgeries_are_refused_under_the_two_layer_ladder() {
         local_balance: false,
         ..VerifierChecks::ALL
     };
-    verify(
-        &airs,
-        &block,
-        &config,
-        &proved,
-        inert,
-        Some(&digests(&airs, &block, true)),
-    )
-    .expect("the mutant without the local balance accepts the false tuple");
+    verify(&airs, &block, &config, &proved, inert, true)
+        .expect("the mutant without the local balance accepts the false tuple");
     let forged = prove(
         &airs,
         &block,
@@ -1271,12 +1262,12 @@ fn local_and_todays_proofs_are_refused_by_the_other_format() {
             &config,
             &local_proof,
             VerifierChecks::ALL,
-            None
+            false
         )
         .is_err()
     );
     let today = prove(&airs, &block, &config, None, honest()).unwrap();
-    verify(&airs, &block, &config, &today, VerifierChecks::ALL, None).expect("today verifies");
+    verify(&airs, &block, &config, &today, VerifierChecks::ALL, false).expect("today verifies");
     assert_eq!(
         verify_local(&airs, &block, &config, &today),
         Err(MlError::ArgueFormatMismatch),
@@ -1370,17 +1361,7 @@ fn each_groups_fork_absorbs_its_local_state_first() {
         local_state: false,
         ..VerifierChecks::ALL
     };
-    assert!(
-        verify(
-            &airs,
-            &block,
-            &config,
-            &proved,
-            skipped,
-            Some(&digests(&airs, &block, true)),
-        )
-        .is_err()
-    );
+    assert!(verify(&airs, &block, &config, &proved, skipped, true,).is_err());
 }
 
 /// A group's local receiver counting another group's sends: group 1's RECV
@@ -1407,13 +1388,6 @@ fn a_local_lookup_received_in_another_group_is_refused() {
         local_balance: false,
         ..VerifierChecks::ALL
     };
-    verify(
-        &airs,
-        &block,
-        &config,
-        &proved,
-        group_one_off,
-        Some(&digests(&airs, &block, true)),
-    )
-    .expect("the sum over the block balances: only each group's own balance refuses it");
+    verify(&airs, &block, &config, &proved, group_one_off, true)
+        .expect("the sum over the block balances: only each group's own balance refuses it");
 }

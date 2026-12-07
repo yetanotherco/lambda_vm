@@ -471,6 +471,12 @@ pub struct LocalBinding {
     pub answers: bool,
     /// The label and every table's digest.
     pub digests: bool,
+    /// Every interaction's constants inside each table's digest, as the
+    /// verifier computes it (`multilinear_block::statement_digests`). The
+    /// prover's digests are the ones it is handed or computes
+    /// (`multilinear_block::table_digest_of`); this switch is read by the
+    /// verifier only.
+    pub constants: bool,
 }
 
 impl LocalBinding {
@@ -478,6 +484,7 @@ impl LocalBinding {
         roots: true,
         answers: true,
         digests: true,
+        constants: true,
     };
 }
 

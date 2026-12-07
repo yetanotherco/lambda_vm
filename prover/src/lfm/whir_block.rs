@@ -403,7 +403,8 @@ fn local_share_inverse(knob: bool) -> bool {
 /// (`tables::local_bytes::LOCAL_BUSES`) and every table's digest
 /// (`stark::multilinear_block::table_digest`), in the proof's table order —
 /// computed by the deriver from its own AIRs at the stated heights
-/// (`block_whir::local_digests`, the host verifier's function), never read
+/// (`block_whir::local_digests`; the host verifier computes the same words
+/// from its statements, `multilinear_block::statement_digests`), never read
 /// from a proof. A leaf absorbs them as program constants, as it does the
 /// commit-time prefix.
 struct PlanLocal {
@@ -2077,7 +2078,7 @@ fn class_key(
 }
 
 /// The plan's local lookups over `frame` and the statement's `groups`
-/// ([`PlanLocal`]): every table's digest by the host verifier's function,
+/// ([`PlanLocal`]): every table's digest (`block_whir::local_digests`),
 /// under the base's transcript hash. The static receiver check is the
 /// group's ([`Shapes::check_local_receivers`], over every group once the
 /// plan's routes exist).

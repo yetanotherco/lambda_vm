@@ -1123,12 +1123,12 @@ where
 }
 
 /// Local lookups on the verifier's side ([`block_verify_with`]): the
-/// format's local buses and every table's digest — both the verifier's own
-/// — and the proof's local argues, one a group (empty for a group with no
-/// local interaction).
+/// format's local buses — the verifier's own — and the proof's local argues,
+/// one a group (empty for a group with no local interaction). The tables'
+/// digests are not an input: the verifier computes each from the statement
+/// it checks the table against ([`statement_digests`]).
 pub struct BlockLocalCheck<'a, E: IsField> {
     pub buses: &'a [u64],
-    pub digests: &'a [[u8; 32]],
     pub argues: &'a [LocalArgue<E>],
 }
 
@@ -1141,6 +1141,35 @@ impl<E: IsField> Clone for BlockLocalCheck<'_, E> {
 }
 
 impl<E: IsField> Copy for BlockLocalCheck<'_, E> {}
+
+/// Each statement's table digest ([`table_digest`]), from the statement alone:
+/// its height, its committed width (`slot_of`), the preprocessed count it is
+/// checked under and its interactions. What the block verifier absorbs into
+/// a local group's transcript, so the definitions the group's local lookups
+/// read are the ones it verifies, whoever calls it. `constants` is
+/// [`LocalBinding::constants`]: true but in the test that drops them.
+pub fn statement_digests<F, E, T>(
+    statements: &[TableStatement<'_, F, E>],
+    constants: bool,
+) -> Vec<[u8; 32]>
+where
+    F: IsFFTField + IsPrimeField,
+    E: IsField + 'static,
+    T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default,
+{
+    statements
+        .iter()
+        .map(|statement| {
+            table_digest_with::<E, T>(
+                statement.num_vars,
+                statement.slot_of.len(),
+                statement.num_preprocessed,
+                statement.interactions,
+                constants,
+            )
+        })
+        .collect()
+}
 
 /// Whether a group argues local lookups: any of its tables has an interaction
 /// on a local bus. One function for both sides, of the statements alone.
@@ -7328,15 +7357,16 @@ where
 /// them.
 ///
 /// `local` is the verifier's own local-lookups format ([`BlockLocalCheck`]: its
-/// local buses and every table's digest) with the proof's local argues, or
-/// `None` for today's format. Under it, before anything else every receiver
-/// on a local bus must read verifier-fixed columns only
-/// ([`batched::check_local_receivers`]); then each group with a local
-/// interaction rebuilds its local transcript ([`local_challenges`]), checks
-/// its local argue and local balance ([`batched::verify_local`]), absorbs the
-/// local state into its fork, and argues its global class with the local
-/// pairs ([`batched::verify_argue_classed`]); a group with none carries an
-/// empty local argue and argues as today.
+/// local buses) with the proof's local argues, or `None` for today's format.
+/// Under it, before anything else every receiver on a local bus must read
+/// verifier-fixed columns only ([`batched::check_local_receivers`]); then each
+/// group with a local interaction computes its tables' digests from its
+/// statements ([`statement_digests`]), rebuilds its local transcript
+/// ([`local_challenges`]), checks its local argue and local balance
+/// ([`batched::verify_local`]), absorbs the local state into its fork, and
+/// argues its global class with the local pairs
+/// ([`batched::verify_argue_classed`]); a group with none carries an empty
+/// local argue and argues as today.
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 pub fn block_verify_with<F, E, T, H>(
@@ -7430,17 +7460,11 @@ where
     if proof.tables.len() != table_proofs || argues.len() != group_argues {
         return Err(MlError::ArgueFormatMismatch);
     }
-    // Local lookups: the batched argue only, one local argue a group, a
-    // digest a table, and every local receiver a fixed table.
+    // Local lookups: the batched argue only, one local argue a group, and
+    // every local receiver a fixed table.
     if let Some(local) = &local {
         if config.format.argue == ArgueFormat::PerTable || local.argues.len() != sizes.len() {
             return Err(MlError::ArgueFormatMismatch);
-        }
-        if local.digests.len() != statements.len() {
-            return Err(MlError::QueryCountMismatch {
-                expected: statements.len(),
-                got: local.digests.len(),
-            });
         }
         if checks.local_receivers {
             batched::check_local_receivers(statements, local.buses)?;
@@ -7559,7 +7583,16 @@ where
             opening,
             prepared: prepared_at.map(|k| &prepared_openings[k]),
         };
-        let local = local.map(|l| (l.buses, &l.digests[statement_at..statement_at + size]));
+        // A local group's digests, the verifier's own: from the statements
+        // it checks the group's tables against, never an input.
+        let group_statements = &statements[statement_at..statement_at + size];
+        let digests = match &local {
+            Some(l) if group_is_local(group_statements, l.buses) => {
+                statement_digests::<F, E, T>(group_statements, checks.local_binding.constants)
+            }
+            _ => Vec::new(),
+        };
+        let local = local.map(|l| (l.buses, &digests[..]));
         balance += verify_opened_group::<F, E, T, H>(
             opened,
             &statements[statement_at..statement_at + size],

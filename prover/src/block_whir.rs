@@ -5421,9 +5421,11 @@ fn local_counts_under(
 /// Each table's digest ([`multilinear_block::table_digest`]) in the block's
 /// table order (`groups` concatenated), for the groups that hold a local
 /// sender; every other table's is never read and stays zero. `air_of(i)` is
-/// table `i`'s AIR, `shapes[i]` its `(width, height in variables)`. One
-/// function for both sides: the preprocessed count is the AIR's, which the
-/// prover and the verifier share.
+/// table `i`'s AIR, `shapes[i]` its `(width, height in variables)`. The
+/// preprocessed count is the AIR's. Read by the prover's check of its own
+/// digests, the cluster coordinator and the recursion's plan; the host
+/// verifier computes each local group's digests from its own statements
+/// ([`multilinear_block::statement_digests`]), which carry the same words.
 pub(crate) fn local_digests<'r, T>(
     groups: &[Vec<u32>],
     shapes: &[(usize, usize)],
@@ -10931,9 +10933,9 @@ fn prove_streamed_on_host<'a>(
         stamps.phase_b_sched = phase_b_sched;
         let readbacks_before = multilinear::gpu::background_readbacks();
         // Under local lookups: the digests phase A absorbed, each from its
-        // table's own layout, must be the ones the verifier takes from its
-        // AIRs ([`local_digests`]); a difference is the prover's error here,
-        // not a proof the verifier refuses.
+        // table's own layout, must be the AIRs' ([`local_digests`], the words
+        // the verifier computes from its statements); a difference is the
+        // prover's error here, not a proof the verifier refuses.
         if format.local_lookups() {
             let refs = run_airs
                 .get()
