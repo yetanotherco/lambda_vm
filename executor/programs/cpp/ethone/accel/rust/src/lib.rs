@@ -139,8 +139,8 @@ pub unsafe extern "C" fn zkvm_keccak256(data: *const u8, len: usize, output: *mu
     unsafe { lambda_accel_keccak256(data, len, output) }
 }
 
-/// The same; the out-of-line path of the header's opt-in inline
-/// `zkvm_keccak256` (`LAMBDA_ACCEL_KECCAK_DIRECT`).
+/// The same; the out-of-line path of the header's inline `zkvm_keccak256`
+/// (the default unless `LAMBDA_ACCEL_KECCAK_CACHED`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lambda_accel_keccak256(
     data: *const u8,

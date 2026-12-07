@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Builds out/liblambda_accel.a (the C ABI of include/zkvm_accelerators.h,
 # zkvm_evm.h and zkvm_u256_le.h for the C++ guest) and its known-answer tests:
-# out/selftest.elf (everything but JUMPDEST), out/selftest_direct.elf (the same with
-# LAMBDA_ACCEL_KECCAK_DIRECT) and out/selftest_jumpdest.elf (needs an executor with
+# out/selftest.elf (everything but JUMPDEST), out/selftest_cached.elf (the same with
+# LAMBDA_ACCEL_KECCAK_CACHED) and out/selftest_jumpdest.elf (needs an executor with
 # ECALL -23). Run each with `cli execute`; exit code 0 = pass.
 #
 # Needs: rustup's nightly-2026-02-01 (the Rust guests' toolchain), clang-18
@@ -39,11 +39,11 @@ CFLAGS=(--target=riscv64 -march=rv64im -mabi=lp64 -mcmodel=medany -mno-relax -O2
     -ffreestanding -fno-builtin -fno-strict-aliasing -nostdlib -Wall -Wextra -Werror
     -I "$HERE/include" -I "$SYSROOT/include")
 "$CLANG" "${CFLAGS[@]}" -c "$HERE/selftest/runtime.c" -o "$OUT/runtime.o"
-# selftest_direct: selftest.c with the header's inline Keccak-256 call.
-for t in selftest selftest_jumpdest selftest_direct; do
+# selftest_cached: selftest.c with the cached Keccak-256 path.
+for t in selftest selftest_jumpdest selftest_cached; do
     src=$t; extra=()
-    if [ "$t" = selftest_direct ]; then src=selftest; extra=(-DLAMBDA_ACCEL_KECCAK_DIRECT); fi
+    if [ "$t" = selftest_cached ]; then src=selftest; extra=(-DLAMBDA_ACCEL_KECCAK_CACHED); fi
     "$CLANG" "${CFLAGS[@]}" "${extra[@]}" -I "$HERE/selftest" -c "$HERE/selftest/$src.c" -o "$OUT/$t.o"
     "$LLD" -static --gc-sections -e _start -o "$OUT/$t.elf" "$OUT/$t.o" "$OUT/runtime.o" "$OUT/liblambda_accel.a"
 done
-echo "built $OUT/liblambda_accel.a $OUT/selftest.elf $OUT/selftest_jumpdest.elf $OUT/selftest_direct.elf"
+echo "built $OUT/liblambda_accel.a $OUT/selftest.elf $OUT/selftest_jumpdest.elf $OUT/selftest_cached.elf"

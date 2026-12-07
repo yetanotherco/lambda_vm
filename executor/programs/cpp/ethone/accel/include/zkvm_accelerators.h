@@ -105,11 +105,13 @@ typedef zkvm_bytes_32 zkvm_kzg_field_element;
 /* Keccak-256 through the Rust guest's provider: a cache of repeated 20-, 32- and
  * 64-byte inputs and the empty input, then one Keccak-256 call (ECALL -5). */
 zkvm_status lambda_accel_keccak256(const uint8_t* data, size_t len, zkvm_keccak256_hash* output);
-#if defined(LAMBDA_ACCEL_KECCAK_DIRECT) && defined(__riscv)
-/* Opt-in (define LAMBDA_ACCEL_KECCAK_DIRECT): the Keccak-256 call inline, no
- * cache and no Rust call. The VM refuses operands whose 136-byte block windows
- * or 32-byte digest cross a 2^32 boundary of the low address word; those take
- * lambda_accel_keccak256, which hashes heap copies. */
+#if !defined(LAMBDA_ACCEL_KECCAK_CACHED) && defined(__riscv)
+/* The Keccak-256 call inline, no cache and no Rust call: on the 15 bench blocks
+ * 2 % fewer cycles and 1.8 M fewer DMA rows than the cached path, and no slower
+ * to prove. Define LAMBDA_ACCEL_KECCAK_CACHED for the cached path everywhere.
+ * The VM refuses operands whose 136-byte block windows or 32-byte digest cross
+ * a 2^32 boundary of the low address word; those take lambda_accel_keccak256,
+ * which hashes heap copies. */
 static inline zkvm_status zkvm_keccak256(const uint8_t* data, size_t len,
                                          zkvm_keccak256_hash* output) {
     const uint64_t top = 1ull << 32;
