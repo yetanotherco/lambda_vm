@@ -10,7 +10,7 @@ against the spec's
 The model derives sigma0/sigma1 from the bit columns using the expressions
 checked by lemma_sigma.py (kinds 0 and 1).
 
-COLUMN-ROLE MAP (sha256_schedule.rs:40-54)
+COLUMN-ROLE MAP (sha256_schedule.rs:46-60)
   TS     0..2   timestamp
   INDEX  2      i, keys the four ShaM sends at i-2, i-7, i-15, i-16
   AMOUNT 3      how many rounds and later schedule rows read w[i]; the receive's multiplicity

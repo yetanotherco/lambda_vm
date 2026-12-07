@@ -86,10 +86,10 @@ Every lifted width and the constraint that backs it:
 
 | value | width | backed by |
 |---|---|---|
-| `A[i]`, `E_[i]`, `B15[i]`, `B2[i]` | 1 bit | `check_bits` (`sha256_round.rs:202-204`, `sha256_schedule.rs:169-171`) |
+| `A[i]`, `E_[i]`, `B15[i]`, `B2[i]` | 1 bit | `check_bits` (`sha256_round.rs:202-204`, `sha256_schedule.rs:175-177`) |
 | `B,C,FF,G[j]` and the BYTE_ALU outputs | 8 bits | the BYTE_ALU contract: the table has only byte rows |
-| `OUT_A/E` halves, schedule `OUT` halves | 16 bits | `IsHalfword` (`sha256_round.rs:149-153`, `sha256_schedule.rs:109-111`) |
-| `CARRY_A/E`, schedule `CARRY` | 8 bits | `AreBytes` (`sha256_round.rs:154`, `sha256_schedule.rs:112-116`) |
+| `OUT_A/E` halves, schedule `OUT` halves | 16 bits | `IsHalfword` (`sha256_round.rs:149-153`, `sha256_schedule.rs:115-117`) |
+| `CARRY_A/E`, schedule `CARRY` | 8 bits | `AreBytes` (`sha256_round.rs:154`, `sha256_schedule.rs:118-122`) |
 | `d`, `h` | 32 bits | **not pinned locally** — the ShaRound bus carries them from the previous row's range-checked halves |
 
 **The bit columns are modeled as 8-bit vectors with an explicit `ULE(v, 1)`,
