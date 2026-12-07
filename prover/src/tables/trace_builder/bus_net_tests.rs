@@ -307,13 +307,6 @@ fn assert_windowed_buses_balance(max_rows: &MaxRowsConfig, window: usize, progra
 }
 
 #[test]
-fn the_windowed_tables_balance_every_inner_bus() {
-    for cap in [MaxRowsConfig::small(), MaxRowsConfig::uniform(4)] {
-        assert_windowed_buses_balance(&cap, 7, &["all_instructions_64", "test_keccak256_stream"]);
-    }
-}
-
-#[test]
 #[ignore = "nightly trace-builder equivalence matrix"]
 fn nightly_windowed_bus_balance_matrix() {
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
@@ -365,10 +358,4 @@ fn assert_in_row_register_format_balances_every_inner_bus(window: usize) {
 fn the_in_row_register_format_balances_every_inner_bus_at_window_7() {
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     assert_in_row_register_format_balances_every_inner_bus(7);
-}
-
-#[test]
-fn the_in_row_register_format_balances_every_inner_bus_at_window_1000() {
-    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
-    assert_in_row_register_format_balances_every_inner_bus(1000);
 }

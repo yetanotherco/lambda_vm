@@ -2491,12 +2491,10 @@ fn keccak_w_bounds(rows: usize) -> Vec<usize> {
 /// builds the same tables.
 #[cfg(test)]
 pub(crate) mod keccak_w_split_test {
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
 
     static MODE: AtomicU8 = AtomicU8::new(0);
     static MIN_ROWS: AtomicUsize = AtomicUsize::new(0);
-    static HELD: Mutex<()> = Mutex::new(());
 
     pub(super) fn on() -> Option<bool> {
         match MODE.load(Relaxed) {
@@ -2509,17 +2507,6 @@ pub(crate) mod keccak_w_split_test {
     pub(super) fn min_rows() -> Option<usize> {
         let n = MIN_ROWS.load(Relaxed);
         (n > 0).then_some(n)
-    }
-
-    /// `f` with the split `on` and parts of at least `min_rows` rows.
-    pub(crate) fn with<T>(on: bool, min_rows: usize, f: impl FnOnce() -> T) -> T {
-        let _held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-        MODE.store(if on { 2 } else { 1 }, Relaxed);
-        MIN_ROWS.store(min_rows, Relaxed);
-        let out = f();
-        MODE.store(0, Relaxed);
-        MIN_ROWS.store(0, Relaxed);
-        out
     }
 }
 

@@ -55,34 +55,6 @@ fn the_card_pad_knob_reads_mib_and_refuses_nonsense() {
     assert!(parse_card_pad(Some("-1")).is_err());
 }
 
-/// A prove over retired prepared stacks opens each group alone (its revive
-/// gets the room the next group's argue would hold beside it) and uploads no
-/// group's columns beside another's commit or argue; over held or host stacks
-/// the groups open beside the next argue and the next columns go up beside. The bytes are the same
-/// (the place tests above, and the stark block's retired-stacks test under
-/// both overlaps).
-#[test]
-fn a_retired_build_opens_each_group_alone() {
-    use stark::multilinear_block::PhaseBOverlap;
-    let program = super::b3l_wlfm_tests::honest();
-    for (place, want) in [
-        (StackPlace::Card, PhaseBOverlap::On),
-        (StackPlace::Host, PhaseBOverlap::On),
-        (StackPlace::CardRetired, PhaseBOverlap::Off),
-    ] {
-        let build = placed(&program, HasherKind::Poseidon1W16, place);
-        assert!(
-            build.phase_b_overlap() == want,
-            "{place:?}: phase B's overlap"
-        );
-        assert_eq!(
-            build.uploads_beside(),
-            want == PhaseBOverlap::On,
-            "{place:?}: the next group's columns beside a commit and an argue"
-        );
-    }
-}
-
 /// The levels' card budget knob: unset or empty is the default 85 % of the
 /// card, a whole percent from 50 to 95 is that share, anything else is
 /// refused.
@@ -249,8 +221,6 @@ fn the_narrow_commit_knob_is_named_and_on_by_default() {
     assert_eq!(narrow_commit_mode_word(Some("3")), NARROW_COMMIT_DEFAULT);
     assert_eq!(narrow_commit_mode_word(None), NARROW_COMMIT_DEFAULT);
 }
-
-mod narrow_commit_moves_no_bytes {}
 
 /// The levels' phase-B plan steps are on by default; a test's override is
 /// this thread's and `None` restores the default.

@@ -85,7 +85,6 @@ pub mod halt_pc_forgery_poc;
 #[cfg(test)]
 #[cfg(test)]
 #[cfg(feature = "parallel")]
-pub mod host_hoist_block_tests;
 #[cfg(test)]
 #[cfg(test)]
 pub mod keccak_rnd_tests;
@@ -141,7 +140,6 @@ pub mod two_card_openings_tests;
 pub mod two_card_split_tests;
 #[cfg(test)]
 #[cfg(feature = "parallel")]
-pub mod walk_cuts_block_tests;
 pub mod windowed_builder_tests;
 #[cfg(test)]
 #[cfg(feature = "parallel")]

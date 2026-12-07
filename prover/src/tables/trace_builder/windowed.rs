@@ -1238,15 +1238,6 @@ impl<'a> WindowedTraceBuilder<'a> {
         self
     }
 
-    /// [`Self::lt_merge`] with a test's fault: the per-row lookups of LT's
-    /// tables counted from the map's rows ([`StreamSkip::lt_merge_count_fault`]).
-    #[cfg(test)]
-    pub(crate) fn lt_merge_count_fault(mut self) -> Self {
-        self.emitted.lt_merge = true;
-        self.emitted.lt_merge_count_fault = true;
-        self
-    }
-
     /// A test's fault: the first bn254 call's result moved in the lists the
     /// finish builds from ([`StreamSkip::bn254_result_fault`]).
     #[cfg(test)]

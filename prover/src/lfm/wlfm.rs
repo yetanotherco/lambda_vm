@@ -1672,16 +1672,6 @@ impl WlfmBuild {
         &self.chip_prefixes
     }
 
-    /// Phase B's overlap a streamed prove of this build takes.
-    pub(crate) fn phase_b_overlap(&self) -> multilinear_block::PhaseBOverlap {
-        phase_b_overlap(&self.stacks)
-    }
-
-    /// Whether a streamed prove of this build puts the next group's columns
-    /// on the card beside a group's commit (phase A) and its argue (phase B).
-    pub(crate) fn uploads_beside(&self) -> bool {
-        uploads_beside(&self.stacks)
-    }
 }
 
 impl WlfmBuild {

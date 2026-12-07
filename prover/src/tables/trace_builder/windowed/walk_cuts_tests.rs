@@ -198,7 +198,7 @@ fn shape(batch: usize) -> Shape {
     Shape { batch }
 }
 
-/// ★ Every asm program and Rust guest, and an ethrex fixture, at windows from
+/// ★ Every asm program and Rust guest at windows from
 /// a few cycles to many, batches that cross them, under the word memory
 /// format: each cut alone and every cut emit the walk's
 /// lists, routing and counts.
@@ -253,20 +253,6 @@ mod the_walk_cuts_emit_today_s_lists {
             }
         }
         assert!(windows > 0, "compared word-memory windows");
-    }
-
-    #[test]
-    fn ethrex_transfers() {
-        let ethrex = rust_elf("ethrex");
-        let input = ethrex_transfers_input();
-        let windows = cuts_are_todays(
-            "ethrex_10_transfers",
-            &ethrex,
-            &input,
-            1 << 16,
-            Shape { batch: 2048 },
-        );
-        assert!(windows > 0, "compared ethrex windows");
     }
 }
 

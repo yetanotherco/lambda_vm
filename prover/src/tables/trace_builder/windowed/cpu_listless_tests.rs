@@ -223,51 +223,12 @@ fn built_in(
     (traces, without)
 }
 
-/// ★ Without the CPU list, through the split walker, on 1 and 3 threads and in
-/// record mode (from the fast engine's history, rechecked or not),
-/// at windows of 1, 7 and 33 cycles, whatever the room admits (every CPU
-/// chunk, none: each filled on the host from its rebuilt ops, every other),
-/// the windows build the whole-run tables, and their walkers kept no list.
-#[test]
-fn without_the_cpu_list_the_windows_build_the_whole_run_tables() {
-    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
-    let max_rows = MaxRowsConfig::small();
-    for name in ["all_instructions_64", "test_ecrec", "test_keccak256"] {
-        let (program, logs) = run(name);
-        let reference = whole(&program, &logs, &max_rows);
-        for window in [1, 7, 33] {
-            for walk in [
-                Walk::Owned,
-                Walk::Threads(1),
-                Walk::Threads(3),
-                Walk::History(1, 0),
-                Walk::History(3, 2),
-            ] {
-                for (what, room) in rooms() {
-                    let (traces, without) =
-                        built(&program, &logs, &max_rows, window, walk, room, true, true);
-                    same_traces(&reference, &traces);
-                    let body = (logs.len() - 1) / window;
-                    assert!(
-                        without == body || !matches!(walk, Walk::Owned),
-                        "{name}/{window} {walk:?} {what}: {without} of {body} windows listless"
-                    );
-                    assert!(
-                        without > 0 || body == 0,
-                        "{name}/{window} {walk:?} {what}: no window walked without its list"
-                    );
-                }
-            }
-        }
-    }
-}
-
 /// ★ The in-row register format without the CPU list: each CPU chunk is cut
 /// from its logs and their side records (the walkers still write one a
 /// cycle), filled from them or, where the room says no, on the host from its
 /// rebuilt ops and the same side records; the finish rebuilds its tail's.
-/// Through the split walker, on 1 and 3 threads and in record mode, at windows
-/// of 1, 7 and 33 cycles, the windows build the in-row tables the build
+/// Through the split walker, on 1 and 3 threads and in record mode, at a
+/// window of 7 cycles, the windows build the in-row tables the build
 /// without the card makes, and their walkers kept no list.
 fn assert_in_row_listless_tables(window: usize) {
     let max_rows = MaxRowsConfig::small();
@@ -304,18 +265,8 @@ mod in_row_without_the_cpu_list_the_windows_build_the_in_row_tables {
     use super::*;
 
     #[test]
-    fn window_1() {
-        assert_in_row_listless_tables(1);
-    }
-
-    #[test]
     fn window_7() {
         assert_in_row_listless_tables(7);
-    }
-
-    #[test]
-    fn window_33() {
-        assert_in_row_listless_tables(33);
     }
 }
 

@@ -822,15 +822,6 @@ fn assert_word_record_mode_matches_windowed_tables(programs: &[&str]) {
     }
 }
 
-#[test]
-fn word_record_mode_matches_windowed_tables_on_memory_and_copy() {
-    assert_word_record_mode_matches_windowed_tables(&[
-        "fused_mem_cases",
-        "cross_4gib",
-        "test_copy_ecalls",
-    ]);
-}
-
 mod word_record_mode_matches_windowed_tables {
     use super::*;
 

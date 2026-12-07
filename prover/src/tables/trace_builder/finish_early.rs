@@ -118,12 +118,6 @@ pub(crate) fn note_bitwise_tail() {
     BITWISE_TAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// [`BITWISE_TAILS`].
-#[cfg(test)]
-pub(crate) fn bitwise_tails() -> usize {
-    BITWISE_TAILS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// Finishes that added ECDAS's lookups counted beside the ECREC witnesses
 /// (`ecdas-count`) since the process began, under a [`FinishEarly::counted`]
 /// value: a test's proof the part ran.
