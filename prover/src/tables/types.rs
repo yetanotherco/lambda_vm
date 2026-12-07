@@ -959,8 +959,8 @@ impl ShrunkDecode {
                 d.read_register1 = true;
                 d.ecall = true;
             }
-            // FENCE and CSR are treated as no-ops (ADDI x0, x0, 0).
-            Instruction::Fence | Instruction::CSR { .. } => {
+            // FENCE and trap words are treated as no-ops (ADDI x0, x0, 0).
+            Instruction::Fence | Instruction::Trap { .. } => {
                 d.add = true;
             }
         }

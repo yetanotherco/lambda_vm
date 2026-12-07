@@ -1366,9 +1366,7 @@ fn every_instruction() -> Vec<(
     &'static str,
     executor::vm::instruction::decoding::Instruction,
 )> {
-    use executor::vm::instruction::decoding::{
-        ArithOp, Comparison, CsrOp, Instruction, LoadStoreWidth,
-    };
+    use executor::vm::instruction::decoding::{ArithOp, Comparison, Instruction, LoadStoreWidth};
     let ops = [
         ArithOp::Add,
         ArithOp::Sub,
@@ -1406,14 +1404,13 @@ fn every_instruction() -> Vec<(
         Comparison::LessThanUnsigned,
         Comparison::GreaterOrEqualUnsigned,
     ];
-    let csrs = [
-        CsrOp::CSRRW,
-        CsrOp::CSRRS,
-        CsrOp::CSRRC,
-        CsrOp::CSRRWI,
-        CsrOp::CSRRSI,
-        CsrOp::CSRRCI,
-    ];
+    // SYSTEM's funct3 of the six CSR accesses: every one a trap word.
+    let csr_funct3 = [1u32, 2, 3, 5, 6, 7];
+    let trap = |word: u32| {
+        let parsed = Instruction::parse(word).expect("a SYSTEM word parses");
+        assert!(parsed.is_trap(), "{word:#010x} is a trap word");
+        ("TRAP", parsed)
+    };
     let mut all = Vec::new();
     for a in 0..32u32 {
         for b in [0u32, 1, 5, 17, 31] {
@@ -1566,25 +1563,9 @@ fn every_instruction() -> Vec<(
                     },
                 ));
             }
-            for op in csrs {
-                all.push((
-                    "CSR",
-                    Instruction::CSR {
-                        csr: 0x300,
-                        src: a,
-                        dst: b,
-                        op,
-                    },
-                ));
-                all.push((
-                    "CSR",
-                    Instruction::CSR {
-                        csr: 0x300,
-                        src: b,
-                        dst: a,
-                        op,
-                    },
-                ));
+            for f3 in csr_funct3 {
+                all.push(trap(0x300 << 20 | a << 15 | f3 << 12 | b << 7 | 0x73));
+                all.push(trap(0xC00 << 20 | b << 15 | f3 << 12 | a << 7 | 0x73));
             }
         }
         all.push((
@@ -1603,6 +1584,10 @@ fn every_instruction() -> Vec<(
         ));
     }
     all.push(("ECALL", Instruction::EcallEbreak));
+    // EBREAK, WFI, MRET: SYSTEM words with funct3 = 0 other than ECALL.
+    for word in [0x0010_0073, 0x1050_0073, 0x3020_0073] {
+        all.push(trap(word));
+    }
     all.push(("FENCE", Instruction::Fence));
     all
 }

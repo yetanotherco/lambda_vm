@@ -14,6 +14,11 @@ const ET_EXEC: u16 = 2;
 const PT_LOAD: u32 = 1;
 const PF_X: u32 = 0x1;
 const MAX_PROGRAM_HEADERS: usize = 256;
+/// The most memory a program's PT_LOAD segments ask for, summed over them
+/// (`p_memsz`): 256 MiB, about 100 times the largest guest's (ethrex asks for
+/// 2.4 MiB), where a few crafted header bytes could otherwise make the loader
+/// build a word for each of terabytes.
+pub const MAX_LOADED_BYTES: u64 = 1 << 28;
 const EXECUTABLE_HEADER_SIZE: usize = 64; // 64-bit ELF header is 64 bytes
 const PROGRAM_HEADER_SIZE: usize = 56; // 64-bit program header is 56 bytes
 const ELF_64_BIT: u8 = 2;
@@ -86,21 +91,23 @@ impl ElfProgram {
     }
 
     fn parse_phdrs(input: &[u8], ehdr: &ExecutableHeader) -> Result<Vec<ProgramHeader>, ElfError> {
-        let mut phdrs = Vec::new();
-        let phoff = ehdr.e_phoff as usize;
+        let phoff = usize::try_from(ehdr.e_phoff).map_err(|_| ElfError::InvalidOffset)?;
         let phentsize = ehdr.e_phentsize as usize;
         let phnum = ehdr.e_phnum as usize;
+        if phnum > MAX_PROGRAM_HEADERS {
+            return Err(ElfError::TooManyProgramHeaders);
+        }
+        let mut phdrs = Vec::with_capacity(phnum);
         for i in 0..phnum {
             let offset = phoff
                 .checked_add(i.checked_mul(phentsize).ok_or(ElfError::InvalidProgram)?)
                 .ok_or(ElfError::InvalidProgram)?;
-            let phdr = ProgramHeader::parse(
-                &input[offset
-                    ..offset
-                        .checked_add(phentsize)
-                        .ok_or(ElfError::InvalidProgram)?],
-            )?;
-            phdrs.push(phdr);
+            let end = offset
+                .checked_add(phentsize)
+                .ok_or(ElfError::InvalidProgram)?;
+            // A header table past the end of the file is refused, not read.
+            let header = input.get(offset..end).ok_or(ElfError::InvalidOffset)?;
+            phdrs.push(ProgramHeader::parse(header)?);
         }
         Ok(phdrs)
     }
@@ -266,6 +273,8 @@ pub enum ElfError {
     ProgramHeaderSize,
     #[error("Invalid program")]
     InvalidProgram,
+    #[error("PT_LOAD segments ask for more than {MAX_LOADED_BYTES} bytes of memory in all")]
+    SegmentsTooLarge,
 }
 
 impl Elf {
@@ -278,19 +287,41 @@ impl Elf {
             return Err(ElfError::NotExecutable);
         }
         let entry_point: u64 = elf_program.ehdr.e_entry;
-        if !entry_point.is_multiple_of(WORD_SIZE) {
+        // Entry 0 is the halted state: such a program would end before its
+        // first instruction, without the halt call.
+        if !entry_point.is_multiple_of(WORD_SIZE) || entry_point == 0 {
             return Err(ElfError::InvalidEntryPoint);
         }
         let phdrs = elf_program.phdrs;
-        if phdrs.len() > MAX_PROGRAM_HEADERS {
-            return Err(ElfError::TooManyProgramHeaders);
+        let loads = || {
+            phdrs
+                .iter()
+                .filter(|program_header| program_header.p_type == PT_LOAD)
+        };
+        // Every segment's file bytes in the file, and the memory the segments
+        // ask for bounded before any is built: a few header bytes can ask for
+        // gigabytes of zeros (p_memsz) or reread the same file bytes in up to
+        // MAX_PROGRAM_HEADERS segments.
+        let mut loaded: u64 = 0;
+        for program_header in loads() {
+            let file_end = program_header
+                .p_offset
+                .checked_add(program_header.p_filesz)
+                .ok_or(ElfError::InvalidOffset)?;
+            if file_end > input.len() as u64 {
+                return Err(ElfError::InvalidOffset);
+            }
+            if program_header.p_filesz > program_header.p_memsz {
+                return Err(ElfError::InvalidProgram);
+            }
+            loaded = loaded
+                .checked_add(program_header.p_memsz)
+                .filter(|&total| total <= MAX_LOADED_BYTES)
+                .ok_or(ElfError::SegmentsTooLarge)?;
         }
         // Build segments from PT_LOAD headers
         let mut segments: Vec<Segment> = Vec::new();
-        for program_header in phdrs
-            .iter()
-            .filter(|program_header| program_header.p_type == PT_LOAD)
-        {
+        for program_header in loads() {
             if !program_header.p_vaddr.is_multiple_of(WORD_SIZE) {
                 return Err(ElfError::UnalignedVAddr);
             }
@@ -710,6 +741,88 @@ mod tests {
             Elf::load(&minimal_elf_with_segment(boundary, 4)),
             Err(ElfError::SegmentInPrivateInputRegion)
         ));
+    }
+
+    /// An ELF of `segments` PT_LOAD headers `(p_offset, p_filesz, p_memsz)`,
+    /// each at `0x10000`, executable, the file `body` bytes past the headers.
+    fn elf_with_loads(segments: &[(u64, u64, u64)], body: usize) -> Vec<u8> {
+        let mut buf = minimal_elf_with_segment(0x10000, 4);
+        buf.truncate(EXECUTABLE_HEADER_SIZE);
+        buf[56..58].copy_from_slice(&(segments.len() as u16).to_le_bytes()); // e_phnum
+        for &(offset, filesz, memsz) in segments {
+            let mut ph = vec![0u8; PROGRAM_HEADER_SIZE];
+            ph[0..4].copy_from_slice(&PT_LOAD.to_le_bytes());
+            ph[4..8].copy_from_slice(&PF_X.to_le_bytes());
+            ph[8..16].copy_from_slice(&offset.to_le_bytes());
+            ph[16..24].copy_from_slice(&0x10000u64.to_le_bytes());
+            ph[32..40].copy_from_slice(&filesz.to_le_bytes());
+            ph[40..48].copy_from_slice(&memsz.to_le_bytes());
+            buf.extend_from_slice(&ph);
+        }
+        buf.resize(buf.len() + body, 0x13);
+        buf
+    }
+
+    /// ★ A program-header table past the end of the file, or cut short in
+    /// it, is refused, never read (the loader sliced the file at the header
+    /// offset and panicked).
+    #[test]
+    fn a_header_table_outside_the_file_is_refused_not_read() {
+        let mut far = minimal_elf_with_segment(0x10000, 4);
+        far[32..40].copy_from_slice(&0xFFFF_FFFFu64.to_le_bytes()); // e_phoff
+        let cut = minimal_elf_with_segment(0x10000, 4)[..EXECUTABLE_HEADER_SIZE + 20].to_vec();
+        for (name, elf) in [("e_phoff past the file", far), ("cut in the header", cut)] {
+            let loaded = std::panic::catch_unwind(|| Elf::load(&elf).map(|_| ()));
+            assert!(
+                matches!(loaded, Ok(Err(_))),
+                "{name}: {:?}",
+                loaded.map_err(|_| "panicked")
+            );
+        }
+    }
+
+    /// ★ The memory a program's segments ask for is bounded before any is
+    /// built: a 120-byte file asking for ~4 GiB of zeros (the loader built a
+    /// word for each), and 256 segments that each fit the bound alone but not
+    /// together, are refused at once. A segment whose file bytes lie past
+    /// the file, or with more file bytes than memory, is refused too.
+    #[test]
+    fn the_memory_the_segments_ask_for_is_bounded() {
+        let start = std::time::Instant::now();
+        let zeros = minimal_elf_with_segment(0x10000, 0xFE00_0000);
+        assert!(Elf::load(&zeros).is_err(), "~4 GiB of zeros");
+        let quarter = MAX_LOADED_BYTES / 128;
+        let many = elf_with_loads(&[(0, 0, quarter); 256], 0);
+        assert!(
+            Elf::load(&many).is_err(),
+            "256 segments past the bound together"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "refused before building: {:?}",
+            start.elapsed()
+        );
+        // The file's bytes start after the one header.
+        let file = (EXECUTABLE_HEADER_SIZE + PROGRAM_HEADER_SIZE) as u64;
+        let past_file = elf_with_loads(&[(file + 0x1000, 8, 8)], 16);
+        assert!(Elf::load(&past_file).is_err(), "file bytes past the file");
+        let more_file_than_memory = elf_with_loads(&[(file, 8, 4)], 16);
+        assert!(
+            Elf::load(&more_file_than_memory).is_err(),
+            "p_filesz > p_memsz"
+        );
+        let honest = elf_with_loads(&[(file, 8, 16)], 8);
+        let loaded = Elf::load(&honest).expect("an honest segment");
+        assert_eq!(loaded.data[0].values, vec![0x1313_1313, 0x1313_1313, 0, 0]);
+    }
+
+    /// ★ Entry point 0 is the halted state: such a program would end before
+    /// its first instruction, as a success.
+    #[test]
+    fn entry_point_zero_is_refused() {
+        let mut elf = minimal_elf_with_segment(0x10000, 4);
+        elf[24..32].copy_from_slice(&0u64.to_le_bytes());
+        assert!(Elf::load(&elf).is_err());
     }
 
     #[test]

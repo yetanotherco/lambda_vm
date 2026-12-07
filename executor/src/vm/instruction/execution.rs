@@ -377,6 +377,17 @@ pub(crate) fn jalr_target(base: u64, offset: i32) -> u64 {
     (((base as i64).wrapping_add(offset as i64)) & !1) as u64
 }
 
+/// A jump's or taken branch's `target`, refused when it is pc 0: that is the
+/// halted state, which only the halt call enters (a return with `ra` = 0, a
+/// call through a null pointer). Checked before the jump writes anything.
+#[inline(always)]
+fn jump_target(pc: u64, target: u64) -> Result<u64, ExecutionError> {
+    if target == 0 {
+        return Err(ExecutionError::ExitWithoutHalt { pc });
+    }
+    Ok(target)
+}
+
 /// The value LUI writes: RV64 sign-extends the 32-bit result to 64 bits.
 #[inline(always)]
 pub(crate) fn lui_value(imm: u32) -> u64 {
@@ -500,7 +511,7 @@ impl Instruction {
             }
             Instruction::JumpAndLinkRegister { dst, base, offset } => {
                 let base_value = registers.read(base)?;
-                let new_pc = jalr_target(base_value, offset);
+                let new_pc = jump_target(pc, jalr_target(base_value, offset))?;
                 registers.write(dst, pc.wrapping_add(REGULAR_PC_UPDATE))?;
                 Log {
                     current_pc: pc,
@@ -511,10 +522,11 @@ impl Instruction {
                 }
             }
             Instruction::JumpAndLink { dst, offset } => {
+                let new_pc = jump_target(pc, pc_relative(pc, offset))?;
                 registers.write(dst, pc.wrapping_add(REGULAR_PC_UPDATE))?;
                 Log {
                     current_pc: pc,
-                    next_pc: pc_relative(pc, offset),
+                    next_pc: new_pc,
                     src1_val: 0,
                     src2_val: 0,
                     dst_val: pc.wrapping_add(REGULAR_PC_UPDATE),
@@ -564,7 +576,7 @@ impl Instruction {
             } => {
                 let (a, b) = (registers.read(src1)?, registers.read(src2)?);
                 let new_pc = if cond.apply(a, b) {
-                    pc_relative(pc, offset)
+                    jump_target(pc, pc_relative(pc, offset))?
                 } else {
                     pc.wrapping_add(REGULAR_PC_UPDATE)
                 };
@@ -640,21 +652,9 @@ impl Instruction {
                     dst_val: res,
                 }
             }
-            Instruction::CSR {
-                csr: _,
-                src: _,
-                dst: _,
-                op: _,
-            } => {
-                // Todo: CSR are currently no-ops
-                Log {
-                    current_pc: pc,
-                    next_pc: pc.wrapping_add(REGULAR_PC_UPDATE),
-                    src1_val: 0,
-                    src2_val: 0,
-                    dst_val: 0,
-                }
-            }
+            // A trap stops the run where a RISC-V machine would: no state
+            // changes, and no proof steps through it (no DECODE row).
+            Instruction::Trap { word } => return Err(ExecutionError::Trap { pc, word }),
             Instruction::EcallEbreak => {
                 let syscall_number_raw = registers.read(17)?; // a7
                 let syscall_number = SyscallNumbers::try_from(syscall_number_raw)
@@ -1192,6 +1192,15 @@ pub enum ExecutionError {
     RegisterError(#[from] crate::vm::registers::RegisterError),
     #[error("Unknown syscall number: {0}")]
     UnknownSyscall(u64),
+    #[error(
+        "trap at {pc:#x}: {word:#010x} is a SYSTEM word other than ECALL (unimp, a CSR access, \
+         EBREAK, ...), which stops the run"
+    )]
+    Trap { pc: u64, word: u32 },
+    #[error(
+        "the instruction at {pc:#x} leads to pc 0 without the halt call (only HALT ends a run)"
+    )]
+    ExitWithoutHalt { pc: u64 },
     #[error("Panic called with message: {0}")]
     Panic(String),
     #[error("Incorrect message encoding")]

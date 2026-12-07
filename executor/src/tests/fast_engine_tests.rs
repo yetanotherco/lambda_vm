@@ -243,7 +243,7 @@ fn one_word() -> impl Strategy<Value = u32> {
         3 => (reg(), any::<u32>()).prop_map(|(rd, imm)| (imm & 0xFFFF_F000) | rd << 7 | 0x37),
         3 => (reg(), any::<u32>()).prop_map(|(rd, imm)| (imm & 0xFFFF_F000) | rd << 7 | 0x17),
         1 => Just(0x0000_000Fu32),
-        // csrrw / csrrs
+        // csrrw / csrrs: trap words, which stop the run
         1 => (prop::sample::select(vec![1u32, 2]), reg(), reg(), 0i32..4096)
             .prop_map(|(f3, rd, rs1, csr)| i(0x73, csr, rs1, f3, rd)),
     ]
@@ -1841,4 +1841,216 @@ fn the_lean_stream_turns_on_over_the_word_history_before_the_first_cycle() {
     let mut engine = Engine::new(EngineKind::Reference, &elf, vec![]).unwrap();
     assert!(engine.enable_lean_stream().is_err());
     assert!(engine.resume_word_lean(4).is_err());
+}
+
+// --- trap words and the way out of a run ----------------------------------------
+
+/// Where a run stopped: its error (or `Ok` once halted), pc and registers.
+type Stop = (Result<(), String>, u64, [u64; 32]);
+
+/// Where each engine's run of `elf` stopped, by engine. Every loop of the fast
+/// engine: the plain one, both histories, the lean stream, and on Linux
+/// x86-64 the translated engine's state-only and lean runs.
+fn stops(elf: &Elf) -> Vec<(&'static str, Stop)> {
+    type Run = Result<(), ExecutorError>;
+    let mut out = Vec::new();
+    let mut reference = Executor::new(elf, vec![]).unwrap();
+    let r: Run = (|| {
+        while reference.resume_with_limit(7)?.is_some() {}
+        Ok(())
+    })();
+    out.push((
+        "reference",
+        (
+            r.map_err(|e| error(&e)),
+            reference.pc(),
+            reference.registers().to_array(),
+        ),
+    ));
+    let mut push = |name, r: Run, f: &FastExecutor| {
+        out.push((
+            name,
+            (r.map_err(|e| error(&e)), f.pc(), f.registers().to_array()),
+        ));
+    };
+    let mut plain = FastExecutor::new(elf, vec![]).unwrap();
+    let r = (|| {
+        while plain.resume_with_limit(7)?.is_some() {}
+        Ok(())
+    })();
+    push("plain", r, &plain);
+    let mut bytes = FastExecutor::new(elf, vec![]).unwrap();
+    bytes.enable_history().unwrap();
+    let r = (|| {
+        while bytes.resume_history(7)?.is_some() {}
+        Ok(())
+    })();
+    push("history", r, &bytes);
+    let mut words = FastExecutor::new(elf, vec![]).unwrap();
+    words.enable_word_history().unwrap();
+    let r = (|| {
+        while words.resume_word_history(7)?.is_some() {}
+        Ok(())
+    })();
+    push("word history", r, &words);
+    let mut lean = FastExecutor::new(elf, vec![]).unwrap();
+    lean.enable_word_history().unwrap();
+    lean.enable_lean_stream().unwrap();
+    let r = (|| {
+        while lean.resume_word_lean(7)?.is_some() {}
+        Ok(())
+    })();
+    push("lean", r, &lean);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let mut native = FastExecutor::new_translated_plain(elf, vec![]).unwrap();
+        let r = (|| {
+            while native.pc() != 0 {
+                native.advance_state(1 << 10)?;
+            }
+            Ok(())
+        })();
+        push("translated", r, &native);
+        let mut native_lean = FastExecutor::with_translation(elf, vec![]).unwrap();
+        native_lean.enable_word_history().unwrap();
+        native_lean.enable_lean_stream().unwrap();
+        let r = (|| {
+            while native_lean.resume_word_lean(1 << 10)?.is_some() {}
+            Ok(())
+        })();
+        push("translated lean", r, &native_lean);
+    }
+    out
+}
+
+/// `stops(elf)`, every engine's stop the reference's, which is returned.
+fn the_same_stop(elf: &Elf, what: &str) -> Stop {
+    let all = stops(elf);
+    let (_, (want, pc, regs)) = all[0].clone();
+    for (name, (got, got_pc, got_regs)) in &all[1..] {
+        assert_eq!(got, &want, "{what}: {name} against the reference");
+        assert_eq!(*got_pc, pc, "{what}: {name}'s pc");
+        assert_eq!(*got_regs, regs, "{what}: {name}'s registers");
+    }
+    (want, pc, regs)
+}
+
+/// The pc of `body[k]` in [`program`]'s code at `code`: after the 31 loads.
+fn body_pc(code: u64, k: usize) -> u64 {
+    code + 4 * (31 + k as u64)
+}
+
+/// ★ A trap word stops the run where a RISC-V machine would, in every engine:
+/// LLVM's `unimp` (`csrrw x0, cycle, x0`, what Rust's abort compiles to),
+/// `rdcycle`, the CSR forms the decoder used to refuse outright, and the
+/// SYSTEM words with funct3 = 0 other than ECALL. Each word sits after a
+/// commit call's setup (a7 = 64, a0 = 1, an empty buffer), so a word run as
+/// a no-op or as ECALL would go on to the halt and end the run as a success.
+/// The trap changes nothing: the pc stays on it and no register moves.
+#[test]
+fn a_trap_word_stops_every_engine() {
+    let traps: [(&str, u32); 9] = [
+        ("unimp", 0xC000_1073),
+        ("rdcycle a0", 0xC000_2573),
+        ("csrrc", 0x3000_3073),
+        ("csrrwi", 0x3000_D073),
+        ("csrrsi", 0x3000_E073),
+        ("csrrci", 0x3000_F073),
+        ("ebreak", 0x0010_0073),
+        ("wfi", 0x1050_0073),
+        ("mret", 0x3020_0073),
+    ];
+    let code = 0x1000;
+    for (name, word) in traps {
+        let body = [
+            i(0x13, 1, 0, 0, 10),                // a0 = 1 (stdout)
+            i(0x13, DATA_BASE as i32, 0, 0, 11), // a1 = a buffer
+            i(0x13, 0, 0, 0, 12),                // a2 = 0 bytes
+            i(0x13, 64, 0, 0, 17),               // a7 = 64 (commit)
+            word,
+        ];
+        let elf = program(code, &[0; 31], &[], &body);
+        let (stop, pc, regs) = the_same_stop(&elf, name);
+        let why = stop.expect_err(name);
+        assert!(
+            why.contains("Trap") && why.contains(&format!("word: {word}")),
+            "{name}: {why}"
+        );
+        assert_eq!(pc, body_pc(code, 4), "{name}: the pc stays on the trap");
+        assert_eq!((regs[10], regs[17]), (1, 64), "{name}: no register moved");
+    }
+}
+
+/// ★ ECALL is the one SYSTEM word that runs: the control of the above, the
+/// same setup with `0x00000073` commits nothing and halts.
+#[test]
+fn ecall_alone_runs_among_the_system_words() {
+    let body = [
+        i(0x13, 1, 0, 0, 10),
+        i(0x13, DATA_BASE as i32, 0, 0, 11),
+        i(0x13, 0, 0, 0, 12),
+        i(0x13, 64, 0, 0, 17),
+        0x0000_0073,
+    ];
+    let (stop, pc, _) = the_same_stop(&program(0x1000, &[0; 31], &[], &body), "ecall");
+    assert_eq!((stop, pc), (Ok(()), 0), "the commit runs, then the halt");
+}
+
+/// ★ pc 0 is the halted state, and only the halt call enters it: a return
+/// with ra = 0, a JALR, JAL or taken branch to 0, all refused in every engine
+/// before they write anything (the pc stays on the jump, the link register
+/// is not written). Each would otherwise end the run there as a success. A
+/// branch to 0 not taken runs on to the halt.
+#[test]
+fn only_the_halt_call_reaches_pc_zero() {
+    // Code low enough for a branch from the body to reach 0.
+    let code = 0x400;
+    let mut regs = vec![0u64; 31];
+    regs[0] = 0; // ra
+    regs[4] = 0; // x5
+    regs[5] = 0x55; // x6, written by the jumps' link below if they ran
+    let from = |k: usize| -(body_pc(code, k) as i32);
+    let cases: [(&str, u32); 5] = [
+        ("ret with ra = 0", i(0x67, 0, 1, 0, 0)),
+        ("jalr x0, 0(x0)", i(0x67, 0, 0, 0, 0)),
+        ("jalr x6, 0(x5)", i(0x67, 0, 5, 0, 6)),
+        ("jal x6 to 0", j(from(0), 6)),
+        ("beq taken to 0", b(from(0), 0, 0, 0)),
+    ];
+    for (name, word) in cases {
+        let elf = program(code, &regs, &[], &[word]);
+        let (stop, pc, after) = the_same_stop(&elf, name);
+        let why = stop.expect_err(name);
+        assert!(why.contains("ExitWithoutHalt"), "{name}: {why}");
+        assert_eq!(pc, body_pc(code, 0), "{name}: the pc stays on the jump");
+        assert_eq!(after[6], 0x55, "{name}: no link written");
+    }
+    let not_taken = program(code, &regs, &[], &[b(from(0), 0, 0, 1)]); // bne x0, x0
+    let (stop, pc, _) = the_same_stop(&not_taken, "bne not taken");
+    assert_eq!((stop, pc), (Ok(()), 0), "a branch to 0 not taken runs on");
+}
+
+/// ★ The fall-through from the last word of the space would be pc 0: nothing
+/// runs there. The program stores a `nop` at `2^64 − 4` (the stack's top) and
+/// jumps to it; every engine refuses it before it runs (the lean streams
+/// refuse any instruction fetched from memory first).
+#[test]
+fn nothing_runs_at_the_last_word_of_the_space() {
+    let last = 0u64.wrapping_sub(4);
+    let mut regs = vec![0u64; 31];
+    regs[4] = last; // x5
+    regs[5] = 0x0000_0013; // x6 = nop
+    let body = [s(0, 6, 5, 2), i(0x67, 0, 5, 0, 0)]; // sw x6, 0(x5); jalr x0, 0(x5)
+    for (name, (stop, pc, _)) in stops(&program(0x1000, &regs, &[], &body)) {
+        let why = stop.expect_err(name);
+        if name.contains("lean") {
+            assert!(
+                why.contains("outside the program's decoded segments"),
+                "{name}: {why}"
+            );
+        } else {
+            assert!(why.contains("ExitWithoutHalt"), "{name}: {why}");
+        }
+        assert_eq!(pc, last, "{name}");
+    }
 }

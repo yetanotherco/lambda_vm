@@ -2,12 +2,13 @@
 .Lfunc_end0:
 	.globl	main
 	li	a0, 0
-	jalr	zero, 0(ra)
+	j	.Lexit			# to the halt call (a return to pc 0 is an error)
 main:
 	jal     a2, 4
 	jalr    zero, -12(a2)
-	jalr	zero, 0(ra)
+	j	.Lexit			# to the halt call (a return to pc 0 is an error)
 	addi    a0, zero, 1
+.Lexit:
 	li	a0, 0
 	li	a7, 93
 	ecall

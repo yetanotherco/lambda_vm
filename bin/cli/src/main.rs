@@ -1282,8 +1282,20 @@ fn cmd_execute(
             }
         }
 
-        if let Err(e) = executor.finish() {
-            eprintln!("Failed to finish execution: {:?}", e);
+        // pc 0 is the halted state (only the halt call enters it); a run
+        // stopped by the cycle budget has no exit code yet.
+        let halted = executor.pc() == 0;
+        let exit_code = match executor.finish() {
+            Ok(values) => values.register_values.0,
+            Err(e) => {
+                eprintln!("Failed to finish execution: {:?}", e);
+                return ExitCode::FAILURE;
+            }
+        };
+        // The proof of a run reads x10 = 0 at the halt call: a run that
+        // exits with any other code has none, and is no success here either.
+        if halted && exit_code != 0 {
+            eprintln!("The program halted with exit code {exit_code}");
             return ExitCode::FAILURE;
         }
 

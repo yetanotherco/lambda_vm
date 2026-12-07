@@ -276,6 +276,9 @@ impl Executor {
     }
 }
 
+/// The last word of the 64-bit address space.
+const LAST_WORD: u64 = 0u64.wrapping_sub(4);
+
 /// One cycle: the instruction at `pc` (from the decoded segments, else
 /// decoded from the word in memory) executed, `pc` moved on. The reference
 /// executor's whole loop body; the fast engine's for every instruction it
@@ -290,6 +293,12 @@ pub(crate) fn step<M: GuestMemory>(
 ) -> Result<Log, ExecutorError> {
     if !pc.is_multiple_of(4) {
         return Err(ExecutorError::InstructionAddressMisaligned(*pc));
+    }
+    // Nothing runs at the last word of the space: its fall-through would be
+    // pc 0, which only the halt call enters (a jump to 0 the instruction
+    // refuses itself).
+    if *pc == LAST_WORD {
+        return Err(ExecutionError::ExitWithoutHalt { pc: *pc }.into());
     }
     let instruction = match instructions.get(*pc) {
         Some(&instr) => instr,

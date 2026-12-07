@@ -3,7 +3,7 @@
 //! by `(pc - base) / 4`. Each cycle produces the reference [`Log`].
 //!
 //! Arithmetic, comparisons and memory widths use the reference operations.
-//! ECALLs, CSR, FENCE and fetches outside the decoded table go through [`step`].
+//! ECALLs, traps, FENCE and fetches outside the decoded table go through [`step`].
 //! Failed memory accesses also go through it for the same error. This relies on
 //! an access failing before it changes state.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -120,7 +120,7 @@ enum Kind {
     Jalr,
     Lui,
     Auipc,
-    /// Through the reference cycle: ecalls, CSR, FENCE, anything else.
+    /// Through the reference cycle: ecalls, traps, FENCE, anything else.
     Step,
 }
 
@@ -293,7 +293,7 @@ impl Op {
             Instruction::AddUpperImmToPc { dst, imm } => {
                 Self::new(Kind::Auipc, dst, 0, 0, imm as i32)
             }
-            Instruction::CSR { .. } | Instruction::EcallEbreak | Instruction::Fence => STEP,
+            Instruction::Trap { .. } | Instruction::EcallEbreak | Instruction::Fence => STEP,
         }
     }
 }
@@ -1090,7 +1090,7 @@ fn reference_cycle<M: GuestMemory>(
 }
 
 /// One cycle of `op` at `pc`, or `None` for the reference cycle to run it
-/// (an op of kind [`Kind::Step`], or an access that fails).
+/// (an op of kind [`Kind::Step`], an access that fails, or a jump to pc 0).
 #[inline(always)]
 fn fast_cycle<M: GuestMemory>(
     op: Op,
@@ -1141,10 +1141,15 @@ fn fast_cycle<M: GuestMemory>(
             (s1, s2, d) = (a, b, 0);
         }};
     }
+    // A jump or taken branch to pc 0 (the halted state, which only the halt
+    // call enters) is the reference cycle's to refuse, before any effect.
     macro_rules! branch {
         ($cond:ident) => {{
             if Comparison::$cond.apply(a, b) {
                 next = pc_relative(pc, imm);
+                if next == 0 {
+                    return None;
+                }
             }
             (s1, s2, d) = (a, b, 0);
         }};
@@ -1212,11 +1217,17 @@ fn fast_cycle<M: GuestMemory>(
         Kind::Jal => {
             d = pc.wrapping_add(4);
             next = pc_relative(pc, imm);
+            if next == 0 {
+                return None;
+            }
             (s1, s2) = (0, 0);
         }
         Kind::Jalr => {
             d = pc.wrapping_add(4);
             next = jalr_target(a, imm);
+            if next == 0 {
+                return None;
+            }
             (s1, s2) = (a, 0);
         }
         Kind::Lui => {

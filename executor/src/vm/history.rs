@@ -953,7 +953,7 @@ impl RegUse {
                 ecall: true,
                 ..Self::default()
             },
-            Instruction::Fence | Instruction::CSR { .. } => Self::default(),
+            Instruction::Fence | Instruction::Trap { .. } => Self::default(),
         }
     }
 }

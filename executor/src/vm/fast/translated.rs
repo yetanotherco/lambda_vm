@@ -460,6 +460,14 @@ impl Image {
             return None;
         }
         let pc = |i: usize| (base + 4 * i as u64) as u32;
+        // A JAL or branch to pc 0 runs in the interpreter, which refuses it
+        // before any effect: pc 0 is the halted state, which only the halt
+        // call (never native) enters. A JALR checks its target in place.
+        let native = |i: usize, op: &Op| {
+            supported(op.kind)
+                && !((branch(op.kind).is_some() || op.kind == Kind::Jal)
+                    && pc_relative(u64::from(pc(i)), op.imm) == 0)
+        };
         let mut leaders = vec![false; n + 1];
         leaders[0] = true;
         leaders[n] = true;
@@ -470,10 +478,10 @@ impl Image {
                 }
                 leaders[i + 1] = true;
             }
-            if op.kind == Kind::Jalr || !supported(op.kind) {
+            if op.kind == Kind::Jalr || !native(i, op) {
                 leaders[i + 1] = true;
             }
-            if !supported(op.kind) {
+            if !native(i, op) {
                 leaders[i] = true;
             }
         }
@@ -493,7 +501,7 @@ impl Image {
                 i += 1;
             }
             entries[start] = asm.bytes.len();
-            if !supported(ops[start].kind) || pc(start) == 0 {
+            if !native(start, &ops[start]) || pc(start) == 0 {
                 asm.exit(pc(start));
                 continue;
             }
@@ -519,6 +527,7 @@ impl Image {
                         | Kind::Sh
                         | Kind::Sw
                         | Kind::Sd
+                        | Kind::Jalr
                 ) {
                     asm.stamp_regs(op, (i - j) as u8);
                 }
@@ -555,6 +564,13 @@ impl Image {
                                 asm.immediate(0, op.imm, true);
                             }
                             asm.immediate(4, -2, true);
+                            // A target of pc 0 leaves for the interpreter
+                            // before any effect (stamps, link), as a memory
+                            // guard does: it refuses the jump.
+                            asm.put(&[0x48, 0x85, 0xc0]); // test rax, rax
+                            let zero = asm.rel32(&[0x0f, 0x84]); // jz
+                            asm.faults.push((zero, pc(j), (i - j) as u8));
+                            asm.stamp_regs(op, (i - j) as u8);
                             asm.write_link(op.rd, pc(j + 1));
                             let at = asm.rel32(&[0xe9]);
                             asm.indirect.push(at);

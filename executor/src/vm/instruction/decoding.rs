@@ -159,16 +159,6 @@ pub enum Comparison {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum CsrOp {
-    CSRRW,
-    CSRRS,
-    CSRRC,
-    CSRRWI,
-    CSRRSI,
-    CSRRCI,
-}
-
-#[derive(Debug, Clone, Copy)]
 pub enum Instruction {
     // 64-bit arithmetic (RV64I base)
     Arith {
@@ -231,14 +221,26 @@ pub enum Instruction {
         dst: u32,
         imm: u32,
     },
-    CSR {
-        csr: u32,
-        src: u32,
-        dst: u32,
-        op: CsrOp,
+    /// A SYSTEM word other than ECALL: every CSR access (LLVM's trap `unimp`
+    /// is `csrrw x0, cycle, x0`) and every funct3 = 0 word but `0x00000073`
+    /// (EBREAK, MRET, WFI, ...). It parses, so an ELF holding one it never
+    /// runs loads; running it is an error, and DECODE gives it no row.
+    Trap {
+        word: u32,
     },
+    /// ECALL, the word `0x00000073` alone.
     EcallEbreak,
     Fence,
+}
+
+/// ECALL's word: the one SYSTEM word that is not an [`Instruction::Trap`].
+pub const ECALL_WORD: u32 = 0x0000_0073;
+
+impl Instruction {
+    /// Whether running this word stops the run ([`Instruction::Trap`]).
+    pub fn is_trap(&self) -> bool {
+        matches!(self, Instruction::Trap { .. })
+    }
 }
 
 const OPCODE_MASK: u32 = 0x0000007f;
@@ -363,13 +365,11 @@ const SHL_FUNC_IDENTIFIER: u32 = 0x1;
 const SR_FUNC_IDENTIFIER: u32 = 0x5;
 const SLT_FUNC_IDENTIFIER: u32 = 0x2;
 const SLTU_FUNC_IDENTIFIER: u32 = 0x3;
-const CSRRW_FUNC_IDENTIFIER: u32 = 0x1;
-const CSRRS_FUNC_IDENTIFIER: u32 = 0x2;
-const CSRRC_FUNC_IDENTIFIER: u32 = 0x3;
-const CSRRWI_FUNC_IDENTIFIER: u32 = 0x5;
-const CSRRSI_FUNC_IDENTIFIER: u32 = 0x6;
-const CSRRCI_FUNC_IDENTIFIER: u32 = 0x7;
-const ECALL_EBREAK_FUNC_IDENTIFIER: u32 = 0x0;
+/// SYSTEM's funct3 values: 0 (ECALL, EBREAK, the privileged words) and the
+/// six CSR accesses (CSRRW 1, CSRRS 2, CSRRC 3, CSRRWI 5, CSRRSI 6, CSRRCI 7);
+/// 4 is no instruction of the base ISA.
+const SYSTEM_PRIV_FUNC_IDENTIFIER: u32 = 0x0;
+const SYSTEM_RESERVED_FUNC_IDENTIFIER: u32 = 0x4;
 
 // I-Type Instruction Format
 // | imm  | rs1  |funct3|  rd |opcode|
@@ -471,34 +471,15 @@ fn parse_i_instruction(instruction: u32, opcode: Opcode) -> Result<Instruction, 
             base: rs1,
             width: LoadStoreWidth::from_func3(func3)?,
         },
-        Opcode::System => {
-            match func3 {
-                ECALL_EBREAK_FUNC_IDENTIFIER => Instruction::EcallEbreak,
-                CSRRCI_FUNC_IDENTIFIER => Instruction::CSR {
-                    csr,
-                    src: rs1,
-                    dst: rd,
-                    op: CsrOp::CSRRCI,
-                },
-                CSRRS_FUNC_IDENTIFIER => Instruction::CSR {
-                    csr,
-                    src: rs1,
-                    dst: rd,
-                    op: CsrOp::CSRRS,
-                },
-                CSRRW_FUNC_IDENTIFIER => Instruction::CSR {
-                    csr,
-                    src: rs1,
-                    dst: rd,
-                    op: CsrOp::CSRRW,
-                },
-                CSRRC_FUNC_IDENTIFIER | CSRRWI_FUNC_IDENTIFIER | CSRRSI_FUNC_IDENTIFIER => {
-                    // For now, we do not support these CSR instructions
-                    return Err(InstructionError::InvalidSystemInstruction(func3));
-                }
-                _ => return Err(InstructionError::UnknownOpcodeFuncIdentifier(opcode, func3)),
+        // The VM has no CSRs and no privileged state: ECALL is the one SYSTEM
+        // word it runs, every other one a trap.
+        Opcode::System => match func3 {
+            SYSTEM_PRIV_FUNC_IDENTIFIER if instruction == ECALL_WORD => Instruction::EcallEbreak,
+            SYSTEM_RESERVED_FUNC_IDENTIFIER => {
+                return Err(InstructionError::UnknownOpcodeFuncIdentifier(opcode, func3));
             }
-        }
+            _ => Instruction::Trap { word: instruction },
+        },
         Opcode::Fence => Instruction::Fence,
         _ => return Err(InstructionError::InvalidInstruction),
     })
@@ -627,8 +608,6 @@ pub enum InstructionError {
     UnknownSLVariant(i32),
     #[error("Invalid JALR Instruction: func3 component is not 0x0")]
     InvalidJALR,
-    #[error("Invalid system instruction encoding with func3: {0:0x}")]
-    InvalidSystemInstruction(u32),
     #[error("Invalid W32 instruction: operation not supported")]
     InvalidW32Instruction,
 }

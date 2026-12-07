@@ -5,8 +5,9 @@ main:
 	jal     a2, 4
 	jalr    a0, 4(a2)
 	li	a0, 0
-	jalr	zero, 0(ra)
+	j	.Lexit			# to the halt call (a return to pc 0 is an error)
 	addi    a0, zero, 1
+.Lexit:
 	li	a0, 0
 	li	a7, 93
 	ecall
