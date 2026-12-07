@@ -5,6 +5,8 @@
 //   zkvm_sha256               SHA-256 compression call (-1), one per 64-byte block
 //   zkvm_secp256k1_ecrecover  ECDSA recovery call (-12); evmone's software recovery
 //                             when the call bails (its status 1)
+//   zkvm_evm_jumpdest_bitmap  JUMPDEST-analysis call (-23) (ziskethone's zkvm_evm.h);
+//                             a software walk for the codes the call does not take
 //
 // Each call's operands must be 8-aligned (SHA-256, recovery) and must not cross a
 // 2^32 boundary of the low address word. Heap and static data lie below
@@ -23,6 +25,7 @@
 #include <evmone_precompiles/secp256k1.hpp>
 
 #include "zkvm_accelerators.h"
+#include "zkvm_evm.h"
 
 namespace {
 
@@ -94,9 +97,54 @@ inline void ecrec_call(uint64_t parity) {
     asm volatile("ecall" : : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(a7) : "memory");
 }
 
+// ---- JUMPDEST analysis ---------------------------------------------------------------
+// The call's limits (syscalls/src/jumpdest.rs): code length 1..=2^17; each operand
+// 8-aligned with its whole words below one 2^32 boundary; at most MAX_ROWS bitmap
+// words over the run.
+constexpr size_t kJumpdestMaxCode = size_t{1} << 17;
+constexpr size_t kJumpdestMaxRows = size_t{128} << 17;
+size_t g_jumpdest_rows = 0;
+
+inline bool words_fit(uintptr_t addr, uint64_t words) {
+    return (addr & 7) == 0 && (addr & (kTop - 1)) + (8 * words - 1) < kTop;
+}
+
+inline void jumpdest_call(uint64_t* bitmap, const uint8_t* code, size_t len) {
+    register uintptr_t a0 asm("a0") = reinterpret_cast<uintptr_t>(bitmap);
+    register uintptr_t a1 asm("a1") = reinterpret_cast<uintptr_t>(code);
+    register uintptr_t a2 asm("a2") = len;
+    register intptr_t a7 asm("a7") = -23;
+    asm volatile("ecall" : : "r"(a0), "r"(a1), "r"(a2), "r"(a7) : "memory");
+}
+
 }  // namespace
 
 extern "C" {
+
+// Writes ceil(size/64) bitmap words, bit i set iff code[i] is a JUMPDEST outside PUSH
+// data, as ziskethone's ABI; every word is written. Always succeeds: the codes the call
+// does not take are walked here.
+zkvm_status zkvm_evm_jumpdest_bitmap(const uint8_t* code, size_t size, uint64_t* bitmap) {
+    if (size == 0) return ZKVM_EFAIL;
+    const size_t words = (size + 63) / 64;
+    if (size <= kJumpdestMaxCode && words <= kJumpdestMaxRows - g_jumpdest_rows &&
+        words_fit(reinterpret_cast<uintptr_t>(bitmap), words) &&
+        words_fit(reinterpret_cast<uintptr_t>(code), (size + 7) / 8)) {
+        g_jumpdest_rows += words;
+        jumpdest_call(bitmap, code, size);
+        return ZKVM_EOK;
+    }
+    std::memset(bitmap, 0, words * 8);
+    for (size_t i = 0; i < size; ++i) {
+        const uint8_t op = code[i];
+        if (op == 0x5b) {
+            bitmap[i / 64] |= uint64_t{1} << (i % 64);
+        } else if (op >= 0x60 && op <= 0x7f) {
+            i += op - 0x5f;  // PUSH1..PUSH32 data
+        }
+    }
+    return ZKVM_EOK;
+}
 
 zkvm_status zkvm_keccak256(const uint8_t* data, size_t len, zkvm_keccak256_hash* output) {
     uint8_t* out = output->data;

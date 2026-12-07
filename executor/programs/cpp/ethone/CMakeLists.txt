@@ -77,7 +77,6 @@ add_executable(ethone.elf
 target_compile_definitions(ethone.elf PRIVATE
   ZEG_ZISK
   ZEG_LAMBDA
-  ZEG_JUMPDEST_SW
   ZEG_BSWAP_BUILTIN
   ZEG_PUBLIC_OUTPUT_BLOCK_HASH
   ZEG_ANALYSIS_CACHE_SLOTS=1152

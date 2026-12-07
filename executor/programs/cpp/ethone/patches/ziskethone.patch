@@ -94,6 +94,19 @@ index 0ffeff5..a3c52d0 100644
  static inline zkvm_status zkvm_keccak_f1600(uint64_t* state) {
      if (__builtin_expect(((uintptr_t)state & 7) == 0, 1)) {
          __asm__ volatile("csrs 0x800, %0" : : "r"(state) : "memory");
+diff --git a/cpp-guest/zisk/zkvm_evm.h b/cpp-guest/zisk/zkvm_evm.h
+index 99107f7..70c15e7 100644
+--- a/cpp-guest/zisk/zkvm_evm.h
++++ b/cpp-guest/zisk/zkvm_evm.h
+@@ -27,7 +27,7 @@ extern "C" {
+  * are not, nothing is written and ZKVM_EFAIL is returned: the caller analyses the
+  * code itself (bytecode inside an input buffer is often unaligned). ZKVM_EOK
+  * otherwise. */
+-#if defined(__riscv)
++#if defined(__riscv) && !defined(ZEG_LAMBDA)
+ static inline __attribute__((always_inline)) zkvm_status zkvm_evm_jumpdest_bitmap(
+     const uint8_t* code, size_t size, uint64_t* bitmap) {
+     if (size == 0 || (((uintptr_t)code | (uintptr_t)bitmap) & 7) != 0) return ZKVM_EFAIL;
 diff --git a/cpp-guest/zisk/zkvm_mem.h b/cpp-guest/zisk/zkvm_mem.h
 index d777bf0..7df98ec 100644
 --- a/cpp-guest/zisk/zkvm_mem.h
