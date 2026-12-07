@@ -186,6 +186,7 @@ const _: () = assert!(1 << JUMPDEST_STEP_VARS == crate::tables::jumpdest_step::N
 
 /// The host's closed form of [`emit_jumpdest_step_preprocessed`], for the
 /// differential against the columns' own extensions.
+#[cfg(test)]
 pub fn jumpdest_step_preprocessed_at(point: &[FEE]) -> [FEE; 4] {
     const VARS: usize = JUMPDEST_STEP_VARS;
     assert_eq!(point.len(), VARS);

@@ -3810,10 +3810,20 @@ fn word_format_census_stating(calls: &[(CallTable, usize)]) -> Result<(), String
     // c-step: the JUMPDEST lanes' bus is received by JUMPDEST_STEP alone, on
     // its four leading columns, which are preprocessed (the verifier's: the
     // bytes 0..256 alone at the byte's place), so a byte a lane looks up is a
-    // byte ([`is_stepped_half`]).
+    // byte ([`is_stepped_half`]); and JUMPDEST alone sends on it, so no other
+    // table's column is taken as checked by a send of its own.
     for air in &set {
         for bi in air.bus_interactions() {
-            if bi.bus_id != u64::from(BusId::JumpDestStep) || bi.is_sender {
+            if bi.bus_id != u64::from(BusId::JumpDestStep) {
+                continue;
+            }
+            if bi.is_sender {
+                if !air.name().starts_with("JUMPDEST[") {
+                    return Err(format!(
+                        "{}: sends on the JUMPDEST step bus, which JUMPDEST alone sends on",
+                        air.name()
+                    ));
+                }
                 continue;
             }
             let leading = bi

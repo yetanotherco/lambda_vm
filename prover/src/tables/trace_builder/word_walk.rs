@@ -533,7 +533,6 @@ pub(super) fn sha256_call(
     Ok(())
 }
 
-/// A word row's refusal as the walk's error.
 /// A JUMPDEST analysis at `timestamp` (`bitmap` from x10, `code` from x11,
 /// `len` from x12; the executor refuses any call
 /// `executor::jumpdest::operands_ok` does not take) under the word memory
@@ -606,6 +605,7 @@ pub(super) fn jumpdest_call(
     Ok(())
 }
 
+/// A word row's refusal as the walk's error.
 fn refused(table: &str, why: String) -> Error {
     Error::Prover(format!("{table}: {why}"))
 }

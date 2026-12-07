@@ -2688,7 +2688,8 @@ fn the_default_blocks_level_1_program_with_the_bn254_call_table_alone_is_pinned(
 /// ★ The default block's level-1 program over a statement that holds the
 /// JUMPDEST tables (ids 18 and 19: the call table at four rows, its step
 /// table at its fixed `2^14`): the default verifier's plan routes the step
-/// table's four verifier columns (`Route::ConstMle`) and the program emits,
+/// table's four verifier columns (`Route::JumpdestStep`, their closed form)
+/// and the program emits,
 /// apart from the call-free one; the same statement with the step table
 /// stated at `2^13` rows is refused by name, not emitted.
 #[test]

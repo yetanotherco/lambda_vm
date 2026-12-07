@@ -560,8 +560,8 @@ fn count_bitwise(
             }
         }));
     }
-    // The JUMPDEST rows' lookups (`IS_HALF` on each row's remaining count),
-    // a collector a block of calls.
+    // The JUMPDEST rows' lookups (five `IS_HALF` a row: the bytes left and
+    // the four address limbs), a collector a block of calls.
     starts.push((jumpdest::NAME, collectors.len()));
     for slice in jumpdest.chunks(1024) {
         collectors.push(Box::new(move |h| h.add_ops(&jumpdest::bitwise_ops(slice))));
