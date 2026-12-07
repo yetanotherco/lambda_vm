@@ -72,6 +72,7 @@ pub(super) fn config_for(argue: ArgueFormat, group: GroupFold) -> ChainConfig {
             ..ChainFormat::DEFAULT
         },
     }
+    .with_test_round_form(24)
 }
 
 pub(super) fn airs() -> [Air; 3] {
@@ -466,10 +467,11 @@ pub(super) const ARGUES: [ArgueFormat; 2] = [ArgueFormat::PerTable, ArgueFormat:
 /// group at a time: re-pinned when every block proof gained those answers
 /// (before them, at 76a950dc2, phase B proved the bytes the overlap was first
 /// pinned against), and again under the BLAKE3 trees when the keccak
-/// configuration was deleted. One group at a time still proves these bytes.
+/// configuration was deleted, and under the WHIR round form at a test target
+/// when the round-form-less config was retired. One group at a time still proves these bytes.
 pub(super) const BEFORE_THE_OVERLAP: [&str; 2] = [
-    "3acc631264a57ede2c5e5096a50e2a8561b3aafdd6ec7ec4df7e3242d5a05bb0",
-    "af2d6b47db2aaa84323168e7a5ca5842fd122c4e4d5f9c9b5a60a00ff6a33be4",
+    "d31f45dc42d745d65bf17b2566827491787ef1ad95a2d4e08ecaf446b7eb3d84",
+    "978c3cb125701c319053cd6439423ef554c8e271a74dfa22d234e326adb21155",
 ];
 
 pub(super) fn digest(proved: &BlockProved<Fp, Ext>) -> String {

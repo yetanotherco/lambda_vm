@@ -324,7 +324,7 @@ fn prove_retry(pause: RetryPause) -> BlockProved<Fp, Ext> {
     use sha3::{Digest, Sha3_256};
     assert_eq!(
         format!("{:x}", Sha3_256::digest(&pinned)),
-        "3c3446596d55a988cb22660ceebdc3adc024800cedd6652efb4815a866f4a41b",
+        "df4a9e10be4e9a720b7229b2e0c76ce2d23c937d6d1e0cfe8278196cf0e3a8d4",
     );
     assert_eq!(bytes(&proved), pinned);
     verify_local(&airs, &block, &config, &proved).expect("proof verifies");

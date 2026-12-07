@@ -2669,6 +2669,7 @@ mod tests {
             grind: GrindBits::default(),
             format: multilinear::whir_chain::ChainFormat::DEFAULT,
         }
+        .with_test_round_form(24)
     }
 
     /// The ADD table's own constraint: every row really is an addition.
@@ -4363,7 +4364,7 @@ mod tests {
         ChainConfig {
             format: multilinear::whir_chain::ChainFormat {
                 stack: StackVars::new(cap).expect("a legal cap"),
-                ..multilinear::whir_chain::ChainFormat::DEFAULT
+                ..config().format
             },
             ..config()
         }

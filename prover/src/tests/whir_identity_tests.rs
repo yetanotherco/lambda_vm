@@ -89,6 +89,7 @@ fn config() -> ChainConfig {
         grind: GrindBits::uniform(4),
         format: multilinear::whir_chain::ChainFormat::DEFAULT,
     }
+    .with_test_round_form(24)
 }
 
 /// The same posture with no proof of work — the deterministic control.
@@ -97,6 +98,7 @@ fn config_unground() -> ChainConfig {
         grind: GrindBits::default(),
         ..config()
     }
+    .with_test_round_form(24)
 }
 
 fn eq_operations() -> Vec<EqOperation> {

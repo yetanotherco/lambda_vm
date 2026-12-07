@@ -43,6 +43,7 @@ fn config(argue: ArgueFormat) -> ChainConfig {
             ..ChainFormat::DEFAULT
         },
     }
+    .with_test_round_form(24)
 }
 
 fn batched(bin_log_cells: u8) -> ChainConfig {
@@ -1263,28 +1264,29 @@ const PINNED_FIXTURES: [(usize, usize, u8, bool); 5] = [
 
 /// sha3-256 of each fixture's proof (bincode) and of the transcript's state
 /// after it, under the BLAKE3 trees and sponge (re-pinned when the keccak
-/// configuration was deleted; first pinned at `exp/b3-base` 6c1a9faf6, before
+/// configuration was deleted, and again under the WHIR round form at a test
+/// target; first pinned at `exp/b3-base` 6c1a9faf6, before
 /// the GKR slot packing existed).
 const PINNED_BYTES: [(&str, &str); 5] = [
     (
-        "26c321512b6f1e326a254bf48f17f0c363fe3677d6db4d87fe55a49a32f7e7ee",
-        "dc93fe1e9cd1af2ccaae2281bdd738b45092cc8cb2ff0b0dbb9a3b4c867f99ba",
+        "6ea2b80a201698d4c7fc6c94d65fd2fb0cfb3d1b75b5a3d0c2da3b00eb8ec91a",
+        "7259a44c4f706c4d230007db18987ca82dd329bd8126545a6ec04aa85d177743",
     ),
     (
-        "7b089884c2cb8dddbc01ec5ec266114308a2c26654fe244305d7486ad9ed6e07",
-        "fed317cb924b641d4c66b483c36b680453aa82ff9bb6a95f89c84f3a318aa59d",
+        "2751468e9a5df39f5e8dd4dc7a8989004821a2b193e6f47142145c1e52eb73b1",
+        "7105c5a989b3fe9f07d8381daf279a9108220ede32caecaf0cd229e02569aee9",
     ),
     (
-        "309634ecd23ddaebc3f8c102570091893b605bc93b2e41bd75f4fe2a845580e8",
-        "99830219260eb64a2caccf25a493ad2f272c40e0c460d6583f06909b54eedea9",
+        "84ef1f7e490fd2cd6b9065db518f896ee090a02eaa1d3d87338717adb4d34299",
+        "f292ca0124bb6e8af05f02090e66e2253cef76bffbd9e27d19ef18c53a78e08b",
     ),
     (
-        "cff41ee9853c13c762ca2335f3501e35731ae3b9a0cef217f103bf88669ac55d",
-        "847cb3a2a749e5a892e32e1bc1ef2cd7143503975506cb7e81ef75be91f1e0cf",
+        "6e691dea9d483ca5db1f77dfe87691805e65efb014f0eac1e1862e60871ddc3d",
+        "f0d731aae5f7b0583efc912307a5458a045c86980b2d1ffd25f61339455dd58b",
     ),
     (
-        "9d57093cabacf63d256e42417acd00e913f232139a33fdcfdf1c0c05b25f61ad",
-        "74ca31c9c7feb43118aba8b3fefa189fb01aa02e575fe61e2b8059c025de7802",
+        "fe5236f518db3568d7cbc196545733f53f16b4ecc85473e9f6873b929947b5dc",
+        "07f0ff1993ce1887e446a88a0630d395a563562d5ae0096758946db50a3d05df",
     ),
 ];
 

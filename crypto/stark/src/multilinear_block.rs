@@ -7874,6 +7874,7 @@ mod commit_ood_point_tests {
                 ..ChainFormat::DEFAULT
             },
         }
+        .with_test_round_form(24)
     }
 
     /// ★ A group's label: leaf 0's are the group indices (a block of one

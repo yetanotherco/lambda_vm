@@ -50,6 +50,7 @@ fn config() -> ChainConfig {
         grind: GrindBits::default(),
         format: multilinear::whir_chain::ChainFormat::DEFAULT,
     }
+    .with_test_round_form(24)
 }
 
 /// Four operations: equal and unequal, inverted and not. Distinct, so the

@@ -1669,6 +1669,31 @@ impl ChainConfig {
         })
     }
 
+    /// Tests only: this config under the WHIR round form at an 8-bit test
+    /// target over chains of at most `max_vars` variables, its round-0 count
+    /// re-derived so [`check_round_form`] accepts it. Production code never
+    /// calls it.
+    pub fn with_test_round_form(self, max_vars: usize) -> Self {
+        const TEST_BITS: u8 = 8;
+        let union = (1..=max_vars)
+            .map(|m| self.rounds(m))
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let config = Self {
+            num_queries: crate::query_count::num_queries(
+                self.log_blowup,
+                union,
+                TEST_BITS,
+                self.grind.query,
+            ),
+            ..self
+        };
+        config
+            .with_whir_rounds(DEFAULT_SHRINK, TEST_BITS, max_vars)
+            .expect("the default shrink is in range")
+    }
+
     /// This round-form config with each tree's cap held to its own query
     /// count ([`WhirRounds::caps_by_queries`]). `None` with no round form
     /// stamped.

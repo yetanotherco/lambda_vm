@@ -33,7 +33,8 @@ fn grouped_leg_stream(heights: &[usize], n_stack: usize) -> (usize, u64) {
         num_queries: 3,
         grind: GrindBits::uniform(8),
         format,
-    };
+    }
+    .with_test_round_form(n_stack);
     let layout = multilinear::stacking::StackedLayout::build(heights, n_stack).expect("packs");
     let shape = ChainShape::for_hash(&cfg, n_stack, WrapHash::Blake3);
     let domain = multilinear::whir::Domain::<GoldilocksField>::new(n_stack + cfg.log_blowup)
@@ -121,8 +122,8 @@ type StreamPin = (&'static [usize], usize, (usize, u64));
 /// selectors run past `k0`. A pin moves only with the emitted program; move it
 /// in both files together.
 const GROUPED_LEG_STREAMS: [StreamPin; 2] = [
-    (&[8; 5], 8, (7343, 0x85e0_16b3_3a06_9b4a)),
-    (&[8, 3, 8, 2, 4, 8], 8, (7337, 0xc13d_e188_5a8d_fe53)),
+    (&[8; 5], 8, (5808, 0xe222_df77_9968_4f4f)),
+    (&[8, 3, 8, 2, 4, 8], 8, (5802, 0xc2e9_cdd3_0a9b_1174)),
 ];
 
 #[test]

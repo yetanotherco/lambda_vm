@@ -1906,7 +1906,8 @@ mod tests {
             num_queries: 3,
             grind: GrindBits::default(),
             format: multilinear::whir_chain::ChainFormat::DEFAULT,
-        };
+        }
+        .with_test_round_form(24);
         // Domain in the base field, columns in the degree-3 extension.
         let n_stack = constraint_argument::one_stack(num_vars, layout.columns.len());
         let trace = CommittedTrace::<Fp, Ext>::commit_views(
