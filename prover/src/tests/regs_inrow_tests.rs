@@ -337,7 +337,7 @@ fn prove_built_with(
 
 /// The verifier's check a forged block is meant to fail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Check {
+pub(crate) enum Check {
     /// The buses' balance.
     Balance,
     /// The constraint sumcheck's final equation.
@@ -381,7 +381,7 @@ impl Check {
 /// check but `check`. `None` when it is refused by `check` alone (that check's
 /// error with every check on, and verified with it off: the forgery is whole
 /// save for what `check` reads); otherwise both verdicts, to report.
-fn refused_by(
+pub(crate) fn refused_by(
     proof: &block_whir::BlockWhirProof,
     elf: &[u8],
     format: &BlockFormat,
