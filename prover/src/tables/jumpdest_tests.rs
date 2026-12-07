@@ -143,7 +143,7 @@ impl Scene {
         // The memory: every word message of the rows, replayed in timestamp
         // order over the page (a message's old word is what it claims).
         let mut msgs = Vec::new();
-        let mut steps: HashMap<Vec<u64>, u64> = HashMap::new();
+        let mut steps: HashMap<Vec<u64>, FE> = HashMap::new();
         for t in &tables {
             for r in 0..t.num_rows() {
                 let g = |c: usize| *t.get_main(r, c);
@@ -161,7 +161,8 @@ impl Scene {
                     if bi.bus_id == u64::from(BusId::MemWordMsg) {
                         msgs.push(v);
                     } else if bi.bus_id == u64::from(BusId::JumpDestStep) {
-                        *steps.entry(v).or_default() += m.canonical_u64();
+                        let count = steps.entry(v).or_insert(FE::zero());
+                        *count += m;
                     }
                 }
             }
@@ -231,8 +232,8 @@ impl Scene {
             for (c, &v) in rows[r].iter().enumerate() {
                 t.main_table.set(r, c, FE::from(v));
             }
-            let n = steps.get(rows[r].as_slice()).copied().unwrap_or(0);
-            t.main_table.set(r, jumpdest_step::MU, FE::from(n));
+            let n = steps.get(rows[r].as_slice()).copied().unwrap_or(FE::zero());
+            t.main_table.set(r, jumpdest_step::MU, n);
         });
         // Counted once: a tuple's later rows (none but a forger's) take none.
         let mut stepper = stepper;
@@ -376,9 +377,10 @@ fn code(n: usize) -> Vec<u8> {
 }
 
 /// The honest calls every forgery starts from: 65 bytes (a PUSH3 across the
-/// word), one byte, 64 bytes ending in a PUSH32 cut by the end, and 130
-/// bytes analysed in place (the bitmap over its own code), at 100, 104, 108
-/// and 112.
+/// word), one byte, 64 bytes ending in a PUSH32 cut by the end, 130 bytes
+/// analysed in place (the bitmap over its own code), and three bytes with a
+/// JUMPDEST in the middle, at 100, 104, 108, 112 and 116. Their rows: 0 and 1,
+/// 2, 3, 4 to 6, 7.
 fn honest_ops() -> Vec<JumpdestOperation> {
     let mut cut = code(63);
     cut.push(0x7f);
@@ -387,13 +389,13 @@ fn honest_ops() -> Vec<JumpdestOperation> {
         op(&[0x5b], 0x5b, DATA + 0x100, DATA + 0x810, 104),
         op(&cut, 0x5b, DATA + 0x200, DATA + 0x818, 108),
         op(&code(130), 0x5b, DATA + 0x400, DATA + 0x400, 112),
+        op(&[0x00, 0x5b, 0x00], 0x5b, DATA + 0x600, DATA + 0x820, 116),
     ]
 }
 
 /// ★ Honest calls balance and write the executor's bitmap: a PUSH crossing
 /// the word, a PUSH32 cut by the end, JUMPDEST bytes past the code in its
 /// last word, a call analysed in place, and a call cut across two tables.
-#[test]
 fn jd_honest_calls_balance_and_write_the_walks_bitmap() {
     let mut scene = Scene::of(honest_ops());
     // The in-place call's three rows start at row 4: cut after its first.
@@ -430,7 +432,6 @@ fn forge_lane(scene: &mut Scene, row: usize, lane: usize, byte: u64, next: u8, h
 /// decompositions of one word), are each a lookup with no row; a forger's own
 /// step table answers them but is not the verifier's (the control: the
 /// fixed columns are what refuses).
-#[test]
 fn jd_a_lane_steps_only_as_the_table_says() {
     // Lane 2 of the first call is 0x5b in PUSH1's data (state 1).
     let mut hit = Scene::of(honest_ops());
@@ -459,7 +460,6 @@ fn jd_a_lane_steps_only_as_the_table_says() {
 /// ★ The word written is the real lanes' hits: a bit set past the code's end
 /// (a JUMPDEST byte in the last word's tail) is refused by the word's sum;
 /// with that sum taken out the forged word is written and accepted.
-#[test]
 fn jd_the_word_written_is_the_real_lanes_hits() {
     let mut scene = Scene::of(honest_ops());
     // The first call's second row has one real byte; lane 2 is a tail 0x5b
@@ -485,7 +485,6 @@ fn jd_the_word_written_is_the_real_lanes_hits() {
 /// ★ The length is x12's: a 65-byte call laid out as a 64-byte one (its last
 /// row dropped, its first made the last) balances every bus but the register
 /// read; with the read taken out it is accepted, its second word unwritten.
-#[test]
 fn jd_the_length_is_the_registers() {
     let mut scene = Scene::of(honest_ops());
     scene.rows.remove(1);
@@ -508,7 +507,6 @@ fn jd_the_length_is_the_registers() {
 /// ★ Every row chains from its call: the in-place call's middle row dropped
 /// leaves its neighbours' links apart; with the links taken out the two
 /// rows left stand alone and are accepted.
-#[test]
 fn jd_every_row_chains_from_its_call() {
     let mut scene = Scene::of(honest_ops());
     // Rows 4, 5, 6 are the in-place call's.
@@ -525,7 +523,6 @@ fn jd_every_row_chains_from_its_call() {
 
 /// ★ A call starts with no PUSH data pending: a first row walked from one
 /// pending byte drops its first JUMPDEST; only `F·s[0]` refuses it.
-#[test]
 fn jd_a_call_starts_with_nothing_pending() {
     let mut scene = Scene::of(honest_ops());
     let mut r = scene.rows[2].clone();
@@ -555,7 +552,6 @@ fn jd_a_call_starts_with_nothing_pending() {
 /// `(A − E)·(64 − U)`, and a last row holding one byte of the two left (its
 /// second JUMPDEST masked) by `E·(R + 1 − U)`; each is accepted with its rule
 /// taken out.
-#[test]
 fn jd_the_real_lanes_are_the_bytes_left() {
     // Rows 5 and 6 are the in-place call's second (64 bytes) and last (2).
     for (row, real, rule) in [(5, 63, constraint::FULL), (6, 1, constraint::END)] {
@@ -576,9 +572,126 @@ fn jd_the_real_lanes_are_the_bytes_left() {
     }
 }
 
+/// ★ A JUMPDEST lane's real bytes are a prefix: a last row with a hole (lane
+/// 1 masked, lane 2 past the code taken in its place, the count kept) writes
+/// a tail byte's JUMPDEST for the real one; only `v[2]·(1 − v[1])` refuses
+/// it, and with that rule out it is accepted.
+fn jd_the_real_lanes_are_a_prefix() {
+    let mut scene = Scene::of(honest_ops());
+    let r = &scene.rows[6];
+    assert!(r.last && r.real == 2 && r.hits[..3] == [true, true, true]);
+    let rule = constraint::V_PREFIX + 1;
+    scene.cells.extend([
+        (6, cols::V + 1, 0),
+        (6, cols::V + 2, 1),
+        (6, cols::OUT, 0b101),
+    ]);
+    let bench = scene.bench();
+    let v = verdict(&bench);
+    assert!(
+        v.left.is_empty() && !v.broken.is_empty() && v.broken.iter().all(|b| b.2 == rule),
+        "{v:?}"
+    );
+    assert!(verdict_without(&bench, &[rule]).accepted());
+    assert_eq!(final_word(&bench, DATA + 0x410), Some(0b101));
+}
+
+/// ★ Each real-byte flag is a bit: on the three-byte call's row, `v[1] = 2`
+/// (the count kept, `1 + 2 + 0`) moves the middle JUMPDEST's bit from 1 to 2;
+/// only `v[1]`'s bit rule refuses it, and with that rule out it is accepted.
+fn jd_each_real_flag_is_a_bit() {
+    let mut scene = Scene::of(honest_ops());
+    let r = &scene.rows[7];
+    assert!(r.first && r.last && r.real == 3 && r.word() == 0b010);
+    let rule = constraint::V_BITS + 1;
+    scene.cells.extend([
+        (7, cols::V + 1, 2),
+        (7, cols::V + 2, 0),
+        (7, cols::OUT, 0b100),
+    ]);
+    let bench = scene.bench();
+    let v = verdict(&bench);
+    assert!(
+        v.left.is_empty() && !v.broken.is_empty() && v.broken.iter().all(|b| b.2 == rule),
+        "{v:?}"
+    );
+    assert!(verdict_without(&bench, &[rule]).accepted());
+    assert_eq!(final_word(&bench, DATA + 0x820), Some(0b100));
+}
+
+/// ★ A padding row is no call's first or last row. A padding row with `F`
+/// set in the one-byte call's first row's place (it takes the call and the
+/// register reads, and passes the call's link to the real row, now not
+/// first) is refused by `F·(1 − A)` alone, and accepted with that rule out:
+/// a guard, since the real row then holds the same bytes and state and
+/// writes the walk's word. A padding row with `E` set is refused by
+/// `E·(1 − A)` and by `(A − E)·(64 − U)`: the second rule implies the first.
+fn jd_a_padding_row_is_no_first_or_last_row() {
+    let mut scene = Scene::of(honest_ops());
+    let call = scene.rows[2].clone();
+    assert!(call.first && call.last);
+    scene.rows[2].first = false;
+    let at = scene.rows.len();
+    scene.rows.push(Row {
+        last: false,
+        real: 0,
+        bytes: [0; LANES],
+        states: [0; LANES + 1],
+        hits: [false; LANES],
+        ..call.clone()
+    });
+    scene.cells.push((at, cols::A, 0));
+    let bench = scene.bench();
+    let v = verdict(&bench);
+    let rule = constraint::FIRST_ACTIVE;
+    assert!(
+        v.left.is_empty() && !v.broken.is_empty() && v.broken.iter().all(|b| b.2 == rule),
+        "{v:?}"
+    );
+    assert!(verdict_without(&bench, &[rule]).accepted());
+    assert_eq!(final_word(&bench, DATA + 0x810), Some(1));
+    let mut last = Scene::of(honest_ops());
+    let at = last.rows.len();
+    last.cells.extend([(at, cols::E, 1)]);
+    last.rows.push(Row {
+        first: false,
+        last: false,
+        real: 0,
+        bytes: [0; LANES],
+        states: [0; LANES + 1],
+        hits: [false; LANES],
+        ..call
+    });
+    last.cells.extend([(at, cols::A, 0), (at, cols::F, 0)]);
+    let v = verdict(&last.bench());
+    let broken: std::collections::BTreeSet<usize> = v.broken.iter().map(|b| b.2).collect();
+    assert!(
+        broken.contains(&constraint::LAST_ACTIVE) && broken.contains(&constraint::FULL),
+        "{v:?}"
+    );
+}
+
+/// ★ JUMPDEST's rules (`tables::jumpdest`), each a case: the honest calls,
+/// then one forgery a rule with its control.
+#[test]
+fn jumpdest_rules_hold() {
+    crate::tables::run_cases!(
+        jd_honest_calls_balance_and_write_the_walks_bitmap,
+        jd_a_lane_steps_only_as_the_table_says,
+        jd_the_word_written_is_the_real_lanes_hits,
+        jd_the_length_is_the_registers,
+        jd_every_row_chains_from_its_call,
+        jd_a_call_starts_with_nothing_pending,
+        jd_the_real_lanes_are_the_bytes_left,
+        jd_the_real_lanes_are_a_prefix,
+        jd_each_real_flag_is_a_bit,
+        jd_a_padding_row_is_no_first_or_last_row,
+        jd_counts_and_the_step_table,
+    );
+}
+
 /// The interaction and constraint counts the module states, and the step
 /// table: `2^14` rows, each the executor's step of its state and byte.
-#[test]
 fn jd_counts_and_the_step_table() {
     assert_eq!(bus_interactions().len(), NUM_INTERACTIONS);
     assert_eq!(NUM_INTERACTIONS, 84);
