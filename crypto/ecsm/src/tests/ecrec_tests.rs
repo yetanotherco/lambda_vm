@@ -282,7 +282,8 @@ fn an_r_that_is_no_curve_x_has_no_key() {
 }
 
 /// Every witness keeps the parity's low bit only, as the row's `PAR` column
-/// (a bit) and the call (passed `recid & 1`) read it: a key, no key because
+/// (a bit) reads it (the call itself bails on a wider parity,
+/// [`a_parity_above_one_bails`]): a key, no key because
 /// `r` is no curve x (`r = 5`), and a bail (`r = 0`), each asked with
 /// parity 2 and 3, hold the witness of parity 0 and 1.
 #[test]
@@ -316,6 +317,30 @@ fn every_witness_keeps_the_paritys_low_bit() {
         compute_ecrec_witness(&zero_r, &msg, 3).status(),
         ECREC_STATUS_BAIL
     );
+}
+
+/// The call's answer for a parity other than 0 or 1 is a bail, never the
+/// answer for its low bit: a key, no key and a bail input alike.
+#[test]
+fn a_parity_above_one_bails() {
+    let mut next = rng(13);
+    let (d, k) = (scalar(&mut next), scalar(&mut next));
+    let msg = [0x5Au8; 32];
+    let (key_sig, parity) = sign(d, k, &msg).expect("a valid signature");
+    assert!(ecrecover(&key_sig, &msg, parity).is_some());
+    let mut five = [0u8; 64];
+    five[31] = 5;
+    five[63] = 1;
+    for sig in [key_sig, five] {
+        for wide in [2u8, 3, 4, 27, 255] {
+            assert_eq!(
+                crate::ecrec::ecrec_answer_and_chains(&sig, &msg, wide),
+                (EcrecAnswer::Bail, false),
+                "parity {wide}"
+            );
+            assert_eq!(ecrecover(&sig, &msg, wide), None, "parity {wide}");
+        }
+    }
 }
 
 /// A hash of zero or N (`u1 = 0`): the key is `u2·R`, the second chain's point.

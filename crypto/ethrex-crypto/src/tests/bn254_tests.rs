@@ -69,19 +69,22 @@ fn bn254_provider_slice_contract() {
             );
         }
     }
-    // Both provider defaults reduce coordinates modulo p before testing infinity.
+    // NativeCrypto's default reduces a coordinate modulo p before testing
+    // infinity; the provider refuses it, as EIP-196/197 require
+    // (`bn254_provider_refuses_unreduced_coordinates`).
     let modulus = ark_bn254::Fq::MODULUS;
     use ark_ff::{BigInteger, PrimeField};
-    point[..32].copy_from_slice(&modulus.to_bytes_be());
-    point[32..64].fill(0);
-    for provider in [&fast as &dyn Crypto, &software] {
-        assert_eq!(provider.bn254_g1_add(&point, &point).unwrap(), [0; 64]);
-        assert!(provider
-            .bn254_pairing_check(&[(&point, &[0; 130])])
-            .unwrap());
-    }
-    // The provider consumes only the first 128 G2 bytes and reduces its
-    // coordinates. LEVM separately rejects these unreduced encodings.
+    let mut at_p = point.clone();
+    at_p[..32].copy_from_slice(&modulus.to_bytes_be());
+    at_p[32..64].fill(0);
+    assert_eq!(software.bn254_g1_add(&at_p, &at_p).unwrap(), [0; 64]);
+    assert!(software
+        .bn254_pairing_check(&[(&at_p, &[0; 130])])
+        .unwrap());
+    assert!(fast.bn254_g1_add(&at_p, &at_p).is_err());
+    assert!(fast.bn254_pairing_check(&[(&at_p, &[0; 130])]).is_err());
+    // The provider consumes only the first 128 G2 bytes. LEVM rejects an
+    // unreduced encoding, and so does the provider (NativeCrypto reduces it).
     let pair = super::repeated_g2::adjacency(super::repeated_g2::Curve::Bn254)[0].clone();
     let (g, q) = pair[..192].split_at(64);
     let extended = [q, &[0x11, 0x22]].concat();
@@ -90,17 +93,19 @@ fn bn254_provider_slice_contract() {
     let x = num_bigint::BigUint::from_bytes_be(&q[..32])
         + num_bigint::BigUint::from_bytes_be(&modulus.to_bytes_be());
     unreduced_q[..32].copy_from_slice(&x.to_bytes_be());
+    let pairs = vec![(g, extended.as_slice()), (g, &other_tail)];
+    let reference = software.bn254_pairing_check(&pairs);
+    assert!(reference.is_ok());
+    assert_eq!(
+        format!("{:?}", fast.bn254_pairing_check(&pairs)),
+        format!("{reference:?}")
+    );
     for pairs in [
-        vec![(g, extended.as_slice()), (g, &other_tail)],
         vec![(g, q), (g, &unreduced_q)],
-        vec![(g, &unreduced_q), (point.as_slice(), &unreduced_q)],
+        vec![(g, &unreduced_q), (at_p.as_slice(), &unreduced_q)],
     ] {
-        let reference = software.bn254_pairing_check(&pairs);
-        assert!(reference.is_ok());
-        assert_eq!(
-            format!("{:?}", fast.bn254_pairing_check(&pairs)),
-            format!("{reference:?}")
-        );
+        assert!(software.bn254_pairing_check(&pairs).is_ok());
+        assert!(fast.bn254_pairing_check(&pairs).is_err());
     }
     for (p, q) in [
         (&point[..63], &[0u8; 128][..]),
@@ -109,6 +114,58 @@ fn bn254_provider_slice_contract() {
         assert_eq!(
             format!("{:?}", fast.bn254_pairing_check(&[(p, q)])),
             format!("{:?}", software.bn254_pairing_check(&[(p, q)]))
+        );
+    }
+}
+
+/// ★ The provider refuses a coordinate at or above p itself (EIP-196/197),
+/// whatever its caller checked: `(p + 1, 2)` is the generator once reduced,
+/// `(p, 2)` and `(1, p)` reduce to points off the curve, `(p, 0)` to infinity,
+/// and a G2 coordinate `x + p` to the point `x` names. Each is refused by
+/// ecAdd, ecMul and the pairing check.
+#[test]
+fn bn254_provider_refuses_unreduced_coordinates() {
+    use ark_ff::{BigInteger, PrimeField};
+    use num_bigint::BigUint;
+    let fast = LambdaVmEcsmCrypto;
+    let modulus = BigUint::from_bytes_be(&ark_bn254::Fq::MODULUS.to_bytes_be());
+    let word = |v: &BigUint| {
+        let bytes = v.to_bytes_be();
+        let mut out = [0u8; 32];
+        out[32 - bytes.len()..].copy_from_slice(&bytes);
+        out
+    };
+    let point = |x: &BigUint, y: &BigUint| [word(x), word(y)].concat();
+    let (one, two, zero) = (BigUint::from(1u8), BigUint::from(2u8), BigUint::from(0u8));
+    let generator = point(&one, &two);
+    assert!(fast.bn254_g1_add(&generator, &[0; 64]).is_ok());
+    let mut scalar = [0u8; 32];
+    scalar[31] = 3;
+    for (bad, what) in [
+        (point(&(&modulus + &one), &two), "(p + 1, 2)"),
+        (point(&modulus, &two), "(p, 2)"),
+        (point(&one, &modulus), "(1, p)"),
+        (point(&modulus, &zero), "(p, 0)"),
+    ] {
+        assert!(fast.bn254_g1_add(&bad, &[0; 64]).is_err(), "add {what}");
+        assert!(fast.bn254_g1_add(&generator, &bad).is_err(), "add {what}, second");
+        assert!(fast.bn254_g1_mul(&bad, &scalar).is_err(), "mul {what}");
+        assert!(
+            fast.bn254_pairing_check(&[(&bad, &[0; 128])]).is_err(),
+            "pairing {what}"
+        );
+    }
+    let pair = super::repeated_g2::adjacency(super::repeated_g2::Curve::Bn254)[0].clone();
+    let (g, q) = pair[..192].split_at(64);
+    assert!(fast.bn254_pairing_check(&[(g, q)]).is_ok());
+    for limb in 0..4 {
+        let mut unreduced = q.to_vec();
+        let at = 32 * limb;
+        let v = BigUint::from_bytes_be(&q[at..at + 32]) + &modulus;
+        unreduced[at..at + 32].copy_from_slice(&word(&v));
+        assert!(
+            fast.bn254_pairing_check(&[(g, &unreduced)]).is_err(),
+            "G2 limb {limb} + p"
         );
     }
 }

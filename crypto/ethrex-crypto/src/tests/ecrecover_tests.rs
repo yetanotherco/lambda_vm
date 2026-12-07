@@ -202,10 +202,21 @@ fn the_provider_answers_as_ethrex_on_every_edge() {
             );
         }
 
-        // Every recovery id, including the invalid ones; a hash of zero and of N.
-        for recid in [0u8, 1, 2, 3, 4, 27, 28, 255] {
+        // Both recovery ids; the invalid ones are refused (ethrex's trait
+        // default reads their low bit, libsecp256k1 refuses or reads R.x = r + N:
+        // the provider refuses). A hash of zero and of N.
+        for recid in [0u8, 1] {
             let [ours, ethrex] = both(&sig, recid, &msg);
             assert_eq!(ours, ethrex, "case {cases} recid {recid}");
+        }
+        for recid in [2u8, 3, 4, 27, 28, 255] {
+            assert!(
+                matches!(
+                    LambdaVmEcsmCrypto.secp256k1_ecrecover(&sig, recid, &msg),
+                    Err(CryptoError::InvalidRecoveryId)
+                ),
+                "case {cases}: recovery id {recid} is refused"
+            );
         }
         for z in [[0u8; 32], n_bytes] {
             let [ours, ethrex] = both(&sig, recid, &z);

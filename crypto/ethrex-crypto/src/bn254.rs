@@ -2,11 +2,11 @@
 //! individual field operations and compare the whole provider with NativeCrypto.
 //!
 //! LEVM checks every coordinate below `p` before it calls the provider
-//! (EIP-196/197); here, as in `NativeCrypto`'s default, a coordinate is
-//! reduced modulo `p` before the infinity and curve checks. A direct caller
-//! that skips LEVM's check gets the reduced point, not a refusal. The inputs
-//! are read at their EVM widths (64, 128 and 32 bytes); bytes past them are
-//! ignored, as by `NativeCrypto`.
+//! (EIP-196/197), and the provider checks again: a coordinate at or above
+//! `p` is refused (`InvalidPoint`), not reduced as by `NativeCrypto`'s
+//! default, so a direct caller that skips LEVM's check gets the refusal the
+//! EIPs require. The inputs are read at their EVM widths (64, 128 and 32
+//! bytes); bytes past them are ignored, as by `NativeCrypto`.
 mod constants;
 mod field;
 mod pairing;
@@ -27,11 +27,15 @@ impl Affine<Fp2> {
     }
 }
 
+/// A coordinate at or above `p`.
+const UNREDUCED: CryptoError = CryptoError::InvalidPoint("coordinate not below the field modulus");
+
 fn g1(bytes: &[u8], short: &'static str, invalid: &'static str) -> Result<Affine<Fp>, CryptoError> {
     let bytes = bytes.get(..64).ok_or(CryptoError::InvalidInput(short))?;
+    let read = |s: &[u8]| Fp::from_be(s).ok_or(UNREDUCED);
     let p = Affine {
-        x: Fp::from_be(&bytes[..32]),
-        y: Fp::from_be(&bytes[32..]),
+        x: read(&bytes[..32])?,
+        y: read(&bytes[32..])?,
     };
     // G1 has cofactor one.
     p.on_curve(&Fp::small(3))
@@ -43,10 +47,11 @@ fn g2(bytes: &[u8]) -> Result<Affine<Fp2>, CryptoError> {
     let bytes = bytes
         .get(..128)
         .ok_or(CryptoError::InvalidInput("G2 must be 128 bytes"))?;
-    let read = |s: &[u8]| Fp2(Fp::from_be(&s[32..]), Fp::from_be(&s[..32]));
+    let fp = |s: &[u8]| Fp::from_be(s).ok_or(UNREDUCED);
+    let read = |s: &[u8]| Ok::<_, CryptoError>(Fp2(fp(&s[32..])?, fp(&s[..32])?));
     let q = Affine {
-        x: read(&bytes[..64]),
-        y: read(&bytes[64..]),
+        x: read(&bytes[..64])?,
+        y: read(&bytes[64..])?,
     };
     if q.infinity() {
         return Ok(q);
@@ -76,7 +81,7 @@ pub(super) fn add(a: &[u8], b: &[u8]) -> Result<[u8; 64], CryptoError> {
 }
 
 /// `[K]P` by the bn254 multiplication call (`ECALL −17`) for a 32-byte
-/// scalar. `p` passed `g1`: on the curve, its coordinates reduced. The call
+/// scalar. `p` passed `g1`: on the curve, its coordinates below `p`. The call
 /// takes a finite point and a scalar not `≡ 0 (mod r)`, so infinity and the
 /// six multiples of `r` below `2^256` are answered here, with infinity; every
 /// other input is one call on aligned copies.

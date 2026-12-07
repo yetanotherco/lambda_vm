@@ -34,6 +34,11 @@ pub(crate) fn recover_key(
     recid: u8,
     msg: &[u8; 32],
 ) -> Result<[u8; 64], CryptoError> {
+    // Only the parity of R's y is recovered: an id of 2 or 3 (R.x = r + N)
+    // is refused, never read as its low bit.
+    if recid > 1 {
+        return Err(CryptoError::InvalidRecoveryId);
+    }
     #[cfg(target_arch = "riscv64")]
     {
         if !scalar_in_range(&sig[..32]) || !scalar_in_range(&sig[32..]) {
@@ -97,7 +102,7 @@ fn ecrec_call(sig: &[u8; 64], recid: u8, msg: &[u8; 32]) -> EcrecCall {
     }
     let mut out = Out([0u8; 72]);
     out.0[64] = 1;
-    let parity = u64::from(recid & 1);
+    let parity = u64::from(recid);
     if syscalls::ecrecover_fits(&out.0, sig, msg) {
         syscalls::ecrecover(&mut out.0, sig, msg, parity);
     } else {
@@ -128,10 +133,9 @@ fn ecrec_call(sig: &[u8; 64], recid: u8, msg: &[u8; 32]) -> EcrecCall {
 /// `RecoveryFailed`. This path decides every signature the ECREC call does not
 /// recover, and it makes no VM call.
 ///
-/// A recovery id of 2 or 3 would mean `R.x = r + N` (probability ~2^-128; never
-/// for the precompile). It is not handled: only the low bit is read, so recovery
-/// ids 2 and 3 decompress the point with x = r exactly as 0 and 1 do (as the ECREC
-/// call does, which is passed `recid & 1`).
+/// `recid` is 0 or 1 ([`recover_key`] refuses the rest): a recovery id of 2 or 3
+/// would mean `R.x = r + N` (probability ~2^-128; never for the precompile), which
+/// this recovery does not compute.
 fn software_ecrecover(sig: &[u8; 64], recid: u8, msg: &[u8; 32]) -> Result<[u8; 64], CryptoError> {
     let r_bytes = <&FieldBytes>::from(&sig[..32]);
     let s_bytes = <&FieldBytes>::from(&sig[32..]);
@@ -147,7 +151,7 @@ fn software_ecrecover(sig: &[u8; 64], recid: u8, msg: &[u8; 32]) -> Result<[u8; 
     }
 
     // Decompress R from r and the recovery-id parity bit.
-    let y_is_odd = (recid & 1) != 0;
+    let y_is_odd = recid == 1;
     let r_point: Option<AffinePoint> =
         AffinePoint::decompress(r_bytes, u8::from(y_is_odd).into()).into();
     let Some(r_point) = r_point else {

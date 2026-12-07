@@ -71,13 +71,21 @@ impl Fp {
         Self([n, 0, 0, 0])
     }
 
-    pub fn from_be(bytes: &[u8]) -> Self {
+    /// The 32 big-endian bytes as a residue, or `None` at or above `p`:
+    /// EIP-196/197 refuse such a coordinate, and so does the provider, even
+    /// when its caller skips LEVM's check (it does not reduce).
+    pub fn from_be(bytes: &[u8]) -> Option<Self> {
         let mut words = [0; 4];
         for (word, chunk) in words.iter_mut().zip(bytes.rchunks_exact(8)) {
             *word = u64::from_be_bytes(chunk.try_into().unwrap());
         }
-        // The provider default reduces even when called outside the EVM range check.
-        Self(words).add(&Self::ZERO)
+        // Little-endian words: compare from the most significant.
+        let below = words
+            .iter()
+            .rev()
+            .cmp(super::constants::MODULUS.iter().rev())
+            .is_lt();
+        below.then_some(Self(words))
     }
 
     pub fn write_be(&self, bytes: &mut [u8]) {

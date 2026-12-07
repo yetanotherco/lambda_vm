@@ -183,7 +183,8 @@ impl EcrecAnswer {
 }
 
 /// The executor's entry point: what the call writes. `parity` is the requested
-/// parity of `R`'s y (the recovery id's low bit).
+/// parity of `R`'s y, 0 or 1: any other value bails (the executor refuses it
+/// before the call), never read as its low bit.
 pub fn ecrec_answer(sig_be: &[u8; 64], msg_be: &[u8; 32], parity: u8) -> EcrecAnswer {
     ecrec_answer_and_chains(sig_be, msg_be, parity).0
 }
@@ -196,6 +197,9 @@ pub fn ecrec_answer_and_chains(
     msg_be: &[u8; 32],
     parity: u8,
 ) -> (EcrecAnswer, bool) {
+    if parity > 1 {
+        return (EcrecAnswer::Bail, false);
+    }
     match answer(sig_be, msg_be, parity) {
         Answer::Chains(rec) => match &rec.q {
             Some(q) => (EcrecAnswer::Key(be32(&q.x), be32(&q.y)), true),
