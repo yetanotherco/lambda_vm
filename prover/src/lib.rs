@@ -329,6 +329,9 @@ pub enum Error {
     /// A timestamp would reach 2^32, past the CPU's 32-bit clock: the run's
     /// buses cannot balance (`tables::trace_builder::clock`).
     ClockPastLimit(String),
+    /// A block statement lists more runtime pages than a block holds
+    /// ([`block_whir::BLOCK_MAX_RUNTIME_PAGES`]).
+    RuntimePagesPastCap { pages: u64, cap: u64 },
 }
 
 impl fmt::Display for Error {
@@ -351,6 +354,10 @@ impl fmt::Display for Error {
             Error::Recursion(msg) => write!(f, "recursion helper error: {msg}"),
             Error::MalformedPageLayout(msg) => write!(f, "malformed page layout: {msg}"),
             Error::ClockPastLimit(msg) => write!(f, "clock past its limit: {msg}"),
+            Error::RuntimePagesPastCap { pages, cap } => write!(
+                f,
+                "the statement lists {pages} runtime pages; a block holds at most {cap}"
+            ),
         }
     }
 }

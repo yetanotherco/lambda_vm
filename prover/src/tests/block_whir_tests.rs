@@ -4751,6 +4751,65 @@ fn an_ecrec_count_past_the_block_bound_is_refused_at_the_frame() {
     );
 }
 
+/// ★ End to end: a proof restated with a runtime range one page past
+/// [`block_whir::BLOCK_MAX_RUNTIME_PAGES`], and a stated table for each of its
+/// pages, is refused at the frame by the runtime page cap's error, before the
+/// verifier builds any page table's `OFFSET` (counted where
+/// [`offset_column_of`](crate::tables::page_w::offset_column_of) builds it)
+/// or any page AIR; the honest verification builds both.
+///
+/// Mutation: the cap dropped from `block_frame`; the error is no longer the
+/// cap's.
+#[test]
+fn a_proof_past_the_runtime_page_cap_is_refused_before_any_offset_column() {
+    let elf = asm_elf_bytes("sub");
+    let format = many_groups();
+    let mut proof = prove(&elf, &format, &options(MaxRowsConfig::default(), 16));
+    let offsets = || crate::tables::page_w::OFFSET_COLUMNS_BUILT.with(std::cell::Cell::get);
+    let airs = || crate::PAGE_AIRS_BUILT.with(std::cell::Cell::get);
+    let (o, a) = (offsets(), airs());
+    assert!(verify(&proof, &elf, &format));
+    assert!(
+        offsets() > o,
+        "the honest verification builds its OFFSET columns"
+    );
+    assert!(airs() > a, "the honest verification builds its page AIRs");
+
+    let cap = block_whir::BLOCK_MAX_RUNTIME_PAGES;
+    let listed: u64 = proof.runtime_page_ranges.iter().map(|r| r.count).sum();
+    proof.runtime_page_ranges.push(crate::RuntimePageRange {
+        base: 1 << 40,
+        count: cap + 1,
+    });
+    // A stated table (and, one argument a table, a table argument) for each
+    // added page: the page list is within what the statement's tables hold,
+    // so the cap is what refuses it.
+    let added = cap as usize + 1;
+    proof.table_num_vars.extend(std::iter::repeat_n(15, added));
+    let argument = proof.proof.tables[0].clone();
+    proof
+        .proof
+        .tables
+        .extend(std::iter::repeat_n(argument, added));
+    let (o, a) = (offsets(), airs());
+    let refused =
+        block_whir::verify_block_whir(&proof, &elf, &ProofOptions::default_test_options(), &format);
+    assert_eq!(
+        offsets(),
+        o,
+        "an OFFSET column was built before the refusal"
+    );
+    assert_eq!(airs(), a, "a page AIR was built before the refusal");
+    assert!(
+        matches!(
+            &refused,
+            Err(crate::Error::RuntimePagesPastCap { pages, cap: c })
+                if *pages == listed + cap + 1 && *c == cap
+        ),
+        "the frame must refuse it with the cap's error, got {refused:?}"
+    );
+}
+
 /// What makes a block's ECREC tables, however many, prove what one table
 /// proves: the rows of several accepted ECREC (or ECREC_W) tables, put into
 /// one table and padded with zero rows, are an accepted one-table witness

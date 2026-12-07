@@ -337,6 +337,38 @@ pub(crate) fn check_table_count(tables: usize) -> Result<(), Error> {
     Ok(())
 }
 
+/// The most runtime pages (the zero-initialised pages of
+/// [`BlockWhirProof::runtime_page_ranges`], neither the ELF's nor the private
+/// input's) a block statement may list: a verifier constant, never in the
+/// transcript. `2^14` pages of 256 KiB are 4 GiB: the guest's heap window
+/// `[0, 0xC000_0000)` (the syscalls allocator's ceiling) is 12,288 pages, and
+/// the other 4,096 (1 GiB) are for the stack, which grows down from
+/// `STACK_TOP`, and any other page. The private input is counted apart (at
+/// most `max_private_input_pages`). A mainnet block of about 52 Mgas lists 264
+/// runtime pages, one of 28.5 Mgas 139.
+///
+/// The verifier builds every zero page table's `OFFSET` column, one field
+/// element a row, before any root is read; with the table cap alone a
+/// statement could list about a million pages and make it build some 256 GiB.
+/// At this cap that is at most `2^14 · 2^15` elements, 4 GiB. A larger program
+/// lifts it by evaluating `OFFSET` in closed form, as the in-guest leaf does.
+pub const BLOCK_MAX_RUNTIME_PAGES: u64 = 1 << 14;
+
+/// Refuses runtime page ranges listing more than [`BLOCK_MAX_RUNTIME_PAGES`]
+/// pages in all, before any page table is cut from them.
+pub(crate) fn check_runtime_pages(ranges: &[RuntimePageRange]) -> Result<(), Error> {
+    let pages = ranges
+        .iter()
+        .fold(0u64, |pages, range| pages.saturating_add(range.count));
+    if pages > BLOCK_MAX_RUNTIME_PAGES {
+        return Err(Error::RuntimePagesPastCap {
+            pages,
+            cap: BLOCK_MAX_RUNTIME_PAGES,
+        });
+    }
+    Ok(())
+}
+
 /// Refuses `groups` over `max_groups` ([`BlockFormat::max_groups`]). The
 /// verifier refuses a statement with more ([`block_frame`]), and the prover
 /// refuses as its groups close, so a block the verifier would refuse is not

@@ -750,14 +750,20 @@ fn statement_at(format: &BlockFormat) -> (OwnedBlockStatement, Vec<PageTable>) {
 
 /// [`statement_at`] with a heap of `heap` zero pages from page 64.
 fn statement_with_heap(format: &BlockFormat, heap: u64) -> (OwnedBlockStatement, Vec<PageTable>) {
+    statement_with_heap_at(format, 64 * PAGE, heap)
+}
+
+/// [`statement_at`] with a heap of `heap` zero pages from `base`.
+fn statement_with_heap_at(
+    format: &BlockFormat,
+    base: u64,
+    heap: u64,
+) -> (OwnedBlockStatement, Vec<PageTable>) {
     let elf = crate::test_utils::asm_elf_bytes("all_instructions_64");
     let program = executor::elf::Elf::load(&elf).expect("the ELF loads");
     let opts = ProofOptions::default_test_options();
     let runtime_page_ranges = vec![
-        crate::RuntimePageRange {
-            base: 64 * PAGE,
-            count: heap,
-        },
+        crate::RuntimePageRange { base, count: heap },
         crate::RuntimePageRange {
             base: STACK_TOP_PAGE,
             count: 1,
@@ -1158,6 +1164,60 @@ fn a_statement_over_the_table_maximum_is_refused_before_its_program_loads() {
     assert!(block_whir::check_table_count(block_whir::BLOCK_MAX_TABLES + 1).is_err());
 }
 
+/// ★ A statement lists at most [`block_whir::BLOCK_MAX_RUNTIME_PAGES`] runtime
+/// pages: a heap of the cap and the stack's page, one past it, is refused by
+/// that rule's error before any page AIR is built (without the rule, at runs
+/// of 64 pages the statement frames, and the verifier would go on to build
+/// every page table's `OFFSET`). At the cap exactly the rule passes: at runs
+/// of 64 pages the statement frames, one PAGE_W AIR a page table; at runs of
+/// 16 its tables, one group each, are refused by the group maximum instead.
+///
+/// Mutation: the rule dropped from `block_frame`; the statement past the cap
+/// frames at runs of 64 pages.
+#[test]
+fn a_statement_past_the_runtime_page_cap_is_refused_before_its_page_airs() {
+    const HEAP: u64 = 1 << 40;
+    let cap = block_whir::BLOCK_MAX_RUNTIME_PAGES;
+    for run_log2 in [6u8, 4] {
+        let format = words().with_page_run(run_log2);
+        let (over, _) = statement_with_heap_at(&format, HEAP, cap);
+        let (built, framed) =
+            page_airs_built(|| super::word_memory_tests::frame_of(&over, &format));
+        assert!(
+            matches!(
+                &framed,
+                Err(crate::Error::RuntimePagesPastCap { pages, cap: c })
+                    if *pages == cap + 1 && *c == cap
+            ),
+            "runs of 2^{run_log2}: {:?}",
+            framed.err()
+        );
+        assert_eq!(
+            built, 0,
+            "runs of 2^{run_log2}: no PAGE AIR before the refusal"
+        );
+
+        let (at, tables) = statement_with_heap_at(&format, HEAP, cap - 1);
+        let (built, framed) = page_airs_built(|| super::word_memory_tests::frame_of(&at, &format));
+        if run_log2 == 6 {
+            let frame = framed.unwrap_or_else(|e| panic!("at the cap: {e:?}"));
+            assert_eq!(frame.page_tables, tables);
+            assert_eq!(built, tables.len(), "one PAGE_W AIR a page table");
+        } else {
+            assert!(
+                matches!(&framed, Err(crate::Error::InvalidTableCounts(e)) if e.contains("groups — a block takes at most")),
+                "runs of 2^{run_log2}: {:?}",
+                framed.err()
+            );
+        }
+    }
+    let range = |count| crate::RuntimePageRange { base: HEAP, count };
+    assert!(block_whir::check_runtime_pages(&[range(cap)]).is_ok());
+    assert!(block_whir::check_runtime_pages(&[range(cap - 1), range(1)]).is_ok());
+    assert!(block_whir::check_runtime_pages(&[range(cap), range(1)]).is_err());
+    assert!(block_whir::check_runtime_pages(&[range(u64::MAX), range(u64::MAX)]).is_err());
+}
+
 /// ★ The verifier frames only a program and an output an execution can
 /// have, and refuses the others with an error, never a panic: an ELF with an
 /// executable word that does not decode (the frame panicked building DECODE),
@@ -1217,9 +1277,12 @@ fn the_frame_refuses_a_program_or_an_output_no_execution_has() {
 /// ★ A word statement whose one aligned range lists 2^20 zero pages costs one
 /// AIR a stated page table, never one a page. At runs of 16 pages its 2^16 page
 /// tables put it over the table maximum, refused before anything is built; at
-/// runs of 32 and 64 pages its 2^15 and 2^14 page tables, each at its stated
-/// height, are built and held (one PAGE_W AIR a table), and the frame refuses
-/// the statement only at its groups. The line it prints is each case's time.
+/// runs of 32 and 64 pages its 2^15 and 2^14 stated page tables are within it,
+/// and the statement is refused by the runtime page cap
+/// ([`block_whir::BLOCK_MAX_RUNTIME_PAGES`]), again before any page AIR is
+/// built (at the cap the frame builds one PAGE_W AIR a table:
+/// [`a_statement_past_the_runtime_page_cap_is_refused_before_its_page_airs`]).
+/// The line it prints is each case's time.
 #[test]
 fn a_million_zero_pages_cost_one_air_a_page_table() {
     const PAGES: u64 = 1 << 20;
@@ -1247,36 +1310,34 @@ fn a_million_zero_pages_cost_one_air_a_page_table() {
         let t = std::time::Instant::now();
         let (built, framed) = page_airs_built(|| super::word_memory_tests::frame_of(&big, &format));
         let secs = t.elapsed().as_secs_f64();
-        let page_tables = tables.len() + added;
-        let why = match framed {
-            Err(crate::Error::InvalidTableCounts(why)) => why,
-            other => panic!("runs of 2^{run_log2}: {:?}", other.err()),
-        };
         let tables = big.table_num_vars.len();
-        // One PAGE_W AIR a stated page table (none when the count is refused
-        // first), never one a page.
-        let want = if tables > block_whir::BLOCK_MAX_TABLES {
-            0
-        } else {
-            page_tables
-        };
-        assert_eq!(built, want, "runs of 2^{run_log2}: the PAGE_W AIRs built");
-        if tables > block_whir::BLOCK_MAX_TABLES {
+        // No PAGE_W AIR: the table count or the runtime page cap refuses
+        // first.
+        assert_eq!(built, 0, "runs of 2^{run_log2}: the PAGE_W AIRs built");
+        let why = if tables > block_whir::BLOCK_MAX_TABLES {
+            let why = match framed {
+                Err(crate::Error::InvalidTableCounts(why)) => why,
+                other => panic!("runs of 2^{run_log2}: {:?}", other.err()),
+            };
             assert_eq!(
                 why,
                 format!("{tables} tables — a block states at most 65536"),
                 "runs of 2^{run_log2}"
             );
+            why
         } else {
-            assert_eq!(
-                why,
-                format!(
-                    "the groups cover {} of {tables} tables",
-                    statement.table_num_vars.len()
+            let runtime = PAGES + 21;
+            assert!(
+                matches!(
+                    &framed,
+                    Err(crate::Error::RuntimePagesPastCap { pages, cap })
+                        if *pages == runtime && *cap == block_whir::BLOCK_MAX_RUNTIME_PAGES
                 ),
-                "runs of 2^{run_log2}: held to the groups, after the page tables"
+                "runs of 2^{run_log2}: {:?}",
+                framed.err()
             );
-        }
+            format!("{}", framed.err().expect("refused"))
+        };
         println!(
             "MILLION ZERO PAGES 2^{run_log2}: {added} page tables · {tables} stated · refused in \
              {secs:.2} s: {why}"

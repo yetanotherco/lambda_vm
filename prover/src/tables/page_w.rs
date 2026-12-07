@@ -587,8 +587,18 @@ pub fn offset_column() -> Vec<FE> {
     offset_column_of(ROWS)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The `OFFSET` columns [`offset_column_of`] built on this thread: a test
+    /// reads it around a verification.
+    pub(crate) static OFFSET_COLUMNS_BUILT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// `OFFSET` of a table of `rows` rows: `0..rows`, the row's word in it.
 pub fn offset_column_of(rows: usize) -> Vec<FE> {
+    #[cfg(test)]
+    OFFSET_COLUMNS_BUILT.with(|built| built.set(built.get() + 1));
     (0..rows as u64).map(FE::from).collect()
 }
 

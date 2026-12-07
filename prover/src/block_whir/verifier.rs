@@ -112,6 +112,9 @@ pub(crate) fn block_frame_laps(
         statement.num_private_input_pages,
         max_block_pages(page_room, format),
     )?;
+    // At most the runtime pages a block holds, before any page table (and so
+    // any page's fixed column) is built from them.
+    check_runtime_pages(statement.runtime_page_ranges)?;
     // The page tables: cut by the verifier from its own page list, at its own
     // page runs.
     let page_tables = block_page_tables(&page_configs, format)?;
