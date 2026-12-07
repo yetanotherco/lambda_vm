@@ -1,37 +1,12 @@
-//! Constraint templates for the 64-bit VM prover.
-//!
-//! This module provides reusable constraint templates using the Goldilocks field.
-//!
-//! ## Templates
-//!
-//! - **IS_BIT**: Enforces that a value is binary (0 or 1)
-//!   - Constraint: `cond * X * (1-X) = 0`
-//!
-//! - **ADD**: 64-bit addition with carries as inline expressions
-//!   - lhs, rhs, sum: DWordWL (2 × 32-bit words)
-//!   - Embeds carry constraints inline
+//! Goldilocks templates for bit constraints and split-word addition with inline carry expressions.
 
 use crate::tables::types::{GoldilocksExtension, GoldilocksField};
-
-// =========================================================================
-// Constants
-// =========================================================================
 
 /// 2^32 for word combining and carry extraction
 pub const SHIFT_32: u64 = 1u64 << 32;
 
-/// Precomputed: (2^32)^(-1) mod p where p = 2^64 - 2^32 + 1.
-/// Avoids ~72 multiplications per inv() call in constraint hot loops.
-/// Verify: INV_SHIFT_32 * SHIFT_32 ≡ 1 (mod p)
+/// Inverse of `2^32` in Goldilocks. Precompute it to avoid inversion in row evaluation.
 pub const INV_SHIFT_32: u64 = 18446744065119617026;
-
-// =========================================================================
-// ADD Template (Embedded Carry Approach)
-// =========================================================================
-
-// -------------------------------------------------------------------------
-// AddOperand - Flexible operand representation for ADD constraints
-// -------------------------------------------------------------------------
 
 /// A term in a linear combination: coeff * column OR constant.
 ///
@@ -50,13 +25,8 @@ pub enum AddLinearTerm {
     Constant(i64),
 }
 
-/// Inline term storage for one limb of an [`AddOperand::Linear`]: at most
-/// 4 terms (the byte-packed [`AddOperand::from_dword_bl`] limb is the widest).
-///
-/// Operands are constructed INSIDE the per-row constraint bodies (the CPU
-/// table builds two per row; KECCAK builds three per lane × 25 lanes), so
-/// this must not heap-allocate — a `Vec` here costs allocations per operand
-/// per LDE row.
+/// Inline storage for a limb of [`AddOperand::Linear`]. Four terms fit the widest byte-packed limb
+/// in [`AddOperand::from_dword_bl`]. Keep it inline to avoid allocation on every LDE row.
 #[derive(Debug, Clone, Copy)]
 pub struct AddTerms {
     terms: [AddLinearTerm; Self::CAP],
@@ -99,19 +69,8 @@ impl core::ops::Deref for AddTerms {
     }
 }
 
-/// An ADD operand representing a 64-bit value as [lo, hi] words.
-///
-/// Supports various representations:
-/// - DWordWL: 2 consecutive columns (most common case)
-/// - Linear: Arbitrary linear combinations for lo and hi limbs
-///
-/// The Linear variant handles:
-/// - Constants: `AddOperand::constant(42)` → lo=42, hi=0
-/// - Word → DWordWL: `AddOperand::from_word(col)` → lo=col, hi=0
-/// - DWordHL → DWordWL: `AddOperand::from_dword_hl(col)` → repack 4 halves
-/// - DWordWHH → DWordWL: `AddOperand::from_dword_whh(col)` → repack 2 halves + word
-/// - DWordBL → DWordWL: `AddOperand::from_dword_bl(col)` → repack 8 bytes
-/// - Expressions: `AddOperand::linear(...)` → arbitrary linear combinations
+/// An ADD operand supplies two 32-bit limbs from consecutive columns or linear expressions. The
+/// caller supplies the range checks for the representation it uses.
 #[derive(Debug, Clone, Copy)]
 pub enum AddOperand {
     /// Two consecutive columns (DWordWL): evaluates to [col, col+1]
@@ -263,18 +222,8 @@ impl AddOperand {
     }
 }
 
-// =========================================================================
-// Single-body emit functions (ConstraintBuilder front-end)
-// =========================================================================
-//
-// The single-body emit functions: one body written against the generic
-// `ConstraintBuilder` serves the compiled prover folder, the verifier folder
-// and IR capture.
-//
-// Each `emit_*` takes the constraint index it emits at; the matching
-// `*_meta` returns the idx-ordered metadata (declared degree; default
-// zerofier shape — none of these templates override period/offset/
-// exemptions).
+// The same ConstraintBuilder bodies serve prover, verifier and IR capture. Emitters and metadata
+// use the same indices and the default zerofier.
 
 use stark::constraints::builder::ConstraintBuilder;
 
@@ -346,14 +295,9 @@ fn add_operand_hi<B: ConstraintBuilder<GoldilocksField, GoldilocksExtension>>(
     }
 }
 
-/// The high carry of an `emit_add_pair` relation as a bare expression: `1` exactly
-/// when `lhs + rhs` overflows 64 bits, `0` otherwise, given the same operands the
-/// `ADD` itself was emitted with.
-///
-/// `emit_add_pair` only range-checks that carry as a bit, which is what the spec's
-/// `ADD` template does and which leaves wraparound provable. A caller that must
-/// forbid the wraparound multiplies this by its gate and emits the product as a
-/// constraint of its own, the way `ADDNW` used to.
+/// Compute the high carry from the same operands as [`emit_add_pair`]. This is an integer overflow
+/// bit when the limbs are canonical. ADD constrains it to a bit, so callers that forbid wraparound
+/// must also pin it to zero under their gate.
 pub fn add_pair_carry_hi<B: ConstraintBuilder<GoldilocksField, GoldilocksExtension>>(
     b: &B,
     lhs: &AddOperand,
@@ -366,7 +310,8 @@ pub fn add_pair_carry_hi<B: ConstraintBuilder<GoldilocksField, GoldilocksExtensi
     (add_operand_hi(b, lhs) + add_operand_hi(b, rhs) + carry_0 - add_operand_hi(b, sum)) * inv_2_32
 }
 
-/// The ADD carry pair, emitted from ONE body at `idx` and `idx + 1`:
+/// Constrain both computed carries to bits. The caller must bind each limb to a canonical 32-bit
+/// word, or the field relation does not enforce integer addition.
 ///
 /// ```text
 /// carry_0 = (lhs.lo + rhs.lo − sum.lo)·2⁻³²
@@ -374,7 +319,7 @@ pub fn add_pair_carry_hi<B: ConstraintBuilder<GoldilocksField, GoldilocksExtensi
 /// emit:     [cond·] carry_i·(1 − carry_i)      at idx, idx+1
 /// ```
 ///
-/// `cond` is the sum of the `cond_cols` flags (empty = unconditional).
+/// `cond` sums the supplied flags. An empty list applies the constraints unconditionally.
 pub fn emit_add_pair<B: ConstraintBuilder<GoldilocksField, GoldilocksExtension>>(
     b: &mut B,
     idx: usize,

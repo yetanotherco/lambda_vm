@@ -1,7 +1,7 @@
 [target.riscv64im-lambda-vm-elf]
 rustflags = [
   "-C", "link-arg=-e",
-  "-C", "link-arg=main",
+  "-C", "link-arg=_vm_entry",
   "--cfg", "getrandom_backend=\"custom\"",
   "-C", "passes=lower-atomic"
 ]

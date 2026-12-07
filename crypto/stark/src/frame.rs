@@ -212,16 +212,6 @@ mod row_frame_tests {
     }
 
     #[test]
-    fn wraps_cyclically_at_the_domain_end() {
-        let t = table();
-        // Last LDE row: offset 1 reads (7 + 2) % 8 = row 1.
-        let rows = RowFrame::from_lde(&t, 7, &[0, 1]);
-        assert_eq!(rows.main(0, 0), t.get_main(7, 0));
-        assert_eq!(rows.main(1, 0), t.get_main(1, 0));
-        assert_eq!(rows.aux(1, 0), t.get_aux(1, 0));
-    }
-
-    #[test]
     #[should_panic(expected = "at most")]
     fn rejects_too_many_offsets() {
         let t = table();

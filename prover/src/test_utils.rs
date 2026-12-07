@@ -1,148 +1,38 @@
-//! Shared utilities for tests and benchmarks.
+//! Shared AIR and trace utilities.
 //!
 //! This module contains common helper functions used across:
-//! - Integration tests (`src/tests/prove_elfs_tests.rs`)
-//! - Benchmarks (`benches/vm_prover_benchmark.rs`)
+//! - The tests under `src/tests/`
 //!
 //! Functions include:
 //! - ELF execution helpers
 //! - Lookup collection from executor logs
 //! - Minimal trace generation for testing
-//! - AIR creation helpers
+//!
+//! The table AIR constructors live in [`crate::table_airs`]; they are re-exported
+//! here for the tests.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 
-use crypto::fiat_shamir::is_transcript::IsStarkTranscript;
 use executor::elf::Elf;
 use executor::vm::execution::Executor;
 use executor::vm::instruction::decoding::Instruction;
 use executor::vm::logs::Log;
 use executor::vm::memory::U64HashMap;
-use math::field::element::FieldElement;
 use stark::constraints::builder::{ConstraintSet, EmptyConstraints};
 use stark::debug::validate_trace;
-use stark::domain::Domain;
 use stark::lookup::{
     AirWithBuses, AuxiliaryTraceBuildData, BusInteraction, BusValue, NullBoundaryConstraintBuilder,
 };
 use stark::proof::options::ProofOptions;
-use stark::proof::stark::MultiProof;
-use stark::prover::{IsStarkProver, Prover, ProvingError};
-#[cfg(feature = "disk-spill")]
-use stark::storage_mode::StorageMode;
 use stark::trace::TraceTable;
 use stark::traits::AIR;
 
-use crate::constraints::cpu::CpuConstraints;
-use crate::tables::bitwise::{
-    BitwiseOperation, BitwiseOperationType, bus_interactions as bitwise_bus_interactions,
-    cols as bitwise_cols,
-};
-use crate::tables::branch::{
-    BranchConstraints, bus_interactions as branch_bus_interactions, cols as branch_cols,
-};
-use crate::tables::bytewise::{
-    bus_interactions as bytewise_bus_interactions, cols as bytewise_cols,
-};
-use crate::tables::cpu::{
-    CpuOperation, bus_interactions as cpu_bus_interactions, cols as cpu_cols,
-};
-use crate::tables::cpu32::{
-    Cpu32Constraints, bus_interactions as cpu32_bus_interactions, cols as cpu32_cols,
-};
-use crate::tables::decode::{bus_interactions as decode_bus_interactions, cols as decode_cols};
-use crate::tables::dvrm::{
-    DvrmConstraints, bus_interactions as dvrm_bus_interactions, cols as dvrm_cols,
-};
-use crate::tables::ecdas::{
-    EcdasConstraints, bus_interactions as ecdas_bus_interactions, cols as ecdas_cols,
-};
-use crate::tables::ecsm::{
-    EcsmConstraints, bus_interactions as ecsm_bus_interactions, cols as ecsm_cols,
-};
-use crate::tables::eq::{EqConstraints, bus_interactions as eq_bus_interactions, cols as eq_cols};
-use crate::tables::halt::{bus_interactions as halt_bus_interactions, cols as halt_cols};
-use crate::tables::hint::{
-    HintConstraints, bus_interactions as hint_bus_interactions, cols as hint_cols,
-};
-use crate::tables::is_wh::{bus_interactions as is_wh_bus_interactions, cols as is_wh_cols};
-use crate::tables::keccak::{
-    KeccakConstraints, bus_interactions as keccak_bus_interactions, cols as keccak_cols,
-};
-use crate::tables::keccak_rc::{
-    bus_interactions as keccak_rc_bus_interactions, cols as keccak_rc_cols,
-};
-use crate::tables::keccak_rnd::{
-    KeccakRndConstraints, bus_interactions as keccak_rnd_bus_interactions, cols as keccak_rnd_cols,
-};
-use crate::tables::load::{
-    LoadConstraints, bus_interactions as load_bus_interactions, cols as load_cols,
-};
-use crate::tables::lt::{
-    LtConstraints, LtOperation, bus_interactions as lt_bus_interactions, cols as lt_cols,
-};
-use crate::tables::memw::{
-    MemwConstraints, bus_interactions as memw_bus_interactions, cols as memw_cols,
-};
-use crate::tables::memw_aligned::{
-    MemwAlignedConstraints, bus_interactions as memw_aligned_bus_interactions,
-    cols as memw_aligned_cols,
-};
-use crate::tables::memw_register::{
-    MemwRegisterConstraints, bus_interactions as memw_register_bus_interactions,
-    cols as memw_register_cols,
-};
-use crate::tables::mul::{
-    MulConstraints, bus_interactions as mul_bus_interactions, cols as mul_cols,
-};
-use crate::tables::page::{bus_interactions as page_bus_interactions, cols as page_cols};
-use crate::tables::register::{
-    bus_interactions as register_bus_interactions, cols as register_cols,
-};
-use crate::tables::shift::{
-    ShiftConstraints, bus_interactions as shift_bus_interactions, cols as shift_cols,
-};
-use crate::tables::store::{
-    StoreConstraints, bus_interactions as store_bus_interactions, cols as store_cols,
-};
-use crate::tables::types::{BusId, GoldilocksExtension, GoldilocksField};
+use crate::tables::bitwise::BitwiseOperation;
+use crate::tables::cpu::CpuOperation;
+use crate::tables::decode::DecodeTable;
+use crate::tables::types::BusId;
 
-pub type F = GoldilocksField;
-pub type E = GoldilocksExtension;
-pub type FE = FieldElement<F>;
-
-/// A boxed VM table AIR. Each table's `AirWithBuses<..., XxxConstraints>` is a
-/// distinct concrete type now that the constraint set is a type parameter, so
-/// the heterogeneous per-table AIRs are stored behind a trait object.
-pub type VmAir = Box<dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>>;
-
-/// The concrete `AirWithBuses` for a table with constraint set `CS`. The
-/// `create_*_air` helpers return this so callers can still chain the inherent
-/// `.with_name` / `.with_preprocessed` builder methods before boxing into a
-/// [`VmAir`].
-pub type ConcreteVmAir<CS> = AirWithBuses<F, E, NullBoundaryConstraintBuilder, (), CS>;
-
-type GoldilocksPair<'a, PI> = (
-    &'a dyn AIR<Field = F, FieldExtension = E, PublicInputs = PI>,
-    &'a mut TraceTable<F, E>,
-    &'a PI,
-);
-
-pub fn multi_prove_ram<PI>(
-    air_trace_pairs: Vec<GoldilocksPair<'_, PI>>,
-    transcript: &mut (impl IsStarkTranscript<E, F> + Clone + Send),
-) -> Result<MultiProof<F, E, PI>, ProvingError>
-where
-    PI: Send + Sync + Clone,
-{
-    Prover::<F, E, PI>::multi_prove(
-        air_trace_pairs,
-        transcript,
-        #[cfg(feature = "disk-spill")]
-        StorageMode::Ram,
-    )
-}
+pub use crate::table_airs::*;
 
 // =============================================================================
 // Soundness regression helpers (negative AIR tests)
@@ -172,8 +62,7 @@ pub fn busless_air<CS: ConstraintSet<F, E> + 'static>(
 /// Run `validate_trace` for a bus-less chip AIR over a main-only trace.
 /// Returns `true` iff every transition constraint holds on every row.
 pub fn validate_busless(air: &VmAir, trace: &TraceTable<F, E>) -> bool {
-    let domain = Domain::new(air.as_ref(), trace.num_rows());
-    validate_trace(air.as_ref(), &(), trace, &domain, &[], None)
+    validate_trace(air.as_ref(), &(), trace, &[], None)
 }
 
 /// Number of transition constraints a production builder registers on top of its
@@ -225,26 +114,14 @@ pub fn is_halfword_sender_columns(interactions: &[BusInteraction]) -> Vec<usize>
 /// REGISTER commitment for a monolithic proof of `elf` that committed
 /// `public_output`: FINI pinned to the halted state, as the production prover and
 /// verifier build it.
-pub fn halted_register_commitment(
-    options: &ProofOptions,
+#[cfg(test)]
+pub(crate) fn halted_register_commitment(
+    _options: &ProofOptions,
     elf: &Elf,
     public_output: &[u8],
-) -> stark::config::Commitment {
+) -> crate::RegisterFiles {
     let committed_bytes = u32::try_from(public_output.len()).expect("public output fits in u32");
-    crate::tables::register::halted_commitment(options, elf.entry_point, committed_bytes)
-}
-
-/// REGISTER commitment matching `traces`: INIT `init` and FINI as the REGISTER
-/// trace holds it. This is what a prover commits for its own trace (a non-final
-/// continuation epoch does it honestly; a forged run gets a root the halted
-/// verifier does not recompute).
-pub fn trace_register_commitment(
-    options: &ProofOptions,
-    init: &[u32],
-    traces: &crate::tables::trace_builder::Traces,
-) -> stark::config::Commitment {
-    let fini = crate::tables::register::fini_from_trace(&traces.register);
-    crate::tables::register::compute_precomputed_commitment(options, init, &fini)
+    crate::RegisterFiles::halted(elf.entry_point, committed_bytes)
 }
 
 // =============================================================================
@@ -284,6 +161,75 @@ pub fn run_asm_elf(name: &str) -> (Elf, Vec<Log>, U64HashMap<Instruction>) {
     (elf, result.logs, result.instructions)
 }
 
+/// The tables of a whole run, built by the windowed builder as one window (the
+/// word memory format, in-row registers): what a test that reads or tampers
+/// with one run's tables builds them with.
+#[cfg(test)]
+pub(crate) fn whole_run_traces(
+    program: &Elf,
+    logs: &[Log],
+    max_rows: &crate::tables::MaxRowsConfig,
+) -> Result<crate::tables::trace_builder::Traces, crate::Error> {
+    crate::tables::trace_builder::WindowedTraceBuilder::new(program, &[], max_rows)?.finish(logs)
+}
+
+/// The AIR set of `program`'s word-format trace set `traces`, as the block
+/// prover builds it: [`word_airs`] of the set's counts, CPU heights, output
+/// and pages. What a test pairs a word trace set's tables with.
+#[cfg(test)]
+pub(crate) fn word_trace_airs(
+    program: &Elf,
+    opts: &ProofOptions,
+    traces: &crate::tables::trace_builder::Traces,
+) -> crate::VmAirs {
+    word_airs(
+        program,
+        opts,
+        &traces.table_counts(),
+        crate::cpu_heights_from_traces(traces),
+        &traces.public_output_bytes,
+        traces.word_counts(),
+        &traces.page_configs,
+        &traces.call_counts(),
+    )
+}
+
+/// The block prover's AIR set ([`crate::block_airs`] under the in-row
+/// register format, KECCAK_RND's full byte checks and ECDAS's byte relations)
+/// of a word-format run of `program`: the tables [`crate::VmAirs::new`]
+/// builds for `table_counts` and `cpu_heights`, a PAGE_W table a page of
+/// `page_configs`, `word_counts` tables of each word family and the call
+/// tables `call_counts` states ([`crate::tables::trace_builder::Traces::call_counts`]).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn word_airs(
+    program: &Elf,
+    opts: &ProofOptions,
+    table_counts: &crate::TableCounts,
+    cpu_heights: Vec<usize>,
+    public_output: &[u8],
+    word_counts: [usize; 7],
+    page_configs: &[crate::tables::page::PageConfig],
+    call_counts: &[[u64; 2]],
+) -> crate::VmAirs {
+    let inputs = crate::BlockAirInputs::new(opts, program, cpu_heights, public_output)
+        .expect("the block's inputs");
+    let mut airs = crate::block_airs(
+        program,
+        opts,
+        table_counts,
+        &inputs,
+        crate::tables::keccak_rnd::KeccakRndForm::Full,
+        crate::tables::ecdas::EcdasForm::Bytes,
+    );
+    airs.with_word_memory_at(opts, word_counts, page_configs, 0)
+        .expect("the word tables");
+    let calls = crate::call_tables::call_tables_of(call_counts).expect("the call tables");
+    airs.with_call_tables(opts, &calls)
+        .expect("the call tables' AIRs");
+    airs
+}
+
 // =============================================================================
 // Lookup Collection Functions
 // =============================================================================
@@ -293,822 +239,107 @@ pub fn collect_bitwise_ops_from_logs(
     logs: &[Log],
     instructions: &U64HashMap<Instruction>,
 ) -> Vec<BitwiseOperation> {
+    let decode = DecodeTable::from_instructions(instructions);
     logs.iter()
         .enumerate()
         .flat_map(|(i, log)| {
-            let instruction = *instructions.get(&log.current_pc).unwrap();
-            let op = CpuOperation::from_log_and_instruction(log, (i as u64) * 4, instruction);
-            op.collect_bitwise_ops()
+            let row = decode.row(log.current_pc).unwrap();
+            let op = CpuOperation::from_log(log, (i as u64) * 4, decode.entry(row), row);
+            decode.op(&op).collect_bitwise_ops()
         })
         .collect()
 }
 
-/// Collect LT lookups from executor logs.
+/// A production AIR behind the common trait object, paired with its label.
+pub type LabeledAir = (
+    &'static str,
+    Box<dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>>,
+);
+
+/// Every production table AIR, constructed and boxed behind the common trait
+/// object.
 ///
-/// For each instruction that triggers an SLT or BLT operation, creates an LtOperation
-/// with the arg1, arg2, and signed values.
-pub fn collect_lt_lookups_from_logs(
-    logs: &[Log],
-    instructions: &U64HashMap<Instruction>,
-) -> Vec<LtOperation> {
-    use executor::vm::instruction::decoding::{ArithOp, Comparison};
-
-    let mut lookups = Vec::new();
-
-    for log in logs {
-        let instruction = *instructions.get(&log.current_pc).unwrap();
-
-        let is_slt = matches!(
-            &instruction,
-            Instruction::Arith {
-                op: ArithOp::SetLessThan,
-                ..
-            } | Instruction::Arith {
-                op: ArithOp::SetLessThanU,
-                ..
-            } | Instruction::ArithImm {
-                op: ArithOp::SetLessThan,
-                ..
-            } | Instruction::ArithImm {
-                op: ArithOp::SetLessThanU,
-                ..
-            } | Instruction::ArithW {
-                op: ArithOp::SetLessThan,
-                ..
-            } | Instruction::ArithW {
-                op: ArithOp::SetLessThanU,
-                ..
-            } | Instruction::ArithImmW {
-                op: ArithOp::SetLessThan,
-                ..
-            } | Instruction::ArithImmW {
-                op: ArithOp::SetLessThanU,
-                ..
-            }
-        );
-
-        let is_blt = matches!(
-            &instruction,
-            Instruction::Branch {
-                cond: Comparison::LessThan,
-                ..
-            } | Instruction::Branch {
-                cond: Comparison::LessThanUnsigned,
-                ..
-            } | Instruction::Branch {
-                cond: Comparison::GreaterOrEqual,
-                ..
-            } | Instruction::Branch {
-                cond: Comparison::GreaterOrEqualUnsigned,
-                ..
-            }
-        );
-
-        if is_slt || is_blt {
-            let signed = matches!(
-                &instruction,
-                Instruction::Arith {
-                    op: ArithOp::SetLessThan,
-                    ..
-                } | Instruction::ArithImm {
-                    op: ArithOp::SetLessThan,
-                    ..
-                } | Instruction::ArithW {
-                    op: ArithOp::SetLessThan,
-                    ..
-                } | Instruction::ArithImmW {
-                    op: ArithOp::SetLessThan,
-                    ..
-                } | Instruction::Branch {
-                    cond: Comparison::LessThan,
-                    ..
-                } | Instruction::Branch {
-                    cond: Comparison::GreaterOrEqual,
-                    ..
-                }
-            );
-
-            let arg1 = log.src1_val;
-            let arg2 = match &instruction {
-                Instruction::ArithImm { imm, .. } | Instruction::ArithImmW { imm, .. } => {
-                    *imm as i64 as u64
-                }
-                _ => log.src2_val,
-            };
-
-            lookups.push(LtOperation::new(arg1, arg2, signed));
-        }
-    }
-
-    lookups
+/// AIR-construction only — no ELF, no program execution — so this runs
+/// anywhere. There is no ELF-free registry to iterate instead (`VmAirs::n` needs
+/// a real ELF plus preprocessed-commitment builds, and omits zero-count tables),
+/// so this list is hand-maintained — but exactly once.
+pub fn production_airs(proof_options: &ProofOptions) -> Vec<LabeledAir> {
+    vec![
+        ("CPU", Box::new(create_cpu_air(proof_options, 0))),
+        ("BITWISE", Box::new(create_bitwise_air(proof_options))),
+        ("LT", Box::new(create_lt_air(proof_options))),
+        ("SHIFT", Box::new(create_shift_air(proof_options))),
+        ("EQ", Box::new(create_eq_air(proof_options))),
+        ("BYTEWISE", Box::new(create_bytewise_air(proof_options))),
+        ("CPU32", Box::new(create_cpu32_air(proof_options))),
+        (
+            "MEMW_R",
+            Box::new(create_register_residual_air(proof_options)),
+        ),
+        ("DECODE", Box::new(create_decode_air(proof_options))),
+        ("MUL", Box::new(create_mul_air(proof_options))),
+        ("DVRM", Box::new(create_dvrm_air(proof_options))),
+        ("BRANCH", Box::new(create_branch_air(proof_options))),
+        ("HALT", Box::new(create_halt_air(proof_options))),
+        ("REGISTER", Box::new(create_register_air(proof_options, 0))),
+        ("KECCAK_RND", Box::new(create_keccak_rnd_air(proof_options))),
+        ("KECCAK_RC", Box::new(create_keccak_rc_air(proof_options))),
+        ("ECDAS", Box::new(create_ecdas_air(proof_options))),
+        ("ECREC_W", Box::new(create_ecrec_w_air(proof_options))),
+    ]
 }
 
-/// Collect LOAD operations from executor logs.
+/// The number of production table AIRs [`production_airs`] yields.
 ///
-/// Creates LoadOperation objects for each Load instruction in the logs.
-pub fn collect_load_ops_from_logs(
-    logs: &[Log],
-    instructions: &U64HashMap<Instruction>,
-) -> Vec<crate::tables::load::LoadOperation> {
-    use executor::vm::instruction::decoding::LoadStoreWidth;
+/// Every suite that iterates the list asserts against this. That assert is the
+/// point: the list is hand-maintained, so without it a table added to
+/// `table_airs` and forgotten here escapes every per-table suite at once and
+/// silently. Bump it deliberately when a table is genuinely added or removed.
+pub const NUM_PRODUCTION_AIRS: usize = 18;
 
-    let mut load_ops = Vec::new();
+/// TEST-ONLY: the environment word a test's own process carries, the name of
+/// the one test it runs ([`run_test_alone`]).
+#[cfg(test)]
+pub(crate) const OWN_PROCESS_ENV: &str = "LAMBDA_VM_TEST_OWN_PROCESS";
 
-    for log in logs {
-        let instruction = *instructions.get(&log.current_pc).unwrap();
-
-        if let Instruction::Load { width, .. } = instruction {
-            let base_address = log.src1_val.wrapping_add(match instruction {
-                Instruction::Load { offset, .. } => offset as i64 as u64,
-                _ => 0,
-            });
-
-            let (byte_count, signed) = match width {
-                LoadStoreWidth::Byte => (1, true),
-                LoadStoreWidth::ByteUnsigned => (1, false),
-                LoadStoreWidth::Half => (2, true),
-                LoadStoreWidth::HalfUnsigned => (2, false),
-                LoadStoreWidth::Word => (4, true),
-                LoadStoreWidth::WordUnsigned => (4, false),
-                LoadStoreWidth::DoubleWord => (8, false),
-            };
-
-            let loaded_value = log.dst_val;
-
-            // Extract individual bytes from loaded value
-            let mut res_bytes = [0u64; 8];
-            for (j, byte) in res_bytes.iter_mut().take(byte_count).enumerate() {
-                *byte = (loaded_value >> (j * 8)) & 0xFF;
-            }
-
-            // Sign/zero extend the upper bytes
-            if byte_count < 8 {
-                let msb = res_bytes[byte_count - 1];
-                let sign_bit = (msb >> 7) & 1;
-                let fill = if signed && sign_bit == 1 { 0xFF } else { 0 };
-                for byte in res_bytes.iter_mut().skip(byte_count) {
-                    *byte = fill;
-                }
-            }
-
-            // Use a dummy timestamp (not used for bitwise lookups)
-            let timestamp = 0;
-
-            load_ops.push(crate::tables::load::LoadOperation::new(
-                base_address,
-                timestamp,
-                byte_count as u8,
-                signed,
-                res_bytes,
-            ));
-        }
-    }
-
-    load_ops
-}
-
-/// Collect bitwise lookups from LT operations (MSB16 and IS_HALFWORD).
-///
-/// The LT table sends:
-/// - MSB16 lookups (×2 per row: for lhs_msb and rhs_msb)
-/// - IS_HALFWORD lookups (×6 per row: ×4 for lhs_sub_rhs, ×1 for lhs[1], ×1 for rhs[1])
-pub fn collect_bitwise_ops_from_lt(lt_ops: &[LtOperation]) -> Vec<BitwiseOperation> {
-    let mut lookups = Vec::new();
-
-    for op in lt_ops {
-        // MSB16 for lhs_msb (bits 48-63 of lhs)
-        let lhs_2 = ((op.lhs >> 48) & 0xFFFF) as u16;
-        lookups.push(BitwiseOperation::halfword(
-            BitwiseOperationType::Msb16,
-            (lhs_2 & 0xFF) as u8,
-            ((lhs_2 >> 8) & 0xFF) as u8,
-        ));
-
-        // MSB16 for rhs_msb (bits 48-63 of rhs)
-        let rhs_2 = ((op.rhs >> 48) & 0xFFFF) as u16;
-        lookups.push(BitwiseOperation::halfword(
-            BitwiseOperationType::Msb16,
-            (rhs_2 & 0xFF) as u8,
-            ((rhs_2 >> 8) & 0xFF) as u8,
-        ));
-
-        // IS_HALFWORD for lhs_sub_rhs (4 halfwords)
-        let lhs_sub_rhs = op.lhs.wrapping_sub(op.rhs);
-        for shift in [0, 16, 32, 48] {
-            let half = ((lhs_sub_rhs >> shift) & 0xFFFF) as u16;
-            lookups.push(BitwiseOperation::halfword(
-                BitwiseOperationType::IsHalf,
-                (half & 0xFF) as u8,
-                ((half >> 8) & 0xFF) as u8,
-            ));
-        }
-
-        // IS_HALFWORD for lhs[1] (bits 32-47 of lhs)
-        let lhs_1 = ((op.lhs >> 32) & 0xFFFF) as u16;
-        lookups.push(BitwiseOperation::halfword(
-            BitwiseOperationType::IsHalf,
-            (lhs_1 & 0xFF) as u8,
-            ((lhs_1 >> 8) & 0xFF) as u8,
-        ));
-
-        // IS_HALFWORD for rhs[1] (bits 32-47 of rhs)
-        let rhs_1 = ((op.rhs >> 32) & 0xFFFF) as u16;
-        lookups.push(BitwiseOperation::halfword(
-            BitwiseOperationType::IsHalf,
-            (rhs_1 & 0xFF) as u8,
-            ((rhs_1 >> 8) & 0xFF) as u8,
-        ));
-    }
-
-    lookups
-}
-
-/// Collect bitwise lookups from LOAD operations.
-///
-/// The LOAD table sends MSB8 lookups for sign bit extraction:
-/// - read1: MSB8[res[0]] -> sign_bit
-/// - read2: MSB8[res[1]] -> sign_bit
-/// - read4: MSB8[res[3]] -> sign_bit
-/// - read8: no MSB8 lookup (all 8 bytes are used)
-pub fn collect_bitwise_ops_from_load(
-    load_ops: &[crate::tables::load::LoadOperation],
-) -> Vec<BitwiseOperation> {
-    load_ops
-        .iter()
-        .flat_map(|op| op.collect_bitwise_ops())
-        .collect()
-}
-
-// =============================================================================
-// Minimal Trace Generation (for testing/benchmarking only)
-// =============================================================================
-
-/// Generate a minimal bitwise trace containing only the rows needed for the given lookups.
-///
-/// This is much faster than the full 2^20 row table for benchmarking/testing.
-///
-/// **WARNING: FOR TESTING/BENCHMARKING ONLY - NOT PRODUCTION SAFE!**
-/// The verifier expects the full deterministic 2^20 row public table.
-pub fn generate_minimal_bitwise_trace(ops: &[BitwiseOperation]) -> TraceTable<F, E> {
-    use std::collections::HashMap;
-
-    // Collect unique (lo_byte, hi_byte, shift) tuples and count multiplicities per lookup type
-    let mut row_data: HashMap<(u8, u8, u8), [u64; 10]> = HashMap::new();
-
-    for op in ops {
-        let key = (op.x, op.y, op.z);
-        let mu_idx = match op.lookup_type {
-            BitwiseOperationType::Msb8 => 0,
-            BitwiseOperationType::Msb16 => 1,
-            BitwiseOperationType::Zero => 2,
-            BitwiseOperationType::AreBytes => 3,
-            BitwiseOperationType::IsHalf => 4,
-            BitwiseOperationType::IsB20 => 5,
-            BitwiseOperationType::Hwsl => 6,
-            BitwiseOperationType::ByteAluAnd => 7,
-            BitwiseOperationType::ByteAluOr => 8,
-            BitwiseOperationType::ByteAluXor => 9,
-        };
-        row_data.entry(key).or_insert([0; 10])[mu_idx] += 1;
-    }
-
-    // Need at least 4 rows for FRI, pad to power of 2
-    let unique_rows: Vec<_> = row_data.keys().cloned().collect();
-    let num_rows = unique_rows.len().max(4).next_power_of_two();
-
-    let mut data = vec![FE::zero(); num_rows * bitwise_cols::NUM_COLUMNS];
-
-    for (row_idx, (x, y, z)) in unique_rows.iter().enumerate() {
-        let base = row_idx * bitwise_cols::NUM_COLUMNS;
-        let x = *x as u32;
-        let y = *y as u32;
-        let z = *z as u32;
-
-        // Input columns
-        data[base + bitwise_cols::X] = FE::from(x as u64);
-        data[base + bitwise_cols::Y] = FE::from(y as u64);
-        data[base + bitwise_cols::Z] = FE::from(z as u64);
-
-        // Bitwise operation results
-        data[base + bitwise_cols::AND] = FE::from((x & y) as u64);
-        data[base + bitwise_cols::OR] = FE::from((x | y) as u64);
-        data[base + bitwise_cols::XOR] = FE::from((x ^ y) as u64);
-
-        // MSB extractions
-        let msb8 = (x >> 7) & 1;
-        let halfword = x + y * 256;
-        let msb16 = (halfword >> 15) & 1;
-        data[base + bitwise_cols::MSB8] = FE::from(msb8 as u64);
-        data[base + bitwise_cols::MSB16] = FE::from(msb16 as u64);
-
-        // Zero check
-        let is_zero = if x == 0 && y == 0 { 1u64 } else { 0u64 };
-        data[base + bitwise_cols::ZERO] = FE::from(is_zero);
-
-        // Shift operations
-        let sll = if z == 0 {
-            halfword
-        } else {
-            (halfword << z) & 0xFFFF
-        };
-        let sllc = if z == 0 { 0 } else { halfword >> (16 - z) };
-        data[base + bitwise_cols::SLL] = FE::from(sll as u64);
-        data[base + bitwise_cols::SLLC] = FE::from(sllc as u64);
-
-        // Multiplicity columns
-        let mus = &row_data[&(x as u8, y as u8, z as u8)];
-        data[base + bitwise_cols::MU_MSB8] = FE::from(mus[0]);
-        data[base + bitwise_cols::MU_MSB16] = FE::from(mus[1]);
-        data[base + bitwise_cols::MU_ZERO] = FE::from(mus[2]);
-        data[base + bitwise_cols::MU_ARE_BYTES] = FE::from(mus[3]);
-        data[base + bitwise_cols::MU_IS_HALF] = FE::from(mus[4]);
-        data[base + bitwise_cols::MU_IS_B20] = FE::from(mus[5]);
-        data[base + bitwise_cols::MU_HWSL] = FE::from(mus[6]);
-        data[base + bitwise_cols::MU_BYTE_ALU_AND] = FE::from(mus[7]);
-        data[base + bitwise_cols::MU_BYTE_ALU_OR] = FE::from(mus[8]);
-        data[base + bitwise_cols::MU_BYTE_ALU_XOR] = FE::from(mus[9]);
-    }
-
-    TraceTable::new_main(data, bitwise_cols::NUM_COLUMNS, 1)
-}
-
-// =============================================================================
-// AIR Creation Helpers
-// =============================================================================
-
-/// Build a boxed `AirWithBuses` for a table from its columns, bus interactions,
-/// step size, and single-source [`ConstraintSet`]. The framework appends the
-/// LogUp constraints from the interactions; `constraint_set` supplies the
-/// base-field (table) constraints (or [`EmptyConstraints`] for pure-lookup
-/// tables).
-/// Process-wide cache of pre-built, pre-captured AIR prototypes, keyed by
-/// `(table name, proof options)`. Constructing an [`AirWithBuses`] runs every
-/// constraint body through a MetaBuilder, and its first `constraint_program()`
-/// runs them again for the IR capture — for the big tables (ECDAS/ECSM/
-/// KECCAK_RND, 16-25K IR nodes) that is by far the dominant cost of building
-/// an AIR. Continuation epochs rebuild the full table set per epoch and shard
-/// tables build one instance per shard, so without this cache the same walks
-/// re-run dozens of times per prove. A prototype is built (and captured) once;
-/// every later request clones it — the clone copies the derived metadata and
-/// the already-captured IR, never re-running the bodies.
-///
-/// Key correctness: for a given name the constraint set and bus interactions
-/// are a pure function of the table module (PAGE embeds its page base in the
-/// name), and `ProofOptions` covers everything else `AirWithBuses::new` reads.
-/// The cached prototype is pristine — `with_name` / `with_preprocessed` apply
-/// to the caller's clone only.
-fn air_prototype_cache()
--> &'static std::sync::Mutex<HashMap<AirProtoKey, Box<dyn std::any::Any + Send + Sync>>> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<HashMap<AirProtoKey, Box<dyn std::any::Any + Send + Sync>>>,
-    > = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-
-type AirProtoKey = (String, u8, usize, u64, u8, u8);
-
-fn air_proto_key(name: &str, o: &ProofOptions) -> AirProtoKey {
+/// TEST-ONLY: runs the ignored test `name` (its path in this crate's tests)
+/// alone in a process of its own: this test binary, `--exact --ignored
+/// --nocapture --test-threads=1`, with [`OWN_PROCESS_ENV`] set to `name`.
+/// Returns whether it passed and its output. For a test that moves state the
+/// whole process shares (a fault switch every walker reads, a log every prove
+/// resets), so that it neither leaks it into the tests running beside it nor
+/// takes theirs.
+#[cfg(test)]
+pub(crate) fn run_test_alone(name: &str) -> (bool, String) {
+    let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args([
+            "--exact",
+            name,
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(OWN_PROCESS_ENV, name)
+        .output()
+        .expect("the test binary runs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     (
-        name.to_string(),
-        o.blowup_factor,
-        o.fri_number_of_queries,
-        o.coset_offset,
-        o.grinding_factor,
-        o.fri_final_poly_log_degree,
+        out.status.success() && text.contains("test result: ok. 1 passed"),
+        text,
     )
 }
 
-fn build_air<CS: ConstraintSet<F, E> + Clone + Send + Sync + 'static>(
-    num_columns: usize,
-    interactions: Vec<BusInteraction>,
-    proof_options: &ProofOptions,
-    step_size: usize,
-    constraint_set: CS,
-    name: &str,
-) -> AirWithBuses<F, E, NullBoundaryConstraintBuilder, (), CS> {
-    build_air_maybe_cached(
-        num_columns,
-        interactions,
-        proof_options,
-        step_size,
-        constraint_set,
-        name,
-        true,
-    )
-}
-
-/// [`build_air`], bypassing [`air_prototype_cache`] when `cache` is false. For
-/// AIRs whose name embeds a value derived from proof-declared heights, so a
-/// verifier fed many proofs cannot grow the never-evicted cache with one entry
-/// per distinct value.
-fn build_air_maybe_cached<CS: ConstraintSet<F, E> + Clone + Send + Sync + 'static>(
-    num_columns: usize,
-    interactions: Vec<BusInteraction>,
-    proof_options: &ProofOptions,
-    step_size: usize,
-    constraint_set: CS,
-    name: &str,
-    cache: bool,
-) -> AirWithBuses<F, E, NullBoundaryConstraintBuilder, (), CS> {
-    type Proto<CS> = AirWithBuses<F, E, NullBoundaryConstraintBuilder, (), CS>;
-    let key = air_proto_key(name, proof_options);
-    if cache {
-        let cache = air_prototype_cache().lock().unwrap();
-        if let Some(proto) = cache.get(&key).and_then(|p| p.downcast_ref::<Proto<CS>>()) {
-            return proto.clone();
-        }
-    }
-    let air = Proto::<CS>::new(
-        num_columns,
-        AuxiliaryTraceBuildData { interactions },
-        proof_options,
-        step_size,
-        constraint_set,
-    )
-    .with_name(name);
-    // Pre-capture the constraint IR so every clone carries it (the prover's
-    // CUDA composition arm forces it per instance otherwise). NOT on the guest:
-    // the in-VM verifier reaches `build_air` through `VmAirs::new` and never
-    // calls `constraint_program()`.
-    #[cfg(not(target_arch = "riscv64"))]
-    let _ = air.constraint_program();
-    if cache {
-        air_prototype_cache()
-            .lock()
-            .unwrap()
-            .insert(key, Box::new(air.clone()));
-    }
-    air
-}
-
-/// Create CPU AIR with all constraints and bus interactions, for a CPU table
-/// whose timestamps start at `ts_base` (see [`crate::tables::cpu::timestamp_bases`]).
-/// Not preprocessed: callers add the `TIMESTAMP` commitment with `with_preprocessed`.
-///
-/// Only the bases an honest prover produces (multiples of a full table,
-/// `4·max_rows::CPU`, at most 2^11 of them) are cached; any other base is built
-/// fresh, so proof-declared heights cannot grow the prototype cache.
-pub fn create_cpu_air(proof_options: &ProofOptions, ts_base: u64) -> ConcreteVmAir<CpuConstraints> {
-    let full_table = crate::tables::cpu::TIMESTAMP_STRIDE * crate::tables::max_rows::CPU as u64;
-    build_air_maybe_cached(
-        cpu_cols::NUM_COLUMNS,
-        cpu_bus_interactions(ts_base),
-        proof_options,
-        1,
-        CpuConstraints,
-        &format!("CPU@{ts_base}"),
-        ts_base.is_multiple_of(full_table),
-    )
-}
-
-/// Create Bitwise AIR with bus interactions.
-pub fn create_bitwise_air(proof_options: &ProofOptions) -> ConcreteVmAir<EmptyConstraints> {
-    build_air(
-        bitwise_cols::NUM_COLUMNS,
-        bitwise_bus_interactions(),
-        proof_options,
-        1,
-        EmptyConstraints,
-        "BITWISE",
-    )
-}
-
-/// Create LT AIR with constraints and bus interactions.
-pub fn create_lt_air(proof_options: &ProofOptions) -> ConcreteVmAir<LtConstraints> {
-    build_air(
-        lt_cols::NUM_COLUMNS,
-        lt_bus_interactions(),
-        proof_options,
-        1,
-        LtConstraints,
-        "LT",
-    )
-}
-
-/// Create SHIFT AIR with constraints and bus interactions.
-pub fn create_shift_air(proof_options: &ProofOptions) -> ConcreteVmAir<ShiftConstraints> {
-    build_air(
-        shift_cols::NUM_COLUMNS,
-        shift_bus_interactions(),
-        proof_options,
-        1,
-        ShiftConstraints,
-        "SHIFT",
-    )
-}
-
-/// Create the EQ AIR.
-pub fn create_eq_air(proof_options: &ProofOptions) -> ConcreteVmAir<EqConstraints> {
-    build_air(
-        eq_cols::NUM_COLUMNS,
-        eq_bus_interactions(),
-        proof_options,
-        1,
-        EqConstraints,
-        "EQ",
-    )
-}
-
-/// Create the BYTEWISE AIR. No polynomial constraints.
-pub fn create_bytewise_air(proof_options: &ProofOptions) -> ConcreteVmAir<EmptyConstraints> {
-    build_air(
-        bytewise_cols::NUM_COLUMNS,
-        bytewise_bus_interactions(),
-        proof_options,
-        1,
-        EmptyConstraints,
-        "BYTEWISE",
-    )
-}
-
-/// Create the STORE AIR.
-pub fn create_store_air(proof_options: &ProofOptions) -> ConcreteVmAir<StoreConstraints> {
-    build_air(
-        store_cols::NUM_COLUMNS,
-        store_bus_interactions(),
-        proof_options,
-        1,
-        StoreConstraints,
-        "STORE",
-    )
-}
-
-/// Create the CPU32 AIR.
-pub fn create_cpu32_air(proof_options: &ProofOptions) -> ConcreteVmAir<Cpu32Constraints> {
-    build_air(
-        cpu32_cols::NUM_COLUMNS,
-        cpu32_bus_interactions(),
-        proof_options,
-        1,
-        Cpu32Constraints,
-        "CPU32",
-    )
-}
-
-/// Create MEMW AIR with constraints and bus interactions.
-pub fn create_memw_air(proof_options: &ProofOptions) -> ConcreteVmAir<MemwConstraints> {
-    build_air(
-        memw_cols::NUM_COLUMNS,
-        memw_bus_interactions(),
-        proof_options,
-        1,
-        MemwConstraints,
-        "MEMW",
-    )
-}
-
-/// Create MEMW_A (aligned) AIR with constraints and bus interactions.
-pub fn create_memw_aligned_air(
-    proof_options: &ProofOptions,
-) -> ConcreteVmAir<MemwAlignedConstraints> {
-    build_air(
-        memw_aligned_cols::NUM_COLUMNS,
-        memw_aligned_bus_interactions(),
-        proof_options,
-        1,
-        MemwAlignedConstraints,
-        "MEMW_A",
-    )
-}
-
-/// Create MEMW_R (register) AIR with constraints and bus interactions.
-pub fn create_memw_register_air(
-    proof_options: &ProofOptions,
-) -> ConcreteVmAir<MemwRegisterConstraints> {
-    build_air(
-        memw_register_cols::NUM_COLUMNS,
-        memw_register_bus_interactions(),
-        proof_options,
-        1,
-        MemwRegisterConstraints,
-        "MEMW_R",
-    )
-}
-
-/// Create LOAD AIR with constraints and bus interactions.
-pub fn create_load_air(proof_options: &ProofOptions) -> ConcreteVmAir<LoadConstraints> {
-    build_air(
-        load_cols::NUM_COLUMNS,
-        load_bus_interactions(),
-        proof_options,
-        1,
-        LoadConstraints,
-        "LOAD",
-    )
-}
-
-/// Create DECODE AIR with bus interactions.
-///
-/// The DECODE table has no transition constraints (it's a pure lookup table).
-/// It receives lookups from the CPU table via the DECODE bus.
-///
-/// For production use with preprocessed verification, chain with `.with_preprocessed()`
-/// on the concrete `AirWithBuses` before boxing.
-pub fn create_decode_air(proof_options: &ProofOptions) -> ConcreteVmAir<EmptyConstraints> {
-    build_air(
-        decode_cols::NUM_COLUMNS,
-        decode_bus_interactions(),
-        proof_options,
-        1,
-        EmptyConstraints,
-        "DECODE",
-    )
-}
-
-/// Create MUL AIR with constraints and bus interactions.
-pub fn create_mul_air(proof_options: &ProofOptions) -> ConcreteVmAir<MulConstraints> {
-    build_air(
-        mul_cols::NUM_COLUMNS,
-        mul_bus_interactions(),
-        proof_options,
-        1,
-        MulConstraints,
-        "MUL",
-    )
-}
-
-/// Create DVRM AIR with constraints and bus interactions.
-pub fn create_dvrm_air(proof_options: &ProofOptions) -> ConcreteVmAir<DvrmConstraints> {
-    build_air(
-        dvrm_cols::NUM_COLUMNS,
-        dvrm_bus_interactions(),
-        proof_options,
-        1,
-        DvrmConstraints,
-        "DVRM",
-    )
-}
-
-/// Create BRANCH AIR with constraints and bus interactions.
-///
-/// The BRANCH table computes next_pc for branch/jump instructions:
-/// - For branches (BEQ, BLT, JAL): next_pc = pc + sign_extend(offset)
-/// - For JALR: next_pc = (register + sign_extend(offset)) & ~1
-pub fn create_branch_air(proof_options: &ProofOptions) -> ConcreteVmAir<BranchConstraints> {
-    build_air(
-        branch_cols::NUM_COLUMNS,
-        branch_bus_interactions(),
-        proof_options,
-        1,
-        BranchConstraints,
-        "BRANCH",
-    )
-}
-
-/// Create HALT AIR with bus interactions (no transition constraints).
-pub fn create_halt_air(proof_options: &ProofOptions) -> ConcreteVmAir<EmptyConstraints> {
-    build_air(
-        halt_cols::NUM_COLUMNS,
-        halt_bus_interactions(),
-        proof_options,
-        1,
-        EmptyConstraints,
-        "HALT",
-    )
-}
-
-/// Create HINT AIR: a receiver for the `hint` ecall (Ecall receive, the x10/x11/x12
-/// register reads, the three ALU `LT` operand range-checks, four output MEMW writes,
-/// output byte range-checks) with a single boolean constraint on the multiplicity
-/// column `mu`.
-pub fn create_hint_air(proof_options: &ProofOptions) -> ConcreteVmAir<HintConstraints> {
-    build_air(
-        hint_cols::NUM_COLUMNS,
-        hint_bus_interactions(),
-        proof_options,
-        1,
-        HintConstraints,
-        "HINT",
-    )
-}
-
-/// Create IS_WH AIR (range check of `DWordWHH` top 48 bits; bus interactions only).
-pub fn create_is_wh_air(proof_options: &ProofOptions) -> ConcreteVmAir<EmptyConstraints> {
-    build_air(
-        is_wh_cols::NUM_COLUMNS,
-        is_wh_bus_interactions(),
-        proof_options,
-        1,
-        EmptyConstraints,
-        "IS_WH",
-    )
-}
-
-/// Create the unified COPY AIR: one streaming copy primitive for memcpy/memmove,
-/// memset and the `write` syscall, selected by the decoded functionality columns.
-pub fn create_copy_air(
-    proof_options: &ProofOptions,
-) -> ConcreteVmAir<crate::tables::copy::CopyConstraints> {
-    build_air(
-        crate::tables::copy::cols::NUM_COLUMNS,
-        crate::tables::copy::bus_interactions(),
-        proof_options,
-        1,
-        crate::tables::copy::CopyConstraints,
-        "COPY",
-    )
-}
-
-/// Create PAGE AIR with bus interactions for a specific page.
-///
-/// Each PAGE table instance has its own AIR because the bus interactions
-/// include the page_base as a constant. The `page_base` parameter specifies
-/// the base address of this page.
-///
-/// The PAGE table has no transition constraints (it's a pure lookup table).
-pub fn create_page_air(
-    proof_options: &ProofOptions,
-    page_base: u64,
-) -> ConcreteVmAir<EmptyConstraints> {
-    build_air(
-        page_cols::NUM_COLUMNS,
-        page_bus_interactions(page_base),
-        proof_options,
-        1,
-        EmptyConstraints,
-        &format!("PAGE:0x{:x}", page_base),
-    )
-}
-
-/// Create REGISTER AIR with bus interactions; the final PC token is consumed at
-/// `final_pc_ts` (see [`crate::tables::cpu::final_pc_timestamp`]).
-///
-/// The REGISTER table provides initial and final tokens for register accesses
-/// on the Memory bus (is_register=1).
-///
-/// Never cached: `final_pc_ts` changes with every proof's CPU row count, and the
-/// table is small enough to build per proof.
-pub fn create_register_air(
-    proof_options: &ProofOptions,
-    final_pc_ts: u64,
-) -> ConcreteVmAir<EmptyConstraints> {
-    build_air_maybe_cached(
-        register_cols::NUM_COLUMNS,
-        register_bus_interactions(final_pc_ts),
-        proof_options,
-        1,
-        EmptyConstraints,
-        &format!("REGISTER@{final_pc_ts}"),
-        false,
-    )
-}
-
-/// Create KECCAK core AIR with ADD constraints and bus interactions.
-pub fn create_keccak_air(proof_options: &ProofOptions) -> ConcreteVmAir<KeccakConstraints> {
-    build_air(
-        keccak_cols::NUM_COLUMNS,
-        keccak_bus_interactions(),
-        proof_options,
-        1,
-        KeccakConstraints,
-        "KECCAK",
-    )
-}
-
-/// Create KECCAK_RND AIR with pi constraints and bus interactions.
-pub fn create_keccak_rnd_air(proof_options: &ProofOptions) -> ConcreteVmAir<KeccakRndConstraints> {
-    build_air(
-        keccak_rnd_cols::NUM_COLUMNS,
-        keccak_rnd_bus_interactions(),
-        proof_options,
-        1,
-        KeccakRndConstraints,
-        "KECCAK_RND",
-    )
-}
-
-/// Create KECCAK_RC AIR with bus interactions (preprocessed table).
-pub fn create_keccak_rc_air(proof_options: &ProofOptions) -> ConcreteVmAir<EmptyConstraints> {
-    build_air(
-        keccak_rc_cols::NUM_COLUMNS,
-        keccak_rc_bus_interactions(),
-        proof_options,
-        1,
-        EmptyConstraints,
-        "KECCAK_RC",
-    )
-}
-
-/// Create ECSM core AIR (secp256k1 scalar-multiplication orchestrator).
-pub fn create_ecsm_air(proof_options: &ProofOptions) -> ConcreteVmAir<EcsmConstraints> {
-    build_air(
-        ecsm_cols::NUM_COLUMNS,
-        ecsm_bus_interactions(),
-        proof_options,
-        1,
-        EcsmConstraints,
-        "ECSM",
-    )
-}
-
-/// Create ECDAS AIR (per-step double/add of the scalar-multiplication sequence).
-pub fn create_ecdas_air(proof_options: &ProofOptions) -> ConcreteVmAir<EcdasConstraints> {
-    build_air(
-        ecdas_cols::NUM_COLUMNS,
-        ecdas_bus_interactions(),
-        proof_options,
-        1,
-        EcdasConstraints,
-        "ECDAS",
-    )
+/// TEST-ONLY: asserts this process is `name`'s own ([`run_test_alone`]), so
+/// the state it moves reaches no other test.
+#[cfg(test)]
+pub(crate) fn assert_own_process(name: &str) {
+    assert_eq!(
+        std::env::var(OWN_PROCESS_ENV).as_deref(),
+        Ok(name),
+        "{name} runs in a process of its own (`test_utils::run_test_alone`)"
+    );
 }

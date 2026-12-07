@@ -5,69 +5,58 @@ use crate::traits::ByteConversion;
 use crate::unsigned_integer::traits::IsUnsignedInteger;
 #[cfg(feature = "alloc")]
 use alloc::{format, string::String};
-#[cfg(any(
-    feature = "lambdaworks-serde-binary",
-    feature = "lambdaworks-serde-string"
-))]
+#[cfg(feature = "lambdaworks-serde-binary")]
 use core::fmt;
 use core::fmt::Debug;
 use core::iter::Sum;
-#[cfg(any(
-    feature = "lambdaworks-serde-binary",
-    feature = "lambdaworks-serde-string"
-))]
+#[cfg(feature = "lambdaworks-serde-binary")]
 use core::marker::PhantomData;
 use core::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Sub};
 use num_bigint::BigUint;
 use num_traits::Num;
-#[cfg(any(
-    feature = "lambdaworks-serde-binary",
-    feature = "lambdaworks-serde-string"
-))]
+#[cfg(feature = "lambdaworks-serde-binary")]
 use serde::Deserialize;
-#[cfg(any(
-    feature = "lambdaworks-serde-binary",
-    feature = "lambdaworks-serde-string"
-))]
+#[cfg(feature = "lambdaworks-serde-binary")]
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
-#[cfg(any(
-    feature = "lambdaworks-serde-binary",
-    feature = "lambdaworks-serde-string"
-))]
+#[cfg(feature = "lambdaworks-serde-binary")]
 use serde::ser::{Serialize, SerializeStruct, Serializer};
 
-use super::traits::{IsPrimeField, IsSubFieldOf, LegendreSymbol};
+use super::traits::{IsPrimeField, IsSubFieldOf};
 
 /// A field element with operations algorithms defined in `F`
 ///
 /// `#[repr(transparent)]` makes `FieldElement<F>` byte-identical to
-/// `F::BaseType`, which [`SpillSafe`](crate::spill_safe::SpillSafe)
-/// requires. Changing the `repr` or adding fields breaks this and
-/// is UB in any function that requires `T: SpillSafe`.
-#[allow(clippy::derived_hash_with_manual_eq)]
+/// `F::BaseType`. Changing the `repr` or adding fields breaks any code that
+/// reinterprets a `FieldElement<F>` as its base type.
 #[repr(transparent)]
-#[derive(Debug, Clone, Hash, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct FieldElement<F: IsField> {
     value: F::BaseType,
+}
+
+/// Hashes the canonical value ([`IsField::canonicalize`]), as equality
+/// compares it: two encodings of one value hash alike. For a canonical value
+/// it is the derived hash of the base value, unchanged.
+impl<F: IsField> core::hash::Hash for FieldElement<F>
+where
+    F::BaseType: core::hash::Hash,
+{
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        F::canonicalize(&self.value).hash(state);
+    }
 }
 
 #[cfg(feature = "alloc")]
 impl<F: IsField> FieldElement<F> {
     // Source: https://en.wikipedia.org/wiki/Modular_multiplicative_inverse#Multiple_inverses
-    /// Computes the multiplicative inverses of a slice of field elements
-    /// The algorithm just performs one inversion and several multiplications and should be used
-    /// when wanting to invert several elements together.
-    ///
-    /// On `Err(InvZeroError)` the input slice is left unchanged (all-or-nothing).
-    /// The parallel path enforces this with a zero pre-scan; the sequential
-    /// path checks before any mutation.
+    /// Invert a slice using one field inversion and several multiplications.
+    /// Check for zeros before mutation on both paths so `InvZeroError` leaves the
+    /// input intact.
     pub fn inplace_batch_inverse(numbers: &mut [Self]) -> Result<(), FieldError> {
         #[cfg(feature = "parallel")]
         {
-            // Montgomery batch inverse has a serial prefix-product dependency, but
-            // chunks are independent — each chunk inverts its own elements without
-            // needing values from other chunks. Trade K-1 extra field inversions
-            // (negligible vs ~2N mults per chunk) for K-way parallelism.
+            // Prefix products are serial within each chunk. Invert chunks independently
+            // to trade one extra inversion per chunk for parallelism.
             const PARALLEL_BATCH_INV_THRESHOLD: usize = 1 << 16;
             if numbers.len() >= PARALLEL_BATCH_INV_THRESHOLD {
                 use rayon::prelude::*;
@@ -87,11 +76,8 @@ impl<F: IsField> FieldElement<F> {
         Self::inplace_batch_inverse_sequential(numbers)
     }
 
-    /// Single-threaded batch inversion. Callers that run inside a lazy-init
-    /// cell (e.g. `OnceLock::get_or_init`) MUST use this variant: the parallel
-    /// one farms work to the rayon pool, and if pool workers are blocked
-    /// waiting on that same cell the initializer starves and the prove
-    /// deadlocks.
+    /// Single-threaded batch inversion. Use inside lazy initialization: the
+    /// parallel variant can deadlock if Rayon workers are waiting on that cell.
     pub fn inplace_batch_inverse_sequential(numbers: &mut [Self]) -> Result<(), FieldError> {
         if numbers.is_empty() {
             return Ok(());
@@ -658,18 +644,6 @@ impl<F: IsPrimeField> FieldElement<F> {
         F::canonical(self.value())
     }
 
-    /// Returns the two square roots of a field element, provided it exists
-    /// The function returns the roots whenever the field element is a quadratic residue modulo p
-    pub fn sqrt(&self) -> Option<(Self, Self)> {
-        let sqrts = F::sqrt(&self.value);
-        sqrts.map(|(sqrt1, sqrt2)| (Self { value: sqrt1 }, Self { value: sqrt2 }))
-    }
-
-    /// Returns the Legendre symbol of a field element modulo p
-    pub fn legendre_symbol(&self) -> LegendreSymbol {
-        F::legendre_symbol(&self.value)
-    }
-
     /// Creates a `FieldElement` from a hexstring. It can contain `0x` or not.
     /// Returns an `CreationError::InvalidHexString`if the value is not a hexstring.
     /// Returns a `CreationError::EmptyString` if the input string is empty.
@@ -705,22 +679,6 @@ where
         let mut state = serializer.serialize_struct("FieldElement", 1)?;
         let data = self.value().to_bytes_be();
         state.serialize_field("value", &data)?;
-        state.end()
-    }
-}
-
-#[cfg(all(
-    feature = "lambdaworks-serde-string",
-    not(feature = "lambdaworks-serde-binary")
-))]
-impl<F: IsPrimeField> Serialize for FieldElement<F> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        use crate::alloc::string::ToString;
-        let mut state = serializer.serialize_struct("FieldElement", 1)?;
-        state.serialize_field("value", &F::canonical(self.value()).to_string())?;
         state.end()
     }
 }
@@ -766,8 +724,7 @@ where
                     }
                 }
                 let value = value.ok_or_else(|| de::Error::missing_field("value"))?;
-                let val = F::BaseType::from_bytes_be(&value).unwrap();
-                Ok(FieldElement::from_raw(val))
+                decode_value::<F, _>(&value)
             }
 
             fn visit_seq<S>(self, mut seq: S) -> Result<FieldElement<F>, S::Error>
@@ -782,8 +739,7 @@ where
                     value = Some(val);
                 }
                 let value = value.ok_or_else(|| de::Error::missing_field("value"))?;
-                let val = F::BaseType::from_bytes_be(&value).unwrap();
-                Ok(FieldElement::from_raw(val))
+                decode_value::<F, _>(&value)
             }
         }
 
@@ -792,68 +748,16 @@ where
     }
 }
 
-#[cfg(all(
-    feature = "lambdaworks-serde-string",
-    not(feature = "lambdaworks-serde-binary")
-))]
-impl<'de, F: IsPrimeField> Deserialize<'de> for FieldElement<F> {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(field_identifier, rename_all = "lowercase")]
-        enum Field {
-            Value,
-        }
-
-        struct FieldElementVisitor<F>(PhantomData<fn() -> F>);
-
-        impl<'de, F: IsPrimeField> Visitor<'de> for FieldElementVisitor<F> {
-            type Value = FieldElement<F>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-                formatter.write_str("struct FieldElement")
-            }
-
-            fn visit_map<M>(self, mut map: M) -> Result<FieldElement<F>, M::Error>
-            where
-                M: MapAccess<'de>,
-            {
-                let mut value: Option<&str> = None;
-                while let Some(key) = map.next_key()? {
-                    match key {
-                        Field::Value => {
-                            if value.is_some() {
-                                return Err(de::Error::duplicate_field("value"));
-                            }
-                            value = Some(map.next_value()?);
-                        }
-                    }
-                }
-                let value = value.ok_or_else(|| de::Error::missing_field("value"))?;
-                FieldElement::from_hex(&value).map_err(|_| de::Error::custom("invalid hex"))
-            }
-
-            fn visit_seq<S>(self, mut seq: S) -> Result<FieldElement<F>, S::Error>
-            where
-                S: SeqAccess<'de>,
-            {
-                let mut value: Option<&str> = None;
-                while let Some(val) = seq.next_element()? {
-                    if value.is_some() {
-                        return Err(de::Error::duplicate_field("value"));
-                    }
-                    value = Some(val);
-                }
-                let value = value.ok_or_else(|| de::Error::missing_field("value"))?;
-                FieldElement::from_hex(&value).map_err(|_| de::Error::custom("invalid hex"))
-            }
-        }
-
-        const FIELDS: &[&str] = &["value"];
-        deserializer.deserialize_struct("FieldElement", FIELDS, FieldElementVisitor(PhantomData))
-    }
+/// A decoded `value`: refused (an error, never a panic) when it is too short
+/// for the base type, and held as its canonical value
+/// ([`IsField::canonicalize`]), so a raw word at or above the modulus decodes
+/// to its residue. Bytes past the base type's width are ignored, as before.
+#[cfg(feature = "lambdaworks-serde-binary")]
+fn decode_value<F: IsField, E: de::Error>(bytes: &[u8]) -> Result<FieldElement<F>, E> {
+    let value = F::BaseType::from_bytes_be(bytes).map_err(|_| {
+        E::invalid_length(bytes.len(), &"the field's base type in big-endian bytes")
+    })?;
+    Ok(FieldElement::from_raw(F::canonicalize(&value)))
 }
 
 // ============================================================================
@@ -960,26 +864,10 @@ const _: () = {
     }
 };
 
-// ----------------------------------------------------------------------------
-// Zero-copy native views (little-endian only)
-// ----------------------------------------------------------------------------
-//
-// rkyv archives integers as `rend::*_le` types, which are `#[repr(C, align(N))]`
-// and bit-identical to the native little-endian primitive. `FieldElement<F>` is
-// `#[repr(transparent)]` over `F::BaseType` and `ArchivedFieldElement<F>` is
-// `#[repr(transparent)]` over `<F::BaseType as Archive>::Archived`. So on a
-// little-endian target the two types share size, alignment, and bit layout —
-// an archived field element *is* a native field element. These views let the
-// verifier read field elements straight out of the proof buffer with no copy
-// and no allocation.
-//
-// Restricted to `target_endian = "little"` (the lambda-vm guest target). On a
-// big-endian host these would be wrong, so they simply don't exist there.
-// `IsField` is a public trait, so an arbitrary `F::BaseType: Archive` gives no
-// guarantee that `Archived` shares size/align/layout with the base type —
-// only rkyv's own primitive archived forms (and types built from them) do.
-// `NativeArchived` is sealed to just those, so the views below are only
-// callable for base types this crate has vetted.
+// Zero-copy views rely on rkyv's archived primitives sharing the native
+// size, alignment and layout on little-endian targets. Both field wrappers
+// are transparent. The sealed `NativeArchived` trait restricts these views
+// to checked base types, since arbitrary `Archive` types may differ.
 #[cfg(all(feature = "rkyv", target_endian = "little"))]
 mod sealed {
     pub trait Sealed {}

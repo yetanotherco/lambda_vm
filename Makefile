@@ -1,11 +1,11 @@
 .PHONY: deps deps-linux deps-macos compile-programs-asm compile-programs-rust compile-bench \
-compile-programs compile-recursion-elfs clean-asm clean-rust clean-bench clean-shared \
-clean-recursion-elfs clean test test-asm \
-test-rust test-ethrex test-ethrex-offline test-executor test-syscalls test-flamegraph flamegraph-prover test-profile-recursion test-profile-recursion-single test-profile-recursion-multi \
-test-profile-recursion-block recursion-profile-block-input \
-test-fast test-prover test-prover-all test-prover-debug test-disk-spill test-math-cuda test-cuda-integration test-cuda-d1 test-cuda-fallback \
-test-prover-cuda test-prover-comprehensive-cuda \
-bench-math-cuda bench-prover bench-prover-cuda build check clippy fmt lint regen-ethrex-fixtures \
+compile-programs clean-asm clean-rust clean-bench clean-shared \
+clean test test-asm \
+test-rust test-ethrex test-ethrex-offline test-executor test-syscalls test-flamegraph \
+\
+test-fast test-prover test-prover-all test-prover-debug test-math-cuda test-blake3-host-kat test-ntt-cm-host-kat test-whir-host-kat test-gkr-host-kat test-gkr2-host-kat test-eq-dot-host-kat test-round-slot-host-kat test-fill-host-kat test-blake3-second-source \
+test-prover-cuda test-prover-comprehensive-cuda test-prover-identities-cuda test-cluster-cuda test-cluster-host test-cross-posture test-cross-posture-cuda test-production-posture \
+bench-math-cuda build check clippy fmt lint regen-ethrex-fixtures \
 update-ethrex-fixture-checksums check-ethrex-fixture-checksums ethrex-real-block-fixture \
 ethrex-real-block-cache ethrex-real-block-converter-cache print-real-block-fixture \
 print-real-block-fixture-url \
@@ -51,30 +51,6 @@ RUST_ARTIFACTS := $(addprefix $(RUST_ARTIFACTS_DIR)/, $(addsuffix .elf, $(RUST_P
 BENCH_PROGRAM_DIRS := $(dir $(wildcard $(BENCH_PROGRAMS_DIR)/*/Cargo.toml))
 BENCH_PROGRAMS := $(notdir $(basename $(BENCH_PROGRAM_DIRS:%/=%)))
 BENCH_ARTIFACTS := $(addprefix $(BENCH_ARTIFACTS_DIR)/, $(addsuffix .elf, $(BENCH_PROGRAMS)))
-
-# Recursion smoke-test guests, in bench_vs/lambda/ (shared with bench_vs/run.sh)
-# rather than executor/programs/. The recursion guest is the in-VM STARK verifier.
-RECURSION_GUESTS_DIR=./bench_vs/lambda
-RECURSION_ARTIFACTS_DIR=./executor/program_artifacts/recursion
-RECURSION_GUESTS := empty fibonacci
-RECURSION_ARTIFACTS := $(addprefix $(RECURSION_ARTIFACTS_DIR)/, $(addsuffix .elf, $(RECURSION_GUESTS)))
-
-# The recursion verifier itself (bench_vs/lambda/recursion) requires picking
-# exactly one of its preset Cargo features at build time (fixes the inner
-# ProofOptions — see main.rs). Each preset builds its own distinctly named
-# [[bin]] (recursion-<preset>-bench) to its own artifact, via the
-# define/foreach/eval below rather than the generic %.elf pattern rule.
-# `required-features` is a subset match, so e.g. `--features "continuation min"`
-# also satisfies plain `recursion-min-bench`'s `required-features = ["min"]`,
-# racing a concurrent `make -j` build of `recursion-min.elf` for the same
-# shared-target-dir path. `--bin $(2)` in build_guest_elf pins each invocation
-# to its one target bin.
-RECURSION_VERIFIER_PRESETS := min blowup2 blowup4 blowup8
-# `continuation` feature: verify a multi-epoch ContinuationProof bundle instead
-# of a monolithic VmProof. Only the presets the benchmarks actually measure.
-RECURSION_CONT_PRESETS := min blowup2 blowup4
-RECURSION_VERIFIER_ARTIFACTS := $(addprefix $(RECURSION_ARTIFACTS_DIR)/recursion-, $(addsuffix .elf, $(RECURSION_VERIFIER_PRESETS))) \
-	$(addprefix $(RECURSION_ARTIFACTS_DIR)/recursion-cont-, $(addsuffix .elf, $(RECURSION_CONT_PRESETS)))
 
 # Override with: make ... SYSROOT_DIR=$HOME/.lambda-vm-sysroot
 # to install the sysroot in a user-writable location and avoid sudo.
@@ -163,16 +139,7 @@ compile-programs-rust: prepare-sysroot $(RUST_ARTIFACTS)
 
 compile-bench: prepare-sysroot $(BENCH_ARTIFACTS)
 
-# NOTE: the recursion smoke tests read these prebuilt guest ELFs. The fast ones
-# run on every `cargo test` (so `make test`, which depends on this target, needs
-# them); the slow ones stay #[ignore]d (only `test-prover-all` runs them). We
-# compile the guest ELFs on every build so the tests always have them ready.
-compile-programs: compile-programs-asm compile-programs-rust compile-bench compile-recursion-elfs
-
-compile-recursion-elfs: prepare-sysroot $(RECURSION_ARTIFACTS) $(RECURSION_VERIFIER_ARTIFACTS)
-
-$(RECURSION_ARTIFACTS_DIR):
-	mkdir -p $@
+compile-programs: compile-programs-asm compile-programs-rust compile-bench
 
 
 $(RUST_ARTIFACTS_DIR):
@@ -221,33 +188,6 @@ $(RUST_ARTIFACTS_DIR)/%.elf: FORCE | prepare-sysroot $(RUST_ARTIFACTS_DIR)
 $(BENCH_ARTIFACTS_DIR)/%.elf: FORCE | prepare-sysroot $(BENCH_ARTIFACTS_DIR)
 	$(call build_guest_elf,$(BENCH_PROGRAMS_DIR)/$*,$*)
 
-# Recursion-suite guests (bench_vs/lambda/): the crate's binary is <name>-bench, so
-# copy <name>-bench -> <name>.elf. std-inclusive build-std covers both the no_std
-# inner guests and the std recursion verifier. Prover tests read these prebuilt
-# artifacts like every other program (see prover/src/tests/recursion_smoke_test.rs).
-$(RECURSION_ARTIFACTS_DIR)/%.elf: FORCE | prepare-sysroot $(RECURSION_ARTIFACTS_DIR)
-	$(call build_guest_elf,$(RECURSION_GUESTS_DIR)/$*,$*-bench)
-
-# One differently named [[bin]] per preset (recursion-<preset>-bench, gated on
-# that preset's Cargo feature) -> a differently named artifact. define/foreach/
-# eval rather than a pattern rule (stem "recursion-min" wouldn't match crate
-# dir "recursion") or copy-paste (presets list is the single source of truth).
-# $(1) is the preset; the recipe uses $$ so `$$(call build_guest_elf,...)`
-# expands at recipe-run time (where $@ is defined).
-define recursion_verifier_rule
-$(RECURSION_ARTIFACTS_DIR)/recursion-$(1).elf: FORCE | prepare-sysroot $(RECURSION_ARTIFACTS_DIR)
-	$$(call build_guest_elf,$$(RECURSION_GUESTS_DIR)/recursion,recursion-$(1)-bench,--features $(1))
-endef
-$(foreach preset,$(RECURSION_VERIFIER_PRESETS),$(eval $(call recursion_verifier_rule,$(preset))))
-
-# Continuation variants: same crate, `continuation` feature on top of the preset
-# feature -> recursion-cont-<preset>-bench -> recursion-cont-<preset>.elf.
-define recursion_cont_verifier_rule
-$(RECURSION_ARTIFACTS_DIR)/recursion-cont-$(1).elf: FORCE | prepare-sysroot $(RECURSION_ARTIFACTS_DIR)
-	$$(call build_guest_elf,$$(RECURSION_GUESTS_DIR)/recursion,recursion-cont-$(1)-bench,--features "continuation $(1)")
-endef
-$(foreach preset,$(RECURSION_CONT_PRESETS),$(eval $(call recursion_cont_verifier_rule,$(preset))))
-
 clean-asm:
 	-rm -rf $(ASM_ARTIFACTS_DIR)
 
@@ -260,10 +200,7 @@ clean-bench:
 clean-shared:
 	-rm -rf $(SHARED_TARGET_DIR)
 
-clean-recursion-elfs:
-	-rm -rf $(RECURSION_ARTIFACTS_DIR)
-
-clean: clean-asm clean-rust clean-bench clean-shared clean-recursion-elfs
+clean: clean-asm clean-rust clean-bench clean-shared
 
 test-executor: compile-programs
 	cargo test -p executor
@@ -309,8 +246,8 @@ ETHREX_REAL_BLOCK_NETWORK := mainnet
 ETHREX_REAL_BLOCK := 25368371
 # The asset name carries the ethrex rev because the bytes are a function of it: the
 # archived ProgramInput layout moves with the pin, so one block has one fixture per rev.
-# Uploading under a new name rather than replacing the old one keeps `main` — which still
-# expects the pre-bump sha256 — fetching its own artifact while this branch is open.
+# Uploading under a new name rather than replacing the old one keeps older checkouts,
+# whose Makefile pins the previous sha256, fetching their own artifact.
 ETHREX_REAL_BLOCK_FIXTURE_URL := https://github.com/yetanotherco/lambda_vm/releases/download/bench-fixtures-v1/ethrex_mainnet_25368371_797df554.bin
 ETHREX_REAL_BLOCK_FIXTURE_SHA256 := 573004e62e3680a00d3cdbae19dc4897e2ec60d6ec0c1d05d9ef118cb8aef17f
 # The block's source cache, hosted in the same release. Only `regen-real-block-fixture`
@@ -330,8 +267,6 @@ ETHREX_REAL_BLOCK_CACHE := tooling/ethrex-block-converter/caches/cache_$(ETHREX_
 # block number, a corrupted file, and a hand-placed one — not just an absent file.
 # That is why these are phony targets rather than file rules: a file rule does not
 # run when its target exists, which is exactly the case that needs checking.
-# (It replaces the ethrex-replay rev stamp, which guarded the same class of
-# staleness for the one input that used to be pinned by rev.)
 #
 # On a miss it downloads to a temp file and verifies BEFORE moving into place, so an
 # interrupted or corrupted transfer cannot leave a file that later reads as valid and
@@ -461,41 +396,12 @@ test-ethrex: compile-programs-rust ethrex-real-block-fixture
 # test_ethrex_real_block` is a substring match, so it drops both real-block tests —
 # the `_vm` one and the `_native` one, which reads the fetched fixture and would
 # otherwise fail on a clean checkout. The committed synthetic fixtures and
-# `no_kzg_backend_linked` still run.
+# `kzg_backend_linked` still run.
 test-ethrex-offline: compile-programs-rust
 	cd tooling/ethrex-tests && cargo test --locked --release -- --include-ignored --skip test_ethrex_real_block
 
 test-flamegraph:
 	cargo test -p executor --test flamegraph
-
-test-profile-recursion: test-profile-recursion-single test-profile-recursion-multi
-
-test-profile-recursion-single: compile-recursion-elfs
-	cargo test --package lambda-vm-prover --lib test_recursion_profile_1query -- --ignored --nocapture
-
-test-profile-recursion-multi: compile-recursion-elfs
-	cargo test --package lambda-vm-prover --lib test_recursion_profile_multiquery -- --ignored --nocapture
-
-# Pre-proved continuation input for test_recursion_profile_blowup4_block: proving
-# a real ethrex block is real prover work, not the verifier-guest cost the test
-# profiles, so it's built ONCE here rather than re-proven on every test run.
-# Epoch=2^21 matches scripts/bench_recursion_scaling.sh's default.
-RECURSION_PROFILE_BLOCK_INPUT := $(RECURSION_ARTIFACTS_DIR)/recursion-cont-blowup4-block4.bin
-
-recursion-profile-block-input: $(RECURSION_PROFILE_BLOCK_INPUT)
-
-$(RECURSION_PROFILE_BLOCK_INPUT): $(RUST_ARTIFACTS_DIR)/ethrex.elf executor/tests/ethrex_bench_4.bin | $(RECURSION_ARTIFACTS_DIR)
-	rm -f /tmp/recursion_input.bin /tmp/recursion_input.bin.expected
-	RECURSION_DUMP_PRESET=blowup4 RECURSION_DUMP_EPOCH_LOG2=21 \
-		RECURSION_DUMP_INNER_ELF=$(CURDIR)/$(RUST_ARTIFACTS_DIR)/ethrex.elf \
-		RECURSION_DUMP_INNER_INPUT=$(CURDIR)/executor/tests/ethrex_bench_4.bin \
-		cargo test --release -p lambda-vm-prover --lib test_dump_recursion_input -- --ignored --nocapture
-	mv /tmp/recursion_input.bin $@
-	mv /tmp/recursion_input.bin.expected $@.expected
-
-# Real-block profile (ethrex, blowup=4/4 transfers), via the `continuation` guest.
-test-profile-recursion-block: compile-recursion-elfs $(RECURSION_PROFILE_BLOCK_INPUT)
-	cargo test --package lambda-vm-prover --lib --release test_recursion_profile_blowup4_block -- --ignored --nocapture
 
 # Regenerate the committed ethrex block fixtures (see tooling/ethrex-fixtures).
 # Run after bumping the ethrex rev; README checksums are refreshed automatically.
@@ -504,7 +410,8 @@ regen-ethrex-fixtures:
 		cargo run --release -- 0  ../../executor/tests/ethrex_empty_block.bin && \
 		cargo run --release -- 1  ../../executor/tests/ethrex_simple_tx.bin && \
 		cargo run --release -- 10 ../../executor/tests/ethrex_10_transfers.bin && \
-		cargo run --release -- 4  ../../executor/tests/ethrex_bench_4.bin distinct
+		cargo run --release -- 4  ../../executor/tests/ethrex_bench_4.bin distinct && \
+		cargo run --release -- 1  ../../executor/tests/ethrex_pre_osaka_modexp.bin modexp-failure
 	$(MAKE) update-ethrex-fixture-checksums
 
 update-ethrex-fixture-checksums:
@@ -545,34 +452,42 @@ test-ethrex-crypto:
 
 test: compile-programs test-syscalls test-ethrex-crypto
 	cargo test
+	# The hash counters compile to nothing unless the feature is on, so their
+	# own tests only execute here. See the `lint` target for why an instrument
+	# nobody runs is worth a line in the build.
+	# The transcript counters ("which sponge ran") run in this line too: they are
+	# their own integration binary, so their own process, because the counters are
+	# process-global and a parallel neighbour's reset would land inside another
+	# test's measurement window.
+	cargo test -p crypto --features hash-metrics
+	# And the system test that reads them through a real prove: it is the one
+	# that says the PROVER picked the configuration's sponge, which the
+	# type-level test next to it cannot observe.
+	cargo test -p lambda-vm-prover --features hash-metrics --test whir_transcript_configuration
+	$(MAKE) test-ntt-cm-host-kat
+	$(MAKE) test-whir-host-kat
+	$(MAKE) test-gkr-host-kat
+	$(MAKE) test-gkr2-host-kat
+	$(MAKE) test-eq-dot-host-kat
+	$(MAKE) test-round-slot-host-kat
 
 # === Quick test shortcuts ===
 
-# Fast prover tests (skips ignored slow tests). Recursion smoke/PoC tests read
-# prebuilt guest ELFs, so build them first.
-test-fast: compile-recursion-elfs
-	cargo test -p lambda-vm-prover -p stark -p executor -F stark/parallel
+# Fast prover tests (skips ignored slow tests).
+test-fast:
+	cargo test -p lambda-vm-prover -p stark -p executor -F stark/parallel,lambda-vm-prover/test-security
 
 # Prover tests only
-test-prover: compile-recursion-elfs
-	cargo test -p lambda-vm-prover
+test-prover:
+	cargo test -p lambda-vm-prover --features test-security
 
-# Prover tests including slow ones. The recursion smoke tests read prebuilt
-# guest ELFs from executor/program_artifacts/recursion/ — the fast ones on every
-# run, the slow ones (still #[ignore]d) only under --include-ignored — so build
-# them first.
-test-prover-all: compile-recursion-elfs
-	cargo test -p lambda-vm-prover -- --include-ignored
+# Prover tests including slow ones. Cross-posture exchanges run separately.
+test-prover-all:
+	cargo test -p lambda-vm-prover -- --include-ignored --skip rejects_test_posture
 
-# Prover tests with debug-checks (shows bus balance report). Also unfiltered, so
-# it runs the non-ignored recursion tests that read prebuilt guest ELFs.
-test-prover-debug: compile-recursion-elfs
+# Prover tests with debug-checks (shows the bus balance report).
+test-prover-debug:
 	cargo test -p lambda-vm-prover --features debug-checks -- --nocapture
-
-# Disk-spill tests (stark + prover). FORCE_DISK_SPILL is required by the prover tests.
-test-disk-spill:
-	cargo test --release -p stark --features disk-spill disk_spill
-	FORCE_DISK_SPILL=1 cargo test --release -p lambda-vm-prover --features disk-spill -- disk_spill count_table_lengths
 
 # Per-target wall clock for the GPU prover targets below. A panic on a device-only
 # cliff assert can leave the prover hung rather than aborting — the panicking thread
@@ -583,82 +498,494 @@ test-disk-spill:
 GPU_TEST_TIMEOUT := timeout -k 30 2700
 
 # math-cuda kernel tests (requires NVIDIA GPU + nvcc). Group 1 of gpu_test.sh,
-# so a hang here also costs Groups 2-6: they run after it, sequentially.
+# so a hang here also costs Groups 2-7: they run after it, sequentially.
 test-math-cuda:
-	$(GPU_TEST_TIMEOUT) cargo test -p math-cuda --release
+	$(GPU_TEST_TIMEOUT) cargo test -p math-cuda --release --features test-faults -- --test-threads=1
 
-# End-to-end cuda dispatch coverage (requires NVIDIA GPU + nvcc).
-# Asserts the R1-R4 GPU dispatch counters fired on a real prove.
-# --test-threads=1: these tests reset and assert on process-global GPU call
-# counters, so they must run serially or one test's reset races another's read.
-test-cuda-integration:
-	$(GPU_TEST_TIMEOUT) cargo test -p lambda-vm-prover --release --features cuda \
-	    --test cuda_path_integration -- --ignored --nocapture --test-threads=1
+.PHONY: test-multilinear-cuda test-cli test-cluster-cuda-smoke
+# Byte comparisons need the same valid grinding nonce on the host and card paths.
+test-multilinear-cuda:
+	LAMBDA_VM_DETERMINISTIC_GRIND=1 $(GPU_TEST_TIMEOUT) python3 scripts/test_prover_cuda.py \
+	    --test-threads 1 .config/cuda-multilinear-tests.txt --locked --release -p multilinear \
+	    --features parallel,cuda,test-faults
 
-# num_parts==1 (DECODE) device DEEP/FRI coverage (requires NVIDIA GPU + nvcc).
-# No fixture crosses the default LDE threshold (1<<14) for a num_parts==1 table,
-# so lower it here until DECODE engages the d=1 device path end to end.
+test-cli:
+	cargo test -p cli
+
+# Known-answer tests for the BLAKE3 device kernels, run on the HOST. No GPU, no
+# nvcc, no cargo — a couple of seconds.
 #
-# Threshold and fixture are one choice, because there are exactly two d=1 tables
-# (a d=1 table is one with a single bus interaction): DECODE, whose rows come from
-# the guest's instruction count, and KECCAK_RC, fixed at NUM_ROWS=32 => LDE 64.
-# DECODE's ROM is derived from the ELF, NOT from cycles, so the whole
-# fib_iterative_* family is 13 executable words (the variants differ only in the
-# `li a0, <count>` immediate) => 16 rows => LDE 32. That sits BELOW KECCAK_RC's 64,
-# so with a fib fixture no threshold isolates DECODE: <=32 engages both and
-# 33..=64 engages only KECCAK_RC.
+# This exists because `test-math-cuda` above, which is the authority on these
+# kernels, runs only where a GPU does, and the per-PR CI runners have none (GPU
+# jobs are merge_group-only). Without this the kernels have no per-PR gate: an
+# edit to blake3.cu that broke the hash would reach the merge queue before
+# anything caught it. `crypto/math-cuda/tests/host_kat/` compiles the real kernel
+# source as host C++ through a shim and runs the official BLAKE3 vectors, the
+# canonical 6-round table, the official multi-block vectors against the
+# `Blake3Chain` construction, and every leaf kernel's byte stream through it.
 #
-# all_instructions_64 is 66 executable words => 128 rows => DECODE LDE 256. At 128,
-# DECODE engages with 2x margin and KECCAK_RC (64) declines, so a nonzero
-# gpu_comp_h_slabs_calls() uniquely attributes to DECODE. 128 is also ABOVE the
-# PR's original 64, so it sends strictly fewer tables onto the GPU-committed path
-# and narrows -- rather than widens -- the R4 gather_proofs_dev abort site that
-# crypto/stark/src/gpu_lde.rs warns about for lowered thresholds.
+# BOTH ROUND COUNTS are built and run. The 7-round arm is the shipping BLAKE3;
+# the 6-round arm is the opt-in `blake3-6round` variant that no other CI job
+# compiles, and the round count is a compile-time knob, so a single-arm run
+# would leave the other configuration ungated. The two arms differ only in
+# `-DBLAKE3_ROUNDS`, exactly as build.rs drives the cubin from the
+# `blake3-6round` feature.
 #
-# Its own binary + a process-wide env because gpu_lde_threshold() caches the value
-# on first read (OnceLock), so it must be set before any prove in the process.
-test-cuda-d1:
-	LAMBDA_VM_GPU_LDE_THRESHOLD=128 $(GPU_TEST_TIMEOUT) cargo test -p lambda-vm-prover \
-	    --release --features cuda \
-	    --test cuda_d1_path -- --ignored --nocapture --test-threads=1
+# It checks arithmetic ONLY. Whether nvcc accepts the file, and everything about
+# execution rather than arithmetic — grid indexing, the Merkle tail's barriers,
+# device alignment, register pressure — stays with `test-math-cuda`. Necessary,
+# never sufficient.
+HOST_KAT_DIR := crypto/math-cuda/tests/host_kat
+HOST_KAT_CXXFLAGS := -std=c++17 -O2 -Wall -Wno-unknown-pragmas \
+    -I$(HOST_KAT_DIR) -Icrypto/math-cuda/kernels
+test-blake3-host-kat:
+	@mkdir -p target/host_kat
+	$(CXX) $(HOST_KAT_CXXFLAGS) \
+	    -o target/host_kat/blake3_host_kat $(HOST_KAT_DIR)/blake3_host_kat.cpp
+	./target/host_kat/blake3_host_kat
+	@echo
+	@echo "=== rebuilding for the 6-round arm (BLAKE3_ROUNDS=6) ==="
+	$(CXX) $(HOST_KAT_CXXFLAGS) -DBLAKE3_ROUNDS=6 \
+	    -o target/host_kat/blake3_host_kat_6r $(HOST_KAT_DIR)/blake3_host_kat.cpp
+	./target/host_kat/blake3_host_kat_6r
 
-# GPU error-path coverage (requires NVIDIA GPU + nvcc).
-# Forces cuda dispatch errors and asserts the CPU fallback still produces a verifying proof.
-test-cuda-fallback:
-	$(GPU_TEST_TIMEOUT) cargo test -p lambda-vm-prover --release --features test-cuda-faults \
-	    --test cuda_fallback_tests -- --ignored --nocapture --test-threads=1
-	$(GPU_TEST_TIMEOUT) cargo test -p lambda-vm-prover --release --features lambda-vm-prover/cuda \
-	    --test gpu_force_downgrade -- --ignored --nocapture --test-threads=1
+# Known-answer tests for the column-major LDE engine's passes (`ntt_cm.cu`), run
+# on the HOST through the same shim: every pass shape against the
+# textbook radix-2 levels, whole transforms against the naive DFT, and the LDE
+# the driver runs (DIF iNTT, bit-reversed weights, DIT with the fused coset
+# spread) against direct interpolation and evaluation on the coset. Arithmetic
+# and index math only; execution stays with `tests/ntt_cm_parity.rs`.
+test-ntt-cm-host-kat:
+	@mkdir -p target/host_kat
+	$(CXX) $(HOST_KAT_CXXFLAGS) \
+	    -o target/host_kat/ntt_cm_host_kat $(HOST_KAT_DIR)/ntt_cm_host_kat.cpp
+	./target/host_kat/ntt_cm_host_kat
 
-# The prover/stark/crypto/ecsm test suite with the GPU (cuda) path enabled (requires NVIDIA
-# GPU + nvcc). The GPU CI counterpart of CPU CI's sharded prover tests. Single-threaded: the
-# GPU serializes proves and the dispatch counters are process-global. cuda on prover cascades
-# to stark; crypto/ecsm build without it (they have no GPU path).
-# compile-recursion-elfs: this unfiltered run executes the non-ignored recursion
-# smoke tests, which read prebuilt guest ELFs; scripts/gpu_test.sh otherwise never builds them.
-test-prover-cuda: compile-recursion-elfs
-	$(GPU_TEST_TIMEOUT) cargo test --release -p lambda-vm-prover -p stark -p crypto -p ecsm \
-	    --features lambda-vm-prover/cuda -- --test-threads=1
+# Known-answer tests for the WHIR round kernels (`whir_fold.cu`), run on the HOST
+# through the same shim: the fused fold against the level-by-level kernels it
+# replaces (raw-identical, base and extension, k = 1..6), and the lean first
+# rounds — factors in share form — against the materialised opening (six
+# rounds and the bound tables). Arithmetic only; execution stays with
+# `test-math-cuda`.
+test-whir-host-kat:
+	@mkdir -p target/host_kat
+	$(CXX) $(HOST_KAT_CXXFLAGS) \
+	    -o target/host_kat/whir_host_kat $(HOST_KAT_DIR)/whir_host_kat.cpp
+	./target/host_kat/whir_host_kat
 
-# The comprehensive all-instructions prove (ignored by default) on the GPU path (requires
-# NVIDIA GPU + nvcc). GPU counterpart of the all-instructions half of CPU CI's merge-queue-only
-# comprehensive job (the CPU job also runs test_recursion_execute; recursion has no GPU leg yet).
-test-prover-comprehensive-cuda:
-	$(GPU_TEST_TIMEOUT) cargo test --release -p lambda-vm-prover --features cuda \
-	    test_prove_elfs_all_instructions_64_full -- --ignored --test-threads=1 --nocapture
+# Known-answer tests for the GKR layer rounds over an input layer kept without
+# its padding (`sumcheck.cu`, `LAMBDA_VM_ARGUE_INPUT_REAL`), run on the HOST
+# through the SIMT shim, every thread of a block a real thread so the block
+# reductions run as written: the kept layer's rounds and finish against today's
+# kernels over the whole layer (raw-identical), today's kernels against a copy
+# of their source from before the change, and both against a written-out
+# reference. Arithmetic and indexing only; execution stays with
+# `test-math-cuda`.
+test-gkr-host-kat:
+	@mkdir -p target/host_kat
+	$(CXX) $(HOST_KAT_CXXFLAGS) -pthread \
+	    -o target/host_kat/gkr_host_kat $(HOST_KAT_DIR)/gkr_host_kat.cpp
+	./target/host_kat/gkr_host_kat
+
+# Known-answer tests for the GKR rounds over two tree layers (`sumcheck.cu`'s
+# `gkr2_round*`, `gkr2_round_h0*`, `gkr2_finish*`), on the host through the
+# SIMT shim: every round and the finish against a written-out reference that
+# composes the two folds, the kept input layer's kernels raw-identical to the
+# whole layer's, the slot's sums, and two negative controls. Arithmetic,
+# indexing and the lane pairs' shuffles only; execution stays with the card.
+test-gkr2-host-kat:
+	@mkdir -p target/host_kat
+	$(CXX) $(HOST_KAT_CXXFLAGS) -pthread \
+	    -o target/host_kat/gkr2_host_kat $(HOST_KAT_DIR)/gkr2_host_kat.cpp
+	./target/host_kat/gkr2_host_kat
+
+# Known-answer tests for the commit-time out-of-domain answers' column values
+# (`sumcheck.cu`'s `eq_dot_base_ext3_many` and the `sum_partials_ext3` over its
+# partials), run on the HOST through the SIMT shim, against a written-out
+# reference: every column's value at the point, over shapes with blocks fewer
+# than, as many as and more than a column's hi rows. Arithmetic and indexing
+# only; execution stays with `multilinear/tests/whir_commit_ood_device.rs`.
+test-eq-dot-host-kat:
+	@mkdir -p target/host_kat
+	$(CXX) $(HOST_KAT_CXXFLAGS) -pthread \
+	    -o target/host_kat/eq_dot_host_kat $(HOST_KAT_DIR)/eq_dot_host_kat.cpp
+	./target/host_kat/eq_dot_host_kat
+
+# Known-answer tests for the round kernels whose sums leave through a slot in
+# pinned host memory (`sumcheck.cu`'s `slot_sums` and `_slot` kernels,
+# `LAMBDA_VM_ARGUE_ROUND_SLOT`), on the HOST through the SIMT shim: the last
+# block's sums against today's second launch (`sum_partials_ext3`), raw, with
+# the ticket's reset and the order of the sums, the fence and `seq` checked.
+# Arithmetic and indexing only; the card's memory model stays with
+# `test-math-cuda`.
+test-round-slot-host-kat:
+	@mkdir -p target/host_kat
+	$(CXX) $(HOST_KAT_CXXFLAGS) -pthread \
+	    -o target/host_kat/round_slot_host_kat $(HOST_KAT_DIR)/round_slot_host_kat.cpp
+	./target/host_kat/round_slot_host_kat
+
+# Known-answer tests for the table fills from records (`fill.cu`), run on the
+# HOST through the same shim: MEMW_R, CPU (every op class, the decode search
+# across runs, a missing pc, the padding rows) and KECCAK_RND (a table cut at
+# both ends, every round, zero rows) against the prover's host fill
+# (`fill_kat_vectors.h`, written and pinned by the prover's
+# `tables::card_fill_inputs`). Arithmetic and indexing only; execution stays
+# with the card test (`tables::card_fill_tests`).
+test-fill-host-kat:
+	@mkdir -p target/host_kat
+	$(CXX) $(HOST_KAT_CXXFLAGS) \
+	    -o target/host_kat/fill_host_kat $(HOST_KAT_DIR)/fill_host_kat.cpp
+	./target/host_kat/fill_host_kat
+
+# SECOND-SOURCE validation of the 6-round vectors the KAT above trusts.
+#
+# `test-blake3-host-kat` checks the KERNEL against the committed tables. This
+# checks the TABLES, against upstream BLAKE3's own portable C with its round loop
+# parameterised (`tooling/blake3-second-source/reference-impl/`, a 2 KB reviewable diff in
+# PARAMETERISATION.diff). That reference is a different language and author and —
+# the part that matters — a different message-schedule CONSTRUCTION: it indexes a
+# precomputed MSG_SCHEDULE table where our Rust and CUDA compose one permutation
+# between rounds. A bug in the iterative composition is exactly what a single
+# source cannot catch, and check [C] compares the two constructions directly.
+#
+# It exists because 6-round BLAKE3 is computed by no other implementation, so
+# the 6-round column of every table here rests on oracle agreement rather than
+# on a published vector.
+#
+# A ~1 second C compile plus a few seconds of Python; no cargo, no GPU.
+test-blake3-second-source:
+	tooling/blake3-second-source/reference-impl/build.sh
+	python3 tooling/blake3-second-source/reference-impl/check.py
+
+# Prover and STARK device coverage (requires NVIDIA GPU, nvcc and nextest).
+# The cuda profile schedules fresh processes so dispatch counters and cached settings are
+# private to each test. It bounds the number of tests sharing the card.
+test-prover-cuda: compile-programs-asm
+	$(GPU_TEST_TIMEOUT) python3 scripts/test_prover_cuda.py .config/cuda-prover-tests.txt --release \
+	    -p lambda-vm-prover -p stark \
+	    --features lambda-vm-prover/cuda,lambda-vm-prover/test-security
+
+# Prove through the CUDA levels driver at production settings. The production
+# parameter pins run with the host tests. Build this without test-security.
+test-prover-comprehensive-cuda: compile-programs-asm
+	$(GPU_TEST_TIMEOUT) cargo test --release -p lambda-vm-prover --features cuda --lib -- \
+	    --exact --include-ignored --test-threads=1 --nocapture \
+	    lfm::levels_tests::the_blake3_levels_driver_proves_a_small_block
+
+# Each identity gets its own process for the prover's format knobs and device
+# fault state. Forced split runs both backends on a single card.
+CUDA_IDENTITY_LISTS ?= .config/cuda-merge-identity-tests.txt .config/cuda-identity-tests.txt
+test-prover-identities-cuda: compile-programs-asm
+	@unset LAMBDA_VM_WORD_CHUNKS LAMBDA_VM_BLOCK_WALKERS LAMBDA_VM_WALK_CUTS; \
+	unset LAMBDA_VM_WHIR_LEAN_ROUNDS LAMBDA_VM_GKR_TREE_SKIP_MIDDLE \
+	    LAMBDA_VM_ENCODE_MOBIUS_IN_NTT LAMBDA_VM_NTT_LAST_PASS_HASHES \
+	    LAMBDA_VM_LEVELS_FREE_BESIDE LAMBDA_VM_LEVELS_PREPARE_PARALLEL \
+	    LAMBDA_VM_LEVELS_NARROW_STORE LAMBDA_VM_LOCAL_LANE_RETRY \
+	    LAMBDA_VM_ZC_GRID_SPLIT LAMBDA_VM_ARGUE_SCOPED_RULES; \
+	export LAMBDA_VM_DETERMINISTIC_GRIND=1 LAMBDA_VM_FIXED_TRACE_HASH=1; \
+	scratch=$$(mktemp -d) || exit 1; trap 'find "$$scratch" -mindepth 1 -delete; rmdir "$$scratch"' EXIT; \
+	output="$$scratch/output"; \
+	cat $(CUDA_IDENTITY_LISTS) > "$$scratch/tests" || exit 1; \
+	failed=0; \
+	while read -r features test settings; do \
+	    if ! ( \
+	        if [ "$$features" = test-cuda-faults ] && [ -n "$$GPU_CUDA_FAULT_TARGET_DIR" ]; then \
+	            export CARGO_TARGET_DIR="$$GPU_CUDA_FAULT_TARGET_DIR"; \
+	        fi; \
+	        env $$settings $(GPU_TEST_TIMEOUT) cargo test --release -p lambda-vm-prover --lib \
+	            --features "test-security,$$features" -- --ignored --exact --test-threads=1 "$$test"; \
+	    ) > "$$output" 2>&1 || ! grep -Fq 'test result: ok. 1 passed;' "$$output"; then \
+	        echo "CUDA identity failed or missing: $$test" >&2; failed=1; \
+	    fi; \
+	    cat "$$output"; \
+	done < "$$scratch/tests"; \
+	exit "$$failed"
+
+# Cluster range ownership on one card: the stage-5A script (one process,
+# in-process and TCP workers, refusals, faults, a killed worker's fallback)
+# plus the range-levels, ECREC-in-two-ranges and repeated-process TCP tests.
+# Each list's run must report exactly its own count of passed tests. The
+# default and counts-at-finish empty-range cases each get a fresh process.
+CLUSTER_TCP_TESTS := two_leaf_tcp_matches_one_process_reference \
+	four_leaf_tcp_matches_one_process_reference tcp_weakened_worker_returns_no_file \
+	a_failed_range_worker_falls_back_to_a_checked_reference \
+	the_range_reference_checks_its_file_before_returning_it \
+	ecrec_in_two_ranges_tcp_matches_one_process_reference \
+	early_artifacts_are_refused_when_early_join_is_off \
+	a_worker_leaf_above_the_shape_cap_never_reaches_the_join \
+	four_leaf_tcp_file_is_the_same_whatever_order_receipts_arrive_in \
+	every_worker_sends_its_receipts_with_assign_held_back \
+	assign_is_the_same_before_and_after_the_workers_counts \
+	a_range_with_no_window_takes_no_leaf_and_the_last_range_labels_its_groups_by_its_leaf \
+	four_leaves_with_one_empty_middle_range_label_by_their_leaves \
+	four_leaves_with_two_empty_middle_ranges_label_by_their_leaves \
+	a_halt_in_the_first_window_leaves_the_coordinator_the_only_leaf \
+	a_worker_with_finish_groups_and_no_streamed_group_labels_them_by_its_leaf \
+	a_worker_committing_under_another_label_falls_back_to_a_checked_reference \
+	a_sealed_plan_whose_derived_roots_disagree_with_its_groups_is_refused
+# The four opt-in overhead cuts, all on: the two-leaf byte identity, a real
+# refusal through the early join, and the early leaf-artifacts frame's faults
+# (each refused, then the checked fallback equals the one-process reference).
+CLUSTER_CUT_KNOBS := LAMBDA_VM_CLUSTER_PREPARED_ROOTS_BESIDE=1 LAMBDA_VM_CLUSTER_LEAF_AT_BIND=1 \
+	LAMBDA_VM_CLUSTER_EARLY_JOIN=1 LAMBDA_VM_CLUSTER_COMPACT_COUNTS=1
+CLUSTER_CUT_TESTS := two_leaf_tcp_matches_one_process_reference tcp_weakened_worker_returns_no_file \
+	four_leaf_tcp_matches_one_process_reference \
+	early_join_refuses_duplicate_artifacts early_join_refuses_a_proof_before_its_artifacts \
+	early_join_refuses_artifacts_for_another_plan \
+	a_worker_that_sends_artifacts_and_no_proof_falls_back_to_a_checked_reference \
+	a_worker_that_exits_after_its_artifacts_falls_back_to_a_checked_reference \
+	early_artifacts_of_another_program_never_ship \
+	a_panicking_early_join_build_falls_back_to_a_checked_reference \
+	a_failing_early_join_build_falls_back_to_a_checked_reference \
+	a_panicking_join_build_beside_a_dead_worker_is_an_error_not_a_crash \
+	early_artifacts_above_the_shape_cap_never_reach_the_join
+# Two ECREC tables from two ranges: the honest base, and a dropped, a
+# duplicated and a re-keyed call row refused by the bus balance (split and
+# word memory formats); a forged recovered key refused by the base's
+# constraints and by its leaf, the same block's range levels verifying
+# untampered. A SHA-256 count one over in a range, which the coordinator's
+# agreement check passes, refused by the base's bus balance, by the join's
+# bus assert and at the public verifier.
+CLUSTER_ECREC_TESTS := two_ecrec_tables_from_two_ranges_verify \
+	an_ecrec_call_with_its_row_dropped_is_refused an_ecrec_row_in_both_tables_is_refused \
+	a_wrong_key_in_the_second_ecrec_table_is_refused an_ecrec_w_row_in_both_tables_is_refused \
+	a_wrong_recovered_key_in_the_second_ecrec_table_is_refused \
+	test_ecrec_range_levels_at_the_ecrec_cuts_verify \
+	a_sha256_count_the_coordinator_passes_is_refused_by_the_verifiers
+CLUSTER_REPEAT_WORKER_TESTS := refused_first_attempt_stops_worker \
+	repeated_worker_discards_an_earlier_attempt_frame
+CLUSTER_REPEAT_RUNNER_TESTS := range_runs_match_local_reference \
+	a_refused_range_file_is_replaced_with_a_checked_local_proof \
+	a_refused_replacement_ends_in_an_error_with_the_refused_file_in_place \
+	verify_accepts_a_published_range_file_and_refuses_each_flipped_part
+# The runner's two attempts in one coordinator and one worker process with
+# the four cuts on: the host lane reused across attempts, and
+# publish-then-check, with a forced refusal replaced by a checked local proof.
+CLUSTER_CUT_RUNNER_TESTS := range_runs_match_local_reference \
+	a_refused_range_file_is_replaced_with_a_checked_local_proof
+# The leaves in pieces (the worker's and the coordinator's own), the leaf
+# checks beside the join's prove, on the cuts' knobs: the identities and the
+# piece/proof refusals; the two late-proof cases again with the checks after
+# the join's prove.
+CLUSTER_PIECES_KNOBS := $(CLUSTER_CUT_KNOBS) LAMBDA_VM_CLUSTER_LEAF_PIECES=1 \
+	LAMBDA_VM_CLUSTER_OWN_LEAF_PIECES=1
+CLUSTER_PIECES_TESTS := two_leaf_tcp_matches_one_process_reference \
+	four_leaf_tcp_matches_one_process_reference \
+	a_leaf_piece_that_disagrees_with_its_proof_falls_back \
+	a_leaf_proof_that_disagrees_with_its_pieces_falls_back \
+	a_leaf_proof_read_after_the_join_fill_is_checked_before_any_point \
+	a_leaf_piece_altered_with_its_proof_read_late_is_refused_by_the_fill
+CLUSTER_PIECES_LATE_TESTS := a_leaf_proof_read_after_the_join_fill_is_checked_before_any_point \
+	a_leaf_piece_altered_with_its_proof_read_late_is_refused_by_the_fill
+# A worker's counts sent at its finish, on the cuts' knobs: the identities,
+# and a count that moves after they went out refused by name.
+CLUSTER_COUNTS_AT_FINISH_TESTS := counts_at_finish_tcp_matches_one_process_reference_and_refuses_a_late_count \
+	two_leaf_tcp_matches_one_process_reference \
+	four_leaf_tcp_matches_one_process_reference
+# A small block proved by the coordinator alone (the tests turn the word on
+# themselves), a larger one and a fixed cut list split as before, a refused
+# count pass splits at once; two runner runs proved alone.
+CLUSTER_ALONE_TESTS := alone_proves_a_small_block_alone_and_the_worker_stands_down \
+	alone_splits_a_block_over_its_threshold_at_the_rules_cut \
+	alone_never_stands_down_a_fixed_cut_list
+# The newer opt-in words (the worker's leaf chain at Assign, the prepared
+# roots from Bind, the leaf proof first, the join's proofs after the fill): each alone on two leaves, then all of them with the cut and
+# pieces knobs and the counts at the finish on two and four leaves; the chain's
+# and the roots' own tests, and a worker error beside a chain waiting for
+# Bind's roots.
+CLUSTER_NEWER_WORDS := LAMBDA_VM_CLUSTER_CHAIN_AT_ASSIGN=1 LAMBDA_VM_CLUSTER_ROOTS_FROM_BIND=1 \
+	LAMBDA_VM_CLUSTER_LEAF_PROOF_FIRST=1 \
+	LAMBDA_VM_CLUSTER_JOIN_PROOFS_AFTER_FILL=1
+CLUSTER_NEWER_UNION_TESTS := two_leaf_tcp_matches_one_process_reference \
+	four_leaf_tcp_matches_one_process_reference
+# The automatic cut (`windows auto`) and the staged one (`windows staged`).
+CLUSTER_AUTO_TESTS := auto_cut_tcp_matches_one_process_reference_at_the_rules_cut \
+	auto_cut_a_worker_that_states_another_cut_falls_back \
+	auto_cut_worker_owns_window_0_before_the_pass_has_a_bound \
+	staged_cut_tcp_matches_one_process_reference_and_refuses_another_stack \
+	a_one_window_block_proves_under_a_placed_cut_on_two_and_three_machines
+# The empty-range and no-streamed-group identities with the counts at the finish.
+CLUSTER_COUNTS_EMPTY_TESTS := four_leaves_with_one_empty_middle_range_label_by_their_leaves \
+	four_leaves_with_two_empty_middle_ranges_label_by_their_leaves \
+	a_worker_with_finish_groups_and_no_streamed_group_labels_them_by_its_leaf \
+	a_range_with_no_window_takes_no_leaf_and_the_last_range_labels_its_groups_by_its_leaf
+# The word memory format's call tables (SHA-256, 256-bit and field calls) on
+# both sides of the cut and on either side alone, with the counts at the finish
+# off and on, and on three machines; a SHA-256 count that disagrees with its
+# range's call tables, and one over that only the join refuses.
+CLUSTER_CALL_TESTS := calls_on_both_sides_of_the_cut_match_the_reference \
+	calls_in_the_workers_range_alone_match_the_reference \
+	calls_in_the_coordinators_range_alone_match_the_reference \
+	calls_in_both_workers_ranges_and_none_in_the_coordinators_match_the_reference
+# The cluster tests run up to six prover processes at once on one host. Each
+# would lock its own default page-locked pool (30 GiB from 112 GiB of RAM up),
+# which together outgrow the host: unless the pool is set already, every
+# process of a TCP case locks this many GiB instead.
+CLUSTER_PROCESS_POOL_GIB := 8
+# The unchecked cluster file's two examples: the checked promotion compiles,
+# a conversion does not. CI's nextest shards run no doctests, so this tier does.
+CLUSTER_DOC_TESTS := lfm::cluster_levels::UncheckedClusterFile
+test-cluster-cuda-smoke: compile-programs-asm
+	LAMBDA_VM_CARDS=0 LAMBDA_VM_DETERMINISTIC_GRIND=1 LAMBDA_VM_FIXED_TRACE_HASH=1 \
+	    $(GPU_TEST_TIMEOUT) cargo nextest run --release -p lambda-vm-prover --lib --features cuda,test-security \
+	    --run-ignored ignored-only --no-tests=fail --test-threads=1 \
+	    -E 'test(=lfm::cluster_levels::tests::tcp::two_leaf_tcp_matches_one_process_reference)'
+
+test-cluster-cuda: compile-programs-asm
+	@set -eu; \
+	unset LAMBDA_VM_CLUSTER LAMBDA_VM_CLUSTER_WINDOWS LAMBDA_VM_CLUSTER_EARLY_BIND \
+	    LAMBDA_VM_CLUSTER_PREPARED_ROOTS_BESIDE LAMBDA_VM_CLUSTER_LEAF_AT_BIND \
+	    LAMBDA_VM_CLUSTER_EARLY_JOIN LAMBDA_VM_CLUSTER_COMPACT_COUNTS; \
+	export LAMBDA_VM_DETERMINISTIC_GRIND=1 LAMBDA_VM_FIXED_TRACE_HASH=1; \
+	logs=$$(mktemp -d) || exit 1; trap 'find "$$logs" -mindepth 1 -delete; rmdir "$$logs"' EXIT; \
+	output="$$logs/output"; summary="$$logs/summary"; \
+	cargo test --release -p lambda-vm-prover --lib --features cuda,test-security --no-run \
+	    > "$$output" 2>&1 || { cat "$$output"; exit 1; }; \
+	binary=$$(sed -n 's|.*Executable unittests src/lib.rs (\(.*\))$$|\1|p' "$$output"); \
+	test -x "$$binary" || { cat "$$output"; exit 1; }; \
+	run_tests() ( \
+	    label=$$1; harness=$$2; shift 2; \
+	    export LAMBDA_VM_PINNED_POOL_GIB="$${LAMBDA_VM_PINNED_POOL_GIB:-$(CLUSTER_PROCESS_POOL_GIB)}"; \
+	    while [ "$$1" != -- ]; do export "$$1"; shift; done; shift; \
+	    printf "CLUSTER CUDA RUN %s %s\n" "$$label" "$$*"; \
+	    $(GPU_TEST_TIMEOUT) "$$harness" --ignored --exact --test-threads=1 "$$@" \
+	        > "$$output" 2>&1 || { cat "$$output"; exit 1; }; \
+	    cat "$$output"; \
+	    grep -Fq "test result: ok. $$# passed;" "$$output"; \
+	    for test do printf "PASS %s %s\n" "$$label" "$$test"; done >> "$$summary"; \
+	); \
+	cargo test --release -p lambda-vm-prover --doc --features cuda,test-security $(CLUSTER_DOC_TESTS) \
+	    > "$$output" 2>&1 || { cat "$$output"; exit 1; }; \
+	cat "$$output"; \
+	test "$$(grep -c '^test .* - $(CLUSTER_DOC_TESTS) (line [0-9]*) .*\.\.\. ok$$' "$$output")" = 2; \
+	grep -q '^test .* - $(CLUSTER_DOC_TESTS) (line [0-9]*) - compile fail \.\.\. ok$$' "$$output"; \
+	sed -n 's/^test \(.*\) \.\.\. ok$$/PASS doctest \1/p' "$$output" > "$$summary"; \
+	for test in $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_TCP_TESTS)); do \
+	    run_tests default "$$binary" -- "$$test"; \
+	done; \
+	run_tests cuts "$$binary" $(CLUSTER_CUT_KNOBS) -- \
+	    $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_CUT_TESTS)); \
+	run_tests pieces-beside "$$binary" $(CLUSTER_PIECES_KNOBS) LAMBDA_VM_CLUSTER_LEAF_CHECKS_BESIDE_JOIN=1 -- \
+	    $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_PIECES_TESTS)); \
+	run_tests pieces-late "$$binary" $(CLUSTER_PIECES_KNOBS) -- \
+	    $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_PIECES_LATE_TESTS)); \
+	run_tests counts-at-finish "$$binary" $(CLUSTER_CUT_KNOBS) LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH=1 -- \
+	    $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_COUNTS_AT_FINISH_TESTS)); \
+	run_tests alone "$$binary" -- \
+	    $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_ALONE_TESTS)); \
+	run_tests alone-refused-pass "$$binary" LV_CUT_PASS_REFUSES=1 -- \
+	    lfm::cluster_levels::tests::tcp::alone_with_a_refused_pass_splits_at_once; \
+	run_tests alone-runner "$$binary" LAMBDA_VM_CLUSTER_ALONE=1 -- \
+	    cluster_runner::tests::tcp::alone_runs_match_the_one_range_reference; \
+	run_tests ecrec "$$binary" -- \
+	    $(addprefix lfm::cluster_levels::tests::,$(CLUSTER_ECREC_TESTS)); \
+	export LAMBDA_VM_CARDS=0; \
+	run_tests repeat-worker "$$binary" -- \
+	    $(addprefix block_whir::cluster::tcp::repeat_tests::,$(CLUSTER_REPEAT_WORKER_TESTS)); \
+	run_tests repeat-runner "$$binary" -- \
+	    $(addprefix cluster_runner::tests::tcp::,$(CLUSTER_REPEAT_RUNNER_TESTS)); \
+	run_tests cuts-runner "$$binary" $(CLUSTER_CUT_KNOBS) -- \
+	    $(addprefix cluster_runner::tests::tcp::,$(CLUSTER_CUT_RUNNER_TESTS)); \
+	for word in $(CLUSTER_NEWER_WORDS); do \
+	    run_tests "$$word" "$$binary" "$$word" -- \
+	        lfm::cluster_levels::tests::tcp::two_leaf_tcp_matches_one_process_reference; \
+	done; \
+	run_tests newer-union "$$binary" $(CLUSTER_PIECES_KNOBS) $(CLUSTER_NEWER_WORDS) LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH=1 -- \
+	    $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_NEWER_UNION_TESTS)); \
+	run_tests chain-at-assign "$$binary" LAMBDA_VM_CLUSTER_CHAIN_AT_ASSIGN=1 LAMBDA_VM_CLUSTER_ASSIGN_AT_RANGE_READY=1 -- \
+	    lfm::cluster_levels::tests::tcp::chain_at_assign_reads_assign_beside_the_final_commits; \
+	run_tests roots-from-bind "$$binary" LAMBDA_VM_CLUSTER_ROOTS_FROM_BIND=1 -- \
+	    lfm::cluster_levels::tests::tcp::roots_from_bind_tcp_matches_one_process_reference_and_refuses_a_wrong_root; \
+	run_tests late-count "$$binary" LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH=1 LAMBDA_VM_CLUSTER_CHAIN_AT_ASSIGN=1 LAMBDA_VM_CLUSTER_ROOTS_FROM_BIND=1 LAMBDA_VM_CLUSTER_ASSIGN_AT_RANGE_READY=1 -- \
+	    lfm::cluster_levels::tests::tcp::a_late_count_beside_a_chain_waiting_for_binds_roots_fails_at_once; \
+	run_tests auto "$$binary" -- \
+	    $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_AUTO_TESTS)); \
+	run_tests auto-refused-pass "$$binary" LV_CUT_PASS_REFUSES=1 -- \
+	    lfm::cluster_levels::tests::tcp::auto_cut_falls_back_to_the_even_cut_when_the_pass_refuses; \
+	for test in $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_COUNTS_EMPTY_TESTS)); do \
+	    run_tests counts-at-finish-empty "$$binary" $(CLUSTER_CUT_KNOBS) LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH=1 -- "$$test"; \
+	done; \
+	run_tests calls "$$binary" -- \
+	    $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_CALL_TESTS)) lfm::cluster_levels::tests::tcp::a_sha256_count_without_its_call_tables_or_the_reverse_is_refused \
+	    lfm::cluster_levels::tests::tcp::a_sha256_count_one_over_with_its_call_tables_fails_at_the_join; \
+	run_tests counts-at-finish-calls "$$binary" LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH=1 -- \
+	    $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_CALL_TESTS)); \
+	echo "CLUSTER CUDA SUMMARY"; \
+	cat "$$summary"; \
+	printf "CLUSTER CUDA TOTAL PASS=%s FAIL=0\n" "$$(wc -l < "$$summary")"
+
+# The cluster runner's stage-order tests run on a host build only (a cuda build
+# compiles them out): the five stage orders, words off and on. The host
+# library runner also has the worker's test-only leaf fault hook.
+CLUSTER_STAGE_ORDER_TESTS := both_range_roles_log_their_stages_in_order \
+	both_range_roles_log_their_stages_in_order_with_every_cut \
+	both_range_roles_log_their_stages_in_order_with_the_tail_words \
+	both_range_roles_log_their_stages_in_order_with_the_counts_after_assign \
+	both_range_roles_log_their_stages_with_early_proof_and_publication
+test-cluster-host: compile-programs-asm
+	@set -eu; \
+	export LAMBDA_VM_DETERMINISTIC_GRIND=1 LAMBDA_VM_FIXED_TRACE_HASH=1; \
+	mkdir -p target; output=target/test-cluster-host.log; \
+	cargo test --release -p lambda-vm-prover --lib --features test-security,test-faults --no-run \
+	    > "$$output" 2>&1 || { cat "$$output"; exit 1; }; \
+	runner=$$(sed -n 's|.*Executable unittests src/lib.rs (\(.*\))$$|\1|p' "$$output"); \
+	test -x "$$runner" || { cat "$$output"; exit 1; }; \
+	"$$runner" --ignored --exact --test-threads=1 $(addprefix cluster_runner::tests::tcp::,$(CLUSTER_STAGE_ORDER_TESTS)) \
+	    > "$$output" 2>&1 || { cat "$$output"; exit 1; }; \
+	cat "$$output"; \
+	grep -Fq 'test result: ok. $(words $(CLUSTER_STAGE_ORDER_TESTS)) passed;' "$$output"; \
+	env LAMBDA_VM_CLUSTER_EARLY_JOIN=1 LAMBDA_VM_CLUSTER_LEAF_PIECES=1 LAMBDA_VM_CLUSTER_JOIN_PROOFS_AFTER_FILL=1 \
+	    "$$runner" --ignored --exact --test-threads=1 \
+	    cluster_runner::tests::tcp::an_altered_deferred_leaf_never_publishes \
+	    >> "$$output" 2>&1 || { cat "$$output"; exit 1; }; \
+	tail -n 5 "$$output"; \
+	grep -Fq 'test result: ok. 1 passed;' "$$output"
+
+# The production-posture tests (`.config/production-posture-tests.txt`, one
+# exact name a line) in the default build, one at a time, ignored ones too.
+# A name that matches no test fails the target before anything runs (a renamed
+# or deleted test would otherwise be skipped in silence), and so does a run
+# whose passed count is not the list's length. Its files are overwritten in
+# target/production-posture on each run.
+POSTURE_TESTS := .config/production-posture-tests.txt
+test-production-posture:
+	@set -eu; \
+	dir=target/production-posture; mkdir -p "$$dir"; \
+	grep -v '^#' $(POSTURE_TESTS) | grep . > "$$dir/names"; \
+	cargo test --release -p lambda-vm-prover --lib -- --list --format terse > "$$dir/listed"; \
+	missing=0; \
+	while read -r name; do \
+	    if ! grep -qxF "$$name: test" "$$dir/listed"; then \
+	        echo "$(POSTURE_TESTS): $$name matches no test" >&2; missing=1; \
+	    fi; \
+	done < "$$dir/names"; \
+	[ "$$missing" -eq 0 ] || exit 1; \
+	want=$$(wc -l < "$$dir/names"); \
+	rc=0; cargo test --release -p lambda-vm-prover --lib -- --exact --include-ignored \
+	    --test-threads=1 $$(cat "$$dir/names") > "$$dir/output" 2>&1 || rc=$$?; \
+	cat "$$dir/output"; \
+	[ "$$rc" -eq 0 ] || exit "$$rc"; \
+	if ! grep -Fq "test result: ok. $$want passed;" "$$dir/output"; then \
+	    echo "$(POSTURE_TESTS): expected $$want tests to pass" >&2; exit 1; \
+	fi
+
+# Hand the default block file and a W-LFM chain from the TEST binary to the
+# production binary.
+test-cross-posture-cuda: CROSS_POSTURE_ARGS := --features cuda
+test-cross-posture-cuda: CROSS_POSTURE_RUN := $(GPU_TEST_TIMEOUT)
+test-cross-posture-cuda: test-cross-posture
+test-cross-posture: $(ASM_ARTIFACTS_DIR)/test_commit_4.elf
+	@set -eu; \
+	dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
+	export LAMBDA_VM_TEST_POSTURE_PROOFS="$$dir"; \
+	$(CROSS_POSTURE_RUN) cargo test --release -p lambda-vm-prover --lib $(CROSS_POSTURE_ARGS) --features test-security \
+	    rejects_test_posture -- --ignored --test-threads=1; \
+	$(CROSS_POSTURE_RUN) cargo test --release -p lambda-vm-prover --lib $(CROSS_POSTURE_ARGS) \
+	    rejects_test_posture -- --ignored --test-threads=1
 
 # math-cuda quick microbench (median of 10 runs)
 bench-math-cuda:
 	cargo test -p math-cuda --release --test bench_quick -- --ignored --nocapture
-
-# Single-prove wall-time bench (warm-up + profiled run of fib_iterative_1M).
-bench-prover:
-	cargo test -p lambda-vm-prover --release --test bench_single -- --ignored --nocapture
-
-# Single-prove wall-time bench with the GPU LDE path enabled.
-# Needs an NVIDIA GPU + CUDA toolkit/driver.
-bench-prover-cuda:
-	cargo test -p lambda-vm-prover --release --features cuda --test bench_single -- --ignored --nocapture
 
 # Build all
 build:
@@ -675,21 +1002,72 @@ check:
 clippy:
 	cargo clippy --workspace --all-targets -- -D warnings -A clippy::op_ref
 	cargo clippy --workspace --all-targets --no-default-features --features lambda-vm-prover/debug-checks -- -D warnings -A clippy::op_ref
-	cargo clippy --workspace --all-targets --features lambda-vm-prover/disk-spill -- -D warnings -A clippy::op_ref
+	# BLAKE3 at SIX rounds — the internal variant, `crypto` alone.
+	#
+	# Seven is the default: every BLAKE3 in a default build is standard, and
+	# every blessed constant is seven. So the pass that needs writing down is the
+	# six-round one, which nothing else compiles. Scoped to `crypto`, and it has to
+	# be: `stark::config` refuses the commitment configuration at six rounds, so a
+	# workspace build with the feature does not compile by design.
+	cargo clippy -p crypto --all-targets --features blake3-6round -- -D warnings -A clippy::op_ref
+	# The test security posture (`security_posture`): its test-only half is
+	# `cfg(all(test, feature = "test-security"))`, which no other pass compiles.
+	cargo clippy -p lambda-vm-prover --all-targets --features test-security -- -D warnings -A clippy::op_ref
 
 fmt:
 	cargo fmt --all
 
-# Run clippy + fmt check (used by CI)
+# Run the fmt check, the `clippy` passes and the passes below (used by CI)
 lint:
 	cargo fmt --check --all
-	cargo clippy --workspace --all-targets -- -D warnings -A clippy::op_ref
-	cargo clippy --workspace --all-targets --no-default-features --features lambda-vm-prover/debug-checks -- -D warnings -A clippy::op_ref
-	cargo clippy --workspace --all-targets --features lambda-vm-prover/disk-spill -- -D warnings -A clippy::op_ref
+	$(MAKE) clippy
 	# The cuda feature gates whole modules + cuda-only integration tests. build.rs emits empty
 	# cubin stubs when nvcc is absent, so this checks on a GPU-less host (CI lint runner, dev laptop)
 	# too — no GPU required. Catches cuda-gated breakage that the non-cuda passes above miss.
 	cargo clippy --workspace --all-targets --features lambda-vm-prover/cuda -- -D warnings -A clippy::op_ref
+	# `hash-metrics` is host-only and off by default, so no pass above compiles it.
+	# Without this line the feature can rot untouched. Lints, does not run:
+	# its tests are in the `test` target.
+	cargo clippy -p crypto --all-targets --features hash-metrics -- -D warnings -A clippy::op_ref
+	# The prover's own `hash-metrics` passthrough gates the per-arm transcript
+	# line and the system test that reads it; without this line neither compiles
+	# in any pass, which is how an instrument rots.
+	cargo clippy -p lambda-vm-prover --all-targets --features hash-metrics -- -D warnings -A clippy::op_ref
+	# ⛔ BOTH AT ONCE, because neither pass above is both. The device pin —
+	# `check_device_pins` and `transcript_pin::commits`, which model the GPU
+	# commit counter against the bundle's own chains — is `cfg(all(cuda,
+	# hash-metrics))`: the cuda pass has no `hash-metrics` and the two
+	# `hash-metrics` passes have no cuda, so without this line nothing compiles
+	# the whole model. No GPU needed;
+	# cuda clippy builds against the cubin stubs like the pass above.
+	cargo clippy -p lambda-vm-prover --all-targets --features cuda,hash-metrics -- -D warnings -A clippy::op_ref
+	# The shipped binary's shape: no `--all-targets`, so no dev-dependency turns
+	# `test-faults` on. Every pass above lints the crates with it on (their
+	# tests' dev-dependencies ask for it), so the release form of each
+	# `test_setting!` and of the diagnostic words is linted only here. Then the
+	# same binary with `diagnostics`, the performance build.
+	cargo clippy -p cli --features cuda -- -D warnings -A clippy::op_ref
+	cargo clippy -p cli --features cuda,diagnostics -- -D warnings -A clippy::op_ref
 
-flamegraph-prover:
-	cd crypto/stark && samply record cargo bench --bench profile_prover --features parallel
+.PHONY: check-production-binaries
+check-production-binaries:
+	@set -eu; \
+	features=$$(cargo tree --locked -p cli -p lambda-vm-prover --edges normal,build --format '{p} {f}'); \
+	if printf '%s\n' "$$features" | grep -Eq '(^|[ ,])(test-(cuda-)?faults|diagnostics)(,|$$)'; then \
+	    echo "a shipped binary enables test fault hooks or diagnostics" >&2; exit 1; \
+	fi
+	cargo build --locked --release -p cli --bin cli
+
+# Opt-in default-pipeline GPU benchmarks over checksummed mainnet inputs. The
+# CUDA CLI proves; a CLI built without cuda (copied aside first, since both
+# builds write target/release/cli) times verify, a CPU-build time.
+.PHONY: bench-mainnet-blocks
+bench-mainnet-blocks: executor/program_artifacts/rust/ethrex.elf
+	cargo build --release --locked -p cli
+	cp target/release/cli target/release/cli-verify-cpu
+	cargo build --release --locked -p cli --features cuda
+	python3 -u scripts/bench_mainnet_blocks.py --cli target/release/cli \
+		--verify-cli target/release/cli-verify-cpu \
+		--elf executor/program_artifacts/rust/ethrex.elf \
+		--inputs tooling/ethrex-block-converter/caches/mainnet-bench \
+		--out target/mainnet-bench

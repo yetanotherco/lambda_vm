@@ -15,7 +15,7 @@ Usage:
   phase_table.py --util run1_util.csv --util run2_util.csv ... run1.json run2.json ...
   (the i-th --util CSV pairs with the i-th timeline JSON)
 
-Stdlib only. Robust to repeated labels (e.g. per-epoch spans): repeats within
+Stdlib only. Robust to repeated labels (e.g. one span per table): repeats within
 one run are summed per tree path and the instance count is reported.
 """
 
@@ -94,7 +94,7 @@ def main():
         action="append",
         default=[],
         help="also print the per-instance table for this repeated label "
-        "(depth-1 repeats like continuation `epoch` are included automatically)",
+        "(repeats at depth 1 are included automatically)",
     )
     args = ap.parse_args()
 
@@ -107,7 +107,7 @@ def main():
     agg = {}
     order_of_path = {}  # first-seen open order, for stable tree-order output
     totals = []
-    # per-(path, instance-index) data for repeated spans (continuation epochs):
+    # per-(path, instance-index) data for repeated spans:
     # wall per instance, gap to the next instance, GPU util inside each.
     inst_agg = {}
 
@@ -214,8 +214,8 @@ def main():
                 row += ["-", "-", "-"]
         print("| " + " | ".join(row) + " |")
 
-    # --- per-instance breakdown for repeated spans (continuation epochs) ----
-    # The data for parallelization decisions: epoch uniformity (wall spread),
+    # --- per-instance breakdown for repeated spans ----
+    # The data for parallelization decisions: instance uniformity (wall spread),
     # inter-instance gaps, and GPU util inside the span vs inside the gap
     # (idle gaps = what pipelining/overlap would recover).
     wanted = {p for p in inst_agg if len(p) <= 2 or p[-1] in set(args.instances)}

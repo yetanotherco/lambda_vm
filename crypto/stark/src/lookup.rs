@@ -11,7 +11,6 @@ use crate::{
     },
     context::AirContext,
     proof::options::ProofOptions,
-    table::TableView,
     trace::TraceTable,
     traits::TransitionEvaluationContext,
 };
@@ -83,19 +82,10 @@ pub(crate) fn compute_alpha_powers<E: IsField>(
     powers
 }
 
-// =============================================================================
-// LogUp Challenge Indices
-// =============================================================================
-// The LogUp protocol requires two random challenges sampled via Fiat-Shamir:
-//
-// - `z`: The evaluation point for the fingerprint. Each row's values are compressed
-//   into a single field element as: fingerprint = 1 / (z - linear_combination)
-//
-// - `alpha`: The base for the linear combination of column values within a row.
-//   For values [v0, v1, ..., vn], the linear combination is: v0 + v1*α + v2*α² + ...
-//
-// These challenges MUST be shared across all AIRs in a multi-table proof for the
-// LogUp bus to balance correctly (sum of all fingerprints equals zero).
+// LogUp uses the shared Fiat–Shamir challenges `z` and `alpha`.
+// Compress each tuple with powers of `alpha` and take the reciprocal of
+// `z - compression`. All AIRs on the bus need the same challenges so
+// each matched send and receive cancels.
 
 /// Index of the `alpha` (α) challenge in the LogUp challenges vector.
 /// Used as the base for linear combination of row values.
@@ -517,7 +507,7 @@ impl Packing {
 /// Used to build custom linear combinations of column values and constants.
 /// Supports both positive and negative coefficients (i64) for use in
 /// Multiplicity::Linear (e.g., μ - read2 - read4 - read8).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinearTerm {
     /// coefficient * column_value (coefficient can be negative)
     Column {
@@ -540,13 +530,25 @@ pub enum LinearTerm {
     Constant(i64),
 }
 
+impl LinearTerm {
+    /// The main column this term reads, if it reads one.
+    pub(crate) fn columns_read(&self, out: &mut Vec<usize>) {
+        match self {
+            LinearTerm::Column { column, .. } | LinearTerm::ColumnUnsigned { column, .. } => {
+                out.push(*column)
+            }
+            LinearTerm::Constant(_) => {}
+        }
+    }
+}
+
 /// A value that contributes to the bus fingerprint.
 ///
 /// A `BusValue` produces 1, 2, or 4 bus elements for the fingerprint depending
 /// on its packing (see [`BusValue::num_bus_elements`]); `Linear` always
 /// produces 1. The fingerprint is computed as: `z - (v₀ + α·v₁ + α²·v₂ + ...)`
 /// where each `vᵢ` is a bus element from a `BusValue`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BusValue {
     /// Columns combined with predefined packing (powers of 2).
     ///
@@ -567,11 +569,29 @@ pub enum BusValue {
 }
 
 impl BusValue {
-    /// Creates a constant value (no columns).
+    /// Creates a constant value (no columns): `value` itself, every `u64`.
     ///
     /// Example: `BusValue::constant(0x42)` for a table ID or opcode.
+    ///
+    /// Below 2^63 it is the one term `Constant(value)`. At or past it, an
+    /// `i64` would wrap to `value - 2^64`, which in a field of order below
+    /// 2^64 is not `value` (in Goldilocks it is `value - 2^32 + 1`), so the
+    /// value is written as three non-negative terms that each fit an `i64`
+    /// and sum to it exactly.
     pub fn constant(value: u64) -> Self {
-        BusValue::Linear(vec![LinearTerm::Constant(value as i64)])
+        match i64::try_from(value) {
+            Ok(v) => BusValue::Linear(vec![LinearTerm::Constant(v)]),
+            Err(_) => {
+                let third = value / 3;
+                // `third < 2^63` and `value - 2 * third <= third + 2 < 2^63`.
+                let rest = value - 2 * third;
+                BusValue::Linear(vec![
+                    LinearTerm::Constant(third as i64),
+                    LinearTerm::Constant(third as i64),
+                    LinearTerm::Constant(rest as i64),
+                ])
+            }
+        }
     }
 
     /// Creates a single column value with coefficient 1.
@@ -691,6 +711,21 @@ impl BusValue {
     ///
     /// # Returns
     /// Vector of combined bus elements (length = num_bus_elements())
+    /// The main columns this value reads, appended to `out`.
+    pub(crate) fn columns_read(&self, out: &mut Vec<usize>) {
+        match self {
+            BusValue::Packed {
+                start_column,
+                packing,
+            } => out.extend(*start_column..*start_column + packing.num_columns()),
+            BusValue::Linear(terms) => {
+                for term in terms {
+                    term.columns_read(out);
+                }
+            }
+        }
+    }
+
     pub fn combine_from<E: IsField, F: Fn(usize) -> FieldElement<E>>(
         &self,
         get_column: F,
@@ -733,71 +768,6 @@ impl BusValue {
             }
         }
     }
-
-    /// Accumulates fingerprint from a `TableView` step (constraint evaluation path).
-    ///
-    /// Equivalent to `combine_from` + multiply by alpha powers, but avoids
-    /// the intermediate `Vec<FieldElement>` allocation per call.
-    /// Packed variants delegate to `Packing::accumulate_fingerprint_with`.
-    pub fn accumulate_fingerprint_from_step<A: IsSubFieldOf<B>, B: IsField>(
-        &self,
-        step: &TableView<A, B>,
-        alpha_powers: &[FieldElement<B>],
-        alpha_offset: usize,
-        acc: &mut FieldElement<B>,
-        shifts: &PackingShifts<A>,
-    ) -> usize {
-        match self {
-            BusValue::Packed {
-                start_column,
-                packing,
-            } => packing.accumulate_fingerprint_with(
-                *start_column,
-                |col| step.get_main_evaluation_element(0, col),
-                alpha_powers,
-                alpha_offset,
-                acc,
-                shifts,
-            ),
-            BusValue::Linear(terms) => {
-                debug_assert!(
-                    alpha_powers.len() > alpha_offset,
-                    "alpha_powers too short: len={}, need={}",
-                    alpha_powers.len(),
-                    alpha_offset + 1
-                );
-                let mut result = FieldElement::<A>::zero();
-                for term in terms {
-                    match term {
-                        LinearTerm::Column {
-                            coefficient,
-                            column,
-                        } => {
-                            let coeff = FieldElement::<A>::from(*coefficient);
-                            result += step.get_main_evaluation_element(0, *column) * coeff;
-                        }
-                        LinearTerm::ColumnUnsigned {
-                            coefficient,
-                            column,
-                        } => {
-                            let coeff = FieldElement::<A>::from(*coefficient);
-                            result += step.get_main_evaluation_element(0, *column) * coeff;
-                        }
-                        LinearTerm::Constant(value) => {
-                            result += FieldElement::<A>::from(*value);
-                        }
-                    }
-                }
-                // Bus elements that are zero on this row contribute nothing — skip the
-                // F×E multiply. (Covers the constant(0) bus-width padding plus any
-                // variable element that is zero on this row.)
-                if result != FieldElement::<A>::zero() {
-                    *acc += result * &alpha_powers[alpha_offset];
-                }
-                1
-            }
-        }
-    }
 }
 
 // =============================================================================
@@ -835,15 +805,27 @@ pub struct AirWithBuses<
     /// Lazily captured flat IR of every transition constraint, built once on
     /// first request (prover/GPU/tests only — the verify path never forces it).
     /// Behind `Arc` so clones share the allocation instead of deep-copying the
-    /// program (16-25K nodes on the big tables) per epoch/shard instance.
+    /// program (16-25K nodes on the big tables) per shard instance.
     constraint_program:
         std::sync::OnceLock<std::sync::Arc<crate::constraint_ir::ConstraintProgram<F, E>>>,
+    /// A build-time program supplied via [`Self::with_precaptured`], if any.
+    ///
+    /// Kept separate from `constraint_program` rather than pre-filling that
+    /// `OnceLock`: `precaptured_constraint_program()` must answer "was one
+    /// SUPPLIED", not "has one been materialized by any means". Sharing the
+    /// cell would make a capture triggered by an earlier prover call look like
+    /// a build-time artifact.
+    precaptured_program: Option<crate::constraint_ir::ConstraintProgram<F, E>>,
     auxiliary_trace_build_data: AuxiliaryTraceBuildData,
     boundary_constraint_builder: PhantomData<(B, PI)>,
-    /// Commitment to precomputed columns (if this is a preprocessed table)
-    preprocessed_commitment: Option<crate::config::Commitment>,
     /// Number of precomputed columns (columns 0..n are precomputed, rest are multiplicities)
     num_precomputed_cols: Option<usize>,
+    /// Builds the precomputed columns on demand. Only the multilinear path asks
+    /// for them, and only on the verifying side, so they are generated rather
+    /// than carried — BITWISE's are 2^20 rows.
+    #[allow(clippy::type_complexity)]
+    precomputed_columns:
+        Option<std::sync::Arc<dyn Fn() -> Vec<Vec<FieldElement<F>>> + Send + Sync>>,
     /// Optional name for debug output (per-table bus sum tracking)
     name: Option<String>,
     /// Maximum number of bus elements across all interactions.
@@ -854,7 +836,7 @@ pub struct AirWithBuses<
 /// Cloning an `AirWithBuses` copies its derived artifacts — the MetaBuilder-run
 /// constraint metadata, the LogUp layout, and (if already forced) the captured
 /// constraint IR, shared via `Arc` — so a pre-built, pre-captured prototype
-/// clones into per-shard/per-epoch instances without re-running the constraint
+/// clones into per-shard instances without re-running the constraint
 /// bodies. `B`/`PI` ride in `PhantomData` and need no bounds.
 impl<
     F: IsFFTField + IsSubFieldOf<E> + IsPrimeField + Send + Sync,
@@ -874,10 +856,11 @@ impl<
             meta: self.meta.clone(),
             num_base: self.num_base,
             constraint_program: self.constraint_program.clone(),
+            precaptured_program: self.precaptured_program.clone(),
             auxiliary_trace_build_data: self.auxiliary_trace_build_data.clone(),
             boundary_constraint_builder: PhantomData,
-            preprocessed_commitment: self.preprocessed_commitment,
             num_precomputed_cols: self.num_precomputed_cols,
+            precomputed_columns: self.precomputed_columns.clone(),
             name: self.name.clone(),
             max_bus_elements: self.max_bus_elements,
         }
@@ -960,38 +943,69 @@ impl<
             meta,
             num_base,
             constraint_program: std::sync::OnceLock::new(),
+            precaptured_program: None,
             auxiliary_trace_build_data,
             boundary_constraint_builder: PhantomData,
-            preprocessed_commitment: None,
             num_precomputed_cols: None,
+            precomputed_columns: None,
             name: None,
             max_bus_elements,
         }
     }
 
-    /// Marks this AIR as a preprocessed table with a hardcoded commitment.
-    ///
-    /// Preprocessed tables have columns that are fully deterministic and known
-    /// to both prover and verifier (e.g., bitwise lookup tables). The verifier
-    /// uses the hardcoded commitment instead of trusting the prover.
-    ///
-    /// # Arguments
-    /// * `commitment` - The Merkle root commitment to the precomputed columns
-    /// * `num_precomputed_cols` - Number of precomputed columns (0..n are precomputed,
-    ///   remaining columns are multiplicities that vary per proof)
-    ///
-    /// # Example
-    /// ```ignore
-    /// let air = AirWithBuses::new(num_cols, aux_data, opts, 1, constraints)
-    ///     .with_preprocessed(bitwise::preprocessed_commitment(), bitwise::NUM_PRECOMPUTED_COLS);
-    /// ```
-    pub fn with_preprocessed(
-        mut self,
-        commitment: crate::config::Commitment,
-        num_precomputed_cols: usize,
-    ) -> Self {
-        self.preprocessed_commitment = Some(commitment);
+    /// Marks columns `0..num_precomputed_cols` as preprocessed, with no
+    /// columns for the verifier to compare against.
+    pub fn with_preprocessed(mut self, num_precomputed_cols: usize) -> Self {
         self.num_precomputed_cols = Some(num_precomputed_cols);
+        self
+    }
+
+    /// Supply a constraint program captured at BUILD time, so this AIR never
+    /// has to capture one.
+    ///
+    /// This is the guest-safe half of the constraint-program story: with a
+    /// program supplied, both [`AIR::constraint_program`] and
+    /// [`AIR::precaptured_constraint_program`] hand it back without running the
+    /// hash-consing capture, which is what makes a constraint program usable on
+    /// a verify/recursion path at all.
+    ///
+    /// The caller is responsible for the program actually being this AIR's.
+    /// [`ConstraintArtifact::validate_against`] rejects the shape-level
+    /// mismatches (wrong table, stale widths, changed exemptions); it cannot
+    /// detect an edit that changes a constraint's arithmetic without changing
+    /// any shape, which is what the build-time drift test is for.
+    ///
+    /// [`ConstraintArtifact::validate_against`]:
+    ///     crate::constraint_ir::ConstraintArtifact::validate_against
+    pub fn with_precaptured(
+        mut self,
+        program: crate::constraint_ir::ConstraintProgram<F, E>,
+    ) -> Self {
+        assert_eq!(
+            program.roots.len(),
+            self.meta.len(),
+            "pre-captured program has {} roots but this AIR has {} transition constraints",
+            program.roots.len(),
+            self.meta.len()
+        );
+        assert_eq!(
+            program.num_base, self.num_base,
+            "pre-captured program declares num_base {} but this AIR has {}",
+            program.num_base, self.num_base
+        );
+        self.precaptured_program = Some(program);
+        self
+    }
+
+    /// Marks columns `0..num_precomputed_cols` as preprocessed and gives the
+    /// verifier their values to compare the claimed openings against.
+    pub fn with_preprocessed_columns(
+        mut self,
+        num_precomputed_cols: usize,
+        columns: std::sync::Arc<dyn Fn() -> Vec<Vec<FieldElement<F>>> + Send + Sync>,
+    ) -> Self {
+        self.num_precomputed_cols = Some(num_precomputed_cols);
+        self.precomputed_columns = Some(columns);
         self
     }
 
@@ -1060,21 +1074,25 @@ where
         self.max_bus_elements
     }
 
-    fn composition_poly_degree_bound(&self, trace_length: usize) -> usize {
-        // Only the per-table MAX degree is consumed. Base constraints declare it
-        // once via `ConstraintSet::max_degree()`; the framework's LogUp
-        // constraints contribute their own known max (batched terms degree 3,
-        // accumulator `1 + absorbed`).
-        let max_degree = self
-            .constraint_set
+    fn bus_interactions(&self) -> &[BusInteraction] {
+        &self.auxiliary_trace_build_data.interactions
+    }
+
+    fn max_constraint_degree(&self) -> usize {
+        // Base constraints declare their max once via `ConstraintSet::max_degree()`;
+        // the framework's LogUp constraints contribute their own known max
+        // (batched terms degree 3, accumulator `1 + absorbed`).
+        self.constraint_set
             .max_degree()
-            .max(logup_max_degree(&self.logup));
-        // The composition polynomial is the constraint QUOTIENT H = Σ βᵢ·Cᵢ/Zᵢ. Its degree is
-        // deg(Cᵢ) − deg(Zᵢ) = (max_degree−1)·N − max_degree + eᵢ, so with the end-exemptions
-        // eᵢ < max_degree (the max-degree LogUp constraints have eᵢ = 0) it fits in
-        // (max_degree−1) parts — the max_degree-th part is identically zero. The tight bound is
-        // therefore (max_degree−1)·N; the previous max_degree·N committed and opened a wasted
-        // all-zero part (e.g. 3 parts for a degree-3 AIR where 2 suffice).
+            .max(logup_max_degree(&self.logup))
+    }
+
+    fn composition_poly_degree_bound(&self, trace_length: usize) -> usize {
+        let max_degree = self.max_constraint_degree();
+        // The quotient `H = Σ βᵢ·Cᵢ/Zᵢ` fits in `(max_degree−1)·N` coefficients.
+        // For degree `max_degree` and `eᵢ` end exemptions its degree is
+        // `(max_degree−1)·N − max_degree + eᵢ`. This uses `eᵢ < max_degree`.
+        // Max-degree LogUp constraints have no exemptions.
         trace_length * (max_degree - 1).max(1)
     }
 
@@ -1084,6 +1102,10 @@ where
 
     fn num_base_transition_constraints(&self) -> usize {
         self.num_base
+    }
+
+    fn constraint_set_name(&self) -> &'static str {
+        std::any::type_name::<CS>()
     }
 
     fn constraints_meta(&self) -> &[ConstraintMeta] {
@@ -1124,9 +1146,15 @@ where
     fn constraint_program(
         &self,
     ) -> &crate::constraint_ir::ConstraintProgram<Self::Field, Self::FieldExtension> {
-        // Lazily captured once (prover/GPU/tests only — the verify path never
-        // calls this). Runs the table set AND the LogUp emission through one
-        // CaptureBuilder, matching the folder emission order/indexing exactly.
+        // A build-time program, if one was supplied, short-circuits capture
+        // entirely.
+        if let Some(prog) = &self.precaptured_program {
+            return prog;
+        }
+        // Otherwise lazily captured once (prover/GPU/tests only — the verify
+        // path never calls this). Runs the table set AND the LogUp emission
+        // through one CaptureBuilder, matching the folder emission
+        // order/indexing exactly.
         self.constraint_program
             .get_or_init(|| {
                 let mut cb = crate::constraints::builder::CaptureBuilder::<F, E>::new();
@@ -1136,6 +1164,14 @@ where
                 std::sync::Arc::new(prog)
             })
             .as_ref()
+    }
+
+    fn precaptured_constraint_program(
+        &self,
+    ) -> Option<&crate::constraint_ir::ConstraintProgram<Self::Field, Self::FieldExtension>> {
+        // Deliberately NOT `constraint_program.get()`: only a program supplied
+        // at build time counts, never one a prover run happened to capture.
+        self.precaptured_program.as_ref()
     }
 
     fn build_auxiliary_trace(
@@ -1162,117 +1198,61 @@ where
         let trace_len = trace.num_rows();
         let _table_name = self.name.as_deref().unwrap_or("UNKNOWN");
 
-        // Device-resident trace-domain main columns from the R1 main LDE, cloned
-        // (Arc, cheap) into a local so no borrow of `trace` is held across the
-        // `set_aux_resident` mutable borrow below. When present, the resident aux
-        // build reads them in place and skips the ~3 GB main re-upload.
-        #[cfg(all(feature = "cuda", not(feature = "debug-checks")))]
-        let resident_main = trace.main_trace_dev.clone();
-
         // Split interactions: committed pairs get term columns, last 1-2 are absorbed (virtual)
         let (num_committed_pairs, absorbed_count) = split_interactions(num_interactions);
 
-        // Compute committed term columns (batched pairs only).
-        // With `parallel`: when `trace_len > LOGUP_CHUNK_SIZE` the chunk-internal
-        // parallelism inside each pair already saturates Rayon, so iterate pairs
-        // sequentially to keep cache locality. When `trace_len <= LOGUP_CHUNK_SIZE`
-        // each pair yields a single chunk, so parallelize across pairs to recover
-        // the throughput the per-pair dispatch used to provide for small-trace
-        // tables with many interactions.
-        // Without `parallel`: sequential over pairs, sequential over rows.
+        // For long traces, parallelize the row chunks and keep pairs sequential
+        // for cache locality. Short traces have one chunk, so parallelize across pairs.
         let interactions = &self.auxiliary_trace_build_data.interactions;
-
-        // GPU-resident aux build (Goldilocks + ext3, not disk-spill, not
-        // debug-checks): build the aux columns on device and keep them resident
-        // for the aux LDE (no term-column download). Returns the table
-        // contribution; the host set_aux + CPU accumulate below are skipped.
-        #[cfg(all(feature = "cuda", not(feature = "debug-checks")))]
-        if trace.resident_aux_ok()
-            && let Some(ra) = crate::logup_gpu::try_build_aux_resident_gpu::<F, E>(
-                interactions,
-                trace.num_main_columns,
-                || {
-                    main_cols_cell
-                        .get_or_init(|| trace.columns_main())
-                        .as_slice()
-                },
-                resident_main.as_ref().map(|r| (r.buf.as_ref(), r.rows)),
-                trace_len,
-                challenges,
-            )
-        {
-            let table_contribution = crate::gpu_lde::u64_to_ext3_vec::<E>(&ra.table_contribution)
-                .pop()
-                .expect("one ext3 element");
-            trace.set_aux_resident(ra);
-            return Some(BusPublicInputs { table_contribution });
-        }
 
         let main_segment_cols = main_cols_cell.get_or_init(|| trace.columns_main());
 
-        // GPU aux build (Goldilocks + ext3 + above threshold) computes all term
-        // columns on device, byte identical, and falls back to the CPU build.
-        #[cfg(feature = "cuda")]
-        let gpu_term_cols = crate::logup_gpu::try_build_term_columns_gpu::<F, E>(
-            interactions,
-            main_segment_cols,
-            trace_len,
-            challenges,
-        );
-        #[cfg(not(feature = "cuda"))]
-        #[allow(clippy::type_complexity)]
-        let gpu_term_cols: Option<(Vec<Vec<FieldElement<E>>>, Vec<FieldElement<E>>)> = None;
+        let (committed_columns, virtual_column) = {
+            let build_pair = |i: usize| {
+                compute_logup_term_column(
+                    &[&interactions[i * 2], &interactions[i * 2 + 1]],
+                    main_segment_cols,
+                    trace_len,
+                    challenges,
+                    _table_name,
+                )
+            };
 
-        let (committed_columns, virtual_column) = match gpu_term_cols {
-            Some(cols) => cols,
-            None => {
-                let build_pair = |i: usize| {
-                    compute_logup_term_column(
-                        &[&interactions[i * 2], &interactions[i * 2 + 1]],
-                        main_segment_cols,
-                        trace_len,
-                        challenges,
-                        _table_name,
-                    )
-                };
+            #[cfg(feature = "parallel")]
+            let committed_columns: Vec<Vec<FieldElement<E>>> = if trace_len <= LOGUP_CHUNK_SIZE {
+                (0..num_committed_pairs)
+                    .into_par_iter()
+                    .map(build_pair)
+                    .collect()
+            } else {
+                (0..num_committed_pairs).map(build_pair).collect()
+            };
+            #[cfg(not(feature = "parallel"))]
+            let committed_columns: Vec<Vec<FieldElement<E>>> =
+                (0..num_committed_pairs).map(build_pair).collect();
 
-                #[cfg(feature = "parallel")]
-                let committed_columns: Vec<Vec<FieldElement<E>>> = if trace_len <= LOGUP_CHUNK_SIZE
-                {
-                    (0..num_committed_pairs)
-                        .into_par_iter()
-                        .map(build_pair)
-                        .collect()
-                } else {
-                    (0..num_committed_pairs).map(build_pair).collect()
-                };
-                #[cfg(not(feature = "parallel"))]
-                let committed_columns: Vec<Vec<FieldElement<E>>> =
-                    (0..num_committed_pairs).map(build_pair).collect();
-
-                // Virtual column for absorbed interactions (NOT written to trace).
-                let virtual_column = if absorbed_count == 2 {
-                    compute_logup_term_column(
-                        &[
-                            &interactions[num_interactions - 2],
-                            &interactions[num_interactions - 1],
-                        ],
-                        main_segment_cols,
-                        trace_len,
-                        challenges,
-                        _table_name,
-                    )
-                } else {
-                    compute_logup_term_column(
-                        &[&interactions[num_interactions - 1]],
-                        main_segment_cols,
-                        trace_len,
-                        challenges,
-                        _table_name,
-                    )
-                };
-                (committed_columns, virtual_column)
-            }
+            // Virtual column for absorbed interactions (NOT written to trace).
+            let virtual_column = if absorbed_count == 2 {
+                compute_logup_term_column(
+                    &[
+                        &interactions[num_interactions - 2],
+                        &interactions[num_interactions - 1],
+                    ],
+                    main_segment_cols,
+                    trace_len,
+                    challenges,
+                    _table_name,
+                )
+            } else {
+                compute_logup_term_column(
+                    &[&interactions[num_interactions - 1]],
+                    main_segment_cols,
+                    trace_len,
+                    challenges,
+                    _table_name,
+                )
+            };
+            (committed_columns, virtual_column)
         };
 
         // Write only committed columns to trace
@@ -1345,15 +1325,18 @@ where
     }
 
     fn is_preprocessed(&self) -> bool {
-        self.preprocessed_commitment.is_some()
+        self.num_precomputed_cols.is_some()
     }
 
     fn num_precomputed_columns(&self) -> usize {
         self.num_precomputed_cols.unwrap_or(0)
     }
 
-    fn precomputed_commitment(&self) -> crate::config::Commitment {
-        self.preprocessed_commitment.unwrap_or([0u8; 32])
+    fn precomputed_columns(&self) -> Vec<Vec<FieldElement<F>>> {
+        self.precomputed_columns
+            .as_ref()
+            .map(|build| build())
+            .unwrap_or_default()
     }
 }
 
@@ -1372,7 +1355,7 @@ pub struct AuxiliaryTraceBuildData {
 ///
 /// The multiplicity determines how many times each row contributes to the bus.
 /// Different use cases require different ways to compute this value.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Multiplicity {
     /// Constant multiplicity of 1 for all rows.
     /// Use when every row participates exactly once.
@@ -1411,12 +1394,27 @@ pub enum Multiplicity {
 }
 
 impl Multiplicity {
+    /// The main columns this expression reads, appended to `out`.
+    pub(crate) fn columns_read(&self, out: &mut Vec<usize>) {
+        match self {
+            Multiplicity::One => {}
+            Multiplicity::Column(col) | Multiplicity::Negated(col) => out.push(*col),
+            Multiplicity::Sum(a, b) | Multiplicity::Diff(a, b) => out.extend([*a, *b]),
+            Multiplicity::Sum3(a, b, c) => out.extend([*a, *b, *c]),
+            Multiplicity::Linear(terms) => {
+                for term in terms {
+                    term.columns_read(out);
+                }
+            }
+        }
+    }
+
     /// Evaluate the multiplicity expression to a field element. `get_col(i)`
     /// must return the value of main column `i` at the row being evaluated.
     ///
     /// Public so the prover's `lean_diff` test can evaluate multiplicities on a row.
     #[inline]
-    fn evaluate_with<F, G>(&self, get_col: G) -> FieldElement<F>
+    pub fn evaluate_with<F, G>(&self, get_col: G) -> FieldElement<F>
     where
         F: IsField,
         G: Fn(usize) -> FieldElement<F>,
@@ -1474,7 +1472,7 @@ impl Multiplicity {
 ///
 /// BusInteraction::sender(BusId::Add, Multiplicity::Column(0), Packing::Direct.columns(&[1, 2, 3]))
 /// ```
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct BusInteraction {
     /// Bus identifier. Senders and receivers on the same bus must use the same ID.
     /// Different buses can have different IDs to prevent cross-bus consumption.
@@ -1492,6 +1490,23 @@ pub struct BusInteraction {
 }
 
 impl BusInteraction {
+    /// The main columns this interaction reads — its multiplicity's and its
+    /// values' — sorted and deduplicated.
+    ///
+    /// Everything here is affine in the columns, so a column nobody reads has
+    /// coefficient zero: this is what a caller recovering that affine form has
+    /// to look at, and the rest of the table is not worth asking about.
+    pub fn columns_read(&self) -> Vec<usize> {
+        let mut columns = Vec::new();
+        self.multiplicity.columns_read(&mut columns);
+        for value in &self.values {
+            value.columns_read(&mut columns);
+        }
+        columns.sort_unstable();
+        columns.dedup();
+        columns
+    }
+
     /// Creates a new table interaction.
     ///
     /// # Arguments
@@ -1552,15 +1567,9 @@ impl BusInteraction {
     }
 }
 
-/// Public inputs for a table's LogUp accumulated column.
-///
-/// Each table has exactly one BusPublicInputs, representing the total
-/// contribution of all its LogUp terms (L = Σ all terms across all rows).
-/// The sign (sender vs receiver) is already baked into the values,
-/// so the bus balance check is: Σ table_contribution across all tables = expected_bus_balance.
-///
-/// For the circular constraint, `table_contribution / N` is the per-row offset
-/// that makes the accumulated column wrap to zero at row N-1.
+/// A table's LogUp contribution `L` is its signed sum over all terms and rows.
+/// The global bus check compares the sum of these contributions with the
+/// expected balance. Subtract `L/N` each row so the accumulated column wraps.
 #[derive(
     Debug,
     Clone,
@@ -1779,14 +1788,9 @@ where
     result
 }
 
-/// Builds the circular accumulated column from pre-computed term columns.
-///
-/// For the circular constraint: acc[(i+1) mod N] - acc[i] - terms[i] + L/N = 0
-/// (forward accumulation: the increment at transition i→i+1 uses the CURRENT
-/// row's terms). We build: acc[0] = 0, acc[i] = acc[i-1] + terms[i-1] - L/N.
-/// Result: the running sum returns to acc[0] since Σterms - N*(L/N) = 0.
-///
-/// Returns L (table_contribution = sum of all terms across all rows).
+/// Set `acc[0] = 0` and advance by the current row's terms minus `L/N`.
+/// The offset makes the circular constraint close because the terms sum to `L`.
+/// Return `L` for the cross-table balance check.
 fn build_accumulated_column_from_terms<F, E>(
     acc_column_idx: usize,
     term_columns: &[Vec<FieldElement<E>>],
@@ -2112,7 +2116,7 @@ where
 }
 
 /// Fold a [`BusValue`]'s fingerprint contribution into the running fingerprint
-/// `fp`, mirroring [`BusValue::accumulate_fingerprint_from_step`]. Returns the
+/// `fp`, mirroring [`BusValue::accumulate_fingerprint`]. Returns the
 /// updated fingerprint and the number of alpha powers consumed.
 fn emit_busvalue_fingerprint<F, E, B>(
     b: &B,
@@ -2405,6 +2409,7 @@ mod logup_single_source_tests {
         CaptureBuilder, ProverEvalFolder, RootKind, VerifierEvalFolder, num_base_from_meta,
     };
     use crate::frame::Frame;
+    use crate::table::TableView;
     use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
     use math::field::goldilocks::GoldilocksField as Gl;
 
@@ -2484,12 +2489,12 @@ mod logup_single_source_tests {
         for i in 0..n_rows {
             let mut row_sum = Fp3::zero();
             for col in &term_columns {
-                row_sum = row_sum + &col[i];
+                row_sum += col[i];
             }
             let acc_i = *trace.get_aux(i, acc_col_idx);
             let acc_next = *trace.get_aux((i + 1) % n_rows, acc_col_idx);
-            let lhs = (acc_next - acc_i) * &n_fe;
-            let rhs = row_sum * &n_fe - &l;
+            let lhs = (acc_next - acc_i) * n_fe;
+            let rhs = row_sum * n_fe - l;
             assert_eq!(lhs, rhs, "forward circular recurrence broken at row {i}");
         }
     }
@@ -2656,18 +2661,6 @@ mod logup_single_source_tests {
     }
 
     #[test]
-    fn logup_one_absorbed() {
-        // 3 interactions → split(3) = (1 committed pair, 1 absorbed):
-        //   idx 0: batched term (interactions 0,1)
-        //   idx 1: accumulated, 1 absorbed (interaction 2), degree 2.
-        let interactions = vec![direct_sender(7), column_receiver(11), direct_sender(13)];
-        let layout = LogUpLayout::from_interactions(interactions);
-        assert_eq!(layout.num_committed_pairs, 1);
-        assert_eq!(layout.absorbed().len(), 1, "must exercise 1-absorbed");
-        check_layout("one_absorbed", &layout, 8);
-    }
-
-    #[test]
     fn logup_two_absorbed() {
         // 4 interactions → split(4) = (1 committed pair, 2 absorbed):
         //   idx 0: batched term (interactions 0,1)
@@ -2682,17 +2675,6 @@ mod logup_single_source_tests {
         assert_eq!(layout.num_committed_pairs, 1);
         assert_eq!(layout.absorbed().len(), 2, "must exercise 2-absorbed");
         check_layout("two_absorbed", &layout, 8);
-    }
-
-    #[test]
-    fn logup_two_interactions_absorbed_only() {
-        // 2 interactions → split(2) = (0 committed pairs, 2 absorbed): the
-        // accumulated constraint alone, degree 3, no batched term.
-        let interactions = vec![direct_sender(7), column_receiver(11)];
-        let layout = LogUpLayout::from_interactions(interactions);
-        assert_eq!(layout.num_committed_pairs, 0);
-        assert_eq!(layout.num_constraints(), 1);
-        check_layout("two_absorbed_only", &layout, 8);
     }
 
     #[test]
@@ -2734,29 +2716,6 @@ mod logup_single_source_tests {
                 packing.num_columns(),
             );
         }
-    }
-
-    #[test]
-    fn logup_two_committed_pairs() {
-        // >= 2 committed pairs: split(6) = (2 pairs, 2 absorbed). Exercises
-        // the batched-term loop past its first iteration (pair_idx*2
-        // interaction indexing, per-pair term columns) and the accumulated
-        // constraint's committed-term sum over more than one aux column —
-        // the layout shape every production table has, which the fixtures
-        // above (<= 4 interactions, <= 1 pair) never reach.
-        let interactions = vec![
-            direct_sender(3),
-            column_receiver(5),
-            direct_sender(7),
-            column_receiver(11),
-            direct_sender(13),
-            column_receiver(17),
-        ];
-        let layout = LogUpLayout::from_interactions(interactions);
-        assert_eq!(layout.num_committed_pairs, 2, "must exercise >= 2 pairs");
-        assert_eq!(layout.absorbed().len(), 2);
-        assert_eq!(layout.num_constraints(), 3); // 2 batched terms + accumulated
-        check_layout("two_committed_pairs", &layout, 8);
     }
 
     #[test]

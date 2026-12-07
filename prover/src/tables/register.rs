@@ -1,42 +1,15 @@
-//! REGISTER table for register initialization and finalization.
+//! REGISTER: register initialization and finalization, one row a register (x0–x31, x254, x255).
 //!
-//! Similar to PAGE table but for registers (is_register=1).
-//! Provides initial and final tokens for the Memory bus to balance
-//! register read/write operations from MEMW.
-//!
-//! ## Token Model
-//!
-//! - **REG-C1**: Receives initial token `(1, address, ts=1, init)` - balances MEMW's send on first access
-//! - **REG-C2**: Sends final token `(1, address, timestamp, fini)` - balances MEMW's receive on last access.
-//!   For the PC (x255) the timestamp is the verifier-known `final_pc_ts` instead
-//!   of the `timestamp` column (spec `halt.typ`).
-//!
-//! ## Columns
-//!
-//! | Column | Type | Description |
-//! |--------|------|-------------|
-//! | offset | RowIndex | Word address within register space (preprocessed) |
-//! | init | Word | Initial value (preprocessed) |
-//! | fini | Word | Final value (preprocessed) |
-//! | is_pc | Bit | 1 on the two x255 rows (preprocessed) |
-//! | timestamp | DWordWL | Final timestamp (1 if never accessed; unused on x255 rows) |
-//!
-//! OFFSET, INIT, FINI and IS_PC are preprocessed, so the verifier knows both register
-//! files. A monolithic proof (and the final continuation epoch) pins FINI to the
-//! halted state ([`halted_fini`]); a non-final epoch's FINI is the next epoch's INIT.
+//! The initial and final values are preprocessed, so the verifier knows both register files. A
+//! monolithic proof (and the final continuation epoch) pins FINI to the halted state
+//! ([`halted_fini`]); a non-final epoch's FINI is the next epoch's INIT. The table is
+//! [`inrow`]'s; this module also holds the word-address list and the final-state helpers the
+//! trace builder reads.
 
 use std::collections::HashMap;
 
-use math::polynomial::Polynomial;
-use stark::commitment::{ROWS_PER_LEAF, commit_bit_reversed};
-use stark::config::Commitment;
 use stark::lookup::{BusInteraction, BusValue, Multiplicity, Packing};
-use stark::proof::options::ProofOptions;
-use stark::prover::evaluate_polynomial_on_lde_domain;
 use stark::trace::TraceTable;
-
-#[cfg(test)]
-use executor::vm::registers::Registers;
 
 use super::page::STACK_TOP;
 use super::types::{BusId, FE, GoldilocksExtension, GoldilocksField, VmTable};
@@ -57,46 +30,6 @@ pub const WORDS_PER_REGISTER: usize = 2;
 /// Total number of register Word addresses.
 /// x0-x31 use addresses 0..63, x254 uses 508..509, x255 uses addresses 510..511.
 pub const NUM_REGISTER_ADDRESSES: usize = NUM_REGISTERS * WORDS_PER_REGISTER;
-
-/// Number of preprocessed columns (OFFSET, INIT, FINI, IS_PC). OFFSET encodes the
-/// Word address, INIT the initial value and FINI the final one, so both register
-/// files are verifier-known public values: the verifier recomputes the commitment
-/// from them and the REG-C2 Memory-bus token forces FINI to equal the true final
-/// registers. IS_PC selects the x255 rows, whose final token REG-C2 sends at the
-/// verifier-known final PC timestamp.
-///
-/// A continuation epoch preprocesses FINI = `R_{i+1}` and the next epoch reuses it
-/// as its INIT, binding `init(epoch i+1) == fini(epoch i)` with no extra bus. A
-/// monolithic proof (and the final epoch) pins FINI to the halted state (see
-/// [`halted_fini`]).
-pub const NUM_PREPROCESSED_COLS: usize = 4;
-
-// =========================================================================
-// Column indices for REGISTER table
-// =========================================================================
-
-pub mod cols {
-    /// offset: Row index / byte address within register space
-    pub const OFFSET: usize = 0;
-
-    /// init: Initial Word value (preprocessed)
-    pub const INIT: usize = 1;
-
-    /// fini: Final Word value (preprocessed)
-    pub const FINI: usize = 2;
-
-    /// is_pc: 1 on the x255 (PC) rows, 0 elsewhere (preprocessed)
-    pub const IS_PC: usize = 3;
-
-    /// timestamp[0]: Final timestamp low word (1 if never accessed, matching REG-C1 init)
-    pub const TIMESTAMP_LO: usize = 4;
-
-    /// timestamp[1]: Final timestamp high word
-    pub const TIMESTAMP_HI: usize = 5;
-
-    /// Total number of columns
-    pub const NUM_COLUMNS: usize = 6;
-}
 
 // =========================================================================
 // Types
@@ -141,9 +74,6 @@ pub(crate) fn register_word_address_list() -> [u64; NUM_REGISTER_ADDRESSES] {
 // (position `i` is word address `i`), so register `r`'s two words are at `2r`, `2r+1`.
 /// Position of x254 (synthetic commit index) low word (word address 508).
 pub(crate) const X254_INDEX: usize = 64;
-/// Position of x254 high word (word address 509).
-#[cfg(test)]
-pub(crate) const X254_HI_INDEX: usize = 65;
 /// Position of x255 (PC) low word (word address 510).
 pub(crate) const PC_LO_INDEX: usize = 66;
 /// Position of x255 (PC) high word (word address 511).
@@ -181,7 +111,7 @@ pub(crate) fn register_init_from_entry_point(entry_point: u64) -> Vec<u32> {
 }
 
 /// The final register file of every run that halts, as the verifier knows it
-/// (`fini_from_trace` order): HALT zeroizes x1-x31 (x10 is read as 0), x0 is never
+/// ([`register_word_address_list`] order): HALT zeroizes x1-x31 (x10 is read as 0), x0 is never
 /// written, x254 counts the committed bytes, and the PC ends on the padding value
 /// `pc = 1`.
 ///
@@ -202,127 +132,9 @@ pub fn halted_fini(committed_bytes: u32) -> Vec<u32> {
     fini
 }
 
-/// REGISTER preprocessed commitment for a monolithic proof: OFFSET, INIT from the
-/// entry point, and FINI pinned to [`halted_fini`].
-pub fn halted_commitment(
-    options: &ProofOptions,
-    entry_point: u64,
-    committed_bytes: u32,
-) -> Commitment {
-    let init = register_init_from_entry_point(entry_point);
-    compute_precomputed_commitment(options, &init, &halted_fini(committed_bytes))
-}
-
-/// Build the register init map from an epoch's boundary register snapshot: the
-/// executor `Registers` (x1-x31, including SP) plus the program counter (x255).
-/// x0 and the synthetic commit index (x254) are zero in the naive version.
-///
-/// Used by tests that build a single epoch from a boundary snapshot. The
-/// continuation prover no longer uses this for chaining: epoch i+1's register
-/// init comes from epoch i's *bound* fini (`fini_from_final_state`, the same
-/// value the trace binds — pinned by `fini_from_final_state_matches_trace` —
-/// carried as the next epoch's preprocessed INIT), not a trusted snapshot.
-#[cfg(test)]
-pub(crate) fn register_init_from_snapshot(registers: &Registers, pc: u64) -> Vec<u32> {
-    let mut init = vec![0u32; NUM_REGISTER_ADDRESSES];
-    for reg in 0u8..32 {
-        let value = if reg == 0 {
-            0
-        } else {
-            registers.read(reg as u32).unwrap_or(0)
-        };
-        let base = (reg as usize) * 2;
-        init[base] = (value & 0xFFFF_FFFF) as u32;
-        init[base + 1] = (value >> 32) as u32;
-    }
-    // x254 synthetic commit index, hardcoded to 0 in this test-only helper, so it
-    // is only correct for an epoch with no preceding `write`. The production path
-    // carries x254 across epochs via the previous epoch's bound FINI vector, not
-    // this snapshot helper.
-    init[X254_INDEX] = 0;
-    init[X254_HI_INDEX] = 0;
-    init[PC_LO_INDEX] = (pc & 0xFFFF_FFFF) as u32;
-    init[PC_HI_INDEX] = (pc >> 32) as u32;
-    init
-}
-
-/// Generates the REGISTER trace table.
-///
-/// Creates a table with NUM_REGISTER_ADDRESSES rows.
-/// Each row represents one Word address in register space.
-/// x0-x31 at addresses 0..63, x254 at 508..509, x255 (PC) at 510..511.
-///
-/// ## Arguments
-///
-/// * `final_state` - Map from register Word address to final (timestamp, value)
-/// * `init` - Initial value per row, in `register_word_address_list` order
-///   (program-start image, or an epoch's boundary register snapshot)
-///
-/// ## Returns
-///
-/// The trace table for registers.
-pub fn generate_register_trace(
-    final_state: &FinalRegisterStateMap,
-    init: &[u32],
-) -> TraceTable<GoldilocksField, GoldilocksExtension> {
-    let num_rows = NUM_REGISTER_ADDRESSES.next_power_of_two();
-    let mut trace = TraceTable::new_main(
-        crate::tables::types::zeroed_fe_vec(num_rows * cols::NUM_COLUMNS),
-        cols::NUM_COLUMNS,
-        1,
-    );
-    let table = &mut trace.main_table;
-    let addr_list = register_word_address_list();
-
-    for (row, &word_addr) in addr_list.iter().enumerate().take(NUM_REGISTER_ADDRESSES) {
-        // Offset = actual Word address in register space
-        table.set_u64(row, cols::OFFSET, word_addr);
-
-        let init_value = init.get(row).copied().unwrap_or(0);
-        table.set_word(row, cols::INIT, init_value);
-
-        // Final state: if accessed use final, otherwise use initial (timestamp 1)
-        let (timestamp, fini_value) = if let Some(state) = final_state.get(&word_addr) {
-            (state.timestamp, state.value)
-        } else {
-            // Never accessed: timestamp=1 (matches REG-C1 init), fini=init
-            (1, init_value)
-        };
-
-        table.set_word(row, cols::FINI, fini_value);
-        table.set_bool(row, cols::IS_PC, is_pc_address(word_addr));
-        table.set_dword_wl(row, cols::TIMESTAMP_LO, timestamp);
-    }
-
-    // Padding rows (if num_rows > NUM_REGISTER_ADDRESSES): set TIMESTAMP_LO=1 so
-    // REG-C1's constant ts=1 emission matches REG-C2's ts=TIMESTAMP_LO consumption,
-    // keeping padding rows self-cancelling on the bus.
-    for row in NUM_REGISTER_ADDRESSES..num_rows {
-        table.set_u64(row, cols::TIMESTAMP_LO, 1);
-    }
-
-    trace
-}
-
-/// Extract the per-register final values (`R_{i+1}`) from a committed REGISTER
-/// trace: reads `FINI` on the real rows (the first `NUM_REGISTER_ADDRESSES`) into
-/// a vector in `register_word_address_list` order — entry `i` is the final value
-/// of the register at `register_word_address_list()[i]`. This is the epoch's final
-/// register file; the continuation builds this epoch's preprocessed FINI
-/// commitment from it and reuses it as the next epoch's preprocessed INIT.
-pub fn fini_from_trace(trace: &TraceTable<GoldilocksField, GoldilocksExtension>) -> Vec<u32> {
-    (0..NUM_REGISTER_ADDRESSES)
-        .map(|row| trace.main_table.get(row, cols::FINI).to_raw() as u32)
-        .collect()
-}
-
-/// [`fini_from_trace`] without the trace: derives the same final register file
-/// directly from the collected final state, mirroring exactly how
-/// [`generate_register_trace`] fills the `FINI` column (accessed registers take
-/// their final value; never-accessed registers keep their init). Lets the
-/// continuation producer chain epochs before this epoch's REGISTER trace is
-/// generated. Pinned to the trace-derived values by
-/// `fini_from_final_state_matches_trace`.
+/// The final register file (`R_{i+1}`, in [`register_word_address_list`] order) from the
+/// collected final state: accessed registers take their final value, never-accessed ones keep
+/// their init.
 pub fn fini_from_final_state(final_state: &FinalRegisterStateMap, init: &[u32]) -> Vec<u32> {
     register_word_address_list()
         .iter()
@@ -341,175 +153,9 @@ pub fn fini_from_final_state(final_state: &FinalRegisterStateMap, init: &[u32]) 
 // Preprocessed commitment
 // =========================================================================
 
-/// Computes the Merkle root commitment over the LDE of the REGISTER preprocessed
-/// columns: OFFSET (the Word address: 0..63 for x0-x31, 508-509 for x254, 510-511 for
-/// x255), INIT, FINI and IS_PC, so the verifier recomputes it from the public `init`
-/// and `fini` and the proof's FINI column is locked to `fini`. `fini` is the vector
-/// produced by `fini_from_trace` (entry `i` = the register at
-/// `register_word_address_list()[i]`). Must match the column order of the REGISTER
-/// trace (OFFSET, INIT, FINI, IS_PC), and FINI and IS_PC on padding rows are 0 (as
-/// the trace builds them).
-pub fn compute_precomputed_commitment(
-    options: &ProofOptions,
-    init: &[u32],
-    fini: &[u32],
-) -> Commitment {
-    debug_assert_eq!(fini.len(), NUM_REGISTER_ADDRESSES);
-    let num_rows = NUM_REGISTER_ADDRESSES.next_power_of_two();
-    let addr_list = register_word_address_list();
-
-    let mut offset_col = crate::tables::types::zeroed_fe_vec(num_rows);
-    let mut init_col = crate::tables::types::zeroed_fe_vec(num_rows);
-    let mut fini_col = crate::tables::types::zeroed_fe_vec(num_rows);
-    let mut is_pc_col = crate::tables::types::zeroed_fe_vec(num_rows);
-
-    for i in 0..NUM_REGISTER_ADDRESSES {
-        offset_col[i] = FE::from(addr_list[i]);
-        init_col[i] = FE::from(init.get(i).copied().unwrap_or(0) as u64);
-        fini_col[i] = FE::from(fini[i] as u64);
-        is_pc_col[i] = FE::from(u64::from(is_pc_address(addr_list[i])));
-    }
-
-    commit_register_columns(options, vec![offset_col, init_col, fini_col, is_pc_col])
-}
-
-/// LDE + bit-reverse + Merkle-commit the given preprocessed columns (in column
-/// order).
-fn commit_register_columns(options: &ProofOptions, columns: Vec<Vec<FE>>) -> Commitment {
-    let num_rows = NUM_REGISTER_ADDRESSES.next_power_of_two();
-    let polys: Vec<Polynomial<FE>> = columns
-        .iter()
-        .map(|col| {
-            Polynomial::interpolate_fft::<GoldilocksField>(col)
-                .expect("FFT interpolation failed for register column")
-        })
-        .collect();
-
-    let blowup_factor = options.blowup_factor as usize;
-    let coset_offset = FE::from(options.coset_offset);
-    let lde_columns: Vec<Vec<FE>> = polys
-        .iter()
-        .map(|poly| {
-            evaluate_polynomial_on_lde_domain(poly, blowup_factor, num_rows, &coset_offset)
-                .expect("LDE evaluation failed for register polynomial")
-        })
-        .collect();
-
-    let (_, root) = commit_bit_reversed(&lde_columns, ROWS_PER_LEAF)
-        .expect("Failed to build Merkle tree for register LDE");
-    root
-}
-
-// =========================================================================
-// Bus interactions
-// =========================================================================
-
-/// Creates all bus interactions for the REGISTER table.
-///
-/// ## Bus Interactions
-///
-/// - REG-C1: memory[1, address, 1, init] - receiver, multiplicity -1
-/// - REG-C2: memory[1, address, timestamp, fini] - sender, multiplicity `1 - is_pc`
-/// - REG-C2 (PC): memory[1, address, final_pc_ts, fini] - sender, multiplicity `is_pc`
-///
-/// `final_pc_ts` is where the last CPU row writes `next_pc`
-/// ([`super::cpu::final_pc_timestamp`]). The verifier derives it from the CPU
-/// table heights, so the PC chain's end is verifier-known (spec `halt.typ`).
-///
-/// Note: is_register=1 (constant) to distinguish from memory (is_register=0).
-pub fn bus_interactions(final_pc_ts: u64) -> Vec<BusInteraction> {
-    // Address is just the offset in register space.
-    // Stored in low word, high word is 0
-    let address_lo = BusValue::Packed {
-        start_column: cols::OFFSET,
-        packing: Packing::Direct,
-    };
-    let address_hi = BusValue::constant(0);
-
-    vec![
-        // REG-C1: memory[1, address, 1, init] - receive initial token
-        // Balances MEMW's first send on this address.
-        // Per spec/memory.typ: "register initialization happens at timestamp 1"
-        // so that the CPU's inline PC read on the first row consumes the init token.
-        BusInteraction::receiver(
-            BusId::Memory,
-            Multiplicity::One,
-            vec![
-                // is_register = 1 (registers, not memory)
-                BusValue::constant(1),
-                // address_lo = offset
-                address_lo.clone(),
-                // address_hi = 0
-                address_hi.clone(),
-                // timestamp_lo = 1 (initial)
-                BusValue::constant(1),
-                // timestamp_hi = 0
-                BusValue::constant(0),
-                // value = init
-                BusValue::Packed {
-                    start_column: cols::INIT,
-                    packing: Packing::Direct,
-                },
-            ],
-        ),
-        // REG-C2 (PC): memory[1, address, final_pc_ts, fini] - send the final PC
-        // token at the verifier-known timestamp. Balances the last CPU row's
-        // inline-PC write.
-        BusInteraction::sender(
-            BusId::Memory,
-            Multiplicity::Column(cols::IS_PC),
-            vec![
-                BusValue::constant(1),
-                address_lo.clone(),
-                address_hi.clone(),
-                BusValue::constant(final_pc_ts),
-                BusValue::constant(0),
-                BusValue::Packed {
-                    start_column: cols::FINI,
-                    packing: Packing::Direct,
-                },
-            ],
-        ),
-        // REG-C2: memory[1, address, timestamp, fini] - send final token
-        // Balances MEMW's last receive on this address
-        BusInteraction::sender(
-            BusId::Memory,
-            Multiplicity::Negated(cols::IS_PC),
-            vec![
-                // is_register = 1
-                BusValue::constant(1),
-                // address_lo = offset
-                address_lo,
-                // address_hi = 0
-                address_hi,
-                // timestamp_lo (final)
-                BusValue::Packed {
-                    start_column: cols::TIMESTAMP_LO,
-                    packing: Packing::Direct,
-                },
-                // timestamp_hi (final)
-                BusValue::Packed {
-                    start_column: cols::TIMESTAMP_HI,
-                    packing: Packing::Direct,
-                },
-                // value = fini
-                BusValue::Packed {
-                    start_column: cols::FINI,
-                    packing: Packing::Direct,
-                },
-            ],
-        ),
-    ]
-}
-
 // =========================================================================
 // Helper functions
 // =========================================================================
-
-/// Whether `word_addr` is one of the two x255 (PC) Word addresses.
-fn is_pc_address(word_addr: u64) -> bool {
-    word_addr == 510 || word_addr == 511
-}
 
 /// Compute the base address for a register index.
 pub fn register_base_address(reg_idx: u8) -> u64 {
@@ -520,14 +166,148 @@ pub fn register_base_address(reg_idx: u8) -> u64 {
     }
 }
 
-/// Compute the Word addresses used by a register.
-pub fn register_word_addresses(reg_idx: u8) -> Vec<u64> {
-    match reg_idx {
-        254 => vec![508, 509],
-        255 => vec![510, 511],
-        _ => {
-            let base = 2 * reg_idx as u64;
-            vec![base, base + 1]
+// =========================================================================
+// REGISTER, a register a row
+// =========================================================================
+
+/// REGISTER: one row a register (x0–x31, x254,
+/// x255), its 64-bit initial and final values preprocessed, its final
+/// timestamp committed. Interactions: REG receive `(OFFSET, 1, INIT)`; REG
+/// send `(OFFSET, final_pc_ts, FINI)` on `IS_PC`; REG send `(OFFSET, TS, FINI)`
+/// on `1 − IS_PC`. Padding rows (all zero, `TS = 1`) receive and send the same
+/// token `(0, 1, 0, 0)` and cancel.
+pub mod inrow {
+    use super::*;
+
+    pub mod cols {
+        /// The register index (0–31, 254, 255), preprocessed.
+        pub const OFFSET: usize = 0;
+        pub const INIT_0: usize = 1;
+        pub const INIT_1: usize = 2;
+        pub const FINI_0: usize = 3;
+        pub const FINI_1: usize = 4;
+        pub const IS_PC: usize = 5;
+        /// The register's final timestamp (1 if never accessed).
+        pub const TS: usize = 6;
+        pub const NUM_COLUMNS: usize = 7;
+    }
+
+    /// OFFSET, INIT_0/1, FINI_0/1, IS_PC.
+    pub const NUM_PREPROCESSED_COLS: usize = 6;
+
+    /// The table's rows, padded: 34 registers to 64.
+    pub const NUM_ROWS: usize = NUM_REGISTERS.next_power_of_two();
+
+    /// The register index of row `row` (`row < NUM_REGISTERS`).
+    pub fn register_of_row(row: usize) -> u64 {
+        match row {
+            32 => 254,
+            33 => 255,
+            r => r as u64,
         }
+    }
+
+    /// The preprocessed columns from the word-ordered files `init` and `fini`
+    /// ([`register_word_address_list`] order): a register's two words side by
+    /// side in its row.
+    ///
+    /// The columns, not only their root: the multilinear verifier checks the
+    /// claimed openings of the preprocessed columns against the values the
+    /// program implies (`stark::multilinear_table::check_preprocessed`), read
+    /// through [`stark::traits::AIR::precomputed_columns`], so this is what makes
+    /// INIT and FINI binding there. The roots enter the transcript before any
+    /// challenge, so the epoch statement need not absorb `init` or `fini`.
+    pub fn preprocessed_columns(init: &[u32], fini: &[u32]) -> Vec<Vec<FE>> {
+        let word = |v: &[u32], i: usize| FE::from(u64::from(v.get(i).copied().unwrap_or(0)));
+        // A column of the registers' rows (`of(row)`), zero on the padding.
+        let column = |of: &dyn Fn(usize) -> FE| -> Vec<FE> {
+            let mut column = crate::tables::types::zeroed_fe_vec(NUM_ROWS);
+            for (row, cell) in column.iter_mut().enumerate().take(NUM_REGISTERS) {
+                *cell = of(row);
+            }
+            column
+        };
+        // In `cols` order: OFFSET, INIT_0, INIT_1, FINI_0, FINI_1, IS_PC.
+        vec![
+            column(&|row| FE::from(register_of_row(row))),
+            column(&|row| word(init, 2 * row)),
+            column(&|row| word(init, 2 * row + 1)),
+            column(&|row| word(fini, 2 * row)),
+            column(&|row| word(fini, 2 * row + 1)),
+            column(&|row| FE::from(u64::from(row == 33))),
+        ]
+    }
+
+    /// The trace: the preprocessed columns, and each register's final
+    /// timestamp from `final_ts` (by register index; 1 when it was never
+    /// accessed). Padding rows take `TS = 1`.
+    pub fn generate_trace(
+        init: &[u32],
+        fini: &[u32],
+        final_ts: &dyn Fn(u64) -> Option<u64>,
+    ) -> TraceTable<GoldilocksField, GoldilocksExtension> {
+        let pre = preprocessed_columns(init, fini);
+        let mut trace = TraceTable::new_main(
+            crate::tables::types::zeroed_fe_vec(NUM_ROWS * cols::NUM_COLUMNS),
+            cols::NUM_COLUMNS,
+            1,
+        );
+        let table = &mut trace.main_table;
+        for row in 0..NUM_ROWS {
+            for (c, column) in pre.iter().enumerate() {
+                table.set_fe(row, c, column[row]);
+            }
+            let ts = if row < NUM_REGISTERS {
+                final_ts(register_of_row(row)).unwrap_or(1)
+            } else {
+                1
+            };
+            table.set_u64(row, cols::TS, ts);
+        }
+        trace
+    }
+
+    fn column(c: usize) -> BusValue {
+        BusValue::Packed {
+            start_column: c,
+            packing: Packing::Direct,
+        }
+    }
+
+    /// The interactions (module docs); `final_pc_ts` is where the last CPU row
+    /// produces its `next_pc` token ([`crate::tables::cpu::final_pc_timestamp`]).
+    pub fn bus_interactions(final_pc_ts: u64) -> Vec<BusInteraction> {
+        vec![
+            BusInteraction::receiver(
+                BusId::Reg,
+                Multiplicity::One,
+                vec![
+                    column(cols::OFFSET),
+                    BusValue::constant(1),
+                    column(cols::INIT_0),
+                    column(cols::INIT_1),
+                ],
+            ),
+            BusInteraction::sender(
+                BusId::Reg,
+                Multiplicity::Column(cols::IS_PC),
+                vec![
+                    column(cols::OFFSET),
+                    BusValue::constant(final_pc_ts),
+                    column(cols::FINI_0),
+                    column(cols::FINI_1),
+                ],
+            ),
+            BusInteraction::sender(
+                BusId::Reg,
+                Multiplicity::Negated(cols::IS_PC),
+                vec![
+                    column(cols::OFFSET),
+                    column(cols::TS),
+                    column(cols::FINI_0),
+                    column(cols::FINI_1),
+                ],
+            ),
+        ]
     }
 }

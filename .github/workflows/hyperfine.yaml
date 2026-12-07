@@ -40,8 +40,8 @@ jobs:
         id: cache
         with:
           path: ${{ matrix.branch }}_programs/*.elf
-          key: benchmarks-${{ matrix.branch }}-${{ hashFiles( 'executor/programs/bench/**', 'syscalls/**' ) }}
-          restore-keys: benchmarks-${{ matrix.branch }}-
+          key: benchmarks-v2-${{ matrix.branch }}-${{ hashFiles( 'executor/programs/bench/**', 'syscalls/**' ) }}
+          restore-keys: benchmarks-v2-${{ matrix.branch }}-
 
       - name: Setup Rust Environment
         if: ${{ steps.cache.outputs.cache-hit != 'true' }}
@@ -50,7 +50,11 @@ jobs:
       - name: Build programs
         if: ${{ steps.cache.outputs.cache-hit != 'true' }}
         run: |
+          # A partial cache hit (restore-keys) restores an older set of ELFs;
+          # empty the directory so a benchmark program the branch deleted is
+          # not run, nor saved back into the cache.
           mkdir -p ${{ matrix.branch }}_programs
+          find ${{ matrix.branch }}_programs -mindepth 1 -delete
           make -j compile-bench
           cp executor/program_artifacts/bench/*.elf ${{ matrix.branch }}_programs
 
@@ -126,13 +130,13 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: base_programs/*.elf
-          key: benchmarks-base-${{ needs.build-programs.outputs.benchmark-hashes-base }}
+          key: benchmarks-v2-base-${{ needs.build-programs.outputs.benchmark-hashes-base }}
 
       - name: Fetch head programs
         uses: actions/cache/restore@v4
         with:
           path: head_programs/*.elf
-          key: benchmarks-head-${{ needs.build-programs.outputs.benchmark-hashes-head }}
+          key: benchmarks-v2-head-${{ needs.build-programs.outputs.benchmark-hashes-head }}
 
       - name: Benchmark ${{ matrix.program_state }} programs
         id: run-benchmarks

@@ -1,0 +1,642 @@
+//! The block's in-guest verifier over the 7-round BLAKE3 base
+//! ([`WhirBlockPlan::derive_blake3`]): the leaves replay `whir_hash`'s
+//! transcript, leaves, joint leaves and binary paths, carry every root as two
+//! words, and take the lean tables' compressions. Executed, not proved (the
+//! programs' prover is the block prover over the lean tables, not this
+//! module's).
+//!
+//! Box tier: every test proves a block's base first.
+//!
+//! - Small blocks: every leaf executes over an honest BLAKE3 base proof under
+//!   both compression lowerings, the leaves publish one id, state and output,
+//!   and their bus shares cancel; tampers of the base are refused.
+//! - A real block (the census): the base proved at the production posture,
+//!   then a one-group leaf a group executed, with each group's compressions,
+//!   rows by chip and cells.
+
+use crate::block_whir::{
+    BlockFormat, BlockWhirProof, Deviations, prove_block_whir_with, verify_block_whir,
+};
+
+use crate::tables::types::{FE, FEE};
+use crate::test_utils::asm_elf_bytes;
+use crate::tests::block_whir_b3_tests::options;
+use multilinear::whir_chain::{GroupFold, Round0Trees, RoundOpenings};
+use stark::proof::options::{BaseFormat, ProofOptions};
+
+use super::compiler::LfmProgram;
+use super::executor::execute;
+use super::instr::Instr;
+use super::whir_block::{WhirBlockPlan, block_leaf_arena, id_words, out_halves};
+use super::whir_chain::ChipRows;
+use super::word::{LfmWord, base_word, word_as_ext};
+
+/// The small BLAKE3 blocks' format (`block_whir_b3_tests::many_groups`), argued
+/// batched under the WHIR round form: the in-guest verifier's one argue and
+/// one round form.
+fn many_groups(base: BaseFormat) -> BlockFormat {
+    BlockFormat {
+        argue: multilinear::whir_chain::ArgueFormat::BATCHED,
+        b3_rounds: crate::block_whir::B3Rounds::WHIR3,
+        ..crate::tests::block_whir_b3_tests::many_groups(base)
+    }
+}
+
+/// A small block proved under the BLAKE3 base (the base-only permit held for
+/// the prove alone) and accepted by the host verifier.
+fn b3_block(name: &str, format: &BlockFormat, drop_levels: usize) -> (Vec<u8>, BlockWhirProof) {
+    let elf = asm_elf_bytes(name);
+    let opts = ProofOptions::default_test_options();
+    let proof = {
+        let proof = prove_block_whir_with(
+            &elf,
+            &[],
+            &opts,
+            format,
+            &options(drop_levels),
+            &Deviations::default(),
+        )
+        .expect("the BLAKE3 base proves")
+        .0;
+        assert!(
+            verify_block_whir(&proof, &elf, &opts, format).expect("verify runs"),
+            "the host verifier accepts the BLAKE3 base"
+        );
+        proof
+    };
+    (elf, proof)
+}
+
+/// Whether the host verifier accepts `proof` as a BLAKE3 base. The base-only
+/// permit is held for the verify alone: without it the BLAKE3 base is refused
+/// before it is read, which a tamper test would mistake for a refusal of the
+/// tamper.
+fn host_accepts(proof: &BlockWhirProof, elf: &[u8], format: &BlockFormat) -> bool {
+    let opts = ProofOptions::default_test_options();
+    verify_block_whir(proof, elf, &opts, format).expect("the BLAKE3 base is read under the permit")
+}
+
+fn b3_plan(
+    elf: &[u8],
+    proof: &BlockWhirProof,
+    format: &BlockFormat,
+    leaves: usize,
+) -> WhirBlockPlan {
+    WhirBlockPlan::derive_blake3(
+        elf,
+        &ProofOptions::default_test_options(),
+        format,
+        proof.statement(),
+        leaves,
+        None,
+    )
+    .expect("the BLAKE3 plan derives")
+}
+
+/// Leaf `k` executed over `proof`'s arena: its published words, or why not.
+fn run_leaf(
+    plan: &WhirBlockPlan,
+    proof: &BlockWhirProof,
+    k: usize,
+) -> Result<Vec<LfmWord>, String> {
+    let program = plan.leaf_program(k)?;
+    let arenas = block_leaf_arena(plan, proof, k)?;
+    assert_eq!(
+        program.arena_schema.lens,
+        vec![arenas[0].len() as u32],
+        "the leaf hints exactly the words its arena holds"
+    );
+    execute(&program, &arenas)
+        .map(|e| e.public_words.iter().map(|(_, w)| *w).collect())
+        .map_err(|e| format!("{e:?}"))
+}
+
+/// The lean BLAKE3 rows a program emits: the machine's one hash instruction.
+fn hash_rows(program: &LfmProgram) -> usize {
+    program
+        .instrs
+        .iter()
+        .filter(|i| matches!(i, Instr::B3l(_)))
+        .count()
+}
+
+/// ★ THE LEAF GATE. Under the BLAKE3 base, one tree a polynomial and one a run
+/// (joint leaves), at one, two and three leaves: every leaf executes over the
+/// honest proof, hashing with the lean tables' rows; every leaf
+/// publishes the plan's id, one state (two words) and the output; and the
+/// leaves' bus shares cancel — the block's bus, checked once over every table,
+/// closes across them, which only a leaf that verified every group against
+/// the host's challenges can give.
+#[test]
+#[ignore = "proves small BLAKE3 blocks; box tier"]
+fn blake3_leaves_execute_and_close_the_bus() {
+    for (group, trees) in [
+        (GroupFold::PerPoly, Round0Trees::Each),
+        (GroupFold::Indexed, Round0Trees::One),
+    ] {
+        let mut format = many_groups(BaseFormat::B3_WHIR);
+        format.group = group;
+        format.zf.whir_trees = trees;
+        assert_eq!(format.zf.check_trees(), Ok(()));
+        for (name, leaves) in [
+            ("all_instructions_64", 3),
+            ("test_commit_4", 2),
+            ("test_keccak256", 1),
+        ] {
+            let (elf, proof) = b3_block(name, &format, 3);
+            {
+                let plan = b3_plan(&elf, &proof, &format, leaves);
+                let layout = plan.child_layout();
+                assert_eq!(plan.digest_words(), 2, "a BLAKE3 root is two words");
+                let label = format!("{name} {group:?}/{trees:?}");
+                for g in 0..plan.num_groups() {
+                    let (polys, n_stack) = plan.group_stack(g);
+                    println!(
+                        "B3 GROUP {label} {g}: polys {polys} · stack 2^{n_stack} · cost model {} \
+                         compressions · emitted {}",
+                        plan.costs()[g],
+                        plan.chip_loads().0[g].accel
+                    );
+                }
+                let mut words = Vec::new();
+                for k in 0..plan.partition().num_leaves() {
+                    let program = plan.leaf_program(k).expect("the leaf emits");
+                    let b3l = hash_rows(&program);
+                    assert!(b3l > 0, "{label} leaf {k}: lean rows");
+                    println!(
+                        "B3 LEAF {label} {k}: groups {:?} · compressions {} · instructions {} · rows {:?}",
+                        plan.partition().leaf(k),
+                        b3l,
+                        program.instrs.len(),
+                        ChipRows::of(&program)
+                    );
+                    words.push(
+                        run_leaf(&plan, &proof, k)
+                            .unwrap_or_else(|e| panic!("{label} leaf {k}: refused: {e}")),
+                    );
+                }
+                let id = id_words(plan.id());
+                let out: Vec<LfmWord> = out_halves(&proof.public_output)
+                    .into_iter()
+                    .map(base_word)
+                    .collect();
+                let mut sum = FEE::zero();
+                for w in &words {
+                    assert_eq!(w.len(), layout.total(), "{label}");
+                    assert_eq!(w[layout.id(0)], id[0]);
+                    assert_eq!(w[layout.id(1)], id[1]);
+                    for s in 0..plan.digest_words() {
+                        assert_eq!(
+                            w[layout.state(s)],
+                            words[0][layout.state(s)],
+                            "{label}: one state across the leaves"
+                        );
+                    }
+                    for (i, half) in out.iter().enumerate() {
+                        assert_eq!(w[layout.out_half(i)], *half);
+                    }
+                    sum += word_as_ext(&w[layout.sum()]).expect("an extension share");
+                }
+                assert_eq!(sum, FEE::zero(), "{label}: the leaves' shares cancel");
+            }
+        }
+    }
+}
+
+/// ★ THE BASE TAMPERS. A BLAKE3 base proof changed after the prove has no
+/// execution in the leaf that checks what changed: a committed root's last
+/// byte (its second word), a commit-time out-of-domain answer, a round-0 leaf
+/// value, a round's out-of-domain value and a query nonce, each in group 0;
+/// under one tree a run, a joint leaf value in its second block. The host
+/// verifier refuses each too.
+#[test]
+#[ignore = "proves small BLAKE3 blocks; box tier"]
+fn a_tampered_blake3_base_has_no_leaf_execution() {
+    for (group, trees) in [
+        (GroupFold::PerPoly, Round0Trees::Each),
+        (GroupFold::Indexed, Round0Trees::One),
+    ] {
+        let mut format = many_groups(BaseFormat::B3_WHIR);
+        format.group = group;
+        format.zf.whir_trees = trees;
+        let (elf, honest) = b3_block("all_instructions_64", &format, 3);
+        let plan = b3_plan(&elf, &honest, &format, 2);
+        let holder = (0..plan.partition().num_leaves())
+            .find(|&k| plan.partition().leaf(k).contains(&0))
+            .expect("a leaf holds group 0");
+        run_leaf(&plan, &honest, holder).expect("the honest leaf executes");
+        let mut sites: Vec<(String, BlockWhirProof)> = Vec::new();
+        let mut p = honest.clone();
+        p.proof.roots[0][31] ^= 0x40;
+        sites.push(("a root's last byte".into(), p));
+        let mut p = honest.clone();
+        p.commit_ood[0] += FEE::one();
+        sites.push(("a commit-time answer".into(), p));
+        let mut p = honest.clone();
+        match &mut p.proof.columns[0].polys[0].rounds[0].openings {
+            RoundOpenings::Base(r) | RoundOpenings::BaseJoint(r) => {
+                r.current[0].values[1] += FE::one()
+            }
+            other => panic!("round 0 opens base blocks: {other:?}"),
+        }
+        sites.push(("a round-0 value".into(), p));
+        let mut p = honest.clone();
+        *p.proof.columns[0].polys[0].rounds[0]
+            .ood_value
+            .as_mut()
+            .expect("round 0 has a successor") += FEE::one();
+        sites.push(("a round's out-of-domain value".into(), p));
+        let mut p = honest.clone();
+        p.proof.columns[0].polys[0].rounds[0].nonces.query ^= 1;
+        sites.push(("a query nonce".into(), p));
+        if trees == Round0Trees::One {
+            let joint = honest
+                .proof
+                .columns
+                .iter()
+                .enumerate()
+                .find_map(|(g, column)| {
+                    column.polys.iter().enumerate().find_map(|(c, chain)| {
+                        matches!(chain.rounds[0].openings, RoundOpenings::BaseJoint(_))
+                            .then_some((g, c))
+                    })
+                });
+            let (g, c) = joint.expect("a grouped run opens a joint leaf");
+            let mut p = honest.clone();
+            match &mut p.proof.columns[g].polys[c].rounds[0].openings {
+                RoundOpenings::BaseJoint(r) => {
+                    let width = r.current[0].values.len();
+                    r.current[0].values[width / 2 + 3] += FE::one();
+                }
+                _ => unreachable!("found joint above"),
+            }
+            let k = (0..plan.partition().num_leaves())
+                .find(|&k| plan.partition().leaf(k).contains(&g))
+                .expect("a leaf holds the group");
+            assert!(
+                !host_accepts(&p, &elf, &format),
+                "{trees:?}: the host refuses a joint value"
+            );
+            assert!(
+                run_leaf(&plan, &p, k).is_err(),
+                "{trees:?}: a joint leaf value must have no execution"
+            );
+        }
+        for (what, forged) in &sites {
+            assert!(
+                !host_accepts(forged, &elf, &format),
+                "{trees:?} {what}: the host refuses"
+            );
+            let refused = run_leaf(&plan, forged, holder);
+            println!(
+                "B3 LEAF TAMPER {trees:?} {what}: {:?}",
+                refused.as_ref().err()
+            );
+            assert!(refused.is_err(), "{trees:?} {what}: must have no execution");
+        }
+    }
+}
+
+/// ★ A BLAKE3 plan is over its own base alone: it is refused over a Poseidon1
+/// format, and over its own base its leaf executes.
+#[test]
+#[ignore = "proves small blocks; box tier"]
+fn a_blake3_plan_is_its_base_alone() {
+    let elf = asm_elf_bytes("test_commit_4");
+    let b3 = many_groups(BaseFormat::B3_WHIR);
+    let (_, b3_proof) = b3_block("test_commit_4", &b3, 0);
+    let plan = b3_plan(&elf, &b3_proof, &b3, 1);
+    run_leaf(&plan, &b3_proof, 0).expect("its own base executes");
+}
+
+/// ★★ The census on a real block: the BLAKE3 base proved at the production
+/// posture (`prove-base --base b3`'s format: blowup 2, coset leaves, one
+/// tree a run, indexed groups), verified on the host, then the in-guest
+/// verifier's leaves at ONE GROUP A LEAF executed over it under the lean
+/// lowering — every one must execute, and their shares cancel — with each
+/// group's compressions, rows by chip and cells printed. A tampered copy (a
+/// root's byte) is refused by its group's leaf.
+///
+/// Reads `BLOCK_WHIR_ELF`, `BLOCK_WHIR_INPUT`; with `B3_CENSUS_WHOLE=1` also
+/// executes the whole block as ONE leaf (the whole block's verifier) and prints its
+/// size. Prints `B3 CENSUS …` lines; the reader turns them into rows.
+#[test]
+#[ignore = "a real block's BLAKE3 base and its in-guest verifier: box only"]
+fn blake3_level0_census_on_a_real_block() {
+    use super::block_settings::BlockSettings;
+    use crate::zf_format::{LeafOrder, ZfFormat};
+    let _permit = super::device_permit::serial_for_test();
+    let elf = std::fs::read(std::env::var("BLOCK_WHIR_ELF").expect("BLOCK_WHIR_ELF"))
+        .expect("read the ELF");
+    let input = std::fs::read(std::env::var("BLOCK_WHIR_INPUT").expect("BLOCK_WHIR_INPUT"))
+        .expect("read the input");
+    // `prove-base --base b3`'s format, installed before anything reads it.
+    let zf = ZfFormat {
+        whir_blowup: 2,
+        whir_leaves: LeafOrder::Coset,
+        whir_trees: Round0Trees::One,
+        base: BaseFormat::B3_WHIR,
+        ..ZfFormat::from_env().expect("the environment's format")
+    };
+    zf.check_leaves().expect("leaves");
+    zf.check_trees().expect("trees");
+    ZfFormat::install(zf).expect("install the format");
+    let mut cfg = BlockSettings::from_env_for_base().expect("the block settings");
+    cfg.format.group = GroupFold::Indexed;
+    assert_eq!(cfg.format.zf.base, BaseFormat::B3_WHIR);
+    let opts = super::proof::block_base_options();
+    let t = std::time::Instant::now();
+    // Under local lookups (the BLAKE3 base's) the base carries its local
+    // argues.
+    let proof: crate::block_whir::BlockWhirProof = {
+        if cfg.format.local_lookups() {
+            crate::block_whir::prove_block_whir_local_observed_groups(
+                &elf,
+                &input,
+                &opts,
+                &cfg.format,
+                &cfg.options,
+                &|_, _| {},
+                &|_| {},
+            )
+            .expect("the BLAKE3 base proves")
+            .0
+        } else {
+            crate::block_whir::prove_block_whir_observed_groups(
+                &elf,
+                &input,
+                &opts,
+                &cfg.format,
+                &cfg.options,
+                &|_, _| {},
+                &|_| {},
+            )
+            .expect("the BLAKE3 base proves")
+            .0
+        }
+    };
+    println!(
+        "B3 CENSUS FORMAT: local lookups {} · local groups {}",
+        cfg.format.local_lookups(),
+        proof.local.iter().filter(|a| !a.is_empty()).count()
+    );
+    let prove_secs = t.elapsed().as_secs_f64();
+    let (host, one_copy, per_point) = multilinear::whir_chain::final_message_reads();
+    println!("B3 CENSUS FINAL READS: one-copy {one_copy} · host {host} · per-point {per_point}");
+    let t = std::time::Instant::now();
+    let verified = verify_block_whir(&proof, &elf, &opts, &cfg.format).expect("verify runs");
+    println!(
+        "B3 CENSUS BASE: groups {} · prove {prove_secs:.2} s · host verify {:.2} s · verified {verified} · proof bytes {}",
+        proof.proof.columns.len(),
+        t.elapsed().as_secs_f64(),
+        rkyv::to_bytes::<rkyv::rancor::Error>(&proof).map_or(0, |b| b.len())
+    );
+    assert!(verified, "the host verifier accepts the BLAKE3 base");
+
+    let groups = proof.proof.columns.len();
+    let t = std::time::Instant::now();
+    let plan =
+        WhirBlockPlan::derive_blake3(&elf, &opts, &cfg.format, proof.statement(), groups, None)
+            .expect("the BLAKE3 plan derives");
+    println!(
+        "B3 CENSUS PLAN: {} groups · {} leaves · derived {:.2} s · group polys {} · tag {}",
+        plan.num_groups(),
+        plan.partition().num_leaves(),
+        t.elapsed().as_secs_f64(),
+        cfg.format.group_polys,
+        String::from_utf8_lossy(&crate::block_whir::block_format_tag(&cfg.format))
+    );
+    assert!(
+        (0..plan.partition().num_leaves()).all(|k| plan.partition().leaf(k).len() == 1),
+        "one group a leaf"
+    );
+    let layout = plan.child_layout();
+    let lean_cells_per_compression = std::env::var("B3_CENSUS_LEAN_CELLS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(2_832);
+    // Each group's own rows, the front's apart (the plan's emission marks):
+    // a verified group's compressions are its walk's and opening's, not the
+    // front every leaf repeats.
+    let (loads, front) = plan.chip_loads();
+    println!(
+        "B3 CENSUS FRONT: compressions {} · rows {:?}",
+        front.accel, front
+    );
+    let mut sum = FEE::zero();
+    let mut per_group: Vec<(usize, usize, u64, u64)> = Vec::new();
+    let mut executed = 0usize;
+    for k in 0..plan.partition().num_leaves() {
+        let g = plan.partition().leaf(k)[0];
+        let program = plan.leaf_program(k).expect("the leaf emits");
+        let leaf_b3l = hash_rows(&program);
+        let b3l = loads[g].accel;
+        let chips = super::airs::lfm_chip_census(&program);
+        // The leaf's one-output selects are LEAN_MUX rows (a lean table, outside
+        // the chip census): their cells belong to the field side too.
+        let muxes = super::whir_b3_tests::lean_mux_cells(&program);
+        let field_main: u64 = chips.iter().map(|c| c.main_cells()).sum::<u64>() + muxes.padded_main;
+        let field_padded: u64 = chips
+            .iter()
+            .map(|c| c.main_cells() + c.aux_cells())
+            .sum::<u64>()
+            + muxes.padded_main
+            + muxes.padded_aux;
+        // The leaf's (front and group): its chips at their padded heights,
+        // and its compressions at the lean tables' cells each.
+        let hash_cells = leaf_b3l as u64 * lean_cells_per_compression;
+        let t = std::time::Instant::now();
+        let words = run_leaf(&plan, &proof, k);
+        let exec_secs = t.elapsed().as_secs_f64();
+        println!(
+            "B3 CENSUS GROUP {g}: compressions {b3l} · leaf compressions {leaf_b3l} · polys {} · stack 2^{} · cost model {} (argue {}, opening {}, prepared {}) · instructions {} · group rows {:?} · leaf field main cells {field_main} (with aux {field_padded}) · leaf lean hash cells {hash_cells} · leaf hash share {:.4} · execute {exec_secs:.2} s · executed {}",
+            plan.group_stack(g).0,
+            plan.group_stack(g).1,
+            plan.costs()[g],
+            plan.cost_parts()[g][0],
+            plan.cost_parts()[g][1],
+            plan.cost_parts()[g][2],
+            program.instrs.len(),
+            loads[g],
+            hash_cells as f64 / (hash_cells + field_main) as f64,
+            words.is_ok()
+        );
+        match words {
+            Ok(w) => {
+                executed += 1;
+                sum += word_as_ext(&w[layout.sum()]).expect("a share");
+            }
+            Err(e) => println!("B3 CENSUS REFUSED group {g}: {e}"),
+        }
+        per_group.push((g, b3l, field_main, hash_cells));
+    }
+    let mut comps: Vec<usize> = per_group.iter().map(|p| p.1).collect();
+    comps.sort_unstable();
+    let median = comps[comps.len() / 2];
+    let max = *comps.last().expect("a group");
+    let total: usize = comps.iter().sum();
+    let field: u64 = per_group.iter().map(|p| p.2).sum();
+    let hash: u64 = per_group.iter().map(|p| p.3).sum();
+    println!(
+        "B3 CENSUS SUMMARY: groups {groups} · executed {executed} · bus closes {} · compressions a group median {median} max {max} total {total} · one-group leaves' lean cells Σ {} (hash {hash}, field {field}) · leaf hash share {:.4}",
+        sum == FEE::zero(),
+        hash + field,
+        hash as f64 / (hash + field) as f64
+    );
+
+    // The tamper: a root's byte off; group 0's leaf has no execution.
+    let mut forged = proof.clone();
+    forged.proof.roots[0][31] ^= 0x01;
+    let holder = (0..plan.partition().num_leaves())
+        .find(|&k| plan.partition().leaf(k).contains(&0))
+        .expect("a leaf holds group 0");
+    let refused = run_leaf(&plan, &forged, holder).is_err();
+    println!("B3 CENSUS TAMPER root byte: refused {refused}");
+    // Under the base's final polynomial: one of group 0's sent values off;
+    // the host refuses it and group 0's leaf has no execution.
+    let final_at = cfg
+        .format
+        .chain_config(&[(1, plan.group_stack(0).1)])
+        .final_round(plan.group_stack(0).1);
+    let final_refused = match final_at {
+        Some((r, _)) => {
+            let mut forged = proof.clone();
+            assert!(
+                forged.proof.columns[0].polys[0].rounds[r]
+                    .next_root
+                    .is_none(),
+                "round {r} is group 0's final round: it commits no successor"
+            );
+            match &mut forged.proof.columns[0].polys[0].rounds[r].openings {
+                RoundOpenings::Extension(p) => p.next[0].values[0] += FEE::one(),
+                other => panic!("group 0's final round {r} sends extension values: {other:?}"),
+            }
+            let host = verify_block_whir(&forged, &elf, &opts, &cfg.format).unwrap_or(false);
+            let refused = !host && run_leaf(&plan, &forged, holder).is_err();
+            println!(
+                "B3 CENSUS TAMPER final polynomial value (group 0, round {r}): host refuses {} · \
+                 refused {refused}",
+                !host
+            );
+            Some(refused)
+        }
+        None => {
+            println!("B3 CENSUS TAMPER final polynomial value: none (no final round)");
+            None
+        }
+    };
+
+    if std::env::var("B3_CENSUS_WHOLE").is_ok_and(|v| v.trim() == "1") {
+        let whole =
+            WhirBlockPlan::derive_blake3(&elf, &opts, &cfg.format, proof.statement(), 1, None)
+                .expect("the one-leaf plan");
+        let program = whole.leaf_program(0).expect("the whole block's leaf");
+        let b3l = hash_rows(&program);
+        let t = std::time::Instant::now();
+        let ok = run_leaf(&whole, &proof, 0).is_ok();
+        println!(
+            "B3 CENSUS WHOLE: compressions {b3l} · instructions {} · rows {:?} · execute {:.2} s · executed {ok}",
+            program.instrs.len(),
+            ChipRows::of(&program),
+            t.elapsed().as_secs_f64()
+        );
+    }
+    assert_eq!(executed, groups, "every group's leaf executes");
+    assert_eq!(sum, FEE::zero(), "the leaves' shares cancel");
+    assert!(refused, "a tampered root is refused");
+    assert_ne!(
+        final_refused,
+        Some(false),
+        "a tampered sent value is refused"
+    );
+}
+
+/// ★ A ROUND-FORM LEAF REFUSES A CHAIN TALLER THAN ITS STACK BOUND, on its
+/// own. The base's round form charges every chain one union bound, the rounds
+/// of a [`B3_ROUND_FORM_STACK_BOUND`]-variable chain; one variable more has
+/// the same rounds, while its counts were charged a shorter stack. The chain's
+/// own height bound refuses it, and the host's frame refuses such a statement
+/// by its height caps; the leaf's plan refuses it before the frame is built (so
+/// before the ELF is read: none is given), a table taller than the bound
+/// named.
+///
+/// [`B3_ROUND_FORM_STACK_BOUND`]: crate::block_whir::B3_ROUND_FORM_STACK_BOUND
+#[test]
+fn a_round_form_leaf_refuses_a_table_taller_than_its_stack_bound() {
+    use crate::block_whir::{B3_ROUND_FORM_STACK_BOUND, B3Rounds, BlockStatement};
+    use multilinear::whir_chain::{RoundForm, check_round_form, check_round_form_union};
+    let bound = B3_ROUND_FORM_STACK_BOUND;
+    let w = BlockFormat {
+        b3_rounds: B3Rounds::WHIR3,
+        ..many_groups(BaseFormat::B3_WHIR)
+    };
+    // The round count alone cannot tell: the base's config, one variable past
+    // the bound, has the bound's rounds. The chain's own height bound refuses
+    // it, by name, and takes the bound itself.
+    let cfg = w.chain_config(&[(64, 21), (8, 20)]);
+    assert!(matches!(cfg.format.rounds, RoundForm::Whir(_)));
+    assert_eq!(check_round_form(&cfg), Ok(()));
+    assert_eq!(cfg.rounds(bound + 1), cfg.rounds(bound));
+    assert_eq!(
+        check_round_form_union(&cfg, bound + 1),
+        Err(multilinear::Error::RoundFormHeight {
+            num_vars: bound + 1,
+            max: bound,
+        })
+    );
+    assert_eq!(check_round_form_union(&cfg, bound), Ok(()));
+
+    let counts = crate::TableCounts {
+        cpu: 1,
+        lt: 1,
+        memw: 1,
+        memw_aligned: 1,
+        load: 1,
+        mul: 1,
+        dvrm: 1,
+        shift: 1,
+        branch: 1,
+        memw_register: 1,
+        eq: 1,
+        bytewise: 1,
+        store: 1,
+        cpu32: 1,
+        keccak: 0,
+        keccak_rnd: 0,
+        ecsm: 0,
+        ecdas: 0,
+        hint: 0,
+        copy: 0,
+        blake3: 0,
+        is_wh: 0,
+        ecrec: 0,
+    };
+    let mut heights = vec![20u8; 24];
+    heights[3] = (bound + 1) as u8;
+    let groups: Vec<Vec<u32>> = vec![(0..heights.len() as u32).collect()];
+    let statement = BlockStatement {
+        table_num_vars: &heights,
+        runtime_page_ranges: &[],
+        table_counts: &counts,
+        public_output: &[],
+        num_private_input_pages: 0,
+        groups: &groups,
+        fused_memory: [0; 2],
+        word_memory: [0; 7],
+        call_tables: &[],
+    };
+    // No ELF: the refusal comes before anything reads one.
+    let elf: Vec<u8> = Vec::new();
+    let opts = ProofOptions::default_test_options();
+    let e = WhirBlockPlan::derive_blake3(&elf, &opts, &w, statement, 1, None)
+        .err()
+        .expect("no plan for a table past the bound");
+    assert!(
+        e.contains(&format!("table 3 is over {} variables", bound + 1)),
+        "the leaf names the table: {e}"
+    );
+    println!(
+        "ROUND FORM HEIGHT: a 2^{} table refused by the leaf",
+        bound + 1
+    );
+}
