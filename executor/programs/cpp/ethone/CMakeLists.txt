@@ -97,14 +97,13 @@ set_source_files_properties(${STATE_SRC} PROPERTIES
   COMPILE_OPTIONS "-include;${ZK}/bn254/add_affine_spec.hpp")
 
 # Keccak-256 (every caller goes through keccak_zisk.cpp's ethash_keccak256): the
-# bindings' inline call (LAMBDA_ACCEL_KECCAK_DIRECT), so their header must win over
+# bindings' inline call (their header's default), so their header must win over
 # ziskethone's zisk/zkvm_accelerators.h, which the wrapper includes from its own
 # directory; both share one include guard. Against the bindings' cached call: -1.9 %
 # cycles and -1.8 M DMA rows on the 15 bench blocks for 18 % more Keccak calls, and
 # no slower to prove on n18.
 set_source_files_properties(${ZK}/keccak_zisk.cpp PROPERTIES
-  COMPILE_OPTIONS "-include;${ACCEL}/include/zkvm_accelerators.h"
-  COMPILE_DEFINITIONS LAMBDA_ACCEL_KECCAK_DIRECT)
+  COMPILE_OPTIONS "-include;${ACCEL}/include/zkvm_accelerators.h")
 
 # runtime.cpp's allocator copies with memcpy: keep it an out-of-line call.
 set_source_files_properties(${PLATFORM}/runtime.cpp PROPERTIES COMPILE_OPTIONS "-fno-builtin")
