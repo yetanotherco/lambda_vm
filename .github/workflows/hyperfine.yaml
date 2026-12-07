@@ -40,8 +40,8 @@ jobs:
         id: cache
         with:
           path: ${{ matrix.branch }}_programs/*.elf
-          key: benchmarks-${{ matrix.branch }}-${{ hashFiles( 'executor/programs/bench/**', 'syscalls/**' ) }}
-          restore-keys: benchmarks-${{ matrix.branch }}-
+          key: benchmarks-v2-${{ matrix.branch }}-${{ hashFiles( 'executor/programs/bench/**', 'syscalls/**' ) }}
+          restore-keys: benchmarks-v2-${{ matrix.branch }}-
 
       - name: Setup Rust Environment
         if: ${{ steps.cache.outputs.cache-hit != 'true' }}
@@ -130,13 +130,13 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: base_programs/*.elf
-          key: benchmarks-base-${{ needs.build-programs.outputs.benchmark-hashes-base }}
+          key: benchmarks-v2-base-${{ needs.build-programs.outputs.benchmark-hashes-base }}
 
       - name: Fetch head programs
         uses: actions/cache/restore@v4
         with:
           path: head_programs/*.elf
-          key: benchmarks-head-${{ needs.build-programs.outputs.benchmark-hashes-head }}
+          key: benchmarks-v2-head-${{ needs.build-programs.outputs.benchmark-hashes-head }}
 
       - name: Benchmark ${{ matrix.program_state }} programs
         id: run-benchmarks
