@@ -152,17 +152,30 @@ pub unsafe extern "C" fn zkvm_bn254_g1_add(p1: *const u8, p2: *const u8, result:
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn zkvm_bn254_g1_mul(point: *const u8, scalar: *const u8, result: *mut u8) -> i32 {
+pub unsafe extern "C" fn zkvm_bn254_g1_mul(
+    point: *const u8,
+    scalar: *const u8,
+    result: *mut u8,
+) -> i32 {
     let (p, k) = unsafe { (array::<64>(point), array::<32>(scalar)) };
     status(P.bn254_g1_mul(p, k), |r| unsafe { put(result, &r) })
 }
 
 /// `pairs`: `num_pairs` entries of G1 (64 bytes) and G2 (128 bytes, EVM order).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn zkvm_bn254_pairing(pairs: *const u8, num_pairs: usize, verified: *mut bool) -> i32 {
+pub unsafe extern "C" fn zkvm_bn254_pairing(
+    pairs: *const u8,
+    num_pairs: usize,
+    verified: *mut bool,
+) -> i32 {
     let all = unsafe { bytes(pairs, num_pairs * 192) };
-    let pairs: Vec<(&[u8], &[u8])> = all.chunks_exact(192).map(|pair| pair.split_at(64)).collect();
-    status(P.bn254_pairing_check(&pairs), |ok| unsafe { *verified = ok })
+    let pairs: Vec<(&[u8], &[u8])> = all
+        .chunks_exact(192)
+        .map(|pair| pair.split_at(64))
+        .collect();
+    status(P.bn254_pairing_check(&pairs), |ok| unsafe {
+        *verified = ok
+    })
 }
 
 // ---- BLS12-381 (EIP-2537) and KZG ---------------------------------------------------
@@ -175,7 +188,11 @@ pub unsafe extern "C" fn zkvm_bls12_g1_add(p1: *const u8, p2: *const u8, result:
 
 /// `pairs`: `num_pairs` entries of a G1 point (96 bytes) and a scalar (32 bytes).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn zkvm_bls12_g1_msm(pairs: *const u8, num_pairs: usize, result: *mut u8) -> i32 {
+pub unsafe extern "C" fn zkvm_bls12_g1_msm(
+    pairs: *const u8,
+    num_pairs: usize,
+    result: *mut u8,
+) -> i32 {
     let all = unsafe { bytes(pairs, num_pairs * 128) };
     let pairs: Vec<_> = all
         .chunks_exact(128)
@@ -192,7 +209,11 @@ pub unsafe extern "C" fn zkvm_bls12_g2_add(p1: *const u8, p2: *const u8, result:
 
 /// `pairs`: `num_pairs` entries of a G2 point (192 bytes) and a scalar (32 bytes).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn zkvm_bls12_g2_msm(pairs: *const u8, num_pairs: usize, result: *mut u8) -> i32 {
+pub unsafe extern "C" fn zkvm_bls12_g2_msm(
+    pairs: *const u8,
+    num_pairs: usize,
+    result: *mut u8,
+) -> i32 {
     let all = unsafe { bytes(pairs, num_pairs * 224) };
     let pairs: Vec<_> = all
         .chunks_exact(224)
@@ -203,13 +224,19 @@ pub unsafe extern "C" fn zkvm_bls12_g2_msm(pairs: *const u8, num_pairs: usize, r
 
 /// `pairs`: `num_pairs` entries of G1 (96 bytes) and G2 (192 bytes).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn zkvm_bls12_pairing(pairs: *const u8, num_pairs: usize, verified: *mut bool) -> i32 {
+pub unsafe extern "C" fn zkvm_bls12_pairing(
+    pairs: *const u8,
+    num_pairs: usize,
+    verified: *mut bool,
+) -> i32 {
     let all = unsafe { bytes(pairs, num_pairs * 288) };
     let pairs: Vec<_> = all
         .chunks_exact(288)
         .map(|e| unsafe { (g1(e.as_ptr()), g2(e[96..].as_ptr())) })
         .collect();
-    status(P.bls12_381_pairing_check(&pairs), |ok| unsafe { *verified = ok })
+    status(P.bls12_381_pairing_check(&pairs), |ok| unsafe {
+        *verified = ok
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -222,7 +249,9 @@ pub unsafe extern "C" fn zkvm_bls12_map_fp_to_g1(fp: *const u8, result: *mut u8)
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zkvm_bls12_map_fp2_to_g2(fp2: *const u8, result: *mut u8) -> i32 {
     let [c0, c1] = split48::<2>(unsafe { array::<96>(fp2) });
-    status(P.bls12_381_fp2_to_g2((c0, c1)), |r| unsafe { put(result, &r) })
+    status(P.bls12_381_fp2_to_g2((c0, c1)), |r| unsafe {
+        put(result, &r)
+    })
 }
 
 /// A proof that does not verify and an invalid encoding are both `ZKVM_EFAIL`; the
@@ -235,8 +264,17 @@ pub unsafe extern "C" fn zkvm_kzg_point_eval(
     proof: *const u8,
     verified: *mut bool,
 ) -> i32 {
-    let (c, z, y, p) = unsafe { (array::<48>(commitment), array::<32>(z), array::<32>(y), array::<48>(proof)) };
-    status(P.verify_kzg_proof(z, y, c, p), |()| unsafe { *verified = true })
+    let (c, z, y, p) = unsafe {
+        (
+            array::<48>(commitment),
+            array::<32>(z),
+            array::<32>(y),
+            array::<48>(proof),
+        )
+    };
+    status(P.verify_kzg_proof(z, y, c, p), |()| unsafe {
+        *verified = true
+    })
 }
 
 // ---- P-256 -------------------------------------------------------------------------
@@ -273,12 +311,22 @@ unsafe fn hook(result: Option<[u64; 4]>, r: *mut u64) -> bool {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ethone_u256_addmod(a: *const u64, b: *const u64, m: *const u64, r: *mut u64) -> bool {
+pub unsafe extern "C" fn ethone_u256_addmod(
+    a: *const u64,
+    b: *const u64,
+    m: *const u64,
+    r: *mut u64,
+) -> bool {
     unsafe { hook(P.addmod256_le(limbs(a), limbs(b), limbs(m)), r) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ethone_u256_mulmod(a: *const u64, b: *const u64, m: *const u64, r: *mut u64) -> bool {
+pub unsafe extern "C" fn ethone_u256_mulmod(
+    a: *const u64,
+    b: *const u64,
+    m: *const u64,
+    r: *mut u64,
+) -> bool {
     unsafe { hook(P.mulmod256_le(limbs(a), limbs(b), limbs(m)), r) }
 }
 
