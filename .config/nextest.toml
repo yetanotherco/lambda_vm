@@ -44,3 +44,5 @@ priority = 100
 # test cannot stretch a shard past its job timeout.
 [profile.ci]
 slow-timeout = { period = "60s", terminate-after = 2 }
+# Run every test in the shard even after a failure, so one CI run lists them all.
+fail-fast = false
