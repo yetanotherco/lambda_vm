@@ -1706,7 +1706,8 @@ pub struct LayoutStamps {
     #[cfg(test)]
     pub host_only_heights: Vec<(String, usize)>,
     /// G-pack ([`BlockOptions::gpack`]): whether it was on, and its counts
-    /// (`tables::gpack::counts`) at phase A's end.
+    /// from the block's start to phase A's end (`tables::gpack::counts_since`):
+    /// the block's own, plus any block built beside it in the process.
     pub gpack: (bool, [usize; 4]),
 }
 
@@ -5133,7 +5134,7 @@ fn prove_traces_with_cluster(
         let produced =
             produced.map_err(|_| Error::Prover("the block's table producer panicked".into()))??;
         let mut block = block.map_err(|e| Error::Prover(format!("{e:?}")))?;
-        if deviations.narrow_width_map && !block.fault_narrow_width_map() {
+        if deviations.narrow_width_map && !narrow_width_fault(&mut block) {
             return Err(Error::Prover("no narrow table to break".into()));
         }
         stamps.prep += produced;
@@ -5489,6 +5490,22 @@ where
         }
     }
     Ok(digests)
+}
+
+/// [`Deviations::narrow_width_map`]: the first narrow table's width map
+/// made wrong ([`multilinear_block::BlockCommitted::fault_narrow_width_map`]).
+/// Returns whether a table was there to break. The fault exists only in a
+/// test build; a release prover asked for it breaks nothing and refuses.
+fn narrow_width_fault(block: &mut multilinear_block::BlockCommitted<'_, F, E>) -> bool {
+    #[cfg(any(test, feature = "test-faults"))]
+    {
+        block.fault_narrow_width_map()
+    }
+    #[cfg(not(any(test, feature = "test-faults")))]
+    {
+        let _ = block;
+        false
+    }
 }
 
 /// The name the run's AIR set gives chunk `index` of a streamed table.
@@ -8328,7 +8345,7 @@ fn prove_streamed_on_host<'a>(
     let bitwise_slot = bitwise_slot.as_ref();
     let stream_airs = &airs.stream;
     let stream_form = stream_airs.form;
-    gpack::reset_counts();
+    let gpack_start = gpack::counts();
     crate::alloc_purge::clear_memory_pressure();
     let fills_before = multilinear::records::fills();
     let times_before = multilinear::records::upload_times();
@@ -10059,14 +10076,13 @@ fn prove_streamed_on_host<'a>(
             // A memory log: a group leaves the channel as the committer takes
             // it.
             let local = || {
-                format
-                    .local_lookups()
-                    .then(|| multilinear_block::LocalPhaseA {
-                        buses: local_bytes::LOCAL_BUSES.to_vec(),
-                        lane: local_lane,
-                        retry: local_lane_retry,
-                        binding: stark::multilinear_table::batched::LocalBinding::ALL,
-                    })
+                format.local_lookups().then(|| {
+                    multilinear_block::LocalPhaseA::new(
+                        local_bytes::LOCAL_BUSES.to_vec(),
+                        local_lane,
+                        local_lane_retry,
+                    )
+                })
             };
             let take_witness = || {
                 grx.iter().inspect(|group: &CommitAssignment<'_>| {
@@ -10587,14 +10603,14 @@ fn prove_streamed_on_host<'a>(
                 )));
             }
         };
-        if deviations.narrow_width_map && !block.fault_narrow_width_map() {
+        if deviations.narrow_width_map && !narrow_width_fault(&mut block) {
             return Err(Error::Prover("no narrow table to break".into()));
         }
         stamps.build = finished;
         stamps.streamed = (windows_done, streamed);
         stamps.prep = laid.busy;
         stamps.layout = laid.layout.clone();
-        stamps.layout.gpack = (options.gpack, gpack::counts());
+        stamps.layout.gpack = (options.gpack, gpack::counts_since(gpack_start));
         stamps.phase_a = start.elapsed().as_secs_f64();
         stamps.pinned = multilinear::pinned::stats();
         if let Some(ledger) = ledger {

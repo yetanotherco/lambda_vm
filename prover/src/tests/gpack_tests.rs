@@ -405,7 +405,7 @@ fn the_real_block_comparison_holds_on_small_programs() {
 #[test]
 #[ignore = "a real block: box only (BLOCK_WHIR_ELF, BLOCK_WHIR_INPUT)"]
 fn every_table_of_a_real_block_written_packed_is_the_wide_table_packed() {
-    use crate::tables::gpack::{counts, reset_counts};
+    use crate::tables::gpack::{counts, counts_since};
     let elf = std::fs::read(std::env::var("BLOCK_WHIR_ELF").expect("BLOCK_WHIR_ELF")).unwrap();
     let input =
         std::fs::read(std::env::var("BLOCK_WHIR_INPUT").expect("BLOCK_WHIR_INPUT")).unwrap();
@@ -431,13 +431,13 @@ fn every_table_of_a_real_block_written_packed_is_the_wide_table_packed() {
     );
     let mut equal = 0;
     for pass in 0..2 {
-        reset_counts();
+        let start = counts();
         let t = std::time::Instant::now();
         let got = table_digests(&block_build(
             &program, &input, &logs, max_rows, window, kr_rows, true, true,
         ));
         let secs = t.elapsed().as_secs_f64();
-        let [direct, narrowed, again, wide] = counts();
+        let [direct, narrowed, again, wide] = counts_since(start);
         let differ: Vec<&String> = want
             .iter()
             .zip(&got)

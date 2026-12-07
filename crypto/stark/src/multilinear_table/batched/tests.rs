@@ -1423,6 +1423,164 @@ fn no_shipped_source_builds_a_partial_verifier_check() {
     assert!(!imp.contains("false"), "ALL runs every check:\n{imp}");
 }
 
+/// ⛔ One power of the batching challenge per (table, rule) pair: under
+/// either stride (3 today, 5 under local lookups) every rule power a table
+/// can take is below the stride, so `s·t + j` is distinct over every table
+/// `t` and rule `j`, and table `t`'s weight is `λ^{s·t}` by an independent
+/// power. Two pairs sharing a power would let one table's constraint sum
+/// cancel against a neighbour's bus claim; both sides call the same
+/// functions, so a round trip would not notice.
+#[test]
+fn every_table_rule_pair_gets_its_own_batching_power() {
+    let interactions: [Interaction<Ext>; 0] = [];
+    let point: [ExtE; 0] = [];
+    let pair: BusPair<'_, Ext> = (&interactions, &point);
+    let pairs = |global: bool, local: bool| TablePairs::<'_, Ext> {
+        global: global.then_some(pair),
+        local: local.then_some(pair),
+    };
+    let powers = |p: &TablePairs<'_, Ext>| p.rule_powers().collect::<Vec<usize>>();
+    assert_eq!(powers(&pairs(false, false)), [0]);
+    assert_eq!(powers(&pairs(true, false)), [0, 1, 2]);
+    assert_eq!(powers(&pairs(false, true)), [0, 3, 4]);
+    assert_eq!(powers(&pairs(true, true)), [0, 1, 2, 3, 4]);
+    assert_eq!(rule_stride(false), 3);
+    assert_eq!(rule_stride(true), 5);
+    let lambda = ExtE::from(7) + ExtE::new([FE::zero(), FE::from(3), FE::from(11)]);
+    for local in [false, true] {
+        let stride = rule_stride(local);
+        // The pair shapes a table takes under this format.
+        let shapes: Vec<TablePairs<'_, Ext>> =
+            [(false, false), (true, false), (false, true), (true, true)]
+                .into_iter()
+                .filter(|&(_, l)| local || !l)
+                .map(|(g, l)| pairs(g, l))
+                .collect();
+        for tables in [1usize, 2, 3, 7, 16] {
+            let weights = table_weights(&lambda, tables, stride);
+            assert_eq!(weights.len(), tables);
+            for (t, weight) in weights.iter().enumerate() {
+                let mut power = ExtE::one();
+                for _ in 0..stride as usize * t {
+                    power *= lambda;
+                }
+                assert_eq!(*weight, power, "stride {stride}: table {t}'s weight");
+            }
+            // Every shape on every table, and the shapes mixed.
+            let assignments: Vec<Vec<&TablePairs<'_, Ext>>> = shapes
+                .iter()
+                .map(|shape| vec![shape; tables])
+                .chain(std::iter::once(
+                    (0..tables).map(|t| &shapes[t % shapes.len()]).collect(),
+                ))
+                .collect();
+            for assignment in &assignments {
+                let mut seen = std::collections::BTreeSet::new();
+                for (t, table) in assignment.iter().enumerate() {
+                    for j in table.rule_powers() {
+                        assert!(j < stride as usize, "stride {stride}: rule power {j}");
+                        assert!(
+                            seen.insert(stride as usize * t + j),
+                            "stride {stride}: table {t} rule {j} shares a power"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// ⛔ The other mutation switches are sealed like `VerifierChecks`: each
+/// prover answer fault exists only in a test build, the constants-blind
+/// digest is crate-private, `LocalBinding`'s fields and `LocalPhaseA`'s
+/// binding are public only in a test build, and no shipped source builds a
+/// partial `LocalBinding`. (The `compile_fail` examples on `LocalBinding`,
+/// `table_digest_with` and `LocalPhaseA::new` show the same from another
+/// crate.)
+#[test]
+fn every_other_mutation_switch_is_sealed_outside_test_builds() {
+    const GATE: &str = "#[cfg(any(test, feature = \"test-faults\"))]";
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let read = |file: &str| {
+        std::fs::read_to_string(root.join("crypto/stark/src").join(file)).expect("read")
+    };
+    // The attribute and doc lines right above the line holding `item`.
+    fn gated(text: &str, item: &str, gate: &str) -> bool {
+        let lines: Vec<&str> = text.lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| l.contains(item))
+            .unwrap_or_else(|| panic!("`{item}` not found"));
+        lines[..at]
+            .iter()
+            .rev()
+            .map(|l| l.trim())
+            .take_while(|l| l.starts_with("#[") || l.starts_with("///"))
+            .any(|l| l == gate)
+    }
+    let block = read("multilinear_block.rs");
+    for item in [
+        "pub fn fault_commit_ood(",
+        "pub fn fault_commit_ood_at(",
+        "pub fn fault_narrow_width_map(",
+        "pub binding: LocalBinding,",
+    ] {
+        assert!(gated(&block, item, GATE), "`{item}` is not test-only");
+    }
+    assert!(
+        block.contains("pub(crate) fn table_digest_with<")
+            && !block.contains("pub fn table_digest_with<"),
+        "the constants-blind digest is crate-private"
+    );
+    let batched = read("multilinear_table/batched.rs");
+    assert!(
+        gated(&batched, "local_binding!(pub);", GATE),
+        "LocalBinding's fields are public only in a test build"
+    );
+    assert!(
+        batched.contains("local_binding!(pub(crate));"),
+        "LocalBinding's fields are crate-private outside one"
+    );
+    // No shipped source builds a partial binding: production names `ALL`.
+    let mut hits = Vec::new();
+    for file in ["crypto/stark/src", "prover/src", "bin/cli/src"] {
+        let mut stack = vec![root.join(file)];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read_dir") {
+                let path = entry.expect("entry").path();
+                let name = path.file_name().unwrap().to_string_lossy().to_string();
+                if path.is_dir() {
+                    if name != "tests" {
+                        stack.push(path);
+                    }
+                    continue;
+                }
+                if !name.ends_with(".rs") || name.ends_with("_tests.rs") || name == "tests.rs" {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).expect("read");
+                for (n, line) in shipped_lines(&text) {
+                    let code = line.split("//").next().unwrap_or("");
+                    if code.trim_start().starts_with("doc = ") {
+                        continue;
+                    }
+                    let literal = code.contains("LocalBinding {")
+                        && !code.contains("pub struct LocalBinding {")
+                        && !code.contains("impl LocalBinding {");
+                    if literal || code.contains("..LocalBinding::ALL") {
+                        hits.push(format!("{}:{n}: {}", path.display(), line.trim()));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "a partial LocalBinding in shipped code (production passes ALL):\n{}",
+        hits.join("\n")
+    );
+}
+
 /// A source file's lines (numbered from 1) without its `#[cfg(test)]`
 /// modules: an inline one up to its closing brace at its own indent, a
 /// declared one (`mod x;`) as that line. Every other line is kept, other

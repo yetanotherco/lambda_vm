@@ -1656,14 +1656,9 @@ pub(in crate::block_whir) fn commit_many<'a, H: multilinear::whir_hash::WhirHash
     options: &BlockOptions,
     format: &BlockFormat,
 ) -> Result<Owned<'a>, Error> {
-    let local = format
-        .local_lookups()
-        .then(|| multilinear_block::LocalPhaseA {
-            buses: local_bytes::LOCAL_BUSES.to_vec(),
-            lane: true,
-            retry: true,
-            binding: stark::multilinear_table::batched::LocalBinding::ALL,
-        });
+    let local = format.local_lookups().then(|| {
+        multilinear_block::LocalPhaseA::new(local_bytes::LOCAL_BUSES.to_vec(), true, true)
+    });
     let mut error = None;
     let groups = groups
         .map_while(|group| {
@@ -1736,14 +1731,9 @@ pub(in crate::block_whir) fn commit<'a, H: multilinear::whir_hash::WhirHash>(
         .into_iter()
         .map(WitnessTable::materialize)
         .collect::<Result<_, _>>()?;
-    let local = format
-        .local_lookups()
-        .then(|| multilinear_block::LocalPhaseA {
-            buses: local_bytes::LOCAL_BUSES.to_vec(),
-            lane: false,
-            retry: false,
-            binding: stark::multilinear_table::batched::LocalBinding::ALL,
-        });
+    let local = format.local_lookups().then(|| {
+        multilinear_block::LocalPhaseA::new(local_bytes::LOCAL_BUSES.to_vec(), false, false)
+    });
     // A host build keeps every range's committed columns until the global
     // draw. Pack them here when there is no card to do that work.
     let narrow = match options.narrow {

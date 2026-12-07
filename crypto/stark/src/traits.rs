@@ -293,6 +293,15 @@ pub trait AIR: Send + Sync {
         0
     }
 
+    /// The type name of the constraint body this AIR runs
+    /// (`std::any::type_name`), for the source censuses that name which
+    /// bodies a sweep reached; empty for an AIR without one. Read by no
+    /// prover or verifier path.
+    #[doc(hidden)]
+    fn constraint_set_name(&self) -> &'static str {
+        ""
+    }
+
     /// Prover-optimized evaluation that writes base-field constraints to `base_evals`
     /// and extension-field constraints to `ext_evals[num_base..]`.
     ///

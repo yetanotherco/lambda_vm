@@ -459,25 +459,45 @@ impl ProverFaults {
     }
 }
 
-/// What a group's local transcript absorbs before its `(z_g, α_g)`. Every
-/// part in production ([`LocalBinding::ALL`]); a test drops one on both
-/// sides to show the forgery it lets through.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LocalBinding {
-    /// The group's roots.
-    pub roots: bool,
-    /// The group's commit-time answers.
-    pub answers: bool,
-    /// The label and every table's digest.
-    pub digests: bool,
-    /// Every interaction's constants inside each table's digest, as the
-    /// verifier computes it (`multilinear_block::statement_digests`). The
-    /// prover's digests are the ones it is handed or computes
-    /// (`multilinear_block::table_digest_of`); this switch is read by the
-    /// verifier only.
-    pub constants: bool,
+/// `LocalBinding`, with its fields' visibility as the caller says: `pub` in
+/// a test build, `pub(crate)` otherwise.
+macro_rules! local_binding {
+    ($vis:vis) => {
+        /// What a group's local transcript absorbs before its `(z_g, α_g)`.
+        /// Every part in production ([`LocalBinding::ALL`]); a test drops one
+        /// on both sides to show the forgery it lets through.
+        ///
+        /// ⛔ SEALED like [`VerifierChecks`]: outside a test build the fields
+        /// are crate-private and `ALL` is the only value another crate can
+        /// name. A partial form does not compile:
+        ///
+        #[cfg_attr(
+            not(feature = "test-faults"),
+            doc = "```compile_fail\nlet _ = stark::multilinear_table::batched::LocalBinding {\n    digests: false,\n    ..stark::multilinear_table::batched::LocalBinding::ALL\n};\n```"
+        )]
+        #[doc(hidden)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct LocalBinding {
+            /// The group's roots.
+            $vis roots: bool,
+            /// The group's commit-time answers.
+            $vis answers: bool,
+            /// The label and every table's digest.
+            $vis digests: bool,
+            /// Every interaction's constants inside each table's digest, as
+            /// the verifier computes it (`multilinear_block::statement_digests`).
+            /// The prover's digests are the ones it is handed or computes
+            /// (`multilinear_block::table_digest_of`); this switch is read by
+            /// the verifier only.
+            $vis constants: bool,
+        }
+    };
 }
+
+#[cfg(any(test, feature = "test-faults"))]
+local_binding!(pub);
+#[cfg(not(any(test, feature = "test-faults")))]
+local_binding!(pub(crate));
 
 impl LocalBinding {
     pub const ALL: Self = Self {
@@ -926,8 +946,17 @@ where
     Ok((rules, points.pop().unwrap_or_default()))
 }
 
+/// The rules' stride `s` in the batch ([`table_weights`]): 3 today
+/// (`[C, N, D]`), 5 under local lookups (`[C, N, D, N^L, D^L]`). Every rule
+/// power a table takes ([`TablePairs::rule_powers`]) is below it, so
+/// `s·t + j` is one power per (table, rule) pair. One function for both
+/// sides.
+pub(crate) fn rule_stride(local: bool) -> u32 {
+    if local { 5 } else { 3 }
+}
+
 /// `λ^{s·t}` per table — table `t`'s share of the batch, `s` its rules'
-/// stride: 3 today, 5 under local lookups (two more rules a table).
+/// stride ([`rule_stride`]).
 pub(crate) fn table_weights<E: IsField>(
     lambda: &FieldElement<E>,
     tables: usize,
@@ -1472,7 +1501,7 @@ where
         transcript.append_field_element(&claim.q);
     }
     let lambda: FieldElement<E> = transcript.sample_field_element();
-    let stride = if local.is_some() { 5 } else { 3 };
+    let stride = rule_stride(local.is_some());
     let mut weights = table_weights(&lambda, tables.len(), stride);
     if let Some(t) = faults.wrong_weight {
         weights[t] = &weights[t] * &lambda;
@@ -3145,7 +3174,7 @@ where
         transcript.append_field_element(&claim.q);
     }
     let lambda: FieldElement<E> = transcript.sample_field_element();
-    let stride = if local.is_some() { 5 } else { 3 };
+    let stride = rule_stride(local.is_some());
     let weights = table_weights(&lambda, n, stride);
     let lambda_powers = multilinear::challenge_powers(&lambda, 5);
     let pairs: Vec<TablePairs<'_, E>> = (0..n)

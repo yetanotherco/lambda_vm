@@ -637,10 +637,11 @@ fn a_streamed_block_held_narrow_proves_and_verifies() {
         assert!(o.pack_finished && stamps.layout.packed_rest.0 > 0);
         // The chunks G-pack wrote packed: every streamed chunk, counted by this
         // block (`BlockStamps::streamed`). G-pack's own counts, the BLOCK GPACK
-        // line's, are the process's and split the chunks and the finish's
-        // tables by whether a kind's width hint was there yet, so they bound
-        // the chunks from above and no more. A `debug-checks` build writes
-        // every trace wide (`gpack::Plan`).
+        // line's, are the counts since this block began (a block built beside
+        // it in the process adds to them, none resets them) and split the
+        // chunks and the finish's tables by whether a kind's width hint was
+        // there yet, so they bound the chunks from above and no more. A
+        // `debug-checks` build writes every trace wide (`gpack::Plan`).
         let chunks = stamps.streamed.1;
         assert!(chunks > 0, "the build streamed");
         let written = if gpack && !cfg!(feature = "debug-checks") {

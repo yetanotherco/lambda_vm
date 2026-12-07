@@ -13,7 +13,9 @@
 //! The AIR sets come from the live constructors: the block's set as the word
 //! census frames it (one table of every family, the word tables, the chips'
 //! and every landed call kind's) under every AIR-shaping format field, the
-//! hand-kept `production_airs`, the local-lookup KECCAK_RND and LOCAL_BYTES;
+//! product's own DEFAULT frame (KECCAK_RND LeanLocal with LOCAL_BYTES, page
+//! runs with a zero-run page table), the hand-kept `production_airs`, the
+//! local-lookup KECCAK_RND and LOCAL_BYTES;
 //! and the recursion machine's
 //! set: the LFM chips, every merged AIR the merge can build, and the lean
 //! BLAKE3 tables.
@@ -28,9 +30,10 @@ use stark::lookup::{
 use stark::proof::options::ProofOptions;
 use stark::traits::AIR;
 
+use super::page_w::PageTableKind;
 use super::types::{BusId, GoldilocksExtension as E, GoldilocksField as F};
 use super::word_memory_tests::{
-    frame_with_chips, landed_calls, words_counts, words_statement_calling,
+    STACK_BASE, frame_with_chips, landed_calls, words_counts, words_statement_calling,
 };
 use crate::block_whir;
 use crate::lfm::airs::NUM_LFM_CHIPS;
@@ -99,37 +102,88 @@ fn family(name: &str) -> String {
     name.split(['[', ':']).next().unwrap_or("").to_string()
 }
 
-/// The non-mutant `impl ... ConstraintSet<` sites in this crate's non-test
-/// sources: the constraint bodies that exist.
-fn constraint_set_impls() -> usize {
-    fn walk(dir: &std::path::Path, count: &mut usize) {
+/// The non-mutant `impl ... ConstraintSet<...> for <Type>` sites in this
+/// crate's non-test sources, each named by its module path and type
+/// (`tables::sha256_round::Constraints`): the constraint bodies that exist.
+fn constraint_set_impls() -> BTreeSet<String> {
+    fn walk(src: &std::path::Path, dir: &std::path::Path, names: &mut BTreeSet<String>) {
         for entry in std::fs::read_dir(dir).expect("the source directory") {
             let path = entry.expect("an entry").path();
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if path.is_dir() {
                 if name != "tests" {
-                    walk(&path, count);
+                    walk(src, &path, names);
                 }
             } else if name.ends_with(".rs") && !name.ends_with("_tests.rs") {
+                let module: Vec<String> = path
+                    .strip_prefix(src)
+                    .expect("under src")
+                    .with_extension("")
+                    .iter()
+                    .map(|c| c.to_string_lossy().to_string())
+                    .filter(|c| c != "mod" && c != "lib")
+                    .collect();
                 let text = std::fs::read_to_string(&path).expect("a source file");
-                *count += text
-                    .lines()
-                    .map(str::trim_start)
-                    .filter(|l| {
-                        l.starts_with("impl")
-                            && l.contains("ConstraintSet<")
-                            && !l.contains("Mutant")
-                    })
-                    .count();
+                // Inline modules (`mod x {` up to the `}` at its indent) are
+                // part of the path.
+                let mut inline: Vec<(usize, String)> = Vec::new();
+                for raw in text.lines() {
+                    let indent = raw.len() - raw.trim_start().len();
+                    let line = raw.trim_start();
+                    if inline
+                        .last()
+                        .is_some_and(|(at, _)| *at == indent && line == "}")
+                    {
+                        inline.pop();
+                        continue;
+                    }
+                    let item = line
+                        .strip_prefix("pub(crate) ")
+                        .or_else(|| line.strip_prefix("pub "))
+                        .unwrap_or(line);
+                    if let Some(name) = item.strip_prefix("mod ").and_then(|r| r.strip_suffix(" {"))
+                    {
+                        inline.push((indent, name.to_string()));
+                        continue;
+                    }
+                    if !(line.starts_with("impl") && line.contains("ConstraintSet<")) {
+                        continue;
+                    }
+                    let ty = line
+                        .split(" for ")
+                        .nth(1)
+                        .and_then(|rest| rest.split([' ', '<', '{']).next())
+                        .unwrap_or_else(|| {
+                            panic!("{}: an impl without its type: {line}", path.display())
+                        });
+                    if !ty.contains("Mutant") {
+                        let path: Vec<&str> = module
+                            .iter()
+                            .map(String::as_str)
+                            .chain(inline.iter().map(|(_, name)| name.as_str()))
+                            .chain([ty])
+                            .collect();
+                        names.insert(path.join("::"));
+                    }
+                }
             }
         }
     }
-    let mut count = 0;
-    walk(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-        &mut count,
-    );
-    count
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut names = BTreeSet::new();
+    walk(&src, &src, &mut names);
+    names
+}
+
+/// An AIR's constraint body as [`constraint_set_impls`] names it: its type
+/// name without this crate's prefix or any generic arguments.
+fn body_name(air: DynAir<'_>) -> String {
+    let full = air.constraint_set_name();
+    let plain = full.split('<').next().unwrap_or(full);
+    plain
+        .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
+        .unwrap_or(plain)
+        .to_string()
 }
 
 /// Which machine an AIR belongs to: bus ids are each machine's own.
@@ -143,7 +197,9 @@ enum Machine {
 /// from, building each set from its live constructors: the block's set as the
 /// word census frames it (one table of every family, the word tables, the
 /// chips' and every landed call kind's) under each ECDAS and KECCAK_RND
-/// form; the hand-kept `production_airs`; the local-lookup
+/// form; the DEFAULT format's own set (LeanLocal KECCAK_RND and LOCAL_BYTES,
+/// page runs with a zero-run table); the hand-kept `production_airs`; the
+/// local-lookup
 /// KECCAK_RND and LOCAL_BYTES; the recursion machine's chips, every merged AIR
 /// the merge can build, and the lean BLAKE3 tables. Returns the AIRs visited.
 fn for_every_production_air(f: &mut dyn FnMut(Machine, &str, DynAir<'_>)) -> usize {
@@ -171,6 +227,60 @@ fn for_every_production_air(f: &mut dyn FnMut(Machine, &str, DynAir<'_>)) -> usi
             let label = format!("block {ecdas:?}/{keccak_rnd:?}");
             visit(Machine::Block, &label, &frame.airs.air_refs());
         }
+    }
+    // The product's own frame: DEFAULT's AIR-shaping fields (KECCAK_RND
+    // LeanLocal with LOCAL_BYTES, page runs of 2^BLOCK_PAGE_RUN_LOG2) over a
+    // page list with a run of zero pages, so the zero-run page table is in it.
+    // Built as the verifier's frame builds its set (`block_frame`).
+    {
+        let format = block_whir::BlockFormat::DEFAULT;
+        assert_eq!(format.keccak_rnd, KeccakRndForm::LeanLocal);
+        assert!(format.page_run_log2 > 0, "DEFAULT runs its pages");
+        let elf = crate::test_utils::asm_elf_bytes("all_instructions_64");
+        let program = executor::elf::Elf::load(&elf).expect("the ELF loads");
+        // Two runs' worth of zero pages, aligned to a run: at least one
+        // zero-run table.
+        let runtime = vec![
+            crate::RuntimePageRange {
+                base: 0x8000_0000,
+                count: 2 << format.page_run_log2,
+            },
+            crate::RuntimePageRange {
+                base: STACK_BASE,
+                count: 1,
+            },
+        ];
+        let pages = crate::tables::trace_builder::Traces::page_configs_from_elf_and_runtime(
+            &program,
+            &runtime,
+            1,
+            1 << 20,
+        )
+        .expect("the pages");
+        let page_tables = block_whir::block_page_tables(&pages, &format).expect("the cut");
+        assert!(
+            page_tables
+                .iter()
+                .any(|t| t.kind == PageTableKind::Zero && t.log_pages == format.page_run_log2),
+            "the DEFAULT frame holds a zero-run page table"
+        );
+        let counts = words_counts();
+        let inputs = crate::BlockAirInputs::new(&opts, &program, vec![4; counts.cpu], &[])
+            .expect("the inputs");
+        let mut airs = crate::block_airs(
+            &program,
+            &opts,
+            &counts,
+            &inputs,
+            format.keccak_rnd,
+            format.ecdas,
+        );
+        airs.with_word_memory_at(&opts, [1; 7], &pages, format.page_run_log2)
+            .expect("the word and page tables");
+        airs.with_call_tables(&opts, &landed_calls())
+            .expect("the call tables");
+        airs.with_local_bytes(&opts, 1);
+        visit(Machine::Block, "block DEFAULT", &airs.air_refs());
     }
     // The hand-kept list of table AIRs, which holds a few the word format
     // retires (ECREC outside its word wrapper).
@@ -223,13 +333,15 @@ fn for_every_production_air(f: &mut dyn FnMut(Machine, &str, DynAir<'_>)) -> usi
 
 /// ★ Every production AIR's constraint indices are dense, emitted once, base
 /// first and LogUp after, and its captured program has a root of the right
-/// field at each ([`for_every_production_air`]'s sets). The count of distinct
-/// bodies checked is at least the count of constraint sets the crate defines.
+/// field at each ([`for_every_production_air`]'s sets). Every constraint set
+/// the crate defines is reached by name ([`constraint_set_impls`] against
+/// each AIR's [`AIR::constraint_set_name`]), not only by count.
 /// Each AIR is also one the multilinear layout takes: the layout's own check
 /// (`check_captured_constraints`) and its boundary-constraint refusal pass.
 #[test]
 fn every_production_air_emits_each_constraint_index_once() {
     let mut bodies = BTreeSet::new();
+    let mut visited_sets = BTreeSet::new();
     let mut failures = Vec::new();
     let airs_checked = for_every_production_air(&mut |_, label, air| {
         if let Err(e) = index_faults(air) {
@@ -245,15 +357,18 @@ fn every_production_air_emits_each_constraint_index_once() {
             failures.push(format!("{label}: {}: {e}", air.name()));
         }
         bodies.insert((family(air.name()), air.num_base_transition_constraints()));
+        visited_sets.insert(body_name(air));
     });
 
     let with_body: Vec<&(String, usize)> = bodies.iter().filter(|(_, n)| *n > 0).collect();
+    let defined = constraint_set_impls();
     println!(
         "AIR INDEX SWEEP: {airs_checked} AIRs, {} distinct bodies, {} with constraints, {} \
-         constraint-set impls in the crate, {} failures",
+         constraint-set impls in the crate, {} constraint sets reached, {} failures",
         bodies.len(),
         with_body.len(),
-        constraint_set_impls(),
+        defined.len(),
+        visited_sets.len(),
         failures.len()
     );
     for (family, n) in &bodies {
@@ -267,15 +382,15 @@ fn every_production_air_emits_each_constraint_index_once() {
         "{} AIRs fail: {failures:#?}",
         failures.len()
     );
-    let impls = constraint_set_impls();
     assert!(
-        impls >= 41,
-        "{impls} constraint-set impls: the source census lost some"
+        defined.len() >= 41,
+        "{} constraint-set impls: the source census lost some",
+        defined.len()
     );
+    let missed: Vec<&String> = defined.difference(&visited_sets).collect();
     assert!(
-        with_body.len() >= impls,
-        "{} distinct bodies with constraints checked, {impls} constraint sets defined",
-        with_body.len()
+        missed.is_empty(),
+        "constraint sets the sweep never reached: {missed:#?}\nreached: {visited_sets:#?}"
     );
 }
 

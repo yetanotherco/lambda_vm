@@ -1268,6 +1268,10 @@ where
         self.num_base
     }
 
+    fn constraint_set_name(&self) -> &'static str {
+        std::any::type_name::<CS>()
+    }
+
     fn constraints_meta(&self) -> &[ConstraintMeta] {
         &self.meta
     }

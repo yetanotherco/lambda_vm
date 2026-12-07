@@ -29,9 +29,13 @@ const UNIMP: u32 = 0xC000_1073;
 const NOP: u32 = 0x0000_0013;
 
 /// The PoC guest patched to exit 0 (`halt_pc_forgery_poc::patched_elf`),
-/// whose first instruction is a `nop` the run steps through once; the same
-/// guest with that `nop` replaced by `unimp`; and its pc.
-fn with_and_without_the_trap() -> (Vec<u8>, Vec<u8>, u64) {
+/// whose `nth` `nop` (from 0) the run steps through once; the same guest with
+/// that `nop` replaced by `unimp`; and its pc.
+///
+/// Each test takes its own `nth`, so the two trap programs' texts differ: the
+/// hook ([`TRAPS_AS_NOPS`], process-wide) one test holds never matches the
+/// other's program when the tests run on threads of one process.
+fn with_and_without_the_trap(nth: usize) -> (Vec<u8>, Vec<u8>, u64) {
     let nop = patched_elf(&asm_elf_bytes(GUEST));
     let program = Elf::load(&nop).expect("the ELF loads");
     let text = program
@@ -42,8 +46,11 @@ fn with_and_without_the_trap() -> (Vec<u8>, Vec<u8>, u64) {
     let k = text
         .values
         .iter()
-        .position(|&w| w == NOP)
-        .expect("a nop in the text");
+        .enumerate()
+        .filter(|&(_, &w)| w == NOP)
+        .nth(nth)
+        .map(|(k, _)| k)
+        .expect("the nop in the text");
     let pc = text.base_addr + 4 * k as u64;
     // The text's bytes lie in the file as they are loaded.
     let bytes: Vec<u8> = text.values.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -93,7 +100,7 @@ impl Drop for TrapsAsNops {
 /// old one, nothing else).
 #[test]
 fn a_trap_word_stops_the_run_and_has_no_decode_row() {
-    let (nop, trap, pc) = with_and_without_the_trap();
+    let (nop, trap, pc) = with_and_without_the_trap(0);
     let logs = run_logs(&nop);
     assert!(
         logs.iter().any(|log| log.current_pc == pc),
@@ -156,7 +163,14 @@ fn a_trap_word_stops_the_run_and_has_no_decode_row() {
 /// verifier refuses it, for the row it derives no more.
 #[test]
 fn a_run_through_a_trap_word_is_refused_by_the_block_verifier() {
-    let (nop, trap, pc) = with_and_without_the_trap();
+    // Its own trap word (the guest's second `nop`): its program is not the
+    // other test's.
+    let (nop, trap, pc) = with_and_without_the_trap(1);
+    assert_ne!(
+        trap,
+        with_and_without_the_trap(0).1,
+        "the two tests' trap programs differ"
+    );
     let format = in_row();
     let logs = run_logs(&nop);
     assert!(logs.iter().any(|log| log.current_pc == pc));

@@ -229,21 +229,22 @@ impl Plan {
 /// Traces a [`TraceForm::Narrow`] generator wrote packed and finished as
 /// written, narrowed some columns of in place, wrote again after a word missed
 /// its column, and built at 8 bytes a cell then packed (no hint yet); since
-/// [`reset_counts`].
+/// the process began. Never reset: a reader takes the difference from its own
+/// start ([`counts_since`]), so a concurrent block cannot zero another's.
 static COUNTS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 
-/// G-pack's counts since [`reset_counts`]: traces written packed as they
+/// G-pack's counts since the process began: traces written packed as they
 /// were, written packed with some columns narrowed afterwards, written packed
 /// a second time (a word missed its column), and built wide then packed.
 pub fn counts() -> [usize; 4] {
     std::array::from_fn(|i| COUNTS[i].load(Relaxed))
 }
 
-/// Zero [`counts`].
-pub fn reset_counts() {
-    for c in &COUNTS {
-        c.store(0, Relaxed);
-    }
+/// [`counts`] since `start` (an earlier [`counts`]): a block's own, plus any
+/// block built beside it in the same process.
+pub fn counts_since(start: [usize; 4]) -> [usize; 4] {
+    let now = counts();
+    std::array::from_fn(|i| now[i].saturating_sub(start[i]))
 }
 
 #[cfg(test)]

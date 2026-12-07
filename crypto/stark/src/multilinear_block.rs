@@ -893,8 +893,19 @@ where
 /// `constants` is false: a mutant digest that lets a prover choose a constant
 /// after the group's challenges, for the test that shows the real one does
 /// not.
-#[doc(hidden)]
-pub fn table_digest_with<E, T>(
+///
+/// ⛔ Crate-private: another crate names only [`table_digest`] (every
+/// constant in) and [`statement_digests`] (constants as the sealed
+/// [`LocalBinding::constants`] says, `true` outside a test build).
+///
+/// ```compile_fail
+/// use stark::multilinear_block::table_digest_with;
+/// ```
+///
+/// ```
+/// use stark::multilinear_block::table_digest;
+/// ```
+pub(crate) fn table_digest_with<E, T>(
     num_vars: usize,
     width: usize,
     num_preprocessed: usize,
@@ -1034,9 +1045,43 @@ pub struct LocalPhaseA {
     #[cfg(test)]
     pub(crate) retry_test: Option<zc_lane::RetryTest>,
     /// What each local transcript binds before its challenges:
-    /// [`LocalBinding::ALL`] but in a test's mutant phase A.
+    /// [`LocalBinding::ALL`] but in a test's mutant phase A. Sealed: public
+    /// in a test build only ([`LocalPhaseA::new`] sets `ALL`).
+    #[cfg(any(test, feature = "test-faults"))]
     #[doc(hidden)]
     pub binding: LocalBinding,
+    #[cfg(not(any(test, feature = "test-faults")))]
+    pub(crate) binding: LocalBinding,
+}
+
+impl LocalPhaseA {
+    /// Local lookups from phase A on over `buses`, with every part of each
+    /// local transcript bound ([`LocalBinding::ALL`]): the only phase A
+    /// another crate can build outside a test build. Its binding is not
+    /// another crate's to write:
+    ///
+    #[cfg_attr(
+        not(feature = "test-faults"),
+        doc = "```compile_fail\nfn mutate(phase: &mut stark::multilinear_block::LocalPhaseA) {\n    phase.binding = stark::multilinear_table::batched::LocalBinding::ALL;\n}\n```"
+    )]
+    ///
+    /// while its other fields are:
+    ///
+    /// ```
+    /// fn mutate(phase: &mut stark::multilinear_block::LocalPhaseA) {
+    ///     phase.lane = true;
+    /// }
+    /// ```
+    pub fn new(buses: Vec<u64>, lane: bool, retry: bool) -> Self {
+        Self {
+            buses,
+            lane,
+            retry,
+            #[cfg(test)]
+            retry_test: None,
+            binding: LocalBinding::ALL,
+        }
+    }
 }
 
 /// A local group's argue begun at commit time: `(z_g, α_g)` and the group's
@@ -3964,6 +4009,7 @@ where
     /// chains. A false answer its chain carries is refused by the chain; one
     /// no chain carries only by a verifier that batches the answers
     /// (`VerifierChecks::commit_ood`). Returns whether there was an answer.
+    #[cfg(any(test, feature = "test-faults"))]
     #[doc(hidden)]
     pub fn fault_commit_ood(&mut self, fault: OodFault) -> bool {
         self.fault_commit_ood_at(fault, 0, 0)
@@ -3971,6 +4017,7 @@ where
 
     /// [`Self::fault_commit_ood`] on group `group`'s answer `poly` instead of
     /// the first group's first. Returns whether there was that answer.
+    #[cfg(any(test, feature = "test-faults"))]
     #[doc(hidden)]
     pub fn fault_commit_ood_at(&mut self, fault: OodFault, group: usize, poly: usize) -> bool {
         let Some(answer) = self
@@ -3990,6 +4037,7 @@ where
     /// widens other words than were committed. A host widening of it held
     /// from before the fault is let go, or phase B would read that and never
     /// widen the broken map. Returns whether a table was there to break.
+    #[cfg(any(test, feature = "test-faults"))]
     #[doc(hidden)]
     pub fn fault_narrow_width_map(&mut self) -> bool {
         for table in &mut self.tables {
