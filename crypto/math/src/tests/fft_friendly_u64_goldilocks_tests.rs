@@ -360,3 +360,97 @@ fn mul_non_canonical_inputs() {
         );
     }
 }
+
+#[test]
+fn add_double_overflow_both_max() {
+    // a = b = u64::MAX, the most extreme double-overflow case.
+    let a = u64::MAX;
+    let b = u64::MAX;
+    let result = F::add(&a, &b);
+    assert_eq!(F::canonical(&result), ref_add(a, b));
+}
+
+#[test]
+fn add_double_overflow_threshold() {
+    // Double overflow fires when a + b >= 2^65 - EPSILON.
+    // Minimum case: a = p + 1, b = u64::MAX.
+    let a = GOLDILOCKS_PRIME + 1;
+    let b = u64::MAX;
+    let result = F::add(&a, &b);
+    assert_eq!(F::canonical(&result), ref_add(a, b));
+}
+
+#[test]
+fn add_no_double_overflow_at_boundary() {
+    // a = p, b = u64::MAX should NOT trigger double overflow
+    // (a + b = 2^65 - EPSILON - 1, one below the threshold).
+    let a = GOLDILOCKS_PRIME;
+    let b = u64::MAX;
+    let result = F::add(&a, &b);
+    assert_eq!(F::canonical(&result), ref_add(a, b));
+}
+
+#[test]
+fn sub_double_underflow_small_a_large_b() {
+    // a just below EPSILON - 1, b well above p.
+    let a = EPSILON - 2;
+    let b = u64::MAX;
+    let result = F::sub(&a, &b);
+    assert_eq!(F::canonical(&result), ref_sub(a, b));
+}
+
+#[test]
+fn sub_no_double_underflow_at_boundary() {
+    // a = EPSILON - 1 = 2^32 - 2, b = u64::MAX.
+    // diff1 = EPSILON, diff1 - EPSILON = 0 (no second underflow).
+    let a = EPSILON - 1;
+    let b = u64::MAX;
+    let result = F::sub(&a, &b);
+    assert_eq!(F::canonical(&result), ref_sub(a, b));
+}
+
+#[test]
+fn two_adic_primitve_root_of_unity_is_correct() {
+    use crate::field::traits::IsFFTField;
+    // The primitive root should have order 2^TWO_ADICITY
+    let root = F::get_primitive_root_of_unity(F::TWO_ADICITY).unwrap();
+    let order = 1u64 << F::TWO_ADICITY;
+
+    // root^(2^TWO_ADICITY) should be 1
+    assert_eq!(root.pow(order), FE::one());
+
+    // root^(2^(TWO_ADICITY-1)) should NOT be 1 (it should be -1)
+    let half_order = order / 2;
+    assert_ne!(root.pow(half_order), FE::one());
+}
+
+#[test]
+fn test_inv_addition_chain() {
+    use crate::field::goldilocks::inv_addition_chain;
+    for a in [5u64, 123456789, GOLDILOCKS_PRIME - 1, 0xDEADBEEF, 1, 2] {
+        let a_inv = inv_addition_chain(a);
+        let product = F::mul(&a, &a_inv);
+        assert_eq!(F::canonical(&product), 1, "Failed for a = {a}");
+    }
+}
+
+#[test]
+fn test_square() {
+    for a in [
+        5u64,
+        123456789,
+        GOLDILOCKS_PRIME - 1,
+        0xDEADBEEF,
+        1,
+        2,
+        u64::MAX,
+    ] {
+        let sq = F::square(&a);
+        let mul = F::mul(&a, &a);
+        assert_eq!(
+            F::canonical(&sq),
+            F::canonical(&mul),
+            "Square mismatch for a = {a}"
+        );
+    }
+}

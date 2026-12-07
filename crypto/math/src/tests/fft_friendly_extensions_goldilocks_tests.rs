@@ -270,3 +270,128 @@ fn test_fp3_from_i64_arithmetic() {
     let b = Fp3E::from_i64(-3);
     assert_eq!(a + b, Fp3E::from_i64(7));
 }
+
+// =====================================================
+// CUBIC MULTIPLY, SQUARE AND INVERSE AT LARGE LIMBS
+// =====================================================
+
+/// The cubic field's arithmetic against an independent reference at limbs
+/// where the 128-bit sums wrap: `dot_product_3`'s and `dot_product_2`'s
+/// overflow corrections and `reduce128`'s borrow path run only there. Limbs are
+/// raw words, canonical or not (`from_raw`), as arithmetic leaves them.
+mod large_limbs {
+    use super::*;
+    use crate::field::goldilocks::GOLDILOCKS_PRIME as P;
+    use proptest::prelude::*;
+
+    const EDGES: [u64; 8] = [0, 1, (1 << 32) - 1, 1 << 32, P - 1, P, P + 1, u64::MAX];
+
+    fn fp3(limbs: [u64; 3]) -> Fp3E {
+        Fp3E::new(limbs.map(FpE::from_raw))
+    }
+
+    fn canonical(x: &Fp3E) -> [u64; 3] {
+        let v = x.value();
+        [
+            v[0].canonical_u64(),
+            v[1].canonical_u64(),
+            v[2].canonical_u64(),
+        ]
+    }
+
+    /// `(a0 + a1·w + a2·w²)(b0 + b1·w + b2·w²)` mod `w³ − 2`, schoolbook
+    /// over `u128` with `%`: no shared code with the field.
+    fn reference_mul(a: [u64; 3], b: [u64; 3]) -> [u64; 3] {
+        let p = P as u128;
+        let mut c = [0u128; 5];
+        for i in 0..3 {
+            for j in 0..3 {
+                c[i + j] = (c[i + j] + (a[i] as u128 % p) * (b[j] as u128 % p) % p) % p;
+            }
+        }
+        [
+            ((c[0] + 2 * c[3]) % p) as u64,
+            ((c[1] + 2 * c[4]) % p) as u64,
+            c[2] as u64,
+        ]
+    }
+
+    fn check(a: [u64; 3], b: [u64; 3]) {
+        let (x, y) = (fp3(a), fp3(b));
+        assert_eq!(canonical(&(x * y)), reference_mul(a, b), "{a:?} · {b:?}");
+        assert_eq!(canonical(&x.square()), reference_mul(a, a), "{a:?}²");
+        if reference_mul(a, [1, 0, 0]) != [0, 0, 0] {
+            let inv = x.inv().unwrap_or_else(|e| panic!("{a:?}⁻¹: {e:?}"));
+            assert_eq!(x * inv, Fp3E::one(), "{a:?} · {a:?}⁻¹");
+        }
+    }
+
+    #[test]
+    fn fp3_mul_square_inv_match_reference() {
+        let triples: Vec<[u64; 3]> = EDGES
+            .iter()
+            .flat_map(|&a0| {
+                EDGES
+                    .iter()
+                    .flat_map(move |&a1| EDGES.iter().map(move |&a2| [a0, a1, a2]))
+            })
+            .collect();
+        for &a in &triples {
+            for &b in &triples {
+                check(a, b);
+            }
+        }
+    }
+
+    /// Every encoding of zero (each limb 0 or p) has no inverse.
+    #[test]
+    fn fp3_zero_has_no_inverse_in_any_encoding() {
+        for bits in 0..8u32 {
+            let limbs = [0, 1, 2].map(|i| if bits >> i & 1 == 1 { P } else { 0 });
+            assert!(fp3(limbs).inv().is_err(), "{limbs:?}");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn fp3_mul_square_inv_match_reference_full_range(
+            a in any::<[u64; 3]>(),
+            b in any::<[u64; 3]>(),
+        ) {
+            check(a, b);
+        }
+    }
+}
+
+#[test]
+fn test_fp3_large_values() {
+    let a = Fp3E::new([
+        FpE::from(18446744069414584300u64),
+        FpE::from(12345678901234567u64),
+        FpE::from(98765432109876543u64),
+    ]);
+    let b = Fp3E::new([
+        FpE::from(9876543210987654u64),
+        FpE::from(11111111111111111u64),
+        FpE::from(22222222222222222u64),
+    ]);
+
+    let a_inv = a.inv().unwrap();
+    assert_eq!(a * a_inv, Fp3E::one());
+
+    let result = (a / b).unwrap();
+    assert_eq!(result * b, a);
+}
+
+#[test]
+fn test_fp3_square_equals_mul() {
+    let a = Fp3E::new([FpE::from(7u64), FpE::from(11u64), FpE::from(13u64)]);
+    assert_eq!(a.square(), a * a);
+}
+
+#[test]
+fn test_fp3_inv() {
+    let a = Fp3E::new([FpE::from(12u64), FpE::from(5u64), FpE::from(7u64)]);
+    let a_inv = a.inv().unwrap();
+    assert_eq!(a * a_inv, Fp3E::one());
+}

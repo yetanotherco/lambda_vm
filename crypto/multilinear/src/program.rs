@@ -568,6 +568,212 @@ mod simplify_tests {
         // `x`, the constant six, and their sum.
         assert_eq!(small.steps().len(), 3);
     }
+
+    #[test]
+    fn a_repeated_step_is_emitted_once() {
+        let mut b = Builder::<F>::new();
+        let x = b.var(0);
+        let y = b.var(1);
+        let first = b.mul(x, y);
+        // The same product again, and the same one with its operands swapped.
+        let second = b.mul(x, y);
+        let third = b.mul(y, x);
+        let sum = b.add(first, second);
+        let root = b.add(sum, third);
+        let program = b.finish_verbatim(root).unwrap();
+
+        agrees(&program, 2);
+        // one var, one var, one product, two sums
+        assert_eq!(program.simplify().steps().len(), 5);
+    }
+
+    /// Subtraction is not commutative: `x − y` and `y − x` stay two steps.
+    #[test]
+    fn swapped_differences_stay_apart() {
+        let mut b = Builder::<F>::new();
+        let x = b.var(0);
+        let y = b.var(1);
+        let d = b.sub(x, y);
+        let e = b.sub(y, x);
+        let root = b.mul(d, e);
+        let program = b.finish_verbatim(root).unwrap();
+
+        agrees(&program, 2);
+        // x, y, both differences, their product
+        assert_eq!(program.simplify().steps().len(), 5);
+    }
+
+    #[test]
+    fn what_the_root_does_not_reach_is_dropped() {
+        let mut b = Builder::<F>::new();
+        let x = b.var(0);
+        let y = b.var(1);
+        let _dead = b.mul(x, y);
+        let root = b.add(x, x);
+        let program = b.finish_verbatim(root).unwrap();
+
+        agrees(&program, 2);
+        assert_eq!(program.simplify().steps().len(), 2);
+    }
+
+    /// The arms the test above does not reach: `x − 0` is `x`, `0 − x` is
+    /// not; `x · 0` and `0 · x` are zero; a negated constant and a constant
+    /// difference fold.
+    #[test]
+    fn each_folding_arm_keeps_the_value() {
+        let mut b = Builder::<F>::new();
+        let x = b.var(0);
+        let zero = b.fixed(FE::zero());
+        let five = b.fixed(FE::from(5u64));
+        let three = b.fixed(FE::from(3u64));
+        let x_minus_zero = b.sub(x, zero);
+        let zero_minus_x = b.sub(zero, x);
+        let x_times_zero = b.mul(x, zero);
+        let zero_times_x = b.mul(zero, x);
+        let minus_five = b.neg(five);
+        let two = b.sub(five, three);
+        let terms = [
+            x_minus_zero,
+            zero_minus_x,
+            x_times_zero,
+            zero_times_x,
+            minus_five,
+            two,
+        ];
+        // Each term alone, so a wrong fold cannot cancel against another.
+        for (k, &term) in terms.iter().enumerate() {
+            let program = b.clone_program(term);
+            agrees(&program, 1);
+            let mut scratch = Vec::new();
+            let v = FE::from(11u64);
+            let want = [
+                v,
+                -v,
+                FE::zero(),
+                FE::zero(),
+                -FE::from(5u64),
+                FE::from(2u64),
+            ][k];
+            assert_eq!(
+                program.simplify().eval(&[v], &mut scratch),
+                want,
+                "term {k}"
+            );
+        }
+        // The constant arms leave one constant step.
+        for &term in &terms[2..] {
+            let program = b.clone_program(term).simplify();
+            assert!(
+                matches!(program.steps(), [Op::Fixed(_)]),
+                "{:?}",
+                program.steps()
+            );
+        }
+    }
+
+    /// A deterministic generator: the simplifier is tested without a
+    /// dependency, and a failing seed replays.
+    struct SplitMix(u64);
+
+    impl SplitMix {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// A random program as a builder writes it, verbatim: all six operators,
+    /// constants from {0, 1, −1, random}, operands repeated and swapped,
+    /// steps the root does not reach.
+    fn random_program(rng: &mut SplitMix, slots: usize, len: usize) -> Program<F> {
+        let mut b = Builder::<F>::new();
+        let mut binary: Vec<(u8, u32, u32)> = Vec::new();
+        for _ in 0..len {
+            let n = b.len();
+            let pick = |rng: &mut SplitMix| rng.below(n) as u32;
+            let step = match if n == 0 { rng.below(2) } else { rng.below(9) } {
+                0 => {
+                    let c = match rng.below(4) {
+                        0 => FE::zero(),
+                        1 => FE::one(),
+                        2 => -FE::one(),
+                        _ => FE::from(rng.next()),
+                    };
+                    b.fixed(c)
+                }
+                1 => b.var(rng.below(slots)),
+                // A binary step already written, again or swapped.
+                2 if !binary.is_empty() => {
+                    let (op, x, y) = binary[rng.below(binary.len())];
+                    let (x, y) = if rng.below(2) == 0 { (x, y) } else { (y, x) };
+                    match op {
+                        0 => b.add(x, y),
+                        1 => b.sub(x, y),
+                        _ => b.mul(x, y),
+                    }
+                }
+                3 => b.neg(pick(rng)),
+                k => {
+                    let (x, y) = (pick(rng), pick(rng));
+                    let op = (k % 3) as u8;
+                    binary.push((op, x, y));
+                    match op {
+                        0 => b.add(x, y),
+                        1 => b.sub(x, y),
+                        _ => b.mul(x, y),
+                    }
+                }
+            };
+            debug_assert_eq!(step as usize, n);
+        }
+        let len = b.len();
+        // The root is late, so most steps reach it, but not always the last.
+        let root = (len - 1 - rng.below(len.min(4))) as u32;
+        b.finish_verbatim(root).unwrap()
+    }
+
+    /// ★ The simplifier never changes a program's value: random DAGs at
+    /// random points, simplified against verbatim.
+    #[test]
+    fn simplifying_a_random_program_keeps_its_value() {
+        const SLOTS: usize = 4;
+        let mut rng = SplitMix(0x5eed);
+        let mut scratch = Vec::new();
+        for case in 0..3000 {
+            let len = 2 + rng.below(40);
+            let program = random_program(&mut rng, SLOTS, len);
+            let small = program.simplify();
+            assert!(small.steps().len() <= program.steps().len(), "case {case}");
+            for _ in 0..4 {
+                let values: Vec<FE> = (0..SLOTS).map(|_| FE::from(rng.next())).collect();
+                assert_eq!(
+                    program.eval(&values, &mut scratch),
+                    small.eval(&values, &mut scratch),
+                    "case {case}: {:?} root {}",
+                    program.steps(),
+                    program.root()
+                );
+            }
+        }
+    }
+
+    impl Builder<F> {
+        /// The program computing `root` out of the steps written so far,
+        /// verbatim, without consuming the builder.
+        fn clone_program(&self, root: u32) -> Program<F> {
+            Program {
+                steps: self.steps.clone(),
+                root,
+            }
+        }
+    }
 }
 
 /// `Σ_i lambda_i · program_i`, the batch as one program.
@@ -622,6 +828,42 @@ mod tests {
             (v[0] + v[1]) * v[2] - FE::from(5u64)
         );
         assert_eq!(program.max_slot(), Some(2));
+    }
+
+    #[test]
+    fn a_spliced_program_keeps_its_meaning() {
+        let mut b = Builder::<F>::new();
+        let f0 = b.var(0);
+        let f1 = b.var(1);
+        let root = b.mul(f0, f1);
+        let inner = b.finish(root).unwrap();
+
+        let mut outer = Builder::<F>::new();
+        // A step before the splice, so the renumbering is not a no-op.
+        let f2 = outer.var(2);
+        let spliced = outer.splice(&inner);
+        let root = outer.add(spliced, f2);
+        let program = outer.finish(root).unwrap();
+
+        let v = values(3);
+        let mut scratch = Vec::new();
+        assert_eq!(program.eval(&v, &mut scratch), v[0] * v[1] + v[2]);
+    }
+
+    #[test]
+    fn a_combined_program_is_the_weighted_sum() {
+        let mut b = Builder::<F>::new();
+        let root = b.var(0);
+        let first = b.finish(root).unwrap();
+        let mut b = Builder::<F>::new();
+        let root = b.var(1);
+        let second = b.finish(root).unwrap();
+
+        let lambdas = vec![FE::one(), FE::from(9u64)];
+        let program = combine(&[&first, &second], &lambdas).unwrap();
+        let v = values(2);
+        let mut scratch = Vec::new();
+        assert_eq!(program.eval(&v, &mut scratch), v[0] + FE::from(9u64) * v[1]);
     }
 
     #[test]

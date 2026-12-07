@@ -1381,7 +1381,7 @@ fn no_shipped_source_builds_a_partial_verifier_check() {
                 && !code.contains("pub struct VerifierChecks {")
                 && !code.contains("impl VerifierChecks {");
             let update = code.contains("..VerifierChecks::ALL") || code.contains("..Self::ALL");
-            if literal || update || sealed_field_write(code) {
+            if literal || update || sealed_field_write(code) || opens_a_check_to_writes(code) {
                 hits.push(format!("{}:{n}: {}", path.display(), line.trim()));
             }
         }
@@ -1464,26 +1464,129 @@ fn shipped_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
         .map(|(n, line)| (n + 1, line))
 }
 
-/// `checks.<field> =` (a write, not a comparison or a match arm) for one of
-/// the sealed fields.
+/// The sealed fields, by name.
+const SEALED_FIELDS: [&str; 11] = [
+    "residual",
+    "constraint",
+    "balance",
+    "reduce_shape",
+    "preprocessed",
+    "commit_ood",
+    "local_balance",
+    "local_receivers",
+    "local_binding",
+    "local_state",
+    "prepared_stacks",
+];
+
+/// A write to one of the sealed fields on a line that names `checks`: an
+/// assignment (`checks.<field> =`, not `==` or a match arm's `=>`), a
+/// compound one (`&=`, `|=`, `^=` and the arithmetic forms), either one
+/// through a sub-field (`checks.local_binding.x =`), or a mutable borrow
+/// (`&mut checks.<field>`).
 fn sealed_field_write(code: &str) -> bool {
-    const FIELDS: [&str; 11] = [
-        "residual",
-        "constraint",
-        "balance",
-        "reduce_shape",
-        "preprocessed",
-        "commit_ood",
-        "local_balance",
-        "local_receivers",
-        "local_binding",
-        "local_state",
-        "prepared_stacks",
+    const COMPOUND: [&str; 9] = ["&=", "|=", "^=", "+=", "-=", "*=", "/=", "<<=", ">>="];
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    code.contains("checks")
+        && SEALED_FIELDS.iter().any(|f| {
+            let dotted = format!(".{f}");
+            let assigned = code.split(&dotted).skip(1).any(|rest| {
+                // `.residual_x` is another name.
+                if rest.starts_with(ident) {
+                    return false;
+                }
+                // Past any sub-field path: `.x.y`.
+                let mut rest = rest.trim_start();
+                while let Some(tail) = rest.strip_prefix('.') {
+                    rest = tail.trim_start_matches(ident).trim_start();
+                }
+                COMPOUND.iter().any(|op| rest.starts_with(op))
+                    || (rest.starts_with('=') && !rest.starts_with("==") && !rest.starts_with("=>"))
+            });
+            let borrowed = code.split("&mut ").skip(1).any(|rest| {
+                let path: String = rest
+                    .trim_start()
+                    .chars()
+                    .take_while(|&c| ident(c) || c == '.')
+                    .collect();
+                path.split('.').skip(1).any(|segment| segment == *f)
+            });
+            assigned || borrowed
+        })
+}
+
+/// A line that lets later code write a check unseen by
+/// [`sealed_field_write`]: a mutable `VerifierChecks` binding or parameter
+/// (`mut checks: VerifierChecks`, `let mut c = VerifierChecks::ALL`,
+/// `&mut VerifierChecks`), or an import of the type under another name.
+fn opens_a_check_to_writes(code: &str) -> bool {
+    if !code.contains("VerifierChecks") {
+        return false;
+    }
+    let renamed = code.contains("VerifierChecks as ");
+    let by_reference = code.contains("&mut VerifierChecks");
+    let binding = code.split("mut ").skip(1).any(|rest| {
+        let rest = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        let rest = rest.trim_start();
+        let typed = rest
+            .strip_prefix(':')
+            .is_some_and(|ty| ty.trim_start().starts_with("VerifierChecks"));
+        let assigned = rest.strip_prefix('=').is_some_and(|value| {
+            !value.starts_with('=') && value.trim_start().starts_with("VerifierChecks")
+        });
+        typed || assigned
+    });
+    renamed || by_reference || binding
+}
+
+/// ⛔ The census reads every write form, and leaves reads alone.
+#[test]
+fn the_census_flags_every_write_form() {
+    let writes = [
+        "checks.residual = false;",
+        "checks.residual &= false;",
+        "checks.constraint |= x;",
+        "checks.balance ^= true;",
+        "self.argue_checks.commit_ood &= false;",
+        "checks.local_binding.groups = 0;",
+        "flip(&mut checks.prepared_stacks);",
+        "let r = &mut argue_checks.local_state;",
     ];
-    FIELDS.iter().any(|f| {
-        code.split(&format!(".{f}")).skip(1).any(|rest| {
-            let rest = rest.trim_start();
-            rest.starts_with('=') && !rest.starts_with("==") && !rest.starts_with("=>")
-        }) && code.contains("checks")
-    })
+    for line in writes {
+        assert!(
+            sealed_field_write(line) || opens_a_check_to_writes(line),
+            "the census misses a write: {line}"
+        );
+    }
+    let openings = [
+        "fn verify(mut checks: VerifierChecks) {",
+        "    mut argue_checks: VerifierChecks,",
+        "let mut c = VerifierChecks::ALL;",
+        "fn set(checks: &mut VerifierChecks) {",
+        "use stark::multilinear_table::batched::VerifierChecks as Checks;",
+        "    batched::{LocalArgue, VerifierChecks as Checks},",
+    ];
+    for line in openings {
+        assert!(
+            opens_a_check_to_writes(line),
+            "the census misses a way to write: {line}"
+        );
+    }
+    let reads = [
+        "if checks.residual == false {",
+        "VerifierChecks { residual, .. } => residual,",
+        "let ok = !checks.balance || balanced;",
+        "    checks: VerifierChecks,",
+        "let c = VerifierChecks::ALL;",
+        "checks.reduce_shape => run(),",
+        "if checks.residual_count >= 2 {",
+        "let t = &mut checks_out;",
+        "use stark::multilinear_table::batched::VerifierChecks;",
+    ];
+    for line in reads {
+        assert!(
+            !sealed_field_write(line) && !opens_a_check_to_writes(line),
+            "the census reads a read as a write: {line}"
+        );
+    }
 }

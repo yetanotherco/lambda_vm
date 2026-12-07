@@ -283,6 +283,54 @@ fn the_fp12_routines_are_arkworks() {
     }
 }
 
+/// ★ Both branches of the decompression after a Karabina square that no
+/// random element reaches: the coefficient of `w` zero and of `w⁴` not
+/// (`f3 = 2·f2·f5/f4`), and both zero (the element 1). `m` is the cyclotomic
+/// element with `f1 = 0`, `f5 = 1`:
+/// `f4 = (3·f2² + ξ·f5²)/2`, `f3 = 2·f2·f5/f4`, `f0 = (f2² + ξ·f5² − f4)/f4`,
+/// `f2` a root that puts it in the subgroup. With slots 0 and 3 overwritten,
+/// the decompression must restore `m` (and 1).
+#[test]
+fn decompress_cyclotomic_every_branch() {
+    let mut w = work();
+    let f = w.fp12.as_mut_ptr() as *mut Fp2;
+    let t = w.fp2.as_mut_ptr();
+    let fq_hex = |h: &str| Fq::from_be_bytes_mod_order(&unhex(h));
+    let xi = fq2(&K.xi);
+    let two = Fq2::from(2u64);
+    let f1 = Fq2::zero();
+    let f5 = Fq2::one();
+    let f2 = Fq2::new(
+        fq_hex(
+            "0baa791f930855a3f6344b1e71948e8f0fef90d130d7b3652ac036b07ac13eb577794a78527bc973064dc52baa356961",
+        ),
+        fq_hex(
+            "09441832f7c5452cd41827e093ac49f941d5c0326a6b6e3bda444c30144de8287b32e1434abd08471be793ec3814e442",
+        ),
+    );
+    let f4 = (Fq2::from(3u64) * f2 * f2 + xi * f5 * f5) / two;
+    let f3 = two * f2 * f5 / f4;
+    let f0 = (f2 * f2 + xi * f5 * f5 - f4) / f4;
+    let m: Fp12 = [f0, f1, f2, f3, f4, f5].map(limbs2);
+    let mm = fq12(&m);
+    // In the cyclotomic subgroup: m^(p⁴ − p² + 1) = 1.
+    assert_eq!(mm.frobenius_map(4) * mm, mm.frobenius_map(2), "m is cyclotomic");
+    assert!(!f4.is_zero() && mm != Fq12::one());
+    let one = limbs12(Fq12::one());
+    for (what, want) in [("f1 = 0, f4 ≠ 0", m), ("the element 1", one)] {
+        let mut garbled = want;
+        garbled[0] = limbs2(Fq2::from(7u64));
+        garbled[3] = limbs2(Fq2::from(9u64));
+        unsafe { *(f as *mut Fp12) = garbled };
+        decompress_cyclotomic(f, t);
+        assert_eq!(
+            fq12(&unsafe { *(f as *const Fp12) }),
+            fq12(&want),
+            "decompressed: {what}"
+        );
+    }
+}
+
 /// ★ The G1 routines are arkworks': the doubling and the mixed addition on
 /// random points and on every special case (infinity, equal points, opposite
 /// points), and the decoding of random encodings: a point of G1, a curve

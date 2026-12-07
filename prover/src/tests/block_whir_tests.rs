@@ -3656,6 +3656,16 @@ fn the_prover_refuses_a_partition_over_the_group_maximum() {
 fn census_air_set(
     registers: crate::tables::register::RegisterFormat,
 ) -> (crate::VmAirs, Vec<String>) {
+    census_air_set_with(registers, BlockFormat::pinned().keccak_rnd)
+}
+
+/// [`census_air_set`] with KECCAK_RND in `keccak_rnd`'s form, and the
+/// format's LOCAL_BYTES table when that form argues its byte lookups per
+/// group.
+fn census_air_set_with(
+    registers: crate::tables::register::RegisterFormat,
+    keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm,
+) -> (crate::VmAirs, Vec<String>) {
     let elf = asm_elf_bytes("all_instructions_64");
     let program = executor::elf::Elf::load(&elf).expect("the ELF loads");
     let opts = ProofOptions::default_test_options();
@@ -3702,10 +3712,13 @@ fn census_air_set(
         &opts,
         &counts,
         &inputs,
-        pinned.keccak_rnd,
+        keccak_rnd,
         registers,
         pinned.ecdas,
     );
+    if keccak_rnd.byte_lookups_local() {
+        airs.with_local_bytes(&opts, 1);
+    }
     airs.with_word_memory(&opts, [1; 7], &pages)
         .expect("the word tables");
     // Every landed call-table kind, one table each: the call tables are
@@ -3812,6 +3825,195 @@ fn block_wide_logup_at_the_group_maximum_is_pinned() {
         "136.836"
     );
     assert_eq!(format!("{:.3}", bits(64, 217)), "140.836");
+}
+
+/// ★ The premise of [`block_wide_logup_at_the_group_maximum_is_pinned`],
+/// computed: no group of the verifier's accepted statements holds more
+/// block-wide fractions than one table alone at the group maximum
+/// (2^[`block_whir::BLOCK_MAX_TABLE_VARS`] rows of the most interactions any
+/// AIR carries, 1347).
+///
+/// A group of more than one table stacks into at most `group_polys`
+/// polynomials (the verifier refuses more), each at most 2^27 cells (the
+/// widest stack, [`StackVars::WIDEST`]; a table is at most 2^27 rows), so it
+/// holds at most `group_polys · 2^27` committed cells; its fractions are at
+/// most that times the largest ratio of block-wide interactions to committed
+/// columns among the AIRs. A group's LOCAL_BYTES table sits outside that
+/// budget, so its block-wide interactions are added at 2^27 rows. Local-bus
+/// interactions are a separate per-group sum and do not count. Under both
+/// KECCAK_RND forms (the pinned one and the default's local lookups) and
+/// both register formats.
+///
+/// Beside it, the floor from the hard caps alone (2^16 tables, each 2^27
+/// rows of 1347 interactions): 130.836 bits.
+#[test]
+fn a_group_of_several_tables_stays_under_the_one_table_maximum() {
+    use crate::tables::local_bytes::LOCAL_BUSES;
+    const MOST: usize = 1347;
+    assert_eq!(StackVars::WIDEST, block_whir::BLOCK_MAX_TABLE_VARS);
+    let rows = 1usize << block_whir::BLOCK_MAX_TABLE_VARS;
+    let group_polys = block_whir::BLOCK_GROUP_POLYS
+        .max(block_whir::B3_BASE_GROUP_POLYS)
+        .max(BlockFormat::DEFAULT.group_polys);
+    let pinned = BlockFormat::pinned();
+    for keccak_rnd in [pinned.keccak_rnd, BlockFormat::DEFAULT.keccak_rnd] {
+        for registers in [
+            pinned.registers,
+            crate::tables::register::RegisterFormat::Tokens32,
+        ] {
+            let (airs, _) = census_air_set_with(registers, keccak_rnd);
+            let refs = airs.air_refs();
+            // (name, committed columns, block-wide interactions)
+            let tables: Vec<(String, usize, usize)> = refs
+                .iter()
+                .map(|air| {
+                    let global = air
+                        .bus_interactions()
+                        .iter()
+                        .filter(|i| !LOCAL_BUSES.contains(&i.bus_id))
+                        .count();
+                    (air.name().to_string(), air.trace_layout().0, global)
+                })
+                .collect();
+            let local_bytes: usize = tables
+                .iter()
+                .filter(|(name, _, _)| name.starts_with("LOCAL_BYTES"))
+                .map(|(_, _, n)| *n)
+                .sum();
+            assert_eq!(
+                keccak_rnd.byte_lookups_local(),
+                tables.iter().any(|(n, _, _)| n.starts_with("LOCAL_BYTES")),
+                "a LOCAL_BYTES table exactly under local lookups"
+            );
+            let budgeted: Vec<&(String, usize, usize)> = tables
+                .iter()
+                .filter(|(name, _, _)| !name.starts_with("LOCAL_BYTES"))
+                .collect();
+            assert!(budgeted.iter().all(|(_, w, _)| *w > 0), "{budgeted:?}");
+            // The largest interactions-to-columns ratio, compared exactly.
+            let (name, width, count) = budgeted
+                .iter()
+                .max_by(|a, b| (a.2 * b.1).cmp(&(b.2 * a.1)))
+                .map(|t| (t.0.as_str(), t.1, t.2))
+                .expect("tables");
+            let worst = (group_polys * rows * count).div_ceil(width) + local_bytes * rows;
+            println!(
+                "census {keccak_rnd:?} {registers:?}: most interactions a column {name} \
+                 {count}/{width} = {:.3}; a multi-table group at most {worst} fractions, \
+                 {:.4} of {MOST}·2^27",
+                count as f64 / width as f64,
+                worst as f64 / (rows * MOST) as f64
+            );
+            assert!(
+                worst <= rows * MOST,
+                "{keccak_rnd:?} {registers:?}: a group of several tables can hold {worst} \
+                 fractions, more than one table alone ({MOST}·2^27): {name} {count}/{width}"
+            );
+            assert!(
+                tables.iter().all(|(_, _, n)| *n <= MOST),
+                "{keccak_rnd:?} {registers:?}: an AIR over {MOST}"
+            );
+        }
+    }
+    let floor = {
+        let support = block_whir::BLOCK_MAX_TABLES as f64 * rows as f64 * MOST as f64;
+        let field_log2 = 3.0 * (0xFFFF_FFFF_0000_0001u64 as f64).log2();
+        field_log2 - (218.0 * (support - 1.0)).log2()
+    };
+    assert_eq!(format!("{floor:.3}"), "130.836");
+}
+
+/// ★ The compiled zerocheck program of every VM and recursion AIR is the
+/// unsimplified walk: `program(betas, w)` and `program_lean(betas, w)`
+/// (both through `Builder::finish`, which simplifies) against
+/// `values[w] · combine(betas, values[..w])` (`IrShape::run`, which does not),
+/// at random betas and factor values. A rewrite that changes a program's
+/// value changes prover and verifier together, so no round trip sees it.
+#[test]
+fn every_air_program_is_its_unsimplified_walk() {
+    use stark::multilinear_air::beta_powers;
+    use stark::multilinear_table::weight_slots;
+    type EE = FieldElement<E>;
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut ext = || {
+        EE::new([
+            FieldElement::from(next()),
+            FieldElement::from(next()),
+            FieldElement::from(next()),
+        ])
+    };
+    let opts = ProofOptions::default_test_options();
+    let pinned = BlockFormat::pinned();
+    let mut sets: Vec<(String, crate::VmAirs)> = Vec::new();
+    for keccak_rnd in [pinned.keccak_rnd, BlockFormat::DEFAULT.keccak_rnd] {
+        for registers in [
+            pinned.registers,
+            crate::tables::register::RegisterFormat::Tokens32,
+        ] {
+            let (airs, _) = census_air_set_with(registers, keccak_rnd);
+            sets.push((format!("{keccak_rnd:?}/{registers:?}"), airs));
+        }
+    }
+    let lfm = crate::lfm::wlfm::whir_lfm_airs(&opts);
+    let lean_shape = crate::lfm::b3l_tables::B3lShape {
+        rounds: vec![1 << 4],
+        heads: vec![1 << 4],
+        muxes: vec![1 << 4],
+        caps: vec![1 << 4],
+        cap_reads: vec![1 << 4],
+    };
+    let lean = crate::lfm::b3l_tables::B3lAirs::new(&lean_shape, &opts);
+    type DynAir<'a> = &'a dyn stark::traits::AIR<
+        Field = crate::tables::types::GoldilocksField,
+        FieldExtension = E,
+        PublicInputs = (),
+    >;
+    let mut every: Vec<(String, DynAir<'_>)> = Vec::new();
+    for (label, airs) in &sets {
+        every.extend(
+            airs.air_refs()
+                .into_iter()
+                .map(|air| (format!("{label} {}", air.name()), air)),
+        );
+    }
+    every.extend(
+        lfm.air_refs()
+            .into_iter()
+            .map(|a| (a.name().to_string(), a)),
+    );
+    every.extend(lean.refs().into_iter().map(|a| (a.name().to_string(), a)));
+    let mut checked = 0;
+    for (label, air) in &every {
+        let layout = crate::multilinear_prove::layout_of(*air, air.trace_layout().0, 4)
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let shape = layout.shape();
+        if shape.num_roots() == 0 {
+            continue;
+        }
+        let (weight, _) = weight_slots(layout.kinds().len());
+        for _ in 0..3 {
+            let betas = beta_powers(&ext(), shape.num_roots());
+            let values: Vec<EE> = (0..=weight).map(|_| ext()).collect();
+            let walk = &values[weight] * shape.combine(&betas, &values[..weight]);
+            let mut scratch = Vec::new();
+            for (form, program) in [
+                ("program", shape.program(&betas, weight)),
+                ("program_lean", shape.program_lean(&betas, weight)),
+            ] {
+                let program = program.unwrap_or_else(|e| panic!("{label} {form}: {e:?}"));
+                assert_eq!(program.eval(&values, &mut scratch), walk, "{label} {form}");
+            }
+        }
+        checked += 1;
+    }
+    println!("program against walk: {checked} AIRs of {}", every.len());
+    assert!(checked >= 40, "{checked} AIRs with constraints");
 }
 
 /// ★ Every `Ecall` receiver of the word format's AIR set (one table of every
