@@ -1,7 +1,7 @@
 //! LFM trace generation: instruction column group (preprocessed, leading)
 //! plus value columns from the executor's records. Aux/LogUp columns are
 //! entirely framework-built; heights equal each group's padded height, so the
-//! prover's preprocessed-subset recommit matches the registry root exactly.
+//! prover's preprocessed prefix is the verifier's derived columns exactly.
 
 use stark::trace::TraceTable;
 

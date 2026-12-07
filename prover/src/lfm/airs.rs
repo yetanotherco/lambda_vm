@@ -1,11 +1,11 @@
 //! `LfmAirs` — the machine's fixed chip AIR set, a sibling of `VmAirs`.
 //!
-//! The chip set never varies; only heights do (per program). Programs are
-//! supplied preprocessed roots (resolved from `LFM_REGISTRY` at verify time),
-//! so constructing the verify-side AIR set costs nothing — there is no keygen
-//! in this framework. Proved and verified by the same generic
-//! `multi_prove` / `multi_verify_views` machinery as the RV64 VM; **zero
-//! `VmAirs` edits** — the sibling-AIR-set property, preserved deliberately.
+//! The chip set never varies; only heights do (per program). A program's
+//! preprocessed columns are the verifier's own, derived from the program
+//! (`SOUNDNESS.md` §1), so constructing the verify-side AIR set costs nothing:
+//! there is no keygen in this framework. Proved and verified as a small block
+//! (`wlfm.rs`); **zero `VmAirs` edits** — the sibling-AIR-set property,
+//! preserved deliberately.
 
 use stark::config::Commitment;
 use stark::constraints::builder::{ConstraintSet, EmptyConstraints};

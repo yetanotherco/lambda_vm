@@ -1,9 +1,8 @@
-//! The registry-admission validator — release-mode, always on.
+//! The admission validator — release-mode, always on.
 //!
-//! A program digest enters the `LFM_REGISTRY` only after this passes. The
-//! AIR checks per-op algebra and bus balance; the *registrar* vouches for the
-//! structural well-formedness below, and this validator is what makes that
-//! vouching real (the reference machine checks less, and only in dev builds).
+//! The AIR checks per-op algebra and bus balance; this validator vouches for
+//! the structural well-formedness below (`SOUNDNESS.md` §2; the reference
+//! machine checks less, and only in dev builds).
 //! Together: uniqueness + acyclicity + bounded multiplicities + balance ⇒
 //! every read observes the unique written value.
 //!
@@ -15,9 +14,8 @@
 //! groups are what the AIR sees, and the two are joined by nothing but the
 //! emitter.
 //!
-//! The compiler's invariant panics are tripwires; this validator is the gate;
-//! the registry is the record. There is no off-switch, and there must never
-//! be one.
+//! The compiler's invariant panics are tripwires; this validator is the gate.
+//! There is no off-switch, and there must never be one.
 
 use std::collections::HashMap;
 

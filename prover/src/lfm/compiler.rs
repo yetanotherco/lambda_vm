@@ -2,17 +2,15 @@
 //!
 //! Pass 1 backfills static multiplicities from the builder's read counters,
 //! guarded by the two invariant panics (tripwires — the release-mode
-//! admission validator is the gate, the registry is the record):
+//! admission validator is the gate):
 //!   - **panic #1**: an address assigned twice (write-once violated in the
 //!     builder itself);
 //!   - **panic #2**: the read-count map is not drained after backfill (a
 //!     read of an address no instruction writes).
 //!
 //! Pass 2 emits the per-chip **instruction column groups** — the preprocessed
-//! matrices whose Merkle roots become the program's identity. Layouts live in
-//! [`super::layout`]; group commitment (interpolate → LDE → Merkle) is wired
-//! at registry-build time (Milestone B) through the same pipeline the static
-//! tables use.
+//! matrices the verifier derives from the program (`SOUNDNESS.md` §1). Layouts
+//! live in [`super::layout`].
 
 use crate::tables::types::FE;
 
