@@ -22,6 +22,8 @@ pub mod types;
 pub mod gpack;
 pub(crate) mod gpack_seeds;
 
+#[cfg(test)]
+mod air_index_sweep_tests;
 pub mod arith256;
 pub mod arith256_div;
 pub mod arith256_wide;

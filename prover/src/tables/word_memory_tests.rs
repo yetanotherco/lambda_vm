@@ -3554,7 +3554,7 @@ fn zero_counts() -> crate::TableCounts {
 
 /// Counts the word-format frames take: one table of every family that is
 /// not retired (LOAD, STORE, MEMW, MEMW_A and the retired chips at 0).
-fn words_counts() -> crate::TableCounts {
+pub(super) fn words_counts() -> crate::TableCounts {
     crate::TableCounts {
         cpu: 1,
         lt: 1,
@@ -3600,7 +3600,7 @@ pub(super) const CPU_WORD_TABLES: [u64; 7] = [1, 1, 1, 1, 1, 1, 0];
 /// [`frame_of`] with the word format's chip refusal taken out: the census
 /// reads every table a word-format set can hold, the chips' and MEMW_W's
 /// included.
-fn frame_with_chips(
+pub(super) fn frame_with_chips(
     statement: &block_whir::OwnedBlockStatement,
     format: &block_whir::BlockFormat,
 ) -> Result<block_whir::BlockFrame, crate::Error> {
@@ -3709,7 +3709,7 @@ pub(super) fn frame_of(
 /// Every call kind whose table has landed in this build (under the control
 /// mutant `CALL_TABLES_UNCHECKED`, every kind), one table each, in
 /// increasing order of id: the call tables the census frame states.
-fn landed_calls() -> Vec<(CallTable, usize)> {
+pub(super) fn landed_calls() -> Vec<(CallTable, usize)> {
     CallTable::ALL
         .into_iter()
         .filter(|&kind| crate::call_tables::caps_of(kind).is_some())
