@@ -266,14 +266,8 @@ These groups run automatically on a rented GPU in the merge queue via
 
 ## Benchmarking & Profiling
 
-You can create a flamegraph for proof generation using the following target:
-
-```sh
-make flamegraph-prover
-```
-
-This profiles the synthetic `fibonacci_multi_column` example in `crypto/stark`.
-To profile a RISC-V ELF through the CLI, use the profiling scripts.
+To profile proof generation for a RISC-V ELF through the CLI, use the profiling
+scripts.
 
 ```sh
 scripts/profiling/flamegraphs.sh program.elf
