@@ -63,9 +63,9 @@ For committed fixtures, prefer `make regen-ethrex-fixtures` from the repo root;
 it regenerates the standard fixtures and refreshes
 `executor/tests/README.md` checksums.
 
-> Note: bigger blocks cost ~4M cycles per transfer (software ecrecover
-> dominates), so they execute fine but may be too heavy to *prove* on a typical
-> machine — e.g. 10 transfers ≈ 42M cycles.
+> Note: bigger blocks cost more cycles per transfer (a 20-transfer `distinct`
+> block is about 8.7M cycles; see `tooling/ethrex-block-converter/README.md`), so
+> they execute fine but may be too heavy to *prove* on a typical machine.
 
 ## Details
 - Transactions are plain ETH transfers. In `same`/`recipients` mode they are

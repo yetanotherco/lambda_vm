@@ -1,0 +1,48 @@
+[test-groups.cuda]
+max-threads = 8
+
+[profile.cuda]
+test-threads = 8
+
+[profile.cuda.junit]
+path = "junit.xml"
+
+# A heavy test claims every runner slot. The first four filter entries cover
+# block and level proofs that reached 3.6–4.8 GiB on a single RTX 5090. Earlier GPU gates also marked
+# the remaining cases as large. The production-posture target runs serially.
+# Run the exclusive cases first so they can claim all slots without draining
+# the worker pool in the middle of the suite.
+[[profile.cuda.overrides]]
+filter = '''
+package(=lambda-vm-prover) & (
+    test(~tests::regs_inrow_tests::in_row_forgeries_are_refused_by_the_block_verifier::)
+    | test(~tests::lean_stream_block_tests::the_lean_stream_proves_the_same_block::)
+    | test(~tests::lean_stream_block_tests::the_lean_stream_with_the_other_host_levers_proves_the_same_block::)
+    | test(=lfm::levels_tests::the_pinned_blake3_base_and_both_levels_verify_at_test_security)
+    | test(/::the_real_blocks_words_decode_to_the_walks_rows$/)
+    | test(/::a_batched_block_leaf_refuses_a_tampered_witness$/)
+    | test(=tests::block_cut_padding_tests::a_block_one_table_short_of_the_real_rows_is_refused_on_the_bus)
+    | test(/::(block_whir_on_a_real_block|a_block_at_the_pinned_format_short_of_real_tables_is_refused_on_the_bus)$/)
+)
+'''
+threads-required = "num-test-threads"
+priority = 100
+
+[[profile.cuda.overrides]]
+filter = "all()"
+test-group = "cuda"
+
+# CPU-only level proving: on a build without `cuda` this test holds 85–97 GiB of host memory (both levels
+# commit on the host), against about 43 GiB on a card. It runs alone, claiming every slot.
+[[profile.default.overrides]]
+filter = 'package(=lambda-vm-prover) & test(=lfm::levels_tests::the_blake3_levels_driver_proves_a_small_block)'
+threads-required = "num-test-threads"
+priority = 100
+
+# GitHub CI's prover shards (`--profile ci`): a test still running after 60 s is reported as slow, and one past
+# 120 s is killed and fails by name. The fix is to shrink it or list it in .config/ci-slow-tests.txt, so one new slow
+# test cannot stretch a shard past its job timeout.
+[profile.ci]
+slow-timeout = { period = "60s", terminate-after = 2 }
+# Run every test in the shard even after a failure, so one CI run lists them all.
+fail-fast = false

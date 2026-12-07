@@ -16,8 +16,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 // Two properties of the recorded data are easy to misread:
 //
 //  - Spans are ALSO opened on worker threads, not only on the main thread —
-//    the per table drivers in `multi_prove` (`*_table` labels) and the
-//    per stage workers in `continuation.rs`. `SPAN_DEPTH` is thread local and
+//    the per table drivers in `multi_prove` (`*_table` labels) and any other
+//    worker thread. `SPAN_DEPTH` is thread local and
 //    a fresh thread starts at 0, so those records carry depth 0 and their
 //    siblings overlap in wall time. Read them as per instance wall time.
 //  - `scripts/profiling/phase_table.py` SUMS spans that share a label, so a
@@ -61,8 +61,8 @@ pub struct SpanGuard {
 }
 
 /// Label of the span that brackets an `nsys --capture-range=cudaProfilerApi`
-/// session, from `LAMBDA_VM_NSYS_CAPTURE_SPAN` (e.g. `rounds_2to4`, or
-/// `epoch_prove` to capture one epoch of a continuations run). None = never.
+/// session, from `LAMBDA_VM_NSYS_CAPTURE_SPAN` (e.g. `rounds_2to4`).
+/// None = never.
 #[cfg(feature = "nvtx")]
 fn capture_span_label() -> Option<&'static str> {
     static LABEL: OnceLock<Option<String>> = OnceLock::new();
@@ -71,9 +71,9 @@ fn capture_span_label() -> Option<&'static str> {
         .as_deref()
 }
 
-/// NVTX-only range with a runtime-formatted name (e.g. `epoch[i=3]`), for
+/// NVTX-only range with a runtime-formatted name (e.g. `group[i=3]`), for
 /// callers that need per-instance identity on Nsight timelines. Instruments
-/// spans require `'static` labels, so repeated phases (continuation epochs)
+/// spans require `'static` labels, so repeated phases
 /// are told apart by instance order in the JSON timeline and by one of these
 /// ranges in nsys. The closure only runs when a profiler-visible NVTX
 /// library is loaded.

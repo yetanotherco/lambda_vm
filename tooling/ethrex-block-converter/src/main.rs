@@ -151,16 +151,10 @@ mod tests {
     /// check, so any divergence from consensus fails here — on the host, with no
     /// RV64 toolchain and no proving run.
     ///
-    /// It does NOT screen KZG: this crate's graph links `c-kzg` (via
-    /// `ethrex-config` → `ethrex-p2p`, see Cargo.toml), so point evaluation
-    /// (0x0a) resolves to a working implementation here while the guest has none.
-    /// A block calling 0x0a would pass this test.
-    ///
-    /// `test_ethrex_real_block_native` in `tooling/ethrex-tests` is what covers
-    /// 0x0a, and `no_kzg_backend_linked` there keeps it covered. That split is
-    /// sufficient rather than a workaround: KZG is the only precompile in
-    /// `ethrex-crypto` whose *availability* is feature-gated — the other gates
-    /// swap between two working implementations.
+    /// Point evaluation (0x0a) runs through the provider's own software KZG here,
+    /// as in the guest (the provider overrides `verify_kzg_proof`; this crate's
+    /// graph also links `c-kzg`, via `ethrex-config` → `ethrex-p2p`, which the
+    /// override leaves unused).
     #[test]
     fn real_block_executes_under_guest_crypto() {
         use ethrex_guest_program::l1::execution_program;

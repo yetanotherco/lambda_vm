@@ -11,7 +11,7 @@
 //! tree-measured degree does not EXCEED its declared `meta.degree`.
 
 use math::field::element::FieldElement;
-use stark::constraint_ir::eval_program_base;
+use stark::constraint_ir::eval_program_base_roots;
 use stark::constraints::builder::{
     CaptureBuilder, ConstraintSet, ProverEvalFolder, RootKind, VerifierEvalFolder,
     num_base_from_meta,
@@ -125,10 +125,11 @@ where
         }
 
         // --- capture → flatten → interpret == ProverEvalFolder (base) ---
-        for (i, expected) in base_out.iter().enumerate() {
+        let interpreted = eval_program_base_roots(&prog, &row);
+        assert_eq!(interpreted.len(), base_out.len(), "[{label}] root count");
+        for (i, (actual, expected)) in interpreted.iter().zip(&base_out).enumerate() {
             assert_eq!(
-                &eval_program_base(&prog, i, &row),
-                expected,
+                actual, expected,
                 "[{label}] interpreter mismatch, constraint {i}, trial {trial}"
             );
         }
@@ -192,30 +193,16 @@ mod mul {
 }
 
 // =============================================================================
-// load.rs
+// ecrec.rs
 // =============================================================================
 
-mod load {
+mod ecrec {
     use super::*;
-    use crate::tables::load::{LoadConstraints, cols};
+    use crate::tables::ecrec::{EcrecConstraints, cols};
 
     #[test]
-    fn load_constraint_set_folder_capture_agree() {
-        check_set("load", &LoadConstraints, cols::NUM_COLUMNS);
-    }
-}
-
-// =============================================================================
-// ecsm.rs
-// =============================================================================
-
-mod ecsm {
-    use super::*;
-    use crate::tables::ecsm::{EcsmConstraints, cols};
-
-    #[test]
-    fn ecsm_constraint_set_folder_capture_agree() {
-        check_set("ecsm", &EcsmConstraints, cols::NUM_COLUMNS);
+    fn ecrec_constraint_set_folder_capture_agree() {
+        check_set("ecrec", &EcrecConstraints, cols::NUM_COLUMNS);
     }
 }
 
@@ -230,5 +217,15 @@ mod ecdas {
     #[test]
     fn ecdas_constraint_set_folder_capture_agree() {
         check_set("ecdas", &EcdasConstraints, cols::NUM_COLUMNS);
+    }
+
+    #[test]
+    fn ecdas_halves_constraint_set_folder_capture_agree() {
+        use crate::tables::ecdas::{EcdasHalvesConstraints, halves_cols};
+        check_set(
+            "ecdas halves",
+            &EcdasHalvesConstraints,
+            halves_cols::NUM_COLUMNS,
+        );
     }
 }

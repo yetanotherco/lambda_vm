@@ -1,22 +1,10 @@
-//! The `ConstraintBuilder` single-body constraint front-end.
+//! One [`ConstraintBuilder`] body serves three consumers. [`ProverEvalFolder`]
+//! evaluates trace rows over the base field. [`VerifierEvalFolder`] evaluates
+//! at the extension-field OOD point. [`CaptureBuilder`] records the same
+//! algebra in a [`ConstraintProgram`] and measures degrees at setup.
 //!
-//! One constraint body, written once against [`ConstraintBuilder`], is
-//! interpreted three ways depending on the implementation it runs over:
-//! - [`ProverEvalFolder`]: `Expr = FieldElement<F>` — compiled per-row prover
-//!   evaluation (the CPU hot path).
-//! - [`VerifierEvalFolder`]: `Expr = FieldElement<E>` — the same body at the
-//!   OOD point (and, monomorphized into the guest binary, the recursion path;
-//!   no capture, no hashing, no interpretation in-circuit).
-//! - [`CaptureBuilder`]: `Expr` = an owned expression tree — one setup-time run
-//!   that flattens into the flat [`ConstraintProgram`] IR for the CPU
-//!   interpreter and the GPU, measuring constraint degrees along the way.
-//!
-//! A table's constraints are packaged as a [`ConstraintSet`]: idx-ordered
-//! [`ConstraintMeta`] (plain data: kind, declared degree, zerofier shape) plus
-//! THE single `eval` body that emits every constraint.
-//!
-//! Fixed packing-shift constants (`2^8`/`2^16`/`2^24`) have no dedicated leaf:
-//! bodies lower them through `const_base`, like any other structural constant.
+//! A [`ConstraintSet`] pairs that body with index-ordered [`ConstraintMeta`].
+//! The kind and row domain determine how each root enters the quotient.
 
 use std::marker::PhantomData;
 use std::ops::{Add, Mul, Neg, Sub};
@@ -199,7 +187,7 @@ impl RowDomain {
 /// [`num_base_from_meta`]. Degree is intentionally absent: only the per-table
 /// max is consumed (by `composition_poly_degree_bound`), declared once via
 /// [`ConstraintSet::max_degree`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConstraintMeta {
     pub constraint_idx: usize,
     /// Base | Ext; Base entries MUST be a prefix.
@@ -266,13 +254,9 @@ pub trait ConstraintSet<F: IsField, E: IsField>: Send + Sync {
     /// The single constraint body: emits every constraint exactly once.
     fn eval<B: ConstraintBuilder<F, E>>(&self, b: &mut B);
 
-    /// The maximum multivariate degree over this set's base constraints — the
-    /// only degree info the proof consumes (via `composition_poly_degree_bound`,
-    /// which takes the per-table max). Declared once here instead of per
-    /// constraint; default 2 covers most tables, override to 3 for the few that
-    /// have a degree-3 constraint. Hand-declared, never auto-measured (that
-    /// would change the composition bound); the capture path asserts every
-    /// constraint's measured degree is `<=` this.
+    /// Declared degree bound for base constraints. The composition bound uses
+    /// the table maximum. Capture checks each measured degree against the
+    /// declaration so an underestimated degree cannot silently size the quotient.
     fn max_degree(&self) -> usize {
         2
     }
@@ -285,6 +269,121 @@ pub trait ConstraintSet<F: IsField, E: IsField>: Send + Sync {
         self.eval(&mut mb);
         mb.into_meta()
     }
+}
+
+/// Why an emitted index set can be wrong in a way nothing else catches.
+///
+/// [`EmitTracker`]'s duplicate assert is `#[cfg(debug_assertions)]`, and this
+/// workspace declares no `[profile.release]` override — so under the house
+/// convention of `cargo test --release` it is a no-op and a second
+/// `emit_base(idx, …)` silently overwrites the first. Constraint *counts* do not
+/// notice: a body that emits one index twice and another never still fills
+/// `0..N` slots, so `NUM_CONSTRAINTS`, any hand-written predicted-count test,
+/// and `assert_complete` all still pass while a constraint has been deleted.
+///
+/// This is the check that does notice, and it runs wherever it is called
+/// from — no `cfg`. It returns rather than panics so a caller on a proving or
+/// verifying path can decide; the tests call it and assert.
+///
+/// `meta` is what [`ConstraintSet::meta`] returns: one entry per `emit_*` call,
+/// idx-sorted, duplicates included.
+pub fn check_dense_index_set(
+    meta: &[ConstraintMeta],
+    num_constraints: usize,
+) -> Result<(), String> {
+    if meta.len() != num_constraints {
+        return Err(format!(
+            "emitted {} constraints, declared {num_constraints}",
+            meta.len()
+        ));
+    }
+    // `meta` arrives idx-sorted, so a repeat is an equal neighbour and a gap is
+    // a jump. Reporting both by name beats reporting "not dense".
+    let mut duplicates = Vec::new();
+    let mut missing = Vec::new();
+    let mut expected = 0usize;
+    let mut prev: Option<usize> = None;
+    for m in meta {
+        if prev == Some(m.constraint_idx) {
+            duplicates.push(m.constraint_idx);
+            continue;
+        }
+        prev = Some(m.constraint_idx);
+        while expected < m.constraint_idx {
+            missing.push(expected);
+            expected += 1;
+        }
+        if m.constraint_idx == expected {
+            expected += 1;
+        }
+    }
+    while expected < num_constraints {
+        missing.push(expected);
+        expected += 1;
+    }
+    if duplicates.is_empty() && missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "emitted index set is not exactly 0..{num_constraints}: \
+         emitted twice {duplicates:?}, never emitted {missing:?}"
+    ))
+}
+
+/// What a layout requires of a captured program and its AIR's metadata
+/// before it pairs them, checked wherever it is called from (no `cfg`):
+///
+/// - `meta` is dense and idx-ordered, `meta[i].constraint_idx == i`, so every
+///   index of `0..meta.len()` was emitted exactly once ([`check_dense_index_set`]
+///   names the repeats and the gaps);
+/// - its `RootKind::Base` entries are exactly the first `program.num_base`
+///   (a table's own constraints are base-field, the LogUp ones follow);
+/// - the program has a root for every index, and its capture saw each index
+///   emitted exactly once ([`ConstraintProgram::emit_faults`]: an index never
+///   emitted is left at the zero node, and [`IrBuilder::emit`] refuses a
+///   second write);
+/// - every base root is a base-field node.
+///
+/// The layout pairs `meta[i]` with `program.roots[i]` by position, so a body
+/// that broke any of these would have a constraint enforced by nothing, or
+/// over another constraint's rows, with prover and verifier agreeing.
+pub fn check_captured_constraints<F: IsField, E: IsField>(
+    program: &ConstraintProgram<F, E>,
+    meta: &[ConstraintMeta],
+) -> Result<(), String> {
+    let n = meta.len();
+    let num_base = program.num_base;
+    if num_base > n {
+        return Err(format!("{num_base} base constraints and {n} in all"));
+    }
+    if meta.iter().enumerate().any(|(i, m)| m.constraint_idx != i) {
+        check_dense_index_set(meta, n)?;
+        return Err("constraint meta is not idx-ordered".to_string());
+    }
+    if let Some(i) = (0..n).find(|&i| (meta[i].kind == RootKind::Base) != (i < num_base)) {
+        return Err(format!(
+            "constraint {i} is {:?} with {num_base} base constraints first",
+            meta[i].kind
+        ));
+    }
+    if program.roots.len() != n {
+        return Err(format!(
+            "the program has {} roots for {n} constraints",
+            program.roots.len()
+        ));
+    }
+    if !program.emit_faults.is_empty() {
+        return Err(format!(
+            "the capture emitted constraints {:?} other than once",
+            program.emit_faults
+        ));
+    }
+    for (i, &root) in program.roots[..num_base].iter().enumerate() {
+        if program.dims.get(root as usize) != Some(&Dim::Base) {
+            return Err(format!("constraint {i}'s root is not a base-field node"));
+        }
+    }
+    Ok(())
 }
 
 /// A [`ConstraintSet`] with no transition constraints — for tables whose

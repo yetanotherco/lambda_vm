@@ -14,6 +14,11 @@ const ET_EXEC: u16 = 2;
 const PT_LOAD: u32 = 1;
 const PF_X: u32 = 0x1;
 const MAX_PROGRAM_HEADERS: usize = 256;
+/// The most memory a program's PT_LOAD segments ask for, summed over them
+/// (`p_memsz`): 256 MiB, about 100 times the largest guest's (ethrex asks for
+/// 2.4 MiB), where a few crafted header bytes could otherwise make the loader
+/// build a word for each of terabytes.
+pub const MAX_LOADED_BYTES: u64 = 1 << 28;
 const EXECUTABLE_HEADER_SIZE: usize = 64; // 64-bit ELF header is 64 bytes
 const PROGRAM_HEADER_SIZE: usize = 56; // 64-bit program header is 56 bytes
 const ELF_64_BIT: u8 = 2;
@@ -86,21 +91,23 @@ impl ElfProgram {
     }
 
     fn parse_phdrs(input: &[u8], ehdr: &ExecutableHeader) -> Result<Vec<ProgramHeader>, ElfError> {
-        let mut phdrs = Vec::new();
-        let phoff = ehdr.e_phoff as usize;
+        let phoff = usize::try_from(ehdr.e_phoff).map_err(|_| ElfError::InvalidOffset)?;
         let phentsize = ehdr.e_phentsize as usize;
         let phnum = ehdr.e_phnum as usize;
+        if phnum > MAX_PROGRAM_HEADERS {
+            return Err(ElfError::TooManyProgramHeaders);
+        }
+        let mut phdrs = Vec::with_capacity(phnum);
         for i in 0..phnum {
             let offset = phoff
                 .checked_add(i.checked_mul(phentsize).ok_or(ElfError::InvalidProgram)?)
                 .ok_or(ElfError::InvalidProgram)?;
-            let phdr = ProgramHeader::parse(
-                &input[offset
-                    ..offset
-                        .checked_add(phentsize)
-                        .ok_or(ElfError::InvalidProgram)?],
-            )?;
-            phdrs.push(phdr);
+            let end = offset
+                .checked_add(phentsize)
+                .ok_or(ElfError::InvalidProgram)?;
+            // A header table past the end of the file is refused, not read.
+            let header = input.get(offset..end).ok_or(ElfError::InvalidOffset)?;
+            phdrs.push(ProgramHeader::parse(header)?);
         }
         Ok(phdrs)
     }
@@ -266,6 +273,12 @@ pub enum ElfError {
     ProgramHeaderSize,
     #[error("Invalid program")]
     InvalidProgram,
+    #[error("PT_LOAD segments ask for more than {MAX_LOADED_BYTES} bytes of memory in all")]
+    SegmentsTooLarge,
+    #[error("An executable segment holds address 0, the halted state's pc")]
+    ExecutableSegmentAtZero,
+    #[error("Two PT_LOAD segments overlap")]
+    OverlappingSegments,
 }
 
 impl Elf {
@@ -278,36 +291,49 @@ impl Elf {
             return Err(ElfError::NotExecutable);
         }
         let entry_point: u64 = elf_program.ehdr.e_entry;
-        if !entry_point.is_multiple_of(WORD_SIZE) {
+        // Entry 0 is the halted state: such a program would end before its
+        // first instruction, without the halt call.
+        if !entry_point.is_multiple_of(WORD_SIZE) || entry_point == 0 {
             return Err(ElfError::InvalidEntryPoint);
         }
         let phdrs = elf_program.phdrs;
-        if phdrs.len() > MAX_PROGRAM_HEADERS {
-            return Err(ElfError::TooManyProgramHeaders);
+        let loads = || {
+            phdrs
+                .iter()
+                .filter(|program_header| program_header.p_type == PT_LOAD)
+        };
+        // Every segment's file bytes in the file, and the memory the segments
+        // ask for bounded before any is built: a few header bytes can ask for
+        // gigabytes of zeros (p_memsz) or reread the same file bytes in up to
+        // MAX_PROGRAM_HEADERS segments.
+        let mut loaded: u64 = 0;
+        for program_header in loads() {
+            let file_end = program_header
+                .p_offset
+                .checked_add(program_header.p_filesz)
+                .ok_or(ElfError::InvalidOffset)?;
+            if file_end > input.len() as u64 {
+                return Err(ElfError::InvalidOffset);
+            }
+            if program_header.p_filesz > program_header.p_memsz {
+                return Err(ElfError::InvalidProgram);
+            }
+            loaded = loaded
+                .checked_add(program_header.p_memsz)
+                .filter(|&total| total <= MAX_LOADED_BYTES)
+                .ok_or(ElfError::SegmentsTooLarge)?;
         }
         // Build segments from PT_LOAD headers
         let mut segments: Vec<Segment> = Vec::new();
-        for program_header in phdrs
-            .iter()
-            .filter(|program_header| program_header.p_type == PT_LOAD)
-        {
+        for program_header in loads() {
             if !program_header.p_vaddr.is_multiple_of(WORD_SIZE) {
                 return Err(ElfError::UnalignedVAddr);
             }
-            // Reject any loadable segment that reaches at or above `PRIVATE_INPUT_START_INDEX`
-            // — the base of the reserved high-memory private-input area. Genesis for pages in
-            // that area is prover-committed and NOT recomputed from the ELF (so private input
-            // stays private); ELF data placed there would have an unbound, prover-forgeable
-            // genesis. The verifier can classify any page from the base up to the maximum
-            // private-input page count as private — a span that slightly exceeds
-            // `MAX_PRIVATE_INPUT_SIZE` because the length prefix pushes an honest max-size
-            // input onto one more page (the page-count bound is that tight span, with no
-            // extra slack), so we reserve the whole high area rather than exactly
-            // `[base, base+MAX)`. Nothing legitimate loads
-            // here: ELF code/data live at low addresses, and the stack (`STACK_TOP`) and
-            // private input are runtime regions written outside `load_program`, so this does
-            // not affect them. Turns "the private-input area holds only private input" from a
-            // convention into an enforced invariant.
+            // Reject ELF segments that reach the reserved private-input region. The verifier
+            // recomputes ELF-backed genesis, but the prover commits private pages to hide
+            // their contents. Placing ELF bytes there would leave their genesis unbound.
+            // Reserve the whole high region, including the extra page a length prefix can
+            // require at the maximum input size.
             if program_header.p_memsz > 0 {
                 use crate::vm::memory::PRIVATE_INPUT_START_INDEX;
                 // `checked_add` (not saturating): an overflowing `p_vaddr + p_memsz` is a
@@ -329,11 +355,9 @@ impl Elf {
                     let len = remaining.min(WORD_SIZE);
                     let mut word = 0u32;
                     for j in 0..len {
-                        // `checked_add` (not plain `+`): `p_offset` is an unbounded file
-                        // offset, so `p_offset + i + j` could overflow — which would panic in
-                        // debug and silently wrap in release. In practice the monotonic
-                        // bounds check (`input.get` below) fires first, but don't rely on
-                        // evaluation order: reject an overflow explicitly.
+                        // The untrusted file offset can overflow when incremented. Reject it
+                        // explicitly before the bounds check so a wrapped offset cannot read other
+                        // bytes.
                         let offset = program_header
                             .p_offset
                             .checked_add(i)
@@ -353,15 +377,32 @@ impl Elf {
                 values.push(word);
             }
             if !values.is_empty() {
+                let is_executable = (program_header.p_flags & PF_X) != 0;
+                // pc 0 is the executor's halted state and has no rule in the
+                // AIR: no instruction may sit there, so a jump to 0 has no
+                // DECODE row. A segment's span cannot wrap (checked above), so
+                // it holds address 0 exactly when it starts there.
+                if is_executable && program_header.p_vaddr == 0 {
+                    return Err(ElfError::ExecutableSegmentAtZero);
+                }
                 segments.push(Segment {
                     base_addr: program_header.p_vaddr,
                     values,
-                    is_executable: (program_header.p_flags & PF_X) != 0,
+                    is_executable,
                 });
             }
         }
         // Sort segments by base address for efficient binary search
         segments.sort_by_key(|s| s.base_addr);
+        // Disjoint segments: the executor binary-searches them as disjoint and
+        // DECODE keeps the later segment's word, so an overlap would give the
+        // two different programs. Each segment ends below the private-input
+        // region plus a word (checked above), so the end does not overflow.
+        if segments.windows(2).any(|pair| {
+            pair[0].base_addr + WORD_SIZE * pair[0].values.len() as u64 > pair[1].base_addr
+        }) {
+            return Err(ElfError::OverlappingSegments);
+        }
         Ok(Self {
             entry_point,
             data: segments,
@@ -611,11 +652,9 @@ impl SymbolTable {
         }
     }
 
-    /// Like [`Self::lookup`], but also returns the exclusive upper bound of the
-    /// addresses that resolve to the returned function — its size-end, capped
-    /// at the next symbol's start so overlapping/nested symbols are respected.
-    /// Every address in `[func.address, end)` resolves to `func` via `lookup`,
-    /// so callers can cache the range and skip re-running `lookup` inside it.
+    /// [`Self::lookup`] with the exclusive end of the range that resolves to the
+    /// same symbol. Cap the size-end at the next symbol's start so a caller can
+    /// cache the lookup without overlooking overlapping symbols.
     pub fn lookup_range(&self, address: u64) -> Option<(&FunctionSymbol, u64)> {
         let idx = match self.functions.binary_search_by_key(&address, |f| f.address) {
             Ok(i) => i,
@@ -713,13 +752,6 @@ mod tests {
     }
 
     #[test]
-    fn accepts_segment_ending_exactly_at_region_start() {
-        // seg_end == PRIVATE_INPUT_START_INDEX (exclusive) → no overlap → accepted.
-        let elf = minimal_elf_with_segment(PRIVATE_INPUT_START_INDEX - 4, 4);
-        assert!(Elf::load(&elf).is_ok());
-    }
-
-    #[test]
     fn rejects_segment_at_max_size_boundary() {
         // The `[base, base+MAX)` byte cap ends here, but an honest max-size input (plus its
         // 4-byte length prefix) spills onto this page, so the verifier can classify it private.
@@ -730,6 +762,156 @@ mod tests {
             Elf::load(&minimal_elf_with_segment(boundary, 4)),
             Err(ElfError::SegmentInPrivateInputRegion)
         ));
+    }
+
+    /// An ELF of `segments` PT_LOAD headers `(p_offset, p_filesz, p_memsz)`,
+    /// each at `0x10000`, executable, the file `body` bytes past the headers.
+    fn elf_with_loads(segments: &[(u64, u64, u64)], body: usize) -> Vec<u8> {
+        let mut buf = minimal_elf_with_segment(0x10000, 4);
+        buf.truncate(EXECUTABLE_HEADER_SIZE);
+        buf[56..58].copy_from_slice(&(segments.len() as u16).to_le_bytes()); // e_phnum
+        for &(offset, filesz, memsz) in segments {
+            let mut ph = vec![0u8; PROGRAM_HEADER_SIZE];
+            ph[0..4].copy_from_slice(&PT_LOAD.to_le_bytes());
+            ph[4..8].copy_from_slice(&PF_X.to_le_bytes());
+            ph[8..16].copy_from_slice(&offset.to_le_bytes());
+            ph[16..24].copy_from_slice(&0x10000u64.to_le_bytes());
+            ph[32..40].copy_from_slice(&filesz.to_le_bytes());
+            ph[40..48].copy_from_slice(&memsz.to_le_bytes());
+            buf.extend_from_slice(&ph);
+        }
+        buf.resize(buf.len() + body, 0x13);
+        buf
+    }
+
+    /// ★ A program-header table past the end of the file, or cut short in
+    /// it, is refused, never read (the loader sliced the file at the header
+    /// offset and panicked).
+    #[test]
+    fn a_header_table_outside_the_file_is_refused_not_read() {
+        let mut far = minimal_elf_with_segment(0x10000, 4);
+        far[32..40].copy_from_slice(&0xFFFF_FFFFu64.to_le_bytes()); // e_phoff
+        let cut = minimal_elf_with_segment(0x10000, 4)[..EXECUTABLE_HEADER_SIZE + 20].to_vec();
+        for (name, elf) in [("e_phoff past the file", far), ("cut in the header", cut)] {
+            let loaded = std::panic::catch_unwind(|| Elf::load(&elf).map(|_| ()));
+            assert!(
+                matches!(loaded, Ok(Err(_))),
+                "{name}: {:?}",
+                loaded.map_err(|_| "panicked")
+            );
+        }
+    }
+
+    /// ★ The memory a program's segments ask for is bounded before any is
+    /// built: a 120-byte file asking for ~4 GiB of zeros (the loader built a
+    /// word for each), and 256 segments that each fit the bound alone but not
+    /// together, are refused at once. A segment whose file bytes lie past
+    /// the file, or with more file bytes than memory, is refused too.
+    #[test]
+    fn the_memory_the_segments_ask_for_is_bounded() {
+        let start = std::time::Instant::now();
+        let zeros = minimal_elf_with_segment(0x10000, 0xFE00_0000);
+        assert!(Elf::load(&zeros).is_err(), "~4 GiB of zeros");
+        let quarter = MAX_LOADED_BYTES / 128;
+        let many = elf_with_loads(&[(0, 0, quarter); 256], 0);
+        assert!(
+            Elf::load(&many).is_err(),
+            "256 segments past the bound together"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "refused before building: {:?}",
+            start.elapsed()
+        );
+        // The file's bytes start after the one header.
+        let file = (EXECUTABLE_HEADER_SIZE + PROGRAM_HEADER_SIZE) as u64;
+        let past_file = elf_with_loads(&[(file + 0x1000, 8, 8)], 16);
+        assert!(Elf::load(&past_file).is_err(), "file bytes past the file");
+        let more_file_than_memory = elf_with_loads(&[(file, 8, 4)], 16);
+        assert!(
+            Elf::load(&more_file_than_memory).is_err(),
+            "p_filesz > p_memsz"
+        );
+        let honest = elf_with_loads(&[(file, 8, 16)], 8);
+        let loaded = Elf::load(&honest).expect("an honest segment");
+        assert_eq!(loaded.data[0].values, vec![0x1313_1313, 0x1313_1313, 0, 0]);
+    }
+
+    /// ★ Entry point 0 is the halted state: such a program would end before
+    /// its first instruction, as a success.
+    #[test]
+    fn entry_point_zero_is_refused() {
+        let mut elf = minimal_elf_with_segment(0x10000, 4);
+        elf[24..32].copy_from_slice(&0u64.to_le_bytes());
+        assert!(Elf::load(&elf).is_err());
+    }
+
+    /// An ELF of BSS segments `(p_vaddr, p_memsz, executable)`.
+    fn elf_with_segments_at(segments: &[(u64, u64, bool)]) -> Vec<u8> {
+        let mut buf = minimal_elf_with_segment(0x10000, 4);
+        buf.truncate(EXECUTABLE_HEADER_SIZE);
+        buf[56..58].copy_from_slice(&(segments.len() as u16).to_le_bytes()); // e_phnum
+        for &(vaddr, memsz, executable) in segments {
+            let mut ph = vec![0u8; PROGRAM_HEADER_SIZE];
+            ph[0..4].copy_from_slice(&PT_LOAD.to_le_bytes());
+            ph[4..8].copy_from_slice(&(if executable { PF_X } else { 0 }).to_le_bytes());
+            ph[16..24].copy_from_slice(&vaddr.to_le_bytes());
+            ph[40..48].copy_from_slice(&memsz.to_le_bytes());
+            buf.extend_from_slice(&ph);
+        }
+        buf
+    }
+
+    /// ★ pc 0 is the halted state, with no rule in the AIR: an executable
+    /// segment holding address 0 is refused (the executor and the verifier
+    /// load through here), so no jump to 0 finds an instruction. Data at 0
+    /// is no pc and loads.
+    #[test]
+    fn an_executable_segment_at_address_zero_is_refused() {
+        assert!(matches!(
+            Elf::load(&elf_with_segments_at(&[(0, 8, true)])),
+            Err(ElfError::ExecutableSegmentAtZero)
+        ));
+        assert!(Elf::load(&elf_with_segments_at(&[(0, 8, false)])).is_ok());
+        assert!(Elf::load(&elf_with_segments_at(&[(4, 8, true)])).is_ok());
+    }
+
+    /// ★ Overlapping segments are refused, whatever their flags: the
+    /// executor binary-searches the segments as disjoint and DECODE keeps
+    /// the later one's word. Adjacent segments load, and so does a segment
+    /// whose last word is partly past its size.
+    #[test]
+    fn overlapping_segments_are_refused() {
+        for (name, segments) in [
+            ("one word shared", [(0x10000, 8, true), (0x10004, 8, true)]),
+            ("data over code", [(0x10000, 16, true), (0x10008, 4, false)]),
+            ("same base", [(0x10000, 4, false), (0x10000, 4, false)]),
+            (
+                "a rounded-up word",
+                [(0x10000, 5, true), (0x10004, 4, true)],
+            ),
+        ] {
+            assert!(
+                matches!(
+                    Elf::load(&elf_with_segments_at(&segments)),
+                    Err(ElfError::OverlappingSegments)
+                ),
+                "{name}"
+            );
+        }
+        let adjacent = Elf::load(&elf_with_segments_at(&[
+            (0x10008, 8, false),
+            (0x10000, 5, true),
+        ]))
+        .expect("adjacent segments");
+        assert_eq!(
+            adjacent
+                .data
+                .iter()
+                .map(|s| s.base_addr)
+                .collect::<Vec<_>>(),
+            vec![0x10000, 0x10008]
+        );
     }
 
     #[test]

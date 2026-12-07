@@ -16,8 +16,6 @@
 
 use std::collections::HashMap;
 
-use crypto::fiat_shamir::default_transcript::DefaultTranscript;
-use math::field::element::FieldElement;
 use stark::constraints::builder::EmptyConstraints;
 use stark::lookup::{
     AirWithBuses, AuxiliaryTraceBuildData, BusInteraction, BusValue, LinearTerm, Multiplicity,
@@ -25,14 +23,13 @@ use stark::lookup::{
 };
 use stark::proof::options::ProofOptions;
 use stark::trace::TraceTable;
-use stark::traits::AIR;
-use stark::verifier::{IsStarkVerifier, Verifier};
 
 use crate::tables::branch::{self, BranchOperation, generate_branch_trace};
 use crate::tables::lt::{self, LtOperation};
 use crate::tables::types::{BusId, FE, GoldilocksExtension, GoldilocksField, alu_op};
-use crate::test_utils::{create_branch_air, create_lt_air, multi_prove_ram};
+use crate::test_utils::{create_branch_air, create_lt_air};
 use crate::tests::lt_multiplicity_poc::{Row, honest_row, twin_row};
+use crate::tests::ml_harness::{MlTable, verifies};
 
 type F = GoldilocksField;
 type E = GoldilocksExtension;
@@ -226,14 +223,14 @@ fn prove_and_verify(
     };
     let branch_width = cpu_branch.first().map_or(1, |t| t.len());
 
-    let mut lt_trace = table(lt_rows, lt::cols::NUM_COLUMNS);
-    let mut branch_trace = table(branch_rows, branch::cols::NUM_COLUMNS);
-    let mut cpu_alu_trace = lookup_trace(&sends(cpu_alu), 7);
-    let mut cpu_branch_trace = lookup_trace(&sends(cpu_branch), branch_width);
-    let mut half_trace = lookup_trace(&provider(BusId::IsHalfword), 1);
-    let mut msb_trace = lookup_trace(&provider(BusId::Msb16), 2);
-    let mut bytes_trace = lookup_trace(&provider(BusId::AreBytes), 2);
-    let mut balu_trace = lookup_trace(&provider(BusId::ByteAlu), 4);
+    let lt_trace = table(lt_rows, lt::cols::NUM_COLUMNS);
+    let branch_trace = table(branch_rows, branch::cols::NUM_COLUMNS);
+    let cpu_alu_trace = lookup_trace(&sends(cpu_alu), 7);
+    let cpu_branch_trace = lookup_trace(&sends(cpu_branch), branch_width);
+    let half_trace = lookup_trace(&provider(BusId::IsHalfword), 1);
+    let msb_trace = lookup_trace(&provider(BusId::Msb16), 2);
+    let bytes_trace = lookup_trace(&provider(BusId::AreBytes), 2);
+    let balu_trace = lookup_trace(&provider(BusId::ByteAlu), 4);
 
     let lt_air = create_lt_air(&opts);
     let branch_air = create_branch_air(&opts);
@@ -243,40 +240,16 @@ fn prove_and_verify(
     let msb_air = lookup_air(&opts, BusId::Msb16, 2, false);
     let bytes_air = lookup_air(&opts, BusId::AreBytes, 2, false);
     let balu_air = lookup_air(&opts, BusId::ByteAlu, 4, false);
-
-    let pairs: Vec<(
-        &dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>,
-        _,
-        _,
-    )> = vec![
-        (&cpu_alu_air, &mut cpu_alu_trace, &()),
-        (&cpu_branch_air, &mut cpu_branch_trace, &()),
-        (&lt_air, &mut lt_trace, &()),
-        (&branch_air, &mut branch_trace, &()),
-        (&half_air, &mut half_trace, &()),
-        (&msb_air, &mut msb_trace, &()),
-        (&bytes_air, &mut bytes_trace, &()),
-        (&balu_air, &mut balu_trace, &()),
-    ];
-    let Ok(proof) = multi_prove_ram(pairs, &mut DefaultTranscript::<E>::new(&[])) else {
-        panic!("prover failed: the harness must produce a proof for the verifier to judge");
-    };
-    let airs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> = vec![
-        &cpu_alu_air,
-        &cpu_branch_air,
-        &lt_air,
-        &branch_air,
-        &half_air,
-        &msb_air,
-        &bytes_air,
-        &balu_air,
-    ];
-    Verifier::multi_verify(
-        &airs,
-        &proof,
-        &mut DefaultTranscript::<E>::new(&[]),
-        &FieldElement::zero(),
-    )
+    verifies(&[
+        MlTable::new(&cpu_alu_air, &cpu_alu_trace),
+        MlTable::new(&cpu_branch_air, &cpu_branch_trace),
+        MlTable::new(&lt_air, &lt_trace),
+        MlTable::new(&branch_air, &branch_trace),
+        MlTable::new(&half_air, &half_trace),
+        MlTable::new(&msb_air, &msb_trace),
+        MlTable::new(&bytes_air, &bytes_trace),
+        MlTable::new(&balu_air, &balu_trace),
+    ])
 }
 
 /// LT rows A (forged `5 < 3 = 1`), T (`μ = −1` twin of `2^16 < 0`), D (honest copy of T).
@@ -292,7 +265,6 @@ fn forged_lt_rows() -> (LtOperation, Vec<Row>) {
 }
 
 /// Control: honest LT + honest BRANCH verify, so a rejection below means something.
-#[test]
 fn control_honest_lt_and_branch_verify() {
     let op = LtOperation::new(5, 3, false);
     let (b, _) = branch_carrier();
@@ -306,7 +278,6 @@ fn control_honest_lt_and_branch_verify() {
 }
 
 /// Control: the carrier row alone is rejected (its ARE_BYTES[p−1, 0] has no receiver).
-#[test]
 fn control_branch_carrier_alone_is_rejected() {
     let op = LtOperation::new(5, 3, false);
     let (honest, c) = branch_carrier();
@@ -325,7 +296,6 @@ fn control_branch_carrier_alone_is_rejected() {
 
 /// `5 < 3 = 1` with a real BRANCH carrier must be rejected. FAILS on 2c1335db5:
 /// the carrier's ARE_BYTES[p−1, 0] (+1) cancels T's bound send (−1).
-#[test]
 fn lt_forgery_with_branch_carrier_is_rejected() {
     let (op_a, lt_rows) = forged_lt_rows();
     let (honest, c) = branch_carrier();
@@ -362,7 +332,6 @@ fn branch_reencoded(offset: u64, honest_low1: u64, mu: FE) -> (Row, Row) {
 /// them on the BRANCH bus, and everything else lands in range. Batching the two
 /// byte checks into one `ARE_BYTES[μ, next_pc_low_1]` with multiplicity 1
 /// leaves B and C each with an uncancellable `+1` on an out-of-range tuple.
-#[test]
 fn lt_forgery_with_branch_cycle_is_rejected() {
     let (op_a, lt_rows) = forged_lt_rows();
     let (honest_b, b) = branch_reencoded(0xFF00, 255, -FE::from(2u64));
@@ -389,7 +358,6 @@ fn lt_forgery_with_branch_cycle_is_rejected() {
 /// a count a cheating prover may set to any field element. So every ARE_BYTES send
 /// of a dedup table must have the constant multiplicity 1, and together they must
 /// cover each of its μ columns.
-#[test]
 fn dedup_tables_bound_every_mu_with_constant_are_bytes_sends() {
     use crate::tables::{bytewise, dvrm, mul};
     let tables: [(&str, Vec<BusInteraction>, Vec<usize>); 5] = [
@@ -435,4 +403,17 @@ fn dedup_tables_bound_every_mu_with_constant_are_bytes_sends() {
             );
         }
     }
+}
+
+/// Each control above is accepted and each forgery refused, one case per
+/// test function; a failure names every case that failed.
+#[test]
+fn branch_carrier_poc_cases_hold() {
+    crate::tables::run_cases!(
+        control_honest_lt_and_branch_verify,
+        control_branch_carrier_alone_is_rejected,
+        lt_forgery_with_branch_carrier_is_rejected,
+        lt_forgery_with_branch_cycle_is_rejected,
+        dedup_tables_bound_every_mu_with_constant_are_bytes_sends,
+    );
 }

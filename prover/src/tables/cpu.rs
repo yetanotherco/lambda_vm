@@ -1,7 +1,8 @@
 //! CPU table for the 64-bit VM.
 //!
 //! The CPU table is the central execution table. Following `spec/src/cpu.toml`
-//! it is narrow (37 columns): there are no per-opcode one-hot ALU selectors and
+//! it is narrow (37 columns, 42 with the in-row register slots): there are no
+//! per-opcode one-hot ALU selectors and
 //! no `*_ext_bit`/`arg1` columns. Instead each row carries:
 //! - top-level flags `ALU/ADD/SUB/MEMORY/BRANCH/ECALL` (+ `word_instr`),
 //! - the packed `alu_flags`/`mem_flags` bytes (the chips unpack them), and
@@ -17,13 +18,15 @@
 //!   (`*W`) instruction is delegated to the CPU32 table, which does its own
 //!   register I/O and sign-extension. On a `word_instr` row the main CPU is a
 //!   pure delegate: all operational flags are 0 and only the PC advances.
-//! - `MEMW` register read/write (×3), `BRANCH`, `ECALL`, inline-PC `memory`
-//!   tokens, and `ARE_BYTES`/`IS_HALF` range checks.
+//! - register and PC tokens on `Reg` (the in-row slots: rs1, rs2, rd, pc),
+//!   `BRANCH`, `ECALL`, and `ARE_BYTES`/`IS_HALF` range checks.
 //!
 //! `JALR` is virtual: under `BRANCH` the `mem_flags` byte only ever holds the
 //! JALR bit (the memory-width bits are 0), so `mem_flags ∈ {0,1} = JALR` and the
 //! `mem_flags` column is used directly as `JALR` wherever it is gated by `BRANCH`.
 
+use super::decode::DecodeTable;
+use super::gpack::{TraceForm, WidthHint, generate_main};
 use super::types::{BusId, DecodeEntry, FE, GoldilocksExtension, GoldilocksField, VmTable, alu_op};
 use crate::Error;
 use executor::vm::{
@@ -31,12 +34,7 @@ use executor::vm::{
     logs::Log,
     memory::U64HashMap,
 };
-use math::polynomial::Polynomial;
-use stark::commitment::{ROWS_PER_LEAF, commit_bit_reversed};
-use stark::config::Commitment;
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity, Packing};
-use stark::proof::options::ProofOptions;
-use stark::prover::evaluate_polynomial_on_lde_domain;
 use stark::trace::TraceTable;
 
 /// PC value used for CPU padding rows. Per spec this is an odd address
@@ -63,9 +61,16 @@ pub const TIMESTAMP_STRIDE: u64 = 4;
 /// `2^30` cycles; `N = 2^30` would put the last timestamp at `2^32`).
 pub const MAX_CPU_ROWS: u64 = (1 << 30) - 1;
 
-/// Largest continuation epoch, `log2` of its cycle count: `2^29` is the largest
-/// power of two within [`MAX_CPU_ROWS`].
-pub const MAX_EPOCH_SIZE_LOG2: u32 = 29;
+/// Tallest CPU table, `log2`: the largest uniform chunk a prover may cut
+/// (`LAMBDA_VM_MAX_ROWS_LOG2` takes at most 26; the block proves 2^21-row CPU
+/// tables). Main bounds a table by `max_rows::CPU`, the heights its static
+/// timestamp roots cover; here every root is computed for its height, so the
+/// bound is the prover's range. The clock's own bound is [`MAX_CPU_ROWS`], over
+/// all tables together.
+pub const MAX_TABLE_ROWS_LOG2: u32 = 26;
+
+/// Tallest CPU table, in rows.
+pub const MAX_TABLE_ROWS: usize = 1 << MAX_TABLE_ROWS_LOG2;
 
 /// Timestamp the final PC token is written at: the last CPU row (`4·N`) emits
 /// `next_pc` at `4·N + 1`. Spec `halt.typ`: the verifier knows it.
@@ -87,15 +92,13 @@ pub fn timestamp_bases(heights: &[usize]) -> Vec<u64> {
 }
 
 /// Checks the CPU table heights of an epoch or monolithic proof: each a power
-/// of two in `[4, max_rows::CPU]` (the range the static timestamp commitments
-/// cover) and at most [`MAX_CPU_ROWS`] in total.
+/// of two in `[4, MAX_TABLE_ROWS]` and at most [`MAX_CPU_ROWS`] in total.
 pub fn validate_heights(heights: &[usize]) -> Result<(), Error> {
     let mut total: u64 = 0;
     for &h in heights {
-        if !h.is_power_of_two() || !(4..=super::max_rows::CPU).contains(&h) {
+        if !h.is_power_of_two() || !(4..=MAX_TABLE_ROWS).contains(&h) {
             return Err(Error::InvalidTableCounts(format!(
-                "CPU table height must be a power of two in [4, {}], got {h}",
-                super::max_rows::CPU
+                "CPU table height must be a power of two in [4, {MAX_TABLE_ROWS}], got {h}"
             )));
         }
         total += h as u64;
@@ -119,92 +122,17 @@ pub fn table_heights(rows: usize, max_rows_cpu: usize) -> Vec<usize> {
         .collect()
 }
 
-/// Checks a prover's CPU chunk size before execution: every CPU table but the
-/// last has exactly `max_rows_cpu` rows, so it must be a height
-/// [`validate_heights`] accepts. Fails before the run instead of after the
-/// trace build.
-pub fn validate_max_rows(max_rows_cpu: usize) -> Result<(), Error> {
-    validate_heights(&[max_rows_cpu])
-}
-
-/// The preprocessed `TIMESTAMP` commitment of a CPU table of `height` rows.
-/// Static for the standard options (see [`static_timestamp_commitment`]),
-/// recomputed otherwise.
-pub fn timestamp_commitment(options: &ProofOptions, height: usize) -> Commitment {
-    debug_assert!(
-        height.is_power_of_two(),
-        "CPU table height {height} must be checked by validate_heights first"
-    );
-    if options.coset_offset == 3
-        && let Some(commitment) =
-            static_timestamp_commitment(options.blowup_factor, height.trailing_zeros())
-    {
-        return commitment;
-    }
-    // Once per process: the verifier asks for one commitment per CPU table.
-    static WARNED: std::sync::Once = std::sync::Once::new();
-    WARNED.call_once(|| {
-        log::warn!(
-            "CPU timestamp commitment not static for (blowup={}, coset={}); \
-             falling back to recompute. Add it to `CPU_TIMESTAMP_COMMITMENTS` by running \
-             `cargo run --bin compute_static_commitments --release`.",
-            options.blowup_factor,
-            options.coset_offset,
-        );
-    });
-    compute_timestamp_commitment(options, height)
-}
-
-/// Recomputes the preprocessed `TIMESTAMP` commitment of a CPU table of `height`
-/// rows: the column `4·(i + 1)`, low-degree extended and committed exactly as
-/// the prover commits a table's precomputed columns.
-pub fn compute_timestamp_commitment(options: &ProofOptions, height: usize) -> Commitment {
-    let column: Vec<FE> = (0..height as u64)
+/// The `TIMESTAMP` column of a CPU table of `height` rows: `4·(i + 1)`.
+///
+/// What the multilinear verifier reads ([`stark::traits::AIR::precomputed_columns`]):
+/// it checks the table's claimed opening of column 0 against this column's value
+/// at the reduced point (the recursion's leaf through the column's closed form,
+/// `4 + 4·Σ_k 2^k·r_k`). The block never reads a timestamp root.
+pub fn timestamp_column(height: usize) -> Vec<FE> {
+    (0..height as u64)
         .map(|i| FE::from(TIMESTAMP_STRIDE * (i + 1)))
-        .collect();
-    commit_timestamp_column(options, &column)
+        .collect()
 }
-
-/// Commits a CPU `TIMESTAMP` column as the prover commits a table's precomputed
-/// columns. Soundness tests use it to commit a forged column.
-pub(crate) fn commit_timestamp_column(options: &ProofOptions, column: &[FE]) -> Commitment {
-    let poly = Polynomial::interpolate_fft::<GoldilocksField>(column)
-        .expect("FFT interpolation failed for CPU timestamp column");
-    let lde = evaluate_polynomial_on_lde_domain(
-        &poly,
-        options.blowup_factor as usize,
-        column.len(),
-        &FE::from(options.coset_offset),
-    )
-    .expect("LDE evaluation failed for CPU timestamp column");
-    let (_, root) = commit_bit_reversed(&[lde], ROWS_PER_LEAF)
-        .expect("Failed to build Merkle tree for CPU timestamp LDE");
-    root
-}
-
-/// Static CPU timestamp commitments for `log2(height)` in
-/// `2..=log2(max_rows::CPU)`, per standard blowup factor (coset offset 3).
-///
-/// # Regenerating
-///
-/// Only after a deliberate change to the timestamp column or the FFT / LDE /
-/// Merkle pipeline: `cargo run --bin compute_static_commitments --release`,
-/// then paste the printed table over [`CPU_TIMESTAMP_COMMITMENTS`]. A failing
-/// drift test (`static_commitments_tests`) is a reason to ask why the bytes
-/// changed, not to regenerate them.
-pub fn static_timestamp_commitment(blowup_factor: u8, log_height: u32) -> Option<Commitment> {
-    let (_, by_height) = CPU_TIMESTAMP_COMMITMENTS
-        .iter()
-        .find(|(blowup, _)| *blowup == blowup_factor)?;
-    by_height
-        .get(log_height.checked_sub(MIN_LOG_HEIGHT)? as usize)
-        .copied()
-}
-
-/// Smallest CPU table height is `2^2` (`generate_cpu_trace` pads to at least 4).
-pub const MIN_LOG_HEIGHT: u32 = 2;
-
-include!("cpu_timestamp_commitments.rs");
 
 // =========================================================================
 // Column indices for the CPU table
@@ -309,67 +237,91 @@ pub mod cols {
     pub const RES: [usize; 4] = [RES_0, RES_1, RES_2, RES_3];
 }
 
+/// The columns the CPU row's register tokens add after
+/// [`cols::NUM_COLUMNS`]: each register slot's previous timestamp and `rd`'s
+/// old value. The token match and the step's range check pin them; no
+/// constraint reads them.
+pub mod inrow_cols {
+    use super::cols::NUM_COLUMNS;
+    pub const PREV_TS_1: usize = NUM_COLUMNS;
+    pub const PREV_TS_2: usize = NUM_COLUMNS + 1;
+    pub const PREV_TS_D: usize = NUM_COLUMNS + 2;
+    pub const OLD_RD_0: usize = NUM_COLUMNS + 3;
+    pub const OLD_RD_1: usize = NUM_COLUMNS + 4;
+    /// The CPU table's columns under the in-row format.
+    pub const NUM_COLUMNS_INROW: usize = NUM_COLUMNS + 5;
+}
+
 // =========================================================================
 // CPU Operation (for trace generation)
 // =========================================================================
 
 /// A single CPU cycle to be added to the trace.
 ///
-/// Holds the decoded instruction (`DecodeEntry`) plus the runtime values needed
-/// to fill a row: register values, the multiplexed `arg2`, the ALU result, and
-/// the branch decision. For `word_instr` rows all operational values are 0 (the
-/// row is a pure CPU32 delegate).
+/// Holds the DECODE row of the decoded instruction plus the runtime values
+/// needed to fill a row: register values, the ALU result, the next pc. Read
+/// through a [`CpuOp`] ([`DecodeTable::op`]), which pairs it with its
+/// [`DecodeEntry`]. For `word_instr` rows all operational values are 0 (the row
+/// is a pure CPU32 delegate).
 #[derive(Debug, Clone, Default)]
 pub struct CpuOperation {
-    /// Static decode information (shared with the DECODE table).
-    pub decode: DecodeEntry,
+    /// The row of its instruction in the DECODE table ([`DecodeTable::row`]).
+    pub decode_row: u32,
     /// Timestamp for memory argument coordination.
     pub timestamp: u64,
     /// Next program counter.
     pub next_pc: u64,
     /// Value to write back to rd.
     pub rvd: u64,
-    /// Value of register rs1.
+    /// Value of register rs1 (for an ECALL, a7: the syscall number).
     pub rv1: u64,
     /// Value of register rs2.
     pub rv2: u64,
-    /// Multiplexed second ALU argument.
-    pub arg2: u64,
-    /// ALU result (or memory address for LOAD/STORE).
+    /// ALU result (or memory address for LOAD/STORE, the link for JAL/JALR).
     pub res: u64,
-    /// Whether the branch/jump is taken.
-    pub branch_cond: bool,
-
-    /// Whether this ECALL is a Commit syscall.
-    pub ecall_commit: bool,
-    /// For Commit ECALLs: buffer address from x11.
-    pub commit_buf_addr: u64,
-    /// For Commit ECALLs: byte count from x12.
-    pub commit_count: u64,
-    /// Whether this ECALL is a KeccakPermute syscall.
-    pub ecall_keccak: bool,
-    /// For KeccakPermute ECALLs: state address from x10.
-    pub keccak_state_addr: u64,
-
-    /// Whether this ECALL is an ECSM (elliptic-curve scalar multiply) syscall
-    pub ecall_ecsm: bool,
-
-    /// Whether this ECALL is a non-constraining Hint syscall. The hint operand
-    /// addresses (x10/x11/x12) are recovered from the register state in the trace
-    /// builder, exactly like ECSM.
-    pub ecall_hint: bool,
-
-    /// Whether this ECALL is a DMA memcpy. Operands are recovered from x10/x11/x12.
-    pub ecall_dma_memcpy: bool,
-
-    /// Whether this ECALL is a DMA memset. Operands are recovered from x10/x11/x12.
-    pub ecall_dma_memset: bool,
+    /// An ECALL's operands from its log: `[x11, x12]` for COMMIT (buffer
+    /// address, byte count), zero otherwise. Every other call reads its
+    /// operands from the register state in the trace builder.
+    ///
+    /// The rest of what a row needs (the decode, `arg2`, the branch decision,
+    /// the ECALL's syscall) is a function of these fields: [`CpuOp`]'s methods,
+    /// so the op stays 72 bytes (the walk materializes one per cycle).
+    pub ecall_args: [u64; 2],
 }
+
+// The walk materializes one per cycle: keep it at 72 bytes.
+const _: () = assert!(std::mem::size_of::<CpuOperation>() == 72);
 
 impl CpuOperation {
     /// Creates a new CPU operation with defaults.
     pub fn new() -> Self {
         Self::default()
+    }
+}
+
+/// A [`CpuOperation`] with its [`DecodeEntry`] ([`DecodeTable::op`]): what
+/// every reader of a CPU op works from. Derefs to the op.
+#[derive(Debug, Clone, Copy)]
+pub struct CpuOp<'a> {
+    /// Static decode information (the op's DECODE row).
+    pub decode: &'a DecodeEntry,
+    op: &'a CpuOperation,
+}
+
+impl std::ops::Deref for CpuOp<'_> {
+    type Target = CpuOperation;
+
+    #[inline]
+    fn deref(&self) -> &CpuOperation {
+        self.op
+    }
+}
+
+impl<'a> CpuOp<'a> {
+    /// `op` read with `decode`, the entry of its DECODE row.
+    #[inline]
+    pub fn new(decode: &'a DecodeEntry, op: &'a CpuOperation) -> Self {
+        Self { decode, op }
     }
 
     // ------- convenience accessors -------
@@ -391,32 +343,244 @@ impl CpuOperation {
         self.decode.fields.mem_flags & 1 == 1
     }
 
-    /// Creates a CpuOperation from an executor Log and a DecodeEntry.
-    pub fn from_log(log: &Log, timestamp: u64, decode: DecodeEntry) -> Self {
+    /// `arg2` uses `imm` for MEMORY, `rv2` for BRANCH, `rv2 + imm` otherwise, and zero for a word
+    /// delegate. Decode ensures at most one input to the sum is nonzero.
+    #[inline]
+    pub fn arg2(&self) -> u64 {
+        let f = &self.decode.fields;
+        if f.word_instr {
+            0
+        } else if f.memory {
+            self.decode.imm
+        } else if f.branch {
+            self.rv2
+        } else {
+            self.rv2.wrapping_add(self.decode.imm)
+        }
+    }
+
+    /// Whether the branch/jump is taken: JAL/JALR always, a conditional branch
+    /// by the EQ/LT comparison (with invert) in `alu_flags`; never off BRANCH
+    /// or on a word delegate row.
+    #[inline]
+    pub fn branch_cond(&self) -> bool {
+        let f = &self.decode.fields;
+        !f.word_instr
+            && f.branch
+            && (self.jalr() || CpuOperation::branch_taken(f, self.rv1, self.rv2))
+    }
+
+    /// Whether this is an ECALL of syscall `number` (`rv1` is a7 on an ECALL).
+    #[inline]
+    fn ecall_of(&self, number: u64) -> bool {
+        self.decode.fields.ecall && self.rv1 == number
+    }
+
+    /// Whether this ECALL is a Commit syscall.
+    #[inline]
+    pub fn ecall_commit(&self) -> bool {
+        self.ecall_of(SyscallNumbers::Commit as u64)
+    }
+
+    /// For Commit ECALLs: buffer address from x11.
+    #[inline]
+    pub fn commit_buf_addr(&self) -> u64 {
+        if self.ecall_commit() {
+            self.ecall_args[0]
+        } else {
+            0
+        }
+    }
+
+    /// For Commit ECALLs: byte count from x12.
+    #[inline]
+    pub fn commit_count(&self) -> u64 {
+        if self.ecall_commit() {
+            self.ecall_args[1]
+        } else {
+            0
+        }
+    }
+
+    /// Whether this ECALL is a Keccak256 (Keccak-256 of a buffer) syscall. Its
+    /// operands (x10..x12) are recovered from the register state in the trace
+    /// builder.
+    #[inline]
+    pub fn ecall_keccak256(&self) -> bool {
+        self.ecall_of(executor::vm::instruction::execution::KECCAK256_SYSCALL_NUMBER)
+    }
+
+    /// Whether this ECALL is an ECREC (ECDSA public-key recovery) syscall. Its
+    /// operands (x10..x13) are recovered from the register state in the trace
+    /// builder.
+    #[inline]
+    pub fn ecall_ecrec(&self) -> bool {
+        self.ecall_of(executor::vm::instruction::execution::ECREC_SYSCALL_NUMBER)
+    }
+
+    /// Whether this ECALL is a SHA-256 compression syscall. Its operands (x10,
+    /// x11) are recovered from the register state in the trace builder.
+    #[inline]
+    pub fn ecall_sha256(&self) -> bool {
+        self.ecall_of(executor::vm::instruction::execution::SHA256_SYSCALL_NUMBER)
+    }
+
+    /// The arithmetic call whose operands the walk takes from x10–x13.
+    #[inline]
+    pub fn arithmetic_call(&self) -> Option<executor::arith::ArithmeticCall> {
+        if self.decode.fields.ecall {
+            executor::arith::ArithmeticCall::from_syscall(self.rv1)
+        } else {
+            None
+        }
+    }
+
+    /// The field of a field-call ECALL. The trace builder reads x10..x13
+    /// from the register state.
+    #[inline]
+    pub fn ecall_field(&self) -> Option<executor::fp381::Field> {
+        if self.decode.fields.ecall {
+            executor::fp381::Field::from_syscall(self.rv1)
+        } else {
+            None
+        }
+    }
+
+    /// Whether this ECALL is a bn254 G1 multiplication (`executor::bn254`).
+    /// The trace builder reads x10..x13 from the register state.
+    #[inline]
+    pub fn ecall_bn254(&self) -> bool {
+        self.ecall_of(executor::bn254::BN254_SYSCALL_NUMBER)
+    }
+
+    /// Whether this ECALL is a DMA memcpy (also serving `memmove`). Operands are
+    /// recovered from x10/x11/x12 in the trace builder.
+    #[inline]
+    pub fn ecall_dma_memcpy(&self) -> bool {
+        self.ecall_of(executor::vm::instruction::execution::DMA_MEMCPY_SYSCALL_NUMBER)
+    }
+
+    /// Whether this ECALL is a DMA memset. Operands are recovered from
+    /// x10/x11/x12 in the trace builder.
+    #[inline]
+    pub fn ecall_dma_memset(&self) -> bool {
+        self.ecall_of(executor::vm::instruction::execution::DMA_MEMSET_SYSCALL_NUMBER)
+    }
+
+    /// Collects the BITWISE-table range-check lookups generated by this row, so
+    /// the BITWISE table can account for the matching multiplicities:
+    /// 3 `ARE_BYTES` (rs1/rs2, rd/half_instruction_length, alu_flags/mem_flags) and
+    /// 4 `IS_HALF` (the four halves of `res`).
+    pub fn collect_bitwise_ops(&self) -> Vec<super::bitwise::BitwiseOperation> {
+        let mut ops = Vec::with_capacity(7);
+        self.for_each_bitwise_op(|op| ops.push(op));
+        ops
+    }
+
+    /// [`Self::collect_bitwise_ops`]'s lookups counted into `histogram`, with no
+    /// list built.
+    #[inline]
+    pub(crate) fn count_bitwise_into(&self, histogram: &mut super::bitwise::BitwiseHistogram) {
+        self.for_each_bitwise_op(|op| histogram.bump(op));
+    }
+
+    /// [`Self::count_bitwise_into`] less the three lookups of its instruction
+    /// alone ([`const_lookups`]): the four of `res`, which the caller counts
+    /// with the rest by DECODE row.
+    #[inline]
+    pub(crate) fn count_res_into(&self, histogram: &mut super::bitwise::BitwiseHistogram) {
+        res_lookups(self.res, self.decode.fields.word_instr, |op| {
+            histogram.bump(op)
+        });
+    }
+
+    /// Each of [`Self::collect_bitwise_ops`]'s lookups, in its order.
+    #[inline]
+    fn for_each_bitwise_op(&self, mut emit: impl FnMut(super::bitwise::BitwiseOperation)) {
+        for op in const_lookups(self.decode) {
+            emit(op);
+        }
+        res_lookups(self.res, self.decode.fields.word_instr, emit);
+    }
+}
+
+/// A CPU row's three `ARE_BYTES` lookups (rs1/rs2, rd/half_instruction_length,
+/// alu_flags/mem_flags): a function of its instruction's DECODE entry alone,
+/// so every row of one DECODE row sends the same three.
+#[inline]
+pub(crate) fn const_lookups(decode: &DecodeEntry) -> [super::bitwise::BitwiseOperation; 3] {
+    use super::bitwise::{BitwiseOperation, BitwiseOperationType};
+    let f = decode.fields;
+    // Must mirror the trace columns exactly. On word delegate rows the CPU
+    // zeroes rs1/rs2/rd/alu_flags/mem_flags and res (half_instruction_length stays);
+    // CPU32 emits its own range checks for the real decoded values.
+    let word = f.word_instr;
+    let z = |v: u8| if word { 0 } else { v };
+    [
+        BitwiseOperation::byte_op(BitwiseOperationType::AreBytes, z(f.rs1), z(f.rs2)),
+        BitwiseOperation::byte_op(
+            BitwiseOperationType::AreBytes,
+            z(f.rd),
+            f.half_instruction_length,
+        ),
+        BitwiseOperation::byte_op(
+            BitwiseOperationType::AreBytes,
+            z(f.alu_flags),
+            z(f.mem_flags),
+        ),
+    ]
+}
+
+/// A CPU row's four `IS_HALF` lookups, the four halves of its `res` (zero on a
+/// word delegate row).
+#[inline]
+fn res_lookups(res: u64, word: bool, mut emit: impl FnMut(super::bitwise::BitwiseOperation)) {
+    use super::bitwise::{BitwiseOperation, BitwiseOperationType};
+    let res = if word { 0 } else { res };
+    for i in 0..4 {
+        let half = ((res >> (i * 16)) & 0xFFFF) as u16;
+        emit(BitwiseOperation::halfword(
+            BitwiseOperationType::IsHalf,
+            (half & 0xFF) as u8,
+            (half >> 8) as u8,
+        ));
+    }
+}
+
+/// Executor logs as the card's CPU fill reads them
+/// (`multilinear::records::CpuLog`): the same bytes.
+pub(crate) fn card_logs(logs: &[Log]) -> &[multilinear::records::CpuLog] {
+    use multilinear::records::CpuLog;
+    use std::mem::{align_of, offset_of, size_of};
+    const _: () = {
+        assert!(size_of::<Log>() == size_of::<CpuLog>());
+        assert!(align_of::<Log>() == align_of::<CpuLog>());
+        assert!(offset_of!(Log, current_pc) == offset_of!(CpuLog, current_pc));
+        assert!(offset_of!(Log, next_pc) == offset_of!(CpuLog, next_pc));
+        assert!(offset_of!(Log, src1_val) == offset_of!(CpuLog, src1_val));
+        assert!(offset_of!(Log, src2_val) == offset_of!(CpuLog, src2_val));
+        assert!(offset_of!(Log, dst_val) == offset_of!(CpuLog, dst_val));
+    };
+    // SAFETY: both are `#[repr(C)]`, five `u64`s in the same order (asserted
+    // above), so the same size, alignment and offsets.
+    unsafe { std::slice::from_raw_parts(logs.as_ptr() as *const CpuLog, logs.len()) }
+}
+
+impl CpuOperation {
+    /// Creates a CpuOperation from an executor Log and its instruction's
+    /// DecodeEntry, the entry of DECODE row `decode_row`.
+    pub fn from_log(log: &Log, timestamp: u64, decode: &DecodeEntry, decode_row: u32) -> Self {
         let f = decode.fields;
         // Real byte length: the column stores half.
         let instruction_length = 2 * f.half_instruction_length as u64;
 
-        // ECALL syscall classification (rv1 = a7 = syscall number).
-        let ecall_commit = f.ecall && log.src1_val == SyscallNumbers::Commit as u64;
-        let (commit_buf_addr, commit_count) = if ecall_commit {
-            (log.src2_val, log.dst_val)
+        // An ECALL's operands from the log (rv1 = a7 = syscall number): COMMIT's
+        // buffer and count.
+        let ecall_args = if f.ecall && log.src1_val == SyscallNumbers::Commit as u64 {
+            [log.src2_val, log.dst_val]
         } else {
-            (0, 0)
+            [0, 0]
         };
-        let ecall_keccak =
-            f.ecall && log.src1_val == executor::vm::instruction::execution::KECCAK_SYSCALL_NUMBER;
-        let keccak_state_addr = if ecall_keccak { log.src2_val } else { 0 };
-        // The ECSM operand addresses (x10/x11/x12) are recovered from the register state
-        // in the trace builder.
-        let ecall_ecsm =
-            f.ecall && log.src1_val == executor::vm::instruction::execution::ECSM_SYSCALL_NUMBER;
-        let ecall_hint =
-            f.ecall && log.src1_val == executor::vm::instruction::execution::HINT_SYSCALL_NUMBER;
-        let ecall_dma_memcpy = f.ecall
-            && log.src1_val == executor::vm::instruction::execution::DMA_MEMCPY_SYSCALL_NUMBER;
-        let ecall_dma_memset = f.ecall
-            && log.src1_val == executor::vm::instruction::execution::DMA_MEMSET_SYSCALL_NUMBER;
 
         // Word instructions are fully handled by CPU32; the main CPU row is a
         // delegate that only advances the PC and sends the CPU32 lookup. We still
@@ -429,12 +593,8 @@ impl CpuOperation {
                 rv1: log.src1_val,
                 rv2: if f.read_register2 { log.src2_val } else { 0 },
                 rvd: log.dst_val,
-                ecall_commit,
-                commit_buf_addr,
-                commit_count,
-                ecall_keccak,
-                keccak_state_addr,
-                decode,
+                ecall_args,
+                decode_row,
                 timestamp,
                 ..Default::default()
             };
@@ -476,8 +636,9 @@ impl CpuOperation {
             false
         };
 
-        // res = ALU result / address. ADD covers add/load/store/JAL(R); SUB the
-        // subtraction fast-path; ALU the comparison (branch) or the chip result.
+        // res = ALU result / address. ADD covers add/load/store/LUI/AUIPC; SUB the
+        // subtraction fast-path; ALU the comparison (branch) or the chip result;
+        // a JAL/JALR row the link `pc + len`, which its `rvd` must equal.
         let res = if f.add {
             rv1.wrapping_add(arg2)
         } else if f.sub {
@@ -488,17 +649,15 @@ impl CpuOperation {
             } else {
                 log.dst_val
             }
+        } else if f.branch && jalr {
+            decode.pc.wrapping_add(instruction_length)
         } else {
             0
         };
 
-        // rvd: loaded value for LOAD; 0 for STORE (output unused); the return
-        // address `pc + instruction_length` on every BRANCH row (written to `rd`
-        // only by JAL/JALR — `cpu.toml` branch group); `res`
-        // otherwise. The spec computes this `pc + len` via the ADD chip gated on
-        // `BRANCH`; we pin it with `emit_branch_rvd_pair` (carry-omitting, like
-        // `next_pc`). For conditional branches `rvd` is computed but never
-        // written (`write_register = 0`).
+        // `rvd` is the loaded value for LOAD, zero for STORE, and the result for ordinary ALU rows.
+        // BRANCH rows prove `pc + len` with inline carries, and a JAL/JALR row also `rvd = res`.
+        // Only JAL/JALR write it, as pinned by the decoded write flag.
         let store = f.memory && jalr; // under MEMORY, mem_flags bit 0 = memory_op (1 = store)
         let rvd = if f.memory {
             if store { 0 } else { log.dst_val }
@@ -508,9 +667,8 @@ impl CpuOperation {
             res
         };
 
-        // next_pc: branch target for taken branches/jumps; otherwise pc + len.
-        // ECALL keeps next_pc = pc + len (CO69) even though the executor sets 0
-        // to signal halt; the HALT table proves termination separately.
+        // Taken branches and jumps use the target. Other instructions use `pc + len`, including
+        // ECALL because the HALT table proves termination separately.
         let next_pc = if f.ecall {
             decode.pc.wrapping_add(instruction_length)
         } else if branch_cond {
@@ -520,24 +678,14 @@ impl CpuOperation {
         };
 
         Self {
-            decode,
+            decode_row,
             timestamp,
             next_pc,
             rvd,
             rv1,
             rv2,
-            arg2,
             res,
-            branch_cond,
-            ecall_commit,
-            commit_buf_addr,
-            commit_count,
-            ecall_keccak,
-            keccak_state_addr,
-            ecall_ecsm,
-            ecall_hint,
-            ecall_dma_memcpy,
-            ecall_dma_memset,
+            ecall_args,
         }
     }
 
@@ -560,56 +708,6 @@ impl CpuOperation {
         };
         cmp ^ invert
     }
-
-    /// Creates a CpuOperation from Log and Instruction (convenience).
-    pub fn from_log_and_instruction(log: &Log, timestamp: u64, instruction: Instruction) -> Self {
-        let decode = DecodeEntry::from_instruction(log.current_pc, instruction, 4);
-        Self::from_log(log, timestamp, decode)
-    }
-
-    /// Collects the BITWISE-table range-check lookups generated by this row, so
-    /// the BITWISE table can account for the matching multiplicities:
-    /// 3 `ARE_BYTES` (rs1/rs2, rd/half_instruction_length, alu_flags/mem_flags) and
-    /// 4 `IS_HALF` (the four halves of `res`).
-    pub fn collect_bitwise_ops(&self) -> Vec<super::bitwise::BitwiseOperation> {
-        use super::bitwise::{BitwiseOperation, BitwiseOperationType};
-        let f = self.decode.fields;
-        let mut ops = Vec::with_capacity(7);
-
-        // Must mirror the trace columns exactly. On word delegate rows the CPU
-        // zeroes rs1/rs2/rd/alu_flags/mem_flags and res (half_instruction_length stays);
-        // CPU32 emits its own range checks for the real decoded values.
-        let word = f.word_instr;
-        let z = |v: u8| if word { 0 } else { v };
-        let res = if word { 0 } else { self.res };
-
-        ops.push(BitwiseOperation::byte_op(
-            BitwiseOperationType::AreBytes,
-            z(f.rs1),
-            z(f.rs2),
-        ));
-        ops.push(BitwiseOperation::byte_op(
-            BitwiseOperationType::AreBytes,
-            z(f.rd),
-            f.half_instruction_length,
-        ));
-        ops.push(BitwiseOperation::byte_op(
-            BitwiseOperationType::AreBytes,
-            z(f.alu_flags),
-            z(f.mem_flags),
-        ));
-
-        for i in 0..4 {
-            let half = ((res >> (i * 16)) & 0xFFFF) as u16;
-            ops.push(BitwiseOperation::halfword(
-                BitwiseOperationType::IsHalf,
-                (half & 0xFF) as u8,
-                (half >> 8) as u8,
-            ));
-        }
-
-        ops
-    }
 }
 
 // =========================================================================
@@ -621,22 +719,66 @@ fn local_timestamp(row: usize) -> u64 {
     TIMESTAMP_STRIDE * (row as u64 + 1)
 }
 
-/// Generates the CPU trace table from a list of operations.
-///
-/// Each operation becomes one row; the table is padded to the next power of 2.
-pub fn generate_cpu_trace(
-    operations: &[CpuOperation],
-) -> TraceTable<GoldilocksField, GoldilocksExtension> {
-    let n = operations.len();
-    let num_rows = n.next_power_of_two().max(4);
-    let mut trace = TraceTable::new_main(
-        crate::tables::types::zeroed_fe_vec(num_rows * cols::NUM_COLUMNS),
-        cols::NUM_COLUMNS,
-        1,
-    );
-    let table = &mut trace.main_table;
+/// A CPU row's register slots: the previous timestamp of
+/// each of `rs1`, `rs2`, `rd` (0 for a slot the row does not use; after a
+/// keep-alive, the keep-alive's) and `rd`'s old value, low word then high
+/// word. The walk writes one a CPU op, in the ops' order; they fill
+/// [`inrow_cols`]. The card's fill reads the same record
+/// (`multilinear::records::CpuSide`): five words, no padding, so it crosses
+/// as it lies, and an inactive slot or a word-instruction row is all zeros.
+pub(crate) use multilinear::records::CpuSide;
 
-    for (row_idx, op) in operations.iter().enumerate() {
+/// The widths in-row CPU traces needed so far in this process.
+pub(crate) static WIDTHS_INROW: WidthHint = WidthHint::new();
+
+/// The CPU trace of `segments`, the operations one after another (a chunk
+/// handed out as the window parts it lies in), each read with its entry of
+/// `decode`, in `form` (`tables::gpack`): one row an operation, padded to the
+/// next power of two (at least 4), at [`inrow_cols::NUM_COLUMNS_INROW`]
+/// columns, `sides` (one a CPU op, in the same pieces' order) filling the five
+/// slot columns; padding rows leave them zero.
+pub(crate) fn generate_cpu_trace_inrow_segments_as(
+    segments: &[&[CpuOperation]],
+    sides: &[&[CpuSide]],
+    decode: &DecodeTable,
+    form: TraceForm,
+) -> TraceTable<GoldilocksField, GoldilocksExtension> {
+    let n: usize = segments.iter().map(|s| s.len()).sum();
+    debug_assert_eq!(
+        n,
+        sides.iter().map(|s| s.len()).sum::<usize>(),
+        "one side record a CPU op"
+    );
+    let num_rows = n.next_power_of_two().max(4);
+    generate_main!(
+        form,
+        &WIDTHS_INROW,
+        num_rows,
+        inrow_cols::NUM_COLUMNS_INROW,
+        |t| {
+            fill_cpu_rows(t, segments, decode, num_rows);
+            for (row, side) in sides.iter().flat_map(|s| s.iter()).enumerate() {
+                t.set_u64(row, inrow_cols::PREV_TS_1, u64::from(side.prev_ts[0]));
+                t.set_u64(row, inrow_cols::PREV_TS_2, u64::from(side.prev_ts[1]));
+                t.set_u64(row, inrow_cols::PREV_TS_D, u64::from(side.prev_ts[2]));
+                t.set_u64(row, inrow_cols::OLD_RD_0, u64::from(side.old_rd[0]));
+                t.set_u64(row, inrow_cols::OLD_RD_1, u64::from(side.old_rd[1]));
+            }
+        }
+    )
+}
+
+/// Every row of a zeroed CPU table of `num_rows` rows: `segments`' operations,
+/// then the padding.
+fn fill_cpu_rows<T: VmTable>(
+    table: &mut T,
+    segments: &[&[CpuOperation]],
+    decode: &DecodeTable,
+    num_rows: usize,
+) {
+    let n: usize = segments.iter().map(|s| s.len()).sum();
+    for (row_idx, op) in segments.iter().flat_map(|s| s.iter()).enumerate() {
+        let op = decode.op(op);
         let f = &op.decode.fields;
         let word = f.word_instr;
 
@@ -685,7 +827,7 @@ pub fn generate_cpu_trace(
         let (imm, rvd, rv1, rv2, arg2, res) = if word {
             (0, 0, 0, 0, 0, 0)
         } else {
-            (op.decode.imm, op.rvd, op.rv1, op.rv2, op.arg2, op.res)
+            (op.decode.imm, op.rvd, op.rv1, op.rv2, op.arg2(), op.res)
         };
 
         table.set_dword_wl(row_idx, cols::IMM_0, imm);
@@ -718,7 +860,7 @@ pub fn generate_cpu_trace(
         // res as DWordHL (4 × 16-bit halves).
         table.set_dword_hl(row_idx, cols::RES_0, res);
 
-        table.set_bool(row_idx, cols::BRANCH_COND, op.branch_cond);
+        table.set_bool(row_idx, cols::BRANCH_COND, op.branch_cond());
 
         // Inline-PC coordination column.
         let pc_double_read = !word && f.read_register1 && f.rs1 == 255;
@@ -738,34 +880,34 @@ pub fn generate_cpu_trace(
         table.set_u64(row_idx, cols::PC_0, CPU_PADDING_PC);
         table.set_u64(row_idx, cols::NEXT_PC_0, CPU_PADDING_PC);
     }
-
-    trace
 }
 
-/// Generates the CPU trace table directly from executor logs.
-pub fn generate_cpu_trace_from_logs(
-    logs: &[Log],
-    instructions: &U64HashMap<Instruction>,
-) -> Result<TraceTable<GoldilocksField, GoldilocksExtension>, Error> {
+/// The CPU ops of `logs` (timestamps from 4, the run's cadence) read against
+/// `decode`.
+fn ops_from_logs(logs: &[Log], decode: &DecodeTable) -> Result<Vec<CpuOperation>, Error> {
     let mut operations = Vec::with_capacity(logs.len());
     for (i, log) in logs.iter().enumerate() {
-        let instruction = *instructions
-            .get(&log.current_pc)
+        let row = decode
+            .row(log.current_pc)
             .ok_or(Error::MissingInstruction(log.current_pc))?;
-        operations.push(CpuOperation::from_log_and_instruction(
+        operations.push(CpuOperation::from_log(
             log,
             (i as u64) * 4 + 4,
-            instruction,
+            decode.entry(row),
+            row,
         ));
     }
-    Ok(generate_cpu_trace(&operations))
+    Ok(operations)
 }
 
 /// Collects all BITWISE lookups generated by these CPU operations.
-pub fn collect_bitwise_ops(operations: &[CpuOperation]) -> Vec<super::bitwise::BitwiseOperation> {
+pub fn collect_bitwise_ops(
+    operations: &[CpuOperation],
+    decode: &DecodeTable,
+) -> Vec<super::bitwise::BitwiseOperation> {
     operations
         .iter()
-        .flat_map(|op| op.collect_bitwise_ops())
+        .flat_map(|op| decode.op(op).collect_bitwise_ops())
         .collect()
 }
 
@@ -774,18 +916,8 @@ pub fn collect_bitwise_ops_from_logs(
     logs: &[Log],
     instructions: &U64HashMap<Instruction>,
 ) -> Result<Vec<super::bitwise::BitwiseOperation>, Error> {
-    let mut operations = Vec::with_capacity(logs.len());
-    for (i, log) in logs.iter().enumerate() {
-        let instruction = *instructions
-            .get(&log.current_pc)
-            .ok_or(Error::MissingInstruction(log.current_pc))?;
-        operations.push(CpuOperation::from_log_and_instruction(
-            log,
-            (i as u64) * 4 + 4,
-            instruction,
-        ));
-    }
-    Ok(collect_bitwise_ops(&operations))
+    let decode = DecodeTable::from_instructions(instructions);
+    Ok(collect_bitwise_ops(&ops_from_logs(logs, &decode)?, &decode))
 }
 
 // =========================================================================
@@ -827,9 +959,116 @@ fn timestamp_slot(ts_base: u64, offset: i64) -> BusValue {
     BusValue::linear(timestamp_terms(ts_base, offset))
 }
 
-/// Returns the bus interactions for a CPU table whose timestamps start at
-/// `ts_base` (`4·S_k` for table `k`, see [`timestamp_bases`]).
+/// The CPU row's 24 interactions: [`shared_interactions`]' 13 (DECODE, ALU,
+/// CPU32, MEMORY, BRANCH, the three ARE_BYTES, the four IS_HALF on `res`,
+/// ECALL), then, on [`BusId::Reg`], for each register slot (`rs1` at `ts`,
+/// `rs2` at `ts + 1`, `rd` at `ts + 2`, each on its read or write flag): consume
+/// `(reg, prev, old)`, produce `(reg, ts + k, new)` and range-check the step,
+/// `IS_HALF[ts + k − prev − 1]`; and the PC as one token, consumed at
+/// `ts − 3 + 3·pc_double_read` and produced at `ts + 1` (padding rows too: they
+/// carry PC = 1 and chain their timestamps, and HALT bridges the last real
+/// write to the padding chain). A read's old value is
+/// its new one; `rd`'s old value is [`inrow_cols::OLD_RD_0`]. A token is
+/// `(register, timestamp, value_lo, value_hi)`.
+///
+/// `rs1 = x255` (AUIPC, JAL) reads the PC's token through slot 1 at `ts`, which
+/// is where `pc_double_read` moves the PC's own consume.
 pub fn bus_interactions(ts_base: u64) -> Vec<BusInteraction> {
+    use inrow_cols::*;
+    let mut interactions = shared_interactions(ts_base);
+    debug_assert_eq!(interactions.len(), 13);
+    let column = |c: usize| BusValue::Packed {
+        start_column: c,
+        packing: Packing::Direct,
+    };
+    // `ts + offset − prev − 1`: a slot's step, less one.
+    let step = |offset: i64, prev: usize| {
+        let mut terms = timestamp_terms(ts_base, offset - 1);
+        terms.push(LinearTerm::Column {
+            coefficient: -1,
+            column: prev,
+        });
+        BusValue::linear(terms)
+    };
+    for (flag, reg, prev, offset, old, new) in [
+        (
+            cols::READ_REGISTER1,
+            cols::RS1,
+            PREV_TS_1,
+            0,
+            (cols::RV1_0, cols::RV1_1),
+            (cols::RV1_0, cols::RV1_1),
+        ),
+        (
+            cols::READ_REGISTER2,
+            cols::RS2,
+            PREV_TS_2,
+            1,
+            (cols::RV2_0, cols::RV2_1),
+            (cols::RV2_0, cols::RV2_1),
+        ),
+        (
+            cols::WRITE_REGISTER,
+            cols::RD,
+            PREV_TS_D,
+            2,
+            (OLD_RD_0, OLD_RD_1),
+            (cols::RVD_0, cols::RVD_1),
+        ),
+    ] {
+        interactions.push(BusInteraction::sender(
+            BusId::Reg,
+            Multiplicity::Column(flag),
+            vec![column(reg), column(prev), column(old.0), column(old.1)],
+        ));
+        interactions.push(BusInteraction::receiver(
+            BusId::Reg,
+            Multiplicity::Column(flag),
+            vec![
+                column(reg),
+                timestamp_slot(ts_base, offset),
+                column(new.0),
+                column(new.1),
+            ],
+        ));
+        interactions.push(BusInteraction::sender(
+            BusId::IsHalfword,
+            Multiplicity::Column(flag),
+            vec![step(offset, prev)],
+        ));
+    }
+    let mut prev_pc_ts = timestamp_terms(ts_base, -3);
+    prev_pc_ts.push(LinearTerm::Column {
+        coefficient: 3,
+        column: cols::PC_DOUBLE_READ,
+    });
+    interactions.push(BusInteraction::sender(
+        BusId::Reg,
+        Multiplicity::One,
+        vec![
+            BusValue::constant(255),
+            BusValue::linear(prev_pc_ts),
+            column(cols::PC_0),
+            column(cols::PC_1),
+        ],
+    ));
+    interactions.push(BusInteraction::receiver(
+        BusId::Reg,
+        Multiplicity::One,
+        vec![
+            BusValue::constant(255),
+            timestamp_slot(ts_base, 1),
+            column(cols::NEXT_PC_0),
+            column(cols::NEXT_PC_1),
+        ],
+    ));
+    interactions
+}
+
+/// The interactions every CPU row sends besides its register tokens
+/// ([`bus_interactions`]), for a CPU table whose timestamps start at `ts_base`
+/// (`4·S_k` for table `k`, see [`timestamp_bases`]).
+fn shared_interactions(ts_base: u64) -> Vec<BusInteraction> {
     use super::types::packed_decode_shrunk as pd;
 
     let mut interactions = Vec::with_capacity(24);
@@ -915,57 +1154,6 @@ pub fn bus_interactions(ts_base: u64) -> Vec<BusInteraction> {
     ));
 
     // -------------------------------------------------------------------------
-    // Register reads/writes via MEMW (24-element read, 16-element write).
-    // rv1/rv2/rvd are DWordWL, so the value words are emitted directly.
-    // -------------------------------------------------------------------------
-    interactions.push(memw_register_read(
-        cols::READ_REGISTER1,
-        cols::RS1,
-        cols::RV1_0,
-        cols::RV1_1,
-        timestamp_slot(ts_base, 0),
-    ));
-    interactions.push(memw_register_read(
-        cols::READ_REGISTER2,
-        cols::RS2,
-        cols::RV2_0,
-        cols::RV2_1,
-        timestamp_slot(ts_base, 1),
-    ));
-    // Register write of rvd at timestamp+2 (16 elements, no `old`).
-    interactions.push(BusInteraction::sender(
-        BusId::Memw,
-        Multiplicity::Column(cols::WRITE_REGISTER),
-        vec![
-            BusValue::constant(1), // is_register
-            BusValue::linear(vec![LinearTerm::Column {
-                coefficient: 2,
-                column: cols::RD,
-            }]), // base_address[0] = 2*rd
-            BusValue::constant(0), // base_address[1]
-            BusValue::Packed {
-                start_column: cols::RVD_0,
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::RVD_1,
-                packing: Packing::Direct,
-            },
-            BusValue::constant(0),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            timestamp_slot(ts_base, 2),
-            BusValue::constant(0),
-            BusValue::constant(1), // write2 (register access = 2 words)
-            BusValue::constant(0),
-            BusValue::constant(0),
-        ],
-    ));
-
-    // -------------------------------------------------------------------------
     // MEMORY: high-level LOAD/STORE dispatch (mult = MEMORY).
     // MEMORY[timestamp, cast(res, WL) = address, rv2, mem_flags] -> rvd.
     // -------------------------------------------------------------------------
@@ -990,68 +1178,6 @@ pub fn bus_interactions(ts_base: u64) -> Vec<BusInteraction> {
             }, // loaded value (output)
         ],
     ));
-
-    // -------------------------------------------------------------------------
-    // Inline PC memory tokens (mult = 1, per spec): read PC at the coordinated
-    // previous timestamp, write next_pc at timestamp+1. x255 lives at addresses
-    // 510/511. Padding rows participate too (they carry PC=1 and chain their
-    // timestamps); the HALT chip's consume_pc/emit_pc bridges the last real write
-    // to the padding chain.
-    //
-    // The timestamp is preprocessed, so `timestamp - 3` never underflows (the
-    // first row of an epoch reads the REGISTER init token at 1) and
-    // `pc_double_read` needs no constraint beyond IS_BIT (spec `cpu.typ`): with
-    // it set, the read lands on this row's own `rs1 = x255` read at `timestamp`,
-    // and nothing else writes x255 there.
-    // -------------------------------------------------------------------------
-    let pc_mult = Multiplicity::One;
-    // prev_ts = ts_base + timestamp - 3*(1 - pc_double_read)
-    let mut prev_ts_terms = timestamp_terms(ts_base, -3);
-    prev_ts_terms.push(LinearTerm::Column {
-        coefficient: 3,
-        column: cols::PC_DOUBLE_READ,
-    });
-    let prev_ts = BusValue::linear(prev_ts_terms);
-    for i in 0..2u64 {
-        let pc_col = if i == 0 { cols::PC_0 } else { cols::PC_1 };
-        let next_pc_col = if i == 0 {
-            cols::NEXT_PC_0
-        } else {
-            cols::NEXT_PC_1
-        };
-        // PC read (sender): consume the existing token.
-        interactions.push(BusInteraction::sender(
-            BusId::Memory,
-            pc_mult.clone(),
-            vec![
-                BusValue::constant(1),
-                BusValue::constant(510 + i),
-                BusValue::constant(0),
-                prev_ts.clone(),
-                BusValue::constant(0),
-                BusValue::Packed {
-                    start_column: pc_col,
-                    packing: Packing::Direct,
-                },
-            ],
-        ));
-        // PC write (receiver): emit the next token at timestamp+1.
-        interactions.push(BusInteraction::receiver(
-            BusId::Memory,
-            pc_mult.clone(),
-            vec![
-                BusValue::constant(1),
-                BusValue::constant(510 + i),
-                BusValue::constant(0),
-                timestamp_slot(ts_base, 1),
-                BusValue::constant(0),
-                BusValue::Packed {
-                    start_column: next_pc_col,
-                    packing: Packing::Direct,
-                },
-            ],
-        ));
-    }
 
     // -------------------------------------------------------------------------
     // BRANCH: target computation (mult = branch_cond).
@@ -1137,7 +1263,7 @@ pub fn bus_interactions(ts_base: u64) -> Vec<BusInteraction> {
     }
 
     // -------------------------------------------------------------------------
-    // ECALL: system-call bus (HALT/COPY/KECCAK/ECSM/HINT receive). mult = ECALL.
+    // ECALL: system-call bus (HALT and the call tables receive). mult = ECALL.
     // ECALL[timestamp, rv1].
     // -------------------------------------------------------------------------
     interactions.push(BusInteraction::sender(
@@ -1154,63 +1280,4 @@ pub fn bus_interactions(ts_base: u64) -> Vec<BusInteraction> {
     ));
 
     interactions
-}
-
-/// MEMW register-read interaction (24 elements: `old(8), is_register, base(2),
-/// value(8), timestamp(2), w2, w4, w8`). Register values are DWordWL (the two
-/// value words are read directly; the remaining 6 byte slots are 0).
-fn memw_register_read(
-    read_flag_col: usize,
-    rs_col: usize,
-    rv_lo_col: usize,
-    rv_hi_col: usize,
-    ts: BusValue,
-) -> BusInteraction {
-    let value_lo = || BusValue::Packed {
-        start_column: rv_lo_col,
-        packing: Packing::Direct,
-    };
-    let value_hi = || BusValue::Packed {
-        start_column: rv_hi_col,
-        packing: Packing::Direct,
-    };
-    BusInteraction::sender(
-        BusId::Memw,
-        Multiplicity::Column(read_flag_col),
-        vec![
-            // old[0..8] = rv (2 words) + 6 zeros
-            value_lo(),
-            value_hi(),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            // is_register = 1
-            BusValue::constant(1),
-            // base_address[0] = 2*rs, base_address[1] = 0
-            BusValue::linear(vec![LinearTerm::Column {
-                coefficient: 2,
-                column: rs_col,
-            }]),
-            BusValue::constant(0),
-            // value[0..8] = rv (2 words) + 6 zeros
-            value_lo(),
-            value_hi(),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            BusValue::constant(0),
-            // timestamp[0..2]
-            ts,
-            BusValue::constant(0),
-            // write2 = 1, write4 = 0, write8 = 0 (register = 2 words)
-            BusValue::constant(1),
-            BusValue::constant(0),
-            BusValue::constant(0),
-        ],
-    )
 }

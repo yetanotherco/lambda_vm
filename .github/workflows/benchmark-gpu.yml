@@ -10,7 +10,7 @@ name: Benchmark GPU (PR)
 # workflow_dispatch.
 #
 # Workload: the real block (see tooling/ethrex-block-converter/README.md), proven with
-# --continuations at the calibrated epoch size below.
+# the BLAKE3 levels prover.
 # Orchestration runs on a GitHub-hosted runner; all GPU work happens on the rented
 # Vast box (provisioned by the template onstart).
 #
@@ -54,32 +54,7 @@ env:
   VAST_IMAGE_DISK: "64"
   # cli features for the ABBA build — the GPU (cuda) prover path plus jemalloc heap stats.
   BENCH_FEATURES: "jemalloc-stats,prover/cuda"
-  # Continuation epoch for the REAL-BLOCK path, from the RTX 5090 calibration on
-  # 2026-07-31 against main @9ccdaf2 (raw traces:
-  # ~/workspace/lambda_vm_bench_cache/gpu_epoch_calib_2026-07-31/, PROVENANCE.txt).
-  # Measured on the 32,607 MiB card, same fixture and CLI, one prove per setting:
-  #
-  #   2^21   70.52 s wall   19,193 MiB VRAM (58.9%)   25 epochs   1.65 GB proof
-  #   2^22   59.87 s wall   23,193 MiB VRAM (71.1%)   13 epochs   1.12 GB proof
-  #   2^23   OOM at 32,079 MiB (98.4%) after 9.7 s — needs ~44 GiB
-  #
-  # So 2^22 is the largest setting that fits a 32 GiB card, and it is ~15% faster than
-  # 2^21 (equivalently, 2^21 is ~18% slower) with 28.9% VRAM headroom left. 2^23 is out
-  # of reach for every card below 48 GiB, not just this one.
-  #
-  # GPU PATH ONLY, and deliberately so. It is NOT pushed into bench_abba.sh's default
-  # (2^20, which the CPU /bench-abba uses) nor into the CLI's
-  # DEFAULT_CONTINUATION_EPOCH_SIZE_LOG2 (also 20): 2^22 needs ~32 GiB of HOST memory on
-  # a CPU build (measured peak RSS on the 124 GiB calibration box; the CUDA path's host
-  # peak is a different number, ~36 GB — see the cpu_ram floor below), which would break
-  # laptops. VRAM is the binding constraint here and host RAM is the binding constraint
-  # there, so the two defaults are not the same question.
-  GPU_REAL_EPOCH_LOG2: "22"
-  # Unique per-run label set on the instance, for easy identification in the Vast console.
-  RUN_LABEL: "gpu-bench-${{ github.run_id }}-${{ github.run_attempt }}"
-  # Pin the Vast CLI to an immutable commit (a PyPI version can be re-published; a commit
-  # hash can't) — avoids pulling untrusted code at run time.
-  VAST_CLI_COMMIT: "28494d92c6c03d887f8375085243c22eb68c5874"
+
 
 jobs:
   benchmark-gpu:
@@ -143,7 +118,7 @@ jobs:
             PAIRS=$((PAIRS + 1))
             echo "::notice::rounded odd pair count up to $PAIRS so AB/BA orders balance"
           fi
-          WORKLOAD="ethrex real block, continuations"
+          WORKLOAD="ethrex real block, BLAKE3 levels"
           {
             echo "pr_num=$OUT_PR_NUM"
             echo "head_sha=$OUT_HEAD_SHA"
@@ -476,8 +451,7 @@ jobs:
           # cli at REF_A (the PR) and origin/main in isolated worktrees, runs PAIRS interleaved
           # A/B/B/A proves, and prints the paired-t CI + Wilcoxon verdict. BENCH_FEATURES routes
           # the build through the CUDA prover path. bench_abba.sh is shared with the CPU ABBA
-          # flow and has its own defaults, so its knobs are pinned explicitly here: the real
-          # block, continuations, the calibrated epoch.
+          # flow. Use the real block with BLAKE3 levels.
           # The harness runs from main, so workflow/script changes take effect post-merge.
           # REBUILD=1: each Vast box is fresh, GPU-specific hardware — always rebuild both
           # binaries (cubin is compiled for the detected arch); never trust a cached binary.
@@ -503,7 +477,7 @@ jobs:
             git fetch --force origin main; $FETCH; \
             git checkout -f origin/main; \
             CARGO_BUILD_JOBS=8 REBUILD=1 CUDARC_PIN=cuda-12080 SYSROOT_DIR=/opt/lambda-vm-sysroot BENCH_FEATURES='$BENCH_FEATURES' \
-            WORKLOAD=real CONTINUATIONS=1 EPOCH_SIZE_LOG2=$GPU_REAL_EPOCH_LOG2 \
+            WORKLOAD=real \
             scripts/bench_abba.sh $REF_A origin/main $PAIRS"
 
           # Absolute seconds don't transfer between hosts (same-price 5090 rentals

@@ -34,12 +34,7 @@
 use executor::elf::Elf;
 use executor::vm::instruction::decoding::{Instruction, InstructionError};
 use executor::vm::memory::U64HashMap;
-use math::polynomial::Polynomial;
-use stark::commitment::{ROWS_PER_LEAF, commit_bit_reversed};
-use stark::config::Commitment;
 use stark::lookup::{BusInteraction, BusValue, Multiplicity, Packing};
-use stark::proof::options::ProofOptions;
-use stark::prover::evaluate_polynomial_on_lde_domain;
 use stark::trace::TraceTable;
 
 use super::types::{BusId, FE, GoldilocksExtension, GoldilocksField, VmTable};
@@ -88,6 +83,25 @@ pub const NUM_PRECOMPUTED_COLS: usize = 5;
 /// Map from PC to row index in the DECODE trace table.
 pub type PcToRow = U64HashMap<usize>;
 
+/// DECODE's instructions in row order, by pc, trap words left out: a trap
+/// word ([`Instruction::Trap`]: `unimp`, a CSR access, EBREAK, ...) has no
+/// row, as a pc outside the executable segments has none, so a CPU row at its
+/// pc has no DECODE row to look up and no proof steps through it. Every row
+/// builder reads this, whatever map it is given.
+///
+/// Sorted by the unique pc so the ELF-derived commitment depends only on the
+/// program: hash-map iteration would let a capacity or hasher change move a
+/// verifier's pinned root for the same ELF.
+fn rows_of(instructions: &U64HashMap<Instruction>) -> Vec<(u64, Instruction)> {
+    let mut rows: Vec<(u64, Instruction)> = instructions
+        .iter()
+        .filter(|(_, instr)| !instr.is_trap())
+        .map(|(&pc, &instr)| (pc, instr))
+        .collect();
+    rows.sort_unstable_by_key(|(pc, _)| *pc);
+    rows
+}
+
 /// Generates the DECODE trace table from the instructions map.
 ///
 /// Returns the trace table and a map from PC to row index for use with
@@ -95,18 +109,19 @@ pub type PcToRow = U64HashMap<usize>;
 ///
 /// ## Padding
 ///
-/// Empty rows use pc=7 with EBREAK=1, which makes them unprovable
-/// since CPU asserts EBREAK=0.
+/// Empty rows hold pc = 1 with every flag 0 and multiplicity 0. There is no
+/// EBREAK flag: EBREAK is a trap word, and a trap word's pc has no row.
 pub fn generate_decode_trace(
     instructions: &U64HashMap<Instruction>,
 ) -> (TraceTable<GoldilocksField, GoldilocksExtension>, PcToRow) {
-    // Build entries and PC-to-row mapping
+    let entries = rows_of(instructions);
+
     let mut pc_to_row = PcToRow::default();
     pc_to_row.reserve(instructions.len() + 1);
-    let entries: Vec<_> = instructions
-        .iter()
+    let entries: Vec<_> = entries
+        .into_iter()
         .enumerate()
-        .map(|(row_idx, (&pc, &instr))| {
+        .map(|(row_idx, (pc, instr))| {
             pc_to_row.insert(pc, row_idx);
             // instruction_length = 4 (RV64C compressed decode is a separate workstream).
             DecodeEntry::from_instruction(pc, instr, 4)
@@ -172,6 +187,171 @@ pub fn generate_decode_trace(
     (trace, pc_to_row)
 }
 
+/// Every instruction of a program decoded once, in the DECODE table's row
+/// order: the entry of row `r` is [`generate_decode_trace`]'s row `r` (both
+/// sort the pcs), and the CPU padding entry's row follows the last
+/// instruction's. A CPU op keeps its DECODE row instead of a copy of the entry
+/// ([`super::cpu::CpuOperation`]), so its decode is one indexed read here and
+/// its DECODE lookup is counted by row, with no pc search.
+#[derive(Debug)]
+pub struct DecodeTable {
+    /// The entries, in pc order.
+    entries: Vec<DecodeEntry>,
+    /// `(first pc, its row, number of pcs)` of each run of pcs 4 apart,
+    /// ascending: a pc's row is found by run, not by hashing.
+    runs: Vec<(u64, u32, u32)>,
+}
+
+#[cfg(test)]
+impl DecodeTable {
+    /// The entries, in pc order: entry `r` is DECODE row `r`.
+    pub(crate) fn entries(&self) -> &[DecodeEntry] {
+        &self.entries
+    }
+
+    /// The runs of pcs 4 apart, ascending: `(first pc, its row, number of pcs)`.
+    pub(crate) fn runs(&self) -> &[(u64, u32, u32)] {
+        &self.runs
+    }
+}
+
+impl DecodeTable {
+    /// The table of `instructions`, each decoded as the DECODE trace decodes
+    /// it (length 4).
+    ///
+    /// # Panics
+    /// If the program has 2^32 − 1 instructions or more (rows are `u32`).
+    pub fn from_instructions(instructions: &U64HashMap<Instruction>) -> Self {
+        // The rows of `generate_decode_trace`, in its order.
+        let rows = rows_of(instructions);
+        assert!(
+            rows.len() < u32::MAX as usize,
+            "{} instructions do not fit u32 DECODE rows",
+            rows.len()
+        );
+        let mut entries = Vec::with_capacity(rows.len());
+        let mut runs: Vec<(u64, u32, u32)> = Vec::new();
+        for (pc, instruction) in rows {
+            let row = entries.len() as u32;
+            entries.push(DecodeEntry::from_instruction(pc, instruction, 4));
+            match runs.last_mut() {
+                Some((first, _, len)) if first.checked_add(4 * *len as u64) == Some(pc) => {
+                    *len += 1
+                }
+                _ => runs.push((pc, row, 1)),
+            }
+        }
+        Self { entries, runs }
+    }
+
+    /// The DECODE row of the instruction at `pc`, if the program has one: the
+    /// last run starting at or below `pc`, if it holds it (the runs ascend and
+    /// do not overlap), as the card's fill finds it
+    /// (`multilinear::records::DecodeRecords::row`). A binary search: trap
+    /// words split a program into many runs, and the walk asks once a cycle.
+    #[inline]
+    pub fn row(&self, pc: u64) -> Option<u32> {
+        let at = self.runs.partition_point(|&(first, _, _)| first <= pc);
+        let &(first, row, len) = self.runs.get(at.checked_sub(1)?)?;
+        let offset = pc - first;
+        let index = offset / 4;
+        (offset.is_multiple_of(4) && index < u64::from(len)).then(|| row + index as u32)
+    }
+
+    /// The table as the card's CPU fill reads it
+    /// (`multilinear::records::DecodeRecords`): each entry's pc, immediate and
+    /// decoded fields as bytes, in row order, and the runs. `None` for a
+    /// program with no instruction.
+    pub(crate) fn card_records(&self) -> Option<multilinear::records::DecodeRecords> {
+        use multilinear::records::{DecodeRecords, DecodeRow, DecodeRun};
+        let entries = self
+            .entries
+            .iter()
+            .map(|e| {
+                let f = &e.fields;
+                DecodeRow {
+                    pc: e.pc,
+                    imm: e.imm,
+                    read_register1: u8::from(f.read_register1),
+                    read_register2: u8::from(f.read_register2),
+                    write_register: u8::from(f.write_register),
+                    word_instr: u8::from(f.word_instr),
+                    alu: u8::from(f.alu),
+                    add: u8::from(f.add),
+                    sub: u8::from(f.sub),
+                    memory: u8::from(f.memory),
+                    branch: u8::from(f.branch),
+                    ecall: u8::from(f.ecall),
+                    rs1: f.rs1,
+                    rs2: f.rs2,
+                    rd: f.rd,
+                    half_instruction_length: f.half_instruction_length,
+                    alu_flags: f.alu_flags,
+                    mem_flags: f.mem_flags,
+                }
+            })
+            .collect();
+        let runs = self
+            .runs
+            .iter()
+            .map(|&(first_pc, row, len)| DecodeRun { first_pc, row, len })
+            .collect();
+        DecodeRecords::new(entries, runs)
+    }
+
+    /// The entry of DECODE row `row` (a row [`Self::row`] returned).
+    #[inline]
+    pub fn entry(&self, row: u32) -> &DecodeEntry {
+        &self.entries[row as usize]
+    }
+
+    /// The DECODE row of the CPU padding entry (`pc = CPU_PADDING_PC`).
+    pub fn padding_row(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// `op` with its decode.
+    #[inline]
+    pub fn op<'a>(&'a self, op: &'a super::cpu::CpuOperation) -> super::cpu::CpuOp<'a> {
+        super::cpu::CpuOp::new(self.entry(op.decode_row), op)
+    }
+}
+
+/// Counts one DECODE lookup per row of `rows` into the MU column (rows a
+/// [`DecodeTable`] gives).
+pub fn count_rows(
+    trace: &mut TraceTable<GoldilocksField, GoldilocksExtension>,
+    rows: impl IntoIterator<Item = usize>,
+) {
+    for row in rows {
+        let current = trace.main_table.get(row, cols::MU);
+        trace.main_table.set_fe(row, cols::MU, current + FE::one());
+    }
+}
+
+/// Adds `counts[row]` DECODE lookups to each row's MU column at once: the
+/// column [`count_rows`] leaves after `counts[row]` lookups of that row, the
+/// field's sums being exact. Rows with no count are not touched. The first
+/// counted row the trace does not have is the error.
+pub fn add_row_counts(
+    trace: &mut TraceTable<GoldilocksField, GoldilocksExtension>,
+    counts: &[u64],
+) -> Result<(), usize> {
+    for (row, &n) in counts.iter().enumerate() {
+        if n == 0 {
+            continue;
+        }
+        if row >= trace.main_table.height {
+            return Err(row);
+        }
+        let current = trace.main_table.get(row, cols::MU);
+        trace
+            .main_table
+            .set_fe(row, cols::MU, current + FE::from(n));
+    }
+    Ok(())
+}
+
 /// Updates multiplicities in the DECODE trace table.
 ///
 /// For each PC in `lookups`, increments the MU column in the corresponding row.
@@ -229,201 +409,80 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
 // Precomputed commitment
 // =========================================================================
 
-/// Computes the LDE commitment for DECODE precomputed columns.
+/// The precomputed columns themselves, `0..NUM_PRECOMPUTED_COLS` of the DECODE
+/// trace: the program's instruction table.
 ///
-/// This builds a Merkle tree over the LDE (Low Degree Extension) of the precomputed
-/// columns (PC_0, PC_1, PACKED_DECODE, IMM_0, IMM_1), matching exactly how the prover
-/// commits to traces.
-///
-/// Used by both prover (sanity check) and verifier (soundness check). Pure
-/// library function — no caching, no side effects. Callers manage their own
-/// caching, hardcoding, or recomputation policy as needed:
-///
-/// * **Always recompute**: call this function (or [`commitment_from_elf`])
-///   on every verify. Simple and slow.
-/// * **Cache once per process**: wrap the call in a `OnceLock` /
-///   `HashMap<elf_hash, Commitment>` at the caller site. Useful for native
-///   verifiers that check many proofs of the same ELF in one process.
-/// * **Compile-time constant**: call this function once offline (e.g. from
-///   a one-off test in the consumer crate that prints the result), then
-///   store the resulting bytes as a `const [u8; 32]` in the caller's
-///   source. Useful for the recursion guest where in-VM recomputation is
-///   too expensive.
-///
-/// ## Arguments
-/// * `instructions` - The program's instruction map (PC → Instruction)
-/// * `options` - Proof options containing blowup factor and coset offset
-///
-/// ## Returns
-/// The Merkle root commitment over the LDE of precomputed columns.
-pub fn compute_precomputed_commitment(
-    instructions: &U64HashMap<Instruction>,
-    options: &ProofOptions,
-) -> Commitment {
-    // Step 1: Generate trace (MU=0, we only need precomputed columns)
+/// The multilinear path checks a proof's claimed openings against these instead
+/// of comparing a commitment, so it needs the values and not just their root.
+/// This is what binds a proof to the program it claims to run.
+pub fn preprocessed_columns(instructions: &U64HashMap<Instruction>) -> Vec<Vec<FE>> {
+    // MU=0: only the precomputed columns are wanted.
     let (trace, _pc_to_row) = generate_decode_trace(instructions);
     let num_rows = trace.num_rows();
-
-    // Step 2: Extract precomputed columns (0..NUM_PRECOMPUTED_COLS)
-    let columns: Vec<Vec<FE>> = (0..NUM_PRECOMPUTED_COLS)
+    (0..NUM_PRECOMPUTED_COLS)
         .map(|col_idx| {
             (0..num_rows)
                 .map(|row_idx| *trace.main_table.get(row_idx, col_idx))
                 .collect()
         })
-        .collect();
-
-    // Step 3: Interpolate each column to a polynomial
-    let polys: Vec<Polynomial<FE>> = columns
-        .iter()
-        .map(|col| {
-            Polynomial::interpolate_fft::<GoldilocksField>(col)
-                .expect("FFT interpolation failed for decode column")
-        })
-        .collect();
-
-    // Step 4: Evaluate polynomials on LDE domain (N * blowup_factor points)
-    let blowup_factor = options.blowup_factor as usize;
-    let coset_offset = FE::from(options.coset_offset);
-    let lde_columns: Vec<Vec<FE>> = polys
-        .iter()
-        .map(|poly| {
-            evaluate_polynomial_on_lde_domain(poly, blowup_factor, num_rows, &coset_offset)
-                .expect("LDE evaluation failed for decode polynomial")
-        })
-        .collect();
-
-    let (_, root) = commit_bit_reversed(&lde_columns, ROWS_PER_LEAF)
-        .expect("Failed to build Merkle tree for decode LDE");
-    root
+        .collect()
 }
 
 // =========================================================================
 // ELF to Instructions (for verifier)
 // =========================================================================
 
+/// A program's instructions by pc: [`instructions_from_elf`]'s map.
+pub type Instructions = U64HashMap<Instruction>;
+
 /// Extract instructions from an ELF without running the executor.
 ///
 /// This is the minimal computation needed for verifier to compute
-/// the DECODE commitment from the program.
-pub fn instructions_from_elf(elf: &Elf) -> Result<U64HashMap<Instruction>, InstructionError> {
+/// the DECODE commitment from the program. Prover and verifier both build
+/// DECODE from this map. A trap word is left out: it has no DECODE row
+/// ([`rows_of`]), so a run that steps through it has no proof.
+pub fn instructions_from_elf(elf: &Elf) -> Result<Instructions, InstructionError> {
     let mut map = U64HashMap::default();
     for seg in elf.data.iter().filter(|s| s.is_executable) {
+        #[cfg(test)]
+        let as_nops = TRAPS_AS_NOPS
+            .lock()
+            .is_ok_and(|segments| segments.contains(&seg.values));
         for (i, &word) in seg.values.iter().enumerate() {
             let pc = seg.base_addr + (i as u64 * 4);
-            map.insert(pc, Instruction::parse(word)?);
+            let instruction = Instruction::parse(word)?;
+            #[cfg(test)]
+            if as_nops && instruction.is_trap() {
+                map.insert(pc, TRAP_AS_NOP);
+                continue;
+            }
+            if instruction.is_trap() {
+                // A trap word leaves its pc with no instruction. `remove`, not
+                // a skip: `Elf::load` refuses overlapping segments, but an
+                // `Elf` built another way could put one there first.
+                map.remove(&pc);
+            } else {
+                map.insert(pc, instruction);
+            }
         }
     }
     Ok(map)
 }
 
-/// Compute DECODE commitment directly from an ELF.
-///
-/// Thin convenience wrapper around [`instructions_from_elf`] + [`compute_precomputed_commitment`].
-/// Pure library function — no caching, always recomputes. Callers that need
-/// caching, hardcoding, or a different policy should wrap this call at their
-/// site (see [`compute_precomputed_commitment`] for the policy options).
-///
-/// This is what the verifier uses — no executor needed.
-pub fn commitment_from_elf(
-    elf: &Elf,
-    options: &ProofOptions,
-) -> Result<Commitment, InstructionError> {
-    let instructions = instructions_from_elf(elf)?;
-    Ok(compute_precomputed_commitment(&instructions, options))
-}
+/// Tests only: executable segments, by their words, whose trap words
+/// [`instructions_from_elf`] keeps as [`TRAP_AS_NOP`]: the DECODE of a prover
+/// (or a verifier) that runs a trap as a no-op, for a forging test. Keyed by
+/// the words, so no other test's program is touched.
+#[cfg(test)]
+pub(crate) static TRAPS_AS_NOPS: std::sync::Mutex<Vec<Vec<u32>>> =
+    std::sync::Mutex::new(Vec::new());
 
-// =========================================================================
-// Combined ELF processing (DECODE only)
-// =========================================================================
-
-/// Result of ELF processing for DECODE table.
-pub struct ElfTables {
-    /// DECODE trace table
-    pub decode: TraceTable<GoldilocksField, GoldilocksExtension>,
-    /// PC to row mapping for DECODE multiplicities
-    pub pc_to_row: PcToRow,
-}
-
-/// Process ELF to generate DECODE table from executable segments.
-///
-/// ## Returns
-///
-/// - `decode`: DECODE trace with all instructions from executable segments
-/// - `pc_to_row`: Map from PC to row index for DECODE multiplicity updates
-///
-/// Table has multiplicities initialized to 0.
-pub fn tables_from_elf(elf: &Elf) -> Result<ElfTables, InstructionError> {
-    let mut decode_entries = Vec::new();
-    let mut pc_to_row = PcToRow::default();
-    pc_to_row.reserve(elf.data.iter().map(|s| s.values.len()).sum());
-
-    // Process all ELF segments for DECODE (only executable segments)
-    for segment in &elf.data {
-        if segment.is_executable {
-            for (i, &word) in segment.values.iter().enumerate() {
-                let addr = segment.base_addr + (i as u64 * 4);
-                let instruction = Instruction::parse(word)?;
-                pc_to_row.insert(addr, decode_entries.len());
-                decode_entries.push(DecodeEntry::from_instruction(addr, instruction, 4));
-            }
-        }
-    }
-
-    // Build DECODE table
-    let decode = build_decode_table(decode_entries, &mut pc_to_row);
-
-    Ok(ElfTables { decode, pc_to_row })
-}
-
-/// Build DECODE trace table from entries.
-fn build_decode_table(
-    entries: Vec<DecodeEntry>,
-    pc_to_row: &mut PcToRow,
-) -> TraceTable<GoldilocksField, GoldilocksExtension> {
-    // Add CPU padding entry
-    let cpu_padding_row = entries.len();
-    pc_to_row.insert(super::cpu::CPU_PADDING_PC, cpu_padding_row);
-    let cpu_padding_entry = DecodeEntry {
-        pc: super::cpu::CPU_PADDING_PC,
-        ..Default::default()
-    };
-
-    // Pad to next power of 2, minimum 2
-    let num_entries = entries.len() + 1;
-    let num_rows = num_entries.next_power_of_two().max(2);
-    let mut trace = TraceTable::new_main(
-        crate::tables::types::zeroed_fe_vec(num_rows * cols::NUM_COLUMNS),
-        cols::NUM_COLUMNS,
-        1,
-    );
-    let table = &mut trace.main_table;
-
-    // Fill actual entries
-    for (row_idx, entry) in entries.iter().enumerate() {
-        table.set_dword_wl(row_idx, cols::PC_0, entry.pc);
-        table.set_u64(row_idx, cols::PACKED_DECODE, entry.packed_decode());
-        table.set_dword_wl(row_idx, cols::IMM_0, entry.imm);
-    }
-
-    // Write CPU padding entry
-    {
-        table.set_dword_wl(cpu_padding_row, cols::PC_0, cpu_padding_entry.pc);
-        table.set_u64(
-            cpu_padding_row,
-            cols::PACKED_DECODE,
-            cpu_padding_entry.packed_decode(),
-        );
-        table.set_dword_wl(cpu_padding_row, cols::IMM_0, cpu_padding_entry.imm);
-    }
-
-    // Fill padding rows with DECODE padding pattern
-    let padding_entry = DecodeEntry::padding_entry();
-    for row_idx in num_entries..num_rows {
-        table.set_dword_wl(row_idx, cols::PC_0, padding_entry.pc);
-        table.set_u64(row_idx, cols::PACKED_DECODE, padding_entry.packed_decode());
-        table.set_dword_wl(row_idx, cols::IMM_0, padding_entry.imm);
-    }
-
-    trace
-}
+/// Tests only: `addi x0, x0, 0`, the no-op row a trap word is given under
+/// [`TRAPS_AS_NOPS`].
+#[cfg(test)]
+pub(crate) const TRAP_AS_NOP: Instruction = Instruction::ArithImm {
+    dst: 0,
+    src: 0,
+    imm: 0,
+    op: executor::vm::instruction::decoding::ArithOp::Add,
+};

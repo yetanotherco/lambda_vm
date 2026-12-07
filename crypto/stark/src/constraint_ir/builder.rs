@@ -54,6 +54,8 @@ pub struct IrBuilder<F: IsField = GoldilocksField, E: IsField = GoldilocksExtens
     base_consts: Vec<FieldElement<F>>,
     ext_consts: Vec<FieldElement<E>>,
     roots: Vec<u32>,
+    /// How many times [`Self::emit`] was called for each index.
+    emitted: Vec<u8>,
 }
 
 impl<F: IsField, E: IsField> Default for IrBuilder<F, E> {
@@ -72,6 +74,7 @@ impl<F: IsField, E: IsField> IrBuilder<F, E> {
             base_consts: Vec::new(),
             ext_consts: Vec::new(),
             roots: Vec::new(),
+            emitted: Vec::new(),
         };
         // Reserve id 0 = ConstBase(0) = base-field zero. `const_base(0)` will
         // dedup to this.
@@ -261,11 +264,21 @@ impl<F: IsField, E: IsField> IrBuilder<F, E> {
     /// `roots` is indexed by `constraint_idx` (grown/filled with sentinel `0`
     /// as needed), so constraints can be captured in any order and a full
     /// per-table program ends up with `roots[c]` = constraint `c`'s value.
+    ///
+    /// A second write to an index is refused: the first expression stays and
+    /// the index is recorded in the program's
+    /// [`emit_faults`](ConstraintProgram::emit_faults), which a layout refuses
+    /// ([`crate::constraints::builder::check_captured_constraints`]).
+    /// Overwriting would keep the second and drop the first silently.
     pub fn emit(&mut self, constraint_idx: usize, e: Expr) {
         if self.roots.len() <= constraint_idx {
             self.roots.resize(constraint_idx + 1, 0);
+            self.emitted.resize(constraint_idx + 1, 0);
         }
-        self.roots[constraint_idx] = e.id;
+        self.emitted[constraint_idx] = self.emitted[constraint_idx].saturating_add(1);
+        if self.emitted[constraint_idx] == 1 {
+            self.roots[constraint_idx] = e.id;
+        }
     }
 
     /// Consume the builder and produce the captured program.
@@ -274,6 +287,10 @@ impl<F: IsField, E: IsField> IrBuilder<F, E> {
     /// that are base-field ([`Dim::Base`]) rooted, matching
     /// `AIR::num_base_transition_constraints()`.
     pub fn finish(self, num_base: usize) -> ConstraintProgram<F, E> {
+        let emit_faults = (self.emitted.iter().enumerate())
+            .filter(|&(_, &n)| n != 1)
+            .map(|(i, _)| i)
+            .collect();
         ConstraintProgram {
             nodes: self.nodes,
             dims: self.dims,
@@ -281,6 +298,7 @@ impl<F: IsField, E: IsField> IrBuilder<F, E> {
             ext_consts: self.ext_consts,
             roots: self.roots,
             num_base,
+            emit_faults,
         }
     }
 }

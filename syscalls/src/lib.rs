@@ -1,4 +1,6 @@
 pub mod allocator;
+pub mod arith;
+pub mod bn254;
 pub mod ef_io;
 // Guest-only: `_start` + the imported `main` are entry symbols that collide
 // with the host C runtime / test harness (Linux errors with "entry symbol
@@ -6,6 +8,14 @@ pub mod ef_io;
 // host tests passed locally). Same treatment as the global allocator gating.
 #[cfg(target_arch = "riscv64")]
 pub mod entrypoint;
-pub mod keccak;
+pub mod fp254;
+pub mod fp381;
+// Host model of the runtime's `memcmp` in `entrypoint.rs`, swept natively.
+#[cfg(test)]
+mod memcmp_model;
+// Host model of the `fast-memcpy` routine in `entrypoint.rs`, swept natively.
+#[cfg(test)]
+mod memcpy_model;
 pub mod random;
+pub mod sha256;
 pub mod syscalls;

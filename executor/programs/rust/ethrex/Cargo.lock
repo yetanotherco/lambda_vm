@@ -36,6 +36,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 
 [[package]]
+name = "ark-bls12-381"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3df4dcc01ff89867cd86b0da835f23c3f02738353aaee7dde7495af71363b8d5"
+dependencies = [
+ "ark-ec",
+ "ark-ff",
+ "ark-serialize",
+ "ark-std",
+]
+
+[[package]]
 name = "ark-bn254"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -660,6 +672,7 @@ dependencies = [
 name = "ethrex"
 version = "0.1.0"
 dependencies = [
+ "ethrex-common",
  "ethrex-guest-program",
  "lambda-vm-ethrex-crypto",
  "lambda-vm-syscalls",
@@ -669,7 +682,7 @@ dependencies = [
 [[package]]
 name = "ethrex-common"
 version = "23.0.0"
-source = "git+https://github.com/lambdaclass/ethrex.git?rev=797df5540c7d35cafd69b6971a74b2a49c67d1dd#797df5540c7d35cafd69b6971a74b2a49c67d1dd"
+source = "git+https://github.com/yetanotherco/ethrex.git?rev=b65f285921f069244947c26fce867a57b3ac3e95#b65f285921f069244947c26fce867a57b3ac3e95"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -701,7 +714,7 @@ dependencies = [
 [[package]]
 name = "ethrex-crypto"
 version = "23.0.0"
-source = "git+https://github.com/lambdaclass/ethrex.git?rev=797df5540c7d35cafd69b6971a74b2a49c67d1dd#797df5540c7d35cafd69b6971a74b2a49c67d1dd"
+source = "git+https://github.com/yetanotherco/ethrex.git?rev=b65f285921f069244947c26fce867a57b3ac3e95#b65f285921f069244947c26fce867a57b3ac3e95"
 dependencies = [
  "ark-bn254",
  "ark-ec",
@@ -721,7 +734,7 @@ dependencies = [
 [[package]]
 name = "ethrex-guest-program"
 version = "23.0.0"
-source = "git+https://github.com/lambdaclass/ethrex.git?rev=797df5540c7d35cafd69b6971a74b2a49c67d1dd#797df5540c7d35cafd69b6971a74b2a49c67d1dd"
+source = "git+https://github.com/yetanotherco/ethrex.git?rev=b65f285921f069244947c26fce867a57b3ac3e95#b65f285921f069244947c26fce867a57b3ac3e95"
 dependencies = [
  "bytes",
  "ethereum-types",
@@ -740,7 +753,7 @@ dependencies = [
 [[package]]
 name = "ethrex-l2-common"
 version = "23.0.0"
-source = "git+https://github.com/lambdaclass/ethrex.git?rev=797df5540c7d35cafd69b6971a74b2a49c67d1dd#797df5540c7d35cafd69b6971a74b2a49c67d1dd"
+source = "git+https://github.com/yetanotherco/ethrex.git?rev=b65f285921f069244947c26fce867a57b3ac3e95#b65f285921f069244947c26fce867a57b3ac3e95"
 dependencies = [
  "bytes",
  "ethereum-types",
@@ -758,7 +771,7 @@ dependencies = [
 [[package]]
 name = "ethrex-levm"
 version = "23.0.0"
-source = "git+https://github.com/lambdaclass/ethrex.git?rev=797df5540c7d35cafd69b6971a74b2a49c67d1dd#797df5540c7d35cafd69b6971a74b2a49c67d1dd"
+source = "git+https://github.com/yetanotherco/ethrex.git?rev=b65f285921f069244947c26fce867a57b3ac3e95#b65f285921f069244947c26fce867a57b3ac3e95"
 dependencies = [
  "bytes",
  "derive_more",
@@ -776,7 +789,7 @@ dependencies = [
 [[package]]
 name = "ethrex-rlp"
 version = "23.0.0"
-source = "git+https://github.com/lambdaclass/ethrex.git?rev=797df5540c7d35cafd69b6971a74b2a49c67d1dd#797df5540c7d35cafd69b6971a74b2a49c67d1dd"
+source = "git+https://github.com/yetanotherco/ethrex.git?rev=b65f285921f069244947c26fce867a57b3ac3e95#b65f285921f069244947c26fce867a57b3ac3e95"
 dependencies = [
  "bytes",
  "ethereum-types",
@@ -786,7 +799,7 @@ dependencies = [
 [[package]]
 name = "ethrex-trie"
 version = "23.0.0"
-source = "git+https://github.com/lambdaclass/ethrex.git?rev=797df5540c7d35cafd69b6971a74b2a49c67d1dd#797df5540c7d35cafd69b6971a74b2a49c67d1dd"
+source = "git+https://github.com/yetanotherco/ethrex.git?rev=b65f285921f069244947c26fce867a57b3ac3e95#b65f285921f069244947c26fce867a57b3ac3e95"
 dependencies = [
  "anyhow",
  "bytes",
@@ -806,7 +819,7 @@ dependencies = [
 [[package]]
 name = "ethrex-vm"
 version = "23.0.0"
-source = "git+https://github.com/lambdaclass/ethrex.git?rev=797df5540c7d35cafd69b6971a74b2a49c67d1dd#797df5540c7d35cafd69b6971a74b2a49c67d1dd"
+source = "git+https://github.com/yetanotherco/ethrex.git?rev=b65f285921f069244947c26fce867a57b3ac3e95#b65f285921f069244947c26fce867a57b3ac3e95"
 dependencies = [
  "bytes",
  "derive_more",
@@ -1182,6 +1195,11 @@ checksum = "a4933f3f57a8e9d9da04db23fb153356ecaf00cbd14aee46279c33dc80925c37"
 name = "lambda-vm-ethrex-crypto"
 version = "0.1.0"
 dependencies = [
+ "ark-bls12-381",
+ "ark-bn254",
+ "ark-ec",
+ "ark-ff",
+ "ark-serialize",
  "ethrex-crypto",
  "k256",
  "lambda-vm-syscalls",

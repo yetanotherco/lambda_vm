@@ -1,0 +1,54 @@
+cargo-features = ["profile-rustflags"]
+
+[workspace]
+
+# Same whole-program optimisation as the ethrex guest beside this one.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+# GP2's trie crate uses `if let` guards, stable only after the Makefile's guest
+# toolchain (nightly-2026-02-01); the feature is enabled for that crate alone
+# (enabling it everywhere fails on `core`, which already has it).
+[profile.release.package.trie]
+rustflags = ["-Z", "crate-attr=feature(if_let_guard)"]
+
+[package]
+name = "ethrex_gp2"
+version = "0.1.0"
+edition = "2024"
+
+# The stateless validator of ethrex's guest-program-v2 (crates/guest-program-v2 of
+# lambdaclass/ethrex): its six no_std crates, all at one revision. They read a
+# schema-prefixed SSZ input (tooling/gp2-input writes one from a block cache) and
+# have no dependency outside the six. Our target is `os = "zkvm"` with no
+# `zisk` vendor, so every ZisK arm in them is compiled out, and so are the
+# host-only test oracles of `crypto`.
+#
+# Pinned to yetanotherco/ethrex, branch lambda-vm/gp2-levers: ethrex's f0bbb995
+# plus, in order: the evm crate's `extern-arith` feature, through which the opcode
+# hooks in src/crypto.rs take ADDMOD, MULMOD, DIV, MOD, SDIV and SMOD; and the
+# JUMPDEST analysis unrolled eight opcodes a step; and the `tail-calls` feature,
+# with which the threaded interpreter's handlers hand over with guaranteed tail
+# calls (`become`), as on ZisK, which this guest's nightly lowers on riscv64.
+[dependencies]
+gp2-crypto = { git = "https://github.com/yetanotherco/ethrex.git", rev = "8a35aafa0784f753aebb847e857e452dce4f24d8", package = "crypto" }
+gp2-primitives = { git = "https://github.com/yetanotherco/ethrex.git", rev = "8a35aafa0784f753aebb847e857e452dce4f24d8", package = "primitives" }
+gp2-evm = { git = "https://github.com/yetanotherco/ethrex.git", rev = "8a35aafa0784f753aebb847e857e452dce4f24d8", package = "evm", features = ["extern-arith", "tail-calls"] }
+gp2-ssz = { git = "https://github.com/yetanotherco/ethrex.git", rev = "8a35aafa0784f753aebb847e857e452dce4f24d8", package = "ssz" }
+gp2-stateless = { git = "https://github.com/yetanotherco/ethrex.git", rev = "8a35aafa0784f753aebb847e857e452dce4f24d8", package = "stateless" }
+gp2-trie = { git = "https://github.com/yetanotherco/ethrex.git", rev = "8a35aafa0784f753aebb847e857e452dce4f24d8", package = "trie" }
+
+[target.'cfg(target_arch = "riscv64")'.dependencies]
+lambda-vm-syscalls = { path = "../../../../syscalls" }
+# Our accelerated provider of the ethrex guest; the adapter in src/crypto.rs
+# routes GP2's `Crypto` trait to it.
+lambda-vm-ethrex-crypto = { path = "../../../../crypto/ethrex-crypto" }
+# The trait the provider implements (its methods are called through it).
+ethrex-crypto = { git = "https://github.com/lambdaclass/ethrex.git", rev = "797df5540c7d35cafd69b6971a74b2a49c67d1dd", package = "ethrex-crypto", default-features = false }
+
+# The provider is built against the same ethrex fork as the ethrex guest
+# (executor/programs/rust/ethrex/Cargo.toml), whose trait carries the
+# arithmetic hooks the provider implements.
+[patch."https://github.com/lambdaclass/ethrex.git"]
+ethrex-crypto = { git = "https://github.com/yetanotherco/ethrex.git", rev = "b65f285921f069244947c26fce867a57b3ac3e95" }

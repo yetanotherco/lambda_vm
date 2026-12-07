@@ -1,7 +1,8 @@
-// `StorageMode::Disk` uses `memmap2`, which does not build on wasm32.
-// Fail at the crate root rather than as a transitive memmap2 error.
-#[cfg(all(target_arch = "wasm32", feature = "disk-spill"))]
-compile_error!("the `disk-spill` feature requires memmap2, which does not compile on wasm32");
+#[cfg(all(
+    any(target_arch = "riscv64", feature = "wasm"),
+    feature = "test-faults"
+))]
+compile_error!("the RISC-V and WASM verifiers cannot be built with test-faults");
 
 #[cfg(feature = "debug-checks")]
 pub mod bus_debug;
@@ -10,34 +11,31 @@ pub mod constraint_ir;
 pub mod constraints;
 pub mod context;
 pub mod debug;
-pub mod domain;
+pub mod device_set;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod examples;
 pub mod frame;
-pub mod fri;
-#[cfg(feature = "cuda")]
-pub mod gpu_lde;
 pub mod grinding;
 #[cfg(feature = "instruments")]
 pub mod instruments;
-#[cfg(feature = "cuda")]
-pub mod logup_gpu;
 pub mod lookup;
-pub mod ood;
-pub(crate) mod par;
+pub mod multilinear_air;
+pub mod multilinear_block;
+pub mod multilinear_logup;
+pub mod multilinear_table;
+// `narrow` is #1013's packed-trace form, imported byte-identical (#1013 is
+// its one source of truth). Some of its parts serve #1013's prover only.
+#[allow(dead_code)]
+pub mod narrow;
+pub mod phase_b_split;
 pub mod profile_markers;
 pub mod proof;
-pub mod prover;
-pub mod r4_denoms;
-#[cfg(feature = "disk-spill")]
-pub mod storage_mode;
+pub mod prove_split;
+pub mod regen;
 pub mod table;
 pub mod trace;
 pub mod traits;
-pub mod verifier;
 
-#[cfg(test)]
-pub mod test_utils;
 #[cfg(test)]
 pub mod tests;
 

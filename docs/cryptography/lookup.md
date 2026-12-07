@@ -2,7 +2,7 @@
 
 Lambda VM uses **LogUp** lookup arguments to connect its trace tables. Each table generates and consumes "tokens" on one or more **named buses**; the system is sound when, across every bus, the total sender contribution equals the total receiver contribution.
 
-Lookups are how the prover proves cross-table relations without duplicating constraints. For example, the CPU table proves it dispatched a bitwise AND instruction by sending a token `(AndByte, x, y, x & y)` on the `AndByte` bus; the BITWISE table proves it has a row matching that token by sending a receiver token on the same bus. If both sides match, the bus balances. If a sender has no matching receiver (or vice versa), the bus does not balance and verification fails.
+Lookups are how the prover proves cross-table relations without duplicating constraints. For example, the BITWISE table provides the byte-level AND, OR and XOR results: a table that needs `x & y` on bytes sends a token `(opsel, x, y, x & y)` on the `ByteAlu` bus, and the BITWISE table proves it has a row matching that token by sending a receiver token on the same bus. If both sides match, the bus balances. If a sender has no matching receiver (or vice versa), the bus does not balance and verification fails.
 
 The implementation lives in [`crypto/stark/src/lookup.rs`](../../crypto/stark/src/lookup.rs).
 
@@ -21,7 +21,7 @@ pub struct BusInteraction {
 
 | Field | Role |
 |---|---|
-| `bus_id` | Names the bus. Senders and receivers must use the same `bus_id` for their tokens to match. Different buses use different IDs so that, e.g., an `And` token doesn't accidentally cancel an `Xor` token. |
+| `bus_id` | Names the bus. Senders and receivers must use the same `bus_id` for their tokens to match. Different buses use different IDs so that, e.g., a `Memw` token doesn't accidentally cancel an `Alu` token. |
 | `multiplicity` | How many times this row contributes (see below). |
 | `values` | The token payload — the data being looked up. |
 | `is_sender` | Carries the sign. Senders add to the bus sum, receivers subtract. The balance check is `Σ sender − Σ receiver = 0`. |
@@ -35,28 +35,28 @@ Bus IDs are declared in [`prover/src/tables/types.rs`](../../prover/src/tables/t
 ```rust
 #[repr(u64)]
 pub enum BusId {
-    IsByte = 0,
-    IsHalfword,
-    IsB20,
-    AndByte,
-    OrByte,
-    XorByte,
-    Msb8,
-    Msb16,
-    Zero,
-    Hwsl,
-    Lt,
-    Mul,
-    Dvrm,
-    Shift,
-    Memw,
-    Load,
-    Memory,
+    AreBytes = 0,
+    IsHalfword = 1,
+    IsB20 = 2,
+    // 3, 4, 5: reserved
+    Msb8 = 6,
+    Msb16 = 7,
+    Zero = 8,
+    Hwsl = 9,
+    // 10 to 13: reserved
+    Memw = 14,
+    // 15: reserved
+    Memory = 16,
+    Branch = 17,
+    // ...
+    ByteAlu = 24,
+    Alu = 25,
+    MemoryOp = 26,
     // ...
 }
 ```
 
-Each value is a `u64` discriminant, auto-incremented from 0. `BusInteraction::new` takes `impl Into<u64>` so you pass `BusId::AndByte` directly.
+Each variant has an explicit `u64` discriminant; reserved numbers keep the live variants' discriminants stable. `BusInteraction::new` takes `impl Into<u64>` so you pass `BusId::ByteAlu` directly.
 
 ## Multiplicity
 
@@ -106,7 +106,7 @@ A token's contribution to the bus is computed in **two stages**:
 
    The interaction's contribution at this row is `± multiplicity / fingerprint`, with the sign coming from `is_sender`.
 
-The `bus_id` is the first bus element. This is what makes tokens on different buses non-interfering: two interactions on `BusId::Mul` and `BusId::Lt` have different fingerprints even when all the data values match.
+The `bus_id` is the first bus element. This is what makes tokens on different buses non-interfering: two interactions on `BusId::Alu` and `BusId::Memw` have different fingerprints even when all the data values match.
 
 ## Challenges
 
@@ -128,7 +128,9 @@ For every bus to be sound, across all tables and all rows:
 = 0
 ```
 
-In code this becomes: every table contributes a per-bus running sum (the "table contribution") to its auxiliary trace; the verifier checks that the sum of table contributions equals the expected bus balance. For most buses the expected balance is zero. The `Commit` bus is an exception: its expected balance is recomputed by the verifier from the public output bytes (see `compute_commit_bus_offset` in [`prover/src/lib.rs`](../../prover/src/lib.rs)) so that tampering with the proof's public output is caught.
+In the per-table STARK, every table contributes a per-bus running sum (the "table contribution") to its auxiliary trace; the verifier checks that the sum of table contributions equals the expected bus balance. For most buses the expected balance is zero. The `Commit` bus is an exception: its expected balance is recomputed by the verifier from the public output bytes (see `compute_commit_bus_offset` in [`prover/src/lib.rs`](../../prover/src/lib.rs)) so that tampering with the proof's public output is caught.
+
+The default WHIR block pipeline builds the same interactions and fingerprints, but argues the bus sums with a GKR protocol over the committed columns (`stark::multilinear_logup`) instead of auxiliary columns.
 
 When `--features debug-checks` is on, [`crypto/stark/src/bus_debug.rs`](../../crypto/stark/src/bus_debug.rs) prints per-bus sender vs. receiver sums to help diagnose imbalances during development.
 

@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use crypto::fiat_shamir::is_transcript::IsStarkTranscript;
 use math::field::{
     element::FieldElement,
@@ -7,55 +5,15 @@ use math::field::{
 };
 
 use crate::{
-    constraint_ir::ConstraintProgram, constraints::builder::ConstraintMeta, domain::Domain,
-    lookup::BusPublicInputs,
+    constraint_ir::ConstraintProgram,
+    constraints::builder::ConstraintMeta,
+    lookup::{BusInteraction, BusPublicInputs},
 };
 
 use super::{
-    config::Commitment, constraints::boundary::BoundaryConstraints, context::AirContext,
-    frame::Frame, frame::RowFrame, proof::options::ProofOptions, trace::TraceTable,
+    constraints::boundary::BoundaryConstraints, context::AirContext, frame::Frame, frame::RowFrame,
+    proof::options::ProofOptions, trace::TraceTable,
 };
-
-/// Deduplicated zerofier evaluations: unique zerofier vectors indexed by constraint.
-///
-/// Multiple constraints often share the same zerofier (same period, offset, and exemptions).
-/// Instead of cloning a `Vec<FieldElement<F>>` per constraint, this struct stores each unique
-/// zerofier vector once and maps each constraint index to its group.
-pub struct ZerofierEvaluations<F: IsField> {
-    /// Unique zerofier evaluation vectors (deduplicated).
-    pub groups: Vec<Vec<FieldElement<F>>>,
-    /// constraint_idx → group index.
-    pub constraint_to_group: Vec<usize>,
-}
-
-impl<F: IsField> ZerofierEvaluations<F> {
-    #[inline]
-    pub fn get(&self, constraint_idx: usize, lde_idx: usize) -> &FieldElement<F> {
-        let group = &self.groups[self.constraint_to_group[constraint_idx]];
-        &group[lde_idx % group.len()]
-    }
-
-    /// Returns true if all constraints share the same zerofier group.
-    pub fn is_uniform(&self) -> bool {
-        self.groups.len() == 1
-    }
-
-    /// Fast path for uniform case: all constraints share one zerofier.
-    #[inline]
-    pub fn get_uniform(&self, lde_idx: usize) -> &FieldElement<F> {
-        let group = &self.groups[0];
-        &group[lde_idx % group.len()]
-    }
-}
-
-/// Key identifying a unique zerofier shape — constraints with the same key share
-/// the same zerofier evaluations on the extended domain. Every constraint
-/// applies to every row, so the shape is fully determined by its end
-/// exemptions.
-#[derive(Clone, Copy, Hash, Eq, PartialEq)]
-struct ZerofierGroupKey {
-    end_exemptions: usize,
-}
 
 /// This enum is necessary because, while both the prover and verifier perform the same operations
 ///  to compute transition constraints, their frames differ.
@@ -171,6 +129,20 @@ pub trait AIR: Send + Sync {
         0
     }
 
+    /// The table's bus interactions, in declaration order.
+    ///
+    /// Shape-only consumers (profiling, cost models) read this; the proving
+    /// path consumes the `LogUpLayout` built from the same list.
+    fn bus_interactions(&self) -> &[BusInteraction] {
+        &[]
+    }
+
+    /// Highest degree among this table's transition constraints, counting both
+    /// the table's own constraints and the framework-emitted LogUp ones.
+    fn max_constraint_degree(&self) -> usize {
+        1
+    }
+
     /// Returns true if this AIR has preprocessed (precomputed) columns.
     ///
     /// Preprocessed tables have columns that are fully deterministic and known
@@ -187,11 +159,12 @@ pub trait AIR: Send + Sync {
         0
     }
 
-    /// Returns the hardcoded commitment to the precomputed columns.
+    /// The precomputed columns themselves, `0..num_precomputed_columns()`.
     ///
-    /// Only meaningful if `is_preprocessed()` returns true.
-    fn precomputed_commitment(&self) -> Commitment {
-        [0u8; 32]
+    /// Empty unless `is_preprocessed()`. The verifier has no separate root to
+    /// compare, so it checks the claimed openings against these directly.
+    fn precomputed_columns(&self) -> Vec<Vec<FieldElement<Self::Field>>> {
+        Vec::new()
     }
 
     fn num_auxiliary_rap_columns(&self) -> usize {
@@ -248,6 +221,15 @@ pub trait AIR: Send + Sync {
         0
     }
 
+    /// The type name of the constraint body this AIR runs
+    /// (`std::any::type_name`), for the source censuses that name which
+    /// bodies a sweep reached; empty for an AIR without one. Read by no
+    /// prover or verifier path.
+    #[doc(hidden)]
+    fn constraint_set_name(&self) -> &'static str {
+        ""
+    }
+
     /// Prover-optimized evaluation that writes base-field constraints to `base_evals`
     /// and extension-field constraints to `ext_evals[num_base..]`.
     ///
@@ -270,15 +252,46 @@ pub trait AIR: Send + Sync {
     /// prefix (its length is `num_base_transition_constraints()`).
     fn constraints_meta(&self) -> &[ConstraintMeta];
 
-    /// The lazily captured flat IR ([`ConstraintProgram`]) of every transition
-    /// constraint, for the CPU interpreter and the GPU kernel.
+    /// The flat IR ([`ConstraintProgram`]) of every transition constraint, for
+    /// the CPU interpreter and the GPU kernel — captured on demand unless a
+    /// pre-captured program was supplied (see
+    /// [`Self::precaptured_constraint_program`]).
     ///
-    /// GUEST-SAFETY: capture hash-conses, so the verify/recursion path must
-    /// NEVER call this — only the prover, GPU lowering, and tests do. The
-    /// default panics precisely so any accidental verify-path use is caught;
-    /// AIRs that support capture override it with a cached (`OnceLock`) build.
+    /// GUEST-SAFETY: this MAY capture, and capture hash-conses, so the
+    /// verify/recursion path must never call it — only the prover, GPU
+    /// lowering, and tests do. The default panics precisely so any accidental
+    /// verify-path use is caught; AIRs that support capture override it with a
+    /// cached (`OnceLock`) build.
+    ///
+    /// The prohibition is on CAPTURE, not on constraint programs as such: a
+    /// program serialized at build time is ordinary data, and consuming one is
+    /// allowed anywhere. That path is
+    /// [`Self::precaptured_constraint_program`].
     fn constraint_program(&self) -> &ConstraintProgram<Self::Field, Self::FieldExtension> {
         unimplemented!("constraint_program is not available for this AIR")
+    }
+
+    /// A pre-captured constraint program supplied at build time, if this AIR was
+    /// given one; `None` otherwise.
+    ///
+    /// GUEST-SAFETY: unlike [`Self::constraint_program`], this NEVER captures
+    /// under any circumstance — it is a borrow of data handed to the AIR at
+    /// construction, so it is safe on the verify/recursion path. That is the
+    /// entire distinction between the two methods, and it is why they are
+    /// separate rather than one method with a flag: an accidental verify-path
+    /// call to the capturing one still hits the panic above.
+    ///
+    /// `None` is not an error — it means nobody supplied an artifact, and the
+    /// caller must fall back to the compiled folder. A caller that needs a
+    /// program on a guest path must treat `None` as fatal itself, because
+    /// falling back to `constraint_program()` there would reintroduce capture.
+    ///
+    /// See [`ConstraintArtifact`](crate::constraint_ir::ConstraintArtifact) for
+    /// the serialized form and for what validating one does and does not prove.
+    fn precaptured_constraint_program(
+        &self,
+    ) -> Option<&ConstraintProgram<Self::Field, Self::FieldExtension>> {
+        None
     }
 
     fn boundary_constraints(
@@ -297,42 +310,5 @@ pub trait AIR: Send + Sync {
 
     fn num_transition_constraints(&self) -> usize {
         self.context().num_transition_constraints
-    }
-
-    /// Compute zerofier evaluations as deduplicated groups with index mapping.
-    ///
-    /// Each unique zerofier (keyed by period/offset/exemption parameters) is
-    /// computed once and constraints map to group indices, avoiding the
-    /// per-constraint Vec clone that an unindexed layout would require.
-    fn transition_zerofier_evaluations_grouped(
-        &self,
-        domain: &Domain<Self::Field>,
-    ) -> ZerofierEvaluations<Self::Field> {
-        let meta = self.constraints_meta();
-        let num_constraints = meta.len();
-        let mut constraint_to_group = vec![0usize; num_constraints];
-        let mut zerofier_groups_map: HashMap<ZerofierGroupKey, usize> = HashMap::new();
-        let mut groups: Vec<Vec<FieldElement<Self::Field>>> = Vec::new();
-
-        meta.iter().for_each(|m| {
-            let key = ZerofierGroupKey {
-                end_exemptions: m.end_exemptions,
-            };
-            let group_idx = *zerofier_groups_map.entry(key).or_insert_with(|| {
-                let idx = groups.len();
-                groups.push(
-                    crate::constraints::zerofier::zerofier_evaluations_on_extended_domain(
-                        m, domain,
-                    ),
-                );
-                idx
-            });
-            constraint_to_group[m.constraint_idx] = group_idx;
-        });
-
-        ZerofierEvaluations {
-            groups,
-            constraint_to_group,
-        }
     }
 }

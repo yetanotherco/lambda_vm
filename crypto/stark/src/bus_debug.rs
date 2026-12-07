@@ -63,9 +63,7 @@ impl Default for BusDebugTracker {
 
 impl BusDebugTracker {
     pub fn new() -> Self {
-        let bus_filter = std::env::var("DEBUG_BUS_ID")
-            .ok()
-            .and_then(|s| s.parse().ok());
+        let bus_filter = math::env_word::number("DEBUG_BUS_ID");
 
         Self {
             bus_filter,

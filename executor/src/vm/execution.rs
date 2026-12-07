@@ -8,7 +8,7 @@ use crate::{
             execution::ExecutionError,
         },
         logs::Log,
-        memory::{Memory, MemoryError, U64HashMap},
+        memory::{ExecPaths, GuestMemory, Memory, MemoryError, U64HashMap},
         registers::Registers,
     },
 };
@@ -30,9 +30,13 @@ pub struct ExecutionResult {
 /// Size of each log chunk - balances memory usage vs callback overhead
 pub(crate) const CHUNK_SIZE: usize = 100_000;
 
-/// Result of executing one continuation epoch: the logs produced during the
-/// epoch and the VM state at the epoch boundary. The boundary state is the
-/// starting state of the next epoch.
+/// The most logs [`Executor::resume_owned`] reserves for its next call
+/// (2^22, 160 MiB); past it the buffer grows as logs are written.
+const MAX_RESERVED_LOGS: usize = 1 << 22;
+
+/// Result of executing one window (`epoch_size` cycles) of [`Executor::run_epochs`]:
+/// the logs produced during the window and the VM state at its end. That state
+/// is the starting state of the next window.
 #[derive(Debug)]
 pub struct EpochExecution {
     pub logs: Vec<Log>,
@@ -48,11 +52,42 @@ pub struct Executor {
     pc: u64,
     pub instructions: InstructionCache,
     logs: Vec<Log>,
+    /// A handed-out window's buffer given back ([`Executor::recycle`]).
+    spare: Option<Vec<Log>>,
+    /// The run's bn254 calls and steps against a block's caps.
+    bn254_budget: crate::bn254::Bn254Budget,
 }
 
 impl Executor {
     pub fn new(program: &Elf, private_inputs: Vec<u8>) -> Result<Self, ExecutorError> {
-        let mut memory = Memory::default();
+        Self::with_memory(program, private_inputs, Memory::default())
+    }
+
+    /// The run's bn254 caps from now on, instead of a block's
+    /// ([`crate::bn254::Bn254Budget`]; a test's, or a direct VM program's).
+    pub fn set_bn254_caps(&mut self, max_calls: u64, max_steps: u64) {
+        let (calls, steps) = self.bn254_budget.taken();
+        let mut budget = crate::bn254::Bn254Budget::with_caps(max_calls, max_steps);
+        budget.restore(calls, steps);
+        self.bn254_budget = budget;
+    }
+
+    /// [`Executor::new`] on the given access paths (the default is
+    /// [`ExecPaths::FAST`]): what a test compares the paths with.
+    pub fn new_with_paths(
+        program: &Elf,
+        private_inputs: Vec<u8>,
+        paths: ExecPaths,
+    ) -> Result<Self, ExecutorError> {
+        let memory = Memory::with_paths(paths);
+        Self::with_memory(program, private_inputs, memory)
+    }
+
+    fn with_memory(
+        program: &Elf,
+        private_inputs: Vec<u8>,
+        mut memory: Memory,
+    ) -> Result<Self, ExecutorError> {
         memory.store_private_inputs(private_inputs)?;
         let instructions = InstructionCache::new(&program.data)?;
         load_program(&program.data, &mut memory)?;
@@ -63,6 +98,8 @@ impl Executor {
             pc: program.entry_point,
             instructions,
             logs: Vec::with_capacity(CHUNK_SIZE),
+            spare: None,
+            bn254_budget: crate::bn254::Bn254Budget::default(),
         })
     }
 
@@ -102,6 +139,22 @@ impl Executor {
         &self.memory
     }
 
+    /// The run's state replaced: `pc`, the registers, and a memory holding
+    /// `snapshot`'s bytes and the public output `public_output` (on this
+    /// executor's access paths). The program stays. What a check re-executes
+    /// a window of another engine's run from.
+    pub fn restore(
+        &mut self,
+        pc: u64,
+        registers: Registers,
+        snapshot: &crate::vm::memory::MemorySnapshot,
+        public_output: Vec<u8>,
+    ) {
+        self.memory = Memory::from_snapshot(snapshot, public_output, self.memory.paths());
+        self.registers = registers;
+        self.pc = pc;
+    }
+
     /// Resume execution, running at most `limit` cycles, and return the logs
     /// produced. Returns None when the program is finished.
     pub fn resume_with_limit(&mut self, limit: usize) -> Result<Option<&[Log]>, ExecutorError> {
@@ -112,17 +165,13 @@ impl Executor {
         self.logs.clear();
 
         while self.pc != 0 && self.logs.len() < limit {
-            if !self.pc.is_multiple_of(4) {
-                return Err(ExecutorError::InstructionAddressMisaligned(self.pc));
-            }
-            let instruction = match self.instructions.get(self.pc) {
-                Some(&instr) => instr,
-                None => {
-                    let next_instruction = self.memory.load_word(self.pc)?;
-                    Instruction::parse(next_instruction)?
-                }
-            };
-            let log = instruction.run(&mut self.pc, &mut self.registers, &mut self.memory)?;
+            let log = step(
+                &mut self.pc,
+                &mut self.registers,
+                &mut self.memory,
+                &self.instructions,
+                &mut self.bn254_budget,
+            )?;
             self.logs.push(log);
         }
 
@@ -131,6 +180,44 @@ impl Executor {
         } else {
             Ok(Some(&self.logs))
         }
+    }
+
+    /// [`Executor::resume_with_limit`], the logs handed out as they lie rather
+    /// than lent: the executor keeps a new buffer of `limit` logs for the next
+    /// call. The same logs, without the copy a caller that keeps them would
+    /// make of the borrowed slice.
+    ///
+    /// The buffer handed out holds exactly its logs (capacity = length), as a
+    /// copied slice would: a caller that counts a window's bytes by its
+    /// capacity when it takes it and by its length when it lets it go (the
+    /// block prover's memory log does) counts the same bytes both times.
+    pub fn resume_owned(&mut self, limit: usize) -> Result<Option<Vec<Log>>, ExecutorError> {
+        // A window's worth, no more than a bound: a caller passing
+        // `usize::MAX` as "the rest" must not reserve it.
+        let window = limit.min(MAX_RESERVED_LOGS);
+        if self.logs.capacity() < window {
+            // Reserved once, exactly: no doubling past the window as it fills.
+            self.logs.clear();
+            self.logs.reserve_exact(window);
+        }
+        if self.resume_with_limit(limit)?.is_none() {
+            return Ok(None);
+        }
+        let next = crate::vm::logs::next_buffer(&mut self.spare, window);
+        let mut logs = std::mem::replace(&mut self.logs, next);
+        // A full window already fills its buffer; the first (the executor's
+        // own buffer, sized before the window was known) and the last (the
+        // run ended early) may not.
+        logs.shrink_to_fit();
+        Ok(Some(logs))
+    }
+
+    /// Gives back a buffer [`Executor::resume_owned`] handed out, once its
+    /// logs are no longer needed: the next window is written into it (when it
+    /// holds a whole window) instead of into fresh memory. The logs are the
+    /// same either way.
+    pub fn recycle(&mut self, buffer: Vec<Log>) {
+        self.spare = Some(buffer);
     }
 
     fn get_return_values(&self) -> Result<ReturnValues, ExecutorError> {
@@ -166,13 +253,12 @@ impl Executor {
         })
     }
 
-    /// Run to completion, splitting execution into epochs of at most `epoch_size`
-    /// cycles. Each epoch captures its logs and the VM state at the epoch
-    /// boundary, which is the starting state of the next epoch. Consumes the
-    /// executor.
+    /// Run to completion, splitting execution into windows of at most `epoch_size`
+    /// cycles. Each window captures its logs and the VM state at its end, which is
+    /// the starting state of the next window. Consumes the executor.
     ///
-    /// Test/bench helper — the production continuation prover streams epochs via
-    /// `resume_with_limit` directly.
+    /// Test/bench helper: the block prover streams windows via
+    /// `resume_owned` / `resume_with_limit` directly.
     pub fn run_epochs(mut self, epoch_size: usize) -> Result<Vec<EpochExecution>, ExecutorError> {
         assert!(epoch_size > 0, "epoch_size must be greater than zero");
 
@@ -190,7 +276,52 @@ impl Executor {
     }
 }
 
-fn load_program(segments: &[crate::elf::Segment], memory: &mut Memory) -> Result<(), MemoryError> {
+/// The last word of the 64-bit address space.
+const LAST_WORD: u64 = 0u64.wrapping_sub(4);
+
+/// One cycle: the instruction at `pc` (from the decoded segments, else
+/// decoded from the word in memory) executed, `pc` moved on. The reference
+/// executor's whole loop body; the fast engine's for every instruction it
+/// does not run itself.
+#[inline(always)]
+pub(crate) fn step<M: GuestMemory>(
+    pc: &mut u64,
+    registers: &mut Registers,
+    memory: &mut M,
+    instructions: &InstructionCache,
+    bn254: &mut crate::bn254::Bn254Budget,
+) -> Result<Log, ExecutorError> {
+    if !pc.is_multiple_of(4) {
+        return Err(ExecutorError::InstructionAddressMisaligned(*pc));
+    }
+    // Nothing runs at the last word of the space: its fall-through would be
+    // pc 0, which only the halt call enters (a jump to 0 the instruction
+    // refuses itself).
+    if *pc == LAST_WORD {
+        return Err(ExecutionError::ExitWithoutHalt { pc: *pc }.into());
+    }
+    let instruction = match instructions.get(*pc) {
+        Some(&instr) => instr,
+        None => {
+            let next_instruction = memory.load_word(*pc)?;
+            Instruction::parse(next_instruction)?
+        }
+    };
+    // A bn254 call is taken into the run's budget before it runs: a run over
+    // a block's caps stops at the call that crosses them.
+    if matches!(instruction, Instruction::EcallEbreak)
+        && registers.read(17).map_err(ExecutionError::from)? == crate::bn254::BN254_SYSCALL_NUMBER
+    {
+        let k_addr = registers.read(12).map_err(ExecutionError::from)?;
+        bn254.take(memory, k_addr).map_err(ExecutionError::Bn254)?;
+    }
+    Ok(instruction.run(pc, registers, memory)?)
+}
+
+pub(crate) fn load_program<M: GuestMemory>(
+    segments: &[crate::elf::Segment],
+    memory: &mut M,
+) -> Result<(), MemoryError> {
     for segment in segments {
         for (i, inst) in segment.values.iter().enumerate() {
             let addr = segment.base_addr + (i as u64 * 4);
@@ -304,6 +435,13 @@ impl InstructionCache {
         segment.instructions.get((byte_offset / 4) as usize)
     }
 
+    /// Each decoded segment's base address and instructions.
+    pub(crate) fn segments(&self) -> impl Iterator<Item = (u64, &[Instruction])> {
+        self.segments
+            .iter()
+            .map(|s| (s.base_addr, s.instructions.as_slice()))
+    }
+
     pub fn instruction_count(&self) -> usize {
         self.segments.iter().map(|s| s.instructions.len()).sum()
     }
@@ -347,4 +485,6 @@ pub enum ExecutorError {
     MemoryError(#[from] MemoryError),
     #[error("Instruction address misaligned: {0:#018x}")]
     InstructionAddressMisaligned(u64),
+    #[error("History mode: {0}")]
+    History(String),
 }

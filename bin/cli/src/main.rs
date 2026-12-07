@@ -1,91 +1,154 @@
 //! Lambda VM CLI - execute, prove, and verify RISC-V programs.
 
+prover::require_production_build!();
+
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
+use prover::cluster_runner;
+use prover::lfm::last_level::{ProofCompression, compression_setting};
+
 use clap::{Parser, Subcommand, ValueHint};
+use executor::ethrex_output::ChainConfigHash;
+
+fn compression_parser() -> impl TypedValueParser<Value = ProofCompression> {
+    PossibleValuesParser::new(
+        ProofCompression::ALL.map(|level| PossibleValue::new(level.word()).help(level.help())),
+    )
+    .try_map(|word| word.parse::<ProofCompression>())
+}
 
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 // jemalloc, never purging.
 //
-// The allocator itself is unchanged: jemalloc is here because the platform
-// allocator keeps freed arena chunks resident, and on the recursion campaign's
-// branch the same proves read up to 13 GiB higher under glibc. What this sets
-// is jemalloc's *decay* timers, which hand freed pages back to the OS. The
-// prover allocates and frees multi-hundred-MiB host buffers continuously, so
-// those pages come straight back as minor faults on the worker threads.
-//
-// Measured on an RTX 5090 box on the recursion campaign's branches, ABBA in
-// each, every arm at one commit and one set of knobs:
-//   * the WHIR prover (keccak, `whir/lfm` @ 64393da9) — 39.69-39.88 s a block
-//     with this setting against 43.94-44.07 s without, the default costing
-//     +13 M minor faults and +15 s of system time per run on this arm;
-//   * the per-table STARK tree (0e4f4610) — 187 / 163 / 166 / 171 s, both
-//     never-purge arms under both default arms, 5-24 s a block, with the proof
-//     bytes unmoved (30 identical lines, 0 differing).
-// The cost is peak RSS: +1.4 GiB and +2.9-3.3 GiB respectively, a ninth to a
-// quarter of the 13 GiB the allocator choice itself is worth — which is why the
-// lever is the decay setting and not the allocator. `background_thread:true` recovers
-// none of it: the cost is the re-touch, not the `madvise` call.
-//
-// This binary's own pipeline has not been measured under the setting; the
-// numbers above are from the campaign's branches, where the prover's
-// allocation pattern is the same.
+// This sets jemalloc's decay timers (`dirty_decay_ms`, `muzzy_decay_ms`) to
+// -1, so freed pages stay resident instead of going back to the OS. The
+// prover allocates and frees multi-hundred-MiB host buffers continuously, and
+// handing those pages back costs minor faults on the worker threads each time.
+// The price is a higher peak RSS.
 //
 // `_RJEM_MALLOC_CONF` in the environment still overrides this, which is how a
 // measurement arm puts the default policy back. It has to be that spelling:
 // `tikv-jemalloc-sys` builds with `--with-jemalloc-prefix=_rjem_` under default
 // features, and jemalloc then reads one env name chosen at configure time
-// (`jemalloc.c`, `obtain_malloc_conf` source 3) — so plain `MALLOC_CONF` is read
-// by nothing here and sets an arm to the default policy without saying it did
-// not. The file source is prefixed too: `/etc/_rjem_malloc.conf`.
+// (`jemalloc.c`, `obtain_malloc_conf` source 3), so plain `MALLOC_CONF` is read
+// by nothing here and would set an arm to the default policy without saying it
+// did not. The file source is prefixed too: `/etc/_rjem_malloc.conf`.
 //
 // jemalloc reads this symbol as a `const char *` before `main` is entered, so
 // the value has to be in the initializer, and the name is the prefixed one
 // `tikv-jemalloc-sys` declares (`#[cfg_attr(prefixed, link_name =
 // "_rjem_malloc_conf")]`, its `src/lib.rs`). None of that is compiler-checked.
 // `prover/tests/jemalloc_conf.rs` reads both options back out of jemalloc, but
-// it carries its own copy of this block and reads its own process — it pins the
-// pattern, not this export. Deleting the lines below turns nothing red.
-const NEVER_PURGE: &[u8] = b"dirty_decay_ms:-1,muzzy_decay_ms:-1\0";
-
+// it carries its own copy of this block and reads its own process: it pins the
+// pattern. This binary's own unit tests read this export back
+// (`the_binary_runs_its_never_purge_posture`): deleting the lines below turns
+// that test red.
+//
+// On Linux the posture also asks for transparent huge pages: `thp:always` has
+// jemalloc madvise its extents `MADV_HUGEPAGE`, and `metadata_thp:always` its
+// own metadata, so a box whose THP mode is `madvise` faults the prover's big
+// host buffers 2 MiB at a time instead of 4 KiB. The proof bytes are the same
+// either way: only where the pages come from moves. Other systems have no THP
+// and keep the two decay words.
+//
+// The words are `prover::alloc_purge::NEVER_PURGE_CONF`, one constant with the
+// prover's lib-test harness, which exports the same symbol.
 #[allow(non_upper_case_globals)]
 #[unsafe(export_name = "_rjem_malloc_conf")]
 pub static malloc_conf: Option<&'static core::ffi::c_char> =
-    Some(unsafe { &*(NEVER_PURGE.as_ptr() as *const core::ffi::c_char) });
+    Some(unsafe { &*(prover::alloc_purge::NEVER_PURGE_CONF.as_ptr() as *const core::ffi::c_char) });
+
+/// This binary's jemalloc, as the prover asks it (`prover::alloc_purge`): its
+/// statistics, and a purge of every arena's dirty pages. Installed at the top
+/// of `main`, so the block's purge points (`LAMBDA_VM_ALLOC_PURGE`, `auto` by
+/// default) run here as they do in the prover's own tests. It also reads back
+/// the never-purge posture it runs for the `BLOCK POSTURE SET` line and its
+/// test.
+mod allocator {
+    use prover::alloc_purge::{AllocStats, AllocatorHooks};
+
+    pub const HOOKS: AllocatorHooks = AllocatorHooks { stats, purge_all };
+
+    /// jemalloc's statistics, the epoch turned first (they are cached until
+    /// it turns).
+    fn stats() -> Option<AllocStats> {
+        use tikv_jemalloc_ctl::{epoch, stats};
+        epoch::advance().ok()?;
+        Some(AllocStats {
+            allocated: stats::allocated::read().ok()?,
+            active: stats::active::read().ok()?,
+            resident: stats::resident::read().ok()?,
+            mapped: stats::mapped::read().ok()?,
+            retained: stats::retained::read().ok()?,
+        })
+    }
+
+    /// `arena.<MALLCTL_ARENAS_ALL>.purge` (4096, jemalloc's "every arena"
+    /// index): a control that neither reads nor writes, so every pointer is
+    /// null.
+    fn purge_all() -> bool {
+        // SAFETY: the name is NUL-terminated, and a control that takes no
+        // value is called with null old and new pointers and zero lengths, as
+        // jemalloc's `NEITHER_READ_NOR_WRITE` requires.
+        let rc = unsafe {
+            tikv_jemalloc_sys::mallctl(
+                c"arena.4096.purge".as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            eprintln!("ALLOC PURGE: arena.4096.purge returned {rc}");
+        }
+        rc == 0
+    }
+
+    /// The running `opt.dirty_decay_ms` and `opt.muzzy_decay_ms`: `-1` is the
+    /// never-purge posture this binary compiles in.
+    pub fn decay_ms() -> Option<(isize, isize)> {
+        // SAFETY: both names are NUL-terminated `ssize_t` options.
+        unsafe {
+            Some((
+                tikv_jemalloc_ctl::raw::read(b"opt.dirty_decay_ms\0").ok()?,
+                tikv_jemalloc_ctl::raw::read(b"opt.muzzy_decay_ms\0").ok()?,
+            ))
+        }
+    }
+
+    /// The running `opt.thp` and `opt.metadata_thp` (`always` is the posture
+    /// this binary compiles in on Linux); `None` where jemalloc has no such
+    /// option.
+    pub fn thp() -> Option<(String, String)> {
+        let read = |name: &[u8]| -> Option<String> {
+            // SAFETY: the name is NUL-terminated and the option is a
+            // `const char *` jemalloc keeps for the process's life.
+            let ptr: *const std::ffi::c_char =
+                unsafe { tikv_jemalloc_ctl::raw::read(name) }.ok()?;
+            (!ptr.is_null()).then(|| {
+                // SAFETY: a non-null option string is NUL-terminated.
+                unsafe { std::ffi::CStr::from_ptr(ptr) }
+                    .to_string_lossy()
+                    .into_owned()
+            })
+        };
+        Some((read(b"opt.thp\0")?, read(b"opt.metadata_thp\0")?))
+    }
+}
 
 use executor::vm::instruction::decoding::Instruction;
 use executor::vm::instruction::execution::{Accelerator, SyscallNumbers};
 use executor::{elf::Elf, flamegraph::FlamegraphGenerator, vm::execution::Executor};
-use prover::VmProof;
-use stark::proof::options::GoldilocksCubicProofOptions;
 
-const DEFAULT_CONTINUATION_EPOCH_SIZE_LOG2: u32 = 20;
-const MIN_CONTINUATION_EPOCH_SIZE_LOG2: u32 = 18;
-
-/// Read a file into a buffer aligned for `rkyv::from_bytes`. A plain
-/// `Vec<u8>` from `std::fs::read` is align-1 by the type system even though
-/// the allocator happens to return well-aligned memory in practice — read
-/// straight into an `AlignedVec` instead of relying on that.
-fn read_aligned_file(path: &Path) -> std::io::Result<rkyv::util::AlignedVec<16>> {
-    use std::os::unix::fs::FileExt;
-
-    let file = std::fs::File::open(path)?;
-    let len = file.metadata()?.len() as usize;
-    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(len);
-    aligned.resize(len, 0);
-    file.read_exact_at(&mut aligned, 0)?;
-    Ok(aligned)
-}
-
-/// Polls jemalloc `stats.allocated` every 10ms from a background thread,
-/// tracking the high-water mark. Near-zero overhead because jemalloc uses
-/// thread-local caches — `epoch::advance()` just merges cached counters.
 #[cfg(feature = "jemalloc-stats")]
 mod heap_tracker {
     use std::sync::Arc;
@@ -158,8 +221,28 @@ struct Cli {
     command: Commands,
 }
 
+mod estimate;
+
 #[derive(Subcommand)]
 enum Commands {
+    /// Compare guest executions using proving cost points
+    ///
+    /// Lower scores indicate cheaper executions to prove. Use point
+    /// differences and ratios to compare inputs or versions of a guest.
+    Estimate {
+        /// ELF to run
+        #[arg(value_hint = ValueHint::FilePath)]
+        elf: PathBuf,
+        /// Private input for ELF
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        input: Option<PathBuf>,
+        /// Compare against this ELF and report point differences and B/A ratios
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        compare: Option<PathBuf>,
+        /// Private input for the second ELF
+        #[arg(long, requires = "compare", value_hint = ValueHint::FilePath)]
+        input2: Option<PathBuf>,
+    },
     /// Execute an ELF program without generating a proof
     Execute {
         /// Path to the ELF file
@@ -191,7 +274,7 @@ enum Commands {
         cycle_budget: Option<u64>,
 
         /// Print the dynamic instruction (cycle) count, plus `Keccak calls` /
-        /// `Ecsm calls` / `Dma calls` (accelerator syscall invocations), and for
+        /// `Ecrec calls` / `Dma calls` (accelerator syscall invocations), and for
         /// DMA the `Dma bytes` copied and the `Dma rows` those copies add to the
         /// trace before its power-of-two padding. One `memcpy` is chunked into
         /// several DMA ecalls, so the byte and row lines, not the call count, are
@@ -201,92 +284,260 @@ enum Commands {
         cycles: bool,
     },
 
-    /// Generate a proof for an ELF program
+    /// Prove a RISC-V program with a BLAKE3 WHIR base and two recursion levels
+    ///
+    /// The file contains the execution statement, the last recursion proof
+    /// and the evaluation points for the first level's instruction columns.
+    /// The prover checks RAM by aligned 8-byte words. This supports halt, the
+    /// copy accelerator (memcpy, memmove, memset and commit), keccak256, ECREC,
+    /// SHA-256 compression, MULMOD and MODEXP, BLS12-381 and BN254 base and
+    /// extension field calls, and the bn254 G1 scalar multiplication. An
+    /// unsupported syscall stops the proof with
+    /// an error naming it. Run `verify` on the written proof. Proving on a GPU
+    /// needs a `--features cuda` build.
+    ///
+    /// With `--topology`, this process coordinates the TCP topology's workers
+    /// (`worker`): each run's file is published at the output, then checked;
+    /// a refused file is recorded in `OUTPUT.refused` and replaced with a
+    /// checked local proof. Run `verify --statement` on that file.
+    #[command(alias = "prove-block")]
     Prove {
-        /// Path to the ELF file
+        /// Path to the guest ELF
         #[arg(value_parser, value_hint = ValueHint::FilePath)]
         elf: PathBuf,
 
-        /// Output path for the proof bundle
+        /// Private input read by the guest with `get_private_input()`
+        #[arg(long, alias = "private-input", value_hint = ValueHint::FilePath)]
+        input: Option<PathBuf>,
+
+        /// Output path for the proof
         #[arg(short, long, value_hint = ValueHint::FilePath)]
         output: PathBuf,
 
-        /// Path to the private input file
-        #[arg(long, value_hint = ValueHint::FilePath)]
-        private_input: Option<PathBuf>,
+        /// Recursion pipeline (levels)
+        #[arg(long, value_parser = block_pipeline, default_value = "levels")]
+        pipeline: String,
 
-        /// Blowup factor (power of 2). Higher = fewer queries, smaller proof, slower proving.
-        #[arg(long, default_value = "2")]
-        blowup: u8,
+        /// Proof compression profile. The flag overrides LAMBDA_VM_COMPRESSION.
+        /// The default is 1. Added times are relative to level 1.
+        #[arg(long, value_parser = compression_parser())]
+        compression: Option<ProofCompression>,
 
-        /// Print proving time
-        #[arg(long)]
+        /// Print the proving time from the levels
+        /// driver's clock, from its start (after the allocator's purge and the
+        /// card's settle) to the last level's end. It includes the process's
+        /// first lock of the pinned-memory pool, which the base takes at its
+        /// entry (seconds at a 32 GiB pool; the `BLOCK PINNED POOL LOCKED`
+        /// line gives them), and leaves out reading the files and writing the
+        /// proof, so it is not the process's wall time.
+        #[arg(long, conflicts_with = "topology")]
         time: bool,
 
-        /// Execute once outside the timer and print dynamic instruction count
-        #[arg(long)]
-        cycles: bool,
+        /// Print the BLAKE3 digest of the last level's file
+        #[arg(long, conflicts_with = "topology")]
+        digest: bool,
 
-        /// Build traces and print total main-trace field elements (rows × columns summed across
-        /// all tables) and aux-trace field elements (committed EF columns × rows)
-        #[arg(long, conflicts_with = "continuations")]
-        elements: bool,
+        /// Coordinate this TCP topology's workers (the file `worker` reads)
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        topology: Option<PathBuf>,
 
-        /// Prove with continuations (split execution into epochs; flat peak memory)
-        #[arg(long)]
-        continuations: bool,
-
-        /// Continuation epoch size as log2(cycles); e.g. 20 means 1,048,576 cycles.
-        #[arg(
-            long,
-            value_name = "N",
-            requires = "continuations",
-            value_parser = parse_epoch_size_log2,
-            long_help = "Continuation epoch size as log2(cycles); e.g. 20 means 1,048,576 cycles.\n\nDefault when omitted: 20. Values below 18 are rejected for the CLI because tiny epochs are dominated by fixed overhead. Indicative ethrex 10-transfer distinct-account peak heap from a local sweep: 19 ~= 6.9 GB, 20 ~= 9.5 GB, 21 ~= 15.8 GB, 22 ~= 26.8 GB. Higher values reduce epoch count, continuation bundle size, and fixed per-epoch overhead, but increase peak memory. For a new workload, try the highest value your machine can run without swapping."
-        )]
-        epoch_size_log2: Option<u32>,
+        /// Prove the block this many times with `--topology`, each run
+        /// published and checked before the next starts
+        #[arg(long, requires = "topology", default_value = "1")]
+        runs: NonZeroUsize,
     },
 
-    /// Verify a proof bundle
+    /// Serve a TCP topology's `prove --topology` coordinator as one worker
+    ///
+    /// Proves the attempts the coordinator assigns this worker. Under CUDA the
+    /// process re-executes itself with the worker's cards from the topology.
+    Worker {
+        /// Path to the topology file
+        #[arg(value_hint = ValueHint::FilePath)]
+        topology: PathBuf,
+
+        /// This worker's index in the topology
+        id: usize,
+
+        /// How many of the coordinator's runs to serve
+        #[arg(long, alias = "attempts", default_value = "1")]
+        runs: NonZeroUsize,
+    },
+
+    /// Verify an ethrex block proof produced by `prove`
+    ///
+    /// The public output must be the ethrex guest's, under the chain
+    /// configuration hash of its network or `--chain-config-hash`. The
+    /// verifier derives both recursion programs from the trusted ELF and
+    /// the claimed statement, checks the first level's instruction columns at
+    /// the file's points against the digest the last proof publishes, and
+    /// verifies the last proof. Its time grows with the stated execution.
+    #[command(alias = "verify-block")]
     Verify {
-        /// Path to the proof bundle file
+        /// Path to the proof
         #[arg(value_parser, value_hint = ValueHint::FilePath)]
         proof: PathBuf,
 
-        /// Path to the ELF file (required for DECODE table verification)
+        /// Path to the trusted guest ELF
         #[arg(value_parser, value_hint = ValueHint::FilePath)]
         elf: PathBuf,
 
-        /// Blowup factor used during proving (must match)
-        #[arg(long, default_value = "2")]
-        blowup: u8,
+        /// Trusted chain configuration hash for a chain outside the public network table
+        #[arg(long, value_name = "HEX", conflicts_with = "statement")]
+        chain_config_hash: Option<ChainConfigHash>,
 
-        /// Print verification time
-        #[arg(long)]
-        time: bool,
-
-        /// Verify a continuation proof bundle (produced by `prove --continuations`)
-        #[arg(long)]
-        continuations: bool,
-    },
-
-    /// Count main-trace and aux-trace field elements without proving
-    CountElements {
-        /// Path to the ELF file
-        #[arg(value_parser, value_hint = ValueHint::FilePath)]
-        elf: PathBuf,
-
-        /// Path to the private input file
+        /// Verify a `prove --topology` file for this statement (an archived
+        /// statement, or `-` for the one published with the file): the
+        /// proof only, for any guest. Prints `CLUSTER VERIFY ACCEPTED` with
+        /// the chain configuration the output states; no policy is checked
         #[arg(long, value_hint = ValueHint::FilePath)]
-        private_input: Option<PathBuf>,
+        statement: Option<PathBuf>,
+
+        /// Recursion pipeline (levels)
+        #[arg(long, value_parser = block_pipeline, default_value = "levels")]
+        pipeline: String,
+
+        /// Require this compression profile.
+        #[arg(long, value_parser = compression_parser(), conflicts_with = "statement")]
+        compression: Option<ProofCompression>,
+
+        /// Print the verifier's time: the verification alone, after the
+        /// file and the ELF are read. It also prints one
+        /// `VERIFY STEP:` line a step of the verifier's derivation, with its
+        /// seconds and the process's resident set and peak after it
+        #[arg(long, conflicts_with = "statement")]
+        time: bool,
     },
+
+    /// Prove a program's WHIR base and verify it on the host
+    ///
+    /// The base `prove` proves under its levels, in the same format (7-round
+    /// BLAKE3, RAM checked by aligned 8-byte words). The process declares
+    /// itself base-only before anything is proved, so no recursion runs.
+    /// Prints the phase stamps, the base's seconds, its serialized bytes, the
+    /// host verifier's seconds and verdict. Needs a `--features cuda` build to
+    /// run on the card.
+    #[command(alias = "prove-block-base")]
+    ProveBase {
+        /// Path to the guest ELF
+        #[arg(value_parser, value_hint = ValueHint::FilePath)]
+        elf: PathBuf,
+
+        /// The program's private input (the guest reads it with `get_private_input()`)
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        input: Option<PathBuf>,
+
+        /// Where to write the base proof's rkyv bytes (not written when omitted).
+        /// The file has no version: only a build with the same base proof layout
+        /// reads it back, and a file made by another build is refused as one of
+        /// another shape.
+        #[arg(short, long, value_hint = ValueHint::FilePath)]
+        output: Option<PathBuf>,
+
+        /// The base hash (b3).
+        #[arg(long, value_parser = block_base_family, default_value = "b3")]
+        base: String,
+    },
+}
+
+fn block_pipeline(value: &str) -> Result<String, String> {
+    match value {
+        "levels" => Ok(value.to_owned()),
+        "tree" => Err("--pipeline tree was removed".into()),
+        _ => Err("the supported pipeline is levels".into()),
+    }
+}
+
+fn block_base_family(value: &str) -> Result<String, String> {
+    match value {
+        "b3" => Ok(value.to_owned()),
+        "p1" | "poseidon" | "poseidon1" => Err("the Poseidon1 block base was removed".into()),
+        _ => Err("the supported block base is b3".into()),
+    }
+}
+
+/// Refuse retired options by name even when the invocation is otherwise
+/// incomplete. After `--`, command-line arguments are paths.
+fn removed_proof_flag<'a>(
+    command: Option<&str>,
+    args: &'a [std::ffi::OsString],
+) -> Option<&'a str> {
+    if !matches!(command, Some("prove" | "verify")) {
+        return None;
+    }
+
+    args.iter()
+        .skip(2)
+        .take_while(|arg| *arg != "--")
+        .filter_map(|arg| arg.to_str())
+        .map(|arg| arg.split('=').next().unwrap_or(arg))
+        .find(|flag| {
+            matches!(
+                *flag,
+                "--blowup"
+                    | "--cells"
+                    | "--cycles"
+                    | "--elements"
+                    | "--whir"
+                    | "--continuations"
+                    | "--epoch-size-log2"
+            )
+        })
 }
 
 fn main() -> ExitCode {
     env_logger::init();
-    let cli = Cli::parse();
+    prover::alloc_purge::install(allocator::HOOKS);
+    let args: Vec<_> = std::env::args_os().collect();
+    let invoked = args.get(1).and_then(|arg| arg.to_str());
+    let alias = match invoked {
+        Some("prove-block") => Some(("prove-block", "prove")),
+        Some("verify-block") => Some(("verify-block", "verify")),
+        Some("prove-block-base") => Some(("prove-block-base", "prove-base")),
+        _ => None,
+    };
+    if let Some((old, new)) = alias {
+        eprintln!("warning: `{old}` is deprecated; use `{new}`");
+    }
+    let command = alias.map(|(_, new)| new).or(invoked);
+    if let Some(flag) = removed_proof_flag(command, &args) {
+        eprintln!("{flag} was removed");
+        return ExitCode::FAILURE;
+    }
+    let cli = Cli::parse_from(args);
+    // Before the first proof: the posture bounds the block prover's memory
+    // and selects its grind search.
+    if matches!(
+        cli.command,
+        Commands::Prove { .. }
+            | Commands::Verify { .. }
+            | Commands::ProveBase { .. }
+            | Commands::Worker { .. }
+    ) {
+        // A LAMBDA_VM_* or LFM_* word this build does not read refuses the
+        // command before anything runs (`prover::env_words`).
+        if let Err(why) = prover::env_words::check_environment() {
+            eprintln!("{why}");
+            return ExitCode::FAILURE;
+        }
+        for line in posture_lines() {
+            eprintln!("{line}");
+        }
+    }
 
     match cli.command {
+        Commands::Estimate {
+            elf,
+            input,
+            compare,
+            input2,
+        } => match estimate::run(&elf, input.as_ref(), compare.as_ref(), input2.as_ref()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        },
         Commands::Execute {
             elf,
             private_input,
@@ -308,44 +559,447 @@ fn main() -> ExitCode {
         ),
         Commands::Prove {
             elf,
+            input,
             output,
-            private_input,
-            blowup,
+            compression,
+            topology: Some(topology),
+            runs,
+            ..
+        } => report_runner(cluster_runner::prove(
+            &topology,
+            &elf,
+            input.as_deref(),
+            &output,
+            runs,
+            compression,
+        )),
+        Commands::Prove {
+            elf,
+            input,
+            output,
             time,
-            cycles,
-            elements,
-            continuations,
-            epoch_size_log2,
-        } => {
-            if continuations {
-                cmd_prove_continuation(
-                    elf,
-                    output,
-                    private_input,
-                    epoch_size_log2,
-                    blowup,
-                    time,
-                    cycles,
-                )
-            } else {
-                cmd_prove(elf, output, private_input, blowup, time, cycles, elements)
-            }
+            digest,
+            compression,
+            topology: None,
+            ..
+        } => report_block_levels(cmd_prove_block_levels(
+            &elf,
+            input.as_ref(),
+            &output,
+            time,
+            digest,
+            compression,
+        )),
+        Commands::Worker { topology, id, runs } => {
+            report_runner(cluster_runner::worker(&topology, id, runs))
         }
         Commands::Verify {
             proof,
             elf,
-            blowup,
+            statement: Some(statement),
+            ..
+        } => report_runner(
+            cluster_runner::verify(&elf, statement.as_os_str(), &proof)
+                .map(|line| println!("{line}")),
+        ),
+        Commands::Verify {
+            proof,
+            elf,
+            chain_config_hash,
             time,
-            continuations,
-        } => {
-            if continuations {
-                cmd_verify_continuation(proof, elf, blowup, time)
-            } else {
-                cmd_verify(proof, elf, blowup, time)
-            }
-        }
-        Commands::CountElements { elf, private_input } => cmd_count_elements(elf, private_input),
+            compression,
+            statement: None,
+            ..
+        } => report_block_levels(cmd_verify_block_levels(
+            &proof,
+            &elf,
+            time,
+            chain_config_hash,
+            compression,
+        )),
+        Commands::ProveBase {
+            elf, input, output, ..
+        } => cmd_prove_block_base(elf, input, output),
     }
+}
+
+/// The block's production posture ([`prover::setup::POSTURE`]), installed as
+/// the library's defaults for every knob the environment leaves unset
+/// ([`prover::setup::install`]), for `verify` too. Nothing is written to the
+/// environment. The base hash is not posture: it is the build's
+/// (`hash_pin::BLOCK_BASE`). Returns the lines that say what it set and what
+/// it left.
+fn posture_lines() -> Vec<String> {
+    let plan = prover::setup::install();
+    let decay = match allocator::decay_ms() {
+        Some((-1, -1)) => "never purge (dirty -1, muzzy -1)".to_string(),
+        Some((d, m)) => format!("dirty_decay_ms {d}, muzzy_decay_ms {m} (_RJEM_MALLOC_CONF)"),
+        None => "unread".to_string(),
+    };
+    let decay = match allocator::thp() {
+        Some((thp, meta)) => format!("{decay} · thp {thp}, metadata_thp {meta}"),
+        None => decay,
+    };
+    let words = |w: Vec<String>| {
+        if w.is_empty() {
+            "none".to_string()
+        } else {
+            w.join(" ")
+        }
+    };
+    let lines = vec![format!(
+        "BLOCK POSTURE SET: {} · from the environment: {} · jemalloc: {decay}",
+        words(plan.set.iter().map(|(n, v)| format!("{n}={v}")).collect()),
+        words(plan.env.clone()),
+    )];
+    lines
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The TCP runner's exit: its error on stderr, prefixed `cluster:`.
+fn report_runner(result: Result<(), cluster_runner::RunError>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("cluster: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn report_block_levels(result: Result<(), String>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_prove_block_levels(
+    elf: &Path,
+    input: Option<&PathBuf>,
+    output: &Path,
+    time: bool,
+    digest: bool,
+    compression: Option<ProofCompression>,
+) -> Result<(), String> {
+    use prover::lfm::levels::prove_blake3_block_compression;
+    use prover::lfm::levels_file::BlockLevelsFile;
+
+    let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
+    let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
+    let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
+    let input = read_private_input(input)?;
+    #[cfg(feature = "jemalloc-stats")]
+    let tracker = heap_tracker::HeapTracker::start();
+
+    let run = prove_blake3_block_compression(&elf, &input, level, stream_wrap)
+        .map_err(|e| format!("Block proof failed: {e}"))?;
+    let file = BlockLevelsFile::of_compression(&run, level)?;
+    let bytes = file.to_published_bytes(level)?;
+    std::fs::write(output, &bytes).map_err(|e| format!("Failed to write {output:?}: {e}"))?;
+    eprintln!("Block proof written to {output:?} ({} bytes)", bytes.len());
+    println!("Output: {}", hex(&file.statement.public_output));
+    if digest {
+        println!(
+            "BLOCK LAST LEVEL DIGEST: {} (blake3 of the last-level file's {} bytes)",
+            &blake3::hash(&file.last_level).to_hex()[..32],
+            file.last_level.len()
+        );
+    }
+    if time {
+        let base = &run.base_stamps;
+        eprintln!(
+            "BLOCK PHASES: execute {:.3} · build {:.3} · prep {:.3} · A {:.3} · B {:.3}",
+            base.execute, base.build, base.prep, base.phase_a, base.phase_b,
+        );
+        for (index, level) in run.times.levels.iter().enumerate() {
+            eprintln!(
+                "BLOCK LEVEL {}: execute {:.3} · fill {:.3} · prove {:.3} · end {:.3}",
+                index + 1,
+                level.executed - level.execute_from,
+                level.fill,
+                level.prove,
+                level.end,
+            );
+        }
+        for (name, rows) in run.call_table_rows() {
+            eprintln!("BLOCK CALL TABLE {name}: {rows} rows");
+        }
+        eprintln!("BLOCK SECURITY: {}", prover::security_posture::name());
+        let end = run
+            .times
+            .levels
+            .last()
+            .map_or(run.times.base, |level| level.end);
+        println!("Proving time: {end:.3}s (the levels driver's clock, base and recursion levels)");
+    }
+    #[cfg(feature = "jemalloc-stats")]
+    println!("Peak heap: {} MB", tracker.stop() / (1024 * 1024));
+    Ok(())
+}
+
+fn cmd_verify_block_levels(
+    proof: &Path,
+    elf: &Path,
+    time: bool,
+    chain_config_hash: Option<ChainConfigHash>,
+    expected: Option<ProofCompression>,
+) -> Result<(), String> {
+    use prover::lfm::levels_file::{BlockLevelsFile, MAX_PUBLISHED_BYTES};
+    use prover::lfm::verify_stamps;
+
+    let read = Instant::now();
+    let mut bytes = Vec::new();
+    File::open(proof)
+        .and_then(|file| {
+            file.take(MAX_PUBLISHED_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|e| format!("Failed to read block proof: {e}"))?;
+    if bytes.len() > MAX_PUBLISHED_BYTES {
+        return Err(format!(
+            "the block proof exceeds {MAX_PUBLISHED_BYTES} bytes"
+        ));
+    }
+    let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
+    let read = read.elapsed().as_secs_f64();
+    let start = Instant::now();
+    let range = BlockLevelsFile::is_range_published(&bytes);
+    let (level, file) = if range {
+        BlockLevelsFile::from_range_published(&bytes, expected)?
+    } else {
+        BlockLevelsFile::from_published(&bytes, expected)?
+    };
+    // The public output's chain configuration is checked before the proof.
+    let verify = || {
+        if range {
+            file.verify_range_compression_ethrex(&elf, level, chain_config_hash)
+        } else {
+            file.verify_compression_ethrex(&elf, level, chain_config_hash)
+        }
+    };
+    let verdict = if time {
+        let (verdict, stamps, census) = verify_stamps::record_with_census(verify);
+        print_verify_steps(read, &stamps);
+        for line in &census {
+            println!("VERIFY CENSUS: {line}");
+        }
+        verdict
+    } else {
+        verify()
+    };
+    let output = verdict.map_err(|e| format!("Verification failed: {e}"))?;
+    eprintln!("Verification succeeded!");
+    println!("Chain configuration hash: {}", output.chain_config_hash);
+    println!("Output: {}", hex(&file.statement.public_output));
+    if time {
+        println!("Verification time: {:.3}s", start.elapsed().as_secs_f64());
+    }
+    Ok(())
+}
+
+/// `verify --time`'s step lines: the file and ELF read (before the
+/// verification time starts), then each step the verifier stamped, in order,
+/// with the process's resident set and peak after it, then their sum.
+fn print_verify_steps(read: f64, stamps: &[prover::lfm::verify_stamps::VerifyStamp]) {
+    let gib = |bytes: Option<u64>| {
+        bytes.map_or_else(
+            || "n/a".to_string(),
+            |b| format!("{:.2} GiB", b as f64 / f64::from(1u32 << 30)),
+        )
+    };
+    println!("VERIFY STEP: read file and ELF {read:.3}s (before the verification time)");
+    for s in stamps {
+        // A part of a step reported when the step returned carries no
+        // memory reading: the step's last part carries the step's.
+        let memory = match (s.resident, s.peak) {
+            (None, None) => String::new(),
+            (resident, peak) => format!(" · resident {} · peak {}", gib(resident), gib(peak)),
+        };
+        println!("VERIFY STEP: {} {:.3}s{memory}", s.step, s.secs);
+    }
+    println!(
+        "VERIFY STEPS: {} stamped, {:.3}s in all",
+        stamps.len(),
+        stamps.iter().map(|s| s.secs).sum::<f64>()
+    );
+}
+
+/// `prove-base`: the default block's base proof (the one `prove` proves
+/// under its levels), then its host verification. The process declares
+/// base-only first (`prover::base_only`), so its recursion entry points
+/// refuse to run.
+fn cmd_prove_block_base(
+    elf_path: PathBuf,
+    input_path: Option<PathBuf>,
+    output_path: Option<PathBuf>,
+) -> ExitCode {
+    use prover::lfm::block_settings::base_line;
+    use stark::proof::options::BaseFormat;
+    prover::base_only::declare();
+    let (format, opts, options) = match prover::lfm::levels::default_block_base() {
+        Ok(base) => base,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let elf_data = match std::fs::read(&elf_path) {
+        Ok(data) => data,
+        Err(e) => {
+            eprintln!("Failed to read ELF file: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let input = match read_private_input(input_path.as_ref()) {
+        Ok(input) => input,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    eprintln!("{}", base_line(&format.zf.base));
+    if format.zf.base == BaseFormat::B3_WHIR {
+        eprintln!(
+            "BLOCK BASE FINAL POLY: {:?}",
+            prover::block_whir::B3_BASE_FINAL
+        );
+        eprintln!("BLOCK BASE CAP: {}", prover::block_whir::B3_BASE_CAP);
+        eprintln!(
+            "BLOCK BASE GROUP POLYS: {} · tag {}",
+            format.group_polys,
+            String::from_utf8_lossy(&prover::block_whir::block_format_tag(&format))
+        );
+        eprintln!(
+            "BLOCK BASE ROUNDS: {:?} · card drop {}",
+            format.b3_rounds, options.drop_levels
+        );
+        eprintln!("BLOCK BASE GKR LADDER: {:?}", format.argue.ladder());
+    }
+    eprintln!(
+        "BLOCK BASE ONLY: base {:?} · group {:?} · blowup {} · leaves {:?} · trees {:?} · no \
+         recursion in this process",
+        format.zf.base.hash,
+        format.group,
+        format.zf.whir_blowup,
+        format.zf.whir_leaves,
+        format.zf.whir_trees,
+    );
+    #[cfg(feature = "cuda")]
+    stark::grinding::reset_gpu_grind_calls();
+    // The allocator watermark `prove` runs its base under
+    // (`LAMBDA_VM_ALLOC_WATERMARK`), so the base's memory behaves as there.
+    let watermark = prover::alloc_purge::start_watermark(prover::block_whir::memory_target_bytes());
+    let t = Instant::now();
+    // The default format argues local lookups per group: its proof type
+    // carries every group's local argue.
+    let proved = prover::block_whir::prove_block_whir_local_observed_groups(
+        &elf_data,
+        &input,
+        &opts,
+        &format,
+        &options,
+        &|_, _| {},
+        &|_| {},
+    );
+    let base_secs = t.elapsed().as_secs_f64();
+    // The base's allocator peak (`ALLOC PEAK base`, as `prove` prints it).
+    if let Some(peak) = prover::alloc_purge::peak_window() {
+        eprintln!("ALLOC PEAK base: {peak}");
+    }
+    drop(watermark);
+    let (proof, stamps) = match proved {
+        Ok(proved) => proved,
+        Err(e) => {
+            eprintln!("Base proof failed: {e:?}");
+            return ExitCode::FAILURE;
+        }
+    };
+    eprint!("{}", stamps.report());
+    #[cfg(feature = "cuda")]
+    eprintln!(
+        "BLOCK BASE GRINDS ON THE CARD: keccak {} · b3 {}",
+        stark::grinding::gpu_grind_calls(),
+        stark::grinding::gpu_grind_calls_b3()
+    );
+    #[cfg(feature = "cuda")]
+    eprintln!(
+        "BLOCK BASE HOST COMMITS: {} (stacked commits the card declined)",
+        prover::block_whir::host_commit_fallbacks()
+    );
+    if format.zf.base == BaseFormat::B3_WHIR {
+        let (host_encodes, claim_batches, tiled) = prover::block_whir::round_form_counts();
+        eprintln!(
+            "BLOCK BASE ROUND FORM: {:?} · successors encoded on the host {host_encodes} · \
+             shift-claim batches on the card {claim_batches} · row-tiled {tiled}",
+            format.b3_rounds
+        );
+        let (from_stacks, reencoded) = prover::block_whir::coset_counts();
+        eprintln!(
+            "BLOCK BASE COSET OPENINGS: from the stacks {from_stacks} · re-encoded {reencoded} \
+             (round-0 openings of coset-ordered trees)"
+        );
+    }
+    {
+        let (host, one_copy, per_point) = prover::block_whir::final_message_reads();
+        eprintln!(
+            "BLOCK BASE FINAL READS: one-copy {one_copy} · host {host} · per-point {per_point} (final \
+             rounds' message reads)"
+        );
+    }
+    let bytes = match rkyv::to_bytes::<rkyv::rancor::Error>(&proof) {
+        Ok(bytes) => bytes.to_vec(),
+        Err(e) => {
+            eprintln!("Failed to serialize the base proof: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let digest = blake3::hash(&bytes).to_hex();
+    if let Some(path) = &output_path
+        && let Err(e) = std::fs::write(path, &bytes)
+    {
+        eprintln!("Failed to write {path:?}: {e}");
+        return ExitCode::FAILURE;
+    }
+    let t = Instant::now();
+    let verified = prover::block_whir::verify_block_whir(&proof, &elf_data, &opts, &format);
+    let verify_secs = t.elapsed().as_secs_f64();
+    let verdict = match &verified {
+        Ok(true) => "verified".to_string(),
+        Ok(false) => "REFUSED".to_string(),
+        Err(e) => format!("ERROR {e:?}"),
+    };
+    println!(
+        "BLOCK BASE ONLY RESULT: base {:?} · prove {base_secs:.3} s · phase A {:.3} s · phase B \
+         {:.3} s · proof {} bytes (blake3 {}) · host verify {verify_secs:.3} s {verdict} · peak \
+         VmHWM {}",
+        format.zf.base.hash,
+        stamps.phase_a,
+        stamps.phase_b,
+        bytes.len(),
+        &digest[..32],
+        vm_hwm().unwrap_or_else(|| "unread".to_string()),
+    );
+    if matches!(verified, Ok(true)) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// This process's peak resident set (`VmHWM`, Linux), as `/proc` prints it.
+fn vm_hwm() -> Option<String> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status
+        .lines()
+        .find(|l| l.starts_with("VmHWM:"))
+        .map(|l| l["VmHWM:".len()..].trim().to_string())
 }
 
 fn read_private_input(path: Option<&PathBuf>) -> Result<Vec<u8>, String> {
@@ -356,17 +1010,6 @@ fn read_private_input(path: Option<&PathBuf>) -> Result<Vec<u8>, String> {
         }
         None => Ok(vec![]),
     }
-}
-
-fn count_cycles(elf_data: &[u8], private_inputs: &[u8]) -> Result<u64, String> {
-    let program =
-        Elf::load(elf_data).map_err(|e| format!("Failed to load ELF for cycle count: {e:?}"))?;
-    let executor = Executor::new(&program, private_inputs.to_vec())
-        .map_err(|e| format!("Failed to create executor for cycle count: {e:?}"))?;
-    executor
-        .run()
-        .map(|result| result.logs.len() as u64)
-        .map_err(|e| format!("Execution failed during cycle count: {e:?}"))
 }
 
 /// Write the flamegraph's current (possibly partial) folded output to
@@ -414,11 +1057,26 @@ struct FlamegraphCliOptions {
 /// One tally per [`Accelerator`] variant, printed by `execute --cycles`.
 #[derive(Default)]
 struct AccelCounts {
+    /// KECCAK rows: `⌊len / 136⌋ + 1` per Keccak-256 call.
     keccak: u64,
-    ecsm: u64,
+    /// Keccak-256 (buffer) calls; their permutations are counted in `keccak`.
+    keccak256: u64,
+    ecrec: u64,
+    /// SHA-256 compressions: one call each.
+    sha256: u64,
+    /// BLS12-381 field calls: base field, and its quadratic extension.
+    fp381: u64,
+    fp2_381: u64,
+    fp254: u64,
+    fp2_254: u64,
     dma: u64,
-    /// Bytes copied and DMA table rows those copies consume. Keccak and ECSM
-    /// cost the same per call, so DMA is the only accelerator whose report needs
+    arith256: u64,
+    arith256_wide: u64,
+    arith256_div: u64,
+    /// bn254 G1 scalar multiplications.
+    bn254: u64,
+    /// Bytes copied and DMA table rows those copies consume. ECREC costs the
+    /// same per call, so DMA is the only accelerator whose report needs
     /// a size next to its count: one `memcpy` becomes as many ecalls as the
     /// guest stub chunks it into, which makes `dma` alone a poor cost proxy.
     dma_bytes: u64,
@@ -435,8 +1093,22 @@ impl AccelCounts {
     /// reads both ends' residues and a future one may.
     fn tally(&mut self, accelerator: Accelerator, dst_val: u64, rows: u64) {
         match accelerator {
-            Accelerator::Keccak => self.keccak += 1,
-            Accelerator::Ecsm => self.ecsm += 1,
+            // `rows` is the call's permutation count (the executor logs it in
+            // `src2_val`).
+            Accelerator::Keccak256 => {
+                self.keccak256 += 1;
+                self.keccak += rows;
+            }
+            Accelerator::Ecrec => self.ecrec += 1,
+            Accelerator::Sha256 => self.sha256 += 1,
+            Accelerator::Arith256 => self.arith256 += 1,
+            Accelerator::Arith256Wide => self.arith256_wide += 1,
+            Accelerator::Arith256Div => self.arith256_div += 1,
+            Accelerator::Bn254 => self.bn254 += 1,
+            Accelerator::Fp381 => self.fp381 += 1,
+            Accelerator::Fp2Bls381 => self.fp2_381 += 1,
+            Accelerator::Fp254 => self.fp254 += 1,
+            Accelerator::Fp2Bn254 => self.fp2_254 += 1,
             Accelerator::Dma => {
                 self.dma += 1;
                 self.dma_bytes += dst_val;
@@ -450,7 +1122,7 @@ impl AccelCounts {
 ///
 /// Delegates to the executor's canonical `SyscallNumbers::accelerator()` so the
 /// CLI's counts equal the prover's chip-trigger counts by construction: the
-/// prover sets `ecall_keccak`/`ecall_ecsm` from `f.ecall && log.src1_val ==
+/// prover sets its call flags from `f.ecall && log.src1_val ==
 /// <SYSCALL_NUMBER>`. Here `f.ecall` is the instruction at the log's
 /// `current_pc` being `EcallEbreak`, and `src1_val` carries a7 (the syscall
 /// number) on ECALL logs. (`get_private_input` is a memory-mapped read, not a
@@ -526,8 +1198,8 @@ fn cmd_execute(
         );
 
         let (generator, result) = result;
-        let total_cycles = match result {
-            Ok(total_cycles) => total_cycles,
+        let run = match result {
+            Ok(run) => run,
             Err(e) => {
                 eprintln!("Execution failed: {:?}", e);
                 // Best-effort: persist whatever the generator accumulated
@@ -553,8 +1225,14 @@ fn cmd_execute(
             output_path,
             generator.total_instructions()
         );
+        // As the plain run: the proof of a run reads x10 = 0 at the halt
+        // call, so a run that exits with any other code is no success.
+        if let Some(exit_code) = run.exit_code.filter(|&code| code != 0) {
+            eprintln!("The program halted with exit code {exit_code}");
+            return ExitCode::FAILURE;
+        }
 
-        total_cycles
+        run.cycles
     } else {
         let mut executor = match Executor::new(&program, private_inputs) {
             Ok(e) => e,
@@ -609,8 +1287,20 @@ fn cmd_execute(
             }
         }
 
-        if let Err(e) = executor.finish() {
-            eprintln!("Failed to finish execution: {:?}", e);
+        // pc 0 is the halted state (only the halt call enters it); a run
+        // stopped by the cycle budget has no exit code yet.
+        let halted = executor.pc() == 0;
+        let exit_code = match executor.finish() {
+            Ok(values) => values.register_values.0,
+            Err(e) => {
+                eprintln!("Failed to finish execution: {:?}", e);
+                return ExitCode::FAILURE;
+            }
+        };
+        // The proof of a run reads x10 = 0 at the halt call: a run that
+        // exits with any other code has none, and is no success here either.
+        if halted && exit_code != 0 {
+            eprintln!("The program halted with exit code {exit_code}");
             return ExitCode::FAILURE;
         }
 
@@ -624,443 +1314,24 @@ fn cmd_execute(
         println!("Cycles: {}", cycle_count);
         if let Some(counts) = accel_counts {
             println!("Keccak calls: {}", counts.keccak);
-            println!("Ecsm calls: {}", counts.ecsm);
+            println!("Keccak256 calls: {}", counts.keccak256);
+            println!("Ecrec calls: {}", counts.ecrec);
+            println!("Sha256 calls: {}", counts.sha256);
+            println!("Fp381 calls: {}", counts.fp381);
+            println!("Fp2_381 calls: {}", counts.fp2_381);
+            println!("Fp254 calls: {}", counts.fp254);
+            println!("Fp2_254 calls: {}", counts.fp2_254);
             println!("Dma calls: {}", counts.dma);
             println!("Dma bytes: {}", counts.dma_bytes);
             println!("Dma rows: {}", counts.dma_rows);
+            println!("Arith256 calls: {}", counts.arith256);
+            println!("Arith256Wide calls: {}", counts.arith256_wide);
+            println!("Arith256Div calls: {}", counts.arith256_div);
+            println!("Bn254 calls: {}", counts.bn254);
         }
     }
 
     ExitCode::SUCCESS
-}
-
-fn cmd_prove(
-    elf_path: PathBuf,
-    output_path: PathBuf,
-    private_input_path: Option<PathBuf>,
-    blowup: u8,
-    time: bool,
-    cycles: bool,
-    elements: bool,
-) -> ExitCode {
-    eprintln!("Reading ELF file...");
-    let elf_data = match std::fs::read(&elf_path) {
-        Ok(data) => data,
-        Err(e) => {
-            eprintln!("Failed to read ELF file: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let private_inputs = match read_private_input(private_input_path.as_ref()) {
-        Ok(inputs) => inputs,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    // Pre-pass: execute once outside the timer to count dynamic instructions.
-    // Mirrors SP1's cycle-count pass so both provers report the same kind of
-    // number without inflating the measured proving time.
-    let cycle_count = if cycles {
-        match count_cycles(&elf_data, &private_inputs) {
-            Ok(count) => Some(count),
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::FAILURE;
-            }
-        }
-    } else {
-        None
-    };
-
-    // Pre-pass: build traces and count field elements without running the proof.
-    let element_count = if elements {
-        match prover::count_elements(&elf_data, &private_inputs) {
-            Ok(counts) => Some(counts),
-            Err(e) => {
-                eprintln!("Failed to count elements: {:?}", e);
-                return ExitCode::FAILURE;
-            }
-        }
-    } else {
-        None
-    };
-
-    #[cfg(feature = "jemalloc-stats")]
-    let tracker = heap_tracker::HeapTracker::start();
-
-    #[cfg(all(feature = "jemalloc-stats", feature = "instruments"))]
-    stark::instruments::set_heap_reader(|| {
-        tikv_jemalloc_ctl::epoch::advance().ok();
-        tikv_jemalloc_ctl::stats::allocated::read().ok()
-    });
-
-    let start = Instant::now();
-    let opts = match GoldilocksCubicProofOptions::with_blowup(blowup) {
-        Ok(opts) => opts,
-        Err(e) => {
-            eprintln!("Invalid proof options: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    eprintln!(
-        "Generating proof (blowup={blowup}, queries={})...",
-        opts.fri_number_of_queries
-    );
-    let proof = prover::prove_with_options_and_inputs(
-        &elf_data,
-        &private_inputs,
-        &opts,
-        &Default::default(),
-    );
-    let prove_elapsed = start.elapsed();
-    let proof = match proof {
-        Ok(proof) => proof,
-        Err(e) => {
-            eprintln!("Proof generation failed: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    eprintln!("Writing proof...");
-    let file = match File::create(&output_path) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("Failed to create output file: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-    let mut writer = BufWriter::new(file);
-
-    let bytes = match rkyv::to_bytes::<rkyv::rancor::Error>(&proof) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("Failed to serialize proof: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    if let Err(e) = writer.write_all(&bytes) {
-        eprintln!("Failed to write proof: {}", e);
-        return ExitCode::FAILURE;
-    }
-
-    eprintln!("Proof written to {:?}", output_path);
-    if let Some(c) = cycle_count {
-        println!("Cycles: {}", c);
-    }
-    if let Some((main, aux)) = element_count {
-        println!("Elements: {}", main);
-        println!("Aux elements (EF-cols): {}", aux);
-    }
-    if time {
-        println!("Proving time: {:.3}s", prove_elapsed.as_secs_f64());
-    }
-    #[cfg(feature = "jemalloc-stats")]
-    {
-        let peak_bytes = tracker.stop();
-        println!("Peak heap: {} MB", peak_bytes / (1024 * 1024));
-    }
-    ExitCode::SUCCESS
-}
-
-fn cmd_verify(proof_path: PathBuf, elf_path: PathBuf, blowup: u8, time: bool) -> ExitCode {
-    eprintln!("Reading ELF file...");
-    let elf_data = match std::fs::read(&elf_path) {
-        Ok(data) => data,
-        Err(e) => {
-            eprintln!("Failed to read ELF file: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    eprintln!("Reading proof...");
-    let proof_bytes = match read_aligned_file(&proof_path) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("Failed to read proof file: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let proof: VmProof = match rkyv::from_bytes::<VmProof, rkyv::rancor::Error>(&proof_bytes) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("Failed to deserialize proof: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    eprintln!("Verifying proof...");
-    let start = Instant::now();
-    let opts = match GoldilocksCubicProofOptions::with_blowup(blowup) {
-        Ok(opts) => opts,
-        Err(e) => {
-            eprintln!("Invalid proof options: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let result = prover::verify_with_options(&proof, &elf_data, &opts, None, None);
-    let verify_elapsed = start.elapsed();
-    let result = match result {
-        Ok(valid) => valid,
-        Err(e) => {
-            eprintln!("Verification error: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    if result {
-        eprintln!("Verification succeeded!");
-        if time {
-            println!("Verification time: {:.3}s", verify_elapsed.as_secs_f64());
-        }
-        ExitCode::SUCCESS
-    } else {
-        eprintln!("Verification failed! Ensure --blowup matches the value used for proving.");
-        ExitCode::FAILURE
-    }
-}
-
-fn cmd_prove_continuation(
-    elf_path: PathBuf,
-    output_path: PathBuf,
-    private_input_path: Option<PathBuf>,
-    epoch_size_log2: Option<u32>,
-    blowup: u8,
-    time: bool,
-    cycles: bool,
-) -> ExitCode {
-    eprintln!("Reading ELF file...");
-    let elf_data = match std::fs::read(&elf_path) {
-        Ok(data) => data,
-        Err(e) => {
-            eprintln!("Failed to read ELF file: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let private_inputs = match read_private_input(private_input_path.as_ref()) {
-        Ok(inputs) => inputs,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let cycle_count = if cycles {
-        match count_cycles(&elf_data, &private_inputs) {
-            Ok(count) => Some(count),
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::FAILURE;
-            }
-        }
-    } else {
-        None
-    };
-
-    let epoch_size_log2 = epoch_size_log2.unwrap_or(DEFAULT_CONTINUATION_EPOCH_SIZE_LOG2);
-    let epoch_size = match continuation_epoch_size(epoch_size_log2) {
-        Ok(size) => size,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let opts = match GoldilocksCubicProofOptions::with_blowup(blowup) {
-        Ok(opts) => opts,
-        Err(e) => {
-            eprintln!("Invalid proof options: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    eprintln!(
-        "Generating continuation proof (blowup={blowup}, epoch_size_log2={epoch_size_log2}, epoch_size={epoch_size})...",
-    );
-    // Same tracker as the monolithic path: the peak here is the flat per-epoch
-    // working set rather than a whole-trace high-water mark, and it is the metric
-    // that decides which epoch size a machine can run, so the benchmarks need it
-    // reported identically on both paths.
-    #[cfg(feature = "jemalloc-stats")]
-    let tracker = heap_tracker::HeapTracker::start();
-    let start = Instant::now();
-    let bundle = match prover::continuation::prove_continuation(
-        &elf_data,
-        &private_inputs,
-        epoch_size_log2,
-        &opts,
-    ) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("Continuation proof generation failed: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-    let prove_elapsed = start.elapsed();
-
-    eprintln!("Writing proof...");
-    let file = match File::create(&output_path) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("Failed to create output file: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-    let mut writer = BufWriter::new(file);
-    let bytes = match rkyv::to_bytes::<rkyv::rancor::Error>(&bundle) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("Failed to serialize proof: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-    if let Err(e) = writer.write_all(&bytes) {
-        eprintln!("Failed to write proof: {}", e);
-        return ExitCode::FAILURE;
-    }
-
-    eprintln!("Proof written to {:?}", output_path);
-    if let Some(c) = cycle_count {
-        println!("Cycles: {}", c);
-    }
-    println!("Epochs: {}", bundle.num_epochs());
-    if time {
-        println!("Proving time: {:.3}s", prove_elapsed.as_secs_f64());
-    }
-    #[cfg(feature = "jemalloc-stats")]
-    {
-        let peak_bytes = tracker.stop();
-        println!("Peak heap: {} MB", peak_bytes / (1024 * 1024));
-    }
-    ExitCode::SUCCESS
-}
-
-fn cmd_verify_continuation(
-    proof_path: PathBuf,
-    elf_path: PathBuf,
-    blowup: u8,
-    time: bool,
-) -> ExitCode {
-    eprintln!("Reading ELF file...");
-    let elf_data = match std::fs::read(&elf_path) {
-        Ok(data) => data,
-        Err(e) => {
-            eprintln!("Failed to read ELF file: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    eprintln!("Reading proof...");
-    let proof_bytes = match read_aligned_file(&proof_path) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("Failed to read proof file: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-    let bundle: prover::continuation::ContinuationProof =
-        match rkyv::from_bytes::<prover::continuation::ContinuationProof, rkyv::rancor::Error>(
-            &proof_bytes,
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("Failed to deserialize proof: {}", e);
-                return ExitCode::FAILURE;
-            }
-        };
-
-    let opts = match GoldilocksCubicProofOptions::with_blowup(blowup) {
-        Ok(opts) => opts,
-        Err(e) => {
-            eprintln!("Invalid proof options: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    eprintln!("Verifying continuation proof...");
-    let start = Instant::now();
-    let result = prover::continuation::verify_continuation(&elf_data, &bundle, &opts);
-    let verify_elapsed = start.elapsed();
-
-    match result {
-        Ok(Some(output)) => {
-            eprintln!("Verification succeeded!");
-            let hex: String = output.iter().map(|b| format!("{:02x}", b)).collect();
-            println!("Output: {}", hex);
-            if time {
-                println!("Verification time: {:.3}s", verify_elapsed.as_secs_f64());
-            }
-            ExitCode::SUCCESS
-        }
-        Ok(None) => {
-            eprintln!("Verification failed! Ensure --blowup matches the value used for proving.");
-            ExitCode::FAILURE
-        }
-        Err(e) => {
-            eprintln!("Verification error: {}", e);
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn cmd_count_elements(elf_path: PathBuf, private_input_path: Option<PathBuf>) -> ExitCode {
-    let elf_data = match std::fs::read(&elf_path) {
-        Ok(data) => data,
-        Err(e) => {
-            eprintln!("Failed to read ELF file: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let private_inputs = match read_private_input(private_input_path.as_ref()) {
-        Ok(inputs) => inputs,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    match prover::count_elements(&elf_data, &private_inputs) {
-        Ok((main, aux)) => {
-            println!("Elements: {}", main);
-            println!("Aux elements (EF-cols): {}", aux);
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("Failed to count elements: {:?}", e);
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn continuation_epoch_size(epoch_size_log2: u32) -> Result<usize, String> {
-    if epoch_size_log2 < MIN_CONTINUATION_EPOCH_SIZE_LOG2 {
-        return Err(format!(
-            "--epoch-size-log2 must be at least {MIN_CONTINUATION_EPOCH_SIZE_LOG2} for CLI proving"
-        ));
-    }
-    let max = prover::tables::cpu::MAX_EPOCH_SIZE_LOG2;
-    if epoch_size_log2 > max {
-        return Err(format!(
-            "--epoch-size-log2 must be at most {max} (an epoch has fewer than 2^30 CPU rows)"
-        ));
-    }
-    1usize.checked_shl(epoch_size_log2).ok_or_else(|| {
-        format!("--epoch-size-log2 {epoch_size_log2} is too large for this platform")
-    })
-}
-
-fn parse_epoch_size_log2(value: &str) -> Result<u32, String> {
-    let epoch_size_log2 = value
-        .parse::<u32>()
-        .map_err(|_| format!("--epoch-size-log2 must be an integer, got `{value}`"))?;
-    continuation_epoch_size(epoch_size_log2)?;
-    Ok(epoch_size_log2)
 }
 
 #[cfg(test)]
@@ -1068,142 +1339,227 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
 
-    // The arg graph is well-formed (e.g. `requires`/`conflicts_with` reference real args).
+    /// `verify` checks the chain configuration on both compression paths: the
+    /// CLI calls the version-5 and range entries only in their `_ethrex`
+    /// forms, never the proof-only ones. (The names are split so that this
+    /// test's own text matches neither.)
     #[test]
-    fn cli_command_is_valid() {
-        Cli::command().debug_assert();
+    fn verify_calls_only_the_compression_entries_that_check_the_chain_configuration() {
+        let source = include_str!("main.rs");
+        for bare in [
+            concat!("verify_compression", "(&elf"),
+            concat!("verify_range_compression", "(&elf"),
+        ] {
+            assert!(!source.contains(bare), "a proof-only call: `{bare}`");
+        }
+        for checked in [
+            concat!("verify_compression", "_ethrex(&elf"),
+            concat!("verify_range_compression", "_ethrex(&elf"),
+        ] {
+            assert_eq!(source.matches(checked).count(), 1, "`{checked}`");
+        }
     }
 
-    // The continuation epoch flag requires --continuations.
+    /// The TCP roles: `prove --topology` (with `--runs`, which needs it),
+    /// `worker TOPOLOGY ID` (`--attempts` the old name of its `--runs`), and
+    /// `verify --statement`, which checks the proof only and so takes none of
+    /// the chain or profile flags.
     #[test]
-    fn epoch_size_log2_requires_continuations() {
-        let r = Cli::command().try_get_matches_from([
+    fn the_cluster_roles_take_their_arguments() {
+        let ok = |args: &[&str]| Cli::command().try_get_matches_from(args).is_ok();
+        let prove = ["cli", "prove", "guest.elf", "-o", "block.proof"];
+        assert!(ok(
+            &[&prove[..], &["--topology", "t", "--runs", "2"]].concat()
+        ));
+        assert!(ok(&[
+            &prove[..],
+            &["--topology", "t", "--compression", "2", "--input", "in"]
+        ]
+        .concat()));
+        assert!(
+            !ok(&[&prove[..], &["--runs", "2"]].concat()),
+            "--runs needs --topology"
+        );
+        for flag in ["--time", "--digest"] {
+            assert!(
+                !ok(&[&prove[..], &["--topology", "t", flag]].concat()),
+                "{flag}"
+            );
+        }
+        assert!(!ok(
+            &[&prove[..], &["--topology", "t", "--runs", "0"]].concat()
+        ));
+        for runs in [&[][..], &["--runs", "2"], &["--attempts", "2"]] {
+            assert!(ok(&[&["cli", "worker", "t", "0"][..], runs].concat()));
+        }
+        for bad in [
+            &["cli", "worker", "t"][..],
+            &["cli", "worker", "t", "x"],
+            &["cli", "worker", "t", "0", "--runs", "0"],
+        ] {
+            assert!(!ok(bad), "{bad:?}");
+        }
+        let verify = ["cli", "verify", "block.proof", "guest.elf", "--statement"];
+        assert!(ok(&[&verify[..], &["-"]].concat()));
+        assert!(ok(&[&verify[..], &["statement.bin"]].concat()));
+        let hash = "11".repeat(32);
+        assert!(ok(&[
+            "cli",
+            "verify",
+            "block.proof",
+            "guest.elf",
+            "--chain-config-hash",
+            &hash
+        ]));
+        for extra in [
+            &["--time"][..],
+            &["--compression", "2"],
+            &["--chain-config-hash", &hash],
+        ] {
+            assert!(!ok(&[&verify[..], &["-"], extra].concat()), "{extra:?}");
+        }
+    }
+
+    /// `prove` takes the ELF, an optional input and a required output;
+    /// `verify` the proof and the ELF.
+    #[test]
+    fn the_block_commands_take_their_arguments() {
+        let ok = |args: &[&str]| Cli::command().try_get_matches_from(args).is_ok();
+        assert!(ok(&["cli", "prove", "guest.elf", "-o", "block.proof"]));
+        assert!(ok(&[
             "cli",
             "prove",
-            "prog.elf",
+            "guest.elf",
+            "--input",
+            "block.bin",
             "-o",
-            "out",
-            "--epoch-size-log2",
-            "20",
-        ]);
-        assert!(r.is_err());
+            "block.proof",
+            "--time",
+            "--digest"
+        ]));
+        assert!(!ok(&["cli", "prove", "guest.elf"]), "an output is required");
+        assert!(ok(&["cli", "verify", "block.proof", "guest.elf", "--time"]));
+        assert!(
+            !ok(&["cli", "verify", "block.proof"]),
+            "the ELF is required"
+        );
+        for args in [
+            &["cli", "prove", "guest.elf", "-o", "block.proof"][..],
+            &["cli", "verify", "block.proof", "guest.elf"][..],
+        ] {
+            assert!(ok(&[args, &["--pipeline", "levels"]].concat()));
+            let error = Cli::try_parse_from([args, &["--pipeline", "tree"]].concat())
+                .err()
+                .expect("the tree pipeline was removed");
+            assert!(error.to_string().contains("--pipeline tree was removed"));
+            for flag in [
+                "--tree-file",
+                "--group",
+                "--blowup",
+                "--leaves",
+                "--trees",
+                "--leaf-double-from",
+                "--leaf-query",
+                "--argue-pack",
+                "--memory",
+                "--page-run",
+                "--base-hash",
+            ] {
+                let error = Cli::try_parse_from([args, &[flag]].concat())
+                    .err()
+                    .expect("the flag is absent");
+                assert_eq!(
+                    error.kind(),
+                    clap::error::ErrorKind::UnknownArgument,
+                    "{flag}"
+                );
+            }
+        }
     }
 
+    /// `prove-base` proves the default block's base: it takes no format flag.
     #[test]
-    fn epoch_size_log2_accepts_continuations() {
-        let r = Cli::command().try_get_matches_from([
-            "cli",
-            "prove",
-            "prog.elf",
-            "-o",
-            "out",
-            "--continuations",
-            "--epoch-size-log2",
-            "20",
-        ]);
-        assert!(r.is_ok());
+    fn the_base_only_command_takes_no_format_flag() {
+        let command = &["cli", "prove-base", "guest.elf"][..];
+        for flag in ["--group", "--blowup", "--leaves", "--trees"] {
+            let error = Cli::try_parse_from([command, &[flag, "x"]].concat())
+                .err()
+                .expect("the flag is absent");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{flag}"
+            );
+        }
     }
 
+    /// `prove-base` takes `--base b3` and refuses the old base; `prove` and `verify` take no `--base` at all.
     #[test]
-    fn cycles_accepts_continuations() {
-        let r = Cli::command().try_get_matches_from([
-            "cli",
-            "prove",
-            "prog.elf",
-            "-o",
-            "out",
-            "--continuations",
-            "--cycles",
-        ]);
-        assert!(r.is_ok());
+    fn the_base_only_command_takes_its_base_and_the_block_commands_none() {
+        let ok = |args: &[&str]| Cli::try_parse_from(args).is_ok();
+        let base = ["cli", "prove-base", "guest.elf"];
+        assert!(ok(&base));
+        assert!(ok(&[&base[..], &["--base", "b3"]].concat()));
+        let old = Cli::try_parse_from([&base[..], &["--base", "p1"]].concat())
+            .err()
+            .expect("the removed base is refused");
+        assert!(old.to_string().contains("was removed"));
+        for word in ["blake3", "keccak", ""] {
+            assert!(!ok(&[&base[..], &["--base", word]].concat()), "{word:?}");
+        }
+        match Cli::try_parse_from(base).map(|c| c.command) {
+            Ok(Commands::ProveBase { base, .. }) => assert_eq!(base, "b3"),
+            _ => panic!("prove-base parses"),
+        }
+        let prove = ["cli", "prove", "guest.elf", "-o", "block.proof"];
+        let verify = ["cli", "verify", "block.proof", "guest.elf"];
+        for cmd in [&prove[..], &verify[..]] {
+            assert!(!ok(&[cmd, &["--base", "b3"]].concat()));
+        }
     }
 
+    /// The binary runs the allocator posture it compiles in: jemalloc never
+    /// purges (`opt.dirty_decay_ms` and `opt.muzzy_decay_ms` are -1), unless
+    /// `_RJEM_MALLOC_CONF` says otherwise. Deleting the `malloc_conf` export
+    /// turns this red.
     #[test]
-    fn elements_conflicts_with_continuations() {
-        let r = Cli::command().try_get_matches_from([
-            "cli",
-            "prove",
-            "prog.elf",
-            "-o",
-            "out",
-            "--continuations",
-            "--elements",
-        ]);
-        assert!(r.is_err());
+    fn the_binary_runs_its_never_purge_posture() {
+        if std::env::var_os("_RJEM_MALLOC_CONF").is_some() {
+            println!("_RJEM_MALLOC_CONF is set: the compiled posture is overridden, not read");
+            return;
+        }
+        assert_eq!(allocator::decay_ms(), Some((-1, -1)));
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            allocator::thp(),
+            Some(("always".to_string(), "always".to_string())),
+            "on Linux the posture asks for transparent huge pages"
+        );
     }
 
+    /// The hooks the binary installs reach its jemalloc: the prover reads the
+    /// statistics through them, and the purge hands back the pages 512 freed
+    /// buffers of 1 MiB left behind (under the never-purge posture they stay
+    /// resident until then).
     #[test]
-    fn epoch_size_log2_rejects_tiny_cli_values() {
-        let r = Cli::command().try_get_matches_from([
-            "cli",
-            "prove",
-            "prog.elf",
-            "-o",
-            "out",
-            "--continuations",
-            "--epoch-size-log2",
-            "17",
-        ]);
-        assert!(r.is_err());
-    }
-
-    #[test]
-    fn old_epoch_size_flag_is_rejected() {
-        let r = Cli::command().try_get_matches_from([
-            "cli",
-            "prove",
-            "prog.elf",
-            "-o",
-            "out",
-            "--continuations",
-            "--epoch-size",
-            "1048576",
-        ]);
-        assert!(r.is_err());
-    }
-
-    #[test]
-    fn old_num_epochs_flag_is_rejected() {
-        let r = Cli::command().try_get_matches_from([
-            "cli",
-            "prove",
-            "prog.elf",
-            "-o",
-            "out",
-            "--continuations",
-            "--num-epochs",
-            "4",
-        ]);
-        assert!(r.is_err());
-    }
-
-    #[test]
-    fn prove_help_omits_removed_epoch_flags() {
-        let mut cmd = Cli::command();
-        let prove = cmd.find_subcommand_mut("prove").unwrap();
-        let mut help = Vec::new();
-        prove.write_long_help(&mut help).unwrap();
-        let help = String::from_utf8(help).unwrap();
-
-        assert!(help.contains("--epoch-size-log2 <N>"));
-        assert!(!help.contains("--num-epochs"));
-        assert!(!help.contains("--epoch-size <"));
-    }
-
-    #[test]
-    fn continuation_epoch_size_rejects_tiny_cli_values() {
-        assert!(continuation_epoch_size(17).is_err());
-    }
-
-    #[test]
-    fn continuation_epoch_size_rejects_epochs_over_the_cpu_row_bound() {
-        assert!(continuation_epoch_size(prover::tables::cpu::MAX_EPOCH_SIZE_LOG2).is_ok());
-        assert!(continuation_epoch_size(prover::tables::cpu::MAX_EPOCH_SIZE_LOG2 + 1).is_err());
-    }
-
-    #[test]
-    fn continuation_epoch_size_uses_exact_power_of_two() {
-        assert_eq!(continuation_epoch_size(20).unwrap(), 1 << 20);
+    fn the_installed_hooks_read_and_purge_this_binarys_jemalloc() {
+        prover::alloc_purge::install(allocator::HOOKS);
+        let resident = || {
+            prover::alloc_purge::stats()
+                .expect("the prover reads the installed hooks")
+                .resident
+        };
+        let buffers: Vec<Vec<u8>> = (0..512).map(|_| vec![1u8; 1 << 20]).collect();
+        drop(buffers);
+        let retained = resident();
+        assert!((allocator::HOOKS.purge_all)(), "the purge runs");
+        let purged = resident();
+        assert!(
+            retained >= purged + (256 << 20),
+            "resident {} → {} MiB: the purge returned less than half of 512 MiB freed",
+            retained >> 20,
+            purged >> 20
+        );
     }
 
     /// The chip each syscall must drive, written out here rather than read back
@@ -1215,18 +1571,26 @@ mod tests {
     /// executor's macro generates from the enum, so a new syscall fails the test
     /// until it gets a row here.
     const EXPECTED_ACCELERATORS: &[(SyscallNumbers, Option<Accelerator>)] = &[
-        (SyscallNumbers::KeccakPermute, Some(Accelerator::Keccak)),
-        (SyscallNumbers::Ecsm, Some(Accelerator::Ecsm)),
+        (SyscallNumbers::Keccak256, Some(Accelerator::Keccak256)),
+        (SyscallNumbers::Ecrec, Some(Accelerator::Ecrec)),
+        (SyscallNumbers::Sha256, Some(Accelerator::Sha256)),
+        (SyscallNumbers::Arith256, Some(Accelerator::Arith256)),
+        (
+            SyscallNumbers::Arith256Wide,
+            Some(Accelerator::Arith256Wide),
+        ),
+        (SyscallNumbers::Arith256Div, Some(Accelerator::Arith256Div)),
+        (SyscallNumbers::Bn254, Some(Accelerator::Bn254)),
+        (SyscallNumbers::Fp381, Some(Accelerator::Fp381)),
+        (SyscallNumbers::Fp2Bls381, Some(Accelerator::Fp2Bls381)),
+        (SyscallNumbers::Fp254, Some(Accelerator::Fp254)),
+        (SyscallNumbers::Fp2Bn254, Some(Accelerator::Fp2Bn254)),
         (SyscallNumbers::DmaMemcpy, Some(Accelerator::Dma)),
         (SyscallNumbers::DmaMemset, Some(Accelerator::Dma)),
         (SyscallNumbers::Print, None),
         (SyscallNumbers::Panic, None),
         (SyscallNumbers::Commit, None),
         (SyscallNumbers::Halt, None),
-        // `hint` drives its own HINT table, but the executor maps it to no
-        // `Accelerator`: the ecall adds no correctness constraint, so there is no
-        // accelerated work to attribute. `execute --cycles` reports no hint line.
-        (SyscallNumbers::Hint, None),
     ];
 
     // `accelerator_of` must match the prover's `CpuOperation::from_log`: count an
@@ -1276,14 +1640,35 @@ mod tests {
             let mut counts = AccelCounts::default();
             counts.tally(accelerator, 0, 0);
             assert_eq!(
-                counts.keccak + counts.ecsm + counts.dma,
+                counts.keccak
+                    + counts.keccak256
+                    + counts.ecrec
+                    + counts.sha256
+                    + counts.dma
+                    + counts.arith256
+                    + counts.arith256_wide
+                    + counts.arith256_div
+                    + counts.bn254
+                    + counts.fp381
+                    + counts.fp2_381
+                    + counts.fp254
+                    + counts.fp2_254,
                 1,
                 "{accelerator:?} must increment exactly one counter"
             );
             let expected = match accelerator {
-                Accelerator::Keccak => counts.keccak,
-                Accelerator::Ecsm => counts.ecsm,
+                Accelerator::Keccak256 => counts.keccak256,
+                Accelerator::Ecrec => counts.ecrec,
+                Accelerator::Sha256 => counts.sha256,
+                Accelerator::Fp381 => counts.fp381,
+                Accelerator::Fp2Bls381 => counts.fp2_381,
+                Accelerator::Fp254 => counts.fp254,
+                Accelerator::Fp2Bn254 => counts.fp2_254,
                 Accelerator::Dma => counts.dma,
+                Accelerator::Arith256 => counts.arith256,
+                Accelerator::Arith256Wide => counts.arith256_wide,
+                Accelerator::Arith256Div => counts.arith256_div,
+                Accelerator::Bn254 => counts.bn254,
             };
             assert_eq!(
                 expected, 1,
@@ -1313,8 +1698,8 @@ mod tests {
 
         // The other accelerators must leave the DMA size lines alone.
         let mut others = AccelCounts::default();
-        others.tally(Accelerator::Keccak, 200, 0);
-        others.tally(Accelerator::Ecsm, 32, 0);
+        others.tally(Accelerator::Keccak256, 200, 2);
+        others.tally(Accelerator::Ecrec, 72, 0);
         assert_eq!((others.dma, others.dma_bytes, others.dma_rows), (0, 0, 0));
     }
 }

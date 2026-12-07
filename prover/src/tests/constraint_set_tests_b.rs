@@ -147,58 +147,16 @@ mod eq {
 }
 
 // =============================================================================
-// store.rs
+// register_residual.rs
 // =============================================================================
 
-mod store {
+mod register_residual {
     use super::*;
-    use crate::tables::store::{StoreConstraints, cols};
+    use crate::tables::register_residual::{ResidualConstraints, cols};
 
     #[test]
-    fn store_constraint_set_folder_capture_agree() {
-        check_table("store", &StoreConstraints, cols::NUM_COLUMNS);
-    }
-}
-
-// =============================================================================
-// memw.rs
-// =============================================================================
-
-mod memw {
-    use super::*;
-    use crate::tables::memw::{MemwConstraints, cols};
-
-    #[test]
-    fn memw_constraint_set_folder_capture_agree() {
-        check_table("memw", &MemwConstraints, cols::NUM_COLUMNS);
-    }
-}
-
-// =============================================================================
-// memw_aligned.rs
-// =============================================================================
-
-mod memw_aligned {
-    use super::*;
-    use crate::tables::memw_aligned::{MemwAlignedConstraints, cols};
-
-    #[test]
-    fn memw_aligned_constraint_set_folder_capture_agree() {
-        check_table("memw_aligned", &MemwAlignedConstraints, cols::NUM_COLUMNS);
-    }
-}
-
-// =============================================================================
-// memw_register.rs
-// =============================================================================
-
-mod memw_register {
-    use super::*;
-    use crate::tables::memw_register::{MemwRegisterConstraints, cols};
-
-    #[test]
-    fn memw_register_constraint_set_folder_capture_agree() {
-        check_table("memw_register", &MemwRegisterConstraints, cols::NUM_COLUMNS);
+    fn register_residual_constraint_set_folder_capture_agree() {
+        check_table("register_residual", &ResidualConstraints, cols::NUM_COLUMNS);
     }
 }
 
@@ -213,30 +171,6 @@ mod branch {
     #[test]
     fn branch_constraint_set_folder_capture_agree() {
         check_table("branch", &BranchConstraints, cols::NUM_COLUMNS);
-    }
-}
-
-mod copy {
-    use super::*;
-    use crate::tables::copy::{CopyConstraints, cols};
-
-    #[test]
-    fn copy_constraint_set_folder_capture_agree() {
-        check_table("copy", &CopyConstraints, cols::NUM_COLUMNS);
-    }
-}
-
-// =============================================================================
-// keccak.rs
-// =============================================================================
-
-mod keccak {
-    use super::*;
-    use crate::tables::keccak::{KeccakConstraints, cols};
-
-    #[test]
-    fn keccak_constraint_set_folder_capture_agree() {
-        check_table("keccak", &KeccakConstraints, cols::NUM_COLUMNS);
     }
 }
 
@@ -282,21 +216,5 @@ mod cpu {
     fn cpu_constraint_set_folder_capture_agree() {
         assert_eq!(CpuConstraints.meta().len(), NUM_CPU_CONSTRAINTS);
         check_table("cpu", &CpuConstraints, cols::NUM_COLUMNS);
-    }
-}
-
-// =============================================================================
-// hint.rs
-// =============================================================================
-
-mod hint {
-    use super::*;
-    use crate::tables::hint::{HintConstraints, cols};
-
-    #[test]
-    fn hint_constraint_set_folder_capture_agree() {
-        // The one constraint is IS_BIT(mu): a single dense, idx-0, base-field root.
-        assert_eq!(HintConstraints.meta().len(), 1);
-        check_table("hint", &HintConstraints, cols::NUM_COLUMNS);
     }
 }

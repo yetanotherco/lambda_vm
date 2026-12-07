@@ -310,6 +310,12 @@ input = ["arg1", "arg2", "alu_flags"]
 output = ["cast", "res", "DWordWL"]
 multiplicity = "ALU"
 
+[[constraints.alu]]
+kind = "arith"
+constraint = "$#`!μ` => #`ALU = 0`$"
+desc = "A padding row sends no ALU lookup"
+poly = ["*", ["not", "μ"], "ALU"]
+
 [[constraint_groups]]
 name = "mem"
 prefix = "M"
