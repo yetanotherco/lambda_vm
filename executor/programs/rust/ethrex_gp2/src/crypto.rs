@@ -213,3 +213,39 @@ impl Crypto for LambdaCrypto {
         Some(unpack::<192, 256>(&P.bls12_381_fp2_to_g2((c0, c1)).ok()?))
     }
 }
+
+// The opcode hooks of GP2's portable arithmetic arm (evm feature `extern-arith`):
+// ADDMOD, MULMOD, DIV, MOD, SDIV and SMOD on the arithmetic calls, through the
+// provider's opcode hooks, which take and return little-endian limbs with the
+// opcodes' semantics and leave an operation to the limbs (`None`) where software
+// is cheaper or a call would be refused.
+
+#[unsafe(no_mangle)]
+pub fn evm_arith_add_mod(a: &[u64; 4], b: &[u64; 4], modulus: &[u64; 4]) -> Option<[u64; 4]> {
+    P.addmod256_le(a, b, modulus)
+}
+
+#[unsafe(no_mangle)]
+pub fn evm_arith_mul_mod(a: &[u64; 4], b: &[u64; 4], modulus: &[u64; 4]) -> Option<[u64; 4]> {
+    P.mulmod256_le(a, b, modulus)
+}
+
+#[unsafe(no_mangle)]
+pub fn evm_arith_div(a: &[u64; 4], b: &[u64; 4]) -> Option<[u64; 4]> {
+    P.div256_le(a, b)
+}
+
+#[unsafe(no_mangle)]
+pub fn evm_arith_rem(a: &[u64; 4], b: &[u64; 4]) -> Option<[u64; 4]> {
+    P.rem256_le(a, b)
+}
+
+#[unsafe(no_mangle)]
+pub fn evm_arith_signed_div(a: &[u64; 4], b: &[u64; 4]) -> Option<[u64; 4]> {
+    P.sdiv256_le(a, b)
+}
+
+#[unsafe(no_mangle)]
+pub fn evm_arith_signed_rem(a: &[u64; 4], b: &[u64; 4]) -> Option<[u64; 4]> {
+    P.smod256_le(a, b)
+}
