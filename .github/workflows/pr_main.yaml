@@ -215,7 +215,7 @@ jobs:
 
   test-cli:
     name: CLI tests
-    runs-on: ubuntu-latest
+    runs-on: lambda-vm-16core
     timeout-minutes: 15
     if: github.event_name != 'push' || github.actor != 'github-merge-queue[bot]'
     steps:
@@ -312,7 +312,7 @@ jobs:
 
   build-prover-tests:
     name: Build prover tests
-    runs-on: ubuntu-latest
+    runs-on: lambda-vm-16core
     timeout-minutes: 10
     if: github.event_name != 'push' || github.actor != 'github-merge-queue[bot]'
     steps:
