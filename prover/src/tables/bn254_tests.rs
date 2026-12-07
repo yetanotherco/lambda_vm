@@ -1286,7 +1286,6 @@ fn bn_honest_benches_are_accepted() {
 /// And for `P = (3, 9/2)` (order 3 on `y² = x³ − 27/4`) with the forged
 /// `U = 23/4`: the second identity holds (`81/4 − 69/4 − 3 = 0`), only
 /// `x² − U` refuses it, and the mutant without it accepts.
-#[test]
 fn bn_off_curve_order_three_point_is_refused() {
     let k5 = [5u64, 0, 0, 0];
     let cases: Vec<(&str, Affine, U256)> = vec![
@@ -1364,7 +1363,6 @@ fn bn_off_curve_order_three_point_is_refused() {
 /// `[r + 1]P = P`: the slope is free, and the forger writes a point that is
 /// not `[2]P`. The real call row refuses it by `k < r` alone; the mutant
 /// without that chain accepts the wrong result.
-#[test]
 fn bn_unreduced_scalar_r_plus_two_is_refused() {
     let p = Rng(3).point();
     let k = words(&(rb() + 2u32));
@@ -1393,7 +1391,6 @@ fn bn_unreduced_scalar_r_plus_two_is_refused() {
 /// modulo `p`): a second encoding of the right point. The real call row
 /// refuses it by `xR < p` (or `yR < p`) alone; the mutant without that
 /// chain accepts it. (`bn_result_has_unique_encoding`.)
-#[test]
 fn bn_result_plus_p_is_refused() {
     let mut rng = Rng(21);
     for coordinate in [0usize, 1] {
@@ -1720,7 +1717,6 @@ fn bn_padding_has_no_tickets() {
 /// an add at a round is made only by a row at that round with `NEXT = 1`,
 /// each sending that round's ticket, so the bit bus holds one add a round
 /// and an add asking for an add leaves a ticket over.
-#[test]
 fn bn_flags_are_bits() {
     let mut rng = Rng(31);
     let o = op(rng.point(), rng.scalar());
@@ -1756,7 +1752,8 @@ fn bn_flags_are_bits() {
         BigInt::from(2) * (&gx - &ax - &ay),
     );
     let mi = BigInt::from(m.clone());
-    let x = modp(&mi * &mi - BigInt::from(2 - 2) * &ax - BigInt::from(2) * &gx);
+    let op = 2;
+    let x = modp(&mi * &mi - BigInt::from(2 - op) * &ax - BigInt::from(op) * &gx);
     let y = modp(&mi * (&ax - BigInt::from(x.clone())) - &ay);
     let mut f = double.clone();
     (f.op, f.next) = (2, 0);
@@ -1963,7 +1960,6 @@ fn bn_scalar_uses_all_256_bits() {
 /// bit, so whatever `h` the forger names, its ticket has no receive. The
 /// forger's call (`R = P`, the seed taken as the drain, no step) is refused
 /// on the bit bus alone.
-#[test]
 fn bn_raw_zero_residue_is_refused() {
     let p = Rng(61).point();
     for q in 0..=5u32 {
@@ -2025,7 +2021,6 @@ fn bn_k_one_no_steps() {
 /// `[K']P`. A result word: the mutant without the write of `R`'s last word
 /// leaves the result's place with its old word, the executor's result not in
 /// memory.
-#[test]
 fn bn_abi_words_and_registers_are_bound() {
     let mut rng = Rng(81);
     let o = op(rng.point(), rng.scalar());
@@ -2198,7 +2193,6 @@ fn beta() -> BigUint {
 /// - the op: a set bit's add is a second double.
 ///
 /// (`T` rides in the bit tuple too, which ties each ticket to its call.)
-#[test]
 fn bn_chain_binds_time_base_acc_both_coordinates() {
     let mut rng = Rng(101);
     let p = rng.point();
@@ -2287,7 +2281,6 @@ fn bn_chain_binds_time_base_acc_both_coordinates() {
 /// its receive and its send naming a base no other row names. (Without the
 /// base in the tuples the forgery is taken:
 /// `bn_chain_binds_time_base_acc_both_coordinates`.)
-#[test]
 fn bn_step_base_cannot_change_mid_chain() {
     let p = Rng(111).point();
     let k: U256 = [0b1101, 0, 0, 0];
@@ -2330,7 +2323,6 @@ fn bn_bit_domain_is_disjoint_from_ecrec() {
 /// an honest call, a double left out, a double repeated, a set bit's add
 /// left out and a clear bit's add added are each refused on a bus of the
 /// real tables (the chain, or the bit bus for the adds).
-#[test]
 fn bn_chain_cannot_skip_or_repeat_a_round() {
     let p = Rng(121).point();
     let k: U256 = [0b1100_1011, 0, 0, 0];
@@ -2404,7 +2396,6 @@ fn bn_chain_cannot_skip_or_repeat_a_round() {
 /// slope: the forger picks 5), and the mutant without it takes a wrong
 /// result. (`bn_noncanonical_x_or_y_is_refused`, `bn_off_curve_is_refused`,
 /// `bn_raw_infinity_is_refused`.)
-#[test]
 fn bn_point_is_canonical_and_on_the_curve() {
     let mut rng = Rng(131);
     let k: U256 = [0b1_0110_1001, 0, 0, 0];
@@ -2481,7 +2472,6 @@ fn bn_point_is_canonical_and_on_the_curve() {
 /// chord), its result's `x`, or its `y`, and finishes the chain from there.
 /// The real step table refuses each by that identity's equations alone; the
 /// mutant without them takes the wrong result. (`bn_tangent_not_chord`.)
-#[test]
 fn bn_step_relations_are_each_load_bearing() {
     let p = Rng(141).point();
     let k: U256 = [0b1011_0111, 0, 0, 0];
@@ -2519,7 +2509,6 @@ fn bn_step_relations_are_each_load_bearing() {
 /// infinity, which no encoding names (`bn_intermediate_infinity_is_refused`,
 /// `bn_add_at_equal_or_opposite_is_refused_in_chain`; the add at `P` itself
 /// is forged calls 1 and 2).
-#[test]
 fn bn_intermediate_infinity_is_refused() {
     let p = Rng(151).point();
     let k = ecsm::bn254::R;
@@ -3131,7 +3120,6 @@ fn sqrt_p(v: &BigUint) -> Option<BigUint> {
 /// relation; and a negated call row's words, registers and chain tuples
 /// cancel only a positive row with the same point, which the curve identity
 /// then reads with `+3` against the negated row's `−3`.
-#[test]
 fn bn_mul_mu_is_a_bit() {
     let call_all = bus_interactions();
     // A point on y² = x³ − 3.
@@ -3226,7 +3214,6 @@ fn bn_mul_mu_is_a_bit() {
 /// a forged step's out-of-range carry, a lattice search over the free `A`
 /// and `G`, not constructed (the honest negation shown here is not that
 /// attack); the rule is kept.
-#[test]
 fn bn_step_mu_is_a_bit() {
     let step_all = steps::bus_interactions();
     let o = op(Rng(211).point(), Rng(212).scalar());
@@ -3316,7 +3303,6 @@ fn bn_step_mu_is_a_bit() {
 /// alone refuses `q₀ = 2` (`q = 2`), `q₁ = 2` (`q = 4`) and `q₂ = 1/2`
 /// (`q = 2`): the true `q` each time, the rules keep the trace canonical (the
 /// reduction fixes `q`).
-#[test]
 fn bn_every_scalar_bit_rule_is_its_own() {
     let call_all = bus_interactions();
     let p = Rng(231).point();
@@ -3380,7 +3366,6 @@ fn bn_every_scalar_bit_rule_is_its_own() {
 /// `k ≥ 0` (the bits give `k ≥ 0`). Shown on rows: for `q = 6` and `7`, with
 /// the rule taken out, the reduction (or a carry's byte check) refuses `k =
 /// 0`, `1`, `r − 1` and eight random `k` below `r`, against the largest `K`.
-#[test]
 fn bn_q_below_six_refused_by_the_reduction_alone() {
     let call_all = bus_interactions();
     let o = op(G, [u64::MAX; 4]);
@@ -3453,7 +3438,6 @@ fn bn_q_below_six_refused_by_the_reduction_alone() {
 ///   chain;
 /// - `h` and a step's round are bytes the buses imply
 ///   (`bn_top_bit_index_is_the_top_set_bit`, `bn_round_byte_check_is_implied`).
-#[test]
 fn bn_every_range_checked_cell_is_its_own() {
     let o = op(Rng(241).point(), Rng(242).scalar());
     let (row, chain) = call_rows(&o).unwrap();
@@ -3720,7 +3704,6 @@ fn bn_every_range_checked_cell_is_its_own() {
 /// them write a wrong result that the mutant accepts: a step's `x` plus one
 /// (junk `HI`), and forged call 1's point `(0, 1)` (junk `HI` in `y² − xU −
 /// 3`).
-#[test]
 fn bn_junk_witnesses_are_refused_by_their_checks() {
     let o = op(Rng(251).point(), Rng(252).scalar());
     let (row, chain) = call_rows(&o).unwrap();
@@ -3885,7 +3868,6 @@ fn bn_junk_witnesses_are_refused_by_their_checks() {
 /// pairs `8…15` hold no linear value term; the same telescoping argument
 /// covers them, and their identities as a whole are shown by
 /// `bn_step_relations_are_each_load_bearing` and forged call 1.)
-#[test]
 fn bn_each_pair_equation_is_load_bearing() {
     let o = op(Rng(261).point(), Rng(262).scalar());
     let (row, chain) = call_rows(&o).unwrap();
@@ -4021,7 +4003,6 @@ fn bn_round_byte_check_is_implied() {
 /// claiming the other's result. The real tables refuse it on the chain
 /// alone; the mutant without `T` in the chain's tuples (the bit tickets
 /// keep theirs) takes both wrong results.
-#[test]
 fn bn_chain_binds_the_call_time() {
     let mut rng = Rng(281);
     let p = rng.point();
@@ -4059,7 +4040,6 @@ fn bn_chain_binds_the_call_time() {
 ///   that bit, 3);
 /// - the ticket's round: an add moved from a set bit to a clear one (the
 ///   mutant's tickets name the call only, so any round's ticket pays).
-#[test]
 fn bn_round_update_and_tickets_are_bound() {
     let p = Rng(291).point();
     let k: U256 = [0b1100_1011, 0, 0, 0];
@@ -4187,7 +4167,6 @@ fn bn_chain_crosses_a_table_cut() {
 /// - the reduction's top carry: `K = 7` read as `q = 5`, `k = 7 + 2^256 −
 ///   5r` (every equation holds but the top one, which leaves `2^16·1`): the
 ///   mutant without the top equation writes `[k]P`, not `[7]P`.
-#[test]
 fn bn_scalar_modulus_bound_and_borrow_are_bound() {
     let p = Rng(311).point();
     // The reduction by p.
@@ -4316,7 +4295,6 @@ fn bn_scalar_modulus_bound_and_borrow_are_bound() {
 /// double's rule, wrong for an add: `m² − a − g`), its `y` re-solved, is
 /// refused by the `x` identity alone; the mutant whose `x` identity reads
 /// every row as a double takes the wrong result.
-#[test]
 fn bn_op_mix_is_bound() {
     let p = Rng(321).point();
     let k: U256 = [0b1011_0101, 0, 0, 0];
@@ -4361,7 +4339,6 @@ fn bn_op_mix_is_bound() {
 /// point (no step reads it): `P = (1, 1)`, `K = 1`, `R = P` is refused by
 /// `y² − xU − 3` alone, and the mutant without it takes a call the executor
 /// refuses.
-#[test]
 fn bn_k_one_still_checks_the_curve() {
     let p = Affine {
         x: [1, 0, 0, 0],
@@ -4548,7 +4525,6 @@ fn bn_address_bound_relaxed_by_eight_bytes_is_taken() {
 /// ★ The operation register is read whole (`bn_raw_bad_op_is_refused`): x13
 /// holding 2 (no operation), `1 + 2^32` (high bits set) or 0 (an add) is
 /// refused on the register bus alone.
-#[test]
 fn bn_raw_bad_op_is_refused() {
     let call = honest_call(op(Rng(361).point(), Rng(362).scalar()));
     for bad in [0u64, 2, 1 + (1 << 32), u64::MAX] {
@@ -4565,7 +4541,6 @@ fn bn_raw_bad_op_is_refused() {
 /// there, are refused on the `Ecall` bus alone. The control: with the CPU
 /// making the call twice at that timestamp (which one instruction cannot), the
 /// same rows are taken.
-#[test]
 fn bn_two_call_rows_for_one_ecall_refused() {
     let mut rng = Rng(371);
     let first = op_at(rng.point(), rng.scalar(), places(0), TS);
@@ -4621,7 +4596,6 @@ pub(in crate::tables) fn step_constraints(row: &[FE]) -> Vec<FE> {
 /// tables refuse it by `K_BIT + a` alone, and the mutant without that one
 /// rule writes `[k']P`. Shown for two pairs of rounds, one inside a limb and
 /// one across limbs.
-#[test]
 fn bn_padding_row_cannot_move_a_ticket() {
     let p = Rng(381).point();
     for (a, b) in [(5usize, 3usize), (20, 3)] {
@@ -4686,7 +4660,6 @@ fn bn_padding_row_cannot_move_a_ticket() {
 /// call with no step by the call table's generator, a call with steps by the
 /// step tables' (its ladder ends elsewhere), so a block's two tables, built
 /// from the same calls, refuse both; an honest pair builds.
-#[test]
 fn bn_a_wrong_result_is_refused_where_its_rows_are_made() {
     use crate::tables::trace_builder::bn254_call_tables;
     let g2 = ecsm::bn254::mul(&G, &[2, 0, 0, 0]).expect("[2]G");
@@ -4811,5 +4784,41 @@ fn bn_measure_one_cut_of_each_table() {
         "BN254 CALL TABLE 2^16: rows {witnesses:.3} s · {n} lookups counted {lookups:.3} s · \
          written {wide:.3} s (8 bytes a cell, {:.0} MiB) · packed {narrow:.3} s",
         (calls * cols::NUM_COLUMNS * 8) as f64 / (1u64 << 20) as f64
+    );
+}
+
+/// Each BN254 table forgery is refused. One case per forgery above (its doc comment says
+/// which check refuses it); a failure names every case that failed.
+#[test]
+fn bn254_forgeries_are_refused() {
+    crate::tables::run_cases!(
+        bn_off_curve_order_three_point_is_refused,
+        bn_unreduced_scalar_r_plus_two_is_refused,
+        bn_result_plus_p_is_refused,
+        bn_flags_are_bits,
+        bn_raw_zero_residue_is_refused,
+        bn_abi_words_and_registers_are_bound,
+        bn_chain_binds_time_base_acc_both_coordinates,
+        bn_step_base_cannot_change_mid_chain,
+        bn_chain_cannot_skip_or_repeat_a_round,
+        bn_point_is_canonical_and_on_the_curve,
+        bn_step_relations_are_each_load_bearing,
+        bn_intermediate_infinity_is_refused,
+        bn_mul_mu_is_a_bit,
+        bn_step_mu_is_a_bit,
+        bn_every_scalar_bit_rule_is_its_own,
+        bn_q_below_six_refused_by_the_reduction_alone,
+        bn_every_range_checked_cell_is_its_own,
+        bn_junk_witnesses_are_refused_by_their_checks,
+        bn_each_pair_equation_is_load_bearing,
+        bn_chain_binds_the_call_time,
+        bn_round_update_and_tickets_are_bound,
+        bn_scalar_modulus_bound_and_borrow_are_bound,
+        bn_op_mix_is_bound,
+        bn_k_one_still_checks_the_curve,
+        bn_raw_bad_op_is_refused,
+        bn_two_call_rows_for_one_ecall_refused,
+        bn_padding_row_cannot_move_a_ticket,
+        bn_a_wrong_result_is_refused_where_its_rows_are_made,
     );
 }

@@ -906,7 +906,6 @@ fn an_elf_page_init_word_is_the_verifiers() {
 /// `2^32 + x`, carried through a chip's read to the page's final word, and is
 /// refused by that half's lookup alone. Control: that lookup removed, the chip
 /// reads a word that is not one.
-#[test]
 fn a_private_init_word_past_32_bits_is_refused_by_its_half_check() {
     let (m, bench) = honest();
     let name = page_name(INPUT_BASE);
@@ -993,7 +992,6 @@ fn without_the_minus_one(bench: Bench) -> Bench {
 /// ★ A word written twice at one timestamp: the second MEMW_W row must
 /// consume the first's token at a step of 0, and `step − 1 = −1` is no pair of
 /// halves. Control: the `−1` removed, the second write balances.
-#[test]
 fn a_word_written_twice_at_one_timestamp_is_refused_by_the_step() {
     // Honest: a second call writes 0x100 at 9. The forger moves it to 8.
     let m = honest_model(|m| m.write(0x100, 9, [5, 6]));
@@ -1084,7 +1082,6 @@ fn with_unaligned_calls(ptr: u64, write_ts: u64, words: [u64; 2], read_ts: Optio
 /// is left unbalanced. Controls: (a) PAGE_W's `OFFSET` not the verifier's,
 /// set to `k + 1/2`, mints the tokens at `8k + 4`; (b) the step without its
 /// `−1`, each row consumes its own token.
-#[test]
 fn an_unaligned_chip_write_consumes_tokens_nothing_minted() {
     let k = 0x200u64;
     let ptr = 8 * k + 4;
@@ -1140,7 +1137,6 @@ fn an_unaligned_chip_write_consumes_tokens_nothing_minted() {
 /// keeping the word moves its first byte to `256 + x` and its second down one
 /// (a lie about the second byte); that pair's check refuses it, and nothing
 /// else. Control: that pair removed.
-#[test]
 fn a_byte_past_255_is_refused_by_its_pair() {
     const BYTES: [usize; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
     const MU: usize = 8;
@@ -1218,7 +1214,6 @@ fn a_byte_past_255_is_refused_by_its_pair() {
 
 /// ★ A PAGE_W final word, or final timestamp, that is not the last access's
 /// is refused on the word bus alone.
-#[test]
 fn a_final_word_or_timestamp_not_the_last_tokens_is_refused() {
     let (_, bench) = honest();
     let name = page_name(0);
@@ -1367,7 +1362,6 @@ fn memw_w_receiving_memw() -> Vec<BusInteraction> {
 /// file answers a register read. Control: MEMW_W receiving `Memw` with
 /// `is_register` a column answers it from RAM word 24, and the forgery
 /// balances.
-#[test]
 fn a_register_read_is_never_answered_from_ram() {
     // The memory as the forgery has it: word 24 written with 0x300 at 2, the
     // call at 8 writing at 0x300, and the reads at 12 reading 0x300.
@@ -1449,7 +1443,6 @@ fn memw_w_unequal_pair() -> Vec<BusInteraction> {
 /// back, the write rows producing and the read rows consuming, with no page
 /// behind them, and it balances; the real MEMW_W refuses it. The census
 /// refuses the mutant table.
-#[test]
 fn an_unequal_token_pair_mints_and_the_census_refuses_it() {
     let bench = with_unaligned_calls(8 * 0x200 + 4, 40, [0xAB, 0xCD], Some(44));
     let v = verdict(&bench);
@@ -1471,7 +1464,6 @@ fn an_unequal_token_pair_mints_and_the_census_refuses_it() {
 /// A −1/+1 pair of MEMW_W rows taking one write message: the −1 row produces a
 /// forged token where the +1 row consumes the real one, so a later read sees
 /// the forged word. MEMW_W's bit constraint refuses it.
-#[test]
 fn a_minus_one_twin_is_refused_by_the_bit_constraint() {
     let (m, bench) = honest();
     // The read at 12 of 0x100 consumes (0x100, 8, real); forge it to read 0x55.
@@ -1602,7 +1594,6 @@ fn the_message_kind_keeps_a_write_from_reading_as_an_access() {
 /// alone (the call and its register read are at 12, the chip's row at 5).
 /// Control: the messages' timestamp a column of their own, the call left at
 /// 12, and the stale read balances; the census refuses that chip.
-#[test]
 fn a_chip_message_at_a_time_not_its_calls_is_refused() {
     let (m, honest_bench) = honest();
     let reader = m.readers.iter().position(|r| r.ts == 12).expect("the read");
@@ -1655,7 +1646,6 @@ fn a_chip_message_at_a_time_not_its_calls_is_refused() {
 /// row takes, consuming the real word and producing `0x55`. The chip has read
 /// a word memory never held. Refused by constraint 0 (`MU_WRITE` a bit) on the
 /// converter row and nothing else. Control: constraint 0 reading zero.
-#[test]
 fn a_message_converter_row_is_refused_by_its_write_bit() {
     let (m, bench) = honest();
     let read = memw_w_row(&m, 0x100, 12);
@@ -3889,7 +3879,6 @@ fn every_landed_call_kind_is_in_the_census() {
 /// ★ A block needs its CPU and its register file (`TableCounts::validate`,
 /// which the frame runs through `validate_block_counts`): a statement with
 /// either count 0 is refused before anything is built from it.
-#[test]
 fn a_frame_without_the_cpu_or_the_register_file_is_refused() {
     let format = block_whir::BlockFormat::pinned().with_page_run(0);
     let honest = words_statement(&format, &chip_free_counts(), CPU_WORD_TABLES);
@@ -4458,7 +4447,6 @@ fn the_word_format_frame_holds_its_rules() {
 /// (COPY_W's under the word format), KECCAK's (KECCAK_W's) and its round
 /// chip's, ECREC's (ECREC_W's) and ECDAS's, and MEMW_W's are the format's: a
 /// statement stating them frames.
-#[test]
 fn the_word_format_refuses_every_chip_table() {
     let format = block_whir::BlockFormat::pinned().with_page_run(0);
     let chip_free = chip_free_counts();
@@ -4874,7 +4862,6 @@ fn the_word_format_is_checked_and_states_its_words() {
 /// ★ Under the word format every table it retires is refused by count:
 /// LOAD, STORE, MEMW, MEMW_A ([`block_whir::retired_tables`]), MEM_LOAD,
 /// MEM_STORE ([`block_whir::fused_tables`]).
-#[test]
 fn the_word_format_refuses_every_retired_table() {
     let zero = zero_counts();
     assert!(block_whir::retired_tables(&zero).is_ok());
@@ -5086,7 +5073,6 @@ fn the_census_holds_a_stores_new_word_and_the_sets_byte_messages() {
 /// preprocessed columns are taller, and the tree's plan refuses it naming a
 /// table whose route's or prepared columns are not its stated height (its
 /// leaves would otherwise assert while emitting).
-#[test]
 fn the_block_tree_refuses_a_word_block_with_a_fixed_table_off_its_height() {
     let format = block_whir::BlockFormat {
         b3_rounds: block_whir::B3Rounds::WHIR3,
@@ -5357,7 +5343,6 @@ fn the_chip_rule_reads_exactly_the_chips_the_word_format_does_not_take() {
 /// retires MEMW_A), by name. With both rules taken out (a control mutant) it
 /// is still refused, later and by another check: no AIR set builds a MEMW_A
 /// table any more, so the stated tables no longer line up with the frame's.
-#[test]
 fn a_chip_statement_is_refused_across_the_word_format() {
     let words = block_whir::BlockFormat::pinned().with_page_run(0);
     let mut theirs = words_counts();
@@ -5658,4 +5643,27 @@ fn the_word_frame_with_chips_has_their_receivers_and_no_ram_byte_sender() {
     assert!(takes("HALT").contains(&93));
     assert!(ram_byte_senders.is_empty(), "{ram_byte_senders:?}");
     assert!(ram_byte_receivers.is_empty(), "{ram_byte_receivers:?}");
+}
+
+/// Each word-memory forgery is refused. One case per forgery above (its doc comment says
+/// which check refuses it); a failure names every case that failed.
+#[test]
+fn word_memory_forgeries_are_refused() {
+    crate::tables::run_cases!(
+        a_private_init_word_past_32_bits_is_refused_by_its_half_check,
+        a_word_written_twice_at_one_timestamp_is_refused_by_the_step,
+        an_unaligned_chip_write_consumes_tokens_nothing_minted,
+        a_byte_past_255_is_refused_by_its_pair,
+        a_final_word_or_timestamp_not_the_last_tokens_is_refused,
+        a_register_read_is_never_answered_from_ram,
+        an_unequal_token_pair_mints_and_the_census_refuses_it,
+        a_minus_one_twin_is_refused_by_the_bit_constraint,
+        a_chip_message_at_a_time_not_its_calls_is_refused,
+        a_message_converter_row_is_refused_by_its_write_bit,
+        a_frame_without_the_cpu_or_the_register_file_is_refused,
+        the_word_format_refuses_every_chip_table,
+        the_word_format_refuses_every_retired_table,
+        the_block_tree_refuses_a_word_block_with_a_fixed_table_off_its_height,
+        a_chip_statement_is_refused_across_the_word_format,
+    );
 }

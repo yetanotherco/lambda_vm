@@ -187,7 +187,6 @@ fn the_median_and_large_page_sets_cut_to_their_counts() {
 /// Refused: a cap past [`MAX_PAGE_RUN_LOG2`]; a list out of order, with a
 /// duplicate base or an unaligned one; a table not aligned to its span, past
 /// the cap, or whose pages are not its own.
-#[test]
 fn malformed_lists_and_tables_are_refused() {
     let list = run(0, 4, PageConfig::zero_init);
     assert!(page_tables(&list, MAX_PAGE_RUN_LOG2).is_ok());
@@ -417,7 +416,6 @@ fn zero_piece_by_hand(
 /// forged read of the data page's first words as 0 then balances every bus,
 /// the data page's own table left untouched. The frame's height rule refuses
 /// that statement ([`a_page_table_is_held_to_its_place_name_and_height`]).
-#[test]
 fn a_taller_block_would_mint_the_next_pages_words_twice() {
     // The forger's accesses: the honest ones, and the data page's first two
     // words read as 0 (what the taller block minted for them).
@@ -472,7 +470,6 @@ fn a_taller_block_would_mint_the_next_pages_words_twice() {
 /// token no table of the verifier's mints, and only the word bus refuses it.
 /// Control: the classification taken from the forger (the page zero, its
 /// run one block), and the forged read balances.
-#[test]
 fn a_page_of_data_in_a_zero_block_is_refused_by_the_verifiers_cut() {
     let pages = run_pages();
     let mut forger_pages = pages.clone();
@@ -547,7 +544,6 @@ fn zero_block_interactions_at(base: u64) -> Vec<stark::lookup::BusInteraction> {
 /// `+ 8` in the low half) consumes a token no aligned table minted and is
 /// refused on the word bus alone; control: the misaligned block, which mints
 /// it, and the read balances.
-#[test]
 fn a_block_off_its_alignment_would_mint_past_two_to_the_32() {
     let low = (1u64 << 32) - PAGE;
     let pages = vec![PageConfig::zero_init(low), PageConfig::zero_init(1 << 32)];
@@ -1125,7 +1121,6 @@ fn page_airs_built<T>(f: impl FnOnce() -> T) -> (usize, T) {
 /// program (so before any AIR is built), whatever the program bytes; at the
 /// maximum the rule passes and the frame goes on (here to the program, which
 /// does not load). The prover's own AIR set is held to the same constant.
-#[test]
 fn a_statement_over_the_table_maximum_is_refused_before_its_program_loads() {
     let (statement, _) = statement_at(&words());
     let elf = crate::test_utils::asm_elf_bytes("all_instructions_64");
@@ -1174,7 +1169,6 @@ fn a_statement_over_the_table_maximum_is_refused_before_its_program_loads() {
 ///
 /// Mutation: the rule dropped from `block_frame`; the statement past the cap
 /// frames at runs of 64 pages.
-#[test]
 fn a_statement_past_the_runtime_page_cap_is_refused_before_its_page_airs() {
     const HEAP: u64 = 1 << 40;
     let cap = block_whir::BLOCK_MAX_RUNTIME_PAGES;
@@ -1224,7 +1218,6 @@ fn a_statement_past_the_runtime_page_cap_is_refused_before_its_page_airs() {
 /// an ELF with code at address 0 (the halted state's pc, refused by the
 /// loader), and a public output past the executor's cap; an output at the cap
 /// is framed.
-#[test]
 fn the_frame_refuses_a_program_or_an_output_no_execution_has() {
     use executor::vm::memory::MAX_PUBLIC_OUTPUT_TOTAL_SIZE;
     let (statement, _) = statement_at(&words());
@@ -1460,7 +1453,6 @@ fn the_dense_pages_are_the_same_at_every_page_run() {
 /// table is cut, at every run, the statement's page count unchanged (the
 /// ranges moved, not lengthened: one page more is the cap's to refuse); and
 /// the rule refuses such a list itself.
-#[test]
 fn an_overlapping_runtime_range_is_refused_at_every_run() {
     let elf = crate::test_utils::asm_elf_bytes("all_instructions_64");
     let program = executor::elf::Elf::load(&elf).expect("the ELF loads");
@@ -1546,4 +1538,20 @@ fn the_census_reads_the_page_blocks() {
     assert!(census_table(&private.name(), &unchecked, 1).is_ok());
     unchecked.remove(2);
     assert!(census_table(&private.name(), &unchecked, 1).is_err());
+}
+
+/// Each malformed page list, table or statement is refused. One case per forgery above (its doc comment says
+/// which check refuses it); a failure names every case that failed.
+#[test]
+fn page_run_refusals_hold() {
+    crate::tables::run_cases!(
+        malformed_lists_and_tables_are_refused,
+        a_taller_block_would_mint_the_next_pages_words_twice,
+        a_page_of_data_in_a_zero_block_is_refused_by_the_verifiers_cut,
+        a_block_off_its_alignment_would_mint_past_two_to_the_32,
+        a_statement_over_the_table_maximum_is_refused_before_its_program_loads,
+        a_statement_past_the_runtime_page_cap_is_refused_before_its_page_airs,
+        the_frame_refuses_a_program_or_an_output_no_execution_has,
+        an_overlapping_runtime_range_is_refused_at_every_run,
+    );
 }

@@ -237,7 +237,6 @@ fn every_honest_row_holds() {
 /// it), the carries solved in the field: every constraint holds; laid out
 /// with `HI = 0` the `LO` checks refuse it, with `LO = 0` the `HI` checks;
 /// without them (the controls), accepted.
-#[test]
 fn a_wrong_sum_solved_in_the_field_is_refused_by_the_carry_checks() {
     const PRIME: u64 = 0xFFFF_FFFF_0000_0001;
     // H small, so H + δ stays below 2^256.
@@ -332,7 +331,6 @@ fn each_carry_identity_reads_its_two_carries() {
 /// ★ A limb split out of its range (limb `2k` by `+2^16`, `2k + 1` by `−1`:
 /// the same word, the same integer), on `X` and on `L`: refused only by the
 /// moved limb's `IS_HALF`; without it, accepted.
-#[test]
 fn a_limb_split_out_of_range_is_refused_by_its_check() {
     let w = 0x0123_4567_89AB_CDEF;
     let p = op([[w, 2 * w, 3, w], [5 * w, 6, 7 * w, 8], [9 * w; 4], [10; 4]]);
@@ -524,4 +522,14 @@ fn the_edges_hold() {
     let q = op([two, two, [0; 4], [0; 4]]);
     assert_eq!(q.call.lo, [4, 0, 0, 0]);
     assert_eq!(refusal(&bus_interactions(), &row_of(&[p, q], 1)), None);
+}
+
+/// Each ARITH256_WIDE table forgery is refused. One case per forgery above (its doc comment says
+/// which check refuses it); a failure names every case that failed.
+#[test]
+fn arith256_wide_forgeries_are_refused() {
+    crate::tables::run_cases!(
+        a_wrong_sum_solved_in_the_field_is_refused_by_the_carry_checks,
+        a_limb_split_out_of_range_is_refused_by_its_check,
+    );
 }

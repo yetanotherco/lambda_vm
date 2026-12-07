@@ -198,7 +198,6 @@ fn the_kinds_are_the_formats_constants() {
 
 /// ★ Every unlanded kind is refused by name. The control mutant takes it
 /// with the kinds its relations require.
-#[test]
 fn a_kind_that_has_not_landed_is_refused_by_name() {
     assert_eq!(call_tables_of(&[]).expect("none"), vec![]);
     let landed = [
@@ -235,7 +234,6 @@ fn a_kind_that_has_not_landed_is_refused_by_name() {
 
 /// ★ An id no kind has is refused by name (with the landed rule taken out
 /// too, so no other rule is what refuses it).
-#[test]
 fn an_unknown_kind_is_refused_by_name() {
     for id in [0u64, 18, 19, u64::MAX] {
         for result in [
@@ -252,7 +250,6 @@ fn an_unknown_kind_is_refused_by_name() {
 
 /// ★ A list of more kinds than this build knows is refused by name before any
 /// entry is read (its entries would each be refused otherwise).
-#[test]
 fn more_kinds_than_known_are_refused_by_name() {
     let known = CallTable::ALL.len();
     let stated: Vec<[u64; 2]> = (1..=known as u64 + 1).map(|id| [id, 1]).collect();
@@ -272,7 +269,6 @@ fn more_kinds_than_known_are_refused_by_name() {
 
 /// ★ A list out of increasing order, or naming a kind twice, is refused by name
 /// (the landed rule taken out, so each kind is taken and order is what refuses).
-#[test]
 fn a_list_out_of_order_or_naming_a_kind_twice_is_refused_by_name() {
     for (stated, why) in [
         (
@@ -294,7 +290,6 @@ fn a_list_out_of_order_or_naming_a_kind_twice_is_refused_by_name() {
 
 /// ★ A kind stated with no table is refused by name: none is stated by
 /// leaving the kind out, so `K = 0` is the one encoding of none.
-#[test]
 fn a_kind_with_no_table_is_refused_by_name() {
     assert_eq!(
         refusal(unchecked(|| call_tables_of(&[[5, 0]]))),
@@ -304,7 +299,6 @@ fn a_kind_with_no_table_is_refused_by_name() {
 
 /// ★ More tables of a landed kind than its cap is refused by name, up to
 /// the largest count.
-#[test]
 fn a_count_over_its_kinds_cap_is_refused_by_name() {
     // The field kinds alone: SHA-256's need each other (`KIND_RELATIONS`).
     // The same function refuses a prover's plan over the cap (the finish's
@@ -347,7 +341,6 @@ fn a_count_over_its_kinds_cap_is_refused_by_name() {
 /// without steps (`bn_calls_stated_without_steps_accepted`: a block whose
 /// calls all have `k = 1`); the relation reversed is a mutant that refuses
 /// that block.
-#[test]
 fn the_rules_between_kinds_are_refused_by_name() {
     let (sha, k) = (CallTable::Sha256.id(), CallTable::Sha256K.id());
     assert_eq!(
@@ -551,7 +544,6 @@ fn every_string_the_reader_takes_re_encodes_to_itself() {
 
 /// ★ The frame refuses each unlanded kind by name. The control mutant frames
 /// the same statement using stand-in AIRs for unlanded kinds.
-#[test]
 fn the_frame_refuses_every_kind_until_its_table_lands() {
     let format = words_format();
     let chip_free = words_statement(&format, &chip_free_counts(), CPU_WORD_TABLES);
@@ -591,7 +583,6 @@ fn the_frame_refuses_every_kind_until_its_table_lands() {
 /// ★ The frame refuses, by name and before deriving anything from the list, an
 /// unknown kind, more kinds than this build knows, a count over a kind's cap,
 /// and a kind's table stated taller than its cap; one at the cap frames.
-#[test]
 fn the_frame_refuses_a_bad_list_by_name() {
     let format = words_format();
     let chip_free = words_statement(&format, &chip_free_counts(), CPU_WORD_TABLES);
@@ -639,7 +630,6 @@ fn the_frame_refuses_a_bad_list_by_name() {
 /// is what refuses): a list out of increasing order or naming a kind twice,
 /// a kind stated with no table, and each form of SHA256_K's rule with
 /// SHA256. The two kinds together frame.
-#[test]
 fn the_frame_refuses_order_zero_counts_and_the_rules_between_kinds_by_name() {
     let format = words_format();
     let chip_free = words_statement(&format, &chip_free_counts(), CPU_WORD_TABLES);
@@ -694,7 +684,6 @@ fn the_frame_refuses_order_zero_counts_and_the_rules_between_kinds_by_name() {
 /// (`WhirBlockPlan::derive`) under the word format, and the default
 /// verifier's level-1 plan (`levels::verifier_level_plan`, the default
 /// block's BLAKE3 word format).
-#[test]
 fn the_plan_derivations_refuse_a_kind_that_has_not_landed_by_name() {
     let elf = crate::test_utils::asm_elf_bytes("all_instructions_64");
     let why = "the word memory format takes no BLAKE2B call yet: no BLAKE2B table, not 1";
@@ -773,7 +762,6 @@ fn next_index(kind: CallTable, i: usize) -> String {
 /// the control mutant so the kind is taken); the height check alone refuses
 /// a layout that names fewer or more of a kind's tables than it states, and
 /// takes one at its cap.
-#[test]
 fn a_call_table_not_named_by_its_kind_is_refused_by_name() {
     let format = words_format();
     let chip_free = words_statement(&format, &chip_free_counts(), CPU_WORD_TABLES);
@@ -848,7 +836,6 @@ fn shifted(value: &BusValue, by: i64) -> BusValue {
 /// one timestamp later passes while it stays within `T + 2` and is refused by
 /// the census once it reaches `T + 3`, and a read moved to `T + 3` is refused
 /// too.
-#[test]
 fn a_chip_word_message_past_its_calls_t_plus_2_is_refused_by_the_census() {
     let honest = crate::tables::ecrec_w::bus_interactions();
     census_table("ECREC_W[0]", &honest, 0).unwrap_or_else(|e| panic!("{e}"));
@@ -943,4 +930,25 @@ fn a_call_free_statement_is_the_old_one_but_for_the_tag_and_two_words() {
             assert_ne!(bytes(&stated, &tag), now, "a stated kind moves the bytes");
         }
     }
+}
+
+/// Each malformed call-table list, frame or chip message is refused by name. One case per forgery above (its doc comment says
+/// which check refuses it); a failure names every case that failed.
+#[test]
+fn call_table_refusals_hold() {
+    crate::tables::run_cases!(
+        a_kind_that_has_not_landed_is_refused_by_name,
+        an_unknown_kind_is_refused_by_name,
+        more_kinds_than_known_are_refused_by_name,
+        a_list_out_of_order_or_naming_a_kind_twice_is_refused_by_name,
+        a_kind_with_no_table_is_refused_by_name,
+        a_count_over_its_kinds_cap_is_refused_by_name,
+        the_rules_between_kinds_are_refused_by_name,
+        the_frame_refuses_every_kind_until_its_table_lands,
+        the_frame_refuses_a_bad_list_by_name,
+        the_frame_refuses_order_zero_counts_and_the_rules_between_kinds_by_name,
+        the_plan_derivations_refuse_a_kind_that_has_not_landed_by_name,
+        a_call_table_not_named_by_its_kind_is_refused_by_name,
+        a_chip_word_message_past_its_calls_t_plus_2_is_refused_by_the_census,
+    );
 }

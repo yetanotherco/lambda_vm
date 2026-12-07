@@ -800,7 +800,6 @@ fn refused_by_its_range_check(forgery: Forgery) {
 
 /// ★ O1: a slot consuming its own token (`PREV = ts`) is refused by its
 /// `IS_HALF[ts − PREV − 1]`, which reads −1.
-#[test]
 fn a_slot_consuming_its_own_token_is_refused_by_its_range_check() {
     refused_by_its_range_check(Forgery::SlotSelfLoop);
 }
@@ -824,7 +823,6 @@ fn a_step_past_the_slots_reach_without_its_keep_alive_is_refused() {
 /// ★ O1 (the residual table's limbs): a residual read consuming its own
 /// token needs `D0 + 2^16·D1 = −1`, so `D1 = −1`, which its high limb's range
 /// check refuses.
-#[test]
 fn a_residual_read_consuming_its_own_token_is_refused_by_its_high_limb() {
     refused_by_its_range_check(Forgery::ResidualSelfLoop);
 }
@@ -833,7 +831,6 @@ fn a_residual_read_consuming_its_own_token_is_refused_by_its_high_limb() {
 /// write's old value, which no other bus reads) balances every bus; its
 /// constraint `MU_KEEP·(OLD − VAL) = 0` alone refuses it, and reads zero on
 /// every honest row.
-#[test]
 fn a_keep_alive_that_changes_the_value_is_refused_by_its_constraint_alone() {
     let name = program_of(Forgery::KeepAliveChangesValue);
     let (program, mut traces) = honest(name);
@@ -868,7 +865,6 @@ fn a_keep_alive_that_changes_the_value_is_refused_by_its_constraint_alone() {
 /// to `res`'s checked halves refuses it: the CPU constraints read zero on
 /// every honest row, and on the forged build only at the link row's
 /// `BRANCH·JALR·(rvd[i] − cast(res)[i])`, constraints 38 and 39.
-#[test]
 fn an_off_word_link_is_refused_by_its_binding_to_res_alone() {
     for (forgery, jal) in [
         (Forgery::OffWordJalLink, true),
@@ -942,7 +938,6 @@ fn the_cpu_and_cpu32_constraints_read_zero_on_every_honest_row() {
 /// A word delegate row (`word_instr = 1`, no DECODE lookup binds its flags)
 /// that sets `ALU`, so it would send an ALU lookup no instruction asked for,
 /// is refused by `word_instr·ALU = 0` (constraint 40) alone.
-#[test]
 fn a_word_delegate_row_sending_an_alu_lookup_is_refused_by_its_constraint_alone() {
     let (_, mut traces) = honest("all_instructions_64");
     let (t, r) = traces
@@ -962,7 +957,6 @@ fn a_word_delegate_row_sending_an_alu_lookup_is_refused_by_its_constraint_alone(
 /// A CPU32 padding row (`μ = 0`) that sets `ALU`, so it would send an ALU
 /// lookup no instruction asked for, is refused by `(1 − μ)·ALU = 0`
 /// (constraint 32) alone.
-#[test]
 fn a_cpu32_padding_row_sending_an_alu_lookup_is_refused_by_its_constraint_alone() {
     use crate::tables::cpu32::{Cpu32Constraints, cols as cpu32_cols};
     let (_, mut traces) = honest("all_instructions_64");
@@ -985,7 +979,6 @@ fn a_cpu32_padding_row_sending_an_alu_lookup_is_refused_by_its_constraint_alone(
 
 /// ★ O4: a write's old value one off leaves the REG bus: the token it
 /// consumes no one produced, and the one produced no one consumes.
-#[test]
 fn a_wrong_rd_old_value_is_refused_on_the_reg_bus() {
     let name = program_of(Forgery::WrongOldRd);
     let (program, mut traces) = honest(name);
@@ -999,7 +992,6 @@ fn a_wrong_rd_old_value_is_refused_on_the_reg_bus() {
 
 /// ★ O4: a keep-alive that keeps a value (its constraint holds) but one no
 /// one produced leaves the REG bus.
-#[test]
 fn a_keep_alive_inventing_a_value_is_refused_on_the_reg_bus() {
     let name = program_of(Forgery::KeepAliveInventsValue);
     let (program, mut traces) = honest(name);
@@ -1020,7 +1012,6 @@ fn a_keep_alive_inventing_a_value_is_refused_on_the_reg_bus() {
 /// turned into a read: every residual constraint holds, the REG bus
 /// balances) is refused on the MEMW bus alone: its read receiver has no
 /// sender.
-#[test]
 fn a_residual_read_with_no_requester_is_refused_on_the_memw_bus() {
     let name = program_of(Forgery::ReadWithoutRequester);
     let (program, mut traces) = honest(name);
@@ -1335,7 +1326,6 @@ fn reg_paths(program: &Elf, traces: &mut Traces) -> BTreeMap<u64, Vec<(u64, [u32
 /// so the chain is left on the REG bus at x255. Controls: the program with no
 /// first exit proves its exit 0 honestly (every bus balances); running past
 /// the exit without the HALT edit leaves the REG bus too.
-#[test]
 fn the_pc_chain_cannot_run_past_the_exit_call() {
     use crate::tables::halt::cols as halt_cols;
     use crate::test_utils::asm_elf_bytes;
@@ -1385,7 +1375,6 @@ fn the_pc_chain_cannot_run_past_the_exit_call() {
 /// `exit(1)` and `exit(5)`, every row the executor's, are left over on the
 /// MEMW bus, at x10's HALT read alone. The control is the patched program's
 /// honest exit 0 above (every bus balances).
-#[test]
 fn an_honest_nonzero_exit_is_refused_by_halts_read_of_x10() {
     use crate::test_utils::asm_elf_bytes;
     use crate::tests::halt_pc_forgery_poc::run_logs;
@@ -1416,7 +1405,6 @@ fn an_honest_nonzero_exit_is_refused_by_halts_read_of_x10() {
 /// preprocessed clock, so only its base (`tables::cpu::timestamp_bases`, by
 /// the table's place) tells two full tables apart. Two full tables of an
 /// honest build swapped leave buses no table can balance.
-#[test]
 fn two_full_cpu_tables_swapped_are_refused_by_their_timestamp_bases() {
     let (program, mut traces) = honest("all_instructions_64");
     let heights = crate::cpu_heights_from_traces(&traces);
@@ -1437,7 +1425,6 @@ fn two_full_cpu_tables_swapped_are_refused_by_their_timestamp_bases() {
 /// (no column), REGISTER's x255 row is the PC's (`IS_PC`) and its final file
 /// holds `pc = 1` (the halted one the verifier rebuilds), and no CPU row of
 /// the honest builds but a padding row carries `next_pc = 1`.
-#[test]
 fn the_pc_chains_end_is_the_verifiers_constants() {
     use crate::tables::halt;
     use stark::lookup::BusValue;
@@ -1845,4 +1832,25 @@ fn decode_flags_no_x0_and_names_the_pc_only_on_jal_and_auipc() {
     }
     println!("DECODE KINDS CHECKED: {kinds:?}");
     assert_eq!(kinds.len(), 14, "every instruction kind: {kinds:?}");
+}
+
+/// Each in-row register or PC forgery is refused. One case per forgery above (its doc comment says
+/// which check refuses it); a failure names every case that failed.
+#[test]
+fn in_row_forgeries_are_refused() {
+    crate::tables::run_cases!(
+        a_slot_consuming_its_own_token_is_refused_by_its_range_check,
+        a_residual_read_consuming_its_own_token_is_refused_by_its_high_limb,
+        a_keep_alive_that_changes_the_value_is_refused_by_its_constraint_alone,
+        an_off_word_link_is_refused_by_its_binding_to_res_alone,
+        a_word_delegate_row_sending_an_alu_lookup_is_refused_by_its_constraint_alone,
+        a_cpu32_padding_row_sending_an_alu_lookup_is_refused_by_its_constraint_alone,
+        a_wrong_rd_old_value_is_refused_on_the_reg_bus,
+        a_keep_alive_inventing_a_value_is_refused_on_the_reg_bus,
+        a_residual_read_with_no_requester_is_refused_on_the_memw_bus,
+        the_pc_chain_cannot_run_past_the_exit_call,
+        an_honest_nonzero_exit_is_refused_by_halts_read_of_x10,
+        two_full_cpu_tables_swapped_are_refused_by_their_timestamp_bases,
+        the_pc_chains_end_is_the_verifiers_constants,
+    );
 }

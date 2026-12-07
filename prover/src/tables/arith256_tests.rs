@@ -533,7 +533,6 @@ fn the_carry_bound_is_computed() {
 /// call whose answer is not its operands': `D` moved by one, `D` at `M`, `Q`
 /// moved by one. The unchecked fill lays them out as rows its constraints
 /// refuse.
-#[test]
 fn the_checked_fill_refuses_a_broken_call_by_name() {
     let mut ops = honest_ops(3, 9);
     let honest = try_generate_arith256_trace_as(&ops, 64, TraceForm::Wide);
@@ -584,7 +583,6 @@ fn roomy_multiply() -> Arith256Operation {
 /// without them (the control) it is accepted. With every `LO` 0 and
 /// `HI = (C + 2^23) / 2^16`: the `HI` checks refuse it; without them,
 /// accepted.
-#[test]
 fn a_wrong_result_solved_in_the_field_is_refused_by_the_carry_checks() {
     const PRIME: u64 = 0xFFFF_FFFF_0000_0001;
     let p = roomy_multiply();
@@ -629,7 +627,6 @@ fn a_wrong_result_solved_in_the_field_is_refused_by_the_carry_checks() {
 /// integers, every limb and carry is in range; the `D < M` chain's closing
 /// rule alone refuses it (with the best witness, `SUB = D' − M mod 2^256`,
 /// the last carry is 0, not `MU`). Without that rule, accepted.
-#[test]
 fn a_result_at_or_above_the_modulus_is_refused_only_by_the_bound() {
     let p = roomy_multiply();
     let base = row_of(&[p], 0);
@@ -650,7 +647,6 @@ fn a_result_at_or_above_the_modulus_is_refused_only_by_the_bound() {
 /// ★ `M = 0`: an add whose `D = X + Y` and `Q = 0` holds the identity; no
 /// `SUB` closes `0 + SUB = D + 2^256`, and with the best one (`D`) the
 /// closing rule alone refuses it. Without that rule, accepted.
-#[test]
 fn a_zero_modulus_is_refused_only_by_the_bound() {
     let x = [5, 6, 7, 8];
     let y = [1, 2, 3, 4];
@@ -703,7 +699,6 @@ fn the_bound_carries_are_held_to_bits() {
 /// limb in range, every carry below the top an in-range integer, and the
 /// top carry `C_31 = −1`. The closing rule (`C_31 = 0`, no column) alone
 /// refuses it: the identity at position 31. `D' ≠ D`: a wrong answer.
-#[test]
 fn a_residue_off_by_two_to_the_512_is_refused_by_the_closing_rule() {
     let p = roomy_multiply();
     let base = row_of(&[p], 0);
@@ -784,7 +779,6 @@ fn each_carry_identity_reads_its_two_carries() {
 /// - `F_MUL = −1`, `F_ADD = F_SUB = 1` (the sum `MU`): only `F_MUL`'s bit
 ///   rule (1) refuses it among the constraints.
 /// - `MU = 2` with two flags set: `MU`'s bit rule (0) among the refusals.
-#[test]
 fn each_flag_rule_refuses_its_row() {
     let p = roomy_multiply();
     let base = row_of(&[p], 0);
@@ -840,7 +834,6 @@ fn half_check_at(c: usize) -> String {
 /// reads `N = X·Y − (X + Y) + (X + M − Y) = 101 = 1·M + 1`: the row writes
 /// 1, not 4. Refused by that bit rule (2) alone, no range lookup refusing;
 /// without it, accepted.
-#[test]
 fn a_forged_add_is_refused_only_by_f_adds_bit_rule() {
     let p = op(ArithOp::Add, [3, 0, 0, 0], [1, 0, 0, 0], [100, 0, 0, 0]);
     assert_eq!(p.call.answer.d, [4, 0, 0, 0], "the true sum");
@@ -870,7 +863,6 @@ fn a_forged_add_is_refused_only_by_f_adds_bit_rule() {
 /// other cell and carry as for the honest row (`SUB` for 6). Every
 /// constraint holds; only `Q[0]`'s `IS_HALF` refuses it; without that check,
 /// accepted.
-#[test]
 fn a_quotient_out_of_range_is_refused_only_by_its_check() {
     let p = op(ArithOp::Mul, [3, 0, 0, 0], [4, 0, 0, 0], [7, 0, 0, 0]);
     assert_eq!(p.call.answer.d, [5, 0, 0, 0], "the true product");
@@ -896,7 +888,6 @@ fn a_quotient_out_of_range_is_refused_only_by_its_check() {
 /// …, 0, 2^16)`, so `M + SUB − D = 2^256` and the `D < M` chain closes with
 /// its last carry `MU`. Only the top `SUB` limb's `IS_HALF` refuses it;
 /// without that check, accepted (a result at or above the modulus).
-#[test]
 fn a_sub_out_of_range_is_refused_only_by_its_check() {
     let p = op(ArithOp::Mul, [3, 0, 0, 0], [4, 0, 0, 0], [7, 0, 0, 0]);
     let base = row_of(&[p], 0);
@@ -923,7 +914,6 @@ fn a_sub_out_of_range_is_refused_only_by_its_check() {
 /// `IS_HALF` refuses it; without that check, accepted. The accepted row
 /// writes the true residue, 0: the check keeps the table to the calls the
 /// executor makes, and stops no wrong result here.
-#[test]
 fn a_quotient_top_limb_of_two_to_the_16_is_refused_only_by_its_check() {
     let x = [0, 0, 1 << 8, 0];
     let one = [1, 0, 0, 0];
@@ -962,7 +952,6 @@ fn a_quotient_top_limb_of_two_to_the_16_is_refused_only_by_its_check() {
 /// limb `SUB[15] = 2^16`. Every constraint holds; only that limb's
 /// `IS_HALF` refuses it; without that check, accepted: the mutant writes 2,
 /// the modulus itself, for a result below it.
-#[test]
 fn a_result_equal_to_the_modulus_is_refused_only_by_the_top_sub_check() {
     let p = op(ArithOp::Add, [1, 0, 0, 0], [1, 0, 0, 0], [2, 0, 0, 0]);
     assert_eq!(p.call.answer.d, [0; 4], "the true sum mod 2");
@@ -985,7 +974,6 @@ fn a_result_equal_to_the_modulus_is_refused_only_by_the_top_sub_check() {
 /// `−1` (the same word and the same integer `X`, the carries re-made), and
 /// the same on `D` (the same written word). Only the moved limb's `IS_HALF`
 /// refuses each; without it, accepted.
-#[test]
 fn a_limb_split_out_of_range_is_refused_by_its_check() {
     let p = roomy_multiply();
     let base = row_of(&[p], 0);
@@ -1419,7 +1407,6 @@ fn the_x_messages_carry_the_rows_limbs() {
 /// ★ A call with `X` at `8k + 4`, which the executor refuses and a forger
 /// lays out by hand: its accesses name keys no PAGE_W row mints, refused on
 /// the word bus alone.
-#[test]
 fn an_unaligned_operand_reads_words_nothing_minted() {
     let p = op_at(
         ArithOp::Add,
@@ -1463,4 +1450,25 @@ fn every_written_limb_is_held_by_the_census() {
             "limb column {c} unchecked: the census passed"
         );
     }
+}
+
+/// Each ARITH256 table forgery is refused. One case per forgery above (its doc comment says
+/// which check refuses it); a failure names every case that failed.
+#[test]
+fn arith256_forgeries_are_refused() {
+    crate::tables::run_cases!(
+        the_checked_fill_refuses_a_broken_call_by_name,
+        a_wrong_result_solved_in_the_field_is_refused_by_the_carry_checks,
+        a_result_at_or_above_the_modulus_is_refused_only_by_the_bound,
+        a_zero_modulus_is_refused_only_by_the_bound,
+        a_residue_off_by_two_to_the_512_is_refused_by_the_closing_rule,
+        each_flag_rule_refuses_its_row,
+        a_forged_add_is_refused_only_by_f_adds_bit_rule,
+        a_quotient_out_of_range_is_refused_only_by_its_check,
+        a_sub_out_of_range_is_refused_only_by_its_check,
+        a_quotient_top_limb_of_two_to_the_16_is_refused_only_by_its_check,
+        a_result_equal_to_the_modulus_is_refused_only_by_the_top_sub_check,
+        a_limb_split_out_of_range_is_refused_by_its_check,
+        an_unaligned_operand_reads_words_nothing_minted,
+    );
 }

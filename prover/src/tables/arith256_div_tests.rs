@@ -252,7 +252,6 @@ fn every_honest_row_holds() {
 /// ★ `D' = D + M ≥ M`, `Q' = Q − 1`: an identity over the integers, every
 /// limb and carry in range; refused only by the chain's closing rule; its
 /// mutant accepts. And `M = 0` (`Q = 0`, `D = N_lo`, `N_hi = 0`): the same.
-#[test]
 fn a_remainder_at_or_above_the_modulus_is_refused_only_by_the_bound() {
     let p = roomy();
     let base = row_of(&[p], 0);
@@ -312,7 +311,6 @@ fn the_bound_carries_are_held_to_bits() {
 /// carries solved in the field: every constraint holds; the `LO` checks
 /// refuse it (laid out with `HI = 0`), the `HI` checks (with `LO = 0`);
 /// without them, accepted.
-#[test]
 fn a_wrong_remainder_solved_in_the_field_is_refused_by_the_carry_checks() {
     const PRIME: u64 = 0xFFFF_FFFF_0000_0001;
     // Q small, so Q + δ stays below 2^256.
@@ -405,7 +403,6 @@ fn each_carry_identity_reads_its_two_carries() {
 /// as limbs `(5, 0, …, 0, 2^16)`, so `M + SUB − D = 2^256` and the `D < M`
 /// chain closes with its last carry `MU`. Only the top `SUB` limb's
 /// `IS_HALF` refuses it; without that check, accepted.
-#[test]
 fn a_sub_out_of_range_is_refused_only_by_its_check() {
     let p = op([[0; 4], [12, 0, 0, 0], [7, 0, 0, 0]]);
     assert_eq!((p.call.q, p.call.d), ([1, 0, 0, 0], [5, 0, 0, 0]));
@@ -582,4 +579,15 @@ fn every_written_limb_is_held_by_the_census() {
         }
     }
     assert_eq!(refused, 32);
+}
+
+/// Each ARITH256_DIV table forgery is refused. One case per forgery above (its doc comment says
+/// which check refuses it); a failure names every case that failed.
+#[test]
+fn arith256_div_forgeries_are_refused() {
+    crate::tables::run_cases!(
+        a_remainder_at_or_above_the_modulus_is_refused_only_by_the_bound,
+        a_wrong_remainder_solved_in_the_field_is_refused_by_the_carry_checks,
+        a_sub_out_of_range_is_refused_only_by_its_check,
+    );
 }

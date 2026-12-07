@@ -832,7 +832,6 @@ fn the_carry_bound_is_computed() {
 /// a bit of `Q` flipped, a quotient past its limbs, and a call of the other
 /// field. The unchecked fill lays them
 /// out as rows its constraints refuse.
-#[test]
 fn the_checked_fill_refuses_a_broken_call_by_name() {
     for field in Field::ALL {
         let ops = vec![roomy(field), roomy(field), roomy(field)];
@@ -885,7 +884,6 @@ fn the_checked_fill_refuses_a_broken_call_by_name() {
 /// constraint holds with field-valued carries. Refused by the carries'
 /// range checks alone, whichever part holds the value. Control: those
 /// lookups taken out, accepted.
-#[test]
 fn a_wrong_result_solved_in_the_field_is_refused_by_the_carry_checks() {
     let gold = BigUint::from(0xFFFF_FFFF_0000_0001u64);
     for field in Field::ALL {
@@ -960,7 +958,6 @@ fn a_wrong_result_solved_in_the_field_is_refused_by_the_carry_checks() {
 /// ★ A result at or above the modulus, `D + p` with the quotient one less
 /// (the integer identity holds, every limb in range), is refused by the
 /// bound's closing rule alone. Control: that rule taken out, accepted.
-#[test]
 fn a_result_at_or_above_the_modulus_is_refused_only_by_the_bound() {
     for field in Field::ALL {
         let layout = Layout::of(field);
@@ -1023,7 +1020,6 @@ fn the_bound_carries_are_held_to_bits() {
 /// ★ A residue of `N + 2^(2w)` for operand width `w` with its
 /// quotient is refused by the identity's last position alone: the closing
 /// rule that sets the final carry to zero. Control: that position taken out, accepted.
-#[test]
 fn a_residue_off_by_the_full_product_width_is_refused_by_the_closing_rule() {
     for field in Field::ALL {
         let p = int(&p_big(field));
@@ -1078,7 +1074,6 @@ fn each_carry_identity_reads_its_two_carries() {
 /// the flags' sum alone; a row with `F_MUL = −1`, `F_ADD = F_SUB = 1` (sum
 /// 1, the numerator `2X − X·Y`) by `F_MUL`'s bit rule alone. Controls: each
 /// rule taken out, accepted.
-#[test]
 fn each_flag_rule_refuses_its_row() {
     for field in Field::ALL {
         let layout = Layout::of(field);
@@ -1172,7 +1167,6 @@ fn roomy_inverse(field: Field) -> Fp381Operation {
 /// holds over the integers, every limb in range. Refused by component `c`'s
 /// bound's closing rule alone. Control: that rule taken out, accepted: the
 /// bound is what keeps the inverse canonical.
-#[test]
 fn an_inverse_at_or_above_the_modulus_is_refused_only_by_the_bound() {
     for field in Field::ALL {
         let layout = Layout::of(field);
@@ -1210,7 +1204,6 @@ fn an_inverse_at_or_above_the_modulus_is_refused_only_by_the_bound() {
 /// constraint holds on field-valued carries; the carries' range checks alone
 /// refuse it (in LO or in HI). Control: those lookups taken out, accepted.
 /// With `Q_0 = 0` and the integer chain, the identity refuses it.
-#[test]
 fn a_zero_inverse_of_a_nonzero_value_is_refused() {
     let gold = BigUint::from(0xFFFF_FFFF_0000_0001u64);
     for field in Field::ALL {
@@ -1290,7 +1283,6 @@ fn a_zero_inverse_of_a_nonzero_value_is_refused() {
 /// and on an inversion's (whose `X` enters no identity, its limbs bound by
 /// the word messages and these checks). Control: the check taken out,
 /// accepted.
-#[test]
 fn a_limb_split_out_of_range_is_refused_by_its_check() {
     for (field, o) in Field::ALL.into_iter().flat_map(|field| {
         let r = roomy(field);
@@ -1718,7 +1710,6 @@ fn a_call_of_the_other_field_is_not_taken() {
 /// ★ A call with `X` at `8k + 4`, which the executor refuses and a forger
 /// lays out by hand: its accesses name keys no PAGE_W row mints, refused on
 /// the word bus alone.
-#[test]
 fn an_unaligned_operand_reads_words_nothing_minted() {
     for field in Field::ALL {
         let (x, y) = (roomy(field).call.x, roomy(field).call.y);
@@ -1761,4 +1752,21 @@ fn every_written_limb_is_held_by_the_census() {
             );
         }
     }
+}
+
+/// Each FP381 table forgery is refused. One case per forgery above (its doc comment says
+/// which check refuses it); a failure names every case that failed.
+#[test]
+fn fp381_forgeries_are_refused() {
+    crate::tables::run_cases!(
+        the_checked_fill_refuses_a_broken_call_by_name,
+        a_wrong_result_solved_in_the_field_is_refused_by_the_carry_checks,
+        a_result_at_or_above_the_modulus_is_refused_only_by_the_bound,
+        a_residue_off_by_the_full_product_width_is_refused_by_the_closing_rule,
+        each_flag_rule_refuses_its_row,
+        an_inverse_at_or_above_the_modulus_is_refused_only_by_the_bound,
+        a_zero_inverse_of_a_nonzero_value_is_refused,
+        a_limb_split_out_of_range_is_refused_by_its_check,
+        an_unaligned_operand_reads_words_nothing_minted,
+    );
 }
