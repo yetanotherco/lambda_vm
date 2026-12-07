@@ -310,7 +310,7 @@ pub fn production_airs(proof_options: &ProofOptions) -> Vec<LabeledAir> {
         ("KECCAK_RND", Box::new(create_keccak_rnd_air(proof_options))),
         ("KECCAK_RC", Box::new(create_keccak_rc_air(proof_options))),
         ("ECDAS", Box::new(create_ecdas_air(proof_options))),
-        ("ECREC", Box::new(create_ecrec_air(proof_options))),
+        ("ECREC_W", Box::new(create_ecrec_w_air(proof_options))),
     ]
 }
 

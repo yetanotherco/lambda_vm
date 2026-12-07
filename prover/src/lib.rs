@@ -87,9 +87,9 @@ use stark::traits::AIR;
 
 use crate::table_airs::{
     E, F, VmAir, create_bitwise_air, create_branch_air, create_bytewise_air, create_cpu_air,
-    create_cpu32_air, create_decode_air, create_dvrm_air, create_ecdas_air, create_ecrec_air,
-    create_eq_air, create_halt_air, create_keccak_rc_air, create_keccak_rnd_air, create_lt_air,
-    create_mul_air, create_register_air, create_register_residual_air, create_shift_air,
+    create_cpu32_air, create_decode_air, create_dvrm_air, create_ecdas_air, create_eq_air,
+    create_halt_air, create_keccak_rc_air, create_keccak_rnd_air, create_lt_air, create_mul_air,
+    create_register_air, create_register_residual_air, create_shift_air,
 };
 pub use crate::tables::MaxRowsConfig;
 use crate::tables::bitwise;
@@ -1034,9 +1034,14 @@ impl VmAirs {
                 Box::new(create_ecdas_air(proof_options).with_name(&format!("ECDAS[{i}]"))) as VmAir
             })
             .collect();
+        // ECREC's tables are ECREC_W's (the word format's): the count is
+        // ECREC's, the name and the AIR ECREC_W's.
         let ecrecs: Vec<_> = (0..table_counts.ecrec)
             .map(|i| {
-                Box::new(create_ecrec_air(proof_options).with_name(&format!("ECREC[{i}]"))) as VmAir
+                Box::new(
+                    crate::table_airs::create_ecrec_w_air(proof_options)
+                        .with_name(&format!("{}[{i}]", crate::tables::ecrec_w::NAME)),
+                ) as VmAir
             })
             .collect();
         // ⚠ THE COLUMNS, NOT ONLY THE COMMITMENT. `with_preprocessed` alone
@@ -1177,9 +1182,8 @@ impl VmAirs {
     /// block's pages, in order), and `counts[k]` tables of each word family
     /// `k` ([`crate::tables::word_cpu::WORD_TABLES`]: the CPU's six by the
     /// words an access touches, then MEMW_W), named `<family>[i]`, right after
-    /// BYTEWISE's; and each KECCAK table KECCAK_W, each ECREC table ECREC_W
-    /// and each COPY table COPY_W, in their places. Refuses a page PAGE_W
-    /// cannot hold (a base that is not page-aligned).
+    /// BYTEWISE's. Refuses a page PAGE_W cannot hold (a base that is not
+    /// page-aligned).
     #[cfg(test)]
     pub(crate) fn with_word_memory(
         &mut self,
@@ -1244,16 +1248,6 @@ impl VmAirs {
             }
         }
         self.word_tables = word_tables;
-        // ECREC's tables are ECREC_W's under the word format: the same
-        // count, in their place.
-        self.ecrecs = (0..self.ecrecs.len())
-            .map(|i| {
-                Box::new(
-                    crate::table_airs::create_ecrec_w_air(opts)
-                        .with_name(&format!("{}[{i}]", crate::tables::ecrec_w::NAME)),
-                ) as VmAir
-            })
-            .collect();
         Ok(())
     }
 }

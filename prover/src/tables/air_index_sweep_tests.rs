@@ -283,7 +283,7 @@ fn for_every_production_air(f: &mut dyn FnMut(Machine, &str, DynAir<'_>)) -> usi
         visit(Machine::Block, "block DEFAULT", &airs.air_refs());
     }
     // The hand-kept list of table AIRs, which holds a few the word format
-    // retires (ECREC outside its word wrapper).
+    // retires.
     let listed = crate::test_utils::production_airs(&opts);
     let set: Vec<DynAir<'_>> = listed.iter().map(|(_, air)| air.as_ref()).collect();
     visit(Machine::Block, "production_airs", &set);
@@ -527,8 +527,8 @@ fn length_census(shapes: &Shapes) -> (BTreeMap<u64, BTreeSet<usize>>, BTreeSet<S
 /// frame on its own (a block proof is one frame), the local-lookup pair on
 /// its own, and the recursion machine's sets together (a level holds its
 /// chips, merged or not, and its lean tables). `production_airs` is left
-/// out: a hand-kept list, not a set one proof holds (it keeps the byte-format
-/// REGISTER and ECREC the word format retires).
+/// out: a hand-kept list, not a set one proof holds (it keeps forms no block
+/// holds, such as KECCAK_RND's and ECDAS's byte forms).
 fn production_shapes() -> BTreeMap<(Machine, String), Shapes> {
     let mut shapes: BTreeMap<(Machine, String), Shapes> = BTreeMap::new();
     for_every_production_air(&mut |machine, label, air| {

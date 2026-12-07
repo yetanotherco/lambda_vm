@@ -1235,8 +1235,8 @@ fn the_device_tail_takes_the_long_vm_programs() {
         .map(crate::security_posture::stark_options)
         .expect("blowup=2 valid");
     vm.push((
-        Box::new(crate::test_utils::create_ecrec_air(&opts)),
-        "ECREC",
+        Box::new(crate::test_utils::create_ecrec_w_air(&opts)),
+        "ECREC_W",
     ));
     let mut long = Vec::new();
     for (at, (air, label)) in vm.iter().enumerate() {
@@ -1498,7 +1498,6 @@ fn grid_production_airs() -> Vec<crate::test_utils::LabeledAir> {
         ("MEMW_W", Box::new(create_memw_w_air(&opts))),
         ("LOCAL_BYTES", Box::new(create_local_bytes_air(&opts))),
         ("KECCAK_W", Box::new(create_keccak_w_air(&opts))),
-        ("ECREC_W", Box::new(create_ecrec_w_air(&opts))),
         ("COPY_W", Box::new(create_copy_w_air(&opts))),
     ];
     airs.extend(variants);
@@ -1647,7 +1646,7 @@ fn the_split_grid_matches_the_whole_grid_on_every_cubic_program() {
         eprintln!("{label}: split grid matches");
         tested += 1;
     }
-    assert_eq!(tested, 19);
+    assert_eq!(tested, 18);
 }
 
 #[cfg(feature = "cuda")]

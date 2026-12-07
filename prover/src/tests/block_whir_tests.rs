@@ -4702,8 +4702,8 @@ fn the_tables_after_two_ecrec_tables_keep_their_places() {
         .expect("ECDAS's range")
         .1;
     assert!(names[ecdas.end - 1].starts_with("ECDAS"), "{names:?}");
-    assert_eq!(names[ecdas.end], "ECREC[0]");
-    assert_eq!(names[ecdas.end + 1], "ECREC[1]");
+    assert_eq!(names[ecdas.end], "ECREC_W[0]");
+    assert_eq!(names[ecdas.end + 1], "ECREC_W[1]");
     assert_eq!(
         names.iter().filter(|n| n.starts_with("ECREC")).count(),
         2,

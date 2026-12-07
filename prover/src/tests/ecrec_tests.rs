@@ -2058,7 +2058,7 @@ fn a_doubling_then_an_add_at_the_finishing_key_leaves_its_bit_unanswered() {
 }
 
 /// ★ The `Bit` census: every `Bit` receiver of every table (the production
-/// tables, the word tables, ECDAS in both forms) is ECREC's or ECREC_W's,
+/// tables, the word tables, ECDAS in both forms) is ECREC_W's,
 /// and is keyed at the row's timestamp column plus a constant: 0 and
 /// `CHAIN2_KEY` (the two chains). None is keyed at `ADD_KEY`, so a finishing row's `Bit` message is
 /// never answered ([`a_doubling_then_an_add_at_the_finishing_key_leaves_its_bit_unanswered`]).
@@ -2101,11 +2101,7 @@ fn no_bit_receiver_sits_at_the_finishing_key() {
         }
     }
     let chains: BTreeSet<u64> = [0, CHAIN2_KEY as u64].into();
-    let want: BTreeMap<String, BTreeSet<u64>> = [
-        ("ECREC".to_string(), chains.clone()),
-        ("ECREC_W".to_string(), chains),
-    ]
-    .into();
+    let want: BTreeMap<String, BTreeSet<u64>> = [("ECREC_W".to_string(), chains)].into();
     assert_eq!(keys, want);
     assert!(keys.values().all(|k| !k.contains(&(ADD_KEY as u64))));
 }

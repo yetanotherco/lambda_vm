@@ -32,9 +32,6 @@ use crate::tables::dvrm::{
 use crate::tables::ecdas::{
     EcdasConstraints, bus_interactions as ecdas_bus_interactions, cols as ecdas_cols,
 };
-use crate::tables::ecrec::{
-    EcrecConstraints, bus_interactions as ecrec_bus_interactions, cols as ecrec_cols,
-};
 use crate::tables::eq::{EqConstraints, bus_interactions as eq_bus_interactions, cols as eq_cols};
 use crate::tables::halt::cols as halt_cols;
 use crate::tables::keccak_rc::{
@@ -782,18 +779,6 @@ pub fn create_ecdas_air_for(
         EcdasForm::Bytes => Box::new(create_ecdas_air(proof_options).with_name(name)),
         EcdasForm::Halves => Box::new(create_ecdas_halves_air(proof_options).with_name(name)),
     }
-}
-
-/// Create ECREC AIR (one ECDSA public-key recovery a row).
-pub fn create_ecrec_air(proof_options: &ProofOptions) -> ConcreteVmAir<EcrecConstraints> {
-    build_air(
-        ecrec_cols::NUM_COLUMNS,
-        ecrec_bus_interactions(),
-        proof_options,
-        1,
-        EcrecConstraints,
-        "ECREC",
-    )
 }
 
 /// A test stand-in AIR named `name`: two columns, one Ecall receive at
