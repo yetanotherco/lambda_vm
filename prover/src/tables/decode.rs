@@ -509,15 +509,15 @@ pub fn lazy_commitment(
 // ELF to Instructions (for verifier)
 // =========================================================================
 
+/// A program's instructions by pc: [`instructions_from_elf`]'s map.
+pub type Instructions = U64HashMap<Instruction>;
+
 /// Extract instructions from an ELF without running the executor.
 ///
 /// This is the minimal computation needed for verifier to compute
 /// the DECODE commitment from the program. Prover and verifier both build
 /// DECODE from this map. A trap word is left out: it has no DECODE row
 /// ([`rows_of`]), so a run that steps through it has no proof.
-/// A program's instructions by pc: [`instructions_from_elf`]'s map.
-pub type Instructions = U64HashMap<Instruction>;
-
 pub fn instructions_from_elf(elf: &Elf) -> Result<Instructions, InstructionError> {
     let mut map = U64HashMap::default();
     for seg in elf.data.iter().filter(|s| s.is_executable) {
@@ -534,8 +534,9 @@ pub fn instructions_from_elf(elf: &Elf) -> Result<Instructions, InstructionError
                 continue;
             }
             if instruction.is_trap() {
-                // A trap word leaves its pc with no instruction, even when an
-                // earlier, overlapping segment put one there.
+                // A trap word leaves its pc with no instruction. `remove`, not
+                // a skip: `Elf::load` refuses overlapping segments, but an
+                // `Elf` built another way could put one there first.
                 map.remove(&pc);
             } else {
                 map.insert(pc, instruction);

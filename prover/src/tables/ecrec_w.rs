@@ -5,8 +5,7 @@
 //! word canonical. A constraint binds the status column to the recovery flags.
 //!
 //! PAGE_W mints only aligned word keys, so unaligned pointers cannot balance. The executor also
-//! requires alignment. Split and fused ECREC can prove the correct key at an unaligned pointer
-//! using byte tokens.
+//! requires alignment.
 
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity, Packing};

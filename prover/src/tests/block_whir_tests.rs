@@ -4665,7 +4665,7 @@ fn a_block_takes_one_ecrec_table_a_range_and_one_table_of_each_retired_chip() {
 }
 
 /// ★ With two ECREC tables the statement's order keeps its other tables in
-/// place: ECREC[0] and ECREC[1] right after ECDAS's range, then the CPU
+/// place: ECREC_W[0] and ECREC_W[1] right after ECDAS's range, then the CPU
 /// tables where [`crate::cpu_proof_start`] (the verifier's reader of the CPU
 /// heights) puts them; the chunked tables' ranges are unchanged.
 #[test]

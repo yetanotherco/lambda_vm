@@ -257,7 +257,8 @@ pub const DMA_MEMCPY_MAX_BYTES: u64 = 256;
 /// same amount. `None` when that word is below address 0 (`src` at most 14):
 /// a call the prover's walk has no row for, so the executor refuses it too.
 pub fn dma_first_source_word(src: u64, dst: u64) -> Option<u64> {
-    src.checked_sub(dst % 8 + src.wrapping_sub(dst) % 8)
+    use crate::vm::history::WORD_BYTES;
+    src.checked_sub(dst % WORD_BYTES + src.wrapping_sub(dst) % WORD_BYTES)
 }
 
 /// Width of a COPY row: eight bytes when possible, one byte for the tail.
