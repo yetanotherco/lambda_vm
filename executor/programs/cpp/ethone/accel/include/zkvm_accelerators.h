@@ -102,7 +102,32 @@ typedef zkvm_bytes_48 zkvm_kzg_proof;
 typedef zkvm_bytes_32 zkvm_kzg_field_element;
 
 /* ---- functions --------------------------------------------------------- */
+/* Keccak-256 through the Rust guest's provider: a cache of repeated 20-, 32- and
+ * 64-byte inputs and the empty input, then one Keccak-256 call (ECALL -5). */
+zkvm_status lambda_accel_keccak256(const uint8_t* data, size_t len, zkvm_keccak256_hash* output);
+#if defined(LAMBDA_ACCEL_KECCAK_DIRECT) && defined(__riscv)
+/* Opt-in (define LAMBDA_ACCEL_KECCAK_DIRECT): the Keccak-256 call inline, no
+ * cache and no Rust call. The VM refuses operands whose 136-byte block windows
+ * or 32-byte digest cross a 2^32 boundary of the low address word; those take
+ * lambda_accel_keccak256, which hashes heap copies. */
+static inline zkvm_status zkvm_keccak256(const uint8_t* data, size_t len,
+                                         zkvm_keccak256_hash* output) {
+    const uint64_t top = 1ull << 32;
+    const uint64_t in_lo = (uint64_t)(uintptr_t)data & (top - 1);
+    const uint64_t out_lo = (uint64_t)(uintptr_t)output & (top - 1);
+    if (__builtin_expect(len < top && in_lo + 136 * (len / 136 + 1) <= top && out_lo + 32 <= top, 1)) {
+        register const uint8_t* a0 __asm__("a0") = data;
+        register size_t a1 __asm__("a1") = len;
+        register zkvm_keccak256_hash* a2 __asm__("a2") = output;
+        register long a7 __asm__("a7") = -5;
+        __asm__ volatile("ecall" : : "r"(a0), "r"(a1), "r"(a2), "r"(a7) : "memory");
+        return ZKVM_EOK;
+    }
+    return lambda_accel_keccak256(data, len, output);
+}
+#else
 zkvm_status zkvm_keccak256(const uint8_t* data, size_t len, zkvm_keccak256_hash* output);
+#endif
 /* Keccak-f[1600] permutation, in place on the raw 25-word state (no sponge or
  * padding), in software. Any alignment. Always ZKVM_EOK. */
 zkvm_status zkvm_keccak_f1600(uint64_t* state);

@@ -136,6 +136,17 @@ unsafe fn check(r: Result<bool, CryptoError>, verified: *mut bool) -> i32 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zkvm_keccak256(data: *const u8, len: usize, output: *mut u8) -> i32 {
+    unsafe { lambda_accel_keccak256(data, len, output) }
+}
+
+/// The same; the out-of-line path of the header's opt-in inline
+/// `zkvm_keccak256` (`LAMBDA_ACCEL_KECCAK_DIRECT`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lambda_accel_keccak256(
+    data: *const u8,
+    len: usize,
+    output: *mut u8,
+) -> i32 {
     let h = LambdaVmEcsmCrypto.keccak256(unsafe { input(data, len) });
     unsafe { write(output, &h) };
     EOK
