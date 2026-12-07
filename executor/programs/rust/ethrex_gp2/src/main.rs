@@ -32,31 +32,95 @@ const MAINNET_CHAIN_ID: u64 = 1;
 
 #[cfg(target_arch = "riscv64")]
 pub fn main() {
+    use gp2_evm::fork::Bpo2;
+    use gp2_stateless::{Schema, Stage, block, header, header_validation};
+    use gp2_trie::{StateError, WitnessIndex, WitnessState};
+
     let input = lambda_vm_syscalls::syscalls::get_private_input_slice();
     let crypto = crypto::LambdaCrypto;
 
-    let (result, stage) = gp2_stateless::run_with_stage(input, &crypto);
-    // `StatelessValidationResult`: request root (32), validity (1), chain ID (LE u64),
-    // schema ID (LE u16).
-    assert!(result[32] == 1, "block failed validation at {stage:?}");
-
+    // `stateless::run_with_stage` for the BPO2 schema, in one pass over one decoded
+    // view, its statement fields read on the way. Each check is GP2's
+    // `stateless::validate`, in its order; a failed one panics with its stage.
     let (schema_id, body) = input.split_first_chunk::<2>().unwrap();
-    assert_eq!(
-        u16::from_be_bytes(*schema_id),
-        gp2_stateless::BPO2_SCHEMA_ID
-    );
-    let input =
-        gp2_ssz::decode_stateless_input_as(body, gp2_ssz::PayloadFork::ElectraFulu).unwrap();
+    assert_eq!(u16::from_be_bytes(*schema_id), <Bpo2 as Schema>::ID);
+    let input = gp2_ssz::decode_stateless_input_as(body, <Bpo2 as Schema>::PAYLOAD)
+        .unwrap_or_else(|_| panic!("{:?}", Stage::Decode));
     assert_eq!(input.chain_id, MAINNET_CHAIN_ID);
-    let payload = &input.new_payload_request.execution_payload;
+    let request = &input.new_payload_request;
+    let payload = &request.execution_payload;
     assert!(payload.timestamp >= MAINNET_BPO2_TIME);
-    // The validated header chain ends at the parent, whose hash the payload names.
-    let headers = &input.witness.headers;
-    let parent = headers.get(headers.len() - 1).unwrap();
-    let parent = gp2_stateless::header::decode_header(parent).unwrap();
+    core::hint::black_box(gp2_ssz::new_payload_request_root(request, &crypto));
+
+    let check = |ok: bool, stage: Stage| assert!(ok, "block failed validation at {stage:?}");
+    let chain = header::validate_headers(&input.witness.headers, &crypto);
+    let chain = chain.unwrap_or_else(|| panic!("{:?}", Stage::Headers));
+    check(
+        !block::has_empty_transaction(&payload.transactions),
+        Stage::EmptyTransaction,
+    );
+    let requests_hash = block::requests_hash(&request.execution_requests, &crypto);
+    let header_rlp = block::rebuild_header_with(request, &requests_hash, &crypto)
+        .unwrap_or_else(|| panic!("{:?}", Stage::BlockHash));
+    check(
+        gp2_crypto::Crypto::keccak256(&crypto, &header_rlp) == payload.block_hash,
+        Stage::BlockHash,
+    );
+    check(
+        block::transactions_match_versioned_hashes(
+            &payload.transactions,
+            &request.versioned_hashes,
+        ),
+        Stage::VersionedHashes,
+    );
+    check(
+        block::block_fits(header_rlp.len(), payload),
+        Stage::BlockSize,
+    );
+    let parent = header_validation::Parent::of(&chain.parent)
+        .unwrap_or_else(|| panic!("{:?}", Stage::HeaderValidation));
+    check(
+        header_validation::validate_header::<Bpo2>(&parent, payload),
+        Stage::HeaderValidation,
+    );
+    check(
+        chain.parent_hash() == Some(&payload.parent_hash),
+        Stage::ParentHash,
+    );
+    let parent_state_root = chain.parent.state_root;
+
+    let presize = <Bpo2 as Schema>::presize(payload);
+    let index = WitnessIndex::build_within(
+        input.witness.state.iter(),
+        input.witness.codes.iter(),
+        presize.witness,
+        &crypto,
+    );
+    let mut pre_state =
+        WitnessState::with_capacity(index, parent_state_root, presize.accounts, presize.slots);
+    if let Err(error) = pre_state.decode_state_trie() {
+        let stage = match error {
+            StateError::MissingStateRoot => Stage::StateRootLookup,
+            _ => Stage::TrieDecode,
+        };
+        panic!("block failed validation at {stage:?}");
+    }
+    // Execution, the post-state root and the comparisons that end the block
+    // (receipts, bloom, gas, state root against the payload's).
+    if let Err(stage) = <Bpo2 as Schema>::execute(
+        &input,
+        &chain.block_hashes,
+        pre_state,
+        presize,
+        &requests_hash,
+        &crypto,
+        |_| {},
+    ) {
+        panic!("block failed validation at {stage:?}");
+    }
 
     let mut output = [0u8; 192];
-    output[..32].copy_from_slice(&parent.state_root.0);
+    output[..32].copy_from_slice(&parent_state_root.0);
     output[32..64].copy_from_slice(&payload.state_root.0);
     output[64..96].copy_from_slice(&payload.block_hash.0);
     output[120..128].copy_from_slice(&MAINNET_CHAIN_ID.to_be_bytes());

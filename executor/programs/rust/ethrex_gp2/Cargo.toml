@@ -27,8 +27,10 @@ edition = "2024"
 [dependencies]
 gp2-crypto = { git = "https://github.com/lambdaclass/ethrex.git", rev = "f0bbb995e4d7274a7dbcfdff2a86a585011bf942", package = "crypto" }
 gp2-primitives = { git = "https://github.com/lambdaclass/ethrex.git", rev = "f0bbb995e4d7274a7dbcfdff2a86a585011bf942", package = "primitives" }
+gp2-evm = { git = "https://github.com/lambdaclass/ethrex.git", rev = "f0bbb995e4d7274a7dbcfdff2a86a585011bf942", package = "evm" }
 gp2-ssz = { git = "https://github.com/lambdaclass/ethrex.git", rev = "f0bbb995e4d7274a7dbcfdff2a86a585011bf942", package = "ssz" }
 gp2-stateless = { git = "https://github.com/lambdaclass/ethrex.git", rev = "f0bbb995e4d7274a7dbcfdff2a86a585011bf942", package = "stateless" }
+gp2-trie = { git = "https://github.com/lambdaclass/ethrex.git", rev = "f0bbb995e4d7274a7dbcfdff2a86a585011bf942", package = "trie" }
 
 [target.'cfg(target_arch = "riscv64")'.dependencies]
 lambda-vm-syscalls = { path = "../../../../syscalls" }
