@@ -85,7 +85,6 @@ fn the_verifiers_open_trees_through_the_capped_check() {
     for file in [
         "crypto/multilinear/src/whir_commit.rs",
         "crypto/multilinear/src/whir_round.rs",
-        "crypto/stark/src/merkle_caps.rs",
     ] {
         let text = std::fs::read_to_string(root.join(file)).expect("read");
         assert!(

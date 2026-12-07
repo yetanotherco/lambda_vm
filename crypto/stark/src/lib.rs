@@ -27,7 +27,6 @@ pub mod multilinear_table;
 // its one source of truth). Some of its parts serve #1013's prover only.
 #[allow(dead_code)]
 pub mod narrow;
-pub(crate) mod par;
 pub mod phase_b_split;
 pub mod profile_markers;
 pub mod proof;
