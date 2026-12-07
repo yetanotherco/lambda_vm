@@ -1,0 +1,33 @@
+[workspace]
+
+# The ethrex guest's release profile, so the bindings run the code shape the
+# block guest runs.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+[package]
+name = "lambda_accel"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+# The C ABI of ../include/zkvm_accelerators.h for the C++ guest, as one static
+# archive. Built for riscv64im-lambda-vm-elf only (../build.sh).
+[lib]
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+[dependencies]
+lambda-vm-syscalls = { path = "../../../../../../syscalls" }
+# The Rust block guest's crypto provider: every binding but ECRECOVER calls it.
+lambda-vm-ethrex-crypto = { path = "../../../../../../crypto/ethrex-crypto" }
+# The `Crypto` trait, same rev and patch as the ethrex guest. `std` as there
+# (it turns it on through ethrex-trie): the software defaults then match.
+# ethrex-fork-base: 797df5540c7d35cafd69b6971a74b2a49c67d1dd
+ethrex-crypto = { git = "https://github.com/lambdaclass/ethrex.git", rev = "797df5540c7d35cafd69b6971a74b2a49c67d1dd", package = "ethrex-crypto", default-features = false, features = ["std"] }
+# ECRECOVER's software fallback, the provider's own: same version as the guest.
+k256 = { version = "=0.13.4", default-features = false, features = ["arithmetic"] }
+
+[patch."https://github.com/lambdaclass/ethrex.git"]
+ethrex-crypto = { git = "https://github.com/yetanotherco/ethrex.git", rev = "b65f285921f069244947c26fce867a57b3ac3e95" }
