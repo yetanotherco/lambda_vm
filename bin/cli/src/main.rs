@@ -1075,6 +1075,11 @@ struct AccelCounts {
     arith256_div: u64,
     /// bn254 G1 scalar multiplications.
     bn254: u64,
+    /// JUMPDEST analyses, their code bytes and their JUMPDEST rows (a row a
+    /// 64 bytes of a code).
+    jumpdest: u64,
+    jumpdest_bytes: u64,
+    jumpdest_rows: u64,
     /// Bytes copied and DMA table rows those copies consume. ECREC costs the
     /// same per call, so DMA is the only accelerator whose report needs
     /// a size next to its count: one `memcpy` becomes as many ecalls as the
@@ -1105,6 +1110,12 @@ impl AccelCounts {
             Accelerator::Arith256Wide => self.arith256_wide += 1,
             Accelerator::Arith256Div => self.arith256_div += 1,
             Accelerator::Bn254 => self.bn254 += 1,
+            // `dst_val` is the code's length and `rows` its bitmap words.
+            Accelerator::Jumpdest => {
+                self.jumpdest += 1;
+                self.jumpdest_bytes += dst_val;
+                self.jumpdest_rows += rows;
+            }
             Accelerator::Fp381 => self.fp381 += 1,
             Accelerator::Fp2Bls381 => self.fp2_381 += 1,
             Accelerator::Fp254 => self.fp254 += 1,
@@ -1328,6 +1339,9 @@ fn cmd_execute(
             println!("Arith256Wide calls: {}", counts.arith256_wide);
             println!("Arith256Div calls: {}", counts.arith256_div);
             println!("Bn254 calls: {}", counts.bn254);
+            println!("Jumpdest calls: {}", counts.jumpdest);
+            println!("Jumpdest bytes: {}", counts.jumpdest_bytes);
+            println!("Jumpdest rows: {}", counts.jumpdest_rows);
         }
     }
 
@@ -1581,6 +1595,7 @@ mod tests {
         ),
         (SyscallNumbers::Arith256Div, Some(Accelerator::Arith256Div)),
         (SyscallNumbers::Bn254, Some(Accelerator::Bn254)),
+        (SyscallNumbers::Jumpdest, Some(Accelerator::Jumpdest)),
         (SyscallNumbers::Fp381, Some(Accelerator::Fp381)),
         (SyscallNumbers::Fp2Bls381, Some(Accelerator::Fp2Bls381)),
         (SyscallNumbers::Fp254, Some(Accelerator::Fp254)),
@@ -1649,6 +1664,7 @@ mod tests {
                     + counts.arith256_wide
                     + counts.arith256_div
                     + counts.bn254
+                    + counts.jumpdest
                     + counts.fp381
                     + counts.fp2_381
                     + counts.fp254
@@ -1669,6 +1685,7 @@ mod tests {
                 Accelerator::Arith256Wide => counts.arith256_wide,
                 Accelerator::Arith256Div => counts.arith256_div,
                 Accelerator::Bn254 => counts.bn254,
+                Accelerator::Jumpdest => counts.jumpdest,
             };
             assert_eq!(
                 expected, 1,

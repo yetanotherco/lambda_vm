@@ -10,7 +10,7 @@
 mod translated;
 
 use super::{
-    execution::{ExecutorError, InstructionCache, ReturnValues, load_program, step},
+    execution::{CallBudget, ExecutorError, InstructionCache, ReturnValues, load_program, step},
     flat_memory::{FlatLayout, FlatMemory},
     history::{
         HISTORY_MAX_CYCLES, HistExtra, History, HistoryFinal, Keeper, LeanWords, NO_ACCESS, RegUse,
@@ -358,8 +358,8 @@ pub struct FastExecutor {
     uses: Box<[Option<RegUse>]>,
     /// ECALLs counted by syscall number ([`FastExecutor::enable_ecall_counts`]).
     ecall_counts: Option<Box<EcallCounts>>,
-    /// The run's bn254 calls and steps against a block's caps.
-    pub(super) bn254_budget: crate::bn254::Bn254Budget,
+    /// The run's capped calls (bn254, JUMPDEST) against a block's caps.
+    pub(super) budget: CallBudget,
 }
 
 /// ECALLs a state-only run took, by syscall number: entry `k` counts the
@@ -435,17 +435,20 @@ impl FastExecutor {
             word_history: None,
             uses: Box::new([]),
             ecall_counts: None,
-            bn254_budget: crate::bn254::Bn254Budget::default(),
+            budget: CallBudget::default(),
         })
     }
 
     /// The run's bn254 caps from now on, instead of a block's
     /// ([`crate::bn254::Bn254Budget`]; a test's, or a direct VM program's).
     pub fn set_bn254_caps(&mut self, max_calls: u64, max_steps: u64) {
-        let (calls, steps) = self.bn254_budget.taken();
-        let mut budget = crate::bn254::Bn254Budget::with_caps(max_calls, max_steps);
-        budget.restore(calls, steps);
-        self.bn254_budget = budget;
+        self.budget.set_bn254_caps(max_calls, max_steps);
+    }
+
+    /// The run's JUMPDEST row cap from now on, instead of a block's
+    /// ([`crate::jumpdest::JumpdestBudget`]).
+    pub fn set_jumpdest_cap(&mut self, max_rows: u64) {
+        self.budget.set_jumpdest_cap(max_rows);
     }
 
     /// Counts every ECALL a state-only run takes from now on, by syscall
@@ -704,7 +707,7 @@ impl FastExecutor {
             &mut self.logs,
             (self.pc, self.cycles),
             limit,
-            &mut self.bn254_budget,
+            &mut self.budget,
         );
         self.pc = pc;
         self.cycles = cycle;
@@ -728,7 +731,7 @@ impl FastExecutor {
             &mut self.logs,
             (self.pc, self.cycles),
             limit,
-            &mut self.bn254_budget,
+            &mut self.budget,
         );
         self.pc = pc;
         self.cycles = cycle;
@@ -764,7 +767,7 @@ impl FastExecutor {
             &mut count,
             (self.pc, self.cycles),
             limit,
-            &mut self.bn254_budget,
+            &mut self.budget,
         );
         self.pc = pc;
         self.cycles = cycle;
@@ -869,7 +872,7 @@ impl FastExecutor {
         let memory = &mut self.memory;
         let instructions = &self.instructions;
         let logs = &mut self.logs;
-        let bn254 = &mut self.bn254_budget;
+        let budget = &mut self.budget;
         let before = RecordSink::cycles(logs);
         let mut pc = self.pc;
         let result = loop {
@@ -889,7 +892,7 @@ impl FastExecutor {
                     pc = log.next_pc;
                     logs.record(log);
                 }
-                None => match reference_cycle(pc, regs, memory, instructions, bn254) {
+                None => match reference_cycle(pc, regs, memory, instructions, budget) {
                     Ok(log) => {
                         pc = log.next_pc;
                         logs.record(log);
@@ -960,7 +963,7 @@ fn run_kept<K: Keeper, S: RecordSink>(
     logs: &mut S,
     (mut pc, mut cycle): (u64, u64),
     limit: usize,
-    bn254: &mut crate::bn254::Bn254Budget,
+    budget: &mut CallBudget,
 ) -> (u64, u64, Result<(), ExecutorError>) {
     let result = loop {
         if pc == 0 || RecordSink::cycles(logs) >= limit {
@@ -1015,7 +1018,7 @@ fn run_kept<K: Keeper, S: RecordSink>(
         };
         let log = match fast_cycle(op, pc, regs, memory) {
             Some(log) => log,
-            None => match reference_cycle(pc, regs, memory, instructions, bn254) {
+            None => match reference_cycle(pc, regs, memory, instructions, budget) {
                 Ok(log) => log,
                 Err(e) => break Err(e),
             },
@@ -1080,11 +1083,11 @@ fn reference_cycle<M: GuestMemory>(
     regs: &mut [u64; 32],
     memory: &mut M,
     instructions: &InstructionCache,
-    bn254: &mut crate::bn254::Bn254Budget,
+    budget: &mut CallBudget,
 ) -> Result<Log, ExecutorError> {
     let mut registers = Registers::from_array(regs);
     let mut next = pc;
-    let log = step(&mut next, &mut registers, memory, instructions, bn254)?;
+    let log = step(&mut next, &mut registers, memory, instructions, budget)?;
     *regs = registers.to_array();
     Ok(log)
 }
@@ -1460,7 +1463,7 @@ impl Replay {
                 &mut at.regs,
                 &mut memory,
                 &self.instructions,
-                &mut crate::bn254::Bn254Budget::unlimited(),
+                &mut CallBudget::unlimited(),
             )?,
         };
         if memory.fault.get() {

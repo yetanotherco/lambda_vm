@@ -862,7 +862,7 @@ impl NativeBlocks {
                     &mut vm.regs,
                     &mut vm.memory,
                     &vm.instructions,
-                    &mut vm.bn254_budget,
+                    &mut vm.budget,
                 )?,
             };
             vm.pc = log.next_pc;
