@@ -4,7 +4,6 @@
 //! - Completeness: Valid lookups to BITWISE are accepted
 //! - Soundness: Invalid lookups to BITWISE are rejected
 
-use math::field::element::FieldElement;
 use stark::constraints::builder::EmptyConstraints;
 use std::collections::HashMap;
 
@@ -14,11 +13,9 @@ use stark::lookup::{
 };
 use stark::proof::options::ProofOptions;
 use stark::trace::TraceTable;
-use stark::traits::AIR;
-use stark::verifier::IsStarkVerifier;
 
 use crate::tables::types::{BusId, FE, GoldilocksExtension, GoldilocksField, alu_op};
-use crate::test_utils::multi_prove_ram;
+use crate::tests::ml_harness::{MlTable, verifies};
 
 type F = GoldilocksField;
 type E = GoldilocksExtension;
@@ -176,41 +173,16 @@ fn create_receiver_trace(sender_lookups: &[(u8, u8, u8)]) -> TraceTable<F, E> {
 /// how the BITWISE table works: precomputed values with multiplicities
 /// updated based on received lookups.
 fn prove_and_verify(sender_lookups: &[(u8, u8, u8)]) -> bool {
-    let mut sender_trace = create_sender_trace(sender_lookups);
-    let mut receiver_trace = create_receiver_trace(sender_lookups);
+    let sender_trace = create_sender_trace(sender_lookups);
+    let receiver_trace = create_receiver_trace(sender_lookups);
 
     let proof_options = ProofOptions::default_test_options();
     let sender_air = new_sender_air(&proof_options);
     let receiver_air = new_receiver_air(&proof_options);
-
-    let air_trace_pairs: Vec<(
-        &dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>,
-        _,
-        _,
-    )> = vec![
-        (&sender_air, &mut sender_trace, &()),
-        (&receiver_air, &mut receiver_trace, &()),
-    ];
-
-    let multi_proof = multi_prove_ram(
-        air_trace_pairs,
-        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
-            crate::tables::types::GoldilocksExtension,
-        >::new(&[]),
-    )
-    .unwrap();
-
-    let airs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> =
-        vec![&sender_air, &receiver_air];
-
-    stark::verifier::Verifier::multi_verify(
-        &airs,
-        &multi_proof,
-        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
-            crate::tables::types::GoldilocksExtension,
-        >::new(&[]),
-        &FieldElement::zero(),
-    )
+    verifies(&[
+        MlTable::new(&sender_air, &sender_trace),
+        MlTable::new(&receiver_air, &receiver_trace),
+    ])
 }
 
 // =============================================================================
@@ -243,41 +215,16 @@ fn prove_and_verify_custom(
     sender_lookups: &[(u8, u8, u8)],
     receiver_rows: &[(u8, u8, u8, u32)],
 ) -> bool {
-    let mut sender_trace = create_sender_trace(sender_lookups);
-    let mut receiver_trace = create_custom_receiver_trace(receiver_rows);
+    let sender_trace = create_sender_trace(sender_lookups);
+    let receiver_trace = create_custom_receiver_trace(receiver_rows);
 
     let proof_options = ProofOptions::default_test_options();
     let sender_air = new_sender_air(&proof_options);
     let receiver_air = new_receiver_air(&proof_options);
-
-    let air_trace_pairs: Vec<(
-        &dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>,
-        _,
-        _,
-    )> = vec![
-        (&sender_air, &mut sender_trace, &()),
-        (&receiver_air, &mut receiver_trace, &()),
-    ];
-
-    let multi_proof = multi_prove_ram(
-        air_trace_pairs,
-        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
-            crate::tables::types::GoldilocksExtension,
-        >::new(&[]),
-    )
-    .unwrap();
-
-    let airs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> =
-        vec![&sender_air, &receiver_air];
-
-    stark::verifier::Verifier::multi_verify(
-        &airs,
-        &multi_proof,
-        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
-            crate::tables::types::GoldilocksExtension,
-        >::new(&[]),
-        &FieldElement::zero(),
-    )
+    verifies(&[
+        MlTable::new(&sender_air, &sender_trace),
+        MlTable::new(&receiver_air, &receiver_trace),
+    ])
 }
 
 #[test]

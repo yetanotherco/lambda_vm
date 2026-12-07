@@ -4,7 +4,6 @@ use crate::tables::bitwise::{
     NUM_PRECOMPUTED_COLS, generate_bitwise_row, is_preprocessed, preprocessed_commitment,
 };
 use crate::tables::types::{FE, GoldilocksExtension};
-use crate::test_utils::multi_prove_ram;
 use math::field::element::FieldElement;
 use stark::constraints::builder::EmptyConstraints;
 use stark::proof::options::ProofOptions;
@@ -27,8 +26,8 @@ fn test_preprocessed_commitment_is_deterministic() {
 // Soundness Test: Malicious Bitwise Table
 // =============================================================================
 //
-// This test demonstrates the SECURITY VULNERABILITY when is_preprocessed()
-// is not properly wired up to the AIR trait.
+// This test demonstrates the SECURITY VULNERABILITY when the verifier does
+// not hold the table's precomputed columns.
 //
 // Attack scenario:
 // 1. Malicious prover creates a "backdoored" bitwise table where AND[5,3] = 99
@@ -38,13 +37,12 @@ fn test_preprocessed_commitment_is_deterministic() {
 // 4. But the computation is WRONG - the prover has cheated!
 //
 // With proper preprocessed table support:
-// - Verifier uses HARDCODED commitment to the correct table
-// - Prover's fake table has different commitment
-// - Fiat-Shamir challenges differ → proof verification FAILS
+// - Verifier holds its own copy of the correct table's precomputed columns
+// - The prover's claimed openings of the fake column disagree with that copy
+// - Proof verification FAILS
 //
-// WITHOUT proper preprocessed support (current state):
-// - Verifier uses commitment FROM PROOF (which prover controls)
-// - Prover's fake table commitment is accepted
+// WITHOUT preprocessed support:
+// - Verifier checks only what the proof commits (which the prover controls)
 // - Proof verification PASSES → UNSOUND!
 
 #[cfg(test)]
@@ -55,12 +53,10 @@ mod soundness_tests {
         NullBoundaryConstraintBuilder, Packing,
     };
     use stark::proof::options::ProofOptions;
-    use stark::prover::IsStarkProver;
     use stark::trace::TraceTable;
-    use stark::traits::AIR;
-    use stark::verifier::IsStarkVerifier;
 
     use crate::tables::types::{GoldilocksExtension, GoldilocksField};
+    use crate::tests::ml_harness::{MlTable, leading_mles, verifies};
 
     type F = GoldilocksField;
     type E = GoldilocksExtension;
@@ -122,21 +118,6 @@ mod soundness_tests {
     fn create_receiver_air(
         proof_options: &ProofOptions,
     ) -> AirWithBuses<F, E, NullBoundaryConstraintBuilder, (), EmptyConstraints> {
-        create_receiver_air_impl(proof_options, None)
-    }
-
-    fn create_receiver_air_preprocessed(
-        proof_options: &ProofOptions,
-        commitment: stark::config::Commitment,
-    ) -> AirWithBuses<F, E, NullBoundaryConstraintBuilder, (), EmptyConstraints> {
-        // 3 precomputed columns: X, Y, AND (column 3 = MU_AND is multiplicity)
-        create_receiver_air_impl(proof_options, Some((commitment, 3)))
-    }
-
-    fn create_receiver_air_impl(
-        proof_options: &ProofOptions,
-        preprocessed: Option<(stark::config::Commitment, usize)>,
-    ) -> AirWithBuses<F, E, NullBoundaryConstraintBuilder, (), EmptyConstraints> {
         use crate::tables::types::{BusId, alu_op};
 
         let auxiliary_trace_build_data = AuxiliaryTraceBuildData {
@@ -161,44 +142,18 @@ mod soundness_tests {
             )],
         };
 
-        let air = AirWithBuses::new(
+        AirWithBuses::new(
             receiver_cols::NUM_COLUMNS,
             auxiliary_trace_build_data,
             proof_options,
             1,
             EmptyConstraints,
-        );
-
-        match preprocessed {
-            Some((commitment, num_precomputed)) => {
-                air.with_preprocessed(commitment, num_precomputed)
-            }
-            None => air,
-        }
+        )
     }
 
-    /// Compute commitment to a receiver trace (for testing preprocessed tables).
-    ///
-    /// Uses the same LDE commitment computation as the prover:
-    /// 1. Interpolate columns to polynomials
-    /// 2. Evaluate on LDE domain
-    /// 3. Bit-reverse permute
-    /// 4. Build Merkle tree from rows
-    fn compute_trace_commitment(
-        trace: &TraceTable<F, E>,
-        proof_options: &ProofOptions,
-    ) -> stark::config::Commitment {
-        // Create a dummy AIR just to get the domain parameters
-        let dummy_air = create_receiver_air(proof_options);
-
-        // Use the prover's commitment computation (3 precomputed cols: X, Y, AND)
-        // — the PINNED prover, so the commitment the AIRs declare is built under
-        // the same hash `multi_prove_ram` recomputes it with. The workspace
-        // `Prover` alias is BLAKE3 whatever the pin says, and under an algebraic
-        // pin it makes the honest arm fail with PrecomputedCommitmentMismatch.
-        stark::prover::Prover::compute_precomputed_commitment_for_testing(trace, &dummy_air, 3)
-            .expect("Failed to compute commitment")
-    }
+    /// The receiver's precomputed columns (X, Y, AND) the verifier holds its
+    /// own copy of; MU_AND is the prover's.
+    const NUM_PRECOMPUTED: usize = 3;
 
     fn create_sender_trace(x: u8, y: u8, claimed_result: u8) -> TraceTable<F, E> {
         let num_rows = 4; // minimum power of 2
@@ -247,50 +202,27 @@ mod soundness_tests {
         let y = 3u8;
         let correct_result = x & y; // = 1
 
-        let mut sender_trace = create_sender_trace(x, y, correct_result);
-        let mut receiver_trace = create_honest_receiver_trace(x, y);
+        let sender_trace = create_sender_trace(x, y, correct_result);
+        let receiver_trace = create_honest_receiver_trace(x, y);
+        let honest_columns = leading_mles(&receiver_trace, NUM_PRECOMPUTED);
 
         let proof_options = ProofOptions::default_test_options();
         let sender_air = create_sender_air(&proof_options);
         let receiver_air = create_receiver_air(&proof_options);
 
-        let air_trace_pairs: Vec<(
-            &dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>,
-            _,
-            _,
-        )> = vec![
-            (&sender_air, &mut sender_trace, &()),
-            (&receiver_air, &mut receiver_trace, &()),
-        ];
-
-        let multi_proof = multi_prove_ram(
-            air_trace_pairs,
-            &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
-                crate::tables::types::GoldilocksExtension,
-            >::new(&[]),
-        )
-        .unwrap();
-
-        let airs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> =
-            vec![&sender_air, &receiver_air];
-
-        let result = stark::verifier::Verifier::multi_verify(
-            &airs,
-            &multi_proof,
-            &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
-                crate::tables::types::GoldilocksExtension,
-            >::new(&[]),
-            &FieldElement::zero(),
-        );
+        let mut receiver = MlTable::new(&receiver_air, &receiver_trace);
+        receiver.preprocessed = &honest_columns;
+        let result = verifies(&[MlTable::new(&sender_air, &sender_trace), receiver]);
 
         assert!(result, "Honest execution should be accepted");
     }
 
-    /// Documents that WITHOUT preprocessed marking, malicious tables are accepted.
+    /// Documents that WITHOUT preprocessed columns, malicious tables are accepted.
     ///
-    /// This test shows the vulnerability when is_preprocessed() returns false:
+    /// This test shows the vulnerability when the verifier holds no copy of the
+    /// receiver's precomputed columns:
     /// - Malicious prover uses fake bitwise table with AND[5,3] = 99
-    /// - Verifier trusts the commitment from the proof
+    /// - The verifier checks only that the bus balances, which it does
     /// - Verification PASSES (unsound!)
     ///
     /// This test exists to document the attack vector and ensure we understand
@@ -301,42 +233,18 @@ mod soundness_tests {
         let y = 3u8;
         let fake_result = 99u8; // WRONG! Real answer is 5 & 3 = 1
 
-        let mut sender_trace = create_sender_trace(x, y, fake_result);
-        let mut receiver_trace = create_malicious_receiver_trace(x, y, fake_result);
+        let sender_trace = create_sender_trace(x, y, fake_result);
+        let receiver_trace = create_malicious_receiver_trace(x, y, fake_result);
 
         let proof_options = ProofOptions::default_test_options();
         let sender_air = create_sender_air(&proof_options);
-        // NOT using preprocessed - verifier trusts proof's commitment
         let receiver_air = create_receiver_air(&proof_options);
 
-        let air_trace_pairs: Vec<(
-            &dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>,
-            _,
-            _,
-        )> = vec![
-            (&sender_air, &mut sender_trace, &()),
-            (&receiver_air, &mut receiver_trace, &()),
-        ];
-
-        let multi_proof = multi_prove_ram(
-            air_trace_pairs,
-            &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
-                crate::tables::types::GoldilocksExtension,
-            >::new(&[]),
-        )
-        .unwrap();
-
-        let airs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> =
-            vec![&sender_air, &receiver_air];
-
-        let result = stark::verifier::Verifier::multi_verify(
-            &airs,
-            &multi_proof,
-            &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
-                crate::tables::types::GoldilocksExtension,
-            >::new(&[]),
-            &FieldElement::zero(),
-        );
+        // NOT preprocessed: the verifier's statement fixes no column.
+        let result = verifies(&[
+            MlTable::new(&sender_air, &sender_trace),
+            MlTable::new(&receiver_air, &receiver_trace),
+        ]);
 
         // Without preprocessed support, malicious proof is ACCEPTED (vulnerability!)
         assert!(
@@ -348,10 +256,10 @@ mod soundness_tests {
     /// SECURITY TEST: With preprocessed support, malicious tables are REJECTED.
     ///
     /// This test proves the security fix works:
-    /// - Prover uses preprocessed AIR with commitment from MALICIOUS trace (wrong)
-    /// - Verifier uses preprocessed AIR with commitment from HONEST trace (correct)
-    /// - Prover's transcript has malicious_commitment, verifier's has honest_commitment
-    /// - Fiat-Shamir challenges differ → verification FAILS
+    /// - Prover commits the MALICIOUS receiver trace (AND[5,3] = 99)
+    /// - Verifier holds its own copy of the HONEST receiver's precomputed
+    ///   columns and checks the claimed openings against them
+    /// - The AND column's claimed value disagrees → verification FAILS
     ///
     /// This is the desired secure behavior.
     #[test]
@@ -362,59 +270,18 @@ mod soundness_tests {
 
         let proof_options = ProofOptions::default_test_options();
 
-        // Compute commitment to the HONEST table (what verifier expects)
-        let honest_trace = create_honest_receiver_trace(x, y);
-        let honest_commitment = compute_trace_commitment(&honest_trace, &proof_options);
+        // The HONEST table's precomputed columns (what the verifier holds).
+        let honest_columns = leading_mles(&create_honest_receiver_trace(x, y), NUM_PRECOMPUTED);
 
-        // Compute commitment to the MALICIOUS table (what prover will use)
-        let malicious_trace_for_commitment = create_malicious_receiver_trace(x, y, fake_result);
-        let malicious_commitment =
-            compute_trace_commitment(&malicious_trace_for_commitment, &proof_options);
-
-        // Sender claims the fake result
-        let mut sender_trace = create_sender_trace(x, y, fake_result);
-
-        // Malicious receiver trace
-        let mut malicious_trace = create_malicious_receiver_trace(x, y, fake_result);
+        // Sender claims the fake result; the receiver trace is malicious.
+        let sender_trace = create_sender_trace(x, y, fake_result);
+        let malicious_trace = create_malicious_receiver_trace(x, y, fake_result);
         let sender_air = create_sender_air(&proof_options);
+        let receiver_air = create_receiver_air(&proof_options);
 
-        // PROVER uses preprocessed AIR with MALICIOUS commitment (wrong values)
-        let prover_receiver_air =
-            create_receiver_air_preprocessed(&proof_options, malicious_commitment);
-
-        // VERIFIER uses preprocessed AIR with HONEST commitment (correct values)
-        let verifier_receiver_air =
-            create_receiver_air_preprocessed(&proof_options, honest_commitment);
-
-        let air_trace_pairs: Vec<(
-            &dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>,
-            _,
-            _,
-        )> = vec![
-            (&sender_air, &mut sender_trace, &()),
-            (&prover_receiver_air, &mut malicious_trace, &()),
-        ];
-
-        let multi_proof = multi_prove_ram(
-            air_trace_pairs,
-            &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
-                crate::tables::types::GoldilocksExtension,
-            >::new(&[]),
-        )
-        .unwrap();
-
-        // Verifier uses DIFFERENT AIR with honest commitment
-        let verifier_airs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> =
-            vec![&sender_air, &verifier_receiver_air];
-
-        let result = stark::verifier::Verifier::multi_verify(
-            &verifier_airs,
-            &multi_proof,
-            &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
-                crate::tables::types::GoldilocksExtension,
-            >::new(&[]),
-            &FieldElement::zero(),
-        );
+        let mut receiver = MlTable::new(&receiver_air, &malicious_trace);
+        receiver.preprocessed = &honest_columns;
+        let result = verifies(&[MlTable::new(&sender_air, &sender_trace), receiver]);
 
         // With preprocessed support, malicious proof is REJECTED (secure!)
         assert!(

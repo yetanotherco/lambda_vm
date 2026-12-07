@@ -6,7 +6,6 @@
 //! - Padding: Auto-padding to power of 2 works correctly
 //! - Border cases: Edge values (0, MAX, signed boundaries) work
 
-use math::field::element::FieldElement;
 use stark::constraints::builder::EmptyConstraints;
 use std::collections::HashMap;
 
@@ -16,12 +15,10 @@ use stark::lookup::{
 };
 use stark::proof::options::ProofOptions;
 use stark::trace::TraceTable;
-use stark::traits::AIR;
-use stark::verifier::IsStarkVerifier;
 
 use crate::tables::branch::{BranchOperation, cols};
 use crate::tables::types::{BusId, FE, GoldilocksExtension, GoldilocksField};
-use crate::test_utils::multi_prove_ram;
+use crate::tests::ml_harness::{MlTable, verifies};
 
 type F = GoldilocksField;
 type E = GoldilocksExtension;
@@ -317,41 +314,16 @@ fn create_receiver_trace(ops: &[BranchOperation]) -> TraceTable<F, E> {
 
 /// Proves and verifies sender-receiver interaction.
 fn prove_and_verify(ops: &[BranchOperation]) -> bool {
-    let mut sender_trace = create_sender_trace(ops);
-    let mut receiver_trace = create_receiver_trace(ops);
+    let sender_trace = create_sender_trace(ops);
+    let receiver_trace = create_receiver_trace(ops);
 
     let proof_options = ProofOptions::default_test_options();
     let sender_air = new_sender_air(&proof_options);
     let receiver_air = new_receiver_air(&proof_options);
-
-    let air_trace_pairs: Vec<(
-        &dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>,
-        _,
-        _,
-    )> = vec![
-        (&sender_air, &mut sender_trace, &()),
-        (&receiver_air, &mut receiver_trace, &()),
-    ];
-
-    let multi_proof = multi_prove_ram(
-        air_trace_pairs,
-        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
-            crate::tables::types::GoldilocksExtension,
-        >::new(&[]),
-    )
-    .unwrap();
-
-    let airs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> =
-        vec![&sender_air, &receiver_air];
-
-    stark::verifier::Verifier::multi_verify(
-        &airs,
-        &multi_proof,
-        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
-            crate::tables::types::GoldilocksExtension,
-        >::new(&[]),
-        &FieldElement::zero(),
-    )
+    verifies(&[
+        MlTable::new(&sender_air, &sender_trace),
+        MlTable::new(&receiver_air, &receiver_trace),
+    ])
 }
 
 /// Create a custom receiver trace for soundness tests.
@@ -414,41 +386,16 @@ fn create_custom_receiver_trace(rows: &[CustomBranchRow]) -> TraceTable<F, E> {
 }
 
 fn prove_and_verify_custom(ops: &[BranchOperation], receiver_rows: &[CustomBranchRow]) -> bool {
-    let mut sender_trace = create_sender_trace(ops);
-    let mut receiver_trace = create_custom_receiver_trace(receiver_rows);
+    let sender_trace = create_sender_trace(ops);
+    let receiver_trace = create_custom_receiver_trace(receiver_rows);
 
     let proof_options = ProofOptions::default_test_options();
     let sender_air = new_sender_air(&proof_options);
     let receiver_air = new_receiver_air(&proof_options);
-
-    let air_trace_pairs: Vec<(
-        &dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>,
-        _,
-        _,
-    )> = vec![
-        (&sender_air, &mut sender_trace, &()),
-        (&receiver_air, &mut receiver_trace, &()),
-    ];
-
-    let multi_proof = multi_prove_ram(
-        air_trace_pairs,
-        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
-            crate::tables::types::GoldilocksExtension,
-        >::new(&[]),
-    )
-    .unwrap();
-
-    let airs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> =
-        vec![&sender_air, &receiver_air];
-
-    stark::verifier::Verifier::multi_verify(
-        &airs,
-        &multi_proof,
-        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
-            crate::tables::types::GoldilocksExtension,
-        >::new(&[]),
-        &FieldElement::zero(),
-    )
+    verifies(&[
+        MlTable::new(&sender_air, &sender_trace),
+        MlTable::new(&receiver_air, &receiver_trace),
+    ])
 }
 
 // =============================================================================

@@ -17,7 +17,6 @@
 
 use std::collections::HashMap;
 
-use math::field::element::FieldElement;
 use stark::constraints::builder::EmptyConstraints;
 use stark::lookup::{
     AirWithBuses, AuxiliaryTraceBuildData, BusInteraction, BusValue, LinearTerm, Multiplicity,
@@ -25,12 +24,11 @@ use stark::lookup::{
 };
 use stark::proof::options::ProofOptions;
 use stark::trace::TraceTable;
-use stark::traits::AIR;
-use stark::verifier::IsStarkVerifier;
 
 use crate::tables::branch::{BranchOperation, bus_interactions, cols, generate_branch_trace};
 use crate::tables::types::{BusId, FE, GoldilocksExtension, GoldilocksField};
-use crate::test_utils::{create_branch_air, multi_prove_ram};
+use crate::test_utils::create_branch_air;
+use crate::tests::ml_harness::{MlTable, verifies};
 
 type F = GoldilocksField;
 type E = GoldilocksExtension;
@@ -212,38 +210,14 @@ fn prove_and_verify(rows: &[Row], victim: Option<u64>) -> bool {
     for (r, row) in rows.iter().enumerate() {
         branch_data[r * cols::NUM_COLUMNS..(r + 1) * cols::NUM_COLUMNS].copy_from_slice(row);
     }
-    let mut branch_trace = TraceTable::new_main(branch_data, cols::NUM_COLUMNS, 1);
+    let branch_trace = TraceTable::new_main(branch_data, cols::NUM_COLUMNS, 1);
     let branch_air = create_branch_air(&opts);
 
-    let mut pairs: Vec<(
-        &dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>,
-        _,
-        _,
-    )> = vec![(&branch_air, &mut branch_trace, &())];
-    for (a, t) in airs.iter().zip(traces.iter_mut()) {
-        pairs.push((a, t, &()));
+    let mut tables = vec![MlTable::new(&branch_air, &branch_trace)];
+    for (a, t) in airs.iter().zip(traces.iter()) {
+        tables.push(MlTable::new(a, t));
     }
-    let proof = multi_prove_ram(
-        pairs,
-        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
-            crate::tables::types::GoldilocksExtension,
-        >::new(&[]),
-    )
-    .unwrap();
-
-    let mut air_refs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> =
-        vec![&branch_air];
-    for a in &airs {
-        air_refs.push(a);
-    }
-    stark::verifier::Verifier::multi_verify(
-        &air_refs,
-        &proof,
-        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
-            crate::tables::types::GoldilocksExtension,
-        >::new(&[]),
-        &FieldElement::zero(),
-    )
+    verifies(&tables)
 }
 
 /// Positive control: an honest BRANCH row answering the CPU verifies.

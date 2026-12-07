@@ -16,7 +16,6 @@
 
 use std::collections::HashMap;
 
-use math::field::element::FieldElement;
 use stark::constraints::builder::EmptyConstraints;
 use stark::lookup::{
     AirWithBuses, AuxiliaryTraceBuildData, BusInteraction, BusValue, LinearTerm, Multiplicity,
@@ -24,14 +23,13 @@ use stark::lookup::{
 };
 use stark::proof::options::ProofOptions;
 use stark::trace::TraceTable;
-use stark::traits::AIR;
-use stark::verifier::IsStarkVerifier;
 
 use crate::tables::branch::{self, BranchOperation, generate_branch_trace};
 use crate::tables::lt::{self, LtOperation};
 use crate::tables::types::{BusId, FE, GoldilocksExtension, GoldilocksField, alu_op};
-use crate::test_utils::{create_branch_air, create_lt_air, multi_prove_ram};
+use crate::test_utils::{create_branch_air, create_lt_air};
 use crate::tests::lt_multiplicity_poc::{Row, honest_row, twin_row};
+use crate::tests::ml_harness::{MlTable, verifies};
 
 type F = GoldilocksField;
 type E = GoldilocksExtension;
@@ -225,14 +223,14 @@ fn prove_and_verify(
     };
     let branch_width = cpu_branch.first().map_or(1, |t| t.len());
 
-    let mut lt_trace = table(lt_rows, lt::cols::NUM_COLUMNS);
-    let mut branch_trace = table(branch_rows, branch::cols::NUM_COLUMNS);
-    let mut cpu_alu_trace = lookup_trace(&sends(cpu_alu), 7);
-    let mut cpu_branch_trace = lookup_trace(&sends(cpu_branch), branch_width);
-    let mut half_trace = lookup_trace(&provider(BusId::IsHalfword), 1);
-    let mut msb_trace = lookup_trace(&provider(BusId::Msb16), 2);
-    let mut bytes_trace = lookup_trace(&provider(BusId::AreBytes), 2);
-    let mut balu_trace = lookup_trace(&provider(BusId::ByteAlu), 4);
+    let lt_trace = table(lt_rows, lt::cols::NUM_COLUMNS);
+    let branch_trace = table(branch_rows, branch::cols::NUM_COLUMNS);
+    let cpu_alu_trace = lookup_trace(&sends(cpu_alu), 7);
+    let cpu_branch_trace = lookup_trace(&sends(cpu_branch), branch_width);
+    let half_trace = lookup_trace(&provider(BusId::IsHalfword), 1);
+    let msb_trace = lookup_trace(&provider(BusId::Msb16), 2);
+    let bytes_trace = lookup_trace(&provider(BusId::AreBytes), 2);
+    let balu_trace = lookup_trace(&provider(BusId::ByteAlu), 4);
 
     let lt_air = create_lt_air(&opts);
     let branch_air = create_branch_air(&opts);
@@ -242,47 +240,16 @@ fn prove_and_verify(
     let msb_air = lookup_air(&opts, BusId::Msb16, 2, false);
     let bytes_air = lookup_air(&opts, BusId::AreBytes, 2, false);
     let balu_air = lookup_air(&opts, BusId::ByteAlu, 4, false);
-
-    let pairs: Vec<(
-        &dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>,
-        _,
-        _,
-    )> = vec![
-        (&cpu_alu_air, &mut cpu_alu_trace, &()),
-        (&cpu_branch_air, &mut cpu_branch_trace, &()),
-        (&lt_air, &mut lt_trace, &()),
-        (&branch_air, &mut branch_trace, &()),
-        (&half_air, &mut half_trace, &()),
-        (&msb_air, &mut msb_trace, &()),
-        (&bytes_air, &mut bytes_trace, &()),
-        (&balu_air, &mut balu_trace, &()),
-    ];
-    let Ok(proof) = multi_prove_ram(
-        pairs,
-        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
-            crate::tables::types::GoldilocksExtension,
-        >::new(&[]),
-    ) else {
-        panic!("prover failed: the harness must produce a proof for the verifier to judge");
-    };
-    let airs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> = vec![
-        &cpu_alu_air,
-        &cpu_branch_air,
-        &lt_air,
-        &branch_air,
-        &half_air,
-        &msb_air,
-        &bytes_air,
-        &balu_air,
-    ];
-    stark::verifier::Verifier::multi_verify(
-        &airs,
-        &proof,
-        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
-            crate::tables::types::GoldilocksExtension,
-        >::new(&[]),
-        &FieldElement::zero(),
-    )
+    verifies(&[
+        MlTable::new(&cpu_alu_air, &cpu_alu_trace),
+        MlTable::new(&cpu_branch_air, &cpu_branch_trace),
+        MlTable::new(&lt_air, &lt_trace),
+        MlTable::new(&branch_air, &branch_trace),
+        MlTable::new(&half_air, &half_trace),
+        MlTable::new(&msb_air, &msb_trace),
+        MlTable::new(&bytes_air, &bytes_trace),
+        MlTable::new(&balu_air, &balu_trace),
+    ])
 }
 
 /// LT rows A (forged `5 < 3 = 1`), T (`μ = −1` twin of `2^16 < 0`), D (honest copy of T).

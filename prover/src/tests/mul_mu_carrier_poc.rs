@@ -23,7 +23,6 @@
 
 use std::collections::HashMap;
 
-use math::field::element::FieldElement;
 use stark::constraints::builder::EmptyConstraints;
 use stark::lookup::{
     AirWithBuses, AuxiliaryTraceBuildData, BusInteraction, BusValue, Multiplicity,
@@ -31,12 +30,11 @@ use stark::lookup::{
 };
 use stark::proof::options::ProofOptions;
 use stark::trace::TraceTable;
-use stark::traits::AIR;
-use stark::verifier::IsStarkVerifier;
 
 use crate::tables::mul::{MulOperation, bus_interactions, cols, generate_mul_trace};
 use crate::tables::types::{BusId, FE, GoldilocksExtension, GoldilocksField};
-use crate::test_utils::{create_mul_air, multi_prove_ram};
+use crate::test_utils::create_mul_air;
+use crate::tests::ml_harness::{MlTable, verifies};
 
 type F = GoldilocksField;
 type E = GoldilocksExtension;
@@ -201,12 +199,12 @@ fn prove_and_verify(rows: &[Vec<FE>], extra_half: Option<u64>) -> bool {
     for (r, row) in rows.iter().enumerate() {
         mul_data[r * cols::NUM_COLUMNS..(r + 1) * cols::NUM_COLUMNS].copy_from_slice(row);
     }
-    let mut mul_trace = TraceTable::new_main(mul_data, cols::NUM_COLUMNS, 1);
-    let mut cpu_trace = mock_trace(&cpu, 7);
-    let mut range_trace = mock_trace(&range, 1);
-    let mut range20_trace = mock_trace(&range20, 1);
-    let mut arebytes_trace = mock_trace(&arebytes, 2);
-    let mut carrier_trace = mock_trace(&carrier, 1);
+    let mul_trace = TraceTable::new_main(mul_data, cols::NUM_COLUMNS, 1);
+    let cpu_trace = mock_trace(&cpu, 7);
+    let range_trace = mock_trace(&range, 1);
+    let range20_trace = mock_trace(&range20, 1);
+    let arebytes_trace = mock_trace(&arebytes, 2);
+    let carrier_trace = mock_trace(&carrier, 1);
 
     let mul_air = create_mul_air(&opts);
     let cpu_air = mock(&opts, BusId::Alu, 7, true);
@@ -214,42 +212,14 @@ fn prove_and_verify(rows: &[Vec<FE>], extra_half: Option<u64>) -> bool {
     let range20_air = mock(&opts, BusId::IsB20, 1, false);
     let arebytes_air = mock(&opts, BusId::AreBytes, 2, false);
     let carrier_air = mock(&opts, BusId::IsHalfword, 1, true);
-
-    let pairs: Vec<(
-        &dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>,
-        _,
-        _,
-    )> = vec![
-        (&cpu_air, &mut cpu_trace, &()),
-        (&mul_air, &mut mul_trace, &()),
-        (&range_air, &mut range_trace, &()),
-        (&range20_air, &mut range20_trace, &()),
-        (&arebytes_air, &mut arebytes_trace, &()),
-        (&carrier_air, &mut carrier_trace, &()),
-    ];
-    let proof = multi_prove_ram(
-        pairs,
-        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
-            crate::tables::types::GoldilocksExtension,
-        >::new(&[]),
-    )
-    .unwrap();
-    let airs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> = vec![
-        &cpu_air,
-        &mul_air,
-        &range_air,
-        &range20_air,
-        &arebytes_air,
-        &carrier_air,
-    ];
-    stark::verifier::Verifier::multi_verify(
-        &airs,
-        &proof,
-        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
-            crate::tables::types::GoldilocksExtension,
-        >::new(&[]),
-        &FieldElement::zero(),
-    )
+    verifies(&[
+        MlTable::new(&cpu_air, &cpu_trace),
+        MlTable::new(&mul_air, &mul_trace),
+        MlTable::new(&range_air, &range_trace),
+        MlTable::new(&range20_air, &range20_trace),
+        MlTable::new(&arebytes_air, &arebytes_trace),
+        MlTable::new(&carrier_air, &carrier_trace),
+    ])
 }
 
 /// Positive control: honest `3 * 5 = 15` answering the CPU verifies.

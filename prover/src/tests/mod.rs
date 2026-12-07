@@ -102,6 +102,8 @@ pub mod lt_multiplicity_poc;
 #[cfg(test)]
 pub mod lt_tests;
 #[cfg(test)]
+pub mod ml_harness;
+#[cfg(test)]
 pub mod mul_mu_carrier_poc;
 #[cfg(test)]
 pub mod mul_tests;
