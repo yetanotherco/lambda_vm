@@ -599,7 +599,7 @@ fn pack_pieces(pieces: &[SegPiece], b: &mut LfmBuilder) -> Vec<Felt> {
 }
 
 /// Hash a structured byte string directly with the same cursor-aware packer as transcript segments.
-/// The 22-byte `PROGRAM_ID_TAG` makes following runtime halves straddle boundaries.
+/// A tag of a length that is not a multiple of 4 makes following runtime halves straddle boundaries.
 #[derive(Default)]
 pub struct ByteString {
     pieces: Vec<SegPiece>,

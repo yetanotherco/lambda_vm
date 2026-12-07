@@ -74,8 +74,7 @@ impl RootCells {
         Self::from_cells(b, &cells)
     }
 
-    /// Serialize a root for the byte-stream `program_id` fold. `recursion::program_id_from_digest`
-    /// uses Keccak regardless of the proof hash, so keep the canonical byte encoding on both arms.
+    /// Serialize a root as its canonical byte halves, on both hash arms.
     pub fn byte_halves(&self, _b: &mut LfmBuilder) -> Vec<Felt> {
         self.lanes_flat()
     }

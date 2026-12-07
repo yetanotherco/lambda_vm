@@ -41,8 +41,7 @@ use crate::table_airs::E;
 pub(crate) const DOMAIN_TAG: &[u8] = b"LAMBDAVM_STARK_STATEMENT_V7";
 
 /// Canonical full-ELF identity digest — exactly what [`absorb_statement`] binds
-/// into the transcript. The recursion attestation folds the same digest into
-/// `program_id` (see the `recursion` module), sharing one pass over the ELF.
+/// into the transcript.
 pub(crate) fn elf_digest(elf: &[u8]) -> [u8; 32] {
     let mut h = Keccak256::new();
     h.update(elf);
@@ -89,9 +88,7 @@ pub(crate) fn absorb_statement(
 }
 
 /// [`absorb_statement`] with the ELF digest precomputed. Callers that already
-/// hold the digest reuse it instead of a second full-ELF Keccak pass — the
-/// recursion attestation path shares one digest between the transcript absorb
-/// and the `program_id` fold (a full-ELF hash is expensive in-guest).
+/// hold the digest reuse it instead of a second full-ELF Keccak pass.
 ///
 /// ⛔ **This statement is NOT padded to a field element boundary**, unlike the
 /// three WHIR ones — see [`absorb_statement_padding`]. Its transcript is

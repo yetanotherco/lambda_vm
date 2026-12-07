@@ -1,10 +1,6 @@
-//! Program identity helpers and proof parameter fixtures.
+//! Proof parameter fixtures.
 
-use crypto::hash::platform_keccak::PlatformKeccak256 as Keccak256;
-use digest::Digest;
-
-use crate::statement::elf_digest;
-use crate::{Commitment, ProofOptions};
+use crate::ProofOptions;
 
 /// Proof options for the small LFM fixture (blowup 2, one query).
 pub const MIN_PROOF_OPTIONS: ProofOptions = ProofOptions {
@@ -65,58 +61,3 @@ impl Preset {
     }
 }
 
-/// Domain tag for [`program_id`].
-/// Domain tag for the attestation's program id.
-///
-/// `pub(crate)` so the LFM emitter binds the same literal instead of
-/// duplicating it — the precedent `CONTINUATION_EPOCH_TAG` set in R1e. 22 bytes,
-/// so it is `≡ 2 (mod 4)` and every machine value folded after it is spliced.
-pub(crate) const PROGRAM_ID_TAG: &[u8] = b"LAMBDAVM_PROGRAM_ID_V1";
-
-/// [`program_id`] from a precomputed ELF digest and entry point — the guest
-/// path, sharing one full-ELF Keccak pass with the verify-side statement
-/// absorb (see [`verify_and_attest_blob`]).
-pub fn program_id_from_digest(
-    elf_digest: &[u8; 32],
-    pc_start: u64,
-    decode_commitment: &Commitment,
-    page_commitments: &[(u64, Commitment)],
-) -> [u8; 32] {
-    let mut pages = page_commitments.to_vec();
-    pages.sort_by_key(|(base, _)| *base);
-
-    let mut h = Keccak256::new();
-    h.update(PROGRAM_ID_TAG);
-    h.update(elf_digest);
-    h.update(pc_start.to_le_bytes());
-    h.update(decode_commitment);
-    h.update((pages.len() as u64).to_le_bytes());
-    for (base, c) in &pages {
-        h.update(base.to_le_bytes());
-        h.update(c);
-    }
-    h.finalize().into()
-}
-
-/// Canonical program identity: a fold of the full ELF digest, entry point, and
-/// the supplied DECODE / ELF-data-page roots (folded in ascending `page_base`
-/// order). Folding the roots in makes a supplied-root substitution yield a
-/// different ID than an honest native recomputation.
-///
-/// `decode_commitment` needs no length prefix: [`Commitment`] is a fixed-size
-/// `[u8; COMMITMENT_SIZE]`, so its boundary in the hash input is unambiguous.
-/// Pages are self-delimiting too (count-prefixed, each entry a fixed
-/// `u64` base + fixed-size `Commitment`).
-pub fn program_id(
-    elf_bytes: &[u8],
-    pc_start: u64,
-    decode_commitment: &Commitment,
-    page_commitments: &[(u64, Commitment)],
-) -> [u8; 32] {
-    program_id_from_digest(
-        &elf_digest(elf_bytes),
-        pc_start,
-        decode_commitment,
-        page_commitments,
-    )
-}
