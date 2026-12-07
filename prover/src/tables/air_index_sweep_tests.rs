@@ -387,6 +387,20 @@ fn every_production_air_emits_each_constraint_index_once() {
         "{} constraint-set impls: the source census lost some",
         defined.len()
     );
+    // A set emitted only inside another set's `eval` is reached when that host
+    // is: ECREC's recovery constraints run inside ECREC_W's set, the only AIR
+    // that holds them since the byte ECREC AIR went.
+    const COMPONENTS: &[(&str, &str)] = &[(
+        "tables::ecrec::EcrecConstraints",
+        "tables::ecrec_w::EcrecWordConstraints",
+    )];
+    for (component, host) in COMPONENTS {
+        assert!(
+            visited_sets.contains(*host),
+            "{host}, which emits {component}, was not reached: {visited_sets:#?}"
+        );
+        visited_sets.insert(component.to_string());
+    }
     let missed: Vec<&String> = defined.difference(&visited_sets).collect();
     assert!(
         missed.is_empty(),
