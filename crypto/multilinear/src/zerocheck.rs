@@ -23,7 +23,9 @@ pub struct ZeroCheckProof<F: IsField> {
 ///
 /// `eq(r, point)` is computable by the verifier alone, so the residual claim is
 /// entirely about `C` — [`constraint_evaluation`](Self::constraint_evaluation)
-/// is the value the commitment scheme must confirm.
+/// is the value the commitment scheme must confirm. Dropping it accepts
+/// anything.
+#[must_use]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZeroCheckClaim<F: IsField> {
     /// The zerocheck challenge `r`.

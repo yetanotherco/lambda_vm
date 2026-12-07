@@ -1229,7 +1229,9 @@ where
     let rule = Rule::new(degree + 1, move |v: &[FieldElement<E>]| {
         &v[weight] * combine(&v[..weight])
     });
-    verify_statements::<F, E, T, _, H>(
+    // The column values come back authenticated against the roots; this
+    // entry states no known column to check them against.
+    let _columns = verify_statements::<F, E, T, _, H>(
         proof,
         claim_shape,
         &[rule],
@@ -2291,7 +2293,7 @@ mod tests {
             .map(|_| verifier.sample_field_element())
             .collect();
 
-        verify_statements::<F, F, _, _, KeccakWhir>(
+        let _columns = verify_statements::<F, F, _, _, KeccakWhir>(
             &proof,
             TraceClaim {
                 roots: &roots,

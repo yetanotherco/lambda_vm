@@ -63,6 +63,10 @@ pub struct ReduceProof<E: IsField> {
 }
 
 /// One evaluation claim per committed column, all at the same point.
+///
+/// It binds nothing until each value is checked against its commitment, so
+/// dropping it leaves the shifted reads tied to nothing.
+#[must_use]
 #[derive(Clone, Debug)]
 pub struct ReducedClaim<E: IsField> {
     pub point: Vec<FieldElement<E>>,
@@ -776,7 +780,7 @@ mod tests {
             off_walked >= 9 && on_walked >= 9,
             "the host walk went uncounted: {off_walked} and {on_walked} of 9"
         );
-        verify(
+        let _claim = verify(
             &on,
             &sources,
             &values,
