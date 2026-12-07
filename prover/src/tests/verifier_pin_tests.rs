@@ -3,19 +3,7 @@
 //! the query count every accepted format and statement derives, and BITWISE's
 //! fixed height, which holds that count at the production one.
 
-/// The block's BLAKE3 sponge beside the BLAKE3 trees, as production pairs
-/// them; the crate default is keccak.
-type DefaultTranscript<E> = crypto::fiat_shamir::default_transcript::DefaultTranscript<
-    E,
-    multilinear::whir_hash::WhirTranscriptHash,
->;
-use math::field::element::FieldElement;
-use math::field::goldilocks::GoldilocksField as F;
-use multilinear::mle::Mle;
-use multilinear::whir::Domain;
-use multilinear::whir_chain::{
-    ArgueFormat, ChainConfig, ChainFormat, GrindBits, GroupFold, StackVars, commit, prove, verify,
-};
+use multilinear::whir_chain::{ArgueFormat, GroupFold, StackVars};
 use stark::proof::options::ProofOptions;
 
 use crate::block_whir::{self, BlockFormat, BlockOptions, Deviations, prove_block_whir_with};
@@ -23,8 +11,6 @@ use crate::multilinear_prove::chain_config_under;
 use crate::tables::MaxRowsConfig;
 use crate::test_utils::asm_elf_bytes;
 use crate::zf_format::ZfFormat;
-
-type FE = FieldElement<F>;
 
 /// ★ The query count from the code's own rule, at the default format, by
 /// tallest stack: 229 from 23 variables, 228 from 15 to 22, fewer below. A
