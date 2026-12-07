@@ -1158,6 +1158,62 @@ fn a_statement_over_the_table_maximum_is_refused_before_its_program_loads() {
     assert!(block_whir::check_table_count(block_whir::BLOCK_MAX_TABLES + 1).is_err());
 }
 
+/// ★ The verifier frames only a program and an output an execution can
+/// have, and refuses the others with an error, never a panic: an ELF with an
+/// executable word that does not decode (the frame panicked building DECODE),
+/// an ELF with code at address 0 (the halted state's pc, refused by the
+/// loader), and a public output past the executor's cap; an output at the cap
+/// is framed.
+#[test]
+fn the_frame_refuses_a_program_or_an_output_no_execution_has() {
+    use executor::vm::memory::MAX_PUBLIC_OUTPUT_TOTAL_SIZE;
+    let (statement, _) = statement_at(&words());
+    let elf = crate::test_utils::asm_elf_bytes("all_instructions_64");
+    let opts = ProofOptions::default_test_options();
+    let format = words();
+    let le64 = |at: usize| u64::from_le_bytes(elf[at..at + 8].try_into().expect("8 bytes"));
+    let le32 = |at: usize| u32::from_le_bytes(elf[at..at + 4].try_into().expect("4 bytes"));
+    // The first executable PT_LOAD header with file bytes.
+    let (phoff, phnum) = (le64(32) as usize, elf[56] as usize);
+    let code = (0..phnum)
+        .map(|i| phoff + 56 * i)
+        .find(|&h| le32(h) == 1 && le32(h + 4) & 1 == 1 && le64(h + 32) > 0)
+        .expect("a code segment");
+    let unknown_opcode = 0x7Fu32;
+    assert!(executor::vm::instruction::decoding::Instruction::parse(unknown_opcode).is_err());
+    let mut undecodable = elf.clone();
+    let word = le64(code + 8) as usize;
+    undecodable[word..word + 4].copy_from_slice(&unknown_opcode.to_le_bytes());
+    let mut at_zero = elf.clone();
+    at_zero[code + 16..code + 24].copy_from_slice(&0u64.to_le_bytes());
+    let frame = |program: &[u8], output: Vec<u8>| {
+        let mut stated = statement.clone();
+        stated.public_output = output;
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            block_whir::block_frame(stated.view(), program, &opts, &format).map(|_| ())
+        }))
+    };
+    for (name, program, why) in [
+        ("an undecodable word", &undecodable, "does not decode"),
+        ("code at address 0", &at_zero, "address 0"),
+    ] {
+        let framed = frame(program, Vec::new());
+        assert!(
+            matches!(&framed, Ok(Err(crate::Error::ElfLoad(e))) if e.contains(why)),
+            "{name}: {:?}",
+            framed.map_err(|_| "panicked")
+        );
+    }
+    let cap = MAX_PUBLIC_OUTPUT_TOTAL_SIZE as usize;
+    assert!(matches!(frame(&elf, vec![7; cap]), Ok(Ok(()))));
+    let past = frame(&elf, vec![7; cap + 1]);
+    assert!(
+        matches!(&past, Ok(Err(crate::Error::InvalidTableCounts(e))) if e.contains("executor's cap")),
+        "{:?}",
+        past.map_err(|_| "panicked")
+    );
+}
+
 /// ★ A word statement whose one aligned range lists 2^20 zero pages costs one
 /// AIR a stated page table, never one a page. At runs of 16 pages its 2^16 page
 /// tables put it over the table maximum, refused before anything is built; at

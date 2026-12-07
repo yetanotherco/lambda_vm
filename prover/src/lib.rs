@@ -486,6 +486,10 @@ pub(crate) struct BlockAirInputs {
     cpu_heights: Vec<usize>,
     cpu_start: usize,
     register: RegisterFiles,
+    /// The program's instructions, when decoded up front
+    /// ([`BlockAirInputs::decoded`], the verifier's frame); else
+    /// [`block_airs`] decodes them from the ELF.
+    instructions: Option<Arc<decode::Instructions>>,
 }
 
 impl BlockAirInputs {
@@ -496,6 +500,15 @@ impl BlockAirInputs {
         public_output: &[u8],
     ) -> Result<Self, Error> {
         crate::tables::cpu::validate_heights(&cpu_heights)?;
+        // The executor's cap on the committed bytes: a longer output has no
+        // execution, so no statement may claim one.
+        if public_output.len() as u64 > executor::vm::memory::MAX_PUBLIC_OUTPUT_TOTAL_SIZE {
+            return Err(Error::InvalidTableCounts(format!(
+                "the public output is {} bytes, past the executor's cap of {}",
+                public_output.len(),
+                executor::vm::memory::MAX_PUBLIC_OUTPUT_TOTAL_SIZE
+            )));
+        }
         let committed = u32::try_from(public_output.len()).map_err(|_| {
             Error::InvalidTableCounts("the public output exceeds u32 range".to_string())
         })?;
@@ -503,7 +516,19 @@ impl BlockAirInputs {
             cpu_heights,
             cpu_start: 0,
             register: RegisterFiles::halted(program.entry_point, committed),
+            instructions: None,
         })
+    }
+
+    /// These inputs with `program`'s instructions decoded now: an executable
+    /// word that does not decode is an error here, where [`block_airs`] would
+    /// panic. The verifier frames a statement this way; the prover's ELF has
+    /// run in the executor, which refuses such a word before any trace.
+    pub(crate) fn decoded(mut self, program: &Elf) -> Result<Self, Error> {
+        let instructions = decode::instructions_from_elf(program)
+            .map_err(|e| Error::ElfLoad(format!("an executable word does not decode: {e}")))?;
+        self.instructions = Some(Arc::new(instructions));
+        Ok(self)
     }
 }
 
@@ -522,6 +547,7 @@ pub(crate) fn block_airs(
 ) -> VmAirs {
     let mut airs = VmAirs::new_at(
         program,
+        inputs.instructions.clone(),
         opts,
         false,
         table_counts,
@@ -837,6 +863,7 @@ impl VmAirs {
     ) -> Self {
         Self::new_at(
             elf,
+            None,
             proof_options,
             minimal_bitwise,
             table_counts,
@@ -851,6 +878,7 @@ impl VmAirs {
     #[allow(clippy::too_many_arguments)]
     fn new_at(
         elf: &Elf,
+        instructions: Option<Arc<decode::Instructions>>,
         proof_options: &ProofOptions,
         minimal_bitwise: bool,
         table_counts: &TableCounts,
@@ -926,10 +954,14 @@ impl VmAirs {
             .collect();
         let decode: VmAir = {
             // The instruction map, decoded once here rather than on every call:
-            // only the multilinear verifier asks, but it asks per proof.
-            let instructions = Arc::new(
-                decode::instructions_from_elf(elf).expect("the ELF decodes into instructions"),
-            );
+            // only the multilinear verifier asks, but it asks per proof. The
+            // verifier hands it in decoded ([`BlockAirInputs::decoded`]), so an
+            // undecodable word is its error, never this panic.
+            let instructions = instructions.unwrap_or_else(|| {
+                Arc::new(
+                    decode::instructions_from_elf(elf).expect("the ELF decodes into instructions"),
+                )
+            });
             // Deferred: the commitment is an LDE and a Merkle tree over the
             // program's whole instruction table, and only the univariate path
             // compares it — the multilinear one checks the columns instead.

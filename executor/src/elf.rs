@@ -275,6 +275,10 @@ pub enum ElfError {
     InvalidProgram,
     #[error("PT_LOAD segments ask for more than {MAX_LOADED_BYTES} bytes of memory in all")]
     SegmentsTooLarge,
+    #[error("An executable segment holds address 0, the halted state's pc")]
+    ExecutableSegmentAtZero,
+    #[error("Two PT_LOAD segments overlap")]
+    OverlappingSegments,
 }
 
 impl Elf {
@@ -373,15 +377,32 @@ impl Elf {
                 values.push(word);
             }
             if !values.is_empty() {
+                let is_executable = (program_header.p_flags & PF_X) != 0;
+                // pc 0 is the executor's halted state and has no rule in the
+                // AIR: no instruction may sit there, so a jump to 0 has no
+                // DECODE row. A segment's span cannot wrap (checked above), so
+                // it holds address 0 exactly when it starts there.
+                if is_executable && program_header.p_vaddr == 0 {
+                    return Err(ElfError::ExecutableSegmentAtZero);
+                }
                 segments.push(Segment {
                     base_addr: program_header.p_vaddr,
                     values,
-                    is_executable: (program_header.p_flags & PF_X) != 0,
+                    is_executable,
                 });
             }
         }
         // Sort segments by base address for efficient binary search
         segments.sort_by_key(|s| s.base_addr);
+        // Disjoint segments: the executor binary-searches them as disjoint and
+        // DECODE keeps the later segment's word, so an overlap would give the
+        // two different programs. Each segment ends below the private-input
+        // region plus a word (checked above), so the end does not overflow.
+        if segments.windows(2).any(|pair| {
+            pair[0].base_addr + WORD_SIZE * pair[0].values.len() as u64 > pair[1].base_addr
+        }) {
+            return Err(ElfError::OverlappingSegments);
+        }
         Ok(Self {
             entry_point,
             data: segments,
@@ -823,6 +844,74 @@ mod tests {
         let mut elf = minimal_elf_with_segment(0x10000, 4);
         elf[24..32].copy_from_slice(&0u64.to_le_bytes());
         assert!(Elf::load(&elf).is_err());
+    }
+
+    /// An ELF of BSS segments `(p_vaddr, p_memsz, executable)`.
+    fn elf_with_segments_at(segments: &[(u64, u64, bool)]) -> Vec<u8> {
+        let mut buf = minimal_elf_with_segment(0x10000, 4);
+        buf.truncate(EXECUTABLE_HEADER_SIZE);
+        buf[56..58].copy_from_slice(&(segments.len() as u16).to_le_bytes()); // e_phnum
+        for &(vaddr, memsz, executable) in segments {
+            let mut ph = vec![0u8; PROGRAM_HEADER_SIZE];
+            ph[0..4].copy_from_slice(&PT_LOAD.to_le_bytes());
+            ph[4..8].copy_from_slice(&(if executable { PF_X } else { 0 }).to_le_bytes());
+            ph[16..24].copy_from_slice(&vaddr.to_le_bytes());
+            ph[40..48].copy_from_slice(&memsz.to_le_bytes());
+            buf.extend_from_slice(&ph);
+        }
+        buf
+    }
+
+    /// ★ pc 0 is the halted state, with no rule in the AIR: an executable
+    /// segment holding address 0 is refused (the executor and the verifier
+    /// load through here), so no jump to 0 finds an instruction. Data at 0
+    /// is no pc and loads.
+    #[test]
+    fn an_executable_segment_at_address_zero_is_refused() {
+        assert!(matches!(
+            Elf::load(&elf_with_segments_at(&[(0, 8, true)])),
+            Err(ElfError::ExecutableSegmentAtZero)
+        ));
+        assert!(Elf::load(&elf_with_segments_at(&[(0, 8, false)])).is_ok());
+        assert!(Elf::load(&elf_with_segments_at(&[(4, 8, true)])).is_ok());
+    }
+
+    /// ★ Overlapping segments are refused, whatever their flags: the
+    /// executor binary-searches the segments as disjoint and DECODE keeps
+    /// the later one's word. Adjacent segments load, and so does a segment
+    /// whose last word is partly past its size.
+    #[test]
+    fn overlapping_segments_are_refused() {
+        for (name, segments) in [
+            ("one word shared", [(0x10000, 8, true), (0x10004, 8, true)]),
+            ("data over code", [(0x10000, 16, true), (0x10008, 4, false)]),
+            ("same base", [(0x10000, 4, false), (0x10000, 4, false)]),
+            (
+                "a rounded-up word",
+                [(0x10000, 5, true), (0x10004, 4, true)],
+            ),
+        ] {
+            assert!(
+                matches!(
+                    Elf::load(&elf_with_segments_at(&segments)),
+                    Err(ElfError::OverlappingSegments)
+                ),
+                "{name}"
+            );
+        }
+        let adjacent = Elf::load(&elf_with_segments_at(&[
+            (0x10008, 8, false),
+            (0x10000, 5, true),
+        ]))
+        .expect("adjacent segments");
+        assert_eq!(
+            adjacent
+                .data
+                .iter()
+                .map(|s| s.base_addr)
+                .collect::<Vec<_>>(),
+            vec![0x10000, 0x10008]
+        );
     }
 
     #[test]

@@ -147,7 +147,8 @@ pub(crate) fn block_frame_laps(
         &program,
         cpu_heights,
         statement.public_output,
-    )?;
+    )?
+    .decoded(&program)?;
     // The page tables are built straight from the list.
     let mut airs = block_airs(
         &program,

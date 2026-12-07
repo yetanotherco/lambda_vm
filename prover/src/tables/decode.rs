@@ -515,7 +515,10 @@ pub fn lazy_commitment(
 /// the DECODE commitment from the program. Prover and verifier both build
 /// DECODE from this map. A trap word is left out: it has no DECODE row
 /// ([`rows_of`]), so a run that steps through it has no proof.
-pub fn instructions_from_elf(elf: &Elf) -> Result<U64HashMap<Instruction>, InstructionError> {
+/// A program's instructions by pc: [`instructions_from_elf`]'s map.
+pub type Instructions = U64HashMap<Instruction>;
+
+pub fn instructions_from_elf(elf: &Elf) -> Result<Instructions, InstructionError> {
     let mut map = U64HashMap::default();
     for seg in elf.data.iter().filter(|s| s.is_executable) {
         #[cfg(test)]
