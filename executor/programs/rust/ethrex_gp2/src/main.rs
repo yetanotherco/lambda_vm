@@ -50,7 +50,9 @@ pub fn main() {
     let request = &input.new_payload_request;
     let payload = &request.execution_payload;
     assert!(payload.timestamp >= MAINNET_BPO2_TIME);
-    core::hint::black_box(gp2_ssz::new_payload_request_root(request, &crypto));
+    // GP2's entry also merkleizes the request (its SSZ hash-tree root, the 43-byte
+    // result's first field); the 192-byte statement does not carry it, so it is not
+    // computed. Every validation step below is unaffected by it.
 
     let check = |ok: bool, stage: Stage| assert!(ok, "block failed validation at {stage:?}");
     let chain = header::validate_headers(&input.witness.headers, &crypto);
