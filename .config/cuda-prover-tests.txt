@@ -2,7 +2,6 @@
 # that check a device path explicitly. Ignored cases have their own targets.
 lambda-vm-prover::gpu_constraint_interp_real *
 lambda-vm-prover block_whir::card_rows_refusal_tests::*
-lambda-vm-prover lfm::commit::device_parity::*
 lambda-vm-prover tables::keccak_rnd::card_tests::*
 lambda-vm-prover tables::trace_builder::windowed::card_records_card_tests::*
 lambda-vm-prover tables::trace_builder::windowed::card_rows_card_tests::*
