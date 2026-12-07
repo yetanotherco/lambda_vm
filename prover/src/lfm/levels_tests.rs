@@ -1686,18 +1686,23 @@ fn the_blake3_driver_with_stacks_and_commits_by_card_preserves_the_chain() {
     for level in &on.times.stamps {
         assert!(level.groups.iter().all(|g| g.commit_card == g.card));
     }
+    // Commits by card reach the second card.
+    assert!(
+        on.times
+            .stamps
+            .iter()
+            .flat_map(|s| &s.groups)
+            .any(|g| g.commit_card == 1)
+    );
+    // The driver's chain is bound to the block: level 1's columns are
+    // digested and the last level's evaluated, so no level commits a
+    // prepared stack and stacks by card have nothing to place. Pinned, so a
+    // level that carries a stack again re-opens this test's stack arm.
     assert!(
         on.levels
             .iter()
-            .zip(&on.times.stamps)
-            .any(|(level, stamps)| {
-                level
-                    .build
-                    .artifacts
-                    .stacks
-                    .iter()
-                    .any(|s| stamps.groups[s.group].commit_card == 1)
-            })
+            .all(|level| level.build.artifacts.stacks.is_empty()),
+        "a level of the bound chain carries a prepared stack"
     );
     assert!(
         off.times
