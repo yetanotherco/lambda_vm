@@ -1199,8 +1199,8 @@ fn cmd_execute(
         );
 
         let (generator, result) = result;
-        let total_cycles = match result {
-            Ok(total_cycles) => total_cycles,
+        let run = match result {
+            Ok(run) => run,
             Err(e) => {
                 eprintln!("Execution failed: {:?}", e);
                 // Best-effort: persist whatever the generator accumulated
@@ -1226,8 +1226,14 @@ fn cmd_execute(
             output_path,
             generator.total_instructions()
         );
+        // As the plain run: the proof of a run reads x10 = 0 at the halt
+        // call, so a run that exits with any other code is no success.
+        if let Some(exit_code) = run.exit_code.filter(|&code| code != 0) {
+            eprintln!("The program halted with exit code {exit_code}");
+            return ExitCode::FAILURE;
+        }
 
-        total_cycles
+        run.cycles
     } else {
         let mut executor = match Executor::new(&program, private_inputs) {
             Ok(e) => e,

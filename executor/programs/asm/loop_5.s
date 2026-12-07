@@ -4,11 +4,12 @@
 main:
 	addi    a3,zero,5
 	addi    a2,zero,0
-	bne     a2, a3, 12
-	li	a0, 0
-	j	.Lexit			# to the halt call (a return to pc 0 is an error)
+	bne     a2, a3, 16
+	addi    a4,zero,5
+	beq     a2, a4, .Lexit		# the loop ran five times
+	unimp				# a wrong path traps: the run fails
 	addi    a2,a2,1
-	jal     zero,-16
+	jal     zero,-20
 .Lexit:
 	li	a0, 0
 	li	a7, 93

@@ -14,8 +14,17 @@ pub const PRIVATE_INPUT_START: usize = 0xFF000000;
 /// come from a malformed or forged prefix. The reader clamps to this cap so a
 /// bogus length can never make the guest fabricate an arbitrarily long slice.
 /// Must match `executor::vm::memory::MAX_PRIVATE_INPUT_SIZE`.
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", test))]
 const MAX_PRIVATE_INPUT_SIZE: usize = 512 * 1024 * 1024;
+
+/// The private input's length from its prover-written prefix, clamped to
+/// [`MAX_PRIVATE_INPUT_SIZE`]. Every reader of the region takes its length
+/// here ([`get_private_input_slice`], `ef_io::read_input`), so none hands the
+/// guest a length no honest host can write.
+#[cfg(any(target_arch = "riscv64", test))]
+pub(crate) fn private_input_len(prefix: u32) -> usize {
+    (prefix as usize).min(MAX_PRIVATE_INPUT_SIZE)
+}
 
 #[cfg(target_arch = "riscv64")]
 pub enum SyscallNumbers {
@@ -131,7 +140,7 @@ pub fn get_private_input_slice() -> &'static [u8] {
     let len_ptr = PRIVATE_INPUT_START as *const u32;
     // Bound the slice by the host's input limit. The prover-written length
     // prefix may claim more bytes than the reserved region can hold.
-    let len = (unsafe { core::ptr::read_volatile(len_ptr) } as usize).min(MAX_PRIVATE_INPUT_SIZE);
+    let len = private_input_len(unsafe { core::ptr::read_volatile(len_ptr) });
     let data_ptr = (PRIVATE_INPUT_START + 4) as *const u8;
     unsafe { core::slice::from_raw_parts(data_ptr, len) }
 }
@@ -305,6 +314,24 @@ pub unsafe extern "C" fn sys_argc() -> usize {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sys_argv(_buf: *mut u32, _buf_nwords: usize, _arg_idx: usize) -> usize {
     panic!("sys_argv is not supported: command-line arguments are not available in Lambda VM");
+}
+
+#[cfg(test)]
+mod private_input_len_tests {
+    use super::{MAX_PRIVATE_INPUT_SIZE, private_input_len};
+
+    /// A prefix at or below the host's cap is taken as written; one above
+    /// it (only a forged prefix can be) is clamped to the cap.
+    #[test]
+    fn a_prefix_above_the_cap_is_clamped() {
+        assert_eq!(MAX_PRIVATE_INPUT_SIZE, 512 * 1024 * 1024);
+        for prefix in [0u32, 1, 4096, (512 << 20) - 1, 512 << 20] {
+            assert_eq!(private_input_len(prefix), prefix as usize);
+        }
+        for prefix in [(512 << 20) + 1, 1 << 31, u32::MAX] {
+            assert_eq!(private_input_len(prefix), MAX_PRIVATE_INPUT_SIZE);
+        }
+    }
 }
 
 #[cfg(test)]

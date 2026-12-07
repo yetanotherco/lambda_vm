@@ -932,3 +932,33 @@ fn test_run_with_flamegraph_returns_generator_on_drive_loop_fault() {
     assert!(result.is_err());
     assert_eq!(generator.total_instructions(), 0);
 }
+
+// ============================================================================
+// run_with_flamegraph: the exit code
+// ============================================================================
+
+/// A run that halts reports its exit code (`a0` at the halt call), so the
+/// CLI's `execute --flamegraph` can refuse a nonzero one as the plain run
+/// does; a run stopped by the cycle budget reports none.
+#[test]
+fn test_run_with_flamegraph_reports_the_exit_code() {
+    let run = |name: &str, budget: Option<u64>| {
+        let elf_bytes = std::fs::read(format!("./program_artifacts/asm/{name}.elf")).unwrap();
+        let program = executor::elf::Elf::load(&elf_bytes).unwrap();
+        let (_, result) = executor::flamegraph::run_with_flamegraph(
+            &elf_bytes,
+            &program,
+            vec![],
+            budget,
+            |_, _| {},
+        );
+        result.expect("the run")
+    };
+    assert_eq!(run("basic_program", None).exit_code, Some(0));
+    assert_eq!(run("halt_exit_one", None).exit_code, Some(1));
+    let stopped = run("loop_5", Some(1));
+    assert_eq!(
+        stopped.exit_code, None,
+        "stopped by the budget: no exit code"
+    );
+}

@@ -6,8 +6,7 @@
 main:
 	jal     a2, 4
 	jalr    zero, -12(a2)
-	j	.Lexit			# to the halt call (a return to pc 0 is an error)
-	addi    a0, zero, 1
+	unimp				# a wrong path traps: the run fails
 .Lexit:
 	li	a0, 0
 	li	a7, 93
