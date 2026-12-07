@@ -31,7 +31,7 @@ const PREFIX: [u8; 8] = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xed];
 
 /// Checks if the bit-string `Hash(Hash(prefix || seed || grinding_factor) || nonce)`
 /// has at least `grinding_factor` zeros to the left.
-/// `prefix` is the bit-string `0x123456789abcded`
+/// `prefix` is the bit-string `0x0123456789abcded`
 ///
 /// # Parameters
 ///
@@ -97,7 +97,7 @@ pub fn deterministic() -> bool {
 /// The nonce generated is such that:
 /// Hash(Hash(prefix || seed || grinding_factor) || nonce) has at least `grinding_factor` zeros
 /// to the left.
-/// `prefix` is the bit-string `0x123456789abcded`
+/// `prefix` is the bit-string `0x0123456789abcded`
 ///
 /// Which valid nonce comes back is NOT a contract — see [`deterministic`] for
 /// the one case where it is, and for why that matters to a byte gate.
@@ -488,7 +488,7 @@ fn an_out_of_range_grind_factor_validates_no_nonce() {
 
 /// Returns the bit-string constructed as
 /// Hash(prefix || seed || grinding_factor)
-/// `prefix` is the bit-string `0x123456789abcded`
+/// `prefix` is the bit-string `0x0123456789abcded`
 fn get_inner_hash<D>(seed: &[u8; 32], grinding_factor: u8) -> [u8; 32]
 where
     D: Digest + OutputSizeUser<OutputSize = U32> + 'static,

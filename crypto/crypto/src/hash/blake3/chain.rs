@@ -339,9 +339,9 @@ impl FixedOutputReset for Blake3Chain {
 /// ★ [`Blake3Chain`] pinned at **7 rounds** — standard BLAKE3 — whatever the
 /// build's `blake3-6round` feature says.
 ///
-/// The crate-global [`BLAKE3_ROUNDS`] is 6 in a default build: it is the round
-/// count of the STARK pipeline's commitments and of the `LFM_BLAKE3` chip, and
-/// it rests on the unratified assumption A6R. A configuration that must be
+/// The crate-global [`BLAKE3_ROUNDS`] is 7 in a default build and 6 only under
+/// the `blake3-6round` feature, which the proof system refuses at compile time
+/// (`stark/src/config.rs`). A configuration that must be
 /// standard BLAKE3 in every build (the WHIR base proof's BLAKE3 arm,
 /// `multilinear::whir_hash::Blake3Whir`) names this type instead, so no feature
 /// can move its rounds: `Digest::new` here is `Blake3Chain::with_rounds(7)`,

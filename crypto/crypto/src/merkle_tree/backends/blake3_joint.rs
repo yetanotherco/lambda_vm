@@ -1,6 +1,5 @@
 //! The joint leaf of a 7-round BLAKE3 round-0 tree: one leaf over every
-//! polynomial of a grouped run at one fold block, the BLAKE3 twin of
-//! [`super::p1::joint_leaf`].
+//! polynomial of a grouped run at one fold block.
 //!
 //! # The bytes
 //!

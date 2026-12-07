@@ -1,7 +1,6 @@
 pub mod blake3_std_tests;
 pub mod blake3_transcript_tests;
 pub mod default_transcript_tests;
-pub mod field_element_tests;
 pub mod field_element_vector_tests;
 pub mod grinding_determinism_tests;
 pub mod hash_metrics_tests;

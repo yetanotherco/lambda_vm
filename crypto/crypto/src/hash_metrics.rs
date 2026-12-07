@@ -198,7 +198,7 @@ mod imp {
     /// A Merkle parent (auth-path) compression. Subset of [`count_merkle`];
     /// same keccak-only guard. Every parent must ALSO call [`count_merkle`] so
     /// `merkle_nodes ⊆ merkle` — on the byte path that is the backend's job (see
-    /// `merkle_tree::backends::field_element`), on the algebraic path
+    /// `merkle_tree::backends::field_element_vector`), on the algebraic path
     /// [`count_merkle_node_direct`] does both itself.
     #[inline(always)]
     pub fn count_merkle_node<D: 'static>() {
