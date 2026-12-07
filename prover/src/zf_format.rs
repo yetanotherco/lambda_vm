@@ -751,9 +751,9 @@ impl ZfFormat {
             // `whir_trees`): only its groups' chains are grouped.
             round0: Round0Trees::Each,
             final_poly: multilinear::whir_chain::FinalPoly::Off,
-            // The BLAKE3 base's alone (`BlockFormat::chain_config` stamps its
-            // round form): every other chain opens its successors.
-            rounds: multilinear::whir_chain::RoundForm::Fri,
+            // Stamped by the config (`ChainConfig::with_security_folds`,
+            // `BlockFormat::chain_config`), which knows the chain heights.
+            rounds: multilinear::whir_chain::RoundForm::Unset,
         }
     }
 
@@ -770,7 +770,11 @@ impl ZfFormat {
 
     /// Stamp this format's WHIR fields onto `config`.
     pub fn apply_to_chain(&self, config: &mut ChainConfig) {
-        config.format = self.chain_format();
+        // The round form is the config's: stamped for its heights.
+        config.format = multilinear::whir_chain::ChainFormat {
+            rounds: config.format.rounds,
+            ..self.chain_format()
+        };
     }
 
     /// `config` with this format's WHIR fields.
@@ -1892,6 +1896,14 @@ mod tests {
     #[cfg(not(feature = "test-security"))]
     #[test]
     fn the_grind_opt_out_is_the_production_config_before_p2() {
+        // The round form is stamped per tallest stack: compared apart.
+        let unstamped = |c: ChainConfig| ChainConfig {
+            format: ChainFormat {
+                rounds: multilinear::whir_chain::RoundForm::Unset,
+                ..c.format
+            },
+            ..c
+        };
         let before_p2 = ChainConfig {
             log_blowup: 2,
             log_folding: 4,
@@ -1911,7 +1923,7 @@ mod tests {
                 leaves: multilinear::whir_chain::LeafOrder::Natural,
                 round0: multilinear::whir_chain::Round0Trees::Each,
                 final_poly: multilinear::whir_chain::FinalPoly::Off,
-                rounds: multilinear::whir_chain::RoundForm::Fri,
+                rounds: multilinear::whir_chain::RoundForm::Unset,
             },
         };
         let opt_out = parse(&[
@@ -1926,12 +1938,17 @@ mod tests {
             &[(64, 21), (1480, 16), (8, 20)][..],
         ] {
             assert_eq!(
-                crate::multilinear_prove::chain_config_under(&opt_out, shapes),
+                unstamped(crate::multilinear_prove::chain_config_under(
+                    &opt_out, shapes
+                )),
                 before_p2,
                 "{shapes:?}"
             );
             assert_eq!(
-                crate::multilinear_prove::chain_config_under(&ZfFormat::DEFAULT, shapes),
+                unstamped(crate::multilinear_prove::chain_config_under(
+                    &ZfFormat::DEFAULT,
+                    shapes
+                )),
                 ChainConfig {
                     log_blowup: PRODUCTION_WHIR_LOG_BLOWUP,
                     num_queries: 229,

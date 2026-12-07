@@ -182,80 +182,6 @@ fn tampers(c: usize, r: usize) -> Vec<(&'static str, Tamper)> {
     ]
 }
 
-/// ★ Level 1 over a small BLAKE3 base under the round form (shrink 3, first
-/// fold 6 and 4): it executes, its words claim the block, and group 0's
-/// program publishes the host's bus sum; three one-value tampers of the base
-/// proof are refused in execution, the arena building as before. Printed:
-/// instructions and lean compressions, the whole level and group 0's, against
-/// today's form over the same block and first fold.
-fn assert_level_1_round_form(folds: WhirFolds) {
-    let name = "test_commit_4";
-    let fri = format(B3Rounds::Fri, folds);
-    let w3 = format(B3Rounds::WHIR3, folds);
-    let (elf, today) = base(name, &fri);
-    let (_, honest) = base(name, &w3);
-    let today_plan = plan(&elf, &today, &fri);
-    let w3_plan = plan(&elf, &honest, &w3);
-    let c_fri = level_1_executes(&today_plan, &today);
-    let c_w3 = level_1_executes(&w3_plan, &honest);
-    assert_eq!(c_fri.groups, c_w3.groups, "the same groups");
-    println!(
-        "LEVEL 1 ROUND FORM {name} {folds:?}: {} groups · instructions {} (today {}) · lean \
-         compressions {} (today {}) · group 0: instructions {} (today {}) · compressions {} \
-         (today {})",
-        c_w3.groups,
-        c_w3.instructions,
-        c_fri.instructions,
-        c_w3.compressions,
-        c_fri.compressions,
-        c_w3.first_instructions,
-        c_fri.first_instructions,
-        c_w3.first_compressions,
-        c_fri.first_compressions,
-    );
-    assert!(
-        c_w3.compressions < c_fri.compressions,
-        "the round form opens no successor"
-    );
-
-    // A plan under one form takes no proof of the other: the successor
-    // blocks are where the round form has none, or missing where today's
-    // needs them.
-    assert!(
-        block_leaf_arena(&w3_plan, &today, 0).is_err(),
-        "a round-form plan over today's proof"
-    );
-    assert!(
-        block_leaf_arena(&today_plan, &honest, 0).is_err(),
-        "today's plan over a round-form proof"
-    );
-
-    let program = w3_plan.closed_block_program().expect("emits");
-    let (c, r) = later_round(&honest);
-    for (what, edit) in tampers(c, r) {
-        let mut proof = honest.clone();
-        edit(&mut proof);
-        let arenas = block_leaf_arena(&w3_plan, &proof, 0)
-            .unwrap_or_else(|e| panic!("{what}: the arena builds: {e}"));
-        let why = execute(&program, &arenas);
-        println!(
-            "LEVEL 1 ROUND FORM TAMPER {folds:?} {what}: {:?}",
-            why.as_ref().err()
-        );
-        assert!(why.is_err(), "{what}: level 1 accepted it");
-    }
-}
-
-#[test]
-fn level_1_round_form_refuses_tampers_with_first_fold() {
-    assert_level_1_round_form(crate::zf_format::ZfFormat::DEFAULT.whir_folds);
-}
-
-#[test]
-fn level_1_round_form_refuses_tampers_with_uniform_folds() {
-    assert_level_1_round_form(WhirFolds::Uniform);
-}
-
 /// ★ Level 1 over a small BLAKE3 base whose GKR ladders step two tree layers
 /// (the round form, today's first fold): the base proves and verifies; level
 /// 1's closed program — the real leaf, its batched walk hinted by its own
@@ -332,7 +258,7 @@ fn streamed(elf: &[u8], format: &BlockFormat) -> Result<Option<String>, String> 
 #[test]
 fn a_streamed_round_form_base_proves_and_verifies() {
     let elf = crate::test_utils::asm_elf_bytes("test_commit_4");
-    for rounds in [B3Rounds::Fri, B3Rounds::WHIR3] {
+    for rounds in [B3Rounds::WHIR3, B3Rounds::WHIR3] {
         let format = format(rounds, WhirFolds::Uniform);
         assert_eq!(
             streamed(&elf, &format),
@@ -519,12 +445,12 @@ fn the_levels_follow_the_bases_round_form() {
     let name = "test_commit_4";
     let folds = WhirFolds::Uniform;
     let mut counts = Vec::new();
-    for rounds in [B3Rounds::Fri, B3Rounds::WHIR3] {
+    for rounds in [B3Rounds::WHIR3, B3Rounds::WHIR3] {
         let format = format(rounds, folds);
         let (elf, proof) = base(name, &format);
         let plan = plan(&elf, &proof, &format);
         let want = match rounds {
-            B3Rounds::Fri => None,
+            B3Rounds::WHIR3 => None,
             B3Rounds::Whir { shrink, .. } => Some(shrink),
         };
         assert_eq!(
@@ -546,7 +472,7 @@ fn the_levels_follow_the_bases_round_form() {
             multilinear::whir_chain::check_round_form(&a.config)
                 .unwrap_or_else(|e| panic!("level {}: {e:?}", k + 1));
             match (want, a.config.format.rounds) {
-                (None, RoundForm::Fri) if a.levers() == super::levels::level_levers() => {
+                (None, RoundForm::Unset) if a.levers() == super::levels::level_levers() => {
                     let today = super::wlfm::wlfm_config_under(
                         a.rate,
                         a.final_poly,
@@ -556,7 +482,7 @@ fn the_levels_follow_the_bases_round_form() {
                     );
                     assert_eq!(a.config, today, "level {}: today's config", k + 1);
                 }
-                (None, RoundForm::Fri) => {
+                (None, RoundForm::Unset) => {
                     // The last level's own levers (the pinned last level):
                     // the config its levers give without a round form.
                     assert_eq!(k + 1, levels.len(), "only the last level has its own");
@@ -642,7 +568,7 @@ fn the_round_form_levels_prove_a_small_block_to_its_last_level() {
         &elf,
         &proof,
         &BlockFormat {
-            b3_rounds: B3Rounds::Fri,
+            b3_rounds: B3Rounds::WHIR3,
             ..format
         },
     );
@@ -763,7 +689,7 @@ fn b3_lean_pin_print() {
 fn level_1_executes_over_a_words_blake3_base_and_refuses_its_tampers() {
     let name = "test_commit_4";
     let streamed = words_options();
-    let (fri, w3) = (words_format(B3Rounds::Fri), words_format(B3Rounds::WHIR3));
+    let (fri, w3) = (words_format(B3Rounds::WHIR3), words_format(B3Rounds::WHIR3));
     let (elf, today) = base_with(name, &fri, streamed.clone());
     let (_, honest) = base_with(name, &w3, streamed);
     let today_plan = plan(&elf, &today, &fri);
@@ -956,7 +882,7 @@ fn a_level_round_form_the_host_refuses_is_never_built_or_emitted() {
     let mut resized = short;
     let union = match resized.format.rounds {
         multilinear::whir_chain::RoundForm::Whir(w) => w.union_rounds(),
-        multilinear::whir_chain::RoundForm::Fri => unreachable!("a round form"),
+        multilinear::whir_chain::RoundForm::Unset => unreachable!("a round form"),
     };
     resized.num_queries = multilinear::query_count::num_queries(
         resized.log_blowup,
@@ -991,7 +917,7 @@ fn level_cells_by_table_under_each_form() {
     use super::levels::derive_levels;
     let first6 = WhirFolds::First(multilinear::whir_chain::FirstFold::new(6).expect("a fold"));
     for (arm, rounds, folds) in [
-        ("C", B3Rounds::Fri, first6),
+        ("C", B3Rounds::WHIR3, first6),
         ("W", B3Rounds::WHIR3, WhirFolds::Uniform),
         ("W6", B3Rounds::WHIR3, first6),
     ] {

@@ -2501,7 +2501,7 @@ fn a_join_with_either_format_pin_changed_is_refused() {
     verdict(&new).expect("the join verifies under the range format");
     {
         let format = BlockFormat {
-            b3_rounds: crate::block_whir::B3Rounds::Fri,
+            b3_rounds: crate::block_whir::B3Rounds::WHIR3,
             ..new
         };
         assert!(verdict(&format).is_err(), "accepted under {format:?}");

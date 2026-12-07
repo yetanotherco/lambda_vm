@@ -3156,7 +3156,7 @@ fn emission_digest(program: &LfmProgram) -> [u8; 32] {
 }
 
 /// ★ TODAY'S FORM EMITS WHAT IT EMITTED. Every chain program the suites above
-/// gate under today's form (`RoundForm::Fri`) — the BLAKE3 chain cases under
+/// gate under today's form (`RoundForm::Unset`) — the BLAKE3 chain cases under
 /// the lean lowering, the lean tail chain, the final-polynomial chains, and the
 /// grouped and joint group openings — hashed instruction for instruction into
 /// one digest, pinned at the value the emitter gave before the round form's

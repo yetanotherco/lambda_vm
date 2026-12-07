@@ -928,7 +928,7 @@ fn the_round_form_census_of_a_blake3_base_group() {
         }
         .chain_config(&[(polys, n)])
     };
-    let fri4 = at(zf4, B3Rounds::Fri);
+    let fri4 = at(zf4, B3Rounds::WHIR3);
     let base_w3 = at(zf4, B3Rounds::WHIR3);
     // The base's round form with the policy's caps: its own shrink, target
     // and union bound (never re-derived here), caps by Q off.

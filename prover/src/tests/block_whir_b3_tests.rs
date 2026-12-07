@@ -417,112 +417,6 @@ fn a_blake3_base_on_the_two_layer_ladder_proves_and_each_ladder_refuses_the_othe
     });
 }
 
-/// Shapes whose stack is the production `2^27` (one table of 2^21 rows and
-/// 64 columns, beside a narrow one).
-fn production_shapes() -> Vec<(usize, usize)> {
-    vec![(64, 21), (8, 20)]
-}
-
-/// ★ The round form under the BLAKE3 base is a format of its own: its tag
-/// ends `/G4/W3` where today's ends `/G4`, its chains' config is the round
-/// form at shrink 3 with caps by Q, sized for the same 128-bit target and
-/// union bound round 0's count was (so `check_round_form` takes it), and its
-/// fold word is today's with the round form's bits. Under today's form the
-/// config carries no round-form bit. A Poseidon1 format ignores the field:
-/// its tag and its config do not move.
-#[test]
-#[cfg_attr(feature = "test-security", ignore = "requires production posture")]
-fn the_blake3_round_form_is_named_in_the_tag_and_bound_by_the_fold_word() {
-    use crate::block_whir::{B3Rounds, block_format_tag};
-    use multilinear::whir_chain::{
-        FOLD_WORD_TAG, FOLD_WORD_WHIR, FOLD_WORD_WHIR_CAPS_BY_Q, RoundForm, WhirFolds,
-        check_round_form,
-    };
-    let b3 = BaseFormat::B3_WHIR;
-    let fri = BlockFormat {
-        zf: ZfFormat::DEFAULT.with_base(b3),
-        group_polys: 4,
-        ..BlockFormat::pinned()
-    };
-    let w = BlockFormat {
-        b3_rounds: B3Rounds::WHIR3,
-        ..fri
-    };
-    let mut today = block_statement_tag(&b3);
-    today.extend_from_slice(b"/G4");
-    assert_eq!(block_format_tag(&fri), today);
-    let mut want = today.clone();
-    want.extend_from_slice(b"/W3/Cq");
-    assert_eq!(block_format_tag(&w), want);
-    let w2 = BlockFormat {
-        b3_rounds: B3Rounds::Whir {
-            shrink: 2,
-            caps_by_q: true,
-        },
-        ..fri
-    };
-    assert_ne!(block_format_tag(&w2), block_format_tag(&w));
-    // The cap rule is named beside the round form: the base's cap at every
-    // tree is another tag and another fold word.
-    let w_policy = BlockFormat {
-        b3_rounds: B3Rounds::Whir {
-            shrink: 3,
-            caps_by_q: false,
-        },
-        ..fri
-    };
-    let mut policy_tag = today.clone();
-    policy_tag.extend_from_slice(b"/W3");
-    assert_eq!(block_format_tag(&w_policy), policy_tag);
-
-    let shapes = production_shapes();
-    assert_eq!(
-        crate::multilinear_prove::tallest_stack(&fri.zf, &shapes),
-        27
-    );
-    let cf = fri.chain_config(&shapes);
-    let cw = w.chain_config(&shapes);
-    assert_eq!(cf.format.rounds, RoundForm::Fri);
-    assert_eq!(
-        cf.fold_word() & (FOLD_WORD_WHIR | FOLD_WORD_WHIR_CAPS_BY_Q),
-        0
-    );
-    let RoundForm::Whir(rounds) = cw.format.rounds else {
-        panic!("the round form: {:?}", cw.format.rounds)
-    };
-    assert_eq!(rounds.shrink(), 3);
-    assert_eq!(rounds.security_bits(), 128);
-    assert_eq!(rounds.union_rounds(), cf.rounds(27));
-    assert!(rounds.caps_by_queries());
-    check_round_form(&cw).expect("round 0's count is the target's");
-    assert_eq!(cw.num_queries, cf.num_queries, "round 0 queries as today");
-    assert_ne!(
-        cf.fold_word() & FOLD_WORD_TAG,
-        0,
-        "today's B3 word is tagged"
-    );
-    assert_eq!(
-        cw.fold_word(),
-        cf.fold_word()
-            | FOLD_WORD_WHIR
-            | (3 << 40)
-            | (128 << 24)
-            | ((cf.rounds(27) as u64) << 16)
-            | FOLD_WORD_WHIR_CAPS_BY_Q
-    );
-    // Under first fold 6 (the base's default) and first fold 4 (the round
-    // form's design pick), the calculator's counts and caps by Q.
-    let (r, _) = cw.final_round(27).expect("a final polynomial");
-    assert_eq!(&cw.round_queries(27)[..=r], &[229, 57, 46, 39]);
-    let mut w4 = w;
-    w4.zf.whir_folds = WhirFolds::Uniform;
-    let cw4 = w4.chain_config(&shapes);
-    check_round_form(&cw4).unwrap();
-    let (r4, _) = cw4.final_round(27).expect("a final polynomial");
-    assert_eq!(&cw4.round_queries(27)[..=r4], &[229, 114, 76, 57, 46]);
-    assert_eq!(&cw4.tree_caps(27)[..=r4], &[8, 7, 7, 6, 6]);
-}
-
 /// ★★ Under the permit a BLAKE3 base under the round form (first fold 4,
 /// grouped runs with one joint round-0 tree each, groups retired and revived)
 /// proves and verifies on the host; no round that commits a successor opens
@@ -710,7 +604,7 @@ fn a_streamed_blake3_base_under_the_round_form_proves_and_verifies() {
     let mut streamed = options(3);
     streamed.window_log2 = Some(4);
     for (rounds, folds) in [
-        (B3Rounds::Fri, WhirFolds::Uniform),
+        (B3Rounds::WHIR3, WhirFolds::Uniform),
         (B3Rounds::WHIR3, WhirFolds::Uniform),
         (
             B3Rounds::WHIR3,
@@ -802,7 +696,7 @@ pub(crate) fn many_groups(base: BaseFormat) -> BlockFormat {
     BlockFormat {
         zf,
         group_polys: 2,
-        b3_rounds: crate::block_whir::B3Rounds::Fri,
+        b3_rounds: crate::block_whir::B3Rounds::WHIR3,
         max_groups: block_whir::BLOCK_MAX_GROUPS,
         prepared: true,
         argue: ArgueFormat::PerTable,

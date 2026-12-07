@@ -333,12 +333,12 @@ pub enum Error {
     /// so nothing would bind its value to the root. Refused by the verifier.
     #[error("a WHIR chain over zero variables opens no tree")]
     ChainWithoutVariables,
-    /// A successor opening of another width than one block of the
-    /// successor's word ([`whir_round`]'s FRI-form checks).
-    #[error("a successor block of {got} values, its word's blocks are {expected}")]
-    SuccessorWidth { expected: usize, got: usize },
-    /// Under [`whir_chain::RoundForm::Whir`] a round opened its successor's
-    /// tree: the round form checks a successor through its claims, and a
+    /// A config with no round form stamped ([`whir_chain::RoundForm::Unset`],
+    /// [`whir_chain::check_round_form`]). Refused before a chain is proved or
+    /// a proof is read.
+    #[error("the chain config has no round form")]
+    RoundFormUnset,
+    /// A round opened its successor's tree: the round form checks a successor through its claims, and a
     /// proof carries no successor block there.
     #[error("round {round} opens its successor, which the round form never does")]
     SuccessorOpened { round: usize },

@@ -1075,7 +1075,7 @@ fn every_field_of_the_round_form_moves_the_wlfm_identity() {
     };
     let w = |shrink: usize, bits: u8, union: usize| WhirRounds::new(shrink, bits, union).unwrap();
     let ids = [
-        id_under(RoundForm::Fri),
+        id_under(RoundForm::Unset),
         id_under(RoundForm::Whir(w(3, 128, 7).with_caps_by_queries())),
         id_under(RoundForm::Whir(w(2, 128, 7).with_caps_by_queries())),
         id_under(RoundForm::Whir(w(3, 127, 7).with_caps_by_queries())),

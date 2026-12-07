@@ -67,9 +67,7 @@ use crate::{
     whir::{Domain, encode, fold_codeword_k, lift_coefficients},
     whir_commit::{Codeword, CodewordCommitment, Commitment, fold_coset, verify_opening_capped},
     whir_hash::GrindingDigest,
-    whir_round::{
-        self, GroupedRoundProof, RoundCaps, RoundCommitments, RoundConfig, RoundProof, TreeCheck,
-    },
+    whir_round::{self, GroupedRoundProof, RoundCaps, RoundConfig, RoundProof, TreeCheck},
 };
 
 pub use crate::whir_commit::LeafOrder;
@@ -415,8 +413,9 @@ pub struct ChainFormat {
     /// today: every round commits its successor and the last folds to a
     /// constant.
     pub final_poly: FinalPoly,
-    /// How a round checks the successor it commits ([`RoundForm`]).
-    /// [`RoundForm::Fri`] = today: each query opens the successor too.
+    /// The round form's parameters ([`RoundForm`]). [`RoundForm::Unset`] in
+    /// [`DEFAULT`](Self::DEFAULT): a chain refuses to prove or verify until a
+    /// form is stamped ([`ChainConfig::with_whir_rounds`]).
     pub rounds: RoundForm,
 }
 
@@ -432,7 +431,7 @@ impl ChainFormat {
         leaves: LeafOrder::Natural,
         round0: Round0Trees::Each,
         final_poly: FinalPoly::Off,
-        rounds: RoundForm::Fri,
+        rounds: RoundForm::Unset,
     };
 
     /// True when this is today's format (`Fixed(0)` counts as `Off`).
@@ -446,7 +445,7 @@ impl ChainFormat {
             && self.leaves == LeafOrder::Natural
             && self.round0 == Round0Trees::Each
             && self.final_poly == FinalPoly::Off
-            && self.rounds == RoundForm::Fri
+            && self.rounds == RoundForm::Unset
     }
 }
 
@@ -763,16 +762,8 @@ impl FinalPoly {
 /// [`FOLD_WORD_ONE_TREE`] 45.
 pub const FOLD_WORD_FINAL: u64 = 1 << 44;
 
-/// How a round that commits a successor checks it.
-///
-/// [`Fri`](Self::Fri) is today's format: the successor is the current
-/// codeword folded, on the folded domain (the rate never moves), and every
-/// query opens BOTH trees — the current block, folded, must equal the
-/// successor's value there. A later tree is so opened twice per query: once as
-/// a successor, once as the next round's current tree.
-///
-/// [`Whir`](Self::Whir) is the round of the WHIR paper (Arnon, Chiesa, Fenzi
-/// and Yogev, 2024):
+/// How a round that commits a successor checks it: the round of the WHIR
+/// paper (Arnon, Chiesa, Fenzi and Yogev, 2024).
 /// - the successor is the bound message encoded on round `r`'s domain squared
 ///   `s_r = min(shrink, k_r)` times — a bigger domain than the fold's when
 ///   `shrink < k_r`, so the rate rises by `k_r − s_r` bits a round;
@@ -787,20 +778,26 @@ pub const FOLD_WORD_FINAL: u64 = 1 << 44;
 ///
 /// Round 0's opening, the out-of-domain point, the final round (a constant or
 /// [`FinalPoly`]'s polynomial) and a grouped or joint round 0 keep their
-/// meaning; only what a non-final round checks of its successor changes.
+/// meaning.
 ///
 /// ★ A FORMAT VALUE, NOT A HINT. A verifier-side constant like the rest of
 /// [`ChainFormat`], bound into the statement through [`ChainConfig::fold_word`]
-/// ([`FOLD_WORD_WHIR`]), never read from a proof: a proof under one form, one
-/// shrink or one query target is refused under any other.
+/// ([`FOLD_WORD_WHIR`]), never read from a proof: a proof under one shrink or
+/// one query target is refused under any other. [`Unset`](Self::Unset) names
+/// no form: [`check_round_form`] refuses it, so no chain is proved or verified
+/// under it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum RoundForm {
-    /// Every query opens the successor. Today's format.
+    /// No round form stamped yet: refused before a chain is proved or read.
     #[default]
-    Fri,
+    Unset,
     /// Fold values become claims on the successor; see the type's doc.
     Whir(WhirRounds),
 }
+
+/// The shrink [`ChainConfig::with_security_folds`] stamps: three, the
+/// BLAKE3 base's ([`ChainConfig::with_whir_rounds`] restamps any other).
+pub const DEFAULT_SHRINK: usize = 3;
 
 /// The round form's parameters: the shrink and the query target the later
 /// rounds' counts are derived for.
@@ -951,13 +948,14 @@ pub fn cap_paid_by(openings: usize) -> usize {
 /// 36..=39.
 pub const FOLD_WORD_WHIR: u64 = 1 << 43;
 
-/// Refuses a [`RoundForm::Whir`] config whose query target does not give its
+/// Refuses a config with no round form ([`RoundForm::Unset`]), and a
+/// [`RoundForm::Whir`] config whose query target does not give its
 /// own round-0 count: the target is then not the one the config was sized
 /// for, and the later rounds' counts would answer to another. Called before a
 /// chain is proved and before a proof is read.
 pub fn check_round_form(config: &ChainConfig) -> Result<(), Error> {
     match config.format.rounds {
-        RoundForm::Fri => Ok(()),
+        RoundForm::Unset => Err(Error::RoundFormUnset),
         RoundForm::Whir(w) => {
             let derived = crate::query_count::num_queries(
                 config.log_blowup,
@@ -986,7 +984,7 @@ pub fn check_round_form(config: &ChainConfig) -> Result<(), Error> {
 /// variables, before it is proved and before its proof is read.
 pub fn check_round_form_union(config: &ChainConfig, num_vars: usize) -> Result<(), Error> {
     match config.format.rounds {
-        RoundForm::Fri => Ok(()),
+        RoundForm::Unset => Err(Error::RoundFormUnset),
         RoundForm::Whir(w) => {
             let rounds = config.rounds(num_vars);
             if rounds > w.union_rounds() {
@@ -1452,7 +1450,11 @@ impl ChainConfig {
         // in `query_count`.
         config.num_queries =
             crate::query_count::num_queries(log_blowup, rounds, security_bits, grind.query);
+        // The round form over the same target and union, so `check_round_form`
+        // holds by construction; a caller after another shrink restamps it.
         config
+            .with_whir_rounds(DEFAULT_SHRINK, security_bits, num_vars)
+            .unwrap_or(config)
     }
 
     /// Rounds a chain of `num_vars` variables runs: `schedule(num_vars).len()`.
@@ -1482,7 +1484,7 @@ impl ChainConfig {
     ///   [`FOLD_WORD_WHIR`] set, its shrink, security target and union round
     ///   count beside it: every round's domain and query count follow from
     ///   them, so a statement under one round form shares no word with
-    ///   another. [`RoundForm::Fri`] sets none of these bits: today's words.
+    ///   another. [`RoundForm::Unset`] sets none of these bits.
     ///
     /// Every chain's schedule is a function of this word and its own
     /// `num_vars`, which the statement already binds, so binding the word
@@ -1514,7 +1516,7 @@ impl ChainConfig {
             }
         };
         let word = match self.format.rounds {
-            RoundForm::Fri => word,
+            RoundForm::Unset => word,
             RoundForm::Whir(w) => {
                 word | FOLD_WORD_TAG
                     | FOLD_WORD_WHIR
@@ -1603,21 +1605,19 @@ impl ChainConfig {
     }
 
     /// `log2` of how much round `r`'s domain shrinks from round `r` to round
-    /// `r + 1`, for a round folding `k` variables: `k` under
-    /// [`RoundForm::Fri`] (the successor is the fold), `min(shrink, k)` under
-    /// [`RoundForm::Whir`] (the successor is the bound message encoded on a
-    /// domain at least as big as the fold's: the rate never falls).
+    /// `r + 1`, for a round folding `k` variables: `min(shrink, k)` (the
+    /// successor is the bound message encoded on a domain at least as big as
+    /// the fold's: the rate never falls); `k` with no round form stamped.
     pub fn shrink_of(&self, k: usize) -> usize {
         match self.format.rounds {
-            RoundForm::Fri => k,
+            RoundForm::Unset => k,
             RoundForm::Whir(w) => w.shrink().min(k),
         }
     }
 
     /// `log2` of each round's domain size for a chain over `num_vars`
     /// variables (a polynomial's, without an index): `D_0 = num_vars +
-    /// log_blowup`, then `D_{r+1} = D_r − shrink_of(k_r)`. Under
-    /// [`RoundForm::Fri`] round `r + 1`'s domain is round `r`'s folded.
+    /// log_blowup`, then `D_{r+1} = D_r − shrink_of(k_r)`.
     pub fn round_domain_logs(&self, num_vars: usize) -> Vec<usize> {
         let mut d = num_vars + self.log_blowup;
         self.schedule(num_vars)
@@ -1631,9 +1631,8 @@ impl ChainConfig {
     }
 
     /// `log2` of each round's inverse rate: `lb_r = D_r − n_r`, `n_r` the
-    /// variables round `r`'s message has left. `log_blowup` every round under
-    /// [`RoundForm::Fri`]; `log_blowup + Σ_{i<r} (k_i − shrink_of(k_i))`
-    /// under [`RoundForm::Whir`].
+    /// variables round `r`'s message has left:
+    /// `log_blowup + Σ_{i<r} (k_i − shrink_of(k_i))`.
     pub fn round_log_blowups(&self, num_vars: usize) -> Vec<usize> {
         let mut lb = self.log_blowup;
         self.schedule(num_vars)
@@ -1653,9 +1652,7 @@ impl ChainConfig {
     /// ★ THE PER-ROUND Q RULE: how many positions each round of a chain over
     /// `num_vars` variables queries.
     ///
-    /// Under [`RoundForm::Fri`] every round queries
-    /// [`num_queries`](Self::num_queries), today's. Under [`RoundForm::Whir`]
-    /// round 0 queries `num_queries` (which [`check_round_form`] holds to the
+    /// Round 0 queries `num_queries` (which [`check_round_form`] holds to the
     /// target) and round `r ≥ 1` the count for its own rate under the same
     /// target: `query_count::num_queries(lb_r, union_rounds, security_bits,
     /// grind.query)`, `lb_r` from
@@ -1664,7 +1661,7 @@ impl ChainConfig {
     /// nothing.
     pub fn round_queries(&self, num_vars: usize) -> Vec<usize> {
         match self.format.rounds {
-            RoundForm::Fri => vec![self.num_queries; self.rounds(num_vars)],
+            RoundForm::Unset => vec![self.num_queries; self.rounds(num_vars)],
             RoundForm::Whir(w) => self
                 .round_log_blowups(num_vars)
                 .iter()
@@ -1715,11 +1712,11 @@ impl ChainConfig {
     }
 
     /// This round-form config with each tree's cap held to its own query
-    /// count ([`WhirRounds::caps_by_queries`]). `None` under
-    /// [`RoundForm::Fri`], whose trees keep the policy's caps.
+    /// count ([`WhirRounds::caps_by_queries`]). `None` with no round form
+    /// stamped.
     pub fn with_caps_by_queries(self) -> Option<Self> {
         match self.format.rounds {
-            RoundForm::Fri => None,
+            RoundForm::Unset => None,
             RoundForm::Whir(w) => Some(Self {
                 format: ChainFormat {
                     rounds: RoundForm::Whir(w.with_caps_by_queries()),
@@ -3059,15 +3056,13 @@ where
     let schedule = config.schedule(num_vars);
     // One cap height per tree; all zero at the default format.
     let caps = config.tree_caps(num_vars);
-    // Each round's query count: `num_queries` every round under the FRI-style
-    // form, the count for its own rate under the round form.
+    // Each round's query count: the count for its own rate.
     let mut queries = config.round_queries(num_vars);
     if round_form_fault(RoundFormFault::ProverQueriesShort) {
         for q in queries.iter_mut().skip(1) {
             *q = q.saturating_sub(1);
         }
     }
-    let whir = matches!(config.format.rounds, RoundForm::Whir(_));
     // The codeword comes out of the commitment rather than being encoded
     // again: it is the same array, and the NTT is not cheap.
     let mut current_domain = domain.clone();
@@ -3156,9 +3151,9 @@ where
                     },
                     RoundCaps {
                         current: caps[r],
-                        // Under the round form no successor opening came
-                        // first: this round's first opening owns the tree.
-                        current_owner: whir,
+                        // No successor opening came first: this round's
+                        // first opening owns the tree.
+                        current_owner: true,
                         next: 0,
                     },
                     transcript,
@@ -3190,10 +3185,11 @@ where
         // is encoded from the message the rounds just bound instead: the same
         // codeword (`gpu::encode_successor_in_effect` off folds it).
         let __wc_fold = crate::whir_split::mark();
-        // ★ Under the round form a round that commits a successor encodes it
-        // from the bound message on its domain squared `shrink_of(k)` times;
-        // `folded_domain` stays the fold's (its queries' points live there).
-        let round_form_successor = whir && schedule.get(r + 1).is_some();
+        // ★ A round that commits a successor encodes it from the bound
+        // message on its domain squared `shrink_of(k)` times; `folded_domain`
+        // stays the fold's (its queries' points live there). The last round
+        // folds to its constant.
+        let round_form_successor = schedule.get(r + 1).is_some();
         let (folded, folded_domain, successor_domain) = if round_form_successor {
             let (successor, successor_domain) = encode_round_successor::<F, E>(
                 &mut factors,
@@ -3397,68 +3393,46 @@ where
         };
         let __wc_q = crate::whir_split::mark();
         // Tree `r` is opened under `caps[r]`, and carries its cap on its first
-        // opening in proof order: round 0's first current opening for tree 0,
-        // round `r − 1`'s first successor opening for every later tree — or,
-        // under the round form, round `r`'s own first current opening.
+        // opening in proof order: round `r`'s own first current opening.
         let round_caps = RoundCaps {
             current: caps[r],
-            current_owner: r == 0 || whir,
+            current_owner: true,
             next: caps.get(r + 1).copied().unwrap_or(0),
         };
-        let openings = if round_form_successor {
-            round_form_openings::<F, E, T>(
-                &mut factors,
-                &current,
-                &folded_domain,
-                &round_config,
-                round_caps,
-                transcript,
-                r,
-            )?
-        } else {
-            match (&current, &next) {
-                (Current::Base(held), Some(next)) => RoundOpenings::Base(whir_round::prove(
-                    *held,
-                    next,
+        let openings =
+            if round_form_successor {
+                round_form_openings::<F, E, T>(
+                    &mut factors,
+                    &current,
+                    &folded_domain,
                     &round_config,
                     round_caps,
                     transcript,
-                )?),
-                (Current::Base(held), None) => RoundOpenings::Base(final_openings::<F, E, T>(
-                    held,
-                    &round_config,
-                    round_caps,
-                    transcript,
-                )?),
-                (Current::Extension(held), Some(next)) => RoundOpenings::Extension(
-                    whir_round::prove(held, next, &round_config, round_caps, transcript)?,
-                ),
-                (Current::Extension(held), None) => {
-                    RoundOpenings::Extension(final_openings::<E, E, T>(
+                    r,
+                )?
+            } else {
+                // The last round: no successor, its queries against the constant.
+                match &current {
+                    Current::Base(held) => RoundOpenings::Base(final_openings::<F, E, T>(
                         held,
                         &round_config,
                         round_caps,
                         transcript,
-                    )?)
-                }
-                (Current::Grouped(held), next) => {
-                    RoundOpenings::BaseGrouped(whir_round::prove_grouped(
-                        held,
-                        next.as_ref(),
+                    )?),
+                    Current::Extension(held) => RoundOpenings::Extension(
+                        final_openings::<E, E, T>(held, &round_config, round_caps, transcript)?,
+                    ),
+                    Current::Grouped(held) => RoundOpenings::BaseGrouped(
+                        whir_round::prove_grouped(held, &round_config, round_caps, transcript)?,
+                    ),
+                    Current::Joint(held) => RoundOpenings::BaseJoint(whir_round::prove_joint(
+                        *held,
                         &round_config,
                         round_caps,
                         transcript,
-                    )?)
+                    )?),
                 }
-                (Current::Joint(held), next) => RoundOpenings::BaseJoint(whir_round::prove_joint(
-                    *held,
-                    next.as_ref(),
-                    &round_config,
-                    round_caps,
-                    transcript,
-                )?),
-            }
-        };
+            };
         crate::whir_split::add(&crate::whir_split::QUERIES, __wc_q);
         crate::whir_split::open_trace_lap("openings", r);
 
@@ -3480,11 +3454,7 @@ where
     if let Some(poly) = &final_poly {
         final_value = poly.evaluate(&tail_alphas)?;
     }
-    crate::whir_split::open_trace_end(
-        num_vars,
-        schedule.len(),
-        if whir { "round form" } else { "fri" },
-    );
+    crate::whir_split::open_trace_end(num_vars, schedule.len(), "round form");
 
     Ok(ChainProof {
         rounds,
@@ -4154,7 +4124,6 @@ where
     // Each round's query count and, under the round form, its domain's
     // shrink: verifier constants of the config, never the proof's.
     let round_queries = config.round_queries(num_vars);
-    let whir = matches!(config.format.rounds, RoundForm::Whir(_));
     // Under `FinalPoly::Vars`, from the config alone: the final round, the
     // polynomial it sent, and the challenges of the sumcheck rounds after it.
     let final_at = config.final_round(num_vars);
@@ -4196,8 +4165,7 @@ where
         for _ in 0..k {
             next_domain = next_domain.squared()?;
         }
-        // The successor's domain: the folded one under the FRI-style form,
-        // round `r`'s squared `shrink_of(k)` times under the round form.
+        // The successor's domain: round `r`'s squared `shrink_of(k)` times.
         let mut successor_domain = current_domain.clone();
         for _ in 0..config.shrink_of(k) {
             successor_domain = successor_domain.squared()?;
@@ -4286,7 +4254,7 @@ where
             round.ood_value.as_ref(),
             schedule.get(r + 1),
         ) {
-            (Some(next_root), Some(y0), Some(_)) if whir => {
+            (Some(next_root), Some(y0), Some(_)) => {
                 round_form_round::<F, E, T>(
                     RoundFormRound {
                         r,
@@ -4319,85 +4287,6 @@ where
                     cap_height: caps[r + 1],
                     leaves: LeafOrder::Natural,
                 };
-            }
-            (Some(next_root), Some(y0), Some(&next_k)) => {
-                transcript.append_bytes(next_root);
-
-                let z0: FieldElement<E> = transcript.sample_field_element();
-                require_out_of_domain::<F, E>(&z0, &next_domain)?;
-                let point = ood_point(&z0, num_vars + index - bound);
-                transcript.append_field_element(y0);
-
-                check_nonce::<E, T>(transcript, config.grind.ood, round.nonces.ood, layout)?;
-                let gamma: FieldElement<E> = transcript.sample_field_element();
-                claim += &gamma * y0;
-                ood.push((gamma, point, bound));
-
-                check_nonce::<E, T>(transcript, config.grind.query, round.nonces.query, layout)?;
-                let commitments = RoundCommitments {
-                    current,
-                    next_root,
-                    next_num_leaves: next_domain.size() >> next_k,
-                    next_cap_height: caps[r + 1],
-                };
-                let next_check = match &round.openings {
-                    RoundOpenings::Base(openings) => whir_round::verify::<F, F, E, T>(
-                        openings,
-                        commitments,
-                        &current_domain,
-                        data,
-                        &round_config,
-                        transcript,
-                    )?,
-                    RoundOpenings::Extension(openings) => whir_round::verify::<F, E, E, T>(
-                        openings,
-                        commitments,
-                        &current_domain,
-                        data,
-                        &round_config,
-                        transcript,
-                    )?,
-                    RoundOpenings::BaseGrouped(openings) => whir_round::verify_grouped::<F, E, T>(
-                        openings,
-                        &round0_trees,
-                        whir_round::GroupedEnd::Successor {
-                            root: next_root,
-                            num_leaves: next_domain.size() >> next_k,
-                            cap_height: caps[r + 1],
-                        },
-                        &current_domain,
-                        data,
-                        rho,
-                        &round_config,
-                        &mut Vec::new(),
-                        transcript,
-                    )?
-                    .ok_or(Error::GroupedShape(GroupedShape::SuccessorBlocks {
-                        expected: config.num_queries,
-                        got: 0,
-                    }))?,
-                    RoundOpenings::BaseJoint(openings) => whir_round::verify_joint::<F, E, T>(
-                        openings,
-                        current,
-                        width,
-                        whir_round::GroupedEnd::Successor {
-                            root: next_root,
-                            num_leaves: next_domain.size() >> next_k,
-                            cap_height: caps[r + 1],
-                        },
-                        &current_domain,
-                        data,
-                        rho,
-                        &round_config,
-                        &mut Vec::new(),
-                        transcript,
-                    )?
-                    .ok_or(Error::GroupedShape(GroupedShape::SuccessorBlocks {
-                        expected: config.num_queries,
-                        got: 0,
-                    }))?,
-                };
-                current = TreeCheck::Checked(next_check);
             }
             (None, None, None) => {
                 // No successor, so no out-of-domain grind: the slot is never

@@ -178,7 +178,7 @@ pub struct ChainShape {
     /// Round 0's query count.
     pub num_queries: usize,
     /// How a round checks its successor: always [`RoundForm::Whir`] here
-    /// ([`Self::new`] refuses the FRI form). No successor is opened; each
+    /// ([`Self::new`] refuses a config with no round form). No successor is opened; each
     /// query's fold value is a claim on the successor, and the rounds query
     /// [`Self::round_queries`].
     pub form: RoundForm,
@@ -254,12 +254,9 @@ impl ChainShape {
         // `min(shrink, k)` a round.
         let domain_log = config.round_domain_logs(num_vars);
         debug_assert_eq!(domain_log.len(), schedule.len(), "one domain a round");
-        // The recursion verifier runs the WHIR round form only, every
-        // production chain's; a chain in the FRI form is refused by name.
+        // A config with no round form is refused by name.
         let RoundForm::Whir(_) = config.format.rounds else {
-            panic!(
-                "no chain is emitted for a FRI round-form config: the recursion verifier runs the WHIR round form only"
-            );
+            panic!("no chain is emitted for a config with no round form");
         };
         let round_queries = config.round_queries(num_vars);
         let caps = config.tree_caps(num_vars);
@@ -327,7 +324,7 @@ impl ChainShape {
     pub fn shrink(&self, r: usize) -> usize {
         match self.form {
             RoundForm::Whir(w) => w.shrink().min(self.schedule[r]),
-            RoundForm::Fri => unreachable!("ChainShape::new refuses the FRI round form"),
+            RoundForm::Unset => unreachable!("ChainShape::new refuses a config with no round form"),
         }
     }
 

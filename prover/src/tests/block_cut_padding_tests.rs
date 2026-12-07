@@ -33,7 +33,7 @@ fn many_groups(argue: ArgueFormat) -> BlockFormat {
     BlockFormat {
         zf,
         group_polys: 2,
-        b3_rounds: crate::block_whir::B3Rounds::Fri,
+        b3_rounds: crate::block_whir::B3Rounds::WHIR3,
         max_groups: block_whir::BLOCK_MAX_GROUPS,
         prepared: true,
         argue,

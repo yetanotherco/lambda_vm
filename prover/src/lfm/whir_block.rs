@@ -578,10 +578,8 @@ impl WhirBlockPlan {
             split[part] = t.elapsed().as_secs_f64();
             t = std::time::Instant::now();
         };
-        if matches!(format.b3_rounds, crate::block_whir::B3Rounds::Whir { .. }) {
-            for (table, &num_vars) in statement.table_num_vars.iter().enumerate() {
-                check_round_form_height(format_args!("table {table}"), usize::from(num_vars))?;
-            }
+        for (table, &num_vars) in statement.table_num_vars.iter().enumerate() {
+            check_round_form_height(format_args!("table {table}"), usize::from(num_vars))?;
         }
         let frame = block_frame(statement, elf_bytes, proof_options, format)
             .map_err(|e| format!("statement: {e:?}"))?;

@@ -2170,13 +2170,13 @@ pub(crate) fn resident_now() -> Option<u64> {
 
 /// ★ The round form every level's chains take: the base's own
 /// (`Some(shrink)` when the plan's block chains run the WHIR round form,
-/// `None` under today's), so one format runs end to end. A function of the
+/// `None` with no round form), so one format runs end to end. A function of the
 /// plan, which a verifier derives from its own format: never read from a
 /// proof.
 pub fn level_rounds(plan: &WhirBlockPlan) -> Option<u8> {
     let (_, n_stack) = plan.group_stack(0);
     match plan.chain_shape(n_stack).form {
-        multilinear::whir_chain::RoundForm::Fri => None,
+        multilinear::whir_chain::RoundForm::Unset => None,
         multilinear::whir_chain::RoundForm::Whir(w) => u8::try_from(w.shrink()).ok(),
     }
 }
@@ -2836,9 +2836,8 @@ pub fn pin_family(
     mut format: crate::block_whir::BlockFormat,
     rounds: crate::block_whir::B3Rounds,
 ) -> Result<crate::block_whir::BlockFormat, String> {
-    if let crate::block_whir::B3Rounds::Whir { shrink, .. } = rounds
-        && !(1..=3).contains(&shrink)
-    {
+    let crate::block_whir::B3Rounds::Whir { shrink, .. } = rounds;
+    if !(1..=3).contains(&shrink) {
         return Err(format!("the round form's shrink is 1 to 3, not {shrink}"));
     }
     format.zf.base = BaseFormat::B3_WHIR;

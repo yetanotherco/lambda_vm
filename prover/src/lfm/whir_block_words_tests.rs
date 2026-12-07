@@ -2125,7 +2125,7 @@ fn the_pinned_blake3_local_leaf_is_pinned_without_a_proof() {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let format = super::super::levels::pin_family(
         BlockFormat::pinned_with(GroupFold::Indexed),
-        crate::block_whir::B3Rounds::Fri,
+        crate::block_whir::B3Rounds::WHIR3,
     )
     .expect("the BLAKE3 pin");
     assert!(

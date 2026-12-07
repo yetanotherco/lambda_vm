@@ -697,7 +697,7 @@ pub fn check_wlfm_round_form(
     let config = &artifacts.config;
     if matches!(
         config.format.rounds,
-        multilinear::whir_chain::RoundForm::Fri
+        multilinear::whir_chain::RoundForm::Unset
     ) {
         return Ok(());
     }
@@ -3477,11 +3477,12 @@ fn cap_bytes(cap: crypto::merkle_tree::cap::CapPolicy) -> [u8; 2] {
 /// ([`RETIRED_ARITY4_CAP`]) back in its place after the argue.
 pub(crate) fn format_identity_text(format: &multilinear::whir_chain::ChainFormat) -> String {
     let today = multilinear::whir_chain::ChainFormat {
-        rounds: multilinear::whir_chain::RoundForm::Fri,
+        rounds: multilinear::whir_chain::RoundForm::Unset,
         ..*format
     };
     let text = format!("{today:?}");
-    let field = ", rounds: Fri";
+    // The form's own bytes are hashed apart; the text names none.
+    let field = ", rounds: Unset";
     debug_assert_eq!(
         text.matches(field).count(),
         1,
@@ -3576,7 +3577,7 @@ pub fn wlfm_program_id(a: &WlfmArtifacts) -> Commitment {
     // The rest of the format, whole: a lever added later moves the identity.
     h.update(format_identity_text(&c.format).as_bytes());
     match c.format.rounds {
-        multilinear::whir_chain::RoundForm::Fri => {}
+        multilinear::whir_chain::RoundForm::Unset => {}
         multilinear::whir_chain::RoundForm::Whir(rounds) => {
             h.update(b"ROUND FORM");
             h.update(rounds.identity_bytes());

@@ -25,9 +25,8 @@
 //!    with the slack fitted separately for each round and the shipped counts.
 //!    The pin detects the ordinary agreement multiplier and a missing query.
 //!
-//! Today's form ([`RoundForm::Fri`], the default) moves no byte: its fold
-//! word, counts and caps are pinned here, and the existing pins and KATs run
-//! unchanged.
+//! A config with no round form ([`RoundForm::Unset`], the default) is
+//! refused before a chain is proved or read.
 
 use crypto::fiat_shamir::is_transcript::IsTranscript;
 use crypto::merkle_tree::cap::CapPolicy;
@@ -91,7 +90,7 @@ fn folds(first: Option<usize>) -> WhirFolds {
     })
 }
 
-/// Today's config for a target of `bits` (no grind), FRI-style.
+/// The config for a target of `bits` (no grind), no round form stamped.
 fn fri(
     log_blowup: usize,
     first: Option<usize>,
@@ -99,14 +98,22 @@ fn fri(
     n: usize,
     bits: u8,
 ) -> ChainConfig {
-    ChainConfig::with_security_folds(
+    let cfg = ChainConfig::with_security_folds(
         log_blowup,
         log_folding,
         folds(first),
         n,
         bits,
         GrindBits::default(),
-    )
+    );
+    // With no round form stamped: the base the round form's configs stamp.
+    ChainConfig {
+        format: ChainFormat {
+            rounds: RoundForm::Unset,
+            ..cfg.format
+        },
+        ..cfg
+    }
 }
 
 /// The same config under the round form at `shrink`.
@@ -177,64 +184,6 @@ fn opened(openings: &RoundOpenings<F, Ext>) -> (usize, usize) {
 }
 
 // ───────────────────────────── the format and its counts ─────────────────────
-
-/// ★ Today's form is the default and moves nothing: the default format says
-/// [`RoundForm::Fri`]; under it every round queries `num_queries`, the caps
-/// are today's (`Q` for tree 0, `2Q` after), the domains fold by `k`, and the
-/// fold word carries no round-form bit, at every fold schedule and format
-/// field the word already encodes.
-#[test]
-fn the_fri_form_is_the_default_and_moves_no_count_cap_or_word() {
-    assert_eq!(ChainFormat::DEFAULT.rounds, RoundForm::Fri);
-    assert_eq!(RoundForm::default(), RoundForm::Fri);
-    assert!(ChainFormat::DEFAULT.is_default());
-    for first in [None, Some(4), Some(6)] {
-        for n in [6usize, 13, 25, 27] {
-            let cfg = fri(1, first, 4, n, 128);
-            let schedule = cfg.schedule(n);
-            assert_eq!(cfg.round_queries(n), vec![cfg.num_queries; schedule.len()]);
-            assert_eq!(cfg.round_log_blowups(n), vec![1; schedule.len()]);
-            let mut d = n + 1;
-            let domains: Vec<usize> = schedule
-                .iter()
-                .map(|&k| {
-                    let here = d;
-                    d -= k;
-                    here
-                })
-                .collect();
-            assert_eq!(cfg.round_domain_logs(n), domains);
-            assert_eq!(cfg.fold_word() & FOLD_WORD_WHIR, 0);
-            for cap in [CapPolicy::Off, CapPolicy::Auto, CapPolicy::Fixed(3)] {
-                let capped = ChainConfig {
-                    format: ChainFormat { cap, ..cfg.format },
-                    ..cfg
-                };
-                let mut depth = n + 1;
-                let today: Vec<usize> = schedule
-                    .iter()
-                    .enumerate()
-                    .map(|(t, &k)| {
-                        depth -= k;
-                        let openings = if t == 0 {
-                            cfg.num_queries
-                        } else {
-                            2 * cfg.num_queries
-                        };
-                        cap.height(openings, depth)
-                    })
-                    .collect();
-                assert_eq!(capped.tree_caps(n), today, "{cap:?} at {n}");
-            }
-        }
-    }
-    // The words the earlier format fields pinned are untouched.
-    assert_eq!(fri(1, None, 4, 25, 128).fold_word(), 4);
-    assert_eq!(
-        fri(1, Some(6), 4, 25, 128).fold_word(),
-        0x8041_0000_0000_0006
-    );
-}
 
 /// The round form's fold word: tagged, its shrink, target and union in their
 /// bits, distinct across shrinks, targets and unions, and from every
@@ -678,7 +627,7 @@ fn a_proof_under_another_round_form_is_refused() {
     let c = &configs[3];
     let w = match c.format.rounds {
         RoundForm::Whir(w) => w,
-        RoundForm::Fri => unreachable!(),
+        RoundForm::Unset => unreachable!(),
     };
     let wider = ChainConfig {
         format: ChainFormat {
@@ -1146,7 +1095,7 @@ fn a_chain_past_the_union_bound_is_refused() {
     let n = 13;
     let w = match small.format.rounds {
         RoundForm::Whir(w) => w,
-        RoundForm::Fri => unreachable!(),
+        RoundForm::Unset => unreachable!(),
     };
     assert!(small.rounds(n) > w.union_rounds());
     let f = mle(n, 3);

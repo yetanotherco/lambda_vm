@@ -1559,7 +1559,7 @@ const MUTANTS: &[Mutant] = &[
         guest: ACCEPT_GUEST,
         input: Input::None,
         env: &[],
-        change: |c| c.format.b3_rounds = crate::block_whir::B3Rounds::Fri,
+        change: |c| c.format.b3_rounds = crate::block_whir::B3Rounds::WHIR3,
         expect: Expect::ProverRefuses(&["an explicit shrink requires the WHIR round form"]),
     },
     Mutant {

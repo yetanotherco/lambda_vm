@@ -555,9 +555,7 @@ pub const B3_BASE_GROUP_POLYS: usize = 4;
 /// How the 7-round BLAKE3 base's chains check the successors they commit
 /// ([`BlockFormat::b3_rounds`]).
 ///
-/// [`Fri`](Self::Fri) is today's: every query opens the successor too
-/// (`multilinear::whir_chain::RoundForm::Fri`). [`Whir`](Self::Whir) is the
-/// WHIR paper's round (`RoundForm::Whir`): the successor is the bound message
+/// [`Whir`](Self::Whir) is the WHIR paper's round (`RoundForm::Whir`): the successor is the bound message
 /// encoded on a domain that shrinks by `shrink` bits a round (the rate rises
 /// by `k − shrink` bits a round), it is never opened, and each query's fold
 /// value is a claim on it at the folded domain's point; each round queries the
@@ -572,12 +570,10 @@ pub const B3_BASE_GROUP_POLYS: usize = 4;
 /// config ([`BlockFormat::chain_config`], bound by the fold word) and the
 /// statement tag (`/W<shrink>` and the cap rule, `/Cq` for caps by Q, both
 /// from [`B3Rounds::tag_word`], [`block_format_tag`]). Never read from a
-/// proof. The BLAKE3 base's alone: a Poseidon1 format's chains are `Fri`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// proof. The BLAKE3 base's alone: another base's chains take the shrink
+/// `ChainConfig::with_security_folds` stamps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum B3Rounds {
-    /// Every query opens the successor: the form before the round form.
-    #[default]
-    Fri,
     /// The WHIR round form at this shrink (1 to 3); each tree's cap by its
     /// own query count when `caps_by_q`, else the base's cap at every tree.
     Whir { shrink: u8, caps_by_q: bool },
@@ -593,12 +589,10 @@ impl B3Rounds {
     };
 
     /// The statement tag's word for it, the round form and its cap rule in one
-    /// place: nothing for `Fri`; `/W<shrink>/Cq` for the round form with caps
-    /// by Q, `/W<shrink>` with the base's cap at every tree (whose height the
+    /// place: `/W<shrink>/Cq` for the round form with caps by Q, `/W<shrink>` with the base's cap at every tree (whose height the
     /// tag already names, `/C<h>`).
     pub fn tag_word(self) -> String {
         match self {
-            Self::Fri => String::new(),
             Self::Whir {
                 shrink,
                 caps_by_q: true,
@@ -687,8 +681,7 @@ pub const LOCAL_LOOKUPS_TAG: &[u8] = b"/LL1";
 /// of its base, and under the 7-round BLAKE3 base its group size too
 /// (`/G<n>`, the format's [`BlockFormat::group_polys`]), so no two BLAKE3
 /// group sizes share a tag, then its round form and cap rule (`/W<shrink>/Cq`
-/// under the WHIR round form with caps by Q, nothing under today's:
-/// [`B3Rounds::tag_word`]); then, under any base, its argue's GKR ladder
+/// under the WHIR round form with caps by Q: [`B3Rounds::tag_word`]); then, under any base, its argue's GKR ladder
 /// (`/L2` for two layers a step, nothing under today's:
 /// [`gkr_ladder_tag_word`]). Every block statement's prover and verifier
 /// (and the recursion's plan) take their tag here.
@@ -776,14 +769,14 @@ impl BlockFormat {
     /// Tests only: the fixtures' format before the BLAKE3 base's family:
     /// [`ZfFormat::DEFAULT`],
     /// [`LeafQuery::Lean`](crate::lfm::whir_chain::LeafQuery::Lean), three
-    /// polynomials a group, the one-layer ladder and FRI rounds.
+    /// polynomials a group, the one-layer ladder and the WHIR round form.
     /// [`DEFAULT`](Self::DEFAULT) is the product's.
     #[cfg(test)]
     pub fn pinned() -> Self {
         Self {
             zf: ZfFormat::DEFAULT,
             group_polys: BLOCK_GROUP_POLYS,
-            b3_rounds: B3Rounds::Fri,
+            b3_rounds: B3Rounds::WHIR3,
             max_groups: BLOCK_MAX_GROUPS,
             prepared: true,
 
@@ -884,9 +877,8 @@ impl BlockFormat {
         // `check_round_form` takes it on both sides. Round 0 queries what
         // today's form queries over a `2^27` stack (229 at the default), never
         // fewer. Then its cap rule.
-        if let (true, B3Rounds::Whir { shrink, caps_by_q }) =
-            (self.zf.base == BaseFormat::B3_WHIR, self.b3_rounds)
-        {
+        let B3Rounds::Whir { shrink, caps_by_q } = self.b3_rounds;
+        if self.zf.base == BaseFormat::B3_WHIR {
             config = config
                 .with_whir_rounds(
                     usize::from(shrink),
