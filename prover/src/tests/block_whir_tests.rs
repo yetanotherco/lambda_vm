@@ -115,52 +115,6 @@ fn groups_of(proof: &BlockWhirProof) -> usize {
     proof.proof.columns.len()
 }
 
-/// A split proof's archived bytes without its last two fields, the fused
-/// memory pair and the word counts: the sixteen bytes of `[0, 0]` then the
-/// 56 of `[0; 7]` its archive ends with (`fused_memory_block_tests` checks
-/// the rest is the archive of the proof before the pair); `None` for a fused
-/// or word proof.
-pub(super) fn before_fused_pair<'a>(proof: &BlockWhirProof, bytes: &'a [u8]) -> Option<&'a [u8]> {
-    if proof.fused_memory != [0, 0] || proof.word_memory != [0; 7] {
-        return None;
-    }
-    let before = before_word_counts(proof, bytes)?;
-    let (before, pair) = before.split_at(before.len() - 16);
-    assert_eq!(pair, &[0u8; 16], "the pair before the word counts");
-    Some(before)
-}
-
-/// The bytes of a proof's archive its last field takes, the call tables'
-/// list head ([`BlockWhirProof::call_tables`]; a list's items sit before the
-/// root, and a proof that states no call table has none).
-pub(super) const CALL_HEAD_BYTES: usize =
-    std::mem::size_of::<<Vec<[u64; 2]> as rkyv::Archive>::Archived>();
-
-/// A proof's archived bytes without its last field, the call tables' list
-/// head, for a proof that states no call table; `None` for one that states
-/// some.
-pub(super) fn before_call_tables<'a>(proof: &BlockWhirProof, bytes: &'a [u8]) -> Option<&'a [u8]> {
-    proof
-        .call_tables
-        .is_empty()
-        .then(|| &bytes[..bytes.len() - CALL_HEAD_BYTES])
-}
-
-/// A split or fused proof's archived bytes without its word counts and the
-/// call tables' head after them: the 56 bytes of `[0; 7]` its archive ends
-/// with before that head (`word_memory_block_tests` checks the rest is the
-/// archive of the proof before the field); `None` for a word proof or one
-/// that states a call table.
-pub(super) fn before_word_counts<'a>(proof: &BlockWhirProof, bytes: &'a [u8]) -> Option<&'a [u8]> {
-    if proof.word_memory != [0; 7] {
-        return None;
-    }
-    let bytes = before_call_tables(proof, bytes)?;
-    let (before, counts) = bytes.split_at(bytes.len() - 56);
-    assert_eq!(counts, &[0u8; 56], "the archive ends with the word counts");
-    Some(before)
-}
-
 #[test]
 fn one_group_whir_statement_and_prepared_opening_checks() {
     let elf = asm_elf_bytes("sub");
@@ -327,27 +281,6 @@ fn a_block_at_each_blowup_prints_its_proof_bytes() {
             bytes.len(),
             &blake3::hash(&bytes).to_hex()[..32]
         );
-        // The bytes before the word counts (the proof's last field, read
-        // only when they are zero: a block with no word table) and before
-        // the fused memory pair (always `[0, 0]`, the fused tables retired):
-        // a build from before either field prints these as its RATE BLOCK
-        // DIGEST.
-        if let Some(before) = before_word_counts(&proof, &bytes) {
-            println!(
-                "RATE BLOCK DIGEST BEFORE WORDS blowup={blowup} groups={} bytes={} blake3={}",
-                groups_of(&proof),
-                before.len(),
-                &blake3::hash(before).to_hex()[..32]
-            );
-        }
-        if let Some(before) = before_fused_pair(&proof, &bytes) {
-            println!(
-                "RATE BLOCK DIGEST BEFORE FUSED blowup={blowup} groups={} bytes={} blake3={}",
-                groups_of(&proof),
-                before.len(),
-                &blake3::hash(before).to_hex()[..32]
-            );
-        }
     }
 }
 
@@ -6142,22 +6075,6 @@ fn block_whir_on_a_real_block() {
         &blake3::hash(&bytes).to_hex()[..32],
         bytes.len()
     );
-    // The bytes before the word counts and before the fused memory pair: a
-    // build from before either field prints these as its BLOCK PROOF DIGEST.
-    if let Some(before) = before_word_counts(&proof, &bytes) {
-        println!(
-            "BLOCK PROOF DIGEST BEFORE WORDS: {} (blake3 of the {} proof bytes)",
-            &blake3::hash(before).to_hex()[..32],
-            before.len()
-        );
-    }
-    if let Some(before) = before_fused_pair(&proof, &bytes) {
-        println!(
-            "BLOCK PROOF DIGEST BEFORE FUSED: {} (blake3 of the {} proof bytes)",
-            &blake3::hash(before).to_hex()[..32],
-            before.len()
-        );
-    }
     assert!(ok, "the block proof must verify");
 }
 

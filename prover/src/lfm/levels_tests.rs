@@ -4460,7 +4460,7 @@ fn the_levels_verifier_derives_its_plan_and_takes_none() {
     }
     assert!(
         !body("level_plan_with").contains("derive_blake3("),
-        "level_plan_with derives through the share-reading derive_blake3"
+        "level_plan_with derives through derive_blake3_with_share, not derive_blake3"
     );
     // A knob is read by a bare call; `plan.cap_mux()` reads the plan's, and
     // `is_last_level(` is another function: a match counts only where no `.`

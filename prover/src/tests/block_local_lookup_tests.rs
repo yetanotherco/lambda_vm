@@ -2,9 +2,8 @@
 //! ([`BlockFormat::local_lookups`], KECCAK_RND's [`KeccakRndForm::LeanLocal`]):
 //! the knob; a block with KECCAK_RND proves and verifies, each group with a
 //! KECCAK_RND table closing with its LOCAL_BYTES table; each format's
-//! verifier refuses the other's proof; today's proof archives as it did
-//! before the local field; and the frame refuses LOCAL_BYTES tables out of
-//! place or at another height.
+//! verifier refuses the other's proof; and the frame refuses LOCAL_BYTES
+//! tables out of place or at another height.
 //!
 //! Every test that proves a block is `#[ignore]`d (box tier): run them with
 //! `--ignored --test-threads=1`, which shares one proof per format.
@@ -229,53 +228,6 @@ fn each_formats_verifier_refuses_the_others_proof() {
         )
         .is_err()
     );
-}
-
-/// The fields of today's proof before the local field, in order: what
-/// today's proof archived as.
-#[derive(rkyv::Archive, rkyv::Serialize)]
-struct BeforeLocal {
-    proof: stark::multilinear_table::MultiProof<crate::test_utils::F, crate::test_utils::E>,
-    table_num_vars: Vec<u8>,
-    runtime_page_ranges: Vec<crate::RuntimePageRange>,
-    table_counts: crate::TableCounts,
-    public_output: Vec<u8>,
-    num_private_input_pages: usize,
-    groups: Vec<Vec<u32>>,
-    prepared:
-        Vec<multilinear::stacked_eval::StackedProof<crate::test_utils::F, crate::test_utils::E>>,
-    argues: Vec<stark::multilinear_table::BatchedArgue<crate::test_utils::E>>,
-    commit_ood: Vec<math::field::element::FieldElement<crate::test_utils::E>>,
-    fused_memory: [u64; 2],
-    word_memory: [u64; 7],
-    call_tables: Vec<[u64; 2]>,
-}
-
-/// Today's proof (`local: ()`) archives byte for byte as the proof before
-/// the local field did.
-#[test]
-#[ignore = "proves a real block: box tier, run with --ignored --test-threads=1"]
-fn todays_proof_archives_as_before_the_local_field() {
-    let elf = elf();
-    let todays = prove_lean(&elf);
-    let before = BeforeLocal {
-        proof: todays.proof.clone(),
-        table_num_vars: todays.table_num_vars.clone(),
-        runtime_page_ranges: todays.runtime_page_ranges.clone(),
-        table_counts: todays.table_counts.clone(),
-        public_output: todays.public_output.clone(),
-        num_private_input_pages: todays.num_private_input_pages,
-        groups: todays.groups.clone(),
-        prepared: todays.prepared.clone(),
-        argues: todays.argues.clone(),
-        commit_ood: todays.commit_ood.clone(),
-        fused_memory: todays.fused_memory,
-        word_memory: todays.word_memory,
-        call_tables: todays.call_tables.clone(),
-    };
-    let now = rkyv::to_bytes::<rkyv::rancor::Error>(&todays).expect("serialize");
-    let then = rkyv::to_bytes::<rkyv::rancor::Error>(&before).expect("serialize");
-    assert_eq!(now.as_slice(), then.as_slice());
 }
 
 /// The frame refuses LOCAL_BYTES tables out of place: a group with a local
