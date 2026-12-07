@@ -1,3 +1,45 @@
+diff --git a/cpp-guest/include/zeg/accounts.hpp b/cpp-guest/include/zeg/accounts.hpp
+index 9593d0e..0541fb3 100644
+--- a/cpp-guest/include/zeg/accounts.hpp
++++ b/cpp-guest/include/zeg/accounts.hpp
+@@ -20,6 +20,7 @@
+ 
+ #pragma once
+ 
++#include "zeg/zisk_dma.hpp"
+ #include <cstdint>
+ #include <cstring>
+ #include <memory>           // std::assume_aligned
+@@ -281,7 +282,7 @@ private:
+     };
+     struct AddressEq {
+         bool operator()(const evmc::address& x, const evmc::address& y) const noexcept {
+-            return std::memcmp(x.bytes, y.bytes, sizeof(x.bytes)) == 0;
++            return zeg::zisk::zisk_xmemcmp<sizeof(x.bytes)>(x.bytes, y.bytes) == 0;
+         }
+     };
+ 
+diff --git a/cpp-guest/include/zeg/contracts.hpp b/cpp-guest/include/zeg/contracts.hpp
+index eba163c..fb7ba92 100644
+--- a/cpp-guest/include/zeg/contracts.hpp
++++ b/cpp-guest/include/zeg/contracts.hpp
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include "zeg/zisk_dma.hpp"
+ #include <cstdint>
+ #include <cstring>
+ #include <deque>
+@@ -165,7 +166,7 @@ private:
+     };
+     struct KeccakEq {
+         bool operator()(const evmc::bytes32& x, const evmc::bytes32& y) const noexcept {
+-            return std::memcmp(x.bytes, y.bytes, sizeof(x.bytes)) == 0;
++            return zeg::zisk::zisk_xmemcmp<sizeof(x.bytes)>(x.bytes, y.bytes) == 0;
+         }
+     };
+ 
 diff --git a/cpp-guest/include/zeg/run.hpp b/cpp-guest/include/zeg/run.hpp
 index 8d23fb8..1557bd4 100644
 --- a/cpp-guest/include/zeg/run.hpp
@@ -24,6 +66,63 @@ index 8d23fb8..1557bd4 100644
 +        uint8_t block_hash_out[32] = nullptr, RunStatement* statement = nullptr);
  
  } // namespace zeg
+diff --git a/cpp-guest/include/zeg/storages.hpp b/cpp-guest/include/zeg/storages.hpp
+index 2a49846..7852a6b 100644
+--- a/cpp-guest/include/zeg/storages.hpp
++++ b/cpp-guest/include/zeg/storages.hpp
+@@ -284,7 +284,7 @@ private:
+     };
+     struct AddressEq {
+         bool operator()(const evmc::address& x, const evmc::address& y) const noexcept {
+-            return std::memcmp(x.bytes, y.bytes, sizeof(x.bytes)) == 0;
++            return zeg::zisk::zisk_xmemcmp<sizeof(x.bytes)>(x.bytes, y.bytes) == 0;
+         }
+     };
+ 
+diff --git a/cpp-guest/include/zeg/transient_storage.hpp b/cpp-guest/include/zeg/transient_storage.hpp
+index 89932f5..597d7fa 100644
+--- a/cpp-guest/include/zeg/transient_storage.hpp
++++ b/cpp-guest/include/zeg/transient_storage.hpp
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include "zeg/zisk_dma.hpp"
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+@@ -89,8 +90,8 @@ private:
+     };
+     struct KeyEq {
+         bool operator()(const Key& x, const Key& y) const noexcept {
+-            return std::memcmp(x.address.bytes,  y.address.bytes,  sizeof(x.address.bytes))  == 0
+-                && std::memcmp(x.position.bytes, y.position.bytes, sizeof(x.position.bytes)) == 0;
++            return zeg::zisk::zisk_xmemcmp<sizeof(x.address.bytes)>(x.address.bytes, y.address.bytes) == 0
++                && zeg::zisk::zisk_xmemcmp<sizeof(x.position.bytes)>(x.position.bytes, y.position.bytes) == 0;
+         }
+     };
+ 
+diff --git a/cpp-guest/include/zeg/warm_keys.hpp b/cpp-guest/include/zeg/warm_keys.hpp
+index 53761ff..65f7643 100644
+--- a/cpp-guest/include/zeg/warm_keys.hpp
++++ b/cpp-guest/include/zeg/warm_keys.hpp
+@@ -11,6 +11,7 @@
+ 
+ #pragma once
+ 
++#include "zeg/zisk_dma.hpp"
+ #include <cstdint>
+ #include <cstring>
+ #include <unordered_map>
+@@ -68,7 +69,7 @@ private:
+         Key(const evmc::address& a, const evmc::bytes32& p) noexcept
+             : address(a), position(p) {}
+         bool operator==(const Key& o) const noexcept {
+-            return std::memcmp(this, &o, sizeof(Key)) == 0;
++            return zeg::zisk::zisk_xmemcmp<sizeof(Key)>(this, &o) == 0;
+         }
+     };
+     static_assert(sizeof(Key) == 24 + 32, "Key must have no tail padding");
 diff --git a/cpp-guest/include/zeg/zisk_io.hpp b/cpp-guest/include/zeg/zisk_io.hpp
 index 9c2b917..0d02b93 100644
 --- a/cpp-guest/include/zeg/zisk_io.hpp
@@ -108,7 +207,7 @@ index 99107f7..70c15e7 100644
      const uint8_t* code, size_t size, uint64_t* bitmap) {
      if (size == 0 || (((uintptr_t)code | (uintptr_t)bitmap) & 7) != 0) return ZKVM_EFAIL;
 diff --git a/cpp-guest/zisk/zkvm_mem.h b/cpp-guest/zisk/zkvm_mem.h
-index d777bf0..7df98ec 100644
+index d777bf0..785125c 100644
 --- a/cpp-guest/zisk/zkvm_mem.h
 +++ b/cpp-guest/zisk/zkvm_mem.h
 @@ -32,7 +32,7 @@ extern "C" {
@@ -120,7 +219,7 @@ index d777bf0..7df98ec 100644
  
  #define ZKVM_MEM_I static inline __attribute__((always_inline))
  
-@@ -82,6 +82,13 @@ ZKVM_MEM_I void* zkvm_memset(void* dst, int c, size_t n) {
+@@ -82,6 +82,32 @@ ZKVM_MEM_I void* zkvm_memset(void* dst, int c, size_t n) {
  #undef ZKVM_MEM_IMM
  #undef ZKVM_MEM_I
  
@@ -128,7 +227,26 @@ index d777bf0..7df98ec 100644
 +
 +/* LambdaVM: the libc routines (platform/mem.S); constant small sizes inline. */
 +static inline void* zkvm_memcpy(void* dst, const void* src, size_t n) { return __builtin_memmove(dst, src, n); }
-+static inline int zkvm_memcmp(const void* a, const void* b, size_t n) { return __builtin_memcmp(a, b, n); }
++/* A constant size up to 64 compares a doubleword at a time inline (an unaligned
++ * doubleword load is one instruction here, and this clang does not expand memcmp
++ * for RISC-V); the sign of the first differing doubleword is its big-endian order. */
++static inline __attribute__((always_inline)) int zkvm_memcmp(const void* a, const void* b, size_t n) {
++    if (__builtin_constant_p(n) && n <= 64) {
++        const unsigned char* p = (const unsigned char*)a;
++        const unsigned char* q = (const unsigned char*)b;
++        size_t i = 0;
++        for (; i + 8 <= n; i += 8) {
++            uint64_t x, y;
++            __builtin_memcpy(&x, p + i, 8);
++            __builtin_memcpy(&y, q + i, 8);
++            if (x != y) return __builtin_bswap64(x) < __builtin_bswap64(y) ? -1 : 1;
++        }
++        for (; i < n; ++i)
++            if (p[i] != q[i]) return (int)p[i] - (int)q[i];
++        return 0;
++    }
++    return __builtin_memcmp(a, b, n);
++}
 +static inline void* zkvm_memset(void* dst, int c, size_t n) { return __builtin_memset(dst, c, n); }
 +
  #else /* !__riscv */

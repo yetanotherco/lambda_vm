@@ -35,6 +35,10 @@ libstdc++: `platform/runtime.cpp` supplies what the guest uses.
 - `include/zeg/zisk_io.hpp`: under `ZEG_LAMBDA`, debug bytes go to the panic message.
 - `include/zeg/run.hpp`, `src/run.cpp`: `run` can report the statement fields
   (parent state root, state root, block hash, transaction count, timestamp).
+- `zisk/zkvm_mem.h`: `zkvm_memcmp` of a constant size up to 64 compares doublewords
+  inline; `include/zeg/{accounts,contracts,storages,transient_storage,warm_keys}.hpp`:
+  their hash-key equality goes through it instead of `std::memcmp` (a library call
+  with this clang on RISC-V).
 
 ## Platform layer (`platform/`)
 
