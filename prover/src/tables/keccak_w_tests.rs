@@ -1026,6 +1026,7 @@ fn a_part_bit_of_two_is_refused_only_by_the_mask_bits() {
 
 /// The link's tuple: `(T, j, COUNT, SRC_LO, SRC_HI, OUT_LO, OUT_HI)`, the 200
 /// state bytes, the offset, the carried word's eight bytes.
+const LINK_TS: usize = 0;
 const LINK_COUNT: usize = 2;
 const LINK_SRC_LO: usize = 3;
 const LINK_OUT_LO: usize = 5;
@@ -1135,6 +1136,21 @@ fn a_digest_written_elsewhere_mid_call_is_refused_by_the_link() {
     link_forgery(LINK_OUT_LO, IN, 186, true, |run| {
         let row = run.calls[0].start + 1;
         run.ops[row].sponge.as_mut().expect("sponge").out += 0x100;
+    });
+}
+
+/// ★ The call's timestamp rides the link: a two-block call whose second block
+/// takes the timestamp before the call's (`T - 4`), so it reads its words and
+/// writes the digest at another time than the call's ECALL (memory as it
+/// stood then: here the same, so the same digest). Every later block holds
+/// the call's `T` by the link's first field alone, so the link refuses it.
+#[test]
+fn a_later_block_at_another_timestamp_is_refused_by_the_link() {
+    link_forgery(LINK_TS, IN, 186, true, |run| {
+        let row = run.calls[0].start + 1;
+        let t = run.ops[row].timestamp & 0xFFFF_FFFF;
+        assert_eq!(run.ops[row].timestamp >> 32, 1, "block 1");
+        run.ops[row].timestamp = (1 << 32) | (t - 4);
     });
 }
 
