@@ -6333,7 +6333,9 @@ mod tests {
             .each_ref()
             .map(|socket| socket.local_addr().unwrap());
         let topology = Topology::parse(&format!(
-            "coordinator {coordinator}\nworker {worker} 0 {}\ndeadlines-ms 3000 60000 60000\n\
+            // Startup is what this test is about (3 s, waited past below); the
+            // commit and opening limits only need to outlast a slow runner.
+            "coordinator {coordinator}\nworker {worker} 0 {}\ndeadlines-ms 3000 300000 300000\n\
              windows 2",
             "ab".repeat(32),
         ))
