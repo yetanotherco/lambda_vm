@@ -4,7 +4,7 @@
 #   EVMONE_SRC      evmone with ziskethone's evmone patches applied
 #   INTX_INCLUDE    intx's include/ directory
 #   ETHONE_SYSROOT  the LambdaVM sysroot (newlib C and GNU libstdc++ headers)
-#   ETHONE_CRYPTO_LIB  the Rust crypto library (crypto/, a static library)
+#   ETHONE_ACCEL_LIB  the accelerator bindings (accel/, liblambda_accel.a)
 #
 # Derived from ziskethone's cpp-guest/zisk/CMakeLists.txt. The guest sources and
 # evmone are compiled as there; the ZisK platform layer (startup, runtime, memory
@@ -25,6 +25,7 @@ endforeach()
 set(ZE ${ZISKETHONE_SRC})
 set(ZK ${ZISKETHONE_SRC}/zisk)
 set(PLATFORM ${CMAKE_CURRENT_SOURCE_DIR}/platform)
+set(ACCEL ${CMAKE_CURRENT_SOURCE_DIR}/accel)
 
 # The guest's optimization flags (the Release flags, so -mllvm pairs stay together):
 # -O3 with the LLVM inlining and unrolling limits of the Rust guests' build
@@ -46,13 +47,11 @@ list(FILTER GUEST_SRC EXCLUDE REGEX "/ffi\\.cpp$|/main\\.cpp$")
 file(GLOB EVMONE_CORE ${EVMONE_SRC}/lib/evmone/*.cpp)
 list(FILTER EVMONE_CORE EXCLUDE REGEX "/cpu_check\\.cpp$|/tracing\\.cpp$")
 
-# evmone's software precompiles where LambdaVM has nothing better: RIPEMD-160,
-# BLAKE2F and the secp256k1 software recovery (the fallback of platform/accel.cpp).
-# Every other family goes through ziskethone's EF-ABI wrappers below, onto
-# platform/accel.cpp (Keccak, SHA-256, secp256k1 recovery) or the Rust crypto
-# library (MODEXP, BN254, BLS12-381, KZG, P-256).
+# Every precompile family goes through ziskethone's EF-ABI wrappers below onto the
+# accelerator bindings (accel/, liblambda_accel.a), as in ziskethone's ZisK build.
+# evmone's secp256k1.cpp stays: the ECRECOVER precompile's own path.
 file(GLOB PRECOMP_SRC ${EVMONE_SRC}/lib/evmone_precompiles/*.cpp)
-list(FILTER PRECOMP_SRC EXCLUDE REGEX "/bls\\.cpp$|/kzg\\.cpp$|/kzg_precomputed_lines\\.cpp$|/modexp\\.cpp$|/bn254\\.cpp$|/secp256r1\\.cpp$|/sha256\\.cpp$")
+list(FILTER PRECOMP_SRC EXCLUDE REGEX "/bls\\.cpp$|/kzg\\.cpp$|/kzg_precomputed_lines\\.cpp$|/modexp\\.cpp$|/bn254\\.cpp$|/secp256r1\\.cpp$|/sha256\\.cpp$|/blake2b\\.cpp$|/ripemd160\\.cpp$")
 set(STATE_SRC ${EVMONE_SRC}/test/state/precompiles.cpp)
 
 set(ZISK_WRAPPERS
@@ -64,6 +63,8 @@ set(ZISK_WRAPPERS
   ${ZK}/bls12_381_kzg.cpp
   ${ZK}/bn254_eip196.cpp
   ${ZK}/secp256r1_p256.cpp
+  ${ZK}/ripemd160_zisk.cpp
+  ${ZK}/blake2b_zisk.cpp
   ${ZK}/stdcxx_stubs.cpp
   ${ZK}/tracer_stubs.cpp)
 
@@ -71,8 +72,7 @@ set(PLATFORM_SRC
   ${PLATFORM}/main.cpp
   ${PLATFORM}/start.S
   ${PLATFORM}/mem.S
-  ${PLATFORM}/runtime.cpp
-  ${PLATFORM}/accel.cpp)
+  ${PLATFORM}/runtime.cpp)
 
 add_executable(ethone.elf
   ${GUEST_SRC} ${EVMONE_CORE} ${PRECOMP_SRC} ${STATE_SRC}
@@ -99,10 +99,14 @@ set_source_files_properties(${STATE_SRC} PROPERTIES
 # runtime.cpp's allocator copies with memcpy: keep it an out-of-line call.
 set_source_files_properties(${PLATFORM}/runtime.cpp PROPERTIES COMPILE_OPTIONS "-fno-builtin")
 
+# ziskethone's zisk/ ABI headers come before the bindings' (accel/include): its
+# patched zkvm_u256_le.h takes platform/zkvm_u256_le_lambda.h (ADD/SUB/MUL/EXP inline,
+# the division ops the bindings'); the other headers declare the same functions.
 target_include_directories(ethone.elf PRIVATE
   ${PLATFORM}
   ${ZE}/include
   ${ZK}
+  ${ACCEL}/include
   ${EVMONE_SRC}/include
   ${EVMONE_SRC}/evmc/include
   ${EVMONE_SRC}
@@ -125,7 +129,7 @@ endif()
 target_link_options(ethone.elf PRIVATE
   -fuse-ld=lld -nostdlib -static
   -Wl,--gc-sections -Wl,-e,_start -Wl,-Map,${CMAKE_CURRENT_BINARY_DIR}/ethone.map)
-if(NOT ETHONE_CRYPTO_LIB)
-  message(FATAL_ERROR "ETHONE_CRYPTO_LIB is not set (run build.sh)")
+if(NOT ETHONE_ACCEL_LIB)
+  message(FATAL_ERROR "ETHONE_ACCEL_LIB is not set (run build.sh)")
 endif()
-target_link_libraries(ethone.elf PRIVATE ${ETHONE_CRYPTO_LIB} ${ETHONE_LIBGCC})
+target_link_libraries(ethone.elf PRIVATE ${ETHONE_ACCEL_LIB} ${ETHONE_LIBGCC})

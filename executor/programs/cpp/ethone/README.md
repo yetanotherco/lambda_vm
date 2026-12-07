@@ -31,7 +31,7 @@ libstdc++: `platform/runtime.cpp` supplies what the guest uses.
 - `zisk/zkvm_u256_le.h`: under `ZEG_LAMBDA`, the U256 ABI from `platform/zkvm_u256_le_lambda.h`.
 - `zisk/zkvm_mem.h`, `zisk/zkvm_accelerators.h`, `zisk/zkvm_evm.h`: under `ZEG_LAMBDA`,
   no ZisK CSR markers (the memory functions are libc's, `platform/mem.S`; the JUMPDEST
-  bitmap is `platform/accel.cpp`'s).
+  bitmap and the bare Keccak-f are the accelerator bindings').
 - `include/zeg/zisk_io.hpp`: under `ZEG_LAMBDA`, debug bytes go to the panic message.
 - `include/zeg/run.hpp`, `src/run.cpp`: `run` can report the statement fields
   (parent state root, state root, block hash, transaction count, timestamp).
@@ -50,20 +50,19 @@ libstdc++: `platform/runtime.cpp` supplies what the guest uses.
   (`executor/src/ethrex_output.rs`). Mainnet, BPO2 rules, as `ethrex_gp2`.
 - `runtime.cpp`: allocator (ziskethone's two-ended bump arena), EF I/O, libstdc++ ABI.
 - `mem.S`: `memcpy`/`memmove`/`memset` on the copy calls, `memcmp`, as the Rust guests.
-- `accel.cpp`: Keccak-256, SHA-256, secp256k1 recovery and the JUMPDEST bitmap on
-  LambdaVM calls.
-  RIPEMD-160 and BLAKE2F are evmone's software.
-- `zkvm_u256_le_lambda.h`: the U256 ABI of ziskethone's evmone patches: the crypto
-  library's opcode hooks for DIV, SDIV, MOD, SMOD, ADDMOD and MULMOD, intx otherwise.
+- `zkvm_u256_le_lambda.h`: the U256 ABI of ziskethone's evmone patches: ADD, SUB, MUL
+  and EXP inline (intx), the division ops the accelerator bindings'.
 
-## Crypto library (`crypto/`)
+## Accelerator bindings (`accel/`)
 
-A Rust static library on the ethrex guest's provider (`crypto/ethrex-crypto`): MODEXP,
-BN254 (G1 add, G1 mul, pairing), the EIP-2537 BLS12-381 operations, KZG point
-evaluation and P-256 as the EF `zkvm_*` functions, plus the U256 opcode hooks. It
-builds `lambda-vm-syscalls` with `external-runtime`: the C++ runtime keeps the entry,
-the memory routines and the heap (Rust allocates through `malloc`).
+ziskethone's EF zkVM C ABI (`zkvm_accelerators.h`, `zkvm_evm.h`, `zkvm_u256_le.h`) on
+LambdaVM, as a Rust static library over the ethrex guest's provider
+(`crypto/ethrex-crypto`): Keccak-256, SHA-256, secp256k1 recovery, P-256, MODEXP, BN254,
+BLS12-381, KZG point evaluation, the U256 division ops on the arithmetic calls, and
+the JUMPDEST call; RIPEMD-160 and BLAKE2F in software. Known-answer tests:
+`accel/build.sh`, `accel/selftest/`. It builds `lambda-vm-syscalls` with
+`external-runtime`: the C++ runtime keeps the entry, the memory routines and the heap
+(Rust allocates through `malloc`, `calloc` and `aligned_alloc`).
 
-Build options: ziskethone's evmone backend, JUMPDEST analysis on the JUMPDEST call
-(`zkvm_evm_jumpdest_bitmap` in `accel.cpp`), block-hash public output mode (no
-EIP-8025 root).
+Build options: ziskethone's evmone backend, JUMPDEST analysis on the JUMPDEST call,
+block-hash public output mode (no EIP-8025 root).

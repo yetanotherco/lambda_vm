@@ -2,12 +2,11 @@
 // LambdaVM, for the evmone opcodes its patches route through it (ADD, SUB, MUL,
 // DIV, SDIV, MOD, SMOD, ADDMOD, MULMOD, EXP).
 //
-// DIV, SDIV, MOD, SMOD, ADDMOD and MULMOD first ask the Rust crypto library's opcode
-// hooks (the arithmetic calls, crypto/src/lib.rs), which decline the operands where
-// software is cheaper or a call would be refused; the rest is portable intx
-// arithmetic. intx's uint256 is four 64-bit words, least significant first, which
-// is exactly zkvm_u256_le. EVM semantics: a zero divisor or modulus gives 0; every
-// result may alias an input (each is computed before it is stored).
+// DIV, SDIV, MOD, SMOD, ADDMOD and MULMOD are the accelerator bindings' (accel/,
+// one ARITH256 call or a cheap path for small divisors). ADD, SUB, MUL and EXP are
+// inline intx arithmetic here: an out-of-line call per opcode costs more. intx's
+// uint256 is four 64-bit words, least significant first, which is exactly
+// zkvm_u256_le. Every result may alias an input.
 #pragma once
 
 #include <intx/intx.hpp>
@@ -16,13 +15,16 @@
 
 typedef struct { uint64_t limbs[4]; } zkvm_u256_le;
 
+// The bindings' symbols, under names that do not clash with the inline functions below.
 extern "C" {
-bool ethone_u256_addmod(const uint64_t* a, const uint64_t* b, const uint64_t* m, uint64_t* r);
-bool ethone_u256_mulmod(const uint64_t* a, const uint64_t* b, const uint64_t* m, uint64_t* r);
-bool ethone_u256_div(const uint64_t* a, const uint64_t* b, uint64_t* r);
-bool ethone_u256_mod(const uint64_t* a, const uint64_t* b, uint64_t* r);
-bool ethone_u256_sdiv(const uint64_t* a, const uint64_t* b, uint64_t* r);
-bool ethone_u256_smod(const uint64_t* a, const uint64_t* b, uint64_t* r);
+zkvm_status zkvm_u256_le_accel_addmod(const zkvm_u256_le*, const zkvm_u256_le*, const zkvm_u256_le*,
+                                      zkvm_u256_le*) asm("zkvm_u256_le_addmod");
+zkvm_status zkvm_u256_le_accel_mulmod(const zkvm_u256_le*, const zkvm_u256_le*, const zkvm_u256_le*,
+                                      zkvm_u256_le*) asm("zkvm_u256_le_mulmod");
+zkvm_status zkvm_u256_le_accel_div(const zkvm_u256_le*, const zkvm_u256_le*, zkvm_u256_le*) asm("zkvm_u256_le_div");
+zkvm_status zkvm_u256_le_accel_mod(const zkvm_u256_le*, const zkvm_u256_le*, zkvm_u256_le*) asm("zkvm_u256_le_mod");
+zkvm_status zkvm_u256_le_accel_sdiv(const zkvm_u256_le*, const zkvm_u256_le*, zkvm_u256_le*) asm("zkvm_u256_le_sdiv");
+zkvm_status zkvm_u256_le_accel_smod(const zkvm_u256_le*, const zkvm_u256_le*, zkvm_u256_le*) asm("zkvm_u256_le_smod");
 }
 
 namespace zkvm_u256_le_lambda {
@@ -52,42 +54,24 @@ ZKVM_U256_LE_LAMBDA zkvm_u256_le_mul(const zkvm_u256_le* a, const zkvm_u256_le* 
     return ZKVM_EOK;
 }
 ZKVM_U256_LE_LAMBDA zkvm_u256_le_div(const zkvm_u256_le* a, const zkvm_u256_le* b, zkvm_u256_le* r) {
-    using namespace zkvm_u256_le_lambda;
-    if (ethone_u256_div(a->limbs, b->limbs, r->limbs)) return ZKVM_EOK;
-    put(r, u(b) != 0 ? u(a) / u(b) : intx::uint256{0});
-    return ZKVM_EOK;
+    return zkvm_u256_le_accel_div(a, b, r);
 }
 ZKVM_U256_LE_LAMBDA zkvm_u256_le_mod(const zkvm_u256_le* a, const zkvm_u256_le* b, zkvm_u256_le* r) {
-    using namespace zkvm_u256_le_lambda;
-    if (ethone_u256_mod(a->limbs, b->limbs, r->limbs)) return ZKVM_EOK;
-    put(r, u(b) != 0 ? u(a) % u(b) : intx::uint256{0});
-    return ZKVM_EOK;
+    return zkvm_u256_le_accel_mod(a, b, r);
 }
 ZKVM_U256_LE_LAMBDA zkvm_u256_le_sdiv(const zkvm_u256_le* a, const zkvm_u256_le* b, zkvm_u256_le* r) {
-    using namespace zkvm_u256_le_lambda;
-    if (ethone_u256_sdiv(a->limbs, b->limbs, r->limbs)) return ZKVM_EOK;
-    put(r, u(b) != 0 ? intx::sdivrem(u(a), u(b)).quot : intx::uint256{0});
-    return ZKVM_EOK;
+    return zkvm_u256_le_accel_sdiv(a, b, r);
 }
 ZKVM_U256_LE_LAMBDA zkvm_u256_le_smod(const zkvm_u256_le* a, const zkvm_u256_le* b, zkvm_u256_le* r) {
-    using namespace zkvm_u256_le_lambda;
-    if (ethone_u256_smod(a->limbs, b->limbs, r->limbs)) return ZKVM_EOK;
-    put(r, u(b) != 0 ? intx::sdivrem(u(a), u(b)).rem : intx::uint256{0});
-    return ZKVM_EOK;
+    return zkvm_u256_le_accel_smod(a, b, r);
 }
 ZKVM_U256_LE_LAMBDA zkvm_u256_le_addmod(const zkvm_u256_le* a, const zkvm_u256_le* b,
                                         const zkvm_u256_le* n, zkvm_u256_le* r) {
-    using namespace zkvm_u256_le_lambda;
-    if (ethone_u256_addmod(a->limbs, b->limbs, n->limbs, r->limbs)) return ZKVM_EOK;
-    put(r, u(n) != 0 ? intx::addmod(u(a), u(b), u(n)) : intx::uint256{0});
-    return ZKVM_EOK;
+    return zkvm_u256_le_accel_addmod(a, b, n, r);
 }
 ZKVM_U256_LE_LAMBDA zkvm_u256_le_mulmod(const zkvm_u256_le* a, const zkvm_u256_le* b,
                                         const zkvm_u256_le* n, zkvm_u256_le* r) {
-    using namespace zkvm_u256_le_lambda;
-    if (ethone_u256_mulmod(a->limbs, b->limbs, n->limbs, r->limbs)) return ZKVM_EOK;
-    put(r, u(n) != 0 ? intx::mulmod(u(a), u(b), u(n)) : intx::uint256{0});
-    return ZKVM_EOK;
+    return zkvm_u256_le_accel_mulmod(a, b, n, r);
 }
 ZKVM_U256_LE_LAMBDA zkvm_u256_le_exp(const zkvm_u256_le* base, const zkvm_u256_le* exponent,
                                      zkvm_u256_le* r) {

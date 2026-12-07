@@ -11,8 +11,8 @@
 #   - intx at INTX_VERSION (the version evmone's Hunter config pins), plus
 #     patches/intx.patch.
 # The LambdaVM platform layer (startup, runtime, memory routines, accelerator calls)
-# is platform/; the Rust crypto library (MODEXP, BN254, BLS12-381, KZG, P-256 and the
-# U256 opcode hooks on the ethrex guest's provider) is crypto/. CMakeLists.txt lists
+# is platform/; the accelerator bindings (every precompile family, the U256 division
+# ops and JUMPDEST, on the ethrex guest's provider) are accel/. CMakeLists.txt lists
 # every compiled file.
 #
 # Needs clang-18 + ld.lld-18 (CLANG, CLANGXX), cmake >= 3.22, git, curl, the Rust guest
@@ -79,19 +79,19 @@ if [ ! -f "$stamp" ]; then
     touch "$stamp"
 fi
 
-# --- the Rust crypto library (crypto/) ------------------------------------------
-CRYPTO_TARGET=$WORK/crypto-target
+# --- the accelerator bindings (accel/, liblambda_accel.a) ------------------------
+ACCEL_TARGET=$WORK/accel-target
 (
-    cd "$HERE/crypto"
-    CARGO_TARGET_DIR=$CRYPTO_TARGET \
+    cd "$HERE/accel/rust"
+    CARGO_TARGET_DIR=$ACCEL_TARGET \
     CFLAGS_riscv64im_lambda_vm_elf="--target=riscv64 -march=rv64im -mabi=lp64 --sysroot=$SYSROOT_DIR" \
-    rustup run nightly-2026-02-01 cargo build --release --locked \
+    rustup run nightly-2026-02-01 cargo build --release --locked --lib \
         --target "$REPO/executor/programs/riscv64im-lambda-vm-elf.json" \
         -Z build-std=core,alloc,std,compiler_builtins,panic_abort \
         -Z build-std-features=compiler-builtins-mem \
         -Z json-target-spec
 )
-CRYPTO_LIB=$CRYPTO_TARGET/riscv64im-lambda-vm-elf/release/libethone_crypto.a
+ACCEL_LIB=$ACCEL_TARGET/riscv64im-lambda-vm-elf/release/liblambda_accel.a
 
 # --- build ---------------------------------------------------------------------
 BUILD=${ETHONE_BUILD:-$WORK/build}
@@ -99,7 +99,7 @@ cmake -S "$HERE" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_TOOLCHAIN_FILE="$HERE/toolchain.cmake" \
     -DCMAKE_C_COMPILER="$CLANG" -DCMAKE_CXX_COMPILER="$CLANGXX" -DCMAKE_ASM_COMPILER="$CLANG" \
     -DETHONE_SYSROOT="$SYSROOT_DIR" -DZISKETHONE_SRC="$ZE/cpp-guest" \
-    -DEVMONE_SRC="$EV" -DINTX_INCLUDE="$IX/include" -DETHONE_CRYPTO_LIB="$CRYPTO_LIB" \
+    -DEVMONE_SRC="$EV" -DINTX_INCLUDE="$IX/include" -DETHONE_ACCEL_LIB="$ACCEL_LIB" \
     ${ETHONE_OPT:+-DETHONE_OPT="$ETHONE_OPT"} >/dev/null
 cmake --build "$BUILD" -j "$JOBS"
 mkdir -p "$(dirname "$OUT")"

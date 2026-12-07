@@ -27,7 +27,7 @@ constexpr size_t kMaxInput = 512u * 1024 * 1024;
 
 // The heap: from the end of the image to 0xC000_0000, the Rust guests' bound. Every
 // heap address is below 2^32, so no heap buffer crosses a 2^32 boundary (the calls in
-// accel.cpp rely on it).
+// the accelerator bindings rely on it).
 constexpr uintptr_t kHeapTop = 0xC0000000;
 
 // Failure message buffer: fatal() writes its line here (zeg::zisk::uart_*), and
