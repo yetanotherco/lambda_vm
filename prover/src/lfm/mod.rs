@@ -103,7 +103,6 @@ pub mod word;
 
 pub use airs::{LfmAirs, NUM_LFM_CHIPS};
 pub use builder::{ArenaSchema, LfmBuilder, LfmProgramSource};
-pub use commit::{commit_columns, commit_group, commit_lde_columns, lde_columns};
 pub use compiler::{ColumnGroup, LfmColumnGroups, LfmProgram, compile};
 pub use executor::{LfmExecError, LfmExecution, LfmRecords, execute};
 pub use hash::HasherKind;

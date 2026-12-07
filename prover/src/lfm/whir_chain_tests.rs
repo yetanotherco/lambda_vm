@@ -446,3 +446,37 @@ pub(super) fn program_digest(program: &LfmProgram) -> String {
     h.update(format!("{:?}", program.arena_schema).as_bytes());
     hex(&h.finalize())
 }
+
+/// ★ Under `BlockFormat::DEFAULT` every block chain is the WHIR round form, so
+/// the lean leaf check ([`super::whir_chain::LeafQuery::Lean`], the default's)
+/// has no tail round at any stack up to the round form's bound: the tail
+/// phase, the successor openings and the slot mux are other formats' code. The
+/// day a default chain has a tail round, this refuses and the claim is
+/// re-examined.
+#[test]
+fn the_default_formats_block_chains_have_no_tail_round() {
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let config = format.chain_config(&[(64, 21), (8, 20)]);
+    assert!(
+        matches!(
+            config.format.rounds,
+            multilinear::whir_chain::RoundForm::Whir(_)
+        ),
+        "the default's chains run the WHIR round form"
+    );
+    for n_stack in 20..=crate::block_whir::B3_ROUND_FORM_STACK_BOUND {
+        let shape = super::whir_chain::ChainShape {
+            query: format.leaf_query,
+            ..super::whir_chain::ChainShape::for_hash(
+                &config,
+                n_stack,
+                super::edsl::WrapHash::Blake3,
+            )
+        };
+        assert!(shape.whir(), "stack 2^{n_stack}: the round form");
+        assert!(
+            (0..shape.rounds()).all(|r| !shape.tail_round(r)),
+            "stack 2^{n_stack}: a tail round under the default"
+        );
+    }
+}

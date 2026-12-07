@@ -35,10 +35,9 @@ const HI_MAX: u64 = 0xFFFF_FFFF;
 enum Append {
     /// Compile-time bytes, any length, any alignment.
     Const(Vec<u8>),
-    /// `byte_len` machine-computed bytes carried as `ceil(byte_len / 4)` `u32`
-    /// halves, four bytes each little-endian. The trailing half carries only
-    /// its low `byte_len % 4` bytes.
-    Bytes { halves: Vec<Felt>, byte_len: usize },
+    /// Machine-computed bytes carried as `u32` halves, four bytes each
+    /// little-endian: every producer appends whole halves.
+    Bytes { halves: Vec<Felt> },
 }
 
 impl Append {
@@ -47,14 +46,9 @@ impl Append {
     fn push_pieces(&self, out: &mut Vec<SegPiece>) {
         match self {
             Append::Const(bytes) => out.push(SegPiece::Const(bytes.clone())),
-            Append::Bytes { halves, byte_len } => {
-                let full = byte_len / BYTES_PER_HALF;
-                let rem = byte_len % BYTES_PER_HALF;
-                if full > 0 {
-                    out.push(SegPiece::Halves(halves[..full].to_vec()));
-                }
-                if rem > 0 {
-                    out.push(SegPiece::Partial(halves[full], rem));
+            Append::Bytes { halves } => {
+                if !halves.is_empty() {
+                    out.push(SegPiece::Halves(halves.clone()));
                 }
             }
         }
@@ -70,10 +64,6 @@ enum SegPiece {
     /// Machine-computed `u32` halves, four bytes each little-endian. Opaque
     /// felts, so they must land on a 4-byte boundary of the segment.
     Halves(Vec<Felt>),
-    /// A machine half carrying only its low `n` bytes (`n` in `1..4`) — the
-    /// trailing piece of a byte string whose length is not a multiple of four.
-    /// The packer masks it and pins the unused high bytes to zero.
-    Partial(Felt, usize),
 }
 
 /// A 64-bit candidate as the two `u32` halves the machine actually holds:
@@ -130,7 +120,6 @@ impl TranscriptReplay {
         self.assert_appendable();
         self.segment.push(Append::Bytes {
             halves: halves.to_vec(),
-            byte_len: BYTES_PER_HALF * halves.len(),
         });
         self.segment_len += BYTES_PER_HALF * halves.len();
         // Absorbing invalidates the buffer: a later challenge must depend on
@@ -208,7 +197,6 @@ impl TranscriptReplay {
     pub fn append_halves_misaligned(&mut self, halves: &[Felt]) {
         self.segment.push(Append::Bytes {
             halves: halves.to_vec(),
-            byte_len: BYTES_PER_HALF * halves.len(),
         });
         self.segment_len += BYTES_PER_HALF * halves.len();
         self.out_pos = SQUEEZE_LEN;
@@ -247,10 +235,7 @@ impl TranscriptReplay {
         for w in rev {
             halves.extend_from_slice(&b.unpack(w));
         }
-        self.segment = vec![Append::Bytes {
-            halves,
-            byte_len: SQUEEZE_LEN,
-        }];
+        self.segment = vec![Append::Bytes { halves }];
         self.segment_len = SQUEEZE_LEN;
         (plain, rev)
     }
@@ -519,15 +504,6 @@ impl Packer {
         self.push_partial(b, d, BYTES_PER_HALF);
     }
 
-    /// Mask to the live bytes and pin the unused bytes to zero. Otherwise a hinted high byte can
-    /// alter the absorbed string beyond its declared length.
-    fn push_masked(&mut self, b: &mut LfmBuilder, v: Felt, nbytes: usize) {
-        let (lo, hi) = split_half(b, v, nbytes);
-        let zero = b.felt_const(FE::zero());
-        b.assert_eq(hi, zero);
-        self.push_partial(b, lo, nbytes);
-    }
-
     fn finish(mut self, b: &mut LfmBuilder) -> Vec<Felt> {
         match self.partial {
             // A trailing partial half's unused high bytes are zero either way.
@@ -592,7 +568,6 @@ fn pack_pieces(pieces: &[SegPiece], b: &mut LfmBuilder) -> Vec<Felt> {
                     p.push_half(b, *h);
                 }
             }
-            SegPiece::Partial(v, nbytes) => p.push_masked(b, *v, *nbytes),
         }
     }
     p.finish(b)

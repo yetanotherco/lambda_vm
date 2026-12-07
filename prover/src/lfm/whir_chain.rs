@@ -240,7 +240,9 @@ pub enum LeafQuery {
     /// block (or the final value). A superset of the sampled positions, so a
     /// leaf accepts only what the host verifier's query checks for those
     /// rounds accept. The rounds' query draws stay in the transcript, their
-    /// bits unused. The default.
+    /// bits unused. The default; under the WHIR round form
+    /// (`BlockFormat::DEFAULT`'s) or a final polynomial no round is a tail
+    /// round, so it checks every round as [`Self::V1`] does.
     #[default]
     Lean,
 }
