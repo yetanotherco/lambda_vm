@@ -24,11 +24,9 @@ use multilinear::stacking::StackedLayout;
 use multilinear::whir_chain::{
     CapPolicy, ChainConfig, ChainFormat, FirstFold, GrindBits, WhirFolds,
 };
-use multilinear::whir_hash::{Blake3Whir, WhirHash};
 
 type FE = FieldElement<F>;
 type EE = FieldElement<Ext>;
-type H = Blake3Whir;
 
 fn column(num_vars: usize, seed: u64) -> Mle<F> {
     Mle::new(
@@ -109,9 +107,9 @@ fn case(n_stack: usize, polys: usize) -> Case {
     }
 }
 
-fn commit(c: &Case, resident: Option<&gpu::ResidentColumns>) -> StackedCommitment<F, H> {
+fn commit(c: &Case, resident: Option<&gpu::ResidentColumns>) -> StackedCommitment<F> {
     let columns = multilinear::stacking::borrow(&c.columns);
-    StackedCommitment::<F, H>::commit(
+    StackedCommitment::<F>::commit(
         c.layout.clone(),
         &columns,
         resident.map(|store| (store, 0)),
@@ -123,21 +121,23 @@ fn commit(c: &Case, resident: Option<&gpu::ResidentColumns>) -> StackedCommitmen
 /// Opens `stacked` and checks the host verifier takes it.
 fn open(
     c: &Case,
-    stacked: &StackedCommitment<F, H>,
+    stacked: &StackedCommitment<F>,
     resident: Option<&gpu::ResidentColumns>,
 ) -> StackedProof<F, Ext> {
     let columns = multilinear::stacking::borrow(&c.columns);
-    let proof = stacked_eval::prove::<F, Ext, _, H, _>(
+    let proof = stacked_eval::prove::<F, Ext, _, _>(
         stacked,
         &columns,
         resident.map(|store| (store, 0)),
         &Claimed::PerColumn(&c.points),
         &c.values,
         &config(),
-        &mut DefaultTranscript::<Ext, <H as WhirHash>::Transcript>::new(b"whir-room-device"),
+        &mut DefaultTranscript::<Ext, multilinear::whir_hash::WhirTranscriptHash>::new(
+            b"whir-room-device",
+        ),
     )
     .unwrap();
-    stacked_eval::verify::<F, Ext, _, H>(
+    stacked_eval::verify::<F, Ext, _>(
         &proof,
         &c.layout,
         &stacked.roots(),
@@ -145,7 +145,9 @@ fn open(
         &c.values,
         stacked.domain(),
         &config(),
-        &mut DefaultTranscript::<Ext, <H as WhirHash>::Transcript>::new(b"whir-room-device"),
+        &mut DefaultTranscript::<Ext, multilinear::whir_hash::WhirTranscriptHash>::new(
+            b"whir-room-device",
+        ),
     )
     .unwrap_or_else(|e| panic!("the host verifier refused the proof: {e:?}"));
     proof

@@ -18,14 +18,12 @@ use multilinear::whir::Domain;
 use multilinear::whir_chain::{
     ChainConfig, ChainFormat, FirstFold, GrindBits, GroupFold, LeafOrder, Round0Trees, WhirFolds,
 };
-use multilinear::whir_hash::{Blake3Whir, WhirHash};
 
-pub type H = Blake3Whir;
 pub type FE = FieldElement<F>;
 pub type EE = FieldElement<Ext>;
 
-pub fn sponge() -> <H as WhirHash>::Sponge {
-    let mut t = H::sponge();
+pub fn sponge() -> multilinear::whir_hash::WhirSponge {
+    let mut t = multilinear::whir_hash::whir_sponge();
     t.append_bytes(b"whir-joint-tree-device-b3");
     t
 }
@@ -152,7 +150,7 @@ impl Stack {
         label: &str,
     ) {
         let domain = Domain::<F>::new(self.layout.n_stack() + cfg.log_blowup).unwrap();
-        verify::<F, Ext, _, H>(
+        verify::<F, Ext, _>(
             proof,
             &self.layout,
             roots,

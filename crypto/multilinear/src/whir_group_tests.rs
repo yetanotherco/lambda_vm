@@ -31,7 +31,6 @@ use crate::{
         index_vars,
     },
     whir_commit::Commitment,
-    whir_hash::{Blake3Whir, WhirHash},
     whir_round::{GroupedRoundProof, RoundProof},
 };
 
@@ -83,7 +82,7 @@ struct Opened<E: IsField> {
     proof: StackedProof<F, E>,
 }
 
-fn open<E, H, T>(
+fn open<E, T>(
     heights: &[usize],
     n_stack: usize,
     cfg: &ChainConfig,
@@ -95,7 +94,6 @@ where
     E: IsField + Send + Sync + 'static,
     FieldElement<E>: AsBytes + Send + Sync,
     T: IsTranscript<E>,
-    H: WhirHash,
 {
     let columns: Vec<Mle<F>> = heights
         .iter()
@@ -117,9 +115,9 @@ where
         .map(|(c, p)| c.evaluate_in(p))
         .collect::<Result<Vec<_>, _>>()?;
     let layout = StackedLayout::build(heights, n_stack)?;
-    let stacked = StackedCommitment::<F, H>::commit(layout.clone(), &borrow(&columns), None, cfg)?;
+    let stacked = StackedCommitment::<F>::commit(layout.clone(), &borrow(&columns), None, cfg)?;
     let roots = stacked.roots();
-    let proof = prove::<F, E, T, H, _>(
+    let proof = prove::<F, E, T, _>(
         &stacked,
         &borrow(&columns),
         None,
@@ -138,7 +136,7 @@ where
     })
 }
 
-fn check<E, H, T>(
+fn check<E, T>(
     o: &Opened<E>,
     proof: &StackedProof<F, E>,
     cfg: &ChainConfig,
@@ -149,9 +147,8 @@ where
     E: IsField + Send + Sync + 'static,
     FieldElement<E>: AsBytes + Send + Sync,
     T: IsTranscript<E>,
-    H: WhirHash,
 {
-    verify::<F, E, T, H>(
+    verify::<F, E, T>(
         proof,
         &o.layout,
         &o.roots,
@@ -164,8 +161,8 @@ where
 }
 
 /// The tower production runs: base-field stacks, extension challenges.
-fn tower() -> <Blake3Whir as WhirHash>::Sponge {
-    let mut t = Blake3Whir::sponge();
+fn tower() -> crate::whir_hash::WhirSponge {
+    let mut t = crate::whir_hash::whir_sponge();
     t.append_bytes(b"onechain");
     t
 }
@@ -176,7 +173,7 @@ fn base() -> DefaultTranscript<F> {
 }
 
 fn open_tower(heights: &[usize], n_stack: usize, cfg: &ChainConfig) -> Opened<Ext> {
-    open::<Ext, Blake3Whir, _>(heights, n_stack, cfg, 3, tower).unwrap()
+    open::<Ext, _>(heights, n_stack, cfg, 3, tower).unwrap()
 }
 
 fn check_tower(
@@ -184,13 +181,13 @@ fn check_tower(
     proof: &StackedProof<F, Ext>,
     cfg: &ChainConfig,
 ) -> Result<(), Error> {
-    check::<Ext, Blake3Whir, _>(o, proof, cfg, tower)
+    check::<Ext, _>(o, proof, cfg, tower)
 }
 
 /// [`check`] with the refusal's cause: the chain, and the check inside it that
 /// refused ([`verify_traced`]) — what a negative asserts, so it cannot pass on
 /// another error.
-fn trace<E, H, T>(
+fn trace<E, T>(
     o: &Opened<E>,
     proof: &StackedProof<F, E>,
     cfg: &ChainConfig,
@@ -201,9 +198,8 @@ where
     E: IsField + Send + Sync + 'static,
     FieldElement<E>: AsBytes + Send + Sync,
     T: IsTranscript<E>,
-    H: WhirHash,
 {
-    verify_traced::<F, E, T, H>(
+    verify_traced::<F, E, T>(
         proof,
         &o.layout,
         &o.roots,
@@ -220,7 +216,7 @@ fn trace_tower(
     proof: &StackedProof<F, Ext>,
     cfg: &ChainConfig,
 ) -> Result<(), Refusal> {
-    trace::<Ext, Blake3Whir, _>(o, proof, cfg, tower)
+    trace::<Ext, _>(o, proof, cfg, tower)
 }
 
 /// Chain 0 (over polynomials 0..), refused by `cause`.
@@ -368,7 +364,7 @@ fn a_chain_count_other_than_the_split_is_refused() {
     );
     // The chain verifier itself takes no run wider than four, nor an empty one.
     for roots in [&o5.roots[..], &o5.roots[..0]] {
-        let refused = whir_chain::verify_grouped::<F, Ext, _, _, Blake3Whir>(
+        let refused = whir_chain::verify_grouped::<F, Ext, _, _>(
             &o5.proof.polys[0],
             roots,
             |_: &[EE]| Ok(EE::one()),
@@ -445,7 +441,7 @@ fn a_root_slice_other_than_one_per_polynomial_is_refused() {
     let mut long = o.roots.clone();
     long.push(o.roots[0]);
     for roots in [&o.roots[..2], &long[..]] {
-        let refused = verify::<F, Ext, _, Blake3Whir>(
+        let refused = verify::<F, Ext, _>(
             &o.proof,
             &o.layout,
             roots,
@@ -876,9 +872,7 @@ fn random_layouts_round_trip() {
             let at = next(polys as u64) as usize;
             let mut heights = vec![n; polys - 1];
             heights.splice(at..at, shorts);
-            let o =
-                open::<Ext, Blake3Whir, _>(&heights, n, &cfg, n as u64 + 17 * polys as u64, tower)
-                    .unwrap();
+            let o = open::<Ext, _>(&heights, n, &cfg, n as u64 + 17 * polys as u64, tower).unwrap();
             assert_eq!(o.layout.num_polys(), polys, "n={n} heights={heights:?}");
             check_tower(&o, &o.proof, &cfg)
                 .unwrap_or_else(|e| panic!("n={n} P={polys} {heights:?}: {e:?}"));
@@ -941,7 +935,7 @@ fn blocks_from_another_tree_or_position_are_refused() {
 #[test]
 fn a_combination_preserving_forgery_is_refused_by_the_paths() {
     let cfg = indexed(Some(6), 4, 3);
-    let o = open::<F, Blake3Whir, _>(&[N3; 3], N3, &cfg, 5, base).unwrap();
+    let o = open::<F, _>(&[N3; 3], N3, &cfg, 5, base).unwrap();
     // `ρ`, replayed: the values, γ, then round 0's messages (no grind bits).
     let mut t = base();
     for v in &o.values {
@@ -970,11 +964,11 @@ fn a_combination_preserving_forgery_is_refused_by_the_paths() {
     let kept = crate::whir_round::combine_blocks(&g.current[1], &[eq_index(rho, 0), e1, e2]);
     assert_eq!(kept, honest, "the forgery keeps the combination");
     assert_eq!(
-        trace::<F, Blake3Whir, _>(&o, &forged, &cfg, base),
+        trace::<F, _>(&o, &forged, &cfg, base),
         in_chain_0(Error::GroupedOpeningRejected { query: 1, tree: 1 }),
         "tree 1's own opening, not the fold"
     );
-    check::<F, Blake3Whir, _>(&o, &o.proof, &cfg, base).unwrap();
+    check::<F, _>(&o, &o.proof, &cfg, base).unwrap();
 }
 
 // ─────────────────── from the code review ───────────────────
@@ -1042,7 +1036,7 @@ fn successor_blocks_follow_the_schedule_not_the_proof() {
 /// [`open`] over the caller's columns, each column `i` claimed at the point
 /// [`open`] gives it under `seed` — so two stacks that differ in one column
 /// are claimed at the same points.
-fn open_columns<E, H, T>(
+fn open_columns<E, T>(
     columns: &[Mle<F>],
     n_stack: usize,
     cfg: &ChainConfig,
@@ -1054,7 +1048,6 @@ where
     E: IsField + Send + Sync + 'static,
     FieldElement<E>: AsBytes + Send + Sync,
     T: IsTranscript<E>,
-    H: WhirHash,
 {
     let heights: Vec<usize> = columns.iter().map(Mle::num_vars).collect();
     let points: Vec<Vec<FieldElement<E>>> = heights
@@ -1074,9 +1067,9 @@ where
         .unwrap();
     let layout = StackedLayout::build(&heights, n_stack).unwrap();
     let stacked =
-        StackedCommitment::<F, H>::commit(layout.clone(), &borrow(columns), None, cfg).unwrap();
+        StackedCommitment::<F>::commit(layout.clone(), &borrow(columns), None, cfg).unwrap();
     let roots = stacked.roots();
-    let proof = prove::<F, E, T, H, _>(
+    let proof = prove::<F, E, T, _>(
         &stacked,
         &borrow(columns),
         None,
@@ -1109,23 +1102,19 @@ where
 /// before any query is opened), an uncapped one at its first opening.
 #[test]
 fn a_tree_committing_another_polynomial_is_refused_at_its_own_root() {
-    fn case<H: WhirHash, T: IsTranscript<Ext>>(
-        cfg: &ChainConfig,
-        capped: bool,
-        transcript: fn() -> T,
-    ) {
+    fn case<T: IsTranscript<Ext>>(cfg: &ChainConfig, capped: bool, transcript: fn() -> T) {
         let honest: Vec<Mle<F>> = (0..3).map(|i| column(N3, 3 + 31 * i)).collect();
         for slot in 0..3 {
             let mut other = honest.clone();
             other[slot] = column(N3, 1_000 + slot as u64);
-            let a = open_columns::<Ext, H, T>(&honest, N3, cfg, 3, transcript);
-            let mut b = open_columns::<Ext, H, T>(&other, N3, cfg, 3, transcript);
+            let a = open_columns::<Ext, T>(&honest, N3, cfg, 3, transcript);
+            let mut b = open_columns::<Ext, T>(&other, N3, cfg, 3, transcript);
             assert_eq!(a.points, b.points);
             assert_ne!(a.values, b.values);
             for p in 0..3 {
                 assert_eq!(a.roots[p] == b.roots[p], p != slot, "slot {slot}: root {p}");
             }
-            assert_eq!(trace::<Ext, H, T>(&b, &b.proof, cfg, transcript), Ok(()));
+            assert_eq!(trace::<Ext, T>(&b, &b.proof, cfg, transcript), Ok(()));
             b.roots = a.roots.clone();
             let cause = if capped {
                 Error::CapRejected
@@ -1136,7 +1125,7 @@ fn a_tree_committing_another_polynomial_is_refused_at_its_own_root() {
                 }
             };
             assert_eq!(
-                trace::<Ext, H, T>(&b, &b.proof, cfg, transcript),
+                trace::<Ext, T>(&b, &b.proof, cfg, transcript),
                 in_chain_0(cause),
                 "slot {slot}, capped {capped}"
             );
@@ -1145,7 +1134,7 @@ fn a_tree_committing_another_polynomial_is_refused_at_its_own_root() {
     for cap in [CapPolicy::Fixed(2), CapPolicy::Off] {
         let mut cfg = indexed(Some(6), 4, 3);
         cfg.format.cap = cap;
-        case::<Blake3Whir, _>(&cfg, cap != CapPolicy::Off, tower);
+        case(&cfg, cap != CapPolicy::Off, tower);
     }
 }
 
@@ -1216,7 +1205,7 @@ fn an_indexed_stack_at_one_blowup_is_refused_at_the_other() {
             let wrong = at(other, GroupFold::Indexed);
             let domain = Domain::<F>::new(N3 + other).unwrap();
             assert!(
-                verify::<F, Ext, _, Blake3Whir>(
+                verify::<F, Ext, _>(
                     &o.proof,
                     &o.layout,
                     &o.roots,

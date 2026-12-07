@@ -99,7 +99,6 @@ use multilinear::{
     whir::Domain,
     whir_chain::{ArgueFormat, ChainConfig, StackVars},
     whir_commit::Commitment,
-    whir_hash::WhirHash,
 };
 
 use crate::phase_b_split;
@@ -2347,10 +2346,9 @@ where
 /// proves the derived commitment takes the values each table's own argument
 /// settled on, at that table's point. One stack a group pays one chain for all
 /// of its prepared tables.
-pub struct BlockPrepared<'a, F, H>
+pub struct BlockPrepared<'a, F>
 where
     F: IsFFTField + IsPrimeField + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
 {
     /// Backend holding this stack. A retired stack can be opened anywhere.
@@ -2360,7 +2358,7 @@ where
     /// The tables it settles, in stack order: each table's position in the
     /// proof's table order and the length of its leading prefix.
     pub tables: Vec<(usize, usize)>,
-    pub commitment: PreparedCommitment<'a, F, H>,
+    pub commitment: PreparedCommitment<'a, F>,
     /// The tables' prefixes, concatenated in `tables`' order.
     pub columns: &'a [&'a Mle<F>],
     /// `columns` packed narrow when the stack was committed
@@ -2371,15 +2369,14 @@ where
 }
 
 /// Where a [`BlockPrepared`] stack's commitment is when its group opens it.
-pub enum PreparedCommitment<'a, F, H>
+pub enum PreparedCommitment<'a, F>
 where
     F: IsFFTField + IsPrimeField + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
 {
     /// Committed and held (its codewords on the card or the host): opened as
     /// it is.
-    Held(&'a StackedCommitment<F, H>),
+    Held(&'a StackedCommitment<F>),
     /// Committed and let go, its roots and tree tops kept
     /// ([`StackedCommitment::retire`]): revived from [`BlockPrepared::columns`]
     /// at its group's opening and let go after it, so the card holds a
@@ -2389,10 +2386,9 @@ where
     Retired(&'a RetiredStack<F>),
 }
 
-impl<F, H> PreparedCommitment<'_, F, H>
+impl<F> PreparedCommitment<'_, F>
 where
     F: IsFFTField + IsPrimeField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
 {
     /// The commitment's roots, held or retired alike.
@@ -2404,13 +2400,12 @@ where
     }
 }
 
-impl<'a, F, H> From<&'a StackedCommitment<F, H>> for PreparedCommitment<'a, F, H>
+impl<'a, F> From<&'a StackedCommitment<F>> for PreparedCommitment<'a, F>
 where
     F: IsFFTField + IsPrimeField + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
 {
-    fn from(c: &'a StackedCommitment<F, H>) -> Self {
+    fn from(c: &'a StackedCommitment<F>) -> Self {
         Self::Held(c)
     }
 }
@@ -2788,7 +2783,7 @@ where
     ///
     /// `T` is the block's transcript: each group's commit-time point is drawn
     /// from a fresh one ([`commit_ood_point`]), as its commit ends.
-    pub fn commit<H, T>(
+    pub fn commit<T>(
         tables: Vec<CommittedTable<'a, F, E>>,
         sizes: &[usize],
         config: &ChainConfig,
@@ -2797,7 +2792,6 @@ where
         upload_ahead: bool,
     ) -> Result<Self, MlError>
     where
-        H: WhirHash,
         T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default + Send + 'static,
     {
         if sizes.iter().sum::<usize>() != tables.len() {
@@ -2811,7 +2805,7 @@ where
             .iter()
             .map(|&size| tables.by_ref().take(size).collect::<Vec<_>>())
             .collect::<Vec<_>>();
-        Self::commit_streamed::<H, T>(groups, sizes, config, drop_levels, narrow, upload_ahead)
+        Self::commit_streamed::<T>(groups, sizes, config, drop_levels, narrow, upload_ahead)
     }
 
     /// [`Self::commit`] over groups handed over one at a time, in group order —
@@ -2819,7 +2813,7 @@ where
     /// the earlier. Each group's wait for its tables is stamped (`wait_a`). A
     /// producer that stops early leaves fewer groups than `sizes` names, which
     /// is refused.
-    pub fn commit_streamed<H, T>(
+    pub fn commit_streamed<T>(
         groups: impl IntoIterator<Item = Vec<CommittedTable<'a, F, E>>>,
         sizes: &[usize],
         config: &ChainConfig,
@@ -2828,10 +2822,9 @@ where
         upload_ahead: bool,
     ) -> Result<Self, MlError>
     where
-        H: WhirHash,
         T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default + Send + 'static,
     {
-        let block = Self::commit_groups::<H, T>(
+        let block = Self::commit_groups::<T>(
             groups.into_iter().take(sizes.len()),
             config,
             drop_levels,
@@ -2849,7 +2842,7 @@ where
 
     /// A level's groups committed one per card at a time, keeping each
     /// group's original index for the commit-time transcript.
-    pub fn commit_level_indexed<H, T>(
+    pub fn commit_level_indexed<T>(
         tables: Vec<CommittedTable<'a, F, E>>,
         sizes: &[usize],
         config: &ChainConfig,
@@ -2859,7 +2852,6 @@ where
         assignment: &[usize],
     ) -> Result<Self, MlError>
     where
-        H: WhirHash,
         T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default + Send + 'static,
     {
         let expected = tables.len();
@@ -2891,7 +2883,7 @@ where
             cards,
             assignment,
             |card, g, group| {
-                let mut part = Self::commit_groups_with::<H, T>(
+                let mut part = Self::commit_groups_with::<T>(
                     std::iter::once((g, group)),
                     config,
                     drop_levels,
@@ -2953,7 +2945,7 @@ where
     /// asked the card for its room, so the upload only takes what is left; a
     /// store the ledger refuses is uploaded after the commit, as without it.
     /// The commits, their order and their bytes are the same either way.
-    pub fn commit_groups<H, T>(
+    pub fn commit_groups<T>(
         groups: impl IntoIterator<Item = Vec<CommittedTable<'a, F, E>>>,
         config: &ChainConfig,
         drop_levels: multilinear::whir_commit::TreeDrop,
@@ -2961,10 +2953,9 @@ where
         upload_ahead: bool,
     ) -> Result<Self, MlError>
     where
-        H: WhirHash,
         T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default + Send + 'static,
     {
-        Self::commit_groups_logged::<H, T>(
+        Self::commit_groups_logged::<T>(
             groups,
             config,
             drop_levels,
@@ -2977,7 +2968,7 @@ where
 
     /// [`Self::commit_groups`], counting where the columns are in `mem` (a
     /// memory log, through phase B too) as they move. The commits are the same.
-    pub fn commit_groups_logged<H, T>(
+    pub fn commit_groups_logged<T>(
         groups: impl IntoIterator<Item = Vec<CommittedTable<'a, F, E>>>,
         config: &ChainConfig,
         drop_levels: multilinear::whir_commit::TreeDrop,
@@ -2987,10 +2978,9 @@ where
         spill: Option<BlockSpill>,
     ) -> Result<Self, MlError>
     where
-        H: WhirHash,
         T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default + Send + 'static,
     {
-        Self::commit_groups_probed::<H, T>(
+        Self::commit_groups_probed::<T>(
             groups,
             config,
             drop_levels,
@@ -3020,7 +3010,7 @@ where
     /// for memory between commits. Phase B runs the bins left. Placement
     /// preserves the proof bytes.
     #[allow(clippy::too_many_arguments)]
-    pub fn commit_groups_probed<H, T>(
+    pub fn commit_groups_probed<T>(
         groups: impl IntoIterator<Item = Vec<CommittedTable<'a, F, E>>>,
         config: &ChainConfig,
         drop_levels: multilinear::whir_commit::TreeDrop,
@@ -3032,10 +3022,9 @@ where
         local: Option<LocalPhaseA>,
     ) -> Result<Self, MlError>
     where
-        H: WhirHash,
         T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default + Send + 'static,
     {
-        Self::commit_indexed_probed::<H, T>(
+        Self::commit_indexed_probed::<T>(
             groups.into_iter().enumerate(),
             config,
             drop_levels,
@@ -3049,7 +3038,7 @@ where
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn commit_indexed_probed<H, T>(
+    fn commit_indexed_probed<T>(
         groups: impl IntoIterator<Item = (usize, Vec<CommittedTable<'a, F, E>>)>,
         config: &ChainConfig,
         drop_levels: multilinear::whir_commit::TreeDrop,
@@ -3061,7 +3050,6 @@ where
         local: Option<LocalPhaseA>,
     ) -> Result<Self, MlError>
     where
-        H: WhirHash,
         T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default + Send + 'static,
     {
         let local_lane = local.as_ref().filter(|local| local.lane);
@@ -3070,7 +3058,7 @@ where
             .then(|| zc_lane::ZcLane::<F, E>::new(&probe, config, local_lane))
             .flatten();
         let Some(lane) = lane else {
-            return Self::commit_groups_with::<H, T>(
+            return Self::commit_groups_with::<T>(
                 groups,
                 config,
                 drop_levels,
@@ -3087,7 +3075,7 @@ where
         };
         let (block, close_wait) = std::thread::scope(|scope| {
             let worker = scope.spawn(multilinear::gpu::inherit_card(|| lane.run::<T>()));
-            let block = Self::commit_groups_with::<H, T>(
+            let block = Self::commit_groups_with::<T>(
                 groups,
                 config,
                 drop_levels,
@@ -3146,7 +3134,7 @@ where
     /// on its own card, prints no phase-A line of its own, and the second
     /// lane hands every group it holds back to the feed when it fails.
     #[allow(clippy::too_many_arguments)]
-    fn commit_groups_with<H, T>(
+    fn commit_groups_with<T>(
         groups: impl IntoIterator<Item = (usize, Vec<CommittedTable<'a, F, E>>)>,
         config: &ChainConfig,
         drop_levels: multilinear::whir_commit::TreeDrop,
@@ -3160,7 +3148,6 @@ where
         commit_lane: Option<(&phase_a_lanes::LaneFeed<'a, F, E>, u8)>,
     ) -> Result<(Self, Vec<usize>), MlError>
     where
-        H: WhirHash,
         T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default + Send + 'static,
     {
         let batched = matches!(config.format.argue, ArgueFormat::Batched { .. });
@@ -3382,7 +3369,7 @@ where
                         if let Some(lane) = lane {
                             lane.commit_begins(group_index, retry_wait);
                         }
-                        let committed = commit_and_retire::<F, E, H, T, _>(
+                        let committed = commit_and_retire::<F, E, T, _>(
                             group_index,
                             layout,
                             columns,
@@ -3530,7 +3517,7 @@ where
                 ahead = next;
                 committed
             } else {
-                let committed = commit_and_retire::<F, E, H, T, _>(
+                let committed = commit_and_retire::<F, E, T, _>(
                     group_index,
                     layout,
                     &columns,
@@ -3709,7 +3696,7 @@ where
 
     /// Commit an owned base group under `label` (`group_label`; a block of
     /// one prover's: its canonical index) for its commit-time point.
-    pub fn commit_replica_group<H, T>(
+    pub fn commit_replica_group<T>(
         label: usize,
         tables: Vec<CommittedTable<'a, F, E>>,
         config: &ChainConfig,
@@ -3718,10 +3705,9 @@ where
         local: Option<LocalPhaseA>,
     ) -> Result<Self, MlError>
     where
-        H: WhirHash,
         T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default + Send + 'static,
     {
-        Self::commit_groups_with::<H, T>(
+        Self::commit_groups_with::<T>(
             std::iter::once((label, tables)),
             config,
             drop_levels,
@@ -4113,7 +4099,7 @@ struct CommittedGroup<F: IsFFTField + IsPrimeField + 'static, E: IsField> {
 /// store goes to the packer. `on_room` as
 /// [`StackedCommitment::commit_signalled`].
 #[allow(clippy::too_many_arguments)]
-fn commit_and_retire<F, E, H, T, C>(
+fn commit_and_retire<F, E, T, C>(
     group: usize,
     layout: StackedLayout,
     columns: &[&C],
@@ -4125,7 +4111,6 @@ fn commit_and_retire<F, E, H, T, C>(
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
-    H: WhirHash,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default,
     C: multilinear::narrow::HostColumn<F>,
     FieldElement<F>: AsBytes + Sync + Send,
@@ -4142,7 +4127,7 @@ where
     // Retired right below, so a joint run may be streamed into its tree
     // (`multilinear::gpu::streamed_joint_leaves`).
     let stacked = multilinear::stacked_eval::with_pairs_off_pool(true, || {
-        StackedCommitment::<F, H>::commit_to_retire(
+        StackedCommitment::<F>::commit_to_retire(
             layout,
             columns,
             resident.map(|(store, first)| (store, ColumnsAt::From(first))),
@@ -4419,7 +4404,7 @@ where
 /// The proof is a [`MultiProof`] — the roots, a table proof per table in
 /// order, an opening per group — read under the forked schedule by
 /// [`block_verify`] and by nothing else.
-pub fn block_prove<F, E, T, H>(
+pub fn block_prove<F, E, T>(
     committed: BlockCommitted<'_, F, E>,
     config: &ChainConfig,
     transcript: &mut T,
@@ -4427,12 +4412,12 @@ pub fn block_prove<F, E, T, H>(
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>
-        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = <H as WhirHash>::Transcript>
-        + Clone
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        > + Clone
         + Send
         + Default
         + 'static,
@@ -4442,7 +4427,7 @@ where
     if config.format.argue != ArgueFormat::PerTable {
         return Err(MlError::ArgueFormatMismatch);
     }
-    let (proof, _, _, stamps, _, _) = block_prove_on_forks::<F, E, T, H>(
+    let (proof, _, _, stamps, _, _) = block_prove_on_forks::<F, E, T>(
         committed,
         config,
         transcript,
@@ -4463,11 +4448,11 @@ where
 /// sit on the wrong forks, or argue wrongly, is built, for the verifier to
 /// refuse.
 #[doc(hidden)]
-pub fn block_prove_on_forks<F, E, T, H>(
+pub fn block_prove_on_forks<F, E, T>(
     committed: BlockCommitted<'_, F, E>,
     config: &ChainConfig,
     transcript: &mut T,
-    prepared: &[BlockPrepared<'_, F, H>],
+    prepared: &[BlockPrepared<'_, F>],
     deviations: &[PreparedDeviation],
     fork_of: &dyn Fn(usize) -> usize,
     argue: &ArgueDeviation,
@@ -4475,17 +4460,17 @@ pub fn block_prove_on_forks<F, E, T, H>(
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>
-        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = <H as WhirHash>::Transcript>
-        + Clone
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        > + Clone
         + Send
         + Default
         + 'static,
 {
-    block_prove_on_forks_observed::<F, E, T, H>(
+    block_prove_on_forks_observed::<F, E, T>(
         committed,
         config,
         transcript,
@@ -4527,11 +4512,11 @@ pub struct GroupOpened<'a, F: IsField, E: IsField> {
 /// the proof is the same with any observer.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
-pub fn block_prove_on_forks_observed<F, E, T, H>(
+pub fn block_prove_on_forks_observed<F, E, T>(
     committed: BlockCommitted<'_, F, E>,
     config: &ChainConfig,
     transcript: &mut T,
-    prepared: &[BlockPrepared<'_, F, H>],
+    prepared: &[BlockPrepared<'_, F>],
     deviations: &[PreparedDeviation],
     fork_of: &dyn Fn(usize) -> usize,
     argue: &ArgueDeviation,
@@ -4540,18 +4525,18 @@ pub fn block_prove_on_forks_observed<F, E, T, H>(
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>
-        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = <H as WhirHash>::Transcript>
-        + Clone
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        > + Clone
         + Send
         + Default
         + 'static,
 {
     let order: Vec<usize> = (0..committed.sizes.len()).collect();
-    block_prove_in_order::<F, E, T, H>(
+    block_prove_in_order::<F, E, T>(
         committed, config, transcript, prepared, deviations, fork_of, argue, on_group, &order, None,
     )
 }
@@ -4723,42 +4708,42 @@ struct Opened<F: IsField, E: IsField> {
 /// window is the openings' alone (one group at a time), so it is opened here
 /// and its peak read. `fails`: a test's failed opening.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn open_group<F, E, T, H>(
+fn open_group<F, E, T>(
     argued: &mut Argued<F, E, T>,
     group: &[CommittedTable<'_, F, E>],
-    prepared: &[BlockPrepared<'_, F, H>],
+    prepared: &[BlockPrepared<'_, F>],
     deviations: &[PreparedDeviation],
     config: &ChainConfig,
     own_window: bool,
     fails: bool,
-) -> Result<(Opened<F, E>, Option<StackedCommitment<F, H>>), MlError>
+) -> Result<(Opened<F, E>, Option<StackedCommitment<F>>), MlError>
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>
-        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = <H as WhirHash>::Transcript>,
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        >,
 {
-    let own = open_own::<F, E, T, H>(argued, group, prepared, config, own_window, fails)?;
-    open_prepared::<F, E, T, H>(argued, group, prepared, deviations, config, own_window, own)
+    let own = open_own::<F, E, T>(argued, group, prepared, config, own_window, fails)?;
+    open_prepared::<F, E, T>(argued, group, prepared, deviations, config, own_window, own)
 }
 
 /// A group's own opening done ([`open_own`]), for its prepared opening
 /// ([`open_prepared`]) to finish.
-struct OwnOpened<F, E, H>
+struct OwnOpened<F, E>
 where
     F: IsFFTField + IsPrimeField + 'static,
     E: IsField,
-    H: WhirHash,
     FieldElement<F>: AsBytes,
 {
     opening: StackedProof<F, E>,
     /// The revived stack for the caller to let go; `None` when the group's
     /// prepared stack is retired (its codewords went right after the
     /// opening).
-    stacked: Option<StackedCommitment<F, H>>,
+    stacked: Option<StackedCommitment<F>>,
     encode: f64,
     open_room: u64,
     /// When the opening began, and the stream draws when the openings began.
@@ -4817,9 +4802,9 @@ const OVERLAP_MARGIN_BYTES: u64 = 1 << 30;
 /// ledger's budget has free now (the group's columns still on the card); the
 /// sum is [`overlap_plan`]'s. Without a card (no budget) the openings are the
 /// host's and always fit.
-fn overlap_fits<F, E, T, H>(
+fn overlap_fits<F, E, T>(
     argued: &Argued<F, E, T>,
-    prepared: &[BlockPrepared<'_, F, H>],
+    prepared: &[BlockPrepared<'_, F>],
     next: &GroupStamps,
     next_columns: u64,
     config: &ChainConfig,
@@ -4827,7 +4812,6 @@ fn overlap_fits<F, E, T, H>(
 where
     F: IsFFTField + IsPrimeField + Send + Sync + 'static,
     E: IsField,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
 {
     let budget = multilinear::gpu::reserve_budget();
@@ -4975,15 +4959,14 @@ fn store_promise_bytes(
 /// would ask. Under resident pricing (which needs the upload once), on a card
 /// that keeps column stores; `None` otherwise (nothing to promise, the
 /// admission stands as planned).
-fn admission_store_bytes<F, E, T, H>(
+fn admission_store_bytes<F, E, T>(
     argued: &Argued<F, E, T>,
-    prepared: &[BlockPrepared<'_, F, H>],
+    prepared: &[BlockPrepared<'_, F>],
     config: &ChainConfig,
 ) -> Option<(u64, u64)>
 where
     F: IsFFTField + IsPrimeField + Send + Sync + 'static,
     E: IsField,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
 {
     if !argued.overlap_resident
@@ -5153,10 +5136,9 @@ pub fn two_card_opened() -> u64 {
 
 /// Whether `group` has a prepared stack held as phase A left it (on the card
 /// or the host): the two-card openings leave such a group on card 0.
-fn prepared_is_held<F, H>(prepared: &[BlockPrepared<'_, F, H>], group: usize) -> bool
+fn prepared_is_held<F>(prepared: &[BlockPrepared<'_, F>], group: usize) -> bool
 where
     F: IsFFTField + IsPrimeField,
-    H: WhirHash,
     FieldElement<F>: AsBytes,
 {
     prepared
@@ -5166,10 +5148,9 @@ where
 
 /// Whether `group`'s prepared stack was committed and let go: it is revived
 /// at the group's opening ([`open_prepared`]).
-fn prepared_is_retired<F, H>(prepared: &[BlockPrepared<'_, F, H>], group: usize) -> bool
+fn prepared_is_retired<F>(prepared: &[BlockPrepared<'_, F>], group: usize) -> bool
 where
     F: IsFFTField + IsPrimeField,
-    H: WhirHash,
     FieldElement<F>: AsBytes,
 {
     prepared
@@ -5180,22 +5161,23 @@ where
 /// [`open_group`]'s first half: the group's stack revived over its columns
 /// and opened on its fork.
 #[allow(clippy::type_complexity)]
-fn open_own<F, E, T, H>(
+fn open_own<F, E, T>(
     argued: &mut Argued<F, E, T>,
     group: &[CommittedTable<'_, F, E>],
-    prepared: &[BlockPrepared<'_, F, H>],
+    prepared: &[BlockPrepared<'_, F>],
     config: &ChainConfig,
     own_window: bool,
     fails: bool,
-) -> Result<OwnOpened<F, E, H>, MlError>
+) -> Result<OwnOpened<F, E>, MlError>
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>
-        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = <H as WhirHash>::Transcript>,
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        >,
 {
     if fails {
         return Err(MlError::DeviceFailed {
@@ -5221,7 +5203,7 @@ where
     // started): the host link's extra bytes a measurement prices. When that
     // card declined it, `store` is `None` and this revive reads the host's
     // columns.
-    let stacked = retired.revive::<H, _>(
+    let stacked = retired.revive(
         &columns,
         store.map(|store| (&**store, ColumnsAt::From(0))),
         config,
@@ -5231,7 +5213,7 @@ where
         multilinear::gpu::ledger_reserved().saturating_sub(before)
     });
     let t = Instant::now();
-    let opening = stacked_eval::prove_mapped_ood::<F, E, T, H, _>(
+    let opening = stacked_eval::prove_mapped_ood::<F, E, T, _>(
         &stacked,
         &columns,
         store.map(|store| (&**store, ColumnsAt::From(0))),
@@ -5265,23 +5247,24 @@ where
 /// tables only for their column counts, so the caller may have let their
 /// columns go off the card between the halves.
 #[allow(clippy::type_complexity)]
-fn open_prepared<F, E, T, H>(
+fn open_prepared<F, E, T>(
     argued: &mut Argued<F, E, T>,
     group: &[CommittedTable<'_, F, E>],
-    prepared: &[BlockPrepared<'_, F, H>],
+    prepared: &[BlockPrepared<'_, F>],
     deviations: &[PreparedDeviation],
     config: &ChainConfig,
     own_window: bool,
-    own: OwnOpened<F, E, H>,
-) -> Result<(Opened<F, E>, Option<StackedCommitment<F, H>>), MlError>
+    own: OwnOpened<F, E>,
+) -> Result<(Opened<F, E>, Option<StackedCommitment<F>>), MlError>
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>
-        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = <H as WhirHash>::Transcript>,
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        >,
 {
     let OwnOpened {
         opening,
@@ -5362,7 +5345,7 @@ where
                 // Under the two-card openings (no upload-once store) this
                 // revive uploads the prepared columns to the openings' card:
                 // the second upload's prepared share (r4).
-                PreparedCommitment::Retired(r) => Some((*r).clone().revive::<H, _>(
+                PreparedCommitment::Retired(r) => Some((*r).clone().revive(
                     p.columns,
                     store.as_ref().map(|s| (s, ColumnsAt::From(0))),
                     config,
@@ -5378,7 +5361,7 @@ where
                     });
                 }
             };
-            Some(stacked_eval::prove::<F, E, T, H, _>(
+            Some(stacked_eval::prove::<F, E, T, _>(
                 commitment,
                 p.columns,
                 store.as_ref().map(|s| (s, 0)),
@@ -5669,11 +5652,11 @@ where
 /// is not a permutation of those groups is refused.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
-pub fn block_prove_in_order<F, E, T, H>(
+pub fn block_prove_in_order<F, E, T>(
     committed: BlockCommitted<'_, F, E>,
     config: &ChainConfig,
     transcript: &mut T,
-    prepared: &[BlockPrepared<'_, F, H>],
+    prepared: &[BlockPrepared<'_, F>],
     deviations: &[PreparedDeviation],
     fork_of: &dyn Fn(usize) -> usize,
     argue: &ArgueDeviation,
@@ -5684,17 +5667,17 @@ pub fn block_prove_in_order<F, E, T, H>(
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>
-        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = <H as WhirHash>::Transcript>
-        + Clone
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        > + Clone
         + Send
         + Default
         + 'static,
 {
-    block_prove_with_front::<F, E, T, H>(
+    block_prove_with_front::<F, E, T>(
         committed, config, transcript, prepared, deviations, fork_of, argue, on_group, order,
         reorder, None, None, None,
     )
@@ -5755,11 +5738,11 @@ impl OpeningTail {
 // A replica already replayed the global front. The lane still uses the
 // one group's own roots and answers for commit-time and local lookups.
 #[allow(clippy::too_many_arguments)]
-fn block_prove_with_front<F, E, T, H>(
+fn block_prove_with_front<F, E, T>(
     committed: BlockCommitted<'_, F, E>,
     config: &ChainConfig,
     transcript: &mut T,
-    prepared: &[BlockPrepared<'_, F, H>],
+    prepared: &[BlockPrepared<'_, F>],
     deviations: &[PreparedDeviation],
     fork_of: &dyn Fn(usize) -> usize,
     argue: &ArgueDeviation,
@@ -5773,12 +5756,12 @@ fn block_prove_with_front<F, E, T, H>(
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>
-        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = <H as WhirHash>::Transcript>
-        + Clone
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        > + Clone
         + Send
         + Default
         + 'static,
@@ -6478,7 +6461,7 @@ where
                                                         stage: "a test's migrated opening after upload",
                                                     });
                                                 }
-                                                open_group::<F, E, T, H>(
+                                                open_group::<F, E, T>(
                                                     earlier, its_tables, prepared, deviations, config,
                                                     false, fails,
                                                 )
@@ -6505,7 +6488,7 @@ where
                                         }
                                         opened
                                     } else {
-                                        open_group::<F, E, T, H>(
+                                        open_group::<F, E, T>(
                                             earlier, its_tables, prepared, deviations, config,
                                             false, fails,
                                         ).map_err(PhaseBDriverError::from)
@@ -6884,7 +6867,7 @@ where
             }
             stamps[g].serial_after_refusal = overlapping && latched && next_g.is_some();
             let paid = Instant::now();
-            let own = open_own::<F, E, T, H>(
+            let own = open_own::<F, E, T>(
                 &mut argued,
                 lane_ref(&lane_tables, g)?,
                 prepared,
@@ -6904,7 +6887,7 @@ where
                 argued.store = None;
                 stamps[g].columns_gone_before_revive = true;
             }
-            let (opened, stacked) = open_prepared::<F, E, T, H>(
+            let (opened, stacked) = open_prepared::<F, E, T>(
                 &mut argued,
                 lane_ref(&lane_tables, g)?,
                 prepared,
@@ -7075,7 +7058,7 @@ where
                                 }
                             });
                             let (layout, domain) = &stacks[g];
-                            verify_opened_group::<F, E, T, H>(
+                            verify_opened_group::<F, E, T>(
                                 parts.view(g, &receipt.roots, &receipt.answers),
                                 &statements[tables.clone()],
                                 &settled[tables],
@@ -7346,7 +7329,7 @@ where
 /// `prepared_openings` the proof's openings of them, one each, in that order.
 /// `commit_ood` is the proof's commit-time answers ([`block_verify_with`]).
 #[allow(clippy::too_many_arguments)]
-pub fn block_verify<F, E, T, H>(
+pub fn block_verify<F, E, T>(
     proof: &MultiProof<F, E>,
     commit_ood: &[FieldElement<E>],
     prepared_openings: &[StackedProof<F, E>],
@@ -7362,15 +7345,15 @@ pub fn block_verify<F, E, T, H>(
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>
-        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = <H as WhirHash>::Transcript>
-        + Clone
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        > + Clone
         + Default,
 {
-    block_verify_with::<F, E, T, H>(
+    block_verify_with::<F, E, T>(
         proof,
         commit_ood,
         &[],
@@ -7420,7 +7403,7 @@ where
 /// local argue and argues as today.
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
-pub fn block_verify_with<F, E, T, H>(
+pub fn block_verify_with<F, E, T>(
     proof: &MultiProof<F, E>,
     commit_ood: &[FieldElement<E>],
     argues: &[BatchedArgue<E>],
@@ -7439,15 +7422,15 @@ pub fn block_verify_with<F, E, T, H>(
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>
-        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = <H as WhirHash>::Transcript>
-        + Clone
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        > + Clone
         + Default,
 {
-    block_verify_observed::<F, E, T, H>(
+    block_verify_observed::<F, E, T>(
         proof,
         commit_ood,
         argues,
@@ -7474,7 +7457,7 @@ where
 /// `Ok`.
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
-pub fn block_verify_observed<F, E, T, H>(
+pub fn block_verify_observed<F, E, T>(
     proof: &MultiProof<F, E>,
     commit_ood: &[FieldElement<E>],
     argues: &[BatchedArgue<E>],
@@ -7494,12 +7477,12 @@ pub fn block_verify_observed<F, E, T, H>(
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>
-        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = <H as WhirHash>::Transcript>
-        + Clone
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        > + Clone
         + Default,
 {
     // The format is the verifier's config's, never the proof's: that format's
@@ -7644,7 +7627,7 @@ where
             _ => Vec::new(),
         };
         let local = local.map(|l| (l.buses, &digests[..]));
-        balance += verify_opened_group::<F, E, T, H>(
+        balance += verify_opened_group::<F, E, T>(
             opened,
             &statements[statement_at..statement_at + size],
             &settled[statement_at..statement_at + size],
@@ -7673,7 +7656,7 @@ where
 
 /// Verify a group's arguments and both openings on its coordinator-derived fork.
 #[allow(clippy::too_many_arguments)]
-fn verify_opened_group<F, E, T, H>(
+fn verify_opened_group<F, E, T>(
     opened: GroupOpened<'_, F, E>,
     group_statements: &[TableStatement<'_, F, E>],
     group_settled: &[usize],
@@ -7693,12 +7676,12 @@ fn verify_opened_group<F, E, T, H>(
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>
-        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = <H as WhirHash>::Transcript>
-        + Clone
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        > + Clone
         + Default,
 {
     let g = opened.group;
@@ -7827,7 +7810,7 @@ where
         z0: &z0,
         answers: opened.commit_ood,
     });
-    stacked_eval::verify_ood::<F, E, T, H>(
+    stacked_eval::verify_ood::<F, E, T>(
         opened.opening,
         layout,
         opened.roots,
@@ -7849,7 +7832,7 @@ where
             .collect();
         let (at_points, at_values) =
             prepared_claims(&p.tables, statement_at, &firsts, &points, &values);
-        stacked_eval::verify::<F, E, T, H>(
+        stacked_eval::verify::<F, E, T>(
             opened.prepared.ok_or(MlError::ArgueFormatMismatch)?,
             p.layout,
             p.roots,
@@ -7875,10 +7858,9 @@ mod commit_ood_point_tests {
     use multilinear::{
         stacking::StackedLayout,
         whir_chain::{ChainConfig, ChainFormat, GrindBits, GroupFold},
-        whir_hash::{Blake3Whir, WhirHash},
     };
 
-    type T = <Blake3Whir as WhirHash>::Sponge;
+    type T = multilinear::whir_hash::WhirSponge;
     type EE = FieldElement<Ext>;
 
     fn config(log_blowup: usize, group: GroupFold) -> ChainConfig {

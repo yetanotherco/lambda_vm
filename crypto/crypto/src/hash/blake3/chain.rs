@@ -343,7 +343,7 @@ impl FixedOutputReset for Blake3Chain {
 /// the `blake3-6round` feature, which the proof system refuses at compile time
 /// (`stark/src/config.rs`). A configuration that must be
 /// standard BLAKE3 in every build (the WHIR base proof's BLAKE3 arm,
-/// `multilinear::whir_hash::Blake3Whir`) names this type instead, so no feature
+/// `multilinear::whir_hash`) names this type instead, so no feature
 /// can move its rounds: `Digest::new` here is `Blake3Chain::with_rounds(7)`,
 /// and so is every reset.
 ///

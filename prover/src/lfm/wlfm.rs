@@ -59,7 +59,6 @@ use multilinear::stacking::StackedLayout;
 use multilinear::whir::Domain;
 use multilinear::whir_chain::{ArgueFormat, ChainConfig, FinalPoly};
 use multilinear::whir_commit::Commitment;
-use multilinear::whir_hash::WhirHash;
 use stark::multilinear_block::{
     self, BlockCommitted, BlockPrepared, BlockPreparedCheck, Narrowing, PreparedCommitment,
 };
@@ -91,18 +90,8 @@ use std::borrow::Cow;
 type F = GoldilocksField;
 type E = GoldilocksExtension;
 
-/// The BLAKE3 hash used for W-LFM commitments, transcripts and grinding.
-pub type WlfmB3Hash = multilinear::whir_hash::Blake3Whir;
-pub type WlfmHash = WlfmB3Hash;
-pub type WlfmTranscript = <WlfmHash as WhirHash>::Sponge;
-
-macro_rules! with_wlfm_hash {
-    (|$h:ident| $body:expr) => {{
-        #[allow(non_camel_case_types)]
-        type $h = WlfmB3Hash;
-        $body
-    }};
-}
+/// The W-LFM transcript: the block's BLAKE3 sponge.
+pub type WlfmTranscript = multilinear::whir_hash::WhirSponge;
 
 /// Stacked polynomials a W-LFM group may take: four, so a doubled leaf (four
 /// polynomials of 2^27) is one group, one chain and one prepared stack. The
@@ -1424,7 +1413,7 @@ pub struct WlfmBuild {
     narrow_commit: Vec<NarrowCommitStamp>,
 }
 
-type WlfmStacks = Vec<WlfmPrepared<WlfmB3Hash>>;
+type WlfmStacks = Vec<WlfmPrepared>;
 
 /// Where a prover's build commits its prepared stacks. The roots are the same
 /// in every place, so the proofs are too.
@@ -1445,14 +1434,14 @@ pub enum StackPlace {
 
 /// One group's prepared stack as the prover holds it: its columns, and its
 /// commitment held or retired ([`StackPlace`]).
-struct WlfmPrepared<H: WhirHash> {
+struct WlfmPrepared {
     /// The stack's backend, if assigned to a card.
     card: Option<usize>,
     group: usize,
     tables: Vec<(usize, usize)>,
     columns: Vec<Mle<F>>,
     roots: Vec<Commitment>,
-    hold: PreparedHold<H>,
+    hold: PreparedHold,
     /// Under [`NARROW_COMMIT_ENV`], the stack's commit sent narrow
     /// ([`NarrowCommitStamp`]), and for a retired stack its packed columns,
     /// kept for its opening's store.
@@ -1508,13 +1497,13 @@ fn prepared_device_failed(card: Option<usize>, error: &multilinear::Error) -> St
     String::new()
 }
 
-enum PreparedHold<H: WhirHash> {
-    Held(multilinear::stacked_eval::StackedCommitment<F, H>),
+enum PreparedHold {
+    Held(multilinear::stacked_eval::StackedCommitment<F>),
     Retired(multilinear::stacked_eval::RetiredStack<F>),
 }
 
-impl<H: WhirHash> WlfmPrepared<H> {
-    fn held(p: GroupPrepared<H>) -> Self {
+impl WlfmPrepared {
+    fn held(p: GroupPrepared) -> Self {
         WlfmPrepared {
             group: p.group,
             tables: p.tables,
@@ -1541,7 +1530,7 @@ impl<H: WhirHash> WlfmPrepared<H> {
         }
     }
 
-    fn commitment(&self) -> PreparedCommitment<'_, F, H> {
+    fn commitment(&self) -> PreparedCommitment<'_, F> {
         match &self.hold {
             PreparedHold::Held(c) => PreparedCommitment::Held(c),
             PreparedHold::Retired(r) => PreparedCommitment::Retired(r),
@@ -1549,24 +1538,24 @@ impl<H: WhirHash> WlfmPrepared<H> {
     }
 }
 
-/// Every group's prepared commitment under `H`, where `place` says (the
+/// Every group's prepared commitment, where `place` says (the
 /// host for a verifier's build). With `cards` (each group's card, by group)
 /// naming card 1 for some group, those stacks are committed on the second
 /// card beside card 0's ([`commit_by_card`]); the result is in group order
 /// either way.
-fn commit_under<H: WhirHash>(
+fn commit_under(
     stacks: Vec<GroupStack>,
     artifacts: &WlfmArtifacts,
     place: StackPlace,
     cards: Option<&[u8]>,
-) -> Result<Vec<WlfmPrepared<H>>, String> {
+) -> Result<Vec<WlfmPrepared>, String> {
     let config = &artifacts.config;
     let cards = cards.filter(|c| c.contains(&1));
     let card_of = |g: usize| cards.and_then(|c| c.get(g).copied()).unwrap_or(0).min(1);
     if place == StackPlace::Host {
         // On the host every stack is the host's; its card only says where
         // phase B opens it (a test's two drivers on the host).
-        return Ok(commit_groups_on_host::<H>(stacks, config)
+        return Ok(commit_groups_on_host(stacks, config)
             .map_err(|e| format!("{e:?}"))?
             .into_iter()
             .map(|p| {
@@ -1594,7 +1583,7 @@ fn commit_under<H: WhirHash>(
             stacks,
             &cards,
             &stack_lanes,
-            |card, _, mut stack| commit_one::<H>(&mut stack, config, place, Some(card)),
+            |card, _, mut stack| commit_one(&mut stack, config, place, Some(card)),
             |card| {
                 multilinear::gpu::mark_indexed_card_failed(
                     card,
@@ -1608,23 +1597,23 @@ fn commit_under<H: WhirHash>(
         // One stack at a time: committed, then held or let go before the next.
         None => stacks
             .into_iter()
-            .map(|mut stack| commit_one::<H>(&mut stack, config, place, None))
+            .map(|mut stack| commit_one(&mut stack, config, place, None))
             .collect(),
-        Some(cards) => commit_by_card::<H>(stacks, config, place, cards),
+        Some(cards) => commit_by_card(stacks, config, place, cards),
     }
 }
 
 /// Commits one stack on this thread's card. Its columns move to the prepared
 /// result only once the commit and any retirement have succeeded.
-fn commit_one<H: WhirHash>(
+fn commit_one(
     stack: &mut GroupStack,
     config: &ChainConfig,
     place: StackPlace,
     card: Option<usize>,
-) -> Result<WlfmPrepared<H>, String> {
+) -> Result<WlfmPrepared, String> {
     let group = stack.group;
     let (commitment, packed) = stack
-        .commit::<H>(config, false, narrow_commit().then(narrow_commit_staged))
+        .commit(config, false, narrow_commit().then(narrow_commit_staged))
         .map_err(|e| {
             let backend = prepared_device_failed(card, &e.source);
             let e = crate::Error::from(e);
@@ -1668,12 +1657,12 @@ fn commit_one<H: WhirHash>(
 /// card fails, it is marked failed and every stack of its list is committed
 /// here on card 0. The failed stack still has its columns, and successful
 /// stacks hand their columns back before their card commitments are dropped.
-fn commit_by_card<H: WhirHash>(
+fn commit_by_card(
     stacks: Vec<GroupStack>,
     config: &ChainConfig,
     place: StackPlace,
     cards: &[u8],
-) -> Result<Vec<WlfmPrepared<H>>, String> {
+) -> Result<Vec<WlfmPrepared>, String> {
     let card_of = |g: usize| cards.get(g).copied().unwrap_or(0).min(1);
     let (mut first, mut second) = (Vec::new(), Vec::new());
     for (k, stack) in stacks.into_iter().enumerate() {
@@ -1692,10 +1681,10 @@ fn commit_by_card<H: WhirHash>(
                 for (_, stack) in second {
                     #[cfg(test)]
                     let result = SecondStackFault::run_at(fault, done.len(), || {
-                        commit_one::<H>(stack, config, place, None)
+                        commit_one(stack, config, place, None)
                     });
                     #[cfg(not(test))]
-                    let result = commit_one::<H>(stack, config, place, None);
+                    let result = commit_one(stack, config, place, None);
                     match result {
                         Ok(p) => done.push(WlfmPrepared { card: Some(1), ..p }),
                         Err(e) => return (done, Some(e)),
@@ -1704,9 +1693,9 @@ fn commit_by_card<H: WhirHash>(
                 (done, None)
             })
         });
-        let on0: Result<Vec<(usize, WlfmPrepared<H>)>, String> = first
+        let on0: Result<Vec<(usize, WlfmPrepared)>, String> = first
             .into_iter()
-            .map(|(k, mut stack)| commit_one::<H>(&mut stack, config, place, None).map(|p| (k, p)))
+            .map(|(k, mut stack)| commit_one(&mut stack, config, place, None).map(|p| (k, p)))
             .collect();
         (on0, worker.join())
     });
@@ -1725,7 +1714,7 @@ fn commit_by_card<H: WhirHash>(
         }
         let again = second.len();
         for (k, mut stack) in second {
-            let p = commit_one::<H>(&mut stack, config, place, None).map_err(|retry| {
+            let p = commit_one(&mut stack, config, place, None).map_err(|retry| {
                 format!("second card failed ({e}); card 0 retry failed ({retry})")
             })?;
             out.push((k, p));
@@ -1794,7 +1783,7 @@ fn level_group_prices(artifacts: &WlfmArtifacts) -> Vec<u64> {
 }
 
 /// What a build keeps of each prepared commitment, under any hash.
-fn stack_of<H: WhirHash>(p: &WlfmPrepared<H>) -> WlfmStack {
+fn stack_of(p: &WlfmPrepared) -> WlfmStack {
     WlfmStack {
         group: p.group,
         tables: p.tables.clone(),
@@ -1826,7 +1815,7 @@ impl WlfmBuild {
     /// row 0 AFTER its commit: a prover whose stack's columns are not the
     /// committed ones. Returns whether there was one.
     pub(crate) fn with_prepared_column_moved(mut self) -> (Self, bool) {
-        fn moved<H: WhirHash>(stacks: &mut [WlfmPrepared<H>]) -> bool {
+        fn moved(stacks: &mut [WlfmPrepared]) -> bool {
             let Some(column) = stacks.first_mut().and_then(|s| s.columns.first_mut()) else {
                 return false;
             };
@@ -1949,9 +1938,9 @@ impl WlfmBuild {
 /// Table `t`'s preprocessed prefix's columns as the prover's build holds them:
 /// its prepared stack's (or, under [`WlfmPrep::Evaluated`], the evaluated
 /// ones). `None` for a table with none.
-fn table_prefix<'a, H: WhirHash>(
+fn table_prefix<'a>(
     artifacts: &'a WlfmArtifacts,
-    stacks: &'a [WlfmPrepared<H>],
+    stacks: &'a [WlfmPrepared],
     t: usize,
 ) -> Option<Vec<&'a [FieldElement<F>]>> {
     if artifacts.prep.is_evaluated() {
@@ -2419,8 +2408,7 @@ impl WlfmPrebuild {
         let committed = match stacks {
             None => Vec::new(),
             Some(stacks) => {
-                let committed =
-                    commit_under::<WlfmB3Hash>(stacks, &artifacts, place, cards.as_deref())?;
+                let committed = commit_under(stacks, &artifacts, place, cards.as_deref())?;
                 let views: Vec<WlfmStack> = committed.iter().map(stack_of).collect();
                 let plan: Vec<(usize, &[(usize, usize)])> = views
                     .iter()
@@ -3295,7 +3283,7 @@ pub fn digested_columns_digest(
     program_id: &Commitment,
     tables: &[DigestedTable<'_>],
 ) -> Result<Commitment, String> {
-    let mut t = <WlfmB3Hash as WhirHash>::sponge();
+    let mut t = multilinear::whir_hash::whir_sponge();
     t.append_bytes(&digested_columns_head(program_id, tables.len()));
     for table in tables {
         t.append_bytes(&digested_table_head(
@@ -3679,7 +3667,7 @@ pub fn wlfm_program_id(a: &WlfmArtifacts) -> Commitment {
     h.update(WLFM_PROGRAM_TAG);
     h.update(LFM_MACHINE_VERSION.to_le_bytes());
     h.update([a.hasher.as_tag(), WLFM_CHIP_TAG]);
-    h.update(<WlfmB3Hash as WhirHash>::NAME.as_bytes());
+    h.update(multilinear::whir_hash::WHIR_HASH_NAME.as_bytes());
     h.update((a.rate.factor() as u64).to_le_bytes());
     // The retired `LFM_HASH` table's instance count: one, for every program.
     h.update(1u64.to_le_bytes());
@@ -3914,7 +3902,7 @@ pub(crate) fn prove_wlfm_traces_observed(
         return Err("a build whose prover half was let go proves no more".into());
     }
     let stacks = &build.stacks;
-    prove_traces_under::<WlfmB3Hash>(build, stacks, filled, check_prefix, proving, on_group)
+    prove_traces_under(build, stacks, filled, check_prefix, proving, on_group)
 }
 
 /// Phase B's overlap for a prove over `stacks`: each group's openings beside
@@ -3924,7 +3912,7 @@ pub(crate) fn prove_wlfm_traces_observed(
 /// argue and the opening held 23.9 of 25.09 GiB and the revive's encode was
 /// refused. Alone, a group's openings have the argue's room too. The same
 /// proof either way (the overlap moves no byte).
-fn phase_b_overlap<H: WhirHash>(stacks: &[WlfmPrepared<H>]) -> multilinear_block::PhaseBOverlap {
+fn phase_b_overlap(stacks: &[WlfmPrepared]) -> multilinear_block::PhaseBOverlap {
     if any_retired(stacks) {
         multilinear_block::PhaseBOverlap::Off
     } else {
@@ -3941,17 +3929,16 @@ fn phase_b_overlap<H: WhirHash>(stacks: &[WlfmPrepared<H>]) -> multilinear_block
 /// tree in its argue (0.63 GiB short, the next group's 2.76 GiB uploading
 /// beside it), each then done on the host (19.6 s and 11.4 s). Each group's
 /// upload is then paid at its own turn. The same proof either way.
-fn uploads_beside<H: WhirHash>(stacks: &[WlfmPrepared<H>]) -> bool {
+fn uploads_beside(stacks: &[WlfmPrepared]) -> bool {
     !any_retired(stacks)
 }
 
-fn any_retired<H: WhirHash>(stacks: &[WlfmPrepared<H>]) -> bool {
+fn any_retired(stacks: &[WlfmPrepared]) -> bool {
     stacks
         .iter()
         .any(|p| matches!(p.hold, PreparedHold::Retired(_)))
 }
 
-/// [`prove_wlfm_traces_as`] under the build's hash `H`.
 /// What one W-LFM prove spent, by phase and by group: the host's table
 /// preparation, phase A (every group committed) and phase B (argued and
 /// opened), each group's stamps, and the card ledger's budget and its promise
@@ -3999,18 +3986,15 @@ pub fn take_wlfm_stamps() -> Option<WlfmStamps> {
     LAST_WLFM_STAMPS.with(|c| c.borrow_mut().take())
 }
 
-fn prove_traces_under<H: WhirHash>(
+fn prove_traces_under(
     build: &WlfmBuild,
-    stacks: &[WlfmPrepared<H>],
+    stacks: &[WlfmPrepared],
     filled: LfmFilled,
     check_prefix: bool,
     proving: WlfmProving,
     on_group: WlfmObserver<'_>,
 ) -> Result<WlfmProof, String> {
     let artifacts = &build.artifacts;
-    if <WlfmB3Hash as WhirHash>::NAME != H::NAME {
-        return Err(format!("a BLAKE3 build's stacks under {}", H::NAME));
-    }
     let mut filled = filled;
     let t_prep = std::time::Instant::now();
     let mut parts = [0f64; 6];
@@ -4252,7 +4236,7 @@ fn prove_traces_under<H: WhirHash>(
     let card_reserved_at_start = multilinear::gpu::ledger_reserved();
     let t_a = std::time::Instant::now();
     let config = &artifacts.config;
-    let mut transcript = H::sponge();
+    let mut transcript = multilinear::whir_hash::whir_sponge();
     absorb_wlfm_statement_for(&mut transcript, &artifacts.program_id, &public_words);
     let indexed = multilinear::gpu::indexed_cards()?;
     let _leases = indexed
@@ -4309,7 +4293,7 @@ fn prove_traces_under<H: WhirHash>(
                 .map(|&lane| cards[lane])
                 .collect::<Vec<_>>(),
         );
-        BlockCommitted::commit_level_indexed::<H, H::Sponge>(
+        BlockCommitted::commit_level_indexed::<multilinear::whir_hash::WhirSponge>(
             tables,
             &artifacts.sizes,
             config,
@@ -4321,7 +4305,7 @@ fn prove_traces_under<H: WhirHash>(
     } else if let Some(lanes) = &lanes {
         // Legacy levels use the same phase-A lanes as their prepared stacks
         // when the levels split is on and the second card is ready.
-        BlockCommitted::commit_on_lanes::<H, H::Sponge>(
+        BlockCommitted::commit_on_lanes::<multilinear::whir_hash::WhirSponge>(
             tables,
             &artifacts.sizes,
             config,
@@ -4332,7 +4316,7 @@ fn prove_traces_under<H: WhirHash>(
         )
         .map(|b| b.with_phase_b_commit_cards(shared_cards))
     } else {
-        BlockCommitted::commit::<H, H::Sponge>(
+        BlockCommitted::commit::<multilinear::whir_hash::WhirSponge>(
             tables,
             &artifacts.sizes,
             config,
@@ -4396,7 +4380,7 @@ fn prove_traces_under<H: WhirHash>(
             if p.card != Some(1) || !matches!(p.hold, PreparedHold::Held(_)) {
                 continue;
             }
-            let retired = multilinear::stacked_eval::StackedCommitment::<F, H>::commit_to_retire(
+            let retired = multilinear::stacked_eval::StackedCommitment::<F>::commit_to_retire(
                 p.layout().clone(),
                 columns,
                 None,
@@ -4420,7 +4404,7 @@ fn prove_traces_under<H: WhirHash>(
             recovered.len()
         );
     }
-    let openings: Vec<BlockPrepared<'_, F, H>> = stacks
+    let openings: Vec<BlockPrepared<'_, F>> = stacks
         .iter()
         .zip(&borrowed)
         .map(|(p, columns)| {
@@ -4445,19 +4429,11 @@ fn prove_traces_under<H: WhirHash>(
         .collect();
     let order: Vec<usize> = (0..artifacts.sizes.len()).collect();
     let (proof, argues, prepared, group_stamps, commit_ood, _) = match proving {
-        WlfmProving::Held => {
-            multilinear_block::block_prove_on_forks_observed::<F, E, H::Sponge, H>(
-                block,
-                config,
-                &mut transcript,
-                &openings,
-                &[],
-                &|g| g,
-                &multilinear_block::ArgueDeviation::default(),
-                on_group,
-            )
-        }
-        WlfmProving::Streamed => multilinear_block::block_prove_in_order::<F, E, H::Sponge, H>(
+        WlfmProving::Held => multilinear_block::block_prove_on_forks_observed::<
+            F,
+            E,
+            multilinear::whir_hash::WhirSponge,
+        >(
             block,
             config,
             &mut transcript,
@@ -4466,9 +4442,21 @@ fn prove_traces_under<H: WhirHash>(
             &|g| g,
             &multilinear_block::ArgueDeviation::default(),
             on_group,
-            &order,
-            None,
         ),
+        WlfmProving::Streamed => {
+            multilinear_block::block_prove_in_order::<F, E, multilinear::whir_hash::WhirSponge>(
+                block,
+                config,
+                &mut transcript,
+                &openings,
+                &[],
+                &|g| g,
+                &multilinear_block::ArgueDeviation::default(),
+                on_group,
+                &order,
+                None,
+            )
+        }
     }
     .map_err(|e| format!("{e:?}"))?;
     let phase_b = t_b.elapsed().as_secs_f64();
@@ -4708,7 +4696,7 @@ pub(crate) fn verify_wlfm_with(
         })
         .collect();
     let derived = artifacts.derived_roots();
-    with_wlfm_hash!(|H| verify_block_under::<H>(
+    verify_block_under(
         artifacts,
         proof,
         claimed,
@@ -4719,7 +4707,7 @@ pub(crate) fn verify_wlfm_with(
         &domains,
         checks,
         &mut |_, _| {},
-    ))
+    )
 }
 
 /// One table's reduced claim: its point and its prefix's claimed values.
@@ -4761,7 +4749,7 @@ pub fn wlfm_reduced_claims(
         table_layouts.iter().map(TableLayout::statement).collect();
     let mut seen: Vec<Option<multilinear::claim_reduce::ReducedClaim<E>>> =
         vec![None; statements.len()];
-    with_wlfm_hash!(|H| verify_block_under::<H>(
+    verify_block_under(
         artifacts,
         proof,
         claimed,
@@ -4776,7 +4764,7 @@ pub fn wlfm_reduced_claims(
                 *slot = Some(reduced.clone());
             }
         },
-    ))?;
+    )?;
     artifacts
         .digested_tables()
         .into_iter()
@@ -4824,11 +4812,11 @@ pub fn prefix_targets(layout: &TableLayout<'_, F, E>, count: usize) -> Result<Ve
         .collect()
 }
 
-/// [`verify_wlfm_with`]'s block check under the family's hash `H`: the
+/// [`verify_wlfm_with`]'s block check: the
 /// statement under its tag, the balance the claimed words owe, then the block
 /// verifier.
 #[allow(clippy::too_many_arguments)]
-fn verify_block_under<H: WhirHash>(
+fn verify_block_under(
     artifacts: &WlfmArtifacts,
     proof: &WlfmProof,
     claimed: &[(u32, LfmWord)],
@@ -4840,7 +4828,7 @@ fn verify_block_under<H: WhirHash>(
     checks: VerifierChecks,
     observe: &mut dyn FnMut(usize, &multilinear::claim_reduce::ReducedClaim<E>),
 ) -> Result<(), String> {
-    let mut transcript = H::sponge();
+    let mut transcript = multilinear::whir_hash::whir_sponge();
     absorb_wlfm_statement_for(&mut transcript, &artifacts.program_id, claimed);
     // What the tables owe: the `LfmPublic` balance of the claimed words, at the
     // challenges `block_verify_with` is about to draw — the roots block replayed
@@ -4856,7 +4844,7 @@ fn verify_block_under<H: WhirHash>(
     let alpha: FieldElement<E> = probe.sample_field_element();
     let expected = super::proof::expected_public_balance(claimed, &z, &alpha)
         .ok_or("a public word's fingerprint is zero")?;
-    multilinear_block::block_verify_observed::<F, E, H::Sponge, H>(
+    multilinear_block::block_verify_observed::<F, E, multilinear::whir_hash::WhirSponge>(
         &proof.proof,
         &proof.commit_ood,
         &proof.argues,

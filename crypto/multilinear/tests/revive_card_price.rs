@@ -20,7 +20,6 @@ use multilinear::whir_chain::{
     ChainConfig, ChainFormat, FirstFold, GrindBits, LeafOrder, WhirFolds,
 };
 use multilinear::whir_commit::TreeDrop;
-use multilinear::whir_hash::Blake3Whir;
 
 fn config(leaves: LeafOrder) -> ChainConfig {
     ChainConfig {
@@ -56,14 +55,11 @@ fn a_revive_over_a_store_prices_no_codeword_on_coset_leaves() {
             let layout = StackedLayout::build(&[10, 10, 10], 11).unwrap();
             let polys = layout.num_polys() as u64;
             let codeword = (1u64 << (layout.n_stack() + config.log_blowup)) * 8;
-            let retired = StackedCommitment::<F, Blake3Whir>::commit_on_host(
-                layout,
-                &borrow(&columns),
-                &config,
-            )
-            .unwrap()
-            .retire(TreeDrop::uniform(0), &config)
-            .unwrap();
+            let retired =
+                StackedCommitment::<F>::commit_on_host(layout, &borrow(&columns), &config)
+                    .unwrap()
+                    .retire(TreeDrop::uniform(0), &config)
+                    .unwrap();
             let over = retired.revive_over_store_card_bytes(&config);
             let whole = retired.revive_whole_card_bytes(&config);
             if coset {

@@ -11,7 +11,6 @@
 use crypto::fiat_shamir::is_transcript::IsTranscript;
 use math::field::element::FieldElement;
 use multilinear::mle::Mle;
-use multilinear::whir_hash::WhirHash;
 use stark::multilinear_table::TableStatement;
 use stark::multilinear_table::batched::VerifierChecks;
 
@@ -23,10 +22,10 @@ use super::hash::HasherKind;
 #[cfg(not(feature = "test-security"))]
 use super::wlfm::{WLFM_B4_QUERIES, WLFM_B64_STACK};
 use super::wlfm::{
-    WLFM_B16_STACK, WlfmBuild, WlfmHash, WlfmLevers, WlfmPrep, WlfmProof, WlfmRate,
-    absorb_wlfm_statement, build_wlfm, build_wlfm_on_host, build_wlfm_under, check_coverage,
-    execute_and_fill_unmerged, prepare_wlfm, prove_wlfm, prove_wlfm_traces, test_format,
-    verify_wlfm, verify_wlfm_with, wlfm_config, wlfm_config_under, wlfm_program_id,
+    WLFM_B16_STACK, WlfmBuild, WlfmLevers, WlfmPrep, WlfmProof, WlfmRate, absorb_wlfm_statement,
+    build_wlfm, build_wlfm_on_host, build_wlfm_under, check_coverage, execute_and_fill_unmerged,
+    prepare_wlfm, prove_wlfm, prove_wlfm_traces, test_format, verify_wlfm, verify_wlfm_with,
+    wlfm_config, wlfm_config_under, wlfm_program_id,
 };
 use super::word::LfmWord;
 
@@ -419,7 +418,7 @@ fn count_zero_verify(build: &WlfmBuild, proof: &WlfmProof) -> Result<(), String>
     let statements: Vec<TableStatement<'_, F, E>> = layouts.iter().map(|l| l.statement()).collect();
     let (stack_layouts, domains) =
         crate::multilinear_prove::stacks(&shapes, &a.sizes, &a.config).expect("the stacks");
-    let mut transcript = <WlfmHash as WhirHash>::sponge();
+    let mut transcript = multilinear::whir_hash::whir_sponge();
     absorb_wlfm_statement(&mut transcript, &a.program_id, &proof.public_words);
     let mut probe = transcript.clone();
     stark::multilinear_block::absorb_roots_and_answers::<E, _>(
@@ -432,7 +431,7 @@ fn count_zero_verify(build: &WlfmBuild, proof: &WlfmProof) -> Result<(), String>
     let alpha: FieldElement<E> = probe.sample_field_element();
     let expected =
         super::proof::expected_public_balance(&proof.public_words, &z, &alpha).expect("a balance");
-    stark::multilinear_block::block_verify_with::<F, E, _, WlfmHash>(
+    stark::multilinear_block::block_verify_with::<F, E, _>(
         &proof.proof,
         &proof.commit_ood,
         &proof.argues,

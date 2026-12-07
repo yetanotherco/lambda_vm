@@ -20,11 +20,10 @@ use multilinear::{
     Error as MlError,
     whir_chain::{ChainConfig, GkrLadder, GkrPack},
     whir_commit::TreeDrop,
-    whir_hash::WhirHash,
 };
 
 use super::local_lookup_tests::{
-    Airs, BUSES, Block, FIXED, H, KINDS, Kind, SIZES, bytes, config, config_with, digests,
+    Airs, BUSES, Block, FIXED, KINDS, Kind, SIZES, bytes, config, config_with, digests,
     false_tuple, faulted, honest, local, num_vars, production, prove, verify_local,
 };
 use crate::multilinear_air::Uniforms;
@@ -134,7 +133,7 @@ fn commit_bound<'a>(
         handed += 1;
         groups.next()
     });
-    BlockCommitted::commit_groups_probed::<H, <H as WhirHash>::Sponge>(
+    BlockCommitted::commit_groups_probed::<multilinear::whir_hash::WhirSponge>(
         gated,
         config,
         TreeDrop::uniform(1),
@@ -178,8 +177,8 @@ fn prove_committed(
     deviation: ArgueDeviation,
 ) -> Result<BlockProved<Fp, Ext>, MlError> {
     let order: Vec<usize> = (0..SIZES.len()).collect();
-    let mut transcript = H::sponge();
-    multilinear_block::block_prove_in_order::<Fp, Ext, _, H>(
+    let mut transcript = multilinear::whir_hash::whir_sponge();
+    multilinear_block::block_prove_in_order::<Fp, Ext, _>(
         committed,
         config,
         &mut transcript,
@@ -296,7 +295,7 @@ fn prove_retry(pause: RetryPause) -> BlockProved<Fp, Ext> {
         handed += 1;
         groups.next()
     });
-    let committed = BlockCommitted::commit_groups_probed::<H, <H as WhirHash>::Sponge>(
+    let committed = BlockCommitted::commit_groups_probed::<multilinear::whir_hash::WhirSponge>(
         producer,
         &config,
         TreeDrop::uniform(1),
@@ -680,8 +679,8 @@ fn the_lanes_challenges_come_after_the_roots() {
         let committed = commit_bound(tables(&airs, &block), &config, placement, before_the_roots)
             .expect("phase A");
         let order: Vec<usize> = (0..SIZES.len()).collect();
-        let mut transcript = H::sponge();
-        let mutant = multilinear_block::block_prove_in_order::<Fp, Ext, _, H>(
+        let mut transcript = multilinear::whir_hash::whir_sponge();
+        let mutant = multilinear_block::block_prove_in_order::<Fp, Ext, _>(
             committed,
             &config,
             &mut transcript,
@@ -772,8 +771,8 @@ fn a_lanes_begun_argue_finishes_on_the_second_driver() {
         if split {
             committed.set_two_card_split(Some(vec![false; SIZES.len()]), true);
         }
-        let mut transcript = H::sponge();
-        multilinear_block::block_prove_in_order::<Fp, Ext, _, H>(
+        let mut transcript = multilinear::whir_hash::whir_sponge();
+        multilinear_block::block_prove_in_order::<Fp, Ext, _>(
             committed,
             &config,
             &mut transcript,

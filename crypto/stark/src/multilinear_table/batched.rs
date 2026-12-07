@@ -1130,20 +1130,21 @@ where
 }
 
 /// Proves every table under the batched argue, against one commitment.
-pub fn multi_prove_batched<F, E, T, H>(
-    committed: &CommittedTables<'_, F, E, H>,
+pub fn multi_prove_batched<F, E, T>(
+    committed: &CommittedTables<'_, F, E>,
     config: &ChainConfig,
     transcript: &mut T,
-    prepared: Option<Prepared<'_, F, H>>,
+    prepared: Option<Prepared<'_, F>>,
 ) -> Result<BatchedMultiProof<F, E>, MlError>
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>
-        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = <H as WhirHash>::Transcript>,
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        >,
 {
     prove_batched_on(
         committed,
@@ -1176,21 +1177,22 @@ fn scoped_rules_from_env(at: Where, value: Option<&str>) -> bool {
 /// [`multi_prove_batched`] as the host reference, with faults a negative test
 /// arms.
 #[doc(hidden)]
-pub fn prove_batched_with<F, E, T, H>(
-    committed: &CommittedTables<'_, F, E, H>,
+pub fn prove_batched_with<F, E, T>(
+    committed: &CommittedTables<'_, F, E>,
     config: &ChainConfig,
     transcript: &mut T,
-    prepared: Option<Prepared<'_, F, H>>,
+    prepared: Option<Prepared<'_, F>>,
     faults: ProverFaults,
 ) -> Result<BatchedMultiProof<F, E>, MlError>
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>
-        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = <H as WhirHash>::Transcript>,
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        >,
 {
     prove_batched_on(committed, config, transcript, prepared, faults, Where::Host)
 }
@@ -1211,22 +1213,23 @@ enum Pending<E: IsField> {
 
 /// [`multi_prove_batched`] on the host or the card, with faults.
 #[doc(hidden)]
-pub fn prove_batched_on<F, E, T, H>(
-    committed: &CommittedTables<'_, F, E, H>,
+pub fn prove_batched_on<F, E, T>(
+    committed: &CommittedTables<'_, F, E>,
     config: &ChainConfig,
     transcript: &mut T,
-    prepared: Option<Prepared<'_, F, H>>,
+    prepared: Option<Prepared<'_, F>>,
     faults: ProverFaults,
     at: Where,
 ) -> Result<BatchedMultiProof<F, E>, MlError>
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>
-        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = <H as WhirHash>::Transcript>,
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        >,
 {
     let _split = multilinear::whir_split::begin_prove();
     let ArgueFormat::Batched {
@@ -2875,7 +2878,7 @@ struct ArgueSplit {
 /// Verifies a batched proof: every table, the bus balance across them, and
 /// every column against the one commitment. See [`multi_verify`].
 #[allow(clippy::too_many_arguments)]
-pub fn multi_verify_batched<F, E, T, H>(
+pub fn multi_verify_batched<F, E, T>(
     proof: &BatchedMultiProof<F, E>,
     statements: &[TableStatement<'_, F, E>],
     layouts: &[StackedLayout],
@@ -2889,13 +2892,14 @@ pub fn multi_verify_batched<F, E, T, H>(
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>
-        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = <H as WhirHash>::Transcript>,
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        >,
 {
-    multi_verify_batched_settled::<F, E, T, H>(
+    multi_verify_batched_settled::<F, E, T>(
         proof, statements, layouts, domains, sizes, expected, config, transcript, prepared, false,
     )
 }
@@ -2903,7 +2907,7 @@ where
 /// [`multi_verify_batched`] with `exclude_settled`, as
 /// [`multi_verify_settled`](super::multi_verify_settled).
 #[allow(clippy::too_many_arguments)]
-pub fn multi_verify_batched_settled<F, E, T, H>(
+pub fn multi_verify_batched_settled<F, E, T>(
     proof: &BatchedMultiProof<F, E>,
     statements: &[TableStatement<'_, F, E>],
     layouts: &[StackedLayout],
@@ -2918,13 +2922,14 @@ pub fn multi_verify_batched_settled<F, E, T, H>(
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>
-        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = <H as WhirHash>::Transcript>,
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        >,
 {
-    verify_batched_with::<F, E, T, H>(
+    verify_batched_with::<F, E, T>(
         proof,
         statements,
         layouts,
@@ -2943,7 +2948,7 @@ where
 /// mutation tests.
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
-pub fn verify_batched_with<F, E, T, H>(
+pub fn verify_batched_with<F, E, T>(
     proof: &BatchedMultiProof<F, E>,
     statements: &[TableStatement<'_, F, E>],
     layouts: &[StackedLayout],
@@ -2959,11 +2964,12 @@ pub fn verify_batched_with<F, E, T, H>(
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>
-        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = <H as WhirHash>::Transcript>,
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        >,
 {
     // The variant and the bin cap are the verifier's config's, never the
     // proof's.
@@ -3034,7 +3040,7 @@ where
     }
 
     // ── O ─────────────────────────────────────────────────────────────────
-    verify_openings::<F, E, T, H>(
+    verify_openings::<F, E, T>(
         &proof.roots,
         &proof.columns,
         proof.preprocessed.as_ref(),

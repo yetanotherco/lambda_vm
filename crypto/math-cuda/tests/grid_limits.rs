@@ -141,7 +141,6 @@ fn the_stack_27_commit_matches_the_host_pipeline() {
     use multilinear::mle::Mle;
     use multilinear::whir::{self, Domain};
     use multilinear::whir_commit::CodewordCommitment;
-    use multilinear::whir_hash::Blake3Whir;
 
     const LOG_EVALS: usize = 27;
     const LOG_BLOWUP: usize = 2;
@@ -160,8 +159,8 @@ fn the_stack_27_commit_matches_the_host_pipeline() {
     let host_codeword =
         whir::encode::<F, F>(&whir::lift_coefficients(&f), &domain).expect("host encode");
     drop(f);
-    let host = CodewordCommitment::<F, Blake3Whir>::from_codeword(host_codeword, LOG_FOLDING)
-        .expect("host commit");
+    let host =
+        CodewordCommitment::<F>::from_codeword(host_codeword, LOG_FOLDING).expect("host commit");
     let host_values = host.codeword().host().expect("a host codeword");
     println!(
         "grid_limits: stack 27 host encode and tree in {:.2} s",

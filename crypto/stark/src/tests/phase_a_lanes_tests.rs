@@ -18,11 +18,10 @@ use math::field::{
 use multilinear::{
     whir_chain::{ArgueFormat, ChainConfig},
     whir_commit::TreeDrop,
-    whir_hash::WhirHash,
 };
 
 use super::phase_b_overlap_tests::{
-    ARGUES, BEFORE_THE_OVERLAP, H, SIZES, airs, config, digest, in_order, prove_block_with, tables,
+    ARGUES, BEFORE_THE_OVERLAP, SIZES, airs, config, digest, in_order, prove_block_with, tables,
     verify,
 };
 use crate::multilinear_block::{
@@ -31,7 +30,7 @@ use crate::multilinear_block::{
 };
 use crate::multilinear_table::{CommittedTable, global_layout};
 
-type Sponge = <H as WhirHash>::Sponge;
+type Sponge = multilinear::whir_hash::WhirSponge;
 
 /// Lane blocks with the indexes of their groups, as the merge takes them.
 type Parts<'a> = Vec<(BlockCommitted<'a, Fp, Ext>, Vec<usize>)>;
@@ -89,7 +88,7 @@ fn commit_lanes<'a>(
     upload_ahead: bool,
     lanes: &PhaseALanes,
 ) -> BlockCommitted<'a, Fp, Ext> {
-    BlockCommitted::commit_on_lanes::<H, Sponge>(
+    BlockCommitted::commit_on_lanes::<Sponge>(
         tables,
         &SIZES,
         config,
@@ -109,7 +108,7 @@ fn prove_on_lanes(
     upload_ahead: bool,
     lanes: &PhaseALanes,
 ) -> BlockProved<Fp, Ext> {
-    let (proved, _) = prove_block_with::<H>(
+    let (proved, _) = prove_block_with(
         &config(argue),
         PhaseBOverlap::Off,
         &in_order(),
@@ -266,7 +265,7 @@ fn merge_lanes_refuses_a_missing_or_doubled_group() {
     let config = config(ArgueFormat::BATCHED);
     let n = SIZES.len();
     let part = || {
-        BlockCommitted::commit::<H, Sponge>(
+        BlockCommitted::commit::<Sponge>(
             tables(&airs),
             &SIZES,
             &config,

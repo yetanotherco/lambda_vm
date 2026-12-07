@@ -66,7 +66,7 @@ use crate::{
     sumcheck::{self, RoundProof as SumcheckRoundProof},
     whir::{Domain, encode, fold_codeword_k, lift_coefficients},
     whir_commit::{Codeword, CodewordCommitment, Commitment, fold_coset, verify_opening_capped},
-    whir_hash::{DeviceHashKey, GrindingDigest, WhirHash},
+    whir_hash::GrindingDigest,
     whir_round::{
         self, GroupedRoundProof, RoundCaps, RoundCommitments, RoundConfig, RoundProof, TreeCheck,
     },
@@ -99,22 +99,6 @@ impl UnencodedSuccessor {
             (true, false) => Self::HostFactors,
             (true, true) => Self::CardDeclined,
         }
-    }
-}
-
-/// Refuses a format whose round-0 leaf order `H`'s trees do not take: the
-/// coset order is defined for the 7-round BLAKE3 base's binary trees
-/// (`Blake3Whir`), so under any other hash it is not a state a prover or a
-/// verifier can reach. Called before a round-0 tree is built
-/// ([`commit_stacked`]), before a chain is proved, and before a proof is read.
-pub fn check_leaf_order<H: WhirHash>(format: &ChainFormat) -> Result<(), Error> {
-    match format.leaves {
-        LeafOrder::Natural => Ok(()),
-        LeafOrder::Coset if matches!(H::DEVICE, DeviceHashKey::Blake3) => Ok(()),
-        order => Err(Error::LeafOrderUnsupported {
-            order,
-            hash: H::NAME,
-        }),
     }
 }
 
@@ -199,11 +183,10 @@ impl Drop for SpoiledGrind {
 ///
 /// Retrying that challenge then costs `2^bits` hashes. Zero bits is a no-op, so
 /// a caller that has not chosen its parameters yet pays nothing.
-fn grind<E, T, H>(transcript: &mut T, bits: u8) -> Result<u64, Error>
+fn grind<E, T>(transcript: &mut T, bits: u8) -> Result<u64, Error>
 where
     E: IsField + Send + Sync + 'static,
     T: IsTranscript<E>,
-    H: WhirHash,
 {
     if bits == 0 {
         return Ok(0);
@@ -211,13 +194,13 @@ where
     if SPOIL_GRIND_AT_BITS.load(std::sync::atomic::Ordering::Relaxed) == bits {
         let state = transcript.state();
         let nonce = (0u64..)
-            .find(|&n| !crypto::grinding::is_valid_nonce::<GrindingDigest<H>>(&state, n, bits))
+            .find(|&n| !crypto::grinding::is_valid_nonce::<GrindingDigest>(&state, n, bits))
             .expect("a failing nonce");
         transcript.append_bytes(&nonce.to_be_bytes());
         return Ok(nonce);
     }
     let nonce =
-        crypto::grinding::generate_nonce_maybe_gpu::<GrindingDigest<H>>(&transcript.state(), bits)
+        crypto::grinding::generate_nonce_maybe_gpu::<GrindingDigest>(&transcript.state(), bits)
             .ok_or(Error::GrindingFailed { bits })?;
     transcript.append_bytes(&nonce.to_be_bytes());
     Ok(nonce)
@@ -226,7 +209,7 @@ where
 /// [`grind`], or at a round-form round (`spoil`) under the test fault
 /// `fault` (one of the `SpoilRoundForm…Nonces`), a nonce that fails the work,
 /// absorbed the same way. Outside a test build it is [`grind`].
-fn round_grind<E, T, H>(
+fn round_grind<E, T>(
     transcript: &mut T,
     bits: u8,
     spoil: bool,
@@ -235,31 +218,29 @@ fn round_grind<E, T, H>(
 where
     E: IsField + Send + Sync + 'static,
     T: IsTranscript<E>,
-    H: WhirHash,
 {
     if bits > 0 && spoil && round_form_fault(fault) {
         let state = transcript.state();
         let nonce = (0u64..)
-            .find(|&n| !crypto::grinding::is_valid_nonce::<GrindingDigest<H>>(&state, n, bits))
+            .find(|&n| !crypto::grinding::is_valid_nonce::<GrindingDigest>(&state, n, bits))
             .expect("a failing nonce");
         transcript.append_bytes(&nonce.to_be_bytes());
         return Ok(nonce);
     }
-    grind::<E, T, H>(transcript, bits)
+    grind::<E, T>(transcript, bits)
 }
 
 /// The verifier's half: the nonce must pass against the same state, and it is
 /// absorbed the same way.
-fn check_grind<E, T, H>(transcript: &mut T, bits: u8, nonce: u64) -> Result<(), Error>
+fn check_grind<E, T>(transcript: &mut T, bits: u8, nonce: u64) -> Result<(), Error>
 where
     E: IsField + Send + Sync + 'static,
     T: IsTranscript<E>,
-    H: WhirHash,
 {
     if bits == 0 {
         return Ok(());
     }
-    if !crypto::grinding::is_valid_nonce::<GrindingDigest<H>>(&transcript.state(), nonce, bits) {
+    if !crypto::grinding::is_valid_nonce::<GrindingDigest>(&transcript.state(), nonce, bits) {
         return Err(Error::GrindingRejected { bits });
     }
     transcript.append_bytes(&nonce.to_be_bytes());
@@ -279,7 +260,7 @@ fn check_unspent(layout: NonceLayout, nonce: u64) -> Result<(), Error> {
 
 /// One nonce slot, as the layout has it: [`check_grind`] where the grind spends
 /// bits, [`check_unspent`] where it does not.
-fn check_nonce<E, T, H>(
+fn check_nonce<E, T>(
     transcript: &mut T,
     bits: u8,
     nonce: u64,
@@ -288,18 +269,17 @@ fn check_nonce<E, T, H>(
 where
     E: IsField + Send + Sync + 'static,
     T: IsTranscript<E>,
-    H: WhirHash,
 {
     if bits == 0 {
         return check_unspent(layout, nonce);
     }
-    check_grind::<E, T, H>(transcript, bits, nonce)
+    check_grind::<E, T>(transcript, bits, nonce)
 }
 
 /// [`check_nonce`] for a round-form round's slot; under the test fault
 /// [`RoundFormFault::RoundFormNonceUnchecked`] the nonce is absorbed with no
 /// check of its work (the mutant). Outside a test build it is [`check_nonce`].
-fn round_form_nonce<E, T, H>(
+fn round_form_nonce<E, T>(
     transcript: &mut T,
     bits: u8,
     nonce: u64,
@@ -308,13 +288,12 @@ fn round_form_nonce<E, T, H>(
 where
     E: IsField + Send + Sync + 'static,
     T: IsTranscript<E>,
-    H: WhirHash,
 {
     if bits > 0 && round_form_fault(RoundFormFault::RoundFormNonceUnchecked) {
         transcript.append_bytes(&nonce.to_be_bytes());
         return Ok(());
     }
-    check_nonce::<E, T, H>(transcript, bits, nonce, layout)
+    check_nonce::<E, T>(transcript, bits, nonce, layout)
 }
 
 /// `w + gamma·eq`, the weight the next group carries.
@@ -1217,15 +1196,14 @@ pub enum Round0Trees {
 }
 
 /// Refuses a [`Round0Trees::One`] format that has no joint tree to build: one
-/// that does not group its polynomials ([`GroupFold::Indexed`]), or whose hash
-/// has no joint leaf ([`WhirHash::JOINT_LEAF`]: 7-round BLAKE3's). Called before a round-0 tree is built and before a proof is read.
-pub fn check_round0_trees<H: WhirHash>(format: &ChainFormat) -> Result<(), Error> {
+/// that does not group its polynomials ([`GroupFold::Indexed`]). Called before
+/// a round-0 tree is built and before a proof is read.
+pub fn check_round0_trees(format: &ChainFormat) -> Result<(), Error> {
     match format.round0 {
         Round0Trees::Each => Ok(()),
-        Round0Trees::One if format.group == GroupFold::Indexed && H::JOINT_LEAF => Ok(()),
+        Round0Trees::One if format.group == GroupFold::Indexed => Ok(()),
         Round0Trees::One => Err(Error::JointTreeUnsupported {
             group: format.group,
-            hash: H::NAME,
         }),
     }
 }
@@ -1963,14 +1941,13 @@ impl<F: IsField + 'static> Stacked<'_, F> {
 }
 
 /// A whole polynomial is a stacked one of a single part at offset zero.
-pub fn commit<F, H>(
+pub fn commit<F>(
     f: &Mle<F>,
     config: &ChainConfig,
     transient: bool,
-) -> Result<(CodewordCommitment<F, H>, Domain<F>), Error>
+) -> Result<(CodewordCommitment<F>, Domain<F>), Error>
 where
     F: IsFFTField + IsPrimeField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
 {
     commit_stacked(
@@ -1984,17 +1961,15 @@ where
     )
 }
 
-pub fn commit_stacked<F, H>(
+pub fn commit_stacked<F>(
     f: &Stacked<'_, F>,
     config: &ChainConfig,
     transient: bool,
-) -> Result<(CodewordCommitment<F, H>, Domain<F>), Error>
+) -> Result<(CodewordCommitment<F>, Domain<F>), Error>
 where
     F: IsFFTField + IsPrimeField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
 {
-    check_leaf_order::<H>(&config.format)?;
     let num_vars = f.num_vars();
     let schedule = config.schedule(num_vars);
     let first = schedule.first().copied().unwrap_or(0);
@@ -2010,7 +1985,6 @@ where
             config.log_blowup,
             first,
             transient,
-            H::DEVICE,
             leaves,
         ),
         None => crate::gpu::commit_parts(
@@ -2019,7 +1993,6 @@ where
             config.log_blowup,
             first,
             transient,
-            H::DEVICE,
             leaves,
         ),
     };
@@ -2051,14 +2024,13 @@ where
 /// the joint leaves hashed over all of them in one launch on the card. When
 /// the card declines any of it, every codeword is encoded and the leaves
 /// hashed on the host (counted, as [`commit_stacked`]'s fallback).
-pub fn commit_joint_stacked<F, H>(
+pub fn commit_joint_stacked<F>(
     polys: &[Stacked<'_, F>],
     config: &ChainConfig,
     transient: bool,
-) -> Result<(CodewordCommitment<F, H>, Domain<F>), Error>
+) -> Result<(CodewordCommitment<F>, Domain<F>), Error>
 where
     F: IsFFTField + IsPrimeField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
 {
     commit_joint_stacked_for(polys, config, transient, false)
@@ -2069,19 +2041,17 @@ where
 /// on, the run is streamed into its leaves one codeword at a time and the
 /// commitment keeps no codeword. A commitment that may be opened whole
 /// (`retired` false) is never streamed.
-pub(crate) fn commit_joint_stacked_for<F, H>(
+pub(crate) fn commit_joint_stacked_for<F>(
     polys: &[Stacked<'_, F>],
     config: &ChainConfig,
     transient: bool,
     retired: bool,
-) -> Result<(CodewordCommitment<F, H>, Domain<F>), Error>
+) -> Result<(CodewordCommitment<F>, Domain<F>), Error>
 where
     F: IsFFTField + IsPrimeField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
 {
-    check_leaf_order::<H>(&config.format)?;
-    check_round0_trees::<H>(&config.format)?;
+    check_round0_trees(&config.format)?;
     let Some(num_vars) = polys.first().map(Stacked::num_vars).filter(|&n| {
         (2..=MAX_INDEX_POLYS).contains(&polys.len()) && polys.iter().all(|f| f.num_vars() == n)
     }) else {
@@ -2120,7 +2090,6 @@ where
             config.log_blowup,
             first,
             transient,
-            H::DEVICE,
             leaves,
         )
     {
@@ -2156,7 +2125,7 @@ where
         }
     }
     if on_card.len() == polys.len()
-        && let Some((tree, root)) = crate::gpu::commit_joint(&on_card, first, H::DEVICE, leaves)
+        && let Some((tree, root)) = crate::gpu::commit_joint(&on_card, first, leaves)
     {
         let commitment = CodewordCommitment::from_device_joint(on_card, tree, root, first, leaves)?;
         return Ok((commitment, domain));
@@ -2175,16 +2144,14 @@ where
 /// encoded and every leaf hashed here. The same bytes as the card's commit
 /// (the kernels are checked against these host functions); what a VERIFIER
 /// derives a commitment of its own with, so no card kernel sits on its path.
-pub fn commit_stacked_on_host<F, H>(
+pub fn commit_stacked_on_host<F>(
     f: &Stacked<'_, F>,
     config: &ChainConfig,
-) -> Result<(CodewordCommitment<F, H>, Domain<F>), Error>
+) -> Result<(CodewordCommitment<F>, Domain<F>), Error>
 where
     F: IsFFTField + IsPrimeField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
 {
-    check_leaf_order::<H>(&config.format)?;
     let num_vars = f.num_vars();
     let first = config.schedule(num_vars).first().copied().unwrap_or(0);
     let domain = Domain::<F>::new(num_vars + config.log_blowup)?;
@@ -2196,17 +2163,15 @@ where
 
 /// [`commit_joint_stacked`] on the host, whatever a card would do (see
 /// [`commit_stacked_on_host`]).
-pub fn commit_joint_stacked_on_host<F, H>(
+pub fn commit_joint_stacked_on_host<F>(
     polys: &[Stacked<'_, F>],
     config: &ChainConfig,
-) -> Result<(CodewordCommitment<F, H>, Domain<F>), Error>
+) -> Result<(CodewordCommitment<F>, Domain<F>), Error>
 where
     F: IsFFTField + IsPrimeField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
 {
-    check_leaf_order::<H>(&config.format)?;
-    check_round0_trees::<H>(&config.format)?;
+    check_round0_trees(&config.format)?;
     let Some(num_vars) = polys.first().map(Stacked::num_vars).filter(|&n| {
         (2..=MAX_INDEX_POLYS).contains(&polys.len()) && polys.iter().all(|f| f.num_vars() == n)
     }) else {
@@ -2566,9 +2531,9 @@ where
 /// otherwise, from the message the host holds or one read back off the card.
 /// Never a fold: a fold lands on the domain squared `k_r` times. Returns the
 /// successor and its domain.
-fn encode_round_successor<F, E, H>(
+fn encode_round_successor<F, E>(
     factors: &mut Factors<F, E>,
-    current: &Current<'_, F, E, H>,
+    current: &Current<'_, F, E>,
     domain: &Domain<F>,
     levels: usize,
 ) -> Result<(Codeword<E>, Domain<F>), Error>
@@ -2577,7 +2542,6 @@ where
     E: IsField + Send + Sync + 'static,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
-    H: WhirHash,
 {
     let mut successor_domain = domain.clone();
     for _ in 0..levels {
@@ -2719,26 +2683,26 @@ where
 // One a chain prove, on its stack: the extension variant holds the round's own
 // commitment by value, as it always has, and boxing it would buy nothing.
 #[allow(clippy::large_enum_variant)]
-enum Current<'a, F: IsField + 'static, E: IsField + 'static, H: WhirHash>
+enum Current<'a, F: IsField + 'static, E: IsField + 'static>
 where
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
 {
-    Base(&'a CodewordCommitment<F, H>),
+    Base(&'a CodewordCommitment<F>),
     /// Round 0 of a grouped chain: the run's round-0 commitments, in slot
     /// order.
-    Grouped(&'a [&'a CodewordCommitment<F, H>]),
+    Grouped(&'a [&'a CodewordCommitment<F>]),
     /// Round 0 of a grouped chain whose run is ONE joint tree
     /// ([`Round0Trees::One`]): its codewords in slot order.
-    Joint(&'a CodewordCommitment<F, H>),
-    Extension(CodewordCommitment<E, H>),
+    Joint(&'a CodewordCommitment<F>),
+    Extension(CodewordCommitment<E>),
 }
 
 /// Proves `f(z) = y`.
-pub fn prove<F, E, T, H>(
+pub fn prove<F, E, T>(
     f: &Mle<F>,
     z: &[FieldElement<E>],
-    commitment: &CodewordCommitment<F, H>,
+    commitment: &CodewordCommitment<F>,
     domain: &Domain<F>,
     config: &ChainConfig,
     transcript: &mut T,
@@ -2749,20 +2713,19 @@ where
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: IsTranscript<E>,
-    H: WhirHash,
 {
-    prove_weighted::<F, E, T, H>(f, eq_mle(z)?, commitment, domain, config, transcript)
+    prove_weighted::<F, E, T>(f, eq_mle(z)?, commitment, domain, config, transcript)
 }
 
 /// The same for a weight given as the shares of a stacked polynomial's
 /// columns, which a device writes into its own buffer and the host
 /// materializes only if none does.
 #[allow(clippy::too_many_arguments)]
-pub fn prove_shared<F, E, T, H>(
+pub fn prove_shared<F, E, T>(
     f: &Stacked<'_, F>,
     shares: &[crate::stacked_eval::WeightShare<'_, E>],
     n_stack: usize,
-    commitment: &CodewordCommitment<F, H>,
+    commitment: &CodewordCommitment<F>,
     domain: &Domain<F>,
     config: &ChainConfig,
     transcript: &mut T,
@@ -2773,9 +2736,8 @@ where
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: IsTranscript<E>,
-    H: WhirHash,
 {
-    prove_shared_ood::<F, E, T, H>(
+    prove_shared_ood::<F, E, T>(
         f, shares, None, n_stack, commitment, domain, config, transcript,
     )
 }
@@ -2785,12 +2747,12 @@ where
 /// `overlay.scale·F(overlay.point)` under the weight plus
 /// `overlay.scale·eq(overlay.point, ·)`. `None` is [`prove_shared`].
 #[allow(clippy::too_many_arguments)]
-pub fn prove_shared_ood<F, E, T, H>(
+pub fn prove_shared_ood<F, E, T>(
     f: &Stacked<'_, F>,
     shares: &[crate::stacked_eval::WeightShare<'_, E>],
     overlay: Option<&Overlay<'_, E>>,
     n_stack: usize,
-    commitment: &CodewordCommitment<F, H>,
+    commitment: &CodewordCommitment<F>,
     domain: &Domain<F>,
     config: &ChainConfig,
     transcript: &mut T,
@@ -2801,7 +2763,6 @@ where
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: IsTranscript<E>,
-    H: WhirHash,
 {
     let factors = Factors::<F, E>::from_shares(
         f,
@@ -2810,7 +2771,7 @@ where
         n_stack,
         commitment.codeword().on_device(),
     )?;
-    prove_with_factors::<F, E, T, H>(
+    prove_with_factors::<F, E, T>(
         f.num_vars(),
         factors,
         Current::Base(commitment),
@@ -2839,11 +2800,11 @@ where
 /// as a per-polynomial chain's is, and folded and combined otherwise
 /// ([`fold_grouped`]).
 #[allow(clippy::too_many_arguments)]
-pub fn prove_grouped_shared<F, E, T, H>(
+pub fn prove_grouped_shared<F, E, T>(
     polys: &[Stacked<'_, F>],
     shares: &[Vec<crate::stacked_eval::WeightShare<'_, E>>],
     n_stack: usize,
-    commitments: &[&CodewordCommitment<F, H>],
+    commitments: &[&CodewordCommitment<F>],
     domain: &Domain<F>,
     config: &ChainConfig,
     transcript: &mut T,
@@ -2854,9 +2815,8 @@ where
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: IsTranscript<E>,
-    H: WhirHash,
 {
-    prove_grouped_shared_ood::<F, E, T, H>(
+    prove_grouped_shared_ood::<F, E, T>(
         polys,
         shares,
         None,
@@ -2873,12 +2833,12 @@ where
 /// run's claim gains `Σ_p overlays[p].scale·F_p(point)`. `None` is
 /// [`prove_grouped_shared`].
 #[allow(clippy::too_many_arguments)]
-pub fn prove_grouped_shared_ood<F, E, T, H>(
+pub fn prove_grouped_shared_ood<F, E, T>(
     polys: &[Stacked<'_, F>],
     shares: &[Vec<crate::stacked_eval::WeightShare<'_, E>>],
     overlays: Option<&[Overlay<'_, E>]>,
     n_stack: usize,
-    commitments: &[&CodewordCommitment<F, H>],
+    commitments: &[&CodewordCommitment<F>],
     domain: &Domain<F>,
     config: &ChainConfig,
     transcript: &mut T,
@@ -2889,7 +2849,6 @@ where
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: IsTranscript<E>,
-    H: WhirHash,
 {
     if commitments.iter().any(|c| c.blocks() != 1) {
         return Err(Error::JointTreeWidth {
@@ -2897,7 +2856,7 @@ where
             got: commitments.iter().map(|c| c.blocks()).max().unwrap_or(0),
         });
     }
-    prove_run_ood::<F, E, T, H>(
+    prove_run_ood::<F, E, T>(
         polys,
         shares,
         overlays,
@@ -2915,12 +2874,12 @@ where
 /// ([`Round0Trees::One`]): `commitment` holds the run's codewords, one block
 /// of a leaf each, in slot order.
 #[allow(clippy::too_many_arguments)]
-pub fn prove_joint_shared_ood<F, E, T, H>(
+pub fn prove_joint_shared_ood<F, E, T>(
     polys: &[Stacked<'_, F>],
     shares: &[Vec<crate::stacked_eval::WeightShare<'_, E>>],
     overlays: Option<&[Overlay<'_, E>]>,
     n_stack: usize,
-    commitment: &CodewordCommitment<F, H>,
+    commitment: &CodewordCommitment<F>,
     domain: &Domain<F>,
     config: &ChainConfig,
     transcript: &mut T,
@@ -2931,15 +2890,13 @@ where
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: IsTranscript<E>,
-    H: WhirHash,
 {
     if config.format.round0 != Round0Trees::One {
         return Err(Error::JointTreeUnsupported {
             group: config.format.group,
-            hash: H::NAME,
         });
     }
-    prove_run_ood::<F, E, T, H>(
+    prove_run_ood::<F, E, T>(
         polys,
         shares,
         overlays,
@@ -2956,14 +2913,14 @@ where
 /// A grouped run's chain: its factors on the card or the host, then the
 /// rounds over `current` (its `width` round-0 trees, or its joint tree).
 #[allow(clippy::too_many_arguments)]
-fn prove_run_ood<F, E, T, H>(
+fn prove_run_ood<F, E, T>(
     polys: &[Stacked<'_, F>],
     shares: &[Vec<crate::stacked_eval::WeightShare<'_, E>>],
     overlays: Option<&[Overlay<'_, E>]>,
     n_stack: usize,
     width: usize,
     on_device: bool,
-    current: Current<'_, F, E, H>,
+    current: Current<'_, F, E>,
     domain: &Domain<F>,
     config: &ChainConfig,
     transcript: &mut T,
@@ -2974,7 +2931,6 @@ where
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: IsTranscript<E>,
-    H: WhirHash,
 {
     if !(2..=MAX_INDEX_POLYS).contains(&width)
         || polys.len() != width
@@ -3031,14 +2987,14 @@ where
             }
         }
     };
-    prove_with_factors::<F, E, T, H>(n_stack, factors, current, domain, config, transcript)
+    prove_with_factors::<F, E, T>(n_stack, factors, current, domain, config, transcript)
 }
 
 /// Proves `Σ_x w(x)·f(x) = y` for a weight the verifier can evaluate itself.
-pub fn prove_weighted<F, E, T, H>(
+pub fn prove_weighted<F, E, T>(
     f: &Mle<F>,
     weight: Mle<E>,
-    commitment: &CodewordCommitment<F, H>,
+    commitment: &CodewordCommitment<F>,
     domain: &Domain<F>,
     config: &ChainConfig,
     transcript: &mut T,
@@ -3049,10 +3005,9 @@ where
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: IsTranscript<E>,
-    H: WhirHash,
 {
     let factors = Factors::<F, E>::new(f, weight)?;
-    prove_with_factors::<F, E, T, H>(
+    prove_with_factors::<F, E, T>(
         f.num_vars(),
         factors,
         Current::Base(commitment),
@@ -3065,10 +3020,10 @@ where
 /// The chain itself, over factors that are wherever they are. `current` is
 /// round 0's commitment, or a grouped chain's commitments
 /// ([`Current::Grouped`]); `num_vars` is a polynomial's, without the index.
-fn prove_with_factors<F, E, T, H>(
+fn prove_with_factors<F, E, T>(
     num_vars: usize,
     mut factors: Factors<F, E>,
-    mut current: Current<'_, F, E, H>,
+    mut current: Current<'_, F, E>,
     domain: &Domain<F>,
     config: &ChainConfig,
     transcript: &mut T,
@@ -3079,14 +3034,12 @@ where
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: IsTranscript<E>,
-    H: WhirHash,
 {
-    check_leaf_order::<H>(&config.format)?;
-    check_round0_trees::<H>(&config.format)?;
+    check_round0_trees(&config.format)?;
     check_round_form(config)?;
     crate::whir_split::open_trace_begin();
     check_round_form_union(config, num_vars)?;
-    let round0: &[&CodewordCommitment<F, H>] = match &current {
+    let round0: &[&CodewordCommitment<F>] = match &current {
         Current::Base(held) | Current::Joint(held) => std::slice::from_ref(held),
         Current::Grouped(held) => held,
         Current::Extension(_) => &[],
@@ -3146,7 +3099,7 @@ where
         // 20-bit search and a lever on one is a lever on all three.
         let __wc_g = crate::whir_split::mark();
         let mut nonces = RoundNonces {
-            folding: grind::<E, T, H>(transcript, config.grind.folding)?,
+            folding: grind::<E, T>(transcript, config.grind.folding)?,
             ..RoundNonces::default()
         };
         crate::whir_split::add(&crate::whir_split::GRIND, __wc_g);
@@ -3192,10 +3145,10 @@ where
                     transcript.append_field_element(value);
                 }
                 let __wc_g3 = crate::whir_split::mark();
-                nonces.query = grind::<E, T, H>(transcript, config.grind.query)?;
+                nonces.query = grind::<E, T>(transcript, config.grind.query)?;
                 crate::whir_split::add(&crate::whir_split::GRIND, __wc_g3);
                 let __wc_q = crate::whir_split::mark();
-                let mut proof = final_openings::<E, E, T, H>(
+                let mut proof = final_openings::<E, E, T>(
                     held,
                     &RoundConfig {
                         num_queries: queries[r],
@@ -3242,7 +3195,7 @@ where
         // `folded_domain` stays the fold's (its queries' points live there).
         let round_form_successor = whir && schedule.get(r + 1).is_some();
         let (folded, folded_domain, successor_domain) = if round_form_successor {
-            let (successor, successor_domain) = encode_round_successor::<F, E, H>(
+            let (successor, successor_domain) = encode_round_successor::<F, E>(
                 &mut factors,
                 &current,
                 &current_domain,
@@ -3378,7 +3331,7 @@ where
         let __wc_cf = crate::whir_split::mark();
         let next = match schedule.get(r + 1) {
             Some(&next_k) => {
-                let next = commit_folded::<E, H>(folded, next_k)?;
+                let next = commit_folded::<E>(folded, next_k)?;
                 transcript.append_bytes(&next.root());
                 Some(next)
             }
@@ -3411,7 +3364,7 @@ where
             crate::whir_split::add(&crate::whir_split::OOD, __wc_ood_a);
 
             let __wc_g2 = crate::whir_split::mark();
-            nonces.ood = round_grind::<E, T, H>(
+            nonces.ood = round_grind::<E, T>(
                 transcript,
                 config.grind.ood,
                 round_form_successor,
@@ -3430,7 +3383,7 @@ where
         };
 
         let __wc_g3 = crate::whir_split::mark();
-        nonces.query = round_grind::<E, T, H>(
+        nonces.query = round_grind::<E, T>(
             transcript,
             config.grind.query,
             round_form_successor,
@@ -3453,7 +3406,7 @@ where
             next: caps.get(r + 1).copied().unwrap_or(0),
         };
         let openings = if round_form_successor {
-            round_form_openings::<F, E, T, H>(
+            round_form_openings::<F, E, T>(
                 &mut factors,
                 &current,
                 &folded_domain,
@@ -3471,7 +3424,7 @@ where
                     round_caps,
                     transcript,
                 )?),
-                (Current::Base(held), None) => RoundOpenings::Base(final_openings::<F, E, T, H>(
+                (Current::Base(held), None) => RoundOpenings::Base(final_openings::<F, E, T>(
                     held,
                     &round_config,
                     round_caps,
@@ -3481,7 +3434,7 @@ where
                     whir_round::prove(held, next, &round_config, round_caps, transcript)?,
                 ),
                 (Current::Extension(held), None) => {
-                    RoundOpenings::Extension(final_openings::<E, E, T, H>(
+                    RoundOpenings::Extension(final_openings::<E, E, T>(
                         held,
                         &round_config,
                         round_caps,
@@ -3551,9 +3504,9 @@ where
 /// The order is the protocol's: the successor was committed and its
 /// out-of-domain point answered before this draws a position, and `γ` comes
 /// after every position.
-fn round_form_openings<F, E, T, H>(
+fn round_form_openings<F, E, T>(
     factors: &mut Factors<F, E>,
-    current: &Current<'_, F, E, H>,
+    current: &Current<'_, F, E>,
     folded_domain: &Domain<F>,
     config: &RoundConfig,
     caps: RoundCaps,
@@ -3566,7 +3519,6 @@ where
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: IsTranscript<E>,
-    H: WhirHash,
 {
     let num_leaves = match current {
         Current::Base(held) | Current::Joint(held) => held.num_leaves(),
@@ -3845,20 +3797,19 @@ where
 }
 
 /// Commits a folded codeword where it is.
-fn commit_folded<N, H>(
+fn commit_folded<N>(
     codeword: Codeword<N>,
     log_folding: usize,
-) -> Result<CodewordCommitment<N, H>, Error>
+) -> Result<CodewordCommitment<N>, Error>
 where
     N: IsField + 'static,
-    H: WhirHash,
     FieldElement<N>: AsBytes + Sync + Send,
 {
     match codeword {
         Codeword::Host(values) => CodewordCommitment::from_codeword(values, log_folding),
         Codeword::Device(device) => {
             let nodes = device
-                .commit(log_folding, H::DEVICE)
+                .commit(log_folding)
                 .ok_or(Error::DeviceFailed { stage: "fold tree" })?;
             CodewordCommitment::from_device(device, nodes, log_folding)
         }
@@ -3890,8 +3841,8 @@ where
 ///
 /// Mirrors [`whir_round`]'s query draw, so both sides sample the same
 /// positions.
-fn final_openings<C, N, T, H>(
-    current: &CodewordCommitment<C, H>,
+fn final_openings<C, N, T>(
+    current: &CodewordCommitment<C>,
     config: &RoundConfig,
     caps: RoundCaps,
     transcript: &mut T,
@@ -3901,7 +3852,6 @@ where
     N: IsField,
     FieldElement<C>: AsBytes + Sync + Send,
     T: IsTranscript<N>,
-    H: WhirHash,
 {
     let __wq_sample = crate::whir_split::mark();
     let queries: Vec<usize> = (0..config.num_queries)
@@ -3917,7 +3867,7 @@ where
 }
 
 /// Verifies `f(z) = y`.
-pub fn verify<F, E, T, H>(
+pub fn verify<F, E, T>(
     proof: &ChainProof<F, E>,
     root: &Commitment,
     z: &[FieldElement<E>],
@@ -3932,9 +3882,8 @@ where
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: IsTranscript<E>,
-    H: WhirHash,
 {
-    verify_weighted::<F, E, T, _, H>(
+    verify_weighted::<F, E, T, _>(
         proof,
         root,
         |alphas: &[FieldElement<E>]| eq_eval(z, alphas),
@@ -3951,7 +3900,7 @@ where
 /// `weight_at` is the weight's closed form, evaluated at the concatenation of
 /// every round's challenges.
 #[allow(clippy::too_many_arguments)]
-pub fn verify_weighted<'a, F, E, T, W, H>(
+pub fn verify_weighted<'a, F, E, T, W>(
     proof: &'a ChainProof<F, E>,
     root: &'a Commitment,
     weight_at: W,
@@ -3968,9 +3917,8 @@ where
     FieldElement<E>: AsBytes + Sync + Send,
     T: IsTranscript<E>,
     W: FnOnce(&[FieldElement<E>]) -> Result<FieldElement<E>, Error>,
-    H: WhirHash,
 {
-    verify_chain::<F, E, T, W, H>(
+    verify_chain::<F, E, T, W>(
         proof,
         core::slice::from_ref(root),
         1,
@@ -3992,7 +3940,7 @@ where
 /// them: round 0's `k0` data challenges, its `m` index challenges `ρ`, then
 /// every later round's. A run of one is [`verify_weighted`], byte for byte.
 #[allow(clippy::too_many_arguments)]
-pub fn verify_grouped<'a, F, E, T, W, H>(
+pub fn verify_grouped<'a, F, E, T, W>(
     proof: &'a ChainProof<F, E>,
     roots: &'a [Commitment],
     weight_at: W,
@@ -4009,9 +3957,8 @@ where
     FieldElement<E>: AsBytes + Sync + Send,
     T: IsTranscript<E>,
     W: FnOnce(&[FieldElement<E>]) -> Result<FieldElement<E>, Error>,
-    H: WhirHash,
 {
-    verify_chain::<F, E, T, W, H>(
+    verify_chain::<F, E, T, W>(
         proof,
         roots,
         roots.len(),
@@ -4029,7 +3976,7 @@ where
 /// derivation (`stacked_eval::index_chains`), never the proof's; a config
 /// without one tree a run is refused before anything is read.
 #[allow(clippy::too_many_arguments)]
-pub fn verify_joint<'a, F, E, T, W, H>(
+pub fn verify_joint<'a, F, E, T, W>(
     proof: &'a ChainProof<F, E>,
     root: &'a Commitment,
     polys: usize,
@@ -4047,15 +3994,13 @@ where
     FieldElement<E>: AsBytes + Sync + Send,
     T: IsTranscript<E>,
     W: FnOnce(&[FieldElement<E>]) -> Result<FieldElement<E>, Error>,
-    H: WhirHash,
 {
     if config.format.round0 != Round0Trees::One || polys < 2 {
         return Err(Error::JointTreeUnsupported {
             group: config.format.group,
-            hash: H::NAME,
         });
     }
-    verify_chain::<F, E, T, W, H>(
+    verify_chain::<F, E, T, W>(
         proof,
         std::slice::from_ref(root),
         polys,
@@ -4108,7 +4053,7 @@ fn check_variant<F: IsField, E: IsField>(
 /// polynomials. At one polynomial every check and every transcript call is
 /// [`verify_weighted`]'s as it was.
 #[allow(clippy::too_many_arguments)]
-fn verify_chain<'a, F, E, T, W, H>(
+fn verify_chain<'a, F, E, T, W>(
     proof: &'a ChainProof<F, E>,
     roots: &'a [Commitment],
     width: usize,
@@ -4126,7 +4071,6 @@ where
     FieldElement<E>: AsBytes + Sync + Send,
     T: IsTranscript<E>,
     W: FnOnce(&[FieldElement<E>]) -> Result<FieldElement<E>, Error>,
-    H: WhirHash,
 {
     // A chain over no variable runs no round, so it would open no tree: the
     // closing equation alone would then accept any claimed value against any
@@ -4134,8 +4078,7 @@ where
     if num_vars == 0 {
         return Err(Error::ChainWithoutVariables);
     }
-    check_leaf_order::<H>(&config.format)?;
-    check_round0_trees::<H>(&config.format)?;
+    check_round0_trees(&config.format)?;
     check_round_form(config)?;
     check_round_form_union(config, num_vars)?;
     // The domain is the caller's: held to the configuration's rate here.
@@ -4237,7 +4180,7 @@ where
             });
         }
         check_variant(r, grouped, joint, &round.openings)?;
-        check_nonce::<E, T, H>(
+        check_nonce::<E, T>(
             transcript,
             config.grind.folding,
             round.nonces.folding,
@@ -4317,10 +4260,10 @@ where
                 for value in &sent_poly.values {
                     transcript.append_field_element(value);
                 }
-                check_nonce::<E, T, H>(transcript, config.grind.query, round.nonces.query, layout)?;
+                check_nonce::<E, T>(transcript, config.grind.query, round.nonces.query, layout)?;
                 let poly = Mle::new(sent_poly.values.clone())?;
                 let generator = next_domain.generator().clone();
-                verify_final_against::<F, E, E, T, H>(
+                verify_final_against::<F, E, E, T>(
                     &openings.current,
                     current,
                     &current_domain,
@@ -4344,7 +4287,7 @@ where
             schedule.get(r + 1),
         ) {
             (Some(next_root), Some(y0), Some(_)) if whir => {
-                round_form_round::<F, E, T, H>(
+                round_form_round::<F, E, T>(
                     RoundFormRound {
                         r,
                         round,
@@ -4385,12 +4328,12 @@ where
                 let point = ood_point(&z0, num_vars + index - bound);
                 transcript.append_field_element(y0);
 
-                check_nonce::<E, T, H>(transcript, config.grind.ood, round.nonces.ood, layout)?;
+                check_nonce::<E, T>(transcript, config.grind.ood, round.nonces.ood, layout)?;
                 let gamma: FieldElement<E> = transcript.sample_field_element();
                 claim += &gamma * y0;
                 ood.push((gamma, point, bound));
 
-                check_nonce::<E, T, H>(transcript, config.grind.query, round.nonces.query, layout)?;
+                check_nonce::<E, T>(transcript, config.grind.query, round.nonces.query, layout)?;
                 let commitments = RoundCommitments {
                     current,
                     next_root,
@@ -4398,7 +4341,7 @@ where
                     next_cap_height: caps[r + 1],
                 };
                 let next_check = match &round.openings {
-                    RoundOpenings::Base(openings) => whir_round::verify::<F, F, E, T, H>(
+                    RoundOpenings::Base(openings) => whir_round::verify::<F, F, E, T>(
                         openings,
                         commitments,
                         &current_domain,
@@ -4406,7 +4349,7 @@ where
                         &round_config,
                         transcript,
                     )?,
-                    RoundOpenings::Extension(openings) => whir_round::verify::<F, E, E, T, H>(
+                    RoundOpenings::Extension(openings) => whir_round::verify::<F, E, E, T>(
                         openings,
                         commitments,
                         &current_domain,
@@ -4414,30 +4357,26 @@ where
                         &round_config,
                         transcript,
                     )?,
-                    RoundOpenings::BaseGrouped(openings) => {
-                        whir_round::verify_grouped::<F, E, T, H>(
-                            openings,
-                            &round0_trees,
-                            whir_round::GroupedEnd::Successor {
-                                root: next_root,
-                                num_leaves: next_domain.size() >> next_k,
-                                cap_height: caps[r + 1],
-                            },
-                            &current_domain,
-                            data,
-                            rho,
-                            &round_config,
-                            &mut Vec::new(),
-                            transcript,
-                        )?
-                        .ok_or(Error::GroupedShape(
-                            GroupedShape::SuccessorBlocks {
-                                expected: config.num_queries,
-                                got: 0,
-                            },
-                        ))?
-                    }
-                    RoundOpenings::BaseJoint(openings) => whir_round::verify_joint::<F, E, T, H>(
+                    RoundOpenings::BaseGrouped(openings) => whir_round::verify_grouped::<F, E, T>(
+                        openings,
+                        &round0_trees,
+                        whir_round::GroupedEnd::Successor {
+                            root: next_root,
+                            num_leaves: next_domain.size() >> next_k,
+                            cap_height: caps[r + 1],
+                        },
+                        &current_domain,
+                        data,
+                        rho,
+                        &round_config,
+                        &mut Vec::new(),
+                        transcript,
+                    )?
+                    .ok_or(Error::GroupedShape(GroupedShape::SuccessorBlocks {
+                        expected: config.num_queries,
+                        got: 0,
+                    }))?,
+                    RoundOpenings::BaseJoint(openings) => whir_round::verify_joint::<F, E, T>(
                         openings,
                         current,
                         width,
@@ -4465,9 +4404,9 @@ where
                 // spent.
                 check_unspent(layout, round.nonces.ood)?;
                 transcript.append_field_element(&proof.final_value);
-                check_nonce::<E, T, H>(transcript, config.grind.query, round.nonces.query, layout)?;
+                check_nonce::<E, T>(transcript, config.grind.query, round.nonces.query, layout)?;
                 match &round.openings {
-                    RoundOpenings::Base(openings) => verify_final::<F, F, E, T, H>(
+                    RoundOpenings::Base(openings) => verify_final::<F, F, E, T>(
                         openings,
                         current,
                         &current_domain,
@@ -4476,7 +4415,7 @@ where
                         &proof.final_value,
                         transcript,
                     )?,
-                    RoundOpenings::Extension(openings) => verify_final::<F, E, E, T, H>(
+                    RoundOpenings::Extension(openings) => verify_final::<F, E, E, T>(
                         openings,
                         current,
                         &current_domain,
@@ -4486,7 +4425,7 @@ where
                         transcript,
                     )?,
                     RoundOpenings::BaseGrouped(openings) => {
-                        whir_round::verify_grouped::<F, E, T, H>(
+                        whir_round::verify_grouped::<F, E, T>(
                             openings,
                             &round0_trees,
                             whir_round::GroupedEnd::Final(&proof.final_value),
@@ -4499,7 +4438,7 @@ where
                         )?;
                     }
                     RoundOpenings::BaseJoint(openings) => {
-                        whir_round::verify_joint::<F, E, T, H>(
+                        whir_round::verify_joint::<F, E, T>(
                             openings,
                             current,
                             width,
@@ -4609,7 +4548,7 @@ type Claims<E> = Vec<(FieldElement<E>, Vec<FieldElement<E>>, usize)>;
 /// v_j` with `y_j = g^{q_j}`, `g` the folded domain's generator, weighted by
 /// `γ^{j+1}`: `claim += γ^{j+1}·v_j`, and its `eq` joins the final weight.
 #[allow(clippy::too_many_arguments)]
-fn round_form_round<'a, F, E, T, H>(
+fn round_form_round<'a, F, E, T>(
     at: RoundFormRound<'a, '_, F, E>,
     config: &ChainConfig,
     round_config: &RoundConfig,
@@ -4624,7 +4563,6 @@ where
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: IsTranscript<E>,
-    H: WhirHash,
 {
     let num_leaves = at.current_domain.size() >> round_config.log_folding;
     if round_form_fault(RoundFormFault::PositionsBeforeSuccessor) {
@@ -4645,12 +4583,12 @@ where
     let point = ood_point(&z0, at.n_next);
     transcript.append_field_element(at.y0);
 
-    round_form_nonce::<E, T, H>(transcript, config.grind.ood, at.round.nonces.ood, at.layout)?;
+    round_form_nonce::<E, T>(transcript, config.grind.ood, at.round.nonces.ood, at.layout)?;
     let gamma: FieldElement<E> = transcript.sample_field_element();
     *claim += &gamma * at.y0;
     ood.push((gamma, point, at.bound));
 
-    round_form_nonce::<E, T, H>(
+    round_form_nonce::<E, T>(
         transcript,
         config.grind.query,
         at.round.nonces.query,
@@ -4663,7 +4601,7 @@ where
             if !openings.next.is_empty() {
                 return Err(Error::SuccessorOpened { round: at.r });
             }
-            folds = round_form_folds::<F, F, E, T, H>(
+            folds = round_form_folds::<F, F, E, T>(
                 &openings.current,
                 at.current,
                 at.current_domain,
@@ -4676,7 +4614,7 @@ where
             if !openings.next.is_empty() {
                 return Err(Error::SuccessorOpened { round: at.r });
             }
-            folds = round_form_folds::<F, E, E, T, H>(
+            folds = round_form_folds::<F, E, E, T>(
                 &openings.current,
                 at.current,
                 at.current_domain,
@@ -4688,7 +4626,7 @@ where
         // A grouped or joint round 0 with no successor block: the shape check
         // inside refuses one (`GroupedShape::SuccessorBlocks`).
         RoundOpenings::BaseGrouped(openings) => {
-            whir_round::verify_grouped::<F, E, T, H>(
+            whir_round::verify_grouped::<F, E, T>(
                 openings,
                 at.round0_trees,
                 whir_round::GroupedEnd::Claims,
@@ -4701,7 +4639,7 @@ where
             )?;
         }
         RoundOpenings::BaseJoint(openings) => {
-            whir_round::verify_joint::<F, E, T, H>(
+            whir_round::verify_joint::<F, E, T>(
                 openings,
                 at.current,
                 at.width,
@@ -4763,7 +4701,7 @@ fn opening_count<F: IsField, E: IsField>(openings: &RoundOpenings<F, E>) -> usiz
 ///
 /// ⚠ ORDER. The count is checked before any opening is indexed or any cap is
 /// read, as [`verify_final_against`] does.
-fn round_form_folds<'a, F, C, N, T, H>(
+fn round_form_folds<'a, F, C, N, T>(
     current_openings: &'a [crate::whir_commit::CosetOpening<C>],
     current: TreeCheck<'a>,
     current_domain: &Domain<F>,
@@ -4777,7 +4715,6 @@ where
     N: IsField + 'static,
     FieldElement<C>: AsBytes + Sync + Send,
     T: IsTranscript<N>,
-    H: WhirHash,
 {
     if current_openings.len() != config.num_queries {
         return Err(Error::QueryCountMismatch {
@@ -4790,7 +4727,7 @@ where
     let Some(first) = current_openings.first() else {
         return Ok(Vec::new());
     };
-    let (check, first_siblings) = current.open::<C, H>(depth, first)?;
+    let (check, first_siblings) = current.open::<C>(depth, first)?;
     let positions = whir_round::sample_queries(transcript, config.num_queries, num_leaves);
     let mut folds = Vec::with_capacity(positions.len());
     for (i, (&q, opening)) in positions.iter().zip(current_openings).enumerate() {
@@ -4800,7 +4737,7 @@ where
             opening.proof.merkle_path.as_slice()
         };
         let at = current.position(q, depth);
-        if !verify_opening_capped::<C, H>(&check, at, opening, siblings) {
+        if !verify_opening_capped::<C>(&check, at, opening, siblings) {
             return Err(Error::OpeningRejected { query: i });
         }
         folds.push((
@@ -4812,7 +4749,7 @@ where
 }
 
 /// The last round: every queried block must fold to the constant that was sent.
-fn verify_final<'a, F, C, N, T, H>(
+fn verify_final<'a, F, C, N, T>(
     openings: &'a RoundProof<C, N>,
     current: TreeCheck<'a>,
     current_domain: &Domain<F>,
@@ -4827,7 +4764,6 @@ where
     N: IsField + 'static,
     FieldElement<C>: AsBytes + Sync + Send,
     T: IsTranscript<N>,
-    H: WhirHash,
 {
     if !openings.next.is_empty() {
         return Err(Error::QueryCountMismatch {
@@ -4835,7 +4771,7 @@ where
             got: openings.current.len(),
         });
     }
-    verify_final_against::<F, C, N, T, H>(
+    verify_final_against::<F, C, N, T>(
         &openings.current,
         current,
         current_domain,
@@ -4849,7 +4785,7 @@ where
 /// The final round's queries: every queried block of the current codeword must
 /// fold to `expected(q)` — the constant the prover sent, or under
 /// [`FinalPoly::Vars`] the sent polynomial's encoding at the folded position.
-fn verify_final_against<'a, F, C, N, T, H>(
+fn verify_final_against<'a, F, C, N, T>(
     current_openings: &'a [crate::whir_commit::CosetOpening<C>],
     current: TreeCheck<'a>,
     current_domain: &Domain<F>,
@@ -4864,7 +4800,6 @@ where
     N: IsField + 'static,
     FieldElement<C>: AsBytes + Sync + Send,
     T: IsTranscript<N>,
-    H: WhirHash,
 {
     if current_openings.len() != config.num_queries {
         return Err(Error::QueryCountMismatch {
@@ -4879,7 +4814,7 @@ where
     let Some(first) = current_openings.first() else {
         return Ok(());
     };
-    let (check, first_siblings) = current.open::<C, H>(depth, first)?;
+    let (check, first_siblings) = current.open::<C>(depth, first)?;
 
     for (i, opening) in current_openings.iter().enumerate() {
         let q = transcript.sample_u64(num_leaves as u64) as usize;
@@ -4889,7 +4824,7 @@ where
             opening.proof.merkle_path.as_slice()
         };
         let at = current.position(q, depth);
-        if !verify_opening_capped::<C, H>(&check, at, opening, siblings) {
+        if !verify_opening_capped::<C>(&check, at, opening, siblings) {
             return Err(Error::OpeningRejected { query: i });
         }
         if fold_coset::<F, C, N>(&opening.values, current_domain, q, alphas)? != expected(q)? {
@@ -4905,8 +4840,6 @@ mod tests {
     use super::*;
     use crypto::fiat_shamir::default_transcript::DefaultTranscript;
     use math::field::goldilocks::GoldilocksField as F;
-
-    use crate::whir_hash::Blake3Whir;
 
     type FE = FieldElement<F>;
 
@@ -5202,7 +5135,7 @@ mod tests {
         for knob in [None, Some(false)] {
             crate::gpu::force_encode_successor(knob);
             let f = pseudo_mle(n, 3);
-            let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).expect("commit");
+            let (commitment, domain) = commit::<F>(&f, &cfg, true).expect("commit");
             assert!(
                 commitment.codeword().on_device(),
                 "the card did not take the commit: this test needs one"
@@ -5311,10 +5244,7 @@ mod tests {
     /// (`DeviceFailed { stage: "codeword fold" }`). Production chains fold into
     /// the extension. Its root is `commit`'s
     /// (`the_host_commit_is_the_commit_and_a_base_chain_proves_on_any_build`).
-    fn host_commit(
-        f: &Mle<F>,
-        cfg: &ChainConfig,
-    ) -> (CodewordCommitment<F, Blake3Whir>, Domain<F>) {
+    fn host_commit(f: &Mle<F>, cfg: &ChainConfig) -> (CodewordCommitment<F>, Domain<F>) {
         assert_eq!(cfg.format.leaves, LeafOrder::Natural, "the default leaves");
         let num_vars = f.num_vars();
         let first = cfg.schedule(num_vars).first().copied().unwrap_or(0);
@@ -5341,19 +5271,11 @@ mod tests {
                 final_value: y,
             };
             assert_eq!(
-                verify::<F, F, _, Blake3Whir>(
-                    &proof,
-                    &root,
-                    &[],
-                    y,
-                    &domain,
-                    &cfg,
-                    &mut transcript()
-                ),
+                verify::<F, F, _>(&proof, &root, &[], y, &domain, &cfg, &mut transcript()),
                 Err(Error::ChainWithoutVariables)
             );
             assert_eq!(
-                verify_weighted::<F, F, _, _, Blake3Whir>(
+                verify_weighted::<F, F, _, _>(
                     &proof,
                     &root,
                     |_: &[FE]| Ok(FE::one()),
@@ -5379,14 +5301,13 @@ mod tests {
         let f = pseudo_mle(num_vars, 29);
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
-        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
+        let (commitment, domain) = commit::<F>(&f, &cfg, true).unwrap();
         let proof =
-            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
-                .unwrap();
+            prove::<F, F, _>(&f, &z, &commitment, &domain, &cfg, &mut transcript()).unwrap();
         let rate = num_vars + cfg.log_blowup;
         assert_eq!(domain.log_size(), rate);
         let check = |domain: &Domain<F>| {
-            verify::<F, F, _, Blake3Whir>(
+            verify::<F, F, _>(
                 &proof,
                 &commitment.root(),
                 &z,
@@ -5606,9 +5527,8 @@ mod tests {
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
         let (commitment, domain) = host_commit(&f, cfg);
-        let proof =
-            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, cfg, &mut transcript())?;
-        verify::<F, F, _, Blake3Whir>(
+        let proof = prove::<F, F, _>(&f, &z, &commitment, &domain, cfg, &mut transcript())?;
+        verify::<F, F, _>(
             &proof,
             &commitment.root(),
             &z,
@@ -5627,10 +5547,9 @@ mod tests {
         let f = pseudo_mle(num_vars, 83);
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
-        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
+        let (commitment, domain) = commit::<F>(&f, &cfg, true).unwrap();
         let honest =
-            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
-                .unwrap();
+            prove::<F, F, _>(&f, &z, &commitment, &domain, &cfg, &mut transcript()).unwrap();
         assert_eq!(
             current_blocks(&honest.rounds[0].openings)[0].values.len(),
             64
@@ -5638,7 +5557,7 @@ mod tests {
         // The last value of the 64-wide block, so the check must read all of it.
         let mut proof = honest.clone();
         current_blocks_mut(&mut proof.rounds[0].openings)[0].values[63] += FE::one();
-        let err = verify::<F, F, _, Blake3Whir>(
+        let err = verify::<F, F, _>(
             &proof,
             &commitment.root(),
             &z,
@@ -5666,11 +5585,9 @@ mod tests {
         let f = pseudo_mle(num_vars, 13);
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
-        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &f6, true).unwrap();
-        let proof =
-            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &f6, &mut transcript())
-                .unwrap();
-        let err = verify::<F, F, _, Blake3Whir>(
+        let (commitment, domain) = commit::<F>(&f, &f6, true).unwrap();
+        let proof = prove::<F, F, _>(&f, &z, &commitment, &domain, &f6, &mut transcript()).unwrap();
+        let err = verify::<F, F, _>(
             &proof,
             &commitment.root(),
             &z,
@@ -5682,11 +5599,10 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, Error::RoundCountMismatch { .. }), "{err:?}");
         // And the other way round.
-        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &uniform, true).unwrap();
+        let (commitment, domain) = commit::<F>(&f, &uniform, true).unwrap();
         let proof =
-            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &uniform, &mut transcript())
-                .unwrap();
-        let err = verify::<F, F, _, Blake3Whir>(
+            prove::<F, F, _>(&f, &z, &commitment, &domain, &uniform, &mut transcript()).unwrap();
+        let err = verify::<F, F, _>(
             &proof,
             &commitment.root(),
             &z,
@@ -5708,10 +5624,9 @@ mod tests {
         let f = pseudo_mle(num_vars, 13);
         let z = point(num_vars);
 
-        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
+        let (commitment, domain) = commit::<F>(&f, &cfg, true).unwrap();
         let chained =
-            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
-                .unwrap();
+            prove::<F, F, _>(&f, &z, &commitment, &domain, &cfg, &mut transcript()).unwrap();
 
         // One round sends `num_queries` blocks of the whole message; chaining
         // sends small blocks, two per query per round.
@@ -5732,13 +5647,12 @@ mod tests {
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
 
-        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
+        let (commitment, domain) = commit::<F>(&f, &cfg, true).unwrap();
         let proof =
-            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
-                .unwrap();
+            prove::<F, F, _>(&f, &z, &commitment, &domain, &cfg, &mut transcript()).unwrap();
 
         assert!(
-            verify::<F, F, _, Blake3Whir>(
+            verify::<F, F, _>(
                 &proof,
                 &commitment.root(),
                 &z,
@@ -5759,14 +5673,13 @@ mod tests {
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
 
-        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
+        let (commitment, domain) = commit::<F>(&f, &cfg, true).unwrap();
         let mut proof =
-            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
-                .unwrap();
+            prove::<F, F, _>(&f, &z, &commitment, &domain, &cfg, &mut transcript()).unwrap();
         proof.final_value += FE::one();
 
         assert!(
-            verify::<F, F, _, Blake3Whir>(
+            verify::<F, F, _>(
                 &proof,
                 &commitment.root(),
                 &z,
@@ -5787,14 +5700,13 @@ mod tests {
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
 
-        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
+        let (commitment, domain) = commit::<F>(&f, &cfg, true).unwrap();
         let mut proof =
-            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
-                .unwrap();
+            prove::<F, F, _>(&f, &z, &commitment, &domain, &cfg, &mut transcript()).unwrap();
         assert!(proof.rounds.len() >= 3);
         current_blocks_mut(&mut proof.rounds[1].openings)[0].values[0] += FE::one();
 
-        let err = verify::<F, F, _, Blake3Whir>(
+        let err = verify::<F, F, _>(
             &proof,
             &commitment.root(),
             &z,
@@ -5817,14 +5729,13 @@ mod tests {
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
 
-        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
+        let (commitment, domain) = commit::<F>(&f, &cfg, true).unwrap();
         let mut proof =
-            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
-                .unwrap();
+            prove::<F, F, _>(&f, &z, &commitment, &domain, &cfg, &mut transcript()).unwrap();
         assert!(matches!(proof.rounds[0].openings, RoundOpenings::Base(_)));
         current_blocks_mut(&mut proof.rounds[0].openings)[0].values[0] += FE::one();
 
-        let err = verify::<F, F, _, Blake3Whir>(
+        let err = verify::<F, F, _>(
             &proof,
             &commitment.root(),
             &z,
@@ -5847,12 +5758,11 @@ mod tests {
         let g = pseudo_mle(num_vars, 31);
         let z = point(num_vars);
 
-        let (f_commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
+        let (f_commitment, domain) = commit::<F>(&f, &cfg, true).unwrap();
         let proof =
-            prove::<F, F, _, Blake3Whir>(&g, &z, &f_commitment, &domain, &cfg, &mut transcript())
-                .unwrap();
+            prove::<F, F, _>(&g, &z, &f_commitment, &domain, &cfg, &mut transcript()).unwrap();
 
-        let err = verify::<F, F, _, Blake3Whir>(
+        let err = verify::<F, F, _>(
             &proof,
             &f_commitment.root(),
             &z,
@@ -5876,14 +5786,13 @@ mod tests {
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
 
-        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
+        let (commitment, domain) = commit::<F>(&f, &cfg, true).unwrap();
         let mut proof =
-            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
-                .unwrap();
+            prove::<F, F, _>(&f, &z, &commitment, &domain, &cfg, &mut transcript()).unwrap();
         proof.rounds[0].next_root = None;
 
         assert!(
-            verify::<F, F, _, Blake3Whir>(
+            verify::<F, F, _>(
                 &proof,
                 &commitment.root(),
                 &z,
@@ -5904,23 +5813,14 @@ mod tests {
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
 
-        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
+        let (commitment, domain) = commit::<F>(&f, &cfg, true).unwrap();
         let proof =
-            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
-                .unwrap();
+            prove::<F, F, _>(&f, &z, &commitment, &domain, &cfg, &mut transcript()).unwrap();
 
         let mut other = DefaultTranscript::<F>::new(b"a-different-statement");
         assert!(
-            verify::<F, F, _, Blake3Whir>(
-                &proof,
-                &commitment.root(),
-                &z,
-                y,
-                &domain,
-                &cfg,
-                &mut other
-            )
-            .is_err()
+            verify::<F, F, _>(&proof, &commitment.root(), &z, y, &domain, &cfg, &mut other)
+                .is_err()
         );
     }
 
@@ -5935,10 +5835,9 @@ mod tests {
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
 
-        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
+        let (commitment, domain) = commit::<F>(&f, &cfg, true).unwrap();
         let mut proof =
-            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
-                .unwrap();
+            prove::<F, F, _>(&f, &z, &commitment, &domain, &cfg, &mut transcript()).unwrap();
 
         // `F` and `E` coincide here, so the same blocks fit the other variant.
         if let RoundOpenings::Base(openings) = proof.rounds[0].openings.clone() {
@@ -5946,7 +5845,7 @@ mod tests {
         }
 
         assert!(
-            verify::<F, F, _, Blake3Whir>(
+            verify::<F, F, _>(
                 &proof,
                 &commitment.root(),
                 &z,
@@ -6145,13 +6044,12 @@ mod tests {
                     num_vars,
                 })
                 .collect();
-            let committed: Vec<(CodewordCommitment<F, Blake3Whir>, Domain<F>)> = stacks
+            let committed: Vec<(CodewordCommitment<F>, Domain<F>)> = stacks
                 .iter()
-                .map(|s| commit_stacked::<F, Blake3Whir>(s, &cfg, true).unwrap())
+                .map(|s| commit_stacked::<F>(s, &cfg, true).unwrap())
                 .collect();
             let domain = committed[0].1.clone();
-            let held: Vec<&CodewordCommitment<F, Blake3Whir>> =
-                committed.iter().map(|(c, _)| c).collect();
+            let held: Vec<&CodewordCommitment<F>> = committed.iter().map(|(c, _)| c).collect();
             let index = if width == 1 { 0 } else { index_vars(width) };
             let mut factors = if width == 1 {
                 Factors::<F, E>::new(&polys[0], weight(1)).unwrap()
@@ -6234,13 +6132,12 @@ mod tests {
                     num_vars,
                 })
                 .collect();
-            let committed: Vec<(CodewordCommitment<F, Blake3Whir>, Domain<F>)> = stacks
+            let committed: Vec<(CodewordCommitment<F>, Domain<F>)> = stacks
                 .iter()
-                .map(|s| commit_stacked::<F, Blake3Whir>(s, &cfg, true).unwrap())
+                .map(|s| commit_stacked::<F>(s, &cfg, true).unwrap())
                 .collect();
             let domain = committed[0].1.clone();
-            let held: Vec<&CodewordCommitment<F, Blake3Whir>> =
-                committed.iter().map(|(c, _)| c).collect();
+            let held: Vec<&CodewordCommitment<F>> = committed.iter().map(|(c, _)| c).collect();
             let parts: Vec<(Mle<E>, Mle<E>)> = polys
                 .iter()
                 .enumerate()
@@ -6341,14 +6238,13 @@ mod tests {
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
 
-        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
+        let (commitment, domain) = commit::<F>(&f, &cfg, true).unwrap();
         let mut proof =
-            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
-                .unwrap();
+            prove::<F, F, _>(&f, &z, &commitment, &domain, &cfg, &mut transcript()).unwrap();
         proof.rounds[0].ood_value = Some(proof.rounds[0].ood_value.unwrap() + FE::one());
 
         assert!(
-            verify::<F, F, _, Blake3Whir>(
+            verify::<F, F, _>(
                 &proof,
                 &commitment.root(),
                 &z,
@@ -6369,14 +6265,13 @@ mod tests {
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
 
-        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
+        let (commitment, domain) = commit::<F>(&f, &cfg, true).unwrap();
         let mut proof =
-            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
-                .unwrap();
+            prove::<F, F, _>(&f, &z, &commitment, &domain, &cfg, &mut transcript()).unwrap();
         proof.rounds[0].ood_value = None;
 
         assert!(
-            verify::<F, F, _, Blake3Whir>(
+            verify::<F, F, _>(
                 &proof,
                 &commitment.root(),
                 &z,
@@ -6420,10 +6315,8 @@ mod tests {
         let f = pseudo_mle(num_vars, 71);
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
-        let (commitment, domain) = commit::<F, Blake3Whir>(&f, cfg, true).unwrap();
-        let proof =
-            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, cfg, &mut transcript())
-                .unwrap();
+        let (commitment, domain) = commit::<F>(&f, cfg, true).unwrap();
+        let proof = prove::<F, F, _>(&f, &z, &commitment, &domain, cfg, &mut transcript()).unwrap();
         (proof, commitment.root(), domain, y)
     }
 
@@ -6435,7 +6328,7 @@ mod tests {
         cfg: &ChainConfig,
         num_vars: usize,
     ) -> Result<(), Error> {
-        verify::<F, F, _, Blake3Whir>(
+        verify::<F, F, _>(
             proof,
             root,
             &point(num_vars),
@@ -6505,13 +6398,12 @@ mod tests {
             read: Default::default(),
             checks: Vec::new(),
         };
-        let verdict =
-            verify::<F, F, _, Blake3Whir>(proof, root, &point(num_vars), y, domain, cfg, &mut log);
+        let verdict = verify::<F, F, _>(proof, root, &point(num_vars), y, domain, cfg, &mut log);
         (verdict, log.checks)
     }
 
     fn passes(state: &[u8; 32], nonce: u64, bits: u8) -> bool {
-        crypto::grinding::is_valid_nonce::<GrindingDigest<Blake3Whir>>(state, nonce, bits)
+        crypto::grinding::is_valid_nonce::<GrindingDigest>(state, nonce, bits)
     }
 
     /// A forgery the check at `state` must refuse, whichever valid nonce the
@@ -6782,9 +6674,7 @@ mod tests {
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
         let (commitment, domain) = host_commit(&f, cfg);
-        let proof =
-            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, cfg, &mut transcript())
-                .unwrap();
+        let proof = prove::<F, F, _>(&f, &z, &commitment, &domain, cfg, &mut transcript()).unwrap();
         (proof, commitment.root(), z, y, domain)
     }
 
@@ -6796,7 +6686,7 @@ mod tests {
         y: FE,
         domain: &Domain<F>,
     ) -> Result<(), Error> {
-        verify::<F, F, _, Blake3Whir>(proof, root, z, y, domain, cfg, &mut transcript())
+        verify::<F, F, _>(proof, root, z, y, domain, cfg, &mut transcript())
     }
 
     /// The final round is the first `r ≥ 1`, short of the last, after which
@@ -7010,13 +6900,12 @@ mod tests {
         let f = pseudo_mle(num_vars, 29);
         let z: Vec<ExtE> = (0..num_vars).map(|i| ExtE::from(101 + i as u64)).collect();
         let y = f.evaluate_in(&z).unwrap();
-        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
+        let (commitment, domain) = commit::<F>(&f, &cfg, true).unwrap();
         let mut prover = DefaultTranscript::<Ext>::new(b"tower");
-        let proof = prove::<F, Ext, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut prover)
-            .unwrap();
+        let proof = prove::<F, Ext, _>(&f, &z, &commitment, &domain, &cfg, &mut prover).unwrap();
         let verify_with = |proof: &ChainProof<F, Ext>, y: ExtE| {
             let mut verifier = DefaultTranscript::<Ext>::new(b"tower");
-            verify::<F, Ext, _, Blake3Whir>(
+            verify::<F, Ext, _>(
                 proof,
                 &commitment.root(),
                 &z,

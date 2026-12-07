@@ -94,7 +94,7 @@ pub struct BaseFormat {
 impl BaseFormat {
     /// Standard 7-round BLAKE3 over binary trees (the format's cap applies):
     /// the block base,
-    /// `multilinear::whir_hash::Blake3Whir`. The hash is named
+    /// `multilinear::whir_hash`. The hash is named
     /// [`CommitmentHash::Blake3`](crate::config::CommitmentHash::Blake3); its
     /// round count is the configuration's (7).
     pub const B3_WHIR: Self = Self {

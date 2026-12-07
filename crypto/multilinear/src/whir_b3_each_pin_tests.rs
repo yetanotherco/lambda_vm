@@ -20,7 +20,6 @@ use crate::{
         ChainConfig, ChainFormat, FirstFold, GrindBits, GroupFold, Round0Trees, WhirFolds,
     },
     whir_commit::LeafOrder,
-    whir_hash::{Blake3Whir, WhirHash},
 };
 
 type FE = FieldElement<F>;
@@ -71,11 +70,10 @@ fn digest_each(leaves: LeafOrder) -> String {
         .map(|(c, p)| c.evaluate_in(p).unwrap())
         .collect();
     let layout = StackedLayout::build(&vec![N; polys], N).unwrap();
-    let stacked =
-        StackedCommitment::<F, Blake3Whir>::commit(layout, &borrow(&columns), None, &cfg).unwrap();
-    let mut sponge = Blake3Whir::sponge();
+    let stacked = StackedCommitment::<F>::commit(layout, &borrow(&columns), None, &cfg).unwrap();
+    let mut sponge = crate::whir_hash::whir_sponge();
     sponge.append_bytes(b"b3-each-pin");
-    let proof = prove::<F, Ext, _, Blake3Whir, _>(
+    let proof = prove::<F, Ext, _, _>(
         &stacked,
         &borrow(&columns),
         None,

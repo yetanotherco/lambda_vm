@@ -3,7 +3,7 @@
 //! mutation tests that show each new verifier check is load-bearing.
 
 use super::*;
-/// The block's sponge: the transcript `Blake3Whir`'s trees are proved under.
+/// The block's sponge: the transcript `whir_hash`'s trees are proved under.
 pub(super) type DefaultTranscript<E> = crypto::fiat_shamir::default_transcript::DefaultTranscript<
     E,
     crypto::fiat_shamir::transcript_hash::Blake3StdTranscriptHash,
@@ -13,7 +13,6 @@ use math::field::{
     goldilocks::GoldilocksField as Fp,
 };
 use multilinear::whir_chain::{ChainFormat, GrindBits};
-pub(super) use multilinear::whir_hash::Blake3Whir;
 
 use crate::constraints::builder::{ConstraintBuilder, ConstraintSet, EmptyConstraints, RowDomain};
 use crate::examples::multi_table_lookup::{
@@ -209,7 +208,7 @@ fn tables<'a>(
 fn commit<'a>(
     tables: Vec<CommittedTable<'a, Fp, Ext>>,
     cfg: &ChainConfig,
-) -> CommittedTables<'a, Fp, Ext, Blake3Whir> {
+) -> CommittedTables<'a, Fp, Ext> {
     CommittedTables::commit(tables, cfg).expect("committed")
 }
 
@@ -302,7 +301,7 @@ fn scoped_table_rules_join_every_program() {
 }
 
 fn prove(
-    committed: &CommittedTables<'_, Fp, Ext, Blake3Whir>,
+    committed: &CommittedTables<'_, Fp, Ext>,
     cfg: &ChainConfig,
     faults: ProverFaults,
 ) -> Proof {
@@ -311,14 +310,14 @@ fn prove(
 }
 
 fn verify_under(
-    committed: &CommittedTables<'_, Fp, Ext, Blake3Whir>,
+    committed: &CommittedTables<'_, Fp, Ext>,
     statements: &[TableStatement<'_, Fp, Ext>],
     proof: &Proof,
     cfg: &ChainConfig,
     checks: VerifierChecks,
 ) -> Result<(), MlError> {
     let mut transcript = DefaultTranscript::<Ext>::new(SEED);
-    verify_batched_with::<_, _, _, Blake3Whir>(
+    verify_batched_with::<_, _, _>(
         proof,
         statements,
         std::slice::from_ref(committed.groups()[0].layout()),
@@ -334,7 +333,7 @@ fn verify_under(
 }
 
 fn verify(
-    committed: &CommittedTables<'_, Fp, Ext, Blake3Whir>,
+    committed: &CommittedTables<'_, Fp, Ext>,
     proof: &Proof,
     cfg: &ChainConfig,
 ) -> Result<(), MlError> {
@@ -343,7 +342,7 @@ fn verify(
 }
 
 fn verify_with_checks(
-    committed: &CommittedTables<'_, Fp, Ext, Blake3Whir>,
+    committed: &CommittedTables<'_, Fp, Ext>,
     proof: &Proof,
     cfg: &ChainConfig,
     checks: VerifierChecks,
@@ -410,7 +409,7 @@ fn the_plan_packs_first_fit_decreasing() {
 /// The fixture the tamper tests share: `a = 3`, ADD padded once, one bin —
 /// CPU `k = 5`, ADD `k = 4`, MUL `k = 3`, so ladder steps 0..3 have three
 /// trees.
-fn fixture<'a>(airs: &'a Airs) -> (CommittedTables<'a, Fp, Ext, Blake3Whir>, Proof, ChainConfig) {
+fn fixture<'a>(airs: &'a Airs) -> (CommittedTables<'a, Fp, Ext>, Proof, ChainConfig) {
     let cfg = batched(27);
     let committed = commit(tables(airs, &columns(3, 1), false), &cfg);
     let proof = prove(&committed, &cfg, ProverFaults::default());
@@ -713,7 +712,7 @@ fn a_proof_under_the_other_format_is_refused() {
     let statements: Vec<_> = committed.tables().iter().map(|t| t.statement()).collect();
     let run_today = |cfg: &ChainConfig| {
         let mut t = DefaultTranscript::<Ext>::new(SEED);
-        multi_verify::<_, _, _, Blake3Whir>(
+        multi_verify::<_, _, _>(
             &today,
             &statements,
             std::slice::from_ref(committed.groups()[0].layout()),

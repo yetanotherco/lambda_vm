@@ -1095,8 +1095,8 @@ impl DeviceCodeword {
                 let num_leaves_u64 = num_leaves as u64;
                 let block = 1u64 << log_folding;
                 // ★ The hash is chosen HERE, not by the host backend that will
-                // label the result. `hash` is the key the caller's `WhirHash`
-                // supplied, so a tree labelled BLAKE3 was hashed by BLAKE3's kernels or
+                // label the result. `hash` is the key the caller supplied, so a
+                // tree labelled BLAKE3 was hashed by BLAKE3's kernels or
                 // was not built here at all.
                 match self.placement {
                     LeafPlacement::Natural => {

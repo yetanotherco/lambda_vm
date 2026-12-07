@@ -1,7 +1,7 @@
 #![cfg(feature = "test-faults")]
 
 //! The coset leaf order on the card under the 7-round BLAKE3 base's binary
-//! trees (`Blake3Whir`): a round-0 tree the card commits in the coset order is
+//! trees (`whir_hash`): a round-0 tree the card commits in the coset order is
 //! the host's, and a stack retired and revived over its resident columns
 //! proves the whole tree's bytes whether its openings are evaluated coset by
 //! coset from the stack or read from a re-encoded codeword.
@@ -27,13 +27,12 @@ use multilinear::whir_chain::{
     self, ChainConfig, ChainFormat, FirstFold, GrindBits, LeafOrder, UnencodedSuccessor, WhirFolds,
 };
 use multilinear::whir_commit::{CodewordCommitment, TreeDrop};
-use multilinear::whir_hash::{Blake3Whir, WhirHash};
 
 type FE = FieldElement<F>;
 type EE = FieldElement<Ext>;
 
-fn sponge() -> <Blake3Whir as WhirHash>::Sponge {
-    let mut t = Blake3Whir::sponge();
+fn sponge() -> multilinear::whir_hash::WhirSponge {
+    let mut t = multilinear::whir_hash::whir_sponge();
     t.append_bytes(b"whir-coset-device");
     t
 }
@@ -126,54 +125,38 @@ fn coset_chain_on_the_card(log_blowup: usize) {
         let f = column(num_vars, 3);
         let z: Vec<EE> = (0..num_vars).map(|i| EE::from(301 + i as u64)).collect();
         let y = f.evaluate_in(&z).unwrap();
-        let (device, domain) = whir_chain::commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
+        let (device, domain) = whir_chain::commit::<F>(&f, &cfg, true).unwrap();
         assert!(
             device.codeword().device().is_some(),
             "{cap}: the commit must have stayed on the card"
         );
         let host_domain = Domain::<F>::new(num_vars + cfg.log_blowup).unwrap();
-        let host = CodewordCommitment::<F, Blake3Whir>::from_codeword_on_host_in(
+        let host = CodewordCommitment::<F>::from_codeword_on_host_in(
             encode::<F, F>(&lift_coefficients(&f), &host_domain).unwrap(),
             cfg.schedule(num_vars)[0],
             LeafOrder::Coset,
         )
         .unwrap();
         assert_eq!(host.root(), device.root(), "{cap}: roots");
-        let (natural, _) = whir_chain::commit::<F, Blake3Whir>(
-            &f,
-            &config_at(LeafOrder::Natural, cap, log_blowup),
-            true,
-        )
-        .unwrap();
+        let (natural, _) =
+            whir_chain::commit::<F>(&f, &config_at(LeafOrder::Natural, cap, log_blowup), true)
+                .unwrap();
         assert_ne!(
             natural.root(),
             device.root(),
             "{cap}: the order moves the root"
         );
-        let device_proof = whir_chain::prove::<F, Ext, _, Blake3Whir>(
-            &f,
-            &z,
-            &device,
-            &domain,
-            &cfg,
-            &mut sponge(),
-        )
-        .unwrap();
-        let host_proof = whir_chain::prove::<F, Ext, _, Blake3Whir>(
-            &f,
-            &z,
-            &host,
-            &host_domain,
-            &cfg,
-            &mut sponge(),
-        )
-        .unwrap();
+        let device_proof =
+            whir_chain::prove::<F, Ext, _>(&f, &z, &device, &domain, &cfg, &mut sponge()).unwrap();
+        let host_proof =
+            whir_chain::prove::<F, Ext, _>(&f, &z, &host, &host_domain, &cfg, &mut sponge())
+                .unwrap();
         assert_eq!(
             bytes!(&device_proof),
             bytes!(&host_proof),
             "{cap}: proof bytes"
         );
-        whir_chain::verify::<F, Ext, _, Blake3Whir>(
+        whir_chain::verify::<F, Ext, _>(
             &device_proof,
             &device.root(),
             &z,
@@ -253,7 +236,7 @@ impl Stack {
     ) -> Result<Proved, multilinear::Error> {
         let refs: Vec<&Mle<F>> = self.columns.iter().collect();
         let store = multilinear::gpu::upload_columns(&refs).expect("resident columns (a GPU)");
-        let committed = StackedCommitment::<F, Blake3Whir>::commit(
+        let committed = StackedCommitment::<F>::commit(
             self.layout.clone(),
             &borrow(&self.columns),
             Some((&store, 0)),
@@ -262,15 +245,13 @@ impl Stack {
         let roots = committed.roots();
         let stacked = match drop {
             None => committed,
-            Some(drop) => committed
-                .retire(TreeDrop::uniform(drop), cfg)?
-                .revive::<Blake3Whir, _>(
-                    &borrow(&self.columns),
-                    Some((&store, multilinear::stacked_eval::ColumnsAt::From(0))),
-                    cfg,
-                )?,
+            Some(drop) => committed.retire(TreeDrop::uniform(drop), cfg)?.revive(
+                &borrow(&self.columns),
+                Some((&store, multilinear::stacked_eval::ColumnsAt::From(0))),
+                cfg,
+            )?,
         };
-        let proof = prove::<F, Ext, _, Blake3Whir, _>(
+        let proof = prove::<F, Ext, _, _>(
             &stacked,
             &borrow(&self.columns),
             Some((&store, 0)),
@@ -284,7 +265,7 @@ impl Stack {
 
     fn verify(&self, roots: &[[u8; 32]], proof: &StackedProof<F, Ext>, cfg: &ChainConfig) {
         let domain = Domain::<F>::new(self.layout.n_stack() + cfg.log_blowup).unwrap();
-        verify::<F, Ext, _, Blake3Whir>(
+        verify::<F, Ext, _>(
             proof,
             &self.layout,
             roots,

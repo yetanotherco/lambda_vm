@@ -57,7 +57,7 @@
 //!
 //! # Under the BLAKE3 family
 //!
-//! A BLAKE3 child (`Blake3Whir`) is walked by a
+//! A BLAKE3 child (`whir_hash`) is walked by a
 //! [`WrapHash::Blake3`] builder with the lean tables' compressions
 //! ([`LfmBuilder::with_b3_lean`]), which is the only BLAKE3 the W-LFM prover
 //! proves: the statement under the family's tag, each public word as its four

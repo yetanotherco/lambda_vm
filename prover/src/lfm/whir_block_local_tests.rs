@@ -257,7 +257,7 @@ fn each_groups_local_challenges_are_the_host_verifiers() {
     let frame =
         block_whir::block_frame(proof.statement(), &elf(), &opts(), &format).expect("the frame");
     let refs = frame.airs.air_refs();
-    type T = <multilinear::whir_hash::Blake3Whir as multilinear::whir_hash::WhirHash>::Sponge;
+    type T = multilinear::whir_hash::WhirSponge;
     let digests =
         block_whir::local_digests::<T>(&proof.groups, &frame.shapes, |i| refs.get(i).copied())
             .expect("the verifier's digests");

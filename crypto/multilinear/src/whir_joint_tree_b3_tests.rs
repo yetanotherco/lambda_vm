@@ -1,5 +1,5 @@
 //! One round-0 tree a grouped run ([`Round0Trees::One`]) under standard
-//! 7-round BLAKE3 ([`Blake3Whir`]) on the host, through the stacked opening
+//! 7-round BLAKE3 (`whir_hash`) on the host, through the stacked opening
 //! the block's groups use: round trips, and the refusals — a wrong value in
 //! any block of a leaf, two blocks swapped, a leaf of another width or query
 //! count, a leaf hashed under another block count or with no prefix, a joint
@@ -26,13 +26,11 @@ use crate::{
         RoundOpenings, WhirFolds, check_round0_trees,
     },
     whir_commit::{Commitment, LeafOrder, TreeDrop},
-    whir_hash::{Blake3Whir, WhirHash},
     whir_round::RoundProof,
 };
 
 use crate::whir_commit::joint_tag_fault::{Fault as JointTagFault, with as with_joint_tag_fault};
 
-type H = Blake3Whir;
 type FE = FieldElement<F>;
 type EE = FieldElement<Ext>;
 
@@ -73,8 +71,8 @@ fn column(seed: u64) -> Mle<F> {
     .unwrap()
 }
 
-fn tower() -> <H as WhirHash>::Sponge {
-    let mut t = H::sponge();
+fn tower() -> crate::whir_hash::WhirSponge {
+    let mut t = crate::whir_hash::whir_sponge();
     t.append_bytes(b"joint-tree-b3");
     t
 }
@@ -108,9 +106,9 @@ fn columns_and_claims(polys: usize, seed: u64) -> (Vec<Mle<F>>, Vec<Vec<EE>>, Ve
 fn open(polys: usize, cfg: &ChainConfig, seed: u64) -> Result<Opened, Error> {
     let (columns, points, values) = columns_and_claims(polys, seed);
     let layout = StackedLayout::build(&vec![N; polys], N)?;
-    let stacked = StackedCommitment::<F, H>::commit(layout.clone(), &borrow(&columns), None, cfg)?;
+    let stacked = StackedCommitment::<F>::commit(layout.clone(), &borrow(&columns), None, cfg)?;
     let roots = stacked.roots();
-    let proof = prove::<F, Ext, _, H, _>(
+    let proof = prove::<F, Ext, _, _>(
         &stacked,
         &borrow(&columns),
         None,
@@ -135,7 +133,7 @@ fn trace_under(
     roots: &[Commitment],
     cfg: &ChainConfig,
 ) -> Result<(), Refusal> {
-    verify_traced::<F, Ext, _, H>(
+    verify_traced::<F, Ext, _>(
         proof,
         &o.layout,
         roots,
@@ -174,19 +172,16 @@ fn joint_mut(proof: &mut StackedProof<F, Ext>, chain: usize) -> &mut RoundProof<
     }
 }
 
-/// One tree a run is admitted under BLAKE3, whose trees have a joint leaf,
-/// and refused under the per-polynomial split.
+/// One tree a run is admitted for grouped chains, and refused under the
+/// per-polynomial split.
 #[test]
 fn one_tree_a_run_is_admitted_under_blake3() {
-    const {
-        assert!(H::JOINT_LEAF);
-    }
-    assert!(check_round0_trees::<H>(&one().format).is_ok());
-    assert!(check_round0_trees::<H>(&each().format).is_ok());
+    assert!(check_round0_trees(&one().format).is_ok());
+    assert!(check_round0_trees(&each().format).is_ok());
     let mut per_poly = one();
     per_poly.format.group = GroupFold::PerPoly;
     assert!(matches!(
-        check_round0_trees::<H>(&per_poly.format),
+        check_round0_trees(&per_poly.format),
         Err(Error::JointTreeUnsupported { .. })
     ));
 }
@@ -221,11 +216,11 @@ fn a_queried_leaf_hashes_under_the_joint_prefix() {
     let o = open(3, &one(), 7).unwrap();
     let leaf = &joint(&o.proof, 0).current[0].values;
     assert_eq!(leaf.len(), 192);
-    let digest = H::joint_leaf(leaf, 3).unwrap();
+    let digest = crate::whir_hash::joint_leaf(leaf, 3).unwrap();
     assert_eq!(Some(digest), blake3_joint::joint_leaf(leaf, 3));
     assert_ne!(
         digest,
-        <<H as WhirHash>::Backend<F> as IsMerkleTreeBackend>::hash_data(leaf)
+        <crate::whir_hash::WhirBackend<F> as IsMerkleTreeBackend>::hash_data(leaf)
     );
 }
 
@@ -361,8 +356,8 @@ fn a_retired_blake3_joint_tree_opens_the_same_proof() {
     let (columns, points, values) = columns_and_claims(polys, 31);
     let layout = StackedLayout::build(&vec![N; polys], N).unwrap();
     let kept =
-        StackedCommitment::<F, H>::commit(layout.clone(), &borrow(&columns), None, &cfg).unwrap();
-    let kept_proof = prove::<F, Ext, _, H, _>(
+        StackedCommitment::<F>::commit(layout.clone(), &borrow(&columns), None, &cfg).unwrap();
+    let kept_proof = prove::<F, Ext, _, _>(
         &kept,
         &borrow(&columns),
         None,
@@ -373,16 +368,13 @@ fn a_retired_blake3_joint_tree_opens_the_same_proof() {
     )
     .unwrap();
     for drop in [1usize, 3] {
-        let retired =
-            StackedCommitment::<F, H>::commit(layout.clone(), &borrow(&columns), None, &cfg)
-                .unwrap()
-                .retire(TreeDrop::uniform(drop), &cfg)
-                .unwrap();
-        assert_eq!(retired.roots(), kept.roots());
-        let revived = retired
-            .revive::<H, _>(&borrow(&columns), None, &cfg)
+        let retired = StackedCommitment::<F>::commit(layout.clone(), &borrow(&columns), None, &cfg)
+            .unwrap()
+            .retire(TreeDrop::uniform(drop), &cfg)
             .unwrap();
-        let proof = prove::<F, Ext, _, H, _>(
+        assert_eq!(retired.roots(), kept.roots());
+        let revived = retired.revive(&borrow(&columns), None, &cfg).unwrap();
+        let proof = prove::<F, Ext, _, _>(
             &revived,
             &borrow(&columns),
             None,
@@ -399,14 +391,14 @@ fn a_retired_blake3_joint_tree_opens_the_same_proof() {
         );
     }
     let (other, _, _) = columns_and_claims(polys, 32);
-    let revived = StackedCommitment::<F, H>::commit(layout, &borrow(&columns), None, &cfg)
+    let revived = StackedCommitment::<F>::commit(layout, &borrow(&columns), None, &cfg)
         .unwrap()
         .retire(TreeDrop::uniform(1), &cfg)
         .unwrap()
-        .revive::<H, _>(&borrow(&other), None, &cfg)
+        .revive(&borrow(&other), None, &cfg)
         .unwrap();
     assert!(matches!(
-        prove::<F, Ext, _, H, _>(
+        prove::<F, Ext, _, _>(
             &revived,
             &borrow(&columns),
             None,
@@ -429,15 +421,11 @@ fn the_host_commit_has_the_commits_roots_under_blake3() {
             for polys in [1usize, 3, 5] {
                 let (columns, _, _) = columns_and_claims(polys, 41);
                 let layout = StackedLayout::build(&vec![N; polys], N).unwrap();
-                let committed = StackedCommitment::<F, H>::commit(
-                    layout.clone(),
-                    &borrow(&columns),
-                    None,
-                    &cfg,
-                )
-                .unwrap();
+                let committed =
+                    StackedCommitment::<F>::commit(layout.clone(), &borrow(&columns), None, &cfg)
+                        .unwrap();
                 let on_host =
-                    StackedCommitment::<F, H>::commit_on_host(layout, &borrow(&columns), &cfg)
+                    StackedCommitment::<F>::commit_on_host(layout, &borrow(&columns), &cfg)
                         .unwrap();
                 assert_eq!(
                     on_host.roots(),

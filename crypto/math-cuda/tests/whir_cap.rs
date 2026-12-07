@@ -25,7 +25,6 @@ use math_cuda::DeviceHash;
 use multilinear::mle::Mle;
 use multilinear::whir::{self, Domain};
 use multilinear::whir_commit::CodewordCommitment;
-use multilinear::whir_hash::{Blake3Whir, DeviceHashKey, WhirHash};
 use std::sync::Mutex;
 
 type FE = FieldElement<F>;
@@ -55,11 +54,9 @@ impl Drop for WholeTrees {
     }
 }
 
-/// Mirror of `DeviceHashKey::into_math_cuda` (cuda-gated on `multilinear`).
-fn key<H: WhirHash>() -> DeviceHash {
-    match H::DEVICE {
-        DeviceHashKey::Blake3 => DeviceHash::Blake3,
-    }
+/// The kernel family the WHIR trees run (`multilinear::whir_hash`).
+fn key() -> DeviceHash {
+    DeviceHash::Blake3
 }
 
 fn poly(num_vars: usize, seed: u64) -> Mle<F> {
@@ -82,10 +79,10 @@ fn nodes(bytes: &[u8]) -> Vec<[u8; 32]> {
 /// `builds` is the trees each call must build: one, or none when a kept whole
 /// tree serves it.
 #[allow(clippy::too_many_arguments)]
-fn assert_matches_host<H: WhirHash>(
+fn assert_matches_host(
     name: &str,
     device: &math_cuda::whir::DeviceCodeword,
-    host: &CodewordCommitment<F, H>,
+    host: &CodewordCommitment<F>,
     k: usize,
     positions: &[usize],
     mut before_each: impl FnMut(usize),
@@ -100,7 +97,7 @@ fn assert_matches_host<H: WhirHash>(
         let before = device.tree_builds();
         let passes = device.leaf_passes();
         let (paths, cap) = device
-            .paths_and_cap(k, &pos32, c, key::<H>())
+            .paths_and_cap(k, &pos32, c, key())
             .unwrap_or_else(|e| panic!("{name} k={k} c={c}: paths_and_cap: {e:?}"));
         assert_eq!(
             device.tree_builds(),
@@ -146,13 +143,13 @@ fn assert_matches_host<H: WhirHash>(
     }
 }
 
-fn setup<H: WhirHash>(
+fn setup(
     num_vars: usize,
     k_commit: usize,
 ) -> (math_cuda::whir::DeviceCodeword, Vec<FE>, Domain<F>) {
     let f = poly(num_vars, 3);
     let raw: Vec<u64> = f.evals().iter().map(|v| *v.value()).collect();
-    let (device, _root) = math_cuda::whir::commit_codeword(&raw, 2, k_commit, false, key::<H>())
+    let (device, _root) = math_cuda::whir::commit_codeword(&raw, 2, k_commit, false, key())
         .expect("device commit (needs a GPU)");
     let domain = Domain::<F>::new(num_vars + 2).expect("domain");
     let host_codeword =
@@ -164,14 +161,13 @@ fn setup<H: WhirHash>(
 #[test]
 fn paths_and_cap_are_the_host_trees_served_or_rehashed() {
     let _exclusive = exclusive();
-    fn run<H: WhirHash>(name: &str, whole: bool) {
+    fn run(name: &str, whole: bool) {
         let num_vars = 12;
         for k_commit in 1..=5usize {
-            let (device, host_codeword, _) = setup::<H>(num_vars, k_commit);
+            let (device, host_codeword, _) = setup(num_vars, k_commit);
             let leaves = (host_codeword.len()) >> k_commit;
             let positions = [0usize, 1, leaves / 3, leaves - 1];
-            let host =
-                CodewordCommitment::<_, H>::new(&host_codeword, k_commit).expect("host commit");
+            let host = CodewordCommitment::<_>::new(&host_codeword, k_commit).expect("host commit");
             // Same blocking as the commit: the kept whole tree is read (no
             // build), or the tree is built on the kept layer (no leaf pass).
             assert_matches_host(
@@ -187,8 +183,7 @@ fn paths_and_cap_are_the_host_trees_served_or_rehashed() {
             // Another blocking: what was kept does not match, the leaves are
             // hashed, and a tree is built every call.
             let k_other = if k_commit == 5 { 3 } else { k_commit + 1 };
-            let other =
-                CodewordCommitment::<_, H>::new(&host_codeword, k_other).expect("host commit");
+            let other = CodewordCommitment::<_>::new(&host_codeword, k_other).expect("host commit");
             let leaves = host_codeword.len() >> k_other;
             let positions = [0usize, leaves / 2, leaves - 1];
             assert_matches_host(
@@ -205,7 +200,7 @@ fn paths_and_cap_are_the_host_trees_served_or_rehashed() {
     }
     for whole in [false, true] {
         let _mode = WholeTrees::force(whole);
-        run::<Blake3Whir>(
+        run(
             if whole {
                 "blake3, whole trees"
             } else {
@@ -239,7 +234,7 @@ fn paths_and_cap_after_the_retained_layer_is_evicted() {
 fn evicted_regime(whole: bool) {
     let be = math_cuda::device::backend().expect("eviction test needs a GPU");
     let k = 4;
-    let (device, host_codeword, _) = setup::<Blake3Whir>(14, k);
+    let (device, host_codeword, _) = setup(14, k);
     let layer_bytes = device.retained_leaf_bytes();
     assert!(layer_bytes > 0, "precondition: the commit retained a layer");
 
@@ -268,7 +263,7 @@ fn evicted_regime(whole: bool) {
         evictions += 1;
     };
 
-    let host = CodewordCommitment::<_, Blake3Whir>::new(&host_codeword, k).expect("host commit");
+    let host = CodewordCommitment::<_>::new(&host_codeword, k).expect("host commit");
     let leaves = host_codeword.len() >> k;
     let positions = [0usize, 5, leaves / 2, leaves - 1];
     let name = if whole {

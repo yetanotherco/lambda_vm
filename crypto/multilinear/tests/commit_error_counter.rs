@@ -29,7 +29,6 @@ use multilinear::mle::Mle;
 use multilinear::whir_chain::{
     ChainConfig, ChainFormat, GrindBits, Stacked, commit, commit_stacked,
 };
-use multilinear::whir_hash::Blake3Whir;
 
 fn poly(num_vars: usize, seed: u64) -> Mle<F> {
     Mle::new(
@@ -72,17 +71,16 @@ fn a_failed_device_commit_is_counted_as_an_error_and_committed_on_the_host() {
     while let Some(reservation) = math_cuda::device::reserve(1 << 20) {
         held.push(reservation);
     }
-    let (parts_on_host, _) = commit::<F, Blake3Whir>(&f, &config, true).expect("commit");
+    let (parts_on_host, _) = commit::<F>(&f, &config, true).expect("commit");
     assert_eq!(counts(), (0, 1, 1), "the uploaded commit's error");
-    let (resident_on_host, _) =
-        commit_stacked::<F, Blake3Whir>(&resident, &config, true).expect("commit");
+    let (resident_on_host, _) = commit_stacked::<F>(&resident, &config, true).expect("commit");
     assert_eq!(counts(), (0, 2, 2), "the resident commit's error");
     assert!(parts_on_host.codeword().device().is_none());
     assert!(resident_on_host.codeword().device().is_none());
     drop(held);
 
     // The same commit with the ledger free runs on the device, to the same root.
-    let (on_device, _) = commit_stacked::<F, Blake3Whir>(&resident, &config, true).expect("commit");
+    let (on_device, _) = commit_stacked::<F>(&resident, &config, true).expect("commit");
     assert_eq!(counts(), (1, 2, 2), "a device commit is not an error");
     assert!(
         on_device.codeword().device().is_some(),
@@ -92,6 +90,6 @@ fn a_failed_device_commit_is_counted_as_an_error_and_committed_on_the_host() {
     assert_eq!(resident_on_host.root(), on_device.root());
 
     // Below the threshold the device is not asked: a fallback, not an error.
-    let _ = commit::<F, Blake3Whir>(&poly(8, 9), &config, true).expect("commit");
+    let _ = commit::<F>(&poly(8, 9), &config, true).expect("commit");
     assert_eq!(counts(), (1, 3, 2), "a decline is not an error");
 }

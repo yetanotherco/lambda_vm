@@ -530,7 +530,7 @@ impl ZfFormat {
 
     /// Refuses one round-0 tree a run where it has no joint tree to build: its
     /// joint leaf uses seven-round BLAKE3
-    /// (`multilinear::whir_hash::WhirHash::JOINT_LEAF`), and its runs are the
+    /// (`multilinear::whir_hash::joint_leaf`), and its runs are the
     /// coset-ordered block groups', so under any other base or the natural
     /// order it is refused by name before anything is built.
     pub fn check_trees(&self) -> Result<(), String> {
@@ -561,7 +561,7 @@ impl ZfFormat {
     }
 
     /// Refuses a round-0 leaf order the base's trees do not take: the coset
-    /// order requires the seven-round BLAKE3 base (`Blake3Whir`).
+    /// order requires the seven-round BLAKE3 base (`whir_hash`).
     pub fn check_leaves(&self) -> Result<(), String> {
         match (self.whir_leaves, self.base.hash) {
             (LeafOrder::Natural, _) | (LeafOrder::Coset, stark::config::CommitmentHash::Blake3) => {

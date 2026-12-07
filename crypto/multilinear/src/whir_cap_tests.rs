@@ -21,7 +21,6 @@ use crate::{
         commit, prove, verify,
     },
     whir_commit::Commitment,
-    whir_hash::{Blake3Whir, WhirHash},
 };
 
 type FE = FieldElement<F>;
@@ -50,7 +49,7 @@ struct Chain {
 
 /// A base-field polynomial proved over the cubic tower, as production does:
 /// round 0's blocks are base, every later one extension.
-fn prove_chain<H: WhirHash>(num_vars: usize, cfg: &ChainConfig, seed: u64) -> Chain {
+fn prove_chain(num_vars: usize, cfg: &ChainConfig, seed: u64) -> Chain {
     let f = Mle::new(
         (0..(1u64 << num_vars))
             .map(|i| FE::from((i.wrapping_add(seed)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 11))
@@ -61,8 +60,8 @@ fn prove_chain<H: WhirHash>(num_vars: usize, cfg: &ChainConfig, seed: u64) -> Ch
         .map(|i| EE::from(101 + 3 * i as u64 + seed))
         .collect();
     let y = f.evaluate_in(&z).unwrap();
-    let (commitment, domain) = commit::<F, H>(&f, cfg, true).unwrap();
-    let proof = prove::<F, Ext, _, H>(
+    let (commitment, domain) = commit::<F>(&f, cfg, true).unwrap();
+    let proof = prove::<F, Ext, _>(
         &f,
         &z,
         &commitment,
@@ -80,12 +79,8 @@ fn prove_chain<H: WhirHash>(num_vars: usize, cfg: &ChainConfig, seed: u64) -> Ch
     }
 }
 
-fn check<H: WhirHash>(
-    c: &Chain,
-    proof: &ChainProof<F, Ext>,
-    cfg: &ChainConfig,
-) -> Result<(), Error> {
-    verify::<F, Ext, _, H>(
+fn check(c: &Chain, proof: &ChainProof<F, Ext>, cfg: &ChainConfig) -> Result<(), Error> {
+    verify::<F, Ext, _>(
         proof,
         &c.root,
         &c.z,
@@ -190,15 +185,18 @@ fn tree_caps_follow_the_policy_and_are_zero_by_default() {
 /// exactly `depth − c` siblings and the owner exactly `2^c` more.
 #[test]
 fn capped_chains_round_trip_with_the_owner_path_lengths() {
-    fn run<H: WhirHash>() {
+    fn run() {
         for (num_vars, k) in SHAPES {
             for q in [3usize, 25] {
                 for policy in POLICIES {
                     let cfg = config(k, q, policy);
                     let caps = cfg.tree_caps(num_vars);
                     let depths = tree_depths(&cfg, num_vars);
-                    let c = prove_chain::<H>(num_vars, &cfg, 5);
-                    let tag = format!("{} S={num_vars} k={k} Q={q} {policy}", H::NAME);
+                    let c = prove_chain(num_vars, &cfg, 5);
+                    let tag = format!(
+                        "{} S={num_vars} k={k} Q={q} {policy}",
+                        crate::whir_hash::WHIR_HASH_NAME
+                    );
                     for (r, round) in c.proof.rounds.iter().enumerate() {
                         let (cur, nxt) = path_lens(round);
                         let owner = |t: usize, i: usize, owned: bool| {
@@ -216,12 +214,12 @@ fn capped_chains_round_trip_with_the_owner_path_lengths() {
                             assert_eq!(*len, owner(r + 1, i, true), "{tag}: round {r} next {i}");
                         }
                     }
-                    check::<H>(&c, &c.proof, &cfg).unwrap_or_else(|e| panic!("{tag}: {e:?}"));
+                    check(&c, &c.proof, &cfg).unwrap_or_else(|e| panic!("{tag}: {e:?}"));
                 }
             }
         }
     }
-    run::<Blake3Whir>();
+    run();
 }
 
 /// The default moves no byte: `Off` and `Fixed(0)` give the same archived
@@ -229,8 +227,8 @@ fn capped_chains_round_trip_with_the_owner_path_lengths() {
 #[test]
 fn the_default_format_is_byte_identical_to_a_zero_cap() {
     for (num_vars, k) in SHAPES {
-        let off = prove_chain::<Blake3Whir>(num_vars, &config(k, 3, CapPolicy::Off), 1);
-        let zero = prove_chain::<Blake3Whir>(num_vars, &config(k, 3, CapPolicy::Fixed(0)), 1);
+        let off = prove_chain(num_vars, &config(k, 3, CapPolicy::Off), 1);
+        let zero = prove_chain(num_vars, &config(k, 3, CapPolicy::Fixed(0)), 1);
         let a = rkyv::to_bytes::<rkyv::rancor::Error>(&off.proof).unwrap();
         let b = rkyv::to_bytes::<rkyv::rancor::Error>(&zero.proof).unwrap();
         assert_eq!(a.as_slice(), b.as_slice(), "S={num_vars} k={k}");
@@ -251,9 +249,9 @@ fn the_default_format_is_byte_identical_to_a_zero_cap() {
 #[test]
 fn the_cap_moves_no_transcript_value() {
     for (num_vars, k) in SHAPES {
-        let base = prove_chain::<Blake3Whir>(num_vars, &config(k, 25, CapPolicy::Off), 3);
+        let base = prove_chain(num_vars, &config(k, 25, CapPolicy::Off), 3);
         for policy in [CapPolicy::Fixed(3), CapPolicy::Auto] {
-            let capped = prove_chain::<Blake3Whir>(num_vars, &config(k, 25, policy), 3);
+            let capped = prove_chain(num_vars, &config(k, 25, policy), 3);
             assert_eq!(capped.root, base.root);
             assert_eq!(capped.proof.final_value, base.proof.final_value);
             for (a, b) in capped.proof.rounds.iter().zip(&base.proof.rounds) {
@@ -273,7 +271,7 @@ fn the_cap_moves_no_transcript_value() {
 }
 
 fn expect_err(c: &Chain, forged: &ChainProof<F, Ext>, cfg: &ChainConfig, what: &str) -> Error {
-    match check::<Blake3Whir>(c, forged, cfg) {
+    match check(c, forged, cfg) {
         Ok(()) => panic!("{what}: the forgery verified"),
         Err(e) => e,
     }
@@ -285,8 +283,8 @@ fn expect_err(c: &Chain, forged: &ChainProof<F, Ext>, cfg: &ChainConfig, what: &
 fn a_tampered_cap_or_owner_path_is_rejected() {
     let cfg = config(2, 3, CapPolicy::Fixed(2));
     assert_eq!(cfg.tree_caps(6), vec![2, 2, 2]);
-    let c = prove_chain::<Blake3Whir>(6, &cfg, 9);
-    check::<Blake3Whir>(&c, &c.proof, &cfg).unwrap();
+    let c = prove_chain(6, &cfg, 9);
+    check(&c, &c.proof, &cfg).unwrap();
     let depths = [6usize, 4, 2];
 
     // Tree 0's cap node: rides at the end of round 0's first current path.
@@ -382,7 +380,7 @@ fn a_tampered_cap_or_owner_path_is_rejected() {
         &config(2, 3, CapPolicy::Off),
         "c=2 read as off",
     );
-    let off = prove_chain::<Blake3Whir>(6, &config(2, 3, CapPolicy::Off), 9);
+    let off = prove_chain(6, &config(2, 3, CapPolicy::Off), 9);
     expect_err(&off, &off.proof, &cfg, "off read as c=2");
 }
 
@@ -392,16 +390,13 @@ fn a_tampered_cap_or_owner_path_is_rejected() {
 fn a_one_round_chain_carries_its_cap_on_the_final_openings() {
     let cfg = config(4, 25, CapPolicy::Auto);
     assert_eq!(cfg.tree_caps(3), vec![2]);
-    let c = prove_chain::<Blake3Whir>(3, &cfg, 2);
+    let c = prove_chain(3, &cfg, 2);
     assert_eq!(c.proof.rounds.len(), 1);
-    check::<Blake3Whir>(&c, &c.proof, &cfg).unwrap();
+    check(&c, &c.proof, &cfg).unwrap();
     let mut forged = c.proof.clone();
     let path = current_path(&mut forged.rounds[0], 0);
     // depth 2, cap 2: no siblings, four cap nodes.
     assert_eq!(path.len(), 4);
     path[3][7] ^= 1;
-    assert!(matches!(
-        check::<Blake3Whir>(&c, &forged, &cfg),
-        Err(Error::CapRejected)
-    ));
+    assert!(matches!(check(&c, &forged, &cfg), Err(Error::CapRejected)));
 }

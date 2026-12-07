@@ -29,7 +29,6 @@ use crate::{
         WhirFolds,
     },
     whir_commit::{Commitment, LeafOrder},
-    whir_hash::{Blake3Whir, WhirHash},
 };
 
 type EE = FieldElement<Ext>;
@@ -138,7 +137,7 @@ fn columns() -> Vec<Mle<F>> {
 
 /// The stack's opening proved from the true polynomials with the claims
 /// `claims` stated and carried: the honest proof when they are the true ones.
-fn prove_with<H, T>(
+fn prove_with<T>(
     form: Form,
     o: &Opened,
     values: &[EE],
@@ -146,14 +145,12 @@ fn prove_with<H, T>(
     transcript: fn() -> T,
 ) -> Result<StackedProof<F, Ext>, Error>
 where
-    H: WhirHash,
     T: IsTranscript<Ext>,
 {
     let cfg = config(form);
     let columns = columns();
-    let stacked =
-        StackedCommitment::<F, H>::commit(o.layout.clone(), &borrow(&columns), None, &cfg)?;
-    prove_mapped_ood::<F, Ext, T, H, _>(
+    let stacked = StackedCommitment::<F>::commit(o.layout.clone(), &borrow(&columns), None, &cfg)?;
+    prove_mapped_ood::<F, Ext, T, _>(
         &stacked,
         &borrow(&columns),
         None,
@@ -165,9 +162,8 @@ where
     )
 }
 
-fn open<H, T>(form: Form, z0: &EE, transcript: fn() -> T) -> Opened
+fn open<T>(form: Form, z0: &EE, transcript: fn() -> T) -> Opened
 where
-    H: WhirHash,
     T: IsTranscript<Ext>,
     EE: AsBytes,
 {
@@ -190,9 +186,9 @@ where
     let layout = StackedLayout::build(&HEIGHTS, N_STACK).unwrap();
     assert_eq!(layout.num_polys(), 7, "the stack this test means");
     let stacked =
-        StackedCommitment::<F, H>::commit(layout.clone(), &borrow(&columns), None, &cfg).unwrap();
+        StackedCommitment::<F>::commit(layout.clone(), &borrow(&columns), None, &cfg).unwrap();
     let (claims, counts) = ood_claims::<F, Ext, _>(&layout, &borrow(&columns), None, z0).unwrap();
-    let proof = prove_mapped_ood::<F, Ext, T, H, _>(
+    let proof = prove_mapped_ood::<F, Ext, T, _>(
         &stacked,
         &borrow(&columns),
         None,
@@ -215,21 +211,20 @@ where
     }
 }
 
-fn check<H, T>(
+fn check<T>(
     o: &Opened,
     form: Form,
     ood: Option<CommitOod<'_, Ext>>,
     transcript: fn() -> T,
 ) -> Result<(), Error>
 where
-    H: WhirHash,
     T: IsTranscript<Ext>,
 {
-    check_proof::<H, T>(&o.proof, o, &o.values, form, ood, transcript)
+    check_proof::<T>(&o.proof, o, &o.values, form, ood, transcript)
 }
 
 /// [`check`] of `proof` with the column values `values`.
-fn check_proof<H, T>(
+fn check_proof<T>(
     proof: &StackedProof<F, Ext>,
     o: &Opened,
     values: &[EE],
@@ -238,10 +233,9 @@ fn check_proof<H, T>(
     transcript: fn() -> T,
 ) -> Result<(), Error>
 where
-    H: WhirHash,
     T: IsTranscript<Ext>,
 {
-    verify_ood::<F, Ext, T, H>(
+    verify_ood::<F, Ext, T>(
         proof,
         &o.layout,
         &o.roots,
@@ -254,21 +248,20 @@ where
     )
 }
 
-fn b3() -> <Blake3Whir as WhirHash>::Sponge {
-    let mut t = Blake3Whir::sponge();
+fn b3() -> crate::whir_hash::WhirSponge {
+    let mut t = crate::whir_hash::whir_sponge();
     t.append_bytes(b"commit-ood");
     t
 }
 
 /// Every refusal the claims owe, and the honest opening's acceptance, under
 /// one hash and one form.
-fn every_way<H, T>(form: Form, transcript: fn() -> T)
+fn every_way<T>(form: Form, transcript: fn() -> T)
 where
-    H: WhirHash,
     T: IsTranscript<Ext>,
 {
     let z0 = EE::from(0x0005_eed0_f00d_u64);
-    let o = open::<H, T>(form, &z0, transcript);
+    let o = open::<T>(form, &z0, transcript);
     let answers = &o.claims.answers;
     assert_eq!(answers.len(), o.layout.num_polys());
     assert_eq!(
@@ -283,7 +276,7 @@ where
         assert!(runs < answers.len(), "{form:?}: a run of two or more");
     }
     let with =
-        |answers: &[EE]| check::<H, T>(&o, form, Some(CommitOod { z0: &z0, answers }), transcript);
+        |answers: &[EE]| check::<T>(&o, form, Some(CommitOod { z0: &z0, answers }), transcript);
     with(answers).unwrap_or_else(|e| panic!("{form:?}: the honest answers: {e:?}"));
 
     for at in 0..answers.len() {
@@ -297,9 +290,9 @@ where
     for at in 0..answers.len() {
         let mut claims = o.claims.clone();
         claims.answers[at] += EE::one();
-        let proof = prove_with::<H, T>(form, &o, &o.values, &claims, transcript)
+        let proof = prove_with::<T>(form, &o, &o.values, &claims, transcript)
             .unwrap_or_else(|e| panic!("{form:?}: the prover proves a false answer {at}: {e:?}"));
-        let refused = check_proof::<H, T>(
+        let refused = check_proof::<T>(
             &proof,
             &o,
             &o.values,
@@ -341,7 +334,7 @@ where
     );
     let other = &z0 + EE::one();
     assert!(
-        check::<H, T>(
+        check::<T>(
             &o,
             form,
             Some(CommitOod {
@@ -354,33 +347,33 @@ where
         "{form:?}: the answers read at another point"
     );
     assert!(
-        check::<H, T>(&o, form, None, transcript).is_err(),
+        check::<T>(&o, form, None, transcript).is_err(),
         "{form:?}: a verifier that leaves the answers out"
     );
 }
 
 #[test]
 fn an_opening_carries_its_answers_and_refuses_them_altered_per_polynomial() {
-    every_way::<Blake3Whir, _>(Form::PerPoly, b3);
+    every_way(Form::PerPoly, b3);
 }
 
 /// A run's polynomials share one chain, each answer at its own power of `γ`,
 /// so one answer cannot pay for another's.
 #[test]
 fn an_opening_carries_its_answers_and_refuses_them_altered_per_run() {
-    every_way::<Blake3Whir, _>(Form::PerRun, b3);
+    every_way(Form::PerRun, b3);
 }
 
 /// ★ The production split: one round-0 tree a run (joint leaves).
 #[test]
 fn an_opening_carries_its_answers_and_refuses_them_altered_under_one_tree_a_run() {
-    every_way::<Blake3Whir, _>(Form::OneTree, b3);
+    every_way(Form::OneTree, b3);
 }
 
 /// ★ The BLAKE3 base's chains: one tree a run under the WHIR round form.
 #[test]
 fn an_opening_carries_its_answers_and_refuses_them_altered_under_the_blake3_production_form() {
-    every_way::<Blake3Whir, _>(Form::Production, b3);
+    every_way(Form::Production, b3);
 }
 
 /// The answers are the stacked polynomials' values at the point, and a run's
@@ -389,9 +382,9 @@ fn an_opening_carries_its_answers_and_refuses_them_altered_under_the_blake3_prod
 /// run form.
 #[test]
 fn a_runs_answers_cannot_trade_against_each_other() {
-    fn under<H: WhirHash, T: IsTranscript<Ext>>(form: Form, transcript: fn() -> T) {
+    fn under<T: IsTranscript<Ext>>(form: Form, transcript: fn() -> T) {
         let z0 = EE::from(0x1234_5678_u64);
-        let o = open::<H, T>(form, &z0, transcript);
+        let o = open::<T>(form, &z0, transcript);
         let columns = columns();
         let stacked = o.layout.stack(&borrow(&columns)).unwrap();
         let point = crate::whir_chain::ood_point(&z0, N_STACK);
@@ -407,7 +400,7 @@ fn a_runs_answers_cannot_trade_against_each_other() {
         traded[0] = &traded[0] + &delta;
         traded[1] = &traded[1] - &delta;
         assert!(
-            check::<H, T>(
+            check::<T>(
                 &o,
                 form,
                 Some(CommitOod {
@@ -420,9 +413,9 @@ fn a_runs_answers_cannot_trade_against_each_other() {
             "{form:?}: two answers of one run traded, their sum kept"
         );
     }
-    under::<Blake3Whir, _>(Form::PerRun, b3);
-    under::<Blake3Whir, _>(Form::OneTree, b3);
-    under::<Blake3Whir, _>(Form::Production, b3);
+    under(Form::PerRun, b3);
+    under(Form::OneTree, b3);
+    under(Form::Production, b3);
 }
 
 /// No answer is carried at power one. Column 0's claim rides at
@@ -433,9 +426,9 @@ fn a_runs_answers_cannot_trade_against_each_other() {
 /// the BLAKE3 base's included.
 #[test]
 fn an_answer_cannot_trade_against_column_zero() {
-    fn under<H: WhirHash, T: IsTranscript<Ext>>(form: Form, transcript: fn() -> T) {
+    fn under<T: IsTranscript<Ext>>(form: Form, transcript: fn() -> T) {
         let z0 = EE::from(0x0bad_cafe_u64);
-        let o = open::<H, T>(form, &z0, transcript);
+        let o = open::<T>(form, &z0, transcript);
         assert_eq!(
             o.layout.placements()[0].poly,
             0,
@@ -448,28 +441,27 @@ fn an_answer_cannot_trade_against_column_zero() {
         claims.answers[0] = &claims.answers[0] - &delta;
         // The prover's chains run over the true polynomials; only the claims
         // it states are moved.
-        let accepted =
-            prove_with::<H, T>(form, &o, &values, &claims, transcript).is_ok_and(|proof| {
-                check_proof::<H, T>(
-                    &proof,
-                    &o,
-                    &values,
-                    form,
-                    Some(CommitOod {
-                        z0: &z0,
-                        answers: &claims.answers,
-                    }),
-                    transcript,
-                )
-                .is_ok()
-            });
+        let accepted = prove_with::<T>(form, &o, &values, &claims, transcript).is_ok_and(|proof| {
+            check_proof::<T>(
+                &proof,
+                &o,
+                &values,
+                form,
+                Some(CommitOod {
+                    z0: &z0,
+                    answers: &claims.answers,
+                }),
+                transcript,
+            )
+            .is_ok()
+        });
         assert!(
             !accepted,
             "{form:?}: answer 0 traded against column 0's value"
         );
     }
-    under::<Blake3Whir, _>(Form::PerPoly, b3);
+    under(Form::PerPoly, b3);
     for form in RUN_FORMS {
-        under::<Blake3Whir, _>(form, b3);
+        under(form, b3);
     }
 }

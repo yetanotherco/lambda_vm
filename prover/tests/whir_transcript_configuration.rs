@@ -45,7 +45,6 @@ use crypto::hash_metrics;
 use lambda_vm_prover::tables::eq::{EqOperation, generate_eq_trace};
 use lambda_vm_prover::test_utils::create_eq_air;
 use multilinear::whir_chain::{ChainConfig, GrindBits};
-use multilinear::whir_hash::{Blake3Whir, WhirHash};
 use stark::multilinear_air::Uniforms;
 use stark::multilinear_table::{self, CommittedTable, CommittedTables, TableLayout};
 use stark::proof::options::ProofOptions;
@@ -71,8 +70,8 @@ fn config() -> ChainConfig {
     }
 }
 
-/// One real prove under `H`, through the production entry point.
-fn prove<H: WhirHash>() {
+/// One real prove, through the production entry point.
+fn prove() {
     let ops = vec![
         EqOperation::new(7, 7, false),
         EqOperation::new(7, 9, false),
@@ -98,11 +97,11 @@ fn prove<H: WhirHash>() {
 
     let table = CommittedTable::from_layout(layout, |col| columns[col as usize].clone())
         .expect("committed table");
-    let committed = CommittedTables::<_, _, H>::commit(vec![table], &config()).expect("commit");
+    let committed = CommittedTables::<_, _>::commit(vec![table], &config()).expect("commit");
 
     let mut transcript = crypto::fiat_shamir::default_transcript::DefaultTranscript::<
         Ext,
-        H::Transcript,
+        multilinear::whir_hash::WhirTranscriptHash,
     >::new(b"whir-transcript-configuration");
     multilinear_table::multi_prove(&committed, &config(), &mut transcript, None).expect("prove");
 }
@@ -112,7 +111,7 @@ fn a_blake3_prove_absorbs_no_keccak() {
     let _serialised = serialise();
 
     hash_metrics::reset();
-    prove::<Blake3Whir>();
+    prove();
     let c = hash_metrics::snapshot();
 
     assert!(

@@ -25,7 +25,6 @@ use multilinear::stacking::StackedLayout;
 use multilinear::whir_chain::{
     CapPolicy, ChainConfig, ChainFormat, FirstFold, GrindBits, GroupFold, WhirFolds,
 };
-use multilinear::whir_hash::{Blake3Whir, WhirHash};
 
 type FE = FieldElement<F>;
 type EE = FieldElement<Ext>;
@@ -89,15 +88,14 @@ fn prove(polys: usize, arm: Arm) -> (Vec<u8>, u64, u64) {
     assert_eq!(layout.num_polys(), polys);
     let borrowed = multilinear::stacking::borrow(&columns);
     let sponge = || {
-        let mut t = Blake3Whir::sponge();
+        let mut t = multilinear::whir_hash::whir_sponge();
         t.append_bytes(b"encode-decline");
         t
     };
     let (encoded, declined) = (gpu::encoded_successors(), gpu::encode_declines());
     let stacked =
-        StackedCommitment::<F, Blake3Whir>::commit(layout.clone(), &borrowed, None, &config())
-            .unwrap();
-    let proof = stacked_eval::prove::<F, Ext, _, Blake3Whir, _>(
+        StackedCommitment::<F>::commit(layout.clone(), &borrowed, None, &config()).unwrap();
+    let proof = stacked_eval::prove::<F, Ext, _, _>(
         &stacked,
         &borrowed,
         None,
@@ -111,7 +109,7 @@ fn prove(polys: usize, arm: Arm) -> (Vec<u8>, u64, u64) {
         gpu::encoded_successors() - encoded,
         gpu::encode_declines() - declined,
     );
-    stacked_eval::verify::<F, Ext, _, Blake3Whir>(
+    stacked_eval::verify::<F, Ext, _>(
         &proof,
         &layout,
         &stacked.roots(),

@@ -807,7 +807,7 @@ fn local_digests_of_two_tables_without_interactions_differ_by_their_fixed_count(
     use stark::lookup::{BusInteraction, BusValue, Multiplicity, Packing};
     use stark::multilinear_block::table_digest;
     use stark::traits::AIR;
-    type T = <multilinear::whir_hash::Blake3Whir as multilinear::whir_hash::WhirHash>::Sponge;
+    type T = multilinear::whir_hash::WhirSponge;
     let opts = opts();
     let sender = crate::test_utils::create_plain_air(
         &opts,

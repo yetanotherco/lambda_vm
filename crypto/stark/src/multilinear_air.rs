@@ -1886,7 +1886,6 @@ mod tests {
         use multilinear::{
             constraint_argument::{self, CommittedTrace, TraceClaim},
             whir_chain::{ChainConfig, GrindBits},
-            whir_hash::Blake3Whir,
         };
 
         let (prog, meta) = fib_program();
@@ -1910,7 +1909,7 @@ mod tests {
         };
         // Domain in the base field, columns in the degree-3 extension.
         let n_stack = constraint_argument::one_stack(num_vars, layout.columns.len());
-        let trace = CommittedTrace::<Fp, Ext, Blake3Whir>::commit_views(
+        let trace = CommittedTrace::<Fp, Ext>::commit_views(
             layout.columns,
             layout.kinds,
             layout.public_tables,
@@ -1921,7 +1920,7 @@ mod tests {
         let betas = beta_powers(&ExtE::from(5), shape.num_roots());
 
         let mut prover_transcript = DefaultTranscript::<Ext>::new(b"air-argument");
-        let proof = constraint_argument::prove::<Fp, Ext, _, _, Blake3Whir>(
+        let proof = constraint_argument::prove::<Fp, Ext, _, _>(
             &trace,
             |v: &[ExtE]| shape.combine(&betas, v),
             degree,
@@ -1930,7 +1929,7 @@ mod tests {
         )?;
 
         let mut verifier_transcript = DefaultTranscript::<Ext>::new(b"air-argument");
-        constraint_argument::verify::<Fp, Ext, _, _, _, Blake3Whir>(
+        constraint_argument::verify::<Fp, Ext, _, _, _>(
             &proof,
             TraceClaim {
                 roots: &roots,

@@ -3,7 +3,6 @@
 //! entries.
 
 use super::*;
-use crate::hash_pin::BlockWhirHash;
 
 /// What a verifier derives from the program and a statement before any root,
 /// once the statement's checks pass. The host verifier and the recursion's tree
@@ -492,7 +491,7 @@ pub(crate) fn verify_block_whir_traced<L: LocalPart>(
     let tag = block_format_tag(format);
     crate::block_whir::checked_base(&format.zf.base)?;
     Ok({
-        let mut transcript = <BlockWhirHash as multilinear::whir_hash::WhirHash>::sponge();
+        let mut transcript = multilinear::whir_hash::whir_sponge();
         absorb_block(
             &mut transcript,
             &tag,
@@ -509,13 +508,12 @@ pub(crate) fn verify_block_whir_traced<L: LocalPart>(
         // The prepared commitments, derived here from the program: their roots
         // are the verifier's, never the proof's, and committed on the host, so
         // no card kernel decides what this verifier accepts.
-        let prepared: Vec<GroupPrepared<BlockWhirHash>> =
-            match group_stacks(prepared_columns, &proof.groups)
-                .and_then(|stacks| commit_groups_on_host::<BlockWhirHash>(stacks, config))
-            {
-                Ok(prepared) => prepared,
-                Err(_) => return Ok(Err(BlockRefusal::Prepared)),
-            };
+        let prepared: Vec<GroupPrepared> = match group_stacks(prepared_columns, &proof.groups)
+            .and_then(|stacks| commit_groups_on_host(stacks, config))
+        {
+            Ok(prepared) => prepared,
+            Err(_) => return Ok(Err(BlockRefusal::Prepared)),
+        };
         let checks: Vec<multilinear_block::BlockPreparedCheck<'_, F>> = prepared
             .iter()
             .map(|p| multilinear_block::BlockPreparedCheck {
@@ -552,7 +550,7 @@ pub(crate) fn verify_block_whir_traced<L: LocalPart>(
             buses: &local_bytes::LOCAL_BUSES,
             argues,
         });
-        multilinear_block::block_verify_with::<_, _, _, BlockWhirHash>(
+        multilinear_block::block_verify_with::<_, _, _>(
             &proof.proof,
             &proof.commit_ood,
             &proof.argues,

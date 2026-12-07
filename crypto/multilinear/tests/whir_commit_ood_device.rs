@@ -38,7 +38,6 @@ use multilinear::stacking::StackedLayout;
 use multilinear::whir_chain::{
     CapPolicy, ChainConfig, ChainFormat, FirstFold, GrindBits, GroupFold, WhirFolds,
 };
-use multilinear::whir_hash::{Blake3Whir, WhirHash};
 
 type FE = FieldElement<F>;
 type EE = FieldElement<Ext>;
@@ -168,8 +167,8 @@ fn release() {
     gpu::force_fused_fold(None);
 }
 
-fn sponge<H: WhirHash>() -> H::Sponge {
-    let mut t = H::sponge();
+fn sponge() -> multilinear::whir_hash::WhirSponge {
+    let mut t = multilinear::whir_hash::whir_sponge();
     t.append_bytes(b"whir-commit-ood-device");
     t
 }
@@ -188,25 +187,29 @@ fn host_claims(c: &Case) -> OodClaims<Ext> {
 
 /// One arm: commits, proves with the case's answers, has the host verifier
 /// accept, and returns the proof's bytes and the roots.
-fn prove_arm<H: WhirHash>(
+fn prove_arm(
     c: &Case,
     group: GroupFold,
     arm: Arm,
     resident: Option<&gpu::ResidentColumns>,
 ) -> (Vec<u8>, Vec<[u8; 32]>) {
     force(arm);
-    let tag = format!("{} · {group:?} · {} · {arm:?}", c.name, H::NAME);
+    let tag = format!(
+        "{} · {group:?} · {} · {arm:?}",
+        c.name,
+        multilinear::whir_hash::WHIR_HASH_NAME
+    );
     let columns = multilinear::stacking::borrow(&c.columns);
     let claims = host_claims(c);
     let opens = gpu::open_calls();
-    let stacked = StackedCommitment::<F, H>::commit(
+    let stacked = StackedCommitment::<F>::commit(
         c.layout.clone(),
         &columns,
         resident.map(|s| (s, 0)),
         &config(group),
     )
     .unwrap();
-    let proof = stacked_eval::prove_mapped_ood::<F, Ext, _, H, _>(
+    let proof = stacked_eval::prove_mapped_ood::<F, Ext, _, _>(
         &stacked,
         &columns,
         resident.map(|s| (s, ColumnsAt::From(0))),
@@ -214,7 +217,7 @@ fn prove_arm<H: WhirHash>(
         &c.values,
         Some(&claims),
         &config(group),
-        &mut sponge::<H>(),
+        &mut sponge(),
     )
     .unwrap_or_else(|e| panic!("{tag}: the prover refused: {e:?}"));
     let opened = gpu::open_calls() - opens;
@@ -224,7 +227,7 @@ fn prove_arm<H: WhirHash>(
         Arm::Fallback => {}
         _ => assert!(opened > 0, "{tag}: no opening on the card"),
     }
-    stacked_eval::verify_ood::<F, Ext, _, H>(
+    stacked_eval::verify_ood::<F, Ext, _>(
         &proof,
         &c.layout,
         &stacked.roots(),
@@ -236,7 +239,7 @@ fn prove_arm<H: WhirHash>(
         }),
         stacked.domain(),
         &config(group),
-        &mut sponge::<H>(),
+        &mut sponge(),
     )
     .unwrap_or_else(|e| panic!("{tag}: the host verifier refused: {e:?}"));
     let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&proof)
@@ -245,8 +248,8 @@ fn prove_arm<H: WhirHash>(
     (bytes, stacked.roots())
 }
 
-fn every_arm<H: WhirHash>(c: &Case, group: GroupFold, store: &gpu::ResidentColumns) {
-    let (host, host_roots) = prove_arm::<H>(c, group, Arm::Host, None);
+fn every_arm(c: &Case, group: GroupFold, store: &gpu::ResidentColumns) {
+    let (host, host_roots) = prove_arm(c, group, Arm::Host, None);
     for arm in [
         Arm::Defaults,
         Arm::ShareForm,
@@ -255,28 +258,28 @@ fn every_arm<H: WhirHash>(c: &Case, group: GroupFold, store: &gpu::ResidentColum
         Arm::Folded,
         Arm::Fallback,
     ] {
-        let (card, roots) = prove_arm::<H>(c, group, arm, None);
+        let (card, roots) = prove_arm(c, group, arm, None);
         assert_eq!(roots, host_roots, "{} · {group:?} · {arm:?}: roots", c.name);
         assert!(
             card == host,
             "{} · {group:?} · {} · {arm:?}: the card must prove the host's bytes",
             c.name,
-            H::NAME
+            multilinear::whir_hash::WHIR_HASH_NAME
         );
     }
     for arm in [Arm::Defaults, Arm::Lean(6)] {
-        let (card, _) = prove_arm::<H>(c, group, arm, Some(store));
+        let (card, _) = prove_arm(c, group, arm, Some(store));
         assert!(
             card == host,
             "{} · {group:?} · {} · resident {arm:?}: the card must prove the host's bytes",
             c.name,
-            H::NAME
+            multilinear::whir_hash::WHIR_HASH_NAME
         );
     }
     println!(
         "COMMIT OOD PARITY {} · {group:?} · {}: every arm the host's {} bytes",
         c.name,
-        H::NAME,
+        multilinear::whir_hash::WHIR_HASH_NAME,
         host.len()
     );
 }
@@ -308,7 +311,7 @@ fn an_opening_with_its_answers_on_the_card_proves_the_hosts_bytes() {
             c.name, counts.on_card, counts.on_host
         );
         for group in [GroupFold::PerPoly, GroupFold::Indexed] {
-            every_arm::<Blake3Whir>(&c, group, &store);
+            every_arm(&c, group, &store);
         }
     }
     release();

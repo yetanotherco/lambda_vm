@@ -43,7 +43,6 @@ use multilinear::stacking::StackedLayout;
 use multilinear::whir_chain::{
     CapPolicy, ChainConfig, ChainFormat, FirstFold, GrindBits, WhirFolds,
 };
-use multilinear::whir_hash::{Blake3Whir, WhirHash};
 
 type FE = FieldElement<F>;
 type EE = FieldElement<Ext>;
@@ -158,7 +157,7 @@ enum Arm {
 ///
 /// `tiled` says whether the stack is one the tile form takes: its arms then
 /// open every chain in tile form, and in share form otherwise.
-fn prove_arm<H: WhirHash>(
+fn prove_arm(
     c: &Case,
     arm: Arm,
     resident: Option<&gpu::ResidentColumns>,
@@ -210,7 +209,7 @@ fn prove_arm<H: WhirHash>(
         }
     }
     let columns = multilinear::stacking::borrow(&c.columns);
-    let stacked = StackedCommitment::<F, H>::commit(
+    let stacked = StackedCommitment::<F>::commit(
         c.layout.clone(),
         &columns,
         resident.map(|store| (store, 0)),
@@ -222,14 +221,16 @@ fn prove_arm<H: WhirHash>(
     let (opens_before, folds_before) = (gpu::open_calls(), gpu::resident_fold_calls());
     let (tiles_before, checks_before) = (gpu::lean_tile_opens(), gpu::lean_tile_checks());
     let tables_before = gpu::lean_tile_table_checks();
-    let proof = stacked_eval::prove::<F, Ext, _, H, _>(
+    let proof = stacked_eval::prove::<F, Ext, _, _>(
         &stacked,
         &columns,
         resident.map(|store| (store, 0)),
         &Claimed::PerColumn(&c.points),
         &c.values,
         &config(),
-        &mut DefaultTranscript::<Ext, H::Transcript>::new(b"whir-lean-device"),
+        &mut DefaultTranscript::<Ext, multilinear::whir_hash::WhirTranscriptHash>::new(
+            b"whir-lean-device",
+        ),
     )
     .unwrap();
     let (lean_opens, fused_folds) = (
@@ -243,8 +244,16 @@ fn prove_arm<H: WhirHash>(
         gpu::open_calls() - opens_before,
         gpu::resident_fold_calls() - folds_before,
     );
-    assert!(opens > 0, "{}: no opening ran on the device", H::NAME);
-    assert!(folds > 0, "{}: no fold ran on the device", H::NAME);
+    assert!(
+        opens > 0,
+        "{}: no opening ran on the device",
+        multilinear::whir_hash::WHIR_HASH_NAME
+    );
+    assert!(
+        folds > 0,
+        "{}: no fold ran on the device",
+        multilinear::whir_hash::WHIR_HASH_NAME
+    );
     // Each chain's first successor, and only in its arm: one a chain, and the
     // chain's later folds still fold.
     assert_eq!(
@@ -257,7 +266,7 @@ fn prove_arm<H: WhirHash>(
             0
         },
         "{} {arm:?}: successors encoded",
-        H::NAME
+        multilinear::whir_hash::WHIR_HASH_NAME
     );
     // The tile form in its arms and at the defaults on a stack that takes it,
     // every chain; never elsewhere. Under `check`, each chain's lean rounds
@@ -273,7 +282,7 @@ fn prove_arm<H: WhirHash>(
                 tile_opens,
                 opens,
                 "{} {arm:?}: every opening in tile form",
-                H::NAME
+                multilinear::whir_hash::WHIR_HASH_NAME
             );
             let (rounds, written) = match arm {
                 Arm::Auto => (opens * 6, opens),
@@ -284,13 +293,13 @@ fn prove_arm<H: WhirHash>(
                 checked,
                 (rounds, 0),
                 "{} {arm:?}: rounds compared, differing",
-                H::NAME
+                multilinear::whir_hash::WHIR_HASH_NAME
             );
             assert_eq!(
                 tables,
                 (written, 0),
                 "{} {arm:?}: bound tables compared, positions differing",
-                H::NAME
+                multilinear::whir_hash::WHIR_HASH_NAME
             );
         }
         Arm::Defaults if tiled && default_tiles => {
@@ -298,10 +307,20 @@ fn prove_arm<H: WhirHash>(
                 tile_opens,
                 opens,
                 "{} {arm:?}: every opening in tile form by default",
-                H::NAME
+                multilinear::whir_hash::WHIR_HASH_NAME
             );
-            assert_eq!(checked, (0, 0), "{} {arm:?}: rounds compared", H::NAME);
-            assert_eq!(tables, (0, 0), "{} {arm:?}: tables compared", H::NAME);
+            assert_eq!(
+                checked,
+                (0, 0),
+                "{} {arm:?}: rounds compared",
+                multilinear::whir_hash::WHIR_HASH_NAME
+            );
+            assert_eq!(
+                tables,
+                (0, 0),
+                "{} {arm:?}: tables compared",
+                multilinear::whir_hash::WHIR_HASH_NAME
+            );
         }
         // The environment chose the defaults' form: nothing to hold here.
         Arm::Defaults if !default_tiles => {}
@@ -310,40 +329,54 @@ fn prove_arm<H: WhirHash>(
                 tile_opens,
                 0,
                 "{} {arm:?}: an opening in tile form",
-                H::NAME
+                multilinear::whir_hash::WHIR_HASH_NAME
             );
-            assert_eq!(checked, (0, 0), "{} {arm:?}: rounds compared", H::NAME);
-            assert_eq!(tables, (0, 0), "{} {arm:?}: tables compared", H::NAME);
+            assert_eq!(
+                checked,
+                (0, 0),
+                "{} {arm:?}: rounds compared",
+                multilinear::whir_hash::WHIR_HASH_NAME
+            );
+            assert_eq!(
+                tables,
+                (0, 0),
+                "{} {arm:?}: tables compared",
+                multilinear::whir_hash::WHIR_HASH_NAME
+            );
         }
     }
     if lean {
         assert!(
             lean_opens > 0,
             "{}: the lean opening was not taken",
-            H::NAME
+            multilinear::whir_hash::WHIR_HASH_NAME
         );
-        assert!(fused_folds > 0, "{}: the fused fold was not taken", H::NAME);
+        assert!(
+            fused_folds > 0,
+            "{}: the fused fold was not taken",
+            multilinear::whir_hash::WHIR_HASH_NAME
+        );
         assert_eq!(
             (lean_opens, fused_folds),
             (opens, folds),
             "{}: every opening lean and every fold fused",
-            H::NAME
+            multilinear::whir_hash::WHIR_HASH_NAME
         );
     } else {
         assert_eq!(
             lean_opens,
             0,
             "{}: today's arm took the lean opening",
-            H::NAME
+            multilinear::whir_hash::WHIR_HASH_NAME
         );
         assert_eq!(
             fused_folds,
             0,
             "{}: today's arm took the fused fold",
-            H::NAME
+            multilinear::whir_hash::WHIR_HASH_NAME
         );
     }
-    stacked_eval::verify::<F, Ext, _, H>(
+    stacked_eval::verify::<F, Ext, _>(
         &proof,
         &c.layout,
         &stacked.roots(),
@@ -351,14 +384,21 @@ fn prove_arm<H: WhirHash>(
         &c.values,
         stacked.domain(),
         &config(),
-        &mut DefaultTranscript::<Ext, H::Transcript>::new(b"whir-lean-device"),
+        &mut DefaultTranscript::<Ext, multilinear::whir_hash::WhirTranscriptHash>::new(
+            b"whir-lean-device",
+        ),
     )
-    .unwrap_or_else(|e| panic!("{}: the host verifier refused the proof: {e:?}", H::NAME));
+    .unwrap_or_else(|e| {
+        panic!(
+            "{}: the host verifier refused the proof: {e:?}",
+            multilinear::whir_hash::WHIR_HASH_NAME
+        )
+    });
     (proof, stacked.roots())
 }
 
-fn both_arms<H: WhirHash>(c: &Case, resident: Option<&gpu::ResidentColumns>, tiled: bool) {
-    let (today, today_roots) = prove_arm::<H>(c, Arm::Materialised, resident, tiled);
+fn both_arms(c: &Case, resident: Option<&gpu::ResidentColumns>, tiled: bool) {
+    let (today, today_roots) = prove_arm(c, Arm::Materialised, resident, tiled);
     let today_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&today).unwrap();
     for arm in [
         Arm::Six,
@@ -369,15 +409,20 @@ fn both_arms<H: WhirHash>(c: &Case, resident: Option<&gpu::ResidentColumns>, til
         Arm::Tiles(gpu::LeanTiles::Check),
         Arm::Auto,
     ] {
-        let (lean, lean_roots) = prove_arm::<H>(c, arm, resident, tiled);
-        assert_eq!(today_roots, lean_roots, "{} {arm:?}: roots", H::NAME);
+        let (lean, lean_roots) = prove_arm(c, arm, resident, tiled);
+        assert_eq!(
+            today_roots,
+            lean_roots,
+            "{} {arm:?}: roots",
+            multilinear::whir_hash::WHIR_HASH_NAME
+        );
         assert_eq!(
             rkyv::to_bytes::<rkyv::rancor::Error>(&lean)
                 .unwrap()
                 .as_slice(),
             today_bytes.as_slice(),
             "{} ({}, {arm:?}): the kernels must prove today's bytes",
-            H::NAME,
+            multilinear::whir_hash::WHIR_HASH_NAME,
             if resident.is_some() {
                 "resident"
             } else {
@@ -414,10 +459,10 @@ fn the_memory_kernels_prove_todays_bytes() {
             tiled,
             "which stack the tile form takes at six"
         );
-        both_arms::<Blake3Whir>(&c, None, tiled);
+        both_arms(&c, None, tiled);
         let store = gpu::upload_columns(&multilinear::stacking::borrow(&c.columns))
             .expect("the card took the columns (needs a GPU)");
-        both_arms::<Blake3Whir>(&c, Some(&store), tiled);
+        both_arms(&c, Some(&store), tiled);
     }
     gpu::force_lean_rounds(None);
     gpu::force_fused_fold(None);

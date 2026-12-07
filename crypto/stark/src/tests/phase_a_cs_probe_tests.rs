@@ -15,11 +15,10 @@ use math::field::{
 use multilinear::{
     whir_chain::{ArgueFormat, ChainConfig},
     whir_commit::TreeDrop,
-    whir_hash::WhirHash,
 };
 
 use super::phase_b_overlap_tests::{
-    ARGUES, BEFORE_THE_OVERLAP, H, SIZES, config, digest, in_order, prove_block_with, verify,
+    ARGUES, BEFORE_THE_OVERLAP, SIZES, config, digest, in_order, prove_block_with, verify,
 };
 use crate::multilinear_block::{
     BlockCommitted, CsProbe, CsProbeMode, CsProbeStamp, CsProbeState, GroupStamps, LaneDefer,
@@ -57,7 +56,7 @@ fn commit_probed<'a>(
         handed += 1;
         groups.next()
     });
-    BlockCommitted::commit_groups_probed::<H, <H as WhirHash>::Sponge>(
+    BlockCommitted::commit_groups_probed::<multilinear::whir_hash::WhirSponge>(
         gated,
         config,
         TreeDrop::uniform(1),
@@ -76,7 +75,7 @@ fn prove_probed(
     argue: ArgueFormat,
     probe: CsProbe,
 ) -> crate::multilinear_block::BlockProved<Fp, Ext> {
-    let (proved, _) = prove_block_with::<H>(
+    let (proved, _) = prove_block_with(
         &config(argue),
         PhaseBOverlap::Off,
         &in_order(),

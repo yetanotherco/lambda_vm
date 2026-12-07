@@ -27,7 +27,6 @@ use crate::{
         FirstFold, GrindBits, GroupFold, LeafOrder, UnencodedSuccessor, WhirFolds,
     },
     whir_commit::{CodewordCommitment, Commitment, TreeDrop, verify_opening},
-    whir_hash::{Blake3Whir, WhirHash},
 };
 
 type FE = FieldElement<F>;
@@ -76,20 +75,15 @@ struct Opened {
     proof: StackedProof<F, Ext>,
 }
 
-fn sponge<H: WhirHash>() -> H::Sponge {
-    let mut t = H::sponge();
+fn sponge() -> crate::whir_hash::WhirSponge {
+    let mut t = crate::whir_hash::whir_sponge();
     t.append_bytes(b"coset");
     t
 }
 
 /// Commits the stack under `cfg`, retires its trees down to `drop` levels and
 /// revives them when `drop` is given, and opens it.
-fn open<H: WhirHash>(
-    heights: &[usize],
-    n_stack: usize,
-    cfg: &ChainConfig,
-    drop: Option<usize>,
-) -> Opened {
+fn open(heights: &[usize], n_stack: usize, cfg: &ChainConfig, drop: Option<usize>) -> Opened {
     let columns: Vec<Mle<F>> = heights
         .iter()
         .enumerate()
@@ -111,7 +105,7 @@ fn open<H: WhirHash>(
         .collect();
     let layout = StackedLayout::build(heights, n_stack).unwrap();
     let committed =
-        StackedCommitment::<F, H>::commit(layout.clone(), &borrow(&columns), None, cfg).unwrap();
+        StackedCommitment::<F>::commit(layout.clone(), &borrow(&columns), None, cfg).unwrap();
     let roots = committed.roots();
     let domain = committed.domain().clone();
     let stacked = match drop {
@@ -119,17 +113,17 @@ fn open<H: WhirHash>(
         Some(drop) => committed
             .retire(TreeDrop::uniform(drop), cfg)
             .unwrap()
-            .revive::<H, _>(&borrow(&columns), None, cfg)
+            .revive(&borrow(&columns), None, cfg)
             .unwrap(),
     };
-    let proof = prove::<F, Ext, _, H, _>(
+    let proof = prove::<F, Ext, _, _>(
         &stacked,
         &borrow(&columns),
         None,
         &Claimed::PerColumn(&points),
         &values,
         cfg,
-        &mut sponge::<H>(),
+        &mut sponge(),
     )
     .unwrap();
     Opened {
@@ -142,12 +136,8 @@ fn open<H: WhirHash>(
     }
 }
 
-fn check<H: WhirHash>(
-    o: &Opened,
-    proof: &StackedProof<F, Ext>,
-    cfg: &ChainConfig,
-) -> Result<(), Refusal> {
-    verify_traced::<F, Ext, _, H>(
+fn check(o: &Opened, proof: &StackedProof<F, Ext>, cfg: &ChainConfig) -> Result<(), Refusal> {
+    verify_traced::<F, Ext, _>(
         proof,
         &o.layout,
         &o.roots,
@@ -155,7 +145,7 @@ fn check<H: WhirHash>(
         &o.values,
         &o.domain,
         cfg,
-        &mut sponge::<H>(),
+        &mut sponge(),
     )
 }
 
@@ -215,21 +205,17 @@ fn the_coset_position_is_an_involution_that_keeps_an_index_past_the_tree() {
 /// `j`.
 #[test]
 fn a_coset_tree_holds_block_j_at_its_reversed_position() {
-    type H = Blake3Whir;
     let log_folding = 2;
     let codeword: Vec<FE> = (0..1u64 << 9).map(|i| FE::from(i * i + 17)).collect();
-    let natural = CodewordCommitment::<F, H>::from_codeword_on_host_in(
+    let natural = CodewordCommitment::<F>::from_codeword_on_host_in(
         codeword.clone(),
         log_folding,
         LeafOrder::Natural,
     )
     .unwrap();
-    let coset = CodewordCommitment::<F, H>::from_codeword_on_host_in(
-        codeword,
-        log_folding,
-        LeafOrder::Coset,
-    )
-    .unwrap();
+    let coset =
+        CodewordCommitment::<F>::from_codeword_on_host_in(codeword, log_folding, LeafOrder::Coset)
+            .unwrap();
     assert_ne!(natural.root(), coset.root(), "the order moves the root");
     assert_eq!(coset.leaves(), LeafOrder::Coset);
     let depth = coset.depth();
@@ -243,14 +229,14 @@ fn a_coset_tree_holds_block_j_at_its_reversed_position() {
             "the same block"
         );
         assert!(
-            verify_opening::<F, H>(&coset.root(), depth, at, &opened),
+            verify_opening::<F>(&coset.root(), depth, at, &opened),
             "block {j} at {at}"
         );
         assert!(
-            !verify_opening::<F, H>(&coset.root(), depth, j, &opened),
+            !verify_opening::<F>(&coset.root(), depth, j, &opened),
             "block {j} not at {j}"
         );
-        assert!(verify_opening::<F, H>(
+        assert!(verify_opening::<F>(
             &natural.root(),
             depth,
             j,
@@ -266,20 +252,20 @@ fn a_coset_tree_holds_block_j_at_its_reversed_position() {
 /// Over the 7-round BLAKE3 base's binary trees.
 #[test]
 fn a_coset_stack_verifies_whole_or_retired_under_blake3_std() {
-    a_coset_stack_verifies_whole_or_retired_under::<Blake3Whir>();
+    a_coset_stack_verifies_whole_or_retired_under();
 }
 
-fn a_coset_stack_verifies_whole_or_retired_under<H: WhirHash>() {
+fn a_coset_stack_verifies_whole_or_retired_under() {
     for (first, log_folding, n_stack) in SHAPES {
         for group in [GroupFold::PerPoly, GroupFold::Indexed] {
             for cap in [CapPolicy::Off, CapPolicy::Auto] {
                 let cfg = config(first, log_folding, group, LeafOrder::Coset, cap);
-                let whole = open::<H>(&heights(n_stack), n_stack, &cfg, None);
+                let whole = open(&heights(n_stack), n_stack, &cfg, None);
                 let label = format!("{first:?}/{log_folding}/{n_stack} {group:?} {cap:?}");
-                assert_eq!(check::<H>(&whole, &whole.proof, &cfg), Ok(()), "{label}");
+                assert_eq!(check(&whole, &whole.proof, &cfg), Ok(()), "{label}");
                 let want = format!("{:?}", whole.proof);
                 for drop in [1usize, 2, 3] {
-                    let retired = open::<H>(&heights(n_stack), n_stack, &cfg, Some(drop));
+                    let retired = open(&heights(n_stack), n_stack, &cfg, Some(drop));
                     assert_eq!(retired.roots, whole.roots, "{label} drop {drop}");
                     assert_eq!(format!("{:?}", retired.proof), want, "{label} drop {drop}");
                 }
@@ -301,10 +287,10 @@ fn a_coset_stack_verifies_whole_or_retired_under<H: WhirHash>() {
 /// Over the 7-round BLAKE3 base's binary trees.
 #[test]
 fn each_side_of_the_order_is_load_bearing_under_blake3_std() {
-    each_side_of_the_order_is_load_bearing_under::<Blake3Whir>();
+    each_side_of_the_order_is_load_bearing_under();
 }
 
-fn each_side_of_the_order_is_load_bearing_under<H: WhirHash>() {
+fn each_side_of_the_order_is_load_bearing_under() {
     for (first, log_folding, n_stack) in SHAPES.into_iter().take(2) {
         for group in [GroupFold::PerPoly, GroupFold::Indexed] {
             let coset = config(first, log_folding, group, LeafOrder::Coset, CapPolicy::Off);
@@ -316,19 +302,19 @@ fn each_side_of_the_order_is_load_bearing_under<H: WhirHash>() {
                 CapPolicy::Off,
             );
             let label = format!("{first:?}/{log_folding}/{n_stack} {group:?}");
-            let made_coset = open::<H>(&heights(n_stack), n_stack, &coset, None);
-            let r = check::<H>(&made_coset, &made_coset.proof, &natural);
+            let made_coset = open(&heights(n_stack), n_stack, &coset, None);
+            let r = check(&made_coset, &made_coset.proof, &natural);
             assert!(
                 refused_by_an_opening(&r),
                 "{label}: a natural verifier: {r:?}"
             );
-            let made_natural = open::<H>(&heights(n_stack), n_stack, &natural, None);
+            let made_natural = open(&heights(n_stack), n_stack, &natural, None);
             assert_eq!(
-                check::<H>(&made_natural, &made_natural.proof, &natural),
+                check(&made_natural, &made_natural.proof, &natural),
                 Ok(()),
                 "{label}"
             );
-            let r = check::<H>(&made_natural, &made_natural.proof, &coset);
+            let r = check(&made_natural, &made_natural.proof, &coset);
             assert!(
                 refused_by_an_opening(&r),
                 "{label}: a coset verifier: {r:?}"
@@ -341,10 +327,10 @@ fn each_side_of_the_order_is_load_bearing_under<H: WhirHash>() {
 /// Over the 7-round BLAKE3 base's binary trees.
 #[test]
 fn a_tampered_round0_sibling_is_refused_under_the_coset_order_blake3_std() {
-    a_tampered_round0_sibling_is_refused_under::<Blake3Whir>();
+    a_tampered_round0_sibling_is_refused_under();
 }
 
-fn a_tampered_round0_sibling_is_refused_under<H: WhirHash>() {
+fn a_tampered_round0_sibling_is_refused_under() {
     for (first, log_folding, n_stack) in SHAPES {
         let cfg = config(
             first,
@@ -353,14 +339,14 @@ fn a_tampered_round0_sibling_is_refused_under<H: WhirHash>() {
             LeafOrder::Coset,
             CapPolicy::Off,
         );
-        let honest = open::<H>(&heights(n_stack), n_stack, &cfg, None);
+        let honest = open(&heights(n_stack), n_stack, &cfg, None);
         let mut proof = honest.proof.clone();
         let opening = match &mut proof.polys[0].rounds[0].openings {
             crate::whir_chain::RoundOpenings::Base(round) => &mut round.current[1],
             other => panic!("a per-polynomial round 0 opens base blocks: {other:?}"),
         };
         opening.proof.merkle_path[0][7] ^= 1;
-        let r = check::<H>(&honest, &proof, &cfg);
+        let r = check(&honest, &proof, &cfg);
         assert!(refused_by_an_opening(&r), "{first:?}/{n_stack}: {r:?}");
     }
 }
@@ -383,8 +369,8 @@ fn a_blake3_grind_nonce_moved_is_refused_by_the_grind() {
         ood: 0,
         query: 10,
     };
-    let honest = open::<Blake3Whir>(&heights(11), 11, &cfg, None);
-    assert_eq!(check::<Blake3Whir>(&honest, &honest.proof, &cfg), Ok(()));
+    let honest = open(&heights(11), 11, &cfg, None);
+    assert_eq!(check(&honest, &honest.proof, &cfg), Ok(()));
     // Eight other nonces: each refused (a valid one moves the query draw, so
     // the openings refuse it), and the grind itself refuses all but a 2^-10
     // share — at least one of eight with probability 1 − 2^-80.
@@ -392,7 +378,7 @@ fn a_blake3_grind_nonce_moved_is_refused_by_the_grind() {
     for d in 1..=8u64 {
         let mut proof = honest.proof.clone();
         proof.polys[0].rounds[0].nonces.query ^= d;
-        let r = check::<Blake3Whir>(&honest, &proof, &cfg);
+        let r = check(&honest, &proof, &cfg);
         assert!(r.is_err(), "nonce ^ {d} accepted");
         if matches!(
             &r,
@@ -493,15 +479,14 @@ fn a_commitment_in_another_order_is_not_proved() {
     let f = column(11, 4);
     let z: Vec<EE> = (0..11).map(|i| EE::from(5 + 2 * i as u64)).collect();
     for (committed_under, proved_under) in [(&natural, &coset), (&coset, &natural)] {
-        let (commitment, domain) =
-            whir_chain::commit::<F, Blake3Whir>(&f, committed_under, true).unwrap();
-        let r = whir_chain::prove::<F, Ext, _, Blake3Whir>(
+        let (commitment, domain) = whir_chain::commit::<F>(&f, committed_under, true).unwrap();
+        let r = whir_chain::prove::<F, Ext, _>(
             &f,
             &z,
             &commitment,
             &domain,
             proved_under,
-            &mut sponge::<Blake3Whir>(),
+            &mut sponge(),
         );
         assert_eq!(
             r.err(),

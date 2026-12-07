@@ -20,7 +20,7 @@ use math::{
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-use crate::{Error, whir::Domain, whir_hash::WhirHash};
+use crate::{Error, whir::Domain};
 
 /// 32-byte commitments, matching the rest of the prover.
 ///
@@ -28,8 +28,8 @@ use crate::{Error, whir::Domain, whir_hash::WhirHash};
 /// and above this one keeps its layout, its rkyv derives and its serialized
 /// length.
 pub type Commitment = [u8; 32];
-type Backend<F, H> = <H as WhirHash>::Backend<F>;
-type Tree<F, H> = MerkleTree<Backend<F, H>>;
+type Backend<F> = crate::whir_hash::WhirBackend<F>;
+type Tree<F> = MerkleTree<Backend<F>>;
 
 /// A fault injected on the thread committing one prepared stack.
 #[cfg(feature = "test-cuda-faults")]
@@ -98,11 +98,11 @@ impl LeafOrder {
 }
 
 /// A committed codeword and the tree needed to open it.
-pub struct CodewordCommitment<F: IsField + 'static, H: WhirHash>
+pub struct CodewordCommitment<F: IsField + 'static>
 where
     FieldElement<F>: AsBytes + Sync + Send,
 {
-    tree: Tree<F, H>,
+    tree: Tree<F>,
     codeword: Codeword<F>,
     log_folding: usize,
     log_domain_size: usize,
@@ -117,7 +117,7 @@ where
     /// The run's other round-0 codewords when the tree is JOINT
     /// (`whir_chain::Round0Trees::One`): leaf `j` hashes this codeword's block
     /// `j` and theirs, end to end, under the joint tag
-    /// ([`WhirHash::joint_leaf`]). Empty on every other commitment.
+    /// ([`crate::whir_hash::joint_leaf`]). Empty on every other commitment.
     others: Vec<Codeword<F>>,
     /// A joint tree the card built over every codeword: no single codeword's
     /// tree, so its node buffer is held here until the commitment is retired
@@ -302,23 +302,23 @@ impl RetiredCommitment {
     /// codeword. A wrong one is caught when a path is read: its leaves then do
     /// not hash to the kept node ([`Error::RecomputedCodewordMismatch`]), so no
     /// path of a codeword the root does not bind can leave.
-    pub fn revive<F: IsField + 'static, H: WhirHash>(
+    pub fn revive<F: IsField + 'static>(
         self,
         codeword: Codeword<F>,
-    ) -> Result<CodewordCommitment<F, H>, Error>
+    ) -> Result<CodewordCommitment<F>, Error>
     where
         FieldElement<F>: AsBytes + Sync + Send,
     {
-        self.revive_joint::<F, H>(vec![codeword])
+        self.revive_joint::<F>(vec![codeword])
     }
 
     /// [`Self::revive`] of a joint tree: `codewords` the run's, in slot order,
     /// one a block of a leaf. A wrong count is refused here; a wrong codeword
     /// when a path is read, as for one.
-    pub fn revive_joint<F: IsField + 'static, H: WhirHash>(
+    pub fn revive_joint<F: IsField + 'static>(
         self,
         codewords: Vec<Codeword<F>>,
-    ) -> Result<CodewordCommitment<F, H>, Error>
+    ) -> Result<CodewordCommitment<F>, Error>
     where
         FieldElement<F>: AsBytes + Sync + Send,
     {
@@ -343,7 +343,7 @@ impl RetiredCommitment {
             got: 0,
         })?;
         Ok(CodewordCommitment {
-            tree: Tree::<F, H>::from_root(self.root),
+            tree: Tree::<F>::from_root(self.root),
             codeword,
             log_folding: self.log_folding,
             log_domain_size: self.log_domain_size,
@@ -520,7 +520,7 @@ pub fn leaf_and_slot(position: usize, num_leaves: usize) -> (usize, usize) {
     (position % num_leaves, position / num_leaves)
 }
 
-impl<F: IsField + 'static, H: WhirHash> std::fmt::Debug for CodewordCommitment<F, H>
+impl<F: IsField + 'static> std::fmt::Debug for CodewordCommitment<F>
 where
     FieldElement<F>: AsBytes + Sync + Send,
 {
@@ -534,7 +534,7 @@ where
     }
 }
 
-impl<F: IsField + 'static, H: WhirHash> CodewordCommitment<F, H>
+impl<F: IsField + 'static> CodewordCommitment<F>
 where
     FieldElement<F>: AsBytes + Sync + Send,
 {
@@ -562,8 +562,8 @@ where
             });
         }
 
-        if let Some(nodes) = crate::gpu::commit_tree_ext3(&codeword, log_folding, H::DEVICE) {
-            let tree = Tree::<F, H>::from_precomputed_nodes(nodes).ok_or(Error::EmptyPolynomial)?;
+        if let Some(nodes) = crate::gpu::commit_tree_ext3(&codeword, log_folding) {
+            let tree = Tree::<F>::from_precomputed_nodes(nodes).ok_or(Error::EmptyPolynomial)?;
             return Ok(Self {
                 tree,
                 codeword: Codeword::Host(codeword),
@@ -612,7 +612,7 @@ where
         let hash_leaf = |buffer: &mut Vec<FieldElement<F>>, j: usize| {
             buffer.clear();
             buffer.extend((0..block).map(|t| codeword[j + t * num_leaves].clone()));
-            Backend::<F, H>::hash_data(buffer)
+            Backend::<F>::hash_data(buffer)
         };
         #[cfg(feature = "parallel")]
         let hashed: Vec<_> = (0..num_leaves)
@@ -633,7 +633,7 @@ where
                 .map(|p| hashed[leaves.position(p, depth)])
                 .collect(),
         };
-        let tree = Tree::<F, H>::build_from_hashed_leaves(hashed).ok_or(Error::EmptyPolynomial)?;
+        let tree = Tree::<F>::build_from_hashed_leaves(hashed).ok_or(Error::EmptyPolynomial)?;
         Ok(Self {
             tree,
             codeword: Codeword::Host(codeword),
@@ -665,7 +665,7 @@ where
                 n_stack: log_domain_size,
             });
         }
-        let tree = Tree::<F, H>::from_precomputed_nodes(nodes).ok_or(Error::EmptyPolynomial)?;
+        let tree = Tree::<F>::from_precomputed_nodes(nodes).ok_or(Error::EmptyPolynomial)?;
         Ok(Self {
             tree,
             codeword: Codeword::Host(codeword),
@@ -717,7 +717,7 @@ where
             });
         }
         Ok(Self {
-            tree: Tree::<F, H>::from_root(root),
+            tree: Tree::<F>::from_root(root),
             codeword: Codeword::Device(codeword),
             log_folding,
             log_domain_size,
@@ -729,7 +729,7 @@ where
     }
 
     /// Build a joint round-0 tree. Leaf `j` hashes each codeword's block `j` in
-    /// slot order using [`WhirHash::joint_leaf`] and the requested leaf order.
+    /// slot order using [`crate::whir_hash::joint_leaf`] and the requested leaf order.
     /// Use [`Self::from_codeword_on_host_in`] for one codeword.
     pub fn from_codewords_on_host_joint(
         codewords: Vec<Vec<FieldElement<F>>>,
@@ -774,10 +774,12 @@ where
             #[cfg(test)]
             match fault {
                 joint_tag_fault::Fault::None => {}
-                joint_tag_fault::Fault::Plain => return Some(Backend::<F, H>::hash_data(buffer)),
-                joint_tag_fault::Fault::OtherCount => return H::joint_leaf(buffer, blocks + 1),
+                joint_tag_fault::Fault::Plain => return Some(Backend::<F>::hash_data(buffer)),
+                joint_tag_fault::Fault::OtherCount => {
+                    return crate::whir_hash::joint_leaf(buffer, blocks + 1);
+                }
             }
-            H::joint_leaf(buffer, blocks)
+            crate::whir_hash::joint_leaf(buffer, blocks)
         };
         #[cfg(feature = "parallel")]
         let hashed: Option<Vec<Commitment>> = (0..num_leaves)
@@ -791,7 +793,6 @@ where
         };
         let hashed = hashed.ok_or(Error::JointTreeUnsupported {
             group: crate::whir_chain::GroupFold::Indexed,
-            hash: H::NAME,
         })?;
         let depth = log_domain_size - log_folding;
         let hashed = match leaves {
@@ -800,7 +801,7 @@ where
                 .map(|p| hashed[leaves.position(p, depth)])
                 .collect(),
         };
-        let tree = Tree::<F, H>::build_from_hashed_leaves(hashed).ok_or(Error::EmptyPolynomial)?;
+        let tree = Tree::<F>::build_from_hashed_leaves(hashed).ok_or(Error::EmptyPolynomial)?;
         Ok(Self {
             tree,
             codeword: Codeword::Host(first),
@@ -847,7 +848,7 @@ where
             });
         }
         Ok(Self {
-            tree: Tree::<F, H>::from_root(root),
+            tree: Tree::<F>::from_root(root),
             codeword: Codeword::Device(first),
             log_folding,
             log_domain_size,
@@ -888,7 +889,7 @@ where
             });
         }
         Ok(Self {
-            tree: Tree::<F, H>::from_root(root),
+            tree: Tree::<F>::from_root(root),
             codeword: Codeword::Streamed { elements },
             log_folding,
             log_domain_size,
@@ -916,11 +917,10 @@ where
     /// over a joint tree's blocks end to end.
     fn leaf_hash(&self, values: &Vec<FieldElement<F>>) -> Result<Commitment, Error> {
         if self.others.is_empty() {
-            return Ok(Backend::<F, H>::hash_data(values));
+            return Ok(Backend::<F>::hash_data(values));
         }
-        H::joint_leaf(values, self.blocks()).ok_or(Error::JointTreeUnsupported {
+        crate::whir_hash::joint_leaf(values, self.blocks()).ok_or(Error::JointTreeUnsupported {
             group: crate::whir_chain::GroupFold::Indexed,
-            hash: H::NAME,
         })
     }
 
@@ -1016,7 +1016,7 @@ where
                 })?,
             Codeword::Device(device) => {
                 device
-                    .top_nodes(self.log_folding, keep, H::DEVICE)
+                    .top_nodes(self.log_folding, keep)
                     .ok_or(Error::DeviceFailed {
                         stage: "retiring a commitment",
                     })?
@@ -1158,7 +1158,6 @@ where
             self.log_folding,
             &blocks,
             dropped,
-            H::DEVICE,
             self.leaves,
         )?;
         let leaves = (blocks.len() << block_bits).next_power_of_two().max(2);
@@ -1216,7 +1215,6 @@ where
             self.log_folding,
             block_bits,
             &wanted,
-            H::DEVICE,
         ) {
             TOP_PATH_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             TOP_LEAVES_REHASHED.fetch_add(
@@ -1339,8 +1337,7 @@ where
         let mut blocks: Vec<usize> = indices.iter().map(|index| index >> block_bits).collect();
         blocks.sort_unstable();
         blocks.dedup();
-        let nodes =
-            device.block_subtrees(self.log_folding, &blocks, dropped, H::DEVICE, self.leaves)?;
+        let nodes = device.block_subtrees(self.log_folding, &blocks, dropped, self.leaves)?;
         let leaves = (blocks.len() << block_bits).next_power_of_two().max(2);
         if nodes.len() != 2 * leaves - 1 {
             // The card answered, wrongly: an error, not a card that declined.
@@ -1437,10 +1434,9 @@ where
             .iter()
             .map(|&index| self.leaves.position(index, depth))
             .collect();
-        if let Some(opened) =
-            source
-                .source
-                .openings::<F>(self.log_folding, block_bits, &wanted, H::DEVICE)
+        if let Some(opened) = source
+            .source
+            .openings::<F>(self.log_folding, block_bits, &wanted)
         {
             TOP_PATH_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             TOP_LEAVES_REHASHED.fetch_add(
@@ -1542,24 +1538,24 @@ where
         // blocks are re-hashed in parallel; the subtrees stay in block order
         // and the first block (in that order) whose root is not the kept node
         // is the one refused, as a serial walk would.
-        let rehash = |k: usize| -> Result<Tree<F, H>, Error> {
+        let rehash = |k: usize| -> Result<Tree<F>, Error> {
             let block = blocks[k];
             let hashed: Vec<Commitment> = values[k * span..(k + 1) * span]
                 .iter()
                 .map(|values| self.leaf_hash(values))
                 .collect::<Result<_, _>>()?;
             let subtree =
-                Tree::<F, H>::build_from_hashed_leaves(hashed).ok_or(Error::EmptyPolynomial)?;
+                Tree::<F>::build_from_hashed_leaves(hashed).ok_or(Error::EmptyPolynomial)?;
             if top.nodes.get(frontier + block) != Some(&subtree.root) {
                 return Err(Error::RecomputedCodewordMismatch { block });
             }
             Ok(subtree)
         };
         #[cfg(feature = "parallel")]
-        let rehashed: Vec<Result<Tree<F, H>, Error>> =
+        let rehashed: Vec<Result<Tree<F>, Error>> =
             (0..blocks.len()).into_par_iter().map(rehash).collect();
         #[cfg(not(feature = "parallel"))]
-        let rehashed: Vec<Result<Tree<F, H>, Error>> = (0..blocks.len()).map(rehash).collect();
+        let rehashed: Vec<Result<Tree<F>, Error>> = (0..blocks.len()).map(rehash).collect();
         let subtrees = rehashed.into_iter().collect::<Result<Vec<_>, _>>()?;
         TOP_REHASH_NANOS.fetch_add(
             rehashing.elapsed().as_nanos() as u64,
@@ -1777,7 +1773,7 @@ where
                 // device: the paths are read there — from the kept tree, or a
                 // tree rebuilt — because that is where the codeword is.
                 Ok(device
-                    .paths(self.log_folding, indices, H::DEVICE)
+                    .paths(self.log_folding, indices)
                     .ok_or(Error::DeviceFailed {
                         stage: "opening paths",
                     })?
@@ -1889,7 +1885,7 @@ where
                     // ONE rebuild: the cap comes from the tree the paths are
                     // gathered from.
                     let (paths, cap) = device
-                        .paths_and_cap(self.log_folding, indices, cap_height, H::DEVICE)
+                        .paths_and_cap(self.log_folding, indices, cap_height)
                         .ok_or(Error::DeviceFailed {
                             stage: "opening paths and cap",
                         })?;
@@ -1982,19 +1978,14 @@ where
     }
 }
 
-/// Checks an opening against a root, under `H`'s hash.
-///
-/// `H` is explicit at every call site rather than defaulted, because a free
-/// function's type parameter cannot carry a default and — more to the point —
-/// because "which hash authenticated this path" is the whole content of the
-/// call. A verifier reading a proof under the wrong `H` gets `false` here, not
-/// a different-but-plausible answer.
+/// Checks an opening against a root, under the WHIR hash
+/// ([`crate::whir_hash`]).
 ///
 /// `depth` is the tree's depth (`log2` of its leaf count), a verifier
 /// constant: the path must be exactly that long and `index < 2^depth`. A path
 /// of any other length is refused before it is folded, so a leaf hash can
 /// never be compared with an internal node.
-pub fn verify_opening<F, H>(
+pub fn verify_opening<F>(
     root: &Commitment,
     depth: usize,
     index: usize,
@@ -2002,10 +1993,9 @@ pub fn verify_opening<F, H>(
 ) -> bool
 where
     F: IsField + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
 {
-    verify_opening_capped::<F, H>(
+    verify_opening_capped::<F>(
         &CappedRoot::uncapped(root, depth),
         index,
         opening,
@@ -2021,7 +2011,7 @@ where
 /// `depth − c` long and fold `hash(values)` at `index` onto
 /// `cap[index >> (depth − c)]`. At `c = 0` the cap is the root, and this is
 /// [`verify_opening`].
-pub fn verify_opening_capped<F, H>(
+pub fn verify_opening_capped<F>(
     check: &CappedRoot<'_, Commitment>,
     index: usize,
     opening: &CosetOpening<F>,
@@ -2029,16 +2019,16 @@ pub fn verify_opening_capped<F, H>(
 ) -> bool
 where
     F: IsField + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
 {
-    check.verify::<Backend<F, H>>(siblings, index, Backend::<F, H>::hash_data(&opening.values))
+    check.verify::<Backend<F>>(siblings, index, Backend::<F>::hash_data(&opening.values))
 }
 
 /// [`verify_opening_capped`] of a JOINT tree's opening: its values are
-/// `blocks` coset blocks end to end, hashed under `H`'s joint leaf
-/// ([`WhirHash::joint_leaf`]). `false` under a hash with no joint leaf.
-pub fn verify_joint_opening_capped<F, H>(
+/// `blocks` coset blocks end to end, hashed under the joint leaf
+/// ([`crate::whir_hash::joint_leaf`]). `false` when the values do not split
+/// into `blocks` equal blocks.
+pub fn verify_joint_opening_capped<F>(
     check: &CappedRoot<'_, Commitment>,
     index: usize,
     opening: &CosetOpening<F>,
@@ -2047,11 +2037,10 @@ pub fn verify_joint_opening_capped<F, H>(
 ) -> bool
 where
     F: IsField + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
 {
-    match H::joint_leaf(&opening.values, blocks) {
-        Some(leaf) => check.verify::<Backend<F, H>>(siblings, index, leaf),
+    match crate::whir_hash::joint_leaf(&opening.values, blocks) {
+        Some(leaf) => check.verify::<Backend<F>>(siblings, index, leaf),
         None => false,
     }
 }
@@ -2187,7 +2176,6 @@ mod tests {
     use crate::{
         mle::Mle,
         whir::{encode, fold_codeword_k, monomial_coefficients},
-        whir_hash::Blake3Whir,
     };
 
     type FE = FieldElement<F>;
@@ -2216,9 +2204,8 @@ mod tests {
     /// its paths and its retire are errors too).
     #[test]
     fn a_streamed_joint_commitment_gives_no_values() {
-        type B3 = crate::whir_hash::Blake3Whir;
-        let commitment = CodewordCommitment::<F, B3> {
-            tree: Tree::<F, B3>::from_root([7u8; 32]),
+        let commitment = CodewordCommitment::<F> {
+            tree: Tree::<F>::from_root([7u8; 32]),
             codeword: Codeword::Streamed { elements: 1 << 8 },
             log_folding: 4,
             log_domain_size: 8,
@@ -2278,18 +2265,18 @@ mod tests {
     #[test]
     fn a_shallow_tree_drops_down_to_its_cap_and_keeps_its_paths() {
         let (cw, _) = pseudo_codeword(6, 2, 11);
-        let kept = CodewordCommitment::<F, Blake3Whir>::new(&cw, 2).unwrap();
+        let kept = CodewordCommitment::<F>::new(&cw, 2).unwrap();
         assert_eq!(kept.depth(), 6);
         let indices = [0usize, 5, 17, 63];
         let want: Vec<_> = indices.iter().map(|&i| kept.paths(&[i]).unwrap()).collect();
         let cap = crypto::merkle_tree::cap::CapPolicy::Auto;
-        let retired = CodewordCommitment::<F, Blake3Whir>::new(&cw, 2)
+        let retired = CodewordCommitment::<F>::new(&cw, 2)
             .unwrap()
             .retire(TreeDrop::uniform(8), cap)
             .unwrap();
         assert_eq!(retired.dropped(), 6 - cap.height(usize::MAX, 6));
         assert_eq!(retired.dropped(), 3);
-        let revived = retired.revive::<F, Blake3Whir>(Codeword::Host(cw)).unwrap();
+        let revived = retired.revive::<F>(Codeword::Host(cw)).unwrap();
         let got: Vec<_> = indices
             .iter()
             .map(|&i| revived.paths(&[i]).unwrap())
@@ -2305,7 +2292,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn the_card_rehashes_a_retired_trees_blocks_to_the_host_paths() {
-        fn check<H: WhirHash>() {
+        fn check() {
             use crate::stacked_eval::StackedCommitment;
             use crate::stacking::StackedLayout;
             let config = crate::whir_chain::ChainConfig {
@@ -2329,8 +2316,7 @@ mod tests {
             let layout = StackedLayout::build(&[num_vars; 3], num_vars).unwrap();
             let borrowed = crate::stacking::borrow(&columns);
             let mut kept =
-                StackedCommitment::<F, H>::commit(layout.clone(), &borrowed, None, &config)
-                    .unwrap();
+                StackedCommitment::<F>::commit(layout.clone(), &borrowed, None, &config).unwrap();
             let indices: Vec<usize> = (0..40usize)
                 .map(|q| (q * 2_654_435_761) % (1 << 14))
                 .collect();
@@ -2341,11 +2327,11 @@ mod tests {
                 .collect();
             for d in [4usize, 6, 8] {
                 let retired =
-                    StackedCommitment::<F, H>::commit(layout.clone(), &borrowed, None, &config)
+                    StackedCommitment::<F>::commit(layout.clone(), &borrowed, None, &config)
                         .unwrap()
                         .retire(TreeDrop::uniform(d), &config)
                         .unwrap();
-                let mut revived = retired.revive::<H, _>(&borrowed, None, &config).unwrap();
+                let mut revived = retired.revive(&borrowed, None, &config).unwrap();
                 for (c, want) in revived.commitments_mut().iter_mut().zip(&want) {
                     assert!(
                         matches!(c.codeword, Codeword::Device(_)),
@@ -2383,7 +2369,7 @@ mod tests {
                 }
             }
         }
-        check::<Blake3Whir>();
+        check();
     }
 
     #[test]
@@ -2397,7 +2383,7 @@ mod tests {
     #[test]
     fn leaves_cover_the_codeword_exactly_once() {
         let (cw, _) = pseudo_codeword(3, 2, 1);
-        let commitment = CodewordCommitment::<F, Blake3Whir>::new(&cw, 2).unwrap();
+        let commitment = CodewordCommitment::<F>::new(&cw, 2).unwrap();
         assert_eq!(commitment.num_leaves(), cw.len() / 4);
 
         let mut seen = vec![0usize; cw.len()];
@@ -2412,14 +2398,14 @@ mod tests {
     #[test]
     fn an_opening_verifies_against_the_root() {
         let (cw, _) = pseudo_codeword(3, 2, 7);
-        let commitment = CodewordCommitment::<F, Blake3Whir>::new(&cw, 1).unwrap();
+        let commitment = CodewordCommitment::<F>::new(&cw, 1).unwrap();
         let root = commitment.root();
 
         for j in 0..commitment.num_leaves() {
             let opening = commitment.open(j).unwrap();
             assert_eq!(opening.values.len(), 2);
             assert!(
-                verify_opening::<F, Blake3Whir>(&root, commitment.depth(), j, &opening),
+                verify_opening::<F>(&root, commitment.depth(), j, &opening),
                 "leaf {j}"
             );
         }
@@ -2428,37 +2414,27 @@ mod tests {
     #[test]
     fn a_tampered_opening_is_rejected() {
         let (cw, _) = pseudo_codeword(3, 2, 9);
-        let commitment = CodewordCommitment::<F, Blake3Whir>::new(&cw, 1).unwrap();
+        let commitment = CodewordCommitment::<F>::new(&cw, 1).unwrap();
         let root = commitment.root();
 
         let mut opening = commitment.open(2).unwrap();
         opening.values[0] += FE::one();
-        assert!(!verify_opening::<F, Blake3Whir>(
-            &root,
-            commitment.depth(),
-            2,
-            &opening
-        ));
+        assert!(!verify_opening::<F>(&root, commitment.depth(), 2, &opening));
     }
 
     #[test]
     fn an_opening_does_not_verify_at_another_index() {
         let (cw, _) = pseudo_codeword(3, 2, 11);
-        let commitment = CodewordCommitment::<F, Blake3Whir>::new(&cw, 1).unwrap();
+        let commitment = CodewordCommitment::<F>::new(&cw, 1).unwrap();
         let root = commitment.root();
         let opening = commitment.open(2).unwrap();
-        assert!(!verify_opening::<F, Blake3Whir>(
-            &root,
-            commitment.depth(),
-            3,
-            &opening
-        ));
+        assert!(!verify_opening::<F>(&root, commitment.depth(), 3, &opening));
     }
 
     #[test]
     fn a_query_beyond_the_leaves_is_an_error() {
         let (cw, _) = pseudo_codeword(2, 1, 3);
-        let commitment = CodewordCommitment::<F, Blake3Whir>::new(&cw, 1).unwrap();
+        let commitment = CodewordCommitment::<F>::new(&cw, 1).unwrap();
         let out = commitment.num_leaves();
         assert!(matches!(
             commitment.open(out).unwrap_err(),
@@ -2476,7 +2452,7 @@ mod tests {
             let alphas: Vec<FE> = (0..k).map(|i| FE::from(13 + i as u64)).collect();
 
             let (folded, _) = fold_codeword_k(&cw, &domain, &alphas).unwrap();
-            let commitment = CodewordCommitment::<F, Blake3Whir>::new(&cw, k).unwrap();
+            let commitment = CodewordCommitment::<F>::new(&cw, k).unwrap();
 
             for (j, expected) in folded.iter().enumerate() {
                 let opening = commitment.open(j).unwrap();
@@ -2499,7 +2475,7 @@ mod tests {
     #[test]
     fn folding_by_zero_returns_the_single_value() {
         let (cw, domain) = pseudo_codeword(3, 2, 5);
-        let commitment = CodewordCommitment::<F, Blake3Whir>::new(&cw, 0).unwrap();
+        let commitment = CodewordCommitment::<F>::new(&cw, 0).unwrap();
         assert_eq!(commitment.num_leaves(), cw.len());
         let opening = commitment.open(6).unwrap();
         assert_eq!(fold_coset(&opening.values, &domain, 6, &[]).unwrap(), cw[6]);
@@ -2509,7 +2485,7 @@ mod tests {
     fn a_codeword_that_is_not_a_power_of_two_is_rejected() {
         let values = vec![FE::one(); 6];
         assert!(matches!(
-            CodewordCommitment::<F, Blake3Whir>::new(&values, 1).unwrap_err(),
+            CodewordCommitment::<F>::new(&values, 1).unwrap_err(),
             Error::NotPowerOfTwo(6)
         ));
     }
@@ -2528,7 +2504,7 @@ mod tests {
     #[test]
     fn a_position_resolves_to_the_value_it_holds() {
         let (cw, _) = pseudo_codeword(3, 2, 21);
-        let commitment = CodewordCommitment::<F, Blake3Whir>::new(&cw, 2).unwrap();
+        let commitment = CodewordCommitment::<F>::new(&cw, 2).unwrap();
         let num_leaves = commitment.num_leaves();
 
         for (position, value) in cw.iter().enumerate() {

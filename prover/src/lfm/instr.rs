@@ -55,7 +55,7 @@ pub enum B3lBlock {
     Lanes([Addr; layout::b3l::LANE_WORDS]),
     /// Two words of four field elements: eight felts in order, each its
     /// canonical value's eight BIG-endian bytes — what the block format's
-    /// leaves hash (`Blake3Whir`, `blake3_joint`).
+    /// leaves hash (`whir_hash`, `blake3_joint`).
     Felts([Addr; layout::b3l::FELT_WORDS]),
 }
 

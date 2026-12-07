@@ -22,12 +22,11 @@ use multilinear::whir_chain::{
     CapPolicy, ChainConfig, ChainFormat, GrindBits, RoundOpenings, commit, prove, verify,
 };
 use multilinear::whir_commit::CodewordCommitment;
-use multilinear::whir_hash::{Blake3Whir, WhirHash};
 
 type FE = FieldElement<F>;
 type EE = FieldElement<Ext>;
 
-fn run<H: WhirHash>(cap: CapPolicy) {
+fn run(cap: CapPolicy) {
     // 2^16 evaluations at blowup 4: a 2^18 codeword, above the device commit
     // threshold, so the chain's first tree lives on the card.
     let num_vars = 16;
@@ -49,14 +48,14 @@ fn run<H: WhirHash>(cap: CapPolicy) {
     .unwrap();
     let z: Vec<EE> = (0..num_vars).map(|i| EE::from(301 + i as u64)).collect();
     let y = f.evaluate_in(&z).unwrap();
-    let tag = format!("{} cap={cap}", H::NAME);
+    let tag = format!("{} cap={cap}", multilinear::whir_hash::WHIR_HASH_NAME);
 
-    let (device, domain) = commit::<F, H>(&f, &cfg, true).unwrap();
+    let (device, domain) = commit::<F>(&f, &cfg, true).unwrap();
     assert!(
         device.codeword().device().is_some(),
         "{tag}: the commit must have stayed on the card, or this compares the host with itself"
     );
-    let device_proof = prove::<F, Ext, _, H>(
+    let device_proof = prove::<F, Ext, _>(
         &f,
         &z,
         &device,
@@ -67,13 +66,13 @@ fn run<H: WhirHash>(cap: CapPolicy) {
     .unwrap();
 
     let host_domain = Domain::<F>::new(num_vars + cfg.log_blowup).unwrap();
-    let host = CodewordCommitment::<F, H>::from_codeword_on_host(
+    let host = CodewordCommitment::<F>::from_codeword_on_host(
         encode::<F, F>(&lift_coefficients(&f), &host_domain).unwrap(),
         cfg.schedule(num_vars)[0],
     )
     .unwrap();
     assert_eq!(host.root(), device.root(), "{tag}: roots");
-    let host_proof = prove::<F, Ext, _, H>(
+    let host_proof = prove::<F, Ext, _>(
         &f,
         &z,
         &host,
@@ -105,7 +104,7 @@ fn run<H: WhirHash>(cap: CapPolicy) {
         panic!("{tag}: round 0 opens base blocks");
     }
 
-    verify::<F, Ext, _, H>(
+    verify::<F, Ext, _>(
         &device_proof,
         &device.root(),
         &z,
@@ -120,6 +119,6 @@ fn run<H: WhirHash>(cap: CapPolicy) {
 #[test]
 fn the_device_chain_proves_the_host_chains_bytes_under_the_cap() {
     for cap in [CapPolicy::Off, CapPolicy::Auto, CapPolicy::Fixed(5)] {
-        run::<Blake3Whir>(cap);
+        run(cap);
     }
 }

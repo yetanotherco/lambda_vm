@@ -2,9 +2,7 @@
 
 use super::stages::Clock;
 use super::*;
-use crate::hash_pin::BlockWhirHash;
 use crate::tables::types::VmTable;
-use multilinear::whir_hash::WhirHash;
 use stark::multilinear_block::Narrowing;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
@@ -1650,7 +1648,7 @@ pub(in crate::block_whir) fn owner_groups() -> bool {
     math::env_word::switch_or("LAMBDA_VM_CLUSTER_OWNER_GROUPS", true)
 }
 
-pub(in crate::block_whir) fn commit_many<'a, H: multilinear::whir_hash::WhirHash>(
+pub(in crate::block_whir) fn commit_many<'a>(
     groups: impl Iterator<Item = Result<(usize, CommitAssignment<'a>), Error>>,
     config: &ChainConfig,
     options: &BlockOptions,
@@ -1679,7 +1677,7 @@ pub(in crate::block_whir) fn commit_many<'a, H: multilinear::whir_hash::WhirHash
             }
         })
         .fuse();
-    let committed = BlockCommitted::commit_replica_groups::<H, H::Sponge>(
+    let committed = BlockCommitted::commit_replica_groups::<multilinear::whir_hash::WhirSponge>(
         groups,
         config,
         options.drop_levels,
@@ -1719,7 +1717,7 @@ pub(in crate::block_whir) fn commit_many<'a, H: multilinear::whir_hash::WhirHash
     Ok(committed)
 }
 
-pub(in crate::block_whir) fn commit<'a, H: multilinear::whir_hash::WhirHash>(
+pub(in crate::block_whir) fn commit<'a>(
     group: CommitAssignment<'a>,
     global_index: usize,
     config: &multilinear::whir_chain::ChainConfig,
@@ -1740,7 +1738,7 @@ pub(in crate::block_whir) fn commit<'a, H: multilinear::whir_hash::WhirHash>(
         Narrowing::Card { .. } if !cfg!(feature = "cuda") => Narrowing::Host,
         narrow => narrow,
     };
-    BlockCommitted::commit_replica_group::<H, H::Sponge>(
+    BlockCommitted::commit_replica_group::<multilinear::whir_hash::WhirSponge>(
         global_index,
         tables,
         config,
@@ -1915,7 +1913,7 @@ pub(in crate::block_whir) fn prove_local(
             let group = pending[id][k]
                 .take()
                 .ok_or_else(|| invalid("duplicate group index"))?;
-            parts.push(Some(commit::<BlockWhirHash>(
+            parts.push(Some(commit(
                 group,
                 labels[index],
                 &frame.config,
@@ -1926,7 +1924,7 @@ pub(in crate::block_whir) fn prove_local(
         clock.mark("final-commits-done");
         let mut block = BlockCommitted::assemble_replica_groups(parts)
             .map_err(|e| invalid(&format!("{e:?}")))?;
-        let prepared = commit_groups_on_host::<BlockWhirHash>(
+        let prepared = commit_groups_on_host(
             group_stacks(
                 prepared_tables(&frame.airs, &frame.page_configs, format)?,
                 &laid.groups,
@@ -1954,7 +1952,7 @@ pub(in crate::block_whir) fn prove_local(
         stamps.phase_a = start.elapsed().as_secs_f64();
         stamps.tables = laid.shapes.len();
         let started = Instant::now();
-        let mut transcript = BlockWhirHash::sponge();
+        let mut transcript = multilinear::whir_hash::whir_sponge();
         if let Some(workers) = workers {
             let refs = frame.airs.air_refs();
             let fixed = cluster_preprocessed(&laid.groups, |i| refs.get(i).copied())?;
@@ -1974,7 +1972,7 @@ pub(in crate::block_whir) fn prove_local(
         });
         let order: Vec<_> = (0..laid.groups.len()).collect();
         let (proof, argues, prepared, groups, commit_ood, local) =
-            multilinear_block::block_prove_in_order::<_, _, _, BlockWhirHash>(
+            multilinear_block::block_prove_in_order::<_, _, _>(
                 block,
                 &frame.config,
                 &mut transcript,

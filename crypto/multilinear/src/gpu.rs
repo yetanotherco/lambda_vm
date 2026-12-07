@@ -3366,7 +3366,6 @@ where
 pub(crate) fn commit_tree_ext3<F>(
     codeword: &[math::field::element::FieldElement<F>],
     log_folding: usize,
-    hash: crate::whir_hash::DeviceHashKey,
 ) -> Option<Vec<[u8; 32]>>
 where
     F: math::field::traits::IsField + 'static,
@@ -3387,8 +3386,11 @@ where
     // SAFETY: `F == Ext3`, three transparent `u64` limbs per element.
     let raw =
         unsafe { core::slice::from_raw_parts(codeword.as_ptr() as *const u64, codeword.len() * 3) };
-    let nodes = match math_cuda::whir::commit_codeword_ext3(raw, log_folding, hash.into_math_cuda())
-    {
+    let nodes = match math_cuda::whir::commit_codeword_ext3(
+        raw,
+        log_folding,
+        math_cuda::DeviceHash::Blake3,
+    ) {
         Ok(nodes) => nodes,
         Err(err) => {
             note_tree_commit_error(codeword.len().trailing_zeros(), log_folding, &err);
@@ -3404,7 +3406,6 @@ where
 pub(crate) fn commit_tree_ext3<F>(
     _codeword: &[math::field::element::FieldElement<F>],
     _log_folding: usize,
-    _hash: crate::whir_hash::DeviceHashKey,
 ) -> Option<Vec<[u8; 32]>>
 where
     F: math::field::traits::IsField + 'static,
@@ -8856,7 +8857,6 @@ impl CosetSource {
         log_folding: usize,
         kept: usize,
         leaves: &[usize],
-        hash: crate::whir_hash::DeviceHashKey,
     ) -> Option<SourceOpenings<F>>
     where
         F: math::field::traits::IsField + 'static,
@@ -8877,7 +8877,7 @@ impl CosetSource {
             &self.0,
             &plan,
             &raw,
-            hash.into_math_cuda(),
+            math_cuda::DeviceHash::Blake3,
             in_place,
         )
         .ok()?;
@@ -9172,7 +9172,6 @@ impl CosetSource {
         _log_folding: usize,
         _kept: usize,
         _leaves: &[usize],
-        _hash: crate::whir_hash::DeviceHashKey,
     ) -> Option<SourceOpenings<F>>
     where
         F: math::field::traits::IsField + 'static,
@@ -9254,7 +9253,6 @@ pub(crate) fn commit_parts<F>(
     log_blowup: usize,
     log_folding: usize,
     transient: bool,
-    hash: crate::whir_hash::DeviceHashKey,
     leaves: crate::whir_commit::LeafOrder,
 ) -> Option<(DeviceCodeword, [u8; 32])>
 where
@@ -9298,7 +9296,7 @@ where
         log_blowup,
         log_folding,
         transient,
-        hash.into_math_cuda(),
+        math_cuda::DeviceHash::Blake3,
         placement(leaves),
     ) {
         Ok(committed) => committed,
@@ -9330,7 +9328,6 @@ pub(crate) fn commit_resident(
     log_blowup: usize,
     log_folding: usize,
     transient: bool,
-    hash: crate::whir_hash::DeviceHashKey,
     leaves: crate::whir_commit::LeafOrder,
 ) -> Option<(DeviceCodeword, [u8; 32])> {
     store.here()?;
@@ -9349,7 +9346,7 @@ pub(crate) fn commit_resident(
         log_blowup,
         log_folding,
         transient,
-        hash.into_math_cuda(),
+        math_cuda::DeviceHash::Blake3,
         placement(leaves),
     ) {
         Ok(committed) => committed,
@@ -9494,7 +9491,6 @@ pub(crate) fn commit_resident(
     _log_blowup: usize,
     _log_folding: usize,
     _transient: bool,
-    _hash: crate::whir_hash::DeviceHashKey,
     _leaves: crate::whir_commit::LeafOrder,
 ) -> Option<(DeviceCodeword, [u8; 32])> {
     None
@@ -9508,7 +9504,6 @@ pub(crate) fn commit_parts<F>(
     _log_blowup: usize,
     _log_folding: usize,
     _transient: bool,
-    _hash: crate::whir_hash::DeviceHashKey,
     _leaves: crate::whir_commit::LeafOrder,
 ) -> Option<(DeviceCodeword, [u8; 32])>
 where
@@ -9557,12 +9552,11 @@ impl DeviceCodeword {
     /// `whir::whole_trees` off — because the only other thing a proof wants
     /// from it is a path per query, which [`paths`](Self::paths) reads when the
     /// queries are known (see `math_cuda::whir::DeviceCodeword::commit`).
-    pub(crate) fn commit(
-        &self,
-        log_folding: usize,
-        hash: crate::whir_hash::DeviceHashKey,
-    ) -> Option<[u8; 32]> {
-        let root = self.0.commit(log_folding, hash.into_math_cuda()).ok()?;
+    pub(crate) fn commit(&self, log_folding: usize) -> Option<[u8; 32]> {
+        let root = self
+            .0
+            .commit(log_folding, math_cuda::DeviceHash::Blake3)
+            .ok()?;
         COMMIT_CALLS.fetch_add(1, Ordering::Relaxed);
         Some(root)
     }
@@ -9575,15 +9569,10 @@ impl DeviceCodeword {
 
     /// The tree's first `nodes` nodes (its top levels, root first), brought
     /// home — what a commitment that lets its codeword go keeps.
-    pub(crate) fn top_nodes(
-        &self,
-        log_folding: usize,
-        nodes: usize,
-        hash: crate::whir_hash::DeviceHashKey,
-    ) -> Option<Vec<[u8; 32]>> {
+    pub(crate) fn top_nodes(&self, log_folding: usize, nodes: usize) -> Option<Vec<[u8; 32]>> {
         let bytes = self
             .0
-            .top_nodes_to_host(log_folding, hash.into_math_cuda(), nodes)
+            .top_nodes_to_host(log_folding, math_cuda::DeviceHash::Blake3, nodes)
             .ok()?;
         nodes_in_place(bytes)
     }
@@ -9593,7 +9582,6 @@ impl DeviceCodeword {
         &self,
         log_folding: usize,
         indices: &[usize],
-        hash: crate::whir_hash::DeviceHashKey,
     ) -> Option<Vec<Vec<[u8; 32]>>> {
         let leaves = self.0.elements() >> log_folding;
         if indices.iter().any(|index| *index >= leaves) {
@@ -9602,7 +9590,7 @@ impl DeviceCodeword {
         let positions: Vec<u32> = indices.iter().map(|index| *index as u32).collect();
         let bytes = self
             .0
-            .paths(log_folding, &positions, hash.into_math_cuda())
+            .paths(log_folding, &positions, math_cuda::DeviceHash::Blake3)
             .ok()?;
         let nodes = nodes_in_place(bytes)?;
         Some(
@@ -9622,7 +9610,6 @@ impl DeviceCodeword {
         log_folding: usize,
         indices: &[usize],
         cap_height: usize,
-        hash: crate::whir_hash::DeviceHashKey,
     ) -> Option<PathsAndCap> {
         let leaves = self.0.elements() >> log_folding;
         let depth = leaves.trailing_zeros() as usize;
@@ -9632,7 +9619,12 @@ impl DeviceCodeword {
         let positions: Vec<u32> = indices.iter().map(|index| *index as u32).collect();
         let (bytes, cap_bytes) = self
             .0
-            .paths_and_cap(log_folding, &positions, cap_height, hash.into_math_cuda())
+            .paths_and_cap(
+                log_folding,
+                &positions,
+                cap_height,
+                math_cuda::DeviceHash::Blake3,
+            )
             .ok()?;
         let nodes = nodes_in_place(bytes)?;
         // `2^c` nodes: copied rather than reinterpreted in place, because a
@@ -9684,7 +9676,6 @@ impl DeviceCodeword {
         log_folding: usize,
         blocks: &[usize],
         dropped: usize,
-        hash: crate::whir_hash::DeviceHashKey,
         leaves: crate::whir_commit::LeafOrder,
     ) -> Option<Vec<[u8; 32]>> {
         let blocks: Vec<u64> = blocks.iter().map(|block| *block as u64).collect();
@@ -9694,7 +9685,7 @@ impl DeviceCodeword {
                 log_folding,
                 &blocks,
                 dropped,
-                hash.into_math_cuda(),
+                math_cuda::DeviceHash::Blake3,
                 placement(leaves),
             )
             .ok()?;
@@ -9804,12 +9795,7 @@ impl DeviceCodeword {
         match self.0 {}
     }
 
-    pub(crate) fn top_nodes(
-        &self,
-        _log_folding: usize,
-        _nodes: usize,
-        _hash: crate::whir_hash::DeviceHashKey,
-    ) -> Option<Vec<[u8; 32]>> {
+    pub(crate) fn top_nodes(&self, _log_folding: usize, _nodes: usize) -> Option<Vec<[u8; 32]>> {
         match self.0 {}
     }
 
@@ -9829,11 +9815,7 @@ impl DeviceCodeword {
         match self.0 {}
     }
 
-    pub(crate) fn commit(
-        &self,
-        _log_folding: usize,
-        _hash: crate::whir_hash::DeviceHashKey,
-    ) -> Option<[u8; 32]> {
+    pub(crate) fn commit(&self, _log_folding: usize) -> Option<[u8; 32]> {
         match self.0 {}
     }
 
@@ -9841,7 +9823,6 @@ impl DeviceCodeword {
         &self,
         _log_folding: usize,
         _indices: &[usize],
-        _hash: crate::whir_hash::DeviceHashKey,
     ) -> Option<Vec<Vec<[u8; 32]>>> {
         match self.0 {}
     }
@@ -9851,7 +9832,6 @@ impl DeviceCodeword {
         _log_folding: usize,
         _indices: &[usize],
         _cap_height: usize,
-        _hash: crate::whir_hash::DeviceHashKey,
     ) -> Option<PathsAndCap> {
         match self.0 {}
     }
@@ -9873,7 +9853,6 @@ impl DeviceCodeword {
         _log_folding: usize,
         _blocks: &[usize],
         _dropped: usize,
-        _hash: crate::whir_hash::DeviceHashKey,
         _leaves: crate::whir_commit::LeafOrder,
     ) -> Option<Vec<[u8; 32]>> {
         match self.0 {}
@@ -10000,14 +9979,13 @@ impl JointTree {
 pub(crate) fn commit_joint(
     codewords: &[DeviceCodeword],
     log_folding: usize,
-    hash: crate::whir_hash::DeviceHashKey,
     leaves: crate::whir_commit::LeafOrder,
 ) -> Option<(JointTree, [u8; 32])> {
     let held: Vec<&math_cuda::whir::DeviceCodeword> = codewords.iter().map(|c| &c.0).collect();
     match math_cuda::whir::commit_joint(
         &held,
         log_folding,
-        hash.into_math_cuda(),
+        math_cuda::DeviceHash::Blake3,
         placement(leaves),
     ) {
         Ok((tree, root)) => {
@@ -10029,20 +10007,18 @@ pub(crate) fn commit_joint(
 /// run's codeword `k` of `blocks`, each `2^log_elements` values, and each goes
 /// before the next is encoded; its promise is `carried` into the next encode
 /// ([`encode_resident`], [`encode_parts`]), so the run keeps one codeword's
-/// room from its first encode to its last step. `None` when the hash has no streamed joint
-/// leaf (BLAKE3 only), the fold block is under 8 values, or the card declines
+/// room from its first encode to its last step. `None` when the fold block is
+/// under 8 values, or the card declines
 /// (an encode, or the tree): the caller commits as before.
 #[cfg(feature = "cuda")]
 pub(crate) fn commit_joint_streamed(
     blocks: usize,
     log_elements: usize,
     log_folding: usize,
-    hash: crate::whir_hash::DeviceHashKey,
     leaves: crate::whir_commit::LeafOrder,
     mut encode: impl FnMut(usize, Option<CarriedRoom>) -> Option<DeviceCodeword>,
 ) -> Option<(JointTree, [u8; 32])> {
-    let hash = hash.into_math_cuda();
-    if hash != math_cuda::DeviceHash::Blake3 || log_folding < 3 {
+    if log_folding < 3 {
         return None;
     }
     // The quiet declines every card commit checks first
@@ -10060,7 +10036,7 @@ pub(crate) fn commit_joint_streamed(
         blocks,
         1usize << log_elements,
         log_folding,
-        hash,
+        math_cuda::DeviceHash::Blake3,
         placement(leaves),
         |k, carried| {
             // Test only: another caller asks the ledger between two steps.
@@ -10111,7 +10087,6 @@ pub(crate) fn commit_joint_streamed_stacks<F>(
     log_blowup: usize,
     log_folding: usize,
     transient: bool,
-    hash: crate::whir_hash::DeviceHashKey,
     leaves: crate::whir_commit::LeafOrder,
 ) -> Option<(JointTree, [u8; 32])>
 where
@@ -10119,9 +10094,7 @@ where
 {
     let log_elements = log_evals + log_blowup;
     #[cfg(feature = "cuda")]
-    if hash.into_math_cuda() == math_cuda::DeviceHash::Blake3
-        && math_cuda::whir::ntt_last_pass_hashes(log_elements as u32, log_folding, log_blowup)
-    {
+    if math_cuda::whir::ntt_last_pass_hashes(log_elements as u32, log_folding, log_blowup) {
         if (1usize << log_elements) < COMMIT_THRESHOLD || whir_commit_declined() {
             return None;
         }
@@ -10132,7 +10105,7 @@ where
             polys.len(),
             1usize << log_elements,
             log_folding,
-            hash.into_math_cuda(),
+            math_cuda::DeviceHash::Blake3,
             placement(leaves),
             |k, carried, step| {
                 if k > 0 {
@@ -10177,7 +10150,6 @@ where
         polys.len(),
         log_elements,
         log_folding,
-        hash,
         leaves,
         |k, carried| match &polys[k].resident {
             Some((store, parts)) => {
@@ -10224,7 +10196,6 @@ pub(crate) fn commit_joint_streamed(
     _blocks: usize,
     _log_elements: usize,
     _log_folding: usize,
-    _hash: crate::whir_hash::DeviceHashKey,
     _leaves: crate::whir_commit::LeafOrder,
     _encode: impl FnMut(usize, Option<CarriedRoom>) -> Option<DeviceCodeword>,
 ) -> Option<(JointTree, [u8; 32])> {
@@ -10690,7 +10661,6 @@ mod reencode_reason_tests {
 mod streamed_quiet_decline_tests {
     use super::{CarriedRoom, DeviceCodeword, commit_errors, commit_joint_streamed};
     use crate::whir_commit::LeafOrder;
-    use crate::whir_hash::{Blake3Whir, WhirHash};
 
     fn never(_: usize, _: Option<CarriedRoom>) -> Option<DeviceCodeword> {
         panic!("a quiet decline encoded a codeword")
@@ -10708,24 +10678,23 @@ mod streamed_quiet_decline_tests {
     /// Run alone (`--exact`): it forces commits off the card for a moment.
     #[test]
     fn a_streamed_commit_declines_quietly_before_the_card_is_asked() {
-        let hash = Blake3Whir::DEVICE;
         let errors = commit_errors();
         let below = super::COMMIT_THRESHOLD.trailing_zeros() as usize - 1;
         assert!(
-            commit_joint_streamed(4, below, 4, hash, LeafOrder::Coset, never).is_none(),
+            commit_joint_streamed(4, below, 4, LeafOrder::Coset, never).is_none(),
             "under the threshold"
         );
         {
             super::force_host_whir_commit(true);
             let _clear = HostCommits;
             assert!(
-                commit_joint_streamed(4, 20, 4, hash, LeafOrder::Coset, never).is_none(),
+                commit_joint_streamed(4, 20, 4, LeafOrder::Coset, never).is_none(),
                 "commits forced off the card"
             );
         }
         if math_cuda::device::backend().is_err() {
             assert!(
-                commit_joint_streamed(4, 20, 4, hash, LeafOrder::Coset, never).is_none(),
+                commit_joint_streamed(4, 20, 4, LeafOrder::Coset, never).is_none(),
                 "no device"
             );
         }
@@ -10760,7 +10729,6 @@ pub fn force_streamed_joint_leaves(on: bool) -> StreamedLeavesGuard {
 pub(crate) fn commit_joint(
     codewords: &[DeviceCodeword],
     _log_folding: usize,
-    _hash: crate::whir_hash::DeviceHashKey,
     _leaves: crate::whir_commit::LeafOrder,
 ) -> Option<(JointTree, [u8; 32])> {
     match codewords.first() {
@@ -10779,7 +10747,6 @@ pub(crate) fn joint_block_subtrees(
     log_folding: usize,
     blocks: &[usize],
     dropped: usize,
-    hash: crate::whir_hash::DeviceHashKey,
     leaves: crate::whir_commit::LeafOrder,
 ) -> Option<Vec<[u8; 32]>> {
     let held: Vec<&math_cuda::whir::DeviceCodeword> = devices.iter().map(|c| &c.0).collect();
@@ -10789,7 +10756,7 @@ pub(crate) fn joint_block_subtrees(
         log_folding,
         &blocks,
         dropped,
-        hash.into_math_cuda(),
+        math_cuda::DeviceHash::Blake3,
         placement(leaves),
     )
     .ok()?;
@@ -10842,7 +10809,6 @@ pub(crate) fn joint_block_subtrees(
     _log_folding: usize,
     _blocks: &[usize],
     _dropped: usize,
-    _hash: crate::whir_hash::DeviceHashKey,
     _leaves: crate::whir_commit::LeafOrder,
 ) -> Option<Vec<[u8; 32]>> {
     match devices.first() {
@@ -10860,7 +10826,6 @@ impl CosetSource {
         log_folding: usize,
         kept: usize,
         leaves: &[usize],
-        hash: crate::whir_hash::DeviceHashKey,
     ) -> Option<SourceOpenings<F>>
     where
         F: math::field::traits::IsField + 'static,
@@ -10884,7 +10849,7 @@ impl CosetSource {
             &stacks,
             &plan,
             &raw,
-            hash.into_math_cuda(),
+            math_cuda::DeviceHash::Blake3,
             in_place,
         )
         .ok()?;
@@ -10925,7 +10890,6 @@ impl CosetSource {
         _log_folding: usize,
         _kept: usize,
         _leaves: &[usize],
-        _hash: crate::whir_hash::DeviceHashKey,
     ) -> Option<SourceOpenings<F>>
     where
         F: math::field::traits::IsField + 'static,

@@ -4,11 +4,10 @@
 //! codeword, opened at a real index — so the leaf the machine recomputes is the
 //! leaf a committer actually hashed, and the path is a path the tree actually
 //! produced. `from_codeword_on_host` rather than `from_codeword`, so no test
-//! here asks for a card. Under the BLAKE3 base: `Blake3Whir` commitments, a
+//! here asks for a card. Under the BLAKE3 base: `whir_hash` commitments, a
 //! `WrapHash::Blake3` builder, every digest two words.
 
 use multilinear::whir_commit::{CodewordCommitment, CosetOpening, verify_opening};
-use multilinear::whir_hash::Blake3Whir;
 
 use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
 
@@ -136,24 +135,22 @@ fn opening_program(block: usize, is_ext: bool, depth: usize) -> LfmProgram {
 }
 
 /// Commits a base-field codeword and opens one block.
-fn base_commitment(shape: &Shape, seed: u64) -> (CodewordCommitment<F, Blake3Whir>, Vec<FE>) {
+fn base_commitment(shape: &Shape, seed: u64) -> (CodewordCommitment<F>, Vec<FE>) {
     let codeword: Vec<FE> = (0..1usize << shape.log_domain)
         .map(|i| base(seed + i as u64))
         .collect();
-    let commitment = CodewordCommitment::<F, Blake3Whir>::from_codeword_on_host(
-        codeword.clone(),
-        shape.log_folding,
-    )
-    .expect("the codeword commits");
+    let commitment =
+        CodewordCommitment::<F>::from_codeword_on_host(codeword.clone(), shape.log_folding)
+            .expect("the codeword commits");
     (commitment, codeword)
 }
 
 /// The same over the cubic extension — every block but round 0's current one.
-fn ext_commitment(shape: &Shape, seed: u64) -> CodewordCommitment<E, Blake3Whir> {
+fn ext_commitment(shape: &Shape, seed: u64) -> CodewordCommitment<E> {
     let codeword: Vec<FEE> = (0..1usize << shape.log_domain)
         .map(|i| ext(seed + i as u64))
         .collect();
-    CodewordCommitment::<E, Blake3Whir>::from_codeword_on_host(codeword, shape.log_folding)
+    CodewordCommitment::<E>::from_codeword_on_host(codeword, shape.log_folding)
         .expect("the codeword commits")
 }
 
@@ -192,7 +189,7 @@ fn a_tampered_opening_cannot_execute() {
     let honest_root = &root;
 
     assert!(
-        verify_opening::<E, Blake3Whir>(&root, depth, index, &opening),
+        verify_opening::<E>(&root, depth, index, &opening),
         "the control opening must authenticate"
     );
     assert!(
@@ -213,7 +210,7 @@ fn a_tampered_opening_cannot_execute() {
     let mut forged = opening.clone();
     forged.values[block / 2] += FEE::one();
     assert!(
-        !verify_opening::<E, Blake3Whir>(&root, depth, index, &forged),
+        !verify_opening::<E>(&root, depth, index, &forged),
         "the host must reject a corrupted value"
     );
     let values: Vec<LfmWord> = forged.values.iter().map(ext_word).collect();
@@ -230,7 +227,7 @@ fn a_tampered_opening_cannot_execute() {
     let mut forged = opening.clone();
     forged.proof.merkle_path[0][0] ^= 1;
     assert!(
-        !verify_opening::<E, Blake3Whir>(&root, depth, index, &forged),
+        !verify_opening::<E>(&root, depth, index, &forged),
         "the host must reject a corrupted sibling"
     );
     assert!(
@@ -251,7 +248,7 @@ fn a_tampered_opening_cannot_execute() {
     let mut wrong_root = root;
     wrong_root[0] ^= 1;
     assert!(
-        !verify_opening::<E, Blake3Whir>(&wrong_root, depth, index, &opening),
+        !verify_opening::<E>(&wrong_root, depth, index, &opening),
         "the host must reject a wrong root"
     );
     assert!(
@@ -273,7 +270,7 @@ fn a_tampered_opening_cannot_execute() {
     // and fail only here.
     let elsewhere = (index + 1) % num_leaves;
     assert!(
-        !verify_opening::<E, Blake3Whir>(&root, depth, elsewhere, &opening),
+        !verify_opening::<E>(&root, depth, elsewhere, &opening),
         "the host must reject an opening claimed at the wrong index"
     );
     assert!(
@@ -354,7 +351,7 @@ fn the_leaf_pins_a_hinted_base_value_to_its_low_lane() {
 // =============================================================================
 
 /// A tree of 64 leaves (depth 6) over ext blocks of two, capped at `c`.
-fn capped_commitment() -> CodewordCommitment<E, Blake3Whir> {
+fn capped_commitment() -> CodewordCommitment<E> {
     ext_commitment(
         &Shape {
             log_domain: 7,
@@ -368,7 +365,7 @@ fn capped_commitment() -> CodewordCommitment<E, Blake3Whir> {
 /// per opening its block, its `depth − c` siblings (two words each) and its
 /// index.
 fn capped_arena(
-    commitment: &CodewordCommitment<E, Blake3Whir>,
+    commitment: &CodewordCommitment<E>,
     c: usize,
     openings: &[(usize, CosetOpening<E>)],
     cap: &[[u8; 32]],
@@ -429,7 +426,7 @@ fn capped_program(depth: usize, c: usize, n: usize) -> LfmProgram {
 /// carrying the cap. Returns the openings and the cap.
 #[allow(clippy::type_complexity)]
 fn open_capped(
-    commitment: &CodewordCommitment<E, Blake3Whir>,
+    commitment: &CodewordCommitment<E>,
     c: usize,
     indices: &[usize],
 ) -> (Vec<(usize, CosetOpening<E>)>, Vec<[u8; 32]>) {
@@ -464,16 +461,15 @@ fn the_cap_mux_selects_every_index() {
         let elsewhere = index ^ (1 << (depth - 1));
         let root = commitment.root();
         let (check, _) = crypto::merkle_tree::cap::CappedRoot::from_owner::<
-            <Blake3Whir as multilinear::whir_hash::WhirHash>::Backend<E>,
+            multilinear::whir_hash::WhirBackend<E>,
         >(&root, &openings[0].1.proof.merkle_path, depth, c)
         .expect("the owner's cap authenticates");
         let siblings = &opening.proof.merkle_path[..depth - c];
-        assert!(multilinear::whir_commit::verify_opening_capped::<
-            E,
-            Blake3Whir,
-        >(&check, *index, opening, siblings));
+        assert!(multilinear::whir_commit::verify_opening_capped::<E>(
+            &check, *index, opening, siblings
+        ));
         assert!(
-            !multilinear::whir_commit::verify_opening_capped::<E, Blake3Whir>(
+            !multilinear::whir_commit::verify_opening_capped::<E>(
                 &check, elsewhere, opening, siblings
             ),
             "c={c}: the host must refuse the wrong subtree"

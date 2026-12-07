@@ -16,7 +16,6 @@ use math::field::goldilocks::GoldilocksField as Gl;
 use multilinear::mle::Mle;
 use multilinear::whir::{self, Domain};
 use multilinear::whir_commit::CodewordCommitment;
-use multilinear::whir_hash::Blake3Whir;
 
 type FE3 = FieldElement<Ext3>;
 type FE = FieldElement<Gl>;
@@ -75,15 +74,13 @@ fn the_device_ext3_commit_matches_the_host() {
     let (folded, _) =
         whir::fold_codeword_k::<Gl, Gl, Ext3>(&cw, &domain, &alphas).expect("device fold");
 
-    let device = CodewordCommitment::<_, Blake3Whir>::from_codeword(folded.clone(), 4)
-        .expect("device commit");
-    let host =
-        CodewordCommitment::<_, Blake3Whir>::from_codeword_on_host(folded, 4).expect("host commit");
+    let device = CodewordCommitment::<_>::from_codeword(folded.clone(), 4).expect("device commit");
+    let host = CodewordCommitment::<_>::from_codeword_on_host(folded, 4).expect("host commit");
     assert_eq!(device.root(), host.root(), "roots differ");
     for index in [0, 1, device.num_leaves() / 3, device.num_leaves() - 1] {
         let opening = device.open(index).expect("open");
         assert!(
-            multilinear::whir_commit::verify_opening::<_, Blake3Whir>(
+            multilinear::whir_commit::verify_opening(
                 &device.root(),
                 device.depth(),
                 index,

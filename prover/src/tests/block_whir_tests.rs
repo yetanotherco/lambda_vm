@@ -4362,8 +4362,7 @@ fn the_statement_bytes_are_what_absorb_block_appends() {
     let tag = block_whir::block_statement_tag(&format.zf.base);
     let bytes = block_whir::block_statement_bytes(proof.statement(), &tag, &digest, &frame.config);
     let (a, b) = {
-        type H = multilinear::whir_hash::Blake3Whir;
-        type T = DefaultTranscript<E, <H as multilinear::whir_hash::WhirHash>::Transcript>;
+        type T = DefaultTranscript<E, multilinear::whir_hash::WhirTranscriptHash>;
         let mut host = T::new(&[]);
         block_whir::absorb_block(
             &mut host,

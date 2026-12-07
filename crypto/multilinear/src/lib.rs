@@ -285,24 +285,12 @@ pub enum Error {
     /// not open against that tree's own root (or cap).
     #[error("query {query}: tree {tree}'s block does not open against its root")]
     GroupedOpeningRejected { query: usize, tree: usize },
-    /// The format's round-0 leaf order is not defined for the hash its trees
-    /// are built with: the coset order is 7-round BLAKE3's alone. Refused before a
-    /// tree is built or a proof is read.
-    #[error("the {order:?} round-0 leaf order is not defined under {hash}")]
-    LeafOrderUnsupported {
-        order: whir_commit::LeafOrder,
-        hash: &'static str,
-    },
     /// One round-0 tree a run (`whir_chain::Round0Trees::One`) under a
-    /// format that does not group its polynomials, or a hash with no joint
-    /// leaf. Refused before a tree is built or a proof is read.
-    #[error(
-        "one round-0 tree a run needs grouped chains and a hash with a joint leaf (group {group:?}, hash {hash})"
-    )]
-    JointTreeUnsupported {
-        group: whir_chain::GroupFold,
-        hash: &'static str,
-    },
+    /// format that does not group its polynomials, or a joint leaf whose
+    /// values do not split into its blocks. Refused before a tree is built or
+    /// a proof is read.
+    #[error("one round-0 tree a run needs grouped chains of equal blocks (group {group:?})")]
+    JointTreeUnsupported { group: whir_chain::GroupFold },
     /// A joint round-0 tree revived over another number of codewords than
     /// its leaves hold blocks.
     #[error("a joint round-0 tree of {expected} blocks a leaf revived over {got} codewords")]

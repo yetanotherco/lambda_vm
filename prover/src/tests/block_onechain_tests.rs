@@ -918,12 +918,10 @@ fn prepared_roots_on_the_host_cost() {
             format.zf.whir_trees = round0;
             let config = format.chain_config(&stack().shapes());
             let t = std::time::Instant::now();
-            let committed = commit_group::<crate::hash_pin::BlockWhirHash>(stack(), &config)
-                .expect("the commit");
+            let committed = commit_group(stack(), &config).expect("the commit");
             let commit_secs = t.elapsed().as_secs_f64();
             let t = std::time::Instant::now();
-            let on_host = commit_group_on_host::<crate::hash_pin::BlockWhirHash>(stack(), &config)
-                .expect("the host commit");
+            let on_host = commit_group_on_host(stack(), &config).expect("the host commit");
             let host_secs = t.elapsed().as_secs_f64();
             assert_eq!(on_host.roots, committed.roots, "{name} {round0:?}");
             println!(

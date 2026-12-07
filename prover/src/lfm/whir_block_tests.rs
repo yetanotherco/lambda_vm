@@ -1009,8 +1009,7 @@ pub(crate) fn front_draws_the_hosts_challenges(
 ) {
     use super::whir_block::ood_faults::{self, Fault};
     use crypto::fiat_shamir::is_transcript::IsTranscript;
-    use multilinear::whir_hash::{Blake3Whir, WhirHash};
-    type Sponge = <Blake3Whir as WhirHash>::Sponge;
+    type Sponge = multilinear::whir_hash::WhirSponge;
     let (elf, format) = (elf.to_vec(), *format);
     let plan = plan_of(&elf, proof, &format, Some(1));
     assert_eq!(plan.wrap_hash(), super::edsl::WrapHash::Blake3);
@@ -1039,7 +1038,7 @@ pub(crate) fn front_draws_the_hosts_challenges(
         .iter()
         .flat_map(|p| p.roots.iter().copied())
         .collect();
-    let mut t = Blake3Whir::sponge();
+    let mut t = multilinear::whir_hash::whir_sponge();
     block_whir::absorb_block(
         &mut t,
         &block_whir::block_statement_tag(&format.zf.base),

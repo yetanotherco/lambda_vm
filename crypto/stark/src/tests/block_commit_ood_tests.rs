@@ -18,7 +18,6 @@ use multilinear::{
         StackVars,
     },
     whir_commit::LeafOrder,
-    whir_hash::Blake3Whir,
 };
 
 use super::phase_b_overlap_tests::{
@@ -136,7 +135,7 @@ fn prove_at(
     };
     let cfg = config(argue, form);
     let (proved, _) = if blake3(form) {
-        prove_block_under::<Blake3Whir>(
+        prove_block_under(
             &cfg,
             PhaseBOverlap::Off,
             &in_order(),
@@ -170,7 +169,7 @@ fn check_with(
 ) -> Result<(), MlError> {
     let cfg = config(argue, form);
     if blake3(form) {
-        verify_block_under::<Blake3Whir>(&cfg, proved, answers, checks)
+        verify_block_under(&cfg, proved, answers, checks)
     } else {
         verify_block(&cfg, proved, answers, checks)
     }

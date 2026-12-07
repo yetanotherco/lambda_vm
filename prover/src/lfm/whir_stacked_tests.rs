@@ -19,7 +19,6 @@ use multilinear::stacked_eval::{
 use multilinear::stacking::StackedLayout;
 use multilinear::whir::Domain;
 use multilinear::whir_chain::{ChainConfig, GrindBits};
-use multilinear::whir_hash::Blake3Whir;
 
 use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
 
@@ -380,7 +379,7 @@ struct Fixture {
 }
 
 /// Commits, proves and verifies one group on the host under BLAKE3
-/// (`Blake3Whir`, the `Blake3Std` transcript), one chain a polynomial.
+/// (`whir_hash`, the `Blake3Std` transcript), one chain a polynomial.
 fn fixture(group: &Group) -> Fixture {
     let config = group_config(group);
     let layout = StackedLayout::build(&group.heights, group.n_stack).expect("the layout packs");
@@ -425,12 +424,11 @@ fn fixture(group: &Group) -> Fixture {
         })
         .collect();
 
-    let stacked =
-        StackedCommitment::<F, Blake3Whir>::commit(layout.clone(), &borrowed, None, &config)
-            .expect("the group commits");
+    let stacked = StackedCommitment::<F>::commit(layout.clone(), &borrowed, None, &config)
+        .expect("the group commits");
     let roots = stacked.roots();
     let mut proving = HostTranscript::new(&[]);
-    let proof = multilinear::stacked_eval::prove::<F, E, _, Blake3Whir, _>(
+    let proof = multilinear::stacked_eval::prove::<F, E, _, _>(
         &stacked,
         &borrowed,
         None,
@@ -440,7 +438,7 @@ fn fixture(group: &Group) -> Fixture {
         &mut proving,
     )
     .expect("the group proves");
-    multilinear::stacked_eval::verify::<F, E, _, Blake3Whir>(
+    multilinear::stacked_eval::verify::<F, E, _>(
         &proof,
         stacked.layout(),
         &roots,

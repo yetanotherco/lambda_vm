@@ -51,7 +51,6 @@ use crypto::fiat_shamir::transcript_hash::{
     HasTranscriptHash, KeccakTranscriptHash, TranscriptHash,
 };
 use multilinear::whir_chain::{ChainConfig, GrindBits};
-use multilinear::whir_hash::{Blake3Whir, WhirHash};
 use stark::multilinear_air::Uniforms;
 use stark::multilinear_table::{self, CommittedTable, CommittedTables, TableLayout};
 use stark::proof::options::ProofOptions;
@@ -514,11 +513,11 @@ fn eq_table() -> (
     (air, columns)
 }
 
-fn committed<H: WhirHash>(
+fn committed(
     air: &'static ConcreteVmAir<EqConstraints>,
     columns: &[Vec<FieldElement<F>>],
     cfg: &ChainConfig,
-) -> CommittedTables<'static, F, E, H> {
+) -> CommittedTables<'static, F, E> {
     let layout = TableLayout::<F, E>::new(
         air.constraint_program(),
         air.constraints_meta(),
@@ -530,7 +529,7 @@ fn committed<H: WhirHash>(
     .expect("layout");
     let table =
         CommittedTable::from_layout(layout, |col| columns[col as usize].clone()).expect("table");
-    CommittedTables::<_, _, H>::commit(vec![table], cfg).expect("commit")
+    CommittedTables::<_, _>::commit(vec![table], cfg).expect("commit")
 }
 
 /// The monolithic statement this fixture proves under, absorbed into `t`, and
@@ -585,19 +584,22 @@ fn the_statement_padding_tells_the_transcript_the_statement_ended() {
 /// F2, and the reason the byte gate sorts its rows canonically. Regenerating it
 /// per prove would make this comparison fail for a reason that has nothing to do
 /// with the recorder, which is exactly what it did on the first run of this test.
-fn prove_through_recorder<H: WhirHash>(
+fn prove_through_recorder(
     air: &'static ConcreteVmAir<EqConstraints>,
     columns: &[Vec<FieldElement<F>>],
     po: &[u8],
-) -> (Vec<u8>, WindowRecorder<H::Transcript>)
+) -> (
+    Vec<u8>,
+    WindowRecorder<multilinear::whir_hash::WhirTranscriptHash>,
+)
 where
-    WindowRecorder<H::Transcript>: IsTranscript<E>,
+    WindowRecorder<multilinear::whir_hash::WhirTranscriptHash>: IsTranscript<E>,
 {
     let cfg = config();
     let num_vars = columns[0].len().trailing_zeros() as u8;
-    let committed = committed::<H>(air, columns, &cfg);
+    let committed = committed(air, columns, &cfg);
 
-    let mut rec = WindowRecorder::<H::Transcript>::new();
+    let mut rec = WindowRecorder::<multilinear::whir_hash::WhirTranscriptHash>::new();
     let statement_absorbs = seed_with_statement(&mut rec, &[num_vars], po);
     assert_eq!(rec.absorbs.len(), statement_absorbs);
 
@@ -608,16 +610,16 @@ where
     (bytes, rec)
 }
 
-fn prove_through_production<H: WhirHash>(
+fn prove_through_production(
     air: &'static ConcreteVmAir<EqConstraints>,
     columns: &[Vec<FieldElement<F>>],
     po: &[u8],
 ) -> Vec<u8> {
     let cfg = config();
     let num_vars = columns[0].len().trailing_zeros() as u8;
-    let committed = committed::<H>(air, columns, &cfg);
+    let committed = committed(air, columns, &cfg);
 
-    let mut t = DefaultTranscript::<E, H::Transcript>::new(&[]);
+    let mut t = DefaultTranscript::<E, multilinear::whir_hash::WhirTranscriptHash>::new(&[]);
     seed_with_statement(&mut t, &[num_vars], po);
 
     let proof = multilinear_table::multi_prove(&committed, &cfg, &mut t, None).expect("prove");
@@ -639,9 +641,9 @@ fn every_absorb_of_a_real_prove_is_field_element_aligned() {
 
     for po in [vec![], vec![0u8, 0u8, 0u8]] {
         let arm = "blake3";
-        let (recorded, recorder) = prove_through_recorder::<Blake3Whir>(air, &columns, &po);
+        let (recorded, recorder) = prove_through_recorder(air, &columns, &po);
         let rec = recorder.absorbs;
-        let produced = prove_through_production::<Blake3Whir>(air, &columns, &po);
+        let produced = prove_through_production(air, &columns, &po);
 
         // The recorder is production's sponge with a tape attached, and this
         // is what says so. A mirrored duplex buffer that drifted would draw

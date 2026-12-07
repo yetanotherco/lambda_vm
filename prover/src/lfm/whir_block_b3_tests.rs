@@ -1,5 +1,5 @@
 //! The block's in-guest verifier over the 7-round BLAKE3 base
-//! ([`WhirBlockPlan::derive_blake3`]): the leaves replay `Blake3Whir`'s
+//! ([`WhirBlockPlan::derive_blake3`]): the leaves replay `whir_hash`'s
 //! transcript, leaves, joint leaves and binary paths, carry every root as two
 //! words, and take the lean tables' compressions. Executed, not proved (the
 //! programs' prover is the block prover over the lean tables, not this

@@ -39,7 +39,6 @@ use multilinear::stacking::StackedLayout;
 use multilinear::whir_chain::{
     CapPolicy, ChainConfig, ChainFormat, FirstFold, GrindBits, GroupFold, RoundOpenings, WhirFolds,
 };
-use multilinear::whir_hash::{Blake3Whir, WhirHash};
 
 type FE = FieldElement<F>;
 type EE = FieldElement<Ext>;
@@ -288,42 +287,46 @@ fn since(before: Moved) -> Moved {
     }
 }
 
-fn sponge<H: WhirHash>() -> H::Sponge {
-    let mut t = H::sponge();
+fn sponge() -> multilinear::whir_hash::WhirSponge {
+    let mut t = multilinear::whir_hash::whir_sponge();
     t.append_bytes(b"whir-group-device");
     t
 }
 
 /// One arm: commits, proves, has the host verifier accept, checks the arm's
 /// counters, and returns the proof's bytes and the roots.
-fn prove_arm<H: WhirHash>(
+fn prove_arm(
     c: &Case,
     arm: Arm,
     resident: Option<&gpu::ResidentColumns>,
 ) -> (Vec<u8>, Vec<[u8; 32]>) {
     force(arm);
-    let tag = format!("{} · {} · {arm:?}", c.label(), H::NAME);
+    let tag = format!(
+        "{} · {} · {arm:?}",
+        c.label(),
+        multilinear::whir_hash::WHIR_HASH_NAME
+    );
     let columns = multilinear::stacking::borrow(&c.columns);
     let before = counters();
-    let stacked = StackedCommitment::<F, H>::commit(
+    let stacked = StackedCommitment::<F>::commit(
         c.layout.clone(),
         &columns,
         resident.map(|s| (s, 0)),
         &config(c.log_blowup),
     )
     .unwrap();
-    let proof = stacked_eval::prove::<F, Ext, _, H, _>(
+    let proof = stacked_eval::prove::<F, Ext, _, _>(
         &stacked,
         &columns,
         resident.map(|s| (s, 0)),
         &Claimed::PerColumn(&c.points),
         &c.values,
         &config(c.log_blowup),
-        &mut sponge::<H>(),
+        &mut sponge(),
     )
     .unwrap_or_else(|e| panic!("{tag}: the prover refused: {e:?}"));
     let moved = since(before);
-    stacked_eval::verify::<F, Ext, _, H>(
+    stacked_eval::verify::<F, Ext, _>(
         &proof,
         &c.layout,
         &stacked.roots(),
@@ -331,7 +334,7 @@ fn prove_arm<H: WhirHash>(
         &c.values,
         stacked.domain(),
         &config(c.log_blowup),
-        &mut sponge::<H>(),
+        &mut sponge(),
     )
     .unwrap_or_else(|e| panic!("{tag}: the host verifier refused: {e:?}"));
 
@@ -432,8 +435,8 @@ fn prove_arm<H: WhirHash>(
     (bytes, stacked.roots())
 }
 
-fn every_arm<H: WhirHash>(c: &Case) {
-    let (host, host_roots) = prove_arm::<H>(c, Arm::Host, None);
+fn every_arm(c: &Case) {
+    let (host, host_roots) = prove_arm(c, Arm::Host, None);
     for arm in [
         Arm::Defaults,
         Arm::ShareForm,
@@ -444,45 +447,45 @@ fn every_arm<H: WhirHash>(c: &Case) {
         Arm::Folded,
         Arm::Fallback,
     ] {
-        let (card, card_roots) = prove_arm::<H>(c, arm, None);
+        let (card, card_roots) = prove_arm(c, arm, None);
         assert_eq!(
             card_roots,
             host_roots,
             "{} · {} · {arm:?}: roots",
             c.name,
-            H::NAME
+            multilinear::whir_hash::WHIR_HASH_NAME
         );
         assert!(
             card == host,
             "{} · {} · {arm:?}: the card must prove the host's bytes",
             c.name,
-            H::NAME
+            multilinear::whir_hash::WHIR_HASH_NAME
         );
     }
     if c.on_card {
         let store = gpu::upload_columns(&multilinear::stacking::borrow(&c.columns))
             .expect("the card took the columns (needs a GPU)");
         for arm in [Arm::Defaults, Arm::Lean(6), Arm::Folded] {
-            let (card, card_roots) = prove_arm::<H>(c, arm, Some(&store));
+            let (card, card_roots) = prove_arm(c, arm, Some(&store));
             assert_eq!(
                 card_roots,
                 host_roots,
                 "{} · {} · resident {arm:?}: roots",
                 c.name,
-                H::NAME
+                multilinear::whir_hash::WHIR_HASH_NAME
             );
             assert!(
                 card == host,
                 "{} · {} · resident {arm:?}: the card must prove the host's bytes",
                 c.name,
-                H::NAME
+                multilinear::whir_hash::WHIR_HASH_NAME
             );
         }
     }
     println!(
         "GROUPED PARITY {} · {}: {} chains ({} grouped over {} polynomials) · every arm the host's {} bytes",
         c.label(),
-        H::NAME,
+        multilinear::whir_hash::WHIR_HASH_NAME,
         c.chains,
         c.grouped,
         c.grouped_polys,
@@ -520,11 +523,11 @@ fn a_grouped_chain_on_the_card_proves_the_hosts_bytes() {
         "which polynomials the tile form takes"
     );
     for c in &cases {
-        every_arm::<Blake3Whir>(c);
+        every_arm(c);
     }
     // Blowup 2: the same cases, every arm the host's bytes again.
     for c in cases.into_iter().map(|c| at_blowup(c, 1)) {
-        every_arm::<Blake3Whir>(&c);
+        every_arm(&c);
     }
     release();
 }

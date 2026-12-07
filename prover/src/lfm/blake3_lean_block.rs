@@ -16,7 +16,7 @@
 //! [`crate::block_whir::BLOCK_GROUP_POLYS`], under the base's pinned format
 //! ([`BlockFormat::pinned`]: blowup 2, the batched argue, one chain a run of a
 //! group's polynomials). Commitments use seven-round BLAKE3
-//! ([`multilinear::whir_hash::Blake3Whir`]) with a tree per polynomial. Phase A
+//! (`multilinear::whir_hash`) with a tree per polynomial. Phase A
 //! is [`BlockCommitted::commit`] with the production block options' tree drop,
 //! narrowing and upload-ahead; phase B is
 //! [`multilinear_block::block_prove_in_order`] in group order, under the
@@ -39,7 +39,6 @@
 
 use multilinear::mle::Mle;
 use multilinear::whir_chain::{ChainConfig, Round0Trees};
-use multilinear::whir_hash::WhirHash;
 use stark::multilinear_block::{self, BlockCommitted, BlockProved, GroupStamps, PhaseBOverlap};
 use stark::multilinear_table::batched::VerifierChecks;
 use stark::multilinear_table::{CommittedTable, TableLayout, TableStatement};
@@ -48,8 +47,6 @@ use crate::block_whir::{BLOCK_GROUP_POLYS, BlockFormat, BlockOptions};
 use crate::multilinear_prove::{layout_of, stacks};
 
 use super::*;
-
-type B3H = multilinear::whir_hash::Blake3Whir;
 
 const STATEMENT_TAG: &[u8] = b"LFM_B3R_BLOCK_PROBE_V2";
 
@@ -588,25 +585,26 @@ impl TreeCounts {
     }
 }
 
-/// Phase A then phase B under `Hs`, the tables moved in.
-fn prove_block_under<Hs: WhirHash>(
+/// Phase A then phase B, the tables moved in.
+fn prove_block_under(
     tables: Vec<CommittedTable<'_, F, E>>,
     frame: &Frame,
     overlap: PhaseBOverlap,
 ) -> Result<(BlockProved<F, E>, BlockSecs), String>
 where
-    <Hs as WhirHash>::Sponge: IsTranscript<E>
-        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = <Hs as WhirHash>::Transcript>
-        + Clone
+    multilinear::whir_hash::WhirSponge: IsTranscript<E>
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        > + Clone
         + Send
         + Default,
 {
     let options = BlockOptions::production();
-    let mut transcript = <Hs as WhirHash>::sponge();
+    let mut transcript = multilinear::whir_hash::whir_sponge();
     absorb_statement(&mut transcript, frame);
     let start = TreeCounts::now();
     let t = std::time::Instant::now();
-    let block = BlockCommitted::commit::<Hs, <Hs as WhirHash>::Sponge>(
+    let block = BlockCommitted::commit::<multilinear::whir_hash::WhirSponge>(
         tables,
         &frame.sizes,
         &frame.config,
@@ -619,19 +617,20 @@ where
     let after_a = TreeCounts::now();
     let t = std::time::Instant::now();
     let order: Vec<usize> = (0..frame.sizes.len()).collect();
-    let proved = multilinear_block::block_prove_in_order::<F, E, <Hs as WhirHash>::Sponge, Hs>(
-        block.with_phase_b_overlap(overlap),
-        &frame.config,
-        &mut transcript,
-        &[],
-        &[],
-        &|g| g,
-        &multilinear_block::ArgueDeviation::default(),
-        &|_| {},
-        &order,
-        None,
-    )
-    .map_err(|e| format!("prove: {e:?}"))?;
+    let proved =
+        multilinear_block::block_prove_in_order::<F, E, multilinear::whir_hash::WhirSponge>(
+            block.with_phase_b_overlap(overlap),
+            &frame.config,
+            &mut transcript,
+            &[],
+            &[],
+            &|g| g,
+            &multilinear_block::ArgueDeviation::default(),
+            &|_| {},
+            &order,
+            None,
+        )
+        .map_err(|e| format!("prove: {e:?}"))?;
     let phase_b = t.elapsed().as_secs_f64();
     let trees = [start, after_a, TreeCounts::now()];
     Ok((
@@ -649,19 +648,20 @@ fn prove_block(
     frame: &Frame,
     overlap: PhaseBOverlap,
 ) -> Result<(BlockProved<F, E>, BlockSecs), String> {
-    prove_block_under::<B3H>(tables, frame, overlap)
+    prove_block_under(tables, frame, overlap)
 }
 
-/// The host's verdict on a block proof under `Hs`, against the frame alone.
-fn verify_block_under<Hs: WhirHash>(
+/// The host's verdict on a block proof, against the frame alone.
+fn verify_block_under(
     airs: &BlockAirs,
     frame: &Frame,
     proved: &BlockProved<F, E>,
 ) -> Result<(), String>
 where
-    <Hs as WhirHash>::Sponge: IsTranscript<E>
-        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = <Hs as WhirHash>::Transcript>
-        + Clone
+    multilinear::whir_hash::WhirSponge: IsTranscript<E>
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        > + Clone
         + Send
         + Default,
 {
@@ -680,9 +680,9 @@ where
         .collect();
     let (stacked, domains) =
         stacks(&frame.shapes, &frame.sizes, &frame.config).map_err(|e| format!("{e:?}"))?;
-    let mut transcript = <Hs as WhirHash>::sponge();
+    let mut transcript = multilinear::whir_hash::whir_sponge();
     absorb_statement(&mut transcript, frame);
-    multilinear_block::block_verify_with::<F, E, <Hs as WhirHash>::Sponge, Hs>(
+    multilinear_block::block_verify_with::<F, E, multilinear::whir_hash::WhirSponge>(
         proof,
         commit_ood,
         argues,
@@ -702,7 +702,7 @@ where
 }
 
 fn verify_block(airs: &BlockAirs, frame: &Frame, proved: &BlockProved<F, E>) -> Result<(), String> {
-    verify_block_under::<B3H>(airs, frame, proved)
+    verify_block_under(airs, frame, proved)
 }
 
 /// Build, optionally corrupt, prove and verify the BLAKE3 block.

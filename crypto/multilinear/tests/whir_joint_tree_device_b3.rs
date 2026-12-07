@@ -1,7 +1,7 @@
 #![cfg(feature = "test-faults")]
 
 //! One round-0 tree a grouped run (`Round0Trees::One`) under standard 7-round
-//! BLAKE3 (`Blake3Whir`) on the card: the joint tree committed in one leaf
+//! BLAKE3 (`whir_hash`) on the card: the joint tree committed in one leaf
 //! launch over the run's codewords, opened whole, retired and revived over
 //! its stacks, and re-encoded when the stack path is off — every path the
 //! bytes of the same group proved on the host alone — and at the production
@@ -41,7 +41,7 @@ impl Stack {
     ) -> Result<Proved, multilinear::Error> {
         let refs: Vec<&Mle<F>> = self.columns.iter().collect();
         let store = gpu::upload_columns(&refs).expect("resident columns (a GPU)");
-        let committed = StackedCommitment::<F, H>::commit(
+        let committed = StackedCommitment::<F>::commit(
             self.layout.clone(),
             &borrow(&self.columns),
             Some((&store, 0)),
@@ -50,15 +50,13 @@ impl Stack {
         let roots = committed.roots();
         let stacked = match drop {
             None => committed,
-            Some(drop) => committed
-                .retire(TreeDrop::uniform(drop), cfg)?
-                .revive::<H, _>(
-                    &borrow(&self.columns),
-                    Some((&store, ColumnsAt::From(0))),
-                    cfg,
-                )?,
+            Some(drop) => committed.retire(TreeDrop::uniform(drop), cfg)?.revive(
+                &borrow(&self.columns),
+                Some((&store, ColumnsAt::From(0))),
+                cfg,
+            )?,
         };
-        let proof = prove::<F, Ext, _, H, _>(
+        let proof = prove::<F, Ext, _, _>(
             &stacked,
             &borrow(&self.columns),
             Some((&store, 0)),
@@ -286,7 +284,7 @@ fn a_joint_re_encode_the_ledger_refuses_falls_back_to_the_host() {
         let (host_roots, host_proof) = stack.on_the_host(&cfg);
         let refs: Vec<&Mle<F>> = stack.columns.iter().collect();
         let store = gpu::upload_columns(&refs).expect("resident columns (a GPU)");
-        let committed = StackedCommitment::<F, H>::commit(
+        let committed = StackedCommitment::<F>::commit(
             stack.layout.clone(),
             &borrow(&stack.columns),
             Some((&store, 0)),
@@ -303,13 +301,13 @@ fn a_joint_re_encode_the_ledger_refuses_falls_back_to_the_host() {
             let _budget = Budget(gpu::set_reserve_budget(gpu::ledger_reserved()));
             let _decline = gpu::force_coset_decline(gpu::CosetDecline::Openings);
             let revived = retired
-                .revive::<H, _>(
+                .revive(
                     &borrow(&stack.columns),
                     Some((&store, ColumnsAt::From(0))),
                     &cfg,
                 )
                 .unwrap_or_else(|e| panic!("{label}: revive: {e:?}"));
-            prove::<F, Ext, _, H, _>(
+            prove::<F, Ext, _, _>(
                 &revived,
                 &borrow(&stack.columns),
                 Some((&store, 0)),
@@ -428,16 +426,12 @@ fn a_production_shaped_blake3_joint_run_on_the_card_has_the_hosts_root() {
     let refs: Vec<&Mle<F>> = columns.iter().collect();
     let store = gpu::upload_columns(&refs).expect("resident columns (a GPU)");
     let fallbacks = gpu::host_fallbacks();
-    let card = StackedCommitment::<F, H>::commit(
-        layout.clone(),
-        &borrow(&columns),
-        Some((&store, 0)),
-        &cfg,
-    )
-    .unwrap();
+    let card =
+        StackedCommitment::<F>::commit(layout.clone(), &borrow(&columns), Some((&store, 0)), &cfg)
+            .unwrap();
     assert_eq!(gpu::host_fallbacks(), fallbacks, "no host commit");
     drop(store);
-    let host = StackedCommitment::<F, H>::commit_on_host(layout, &borrow(&columns), &cfg).unwrap();
+    let host = StackedCommitment::<F>::commit_on_host(layout, &borrow(&columns), &cfg).unwrap();
     assert_eq!(card.roots().len(), 1, "one root");
     assert_eq!(host.roots(), card.roots(), "the card's root is the host's");
 }
@@ -467,7 +461,7 @@ fn a_blake3_joint_proof_and_a_per_tree_proof_refuse_each_others_verifier_on_the_
         (&each_roots, &each_proof, &one, "a per-tree proof under one"),
     ] {
         assert!(
-            verify::<F, Ext, _, H>(
+            verify::<F, Ext, _>(
                 proof,
                 &stack.layout,
                 roots,

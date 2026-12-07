@@ -2957,9 +2957,7 @@ fn push_tail_blocks(
     r: usize,
 ) -> Result<(), String> {
     use crypto::merkle_tree::traits::IsMerkleTreeBackend;
-    type B3Leaf = <multilinear::whir_hash::Blake3Whir as multilinear::whir_hash::WhirHash>::Backend<
-        GoldilocksExtension,
-    >;
+    type B3Leaf = multilinear::whir_hash::WhirBackend<GoldilocksExtension>;
     let before = &proof.rounds[r - 1];
     let cap = tail_cap(shape, before, r)?;
     let current: &[multilinear::whir_commit::CosetOpening<GoldilocksExtension>] =

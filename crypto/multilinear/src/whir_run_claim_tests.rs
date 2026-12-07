@@ -13,7 +13,6 @@ use crate::{
     stacked_eval::{Claimed, StackedCommitment, prove, verify},
     stacking::{StackedLayout, borrow},
     whir_chain::{ChainConfig, ChainFormat, FirstFold, GrindBits, GroupFold, LeafOrder, WhirFolds},
-    whir_hash::{Blake3Whir, WhirHash},
 };
 
 type FE = FieldElement<F>;
@@ -28,8 +27,8 @@ fn column(num_vars: usize, seed: u64) -> Mle<F> {
     .unwrap()
 }
 
-fn sponge() -> <Blake3Whir as WhirHash>::Sponge {
-    let mut t = Blake3Whir::sponge();
+fn sponge() -> crate::whir_hash::WhirSponge {
+    let mut t = crate::whir_hash::whir_sponge();
     t.append_bytes(b"a grouped run's claims");
     t
 }
@@ -71,11 +70,10 @@ fn a_claim_traded_between_a_runs_polynomials_is_refused() {
     let layout = StackedLayout::build(&[n; 3], n).unwrap();
     assert_eq!(layout.num_polys(), 3);
     let stacked =
-        StackedCommitment::<F, Blake3Whir>::commit(layout.clone(), &borrow(&columns), None, &cfg)
-            .unwrap();
+        StackedCommitment::<F>::commit(layout.clone(), &borrow(&columns), None, &cfg).unwrap();
     let roots = stacked.roots();
     let run = |values: &[EE]| {
-        let proof = prove::<F, Ext, _, Blake3Whir, _>(
+        let proof = prove::<F, Ext, _, _>(
             &stacked,
             &borrow(&columns),
             None,
@@ -86,7 +84,7 @@ fn a_claim_traded_between_a_runs_polynomials_is_refused() {
         )
         .unwrap();
         assert_eq!(proof.polys.len(), 1, "one chain over the run of three");
-        verify::<F, Ext, _, Blake3Whir>(
+        verify::<F, Ext, _>(
             &proof,
             &layout,
             &roots,

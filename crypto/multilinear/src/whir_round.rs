@@ -21,10 +21,9 @@ use crate::{
         CodewordCommitment, Commitment, CosetOpening, LeafOrder, fold_coset, leaf_and_slot,
         verify_joint_opening_capped, verify_opening_capped,
     },
-    whir_hash::WhirHash,
 };
 
-type Backend<F, H> = <H as WhirHash>::Backend<F>;
+type Backend<F> = crate::whir_hash::WhirBackend<F>;
 
 /// How hard a round is to cheat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,7 +74,7 @@ impl<'a> TreeCheck<'a> {
     /// whole path is siblings, and the per-query check enforces its length.
     /// A [`Checked`](Self::Checked) tree must have the depth this round
     /// derives, and `first` carries no cap: its whole path is siblings.
-    pub(crate) fn open<C, H>(
+    pub(crate) fn open<C>(
         self,
         depth: usize,
         first: &'a CosetOpening<C>,
@@ -83,7 +82,6 @@ impl<'a> TreeCheck<'a> {
     where
         C: IsField + 'static,
         FieldElement<C>: AsBytes + Sync + Send,
-        H: WhirHash,
     {
         let path = first.proof.merkle_path.as_slice();
         match self {
@@ -100,7 +98,7 @@ impl<'a> TreeCheck<'a> {
             } => Ok((CappedRoot::uncapped(root, depth), path)),
             TreeCheck::Owner {
                 root, cap_height, ..
-            } => CappedRoot::from_owner::<Backend<C, H>>(root, path, depth, cap_height)
+            } => CappedRoot::from_owner::<Backend<C>>(root, path, depth, cap_height)
                 .ok_or(Error::CapRejected),
         }
     }
@@ -201,9 +199,9 @@ where
 ///
 /// `caps` is the Merkle cap each tree is opened under ([`RoundCaps`]); the
 /// default is no cap on either.
-pub fn prove<C, N, T, H>(
-    current: &CodewordCommitment<C, H>,
-    next: &CodewordCommitment<N, H>,
+pub fn prove<C, N, T>(
+    current: &CodewordCommitment<C>,
+    next: &CodewordCommitment<N>,
     config: &RoundConfig,
     caps: RoundCaps,
     transcript: &mut T,
@@ -214,7 +212,6 @@ where
     FieldElement<C>: AsBytes + Sync + Send,
     FieldElement<N>: AsBytes + Sync + Send,
     T: IsTranscript<N>,
-    H: WhirHash,
 {
     // The transcript squeezes that choose the indices, and the map onto the
     // successor's leaves. Host work, and the only part of a round's openings
@@ -270,7 +267,7 @@ fn successor_value<N: IsField>(
 /// ⚠ ORDER. The opening counts are checked before any opening is indexed or
 /// any cap is read, so a proof with too few openings is refused and never
 /// panics.
-pub fn verify<'a, F, C, N, T, H>(
+pub fn verify<'a, F, C, N, T>(
     proof: &'a RoundProof<C, N>,
     commitments: RoundCommitments<'a>,
     domain: &Domain<F>,
@@ -285,7 +282,6 @@ where
     FieldElement<C>: AsBytes + Sync + Send,
     FieldElement<N>: AsBytes + Sync + Send,
     T: IsTranscript<N>,
-    H: WhirHash,
 {
     if alphas.len() != config.log_folding {
         return Err(Error::VariableCountMismatch {
@@ -315,13 +311,13 @@ where
         match (proof.current.first(), proof.next.first()) {
             (Some(cur), Some(nxt)) => {
                 let (current_check, current_first) =
-                    commitments.current.open::<C, H>(current_depth, cur)?;
+                    commitments.current.open::<C>(current_depth, cur)?;
                 let (next_check, next_first) = TreeCheck::Owner {
                     root: commitments.next_root,
                     cap_height: commitments.next_cap_height,
                     leaves: LeafOrder::Natural,
                 }
-                .open::<N, H>(next_depth, nxt)?;
+                .open::<N>(next_depth, nxt)?;
                 (current_check, current_first, next_check, next_first)
             }
             _ => {
@@ -348,11 +344,11 @@ where
             )
         };
         let at = commitments.current.position(q, current_depth);
-        if !verify_opening_capped::<C, H>(&current_check, at, cur, cur_siblings) {
+        if !verify_opening_capped::<C>(&current_check, at, cur, cur_siblings) {
             return Err(Error::OpeningRejected { query: i });
         }
         let (leaf, slot) = leaf_and_slot(q, commitments.next_num_leaves);
-        if !verify_opening_capped::<N, H>(&next_check, leaf, nxt, nxt_siblings) {
+        if !verify_opening_capped::<N>(&next_check, leaf, nxt, nxt_siblings) {
             return Err(Error::OpeningRejected { query: i });
         }
 
@@ -372,9 +368,9 @@ where
 ///
 /// Each tree is owned by this round (round 0), so each carries its cap on its
 /// first opening, `current[0][p]`.
-pub fn prove_grouped<C, N, T, H>(
-    current: &[&CodewordCommitment<C, H>],
-    next: Option<&CodewordCommitment<N, H>>,
+pub fn prove_grouped<C, N, T>(
+    current: &[&CodewordCommitment<C>],
+    next: Option<&CodewordCommitment<N>>,
     config: &RoundConfig,
     caps: RoundCaps,
     transcript: &mut T,
@@ -385,7 +381,6 @@ where
     FieldElement<C>: AsBytes + Sync + Send,
     FieldElement<N>: AsBytes + Sync + Send,
     T: IsTranscript<N>,
-    H: WhirHash,
 {
     let first = current.first().ok_or(Error::GroupedShape(
         crate::whir_chain::GroupedShape::RunWidth { polys: 0 },
@@ -431,8 +426,8 @@ where
 /// the round form's round 0 ([`crate::whir_chain::RoundForm::Whir`]), whose
 /// successor is checked through its claims. Each tree is owned by this round,
 /// so each carries its cap on its first opening, `current[0][p]`.
-pub(crate) fn prove_grouped_at<C, N, H>(
-    current: &[&CodewordCommitment<C, H>],
+pub(crate) fn prove_grouped_at<C, N>(
+    current: &[&CodewordCommitment<C>],
     queries: &[usize],
     caps: RoundCaps,
 ) -> Result<GroupedRoundProof<C, N>, Error>
@@ -440,7 +435,6 @@ where
     C: IsField + 'static,
     N: IsField + 'static,
     FieldElement<C>: AsBytes + Sync + Send,
-    H: WhirHash,
 {
     if current.is_empty() {
         return Err(Error::GroupedShape(
@@ -594,7 +588,7 @@ where
 /// `check_grouped_shape` must run before indexing openings or reading caps.
 /// A malformed count could otherwise panic or skip a check through a short zip.
 #[allow(clippy::too_many_arguments)]
-pub fn verify_grouped<'a, F, E, T, H>(
+pub fn verify_grouped<'a, F, E, T>(
     proof: &'a GroupedRoundProof<F, E>,
     trees: &[TreeCheck<'a>],
     end: GroupedEnd<'a, E>,
@@ -611,7 +605,6 @@ where
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: IsTranscript<E>,
-    H: WhirHash,
 {
     use crate::whir_chain::{GroupedShape, MAX_INDEX_POLYS, index_vars};
     if !(2..=MAX_INDEX_POLYS).contains(&trees.len()) {
@@ -674,7 +667,7 @@ where
     };
     let mut checks = Vec::with_capacity(trees.len());
     for (tree, opening) in trees.iter().zip(first) {
-        checks.push(tree.open::<F, H>(current_depth, opening)?);
+        checks.push(tree.open::<F>(current_depth, opening)?);
     }
     let next_check = match (next_tree, proof.next.first()) {
         (Some((root, num_leaves, cap_height)), Some(opening)) => Some(
@@ -683,7 +676,7 @@ where
                 cap_height,
                 leaves: LeafOrder::Natural,
             }
-            .open::<E, H>(num_leaves.trailing_zeros() as usize, opening)?,
+            .open::<E>(num_leaves.trailing_zeros() as usize, opening)?,
         ),
         _ => None,
     };
@@ -701,7 +694,7 @@ where
                 opening.proof.merkle_path.as_slice()
             };
             let at = trees[tree].position(q, current_depth);
-            if !verify_opening_capped::<F, H>(check, at, opening, siblings) {
+            if !verify_opening_capped::<F>(check, at, opening, siblings) {
                 return Err(Error::GroupedOpeningRejected { query: i, tree });
             }
         }
@@ -721,7 +714,7 @@ where
                     nxt.proof.merkle_path.as_slice()
                 };
                 let (leaf, slot) = leaf_and_slot(q, num_leaves);
-                if !verify_opening_capped::<E, H>(check, leaf, nxt, siblings) {
+                if !verify_opening_capped::<E>(check, leaf, nxt, siblings) {
                     return Err(Error::OpeningRejected { query: i });
                 }
                 let claimed = successor_value(
@@ -750,9 +743,9 @@ where
 /// (`whir_chain::Round0Trees::One`): ONE position set, each query one leaf of
 /// `current` — every polynomial's block end to end — and one path, then the
 /// successor's blocks as [`prove`]'s (none when round 0 is the last round).
-pub fn prove_joint<C, N, T, H>(
-    current: &CodewordCommitment<C, H>,
-    next: Option<&CodewordCommitment<N, H>>,
+pub fn prove_joint<C, N, T>(
+    current: &CodewordCommitment<C>,
+    next: Option<&CodewordCommitment<N>>,
     config: &RoundConfig,
     caps: RoundCaps,
     transcript: &mut T,
@@ -763,7 +756,6 @@ where
     FieldElement<C>: AsBytes + Sync + Send,
     FieldElement<N>: AsBytes + Sync + Send,
     T: IsTranscript<N>,
-    H: WhirHash,
 {
     let __wq_sample = crate::whir_split::mark();
     let queries = sample_queries(transcript, config.num_queries, current.num_leaves());
@@ -799,7 +791,7 @@ where
 /// the successor count — is checked before any opening is indexed or any cap
 /// is read, as [`verify_grouped`] does.
 #[allow(clippy::too_many_arguments)]
-pub fn verify_joint<'a, F, E, T, H>(
+pub fn verify_joint<'a, F, E, T>(
     proof: &'a RoundProof<F, E>,
     tree: TreeCheck<'a>,
     polys: usize,
@@ -817,7 +809,6 @@ where
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: IsTranscript<E>,
-    H: WhirHash,
 {
     use crate::whir_chain::{GroupedShape, MAX_INDEX_POLYS, index_vars};
     if !(2..=MAX_INDEX_POLYS).contains(&polys) {
@@ -889,7 +880,7 @@ where
             None => Ok(None),
         };
     };
-    let (check, first_siblings) = tree.open::<F, H>(current_depth, first)?;
+    let (check, first_siblings) = tree.open::<F>(current_depth, first)?;
     let next_check = match (next_tree, proof.next.first()) {
         (Some((root, num_leaves, cap_height)), Some(opening)) => Some(
             TreeCheck::Owner {
@@ -897,7 +888,7 @@ where
                 cap_height,
                 leaves: LeafOrder::Natural,
             }
-            .open::<E, H>(num_leaves.trailing_zeros() as usize, opening)?,
+            .open::<E>(num_leaves.trailing_zeros() as usize, opening)?,
         ),
         _ => None,
     };
@@ -912,7 +903,7 @@ where
             opening.proof.merkle_path.as_slice()
         };
         let at = tree.position(q, current_depth);
-        if !verify_joint_opening_capped::<F, H>(&check, at, opening, siblings, polys) {
+        if !verify_joint_opening_capped::<F>(&check, at, opening, siblings, polys) {
             return Err(Error::GroupedOpeningRejected { query: i, tree: 0 });
         }
         // Block `p` is the leaf's `p`-th run of `2^k0` values.
@@ -939,7 +930,7 @@ where
                     nxt.proof.merkle_path.as_slice()
                 };
                 let (leaf, slot) = leaf_and_slot(q, num_leaves);
-                if !verify_opening_capped::<E, H>(check, leaf, nxt, siblings) {
+                if !verify_opening_capped::<E>(check, leaf, nxt, siblings) {
                     return Err(Error::OpeningRejected { query: i });
                 }
                 let claimed = successor_value(
@@ -977,7 +968,6 @@ mod tests {
     use crate::{
         mle::Mle,
         whir::{encode, fold_codeword_k, monomial_coefficients},
-        whir_hash::Blake3Whir,
     };
 
     type FE = FieldElement<F>;
@@ -987,8 +977,8 @@ mod tests {
     }
 
     struct Fixture {
-        current: CodewordCommitment<F, Blake3Whir>,
-        next: CodewordCommitment<F, Blake3Whir>,
+        current: CodewordCommitment<F>,
+        next: CodewordCommitment<F>,
         domain: Domain<F>,
         alphas: Vec<FE>,
         config: RoundConfig,
@@ -1037,7 +1027,7 @@ mod tests {
 
     fn run(fx: &Fixture, proof: &RoundProof<F, F>) -> Result<(), Error> {
         let (current_root, next_root) = (fx.current.root(), fx.next.root());
-        verify::<F, F, F, _, Blake3Whir>(
+        verify::<F, F, F, _>(
             proof,
             commitments(fx, &current_root, &next_root),
             &fx.domain,
@@ -1175,7 +1165,7 @@ mod tests {
 
         let mut other = DefaultTranscript::<F>::new(b"a-different-statement");
         let (current_root, next_root) = (fx.current.root(), fx.next.root());
-        let result = verify::<F, F, F, _, Blake3Whir>(
+        let result = verify::<F, F, F, _>(
             &proof,
             commitments(&fx, &current_root, &next_root),
             &fx.domain,
@@ -1249,7 +1239,7 @@ mod tests {
 
     // ---------------------------------------------------------------- caps
 
-    type B = <Blake3Whir as WhirHash>::Backend<F>;
+    type B = crate::whir_hash::WhirBackend<F>;
 
     /// A round opened and checked under caps, both trees.
     fn run_capped(
@@ -1259,7 +1249,7 @@ mod tests {
         label: &[u8],
     ) -> Result<(), Error> {
         let (current_root, next_root) = (fx.current.root(), fx.next.root());
-        verify::<F, F, F, _, Blake3Whir>(
+        verify::<F, F, F, _>(
             proof,
             RoundCommitments {
                 current: TreeCheck::Owner {
@@ -1447,7 +1437,7 @@ mod tests {
                     folded_root, root,
                     "the raw fold must accept the short path, or the fixture tests nothing"
                 );
-                assert!(!crate::whir_commit::verify_opening::<F, Blake3Whir>(
+                assert!(!crate::whir_commit::verify_opening::<F>(
                     &root, depth, q0, &forged
                 ));
                 proof.current[0] = forged.clone();
@@ -1504,7 +1494,7 @@ mod tests {
             opening.proof = tree.get_proof_by_pos(leaf).unwrap();
         }
         let current_root = fx.current.root();
-        let verdict = verify::<F, F, F, _, Blake3Whir>(
+        let verdict = verify::<F, F, F, _>(
             &wide,
             commitments(&fx, &current_root, &tree.root),
             &fx.domain,

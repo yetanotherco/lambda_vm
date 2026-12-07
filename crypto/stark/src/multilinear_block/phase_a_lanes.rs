@@ -220,7 +220,7 @@ where
     /// error is the prove's. Prints one line when a knob asked
     /// (`BLOCK TWO-CARD LEVEL PHASE A: on …` or `off (<why>)`).
     #[allow(clippy::too_many_arguments)]
-    pub fn commit_on_lanes<H, T>(
+    pub fn commit_on_lanes<T>(
         tables: Vec<CommittedTable<'a, F, E>>,
         sizes: &[usize],
         config: &ChainConfig,
@@ -230,7 +230,6 @@ where
         lanes: &PhaseALanes,
     ) -> Result<Self, MlError>
     where
-        H: WhirHash,
         T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default + Send + 'static,
     {
         let label = match lanes.knob {
@@ -241,7 +240,7 @@ where
             if lanes.knob.is_some() || lanes.on_host {
                 eprintln!("{label}: off ({why})");
             }
-            return Self::commit::<H, T>(tables, sizes, config, drop_levels, narrow, upload_ahead);
+            return Self::commit::<T>(tables, sizes, config, drop_levels, narrow, upload_ahead);
         }
         if sizes.iter().sum::<usize>() != tables.len() {
             return Err(MlError::QueryCountMismatch {
@@ -262,7 +261,7 @@ where
         let started = Instant::now();
         let probe = CsProbe::default();
         let run = |lane: u8| {
-            Self::commit_groups_with::<H, T>(
+            Self::commit_groups_with::<T>(
                 feed.lane(lane),
                 config,
                 drop_levels,

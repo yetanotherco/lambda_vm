@@ -47,7 +47,7 @@ where
     /// fed with its label (`group_label`), which its commit-time transcript
     /// is drawn for and which comes back beside it; the transport still sends
     /// one receipt per group.
-    pub fn commit_replica_groups<H, T>(
+    pub fn commit_replica_groups<T>(
         groups: impl Iterator<Item = (usize, Vec<CommittedTable<'a, F, E>>)>,
         config: &ChainConfig,
         drop_levels: multilinear::whir_commit::TreeDrop,
@@ -55,11 +55,10 @@ where
         local: Option<LocalPhaseA>,
     ) -> Result<Vec<(usize, Self)>, MlError>
     where
-        H: WhirHash,
         T: IsTranscript<E> + Default + Send + 'static,
     {
         let mut indices = Vec::new();
-        let block = Self::commit_indexed_probed::<H, T>(
+        let block = Self::commit_indexed_probed::<T>(
             groups.inspect(|(index, _)| indices.push(*index)),
             config,
             drop_levels,
@@ -127,21 +126,21 @@ where
     /// select the transcript forks; each group's local transcript is
     /// rebuilt under the label it was committed with.
     #[allow(clippy::too_many_arguments)]
-    pub fn open_replica_groups<H, T>(
+    pub fn open_replica_groups<T>(
         groups: Vec<(usize, Self)>,
         config: &ChainConfig,
         post: &T,
         challenges: Challenges<E>,
-        prepared: &[BlockPrepared<'_, F, H>],
+        prepared: &[BlockPrepared<'_, F>],
         card: Option<usize>,
         on_opened: &(dyn Fn(GroupOpened<'_, F, E>) + Sync),
         tail: Option<&mut OpeningTail>,
     ) -> Result<Vec<ReplicaOpening<F, E>>, MlError>
     where
-        H: WhirHash,
         T: IsTranscript<E>
-            + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = H::Transcript>
-            + Clone
+            + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+                Hash = multilinear::whir_hash::WhirTranscriptHash,
+            > + Clone
             + Send
             + Default
             + 'static,
@@ -158,25 +157,24 @@ where
             .with_overlap_next_columns_priced(true);
         let sizes = block.sizes.clone();
         let order: Vec<_> = (0..indices.len()).collect();
-        let (proof, argues, prepared_proofs, stamps, _, locals) =
-            block_prove_with_front::<F, E, T, H>(
-                block,
-                config,
-                &mut post.clone(),
-                prepared,
-                &[],
-                &|g| indices[g],
-                &ArgueDeviation::default(),
-                &|mut opened| {
-                    opened.group = indices[opened.group];
-                    on_opened(opened);
-                },
-                &order,
-                None,
-                Some(challenges),
-                card,
-                tail,
-            )?;
+        let (proof, argues, prepared_proofs, stamps, _, locals) = block_prove_with_front::<F, E, T>(
+            block,
+            config,
+            &mut post.clone(),
+            prepared,
+            &[],
+            &|g| indices[g],
+            &ArgueDeviation::default(),
+            &|mut opened| {
+                opened.group = indices[opened.group];
+                on_opened(opened);
+            },
+            &order,
+            None,
+            Some(challenges),
+            card,
+            tail,
+        )?;
         let mut tables = proof.tables.into_iter();
         let mut argues = argues.into_iter();
         let mut prepared_proofs = prepared_proofs.into_iter();
@@ -207,39 +205,38 @@ where
 
     /// Returns owned proof parts once the single-group lane, its stores and
     /// its prepared-opening scratch have all been released.
-    pub fn open_replica_group<H, T>(
+    pub fn open_replica_group<T>(
         self,
         index: usize,
         config: &ChainConfig,
         post: &T,
         challenges: Challenges<E>,
-        prepared: &[BlockPrepared<'_, F, H>],
+        prepared: &[BlockPrepared<'_, F>],
     ) -> Result<(GroupParts<F, E>, GroupStamps), MlError>
     where
-        H: WhirHash,
         T: IsTranscript<E>
-            + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = H::Transcript>
-            + Clone
+            + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+                Hash = multilinear::whir_hash::WhirTranscriptHash,
+            > + Clone
             + Send
             + Default
             + 'static,
     {
-        let (mut proof, argues, prepared, mut stamps, _, locals) =
-            block_prove_with_front::<F, E, T, H>(
-                self,
-                config,
-                &mut post.clone(),
-                prepared,
-                &[],
-                &|_| index,
-                &ArgueDeviation::default(),
-                &|_| {},
-                &[0],
-                None,
-                Some(challenges),
-                None,
-                None,
-            )?;
+        let (mut proof, argues, prepared, mut stamps, _, locals) = block_prove_with_front::<F, E, T>(
+            self,
+            config,
+            &mut post.clone(),
+            prepared,
+            &[],
+            &|_| index,
+            &ArgueDeviation::default(),
+            &|_| {},
+            &[0],
+            None,
+            Some(challenges),
+            None,
+            None,
+        )?;
         Ok((
             GroupParts {
                 tables: proof.tables,

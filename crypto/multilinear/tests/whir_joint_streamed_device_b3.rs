@@ -37,7 +37,7 @@ impl Stack {
         // to be retired (`commit_to_retire`), which may stream a joint run.
         let (roots, stacked) = match drop {
             None => {
-                let committed = StackedCommitment::<F, H>::commit(
+                let committed = StackedCommitment::<F>::commit(
                     self.layout.clone(),
                     &borrow(&self.columns),
                     Some((&store, 0)),
@@ -46,7 +46,7 @@ impl Stack {
                 (committed.roots(), committed)
             }
             Some(drop) => {
-                let committed = StackedCommitment::<F, H>::commit_to_retire(
+                let committed = StackedCommitment::<F>::commit_to_retire(
                     self.layout.clone(),
                     &borrow(&self.columns),
                     Some((&store, ColumnsAt::From(0))),
@@ -54,17 +54,15 @@ impl Stack {
                     &|| {},
                 )?;
                 let roots = committed.roots();
-                let revived = committed
-                    .retire(TreeDrop::uniform(drop), cfg)?
-                    .revive::<H, _>(
-                        &borrow(&self.columns),
-                        Some((&store, ColumnsAt::From(0))),
-                        cfg,
-                    )?;
+                let revived = committed.retire(TreeDrop::uniform(drop), cfg)?.revive(
+                    &borrow(&self.columns),
+                    Some((&store, ColumnsAt::From(0))),
+                    cfg,
+                )?;
                 (roots, revived)
             }
         };
-        let proof = prove::<F, Ext, _, H, _>(
+        let proof = prove::<F, Ext, _, _>(
             &stacked,
             &borrow(&self.columns),
             Some((&store, 0)),
@@ -190,7 +188,7 @@ fn a_commit_opened_whole_is_never_streamed() {
     let _on = gpu::force_streamed_joint_leaves(true);
     let refs: Vec<&Mle<F>> = stack.columns.iter().collect();
     let store = gpu::upload_columns(&refs).expect("resident columns (a GPU)");
-    let committed = StackedCommitment::<F, H>::commit(
+    let committed = StackedCommitment::<F>::commit(
         stack.layout.clone(),
         &borrow(&stack.columns),
         Some((&store, 0)),
@@ -199,7 +197,7 @@ fn a_commit_opened_whole_is_never_streamed() {
     .unwrap();
     assert_eq!(gpu::joint_streamed_builds(), streamed, "nothing streamed");
     assert_eq!(committed.roots(), host_roots, "roots");
-    let proof = prove::<F, Ext, _, H, _>(
+    let proof = prove::<F, Ext, _, _>(
         &committed,
         &borrow(&stack.columns),
         Some((&store, 0)),
@@ -228,7 +226,7 @@ fn a_streamed_run_of_four_promises_three_codewords_less() {
         let _knob = gpu::force_streamed_joint_leaves(on);
         gpu::reset_reserved_window();
         let base = gpu::ledger_reserved();
-        let committed = StackedCommitment::<F, H>::commit_to_retire(
+        let committed = StackedCommitment::<F>::commit_to_retire(
             stack.layout.clone(),
             &borrow(&stack.columns),
             Some((&store, ColumnsAt::From(0))),
@@ -291,7 +289,7 @@ fn a_streamed_groups_add_back_is_what_the_batched_commit_held() {
             let not_held = gpu::streamed_not_held();
             gpu::reset_reserved_window();
             let base = gpu::ledger_reserved();
-            let committed = StackedCommitment::<F, H>::commit_to_retire(
+            let committed = StackedCommitment::<F>::commit_to_retire(
                 stack.layout.clone(),
                 &borrow(&stack.columns),
                 Some((&store, ColumnsAt::From(0))),
@@ -370,7 +368,7 @@ fn a_streamed_run_keeps_its_codewords_room_between_steps() {
     let store = gpu::upload_columns(&refs).expect("resident columns (a GPU)");
     let _on = gpu::force_streamed_joint_leaves(true);
     let commit = || {
-        StackedCommitment::<F, H>::commit_to_retire(
+        StackedCommitment::<F>::commit_to_retire(
             stack.layout.clone(),
             &borrow(&stack.columns),
             Some((&store, ColumnsAt::From(0))),

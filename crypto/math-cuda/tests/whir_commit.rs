@@ -24,25 +24,12 @@ use math::field::goldilocks::GoldilocksField as F;
 use multilinear::mle::Mle;
 use multilinear::whir::{self, Domain};
 use multilinear::whir_commit::{CodewordCommitment, verify_opening};
-use multilinear::whir_hash::{Blake3Whir, DeviceHashKey, WhirHash};
 
 type FE = FieldElement<F>;
 
-/// The dispatch key `math-cuda` takes, from the configuration that names it.
-///
-/// ⚠ A MIRROR of `DeviceHashKey::into_math_cuda`, not a call to it. That method
-/// is `#[cfg(feature = "cuda")]` on `multilinear`, and `multilinear` is a plain
-/// dev-dependency here — enabling its cuda feature from this crate would be a
-/// dependency cycle through the crate under test. The production bridge is
-/// asserted total and bijective at compile time inside `multilinear`
-/// (`whir_hash.rs`); what this mirror can still get wrong is being written
-/// backwards, which `the_device_dispatch_really_selects_the_kernel_family`
-/// would catch — it requires the two keys to produce DIFFERENT trees, and a
-/// swapped mirror produces the same two trees in the other order.
-fn device_key<H: WhirHash>() -> math_cuda::DeviceHash {
-    match H::DEVICE {
-        DeviceHashKey::Blake3 => math_cuda::DeviceHash::Blake3,
-    }
+/// The kernel family the WHIR trees run (`multilinear::whir_hash`).
+fn device_key() -> math_cuda::DeviceHash {
+    math_cuda::DeviceHash::Blake3
 }
 
 /// A polynomial with no structure a kernel could accidentally satisfy.
@@ -53,18 +40,23 @@ fn poly(num_vars: usize, seed: u64) -> Mle<F> {
     Mle::new(evals).expect("power of two")
 }
 
-fn parity<H: WhirHash>(num_vars: usize, log_blowup: usize, log_folding: usize) {
+fn parity(num_vars: usize, log_blowup: usize, log_folding: usize) {
     let f = poly(num_vars, 1 + num_vars as u64);
     let raw: Vec<u64> = f.evals().iter().map(|v| *v.value()).collect();
     // No host fallback on this entry point: it hashes on the device or errors.
     let (device_codeword, nodes) =
-        math_cuda::whir::commit_codeword_to_host(&raw, log_blowup, log_folding, device_key::<H>())
-            .unwrap_or_else(|e| panic!("device commit under {} (needs a GPU): {e:?}", H::NAME));
+        math_cuda::whir::commit_codeword_to_host(&raw, log_blowup, log_folding, device_key())
+            .unwrap_or_else(|e| {
+                panic!(
+                    "device commit under {} (needs a GPU): {e:?}",
+                    multilinear::whir_hash::WHIR_HASH_NAME
+                )
+            });
 
     let domain = Domain::<F>::new(num_vars + log_blowup).expect("domain");
     let host_codeword =
         whir::encode::<F, F>(&whir::lift_coefficients(&f), &domain).expect("encode");
-    let host = CodewordCommitment::<_, H>::new(&host_codeword, log_folding).expect("host commit");
+    let host = CodewordCommitment::<_>::new(&host_codeword, log_folding).expect("host commit");
 
     assert_eq!(device_codeword.len(), host_codeword.len());
     for (i, (device, host)) in device_codeword.iter().zip(&host_codeword).enumerate() {
@@ -80,9 +72,14 @@ fn parity<H: WhirHash>(num_vars: usize, log_blowup: usize, log_folding: usize) {
         .map(|node| node.try_into().expect("32 bytes"))
         .collect();
     let codeword: Vec<FE> = device_codeword.into_iter().map(FE::from_raw).collect();
-    let device = CodewordCommitment::<_, H>::from_precomputed(codeword, nodes, log_folding)
+    let device = CodewordCommitment::<_>::from_precomputed(codeword, nodes, log_folding)
         .expect("device commitment");
-    assert_eq!(device.root(), host.root(), "roots differ under {}", H::NAME);
+    assert_eq!(
+        device.root(),
+        host.root(),
+        "roots differ under {}",
+        multilinear::whir_hash::WHIR_HASH_NAME
+    );
     assert_eq!(device.num_leaves(), host.num_leaves());
 
     // The root alone would pass on a tree whose inner nodes are garbage below
@@ -90,9 +87,9 @@ fn parity<H: WhirHash>(num_vars: usize, log_blowup: usize, log_folding: usize) {
     for index in [0, 1, device.num_leaves() / 3, device.num_leaves() - 1] {
         let opening = device.open(index).expect("open");
         assert!(
-            verify_opening::<_, H>(&device.root(), device.depth(), index, &opening),
+            verify_opening(&device.root(), device.depth(), index, &opening),
             "device opening at {index} does not verify under {}",
-            H::NAME
+            multilinear::whir_hash::WHIR_HASH_NAME
         );
         assert_eq!(
             opening.values,
@@ -106,24 +103,24 @@ fn parity<H: WhirHash>(num_vars: usize, log_blowup: usize, log_folding: usize) {
 /// 6 (6 = the `first6` schedule's first round), and the Möbius windows — below the contiguous
 /// kernel, exactly one window, one window plus a tiled level, and several full
 /// tiles with a partial one on top.
-fn every_shape<H: WhirHash>() {
-    parity::<H>(14, 2, 4);
-    parity::<H>(16, 2, 4);
-    parity::<H>(11, 1, 1);
-    parity::<H>(12, 3, 5);
+fn every_shape() {
+    parity(14, 2, 4);
+    parity(16, 2, 4);
+    parity(11, 1, 1);
+    parity(12, 3, 5);
 
-    parity::<H>(5, 2, 3);
-    parity::<H>(8, 2, 4);
-    parity::<H>(9, 1, 2);
-    parity::<H>(13, 2, 5);
-    parity::<H>(17, 1, 4);
+    parity(5, 2, 3);
+    parity(8, 2, 4);
+    parity(9, 1, 2);
+    parity(13, 2, 5);
+    parity(17, 1, 4);
 
     // ★ k = 6, the widest fold the stack runs (W2 `first6`: tree 0's leaves
     // are 64 base felts, 512 bytes, one leaf-kernel thread each). A production
     // height's shape, a smaller one, and four leaves.
-    parity::<H>(14, 2, 6);
-    parity::<H>(12, 2, 6);
-    parity::<H>(7, 1, 6);
+    parity(14, 2, 6);
+    parity(12, 2, 6);
+    parity(7, 1, 6);
 }
 
 /// ★ Blowup 2 (`LAMBDA_VM_ZF_WHIR_BLOWUP=2`): the device commit at the rate's
@@ -133,16 +130,16 @@ fn every_shape<H: WhirHash>() {
 #[test]
 fn device_commit_matches_the_host_pipeline_at_blowup_two() {
     for (num_vars, log_folding) in [(16usize, 6usize), (13, 6), (14, 4), (15, 4)] {
-        parity::<Blake3Whir>(num_vars, 1, log_folding);
+        parity(num_vars, 1, log_folding);
     }
 }
 
-/// ★ The same under standard 7-round BLAKE3 (`Blake3Whir`): the device's
+/// ★ The same under standard 7-round BLAKE3 (`whir_hash`): the device's
 /// coset leaves and binary tree (compiled at 7 rounds whatever the STARK
 /// cubin's count) are the host's `Blake3Std` tree at every shape.
 #[test]
 fn device_commit_matches_the_host_pipeline_under_blake3_std() {
-    every_shape::<Blake3Whir>();
+    every_shape();
 }
 
 /// ★ An extension codeword's tree (a later round's fold blocks, 2^k ext3
@@ -162,10 +159,9 @@ fn device_ext3_commit_matches_the_host_under_blake3_std() {
             .iter()
             .flat_map(|v| v.value().iter().map(|c| *c.value()))
             .collect();
-        let nodes =
-            math_cuda::whir::commit_codeword_ext3(&raw, log_folding, device_key::<Blake3Whir>())
-                .expect("device ext3 commit (needs a GPU)");
-        let host = CodewordCommitment::<_, Blake3Whir>::new(&values, log_folding).expect("host");
+        let nodes = math_cuda::whir::commit_codeword_ext3(&raw, log_folding, device_key())
+            .expect("device ext3 commit (needs a GPU)");
+        let host = CodewordCommitment::<_>::new(&values, log_folding).expect("host");
         assert_eq!(
             &nodes[..32],
             &host.root()[..],

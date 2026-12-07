@@ -26,7 +26,6 @@ use multilinear::{
     whir::Domain,
     whir_chain::{ArgueFormat, ChainConfig, GkrLadder, GkrPack, GroupFold},
     whir_commit::{Commitment, TreeDrop},
-    whir_hash::{Blake3Whir, WhirHash},
 };
 
 use crate::constraints::builder::EmptyConstraints;
@@ -55,8 +54,7 @@ use super::phase_b_overlap_tests::config_for;
 pub(super) type FE = FieldElement<Fp>;
 pub(super) type EE = FieldElement<Ext>;
 pub(super) type Air = AirWithBuses<Fp, Ext, NullBoundaryConstraintBuilder, (), EmptyConstraints>;
-pub(super) type H = Blake3Whir;
-pub(super) type T = <H as WhirHash>::Sponge;
+pub(super) type T = multilinear::whir_hash::WhirSponge;
 
 /// `(x, y, x ⊕ y)` over two-bit `x, y`.
 const LOCAL_XOR: u64 = 46;
@@ -418,7 +416,7 @@ pub(super) fn prove(
             .expect("a table")
         })
         .collect();
-    let mut committed = BlockCommitted::commit::<H, T>(
+    let mut committed = BlockCommitted::commit::<T>(
         tables,
         &SIZES,
         config,
@@ -430,8 +428,8 @@ pub(super) fn prove(
         committed = committed.with_local_lookups(local);
     }
     let order: Vec<usize> = (0..SIZES.len()).collect();
-    let mut transcript = H::sponge();
-    multilinear_block::block_prove_in_order::<Fp, Ext, _, H>(
+    let mut transcript = multilinear::whir_hash::whir_sponge();
+    multilinear_block::block_prove_in_order::<Fp, Ext, _>(
         committed,
         config,
         &mut transcript,
@@ -519,8 +517,8 @@ fn verify(
         .iter()
         .map(|layout| Domain::new(layout.n_stack() + config.log_blowup).expect("a domain"))
         .collect();
-    let mut transcript = H::sponge();
-    multilinear_block::block_verify_with::<Fp, Ext, _, H>(
+    let mut transcript = multilinear::whir_hash::whir_sponge();
+    multilinear_block::block_verify_with::<Fp, Ext, _>(
         &proved.0,
         &proved.4,
         &proved.1,

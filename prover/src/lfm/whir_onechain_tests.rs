@@ -19,7 +19,6 @@ use multilinear::whir_chain::{
     RoundOpenings, WhirFolds,
 };
 use multilinear::whir_commit::Commitment;
-use multilinear::whir_hash::{Blake3Whir, WhirHash};
 use multilinear::whir_round::GroupedRoundProof;
 
 use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
@@ -222,7 +221,7 @@ fn build_over(case: &Case, group: GroupFold, other: Option<(usize, u64)>) -> Fix
         .zip(&points)
         .map(|(c, p)| c.evaluate_in::<E>(p).expect("a column takes its own point"))
         .collect();
-    fn run<H: WhirHash, T: IsTranscript<E>>(
+    fn run<T: IsTranscript<E>>(
         layout: &StackedLayout,
         borrowed: &[&Mle<F>],
         points: &[Vec<FEE>],
@@ -230,9 +229,9 @@ fn build_over(case: &Case, group: GroupFold, other: Option<(usize, u64)>) -> Fix
         cfg: &ChainConfig,
         transcript: fn() -> T,
     ) -> (Vec<Commitment>, StackedProof<F, E>, Domain<F>) {
-        let stacked = StackedCommitment::<F, H>::commit(layout.clone(), borrowed, None, cfg)
+        let stacked = StackedCommitment::<F>::commit(layout.clone(), borrowed, None, cfg)
             .expect("the group commits");
-        let proof = multilinear::stacked_eval::prove::<F, E, T, H, _>(
+        let proof = multilinear::stacked_eval::prove::<F, E, T, _>(
             &stacked,
             borrowed,
             None,
@@ -245,7 +244,7 @@ fn build_over(case: &Case, group: GroupFold, other: Option<(usize, u64)>) -> Fix
         (stacked.roots(), proof, stacked.domain().clone())
     }
     let (roots, proof, domain) = match case.base {
-        Base::B3 => run::<Blake3Whir, _>(&layout, &borrowed, &points, &values, &cfg, || {
+        Base::B3 => run(&layout, &borrowed, &points, &values, &cfg, || {
             B3Host::new(&[])
         }),
     };
@@ -296,8 +295,8 @@ fn host_verify<T: IsTranscript<E>>(
     transcript: &mut T,
 ) -> Result<(), multilinear::Error> {
     macro_rules! verify_under {
-        ($h:ty) => {
-            multilinear::stacked_eval::verify::<F, E, T, $h>(
+        () => {
+            multilinear::stacked_eval::verify::<F, E, T>(
                 proof,
                 &f.layout,
                 &f.roots,
@@ -310,7 +309,7 @@ fn host_verify<T: IsTranscript<E>>(
         };
     }
     match f.base {
-        Base::B3 => verify_under!(Blake3Whir),
+        Base::B3 => verify_under!(),
     }
 }
 
@@ -509,8 +508,8 @@ fn machine_refusal(
 /// The host's refusal of `proof` with its cause, or `None` when it accepts.
 fn host_refusal(f: &Fixture, proof: &StackedProof<F, E>) -> Option<Refusal> {
     macro_rules! traced_under {
-        ($h:ty, $t:expr) => {
-            multilinear::stacked_eval::verify_traced::<F, E, _, $h>(
+        ($t:expr) => {
+            multilinear::stacked_eval::verify_traced::<F, E, _>(
                 proof,
                 &f.layout,
                 &f.roots,
@@ -523,7 +522,7 @@ fn host_refusal(f: &Fixture, proof: &StackedProof<F, E>) -> Option<Refusal> {
         };
     }
     match f.base {
-        Base::B3 => traced_under!(Blake3Whir, B3Host::new(&[])),
+        Base::B3 => traced_under!(B3Host::new(&[])),
     }
     .err()
 }
@@ -661,8 +660,8 @@ fn grouped_openings_at_blowup_2_execute_and_are_refused_at_blowup_4() {
 
         let four = build(&case, GroupFold::Indexed);
         macro_rules! refused_by_four {
-            ($h:ty, $t:expr) => {
-                multilinear::stacked_eval::verify::<F, E, _, $h>(
+            ($t:expr) => {
+                multilinear::stacked_eval::verify::<F, E, _>(
                     &half.proof,
                     &half.layout,
                     &half.roots,
@@ -676,7 +675,7 @@ fn grouped_openings_at_blowup_2_execute_and_are_refused_at_blowup_4() {
             };
         }
         let host = match half.base {
-            Base::B3 => refused_by_four!(Blake3Whir, B3Host::new(&[])),
+            Base::B3 => refused_by_four!(B3Host::new(&[])),
         };
         assert!(host, "{}: the host at blowup 4 must refuse it", half.name);
         assert!(

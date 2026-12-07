@@ -21,7 +21,6 @@ use multilinear::{
     whir::Domain,
     whir_chain::{ArgueFormat, ChainConfig, ChainFormat, GrindBits, GroupFold},
     whir_commit::TreeDrop,
-    whir_hash::{Blake3Whir, WhirHash},
 };
 
 use crate::constraints::builder::EmptyConstraints;
@@ -44,7 +43,6 @@ use crate::traits::AIR;
 
 type FE = FieldElement<Fp>;
 pub(super) type Air = AirWithBuses<Fp, Ext, NullBoundaryConstraintBuilder, (), EmptyConstraints>;
-pub(super) type H = Blake3Whir;
 
 /// The example's three tables (CPU, ADD, MUL), this many times over: the bus
 /// balances in each copy, so it balances over the block.
@@ -160,10 +158,10 @@ fn prepared_columns() -> Vec<Vec<Mle<Fp>>> {
 }
 
 /// Each prepared stack committed over its columns.
-fn prepared_commitments<Hh: WhirHash>(
+fn prepared_commitments(
     columns: &[Vec<Mle<Fp>>],
     config: &ChainConfig,
-) -> Vec<StackedCommitment<Fp, Hh>> {
+) -> Vec<StackedCommitment<Fp>> {
     PREPARED
         .iter()
         .zip(columns)
@@ -171,7 +169,7 @@ fn prepared_commitments<Hh: WhirHash>(
             let shapes: Vec<(usize, usize)> =
                 tables.iter().map(|&(t, n)| (n, num_vars(t))).collect();
             let layout = global_layout(&shapes, config.format.stack).expect("a layout");
-            StackedCommitment::<Fp, Hh>::commit(
+            StackedCommitment::<Fp>::commit(
                 layout,
                 &multilinear::stacking::borrow(columns),
                 None,
@@ -218,25 +216,24 @@ fn prove_block_reordered(
     fault: &dyn Fn(&mut BlockCommitted<'_, Fp, Ext>),
     reorder: Option<&PhaseBReorder<'_>>,
 ) -> (Result<BlockProved<Fp, Ext>, MlError>, Vec<Heard>) {
-    prove_block_placed::<H>(config, overlap, order, faults, fault, reorder, false)
+    prove_block_placed(config, overlap, order, faults, fault, reorder, false)
 }
 
-/// [`prove_block`] under the hash `Hh`.
-pub(super) fn prove_block_under<Hh: WhirHash>(
+pub(super) fn prove_block_under(
     config: &ChainConfig,
     overlap: PhaseBOverlap,
     order: &[usize],
     faults: OverlapFaults,
     fault: &dyn Fn(&mut BlockCommitted<'_, Fp, Ext>),
 ) -> (Result<BlockProved<Fp, Ext>, MlError>, Vec<Heard>) {
-    prove_block_placed::<Hh>(config, overlap, order, faults, fault, None, false)
+    prove_block_placed(config, overlap, order, faults, fault, None, false)
 }
 
 /// [`prove_block_reordered`] with the prepared stacks held (as committed) or,
 /// when `retired`, committed and let go ([`PreparedCommitment::Retired`]):
 /// each revived at its group's opening, after the group's own codewords have
 /// gone.
-fn prove_block_placed<Hh: WhirHash>(
+fn prove_block_placed(
     config: &ChainConfig,
     overlap: PhaseBOverlap,
     order: &[usize],
@@ -245,7 +242,7 @@ fn prove_block_placed<Hh: WhirHash>(
     reorder: Option<&PhaseBReorder<'_>>,
     retired: bool,
 ) -> (Result<BlockProved<Fp, Ext>, MlError>, Vec<Heard>) {
-    prove_block_with::<Hh>(
+    prove_block_with(
         config, overlap, order, faults, fault, reorder, retired, None,
     )
 }
@@ -257,7 +254,7 @@ pub(super) type PhaseA<'c> = dyn for<'a> Fn(Vec<CommittedTable<'a, Fp, Ext>>, &C
 
 /// [`prove_block_placed`] with `phase_a` committing the block when given.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn prove_block_with<Hh: WhirHash>(
+pub(super) fn prove_block_with(
     config: &ChainConfig,
     overlap: PhaseBOverlap,
     order: &[usize],
@@ -270,7 +267,7 @@ pub(super) fn prove_block_with<Hh: WhirHash>(
     let airs = airs();
     let config = *config;
     let columns = prepared_columns();
-    let mut commitments = prepared_commitments::<Hh>(&columns, &config);
+    let mut commitments = prepared_commitments(&columns, &config);
     let retired_stacks: Vec<multilinear::stacked_eval::RetiredStack<Fp>> = if retired {
         commitments
             .drain(..)
@@ -283,7 +280,7 @@ pub(super) fn prove_block_with<Hh: WhirHash>(
         .iter()
         .map(|c| multilinear::stacking::borrow(c))
         .collect();
-    let prepared: Vec<BlockPrepared<'_, Fp, Hh>> = PREPARED
+    let prepared: Vec<BlockPrepared<'_, Fp>> = PREPARED
         .iter()
         .enumerate()
         .zip(&borrowed)
@@ -302,7 +299,7 @@ pub(super) fn prove_block_with<Hh: WhirHash>(
         .collect();
     let committed = match phase_a {
         Some(phase_a) => phase_a(tables(&airs), &config),
-        None => BlockCommitted::commit::<Hh, <Hh as WhirHash>::Sponge>(
+        None => BlockCommitted::commit::<multilinear::whir_hash::WhirSponge>(
             tables(&airs),
             &SIZES,
             &config,
@@ -332,8 +329,8 @@ pub(super) fn prove_block_with<Hh: WhirHash>(
             .unwrap_or_else(|e| e.into_inner())
             .push((opened.group, share));
     };
-    let mut transcript = Hh::sponge();
-    let proved = multilinear_block::block_prove_in_order::<Fp, Ext, _, Hh>(
+    let mut transcript = multilinear::whir_hash::whir_sponge();
+    let proved = multilinear_block::block_prove_in_order::<Fp, Ext, _>(
         block,
         &config,
         &mut transcript,
@@ -369,11 +366,10 @@ pub(super) fn verify_block(
     commit_ood: &[FieldElement<Ext>],
     checks: VerifierChecks,
 ) -> Result<(), MlError> {
-    verify_block_under::<H>(config, proved, commit_ood, checks)
+    verify_block_under(config, proved, commit_ood, checks)
 }
 
-/// [`verify_block`] under the hash `Hh`.
-pub(super) fn verify_block_under<Hh: WhirHash>(
+pub(super) fn verify_block_under(
     config: &ChainConfig,
     proved: &BlockProved<Fp, Ext>,
     commit_ood: &[FieldElement<Ext>],
@@ -423,7 +419,7 @@ pub(super) fn verify_block_under<Hh: WhirHash>(
         .map(|layout| Domain::new(layout.n_stack() + config.log_blowup).expect("a domain"))
         .collect();
     let prepared = prepared_columns();
-    let commitments = prepared_commitments::<Hh>(&prepared, &config);
+    let commitments = prepared_commitments(&prepared, &config);
     let roots: Vec<Vec<multilinear::whir_commit::Commitment>> =
         commitments.iter().map(StackedCommitment::roots).collect();
     let prepared_checks: Vec<BlockPreparedCheck<'_, Fp>> = PREPARED
@@ -440,8 +436,8 @@ pub(super) fn verify_block_under<Hh: WhirHash>(
             },
         )
         .collect();
-    let mut transcript = Hh::sponge();
-    multilinear_block::block_verify_with::<Fp, Ext, _, Hh>(
+    let mut transcript = multilinear::whir_hash::whir_sponge();
+    multilinear_block::block_verify_with::<Fp, Ext, _>(
         &proved.0,
         commit_ood,
         &proved.1,
@@ -604,7 +600,7 @@ fn retired_prepared_stacks_prove_the_held_stacks_bytes() {
             ("beside, in order", in_order(), PhaseBOverlap::On),
             ("beside, reversed", reversed.clone(), PhaseBOverlap::On),
         ] {
-            let (proved, _) = prove_block_placed::<H>(
+            let (proved, _) = prove_block_placed(
                 &config(argue),
                 overlap,
                 &order,
@@ -647,7 +643,7 @@ fn uploads_at_each_groups_turn_prove_the_same_bytes() {
     for (argue, before) in ARGUES.into_iter().zip(BEFORE_THE_OVERLAP) {
         for retired in [false, true] {
             for overlap in [PhaseBOverlap::Off, PhaseBOverlap::On] {
-                let (proved, _) = prove_block_placed::<H>(
+                let (proved, _) = prove_block_placed(
                     &config(argue),
                     overlap,
                     &in_order(),
@@ -973,7 +969,7 @@ fn the_planned_overlap_under_retired_stacks_proves_the_same_bytes() {
     let n = SIZES.len();
     for (argue, before) in ARGUES.into_iter().zip(BEFORE_THE_OVERLAP) {
         for planned in [false, true] {
-            let (proved, _) = prove_block_placed::<H>(
+            let (proved, _) = prove_block_placed(
                 &config(argue),
                 PhaseBOverlap::Off,
                 &in_order(),
@@ -1013,7 +1009,7 @@ fn the_planned_overlaps_fallbacks_prove_the_same_bytes() {
     let argue = ARGUES[0];
     let before = BEFORE_THE_OVERLAP[0];
     let planned = |faults: OverlapFaults| {
-        prove_block_placed::<H>(
+        prove_block_placed(
             &config(argue),
             PhaseBOverlap::Off,
             &in_order(),

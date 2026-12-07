@@ -46,8 +46,8 @@ pub fn identity_line(proof: &MultiProof) -> Result<[u8; 32], String> {
     Ok(digest.into())
 }
 
-/// Serialized byte length. All [`multilinear::whir_hash::WhirHash`] configurations use 32-byte
-/// commitments, so changing the hash should preserve this length.
+/// Serialized byte length. WHIR commitments are 32 bytes
+/// ([`multilinear::whir_commit::Commitment`]).
 pub fn serialized_len(proof: &MultiProof) -> Result<usize, String> {
     Ok(rkyv::to_bytes::<rkyv::rancor::Error>(proof)
         .map_err(|e| format!("the proof did not serialize: {e}"))?

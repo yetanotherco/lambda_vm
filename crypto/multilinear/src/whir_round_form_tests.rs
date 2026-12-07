@@ -48,12 +48,10 @@ use crate::{
         WhirRounds, check_round_form, commit, prove, round_form_faults::Fault, verify,
     },
     whir_commit::{CodewordCommitment, CosetOpening},
-    whir_hash::{Blake3Whir, WhirHash},
 };
 
 type FE = FieldElement<F>;
 type EE = FieldElement<Ext>;
-type H = Blake3Whir;
 
 fn with<R>(fault: Fault, f: impl FnOnce() -> R) -> R {
     crate::whir_chain::round_form_faults::with(fault, f)
@@ -125,8 +123,8 @@ fn whir(
         .expect("a tested shrink")
 }
 
-fn sponge() -> <H as WhirHash>::Sponge {
-    let mut t = H::sponge();
+fn sponge() -> crate::whir_hash::WhirSponge {
+    let mut t = crate::whir_hash::whir_sponge();
     t.append_bytes(b"round-form");
     t
 }
@@ -135,7 +133,7 @@ fn sponge() -> <H as WhirHash>::Sponge {
 struct Single {
     z: Vec<EE>,
     y: EE,
-    commitment: CodewordCommitment<F, H>,
+    commitment: CodewordCommitment<F>,
     domain: Domain<F>,
     proof: ChainProof<F, Ext>,
 }
@@ -144,8 +142,8 @@ fn single(cfg: &ChainConfig, n: usize, seed: u64) -> Single {
     let f = mle(n, seed);
     let z = point(n, seed);
     let y = f.evaluate_in(&z).unwrap();
-    let (commitment, domain) = commit::<F, H>(&f, cfg, true).unwrap();
-    let proof = prove::<F, Ext, _, H>(&f, &z, &commitment, &domain, cfg, &mut sponge()).unwrap();
+    let (commitment, domain) = commit::<F>(&f, cfg, true).unwrap();
+    let proof = prove::<F, Ext, _>(&f, &z, &commitment, &domain, cfg, &mut sponge()).unwrap();
     Single {
         z,
         y,
@@ -156,7 +154,7 @@ fn single(cfg: &ChainConfig, n: usize, seed: u64) -> Single {
 }
 
 fn check(s: &Single, proof: &ChainProof<F, Ext>, cfg: &ChainConfig) -> Result<(), Error> {
-    verify::<F, Ext, _, H>(
+    verify::<F, Ext, _>(
         proof,
         &s.commitment.root(),
         &s.z,
@@ -305,10 +303,10 @@ fn a_target_that_does_not_size_round_zero_is_refused() {
         })
     );
     let f = mle(13, 3);
-    let (commitment, domain) = commit::<F, H>(&f, &off, true).unwrap();
+    let (commitment, domain) = commit::<F>(&f, &off, true).unwrap();
     let z = point(13, 3);
     assert!(matches!(
-        prove::<F, Ext, _, H>(&f, &z, &commitment, &domain, &off, &mut sponge()),
+        prove::<F, Ext, _>(&f, &z, &commitment, &domain, &off, &mut sponge()),
         Err(Error::RoundFormTarget { .. })
     ));
     let s = single(&c, 13, 3);
@@ -348,7 +346,6 @@ fn a_final_polynomial_round_trips_under_the_round_form() {
 /// polynomial; each verifies, and a run's round 0 carries no successor block.
 #[test]
 fn grouped_and_joint_runs_round_trip_under_the_round_form() {
-    type B = Blake3Whir;
     let n_stack = 12;
     let heights = [12usize, 12, 11, 12, 10, 12, 12];
     for trees in [Round0Trees::Each, Round0Trees::One] {
@@ -362,7 +359,7 @@ fn grouped_and_joint_runs_round_trip_under_the_round_form() {
                 cfg.format.cap = CapPolicy::Fixed(2);
                 let cfg = cfg.with_whir_rounds(3, 40, n_stack).unwrap();
                 let label = format!("{trees:?} {leaves:?} {final_poly:?}");
-                let r = stacked_round_trip::<B>(&heights, n_stack, &cfg, |_| {});
+                let r = stacked_round_trip(&heights, n_stack, &cfg, |_| {});
                 r.unwrap_or_else(|e| panic!("{label}: {e:?}"));
             }
         }
@@ -371,7 +368,7 @@ fn grouped_and_joint_runs_round_trip_under_the_round_form() {
 
 /// Commits `heights` as one stack under `cfg`, proves every column at its own
 /// point, lets `tamper` change the proof, and verifies.
-fn stacked_round_trip<B: WhirHash>(
+fn stacked_round_trip(
     heights: &[usize],
     n_stack: usize,
     cfg: &ChainConfig,
@@ -394,21 +391,21 @@ fn stacked_round_trip<B: WhirHash>(
         .collect();
     let layout = StackedLayout::build(heights, n_stack).unwrap();
     let committed =
-        StackedCommitment::<F, B>::commit(layout.clone(), &borrow(&columns), None, cfg).unwrap();
+        StackedCommitment::<F>::commit(layout.clone(), &borrow(&columns), None, cfg).unwrap();
     let roots = committed.roots();
     let domain = committed.domain().clone();
-    let label = |mut t: B::Sponge| {
+    let label = |mut t: crate::whir_hash::WhirSponge| {
         t.append_bytes(b"round-form-stack");
         t
     };
-    let mut proof = prove_stacked::<F, Ext, _, B, _>(
+    let mut proof = prove_stacked::<F, Ext, _, _>(
         &committed,
         &borrow(&columns),
         None,
         &Claimed::PerColumn(&points),
         &values,
         cfg,
-        &mut label(B::sponge()),
+        &mut label(crate::whir_hash::whir_sponge()),
     )
     .unwrap();
     for chain in &proof.polys {
@@ -419,7 +416,7 @@ fn stacked_round_trip<B: WhirHash>(
         }
     }
     tamper(&mut proof);
-    verify_traced::<F, Ext, _, B>(
+    verify_traced::<F, Ext, _>(
         &proof,
         &layout,
         &roots,
@@ -427,7 +424,7 @@ fn stacked_round_trip<B: WhirHash>(
         &values,
         &domain,
         cfg,
-        &mut label(B::sponge()),
+        &mut label(crate::whir_hash::whir_sponge()),
     )
 }
 
@@ -452,7 +449,7 @@ fn a_false_evaluation_is_refused_and_accepted_only_without_the_shift_claims() {
         let cfg = whir(1, first, 4, shrink, n, 40);
         let f = mle(n, 77);
         let z = point(n, 4);
-        let (commitment, domain) = commit::<F, H>(&f, &cfg, true).unwrap();
+        let (commitment, domain) = commit::<F>(&f, &cfg, true).unwrap();
         // f' = f + δ at cube point a: f'(z) = f(z) + δ·eq(z, a).
         let a = 5usize;
         let delta = FE::from(12345u64);
@@ -466,11 +463,10 @@ fn a_false_evaluation_is_refused_and_accepted_only_without_the_shift_claims() {
             "a false claim about f"
         );
 
-        let forge = || {
-            prove::<F, Ext, _, H>(&forged, &z, &commitment, &domain, &cfg, &mut sponge()).unwrap()
-        };
+        let forge =
+            || prove::<F, Ext, _>(&forged, &z, &commitment, &domain, &cfg, &mut sponge()).unwrap();
         let check = |proof: &ChainProof<F, Ext>| {
-            verify::<F, Ext, _, H>(
+            verify::<F, Ext, _>(
                 proof,
                 &commitment.root(),
                 &z,
@@ -511,7 +507,7 @@ fn every_convention_of_a_shift_claim_is_load_bearing() {
     let mut grouped = fri(1, Some(4), 4, 12, 40);
     grouped.format.group = GroupFold::Indexed;
     let grouped = grouped.with_whir_rounds(3, 40, 12).unwrap();
-    stacked_round_trip::<Blake3Whir>(&[12, 12, 11], 12, &grouped, |_| {}).unwrap();
+    stacked_round_trip(&[12, 12, 11], 12, &grouped, |_| {}).unwrap();
     for fault in [
         Fault::ShiftPointUnfolded,
         Fault::ShiftPointOneSquaringShort,
@@ -523,7 +519,7 @@ fn every_convention_of_a_shift_claim_is_load_bearing() {
                 "{fault:?}: a single chain"
             );
             assert!(
-                stacked_round_trip::<Blake3Whir>(&[12, 12, 11], 12, &grouped, |_| {}).is_err(),
+                stacked_round_trip(&[12, 12, 11], 12, &grouped, |_| {}).is_err(),
                 "{fault:?}: a grouped run"
             );
         });
@@ -614,18 +610,18 @@ fn the_order_of_a_round_form_round_is_pinned() {
     let f = mle(n, 2);
     let z = point(n, 2);
     let y = f.evaluate_in(&z).unwrap();
-    let (commitment, domain) = commit::<F, H>(&f, &cfg, true).unwrap();
+    let (commitment, domain) = commit::<F>(&f, &cfg, true).unwrap();
     let mut t = Recording {
         inner: sponge(),
         ops: Vec::new(),
     };
-    let proof = prove::<F, Ext, _, H>(&f, &z, &commitment, &domain, &cfg, &mut t).unwrap();
+    let proof = prove::<F, Ext, _>(&f, &z, &commitment, &domain, &cfg, &mut t).unwrap();
     let prover = t.ops;
     let mut t = Recording {
         inner: sponge(),
         ops: Vec::new(),
     };
-    verify::<F, Ext, _, H>(&proof, &commitment.root(), &z, y, &domain, &cfg, &mut t).unwrap();
+    verify::<F, Ext, _>(&proof, &commitment.root(), &z, y, &domain, &cfg, &mut t).unwrap();
     assert_eq!(prover, t.ops, "the prover's and the verifier's transcripts");
 
     let q0 = cfg.round_queries(n)[0];
@@ -755,7 +751,7 @@ fn a_grouped_round_zero_with_a_successor_block_is_refused() {
     let mut cfg = fri(1, Some(4), 4, 12, 40);
     cfg.format.group = GroupFold::Indexed;
     let cfg = cfg.with_whir_rounds(3, 40, 12).unwrap();
-    let r = stacked_round_trip::<Blake3Whir>(&[12, 12, 11], 12, &cfg, |proof| {
+    let r = stacked_round_trip(&[12, 12, 11], 12, &cfg, |proof| {
         match &mut proof.polys[0].rounds[0].openings {
             RoundOpenings::BaseGrouped(p) => {
                 let extra = CosetOpening {
@@ -1155,9 +1151,9 @@ fn a_chain_past_the_union_bound_is_refused() {
     assert!(small.rounds(n) > w.union_rounds());
     let f = mle(n, 3);
     let z = point(n, 3);
-    let (commitment, domain) = commit::<F, H>(&f, &small, true).unwrap();
+    let (commitment, domain) = commit::<F>(&f, &small, true).unwrap();
     assert!(matches!(
-        prove::<F, Ext, _, H>(&f, &z, &commitment, &domain, &small, &mut sponge()),
+        prove::<F, Ext, _>(&f, &z, &commitment, &domain, &small, &mut sponge()),
         Err(Error::RoundFormUnion { .. })
     ));
     let sized = whir(1, Some(4), 4, 3, n, 40);
@@ -1226,7 +1222,7 @@ fn the_out_of_domain_point_is_kept_off_the_successors_domain() {
     // Round 0's out-of-domain point is the fifth draw: four sumcheck
     // challenges first (`the_order_of_a_round_form_round_is_pinned`).
     let rigged = |s: &Single| {
-        verify::<F, Ext, _, H>(
+        verify::<F, Ext, _>(
             &s.proof,
             &s.commitment.root(),
             &s.z,
@@ -1341,7 +1337,7 @@ fn a_proof_under_caps_by_q_is_refused_without_them() {
         .unwrap()
         .with_caps_by_queries()
         .unwrap();
-    stacked_round_trip::<Blake3Whir>(&[12, 12, 11, 12], 12, &grouped, |_| {}).unwrap();
+    stacked_round_trip(&[12, 12, 11, 12], 12, &grouped, |_| {}).unwrap();
 }
 
 // ───────────────────────────── the card ──────────────────────────────────────
@@ -1376,9 +1372,9 @@ macro_rules! bytes {
 /// Commits, proves and verifies a stack under `cfg`, returning the proof's
 /// bytes.
 #[cfg(feature = "cuda")]
-fn stacked_bytes<B: WhirHash>(heights: &[usize], n_stack: usize, cfg: &ChainConfig) -> Vec<u8> {
+fn stacked_bytes(heights: &[usize], n_stack: usize, cfg: &ChainConfig) -> Vec<u8> {
     let mut out = Vec::new();
-    stacked_round_trip::<B>(heights, n_stack, cfg, |proof| out = bytes!(&*proof))
+    stacked_round_trip(heights, n_stack, cfg, |proof| out = bytes!(&*proof))
         .expect("the proof verifies");
     out
 }
@@ -1435,9 +1431,9 @@ fn a_round_form_proof_on_the_card_is_the_hosts_byte_for_byte() {
         stack.format.final_poly = FinalPoly::vars(5).unwrap();
         stack.format.cap = CapPolicy::Fixed(3);
         let stack = stack.with_whir_rounds(shrink, 48, 16).unwrap();
-        let host = on_the_host(|| stacked_bytes::<Blake3Whir>(&heights, 16, &stack));
+        let host = on_the_host(|| stacked_bytes(&heights, 16, &stack));
         crate::gpu::reset_call_counters();
-        let card = stacked_bytes::<Blake3Whir>(&heights, 16, &stack);
+        let card = stacked_bytes(&heights, 16, &stack);
         assert_eq!(crate::gpu::round_form_host_encodes(), 0, "shrink {shrink}");
         assert!(crate::gpu::shift_claim_batches() > 0, "shrink {shrink}");
         assert_eq!(card, host, "a grouped stack at shrink {shrink}");

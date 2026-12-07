@@ -10,7 +10,7 @@
 use multilinear::{Error as MlError, whir_chain::ArgueFormat};
 
 use super::phase_b_overlap_tests::{
-    ARGUES, BEFORE_THE_OVERLAP, H, Heard, SIZES, bytes, config, digest, in_order, prove_block_with,
+    ARGUES, BEFORE_THE_OVERLAP, Heard, SIZES, bytes, config, digest, in_order, prove_block_with,
     verify,
 };
 use crate::multilinear_block::{BlockCommitted, BlockProved, OverlapFaults, PhaseBOverlap};
@@ -46,7 +46,7 @@ fn prove_split(
         Split::OptedIn => block.set_two_card_split(Some(keep.clone()), false),
         Split::OnHost => block.set_two_card_split(Some(keep.clone()), true),
     };
-    prove_block_with::<H>(
+    prove_block_with(
         &config(argue),
         overlap,
         order,
@@ -332,7 +332,7 @@ fn a_re_ranking_hook_under_two_drivers_proves_the_same_bytes() {
                     block.set_two_card_split(Some(keep.clone()), true);
                 }
             };
-            prove_block_with::<H>(
+            prove_block_with(
                 &config(argue),
                 PhaseBOverlap::On,
                 &in_order(),
@@ -638,7 +638,7 @@ fn inproc_driver_reverses_phase_b_and_releases_work_on_error() {
     let order: Vec<_> = in_order().into_iter().rev().collect();
     let config = config(ArgueFormat::PerTable);
     let prove = |remote, faults| {
-        prove_block_with::<H>(
+        prove_block_with(
             &config,
             PhaseBOverlap::Off,
             &order,
@@ -717,7 +717,7 @@ fn prove_with_worker_fault(
     let order: Vec<_> = std::iter::once(group)
         .chain(in_order().into_iter().filter(|&g| g != group))
         .collect();
-    prove_block_with::<H>(
+    prove_block_with(
         &config(ArgueFormat::PerTable),
         PhaseBOverlap::Off,
         &order,

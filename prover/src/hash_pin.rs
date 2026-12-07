@@ -1,6 +1,5 @@
 //! The BLAKE3 base, and the W-LFM ids' retired hash-socket tag.
 
-pub type BlockWhirHash = multilinear::whir_hash::Blake3Whir;
 pub const BLOCK_BASE: stark::proof::options::BaseFormat =
     stark::proof::options::BaseFormat::B3_WHIR;
 

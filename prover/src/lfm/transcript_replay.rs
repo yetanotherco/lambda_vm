@@ -633,7 +633,7 @@ impl ByteString {
         self.len == 0
     }
 
-    /// Hash with the configured byte hash, as grinding does through `GrindingDigest<H>`. An
+    /// Hash with the configured byte hash, as grinding does through `GrindingDigest`. An
     /// algebraic caller handles its encoding before constructing a byte string.
     pub fn wrap_hash(&self, b: &mut LfmBuilder) -> edsl::WrapDigest {
         let packed = pack_pieces(&self.pieces, b);

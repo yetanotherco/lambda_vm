@@ -485,11 +485,11 @@ impl WhirBlockPlan {
     }
 
     /// ★ The plan over a block whose base is the 7-round BLAKE3 base
-    /// (`BaseFormat::B3_WHIR`, `Blake3Whir`): its programs replay the base's
+    /// (`BaseFormat::B3_WHIR`, `whir_hash`): its programs replay the base's
     /// `Blake3Std` transcript, hash its leaves and binary paths with
     /// `Blake3Std` (the joint leaf from its prefix's midstate), carry every
     /// root as two words, and take the lean tables' compressions. The
-    /// prepared roots are committed under `Blake3Whir` on the host, or are
+    /// prepared roots are committed under `whir_hash` on the host, or are
     /// the prover's own (`prepared_roots`).
     ///
     /// Programs only: what proves or verifies them, and whether a process may,
@@ -2086,9 +2086,11 @@ fn plan_local(frame: &BlockFrame, groups: &[Vec<u32>]) -> Result<PlanLocal, Stri
     let refs = frame.airs.air_refs();
     let buses = crate::tables::local_bytes::LOCAL_BUSES.to_vec();
     let air_of = |i: usize| refs.get(i).copied();
-    let digests = crate::block_whir::local_digests::<
-        <crate::hash_pin::BlockWhirHash as multilinear::whir_hash::WhirHash>::Sponge,
-    >(groups, &frame.shapes, air_of)
+    let digests = crate::block_whir::local_digests::<multilinear::whir_hash::WhirSponge>(
+        groups,
+        &frame.shapes,
+        air_of,
+    )
     .map_err(|e| format!("local digests: {e:?}"))?;
     if digests.len() != frame.order.len() {
         return Err(format!(
@@ -3855,10 +3857,7 @@ fn commit_prepared(
     config: &multilinear::whir_chain::ChainConfig,
 ) -> Result<Vec<Commitment>, crate::Error> {
     // The verifier derives these roots on the host. The prover supplies its own.
-    Ok(
-        crate::block_whir::commit_group_on_host::<crate::hash_pin::BlockWhirHash>(stack, config)?
-            .roots,
-    )
+    Ok(crate::block_whir::commit_group_on_host(stack, config)?.roots)
 }
 
 #[cfg(test)]

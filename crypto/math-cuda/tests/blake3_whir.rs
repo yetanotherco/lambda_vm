@@ -12,7 +12,6 @@ use math::field::goldilocks::GoldilocksField as F;
 use multilinear::mle::Mle;
 use multilinear::whir::{self, Domain};
 use multilinear::whir_commit::{CodewordCommitment, LeafOrder};
-use multilinear::whir_hash::Blake3Whir;
 
 type FE = FieldElement<F>;
 
@@ -100,7 +99,7 @@ fn the_coset_ordered_blake3_tree_is_the_hosts() {
         .expect("device commit (needs a GPU)");
         let domain = Domain::<F>::new(num_vars + 1).expect("domain");
         let codeword = whir::encode::<F, F>(&whir::lift_coefficients(&f), &domain).expect("encode");
-        let host = CodewordCommitment::<F, Blake3Whir>::from_codeword_on_host_in(
+        let host = CodewordCommitment::<F>::from_codeword_on_host_in(
             codeword,
             log_folding,
             LeafOrder::Coset,

@@ -1,6 +1,6 @@
 //! The in-guest WHIR verifier's 7-round BLAKE3 arm, against the host.
 //!
-//! The host is `multilinear::whir_hash::Blake3Whir`: commitments under
+//! The host is `multilinear::whir_hash`: commitments under
 //! `Blake3Std`, the transcript `DefaultTranscript<_, Blake3StdTranscriptHash>`,
 //! and the grind `is_valid_nonce::<Blake3Std>`. Every gate here runs the same
 //! inputs through a [`WrapHash::Blake3`] builder's emitters and through the host
@@ -685,7 +685,7 @@ fn a_grind_over_another_state_refuses_the_hosts_nonce() {
 }
 
 // ---------------------------------------------------------------------------
-// One chain: `whir_chain::verify` over `Blake3Whir`, emitted and executed.
+// One chain: `whir_chain::verify` over `whir_hash`, emitted and executed.
 // ---------------------------------------------------------------------------
 
 mod chain {
@@ -695,7 +695,6 @@ mod chain {
         CapPolicy, ChainConfig, ChainFormat, ChainProof, FirstFold, GrindBits, LeafOrder,
         NonceLayout, RoundOpenings, WhirFolds, commit, prove, verify,
     };
-    use multilinear::whir_hash::Blake3Whir;
 
     use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
 
@@ -793,15 +792,14 @@ mod chain {
         }
     }
 
-    /// One chain proved over `Blake3Whir`, accepted by the host.
+    /// One chain proved over `whir_hash`, accepted by the host.
     pub(super) fn fixture(num_vars: usize, cfg: ChainConfig) -> Fixture {
         let f = pseudo_mle(num_vars, 11);
         let z = point(num_vars);
         let y = f.evaluate_in::<E>(&z).expect("f takes its own point");
-        let (commitment, domain) =
-            commit::<F, Blake3Whir>(&f, &cfg, true).expect("the polynomial commits");
+        let (commitment, domain) = commit::<F>(&f, &cfg, true).expect("the polynomial commits");
         let mut proving = HostTranscript::new(&[]);
-        let proof = prove::<F, E, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut proving)
+        let proof = prove::<F, E, _>(&f, &z, &commitment, &domain, &cfg, &mut proving)
             .expect("the chain proves");
         let root = commitment.root();
         let fx = Fixture {
@@ -822,7 +820,7 @@ mod chain {
 
     pub(super) fn host_accepts(f: &Fixture, proof: &ChainProof<F, E>) -> bool {
         let mut t = HostTranscript::new(&[]);
-        verify::<F, E, _, Blake3Whir>(proof, &f.root, &f.z, f.y, &f.domain, &f.cfg, &mut t).is_ok()
+        verify::<F, E, _>(proof, &f.root, &f.z, f.y, &f.domain, &f.cfg, &mut t).is_ok()
     }
 
     /// `z`, `y`, the root (two words), the final value, then the rounds.
@@ -890,7 +888,7 @@ mod chain {
         proof: &ChainProof<F, E>,
     ) -> Result<(), multilinear::Error> {
         let mut t = HostTranscript::new(&[]);
-        verify::<F, E, _, Blake3Whir>(proof, &f.root, &f.z, f.y, domain, cfg, &mut t)
+        verify::<F, E, _>(proof, &f.root, &f.z, f.y, domain, cfg, &mut t)
     }
 
     fn runs(program: &LfmProgram, words: Vec<LfmWord>) -> bool {
@@ -2203,7 +2201,7 @@ mod kats {
 }
 
 // ---------------------------------------------------------------------------
-// A group's stacked opening: `stacked_eval::verify` over `Blake3Whir`, one
+// A group's stacked opening: `stacked_eval::verify` over `whir_hash`, one
 // chain a run (`GroupFold::Indexed`), a tree a polynomial or one a run.
 // ---------------------------------------------------------------------------
 
@@ -2217,7 +2215,6 @@ mod stacked {
         Round0Trees, RoundOpenings, WhirFolds,
     };
     use multilinear::whir_commit::Commitment;
-    use multilinear::whir_hash::Blake3Whir;
 
     use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
 
@@ -2338,9 +2335,8 @@ mod stacked {
             .zip(&points)
             .map(|(c, p)| c.evaluate_in::<E>(p).expect("a column takes its own point"))
             .collect();
-        let stacked =
-            StackedCommitment::<F, Blake3Whir>::commit(layout.clone(), &borrowed, None, &cfg)
-                .expect("the group commits");
+        let stacked = StackedCommitment::<F>::commit(layout.clone(), &borrowed, None, &cfg)
+            .expect("the group commits");
         let ood = answer_delta.map(|delta| {
             let z0 = fee(0x0bad_5eed);
             let (mut claims, _) =
@@ -2350,7 +2346,7 @@ mod stacked {
             claims
         });
         let proof = match &ood {
-            None => multilinear::stacked_eval::prove::<F, E, _, Blake3Whir, _>(
+            None => multilinear::stacked_eval::prove::<F, E, _, _>(
                 &stacked,
                 &borrowed,
                 None,
@@ -2359,7 +2355,7 @@ mod stacked {
                 &cfg,
                 &mut HostTranscript::new(&[]),
             ),
-            Some(claims) => multilinear::stacked_eval::prove_mapped_ood::<F, E, _, Blake3Whir, _>(
+            Some(claims) => multilinear::stacked_eval::prove_mapped_ood::<F, E, _, _>(
                 &stacked,
                 &borrowed,
                 None,
@@ -2390,7 +2386,7 @@ mod stacked {
 
     fn host_accepts(f: &Fixture, proof: &StackedProof<F, E>) -> bool {
         if let Some((z0, answers)) = &f.ood {
-            return multilinear::stacked_eval::verify_ood::<F, E, _, Blake3Whir>(
+            return multilinear::stacked_eval::verify_ood::<F, E, _>(
                 proof,
                 &f.layout,
                 &f.roots,
@@ -2403,7 +2399,7 @@ mod stacked {
             )
             .is_ok();
         }
-        multilinear::stacked_eval::verify::<F, E, _, Blake3Whir>(
+        multilinear::stacked_eval::verify::<F, E, _>(
             proof,
             &f.layout,
             &f.roots,

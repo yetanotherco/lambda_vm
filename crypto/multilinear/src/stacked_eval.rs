@@ -48,7 +48,6 @@ use crate::{
         check_index_domain, eq_index, index_vars,
     },
     whir_commit::{CodewordCommitment, Commitment},
-    whir_hash::WhirHash,
 };
 
 /// The chains a stack of `num_polys` polynomials is opened by, each a range of
@@ -127,11 +126,11 @@ fn layout_chains<F: IsFFTField>(
 /// ([`StackedCommitment::commit_to_retire`]): its roots, and its retire.
 /// Nothing else, since a joint run streamed into its leaves keeps no
 /// codeword to open.
-pub struct ToRetire<F: IsFFTField + IsPrimeField + 'static, H: WhirHash>(StackedCommitment<F, H>)
+pub struct ToRetire<F: IsFFTField + IsPrimeField + 'static>(StackedCommitment<F>)
 where
     FieldElement<F>: AsBytes + Sync + Send;
 
-impl<F: IsFFTField + IsPrimeField + Send + Sync + 'static, H: WhirHash> ToRetire<F, H>
+impl<F: IsFFTField + IsPrimeField + Send + Sync + 'static> ToRetire<F>
 where
     FieldElement<F>: AsBytes + Sync + Send,
 {
@@ -150,12 +149,12 @@ where
 }
 
 /// The stacked polynomials, committed. Base-field, like the trace they hold.
-pub struct StackedCommitment<F: IsFFTField + IsPrimeField + 'static, H: WhirHash>
+pub struct StackedCommitment<F: IsFFTField + IsPrimeField + 'static>
 where
     FieldElement<F>: AsBytes + Sync + Send,
 {
     layout: StackedLayout,
-    commitments: Vec<CodewordCommitment<F, H>>,
+    commitments: Vec<CodewordCommitment<F>>,
     domain: Domain<F>,
     /// The room the commits and the openings take turns with, promised once
     /// for the whole group.
@@ -307,7 +306,7 @@ fn commit_pair_off_pool<P: Sync, T: Send>(
     })
 }
 
-impl<F: IsFFTField + IsPrimeField + Send + Sync + 'static, H: WhirHash> StackedCommitment<F, H>
+impl<F: IsFFTField + IsPrimeField + Send + Sync + 'static> StackedCommitment<F>
 where
     FieldElement<F>: AsBytes + Sync + Send,
 {
@@ -365,7 +364,7 @@ where
         resident: Option<(&crate::gpu::ResidentColumns, ColumnsAt<'_>)>,
         config: &ChainConfig,
         on_room: &dyn Fn(),
-    ) -> Result<ToRetire<F, H>, Error> {
+    ) -> Result<ToRetire<F>, Error> {
         Self::commit_inner(layout, columns, resident, config, on_room, true).map(ToRetire)
     }
 
@@ -464,7 +463,7 @@ where
         // tree on the device while it runs. Every polynomial has the same
         // variable count, so they share a domain.
         let commit = |poly: &whir_chain::Stacked<'_, F>| {
-            whir_chain::commit_stacked::<F, H>(poly, config, transient)
+            whir_chain::commit_stacked::<F>(poly, config, transient)
         };
         let mut domain = None;
         let mut commitments = Vec::with_capacity(sources.len());
@@ -476,7 +475,7 @@ where
                 let (commitment, d) = if range.len() == 1 {
                     commit(&sources[range.start])?
                 } else {
-                    whir_chain::commit_joint_stacked_for::<F, H>(
+                    whir_chain::commit_joint_stacked_for::<F>(
                         &sources[range],
                         config,
                         transient,
@@ -566,9 +565,9 @@ where
         let mut commitments = Vec::with_capacity(sources.len());
         for range in round0_trees(sources.len(), config) {
             let (commitment, d) = if range.len() == 1 {
-                whir_chain::commit_stacked_on_host::<F, H>(&sources[range.start], config)?
+                whir_chain::commit_stacked_on_host::<F>(&sources[range.start], config)?
             } else {
-                whir_chain::commit_joint_stacked_on_host::<F, H>(&sources[range], config)?
+                whir_chain::commit_joint_stacked_on_host::<F>(&sources[range], config)?
             };
             commitments.push(commitment);
             domain = Some(d);
@@ -588,7 +587,7 @@ where
     /// Each stacked polynomial's commitment, for a test that reads its paths
     /// on the card.
     #[cfg(all(test, feature = "cuda"))]
-    pub(crate) fn commitments_mut(&mut self) -> &mut [CodewordCommitment<F, H>] {
+    pub(crate) fn commitments_mut(&mut self) -> &mut [CodewordCommitment<F>] {
         &mut self.commitments
     }
 
@@ -709,12 +708,12 @@ where
     /// The group openable again: every codeword recomputed from `columns` —
     /// the group's columns, in the order they were committed — with no tree
     /// built. `resident` names them on the card as at the commit.
-    pub fn revive<H: WhirHash, C: HostColumn<F>>(
+    pub fn revive<C: HostColumn<F>>(
         self,
         columns: &[&C],
         resident: Option<(&crate::gpu::ResidentColumns, ColumnsAt<'_>)>,
         config: &ChainConfig,
-    ) -> Result<StackedCommitment<F, H>, Error> {
+    ) -> Result<StackedCommitment<F>, Error> {
         if let Some((_, ColumnsAt::Map(map))) = resident
             && map.len() != columns.len()
         {
@@ -805,7 +804,7 @@ where
                 };
                 codewords.push(codeword);
             }
-            commitments.push(retired.revive_joint::<F, H>(codewords)?);
+            commitments.push(retired.revive_joint::<F>(codewords)?);
         }
         Ok(StackedCommitment {
             layout,
@@ -1222,8 +1221,8 @@ where
 ///
 /// The claims are absorbed before the batching challenge, so the prover cannot
 /// pick them after seeing it.
-pub fn prove<F, E, T, H, C>(
-    stacked: &StackedCommitment<F, H>,
+pub fn prove<F, E, T, C>(
+    stacked: &StackedCommitment<F>,
     columns: &[&C],
     resident: Option<(&crate::gpu::ResidentColumns, usize)>,
     point: &Claimed<'_, E>,
@@ -1237,10 +1236,9 @@ where
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: IsTranscript<E>,
-    H: WhirHash,
     C: HostColumn<F>,
 {
-    prove_mapped::<F, E, T, H, C>(
+    prove_mapped::<F, E, T, C>(
         stacked,
         columns,
         resident.map(|(store, first)| (store, ColumnsAt::From(first))),
@@ -1253,8 +1251,8 @@ where
 
 /// [`prove`] with the columns' store positions named by a [`ColumnsAt`] — the
 /// same map the group was committed with.
-pub fn prove_mapped<F, E, T, H, C>(
-    stacked: &StackedCommitment<F, H>,
+pub fn prove_mapped<F, E, T, C>(
+    stacked: &StackedCommitment<F>,
     columns: &[&C],
     resident: Option<(&crate::gpu::ResidentColumns, ColumnsAt<'_>)>,
     point: &Claimed<'_, E>,
@@ -1268,10 +1266,9 @@ where
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: IsTranscript<E>,
-    H: WhirHash,
     C: HostColumn<F>,
 {
-    prove_mapped_ood::<F, E, T, H, C>(
+    prove_mapped_ood::<F, E, T, C>(
         stacked, columns, resident, point, values, None, config, transcript,
     )
 }
@@ -1284,8 +1281,8 @@ where
 /// absorbed where they were given, before the challenges; they are not
 /// absorbed here. `None` is [`prove_mapped`], byte for byte.
 #[allow(clippy::too_many_arguments)]
-pub fn prove_mapped_ood<F, E, T, H, C>(
-    stacked: &StackedCommitment<F, H>,
+pub fn prove_mapped_ood<F, E, T, C>(
+    stacked: &StackedCommitment<F>,
     columns: &[&C],
     resident: Option<(&crate::gpu::ResidentColumns, ColumnsAt<'_>)>,
     point: &Claimed<'_, E>,
@@ -1300,7 +1297,6 @@ where
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: IsTranscript<E>,
-    H: WhirHash,
     C: HostColumn<F>,
 {
     if let Some((_, ColumnsAt::Map(map))) = resident
@@ -1398,7 +1394,7 @@ where
             let i = run.start;
             // The weight goes down as its shares: a device writes them into its
             // own buffer, and the host materializes the table only if none does.
-            polys.push(whir_chain::prove_shared_ood::<F, E, T, H>(
+            polys.push(whir_chain::prove_shared_ood::<F, E, T>(
                 &poly_of(i),
                 &weight_shares(layout, i, point, &weights)?,
                 overlay_of(i)?.as_ref(),
@@ -1420,7 +1416,7 @@ where
             .map(&overlay_of)
             .collect::<Result<Option<Vec<_>>, Error>>()?;
         if config.format.round0 == Round0Trees::One {
-            polys.push(whir_chain::prove_joint_shared_ood::<F, E, T, H>(
+            polys.push(whir_chain::prove_joint_shared_ood::<F, E, T>(
                 &sources,
                 &shares,
                 overlays.as_deref(),
@@ -1432,9 +1428,9 @@ where
             )?);
             continue;
         }
-        let commitments: Vec<&CodewordCommitment<F, H>> =
+        let commitments: Vec<&CodewordCommitment<F>> =
             run.map(|i| &stacked.commitments[tree_of[i]]).collect();
-        polys.push(whir_chain::prove_grouped_shared_ood::<F, E, T, H>(
+        polys.push(whir_chain::prove_grouped_shared_ood::<F, E, T>(
             &sources,
             &shares,
             overlays.as_deref(),
@@ -1456,7 +1452,7 @@ where
 /// `ColumnOpeningRejected` (a shape refusal by its own name); the cause is
 /// [`verify_traced`]'s.
 #[allow(clippy::too_many_arguments)]
-pub fn verify<F, E, T, H>(
+pub fn verify<F, E, T>(
     proof: &StackedProof<F, E>,
     layout: &StackedLayout,
     roots: &[Commitment],
@@ -1472,9 +1468,8 @@ where
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: IsTranscript<E>,
-    H: WhirHash,
 {
-    verify_traced::<F, E, T, H>(
+    verify_traced::<F, E, T>(
         proof, layout, roots, point, values, domain, config, transcript,
     )
     .map_err(Refusal::into_error)
@@ -1487,7 +1482,7 @@ where
 /// other than one per polynomial is refused before anything is absorbed.
 /// `None` is [`verify`], byte for byte.
 #[allow(clippy::too_many_arguments)]
-pub fn verify_ood<F, E, T, H>(
+pub fn verify_ood<F, E, T>(
     proof: &StackedProof<F, E>,
     layout: &StackedLayout,
     roots: &[Commitment],
@@ -1504,9 +1499,8 @@ where
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: IsTranscript<E>,
-    H: WhirHash,
 {
-    verify_traced_ood::<F, E, T, H>(
+    verify_traced_ood::<F, E, T>(
         proof, layout, roots, point, values, ood, domain, config, transcript,
     )
     .map_err(Refusal::into_error)
@@ -1543,7 +1537,7 @@ impl Refusal {
 /// the check inside it that refused. The verdict and the transcript are
 /// [`verify`]'s.
 #[allow(clippy::too_many_arguments)]
-pub fn verify_traced<F, E, T, H>(
+pub fn verify_traced<F, E, T>(
     proof: &StackedProof<F, E>,
     layout: &StackedLayout,
     roots: &[Commitment],
@@ -1559,16 +1553,15 @@ where
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: IsTranscript<E>,
-    H: WhirHash,
 {
-    verify_traced_ood::<F, E, T, H>(
+    verify_traced_ood::<F, E, T>(
         proof, layout, roots, point, values, None, domain, config, transcript,
     )
 }
 
 /// [`verify_ood`], its refusal carrying the cause, as [`verify_traced`]'s.
 #[allow(clippy::too_many_arguments)]
-pub fn verify_traced_ood<F, E, T, H>(
+pub fn verify_traced_ood<F, E, T>(
     proof: &StackedProof<F, E>,
     layout: &StackedLayout,
     roots: &[Commitment],
@@ -1585,7 +1578,6 @@ where
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: IsTranscript<E>,
-    H: WhirHash,
 {
     if let Some(ood) = &ood
         && ood.answers.len() != layout.num_polys()
@@ -1650,7 +1642,7 @@ where
         };
         if run.len() == 1 {
             let i = run.start;
-            whir_chain::verify_weighted::<F, E, T, _, H>(
+            whir_chain::verify_weighted::<F, E, T, _>(
                 eval_proof,
                 &roots[tree_of[i]],
                 |at: &[FieldElement<E>]| {
@@ -1683,7 +1675,7 @@ where
             .copied()
             .unwrap_or(0);
         if config.format.round0 == Round0Trees::One {
-            whir_chain::verify_joint::<F, E, T, _, H>(
+            whir_chain::verify_joint::<F, E, T, _>(
                 eval_proof,
                 &roots[tree_of[run.start]],
                 run.len(),
@@ -1699,7 +1691,7 @@ where
             .map_err(refused)?;
             continue;
         }
-        whir_chain::verify_grouped::<F, E, T, _, H>(
+        whir_chain::verify_grouped::<F, E, T, _>(
             eval_proof,
             &roots[run.clone()],
             |at: &[FieldElement<E>]| {
@@ -1723,7 +1715,7 @@ mod tests {
     use crypto::fiat_shamir::default_transcript::DefaultTranscript;
     use math::field::goldilocks::GoldilocksField as F;
 
-    use crate::{whir_chain::GrindBits, whir_hash::Blake3Whir};
+    use crate::whir_chain::GrindBits;
 
     type FE = FieldElement<F>;
 
@@ -1771,7 +1763,7 @@ mod tests {
                     final_value: y,
                 }],
             };
-            let verdict = verify::<F, _, _, Blake3Whir>(
+            let verdict = verify::<F, _, _>(
                 &proof,
                 &layout,
                 &[root],
@@ -1832,7 +1824,7 @@ mod tests {
         at: &[FE],
         claimed: &[FE],
     ) -> Result<usize, Error> {
-        let stacked = StackedCommitment::<F, Blake3Whir>::commit(
+        let stacked = StackedCommitment::<F>::commit(
             layout,
             &crate::stacking::borrow(columns),
             None,
@@ -1849,7 +1841,7 @@ mod tests {
             &mut transcript(),
         )?;
 
-        verify::<F, _, _, Blake3Whir>(
+        verify::<F, _, _>(
             &proof,
             stacked.layout(),
             &roots,
@@ -1892,18 +1884,14 @@ mod tests {
         claimed: &[FE],
         drop_levels: usize,
     ) -> Result<String, Error> {
-        let retired = StackedCommitment::<F, Blake3Whir>::commit(
+        let retired = StackedCommitment::<F>::commit(
             layout,
             &crate::stacking::borrow(committed),
             None,
             config,
         )?
         .retire(crate::whir_commit::TreeDrop::uniform(drop_levels), config)?;
-        let revived = retired.revive::<Blake3Whir, _>(
-            &crate::stacking::borrow(revived_over),
-            None,
-            config,
-        )?;
+        let revived = retired.revive(&crate::stacking::borrow(revived_over), None, config)?;
         let proof = prove(
             &revived,
             &crate::stacking::borrow(revived_over),
@@ -1927,7 +1915,7 @@ mod tests {
         assert!(layout.num_polys() >= 2);
         let at = point(num_vars);
         let claimed = values(&columns, &at);
-        let kept = StackedCommitment::<F, Blake3Whir>::commit(
+        let kept = StackedCommitment::<F>::commit(
             layout.clone(),
             &crate::stacking::borrow(&columns),
             None,
@@ -1959,7 +1947,7 @@ mod tests {
             assert_eq!(got, want, "drop {drop_levels}: the revived opening differs");
         }
         // The retired roots are the committed ones.
-        let retired = StackedCommitment::<F, Blake3Whir>::commit(
+        let retired = StackedCommitment::<F>::commit(
             layout.clone(),
             &crate::stacking::borrow(&columns),
             None,
@@ -1970,7 +1958,7 @@ mod tests {
         .unwrap();
         assert_eq!(retired.roots(), roots);
         assert!(retired.tree_bytes() > 0);
-        verify::<F, _, _, Blake3Whir>(
+        verify::<F, _, _>(
             &proof,
             &layout,
             &roots,
@@ -1993,7 +1981,7 @@ mod tests {
         let (layout, columns) = stack_of(5, num_vars, 8);
         let at = point(num_vars);
         let claimed = values(&columns, &at);
-        let kept = StackedCommitment::<F, Blake3Whir>::commit(
+        let kept = StackedCommitment::<F>::commit(
             layout.clone(),
             &crate::stacking::borrow(&columns),
             None,
@@ -2069,7 +2057,7 @@ mod tests {
         let (layout, columns) = stack_of(4, num_vars, 12);
         let at = point(num_vars);
         let claimed = values(&columns, &at);
-        let kept = StackedCommitment::<F, Blake3Whir>::commit(
+        let kept = StackedCommitment::<F>::commit(
             layout.clone(),
             &crate::stacking::borrow(&columns),
             None,
@@ -2143,7 +2131,7 @@ mod tests {
         let roots = |off| {
             with_pairs_off_pool(off, || {
                 let (layout, columns) = stack_of(6, 3, 4);
-                StackedCommitment::<F, Blake3Whir>::commit(
+                StackedCommitment::<F>::commit(
                     layout,
                     &crate::stacking::borrow(&columns),
                     None,
@@ -2274,7 +2262,7 @@ mod tests {
         let at = point(num_vars);
         let claimed = values(&columns, &at);
 
-        let stacked = StackedCommitment::<F, Blake3Whir>::commit(
+        let stacked = StackedCommitment::<F>::commit(
             layout,
             &crate::stacking::borrow(&columns),
             None,
@@ -2306,7 +2294,7 @@ mod tests {
         let at = point(num_vars);
         let claimed = values(&columns, &at);
 
-        let stacked = StackedCommitment::<F, Blake3Whir>::commit(
+        let stacked = StackedCommitment::<F>::commit(
             layout,
             &crate::stacking::borrow(&columns),
             None,
@@ -2327,7 +2315,7 @@ mod tests {
 
         let mut other = DefaultTranscript::<F>::new(b"a-different-statement");
         assert!(
-            verify::<F, _, _, Blake3Whir>(
+            verify::<F, _, _>(
                 &proof,
                 stacked.layout(),
                 &roots,
@@ -2366,7 +2354,7 @@ mod tests {
             .map(|(c, p)| c.evaluate(p).unwrap())
             .collect();
 
-        let stacked = StackedCommitment::<F, Blake3Whir>::commit(
+        let stacked = StackedCommitment::<F>::commit(
             layout,
             &crate::stacking::borrow(&columns),
             None,
@@ -2386,7 +2374,7 @@ mod tests {
             &mut transcript(),
         )
         .unwrap();
-        verify::<F, _, _, Blake3Whir>(
+        verify::<F, _, _>(
             &proof,
             stacked.layout(),
             &roots,
@@ -2413,7 +2401,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            verify::<F, _, _, Blake3Whir>(
+            verify::<F, _, _>(
                 &proof,
                 stacked.layout(),
                 &roots,

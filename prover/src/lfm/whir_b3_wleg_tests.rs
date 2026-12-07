@@ -1,6 +1,6 @@
 //! Laptop gates for the W-leg's BLAKE3 arm ([`super::wlfm_leg`] under
-//! `Blake3Whir`): the in-guest verifier of one W-LFM proof made under
-//! 7-round BLAKE3 (`Blake3Whir` commitments, the `Blake3Std` transcript)
+//! `whir_hash`): the in-guest verifier of one W-LFM proof made under
+//! 7-round BLAKE3 (`whir_hash` commitments, the `Blake3Std` transcript)
 //! executes an honest child's arena and republishes its words, hashing with
 //! the lean tables' rows alone, and has no execution for a child whose proof
 //! was tampered anywhere the leg reads, a root's second word included. A

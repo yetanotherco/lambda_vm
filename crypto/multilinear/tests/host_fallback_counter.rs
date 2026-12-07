@@ -40,7 +40,6 @@ use math::field::element::FieldElement;
 use math::field::goldilocks::GoldilocksField as F;
 use multilinear::mle::Mle;
 use multilinear::whir_chain::{ChainConfig, GrindBits, commit};
-use multilinear::whir_hash::Blake3Whir;
 
 fn poly(num_vars: usize, seed: u64) -> Mle<F> {
     Mle::new(
@@ -71,7 +70,7 @@ fn every_commit_is_counted_on_exactly_one_side() {
     const COMMITS: u64 = 3;
     for seed in 0..COMMITS {
         let f = poly(8, seed * 7 + 1);
-        let _ = commit::<F, Blake3Whir>(&f, &config, false).expect("commit");
+        let _ = commit::<F>(&f, &config, false).expect("commit");
     }
 
     let on_device = multilinear::gpu::commit_calls();

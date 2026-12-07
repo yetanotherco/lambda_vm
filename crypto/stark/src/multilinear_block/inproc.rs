@@ -700,9 +700,8 @@ mod tests {
         extensions_goldilocks::Degree3GoldilocksExtensionField as E,
         goldilocks::GoldilocksField as F,
     };
-    use multilinear::whir_hash::{Blake3Whir, WhirHash};
 
-    type T = <Blake3Whir as WhirHash>::Sponge;
+    type T = multilinear::whir_hash::WhirSponge;
 
     fn receipt(group: usize) -> Committed<E> {
         Committed {

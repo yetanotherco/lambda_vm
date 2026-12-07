@@ -35,7 +35,6 @@ use multilinear::{
     whir::Domain,
     whir_chain::{ArgueFormat, ChainConfig, StackVars},
     whir_commit::Commitment,
-    whir_hash::WhirHash,
 };
 
 use crate::constraint_ir::ir::ConstraintProgram;
@@ -649,11 +648,10 @@ where
 /// ends at its own point.
 ///
 /// [`Claimed::PerColumn`]: multilinear::stacked_eval::Claimed::PerColumn
-pub struct CommittedTables<'a, F, E, H>
+pub struct CommittedTables<'a, F, E>
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
 {
@@ -665,7 +663,7 @@ where
     /// case; more than one exists so a table can have a commitment of its own —
     /// which is what binds the same table across two proofs, since a table has
     /// no root of its own when it shares a stack.
-    groups: Vec<StackedCommitment<F, H>>,
+    groups: Vec<StackedCommitment<F>>,
     /// How many tables each group holds, in order.
     sizes: Vec<usize>,
     roots: Vec<Commitment>,
@@ -806,11 +804,10 @@ pub fn global_layouts(
     Ok(layouts)
 }
 
-impl<'a, F, E, H> CommittedTables<'a, F, E, H>
+impl<'a, F, E> CommittedTables<'a, F, E>
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
 {
@@ -917,7 +914,7 @@ where
                 .flat_map(|(k, t)| &t.columns()[settled_of(at + k)..])
                 .collect();
             let stacked = if settled.is_empty() {
-                StackedCommitment::<F, H>::commit(
+                StackedCommitment::<F>::commit(
                     layout,
                     &columns,
                     store.as_ref().map(|store| (&**store, firsts[at])),
@@ -927,7 +924,7 @@ where
                 let widths: Vec<usize> = group.iter().map(|t| t.num_committed_columns()).collect();
                 let map =
                     settled_column_map(&widths, &firsts[at..at + size], &settled[at..at + size]);
-                StackedCommitment::<F, H>::commit_mapped(
+                StackedCommitment::<F>::commit_mapped(
                     layout,
                     &columns,
                     store
@@ -982,7 +979,7 @@ where
     }
 
     /// The stacks, one per group.
-    pub fn groups(&self) -> &[StackedCommitment<F, H>] {
+    pub fn groups(&self) -> &[StackedCommitment<F>] {
         &self.groups
     }
 }
@@ -1252,14 +1249,13 @@ where
 /// per column — it is what every group opening in [`multi_prove`] already uses
 /// — so the generality was in the opening all along and only this struct named
 /// a single table. See [`PreparedColumn`].
-pub struct Prepared<'a, F, H>
+pub struct Prepared<'a, F>
 where
     F: IsFFTField + IsPrimeField + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
 {
     /// Built once per ELF, outside this proof.
-    pub commitment: &'a StackedCommitment<F, H>,
+    pub commitment: &'a StackedCommitment<F>,
     /// The columns it was committed over, in that order.
     pub columns: &'a [&'a Mle<F>],
     /// Where each of those columns is settled, in the same order.
@@ -1929,34 +1925,24 @@ fn prepared_claims<E: IsField>(
 /// Each table's sumcheck leaves its columns claimed at a point of its own.
 /// Those go into **one** opening at the end, which is what makes a proof of
 /// many tables cost about what a proof of one does.
-pub fn multi_prove<F, E, T, H>(
-    committed: &CommittedTables<'_, F, E, H>,
+pub fn multi_prove<F, E, T>(
+    committed: &CommittedTables<'_, F, E>,
     config: &ChainConfig,
     transcript: &mut T,
-    prepared: Option<Prepared<'_, F, H>>,
+    prepared: Option<Prepared<'_, F>>,
 ) -> Result<MultiProof<F, E>, MlError>
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
-    // ★★ The transcript's hash must BE the configuration's. Not "should": a
-    // caller that passes a keccak transcript under another `H` does not compile.
-    //
-    // `DefaultTranscript`'s hash parameter has a default, so `DefaultTranscript::<E>`
-    // is a keccak transcript that looks like it names no hash. Every call site
-    // wrote exactly that, and an algebraic configuration therefore ran its own
-    // Merkle backend and grind and a KECCAK sponge — through four measured A/Bs,
-    // with no instrument disagreeing, because nothing failed: the proofs were
-    // valid and the arms did differ from each other.
-    //
-    // Requiring each site to NAME a hash would not have caught it; a site can
-    // name the wrong one. An equality the compiler checks is what makes the
-    // half-configured arm unspellable, and it costs the several hundred STARK
-    // call sites nothing, because they are not generic over `H`.
+    // ★★ The transcript's hash must BE the WHIR hash: a caller that passes
+    // another hash's transcript (`DefaultTranscript::<E>` defaults to keccak)
+    // does not compile.
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>
-        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = <H as WhirHash>::Transcript>,
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        >,
 {
     // ⚠ The prepared root is NOT added to `MultiProof::roots`. The verifier
     // derives it from the ELF and absorbs the derived value; a copy carried in
@@ -2044,7 +2030,7 @@ where
 /// bus carrying the program's public output — `expected` is zero exactly when
 /// the program outputs nothing.
 #[allow(clippy::too_many_arguments)]
-pub fn multi_verify<F, E, T, H>(
+pub fn multi_verify<F, E, T>(
     proof: &MultiProof<F, E>,
     statements: &[TableStatement<'_, F, E>],
     layouts: &[StackedLayout],
@@ -2058,13 +2044,14 @@ pub fn multi_verify<F, E, T, H>(
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>
-        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = <H as WhirHash>::Transcript>,
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        >,
 {
-    multi_verify_settled::<F, E, T, H>(
+    multi_verify_settled::<F, E, T>(
         proof, statements, layouts, domains, sizes, expected, config, transcript, prepared, false,
     )
 }
@@ -2080,7 +2067,7 @@ where
 /// proof made under the other policy fails the group openings, whose layouts
 /// then describe different stacks.
 #[allow(clippy::too_many_arguments)]
-pub fn multi_verify_settled<F, E, T, H>(
+pub fn multi_verify_settled<F, E, T>(
     proof: &MultiProof<F, E>,
     statements: &[TableStatement<'_, F, E>],
     layouts: &[StackedLayout],
@@ -2095,25 +2082,15 @@ pub fn multi_verify_settled<F, E, T, H>(
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
-    // ★★ The transcript's hash must BE the configuration's. Not "should": a
-    // caller that passes a keccak transcript under another `H` does not compile.
-    //
-    // `DefaultTranscript`'s hash parameter has a default, so `DefaultTranscript::<E>`
-    // is a keccak transcript that looks like it names no hash. Every call site
-    // wrote exactly that, and an algebraic configuration therefore ran its own
-    // Merkle backend and grind and a KECCAK sponge — through four measured A/Bs,
-    // with no instrument disagreeing, because nothing failed: the proofs were
-    // valid and the arms did differ from each other.
-    //
-    // Requiring each site to NAME a hash would not have caught it; a site can
-    // name the wrong one. An equality the compiler checks is what makes the
-    // half-configured arm unspellable, and it costs the several hundred STARK
-    // call sites nothing, because they are not generic over `H`.
+    // ★★ The transcript's hash must BE the WHIR hash: a caller that passes
+    // another hash's transcript (`DefaultTranscript::<E>` defaults to keccak)
+    // does not compile.
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>
-        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = <H as WhirHash>::Transcript>,
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        >,
 {
     // The variant is the verifier's config's, never the proof's: a verifier
     // configured for the batched argue takes no per-table proof.
@@ -2165,7 +2142,7 @@ where
         return Err(MlError::BusImbalance);
     }
 
-    verify_openings::<F, E, T, H>(
+    verify_openings::<F, E, T>(
         &proof.roots,
         &proof.columns,
         proof.preprocessed.as_ref(),
@@ -2186,14 +2163,13 @@ where
 
 /// ⛔ A PREFIX LEFT OUT OF THE STACKS MUST BE SETTLED BY THE OPENING — the
 /// prover's check, shared by both argue formats.
-fn check_settled_prefixes<F, E, H>(
-    committed: &CommittedTables<'_, F, E, H>,
-    prepared: Option<&Prepared<'_, F, H>>,
+fn check_settled_prefixes<F, E>(
+    committed: &CommittedTables<'_, F, E>,
+    prepared: Option<&Prepared<'_, F>>,
 ) -> Result<(), MlError>
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
 {
@@ -2227,11 +2203,11 @@ type Openings<F, E> = (Vec<StackedProof<F, E>>, Option<StackedProof<F, E>>);
 /// one point and one value per column in the global column order, and where
 /// each table's columns start. Shared by both argue formats, so the openings
 /// are one spelling whatever argued the claims.
-fn prove_openings<F, E, T, H>(
-    committed: &CommittedTables<'_, F, E, H>,
+fn prove_openings<F, E, T>(
+    committed: &CommittedTables<'_, F, E>,
     config: &ChainConfig,
     transcript: &mut T,
-    prepared: Option<Prepared<'_, F, H>>,
+    prepared: Option<Prepared<'_, F>>,
     points: &[Vec<FieldElement<E>>],
     values: &[FieldElement<E>],
     table_starts: &[usize],
@@ -2239,11 +2215,12 @@ fn prove_openings<F, E, T, H>(
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>
-        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = <H as WhirHash>::Transcript>,
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        >,
 {
     // One opening per group, over that group's columns. The points and values
     // are in the global column order, so a group takes the slice its tables
@@ -2276,7 +2253,7 @@ where
                 .iter()
                 .flat_map(|t| t.trace.columns())
                 .collect();
-            columns.push(stacked_eval::prove::<F, E, T, H, _>(
+            columns.push(stacked_eval::prove::<F, E, T, _>(
                 group,
                 &group_columns,
                 committed.store.as_ref().map(|store| (&**store, column_at)),
@@ -2300,7 +2277,7 @@ where
                 .collect();
             let (at_points, at_values) = unsettled_claims(&widths, starts, skip, points, values)?;
             let map = settled_column_map(&widths, starts, skip);
-            columns.push(stacked_eval::prove_mapped::<F, E, T, H, _>(
+            columns.push(stacked_eval::prove_mapped::<F, E, T, _>(
                 group,
                 &group_columns,
                 committed
@@ -2356,7 +2333,7 @@ where
                 })
                 .collect::<Result<_, MlError>>()?;
             let (at_points, at_values) = prepared_claims(&runs, points, values)?;
-            Some(stacked_eval::prove::<F, E, T, H, _>(
+            Some(stacked_eval::prove::<F, E, T, _>(
                 prepared.commitment,
                 prepared.columns,
                 None,
@@ -2417,7 +2394,7 @@ where
 /// Every group's opening and the prepared one, verified against the claims an
 /// argue left. Shared by both argue formats.
 #[allow(clippy::too_many_arguments)]
-fn verify_openings<F, E, T, H>(
+fn verify_openings<F, E, T>(
     all_roots: &[Commitment],
     columns: &[StackedProof<F, E>],
     preprocessed: Option<&StackedProof<F, E>>,
@@ -2437,11 +2414,12 @@ fn verify_openings<F, E, T, H>(
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
-    H: WhirHash,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>
-        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = <H as WhirHash>::Transcript>,
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        >,
 {
     // Each group settles its own columns against its own roots, in the order
     // the prover opened them.
@@ -2476,7 +2454,7 @@ where
                 points,
                 values,
             )?;
-            stacked_eval::verify::<F, E, T, H>(
+            stacked_eval::verify::<F, E, T>(
                 opening,
                 layout,
                 roots,
@@ -2487,7 +2465,7 @@ where
                 transcript,
             )?;
         } else {
-            stacked_eval::verify::<F, E, T, H>(
+            stacked_eval::verify::<F, E, T>(
                 opening,
                 layout,
                 roots,
@@ -2531,7 +2509,7 @@ where
             })
             .collect::<Result<_, MlError>>()?;
         let (at_points, at_values) = prepared_claims(&runs, points, values)?;
-        stacked_eval::verify::<F, E, T, H>(
+        stacked_eval::verify::<F, E, T>(
             opening,
             prepared.layout,
             prepared.roots,
@@ -2558,8 +2536,7 @@ fn slot(slots: &[usize], column: usize) -> Result<usize, MlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use multilinear::whir_hash::Blake3Whir;
-    /// The block's sponge: the transcript `Blake3Whir`'s trees are proved under.
+    /// The block's sponge: the transcript `whir_hash`'s trees are proved under.
     type DefaultTranscript<E> = crypto::fiat_shamir::default_transcript::DefaultTranscript<
         E,
         crypto::fiat_shamir::transcript_hash::Blake3StdTranscriptHash,
@@ -2818,7 +2795,7 @@ mod tests {
         mul_cols: Vec<Vec<FE>>,
     ) -> Result<(), MlError> {
         let (cpu_air, add_air, mul_air) = airs();
-        let committed = CommittedTables::<_, _, Blake3Whir>::commit(
+        let committed = CommittedTables::<_, _>::commit(
             vec![
                 table(&cpu_air, &cpu_cols)?,
                 table(&add_air, &add_cols)?,
@@ -2848,7 +2825,7 @@ mod tests {
             committed.tables().iter().map(|t| t.statement()).collect();
 
         let mut verifier = DefaultTranscript::<Ext>::new(b"multilinear-table");
-        multi_verify::<_, _, _, Blake3Whir>(
+        multi_verify::<_, _, _>(
             &proof,
             &statements,
             std::slice::from_ref(committed.groups()[0].layout()),
@@ -2989,7 +2966,7 @@ mod tests {
     /// at the reduction points, and how many challenge tables the card built,
     /// while it ran.
     struct TallArm<'a> {
-        committed: CommittedTables<'a, Fp, Ext, Blake3Whir>,
+        committed: CommittedTables<'a, Fp, Ext>,
         proof: MultiProof<Fp, Ext>,
         transcript: DefaultTranscript<Ext>,
         on_card: u64,
@@ -3055,7 +3032,7 @@ mod tests {
         columns: &[Vec<Vec<FE>>; 3],
         knobs: Knobs,
     ) -> Result<TallArm<'a>, MlError> {
-        let committed = CommittedTables::<_, _, Blake3Whir>::commit(
+        let committed = CommittedTables::<_, _>::commit(
             vec![
                 table(&airs.0, &columns[0]).unwrap(),
                 table(&airs.1, &columns[1]).unwrap(),
@@ -3117,13 +3094,13 @@ mod tests {
     }
 
     fn verify_tall(
-        committed: &CommittedTables<'_, Fp, Ext, Blake3Whir>,
+        committed: &CommittedTables<'_, Fp, Ext>,
         proof: &MultiProof<Fp, Ext>,
     ) -> Result<(), MlError> {
         let statements: Vec<TableStatement<'_, Fp, Ext>> =
             committed.tables().iter().map(|t| t.statement()).collect();
         let mut verifier = DefaultTranscript::<Ext>::new(b"multilinear-table");
-        multi_verify::<_, _, _, Blake3Whir>(
+        multi_verify::<_, _, _>(
             proof,
             &statements,
             std::slice::from_ref(committed.groups()[0].layout()),
@@ -3503,7 +3480,7 @@ mod tests {
         verify_check: bool,
     ) -> Result<(), MlError> {
         let (cpu_air, add_air, mul_air) = airs();
-        let committed = CommittedTables::<_, _, Blake3Whir>::commit(
+        let committed = CommittedTables::<_, _>::commit(
             vec![
                 table(&cpu_air, &cpu_cols)?,
                 table(&add_air, &add_columns())?,
@@ -3522,7 +3499,7 @@ mod tests {
         let layout = global_layout(&[(pinned.len(), num_vars)], config().format.stack)?;
         let borrowed = multilinear::stacking::borrow(&pinned);
         let prepared_commitment =
-            StackedCommitment::<Fp, Blake3Whir>::commit(layout, &borrowed, None, &config())?;
+            StackedCommitment::<Fp>::commit(layout, &borrowed, None, &config())?;
         let at = leading_columns(0, opened);
 
         let mut prover = DefaultTranscript::<Ext>::new(b"multilinear-table");
@@ -3551,7 +3528,7 @@ mod tests {
             .collect();
         let roots = prepared_commitment.roots();
         let mut verifier = DefaultTranscript::<Ext>::new(b"multilinear-table");
-        multi_verify::<_, _, _, Blake3Whir>(
+        multi_verify::<_, _, _>(
             &proof,
             &statements,
             std::slice::from_ref(committed.groups()[0].layout()),
@@ -3692,12 +3669,8 @@ mod tests {
         } else {
             Vec::new()
         };
-        let committed = CommittedTables::<_, _, Blake3Whir>::commit_grouped_settled(
-            tables,
-            &sizes,
-            &config(),
-            &settled,
-        )?;
+        let committed =
+            CommittedTables::<_, _>::commit_grouped_settled(tables, &sizes, &config(), &settled)?;
         let pinned: Vec<Mle<Fp>> = cpu_columns()[..CPU_PREFIX]
             .iter()
             .map(|column| Mle::new(column.clone()))
@@ -3706,7 +3679,7 @@ mod tests {
         let layout = global_layout(&[(pinned.len(), num_vars)], config().format.stack)?;
         let borrowed = multilinear::stacking::borrow(&pinned);
         let prepared_commitment =
-            StackedCommitment::<Fp, Blake3Whir>::commit(layout, &borrowed, None, &config())?;
+            StackedCommitment::<Fp>::commit(layout, &borrowed, None, &config())?;
         let at = leading_columns(0, CPU_PREFIX);
 
         let mut prover = DefaultTranscript::<Ext>::new(b"multilinear-table");
@@ -3749,7 +3722,7 @@ mod tests {
         let domain = Domain::<Fp>::new(group_layout.n_stack() + config().log_blowup)?;
         let roots = prepared_commitment.roots();
         let mut verifier = DefaultTranscript::<Ext>::new(b"multilinear-table");
-        multi_verify_settled::<_, _, _, Blake3Whir>(
+        multi_verify_settled::<_, _, _>(
             &proof,
             &statements,
             std::slice::from_ref(&group_layout),
@@ -4412,7 +4385,7 @@ mod tests {
     fn argue_across(prove_cap: usize, verify_cap: usize) -> Result<usize, MlError> {
         let (cpu_air, add_air, mul_air) = airs();
         let prover_config = config_at(prove_cap);
-        let committed = CommittedTables::<_, _, Blake3Whir>::commit(
+        let committed = CommittedTables::<_, _>::commit(
             vec![
                 table(&cpu_air, &cpu_columns())?,
                 table(&add_air, &add_columns())?,
@@ -4436,7 +4409,7 @@ mod tests {
         let statements: Vec<TableStatement<'_, Fp, Ext>> =
             committed.tables().iter().map(|t| t.statement()).collect();
         let mut verifier = DefaultTranscript::<Ext>::new(b"multilinear-table");
-        multi_verify::<_, _, _, Blake3Whir>(
+        multi_verify::<_, _, _>(
             &proof,
             &statements,
             &layouts,

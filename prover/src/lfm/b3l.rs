@@ -12,7 +12,7 @@
 //!
 //! The round count is BLAKE3's own seven ([`ROUNDS`]), never the build's
 //! `BLAKE3_ROUNDS` (six under the default `blake3-6round` feature), so a
-//! compression here is the one the block format's `Blake3Whir` and the
+//! compression here is the one the block format's `whir_hash` and the
 //! `blake3` crate compute.
 //!
 //! This module holds the instruction's semantics, shared by the executor and
@@ -121,7 +121,7 @@ pub fn lane_block(m: &[u32; 16]) -> [u8; 64] {
 }
 
 /// A block of 8 field elements, each its canonical value's eight big-endian
-/// bytes: what `Blake3Whir`'s leaves and `blake3_joint` absorb.
+/// bytes: what `whir_hash`'s leaves and `blake3_joint` absorb.
 pub fn felt_block(felts: &[FE; 8]) -> [u8; 64] {
     let mut out = [0u8; 64];
     for (f, v) in felts.iter().enumerate() {

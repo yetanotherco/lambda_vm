@@ -1,253 +1,76 @@
-//! ★ The hash the WHIR path runs on — the one name a proof's Merkle trees, its
-//! Fiat-Shamir sponge and its proof-of-work all answer to.
+//! ★ The hash the WHIR path runs on: standard 7-round BLAKE3
+//! ([`crypto::hash::blake3::Blake3Std`]) for a proof's Merkle trees, its
+//! Fiat-Shamir sponge and its proof-of-work.
 //!
-//! # Why one trait and not three parameters
+//! One hash names all three consumers, so a proof's trees under one hash and
+//! its sponge under another (the silent "half-flip") cannot be written: there
+//! is no second hash on this path to name.
 //!
-//! A WHIR proof has three hash consumers: the Merkle backend that builds its
-//! roots, the transcript sponge that draws its challenges, and the grind that
-//! gates each redrawable challenge. Parameterising them separately would make
-//! the **half-flip** spellable — one hash's trees under another hash's sponge.
-//! That configuration is self-consistent between prover and verifier, so it
-//! verifies, so nothing fails; it is silent by construction, and the only thing
-//! wrong with it is that no single name describes the proof. Here there is one
-//! name to write, so there is nothing to assert against: the bad state is
-//! unreachable rather than checked.
-//!
-//! # What a hash may NOT change
+//! The leaf is the fold block's canonical big-endian bytes under `Blake3Std`,
+//! a parent the one compression over its two 32-byte children, the sponge
+//! [`Blake3StdTranscriptHash`] and the grind its digest's. The round count is
+//! this module's, never the build's: the crate default `blake3-6round` moves
+//! the STARK pipeline's BLAKE3, not this one. Under `cuda` the trees are
+//! hashed by `math_cuda::DeviceHash::Blake3`'s kernels, which compile the WHIR
+//! hash at 7 rounds whatever the STARK cubin's count
+//! (`math_cuda::blake3_whir`).
 //!
 //! [`Commitment`] stays `[u8; 32]`, so every proof type on this path
 //! (`ChainProof`, `StackedProof`, `CosetOpening`, `Proof<Commitment>`, and
 //! `MultiProof` above them) keeps its layout, its rkyv derives and its
-//! serialized length whatever hash the trees run. [`Blake3Whir`] is the one
-//! configuration the product builds.
-//!
-//! # The device
-//!
-//! Under `cuda` the leaf and parent hashing happens in KERNELS, and the host
-//! backend is only the label on the tree they built. So a configuration must
-//! also name which kernel family the device has to run:
-//! [`WhirHash::DEVICE`] is that name, handed down to `math-cuda`'s tree entry
-//! points, which match on it exhaustively. A tree labelled `Self` was therefore
-//! hashed by `Self`'s kernels or was not built on the device at all — never by
-//! another hash's kernels wearing this name.
-//!
-//! The key is a type of this crate's own rather than `math_cuda::DeviceHash`
-//! directly, because `math-cuda` is an optional dependency and the trait has to
-//! exist on a build without it. [`DeviceHashKey::into_math_cuda`] is the bridge,
-//! and it is total in both directions with the pairing asserted at compile time,
-//! so the two enums cannot drift apart or be cross-wired.
+//! serialized length.
 
 use crypto::fiat_shamir::default_transcript::DefaultTranscript;
-use crypto::fiat_shamir::is_transcript::IsTranscript;
-use crypto::fiat_shamir::transcript_hash::{
-    Blake3StdTranscriptHash, HasTranscriptHash, TranscriptHash,
-};
+use crypto::fiat_shamir::transcript_hash::{Blake3StdTranscriptHash, TranscriptHash};
 use crypto::merkle_tree::backends::types::BatchBlake3StdBackend;
-use crypto::merkle_tree::traits::IsMerkleTreeBackend;
 use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField;
 use math::field::{element::FieldElement, traits::IsField};
 use math::traits::AsBytes;
 
 use crate::whir_commit::Commitment;
 
-/// The digest a configuration grinds over: its transcript's hash, because the
+/// The name a proof's roots may be called by: for banners, KATs and
+/// diagnostics. Never absorbed into a WHIR transcript.
+pub const WHIR_HASH_NAME: &str = "blake3-std";
+
+/// The Fiat-Shamir hash: the sponge's, and the one the proof-of-work grind
+/// computes over.
+pub type WhirTranscriptHash = Blake3StdTranscriptHash;
+
+/// The digest the grind runs over: the transcript's hash, because the
 /// grinding seed is `transcript.state()`.
-pub type GrindingDigest<H> = <<H as WhirHash>::Transcript as TranscriptHash>::Digest;
+pub type GrindingDigest = <WhirTranscriptHash as TranscriptHash>::Digest;
 
-/// ★ Which kernel family the device must run for a configuration's trees.
-///
-/// Mirrors `math_cuda::DeviceHash` and exists separately only so this trait
-/// compiles without the optional `math-cuda` dependency. The two are kept in
-/// step by [`DeviceHashKey::into_math_cuda`] plus the compile-time pairing
-/// assertion beside it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DeviceHashKey {
-    /// Standard 7-round BLAKE3 (`Blake3Std`) at both layers, binary trees.
-    /// Its device twin is `math_cuda::DeviceHash::Blake3`, whose WHIR kernels
-    /// are compiled at 7 rounds whatever the STARK cubin's count
-    /// (`math_cuda::blake3_whir`).
-    Blake3,
+/// The Merkle backend: one leaf per fold block, 32-byte nodes.
+pub type WhirBackend<F> = BatchBlake3StdBackend<F>;
+
+/// The block's Fiat-Shamir sponge over the cubic extension (the only
+/// challenge field the block uses): the transcript a block proof's prover and
+/// verifier start from ([`whir_sponge`]). Its `Default` is a fresh one: a
+/// block's group draws its commit-time out-of-domain point from it
+/// (`stark::multilinear_block::commit_ood_point`).
+pub type WhirSponge = DefaultTranscript<Degree3GoldilocksExtensionField, WhirTranscriptHash>;
+
+/// A fresh sponge: what a block proof's statement is absorbed into.
+pub fn whir_sponge() -> WhirSponge {
+    DefaultTranscript::new(&[])
 }
 
-impl DeviceHashKey {
-    /// The key `math-cuda` dispatches on.
-    ///
-    /// Total, and exhaustive in both directions: a variant added on either side
-    /// without its twin is a compile error here rather than a silent
-    /// fallthrough to whichever hash happened to be first.
-    #[cfg(feature = "cuda")]
-    pub const fn into_math_cuda(self) -> math_cuda::DeviceHash {
-        match self {
-            Self::Blake3 => math_cuda::DeviceHash::Blake3,
-        }
-    }
-
-    /// The name a tree built under this key may be called by.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Blake3 => "blake3-std",
-        }
-    }
+/// The leaf of a joint round-0 tree (`whir_chain::Round0Trees::One`):
+/// `values` is `blocks` equal coset blocks laid end to end, hashed under
+/// `Blake3Std` over a one-block prefix that carries the leaf's byte count, its
+/// block count and its block's shape, then the values' bytes
+/// (`crypto::merkle_tree::backends::blake3_joint`). `None` when the values do
+/// not split into `blocks` equal blocks of one width.
+pub fn joint_leaf<F>(values: &[FieldElement<F>], blocks: usize) -> Option<Commitment>
+where
+    F: IsField + 'static,
+    FieldElement<F>: AsBytes + Sync + Send,
+{
+    crypto::merkle_tree::backends::blake3_joint::joint_leaf(values, blocks)
 }
 
-/// ✓ The bridge is a bijection, checked at compile time rather than by reading
-/// it: every key maps to the twin of the same name, and the names agree.
-#[cfg(feature = "cuda")]
-const _: () = {
-    const fn paired(key: DeviceHashKey, twin: math_cuda::DeviceHash) -> bool {
-        key.into_math_cuda() as u8 == twin as u8
-    }
-    assert!(paired(DeviceHashKey::Blake3, math_cuda::DeviceHash::Blake3));
-};
-
-/// ★ One WHIR hash configuration.
-///
-/// Implementing it is the whole of adding a hash to this path: a unit struct, a
-/// Merkle backend and a Fiat-Shamir configuration. Nothing in `whir_commit`,
-/// `whir_round`, `whir_chain` or `stacked_eval` knows which one it has.
-pub trait WhirHash: Copy + Clone + Default + Send + Sync + 'static {
-    /// The name a proof's roots may be called by — for banners, KATs and
-    /// diagnostics. Never absorbed into the transcript: the sponge IS this
-    /// hash, so two configurations' challenge streams diverge at the first
-    /// squeeze and a tag would separate nothing that is not already separate.
-    const NAME: &'static str;
-
-    /// The kernel family the device must run for trees labelled `Self`.
-    ///
-    /// Not `#[cfg(feature = "cuda")]`: a configuration names its device hash on
-    /// every build, so a non-cuda build cannot define a configuration that would
-    /// have had nothing to dispatch on.
-    const DEVICE: DeviceHashKey;
-
-    /// The Fiat-Shamir configuration this commitment hash is paired with — the
-    /// sponge's hash, and the one the proof-of-work grind computes over.
-    type Transcript: TranscriptHash;
-
-    /// The Merkle backend: one leaf per fold block, 32-byte nodes.
-    type Backend<F>: IsMerkleTreeBackend<Node = Commitment, Data = Vec<FieldElement<F>>>
-    where
-        F: IsField + 'static,
-        FieldElement<F>: AsBytes + Sync + Send;
-
-    /// The block's Fiat–Shamir sponge over the cubic extension (the only
-    /// challenge field the block uses): the transcript a block proof's prover
-    /// and verifier start from ([`Self::sponge`]). Its configuration is
-    /// `Self::Transcript`, so a sponge of another hash cannot be named here.
-    /// Its `Default` is [`Self::sponge`]: a block's group draws its
-    /// commit-time out-of-domain point from a fresh one
-    /// (`stark::multilinear_block::commit_ood_point`).
-    type Sponge: IsTranscript<Degree3GoldilocksExtensionField>
-        + HasTranscriptHash<Hash = Self::Transcript>
-        + Clone
-        + Send
-        + Default
-        + 'static;
-
-    /// A fresh sponge: what a block proof's statement is absorbed into.
-    fn sponge() -> Self::Sponge;
-
-    /// Whether [`Self::joint_leaf`] is defined: a joint round-0 tree
-    /// (`whir_chain::Round0Trees::One`) is built under this hash only then
-    /// (`whir_chain::check_round0_trees`).
-    const JOINT_LEAF: bool = false;
-
-    /// The leaf of a joint round-0 tree (`whir_chain::Round0Trees::One`):
-    /// `values` is `blocks` equal coset blocks laid end to end, hashed under a
-    /// tag that carries the block count. `None` under a hash with no joint
-    /// leaf (`whir_chain::check_round0_trees` refuses such a format first).
-    fn joint_leaf<F>(_values: &[FieldElement<F>], _blocks: usize) -> Option<Commitment>
-    where
-        F: IsField + 'static,
-        FieldElement<F>: AsBytes + Sync + Send,
-    {
-        None
-    }
-}
-
-/// ★ Standard BLAKE3 (7 rounds, [`crypto::hash::blake3::Blake3Std`]) over
-/// binary trees: the leaf is the fold block's canonical big-endian bytes
-/// under `Blake3Std`, a parent the one compression over its two 32-byte
-/// children, the sponge [`Blake3StdTranscriptHash`] and the grind its digest's
-/// (the opt-in BLAKE3 base). The round count is the type's, never the build's: the crate
-/// default `blake3-6round` moves the STARK pipeline's BLAKE3, not this one.
-///
-/// The block's base hash.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Blake3Whir;
-
-impl WhirHash for Blake3Whir {
-    const NAME: &'static str = "blake3-std";
-
-    const DEVICE: DeviceHashKey = DeviceHashKey::Blake3;
-
-    const JOINT_LEAF: bool = true;
-
-    type Transcript = Blake3StdTranscriptHash;
-
-    type Backend<F>
-        = BatchBlake3StdBackend<F>
-    where
-        F: IsField + 'static,
-        FieldElement<F>: AsBytes + Sync + Send;
-
-    type Sponge = DefaultTranscript<Degree3GoldilocksExtensionField, Blake3StdTranscriptHash>;
-
-    fn sponge() -> Self::Sponge {
-        DefaultTranscript::new(&[])
-    }
-
-    /// `Blake3Std` over a one-block prefix that carries the leaf's byte count,
-    /// its block count and its block's shape, then the values' bytes
-    /// (`crypto::merkle_tree::backends::blake3_joint`).
-    fn joint_leaf<F>(values: &[FieldElement<F>], blocks: usize) -> Option<Commitment>
-    where
-        F: IsField + 'static,
-        FieldElement<F>: AsBytes + Sync + Send,
-    {
-        crypto::merkle_tree::backends::blake3_joint::joint_leaf(values, blocks)
-    }
-}
-
-/// ✓ Both configurations are INHABITED at the fields the prover actually
-/// commits over — the base field for traces, the cubic extension for the folded
-/// codewords — within one proof.
-///
-/// A `WhirHash` impl that type-checks in isolation can still be unusable: the
-/// associated type is generic over `F`, and the bound that matters is the one
-/// the prover instantiates it at. This is that instantiation, as a compile-time
-/// check rather than a comment claiming it holds.
-const _: fn() = || {
-    fn assert_usable<H: WhirHash>()
-    where
-        H::Backend<math::field::goldilocks::GoldilocksField>:
-            IsMerkleTreeBackend<Node = Commitment>,
-        H::Backend<math::field::extensions_goldilocks::Degree3GoldilocksExtensionField>:
-            IsMerkleTreeBackend<Node = Commitment>,
-    {
-    }
-
-    assert_usable::<Blake3Whir>();
-};
-
-/// ✓ The configuration's transcript is its own hash's (`Blake3Std`): a
-/// sponge of another hash under these trees would be the silent half-flip
-/// this design rules out, so it is a compile error.
-const _: fn() = || {
-    fn assert_same<T>(_: core::marker::PhantomData<(T, T)>) {}
-
-    assert_same::<Blake3StdTranscriptHash>(
-        core::marker::PhantomData::<(
-            Blake3StdTranscriptHash,
-            <Blake3Whir as WhirHash>::Transcript,
-        )>,
-    );
-};
-
-/// ✓ A configuration and its device key answer to the SAME name.
-///
-/// Both are string constants written by hand, so nothing but this stops
-/// `Blake3Whir::NAME` from naming another hash than its kernels' key — the
-/// mislabelling the key exists to prevent, reintroduced one level up.
+/// ✓ The sponge's hash answers to the same name as the trees.
 const _: () = {
     const fn same(a: &str, b: &str) -> bool {
         let (a, b) = (a.as_bytes(), b.as_bytes());
@@ -263,14 +86,12 @@ const _: () = {
         }
         true
     }
-    assert!(same(Blake3Whir::NAME, Blake3Whir::DEVICE.name()));
-    // The sponge's hash is the configuration's name too.
-    assert!(same(Blake3Whir::NAME, Blake3StdTranscriptHash::NAME));
+    assert!(same(WHIR_HASH_NAME, Blake3StdTranscriptHash::NAME));
 };
 
 #[cfg(test)]
 mod sponge_default_tests {
-    use super::{Blake3Whir, WhirHash};
+    use super::{WhirSponge, whir_sponge};
     use crypto::fiat_shamir::is_transcript::IsTranscript;
     use math::field::{
         element::FieldElement, extensions_goldilocks::Degree3GoldilocksExtensionField as Ext,
@@ -278,9 +99,10 @@ mod sponge_default_tests {
 
     /// A default sponge is a fresh one: what a block group's commit-time point
     /// is drawn from, so both must agree draw for draw.
-    fn same<H: WhirHash>() {
-        let mut fresh = H::sponge();
-        let mut default = H::Sponge::default();
+    #[test]
+    fn a_default_sponge_is_a_fresh_one() {
+        let mut fresh = whir_sponge();
+        let mut default = WhirSponge::default();
         assert_eq!(fresh.state(), default.state());
         for t in [&mut fresh, &mut default] {
             t.append_bytes(b"commit-time point");
@@ -288,10 +110,5 @@ mod sponge_default_tests {
         let a: FieldElement<Ext> = fresh.sample_field_element();
         let b: FieldElement<Ext> = default.sample_field_element();
         assert_eq!(a, b);
-    }
-
-    #[test]
-    fn a_default_sponge_is_a_fresh_one() {
-        same::<Blake3Whir>();
     }
 }

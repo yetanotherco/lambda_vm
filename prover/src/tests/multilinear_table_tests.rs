@@ -14,7 +14,7 @@
 //! from the ALU, whose counterparties are other tables — so what is checked is
 //! each table's own argument, with the output fraction left to the caller.
 
-/// The block's sponge: the transcript `Blake3Whir`'s trees are proved under.
+/// The block's sponge: the transcript `whir_hash`'s trees are proved under.
 type DefaultTranscript<E> = crypto::fiat_shamir::default_transcript::DefaultTranscript<
     E,
     crypto::fiat_shamir::transcript_hash::Blake3StdTranscriptHash,
@@ -39,7 +39,6 @@ use crate::tables::eq::{EqOperation, generate_eq_trace};
 use crate::tables::lt::{LtOperation, generate_lt_trace};
 use crate::tables::{bytewise, eq, lt};
 use crate::test_utils::{ConcreteVmAir, create_bytewise_air, create_eq_air, create_lt_air};
-use multilinear::whir_hash::Blake3Whir;
 
 type ExtE = FieldElement<Ext>;
 
@@ -102,7 +101,7 @@ fn argue<CS: ConstraintSet<Fp, Ext>>(
     };
     // The trace goes in as it is: base-field. Only the challenges are not.
     let table = CommittedTable::from_layout(layout()?, |col| columns[col as usize].clone())?;
-    let committed = CommittedTables::<_, _, Blake3Whir>::commit(vec![table], &config())?;
+    let committed = CommittedTables::<_, _>::commit(vec![table], &config())?;
 
     let mut prover = DefaultTranscript::<Ext>::new(b"vm-table");
     let proof = multilinear_table::multi_prove(&committed, &config(), &mut prover, None)?;
@@ -124,7 +123,7 @@ fn argue<CS: ConstraintSet<Fp, Ext>>(
     let owed = multilinear_table::contribution(&proof.tables[0].bus_output)
         .ok_or(multilinear::Error::BusImbalance)?;
     let mut verifier = DefaultTranscript::<Ext>::new(b"vm-table");
-    multilinear_table::multi_verify::<_, _, _, Blake3Whir>(
+    multilinear_table::multi_verify::<_, _, _>(
         &proof,
         &[statement],
         std::slice::from_ref(committed.groups()[0].layout()),
@@ -225,7 +224,7 @@ fn a_real_table_proof_survives_serialization() {
     };
 
     let table = CommittedTable::from_layout(layout(), |col| columns[col as usize].clone()).unwrap();
-    let committed = CommittedTables::<_, _, Blake3Whir>::commit(vec![table], &config()).unwrap();
+    let committed = CommittedTables::<_, _>::commit(vec![table], &config()).unwrap();
     let mut prover = DefaultTranscript::<Ext>::new(b"serialized");
     let proof = multilinear_table::multi_prove(&committed, &config(), &mut prover, None).unwrap();
 
@@ -246,7 +245,7 @@ fn a_real_table_proof_survives_serialization() {
         // The roots travel in the proof, so a format that dropped them would
         // fail here rather than pass on the original's.
         let mut verifier = DefaultTranscript::<Ext>::new(b"serialized");
-        multilinear_table::multi_verify::<_, _, _, Blake3Whir>(
+        multilinear_table::multi_verify::<_, _, _>(
             round_tripped,
             &[statement],
             std::slice::from_ref(committed.groups()[0].layout()),
@@ -307,10 +306,10 @@ fn prove_eq_with_prepared(
         Uniforms::default(),
     )?;
     let table = CommittedTable::from_layout(layout, |col| columns[col as usize].clone())?;
-    let committed = CommittedTables::<_, _, Blake3Whir>::commit(vec![table], &config())?;
+    let committed = CommittedTables::<_, _>::commit(vec![table], &config())?;
 
     let refs: Vec<&multilinear::mle::Mle<Fp>> = prepared_columns.iter().collect();
-    let out_of_band = multilinear::stacked_eval::StackedCommitment::<Fp, Blake3Whir>::commit(
+    let out_of_band = multilinear::stacked_eval::StackedCommitment::<Fp>::commit(
         multilinear_table::global_layout(&[(refs.len(), num_vars)], config().format.stack)?,
         &refs,
         None,
@@ -502,7 +501,7 @@ fn prove_and_verify_two_table_prepared(
         CommittedTable::from_layout(eq_layout()?, |col| eq_columns[col as usize].clone())?,
         CommittedTable::from_layout(lt_layout()?, |col| lt_columns[col as usize].clone())?,
     ];
-    let committed = CommittedTables::<_, _, Blake3Whir>::commit(tables, &config())?;
+    let committed = CommittedTables::<_, _>::commit(tables, &config())?;
 
     // The stack: both of table 0's preprocessed columns, then both of table 1's.
     // The ORDER is the contract — run `k` of the commitment settles table `k`.
@@ -512,7 +511,7 @@ fn prove_and_verify_two_table_prepared(
         &lt_preprocessed[0],
         &lt_preprocessed[1],
     ];
-    let out_of_band = multilinear::stacked_eval::StackedCommitment::<Fp, Blake3Whir>::commit(
+    let out_of_band = multilinear::stacked_eval::StackedCommitment::<Fp>::commit(
         multilinear_table::global_layout(&[(2, eq_vars), (2, lt_vars)], config().format.stack)?,
         &stack_refs,
         None,
@@ -551,7 +550,7 @@ fn prove_and_verify_two_table_prepared(
 
     let roots = out_of_band.roots();
     let mut verifier = DefaultTranscript::<Ext>::new(b"w1i-two-table");
-    multilinear_table::multi_verify::<_, _, _, Blake3Whir>(
+    multilinear_table::multi_verify::<_, _, _>(
         &proof,
         &statements,
         std::slice::from_ref(committed.groups()[0].layout()),

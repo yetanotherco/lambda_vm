@@ -6,7 +6,6 @@
 use super::stages::Clock;
 use super::wire::{self, Attempt, Connection, Digest32, Kind, Reader};
 use super::{super::*, Owned, Plan, range};
-use crate::hash_pin::BlockWhirHash;
 use crate::lfm::{
     block_node::BlockLayout,
     cluster_levels::{self, BuiltJoin, CompiledLeaf, LeafArena, LeafMap, LeafPrebuild, MarkedLeaf},
@@ -41,9 +40,9 @@ type Receipt = Committed<E>;
 type Parts = GroupParts<F, E>;
 /// A group a worker sent its receipt for: its commitment, its prepared
 /// stack's, the card it opens on and the receipt as sent.
-type SentGroup<'a, H> = (
+type SentGroup<'a> = (
     super::Committed<'a>,
-    Option<GroupPrepared<H>>,
+    Option<GroupPrepared>,
     usize,
     CommitReply,
 );
@@ -1506,13 +1505,13 @@ enum OwnCommits<'a, 'f> {
     Pending(Box<dyn FnOnce() -> Result<Owned<'a>, Error> + 'f>),
 }
 
-struct PreparedFrame<H: multilinear::whir_hash::WhirHash> {
+struct PreparedFrame {
     frame: BlockFrame,
-    groups: Vec<GroupPrepared<H>>,
+    groups: Vec<GroupPrepared>,
     roots: Vec<PreparedRoots>,
 }
 
-impl<H: multilinear::whir_hash::WhirHash> PreparedFrame<H> {
+impl PreparedFrame {
     fn derive(
         laid: &Laid,
         statement: BlockStatement<'_>,
@@ -1565,11 +1564,11 @@ impl<H: multilinear::whir_hash::WhirHash> PreparedFrame<H> {
         config: &ChainConfig,
         clock: Clock,
         on_card: bool,
-    ) -> Result<(Vec<GroupPrepared<H>>, Vec<PreparedRoots>), Error> {
+    ) -> Result<(Vec<GroupPrepared>, Vec<PreparedRoots>), Error> {
         let groups = if on_card {
-            commit_groups::<H>(stacks, config)?
+            commit_groups(stacks, config)?
         } else {
-            commit_groups_on_host::<H>(stacks, config)?
+            commit_groups_on_host(stacks, config)?
         };
         // A coordinator that seals a prepared root one bit off its stack's
         // tree, the same in the plan it seals and in its own receipts.
@@ -1601,12 +1600,12 @@ struct ReceiptPrep {
 type OpenedGroup<'a> = dyn Fn(usize, Parts) + Sync + 'a;
 
 #[allow(clippy::too_many_arguments)]
-fn open_owner<H: multilinear::whir_hash::WhirHash>(
+fn open_owner(
     owned: Owned<'_>,
     config: &ChainConfig,
-    post: &H::Sponge,
+    post: &multilinear::whir_hash::WhirSponge,
     challenges: multilinear_block::replica::Challenges<E>,
-    prepared: &[multilinear_block::BlockPrepared<'_, F, H>],
+    prepared: &[multilinear_block::BlockPrepared<'_, F>],
     clock: Clock,
     card: Option<usize>,
     deliver: Option<&OpenedGroup<'_>>,
@@ -1614,7 +1613,7 @@ fn open_owner<H: multilinear::whir_hash::WhirHash>(
     let refusals_before = multilinear::gpu::room_turn_refusals();
     let opened = Mutex::new(std::collections::BTreeMap::new());
     let mut tail = multilinear_block::OpeningTail::default();
-    let groups = BlockCommitted::open_replica_groups::<H, _>(
+    let groups = BlockCommitted::open_replica_groups(
         owned,
         config,
         post,
@@ -1692,7 +1691,7 @@ fn worker_group_parts(#[cfg_attr(not(test), allow(unused_mut))] mut parts: Parts
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prove_as<H: multilinear::whir_hash::WhirHash>(
+fn prove_as(
     coordinator: &Coordinator<'_>,
     plan: Plan,
     laid: Laid,
@@ -1701,7 +1700,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
     format: &BlockFormat,
     stamps: &mut BlockStamps,
     own_commits: OwnCommits<'_, '_>,
-    prepared_frame: Option<PreparedFrame<H>>,
+    prepared_frame: Option<PreparedFrame>,
     own_leaf: Option<Assigned<'_>>,
     receipt_prep: ReceiptPrep,
 ) -> Result<RangeLevels, Error> {
@@ -1727,7 +1726,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
         }) => (frame, Some((groups, roots)), None),
         None => {
             let (frame, stacks) =
-                PreparedFrame::<H>::stacks(&laid, statement, elf, opts, format, clock)?;
+                PreparedFrame::stacks(&laid, statement, elf, opts, format, clock)?;
             (frame, None, Some(stacks))
         }
     };
@@ -1751,7 +1750,9 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
             .collect::<Result<Vec<_>, _>>()?;
         clock.mark("receipt-layouts-done");
         let digests = if format.local_lookups() {
-            local_digests::<H::Sponge>(&laid.groups, &frame.shapes, |i| airs.get(i).copied())?
+            local_digests::<multilinear::whir_hash::WhirSponge>(&laid.groups, &frame.shapes, |i| {
+                airs.get(i).copied()
+            })?
         } else {
             Vec::new()
         };
@@ -1764,7 +1765,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
         Ok::<_, Error>((layouts, fixed, digests, descriptors))
     };
     let commit_prepared =
-        |stacks| PreparedFrame::<H>::commit(stacks, &frame.config, clock, receipt_prep.on_card);
+        |stacks| PreparedFrame::commit(stacks, &frame.config, clock, receipt_prep.on_card);
     let ready = match (given, stacks) {
         (Some(given), _) => (given, prelude()?),
         (None, Some(stacks)) if receipt_prep.beside => std::thread::scope(|scope| {
@@ -1980,7 +1981,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
             }
             sealed
         };
-        let mut post = H::sponge();
+        let mut post = multilinear::whir_hash::whir_sponge();
         let challenges = sealed.replay(&mut post);
         let digest = sealed.digest();
         #[cfg(test)]
@@ -2045,7 +2046,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
                     tx.send((group, parts));
                 }
             };
-            let groups = open_owner::<H>(
+            let groups = open_owner(
                 owned,
                 &frame.config,
                 &local_post,
@@ -2096,13 +2097,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
                 })
                 .collect();
             let (parts, _) = committed
-                .open_replica_group::<H, _>(
-                    group,
-                    &frame.config,
-                    &local_post,
-                    bind.challenges,
-                    &opening,
-                )
+                .open_replica_group(group, &frame.config, &local_post, bind.challenges, &opening)
                 .map_err(|e| fail(format_args!("coordinator group {group}: {e:?}")))?;
             clock.opened(group, opened);
             if let Some(tx) = leaf_groups {
@@ -3422,10 +3417,10 @@ impl Worker<'_> {
     /// Every receipt sent (`private`, each under its group's place in
     /// `plan`): waits for Bind, checks the seal holds each of them at its
     /// place, and opens.
-    fn open_sent<H: multilinear::whir_hash::WhirHash>(
+    fn open_sent(
         &self,
         plan: &Plan,
-        private: Vec<SentGroup<'_, H>>,
+        private: Vec<SentGroup<'_>>,
         groups: &[Vec<u32>],
         config: &multilinear::whir_chain::ChainConfig,
         level_inputs: Option<(&[u8], &ProofOptions, &BlockFormat)>,
@@ -3454,7 +3449,7 @@ impl Worker<'_> {
         let deadline = Instant::now() + self.open;
         let _ = self.watchdog.send(("open", deadline));
         let bind: Bind = wire::decode(&bind_bytes).map_err(fail)?;
-        let mut post = H::sponge();
+        let mut post = multilinear::whir_hash::whir_sponge();
         if bind.leaf_statement.is_some() != level_inputs.is_some()
             || bind.plan.statement != plan.statement
             || bind.plan.groups.len() != plan.owners.len()
@@ -3505,7 +3500,7 @@ impl Worker<'_> {
                     }
                 };
                 let groups = multilinear::gpu::on_indexed_card(card, false, move || {
-                    open_owner::<H>(
+                    open_owner(
                         owned,
                         config,
                         &post,
@@ -3563,7 +3558,7 @@ impl Worker<'_> {
                             packed: None,
                         })
                         .collect();
-                    committed.open_replica_group::<H, _>(
+                    committed.open_replica_group(
                         group,
                         config,
                         &post,
@@ -4531,7 +4526,7 @@ fn prove_ranges_as(
     early: Option<EarlyPass<'_>>,
 ) -> Result<RangeLevels, Error> {
     crate::block_whir::checked_base(&format.zf.base)?;
-    prove_ranges_with::<BlockWhirHash>(
+    prove_ranges_with(
         coordinator,
         cuts,
         program,
@@ -4596,7 +4591,7 @@ fn own_chain<'a>(
 /// The coordinator's commit chain: its finish groups, then its global
 /// groups once they arrive on `globals` (every range's counts added).
 #[allow(clippy::too_many_arguments)]
-fn commit_own_chain<'a, H: multilinear::whir_hash::WhirHash>(
+fn commit_own_chain<'a>(
     chain: OwnChain<'a>,
     globals: mpsc::Receiver<Vec<CommitAssignment<'a>>>,
     config: &ChainConfig,
@@ -4620,14 +4615,11 @@ fn commit_own_chain<'a, H: multilinear::whir_hash::WhirHash>(
     let jobs = chain.finish.into_iter().chain(global_jobs).map(Ok);
     let mut local = chain.streamed;
     if range::owner_groups() || early_commits {
-        local.extend(range::commit_many::<H>(jobs, config, options, format)?);
+        local.extend(range::commit_many(jobs, config, options, format)?);
     } else {
         for job in jobs {
             let (index, group) = job?;
-            local.push((
-                index,
-                range::commit::<H>(group, index, config, options, format)?,
-            ));
+            local.push((index, range::commit(group, index, config, options, format)?));
         }
     }
     clock.mark("final-commits-done");
@@ -4725,13 +4717,13 @@ fn to_places<'a>(local: Owned<'a>, labels: &[usize], places: &[usize]) -> Result
         .collect())
 }
 
-/// [`prove_ranges_as`] under the base's hash `H`: the coordinator's range
+/// [`prove_ranges_as`]: the coordinator's range
 /// build beside its readers of the workers' ranges, then its commit chain,
 /// the plan and Assign, every range's counts into its global groups, and
 /// the seal and openings ([`prove_as`]). [`TailWords`] set when each step
 /// after the build starts; every order commits, plans and seals the same.
 #[allow(clippy::too_many_arguments)]
-fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
+fn prove_ranges_with(
     coordinator: &Coordinator<'_>,
     cuts: &[usize],
     program: &Elf,
@@ -4809,7 +4801,7 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
     };
     let derive = |laid: &Laid| {
         let heights: Vec<_> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
-        PreparedFrame::<H>::derive(
+        PreparedFrame::derive(
             laid,
             laid.statement(&heights),
             elf,
@@ -4821,7 +4813,7 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
     };
     let own_at_assign = prepared_beside && setting(OWN_LEAF_AT_ASSIGN).as_deref() == Some("1");
     let commit_chain = |chain, globals| {
-        commit_own_chain::<H>(
+        commit_own_chain(
             chain,
             globals,
             &config,
@@ -5175,7 +5167,7 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
             clock.mark("range-counts-added");
         }
         drop(globals);
-        let own_leaf_chain = |laid: &Laid, plan: &Plan, prepared: Option<&PreparedFrame<H>>| {
+        let own_leaf_chain = |laid: &Laid, plan: &Plan, prepared: Option<&PreparedFrame>| {
             let prepared = prepared.filter(|_| own_at_assign)?;
             coordinator_leaf_chain(
                 scope,
@@ -5206,7 +5198,7 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
                 })?;
                 let local = to_places(local, &labels, &places)?;
                 stamps.phase_a = start.elapsed().as_secs_f64();
-                return prove_as::<H>(
+                return prove_as(
                     coordinator,
                     plan,
                     laid,
@@ -5255,7 +5247,7 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
             (OwnCommits::Ready(local), prepared, own)
         };
         stamps.phase_a = start.elapsed().as_secs_f64();
-        prove_as::<H>(
+        prove_as(
             coordinator,
             plan,
             laid,
@@ -5509,7 +5501,7 @@ fn serve_range(
         });
         drop(counts);
         crate::block_whir::checked_base(&format.zf.base)?;
-        serve_assigned::<BlockWhirHash>(
+        serve_assigned(
             worker,
             &job,
             built,
@@ -5542,7 +5534,7 @@ fn join_counts_check(check: Option<CountsCheck<'_>>, clock: Clock) -> Result<(),
 /// each receipt sent under the group's index in the range, all before Assign.
 /// The coordinator places a receipt by the plan, and the seal absorbs them in
 /// the plan's order whatever their arrival.
-fn owner_receipts<'a, H: multilinear::whir_hash::WhirHash>(
+fn owner_receipts<'a>(
     worker: &Worker<'_>,
     job: &range::Job<'_>,
     built: &mut range::Built<'a>,
@@ -5550,7 +5542,7 @@ fn owner_receipts<'a, H: multilinear::whir_hash::WhirHash>(
     format: &BlockFormat,
     options: &BlockOptions,
     counts_check: Option<CountsCheck<'_>>,
-) -> Result<Vec<SentGroup<'a, H>>, Error> {
+) -> Result<Vec<SentGroup<'a>>, Error> {
     // Final commits that take a while, so Assign lands before they end.
     #[cfg(test)]
     if fault_is("slow-final-commits") || fault_is("late-count-slow-final-commits") {
@@ -5582,7 +5574,7 @@ fn owner_receipts<'a, H: multilinear::whir_hash::WhirHash>(
         && let Some(card) = worker.owner_card()
     {
         owned.extend(multilinear::gpu::on_indexed_card(card, false, || {
-            range::commit_many::<H>(finish, &config, options, format)
+            range::commit_many(finish, &config, options, format)
         })?);
     } else {
         for job in finish {
@@ -5591,7 +5583,7 @@ fn owner_receipts<'a, H: multilinear::whir_hash::WhirHash>(
             owned.push((
                 committed,
                 multilinear::gpu::on_indexed_card(card, false, || {
-                    range::commit::<H>(group, committed, &config, options, format)
+                    range::commit(group, committed, &config, options, format)
                 })?,
             ));
         }
@@ -5645,7 +5637,7 @@ fn owner_receipts<'a, H: multilinear::whir_hash::WhirHash>(
 /// receipt first ([`owner_receipts`]); then Assign, the leaf chain beside the
 /// openings, and the openings.
 #[allow(clippy::too_many_arguments)]
-fn serve_assigned<H: multilinear::whir_hash::WhirHash>(
+fn serve_assigned(
     worker: &Worker<'_>,
     job: &range::Job<'_>,
     mut built: range::Built<'_>,
@@ -5780,7 +5772,7 @@ fn serve_assigned<H: multilinear::whir_hash::WhirHash>(
                     Ok::<_, Error>((plan, indices, config, groups, leaf))
                 })
             });
-            let sent = owner_receipts::<H>(
+            let sent = owner_receipts(
                 worker,
                 job,
                 &mut built,
@@ -5795,7 +5787,7 @@ fn serve_assigned<H: multilinear::whir_hash::WhirHash>(
                 .map_err(|_| fail("the Assign reader panicked"))??;
             (sent, taken)
         } else {
-            let sent = owner_receipts::<H>(
+            let sent = owner_receipts(
                 worker,
                 job,
                 &mut built,
@@ -5820,7 +5812,7 @@ fn serve_assigned<H: multilinear::whir_hash::WhirHash>(
                 Ok((committed, prepared, card, reply))
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        worker.open_sent::<H>(
+        worker.open_sent(
             &plan,
             private,
             &groups,

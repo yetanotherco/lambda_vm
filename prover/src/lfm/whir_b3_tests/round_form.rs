@@ -27,7 +27,6 @@ use multilinear::whir_chain::{
     CapPolicy, ChainConfig, ChainFormat, ChainProof, FinalPoly, FirstFold, GrindBits, LeafOrder,
     RoundForm, RoundOpenings, WhirFolds, WhirRounds, commit, ood_point, prove, verify,
 };
-use multilinear::whir_hash::Blake3Whir;
 
 use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
 
@@ -235,15 +234,14 @@ pub(super) struct Fixture {
     pub(super) shape: ChainShape,
 }
 
-/// One chain proved over `Blake3Whir` under `c`, accepted by the host.
+/// One chain proved over `whir_hash` under `c`, accepted by the host.
 pub(super) fn fixture(c: &Case) -> Fixture {
     let cfg = config(c);
     let f = super::chain::pseudo_mle(c.n, 23);
     let z = point(c.n);
     let y = f.evaluate_in::<E>(&z).expect("f takes its own point");
-    let (commitment, domain) =
-        commit::<F, Blake3Whir>(&f, &cfg, true).expect("the polynomial commits");
-    let proof = prove::<F, E, _, Blake3Whir>(
+    let (commitment, domain) = commit::<F>(&f, &cfg, true).expect("the polynomial commits");
+    let proof = prove::<F, E, _>(
         &f,
         &z,
         &commitment,
@@ -271,7 +269,7 @@ pub(super) fn fixture(c: &Case) -> Fixture {
 
 pub(super) fn host_accepts(f: &Fixture, proof: &ChainProof<F, E>) -> bool {
     let mut t = HostTranscript::new(&[]);
-    verify::<F, E, _, Blake3Whir>(proof, &f.root, &f.z, f.y, &f.domain, &f.cfg, &mut t).is_ok()
+    verify::<F, E, _>(proof, &f.root, &f.z, f.y, &f.domain, &f.cfg, &mut t).is_ok()
 }
 
 /// What a program published, in order: each draw's kind.
@@ -474,7 +472,7 @@ fn host_draws(f: &Fixture) -> Vec<HostDraw> {
         inner: HostTranscript::new(&[]),
         draws: Vec::new(),
     };
-    verify::<F, E, _, Blake3Whir>(&f.proof, &f.root, &f.z, f.y, &f.domain, &f.cfg, &mut t)
+    verify::<F, E, _>(&f.proof, &f.root, &f.z, f.y, &f.domain, &f.cfg, &mut t)
         .expect("the host accepts its own proof");
     t.draws
 }

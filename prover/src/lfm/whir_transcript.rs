@@ -33,7 +33,7 @@ pub struct WhirTranscript {
 
 impl WhirTranscript {
     /// Start the configured WHIR transcript empty, matching the host's
-    /// `WhirHash::sponge` (`DefaultTranscript::new(&[])`).
+    /// `multilinear::whir_hash::whir_sponge` (`DefaultTranscript::new(&[])`).
     pub fn for_builder(_b: &mut LfmBuilder) -> Self {
         Self {
             t: TranscriptReplay::new(&[]),
