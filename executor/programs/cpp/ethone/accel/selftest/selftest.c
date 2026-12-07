@@ -2,15 +2,18 @@
  * Known-answer test of liblambda_accel.a, run under the LambdaVM executor
  * (`cli execute selftest.elf`). Every vector in vectors.h (gen_vectors.py) goes
  * through its zkvm_* function; the run halts with exit code 0 when all match,
- * else with 1000 * family + index of the first mismatch (families numbered as
+ * else with 10000 * family + index of the first mismatch (families numbered as
  * below, from 1). The hashes also run on an unaligned copy of the input, and
- * Keccak once more through zkvm_keccak_f1600 in a software sponge.
+ * Keccak once more through zkvm_keccak_f1600 in a software sponge. The U256
+ * vectors run once with separate operands, once with the result written over
+ * the first operand, and once through the software fallback (family 20).
  */
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
 #include "zkvm_accelerators.h"
+#include "zkvm_u256_le.h"
 #include "vectors.h"
 
 static __attribute__((noreturn)) void halt(long code) {
@@ -26,7 +29,7 @@ static long checks;
 
 static void check(int family, int idx, int cond) {
     ++checks;
-    if (!cond && first_fail == 0) first_fail = 1000L * family + idx;
+    if (!cond && first_fail == 0) first_fail = 10000L * family + idx;
 }
 
 static int eq(const uint8_t* a, const uint8_t* b, size_t n) {
@@ -81,6 +84,28 @@ static int result_ok(const vec_t* v, zkvm_status st, const uint8_t* out) {
 static int verdict_ok(const vec_t* v, zkvm_status st, bool verified) {
     if (!v->ok) return st == ZKVM_EFAIL && !verified;
     return st == ZKVM_EOK && verified == (v->out[0] != 0);
+}
+
+zkvm_status lambda_accel_u256_fallback(uint32_t op, const zkvm_u256_le* a, const zkvm_u256_le* b,
+                                       const zkvm_u256_le* m, zkvm_u256_le* result);
+
+/* One U256 operation; `r` may be `a`. */
+static void u256_op(int op, const zkvm_u256_le* a, const zkvm_u256_le* b, const zkvm_u256_le* m,
+                    zkvm_u256_le* r, zkvm_u256_le* r2) {
+    switch (op) {
+        case 0: zkvm_u256_le_add(a, b, r); break;
+        case 1: zkvm_u256_le_sub(a, b, r); break;
+        case 2: zkvm_u256_le_mul(a, b, r); break;
+        case 3: zkvm_u256_le_addmod(a, b, m, r); break;
+        case 4: zkvm_u256_le_mulmod(a, b, m, r); break;
+        case 5: zkvm_u256_le_exp(a, b, r); break;
+        case 6: zkvm_u256_le_div(a, b, r); break;
+        case 7: zkvm_u256_le_mod(a, b, r); break;
+        case 8: zkvm_u256_le_divmod(a, b, r, r2); break;
+        case 9: zkvm_u256_le_sdiv(a, b, r); break;
+        case 10: zkvm_u256_le_smod(a, b, r); break;
+        case 11: zkvm_u256_le_sdivmod(a, b, r, r2); break;
+    }
 }
 
 static uint64_t rd32le(const uint8_t* p) {
@@ -212,6 +237,27 @@ int main(void) {
         zkvm_status st = zkvm_blake2f((uint32_t)rd32le(v->in), &h, (const zkvm_blake2f_message*)(v->in + 68),
                                       (const zkvm_blake2f_offset*)(v->in + 196), v->in[212]);
         check(18, i, result_ok(v, st, h.data));
+    }
+
+    for (int i = 0; i < N_U256; ++i) {
+        const vec_t* v = &VEC_U256[i];
+        int op = v->in[0];
+        zkvm_u256_le a, b, m, r = {{0}}, r2 = {{0}};
+        copy((uint8_t*)&a, v->in + 8, 32);
+        copy((uint8_t*)&b, v->in + 40, 32);
+        copy((uint8_t*)&m, v->in + 72, 32);
+        u256_op(op, &a, &b, &m, &r, &r2);
+        int two = (op == 8 || op == 11);
+        check(19, i, eq((uint8_t*)&r, v->out, 32) && (!two || eq((uint8_t*)&r2, v->out + 32, 32)));
+        // The result written over the first operand.
+        zkvm_u256_le x = a;
+        u256_op(op, &x, &b, &m, &x, &r2);
+        check(19, 1000 + i, eq((uint8_t*)&x, v->out, 32));
+        if (!two) {
+            zkvm_u256_le f = {{0}};
+            zkvm_status st = lambda_accel_u256_fallback((uint32_t)op, &a, &b, &m, &f);
+            check(20, i, st == ZKVM_EOK && eq((uint8_t*)&f, v->out, 32));
+        }
     }
 
     return first_fail ? (int)first_fail : (checks > 0 ? 0 : 999);

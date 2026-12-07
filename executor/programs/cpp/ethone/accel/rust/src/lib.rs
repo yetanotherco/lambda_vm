@@ -11,7 +11,8 @@
 //! ECRECOVER returns the key, not its address, so it is the provider's
 //! `recover_key` (crate-private there) restated in `ecrecover.rs`: one ECREC
 //! call (−12), k256 in software when the call bails. `zkvm_evm_jumpdest_bitmap`
-//! (`../include/zkvm_evm.h`) is the JUMPDEST-analysis call (−23), `jumpdest.rs`.
+//! (`../include/zkvm_evm.h`) is the JUMPDEST-analysis call (−23), `jumpdest.rs`;
+//! the `zkvm_u256_le_*` arithmetic (`../include/zkvm_u256_le.h`) is `u256.rs`.
 //!
 //! Status: `ZKVM_EOK` (0) with the result written; `ZKVM_EFAIL` (−1) for an
 //! input the precompile refuses (nothing written). A check that runs and fails
@@ -28,6 +29,7 @@
 mod ecrecover;
 mod jumpdest;
 mod keccakf;
+mod u256;
 
 use core::sync::atomic::{AtomicBool, Ordering};
 

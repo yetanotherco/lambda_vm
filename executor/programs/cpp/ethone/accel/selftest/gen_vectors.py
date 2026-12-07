@@ -313,6 +313,72 @@ ef, out = blake2f_ef(bytes.fromhex("00000000") + EIP152_5[4:])
 add("blake2f", "zero_rounds", ef, out)
 add("blake2f", "f_is_2", ef[:-1] + b"\x02", b"", ok=False)
 
+# U256 (little-endian limbs): in = op (8 bytes LE) ‖ a ‖ b ‖ m (32 bytes LE each),
+# out = the result (32 bytes LE), or quotient ‖ remainder for the divmods.
+# Ops: 0 add, 1 sub, 2 mul, 3 addmod, 4 mulmod, 5 exp, 6 div, 7 mod, 8 divmod,
+# 9 sdiv, 10 smod, 11 sdivmod.
+W = 2**256
+
+
+def signed(x):
+    return x - W if x >> 255 else x
+
+
+def sdiv_evm(a, b):
+    if b == 0:
+        return 0
+    sa, sb = signed(a), signed(b)
+    q = abs(sa) // abs(sb)
+    return (-q if (sa < 0) != (sb < 0) else q) % W
+
+
+def smod_evm(a, b):
+    if b == 0:
+        return 0
+    sa, sb = signed(a), signed(b)
+    r = abs(sa) % abs(sb)
+    return (-r if sa < 0 else r) % W
+
+
+def u256_ops(a, b, m):
+    return [
+        (a + b) % W, (a - b) % W, (a * b) % W,
+        0 if m == 0 else (a + b) % m, 0 if m == 0 else (a * b) % m,
+        pow(a, b, W),
+        0 if b == 0 else a // b, 0 if b == 0 else a % b,
+        None,
+        sdiv_evm(a, b), smod_evm(a, b),
+        None,
+    ]
+
+
+big = int.from_bytes(hashlib.sha256(b"a").digest(), "big")
+big2 = int.from_bytes(hashlib.sha256(b"b").digest(), "big")
+triples = [
+    ("big_big_bigm", big, big2, int.from_bytes(hashlib.sha256(b"m").digest(), "big")),
+    ("ops_above_m", W - 1, W - 2, 2**200 + 12345),
+    ("zero_divisor", big, 0, 0),
+    ("small_divisor", big, 1000003, 97),
+    ("pow2_divisor", big, 2**40, 2**40),
+    ("one_limb", 0xDEADBEEFCAFEBABE, 0x123456789, 7),
+    ("two_limb_divisor", big, 2**100 + 7, 2**128 + 51),
+    ("a_below_b", 5, big, big),
+    ("neg_by_neg1", 2**255, W - 1, W - 1),
+    ("neg_by_pos", W - big2 % 2**250, 3 * 2**70 + 1, 2**70),
+    ("exp_wide", 3, big, 1),
+]
+for name, a, b, m in triples:
+    res = u256_ops(a, b, m)
+    for op in range(12):
+        if op == 8:
+            out = (0 if b == 0 else a // b).to_bytes(32, "little") + (0 if b == 0 else a % b).to_bytes(32, "little")
+        elif op == 11:
+            out = sdiv_evm(a, b).to_bytes(32, "little") + smod_evm(a, b).to_bytes(32, "little")
+        else:
+            out = res[op].to_bytes(32, "little")
+        add("u256", "%s_op%d" % (name, op),
+            op.to_bytes(8, "little") + a.to_bytes(32, "little") + b.to_bytes(32, "little") + m.to_bytes(32, "little"), out)
+
 # ---- write vectors.h --------------------------------------------------------------------
 
 
