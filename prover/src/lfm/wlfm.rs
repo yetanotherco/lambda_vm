@@ -315,8 +315,9 @@ fn chunk_log() -> u32 {
 }
 
 // The narrow-chips knob is a prover's choice read from the environment, so it
-// lives outside this module, which holds the format and reads no environment
-// (`the_wlfm_format_reads_no_environment`).
+// lives outside the format's functions, which read no environment
+// (`the_wlfm_format_reads_no_environment`). This module does read prover-side
+// scheduling knobs (`narrow_store` and the others near the end of the file).
 pub use super::wlfm_knobs::{
     CHIP_RECORDS_ENV, LEAN_BESIDE_ENV, NARROW_CHIPS_ENV, chip_records, lean_beside, narrow_chips,
 };

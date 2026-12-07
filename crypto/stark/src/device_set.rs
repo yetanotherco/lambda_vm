@@ -398,8 +398,7 @@ mod tests {
     /// One LFM_BALU chunk of 2^22 rows (14 main, 2 aux, 2 parts, 2 points) is
     /// ~4.9 GiB under this model — the R1 set is 1.8 GiB; the resident aux
     /// trace, `H`, the denominators, DEEP and FRI add the rest — so five prove
-    /// concurrently inside the budget. The sizing behind
-    /// `prover::lfm::chunking::BaluChunking`, whose test calls this model.
+    /// concurrently inside the budget.
     #[test]
     fn a_balu_chunk_is_five_gib() {
         let set = table_device_set(TableShape {

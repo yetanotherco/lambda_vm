@@ -260,7 +260,6 @@ pub const WORDS: &[(&str, &str)] = &[
     ("LAMBDA_VM_ZF_WHIR_LEAVES", "test only: proof format: the WHIR round-0 leaf order"),
     ("LAMBDA_VM_ZF_WHIR_STACK", "test only: proof format: the WHIR stack cap in variables"),
     ("LAMBDA_VM_ZF_WHIR_TREES", "test only: proof format: the WHIR round-0 trees of a block group's run"),
-    ("LFM_BALU_MAX_CHUNK_ROWS_LOG2", "number: the BALU chunk's row cap (log2)"),
     ("LFM_EXEC_PARALLEL", "switch: execute LFM programs level-parallel (default on)"),
     ("LFM_PRECOMPUTED_TREE_CACHE_CAP", "number: entries of the precomputed-tree cache (default: the posture's)"),
     ("LFM_TRACE_PROBE_LOG_ROWS", "test only: the trace probe's rows (log2)"),

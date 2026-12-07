@@ -25,7 +25,6 @@ pub mod builder;
 /// The LFM chips' tables held as their records (the W-LFM prover's holding).
 pub(crate) mod chip_records;
 pub mod chips;
-pub mod chunking;
 /// Opt-in, range-owned block levels and their file verifier.
 #[cfg(feature = "parallel")]
 pub mod cluster_levels;
