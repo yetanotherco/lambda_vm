@@ -1,6 +1,5 @@
 # Nextest binary ID and test-name glob. Include CUDA-specific tests and tests
 # that check a device path explicitly. Ignored cases have their own targets.
-lambda-vm-prover::gpu_constraint_interp_real *
 lambda-vm-prover block_whir::card_rows_refusal_tests::*
 lambda-vm-prover tables::keccak_rnd::card_tests::*
 lambda-vm-prover tables::trace_builder::windowed::card_records_card_tests::*
@@ -8,8 +7,6 @@ lambda-vm-prover tables::trace_builder::windowed::card_rows_card_tests::*
 lambda-vm-prover tests::lean_program_census::every_big_batch_rounds_the_same_on_demand_on_the_card
 lambda-vm-prover tests::pinned_producer_tests::*
 
-stark::gpu_constraint_interp *
-stark gpu_lde::split_tree_tests::*
 stark multilinear_table::batched::tests::double::the_device_path_proves_the_host_references_bytes_on_the_two_layer_ladder
 stark multilinear_table::batched::tests::pack::the_card_proves_the_host_references_packed_bytes
 stark multilinear_table::batched::tests::scoped_rules_default_on_only_on_device
@@ -17,9 +14,5 @@ stark multilinear_table::batched::tests::the_card_proves_the_host_references_byt
 stark multilinear_table::batched::tests::the_device_tail_proves_the_host_references_bytes
 stark multilinear_table::tests::a_wrong_card_value_changes_the_argument_and_fails_it
 stark multilinear_table::tests::a_wrong_table_on_the_card_changes_the_argument_and_fails_it
-stark tests::device_cap_tests::*
 stark tests::local_lookup_tests::the_device_prover_proves_the_host_bytes_under_local_lookups
 stark tests::phase_b_overlap_tests::phase_a_stamps_each_groups_card_price_and_its_host_fallbacks
-stark tests::prover_tests::cuda_table_parallelism_defaults_to_num_airs
-stark tests::fri_device_parity_tests::dp_shapes_are_pinned
-stark tests::one_row_device_tests::one_row_case_lists_are_pinned

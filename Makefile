@@ -1,7 +1,7 @@
 .PHONY: deps deps-linux deps-macos compile-programs-asm compile-programs-rust compile-bench \
 compile-programs clean-asm clean-rust clean-bench clean-shared \
 clean test test-asm \
-test-rust test-ethrex test-ethrex-offline test-executor test-syscalls test-flamegraph flamegraph-prover \
+test-rust test-ethrex test-ethrex-offline test-executor test-syscalls test-flamegraph \
 \
 test-fast test-prover test-prover-all test-prover-debug test-math-cuda test-blake3-host-kat test-ntt-cm-host-kat test-whir-host-kat test-gkr-host-kat test-gkr2-host-kat test-eq-dot-host-kat test-round-slot-host-kat test-fill-host-kat test-blake3-second-source \
 test-prover-cuda test-prover-comprehensive-cuda test-prover-identities-cuda test-cluster-cuda test-cluster-host test-cross-posture test-cross-posture-cuda test-production-posture \
@@ -1048,9 +1048,6 @@ lint:
 	# same binary with `diagnostics`, the performance build.
 	cargo clippy -p cli --features cuda -- -D warnings -A clippy::op_ref
 	cargo clippy -p cli --features cuda,diagnostics -- -D warnings -A clippy::op_ref
-
-flamegraph-prover:
-	cd crypto/stark && samply record cargo bench --bench profile_prover --features parallel
 
 .PHONY: check-production-binaries
 check-production-binaries:

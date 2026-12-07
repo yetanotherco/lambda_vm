@@ -13,7 +13,7 @@
 # determinism (this system's proofs are nondeterministic by design: grinding +
 # order-free HashMap trace tables).
 #
-# This is the VM-scale analog of scripts/cross_verify_examples.sh: it builds the
+# It builds the
 # `cli` binary (cargo build --release -p cli) at REF_OLD and REF_NEW in an
 # isolated worktree (same build-both-refs pattern as scripts/bench_abba.sh) and
 # exchanges real VM proofs over a handful of small test ELFs.
