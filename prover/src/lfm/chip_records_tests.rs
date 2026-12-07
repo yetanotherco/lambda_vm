@@ -17,7 +17,7 @@ use super::executor::execute;
 use super::layout;
 use super::wlfm::{
     CHIP_RECORDS_ENV, WlfmBuild, WlfmProving, WlfmRate, build_wlfm, chip_records,
-    execute_and_fill_unmerged, prove_wlfm_as, prove_wlfm_traces, take_wlfm_stamps, test_format,
+    execute_and_fill, prove_wlfm_as, prove_wlfm_traces, take_wlfm_stamps, test_format,
     verify_wlfm,
 };
 use super::wlfm_tests::{HASHER, arenas};
@@ -84,11 +84,11 @@ fn the_chip_records_are_on_by_default() {
     let program = every_chip(5, 9);
     {
         let _off = test_format::set_chip_records(false);
-        let filled = execute_and_fill_unmerged(&program, &arenas(), HASHER).expect("executes");
+        let filled = execute_and_fill(&program, &arenas(), HASHER).expect("executes");
         assert!(filled.chips().is_none(), "off: no chip held as records");
     }
     let _on = test_format::set_chip_records(true);
-    let filled = execute_and_fill_unmerged(&program, &arenas(), HASHER).expect("executes");
+    let filled = execute_and_fill(&program, &arenas(), HASHER).expect("executes");
     assert!(filled.chips().is_some(), "on: the chips held as records");
 }
 
@@ -299,7 +299,7 @@ fn a_forged_value_word_in_the_records_is_refused() {
         let mut exec = execute(&program, &arenas()).expect("executes");
         let out = &mut exec.records.balu[2].out;
         *out += FE::from(by);
-        super::proof::lfm_fill_executed_holding(&program, exec, HASHER, 0.0, &Vec::new(), true)
+        super::proof::lfm_fill_executed_holding(&program, exec, HASHER, 0.0, true)
     };
     let proof = prove_wlfm_traces(&built, forged(0), true).expect("the honest prove");
     verify_wlfm(&built.artifacts, &proof, &proof.public_words).expect("honest verifies");
@@ -392,11 +392,11 @@ fn a_forged_program_held_as_records_is_refused() {
     let _fast = test_format::set(Some(2));
     let _on = test_format::set_chip_records(true);
     let built = build(&every_chip(5, 9));
-    let filled = execute_and_fill_unmerged(&every_chip(5, 9), &arenas(), HASHER)
+    let filled = execute_and_fill(&every_chip(5, 9), &arenas(), HASHER)
         .expect("the honest program executes");
     let honest = prove_wlfm_traces(&built, filled, false).expect("the honest prove");
     verify_wlfm(&built.artifacts, &honest, &honest.public_words).expect("honest verifies");
-    let filled = execute_and_fill_unmerged(&every_chip(5, 10), &arenas(), HASHER)
+    let filled = execute_and_fill(&every_chip(5, 10), &arenas(), HASHER)
         .expect("the forged program executes");
     assert!(filled.chips().is_some());
     let proof = prove_wlfm_traces(&built, filled, false).expect("the forger's prover");
@@ -418,7 +418,7 @@ fn a_forged_program_held_as_records_is_refused_by_the_evaluated_columns() {
     let _on = test_format::set_chip_records(true);
     let (honest, forged) = (every_chip(5, 9), every_chip(5, 10));
     let records = |program: &LfmProgram| {
-        let filled = execute_and_fill_unmerged(program, &arenas(), HASHER).expect("executes");
+        let filled = execute_and_fill(program, &arenas(), HASHER).expect("executes");
         assert!(filled.chips().is_some(), "the chips are held as records");
         filled
     };

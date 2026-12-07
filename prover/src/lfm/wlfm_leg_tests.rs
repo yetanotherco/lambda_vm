@@ -12,7 +12,7 @@ use crate::tables::types::{FE, FEE};
 use super::compiler::LfmProgram;
 use super::executor::execute;
 use super::wlfm::{
-    WlfmBuild, WlfmLevers, WlfmPrep, WlfmProof, WlfmRate, execute_and_fill_unmerged,
+    WlfmBuild, WlfmLevers, WlfmPrep, WlfmProof, WlfmRate, execute_and_fill,
     prove_wlfm_traces, test_format, verify_wlfm,
 };
 use super::wlfm_leg::{WlfmChild, faults, wlfm_leg_arena, wlfm_leg_program};
@@ -212,7 +212,7 @@ fn the_legs_public_balance_refuses_a_false_word_the_transcript_carries() {
     let program = honest();
     let build = build(&program, WlfmRate::Sixteen);
     let mut filled =
-        execute_and_fill_unmerged(&program, &arenas(), HASHER).expect("the program executes");
+        execute_and_fill(&program, &arenas(), HASHER).expect("the program executes");
     filled.public_words_mut()[0].1[0] += FE::one();
     let forged = prove_wlfm_traces(&build, filled, true)
         .unwrap_or_else(|e| panic!("the forger's prover proves a false claim: {e}"));

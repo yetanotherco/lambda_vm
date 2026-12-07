@@ -23,7 +23,7 @@ use super::hash::HasherKind;
 use super::wlfm::{WLFM_B4_QUERIES, WLFM_B64_STACK};
 use super::wlfm::{
     WLFM_B16_STACK, WlfmBuild, WlfmLevers, WlfmPrep, WlfmProof, WlfmRate, absorb_wlfm_statement,
-    build_wlfm, build_wlfm_on_host, build_wlfm_under, check_coverage, execute_and_fill_unmerged,
+    build_wlfm, build_wlfm_on_host, build_wlfm_under, check_coverage, execute_and_fill,
     prepare_wlfm, prove_wlfm, prove_wlfm_traces, test_format, verify_wlfm, verify_wlfm_with,
     wlfm_config, wlfm_config_under, wlfm_program_id,
 };
@@ -106,7 +106,7 @@ pub(super) fn prove(program: &LfmProgram, build: &WlfmBuild) -> WlfmProof {
 /// check: the forger's prover.
 fn forge(program: &LfmProgram, build: &WlfmBuild) -> WlfmProof {
     let filled =
-        execute_and_fill_unmerged(program, &arenas(), HASHER).expect("the program executes");
+        execute_and_fill(program, &arenas(), HASHER).expect("the program executes");
     prove_wlfm_traces(build, filled, false).unwrap_or_else(|e| panic!("the forger's prover: {e}"))
 }
 

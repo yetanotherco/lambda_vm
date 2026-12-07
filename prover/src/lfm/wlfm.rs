@@ -3947,7 +3947,7 @@ fn any_retired(stacks: &[WlfmPrepared]) -> bool {
 pub struct WlfmStamps {
     pub prep: f64,
     pub prep_parallel: bool,
-    /// `prep` by part: the merge split back, the AIR set and its shapes, the
+    /// `prep` by part: taking the traces apart, the AIR set and its shapes, the
     /// trace pairs, the prefix check, the layouts, the committed tables.
     /// The last three are summed across tables when prepared in parallel.
     pub prep_parts: [f64; 6],
@@ -4002,9 +4002,6 @@ fn prove_traces_under(
     let chips = filled.take_chips();
     let (mut traces, public_words, hasher, execute_secs, fill_secs, exec_split) =
         filled.into_parts();
-    // Every chip its own table: a set filled under the process's merge is
-    // split back (a copy; [`execute_and_fill_unmerged`] fills it so).
-    traces.merge_to(&Vec::new())?;
     parts[0] = t_prep.elapsed().as_secs_f64();
     if hasher != artifacts.hasher {
         return Err(format!(
@@ -4501,9 +4498,9 @@ fn prove_traces_under(
 }
 
 /// `program` executed over `arenas` and its traces filled for `hasher` with
-/// every chip in its own table (the W-LFM AIR set is unmerged), the chips held
+/// every chip in its own table, the chips held
 /// as their records under [`chip_records`].
-pub(crate) fn execute_and_fill_unmerged(
+pub(crate) fn execute_and_fill(
     program: &LfmProgram,
     arenas: &[Vec<LfmWord>],
     hasher: HasherKind,
@@ -4516,7 +4513,6 @@ pub(crate) fn execute_and_fill_unmerged(
         execution,
         hasher,
         t.elapsed().as_secs_f64(),
-        &Vec::new(),
         chip_records(),
     ))
 }
@@ -4528,7 +4524,7 @@ pub(crate) fn prove_wlfm(
     build: &WlfmBuild,
     arenas: &[Vec<LfmWord>],
 ) -> Result<WlfmProof, String> {
-    let filled = execute_and_fill_unmerged(program, arenas, build.artifacts.hasher)?;
+    let filled = execute_and_fill(program, arenas, build.artifacts.hasher)?;
     prove_wlfm_filled(build, filled)
 }
 
@@ -4540,7 +4536,7 @@ pub(crate) fn prove_wlfm_as(
     arenas: &[Vec<LfmWord>],
     proving: WlfmProving,
 ) -> Result<WlfmProof, String> {
-    let filled = execute_and_fill_unmerged(program, arenas, build.artifacts.hasher)?;
+    let filled = execute_and_fill(program, arenas, build.artifacts.hasher)?;
     prove_wlfm_traces_as(build, filled, true, proving)
 }
 
@@ -4866,7 +4862,7 @@ fn verify_block_under(
 
 // ============================ the AIR set helpers ===========================
 
-/// The W-LFM AIR set: the program's chips, unmerged, with NO STARK
+/// The W-LFM AIR set: the program's chips, each its own AIR, with NO STARK
 /// preprocessed roots.
 ///
 /// ★ The roots are all zero, and that is sound because the multilinear path

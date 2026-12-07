@@ -1250,8 +1250,7 @@ fn a_word_of_a_piece_not_landed_or_in_no_piece_is_refused() {
 /// A node-shaped program over children that supply different numbers of
 /// arenas (`counts[c]` for child `c`, declared in child order): a BLAKE3 sponge
 /// over each arena, then a little work across the children — the shape of a
-/// node whose children hold different AIR sets, as under the equal-height
-/// merge.
+/// node whose children hold different AIR sets.
 fn uneven_children_case(counts: &[usize]) -> Case {
     use super::builder::LfmBuilder;
     use super::edsl::{WrapHash, wrap_hash_bytes};
@@ -1333,7 +1332,7 @@ fn streamed_top(
 
 /// ★ A streamed top splits its arenas by what each child supplies, not
 /// evenly: over a child of one arena and a child of three (a node whose
-/// children's AIR sets differ, as the equal-height merge makes them), in
+/// children supply different numbers of arenas), in
 /// either landing order the witness is the serial reference's, word for word.
 /// Told an even split (two each, the split the top assumed before), the first
 /// child lands one arena where two were expected — the large block's

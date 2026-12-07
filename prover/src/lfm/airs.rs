@@ -20,7 +20,6 @@ use crate::tables::types::{GoldilocksExtension, GoldilocksField};
 
 use super::chips::{balu, bitdec, const_, hint, lanes, public, range, select, xalu};
 use super::layout;
-use super::merge::{LfmMerge, MergePlan, MergedConstraints, MergedLayout, SlotRole};
 use super::trace::LfmTraces;
 
 type F = GoldilocksField;
@@ -45,12 +44,6 @@ pub const LFM_CHIP_NAMES: [&str; NUM_LFM_CHIPS] = [
     "LFM_PUBLIC",
     "LFM_RANGE",
 ];
-
-/// The slots of the four chips the merge may take (`super::merge`).
-pub const BALU_SLOT: usize = 1;
-pub const SELECT_SLOT: usize = 3;
-pub const LANES_SLOT: usize = 5;
-pub const HINT_SLOT: usize = 6;
 
 /// ★ The byte every W-LFM program's identity folds for its chip set.
 ///
@@ -308,14 +301,6 @@ pub struct LfmAirs {
     hint: LfmAir<EmptyConstraints>,
     public: LfmAir<EmptyConstraints>,
     range: LfmAir<EmptyConstraints>,
-    /// The merged AIRs (`LAMBDA_VM_ZF_LFM_MERGE`), one per group of
-    /// [`Self::merge_plan`], in its order. Empty until [`Self::with_merge`]
-    /// adds them: one AIR a chip.
-    merged: Vec<LfmAir<MergedConstraints>>,
-    /// Which chips each merged AIR holds. A merged chip's own AIR is still
-    /// built and never offered: the merged AIR stands
-    /// at its first chip's place in the frozen order and the rest leave it.
-    merge_plan: MergePlan,
 }
 
 /// [`build_air`] for a table outside the fixed chip set (the lean BLAKE3
@@ -449,135 +434,41 @@ impl LfmAirs {
                 roots[8],
                 layout::range::PREP_WIDTH,
             ),
-            merged: Vec::new(),
-            merge_plan: Vec::new(),
-        }
-    }
-
-    /// This set with the merged AIRs `merge` describes: each group's chips
-    /// side by side ([`super::merge`]), against the group's own preprocessed
-    /// root. An empty `merge` leaves the set as it is.
-    ///
-    /// ★ The ONE door every merged AIR set goes through — the prover, the host
-    /// verifier, the leg's derivation (`DerivedChild`) and the harvest — so the
-    /// checks live here: the merge must be well formed against the program's
-    /// per-slot `log_heights` ([`LfmMerge::check`]: two or more chips, slot
-    /// order, no chip twice, every chip at the merged height), every part body
-    /// must be one the remap translates ([`super::merge::audit_body`]) and every
-    /// bus packing must stay contiguous ([`super::merge::remap_interaction`]).
-    /// `Err` otherwise; nothing is built.
-    ///
-    /// A merged AIR has no one-row root: the format refuses the merge beside
-    /// one-row openings (`ZfFormat::check_lfm_merge`).
-    pub fn with_merge(
-        mut self,
-        merge: &LfmMerge,
-        log_heights: &[u8; NUM_LFM_CHIPS],
-        options: &ProofOptions,
-    ) -> Result<Self, String> {
-        merge.check(log_heights)?;
-        let mut merged = Vec::with_capacity(merge.tables.len());
-        for t in &merge.tables {
-            let layout = MergedLayout::of(&t.chips);
-            let name = super::merge::merged_name(&t.chips);
-            merged.push(
-                AirWithBuses::new(
-                    layout.num_columns,
-                    AuxiliaryTraceBuildData {
-                        interactions: super::merge::merged_interactions(&layout)?,
-                    },
-                    options,
-                    1,
-                    MergedConstraints::new(&layout)?,
-                )
-                .with_name(&name)
-                .with_preprocessed(t.root, layout.num_prep),
-            );
-        }
-        self.merged = merged;
-        self.merge_plan = merge.plan();
-        Ok(self)
-    }
-
-    /// The chips each merged AIR holds, in AIR order.
-    pub fn merge_plan(&self) -> &MergePlan {
-        &self.merge_plan
-    }
-
-    /// Where chip slot `slot` stands under this set's merge.
-    fn role(&self, slot: usize) -> SlotRole {
-        super::merge::role(&self.merge_plan, slot)
-    }
-
-    /// Pushes chip `slot`'s AIR in the frozen order: its own, its merged AIR
-    /// (at the merged AIR's first chip), or nothing (a later merged chip).
-    fn push_ref<'a>(&'a self, refs: &mut Vec<DynLfmAir<'a>>, slot: usize, own: DynLfmAir<'a>) {
-        match self.role(slot) {
-            SlotRole::Own => refs.push(own),
-            SlotRole::First(g) => refs.push(&self.merged[g]),
-            SlotRole::Member => {}
         }
     }
 
     /// Verify-side projection, frozen order (must match `air_trace_pairs`).
     pub fn air_refs(&self) -> Vec<DynLfmAir<'_>> {
-        let mut refs: Vec<DynLfmAir<'_>> = vec![&self.const_];
-        // A merged chip gives its place to its merged AIR, or leaves the
-        // order; with no merge every chip pushes its own AIR, as always.
-        self.push_ref(&mut refs, BALU_SLOT, &self.balu);
-        refs.push(&self.xalu);
-        self.push_ref(&mut refs, SELECT_SLOT, &self.select);
-        refs.push(&self.bitdec);
-        self.push_ref(&mut refs, LANES_SLOT, &self.lanes);
-        self.push_ref(&mut refs, HINT_SLOT, &self.hint);
-        refs.push(&self.public);
-        refs.push(&self.range);
-        refs
+        vec![
+            &self.const_,
+            &self.balu,
+            &self.xalu,
+            &self.select,
+            &self.bitdec,
+            &self.lanes,
+            &self.hint,
+            &self.public,
+            &self.range,
+        ]
     }
 
-    /// Prove-side projection, frozen order (must match `air_refs`).
+    /// Prove-side projection, frozen order (must match `air_refs`: these two
+    /// ARE the proof's layout and must move together).
     #[allow(clippy::type_complexity)]
     pub fn air_trace_pairs<'a>(
         &'a self,
         traces: &'a mut LfmTraces,
     ) -> Vec<(DynLfmAir<'a>, &'a mut TraceTable<F, E>, &'a ())> {
-        // The merged tables, one per merged AIR, in its order: a trace set
-        // filled under another merge is the caller's to refuse
-        // (`proof::prove_traces_under`), so only a debug build checks here.
-        debug_assert_eq!(
-            traces.merge_plan, self.merge_plan,
-            "the traces were filled under another merge than the AIR set's"
-        );
-        let mut merged: Vec<Option<&'a mut TraceTable<F, E>>> =
-            traces.merged.iter_mut().map(Some).collect();
-        let mut pairs: Vec<(DynLfmAir<'a>, &'a mut TraceTable<F, E>, &'a ())> =
-            vec![(&self.const_, &mut traces.const_, &())];
-        // A merged chip gives its place to its merged AIR and table, or leaves
-        // the order — `air_refs`' rule, pair by pair.
-        let mut push = |pairs: &mut Vec<(DynLfmAir<'a>, &'a mut TraceTable<F, E>, &'a ())>,
-                        slot: usize,
-                        air: DynLfmAir<'a>,
-                        trace: &'a mut TraceTable<F, E>| {
-            match self.role(slot) {
-                SlotRole::Own => pairs.push((air, trace, &())),
-                SlotRole::First(g) => {
-                    if let Some(t) = merged.get_mut(g).and_then(Option::take) {
-                        pairs.push((&self.merged[g], t, &()));
-                    }
-                }
-                SlotRole::Member => {}
-            }
-        };
-        push(&mut pairs, BALU_SLOT, &self.balu, &mut traces.balu);
-        pairs.push((&self.xalu, &mut traces.xalu, &()));
-        push(&mut pairs, SELECT_SLOT, &self.select, &mut traces.select);
-        pairs.push((&self.bitdec, &mut traces.bitdec, &()));
-        // The same order as `air_refs` — these two ARE the proof's layout and
-        // must move together.
-        push(&mut pairs, LANES_SLOT, &self.lanes, &mut traces.lanes);
-        push(&mut pairs, HINT_SLOT, &self.hint, &mut traces.hint);
-        pairs.push((&self.public, &mut traces.public, &()));
-        pairs.push((&self.range, &mut traces.range, &()));
-        pairs
+        vec![
+            (&self.const_, &mut traces.const_, &()),
+            (&self.balu, &mut traces.balu, &()),
+            (&self.xalu, &mut traces.xalu, &()),
+            (&self.select, &mut traces.select, &()),
+            (&self.bitdec, &mut traces.bitdec, &()),
+            (&self.lanes, &mut traces.lanes, &()),
+            (&self.hint, &mut traces.hint, &()),
+            (&self.public, &mut traces.public, &()),
+            (&self.range, &mut traces.range, &()),
+        ]
     }
 }

@@ -49,7 +49,6 @@ pub mod levels;
 /// The default block proof's file (`prove`, `verify`).
 #[cfg(feature = "parallel")]
 pub mod levels_file;
-pub mod merge;
 pub mod merkle_cap;
 pub mod per_table_aggregator;
 /// A level program checked and evaluated piece by piece.

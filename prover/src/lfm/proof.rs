@@ -11,7 +11,7 @@ use stark::proof::options::ProofOptions;
 use super::compiler::LfmProgram;
 use super::executor::LfmExecution;
 use super::hash::HasherKind;
-use super::trace::{LfmTraces, build_traces_with_merge};
+use super::trace::LfmTraces;
 use super::word::LfmWord;
 
 /// The three phases of a prove, in seconds: the LFM interpreter, the chip
@@ -125,13 +125,12 @@ pub(crate) fn lfm_fill_executed_under(
     execution: LfmExecution,
     hasher: HasherKind,
     execute_secs: f64,
-    plan: &super::merge::MergePlan,
 ) -> LfmFilled {
-    lfm_fill_executed_holding(program, execution, hasher, execute_secs, plan, false)
+    lfm_fill_executed_holding(program, execution, hasher, execute_secs, false)
 }
 
 /// [`lfm_fill_executed_under`] with, when `hold_chips` (the W-LFM prover's
-/// chip-records knob) and `plan` is empty, the chips it can hold as records
+/// chip-records knob), the chips it can hold as records
 /// kept as the executor's records instead of filled
 /// ([`super::chip_records::LfmChipValues`]): their tables in the traces are
 /// empty, and only the W-LFM prove takes the result.
@@ -140,7 +139,6 @@ pub(crate) fn lfm_fill_executed_holding(
     execution: LfmExecution,
     hasher: HasherKind,
     execute_secs: f64,
-    plan: &super::merge::MergePlan,
     hold_chips: bool,
 ) -> LfmFilled {
     lfm_fill_executed_prefilled(
@@ -148,7 +146,6 @@ pub(crate) fn lfm_fill_executed_holding(
         execution,
         hasher,
         execute_secs,
-        plan,
         hold_chips,
         None,
     )
@@ -166,7 +163,6 @@ pub(crate) fn lfm_fill_executed_prefilled(
     execution: LfmExecution,
     hasher: HasherKind,
     execute_secs: f64,
-    plan: &super::merge::MergePlan,
     hold_chips: bool,
     lean: Option<super::b3l_tables::LeanPrefilled>,
 ) -> LfmFilled {
@@ -175,7 +171,6 @@ pub(crate) fn lfm_fill_executed_prefilled(
         execution,
         hasher,
         execute_secs,
-        plan,
         hold_chips,
         lean,
         false,
@@ -197,7 +192,6 @@ pub(crate) fn lfm_fill_executed_parts(
     execution: LfmExecution,
     hasher: HasherKind,
     execute_secs: f64,
-    plan: &super::merge::MergePlan,
     hold_chips: bool,
     lean: Option<super::b3l_tables::LeanPrefilled>,
     at_once: bool,
@@ -208,7 +202,6 @@ pub(crate) fn lfm_fill_executed_parts(
             execution,
             hasher,
             execute_secs,
-            plan,
             hold_chips,
             lean,
         );
@@ -229,11 +222,11 @@ pub(crate) fn lfm_fill_executed_parts(
     drop(memory);
 
     let t = Instant::now();
-    let chips = (hold_chips && plan.is_empty())
+    let chips = hold_chips
         .then(|| super::chip_records::LfmChipValues::take(&mut records));
     let traces = match chips {
         Some(_) => super::trace::build_traces_chips_held(program, &records),
-        None => build_traces_with_merge(program, &records, plan),
+        None => super::trace::build_traces(program, &records),
     };
     let chips_secs = t.elapsed().as_secs_f64();
     let t_lean = Instant::now();
@@ -294,7 +287,6 @@ fn lfm_fill_parts_at_once(
     execution: LfmExecution,
     hasher: HasherKind,
     execute_secs: f64,
-    plan: &super::merge::MergePlan,
     hold_chips: bool,
     lean: Option<super::b3l_tables::LeanPrefilled>,
 ) -> LfmFilled {
@@ -347,11 +339,11 @@ fn lfm_fill_parts_at_once(
                 })
             });
             let t = Instant::now();
-            let chips = (hold_chips && plan.is_empty())
+            let chips = hold_chips
                 .then(|| super::chip_records::LfmChipValues::take(&mut records));
             let traces = match chips {
                 Some(_) => super::trace::build_traces_chips_held(program, &records),
-                None => build_traces_with_merge(program, &records, plan),
+                None => super::trace::build_traces(program, &records),
             };
             let chips_secs = t.elapsed().as_secs_f64();
             // The chips' records are dead once their traces exist.

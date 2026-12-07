@@ -80,7 +80,7 @@ fn forge_read(exec: &mut LfmExecution, k: usize, w: LfmWord) {
 }
 
 fn prove(build: &WlfmBuild, program: &LfmProgram, exec: LfmExecution) -> WlfmProof {
-    let filled = super::proof::lfm_fill_executed_under(program, exec, HASHER, 0.0, &Vec::new());
+    let filled = super::proof::lfm_fill_executed_under(program, exec, HASHER, 0.0);
     prove_wlfm_traces(build, filled, true).expect("the prover does not check the lookup")
 }
 
@@ -219,7 +219,7 @@ fn a_dropped_multiplicity_is_refused() {
     let build = build(&program);
     let exec = execute(&program, &[]).expect("executes");
     let mut filled =
-        super::proof::lfm_fill_executed_under(&program, exec, HASHER, 0.0, &Vec::new());
+        super::proof::lfm_fill_executed_under(&program, exec, HASHER, 0.0);
     let (t, r) = cap_chunk(&mut filled, 5);
     assert_eq!(
         *t.get_main(r, cols::M),
@@ -252,7 +252,7 @@ fn a_padding_rows_offer_is_refused_and_its_gate_is_load_bearing() {
         let mut exec = execute(&program, &[]).expect("executes");
         forge_read(&mut exec, 4, forged);
         let mut filled =
-            super::proof::lfm_fill_executed_under(&program, exec, HASHER, 0.0, &Vec::new());
+            super::proof::lfm_fill_executed_under(&program, exec, HASHER, 0.0);
         let (t, r) = cap_chunk(&mut filled, 0);
         assert_eq!(*t.get_main(r, cols::M), FE::one(), "one read of A's node 0");
         t.set_main(r, cols::M, FE::zero());

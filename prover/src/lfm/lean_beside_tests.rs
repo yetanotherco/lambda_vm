@@ -299,7 +299,6 @@ fn proof_bytes(
         exec,
         built.artifacts.hasher,
         0.0,
-        &Vec::new(),
         hold_chips,
         lean,
     );

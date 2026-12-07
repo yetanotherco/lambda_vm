@@ -15,7 +15,7 @@
 
 use super::wlfm::{
     StackPlace, WlfmBuild, WlfmLevers, WlfmProof, WlfmProving, WlfmRate, build_wlfm_placed,
-    execute_and_fill_unmerged, prove_wlfm_traces_as, set_levels_split_on_host_for_test,
+    execute_and_fill, prove_wlfm_traces_as, set_levels_split_on_host_for_test,
     take_wlfm_stamps, test_format, verify_wlfm,
 };
 use crate::lfm::HasherKind;
@@ -51,7 +51,7 @@ fn proved(split_on_host: bool) -> (WlfmBuild, WlfmProof, Vec<(u8, usize)>) {
     )
     .expect("the W-LFM build");
     super::levels_probe::assert_probe_groups(&built.artifacts.sizes);
-    let filled = execute_and_fill_unmerged(&level, &arenas, hasher).expect("executes");
+    let filled = execute_and_fill(&level, &arenas, hasher).expect("executes");
     let _on_host = OnHost;
     set_levels_split_on_host_for_test(split_on_host);
     let _ = take_wlfm_stamps();
@@ -239,7 +239,7 @@ fn prove_split_on_host(
     let built = build_wlfm_placed(&level, hasher, WlfmRate::Two, WlfmLevers::DEFAULT, place)
         .expect("the W-LFM build");
     super::levels_probe::assert_probe_groups(&built.artifacts.sizes);
-    let filled = execute_and_fill_unmerged(&level, &arenas, hasher).expect("executes");
+    let filled = execute_and_fill(&level, &arenas, hasher).expect("executes");
     let _restore = Restore;
     set_levels_split_on_host_for_test(true);
     super::wlfm::set_overlap_faults_for_test(faults);
@@ -314,7 +314,7 @@ fn a_level_with_its_stacks_held_stays_on_card_0_under_the_split() {
     )
     .expect("the W-LFM build");
     let prove = |split: bool| {
-        let filled = execute_and_fill_unmerged(&level, &arenas, hasher).expect("executes");
+        let filled = execute_and_fill(&level, &arenas, hasher).expect("executes");
         let _on_host = OnHost;
         set_levels_split_on_host_for_test(split);
         let _ = take_wlfm_stamps();
@@ -368,7 +368,7 @@ fn held_by_card(
         .commit_on(StackPlace::Card, cards.clone())
         .expect("the W-LFM build");
     super::levels_probe::assert_probe_groups(&built.artifacts.sizes);
-    let filled = execute_and_fill_unmerged(&level, &arenas, hasher).expect("executes");
+    let filled = execute_and_fill(&level, &arenas, hasher).expect("executes");
     let _on_host = OnHost;
     set_levels_split_on_host_for_test(split_on_host);
     let _ = take_wlfm_stamps();
@@ -540,7 +540,7 @@ fn assert_cuda_stack_fault_fallback(
         .expect("the level prepares")
     };
     let prove = |build: &WlfmBuild| {
-        let filled = execute_and_fill_unmerged(&level, &arenas, hasher).expect("executes");
+        let filled = execute_and_fill(&level, &arenas, hasher).expect("executes");
         let proof =
             prove_wlfm_traces_as(build, filled, true, WlfmProving::Streamed).expect("proves");
         let stamps = take_wlfm_stamps().expect("the proof's group stamps");
@@ -641,7 +641,7 @@ fn proved_on_lanes(
     let built = build_wlfm_placed(&level, hasher, WlfmRate::Two, WlfmLevers::DEFAULT, place)
         .expect("the W-LFM build");
     super::levels_probe::assert_probe_groups(&built.artifacts.sizes);
-    let filled = execute_and_fill_unmerged(&level, &arenas, hasher).expect("executes");
+    let filled = execute_and_fill(&level, &arenas, hasher).expect("executes");
     let _off = LanesOff;
     super::levels::set_commits_by_card_on_thread_for_test(lanes);
     let _ = take_wlfm_stamps();
@@ -791,7 +791,7 @@ fn indexed_level_prepared_stacks_follow_their_groups() {
             build.artifacts.sizes.len() >= topology.len(),
             "the fixture needs a group for each backend"
         );
-        let filled = execute_and_fill_unmerged(&program, &arenas, hasher).expect("executes");
+        let filled = execute_and_fill(&program, &arenas, hasher).expect("executes");
         let proof = prove_wlfm_traces_as(&build, filled, true, WlfmProving::Streamed)
             .expect("level proves");
         let groups = take_wlfm_stamps().expect("the level stamps").groups;
@@ -881,7 +881,7 @@ fn prepared_retirement_error_quarantines_its_backend_and_allows_a_fresh_prove() 
     assert_eq!(gpu::indexed_cards().unwrap().unwrap(), [0]);
     assert_eq!(settled(), baseline);
     let build = build().expect("prepared stacks rebuild on the surviving card");
-    let filled = execute_and_fill_unmerged(&program, &arenas, hasher).expect("executes");
+    let filled = execute_and_fill(&program, &arenas, hasher).expect("executes");
     let proof = prove_wlfm_traces_as(&build, filled, true, WlfmProving::Streamed)
         .expect("fresh level proves");
     let stamps = take_wlfm_stamps().expect("the level stamps");

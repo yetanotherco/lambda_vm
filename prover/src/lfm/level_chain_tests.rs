@@ -140,7 +140,6 @@ fn fill(
         exec,
         HASHER,
         0.0,
-        &Vec::new(),
         hold_chips,
         lean,
         at_once,

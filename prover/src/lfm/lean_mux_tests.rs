@@ -72,7 +72,7 @@ fn forged_proof(build: &WlfmBuild, program: &LfmProgram) -> super::wlfm::WlfmPro
     exec.records.mux[0].out = left;
     exec.records.public[0] = left;
     exec.public_words[0].1 = left;
-    let filled = super::proof::lfm_fill_executed_under(program, exec, HASHER, 0.0, &Vec::new());
+    let filled = super::proof::lfm_fill_executed_under(program, exec, HASHER, 0.0);
     prove_wlfm_traces(build, filled, true).expect("the prover does not check the choice")
 }
 
@@ -104,7 +104,7 @@ fn a_tampered_mux_output_is_refused() {
     let build = build(&program);
     let mut exec = execute(&program, &[]).expect("executes");
     exec.records.mux[1].out[0] += FE::one();
-    let filled = super::proof::lfm_fill_executed_under(&program, exec, HASHER, 0.0, &Vec::new());
+    let filled = super::proof::lfm_fill_executed_under(&program, exec, HASHER, 0.0);
     let proof = prove_wlfm_traces(&build, filled, true).expect("the prover does not check");
     assert!(verify_wlfm(&build.artifacts, &proof, &proof.public_words).is_err());
 }

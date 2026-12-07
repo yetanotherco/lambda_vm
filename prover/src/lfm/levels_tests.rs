@@ -3857,7 +3857,6 @@ fn prove_first_groups(
         execution,
         hasher,
         execute_secs,
-        &Vec::new(),
         super::wlfm::chip_records(),
     );
     let fill = t.elapsed().as_secs_f64();

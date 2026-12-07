@@ -17,8 +17,7 @@
 //! runs with a zero-run page table), the hand-kept `production_airs`, the
 //! local-lookup KECCAK_RND and LOCAL_BYTES;
 //! and the recursion machine's
-//! set: the LFM chips, every merged AIR the merge can build, and the lean
-//! BLAKE3 tables.
+//! set: the LFM chips and the lean BLAKE3 tables.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,9 +35,7 @@ use super::word_memory_tests::{
     STACK_BASE, frame_with_chips, landed_calls, words_counts, words_statement_calling,
 };
 use crate::block_whir;
-use crate::lfm::airs::NUM_LFM_CHIPS;
 use crate::lfm::b3l_tables::{B3lAirs, B3lShape};
-use crate::lfm::merge::{LfmMerge, MERGE_CANDIDATES, MergeChip, MergedTable};
 use crate::tables::ecdas::EcdasForm;
 use crate::tables::keccak_rnd::KeccakRndForm;
 
@@ -200,8 +197,8 @@ enum Machine {
 /// form; the DEFAULT format's own set (LeanLocal KECCAK_RND and LOCAL_BYTES,
 /// page runs with a zero-run table); the hand-kept `production_airs`; the
 /// local-lookup
-/// KECCAK_RND and LOCAL_BYTES; the recursion machine's chips, every merged AIR
-/// the merge can build, and the lean BLAKE3 tables. Returns the AIRs visited.
+/// KECCAK_RND and LOCAL_BYTES; the recursion machine's chips and the lean
+/// BLAKE3 tables. Returns the AIRs visited.
 fn for_every_production_air(f: &mut dyn FnMut(Machine, &str, DynAir<'_>)) -> usize {
     let opts = ProofOptions::default_test_options();
     let mut visited = 0usize;
@@ -295,34 +292,6 @@ fn for_every_production_air(f: &mut dyn FnMut(Machine, &str, DynAir<'_>)) -> usi
     // The recursion machine: the chips, as the W-LFM levels build them.
     let chips = crate::lfm::wlfm::whir_lfm_airs(&opts);
     visit(Machine::Recursion, "lfm chips", &chips.air_refs());
-    // Every merged AIR a merge can hold: each set of two or more candidates.
-    let heights = [10u8; NUM_LFM_CHIPS];
-    for mask in 0u32..(1 << MERGE_CANDIDATES.len()) {
-        let parts: Vec<MergeChip> = MERGE_CANDIDATES
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| mask & (1 << i) != 0)
-            .map(|(_, &c)| c)
-            .collect();
-        if parts.len() < 2 {
-            continue;
-        }
-        let merge = LfmMerge {
-            tables: vec![MergedTable {
-                chips: parts.clone(),
-                log_height: 10,
-                root: [0u8; 32],
-            }],
-        };
-        let merged = crate::lfm::wlfm::whir_lfm_airs(&opts)
-            .with_merge(&merge, &heights, &opts)
-            .unwrap_or_else(|e| panic!("merge {parts:?}: {e}"));
-        visit(
-            Machine::Recursion,
-            &format!("lfm merge {parts:?}"),
-            &merged.air_refs(),
-        );
-    }
     // The lean BLAKE3 tables: one chunk of each family.
     let lean = B3lAirs::new(&B3lShape::of_rows(1, 1, 1, 1), &opts);
     let set = lean.refs();
@@ -540,7 +509,7 @@ fn length_census(shapes: &Shapes) -> (BTreeMap<u64, BTreeSet<usize>>, BTreeSet<S
 /// Every production AIR set's interactions, grouped by bus id: each block
 /// frame on its own (a block proof is one frame), the local-lookup pair on
 /// its own, and the recursion machine's sets together (a level holds its
-/// chips, merged or not, and its lean tables). `production_airs` is left
+/// chips and its lean tables). `production_airs` is left
 /// out: a hand-kept list, not a set one proof holds (it keeps forms no block
 /// holds, such as KECCAK_RND's and ECDAS's byte forms).
 fn production_shapes() -> BTreeMap<(Machine, String), Shapes> {

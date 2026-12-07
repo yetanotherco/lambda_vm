@@ -2491,7 +2491,7 @@ pub(super) fn prepare_and_stream(
 /// `program`'s execution over one arena cut at `marks` (each piece's end:
 /// the front is piece 0, a child's group `g` is piece `g + 1`), each piece
 /// landed as `pieces` hands it on, in any order, and filled once the last has
-/// landed: [`super::wlfm::execute_and_fill_unmerged`]'s traces over the
+/// landed: [`super::wlfm::execute_and_fill`]'s traces over the
 /// pieces joined. The channel closing before every piece came refuses.
 #[cfg(test)]
 pub(super) fn stream_level_over_pieces(
@@ -2626,7 +2626,6 @@ pub(super) fn stream_level_over_arenas(
         execution,
         hasher,
         times.executed - from,
-        &Vec::new(),
         super::wlfm::chip_records(),
         None,
         opts.fill_parts,
@@ -2829,7 +2828,7 @@ pub(crate) fn prove_levels(
         };
         let arena = t.elapsed().as_secs_f64();
         let t = std::time::Instant::now();
-        let filled = super::wlfm::execute_and_fill_unmerged(
+        let filled = super::wlfm::execute_and_fill(
             &level.program,
             &arenas,
             level.build.artifacts.hasher,
@@ -4611,7 +4610,6 @@ pub(super) fn prove_block_levels_format(
                     execution,
                     hasher,
                     executed - execute_from,
-                    &Vec::new(),
                     super::wlfm::chip_records(),
                     prefilled,
                     fill_parts_on,
@@ -5156,7 +5154,7 @@ pub(super) fn prove_block_levels_format(
                     let arena = wlfm_leg_arena(&child, &proofs[k - 1])?;
                     let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
                     let filled =
-                        super::wlfm::execute_and_fill_unmerged(&program, &[arena], hasher)?;
+                        super::wlfm::execute_and_fill(&program, &[arena], hasher)?;
                     let (_, fill) = filled.execute_and_fill_secs();
                     (filled, now() - fill, fill)
                 }

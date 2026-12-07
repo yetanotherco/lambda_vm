@@ -193,7 +193,6 @@ fn rtp_a_level_sized_lean_program_on_the_card() {
                         execution,
                         HASHER,
                         execute,
-                        &Vec::new(),
                     );
                     let fill = t.elapsed().as_secs_f64();
                     drop(filled);
@@ -250,7 +249,6 @@ fn rtp_a_level_sized_lean_program_on_the_card() {
                     execution,
                     HASHER,
                     execute,
-                    &Vec::new(),
                 );
                 let fill = t.elapsed().as_secs_f64();
                 let (chips, lean) = super::proof::take_fill_split().unwrap_or_default();

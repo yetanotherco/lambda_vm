@@ -431,7 +431,7 @@ fn prove_level_staged(
     clock: Clock,
     stage: &str,
 ) -> Result<WlfmProof, String> {
-    let filled = super::wlfm::execute_and_fill_unmerged(
+    let filled = super::wlfm::execute_and_fill(
         &level.program,
         arena,
         level.build.artifacts.hasher,
@@ -603,7 +603,7 @@ impl LeafArena {
     ) -> Result<WlfmProof, String> {
         let filled = match self {
             Self::Whole(arena) => {
-                let filled = super::wlfm::execute_and_fill_unmerged(
+                let filled = super::wlfm::execute_and_fill(
                     &level.program,
                     &arena,
                     level.build.artifacts.hasher,
@@ -1650,7 +1650,7 @@ fn prove_built_join(
                 .map(|(child, proof)| super::wlfm::wlfm_reduced_claims(&child.artifacts, proof))
                 .collect::<Result<Vec<_>, String>>()
         });
-        let proof = super::wlfm::execute_and_fill_unmerged(
+        let proof = super::wlfm::execute_and_fill(
             &level.program,
             &arenas,
             level.build.artifacts.hasher,

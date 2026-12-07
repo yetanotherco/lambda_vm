@@ -42,7 +42,7 @@ fn published(exec: &LfmExecution) -> u64 {
 /// A W-LFM proof of `exec`, the executor's witness however it was chosen: the
 /// prover checks no constraint, so a forged witness proves as an honest one.
 fn prove_execution(build: &WlfmBuild, program: &LfmProgram, exec: LfmExecution) -> WlfmProof {
-    let filled = super::proof::lfm_fill_executed_under(program, exec, HASHER, 0.0, &Vec::new());
+    let filled = super::proof::lfm_fill_executed_under(program, exec, HASHER, 0.0);
     prove_wlfm_traces(build, filled, true).unwrap_or_else(|e| panic!("the prover proves: {e}"))
 }
 

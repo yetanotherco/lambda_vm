@@ -237,7 +237,7 @@ fn streamed_planned(
     super::wlfm::set_overlap_planned_for_test(Some(on));
     super::wlfm::set_overlap_faults_for_test(faults);
     let _ = super::wlfm::take_wlfm_stamps();
-    let filled = super::wlfm::execute_and_fill_unmerged(program, arenas, build.artifacts.hasher)?;
+    let filled = super::wlfm::execute_and_fill(program, arenas, build.artifacts.hasher)?;
     let proof =
         super::wlfm::prove_wlfm_traces_as(build, filled, true, super::wlfm::WlfmProving::Streamed)?;
     verify_wlfm(&build.artifacts, &proof, &proof.public_words)?;

@@ -15,7 +15,7 @@ use super::last_level::{
 use super::levels::{LevelStop, MAX_LEVELS, is_last_level, level_levers, levers_for};
 use super::wire::WireFormat;
 use super::wlfm::{
-    StackPlace, WlfmBuild, WlfmLevers, WlfmPrep, WlfmProof, WlfmRate, execute_and_fill_unmerged,
+    StackPlace, WlfmBuild, WlfmLevers, WlfmPrep, WlfmProof, WlfmRate, execute_and_fill,
     first_fold_schedule, prepare_wlfm_rounds, prove_wlfm, prove_wlfm_traces, verify_wlfm,
     verify_wlfm_with, wlfm_config_levers, wlfm_config_rounds, wlfm_config_under,
 };
@@ -629,7 +629,7 @@ fn each_last_level_format_has_its_own_file_code() {
 /// The forger's prover: `program`'s execution proved against `build`, no
 /// prefix check.
 fn forge(program: &super::compiler::LfmProgram, build: &WlfmBuild) -> WlfmProof {
-    let filled = execute_and_fill_unmerged(program, &[], HASHER).expect("the program executes");
+    let filled = execute_and_fill(program, &[], HASHER).expect("the program executes");
     prove_wlfm_traces(build, filled, false).expect("the forger's prover")
 }
 
