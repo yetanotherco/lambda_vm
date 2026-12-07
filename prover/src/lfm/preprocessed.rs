@@ -110,6 +110,103 @@ pub fn emit_local_bytes_preprocessed(
     [x, y, and, xor]
 }
 
+/// ★ JUMPDEST_STEP's four preprocessed columns' multilinear extensions at one
+/// point, emitted: state, byte, next and hit (`tables::jumpdest_step`) over
+/// the table's 14 index bits, row `256·state + byte`. With `s` and `b` the
+/// two linear forms, `Z = Π(1 − s_k)` the extension of `state = 0`, `in =
+/// (1 − b_7)·b_6·b_5` that of `0x60 ≤ byte ≤ 0x7f` and `low = Σ_{k<5} 2^k b_k`:
+///
+/// ```text
+///   next = s − 1 + Z·(1 + in·(1 + low))      hit = Z·eq(b, 0x5b)
+/// ```
+///
+/// Each is a sum of products of distinct variables, so each is the column's
+/// one multilinear extension: on the cube, a state above 0 gives `s − 1` and
+/// no hit, and state 0 gives the PUSH's width (`byte − 0x5f`) or 0, and a hit
+/// at 0x5b alone.
+///
+/// `point` is in [`multilinear::mle::Mle::evaluate_in`]'s order: its FIRST
+/// coordinate binds index bit 13.
+pub fn emit_jumpdest_step_preprocessed(
+    b: &mut LfmBuilder,
+    point: &[Ext],
+) -> [Ext; crate::tables::jumpdest_step::NUM_PRECOMPUTED_COLS] {
+    const VARS: usize = JUMPDEST_STEP_VARS;
+    assert_eq!(
+        point.len(),
+        VARS,
+        "the point must have one coordinate per JUMPDEST_STEP row-index bit"
+    );
+    // The variable carried by index bit k: the byte's bits 0..8, the state's 8..14.
+    let v: Vec<Ext> = (0..VARS).map(|k| point[VARS - 1 - k]).collect();
+    let one = b.ext_const(&FEE::one());
+    let mut pow2 = Vec::with_capacity(8);
+    pow2.push(one);
+    for i in 1..8 {
+        let prev = pow2[i - 1];
+        pow2.push(b.eadd(prev, prev));
+    }
+    let linear = |b: &mut LfmBuilder, lo: usize, len: usize| {
+        let mut acc = v[lo];
+        for i in 1..len {
+            acc = b.emul_add(pow2[i], v[lo + i], acc);
+        }
+        acc
+    };
+    let state = linear(b, 8, 6);
+    let byte = linear(b, 0, 8);
+    let low = linear(b, 0, 5);
+    let mut zero = b.esub(one, v[8]);
+    for &bit in &v[9..VARS] {
+        let not = b.esub(one, bit);
+        zero = b.emul(zero, not);
+    }
+    let not7 = b.esub(one, v[7]);
+    let push = b.emul(not7, v[6]);
+    let push = b.emul(push, v[5]);
+    let width = b.eadd(low, one);
+    let width = b.emul_add(push, width, one);
+    let next = b.emul_add(zero, width, state);
+    let next = b.esub(next, one);
+    let mut hit = zero;
+    for (k, &bit) in v.iter().enumerate().take(8) {
+        let factor = if (crate::tables::jumpdest_step::JUMPDEST >> k) & 1 == 1 {
+            bit
+        } else {
+            b.esub(one, bit)
+        };
+        hit = b.emul(hit, factor);
+    }
+    [state, byte, next, hit]
+}
+
+/// JUMPDEST_STEP's index bits: `2^14` rows.
+pub const JUMPDEST_STEP_VARS: usize = 14;
+const _: () = assert!(1 << JUMPDEST_STEP_VARS == crate::tables::jumpdest_step::NUM_ROWS);
+
+/// The host's closed form of [`emit_jumpdest_step_preprocessed`], for the
+/// differential against the columns' own extensions.
+pub fn jumpdest_step_preprocessed_at(point: &[FEE]) -> [FEE; 4] {
+    const VARS: usize = JUMPDEST_STEP_VARS;
+    assert_eq!(point.len(), VARS);
+    let v: Vec<FEE> = (0..VARS).map(|k| point[VARS - 1 - k]).collect();
+    let one = FEE::one();
+    let linear = |lo: usize, len: usize| {
+        (0..len).fold(FEE::zero(), |acc, i| {
+            &acc + &(&v[lo + i] * &FEE::from(1u64 << i))
+        })
+    };
+    let (state, byte, low) = (linear(8, 6), linear(0, 8), linear(0, 5));
+    let zero = (8..VARS).fold(one, |acc, k| &acc * &(&one - &v[k]));
+    let push = &(&(&one - &v[7]) * &v[6]) * &v[5];
+    let next = &(&state - &one) + &(&zero * &(&one + &(&push * &(&one + &low))));
+    let hit = (0..8).fold(zero, |acc, k| {
+        let bit = (crate::tables::jumpdest_step::JUMPDEST >> k) & 1 == 1;
+        &acc * &(if bit { v[k] } else { &one - &v[k] })
+    });
+    [state, byte, next, hit]
+}
+
 /// Evaluate all eleven BITWISE columns at the reduced point. The first point coordinate is most
 /// significant in [`multilinear::mle::Mle::evaluate_in`], so index bit `i` reads coordinate
 /// `NUM_VARS − 1 − i`.

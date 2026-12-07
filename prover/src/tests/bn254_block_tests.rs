@@ -42,7 +42,7 @@ fn verifies(proof: &BlockWhirProof, elf: &[u8], format: &BlockFormat) -> bool {
 
 /// `elf`'s traces from a windowed build under the word format (windows of
 /// 1000 cycles), its streamed chunks put back.
-fn windowed_build(elf: &[u8]) -> crate::tables::trace_builder::Traces {
+pub(super) fn windowed_build(elf: &[u8]) -> crate::tables::trace_builder::Traces {
     windowed_finish(elf, false).expect("the last window")
 }
 

@@ -2685,6 +2685,44 @@ fn the_default_blocks_level_1_program_with_the_bn254_call_table_alone_is_pinned(
     );
 }
 
+/// ★ The default block's level-1 program over a statement that holds the
+/// JUMPDEST tables (ids 18 and 19: the call table at four rows, its step
+/// table at its fixed `2^14`): the default verifier's plan routes the step
+/// table's four verifier columns (`Route::ConstMle`) and the program emits,
+/// apart from the call-free one; the same statement with the step table
+/// stated at `2^13` rows is refused by name, not emitted.
+#[test]
+fn the_default_blocks_level_1_program_with_the_jumpdest_tables_emits() {
+    use crate::call_tables::CallTable;
+    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let calls = [(CallTable::Jumpdest, 1), (CallTable::JumpdestStep, 1)];
+    let program = |step_vars: usize| {
+        let four: &[(usize, usize)] = &[(1 << 2, 1)];
+        let step: &[(usize, usize)] = &[(1 << step_vars, 1)];
+        let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_WORDS.to_vec();
+        mix.push((CallTable::Jumpdest.name(), four));
+        mix.push((CallTable::JumpdestStep.name(), step));
+        let owned = mix_statement_split(elf, &opts, &format, &mix, 2, 1, None, &calls);
+        assert_eq!(owned.call_tables, vec![[18, 1], [19, 1]]);
+        let plan = super::super::levels::verifier_level_plan(
+            elf,
+            &format,
+            owned.view(),
+            super::super::merkle_cap::CapMux::Packed,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        plan.closed_block_program()
+            .map(|p| super::super::whir_chain_tests::program_digest(&p))
+    };
+    let honest = program(14).expect("the level-1 program emits");
+    let (_, _, without, _) = level_1_digest_with_calls(&[]);
+    assert_ne!(without, honest, "the program sees the JUMPDEST tables");
+    let why = program(13).expect_err("a short step table is refused");
+    assert!(why.contains("JUMPDEST_STEP"), "{why}");
+}
+
 /// ★ THE STAGE-2 GATE: local lookups' precondition on senders over the WHOLE
 /// local-format AIR set the frame builds, not one chip's list. The static
 /// check holds receivers only, and a local sender of multiplicity −1 is a

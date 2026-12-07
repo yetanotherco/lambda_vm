@@ -723,3 +723,57 @@ fn the_sparse_leg_emits_its_row_form() {
         );
     }
 }
+
+/// ★ JUMPDEST_STEP's closed form
+/// ([`super::preprocessed::emit_jumpdest_step_preprocessed`], the leaf's
+/// route for the step table) is its four preprocessed columns' multilinear
+/// extensions: executed at a few points, against `Mle::evaluate_in` over
+/// `tables::jumpdest_step`'s columns, and the host twin with it. Not blind:
+/// the hit column with one entry moved (the 0x5b row's hit cleared) differs.
+#[test]
+fn the_jumpdest_step_closed_form_is_its_columns_extension() {
+    use super::preprocessed::{
+        JUMPDEST_STEP_VARS, emit_jumpdest_step_preprocessed, jumpdest_step_preprocessed_at,
+    };
+    let columns = crate::tables::jumpdest_step::preprocessed_columns();
+    let point = |seed: u64| -> Vec<FEE> {
+        (0..JUMPDEST_STEP_VARS as u64)
+            .map(|i| {
+                let x = seed
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    .wrapping_add(i * 7919 + 3);
+                FEE::new([FE::from(x), FE::from(x >> 7), FE::from(i + 1)])
+            })
+            .collect()
+    };
+    let mle_at = |column: Vec<FE>, at: &[FEE]| -> FEE {
+        Mle::new(column)
+            .expect("a column")
+            .evaluate_in::<GoldilocksExtension>(at)
+            .expect("evaluates")
+    };
+    for seed in [1u64, 2, 0xdead_beef] {
+        let at = point(seed);
+        let mut b = LfmBuilder::new();
+        let wires: Vec<_> = at.iter().map(|v| b.ext_const(v)).collect();
+        for v in emit_jumpdest_step_preprocessed(&mut b, &wires) {
+            b.public(v.as_cell());
+        }
+        let emitted: Vec<FEE> = execute(&compile(b.finish()), &[])
+            .expect("the closed form executes")
+            .public_words
+            .iter()
+            .map(|(_, w)| word_as_ext(w).expect("an extension value"))
+            .collect();
+        let host: Vec<FEE> = columns.iter().map(|c| mle_at(c.clone(), &at)).collect();
+        assert_eq!(emitted, host, "seed {seed}: the emitted closed form");
+        assert_eq!(
+            jumpdest_step_preprocessed_at(&at).to_vec(),
+            host,
+            "seed {seed}: the host twin"
+        );
+        let mut moved = columns[3].clone();
+        moved[0x5b] = FE::zero();
+        assert_ne!(mle_at(moved, &at), host[3], "seed {seed}: a moved hit");
+    }
+}

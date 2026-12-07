@@ -453,6 +453,13 @@ impl<'a> CpuOp<'a> {
         self.ecall_of(executor::bn254::BN254_SYSCALL_NUMBER)
     }
 
+    /// Whether this ECALL is a JUMPDEST analysis (`executor::jumpdest`). The
+    /// trace builder reads x10..x12 from the register state.
+    #[inline]
+    pub fn ecall_jumpdest(&self) -> bool {
+        self.ecall_of(executor::jumpdest::JUMPDEST_SYSCALL_NUMBER)
+    }
+
     /// Whether this ECALL is a DMA memcpy (also serving `memmove`). Operands are
     /// recovered from x10/x11/x12 in the trace builder.
     #[inline]

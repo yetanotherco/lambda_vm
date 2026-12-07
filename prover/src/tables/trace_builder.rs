@@ -2649,6 +2649,24 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
             }
         }
 
+        // A JUMPDEST analysis: x10..x12 read back at T, the code's words read
+        // at T and the bitmap's written at T + 1 (MEMW_W rows), and one
+        // JUMPDEST record (the finish makes its rows).
+        if op.ecall_jumpdest() {
+            let [bitmap, code, len] = [10u8, 11, 12].map(|reg| register_state.read(reg).0);
+            memw.extend_ops(collect_jumpdest_register_ops(op.timestamp, register_state));
+            word_walk::jumpdest_call(
+                op.timestamp,
+                bitmap,
+                code,
+                len,
+                memory_state,
+                word_rows,
+                REST,
+                lookups.then_some(&mut *bitwise_ops),
+            )?;
+        }
+
         // --- ALU chip dispatch (no state tracking) ---
         // Word (`*W`) instructions are delegated to CPU32 (which itself drives
         // the ALU chips); the main CPU does not send the ALU bus for them, so we
@@ -2803,6 +2821,18 @@ pub(crate) fn swap_ecrec_chains(w: &mut ::ecsm::EcrecWitness) {
 /// at the call's timestamp `t`, read back unchanged.
 fn collect_sha256_register_ops(t: u64, register_state: &mut RegisterState) -> [MemwOperation; 2] {
     [10u8, 11].map(|reg| {
+        let (val, old_ts) = register_state.read(reg);
+        let value = pack_register_value(val);
+        register_state.write(reg, val, t);
+        MemwOperation::new(true, 2 * reg as u64, value, t, 2, true)
+            .with_old(value, [old_ts, old_ts, 0, 0, 0, 0, 0, 0])
+    })
+}
+
+/// The JUMPDEST call's register reads: x10 (the bitmap), x11 (the code) and
+/// x12 (the length) at the call's timestamp `t`, read back unchanged.
+fn collect_jumpdest_register_ops(t: u64, register_state: &mut RegisterState) -> [MemwOperation; 3] {
+    [10u8, 11, 12].map(|reg| {
         let (val, old_ts) = register_state.read(reg);
         let value = pack_register_value(val);
         register_state.write(reg, val, t);
@@ -3051,6 +3081,45 @@ pub(crate) type CallTableTraces = Vec<(
     crate::call_tables::CallTable,
     Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
 )>;
+
+/// The JUMPDEST analyses' tables as a block states them: their rows (one a
+/// 64 code bytes, the calls end to end) in tables of
+/// [`crate::call_tables::JUMPDEST_ROWS`] rows, then the one step table their
+/// lanes look up; none for no call.
+pub(crate) fn jumpdest_call_tables(
+    ops: &[super::jumpdest::JumpdestOperation],
+    pack: bool,
+    form: TraceForm,
+) -> Result<CallTableTraces, Error> {
+    use crate::call_tables::{CallTable, JUMPDEST_ROWS};
+    if ops.is_empty() {
+        return Ok(Vec::new());
+    }
+    let starts = super::jumpdest::row_starts(ops);
+    let total = *starts.last().expect("a start a call and one more");
+    let cuts: Vec<(usize, usize)> = (0..total)
+        .step_by(JUMPDEST_ROWS)
+        .map(|start| (start, (start + JUMPDEST_ROWS).min(total)))
+        .collect();
+    let make = |&(start, end): &(usize, usize)| {
+        let rows = (end - start).next_power_of_two().max(4);
+        super::jumpdest::try_generate_as(ops, &starts, (start, end), rows, form)
+            .map(|table| packed_if(pack, table))
+            .map_err(Error::Prover)
+    };
+    #[cfg(feature = "parallel")]
+    let tables = {
+        use rayon::prelude::*;
+        cuts.par_iter().map(make).collect::<Result<Vec<_>, _>>()?
+    };
+    #[cfg(not(feature = "parallel"))]
+    let tables = cuts.iter().map(make).collect::<Result<Vec<_>, _>>()?;
+    let step = super::jumpdest_step::generate(&super::jumpdest::step_counts(ops));
+    Ok(vec![
+        (CallTable::Jumpdest, tables),
+        (CallTable::JumpdestStep, vec![packed_if(pack, step)]),
+    ])
+}
 
 /// The field calls' tables as a block states them: each field's
 /// calls in call order, in tables of at most `2^FIELD_CALL_MAX_VARS` rows,

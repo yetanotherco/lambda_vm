@@ -66,6 +66,9 @@ pub(crate) struct WordRows {
     /// The bn254 multiplications, in call order (the BN254 table's rows; the
     /// finish makes their steps). Only the finish reads them.
     pub(crate) bn254: Vec<super::super::bn254::Bn254Operation>,
+    /// The JUMPDEST analyses, in call order (the JUMPDEST table's calls; the
+    /// finish makes their rows). Only the finish reads them.
+    pub(crate) jumpdest: Vec<super::super::jumpdest::JumpdestOperation>,
 }
 
 /// [`WordRows`]' lists: the seven word families, then COPY_W.
@@ -135,6 +138,12 @@ impl WordRows {
             + self.arithmetic.heap_bytes()
             + self.field_calls.iter().map(vec_heap_bytes).sum::<usize>()
             + vec_heap_bytes(&self.bn254)
+            + self
+                .jumpdest
+                .iter()
+                .map(|op| op.bytes.capacity())
+                .sum::<usize>()
+            + vec_heap_bytes(&self.jumpdest)
     }
 
     /// `other`'s rows after this one's, family by family.
@@ -153,6 +162,7 @@ impl WordRows {
             calls.append(&mut incoming);
         }
         self.bn254.append(&mut other.bn254);
+        self.jumpdest.append(&mut other.jumpdest);
     }
 
     /// `parts`' rows one after another, family by family.
@@ -184,6 +194,7 @@ impl WordRows {
             arithmetic: Default::default(),
             field_calls: Default::default(),
             bn254: Vec::new(),
+            jumpdest: Vec::new(),
         }
     }
 
@@ -289,8 +300,9 @@ fn touched_words(
 
 /// Refuses an ECALL under the word memory format that is neither the halt,
 /// nor a COPY chip's call (memcpy and memmove, memset, the commit syscall),
-/// nor keccak256, ECREC, SHA-256, arithmetic, a field call or a bn254
-/// multiplication: no table receives any other call's messages (the
+/// nor keccak256, ECREC, SHA-256, arithmetic, a field call, a bn254
+/// multiplication or a JUMPDEST analysis: no table receives any other call's
+/// messages (the
 /// executor refuses every other number as unknown; a log that carries one
 /// anyway is refused here).
 pub(super) fn refuse_syscall(op: CpuOp<'_>) -> Result<(), Error> {
@@ -305,11 +317,12 @@ pub(super) fn refuse_syscall(op: CpuOp<'_>) -> Result<(), Error> {
         && op.arithmetic_call().is_none()
         && op.ecall_field().is_none()
         && !op.ecall_bn254()
+        && !op.ecall_jumpdest()
     {
         return Err(Error::Prover(format!(
             "the word memory format proves no syscall but the halt, the COPY chip's, \
-             keccak256, ECREC, SHA-256, arithmetic, the field calls and the bn254 \
-             multiplication: syscall {:#x} at timestamp {}",
+             keccak256, ECREC, SHA-256, arithmetic, the field calls, the bn254 \
+             multiplication and the JUMPDEST analysis: syscall {:#x} at timestamp {}",
             op.rv1, op.timestamp
         )));
     }
@@ -521,6 +534,78 @@ pub(super) fn sha256_call(
 }
 
 /// A word row's refusal as the walk's error.
+/// A JUMPDEST analysis at `timestamp` (`bitmap` from x10, `code` from x11,
+/// `len` from x12; the executor refuses any call
+/// `executor::jumpdest::operands_ok` does not take) under the word memory
+/// format: the code's `ceil(len/8)` words read at `timestamp` and its
+/// `ceil(len/64)` bitmap words written at `timestamp + 1`, each one MEMW_W
+/// row, the words read from `memory_state` (their old timestamps the largest
+/// of their bytes') and the bytes stamped there, every read before any write;
+/// with `rest` its JUMPDEST record; the rows' lookups appended to `lookups`.
+/// A word the state lacks makes no row: the state is marked missing and the
+/// window is refused.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn jumpdest_call(
+    timestamp: u64,
+    bitmap: u64,
+    code: u64,
+    len: u64,
+    memory_state: &mut MemoryState,
+    rows: &mut WordRows,
+    rest: bool,
+    lookups: Option<&mut Vec<BitwiseOperation>>,
+) -> Result<(), Error> {
+    use super::super::memw_w::MessageKind;
+    use executor::jumpdest::{bitmap_words, operands_ok, source_words};
+    let name = super::super::jumpdest::NAME;
+    let refused =
+        |why: String| Error::Prover(format!("{name} call at timestamp {timestamp}: {why}"));
+    operands_ok(bitmap, code, len).map_err(|e| refused(e.to_string()))?;
+    let (reads, writes) = (source_words(len), bitmap_words(len));
+    let mut made = Vec::with_capacity((reads + writes) as usize);
+    let mut bytes = Vec::with_capacity(8 * reads as usize);
+    for i in 0..reads {
+        let key = code + WORD_BYTES * i;
+        let (word, old_ts) = read_word(memory_state, key);
+        if old_ts == ABSENT {
+            return Ok(());
+        }
+        bytes.extend_from_slice(&word.to_le_bytes());
+        made.push(
+            MemwWordRow::new(MessageKind::Access, key, timestamp, old_ts, word, word)
+                .map_err(refused)?,
+        );
+        memory_state.write_bytes(key, word, WORD_BYTES as usize, timestamp);
+    }
+    let op = super::super::jumpdest::JumpdestOperation {
+        timestamp,
+        bitmap,
+        code,
+        len,
+        bytes,
+    };
+    for (i, new) in op.bitmap().into_iter().enumerate() {
+        let key = bitmap + WORD_BYTES * i as u64;
+        let (old, old_ts) = read_word(memory_state, key);
+        if old_ts == ABSENT {
+            return Ok(());
+        }
+        made.push(
+            MemwWordRow::new(MessageKind::Write, key, timestamp + 1, old_ts, old, new)
+                .map_err(refused)?,
+        );
+        memory_state.write_bytes(key, new, WORD_BYTES as usize, timestamp + 1);
+    }
+    if let Some(out) = lookups {
+        out.extend(made.iter().flat_map(MemwWordRow::bitwise_ops));
+    }
+    rows.memw.extend(made);
+    if rest {
+        rows.jumpdest.push(op);
+    }
+    Ok(())
+}
+
 fn refused(table: &str, why: String) -> Error {
     Error::Prover(format!("{table}: {why}"))
 }
