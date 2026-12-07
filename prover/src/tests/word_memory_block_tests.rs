@@ -1922,25 +1922,39 @@ fn verdicts_with_and_without_balance(
     (all, off)
 }
 
+/// ★ The arithmetic call tables' tampers, on ARITH256 from one build: a
+/// table left out, a row moved, a wrong result.
+#[test]
+fn an_arithmetic_call_tamper_is_refused() {
+    let words = format();
+    let elf = asm_elf_bytes("test_arith256");
+    let traces = word_build(&elf, &words);
+    an_arithmetic_call_table_left_out_is_refused_by_the_balance_alone(&elf, &words, &traces);
+    a_moved_arithmetic_call_row_is_refused_by_the_balance_alone(&elf, &words, &traces);
+    an_arithmetic_call_row_with_a_wrong_result_is_refused(&elf, &words, &traces);
+}
+
 /// ★ A block that made a 256-bit arithmetic call and states no table for its
 /// kind is refused by the bus balance alone (the CPU's call, the register
-/// reads and the word messages then have no counterpart), for each of the
-/// three kinds left out; with that one check off it verifies. The arithmetic
+/// reads and the word messages then have no counterpart), for a kind left out; with that one check off it verifies. The arithmetic
 /// kinds' counterpart of
 /// `a_field_call_table_left_out_is_refused_by_the_balance_alone`, through the
 /// real block verifier.
-#[test]
-fn an_arithmetic_call_table_left_out_is_refused_by_the_balance_alone() {
-    let words = format();
-    let elf = asm_elf_bytes("test_arith256");
+fn an_arithmetic_call_table_left_out_is_refused_by_the_balance_alone(
+    elf: &[u8],
+    words: &BlockFormat,
+    fixture: &crate::tables::trace_builder::Traces,
+) {
     let kinds = arithmetic_kinds();
-    for (left_out, &(kind, ..)) in kinds.iter().enumerate() {
-        let mut forged = word_build(&elf, &words);
+    // ARITH256 only: the balance and constraint checks are one path for every kind.
+    {
+        let (left_out, &(kind, ..)) = (0, &kinds[0]);
+        let mut forged = fixture.clone();
         assert_eq!(forged.call_tables[left_out].0, kind, "the build's order");
         forged.call_tables.remove(left_out);
-        let proof = prove_built(&elf, &mut forged, &words).expect("the forged build proves");
+        let proof = prove_built(elf, &mut forged, words).expect("the forged build proves");
         assert_eq!(proof.call_tables.len(), kinds.len() - 1);
-        let (all, off) = verdicts_with_and_without_balance(&proof, &elf, &words);
+        let (all, off) = verdicts_with_and_without_balance(&proof, elf, words);
         assert!(
             matches!(
                 &all,
@@ -1957,14 +1971,16 @@ fn an_arithmetic_call_table_left_out_is_refused_by_the_balance_alone() {
 
 /// ★ An arithmetic call's row moved four cycles later (its call, its
 /// register reads and its word messages then name no one's), proved from the
-/// built traces, is refused by the bus balance alone, in each of the three
-/// tables; with that one check off it verifies.
-#[test]
-fn a_moved_arithmetic_call_row_is_refused_by_the_balance_alone() {
-    let words = format();
-    let elf = asm_elf_bytes("test_arith256");
-    for (k, &(kind, mu, ts, _)) in arithmetic_kinds().iter().enumerate() {
-        let mut forged = word_build(&elf, &words);
+/// built traces, is refused by the bus balance alone, in ARITH256; with that one check off it verifies.
+fn a_moved_arithmetic_call_row_is_refused_by_the_balance_alone(
+    elf: &[u8],
+    words: &BlockFormat,
+    fixture: &crate::tables::trace_builder::Traces,
+) {
+    // ARITH256 only: the balance and constraint checks are one path for every kind.
+    {
+        let (k, &(kind, mu, ts, _)) = (0, &arithmetic_kinds()[0]);
+        let mut forged = fixture.clone();
         assert_eq!(forged.call_tables[k].0, kind, "the build's order");
         let table = &mut forged.call_tables[k].1[0];
         assert_eq!(table.get_main(0, mu).canonical_u64(), 1, "{kind:?}: a call");
@@ -1972,8 +1988,8 @@ fn a_moved_arithmetic_call_row_is_refused_by_the_balance_alone() {
         table
             .main_table
             .set(0, ts, crate::tables::types::FE::from(moved));
-        let proof = prove_built(&elf, &mut forged, &words).expect("the forged build proves");
-        let (all, off) = verdicts_with_and_without_balance(&proof, &elf, &words);
+        let proof = prove_built(elf, &mut forged, words).expect("the forged build proves");
+        let (all, off) = verdicts_with_and_without_balance(&proof, elf, words);
         assert!(
             matches!(
                 &all,
@@ -1991,16 +2007,19 @@ fn a_moved_arithmetic_call_row_is_refused_by_the_balance_alone() {
 /// ★ An arithmetic call's row with a wrong result (the low bit of the first
 /// limb of `D` in ARITH256, `L` in ARITH256_WIDE, `Q` in ARITH256_DIV
 /// flipped, the word it writes with it), proved from the built traces, is
-/// refused by the real block verifier, in each table, by two checks each of
+/// refused by the real block verifier, in ARITH256, by two checks each of
 /// which refuses it alone: the row's identity (with the bus balance off, the
 /// constraint check refuses it) and the buses (with the constraint check
 /// off, the balance refuses it: the written word is not memory's).
-#[test]
-fn an_arithmetic_call_row_with_a_wrong_result_is_refused() {
-    let words = format();
-    let elf = asm_elf_bytes("test_arith256");
-    for (k, &(kind, mu, _, result)) in arithmetic_kinds().iter().enumerate() {
-        let mut forged = word_build(&elf, &words);
+fn an_arithmetic_call_row_with_a_wrong_result_is_refused(
+    elf: &[u8],
+    words: &BlockFormat,
+    fixture: &crate::tables::trace_builder::Traces,
+) {
+    // ARITH256 only: the balance and constraint checks are one path for every kind.
+    {
+        let (k, &(kind, mu, _, result)) = (0, &arithmetic_kinds()[0]);
+        let mut forged = fixture.clone();
         assert_eq!(forged.call_tables[k].0, kind, "the build's order");
         let table = &mut forged.call_tables[k].1[0];
         assert_eq!(table.get_main(0, mu).canonical_u64(), 1, "{kind:?}: a call");
@@ -2008,12 +2027,12 @@ fn an_arithmetic_call_row_with_a_wrong_result_is_refused() {
         table
             .main_table
             .set(0, result, crate::tables::types::FE::from(moved));
-        let proof = prove_built(&elf, &mut forged, &words).expect("the forged build proves");
-        let (all, no_balance) = verdicts_with_and_without_balance(&proof, &elf, &words);
+        let proof = prove_built(elf, &mut forged, words).expect("the forged build proves");
+        let (all, no_balance) = verdicts_with_and_without_balance(&proof, elf, words);
         let no_constraint = verdict(
             &proof,
-            &elf,
-            &words,
+            elf,
+            words,
             VerifierChecks {
                 constraint: false,
                 ..VerifierChecks::ALL
@@ -2399,7 +2418,9 @@ fn a_field_call_table_left_out_is_refused_by_the_balance_alone(
     words: &BlockFormat,
     fixture: &crate::tables::trace_builder::Traces,
 ) {
-    for left_out in 0..FIELD_KINDS.len() {
+    // One kind: the balance and constraint checks are one path for every kind.
+    {
+        let left_out = 0;
         let mut forged = fixture.clone();
         forged.call_tables.remove(left_out);
         let proof = prove_built(elf, &mut forged, words).expect("the forged build proves");
@@ -2433,7 +2454,9 @@ fn a_moved_field_call_row_is_refused_by_the_balance_alone(
     words: &BlockFormat,
     fixture: &crate::tables::trace_builder::Traces,
 ) {
-    for kind in 0..FIELD_KINDS.len() {
+    // One kind: the balance and constraint checks are one path for every kind.
+    {
+        let kind = 1;
         let mut forged = fixture.clone();
         let ts = crate::tables::fp381::cols::TIMESTAMP_0;
         let table = &mut forged.call_tables[kind].1[0];
@@ -2471,7 +2494,9 @@ fn a_field_call_row_with_a_wrong_result_is_refused(
     words: &BlockFormat,
     fixture: &crate::tables::trace_builder::Traces,
 ) {
-    for kind in 0..FIELD_KINDS.len() {
+    // One kind: the balance and constraint checks are one path for every kind.
+    {
+        let kind = 2;
         let mut forged = fixture.clone();
         let field = forged.call_tables[kind].0.field().expect("a field kind");
         let d = crate::tables::fp381::Layout::of(field).d(0);

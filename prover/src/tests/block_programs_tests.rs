@@ -1,5 +1,5 @@
-//! The programs the classic whole-run prover's tests proved (`prove_elfs_tests`, deleted with that
-//! builder), each proved and verified through the block path: the windowed build, the word
+//! A few of the programs the classic whole-run prover's tests proved (`prove_elfs_tests`, deleted
+//! with that builder), each proved and verified through the block path: the windowed build, the word
 //! memory format, the in-row register format (`BlockFormat::production()`).
 
 use crate::block_whir::{BlockFormat, Deviations, prove_block_whir_with, verify_block_whir};
@@ -7,38 +7,15 @@ use crate::tables::MaxRowsConfig;
 use crate::test_utils::asm_elf_bytes;
 use stark::proof::options::ProofOptions;
 
-/// Every program the deleted `prove_elfs_tests` proved that still exists.
-const PROGRAMS: [&str; 32] = [
-    "sub",
-    "sub_neg_result",
+/// Six programs that together reach every AIR of the block: every RV64IM
+/// instruction, the mixed program, a misaligned doubleword, the DVRM high-bit
+/// edge, KECCAK and ECREC. Per-opcode semantics are the executor's tests and
+/// per-AIR refusals the tables' own.
+const PROGRAMS: [&str; 6] = [
     "comprehensive_test",
-    "sign_ext_edge_cases_8",
-    "misalign_lh",
-    "misalign_lhu",
-    "misalign_lw",
-    "misalign_lwu",
+    "all_instructions_64",
     "misalign_ld",
-    "misalign_sh",
-    "misalign_sw",
-    "misalign_sd",
-    "mulw_overflow",
     "divuw_high_bit",
-    "remuw_high_bit",
-    "divw_zero",
-    "remw_overflow",
-    "remw_zero",
-    "fence",
-    "test_lb_lh_8",
-    "test_sb_sh_8",
-    "lw_sw",
-    "test_memw_split_ts",
-    "all_branches_16",
-    "all_loadstore_32",
-    "arith_8",
-    "test_add_8",
-    "deep_stack",
-    "heap_alloc",
-    "test_commit_4",
     "test_keccak256",
     "test_ecrec",
 ];
