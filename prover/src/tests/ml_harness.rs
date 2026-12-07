@@ -49,17 +49,19 @@ impl<'a> MlTable<'a> {
     }
 }
 
-/// The tests' WHIR config: today's format, test-scale queries. The forgeries
-/// fail the bus balance or a table's zerocheck, neither of which a query count
-/// changes.
+/// The tests' WHIR config: today's format at a test-scale 8-bit target over
+/// chains of up to 24 variables, its query count and WHIR round form sized
+/// together. The forgeries fail the bus balance or a table's zerocheck,
+/// neither of which a query count changes.
 fn config() -> ChainConfig {
-    ChainConfig {
-        log_blowup: 2,
-        log_folding: 2,
-        num_queries: 3,
-        grind: GrindBits::default(),
-        format: ChainFormat::DEFAULT,
-    }
+    ChainConfig::with_security_folds(
+        2,
+        2,
+        ChainFormat::DEFAULT.folds,
+        24,
+        8,
+        GrindBits::default(),
+    )
 }
 
 fn layout_of<'a>(
