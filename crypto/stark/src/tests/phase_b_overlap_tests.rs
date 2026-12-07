@@ -21,7 +21,7 @@ use multilinear::{
     whir::Domain,
     whir_chain::{ArgueFormat, ChainConfig, ChainFormat, GrindBits, GroupFold},
     whir_commit::TreeDrop,
-    whir_hash::{KeccakWhir, WhirHash},
+    whir_hash::{Blake3Whir, WhirHash},
 };
 
 use crate::constraints::builder::EmptyConstraints;
@@ -44,7 +44,7 @@ use crate::traits::AIR;
 
 type FE = FieldElement<Fp>;
 pub(super) type Air = AirWithBuses<Fp, Ext, NullBoundaryConstraintBuilder, (), EmptyConstraints>;
-pub(super) type H = KeccakWhir;
+pub(super) type H = Blake3Whir;
 
 /// The example's three tables (CPU, ADD, MUL), this many times over: the bus
 /// balances in each copy, so it balances over the block.
@@ -469,10 +469,11 @@ pub(super) const ARGUES: [ArgueFormat; 2] = [ArgueFormat::PerTable, ArgueFormat:
 /// serialized bytes with its commit-time answers, as phase B proves it one
 /// group at a time: re-pinned when every block proof gained those answers
 /// (before them, at 76a950dc2, phase B proved the bytes the overlap was first
-/// pinned against). One group at a time still proves these bytes.
+/// pinned against), and again under the BLAKE3 trees when the keccak
+/// configuration was deleted. One group at a time still proves these bytes.
 pub(super) const BEFORE_THE_OVERLAP: [&str; 2] = [
-    "fef46d1082e57b1c835f97af901a8d6d6b5d8104e33f0d577af8482580284563",
-    "0fe883d9d0241ddf41a7eda3eece5adbe2b7be4af2440a6f248357cca5a3bec0",
+    "3acc631264a57ede2c5e5096a50e2a8561b3aafdd6ec7ec4df7e3242d5a05bb0",
+    "af2d6b47db2aaa84323168e7a5ca5842fd122c4e4d5f9c9b5a60a00ff6a33be4",
 ];
 
 pub(super) fn digest(proved: &BlockProved<Fp, Ext>) -> String {

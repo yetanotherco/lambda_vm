@@ -3,12 +3,17 @@
 //! mutation tests that show each new verifier check is load-bearing.
 
 use super::*;
-use crypto::fiat_shamir::default_transcript::DefaultTranscript;
+/// The block's sponge: the transcript `Blake3Whir`'s trees are proved under.
+pub(super) type DefaultTranscript<E> = crypto::fiat_shamir::default_transcript::DefaultTranscript<
+    E,
+    crypto::fiat_shamir::transcript_hash::Blake3StdTranscriptHash,
+>;
 use math::field::{
     extensions_goldilocks::Degree3GoldilocksExtensionField as Ext,
     goldilocks::GoldilocksField as Fp,
 };
 use multilinear::whir_chain::{ChainFormat, GrindBits};
+pub(super) use multilinear::whir_hash::Blake3Whir;
 
 use crate::constraints::builder::{ConstraintBuilder, ConstraintSet, EmptyConstraints, RowDomain};
 use crate::examples::multi_table_lookup::{
@@ -204,7 +209,7 @@ fn tables<'a>(
 fn commit<'a>(
     tables: Vec<CommittedTable<'a, Fp, Ext>>,
     cfg: &ChainConfig,
-) -> CommittedTables<'a, Fp, Ext, KeccakWhir> {
+) -> CommittedTables<'a, Fp, Ext, Blake3Whir> {
     CommittedTables::commit(tables, cfg).expect("committed")
 }
 
@@ -297,7 +302,7 @@ fn scoped_table_rules_join_every_program() {
 }
 
 fn prove(
-    committed: &CommittedTables<'_, Fp, Ext, KeccakWhir>,
+    committed: &CommittedTables<'_, Fp, Ext, Blake3Whir>,
     cfg: &ChainConfig,
     faults: ProverFaults,
 ) -> Proof {
@@ -306,14 +311,14 @@ fn prove(
 }
 
 fn verify_under(
-    committed: &CommittedTables<'_, Fp, Ext, KeccakWhir>,
+    committed: &CommittedTables<'_, Fp, Ext, Blake3Whir>,
     statements: &[TableStatement<'_, Fp, Ext>],
     proof: &Proof,
     cfg: &ChainConfig,
     checks: VerifierChecks,
 ) -> Result<(), MlError> {
     let mut transcript = DefaultTranscript::<Ext>::new(SEED);
-    verify_batched_with::<_, _, _, KeccakWhir>(
+    verify_batched_with::<_, _, _, Blake3Whir>(
         proof,
         statements,
         std::slice::from_ref(committed.groups()[0].layout()),
@@ -329,7 +334,7 @@ fn verify_under(
 }
 
 fn verify(
-    committed: &CommittedTables<'_, Fp, Ext, KeccakWhir>,
+    committed: &CommittedTables<'_, Fp, Ext, Blake3Whir>,
     proof: &Proof,
     cfg: &ChainConfig,
 ) -> Result<(), MlError> {
@@ -338,7 +343,7 @@ fn verify(
 }
 
 fn verify_with_checks(
-    committed: &CommittedTables<'_, Fp, Ext, KeccakWhir>,
+    committed: &CommittedTables<'_, Fp, Ext, Blake3Whir>,
     proof: &Proof,
     cfg: &ChainConfig,
     checks: VerifierChecks,
@@ -405,7 +410,7 @@ fn the_plan_packs_first_fit_decreasing() {
 /// The fixture the tamper tests share: `a = 3`, ADD padded once, one bin —
 /// CPU `k = 5`, ADD `k = 4`, MUL `k = 3`, so ladder steps 0..3 have three
 /// trees.
-fn fixture<'a>(airs: &'a Airs) -> (CommittedTables<'a, Fp, Ext, KeccakWhir>, Proof, ChainConfig) {
+fn fixture<'a>(airs: &'a Airs) -> (CommittedTables<'a, Fp, Ext, Blake3Whir>, Proof, ChainConfig) {
     let cfg = batched(27);
     let committed = commit(tables(airs, &columns(3, 1), false), &cfg);
     let proof = prove(&committed, &cfg, ProverFaults::default());
@@ -708,7 +713,7 @@ fn a_proof_under_the_other_format_is_refused() {
     let statements: Vec<_> = committed.tables().iter().map(|t| t.statement()).collect();
     let run_today = |cfg: &ChainConfig| {
         let mut t = DefaultTranscript::<Ext>::new(SEED);
-        multi_verify::<_, _, _, KeccakWhir>(
+        multi_verify::<_, _, _, Blake3Whir>(
             &today,
             &statements,
             std::slice::from_ref(committed.groups()[0].layout()),
@@ -1258,27 +1263,29 @@ const PINNED_FIXTURES: [(usize, usize, u8, bool); 5] = [
 ];
 
 /// sha3-256 of each fixture's proof (bincode) and of the transcript's state
-/// after it, at `exp/b3-base` 6c1a9faf6, before the GKR slot packing existed.
+/// after it, under the BLAKE3 trees and sponge (re-pinned when the keccak
+/// configuration was deleted; first pinned at `exp/b3-base` 6c1a9faf6, before
+/// the GKR slot packing existed).
 const PINNED_BYTES: [(&str, &str); 5] = [
     (
-        "6b7cc0374530dec0b94d875e622c91349b5dcfb15dbcdb891723a7187eb3a01f",
-        "fb8f20b189c038b6e454c9dcf59a821cbc76776d84d9860577e1c382a0d15a96",
+        "26c321512b6f1e326a254bf48f17f0c363fe3677d6db4d87fe55a49a32f7e7ee",
+        "dc93fe1e9cd1af2ccaae2281bdd738b45092cc8cb2ff0b0dbb9a3b4c867f99ba",
     ),
     (
-        "443395b19d148a85e888d1821c8ff90a77730e21535266be82335a8d612775cb",
-        "ca9f88ca1ea1ae1c41fa9332e774ecbb942fd2c0220789947ba1dd6861a55679",
+        "7b089884c2cb8dddbc01ec5ec266114308a2c26654fe244305d7486ad9ed6e07",
+        "fed317cb924b641d4c66b483c36b680453aa82ff9bb6a95f89c84f3a318aa59d",
     ),
     (
-        "51b85f24fd81bd7cba55e25cec9c75dc09e303459deb4fc8f2cdd56ad4e3e8be",
-        "72b62ed6d0d28958d578151122fc38915d41b5c6c49c30afd2222490b0d3478e",
+        "309634ecd23ddaebc3f8c102570091893b605bc93b2e41bd75f4fe2a845580e8",
+        "99830219260eb64a2caccf25a493ad2f272c40e0c460d6583f06909b54eedea9",
     ),
     (
-        "65e0e7271c241142f5ebe0b36f740a8b5c56d1dedb7f0f432950a2f178b5ddda",
-        "8aed6355bd25659a434bde34d7a373a4c16ee60b187c248a7a46202608e81c58",
+        "cff41ee9853c13c762ca2335f3501e35731ae3b9a0cef217f103bf88669ac55d",
+        "847cb3a2a749e5a892e32e1bc1ef2cd7143503975506cb7e81ef75be91f1e0cf",
     ),
     (
-        "fe10a6ff42ac078912eac0e827c14cd887b560e50e376c1be3a8cd872287c6fa",
-        "67ecdc39e3f83542383bb45c9142a0a1d4c583741db0ba112478829c7abc84ef",
+        "9d57093cabacf63d256e42417acd00e913f232139a33fdcfdf1c0c05b25f61ad",
+        "74ca31c9c7feb43118aba8b3fefa189fb01aa02e575fe61e2b8059c025de7802",
     ),
 ];
 

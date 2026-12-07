@@ -51,7 +51,7 @@ use crypto::fiat_shamir::transcript_hash::{
     HasTranscriptHash, KeccakTranscriptHash, TranscriptHash,
 };
 use multilinear::whir_chain::{ChainConfig, GrindBits};
-use multilinear::whir_hash::{KeccakWhir, WhirHash};
+use multilinear::whir_hash::{Blake3Whir, WhirHash};
 use stark::multilinear_air::Uniforms;
 use stark::multilinear_table::{self, CommittedTable, CommittedTables, TableLayout};
 use stark::proof::options::ProofOptions;
@@ -193,8 +193,24 @@ impl<T: TranscriptHash> IsTranscript<E> for WindowRecorder<T> {
         self.inner.state()
     }
 
+    /// `DefaultTranscript::sample_field_element`, mirrored: under a hash with
+    /// a fixed candidate schedule each coordinate draws `n` candidates and
+    /// takes the first in range (the last if none is).
     fn sample_field_element(&mut self) -> FieldElement<E> {
-        E::sample_field_element_from(|| self.next_u64())
+        match T::CANDIDATES_PER_COORDINATE {
+            None => E::sample_field_element_from(|| self.next_u64()),
+            Some(n) => E::sample_field_element_from(|| {
+                let mut chosen = None;
+                let mut last = 0u64;
+                for _ in 0..n.get() {
+                    last = self.next_u64();
+                    if chosen.is_none() && E::candidate_in_range(last) {
+                        chosen = Some(last);
+                    }
+                }
+                chosen.unwrap_or(last)
+            }),
+        }
     }
 
     fn sample_u64(&mut self, upper_bound: u64) -> u64 {
@@ -612,9 +628,8 @@ fn prove_through_production<H: WhirHash>(
 
 /// ★★ The end-to-end claim, on the production stream.
 ///
-/// Run under the keccak configuration, whose duplex the recorder mirrors. The
-/// offsets are a property of the CALL SEQUENCE rather than of the sponge, so
-/// one configuration reads them for every byte-transcript hash.
+/// Run under the block's configuration, whose duplex the recorder mirrors. The
+/// offsets are a property of the CALL SEQUENCE rather than of the sponge.
 #[test]
 fn every_absorb_of_a_real_prove_is_field_element_aligned() {
     // Two public-output lengths, so the statement ends at a different length in
@@ -623,10 +638,10 @@ fn every_absorb_of_a_real_prove_is_field_element_aligned() {
     let (air, columns) = eq_table();
 
     for po in [vec![], vec![0u8, 0u8, 0u8]] {
-        let arm = "keccak";
-        let (recorded, recorder) = prove_through_recorder::<KeccakWhir>(air, &columns, &po);
+        let arm = "blake3";
+        let (recorded, recorder) = prove_through_recorder::<Blake3Whir>(air, &columns, &po);
         let rec = recorder.absorbs;
-        let produced = prove_through_production::<KeccakWhir>(air, &columns, &po);
+        let produced = prove_through_production::<Blake3Whir>(air, &columns, &po);
 
         // The recorder is production's sponge with a tape attached, and this
         // is what says so. A mirrored duplex buffer that drifted would draw

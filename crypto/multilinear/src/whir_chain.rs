@@ -4906,7 +4906,7 @@ mod tests {
     use crypto::fiat_shamir::default_transcript::DefaultTranscript;
     use math::field::goldilocks::GoldilocksField as F;
 
-    use crate::whir_hash::KeccakWhir;
+    use crate::whir_hash::Blake3Whir;
 
     type FE = FieldElement<F>;
 
@@ -5202,7 +5202,7 @@ mod tests {
         for knob in [None, Some(false)] {
             crate::gpu::force_encode_successor(knob);
             let f = pseudo_mle(n, 3);
-            let (commitment, domain) = commit::<F, KeccakWhir>(&f, &cfg, true).expect("commit");
+            let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).expect("commit");
             assert!(
                 commitment.codeword().on_device(),
                 "the card did not take the commit: this test needs one"
@@ -5314,7 +5314,7 @@ mod tests {
     fn host_commit(
         f: &Mle<F>,
         cfg: &ChainConfig,
-    ) -> (CodewordCommitment<F, KeccakWhir>, Domain<F>) {
+    ) -> (CodewordCommitment<F, Blake3Whir>, Domain<F>) {
         assert_eq!(cfg.format.leaves, LeafOrder::Natural, "the default leaves");
         let num_vars = f.num_vars();
         let first = cfg.schedule(num_vars).first().copied().unwrap_or(0);
@@ -5341,7 +5341,7 @@ mod tests {
                 final_value: y,
             };
             assert_eq!(
-                verify::<F, F, _, KeccakWhir>(
+                verify::<F, F, _, Blake3Whir>(
                     &proof,
                     &root,
                     &[],
@@ -5353,7 +5353,7 @@ mod tests {
                 Err(Error::ChainWithoutVariables)
             );
             assert_eq!(
-                verify_weighted::<F, F, _, _, KeccakWhir>(
+                verify_weighted::<F, F, _, _, Blake3Whir>(
                     &proof,
                     &root,
                     |_: &[FE]| Ok(FE::one()),
@@ -5379,14 +5379,14 @@ mod tests {
         let f = pseudo_mle(num_vars, 29);
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
-        let (commitment, domain) = commit::<F, KeccakWhir>(&f, &cfg, true).unwrap();
+        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
         let proof =
-            prove::<F, F, _, KeccakWhir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
+            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
                 .unwrap();
         let rate = num_vars + cfg.log_blowup;
         assert_eq!(domain.log_size(), rate);
         let check = |domain: &Domain<F>| {
-            verify::<F, F, _, KeccakWhir>(
+            verify::<F, F, _, Blake3Whir>(
                 &proof,
                 &commitment.root(),
                 &z,
@@ -5607,8 +5607,8 @@ mod tests {
         let y = f.evaluate(&z).unwrap();
         let (commitment, domain) = host_commit(&f, cfg);
         let proof =
-            prove::<F, F, _, KeccakWhir>(&f, &z, &commitment, &domain, cfg, &mut transcript())?;
-        verify::<F, F, _, KeccakWhir>(
+            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, cfg, &mut transcript())?;
+        verify::<F, F, _, Blake3Whir>(
             &proof,
             &commitment.root(),
             &z,
@@ -5627,9 +5627,9 @@ mod tests {
         let f = pseudo_mle(num_vars, 83);
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
-        let (commitment, domain) = commit::<F, KeccakWhir>(&f, &cfg, true).unwrap();
+        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
         let honest =
-            prove::<F, F, _, KeccakWhir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
+            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
                 .unwrap();
         assert_eq!(
             current_blocks(&honest.rounds[0].openings)[0].values.len(),
@@ -5638,7 +5638,7 @@ mod tests {
         // The last value of the 64-wide block, so the check must read all of it.
         let mut proof = honest.clone();
         current_blocks_mut(&mut proof.rounds[0].openings)[0].values[63] += FE::one();
-        let err = verify::<F, F, _, KeccakWhir>(
+        let err = verify::<F, F, _, Blake3Whir>(
             &proof,
             &commitment.root(),
             &z,
@@ -5666,11 +5666,11 @@ mod tests {
         let f = pseudo_mle(num_vars, 13);
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
-        let (commitment, domain) = commit::<F, KeccakWhir>(&f, &f6, true).unwrap();
+        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &f6, true).unwrap();
         let proof =
-            prove::<F, F, _, KeccakWhir>(&f, &z, &commitment, &domain, &f6, &mut transcript())
+            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &f6, &mut transcript())
                 .unwrap();
-        let err = verify::<F, F, _, KeccakWhir>(
+        let err = verify::<F, F, _, Blake3Whir>(
             &proof,
             &commitment.root(),
             &z,
@@ -5682,11 +5682,11 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, Error::RoundCountMismatch { .. }), "{err:?}");
         // And the other way round.
-        let (commitment, domain) = commit::<F, KeccakWhir>(&f, &uniform, true).unwrap();
+        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &uniform, true).unwrap();
         let proof =
-            prove::<F, F, _, KeccakWhir>(&f, &z, &commitment, &domain, &uniform, &mut transcript())
+            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &uniform, &mut transcript())
                 .unwrap();
-        let err = verify::<F, F, _, KeccakWhir>(
+        let err = verify::<F, F, _, Blake3Whir>(
             &proof,
             &commitment.root(),
             &z,
@@ -5708,9 +5708,9 @@ mod tests {
         let f = pseudo_mle(num_vars, 13);
         let z = point(num_vars);
 
-        let (commitment, domain) = commit::<F, KeccakWhir>(&f, &cfg, true).unwrap();
+        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
         let chained =
-            prove::<F, F, _, KeccakWhir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
+            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
                 .unwrap();
 
         // One round sends `num_queries` blocks of the whole message; chaining
@@ -5732,13 +5732,13 @@ mod tests {
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
 
-        let (commitment, domain) = commit::<F, KeccakWhir>(&f, &cfg, true).unwrap();
+        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
         let proof =
-            prove::<F, F, _, KeccakWhir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
+            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
                 .unwrap();
 
         assert!(
-            verify::<F, F, _, KeccakWhir>(
+            verify::<F, F, _, Blake3Whir>(
                 &proof,
                 &commitment.root(),
                 &z,
@@ -5759,14 +5759,14 @@ mod tests {
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
 
-        let (commitment, domain) = commit::<F, KeccakWhir>(&f, &cfg, true).unwrap();
+        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
         let mut proof =
-            prove::<F, F, _, KeccakWhir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
+            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
                 .unwrap();
         proof.final_value += FE::one();
 
         assert!(
-            verify::<F, F, _, KeccakWhir>(
+            verify::<F, F, _, Blake3Whir>(
                 &proof,
                 &commitment.root(),
                 &z,
@@ -5787,14 +5787,14 @@ mod tests {
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
 
-        let (commitment, domain) = commit::<F, KeccakWhir>(&f, &cfg, true).unwrap();
+        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
         let mut proof =
-            prove::<F, F, _, KeccakWhir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
+            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
                 .unwrap();
         assert!(proof.rounds.len() >= 3);
         current_blocks_mut(&mut proof.rounds[1].openings)[0].values[0] += FE::one();
 
-        let err = verify::<F, F, _, KeccakWhir>(
+        let err = verify::<F, F, _, Blake3Whir>(
             &proof,
             &commitment.root(),
             &z,
@@ -5817,14 +5817,14 @@ mod tests {
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
 
-        let (commitment, domain) = commit::<F, KeccakWhir>(&f, &cfg, true).unwrap();
+        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
         let mut proof =
-            prove::<F, F, _, KeccakWhir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
+            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
                 .unwrap();
         assert!(matches!(proof.rounds[0].openings, RoundOpenings::Base(_)));
         current_blocks_mut(&mut proof.rounds[0].openings)[0].values[0] += FE::one();
 
-        let err = verify::<F, F, _, KeccakWhir>(
+        let err = verify::<F, F, _, Blake3Whir>(
             &proof,
             &commitment.root(),
             &z,
@@ -5847,12 +5847,12 @@ mod tests {
         let g = pseudo_mle(num_vars, 31);
         let z = point(num_vars);
 
-        let (f_commitment, domain) = commit::<F, KeccakWhir>(&f, &cfg, true).unwrap();
+        let (f_commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
         let proof =
-            prove::<F, F, _, KeccakWhir>(&g, &z, &f_commitment, &domain, &cfg, &mut transcript())
+            prove::<F, F, _, Blake3Whir>(&g, &z, &f_commitment, &domain, &cfg, &mut transcript())
                 .unwrap();
 
-        let err = verify::<F, F, _, KeccakWhir>(
+        let err = verify::<F, F, _, Blake3Whir>(
             &proof,
             &f_commitment.root(),
             &z,
@@ -5876,14 +5876,14 @@ mod tests {
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
 
-        let (commitment, domain) = commit::<F, KeccakWhir>(&f, &cfg, true).unwrap();
+        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
         let mut proof =
-            prove::<F, F, _, KeccakWhir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
+            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
                 .unwrap();
         proof.rounds[0].next_root = None;
 
         assert!(
-            verify::<F, F, _, KeccakWhir>(
+            verify::<F, F, _, Blake3Whir>(
                 &proof,
                 &commitment.root(),
                 &z,
@@ -5904,14 +5904,14 @@ mod tests {
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
 
-        let (commitment, domain) = commit::<F, KeccakWhir>(&f, &cfg, true).unwrap();
+        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
         let proof =
-            prove::<F, F, _, KeccakWhir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
+            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
                 .unwrap();
 
         let mut other = DefaultTranscript::<F>::new(b"a-different-statement");
         assert!(
-            verify::<F, F, _, KeccakWhir>(
+            verify::<F, F, _, Blake3Whir>(
                 &proof,
                 &commitment.root(),
                 &z,
@@ -5935,9 +5935,9 @@ mod tests {
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
 
-        let (commitment, domain) = commit::<F, KeccakWhir>(&f, &cfg, true).unwrap();
+        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
         let mut proof =
-            prove::<F, F, _, KeccakWhir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
+            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
                 .unwrap();
 
         // `F` and `E` coincide here, so the same blocks fit the other variant.
@@ -5946,7 +5946,7 @@ mod tests {
         }
 
         assert!(
-            verify::<F, F, _, KeccakWhir>(
+            verify::<F, F, _, Blake3Whir>(
                 &proof,
                 &commitment.root(),
                 &z,
@@ -6145,12 +6145,12 @@ mod tests {
                     num_vars,
                 })
                 .collect();
-            let committed: Vec<(CodewordCommitment<F, KeccakWhir>, Domain<F>)> = stacks
+            let committed: Vec<(CodewordCommitment<F, Blake3Whir>, Domain<F>)> = stacks
                 .iter()
-                .map(|s| commit_stacked::<F, KeccakWhir>(s, &cfg, true).unwrap())
+                .map(|s| commit_stacked::<F, Blake3Whir>(s, &cfg, true).unwrap())
                 .collect();
             let domain = committed[0].1.clone();
-            let held: Vec<&CodewordCommitment<F, KeccakWhir>> =
+            let held: Vec<&CodewordCommitment<F, Blake3Whir>> =
                 committed.iter().map(|(c, _)| c).collect();
             let index = if width == 1 { 0 } else { index_vars(width) };
             let mut factors = if width == 1 {
@@ -6234,12 +6234,12 @@ mod tests {
                     num_vars,
                 })
                 .collect();
-            let committed: Vec<(CodewordCommitment<F, KeccakWhir>, Domain<F>)> = stacks
+            let committed: Vec<(CodewordCommitment<F, Blake3Whir>, Domain<F>)> = stacks
                 .iter()
-                .map(|s| commit_stacked::<F, KeccakWhir>(s, &cfg, true).unwrap())
+                .map(|s| commit_stacked::<F, Blake3Whir>(s, &cfg, true).unwrap())
                 .collect();
             let domain = committed[0].1.clone();
-            let held: Vec<&CodewordCommitment<F, KeccakWhir>> =
+            let held: Vec<&CodewordCommitment<F, Blake3Whir>> =
                 committed.iter().map(|(c, _)| c).collect();
             let parts: Vec<(Mle<E>, Mle<E>)> = polys
                 .iter()
@@ -6341,14 +6341,14 @@ mod tests {
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
 
-        let (commitment, domain) = commit::<F, KeccakWhir>(&f, &cfg, true).unwrap();
+        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
         let mut proof =
-            prove::<F, F, _, KeccakWhir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
+            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
                 .unwrap();
         proof.rounds[0].ood_value = Some(proof.rounds[0].ood_value.unwrap() + FE::one());
 
         assert!(
-            verify::<F, F, _, KeccakWhir>(
+            verify::<F, F, _, Blake3Whir>(
                 &proof,
                 &commitment.root(),
                 &z,
@@ -6369,14 +6369,14 @@ mod tests {
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
 
-        let (commitment, domain) = commit::<F, KeccakWhir>(&f, &cfg, true).unwrap();
+        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
         let mut proof =
-            prove::<F, F, _, KeccakWhir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
+            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
                 .unwrap();
         proof.rounds[0].ood_value = None;
 
         assert!(
-            verify::<F, F, _, KeccakWhir>(
+            verify::<F, F, _, Blake3Whir>(
                 &proof,
                 &commitment.root(),
                 &z,
@@ -6420,9 +6420,9 @@ mod tests {
         let f = pseudo_mle(num_vars, 71);
         let z = point(num_vars);
         let y = f.evaluate(&z).unwrap();
-        let (commitment, domain) = commit::<F, KeccakWhir>(&f, cfg, true).unwrap();
+        let (commitment, domain) = commit::<F, Blake3Whir>(&f, cfg, true).unwrap();
         let proof =
-            prove::<F, F, _, KeccakWhir>(&f, &z, &commitment, &domain, cfg, &mut transcript())
+            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, cfg, &mut transcript())
                 .unwrap();
         (proof, commitment.root(), domain, y)
     }
@@ -6435,7 +6435,7 @@ mod tests {
         cfg: &ChainConfig,
         num_vars: usize,
     ) -> Result<(), Error> {
-        verify::<F, F, _, KeccakWhir>(
+        verify::<F, F, _, Blake3Whir>(
             proof,
             root,
             &point(num_vars),
@@ -6506,12 +6506,12 @@ mod tests {
             checks: Vec::new(),
         };
         let verdict =
-            verify::<F, F, _, KeccakWhir>(proof, root, &point(num_vars), y, domain, cfg, &mut log);
+            verify::<F, F, _, Blake3Whir>(proof, root, &point(num_vars), y, domain, cfg, &mut log);
         (verdict, log.checks)
     }
 
     fn passes(state: &[u8; 32], nonce: u64, bits: u8) -> bool {
-        crypto::grinding::is_valid_nonce::<GrindingDigest<KeccakWhir>>(state, nonce, bits)
+        crypto::grinding::is_valid_nonce::<GrindingDigest<Blake3Whir>>(state, nonce, bits)
     }
 
     /// A forgery the check at `state` must refuse, whichever valid nonce the
@@ -6783,7 +6783,7 @@ mod tests {
         let y = f.evaluate(&z).unwrap();
         let (commitment, domain) = host_commit(&f, cfg);
         let proof =
-            prove::<F, F, _, KeccakWhir>(&f, &z, &commitment, &domain, cfg, &mut transcript())
+            prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, cfg, &mut transcript())
                 .unwrap();
         (proof, commitment.root(), z, y, domain)
     }
@@ -6796,7 +6796,7 @@ mod tests {
         y: FE,
         domain: &Domain<F>,
     ) -> Result<(), Error> {
-        verify::<F, F, _, KeccakWhir>(proof, root, z, y, domain, cfg, &mut transcript())
+        verify::<F, F, _, Blake3Whir>(proof, root, z, y, domain, cfg, &mut transcript())
     }
 
     /// The final round is the first `r ≥ 1`, short of the last, after which
@@ -7010,13 +7010,13 @@ mod tests {
         let f = pseudo_mle(num_vars, 29);
         let z: Vec<ExtE> = (0..num_vars).map(|i| ExtE::from(101 + i as u64)).collect();
         let y = f.evaluate_in(&z).unwrap();
-        let (commitment, domain) = commit::<F, KeccakWhir>(&f, &cfg, true).unwrap();
+        let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).unwrap();
         let mut prover = DefaultTranscript::<Ext>::new(b"tower");
-        let proof = prove::<F, Ext, _, KeccakWhir>(&f, &z, &commitment, &domain, &cfg, &mut prover)
+        let proof = prove::<F, Ext, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut prover)
             .unwrap();
         let verify_with = |proof: &ChainProof<F, Ext>, y: ExtE| {
             let mut verifier = DefaultTranscript::<Ext>::new(b"tower");
-            verify::<F, Ext, _, KeccakWhir>(
+            verify::<F, Ext, _, Blake3Whir>(
                 proof,
                 &commitment.root(),
                 &z,

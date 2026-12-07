@@ -1,4 +1,4 @@
-//! ★★★ A prove under `H` squeezes `H`'s sponge, and no other.
+//! ★★★ A prove under the block's BLAKE3 configuration squeezes no keccak.
 //!
 //! ```text
 //! cargo test -p lambda-vm-prover --features hash-metrics \
@@ -22,10 +22,9 @@
 //! # Why the assertion is two-sided
 //!
 //! A single "squeezes" number cannot tell "the other hash ran" from "nothing
-//! ran". So the arm asserts both that transcript work happened AND that every
-//! squeeze and absorb is keccak's, with nothing unattributed. The counters
-//! attribute keccak and the felt sponge only, so the configuration is read on
-//! the keccak arm.
+//! ran". So the test asserts both that transcript work happened AND that none
+//! of it was keccak's (the counters attribute keccak by name): the block's
+//! BLAKE3 configuration builds its own sponge, not the crate default.
 //!
 //! # ⚠ Its own binary
 //!
@@ -46,7 +45,7 @@ use crypto::hash_metrics;
 use lambda_vm_prover::tables::eq::{EqOperation, generate_eq_trace};
 use lambda_vm_prover::test_utils::create_eq_air;
 use multilinear::whir_chain::{ChainConfig, GrindBits};
-use multilinear::whir_hash::{KeccakWhir, WhirHash};
+use multilinear::whir_hash::{Blake3Whir, WhirHash};
 use stark::multilinear_air::Uniforms;
 use stark::multilinear_table::{self, CommittedTable, CommittedTables, TableLayout};
 use stark::proof::options::ProofOptions;
@@ -109,11 +108,11 @@ fn prove<H: WhirHash>() {
 }
 
 #[test]
-fn a_keccak_prove_squeezes_only_keccak() {
+fn a_blake3_prove_absorbs_no_keccak() {
     let _serialised = serialise();
 
     hash_metrics::reset();
-    prove::<KeccakWhir>();
+    prove::<Blake3Whir>();
     let c = hash_metrics::snapshot();
 
     assert!(
@@ -125,8 +124,7 @@ fn a_keccak_prove_squeezes_only_keccak() {
     );
     assert_eq!(
         (c.transcript_absorbs_keccak, c.transcript_squeezes_keccak),
-        (c.transcript_absorbs, c.transcript_squeezes),
-        "a keccak prove squeezed something that was not keccak"
+        (0, 0),
+        "a BLAKE3 prove absorbed or squeezed keccak"
     );
-    assert_eq!(c.transcript_unattributed(), (0, 0, 0));
 }

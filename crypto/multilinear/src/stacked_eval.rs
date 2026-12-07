@@ -1723,7 +1723,7 @@ mod tests {
     use crypto::fiat_shamir::default_transcript::DefaultTranscript;
     use math::field::goldilocks::GoldilocksField as F;
 
-    use crate::{whir_chain::GrindBits, whir_hash::KeccakWhir};
+    use crate::{whir_chain::GrindBits, whir_hash::Blake3Whir};
 
     type FE = FieldElement<F>;
 
@@ -1771,7 +1771,7 @@ mod tests {
                     final_value: y,
                 }],
             };
-            let verdict = verify::<F, _, _, KeccakWhir>(
+            let verdict = verify::<F, _, _, Blake3Whir>(
                 &proof,
                 &layout,
                 &[root],
@@ -1832,7 +1832,7 @@ mod tests {
         at: &[FE],
         claimed: &[FE],
     ) -> Result<usize, Error> {
-        let stacked = StackedCommitment::<F, KeccakWhir>::commit(
+        let stacked = StackedCommitment::<F, Blake3Whir>::commit(
             layout,
             &crate::stacking::borrow(columns),
             None,
@@ -1849,7 +1849,7 @@ mod tests {
             &mut transcript(),
         )?;
 
-        verify::<F, _, _, KeccakWhir>(
+        verify::<F, _, _, Blake3Whir>(
             &proof,
             stacked.layout(),
             &roots,
@@ -1892,14 +1892,14 @@ mod tests {
         claimed: &[FE],
         drop_levels: usize,
     ) -> Result<String, Error> {
-        let retired = StackedCommitment::<F, KeccakWhir>::commit(
+        let retired = StackedCommitment::<F, Blake3Whir>::commit(
             layout,
             &crate::stacking::borrow(committed),
             None,
             config,
         )?
         .retire(crate::whir_commit::TreeDrop::uniform(drop_levels), config)?;
-        let revived = retired.revive::<KeccakWhir, _>(
+        let revived = retired.revive::<Blake3Whir, _>(
             &crate::stacking::borrow(revived_over),
             None,
             config,
@@ -1927,7 +1927,7 @@ mod tests {
         assert!(layout.num_polys() >= 2);
         let at = point(num_vars);
         let claimed = values(&columns, &at);
-        let kept = StackedCommitment::<F, KeccakWhir>::commit(
+        let kept = StackedCommitment::<F, Blake3Whir>::commit(
             layout.clone(),
             &crate::stacking::borrow(&columns),
             None,
@@ -1959,7 +1959,7 @@ mod tests {
             assert_eq!(got, want, "drop {drop_levels}: the revived opening differs");
         }
         // The retired roots are the committed ones.
-        let retired = StackedCommitment::<F, KeccakWhir>::commit(
+        let retired = StackedCommitment::<F, Blake3Whir>::commit(
             layout.clone(),
             &crate::stacking::borrow(&columns),
             None,
@@ -1970,7 +1970,7 @@ mod tests {
         .unwrap();
         assert_eq!(retired.roots(), roots);
         assert!(retired.tree_bytes() > 0);
-        verify::<F, _, _, KeccakWhir>(
+        verify::<F, _, _, Blake3Whir>(
             &proof,
             &layout,
             &roots,
@@ -1993,7 +1993,7 @@ mod tests {
         let (layout, columns) = stack_of(5, num_vars, 8);
         let at = point(num_vars);
         let claimed = values(&columns, &at);
-        let kept = StackedCommitment::<F, KeccakWhir>::commit(
+        let kept = StackedCommitment::<F, Blake3Whir>::commit(
             layout.clone(),
             &crate::stacking::borrow(&columns),
             None,
@@ -2069,7 +2069,7 @@ mod tests {
         let (layout, columns) = stack_of(4, num_vars, 12);
         let at = point(num_vars);
         let claimed = values(&columns, &at);
-        let kept = StackedCommitment::<F, KeccakWhir>::commit(
+        let kept = StackedCommitment::<F, Blake3Whir>::commit(
             layout.clone(),
             &crate::stacking::borrow(&columns),
             None,
@@ -2143,7 +2143,7 @@ mod tests {
         let roots = |off| {
             with_pairs_off_pool(off, || {
                 let (layout, columns) = stack_of(6, 3, 4);
-                StackedCommitment::<F, KeccakWhir>::commit(
+                StackedCommitment::<F, Blake3Whir>::commit(
                     layout,
                     &crate::stacking::borrow(&columns),
                     None,
@@ -2274,7 +2274,7 @@ mod tests {
         let at = point(num_vars);
         let claimed = values(&columns, &at);
 
-        let stacked = StackedCommitment::<F, KeccakWhir>::commit(
+        let stacked = StackedCommitment::<F, Blake3Whir>::commit(
             layout,
             &crate::stacking::borrow(&columns),
             None,
@@ -2306,7 +2306,7 @@ mod tests {
         let at = point(num_vars);
         let claimed = values(&columns, &at);
 
-        let stacked = StackedCommitment::<F, KeccakWhir>::commit(
+        let stacked = StackedCommitment::<F, Blake3Whir>::commit(
             layout,
             &crate::stacking::borrow(&columns),
             None,
@@ -2327,7 +2327,7 @@ mod tests {
 
         let mut other = DefaultTranscript::<F>::new(b"a-different-statement");
         assert!(
-            verify::<F, _, _, KeccakWhir>(
+            verify::<F, _, _, Blake3Whir>(
                 &proof,
                 stacked.layout(),
                 &roots,
@@ -2366,7 +2366,7 @@ mod tests {
             .map(|(c, p)| c.evaluate(p).unwrap())
             .collect();
 
-        let stacked = StackedCommitment::<F, KeccakWhir>::commit(
+        let stacked = StackedCommitment::<F, Blake3Whir>::commit(
             layout,
             &crate::stacking::borrow(&columns),
             None,
@@ -2386,7 +2386,7 @@ mod tests {
             &mut transcript(),
         )
         .unwrap();
-        verify::<F, _, _, KeccakWhir>(
+        verify::<F, _, _, Blake3Whir>(
             &proof,
             stacked.layout(),
             &roots,
@@ -2413,7 +2413,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            verify::<F, _, _, KeccakWhir>(
+            verify::<F, _, _, Blake3Whir>(
                 &proof,
                 stacked.layout(),
                 &roots,

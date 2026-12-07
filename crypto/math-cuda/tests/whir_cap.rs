@@ -25,7 +25,7 @@ use math_cuda::DeviceHash;
 use multilinear::mle::Mle;
 use multilinear::whir::{self, Domain};
 use multilinear::whir_commit::CodewordCommitment;
-use multilinear::whir_hash::{Blake3Whir, DeviceHashKey, KeccakWhir, WhirHash};
+use multilinear::whir_hash::{Blake3Whir, DeviceHashKey, WhirHash};
 use std::sync::Mutex;
 
 type FE = FieldElement<F>;
@@ -58,7 +58,6 @@ impl Drop for WholeTrees {
 /// Mirror of `DeviceHashKey::into_math_cuda` (cuda-gated on `multilinear`).
 fn key<H: WhirHash>() -> DeviceHash {
     match H::DEVICE {
-        DeviceHashKey::Keccak256 => DeviceHash::Keccak256,
         DeviceHashKey::Blake3 => DeviceHash::Blake3,
     }
 }
@@ -206,14 +205,6 @@ fn paths_and_cap_are_the_host_trees_served_or_rehashed() {
     }
     for whole in [false, true] {
         let _mode = WholeTrees::force(whole);
-        run::<KeccakWhir>(
-            if whole {
-                "keccak, whole trees"
-            } else {
-                "keccak, leaf layers"
-            },
-            whole,
-        );
         run::<Blake3Whir>(
             if whole {
                 "blake3, whole trees"

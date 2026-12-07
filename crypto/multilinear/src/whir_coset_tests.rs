@@ -27,7 +27,7 @@ use crate::{
         FirstFold, GrindBits, GroupFold, LeafOrder, UnencodedSuccessor, WhirFolds,
     },
     whir_commit::{CodewordCommitment, Commitment, TreeDrop, verify_opening},
-    whir_hash::{Blake3Whir, KeccakWhir, WhirHash},
+    whir_hash::{Blake3Whir, WhirHash},
 };
 
 type FE = FieldElement<F>;
@@ -446,76 +446,6 @@ fn the_coset_order_has_its_own_fold_word_and_is_not_the_default() {
     distinct.dedup();
     assert_eq!(distinct.len(), words.len(), "eight formats, eight words");
     assert_ne!(FOLD_WORD_COSET, FOLD_WORD_INDEXED);
-}
-
-/// ★ The coset order is BLAKE3's: under Keccak trees the
-/// config is refused by name before a tree is built (a stack's commit, a
-/// chain's commit) and before a proof is read (a stack's verifier, a chain's).
-fn the_coset_order_is_refused_by_name<H: WhirHash>() {
-    let cfg = config(
-        Some(6),
-        4,
-        GroupFold::PerPoly,
-        LeafOrder::Coset,
-        CapPolicy::Off,
-    );
-    let refused = || crate::Error::LeafOrderUnsupported {
-        order: LeafOrder::Coset,
-        hash: H::NAME,
-    };
-    let columns: Vec<Mle<F>> = (0..3).map(|i| column(10 - i, 9 + i as u64)).collect();
-    let layout = StackedLayout::build(&[10, 9, 8], 11).unwrap();
-    assert_eq!(
-        StackedCommitment::<F, H>::commit(layout, &borrow(&columns), None, &cfg).err(),
-        Some(refused()),
-        "{}: a stack's commit",
-        H::NAME
-    );
-    assert_eq!(
-        whir_chain::commit::<F, H>(&columns[0], &cfg, true).err(),
-        Some(refused()),
-        "{}: a chain's commit",
-        H::NAME
-    );
-    // A proof made where the order is defined, read under `H`.
-    let made = open::<Blake3Whir>(&heights(11), 11, &cfg, None);
-    let r = check::<H>(&made, &made.proof, &cfg);
-    assert!(
-        matches!(&r, Err(Refusal::Before(e) | Refusal::Chain { cause: e, .. }) if *e == refused()),
-        "{}: a stack's verifier: {r:?}",
-        H::NAME
-    );
-    let chain = &made.proof.polys[0];
-    let z: Vec<EE> = (0..11).map(|i| EE::from(3 + i as u64)).collect();
-    assert_eq!(
-        whir_chain::verify::<F, Ext, _, H>(
-            chain,
-            &made.roots[0],
-            &z,
-            EE::from(1),
-            &made.domain,
-            &cfg,
-            &mut sponge::<H>(),
-        )
-        .err(),
-        Some(refused()),
-        "{}: a chain's verifier",
-        H::NAME
-    );
-    // The natural order stays every hash's.
-    let natural = config(
-        Some(6),
-        4,
-        GroupFold::PerPoly,
-        LeafOrder::Natural,
-        CapPolicy::Off,
-    );
-    assert!(whir_chain::commit::<F, H>(&columns[0], &natural, true).is_ok());
-}
-
-#[test]
-fn the_coset_order_is_refused_by_name_under_keccak() {
-    the_coset_order_is_refused_by_name::<KeccakWhir>();
 }
 
 /// A coset round 0 whose successor was not encoded is refused by cause: the

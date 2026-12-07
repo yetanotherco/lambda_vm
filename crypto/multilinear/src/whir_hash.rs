@@ -15,13 +15,11 @@
 //!
 //! # What a hash may NOT change
 //!
-//! [`Commitment`] stays `[u8; 32]` for every implementation. A keccak digest is
-//! 32 bytes and an algebraic digest is four canonical Goldilocks felts, which is
-//! also 32 bytes — so every proof type on this path (`ChainProof`,
-//! `StackedProof`, `CosetOpening`, `Proof<Commitment>`, and `MultiProof` above
-//! them) keeps its layout, its rkyv derives and its serialized length. **A hash
-//! swap is not a proof-format change**, and `stacked_eval`'s
-//! `the_two_hashes_serialize_to_the_same_length` is what holds that to it.
+//! [`Commitment`] stays `[u8; 32]`, so every proof type on this path
+//! (`ChainProof`, `StackedProof`, `CosetOpening`, `Proof<Commitment>`, and
+//! `MultiProof` above them) keeps its layout, its rkyv derives and its
+//! serialized length whatever hash the trees run. [`Blake3Whir`] is the one
+//! configuration the product builds.
 //!
 //! # The device
 //!
@@ -42,9 +40,9 @@
 use crypto::fiat_shamir::default_transcript::DefaultTranscript;
 use crypto::fiat_shamir::is_transcript::IsTranscript;
 use crypto::fiat_shamir::transcript_hash::{
-    Blake3StdTranscriptHash, HasTranscriptHash, KeccakTranscriptHash, TranscriptHash,
+    Blake3StdTranscriptHash, HasTranscriptHash, TranscriptHash,
 };
-use crypto::merkle_tree::backends::types::{BatchBlake3StdBackend, BatchKeccak256Backend};
+use crypto::merkle_tree::backends::types::BatchBlake3StdBackend;
 use crypto::merkle_tree::traits::IsMerkleTreeBackend;
 use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField;
 use math::field::{element::FieldElement, traits::IsField};
@@ -64,8 +62,6 @@ pub type GrindingDigest<H> = <<H as WhirHash>::Transcript as TranscriptHash>::Di
 /// assertion beside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DeviceHashKey {
-    /// Keccak-256 at both the leaf and the parent layer.
-    Keccak256,
     /// Standard 7-round BLAKE3 (`Blake3Std`) at both layers, binary trees.
     /// Its device twin is `math_cuda::DeviceHash::Blake3`, whose WHIR kernels
     /// are compiled at 7 rounds whatever the STARK cubin's count
@@ -82,7 +78,6 @@ impl DeviceHashKey {
     #[cfg(feature = "cuda")]
     pub const fn into_math_cuda(self) -> math_cuda::DeviceHash {
         match self {
-            Self::Keccak256 => math_cuda::DeviceHash::Keccak256,
             Self::Blake3 => math_cuda::DeviceHash::Blake3,
         }
     }
@@ -90,7 +85,6 @@ impl DeviceHashKey {
     /// The name a tree built under this key may be called by.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Keccak256 => "keccak256",
             Self::Blake3 => "blake3-std",
         }
     }
@@ -103,10 +97,6 @@ const _: () = {
     const fn paired(key: DeviceHashKey, twin: math_cuda::DeviceHash) -> bool {
         key.into_math_cuda() as u8 == twin as u8
     }
-    assert!(paired(
-        DeviceHashKey::Keccak256,
-        math_cuda::DeviceHash::Keccak256
-    ));
     assert!(paired(DeviceHashKey::Blake3, math_cuda::DeviceHash::Blake3));
 };
 
@@ -174,30 +164,6 @@ pub trait WhirHash: Copy + Clone + Default + Send + Sync + 'static {
     }
 }
 
-/// Keccak-256 WHIR hash configuration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct KeccakWhir;
-
-impl WhirHash for KeccakWhir {
-    const NAME: &'static str = "keccak256";
-
-    const DEVICE: DeviceHashKey = DeviceHashKey::Keccak256;
-
-    type Transcript = KeccakTranscriptHash;
-
-    type Backend<F>
-        = BatchKeccak256Backend<F>
-    where
-        F: IsField + 'static,
-        FieldElement<F>: AsBytes + Sync + Send;
-
-    type Sponge = DefaultTranscript<Degree3GoldilocksExtensionField, KeccakTranscriptHash>;
-
-    fn sponge() -> Self::Sponge {
-        DefaultTranscript::new(&[])
-    }
-}
-
 /// ★ Standard BLAKE3 (7 rounds, [`crypto::hash::blake3::Blake3Std`]) over
 /// binary trees: the leaf is the fold block's canonical big-endian bytes
 /// under `Blake3Std`, a parent the one compression over its two 32-byte
@@ -260,22 +226,15 @@ const _: fn() = || {
     {
     }
 
-    assert_usable::<KeccakWhir>();
     assert_usable::<Blake3Whir>();
 };
 
-/// ✓ Each configuration's transcript is ITS OWN, not the other's.
-///
-/// The half-flip is unspellable because one trait supplies both halves — but
-/// only if the two impls actually name different transcripts. A copy-paste that
-/// left `Blake3Whir` on `KeccakTranscriptHash` would be exactly the silent
-/// configuration this design exists to rule out, so it is made a compile error.
+/// ✓ The configuration's transcript is its own hash's (`Blake3Std`): a
+/// sponge of another hash under these trees would be the silent half-flip
+/// this design rules out, so it is a compile error.
 const _: fn() = || {
     fn assert_same<T>(_: core::marker::PhantomData<(T, T)>) {}
 
-    assert_same::<KeccakTranscriptHash>(
-        core::marker::PhantomData::<(KeccakTranscriptHash, <KeccakWhir as WhirHash>::Transcript)>,
-    );
     assert_same::<Blake3StdTranscriptHash>(
         core::marker::PhantomData::<(
             Blake3StdTranscriptHash,
@@ -287,9 +246,8 @@ const _: fn() = || {
 /// ✓ A configuration and its device key answer to the SAME name.
 ///
 /// Both are string constants written by hand, so nothing but this stops
-/// `Blake3Whir::NAME` from saying `blake3-std` while its kernels are filed under
-/// `keccak256` — which is precisely the mislabelling the key exists to prevent,
-/// reintroduced one level up.
+/// `Blake3Whir::NAME` from naming another hash than its kernels' key — the
+/// mislabelling the key exists to prevent, reintroduced one level up.
 const _: () = {
     const fn same(a: &str, b: &str) -> bool {
         let (a, b) = (a.as_bytes(), b.as_bytes());
@@ -305,7 +263,6 @@ const _: () = {
         }
         true
     }
-    assert!(same(KeccakWhir::NAME, KeccakWhir::DEVICE.name()));
     assert!(same(Blake3Whir::NAME, Blake3Whir::DEVICE.name()));
     // The sponge's hash is the configuration's name too.
     assert!(same(Blake3Whir::NAME, Blake3StdTranscriptHash::NAME));
@@ -313,7 +270,7 @@ const _: () = {
 
 #[cfg(test)]
 mod sponge_default_tests {
-    use super::{Blake3Whir, KeccakWhir, WhirHash};
+    use super::{Blake3Whir, WhirHash};
     use crypto::fiat_shamir::is_transcript::IsTranscript;
     use math::field::{
         element::FieldElement, extensions_goldilocks::Degree3GoldilocksExtensionField as Ext,
@@ -335,7 +292,6 @@ mod sponge_default_tests {
 
     #[test]
     fn a_default_sponge_is_a_fresh_one() {
-        same::<KeccakWhir>();
         same::<Blake3Whir>();
     }
 }

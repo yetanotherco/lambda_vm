@@ -24,7 +24,7 @@ use math::field::goldilocks::GoldilocksField as F;
 use multilinear::mle::Mle;
 use multilinear::whir::{self, Domain};
 use multilinear::whir_commit::{CodewordCommitment, verify_opening};
-use multilinear::whir_hash::{Blake3Whir, DeviceHashKey, KeccakWhir, WhirHash};
+use multilinear::whir_hash::{Blake3Whir, DeviceHashKey, WhirHash};
 
 type FE = FieldElement<F>;
 
@@ -41,7 +41,6 @@ type FE = FieldElement<F>;
 /// swapped mirror produces the same two trees in the other order.
 fn device_key<H: WhirHash>() -> math_cuda::DeviceHash {
     match H::DEVICE {
-        DeviceHashKey::Keccak256 => math_cuda::DeviceHash::Keccak256,
         DeviceHashKey::Blake3 => math_cuda::DeviceHash::Blake3,
     }
 }
@@ -127,11 +126,6 @@ fn every_shape<H: WhirHash>() {
     parity::<H>(7, 1, 6);
 }
 
-#[test]
-fn device_commit_matches_the_host_pipeline() {
-    every_shape::<KeccakWhir>();
-}
-
 /// ★ Blowup 2 (`LAMBDA_VM_ZF_WHIR_BLOWUP=2`): the device commit at the rate's
 /// production shapes is the host's, under each block hash — the first fold
 /// of `first6` at a production-like height and two others, and a later round's
@@ -178,48 +172,4 @@ fn device_ext3_commit_matches_the_host_under_blake3_std() {
             "root at 2^{log_len}, fold {log_folding}"
         );
     }
-}
-
-/// ★★ The 7-round BLAKE3 is a family of its own on the device: its binary
-/// tree has keccak's layout and not keccak's root.
-#[test]
-fn the_blake3_dispatch_builds_its_own_tree() {
-    let f = poly(12, 7);
-    let raw: Vec<u64> = f.evals().iter().map(|v| *v.value()).collect();
-    let commit = |key| {
-        math_cuda::whir::commit_codeword_to_host(&raw, 2, 4, key)
-            .expect("device commit (needs a GPU)")
-            .1
-    };
-    let (b3, keccak) = (
-        commit(device_key::<Blake3Whir>()),
-        commit(device_key::<KeccakWhir>()),
-    );
-    assert_eq!(b3.len(), keccak.len(), "the binary heap layout");
-    assert_ne!(b3, keccak);
-}
-
-/// ★★ The two hashes really do build DIFFERENT trees on the device.
-///
-/// Without this, both tests above would pass on a dispatch that ignored its key
-/// and always launched keccak's kernels: the BLAKE3 host reference would be
-/// compared against a keccak device tree and fail — unless the host side had
-/// been mis-wired the same way, which is exactly the failure a single-hash
-/// parity test cannot see. Comparing the two device roots directly closes it.
-#[test]
-fn the_device_dispatch_really_selects_the_kernel_family() {
-    let f = poly(12, 7);
-    let raw: Vec<u64> = f.evals().iter().map(|v| *v.value()).collect();
-
-    let (_, keccak) =
-        math_cuda::whir::commit_codeword_to_host(&raw, 2, 4, device_key::<KeccakWhir>())
-            .expect("device commit (needs a GPU)");
-    let (_, b3) = math_cuda::whir::commit_codeword_to_host(&raw, 2, 4, device_key::<Blake3Whir>())
-        .expect("device commit (needs a GPU)");
-
-    assert_eq!(keccak.len(), b3.len(), "the node layout must not change");
-    assert_ne!(
-        keccak, b3,
-        "the two kernel families produced identical trees, so the key is not being read"
-    );
 }

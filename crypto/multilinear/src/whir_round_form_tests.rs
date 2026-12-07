@@ -48,12 +48,12 @@ use crate::{
         WhirRounds, check_round_form, commit, prove, round_form_faults::Fault, verify,
     },
     whir_commit::{CodewordCommitment, CosetOpening},
-    whir_hash::{Blake3Whir, KeccakWhir, WhirHash},
+    whir_hash::{Blake3Whir, WhirHash},
 };
 
 type FE = FieldElement<F>;
 type EE = FieldElement<Ext>;
-type H = KeccakWhir;
+type H = Blake3Whir;
 
 fn with<R>(fault: Fault, f: impl FnOnce() -> R) -> R {
     crate::whir_chain::round_form_faults::with(fault, f)
@@ -803,7 +803,7 @@ fn the_final_weight_takes_every_claim() {
 }
 
 /// ★ KAT: a round-form proof's bytes, pinned (shrink 2, first fold 4, a
-/// `2^12` polynomial, keccak trees, cap 2). Any change to the order, the
+/// `2^12` polynomial, BLAKE3 trees, cap 2). Any change to the order, the
 /// points, the powers or the counts moves it.
 #[test]
 fn a_round_form_proof_is_pinned() {
@@ -829,7 +829,7 @@ fn a_round_form_proof_is_pinned() {
     println!("ROUND FORM KAT {digest}");
     assert_eq!(
         digest,
-        "15a6f6b57f2125b070ecf3ae55438c676732ad0812b8fa50468477eab6b574ca"
+        "4234c2b890da992bf1a7cff69c8725e43bbcced8c7d183a1b7e77a0ae0e0850a"
     );
 }
 

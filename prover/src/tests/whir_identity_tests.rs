@@ -61,9 +61,13 @@ use math::field::{
     goldilocks::GoldilocksField as Fp,
 };
 
-use crypto::fiat_shamir::default_transcript::DefaultTranscript;
+/// The block's sponge: the transcript `Blake3Whir`'s trees are proved under.
+type DefaultTranscript<E> = crypto::fiat_shamir::default_transcript::DefaultTranscript<
+    E,
+    crypto::fiat_shamir::transcript_hash::Blake3StdTranscriptHash,
+>;
 use multilinear::whir_chain::{ChainConfig, GrindBits};
-use multilinear::whir_hash::KeccakWhir;
+use multilinear::whir_hash::Blake3Whir;
 use stark::multilinear_air::Uniforms;
 use stark::multilinear_table::{self, CommittedTable, CommittedTables, MultiProof, TableLayout};
 use stark::proof::options::ProofOptions;
@@ -140,7 +144,7 @@ fn prove_with(seed: &[u8], columns: &[Vec<FieldElement<Fp>>], config: &ChainConf
     let table = CommittedTable::from_layout(layout, |col| columns[col as usize].clone())
         .expect("committed table");
     let committed =
-        CommittedTables::<_, _, KeccakWhir>::commit(vec![table], config).expect("commit");
+        CommittedTables::<_, _, Blake3Whir>::commit(vec![table], config).expect("commit");
 
     let mut transcript = DefaultTranscript::<Ext>::new(seed);
     multilinear_table::multi_prove(&committed, config, &mut transcript, None).expect("prove")

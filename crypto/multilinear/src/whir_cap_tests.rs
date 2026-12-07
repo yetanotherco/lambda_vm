@@ -21,7 +21,7 @@ use crate::{
         commit, prove, verify,
     },
     whir_commit::Commitment,
-    whir_hash::{Blake3Whir, KeccakWhir, WhirHash},
+    whir_hash::{Blake3Whir, WhirHash},
 };
 
 type FE = FieldElement<F>;
@@ -221,7 +221,6 @@ fn capped_chains_round_trip_with_the_owner_path_lengths() {
             }
         }
     }
-    run::<KeccakWhir>();
     run::<Blake3Whir>();
 }
 
@@ -230,8 +229,8 @@ fn capped_chains_round_trip_with_the_owner_path_lengths() {
 #[test]
 fn the_default_format_is_byte_identical_to_a_zero_cap() {
     for (num_vars, k) in SHAPES {
-        let off = prove_chain::<KeccakWhir>(num_vars, &config(k, 3, CapPolicy::Off), 1);
-        let zero = prove_chain::<KeccakWhir>(num_vars, &config(k, 3, CapPolicy::Fixed(0)), 1);
+        let off = prove_chain::<Blake3Whir>(num_vars, &config(k, 3, CapPolicy::Off), 1);
+        let zero = prove_chain::<Blake3Whir>(num_vars, &config(k, 3, CapPolicy::Fixed(0)), 1);
         let a = rkyv::to_bytes::<rkyv::rancor::Error>(&off.proof).unwrap();
         let b = rkyv::to_bytes::<rkyv::rancor::Error>(&zero.proof).unwrap();
         assert_eq!(a.as_slice(), b.as_slice(), "S={num_vars} k={k}");
@@ -274,7 +273,7 @@ fn the_cap_moves_no_transcript_value() {
 }
 
 fn expect_err(c: &Chain, forged: &ChainProof<F, Ext>, cfg: &ChainConfig, what: &str) -> Error {
-    match check::<KeccakWhir>(c, forged, cfg) {
+    match check::<Blake3Whir>(c, forged, cfg) {
         Ok(()) => panic!("{what}: the forgery verified"),
         Err(e) => e,
     }
@@ -286,8 +285,8 @@ fn expect_err(c: &Chain, forged: &ChainProof<F, Ext>, cfg: &ChainConfig, what: &
 fn a_tampered_cap_or_owner_path_is_rejected() {
     let cfg = config(2, 3, CapPolicy::Fixed(2));
     assert_eq!(cfg.tree_caps(6), vec![2, 2, 2]);
-    let c = prove_chain::<KeccakWhir>(6, &cfg, 9);
-    check::<KeccakWhir>(&c, &c.proof, &cfg).unwrap();
+    let c = prove_chain::<Blake3Whir>(6, &cfg, 9);
+    check::<Blake3Whir>(&c, &c.proof, &cfg).unwrap();
     let depths = [6usize, 4, 2];
 
     // Tree 0's cap node: rides at the end of round 0's first current path.
@@ -383,7 +382,7 @@ fn a_tampered_cap_or_owner_path_is_rejected() {
         &config(2, 3, CapPolicy::Off),
         "c=2 read as off",
     );
-    let off = prove_chain::<KeccakWhir>(6, &config(2, 3, CapPolicy::Off), 9);
+    let off = prove_chain::<Blake3Whir>(6, &config(2, 3, CapPolicy::Off), 9);
     expect_err(&off, &off.proof, &cfg, "off read as c=2");
 }
 

@@ -234,7 +234,7 @@ pub(super) fn fan_cols() -> Vec<Vec<Vec<FE>>> {
 }
 
 pub(super) fn plan_of(
-    committed: &CommittedTables<'_, Fp, Ext, KeccakWhir>,
+    committed: &CommittedTables<'_, Fp, Ext, Blake3Whir>,
     cfg: &ChainConfig,
 ) -> ArguePlan {
     let ArgueFormat::Batched {
@@ -258,7 +258,7 @@ fn packed_fixture<'a>(
     airs: &'a Airs,
     fans: &'a [Air<EmptyConstraints>],
     fan_cols: &[Vec<Vec<FE>>],
-) -> (CommittedTables<'a, Fp, Ext, KeccakWhir>, Proof, ChainConfig) {
+) -> (CommittedTables<'a, Fp, Ext, Blake3Whir>, Proof, ChainConfig) {
     let cfg = packed(27, 2);
     let committed = commit(packed_tables(airs, fans, fan_cols), &cfg);
     let proof = prove(&committed, &cfg, ProverFaults::default());

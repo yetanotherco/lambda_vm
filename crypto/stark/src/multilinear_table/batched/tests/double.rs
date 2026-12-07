@@ -50,7 +50,7 @@ fn cut_tables_round_trip_on_the_two_layer_ladder() {
 /// input), degree 5. Step 2 (`ℓ = 4`): CPU one layer, degree 3.
 fn fixture_double<'a>(
     airs: &'a Airs,
-) -> (CommittedTables<'a, Fp, Ext, KeccakWhir>, Proof, ChainConfig) {
+) -> (CommittedTables<'a, Fp, Ext, Blake3Whir>, Proof, ChainConfig) {
     let cfg = double(27);
     let committed = commit(tables(airs, &columns(3, 1), false), &cfg);
     let proof = prove(&committed, &cfg, ProverFaults::default());

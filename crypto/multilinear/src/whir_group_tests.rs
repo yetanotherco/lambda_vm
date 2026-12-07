@@ -31,7 +31,7 @@ use crate::{
         index_vars,
     },
     whir_commit::Commitment,
-    whir_hash::{KeccakWhir, WhirHash},
+    whir_hash::{Blake3Whir, WhirHash},
     whir_round::{GroupedRoundProof, RoundProof},
 };
 
@@ -164,8 +164,8 @@ where
 }
 
 /// The tower production runs: base-field stacks, extension challenges.
-fn tower() -> <KeccakWhir as WhirHash>::Sponge {
-    let mut t = KeccakWhir::sponge();
+fn tower() -> <Blake3Whir as WhirHash>::Sponge {
+    let mut t = Blake3Whir::sponge();
     t.append_bytes(b"onechain");
     t
 }
@@ -176,7 +176,7 @@ fn base() -> DefaultTranscript<F> {
 }
 
 fn open_tower(heights: &[usize], n_stack: usize, cfg: &ChainConfig) -> Opened<Ext> {
-    open::<Ext, KeccakWhir, _>(heights, n_stack, cfg, 3, tower).unwrap()
+    open::<Ext, Blake3Whir, _>(heights, n_stack, cfg, 3, tower).unwrap()
 }
 
 fn check_tower(
@@ -184,7 +184,7 @@ fn check_tower(
     proof: &StackedProof<F, Ext>,
     cfg: &ChainConfig,
 ) -> Result<(), Error> {
-    check::<Ext, KeccakWhir, _>(o, proof, cfg, tower)
+    check::<Ext, Blake3Whir, _>(o, proof, cfg, tower)
 }
 
 /// [`check`] with the refusal's cause: the chain, and the check inside it that
@@ -220,7 +220,7 @@ fn trace_tower(
     proof: &StackedProof<F, Ext>,
     cfg: &ChainConfig,
 ) -> Result<(), Refusal> {
-    trace::<Ext, KeccakWhir, _>(o, proof, cfg, tower)
+    trace::<Ext, Blake3Whir, _>(o, proof, cfg, tower)
 }
 
 /// Chain 0 (over polynomials 0..), refused by `cause`.
@@ -368,7 +368,7 @@ fn a_chain_count_other_than_the_split_is_refused() {
     );
     // The chain verifier itself takes no run wider than four, nor an empty one.
     for roots in [&o5.roots[..], &o5.roots[..0]] {
-        let refused = whir_chain::verify_grouped::<F, Ext, _, _, KeccakWhir>(
+        let refused = whir_chain::verify_grouped::<F, Ext, _, _, Blake3Whir>(
             &o5.proof.polys[0],
             roots,
             |_: &[EE]| Ok(EE::one()),
@@ -445,7 +445,7 @@ fn a_root_slice_other_than_one_per_polynomial_is_refused() {
     let mut long = o.roots.clone();
     long.push(o.roots[0]);
     for roots in [&o.roots[..2], &long[..]] {
-        let refused = verify::<F, Ext, _, KeccakWhir>(
+        let refused = verify::<F, Ext, _, Blake3Whir>(
             &o.proof,
             &o.layout,
             roots,
@@ -877,7 +877,7 @@ fn random_layouts_round_trip() {
             let mut heights = vec![n; polys - 1];
             heights.splice(at..at, shorts);
             let o =
-                open::<Ext, KeccakWhir, _>(&heights, n, &cfg, n as u64 + 17 * polys as u64, tower)
+                open::<Ext, Blake3Whir, _>(&heights, n, &cfg, n as u64 + 17 * polys as u64, tower)
                     .unwrap();
             assert_eq!(o.layout.num_polys(), polys, "n={n} heights={heights:?}");
             check_tower(&o, &o.proof, &cfg)
@@ -941,7 +941,7 @@ fn blocks_from_another_tree_or_position_are_refused() {
 #[test]
 fn a_combination_preserving_forgery_is_refused_by_the_paths() {
     let cfg = indexed(Some(6), 4, 3);
-    let o = open::<F, KeccakWhir, _>(&[N3; 3], N3, &cfg, 5, base).unwrap();
+    let o = open::<F, Blake3Whir, _>(&[N3; 3], N3, &cfg, 5, base).unwrap();
     // `ρ`, replayed: the values, γ, then round 0's messages (no grind bits).
     let mut t = base();
     for v in &o.values {
@@ -970,11 +970,11 @@ fn a_combination_preserving_forgery_is_refused_by_the_paths() {
     let kept = crate::whir_round::combine_blocks(&g.current[1], &[eq_index(rho, 0), e1, e2]);
     assert_eq!(kept, honest, "the forgery keeps the combination");
     assert_eq!(
-        trace::<F, KeccakWhir, _>(&o, &forged, &cfg, base),
+        trace::<F, Blake3Whir, _>(&o, &forged, &cfg, base),
         in_chain_0(Error::GroupedOpeningRejected { query: 1, tree: 1 }),
         "tree 1's own opening, not the fold"
     );
-    check::<F, KeccakWhir, _>(&o, &o.proof, &cfg, base).unwrap();
+    check::<F, Blake3Whir, _>(&o, &o.proof, &cfg, base).unwrap();
 }
 
 // ─────────────────── from the code review ───────────────────
@@ -1145,7 +1145,7 @@ fn a_tree_committing_another_polynomial_is_refused_at_its_own_root() {
     for cap in [CapPolicy::Fixed(2), CapPolicy::Off] {
         let mut cfg = indexed(Some(6), 4, 3);
         cfg.format.cap = cap;
-        case::<KeccakWhir, _>(&cfg, cap != CapPolicy::Off, tower);
+        case::<Blake3Whir, _>(&cfg, cap != CapPolicy::Off, tower);
     }
 }
 
@@ -1216,7 +1216,7 @@ fn an_indexed_stack_at_one_blowup_is_refused_at_the_other() {
             let wrong = at(other, GroupFold::Indexed);
             let domain = Domain::<F>::new(N3 + other).unwrap();
             assert!(
-                verify::<F, Ext, _, KeccakWhir>(
+                verify::<F, Ext, _, Blake3Whir>(
                     &o.proof,
                     &o.layout,
                     &o.roots,

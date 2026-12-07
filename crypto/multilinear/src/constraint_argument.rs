@@ -34,7 +34,7 @@ use crate::{
     sumcheck::SumcheckProof,
     whir_chain::ChainConfig,
     whir_commit::Commitment,
-    whir_hash::{KeccakWhir, WhirHash},
+    whir_hash::WhirHash,
 };
 
 /// The stack width that fits every column in a single polynomial.
@@ -133,7 +133,7 @@ pub fn weave<E: IsField>(
 pub struct CommittedTrace<
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + 'static,
     E: IsField,
-    H: WhirHash = KeccakWhir,
+    H: WhirHash,
 > where
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
@@ -1264,12 +1264,12 @@ mod tests {
         gkr::{self, FractionLayer, FractionTree},
         selector::Selector,
         whir_chain::GrindBits,
-        whir_hash::KeccakWhir,
+        whir_hash::Blake3Whir,
     };
 
     type FE = FieldElement<F>;
 
-    /// ★ These tests are the KECCAK instantiation, stated once.
+    /// ★ These tests are the BLAKE3 instantiation, stated once.
     ///
     /// `prove` and `verify` are generic over [`WhirHash`] on the production
     /// path, where the caller supplies it. Shadowing them here with pinned
@@ -1279,7 +1279,7 @@ mod tests {
     /// still naming the hash in one visible place.
     #[allow(clippy::too_many_arguments)]
     fn prove<F, E, T, C>(
-        trace: &CommittedTrace<F, E>,
+        trace: &CommittedTrace<F, E, Blake3Whir>,
         combine: C,
         degree: usize,
         config: &ChainConfig,
@@ -1293,7 +1293,7 @@ mod tests {
         T: IsTranscript<E>,
         C: Fn(&[FieldElement<E>]) -> FieldElement<E> + Sync,
     {
-        super::prove::<F, E, T, C, KeccakWhir>(trace, combine, degree, config, transcript)
+        super::prove::<F, E, T, C, Blake3Whir>(trace, combine, degree, config, transcript)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1315,7 +1315,7 @@ mod tests {
         C: Fn(&[FieldElement<E>]) -> FieldElement<E> + Sync,
         P: FnOnce(&[FieldElement<E>]) -> Result<Vec<FieldElement<E>>, Error>,
     {
-        super::verify::<F, E, T, C, P, KeccakWhir>(
+        super::verify::<F, E, T, C, P, Blake3Whir>(
             proof,
             claim_shape,
             combine,
@@ -1361,7 +1361,7 @@ mod tests {
 
     fn run(columns: Vec<Mle<F>>) -> Result<(), Error> {
         let num_vars = columns[0].num_vars();
-        let trace = CommittedTrace::<F, F>::commit(columns, &config()).unwrap();
+        let trace = CommittedTrace::<F, F, Blake3Whir>::commit(columns, &config()).unwrap();
         let proof = prove(&trace, constraint, 2, &config(), &mut transcript())?;
 
         verify(
@@ -1386,14 +1386,15 @@ mod tests {
     #[test]
     fn a_trace_held_narrow_proves_the_same_bytes() {
         let columns = satisfying(4);
-        let wide = CommittedTrace::<F, F>::commit(columns.clone(), &config()).unwrap();
-        let mut narrow = CommittedTrace::<F, F>::commit(columns.clone(), &config()).unwrap();
+        let wide = CommittedTrace::<F, F, Blake3Whir>::commit(columns.clone(), &config()).unwrap();
+        let mut narrow =
+            CommittedTrace::<F, F, Blake3Whir>::commit(columns.clone(), &config()).unwrap();
         assert!(narrow.data.pack_on_host());
         assert!(!narrow.data.pack_on_host(), "packed once");
         assert!(narrow.data.narrow().is_some());
         assert_eq!((narrow.data.num_columns(), narrow.num_vars()), (3, 4));
         let widens = crate::narrow::host_widens().0;
-        let bytes = |trace: &CommittedTrace<F, F>| {
+        let bytes = |trace: &CommittedTrace<F, F, Blake3Whir>| {
             let proof = prove(trace, constraint, 2, &config(), &mut transcript()).unwrap();
             rkyv::to_bytes::<rkyv::rancor::Error>(&proof)
                 .unwrap()
@@ -1448,8 +1449,9 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let columns = satisfying(4);
-        let wide = CommittedTrace::<F, F>::commit(columns.clone(), &config()).unwrap();
-        let mut held = CommittedTrace::<F, F>::commit(columns.clone(), &config()).unwrap();
+        let wide = CommittedTrace::<F, F, Blake3Whir>::commit(columns.clone(), &config()).unwrap();
+        let mut held =
+            CommittedTrace::<F, F, Blake3Whir>::commit(columns.clone(), &config()).unwrap();
         let records = Records(std::sync::Arc::new(HostFilled(
             NarrowColumns::pack_columns(&columns).unwrap(),
         )));
@@ -1467,7 +1469,7 @@ mod tests {
             "the records are what it holds"
         );
         let fills = crate::records::fills().1;
-        let bytes = |trace: &CommittedTrace<F, F>| {
+        let bytes = |trace: &CommittedTrace<F, F, Blake3Whir>| {
             let proof = prove(trace, constraint, 2, &config(), &mut transcript()).unwrap();
             rkyv::to_bytes::<rkyv::rancor::Error>(&proof)
                 .unwrap()
@@ -1496,7 +1498,8 @@ mod tests {
         let columns = satisfying(4);
         let packed = || NarrowColumns::pack_columns(&columns).unwrap();
         let held = Records(std::sync::Arc::new(HostFilled(packed())));
-        let mut table = CommittedTrace::<F, F>::commit(columns.clone(), &config()).unwrap();
+        let mut table =
+            CommittedTrace::<F, F, Blake3Whir>::commit(columns.clone(), &config()).unwrap();
         table.data =
             TraceData::new_records(held.clone(), table.data.kinds().to_vec(), Vec::new()).unwrap();
         assert!(!table.data.restore_records(held.clone()), "not spilled");
@@ -1621,7 +1624,7 @@ mod tests {
     fn a_forged_factor_value_is_rejected() {
         let columns = satisfying(3);
         let num_vars = 3;
-        let trace = CommittedTrace::<F, F>::commit(columns, &config()).unwrap();
+        let trace = CommittedTrace::<F, F, Blake3Whir>::commit(columns, &config()).unwrap();
         let mut proof = prove(&trace, constraint, 2, &config(), &mut transcript()).unwrap();
 
         // Claim a different value for one factor, leaving everything else.
@@ -1649,7 +1652,7 @@ mod tests {
     #[test]
     fn verifying_a_different_constraint_is_rejected() {
         let columns = satisfying(3);
-        let trace = CommittedTrace::<F, F>::commit(columns, &config()).unwrap();
+        let trace = CommittedTrace::<F, F, Blake3Whir>::commit(columns, &config()).unwrap();
         let proof = prove(&trace, constraint, 2, &config(), &mut transcript()).unwrap();
 
         // `a·b + c` instead of `a·b − c`: same degree, same columns.
@@ -1675,7 +1678,7 @@ mod tests {
     #[test]
     fn a_proof_replayed_under_another_transcript_is_rejected() {
         let columns = satisfying(3);
-        let trace = CommittedTrace::<F, F>::commit(columns, &config()).unwrap();
+        let trace = CommittedTrace::<F, F, Blake3Whir>::commit(columns, &config()).unwrap();
         let proof = prove(&trace, constraint, 2, &config(), &mut transcript()).unwrap();
 
         let mut other = DefaultTranscript::<F>::new(b"a-different-statement");
@@ -1702,7 +1705,7 @@ mod tests {
     #[test]
     fn a_proof_missing_a_factor_is_rejected() {
         let columns = satisfying(3);
-        let trace = CommittedTrace::<F, F>::commit(columns, &config()).unwrap();
+        let trace = CommittedTrace::<F, F, Blake3Whir>::commit(columns, &config()).unwrap();
         let mut proof = prove(&trace, constraint, 2, &config(), &mut transcript()).unwrap();
         proof.core.factor_values.pop();
 
@@ -1727,9 +1730,12 @@ mod tests {
 
     #[test]
     fn columns_of_differing_heights_are_rejected() {
-        let err = CommittedTrace::<F, F>::commit(vec![mle(&[1, 2]), mle(&[1, 2, 3, 4])], &config())
-            .err()
-            .unwrap();
+        let err = CommittedTrace::<F, F, Blake3Whir>::commit(
+            vec![mle(&[1, 2]), mle(&[1, 2, 3, 4])],
+            &config(),
+        )
+        .err()
+        .unwrap();
         assert!(matches!(err, Error::VariableCountMismatch { .. }));
     }
 
@@ -1760,7 +1766,7 @@ mod tests {
             format: crate::whir_chain::ChainFormat::DEFAULT,
         };
         // Domain in Goldilocks, values in its degree-3 extension.
-        let trace = CommittedTrace::<F, Ext>::commit(columns, &cfg).unwrap();
+        let trace = CommittedTrace::<F, Ext, Blake3Whir>::commit(columns, &cfg).unwrap();
         let roots = trace.roots();
         let constraint = |v: &[ExtE]| v[0] * v[1] - v[2];
 
@@ -1810,7 +1816,7 @@ mod tests {
             grind: GrindBits::default(),
             format: crate::whir_chain::ChainFormat::DEFAULT,
         };
-        let trace = CommittedTrace::<F, Ext>::commit(columns, &cfg).unwrap();
+        let trace = CommittedTrace::<F, Ext, Blake3Whir>::commit(columns, &cfg).unwrap();
         let roots = trace.roots();
         let constraint = |v: &[ExtE]| v[0] * v[1] - v[2];
 
@@ -1868,7 +1874,7 @@ mod tests {
     fn run_transition(columns: Vec<Mle<F>>) -> Result<(), Error> {
         let num_vars = columns[0].num_vars();
         let n_stack = one_stack(num_vars, 2);
-        let trace = CommittedTrace::<F, F>::commit_views(
+        let trace = CommittedTrace::<F, F, Blake3Whir>::commit_views(
             columns,
             transition_kinds(),
             Vec::new(),
@@ -1926,7 +1932,7 @@ mod tests {
     #[test]
     fn a_forged_reduced_column_value_is_rejected() {
         let columns = cyclic_columns(3);
-        let trace = CommittedTrace::<F, F>::commit_views(
+        let trace = CommittedTrace::<F, F, Blake3Whir>::commit_views(
             columns,
             transition_kinds(),
             Vec::new(),
@@ -1961,7 +1967,7 @@ mod tests {
     #[test]
     fn disagreeing_about_a_factor_s_offset_is_rejected() {
         let columns = cyclic_columns(3);
-        let trace = CommittedTrace::<F, F>::commit_views(
+        let trace = CommittedTrace::<F, F, Blake3Whir>::commit_views(
             columns,
             transition_kinds(),
             Vec::new(),
@@ -2030,7 +2036,7 @@ mod tests {
 
     fn run_selected(columns: Vec<Mle<F>>) -> Result<(), Error> {
         let num_vars = columns[0].num_vars();
-        let trace = CommittedTrace::<F, F>::commit_views(
+        let trace = CommittedTrace::<F, F, Blake3Whir>::commit_views(
             columns,
             selected_kinds(),
             vec![selector().table(num_vars)?],
@@ -2080,7 +2086,7 @@ mod tests {
         let columns = satisfying_except_the_last(3);
         // The prover folds a selector that exempts nothing, so its constraint
         // is violated on the last row while the verifier's masks it.
-        let trace = CommittedTrace::<F, F>::commit_views(
+        let trace = CommittedTrace::<F, F, Blake3Whir>::commit_views(
             columns,
             selected_kinds(),
             vec![Selector::ALL.table(3).unwrap()],
@@ -2113,7 +2119,7 @@ mod tests {
     #[test]
     fn a_public_value_the_prover_did_not_fold_is_rejected() {
         let columns = satisfying_except_the_last(3);
-        let trace = CommittedTrace::<F, F>::commit_views(
+        let trace = CommittedTrace::<F, F, Blake3Whir>::commit_views(
             columns,
             selected_kinds(),
             vec![selector().table(3).unwrap()],
@@ -2144,7 +2150,7 @@ mod tests {
 
     #[test]
     fn a_public_table_of_the_wrong_height_is_rejected() {
-        let err = CommittedTrace::<F, F>::commit_views(
+        let err = CommittedTrace::<F, F, Blake3Whir>::commit_views(
             satisfying(3),
             selected_kinds(),
             vec![selector().table(2).unwrap()],
@@ -2158,7 +2164,7 @@ mod tests {
 
     #[test]
     fn a_public_table_per_public_factor_is_required() {
-        let err = CommittedTrace::<F, F>::commit_views(
+        let err = CommittedTrace::<F, F, Blake3Whir>::commit_views(
             satisfying(3),
             selected_kinds(),
             Vec::new(),
@@ -2241,7 +2247,7 @@ mod tests {
     /// count so a caller can check it really was one pass.
     fn argue_table(columns: Vec<Mle<F>>, num_vars: usize) -> Result<usize, Error> {
         let selector = Selector::except_last(1);
-        let trace = CommittedTrace::<F, F>::commit_views(
+        let trace = CommittedTrace::<F, F, Blake3Whir>::commit_views(
             columns,
             fused_kinds(),
             vec![selector.table(num_vars)?],
@@ -2293,7 +2299,7 @@ mod tests {
             .map(|_| verifier.sample_field_element())
             .collect();
 
-        let _columns = verify_statements::<F, F, _, _, KeccakWhir>(
+        let _columns = verify_statements::<F, F, _, _, Blake3Whir>(
             &proof,
             TraceClaim {
                 roots: &roots,

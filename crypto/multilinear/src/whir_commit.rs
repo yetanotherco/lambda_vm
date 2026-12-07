@@ -20,19 +20,13 @@ use math::{
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-use crate::{
-    Error,
-    whir::Domain,
-    whir_hash::{KeccakWhir, WhirHash},
-};
+use crate::{Error, whir::Domain, whir_hash::WhirHash};
 
 /// 32-byte commitments, matching the rest of the prover.
 ///
-/// ★ **The width is the same for every [`WhirHash`]** — a keccak digest is 32
-/// bytes and an algebraic digest is four canonical Goldilocks felts, which is
-/// also 32 bytes. That is what keeps a hash swap out of the proof format: every
-/// type below and above this one keeps its layout, its rkyv derives and its
-/// serialized length.
+/// ★ **The width is fixed** at the BLAKE3 digest's 32 bytes: every type below
+/// and above this one keeps its layout, its rkyv derives and its serialized
+/// length.
 pub type Commitment = [u8; 32];
 type Backend<F, H> = <H as WhirHash>::Backend<F>;
 type Tree<F, H> = MerkleTree<Backend<F, H>>;
@@ -104,7 +98,7 @@ impl LeafOrder {
 }
 
 /// A committed codeword and the tree needed to open it.
-pub struct CodewordCommitment<F: IsField + 'static, H: WhirHash = KeccakWhir>
+pub struct CodewordCommitment<F: IsField + 'static, H: WhirHash>
 where
     FieldElement<F>: AsBytes + Sync + Send,
 {
@@ -2193,7 +2187,7 @@ mod tests {
     use crate::{
         mle::Mle,
         whir::{encode, fold_codeword_k, monomial_coefficients},
-        whir_hash::KeccakWhir,
+        whir_hash::Blake3Whir,
     };
 
     type FE = FieldElement<F>;
@@ -2284,18 +2278,18 @@ mod tests {
     #[test]
     fn a_shallow_tree_drops_down_to_its_cap_and_keeps_its_paths() {
         let (cw, _) = pseudo_codeword(6, 2, 11);
-        let kept = CodewordCommitment::<F, KeccakWhir>::new(&cw, 2).unwrap();
+        let kept = CodewordCommitment::<F, Blake3Whir>::new(&cw, 2).unwrap();
         assert_eq!(kept.depth(), 6);
         let indices = [0usize, 5, 17, 63];
         let want: Vec<_> = indices.iter().map(|&i| kept.paths(&[i]).unwrap()).collect();
         let cap = crypto::merkle_tree::cap::CapPolicy::Auto;
-        let retired = CodewordCommitment::<F, KeccakWhir>::new(&cw, 2)
+        let retired = CodewordCommitment::<F, Blake3Whir>::new(&cw, 2)
             .unwrap()
             .retire(TreeDrop::uniform(8), cap)
             .unwrap();
         assert_eq!(retired.dropped(), 6 - cap.height(usize::MAX, 6));
         assert_eq!(retired.dropped(), 3);
-        let revived = retired.revive::<F, KeccakWhir>(Codeword::Host(cw)).unwrap();
+        let revived = retired.revive::<F, Blake3Whir>(Codeword::Host(cw)).unwrap();
         let got: Vec<_> = indices
             .iter()
             .map(|&i| revived.paths(&[i]).unwrap())
@@ -2389,8 +2383,7 @@ mod tests {
                 }
             }
         }
-        check::<KeccakWhir>();
-        check::<crate::whir_hash::Blake3Whir>();
+        check::<Blake3Whir>();
     }
 
     #[test]
@@ -2404,7 +2397,7 @@ mod tests {
     #[test]
     fn leaves_cover_the_codeword_exactly_once() {
         let (cw, _) = pseudo_codeword(3, 2, 1);
-        let commitment = CodewordCommitment::<F, KeccakWhir>::new(&cw, 2).unwrap();
+        let commitment = CodewordCommitment::<F, Blake3Whir>::new(&cw, 2).unwrap();
         assert_eq!(commitment.num_leaves(), cw.len() / 4);
 
         let mut seen = vec![0usize; cw.len()];
@@ -2419,14 +2412,14 @@ mod tests {
     #[test]
     fn an_opening_verifies_against_the_root() {
         let (cw, _) = pseudo_codeword(3, 2, 7);
-        let commitment = CodewordCommitment::<F, KeccakWhir>::new(&cw, 1).unwrap();
+        let commitment = CodewordCommitment::<F, Blake3Whir>::new(&cw, 1).unwrap();
         let root = commitment.root();
 
         for j in 0..commitment.num_leaves() {
             let opening = commitment.open(j).unwrap();
             assert_eq!(opening.values.len(), 2);
             assert!(
-                verify_opening::<F, KeccakWhir>(&root, commitment.depth(), j, &opening),
+                verify_opening::<F, Blake3Whir>(&root, commitment.depth(), j, &opening),
                 "leaf {j}"
             );
         }
@@ -2435,12 +2428,12 @@ mod tests {
     #[test]
     fn a_tampered_opening_is_rejected() {
         let (cw, _) = pseudo_codeword(3, 2, 9);
-        let commitment = CodewordCommitment::<F, KeccakWhir>::new(&cw, 1).unwrap();
+        let commitment = CodewordCommitment::<F, Blake3Whir>::new(&cw, 1).unwrap();
         let root = commitment.root();
 
         let mut opening = commitment.open(2).unwrap();
         opening.values[0] += FE::one();
-        assert!(!verify_opening::<F, KeccakWhir>(
+        assert!(!verify_opening::<F, Blake3Whir>(
             &root,
             commitment.depth(),
             2,
@@ -2451,10 +2444,10 @@ mod tests {
     #[test]
     fn an_opening_does_not_verify_at_another_index() {
         let (cw, _) = pseudo_codeword(3, 2, 11);
-        let commitment = CodewordCommitment::<F, KeccakWhir>::new(&cw, 1).unwrap();
+        let commitment = CodewordCommitment::<F, Blake3Whir>::new(&cw, 1).unwrap();
         let root = commitment.root();
         let opening = commitment.open(2).unwrap();
-        assert!(!verify_opening::<F, KeccakWhir>(
+        assert!(!verify_opening::<F, Blake3Whir>(
             &root,
             commitment.depth(),
             3,
@@ -2465,7 +2458,7 @@ mod tests {
     #[test]
     fn a_query_beyond_the_leaves_is_an_error() {
         let (cw, _) = pseudo_codeword(2, 1, 3);
-        let commitment = CodewordCommitment::<F, KeccakWhir>::new(&cw, 1).unwrap();
+        let commitment = CodewordCommitment::<F, Blake3Whir>::new(&cw, 1).unwrap();
         let out = commitment.num_leaves();
         assert!(matches!(
             commitment.open(out).unwrap_err(),
@@ -2483,7 +2476,7 @@ mod tests {
             let alphas: Vec<FE> = (0..k).map(|i| FE::from(13 + i as u64)).collect();
 
             let (folded, _) = fold_codeword_k(&cw, &domain, &alphas).unwrap();
-            let commitment = CodewordCommitment::<F, KeccakWhir>::new(&cw, k).unwrap();
+            let commitment = CodewordCommitment::<F, Blake3Whir>::new(&cw, k).unwrap();
 
             for (j, expected) in folded.iter().enumerate() {
                 let opening = commitment.open(j).unwrap();
@@ -2506,7 +2499,7 @@ mod tests {
     #[test]
     fn folding_by_zero_returns_the_single_value() {
         let (cw, domain) = pseudo_codeword(3, 2, 5);
-        let commitment = CodewordCommitment::<F, KeccakWhir>::new(&cw, 0).unwrap();
+        let commitment = CodewordCommitment::<F, Blake3Whir>::new(&cw, 0).unwrap();
         assert_eq!(commitment.num_leaves(), cw.len());
         let opening = commitment.open(6).unwrap();
         assert_eq!(fold_coset(&opening.values, &domain, 6, &[]).unwrap(), cw[6]);
@@ -2516,7 +2509,7 @@ mod tests {
     fn a_codeword_that_is_not_a_power_of_two_is_rejected() {
         let values = vec![FE::one(); 6];
         assert!(matches!(
-            CodewordCommitment::<F, KeccakWhir>::new(&values, 1).unwrap_err(),
+            CodewordCommitment::<F, Blake3Whir>::new(&values, 1).unwrap_err(),
             Error::NotPowerOfTwo(6)
         ));
     }
@@ -2535,7 +2528,7 @@ mod tests {
     #[test]
     fn a_position_resolves_to_the_value_it_holds() {
         let (cw, _) = pseudo_codeword(3, 2, 21);
-        let commitment = CodewordCommitment::<F, KeccakWhir>::new(&cw, 2).unwrap();
+        let commitment = CodewordCommitment::<F, Blake3Whir>::new(&cw, 2).unwrap();
         let num_leaves = commitment.num_leaves();
 
         for (position, value) in cw.iter().enumerate() {

@@ -43,7 +43,7 @@ use multilinear::stacking::StackedLayout;
 use multilinear::whir_chain::{
     CapPolicy, ChainConfig, ChainFormat, FirstFold, GrindBits, WhirFolds,
 };
-use multilinear::whir_hash::{Blake3Whir, KeccakWhir, WhirHash};
+use multilinear::whir_hash::{Blake3Whir, WhirHash};
 
 type FE = FieldElement<F>;
 type EE = FieldElement<Ext>;
@@ -415,7 +415,6 @@ fn the_memory_kernels_prove_todays_bytes() {
             "which stack the tile form takes at six"
         );
         both_arms::<Blake3Whir>(&c, None, tiled);
-        both_arms::<KeccakWhir>(&c, None, tiled);
         let store = gpu::upload_columns(&multilinear::stacking::borrow(&c.columns))
             .expect("the card took the columns (needs a GPU)");
         both_arms::<Blake3Whir>(&c, Some(&store), tiled);

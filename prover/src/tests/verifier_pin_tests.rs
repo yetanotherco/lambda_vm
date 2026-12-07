@@ -11,7 +11,7 @@ use multilinear::whir::Domain;
 use multilinear::whir_chain::{
     ArgueFormat, ChainConfig, ChainFormat, GrindBits, GroupFold, StackVars, commit, prove, verify,
 };
-use multilinear::whir_hash::KeccakWhir;
+use multilinear::whir_hash::Blake3Whir;
 use stark::proof::options::ProofOptions;
 
 use crate::block_whir::{self, BlockFormat, BlockOptions, Deviations, prove_block_whir_with};
@@ -44,12 +44,12 @@ fn a_chain_on_a_domain_off_its_rate_is_refused() {
     let z: Vec<FE> = (0..num_vars).map(|i| FE::from(101 + i as u64)).collect();
     let y = f.evaluate(&z).expect("a point of the cube");
     let transcript = || DefaultTranscript::<F>::new(b"a chain's domain");
-    let (commitment, domain) = commit::<F, KeccakWhir>(&f, &cfg, true).expect("commits");
-    let proof = prove::<F, F, _, KeccakWhir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
+    let (commitment, domain) = commit::<F, Blake3Whir>(&f, &cfg, true).expect("commits");
+    let proof = prove::<F, F, _, Blake3Whir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
         .expect("proves");
     let rate = num_vars + cfg.log_blowup;
     let check = |domain: &Domain<F>| {
-        verify::<F, F, _, KeccakWhir>(
+        verify::<F, F, _, Blake3Whir>(
             &proof,
             &commitment.root(),
             &z,

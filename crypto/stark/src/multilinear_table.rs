@@ -35,7 +35,7 @@ use multilinear::{
     whir::Domain,
     whir_chain::{ArgueFormat, ChainConfig, StackVars},
     whir_commit::Commitment,
-    whir_hash::{KeccakWhir, WhirHash},
+    whir_hash::WhirHash,
 };
 
 use crate::constraint_ir::ir::ConstraintProgram;
@@ -649,7 +649,7 @@ where
 /// ends at its own point.
 ///
 /// [`Claimed::PerColumn`]: multilinear::stacked_eval::Claimed::PerColumn
-pub struct CommittedTables<'a, F, E, H = KeccakWhir>
+pub struct CommittedTables<'a, F, E, H>
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
@@ -2558,7 +2558,12 @@ fn slot(slots: &[usize], column: usize) -> Result<usize, MlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crypto::fiat_shamir::default_transcript::DefaultTranscript;
+    use multilinear::whir_hash::Blake3Whir;
+    /// The block's sponge: the transcript `Blake3Whir`'s trees are proved under.
+    type DefaultTranscript<E> = crypto::fiat_shamir::default_transcript::DefaultTranscript<
+        E,
+        crypto::fiat_shamir::transcript_hash::Blake3StdTranscriptHash,
+    >;
 
     /// ★ The verifier evaluates a table's preprocessed columns on the host:
     /// `check_preprocessed` calls `Mle::evaluate_all_on_host` (every column
@@ -2813,7 +2818,7 @@ mod tests {
         mul_cols: Vec<Vec<FE>>,
     ) -> Result<(), MlError> {
         let (cpu_air, add_air, mul_air) = airs();
-        let committed = CommittedTables::<_, _, KeccakWhir>::commit(
+        let committed = CommittedTables::<_, _, Blake3Whir>::commit(
             vec![
                 table(&cpu_air, &cpu_cols)?,
                 table(&add_air, &add_cols)?,
@@ -2843,7 +2848,7 @@ mod tests {
             committed.tables().iter().map(|t| t.statement()).collect();
 
         let mut verifier = DefaultTranscript::<Ext>::new(b"multilinear-table");
-        multi_verify::<_, _, _, KeccakWhir>(
+        multi_verify::<_, _, _, Blake3Whir>(
             &proof,
             &statements,
             std::slice::from_ref(committed.groups()[0].layout()),
@@ -2984,7 +2989,7 @@ mod tests {
     /// at the reduction points, and how many challenge tables the card built,
     /// while it ran.
     struct TallArm<'a> {
-        committed: CommittedTables<'a, Fp, Ext, KeccakWhir>,
+        committed: CommittedTables<'a, Fp, Ext, Blake3Whir>,
         proof: MultiProof<Fp, Ext>,
         transcript: DefaultTranscript<Ext>,
         on_card: u64,
@@ -3050,7 +3055,7 @@ mod tests {
         columns: &[Vec<Vec<FE>>; 3],
         knobs: Knobs,
     ) -> Result<TallArm<'a>, MlError> {
-        let committed = CommittedTables::<_, _, KeccakWhir>::commit(
+        let committed = CommittedTables::<_, _, Blake3Whir>::commit(
             vec![
                 table(&airs.0, &columns[0]).unwrap(),
                 table(&airs.1, &columns[1]).unwrap(),
@@ -3112,13 +3117,13 @@ mod tests {
     }
 
     fn verify_tall(
-        committed: &CommittedTables<'_, Fp, Ext, KeccakWhir>,
+        committed: &CommittedTables<'_, Fp, Ext, Blake3Whir>,
         proof: &MultiProof<Fp, Ext>,
     ) -> Result<(), MlError> {
         let statements: Vec<TableStatement<'_, Fp, Ext>> =
             committed.tables().iter().map(|t| t.statement()).collect();
         let mut verifier = DefaultTranscript::<Ext>::new(b"multilinear-table");
-        multi_verify::<_, _, _, KeccakWhir>(
+        multi_verify::<_, _, _, Blake3Whir>(
             proof,
             &statements,
             std::slice::from_ref(committed.groups()[0].layout()),
@@ -3498,7 +3503,7 @@ mod tests {
         verify_check: bool,
     ) -> Result<(), MlError> {
         let (cpu_air, add_air, mul_air) = airs();
-        let committed = CommittedTables::<_, _, KeccakWhir>::commit(
+        let committed = CommittedTables::<_, _, Blake3Whir>::commit(
             vec![
                 table(&cpu_air, &cpu_cols)?,
                 table(&add_air, &add_columns())?,
@@ -3517,7 +3522,7 @@ mod tests {
         let layout = global_layout(&[(pinned.len(), num_vars)], config().format.stack)?;
         let borrowed = multilinear::stacking::borrow(&pinned);
         let prepared_commitment =
-            StackedCommitment::<Fp, KeccakWhir>::commit(layout, &borrowed, None, &config())?;
+            StackedCommitment::<Fp, Blake3Whir>::commit(layout, &borrowed, None, &config())?;
         let at = leading_columns(0, opened);
 
         let mut prover = DefaultTranscript::<Ext>::new(b"multilinear-table");
@@ -3546,7 +3551,7 @@ mod tests {
             .collect();
         let roots = prepared_commitment.roots();
         let mut verifier = DefaultTranscript::<Ext>::new(b"multilinear-table");
-        multi_verify::<_, _, _, KeccakWhir>(
+        multi_verify::<_, _, _, Blake3Whir>(
             &proof,
             &statements,
             std::slice::from_ref(committed.groups()[0].layout()),
@@ -3687,7 +3692,7 @@ mod tests {
         } else {
             Vec::new()
         };
-        let committed = CommittedTables::<_, _, KeccakWhir>::commit_grouped_settled(
+        let committed = CommittedTables::<_, _, Blake3Whir>::commit_grouped_settled(
             tables,
             &sizes,
             &config(),
@@ -3701,7 +3706,7 @@ mod tests {
         let layout = global_layout(&[(pinned.len(), num_vars)], config().format.stack)?;
         let borrowed = multilinear::stacking::borrow(&pinned);
         let prepared_commitment =
-            StackedCommitment::<Fp, KeccakWhir>::commit(layout, &borrowed, None, &config())?;
+            StackedCommitment::<Fp, Blake3Whir>::commit(layout, &borrowed, None, &config())?;
         let at = leading_columns(0, CPU_PREFIX);
 
         let mut prover = DefaultTranscript::<Ext>::new(b"multilinear-table");
@@ -3744,7 +3749,7 @@ mod tests {
         let domain = Domain::<Fp>::new(group_layout.n_stack() + config().log_blowup)?;
         let roots = prepared_commitment.roots();
         let mut verifier = DefaultTranscript::<Ext>::new(b"multilinear-table");
-        multi_verify_settled::<_, _, _, KeccakWhir>(
+        multi_verify_settled::<_, _, _, Blake3Whir>(
             &proof,
             &statements,
             std::slice::from_ref(&group_layout),
@@ -4407,7 +4412,7 @@ mod tests {
     fn argue_across(prove_cap: usize, verify_cap: usize) -> Result<usize, MlError> {
         let (cpu_air, add_air, mul_air) = airs();
         let prover_config = config_at(prove_cap);
-        let committed = CommittedTables::<_, _, KeccakWhir>::commit(
+        let committed = CommittedTables::<_, _, Blake3Whir>::commit(
             vec![
                 table(&cpu_air, &cpu_columns())?,
                 table(&add_air, &add_columns())?,
@@ -4431,7 +4436,7 @@ mod tests {
         let statements: Vec<TableStatement<'_, Fp, Ext>> =
             committed.tables().iter().map(|t| t.statement()).collect();
         let mut verifier = DefaultTranscript::<Ext>::new(b"multilinear-table");
-        multi_verify::<_, _, _, KeccakWhir>(
+        multi_verify::<_, _, _, Blake3Whir>(
             &proof,
             &statements,
             &layouts,

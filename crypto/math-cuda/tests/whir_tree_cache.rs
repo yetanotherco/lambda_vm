@@ -71,7 +71,7 @@ use math_cuda::whir::{leaf_hash_calls, retention_report, tree_builds};
 use multilinear::mle::Mle;
 use multilinear::whir::{self, Domain};
 use multilinear::whir_commit::{CodewordCommitment, verify_opening};
-use multilinear::whir_hash::{Blake3Whir, DeviceHashKey, KeccakWhir, WhirHash};
+use multilinear::whir_hash::{Blake3Whir, DeviceHashKey, WhirHash};
 use std::sync::Mutex;
 
 type FE = FieldElement<F>;
@@ -105,7 +105,6 @@ fn exclusive() -> std::sync::MutexGuard<'static, ()> {
 /// [`the_two_hashes_build_different_trees`] below.
 fn key<H: WhirHash>() -> DeviceHash {
     match H::DEVICE {
-        DeviceHashKey::Keccak256 => DeviceHash::Keccak256,
         DeviceHashKey::Blake3 => DeviceHash::Blake3,
     }
 }
@@ -178,10 +177,8 @@ fn a_commitment_hashes_its_leaves_once_per_tree_it_builds() {
         let _mode = WholeTrees::force(whole);
         // Trees an opening builds: one with leaf layers, none with whole trees.
         let per_open = u64::from(!whole);
-        for (name, hash) in [
-            ("keccak", key::<KeccakWhir>()),
-            ("blake3", key::<Blake3Whir>()),
-        ] {
+        let (name, hash) = ("blake3", key::<Blake3Whir>());
+        {
             let (codeword, _root) = commit_on_device(14, 4, hash);
             assert_eq!(
                 codeword.tree_builds(),
@@ -244,10 +241,8 @@ fn a_commitment_hashes_its_leaves_once_per_tree_it_builds() {
 #[test]
 fn the_paths_are_the_ones_a_fresh_tree_gives() {
     let _exclusive = exclusive();
-    for (name, hash) in [
-        ("keccak", key::<KeccakWhir>()),
-        ("blake3", key::<Blake3Whir>()),
-    ] {
+    let (name, hash) = ("blake3", key::<Blake3Whir>());
+    {
         let num_vars = 12;
         let log_folding = 4;
         let f = poly(num_vars);
@@ -313,7 +308,6 @@ fn the_openings_verify_against_the_device_commitment() {
             );
         }
     }
-    check::<KeccakWhir>("keccak");
     check::<Blake3Whir>("blake3");
 }
 
@@ -445,13 +439,11 @@ fn the_codeword_is_inside_the_reservation_and_gives_it_back() {
 /// identically in both cases. The warm-up commit below pays those costs before
 /// the sample, and the margins absorb what it misses.
 ///
-/// Keccak because this is a memory proposition and the two hash families build
-/// identically shaped trees; the cheaper kernel keeps the test short.
 #[test]
 fn a_group_holds_only_its_codewords_before_any_open() {
     let _exclusive = exclusive();
     let be = math_cuda::device::backend().expect("a device");
-    let hash = key::<KeccakWhir>();
+    let hash = key::<Blake3Whir>();
     let num_vars = 20;
     // ⚠ Not 4. At `log_folding = 2` the tree is TWO codewords rather than half
     // of one, which is what puts a codeword or more between every case below.
@@ -652,21 +644,6 @@ fn a_tree_is_built_for_the_blocking_that_is_asked_for() {
     }
 }
 
-/// ✓ The cache is per hash too — the same codeword under two keys must build
-/// two different trees, or the dispatch key is being ignored one level up.
-#[test]
-fn the_two_hashes_build_different_trees() {
-    let _exclusive = exclusive();
-    let f = poly(12);
-    let raw: Vec<u64> = f.evals().iter().map(|v| *v.value()).collect();
-    let (_k, keccak_root) =
-        math_cuda::whir::commit_codeword(&raw, 2, 4, false, key::<KeccakWhir>())
-            .expect("device commit");
-    let (_b, b3_root) = math_cuda::whir::commit_codeword(&raw, 2, 4, false, key::<Blake3Whir>())
-        .expect("device commit");
-    assert_ne!(keccak_root, b3_root, "the two kernel families agreed");
-}
-
 /// ✓ The PROCESS-WIDE counter tracks the same passes — it is what the bench
 /// prints, so it needs a test of its own.
 ///
@@ -676,7 +653,7 @@ fn the_two_hashes_build_different_trees() {
 #[test]
 fn the_process_wide_counter_tracks_the_same_passes() {
     let _exclusive = exclusive();
-    let hash = key::<KeccakWhir>();
+    let hash = key::<Blake3Whir>();
 
     // ⛔ DELTAS, NOT ABSOLUTES. These counters are process-wide and not
     // resettable as a set, and the retention makes them diverge on purpose, so

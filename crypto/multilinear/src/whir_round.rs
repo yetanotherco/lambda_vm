@@ -977,7 +977,7 @@ mod tests {
     use crate::{
         mle::Mle,
         whir::{encode, fold_codeword_k, monomial_coefficients},
-        whir_hash::KeccakWhir,
+        whir_hash::Blake3Whir,
     };
 
     type FE = FieldElement<F>;
@@ -987,8 +987,8 @@ mod tests {
     }
 
     struct Fixture {
-        current: CodewordCommitment<F>,
-        next: CodewordCommitment<F>,
+        current: CodewordCommitment<F, Blake3Whir>,
+        next: CodewordCommitment<F, Blake3Whir>,
         domain: Domain<F>,
         alphas: Vec<FE>,
         config: RoundConfig,
@@ -1037,7 +1037,7 @@ mod tests {
 
     fn run(fx: &Fixture, proof: &RoundProof<F, F>) -> Result<(), Error> {
         let (current_root, next_root) = (fx.current.root(), fx.next.root());
-        verify::<F, F, F, _, KeccakWhir>(
+        verify::<F, F, F, _, Blake3Whir>(
             proof,
             commitments(fx, &current_root, &next_root),
             &fx.domain,
@@ -1175,7 +1175,7 @@ mod tests {
 
         let mut other = DefaultTranscript::<F>::new(b"a-different-statement");
         let (current_root, next_root) = (fx.current.root(), fx.next.root());
-        let result = verify::<F, F, F, _, KeccakWhir>(
+        let result = verify::<F, F, F, _, Blake3Whir>(
             &proof,
             commitments(&fx, &current_root, &next_root),
             &fx.domain,
@@ -1249,7 +1249,7 @@ mod tests {
 
     // ---------------------------------------------------------------- caps
 
-    type B = <KeccakWhir as WhirHash>::Backend<F>;
+    type B = <Blake3Whir as WhirHash>::Backend<F>;
 
     /// A round opened and checked under caps, both trees.
     fn run_capped(
@@ -1259,7 +1259,7 @@ mod tests {
         label: &[u8],
     ) -> Result<(), Error> {
         let (current_root, next_root) = (fx.current.root(), fx.next.root());
-        verify::<F, F, F, _, KeccakWhir>(
+        verify::<F, F, F, _, Blake3Whir>(
             proof,
             RoundCommitments {
                 current: TreeCheck::Owner {
@@ -1447,7 +1447,7 @@ mod tests {
                     folded_root, root,
                     "the raw fold must accept the short path, or the fixture tests nothing"
                 );
-                assert!(!crate::whir_commit::verify_opening::<F, KeccakWhir>(
+                assert!(!crate::whir_commit::verify_opening::<F, Blake3Whir>(
                     &root, depth, q0, &forged
                 ));
                 proof.current[0] = forged.clone();
@@ -1504,7 +1504,7 @@ mod tests {
             opening.proof = tree.get_proof_by_pos(leaf).unwrap();
         }
         let current_root = fx.current.root();
-        let verdict = verify::<F, F, F, _, KeccakWhir>(
+        let verdict = verify::<F, F, F, _, Blake3Whir>(
             &wide,
             commitments(&fx, &current_root, &tree.root),
             &fx.domain,

@@ -22,7 +22,7 @@ use multilinear::whir_chain::{
     CapPolicy, ChainConfig, ChainFormat, GrindBits, RoundOpenings, commit, prove, verify,
 };
 use multilinear::whir_commit::CodewordCommitment;
-use multilinear::whir_hash::{Blake3Whir, KeccakWhir, WhirHash};
+use multilinear::whir_hash::{Blake3Whir, WhirHash};
 
 type FE = FieldElement<F>;
 type EE = FieldElement<Ext>;
@@ -120,7 +120,6 @@ fn run<H: WhirHash>(cap: CapPolicy) {
 #[test]
 fn the_device_chain_proves_the_host_chains_bytes_under_the_cap() {
     for cap in [CapPolicy::Off, CapPolicy::Auto, CapPolicy::Fixed(5)] {
-        run::<KeccakWhir>(cap);
         run::<Blake3Whir>(cap);
     }
 }

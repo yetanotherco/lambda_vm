@@ -26,7 +26,7 @@ use multilinear::{
     whir::Domain,
     whir_chain::{ArgueFormat, ChainConfig, GkrLadder, GkrPack, GroupFold},
     whir_commit::{Commitment, TreeDrop},
-    whir_hash::{KeccakWhir, WhirHash},
+    whir_hash::{Blake3Whir, WhirHash},
 };
 
 use crate::constraints::builder::EmptyConstraints;
@@ -55,7 +55,7 @@ use super::phase_b_overlap_tests::config_for;
 pub(super) type FE = FieldElement<Fp>;
 pub(super) type EE = FieldElement<Ext>;
 pub(super) type Air = AirWithBuses<Fp, Ext, NullBoundaryConstraintBuilder, (), EmptyConstraints>;
-pub(super) type H = KeccakWhir;
+pub(super) type H = Blake3Whir;
 pub(super) type T = <H as WhirHash>::Sponge;
 
 /// `(x, y, x ⊕ y)` over two-bit `x, y`.

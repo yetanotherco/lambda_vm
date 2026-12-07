@@ -7,7 +7,7 @@
 //! is refused, as is a false answer the prover's own chain carries and a
 //! verifier that leaves them out.
 
-use crypto::fiat_shamir::{default_transcript::DefaultTranscript, is_transcript::IsTranscript};
+use crypto::fiat_shamir::is_transcript::IsTranscript;
 use math::{
     field::{
         element::FieldElement, extensions_goldilocks::Degree3GoldilocksExtensionField as Ext,
@@ -29,7 +29,7 @@ use crate::{
         WhirFolds,
     },
     whir_commit::{Commitment, LeafOrder},
-    whir_hash::{Blake3Whir, KeccakWhir, WhirHash},
+    whir_hash::{Blake3Whir, WhirHash},
 };
 
 type EE = FieldElement<Ext>;
@@ -254,10 +254,6 @@ where
     )
 }
 
-fn keccak() -> DefaultTranscript<Ext> {
-    DefaultTranscript::new(b"commit-ood")
-}
-
 fn b3() -> <Blake3Whir as WhirHash>::Sponge {
     let mut t = Blake3Whir::sponge();
     t.append_bytes(b"commit-ood");
@@ -365,7 +361,6 @@ where
 
 #[test]
 fn an_opening_carries_its_answers_and_refuses_them_altered_per_polynomial() {
-    every_way::<KeccakWhir, _>(Form::PerPoly, keccak);
     every_way::<Blake3Whir, _>(Form::PerPoly, b3);
 }
 
@@ -373,7 +368,6 @@ fn an_opening_carries_its_answers_and_refuses_them_altered_per_polynomial() {
 /// so one answer cannot pay for another's.
 #[test]
 fn an_opening_carries_its_answers_and_refuses_them_altered_per_run() {
-    every_way::<KeccakWhir, _>(Form::PerRun, keccak);
     every_way::<Blake3Whir, _>(Form::PerRun, b3);
 }
 
