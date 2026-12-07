@@ -249,3 +249,28 @@ pub fn evm_arith_signed_div(a: &[u64; 4], b: &[u64; 4]) -> Option<[u64; 4]> {
 pub fn evm_arith_signed_rem(a: &[u64; 4], b: &[u64; 4]) -> Option<[u64; 4]> {
     P.smod256_le(a, b)
 }
+
+// The JUMPDEST bitmap of GP2's code preparation (evm feature `lambda-jumpdest`):
+// one JUMPDEST-analysis call (ECALL -23), or `false` for the software walk when
+// the call does not take the buffers (`syscalls::jumpdest::jump_dests`).
+
+/// # Safety
+/// `bitmap` points to `size.div_ceil(64)` writable words and `bytecode` to
+/// `size` rounded up to eight readable bytes, apart from them (GP2's
+/// `analyze_with_syscall` checks both sizes before it calls).
+#[cfg(feature = "jumpdest")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guest_lambda_jump_dest(
+    bitmap: *mut u64,
+    bytecode: *const u8,
+    size: usize,
+) -> bool {
+    // SAFETY: the sizes and places the caller guarantees.
+    let (code, words) = unsafe {
+        (
+            core::slice::from_raw_parts(bytecode, size.next_multiple_of(8)),
+            core::slice::from_raw_parts_mut(bitmap, size.div_ceil(64)),
+        )
+    };
+    lambda_vm_syscalls::jumpdest::jump_dests(code, size, words)
+}

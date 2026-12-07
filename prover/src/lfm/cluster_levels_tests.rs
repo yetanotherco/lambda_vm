@@ -1940,6 +1940,48 @@ fn bn254_calls_in_two_ranges_verify() {
     );
 }
 
+/// ★ JUMPDEST calls in two ranges: test_jumpdest in windows of 4 cycles cut
+/// after 4 windows (its first two calls in the first range, the other two
+/// in the second) states a JUMPDEST table and a step table a range (each
+/// range's lanes look up its own step table), and its base verifies: the
+/// calls', the chains', the lookups' and the words' buses balance over the
+/// whole block, across the cut.
+#[test]
+fn jumpdest_calls_in_two_ranges_verify() {
+    use crate::call_tables::CallTable;
+    let elf = crate::test_utils::asm_elf_bytes("test_jumpdest");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+    let labels = LABEL_FAULT.with(|f| f.replace(Some(LabelFault::ByPlace)));
+    let proved = prove_range_reference(
+        &elf,
+        &[],
+        &opts,
+        &format,
+        &options(),
+        &[4],
+        Clock::default(),
+    );
+    LABEL_FAULT.with(|f| f.set(labels));
+    let (base, _, (map, _)) = proved.expect("the range reference proves what it built");
+    assert_eq!(
+        map.expect("two ranges, two leaves").partition.num_leaves(),
+        2
+    );
+    assert_eq!(
+        base.statement().call_tables,
+        &[
+            [CallTable::Jumpdest.id(), 2],
+            [CallTable::JumpdestStep.id(), 2]
+        ][..],
+        "a JUMPDEST table and a step table a range"
+    );
+    assert_eq!(
+        base_verdicts(&elf, &base, &format, &[VerifierChecks::ALL]),
+        [Ok(())]
+    );
+}
+
 /// A tamper of the two-range ECREC layout, proved over:
 /// refused by the full verifier, and accepted with the bus balance switched
 /// off, so that check is what refuses it (each group's local balance holds

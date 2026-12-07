@@ -128,6 +128,10 @@ pub enum PreprocessedRoute<'a> {
     /// ([`super::preprocessed::emit_local_bytes_preprocessed`]): BITWISE's form
     /// on its byte pair, with no third operand.
     LocalBytes,
+    /// JUMPDEST_STEP (`tables::jumpdest_step`): state, byte, next and hit over
+    /// the 14 index bits by closed form
+    /// ([`super::preprocessed::emit_jumpdest_step_preprocessed`]).
+    JumpdestStep,
 }
 
 /// Use the same `settled` count as the prepared opening. An independent count could skip a column
@@ -257,6 +261,22 @@ pub(crate) fn emit_preprocessed_leg_at(
                 crate::tables::local_bytes::NUM_PRECOMPUTED_COLS,
             );
             let values = super::preprocessed::emit_local_bytes_preprocessed(b, verdict.point);
+            for (value, &target) in values.iter().zip(&targets) {
+                b.assert_eq_ext(*value, verdict.column_values[target]);
+            }
+            return;
+        }
+        PreprocessedRoute::JumpdestStep => {
+            assert_eq!(
+                plan.settled, 0,
+                "JUMPDEST_STEP's columns are covered by the closed form, not by an opening"
+            );
+            let targets = preprocessed_targets(
+                slot_of,
+                shape.kinds,
+                crate::tables::jumpdest_step::NUM_PRECOMPUTED_COLS,
+            );
+            let values = super::preprocessed::emit_jumpdest_step_preprocessed(b, verdict.point);
             for (value, &target) in values.iter().zip(&targets) {
                 b.assert_eq_ext(*value, verdict.column_values[target]);
             }

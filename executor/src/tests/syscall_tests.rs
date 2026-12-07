@@ -22,7 +22,7 @@ fn raw_round_trips_through_try_from() {
 #[test]
 fn the_a7_numbers_are_the_documented_abi() {
     use SyscallNumbers::*;
-    let abi: [(SyscallNumbers, i64); 17] = [
+    let abi: [(SyscallNumbers, i64); 18] = [
         (Print, 1),
         (Panic, 2),
         (Commit, 64),
@@ -38,6 +38,7 @@ fn the_a7_numbers_are_the_documented_abi() {
         (Fp2Bls381, -20),
         (Fp254, -21),
         (Fp2Bn254, -22),
+        (Jumpdest, -23),
         (DmaMemcpy, -30),
         (DmaMemset, -31),
     ];
@@ -121,6 +122,58 @@ fn the_guests_keccak256_rule_implies_the_executors() {
                     if len % 136 == 0 && out == high * TOP + 0x1000 {
                         assert_eq!(guest(ptr, len, out), vm(ptr, len, out), "{ptr:#x}+{len}");
                     }
+                }
+            }
+        }
+    }
+    assert!(taken > 0 && refused > 0, "{taken} taken, {refused} refused");
+}
+
+/// The guest's JUMPDEST binding (`syscalls::jumpdest`) holds the executor's
+/// constants (the call's number, the length cap, the run's row budget) and
+/// its operand rule is the executor's: swept over bitmap and code pointers
+/// near a `2^32` boundary (at low and high address words), misaligned by one,
+/// and lengths around the word, the row and the cap, the two agree on every
+/// call. So the guest never makes a call the executor refuses, and never
+/// walks in software a code the call takes.
+///
+/// Mutation: either side's cap, budget or rule moved, and a case differs.
+#[test]
+fn the_guests_jumpdest_rule_is_the_executors() {
+    use crate::jumpdest as vm;
+    use lambda_vm_syscalls::jumpdest as guest;
+    assert_eq!(
+        guest::JUMPDEST_SYSCALL_NUMBER as u64,
+        vm::JUMPDEST_SYSCALL_NUMBER
+    );
+    assert_eq!(guest::MAX_CODE_BYTES as u64, vm::MAX_CODE_BYTES);
+    assert_eq!(guest::MAX_ROWS as u64, vm::MAX_ROWS);
+    const TOP: u64 = 1 << 32;
+    let (mut taken, mut refused) = (0u32, 0u32);
+    for high in [0u64, 1, 0xFFFF_FFFE] {
+        for len in [
+            0u64,
+            1,
+            8,
+            9,
+            63,
+            64,
+            65,
+            1000,
+            vm::MAX_CODE_BYTES,
+            vm::MAX_CODE_BYTES + 1,
+        ] {
+            for gap in [0u64, 8, 16, 72, 1 << 20] {
+                for skew in [0u64, 1] {
+                    let at = |words: u64| high * TOP + (TOP - 8 * words - gap + skew) % TOP;
+                    let (bitmap, code) = (at(vm::bitmap_words(len)), at(vm::source_words(len)));
+                    let ok = guest::operands_ok(bitmap, code, len);
+                    assert_eq!(
+                        ok,
+                        vm::operands_ok(bitmap, code, len).is_ok(),
+                        "{bitmap:#x} {code:#x} {len}"
+                    );
+                    if ok { taken += 1 } else { refused += 1 }
                 }
             }
         }

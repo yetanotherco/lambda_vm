@@ -2148,6 +2148,8 @@ enum Route {
     Timestamp,
     /// A LOCAL_BYTES table's four columns, by their closed form.
     LocalBytes,
+    /// A JUMPDEST_STEP table's four columns, by their closed form.
+    JumpdestStep,
 }
 
 impl Route {
@@ -2161,6 +2163,7 @@ impl Route {
             Route::Prepared { settled, .. } => *settled,
             Route::Timestamp => crate::tables::cpu::NUM_PRECOMPUTED_COLS,
             Route::LocalBytes => crate::tables::local_bytes::NUM_PRECOMPUTED_COLS,
+            Route::JumpdestStep => crate::tables::jumpdest_step::NUM_PRECOMPUTED_COLS,
         }
     }
 
@@ -2240,6 +2243,14 @@ fn page_table_columns(
 
 /// The SHA-256 constant table's name in a block: its kind's only table.
 const SHA256_K_NAME: &str = "SHA256_K[0]";
+
+/// Whether `name` is a JUMPDEST_STEP table's: `JUMPDEST_STEP[i]`.
+fn is_jumpdest_step(name: &str) -> bool {
+    name.strip_prefix(crate::tables::jumpdest_step::NAME)
+        .and_then(|rest| rest.strip_prefix('['))
+        .and_then(|rest| rest.strip_suffix(']'))
+        .is_some_and(|index| index.parse::<usize>().is_ok())
+}
 
 /// Table `table`'s route ([`route_for`]), held to the AIR
 /// ([`check_route_columns`]): the route checks exactly as many preprocessed
@@ -2358,6 +2369,10 @@ fn route_for(
         // SHA-256's round constants: one table a block at most (its cap), so
         // its only name is the first.
         SHA256_K_NAME => Ok(Route::ConstMle(columns)),
+        // The JUMPDEST walk's step table: one a range that makes calls, each
+        // `JUMPDEST_STEP[i]`, every one the same four verifier columns, by
+        // their closed form (`2^14` rows is past the folded route's cap).
+        name if is_jumpdest_step(name) => Ok(Route::JumpdestStep),
         DECODE_NAME => Err("DECODE is not prepared".to_string()),
         other => Err(format!(
             "table {table} ({other}) carries {} preprocessed columns and no route covers them",
@@ -2400,6 +2415,10 @@ fn preprocessed_plan<'a>(
         Route::Timestamp => PreprocessedPlan {
             settled: 0,
             route: PreprocessedRoute::Timestamp { num_vars },
+        },
+        Route::JumpdestStep => PreprocessedPlan {
+            settled: 0,
+            route: PreprocessedRoute::JumpdestStep,
         },
         Route::LocalBytes => PreprocessedPlan {
             settled: 0,
@@ -3087,6 +3106,21 @@ fn emit_leaf_group(
             "group {g}: BITWISE at 2^{} rows — its table is 2^{}",
             shape.num_vars,
             crate::tables::bitwise::NUM_VARS
+        ));
+    }
+    if let Some(shape) = routes
+        .iter()
+        .zip(&shapes)
+        .find(|(route, shape)| {
+            matches!(route, Route::JumpdestStep)
+                && shape.num_vars != super::preprocessed::JUMPDEST_STEP_VARS
+        })
+        .map(|(_, shape)| shape)
+    {
+        return Err(format!(
+            "group {g}: JUMPDEST_STEP at 2^{} rows — its table is 2^{}",
+            shape.num_vars,
+            super::preprocessed::JUMPDEST_STEP_VARS
         ));
     }
     if let Some(shape) = routes

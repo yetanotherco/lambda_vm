@@ -3214,8 +3214,9 @@ fn base_verdict(
 /// ★ Box tier, at the test posture: the word chips at the default format,
 /// through the default entry, each in a process of its own
 /// ([`child`]):
-/// - `test_keccak256` (KECCAK_W, KECCAK_RND and its LOCAL_BYTES) and
-///   `test_ecrec` (ECREC_W and ECDAS) proved by
+/// - `test_keccak256` (KECCAK_W, KECCAK_RND and its LOCAL_BYTES),
+///   `test_ecrec` (ECREC_W and ECDAS) and `test_jumpdest` (JUMPDEST and its
+///   step table, the leaf's closed-form route) proved by
 ///   [`super::levels::prove_blake3_block_compression`] and their CLI files
 ///   accepted; level 1's program, as the default verifier derives it,
 ///   executes over each honest base; one value of the chip's table in the base
@@ -3263,6 +3264,7 @@ fn the_word_chips_in_their_own_process() {
             for (guest, chip) in [
                 ("test_keccak256", crate::tables::keccak_w::NAME),
                 ("test_ecrec", crate::tables::ecrec_w::NAME),
+                ("test_jumpdest", crate::tables::jumpdest_step::NAME),
             ] {
                 let elf = crate::test_utils::asm_elf_bytes(guest);
                 let level = ProofCompression::DEFAULT;

@@ -450,6 +450,17 @@ pub enum BusId {
     /// `i`'s multiplicity, sent once for its top bit and by each double that
     /// an add follows. Its own domain, apart from secp256k1's [`BusId::Bit`].
     BnBit = 54,
+
+    // =========================================================================
+    // JUMPDEST analysis (`tables::jumpdest`, `tables::jumpdest_step`)
+    // =========================================================================
+    /// A call's row chain: `(T, S_lo, S_hi, D_lo, D_hi, R, state)`, sent by a
+    /// row that is not its call's last and received by the next row as its
+    /// own code address, bitmap address, bytes left less one and PUSH state.
+    JumpDestNext = 55,
+    /// The byte walk's lookups: `(state, byte, next, hit)`, sent by every
+    /// JUMPDEST lane and received by JUMPDEST_STEP's fixed rows.
+    JumpDestStep = 56,
 }
 
 impl BusId {
@@ -495,6 +506,8 @@ impl BusId {
             BusId::ShaK => "ShaK",
             BusId::BnChain => "BnChain",
             BusId::BnBit => "BnBit",
+            BusId::JumpDestNext => "JumpDestNext",
+            BusId::JumpDestStep => "JumpDestStep",
         }
     }
 }
@@ -543,6 +556,8 @@ impl TryFrom<u64> for BusId {
             50 => Ok(BusId::ShaK),
             53 => Ok(BusId::BnChain),
             54 => Ok(BusId::BnBit),
+            55 => Ok(BusId::JumpDestNext),
+            56 => Ok(BusId::JumpDestStep),
             other => Err(other),
         }
     }

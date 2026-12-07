@@ -11,7 +11,7 @@ use crate::vm::flat_memory::{FlatLayout, FlatMemory};
 use crate::vm::history::NO_ACCESS;
 use crate::vm::instruction::execution::{
     BN254_SYSCALL_NUMBER, DMA_MEMCPY_SYSCALL_NUMBER, DMA_MEMSET_SYSCALL_NUMBER,
-    ECREC_SYSCALL_NUMBER, KECCAK256_SYSCALL_NUMBER,
+    ECREC_SYSCALL_NUMBER, JUMPDEST_SYSCALL_NUMBER, KECCAK256_SYSCALL_NUMBER,
 };
 use crate::vm::logs::Log;
 use crate::vm::memory::{GuestMemory, Memory, MemoryError};
@@ -81,7 +81,7 @@ fn value() -> impl Strategy<Value = u64> {
 }
 
 /// Every syscall number the executor knows, and some it does not.
-const SYSCALLS: [u64; 17] = [
+const SYSCALLS: [u64; 18] = [
     1,
     2,
     64,
@@ -98,6 +98,7 @@ const SYSCALLS: [u64; 17] = [
     DMA_MEMSET_SYSCALL_NUMBER,
     u64::MAX - 31,
     BN254_SYSCALL_NUMBER,
+    JUMPDEST_SYSCALL_NUMBER,
     0,
     77,
     u64::MAX - 40,
@@ -195,7 +196,7 @@ fn reg() -> impl Strategy<Value = u32> {
 /// The ecalls a random program makes, by number: every one whose operands
 /// cannot ask the host for a buffer of an arbitrary length (print, panic and
 /// Keccak-256 can: `ecalls_run_alike` bounds their lengths).
-const RANDOM_ECALLS: [i32; 11] = [64, 93, -2, -3, -4, -11, -12, -17, -30, -31, -32];
+const RANDOM_ECALLS: [i32; 12] = [64, 93, -2, -3, -4, -11, -12, -17, -23, -30, -31, -32];
 
 /// Any instruction word the decoder accepts, its fields at their edges; an
 /// ecall comes with the `addi a7, x0, n` that picks it.
@@ -680,6 +681,126 @@ fn the_bn254_budget_stops_every_fast_loop_alike() {
                 let why = stop.0.as_ref().expect_err("the fourth call is refused");
                 assert!(
                     why.contains("OverBudget { calls: 4, steps: 12"),
+                    "{name}: {why}"
+                );
+                assert_eq!(*value, 0, "{name}: the refused call wrote nothing");
+            }
+        }
+    }
+}
+
+/// Three JUMPDEST calls of 65 bytes (two rows each, six in all), each
+/// bitmap to its own place: the program and the last bitmap's address.
+fn three_jumpdest_calls() -> (Elf, u64) {
+    // The code (65 JUMPDESTs) at 0, three bitmaps of two words from 0x60.
+    let mut extra = vec![0x5bu8; 0x48];
+    extra.extend([0u8; 0x30]);
+    let prologue: Vec<u64> = (1..32).map(|r| if r == 1 { 1 } else { r }).collect();
+    let calls = 3;
+    let extra_base = DATA_BASE + 8 * (prologue.len() + 4 * calls) as u64;
+    let mut regs = prologue;
+    let mut body = Vec::new();
+    for n in 0..calls {
+        let at = 31 + 4 * n as u64;
+        for (j, rd) in [10u32, 11, 12, 17].into_iter().enumerate() {
+            body.push(ld_data(rd, at + j as u64));
+        }
+        body.push(0x73);
+        regs.extend([
+            extra_base + 0x48 + 0x10 * n as u64,
+            extra_base,
+            65,
+            JUMPDEST_SYSCALL_NUMBER,
+        ]);
+    }
+    let elf = program(0x1000, &regs, &extra, &body);
+    (elf, extra_base + 0x48 + 0x10 * (calls as u64 - 1))
+}
+
+/// ★ The run's JUMPDEST budget on every engine loop alike: the reference,
+/// the fast engine's plain loop, its word history and lean stream (the
+/// prover's run) and the translated engine's state-only run (the cluster's
+/// count pass). Three calls of two rows run to the end under a cap of six
+/// rows; under five, the third is refused by name before it writes, every
+/// loop at the same cycle.
+#[test]
+fn the_jumpdest_budget_stops_every_loop_alike() {
+    let (elf, last) = three_jumpdest_calls();
+    type Stop = (Result<(), String>, u64);
+    let runs = |cap: u64| -> Vec<(&'static str, Stop, u64)> {
+        let fresh = || {
+            let mut f = FastExecutor::new(&elf, vec![]).expect("the fast engine");
+            f.set_jumpdest_cap(cap);
+            f
+        };
+        let stop = |f: &FastExecutor, r: Result<(), ExecutorError>| -> (Stop, u64) {
+            let result = GuestMemory::load_doubleword(f.memory(), last).unwrap();
+            ((r.map_err(|e| error(&e)), f.cycles()), result)
+        };
+        let mut out = Vec::new();
+        let mut reference = Executor::new(&elf, vec![]).expect("the executor");
+        reference.set_jumpdest_cap(cap);
+        let r = (|| {
+            while reference.resume_with_limit(1 << 10)?.is_some() {}
+            Ok(())
+        })();
+        let value = reference.memory().load_doubleword(last).unwrap();
+        // The reference counts no cycles; its stop is compared by its error.
+        out.push(("reference", (r.map_err(|e| error(&e)), 0), value));
+        let mut plain = fresh();
+        let r = (|| {
+            while plain.resume_with_limit(1 << 10)?.is_some() {}
+            Ok(())
+        })();
+        let (s, v) = stop(&plain, r);
+        out.push(("plain", s, v));
+        let mut words = fresh();
+        words.enable_word_history().unwrap();
+        let r = (|| {
+            while words.resume_word_history(1 << 10)?.is_some() {}
+            Ok(())
+        })();
+        let (s, v) = stop(&words, r);
+        out.push(("word history", s, v));
+        let mut lean = fresh();
+        lean.enable_word_history().unwrap();
+        lean.enable_lean_stream().unwrap();
+        let r = (|| {
+            while lean.resume_word_lean(1 << 10)?.is_some() {}
+            Ok(())
+        })();
+        let (s, v) = stop(&lean, r);
+        out.push(("lean", s, v));
+        let mut translated = FastExecutor::new_translated_plain(&elf, vec![]).unwrap();
+        translated.set_jumpdest_cap(cap);
+        let r = (|| {
+            while translated.pc() != 0 {
+                translated.advance_state(1 << 10)?;
+            }
+            Ok(())
+        })();
+        let (s, v) = stop(&translated, r);
+        out.push(("translated", s, v));
+        out
+    };
+    for cap in [6, 5] {
+        let runs = runs(cap);
+        let (_, first, _) = &runs[1];
+        for (name, (result, cycles), value) in &runs {
+            assert_eq!(result, &first.0, "cap {cap}: {name} against the plain loop");
+            if *name != "reference" {
+                assert_eq!(
+                    *cycles, first.1,
+                    "cap {cap}: {name} stops at the plain loop's cycle"
+                );
+            }
+            if cap == 6 {
+                assert_eq!(result, &Ok(()), "{name} at the cap");
+                assert_eq!(*value, u64::MAX, "{name} at the cap");
+            } else {
+                let why = result.as_ref().expect_err("the third call is refused");
+                assert!(
+                    why.contains("OverBudget { rows: 6, max_rows: 5 }"),
                     "{name}: {why}"
                 );
                 assert_eq!(*value, 0, "{name}: the refused call wrote nothing");

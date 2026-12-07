@@ -207,3 +207,18 @@ fn the_bn254_call_programs_lower_and_match_folders() {
         check_air_device(&*air, air.name());
     }
 }
+
+/// The JUMPDEST call's table (its 139 degree-2 constraints and 84
+/// interactions, the chain's two at `A − F` and `A − E`) and its fixed step
+/// table: their programs lower and match their folders.
+#[test]
+fn the_jumpdest_programs_lower_and_match_folders() {
+    use crate::call_tables::{CallTable, call_table_air};
+    let opts = GoldilocksCubicProofOptions::with_blowup(2)
+        .map(crate::security_posture::stark_options)
+        .expect("blowup=2 valid");
+    for kind in [CallTable::Jumpdest, CallTable::JumpdestStep] {
+        let air = call_table_air(kind, 0, &opts).expect("JUMPDEST AIR");
+        check_air_device(&*air, air.name());
+    }
+}

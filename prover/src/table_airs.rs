@@ -578,6 +578,20 @@ pub fn create_bn254_air(
     )
 }
 
+/// The JUMPDEST-analysis call's table (`tables::jumpdest`).
+pub fn create_jumpdest_air(
+    proof_options: &ProofOptions,
+) -> ConcreteVmAir<crate::tables::jumpdest::JumpdestConstraints> {
+    build_air(
+        crate::tables::jumpdest::cols::NUM_COLUMNS,
+        crate::tables::jumpdest::bus_interactions(),
+        proof_options,
+        1,
+        crate::tables::jumpdest::JumpdestConstraints,
+        crate::tables::jumpdest::NAME,
+    )
+}
+
 /// Its step table, ECDAS_BN254 (`tables::bn254_steps`).
 pub fn create_bn254_steps_air(
     proof_options: &ProofOptions,

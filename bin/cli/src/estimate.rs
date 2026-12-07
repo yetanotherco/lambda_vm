@@ -65,6 +65,7 @@ fn precompile(name: &str) -> Option<&'static str> {
         "FP254" => Some("FP254"),
         "FP2_254" => Some("FP2_254"),
         "BN254" | "ECDAS_BN254" => Some("BN254_MUL"),
+        "JUMPDEST" | "JUMPDEST_STEP" => Some("JUMPDEST"),
         _ => None,
     }
 }
@@ -137,6 +138,7 @@ fn score(layout: &EstimateLayout) -> Cost {
             SyscallNumbers::Fp254 => ("FP254", BASE_FIELD_POINTS),
             SyscallNumbers::Fp2Bn254 => ("FP2_254", EXTENSION_FIELD_POINTS),
             SyscallNumbers::Bn254 => ("BN254_MUL", BN254_MUL_POINTS),
+            SyscallNumbers::Jumpdest => ("JUMPDEST", 0.0),
             _ => continue,
         };
         let execute = calls as f64 * per_call;

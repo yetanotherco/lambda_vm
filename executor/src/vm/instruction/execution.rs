@@ -101,6 +101,9 @@ syscall_numbers! {
     Fp254 = 109 => FP254_SYSCALL_NUMBER,
     /// The FP2_254 call in BN254's quadratic extension.
     Fp2Bn254 = 110 => FP2_254_SYSCALL_NUMBER,
+    /// The JUMPDEST bitmap of an EVM code, proven by the JUMPDEST table and
+    /// its fixed step table (`crate::jumpdest`).
+    Jumpdest = 111 => JUMPDEST_SYSCALL_NUMBER,
 }
 
 pub use crate::arith::{
@@ -124,6 +127,7 @@ pub use crate::bn254::BN254_SYSCALL_NUMBER;
 pub use crate::fp381::{
     FP2_254_SYSCALL_NUMBER, FP2_381_SYSCALL_NUMBER, FP254_SYSCALL_NUMBER, FP381_SYSCALL_NUMBER,
 };
+pub use crate::jumpdest::JUMPDEST_SYSCALL_NUMBER;
 
 /// Syscall number for Keccak-256 of a guest buffer (`u64::MAX - 4`, ECALL `-5`,
 /// in the hash group `-1 ..= -10`).
@@ -331,6 +335,8 @@ pub enum Accelerator {
     /// A bn254 G1 scalar multiplication: one BN254 row a call and its
     /// ECDAS_BN254 step rows.
     Bn254,
+    /// A code's JUMPDEST bitmap: one JUMPDEST row a 64 code bytes.
+    Jumpdest,
 }
 
 impl SyscallNumbers {
@@ -348,6 +354,7 @@ impl SyscallNumbers {
             SyscallNumbers::Arith256Wide => Some(Accelerator::Arith256Wide),
             SyscallNumbers::Arith256Div => Some(Accelerator::Arith256Div),
             SyscallNumbers::Bn254 => Some(Accelerator::Bn254),
+            SyscallNumbers::Jumpdest => Some(Accelerator::Jumpdest),
             SyscallNumbers::Fp381 => Some(Accelerator::Fp381),
             SyscallNumbers::Fp254 => Some(Accelerator::Fp254),
             SyscallNumbers::Fp2Bls381 => Some(Accelerator::Fp2Bls381),
@@ -889,6 +896,17 @@ impl Instruction {
                         )
                         .map_err(ExecutionError::Bn254)?;
                     }
+                    SyscallNumbers::Jumpdest => {
+                        // JUMPDEST(-23): x10 = the bitmap's address, x11 = code
+                        // byte 0's, x12 = the code's length; see `crate::jumpdest`.
+                        crate::jumpdest::run_call(
+                            memory,
+                            registers.read(10)?,
+                            registers.read(11)?,
+                            registers.read(12)?,
+                        )
+                        .map_err(ExecutionError::Jumpdest)?;
+                    }
                     SyscallNumbers::Fp381
                     | SyscallNumbers::Fp2Bls381
                     | SyscallNumbers::Fp254
@@ -1058,6 +1076,8 @@ pub fn ecall_log(pc: u64, regs: &[u64; 32]) -> Option<(Log, Option<u64>)> {
         | SyscallNumbers::Fp254
         | SyscallNumbers::Fp2Bn254 => (r(11), r(12), None),
         SyscallNumbers::Sha256 => (r(10), r(11), None),
+        // The call's rows (bitmap words) and its byte count, for the counters.
+        SyscallNumbers::Jumpdest => (crate::jumpdest::bitmap_words(r(12)), r(12), None),
         SyscallNumbers::DmaMemcpy | SyscallNumbers::DmaMemset => {
             let n = r(12);
             if n > DMA_MEMCPY_MAX_BYTES {
@@ -1253,6 +1273,8 @@ pub enum ExecutionError {
     FieldCall(crate::fp381::FieldRefusal),
     #[error("{0}")]
     Bn254(crate::bn254::Bn254Refusal),
+    #[error("{0}")]
+    Jumpdest(crate::jumpdest::JumpdestRefusal),
 }
 
 // =============================================================================

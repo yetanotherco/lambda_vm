@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 
 use crate::bn254::{BN254_SYSCALL_NUMBER, POINT_BYTES, SCALAR_BYTES};
 use crate::fp381::Field;
+use crate::jumpdest::{JUMPDEST_SYSCALL_NUMBER, bitmap_words, source_words};
 
 use super::{
     flat_memory::{FlatLayout, Region},
@@ -1030,7 +1031,8 @@ fn ecall_registers(cells: &mut RegisterCells, log: &Log, ts: u64, before: &mut V
         }
         n if n == DMA_MEMCPY_SYSCALL_NUMBER
             || n == DMA_MEMSET_SYSCALL_NUMBER
-            || n == KECCAK256_SYSCALL_NUMBER =>
+            || n == KECCAK256_SYSCALL_NUMBER
+            || n == JUMPDEST_SYSCALL_NUMBER =>
         {
             for reg in [10, 11, 12] {
                 keep(cells, before, reg, ts);
@@ -1123,6 +1125,14 @@ pub fn ecall_accesses(
             }
             for i in 0..4u64 {
                 access(state.wrapping_add(8 * i), 8, Some(ts + 1));
+            }
+        }
+        n if n == JUMPDEST_SYSCALL_NUMBER => {
+            // The code's whole words at T, the bitmap's at T + 1.
+            let (bitmap, code, len) = (r(10), r(11), r(12));
+            if crate::jumpdest::operands_ok(bitmap, code, len).is_ok() {
+                access(code, 8 * source_words(len), Some(ts));
+                access(bitmap, 8 * bitmap_words(len), Some(ts + 1));
             }
         }
         n if n == BN254_SYSCALL_NUMBER => {

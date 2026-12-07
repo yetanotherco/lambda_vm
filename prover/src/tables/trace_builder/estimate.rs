@@ -141,6 +141,8 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
     let mut bn254 = [0usize; 2];
     let (mut register_rows, mut cpu32_rows, mut shift_rows) = (0, 0, 0);
     let (mut keccak, mut ecrec, mut ecdas, mut sha256) = (0, 0, 0, 0);
+    // The JUMPDEST analyses' rows.
+    let mut jumpdest = 0usize;
 
     // Execution and counting are independent once a batch of execution logs
     // exists. Bound the queue so even large guests keep only a few batches.
@@ -204,6 +206,12 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
             ecrec += walk.ecrec_ops.len();
             ecdas += walk.ecdas_ops.len();
             sha256 += walk.word_rows.sha256.len();
+            jumpdest += walk
+                .word_rows
+                .jumpdest
+                .iter()
+                .map(super::super::jumpdest::JumpdestOperation::rows)
+                .sum::<usize>();
             for (total, n) in word_rows.iter_mut().zip(walk.word_access_counts) {
                 *total += n;
             }
@@ -390,6 +398,18 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
         bn254[0],
         1,
         crate::call_tables::BN254_CALL_ROWS,
+    );
+    call_table(
+        CallTable::Jumpdest,
+        jumpdest,
+        1,
+        crate::call_tables::JUMPDEST_ROWS,
+    );
+    call_table(
+        CallTable::JumpdestStep,
+        usize::from(jumpdest > 0),
+        super::super::jumpdest_step::NUM_ROWS,
+        1,
     );
     call_counts.sort_unstable_by_key(|&(kind, _)| kind);
 

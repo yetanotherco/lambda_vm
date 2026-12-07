@@ -49,6 +49,8 @@ mod ecrec_w_tests;
 pub mod eq;
 pub mod fp381;
 pub mod halt;
+pub mod jumpdest;
+pub mod jumpdest_step;
 pub mod keccak;
 pub mod keccak_rc;
 pub mod keccak_rnd;

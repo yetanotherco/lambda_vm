@@ -139,7 +139,8 @@ stdout carries the public output and the requested numbers; the run's progress l
 
 The word memory format supports halt, `memcpy`, `memmove`, `memset`, commit, `keccak256`,
 ECREC, SHA-256 compression, MULMOD, MODEXP, the BLS12-381 and BN254 base and
-extension field calls, and the bn254 G1 scalar multiplication. The executor refuses any
+extension field calls, the bn254 G1 scalar multiplication and the JUMPDEST analysis of an
+EVM code. The executor refuses any
 other syscall number as unknown.
 
 The block commands and the cluster runner install the production settings in

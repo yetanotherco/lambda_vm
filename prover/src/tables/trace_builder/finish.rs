@@ -7,11 +7,11 @@ use super::super::{arith256, arith256_div, arith256_wide};
 use super::arith_calls::ArithmeticRows;
 use super::*;
 use crate::call_tables::{
-    ARITHMETIC_ROWS_PER_TABLE, BN254_CALL_ROWS, CallTable, FIELD_CALL_MAX_ROWS,
+    ARITHMETIC_ROWS_PER_TABLE, BN254_CALL_ROWS, CallTable, FIELD_CALL_MAX_ROWS, JUMPDEST_ROWS,
 };
 use crate::tables::fp381::{self, Fp381Operation};
 use crate::tables::trace_hash::with_seed;
-use crate::tables::{bn254, bn254_steps};
+use crate::tables::{bn254, bn254_steps, jumpdest, jumpdest_step};
 use executor::fp381::Field;
 
 /// What a statement reads off a build before any of its tables exists.
@@ -218,6 +218,8 @@ struct P4Lists<'s> {
     field_calls: [&'s [Fp381Operation]; Field::ALL.len()],
     /// The bn254 multiplications ([`super::WordRows::bn254`]).
     bn254: &'s [bn254::Bn254Operation],
+    /// The JUMPDEST analyses ([`super::WordRows::jumpdest`]).
+    jumpdest: &'s [jumpdest::JumpdestOperation],
     max_rows: &'s crate::tables::MaxRowsConfig,
     num_padding_rows: usize,
     /// The byte checks SHIFT's and KECCAK_RND's padding rows send
@@ -305,6 +307,7 @@ fn count_bitwise(
         arithmetic,
         field_calls,
         bn254,
+        jumpdest,
         max_rows,
         num_padding_rows,
         padding_byte_checks,
@@ -556,6 +559,12 @@ fn count_bitwise(
                 }
             }
         }));
+    }
+    // The JUMPDEST rows' lookups (five `IS_HALF` a row: the bytes left and
+    // the four address limbs), a collector a block of calls.
+    starts.push((jumpdest::NAME, collectors.len()));
+    for slice in jumpdest.chunks(1024) {
+        collectors.push(Box::new(move |h| h.add_ops(&jumpdest::bitwise_ops(slice))));
     }
     // The per-row lookups (`types::MU_MAX`): the μ bound every row of a
     // deduplicating table sends, padding rows included, and the byte checks
@@ -828,6 +837,7 @@ struct P4Shared {
     arithmetic: std::sync::Arc<ArithmeticRows>,
     field_calls: [std::sync::Arc<Vec<Fp381Operation>>; Field::ALL.len()],
     bn254: std::sync::Arc<Vec<bn254::Bn254Operation>>,
+    jumpdest: std::sync::Arc<Vec<jumpdest::JumpdestOperation>>,
 }
 
 impl P4Shared {
@@ -856,6 +866,7 @@ impl P4Shared {
             arithmetic: &self.arithmetic,
             field_calls: self.field_calls.each_ref().map(|ops| ops.as_slice()),
             bn254: &self.bn254,
+            jumpdest: &self.jumpdest,
             max_rows,
             num_padding_rows,
             padding_byte_checks,
@@ -1168,6 +1179,7 @@ impl<'a> FinishPlan<'a> {
                 arithmetic: &word_rows.arithmetic,
                 field_calls: word_rows.field_calls.each_ref().map(Vec::as_slice),
                 bn254: &word_rows.bn254,
+                jumpdest: &word_rows.jumpdest,
                 max_rows,
                 num_padding_rows,
                 padding_byte_checks: padding_byte_checks(
@@ -1364,6 +1376,16 @@ impl<'a> FinishPlan<'a> {
                 CallTable::Bn254,
                 word_rows.bn254.len().div_ceil(BN254_CALL_ROWS),
             ),
+        ]);
+        // And the JUMPDEST analyses': their rows cut at theirs, one step
+        // table when there is a call.
+        let jumpdest_rows = jumpdest::row_starts(&word_rows.jumpdest)
+            .last()
+            .copied()
+            .unwrap_or(0);
+        tables.extend([
+            (CallTable::Jumpdest, jumpdest_rows.div_ceil(JUMPDEST_ROWS)),
+            (CallTable::JumpdestStep, usize::from(jumpdest_rows > 0)),
         ]);
         tables.sort_by_key(|&(kind, _)| kind);
         let call_counts = crate::call_tables::stated_pairs(&tables);
@@ -1585,6 +1607,7 @@ impl<'a> FinishPlan<'a> {
                     arithmetic: &word_rows.arithmetic,
                     field_calls: word_rows.field_calls.each_ref().map(Vec::as_slice),
                     bn254: &word_rows.bn254,
+                    jumpdest: &word_rows.jumpdest,
                     max_rows,
                     num_padding_rows,
                     padding_byte_checks: padding_byte_checks(
@@ -2080,6 +2103,12 @@ impl<'a> FinishPlan<'a> {
             pack,
             form,
         )?);
+        // The JUMPDEST analyses', their step table from their lanes.
+        call_tables.extend(super::jumpdest_call_tables(
+            &word_rows.jumpdest,
+            pack,
+            form,
+        )?);
         call_tables.sort_by_key(|(kind, _)| *kind);
         let traces = Traces {
             cpus,
@@ -2342,7 +2371,7 @@ pub(crate) struct Emitted {
 /// The rest's families in AIR order (`VmAirs::air_refs`), each with its
 /// columns at eight bytes a cell: what a family's first table is estimated
 /// at, before one of them has been built.
-const FAMILIES: [(&str, usize); 37 + Field::ALL.len()] = [
+const FAMILIES: [(&str, usize); 39 + Field::ALL.len()] = [
     ("BITWISE", bitwise::cols::NUM_COLUMNS),
     ("DECODE", decode::cols::NUM_COLUMNS),
     ("KECCAK_RC", keccak_rc::cols::NUM_COLUMNS),
@@ -2398,6 +2427,8 @@ const FAMILIES: [(&str, usize); 37 + Field::ALL.len()] = [
         fp381::name(Field::Fp2Bn254),
         fp381::Layout::of(Field::Fp2Bn254).num_columns(),
     ),
+    (jumpdest::NAME, jumpdest::cols::NUM_COLUMNS),
+    (jumpdest_step::NAME, jumpdest_step::WIDTH),
 ];
 
 /// Which of the finish's tables are written straight into their packed form
@@ -2814,6 +2845,7 @@ impl<'a> FinishPlan<'a> {
             arithmetic: Arc::new(std::mem::take(&mut word_rows.arithmetic)),
             field_calls: std::mem::take(&mut word_rows.field_calls).map(Arc::new),
             bn254: Arc::new(std::mem::take(&mut word_rows.bn254)),
+            jumpdest: Arc::new(std::mem::take(&mut word_rows.jumpdest)),
         };
 
         // BITWISE, DECODE, KECCAK_RC, REGISTER, HALT. Counted beside the rest's
@@ -3204,6 +3236,7 @@ impl<'a> FinishPlan<'a> {
                 arithmetic: _,
                 field_calls: _,
                 bn254: _,
+                jumpdest: _,
             } = word_rows;
             units.extend(vec_units(
                 family("MEM_LOAD8"),
@@ -3419,6 +3452,45 @@ impl<'a> FinishPlan<'a> {
                     })
                 },
             )?);
+        }
+        // Then the JUMPDEST analyses' rows, each job one cut, and their one
+        // step table from every lane's lookup.
+        let ops = &shared.jumpdest;
+        let starts = Arc::new(jumpdest::row_starts(ops));
+        units.extend(chunked_units(
+            family(jumpdest::NAME),
+            starts.last().copied().unwrap_or(0),
+            JUMPDEST_ROWS,
+            0,
+            false,
+            true,
+            |start, end| {
+                let (ops, starts) = (Arc::clone(ops), Arc::clone(&starts));
+                Box::new(move || {
+                    jumpdest::try_generate_as(
+                        &ops,
+                        &starts,
+                        (start, end),
+                        rows_of(end - start),
+                        form,
+                    )
+                    .map(|table| packed_if(pack, table))
+                    .map_err(Error::Prover)
+                })
+            },
+        )?);
+        if !ops.is_empty() {
+            let ops = Arc::clone(ops);
+            units.push(Unit::Build {
+                family: family(jumpdest_step::NAME),
+                rows: jumpdest_step::NUM_ROWS,
+                job: Box::new(move || {
+                    Ok(packed_if(
+                        pack,
+                        jumpdest_step::generate(&jumpdest::step_counts(&ops)),
+                    ))
+                }),
+            });
         }
 
         // The units are the tables the header counted, or the build is refused.

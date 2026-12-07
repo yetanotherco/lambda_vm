@@ -602,8 +602,8 @@ fn every_ecall_the_word_format_has_no_table_for_is_refused_by_the_walk() {
     use crate::tables::cpu::{CpuOp, CpuOperation};
     use crate::tables::types::DecodeEntry;
     const HEAD: &str = "the word memory format proves no syscall but the halt, the COPY chip's, \
-                        keccak256, ECREC, SHA-256, arithmetic, the field calls and the bn254 \
-                        multiplication: syscall ";
+                        keccak256, ECREC, SHA-256, arithmetic, the field calls, the bn254 \
+                        multiplication and the JUMPDEST analysis: syscall ";
     let mut decode = DecodeEntry::default();
     decode.fields.ecall = true;
     for number in [

@@ -54,8 +54,8 @@ pub struct Executor {
     logs: Vec<Log>,
     /// A handed-out window's buffer given back ([`Executor::recycle`]).
     spare: Option<Vec<Log>>,
-    /// The run's bn254 calls and steps against a block's caps.
-    bn254_budget: crate::bn254::Bn254Budget,
+    /// The run's capped calls (bn254, JUMPDEST) against a block's caps.
+    budget: CallBudget,
 }
 
 impl Executor {
@@ -66,10 +66,13 @@ impl Executor {
     /// The run's bn254 caps from now on, instead of a block's
     /// ([`crate::bn254::Bn254Budget`]; a test's, or a direct VM program's).
     pub fn set_bn254_caps(&mut self, max_calls: u64, max_steps: u64) {
-        let (calls, steps) = self.bn254_budget.taken();
-        let mut budget = crate::bn254::Bn254Budget::with_caps(max_calls, max_steps);
-        budget.restore(calls, steps);
-        self.bn254_budget = budget;
+        self.budget.set_bn254_caps(max_calls, max_steps);
+    }
+
+    /// The run's JUMPDEST row cap from now on, instead of a block's
+    /// ([`crate::jumpdest::JumpdestBudget`]).
+    pub fn set_jumpdest_cap(&mut self, max_rows: u64) {
+        self.budget.set_jumpdest_cap(max_rows);
     }
 
     /// [`Executor::new`] on the given access paths (the default is
@@ -99,7 +102,7 @@ impl Executor {
             instructions,
             logs: Vec::with_capacity(CHUNK_SIZE),
             spare: None,
-            bn254_budget: crate::bn254::Bn254Budget::default(),
+            budget: CallBudget::default(),
         })
     }
 
@@ -170,7 +173,7 @@ impl Executor {
                 &mut self.registers,
                 &mut self.memory,
                 &self.instructions,
-                &mut self.bn254_budget,
+                &mut self.budget,
             )?;
             self.logs.push(log);
         }
@@ -279,6 +282,61 @@ impl Executor {
 /// The last word of the 64-bit address space.
 const LAST_WORD: u64 = 0u64.wrapping_sub(4);
 
+/// A run's calls whose tables a block caps, each against its caps: the bn254
+/// multiplications' calls and steps, and the JUMPDEST calls' rows. Every
+/// engine takes an ECALL into it before the call runs ([`step`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CallBudget {
+    pub bn254: crate::bn254::Bn254Budget,
+    pub jumpdest: crate::jumpdest::JumpdestBudget,
+}
+
+impl CallBudget {
+    /// No cap: for a replay of cycles a run has already taken.
+    pub const fn unlimited() -> Self {
+        Self {
+            bn254: crate::bn254::Bn254Budget::unlimited(),
+            jumpdest: crate::jumpdest::JumpdestBudget::unlimited(),
+        }
+    }
+
+    /// The bn254 caps from now on, the calls and steps taken kept.
+    pub fn set_bn254_caps(&mut self, max_calls: u64, max_steps: u64) {
+        let (calls, steps) = self.bn254.taken();
+        self.bn254 = crate::bn254::Bn254Budget::with_caps(max_calls, max_steps);
+        self.bn254.restore(calls, steps);
+    }
+
+    /// The JUMPDEST row cap from now on, the rows taken kept.
+    pub fn set_jumpdest_cap(&mut self, max_rows: u64) {
+        let rows = self.jumpdest.taken();
+        self.jumpdest = crate::jumpdest::JumpdestBudget::with_cap(max_rows);
+        self.jumpdest.restore(rows);
+    }
+
+    /// Takes the ECALL at hand (`registers` before it) into its budget, if
+    /// its call is a capped one: a run over a block's caps stops at the call
+    /// that crosses them, nothing of it read or written.
+    fn take<M: GuestMemory>(
+        &mut self,
+        registers: &Registers,
+        memory: &M,
+    ) -> Result<(), ExecutionError> {
+        let number = registers.read(17)?;
+        if number == crate::bn254::BN254_SYSCALL_NUMBER {
+            let k_addr = registers.read(12)?;
+            self.bn254
+                .take(memory, k_addr)
+                .map_err(ExecutionError::Bn254)?;
+        } else if number == crate::jumpdest::JUMPDEST_SYSCALL_NUMBER {
+            self.jumpdest
+                .take(registers.read(12)?)
+                .map_err(ExecutionError::Jumpdest)?;
+        }
+        Ok(())
+    }
+}
+
 /// One cycle: the instruction at `pc` (from the decoded segments, else
 /// decoded from the word in memory) executed, `pc` moved on. The reference
 /// executor's whole loop body; the fast engine's for every instruction it
@@ -289,7 +347,7 @@ pub(crate) fn step<M: GuestMemory>(
     registers: &mut Registers,
     memory: &mut M,
     instructions: &InstructionCache,
-    bn254: &mut crate::bn254::Bn254Budget,
+    budget: &mut CallBudget,
 ) -> Result<Log, ExecutorError> {
     if !pc.is_multiple_of(4) {
         return Err(ExecutorError::InstructionAddressMisaligned(*pc));
@@ -307,13 +365,10 @@ pub(crate) fn step<M: GuestMemory>(
             Instruction::parse(next_instruction)?
         }
     };
-    // A bn254 call is taken into the run's budget before it runs: a run over
-    // a block's caps stops at the call that crosses them.
-    if matches!(instruction, Instruction::EcallEbreak)
-        && registers.read(17).map_err(ExecutionError::from)? == crate::bn254::BN254_SYSCALL_NUMBER
-    {
-        let k_addr = registers.read(12).map_err(ExecutionError::from)?;
-        bn254.take(memory, k_addr).map_err(ExecutionError::Bn254)?;
+    // A capped call is taken into the run's budget before it runs: a run
+    // over a block's caps stops at the call that crosses them.
+    if matches!(instruction, Instruction::EcallEbreak) {
+        budget.take(registers, memory)?;
     }
     Ok(instruction.run(pc, registers, memory)?)
 }
