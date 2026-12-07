@@ -591,7 +591,7 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
 // Single-source constraint set (ConstraintBuilder front-end)
 // =========================================================================
 
-/// The CPU32 table's 32 transition constraints as a single [`ConstraintSet`]:
+/// The CPU32 table's 33 transition constraints as a single [`ConstraintSet`]:
 /// - idx 0-6:   `IS_BIT` on `read_register1/2`, `write_register`, `alu`, `add`,
 ///   `sub`, `μ`;
 /// - idx 7,8:   `ADD` pair `arg1 + arg2 = res` (gated on `add`);
@@ -601,7 +601,8 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
 /// - idx 23,24: `(1 − signed)·rv·_sign` (sign zero when unsigned);
 /// - idx 25,26: `read_register2·imm[i]` (arg2 exclusivity);
 /// - idx 27-31: `(1 − μ)·flag` for `read_register1/2`, `write_register`,
-///   `signed`, `res_sign`.
+///   `signed`, `res_sign`;
+/// - idx 32:    `(1 − μ)·ALU` (a padding row sends no ALU lookup).
 #[derive(Clone, Copy)]
 pub struct Cpu32Constraints;
 
@@ -725,5 +726,11 @@ impl ConstraintSet<GoldilocksField, GoldilocksExtension> for Cpu32Constraints {
             let flag = b.main(0, flag_col);
             b.emit_base(27 + i, (one - mu) * flag);
         }
+
+        // idx 32: (1 - μ)·ALU — a padding row sends no ALU lookup.
+        let one = b.one();
+        let mu = b.main(0, cols::MU);
+        let alu = b.main(0, cols::ALU);
+        b.emit_base(32, (one - mu) * alu);
     }
 }

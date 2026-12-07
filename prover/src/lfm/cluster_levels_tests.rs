@@ -2261,8 +2261,8 @@ fn two_leaf_program_ids_are_pinned() {
     assert_eq!(
         columns,
         [
-            "8b50d0839d8ddcfd1ef47c4f79fbb7cbced589d2c87a450554114f201f3ab701",
-            "e3dc8d9908a117ec7053553d899af7fe35922205c17a07707251111e76c84702",
+            "f02fbffbf8a77a516e77a2d4fcfad696fccf248fcb858bc9d61757cc2ad88c92",
+            "6c8a0bf0c9e63d6af574823a7fcdbe796ddaf7b7a3588ad763a7bb1f66ad8f39",
         ]
     );
     // The shipped join: the default profile's stop and last level, as the

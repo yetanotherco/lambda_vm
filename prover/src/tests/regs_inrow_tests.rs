@@ -446,7 +446,9 @@ fn assert_forgery_cases(
     let mut wrong = Vec::new();
     for &forgery in cases {
         let check = match forgery {
-            Forgery::KeepAliveChangesValue => Check::Constraint,
+            Forgery::KeepAliveChangesValue | Forgery::OffWordJalLink | Forgery::OffWordJalrLink => {
+                Check::Constraint
+            }
             _ => Check::Balance,
         };
         let (program, mut forged) = forgery_fixture(&elf, &logs, &max_rows);
@@ -506,6 +508,24 @@ mod in_row_forgeries_are_refused_by_the_block_verifier {
             Forgery::KeepAliveInventsValue,
             Forgery::ReadWithoutRequester,
         ]);
+    }
+
+    /// ★ A JAL's and a JALR's link written off its word (`(lo − 2^32,
+    /// hi + 1)`, read next by a write) prove, are refused by the constraint
+    /// check, and verify with that check off: the link's binding to `res`
+    /// is what refuses them.
+    #[test]
+    fn off_word_links() {
+        assert_forgery_cases(
+            "jal_ret",
+            MaxRowsConfig::small(),
+            &[Forgery::OffWordJalLink],
+        );
+        assert_forgery_cases(
+            "jalr_ret",
+            MaxRowsConfig::small(),
+            &[Forgery::OffWordJalrLink],
+        );
     }
 
     #[test]

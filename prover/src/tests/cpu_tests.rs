@@ -180,6 +180,39 @@ fn test_from_log_bne_taken() {
     assert_eq!(op.res, 1);
 }
 
+/// A JAL's and a JALR's link is `pc + 4` in `rvd` and in `res` (whose halves
+/// the row range-checks and the CPU binds `rvd` to on a JAL/JALR row), whatever
+/// `rd` is; a conditional branch keeps its comparison in `res`.
+#[test]
+fn test_from_log_jal_and_jalr_put_the_link_in_res() {
+    for (instr, src1) in [
+        (Instruction::JumpAndLink { dst: 1, offset: 16 }, 0),
+        (Instruction::JumpAndLink { dst: 0, offset: 16 }, 0),
+        (
+            Instruction::JumpAndLinkRegister {
+                base: 5,
+                dst: 1,
+                offset: 8,
+            },
+            0x4000,
+        ),
+        (
+            Instruction::JumpAndLinkRegister {
+                base: 1,
+                dst: 0,
+                offset: 0,
+            },
+            0x4000,
+        ),
+    ] {
+        let held = op_of(instr, src1, 0, 0, 0x4008);
+        let op = held.op();
+        assert!(op.branch_cond(), "{instr:?} jumps");
+        assert_eq!(op.rvd, PC + 4, "{instr:?}: the link");
+        assert_eq!(op.res, PC + 4, "{instr:?}: res is the link");
+    }
+}
+
 #[test]
 fn test_from_log_load() {
     let held = op_of(

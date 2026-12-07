@@ -67,8 +67,8 @@ fn two_leaf_program_ids_are_pinned_at_the_production_posture() {
     assert_eq!(
         columns,
         [
-            "4f8cc302d121dfea4bddedf4fbdafd4b17d60a7737286d4ef5c1791646cac0bf",
-            "dade17edfa2b391f7b689c6d2bfe0bb08e383b0564b27da522b3f9558edeff4d",
+            "bf3bc8a336bb2ef62cab5b9acdb3b66ad492fda0f22276bee0d8d72298f7243a",
+            "b14e0f79f11d5d5f7afe6ffec36b954314f50607fe28daccdf8693673c8acab3",
         ]
     );
     // The shipped join: the default profile's stop and last level, as the

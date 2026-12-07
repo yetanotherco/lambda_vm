@@ -401,6 +401,12 @@ pub(crate) enum Forgery {
     /// A keep-alive turned into a read no requester asks for, changing the
     /// value.
     ReadWithoutRequester,
+    /// A JAL's link written off its word, `(lo − 2^32, hi + 1)` (both of the
+    /// row's carry bits still hold), and read next by a write's old value,
+    /// which no other bus reads.
+    OffWordJalLink,
+    /// [`Forgery::OffWordJalLink`] on a JALR's link.
+    OffWordJalrLink,
 }
 
 /// The program each forgery is made on.
@@ -414,7 +420,32 @@ pub(crate) fn program_of(forgery: Forgery) -> &'static str {
         | Forgery::KeepAliveChangesValue
         | Forgery::KeepAliveInventsValue
         | Forgery::ReadWithoutRequester => "keep_alive_regs",
+        Forgery::OffWordJalLink => "jal_ret",
+        Forgery::OffWordJalrLink => "jalr_ret",
     }
+}
+
+/// The one link (`BRANCH`, `JALR`, a write) of a JAL (`jal`) or a JALR whose
+/// next reader is a write: its slot and that write.
+pub(crate) fn link_read_by_a_write(traces: &Traces, jal: bool) -> (Slot, Node) {
+    let links: Vec<(Slot, Node)> = slots(traces)
+        .into_iter()
+        .filter(|s| {
+            let Node::Slot { t, r, k: 2 } = s.node else {
+                return false;
+            };
+            let table = &traces.cpus[t];
+            get(table, r, cpu_cols::BRANCH) == 1
+                && get(table, r, cpu_cols::MEM_FLAGS) == 1
+                && (get(table, r, cpu_cols::RS1) == 255) == jal
+        })
+        .filter_map(|s| {
+            let c = consumer_of(traces, s.reg, s.ts);
+            matches!(c, Node::Slot { k: 2, .. }).then_some((s, c))
+        })
+        .collect();
+    assert_eq!(links.len(), 1, "one link read by a write: {links:?}");
+    links[0]
 }
 
 /// Whether the residual row's old and new values are the same.
@@ -589,6 +620,24 @@ pub(crate) fn forge(forgery: Forgery, traces: &mut Traces) -> (Option<u64>, Opti
             set_u64(table, r, inrow_cols::OLD_RD_0, forged);
             (None, None)
         }
+        Forgery::OffWordJalLink | Forgery::OffWordJalrLink => {
+            let (link, write) = link_read_by_a_write(traces, forgery == Forgery::OffWordJalLink);
+            let (table, r, _) = slot_mut(traces, link.node);
+            let (lo, hi) = (
+                get(table, r, cpu_cols::RVD_0),
+                get(table, r, cpu_cols::RVD_1),
+            );
+            assert!(lo < 1 << 32 && hi < u64::from(u32::MAX), "an honest link");
+            // `lo − 2^32` as the field element `P − 2^32 + lo`: carry 0 reads
+            // 1, carry 1 reads 0.
+            let words = [FE::from(lo) - FE::from(1u64 << 32), FE::from(hi + 1)];
+            set(table, r, cpu_cols::RVD_0, words[0]);
+            set(table, r, cpu_cols::RVD_1, words[1]);
+            let (table, r, _) = slot_mut(traces, write);
+            set(table, r, inrow_cols::OLD_RD_0, words[0]);
+            set(table, r, inrow_cols::OLD_RD_1, words[1]);
+            (None, None)
+        }
     }
 }
 
@@ -601,12 +650,50 @@ pub(crate) fn residual_constraints(table: &Table, r: usize) -> Vec<FE> {
 }
 
 fn eval_residual(row: &[FE]) -> Vec<FE> {
+    eval_row(&residual::ResidualConstraints, row)
+}
+
+/// Every `(table, row, constraint)` of `tables` whose constraint of `set`
+/// (the AIR's row-local constraints over its first `width` columns) does not
+/// read zero.
+pub(crate) fn broken_rows<S>(set: &S, tables: &[Table], width: usize) -> Vec<(usize, usize, usize)>
+where
+    S: stark::constraints::builder::ConstraintSet<GoldilocksField, GoldilocksExtension>,
+{
+    let mut out = Vec::new();
+    for (t, table) in tables.iter().enumerate() {
+        for r in 0..table.num_rows() {
+            let row: Vec<FE> = (0..width).map(|c| *table.get_main(r, c)).collect();
+            let values = eval_row(set, &row);
+            out.extend(
+                (0..values.len())
+                    .filter(|&i| values[i] != FE::zero())
+                    .map(|i| (t, r, i)),
+            );
+        }
+    }
+    out
+}
+
+/// The CPU constraints that do not read zero on `traces`' CPU tables.
+pub(crate) fn broken_cpu_rows(traces: &Traces) -> Vec<(usize, usize, usize)> {
+    broken_rows(
+        &crate::constraints::cpu::CpuConstraints,
+        &traces.cpus,
+        inrow_cols::NUM_COLUMNS_INROW,
+    )
+}
+
+/// The values of `set`'s row-local constraints on `row`.
+fn eval_row<S>(set: &S, row: &[FE]) -> Vec<FE>
+where
+    S: stark::constraints::builder::ConstraintSet<GoldilocksField, GoldilocksExtension>,
+{
     use math::field::element::FieldElement;
-    use stark::constraints::builder::{ConstraintSet, ProverEvalFolder};
+    use stark::constraints::builder::ProverEvalFolder;
     use stark::frame::Frame;
     use stark::table::TableView;
     use stark::traits::TransitionEvaluationContext;
-    let set = residual::ResidualConstraints;
     let n = set.meta().len();
     let frame = Frame::<GoldilocksField, GoldilocksExtension>::new(vec![TableView::new(
         vec![row.to_vec()],
@@ -773,6 +860,127 @@ fn a_keep_alive_that_changes_the_value_is_refused_by_its_constraint_alone() {
         .filter(|&i| values[i] != FE::zero())
         .collect();
     assert_eq!(broken, vec![4], "MU_KEEP·(OLD_0 − VAL_0) alone: {values:?}");
+}
+
+/// ★ A JAL's or a JALR's link written off its word, `(lo − 2^32, hi + 1)`,
+/// and read next by a write's old value balances every bus (the row's two
+/// carry bits hold and nothing range-checks `rvd`); only the link's binding
+/// to `res`'s checked halves refuses it: the CPU constraints read zero on
+/// every honest row, and on the forged build only at the link row's
+/// `BRANCH·JALR·(rvd[i] − cast(res)[i])`, constraints 38 and 39.
+#[test]
+fn an_off_word_link_is_refused_by_its_binding_to_res_alone() {
+    for (forgery, jal) in [
+        (Forgery::OffWordJalLink, true),
+        (Forgery::OffWordJalrLink, false),
+    ] {
+        let name = program_of(forgery);
+        let (program, mut traces) = honest(name);
+        assert_eq!(broken_cpu_rows(&traces), vec![], "{name}: honest");
+        let (link, _) = link_read_by_a_write(&traces, jal);
+        let Node::Slot { t, r, .. } = link.node else {
+            unreachable!()
+        };
+        forge(forgery, &mut traces);
+        let forged = left(&program, &mut traces, &|_| None);
+        assert!(
+            forged.accepted(),
+            "{forgery:?}: the forgery balances every bus: {forged}"
+        );
+        assert_eq!(
+            broken_cpu_rows(&traces),
+            vec![(t, r, 38), (t, r, 39)],
+            "{forgery:?} on {name}: the link's binding to res alone refuses it"
+        );
+    }
+}
+
+/// The CPU's and CPU32's constraints read zero on every row of honest builds:
+/// JAL and JALR links (their `res` the link), word delegate rows (no ALU
+/// lookup) and both tables' padding rows among them.
+#[test]
+fn the_cpu_and_cpu32_constraints_read_zero_on_every_honest_row() {
+    let (mut links, mut delegates, mut cpu_padding, mut cpu32_padding) = (0, 0, 0, 0);
+    for name in [
+        "all_instructions_64",
+        "jal_ret",
+        "jalr",
+        "jalr_ret",
+        "jalr_neg",
+    ] {
+        let (_, traces) = honest(name);
+        assert_eq!(broken_cpu_rows(&traces), vec![], "{name}: CPU");
+        assert_eq!(
+            broken_rows(
+                &crate::tables::cpu32::Cpu32Constraints,
+                &traces.cpu32s,
+                crate::tables::cpu32::cols::NUM_COLUMNS,
+            ),
+            vec![],
+            "{name}: CPU32"
+        );
+        for table in &traces.cpus {
+            for r in 0..table.num_rows() {
+                let flag = |c| get(table, r, c) == 1;
+                links += usize::from(flag(cpu_cols::BRANCH) && flag(cpu_cols::MEM_FLAGS));
+                delegates += usize::from(flag(cpu_cols::WORD_INSTR));
+                cpu_padding += usize::from(get(table, r, cpu_cols::PC_0) == cpu::CPU_PADDING_PC);
+            }
+        }
+        for table in &traces.cpu32s {
+            cpu32_padding += (0..table.num_rows())
+                .filter(|&r| get(table, r, crate::tables::cpu32::cols::MU) == 0)
+                .count();
+        }
+    }
+    assert!(
+        links > 0 && delegates > 0 && cpu_padding > 0 && cpu32_padding > 0,
+        "links {links}, delegates {delegates}, CPU padding {cpu_padding}, CPU32 padding {cpu32_padding}"
+    );
+}
+
+/// A word delegate row (`word_instr = 1`, no DECODE lookup binds its flags)
+/// that sets `ALU`, so it would send an ALU lookup no instruction asked for,
+/// is refused by `word_instr·ALU = 0` (constraint 40) alone.
+#[test]
+fn a_word_delegate_row_sending_an_alu_lookup_is_refused_by_its_constraint_alone() {
+    let (_, mut traces) = honest("all_instructions_64");
+    let (t, r) = traces
+        .cpus
+        .iter()
+        .enumerate()
+        .find_map(|(t, table)| {
+            (0..table.num_rows())
+                .find(|&r| get(table, r, cpu_cols::WORD_INSTR) == 1)
+                .map(|r| (t, r))
+        })
+        .expect("a word delegate row");
+    set_u64(&mut traces.cpus[t], r, cpu_cols::ALU, 1);
+    assert_eq!(broken_cpu_rows(&traces), vec![(t, r, 40)]);
+}
+
+/// A CPU32 padding row (`μ = 0`) that sets `ALU`, so it would send an ALU
+/// lookup no instruction asked for, is refused by `(1 − μ)·ALU = 0`
+/// (constraint 32) alone.
+#[test]
+fn a_cpu32_padding_row_sending_an_alu_lookup_is_refused_by_its_constraint_alone() {
+    use crate::tables::cpu32::{Cpu32Constraints, cols as cpu32_cols};
+    let (_, mut traces) = honest("all_instructions_64");
+    let (t, r) = traces
+        .cpu32s
+        .iter()
+        .enumerate()
+        .find_map(|(t, table)| {
+            (0..table.num_rows())
+                .find(|&r| get(table, r, cpu32_cols::MU) == 0)
+                .map(|r| (t, r))
+        })
+        .expect("a CPU32 padding row");
+    set_u64(&mut traces.cpu32s[t], r, cpu32_cols::ALU, 1);
+    assert_eq!(
+        broken_rows(&Cpu32Constraints, &traces.cpu32s, cpu32_cols::NUM_COLUMNS),
+        vec![(t, r, 32)]
+    );
 }
 
 /// ★ O4: a write's old value one off leaves the REG bus: the token it

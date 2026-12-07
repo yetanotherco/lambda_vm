@@ -414,6 +414,9 @@ extern "C" __global__ void fill_cpu_from_logs(const LogC *logs, uint64_t n,
             res = rv1 - arg2;
         } else if (e.alu) {
             res = e.branch ? (uint64_t)branch_cond : log.dst_val;
+        } else if (e.branch && jalr) {
+            // A JAL/JALR row's link, which its `rvd` must equal.
+            res = e.pc + length;
         }
         // Under MEMORY, mem_flags bit 0 is the store bit.
         if (e.memory) {

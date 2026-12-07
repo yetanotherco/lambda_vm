@@ -30,6 +30,7 @@ lambda-vm-prover tests::ecdas_halves_tests::a_limb_form_block_proves_and_each_fo
 lambda-vm-prover tests::regs_inrow_tests::in_row_forgeries_are_refused_by_the_block_verifier::cpu_slots_and_residual_reads
 lambda-vm-prover tests::regs_inrow_tests::in_row_forgeries_are_refused_by_the_block_verifier::keep_alive_timestamps
 lambda-vm-prover tests::regs_inrow_tests::in_row_forgeries_are_refused_by_the_block_verifier::keep_alive_values
+lambda-vm-prover tests::regs_inrow_tests::in_row_forgeries_are_refused_by_the_block_verifier::off_word_links  # 19 s on a 16-core box: four block proofs
 lambda-vm-prover tests::regs_inrow_tests::in_row_forgeries_are_refused_by_the_block_verifier::pc_chain_past_exit
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_calling_the_copy_chip_proves_and_verifies::dma_memcpy_cases  # Full Rust DMA block with overlapping and page-spanning copies
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_calling_the_copy_chip_proves_and_verifies::dma_memmove_cases  # Full Rust DMA block with both overlap directions

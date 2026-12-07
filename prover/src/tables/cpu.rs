@@ -339,7 +339,7 @@ pub struct CpuOperation {
     pub rv1: u64,
     /// Value of register rs2.
     pub rv2: u64,
-    /// ALU result (or memory address for LOAD/STORE).
+    /// ALU result (or memory address for LOAD/STORE, the link for JAL/JALR).
     pub res: u64,
     /// An ECALL's operands from its log: `[x11, x12]` for COMMIT (buffer
     /// address, byte count), zero otherwise. Every other call reads its
@@ -698,8 +698,9 @@ impl CpuOperation {
             false
         };
 
-        // res = ALU result / address. ADD covers add/load/store/JAL(R); SUB the
-        // subtraction fast-path; ALU the comparison (branch) or the chip result.
+        // res = ALU result / address. ADD covers add/load/store/LUI/AUIPC; SUB the
+        // subtraction fast-path; ALU the comparison (branch) or the chip result;
+        // a JAL/JALR row the link `pc + len`, which its `rvd` must equal.
         let res = if f.add {
             rv1.wrapping_add(arg2)
         } else if f.sub {
@@ -710,13 +711,15 @@ impl CpuOperation {
             } else {
                 log.dst_val
             }
+        } else if f.branch && jalr {
+            decode.pc.wrapping_add(instruction_length)
         } else {
             0
         };
 
         // `rvd` is the loaded value for LOAD, zero for STORE, and the result for ordinary ALU rows.
-        // BRANCH rows prove `pc + len` with inline carries. Only JAL/JALR write it, as pinned by
-        // the decoded write flag.
+        // BRANCH rows prove `pc + len` with inline carries, and a JAL/JALR row also `rvd = res`.
+        // Only JAL/JALR write it, as pinned by the decoded write flag.
         let store = f.memory && jalr; // under MEMORY, mem_flags bit 0 = memory_op (1 = store)
         let rvd = if f.memory {
             if store { 0 } else { log.dst_val }
