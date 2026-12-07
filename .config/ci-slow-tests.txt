@@ -294,3 +294,12 @@ lambda-vm-prover tests::word_memory_block_tests::a_call_free_word_block_commits_
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_with_streamed_word_families_states_the_finish_built_block::test_arith256  # 66.990 s on a 4-CPU runner
 lambda-vm-prover tests::word_memory_block_tests::an_arithmetic_block_proves_through_the_default_entry  # 47.837 s on a 4-CPU runner
 lambda-vm-prover tests::word_memory_block_tests::an_arithmetic_block_proves_with_both_finishes  # 53.670 s on a 4-CPU runner
+# The tests over 60 s in one shard (run 47889348202), moved so six time-packed shards fit 6 minutes each.
+# block_programs proves 32 programs in one test; split it per program and bring a few back once that lands.
+lambda-vm-prover tests::block_programs_tests::the_classic_provers_programs_prove_and_verify_as_blocks  # 449.264 s on a 4-CPU runner
+lambda-vm-prover tests::word_memory_block_tests::a_field_call_block_verifies_and_refuses_each_tamper  # 261.216 s on a 4-CPU runner
+lambda-vm-prover lfm::cluster_levels::tests::hostile_self_consistent_worker_shapes_are_an_error_not_a_panic  # 208.492 s on a 4-CPU runner
+lambda-vm-prover block_whir::cluster::tcp::tests::a_repeated_worker_serves_an_attempt_started_after_its_startup_limit  # 170.252 s on a 4-CPU runner
+lambda-vm-prover lfm::default_block_tests::the_default_block_entry_accepts_its_own_file_and_refuses_every_tamper  # 105.947 s on a 4-CPU runner
+lambda-vm-prover tests::block_whir_tests::an_early_regenerator_never_hangs_a_failed_phase_a  # 80.701 s on a 4-CPU runner
+lambda-vm-prover tests::bn254_block_tests::a_bn254_block_proves_and_verifies  # 68.702 s on a 4-CPU runner
