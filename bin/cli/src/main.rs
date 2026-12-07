@@ -647,7 +647,7 @@ fn posture_lines() -> Vec<String> {
             w.join(" ")
         }
     };
-    let mut lines = vec![format!(
+    let lines = vec![format!(
         "BLOCK POSTURE SET: {} · from the environment: {} · jemalloc: {decay}",
         words(plan.set.iter().map(|(n, v)| format!("{n}={v}")).collect()),
         words(plan.env.clone()),
