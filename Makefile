@@ -8,6 +8,7 @@ test-prover-cuda test-prover-comprehensive-cuda test-prover-identities-cuda test
 bench-math-cuda build check clippy fmt lint regen-ethrex-fixtures \
 update-ethrex-fixture-checksums check-ethrex-fixture-checksums ethrex-real-block-fixture \
 ethrex-real-block-cache ethrex-real-block-converter-cache print-real-block-fixture \
+ethrex-gp2-real-block-input print-gp2-real-block-input \
 print-real-block-fixture-url \
 test-ethrex-real-block-converter regen-real-block-fixture
 
@@ -328,6 +329,21 @@ print-real-block-fixture:
 # nothing while the URL is unset, which is the condition callers branch on.
 print-real-block-fixture-url:
 	@echo $(ETHREX_REAL_BLOCK_FIXTURE_URL)
+
+# The default guest, ethrex_gp2 (ethrex's guest-program-v2), reads an SSZ input
+# that tooling/gp2-input writes from the same cache the legacy ethrex guest's
+# fixture was converted from, then validates natively. Same block, same 192-byte
+# public output. Rewritten on every call (the tool takes seconds); gitignored.
+ETHREX_GP2_REAL_BLOCK_INPUT := executor/tests/ethrex_gp2_$(ETHREX_REAL_BLOCK_ID).bin
+
+# GP2's crates need rustc 1.95, newer than rust-toolchain.toml: the tool builds
+# with the guest's nightly (build_guest_elf above); see its Cargo.toml.
+ethrex-gp2-real-block-input: ethrex-real-block-cache
+	cd tooling/gp2-input && \
+		rustup run nightly-2026-02-01 cargo run --locked --release -- ../../$(ETHREX_REAL_BLOCK_CACHE) ../../$(ETHREX_GP2_REAL_BLOCK_INPUT)
+
+print-gp2-real-block-input:
+	@echo $(ETHREX_GP2_REAL_BLOCK_INPUT)
 
 # ===== Real-block converter (regeneration tool, off the build path) =====
 #
@@ -1058,16 +1074,29 @@ check-production-binaries:
 	fi
 	cargo build --locked --release -p cli --bin cli
 
-# Opt-in default-pipeline GPU benchmarks over checksummed mainnet inputs. The
-# CUDA CLI proves; a CLI built without cuda (copied aside first, since both
-# builds write target/release/cli) times verify, a CPU-build time.
-.PHONY: bench-mainnet-blocks
-bench-mainnet-blocks: executor/program_artifacts/rust/ethrex.elf
+# Opt-in default-pipeline GPU benchmarks. The CUDA CLI proves; a CLI built
+# without cuda (copied aside first, since both builds write target/release/cli)
+# times verify, a CPU-build time. The default runs the ethrex_gp2 guest on the
+# real block (input written by ethrex-gp2-real-block-input); the -legacy target
+# runs the ethrex guest over every checksummed mainnet input in
+# scripts/bench_mainnet_blocks.tsv.
+.PHONY: bench-mainnet-blocks bench-mainnet-blocks-legacy bench-mainnet-blocks-clis
+bench-mainnet-blocks-clis:
 	cargo build --release --locked -p cli
 	cp target/release/cli target/release/cli-verify-cpu
 	cargo build --release --locked -p cli --features cuda
+
+bench-mainnet-blocks: executor/program_artifacts/rust/ethrex_gp2.elf ethrex-gp2-real-block-input bench-mainnet-blocks-clis
+	python3 -u scripts/bench_mainnet_blocks.py --cli target/release/cli \
+		--verify-cli target/release/cli-verify-cpu \
+		--elf executor/program_artifacts/rust/ethrex_gp2.elf \
+		--block $(ETHREX_REAL_BLOCK) --input $(ETHREX_GP2_REAL_BLOCK_INPUT) \
+		--inputs tooling/ethrex-block-converter/caches/mainnet-bench \
+		--out target/mainnet-bench
+
+bench-mainnet-blocks-legacy: executor/program_artifacts/rust/ethrex.elf bench-mainnet-blocks-clis
 	python3 -u scripts/bench_mainnet_blocks.py --cli target/release/cli \
 		--verify-cli target/release/cli-verify-cpu \
 		--elf executor/program_artifacts/rust/ethrex.elf \
 		--inputs tooling/ethrex-block-converter/caches/mainnet-bench \
-		--out target/mainnet-bench
+		--out target/mainnet-bench-legacy

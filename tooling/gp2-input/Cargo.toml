@@ -1,3 +1,7 @@
+# GP2's trie crate uses `if let` guards (rustc 1.95); built, like the guest, with the
+# Makefile's guest nightly and the feature on for that crate alone.
+cargo-features = ["profile-rustflags"]
+
 [package]
 name = "gp2-input"
 version = "0.1.0"
@@ -7,6 +11,9 @@ publish = false
 # Its own workspace, like ethrex-block-converter: the ethrex host tree and GP2's
 # host test oracles stay out of every other lockfile.
 [workspace]
+
+[profile.release.package.trie]
+rustflags = ["-Z", "crate-attr=feature(if_let_guard)"]
 
 [dependencies]
 # The cache's types, at the same rev as ethrex-block-converter, which reads the same file.
