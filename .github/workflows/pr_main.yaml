@@ -25,7 +25,7 @@ jobs:
   lint:
     # "Lint" is a required check, don't change the name
     name: Lint
-    runs-on: ubuntu-latest
+    runs-on: lambda-vm-16core
     timeout-minutes: 12
     if: github.event_name != 'push' || github.actor != 'github-merge-queue[bot]'
     steps:
