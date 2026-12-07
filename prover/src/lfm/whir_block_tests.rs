@@ -487,11 +487,9 @@ fn dense_block_with(
     (elf, proof, roots)
 }
 
-/// ★ A leaf refuses a prepared block opened at another table's point (a valid
-/// opening of its stack, of the wrong claim), and with the prepared openings
-/// left out (the mutation) it executes.
-///
-/// Then stacks committed wrongly, each opened consistently — two pages' blocks
+/// ★ Under the batched argue a page's prepared block opened at another table
+/// of its height is the honest opening (one point a height). Then stacks
+/// committed wrongly, each opened consistently — two pages' blocks
 /// swapped, a page's block holding the other page's columns, DECODE's block
 /// another program's:
 /// - refused by a leaf of the verifier's plan (it absorbs the stacks it
@@ -537,17 +535,19 @@ fn a_block_leaf_refuses_wrong_prepared_openings() {
         .map(|&t| t as usize)
         .find(|&t| t != a && honest.table_num_vars[t] == height)
         .expect("a table of the page's height in its group");
-    let (_, wrong, _) = dense_block_with(&Deviations {
+    // Under the batched argue every table of one height is claimed at the
+    // same point (a prefix of the group's one sumcheck point), so opening a
+    // page's block at another table of its height is the honest opening:
+    // there is no wrong point of that height to refuse. Pinned, so the arm
+    // comes back the day two such tables are claimed apart.
+    let (_, same, _) = dense_block_with(&Deviations {
         prepared_points: vec![(a, other)],
         ..Default::default()
     });
-    assert!(
-        run_leaf(&plan, &wrong, 0, LeafChecks::ALL).is_err(),
-        "wrong point"
-    );
-    assert!(
-        run_leaf(&plan, &wrong, 0, skip).is_ok(),
-        "wrong point, mutation"
+    assert_eq!(
+        format!("{:?}", same.prepared),
+        format!("{:?}", honest.prepared),
+        "tables {a} and {other} (one height) share their point"
     );
 
     let mut stack_tampers = vec![
@@ -616,7 +616,7 @@ fn lean_format(format: BlockFormat) -> BlockFormat {
 
 /// ★ Under the lean query check every leaf of a small block executes over the
 /// honest proof, per polynomial and with grouped round-0 trees, and the
-/// leaves' shares cancel; its leaf programs are not V1's (fewer `Select`s);
+/// leaves' shares cancel; its leaf programs take no more `Select`s than V1's;
 /// and a round-0 Merkle sibling or value tampered at query 1 is refused by the
 /// leaf holding the group.
 #[test]
@@ -647,8 +647,11 @@ fn lean_block_leaves_execute_and_refuse_a_tampered_witness() {
                 .filter(|i| matches!(i, Instr::Select { .. }))
                 .count()
         };
+        // The base's chains stop at a final polynomial
+        // (`block_whir::B3_BASE_FINAL`), so no round is a tail round and the
+        // lean check emits what V1 does: never more.
         assert!(
-            selects(&plan) < selects(&v1),
+            selects(&plan) <= selects(&v1),
             "{name}: lean {} Selects against V1 {}",
             selects(&plan),
             selects(&v1)
@@ -889,7 +892,11 @@ fn a_batched_block_leaf_refuses_a_tampered_witness() {
 /// refusal is the hasher's (REV-P3B14-A A4). Q moves with the bits (114 at 18,
 /// 112 at 20), so the refusal may be the arena's layout before any grind is
 /// checked; the line `GRIND LEAF REFUSAL:` says which.
+///
+/// Not under the test posture: it grinds at most `TEST_GRIND_BITS`, so 18 and
+/// 20 bits are one statement there.
 #[test]
+#[cfg(not(feature = "test-security"))]
 #[ignore = "executes block leaves over small block proofs; box tier"]
 fn a_block_leaf_at_20_bits_refuses_a_block_ground_at_18() {
     let at = |bits: u8| BlockFormat {
