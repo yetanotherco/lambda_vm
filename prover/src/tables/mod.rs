@@ -166,8 +166,7 @@ impl Default for MaxRowsConfig {
     /// The production values from [`max_rows`], unless
     /// `LAMBDA_VM_MAX_ROWS_LOG2` overrides them with one uniform cap.
     ///
-    /// The env knob is a prover-side SHAPE choice, like `TABLE_PARALLELISM` is
-    /// a resource one: chunk counts already ride the statement (the verifier
+    /// The env knob is a prover-side SHAPE choice: chunk counts already ride the statement (the verifier
     /// reads them from the proof it checks, never from this config), so two
     /// provers with different caps produce differently-chunked but equally
     /// verifiable epochs. It exists for compression-posture measurement — the

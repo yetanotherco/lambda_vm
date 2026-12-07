@@ -6,7 +6,7 @@
 //! Mutation: drop `Commands::Worker` from the commands `main` applies the
 //! posture for and the worker's line is missing.
 
-use prover::setup::{POSTURE, POSTURE_TREE_CACHE_KNOB};
+use prover::setup::POSTURE;
 use std::process::Command;
 
 fn run(args: &[&str]) -> (bool, String) {
@@ -45,11 +45,7 @@ fn the_cluster_roles_run_the_clis_posture() {
             .find(|line| line.starts_with("BLOCK POSTURE SET: "))
             .unwrap_or_else(|| panic!("{args:?}: no posture line\n{stderr}"));
         for &(name, value) in POSTURE {
-            let word = if name == POSTURE_TREE_CACHE_KNOB {
-                format!("{name}=")
-            } else {
-                format!("{name}={value}")
-            };
+            let word = format!("{name}={value}");
             assert!(posture.contains(&word), "{args:?} {word}: {posture}");
         }
         assert!(

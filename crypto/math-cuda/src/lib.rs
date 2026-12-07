@@ -1,7 +1,6 @@
 //! GPU backend for the lambda-vm prover.
 //!
 //! Entry points by stage: [`lde::coset_lde_base`] for the LDE pipeline,
-//! [`logup::logup_aux_resident`] for the device-resident LogUp aux build,
 //! [`fill`] and [`card_rows`] for table fills on the card, [`whir`] and
 //! [`whir_open`] for the WHIR commit and opening, and [`sumcheck`], [`gkr`] and
 //! [`argue_fused`] for the argument. [`device`] owns the backend, its streams
@@ -66,7 +65,6 @@ pub mod grinding;
 pub mod inverse;
 pub mod lde;
 pub mod lde_cm;
-pub mod logup;
 pub mod merkle;
 pub mod narrow;
 pub mod ntt;

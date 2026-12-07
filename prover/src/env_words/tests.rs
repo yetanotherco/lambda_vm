@@ -298,7 +298,7 @@ fn a_bad_value_refuses_at_startup_naming_what_it_takes() {
         (switch, ""),
         (count, "30"),
         (decimal, "2.5"),
-        ("TABLE_PARALLELISM", "4"),
+        ("BLOCK_WHIR_LAYOUT_WORKERS", "4"),
         ("LAMBDA_VM_COMPRESSION", "anything a form parser reads"),
     ] {
         assert!(check_vars([(name, good)]).is_ok(), "{name}={good}");
@@ -307,7 +307,7 @@ fn a_bad_value_refuses_at_startup_naming_what_it_takes() {
         (switch, "true", "0, 1, off or on"),
         (count, "2.5", "a whole number"),
         (decimal, "lots", "a decimal number"),
-        ("TABLE_PARALLELISM", "all", "a whole number"),
+        ("BLOCK_WHIR_LAYOUT_WORKERS", "all", "a whole number"),
     ] {
         let why = check_vars([("PATH", "/bin"), (name, bad)]).unwrap_err();
         assert_eq!(why, format!("{name}={bad:?} is refused: it takes {takes}"));

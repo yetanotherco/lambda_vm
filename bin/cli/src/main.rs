@@ -652,7 +652,6 @@ fn posture_lines() -> Vec<String> {
         words(plan.set.iter().map(|(n, v)| format!("{n}={v}")).collect()),
         words(plan.env.clone()),
     )];
-    lines.extend(plan.notes.iter().cloned());
     lines
 }
 

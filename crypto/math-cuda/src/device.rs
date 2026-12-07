@@ -191,7 +191,6 @@ const BARY_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/barycentric.
 const DEEP_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/deep.cubin"));
 const FRI_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fri.cubin"));
 const INVERSE_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/inverse.cubin"));
-const LOGUP_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/logup.cubin"));
 const BLAKE3_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blake3.cubin"));
 const SUMCHECK_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sumcheck.cubin"));
 const WHIR_FOLD_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/whir_fold.cubin"));
@@ -367,13 +366,6 @@ pub struct Backend {
     pub invert_total_ext3: CudaFunction,
     /// `invert_denoms_rowwise_ext3_k{K}` at index `K - 1`.
     pub invert_denoms_rowwise_ext3: [CudaFunction; 8],
-    pub logup_fingerprint_ext3: CudaFunction,
-    pub logup_term_ext3: CudaFunction,
-    pub logup_row_sum_ext3: CudaFunction,
-    pub logup_scan_block_add_ext3: CudaFunction,
-    pub logup_apply_offsets_add_ext3: CudaFunction,
-    pub logup_finalize_accum_ext3: CudaFunction,
-    pub logup_assemble_aux_ext3: CudaFunction,
 
     // sumcheck.cubin
     pub sumcheck_round_ext3: CudaFunction,
@@ -1147,7 +1139,6 @@ impl Backend {
         let deep = ctx.load_module(Ptx::from_binary(DEEP_CUBIN.to_vec()))?;
         let fri = ctx.load_module(Ptx::from_binary(FRI_CUBIN.to_vec()))?;
         let inverse = ctx.load_module(Ptx::from_binary(INVERSE_CUBIN.to_vec()))?;
-        let logup = ctx.load_module(Ptx::from_binary(LOGUP_CUBIN.to_vec()))?;
         let blake3 = ctx.load_module(Ptx::from_binary(BLAKE3_CUBIN.to_vec()))?;
         let sumcheck = ctx.load_module(Ptx::from_binary(SUMCHECK_CUBIN.to_vec()))?;
         let whir_fold = ctx.load_module(Ptx::from_binary(WHIR_FOLD_CUBIN.to_vec()))?;
@@ -1378,13 +1369,6 @@ impl Backend {
                 inverse.load_function("invert_denoms_rowwise_ext3_k7")?,
                 inverse.load_function("invert_denoms_rowwise_ext3_k8")?,
             ],
-            logup_fingerprint_ext3: logup.load_function("logup_fingerprint_ext3")?,
-            logup_term_ext3: logup.load_function("logup_term_ext3")?,
-            logup_row_sum_ext3: logup.load_function("logup_row_sum_ext3")?,
-            logup_scan_block_add_ext3: logup.load_function("logup_scan_block_add_ext3")?,
-            logup_apply_offsets_add_ext3: logup.load_function("logup_apply_offsets_add_ext3")?,
-            logup_finalize_accum_ext3: logup.load_function("logup_finalize_accum_ext3")?,
-            logup_assemble_aux_ext3: logup.load_function("logup_assemble_aux_ext3")?,
             whir_fold_base_ext3: whir_fold.load_function("whir_fold_base_ext3")?,
             whir_fold_ext3: whir_fold.load_function("whir_fold_ext3")?,
             gather_cosets: whir_fold.load_function("gather_cosets")?,

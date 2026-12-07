@@ -100,13 +100,7 @@ Environment variables the tooling understands:
 | `LAMBDA_VM_NVTX_LIB=<path>` | where to dlopen `libnvToolsExt.so.1` from |
 | `LAMBDA_VM_NVCC_LINEINFO=1` | build cubins with SASS→source mapping for ncu |
 
-Useful prover knobs for A/B experiments: `LAMBDA_VM_GPU_LDE_THRESHOLD`,
-`LAMBDA_VM_GPU_BARY_THRESHOLD`, `LAMBDA_VM_VRAM_BUDGET_MB`, `TABLE_PARALLELISM`.
-
-Residency knob: `LAMBDA_VM_GPU_DEVICE_ONLY_THRESHOLD=<lde_size>`, the minimum LDE
-size for the device-only envelope (default 2^19), independent of
-`LAMBDA_VM_GPU_LDE_THRESHOLD`. Raise it to shed device-only tables without
-giving up GPU commits.
+Useful prover knob for A/B experiments: `LAMBDA_VM_VRAM_BUDGET_MB`.
 
 ### Diagnostics build
 
@@ -127,10 +121,7 @@ Each word is on when set to anything but empty or `0`, unless it takes a value.
 | `LAMBDA_VM_NO_GPU_FACTORS` | a table's factors built on the host instead of on the card from its base columns |
 | `LAMBDA_VM_NO_GPU_WHIR_COMMIT` | WHIR commit trees on the host |
 | `LAMBDA_VM_NO_GPU_OPEN` | openings of host-built factors on the host |
-| `LAMBDA_VM_NO_GPU_LOGUP` | the LogUp auxiliary build on the CPU |
 | `LAMBDA_VM_NO_GPU_GRIND` | the proof-of-work nonce search on the CPU (times the grind on its own) |
-| `LAMBDA_VM_DISABLE_GPU_COMPOSITION` | the composition accumulated on the CPU |
-| `LAMBDA_VM_DISABLE_DEVICE_ONLY` | the round-1 LDE brought back to the host |
 | `LAMBDA_VM_TOP_PATHS_HOST` | kept-top paths of codewords on the card re-hashed on the host (the fallback; the block prints a WARN line with its seconds) |
 | `LAMBDA_VM_GPU_XCHECK` | after each table, re-run the composition consistency check; on a mismatch recompute each device stage on the host, name the one that diverged, and abort |
 | `LAMBDA_VM_ARGUE_XCHECK` | every value the card computes for the argue recomputed on the host and compared |

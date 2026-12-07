@@ -152,7 +152,7 @@ fn launch_invert_total(
 ///
 /// The launches in this crate build their grid as `(total as u32).div_ceil(
 /// BLOCK_SIZE)` blocks of `BLOCK_SIZE` threads, and every kernel behind them
-/// (`logup.cu`, `inverse.cu`) computes its element index as the 64-bit
+/// (`inverse.cu`) computes its element index as the 64-bit
 /// `blockIdx.x * (uint64_t)blockDim.x + threadIdx.x`. The only thing that
 /// silently breaks is therefore the cast: past `u32::MAX` elements `total as
 /// u32` wraps, too few blocks launch, and a tail of the output is never
