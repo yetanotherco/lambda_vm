@@ -756,7 +756,6 @@ const CHAIN_CARRY: std::ops::Range<usize> = 9..17;
 /// bytes from another rotation of the same source words): refused by the
 /// chain alone, which carries the shift. Control: the shift taken out of the
 /// chain's tuples, the rotated bytes are accepted.
-#[test]
 fn a_shift_changed_mid_call_is_refused_by_the_chain() {
     let run = forged(Functionality::Copy, ELF + 3, LOW + 0x400, 40, |rows| {
         assert!(rows.len() >= 3 && rows[1].shift == 3);
@@ -774,7 +773,6 @@ fn a_shift_changed_mid_call_is_refused_by_the_chain() {
 /// carry): the forger places bytes the call never read. Refused by the chain
 /// alone, which carries the word. Control: the word taken out of the chain's
 /// tuples, accepted.
-#[test]
 fn a_carried_word_not_the_previous_rows_is_refused_by_the_chain() {
     let mut run = forged(Functionality::Copy, ELF + 5, LOW + 0x400, 40, |_| {});
     // Row 1 takes another A: its new word and the replayed memory follow.
@@ -820,7 +818,6 @@ fn with_new_word(run: &Run, row: usize, new: u64) -> Bench {
 /// row's byte below `dst`, the last row's byte past the end): refused by the
 /// new word's identity alone (its low half, its high half). Control: that
 /// identity removed, accepted.
-#[test]
 fn an_edge_write_changing_an_untouched_byte_is_refused_by_its_identity() {
     let run = forged(Functionality::Copy, ELF + 1, LOW + 0x403, 18, |_| {});
     let last = run.rows.len() - 1;
@@ -845,7 +842,6 @@ fn an_edge_write_changing_an_untouched_byte_is_refused_by_its_identity() {
 /// last row that clears `READ_B` though its window reaches `B`, each placing
 /// invented bytes. Refused by the read rule alone (constraint 43, 44).
 /// Control: that rule removed, accepted.
-#[test]
 fn a_source_word_placed_but_not_read_is_refused_by_its_read_rule() {
     // Shift 6: the first window [0, 7] takes A's last two bytes; the last
     // window [0, 3] reaches B (3 + 6 ≥ 8).
@@ -886,7 +882,6 @@ fn a_source_word_placed_but_not_read_is_refused_by_its_read_rule() {
 /// A last row that copies one byte too few and leaves it in the count:
 /// refused by constraint 42 alone. Each control (that constraint removed) is
 /// accepted.
-#[test]
 fn windows_that_skip_a_byte_or_leave_count_are_refused() {
     // dst ≡ 1: windows [1, 7], [0, 7], [0, 7], [0, 6] (30 bytes); shift 1.
     let (src, dst, n) = (ELF + 2, LOW + 0x401, 30);
@@ -972,7 +967,6 @@ fn read_words(run: &mut Run, mut rows: Vec<CopyWordRow>, commit: bool) {
 /// executor refuses it; the forger skips the executor): its rows place a
 /// 16-byte pattern. Refused by the gap rule alone (constraint 57, on each
 /// row). Control: the rule removed, accepted.
-#[test]
 fn a_memset_with_another_gap_is_refused_by_the_gap_rule() {
     let (src, n) = (LOW + 0x500, 16);
     let dst = src + 16;
@@ -1005,7 +999,6 @@ fn a_memset_with_another_gap_is_refused_by_the_gap_rule() {
 /// are not the source's. Refused by the no-shift rule alone (constraint 56,
 /// on each row). Control: the rule removed, accepted, and the public output
 /// it proves is not the source's bytes.
-#[test]
 fn a_shifted_commit_is_refused_by_the_no_shift_rule() {
     let (src, n) = (ELF + 0x80, 8);
     let mut run = Run::new();
@@ -1039,7 +1032,6 @@ fn a_shifted_commit_is_refused_by_the_no_shift_rule() {
 /// The read consumes a token nothing minted, refused on the word bus alone.
 /// Control: PAGE_W's `OFFSET` the forger's (a main column, set to
 /// `m + 3/8`), which mints at `8m + 3`, accepted.
-#[test]
 fn a_copy_with_a_wrong_shift_reads_a_word_nothing_minted() {
     let m = (LOW + 0x800) / WORD_BYTES;
     let (src, dst, n) = (8 * m + 3, LOW + 0x400, 8);
@@ -1542,7 +1534,6 @@ fn mint_at(bench: &mut Bench, base: u64, spare: usize, offset: FE, word: u64, ts
 /// `(2^32, 0)`, that key minted (the page below the line at `OFFSET = 2^15`,
 /// one past its last word) and `2^32`'s word left untouched: accepted, so the
 /// token range is the check.
-#[test]
 fn a_source_carry_cleared_at_the_last_word_names_a_key_nothing_minted() {
     let mut run = Run::with_pages(line_pages());
     let r = run.copy(LINE - 2, LOW + 0x404, 4);
@@ -1589,7 +1580,6 @@ fn a_source_carry_cleared_at_the_last_word_names_a_key_nothing_minted() {
 /// `(2^32, 0)`, the next row holds `(0, 1)`. Refused by the chain alone (the
 /// bit and the tie hold at 0). Control: the destination key taken out of the
 /// chain's tuples, accepted.
-#[test]
 fn a_destination_carry_cleared_at_the_last_word_is_refused_by_the_chain() {
     let mut run = Run::with_pages(line_pages());
     let r = run.copy(BELOW + 0x200, LINE - 16, 24);
@@ -1608,7 +1598,6 @@ fn a_destination_carry_cleared_at_the_last_word_is_refused_by_the_chain() {
 /// `DST_CARRY`: it hands the next row `(2^32 − 8 − 2^32, 1)`. Refused by its
 /// tie (constraint 62) and by the chain; with the tie taken out, by the chain
 /// alone; with the destination key also out of the chain, accepted.
-#[test]
 fn a_destination_carry_off_the_last_word_is_refused_by_its_tie_and_the_chain() {
     let mut run = Run::with_pages(line_pages());
     let r = run.copy(BELOW + 0x200, LINE - 16, 24);
@@ -1639,7 +1628,6 @@ fn a_destination_carry_off_the_last_word_is_refused_by_its_tie_and_the_chain() {
 /// against the register's `(3, 1)`. Refused on the register bus alone (the bit
 /// and the tie hold at 0). Control: the x11 read out of COPY_W and the
 /// register file's answer to it left out, accepted.
-#[test]
 fn an_operand_carry_cleared_is_refused_by_the_register_read() {
     let mut run = Run::with_pages(line_pages());
     let r = run.copy(LINE + 3, LOW + 0x406, 5);
@@ -1675,7 +1663,6 @@ fn an_operand_carry_cleared_is_refused_by_the_register_read() {
 /// the register bus alone. (The bound rests on that constant, an in-circuit
 /// value, not on a constraint.) Control: the read's high word taken from a
 /// column (`FIRST`, 1 on the call's row) instead of the constant, accepted.
-#[test]
 fn a_copy_of_2_to_the_32_bytes_or_more_is_refused_by_the_count_read() {
     let mut run = Run::new();
     let (src, dst) = (LOW + 0x200, LOW + 0x400);
@@ -1749,7 +1736,6 @@ fn refused_by_the_chain_at(bench: Bench, positions: std::ops::Range<usize>) {
 /// first read their source words 0x108 further on, so the bytes they place
 /// are not the source's. Refused by the chain alone; accepted with the
 /// source key's low word out of it.
-#[test]
 fn later_source_words_from_elsewhere_are_refused_by_the_chain() {
     let mut run = Run::new();
     let r = run.call_with(Functionality::Copy, ELF + 3, LOW + 0x400, 40, |rows| {
@@ -1772,7 +1758,6 @@ fn later_source_words_from_elsewhere_are_refused_by_the_chain() {
 /// ★ The count rides the chain: a 16-byte copy whose first row leaves 8 (as
 /// x12's 16 asks) and whose later rows run as a 24-byte call's, writing 24
 /// bytes. Refused by the chain alone; accepted with the count out of it.
-#[test]
 fn a_call_that_copies_past_its_count_is_refused_by_the_chain() {
     let (src, dst) = (ELF + 0x40, LOW + 0x400);
     let mut run = Run::new();
@@ -1794,7 +1779,6 @@ fn a_call_that_copies_past_its_count_is_refused_by_the_chain() {
 /// word at `T`, the next reads it back at `T + 1`), so the last word gets the
 /// second source word, not the third that memmove leaves. Refused by the
 /// chain alone; accepted with the flag out of it.
-#[test]
 fn a_copy_that_turns_into_a_memset_is_refused_by_the_chain() {
     let src = ELF + 0x100;
     let dst = src + 8;
@@ -1832,7 +1816,6 @@ fn a_copy_that_turns_into_a_memset_is_refused_by_the_chain() {
 /// commit pairs. A commit `D` of the word at 16, between the two, then
 /// commits `s`'s bytes where the program held zeros: another public output.
 /// Refused by the chain alone; accepted with the commit flag out of it.
-#[test]
 fn a_commit_and_a_copy_that_trade_their_rows_are_refused_by_the_chain() {
     let s = ELF + 0x40;
     let mut run = Run::new();
@@ -1888,7 +1871,6 @@ fn a_commit_and_a_copy_that_trade_their_rows_are_refused_by_the_chain() {
 /// −x)` with `x·(1 − 2^16) = −8`, which the last row's rule (its limbs' sum
 /// zero) takes. Refused by the two `IS_HALF` on `COUNT_DECR` alone; accepted
 /// with them out: 16 bytes written for an 8-byte call.
-#[test]
 fn a_count_that_runs_below_zero_is_refused_by_its_limb_checks() {
     let (src, dst) = (ELF + 0x40, LOW + 0x400);
     let mut run = Run::new();
@@ -1953,7 +1935,6 @@ fn without_halfwords(limbs: &[usize]) -> Vec<BusInteraction> {
 /// lookups out it is refused by the word bus alone; with that key also
 /// minted (a spare row of the page below the line at `OFFSET = 2^15`, the
 /// write moved to it), accepted: the token range is the check.
-#[test]
 fn a_destination_key_past_its_low_range_is_refused_by_the_word_bus() {
     let mut run = Run::with_pages(line_pages());
     let r = run.copy(BELOW + 0x200, LINE - 16, 24);
@@ -2023,7 +2004,6 @@ fn a_destination_key_past_its_low_range_is_refused_by_the_word_bus() {
 /// 2^16)`. Refused by its `IS_HALF` and by the word bus; with the source
 /// limbs' lookups out, by the word bus alone; with `(2^32, 0)` minted and the
 /// read moved to it, accepted.
-#[test]
 fn a_source_key_past_its_low_range_is_refused_by_the_word_bus() {
     let mut run = Run::with_pages(line_pages());
     let r = run.copy(LINE - 3, LOW + 0x400, 11);
@@ -2130,7 +2110,6 @@ fn the_chain_tuple_positions_are_the_forgeries_ones() {
 /// ★ The timestamp rides the chain: a 40-byte copy whose rows after the
 /// first sit 8 later (reads at `T + 8`, writes at `T + 9`), after whatever
 /// ran between. Refused by the chain alone; accepted with it out.
-#[test]
 fn rows_after_the_first_at_another_time_are_refused_by_the_chain() {
     let run = forged(Functionality::Copy, ELF + 3, LOW + 0x400, 40, |rows| {
         assert!(rows.len() >= 3);
@@ -2144,7 +2123,6 @@ fn rows_after_the_first_at_another_time_are_refused_by_the_chain() {
 /// ★ The keys' high words ride the chain: a 40-byte copy whose rows after
 /// the first write, or read, 4 GiB away. Refused by the chain alone;
 /// accepted with that high word out of it.
-#[test]
 fn later_words_under_another_high_word_are_refused_by_the_chain() {
     for (destination, positions) in [(true, CHAIN_DST_HI), (false, CHAIN_SRC_HI)] {
         let mut run = Run::new();
@@ -2170,7 +2148,6 @@ fn later_words_under_another_high_word_are_refused_by_the_chain() {
 /// words at `8m + 3` and `8m + 11`: no page mints a token there, so refused
 /// on the word bus alone (every key left over is 3 mod 8). Control: PAGE_W's
 /// `OFFSET` the forger's (`m + k + 3/8`), which mints the two keys, accepted.
-#[test]
 fn a_copy_with_a_wrong_destination_offset_writes_words_nothing_minted() {
     let m = (LOW + 0x400) / WORD_BYTES;
     let (src, dst, n) = (ELF + 3, 8 * m + 3, 10u64);
@@ -2408,7 +2385,6 @@ fn move_access(bench: &mut Bench, run: &Run, key: u64, ts: u64, (lo, hi): (FE, F
 /// limbs' lookups also out and the key minted (the page above the line at
 /// `OFFSET = (lo + 8)/8 − 2^29`), accepted. The tie is one of three checks a
 /// carry off the line meets; it is the one in the row.
-#[test]
 fn a_source_carry_off_the_last_word_names_no_word() {
     let mut run = Run::with_pages(line_pages());
     let r = run.copy(ELF, LOW + 0x400, 16);
@@ -2476,7 +2452,6 @@ fn a_source_carry_off_the_last_word_names_no_word() {
 /// refused on the register bus alone. Control: x11's read out of COPY_W and
 /// the register file's answer to it left out, accepted (the source then any
 /// word the forger names).
-#[test]
 fn an_operand_carry_claimed_below_the_line_is_refused_by_the_register_read() {
     let mut run = Run::with_pages(line_pages());
     let r = run.copy(LINE - 8 + 3, LOW + 0x400, 4);
@@ -2514,7 +2489,6 @@ fn an_operand_carry_claimed_below_the_line_is_refused_by_the_register_read() {
 /// bus; with that key minted (a page at high word 2, `OFFSET = −2^29`), by the
 /// bit alone; with the bit also out, accepted: a source word read 8 GiB from
 /// where the call names it.
-#[test]
 fn a_carry_of_two_is_refused_by_its_bit() {
     let mut pages = line_pages();
     let high = 2u64 << 32;
@@ -2566,7 +2540,6 @@ fn copy_w_gap_without_its_carry(row: &[FE]) -> Vec<FE> {
 /// holds through the carry); its high words do not: refused by constraint 58
 /// alone. Control: 58 without the carry, accepted: a memset that writes 4 GiB
 /// below `src + 8`.
-#[test]
 fn a_memset_four_gib_below_its_gap_is_refused_by_the_gap_rule_s_carry() {
     let mut run = Run::with_pages(line_pages());
     let (src, n) = (LINE - 8 + 3, 4u64);
@@ -2605,7 +2578,6 @@ fn a_memset_four_gib_below_its_gap_is_refused_by_the_gap_rule_s_carry() {
 /// the walk's); nothing wrong is accepted without them. A real block needs an
 /// output of about 4 GiB to reach this key, which x254's final value against
 /// the output's length and the executor's one-mebibyte cap rule out.
-#[test]
 fn a_commit_whose_index_key_passes_the_last_word_is_refused_by_its_limb_check() {
     let mut run = Run::with_pages(line_pages());
     let (src, n) = (ELF + 0x40, 15u64);
@@ -2742,4 +2714,40 @@ fn the_ecall_receive_decodes_each_call_to_its_number() {
         assert!(lo < 1 << 32 && hi < 1 << 32, "row {row}: ({lo}, {hi})");
         assert_eq!(lo | hi << 32, number, "row {row}");
     }
+}
+
+/// Each COPY_W forgery is refused. One case per forgery above (its doc comment says
+/// which check refuses it); a failure names every case that failed.
+#[test]
+fn copy_w_forgeries_are_refused() {
+    crate::tables::run_cases!(
+        a_shift_changed_mid_call_is_refused_by_the_chain,
+        a_carried_word_not_the_previous_rows_is_refused_by_the_chain,
+        an_edge_write_changing_an_untouched_byte_is_refused_by_its_identity,
+        a_source_word_placed_but_not_read_is_refused_by_its_read_rule,
+        windows_that_skip_a_byte_or_leave_count_are_refused,
+        a_memset_with_another_gap_is_refused_by_the_gap_rule,
+        a_shifted_commit_is_refused_by_the_no_shift_rule,
+        a_copy_with_a_wrong_shift_reads_a_word_nothing_minted,
+        a_source_carry_cleared_at_the_last_word_names_a_key_nothing_minted,
+        a_destination_carry_cleared_at_the_last_word_is_refused_by_the_chain,
+        a_destination_carry_off_the_last_word_is_refused_by_its_tie_and_the_chain,
+        an_operand_carry_cleared_is_refused_by_the_register_read,
+        a_copy_of_2_to_the_32_bytes_or_more_is_refused_by_the_count_read,
+        later_source_words_from_elsewhere_are_refused_by_the_chain,
+        a_call_that_copies_past_its_count_is_refused_by_the_chain,
+        a_copy_that_turns_into_a_memset_is_refused_by_the_chain,
+        a_commit_and_a_copy_that_trade_their_rows_are_refused_by_the_chain,
+        a_count_that_runs_below_zero_is_refused_by_its_limb_checks,
+        a_destination_key_past_its_low_range_is_refused_by_the_word_bus,
+        a_source_key_past_its_low_range_is_refused_by_the_word_bus,
+        rows_after_the_first_at_another_time_are_refused_by_the_chain,
+        later_words_under_another_high_word_are_refused_by_the_chain,
+        a_copy_with_a_wrong_destination_offset_writes_words_nothing_minted,
+        a_source_carry_off_the_last_word_names_no_word,
+        an_operand_carry_claimed_below_the_line_is_refused_by_the_register_read,
+        a_carry_of_two_is_refused_by_its_bit,
+        a_memset_four_gib_below_its_gap_is_refused_by_the_gap_rule_s_carry,
+        a_commit_whose_index_key_passes_the_last_word_is_refused_by_its_limb_check,
+    );
 }

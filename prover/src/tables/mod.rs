@@ -233,3 +233,26 @@ impl MaxRowsConfig {
         }
     }
 }
+
+/// Runs every named case of a table test, then fails naming each case that
+/// panicked, so one failing case does not hide the others.
+#[cfg(test)]
+pub(crate) fn run_named_cases(cases: &[(&str, fn())]) {
+    let failed: Vec<&str> = cases
+        .iter()
+        .filter(|(_, case)| std::panic::catch_unwind(*case).is_err())
+        .map(|(name, _)| *name)
+        .collect();
+    assert!(failed.is_empty(), "failed cases: {failed:?}");
+}
+
+/// `run_cases!(a, b, ...)`: runs the case functions `a`, `b`, ... under their
+/// own names ([`run_named_cases`]).
+#[cfg(test)]
+macro_rules! run_cases {
+    ($($case:ident),* $(,)?) => {
+        $crate::tables::run_named_cases(&[$((stringify!($case), $case as fn())),*])
+    };
+}
+#[cfg(test)]
+pub(crate) use run_cases;

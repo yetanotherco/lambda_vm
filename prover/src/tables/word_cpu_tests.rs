@@ -845,7 +845,6 @@ fn each_records_lookups_are_its_rows_and_its_fields_its_access() {
 /// (outside the bytes read) carrying `+256`, the word unchanged: the LWU at
 /// `S + 2` claims its low byte one less. Refused by the `ARE_BYTES` pair
 /// holding the neighbour alone. Control: that pair removed.
-#[test]
 fn a_narrow_load_reading_a_split_byte_is_refused_by_its_pair() {
     let c = honest();
     let mut forged = c.bench();
@@ -874,7 +873,6 @@ fn a_narrow_load_reading_a_split_byte_is_refused_by_its_pair() {
 /// by that pair; control: the pair removed. And in its second word: the last
 /// byte read `+256` with the next one `−1` puts the result's high word past
 /// `2^32`; refused by that pair, control: removed.
-#[test]
 fn a_crossing_load_reading_a_split_byte_is_refused_by_its_pair() {
     let c = honest();
     let honest_bench = c.bench();
@@ -921,7 +919,6 @@ fn a_crossing_load_reading_a_split_byte_is_refused_by_its_pair() {
 /// then holds `0xAB` at the byte and the next byte one more: a byte store
 /// that writes two bytes. The forger's memory carries that word to the end.
 /// Refused by the `VALUE` pair; control: that pair removed.
-#[test]
 fn a_store_writing_a_split_register_byte_is_refused_by_its_pair() {
     let honest_cpu = honest();
     let ts = honest_cpu.ts_of(S + 1, store_flags(1));
@@ -965,7 +962,6 @@ fn a_store_writing_a_split_register_byte_is_refused_by_its_pair() {
 /// placement then forces zeros for the next word's two. Refused by the
 /// window (`READ4·(OFF_5 + OFF_6 + OFF_7) = 0`, constraint 15); control: the
 /// window removed.
-#[test]
 fn a_crossing_load_taken_as_one_word_is_refused_by_the_window() {
     let c = honest();
     let mut forged = c.bench();
@@ -1024,7 +1020,6 @@ fn a_crossing_load_taken_as_one_word_is_refused_by_the_window() {
 /// `1 + 3 − 2 = 2`) and places `B_1 + B_3 − B_2`, a byte that is not
 /// memory's. Refused by `OFF_2`'s bit (constraint 2); control: that bit
 /// removed.
-#[test]
 fn a_one_hot_that_is_not_bits_is_refused() {
     let mut c = honest();
     c.store(S + 0x40, 8, 0x0000_0000_4433_5011);
@@ -1054,7 +1049,6 @@ fn a_one_hot_that_is_not_bits_is_refused() {
 /// which no PAGE_W row mints: refused on the word bus alone. Control: PAGE_W's
 /// `OFFSET` the prover's (a spare private-input row at `3 + 1/8`) mints the
 /// forger's word at `8m + 1`, and the load reads whatever byte it likes there.
-#[test]
 fn a_narrow_load_at_a_wrong_offset_names_a_key_nothing_minted() {
     let c = honest();
     let mut forged = c.bench();
@@ -1146,7 +1140,6 @@ fn load2w_second_key_free() -> Vec<BusInteraction> {
 /// 8..16 are that word's, keyed at the next word. Refused on the word bus
 /// alone (no token holds that word at the next word's key). Control: the
 /// second key a free column, set to the other word.
-#[test]
 fn a_crossing_load_whose_second_word_is_elsewhere_is_refused() {
     let c = honest();
     let honest_bench = c.bench();
@@ -1270,7 +1263,6 @@ fn mint_at(
 /// spare row of the page below the line at `OFFSET = 2^15` (one past its last
 /// word) mints that key, and the load is accepted, so the token range is what
 /// refuses it.
-#[test]
 fn a_crossing_access_at_the_last_word_without_its_carry_names_a_key_nothing_minted() {
     let c = boundary();
     let ts = last_ts_of(&c, LAST + 4);
@@ -1322,7 +1314,6 @@ fn a_crossing_access_at_the_last_word_without_its_carry_names_a_key_nothing_mint
 /// (no PAGE_W key has that low word). With that key minted (a spare row of the
 /// page above the line at `OFFSET = −1`), by the tie alone; with the tie also
 /// taken out, accepted.
-#[test]
 fn a_carry_off_the_last_word_is_refused_by_the_tie_and_the_token_range() {
     let c = boundary();
     let ts = last_ts_of(&c, LAST - 4);
@@ -1385,7 +1376,6 @@ fn a_carry_off_the_last_word_is_refused_by_the_tie_and_the_token_range() {
 /// and on the word bus, its second key `(−2^32, 2)` or `(2^33, −1)`. With the
 /// first minted (a page at high word 2, a spare row at `OFFSET = −2^29`), by the
 /// bit alone; with the bit also taken out, accepted.
-#[test]
 fn a_carry_that_is_not_a_bit_is_refused_by_its_bit() {
     let c = boundary();
     let ts = last_ts_of(&c, LAST + 4);
@@ -1522,7 +1512,6 @@ fn a_crossing_store_at_the_last_word_holds_its_carry() {
 /// READ4 = 1` (`2·4 + 8 = 16`): it reads four bytes and returns a high word of
 /// 0 for a word whose high half is not. Refused by `SIGNED`'s bit
 /// (constraint 11); control: that bit removed.
-#[test]
 fn an_ld_taken_by_the_narrow_table_is_refused_by_the_signed_bit() {
     let c = honest();
     let mut forged = c.bench();
@@ -1578,7 +1567,6 @@ fn an_ld_taken_by_the_narrow_table_is_refused_by_the_signed_bit() {
 /// The twin is refused twice: by `MU`'s bit (constraint 24) and by the
 /// one-hot's sum `Σ OFF = MU` (constraint 8). Control: both removed; either
 /// alone still refuses it.
-#[test]
 fn a_minus_one_twin_paying_for_a_forged_sign_bit_is_refused() {
     let c = honest();
     let mut forged = c.bench();
@@ -1649,7 +1637,6 @@ fn every_word_tables_multiplicity_is_a_bit() {
 /// halves make it); with those four checks taken out of MEM_STORE8 (a control
 /// mutant) the forgery is accepted, so they are what keeps such a word out of
 /// memory.
-#[test]
 fn a_store_of_a_word_that_is_not_canonical_is_refused_by_its_half_checks() {
     let mut c = honest();
     let at = S + 0x48;
@@ -1702,7 +1689,6 @@ fn a_store_of_a_word_that_is_not_canonical_is_refused_by_its_half_checks() {
 /// `S + 1` produces a word whose byte 5 is one more, which the memory after it
 /// carries. Refused by the new high half's identity (MEM_STOREW constraint 16)
 /// alone; with that identity reading zero (a control mutant) it is accepted.
-#[test]
 fn a_store_changing_a_byte_it_does_not_write_is_refused_by_its_identity() {
     let honest_cpu = honest();
     let ts = honest_cpu.ts_of(S + 1, store_flags(1));
@@ -1733,7 +1719,6 @@ fn a_store_changing_a_byte_it_does_not_write_is_refused_by_its_identity() {
 /// ★ A byte load that returns a byte memory does not hold: the LBU at
 /// `S + 7` reads `0x88` and claims `0x55`. Refused by the placement (MEM_LOADW
 /// constraint 16) alone; with it reading zero (a control mutant) accepted.
-#[test]
 fn a_load_returning_a_byte_memory_does_not_hold_is_refused_by_the_placement() {
     let c = honest();
     let mut forged = c.bench();
@@ -1753,7 +1738,6 @@ fn a_load_returning_a_byte_memory_does_not_hold_is_refused_by_the_placement() {
 /// nothing: the key is the address (offset 0), the new word the old one, and
 /// a later load reads the old byte. Refused by the one-hot's sum (MEM_STOREW
 /// constraint 8) alone; with it reading zero (a control mutant) accepted.
-#[test]
 fn a_store_with_an_empty_one_hot_is_refused_by_its_sum() {
     let mut honest_cpu = honest();
     let at = S + 0x50;
@@ -2013,7 +1997,6 @@ fn every_word_table_constraint_breaks_alone_on_some_row() {
 /// the `MSB8` lookup alone, which ties the sign bit to the top byte read;
 /// with the table's `MSB8` sends taken out (a control mutant) each is
 /// accepted.
-#[test]
 fn a_signed_load_with_its_sign_bit_forged_clear_is_refused_by_its_msb8() {
     let mut c = honest();
     c.store(S + 0x30 + 0xF, 2, 0x9988);
@@ -2093,7 +2076,6 @@ fn a_signed_load_with_its_sign_bit_forged_clear_is_refused_by_its_msb8() {
 /// `VALUE` pairs (an SH at offset 7, an SW at 5, an SD at 3 and at 1, so the
 /// boundary falls in pair 0, 1, 2 and 3), each refused by its pair alone;
 /// with that pair taken out (a control mutant) each is accepted.
-#[test]
 fn a_crossing_store_splitting_its_bytes_at_the_word_boundary_is_refused_by_each_pair() {
     let cases: [(u64, u8, usize); 4] = [(7, 2, 0), (5, 4, 2), (3, 8, 4), (1, 8, 6)];
     let mut c = honest();
@@ -2146,7 +2128,6 @@ fn a_crossing_store_splitting_its_bytes_at_the_word_boundary_is_refused_by_each_
 /// low half the row writes is then `lo − 2^32`, and the page's final word
 /// carries it. Refused by that byte's `ARE_BYTES` pair alone; with the pair
 /// out, accepted (so the pair is what keeps the word out of memory).
-#[test]
 fn a_narrow_store_of_a_non_canonical_low_word_is_refused_by_its_value_pairs() {
     for (byte, shift) in [(0usize, 1u64 << 32), (3, 256)] {
         let mut c = honest();
@@ -2187,7 +2168,6 @@ fn a_narrow_store_of_a_non_canonical_low_word_is_refused_by_its_value_pairs() {
 /// `(lo − 2^32, hi + 1)`. MEM_STORE2W's dispatch value is its eight `VALUE`
 /// bytes as two words; the forger moves the carry between byte 3 (`−256`) and
 /// byte 4 (`+1`). Refused by `ARE_BYTES` alone.
-#[test]
 fn a_crossing_store_of_a_non_canonical_word_is_refused_by_its_value_pairs() {
     let mut c = honest();
     let at = S + 0x71;
@@ -2219,7 +2199,6 @@ fn a_crossing_store_of_a_non_canonical_word_is_refused_by_its_value_pairs() {
 /// An LD of the word then hands that pair to a register, and the page's final
 /// word carries it. Refused by the pair on `(VALUE_2, VALUE_3)` alone; with
 /// that pair out (the control) accepted.
-#[test]
 fn a_narrow_store_splitting_its_bytes_across_the_halves_is_refused_by_its_second_pair() {
     let mut c = honest();
     let at = S + 0x68;
@@ -2259,4 +2238,33 @@ fn a_narrow_store_splitting_its_bytes_across_the_halves_is_refused_by_its_second
     let control = without_pair(&mem_storew::bus_interactions(), sw::VALUE[2], sw::VALUE[3]);
     let v = verdict(&forged.with_interactions("MEM_STOREW", control));
     assert!(v.accepted(), "control: {v:?}");
+}
+
+/// Each word CPU table forgery is refused. One case per forgery above (its doc comment says
+/// which check refuses it); a failure names every case that failed.
+#[test]
+fn word_cpu_forgeries_are_refused() {
+    crate::tables::run_cases!(
+        a_narrow_load_reading_a_split_byte_is_refused_by_its_pair,
+        a_crossing_load_reading_a_split_byte_is_refused_by_its_pair,
+        a_store_writing_a_split_register_byte_is_refused_by_its_pair,
+        a_crossing_load_taken_as_one_word_is_refused_by_the_window,
+        a_one_hot_that_is_not_bits_is_refused,
+        a_narrow_load_at_a_wrong_offset_names_a_key_nothing_minted,
+        a_crossing_load_whose_second_word_is_elsewhere_is_refused,
+        a_crossing_access_at_the_last_word_without_its_carry_names_a_key_nothing_minted,
+        a_carry_off_the_last_word_is_refused_by_the_tie_and_the_token_range,
+        a_carry_that_is_not_a_bit_is_refused_by_its_bit,
+        an_ld_taken_by_the_narrow_table_is_refused_by_the_signed_bit,
+        a_minus_one_twin_paying_for_a_forged_sign_bit_is_refused,
+        a_store_of_a_word_that_is_not_canonical_is_refused_by_its_half_checks,
+        a_store_changing_a_byte_it_does_not_write_is_refused_by_its_identity,
+        a_load_returning_a_byte_memory_does_not_hold_is_refused_by_the_placement,
+        a_store_with_an_empty_one_hot_is_refused_by_its_sum,
+        a_signed_load_with_its_sign_bit_forged_clear_is_refused_by_its_msb8,
+        a_crossing_store_splitting_its_bytes_at_the_word_boundary_is_refused_by_each_pair,
+        a_narrow_store_of_a_non_canonical_low_word_is_refused_by_its_value_pairs,
+        a_crossing_store_of_a_non_canonical_word_is_refused_by_its_value_pairs,
+        a_narrow_store_splitting_its_bytes_across_the_halves_is_refused_by_its_second_pair,
+    );
 }

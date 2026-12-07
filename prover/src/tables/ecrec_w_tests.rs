@@ -300,7 +300,6 @@ fn memw_w_without_the_minus_one() -> Vec<BusInteraction> {
 /// (a) PAGE_W's `OFFSET` the forger's (a main column at `k + i + 1/2`), which
 /// mints the eight keys; (b) the step without its `−1`, each forged row
 /// consuming the token it produces. Both accepted.
-#[test]
 fn an_unaligned_ecrec_signature_reads_words_nothing_minted() {
     let k = 0x1000u64 / WORD_BYTES;
     let forged = bench(8 * k + 4);
@@ -416,7 +415,6 @@ pub(super) fn census_rows() -> Vec<Vec<FE>> {
 /// two read operands: the step without its `−1`, each forged read consuming
 /// the token it produces, accepted (a write changes its word, so it cannot
 /// consume its own token).
-#[test]
 fn an_unaligned_ecrec_operand_reads_or_writes_words_nothing_minted() {
     let aligned = [0x1000u64, MSG, OUT];
     for (which, what) in ["signature", "hash", "key and status"]
@@ -498,7 +496,6 @@ fn an_unaligned_ecrec_operand_reads_or_writes_words_nothing_minted() {
 /// success (0), or claims 5, is refused by that constraint alone; with it out,
 /// accepted (the status word written is the forger's, its MEMW_W write and its
 /// final following it).
-#[test]
 fn a_status_word_not_the_calls_is_refused_by_its_constraint() {
     let status = ecrec_w::NUM_CONSTRAINTS - 1;
     for claimed in [0u64, 5] {
@@ -553,7 +550,6 @@ fn no_key_op() -> EcrecOperation {
 /// status word 2. Claiming 1 (a bail) or 3 instead is refused by the status
 /// constraint alone; with it out, accepted: the status the guest reads is that
 /// constraint's.
-#[test]
 fn a_no_key_status_off_by_one_is_refused_by_its_constraint() {
     let status = ecrec_w::NUM_CONSTRAINTS - 1;
     let honest = bench_of(no_key_op(), |_| {});
@@ -591,7 +587,6 @@ fn a_no_key_status_off_by_one_is_refused_by_its_constraint() {
 /// ★ A key byte written beside a proven "no key": refused by that byte's
 /// zero-key constraint `(MU − OK + INF)·yQ_5` alone; with it out, accepted
 /// (the key bytes written are the forger's, beside status 2).
-#[test]
 fn a_key_under_no_key_is_refused_by_the_zero_key_constraint() {
     const Y5: usize = 917 + 32 + 5;
     let forged = bench_of(no_key_op(), |t| {
@@ -613,4 +608,17 @@ fn a_key_under_no_key_is_refused_by_the_zero_key_constraint() {
     });
     let v = verdict(&control);
     assert!(v.accepted(), "control: {v:?}");
+}
+
+/// Each ECREC_W forgery is refused. One case per forgery above (its doc comment says
+/// which check refuses it); a failure names every case that failed.
+#[test]
+fn ecrec_w_forgeries_are_refused() {
+    crate::tables::run_cases!(
+        an_unaligned_ecrec_signature_reads_words_nothing_minted,
+        an_unaligned_ecrec_operand_reads_or_writes_words_nothing_minted,
+        a_status_word_not_the_calls_is_refused_by_its_constraint,
+        a_no_key_status_off_by_one_is_refused_by_its_constraint,
+        a_key_under_no_key_is_refused_by_the_zero_key_constraint,
+    );
 }

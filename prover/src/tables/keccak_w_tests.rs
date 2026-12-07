@@ -465,7 +465,6 @@ impl Run {
 /// Refused by that byte's placement rule alone (`MSG_10 = s_10 · …` with
 /// `s_10 = 0`). Control: that rule removed, accepted — an 11-byte hash
 /// proved for a 10-byte call.
-#[test]
 fn a_byte_past_the_input_is_refused_by_its_placement() {
     let mut run = Run::new();
     let row = run.call(IN + 3, 10, OUT).start;
@@ -502,7 +501,6 @@ fn link_without_the_word() -> Vec<BusInteraction> {
 /// row 1 of an unaligned two-block call places other bytes from its `W_0`,
 /// which it does not read. Refused by the link alone, which carries the
 /// word. Control: the word taken out of the link, accepted.
-#[test]
 fn a_shared_word_not_the_previous_blocks_is_refused_by_the_link() {
     let mut run = Run::new();
     let row = run.call(IN + 5, 150, OUT).start + 1;
@@ -525,7 +523,6 @@ fn a_shared_word_not_the_previous_blocks_is_refused_by_the_link() {
 /// ★ A word placed without being read: the one row of a call clears `READ_1`
 /// (its block places that word's bytes) and invents them. Refused by that
 /// read rule alone. Control: the rule removed, accepted.
-#[test]
 fn a_word_placed_but_not_read_is_refused_by_its_read_rule() {
     let mut run = Run::new();
     let row = run.call(IN + 2, 30, OUT).start;
@@ -549,7 +546,6 @@ fn a_word_placed_but_not_read_is_refused_by_its_read_rule() {
 /// forger changes byte 1 of the first (its low half), then byte 6 of the
 /// fifth (its high half). Refused by that half's identity alone. Control:
 /// the identity removed, accepted.
-#[test]
 fn a_digest_write_changing_an_untouched_byte_is_refused_by_its_identity() {
     let cases: [(usize, usize, usize, Eval); 2] = [
         (
@@ -603,7 +599,6 @@ fn a_digest_write_changing_an_untouched_byte_is_refused_by_its_identity() {
 /// consume tokens nothing minted, refused on the word bus alone. Control:
 /// PAGE_W's `OFFSET` the forger's (a main column, set to `m + 3/8` and
 /// `m + 1 + 3/8`), which mints the two keys, accepted.
-#[test]
 fn a_call_with_a_wrong_offset_reads_words_nothing_minted() {
     let m = 0x1800u64 / WORD_BYTES;
     let ptr = 8 * m + 3;
@@ -798,7 +793,6 @@ fn sponge_rule_forgery(check: SpongeCheck, ptr: u64, len: u64, forge: impl Fn(&m
 /// read with a hole at block byte 17 and byte 20 (past the input, in a word
 /// the row reads) read instead. The count holds, the `0x01` lands in the
 /// hole and byte 18 drops by one: the hash of another message.
-#[test]
 fn a_hole_in_the_read_mask_is_refused_by_the_prefix_rule() {
     sponge_rule_forgery(SpongeCheck::Prefix, IN + 3, 20, |run| {
         let row = run.calls[0].start;
@@ -817,7 +811,6 @@ fn a_hole_in_the_read_mask_is_refused_by_the_prefix_rule() {
 /// ★ The count on the last row (`LAST·(COUNT − Σ s_i) = 0`): a 137-byte call
 /// at offset 5 whose last block reads none of its one byte: the hash of the
 /// first 136 bytes.
-#[test]
 fn a_last_block_reading_less_than_its_count_is_refused_by_the_count_rule() {
     sponge_rule_forgery(SpongeCheck::CountOnLast, IN + 5, 137, |run| {
         let row = run.calls[0].start + 1;
@@ -832,7 +825,6 @@ fn a_last_block_reading_less_than_its_count_is_refused_by_the_count_rule() {
 /// ★ The last block holds at most 135 bytes (`LAST·FULL_16 = 0`): a 136-byte
 /// aligned call as one full last block, its padding folded into it: one
 /// permutation where Keccak takes two.
-#[test]
 fn a_full_last_block_is_refused_by_the_last_block_bound() {
     let ptr = (0..64u64)
         .map(|m| IN + 8 * m)
@@ -852,7 +844,6 @@ fn a_full_last_block_is_refused_by_the_last_block_bound() {
 /// ★ A row that is not last reads a whole block (`(MU − LAST)(1 − FULL_16)
 /// = 0`): block 1 of an aligned 600-byte call reads 135 bytes, so a `0x01`
 /// lands inside the input.
-#[test]
 fn a_short_middle_block_is_refused_by_the_whole_block_rule() {
     sponge_rule_forgery(SpongeCheck::FullUnlessLast, IN, 600, |run| {
         let row = run.calls[0].start + 1;
@@ -868,7 +859,6 @@ fn a_short_middle_block_is_refused_by_the_whole_block_rule() {
 /// capacity): a one-block call whose permutation starts from a state with
 /// one rate bit set and one capacity byte set (`PREV_0 = 1`, `INPUT_150 =
 /// 0x5a`): a digest that is not the input's.
-#[test]
 fn a_call_from_a_nonzero_state_is_refused_by_the_zero_first_state() {
     use executor::vm::instruction::execution::keccak_f1600;
     sponge_rule_forgery(SpongeCheck::FirstState, IN, 20, |run| {
@@ -890,7 +880,6 @@ fn a_call_from_a_nonzero_state_is_refused_by_the_zero_first_state() {
 /// aligned 600-byte call swapped, each row's `SRC_END` set to the next row's
 /// address − 1, and each row's unread last word the next row's first, so
 /// the link holds. The ends' halves are the honest ones permuted.
-#[test]
 fn swapped_blocks_are_refused_by_the_block_end() {
     sponge_rule_forgery(SpongeCheck::AddressHalves, IN, 600, |run| {
         let r = run.calls[0].start;
@@ -980,7 +969,6 @@ fn row_refused_only_by(check: SpongeCheck, at: usize, edit: impl Fn(&mut Vec<FE>
 }
 
 /// ★ `(FIRST + LAST)(1 − MU) = 0`: a padding row claiming to start a call.
-#[test]
 fn a_first_flag_off_a_row_is_refused_only_by_its_check() {
     let [_, _, padding] = hand_built_rows().1;
     row_refused_only_by(SpongeCheck::FlagsOnSponge, padding, |row| {
@@ -990,7 +978,6 @@ fn a_first_flag_off_a_row_is_refused_only_by_its_check() {
 
 /// ★ `(1 − MU)·s_0 = 0`: a padding row reading lane 0 (the prefix rule
 /// holds; its offsets are all zero, so it places nothing and reads no word).
-#[test]
 fn a_read_off_a_row_is_refused_only_by_its_check() {
     let [_, _, padding] = hand_built_rows().1;
     row_refused_only_by(SpongeCheck::ReadsOnSponge, padding, |row| {
@@ -999,7 +986,6 @@ fn a_read_off_a_row_is_refused_only_by_its_check() {
 }
 
 /// ★ `FIRST·TIMESTAMP_1 = 0`: the first row claiming block 1.
-#[test]
 fn a_first_row_off_block_zero_is_refused_only_by_its_rule() {
     let [first, ..] = hand_built_rows().1;
     row_refused_only_by(SpongeCheck::FirstBlock, first, |row| {
@@ -1010,7 +996,6 @@ fn a_first_row_off_block_zero_is_refused_only_by_its_rule() {
 /// ★ The `PART` bits: the last block's last read byte counted twice (`PART =
 /// 2`), `COUNT` one higher and that byte's `MSG` twice its word byte, so the
 /// count, the prefix rule and the placement all hold.
-#[test]
 fn a_part_bit_of_two_is_refused_only_by_the_mask_bits() {
     let [_, last, _] = hand_built_rows().1;
     row_refused_only_by(SpongeCheck::MaskBits, last, |row| {
@@ -1077,7 +1062,6 @@ fn link_forgery(p: usize, ptr: u64, len: u64, same_digest: bool, forge: impl Fn(
 /// block (two input bytes, both in the carried word, so the row reads no
 /// word) takes offset 3, placing the carried word's bytes 3 and 4 (the
 /// first block's last two) instead of 5 and 6: another message's digest.
-#[test]
 fn an_offset_changed_mid_call_is_refused_by_the_link() {
     link_forgery(LINK_OFFSET, IN + 5, 138, false, |run| {
         let row = run.calls[0].start + 1;
@@ -1093,7 +1077,6 @@ fn an_offset_changed_mid_call_is_refused_by_the_link() {
 
 /// ★ The count rides the link: a 186-byte call whose second block takes 10
 /// bytes, not 50: the digest of the first 146 bytes.
-#[test]
 fn a_count_changed_mid_call_is_refused_by_the_link() {
     link_forgery(LINK_COUNT, IN, 186, false, |run| {
         let row = run.calls[0].start + 1;
@@ -1108,7 +1091,6 @@ fn a_count_changed_mid_call_is_refused_by_the_link() {
 /// ★ The block's address rides the link: an aligned 186-byte call whose
 /// second block is read 0x108 further on (the first block's unread last
 /// word the forger's): bytes that are not the input's hashed.
-#[test]
 fn a_block_read_from_elsewhere_mid_call_is_refused_by_the_link() {
     link_forgery(LINK_SRC_LO, IN, 186, false, |run| {
         let first = run.calls[0].start;
@@ -1131,7 +1113,6 @@ fn a_block_read_from_elsewhere_mid_call_is_refused_by_the_link() {
 /// ★ The digest's address rides the link: a two-block call whose last row
 /// writes the digest 0x100 past `out` (the same digest, written elsewhere,
 /// `out` untouched).
-#[test]
 fn a_digest_written_elsewhere_mid_call_is_refused_by_the_link() {
     link_forgery(LINK_OUT_LO, IN, 186, true, |run| {
         let row = run.calls[0].start + 1;
@@ -1144,7 +1125,6 @@ fn a_digest_written_elsewhere_mid_call_is_refused_by_the_link() {
 /// writes the digest at another time than the call's ECALL (memory as it
 /// stood then: here the same, so the same digest). Every later block holds
 /// the call's `T` by the link's first field alone, so the link refuses it.
-#[test]
 fn a_later_block_at_another_timestamp_is_refused_by_the_link() {
     link_forgery(LINK_TS, IN, 186, true, |run| {
         let row = run.calls[0].start + 1;
@@ -1215,7 +1195,6 @@ fn every_absorb_lookup_refuses_a_permutation_input_not_the_block() {
 /// less) to the unused byte 2 (256 more): the word read is memory's, the
 /// byte hashed is not. Refused by that pair's `ARE_BYTES` alone; accepted
 /// with the pair out: the digest of another message.
-#[test]
 fn an_edge_word_split_between_an_unused_and_an_input_byte_is_refused_by_its_pair() {
     let honest = {
         let mut run = Run::new();
@@ -1537,4 +1516,33 @@ fn keccak_w_filled_by_row_ranges_is_the_table_filled_in_one_pass() {
         );
         assert_ne!(cells(&skipped).0, whole.0, "{form:?}: the mutant is seen");
     }
+}
+
+/// Each KECCAK_W forgery is refused. One case per forgery above (its doc comment says
+/// which check refuses it); a failure names every case that failed.
+#[test]
+fn keccak_w_forgeries_are_refused() {
+    crate::tables::run_cases!(
+        a_byte_past_the_input_is_refused_by_its_placement,
+        a_shared_word_not_the_previous_blocks_is_refused_by_the_link,
+        a_word_placed_but_not_read_is_refused_by_its_read_rule,
+        a_digest_write_changing_an_untouched_byte_is_refused_by_its_identity,
+        a_call_with_a_wrong_offset_reads_words_nothing_minted,
+        a_hole_in_the_read_mask_is_refused_by_the_prefix_rule,
+        a_last_block_reading_less_than_its_count_is_refused_by_the_count_rule,
+        a_full_last_block_is_refused_by_the_last_block_bound,
+        a_short_middle_block_is_refused_by_the_whole_block_rule,
+        a_call_from_a_nonzero_state_is_refused_by_the_zero_first_state,
+        swapped_blocks_are_refused_by_the_block_end,
+        a_first_flag_off_a_row_is_refused_only_by_its_check,
+        a_read_off_a_row_is_refused_only_by_its_check,
+        a_first_row_off_block_zero_is_refused_only_by_its_rule,
+        a_part_bit_of_two_is_refused_only_by_the_mask_bits,
+        an_offset_changed_mid_call_is_refused_by_the_link,
+        a_count_changed_mid_call_is_refused_by_the_link,
+        a_block_read_from_elsewhere_mid_call_is_refused_by_the_link,
+        a_digest_written_elsewhere_mid_call_is_refused_by_the_link,
+        a_later_block_at_another_timestamp_is_refused_by_the_link,
+        an_edge_word_split_between_an_unused_and_an_input_byte_is_refused_by_its_pair,
+    );
 }

@@ -633,7 +633,6 @@ fn the_word_format_census_takes_sha256() {
 /// ★ A result that is not the compression (one output byte off, memory
 /// written with it) breaks the feed-forward identity of its word and
 /// nothing else. Mutant: the eight identities taken out, accepted.
-#[test]
 fn a_forged_result_breaks_the_feed_forward() {
     let ops = honest_ops(&[ONE]);
     let mut t = tables_of(&ops);
@@ -667,7 +666,6 @@ fn a_forged_result_breaks_the_feed_forward() {
 /// result one above the true word, the carry the field element that
 /// balances the identity. Refused by the carry's bit check alone. Mutant:
 /// the carries' bit checks taken out, accepted.
-#[test]
 fn a_carry_that_is_no_bit_forges_a_result() {
     let ops = honest_ops(&[ONE]);
     let mut t = tables_of(&ops);
@@ -712,7 +710,6 @@ fn a_carry_that_is_no_bit_forges_a_result() {
 /// rows. Mutant: the check taken out, accepted. (No wrong result was found
 /// this way: every partner of the row counts its tokens at bits, so the two
 /// rows must agree; the check keeps the trace canonical.)
-#[test]
 fn mu_that_is_no_bit_is_refused() {
     let ops = honest_ops(&[ONE]);
     let honest = honest_bench(&[ONE]);
@@ -743,7 +740,6 @@ fn mu_that_is_no_bit_is_refused() {
 /// the one x11 names. Refused on the register reads alone. Mutant: that
 /// register's read taken out (the register file's answer left unused),
 /// accepted.
-#[test]
 fn a_pointer_that_is_not_its_register_is_refused() {
     for (register, forged) in [
         (
@@ -796,7 +792,6 @@ fn a_pointer_that_is_not_its_register_is_refused() {
 /// ★ A compression no ECALL made (the CPU calls nothing at its timestamp;
 /// the registers hold its pointers): refused on the `Ecall` bus alone.
 /// Mutant: the core's ECALL receive taken out, accepted.
-#[test]
 fn a_compression_without_its_call_is_refused() {
     let t = tables_of(&honest_ops(&[ONE]));
     let mut b = bench_of(
@@ -824,7 +819,6 @@ fn a_compression_without_its_call_is_refused() {
 /// ★ A block that is not memory's (one byte flipped, the rounds and the
 /// schedule the forged block's): refused on the word bus alone. Mutant: the
 /// block's eight reads taken out, accepted.
-#[test]
 fn a_block_that_is_not_memorys_is_refused() {
     let mut ops = honest_ops(&[ONE]);
     ops[0].message[5] ^= 1;
@@ -861,7 +855,6 @@ fn a_block_that_is_not_memorys_is_refused() {
 /// ★ A state that is not memory's (one byte flipped, the rounds the forged
 /// state's): refused on the word bus alone. Mutant: the state's four
 /// accesses taken out (nothing then writes the result either), accepted.
-#[test]
 fn a_state_that_is_not_memorys_is_refused() {
     let mut ops = honest_ops(&[ONE]);
     ops[0].state[5] ^= 1;
@@ -894,7 +887,6 @@ fn a_state_that_is_not_memorys_is_refused() {
 /// first word is `2^16` lower than memory's. Refused by that byte pair's
 /// `ARE_BYTES` alone. Mutant: the block's byte pairs taken out, accepted,
 /// with a wrong result in memory.
-#[test]
 fn a_block_byte_that_is_no_byte_forges_the_block() {
     let honest = honest_ops(&[ONE]);
     let (b0, b1) = (honest[0].message[0], honest[0].message[1]);
@@ -946,7 +938,6 @@ fn a_block_byte_that_is_no_byte_forges_the_block() {
 /// the rounds start from an `h` `2^16` lower and the feed-forward adds the
 /// forged word. Refused by that byte pair's `ARE_BYTES` alone. Mutant: the
 /// state's byte pairs taken out, accepted, with a wrong result in memory.
-#[test]
 fn a_state_byte_that_is_no_byte_forges_the_state() {
     // A state whose word 7 can borrow and whose feed-forward does not carry
     // once the borrow is taken.
@@ -1014,7 +1005,6 @@ fn a_state_byte_that_is_no_byte_forges_the_state() {
 /// little-endian word written to memory is `2^16 − 1` higher. Refused by
 /// that byte pair's `ARE_BYTES` alone. Mutant: the result's byte pairs taken
 /// out, accepted, with a wrong word in memory.
-#[test]
 fn a_result_byte_that_is_no_byte_writes_a_wrong_word() {
     let ops = honest_ops(&[ONE]);
     let out = ops[0].result();
@@ -1086,7 +1076,6 @@ fn memw_w_without_the_minus_one() -> Vec<BusInteraction> {
 /// refusal rests on: (a) the zero page's `OFFSET` the forger's (`k + i +
 /// 1/2`), which mints the eight keys; (b) the step without its `−1`, each
 /// forged read consuming the token it produces. Both accepted.
-#[test]
 fn an_unaligned_block_reads_words_nothing_minted() {
     let k = 0x1000u64 / WORD_BYTES;
     let call = Call {
@@ -1150,7 +1139,6 @@ fn an_unaligned_block_reads_words_nothing_minted() {
 /// executor refuses all three calls): each names keys no page mints (its
 /// first words are minted, the crossing ones are not), refused on the word
 /// bus alone.
-#[test]
 fn an_unaligned_or_crossing_state_reads_words_nothing_minted() {
     for state in [0x1004, MID + 0x3_FFF0, STACK + 0x3_FFF0] {
         let call = Call {
@@ -1182,7 +1170,6 @@ fn core_with_state_at_t() -> Vec<BusInteraction> {
 /// `T` would access each such word twice at one timestamp, and the strict
 /// step refuses the second access (its step `−1` is no half). The real chip
 /// takes the same call (`chained_calls_and_overlapping_operands_are_accepted`).
-#[test]
 fn a_state_replaced_at_t_cannot_take_an_overlapping_block() {
     let call = Call {
         ts: TS,
@@ -1248,7 +1235,6 @@ fn the_round_constants_are_the_verifiers() {
 /// `ShaK` alone. Mutant: the constants looked up by value only (the index
 /// taken out of both sides of `ShaK`, a set-membership lookup), accepted,
 /// with a wrong result in memory.
-#[test]
 fn a_round_constant_is_its_rounds() {
     use executor::sha256::K;
     let ops = honest_ops(&[ONE]);
@@ -1288,7 +1274,6 @@ fn a_round_constant_is_its_rounds() {
 /// ★ A schedule row that looks back at a wrong earlier word (`w[i−7]`
 /// off by one, its output recomputed so its own identity holds): refused on
 /// `ShaM` alone.
-#[test]
 fn a_schedule_dependency_is_the_earlier_words() {
     let mut b = honest_bench(&[ONE]);
     let name = sha256::SCHEDULE_NAME;
@@ -1450,7 +1435,6 @@ fn same(x: &Table, y: &Table) -> bool {
 /// balances; refused by `(1 − MU)·AMOUNT = 0` on the padding row alone.
 /// Mutant: that constraint taken out, accepted, with a wrong result in
 /// memory.
-#[test]
 fn a_padding_row_cannot_offer_a_schedule_word() {
     use sha256_schedule as sc;
     let ops = honest_ops(&[ONE]);
@@ -1532,7 +1516,6 @@ fn a_padding_row_cannot_offer_a_schedule_word() {
 /// check taken out, accepted. (As on the core, no wrong result was found
 /// this way; the checks keep the traces canonical against the μ = −1 twin,
 /// whose range-check sends would be receives.)
-#[test]
 fn a_round_or_schedule_mu_that_is_no_bit_is_refused() {
     let ops = honest_ops(&[ONE]);
     let minus = |k: u64| FE::zero() - FE::from(k);
@@ -1599,7 +1582,6 @@ fn a_round_or_schedule_mu_that_is_no_bit_is_refused() {
 /// forged `a'`. Refused by the carries' `ARE_BYTES` alone. Mutant: that send
 /// taken out of the round's interactions, accepted, with a wrong result in
 /// memory.
-#[test]
 fn a_round_carry_that_is_no_byte_forges_a_round() {
     let ops = honest_ops(&[ONE]);
     let op = &ops[0];
@@ -1672,7 +1654,6 @@ fn judge_wide(bench: &Bench) -> Verdict {
 /// and the feed-forward follow. Refused on `BYTE_ALU` alone (the lookups
 /// with an operand no byte). Mutant: BITWISE's AND and XOR rows extended
 /// past bytes ([`judge_wide`]), accepted, with a wrong result in memory.
-#[test]
 fn a_round_byte_that_is_no_byte_forges_maj() {
     use sha256_round as r;
     let ops = honest_ops(&[ONE]);
@@ -1858,7 +1839,6 @@ fn put_round_sums(t: &mut Table, i: usize, sum_a: i128, sum_e: i128) -> (u32, u3
 /// still bytes; the later rounds and the feed-forward follow. Refused by
 /// that one bit check alone. Mutant: the 32 bit checks of that word taken
 /// out, accepted, with a wrong result in memory.
-#[test]
 fn a_round_bit_that_is_no_bit_forges_a_round() {
     use executor::sha256::{K, round, sigma};
     use sha256_round as r;
@@ -1950,7 +1930,6 @@ fn a_round_bit_that_is_no_bit_forges_a_round() {
 /// feed-forward follow. Refused by that one bit check alone. Mutant: the 32
 /// bit checks of that word taken out, accepted, with a wrong result in
 /// memory.
-#[test]
 fn a_schedule_bit_that_is_no_bit_forges_a_word() {
     use executor::sha256::sigma;
     use sha256_schedule as sc;
@@ -2055,7 +2034,6 @@ fn a_schedule_bit_that_is_no_bit_forges_a_word() {
 /// the later rounds and the feed-forward follow. Refused by the carries'
 /// `ARE_BYTES` alone. Mutant: that send taken out, accepted, with a wrong
 /// result in memory.
-#[test]
 fn a_round_e_carry_that_is_no_byte_forges_a_round() {
     use sha256_round as r;
     let ops = honest_ops(&[ONE]);
@@ -2112,7 +2090,6 @@ fn a_round_e_carry_that_is_no_byte_forges_a_round() {
 /// Refused on `BYTE_ALU` alone (the lookups with an operand no byte).
 /// Mutant: BITWISE's AND and XOR rows extended past bytes
 /// ([`judge_wide`]), accepted, with a wrong result in memory.
-#[test]
 fn a_round_byte_of_c_f_or_g_that_is_no_byte_forges_a_round() {
     use executor::sha256::{K, sigma};
     use sha256_round as r;
@@ -2214,7 +2191,6 @@ fn without_half(interactions: Vec<BusInteraction>, column: usize) -> Vec<BusInte
 /// alone.) Mutant: that send taken out, accepted, memory still the true
 /// result: the check keeps the trace canonical rather than stopping a wrong
 /// digest.
-#[test]
 fn a_round_half_that_is_no_half_is_refused() {
     use sha256_round as r;
     let ops = honest_ops(&[ONE]);
@@ -2271,7 +2247,6 @@ fn a_round_half_that_is_no_half_is_refused() {
 /// round 63 on the forged word: refused by the `ARE_BYTES` pair of the index
 /// offset and the carry alone (mutant: that send taken out, accepted, with a
 /// wrong result in memory).
-#[test]
 fn a_schedule_half_or_carry_out_of_range_is_refused() {
     use sha256_round as r;
     use sha256_schedule as sc;
@@ -2356,7 +2331,6 @@ fn a_schedule_half_or_carry_out_of_range_is_refused() {
 /// ★ The chain's end: the core's `LAST[0]` one off, its feed-forward output
 /// and carry following it (the core's own row holds and memory takes the
 /// moved word), round 63 intact: refused on `ShaRound` alone.
-#[test]
 fn the_core_takes_the_last_rounds_state() {
     let ops = honest_ops(&[ONE]);
     let op = &ops[0];
@@ -2380,7 +2354,6 @@ fn the_core_takes_the_last_rounds_state() {
 /// row is still refused on `ShaM`, where its look-back at `w[−1]` names an
 /// index no provider offers (the core offers words 0..15, schedule rows from
 /// 16 on).
-#[test]
 fn a_schedule_row_below_sixteen_looks_back_at_no_word() {
     use sha256_schedule as sc;
     let ops = honest_ops(&[ONE]);
@@ -2421,7 +2394,6 @@ fn a_schedule_row_below_sixteen_looks_back_at_no_word() {
 /// held as `(lo + 2^16, hi − 1)`, the same word on every bus, so nothing
 /// moves but the low limb; refused by that limb's `IS_HALF` alone. Mutant:
 /// that send taken out, accepted, memory the true result.
-#[test]
 fn a_low_half_that_is_no_half_is_refused() {
     use sha256_round as r;
     use sha256_schedule as sc;
@@ -2875,4 +2847,40 @@ fn the_tables_are_cut_at_their_rows() {
     for r in 0..sha256_k::NUM_ROWS {
         assert_eq!(get(k, r, sha256_k::MU), FE::from(3u64));
     }
+}
+
+/// Each SHA-256 table forgery is refused. One case per forgery above (its doc comment says
+/// which check refuses it); a failure names every case that failed.
+#[test]
+fn sha256_forgeries_are_refused() {
+    crate::tables::run_cases!(
+        a_forged_result_breaks_the_feed_forward,
+        a_carry_that_is_no_bit_forges_a_result,
+        mu_that_is_no_bit_is_refused,
+        a_pointer_that_is_not_its_register_is_refused,
+        a_compression_without_its_call_is_refused,
+        a_block_that_is_not_memorys_is_refused,
+        a_state_that_is_not_memorys_is_refused,
+        a_block_byte_that_is_no_byte_forges_the_block,
+        a_state_byte_that_is_no_byte_forges_the_state,
+        a_result_byte_that_is_no_byte_writes_a_wrong_word,
+        an_unaligned_block_reads_words_nothing_minted,
+        an_unaligned_or_crossing_state_reads_words_nothing_minted,
+        a_state_replaced_at_t_cannot_take_an_overlapping_block,
+        a_round_constant_is_its_rounds,
+        a_schedule_dependency_is_the_earlier_words,
+        a_padding_row_cannot_offer_a_schedule_word,
+        a_round_or_schedule_mu_that_is_no_bit_is_refused,
+        a_round_carry_that_is_no_byte_forges_a_round,
+        a_round_byte_that_is_no_byte_forges_maj,
+        a_round_bit_that_is_no_bit_forges_a_round,
+        a_schedule_bit_that_is_no_bit_forges_a_word,
+        a_round_e_carry_that_is_no_byte_forges_a_round,
+        a_round_byte_of_c_f_or_g_that_is_no_byte_forges_a_round,
+        a_round_half_that_is_no_half_is_refused,
+        a_schedule_half_or_carry_out_of_range_is_refused,
+        the_core_takes_the_last_rounds_state,
+        a_schedule_row_below_sixteen_looks_back_at_no_word,
+        a_low_half_that_is_no_half_is_refused,
+    );
 }
