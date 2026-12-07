@@ -8454,7 +8454,9 @@ mod segmented_tests {
     /// MEMW op's checks).
     fn lt_ops(n: usize) -> Vec<LtOperation> {
         let mut x = 0x9e37_79b9_7f4a_7c15u64;
-        let mut rhs = 1000u64;
+        // Above every delta subtracted below, so `lhs` stays below `rhs` in
+        // arms 3 to 5 (`rhs` only grows, by at most 8 an op).
+        let mut rhs = 1u64 << 41;
         (0..n)
             .map(|i| {
                 x ^= x << 13;
