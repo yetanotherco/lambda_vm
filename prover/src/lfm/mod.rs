@@ -112,7 +112,7 @@ pub use instr::{Addr, ArenaId, BaseOp, ExtOp, Instr};
 pub use statement::LFM_MACHINE_VERSION;
 pub use transcript_replay::{Candidate, TranscriptReplay};
 pub use validator::{LfmViolation, validate};
-pub use word::{LfmWord, base_word, ext_word, pack_digest, unpack_digest};
+pub use word::{LfmWord, base_word, ext_word};
 
 // The algebraic `StarkHash` configurations this differential drives the host
 // with are `#[cfg(not(feature = "cuda"))]` — inexpressible under cuda, by

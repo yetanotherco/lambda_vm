@@ -440,13 +440,6 @@ fn canonical_helper_sanity() {
     assert_eq!(GoldilocksField::canonical(fe(5).value()), 5);
 }
 
-#[test]
-fn digest_packing_round_trips() {
-    let w: LfmWord = core::array::from_fn(|i| fe(0xDEAD_0000 + i as u64));
-    let packed = super::word::pack_digest(&w);
-    assert_eq!(super::word::unpack_digest(&packed), w);
-}
-
 // ==================== Transcript emitter guards ====================
 //
 // Moved from the deleted machine tests: each guards an assert the BLAKE3
