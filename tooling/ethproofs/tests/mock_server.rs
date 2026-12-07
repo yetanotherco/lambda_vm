@@ -1,0 +1,430 @@
+//! The client against a local mock of the EthProofs API (127.0.0.1 only) and
+//! fake tools (shell scripts standing in for `cli` and the converter). No test
+//! reaches any external service.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use base64::Engine;
+use ethproofs_client::client::{DryRun, Http, PostOutcome, Sink, url_may_carry_key};
+use ethproofs_client::payload::{BlockRef, CreateCluster, DeploymentType, Proved, verifier_id};
+use ethproofs_client::pipeline::{BlockJob, Tools, Witness, run_block};
+use serde_json::{Value, json};
+
+#[derive(Clone, Debug)]
+struct Request {
+    method: String,
+    path: String,
+    authorization: Option<String>,
+    body: Value,
+}
+
+/// Serves one scripted `(status, body)` reply a connection, records each
+/// request, and stops after the script.
+struct Mock {
+    url: String,
+    seen: Arc<Mutex<Vec<Request>>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Mock {
+    fn start(replies: Vec<(u16, &'static str)>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/api/v0", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        let handle = std::thread::spawn(move || {
+            for (status, reply) in replies {
+                let (stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut parts = line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let path = parts.next().unwrap_or("").to_owned();
+                let mut length = 0usize;
+                let mut authorization = None;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    let header = header.trim_end();
+                    if header.is_empty() {
+                        break;
+                    }
+                    let (name, value) = header.split_once(':').unwrap();
+                    match name.to_ascii_lowercase().as_str() {
+                        "content-length" => length = value.trim().parse().unwrap(),
+                        "authorization" => authorization = Some(value.trim().to_owned()),
+                        _ => {}
+                    }
+                }
+                let mut body = vec![0u8; length];
+                reader.read_exact(&mut body).unwrap();
+                record.lock().unwrap().push(Request {
+                    method,
+                    path,
+                    authorization,
+                    body: serde_json::from_slice(&body).unwrap_or(Value::Null),
+                });
+                let mut stream = stream;
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        Self {
+            url,
+            seen,
+            handle: Some(handle),
+        }
+    }
+
+    fn requests(mut self) -> Vec<Request> {
+        self.handle.take().unwrap().join().unwrap();
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+fn http(url: &str) -> Http {
+    Http::new(url, "test-key".into())
+        .unwrap()
+        .with_retries(3, Duration::from_millis(1))
+}
+
+#[test]
+fn stage_bodies_match_the_api_schema() {
+    let block = BlockRef {
+        block_number: 25368400,
+        cluster_id: 3,
+    };
+    assert_eq!(
+        serde_json::to_value(&block).unwrap(),
+        json!({"block_number": 25368400, "cluster_id": 3})
+    );
+    let proved = Proved::new(block.clone(), 8912, Some(20296269), b"proof", "vid".into()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&proved).unwrap(),
+        json!({
+            "block_number": 25368400,
+            "cluster_id": 3,
+            "proving_time": 8912,
+            "proving_cycles": 20296269,
+            "proof": "cHJvb2Y=",
+            "verifier_id": "vid",
+        })
+    );
+    // Cycles are optional in the API: omitted, not null.
+    let no_cycles = Proved::new(block.clone(), 1, None, b"p", "v".into()).unwrap();
+    assert!(
+        serde_json::to_value(&no_cycles)
+            .unwrap()
+            .get("proving_cycles")
+            .is_none()
+    );
+    // The API refuses these; refuse them before sending.
+    assert!(Proved::new(block.clone(), 0, None, b"p", "v".into()).is_err());
+    assert!(Proved::new(block.clone(), 1, Some(0), b"p", "v".into()).is_err());
+    assert!(Proved::new(block, 1, None, b"", "v".into()).is_err());
+}
+
+#[test]
+fn cluster_body_matches_the_api_schema() {
+    let body = CreateCluster {
+        name: "lambda-vm-1x5090".into(),
+        zkvm_version_id: 7,
+        num_gpus: 1,
+        hardware_description: Some("1x RTX 5090, 16-core CPU".into()),
+        deployment_type: DeploymentType::OnPrem,
+    };
+    body.validate().unwrap();
+    assert_eq!(
+        serde_json::to_value(&body).unwrap(),
+        json!({
+            "name": "lambda-vm-1x5090",
+            "zkvm_version_id": 7,
+            "num_gpus": 1,
+            "hardware_description": "1x RTX 5090, 16-core CPU",
+            "deployment_type": "on-prem",
+        })
+    );
+    let long = CreateCluster {
+        name: "x".repeat(51),
+        ..body.clone()
+    };
+    assert!(long.validate().is_err());
+    let zero = CreateCluster {
+        num_gpus: 0,
+        ..body
+    };
+    assert!(zero.validate().is_err());
+}
+
+#[test]
+fn verifier_id_names_the_elf_and_the_profile() {
+    let a = verifier_id(b"elf-a", 2);
+    assert!(a.starts_with("lambda-vm:elf-blake3:"));
+    assert!(a.ends_with(":c2"));
+    assert_ne!(a, verifier_id(b"elf-b", 2));
+    assert_ne!(a, verifier_id(b"elf-a", 1));
+}
+
+#[test]
+fn http_posts_with_the_bearer_key_and_reads_the_proof_id() {
+    let mock = Mock::start(vec![(200, r#"{"proof_id": 42}"#)]);
+    let mut client = http(&mock.url);
+    let body = json!({"block_number": 100, "cluster_id": 1});
+    let outcome = client.post("/proofs/queued", &body).unwrap();
+    assert_eq!(outcome, PostOutcome::Accepted { proof_id: Some(42) });
+    let seen = mock.requests();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].method, "POST");
+    assert_eq!(seen[0].path, "/api/v0/proofs/queued");
+    assert_eq!(seen[0].authorization.as_deref(), Some("Bearer test-key"));
+    assert_eq!(seen[0].body, body);
+}
+
+#[test]
+fn http_retries_a_server_error_then_succeeds() {
+    let mock = Mock::start(vec![
+        (500, "oops"),
+        (502, "oops"),
+        (200, r#"{"proof_id": 1}"#),
+    ]);
+    let mut client = http(&mock.url);
+    let outcome = client.post("/proofs/proving", &json!({})).unwrap();
+    assert_eq!(outcome, PostOutcome::Accepted { proof_id: Some(1) });
+    assert_eq!(mock.requests().len(), 3);
+}
+
+#[test]
+fn http_does_not_retry_a_client_error() {
+    let mock = Mock::start(vec![(401, "Invalid API key")]);
+    let mut client = http(&mock.url);
+    let err = client.post("/proofs/queued", &json!({})).unwrap_err();
+    assert!(err.contains("HTTP 401"), "{err}");
+    assert!(err.contains("Invalid API key"), "{err}");
+    assert_eq!(mock.requests().len(), 1);
+}
+
+#[test]
+fn http_reads_409_as_already_proved() {
+    let mock = Mock::start(vec![(409, "Proof already proved")]);
+    let mut client = http(&mock.url);
+    let outcome = client.post("/proofs/proved", &json!({})).unwrap();
+    assert_eq!(outcome, PostOutcome::AlreadyProved);
+    assert_eq!(mock.requests().len(), 1);
+}
+
+#[test]
+fn http_gives_up_after_its_attempts() {
+    let mock = Mock::start(vec![(503, ""), (503, ""), (503, "")]);
+    let mut client = http(&mock.url);
+    let err = client.post("/proofs/queued", &json!({})).unwrap_err();
+    assert!(err.contains("after 3 attempts"), "{err}");
+    assert_eq!(mock.requests().len(), 3);
+}
+
+#[test]
+fn the_key_only_goes_over_https_or_to_this_machine() {
+    assert!(url_may_carry_key("https://example.invalid/api/v0"));
+    assert!(url_may_carry_key("http://127.0.0.1:8080/api/v0"));
+    assert!(url_may_carry_key("http://localhost/api/v0"));
+    assert!(url_may_carry_key("http://[::1]:9/api/v0"));
+    assert!(!url_may_carry_key("http://example.invalid/api/v0"));
+    assert!(!url_may_carry_key(
+        "http://127.0.0.1.example.invalid/api/v0"
+    ));
+    assert!(!url_may_carry_key("ftp://127.0.0.1/"));
+    assert!(Http::new("http://example.invalid/api/v0", "k".into()).is_err());
+    assert!(Http::new("https://example.invalid/api/v0", " ".into()).is_err());
+    let debug = format!(
+        "{:?}",
+        Http::new("https://example.invalid", "secret".into()).unwrap()
+    );
+    assert!(!debug.contains("secret"), "{debug}");
+}
+
+#[test]
+fn dry_run_prints_and_sends_nothing() {
+    let mut out = Vec::new();
+    let mut sink = DryRun::new(&mut out);
+    let body = json!({"block_number": 100, "cluster_id": 1, "proof": "QUJD"});
+    assert_eq!(
+        sink.post("/proofs/proved", &body).unwrap(),
+        PostOutcome::DryRun
+    );
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.starts_with("DRY RUN POST /proofs/proved "), "{text}");
+    // The proof is summarised, not printed.
+    assert!(!text.contains("QUJD"), "{text}");
+    assert!(text.contains("<base64, 4 chars"), "{text}");
+}
+
+// ---- The whole block against fake tools ----
+
+const BLOCK: u64 = 25368400;
+const PROOF: &[u8] = b"fake proof bytes";
+
+fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\nset -e\n{body}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// A converter that writes an input naming `block`, and a `cli` whose
+/// `verify` exits with `verify_exit`.
+fn fake_tools(dir: &Path, block: u64, verify_exit: u8) -> Tools {
+    let converter = script(
+        dir,
+        "converter",
+        &format!(
+            "printf input > \"$2\"\necho \"wrote $2 (5 bytes): 1 block(s) from mainnet starting at #{block}, 3 transaction(s), 63000 gas\""
+        ),
+    );
+    let cli = script(
+        dir,
+        "cli",
+        &format!(
+            r#"case "$1" in
+  prove) out=""; while [ $# -gt 0 ]; do [ "$1" = "--output" ] && out="$2"; shift; done
+         printf '{proof}' > "$out"; echo "Output: 00"; echo "Proving time: 1.234s (the levels driver's clock)";;
+  execute) echo "Cycles: 4242";;
+  verify) exit {verify_exit};;
+  *) exit 64;;
+esac"#,
+            proof = String::from_utf8_lossy(PROOF)
+        ),
+    );
+    Tools {
+        cli,
+        converter,
+        replay: None,
+    }
+}
+
+fn job(dir: &Path) -> BlockJob {
+    let elf = dir.join("ethrex.elf");
+    std::fs::write(&elf, b"\x7fELF fake").unwrap();
+    let cache = dir.join("cache.json");
+    std::fs::write(&cache, b"{}").unwrap();
+    BlockJob {
+        block_number: BLOCK,
+        cluster_id: 9,
+        elf,
+        witness: Witness::Cache(cache),
+        work_dir: dir.join("work"),
+        compression: 2,
+        verify: true,
+    }
+}
+
+#[test]
+fn a_block_posts_queued_proving_proved_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let tools = fake_tools(dir.path(), BLOCK, 0);
+    let job = job(dir.path());
+    let mock = Mock::start(vec![
+        (200, r#"{"proof_id": 5}"#),
+        (200, r#"{"proof_id": 5}"#),
+        (200, r#"{"proof_id": 5}"#),
+    ]);
+    let mut client = http(&mock.url);
+    let mut log = Vec::new();
+    let report = run_block(&job, &tools, &mut client, &mut log).unwrap();
+    let seen = mock.requests();
+    let paths: Vec<_> = seen.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/api/v0/proofs/queued",
+            "/api/v0/proofs/proving",
+            "/api/v0/proofs/proved"
+        ]
+    );
+    let block = json!({"block_number": BLOCK, "cluster_id": 9});
+    assert_eq!(seen[0].body, block);
+    assert_eq!(seen[1].body, block);
+    let proved = &seen[2].body;
+    assert_eq!(proved["block_number"], BLOCK);
+    assert_eq!(proved["cluster_id"], 9);
+    assert_eq!(proved["proving_time"], 1234);
+    assert_eq!(proved["proving_cycles"], 4242);
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(proved["proof"].as_str().unwrap())
+            .unwrap(),
+        PROOF
+    );
+    assert_eq!(
+        proved["verifier_id"],
+        verifier_id(b"\x7fELF fake", 2).as_str()
+    );
+    assert_eq!(report.proving_time_ms, 1234);
+    assert_eq!(report.cycles, Some(4242));
+    assert_eq!(report.proof_bytes, PROOF.len());
+    // The full proved body is kept on disk, byte for byte what was posted.
+    let kept: Value =
+        serde_json::from_slice(&std::fs::read(&report.proved_body_path).unwrap()).unwrap();
+    assert_eq!(&kept, proved);
+}
+
+#[test]
+fn a_refused_proof_is_never_posted_as_proved() {
+    let dir = tempfile::tempdir().unwrap();
+    let tools = fake_tools(dir.path(), BLOCK, 1);
+    let job = job(dir.path());
+    let mut out = Vec::new();
+    let mut sink = DryRun::new(&mut out);
+    let err = run_block(&job, &tools, &mut sink, &mut Vec::new()).unwrap_err();
+    assert!(err.contains("failed"), "{err}");
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("/proofs/queued"), "{text}");
+    assert!(text.contains("/proofs/proving"), "{text}");
+    assert!(!text.contains("/proofs/proved"), "{text}");
+}
+
+#[test]
+fn a_witness_for_another_block_is_refused_before_proving() {
+    let dir = tempfile::tempdir().unwrap();
+    let tools = fake_tools(dir.path(), BLOCK + 1, 0);
+    let job = job(dir.path());
+    let mut out = Vec::new();
+    let mut sink = DryRun::new(&mut out);
+    let err = run_block(&job, &tools, &mut sink, &mut Vec::new()).unwrap_err();
+    assert!(err.contains("not block"), "{err}");
+    let text = String::from_utf8(out).unwrap();
+    assert!(!text.contains("/proofs/proving"), "{text}");
+    assert!(!job.work_dir.join(format!("proof_{BLOCK}.bin")).exists());
+}
+
+#[test]
+fn the_dry_run_pipeline_prints_three_stages() {
+    let dir = tempfile::tempdir().unwrap();
+    let tools = fake_tools(dir.path(), BLOCK, 0);
+    let job = job(dir.path());
+    let mut out = Vec::new();
+    let mut sink = DryRun::new(&mut out);
+    let report = run_block(&job, &tools, &mut sink, &mut Vec::new()).unwrap();
+    assert_eq!(report.outcomes.len(), 3);
+    assert!(
+        report
+            .outcomes
+            .iter()
+            .all(|(_, o)| *o == PostOutcome::DryRun)
+    );
+    let text = String::from_utf8(out).unwrap();
+    assert_eq!(text.lines().count(), 3, "{text}");
+}

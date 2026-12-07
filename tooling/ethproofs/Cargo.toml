@@ -1,0 +1,27 @@
+[package]
+name = "ethproofs-client"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Proves one Ethereum block with the lambda-vm CLI and builds (or posts) the EthProofs submissions"
+
+# Detached workspace: the HTTP client and its TLS stack stay out of the prover's
+# dependency graph, its lint and its release binary. The prover is driven as a
+# subprocess (the `cli` binary), so this crate does not depend on it.
+[workspace]
+
+[[bin]]
+name = "ethproofs-client"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+blake3 = { version = "1.5", default-features = false, features = ["std"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Blocking HTTP with rustls; only used when `--submit` is given.
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+
+[dev-dependencies]
+tempfile = "3"
