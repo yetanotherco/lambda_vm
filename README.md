@@ -157,9 +157,10 @@ To add a new Rust guest, drop a project under `executor/programs/rust/<name>/` a
 
 - The Instruction Set Architecture is RISCV64IM
 - The proof system is transparent (no trusted setup) and post-quantum secure (hash-based)
-- **128-bit security target.** The weakest round is 129.06 bits given mutual correlated
-  agreement up to the Johnson radius. Summing all errors in the default published block proof
-  gives about 123 bits. BLAKE3's 256-bit output caps the claim at 128 bits. [BCHKS25 Theorem 4.6](https://www.math.toronto.edu/swastik/rs-proximity-gaps-2025.pdf#page=28)
+- **128-bit security target.** The weakest round is 129.06 bits under [BCHKS25 Theorem 4.6](https://www.math.toronto.edu/swastik/rs-proximity-gaps-2025.pdf#page=28)
+  (mutual correlated agreement up to the Johnson radius), whose bound is proven in
+  [DKT26 Theorem 5.12](https://eprint.iacr.org/2026/2056) and machine-checked in [ArkLib](https://github.com/Verified-zkEVM/ArkLib). Summing all errors in the default
+  published block proof gives about 123 bits. BLAKE3's 256-bit output caps the claim at 128 bits.
 - The codebase of the whole project must be simple and minimalistic
 
 ## Design principles
