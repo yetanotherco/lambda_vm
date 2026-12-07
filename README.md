@@ -220,7 +220,7 @@ To run all tests across the project use
 ### ASM Tests
 
 In order to add a new asm test you should add the `.s` file under `executor/programs/asm`
-Then add the corresponding test under `executor/tests/asm.rs`
+Then add its name to `EXIT_ZERO_PROGRAMS` in `executor/tests/asm.rs`
 
 To run them you can use
 
