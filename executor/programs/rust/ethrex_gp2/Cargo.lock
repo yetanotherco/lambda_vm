@@ -448,11 +448,13 @@ version = "0.1.0"
 dependencies = [
  "crypto",
  "ethrex-crypto",
+ "evm",
  "lambda-vm-ethrex-crypto",
  "lambda-vm-syscalls",
  "primitives",
  "ssz",
  "stateless",
+ "trie",
 ]
 
 [[package]]
@@ -1270,4 +1272,3 @@ source = "git+https://github.com/eth-act/zkvm-standards?rev=d1191c57b5c19c13e4ad
 dependencies = [
  "bindgen",
 ]
-
