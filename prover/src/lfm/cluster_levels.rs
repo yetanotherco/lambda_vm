@@ -948,27 +948,18 @@ fn fill_range_leaf(
     Ok(LeafArena::Streamed(Box::new(filled)))
 }
 
+/// Leaf `leaf` of a plan of several leaves, bound by evaluation to its own
+/// ([`cluster_bounds`]).
 pub(crate) fn prebuild_leaf(
     plan: &WhirBlockPlan,
     leaf: usize,
-    closed: bool,
     clock: Clock,
 ) -> Result<LeafPrebuild, String> {
-    // The closed program of a one-owner plan keeps the prepared binding (a
-    // version-0x81 file); a leaf of several is bound by evaluation.
-    let (program, bound) = if closed {
-        (plan.closed_block_program_staged(clock)?, None)
-    } else {
-        (
-            plan.leaf_program_marked_staged(leaf, clock)?.0,
-            Some(cluster_bounds(plan)?.leaves[leaf]),
-        )
-    };
     LeafPrebuild::new(
-        program,
+        plan.leaf_program_marked_staged(leaf, clock)?.0,
         level_rounds(plan),
         LastLevel::pinned(),
-        bound,
+        Some(cluster_bounds(plan)?.leaves[leaf]),
         clock,
     )
 }
@@ -988,7 +979,7 @@ pub(crate) fn prove_leaf_staged(
     arena: &[Vec<super::LfmWord>],
     clock: Clock,
 ) -> Result<(WlfmChild, WlfmProof), String> {
-    let pre = prebuild_leaf(plan, leaf, false, clock)?;
+    let pre = prebuild_leaf(plan, leaf, clock)?;
     prove_prebuilt_leaf(plan, leaf, pre, arena, clock)
 }
 

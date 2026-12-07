@@ -375,25 +375,13 @@ impl CardDecode {
     }
 }
 
-/// CPU's `height` rows into `dst` (`height × CPU_COLUMNS` words,
-/// column-major): one a log, read with its entry of `decode`, then the padding
-/// rows, every row's timestamp the table's own `4·(row + 1)`. Refused when a log's pc has
-/// no DECODE row (the host fill's `MissingInstruction`). All on `stream`;
-/// returns once the kernel is done.
-pub fn fill_cpu_from_logs_into(
-    stream: &Arc<CudaStream>,
-    logs: &[LogC],
-    decode: &CardDecode,
-    height: usize,
-    dst: &mut CudaViewMut<u64>,
-) -> Result<FillTimes> {
-    fill_cpu_rows_into(stream, logs, &[], decode, height, dst)
-}
-
-/// [`fill_cpu_from_logs_into`] under the register format that checks a CPU
-/// row's register accesses in the row itself: `dst` holds
-/// [`CPU_IN_ROW_COLUMNS`] columns, the last five from `sides` (one a log; the
-/// padding rows' zero).
+/// CPU's `height` rows into `dst` (`height × CPU_IN_ROW_COLUMNS` words,
+/// column-major) under the register format that checks a CPU row's register
+/// accesses in the row itself: one a log, read with its entry of `decode`,
+/// then the padding rows, every row's timestamp the table's own
+/// `4·(row + 1)`; the last five columns from `sides` (one a log; the padding
+/// rows' zero). Refused when a log's pc has no DECODE row (the host fill's
+/// `MissingInstruction`). All on `stream`; returns once the kernel is done.
 pub fn fill_cpu_in_row_from_logs_into(
     stream: &Arc<CudaStream>,
     logs: &[LogC],
