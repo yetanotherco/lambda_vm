@@ -6,16 +6,26 @@
 //! The payload is the block's header fields and its EIP-2718 transactions; the
 //! witness is the cache's raw trie nodes and codes and its ancestor headers,
 //! oldest first, which must be contiguous and end at the parent. The execution
-//! request lists are not in the cache, only their hash: a block whose requests
-//! hash is not that of three empty lists is refused here.
+//! request lists are not in the cache, only their hash: for a block whose requests
+//! hash is not that of empty lists, the block is executed natively with ethrex
+//! (the converter's revision, under mainnet's rules) and the requests it produces
+//! are taken, after their hash is checked against the header's.
 //!
 //! The input is then validated natively with GP2's host crypto, and the tool
 //! prints the 43-byte `StatelessValidationResult` and the stage it stopped at.
 //!
 //! Usage: gp2-input <cache.json> <output_path>
 
+use std::sync::Arc;
+
 use ethrex_common::types::Block;
-use ethrex_common::types::block_execution_witness::{RpcExecutionWitness, decode_witness_headers};
+use ethrex_common::types::block_execution_witness::{
+    GuestProgramState, RpcExecutionWitness, decode_witness_headers,
+};
+use ethrex_common::types::requests::{EncodedRequests, compute_requests_hash};
+use ethrex_config::networks::{Network, PublicNetwork};
+use ethrex_crypto::NativeCrypto;
+use ethrex_vm::{Evm, GuestProgramStateWrapper};
 use gp2_ssz::PayloadFork;
 use gp2_ssz::encode::Input;
 use serde::Deserialize;
@@ -24,7 +34,7 @@ use serde::Deserialize;
 struct Cache {
     blocks: Vec<Block>,
     witness: RpcExecutionWitness,
-    network: serde_json::Value,
+    network: Network,
 }
 
 /// sha256 of nothing: EIP-7685's requests hash when every request list is empty.
@@ -33,16 +43,62 @@ const EMPTY_REQUESTS_HASH: [u8; 32] = [
     0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
 ];
 
+/// The block's execution requests, by executing it natively over the witness, checked
+/// against the header's requests hash: (deposits, withdrawals, consolidations), each the
+/// concatenation of its SSZ items, which EIP-7685's request data is.
+fn native_requests(
+    block: &Block,
+    witness: RpcExecutionWitness,
+) -> Result<[Vec<u8>; 3], Box<dyn std::error::Error>> {
+    let chain_config = Network::PublicNetwork(PublicNetwork::Mainnet)
+        .get_genesis()?
+        .config;
+    let headers = decode_witness_headers(&witness.headers)?;
+    let witness = witness.into_execution_witness(
+        chain_config,
+        block.header.number,
+        &headers,
+        &NativeCrypto,
+    )?;
+    let crypto: Arc<dyn ethrex_crypto::Crypto + Send + Sync> = Arc::new(NativeCrypto);
+    let state = GuestProgramState::from_witness(witness, crypto.as_ref())?;
+    let db = GuestProgramStateWrapper::new(state, crypto.clone());
+    let mut vm = Evm::new_for_l1(db, crypto);
+    let (result, _) = vm.execute_block(block)?;
+    let encoded: Vec<EncodedRequests> = result.requests.iter().map(|r| r.encode()).collect();
+    if Some(compute_requests_hash(&encoded)) != block.header.requests_hash {
+        return Err("native execution's requests do not hash to the header's".into());
+    }
+    let mut lists: [Vec<u8>; 3] = Default::default();
+    for request in &encoded {
+        let Some((&kind, data)) = request.0.split_first() else {
+            continue;
+        };
+        let list = lists
+            .get_mut(usize::from(kind))
+            .ok_or_else(|| format!("request type {kind} has no 0x1401 list"))?;
+        list.extend_from_slice(data);
+    }
+    Ok(lists)
+}
+
+/// `bytes` cut into `N`-byte items, or an error when it does not divide.
+fn items<const N: usize>(bytes: &[u8]) -> Result<Vec<[u8; N]>, Box<dyn std::error::Error>> {
+    let (items, rest) = bytes.as_chunks::<N>();
+    if !rest.is_empty() {
+        return Err(format!("{} request bytes are no whole {N}-byte items", bytes.len()).into());
+    }
+    Ok(items.to_vec())
+}
+
 fn build(cache: Cache) -> Result<Input, Box<dyn std::error::Error>> {
     let [block] = <[Block; 1]>::try_from(cache.blocks).map_err(|_| "one block per input")?;
     let header = &block.header;
-    if header.requests_hash.map(|hash| hash.0) != Some(EMPTY_REQUESTS_HASH) {
-        return Err(format!(
-            "block {} has execution requests ({:?}); the cache holds only their hash",
-            header.number, header.requests_hash
-        )
-        .into());
-    }
+    let requests = if header.requests_hash.map(|hash| hash.0) == Some(EMPTY_REQUESTS_HASH) {
+        Default::default()
+    } else {
+        native_requests(&block, cache.witness.clone())?
+    };
 
     let mut ancestors = decode_witness_headers(&cache.witness.headers)?
         .into_iter()
@@ -105,6 +161,9 @@ fn build(cache: Cache) -> Result<Input, Box<dyn std::error::Error>> {
         .map(|hash| hash.0)
         .collect();
     input.parent_beacon_block_root = header.parent_beacon_block_root.ok_or("no beacon root")?.0;
+    input.requests.deposits = items(&requests[0])?;
+    input.requests.withdrawals = items(&requests[1])?;
+    input.requests.consolidations = items(&requests[2])?;
     input.state = cache
         .witness
         .state
@@ -130,9 +189,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let cache: Cache =
         serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(cache_path)?))?;
-    if cache.network != serde_json::json!("mainnet")
-        && cache.network != serde_json::json!({"PublicNetwork": "Mainnet"})
-    {
+    if cache.network != Network::PublicNetwork(PublicNetwork::Mainnet) {
         return Err(format!(
             "only mainnet blocks: the cache's network is {}",
             cache.network
@@ -147,13 +204,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (result, stage) = gp2_stateless::run_with_stage(&bytes, &gp2_crypto::HostCrypto);
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
     println!(
-        "wrote {out_path} ({} bytes): block {} with {} transactions, {} state nodes, {} codes, {} headers",
+        "wrote {out_path} ({} bytes): block {} with {} transactions, {} state nodes, {} codes, {} headers, requests {}/{}/{}",
         bytes.len(),
         input.payload.block_number,
         input.payload.transactions.len(),
         input.state.len(),
         input.codes.len(),
         input.headers.len(),
+        input.requests.deposits.len(),
+        input.requests.withdrawals.len(),
+        input.requests.consolidations.len(),
     );
     println!(
         "native result {} valid={} stage={stage:?}",
