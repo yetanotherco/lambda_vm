@@ -457,7 +457,6 @@ dependencies = [
  "bincode",
  "blake3",
  "digest",
- "lambda-vm-syscalls",
  "math",
  "math-cuda",
  "rayon",
