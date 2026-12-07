@@ -2513,6 +2513,40 @@ fn a_surplus_schedule_row_changes_nothing() {
     assert_eq!(final_state(&b, STATE), op.result());
 }
 
+/// ★ A live schedule row's `AMOUNT` may be any field element and its word is
+/// still the true one: the row of index 40 copied into a padding row with
+/// `AMOUNT = p − 1` (an offer that acts as a read), its original and the four
+/// rows it reads (38, 33, 25, 24) one higher, is accepted with the true
+/// result; the same copy with its output moved by one is refused.
+#[test]
+fn a_live_schedule_rows_amount_may_be_any_element() {
+    use sha256_schedule as sc;
+    let ops = honest_ops(&[ONE]);
+    let op = &ops[0];
+    let (from, to) = (40 - 16, 48);
+    let copied = |out_delta: u64| {
+        let mut t = tables_of(&ops);
+        for c in 0..sc::WIDTH {
+            assert_eq!(get(&t.schedule, to, c), FE::zero(), "row {to} is padding");
+            let x = get(&t.schedule, from, c);
+            set(&mut t.schedule, to, c, x);
+        }
+        set(&mut t.schedule, to, sc::AMOUNT, FE::zero() - FE::one());
+        for i in [40, 38, 33, 25, 24] {
+            assert_eq!(get(&t.schedule, i - 16, sc::INDEX), FE::from(i as u64));
+            add(&mut t.schedule, i - 16, sc::AMOUNT, 1);
+        }
+        add(&mut t.schedule, to, sc::OUT, out_delta);
+        bench_of(&[ONE], t, sha256::bus_interactions(), core_constraints)
+    };
+    let b = copied(0);
+    let v = judge(&b);
+    assert!(v.accepted(), "{v:?}");
+    assert_eq!(final_state(&b, STATE), op.result());
+    let v = judge(&copied(1));
+    assert!(!v.accepted(), "a moved output: {v:?}");
+}
+
 /// ★ The round and schedule chips' own constraints (upstream's mutations):
 /// a core result byte moved to 256 (it breaks the feed-forward identity; the
 /// byte check itself is a lookup this per-table evaluator does not see, see

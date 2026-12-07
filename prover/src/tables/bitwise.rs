@@ -65,7 +65,7 @@ pub mod cols {
     pub const MSB8: usize = 6;
     /// MSB of halfword (X + 256*Y): ((X + 256*Y) >> 15) & 1
     pub const MSB16: usize = 7;
-    /// Zero check: (X == 0 && Y == 0) ? 1 : 0
+    /// Zero check: (X == 0 && Y == 0 && Z == 0) ? 1 : 0
     pub const ZERO: usize = 8;
     /// Shift left result: ((X + 256*Y) << Z) & 0xFFFF
     pub const SLL: usize = 9;

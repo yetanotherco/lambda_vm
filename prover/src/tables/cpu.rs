@@ -1,7 +1,8 @@
 //! CPU table for the 64-bit VM.
 //!
 //! The CPU table is the central execution table. Following `spec/src/cpu.toml`
-//! it is narrow (37 columns): there are no per-opcode one-hot ALU selectors and
+//! it is narrow (37 columns, 42 with the in-row register slots): there are no
+//! per-opcode one-hot ALU selectors and
 //! no `*_ext_bit`/`arg1` columns. Instead each row carries:
 //! - top-level flags `ALU/ADD/SUB/MEMORY/BRANCH/ECALL` (+ `word_instr`),
 //! - the packed `alu_flags`/`mem_flags` bytes (the chips unpack them), and
@@ -17,8 +18,8 @@
 //!   (`*W`) instruction is delegated to the CPU32 table, which does its own
 //!   register I/O and sign-extension. On a `word_instr` row the main CPU is a
 //!   pure delegate: all operational flags are 0 and only the PC advances.
-//! - `MEMW` register read/write (×3), `BRANCH`, `ECALL`, inline-PC `memory`
-//!   tokens, and `ARE_BYTES`/`IS_HALF` range checks.
+//! - register and PC tokens on `Reg` (the in-row slots: rs1, rs2, rd, pc),
+//!   `BRANCH`, `ECALL`, and `ARE_BYTES`/`IS_HALF` range checks.
 //!
 //! `JALR` is virtual: under `BRANCH` the `mem_flags` byte only ever holds the
 //! JALR bit (the memory-width bits are 0), so `mem_flags ∈ {0,1} = JALR` and the

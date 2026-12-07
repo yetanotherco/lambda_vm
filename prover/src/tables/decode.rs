@@ -114,8 +114,8 @@ fn rows_of(instructions: &U64HashMap<Instruction>) -> Vec<(u64, Instruction)> {
 ///
 /// ## Padding
 ///
-/// Empty rows use pc=7 with EBREAK=1, which makes them unprovable
-/// since CPU asserts EBREAK=0.
+/// Empty rows hold pc = 1 with every flag 0 and multiplicity 0. There is no
+/// EBREAK flag: EBREAK is a trap word, and a trap word's pc has no row.
 pub fn generate_decode_trace(
     instructions: &U64HashMap<Instruction>,
 ) -> (TraceTable<GoldilocksField, GoldilocksExtension>, PcToRow) {

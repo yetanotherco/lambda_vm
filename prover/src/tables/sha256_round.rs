@@ -35,7 +35,7 @@ pub const W: usize = 110;
 /// The spec keeps the two carries virtual. They are columns here because
 /// recovering them as expressions needs a multiply by 2^-32, and a bus value's
 /// coefficients are i64 — which that constant does not fit. Two columns out of
-/// sixty, and the constraint is the same either way.
+/// 114, and the constraint is the same either way.
 pub const CARRY_A: usize = 111;
 pub const CARRY_E: usize = 112;
 pub const MU: usize = 113;

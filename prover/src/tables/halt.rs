@@ -42,10 +42,9 @@ pub mod cols {
 /// Generates the HALT trace table from the halt timestamp.
 ///
 /// This produces a single-row table with the timestamp split into DWordWL format.
-/// The HALT table expects exactly one ECALL per execution: the executor stops on the
-/// first ECALL, so a valid trace always contains exactly one. If a program had multiple
-/// ECALLs, the CPU would send multiple bus interactions but HALT only receives one,
-/// causing a bus imbalance and proof failure.
+/// The HALT table holds exactly one row: the executor stops at the first halt call
+/// (ECALL 93), and the register chain allows one HALT row (two would produce the
+/// same register at the same timestamp twice). Other ECALLs go to their own tables.
 pub fn generate_halt_trace(
     timestamp: u64,
     next_pc: u64,

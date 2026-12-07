@@ -28,9 +28,10 @@ pub struct PageConfig {
     /// (`DEFAULT_PAGE_SIZE`); any offset at or past `v.len()` is read as zero.
     pub init_values: Option<Vec<u8>>,
     /// Whether this page holds private input data.
-    /// Private-input pages are NOT preprocessed — the verifier does not see
-    /// the init values. Instead, all columns (including OFFSET and INIT)
-    /// are committed as main trace and constrained via the memory bus.
+    /// A private-input page's INIT values are NOT preprocessed — the verifier
+    /// does not see them: they are main trace, each half range-checked, and
+    /// tied to the memory by the word bus. Its OFFSET is preprocessed, as on
+    /// every page table.
     pub is_private_input: bool,
 }
 

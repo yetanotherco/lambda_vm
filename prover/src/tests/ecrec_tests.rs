@@ -186,6 +186,40 @@ fn constraints_hold_on_generated_trace() {
     }
 }
 
+/// ★ The bail contract: status 1 is "not computed", never "invalid". A row
+/// may bail on a valid signature (the vectors' first, a computed row when
+/// honest): every constraint holds, and the row writes status 1 with a zero
+/// key. The guest then recovers the key in software (`ethrex-crypto`'s
+/// `recover_key`, which on the host is exactly that path; its known-answer
+/// tests give the signer's address).
+#[test]
+fn a_row_may_bail_on_a_valid_signature() {
+    let (sig, msg, par, ..) = vectors()[0];
+    assert!(
+        op(&sig, &msg, par).witness.ok,
+        "an honest row computes the key"
+    );
+    let le = |be: &[u8]| -> [u8; 32] {
+        let mut v: [u8; 32] = be.try_into().expect("32 bytes");
+        v.reverse();
+        v
+    };
+    let mut bail = op(&sig, &msg, par);
+    bail.witness = ecsm::EcrecWitness::unresolved(le(&sig[..32]), le(&sig[32..]), le(&msg), par);
+    let main = row_of(&[bail], 0);
+    assert_eq!(failing(main.clone()), Vec::<usize>::new());
+    assert_eq!(main[cols::MU], FE::one());
+    assert_eq!(main[cols::OK], FE::zero());
+    assert_eq!(
+        main[cols::NQR] + main[cols::INF],
+        FE::zero(),
+        "status MU - OK = 1"
+    );
+    for c in (cols::XQ..cols::XQ + 32).chain(cols::YQ..cols::YQ + 32) {
+        assert_eq!(main[c], FE::zero(), "key byte {c}");
+    }
+}
+
 /// The other root of R: no `H` makes `yR[0] = 2·H + PAR` hold for the opposite
 /// parity, so R's sign is pinned by the x13 value.
 #[test]

@@ -17,11 +17,17 @@
 //! range-checked words into a range-checked word only needs the carry bounded,
 //! and the carry of four 32-bit values does not reach a byte.
 //!
-//! A row with `MU = 1` may offer its word at `AMOUNT = 0`, so a prover can
-//! add a surplus row, for instance at index 64, computed from true earlier
-//! words, that feeds nothing. It changes nothing: a round's index is held to
-//! 0..63 by its `ShaK` lookup, so no round reads such a word, and every round
-//! input and the digest stay the call's.
+//! `AMOUNT` is free on a row with `MU = 1`: any field element, `0` (a surplus
+//! row, for instance at index 64, that feeds nothing) or `p − 1` (an offer that
+//! acts as a read) included. Every live row still holds the true `w[INDEX]`, by
+//! induction on the index: each `ShaM` offer is the core's (indices 0..15, the
+//! block's words, at `MU · amount(i)`) or a live schedule row's (index 16..271
+//! by `ARE_BYTES[INDEX − 16, CARRY]`); a live row makes its four reads, at
+//! `INDEX − 2, −7, −15, −16`, at multiplicity 1, so each needs an offer of that
+//! exact tuple, from the core or a live row at a smaller index, which holds the
+//! true word; and the row's sum fixes its output from them. `AMOUNT` only
+//! decides how many readers a true word has. A round's index is held to 0..63
+//! by its `ShaK` lookup, so every round input and the digest stay the call's.
 //!
 //! The index offset `INDEX − 16` goes to `ARE_BYTES` beside the carry, but a
 //! row below 16 is refused without it too: its look-back at `w[INDEX − 16]`

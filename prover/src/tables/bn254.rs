@@ -59,6 +59,13 @@ use executor::bn254::{BN254_SYSCALL_NUMBER, Bn254Call, OP_MUL};
 
 use super::bitwise::{BitwiseOperation, BitwiseOperationType};
 use super::fp381::{col_plus, packed, register_read, term, word_of_limbs};
+
+// `register_read` sends at FP381's `MU` with FP381's `TIMESTAMP_1`: BN254's
+// register reads are its own only while the two tables put those columns at
+// the same indices.
+const _: () = assert!(
+    cols::MU == super::fp381::cols::MU && cols::TIMESTAMP_1 == super::fp381::cols::TIMESTAMP_1
+);
 use super::gpack::{TraceForm, WidthHint, generate_main};
 use super::types::{BusId, FE, GoldilocksExtension, GoldilocksField, VmTable};
 use super::word_memory::{access_message, write_message};

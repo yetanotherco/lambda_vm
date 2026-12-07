@@ -28,14 +28,14 @@ pub const RATE_LANES: usize = 17;
 
 /// One KECCAK row: one permutation.
 ///
-/// `timestamp` is the row's Keccak-bus key as a `DWordWL`: the ecall's
-/// timestamp for a permute row, `T | j << 32` for block `j` of a Keccak-256
-/// call at `T` (`TIMESTAMP_0 = T`, `TIMESTAMP_1 = j`). The round chip's rows are
-/// built from the same field, so they carry the same key.
+/// `timestamp` is the row's Keccak-bus key as a `DWordWL`: `T | j << 32` for
+/// block `j` of a Keccak-256 call at `T` (`TIMESTAMP_0 = T`, `TIMESTAMP_1 = j`).
+/// Every row is such a block: no call permutes a state in memory. The round
+/// chip's rows are built from the same field, so they carry the same key.
 #[derive(Debug, Clone)]
 pub struct KeccakOperation {
     pub timestamp: u64,
-    /// The state address of a permute row; 0 on a sponge row.
+    /// 0: every row is a sponge row (no call permutes a state in memory).
     pub state_addr: u64,
     pub input: [u64; 25],
     pub output: [u64; 25],
@@ -154,17 +154,15 @@ pub fn sponge_ops(t: u64, ptr: u64, out: u64, input: &[u8]) -> Vec<KeccakOperati
 pub const SPONGE_MAX_ROWS: u128 = 1 << 40;
 
 // The sponge's round-chip key is `(T, j)`: the block index `j` sits where a
-// permute row's key carries its timestamp's high word. The two kinds of key
-// cannot meet only because every CPU timestamp has a high word of 0, which the
-// CPU's row cap gives (the last row's last slot is `4·MAX_CPU_ROWS + 3`). With a
-// clock past 2^32, a permute call at `T + j·2^32` would share the key of block
-// `j` of a keccak256 call at `T`, and the two could swap round-chip replies (a
-// free digest). Raising the cap past this bound needs the key changed first.
+// timestamp's high word would be. That holds because every CPU timestamp has a
+// high word of 0, which the CPU's row cap gives (the last row's last slot is
+// `4·MAX_CPU_ROWS + 3`). Raising the cap past this bound needs the key changed
+// first.
 const _: () = assert!(
     super::cpu::TIMESTAMP_STRIDE * super::cpu::MAX_CPU_ROWS + (super::cpu::TIMESTAMP_STRIDE - 1)
         < 1u64 << 32,
-    "a CPU timestamp would reach 2^32: the keccak256 sponge's round-chip keys (T, block index) \
-     would no longer be distinct from the permute call's (T, high word)"
+    "a CPU timestamp would reach 2^32: the keccak256 sponge's round-chip key (T, block index) \
+     would no longer hold T in its low word"
 );
 
 /// The sponge mode's checks by what they stop, so a test can leave one out and

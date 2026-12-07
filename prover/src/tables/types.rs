@@ -284,8 +284,7 @@ pub enum BusId {
     /// Memory word read/write with timestamps (lookup bus from CPU)
     Memw = 14,
     // Bus ID 15 is reserved. Load dispatch uses [`MemoryOp`](BusId::MemoryOp).
-    /// Internal memory consistency bus: memory[is_register, address, timestamp, value]
-    /// Used for read/write pairing in MEMW table (M1-M8 in spec)
+    /// The retired MEMW table's pairing bus: no default table sends or receives on it.
     Memory = 16,
     /// Branch target computation
     Branch = 17,
@@ -295,7 +294,7 @@ pub enum BusId {
     // =========================================================================
     /// Instruction decode lookup
     Decode = 18,
-    /// System call handling (CPU → HALT/COPY/KECCAK/ECSM/HINT for all ECALLs)
+    /// System call handling (CPU → HALT and each call table, by call number)
     Ecall = 19,
     // ID 20 is reserved for the removed CommitNextByte bus.
     /// Commit output bus (sent by COPY's commit rows): verifier computes the receiver contribution externally

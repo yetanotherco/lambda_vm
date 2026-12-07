@@ -84,10 +84,9 @@ pub mod cols {
     pub const SHIFT_B1: usize = 26;
     /// bits 16-31 of the shift amount (half) — spec `shift[2]`
     pub const SHIFT_H1: usize = 27;
-    /// bits 32-63 of the shift amount (word) — spec `shift[3]`. `IS_WORD` is
-    /// *assumed* (per the spec): on the ALU bus this column equals the CPU's
-    /// `arg2` high word, which is already a well-formed 32-bit word, so it needs
-    /// no in-chip range check. The high shift bits never affect the result
+    /// bits 32-63 of the shift amount (word) — spec `shift[3]`. On the ALU bus
+    /// this column equals the CPU's `arg2` high word, and it needs no range
+    /// check whatever that word is: the high shift bits never affect the result
     /// (`shift mod 32/64` only uses the low byte).
     pub const SHIFT_HIGH: usize = 28;
 
@@ -680,9 +679,8 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
                     column: cols::SHIFT_H1,
                 },
             ]),
-            // in2 high word = arg2 bits 32-63 (spec `shift[3]`, a Word; IS_WORD
-            // assumed via this column's bus equality with the CPU's well-formed
-            // arg2 high word).
+            // in2 high word = arg2 bits 32-63 (spec `shift[3]`), taken as sent:
+            // it never affects the result, so it needs no range check.
             BusValue::Packed {
                 start_column: cols::SHIFT_HIGH,
                 packing: Packing::Direct,
