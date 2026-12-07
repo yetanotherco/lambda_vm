@@ -33,7 +33,8 @@ refused proof is never posted) → `proved`.
   Fetching and converting the witness are outside it, as the API defines.
 - `proving_cycles` comes from a second, untimed execution.
 - `verifier_id` is `lambda-vm:elf-blake3:<BLAKE3 of the ELF>:c<profile>`: what a verifier must trust.
-- `--compression` defaults to 2 (large blocks stay under 600 KiB).
+- `--compression` defaults to 4: about 266 KB on the median block and 294 KB on the large one, under
+  300 KiB.
 - `--block-modulus` defaults to 100: single-GPU clusters prove the blocks whose number is a multiple of 100.
 
 ## Submitting

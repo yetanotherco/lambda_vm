@@ -56,8 +56,9 @@ enum Command {
         /// Working directory for the input, proof, logs and bodies
         #[arg(long)]
         work_dir: PathBuf,
-        /// `cli prove --compression`: 2 keeps large blocks under 600 KiB
-        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=4))]
+        /// `cli prove --compression`. The default, 4, keeps files under
+        /// 300 KiB (about 266 KB median, 294 KB large block)
+        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=4))]
         compression: u8,
         /// Refuse a block whose number is not a multiple of this (EthProofs'
         /// single-GPU clusters prove one block in 100)
@@ -183,5 +184,46 @@ fn run(cli: Cli) -> Result<(), String> {
             );
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The owner's submission defaults: compression profile 4 and one block in 100.
+    #[test]
+    fn submission_defaults_are_profile_4_and_one_block_in_100() {
+        let cli = Cli::try_parse_from([
+            "ethproofs-client",
+            "prove-block",
+            "--block",
+            "100",
+            "--cluster-id",
+            "1",
+            "--elf",
+            "e",
+            "--cli",
+            "c",
+            "--converter",
+            "v",
+            "--cache",
+            "x.json",
+            "--work-dir",
+            "w",
+        ])
+        .unwrap();
+        let Command::ProveBlock {
+            compression,
+            block_modulus,
+            submit,
+            ..
+        } = cli.command
+        else {
+            panic!("not prove-block");
+        };
+        assert_eq!(compression, 4);
+        assert_eq!(block_modulus, 100);
+        assert!(!submit, "the default is a dry run");
     }
 }
