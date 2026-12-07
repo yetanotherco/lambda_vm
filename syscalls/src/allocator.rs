@@ -64,28 +64,18 @@ const WORD_SIZE: usize = 4;
 // cursor sits on -- abandons the old block on top of that. A guest program that processes many
 // blocks in one execution has no per-block bound at all, which is what `dlmalloc-alloc` is for.
 //
-// Exhausting the heap does not fail cleanly today, and what it does instead depends on the
-// guest. `alloc` returns null, which reaches `handle_alloc_error`. Every guest that can exhaust
-// this heap is a std guest with no `#[panic_handler]` of its own -- ethrex included -- so it
-// does not reach a panic handler at all: it goes `__rust_alloc_error_handler` ->
-// `default_alloc_error_hook` -> `unimp`, and this VM decodes `unimp` as a write to the
-// read-only `cycle` CSR and executes it as a no-op. The hook's epilogue restores `ra` to that
-// `unimp` and returns onto it, so execution spins. The `loop {}` panic handlers are in the
-// `no_std` guests, none of which allocates.
+// Exhausting the heap stops the guest. `alloc` returns null, which reaches
+// `handle_alloc_error`. Every guest that can exhaust this heap is a std guest with no
+// `#[panic_handler]` of its own -- ethrex included -- so it goes `__rust_alloc_error_handler`
+// -> `default_alloc_error_hook` -> `unimp`. The VM treats `unimp` (and every other SYSTEM word
+// but `ecall`) as a trap: executing one is an execution error, and DECODE has no row for it, so
+// no proof steps through one. The `loop {}` panic handlers are in the `no_std` guests, none of
+// which allocates.
 //
-// The sibling abort paths are worse than a spin. `abort()`, `panic_any` with a payload that is
-// neither `&str` nor `String`, an empty panic message, and a double panic all reach a bare
-// `unimp` that falls through into whatever the linker placed next, and control can reach
-// `pc == 0`, which the executor treats as ordinary completion -- a guest that aborted then
-// looks like a guest that finished. Nothing on the proving path bounds cycles either
-// (`--cycle-budget` is opt-in and only on `execute`). So the fallback matters.
-//
-// Returning null on exhaustion predates the bump default -- TLSF returned null and hung too --
-// and fixing it is not allocator-local: `HALT` constrains `exit_code = 0`, so a nonzero exit
-// cannot be proved at all, and a clean abort needs either a committed failure marker or a
-// non-provable abort ecall. A host-side cycle bound on `prove` needs neither and bounds the
-// spin, but only rejecting writes to read-only CSRs in the decoder turns the fall-through into
-// an error instead of a silent success.
+// The sibling abort paths end the same way: `abort()`, `std::process::exit`, `panic_any` with a
+// payload that is neither `&str` nor `String`, an empty panic message and a double panic all
+// reach a bare `unimp` and trap. A jump to `pc == 0` is refused as well: only the HALT call ends
+// a run, and `HALT` constrains `exit_code = 0`, so a nonzero exit cannot be proved.
 //
 // Only the guest installs a #[global_allocator]; on host (e.g. `cargo test` for the
 // sponge's differential tests) the attribute would hijack the test harness's

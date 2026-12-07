@@ -530,7 +530,11 @@ pub fn instructions_from_elf(elf: &Elf) -> Result<U64HashMap<Instruction>, Instr
                 map.insert(pc, TRAP_AS_NOP);
                 continue;
             }
-            if !instruction.is_trap() {
+            if instruction.is_trap() {
+                // A trap word leaves its pc with no instruction, even when an
+                // earlier, overlapping segment put one there.
+                map.remove(&pc);
+            } else {
                 map.insert(pc, instruction);
             }
         }

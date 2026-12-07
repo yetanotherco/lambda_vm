@@ -11,8 +11,8 @@
 //! call would fail there alone and the block would go on down a branch no
 //! other client takes, with a valid proof. The precompile therefore pads with
 //! an infallible allocation, and a heap that cannot provide it stops the guest
-//! (it spins in the allocation-error hook; see `syscalls/src/allocator.rs`),
-//! so nothing is committed and nothing can be proved.
+//! (the allocation-error hook reaches `unimp`, which traps; see
+//! `syscalls/src/allocator.rs`), so nothing is committed and nothing can be proved.
 //!
 //! The `modexp_heap_cases` guest calls ethrex's precompile entry under Prague
 //! with the block guest's crypto provider, after leaving only `FREE` bytes of

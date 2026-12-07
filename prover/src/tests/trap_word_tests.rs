@@ -80,7 +80,10 @@ impl Drop for TrapsAsNops {
         let mut segments = TRAPS_AS_NOPS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        segments.retain(|s| s != &self.0);
+        // Remove this guard's entry only: another test may hold the same text.
+        if let Some(at) = segments.iter().position(|s| s == &self.0) {
+            segments.remove(at);
+        }
     }
 }
 
