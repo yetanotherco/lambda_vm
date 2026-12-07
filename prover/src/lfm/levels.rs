@@ -441,9 +441,9 @@ pub const STACKS_ENV: &str = "LAMBDA_VM_LEVELS_STACKS";
 
 /// `LAMBDA_VM_LEVELS_COMMITS_BY_CARD` (unset, empty or `1`: on): under the levels' split
 /// (`LAMBDA_VM_TWO_CARD_LEVELS`, its second card ready), each level's phase A
-/// commits its groups on two cards. With stacks by card, it uses the stack
-/// assignment. Otherwise the first free lane takes the next group. The
-/// lanes' results are put back by group index
+/// commits its groups on two cards. A level with no prepared stack uses its
+/// groups' price assignment ([`commit_level`]). Otherwise the first free
+/// lane takes the next group. The lanes' results are put back by group index
 /// ([`stark::multilinear_block::BlockCommitted::commit_on_lanes`]). The roots
 /// block is absorbed once, in group order, in phase B: the same proofs.
 /// `0`: off (one lane). Read once a process. A test override applies
@@ -1336,10 +1336,10 @@ fn narrow_pack_pool() -> Option<&'static rayon::ThreadPool> {
     .as_ref()
 }
 
-/// A prepared level committed where [`stack_place`] puts it; under
-/// [`STACKS_BY_CARD_ENV`] (with the levels' split ready and the stacks on a
-/// card) each group's stack on the card its group is assigned to
-/// ([`stark::phase_b_split::assign_cards`] of [`WlfmPrebuild::group_prices`]).
+/// A prepared level committed where [`stack_place`] puts it; under the
+/// levels' split ([`levels_split_acts`]) a level with no prepared stack
+/// carries each group's card ([`stark::phase_b_split::assign_cards`] of
+/// [`WlfmPrebuild::group_prices`]) for its phase-A commits and phase B.
 pub(crate) fn commit_level(pre: WlfmPrebuild, level: usize) -> Result<WlfmBuild, String> {
     commit_level_staged(pre, level, Clock::default())
 }
@@ -1368,77 +1368,18 @@ pub(super) fn commit_level_staged(
     if gpu::has_indexed_cards() {
         return pre.commit(place);
     }
-    let cards = (place != StackPlace::Host && stacks_by_card_acts())
-        .then(|| stark::phase_b_split::assign_cards(&pre.group_prices(), &[]))
-        .filter(|cards| cards.contains(&1));
-    if let Some(cards) = &cards {
-        let cells = pre.prepared_cells_by_group();
-        let mut by_card = [(0u64, 0usize); 2];
-        for (g, &c) in cards.iter().enumerate() {
-            let at = &mut by_card[usize::from(c)];
-            let cells = cells.get(g).copied().unwrap_or(0);
-            at.0 += cells.saturating_mul(STACK_CARD_BYTES_PER_CELL);
-            at.1 += usize::from(cells > 0);
-        }
-        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
-        eprintln!(
-            "LEVELS STACKS level {level} by card (LAMBDA_VM_LEVELS_STACKS_BY_CARD): card 0 {:.2} GiB in \
-             {} stacks · card 1 {:.2} GiB in {} stacks · {}",
-            gib(by_card[0].0),
-            by_card[0].1,
-            gib(by_card[1].0),
-            by_card[1].1,
-            match place {
-                StackPlace::Card => "held",
-                _ => "retired",
-            }
-        );
-    }
+    // Under the levels' split, a level without a prepared stack (every
+    // bound level) commits and argues each group on the card its price
+    // assigns it; a stack pins its group to card 0 instead.
+    let cards = (place != StackPlace::Host && pre.prepared_cells() == 0 && levels_split_acts())
+        .then(|| stark::phase_b_split::assign_cards(&pre.group_prices(), &[]));
     pre.commit_on(place, cards)
 }
 
-/// `LAMBDA_VM_LEVELS_STACKS_BY_CARD`: under the levels' split
-/// (`LAMBDA_VM_TWO_CARD_LEVELS`, its second card ready), a level's groups are
-/// assigned to the two cards before its prepared stacks are committed, each
-/// stack is committed on its group's card (both cards at once), and phase B
-/// argues and opens each group whose stack is held on the card that holds it.
-/// Where a held stack otherwise pins its group to card 0, a level whose stacks
-/// are all held then splits too. The same roots on either card: the same
-/// proofs. On by default, `0` turns it off. Read once a process;
-/// a test's override is the process's (level 2's commit runs on a thread of
-/// its own).
-pub const STACKS_BY_CARD_ENV: &str = "LAMBDA_VM_LEVELS_STACKS_BY_CARD";
-
-/// A test's [`stacks_by_card`], process wide (0 the knob, 1 off, 2 on).
-static STACKS_BY_CARD_FOR_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-/// Tests only: [`stacks_by_card`] forced for the process (`None` restores the
-/// knob).
-#[doc(hidden)]
-pub fn set_stacks_by_card_for_test(on: Option<bool>) {
-    let v = match on {
-        None => 0,
-        Some(false) => 1,
-        Some(true) => 2,
-    };
-    STACKS_BY_CARD_FOR_TEST.store(v, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Whether [`STACKS_BY_CARD_ENV`] is on (or a test's override).
-pub fn stacks_by_card() -> bool {
-    match STACKS_BY_CARD_FOR_TEST.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => return false,
-        2 => return true,
-        _ => {}
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| math::env_word::switch_or(STACKS_BY_CARD_ENV, true))
-}
-
-/// Whether [`stacks_by_card`] uses the legacy split's two backends.
-fn stacks_by_card_acts() -> bool {
-    stacks_by_card()
-        && !multilinear::gpu::has_indexed_cards()
+/// Whether the legacy levels' split acts: no explicit card list, the levels'
+/// split on and its second card ready.
+fn levels_split_acts() -> bool {
+    !multilinear::gpu::has_indexed_cards()
         && multilinear::gpu::two_card_levels_on()
         && multilinear::gpu::two_card_split_ready()
 }
@@ -2060,8 +2001,9 @@ fn card_settle_on(at: &str, trim: bool) -> Option<CardReading> {
     } else {
         multilinear::gpu::settle_card_untrimmed()
     };
-    // Both commit paths share one drain and ledger reading per backend.
-    if stacks_by_card_acts() || commits_by_card_acts() {
+    // The levels' split and its commits share one drain and ledger reading
+    // per backend.
+    if levels_split_acts() || commits_by_card_acts() {
         second_card_settle(at, trim);
     }
     let (pool_used, pool_peak, free, total) = reading?;
@@ -2193,9 +2135,9 @@ fn legacy_levels_preserve_primary_budget_and_settle_counts() {
     assert_eq!(original(), base_budgets);
 
     let untrimmed = super::wlfm_knobs::levels_untrimmed();
-    // A settle drains the second card too whenever either commit path
-    // places work there, as `card_settle_on` decides.
-    let drains_per_settle = if stacks_by_card_acts() || commits_by_card_acts() {
+    // A settle drains the second card too whenever the levels' split or its
+    // commits place work there, as `card_settle_on` decides.
+    let drains_per_settle = if levels_split_acts() || commits_by_card_acts() {
         2
     } else {
         1

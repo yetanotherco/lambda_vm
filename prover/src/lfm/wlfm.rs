@@ -1391,8 +1391,10 @@ pub struct WlfmBuild {
     pub artifacts: WlfmArtifacts,
     prove_layouts: Option<Vec<TableLayout<'static, F, E>>>,
     stacks: WlfmStacks,
-    /// The planned stack placement by group, also used by the level's phase-A lanes.
-    stack_cards: Option<Vec<u8>>,
+    /// Under the levels' split, each group's card for the level's phase-A
+    /// commit lanes and its phase B (`None`: the first free lane takes the
+    /// next group). Only a level without a prepared stack carries one.
+    commit_cards: Option<Vec<u8>>,
     /// Where the prepared stacks were committed, and the build's seconds: the
     /// host's part (the stacks' columns) and the commits'.
     place: StackPlace,
@@ -1539,39 +1541,25 @@ impl WlfmPrepared {
     }
 }
 
-/// Every group's prepared commitment, where `place` says (the
-/// host for a verifier's build). With `cards` (each group's card, by group)
-/// naming card 1 for some group, those stacks are committed on the second
-/// card beside card 0's ([`commit_by_card`]); the result is in group order
-/// either way.
+/// Every group's prepared commitment, where `place` says (the host for a
+/// verifier's build), in group order.
 fn commit_under(
     stacks: Vec<GroupStack>,
     artifacts: &WlfmArtifacts,
     place: StackPlace,
-    cards: Option<&[u8]>,
 ) -> Result<Vec<WlfmPrepared>, String> {
     let config = &artifacts.config;
-    let cards = cards.filter(|c| c.contains(&1));
-    let card_of = |g: usize| cards.and_then(|c| c.get(g).copied()).unwrap_or(0).min(1);
     if place == StackPlace::Host {
-        // On the host every stack is the host's; its card only says where
-        // phase B opens it (a test's two drivers on the host).
         return Ok(commit_groups_on_host(stacks, config)
             .map_err(|e| format!("{e:?}"))?
             .into_iter()
-            .map(|p| {
-                let card = cards.map(|_| usize::from(card_of(p.group)));
-                WlfmPrepared {
-                    card,
-                    ..WlfmPrepared::held(p)
-                }
-            })
+            .map(WlfmPrepared::held)
             .collect());
     }
     // ⛔ THE CARD, as `program_census::build_artifacts_counted` holds it for a
     // STARK build: the prepared commits run on the device, so concurrent
     // siblings serialize them. Inert unless a driver armed it. Taken once,
-    // here, for both cards' commits.
+    // here, for every stack's commit.
     let _card = super::device_permit::hold_labeled("build_artifacts");
     if let Some(cards) = multilinear::gpu::indexed_cards()? {
         let _leases = multilinear::gpu::indexed_recursion_leases(&cards);
@@ -1594,14 +1582,11 @@ fn commit_under(
             },
         );
     }
-    match cards {
-        // One stack at a time: committed, then held or let go before the next.
-        None => stacks
-            .into_iter()
-            .map(|mut stack| commit_one(&mut stack, config, place, None))
-            .collect(),
-        Some(cards) => commit_by_card(stacks, config, place, cards),
-    }
+    // One stack at a time: committed, then held or let go before the next.
+    stacks
+        .into_iter()
+        .map(|mut stack| commit_one(&mut stack, config, place, None))
+        .collect()
 }
 
 /// Commits one stack on this thread's card. Its columns move to the prepared
@@ -1647,122 +1632,6 @@ fn commit_one(
         packed: packed.filter(|_| place == StackPlace::CardRetired && narrow_store()),
         card: Some(card.unwrap_or(0)),
     })
-}
-
-/// ★ `LAMBDA_VM_LEVELS_STACKS_BY_CARD`: the stacks of groups `cards` puts on
-/// card 1 committed in the second card's role and pool, on a scoped thread,
-/// while this thread commits card 0's, each list one stack at a time as
-/// [`commit_under`] commits them all. The results go back in the level's
-/// order (the program's identity hashes them in it). The same columns under
-/// the same config: the same roots wherever they are committed. If the second
-/// card fails, it is marked failed and every stack of its list is committed
-/// here on card 0. The failed stack still has its columns, and successful
-/// stacks hand their columns back before their card commitments are dropped.
-fn commit_by_card(
-    stacks: Vec<GroupStack>,
-    config: &ChainConfig,
-    place: StackPlace,
-    cards: &[u8],
-) -> Result<Vec<WlfmPrepared>, String> {
-    let card_of = |g: usize| cards.get(g).copied().unwrap_or(0).min(1);
-    let (mut first, mut second) = (Vec::new(), Vec::new());
-    for (k, stack) in stacks.into_iter().enumerate() {
-        match card_of(stack.group) {
-            1 => second.push((k, stack)),
-            _ => first.push((k, stack)),
-        }
-    }
-    #[cfg(test)]
-    let fault = SECOND_STACK_FAULT_FOR_TEST.with(std::cell::Cell::get);
-    let (on0, on1) = std::thread::scope(|scope| {
-        let second = &mut second;
-        let worker = scope.spawn(move || {
-            multilinear::gpu::on_second_card(move || {
-                let mut done = Vec::with_capacity(second.len());
-                for (_, stack) in second {
-                    #[cfg(test)]
-                    let result = SecondStackFault::run_at(fault, done.len(), || {
-                        commit_one(stack, config, place, None)
-                    });
-                    #[cfg(not(test))]
-                    let result = commit_one(stack, config, place, None);
-                    match result {
-                        Ok(p) => done.push(WlfmPrepared { card: Some(1), ..p }),
-                        Err(e) => return (done, Some(e)),
-                    }
-                }
-                (done, None)
-            })
-        });
-        let on0: Result<Vec<(usize, WlfmPrepared)>, String> = first
-            .into_iter()
-            .map(|(k, mut stack)| commit_one(&mut stack, config, place, None).map(|p| (k, p)))
-            .collect();
-        (on0, worker.join())
-    });
-    let (done, error) = on1.map_err(|_| {
-        multilinear::gpu::mark_second_failed("a level's stack commit panicked");
-        "the second card's stack commits panicked".to_string()
-    })?;
-    if error.is_some() {
-        multilinear::gpu::mark_second_failed("a level's stack commit");
-    }
-    let mut out = on0?;
-    if let Some(e) = error {
-        for ((_, stack), p) in second.iter_mut().zip(done) {
-            stack.columns = p.columns;
-            stack.packed = p.packed.or_else(|| stack.packed.take());
-        }
-        let again = second.len();
-        for (k, mut stack) in second {
-            let p = commit_one(&mut stack, config, place, None).map_err(|retry| {
-                format!("second card failed ({e}); card 0 retry failed ({retry})")
-            })?;
-            out.push((k, p));
-        }
-        eprintln!(
-            "LEVELS STACKS: the second card failed ({e}); its {again} stack(s) committed on card 0"
-        );
-    } else {
-        out.extend(second.into_iter().map(|(k, _)| k).zip(done));
-    }
-    out.sort_by_key(|(k, _)| *k);
-    Ok(out.into_iter().map(|(_, p)| p).collect())
-}
-
-#[cfg(test)]
-std::thread_local! {
-    static SECOND_STACK_FAULT_FOR_TEST: std::cell::Cell<Option<(usize, SecondStackFault)>> =
-        const { std::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy)]
-pub(super) enum SecondStackFault {
-    BeforeCommit,
-    #[cfg(feature = "test-cuda-faults")]
-    Device(multilinear::whir_commit::DeviceStackFault),
-}
-
-#[cfg(test)]
-impl SecondStackFault {
-    fn run_at<T>(
-        fault: Option<(usize, Self)>,
-        index: usize,
-        commit: impl FnOnce() -> Result<T, String>,
-    ) -> Result<T, String> {
-        match fault.filter(|&(at, _)| at == index) {
-            Some((_, Self::BeforeCommit)) => Err("a test's second-card fault".into()),
-            #[cfg(feature = "test-cuda-faults")]
-            Some((_, Self::Device(fault))) => fault.inject(commit),
-            None => commit(),
-        }
-    }
-}
-
-#[cfg(test)]
-pub(super) fn set_second_stack_fault_for_test(fault: Option<(usize, SecondStackFault)>) {
-    SECOND_STACK_FAULT_FOR_TEST.with(|c| c.set(fault));
 }
 
 fn level_group_prices(artifacts: &WlfmArtifacts) -> Vec<u64> {
@@ -2181,18 +2050,6 @@ impl WlfmPrebuild {
             .collect()
     }
 
-    /// Each group's prepared cells (its stack's columns at their heights),
-    /// by group; a group without a stack 0.
-    pub fn prepared_cells_by_group(&self) -> Vec<u64> {
-        let mut cells = vec![0u64; self.artifacts.sizes.len()];
-        for s in self.stacks.iter().flatten() {
-            if let Some(c) = cells.get_mut(s.group) {
-                *c += s.columns.iter().map(|c| c.len() as u64).sum::<u64>();
-            }
-        }
-        cells
-    }
-
     /// The prepared cells the commit takes: every stack's columns at their
     /// heights.
     pub fn prepared_cells(&self) -> u64 {
@@ -2390,11 +2247,15 @@ impl WlfmPrebuild {
         self.commit_on(place, None)
     }
 
-    /// [`Self::commit`], each group's stack committed on the card `cards`
-    /// names (by group; `None`, or no group on card 1: every stack on this
-    /// thread's card, as [`Self::commit`]). A held stack's group is then
-    /// argued and opened on that card. The same roots, so the same build.
-    pub fn commit_on(self, place: StackPlace, cards: Option<Vec<u8>>) -> Result<WlfmBuild, String> {
+    /// [`Self::commit`], with `commit_cards` (by group) the card each group's
+    /// phase-A commit and phase B take under the levels' split. Kept only
+    /// for a level with no prepared stack and some group on card 1: a stack
+    /// is committed on this thread's card and pins its group there.
+    pub fn commit_on(
+        self,
+        place: StackPlace,
+        commit_cards: Option<Vec<u8>>,
+    ) -> Result<WlfmBuild, String> {
         let t = std::time::Instant::now();
         let WlfmPrebuild {
             mut artifacts,
@@ -2409,7 +2270,7 @@ impl WlfmPrebuild {
         let committed = match stacks {
             None => Vec::new(),
             Some(stacks) => {
-                let committed = commit_under(stacks, &artifacts, place, cards.as_deref())?;
+                let committed = commit_under(stacks, &artifacts, place)?;
                 let views: Vec<WlfmStack> = committed.iter().map(stack_of).collect();
                 let plan: Vec<(usize, &[(usize, usize)])> = views
                     .iter()
@@ -2428,11 +2289,12 @@ impl WlfmPrebuild {
             artifacts.program_id = wlfm_program_id(&artifacts);
         }
         let narrow_commit = committed.iter().filter_map(|p| p.narrow).collect();
+        let commit_cards = commit_cards.filter(|cards| committed.is_empty() && cards.contains(&1));
         Ok(WlfmBuild {
             artifacts,
             prove_layouts,
             stacks: committed,
-            stack_cards: cards.filter(|cards| cards.contains(&1)),
+            commit_cards,
             place,
             secs: (secs, t.elapsed().as_secs_f64()),
             prepare_split: split,
@@ -4245,8 +4107,11 @@ fn prove_traces_under(
         (false, WlfmProving::Streamed) => {
             use stark::multilinear_block::{LanePolicy, TwoCardKnob};
             let mut lanes = super::levels::phase_a_lanes()?;
-            let cards = build.stack_cards.as_ref().filter(|_| {
-                lanes.knob == Some(TwoCardKnob::Levels)
+            // The level's price assignment is the lanes' default plan; a
+            // test's own fixed plan wins.
+            let cards = build.commit_cards.as_ref().filter(|_| {
+                lanes.policy == LanePolicy::NextFree
+                    && lanes.knob == Some(TwoCardKnob::Levels)
                     && multilinear::gpu::two_card_levels_on()
                     && multilinear::gpu::two_card_split_ready()
             });
@@ -4350,15 +4215,7 @@ fn prove_traces_under(
     }
     let phase_a = t_a.elapsed().as_secs_f64();
     let t_b = std::time::Instant::now();
-    // Phase A may have replayed the second lane on card 0 and disabled its
-    // backend. Recover its held prepared stacks only when that lane was
-    // ready to take them at the start of phase A.
-    let recover = shared_cards
-        && stacks
-            .iter()
-            .any(|p| p.card == Some(1) && matches!(p.hold, PreparedHold::Held(_)))
-        && !multilinear::gpu::two_card_split_ready();
-    let block = if lanes.is_some() && !recover {
+    let block = if lanes.is_some() {
         block
             .with_phase_b_overlap(phase_b_overlap(stacks))
             .with_phase_b_upload_beside(uploads_beside(stacks))
@@ -4369,52 +4226,14 @@ fn prove_traces_under(
         .iter()
         .map(|p| multilinear::stacking::borrow(&p.columns))
         .collect();
-    // Retire each recovered stack as soon as it is committed to leave room
-    // for phase B. The program ID already binds its original roots.
-    let mut recovered = std::collections::BTreeMap::new();
-    if recover {
-        let drop = crate::block_whir::tree_drop_for_chain(config);
-        for (p, columns) in stacks.iter().zip(&borrowed) {
-            if p.card != Some(1) || !matches!(p.hold, PreparedHold::Held(_)) {
-                continue;
-            }
-            let retired = multilinear::stacked_eval::StackedCommitment::<F>::commit_to_retire(
-                p.layout().clone(),
-                columns,
-                None,
-                config,
-                &|| {},
-            )
-            .and_then(|commitment| commitment.retire(drop, config))
-            .map_err(|e| {
-                format!(
-                    "group {}: recovering its prepared stack on card 0: {e:?}",
-                    p.group
-                )
-            })?;
-            if retired.roots() != p.roots {
-                return Err(format!("group {}: recovered prepared roots moved", p.group));
-            }
-            recovered.insert(p.group, retired);
-        }
-        eprintln!(
-            "LEVELS STACKS: recovered {} held stack(s) on card 0",
-            recovered.len()
-        );
-    }
     let openings: Vec<BlockPrepared<'_, F>> = stacks
         .iter()
         .zip(&borrowed)
         .map(|(p, columns)| {
-            let (commitment, card) = match recovered.get(&p.group) {
-                Some(stack) => (PreparedCommitment::Retired(stack), 0),
-                None => (
-                    p.commitment(),
-                    owners
-                        .as_ref()
-                        .map_or_else(|| p.card.unwrap_or(0), |cards| cards[p.group]),
-                ),
-            };
+            let commitment = p.commitment();
+            let card = owners
+                .as_ref()
+                .map_or_else(|| p.card.unwrap_or(0), |cards| cards[p.group]);
             BlockPrepared {
                 group: p.group,
                 tables: p.tables.clone(),

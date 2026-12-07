@@ -1337,22 +1337,11 @@ fn the_blake3_driver_with_its_waves_in_order_proves_the_same_level_bytes() {
 /// (`LAMBDA_VM_TWO_CARD_LEVELS`; the base's split off, so the base proves on
 /// one card), each level's proof bytes against [`prove_levels`] over the same
 /// base (one card, its stacks held, never split), and the host paths the run
-/// took. The level groups the second driver proved.
+/// took. The level groups the second driver proved. The second card's ledger
+/// is empty again at the end.
 #[cfg(feature = "cuda")]
 fn driven_under_levels_split(setting: math_cuda::device::TwoCardSplit) -> u64 {
-    driven_under_levels_split_stacks(setting, false)
-}
-
-/// [`driven_under_levels_split`], with `by_card` every level's stacks held
-/// and each committed on its group's card by default
-/// (`LAMBDA_VM_LEVELS_STACKS_BY_CARD`). The retired control turns the knob off.
-/// The second card's ledger is empty again at the end.
-#[cfg(feature = "cuda")]
-fn driven_under_levels_split_stacks(
-    setting: math_cuda::device::TwoCardSplit,
-    by_card: bool,
-) -> u64 {
-    use super::levels::{prove_block_levels, set_stacks_by_card_for_test};
+    use super::levels::prove_block_levels;
     use math_cuda::device::{
         TwoCardSplit, set_two_card_levels_for_test, set_two_card_split_for_test,
     };
@@ -1361,7 +1350,6 @@ fn driven_under_levels_split_stacks(
         fn drop(&mut self) {
             set_two_card_levels_for_test(None);
             set_two_card_split_for_test(None);
-            set_stacks_by_card_for_test(None);
         }
     }
     assert!(
@@ -1399,15 +1387,9 @@ fn driven_under_levels_split_stacks(
     let before = stark::multilinear_block::split_second_groups();
     // Every level's stacks retired: a held stack pins its group to card 0, and
     // a small block's levels would hold theirs (the same bytes either way).
-    // By card: held, each on its group's card.
-    set_stacks_by_card_for_test(if by_card { None } else { Some(false) });
-    assert_eq!(super::levels::stacks_by_card(), by_card);
     let run = {
-        let _retired = super::levels::set_stacks_for_test(Some(if by_card {
-            super::wlfm::StackPlace::Card
-        } else {
-            super::wlfm::StackPlace::CardRetired
-        }));
+        let _retired =
+            super::levels::set_stacks_for_test(Some(super::wlfm::StackPlace::CardRetired));
         prove_block_levels(
             &elf,
             &[],
@@ -1422,17 +1404,7 @@ fn driven_under_levels_split_stacks(
     };
     let second = stark::multilinear_block::split_second_groups() - before;
     let declined = multilinear::gpu::cross_card_declines() - declines;
-    if by_card {
-        let ledger = multilinear::gpu::in_second_role(multilinear::gpu::ledger_reserved);
-        println!(
-            "LEVELS STACKS BY CARD: the second card's ledger after the levels {:.2} GiB",
-            ledger as f64 / (1u64 << 30) as f64
-        );
-        assert_eq!(ledger, 0, "the second card's stacks and promises let go");
-    }
-    set_stacks_by_card_for_test(Some(false));
     set_two_card_levels_for_test(Some(TwoCardSplit::Off));
-    let by = if by_card { ", stacks by card" } else { "" };
     let held = {
         let _held = super::levels::set_stacks_for_test(Some(super::wlfm::StackPlace::Card));
         derive_bound(&run.plan, false)
@@ -1447,13 +1419,13 @@ fn driven_under_levels_split_stacks(
         let b = rkyv::to_bytes::<rkyv::rancor::Error>(b).expect("serializes");
         assert!(a[..] == b[..], "level {}: the same proof bytes", k + 1);
         println!(
-            "LEVELS TWO-CARD ({setting:?}{by}) IDENTITY level {}: {} B equal",
+            "LEVELS TWO-CARD ({setting:?}) IDENTITY level {}: {} B equal",
             k + 1,
             a.len()
         );
     }
     println!(
-        "LEVELS TWO-CARD ({setting:?}{by}): {second} level group(s) proved by the second driver · \
+        "LEVELS TWO-CARD ({setting:?}): {second} level group(s) proved by the second driver · \
          cross-card declines {declined}"
     );
     assert_eq!(declined, 0, "a store was read from the other card");
@@ -1489,135 +1461,18 @@ fn the_blake3_driver_with_its_levels_split_on_card_1_proves_the_same_level_bytes
     assert!(second > 0, "no level group proved on card 1");
 }
 
-/// ★ Card, run alone, deterministic grind. Every level's stacks held and
-/// each committed on its group's card (`LAMBDA_VM_LEVELS_STACKS_BY_CARD`),
-/// the levels' split forced on one card (a second backend of card 0): each
-/// level proves the bytes of one card with its stacks held on card 0, the
-/// second driver proved level groups, no store was read across, and the
-/// second backend's ledger is empty after the levels.
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "card: proves a small BLAKE3 block and its levels twice; run alone, deterministic grind"]
-fn the_blake3_driver_with_its_stacks_by_card_forced_on_one_card_proves_the_same_level_bytes() {
-    let second = driven_under_levels_split_stacks(math_cuda::device::TwoCardSplit::Forced, true);
-    assert!(second > 0, "no level group proved by the second driver");
-}
-
-/// ★ Two cards, run alone, deterministic grind. The same with the levels'
-/// second driver on card 1: held stacks committed there, their groups proved
-/// there, each level the bytes of one card.
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "two cards: proves a small BLAKE3 block and its levels twice; run alone, deterministic grind"]
-fn the_blake3_driver_with_its_stacks_by_card_on_card_1_proves_the_same_level_bytes() {
-    use math_cuda::device::{TwoCardSplit, card_count, split_placement};
-    assert!(card_count() >= 2, "needs two cards, saw {}", card_count());
-    math_cuda::device::set_two_card_levels_for_test(Some(TwoCardSplit::Auto));
-    assert_eq!(split_placement().ordinal, 1, "the second driver on card 1");
-    let second = driven_under_levels_split_stacks(TwoCardSplit::Auto, true);
-    assert!(second > 0, "no level group proved on card 1");
-}
-
-/// The early statement and the lean plan, with the level stacks by card on
-/// and off: the same base and both recursion proofs.
-/// Forced split exercises both CUDA backends on a single physical card.
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "card: run alone with deterministic grind and fixed trace hash"]
-fn the_blake3_driver_with_all_three_early_knobs_preserves_the_chain() {
-    use super::levels::{
-        prove_block_levels, set_stacks_by_card_for_test, set_stacks_for_test,
-        verify_block_levels_under,
-    };
-    use math_cuda::device::{
-        TwoCardSplit, set_two_card_levels_for_test, set_two_card_split_for_test,
-    };
-
-    struct Restore;
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            set_stacks_by_card_for_test(None);
-            set_two_card_levels_for_test(None);
-            set_two_card_split_for_test(None);
-        }
-    }
-
-    let _restore = Restore;
-    let _options = super::wlfm::test_format::set_driver_options();
-    let _stacks = set_stacks_for_test(Some(StackPlace::Card));
-    assert!(crypto::grinding::deterministic());
-    assert_eq!(
-        std::env::var("LAMBDA_VM_FIXED_TRACE_HASH").as_deref(),
-        Ok("1")
-    );
-    set_two_card_split_for_test(Some(TwoCardSplit::Off));
-    set_two_card_levels_for_test(Some(TwoCardSplit::Forced));
-    assert!(multilinear::gpu::two_card_split_ready());
-    let format = b3_format();
-    let elf = crate::test_utils::asm_elf_bytes("test_commit_4");
-    let opts = ProofOptions::default_test_options();
-    let options = pipelined_options();
-    let prove = |setting: Option<bool>| {
-        set_stacks_by_card_for_test(setting);
-        let on = setting.is_none();
-        let before = super::whir_block::plan_probes_for_test();
-        let run = prove_block_levels(
-            &elf,
-            &[],
-            &opts,
-            &format,
-            &options,
-            LevelStop::DEFAULT,
-            true,
-            true,
-        )
-        .expect("the small block proves through level 2");
-        assert_eq!(run.proofs.len(), 2);
-        assert_eq!(run.times.early.map(|note| note.used), Some(true));
-        assert_eq!(super::whir_block::plan_probes_for_test(), before);
-        // Level 1 bound by evaluation commits no prepared stack: the
-        // stacks-by-card setting has none to place on card 1.
-        assert!(
-            run.levels[0].build.artifacts.stacks.is_empty(),
-            "level 1 holds no prepared stack ({})",
-            if on { "stacks by card" } else { "off" }
-        );
-        run
-    };
-    let default = prove(None);
-    let off = prove(Some(false));
-    let base_bytes = |run: &super::levels::LevelsRun| {
-        rkyv::to_bytes::<rkyv::rancor::Error>(&run.base_proof).expect("serializes")
-    };
-    let (a, b) = (base_bytes(&off), base_bytes(&default));
-    assert!(a[..] == b[..], "the same base proof bytes");
-    println!("ALL THREE KNOBS base: {} B equal", a.len());
-    for (level, (a, b)) in off.proofs.iter().zip(&default.proofs).enumerate() {
-        let a = rkyv::to_bytes::<rkyv::rancor::Error>(a).expect("serializes");
-        let b = rkyv::to_bytes::<rkyv::rancor::Error>(b).expect("serializes");
-        assert!(a[..] == b[..], "level {} proof bytes", level + 1);
-        println!("ALL THREE KNOBS level {}: {} B equal", level + 1, a.len());
-    }
-    verify_block_levels_under(
-        &elf,
-        &opts,
-        &format,
-        default.base_proof.statement(),
-        LevelStop::DEFAULT,
-        default.proofs.last().expect("the last level"),
-        &default.digested_points,
-    )
-    .expect("the independently derived verifier accepts the final proof");
-}
-
+/// ★ Card, run alone, deterministic grind and fixed trace hash. The levels'
+/// split forced on one card with its commits by card (the default) against
+/// one commit lane and no program pool: the same base and level bytes, every
+/// group argued on the card that committed it, some on card 1, and no level
+/// of the bound chain carries a prepared stack.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "card: run alone with default commit lanes and program pool, deterministic grind and fixed trace hash"]
-fn the_blake3_driver_with_stacks_and_commits_by_card_preserves_the_chain() {
+fn the_blake3_driver_with_commits_by_card_preserves_the_chain() {
     use super::levels::{
         COMMITS_BY_CARD_ENV, PROGRAM_POOL_ENV, PROGRAM_POOL_FOR_TEST, prove_block_levels,
-        set_commits_by_card_for_test, set_stacks_by_card_for_test, set_stacks_for_test,
-        verify_block_levels_under,
+        set_commits_by_card_for_test, set_stacks_for_test, verify_block_levels_under,
     };
     use math_cuda::device::{
         TwoCardSplit, backend, second_backend_started, set_two_card_levels_for_test,
@@ -1630,7 +1485,6 @@ fn the_blake3_driver_with_stacks_and_commits_by_card_preserves_the_chain() {
         fn drop(&mut self) {
             PROGRAM_POOL_FOR_TEST.set(None);
             set_commits_by_card_for_test(None);
-            set_stacks_by_card_for_test(None);
             set_two_card_levels_for_test(None);
             set_two_card_split_for_test(None);
         }
@@ -1656,7 +1510,6 @@ fn the_blake3_driver_with_stacks_and_commits_by_card_preserves_the_chain() {
     let format = b3_format();
     let elf = crate::test_utils::asm_elf_bytes("test_commit_4");
     let opts = ProofOptions::default_test_options();
-    set_stacks_by_card_for_test(Some(true));
     let prove = |on: bool| {
         PROGRAM_POOL_FOR_TEST.set((!on).then_some(0));
         set_commits_by_card_for_test((!on).then(PhaseALanes::default));
@@ -1696,8 +1549,9 @@ fn the_blake3_driver_with_stacks_and_commits_by_card_preserves_the_chain() {
     );
     // The driver's chain is bound to the block: level 1's columns are
     // digested and the last level's evaluated, so no level commits a
-    // prepared stack and stacks by card have nothing to place. Pinned, so a
-    // level that carries a stack again re-opens this test's stack arm.
+    // prepared stack, and every level carries its groups' price assignment
+    // for its commits ([`super::levels::commit_level`]). Pinned: a level that
+    // carries a stack again falls back to the first free lane.
     assert!(
         on.levels
             .iter()
@@ -1724,7 +1578,7 @@ fn the_blake3_driver_with_stacks_and_commits_by_card_preserves_the_chain() {
         ("L2", level(&off.proofs[1]), level(&on.proofs[1])),
     ] {
         assert!(a[..] == b[..], "{part}: the same proof bytes");
-        println!("STACKS AND COMMITS BY CARD {part}: {} B equal", a.len());
+        println!("COMMITS BY CARD {part}: {} B equal", a.len());
     }
     verify_block_levels_under(
         &elf,
@@ -1742,16 +1596,15 @@ fn the_blake3_driver_with_stacks_and_commits_by_card_preserves_the_chain() {
 /// level's phase A on two commit lanes (`LAMBDA_VM_LEVELS_COMMITS_BY_CARD`, the
 /// second lane on the second card), against the same driver with one lane:
 /// its stacks retired (no upload beside a commit) and held (the next group
-/// uploaded beside each commit, on a committer thread), each lane taking the
-/// next group when free and alternating groups. Each level's proof bytes are
+/// uploaded beside each commit, on a committer thread), under the default
+/// plan (a bound level's groups by price, [`super::levels::commit_level`]) and
+/// alternating groups. Each level's proof bytes are
 /// one lane's. Check the planned groups, fixed lane assignment, second
 /// backend's ordinal and zero cross-card store declines. Print differences
 /// in the commit paths and return the second lane's group count.
 #[cfg(feature = "cuda")]
 fn driven_with_commits_by_card(setting: math_cuda::device::TwoCardSplit) -> usize {
-    use super::levels::{
-        prove_block_levels, set_commits_by_card_for_test, set_stacks_by_card_for_test,
-    };
+    use super::levels::{prove_block_levels, set_commits_by_card_for_test};
     use math_cuda::device::{
         TwoCardSplit, backend, card_count, set_two_card_levels_for_test,
         set_two_card_split_for_test, split_placement_for,
@@ -1761,7 +1614,6 @@ fn driven_with_commits_by_card(setting: math_cuda::device::TwoCardSplit) -> usiz
     impl Drop for Restore {
         fn drop(&mut self) {
             set_commits_by_card_for_test(None);
-            set_stacks_by_card_for_test(None);
             set_two_card_levels_for_test(None);
             set_two_card_split_for_test(None);
         }
@@ -1773,7 +1625,6 @@ fn driven_with_commits_by_card(setting: math_cuda::device::TwoCardSplit) -> usiz
     let _restore = Restore;
     // Use the same compact, multi-group chain in both build postures.
     let _options = super::wlfm::test_format::set_driver_options();
-    set_stacks_by_card_for_test(Some(false));
     let format = b3_format();
     let elf = crate::test_utils::asm_elf_bytes("test_commit_4");
     let opts = ProofOptions::default_test_options();
@@ -1873,6 +1724,8 @@ fn driven_with_commits_by_card(setting: math_cuda::device::TwoCardSplit) -> usiz
             "{place:?}: needs a level with at least two groups"
         );
         let alternating: Vec<u8> = (0..64).map(|g| (g % 2) as u8).collect();
+        // `NextFree` is the default: a bound level replaces it with its
+        // groups' price plan.
         for policy in [LanePolicy::NextFree, LanePolicy::Fixed(alternating)] {
             let what = format!("{setting:?} {place:?} {policy:?}");
             let lanes = PhaseALanes {
@@ -2798,14 +2651,8 @@ fn print_level_chains(t: &super::levels::LevelsTimes, l1_prove_from: f64) {
     let p = t.plan_split;
     println!(
         "RTA LEVEL1 PLAN: frame {:.3}s · local {:.3}s · prepared {:.3}s · costs {:.3}s · receivers {:.3}s · \
-         probes {:.3}s · stacks by card {}",
-        p[0],
-        p[1],
-        p[2],
-        p[3],
-        p[4],
-        p[5],
-        super::levels::stacks_by_card(),
+         probes {:.3}s",
+        p[0], p[1], p[2], p[3], p[4], p[5],
     );
     match t.early {
         Some(e) => println!(
