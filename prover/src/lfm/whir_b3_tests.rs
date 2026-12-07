@@ -3115,8 +3115,8 @@ fn the_blake3_base_format_run_costs_its_closed_form() {
     assert!(total < without_total && without_total < per_query && per_query < 41_109);
 }
 
-/// Runs `f` with this thread's cap check in `mode` whatever the knob says
-/// (`merkle_cap::CAP_MUX_OVERRIDE`), then restores the knob's reading.
+/// Runs `f` with this thread's cap check in `mode` whatever the deriver named
+/// (`merkle_cap::CAP_MUX_OVERRIDE`), then clears the override.
 fn with_cap_mux(mode: super::merkle_cap::CapMux, f: impl FnOnce()) {
     super::merkle_cap::CAP_MUX_OVERRIDE.with(|c| c.set(Some(mode)));
     f();

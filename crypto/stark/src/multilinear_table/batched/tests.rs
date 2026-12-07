@@ -1297,9 +1297,10 @@ fn sha3_hex(bytes: &[u8]) -> String {
 }
 
 /// ★ The default batched argue proves today's bytes: every fixture's proof and
-/// the transcript after it hash to what they hashed to before any format
-/// lever of the GKR's slots was written. A lever left at its default must
-/// keep this green.
+/// the transcript after it hash to the pinned digests (re-pinned under the
+/// BLAKE3 trees and sponge when the keccak configuration was deleted; the
+/// keccak pins were those from before any format lever of the GKR's slots
+/// was written). A lever left at its default must keep this green.
 #[test]
 fn the_default_batched_argue_proves_todays_bytes() {
     use crypto::fiat_shamir::is_transcript::IsTranscript;

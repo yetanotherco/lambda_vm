@@ -229,9 +229,9 @@ impl LfmBuilder {
         self
     }
 
-    /// Check BLAKE3 openings against their caps in `mode`, whatever the
-    /// process's knob says: a verifier's derivation names it, so its
-    /// environment cannot choose the program a proof is checked against.
+    /// Check BLAKE3 openings against their caps in `mode`: a verifier's
+    /// derivation names it, so nothing outside the derivation chooses the
+    /// program a proof is checked against.
     /// Program shape, so chosen before emission like the wrap hash.
     pub fn with_cap_mux(mut self, mode: super::merkle_cap::CapMux) -> Self {
         assert!(

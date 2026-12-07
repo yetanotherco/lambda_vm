@@ -429,7 +429,6 @@ fn the_codeword_is_inside_the_reservation_and_gives_it_back() {
 /// twiddle caches the first commit of this size sets up, and those are counted
 /// identically in both cases. The warm-up commit below pays those costs before
 /// the sample, and the margins absorb what it misses.
-///
 #[test]
 fn a_group_holds_only_its_codewords_before_any_open() {
     let _exclusive = exclusive();

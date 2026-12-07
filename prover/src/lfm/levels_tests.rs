@@ -4404,8 +4404,8 @@ fn no_production_code_builds_weakened_verifier_checks() {
 ///   Some(cap_mux), false)`: no prepared roots, the inverse share form, the
 ///   named cap check and no chip rows measured (one leaf reads none), before
 ///   anything is emitted;
-/// - `level_plan_with` derives through the share-taking derivations only (not
-///   `derive_blake3(`, which reads the share knob) and passes the cap check on;
+/// - `level_plan_with` derives through the share-taking derivations only and
+///   passes the cap check on;
 /// - every later level's child carries the plan's cap check;
 /// - no function on the path reads `share_inverse()`, `cap_mux()`,
 ///   `plan_lean()`, the process's last level or a BLAKE3 base knob

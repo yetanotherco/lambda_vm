@@ -2941,7 +2941,7 @@ pub(crate) fn verifier_level_plan(
 }
 
 /// Tests only: a BLAKE3 verifier's level plan under the fixture's proof
-/// options and the process's cap check ([`verifier_level_plan_with`]).
+/// options and the packed cap check ([`verifier_level_plan_with`]).
 #[cfg(test)]
 pub(crate) fn verifier_level_plan_for_test(
     elf: &[u8],
@@ -3050,8 +3050,8 @@ fn knob_word<T>(name: &str, parse: fn(Option<&str>) -> Result<T, String>) -> Res
 }
 
 /// The levels' verifier under a format and proof options of the caller's:
-/// the fixture formats and options the tests prove at, and the process's cap
-/// check and last level. The plan is still derived here, then each digested
+/// the fixture formats and options the tests prove at, the packed cap check
+/// and the process's last level. The plan is still derived here, then each digested
 /// level checked at its `points` (the run's, [`LevelsRun::digested_points`])
 /// and the last proof verified ([`verify_levels_with_digests`]). Test-only.
 #[cfg(test)]

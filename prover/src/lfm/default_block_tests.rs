@@ -1605,7 +1605,6 @@ const MUTANTS: &[Mutant] = &[
     // A base format whose level 1 keeps the honest shape (leaf order, round-0
     // trees, the base's cap, the group size): its columns move, so their
     // digest, the last proof's public input, and the last proof refuses it.
-    // The share form keeps level 2 too (`share-division`).
     Mutant {
         name: "leaves-natural",
         row: 4,

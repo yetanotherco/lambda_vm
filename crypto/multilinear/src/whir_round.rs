@@ -958,7 +958,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crypto::fiat_shamir::default_transcript::DefaultTranscript;
+    use crate::whir_hash::WhirTranscriptHash;
+    /// The block's BLAKE3 sponge (`whir_hash::WhirTranscriptHash`) beside the
+    /// BLAKE3 trees, as production pairs them; the crate default is keccak.
+    type DefaultTranscript<E> =
+        crypto::fiat_shamir::default_transcript::DefaultTranscript<E, WhirTranscriptHash>;
     use math::field::goldilocks::GoldilocksField as F;
 
     use crypto::merkle_tree::{

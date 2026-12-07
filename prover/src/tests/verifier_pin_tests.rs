@@ -3,7 +3,12 @@
 //! the query count every accepted format and statement derives, and BITWISE's
 //! fixed height, which holds that count at the production one.
 
-use crypto::fiat_shamir::default_transcript::DefaultTranscript;
+/// The block's BLAKE3 sponge beside the BLAKE3 trees, as production pairs
+/// them; the crate default is keccak.
+type DefaultTranscript<E> = crypto::fiat_shamir::default_transcript::DefaultTranscript<
+    E,
+    multilinear::whir_hash::WhirTranscriptHash,
+>;
 use math::field::element::FieldElement;
 use math::field::goldilocks::GoldilocksField as F;
 use multilinear::mle::Mle;

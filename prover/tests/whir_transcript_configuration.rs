@@ -15,9 +15,11 @@
 //! transcript at all**, and would have stayed true if none ever did. It is renamed to what
 //! its body asserts; this file is the claim its old name made.
 //!
-//! Here the transcript is the production one: a real `multi_prove` through the
-//! same entry point the prover uses, with the counters read afterwards. What is
-//! observed is the prover's choice, not the test's.
+//! Here the proof is a real `multi_prove` through the same entry point the
+//! prover uses, with the counters read afterwards. The outer sponge is the
+//! test's (`multilinear::whir_hash::WhirTranscriptHash`, the one the
+//! production sponge is built on); every hash the prover runs inside it is
+//! the prover's choice.
 //!
 //! # Why the assertion is two-sided
 //!

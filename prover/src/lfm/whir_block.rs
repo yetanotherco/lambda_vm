@@ -323,7 +323,7 @@ pub struct WhirBlockPlan {
     statement_calls: Vec<Vec<u8>>,
     pub(crate) greedy_lean_tail: bool,
     /// The cap check its programs' BLAKE3 openings take, when the deriver
-    /// named it; `None` takes the process's knob.
+    /// named it; `None` takes [`super::merkle_cap::CapMux::Packed`].
     cap_mux: Option<super::merkle_cap::CapMux>,
     public_output: Vec<u8>,
     /// The statement's groups: AIR indices in each group's order.
@@ -987,7 +987,7 @@ impl WhirBlockPlan {
     }
 
     /// Test only: this plan with its leaves' share form `inverse`
-    /// ([`emit_share`]) instead of the process's knob.
+    /// ([`emit_share`]) instead of the derivation's.
     #[cfg(test)]
     pub(crate) fn with_share_inverse(mut self, inverse: bool) -> Self {
         self.share_inverse = inverse;
