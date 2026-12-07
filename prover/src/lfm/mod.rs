@@ -148,6 +148,8 @@ mod public_tree_tests;
 mod round_form_level_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod sampler_range_tests;
+#[cfg(all(test, feature = "parallel", feature = "cuda"))]
+mod two_card_levels_tests;
 #[cfg(test)]
 pub(crate) mod whir_air_tests;
 #[cfg(test)]

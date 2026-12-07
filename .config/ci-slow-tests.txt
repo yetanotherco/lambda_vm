@@ -32,7 +32,6 @@ lambda-vm-prover tests::block_whir_tests::keccak_rnd_streamed_during_the_windows
 lambda-vm-prover tests::block_whir_tests::pages_first_moves_the_partition_and_verifies  # 41.5 s on N12: page-first full proofs and partition comparison
 lambda-vm-prover tests::block_whir_tests::keccak_rnd_first_is_the_default_moves_the_partition_and_verifies  # 41.5 s on N12: full KECCAK proofs and partition comparison
 lambda-vm-prover lfm::round_form_level_tests::the_last_levels_levers_reach_the_last_level_alone  # 46.5 s on CPU at TEST posture: a live base proof and five level derivations
-lambda-vm-prover lfm::b3l_wlfm_tests::the_streamed_next_level_matches_under_blake3  # 53.1 s on N12: multiple opening groups and full BLAKE3 next-level proofs
 lambda-vm-prover lfm::cluster_levels::tests::calls_blocks_statements_programs_and_files_are_pinned  # 58-83 s on 16 threads at TEST posture: two range-level files of a block with calls
 
 # Each case retains the historical box tier of cpu_filled_from_records_moves_no_byte.
@@ -111,21 +110,14 @@ lambda-vm-prover tests::block_whir_tests::a_block_proved_without_the_provers_col
 lambda-vm-prover tests::block_whir_tests::the_dense_fixture_prepares_decode_and_two_pages  # 43 s on a 4-CPU runner
 
 # Pass 4: complete block, epoch, or recursion proofs over 40 s in the CPU replay.
-lambda-vm-prover lfm::levels_tests::the_pinned_blake3_base_and_both_levels_verify_at_test_security  # Pass 4: CPU 169.139 s, N12 CUDA 3.327 s
-lambda-vm-prover lfm::b3l_wlfm_tests::an_observed_prove_hands_out_the_next_levels_arena_group_by_group  # Pass 3: CPU 51.817 s, N12 CUDA 1.034 s
-lambda-vm-prover lfm::level_chain_tests::the_fill_parts_at_once_are_the_fill_in_series  # Pass 3: CPU 48.993 s, N12 CUDA 1.883 s
 lambda-vm-prover lfm::round_form_level_tests::a_level_round_form_the_host_refuses_is_never_built_or_emitted  # Pass 3: CPU 44.808 s, N12 CUDA 3.012 s
 lambda-vm-prover lfm::round_form_level_tests::a_streamed_round_form_base_proves_and_verifies  # Pass 3: CPU 70.499 s, N12 CUDA 0.840 s
-lambda-vm-prover lfm::round_form_level_tests::level_1_round_form_refuses_tampers_with_first_fold  # Pass 3: CPU 68.336 s, N12 CUDA 2.322 s
-lambda-vm-prover lfm::round_form_level_tests::level_1_round_form_refuses_tampers_with_uniform_folds  # Pass 3: CPU 66.645 s, N12 CUDA 2.221 s
-lambda-vm-prover lfm::round_form_level_tests::the_levels_follow_the_bases_round_form  # Pass 3: CPU 113.042 s, N12 CUDA 6.541 s
 lambda-vm-prover tests::block_keccak_lean_tests::a_lean_block_proves_and_verifies  # Pass 3: CPU 91.829 s, N12 CUDA 2.241 s
 lambda-vm-prover tests::block_onechain_tests::a_joint_tree_block_round_trips_and_refuses_the_other_mode  # Pass 3: CPU 87.023 s, N12 CUDA 1.055 s
 lambda-vm-prover tests::block_onechain_tests::a_wide_singleton_group_splits_into_runs_of_four  # Pass 3: CPU 54.730 s, N12 CUDA 0.507 s
 lambda-vm-prover tests::block_whir_b3_tests::a_blake3_base_commits_one_tree_a_run_and_refuses_its_tampers  # Pass 3: CPU 72.076 s, N12 CUDA 1.025 s
 lambda-vm-prover tests::block_whir_b3_tests::a_blake3_base_on_the_two_layer_ladder_proves_and_each_ladder_refuses_the_other  # Pass 3: CPU 100.174 s, N12 CUDA 1.382 s
 lambda-vm-prover tests::block_whir_b3_tests::a_blake3_base_proves_verifies_and_refuses_its_tampers  # Pass 3: CPU 124.910 s, N12 CUDA 1.398 s
-lambda-vm-prover tests::block_whir_b3_tests::a_blake3_base_under_the_round_form_proves_and_each_form_refuses_the_other  # Pass 3: CPU 78.491 s, N12 CUDA 0.940 s
 lambda-vm-prover tests::block_whir_pack_tests::a_packed_block_proves_and_verifies  # Pass 3: CPU 112.980 s, N12 CUDA 5.845 s
 lambda-vm-prover tests::block_whir_tests::a_block_without_prepared_openings_verifies_on_the_host  # Pass 3: CPU 64.073 s, N12 CUDA 0.751 s
 lambda-vm-prover tests::block_whir_tests::a_prepared_opening_of_another_program_is_refused  # Pass 3: CPU 52.958 s, N12 CUDA 0.502 s
@@ -161,7 +153,6 @@ lambda-vm-prover tests::word_memory_block_tests::a_word_block_proves_and_verifie
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_proves_and_verifies::misalign_sd  # Pass 3: CPU 63.919 s, N12 CUDA 0.639 s
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_proves_and_verifies::misalign_sh  # Pass 3: CPU 41.207 s, N12 CUDA 0.637 s
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_proves_and_verifies::misalign_sw  # Pass 3: CPU 65.329 s, N12 CUDA 0.636 s
-lambda-vm-prover tests::word_memory_block_tests::a_word_block_stating_a_chip_table_is_refused_by_the_chip_rule_alone  # Pass 3: CPU 55.087 s, N12 CUDA 0.514 s
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_with_a_moved_word_row_is_refused_by_the_balance_alone::honest  # Pass 3: CPU 59.981 s, N12 CUDA 0.549 s
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_with_a_moved_word_row_is_refused_by_the_balance_alone::mem_load2w  # Pass 3: CPU 50.545 s, N12 CUDA 0.566 s
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_with_a_moved_word_row_is_refused_by_the_balance_alone::mem_load8  # Pass 3: CPU 65.704 s, N12 CUDA 0.580 s
@@ -184,17 +175,14 @@ lambda-vm-prover tests::word_memory_block_tests::a_word_block_decides_every_ecre
 # Range tests over 42 s on a 4-CPU runner, two killed for memory, and the two pins of the range fixture ELF as clang
 # 18.1.3 with lld 18 assemble it (the runner image assembles the fixtures with a newer LLVM, so the ELF and every pin
 # over it differ there).
-lambda-vm-prover lfm::b3l_wlfm_tests::a_padded_lean_rows_cells_are_bound_under_the_prepared_binding  # 52.644 s on a 4-CPU runner
 lambda-vm-prover lfm::cluster_levels::tests::a_range_that_runs_every_cycle_still_ships_two_leaves  # 54.767 s on a 4-CPU runner
 lambda-vm-prover lfm::cluster_levels::tests::eight_leaves_are_accepted  # killed for memory at 154.247 s on a 4-CPU runner
-lambda-vm-prover lfm::cluster_levels::tests::one_leaf_matches_pinned_level_digests_and_file_bytes  # pins the clang 18.1.3 fixture ELF
 lambda-vm-prover lfm::cluster_levels::tests::range_and_default_readers_refuse_other_versions_before_derivation  # 75.633 s on a 4-CPU runner
 lambda-vm-prover lfm::cluster_levels::tests::the_public_verifier_does_not_move_with_the_verifying_processs_words  # 73.106 s on a 4-CPU runner
 lambda-vm-prover lfm::cluster_levels::tests::three_leaf_fixture_checks_digests_and_points  # includes the three-leaf case that exceeded the runner's memory
 lambda-vm-prover lfm::cluster_levels::tests::two_leaf_fixture_checks_bindings_and_files  # shares a fixture across the slow two-leaf checks
 lambda-vm-prover lfm::cluster_levels::tests::two_leaf_program_ids_are_pinned  # pins the clang 18.1.3 fixture ELF
 lambda-vm-prover lfm::default_block_tests::the_verifiers_level_columns_read_no_word  # 44.523 s on a 4-CPU runner
-lambda-vm-prover lfm::lean_beside_tests::the_level_proof_is_the_same_bytes_with_the_lean_fill_beside  # 47.588 s on a 4-CPU runner
 lambda-vm-prover tests::sha256_block_tests::a_block_with_sha256_and_arithmetic_calls_proves_through_the_default_entry  # 57.697 s on a 4-CPU runner
 lambda-vm-prover tests::sha256_block_tests::a_block_with_sha256_calls_proves_through_the_default_entry  # 54.614 s on a 4-CPU runner
 lambda-vm-prover tests::sha256_block_tests::a_word_block_with_sha256_and_arithmetic_calls_proves_with_both_finishes  # 53.289 s on a 4-CPU runner

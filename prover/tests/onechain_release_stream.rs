@@ -1,8 +1,6 @@
 //! The grouped WHIR leg (`GroupFold::Indexed`) a RELEASE build of the library
 //! emits — no `cfg(test)`, so no emitter faults and no step marks — held to
-//! the pins the library's own test build is held to
-//! (`lfm::whir_onechain_tests::the_grouped_leg_stream_of_a_test_build`): the
-//! program the unit tests gate is the program a release build emits.
+//! its pinned instruction counts and stream hashes.
 //!
 //! ```text
 //! cargo test --release -p lambda-vm-prover --test onechain_release_stream -- --nocapture
@@ -18,10 +16,7 @@ use lambda_vm_prover::tables::types::GoldilocksField;
 
 /// The grouped leg's instruction stream, emitted over hinted wires alone — it
 /// is a function of the layout and the config, never of a proof — as
-/// `(instructions, FNV-1a of their Debug text)`. ★ The SAME body sits in
-/// `prover/src/lfm/whir_onechain_tests.rs`, built WITH `cfg(test)` (the
-/// emitter faults and the step marks), and both builds are held to the same
-/// pins: the test build emits exactly the release build's program.
+/// `(instructions, FNV-1a of their Debug text)`.
 fn grouped_leg_stream(heights: &[usize], n_stack: usize) -> (usize, u64) {
     use multilinear::whir_chain::{
         CapPolicy, ChainConfig, ChainFormat, FirstFold, GrindBits, GroupFold, WhirFolds,

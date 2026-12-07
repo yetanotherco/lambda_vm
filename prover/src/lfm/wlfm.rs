@@ -1671,7 +1671,6 @@ impl WlfmBuild {
     ) -> &[Option<std::sync::Arc<multilinear::narrow::NarrowColumns>>] {
         &self.chip_prefixes
     }
-
 }
 
 impl WlfmBuild {
@@ -4300,18 +4299,6 @@ pub(crate) fn prove_wlfm(
 ) -> Result<WlfmProof, String> {
     let filled = execute_and_fill(program, arenas, build.artifacts.hasher)?;
     prove_wlfm_filled(build, filled)
-}
-
-/// [`prove_wlfm`] held and streamed as `proving` says.
-#[cfg(all(test, feature = "test-security"))]
-pub(crate) fn prove_wlfm_as(
-    program: &LfmProgram,
-    build: &WlfmBuild,
-    arenas: &[Vec<LfmWord>],
-    proving: WlfmProving,
-) -> Result<WlfmProof, String> {
-    let filled = execute_and_fill(program, arenas, build.artifacts.hasher)?;
-    prove_wlfm_traces_as(build, filled, true, proving)
 }
 
 /// The tables' shapes, and the groups' stacked layouts and domains.
