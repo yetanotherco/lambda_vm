@@ -1657,6 +1657,9 @@ fn no_emitter_reads_the_instructions_it_emitted() {
         ("builder.rs", "finish_counting", ".seal()", 1),
         ("builder.rs", "finish_folding", ".seal()", 1),
         ("builder.rs", "push_instr", ".seal()", 1),
+        // Tests only: the oracle's reference, every part on one builder.
+        ("levels.rs", "level1_on_one_builder", ".next_addr()", 1),
+        ("levels.rs", "level1_on_one_builder", ".seal()", 1),
         ("whir_block.rs", "chip_loads_by_emission", ".instrs()", 1),
         (
             "whir_block.rs",
