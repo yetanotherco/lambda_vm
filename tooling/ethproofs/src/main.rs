@@ -221,17 +221,19 @@ fn run(args: Cli) -> Result<(), String> {
             .map(|_| ())
         }
         None => {
-            let heads = start_follower(tools, resident, verifier, make_sink()?, make_sink()?, sink);
-            follow::follow(
+            let follower =
+                start_follower(tools, resident, verifier, make_sink()?, make_sink()?, sink);
+            let result = follow::follow(
                 &args.http_url,
                 args.ws_url.as_deref(),
                 args.block_modulus,
                 |head| {
                     eprintln!("Starting block {}", head.number);
                     let timeline = Timeline::new(head.number, Some(head.timestamp), head.seen);
-                    heads.send((job(head.number), timeline)).is_ok()
+                    follower.enqueue(job(head.number), timeline)
                 },
-            )
+            );
+            result.and(follower.shutdown())
         }
     }
 }

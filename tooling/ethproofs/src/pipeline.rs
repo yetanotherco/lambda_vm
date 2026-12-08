@@ -6,7 +6,7 @@ use std::io::{BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Sender};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use wait_timeout::ChildExt;
@@ -645,7 +645,30 @@ fn prove_once(job: &BlockJob, tools: &Tools, input: &Path) -> Result<Proof, Stri
     })
 }
 
-/// Start the follower stages. Dropping the returned sender lets them drain.
+pub struct Follower {
+    heads: Sender<(BlockJob, Timeline)>,
+    workers: [JoinHandle<()>; 4],
+}
+
+impl Follower {
+    pub fn enqueue(&self, job: BlockJob, timeline: Timeline) -> bool {
+        self.heads.send((job, timeline)).is_ok()
+    }
+
+    /// Close admission and wait for the stages to drain and release the prover.
+    pub fn shutdown(self) -> Result<(), String> {
+        drop(self.heads);
+        let mut result = Ok(());
+        for worker in self.workers {
+            if worker.join().is_err() {
+                result = Err("a follower worker panicked".into());
+            }
+        }
+        result
+    }
+}
+
+/// Start the follower stages.
 pub fn start_follower(
     tools: Tools,
     mut prover: Option<ResidentProver>,
@@ -653,7 +676,7 @@ pub fn start_follower(
     mut queued_sink: Box<dyn Sink + Send>,
     mut proving_sink: Box<dyn Sink + Send>,
     mut proved_sink: Box<dyn Sink + Send>,
-) -> Sender<(BlockJob, Timeline)> {
+) -> Follower {
     let (heads, observed) = mpsc::channel::<(BlockJob, Timeline)>();
     let (admitted, jobs) = mpsc::channel::<(BlockJob, StageOutcomes, Timeline)>();
     let (ready, inputs) = mpsc::channel::<(BlockJob, Prepared, StageOutcomes, Timeline)>();
@@ -661,7 +684,7 @@ pub fn start_follower(
     let fetch_tools = tools.clone();
     let prove_tools = tools.clone();
 
-    thread::spawn(move || {
+    let admission = thread::spawn(move || {
         for (job, timeline) in observed {
             let mut outcomes = Vec::new();
             match announce(
@@ -681,7 +704,7 @@ pub fn start_follower(
             }
         }
     });
-    thread::spawn(move || {
+    let fetcher = thread::spawn(move || {
         while let Ok(mut newest) = jobs.recv() {
             for next in jobs.try_iter() {
                 eprintln!(
@@ -701,7 +724,7 @@ pub fn start_follower(
             }
         }
     });
-    thread::spawn(move || {
+    let prover = thread::spawn(move || {
         while let Ok(first) = inputs.recv() {
             let mut waiting = vec![first];
             waiting.extend(inputs.try_iter());
@@ -751,7 +774,7 @@ pub fn start_follower(
             }
         }
     });
-    thread::spawn(move || {
+    let publisher = thread::spawn(move || {
         for (job, proven) in proofs {
             if let Err(error) = finish(
                 &job,
@@ -766,5 +789,8 @@ pub fn start_follower(
         }
     });
 
-    heads
+    Follower {
+        heads,
+        workers: [admission, fetcher, prover, publisher],
+    }
 }
