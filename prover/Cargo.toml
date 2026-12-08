@@ -71,6 +71,9 @@ tikv-jemalloc-ctl = { version = "0.6", features = ["stats"], optional = true }
 tikv-jemalloc-sys = { version = "0.6", default-features = false, optional = true }
 log = "0.4"
 digest = "0.10.7"
+# Standard BLAKE3 for verifier cache keys, also used by tests as an external
+# reference for the seven-round LFM and LFM_HASH socket implementations.
+blake3 = { version = "1.8.5", default-features = false, features = ["std", "pure"] }
 # pointer_width_64: 32-bit rel-ptrs cap an archive at ~2 GiB, which large
 # continuation proofs exceed. Keep in sync across all proof-format crates.
 rkyv = { version = "0.8.10", default-features = false, features = ["alloc", "bytecheck", "aligned", "pointer_width_64"] }
@@ -106,11 +109,6 @@ tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
 # allocator's build stays the one `tikv-jemallocator` and `-ctl` already select.
 tikv-jemalloc-sys = { version = "0.6", default-features = false }
 tiny-keccak = { version = "2.0", features = ["keccak"] }
-# The external anchor for `lfm::blake3` at 7 rounds and for the `LFM_HASH`
-# BLAKE3 socket (`blake3::hash(a ‖ b ‖ "LFMC")`). Test-only on purpose: the
-# machine never calls it, so it can never become a second implementation that
-# the chip is silently checked against instead of the vectors.
-blake3 = { version = "1.8.5", default-features = false, features = ["std", "pure"] }
 # Enable stark's test-utils so cross-crate tests can reach its test-only
 # helpers, and its test-faults so they can name a partial `VerifierChecks`
 # (sealed outside a test build). Only active

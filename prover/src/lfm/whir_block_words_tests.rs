@@ -2125,10 +2125,9 @@ pub(crate) fn default_level_1_fixture_statement() -> (&'static [u8], OwnedBlockS
 
 /// ★ The process's kept prepared roots (`whir_block::KeptRoots`) are taken
 /// only for a stack identical in everything its commitment reads. With
-/// keeping on: the first derivation keeps the plan's stacks and gets the
-/// roots a fresh commit gets; a second takes them (nothing new kept); a kept
-/// root made stale is taken (the lookup is load-bearing); with one value of
-/// that kept stack's columns moved, the stack misses and is committed afresh.
+/// keeping on: the first derivation gets the roots a fresh commit gets.
+/// After admission, a second derivation takes them. A kept root made stale
+/// is taken, but changing a value under the same digest forces a fresh commit.
 #[test]
 fn kept_prepared_roots_are_taken_only_for_the_same_stack() {
     use super::{KEEP_ROOTS_FOR_TEST, KEPT_STACKS_FOR_TEST, KeptEdit, kept_roots_for_test};
@@ -2144,11 +2143,10 @@ fn kept_prepared_roots_are_taken_only_for_the_same_stack() {
     KEEP_ROOTS_FOR_TEST.with(|c| c.set(true));
     let kept_before = kept_roots_for_test(None);
     assert_eq!(kept_before, 0, "no other test keeps roots");
-    assert_eq!(
-        roots(&default_level_1_fixture_plan()),
-        fresh,
-        "kept on, the first derivation"
-    );
+    let mut first = default_level_1_fixture_plan();
+    assert_eq!(roots(&first), fresh, "kept on, the first derivation");
+    assert_eq!(kept_roots_for_test(None), 0, "derived roots stay pending");
+    first.keep_verified_roots();
     let kept = kept_roots_for_test(None);
     assert_eq!(kept, fresh.len(), "each stack kept once");
     assert_eq!(
@@ -2165,7 +2163,101 @@ fn kept_prepared_roots_are_taken_only_for_the_same_stack() {
     kept_roots_for_test(Some(KeptEdit::MoveValue));
     let missed = roots(&default_level_1_fixture_plan());
     KEEP_ROOTS_FOR_TEST.with(|c| c.set(false));
-    assert_eq!(missed, fresh, "a stack one value apart is committed afresh");
+    assert_eq!(missed, fresh, "a digest collision is committed afresh");
+}
+
+#[test]
+fn kept_prepared_roots_ignore_an_invalid_proof() {
+    use super::super::last_level::{
+        LAST_FILE_MAGIC, LAST_FILE_VERSION_COMPRESSION, ProofCompression, TIGHT_WIRE_CODE,
+        put_group_point_sets,
+    };
+    use super::{KEEP_ROOTS_FOR_TEST, kept_roots_for_test};
+
+    let (elf, statement) = default_level_1_fixture_statement();
+    let compression = ProofCompression::DEFAULT;
+    let mut file = LAST_FILE_MAGIC.to_vec();
+    file.extend_from_slice(&[
+        LAST_FILE_VERSION_COMPRESSION,
+        compression.code(),
+        TIGHT_WIRE_CODE,
+    ]);
+    put_group_point_sets(&mut file, &[Vec::new()]).expect("an empty point set");
+
+    KEEP_ROOTS_FOR_TEST.with(|c| c.set(true));
+    let refused = super::super::levels::verify_blake3_block_compression(
+        elf,
+        statement.view(),
+        &file,
+        compression,
+    )
+    .expect_err("the verifier refuses the empty point set after deriving the plan");
+    KEEP_ROOTS_FOR_TEST.with(|c| c.set(false));
+    assert!(refused.contains("point"), "{refused}");
+    assert_eq!(
+        kept_roots_for_test(None),
+        0,
+        "refusal leaves the cache empty"
+    );
+}
+
+fn kept_entry(value: u64, len: usize) -> std::sync::Arc<super::KeptRoots> {
+    let config = super::ChainConfig {
+        log_blowup: 2,
+        log_folding: 1,
+        num_queries: 1,
+        grind: Default::default(),
+        format: Default::default(),
+    };
+    let column = super::Mle::new(vec![FE::from(value); len]).expect("a test column");
+    let bytes = std::mem::size_of_val(column.evals());
+    let shapes = vec![(1, column.num_vars())];
+    let columns = vec![column];
+    std::sync::Arc::new(super::KeptRoots {
+        digest: super::stack_digest(&config, &shapes, &columns),
+        config,
+        shapes,
+        columns,
+        roots: vec![[value as u8; 32]],
+        bytes,
+    })
+}
+
+#[test]
+fn kept_prepared_roots_refresh_a_hot_entry_during_churn() {
+    let cache = super::KeptRootsCache::new(2 * size_of::<u64>());
+    let hot = kept_entry(1, 1);
+    let first_cold = kept_entry(2, 1);
+    cache.keep(&hot);
+    cache.keep(&first_cold);
+    let find = |entry: &super::KeptRoots| {
+        cache.find(entry.digest, &entry.config, &entry.shapes, &entry.columns)
+    };
+    for value in 3..10 {
+        let hit = find(&hot).expect("the hot entry survived");
+        cache.refresh(&hit);
+        cache.keep(&kept_entry(value, 1));
+    }
+    assert!(find(&hot).is_some());
+    assert!(find(&first_cold).is_none());
+}
+
+#[test]
+fn kept_prepared_roots_skip_an_oversized_stack_before_eviction() {
+    let cache = super::KeptRootsCache::new(size_of::<u64>());
+    let resident = kept_entry(1, 1);
+    let oversized = kept_entry(2, 2);
+    cache.keep(&resident);
+    cache.keep(&oversized);
+    // A second cold miss may offer an already admitted digest.
+    cache.keep(&kept_entry(1, 1));
+    let kept = cache.entries.lock().expect("the kept roots");
+    assert_eq!(kept.bytes, resident.bytes);
+    assert_eq!(kept.lru, [resident.digest]);
+    assert!(std::sync::Arc::ptr_eq(
+        &kept.by_digest[&resident.digest],
+        &resident
+    ));
 }
 
 /// `verify --time`'s census of level 1: the emitter marks its front and

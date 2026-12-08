@@ -2836,7 +2836,7 @@ pub(crate) fn verify_blake3_block_compression(
     let last = compression.last();
     check_last_level_format(last)?;
     refuse_a_panic(|| {
-        let plan = verifier_level_plan(elf, &format, statement, CapMux::Packed)?;
+        let mut plan = verifier_level_plan(elf, &format, statement, CapMux::Packed)?;
         stamp_plan(lap.take());
         let verdict = verify_levels_with_points(
             &plan,
@@ -2847,6 +2847,9 @@ pub(crate) fn verify_blake3_block_compression(
             true,
         );
         lap.take();
+        if verdict.is_ok() {
+            plan.keep_verified_roots();
+        }
         drop(plan);
         lap.stamp("free plan");
         verdict
@@ -3025,9 +3028,11 @@ pub(crate) fn verify_block_levels_under(
     last: &WlfmProof,
     points: &[TablePoints],
 ) -> Result<(), String> {
-    let plan = verifier_level_plan_with(elf, proof_options, format, statement, CapMux::Packed)?;
+    let mut plan = verifier_level_plan_with(elf, proof_options, format, statement, CapMux::Packed)?;
     let points: Vec<_> = points.iter().map(Vec::as_slice).collect();
-    verify_levels_with_digests(&plan, stop, super::last_level::last_level()?, last, &points)
+    verify_levels_with_digests(&plan, stop, super::last_level::last_level()?, last, &points)?;
+    plan.keep_verified_roots();
+    Ok(())
 }
 
 /// The block's verifier over its last level, against a plan the caller

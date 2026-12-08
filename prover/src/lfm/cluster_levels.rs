@@ -1467,7 +1467,7 @@ fn check_range_compression(
     levels::refuse_a_panic(|| {
         #[cfg(test)]
         DERIVATIONS.with(|count| count.set(count.get() + 1));
-        let plan = cluster_plan(elf, &options, &format, statement, None, Some(&map))?;
+        let mut plan = cluster_plan(elf, &options, &format, statement, None, Some(&map))?;
         let bounds = cluster_bounds(&plan)?;
         lap.stamp("range derive plan");
         let mut digests = Vec::new();
@@ -1531,6 +1531,7 @@ fn check_range_compression(
                     return Err("the range wrap does not claim this block".into());
                 }
                 lap.stamp("range check claims");
+                plan.keep_verified_roots();
                 return Ok(());
             }
             let points = remaining
