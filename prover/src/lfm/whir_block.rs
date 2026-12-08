@@ -711,18 +711,24 @@ impl WhirBlockPlan {
         let refs = frame.airs.air_refs();
         let mut costs = Vec::with_capacity(groups.len());
         let mut cost_parts = Vec::with_capacity(groups.len());
-        // Each local group's class split, memoised by its definition.
-        let mut class_memo: Vec<(ClassKey, std::sync::Arc<GroupClasses>)> = Vec::new();
-        let mut group_classes: Vec<Option<std::sync::Arc<GroupClasses>>> =
-            Vec::with_capacity(groups.len());
-        for (g, list) in groups.iter().enumerate() {
+        // Each group's shapes and, for a group that argues local lookups (any
+        // of its tables has an interaction on a local bus: the host's
+        // `group_is_local`, read off the AIRs), its class key; then each
+        // distinct key's class split once. Each group's work is its own, so
+        // it runs on the plan's threads (tests: on this thread, which holds a
+        // test's faults); the splits are the same on any number of threads.
+        let starts: Vec<usize> = groups
+            .iter()
+            .scan(0usize, |at, list| {
+                let start = *at;
+                *at += list.len();
+                Some(start)
+            })
+            .collect();
+        let build_group = |g: usize| -> Result<(Shapes<'_>, Option<ClassKey>), String> {
+            let list = &groups[g];
             let owned = Shapes::build(&refs, &frame.shapes, list)?;
-            let shapes = owned.table_shapes();
-            let entry = SpongeEntry::fresh_for(wrap_hash);
-            // A group argues local lookups when any of its tables has an
-            // interaction on a local bus: the host's `group_is_local`, read
-            // off the AIRs (a statement's interactions are its AIR's).
-            let local_group = match &local {
+            let key = match &local {
                 Some(local)
                     if list.iter().any(|&t| {
                         refs[t]
@@ -731,32 +737,56 @@ impl WhirBlockPlan {
                             .any(|i| local.buses.contains(&i.bus_id))
                     }) =>
                 {
-                    Some(local)
-                }
-                _ => None,
-            };
-            let classes = match local_group {
-                Some(local) => {
-                    let start = groups[..g].iter().map(Vec::len).sum::<usize>();
-                    let key = class_key(
+                    Some(class_key(
                         list,
                         &refs,
                         &owned,
-                        &local.digests[start..start + list.len()],
-                    );
-                    let classes = match class_memo.iter().find(|(k, _)| *k == key) {
-                        Some((_, classes)) => classes.clone(),
-                        None => {
-                            let classes =
-                                std::sync::Arc::new(owned.classes(&local.buses, planning)?);
-                            class_memo.push((key, classes.clone()));
-                            classes
-                        }
-                    };
-                    Some(classes)
+                        &local.digests[starts[g]..starts[g] + list.len()],
+                    ))
                 }
-                None => None,
+                _ => None,
             };
+            Ok((owned, key))
+        };
+        let built: Vec<(Shapes<'_>, Option<ClassKey>)> =
+            on_plan_threads(groups.len(), build_group)?;
+        // Each distinct key, at the first group that has it.
+        let mut firsts: Vec<usize> = Vec::new();
+        let first_of: Vec<Option<usize>> = built
+            .iter()
+            .enumerate()
+            .map(|(g, (_, key))| {
+                key.as_ref().map(|key| {
+                    match firsts
+                        .iter()
+                        .position(|&f| built[f].1.as_ref() == Some(key))
+                    {
+                        Some(k) => k,
+                        None => {
+                            firsts.push(g);
+                            firsts.len() - 1
+                        }
+                    }
+                })
+            })
+            .collect();
+        let splits: Vec<std::sync::Arc<GroupClasses>> = match &local {
+            Some(local) => on_plan_threads(firsts.len(), |k| {
+                built[firsts[k]]
+                    .0
+                    .classes(&local.buses, planning)
+                    .map(std::sync::Arc::new)
+            })?,
+            None => Vec::new(),
+        };
+        let mut group_classes: Vec<Option<std::sync::Arc<GroupClasses>>> =
+            Vec::with_capacity(groups.len());
+        for (g, list) in groups.iter().enumerate() {
+            let owned = &built[g].0;
+            let shapes = owned.table_shapes();
+            let entry = SpongeEntry::fresh_for(wrap_hash);
+            let local_group = first_of[g].and(local.as_ref());
+            let classes = first_of[g].map(|k| splits[k].clone());
             group_classes.push(classes.clone());
             let (tables, local_perms): (usize, Option<usize>) = match local_group {
                 None => (
@@ -3835,6 +3865,23 @@ pub(crate) enum PreparedRootsFrom<'a> {
 impl<'a> From<Option<&'a [(usize, Vec<Commitment>)]>> for PreparedRootsFrom<'a> {
     fn from(roots: Option<&'a [(usize, Vec<Commitment>)]>) -> Self {
         roots.map_or(Self::Commit, Self::Given)
+    }
+}
+
+/// `work(0..n)`, in order: on the plan's threads (rayon), or under the tests
+/// on this thread, which holds a test's thread-local faults.
+fn on_plan_threads<T: Send>(
+    n: usize,
+    work: impl Fn(usize) -> Result<T, String> + Sync + Send,
+) -> Result<Vec<T>, String> {
+    #[cfg(test)]
+    {
+        (0..n).map(work).collect()
+    }
+    #[cfg(not(test))]
+    {
+        use rayon::prelude::*;
+        (0..n).into_par_iter().map(work).collect()
     }
 }
 
