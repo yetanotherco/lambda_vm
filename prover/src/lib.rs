@@ -493,10 +493,10 @@ pub(crate) struct BlockAirInputs {
     cpu_heights: Vec<usize>,
     cpu_start: usize,
     register: RegisterFiles,
-    /// The program's instructions, when decoded up front
+    /// The program's instructions and DECODE, when decoded up front
     /// ([`BlockAirInputs::decoded`], the verifier's frame); else
     /// [`block_airs`] decodes them from the ELF.
-    instructions: Option<Arc<decode::Instructions>>,
+    decoded: Option<Arc<decode::Decoded>>,
 }
 
 impl BlockAirInputs {
@@ -523,18 +523,26 @@ impl BlockAirInputs {
             cpu_heights,
             cpu_start: 0,
             register: RegisterFiles::halted(program.entry_point, committed),
-            instructions: None,
+            decoded: None,
         })
     }
 
-    /// These inputs with `program`'s instructions decoded now: an executable
-    /// word that does not decode is an error here, where [`block_airs`] would
-    /// panic. The verifier frames a statement this way; the prover's ELF has
-    /// run in the executor, which refuses such a word before any trace.
-    pub(crate) fn decoded(mut self, program: &Elf) -> Result<Self, Error> {
-        let instructions = decode::instructions_from_elf(program)
+    /// These inputs with `program`'s instructions decoded now (`program` is
+    /// `elf` loaded; `format` the block format's tag): an executable word
+    /// that does not decode is an error here, where [`block_airs`] would
+    /// panic. The verifier frames a statement this way, its process keeping
+    /// each program's DECODE for the same bytes and format
+    /// ([`decode::decoded_for_verifier`]); the prover's ELF has run in the
+    /// executor, which refuses such a word before any trace.
+    pub(crate) fn decoded(
+        mut self,
+        program: &Elf,
+        elf: &[u8],
+        format: &[u8],
+    ) -> Result<Self, Error> {
+        let decoded = decode::decoded_for_verifier(elf, program, format)
             .map_err(|e| Error::ElfLoad(format!("an executable word does not decode: {e}")))?;
-        self.instructions = Some(Arc::new(instructions));
+        self.decoded = Some(decoded);
         Ok(self)
     }
 }
@@ -554,7 +562,7 @@ pub(crate) fn block_airs(
 ) -> VmAirs {
     let mut airs = VmAirs::new_at(
         program,
-        inputs.instructions.clone(),
+        inputs.decoded.clone(),
         opts,
         false,
         table_counts,
@@ -873,7 +881,7 @@ impl VmAirs {
     #[allow(clippy::too_many_arguments)]
     fn new_at(
         elf: &Elf,
-        instructions: Option<Arc<decode::Instructions>>,
+        decoded: Option<Arc<decode::Decoded>>,
         proof_options: &ProofOptions,
         minimal_bitwise: bool,
         table_counts: &TableCounts,
@@ -945,17 +953,22 @@ impl VmAirs {
         let decode: VmAir = {
             // The instruction map, decoded once here rather than on every call:
             // only the multilinear verifier asks, but it asks per proof. The
-            // verifier hands it in decoded ([`BlockAirInputs::decoded`]), so an
-            // undecodable word is its error, never this panic.
-            let instructions = instructions.unwrap_or_else(|| {
-                Arc::new(
-                    decode::instructions_from_elf(elf).expect("the ELF decodes into instructions"),
-                )
-            });
-            Box::new(create_decode_air(proof_options).with_preprocessed_columns(
-                decode::NUM_PRECOMPUTED_COLS,
-                Arc::new(move || decode::preprocessed_columns(&instructions)),
-            ))
+            // verifier hands it in decoded, its columns built once
+            // ([`BlockAirInputs::decoded`]), so an undecodable word is its
+            // error, never this panic.
+            type Columns = Arc<dyn Fn() -> Vec<Vec<FieldElement<F>>> + Send + Sync>;
+            let columns: Columns = match decoded {
+                Some(decoded) => Arc::new(move || decoded.columns()),
+                None => {
+                    let instructions = decode::instructions_from_elf(elf)
+                        .expect("the ELF decodes into instructions");
+                    Arc::new(move || decode::preprocessed_columns(&instructions))
+                }
+            };
+            Box::new(
+                create_decode_air(proof_options)
+                    .with_preprocessed_columns(decode::NUM_PRECOMPUTED_COLS, columns),
+            )
         };
         let muls: Vec<_> = (0..table_counts.mul)
             .map(|i| {
