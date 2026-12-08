@@ -1753,6 +1753,17 @@ pub(crate) fn finish_program(b: LfmBuilder) -> Result<LfmProgram, String> {
     finish(b)
 }
 
+/// [`finish_program`] compiled and NOT admitted: for a verifier that admits
+/// it itself, beside its columns ([`super::levels`]). Its compile seconds are
+/// noted for the stamps.
+pub(crate) fn finish_program_unadmitted(b: LfmBuilder) -> LfmProgram {
+    let source = b.finish();
+    let t = std::time::Instant::now();
+    let program = compile(source);
+    super::verify_stamps::note_finish(t.elapsed().as_secs_f64(), 0.0);
+    program
+}
+
 /// Whether `words`, a top proof's published words, claim the block: the plan's
 /// id and the public output, in the top layout. The state is bound across the
 /// children by the nodes.

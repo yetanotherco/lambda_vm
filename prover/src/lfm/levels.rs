@@ -46,7 +46,9 @@ use super::wlfm::{
     StackPlace, WlfmArtifacts, WlfmBuild, WlfmLevers, WlfmPrebuild, WlfmPrep, WlfmProof,
     WlfmProving, WlfmRate, prepare_wlfm_rounds, verify_wlfm,
 };
-use super::wlfm_leg::{WlfmChild, levels_leg_program, levels_leg_program_marked, wlfm_leg_arena};
+#[cfg(test)]
+use super::wlfm_leg::levels_leg_program;
+use super::wlfm_leg::{WlfmChild, levels_leg_program_marked, wlfm_leg_arena};
 use crate::block_whir::cluster::stages::Clock;
 use crate::zf_format::ZfFormat;
 use stark::proof::options::BaseFormat;
@@ -2210,17 +2212,60 @@ pub(crate) fn build_level_bound(
     last: LastLevel,
     bound: Option<[u8; 32]>,
 ) -> Result<Level, String> {
+    let build = build_of_program(&program, rounds, on_host, at, last, bound)?;
+    Ok(Level { program, build })
+}
+
+/// [`build_level_bound`]'s build, the program borrowed.
+fn build_of_program(
+    program: &LfmProgram,
+    rounds: Option<u8>,
+    on_host: bool,
+    at: (LevelStop, usize),
+    last: LastLevel,
+    bound: Option<[u8; 32]>,
+) -> Result<WlfmBuild, String> {
     let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
     let (place, columns) = if on_host {
         (StackPlace::Host, super::wlfm::ColumnBuild::VERIFIER)
     } else {
         (StackPlace::Card, super::wlfm::ColumnBuild::process())
     };
-    let build = prepare_as_level_bound(at.0, at.1, last, bound, |rate, levers| {
-        super::wlfm::prepare_wlfm_built(&program, hasher, rate, levers, rounds, columns)
+    prepare_as_level_bound(at.0, at.1, last, bound, |rate, levers| {
+        super::wlfm::prepare_wlfm_built(program, hasher, rate, levers, rounds, columns)
     })?
-    .commit(place)?;
-    Ok(Level { program, build })
+    .commit(place)
+}
+
+/// The verifier's level `at` derived from its unadmitted program
+/// ([`super::wlfm_leg::levels_leg_program_unadmitted`]): its
+/// admission (the validator's checks at once,
+/// [`super::validator::validate_at_once`]) beside its build, and the program
+/// refused unless admitted, before its build is read.
+fn build_level_admitting(
+    program: LfmProgram,
+    rounds: Option<u8>,
+    at: (LevelStop, usize),
+    last: LastLevel,
+    bound: Option<[u8; 32]>,
+) -> Result<Level, String> {
+    let (build, admitted) = std::thread::scope(|scope| {
+        let admitted = scope.spawn(|| {
+            let t = std::time::Instant::now();
+            let verdict = super::validator::validate_at_once(&program);
+            (verdict, t.elapsed().as_secs_f64())
+        });
+        let build = build_of_program(&program, rounds, true, at, last, bound);
+        (build, admitted.join())
+    });
+    let (verdict, secs) =
+        admitted.map_err(|_| "the verifier's admission check panicked on this program: refused")?;
+    verdict.map_err(|e| format!("not admissible: {e:?}"))?;
+    verify_stamps::census(|| format!("level {} admitted beside its build in {secs:.3}s", at.1));
+    Ok(Level {
+        program,
+        build: build?,
+    })
 }
 
 /// [`build_level_bound`] from a bound level's program rows alone
@@ -3162,13 +3207,13 @@ fn verify_levels_with_points(
     lap.stamp("free level 1");
     let _ = verify_stamps::take_part_ends();
     for index in 2..=MAX_LEVELS {
-        let program = levels_leg_program(&child)?.with_greedy_lean_tail(plan.greedy_lean_tail);
+        let program = super::wlfm_leg::levels_leg_program_unadmitted(&child)?
+            .with_greedy_lean_tail(plan.greedy_lean_tail);
         stamp_program(index, &mut lap);
         verify_stamps::census_program(index, &program);
-        let level = build_level_bound(
+        let level = build_level_admitting(
             program,
             child.artifacts.rounds,
-            true,
             (stop, index),
             last_level,
             child.artifacts.bound,
