@@ -197,9 +197,19 @@ pub(crate) fn dense_page_tables(
 /// shared chain. Routing during the first pass would make the plan depend on iteration order.
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
 pub(crate) fn genesis_stack_plan(configs: &[PageConfig], num_vars: usize) -> GenesisStackPlan {
+    genesis_stack_plan_with_count(configs, num_vars, genesis_page_count(configs))
+}
+
+/// Route the supplied pages at the cost for `genesis_pages` public pages.
+/// ELF-only key generation uses this to account for zero-init runtime pages.
+pub(crate) fn genesis_stack_plan_with_count(
+    configs: &[PageConfig],
+    num_vars: usize,
+    genesis_pages: usize,
+) -> GenesisStackPlan {
     // Both passes charge at the height implied by the public genesis count, before any page is
     // selected.
-    let n_fixed = fixed_stack_vars(num_vars, genesis_page_count(configs));
+    let n_fixed = fixed_stack_vars(num_vars, genesis_pages);
 
     // PASS 1 — candidacy, and what the candidates would save between them.
     let mut routes: Vec<PageRoute> = Vec::with_capacity(configs.len());

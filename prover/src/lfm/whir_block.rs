@@ -3996,7 +3996,7 @@ fn commit_prepared(
 /// encodings. The Rust Hash encoding can differ by platform or toolchain.
 /// Bind the native integer representation so another platform's encoding
 /// can only miss the key lookup.
-fn stack_digest(
+pub(super) fn stack_digest(
     config: &ChainConfig,
     shapes: &[(usize, usize)],
     columns: &[Mle<GoldilocksField>],

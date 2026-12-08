@@ -2,13 +2,19 @@
 
 use std::collections::BTreeMap;
 
+use executor::elf::Elf;
 use executor::ethrex_output::{ChainConfigHash, EthrexOutput};
 use multilinear::whir_commit::Commitment;
 
 use super::last_level::ProofCompression;
 use super::levels_file::BlockLevelsFile;
+use super::whir_block::stack_digest;
 use super::wire::Reader;
-use crate::block_whir::{BlockFormat, block_format_tag};
+use crate::block_whir::{
+    BLOCK_MAX_RUNTIME_PAGES, BlockFormat, block_format_tag, commit_group_on_host, group_stacks,
+};
+use crate::genesis::genesis_stack_plan_with_count;
+use crate::tables::{decode, page_w, trace_builder::Traces};
 
 const MAGIC: &[u8; 8] = b"LVKEY\0\0\x01";
 
@@ -54,6 +60,63 @@ impl VerifierKey {
             elf: blake3::hash(elf),
             entries: BTreeMap::new(),
         }
+    }
+
+    /// Commit the canonical prepared stacks for this ELF under the published format.
+    pub fn from_elf(elf: &[u8]) -> Result<Self, String> {
+        let mut key = Self::new(elf);
+        let program = Elf::load(elf).map_err(|e| format!("ELF: {e}"))?;
+        let instructions =
+            decode::instructions_from_elf(&program).map_err(|e| format!("DECODE: {e:?}"))?;
+        let pages = Traces::page_configs_from_elf(&program);
+
+        // Runtime pages contribute to the charge but are zero-init. The
+        // charge changes only at the next stack height, including the move
+        // from 512 to 513 public pages that excludes six-byte candidates.
+        // The shared chain cost also decides whether any candidates are used.
+        let mut variants = Vec::new();
+        let mut count = pages.len();
+        let max_count = count + BLOCK_MAX_RUNTIME_PAGES as usize;
+        while count <= max_count {
+            let plan = genesis_stack_plan_with_count(&pages, page_w::NUM_VARS, count);
+            let dense: Vec<_> = plan
+                .routes
+                .into_iter()
+                .filter_map(|route| route.dense.then_some(route.table))
+                .collect();
+            if variants.last() != Some(&dense) {
+                variants.push(dense);
+            }
+            count = count.next_power_of_two() + 1;
+        }
+
+        // The published format's round form uses a fixed union bound, so
+        // this is the same configuration the verifier derives with all shapes.
+        let config = BlockFormat::DEFAULT.chain_config(&[]);
+        for dense in variants {
+            // ELF pages are in base order. DECODE follows them in the one
+            // prepared group. Only the shapes and columns enter its digest.
+            let prepared: Vec<_> = dense
+                .iter()
+                .map(|&page| page_w::preprocessed_columns(&pages[page]))
+                .chain(std::iter::once(decode::preprocessed_columns(&instructions)))
+                .enumerate()
+                .collect();
+            let group = (0..prepared.len() as u32).collect();
+            let mut stacks =
+                group_stacks(prepared, &[group]).map_err(|e| format!("prepared stack: {e:?}"))?;
+            let stack = stacks.pop().expect("the canonical stack includes DECODE");
+            let digest = stack_digest(&config, &stack.shapes(), &stack.columns);
+            let prepared = commit_group_on_host(stack, &config)
+                .map_err(|e| format!("prepared stack: {e:?}"))?;
+            key.entries.insert(*digest.as_bytes(), prepared.roots);
+        }
+        Ok(key)
+    }
+
+    /// The number of distinct prepared stacks in this key.
+    pub fn stack_count(&self) -> usize {
+        self.entries.len()
     }
 
     /// Read a trusted key. The header is followed by the format and ELF
@@ -178,12 +241,16 @@ pub(super) fn check_default_proof(
 ) {
     use super::verify_stamps::record_with_census;
 
-    let mut key = VerifierKey::new(elf);
-    key.add_proof(elf, file, compression, false)
+    let mut proof_key = VerifierKey::new(elf);
+    proof_key
+        .add_proof(elf, file, compression, false)
         .expect("an accepted proof supplies the key's roots");
-    let stacks = key.entries.len();
-    assert!(stacks > 0);
-    let bytes = key.to_bytes();
+    let elf_key = VerifierKey::from_elf(elf).expect("the ELF supplies the key's roots");
+    let stacks = elf_key.stack_count();
+    assert_eq!(stacks, 1);
+    assert_eq!(elf_key.entries, proof_key.entries);
+    println!("DEFAULT BLOCK VERIFIER KEY: ELF and proof stack digests and roots match");
+    let bytes = elf_key.to_bytes();
     let mut key = VerifierKey::from_bytes(&bytes).expect("the serialized key");
     let (verdict, _, census) = record_with_census(|| key.verify(elf, file, compression, false));
     assert_eq!(verdict.expect("the keyed verifier accepts"), public_output);
@@ -193,6 +260,7 @@ pub(super) fn check_default_proof(
         )),
         "{census:?}"
     );
+    println!("DEFAULT BLOCK VERIFIER KEY: all {stacks} prepared stacks taken from the ELF key");
 
     key.entries.values_mut().next().unwrap()[0][0] ^= 1;
     key.verify(elf, file, compression, false)

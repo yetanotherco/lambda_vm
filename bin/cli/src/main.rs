@@ -431,14 +431,14 @@ enum Commands {
         time: bool,
     },
 
-    /// Build a trusted verifier key from fully verified published proofs
+    /// Build a trusted verifier key from the guest ELF
     VerifierKey {
         /// Path to the trusted guest ELF
         #[arg(value_hint = ValueHint::FilePath)]
         elf: PathBuf,
 
-        /// Path to a published proof (repeatable)
-        #[arg(long, required = true, value_hint = ValueHint::FilePath)]
+        /// Verify a published proof and include its prepared roots (repeatable)
+        #[arg(long, value_hint = ValueHint::FilePath)]
         proof: Vec<PathBuf>,
 
         /// Where to write the verifier key
@@ -830,7 +830,8 @@ fn parse_block_proof(
 
 fn cmd_verifier_key(elf: &Path, proofs: &[PathBuf], output: &Path) -> Result<(), String> {
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
-    let mut key = VerifierKey::new(&elf);
+    let mut key = VerifierKey::from_elf(&elf)?;
+    let elf_stacks = key.stack_count();
     let mut accepted = 0;
     for proof in proofs {
         let mut verify = || {
@@ -843,7 +844,7 @@ fn cmd_verifier_key(elf: &Path, proofs: &[PathBuf], output: &Path) -> Result<(),
             Err(why) => eprintln!("{}: REFUSED: {why}", proof.display()),
         }
     }
-    if accepted == 0 {
+    if !proofs.is_empty() && accepted == 0 {
         return Err("no proof accepted".into());
     }
     let dir = output
@@ -856,9 +857,13 @@ fn cmd_verifier_key(elf: &Path, proofs: &[PathBuf], output: &Path) -> Result<(),
         .map_err(|e| format!("Failed to write verifier key: {e}"))?;
     temp.persist(output)
         .map_err(|e| format!("Failed to publish verifier key {}: {e}", output.display()))?;
+    println!(
+        "Built {} verifier key entries from {elf_stacks} ELF stack variant(s) and {accepted} accepted proof(s)",
+        key.stack_count(),
+    );
     if accepted != proofs.len() {
         return Err(format!(
-            "wrote the verifier key from {accepted} of {} supplied proofs",
+            "wrote the verifier key with {accepted} of {} supplied proofs accepted",
             proofs.len()
         ));
     }
