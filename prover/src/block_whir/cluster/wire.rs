@@ -27,7 +27,7 @@ pub(super) const FRAME_OVERHEAD: usize = HEADER + 8 + 32;
 /// Frame version binds the layout, receipt ordering and count fields. Reject a mismatched
 /// version before reading payloads, including on the initial handshake. Authentication includes
 /// the version so peers cannot negotiate different interpretations.
-const VERSION: u16 = 8;
+const VERSION: u16 = 9;
 pub(super) type Attempt = [u8; 16];
 pub(super) type Digest32 = [u8; 32];
 
@@ -685,20 +685,20 @@ mod tests {
     /// first frame: the coordinator's challenge, before any authentication.
     #[test]
     fn a_frame_of_the_previous_version_is_refused_by_name_at_the_handshake() {
-        assert_eq!(VERSION, 8);
+        assert_eq!(VERSION, 9);
         let (coordinator, worker) = pair();
         let mut head = header(Kind::Challenge, [0; 16], 32).unwrap();
-        head[..2].copy_from_slice(&7u16.to_be_bytes());
+        head[..2].copy_from_slice(&8u16.to_be_bytes());
         (&coordinator).write_all(&head).unwrap();
         (&coordinator).write_all(&[0; 32]).unwrap();
         coordinator.shutdown(Shutdown::Write).unwrap();
         let error = authenticate(worker, deadline(), &[1; 32], &[2; 32], false)
             .err()
-            .expect("a version-7 challenge");
+            .expect("a version-8 challenge");
         assert!(
             error
                 .to_string()
-                .contains("unsupported frame version 7; this build speaks 8"),
+                .contains("unsupported frame version 8; this build speaks 9"),
             "{error}"
         );
     }

@@ -608,10 +608,8 @@ pub(crate) const BUILD_SETTINGS: &[&str] = &[
     PREFIXES_PREBUILT,
     LEAF_FILL_EARLY,
     LEAF_PIECES,
-    // The coordinator's words the staged cut's weights were fitted on
-    // (`cut::Stack`): read by every machine to refuse weights of another
-    // stack; neither changes a worker's own build.
-    executor::vm::engine::AOT_KNOB,
+    // Every machine matches staged weights against the coordinator's
+    // prepared-card setting in `cut::Stack`.
     PREPARED_ON_OWN_CARD,
     COUNTS_AT_FINISH,
     CHAIN_AT_ASSIGN,

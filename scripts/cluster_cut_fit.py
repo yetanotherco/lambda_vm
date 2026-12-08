@@ -14,10 +14,9 @@ STAGES: files (or folders, read recursively) holding, for every attempt of a job
 processes' stage lines, in any order:
     ATTEMPT <attempt> job=<tag> block=<block> cut=<c> words=<w1,w2,...>
     CLUSTER STAGE <C|W0> <attempt> <stage> t=<seconds> unix_ms=<ms> [key=value ...]
-`words` names the stack words on in that attempt; the two that change a term are LAMBDA_VM_EXEC_AOT (on the
-coordinator) and LAMBDA_VM_CLUSTER_PREPARED_ON_OWN_CARD. Attempts are grouped by those two and one weights set is
-fitted for each group. Other header keys are read when present: `used=no` (a superseded pass) and `stalled=yes`
-attempts are left out; `published=<seconds>` is the measured PUBLISHED (else the coordinator's PUBLISHED mark).
+`words` names the stack words on in that attempt. A separate weights set is fitted for each value of
+LAMBDA_VM_CLUSTER_PREPARED_ON_OWN_CARD. Other header keys are read when present: `used=no` (a superseded pass) and
+`stalled=yes` attempts are left out; `published=<seconds>` is the measured PUBLISHED (else the coordinator's PUBLISHED mark).
 `--where KEY=REGEX` (repeatable) keeps only attempts whose header field matches, e.g. `--where job=cl33
 --where 'arm=F1.*'`: fit one stack at a time.
 
@@ -54,7 +53,7 @@ import sys
 STAGE = re.compile(r"CLUSTER STAGE (\S+) ([0-9a-f]{32}) (\S+) t=([0-9.]+)")
 ATTEMPT = re.compile(r"^ATTEMPT ([0-9a-f]{32}) (.*)$")
 WINDOW = re.compile(r"CUT WINDOW \S+ (\d+) (.*)$")
-STACK_WORDS = ("LAMBDA_VM_EXEC_AOT", "LAMBDA_VM_CLUSTER_PREPARED_ON_OWN_CARD")
+STACK_WORDS = ("LAMBDA_VM_CLUSTER_PREPARED_ON_OWN_CARD",)
 FEATURES = ("window", "keccak", "keccak256", "ecrec", "ecsm", "memcpy", "sha256", "arith256", "field", "bn254")
 
 
@@ -424,15 +423,16 @@ def main():
         sys.exit("no attempt with a header, a known block and both machines' frames")
     records = []
     for stack in sorted({o["stack"] for o in obs}):
+        (prepared_on_card,) = stack
         group = [o for o in obs if o["stack"] == stack]
         jobs = sorted({o["job"] for o in group})
-        name = f"fit-{'-'.join(jobs)}-aot{int(stack[0])}-card{int(stack[1])}"[:64]
-        print(f"STACK translated={int(stack[0])} prepared-on-card={int(stack[1])}: {len(group)} attempts, jobs {jobs}")
+        name = f"fit-{'-'.join(jobs)}-card{int(prepared_on_card)}"[:64]
+        print(f"STACK prepared-on-card={int(prepared_on_card)}: {len(group)} attempts, jobs {jobs}")
         weights, report = fit(group, blocks, features)
         print("\n".join(report))
         if weights is None:
             continue
-        weights = {"id": name, "stack": {"coordinator_translated": stack[0], "prepared_on_card": stack[1]}, **weights}
+        weights = {"id": name, "stack": {"prepared_on_card": prepared_on_card}, **weights}
         if weights["prefix"] > weights["coordinator_before"].get("window", 0):
             print(f"  the fitted prefix ({weights['prefix']} us) exceeds the traced window: cut.rs refuses these weights")
         print("CHECK (fitted on every block)")
@@ -474,7 +474,7 @@ SCALARS = ("prefix", "counts_flight", "globals", "coordinator_tail", "worker_tai
 
 def weights_text(w):
     """The file `cut-weights` names (cut.rs `Staged::from_text`)."""
-    lines = [f"id {w['id']}", f"stack.coordinator_translated {int(w['stack']['coordinator_translated'])}",
+    lines = [f"id {w['id']}",
              f"stack.prepared_on_card {int(w['stack']['prepared_on_card'])}"]
     for name in FORMS:
         for term in ("fixed",) + FEATURES:
@@ -490,8 +490,7 @@ def rust_literal(w):
     return (
         "Staged {\n"
         f"    id: \"{w['id']}\".into(),\n"
-        f"    stack: Stack {{ coordinator_translated: {str(w['stack']['coordinator_translated']).lower()}, "
-        f"prepared_on_card: {str(w['stack']['prepared_on_card']).lower()} }},\n"
+        f"    stack: Stack {{ prepared_on_card: {str(w['stack']['prepared_on_card']).lower()} }},\n"
         + "".join(f"    {name}: {f(w[name])},\n" for name in FORMS)
         + "".join(f"    {k}: {w[k]},\n" for k in SCALARS)
         + "}"

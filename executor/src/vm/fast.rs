@@ -6,8 +6,6 @@
 //! ECALLs, traps, FENCE and fetches outside the decoded table go through [`step`].
 //! Failed memory accesses also go through it for the same error. This relies on
 //! an access failing before it changes state.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod translated;
 
 use super::{
     execution::{CallBudget, ExecutorError, InstructionCache, ReturnValues, load_program, step},
@@ -334,8 +332,6 @@ fn decode_ops(instructions: &InstructionCache) -> (u64, Box<[Op]>) {
 
 /// The fast engine's state: the reference executor's, held for speed.
 pub struct FastExecutor {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    native: Option<translated::NativeBlocks>,
     ops: Box<[Op]>,
     ops_base: u64,
     regs: [u64; 32],
@@ -403,14 +399,7 @@ impl FastExecutor {
         private_inputs: Vec<u8>,
         layout: FlatLayout,
     ) -> Result<Self, ExecutorError> {
-        Self::with_memory(program, private_inputs, FlatMemory::new(layout)?)
-    }
-
-    fn with_memory(
-        program: &Elf,
-        private_inputs: Vec<u8>,
-        mut memory: FlatMemory,
-    ) -> Result<Self, ExecutorError> {
+        let mut memory = FlatMemory::new(layout)?;
         // In the reference's order: the input, the decode, the program.
         GuestMemory::store_private_inputs(&mut memory, private_inputs)?;
         let instructions = InstructionCache::new(&program.data)?;
@@ -420,8 +409,6 @@ impl FastExecutor {
         regs[2] = STACK_TOP;
         debug_assert_eq!(Registers::default().to_array(), regs);
         Ok(Self {
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            native: None,
             ops,
             ops_base,
             regs,
@@ -452,7 +439,7 @@ impl FastExecutor {
     }
 
     /// Counts every ECALL a state-only run takes from now on, by syscall
-    /// number (`advance_state`); no other run counts them.
+    /// number ([`Self::advance_state`]); no other run counts them.
     pub fn enable_ecall_counts(&mut self) {
         self.ecall_counts = Some(Box::default());
     }
@@ -460,6 +447,59 @@ impl FastExecutor {
     /// The ECALLs counted so far, when counting is on.
     pub fn ecall_counts(&self) -> Option<&EcallCounts> {
         self.ecall_counts.as_deref()
+    }
+
+    /// Run without recording logs, stopping at halt or the block clock limit.
+    pub fn advance_state(&mut self, limit: usize) -> Result<usize, ExecutorError> {
+        if self.word_history.is_some() || self.history.is_some() {
+            return Err(ExecutorError::History(
+                "state-only execution requires a run without history".into(),
+            ));
+        }
+
+        let first = self.cycles;
+        let available = (HISTORY_MAX_CYCLES + 1).saturating_sub(first);
+        let limit_cycles = (limit as u64).min(available);
+        while self.cycles - first < limit_cycles && self.pc != 0 {
+            let index = self.pc.wrapping_sub(self.ops_base).rotate_right(2);
+            let op = if index < self.ops.len() as u64 {
+                self.ops[index as usize]
+            } else {
+                STEP
+            };
+            let log = match fast_cycle(op, self.pc, &mut self.regs, &mut self.memory) {
+                Some(log) => log,
+                None => {
+                    // Read the syscall number before the ECALL changes registers.
+                    if op.kind == Kind::Step
+                        && let Some(counts) = self.ecall_counts.as_deref_mut()
+                        && matches!(
+                            self.instructions.get(self.pc),
+                            Some(Instruction::EcallEbreak)
+                        )
+                    {
+                        counts.add(self.regs[17]);
+                    }
+                    reference_cycle(
+                        self.pc,
+                        &mut self.regs,
+                        &mut self.memory,
+                        &self.instructions,
+                        &mut self.budget,
+                    )?
+                }
+            };
+            self.pc = log.next_pc;
+            self.cycles += 1;
+        }
+        let done = (self.cycles - first) as usize;
+        if done < limit && self.pc != 0 {
+            return Err(ExecutorError::History(format!(
+                "cycle {} is past the {HISTORY_MAX_CYCLES} a history's timestamps hold",
+                self.cycles
+            )));
+        }
+        Ok(done)
     }
 
     /// Turns history mode on: from now on the engine keeps every byte's and
@@ -572,10 +612,6 @@ impl FastExecutor {
     pub fn enable_lean_stream(&mut self) -> Result<(), ExecutorError> {
         match &mut self.word_history {
             Some(history) if self.cycles == 0 => {
-                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                if let Some(native) = &mut self.native {
-                    native.compile(self.ops_base, &self.ops, true);
-                }
                 history.lean = true;
                 Ok(())
             }
@@ -603,7 +639,7 @@ impl FastExecutor {
             _ => return Err(ExecutorError::History("the lean stream is off".into())),
         }
         let first = self.cycles;
-        self.lean_cycles(limit)?;
+        self.interpret_word_lean(limit)?;
         let cycles = (self.cycles - first) as usize;
         if cycles == 0 {
             return Ok(None);
@@ -648,13 +684,8 @@ impl FastExecutor {
     /// the last cycle (the word history ends with it).
     pub fn take_word_history_final(&mut self) -> Option<WordHistoryFinal> {
         let history = self.word_history.take()?;
-        let memory = self.snapshot();
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        {
-            self.native = None;
-        }
         Some(WordHistoryFinal {
-            memory,
+            memory: self.snapshot(),
             shadow: history.shadow,
             registers: history.cells,
         })
@@ -738,16 +769,6 @@ impl FastExecutor {
         result
     }
 
-    fn lean_cycles(&mut self, limit: usize) -> Result<(), ExecutorError> {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if let Some(mut native) = self.native.take() {
-            let result = native.run::<true>(self, limit);
-            self.native = Some(native);
-            return result.map(|_| ());
-        }
-        self.interpret_word_lean(limit)
-    }
-
     /// [`FastExecutor::run_word_history`] under the lean stream: the cycles
     /// counted, no log written.
     #[inline(never)]
@@ -796,10 +817,6 @@ impl FastExecutor {
 
     /// The memory as it is now ([`FlatMemory::snapshot`]).
     pub fn snapshot(&mut self) -> MemorySnapshot {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if let Some(native) = &mut self.native {
-            self.memory.collect_translated_writes(&mut native.marks);
-        }
         self.memory.snapshot()
     }
 
