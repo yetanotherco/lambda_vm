@@ -417,6 +417,29 @@ fn the_streamed_folder_is_consume_piece_by_piece() {
                 );
             }
         }
+        // The front with the later pieces' reads of its cells (the join's
+        // `later`): the folder's output is consume's.
+        let front_end = f.pieces[0].end_addr;
+        let mut later: BTreeMap<u64, u64> = BTreeMap::new();
+        for p in &f.pieces[1..] {
+            for &(a, n) in &p.outside {
+                if a < front_end {
+                    *later.entry(a).or_insert(0) += n;
+                }
+            }
+        }
+        let later: Vec<(u64, u64)> = later.into_iter().collect();
+        assert!(!later.is_empty(), "the later pieces read the front");
+        let want = consume(f.pieces[0].clone(), &f.starts[0], &frame, &[], &later)
+            .expect("consume admits the front");
+        let got =
+            super::pieces::consume_streamed(f.pieces[0].clone(), &f.starts[0], &frame, &[], &later)
+                .expect("the folder admits the front");
+        assert_eq!(
+            normal(&got),
+            normal(&want),
+            "seed {seed}: the front with later reads"
+        );
         let joined = streamed(|| f.run(&f.pieces, &f.starts, &f.parts.declared, &frame))
             .expect("the streamed pieces are admitted");
         assert_eq!(
