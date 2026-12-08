@@ -6,6 +6,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::affinity;
 use crate::pipeline::without_secrets;
 
 pub struct ResidentProver {
@@ -101,7 +102,7 @@ impl Session {
             .try_clone()
             .map_err(|e| format!("cannot redirect resident prover stderr: {e}"))?;
         let mut command = Command::new(&prover.cli);
-        without_secrets(&mut command)
+        without_secrets(affinity::prover(&mut command))
             .env("LAMBDA_VM_CARDS", "0")
             .arg("prove")
             .arg(&prover.guest)

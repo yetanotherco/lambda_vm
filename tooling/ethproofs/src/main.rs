@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use ethproofs_client::affinity;
 use ethproofs_client::client::{DryRun, Http, Sink};
 use ethproofs_client::payload::{CreateCluster, DeploymentType};
 use ethproofs_client::pipeline::{
@@ -189,6 +190,7 @@ fn run(args: Cli) -> Result<(), String> {
         .map_err(|e| format!("cannot create run directory: {e}"))?
         .keep();
     eprintln!("Writing artifacts to {}", run_dir.display());
+    affinity::initialize();
     let verifier = Verifier::build(&tools, &elf, &run_dir, args.compression)?;
     let verifier = match args.topology {
         Some(_) => verifier.for_cluster(),
