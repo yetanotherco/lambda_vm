@@ -682,7 +682,15 @@ pub fn start_follower(
         }
     });
     thread::spawn(move || {
-        for (job, outcomes, mut timeline) in jobs {
+        while let Ok(mut newest) = jobs.recv() {
+            for next in jobs.try_iter() {
+                eprintln!(
+                    "Block {} skipped: newer head {} is queued",
+                    newest.0.block_number, next.0.block_number
+                );
+                newest = next;
+            }
+            let (job, outcomes, mut timeline) = newest;
             match prepare(&job, &fetch_tools, &mut timeline) {
                 Ok(prepared) => {
                     if ready.send((job, prepared, outcomes, timeline)).is_err() {
