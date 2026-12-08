@@ -855,7 +855,10 @@ fn cmd_prove_block_base(
     // prover and the host verifier below share this format.
     let format = if std::env::var("LAMBDA_VM_KECCAK_SPARSE").is_ok_and(|v| v.trim() == "1") {
         eprintln!("BLOCK BASE KECCAK_RND: sparse (LAMBDA_VM_KECCAK_SPARSE=1)");
-        format.with_keccak_rnd(prover::tables::keccak_rnd::KeccakRndForm::Sparse)
+        prover::block_whir::BlockFormat {
+            keccak_rnd: prover::tables::keccak_rnd::KeccakRndForm::Sparse,
+            ..format
+        }
     } else {
         format
     };
