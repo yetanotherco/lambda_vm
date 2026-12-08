@@ -422,9 +422,17 @@ fn the_default_entries_and_the_cli_name_one_format() {
         "the file holds the profile's last level in the tight encoding"
     );
     let cli = include_str!("../../../bin/cli/src/main.rs");
-    let prove = body(cli, "cmd_prove_block_levels");
+    // Both prove commands (one block, a series) prove and write through
+    // one step, which holds the calls.
+    for entry in ["cmd_prove_block_levels", "cmd_prove_block_series"] {
+        assert!(
+            body(cli, entry).contains("prove_block_to(&elf, "),
+            "{entry} must prove through prove_block_to"
+        );
+    }
+    let prove = body(cli, "prove_block_to");
     for call in [
-        "prove_blake3_block_compression(&elf, &input, level, stream_wrap)",
+        "prove_blake3_block_compression(elf, input, level, stream_wrap)",
         "BlockLevelsFile::of_compression(&run, level)?",
         "file.to_published_bytes(level)?",
     ] {
