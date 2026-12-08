@@ -2266,8 +2266,11 @@ pub(crate) mod structured {
         }
         stamps.seq = t_seq.elapsed().as_secs_f64();
         let mut s: Vec<FE> = Vec::with_capacity(stride);
+        // A mutant for the PoC's refusal check: one instance's slots left out.
+        let dropped = std::env::var_os("POCA_MUTANT_DROP")
+            .and_then(|_| (0..rt.sinst.len()).find(|&i| !handled[i]));
         for (ii, (inst, &(first, pad))) in rt.sinst.iter().zip(&firsts).enumerate() {
-            if handled[ii] {
+            if handled[ii] || Some(ii) == dropped {
                 continue;
             }
             let lp = &rt.loops[inst.lp as usize];
