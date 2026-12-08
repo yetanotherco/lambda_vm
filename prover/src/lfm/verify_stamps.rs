@@ -41,7 +41,7 @@ pub fn record<R>(f: impl FnOnce() -> R) -> (R, Vec<VerifyStamp>) {
 #[doc(hidden)]
 pub fn floor_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("LAMBDA_VM_MEASURE_VERIFICATION_FLOOR").as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| math::env_word::switch_or("LAMBDA_VM_MEASURE_VERIFICATION_FLOOR", false))
 }
 
 #[cfg(feature = "diagnostics")]
