@@ -22,12 +22,10 @@ use rkyv::util::AlignedVec;
 use stark::multilinear_block::replica::{self, Committed, GroupParts, GroupShape, SealedPlan};
 use std::{
     cell::RefCell,
-    ffi::OsStr,
-    fs::{File, OpenOptions},
+    fs::File,
     io::{self, Read},
     net::{SocketAddr, TcpListener, TcpStream},
     num::NonZeroUsize,
-    os::unix::ffi::OsStrExt,
     path::Path,
     sync::{
         Arc, Mutex, OnceLock,
@@ -37,8 +35,8 @@ use std::{
     time::Duration,
 };
 
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
+use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
 
 type WireResult<T> = io::Result<T>;
 type Receipt = Committed<E>;
@@ -94,6 +92,7 @@ struct Endpoint {
 /// refusal, also a local proof and its check; raise the limit for large
 /// blocks). Each connection uses the startup limit through Start, then
 /// the commit duration as a separate budget for input negotiation and transfer.
+/// The coordinator starts the commit phase after every worker verifies its inputs.
 /// Workers allow at most one second per handshake within startup. The final
 /// acknowledgement is best effort, with at most one second to collect it.
 /// The optional `fallback local` line retries failures during cluster
@@ -101,8 +100,8 @@ struct Endpoint {
 /// `windows` gives one exclusive end window per worker (or `auto` /
 /// `staged`). The coordinator owns the open-ended final range and the halting
 /// window. The line is required.
-/// Workers try the coordinator's absolute paths for the ELF and input.
-/// The coordinator streams any files the worker cannot verify locally.
+/// A worker with `--input-dir` looks up the ELF and input by BLAKE3 digest in
+/// that directory. The coordinator streams any files the worker needs.
 /// Use a private network or tunnel to keep the traffic confidential.
 ///
 /// The `cli prove --topology` runner publishes each file before checking it, so a
@@ -488,8 +487,6 @@ struct Start {
     input_len: usize,
     elf_hash: Digest32,
     input_hash: Digest32,
-    elf_path: Vec<u8>,
-    input_path: Option<Vec<u8>>,
 }
 
 // These are local ceilings for the streamed production posture. In
@@ -725,6 +722,19 @@ fn descriptor(plan: &Plan, index: usize) -> WireResult<Digest32> {
 
 struct CloseOnDrop<'a>(&'a [Connection]);
 
+impl CloseOnDrop<'_> {
+    fn scope<'env, T>(
+        peers: &'env [Connection],
+        run: impl for<'scope> FnOnce(&'scope std::thread::Scope<'scope, 'env>) -> T,
+    ) -> T {
+        std::thread::scope(|scope| {
+            // Close sockets before the scope joins readers waiting on peers.
+            let _close = CloseOnDrop(peers);
+            run(scope)
+        })
+    }
+}
+
 impl Drop for CloseOnDrop<'_> {
     fn drop(&mut self) {
         for peer in self.0 {
@@ -841,7 +851,6 @@ impl<'a> Coordinator<'a> {
         options: &BlockOptions,
         compression: ProofCompression,
         on_checked: &mut dyn FnMut(Clock),
-        paths: (&Path, Option<&Path>),
     ) -> Result<Self, Error> {
         let attempt = wire::random().map_err(fail)?;
         let clock = Clock::new(Instant::now(), attempt, None);
@@ -878,8 +887,6 @@ impl<'a> Coordinator<'a> {
             input_len: input.len(),
             elf_hash: hash(elf),
             input_hash: hash(input),
-            elf_path: start_path(paths.0)?,
-            input_path: paths.1.map(start_path).transpose()?,
         };
         let peers = start_peers(
             topology,
@@ -892,12 +899,13 @@ impl<'a> Coordinator<'a> {
             on_checked,
         )
         .map_err(fail)?;
+        let commit_deadline = begin_commit(&peers, attempt, topology.commit).map_err(fail)?;
         Ok(Self {
             topology,
             attempt,
             start,
             peers,
-            commit_deadline: Instant::now() + topology.commit,
+            commit_deadline,
             clock,
             compression,
         })
@@ -914,6 +922,15 @@ impl<'a> Coordinator<'a> {
     pub(in crate::block_whir) fn settings(&self) -> Arc<[Option<String>]> {
         self.start.settings.clone().into()
     }
+}
+
+fn begin_commit(peers: &[Connection], attempt: Attempt, budget: Duration) -> WireResult<Instant> {
+    let deadline = Instant::now() + budget;
+    for peer in peers {
+        peer.write_frame(deadline, Kind::BeginCommit, attempt, &[])
+            .inspect_err(|_| drop(CloseOnDrop(peers)))?;
+    }
+    Ok(deadline)
 }
 
 struct Phase<'a> {
@@ -3042,6 +3059,17 @@ pub fn serve_attempts(
     format: &BlockFormat,
     attempts: NonZeroUsize,
 ) -> Result<(), Error> {
+    serve_attempts_with_inputs(topology, id, opts, format, attempts, None)
+}
+
+pub(crate) fn serve_attempts_with_inputs(
+    topology: &Topology,
+    id: usize,
+    opts: &ProofOptions,
+    format: &BlockFormat,
+    attempts: NonZeroUsize,
+    input_dir: Option<&Path>,
+) -> Result<(), Error> {
     let endpoint = topology
         .endpoints
         .get(id)
@@ -3073,7 +3101,7 @@ pub fn serve_attempts(
             let socket = accept(&listener, token, &context, id, wait)?;
             (socket, Instant::now() + topology.startup)
         };
-        serve_attempt(topology, id, opts, format, &socket, deadline)?;
+        serve_attempt(topology, id, opts, format, &socket, deadline, input_dir)?;
     }
     Ok(())
 }
@@ -3119,6 +3147,7 @@ fn serve_attempt(
     format: &BlockFormat,
     socket: &Connection,
     deadline: Instant,
+    input_dir: Option<&Path>,
 ) -> Result<(), Error> {
     let mut reader = socket.reader();
     let (attempt, _, bytes) = reader
@@ -3127,20 +3156,33 @@ fn serve_attempt(
     let clock = Clock::new(Instant::now(), attempt, Some(id));
     clock.mark("attempt-start");
     let input_deadline = Instant::now() + topology.commit;
-    let (start, window, elf, inputs) =
-        receive_start(socket, &mut reader, input_deadline, attempt, &bytes, clock)
-            .inspect_err(|error| report_error(socket, attempt, error))?;
+    let report_refusal = |error: &Error| report_error(socket, attempt, error);
+    let start: Start = wire::decode(&bytes)
+        .map_err(fail)
+        .inspect_err(report_refusal)?;
+    let window = validate_start(&start, topology, format).inspect_err(report_refusal)?;
+    let (elf, inputs) = receive_inputs(
+        socket,
+        &mut reader,
+        input_deadline,
+        attempt,
+        &start,
+        input_dir,
+        clock,
+    )
+    .inspect_err(report_refusal)?;
+    // A later peer can use its full startup and input budgets before the
+    // coordinator releases this worker into the commit phase.
+    let commit_deadline = wait_to_commit(
+        &mut reader,
+        input_deadline + 2 * topology.startup,
+        attempt,
+        topology.commit,
+    )
+    .inspect_err(report_refusal)?;
     let settings: Arc<[_]> = start.settings.into();
     let options = &start.options;
-    if format.zf.base != BaseFormat::B3_WHIR {
-        return Err(fail("range-owned levels require a BLAKE3 range topology"));
-    }
-    if start.cuts != topology.cuts {
-        return Err(fail("Start range list disagrees with topology"));
-    }
     clock.mark("input-checked");
-    // The worker starts its commit clock after checking its local files.
-    let commit_deadline = Instant::now() + topology.commit;
     let cancelled = AtomicBool::new(false);
     // `windows auto` / `windows staged`: the count pass starts now, with the
     // input just received and checked ([`EarlyPass`]).
@@ -3149,9 +3191,9 @@ fn serve_attempt(
     // Loaded once, for the count pass and the range.
     let program = Elf::load(&elf)
         .map_err(|e| Error::ElfLoad(format!("{e}")))
-        .inspect_err(|error| report_error(socket, attempt, error))?;
+        .inspect_err(report_refusal)?;
     clock.mark("elf-loaded");
-    let result = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let early = auto.then(|| {
             let (program, inputs, early_late) = (&program, &inputs, &early_late);
             EarlyPass::spawn(scope, early_late, clock, move |late| {
@@ -3258,22 +3300,20 @@ fn serve_attempt(
                 early,
             )
         };
-        let result = with_settings(Some(settings), run);
-        if let Err(error) = &result {
-            report_error(socket, attempt, error);
-        }
-        result
-    });
-    result?;
-    if cancelled.load(Ordering::Relaxed) {
-        return Err(fail("worker attempt cancelled"));
-    }
-    Ok(())
+        with_settings(Some(settings), run)
+            .and_then(|()| {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err(fail("worker attempt cancelled"));
+                }
+                Ok(())
+            })
+            .inspect_err(report_refusal)
+    })
 }
 
 /// The count pass of `windows auto` / `windows staged` started ahead of its
 /// range, as soon as the input is checked (the coordinator's `input-checked`,
-/// a worker's right after `input-received`) rather than beside the range's
+/// a worker's `input-checked`) rather than beside the range's
 /// build: its lower bounds and its cut land in `late`, which the range's own
 /// [`range::LateCut`] follows ([`Self::follow`]); the cuts it returns are the
 /// attempt's. Prover-side scheduling only: the same pass places the same
@@ -3334,7 +3374,6 @@ pub(crate) fn prove_range_levels(
     format: &BlockFormat,
     options: &BlockOptions,
     compression: ProofCompression,
-    paths: (&Path, Option<&Path>),
 ) -> Result<(RangeLevels, Clock), String> {
     let cuts = topology.range_cuts();
     if topology.workers() >= cluster_levels::MAX_CLUSTER_LEAVES {
@@ -3373,7 +3412,6 @@ pub(crate) fn prove_range_levels(
                     }));
                 }
             },
-            paths,
         )
         .map_err(|e| e.to_string())?;
         let _close = CloseOnDrop(&coordinator.peers);
@@ -3655,7 +3693,7 @@ fn prove_ranges_with(
     // The commit-time config is shape-independent, just as it is for the
     // streamed groups. Global witnesses wait for every range's counts.
     let config = format.chain_config(&[]);
-    std::thread::scope(|scope| {
+    CloseOnDrop::scope(&coordinator.peers, |scope| {
         let pass = auto.then(|| {
             let (job, airs) = (&job, &airs);
             scope.spawn(move || {
@@ -3921,6 +3959,7 @@ fn prove_ranges_with(
             stamps,
             join_commits,
         )
+        .map_err(stop)
     })
 }
 
@@ -4018,7 +4057,7 @@ fn serve_range(
             let job = &job;
             let pass = scope.spawn(move || {
                 let late = job.late().expect("a late end");
-                // Started right after `input-received` ([`serve_attempt`]),
+                // Started at `input-checked` ([`serve_attempt`]),
                 // or here, beside the range.
                 if let Some(early) = early {
                     return early.follow(late, |_| {});
@@ -4363,11 +4402,6 @@ fn serve_assigned(
     })
 }
 
-fn start_path(path: &Path) -> Result<Vec<u8>, Error> {
-    let path = std::path::absolute(path).map_err(fail)?;
-    Ok(path.as_os_str().as_bytes().to_vec())
-}
-
 /// Each worker asks once for the files it could not verify locally. The
 /// coordinator sends the requested files in ELF-then-input order.
 #[derive(Debug, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -4383,9 +4417,8 @@ fn send_requested_inputs(
     elf: &[u8],
     input: &[u8],
 ) -> WireResult<InputRequest> {
-    let (_, _, bytes) = socket
-        .reader()
-        .receive(deadline, Some(attempt), &[Kind::InputRequest])?;
+    let mut reader = socket.reader();
+    let (_, _, bytes) = reader.receive(deadline, Some(attempt), &[Kind::InputRequest])?;
     let request: InputRequest = wire::decode(&bytes)?;
     for (requested, bytes) in [(request.elf, elf), (request.input, input)] {
         if requested {
@@ -4394,18 +4427,21 @@ fn send_requested_inputs(
             }
         }
     }
+    reader.receive(deadline, Some(attempt), &[Kind::InputsReady])?;
     Ok(request)
 }
 
-fn receive_start(
-    socket: &Connection,
-    reader: &mut Reader<'_>,
-    deadline: Instant,
-    attempt: Attempt,
-    bytes: &AlignedVec,
-    clock: Clock,
-) -> Result<(Start, usize, Vec<u8>, Vec<u8>), Error> {
-    let start: Start = wire::decode(bytes).map_err(fail)?;
+fn validate_start(
+    start: &Start,
+    topology: &Topology,
+    format: &BlockFormat,
+) -> Result<usize, Error> {
+    if format.zf.base != BaseFormat::B3_WHIR {
+        return Err(fail("range-owned levels require a BLAKE3 range topology"));
+    }
+    if start.cuts != topology.cuts {
+        return Err(fail("Start range list disagrees with topology"));
+    }
     if start.settings.len() != BUILD_SETTINGS.len() {
         return Err(fail("invalid build settings"));
     }
@@ -4415,17 +4451,24 @@ fn receive_start(
     if start.elf_len == 0 || start.elf_len > ELF_LIMIT || start.input_len > INPUT_LIMIT {
         return Err(fail("ELF or private input exceeds cluster limits"));
     }
+    Ok(window)
+}
 
+fn receive_inputs(
+    socket: &Connection,
+    reader: &mut Reader<'_>,
+    deadline: Instant,
+    attempt: Attempt,
+    start: &Start,
+    input_dir: Option<&Path>,
+    clock: Clock,
+) -> Result<(Vec<u8>, Vec<u8>), Error> {
     clock.mark("wait-input");
-    let elf = read_local_input(Some(&start.elf_path), start.elf_len, start.elf_hash);
-    let input = read_local_input(
-        start.input_path.as_deref(),
-        start.input_len,
-        start.input_hash,
-    );
+    let elf = read_local_input(input_dir, start.elf_len, start.elf_hash);
+    let input = read_local_input(input_dir, start.input_len, start.input_hash);
     let request = InputRequest {
         elf: elf.is_none(),
-        input: input.is_none(),
+        input: start.input_len != 0 && input.is_none(),
     };
     socket
         .send(deadline, attempt, Kind::InputRequest, &request)
@@ -4438,33 +4481,51 @@ fn receive_start(
     let elf = receive(elf, start.elf_len, start.elf_hash)?;
     let input = receive(input, start.input_len, start.input_hash)?;
     clock.mark("input-received");
-    Ok((start, window, elf, input))
+    socket
+        .write_frame(deadline, Kind::InputsReady, attempt, &[])
+        .map_err(fail)?;
+    Ok((elf, input))
 }
 
-fn read_local_input(path: Option<&[u8]>, len: usize, digest: Digest32) -> Option<Vec<u8>> {
+fn wait_to_commit(
+    reader: &mut Reader<'_>,
+    deadline: Instant,
+    attempt: Attempt,
+    budget: Duration,
+) -> Result<Instant, Error> {
+    reader
+        .receive(deadline, Some(attempt), &[Kind::BeginCommit])
+        .map_err(fail)?;
+    Ok(Instant::now() + budget)
+}
+
+#[cfg(unix)]
+fn digest_filename(digest: Digest32) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(unix)]
+fn read_local_input(dir: Option<&Path>, len: usize, digest: Digest32) -> Option<Vec<u8>> {
     if len == 0 {
-        return (digest == hash(&[])).then(Vec::new);
-    }
-    let path = Path::new(OsStr::from_bytes(path?));
-    if !path.is_absolute() {
         return None;
     }
-    let metadata = std::fs::metadata(path).ok()?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir?.join(digest_filename(digest)))
+        .ok()?;
+    let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() != len as u64 {
-        return None;
-    }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    // Avoid blocking if the path was replaced with a FIFO between stat and open.
-    #[cfg(target_os = "linux")]
-    options.custom_flags(libc::O_NONBLOCK);
-    let file = options.open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
         return None;
     }
     let mut bytes = Vec::with_capacity(len);
     file.take(len as u64 + 1).read_to_end(&mut bytes).ok()?;
     (bytes.len() == len && hash(&bytes) == digest).then_some(bytes)
+}
+
+#[cfg(not(unix))]
+fn read_local_input(_: Option<&Path>, _: usize, _: Digest32) -> Option<Vec<u8>> {
+    None
 }
 
 fn receive_input(
@@ -4500,102 +4561,294 @@ fn report_error(socket: &Connection, attempt: Attempt, error: &Error) {
     );
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod input_tests {
     use super::*;
+    use std::{fs, os::unix::fs::symlink, path::PathBuf, process::Command};
+
+    struct InputDir(PathBuf);
+
+    impl InputDir {
+        fn new() -> Self {
+            let suffix = digest_filename(wire::random().unwrap());
+            let path = std::env::temp_dir().join(format!("cluster-inputs-{suffix}"));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn put(&self, bytes: &[u8]) {
+            fs::write(self.0.join(digest_filename(hash(bytes))), bytes).unwrap();
+        }
+    }
+
+    impl Drop for InputDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn start_for(elf: &[u8], input: &[u8]) -> Start {
+        Start {
+            cuts: vec![2],
+            trace_seed: [0; 16],
+            options: BlockOptions::production(),
+            settings: vec![None; BUILD_SETTINGS.len()],
+            elf_len: elf.len(),
+            input_len: input.len(),
+            elf_hash: hash(elf),
+            input_hash: hash(input),
+        }
+    }
 
     #[test]
     #[ignore = "cluster tier: authenticated input negotiation"]
     fn cluster_workers_request_only_files_without_a_local_digest_hit() {
-        let elf_path = crate::test_utils::asm_elf_path("test_commit_split");
-        let input_path = crate::test_utils::asm_elf_path("test_commit_4");
-        let elf = std::fs::read(&elf_path).unwrap();
-        let cached_input = std::fs::read(&input_path).unwrap();
-        let mut different_input = cached_input.clone();
-        different_input[0] ^= 1;
+        let dir = InputDir::new();
+        let elf: &[u8] = b"ELF";
+        let input: &[u8] = b"private input";
+        dir.put(elf);
+        dir.put(input);
+        let uncached_elf: &[u8] = b"another ELF";
+        fs::write(dir.0.join("program.elf"), uncached_elf).unwrap();
         let large_input = vec![3; wire::INPUT_CHUNK + 5];
-        let missing_elf_path = elf_path.with_extension("not-preplaced");
-        for (elf_path, input_path, input, expected) in [
-            (
-                &elf_path,
-                Some(&input_path),
-                cached_input.as_slice(),
-                InputRequest {
-                    elf: false,
-                    input: false,
-                },
-            ),
-            (
-                &missing_elf_path,
-                Some(&input_path),
-                cached_input.as_slice(),
-                InputRequest {
-                    elf: true,
-                    input: false,
-                },
-            ),
-            (
-                &elf_path,
-                Some(&input_path),
-                different_input.as_slice(),
-                InputRequest {
-                    elf: false,
-                    input: true,
-                },
-            ),
-            (
-                &missing_elf_path,
-                None,
-                large_input.as_slice(),
-                InputRequest {
-                    elf: true,
-                    input: true,
-                },
-            ),
+        for (input_dir, elf, input, want_elf, want_input) in [
+            (Some(dir.0.as_path()), elf, input, false, false),
+            (Some(dir.0.as_path()), uncached_elf, input, true, false),
+            (Some(dir.0.as_path()), elf, &large_input, false, true),
+            (None, elf, input, true, true),
         ] {
             let (coordinator, worker) = wire::tests::authenticated_pair();
             let deadline = Instant::now() + Duration::from_secs(5);
             let attempt = [17; 16];
-            let start = Start {
-                cuts: vec![2],
-                trace_seed: [0; 16],
-                options: BlockOptions::production(),
-                settings: vec![None; BUILD_SETTINGS.len()],
-                elf_len: elf.len(),
-                input_len: input.len(),
-                elf_hash: hash(&elf),
-                input_hash: hash(input),
-                elf_path: start_path(elf_path).unwrap(),
-                input_path: input_path.map(|path| start_path(path).unwrap()),
-            };
             std::thread::scope(|scope| {
-                let worker = &worker;
-                let loaded = scope.spawn(move || {
+                let loaded = scope.spawn(|| {
                     let mut reader = worker.reader();
                     let (_, _, bytes) = reader
                         .receive(deadline, Some(attempt), &[Kind::Start])
                         .unwrap();
-                    receive_start(
-                        worker,
+                    let start = wire::decode(&bytes).unwrap();
+                    receive_inputs(
+                        &worker,
                         &mut reader,
                         deadline,
                         attempt,
-                        &bytes,
+                        &start,
+                        input_dir,
                         Clock::default(),
                     )
                     .unwrap()
                 });
                 coordinator
-                    .send(deadline, attempt, Kind::Start, &start)
+                    .send(deadline, attempt, Kind::Start, &start_for(elf, input))
                     .unwrap();
                 let request =
-                    send_requested_inputs(&coordinator, deadline, attempt, &elf, input).unwrap();
-                assert_eq!(request, expected);
-                let (_, _, read_elf, read_input) = loaded.join().unwrap();
+                    send_requested_inputs(&coordinator, deadline, attempt, elf, input).unwrap();
+                assert_eq!(
+                    request,
+                    InputRequest {
+                        elf: want_elf,
+                        input: want_input,
+                    }
+                );
+                let (read_elf, read_input) = loaded.join().unwrap();
                 assert_eq!(read_elf, elf);
                 assert_eq!(read_input, input);
             });
         }
+    }
+
+    #[test]
+    #[ignore = "cluster tier: local input file admission"]
+    fn cluster_input_lookup_checks_the_opened_file() {
+        let dir = InputDir::new();
+        let bytes = b"ELF";
+        let digest = hash(bytes);
+        let path = dir.0.join(digest_filename(digest));
+        let lookup = |len| read_local_input(Some(&dir.0), len, digest);
+        assert_eq!(lookup(bytes.len()), None);
+        dir.put(bytes);
+        assert_eq!(lookup(bytes.len()).as_deref(), Some(bytes.as_slice()));
+        assert_eq!(lookup(bytes.len() + 1), None);
+        fs::write(&path, b"elf").unwrap();
+        assert_eq!(lookup(bytes.len()), None);
+        fs::remove_file(&path).unwrap();
+
+        let other = InputDir::new();
+        let target = other.0.join("program.elf");
+        fs::write(&target, bytes).unwrap();
+        symlink(target, &path).unwrap();
+        assert_eq!(lookup(bytes.len()), None);
+        fs::remove_file(&path).unwrap();
+
+        fs::create_dir(&path).unwrap();
+        assert_eq!(lookup(bytes.len()), None);
+        fs::remove_dir(&path).unwrap();
+        assert!(
+            Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(lookup(bytes.len()), None);
+    }
+
+    #[test]
+    #[ignore = "cluster tier: Start is refused before any input request"]
+    fn cluster_worker_reports_start_refusals_before_input() {
+        let topology = Topology::parse(
+            "coordinator 127.0.0.1:1
+worker 127.0.0.1:2 0 -
+windows 2",
+        )
+        .unwrap();
+        let dir = InputDir::new();
+        let elf = b"ELF";
+        dir.put(elf);
+        let mut non_blake3 = BlockFormat::DEFAULT;
+        non_blake3.zf.base.hash = stark::config::CommitmentHash::Keccak256;
+        for (format, cuts, reason) in [
+            (&non_blake3, vec![2], "require a BLAKE3 range topology"),
+            (&BlockFormat::DEFAULT, vec![3], "Start range list disagrees"),
+        ] {
+            let (coordinator, worker) = wire::tests::authenticated_pair();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let attempt = [19; 16];
+            let mut start = start_for(elf, &[]);
+            start.cuts = cuts;
+            let opts = crate::lfm::proof::block_base_options_under(&BlockFormat::DEFAULT.zf);
+            std::thread::scope(|scope| {
+                let served = scope.spawn(|| {
+                    serve_attempt(&topology, 0, &opts, format, &worker, deadline, Some(&dir.0))
+                });
+                coordinator
+                    .send(deadline, attempt, Kind::Start, &start)
+                    .unwrap();
+                // The first reply must be Error. An InputRequest would be accepted here.
+                let error = coordinator
+                    .reader()
+                    .receive(deadline, Some(attempt), &[Kind::InputRequest])
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains("peer refused attempt:"),
+                    "{error}"
+                );
+                assert!(error.to_string().contains(reason), "{error}");
+                let error = served.join().unwrap().unwrap_err();
+                assert!(error.to_string().contains(reason), "{error}");
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "cluster tier: commit starts after all workers verify their inputs"]
+    fn a_local_hit_waits_for_the_other_workers_before_starting_commit() {
+        let listeners = [0, 1].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+        let [first, second] = listeners.each_ref().map(|l| l.local_addr().unwrap());
+        let topology = Topology::parse(&format!(
+            "coordinator 127.0.0.1:1\nworker {first} 0 {:064x}\nworker {second} 0 {:064x}\n\
+             windows 2,3\ndeadlines-ms 6000 1000 1000",
+            1, 2,
+        ))
+        .unwrap();
+        let format = BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let dir = InputDir::new();
+        let elf = b"ELF";
+        dir.put(elf);
+        let (first_ready, ready) = mpsc::channel();
+        let (released, started) = mpsc::channel();
+        let (allow_second, wait) = mpsc::channel();
+        let load = |id: usize, input_dir: Option<&Path>, on_ready: &dyn Fn()| {
+            let deadline = Instant::now() + topology.startup;
+            let listener = &listeners[id];
+            listener.set_nonblocking(true).unwrap();
+            let token = topology.endpoints[id].token.as_ref().unwrap();
+            let context = topology.context(id, &profile(&opts, &format)).unwrap();
+            let worker = accept(listener, token, &context, id, deadline).unwrap();
+            let mut reader = worker.reader();
+            let (attempt, _, bytes) = reader.receive(deadline, None, &[Kind::Start]).unwrap();
+            let start = wire::decode(&bytes).unwrap();
+            let (received, _) = receive_inputs(
+                &worker,
+                &mut reader,
+                Instant::now() + topology.commit,
+                attempt,
+                &start,
+                input_dir,
+                Clock::default(),
+            )
+            .unwrap();
+            assert_eq!(received, elf);
+            on_ready();
+            wait_to_commit(&mut reader, deadline, attempt, topology.commit).unwrap()
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let deadline = load(0, Some(&dir.0), &|| first_ready.send(()).unwrap());
+                released.send(deadline).unwrap();
+            });
+            scope.spawn(move || {
+                wait.recv_timeout(Duration::from_secs(6)).unwrap();
+                load(1, None, &|| {});
+            });
+            let coordinator = scope.spawn(|| {
+                Coordinator::start(
+                    &topology,
+                    elf,
+                    &[],
+                    &opts,
+                    &format,
+                    &BlockOptions::production(),
+                    ProofCompression::DEFAULT,
+                    &mut |_| {},
+                )
+                .map(|coordinator| coordinator.commit_deadline)
+            });
+            ready.recv_timeout(Duration::from_secs(6)).unwrap();
+            assert_eq!(
+                started.recv_timeout(topology.commit),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            allow_second.send(()).unwrap();
+            let worker_deadline = started.recv_timeout(topology.startup).unwrap();
+            assert!(worker_deadline >= coordinator.join().unwrap().unwrap());
+        });
+    }
+
+    #[test]
+    #[ignore = "cluster tier: range readers close before the commit deadline"]
+    fn coordinator_error_closes_peers_before_joining_range_readers() {
+        let (coordinator, worker) = wire::tests::authenticated_pair();
+        let peers = [coordinator];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let attempt = [21; 16];
+        let (reported, outcome) = mpsc::channel();
+        let result: WireResult<()> = CloseOnDrop::scope(&peers, |scope| {
+            scope.spawn(|| {
+                let error = peers[0]
+                    .reader()
+                    .receive(deadline, Some(attempt), &[Kind::RangeCounts])
+                    .unwrap_err();
+                reported.send(error.kind()).unwrap();
+            });
+            Err(wire::invalid("coordinator preparation failed"))
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("preparation failed")
+        );
+        assert_eq!(outcome.recv().unwrap(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            worker
+                .reader()
+                .receive(deadline, Some(attempt), &[Kind::Bind])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
     }
 }
 
@@ -4662,8 +4915,6 @@ mod repeat_tests {
                 input_len: 0,
                 elf_hash: hash(&[]),
                 input_hash: hash(&[]),
-                elf_path: Vec::new(),
-                input_path: None,
             };
             socket.send(deadline, attempt, Kind::Start, &start).unwrap();
             let error = socket
@@ -4699,7 +4950,6 @@ mod repeat_tests {
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
         let program = Elf::load(&elf).unwrap();
         let inputs = [1];
-        let elf_path = crate::test_utils::asm_elf_path("test_commit_split");
         let prove = |coordinator: &Coordinator<'_>| {
             let proof = prove_ranges_as(
                 coordinator,
@@ -4729,13 +4979,12 @@ mod repeat_tests {
                 &options,
                 ProofCompression::DEFAULT,
                 &mut |_| {},
-                (&elf_path, Some(&elf_path)),
             )
             .unwrap();
             prove(&first);
             let Coordinator {
                 attempt: earlier,
-                mut start,
+                start,
                 peers,
                 ..
             } = first;
@@ -4746,8 +4995,6 @@ mod repeat_tests {
             let deadline = Instant::now() + topology.startup;
             let stream = connect(topology.endpoints[0].address, deadline).unwrap();
             let socket = authenticate_worker(stream, deadline, &topology, &opts, &format).unwrap();
-            start.elf_path = start_path(&elf_path.with_extension("not-preplaced")).unwrap();
-            start.input_path = None;
             socket.send(deadline, attempt, Kind::Start, &start).unwrap();
             // The worker discards the earlier Assign while receiving input.
             socket.send(deadline, earlier, Kind::Assign, &0u8).unwrap();
@@ -4758,12 +5005,14 @@ mod repeat_tests {
                     input: true
                 },
             );
+            let commit_deadline =
+                begin_commit(std::slice::from_ref(&socket), attempt, topology.commit).unwrap();
             prove(&Coordinator {
                 topology: &topology,
                 attempt,
                 start,
                 peers: vec![socket],
-                commit_deadline: Instant::now() + topology.commit,
+                commit_deadline,
                 clock: Clock::default(),
                 compression: ProofCompression::DEFAULT,
             });
@@ -4984,24 +5233,21 @@ mod tests {
                     input_len: 0,
                     elf_hash: [0; 32],
                     input_hash: hash(&[]),
-                    elf_path: start_path(&elf_path).unwrap(),
-                    input_path: None,
                 };
                 socket.send(deadline, attempt, Kind::Start, &start).unwrap();
-                if want == "input digests disagree" {
+                let error = if want == "input digests disagree" {
                     let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-                    assert_eq!(
-                        send_requested_inputs(&socket, deadline, attempt, &elf, &[]).unwrap(),
-                        InputRequest {
-                            elf: true,
-                            input: false
-                        },
-                    );
-                }
-                let error = socket
-                    .reader()
-                    .receive(deadline, Some(attempt), &[Kind::Finish])
-                    .unwrap_err();
+                    send_requested_inputs(&socket, deadline, attempt, &elf, &[]).unwrap_err()
+                } else {
+                    socket
+                        .reader()
+                        .receive(deadline, Some(attempt), &[Kind::InputRequest])
+                        .unwrap_err()
+                };
+                assert!(
+                    error.to_string().contains("peer refused attempt:"),
+                    "{error}"
+                );
                 assert!(error.to_string().contains(want), "{error}");
                 let error = worker.join().unwrap().unwrap_err();
                 assert!(error.to_string().contains(want), "{error}");
@@ -5079,7 +5325,6 @@ mod tests {
                     &options,
                     &topology,
                     ProofCompression::DEFAULT,
-                    (&crate::test_utils::asm_elf_path("test_commit_split"), None),
                 )
                 .and_then(cluster_levels::check_shipment)
             };

@@ -54,7 +54,7 @@ use std::{
 use crate::{
     block_whir::{
         BlockFormat, BlockOptions, OwnedBlockStatement,
-        cluster_tcp::{Topology, local_fallbacks, serve_attempts},
+        cluster_tcp::{Topology, local_fallbacks, serve_attempts_with_inputs},
     },
     lfm::{
         cluster_levels::{
@@ -95,6 +95,16 @@ fn install_range_format() -> Result<BlockFormat, RunError> {
 /// worker's cards in `LAMBDA_VM_CARDS` first (CUDA and Rayon read their
 /// environment at initialization).
 pub fn worker(topology: &Path, id: usize, attempts: NonZeroUsize) -> Result<(), RunError> {
+    worker_with_inputs(topology, id, attempts, None)
+}
+
+/// Serve as a worker with an optional directory of inputs named by BLAKE3 digest.
+pub fn worker_with_inputs(
+    topology: &Path,
+    id: usize,
+    attempts: NonZeroUsize,
+    input_dir: Option<&Path>,
+) -> Result<(), RunError> {
     crate::setup::install();
     let topology = Topology::read(topology)?;
     let cards = topology.worker_cards(id)?;
@@ -107,7 +117,7 @@ pub fn worker(topology: &Path, id: usize, attempts: NonZeroUsize) -> Result<(), 
     }
     let format = install_range_format()?;
     let opts = block_base_options_under(&format.zf);
-    serve_attempts(&topology, id, &opts, &format, attempts)?;
+    serve_attempts_with_inputs(&topology, id, &opts, &format, attempts, input_dir)?;
     Ok(())
 }
 
@@ -144,7 +154,6 @@ pub fn prove(
         &options,
         settings,
         output,
-        (elf, input),
     )
 }
 
@@ -305,7 +314,6 @@ fn prove_runs(
     options: &BlockOptions,
     settings: ProveSettings,
     output: &Path,
-    paths: (&Path, Option<&Path>),
 ) -> Result<(), RunError> {
     let marker = refused_marker(output);
     let cuts = topology.range_cuts();
@@ -318,7 +326,6 @@ fn prove_runs(
             options,
             topology,
             settings.compression,
-            paths,
         )?;
         let clock = shipment.stage_clock();
         let file = shipment.to_archive_bytes()?;
@@ -1010,10 +1017,6 @@ mod tests {
             fs::create_dir(&dir).unwrap();
             let path = dir.join("topology");
             let output = dir.join("proof");
-            let elf_path = dir.join("program.elf");
-            fs::write(&elf_path, &elf).unwrap();
-            let input_path = dir.join("private-input");
-            fs::write(&input_path, input).unwrap();
             let marker = refused_marker(&output);
             update_refused_marker(&marker, 1, Some("prior refusal")).unwrap();
             fs::write(&path, text).unwrap();
@@ -1053,15 +1056,7 @@ mod tests {
                 }
             });
             let settings = ProveSettings { runs, compression };
-            let result = prove_runs(
-                &topology,
-                &elf,
-                &input,
-                &options,
-                settings,
-                &output,
-                (&elf_path, Some(&input_path)),
-            );
+            let result = prove_runs(&topology, &elf, &input, &options, settings, &output);
             let probe = PROBE.with_borrow_mut(std::mem::take);
             if result.is_err() {
                 let _ = child.kill();

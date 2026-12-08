@@ -787,7 +787,12 @@ CLUSTER_PROCESS_POOL_GIB := 8
 # a conversion does not. CI's nextest shards run no doctests, so this tier does.
 CLUSTER_DOC_TESTS := lfm::cluster_levels::UncheckedClusterFile
 CLUSTER_INPROC_TEST := lfm::levels_tests::cluster_stage2_test_commit_4
-CLUSTER_INPUT_TEST := block_whir::cluster::tcp::input_tests::cluster_workers_request_only_files_without_a_local_digest_hit
+CLUSTER_INPUT_TESTS := $(addprefix block_whir::cluster::tcp::input_tests::, \
+	cluster_workers_request_only_files_without_a_local_digest_hit \
+	cluster_input_lookup_checks_the_opened_file \
+	cluster_worker_reports_start_refusals_before_input \
+	a_local_hit_waits_for_the_other_workers_before_starting_commit \
+	coordinator_error_closes_peers_before_joining_range_readers)
 test-cluster-cuda-smoke: compile-programs-asm
 	LAMBDA_VM_CARDS=0 LAMBDA_VM_DETERMINISTIC_GRIND=1 LAMBDA_VM_FIXED_TRACE_HASH=1 \
 	    $(GPU_TEST_TIMEOUT) cargo nextest run --release -p lambda-vm-prover --lib --features cuda,test-security \
@@ -838,7 +843,7 @@ test-cluster-cuda: compile-programs-asm
 	run_tests calls "$$binary" -- \
 	    $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_CALL_TESTS)) lfm::cluster_levels::tests::tcp::a_sha256_count_without_its_call_tables_or_the_reverse_is_refused \
 	    lfm::cluster_levels::tests::tcp::a_sha256_count_one_over_with_its_call_tables_fails_at_the_join; \
-	run_tests inputs "$$binary" -- $(CLUSTER_INPUT_TEST); \
+	run_tests inputs "$$binary" -- $(CLUSTER_INPUT_TESTS); \
 	run_tests inproc "$$binary" LAMBDA_VM_CLUSTER=inproc:4 -- $(CLUSTER_INPROC_TEST); \
 	echo "CLUSTER CUDA SUMMARY"; \
 	cat "$$summary"; \
@@ -846,7 +851,7 @@ test-cluster-cuda: compile-programs-asm
 
 # The host runner checks stage ordering, a deferred leaf refusal, the
 # two- and four-leaf TCP byte comparisons, and in-process cluster proving.
-CLUSTER_HOST_TESTS := $(CLUSTER_INPUT_TEST) \
+CLUSTER_HOST_TESTS := $(CLUSTER_INPUT_TESTS) \
 	cluster_runner::tests::tcp::both_range_roles_log_their_stages_in_order \
 	cluster_runner::tests::tcp::an_altered_deferred_leaf_never_publishes \
 	lfm::cluster_levels::tests::tcp::two_leaf_tcp_matches_one_process_reference \

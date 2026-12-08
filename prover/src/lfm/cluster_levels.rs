@@ -2210,27 +2210,25 @@ impl VerifiedClusterFile {
 }
 
 /// The encoded proof and statement awaiting the coordinator's check.
-/// Only [`check_shipment`] can promote it to [`VerifiedClusterFile`]:
+/// The crate-private `check_shipment` is the sole constructor of
+/// [`VerifiedClusterFile`]. A caller can publish an unchecked shipment:
 ///
 /// ```
-/// use lambda_vm_prover::lfm::cluster_levels::{
-///     UncheckedClusterFile, VerifiedClusterFile, check_shipment,
-/// };
+/// use lambda_vm_prover::lfm::cluster_levels::{UncheckedClusterFile, VerifiedClusterFile};
 ///
-/// fn as_verified(file: UncheckedClusterFile<'_>) -> Result<VerifiedClusterFile, String> {
-///     check_shipment(file)
+/// fn publish(file: UncheckedClusterFile<'_>) -> Result<Vec<u8>, String> {
+///     file.to_archive_bytes()
+/// }
+/// fn publish_verified(file: VerifiedClusterFile) -> Result<Vec<u8>, String> {
+///     file.into_archive_bytes()
 /// }
 /// ```
 ///
-/// The same function with a conversion in place of the check does not
-/// compile (E0277: no `From` or `Into` between the two). The two examples
-/// differ only in that line, so the one above shows the imports and the
-/// signature are not what fails here.
+/// Converting an unchecked shipment with `Into` fails to compile because
+/// the types have no such conversion.
 ///
 /// ```compile_fail
-/// use lambda_vm_prover::lfm::cluster_levels::{
-///     UncheckedClusterFile, VerifiedClusterFile, check_shipment,
-/// };
+/// use lambda_vm_prover::lfm::cluster_levels::{UncheckedClusterFile, VerifiedClusterFile};
 ///
 /// fn as_verified(file: UncheckedClusterFile<'_>) -> Result<VerifiedClusterFile, String> {
 ///     Ok(file.into())
@@ -2303,7 +2301,7 @@ impl<'elf> UncheckedClusterFile<'elf> {
 
 /// Check the shipment's encoded proof using the coordinator's own inputs.
 /// Range checks derive on the host, as the public verifier does.
-pub fn check_shipment(
+pub(crate) fn check_shipment(
     mut shipment: UncheckedClusterFile<'_>,
 ) -> Result<VerifiedClusterFile, String> {
     shipment.release_join_level();
@@ -2384,7 +2382,6 @@ pub(crate) fn prove_cluster_block_compression(
     options: &BlockOptions,
     topology: &Topology,
     compression: ProofCompression,
-    paths: (&std::path::Path, Option<&std::path::Path>),
 ) -> Result<VerifiedClusterFile, String> {
     check_before_return(prove_cluster_block_compression_unchecked(
         elf,
@@ -2392,7 +2389,6 @@ pub(crate) fn prove_cluster_block_compression(
         options,
         topology,
         compression,
-        paths,
     )?)
 }
 
@@ -2403,7 +2399,6 @@ pub(crate) fn prove_cluster_block_compression_unchecked<'elf>(
     options: &BlockOptions,
     topology: &Topology,
     compression: ProofCompression,
-    paths: (&std::path::Path, Option<&std::path::Path>),
 ) -> Result<UncheckedClusterFile<'elf>, String> {
     let format = crate::block_whir::BlockFormat::DEFAULT;
     #[cfg(not(test))]
@@ -2419,7 +2414,6 @@ pub(crate) fn prove_cluster_block_compression_unchecked<'elf>(
             &format,
             options,
             compression,
-            paths,
         ) {
             Ok(result) => result,
             Err(error) if topology.local_fallback() => {

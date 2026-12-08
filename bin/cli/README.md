@@ -152,11 +152,13 @@ on stderr show the resulting settings. The binary uses jemalloc's never-purge po
 #### Proving across machines
 
 Run `cli worker TOPOLOGY ID` on each worker and `cli prove PROGRAM.elf --topology TOPOLOGY`
-on the coordinator with the usual input and output options. Each worker tries the
-coordinator's absolute paths for the ELF and any input file and uses its local
-copies if their sizes and digests match. The coordinator streams each missing or
-mismatched file, and the worker checks it before proving. Use the same executable
-build on every machine. Run on a private network or tunnel to keep inputs confidential.
+on the coordinator with the usual input and output options. To reuse local files,
+run the worker with `--input-dir DIR` and name each file with its lowercase BLAKE3
+digest in hex. Use a directory you control. The authenticated coordinator supplies
+lengths and digests and learns which files match. The coordinator streams each
+file the worker needs, and the worker checks its length and digest before proving.
+Use the same executable build on every machine and run on a private network or
+tunnel to keep inputs confidential.
 
 #### Running on a smaller machine
 

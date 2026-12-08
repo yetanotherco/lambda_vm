@@ -350,8 +350,8 @@ enum Commands {
 
     /// Serve a TCP topology's `prove --topology` coordinator as one worker
     ///
-    /// Workers use local ELF and input files when the paths and digests match.
-    /// The coordinator sends any files the worker needs. Under CUDA the
+    /// The coordinator streams the ELF and input unless the worker has a
+    /// verified copy in its configured input directory. Under CUDA the
     /// process re-executes itself with the worker's cards from the topology.
     Worker {
         /// Path to the topology file
@@ -364,6 +364,15 @@ enum Commands {
         /// How many of the coordinator's runs to serve
         #[arg(long, alias = "attempts", default_value = "1")]
         runs: NonZeroUsize,
+
+        /// Look up inputs as DIR/<lowercase BLAKE3 digest in hex>.
+        ///
+        /// Set this to a directory you control and populate only with files
+        /// you intend to share with the authenticated coordinator. The
+        /// coordinator supplies lengths and digests and learns which files
+        /// match. With this option omitted, all input bytes are streamed.
+        #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
+        input_dir: Option<PathBuf>,
     },
 
     /// Verify an ethrex block proof produced by `prove`
@@ -592,9 +601,17 @@ fn main() -> ExitCode {
             digest,
             compression,
         )),
-        Commands::Worker { topology, id, runs } => {
-            report_runner(cluster_runner::worker(&topology, id, runs))
-        }
+        Commands::Worker {
+            topology,
+            id,
+            runs,
+            input_dir,
+        } => report_runner(cluster_runner::worker_with_inputs(
+            &topology,
+            id,
+            runs,
+            input_dir.as_deref(),
+        )),
         Commands::Verify {
             proof,
             elf,

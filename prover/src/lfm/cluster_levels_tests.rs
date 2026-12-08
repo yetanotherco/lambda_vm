@@ -3251,16 +3251,7 @@ mod tcp {
             workers.children.push(command.spawn().unwrap());
         }
         let elf = crate::test_utils::asm_elf_bytes(name);
-        let elf_path = workers.dir.join("program.elf");
-        fs::write(&elf_path, &elf).unwrap();
-        let result = prove_cluster_block_compression(
-            &elf,
-            &[],
-            options,
-            &topology,
-            PROFILE,
-            (&elf_path, None),
-        );
+        let result = prove_cluster_block_compression(&elf, &[], options, &topology, PROFILE);
         for (id, child) in workers.children.iter_mut().enumerate() {
             let status = child.wait().unwrap();
             if id == 0 && fault == Some("invalid-leaf-program") {

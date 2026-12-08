@@ -27,7 +27,7 @@ pub(super) const FRAME_OVERHEAD: usize = HEADER + 8 + 32;
 /// Frame version binds the layout, receipt ordering and count fields. Reject a mismatched
 /// version before reading payloads, including on the initial handshake. Authentication includes
 /// the version so peers cannot negotiate different interpretations.
-const VERSION: u16 = 10;
+const VERSION: u16 = 11;
 pub(super) type Attempt = [u8; 16];
 pub(super) type Digest32 = [u8; 32];
 
@@ -57,6 +57,8 @@ pub(super) enum Kind {
     CompactRangeCounts,
     LeafPiece,
     InputRequest,
+    InputsReady,
+    BeginCommit,
 }
 
 impl Kind {
@@ -86,6 +88,8 @@ impl Kind {
             CompactRangeCounts,
             LeafPiece,
             InputRequest,
+            InputsReady,
+            BeginCommit,
         ]
         .into_iter()
         .find(|&kind| kind as u16 == value)
@@ -106,7 +110,11 @@ impl Kind {
             Self::StreamClosed | Self::IndexBase => 8,
             Self::Result | Self::LeafPiece => 16 << 20,
             Self::Leaf => 64 << 20,
-            Self::CommittedAll | Self::OpenedAll | Self::Finish => 0,
+            Self::CommittedAll
+            | Self::OpenedAll
+            | Self::Finish
+            | Self::InputsReady
+            | Self::BeginCommit => 0,
         }
     }
 }
@@ -624,7 +632,7 @@ pub(super) mod tests {
     #[test]
     fn cluster_wire_refuses_an_unknown_kind_by_name() {
         let attempt = [7; 16];
-        let unknown = Kind::InputRequest as u16 + 1;
+        let unknown = Kind::BeginCommit as u16 + 1;
         let error = Kind::parse(unknown).unwrap_err();
         assert!(error.to_string().contains("unknown frame kind"), "{error}");
         let (sender, receiver) = authenticated_pair();
@@ -643,20 +651,20 @@ pub(super) mod tests {
     /// first frame: the coordinator's challenge, before any authentication.
     #[test]
     fn a_frame_of_the_previous_version_is_refused_by_name_at_the_handshake() {
-        assert_eq!(VERSION, 10);
+        assert_eq!(VERSION, 11);
         let (coordinator, worker) = pair();
         let mut head = header(Kind::Challenge, [0; 16], 32).unwrap();
-        head[..2].copy_from_slice(&9u16.to_be_bytes());
+        head[..2].copy_from_slice(&10u16.to_be_bytes());
         (&coordinator).write_all(&head).unwrap();
         (&coordinator).write_all(&[0; 32]).unwrap();
         coordinator.shutdown(Shutdown::Write).unwrap();
         let error = authenticate(worker, deadline(), &[1; 32], &[2; 32], false)
             .err()
-            .expect("a version-9 challenge");
+            .expect("a version-10 challenge");
         assert!(
             error
                 .to_string()
-                .contains("unsupported frame version 9; this build speaks 10"),
+                .contains("unsupported frame version 10; this build speaks 11"),
             "{error}"
         );
     }
