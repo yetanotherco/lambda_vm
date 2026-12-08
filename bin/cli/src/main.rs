@@ -314,8 +314,34 @@ enum Commands {
         input: Option<PathBuf>,
 
         /// Output path for the proof
-        #[arg(short, long, value_hint = ValueHint::FilePath)]
-        output: PathBuf,
+        #[arg(
+            short,
+            long,
+            value_hint = ValueHint::FilePath,
+            required_unless_present = "inputs",
+            conflicts_with = "inputs"
+        )]
+        output: Option<PathBuf>,
+
+        /// Prove several blocks in this one process, one after another: a file
+        /// listing one private input path a line (blank lines and lines
+        /// starting with `#` are skipped). Each proof is written to
+        /// `--output-dir` as `<input file stem>.proof`, and each block prints
+        /// a `BLOCK SERIES` line with the levels driver's clock and the
+        /// block's wall (input read to proof written). The pinned pool is
+        /// locked once, by the first block. A failed block is reported and
+        /// the next one proved; the exit fails if any block failed.
+        #[arg(
+            long,
+            value_hint = ValueHint::FilePath,
+            conflicts_with_all = ["input", "topology"],
+            requires = "output_dir"
+        )]
+        inputs: Option<PathBuf>,
+
+        /// The directory `--inputs` writes its proofs to
+        #[arg(long, value_hint = ValueHint::DirPath, requires = "inputs")]
+        output_dir: Option<PathBuf>,
 
         /// Recursion pipeline (levels)
         #[arg(long, value_parser = block_pipeline, default_value = "levels")]
@@ -598,7 +624,7 @@ fn main() -> ExitCode {
         Commands::Prove {
             elf,
             input,
-            output,
+            output: Some(output),
             compression,
             topology: Some(topology),
             runs,
@@ -613,8 +639,25 @@ fn main() -> ExitCode {
         )),
         Commands::Prove {
             elf,
+            inputs: Some(inputs),
+            output_dir: Some(output_dir),
+            time,
+            digest,
+            compression,
+            topology: None,
+            ..
+        } => report_block_levels(cmd_prove_block_series(
+            &elf,
+            &inputs,
+            &output_dir,
+            time,
+            digest,
+            compression,
+        )),
+        Commands::Prove {
+            elf,
             input,
-            output,
+            output: Some(output),
             time,
             digest,
             compression,
@@ -628,6 +671,12 @@ fn main() -> ExitCode {
             digest,
             compression,
         )),
+        // Clap requires `--output` unless `--inputs` is given, `--inputs`
+        // requires `--output-dir` and conflicts with `--topology`.
+        Commands::Prove { .. } => {
+            eprintln!("prove: give --output, or --inputs with --output-dir");
+            ExitCode::FAILURE
+        }
         Commands::Worker {
             topology,
             id,
@@ -743,9 +792,6 @@ fn cmd_prove_block_levels(
     digest: bool,
     compression: Option<ProofCompression>,
 ) -> Result<(), String> {
-    use prover::lfm::levels::prove_blake3_block_compression;
-    use prover::lfm::levels_file::BlockLevelsFile;
-
     let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
     let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
@@ -753,7 +799,122 @@ fn cmd_prove_block_levels(
     #[cfg(feature = "jemalloc-stats")]
     let tracker = heap_tracker::HeapTracker::start();
 
-    let run = prove_blake3_block_compression(&elf, &input, level, stream_wrap)
+    prove_block_to(&elf, &input, output, time, digest, level, stream_wrap)?;
+    #[cfg(feature = "jemalloc-stats")]
+    println!("Peak heap: {} MB", tracker.stop() / (1024 * 1024));
+    Ok(())
+}
+
+/// `prove --inputs`: every listed block proved in turn by this one process
+/// (the pinned pool locked once, by the first), each proof written to
+/// `output_dir` as `<input file stem>.proof`. A block's failure is printed
+/// and the next block proved; the result is an error if any block failed.
+fn cmd_prove_block_series(
+    elf: &Path,
+    inputs: &Path,
+    output_dir: &Path,
+    time: bool,
+    digest: bool,
+    compression: Option<ProofCompression>,
+) -> Result<(), String> {
+    let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
+    let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
+    let list = std::fs::read_to_string(inputs)
+        .map_err(|e| format!("Failed to read the input list {inputs:?}: {e}"))?;
+    let blocks = series_outputs(&list, output_dir)?;
+    std::fs::create_dir_all(output_dir)
+        .map_err(|e| format!("Failed to create {output_dir:?}: {e}"))?;
+    let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
+    let total = blocks.len();
+    let series = Instant::now();
+    let mut failed = Vec::new();
+    for (index, (input, output)) in blocks.iter().enumerate() {
+        let wall = Instant::now();
+        let proved = std::fs::read(input)
+            .map_err(|e| format!("Failed to read private input file {input:?}: {e}"))
+            .and_then(|bytes| {
+                prove_block_to(&elf, &bytes, output, time, digest, level, stream_wrap)
+            });
+        let wall = wall.elapsed().as_secs_f64();
+        match proved {
+            Ok(levels) => println!(
+                "BLOCK SERIES {}/{total}: {} · levels {levels:.3}s · wall {wall:.3}s · proof {}",
+                index + 1,
+                input.display(),
+                output.display()
+            ),
+            Err(e) => {
+                println!(
+                    "BLOCK SERIES {}/{total}: {} · FAILED after {wall:.3}s: {e}",
+                    index + 1,
+                    input.display()
+                );
+                failed.push(input.display().to_string());
+            }
+        }
+    }
+    println!(
+        "BLOCK SERIES DONE: {} of {total} proved in {:.3}s",
+        total - failed.len(),
+        series.elapsed().as_secs_f64()
+    );
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} block(s) failed: {}",
+            failed.len(),
+            failed.join(", ")
+        ))
+    }
+}
+
+/// The input paths `prove --inputs` lists (one a line; blank lines and lines
+/// starting with `#` skipped, surrounding spaces ignored), each with its proof
+/// path in `output_dir`: `<input file stem>.proof`. Refuses an empty list and
+/// two inputs with the same stem (one proof would overwrite the other).
+fn series_outputs(list: &str, output_dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let mut stems = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for line in list.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let input = PathBuf::from(line);
+        let stem = input
+            .file_stem()
+            .ok_or_else(|| format!("the input {line:?} names no file"))?
+            .to_os_string();
+        if !stems.insert(stem.clone()) {
+            return Err(format!(
+                "two inputs share the file stem {stem:?}: their proofs would collide"
+            ));
+        }
+        let mut name = stem;
+        name.push(".proof");
+        out.push((input, output_dir.join(name)));
+    }
+    if out.is_empty() {
+        return Err("the input list names no input".into());
+    }
+    Ok(out)
+}
+
+/// Prove one block and write its published file to `output`, with `prove`'s
+/// lines. Returns the levels driver's clock at the last level's end.
+fn prove_block_to(
+    elf: &[u8],
+    input: &[u8],
+    output: &Path,
+    time: bool,
+    digest: bool,
+    level: ProofCompression,
+    stream_wrap: bool,
+) -> Result<f64, String> {
+    use prover::lfm::levels::prove_blake3_block_compression;
+    use prover::lfm::levels_file::BlockLevelsFile;
+
+    let run = prove_blake3_block_compression(elf, input, level, stream_wrap)
         .map_err(|e| format!("Block proof failed: {e}"))?;
     let file = BlockLevelsFile::of_compression(&run, level)?;
     let bytes = file.to_published_bytes(level)?;
@@ -787,16 +948,16 @@ fn cmd_prove_block_levels(
             eprintln!("BLOCK CALL TABLE {name}: {rows} rows");
         }
         eprintln!("BLOCK SECURITY: {}", prover::security_posture::name());
-        let end = run
-            .times
-            .levels
-            .last()
-            .map_or(run.times.base, |level| level.end);
+    }
+    let end = run
+        .times
+        .levels
+        .last()
+        .map_or(run.times.base, |level| level.end);
+    if time {
         println!("Proving time: {end:.3}s (the levels driver's clock, base and recursion levels)");
     }
-    #[cfg(feature = "jemalloc-stats")]
-    println!("Peak heap: {} MB", tracker.stop() / (1024 * 1024));
-    Ok(())
+    Ok(end)
 }
 
 fn read_block_proof(proof: &Path) -> Result<Vec<u8>, String> {
@@ -1612,6 +1773,69 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `prove --inputs` needs `--output-dir` and refuses `--output`,
+    /// `--input` and `--topology`; plain `prove` still needs `--output`.
+    #[test]
+    fn the_series_prove_takes_a_list_and_a_directory() {
+        let ok = |args: &[&str]| Cli::try_parse_from(args).is_ok();
+        let series = [
+            "cli",
+            "prove",
+            "g.elf",
+            "--inputs",
+            "l.txt",
+            "--output-dir",
+            "d",
+        ];
+        assert!(ok(&series));
+        assert!(ok(&[&series[..], &["--time", "--digest"]].concat()));
+        assert!(!ok(&["cli", "prove", "g.elf", "--inputs", "l.txt"]));
+        assert!(!ok(&[
+            "cli",
+            "prove",
+            "g.elf",
+            "--output-dir",
+            "d",
+            "-o",
+            "p"
+        ]));
+        assert!(!ok(&["cli", "prove", "g.elf"]));
+        for extra in [&["-o", "p"][..], &["--input", "i"], &["--topology", "t"]] {
+            assert!(!ok(&[&series[..], extra].concat()), "{extra:?}");
+        }
+        assert!(ok(&["cli", "prove", "g.elf", "-o", "p"]));
+        match Cli::try_parse_from(series).map(|c| c.command) {
+            Ok(Commands::Prove {
+                inputs: Some(inputs),
+                output_dir: Some(dir),
+                output: None,
+                ..
+            }) => {
+                assert_eq!(inputs, Path::new("l.txt"));
+                assert_eq!(dir, Path::new("d"));
+            }
+            _ => panic!("prove --inputs parses"),
+        }
+    }
+
+    /// The input list: one path a line, blanks and `#` lines skipped, each
+    /// proof named after its input's stem; an empty list and a repeated stem
+    /// are refused.
+    #[test]
+    fn the_series_list_names_one_proof_per_input() {
+        let dir = Path::new("out");
+        let got = series_outputs("# blocks\n/a/b1.bin\n\n  /c/b2.bin  \n", dir).unwrap();
+        assert_eq!(
+            got,
+            vec![
+                (PathBuf::from("/a/b1.bin"), dir.join("b1.proof")),
+                (PathBuf::from("/c/b2.bin"), dir.join("b2.proof")),
+            ]
+        );
+        assert!(series_outputs("# none\n\n", dir).is_err());
+        assert!(series_outputs("/a/b1.bin\n/c/b1.bin\n", dir).is_err());
     }
 
     /// `prove-base` proves the default block's base: it takes no format flag.
