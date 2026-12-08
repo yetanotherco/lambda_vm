@@ -3318,7 +3318,7 @@ pub(crate) type Level1Pieces = (
 const COUNT_WORKERS: usize = 8;
 /// The threads that emit, check and fold level 1's group pieces, a chunk of
 /// each at a time.
-const PIECE_WORKERS: usize = 8;
+const PIECE_WORKERS: usize = 12;
 
 /// ★ Level 1 derived in pieces, for the verifier under the evaluation
 /// binding: never the whole program, never its columns.
