@@ -3417,7 +3417,7 @@ pub(crate) type Level1Pieces = (
 
 /// The threads that count level 1's parts at most.
 #[cfg_attr(test, allow(dead_code))]
-const COUNT_WORKERS: usize = 8;
+const COUNT_WORKERS: usize = 12;
 /// The threads that emit, check and fold level 1's group pieces, a chunk of
 /// each at a time.
 const PIECE_WORKERS: usize = 12;
