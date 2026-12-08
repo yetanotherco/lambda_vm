@@ -7,7 +7,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use ethproofs_client::client::{DryRun, Http, Sink};
 use ethproofs_client::payload::{CreateCluster, DeploymentType};
-use ethproofs_client::pipeline::{BlockJob, Tools, Verifier, Witness, run_block_with, start_follower};
+use ethproofs_client::pipeline::{BlockJob, Timeline, Tools, Verifier, Witness, run_block_with, start_follower};
 use ethproofs_client::resident::ResidentProver;
 use url::Url;
 
@@ -212,9 +212,10 @@ fn run(args: Cli) -> Result<(), String> {
                 &args.http_url,
                 args.ws_url.as_deref(),
                 args.block_modulus,
-                |number| {
-                    eprintln!("Starting block {number}");
-                    heads.send(job(number)).is_ok()
+                |head| {
+                    eprintln!("Starting block {}", head.number);
+                    let timeline = Timeline::new(head.number, Some(head.timestamp), head.seen);
+                    heads.send((job(head.number), timeline)).is_ok()
                 },
             )
         }

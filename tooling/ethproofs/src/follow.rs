@@ -1,7 +1,7 @@
 use std::io::ErrorKind;
 use std::net::TcpStream;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use tungstenite::{Error, Message};
@@ -13,19 +13,36 @@ const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const WS_PING: &[u8] = b"newHeads";
 
+pub struct Head {
+    pub number: u64,
+    pub timestamp: u64,
+    pub seen: SystemTime,
+}
+
+impl Head {
+    fn read(value: &Value) -> Option<Self> {
+        Some(Self {
+            seen: SystemTime::now(),
+            number: quantity(&value["number"])?,
+            timestamp: quantity(&value["timestamp"])?,
+        })
+    }
+}
+
 pub fn follow(
     http_url: &str,
     ws_url: Option<&str>,
     modulus: u64,
-    mut enqueue: impl FnMut(u64) -> bool,
+    mut enqueue: impl FnMut(Head) -> bool,
 ) -> Result<(), String> {
     let mut latest = None;
-    let mut on_head = |number: u64| {
+    let mut on_head = |head: Head| {
+        let number = head.number;
         if latest.is_some_and(|last| number <= last) {
             return true;
         }
         latest = Some(number);
-        !number.is_multiple_of(modulus) || enqueue(number)
+        !number.is_multiple_of(modulus) || enqueue(head)
     };
 
     if let Some(url) = ws_url {
@@ -39,11 +56,11 @@ pub fn follow(
         }
     }
 
-    eprintln!("Polling eth_blockNumber over HTTP (modulus {modulus})");
+    eprintln!("Polling the latest block header over HTTP (modulus {modulus})");
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(5))
         .build();
-    let request = json!({"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []});
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": "eth_getBlockByNumber", "params": ["latest", false]});
     loop {
         let start = Instant::now();
         let result = agent
@@ -52,21 +69,24 @@ pub fn follow(
             .send_string(&request.to_string())
             .ok()
             .and_then(|response| serde_json::from_reader::<_, Value>(response.into_reader()).ok())
-            .and_then(|response| block_number(&response["result"]));
+            .and_then(|response| Head::read(&response["result"]));
         match result {
-            Some(number) if !on_head(number) => return Err("fetcher stopped".into()),
-            Some(_) => {}
-            None => eprintln!("eth_blockNumber request failed"),
+            Some(head) => {
+                if !on_head(head) {
+                    return Err("fetcher stopped".into());
+                }
+            }
+            None => eprintln!("eth_getBlockByNumber request failed"),
         }
         thread::sleep(POLL_INTERVAL.saturating_sub(start.elapsed()));
     }
 }
 
-fn block_number(value: &Value) -> Option<u64> {
+fn quantity(value: &Value) -> Option<u64> {
     u64::from_str_radix(value.as_str()?.strip_prefix("0x")?, 16).ok()
 }
 
-fn subscribe(url: &str, mut on_head: impl FnMut(u64) -> bool) -> Result<(), &'static str> {
+fn subscribe(url: &str, mut on_head: impl FnMut(Head) -> bool) -> Result<(), &'static str> {
     let url = Url::parse(url).map_err(|_| "invalid WebSocket URL")?;
     let addresses = url
         .socket_addrs(|| None)
@@ -133,8 +153,8 @@ fn subscribe(url: &str, mut on_head: impl FnMut(u64) -> bool) -> Result<(), &'st
                     && subscription
                         .as_deref()
                         .is_some_and(|id| params["subscription"] == id)
-                    && let Some(number) = block_number(&params["result"]["number"])
-                    && !on_head(number)
+                    && let Some(head) = Head::read(&params["result"])
+                    && !on_head(head)
                 {
                     return Ok(());
                 }

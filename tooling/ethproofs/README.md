@@ -25,7 +25,7 @@ tooling/ethproofs/target/release/lambda-ethproofs \
   --converter tooling/gp2-input/target/release/gp2-input
 ```
 
-The client follows new heads via `--rpc.ws-url` when supplied (including through `launch.sh` and `run.sh` argument passthrough) and polls `eth_blockNumber` every 250 ms otherwise. It selects observed heights divisible by `--input.block-modulus` (default 100). Witness fetching and conversion run while the resident prover handles another block. If several inputs are ready when the GPU becomes available, the client proves the newest eligible input and logs the skipped blocks. `--block <N>` proves a single height regardless of the modulus. With `--block`, `--cache <path>` can supply a witness already on disk.
+The client follows new heads via `--rpc.ws-url` when supplied (including through `launch.sh` and `run.sh` argument passthrough) and polls the latest block header every 250 ms otherwise. It selects observed heights divisible by `--input.block-modulus` (default 100). Witness fetching and conversion run while the resident prover handles another block. If several inputs are ready when the GPU becomes available, the client proves the newest eligible input and logs the skipped blocks. `--block <N>` proves a single height regardless of the modulus. With `--block`, `--cache <path>` can supply a witness already on disk.
 
 The follower announces `queued` and `proving` while fetching and converting the witness. A 409 at either stage skips the block. The client uses `gp2-input` to convert the witness, sends it to a resident `cli prove --inputs -` process, reads the cycle count from the prover, and verifies the proof against mainnet's chain configuration with `cli verify --verifier-key` using a key built once from the guest ELF before emitting `proved`. `--compression` takes profiles 1 through 4 and defaults to 4. `-t/--prove-timeout` bounds each proving request in seconds and defaults to 600. On deadline or prover exit, the client starts a replacement and reports the block as failed. `--one-shot` starts a fresh prover for each block.
 
@@ -36,3 +36,5 @@ Each invocation creates a run directory under `--work-dir` (default `ethproofs-w
 Add `--ethproofs.submit --ethproofs.api-url <API_URL> --ethproofs.cluster-id <ID>` and set `ETHPROOFS_API_KEY` or use `--ethproofs.api-token <TOKEN>`. Dry runs use cluster ID 1 when omitted. `cluster-payload` prints the body for registering a cluster.
 
 `cargo test --manifest-path tooling/ethproofs/Cargo.toml` exercises the submission flow against a local mock server with fake proving tools.
+
+The timeline records each observed block's UTC timestamp and the offsets for head arrival, fetch, conversion, proving, verification, and the final post. During a dry run the last offset marks when the client printed the proved payload.
