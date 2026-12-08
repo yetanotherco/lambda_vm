@@ -874,6 +874,53 @@ fn the_checked_fill_refuses_a_broken_call_by_name() {
     }
 }
 
+/// ★ A field-call table filled as row ranges at once is the table filled in
+/// one pass, column for column and (packed) byte for byte, on every field:
+/// ranges of one row, of unequal rows, past the ops (zero rows), of no rows,
+/// and one range. The mutant: parts that skip their first row differ.
+#[test]
+fn a_table_filled_by_row_ranges_is_the_table_filled_in_one_pass() {
+    fn cells(t: &crate::tables::gpack::Trace) -> (Vec<Vec<u64>>, Option<Vec<u8>>) {
+        let main = &t.main_table;
+        let columns = match t.narrow_main() {
+            Some(n) => (0..n.cols()).map(|c| n.column(c)).collect(),
+            None => (0..main.width)
+                .map(|c| (0..main.height).map(|r| *main.get(r, c).value()).collect())
+                .collect(),
+        };
+        (columns, t.narrow_main().map(|n| n.data().to_vec()))
+    }
+    for field in Field::ALL {
+        let ops = honest_ops(field, 2, 7);
+        let n = ops.len();
+        let rows = n.next_power_of_two() * 2;
+        let splits: [Vec<usize>; 4] = [
+            vec![0, 1, rows],
+            vec![0, 17, n / 2, n / 2, n - 1, rows],
+            vec![0, n, n + 3, rows],
+            crate::tables::gpack::row_bounds_at(rows, 8, crate::tables::gpack::SPLIT_MAX_PARTS),
+        ];
+        for form in [TraceForm::Wide, TraceForm::Narrow] {
+            let whole = cells(&generate_rows(field, &ops, rows, form));
+            for bounds in &splits {
+                let split = try_generate_fp381_trace_split_as(field, &ops, rows, form, bounds)
+                    .expect("honest ops");
+                assert_eq!(cells(&split), whole, "{field:?} {form:?} {bounds:?}");
+            }
+            let layout = Layout::of(field);
+            let skipped = crate::tables::gpack::generate_main_rows!(
+                form,
+                widths(field),
+                rows,
+                layout.num_columns(),
+                &splits[3],
+                |table, range| fill_range(table, layout, &ops, range.start + 1..range.end)
+            );
+            assert_ne!(cells(&skipped).0, whole.0, "{field:?} {form:?}: the mutant");
+        }
+    }
+}
+
 // =========================================================================
 // Forgeries on one row
 // =========================================================================

@@ -463,12 +463,37 @@ pub fn generate_fp381_trace(
 
 /// `field`'s table of `ops` in `form`, `num_rows` rows, refusing an op of
 /// another field and an op its row cannot hold ([`row_problem`]), named by
-/// its row and timestamp.
+/// its row and timestamp. Its rows are checked and filled as up to
+/// [`super::gpack::SPLIT_MAX_PARTS`] row ranges at once ([`fill_bounds`]).
 pub fn try_generate_fp381_trace_as(
     field: Field,
     ops: &[Fp381Operation],
     num_rows: usize,
     form: TraceForm,
+) -> Result<TraceTable<GoldilocksField, GoldilocksExtension>, String> {
+    try_generate_fp381_trace_split_as(field, ops, num_rows, form, &fill_bounds(num_rows))
+}
+
+/// The fewest rows a part of a split field-call fill holds: a row is a few
+/// hundred cells and its carries, so a part is a fill of milliseconds.
+pub(crate) const SPLIT_MIN_ROWS: usize = 1 << 12;
+
+/// The row ranges [`try_generate_fp381_trace_as`] fills a table of `rows`
+/// rows by.
+pub(crate) fn fill_bounds(rows: usize) -> Vec<usize> {
+    super::gpack::row_bounds_at(rows, SPLIT_MIN_ROWS, super::gpack::SPLIT_MAX_PARTS)
+}
+
+/// [`try_generate_fp381_trace_as`] filled as the row ranges `bounds` at once
+/// ([`super::gpack::generate_main_rows`]). A row reads its own op alone, so
+/// every cut is the same trace, word for word and packed byte for byte, and
+/// the same refusal (the first broken row's).
+pub(crate) fn try_generate_fp381_trace_split_as(
+    field: Field,
+    ops: &[Fp381Operation],
+    num_rows: usize,
+    form: TraceForm,
+    bounds: &[usize],
 ) -> Result<TraceTable<GoldilocksField, GoldilocksExtension>, String> {
     let name = name(field);
     if num_rows < ops.len() {
@@ -477,20 +502,33 @@ pub fn try_generate_fp381_trace_as(
             ops.len()
         ));
     }
-    if let Some((row, op, why)) = ops.iter().enumerate().find_map(|(i, op)| {
+    let problem = |(i, op): (usize, &Fp381Operation)| {
         let why = if op.call.field == field {
             row_problem(op)
         } else {
             Some(format!("a {:?} call", op.call.field))
         };
-        why.map(|w| (i, op, w))
-    }) {
-        return Err(format!(
-            "{name} call {row} (timestamp {}): {why}",
-            op.timestamp
-        ));
+        why.map(|w| (i, op.timestamp, w))
+    };
+    #[cfg(feature = "parallel")]
+    let first = {
+        use rayon::prelude::*;
+        ops.par_iter().enumerate().find_map_first(problem)
+    };
+    #[cfg(not(feature = "parallel"))]
+    let first = ops.iter().enumerate().find_map(problem);
+    if let Some((row, timestamp, why)) = first {
+        return Err(format!("{name} call {row} (timestamp {timestamp}): {why}"));
     }
-    Ok(generate_rows(field, ops, num_rows, form))
+    let layout = Layout::of(field);
+    Ok(super::gpack::generate_main_rows!(
+        form,
+        widths(field),
+        num_rows,
+        layout.num_columns(),
+        bounds,
+        |table, rows| fill_range(table, layout, ops, rows)
+    ))
 }
 
 fn generate_rows(
@@ -505,12 +543,21 @@ fn generate_rows(
         widths(field),
         num_rows,
         layout.num_columns(),
-        |table| {
-            for (row, op) in ops.iter().enumerate() {
-                write_row(table, layout, row, op);
-            }
-        }
+        |table| fill_range(table, layout, ops, 0..num_rows)
     )
+}
+
+/// The rows `range` of a zeroed table of `ops`: a row reads its own op
+/// alone, and the rows past the ops stay zero.
+pub(crate) fn fill_range<T: VmTable>(
+    table: &mut T,
+    layout: Layout,
+    ops: &[Fp381Operation],
+    range: std::ops::Range<usize>,
+) {
+    for (row, op) in super::gpack::items_in(&[ops], range) {
+        write_row(table, layout, row, op);
+    }
 }
 
 fn write_row(table: &mut impl VmTable, layout: Layout, row: usize, op: &Fp381Operation) {
