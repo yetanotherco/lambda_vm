@@ -137,6 +137,7 @@ pub const WORDS: &[(&str, &str)] = &[
     ("LAMBDA_VM_INROW_SIDES_PINNED", "where the in-row side records are walked into"),
     ("LAMBDA_VM_KECCAK_RND_ARRIVALS", "measurement: record KECCAK_RND's arrivals"),
     ("LAMBDA_VM_KECCAK_RND_OWN_GROUPS", "KECCAK_RND in groups of its own"),
+    ("LAMBDA_VM_KECCAK_SPARSE", "A/B only: `1`, prove-base under the sparse-byte Keccak round"),
     ("LAMBDA_VM_LAST_LEVEL_BLOWUP", "test only: the host-verified last level's blowup"),
     ("LAMBDA_VM_LAST_LEVEL_EVALUATED", "test only: switch: the last level's evaluated form"),
     ("LAMBDA_VM_LAST_LEVEL_FINAL", "test only: the last level's final polynomial degree, or `off`"),
