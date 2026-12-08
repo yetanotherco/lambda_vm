@@ -34,8 +34,8 @@ use num_bigint::{BigInt, BigUint};
 
 use crate::curve::{AffinePoint, StepPts, msb_position};
 use crate::witness::{
-    build_step, carries_x2, carries_yg, conv, ext64, limb_carries, shifted_quotient, to_le_33,
-    witness_for_point, witness_for_point_in,
+    build_step, carries_x2, carries_yg, ext64, limb_carries, mul_acc, shifted_quotient, sub64,
+    to_le_33, witness_for_point, witness_for_point_in,
 };
 use crate::{B, EcdasStep, P_BYTES, R_BYTES, n, p, to_le_32};
 
@@ -520,11 +520,11 @@ fn not_an_x_witness(r: [u8; 32], s: [u8; 32], z: [u8; 32], parity: u8) -> EcrecW
         ext64(&r),
         ext64(&q1_b),
     );
-    let mut terms = [0i128; 64];
-    for (i, term) in terms.iter_mut().enumerate() {
-        *term = conv(&te, &te, i) + conv(&pe, &pe, i) - conv(&x2e, &re, i) - conv(&q1e, &pe, i);
-    }
-    terms[0] += i128::from(B);
+    let mut terms = [0i64; 64];
+    mul_acc(&mut terms, &te, &te, 1);
+    mul_acc(&mut terms, &sub64(&pe, &q1e), &pe, 1);
+    mul_acc(&mut terms, &x2e, &re, -1);
+    terms[0] += B as i64;
     let c1 = limb_carries("ecrec yR of no x", &terms);
     let mut w = EcrecWitness::bail(r, s, z, parity);
     w.nqr = true;
@@ -579,10 +579,12 @@ fn product_relation(
         ext64(&to_le_32(&q)),
         ext64(&to_le_32(m)),
     );
-    let mut terms = [0i128; 64];
-    for (i, t) in terms.iter_mut().enumerate() {
-        *t = conv(&ae, &be, i) + i128::from(sign) * ce[i] - conv(&qe, &me, i);
+    let mut terms = [0i64; 64];
+    mul_acc(&mut terms, &ae, &be, 1);
+    for (t, c) in terms.iter_mut().zip(ce) {
+        *t += i64::from(sign) * c;
     }
+    mul_acc(&mut terms, &qe, &me, -1);
     (to_le_32(&q), limb_carries(relation, &terms))
 }
 
