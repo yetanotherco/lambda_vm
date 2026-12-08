@@ -3573,6 +3573,16 @@ fn add_counts_and_hand<'a>(
             range::add_global_counts(&mut globals, &counts, Some(sha256_k))?;
         }
     }
+    // BITWISE built here, beside the chain's finish commits.
+    {
+        use rayon::prelude::*;
+        globals
+            .iter_mut()
+            .flat_map(|group| group.witness.iter_mut())
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .for_each(|table| table.premake());
+    }
     chain.send(globals).map_err(fail)
 }
 
