@@ -16,6 +16,8 @@
 //! three and answers false for a code it does not hand over, which the caller
 //! then analyses in software.
 
+use core::mem::MaybeUninit;
+
 /// The call's number in `a7`: `−23`. Must match the executor's
 /// `JUMPDEST_SYSCALL_NUMBER`.
 pub const JUMPDEST_SYSCALL_NUMBER: usize = usize::MAX - 22;
@@ -71,6 +73,17 @@ static ROWS_TAKEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicU
 /// [`operands_ok`] refused, the run's calls at [`MAX_ROWS`] words, or off the
 /// guest. The caller then analyses the code itself.
 pub fn jump_dests(code: &[u8], len: usize, bitmap: &mut [u64]) -> bool {
+    // SAFETY: MaybeUninit<u64> has the same size and alignment as u64, and
+    // jump_dests_uninit only writes initialized u64 values to this slice.
+    let bitmap =
+        unsafe { core::slice::from_raw_parts_mut(bitmap.as_mut_ptr().cast(), bitmap.len()) };
+    jump_dests_uninit(code, len, bitmap)
+}
+
+/// Like [`jump_dests`], but the bitmap may be uninitialized. On success every
+/// required bitmap word (the first `len.div_ceil(64)` words) is written. On
+/// refusal no words are written.
+pub fn jump_dests_uninit(code: &[u8], len: usize, bitmap: &mut [MaybeUninit<u64>]) -> bool {
     if len == 0 {
         return true;
     }
@@ -92,7 +105,7 @@ pub fn jump_dests(code: &[u8], len: usize, bitmap: &mut [u64]) -> bool {
         // SAFETY: `code` holds `len` rounded up to whole words and `bitmap`
         // `len.div_ceil(64)` words, both live borrows; the rule and the run's
         // budget were checked above.
-        unsafe { jump_dests_raw(bitmap.as_mut_ptr(), code.as_ptr(), len) };
+        unsafe { jump_dests_raw(bitmap.as_mut_ptr().cast(), code.as_ptr(), len) };
         true
     }
     #[cfg(not(target_arch = "riscv64"))]

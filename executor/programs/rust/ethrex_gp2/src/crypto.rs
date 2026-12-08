@@ -270,12 +270,13 @@ pub fn evm_arith_signed_rem(a: &[u64; 4], b: &[u64; 4]) -> Option<[u64; 4]> {
 
 // The JUMPDEST bitmap of GP2's code preparation (evm feature `lambda-jumpdest`):
 // one JUMPDEST-analysis call (ECALL -23), or `false` for the software walk when
-// the call does not take the buffers (`syscalls::jumpdest::jump_dests`).
+// the call does not take the buffers (`syscalls::jumpdest::jump_dests_uninit`).
 
 /// # Safety
 /// `bitmap` points to `size.div_ceil(64)` writable words and `bytecode` to
-/// `size` rounded up to eight readable bytes, apart from them (GP2's
-/// `analyze_with_syscall` checks both sizes before it calls).
+/// `size` rounded up to eight initialized readable bytes. The pointers must
+/// be non-null and aligned, and their ranges must be disjoint. The bitmap
+/// words may be uninitialized.
 #[cfg(feature = "jumpdest")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn guest_lambda_jump_dest(
@@ -283,12 +284,16 @@ pub unsafe extern "C" fn guest_lambda_jump_dest(
     bytecode: *const u8,
     size: usize,
 ) -> bool {
-    // SAFETY: the sizes and places the caller guarantees.
+    // SAFETY: the caller guarantees valid, disjoint buffers. MaybeUninit<u64>
+    // has the same size and alignment as u64 and permits uninitialized words.
     let (code, words) = unsafe {
         (
             core::slice::from_raw_parts(bytecode, size.next_multiple_of(8)),
-            core::slice::from_raw_parts_mut(bitmap, size.div_ceil(64)),
+            core::slice::from_raw_parts_mut(
+                bitmap.cast::<core::mem::MaybeUninit<u64>>(),
+                size.div_ceil(64),
+            ),
         )
     };
-    lambda_vm_syscalls::jumpdest::jump_dests(code, size, words)
+    lambda_vm_syscalls::jumpdest::jump_dests_uninit(code, size, words)
 }
