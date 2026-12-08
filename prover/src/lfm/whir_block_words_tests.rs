@@ -436,6 +436,82 @@ fn mix_statement_split(
     alone: Option<&str>,
     calls: &[(crate::call_tables::CallTable, usize)],
 ) -> OwnedBlockStatement {
+    let ranges = if runtime_pages > 0 {
+        vec![crate::RuntimePageRange {
+            base: RUNTIME_PAGE_BASE,
+            count: runtime_pages as u64,
+        }]
+    } else {
+        Vec::new()
+    };
+    mix_statement_with_groups(
+        elf_bytes,
+        opts,
+        format,
+        mix,
+        ranges,
+        private_pages,
+        calls,
+        |airs, shapes| {
+            let config = format.chain_config(shapes);
+            let sizes = stark::multilinear_block::block_groups(
+                shapes,
+                config.format.stack,
+                format.group_polys,
+            )
+            .expect("groups");
+            let mut at = 0u32;
+            let mut groups: Vec<Vec<u32>> = sizes
+                .iter()
+                .map(|&size| {
+                    let g = (at..at + size as u32).collect();
+                    at += size as u32;
+                    g
+                })
+                .collect();
+            if let Some(alone) = alone {
+                let refs = airs.air_refs();
+                let of_family = |i: u32| {
+                    let name = refs[i as usize].name();
+                    name.split('[').next().unwrap_or(name) == alone
+                };
+                let mut split = Vec::with_capacity(groups.len());
+                for group in groups {
+                    let mut run: Vec<u32> = Vec::new();
+                    for i in group {
+                        if of_family(i) {
+                            if !run.is_empty() {
+                                split.push(std::mem::take(&mut run));
+                            }
+                            split.push(vec![i]);
+                        } else {
+                            run.push(i);
+                        }
+                    }
+                    if !run.is_empty() {
+                        split.push(run);
+                    }
+                }
+                groups = split;
+            }
+            groups
+        },
+    )
+}
+
+/// Build the fixture's AIRs and heights before choosing groups. The callback groups
+/// the non-LOCAL_BYTES tables, then this helper appends any required local receivers.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::lfm) fn mix_statement_with_groups(
+    elf_bytes: &[u8],
+    opts: &ProofOptions,
+    format: &BlockFormat,
+    mix: Mix<'_>,
+    ranges: Vec<crate::RuntimePageRange>,
+    private_pages: usize,
+    calls: &[(crate::call_tables::CallTable, usize)],
+    group_tables: impl FnOnce(&crate::VmAirs, &[(usize, usize)]) -> Vec<Vec<u32>>,
+) -> OwnedBlockStatement {
     use crate::tables::word_cpu::WORD_TABLES;
     let elf = executor::elf::Elf::load(elf_bytes).expect("load the ELF");
     let count = |family: &str| -> usize {
@@ -470,14 +546,6 @@ fn mix_statement_split(
         ecrec: count("ECREC") + count(crate::tables::ecrec_w::NAME),
     };
     let words: [usize; 7] = WORD_TABLES.map(count);
-    let ranges = if runtime_pages > 0 {
-        vec![crate::RuntimePageRange {
-            base: RUNTIME_PAGE_BASE,
-            count: runtime_pages as u64,
-        }]
-    } else {
-        Vec::new()
-    };
     let page_configs = crate::tables::trace_builder::Traces::page_configs_from_elf_and_runtime(
         &elf,
         &ranges,
@@ -551,44 +619,7 @@ fn mix_statement_split(
         .zip(&rows)
         .map(|(air, &r)| (air.trace_layout().0, r.trailing_zeros() as usize))
         .collect();
-    let config = format.chain_config(&shapes);
-    let sizes =
-        stark::multilinear_block::block_groups(&shapes, config.format.stack, format.group_polys)
-            .expect("groups");
-    let mut at = 0u32;
-    let mut groups: Vec<Vec<u32>> = sizes
-        .iter()
-        .map(|&size| {
-            let g = (at..at + size as u32).collect();
-            at += size as u32;
-            g
-        })
-        .collect();
-    if let Some(alone) = alone {
-        let refs = airs.air_refs();
-        let of_family = |i: u32| {
-            let name = refs[i as usize].name();
-            name.split('[').next().unwrap_or(name) == alone
-        };
-        let mut split = Vec::with_capacity(groups.len());
-        for group in groups {
-            let mut run: Vec<u32> = Vec::new();
-            for i in group {
-                if of_family(i) {
-                    if !run.is_empty() {
-                        split.push(std::mem::take(&mut run));
-                    }
-                    split.push(vec![i]);
-                } else {
-                    run.push(i);
-                }
-            }
-            if !run.is_empty() {
-                split.push(run);
-            }
-        }
-        groups = split;
-    }
+    let mut groups = group_tables(&airs, &shapes);
     // Under local lookups, one LOCAL_BYTES table of 2^16 rows after every
     // other table, closing each group that holds a local sender, in group
     // order (the frame's `check_local_groups`). Under any other format the
