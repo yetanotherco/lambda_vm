@@ -31,7 +31,7 @@ pub struct Tools {
 pub enum Witness {
     /// An `ethrex-replay` cache JSON already on disk.
     Cache(PathBuf),
-    /// Fetched by `ethrex-replay cache block <n> --rpc-url <url>`; the node must
+    /// Fetched by `ethrex-replay block <n> --no-zkvm --rpc-url <url>`; the node must
     /// serve `debug_executionWitness` (reth, ethrex) or `eth_getProof`.
     Rpc { url: String, network: String },
 }
@@ -189,15 +189,17 @@ pub fn run_block(
                 .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
             let number = n.to_string();
             let ran = run_command(
-                Command::new(replay).args([
-                    "cache".as_ref(),
-                    "block".as_ref(),
-                    number.as_ref(),
-                    "--rpc-url".as_ref(),
-                    url.as_ref(),
-                    "--cache-dir".as_ref(),
-                    dir.as_os_str(),
-                ] as [&std::ffi::OsStr; 7]),
+                Command::new(replay)
+                    .env_remove("SLACK_WEBHOOK_URL")
+                    .args([
+                        "block".as_ref(),
+                        number.as_ref(),
+                        "--no-zkvm".as_ref(),
+                        "--rpc-url".as_ref(),
+                        url.as_ref(),
+                        "--cache-dir".as_ref(),
+                        dir.as_os_str(),
+                    ] as [&std::ffi::OsStr; 7]),
                 &at(format!("fetch_{n}.log")),
                 None,
                 Some(url),

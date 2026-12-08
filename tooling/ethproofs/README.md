@@ -13,7 +13,7 @@ cargo build --release --locked --manifest-path tooling/ethproofs/Cargo.toml
 make executor/program_artifacts/rust/ethrex_gp2.elf
 ```
 
-Put `ethrex-replay` on `PATH` or pass its binary path with `--replay`. The RPC endpoint needs to serve `debug_executionWitness`. Set `CUDA_VISIBLE_DEVICES` to select the GPU. The prover uses the first visible CUDA device.
+Put `ethrex-replay` on `PATH` or pass its binary path with `--replay`. The client uses `ethrex-replay block --no-zkvm` to fetch and cache the witness. The RPC endpoint needs to serve `debug_executionWitness`. Set `CUDA_VISIBLE_DEVICES` to select the GPU. The prover uses the first visible CUDA device.
 
 ## Run
 
@@ -29,7 +29,7 @@ The client follows new heads via `--rpc.ws-url` when supplied and polls `eth_blo
 
 The pipeline announces `queued`, fetches the witness and converts it with `gp2-input`, announces `proving`, runs `cli prove --time`, counts cycles with `cli execute --cycles`, and runs `cli verify` before emitting `proved`. `--compression` takes profiles 1 through 4 and defaults to 4. `-t/--prove-timeout` bounds the proving subprocess in seconds and defaults to 600.
 
-Each invocation creates a run directory under `--work-dir` (default `ethproofs-work`). Each block's directory contains the input, proof, stage logs, and `proved_<N>.json` after verification. The payload's `proving_time` is the CLI's measured execution and proving time in milliseconds. The client also logs fetch, conversion, and verification times separately. The `verifier_id` identifies the guest ELF by its BLAKE3 digest and the compression profile.
+Each invocation creates a run directory under `--work-dir` (default `ethproofs-work`). Each block's directory contains the input, proof, stage logs, and `proved_<N>.json` after verification. The payload's `proving_time` is the CLI's measured execution and proving time in milliseconds. The client also logs witness-cache, conversion, and verification times separately. The witness-cache time includes the native replay run by `ethrex-replay`. The `verifier_id` identifies the guest ELF by its BLAKE3 digest and the compression profile.
 
 ## Submit
 
