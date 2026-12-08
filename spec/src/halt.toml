@@ -1,5 +1,7 @@
 name = "HALT"
 
+# Columns and finalization clock: prover/src/tables/halt.rs:18. PC bridge and register requests: prover/src/tables/halt.rs:139, :182.
+
 [[variables.input]]
 name = "timestamp"
 type = "DWordWL"
@@ -14,14 +16,13 @@ desc = "The `next_pc` value the CPU wrote during the instruction HALT was invoke
 desc = "`IS_WORD[timestamp[i]]`"
 iter = ["i", 0, 1]
 
-
 [[constraint_groups]]
 name = "all"
 
 [[constraints.all]]
 kind = "interaction"
 tag = "MEMW"
-input = [1, ["cast", ["*", 2, "i"], "DWordWL"], ["cast", 0, ["BaseField", 8]], ["cast", ["-", ["^", 2, 64], 1], "DWordWL"], 1, 0, 0]
+input = [1, ["arr", ["*", 2, "i"], 0], ["cast", 0, ["BaseField", 8]], ["arr", 4294967295, 0], 1, 0, 0]
 iter = ["i", 1, 9]
 multiplicity = 1
 ref = "halt:c:zeroize_registers_lo"
@@ -29,7 +30,7 @@ ref = "halt:c:zeroize_registers_lo"
 [[constraints.all]]
 kind = "interaction"
 tag = "MEMW"
-input = [1, ["cast", ["*", 2, 10], "DWordWL"], ["cast", 0, ["BaseField", 8]], ["cast", ["-", ["^", 2, 64], 1], "DWordWL"], 1, 0, 0]
+input = [1, ["arr", 20, 0], ["cast", 0, ["BaseField", 8]], ["arr", 4294967295, 0], 1, 0, 0]
 output = ["cast", 0, ["BaseField", 8]]
 multiplicity = 1
 ref = "halt:c:read_zero_exit_code"
@@ -37,26 +38,22 @@ ref = "halt:c:read_zero_exit_code"
 [[constraints.all]]
 kind = "interaction"
 tag = "MEMW"
-input = [1, ["cast", ["*", 2, "i"], "DWordWL"], ["cast", 0, ["BaseField", 8]], ["cast", ["-", ["^", 2, 64], 1], "DWordWL"], 1, 0, 0]
+input = [1, ["arr", ["*", 2, "i"], 0], ["cast", 0, ["BaseField", 8]], ["arr", 4294967295, 0], 1, 0, 0]
 iter = ["i", 11, 31]
 multiplicity = 1
 ref = "halt:c:zeroize_registers_hi"
 
 [[constraints.all]]
 kind = "interaction"
-tag = "memory"
-input = [1, ["arr", ["+", ["*", 2, 255], "i"], 0], ["arr", ["+", ["idx", "timestamp", 0], 1], ["idx", "timestamp", 1]], ["idx", "pc", "i"]]
+tag = "REG"
+input = [255, ["+", ["idx", "timestamp", 0], ["*", 4294967296, ["idx", "timestamp", 1]], 1], "pc"]
 multiplicity = 1
-iter = ["i", 0, 1]
-ref = "halt:c:consume_pc"
 
 [[constraints.all]]
 kind = "interaction"
-tag = "memory"
-input = [1, ["arr", ["+", ["*", 2, 255], "i"], 0], ["arr", ["+", ["idx", "timestamp", 0], 1], ["idx", "timestamp", 1]], ["idx", ["arr", 1, 0], "i"]]
+tag = "REG"
+input = [255, ["+", ["idx", "timestamp", 0], ["*", 4294967296, ["idx", "timestamp", 1]], 1], ["arr", 1, 0]]
 multiplicity = -1
-iter = ["i", 0, 1]
-ref = "halt:c:emit_pc"
 
 [[constraint_groups]]
 name = "lookup"
@@ -64,6 +61,6 @@ name = "lookup"
 [[constraints.lookup]]
 kind = "interaction"
 tag = "ECALL"
-input = ["timestamp", ["cast", 93, "DWordWL"]]
+input = ["timestamp", ["arr", 93, 0]]
 multiplicity = ["-", 1]
 ref = "halt:c:lookup"

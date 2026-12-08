@@ -1,38 +1,25 @@
-#import "/book.typ": book-page, rj
+#import "/book.typ": book-page
 #import "/src.typ": load_config, load_chip
-#import "/chip.typ": (
-  render_chip_assumptions,
-  render_chip_variable_table,
-  total_nr_variables,
-  total_nr_instantiated_columns,
-  compute_nr_interactions,
-  render_constraint_table,
-  render_chip_padding_table,
-)
+#import "/chip.typ": render_chip_variable_table, render_constraint_table
 
+#show: book-page("bytewise.typ")
 #let config = load_config()
 #let chip = load_chip("src/bytewise.toml", config)
 
-#show: book-page(chip.name)
-#let bytewise = raw(chip.name)
+BYTEWISE unpacks both operands and the result into eight little-endian bytes.
+Each lane sends a BYTE_ALU lookup with the same operation selector. The ALU
+receiver packs each group of eight into a pair of 32-bit words. Identical
+operations may share a row. A tenth lookup, ARE_BYTES on the count and zero,
+runs at weight one even on padding.
+`prover/src/tables/bytewise.rs:30`, `prover/src/tables/bytewise.rs:106`,
+`prover/src/tables/bytewise.rs:153`, `prover/src/tables/types.rs:623`.
 
-The #bytewise chip is an ALU chip that decomposes the input `DWordWL` values into bytes and
-performs a `BITWISE` operation pairwise (AND, OR, XOR).
-The `BITWISE` lookup inherently performs a range check, so no further constraints are necessary.
-
-= Variables
-#let nr_variables = total_nr_variables(chip)
-#let nr_columns = total_nr_instantiated_columns(chip, config)
-#let nr_interactions = compute_nr_interactions(chip)
-
-The #bytewise chip is comprised of #nr_variables variables that are expressed using #nr_columns columns and leverages #nr_interactions interaction(s):
 #render_chip_variable_table(chip, config)
 
-= Constraints
+= Lookup relations
 
-#render_constraint_table(chip, config)
+The eight byte results and their range checks come from the fixed byte table.
+There are no row arithmetic equations.
+`prover/src/tables/bytewise.rs:153`, `prover/src/tables/bitwise.rs:1089`, `prover/src/table_airs.rs:315`.
 
-= Padding
-
-The chip can be padded with the following values:
-#render_chip_padding_table(chip, config)
+#render_constraint_table(chip, config, groups: ("all", ))

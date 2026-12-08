@@ -1,5 +1,6 @@
 name = "LT"
 
+# Layout and bounded counts: prover/src/tables/lt.rs:43, :184. Lookups: prover/src/tables/lt.rs:243. Carries and comparison: prover/src/tables/lt.rs:400, :443.
 
 # Input
 
@@ -84,7 +85,7 @@ def = ["idx", "carry", 1]
 
 [[variables.multiplicity]]
 name = "μ"
-type = "Bit"
+type = "Byte"
 desc = ""
 pad = 0
 
@@ -127,6 +128,12 @@ tag = "IS_BIT"
 input = ["invert"]
 ref = "lt:c:range_invert"
 
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = ["μ", 0]
+multiplicity = 1
+
 [[constraint_groups]]
 name = "defs"
 desc = "Enforce that variables have been correctly computed"
@@ -159,7 +166,6 @@ kind = "arith"
 constraint = "$#`res` = #`lt` xor #`invert`$"
 poly = ["-", ["+", "res", ["*", 2, "lt", "invert"]], "lt", "invert"]
 
-
 [[constraint_groups]]
 name = "sub"
 desc = "Constrain the subtraction"
@@ -177,7 +183,6 @@ input = [["idx", "lhs_sub_rhs", "i"]]
 iter = ["i", 0, 3]
 multiplicity = "μ"
 ref = "lt:c:lhs_sub_rhs_range"
-
 
 [[constraint_groups]]
 name = "output"

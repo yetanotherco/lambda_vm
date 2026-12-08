@@ -1,41 +1,27 @@
-#import "/book.typ": book-page, rj
+#import "/book.typ": book-page
 #import "/src.typ": load_config, load_chip
-#import "/chip.typ": (
-  render_chip_assumptions,
-  render_chip_variable_table,
-  total_nr_variables,
-  total_nr_instantiated_columns,
-  compute_nr_interactions,
-  render_constraint_table,
-  render_chip_padding_table,
-)
+#import "/chip.typ": render_chip_variable_table, render_constraint_table
 
+#show: book-page("eq.typ")
 #let config = load_config()
 #let chip = load_chip("src/eq.toml", config)
 
-#show: book-page(chip.name)
-#let eq = raw(chip.name)
+EQ receives two 64-bit operands and returns equality, optionally inverted,
+as a low-word bit with high word zero. Each operation gets its own row with
+unit weight. The fifth arithmetic constraint makes the multiplicity a bit.
+Padding has weight zero.
+`prover/src/tables/eq.rs:38`, `prover/src/tables/eq.rs:117`,
+`prover/src/tables/eq.rs:163`, `prover/src/tables/eq.rs:257`.
 
-The #eq chip is an ALU chip that compares two values and outputs a bit indicating whether they are equal or not.
-It optionally inverts the result if the `invert` flag is set.
-
-= Variables
-#let nr_variables = total_nr_variables(chip)
-#let nr_columns = total_nr_instantiated_columns(chip, config)
-#let nr_interactions = compute_nr_interactions(chip)
-
-The #eq chip is comprised of #nr_variables variables that are expressed using #nr_columns columns and leverages #nr_interactions interaction(s):
 #render_chip_variable_table(chip, config)
 
-= Assumptions
+= Equality
 
-#render_chip_assumptions(chip, config)
+For canonical operand words, subtract the second operand from the first with two carry checks. Four
+checked halfwords represent the difference. Their sum fits in 20 bits and
+vanishes exactly when the operands agree. ZERO supplies the equality bit
+and the final equation applies the optional inversion.
+`prover/src/tables/eq.rs:163`, `prover/src/tables/eq.rs:248`,
+`prover/src/constraints/templates.rs:323`.
 
-= Constraints
-
-#render_constraint_table(chip, config)
-
-= Padding
-
-The chip can be padded with the following values:
-#render_chip_padding_table(chip, config)
+#render_constraint_table(chip, config, groups: ("all", ))

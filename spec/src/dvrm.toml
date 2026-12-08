@@ -1,5 +1,8 @@
 name = "DVRM"
 
+# Layout and split counts: prover/src/tables/dvrm.rs:26, :257. Range, sign and ALU lookups: prover/src/tables/dvrm.rs:368, :518.
+# Negation, overflow and zero tests: prover/src/tables/dvrm.rs:620, :818. Carry chain and row equations: prover/src/tables/dvrm.rs:1022, :1065.
+
 # Input
 
 [[variables.input]]
@@ -41,7 +44,7 @@ pad = 0
 name = "div_by_zero"
 type = "Bit"
 desc = "Whether $#`d`=0$."
-pad = 1
+pad = 0
 
 [[variables.auxiliary]]
 name = "overflow"
@@ -171,13 +174,13 @@ def = ["+", "μ_q", "μ_r"]
 
 [[variables.multiplicity]]
 name = "μ_q"
-type = "BaseField"
+type = "Byte"
 desc = ""
 pad = 0
 
 [[variables.multiplicity]]
 name = "μ_r"
-type = "BaseField"
+type = "Byte"
 desc = ""
 pad = 0
 
@@ -208,6 +211,12 @@ kind = "template"
 tag = "IS_BIT"
 input = ["signed"]
 ref = "lt:c:range_signed"
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = ["μ_q", "μ_r"]
+multiplicity = 1
 
 [[constraint_groups]]
 name = "sign_equality"
@@ -334,7 +343,6 @@ input = [["idx", "q", "i"]]
 iter = ["i", 0, 3]
 multiplicity = "μ_sum"
 ref = "dvrm:c:q_range"
-
 
 [[constraint_groups]]
 name = "defs"

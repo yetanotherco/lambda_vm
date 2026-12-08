@@ -1,0 +1,51 @@
+name = "PAGE_W"
+
+# prover/src/tables/page_w.rs:36, :439, :638, :672, :723
+
+[[variables.constant]]
+name = "base"
+type = "DWordWL"
+desc = "Page or run base supplied by the verifier."
+
+[[variables.input]]
+name = "offset"
+type = "Word"
+desc = "Word index across the table."
+precomputed = true
+
+[[variables.input]]
+name = "init"
+type = "DWordHL"
+desc = "Four initial halfwords."
+precomputed = true
+
+[[variables.auxiliary]]
+name = "final_word"
+type = "DWordWL"
+desc = "Last word at this key."
+
+[[variables.auxiliary]]
+name = "T"
+type = "BaseField"
+desc = "Timestamp of the final token."
+
+[[variables.virtual]]
+name = "key"
+type = "DWordWL"
+desc = "Word address."
+def = ["arr", ["+", ["idx", "base", 0], ["*", 8, "offset"]], ["idx", "base", 1]]
+
+[[constraint_groups]]
+name = "lookups"
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "MEM_WORD"
+input = ["key", 0, ["cast", "init", "DWordWL"]]
+multiplicity = -1
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "MEM_WORD"
+input = ["key", "T", "final_word"]
+multiplicity = 1

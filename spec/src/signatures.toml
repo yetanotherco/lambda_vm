@@ -5,7 +5,7 @@ kind = "template"
 input = ["BaseField"]
 cond = "BaseField"
 
-# IS_BYTE<X, μ>
+# cond => IS_BYTE<X>
 [[signatures]]
 tag = "IS_BYTE"
 kind = "template"
@@ -43,149 +43,241 @@ kind = "template"
 input = ["Half", "Bit"]
 output = "Bit"
 
-# DECODE[pc, imm, packed_decode]
+# X, Y — prover/src/tables/bitwise.rs:1011
 [[signatures]]
-tag = "DECODE"
+tag = "ARE_BYTES"
 kind = "interaction"
-input = ["DWordWL", "DWordWL", "BaseField"]
+input = ["Byte", "Byte"]
 
-# CPU32[half_instruction_length; timestamp, pc]
+# X — prover/src/tables/bitwise.rs:1026
 [[signatures]]
-tag = "CPU32"
+tag = "IS_HALF"
 kind = "interaction"
-input = ["DWordWL", "DWordWL"]
-output = "Byte"
+input = ["Half"]
 
-# ALU[out; in1, in2, flags]
+# X — prover/src/tables/bitwise.rs:1041
 [[signatures]]
-tag = "ALU"
+tag = "IS_B20"
 kind = "interaction"
-input = ["DWordWL", "DWordWL", "Byte"]
-output = "DWordWL"
+input = ["B20"]
 
-# MEMOP[out; timestamp, address, value, flags]
-[[signatures]]
-tag = "MEMOP"
-kind = "interaction"
-input = ["DWordWL", "DWordWL", "DWordWL", "Byte"]
-output = "DWordWL"
-
-# BRANCH[next_pc; pc, offset, register, JALR]
-[[signatures]]
-tag = "BRANCH"
-kind = "interaction"
-input = ["DWordWL", "DWordWL", "DWordWL", "Bit"]
-output = "DWordWL"
-
-# MEMW[old; is_register, base_address, value, timestamp, write2, write4, write8]
-[[signatures]]
-tag = "MEMW"
-kind = "interaction"
-input = ["Bit", "DWordWL", ["BaseField", 8], "DWordWL", "Bit", "Bit", "Bit"]
-output = ["BaseField", 8]
-
-# MEMW[is_register, base_address, value, timestamp, write2, write4, write8]
-[[signatures]]
-tag = "MEMW"
-kind = "interaction"
-input = ["Bit", "DWordWL", ["BaseField", 8], "DWordWL", "Bit", "Bit", "Bit"]
-
-# LOAD[res; base_address, timestamp, flags]
-[[signatures]]
-tag = "LOAD"
-kind = "interaction"
-input = ["DWordWL", "DWordWL", "Byte"]
-output = "DWordWL"
-
-# ECALL[timestamp, syscallnr]
-[[signatures]]
-tag = "ECALL"
-kind = "interaction"
-input = ["DWordWL", "DWordWL"]
-
-# CNB[timestamp, index, address, count]
-[[signatures]]
-tag = "CNB"
-kind = "interaction"
-input = ["DWordWL", "BaseField", "DWordWL", "DWordWL"]
-
-# COMMIT[index, value]
-[[signatures]]
-tag = "COMMIT"
-kind = "interaction"
-input = ["BaseField", "Byte"]
-
-# BYTE_ALU[res; selector, X, Y]
-[[signatures]]
-tag = "BYTE_ALU"
-kind = "interaction"
-input = ["Byte", "Byte", "Byte"]
-output = "Byte"
-
-# MSB8[msb; X]
+# X, top bit — prover/src/tables/bitwise.rs:945
 [[signatures]]
 tag = "MSB8"
 kind = "interaction"
 input = ["Byte"]
 output = "Bit"
 
-# MSB16[msb; X]
+# X, top bit — prover/src/tables/bitwise.rs:963
 [[signatures]]
 tag = "MSB16"
 kind = "interaction"
 input = ["Half"]
 output = "Bit"
 
-# ZERO[is_zero; X]
+# X, is_zero — prover/src/tables/bitwise.rs:985
 [[signatures]]
 tag = "ZERO"
 kind = "interaction"
 input = ["B20"]
 output = "Bit"
 
-# ARE_BYTES[X, Y]
-[[signatures]]
-tag = "ARE_BYTES"
-kind = "interaction"
-input = ["Byte", "Byte"]
-
-# IS_HALF[X]
-[[signatures]]
-tag = "IS_HALF"
-kind = "interaction"
-input = ["Half"]
-
-# IS_B20[X]
-[[signatures]]
-tag = "IS_B20"
-kind = "interaction"
-input = ["B20"]
-
-# HWSL[res; X, shift]
+# X, shift, shifted, carry — prover/src/tables/bitwise.rs:1060
 [[signatures]]
 tag = "HWSL"
 kind = "interaction"
 input = ["Half", "B4"]
 output = ["Half", 2]
 
-# The actual memory tokens, see MEMW and PAGE
+# old[8], 1, address, value[8], timestamp, 1, 0, 0 — prover/src/tables/register_residual.rs:84
 [[signatures]]
-tag = "memory"
+tag = "MEMW"
 kind = "interaction"
-input = ["Bit", "DWordWL", "DWordWL", "BaseField"]
+input = ["Bit", "DWordWL", ["BaseField", 8], "DWordWL", "Bit", "Bit", "Bit"]
+output = ["BaseField", 8]
 
-# SHA256 things
+# 1, address, value[8], timestamp, 1, 0, 0 — prover/src/tables/register_residual.rs:84
+[[signatures]]
+tag = "MEMW"
+kind = "interaction"
+input = ["Bit", "DWordWL", ["BaseField", 8], "DWordWL", "Bit", "Bit", "Bit"]
+
+# next_pc, pc, offset, register, JALR — prover/src/tables/branch.rs:311
+[[signatures]]
+tag = "BRANCH"
+kind = "interaction"
+input = ["DWordWL", "DWordWL", "DWordWL", "Bit"]
+output = "DWordWL"
+
+# pc, imm, packed_decode — prover/src/tables/decode.rs:381
+[[signatures]]
+tag = "DECODE"
+kind = "interaction"
+input = ["DWordWL", "DWordWL", "BaseField"]
+
+# timestamp, syscall — prover/src/tables/cpu.rs:1277
+[[signatures]]
+tag = "ECALL"
+kind = "interaction"
+input = ["DWordWL", "DWordWL"]
+
+# index, byte — prover/src/tables/copy_w.rs:1070
+[[signatures]]
+tag = "COMMIT"
+kind = "interaction"
+input = ["BaseField", "Byte"]
+
+# T, block index, round, state (x, y, byte) — prover/src/tables/keccak_w.rs:563
+[[signatures]]
+tag = "KECCAK"
+kind = "interaction"
+input = ["DWordWL", "BaseField", [[["Byte", 8], 5], 5]]
+
+# round, constant bytes — prover/src/tables/keccak_rc.rs:135
+[[signatures]]
+tag = "KECCAK_RC"
+kind = "interaction"
+input = ["BaseField"]
+output = ["Byte", 8]
+
+# op, X, Y, result — prover/src/tables/bitwise.rs:1090
+[[signatures]]
+tag = "BYTE_ALU"
+kind = "interaction"
+input = ["Byte", "Byte", "Byte"]
+output = "Byte"
+
+# in1, in2, flags, result — prover/src/tables/cpu.rs:1123
+[[signatures]]
+tag = "ALU"
+kind = "interaction"
+input = ["DWordWL", "DWordWL", "Byte"]
+output = "DWordWL"
+
+# T, 0, address, value, flags, result — prover/src/tables/word_cpu.rs:92
+[[signatures]]
+tag = "MEMOP"
+kind = "interaction"
+input = ["DWordWL", "DWordWL", "DWordWL", "Byte"]
+output = "DWordWL"
+
+# T, 0, pc, half instruction length — prover/src/tables/cpu.rs:1147
+[[signatures]]
+tag = "CPU32"
+kind = "interaction"
+input = ["DWordWL", "DWordWL"]
+output = "Byte"
+
+# 0, timestamp, accumulator x/y, generator x/y, round, op — prover/src/tables/ecdas.rs:371
+[[signatures]]
+tag = "ECDAS"
+kind = "interaction"
+input = ["Bit", "DWordWL", ["Byte", 32], ["Byte", 32], ["Byte", 32], ["Byte", 32], "BaseField", "Bit"]
+
+# timestamp, round — prover/src/tables/ecdas.rs:1426
+[[signatures]]
+tag = "BIT"
+kind = "interaction"
+input = ["DWordWL", "Byte"]
+
+# T, block index, remaining count, source, output, state, offset, carried source bytes — prover/src/tables/keccak_w.rs:523
+[[signatures]]
+tag = "KECCAK_SPONGE"
+kind = "interaction"
+input = ["DWordWL", "BaseField", "DWordWL", "DWordWL", ["Byte", 200], "Byte", ["Byte", 8]]
+
+# register, timestamp, value — prover/src/tables/register.rs:279
+[[signatures]]
+tag = "REG"
+kind = "interaction"
+input = ["Byte", "BaseField", "DWordWL"]
+
+# address, timestamp, word — prover/src/tables/word_memory.rs:55
+[[signatures]]
+tag = "MEM_WORD"
+kind = "interaction"
+input = ["DWordWL", "BaseField", "DWordWL"]
+
+# 1, address, timestamp, new — prover/src/tables/word_memory.rs:67
+[[signatures]]
+tag = "MEM_WORD_MSG"
+kind = "interaction"
+input = ["Bit", "DWordWL", "BaseField", "DWordWL"]
+
+# 0, address, timestamp, old, new — prover/src/tables/word_memory.rs:86
+[[signatures]]
+tag = "MEM_WORD_MSG"
+kind = "interaction"
+input = ["Bit", "DWordWL", "BaseField", "DWordWL", "DWordWL"]
+
+# T, destination, source, remaining count, is_set, is_write, shift, carried bytes — prover/src/tables/copy_w.rs:879
+[[signatures]]
+tag = "COPY_WORD_NEXT"
+kind = "interaction"
+input = ["BaseField", "DWordWL", "DWordWL", "Word", "Bit", "Bit", "Byte", ["Byte", 8]]
+
+# X, Y — prover/src/tables/local_bytes.rs:54
+[[signatures]]
+tag = "LOCAL_ARE_BYTES"
+kind = "interaction"
+input = ["Byte", "Byte"]
+
+# op, X, Y, result — prover/src/tables/local_bytes.rs:62
+[[signatures]]
+tag = "LOCAL_BYTE_ALU"
+kind = "interaction"
+input = ["Byte", "Byte", "Byte"]
+output = "Byte"
+
+# timestamp, round, a through h — prover/src/tables/sha256_round.rs:155
+[[signatures]]
+tag = "SHA_ROUND"
+kind = "interaction"
+input = ["DWordWL", "BaseField", ["Word", 8]]
+
+# timestamp, index, schedule word — prover/src/tables/sha256_round.rs:142
+[[signatures]]
+tag = "SHA256_M"
+kind = "interaction"
+input = ["DWordWL", "BaseField"]
+output = "Word"
+
+# index, constant word — prover/src/tables/sha256_k.rs:46
 [[signatures]]
 tag = "SHA256_K"
 kind = "interaction"
 input = ["BaseField"]
 output = "Word"
 
+# curve, timestamp, accumulator x/y, base x/y, round, op — prover/src/tables/bn254.rs:784
 [[signatures]]
-tag = "SHA256_M"
+tag = "BN_CHAIN"
 kind = "interaction"
-input = ["DWordWL", "BaseField"]
-output = "Word"
+input = ["BaseField", "DWordWL", ["Half", 16], ["Half", 16], ["Half", 16], ["Half", 16], "BaseField", "Bit"]
+
+# curve, timestamp, bit index — prover/src/tables/bn254.rs:803
+[[signatures]]
+tag = "BN_BIT"
+kind = "interaction"
+input = ["BaseField", "DWordWL", "Byte"]
+
+# T, source, destination, remaining bytes less one, state — prover/src/tables/jumpdest.rs:405
+[[signatures]]
+tag = "JUMPDEST_NEXT"
+kind = "interaction"
+input = ["BaseField", "DWordWL", "DWordWL", "BaseField", "Byte"]
+
+# state, byte, next state, hit — prover/src/tables/jumpdest.rs:480
+[[signatures]]
+tag = "JUMPDEST_STEP"
+kind = "interaction"
+input = ["Byte", "Byte", "Byte", "Bit"]
+
+# Shapes used by the earlier copy and hash chapters.
+[[signatures]]
+tag = "CNB"
+kind = "interaction"
+input = ["DWordWL", "BaseField", "DWordWL", "DWordWL"]
 
 [[signatures]]
 tag = "SHA256ROUND"
@@ -198,21 +290,6 @@ kind = "interaction"
 input = ["Word", "Byte", "Byte", "Byte", "Bit"]
 output = "Word"
 
-# Keccak communication between rounds
-[[signatures]]
-tag = "KECCAK"
-kind = "interaction"
-input = ["DWordWL", "BaseField", [[["Byte", 8], 5], 5]]
-
-# Keccak round constants
-[[signatures]]
-tag = "KECCAK_RC"
-kind = "interaction"
-input = ["BaseField"]
-output = ["Byte", 8]
-
-# Keccak-256 of a buffer: KECCAK's sponge-mode chain from one block to the next
-# KECCAK_SPONGE[key, count, src, out, state]
 [[signatures]]
 tag = "KECCAK_SPONGE"
 kind = "interaction"

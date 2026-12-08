@@ -1,5 +1,7 @@
 name = "EQ"
 
+# Layout and padding: prover/src/tables/eq.rs:38, :117. Lookups and row equations: prover/src/tables/eq.rs:163, :257.
+
 [[variables.input]]
 name = "a"
 type = "DWordWL"
@@ -38,7 +40,7 @@ pad = 0
 
 [[variables.multiplicity]]
 name = "μ"
-type = "BaseField"
+type = "Bit"
 desc = ""
 pad = 0
 
@@ -50,7 +52,6 @@ iter = ["i", 0, 1]
 [[assumptions]]
 desc = "`IS_WORD[b[i]]`"
 iter = ["i", 0, 1]
-
 
 [[constraint_groups]]
 name = "all"
@@ -91,3 +92,8 @@ tag = "ALU"
 input = ["a", "b", ["+", ["opsel", "EQ"], ["*", 64, "invert"]]]
 output = ["arr", "res", 0]
 multiplicity = ["-", "μ"]
+
+[[constraints.all]]
+kind = "template"
+tag = "IS_BIT"
+input = ["μ"]

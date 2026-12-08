@@ -1,0 +1,59 @@
+name = "REGISTER"
+
+# prover/src/tables/register.rs:182, :220, :244, :279
+# prover/src/tables/cpu.rs:77
+
+[[variables.input]]
+name = "reg"
+type = "Byte"
+desc = "Register number."
+precomputed = true
+
+[[variables.input]]
+name = "init"
+type = "DWordWL"
+desc = "Initial value."
+precomputed = true
+
+[[variables.input]]
+name = "fini"
+type = "DWordWL"
+desc = "Final value."
+precomputed = true
+
+[[variables.input]]
+name = "is_pc"
+type = "Bit"
+desc = "One on the PC row."
+precomputed = true
+
+[[variables.auxiliary]]
+name = "T"
+type = "BaseField"
+desc = "Final register timestamp."
+
+[[variables.constant]]
+name = "final_pc_ts"
+type = "Word"
+desc = "Final PC timestamp fixed by the total CPU height."
+
+[[constraint_groups]]
+name = "lookups"
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "REG"
+input = ["reg", 1, "init"]
+multiplicity = -1
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "REG"
+input = ["reg", "final_pc_ts", "fini"]
+multiplicity = "is_pc"
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "REG"
+input = ["reg", "T", "fini"]
+multiplicity = ["-", 1, "is_pc"]

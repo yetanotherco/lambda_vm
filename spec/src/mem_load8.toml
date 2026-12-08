@@ -1,0 +1,75 @@
+name = "MEM_LOAD8"
+
+# prover/src/tables/mem_load8.rs:17
+# prover/src/tables/mem_load8.rs:162
+# prover/src/tables/mem_load8.rs:193
+# prover/src/tables/word_cpu.rs:92, :131, :162, :248, :265, :280
+# prover/src/tables/word_memory.rs:140, :197, :210
+
+[[variables.input]]
+name = "address"
+type = "DWordWL"
+desc = "Byte address, low word first."
+
+[[variables.input]]
+name = "T"
+type = "BaseField"
+desc = "Access timestamp."
+
+[[variables.output]]
+name = "word"
+type = "DWordWL"
+desc = "Word read."
+
+[[variables.auxiliary]]
+name = "step"
+type = "WordHL"
+desc = "Low and high halfwords of the timestamp difference less one."
+
+[[variables.multiplicity]]
+name = "μ"
+type = "Bit"
+desc = "One on an access row."
+
+[[variables.virtual]]
+name = "prev_step"
+type = "BaseField"
+desc = "Timestamp carried by the old word."
+def = ["-", "T", 1, ["idx", "step", 0], ["*", 65536, ["idx", "step", 1]]]
+
+[[constraint_groups]]
+name = "equations"
+
+[[constraints.equations]]
+kind = "template"
+tag = "IS_BIT"
+input = ["μ"]
+
+[[constraint_groups]]
+name = "lookups"
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "step", "i"]]
+multiplicity = "μ"
+iter = ["i", 0, 1]
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "MEM_WORD"
+input = ["address", "prev_step", "word"]
+multiplicity = "μ"
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "MEM_WORD"
+input = ["address", "T", "word"]
+multiplicity = ["-", "μ"]
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "MEMOP"
+input = [["arr", "T", 0], "address", ["arr", 0, 0], 16]
+output = "word"
+multiplicity = ["-", "μ"]

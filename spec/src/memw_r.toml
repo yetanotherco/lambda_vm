@@ -1,0 +1,125 @@
+name = "MEMW_R"
+
+# prover/src/tables/register_residual.rs:18, :49, :70, :143
+
+[[variables.auxiliary]]
+name = "reg"
+type = "Byte"
+desc = "Register number."
+
+[[variables.auxiliary]]
+name = "timestamp"
+type = "DWordWL"
+desc = "Timestamp words in the register request."
+
+[[variables.auxiliary]]
+name = "value"
+type = "DWordWL"
+desc = "New register value."
+
+[[variables.auxiliary]]
+name = "old"
+type = "DWordWL"
+desc = "Previous register value."
+
+[[variables.auxiliary]]
+name = "step"
+type = "WordHL"
+desc = "Low and high halfwords of the timestamp difference less one."
+
+[[variables.multiplicity]]
+name = "read"
+type = "Bit"
+desc = "Selects the read relation."
+
+[[variables.multiplicity]]
+name = "write"
+type = "Bit"
+desc = "Selects the write relation."
+
+[[variables.multiplicity]]
+name = "keep"
+type = "Bit"
+desc = "Selects the keep relation."
+
+[[variables.virtual]]
+name = "μ"
+type = "Bit"
+desc = "One on a register access or keep-alive."
+def = ["+", "read", "write", "keep"]
+
+[[variables.virtual]]
+name = "T"
+type = "BaseField"
+desc = "Timestamp in the register token."
+def = ["+", ["idx", "timestamp", 0], ["*", 4294967296, ["idx", "timestamp", 1]]]
+
+[[variables.virtual]]
+name = "prev"
+type = "BaseField"
+desc = "Timestamp of the consumed token."
+def = ["-", "T", 1, ["idx", "step", 0], ["*", 65536, ["idx", "step", 1]]]
+
+[[constraint_groups]]
+name = "equations"
+
+[[constraints.equations]]
+kind = "template"
+tag = "IS_BIT"
+input = ["read"]
+
+[[constraints.equations]]
+kind = "template"
+tag = "IS_BIT"
+input = ["write"]
+
+[[constraints.equations]]
+kind = "template"
+tag = "IS_BIT"
+input = ["keep"]
+
+[[constraints.equations]]
+kind = "template"
+tag = "IS_BIT"
+input = ["μ"]
+
+[[constraints.equations]]
+kind = "arith"
+constraint = "`keep preserves each register word`"
+poly = ["*", "keep", ["-", ["idx", "old", "i"], ["idx", "value", "i"]]]
+iter = ["i", 0, 1]
+
+[[constraint_groups]]
+name = "lookups"
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "REG"
+input = ["reg", "prev", "old"]
+multiplicity = "μ"
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "REG"
+input = ["reg", "T", "value"]
+multiplicity = ["-", "μ"]
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "step", "i"]]
+multiplicity = "μ"
+iter = ["i", 0, 1]
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "MEMW"
+input = [1, ["arr", ["*", 2, "reg"], 0], ["arr", ["idx", "value", 0], ["idx", "value", 1], 0, 0, 0, 0, 0, 0], "timestamp", 1, 0, 0]
+multiplicity = ["-", "write"]
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "MEMW"
+input = [1, ["arr", ["*", 2, "reg"], 0], ["arr", ["idx", "value", 0], ["idx", "value", 1], 0, 0, 0, 0, 0, 0], "timestamp", 1, 0, 0]
+output = ["arr", ["idx", "old", 0], ["idx", "old", 1], 0, 0, 0, 0, 0, 0]
+multiplicity = ["-", "read"]
