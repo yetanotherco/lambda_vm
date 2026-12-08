@@ -515,7 +515,7 @@ fn the_folded_groups_are_consumes_on_real_blocks() {
         for s in &seats {
             ends.push(ends.last().copied().unwrap_or(0) + s.len());
         }
-        let (_, mut at) = plan.emit_front_alone(of).expect("the front");
+        let (front, mut at) = plan.emit_front_alone(of).expect("the front");
         let groups = plan.parts_of(of).expect("the parts").0.to_vec();
         for (i, &g) in groups.iter().enumerate() {
             let k = i + 1;
@@ -529,6 +529,7 @@ fn the_folded_groups_are_consumes_on_real_blocks() {
                 .emit_part_alone(
                     of,
                     PartAlone::Group(g),
+                    &front,
                     first,
                     pieces.starts[k].cap_tables,
                     &taken[..ends[k]],
@@ -579,6 +580,7 @@ fn the_folded_groups_are_consumes_on_real_blocks() {
                 .emit_part_alone(
                     of,
                     PartAlone::Group(g),
+                    &front,
                     first,
                     pieces.starts[k].cap_tables,
                     &taken[..ends[k]],
@@ -609,6 +611,211 @@ fn the_folded_groups_are_consumes_on_real_blocks() {
     }
     println!("FOLD ORACLE: {groups_checked} groups equal in all");
     assert!(groups_checked > 0, "some group was checked");
+}
+
+/// ★ The folder's own matrix checks, each by a mutant on a real piece of the
+/// fixture or a hand-built one:
+/// - S1, check 9 on the emitted rows: a multiplicity cell non-zero as
+///   emitted is refused by the range check at bound zero, both on a written
+///   output's cell (one unit, in bound, which consume's check 9 alone admits:
+///   the counts are folded at the slots, not read off the rows) and on an
+///   unused bit's cell;
+/// - N1, the cap tables counted from the matrix: a cap table whose second
+///   row opens another table (index 0, the next tag) is refused, the rows
+///   no longer one table per instruction;
+/// - N2, an instruction that writes and takes no row (an empty cap table)
+///   is refused.
+#[test]
+fn the_folders_matrix_checks_refuse_their_mutants() {
+    use super::pieces::{FOLD_CHUNK, PartFolder, consume_streamed};
+    let f = fixture();
+    let points = points_for(&f.num_vars, &f.counts, 51);
+    let frame = f.frame(&points);
+    let k = 1usize;
+    let piece = &f.pieces[k];
+    let fold = |piece: &SealedPiece, fault: Option<RowFault>| {
+        let run = || {
+            consume_streamed(
+                piece.clone(),
+                &f.starts[k],
+                &frame,
+                &f.parts.declared[k],
+                &[],
+            )
+        };
+        match fault {
+            Some(fault) => super::pieces::row_faults::with(fault, run),
+            None => run(),
+        }
+    };
+    fold(piece, None).expect("the honest piece");
+    // S1: a written output's multiplicity cell, one unit.
+    let xalu = RowFault {
+        first_addr: piece.first_addr,
+        chip: chip::XALU,
+        row: 0,
+        col: super::layout::xalu::MULT,
+        value: 1,
+    };
+    let by_consume = super::pieces::row_faults::with(xalu, || {
+        consume(
+            piece.clone(),
+            &f.starts[k],
+            &frame,
+            &f.parts.declared[k],
+            &[],
+        )
+    });
+    println!(
+        "S1 XALU multiplicity one unit: consume {}",
+        by_consume
+            .as_ref()
+            .err()
+            .map_or("ADMITTED".to_string(), Refusal::text)
+    );
+    let refused = fold(piece, Some(xalu)).expect_err("a non-zero multiplicity cell on emit");
+    println!("S1 XALU multiplicity one unit: folder {}", refused.text());
+    assert!(
+        matches!(
+            refused,
+            Refusal::Admission(LfmViolation::MultOutOfRange { bound: 0, .. })
+        ),
+        "{}",
+        refused.text()
+    );
+    // S1: an unused bit's multiplicity cell.
+    let (row, bits) = piece
+        .instrs
+        .iter()
+        .filter(|i| matches!(i, Instr::BitDec { .. }))
+        .enumerate()
+        .find_map(|(row, i)| match i {
+            Instr::BitDec { bits, .. } if bits.len() < super::layout::bitdec::NUM_BITS => {
+                Some((row, bits.len()))
+            }
+            _ => None,
+        })
+        .expect("a bit decomposition with an unused bit");
+    let unused = RowFault {
+        first_addr: piece.first_addr,
+        chip: chip::BITDEC,
+        row,
+        col: super::layout::bitdec::bit_mult(bits),
+        value: 1,
+    };
+    let refused = fold(piece, Some(unused)).expect_err("an unused bit's multiplicity on emit");
+    println!("S1 unused bit multiplicity: folder {}", refused.text());
+    assert!(
+        matches!(
+            refused,
+            Refusal::Admission(LfmViolation::MultOutOfRange { bound: 0, .. })
+        ),
+        "{}",
+        refused.text()
+    );
+
+    // A hand-built part with two cap tables, checked alone.
+    let mut b = lean_builder();
+    let (fr, w, bit, front_end) = hand_front(&mut b);
+    drop(b.seal());
+    hand_part(&mut b, (fr, w, bit));
+    // A lean compression: cap rows stand beside lean tables only.
+    one_compression(&mut b);
+    let part = b.seal();
+    // The part's rows after its select pass, as the frame counts them.
+    let mut passed = part.instrs.clone();
+    super::builder::one_output_selects(&mut passed, |a| {
+        a.0.checked_sub(part.first_addr)
+            .and_then(|j| part.reads.get(j as usize))
+            .is_none_or(|&n| n == 0)
+    });
+    let mut rows = [0usize; NUM_CHIPS];
+    for i in &passed {
+        let (c, n) = chip_rows_of(i);
+        rows[c] += n;
+    }
+    let hand_rows = ProgramRows {
+        greedy_lean_tail: false,
+        real: rows,
+        width: super::compiler::emit_rows(&[], 0)
+            .into_array()
+            .map(|b| b.width),
+    };
+    let (tables, _, _) = table_rows(&hand_rows, wlfm_chunk_log());
+    let counts: Vec<usize> = tables.iter().map(|t| t.width).collect();
+    let num_vars: Vec<u8> = tables
+        .iter()
+        .map(|t| t.padded.trailing_zeros() as u8)
+        .collect();
+    let hand_points = points_for(&num_vars, &counts, 52);
+    let hand_frame =
+        LevelFrame::new(tables, &counts, &hand_points, rows, true).expect("the hand frame");
+    let start = PieceStart::default();
+    let hand = |part: &SealedPiece, fault: Option<RowFault>, every: usize| {
+        let run = || {
+            let mut folder =
+                PartFolder::new(&hand_frame, start, part.first_addr, part.end_addr, every);
+            for chunk in part.instrs.chunks(every) {
+                folder.absorb(chunk);
+            }
+            folder.finish(&part.reads, &part.outside, &[], &[])
+        };
+        match fault {
+            Some(fault) => super::pieces::row_faults::with(fault, run),
+            None => run(),
+        }
+    };
+    assert!(front_end <= part.first_addr);
+    hand(&part, None, FOLD_CHUNK).expect("the honest hand-built part");
+    hand(&part, None, 3).expect("the honest hand-built part, chunks of 3");
+    // N1: the first cap table, the last instruction of its chunk, has its
+    // second row opening a table of its own (index 0, the next tag): check
+    // 11 holds inside the chunk, and a tag counted from the instructions
+    // would hand the next chunk the tag this row took. Counted from the
+    // matrix, the chunk opens two tables for one instruction.
+    let first_table = part
+        .instrs
+        .iter()
+        .position(|i| matches!(i, Instr::CapTable(_)))
+        .expect("a cap table");
+    let reopened = |col: usize, value: u64| RowFault {
+        first_addr: part.first_addr,
+        chip: chip::CAP,
+        row: 1,
+        col,
+        value,
+    };
+    let refused = super::pieces::row_faults::with_two(
+        reopened(super::layout::cap::INDEX, 0),
+        reopened(super::layout::cap::TAG, 1),
+        || hand(&part, None, first_table + 1),
+    )
+    .expect_err("a cap table's second row opening a table");
+    println!("N1 a second index-0 row: folder {}", refused.text());
+    assert!(
+        refused
+            .text()
+            .contains("cap rows open 2 tables for 1 table instructions"),
+        "{}",
+        refused.text()
+    );
+    // N2: an empty cap table writes its handle and takes no row.
+    let mut empty = part.clone();
+    let at = empty
+        .instrs
+        .iter()
+        .position(|i| matches!(i, Instr::CapTable(_)))
+        .expect("a cap table");
+    if let Instr::CapTable(t) = &mut empty.instrs[at] {
+        t.nodes.clear();
+    }
+    let refused = hand(&empty, None, FOLD_CHUNK).expect_err("an empty cap table");
+    println!("N2 an empty cap table: folder {}", refused.text());
+    assert!(
+        refused.text().contains("writes and takes no row"),
+        "{}",
+        refused.text()
+    );
 }
 
 /// The kind of check a refusal is: the validator's, by what it holds.
@@ -2022,6 +2229,7 @@ fn check_parts_alone(
             .emit_part_alone(
                 PartsOf::Closed,
                 PartAlone::Group(g),
+                &front,
                 predicted.first_addrs[k],
                 predicted.starts[k].cap_tables,
                 &taken[..ends[k]],
@@ -2051,6 +2259,7 @@ fn check_parts_alone(
                 .emit_part_alone(
                     PartsOf::Closed,
                     PartAlone::Group(g),
+                    &front,
                     predicted.first_addrs[k],
                     predicted.starts[k].cap_tables,
                     &short,
@@ -2070,6 +2279,7 @@ fn check_parts_alone(
         .emit_part_alone(
             PartsOf::Closed,
             PartAlone::Tail(&outputs),
+            &front,
             predicted.first_addrs[k],
             predicted.starts[k].cap_tables,
             &taken[..ends[k]],
