@@ -33,6 +33,13 @@ struct Mock {
 
 impl Mock {
     fn start(replies: Vec<(u16, &'static str)>) -> Self {
+        Self::start_observing(replies, |_| {})
+    }
+
+    fn start_observing(
+        replies: Vec<(u16, &'static str)>,
+        observe: impl Fn(&str) + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/api/v0", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -67,6 +74,7 @@ impl Mock {
                 }
                 let mut body = vec![0u8; length];
                 reader.read_exact(&mut body).unwrap();
+                observe(&path);
                 record.lock().unwrap().push(Request {
                     method,
                     path,
@@ -441,18 +449,38 @@ fn an_already_proved_block_does_not_fetch_a_witness() {
 }
 
 #[test]
-fn a_refused_proof_is_never_posted_as_proved() {
+fn a_proof_is_posted_before_verification_and_retained_on_failure() {
     let dir = tempfile::tempdir().unwrap();
     let tools = fake_tools(dir.path(), BLOCK, "mainnet", 1);
     let job = job(dir.path());
-    let mut out = Vec::new();
-    let mut sink = DryRun::new(&mut out);
-    let err = run_block(&job, &tools, &mut sink, &mut Vec::new()).unwrap_err();
-    assert!(err.contains("failed"), "{err}");
-    let text = String::from_utf8(out).unwrap();
-    assert!(text.contains("/proofs/queued"), "{text}");
-    assert!(text.contains("/proofs/proving"), "{text}");
-    assert!(!text.contains("/proofs/proved"), "{text}");
+    let verify_log = job.work_dir.join(format!("verify_{BLOCK}.log"));
+    let mock = Mock::start_observing(
+        vec![(200, "{}"), (200, "{}"), (200, r#"{"proof_id": 42}"#)],
+        move |path| {
+            if path == "/api/v0/proofs/proved" {
+                assert!(!verify_log.exists());
+            }
+        },
+    );
+    let mut log = Vec::new();
+    let report = run_block(&job, &tools, &mut http(&mock.url), &mut log)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        mock.requests().last().unwrap().path,
+        "/api/v0/proofs/proved"
+    );
+    assert_eq!(std::fs::read(&report.proof_path).unwrap(), PROOF);
+    let log = String::from_utf8(log).unwrap();
+    let failures: Vec<_> = log
+        .lines()
+        .filter(|line| line.starts_with("ETHPROOFS VERIFY FAILED AFTER POST"))
+        .collect();
+    assert_eq!(failures.len(), 1, "{log}");
+    assert!(failures[0].starts_with(&format!(
+        "ETHPROOFS VERIFY FAILED AFTER POST block {BLOCK} proof_id 42: "
+    )));
+    assert!(failures[0].ends_with(&format!("verify_{BLOCK}.log")));
 }
 
 #[test]

@@ -1,6 +1,6 @@
 # lambda-ethproofs
 
-Follow Ethereum mainnet heads, prove one block at a time with Lambda VM on one GPU, and verify each proof locally. Dry runs print the EthProofs request bodies with the proof summarized and save the full proved body as JSON.
+Follow Ethereum mainnet heads, prove one block at a time with Lambda VM on one GPU, and verify each proof locally after posting it. Dry runs print the EthProofs request bodies with the proof summarized and save the full proved body as JSON.
 
 ## Build
 
@@ -27,9 +27,11 @@ tooling/ethproofs/target/release/lambda-ethproofs \
 
 The client follows new heads via `--rpc.ws-url` when supplied (including through `launch.sh` and `run.sh` argument passthrough) and polls the latest block header every 250 ms otherwise. It selects observed heights divisible by `--input.block-modulus` (default 100). Witness fetching and conversion run while the resident prover handles another block. If several inputs are ready when the GPU becomes available, the client proves the newest eligible input and logs the skipped blocks. `--block <N>` proves a single height regardless of the modulus. With `--block`, `--cache <path>` can supply a witness already on disk.
 
-The follower announces `queued` and `proving` while fetching and converting the witness. A 409 at either stage skips the block. The client uses `gp2-input` to convert the witness, sends it to a resident `cli prove --inputs -` process, reads the cycle count from the prover, and verifies the proof against mainnet's chain configuration with `cli verify --verifier-key` using a key built once from the guest ELF before emitting `proved`. `--compression` takes profiles 1 through 4 and defaults to 4. `-t/--prove-timeout` bounds each proving request in seconds and defaults to 600. On deadline or prover exit, the client starts a replacement and reports the block as failed. `--one-shot` starts a fresh prover for each block.
+The follower announces `queued` and `proving` while fetching and converting the witness. A 409 at either stage skips the block. The client uses `gp2-input` to convert the witness and sends the input to a resident `cli prove --inputs -` process. It reads the proof file and uses the proving time and cycle count from the prover in the `proved` payload. After submitting the payload or printing it in a dry run, the client verifies the proof against mainnet's chain configuration with `cli verify --verifier-key` using a key built once from the guest ELF. A verification failure logs `ETHPROOFS VERIFY FAILED AFTER POST` with the block number, proof ID if provided, and reason. The follower keeps the proof file and continues with the next block.
 
-Each invocation creates a run directory under `--work-dir` (default `ethproofs-work`). Each block's directory contains the input, stage logs, and `proved_<N>.json` after verification. The resident CLI writes proofs under the run's `proofs/` directory and its log at the run root. The payload's `proving_time` is the CLI's measured execution and proving time in milliseconds. Resident timing excludes the one-time pinned-pool lock, which the first block reports separately. The client also logs witness-cache, conversion, and verification times separately. The witness-cache time includes the native replay run by `ethrex-replay`. The `verifier_id` identifies the guest ELF by its BLAKE3 digest and the compression profile.
+`--compression` takes profiles 1 through 4 and defaults to 4. `-t/--prove-timeout` bounds each proving request in seconds and defaults to 600. On deadline or prover exit, the client starts a replacement and reports the block as failed. `--one-shot` starts a fresh prover for each block.
+
+Each invocation creates a run directory under `--work-dir` (default `ethproofs-work`). Each block's directory contains the input, stage logs, and `proved_<N>.json` once the proof is ready to post. The resident CLI writes proofs under the run's `proofs/` directory and its log at the run root. The payload's `proving_time` is the CLI's measured execution and proving time in milliseconds. Resident timing excludes the one-time pinned-pool lock, which the first block reports separately. The client also logs witness-cache, conversion, and verification times separately. The witness-cache time includes the native replay run by `ethrex-replay`. The `verifier_id` identifies the guest ELF by its BLAKE3 digest and the compression profile.
 
 ## Submit
 
@@ -37,4 +39,4 @@ Add `--ethproofs.submit --ethproofs.api-url <API_URL> --ethproofs.cluster-id <ID
 
 `cargo test --manifest-path tooling/ethproofs/Cargo.toml` exercises the submission flow against a local mock server with fake proving tools.
 
-The timeline records each observed block's UTC timestamp and the offsets for head arrival, fetch, conversion, proving, verification, and the final post. During a dry run the last offset marks when the client printed the proved payload.
+The timeline records each observed block's UTC timestamp and the offsets for head arrival, fetch, conversion, proving, the proved post, and verification. During a dry run `proved_posted` marks when the client printed the proved payload. `verify_end` marks when the verification attempt completed, including failures.

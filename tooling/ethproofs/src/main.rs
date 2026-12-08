@@ -61,7 +61,7 @@ struct Cli {
     /// Time limit for proving one block in seconds
     #[arg(short = 't', long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
     prove_timeout: u64,
-    /// Post the bodies to EthProofs
+    /// Post the bodies to EthProofs and verify each proof locally after posting
     #[arg(long = "ethproofs.submit", requires_all = ["api_url", "api_token", "cluster_id"])]
     submit: bool,
     /// API base URL, including /api/v0

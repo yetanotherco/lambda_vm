@@ -1,5 +1,5 @@
 //! One block, start to end: queued, proving, witness, input, proof, cycles,
-//! local verification, proved. The prover runs as the `cli` binary, so the
+//! proved, local verification. The prover runs as the `cli` binary, so the
 //! proof and its time are those of the binary we benchmark.
 
 use std::io::{BufReader, Read, Seek, Write};
@@ -69,8 +69,8 @@ enum Event {
     InputReady,
     ProveStart,
     ProveEnd,
-    VerifyEnd,
     ProvedPosted,
+    VerifyEnd,
 }
 
 impl Event {
@@ -81,8 +81,8 @@ impl Event {
         (Self::InputReady, "input_ready"),
         (Self::ProveStart, "prove_start"),
         (Self::ProveEnd, "prove_end"),
-        (Self::VerifyEnd, "verify_end"),
         (Self::ProvedPosted, "proved_posted"),
+        (Self::VerifyEnd, "verify_end"),
     ];
 }
 
@@ -277,9 +277,9 @@ fn post(
     Ok(already_proved)
 }
 
-/// Proves `job`'s block and posts its three stages to `sink`. Nothing is
-/// posted as proved unless the proof was produced, measured and accepted by
-/// `cli verify`. Returns `None` if queued or proving reports an existing proof.
+/// Proves `job`'s block and posts its three stages to `sink`. After the proved
+/// post, it runs `cli verify` and logs any verification failure.
+/// Returns `None` if queued or proving reports an existing proof.
 pub fn run_block(
     job: &BlockJob,
     tools: &Tools,
@@ -507,14 +507,30 @@ fn finish(
         wall_ms: prove_wall_ms,
         pool_lock_ms,
     } = proof;
-    let compression = job.compression.to_string();
     let proof = std::fs::read(&proof_path)
         .map_err(|e| format!("cannot read the proof {}: {e}", proof_path.display()))?;
 
     let cycles = Some(cycles);
 
-    // Never post a proof our own verifier refuses.
-    let verify_ms = run(
+    let verifier_id = verifier.id.clone();
+    let proved = Proved::new(
+        job.block_ref(),
+        proving_time_ms,
+        cycles,
+        &proof,
+        verifier_id.clone(),
+    )?;
+    let proved_body = serde_json::to_value(&proved).map_err(|e| e.to_string())?;
+    let proved_body_path = at(format!("proved_{n}.json"));
+    std::fs::write(&proved_body_path, proved_body.to_string())
+        .map_err(|e| format!("cannot write {}: {e}", proved_body_path.display()))?;
+    if !post(sink, Stage::Proved, &proved_body, log, &mut outcomes)? {
+        timeline.mark(Event::ProvedPosted);
+    }
+
+    let compression = job.compression.to_string();
+    let verify_start = Instant::now();
+    let verification = run(
         &tools.cli,
         &[
             "verify".as_ref(),
@@ -529,22 +545,25 @@ fn finish(
         ],
         &at(format!("verify_{n}.log")),
         VERIFY_TIMEOUT,
-    )?
-    .ms;
-
+    );
     timeline.mark(Event::VerifyEnd);
-    let verifier_id = verifier.id.clone();
-    let proved = Proved::new(
-        job.block_ref(),
-        proving_time_ms,
-        cycles,
-        &proof,
-        verifier_id.clone(),
-    )?;
-    let proved_body = serde_json::to_value(&proved).map_err(|e| e.to_string())?;
-    let proved_body_path = at(format!("proved_{n}.json"));
-    std::fs::write(&proved_body_path, proved_body.to_string())
-        .map_err(|e| format!("cannot write {}: {e}", proved_body_path.display()))?;
+    let verify_ms = match verification {
+        Ok(ran) => ran.ms,
+        Err(reason) => {
+            let proof_id = match outcomes.last() {
+                Some((Stage::Proved, PostOutcome::Accepted { proof_id: Some(id) })) => {
+                    id.to_string()
+                }
+                _ => "n/a".into(),
+            };
+            let reason = reason.replace(['\r', '\n'], " ");
+            let _ = writeln!(
+                log,
+                "ETHPROOFS VERIFY FAILED AFTER POST block {n} proof_id {proof_id}: {reason}"
+            );
+            verify_start.elapsed().as_millis() as u64
+        }
+    };
     let pool_lock = pool_lock_ms.map_or_else(String::new, |ms| format!(" · pool lock {ms} ms"));
     let _ = writeln!(
         log,
@@ -554,10 +573,6 @@ fn finish(
         proof.len(),
         printable(&proved_body),
     );
-
-    if !post(sink, Stage::Proved, &proved_body, log, &mut outcomes)? {
-        timeline.mark(Event::ProvedPosted);
-    }
 
     Ok(BlockReport {
         block_number: n,
