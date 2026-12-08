@@ -554,7 +554,7 @@ mod census_corpus {
             )?;
             let fold_s = t.elapsed().as_secs_f64();
             let t = Instant::now();
-            for (tab, v) in fixed_sums(&frame).map_err(|r| r.text())? {
+            for (tab, v) in crate::lfm::pieces::fixed_sums_opt(&frame, false).map_err(|r| r.text())? {
                 sums.insert(tab, v);
             }
             let fixed_s = t.elapsed().as_secs_f64();
@@ -2067,7 +2067,7 @@ pub(crate) mod structured {
         let shape = t0.elapsed().as_secs_f64() - walk - layout;
         let mut stamps = Stamps::default();
         let mut sums = fold_level(laid, &frame, &points, &build.artifacts.counts, &mut stamps)?;
-        for (tab, v) in fixed_sums(&frame).map_err(|r| r.text())? {
+        for (tab, v) in crate::lfm::pieces::fixed_sums_opt(&frame, false).map_err(|r| r.text())? {
             sums.insert(tab, v);
         }
         let values = tables
@@ -2091,6 +2091,77 @@ pub(crate) mod structured {
             );
         }
         Ok((build, tables, values, points))
+    }
+
+    /// The lean round table's three instruction columns at `z` (one table of
+    /// `2^|z|` rows from global row `from`): row `i < 7n` is `(1, i div 7 +
+    /// 1, i mod 7)`, later rows zero. A digit walk over the row's bits from
+    /// the top keeps, per residue mod 7 and per "still equal to the bound",
+    /// the sum of `eq` and of `eq · i`.
+    fn rounds_closed(z: &[FEE], from: usize, n: usize) -> [FEE; 3] {
+        let h = z.len();
+        let total = 7 * n;
+        let zero = [FEE::zero(), FEE::zero(), FEE::zero()];
+        if total <= from {
+            return zero;
+        }
+        let bound = total - from;
+        let bounded = bound < (1usize << h);
+        // state: (mod 7, tight) → (E, X)
+        let mut e = vec![[FEE::zero(), FEE::zero()]; 7];
+        let mut x = vec![[FEE::zero(), FEE::zero()]; 7];
+        let p = from >> h;
+        let ti = bounded as usize;
+        e[p % 7][ti] = FEE::one();
+        x[p % 7][ti] = FEE::from(p as u64);
+        for (t, zt) in z.iter().enumerate() {
+            let lb = (bound >> (h - 1 - t)) & 1;
+            let one_minus = FEE::one() - zt;
+            let mut e2 = vec![[FEE::zero(), FEE::zero()]; 7];
+            let mut x2 = vec![[FEE::zero(), FEE::zero()]; 7];
+            for m in 0..7 {
+                for tight in 0..2 {
+                    if e[m][tight] == FEE::zero() && x[m][tight] == FEE::zero() {
+                        continue;
+                    }
+                    for bit in 0..2usize {
+                        let nt = if tight == 1 {
+                            match bit.cmp(&lb) {
+                                std::cmp::Ordering::Less => 0,
+                                std::cmp::Ordering::Equal => 1,
+                                std::cmp::Ordering::Greater => continue,
+                            }
+                        } else {
+                            0
+                        };
+                        let f = if bit == 1 { zt } else { &one_minus };
+                        let nm = (2 * m + bit) % 7;
+                        let ev = &e[m][tight] * f;
+                        let xv = (x[m][tight].clone() + x[m][tight].clone()
+                            + if bit == 1 { e[m][tight].clone() } else { FEE::zero() })
+                            * f;
+                        e2[nm][nt] += ev;
+                        x2[nm][nt] += xv;
+                    }
+                }
+            }
+            e = e2;
+            x = x2;
+        }
+        // Rows strictly below the bound end loose; with no bound, every row.
+        let mut col0 = FEE::zero();
+        let mut col1 = FEE::zero();
+        let mut col2 = FEE::zero();
+        let inv7 = FEE::from(7u64).inv().expect("7 is invertible");
+        for m in 0..7 {
+            let (em, xm) = (&e[m][0], &x[m][0]);
+            let r = FEE::from(m as u64);
+            col0 += em.clone();
+            col2 += &r * em;
+            // i div 7 + 1 = (i − r)/7 + 1
+            col1 += (xm.clone() - &r * em) * &inv7 + em.clone();
+        }
+        [col0, col1, col2]
     }
 
     /// Seconds by part.
@@ -2178,6 +2249,14 @@ pub(crate) mod structured {
         let mut pts = points.iter();
         for &count in counts {
             teq.push((count > 0).then(|| TEq::new(pts.next().unwrap())));
+        }
+        // The lean round tables in closed form.
+        for (t, table) in frame.tables.iter().enumerate() {
+            if let TableSource::Rounds { from, compressions } = table.source
+                && let Some(te) = teq[t].as_ref()
+            {
+                sums.insert(t, rounds_closed(&te.z, from, compressions).to_vec());
+            }
         }
         let locate = |c: usize, row: usize| -> (usize, usize) {
             for &t in &frame.by_chip[c] {

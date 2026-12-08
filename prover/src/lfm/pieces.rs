@@ -603,6 +603,14 @@ pub(crate) fn fold_chip(
 /// The fixed tables' columns at their points: `LFM_RANGE`, the lean round
 /// rows (a function of the compression count) and the lean byte table.
 pub(crate) fn fixed_sums(frame: &LevelFrame) -> Result<Vec<(usize, Vec<FEE>)>, Refusal> {
+    fixed_sums_opt(frame, true)
+}
+
+/// [`fixed_sums`], the lean round rows' tables left out unless `rounds`.
+pub(crate) fn fixed_sums_opt(
+    frame: &LevelFrame,
+    rounds: bool,
+) -> Result<Vec<(usize, Vec<FEE>)>, Refusal> {
     let mut out = Vec::new();
     for (t, table) in frame.tables.iter().enumerate() {
         let Some(weights) = &frame.weights[t] else {
@@ -634,6 +642,7 @@ pub(crate) fn fixed_sums(frame: &LevelFrame) -> Result<Vec<(usize, Vec<FEE>)>, R
                 }
                 out.push((t, fold(&data, cols.len())?));
             }
+            TableSource::Rounds { .. } if !rounds => {}
             TableSource::Rounds { from, compressions } => {
                 // The table's rows in blocks, each a function of its index.
                 const BLOCK: usize = 1 << 12;
