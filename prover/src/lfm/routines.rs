@@ -683,6 +683,15 @@ impl Ctx<'_> {
 
 /// Every address field of `i` through `f`, in one fixed order.
 pub(crate) fn map_instr(i: &Instr, f: &mut impl FnMut(Addr) -> Addr) -> Instr {
+    map_instr_h(i, f, &mut |x| x)
+}
+
+/// [`map_instr`], a hint's arena index through `fh`.
+pub(crate) fn map_instr_h(
+    i: &Instr,
+    f: &mut impl FnMut(Addr) -> Addr,
+    fh: &mut impl FnMut(u32) -> u32,
+) -> Instr {
     use super::instr::{B3lOperands, B3lReversed, CapTableOperands};
     match i {
         Instr::Const { out, value, mult } => Instr::Const {
@@ -807,7 +816,7 @@ pub(crate) fn map_instr(i: &Instr, f: &mut impl FnMut(Addr) -> Addr) -> Instr {
             mult,
         } => Instr::Hint {
             arena: *arena,
-            index: *index,
+            index: fh(*index),
             out: f(*out),
             mult: *mult,
         },
@@ -861,8 +870,24 @@ pub(crate) fn map_instr(i: &Instr, f: &mut impl FnMut(Addr) -> Addr) -> Instr {
 /// One no-effect instruction of `chip`: it reads `zero` and writes fresh
 /// cells from `alloc`.
 pub(crate) fn pad_instr(c: usize, zero: Addr, alloc: &mut impl FnMut() -> Addr) -> Instr {
+    pad_instr_a(c, zero, 0, alloc)
+}
+
+/// [`pad_instr`], a hint pad reading word 0 of `arena`.
+pub(crate) fn pad_instr_a(
+    c: usize,
+    zero: Addr,
+    arena: u32,
+    alloc: &mut impl FnMut() -> Addr,
+) -> Instr {
     use super::instr::{BaseOp, ExtOp};
     match c {
+        chip::HINT => Instr::Hint {
+            arena: arena as super::instr::ArenaId,
+            index: 0,
+            out: alloc(),
+            mult: 0,
+        },
         chip::BALU => Instr::BaseAlu {
             op: BaseOp::Add,
             a: zero,
@@ -941,6 +966,24 @@ pub(crate) struct Template {
     pub(crate) outside_reads: Vec<Addr>,
     /// The chips of the pads, in order.
     pub(crate) pad_chips: Vec<usize>,
+    /// Each hint's arena index (the template's hint `index` is its ordinal
+    /// here): raw (`comp` = None) or an anchor's plus an offset.
+    pub(crate) hidx: Vec<(Option<usize>, i64)>,
+    /// The arena of the body's hints (the hint pads read its word 0).
+    pub(crate) hint_arena: u32,
+    /// Reads from outside the instance each frame cell nobody inside reads
+    /// is expected to get (the multiplicity the template carries).
+    pub(crate) ext_reads: u64,
+}
+
+impl Template {
+    pub(crate) fn hint_index(&self, j: u32, bases: &[u64]) -> u32 {
+        let (comp, off) = self.hidx[j as usize];
+        match comp {
+            None => off as u32,
+            Some(c) => (bases[c] as i64 + off) as u32,
+        }
+    }
 }
 
 /// One loop of instances: its template, its anchors' columns, its
@@ -1007,6 +1050,7 @@ pub(crate) fn make_template(
     a1: &[Addr],
     consts: &HashMap<u64, [u64; 4]>,
     zero: Addr,
+    ext_reads: u64,
 ) -> Result<(Template, Vec<usize>, Vec<u64>), String> {
     if r0.instrs.iter().any(|i| matches!(i, Instr::Const { .. })) {
         return Err("a body made a constant after the hoist".into());
@@ -1018,18 +1062,28 @@ pub(crate) fn make_template(
     }
     // The run-1 addresses, field by field.
     let mut addrs1: Vec<Addr> = Vec::new();
+    let mut hints1: Vec<u32> = Vec::new();
     if let Some(r1) = r1 {
         for i in &r1.instrs {
-            map_instr(i, &mut |a| {
-                addrs1.push(a);
-                a
-            });
+            map_instr_h(
+                i,
+                &mut |a| {
+                    addrs1.push(a);
+                    a
+                },
+                &mut |x| {
+                    hints1.push(x);
+                    x
+                },
+            );
         }
     }
-    let mut comp_anchor: Vec<usize> = Vec::new();
+    let mut hidx: Vec<(Option<usize>, i64)> = Vec::new();
+    let mut hint_arena = 0u32;
+    let comp_anchor: RefCell<Vec<usize>> = RefCell::new(Vec::new());
     let mut abs: Vec<u64> = Vec::new();
     let mut const_vals: Vec<[u64; 4]> = Vec::new();
-    let mut err: Option<String> = None;
+    let err: RefCell<Option<String>> = RefCell::new(None);
     let mut at = 0usize;
     let mut body: Vec<Instr> = Vec::with_capacity(r0.instrs.len());
     for i in &r0.instrs {
@@ -1059,22 +1113,25 @@ pub(crate) fn make_template(
                         .find(|&i| a1[i].0 as i128 - a0[i].0 as i128 == delta);
                     match anchor {
                         Some(i) => {
-                            let comp = match comp_anchor.iter().position(|&c| c == i) {
-                                Some(c) => c,
-                                None => {
-                                    comp_anchor.push(i);
-                                    comp_anchor.len() - 1
+                            let comp = {
+                                let mut ca = comp_anchor.borrow_mut();
+                                match ca.iter().position(|&c| c == i) {
+                                    Some(c) => c,
+                                    None => {
+                                        ca.push(i);
+                                        ca.len() - 1
+                                    }
                                 }
                             };
                             let off = a.0 as i64 - a0[i].0 as i64;
                             if off.abs() >= BIAS || comp >= 255 {
-                                err = Some(format!("an offset {off} from anchor {i}"));
+                                *err.borrow_mut() = Some(format!("an offset {off} from anchor {i}"));
                                 return Addr(0);
                             }
                             enc(C_BASE, ((comp as u64) << 48) | (off + BIAS) as u64)
                         }
                         None => {
-                            err = Some(format!("a read moving by {delta} with no anchor"));
+                            *err.borrow_mut() = Some(format!("a read moving by {delta} with no anchor"));
                             Addr(0)
                         }
                     }
@@ -1091,11 +1148,47 @@ pub(crate) fn make_template(
                 }
             }
         };
-        body.push(map_instr(i, &mut f));
+        let mut fh = |x: u32| -> u32 {
+            let j = hidx.len();
+            let y = hints1.get(j).copied().unwrap_or(x);
+            if y == x {
+                hidx.push((None, x as i64));
+            } else {
+                let delta = y as i128 - x as i128;
+                match (0..a0.len().min(a1.len()))
+                    .find(|&i| a1[i].0 as i128 - a0[i].0 as i128 == delta)
+                {
+                    Some(i) => {
+                        let comp = {
+                            let mut ca = comp_anchor.borrow_mut();
+                            match ca.iter().position(|&c| c == i) {
+                                Some(c) => c,
+                                None => {
+                                    ca.push(i);
+                                    ca.len() - 1
+                                }
+                            }
+                        };
+                        hidx.push((Some(comp), x as i64 - a0[i].0 as i64));
+                    }
+                    None => {
+                        *err.borrow_mut() = Some(format!("a hint index moving by {delta} with no anchor"));
+                        hidx.push((None, 0));
+                    }
+                }
+            }
+            j as u32
+        };
+        if let Instr::Hint { arena, .. } = i {
+            hint_arena = *arena as u32;
+        }
+        let mapped = map_instr_h(i, &mut f, &mut fh);
+        body.push(mapped);
     }
-    if let Some(e) = err {
+    if let Some(e) = err.into_inner() {
         return Err(e);
     }
+    let comp_anchor = comp_anchor.into_inner();
     // The select pass as the program's finish will make it (outputs no
     // instruction of the body reads), then the body's own multiplicities.
     let frame_reads = |a: Addr| -> u64 {
@@ -1111,7 +1204,7 @@ pub(crate) fn make_template(
         super::compiler::backfill(i, &mut |a| {
             let n = frame_reads(a);
             assert!(n != u64::MAX, "a body writes outside its frame");
-            n
+            if n == 0 { ext_reads } else { n }
         });
     }
     let mut rows = [0usize; NUM_CHIPS];
@@ -1141,7 +1234,7 @@ pub(crate) fn make_template(
         let unit = 1usize << k[c];
         padded[c] = rows[c].div_ceil(unit) * unit;
         for _ in rows[c]..padded[c] {
-            let ins = pad_instr(c, enc(C_CONST, zero_idx as u64), &mut || {
+            let ins = pad_instr_a(c, enc(C_CONST, zero_idx as u64), hint_arena, &mut || {
                 pad_len += 1;
                 enc(C_PAD, pad_len - 1)
             });
@@ -1176,6 +1269,9 @@ pub(crate) fn make_template(
             k,
             outside_reads,
             pad_chips,
+            hidx,
+            hint_arena,
+            ext_reads,
         },
         comp_anchor,
         abs,
@@ -1219,7 +1315,7 @@ pub(crate) fn lay_out_prover(
                 }
                 let unit = 1usize << t.k[c];
                 while !cursor[c].is_multiple_of(unit) {
-                    let pad = pad_instr(c, zero, &mut || alloc(reads));
+                    let pad = pad_instr_a(c, zero, t.hint_arena, &mut || alloc(reads));
                     count_reads(&pad, reads, &mut buf);
                     out.push(pad);
                     cursor[c] += 1;
@@ -1241,7 +1337,7 @@ pub(crate) fn lay_out_prover(
             let t = &rt.templates[tid as usize];
             assert_eq!(rows, t.rows, "an instance's rows differ from its template's ({})", t.key);
             for &c in &t.pad_chips {
-                let pad = pad_instr(c, zero, &mut || alloc(reads));
+                let pad = pad_instr_a(c, zero, t.hint_arena, &mut || alloc(reads));
                 count_reads(&pad, reads, &mut buf);
                 out.push(pad);
             }
@@ -1271,6 +1367,37 @@ pub trait Relocate {
 
 impl Relocate for () {
     fn relocate(&self, _: &dyn Fn(Addr) -> Addr) -> Self {}
+}
+
+impl Relocate for super::builder::Felt {
+    fn relocate(&self, f: &dyn Fn(Addr) -> Addr) -> Self {
+        super::builder::Felt(f(self.0))
+    }
+}
+
+impl Relocate for super::builder::Cell {
+    fn relocate(&self, f: &dyn Fn(Addr) -> Addr) -> Self {
+        super::builder::Cell(f(self.0))
+    }
+}
+
+impl<T: Relocate> Relocate for Vec<T> {
+    fn relocate(&self, f: &dyn Fn(Addr) -> Addr) -> Self {
+        self.iter().map(|x| x.relocate(f)).collect()
+    }
+}
+
+impl<A: Relocate, B: Relocate> Relocate for (A, B) {
+    fn relocate(&self, f: &dyn Fn(Addr) -> Addr) -> Self {
+        (self.0.relocate(f), self.1.relocate(f))
+    }
+}
+
+impl Relocate for super::edsl::WrapDigest {
+    fn relocate(&self, f: &dyn Fn(Addr) -> Addr) -> Self {
+        let cells: Vec<super::builder::Cell> = self.cells().iter().map(|c| c.relocate(f)).collect();
+        super::edsl::WrapDigest::from_cells(&cells)
+    }
 }
 
 impl Relocate for super::builder::Ext {
@@ -1344,7 +1471,7 @@ pub(crate) mod structured {
                 }
                 let unit = 1usize << t.k[c];
                 while !cursor[c].is_multiple_of(unit) {
-                    let pad = pad_instr(c, zero, &mut || {
+                    let pad = pad_instr_a(c, zero, t.hint_arena, &mut || {
                         let a = Addr(p);
                         p += 1;
                         a
@@ -1443,20 +1570,44 @@ pub(crate) mod structured {
         comps: HashMap<(usize, usize), Vec<(usize, usize, usize, FE)>>,
         abs: HashMap<(usize, usize), Vec<(usize, usize, usize)>>,
         writer: HashMap<u64, (usize, usize, usize)>,
+        /// Each frame cell's reads from outside the template assumes.
+        expect: Vec<u64>,
     }
 
     const REF: u64 = 1 << 40;
 
-    fn render(t: &Template, ctx: &Ctx<'_>, b3l_first: usize) -> [crate::lfm::compiler::ColumnGroupBuilder; NUM_CHIPS] {
-        let instrs: Vec<Instr> = t
-            .instrs
+    fn render(t: &Template, body: &[Instr], ctx: &Ctx<'_>, b3l_first: usize) -> [crate::lfm::compiler::ColumnGroupBuilder; NUM_CHIPS] {
+        let instrs: Vec<Instr> = body
             .iter()
-            .map(|i| map_instr(i, &mut |a| ctx.decode(a)))
+            .map(|i| map_instr_h(i, &mut |a| ctx.decode(a), &mut |j| t.hint_index(j, ctx.bases)))
             .collect();
         emit_rows(&instrs, b3l_first).into_array()
     }
 
-    fn cols_of(t: &Template, consts: &[u64]) -> Cols {
+    fn cols_of(t: &Template, consts: &[u64], learned: &[u64]) -> Cols {
+        // The body's own reads of its cells; the multiplicities laid out are
+        // those plus the reads from outside the first instance got.
+        let mut inner = vec![0u64; t.frame_len as usize];
+        let mut buf = Vec::new();
+        for ins in &t.instrs[..t.body_len] {
+            buf.clear();
+            ins.reads_into(&mut buf);
+            for &a in &buf {
+                let (class, off) = class_of(a);
+                if class == C_FRAME {
+                    inner[off as usize] += 1;
+                }
+            }
+        }
+        let mut body = t.instrs.clone();
+        for ins in &mut body[..t.body_len] {
+            backfill(ins, &mut |a| {
+                let (class, off) = class_of(a);
+                assert_eq!(class, C_FRAME, "a body writes its frame");
+                inner[off as usize] + learned[off as usize]
+            });
+        }
+        let body = &body;
         let nb = t.comps;
         let ncomp = nb + 3; // fb, bases, pad, row
         let base_ref = vec![REF; nb];
@@ -1468,7 +1619,7 @@ pub(crate) mod structured {
             abs: &abs0,
             consts,
         };
-        let g0 = render(t, &ctx0, 0);
+        let g0 = render(t, body, &ctx0, 0);
         let width = core::array::from_fn(|c| g0[c].width);
         let t0: Vec<Vec<FE>> = g0.iter().map(|g| g.data.clone()).collect();
         let piece = |c: usize, line: usize| line >> t.k[c];
@@ -1505,7 +1656,7 @@ pub(crate) mod structured {
                 abs: &abs0,
                 consts,
             };
-            let g = render(t, &ctx, row);
+            let g = render(t, body, &ctx, row);
             diff(&g, comp, &mut comps);
         }
         let mut abs: HashMap<(usize, usize), Vec<(usize, usize, usize)>> = HashMap::new();
@@ -1519,7 +1670,7 @@ pub(crate) mod structured {
                 abs: &one,
                 consts,
             };
-            let g = render(t, &ctx, 0);
+            let g = render(t, body, &ctx, 0);
             for c in 0..NUM_CHIPS {
                 let w = width[c];
                 for (i, (a, b)) in g[c].data.iter().zip(&t0[c]).enumerate() {
@@ -1537,7 +1688,7 @@ pub(crate) mod structured {
         // Each frame cell's writer: its row and its multiplicity column.
         let mut writer = HashMap::new();
         let mut line = [0usize; NUM_CHIPS];
-        for ins in &t.instrs[..t.body_len] {
+        for ins in &body[..t.body_len] {
             let (c, _) = chip_rows_of(ins);
             let mut outs = Vec::new();
             ins.writes_into(&mut outs);
@@ -1547,7 +1698,9 @@ pub(crate) mod structured {
                     continue;
                 }
                 let one = |target: Option<Addr>| {
-                    let mut i = map_instr(ins, &mut |a| ctx0.decode(a));
+                    let mut i = map_instr_h(ins, &mut |a| ctx0.decode(a), &mut |j| {
+                        t.hint_index(j, ctx0.bases)
+                    });
                     backfill(&mut i, &mut |a| (Some(a) == target) as u64);
                     emit_rows(std::slice::from_ref(&i), 0).into_array()[c].data.clone()
                 };
@@ -1557,12 +1710,14 @@ pub(crate) mod structured {
             }
             line[c] += 1;
         }
+        let expect = learned.to_vec();
         Cols {
             t0,
             width,
             comps,
             abs,
             writer,
+            expect,
         }
     }
 
@@ -1631,24 +1786,44 @@ pub(crate) mod structured {
         // Templates' columns.
         let t = std::time::Instant::now();
         let mut cols: Vec<Option<Cols>> = (0..rt.templates.len()).map(|_| None).collect();
-        for lp in &rt.loops {
+        for inst in &rt.sinst {
+            let lp = &rt.loops[inst.lp as usize];
             let i = lp.tmpl as usize;
             if cols[i].is_none() {
-                cols[i] = Some(cols_of(&rt.templates[i], &lp.consts));
-                stamps.lines += rt.templates[i].instrs.len();
+                let tm = &rt.templates[i];
+                let learned = &reads[inst.fb as usize..(inst.fb + tm.frame_len) as usize];
+                cols[i] = Some(cols_of(tm, &lp.consts, learned));
+                stamps.lines += tm.instrs.len();
             }
         }
         stamps.templates = t.elapsed().as_secs_f64();
-        // Slots: W and S by (table, template, chip, piece).
+        // Slots: W and S by (table, piece), pieces numbered per template.
         let t = std::time::Instant::now();
-        type Key = (usize, u32, usize, usize);
-        let mut acc: HashMap<Key, (FEE, Vec<FEE>)> = HashMap::new();
+        let mut piece_base = Vec::with_capacity(rt.templates.len());
+        let mut chip_base: Vec<[usize; NUM_CHIPS]> = Vec::with_capacity(rt.templates.len());
+        let mut npieces = 0usize;
+        let mut stride = 1usize;
+        for tm in &rt.templates {
+            piece_base.push(npieces);
+            let mut cb = [0usize; NUM_CHIPS];
+            for c in 0..NUM_CHIPS {
+                cb[c] = npieces - piece_base[piece_base.len() - 1];
+                npieces += tm.padded[c] >> tm.k[c];
+            }
+            chip_base.push(cb);
+            stride = stride.max(tm.comps + 4);
+        }
+        let ntab = frame.tables.len();
+        let mut acc: Vec<Vec<FEE>> = vec![Vec::new(); ntab];
+        let mut last_tab = [usize::MAX; NUM_CHIPS];
         let refs = FE::from(REF);
+        let mut s: Vec<FE> = Vec::with_capacity(stride);
         for (inst, &(first, pad)) in rt.sinst.iter().zip(&firsts) {
             let lp = &rt.loops[inst.lp as usize];
-            let tm = &rt.templates[lp.tmpl as usize];
-            let col = cols[lp.tmpl as usize].as_ref().unwrap();
-            let mut s: Vec<FE> = Vec::with_capacity(tm.comps + 3);
+            let tid = lp.tmpl as usize;
+            let tm = &rt.templates[tid];
+            let col = cols[tid].as_ref().unwrap();
+            s.clear();
             s.push(FE::from(inst.fb) - &refs);
             s.extend(inst.bases.iter().map(|&b| FE::from(b) - &refs));
             s.push(FE::from(pad) - &refs);
@@ -1660,17 +1835,40 @@ pub(crate) mod structured {
                 let k = tm.k[c];
                 for u in 0..(tm.padded[c] >> k) {
                     let row = first[c] + (u << k);
-                    let (tab, local) = locate(c, row);
+                    let (tab, local) = {
+                        let lt = last_tab[c];
+                        let hit = (lt != usize::MAX)
+                            .then(|| match frame.tables[lt].source {
+                                TableSource::Chip { from, real, .. }
+                                    if (from..from + real).contains(&row) =>
+                                {
+                                    Some((lt, row - from))
+                                }
+                                _ => None,
+                            })
+                            .flatten();
+                        match hit {
+                            Some(x) => x,
+                            None => {
+                                let x = locate(c, row);
+                                last_tab[c] = x.0;
+                                x
+                            }
+                        }
+                    };
                     let te = teq[tab].as_mut().expect("a chip table with a point");
                     te.prep(k);
                     let e = te.high(k, local >> k);
                     stamps.slot_count += 1;
-                    let entry = acc
-                        .entry((tab, lp.tmpl, c, u))
-                        .or_insert_with(|| (FEE::zero(), vec![FEE::zero(); s.len()]));
-                    entry.0 += e.clone();
-                    for (a, si) in entry.1.iter_mut().zip(&s) {
-                        *a += si.clone() * &e;
+                    let a = &mut acc[tab];
+                    if a.is_empty() {
+                        *a = vec![FEE::zero(); npieces * stride];
+                    }
+                    let pid = piece_base[tid] + chip_base[tid][c] + u;
+                    let slot = &mut a[pid * stride..pid * stride + 1 + s.len()];
+                    slot[0] += e.clone();
+                    for (x, si) in slot[1..].iter_mut().zip(&s) {
+                        *x += si.clone() * &e;
                     }
                     if let Some(list) = col.abs.get(&(c, u)) {
                         let low = te.low(k);
@@ -1688,33 +1886,48 @@ pub(crate) mod structured {
         stamps.slots = t.elapsed().as_secs_f64();
         // Each piece's columns at its table's low point.
         let t = std::time::Instant::now();
-        stamps.pieces = acc.len();
-        for ((tab, tid, c, u), (w, sv)) in &acc {
-            let tm = &rt.templates[*tid as usize];
-            let col = cols[*tid as usize].as_ref().unwrap();
-            let k = tm.k[*c];
-            let te = teq[*tab].as_ref().unwrap();
-            let low = te.low(k);
-            let width = col.width[*c];
-            let sum = sums
-                .entry(*tab)
-                .or_insert_with(|| vec![FEE::zero(); width]);
-            let mut tmp = vec![FEE::zero(); width];
-            let base = (u << k) * width;
-            for (j, lw) in low.iter().enumerate() {
-                let row = &col.t0[*c][base + j * width..base + (j + 1) * width];
-                for (x, v) in tmp.iter_mut().zip(row) {
-                    if *v != FE::zero() {
-                        *x += v.clone() * lw;
+        for (tab, a) in acc.iter().enumerate() {
+            if a.is_empty() {
+                continue;
+            }
+            for (tid, tm) in rt.templates.iter().enumerate() {
+                let Some(col) = cols[tid].as_ref() else { continue };
+                for c in 0..NUM_CHIPS {
+                    let k = tm.k[c];
+                    for u in 0..(tm.padded[c] >> k) {
+                        let pid = piece_base[tid] + chip_base[tid][c] + u;
+                        let slot = &a[pid * stride..pid * stride + stride];
+                        if slot[0] == FEE::zero() {
+                            continue;
+                        }
+                        stamps.pieces += 1;
+                        let w = &slot[0];
+                        let sv = &slot[1..];
+                        let te = teq[tab].as_ref().unwrap();
+                        let low = te.low(k);
+                        let width = col.width[c];
+                        let sum = sums
+                            .entry(tab)
+                            .or_insert_with(|| vec![FEE::zero(); width]);
+                        let mut tmp = vec![FEE::zero(); width];
+                        let base = (u << k) * width;
+                        for (j, lw) in low.iter().enumerate() {
+                            let row = &col.t0[c][base + j * width..base + (j + 1) * width];
+                            for (x, v) in tmp.iter_mut().zip(row) {
+                                if *v != FE::zero() {
+                                    *x += v.clone() * lw;
+                                }
+                            }
+                        }
+                        for (x, y) in sum.iter_mut().zip(&tmp) {
+                            *x += w * y;
+                        }
+                        if let Some(list) = col.comps.get(&(c, u)) {
+                            for &(j, cl, comp, ref coef) in list {
+                                sum[cl] += coef.clone() * &(&sv[comp] * &low[j]);
+                            }
+                        }
                     }
-                }
-            }
-            for (x, y) in sum.iter_mut().zip(&tmp) {
-                *x += w * y;
-            }
-            if let Some(list) = col.comps.get(&(*c, *u)) {
-                for &(j, cl, comp, ref coef) in list {
-                    sum[cl] += coef.clone() * &(&sv[comp] * &low[j]);
                 }
             }
         }
@@ -1727,7 +1940,8 @@ pub(crate) mod structured {
             let col = cols[lp.tmpl as usize].as_ref().unwrap();
             let cells = &reads[inst.fb as usize..(inst.fb + tm.frame_len) as usize];
             for (off, &n) in cells.iter().enumerate() {
-                if n == 0 {
+                let expect = col.expect[off];
+                if n == expect {
                     continue;
                 }
                 let &(c, line, cl) = col
@@ -1737,7 +1951,7 @@ pub(crate) mod structured {
                 let (tab, local) = locate(c, first[c] + line);
                 let w = frame.weights[tab].as_ref().unwrap().weight(local);
                 let sum = sums.get_mut(&tab).unwrap();
-                sum[cl] += FE::from(n) * &w;
+                sum[cl] += (FE::from(n) - FE::from(expect)) * &w;
             }
         }
         stamps.extras = t.elapsed().as_secs_f64();

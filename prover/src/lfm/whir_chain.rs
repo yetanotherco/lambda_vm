@@ -91,6 +91,7 @@ use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
 use stark::config::Commitment;
 
 use super::builder::{Bit, Ext, Felt, LfmBuilder};
+use super::routines::Relocate;
 use super::edsl::{WrapDigest, WrapHash};
 use super::whir_fold::{RoundFold, fold_coset_rows_lean, lean_prepare_rows};
 use super::whir_open::{
@@ -2074,6 +2075,21 @@ pub fn chain_shape_rows(shape: &ChainShape) -> usize {
 /// other wires, in the proof's order.
 struct PathStore(Vec<WrapDigest>);
 
+impl super::routines::Relocate for PathStore {
+    fn relocate(&self, f: &dyn Fn(super::instr::Addr) -> super::instr::Addr) -> Self {
+        PathStore(self.0.relocate(f))
+    }
+}
+
+impl super::routines::Relocate for CurrentBlock {
+    fn relocate(&self, f: &dyn Fn(super::instr::Addr) -> super::instr::Addr) -> Self {
+        match self {
+            CurrentBlock::Base(v) => CurrentBlock::Base(v.relocate(f)),
+            CurrentBlock::Ext(v) => CurrentBlock::Ext(v.relocate(f)),
+        }
+    }
+}
+
 impl PathStore {
     fn siblings(&self) -> Siblings<'_> {
         Siblings::Child(&self.0)
@@ -2199,8 +2215,15 @@ impl RoundStorage {
             } else {
                 shape.queries(r) * shape.trees_at(r)
             };
-            let current: Vec<(CurrentBlock, PathStore)> = (0..openings)
-                .map(|_| {
+            let stride = block as u32 + (depth * shape.digest_words) as u32;
+            let at0 = at;
+            let current: Vec<(CurrentBlock, PathStore)> = b.routine_loop_ext(
+                || format!("hints:r{}:b{block}:d{depth}:w{}", (r == 0) as u8, shape.digest_words),
+                openings,
+                |q| vec![super::instr::Addr(u64::from(at0 + q as u32 * stride))],
+                1,
+                |b, q| {
+                    let mut at = at0 + q as u32 * stride;
                     let values = if r == 0 {
                         let felts: Vec<Felt> = (0..block)
                             .map(|_| {
@@ -2217,8 +2240,9 @@ impl RoundStorage {
                     };
                     let path = next_path(b, &mut at, depth);
                     (values, path)
-                })
-                .collect();
+                },
+            );
+            at = at0 + openings as u32 * stride;
 
             let (next_root, ood_value, next, next_cap) = match shape.next_depth(r) {
                 // The round form opens no successor: its root and its

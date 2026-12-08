@@ -564,6 +564,19 @@ impl LfmBuilder {
         anchors: impl Fn(usize) -> Vec<Addr>,
         body: impl Fn(&mut Self, usize) -> R,
     ) -> Vec<R> {
+        self.routine_loop_ext(key, count, anchors, 0, body)
+    }
+
+    /// [`Self::routine_loop`] whose cells nobody inside reads are each read
+    /// `ext_reads` times from outside (the multiplicity it lays out).
+    pub fn routine_loop_ext<R: super::routines::Relocate>(
+        &mut self,
+        key: impl Fn() -> String,
+        count: usize,
+        anchors: impl Fn(usize) -> Vec<Addr>,
+        ext_reads: u64,
+        body: impl Fn(&mut Self, usize) -> R,
+    ) -> Vec<R> {
         if self.plain || count == 0 || !super::routines::layout_on() {
             return (0..count).map(|q| body(self, q)).collect();
         }
@@ -588,6 +601,7 @@ impl LfmBuilder {
             &a1,
             &self.const_addrs,
             zero,
+            ext_reads,
         );
         let (tmpl, comp_anchor, abs) = match made {
             Ok(m) => m,
