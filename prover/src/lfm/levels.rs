@@ -3255,13 +3255,25 @@ fn verify_levels_with_points(
     let mut lap = Lap::start();
     let (folded, upper) = if super::routines::layout_on() {
         // PoC A: level 1 under the slot layout, levels 2 on after it.
-        let (build, tables, values, pts) =
-            super::routines::structured::level1(plan, stop, last_level, points[0], grouped)?;
-        lap.stamp("level 1 routines");
+        let (build, shape) =
+            super::routines::structured::level1_shape(plan, stop, last_level, points[0], grouped)?;
+        lap.stamp("level 1 routines shape");
         let child = child_of_build(plan, &build, 1);
-        let up = upper_levels(plan, stop, last_level, last, points, grouped, child, &mut lap);
+        // Levels 2 on beside level 1's fold, as the pieces path does.
+        let (folded, up) = std::thread::scope(|scope| {
+            let beside = scope.spawn(move || {
+                let mut lap = Lap::start();
+                upper_levels(plan, stop, last_level, last, points, grouped, child, &mut lap)
+            });
+            let folded = super::routines::structured::level1_fold(shape);
+            let up = beside
+                .join()
+                .unwrap_or_else(|_| Err("levels 2 on panicked".to_string()));
+            (folded.map(|(t, v, p)| ((build, t, v), p)), up)
+        });
+        lap.stamp("level 1 routines fold");
         let folded: Result<(Level1Pieces, PointsForTables<'_>), String> =
-            Ok(((build, tables, values), std::borrow::Cow::Owned(pts)));
+            folded.map(|(l, p)| (l, std::borrow::Cow::Owned(p)));
         (folded, (up, Vec::new(), Vec::new()))
     } else {
     let shape = shape_in_pieces(

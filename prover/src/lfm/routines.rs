@@ -1996,27 +1996,28 @@ pub(crate) mod structured {
         (w, q)
     }
 
-    /// A9: level 1 for the verifier under the slot layout: the walk without
-    /// the routine bodies, the shape from its rows, every table's
-    /// instruction columns at the file's points. Returns the shape-only
-    /// build, the digested tables, their values and the points a table.
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn level1(
+    /// A9: level 1's shape under the slot layout: the walk without the
+    /// routine bodies, the layout, the shape-only build, the points a table
+    /// and the frame. [`level1_fold`] finishes it.
+    pub(crate) struct Level1Shape {
+        counts: Vec<usize>,
+        laid: Laid,
+        points: Vec<Vec<FEE>>,
+        tables: Vec<(usize, u8, usize)>,
+        frame: LevelFrame,
+        t0: std::time::Instant,
+        walk: f64,
+        layout: f64,
+        shape: f64,
+    }
+
+    pub(crate) fn level1_shape(
         plan: &crate::lfm::whir_block::WhirBlockPlan,
         stop: crate::lfm::levels::LevelStop,
         last: crate::lfm::last_level::LastLevel,
         points: &[Vec<FEE>],
         grouped: bool,
-    ) -> Result<
-        (
-            crate::lfm::wlfm::WlfmBuild,
-            Vec<(usize, u8, usize)>,
-            Vec<Vec<FEE>>,
-            Vec<Vec<FEE>>,
-        ),
-        String,
-    > {
-        use crate::lfm::pieces::fixed_sums;
+    ) -> Result<(crate::lfm::wlfm::WlfmBuild, Level1Shape), String> {
         use crate::lfm::wlfm::{ProgramRows, check_digested_points, table_rows, wlfm_chunk_log};
         let t0 = std::time::Instant::now();
         let threads: usize = std::env::var("POCA_THREADS")
@@ -2065,8 +2066,47 @@ pub(crate) mod structured {
         )
         .map_err(|r| r.text())?;
         let shape = t0.elapsed().as_secs_f64() - walk - layout;
+        let counts = build.artifacts.counts.clone();
+        Ok((build, Level1Shape {
+            counts,
+            laid,
+            points,
+            tables,
+            frame,
+            t0,
+            walk,
+            layout,
+            shape,
+        }))
+    }
+
+    /// [`level1_shape`]'s fold: the digested tables, their values at the
+    /// points, and the points a table.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn level1_fold(
+        s: Level1Shape,
+    ) -> Result<
+        (
+            Vec<(usize, u8, usize)>,
+            Vec<Vec<FEE>>,
+            Vec<Vec<FEE>>,
+        ),
+        String,
+    > {
+        let Level1Shape {
+            counts,
+            laid,
+            points,
+            tables,
+            frame,
+            t0,
+            walk,
+            layout,
+            shape,
+        } = s;
+        let tf = std::time::Instant::now();
         let mut stamps = Stamps::default();
-        let mut sums = fold_level(laid, &frame, &points, &build.artifacts.counts, &mut stamps)?;
+        let mut sums = fold_level(laid, &frame, &points, &counts, &mut stamps)?;
         for (tab, v) in crate::lfm::pieces::fixed_sums_opt(&frame, false).map_err(|r| r.text())? {
             sums.insert(tab, v);
         }
@@ -2076,11 +2116,11 @@ pub(crate) mod structured {
             .collect();
         if std::env::var_os("POCA_STAMPS").is_some() {
             eprintln!(
-                "POCA level 1: walk {:.1} ms, layout {:.1}, shape {:.1}, fold {:.1} (residue {:.1}, slots {:.1}, seq {:.1}, templates {:.1}, contract {:.1}, extras {:.1}), total {:.1} ms",
+                "POCA level 1: walk {:.1} ms, layout {:.1}, shape {:.1}, fold {:.1} (residue {:.1}, slots {:.1}, seq {:.1}, templates {:.1}, contract {:.1}, extras {:.1}); fold ended {:.1} ms after the walk began",
                 walk * 1e3,
                 layout * 1e3,
                 shape * 1e3,
-                (t0.elapsed().as_secs_f64() - walk - layout - shape) * 1e3,
+                tf.elapsed().as_secs_f64() * 1e3,
                 stamps.residue * 1e3,
                 stamps.slots * 1e3,
                 stamps.seq * 1e3,
@@ -2090,7 +2130,7 @@ pub(crate) mod structured {
                 t0.elapsed().as_secs_f64() * 1e3
             );
         }
-        Ok((build, tables, values, points))
+        Ok((tables, values, points))
     }
 
     /// The lean round table's three instruction columns at `z` (one table of
