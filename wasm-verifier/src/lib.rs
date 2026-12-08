@@ -39,7 +39,11 @@ pub fn set_pool_spawns(on: bool) {
 #[cfg(all(feature = "threads", target_arch = "wasm32"))]
 #[wasm_bindgen]
 pub fn set_pool_filter(words: &str) {
-    let words: Vec<String> = words.split(',').filter(|w| !w.is_empty()).map(String::from).collect();
+    let words: Vec<String> = words
+        .split(',')
+        .filter(|w| !w.is_empty())
+        .map(String::from)
+        .collect();
     math::thread::set_pool_filter((!words.is_empty()).then_some(words));
 }
 
@@ -54,7 +58,11 @@ pub fn pool_sites() -> String {
         .join("; ")
 }
 
-#[cfg(all(feature = "threads", target_arch = "wasm32", not(feature = "std-alloc")))]
+#[cfg(all(
+    feature = "threads",
+    target_arch = "wasm32",
+    not(feature = "std-alloc")
+))]
 #[global_allocator]
 static GLOBAL: alloc::ShardedDlmalloc = alloc::ShardedDlmalloc;
 
@@ -107,7 +115,9 @@ struct Verdict {
 
 fn verify(proof: &[u8], trusted: &Trusted<'_>) -> Result<Verdict, String> {
     if proof.len() > MAX_PUBLISHED_BYTES {
-        return Err(format!("the block proof exceeds {MAX_PUBLISHED_BYTES} bytes"));
+        return Err(format!(
+            "the block proof exceeds {MAX_PUBLISHED_BYTES} bytes"
+        ));
     }
     let range = BlockLevelsFile::is_range_published(proof);
     let (compression, file) = if range {
@@ -146,8 +156,7 @@ pub fn verify_stark(proof_bytes: &[u8], vk_bytes: &[u8]) -> Result<bool, JsValue
 pub fn verify_stark_report(proof_bytes: &[u8], vk_bytes: &[u8]) -> Result<String, JsValue> {
     console_error_panic_hook::set_once();
     let trusted = parse_vk(vk_bytes).map_err(|e| JsValue::from_str(&e))?;
-    let (verdict, stamps) =
-        prover::lfm::verify_stamps::record(|| verify(proof_bytes, &trusted));
+    let (verdict, stamps) = prover::lfm::verify_stamps::record(|| verify(proof_bytes, &trusted));
     let verdict = verdict.map_err(|e| JsValue::from_str(&e))?;
     let mut json = String::from("{");
     json += &format!("\"valid\":{}", verdict.output.is_ok());
@@ -159,7 +168,10 @@ pub fn verify_stark_report(proof_bytes: &[u8], vk_bytes: &[u8]) -> Result<String
         Ok(out) => {
             json += &format!(",\"chain_id\":{}", out.chain_id);
             json += &format!(",\"chain_config_hash\":\"{}\"", out.chain_config_hash);
-            json += &format!(",\"initial_state_hash\":\"{}\"", hex(&out.initial_state_hash));
+            json += &format!(
+                ",\"initial_state_hash\":\"{}\"",
+                hex(&out.initial_state_hash)
+            );
             json += &format!(",\"final_state_hash\":\"{}\"", hex(&out.final_state_hash));
             json += &format!(",\"last_block_hash\":\"{}\"", hex(&out.last_block_hash));
         }

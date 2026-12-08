@@ -192,6 +192,10 @@ unsafe impl GlobalAlloc for ShardedDlmalloc {
         let guard = owner(ptr).lock();
         // SAFETY: `ptr` came from this heap with `layout`; a moved block
         // stays in the same heap.
-        unsafe { guard.heap().realloc(ptr, layout.size(), layout.align(), new_size) }
+        unsafe {
+            guard
+                .heap()
+                .realloc(ptr, layout.size(), layout.align(), new_size)
+        }
     }
 }

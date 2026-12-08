@@ -23,7 +23,11 @@ pub use std::thread::{Scope, ScopedJoinHandle, scope};
 ))]
 pub use serial::{Scope, ScopedJoinHandle, scope};
 
-#[cfg(all(target_family = "wasm", target_feature = "atomics", feature = "parallel"))]
+#[cfg(all(
+    target_family = "wasm",
+    target_feature = "atomics",
+    feature = "parallel"
+))]
 pub use pooled::{Scope, ScopedJoinHandle, pool_sites, scope, set_pool_filter, set_pool_spawns};
 
 /// `std::thread::available_parallelism` natively; on wasm the rayon pool's
@@ -33,7 +37,11 @@ pub fn available_parallelism() -> std::io::Result<core::num::NonZeroUsize> {
     {
         std::thread::available_parallelism()
     }
-    #[cfg(all(target_family = "wasm", target_feature = "atomics", feature = "parallel"))]
+    #[cfg(all(
+        target_family = "wasm",
+        target_feature = "atomics",
+        feature = "parallel"
+    ))]
     {
         Ok(core::num::NonZeroUsize::new(rayon::current_num_threads())
             .unwrap_or(core::num::NonZeroUsize::MIN))
@@ -105,7 +113,11 @@ mod serial {
     }
 }
 
-#[cfg(all(target_family = "wasm", target_feature = "atomics", feature = "parallel"))]
+#[cfg(all(
+    target_family = "wasm",
+    target_feature = "atomics",
+    feature = "parallel"
+))]
 mod pooled {
     //! A scope opened off the rayon pool (the thread that called the
     //! verifier) queues its spawns as rayon jobs and waits for them on a

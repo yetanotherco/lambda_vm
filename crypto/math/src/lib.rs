@@ -15,9 +15,9 @@ pub mod fft;
 #[cfg(feature = "alloc")]
 pub mod polynomial;
 #[cfg(feature = "std")]
-pub mod trace;
-#[cfg(feature = "std")]
 pub mod thread;
+#[cfg(feature = "std")]
+pub mod trace;
 
 #[cfg(test)]
 pub mod tests;

@@ -938,7 +938,7 @@ pub fn wait_for_batched_tree_opening(rows: usize, interactions: usize) -> bool {
     #[cfg(feature = "cuda")]
     {
         use std::time::Duration;
-use web_time::Instant;
+        use web_time::Instant;
 
         let cells = rows * interactions.next_power_of_two();
         let asked = math_cuda::gkr::padded_peak_bytes(rows * interactions, cells);
