@@ -1935,6 +1935,62 @@ pub(crate) fn check_seats(piece: &SealedPiece, seats: &[([u64; 4], u64)]) -> Res
     Ok(())
 }
 
+/// A sealed piece's constants as it made them: `(value, address)`, in the
+/// order it made them ([`check_seats`]'s list).
+pub(crate) fn made_of(piece: &SealedPiece) -> Vec<([u64; 4], u64)> {
+    piece
+        .instrs
+        .iter()
+        .filter_map(|instr| match instr {
+            Instr::Const { out, value, .. } => Some((
+                core::array::from_fn(|i| GoldilocksField::canonical(value[i].value())),
+                out.0,
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The constants the parts made, as they were emitted and checked, by
+/// address: the part that made each one and its value.
+#[derive(Debug, Default)]
+pub(crate) struct MadeConsts(HashMap<u64, (usize, [u64; 4])>);
+
+impl MadeConsts {
+    /// Part `k`'s constants as it made them; refused when another part made
+    /// a constant at one of their addresses.
+    pub(crate) fn add(&mut self, k: usize, made: &[([u64; 4], u64)]) -> Result<(), Refusal> {
+        for &(value, addr) in made {
+            if let Some((j, _)) = self.0.insert(addr, (k, value)) {
+                return piece_err(format!(
+                    "parts {j} and {k} both make a constant at address {addr}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// ★ Every seed part `k`'s builder took (`resume_at`'s constants, each
+    /// `(value, address)`) is a constant an earlier part made at that address
+    /// with that value. [`check_seats`] holds a part to its own constants
+    /// only; this ties the constants it was handed to the parts that made
+    /// them, so a seed at another address cannot rewire the part's reads.
+    pub(crate) fn check_seeds(&self, k: usize, seeds: &[([u64; 4], u64)]) -> Result<(), Refusal> {
+        for &(value, addr) in seeds {
+            match self.0.get(&addr) {
+                Some(&(j, made)) if j < k && made == value => {}
+                held => {
+                    return piece_err(format!(
+                        "part {k} was seeded with a constant at address {addr} that no earlier \
+                         part made there with that value (made there: {held:?})"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Tests only: one cell of one piece's rows changed after they are made,
 /// before they are checked, on this thread ([`consume`]).
 #[cfg(test)]

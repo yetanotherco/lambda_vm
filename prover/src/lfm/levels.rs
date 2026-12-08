@@ -3662,7 +3662,7 @@ pub(crate) fn fold_in_pieces<'a>(
     // (`check_made`: the parts together are the one builder's program) and
     // to its rows; the groups on the workers, the tail once every group's
     // bus fractions are known, the front last (the join).
-    use super::pieces::{FOLD_CHUNK, PartFolder, check_made, const_seats};
+    use super::pieces::{FOLD_CHUNK, MadeConsts, PartFolder, check_made, const_seats, made_of};
     use super::whir_block::PartAlone;
     let frame = std::sync::Arc::new(frame);
     let seats = const_seats(&counts, &pieces)?;
@@ -3684,6 +3684,10 @@ pub(crate) fn fold_in_pieces<'a>(
         }))
         .collect();
     let (front, front_at) = plan.emit_front_alone(of)?;
+    // Every constant the parts make, as emitted and checked: each seed a
+    // later part was handed is held to it (`MadeConsts::check_seeds`).
+    let mut made = MadeConsts::default();
+    made.add(0, &made_of(&front)).map_err(|r| r.text())?;
     let end_of = |k: usize| {
         pieces
             .first_addrs
@@ -3717,7 +3721,8 @@ pub(crate) fn fold_in_pieces<'a>(
     ats.push(at);
     type Fractions = Vec<(super::builder::Ext, super::builder::Ext)>;
     // Group `i` (part `k = i + 1`) emitted, checked and folded.
-    let fold_group = |i: usize| -> Result<(super::pieces::PieceOut, Fractions, f64), String> {
+    type Made = Vec<([u64; 4], u64)>;
+    let fold_group = |i: usize| -> Result<(super::pieces::PieceOut, Fractions, Made, f64), String> {
         let t = std::time::Instant::now();
         let k = i + 1;
         let first = *pieces
@@ -3743,6 +3748,7 @@ pub(crate) fn fold_in_pieces<'a>(
         piece_at(k, &out.piece)?;
         let folder = out.folder.ok_or("the group's folder")?;
         check_made(first, folder.made(), &seats[k]).map_err(|r| r.text())?;
+        let made = folder.made().to_vec();
         if folder.publishes() {
             return Err(format!(
                 "not admissible (level 1 in pieces): group piece {k} publishes"
@@ -3772,7 +3778,7 @@ pub(crate) fn fold_in_pieces<'a>(
                 checked.rows, pieces.rows[k]
             ));
         }
-        Ok((checked, out.outputs, t.elapsed().as_secs_f64()))
+        Ok((checked, out.outputs, made, t.elapsed().as_secs_f64()))
     };
     let panicked = |k: usize, panic: Box<dyn std::any::Any + Send>| {
         format!(
@@ -3798,7 +3804,7 @@ pub(crate) fn fold_in_pieces<'a>(
     // The groups on the workers; under the tests on this thread, which holds
     // a test's emitter faults (thread-local), unless a test asks for the
     // workers.
-    type Folded = Result<(super::pieces::PieceOut, Fractions, f64), String>;
+    type Folded = Result<(super::pieces::PieceOut, Fractions, Made, f64), String>;
     let mut done: Vec<Option<Folded>> = (0..groups.len()).map(|_| None).collect();
     if fold_on_workers() && workers > 1 {
         let next = std::sync::atomic::AtomicUsize::new(0);
@@ -3844,7 +3850,8 @@ pub(crate) fn fold_in_pieces<'a>(
             continue;
         };
         #[allow(unused_mut)]
-        let (mut out, fractions, secs) = r?;
+        let (mut out, fractions, group_made, secs) = r?;
+        made.add(k, &group_made).map_err(|r| r.text())?;
         busy.push(secs);
         outputs.extend(fractions);
         #[cfg(test)]
@@ -3863,19 +3870,31 @@ pub(crate) fn fold_in_pieces<'a>(
             groups.len()
         ));
     }
+    // Each group's seeds, against what the parts before it made.
+    for k in 1..=groups.len() {
+        made.check_seeds(k, &taken[..ends[k]])
+            .map_err(|r| r.text())?;
+    }
     // The tail, over every group's bus fractions.
     let k = groups.len() + 1;
+    #[allow(unused_mut)]
+    let mut tail_seeds = taken[..ends[k]].to_vec();
+    #[cfg(test)]
+    if fault == test_hooks::PiecesFault::SeedMoved && tail_seeds.len() > 1 {
+        tail_seeds[0].1 = tail_seeds[1].1;
+    }
     let tail = plan.emit_part_alone(
         of,
         PartAlone::Tail(&outputs),
         pieces.first_addrs[k],
         pieces.starts[k].cap_tables,
-        &taken[..ends[k]],
+        &tail_seeds,
         ats[groups.len()],
         None,
     )?;
     piece_at(k, &tail.piece)?;
     super::pieces::check_seats(&tail.piece, &seats[k]).map_err(|r| r.text())?;
+    made.check_seeds(k, &tail_seeds).map_err(|r| r.text())?;
     let (num_addrs, arena_lens) = (tail.num_addrs, tail.arena_lens);
     let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         #[cfg(test)]

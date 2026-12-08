@@ -36,6 +36,8 @@ pub(crate) enum PiecesFault {
     CountMoved,
     /// A panic while a piece is checked.
     PanicInPiece,
+    /// The tail's first seed moved to its second seed's address.
+    SeedMoved,
 }
 
 std::thread_local! {

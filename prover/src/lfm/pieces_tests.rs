@@ -1329,6 +1329,10 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
             "the verifier's derivation panicked on this statement (piece 1: a test's panic while \
              a piece is checked)",
         ),
+        (
+            PiecesFault::SeedMoved,
+            "was seeded with a constant at address",
+        ),
     ] {
         let (refused, _) = {
             let _fault = test_hooks::pieces_fault(fault);
@@ -2496,4 +2500,211 @@ fn a_counting_builder_is_not_finished() {
     let mut b = lean_builder();
     b.count_from_here(4, 0);
     drop(b.finish());
+}
+
+/// ★ A later part emitted alone from a wrong seed, through the fold pass's
+/// own steps (`emit_part_alone`'s `resume_at`, `check_seats`,
+/// `MadeConsts::check_seeds` against what the earlier parts made, then the
+/// pieces' checks and the join with the other honest pieces): a seed with
+/// another seeded constant's value, a seed with a value no constant has, a
+/// seed at another seeded constant's address, an opening-part constant
+/// seeded at another constant's address, and a seed pointing at an
+/// opening-part constant's address. Each is refused by the step named for
+/// it, and the honest seeds give the whole program's columns. Without
+/// `check_seeds` the two seeds at another address are admitted with other
+/// columns: the check is what refuses them.
+#[test]
+fn a_part_emitted_alone_from_a_wrong_seed_is_refused() {
+    use super::whir_block::{PartAlone, PartsOf};
+    let f = fixture();
+    let plan = super::whir_block::words_tests::default_level_1_fixture_plan();
+    let counts = plan.count_closed_block_parts(1).expect("the count pass");
+    let predicted = super::pieces::plan_pieces(&counts, f.parts.b3_lean).expect("the plan");
+    let seats = super::pieces::const_seats(&counts, &predicted).expect("the seats");
+    let taken: Vec<([u64; 4], u64)> = seats.iter().flatten().copied().collect();
+    let mut ends = vec![0usize];
+    for s in &seats {
+        ends.push(ends.last().copied().unwrap_or(0) + s.len());
+    }
+    let points = points_for(&f.num_vars, &f.counts, 13);
+    let frame = f.frame(&points);
+    let pieces = &f.pieces;
+    let groups = plan.partition().leaf(0).to_vec();
+    let (_, front_at) = plan
+        .emit_front_alone(PartsOf::Closed)
+        .expect("the front alone");
+    // The first later part (a group or the tail) that reads a constant an
+    // earlier group made (a seed), and that seed.
+    let (k, j) = (2..=groups.len() + 1)
+        .find_map(|k| {
+            taken[..ends[k]]
+                .iter()
+                .position(|(_, a)| pieces[k].outside.iter().any(|(r, _)| r == a))
+                .map(|j| (k, j))
+        })
+        .expect("a part reading an earlier group's constant");
+    let seeds = taken[..ends[k]].to_vec();
+    let at = front_at
+        + counts.groups[..(k - 1).min(groups.len())]
+            .iter()
+            .map(|c| c.arena_words)
+            .sum::<u32>();
+    // The groups' bus fractions, each group emitted alone from its honest
+    // seeds: what the tail reads.
+    let mut outputs = Vec::new();
+    let mut group_at = front_at;
+    for (i, &g) in groups.iter().enumerate() {
+        let alone = plan
+            .emit_part_alone(
+                PartsOf::Closed,
+                PartAlone::Group(g),
+                predicted.first_addrs[i + 1],
+                predicted.starts[i + 1].cap_tables,
+                &taken[..ends[i + 1]],
+                group_at,
+                None,
+            )
+            .expect("a group alone");
+        group_at += counts.groups[i].arena_words;
+        outputs.extend(alone.outputs);
+    }
+    // An opening-part constant the part reads (else the front's first).
+    let front_const = |a: u64| {
+        pieces[0].instrs.iter().find_map(|i| match i {
+            Instr::Const { out, value, .. } if out.0 == a => Some(key_of(value)),
+            _ => None,
+        })
+    };
+    let (front_addr, front_value) = pieces[k]
+        .outside
+        .iter()
+        .find_map(|&(a, _)| front_const(a).map(|v| (a, v)))
+        .or_else(|| {
+            pieces[0].instrs.iter().find_map(|i| match i {
+                Instr::Const { out, value, .. } => Some((out.0, key_of(value))),
+                _ => None,
+            })
+        })
+        .expect("an opening-part constant");
+    println!(
+        "PIECES RULE target: part {k} of {} (the tail is {}), seed {j} of {}; opening-part \
+         constant at {front_addr} read by it: {}",
+        pieces.len(),
+        groups.len() + 1,
+        seeds.len(),
+        pieces[k].outside.iter().any(|&(a, _)| a == front_addr)
+    );
+    let other = (j + 1) % seeds.len();
+    assert_ne!(other, j, "two seeds");
+    // The fold pass's steps on group `k` emitted alone from `seeds`.
+    let mut made = super::pieces::MadeConsts::default();
+    for (p, piece) in pieces.iter().enumerate().take(k) {
+        made.add(p, &super::pieces::made_of(piece))
+            .expect("the honest parts make each constant once");
+    }
+    let attempt = |seeds: &[([u64; 4], u64)], seed_check: bool| -> Result<Vec<Vec<FEE>>, String> {
+        let alone = plan
+            .emit_part_alone(
+                PartsOf::Closed,
+                match groups.get(k - 1) {
+                    Some(&g) => PartAlone::Group(g),
+                    None => PartAlone::Tail(&outputs),
+                },
+                predicted.first_addrs[k],
+                predicted.starts[k].cap_tables,
+                seeds,
+                at,
+                None,
+            )
+            .map_err(|e| format!("resume_at or the emission: {e}"))?;
+        super::pieces::check_seats(&alone.piece, &seats[k])
+            .map_err(|r| format!("check_seats: {}", r.text()))?;
+        if seed_check {
+            made.check_seeds(k, seeds)
+                .map_err(|r| format!("check_seeds: {}", r.text()))?;
+        }
+        let mut mutated = pieces.clone();
+        mutated[k] = alone.piece;
+        f.run(&mutated, &f.starts, &f.parts.declared, &frame)
+            .map_err(|r| format!("the pieces' checks or the join: {}", r.text()))
+    };
+    let honest = attempt(&seeds, true).expect("the honest seeds are admitted");
+    assert_eq!(honest, f.whole(&points), "the honest seeds' columns");
+    // Each mutant, the step that refuses it.
+    let mut mutants: Vec<(&str, Seeds, &str)> = Vec::new();
+    let mut m = seeds.clone();
+    m[j].0 = seeds[other].0;
+    mutants.push((
+        "a seed with another seeded constant's value",
+        m,
+        "resume_at",
+    ));
+    let fresh = [7u64, 7, 7, 7];
+    assert!(
+        taken.iter().all(|(v, _)| *v != fresh) && front_const_value_absent(&pieces[0], fresh),
+        "a value no constant has"
+    );
+    let mut m = seeds.clone();
+    m[j].0 = fresh;
+    mutants.push(("a seed with a value no constant has", m, "check_seats"));
+    let mut m = seeds.clone();
+    m[j].1 = seeds[other].1;
+    mutants.push((
+        "a seed at another seeded constant's address",
+        m,
+        "check_seeds",
+    ));
+    let mut m = seeds.clone();
+    m.push((front_value, seeds[j].1));
+    mutants.push((
+        "an opening-part constant seeded at another constant's address",
+        m,
+        "resume_at",
+    ));
+    let mut m = seeds.clone();
+    m[j].1 = front_addr;
+    mutants.push((
+        "a seed at an opening-part constant's address",
+        m,
+        "check_seeds",
+    ));
+    for (name, m, by) in &mutants {
+        match attempt(m, true) {
+            Ok(_) => panic!("{name}: ACCEPTED"),
+            Err(why) => {
+                println!("PIECES RULE {name}: refused by {why}");
+                let step = if why.starts_with("resume_at") {
+                    "resume_at"
+                } else {
+                    why.split(':').next().unwrap_or("")
+                };
+                assert_eq!(step, *by, "{name}: refused by {why}");
+            }
+        }
+        // The new check is load-bearing: without it, a seed at another
+        // address is admitted, with columns that are not the program's.
+        if *by == "check_seeds" {
+            let sums = attempt(m, false).expect("admitted without check_seeds");
+            assert_ne!(sums, honest, "{name}: other columns");
+            println!("PIECES RULE {name}: without check_seeds, admitted with other columns");
+        }
+    }
+}
+
+/// A part builder's seeds: each constant's value and address.
+type Seeds = Vec<([u64; 4], u64)>;
+
+/// Whether no constant of `piece` has `value`.
+fn front_const_value_absent(piece: &SealedPiece, value: [u64; 4]) -> bool {
+    piece.instrs.iter().all(|i| match i {
+        Instr::Const { value: v, .. } => key_of(v) != value,
+        _ => true,
+    })
+}
+
+/// A constant's value as the builder's pool keys it: its words, canonical.
+fn key_of(value: &super::LfmWord) -> [u64; 4] {
+    core::array::from_fn(|i| {
+        <GoldilocksField as math::field::traits::IsPrimeField>::canonical(value[i].value())
+    })
 }
