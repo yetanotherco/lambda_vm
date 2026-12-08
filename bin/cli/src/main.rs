@@ -325,10 +325,12 @@ enum Commands {
 
         /// Prove several blocks in this one process, one after another: a file
         /// listing one private input path a line (blank lines and lines
-        /// starting with `#` are skipped). Each proof is written to
-        /// `--output-dir` as `<input file stem>.proof`, and each block prints
-        /// a `BLOCK SERIES` line with the levels driver's clock and the
-        /// block's wall (input read to proof written). The pinned pool is
+        /// starting with `#` are skipped; an input may repeat). Each proof is
+        /// written to `--output-dir` as `<position>-<input file stem>.proof`,
+        /// and each block prints a `BLOCK SERIES` line with the levels
+        /// driver's clock, the block's wall (input read to proof written) and
+        /// the memory after it (resident set, peak, free memory, compaction
+        /// stalls and huge page fallbacks during the block; Linux). The pinned pool is
         /// locked once, by the first block. A failed block is reported and
         /// the next one proved; the exit fails if any block failed.
         #[arg(
@@ -807,8 +809,10 @@ fn cmd_prove_block_levels(
 
 /// `prove --inputs`: every listed block proved in turn by this one process
 /// (the pinned pool locked once, by the first), each proof written to
-/// `output_dir` as `<input file stem>.proof`. A block's failure is printed
-/// and the next block proved; the result is an error if any block failed.
+/// `output_dir` as `<position>-<input file stem>.proof`. A block's failure is
+/// printed and the next block proved; the result is an error if any block
+/// failed. Each block's line carries the process's memory after it
+/// ([`ProcMemory`]), so a long series shows growth or fragmentation.
 fn cmd_prove_block_series(
     elf: &Path,
     inputs: &Path,
@@ -828,6 +832,7 @@ fn cmd_prove_block_series(
     let total = blocks.len();
     let series = Instant::now();
     let mut failed = Vec::new();
+    let mut memory = ProcMemory::read();
     for (index, (input, output)) in blocks.iter().enumerate() {
         let wall = Instant::now();
         let proved = std::fs::read(input)
@@ -836,16 +841,19 @@ fn cmd_prove_block_series(
                 prove_block_to(&elf, &bytes, output, time, digest, level, stream_wrap)
             });
         let wall = wall.elapsed().as_secs_f64();
+        let after = ProcMemory::read();
+        let mem = after.line(&memory);
+        memory = after;
         match proved {
             Ok(levels) => println!(
-                "BLOCK SERIES {}/{total}: {} · levels {levels:.3}s · wall {wall:.3}s · proof {}",
+                "BLOCK SERIES {}/{total}: {} · levels {levels:.3}s · wall {wall:.3}s · {mem} · proof {}",
                 index + 1,
                 input.display(),
                 output.display()
             ),
             Err(e) => {
                 println!(
-                    "BLOCK SERIES {}/{total}: {} · FAILED after {wall:.3}s: {e}",
+                    "BLOCK SERIES {}/{total}: {} · FAILED after {wall:.3}s · {mem}: {e}",
                     index + 1,
                     input.display()
                 );
@@ -871,10 +879,10 @@ fn cmd_prove_block_series(
 
 /// The input paths `prove --inputs` lists (one a line; blank lines and lines
 /// starting with `#` skipped, surrounding spaces ignored), each with its proof
-/// path in `output_dir`: `<input file stem>.proof`. Refuses an empty list and
-/// two inputs with the same stem (one proof would overwrite the other).
+/// path in `output_dir`: `<position>-<input file stem>.proof`, the position
+/// 1-based and three digits wide, so a list may name an input more than once.
+/// Refuses an empty list.
 fn series_outputs(list: &str, output_dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
-    let mut stems = std::collections::BTreeSet::new();
     let mut out = Vec::new();
     for line in list.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
@@ -884,20 +892,70 @@ fn series_outputs(list: &str, output_dir: &Path) -> Result<Vec<(PathBuf, PathBuf
         let stem = input
             .file_stem()
             .ok_or_else(|| format!("the input {line:?} names no file"))?
-            .to_os_string();
-        if !stems.insert(stem.clone()) {
-            return Err(format!(
-                "two inputs share the file stem {stem:?}: their proofs would collide"
-            ));
-        }
-        let mut name = stem;
-        name.push(".proof");
+            .to_string_lossy()
+            .into_owned();
+        let name = format!("{:03}-{stem}.proof", out.len() + 1);
         out.push((input, output_dir.join(name)));
     }
     if out.is_empty() {
         return Err("the input list names no input".into());
     }
     Ok(out)
+}
+
+/// The process's and the machine's memory, read from `/proc` (Linux; every
+/// field `None` elsewhere): resident set and its peak, free memory, and the
+/// compaction stalls and transparent huge page fallbacks counted so far.
+struct ProcMemory {
+    rss_kib: Option<u64>,
+    hwm_kib: Option<u64>,
+    free_kib: Option<u64>,
+    compact_stall: Option<u64>,
+    thp_fault_fallback: Option<u64>,
+}
+
+impl ProcMemory {
+    fn read() -> Self {
+        let field = |text: &Option<String>, key: &str| {
+            text.as_deref()?
+                .lines()
+                .find_map(|l| l.strip_prefix(key))
+                .and_then(|rest| rest.split_whitespace().next()?.parse().ok())
+        };
+        let status = std::fs::read_to_string("/proc/self/status").ok();
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
+        let vmstat = std::fs::read_to_string("/proc/vmstat").ok();
+        Self {
+            rss_kib: field(&status, "VmRSS:"),
+            hwm_kib: field(&status, "VmHWM:"),
+            free_kib: field(&meminfo, "MemFree:"),
+            compact_stall: field(&vmstat, "compact_stall "),
+            thp_fault_fallback: field(&vmstat, "thp_fault_fallback "),
+        }
+    }
+
+    /// `rss … · peak … · memfree … · compact_stall +n · thp_fault_fallback +n`,
+    /// the counters as their change since `before`.
+    fn line(&self, before: &Self) -> String {
+        let gib = |kib: Option<u64>| {
+            kib.map_or_else(
+                || "n/a".to_string(),
+                |k| format!("{:.2} GiB", k as f64 / f64::from(1u32 << 20)),
+            )
+        };
+        let delta = |now: Option<u64>, then: Option<u64>| match (now, then) {
+            (Some(now), Some(then)) => format!("+{}", now.saturating_sub(then)),
+            _ => "n/a".to_string(),
+        };
+        format!(
+            "rss {} · peak {} · memfree {} · compact_stall {} · thp_fault_fallback {}",
+            gib(self.rss_kib),
+            gib(self.hwm_kib),
+            gib(self.free_kib),
+            delta(self.compact_stall, before.compact_stall),
+            delta(self.thp_fault_fallback, before.thp_fault_fallback),
+        )
+    }
 }
 
 /// Prove one block and write its published file to `output`, with `prove`'s
@@ -1821,21 +1879,43 @@ mod tests {
     }
 
     /// The input list: one path a line, blanks and `#` lines skipped, each
-    /// proof named after its input's stem; an empty list and a repeated stem
-    /// are refused.
+    /// proof named by its position and its input's stem, so an input may
+    /// repeat; an empty list is refused.
     #[test]
     fn the_series_list_names_one_proof_per_input() {
         let dir = Path::new("out");
-        let got = series_outputs("# blocks\n/a/b1.bin\n\n  /c/b2.bin  \n", dir).unwrap();
+        let list = "# blocks\n/a/b1.bin\n\n  /c/b2.bin  \n/a/b1.bin\n";
+        let got = series_outputs(list, dir).unwrap();
         assert_eq!(
             got,
             vec![
-                (PathBuf::from("/a/b1.bin"), dir.join("b1.proof")),
-                (PathBuf::from("/c/b2.bin"), dir.join("b2.proof")),
+                (PathBuf::from("/a/b1.bin"), dir.join("001-b1.proof")),
+                (PathBuf::from("/c/b2.bin"), dir.join("002-b2.proof")),
+                (PathBuf::from("/a/b1.bin"), dir.join("003-b1.proof")),
             ]
         );
         assert!(series_outputs("# none\n\n", dir).is_err());
-        assert!(series_outputs("/a/b1.bin\n/c/b1.bin\n", dir).is_err());
+    }
+
+    /// A block's memory line: the counters as changes, unread fields `n/a`.
+    #[test]
+    fn the_series_memory_line_reports_changes() {
+        let at = |stall, rss| ProcMemory {
+            rss_kib: rss,
+            hwm_kib: Some(2 << 20),
+            free_kib: None,
+            compact_stall: stall,
+            thp_fault_fallback: Some(7),
+        };
+        assert_eq!(
+            at(Some(15), Some(1 << 20)).line(&at(Some(10), None)),
+            "rss 1.00 GiB · peak 2.00 GiB · memfree n/a · compact_stall +5 · thp_fault_fallback +0"
+        );
+        assert!(
+            at(None, None)
+                .line(&at(Some(1), None))
+                .contains("compact_stall n/a")
+        );
     }
 
     /// `prove-base` proves the default block's base: it takes no format flag.
