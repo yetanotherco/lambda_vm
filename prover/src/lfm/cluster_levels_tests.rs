@@ -2584,8 +2584,10 @@ fn range_and_default_readers_refuse_other_versions_before_derivation() {
 }
 
 fn a_join_with_either_format_pin_changed_is_refused() {
+    use crate::block_whir::{B3Rounds, block_format_tag};
+
     let f = fixture();
-    let new = crate::block_whir::BlockFormat::DEFAULT;
+    let default = BlockFormat::DEFAULT;
     let proof = join_proof();
     let verdict = |format: &BlockFormat| {
         derive_join(&f.elf, format, f.base.statement(), &f.map, PROFILE, true).and_then(
@@ -2594,12 +2596,26 @@ fn a_join_with_either_format_pin_changed_is_refused() {
             },
         )
     };
-    verdict(&new).expect("the join verifies under the range format");
-    {
-        let format = BlockFormat {
-            b3_rounds: crate::block_whir::B3Rounds::WHIR3,
-            ..new
-        };
+    verdict(&default).expect("the join verifies under the range format");
+    let default_tag = block_format_tag(&default);
+    for format in [
+        BlockFormat {
+            b3_rounds: B3Rounds::Whir {
+                shrink: 2,
+                caps_by_q: true,
+            },
+            ..default
+        },
+        BlockFormat {
+            group_polys: 3,
+            ..default
+        },
+    ] {
+        assert_ne!(
+            block_format_tag(&format),
+            default_tag,
+            "mutation kept the default format tag"
+        );
         assert!(verdict(&format).is_err(), "accepted under {format:?}");
     }
 }
