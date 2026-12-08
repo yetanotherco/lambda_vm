@@ -1270,6 +1270,26 @@ impl HistoryOverlay {
             .find(|&&(base, len, _)| address.wrapping_sub(base) < len)
             .map(|&(base, _, at)| at + address.wrapping_sub(base) as usize)
     }
+
+    /// The index of the cell of `address` when [`Self::find`] finds the
+    /// `count` bytes from it at consecutive indices: the first range holding
+    /// `address` holds them all and no earlier range holds any of them.
+    /// `None` sends the caller byte by byte.
+    #[inline]
+    fn find_run(&self, address: u64, count: usize) -> Option<usize> {
+        let count = count as u64;
+        let k = self
+            .ranges
+            .iter()
+            .position(|&(base, len, _)| address.wrapping_sub(base) < len)?;
+        let (base, len, at) = self.ranges[k];
+        let off = address.wrapping_sub(base);
+        let end = address.checked_add(count)?;
+        let before_clear = self.ranges[..k]
+            .iter()
+            .all(|&(b, l, _)| b.saturating_add(l) <= address || end <= b);
+        (off + count <= len && before_clear).then_some(at + off as usize)
+    }
 }
 
 /// No page: page bases are multiples of the page size, so never odd.
@@ -1431,7 +1451,14 @@ impl MemoryState {
     fn read_bytes(&mut self, base_address: u64, count: usize) -> ([u32; 8], [u64; 8]) {
         let mut values = [0u32; 8];
         let mut timestamps = [0u64; 8];
-        if self.overlay.is_some() {
+        if let Some(overlay) = &self.overlay {
+            if let Some(at) = overlay.find_run(base_address, count) {
+                for i in 0..count {
+                    values[i] = u32::from(overlay.values[at + i]);
+                    timestamps[i] = overlay.timestamps[at + i];
+                }
+                return (values, timestamps);
+            }
             for i in 0..count {
                 let (val, ts) = self.read_byte(base_address.wrapping_add(i as u64));
                 values[i] = val as u32;
@@ -1467,7 +1494,14 @@ impl MemoryState {
 
     /// Write multiple bytes from a value.
     fn write_bytes(&mut self, base_address: u64, value: u64, count: usize, timestamp: u64) {
-        if self.overlay.is_some() {
+        if let Some(overlay) = &mut self.overlay {
+            if let Some(at) = overlay.find_run(base_address, count) {
+                for i in 0..count {
+                    overlay.values[at + i] = (value >> (i * 8)) as u8;
+                    overlay.timestamps[at + i] = timestamp;
+                }
+                return;
+            }
             for i in 0..count {
                 let byte = ((value >> (i * 8)) & 0xFF) as u8;
                 self.write_byte(base_address.wrapping_add(i as u64), byte, timestamp);
