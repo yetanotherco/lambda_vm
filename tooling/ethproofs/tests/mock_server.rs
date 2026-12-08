@@ -7,12 +7,14 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use ethproofs_client::client::{DryRun, Http, PostOutcome, Sink, url_may_carry_key};
 use ethproofs_client::payload::{BlockRef, CreateCluster, DeploymentType, Proved, verifier_id};
-use ethproofs_client::pipeline::{BlockJob, Tools, Witness, run_block};
+use ethproofs_client::pipeline::{
+    BlockJob, Timeline, Tools, Verifier, Witness, run_block, start_follower,
+};
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug)]
@@ -461,6 +463,76 @@ fn an_already_proved_block_is_skipped() {
         );
         assert_eq!(mock.requests().last().unwrap().path, last_path);
         assert!(!job.work_dir.join(format!("proof_{BLOCK}.bin")).exists());
+    }
+}
+
+#[test]
+fn the_follower_overlaps_status_posts_with_work() {
+    fn wait_for(path: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !path.exists() {
+            assert!(Instant::now() < deadline, "waiting for {}", path.display());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    for queued_status in [200, 409] {
+        let dir = tempfile::tempdir().unwrap();
+        let job = job(dir.path());
+        let mut tools = fake_tools(dir.path(), BLOCK, "mainnet", 0);
+        tools.replay = Some(script(
+            dir.path(),
+            "replay",
+            &format!("printf '{{}}' > \"$7/cache_mainnet_{BLOCK}.json\""),
+        ));
+        let job = BlockJob {
+            witness: Witness::Rpc {
+                url: "http://127.0.0.1:1".into(),
+                network: "mainnet".into(),
+            },
+            ..job
+        };
+        let verifier = Verifier::build(&tools, &job.elf, dir.path(), job.compression).unwrap();
+        let work = job.work_dir.clone();
+        let location = work.clone();
+        let mut replies = vec![(queued_status, "{}")];
+        let mut expected = vec!["/api/v0/proofs/queued"];
+        if queued_status == 200 {
+            replies.extend([(200, "{}"), (200, "{}")]);
+            expected.extend(["/api/v0/proofs/proving", "/api/v0/proofs/proved"]);
+        }
+        let mock = Mock::start_observing(replies, move |path| match path {
+            "/api/v0/proofs/queued" => {
+                wait_for(&location.join(format!("input_{BLOCK}.bin")));
+                assert!(!location.join(format!("proof_{BLOCK}.bin")).exists());
+            }
+            "/api/v0/proofs/proving" => wait_for(&location.join(format!("prove_{BLOCK}.log"))),
+            "/api/v0/proofs/proved" => {
+                assert!(!location.join(format!("verify_{BLOCK}.log")).exists());
+            }
+            _ => panic!("unexpected request {path}"),
+        });
+        let follower = start_follower(
+            tools,
+            None,
+            verifier,
+            Box::new(http(&mock.url)),
+            Box::new(http(&mock.url)),
+            Box::new(http(&mock.url)),
+        );
+        assert!(follower.enqueue(job, Timeline::new(BLOCK, None, SystemTime::now())));
+        follower.shutdown().unwrap();
+        assert_eq!(
+            work.join(format!("prove_{BLOCK}.log")).exists(),
+            queued_status == 200
+        );
+        assert_eq!(
+            work.join(format!("verify_{BLOCK}.log")).exists(),
+            queued_status == 200
+        );
+        let seen = mock.requests();
+        let paths: Vec<_> = seen.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, expected);
     }
 }
 
