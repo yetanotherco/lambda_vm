@@ -2606,7 +2606,7 @@ pub fn child_of(plan: &WhirBlockPlan, level: &Level) -> WlfmChild {
     child_of_build(plan, &level.build, 1)
 }
 
-fn child_of_build(plan: &WhirBlockPlan, build: &WlfmBuild, index: usize) -> WlfmChild {
+pub(super) fn child_of_build(plan: &WhirBlockPlan, build: &WlfmBuild, index: usize) -> WlfmChild {
     let carried = if build.artifacts.prep == WlfmPrep::Digested {
         (index - 1) * super::wlfm_leg::DIGEST_PUBLIC_WORDS
     } else {

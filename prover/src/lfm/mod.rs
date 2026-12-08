@@ -68,6 +68,8 @@ pub mod statement;
 pub mod trace;
 pub mod transcript_replay;
 pub mod validator;
+/// PoC A: routines in aligned slots.
+pub(crate) mod routines;
 /// Trusted prepared roots for the published verifier.
 #[cfg(feature = "parallel")]
 pub mod verifier_key;

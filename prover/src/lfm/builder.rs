@@ -484,6 +484,25 @@ impl LfmBuilder {
             mult: 0,
         });
         self.const_pool.insert(key, out);
+        if super::routines::armed() {
+            super::routines::note_const(out, &key);
+        }
+        out
+    }
+
+    /// A routine instance (PoC A): `body` emitted as today; under an armed
+    /// census ([`super::routines::arm`]) its instructions are recorded under
+    /// `key` with addresses relative to the cells it allocated.
+    pub fn routine<R>(&mut self, key: impl FnOnce() -> String, body: impl FnOnce(&mut Self) -> R) -> R {
+        if !super::routines::armed() {
+            return body(self);
+        }
+        let start_i = self.instrs.len();
+        let sealed = self.sealed;
+        let first = self.next_addr;
+        let out = body(self);
+        assert_eq!(sealed, self.sealed, "a census routine never straddles a seal");
+        super::routines::record(&key(), first, self.next_addr, &self.instrs[start_i..]);
         out
     }
 

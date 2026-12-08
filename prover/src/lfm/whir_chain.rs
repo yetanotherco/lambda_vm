@@ -1262,15 +1262,26 @@ fn emit_final_poly_phase(
     let factors: Vec<FE> = (0..depth).map(|i| omega.pow(1u64 << i)).collect();
     for (q, bits) in queries.iter().enumerate() {
         let current = &round.current[q];
-        #[cfg(test)]
-        onechain_steps::mark(b, onechain_steps::opening(r, q, 0));
-        current_trees[0].verify_opening(b, current.values, bits, current.siblings);
-        #[cfg(test)]
-        onechain_steps::mark(b, onechain_steps::Step::Fold { round: r, query: q });
-        let folded = fold.fold(b, &block_ext(current.values), current_domain, bits);
-        let y = super::edsl::pow_bits(b, bits, &factors, FE::one());
-        let encoding = super::edsl::horner_ext(b, y.as_ext(), &coefficients);
-        b.assert_eq_ext(folded, encoding);
+        b.routine(
+            || {
+                format!(
+                    "final:r{r}:d{depth}:cap{}:v{}",
+                    current_trees[0].cap_height(),
+                    values_key(current.values)
+                )
+            },
+            |b| {
+                #[cfg(test)]
+                onechain_steps::mark(b, onechain_steps::opening(r, q, 0));
+                current_trees[0].verify_opening(b, current.values, bits, current.siblings);
+                #[cfg(test)]
+                onechain_steps::mark(b, onechain_steps::Step::Fold { round: r, query: q });
+                let folded = fold.fold(b, &block_ext(current.values), current_domain, bits);
+                let y = super::edsl::pow_bits(b, bits, &factors, FE::one());
+                let encoding = super::edsl::horner_ext(b, y.as_ext(), &coefficients);
+                b.assert_eq_ext(folded, encoding);
+            },
+        );
     }
 }
 
@@ -1651,26 +1662,36 @@ fn emit_query_phase(
 
     for (q, bits) in queries.iter().enumerate() {
         let blocks = &round.current[q * trees..(q + 1) * trees];
-        for (p, current) in blocks.iter().enumerate() {
-            #[cfg(test)]
-            onechain_steps::mark(b, onechain_steps::opening(r, q, p));
-            if joint {
-                current_trees[p].verify_joint_opening(
-                    b,
-                    current.values,
-                    shape.trees,
-                    &walks[q],
-                    current.siblings,
-                );
-            } else {
-                current_trees[p].verify_opening(b, current.values, &walks[q], current.siblings);
-            }
-        }
-        #[cfg(test)]
-        onechain_steps::mark(b, onechain_steps::Step::Fold { round: r, query: q });
-        let block = folded_block(b, blocks, eqs);
-        let folded = fold.fold(b, &block, current_domain, bits);
-        b.assert_eq_ext(folded, final_value);
+        b.routine(
+            || opening_key("query", r, depth, joint, eqs.len(), current_trees, blocks),
+            |b| {
+                for (p, current) in blocks.iter().enumerate() {
+                    #[cfg(test)]
+                    onechain_steps::mark(b, onechain_steps::opening(r, q, p));
+                    if joint {
+                        current_trees[p].verify_joint_opening(
+                            b,
+                            current.values,
+                            shape.trees,
+                            &walks[q],
+                            current.siblings,
+                        );
+                    } else {
+                        current_trees[p].verify_opening(
+                            b,
+                            current.values,
+                            &walks[q],
+                            current.siblings,
+                        );
+                    }
+                }
+                #[cfg(test)]
+                onechain_steps::mark(b, onechain_steps::Step::Fold { round: r, query: q });
+                let block = folded_block(b, blocks, eqs);
+                let folded = fold.fold(b, &block, current_domain, bits);
+                b.assert_eq_ext(folded, final_value);
+            },
+        );
     }
 }
 
@@ -1717,25 +1738,35 @@ fn emit_claim_queries(
     let mut folds = Vec::with_capacity(count);
     for (q, bits) in queries.iter().enumerate() {
         let blocks = &round.current[q * trees..(q + 1) * trees];
-        for (p, current) in blocks.iter().enumerate() {
-            #[cfg(test)]
-            onechain_steps::mark(b, onechain_steps::opening(r, q, p));
-            if joint {
-                current_trees[p].verify_joint_opening(
-                    b,
-                    current.values,
-                    shape.trees,
-                    &walks[q],
-                    current.siblings,
-                );
-            } else {
-                current_trees[p].verify_opening(b, current.values, &walks[q], current.siblings);
-            }
-        }
-        #[cfg(test)]
-        onechain_steps::mark(b, onechain_steps::Step::Fold { round: r, query: q });
-        let block = folded_block(b, blocks, eqs);
-        let folded = fold.fold(b, &block, current_domain, bits);
+        let folded = b.routine(
+            || opening_key("claim", r, depth, joint, eqs.len(), current_trees, blocks),
+            |b| {
+                for (p, current) in blocks.iter().enumerate() {
+                    #[cfg(test)]
+                    onechain_steps::mark(b, onechain_steps::opening(r, q, p));
+                    if joint {
+                        current_trees[p].verify_joint_opening(
+                            b,
+                            current.values,
+                            shape.trees,
+                            &walks[q],
+                            current.siblings,
+                        );
+                    } else {
+                        current_trees[p].verify_opening(
+                            b,
+                            current.values,
+                            &walks[q],
+                            current.siblings,
+                        );
+                    }
+                }
+                #[cfg(test)]
+                onechain_steps::mark(b, onechain_steps::Step::Fold { round: r, query: q });
+                let block = folded_block(b, blocks, eqs);
+                fold.fold(b, &block, current_domain, bits)
+            },
+        );
         folds.push((bits.clone(), folded));
     }
     folds
@@ -1922,6 +1953,28 @@ fn walk_bits<'a>(shape: &ChainShape, r: usize, bits: &'a [Bit]) -> std::borrow::
     match (r, shape.leaves) {
         (0, LeafOrder::Coset) => std::borrow::Cow::Owned(bits.iter().rev().copied().collect()),
         _ => std::borrow::Cow::Borrowed(bits),
+    }
+}
+
+/// A routine key for one query's openings and fold (PoC A census).
+fn opening_key(
+    site: &str,
+    r: usize,
+    depth: usize,
+    joint: bool,
+    eqs: usize,
+    trees: &[TreeAuth],
+    blocks: &[QueryOpening<'_>],
+) -> String {
+    let caps: Vec<usize> = trees.iter().map(|t| t.cap_height()).collect();
+    let values: Vec<String> = blocks.iter().map(|o| values_key(o.values)).collect();
+    format!("{site}:r{r}:d{depth}:j{joint}:e{eqs}:cap{caps:?}:v{values:?}")
+}
+
+fn values_key(values: BlockValues<'_>) -> String {
+    match values {
+        BlockValues::Base(f) => format!("b{}", f.len()),
+        BlockValues::Ext(e) => format!("x{}", e.len()),
     }
 }
 
