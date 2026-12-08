@@ -1,0 +1,337 @@
+//! PoC C, piece 8: a full-cost SURROGATE of the pinned final level.
+//!
+//! RELATION PROVED: six synthetic tables at the design's fixed shapes
+//! (D-FINALWRAP-astra.md: step 2^20 x 44, two BLAKE3-round slices 2^17 and
+//! 2^16 x 384, head 2^15 x 224, byte 2^16 x 32, ROM 2^12 x 16), each with
+//! synthetic constraints of the priced count and degree and synthetic bus
+//! interactions of the priced count, over an ALL-ZERO witness (every
+//! constraint and the bus balance hold trivially). This prices the verifier's
+//! argument and opening work for that shape; it proves nothing about a
+//! child proof.
+//!
+//! Usage: fw_surrogate <log_blowup> <reps> [scale]
+//! `scale` multiplies every constraint and interaction count (sensitivity).
+
+use std::time::Instant;
+
+use math::field::{
+    element::FieldElement, extensions_goldilocks::Degree3GoldilocksExtensionField as Ext,
+    goldilocks::GoldilocksField as Fp,
+};
+use multilinear::{
+    whir::Domain,
+    whir_chain::{
+        ArgueFormat, ChainConfig, FinalPoly, GrindBits, GroupFold, NonceLayout, Round0Trees,
+        StackVars, WhirFolds,
+    },
+    whir_commit::{LeafOrder, TreeDrop},
+};
+use stark::{
+    constraints::builder::{ConstraintBuilder, ConstraintSet},
+    lookup::{
+        AirWithBuses, AuxiliaryTraceBuildData, BusInteraction, Multiplicity,
+        NullBoundaryConstraintBuilder, Packing,
+    },
+    multilinear_air::Uniforms,
+    multilinear_block::{self, ArgueDeviation, BlockCommitted, Narrowing},
+    multilinear_table::{
+        CommittedTable, TableLayout, TableStatement, batched::VerifierChecks, global_layouts,
+    },
+    proof::options::ProofOptions,
+    traits::AIR,
+};
+
+type FE = FieldElement<Fp>;
+
+/// Synthetic constraints: `count` constraints of `degree` (2 or 3), together
+/// reading every one of `width` columns.
+#[derive(Clone)]
+struct Synth {
+    width: usize,
+    count: usize,
+    degree: usize,
+}
+
+impl ConstraintSet<Fp, Ext> for Synth {
+    fn eval<B: ConstraintBuilder<Fp, Ext>>(&self, b: &mut B) {
+        let per = self.width.div_ceil(self.count).max(self.degree);
+        for j in 0..self.count {
+            let col = |k: usize| (j * per + k) % self.width;
+            let mut e = b.main(0, col(0));
+            for k in 1..self.degree {
+                e = e * b.main(0, col(k));
+            }
+            for k in self.degree..per {
+                e = e + b.main(0, col(k));
+            }
+            b.emit_base(j, e);
+        }
+    }
+
+    fn max_degree(&self) -> usize {
+        self.degree
+    }
+}
+
+type Air = AirWithBuses<Fp, Ext, NullBoundaryConstraintBuilder, (), Synth>;
+
+/// One table: name, rows (log), columns, constraints, degree, interactions.
+struct Shape {
+    name: &'static str,
+    log_rows: usize,
+    width: usize,
+    constraints: usize,
+    degree: usize,
+    interactions: usize,
+}
+
+fn shapes(scale: usize) -> Vec<Shape> {
+    // Counts calibrated on today's compression-4 L3 (POC_SHAPE on n21,
+    // block 25475471): a round chunk 379 cols / 64 roots / 130 interactions,
+    // degree 3; a head 221 / 48 / 86, degree 3. Step = the fused ALU/select/
+    // lanes/hint/public chips at the design's 44 columns.
+    let s = |name, log_rows, width, constraints, degree, interactions| Shape {
+        name,
+        log_rows,
+        width,
+        constraints: constraints * scale,
+        degree,
+        interactions: interactions * scale,
+    };
+    vec![
+        s("step", 20, 44, 40, 3, 16),
+        s("round_a", 17, 384, 64, 3, 130),
+        s("round_b", 16, 384, 64, 3, 130),
+        s("byte", 16, 32, 8, 2, 4),
+        s("head", 15, 224, 48, 3, 86),
+        s("rom", 12, 16, 4, 2, 2),
+    ]
+}
+
+fn air(shape: &Shape, options: &ProofOptions) -> Air {
+    let interactions = (0..shape.interactions)
+        .map(|i| {
+            let c = |k: usize| 1 + (3 * i + k) % (shape.width - 1);
+            let cols = [c(0), c(1), c(2)];
+            if i % 2 == 0 {
+                BusInteraction::sender(
+                    (i % 8) as u64 + 1,
+                    Multiplicity::Column(0),
+                    Packing::Direct.columns(&cols),
+                )
+            } else {
+                BusInteraction::receiver(
+                    (i % 8) as u64 + 1,
+                    Multiplicity::Column(0),
+                    Packing::Direct.columns(&cols),
+                )
+            }
+        })
+        .collect();
+    AirWithBuses::new(
+        shape.width,
+        AuxiliaryTraceBuildData { interactions },
+        options,
+        1,
+        Synth {
+            width: shape.width,
+            count: shape.constraints,
+            degree: shape.degree,
+        },
+    )
+}
+
+fn config(lb: usize) -> ChainConfig {
+    let mut cfg = ChainConfig::with_security_folds(
+        lb,
+        4,
+        WhirFolds::Uniform,
+        27,
+        144,
+        GrindBits::query_only(18),
+    );
+    cfg.format.stack = StackVars::new(27).unwrap();
+    cfg.format.nonces = NonceLayout::Spent;
+    cfg.format.argue = ArgueFormat::batched(30);
+    cfg.format.group = GroupFold::Indexed;
+    cfg.format.leaves = LeafOrder::Coset;
+    cfg.format.round0 = Round0Trees::One;
+    cfg.format.final_poly = FinalPoly::vars(9).unwrap();
+    cfg.with_whir_rounds(2, 144, 27).unwrap()
+}
+
+fn stats(label: &str, mut v: Vec<f64>) {
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let p95 = v[((v.len() as f64 * 0.95).ceil() as usize).min(v.len()) - 1];
+    println!(
+        "TIME {label}: n={} min {:.3} median {:.3} p95 {:.3} max {:.3} ms",
+        v.len(),
+        v[0],
+        v[v.len() / 2],
+        p95,
+        v[v.len() - 1]
+    );
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let lb: usize = args.get(1).map_or(3, |s| s.parse().unwrap());
+    let reps: usize = args.get(2).map_or(30, |s| s.parse().unwrap());
+    let scale: usize = args.get(3).map_or(1, |s| s.parse().unwrap());
+    let cfg = config(lb);
+    let shapes = shapes(scale);
+    println!(
+        "RELATION: six synthetic tables at the fixed shapes, all-zero witness (surrogate, scale {scale})"
+    );
+    println!("config: {cfg:?}");
+    let options = ProofOptions::default_test_options();
+    let airs: Vec<Air> = shapes.iter().map(|s| air(s, &options)).collect();
+    let dims: Vec<(usize, usize)> = shapes.iter().map(|s| (s.width, s.log_rows)).collect();
+    let cells: usize = dims.iter().map(|&(w, v)| w << v).sum();
+    println!("cells {cells} ({:.4} of 2^27)", cells as f64 / (1u64 << 27) as f64);
+    let sizes = [shapes.len()];
+    let stacks = global_layouts(&dims, &sizes, cfg.format.stack).expect("the stacks");
+    for l in &stacks {
+        println!("layout n_stack {} polys {}", l.n_stack(), l.num_polys());
+    }
+
+    let t = Instant::now();
+    let tables: Vec<CommittedTable<'_, Fp, Ext>> = airs
+        .iter()
+        .zip(&shapes)
+        .map(|(air, s)| {
+            let rows = 1usize << s.log_rows;
+            CommittedTable::new(
+                air.constraint_program(),
+                air.constraints_meta(),
+                air.bus_interactions(),
+                s.width,
+                s.log_rows,
+                Uniforms::default(),
+                move |_| vec![FE::zero(); rows],
+            )
+            .expect("a table")
+        })
+        .collect();
+    let committed = BlockCommitted::commit::<multilinear::whir_hash::WhirSponge>(
+        tables,
+        &sizes,
+        &cfg,
+        TreeDrop::uniform(1),
+        Narrowing::Wide,
+        false,
+    )
+    .expect("phase A");
+    println!("PROVE commit {:.2} s", t.elapsed().as_secs_f64());
+    let t = Instant::now();
+    let mut transcript = multilinear::whir_hash::whir_sponge();
+    let proved = multilinear_block::block_prove_on_forks::<Fp, Ext, _>(
+        committed,
+        &cfg,
+        &mut transcript,
+        &[],
+        &[],
+        &|g| g,
+        &ArgueDeviation::default(),
+    )
+    .expect("prove");
+    println!("PROVE argue+open {:.2} s", t.elapsed().as_secs_f64());
+    let bytes = bincode::serialize(&(&proved.0, &proved.1, &proved.2, &proved.4)).unwrap();
+    let argue_bytes = bincode::serialize(&proved.1).unwrap().len();
+    let open_bytes = bincode::serialize(&proved.0.columns).unwrap().len();
+    println!(
+        "BYTES bincode total {} (argue {argue_bytes}, opening {open_bytes}, roots {} )",
+        bytes.len(),
+        proved.0.roots.len() * 32
+    );
+
+    let layouts: Vec<TableLayout<'_, Fp, Ext>> = airs
+        .iter()
+        .zip(&shapes)
+        .map(|(air, s)| {
+            TableLayout::new(
+                air.constraint_program(),
+                air.constraints_meta(),
+                air.bus_interactions(),
+                s.width,
+                s.log_rows,
+                Uniforms::default(),
+            )
+            .expect("a layout")
+        })
+        .collect();
+    let statements: Vec<TableStatement<'_, Fp, Ext>> =
+        layouts.iter().map(|l| l.statement()).collect();
+    let domains: Vec<Domain<Fp>> = stacks
+        .iter()
+        .map(|l| Domain::new(l.n_stack() + cfg.log_blowup).unwrap())
+        .collect();
+    let verify = || {
+        let mut transcript = multilinear::whir_hash::whir_sponge();
+        multilinear_block::block_verify_with::<Fp, Ext, _>(
+            &proved.0,
+            &proved.4,
+            &proved.1,
+            &proved.2,
+            &[],
+            &statements,
+            &stacks,
+            &domains,
+            &sizes,
+            &FieldElement::<Ext>::zero(),
+            &cfg,
+            &mut transcript,
+            VerifierChecks::ALL,
+            None,
+        )
+    };
+    verify().expect("verifies");
+    println!("VERIFY ok");
+    // Negative: a flipped commit-time answer is refused.
+    {
+        let mut ood = proved.4.clone();
+        ood[0] += FieldElement::<Ext>::one();
+        let mut transcript = multilinear::whir_hash::whir_sponge();
+        let bad = multilinear_block::block_verify_with::<Fp, Ext, _>(
+            &proved.0,
+            &ood,
+            &proved.1,
+            &proved.2,
+            &[],
+            &statements,
+            &stacks,
+            &domains,
+            &sizes,
+            &FieldElement::<Ext>::zero(),
+            &cfg,
+            &mut transcript,
+            VerifierChecks::ALL,
+            None,
+        );
+        assert!(bad.is_err());
+        println!("NEGATIVE tampered answer refused");
+    }
+
+    let one = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let mut single = Vec::new();
+    let mut decode = Vec::new();
+    for _ in 0..reps + 1 {
+        let t = Instant::now();
+        let back: (
+            stark::multilinear_table::MultiProof<Fp, Ext>,
+            Vec<stark::multilinear_table::BatchedArgue<Ext>>,
+            Vec<multilinear::stacked_eval::StackedProof<Fp, Ext>>,
+            Vec<FieldElement<Ext>>,
+        ) = bincode::deserialize(&bytes).unwrap();
+        decode.push(t.elapsed().as_secs_f64() * 1e3);
+        drop(back);
+        let t = Instant::now();
+        one.install(|| verify().unwrap());
+        single.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    stats("decode_bincode", decode[1..].to_vec());
+    stats("verify_1thread", single[1..].to_vec());
+}
