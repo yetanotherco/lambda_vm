@@ -959,8 +959,9 @@ pub(crate) struct ChunkCounter {
     first_addr: u64,
     end_addr: u64,
     count: PartCount,
-    /// Each select's two outputs' reads so far, by output.
-    select_reads: HashMap<u64, u64>,
+    /// Reads plus one by address offset from `first_addr`, or zero for an address
+    /// that is not a select output.
+    select_reads: Vec<u64>,
     selects: Vec<(u64, u64)>,
     largest: usize,
 }
@@ -978,7 +979,7 @@ impl ChunkCounter {
                 front_reads: vec![0; front_end as usize],
                 ..PartCount::default()
             },
-            select_reads: HashMap::new(),
+            select_reads: Vec::new(),
             selects: Vec::new(),
             largest: 0,
         }
@@ -992,6 +993,10 @@ impl ChunkCounter {
     pub(crate) fn absorb(&mut self, piece: SealedPiece) {
         let first = piece.first_addr;
         self.largest = self.largest.max(piece.instrs.len());
+        let need = piece.end_addr.saturating_sub(self.first_addr) as usize;
+        if self.select_reads.len() < need {
+            self.select_reads.resize(need, 0);
+        }
         for instr in &piece.instrs {
             let (c, n) = chip_rows_of(instr);
             self.count.rows[c] += n;
@@ -1009,7 +1014,11 @@ impl ChunkCounter {
                             .and_then(|k| piece.reads.get(k as usize))
                             .copied()
                             .unwrap_or(0);
-                        self.select_reads.insert(out, reads);
+                        if let Some(k) = out.checked_sub(self.first_addr)
+                            && let Some(slot) = self.select_reads.get_mut(k as usize)
+                        {
+                            *slot = reads + 1;
+                        }
                     }
                     self.selects.push((out_l.0, out_r.0));
                 }
@@ -1020,8 +1029,11 @@ impl ChunkCounter {
         for &(a, n) in &piece.outside {
             if a < self.front_end {
                 self.count.front_reads[a as usize] += n;
-            } else if let Some(reads) = self.select_reads.get_mut(&a) {
-                *reads += n;
+            } else if let Some(k) = a.checked_sub(self.first_addr)
+                && let Some(slot) = self.select_reads.get_mut(k as usize)
+                && *slot != 0
+            {
+                *slot += n;
             }
         }
         self.end_addr = self.end_addr.max(piece.end_addr);
@@ -1030,7 +1042,11 @@ impl ChunkCounter {
     /// The part's count, its arena words and its bus fractions given; and
     /// the most instructions one chunk held.
     pub(crate) fn finish(self, arena_words: u32, outputs: usize) -> (PartCount, usize) {
-        let unread = |a: u64| self.select_reads.get(&a).is_none_or(|&n| n == 0);
+        let unread = |a: u64| {
+            a.checked_sub(self.first_addr)
+                .and_then(|k| self.select_reads.get(k as usize))
+                .is_none_or(|&n| n <= 1)
+        };
         let one_output_selects = self
             .selects
             .iter()
