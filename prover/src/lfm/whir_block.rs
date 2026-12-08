@@ -1235,6 +1235,16 @@ impl WhirBlockPlan {
                 rows
             },
             arena_words: front_at,
+            consts: b
+                .instrs()
+                .iter()
+                .filter_map(|i| match i {
+                    super::instr::Instr::Const { out, value, .. } => {
+                        Some((out.0, super::pieces::const_key(value)))
+                    }
+                    _ => None,
+                })
+                .collect(),
             cap_tables: b
                 .instrs()
                 .iter()
@@ -3057,13 +3067,10 @@ pub(crate) fn held_part_count(
         let (c, n) = super::compiler::chip_rows_of(instr);
         count.rows[c] += n;
         match instr {
-            super::instr::Instr::Const { value, .. } => {
-                count.consts.push(core::array::from_fn(|i| {
-                    <GoldilocksField as math::field::traits::IsPrimeField>::canonical(
-                        value[i].value(),
-                    )
-                }))
-            }
+            super::instr::Instr::Const { out, value, .. } => count.consts.push((
+                out.0.saturating_sub(from_addr),
+                super::pieces::const_key(value),
+            )),
             super::instr::Instr::Select { out_l, out_r, .. }
                 if unread(*out_l) != unread(*out_r) =>
             {

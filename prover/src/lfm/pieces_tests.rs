@@ -65,12 +65,15 @@ fn parts_of(plan: &WhirBlockPlan) -> Parts {
 }
 
 /// Pieces of the parts' instructions: each one's addresses (dense, in
-/// order), and its reads recounted as the builder counts them, its own by
-/// address and those below it by cell.
+/// order), its reads recounted as the builder counts them, its own by
+/// address and those below it by cell, and each earlier piece's constant it
+/// reads, seeded with its value (a superset of what one builder's pool
+/// hands out: every such read, by pool or by handle).
 fn split(raw: &[Vec<Instr>]) -> Vec<SealedPiece> {
     let mut first = 0u64;
     let mut out = Vec::new();
     let mut buf = Vec::new();
+    let mut consts: BTreeMap<u64, [u64; 4]> = BTreeMap::new();
     for instrs in raw {
         let mut writes = 0u64;
         for i in instrs {
@@ -92,12 +95,22 @@ fn split(raw: &[Vec<Instr>]) -> Vec<SealedPiece> {
                 }
             }
         }
+        let seeded = outside
+            .keys()
+            .filter_map(|a| consts.get(a).map(|&v| (*a, v)))
+            .collect();
+        for i in instrs {
+            if let Instr::Const { out, value, .. } = i {
+                consts.insert(out.0, super::pieces::const_key(value));
+            }
+        }
         out.push(SealedPiece {
             first_addr: first,
             end_addr: end,
             instrs: instrs.clone(),
             reads,
             outside: outside.into_iter().collect(),
+            seeded,
         });
         first = end;
     }
@@ -747,6 +760,121 @@ fn each_admission_check_refuses_in_pieces_as_in_the_whole_program() {
             .is_some_and(|r| r.0 == Kind::Join && r.1.contains("neither a constant nor declared")),
         "an undeclared later read"
     );
+    // A seeded constant is its owner's: the reader's seed for piece k's
+    // constant given another constant's value, then put at another
+    // constant's address. No instruction changes; only the join's look at
+    // the owner's value refuses either.
+    let seed_at = pieces[const_reader]
+        .seeded
+        .iter()
+        .position(|&(a, _)| a == const_cell)
+        .expect("the reader is seeded with piece k's constant");
+    let own_value = pieces[const_reader].seeded[seed_at].1;
+    let (other_cell, other_value) = pieces[..const_reader]
+        .iter()
+        .flat_map(|p| &p.instrs)
+        .find_map(|i| match i {
+            Instr::Const { out, value, .. } => {
+                let v = super::pieces::const_key(value);
+                (v != own_value && pieces[const_reader].seeded.iter().all(|&(a, _)| a != out.0))
+                    .then_some((out.0, v))
+            }
+            _ => None,
+        })
+        .expect("another constant below the reader, not seeded in it");
+    let seeded_refusal = |r: &Option<(Kind, String)>| {
+        r.as_ref()
+            .is_some_and(|r| r.0 == Kind::Join && r.1.contains("was seeded with the constant"))
+    };
+    let mut wrong_value = pieces.clone();
+    wrong_value[const_reader].seeded[seed_at].1 = other_value;
+    let r = refused(&wrong_value, &f.starts, &f.parts.declared);
+    println!("PIECES RULE a seeded constant with another constant's value: {r:?}");
+    assert!(seeded_refusal(&r), "a seeded constant with another value");
+    let mut wrong_cell = pieces.clone();
+    wrong_cell[const_reader].seeded[seed_at].0 = other_cell;
+    wrong_cell[const_reader].seeded.sort_unstable();
+    let r = refused(&wrong_cell, &f.starts, &f.parts.declared);
+    println!("PIECES RULE a seeded constant at another constant's address: {r:?}");
+    assert!(seeded_refusal(&r), "a seeded constant at another address");
+    // The arena positions. Piece k's hints one word up (a part seeded one
+    // word late: a gap after the pieces before it, the arena one word longer
+    // so every index stays inside it), one word down (seeded one word early:
+    // an overlap with the pieces before it), and the honest hints under an
+    // arena one word longer (a word no piece hints). The whole program
+    // admits each, every index inside its arena; only the join's tiling
+    // refuses them.
+    assert!(
+        pieces[0]
+            .instrs
+            .iter()
+            .any(|i| matches!(i, Instr::Hint { .. })),
+        "the front hints"
+    );
+    let arena = match &pieces[k].instrs[first_hint(k)] {
+        Instr::Hint { arena, .. } => *arena as usize,
+        _ => unreachable!("a hint"),
+    };
+    let shift_hints = |instrs: &mut [Instr], d: i32| {
+        for i in instrs {
+            if let Instr::Hint { index, .. } = i {
+                *index = index.checked_add_signed(d).expect("an index in the arena");
+            }
+        }
+    };
+    let run_under = |pieces: &[SealedPiece], lens: &[u32]| -> Result<Vec<Vec<FEE>>, Refusal> {
+        let mut join = Joiner::new();
+        for (p, piece) in pieces.iter().enumerate().skip(1) {
+            let out = consume(
+                piece.clone(),
+                &f.starts[p],
+                &frame,
+                &f.parts.declared[p],
+                &[],
+            )?;
+            join.add(out, &f.starts[p])?;
+        }
+        join.finish(
+            pieces[0].clone(),
+            &f.starts[0],
+            &frame,
+            f.program.num_addrs,
+            lens,
+        )
+    };
+    let (from, to) = (offset(k), offset(k) + pieces[k].instrs.len());
+    for (d, longer, name) in [
+        (1, 1, "a gap"),
+        (-1, 0, "an overlap"),
+        (0, 1, "a word no piece hints"),
+    ] {
+        let mut source = LfmProgramSource {
+            instrs: f.parts.source.instrs.clone(),
+            num_addrs: f.parts.source.num_addrs,
+            read_counts: f.parts.source.read_counts.clone(),
+            arena_schema: f.parts.source.arena_schema.clone(),
+            public_len: f.parts.source.public_len,
+        };
+        shift_hints(&mut source.instrs[from..to], d);
+        source.arena_schema.lens[arena] += longer;
+        let lens = source.arena_schema.lens.clone();
+        assert_eq!(
+            whole_verdict(source, None),
+            None,
+            "{name} in the arena: the whole program admits it"
+        );
+        let mut shifted = pieces.clone();
+        shift_hints(&mut shifted[k].instrs, d);
+        let r = run_under(&shifted, &lens)
+            .err()
+            .map(|r| (kind_of(&r), r.text()));
+        println!("PIECES RULE {name} in the arena (hints moved by {d}): {r:?}");
+        assert!(
+            r.as_ref()
+                .is_some_and(|r| r.0 == Kind::Join && r.1.contains("hints of arena")),
+            "{name} in the arena"
+        );
+    }
     // A cross-piece count added at another row: the comparison alone. The
     // join reads piece k's declared cell's count one row down.
     let honest = f
@@ -826,6 +954,15 @@ fn sealed_pieces_are_the_unsealed_program() {
     assert_eq!(b.arena_schema().lens, parts.source.arena_schema.lens);
     let split = split(&parts.raw);
     assert_eq!(sealed.len(), split.len());
+    let consts: BTreeMap<u64, [u64; 4]> = parts
+        .raw
+        .iter()
+        .flatten()
+        .filter_map(|i| match i {
+            Instr::Const { out, value, .. } => Some((out.0, super::pieces::const_key(value))),
+            _ => None,
+        })
+        .collect();
     for (k, (s, p)) in sealed.iter().zip(&split).enumerate() {
         assert_eq!(
             (s.first_addr, s.end_addr),
@@ -839,7 +976,17 @@ fn sealed_pieces_are_the_unsealed_program() {
         );
         assert_eq!(s.reads, p.reads, "piece {k}'s own reads");
         assert_eq!(s.outside, p.outside, "piece {k}'s reads from outside");
+        assert!(
+            s.seeded
+                .iter()
+                .all(|&(a, v)| a < s.first_addr && consts.get(&a) == Some(&v)),
+            "piece {k}'s seeded constants are earlier pieces' constants of their values"
+        );
     }
+    assert!(
+        sealed.iter().any(|s| !s.seeded.is_empty()),
+        "a later piece takes an earlier piece's constant from the pool"
+    );
 }
 
 /// The whole derivation of the fixture's level 1 (its columns held), its
@@ -1155,7 +1302,7 @@ fn no_emitter_reads_the_instructions_it_emitted() {
             ".finish_counting(",
             2,
         ),
-        ("whir_block.rs", "count_parts_chunked", ".instrs()", 7),
+        ("whir_block.rs", "count_parts_chunked", ".instrs()", 8),
         ("whir_block.rs", "count_parts_chunked", ".next_addr()", 3),
         ("whir_block.rs", "count_parts_chunked", ".read_counts()", 3),
         ("whir_block.rs", "emit_leaf_over", ".emitted()", 2),
@@ -1786,12 +1933,12 @@ fn a_selects_output_is_held_to_written_once_as_emitted() {
     let mut b = lean_builder();
     let arena = b.declare_arena(3);
     let mut hand = Hand::new(&b);
-    let z = b.hint_word(arena, 2);
+    let z = b.hint_word(arena, 0);
     b.public(z);
     one_compression(&mut b);
     hand.cut(&mut b, &[]);
-    let l = b.hint_word(arena, 0);
-    let r = b.hint_word(arena, 1);
+    let l = b.hint_word(arena, 1);
+    let r = b.hint_word(arena, 2);
     let bit = b.bit_const(true);
     let (out_l, _) = b.select(bit, l, r);
     b.public(out_l);

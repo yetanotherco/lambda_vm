@@ -158,6 +158,11 @@ pub struct LfmBuilder {
     base: u64,
     /// Reads, since the last seal, of addresses below `base`, by address.
     outside: HashMap<u64, u64>,
+    /// Constants below `base` the pool handed out since the last seal: each
+    /// address with the value it was taken for. A part emitted alone takes
+    /// an earlier part's constants from a seeded pool; the join holds each
+    /// one to its owner's value ([`super::pieces::Joiner::finish`]).
+    seeded: HashMap<u64, [u64; 4]>,
     /// Instructions handed over by seals so far.
     sealed: usize,
     /// A count pass's counter, when the builder counts instead of holding
@@ -347,6 +352,8 @@ impl LfmBuilder {
         let reads = std::mem::take(&mut self.read_counts);
         let mut outside: Vec<(u64, u64)> = self.outside.drain().collect();
         outside.sort_unstable();
+        let mut seeded: Vec<(u64, [u64; 4])> = self.seeded.drain().collect();
+        seeded.sort_unstable();
         self.sealed += instrs.len();
         self.base = end;
         super::pieces::SealedPiece {
@@ -355,6 +362,7 @@ impl LfmBuilder {
             instrs,
             reads,
             outside,
+            seeded,
         }
     }
 
@@ -379,6 +387,9 @@ impl LfmBuilder {
     fn word_const(&mut self, value: LfmWord) -> Addr {
         let key: [u64; 4] = core::array::from_fn(|i| GoldilocksField::canonical(value[i].value()));
         if let Some(&addr) = self.const_pool.get(&key) {
+            if addr.0 < self.base {
+                self.seeded.insert(addr.0, key);
+            }
             return addr;
         }
         let out = self.alloc();

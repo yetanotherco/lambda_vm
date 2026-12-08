@@ -3521,15 +3521,25 @@ pub(crate) fn level_in_pieces<'a>(
                         w.push((k, wait, busy.elapsed().as_secs_f64()));
                     }
                     let out = out.and_then(|out| {
-                        if out.rows == pieces.rows[k] {
-                            Ok(out)
-                        } else {
-                            Err(format!(
+                        if out.rows != pieces.rows[k] {
+                            return Err(format!(
                                 "not admissible (level 1 in pieces): piece {k} has rows \
                                      {:?} and the count pass counted {:?}",
                                 out.rows, pieces.rows[k]
-                            ))
+                            ));
                         }
+                        let planned = pieces.consts.get(k).map_or(&[][..], Vec::as_slice);
+                        if out.consts.len() != planned.len()
+                            || planned.iter().any(|(a, v)| {
+                                out.consts.get(a).is_none_or(|&(_, _, held)| held != *v)
+                            })
+                        {
+                            return Err(format!(
+                                "not admissible (level 1 in pieces): piece {k}'s constants are \
+                                 not where the count pass placed them"
+                            ));
+                        }
+                        Ok(out)
                     });
                     if done.send((k, out)).is_err() {
                         return;
@@ -3571,7 +3581,26 @@ pub(crate) fn level_in_pieces<'a>(
                 declared.remove(0);
             }
             match part {
-                super::whir_block::ClosedPart::Front => front = Some(piece),
+                super::whir_block::ClosedPart::Front => {
+                    let held: Vec<(u64, [u64; 4])> = piece
+                        .instrs
+                        .iter()
+                        .filter_map(|i| match i {
+                            super::instr::Instr::Const { out, value, .. } => {
+                                Some((out.0, super::pieces::const_key(value)))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if pieces.consts.first() != Some(&held) {
+                        return Err(
+                            "not admissible (level 1 in pieces): the front's constants are not \
+                             where the count pass placed them"
+                                .into(),
+                        );
+                    }
+                    front = Some(piece);
+                }
                 _ => {
                     let t = armed.then(std::time::Instant::now);
                     to_workers

@@ -5,7 +5,8 @@
 //! Preserve the admission checks across the split. Each piece checks unique writes, ordered
 //! operands, valid reads and hint bounds. Recount multiplicities after the select pass and verify
 //! row partition, selectors, tags and flags. The join checks address tiling, cross-piece reads and
-//! counts, total rows and multiplicity bounds. Implicit
+//! counts, seeded constants' values, the arenas' tiling by hint ranges, total rows and
+//! multiplicity bounds. Implicit
 //! padding contributes zero. A failed check returns an error.
 
 use std::collections::{HashMap, HashSet};
@@ -29,8 +30,10 @@ pub(crate) type Weights = PointWeights<GoldilocksExtension>;
 /// A run of a program's instructions as one builder emitted it: the
 /// addresses `[first_addr, end_addr)` it allocated, its instructions (each
 /// multiplicity still zero), how often the builder saw each of its own
-/// addresses read so far (by address), and how often it saw each address
-/// below the run read by the run (sorted by address).
+/// addresses read so far (by address), how often it saw each address
+/// below the run read by the run (sorted by address), and the constants
+/// below the run its builder's pool handed out, each address with the value
+/// it was taken for (sorted by address).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SealedPiece {
     pub(crate) first_addr: u64,
@@ -38,6 +41,13 @@ pub(crate) struct SealedPiece {
     pub(crate) instrs: Vec<Instr>,
     pub(crate) reads: Vec<u64>,
     pub(crate) outside: Vec<(u64, u64)>,
+    pub(crate) seeded: Vec<(u64, [u64; 4])>,
+}
+
+/// A constant's value as the builder's pool keys it: its four words,
+/// canonical.
+pub(crate) fn const_key(value: &super::LfmWord) -> [u64; 4] {
+    core::array::from_fn(|i| GoldilocksField::canonical(value[i].value()))
 }
 
 /// Where a piece's rows start in the whole program: its first row in each
@@ -197,15 +207,19 @@ pub(crate) struct PieceOut {
     /// The addresses below it its instructions are ordered after (reads
     /// and a conditional hint's bit).
     pub(crate) outside_scheduled: Vec<u64>,
-    /// Its constants' cells with their `LFM_CONST` row and their count so
-    /// far, and its declared cells with where their multiplicity sits and
-    /// its value so far.
-    pub(crate) consts: HashMap<u64, (usize, u64)>,
+    /// Its constants' cells with their `LFM_CONST` row, their count so far
+    /// and their value, and its declared cells with where their
+    /// multiplicity sits and its value so far.
+    pub(crate) consts: HashMap<u64, (usize, u64, [u64; 4])>,
     pub(crate) declared: HashMap<u64, (CountAt, u64)>,
     /// Its addresses no instruction writes, ascending.
     pub(crate) unwritten: Vec<u64>,
-    /// The largest arena index each arena's hints name.
-    pub(crate) max_hint: HashMap<u32, u32>,
+    /// The constants below it its builder took from its pool, by address,
+    /// each with the value it was taken for ([`SealedPiece::seeded`]).
+    pub(crate) seeded: Vec<(u64, [u64; 4])>,
+    /// Each arena its hints name, with the lowest and the highest index
+    /// they name, by arena.
+    pub(crate) hints: Vec<(u32, u32, u32)>,
     /// Its reads recounted (its own and its outside ones), and the
     /// multiplicities its rows hold.
     pub(crate) reads_total: u64,
@@ -237,6 +251,11 @@ pub(crate) fn consume(
         || piece.outside.last().is_some_and(|&(a, _)| a >= first)
     {
         return piece_err("a piece's outside reads are not distinct addresses below it");
+    }
+    if piece.seeded.windows(2).any(|w| w[0].0 >= w[1].0)
+        || piece.seeded.last().is_some_and(|&(a, _)| a >= first)
+    {
+        return piece_err("a piece's seeded constants are not distinct addresses below it");
     }
     let own = |a: u64| (first..end).contains(&a);
     for &(a, n) in later {
@@ -383,7 +402,7 @@ pub(crate) fn consume(
         }
     }
     // Check 4: each multiplicity against the recount; check 4b.
-    let mut max_hint: HashMap<u32, u32> = HashMap::new();
+    let mut hints: HashMap<u32, (u32, u32)> = HashMap::new();
     for instr in &piece.instrs {
         validator::check_instr_multiplicities(instr, &mut |a, found| {
             let expected = recount[(a.0 - first) as usize];
@@ -396,13 +415,19 @@ pub(crate) fn consume(
             }
             Ok(())
         })?;
-        // Check 7's indices, for the join.
+        // Check 7's indices, for the join: each arena's lowest and highest.
         let Instr::Hint { arena, index, .. } = instr else {
             continue;
         };
-        let m = max_hint.entry(*arena).or_insert(*index);
-        *m = (*m).max(*index);
+        let (lo, hi) = hints.entry(*arena).or_insert((*index, *index));
+        *lo = (*lo).min(*index);
+        *hi = (*hi).max(*index);
     }
+    let mut hints: Vec<(u32, u32, u32)> = hints
+        .into_iter()
+        .map(|(arena, (lo, hi))| (arena, lo, hi))
+        .collect();
+    hints.sort_unstable();
     drop(recount);
 
     #[cfg(test)]
@@ -415,8 +440,11 @@ pub(crate) fn consume(
     for instr in &piece.instrs {
         let (c, n) = chip_rows_of(instr);
         let row = start.rows[c] + rank[c];
-        if let Instr::Const { out, .. } = instr {
-            consts.insert(out.0, (row, piece.reads[(out.0 - first) as usize]));
+        if let Instr::Const { out, value, .. } = instr {
+            consts.insert(
+                out.0,
+                (row, piece.reads[(out.0 - first) as usize], const_key(value)),
+            );
         }
         if !declared_set.is_empty() {
             writes.clear();
@@ -520,7 +548,8 @@ pub(crate) fn consume(
         consts,
         declared: declared_at,
         unwritten,
-        max_hint,
+        seeded: piece.seeded,
+        hints,
         reads_total,
         mults_total,
     })
@@ -668,10 +697,12 @@ struct Kept {
     start: PieceStart,
     rows: [usize; NUM_CHIPS],
     cap_tables: u64,
-    consts: HashMap<u64, (usize, u64)>,
+    consts: HashMap<u64, (usize, u64, [u64; 4])>,
     declared: HashMap<u64, (CountAt, u64)>,
     /// Ascending: each piece's list is made in address order.
     unwritten: Vec<u64>,
+    seeded: Vec<(u64, [u64; 4])>,
+    hints: Vec<(u32, u32, u32)>,
 }
 
 /// ★ The join: the pieces' outputs added as they come (in any order), then
@@ -715,7 +746,8 @@ impl Joiner {
             consts,
             declared,
             unwritten,
-            max_hint,
+            seeded,
+            hints,
             reads_total,
             mults_total,
         } = out;
@@ -735,7 +767,7 @@ impl Joiner {
             *self.outside.entry(a).or_insert(0) += n;
         }
         self.scheduled.extend(outside_scheduled);
-        for (arena, index) in max_hint {
+        for &(arena, _, index) in &hints {
             let m = self.max_hint.entry(arena).or_insert(index);
             *m = (*m).max(index);
         }
@@ -753,12 +785,15 @@ impl Joiner {
             consts,
             declared,
             unwritten,
+            seeded,
+            hints,
         });
         Ok(())
     }
 
     /// Finish the front with all later reads counted. Add every cross-piece read to its writer's
-    /// multiplicity and row fold. Check address tiling, written operands, hint bounds, hash width,
+    /// multiplicity and row fold. Check address tiling, written operands, seeded constants, hint
+    /// bounds and the arenas' tiling, hash width,
     /// cap eligibility, total rows and integer read balance, then return the column sums in table
     /// order.
     pub(crate) fn finish(
@@ -832,6 +867,25 @@ impl Joiner {
                 _ => return Err(LfmViolation::ReadOfUnwritten { addr: a }.into()),
             }
         }
+        // Every constant a piece's builder took from its pool below the
+        // piece is the owner's constant of that value at that address. One
+        // serial builder makes this true by construction; a part emitted
+        // alone from a seeded pool does not.
+        for k in &self.kept {
+            for &(a, value) in &k.seeded {
+                match owner(a).and_then(|o| o.consts.get(&a)) {
+                    Some(&(_, _, held)) if held == value => {}
+                    held => {
+                        return piece_err(format!(
+                            "the piece at address {} was seeded with the constant {value:?} at \
+                             address {a}, which holds {:?}",
+                            k.first,
+                            held.map(|h| h.2)
+                        ));
+                    }
+                }
+            }
+        }
         // Every later read of a non-front cell: a constant's or a declared
         // cell's, added at its count's cell.
         let mut adds_total = 0u64;
@@ -839,7 +893,7 @@ impl Joiner {
         for (a, n) in added {
             let k = owner(a).ok_or(LfmViolation::ReadOfUnwritten { addr: a })?;
             let (at, local) = match (k.consts.get(&a), k.declared.get(&a)) {
-                (Some(&(row, local)), _) => (
+                (Some(&(row, local, _)), _) => (
                     CountAt {
                         chip: chip::CONST,
                         row,
@@ -890,6 +944,36 @@ impl Joiner {
                 return Err(LfmViolation::ArenaOutOfBounds { arena, index }.into());
             }
         }
+        // Check 7b: the pieces' hint ranges tile each arena, in address
+        // order, from its first word to its last: no gap, no overlap. One
+        // serial builder makes this true by construction; a part emitted
+        // alone from a seeded arena position does not.
+        let mut next = vec![0u32; arena_lens.len()];
+        for k in &self.kept {
+            for &(arena, lo, hi) in &k.hints {
+                // Check 7 bounded every arena and index named.
+                let at = &mut next[arena as usize];
+                if lo != *at {
+                    return piece_err(format!(
+                        "the piece at address {}'s hints of arena {arena} start at index {lo} \
+                         and the pieces before it end at {at}",
+                        k.first
+                    ));
+                }
+                *at = hi + 1;
+            }
+        }
+        if let Some((arena, (&at, &len))) = next
+            .iter()
+            .zip(arena_lens)
+            .enumerate()
+            .find(|(_, (at, len))| at != len)
+        {
+            return piece_err(format!(
+                "the pieces' hints of arena {arena} end at index {at} and the arena holds {len} \
+                 words"
+            ));
+        }
         // Check 11: cap rows only beside lean compressions.
         if (self.rows[chip::CAP] > 0 || self.rows[chip::CAP_READ] > 0) && self.rows[chip::B3L] == 0
         {
@@ -934,7 +1018,9 @@ impl Joiner {
 pub(crate) struct PartCount {
     pub(crate) allocs: u64,
     pub(crate) rows: [usize; NUM_CHIPS],
-    pub(crate) consts: Vec<[u64; 4]>,
+    /// Each constant it allocates, in allocation order: its address from the
+    /// part's first and its value ([`const_key`]).
+    pub(crate) consts: Vec<(u64, [u64; 4])>,
     pub(crate) one_output_selects: usize,
     pub(crate) cap_tables: u64,
     pub(crate) arena_words: u32,
@@ -989,9 +1075,10 @@ impl ChunkCounter {
             let (c, n) = chip_rows_of(instr);
             self.count.rows[c] += n;
             match instr {
-                Instr::Const { value, .. } => self.count.consts.push(core::array::from_fn(|i| {
-                    GoldilocksField::canonical(value[i].value())
-                })),
+                Instr::Const { out, value, .. } => self
+                    .count
+                    .consts
+                    .push((out.0.saturating_sub(self.first_addr), const_key(value))),
                 Instr::Select { out_l, out_r, .. } => {
                     for out in [out_l.0, out_r.0] {
                         let reads = out
@@ -1076,13 +1163,17 @@ impl ClosedCounts {
 
 /// What the count pass predicts of the pieces, in order (the front, each
 /// group, the tail): each one's first address and its start, its rows by
-/// chip after the select pass; and the whole program's rows by chip, its
-/// address count, its hash width and whether its select pass applies.
+/// chip after the select pass, the constants it owns at their addresses;
+/// and the whole program's rows by chip, its address count, its hash width
+/// and whether its select pass applies.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PiecesPlan {
     pub(crate) first_addrs: Vec<u64>,
     pub(crate) starts: Vec<PieceStart>,
     pub(crate) rows: Vec<[usize; NUM_CHIPS]>,
+    /// Each piece's own constants, ascending by address: where a part
+    /// emitted alone would be seeded to find them.
+    pub(crate) consts: Vec<Vec<(u64, [u64; 4])>>,
     pub(crate) totals: [usize; NUM_CHIPS],
     pub(crate) num_addrs: u64,
     pub(crate) lean_selects: bool,
@@ -1120,6 +1211,7 @@ pub(crate) fn plan_pieces(counts: &ClosedCounts, b3_lean: bool) -> Result<Pieces
         first_addrs: Vec::with_capacity(parts.len()),
         starts: Vec::with_capacity(parts.len()),
         rows: Vec::with_capacity(parts.len()),
+        consts: Vec::with_capacity(parts.len()),
         totals: [0; NUM_CHIPS],
         num_addrs: 0,
         lean_selects,
@@ -1128,8 +1220,23 @@ pub(crate) fn plan_pieces(counts: &ClosedCounts, b3_lean: bool) -> Result<Pieces
     for (k, p) in parts.iter().enumerate() {
         let mut rows = p.rows;
         let mut allocs = p.allocs;
+        // Each constant an earlier part made is not allocated again, which
+        // moves every later allocation of the part down by one. The front's
+        // are in every part's pool already.
+        let mut owned = Vec::with_capacity(p.consts.len());
+        let mut reused = 0usize;
+        for &(offset, value) in &p.consts {
+            if k > 0 && !seen.insert(value) {
+                reused += 1;
+                continue;
+            }
+            let at = offset
+                .checked_sub(reused as u64)
+                .and_then(|o| o.checked_add(plan.num_addrs))
+                .ok_or("a part's constant sits below the part")?;
+            owned.push((at, value));
+        }
         if k > 0 {
-            let reused = p.consts.iter().filter(|&&v| !seen.insert(v)).count();
             rows[chip::CONST] = rows[chip::CONST]
                 .checked_sub(reused)
                 .ok_or("a part reuses more constants than it counts")?;
@@ -1156,6 +1263,7 @@ pub(crate) fn plan_pieces(counts: &ClosedCounts, b3_lean: bool) -> Result<Pieces
         start.cap_tables += p.cap_tables;
         plan.num_addrs += allocs;
         plan.rows.push(rows);
+        plan.consts.push(owned);
     }
     plan.totals = start.rows;
     Ok(plan)
