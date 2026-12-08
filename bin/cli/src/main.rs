@@ -287,8 +287,10 @@ enum Commands {
 
         /// `--inputs` with `--topology`: a block of fewer cycles than this many
         /// millions (counted or estimated as for `--pair-cut`) is proved by
-        /// this machine alone, as without `--topology`
-        #[arg(long, requires = "inputs", default_value = "0")]
+        /// this machine alone, as without `--topology`. The default is where
+        /// one 5090 pair stops beating its coordinator's card alone (between
+        /// 10 and 30 M cycles on 12 mainnet blocks; about 4 % of blocks)
+        #[arg(long, requires = "inputs", default_value = "14")]
         pair_alone_below: f64,
     },
 
