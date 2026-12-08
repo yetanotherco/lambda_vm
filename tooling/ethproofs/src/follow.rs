@@ -7,7 +7,8 @@ use serde_json::{Value, json};
 use tungstenite::{Error, Message};
 use url::Url;
 
-const POLL_INTERVAL: Duration = Duration::from_secs(1);
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
+const WS_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const WS_PING: &[u8] = b"newHeads";
@@ -34,7 +35,7 @@ pub fn follow(
                 Ok(()) => return Err("fetcher stopped".into()),
                 Err(error) => eprintln!("{error}; reconnecting in 1 second"),
             }
-            thread::sleep(POLL_INTERVAL);
+            thread::sleep(WS_RECONNECT_DELAY);
         }
     }
 
