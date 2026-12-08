@@ -1,4 +1,7 @@
-//! Generated level-1 statements for comparing a candidate derivation with the verifier.
+//! Generated level-1 statements: level 1 derived with its parts emitted
+//! alone and folded as they are emitted ([`level1_in_pieces`], the
+//! verifier's) against every part on one builder, checked piece by piece
+//! ([`level1_on_one_builder`]).
 
 use std::cell::RefCell;
 
@@ -12,7 +15,8 @@ use crate::call_tables::CallTable;
 use crate::tables::types::{FE, FEE};
 
 use super::levels::{
-    DEFAULT_BLOCK_LAST, LevelStop, build_level_bound, level_rounds, level1_in_pieces,
+    DEFAULT_BLOCK_LAST, FOLD_ON_WORKERS_FOR_TEST, FOLD_WORKERS_FOR_TEST, LevelStop,
+    build_level_bound, level_rounds, level1_in_pieces, level1_on_one_builder,
     level1_piece_point_heights, verifier_level_plan,
 };
 use super::merkle_cap::CapMux;
@@ -58,7 +62,48 @@ fn plan(elf: &[u8], statement: BlockStatement<'_>) -> Result<WhirBlockPlan, Stri
     verifier_level_plan(elf, &FORMAT, statement, CapMux::Packed)
 }
 
-fn current(elf: &[u8], statement: BlockStatement<'_>, points: &[Vec<FEE>]) -> Observation {
+/// A derivation of level 1's instruction columns at the points.
+type Derive<'d> = &'d dyn Fn(&WhirBlockPlan, &[Vec<FEE>]) -> Result<Vec<Vec<FEE>>, String>;
+
+/// Every part on one builder: the reference.
+fn one_builder(plan: &WhirBlockPlan, points: &[Vec<FEE>]) -> Result<Vec<Vec<FEE>>, String> {
+    level1_on_one_builder(plan, points)
+}
+
+/// The verifier's derivation, its groups folded on this thread or on
+/// `workers` workers.
+fn parts_alone(
+    workers: Option<usize>,
+) -> impl Fn(&WhirBlockPlan, &[Vec<FEE>]) -> Result<Vec<Vec<FEE>>, String> {
+    move |plan, points| {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                FOLD_ON_WORKERS_FOR_TEST.with(|c| c.set(false));
+                FOLD_WORKERS_FOR_TEST.with(|c| c.set(None));
+            }
+        }
+        let _restore = Restore;
+        FOLD_ON_WORKERS_FOR_TEST.with(|c| c.set(workers.is_some()));
+        FOLD_WORKERS_FOR_TEST.with(|c| c.set(workers));
+        level1_in_pieces(
+            plan,
+            LevelStop::DEFAULT,
+            DEFAULT_BLOCK_LAST,
+            points,
+            false,
+            &mut Lap::start(),
+        )
+        .map(|((_, _, sums), _)| sums)
+    }
+}
+
+fn observe(
+    elf: &[u8],
+    statement: BlockStatement<'_>,
+    points: &[Vec<FEE>],
+    derive: Derive<'_>,
+) -> Observation {
     let plan = match plan(elf, statement) {
         Ok(plan) => plan,
         Err(error) => {
@@ -73,30 +118,24 @@ fn current(elf: &[u8], statement: BlockStatement<'_>, points: &[Vec<FEE>]) -> Ob
         *slot = Some(Vec::new());
     });
     let _capture = Capture;
-    let verdict = level1_in_pieces(
-        &plan,
-        LevelStop::DEFAULT,
-        DEFAULT_BLOCK_LAST,
-        points,
-        false,
-        &mut Lap::start(),
-    )
-    .map(|((_, _, sums), _)| sums);
+    let verdict = derive(&plan, points);
     let mut pieces = JOINED_PIECES.with_borrow_mut(|slot| slot.take().unwrap());
     pieces.sort_by_key(|piece| piece.first_addr);
     Observation { pieces, verdict }
 }
 
-/// Plug a candidate into `derive` with the same statement and ungrouped points.
-/// Compare the admission verdict, the piece fields and the joined sums.
+/// The candidate against the reference on the same statement and ungrouped
+/// points: the admission verdict, every field of every piece output the join
+/// is handed, and the joined sums.
 fn compare(
     seed: u64,
     statement: BlockStatement<'_>,
     points: &[Vec<FEE>],
-    derive: impl FnOnce(&[u8], BlockStatement<'_>, &[Vec<FEE>]) -> Observation,
+    reference: Derive<'_>,
+    candidate: Derive<'_>,
 ) -> Observation {
-    let expected = current(ELF, statement, points);
-    let actual = derive(ELF, statement, points);
+    let expected = observe(ELF, statement, points, reference);
+    let actual = observe(ELF, statement, points, candidate);
     assert_eq!(
         actual.verdict.is_ok(),
         expected.verdict.is_ok(),
@@ -221,6 +260,27 @@ fn generated_statement(seed: u64) -> OwnedBlockStatement {
                     order.swap(i, rng.below(i + 1));
                 }
             }
+            // The largest table alone in the first group, the rest packed.
+            if seed % 8 == 6 {
+                let cells = |i: &u32| {
+                    let (width, log_rows) = shapes[*i as usize];
+                    width << log_rows
+                };
+                let largest = order.iter().copied().max_by_key(cells).expect("a table");
+                order.retain(|&i| i != largest);
+                let ordered: Vec<_> = order.iter().map(|&i| shapes[i as usize]).collect();
+                let packed =
+                    block_groups(&ordered, stack, FORMAT.group_polys).expect("group packing");
+                let mut groups = vec![vec![largest]];
+                let mut remaining = order.as_slice();
+                for size in packed {
+                    let (group, rest) = remaining.split_at(size);
+                    remaining = rest;
+                    groups.push(group.to_vec());
+                }
+                assert!(groups.len() <= FORMAT.max_groups);
+                return groups;
+            }
             let ordered: Vec<_> = order.iter().map(|&i| shapes[i as usize]).collect();
             let packed = block_groups(&ordered, stack, FORMAT.group_polys).expect("group packing");
             // Keep maximal packs, make singletons, or introduce uneven cuts inside the packs.
@@ -233,6 +293,8 @@ fn generated_statement(seed: u64) -> OwnedBlockStatement {
                     let take = match seed % 8 {
                         0 | 7 => group.len(),
                         1 => 1,
+                        // Odd sizes where the pack allows.
+                        5 => (1 + 2 * rng.below(group.len().div_ceil(2))).min(group.len()),
                         _ => 1 + rng.below(group.len()),
                     };
                     let (part, rest) = group.split_at(take);
@@ -289,7 +351,15 @@ fn check_case(seed: u64, check_whole: bool) {
     let statement = owned.view();
     let plan = plan(ELF, statement).unwrap_or_else(|error| panic!("seed {seed}: {error}"));
     let points = points_for(&plan, seed).unwrap_or_else(|error| panic!("seed {seed}: {error}"));
-    let observed = compare(seed, statement, &points, current);
+    // The candidate's groups on this thread, or on 4, 16 or 2 workers.
+    let workers = [None, Some(4), Some(16), Some(2)][(seed / 8 % 4) as usize];
+    let observed = compare(
+        seed,
+        statement,
+        &points,
+        &one_builder,
+        &parts_alone(workers),
+    );
     let sums = observed
         .verdict
         .unwrap_or_else(|error| panic!("seed {seed}: {error}"));
