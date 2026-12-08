@@ -46,7 +46,9 @@ use super::wlfm::{
     StackPlace, WlfmArtifacts, WlfmBuild, WlfmLevers, WlfmPrebuild, WlfmPrep, WlfmProof,
     WlfmProving, WlfmRate, prepare_wlfm_rounds, verify_wlfm,
 };
-use super::wlfm_leg::{WlfmChild, levels_leg_program, levels_leg_program_marked, wlfm_leg_arena};
+#[cfg(test)]
+use super::wlfm_leg::levels_leg_program;
+use super::wlfm_leg::{WlfmChild, levels_leg_program_marked, wlfm_leg_arena};
 use crate::block_whir::cluster::stages::Clock;
 use crate::zf_format::ZfFormat;
 use stark::proof::options::BaseFormat;
@@ -2210,17 +2212,60 @@ pub(crate) fn build_level_bound(
     last: LastLevel,
     bound: Option<[u8; 32]>,
 ) -> Result<Level, String> {
+    let build = build_of_program(&program, rounds, on_host, at, last, bound)?;
+    Ok(Level { program, build })
+}
+
+/// [`build_level_bound`]'s build, the program borrowed.
+fn build_of_program(
+    program: &LfmProgram,
+    rounds: Option<u8>,
+    on_host: bool,
+    at: (LevelStop, usize),
+    last: LastLevel,
+    bound: Option<[u8; 32]>,
+) -> Result<WlfmBuild, String> {
     let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
     let (place, columns) = if on_host {
         (StackPlace::Host, super::wlfm::ColumnBuild::VERIFIER)
     } else {
         (StackPlace::Card, super::wlfm::ColumnBuild::process())
     };
-    let build = prepare_as_level_bound(at.0, at.1, last, bound, |rate, levers| {
-        super::wlfm::prepare_wlfm_built(&program, hasher, rate, levers, rounds, columns)
+    prepare_as_level_bound(at.0, at.1, last, bound, |rate, levers| {
+        super::wlfm::prepare_wlfm_built(program, hasher, rate, levers, rounds, columns)
     })?
-    .commit(place)?;
-    Ok(Level { program, build })
+    .commit(place)
+}
+
+/// The verifier's level `at` derived from its unadmitted program
+/// ([`super::wlfm_leg::levels_leg_program_unadmitted`]): its
+/// admission (the validator's checks at once,
+/// [`super::validator::validate_at_once`]) beside its build, and the program
+/// refused unless admitted, before its build is read.
+pub(crate) fn build_level_admitting(
+    program: LfmProgram,
+    rounds: Option<u8>,
+    at: (LevelStop, usize),
+    last: LastLevel,
+    bound: Option<[u8; 32]>,
+) -> Result<Level, String> {
+    let (build, admitted) = std::thread::scope(|scope| {
+        let admitted = scope.spawn(|| {
+            let t = std::time::Instant::now();
+            let verdict = super::validator::validate_at_once(&program);
+            (verdict, t.elapsed().as_secs_f64())
+        });
+        let build = build_of_program(&program, rounds, true, at, last, bound);
+        (build, admitted.join())
+    });
+    let (verdict, secs) =
+        admitted.map_err(|_| "the verifier's admission check panicked on this program: refused")?;
+    verdict.map_err(|e| format!("not admissible: {e:?}"))?;
+    verify_stamps::census(|| format!("level {} admitted beside its build in {secs:.3}s", at.1));
+    Ok(Level {
+        program,
+        build: build?,
+    })
 }
 
 /// [`build_level_bound`] from a bound level's program rows alone
@@ -2791,7 +2836,7 @@ pub(crate) fn verify_blake3_block_compression(
     let last = compression.last();
     check_last_level_format(last)?;
     refuse_a_panic(|| {
-        let plan = verifier_level_plan(elf, &format, statement, CapMux::Packed)?;
+        let mut plan = verifier_level_plan(elf, &format, statement, CapMux::Packed)?;
         stamp_plan(lap.take());
         let verdict = verify_levels_with_points(
             &plan,
@@ -2802,6 +2847,9 @@ pub(crate) fn verify_blake3_block_compression(
             true,
         );
         lap.take();
+        if verdict.is_ok() {
+            plan.keep_verified_roots();
+        }
         drop(plan);
         lap.stamp("free plan");
         verdict
@@ -2980,9 +3028,11 @@ pub(crate) fn verify_block_levels_under(
     last: &WlfmProof,
     points: &[TablePoints],
 ) -> Result<(), String> {
-    let plan = verifier_level_plan_with(elf, proof_options, format, statement, CapMux::Packed)?;
+    let mut plan = verifier_level_plan_with(elf, proof_options, format, statement, CapMux::Packed)?;
     let points: Vec<_> = points.iter().map(Vec::as_slice).collect();
-    verify_levels_with_digests(&plan, stop, super::last_level::last_level()?, last, &points)
+    verify_levels_with_digests(&plan, stop, super::last_level::last_level()?, last, &points)?;
+    plan.keep_verified_roots();
+    Ok(())
 }
 
 /// The block's verifier over its last level, against a plan the caller
@@ -3162,13 +3212,13 @@ fn verify_levels_with_points(
     lap.stamp("free level 1");
     let _ = verify_stamps::take_part_ends();
     for index in 2..=MAX_LEVELS {
-        let program = levels_leg_program(&child)?.with_greedy_lean_tail(plan.greedy_lean_tail);
+        let program = super::wlfm_leg::levels_leg_program_unadmitted(&child)?
+            .with_greedy_lean_tail(plan.greedy_lean_tail);
         stamp_program(index, &mut lap);
         verify_stamps::census_program(index, &program);
-        let level = build_level_bound(
+        let level = build_level_admitting(
             program,
             child.artifacts.rounds,
-            true,
             (stop, index),
             last_level,
             child.artifacts.bound,
@@ -3306,7 +3356,51 @@ fn level1_with_points<'a>(
     grouped: bool,
     lap: &mut Lap,
 ) -> Result<(Level1Pieces, PointsForTables<'a>), String> {
+    level_in_pieces(
+        plan,
+        PiecesLevel {
+            of: super::whir_block::PartsOf::Closed,
+            name: "level 1",
+            at: (stop, 1),
+            last: last_level,
+            bound: *plan.id(),
+        },
+        points,
+        grouped,
+        lap,
+    )
+}
+
+/// A level derived in pieces ([`level_in_pieces`]): the program (the closed
+/// block program, level 1, or a range leaf), its name in the stamps, its
+/// place in the chain and the last level's format it is shaped under, and
+/// the statement its identity is bound to.
+pub(crate) struct PiecesLevel<'n> {
+    pub(crate) of: super::whir_block::PartsOf,
+    pub(crate) name: &'n str,
+    pub(crate) at: (LevelStop, usize),
+    pub(crate) last: LastLevel,
+    pub(crate) bound: multilinear::whir_commit::Commitment,
+}
+
+/// [`level1_in_pieces`]'s derivation for the program `level` names: level
+/// 1's closed block program, or a range leaf's (shaped and bound as
+/// [`super::cluster_levels`] builds it whole).
+pub(crate) fn level_in_pieces<'a>(
+    plan: &WhirBlockPlan,
+    level: PiecesLevel<'_>,
+    points: &'a [Vec<crate::tables::types::FEE>],
+    grouped: bool,
+    lap: &mut Lap,
+) -> Result<(Level1Pieces, PointsForTables<'a>), String> {
     use super::pieces::{Joiner, LevelFrame, consume, plan_pieces};
+    let PiecesLevel {
+        of,
+        name,
+        at: (stop, index),
+        last: last_level,
+        bound,
+    } = level;
     #[cfg(test)]
     let fault = test_hooks::get().pieces;
     let machine = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -3317,7 +3411,7 @@ fn level1_with_points<'a>(
     let count_workers = 1;
     #[cfg(not(test))]
     let count_workers = machine.min(COUNT_WORKERS);
-    let counts = plan.count_closed_block_parts(count_workers)?;
+    let counts = plan.count_parts(of, count_workers)?;
     let b3_lean = plan.closed_block_builder().b3_lean();
     #[allow(unused_mut)]
     let mut pieces = plan_pieces(&counts, b3_lean)?;
@@ -3328,7 +3422,7 @@ fn level1_with_points<'a>(
     {
         *first += 1;
     }
-    lap.stamp("level 1 count pass");
+    lap.stamp(&format!("{name} count pass"));
     let widths = super::compiler::emit_rows(&[], 0)
         .into_array()
         .map(|b| b.width);
@@ -3340,9 +3434,9 @@ fn level1_with_points<'a>(
     let build = build_level_shape(
         &rows,
         level_rounds(plan),
-        (stop, 1),
+        (stop, index),
         last_level,
-        Some(*plan.id()),
+        Some(bound),
     )?;
     let points = points_for_tables(&build.artifacts, points, grouped)?;
     let tables = super::wlfm::check_digested_points(&build.artifacts, &points)?;
@@ -3356,14 +3450,14 @@ fn level1_with_points<'a>(
     .map_err(|r| r.text())?;
     verify_stamps::census(|| {
         format!(
-            "level 1 pieces: {} · {} addresses · rows by chip {:?} · first addresses {:?}",
+            "{name} pieces: {} · {} addresses · rows by chip {:?} · first addresses {:?}",
             pieces.rows.len(),
             pieces.num_addrs,
             pieces.totals,
             pieces.first_addrs
         )
     });
-    lap.stamp("level 1 shape");
+    lap.stamp(&format!("{name} shape"));
 
     // The fold pass.
     type Job = (usize, super::pieces::SealedPiece, Vec<u64>);
@@ -3453,7 +3547,7 @@ fn level1_with_points<'a>(
         let mut b = plan.closed_block_builder();
         let mut k = 0usize;
         let mut part_from = armed.then(std::time::Instant::now);
-        plan.emit_closed_block_parts(&mut b, |b, part| {
+        plan.emit_parts(of, &mut b, |b, part| {
             let piece = b.seal();
             emit_secs += part_from.map_or(0.0, |t| t.elapsed().as_secs_f64());
             let want = pieces.first_addrs.get(k).copied();
@@ -3500,7 +3594,7 @@ fn level1_with_points<'a>(
         Ok((b.next_addr(), b.arena_schema().lens.clone()))
     });
     let (num_addrs, arena_lens) = emitted?;
-    lap.stamp("level 1 pieces");
+    lap.stamp(&format!("{name} pieces"));
     verify_stamps::census(|| {
         let mut w = worked.lock().map(|w| w.clone()).unwrap_or_default();
         w.sort_by(|a, b| a.2.total_cmp(&b.2));
@@ -3508,7 +3602,7 @@ fn level1_with_points<'a>(
         let wait: f64 = w.iter().map(|x| x.1).sum();
         let at = |q: usize| w.get(q).map_or(0.0, |x| x.2);
         format!(
-            "level 1 fold pass: {workers} workers · emission {emit_secs:.3}s, blocked on a full \
+            "{name} fold pass: {workers} workers · emission {emit_secs:.3}s, blocked on a full \
              queue {blocked_secs:.3}s · workers checking {busy:.3}s, waiting {wait:.3}s · a \
              piece's check min {:.3}s median {:.3}s max {:.3}s",
             at(0),
@@ -3527,7 +3621,7 @@ fn level1_with_points<'a>(
             .max()
             .unwrap_or(0);
         format!(
-            "level 1 count pass: {count_workers} workers · {} groups counted in {:.3}s of their \
+            "{name} count pass: {count_workers} workers · {} groups counted in {:.3}s of their \
              threads (min {:.3}s median {:.3}s max {:.3}s) · the largest builder held {held} \
              instructions ({} B of instructions) and {} addresses",
             stats.len(),
@@ -3574,7 +3668,7 @@ fn level1_with_points<'a>(
         ));
     }
     let values = tables.iter().map(|&(t, _, _)| sums[t].clone()).collect();
-    lap.stamp("level 1 join");
+    lap.stamp(&format!("{name} join"));
     Ok(((build, tables, values), points))
 }
 

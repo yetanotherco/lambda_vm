@@ -38,8 +38,15 @@
 //! partition and its carrier are the plan's. The proof is read only to fill a
 //! leaf's arena — the witness.
 
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, Weak};
+
+use math::field::traits::IsPrimeField;
+use multilinear::mle::Mle;
 use multilinear::stacking::StackedLayout;
 use multilinear::whir::Domain;
+use multilinear::whir_chain::ChainConfig;
 #[cfg(test)]
 use multilinear::whir_chain::GroupFold;
 use multilinear::whir_commit::Commitment;
@@ -325,6 +332,9 @@ pub struct WhirBlockPlan {
     /// The prepared tables, in the proof's table order (the order their roots
     /// are absorbed and their openings carried).
     prepared: Vec<PlannedPrepared>,
+    /// Fresh entries and hits to apply only after proof acceptance.
+    pending_roots: KeptRootEntries,
+    recent_roots: Vec<Weak<KeptRoots>>,
     /// Each group's in-guest cost, in permutations.
     costs: Vec<usize>,
     /// Each group's cost by part: its tables' argue, its opening (with the
@@ -642,6 +652,11 @@ impl WhirBlockPlan {
             return Err("the supplied prepared roots are for other groups".to_string());
         }
         let mut prepared = Vec::with_capacity(stacks.len());
+        let mut pending_roots = KeptRootEntries::default();
+        let mut recent_roots = Vec::new();
+        // A report only (`verify --time`): the stacks whose roots the process
+        // kept ([`KeptRoots`]).
+        let mut kept = 0usize;
         for (index, stack) in stacks.into_iter().enumerate() {
             let group = stack.group;
             let start = groups[..group].iter().map(Vec::len).sum::<usize>();
@@ -664,8 +679,21 @@ impl WhirBlockPlan {
                 .map_err(|e| format!("prepared group {group}: {e:?}"))?;
             let roots = match prepared_roots {
                 Some(roots) => roots[index].1.clone(),
-                None => commit_prepared(stack, config)
-                    .map_err(|e| format!("prepared group {group}: {e:?}"))?,
+                None => {
+                    let (roots, pending) = commit_prepared(stack, config)
+                        .map_err(|e| format!("prepared group {group}: {e:?}"))?;
+                    match pending {
+                        Some(PendingRoot::Hit(hit)) => {
+                            kept += 1;
+                            recent_roots.push(hit);
+                        }
+                        Some(PendingRoot::Fresh(entry)) => {
+                            pending_roots.insert(&entry, KEPT_BYTES);
+                        }
+                        None => {}
+                    }
+                    roots
+                }
             };
             let trees = multilinear::stacked_eval::round0_trees(layout.num_polys(), config).len();
             if roots.len() != trees {
@@ -684,6 +712,12 @@ impl WhirBlockPlan {
                 domain,
             });
         }
+        super::verify_stamps::census(|| {
+            format!(
+                "plan prepared stacks: {} ({kept} roots kept by the process)",
+                prepared.len()
+            )
+        });
         lap(2);
 
         // Each group's cost in socket rows: its tables' legs, its opening, its
@@ -691,18 +725,24 @@ impl WhirBlockPlan {
         let refs = frame.airs.air_refs();
         let mut costs = Vec::with_capacity(groups.len());
         let mut cost_parts = Vec::with_capacity(groups.len());
-        // Each local group's class split, memoised by its definition.
-        let mut class_memo: Vec<(ClassKey, std::sync::Arc<GroupClasses>)> = Vec::new();
-        let mut group_classes: Vec<Option<std::sync::Arc<GroupClasses>>> =
-            Vec::with_capacity(groups.len());
-        for (g, list) in groups.iter().enumerate() {
+        // Each group's shapes and, for a group that argues local lookups (any
+        // of its tables has an interaction on a local bus: the host's
+        // `group_is_local`, read off the AIRs), its class key; then each
+        // distinct key's class split once. Each group's work is its own, so
+        // it runs on the plan's threads (tests: on this thread, which holds a
+        // test's faults); the splits are the same on any number of threads.
+        let starts: Vec<usize> = groups
+            .iter()
+            .scan(0usize, |at, list| {
+                let start = *at;
+                *at += list.len();
+                Some(start)
+            })
+            .collect();
+        let build_group = |g: usize| -> Result<(Shapes<'_>, Option<ClassKey>), String> {
+            let list = &groups[g];
             let owned = Shapes::build(&refs, &frame.shapes, list)?;
-            let shapes = owned.table_shapes();
-            let entry = SpongeEntry::fresh_for(wrap_hash);
-            // A group argues local lookups when any of its tables has an
-            // interaction on a local bus: the host's `group_is_local`, read
-            // off the AIRs (a statement's interactions are its AIR's).
-            let local_group = match &local {
+            let key = match &local {
                 Some(local)
                     if list.iter().any(|&t| {
                         refs[t]
@@ -711,32 +751,56 @@ impl WhirBlockPlan {
                             .any(|i| local.buses.contains(&i.bus_id))
                     }) =>
                 {
-                    Some(local)
-                }
-                _ => None,
-            };
-            let classes = match local_group {
-                Some(local) => {
-                    let start = groups[..g].iter().map(Vec::len).sum::<usize>();
-                    let key = class_key(
+                    Some(class_key(
                         list,
                         &refs,
                         &owned,
-                        &local.digests[start..start + list.len()],
-                    );
-                    let classes = match class_memo.iter().find(|(k, _)| *k == key) {
-                        Some((_, classes)) => classes.clone(),
-                        None => {
-                            let classes =
-                                std::sync::Arc::new(owned.classes(&local.buses, planning)?);
-                            class_memo.push((key, classes.clone()));
-                            classes
-                        }
-                    };
-                    Some(classes)
+                        &local.digests[starts[g]..starts[g] + list.len()],
+                    ))
                 }
-                None => None,
+                _ => None,
             };
+            Ok((owned, key))
+        };
+        let built: Vec<(Shapes<'_>, Option<ClassKey>)> =
+            on_plan_threads(groups.len(), build_group)?;
+        // Each distinct key, at the first group that has it.
+        let mut firsts: Vec<usize> = Vec::new();
+        let first_of: Vec<Option<usize>> = built
+            .iter()
+            .enumerate()
+            .map(|(g, (_, key))| {
+                key.as_ref().map(|key| {
+                    match firsts
+                        .iter()
+                        .position(|&f| built[f].1.as_ref() == Some(key))
+                    {
+                        Some(k) => k,
+                        None => {
+                            firsts.push(g);
+                            firsts.len() - 1
+                        }
+                    }
+                })
+            })
+            .collect();
+        let splits: Vec<std::sync::Arc<GroupClasses>> = match &local {
+            Some(local) => on_plan_threads(firsts.len(), |k| {
+                built[firsts[k]]
+                    .0
+                    .classes(&local.buses, planning)
+                    .map(std::sync::Arc::new)
+            })?,
+            None => Vec::new(),
+        };
+        let mut group_classes: Vec<Option<std::sync::Arc<GroupClasses>>> =
+            Vec::with_capacity(groups.len());
+        for (g, list) in groups.iter().enumerate() {
+            let owned = &built[g].0;
+            let shapes = owned.table_shapes();
+            let entry = SpongeEntry::fresh_for(wrap_hash);
+            let local_group = first_of[g].and(local.as_ref());
+            let classes = first_of[g].map(|k| splits[k].clone());
             group_classes.push(classes.clone());
             let (tables, local_perms): (usize, Option<usize>) = match local_group {
                 None => (
@@ -828,6 +892,8 @@ impl WhirBlockPlan {
             public_output: statement.public_output.to_vec(),
             groups,
             prepared,
+            pending_roots,
+            recent_roots,
             costs,
             cost_parts,
             loads: Vec::new(),
@@ -885,6 +951,24 @@ impl WhirBlockPlan {
 
     pub fn partition(&self) -> &BlockPartition {
         &self.partition
+    }
+
+    /// Refresh hits and admit fresh roots after the verifier accepts the proof.
+    pub(super) fn keep_verified_roots(&mut self) {
+        let hits = std::mem::take(&mut self.recent_roots);
+        let KeptRootEntries {
+            mut by_digest, lru, ..
+        } = std::mem::take(&mut self.pending_roots);
+        with_kept_roots(|cache| {
+            for entry in hits.into_iter().filter_map(|hit| hit.upgrade()) {
+                cache.refresh(&entry);
+            }
+            for digest in lru {
+                if let Some(entry) = by_digest.remove(&digest) {
+                    cache.keep(&entry);
+                }
+            }
+        });
     }
 
     /// Each group's in-guest cost, in socket rows.
@@ -1049,22 +1133,30 @@ impl WhirBlockPlan {
     /// group a later part reads besides its constants), and after the tail.
     /// The builder is not finished. Refused unless the plan is one leaf over
     /// every group.
+    #[cfg(test)]
     pub(crate) fn emit_closed_block_parts(
         &self,
         b: &mut LfmBuilder,
+        part: impl FnMut(&mut LfmBuilder, ClosedPart<'_>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.emit_parts(PartsOf::Closed, b, part)
+    }
+
+    /// [`Self::emit_closed_block_parts`] for the program `of` names: the
+    /// closed block program, or range leaf `k`'s
+    /// ([`Self::leaf_program`], the same stream).
+    pub(crate) fn emit_parts(
+        &self,
+        of: PartsOf,
+        b: &mut LfmBuilder,
         mut part: impl FnMut(&mut LfmBuilder, ClosedPart<'_>) -> Result<(), String>,
     ) -> Result<(), String> {
-        if self.partition.num_leaves() != 1 {
-            return Err(format!(
-                "a closed block program covers every group in one leaf; the plan has {} leaves",
-                self.partition.num_leaves()
-            ));
-        }
+        let (groups, carrier, closed) = self.parts_of(of)?;
         let mut at = 0u32;
         let front = emit_leaf_front(b, self, &mut at)?;
         part(b, ClosedPart::Front)?;
         let mut outputs: Vec<(Ext, Ext)> = Vec::new();
-        for &g in self.partition.leaf(0) {
+        for &g in groups {
             let group = emit_leaf_group(b, self, &front, g, LeafChecks::ALL, &mut at)?;
             part(b, ClosedPart::Group { outputs: &group })?;
             outputs.extend(group);
@@ -1074,13 +1166,31 @@ impl WhirBlockPlan {
             self,
             &front,
             &outputs,
-            true,
-            true,
+            carrier,
+            closed,
             LeafChecks::ALL,
             at,
             None,
         );
         part(b, ClosedPart::Tail)
+    }
+
+    /// The groups of the program `of` names, in emission order, and its
+    /// tail's flags: whether it carries the COMMIT-bus target and whether it
+    /// closes the bus. The closed block program is one leaf over every group,
+    /// the carrier, closed; range leaf `k` is the plan's leaf `k`, the
+    /// carrier when it is [`CARRIER`], open.
+    pub(crate) fn parts_of(&self, of: PartsOf) -> Result<(&[usize], bool, bool), String> {
+        let leaves = self.partition.num_leaves();
+        match of {
+            PartsOf::Closed if leaves == 1 => Ok((self.partition.leaf(0), true, true)),
+            PartsOf::Closed => Err(format!(
+                "a closed block program covers every group in one leaf; the plan has {leaves} \
+                 leaves"
+            )),
+            PartsOf::Leaf(k) if k < leaves => Ok((self.partition.leaf(k), k == CARRIER, false)),
+            PartsOf::Leaf(k) => Err(format!("no leaf {k} of {leaves}")),
+        }
     }
 
     /// ★ The count pass: each part of [`Self::closed_block_program`] counted
@@ -1095,11 +1205,21 @@ impl WhirBlockPlan {
     /// constants an earlier part made are taken out
     /// ([`super::pieces::plan_pieces`]); each piece is held to it as it is
     /// folded.
+    #[cfg(test)]
     pub(crate) fn count_closed_block_parts(
         &self,
         workers: usize,
     ) -> Result<super::pieces::ClosedCounts, String> {
-        self.count_closed_block_parts_chunked(workers, Some(COUNT_CHUNK))
+        self.count_parts(PartsOf::Closed, workers)
+    }
+
+    /// [`Self::count_closed_block_parts`] for the program `of` names.
+    pub(crate) fn count_parts(
+        &self,
+        of: PartsOf,
+        workers: usize,
+    ) -> Result<super::pieces::ClosedCounts, String> {
+        self.count_parts_chunked(of, workers, Some(COUNT_CHUNK))
     }
 
     /// [`Self::count_closed_block_parts`] with each group and the tail
@@ -1107,8 +1227,20 @@ impl WhirBlockPlan {
     /// time ([`super::pieces::ChunkCounter`]), or held whole and counted at
     /// the end (`None`): the same counts either way. The verifier always
     /// passes a chunk; the held count is kept as the tests' oracle.
+    #[cfg(test)]
     pub(crate) fn count_closed_block_parts_chunked(
         &self,
+        workers: usize,
+        chunk: Option<usize>,
+    ) -> Result<super::pieces::ClosedCounts, String> {
+        self.count_parts_chunked(PartsOf::Closed, workers, chunk)
+    }
+
+    /// [`Self::count_closed_block_parts_chunked`] for the program `of`
+    /// names.
+    pub(crate) fn count_parts_chunked(
+        &self,
+        of: PartsOf,
         workers: usize,
         chunk: Option<usize>,
     ) -> Result<super::pieces::ClosedCounts, String> {
@@ -1116,12 +1248,7 @@ impl WhirBlockPlan {
         // Each group's report is timed only while the caller's recorder is
         // armed (`verify --time`) or a test asks.
         let report = cfg!(test) || super::verify_stamps::armed();
-        if self.partition.num_leaves() != 1 {
-            return Err(format!(
-                "a closed block program covers every group in one leaf; the plan has {} leaves",
-                self.partition.num_leaves()
-            ));
-        }
+        let (groups, carrier, closed) = self.parts_of(of)?;
         // The front alone: its own reads of its cells, and its selects.
         let front_only = || -> Result<(LfmBuilder, LeafFront, u32), String> {
             let mut b = self.leaf_builder();
@@ -1159,7 +1286,6 @@ impl WhirBlockPlan {
             ..PartCount::default()
         };
         drop(b);
-        let groups = self.partition.leaf(0);
         let count_group = |g: usize| -> Result<GroupCount, String> {
             let t = report.then(std::time::Instant::now);
             let (mut b, front, mut at) = front_only()?;
@@ -1253,8 +1379,8 @@ impl WhirBlockPlan {
                     self,
                     &leaf_front,
                     &stand_ins,
-                    true,
-                    true,
+                    carrier,
+                    closed,
                     LeafChecks::ALL,
                     at,
                     None,
@@ -1270,8 +1396,8 @@ impl WhirBlockPlan {
                     self,
                     &leaf_front,
                     &stand_ins,
-                    true,
-                    true,
+                    carrier,
+                    closed,
                     LeafChecks::ALL,
                     at,
                     None,
@@ -1659,6 +1785,17 @@ fn finish_leaf_program(b: LfmBuilder, clock: Clock, validate: bool) -> Result<Lf
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
 pub(crate) fn finish_program(b: LfmBuilder) -> Result<LfmProgram, String> {
     finish(b)
+}
+
+/// [`finish_program`] compiled and NOT admitted: for a verifier that admits
+/// it itself, beside its columns ([`super::levels`]). Its compile seconds are
+/// noted for the stamps.
+pub(crate) fn finish_program_unadmitted(b: LfmBuilder) -> LfmProgram {
+    let source = b.finish();
+    let t = std::time::Instant::now();
+    let program = compile(source);
+    super::verify_stamps::note_finish(t.elapsed().as_secs_f64(), 0.0);
+    program
 }
 
 /// Whether `words`, a top proof's published words, claim the block: the plan's
@@ -2982,6 +3119,15 @@ pub(crate) fn held_part_count(
 /// drops them ([`WhirBlockPlan::count_closed_block_parts`]).
 const COUNT_CHUNK: usize = 1 << 16;
 
+/// The program a pass over a plan's parts covers
+/// ([`WhirBlockPlan::parts_of`]): the closed block program, one leaf over
+/// every group with the bus closed, or range leaf `k`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PartsOf {
+    Closed,
+    Leaf(usize),
+}
+
 /// A part of the closed block program ([`WhirBlockPlan::emit_closed_block_parts`]).
 pub(crate) enum ClosedPart<'a> {
     /// The front: every group's roots and answers, the statement, `z, α, β`.
@@ -3763,14 +3909,275 @@ impl<'a> From<Option<&'a [(usize, Vec<Commitment>)]>> for PreparedRootsFrom<'a> 
     }
 }
 
-/// A prepared stack's roots, committed under the base's hash.
+/// `work(0..n)`, in order: on the plan's threads (rayon, with the `parallel`
+/// feature), or on this thread without it and under the tests, which hold a
+/// test's thread-local faults.
+fn on_plan_threads<T: Send>(
+    n: usize,
+    work: impl Fn(usize) -> Result<T, String> + Sync + Send,
+) -> Result<Vec<T>, String> {
+    #[cfg(any(test, not(feature = "parallel")))]
+    {
+        (0..n).map(work).collect()
+    }
+    #[cfg(all(not(test), feature = "parallel"))]
+    {
+        use rayon::prelude::*;
+        (0..n).into_par_iter().map(work).collect()
+    }
+}
+
+/// Cache changes to apply if the proof is accepted.
+enum PendingRoot {
+    Hit(Weak<KeptRoots>),
+    Fresh(Arc<KeptRoots>),
+}
+
+/// Commit on the host or take a cached root for an identical stack.
 fn commit_prepared(
     stack: crate::block_whir::GroupStack,
-    config: &multilinear::whir_chain::ChainConfig,
-) -> Result<Vec<Commitment>, crate::Error> {
-    // The verifier derives these roots on the host. The prover supplies its own.
-    Ok(crate::block_whir::commit_group_on_host(stack, config)?.roots)
+    config: &ChainConfig,
+) -> Result<(Vec<Commitment>, Option<PendingRoot>), crate::Error> {
+    let bytes = stack
+        .columns
+        .iter()
+        .map(|c| std::mem::size_of_val(c.evals()))
+        .sum();
+    let key = if keep_roots() && bytes <= KEPT_BYTES {
+        let shapes = stack.shapes();
+        let digest = stack_digest(config, &shapes, &stack.columns);
+        if let Some(entry) =
+            with_kept_roots(|cache| cache.find(digest, config, &shapes, &stack.columns))
+        {
+            return Ok((
+                entry.roots.clone(),
+                Some(PendingRoot::Hit(Arc::downgrade(&entry))),
+            ));
+        }
+        Some((digest, shapes))
+    } else {
+        None
+    };
+    let prepared = crate::block_whir::commit_group_on_host(stack, config)?;
+    let pending = key.map(|(digest, shapes)| {
+        PendingRoot::Fresh(Arc::new(KeptRoots {
+            digest,
+            config: *config,
+            shapes,
+            columns: prepared.columns,
+            roots: prepared.roots.clone(),
+            bytes,
+        }))
+    });
+    Ok((prepared.roots, pending))
 }
+
+/// The digest is a process-local index. Hash the config structurally and
+/// batch the canonical field encodings so large columns reach BLAKE3 in chunks.
+fn stack_digest(
+    config: &ChainConfig,
+    shapes: &[(usize, usize)],
+    columns: &[Mle<GoldilocksField>],
+) -> blake3::Hash {
+    struct Blake3Hasher(blake3::Hasher);
+
+    impl Hasher for Blake3Hasher {
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.update(bytes);
+        }
+
+        fn finish(&self) -> u64 {
+            u64::from_le_bytes(*self.0.finalize().as_bytes().first_chunk::<8>().unwrap())
+        }
+    }
+
+    let mut hash = Blake3Hasher(blake3::Hasher::new());
+    config.hash(&mut hash);
+    shapes.hash(&mut hash);
+    columns.len().hash(&mut hash);
+    let mut buffer = [0u8; 8192];
+    for column in columns {
+        column.num_vars().hash(&mut hash);
+        column.len().hash(&mut hash);
+        for values in column.evals().chunks(buffer.len() / size_of::<u64>()) {
+            let bytes = &mut buffer[..std::mem::size_of_val(values)];
+            for (out, value) in bytes.chunks_exact_mut(size_of::<u64>()).zip(values) {
+                out.copy_from_slice(&GoldilocksField::canonical(value.value()).to_le_bytes());
+            }
+            hash.write(bytes);
+        }
+    }
+    hash.0.finalize()
+}
+
+/// One prepared stack's roots and the full inputs to its host commitment.
+/// Only a full input match can reuse the roots.
+struct KeptRoots {
+    digest: blake3::Hash,
+    config: ChainConfig,
+    shapes: Vec<(usize, usize)>,
+    columns: Vec<Mle<GoldilocksField>>,
+    roots: Vec<Commitment>,
+    bytes: usize,
+}
+
+/// The stack count and total column bytes allowed in either the process
+/// cache or one verifier plan's pending entries.
+const KEPT_STACKS: usize = 32;
+const KEPT_BYTES: usize = 1 << 30;
+
+#[derive(Default)]
+struct KeptRootEntries {
+    by_digest: HashMap<blake3::Hash, Arc<KeptRoots>>,
+    lru: VecDeque<blake3::Hash>,
+    bytes: usize,
+}
+
+impl KeptRootEntries {
+    /// Return evicted entries so the caller can free their columns outside
+    /// the cache lock.
+    fn insert(&mut self, entry: &Arc<KeptRoots>, byte_limit: usize) -> Vec<Arc<KeptRoots>> {
+        // Concurrent misses can bring the same digest here. One entry per
+        // digest suffices: a collision can only make the other stack miss.
+        if entry.bytes > byte_limit || self.by_digest.contains_key(&entry.digest) {
+            return Vec::new();
+        }
+        let mut evicted = Vec::new();
+        while self.lru.len() >= KEPT_STACKS || self.bytes > byte_limit - entry.bytes {
+            let oldest = self.lru.pop_front().expect("an entry to evict");
+            let oldest = self.by_digest.remove(&oldest).expect("the oldest entry");
+            self.bytes -= oldest.bytes;
+            evicted.push(oldest);
+        }
+        self.bytes += entry.bytes;
+        self.lru.push_back(entry.digest);
+        self.by_digest.insert(entry.digest, entry.clone());
+        evicted
+    }
+}
+
+struct KeptRootsCache {
+    entries: Mutex<KeptRootEntries>,
+    byte_limit: usize,
+}
+
+impl KeptRootsCache {
+    fn new(byte_limit: usize) -> Self {
+        Self {
+            entries: Mutex::new(KeptRootEntries::default()),
+            byte_limit,
+        }
+    }
+
+    fn find(
+        &self,
+        digest: blake3::Hash,
+        config: &ChainConfig,
+        shapes: &[(usize, usize)],
+        columns: &[Mle<GoldilocksField>],
+    ) -> Option<Arc<KeptRoots>> {
+        // Pin only the digest match, then compare potentially large columns
+        // while other threads can access the cache.
+        let entry = self.entries.lock().ok()?.by_digest.get(&digest)?.clone();
+        (entry.config == *config && entry.shapes == shapes && entry.columns == columns)
+            .then_some(entry)
+    }
+
+    fn refresh(&self, entry: &Arc<KeptRoots>) {
+        let digest = entry.digest;
+        if let Ok(mut kept) = self.entries.lock()
+            && kept
+                .by_digest
+                .get(&digest)
+                .is_some_and(|current| Arc::ptr_eq(current, entry))
+        {
+            let at = kept
+                .lru
+                .iter()
+                .position(|key| *key == digest)
+                .expect("the entry's LRU position");
+            kept.lru.remove(at);
+            kept.lru.push_back(digest);
+        }
+    }
+
+    fn keep(&self, entry: &Arc<KeptRoots>) {
+        if entry.bytes > self.byte_limit {
+            return;
+        }
+        let evicted = self
+            .entries
+            .lock()
+            .ok()
+            .map(|mut kept| kept.insert(entry, self.byte_limit));
+        drop(evicted);
+    }
+}
+
+#[cfg(not(test))]
+static KEPT_ROOTS: std::sync::LazyLock<KeptRootsCache> =
+    std::sync::LazyLock::new(|| KeptRootsCache::new(KEPT_BYTES));
+
+fn with_kept_roots<T>(f: impl FnOnce(&KeptRootsCache) -> T) -> T {
+    #[cfg(test)]
+    {
+        KEPT_ROOTS.with(f)
+    }
+    #[cfg(not(test))]
+    {
+        f(&KEPT_ROOTS)
+    }
+}
+
+fn keep_roots() -> bool {
+    #[cfg(test)]
+    {
+        KEEP_ROOTS_FOR_TEST.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static KEPT_ROOTS: KeptRootsCache = KeptRootsCache::new(KEPT_BYTES);
+    /// Tests opt in to a cache private to this thread.
+    pub(crate) static KEEP_ROOTS_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Tests can replace the oldest entry's root to detect hits, or change one
+/// column value under the same digest to simulate a collision.
+#[cfg(test)]
+pub(crate) fn kept_roots_for_test(edit: Option<KeptEdit>) -> usize {
+    with_kept_roots(|cache| {
+        let mut kept = cache.entries.lock().expect("the kept roots");
+        if let (Some(digest), Some(edit)) = (kept.lru.front().copied(), edit) {
+            let first = Arc::get_mut(kept.by_digest.get_mut(&digest).expect("the first entry"))
+                .expect("the test owns the first entry");
+            match edit {
+                KeptEdit::StaleRoot(root) => first.roots[0] = root,
+                KeptEdit::MoveValue => {
+                    let mut cells = first.columns[0].evals().to_vec();
+                    cells[0] += FE::one();
+                    first.columns[0] = Mle::new(cells).expect("a column of the same length");
+                }
+            }
+        }
+        kept.by_digest.len()
+    })
+}
+
+#[cfg(test)]
+pub(crate) enum KeptEdit {
+    StaleRoot(Commitment),
+    MoveValue,
+}
+
+#[cfg(test)]
+pub(crate) const KEPT_STACKS_FOR_TEST: usize = KEPT_STACKS;
 
 #[cfg(test)]
 #[path = "whir_block_words_tests.rs"]

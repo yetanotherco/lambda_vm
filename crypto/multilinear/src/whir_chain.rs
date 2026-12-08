@@ -327,7 +327,7 @@ where
 }
 
 /// Proof-of-work bits, in the three places a prover would want to redraw.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct GrindBits {
     /// Before a group's folding challenges.
     pub folding: u8,
@@ -368,7 +368,7 @@ impl GrindBits {
 /// at the default is `log_folding` itself (today's bytes); the rest of the
 /// format is not absorbed (`push_config` binds it as `_`): absorbing it would
 /// move every transcript at the default.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ChainConfig {
     /// `log2` of the code's inverse rate.
     pub log_blowup: usize,

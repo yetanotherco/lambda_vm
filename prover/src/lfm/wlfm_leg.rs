@@ -953,11 +953,24 @@ pub(crate) fn levels_leg_program(child: &WlfmChild) -> Result<LfmProgram, String
 }
 
 fn leg_program(child: &WlfmChild) -> Result<LfmProgram, String> {
+    finish_program(leg_builder(child)?)
+}
+
+/// [`levels_leg_program`] compiled and not admitted: for the
+/// verifier, which admits it beside its columns
+/// ([`super::whir_block::finish_program_unadmitted`]).
+pub(crate) fn levels_leg_program_unadmitted(child: &WlfmChild) -> Result<LfmProgram, String> {
+    Ok(super::whir_block::finish_program_unadmitted(leg_builder(
+        child,
+    )?))
+}
+
+fn leg_builder(child: &WlfmChild) -> Result<LfmBuilder, String> {
     let mut b = child_leg_builder(child);
     let arena = b.declare_arena(0);
     let (leg, digest) = emit_wlfm_leg_digesting(&mut b, child, arena, None)?;
     publish_leg(&mut b, &leg, digest);
-    finish_program(b)
+    Ok(b)
 }
 
 /// A leg's program's publics: the child's words in order, each as a whole
