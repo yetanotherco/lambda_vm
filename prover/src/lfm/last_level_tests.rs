@@ -282,7 +282,7 @@ fn a_two_lever_last_level_is_refused_until_it_is_tested() {
     }
     let src = include_str!("levels.rs");
     let at = src
-        .find("fn verify_blake3_block_compression(")
+        .find("fn verify_blake3_block_compression_using(")
         .expect("the published file's verifier");
     let body = &src[at..at + src[at..].find("\n}\n").expect("its end")];
     assert!(

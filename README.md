@@ -125,6 +125,9 @@ cargo run -p cli --release -- prove executor/program_artifacts/rust/ethrex_gp2.e
     --input executor/tests/ethrex_gp2_mainnet_25368371.bin -o /tmp/proof.bin
 ```
 
+`make executor/program_artifacts/rust/ethrex_gp2.vkey` generates the trusted verifier key beside the GP2 ELF.
+Regenerate it whenever the ELF or verifier format changes, and pass it to `cli verify --verifier-key`.
+
 The legacy guest `executor/program_artifacts/rust/ethrex.elf` (rkyv input, e.g. `executor/tests/ethrex_empty_block.bin`) is still built and proves the same 192-byte statement.
 
 #### Verify

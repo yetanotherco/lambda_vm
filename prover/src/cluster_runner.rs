@@ -160,16 +160,32 @@ pub fn prove(
 /// `cli verify FILE ELF --statement STATEMENT`: [`verify_published`]'s check
 /// under the range format (as every range command), and its accept line.
 pub fn verify(elf: &Path, statement: &OsStr, file: &Path) -> Result<String, RunError> {
+    verify_with_key(elf, statement, file, None)
+}
+
+/// Verify a published proof for the claimed statement with an optional
+/// trusted key, as in [`verify`].
+pub fn verify_with_key(
+    elf: &Path,
+    statement: &OsStr,
+    file: &Path,
+    key: Option<&crate::lfm::verifier_key::VerifierKey>,
+) -> Result<String, RunError> {
     crate::setup::install();
     install_range_format()?;
-    verify_line(&fs::read(elf)?, statement, file)
+    verify_line(&fs::read(elf)?, statement, file, key)
 }
 
 /// `cli verify --statement`'s verdict: the accept line ([`accepted_line`]) of the
 /// statement [`verify_published`] accepted, or its refusal, which carries
 /// nothing about the chain configuration.
-fn verify_line(elf: &[u8], statement: &OsStr, file: &Path) -> Result<String, RunError> {
-    let statement = verify_published(elf, statement, file)?;
+fn verify_line(
+    elf: &[u8],
+    statement: &OsStr,
+    file: &Path,
+    key: Option<&crate::lfm::verifier_key::VerifierKey>,
+) -> Result<String, RunError> {
+    let statement = verify_published(elf, statement, file, key)?;
     Ok(accepted_line(&statement.public_output))
 }
 
@@ -250,6 +266,7 @@ fn verify_published(
     elf: &[u8],
     statement: &OsStr,
     file: &Path,
+    key: Option<&crate::lfm::verifier_key::VerifierKey>,
 ) -> Result<OwnedBlockStatement, RunError> {
     let mut file_bytes = Vec::new();
     use std::io::Read;
@@ -261,43 +278,32 @@ fn verify_published(
     }
     let file = file_bytes;
     let range = BlockLevelsFile::is_range_published(&file);
-    let (compression, published) = if range {
+    let (compression, mut published) = if range {
         BlockLevelsFile::from_range_published(&file, None)?
     } else if BlockLevelsFile::is_published(&file) {
         BlockLevelsFile::from_published(&file, None)?
     } else {
         return Err("FILE is not a published block proof (no LVBLOCK3 header)".into());
     };
-    let (published, proof) = (published.statement, published.last_level);
-    let statement = if statement == OsStr::new("-") {
-        published
-    } else {
+    if statement != OsStr::new("-") {
         let expected = aligned(&fs::read(statement)?);
         let expected = rkyv::from_bytes::<OwnedBlockStatement, rkyv::rancor::Error>(&expected)?;
         let bytes = |statement: &OwnedBlockStatement| {
             rkyv::to_bytes::<rkyv::rancor::Error>(statement).map(|bytes| bytes.to_vec())
         };
-        if bytes(&expected)? != bytes(&published)? {
+        if bytes(&expected)? != bytes(&published.statement)? {
             return Err("FILE was published for another statement than STATEMENT".into());
         }
-        expected
-    };
-    if range {
-        crate::lfm::cluster_levels::verify_range_compression(
-            elf,
-            statement.view(),
-            &proof,
-            compression,
-        )?;
-    } else {
-        crate::lfm::levels::verify_blake3_block_compression(
-            elf,
-            statement.view(),
-            &proof,
-            compression,
-        )?;
+        published.statement = expected;
     }
-    Ok(statement)
+    if let Some(key) = key {
+        key.verify(elf, &published, compression, range)?;
+    } else if range {
+        published.verify_range_compression(elf, compression)?;
+    } else {
+        published.verify_compression(elf, compression)?;
+    }
+    Ok(published.statement)
 }
 
 /// `bytes` at an archive's alignment.
@@ -653,7 +659,7 @@ mod tests {
         for (name, bytes) in [("0x83", range), ("v5", one), ("0x82", archive)] {
             let path = dir.join(name);
             fs::write(&path, bytes).unwrap();
-            let error = verify_line(b"not an elf", OsStr::new("-"), &path)
+            let error = verify_line(b"not an elf", OsStr::new("-"), &path, None)
                 .expect_err(name)
                 .to_string();
             for word in [
@@ -703,7 +709,7 @@ mod tests {
             );
             let path = dir.join(format!("{version:#x}"));
             fs::write(&path, &bytes).unwrap();
-            let error = verify_published(b"not an elf", OsStr::new("-"), &path)
+            let error = verify_published(b"not an elf", OsStr::new("-"), &path, None)
                 .map(|_| ())
                 .unwrap_err()
                 .to_string();
@@ -1130,7 +1136,7 @@ mod tests {
                 assert!(!marker.exists());
             }
             if matches!(refusal, Refusal::Shipment(_)) {
-                verify_published(&elf, OsStr::new("-"), &output).unwrap();
+                verify_published(&elf, OsStr::new("-"), &output, None).unwrap();
             }
             fs::remove_dir_all(dir).unwrap();
         }

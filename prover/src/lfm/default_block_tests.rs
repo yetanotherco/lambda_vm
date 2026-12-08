@@ -394,7 +394,7 @@ fn the_default_entries_and_the_cli_name_one_format() {
     };
     for (entry, calls) in [
         (
-            "verify_blake3_block_compression",
+            "verify_blake3_block_compression_using",
             &[
                 "let format = crate::block_whir::BlockFormat::DEFAULT;",
                 "let last = compression.last();",
@@ -430,9 +430,17 @@ fn the_default_entries_and_the_cli_name_one_format() {
     ] {
         assert!(prove.contains(call), "prove must contain `{call}`");
     }
+    let parse = body(cli, "parse_block_proof");
+    for call in [
+        "BlockLevelsFile::from_published(bytes, expected)?",
+        "BlockLevelsFile::from_range_published(bytes, expected)?",
+    ] {
+        assert!(parse.contains(call), "parse must contain `{call}`");
+    }
     let verify = body(cli, "cmd_verify_block_levels");
     for call in [
-        "BlockLevelsFile::from_published(&bytes, expected)?",
+        "parse_block_proof(&bytes, expected)?",
+        "key.verify_ethrex(&elf, &file, level, range, chain_config_hash)",
         "file.verify_range_compression_ethrex(&elf, level, chain_config_hash)",
         "file.verify_compression_ethrex(&elf, level, chain_config_hash)",
     ] {
@@ -701,6 +709,7 @@ fn the_default_block_entry_in_its_own_process() {
         file.statement.public_output, run.base_proof.public_output,
         "the file claims the block's output"
     );
+    super::verifier_key::check_default_proof(&elf, &file, level, &run.base_proof.public_output);
     println!(
         "DEFAULT BLOCK ACCEPTED: {} bytes · {} groups · {} tables · last level {} bytes",
         bytes.len(),

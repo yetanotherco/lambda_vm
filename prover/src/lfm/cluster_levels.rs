@@ -1344,7 +1344,24 @@ pub(crate) fn verify_range_compression(
     file: &[u8],
     compression: ProofCompression,
 ) -> Result<(), String> {
-    check_range_compression(elf, statement, file, compression, FileCheck::Public)
+    check_range_compression(
+        elf,
+        statement,
+        file,
+        compression,
+        FileCheck::Public,
+        super::verifier_key::KeyMode::Host,
+    )
+}
+
+pub(super) fn verify_range_compression_using(
+    elf: &[u8],
+    statement: BlockStatement<'_>,
+    file: &[u8],
+    compression: ProofCompression,
+    key: super::verifier_key::KeyMode<'_>,
+) -> Result<(), String> {
+    check_range_compression(elf, statement, file, compression, FileCheck::Public, key)
 }
 
 fn check_range_compression(
@@ -1353,6 +1370,7 @@ fn check_range_compression(
     file: &[u8],
     compression: ProofCompression,
     check: FileCheck<'_>,
+    key: super::verifier_key::KeyMode<'_>,
 ) -> Result<(), String> {
     let mut lap = super::verify_stamps::Lap::start();
     let body = compression_file_parts(file, compression, CLUSTER_COMPRESSION_FILE_VERSION)?;
@@ -1382,7 +1400,14 @@ fn check_range_compression(
     levels::refuse_a_panic(|| {
         #[cfg(test)]
         DERIVATIONS.with(|count| count.set(count.get() + 1));
-        let mut plan = cluster_plan(elf, &options, &format, statement, None, Some(&map))?;
+        let mut plan = cluster_plan_from(
+            elf,
+            &options,
+            &format,
+            statement,
+            super::whir_block::PreparedRootsFrom::Verifier(key),
+            Some(&map),
+        )?;
         let bounds = cluster_bounds(&plan)?;
         lap.stamp("range derive plan");
         let mut digests = Vec::new();
@@ -2422,6 +2447,7 @@ pub(crate) fn check_range_shipment(
         file,
         compression,
         FileCheck::Shipment { map },
+        super::verifier_key::KeyMode::Host,
     )?;
     eprintln!(
         "CLUSTER RANGE FILE VERIFY {:.6}s",

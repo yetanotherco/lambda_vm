@@ -68,6 +68,9 @@ pub mod statement;
 pub mod trace;
 pub mod transcript_replay;
 pub mod validator;
+/// Trusted prepared roots for the published verifier.
+#[cfg(feature = "parallel")]
+pub mod verifier_key;
 /// The levels verifier's seconds by step (`verify --time`).
 #[cfg(feature = "parallel")]
 pub mod verify_stamps;

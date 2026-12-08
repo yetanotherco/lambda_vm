@@ -40,8 +40,9 @@ use super::LfmWord;
 use super::compiler::LfmProgram;
 use super::last_level::{LastLevel, ProofCompression};
 use super::merkle_cap::CapMux;
+use super::verifier_key::KeyMode;
 use super::verify_stamps::{self, Lap};
-use super::whir_block::{WhirBlockPlan, top_claims};
+use super::whir_block::{PreparedRootsFrom, WhirBlockPlan, top_claims};
 use super::wlfm::{
     StackPlace, WlfmArtifacts, WlfmBuild, WlfmLevers, WlfmPrebuild, WlfmPrep, WlfmProof,
     WlfmProving, WlfmRate, prepare_wlfm_rounds, verify_wlfm,
@@ -387,7 +388,7 @@ pub(crate) fn level_plan_measured(
         proof_options,
         format,
         statement,
-        prepared_roots,
+        prepared_roots.into(),
         None,
         measure,
     )
@@ -403,13 +404,13 @@ fn level_plan_with(
     proof_options: &crate::ProofOptions,
     format: &crate::block_whir::BlockFormat,
     statement: crate::block_whir::BlockStatement<'_>,
-    prepared_roots: Option<&[(usize, Vec<multilinear::whir_commit::Commitment>)]>,
+    prepared_roots: PreparedRootsFrom<'_>,
     cap_mux: Option<CapMux>,
     measure: bool,
 ) -> Result<WhirBlockPlan, String> {
     crate::base_only::refuse_recursion()?;
     check_base(&format.zf.base)?;
-    let plan = WhirBlockPlan::derive_blake3_with_share(
+    let plan = WhirBlockPlan::derive_blake3_with_share_from(
         elf,
         proof_options,
         format,
@@ -2823,6 +2824,16 @@ pub(crate) fn verify_blake3_block_compression(
     file: &[u8],
     compression: ProofCompression,
 ) -> Result<(), String> {
+    verify_blake3_block_compression_using(elf, statement, file, compression, KeyMode::Host)
+}
+
+pub(super) fn verify_blake3_block_compression_using(
+    elf: &[u8],
+    statement: crate::block_whir::BlockStatement<'_>,
+    file: &[u8],
+    compression: ProofCompression,
+    key: KeyMode<'_>,
+) -> Result<(), String> {
     use super::last_level::{
         LAST_FILE_VERSION_COMPRESSION, compression_file_parts, take_group_point_sets,
     };
@@ -2836,7 +2847,7 @@ pub(crate) fn verify_blake3_block_compression(
     let last = compression.last();
     check_last_level_format(last)?;
     refuse_a_panic(|| {
-        let mut plan = verifier_level_plan(elf, &format, statement, CapMux::Packed)?;
+        let mut plan = verifier_level_plan_using(elf, &format, statement, CapMux::Packed, key)?;
         stamp_plan(lap.take());
         let verdict = verify_levels_with_points(
             &plan,
@@ -2887,22 +2898,33 @@ pub fn pin_family(
 }
 
 /// The levels verifier's plan under `format`: level 1's plan with its
-/// prepared roots committed on the host (`None`), the base's options under
+/// prepared roots committed on the host, the base's options under
 /// `format.zf` (never the process's), the share form `p · (1/q)` and the cap
 /// check `cap_mux`, named before any program is emitted. Neither the share
 /// form nor the cap check is read from the environment.
+#[cfg(test)]
 pub(crate) fn verifier_level_plan(
     elf: &[u8],
     format: &crate::block_whir::BlockFormat,
     statement: crate::block_whir::BlockStatement<'_>,
     cap_mux: CapMux,
 ) -> Result<WhirBlockPlan, String> {
+    verifier_level_plan_using(elf, format, statement, cap_mux, KeyMode::Host)
+}
+
+fn verifier_level_plan_using(
+    elf: &[u8],
+    format: &crate::block_whir::BlockFormat,
+    statement: crate::block_whir::BlockStatement<'_>,
+    cap_mux: CapMux,
+    key: KeyMode<'_>,
+) -> Result<WhirBlockPlan, String> {
     #[cfg(test)]
     if DERIVATION_PANICS_FOR_TEST.with(std::cell::Cell::get) {
         panic!("a test's derivation panic");
     }
     let options = super::proof::block_base_options_under(&format.zf);
-    verifier_level_plan_with(elf, &options, format, statement, cap_mux)
+    verifier_level_plan_with(elf, &options, format, statement, cap_mux, key)
 }
 
 /// Tests only: a BLAKE3 verifier's level plan under the fixture's proof
@@ -2914,7 +2936,14 @@ pub(crate) fn verifier_level_plan_for_test(
     format: &crate::block_whir::BlockFormat,
     statement: crate::block_whir::BlockStatement<'_>,
 ) -> Result<WhirBlockPlan, String> {
-    verifier_level_plan_with(elf, proof_options, format, statement, CapMux::Packed)
+    verifier_level_plan_with(
+        elf,
+        proof_options,
+        format,
+        statement,
+        CapMux::Packed,
+        KeyMode::Host,
+    )
 }
 
 /// [`verifier_level_plan`] under the caller's proof options: the fixture
@@ -2928,13 +2957,14 @@ fn verifier_level_plan_with(
     format: &crate::block_whir::BlockFormat,
     statement: crate::block_whir::BlockStatement<'_>,
     cap_mux: CapMux,
+    key: KeyMode<'_>,
 ) -> Result<WhirBlockPlan, String> {
     level_plan_with(
         elf,
         proof_options,
         format,
         statement,
-        None,
+        PreparedRootsFrom::Verifier(key),
         Some(cap_mux),
         false,
     )
@@ -3050,7 +3080,14 @@ pub(crate) fn verify_block_levels_under(
     last: &WlfmProof,
     points: &[TablePoints],
 ) -> Result<(), String> {
-    let mut plan = verifier_level_plan_with(elf, proof_options, format, statement, CapMux::Packed)?;
+    let mut plan = verifier_level_plan_with(
+        elf,
+        proof_options,
+        format,
+        statement,
+        CapMux::Packed,
+        KeyMode::Host,
+    )?;
     let points: Vec<_> = points.iter().map(Vec::as_slice).collect();
     verify_levels_with_digests(&plan, stop, super::last_level::last_level()?, last, &points)?;
     plan.keep_verified_roots();

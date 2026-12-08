@@ -958,12 +958,12 @@ use compact_bytewise::CompactBytewise;
 use compact_eq::CompactEq;
 #[cfg(feature = "parallel")]
 pub(crate) use finish::BitwiseWitness;
-#[cfg(feature = "parallel")]
-pub(crate) use finish::hand_on_order_first;
 pub(crate) use finish::{
     BitwiseSlot, Emitted, RegenFamily, RegenJob, RestHeader, RestRegen, RowsNote, UnitRows,
     rows_misses,
 };
+#[cfg(feature = "parallel")]
+pub(crate) use finish::{hand_on_order_first, prepared_handout};
 pub use finish_early::FinishEarly;
 pub use host_hoist::HostHoist;
 pub use walk_cuts::WalkCuts;
