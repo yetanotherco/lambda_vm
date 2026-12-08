@@ -174,6 +174,12 @@ pub struct LfmBuilder {
     /// ([`Self::fold_from_here`]).
     #[cfg(feature = "parallel")]
     folding: Option<Box<super::pieces::PartFolder<std::sync::Arc<super::pieces::LevelFrame>>>>,
+    /// PoC A: constants by address, while the routine layout is on.
+    const_addrs: HashMap<u64, [u64; 4]>,
+    /// PoC A: the routine layout's state.
+    pub(crate) rt: Option<Box<super::routines::Rt>>,
+    /// PoC A: routine loops emit plainly (a scratch builder, or a body).
+    plain: bool,
 }
 
 /// A builder's part folder ([`LfmBuilder::fold_from_here`]).
@@ -484,6 +490,9 @@ impl LfmBuilder {
             mult: 0,
         });
         self.const_pool.insert(key, out);
+        if super::routines::layout_on() {
+            self.const_addrs.insert(out.0, key);
+        }
         if super::routines::armed() {
             super::routines::note_const(out, &key);
         }
@@ -504,6 +513,186 @@ impl LfmBuilder {
         assert_eq!(sealed, self.sealed, "a census routine never straddles a seal");
         super::routines::record(&key(), first, self.next_addr, &self.instrs[start_i..]);
         out
+    }
+
+    /// PoC A: the verifier's walk does not emit routine bodies.
+    pub(crate) fn set_routine_skip(&mut self) {
+        self.rt.get_or_insert_with(Default::default).skip = true;
+    }
+
+    /// A builder for one trial run of a body at this builder's next address,
+    /// with its constants.
+    fn scratch(&self) -> Self {
+        LfmBuilder {
+            next_addr: self.next_addr,
+            base: self.next_addr,
+            const_pool: self.const_pool.clone(),
+            arena_schema: self.arena_schema.clone(),
+            public_len: self.public_len,
+            wrap_hash: self.wrap_hash,
+            b3_lean: self.b3_lean,
+            cap_mux: self.cap_mux,
+            cap_tables: self.cap_tables,
+            plain: true,
+            ..Default::default()
+        }
+    }
+
+    fn scratch_run<R>(&self, body: &impl Fn(&mut Self, usize) -> R, q: usize) -> (super::routines::Run, R) {
+        let mut s = self.scratch();
+        let first = s.next_addr;
+        let r = body(&mut s, q);
+        let end = s.next_addr;
+        let run = super::routines::Run {
+            instrs: std::mem::take(&mut s.instrs),
+            first,
+            end,
+            reads: std::mem::take(&mut s.read_counts),
+        };
+        (run, r)
+    }
+
+    /// PoC A: `count` instances of one routine (`body` at index `q`), each
+    /// reading its varying cells through `anchors(q)`. Under the routine
+    /// layout the body's constants are hoisted before the loop, and the
+    /// verifier's walk ([`Self::set_routine_skip`]) emits no instance;
+    /// otherwise the bodies are emitted as before.
+    pub fn routine_loop<R: super::routines::Relocate>(
+        &mut self,
+        key: impl Fn() -> String,
+        count: usize,
+        anchors: impl Fn(usize) -> Vec<Addr>,
+        body: impl Fn(&mut Self, usize) -> R,
+    ) -> Vec<R> {
+        if self.plain || count == 0 || !super::routines::layout_on() {
+            return (0..count).map(|q| body(self, q)).collect();
+        }
+        assert!(self.base == 0 && self.sealed == 0, "a routine loop on a whole-program builder");
+        // The body's first-use constants, then the pads' zero, made here.
+        let (probe, _) = self.scratch_run(&body, 0);
+        for i in &probe.instrs {
+            if let Instr::Const { value, .. } = i {
+                self.word_const(*value);
+            }
+        }
+        let zero = self.word_const(base_word(FE::zero()));
+        let (r0, ret0) = self.scratch_run(&body, 0);
+        let run1 = (count >= 2).then(|| self.scratch_run(&body, 1).0);
+        let a0 = anchors(0);
+        let a1 = if count >= 2 { anchors(1) } else { a0.clone() };
+        let made = super::routines::make_template(
+            key(),
+            &r0,
+            run1.as_ref(),
+            &a0,
+            &a1,
+            &self.const_addrs,
+            zero,
+        );
+        let (tmpl, comp_anchor, abs) = match made {
+            Ok(m) => m,
+            Err(why) => {
+                self.rt
+                    .get_or_insert_with(Default::default)
+                    .fallbacks
+                    .push(format!("{}: {why}", key()));
+                self.plain = true;
+                let out = (0..count).map(|q| body(self, q)).collect();
+                self.plain = false;
+                return out;
+            }
+        };
+        let frame_len = tmpl.frame_len;
+        let consts: Vec<u64> = tmpl
+            .consts
+            .iter()
+            .map(|v| self.const_pool[v].0)
+            .collect();
+        let outside = tmpl.outside_reads.clone();
+        let rt = self.rt.get_or_insert_with(Default::default);
+        let tid = rt.intern(tmpl);
+        let skip = rt.skip;
+        let lp = rt.loops.len() as u32;
+        rt.loops.push(super::routines::Loop {
+            tmpl: tid,
+            comp_anchor: comp_anchor.clone(),
+            abs: abs.clone(),
+            consts: consts.clone(),
+        });
+        let mut out = Vec::with_capacity(count);
+        if !skip {
+            for q in 0..count {
+                let start = self.instrs.len();
+                let fb = self.next_addr;
+                self.plain = true;
+                let r = body(self, q);
+                self.plain = false;
+                assert_eq!(self.next_addr - fb, frame_len, "an instance's frame");
+                let end = self.instrs.len();
+                self.rt.as_mut().unwrap().pinst.push((start, end, tid));
+                out.push(r);
+            }
+            return out;
+        }
+        for q in 0..count {
+            let fb = self.next_addr;
+            self.next_addr += frame_len;
+            self.read_counts
+                .resize(self.read_counts.len() + frame_len as usize, 0);
+            let aq = match q {
+                0 => a0.clone(),
+                1 => a1.clone(),
+                _ => anchors(q),
+            };
+            let bases: Vec<u64> = comp_anchor.iter().map(|&i| aq[i].0).collect();
+            let ctx = super::routines::Ctx {
+                fb,
+                bases: &bases,
+                pad: 0,
+                abs: &abs,
+                consts: &consts,
+            };
+            for &a in &outside {
+                let a = ctx.decode(a);
+                self.read(a);
+            }
+            let pos = self.instrs.len();
+            self.rt.as_mut().unwrap().sinst.push(super::routines::SInst {
+                pos,
+                lp,
+                fb,
+                bases,
+            });
+            let first = r0.first;
+            let end = r0.end;
+            out.push(ret0.relocate(&|a: Addr| {
+                if (first..end).contains(&a.0) {
+                    Addr(fb + a.0 - first)
+                } else {
+                    a
+                }
+            }));
+        }
+        out
+    }
+
+    /// PoC A, the verifier's walk handed over: the residue (its selects
+    /// passed), its read counts, the next address, the routine state.
+    pub(crate) fn finish_skipped(mut self) -> (Vec<Instr>, Vec<u64>, u64, Box<super::routines::Rt>, Addr) {
+        if self.b3_lean() && self.instrs.iter().any(|i| matches!(i, Instr::B3l(_))) {
+            let reads = &self.read_counts;
+            one_output_selects(&mut self.instrs, |a| {
+                reads.get(a.0 as usize).is_none_or(|&n| n == 0)
+            });
+        }
+        let zero = self.const_pool[&[0u64; 4]];
+        (
+            self.instrs,
+            self.read_counts,
+            self.next_addr,
+            self.rt.unwrap_or_default(),
+            zero,
+        )
     }
 
     pub fn felt_const(&mut self, v: FE) -> Felt {
@@ -933,6 +1122,21 @@ impl LfmBuilder {
             one_output_selects(&mut self.instrs, |a| {
                 reads.get(a.0 as usize).is_none_or(|&n| n == 0)
             });
+        }
+        if let Some(rt) = self.rt.take()
+            && !rt.pinst.is_empty()
+        {
+            let zero = self.const_pool[&[0u64; 4]];
+            let instrs = std::mem::take(&mut self.instrs);
+            let (instrs, next) = super::routines::lay_out_prover(
+                instrs,
+                &rt,
+                zero,
+                &mut self.read_counts,
+                self.next_addr,
+            );
+            self.instrs = instrs;
+            self.next_addr = next;
         }
         LfmProgramSource {
             instrs: self.instrs,

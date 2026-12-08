@@ -373,6 +373,167 @@ mod census_corpus {
         rows
     }
 
+    fn rnd_point(n: usize, seed: &mut u64) -> Vec<crate::tables::types::FEE> {
+        use crate::tables::types::{FE, FEE};
+        let mut next = || {
+            *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            FE::from(*seed >> 1)
+        };
+        (0..n).map(|_| FEE::new([next(), next(), next()])).collect()
+    }
+
+    /// A3a–A8 on the corpus: the prover's program under the slot layout (and
+    /// its admission), the verifier's walk without the routine bodies, and
+    /// every level-1 table's instruction columns at random points, structured
+    /// against flat. Prints the stamps.
+    #[test]
+    #[ignore = "corpus; level 1 under the slot layout (box)"]
+    fn poca_structured_level1() -> Result<(), String> {
+        use crate::lfm::levels::DEFAULT_BLOCK_LAST;
+        use crate::lfm::pieces::{LevelFrame, fixed_sums, fold_chip};
+        use crate::lfm::wlfm::{check_digested_points, table_rows, wlfm_chunk_log};
+        use crate::tables::types::FEE;
+        super::set_layout(true);
+        let elf = std::fs::read(std::env::var("POCA_ELF").unwrap()).unwrap();
+        let files = std::env::var_os("POCA_FILES").unwrap();
+        let oracle = std::env::var("POCA_ORACLE").map_or(true, |v| v != "0");
+        for path in std::env::split_paths(&files) {
+            let block = path.file_name().unwrap().to_string_lossy().to_string();
+            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let (_, file) = BlockLevelsFile::from_published(&bytes, None)?;
+            let plan = verifier_level_plan(
+                &elf,
+                &BlockFormat::DEFAULT,
+                file.statement.view(),
+                CapMux::Packed,
+            )?;
+            let b3_lean = plan.closed_block_builder().b3_lean();
+            // The verifier's walk.
+            let t = Instant::now();
+            let mut b = plan.closed_block_builder();
+            b.set_routine_skip();
+            plan.walk_closed_onto(&mut b)?;
+            let walk_s = t.elapsed().as_secs_f64();
+            let t = Instant::now();
+            let (instrs, reads, next, rt, zero) = b.finish_skipped();
+            let fallbacks = rt.fallbacks.clone();
+            let (templates, loops, instances) = (rt.templates.len(), rt.loops.len(), rt.sinst.len());
+            let laid = super::structured::lay_out_skipped(instrs, reads, next, rt, zero);
+            let layout_s = t.elapsed().as_secs_f64();
+            let totals = laid.totals;
+            let residue_rows = laid.residue_rows;
+            let width = crate::lfm::compiler::emit_rows(&[], 0)
+                .into_array()
+                .map(|b| b.width);
+            let rows = ProgramRows {
+                real: totals,
+                width,
+                greedy_lean_tail: false,
+            };
+            let t = Instant::now();
+            let build = build_level_shape(
+                &rows,
+                level_rounds(&plan),
+                (LevelStop::DEFAULT, 1),
+                DEFAULT_BLOCK_LAST,
+                Some(*plan.id()),
+            )?;
+            let mut seed = 7u64;
+            let points: Vec<Vec<FEE>> = build
+                .artifacts
+                .digested_tables()
+                .iter()
+                .map(|&(_, nv, _)| rnd_point(nv as usize, &mut seed))
+                .collect();
+            let tables = check_digested_points(&build.artifacts, &points)?;
+            let frame = LevelFrame::new(
+                table_rows(&rows, wlfm_chunk_log()).0,
+                &build.artifacts.counts,
+                &points,
+                totals,
+                b3_lean,
+            )
+            .map_err(|r| r.text())?;
+            let shape_s = t.elapsed().as_secs_f64();
+            let mut stamps = super::structured::Stamps::default();
+            let t = Instant::now();
+            let mut sums = super::structured::fold_level(
+                laid,
+                &frame,
+                &points,
+                &build.artifacts.counts,
+                &mut stamps,
+            )?;
+            let fold_s = t.elapsed().as_secs_f64();
+            let t = Instant::now();
+            for (tab, v) in fixed_sums(&frame).map_err(|r| r.text())? {
+                sums.insert(tab, v);
+            }
+            let fixed_s = t.elapsed().as_secs_f64();
+            println!(
+                "POCA-S {}",
+                serde_json::json!({"block": block, "walk_s": walk_s, "layout_s": layout_s,
+                    "shape_s": shape_s, "fold_s": fold_s, "fixed_s": fixed_s,
+                    "residue_s": stamps.residue, "templates_s": stamps.templates,
+                    "slots_s": stamps.slots, "contract_s": stamps.contract, "extras_s": stamps.extras,
+                    "slots": stamps.slot_count, "pieces": stamps.pieces, "lines": stamps.lines,
+                    "templates": templates, "loops": loops, "instances": instances,
+                    "residue_rows": residue_rows, "rows": totals.iter().sum::<usize>(),
+                    "rows_by_chip": totals, "fallbacks": fallbacks,
+                    "total_ms": 1e3 * (walk_s + layout_s + shape_s + fold_s + fixed_s)})
+            );
+            if !oracle {
+                continue;
+            }
+            // The prover's program under the layout, admitted, folded flat.
+            let t = Instant::now();
+            let (program, _, _) = plan.closed_block_program_marked_timed(true)?;
+            let prove_emit_s = t.elapsed().as_secs_f64();
+            let t = Instant::now();
+            crate::lfm::validator::validate(&program)
+                .map_err(|e| format!("the laid-out program is not admissible: {e:?}"))?;
+            let admit_s = t.elapsed().as_secs_f64();
+            let prog_rows = ProgramRows::of(&program).real;
+            if prog_rows != totals {
+                return Err(format!(
+                    "{block}: the prover's rows {prog_rows:?}, the verifier's {totals:?}"
+                ));
+            }
+            let t = Instant::now();
+            let mut flat: HashMap<usize, Vec<FEE>> = HashMap::new();
+            for (c, g) in program.groups.as_array().into_iter().enumerate() {
+                fold_chip(&frame, c, 0, g, &mut flat).map_err(|r| r.text())?;
+            }
+            for (tab, v) in fixed_sums(&frame).map_err(|r| r.text())? {
+                flat.insert(tab, v);
+            }
+            let flat_s = t.elapsed().as_secs_f64();
+            let mut bad = Vec::new();
+            for &(tab, _, _) in &tables {
+                let zero = vec![FEE::zero(); 0];
+                let a = sums.get(&tab).unwrap_or(&zero);
+                let b = flat.get(&tab).unwrap_or(&zero);
+                if a != b {
+                    let cols: Vec<usize> = (0..a.len().max(b.len()))
+                        .filter(|&i| a.get(i) != b.get(i))
+                        .collect();
+                    bad.push((tab, format!("{:?}", frame.tables[tab].source), cols));
+                }
+            }
+            println!(
+                "POCA-O {}",
+                serde_json::json!({"block": block, "tables": tables.len(), "mismatched": bad.len(),
+                    "bad": format!("{:?}", &bad[..bad.len().min(12)]),
+                    "prove_emit_s": prove_emit_s, "admit_s": admit_s, "flat_fold_s": flat_s,
+                    "program_rows": prog_rows.iter().sum::<usize>()})
+            );
+            if !bad.is_empty() {
+                return Err(format!("{block}: {} tables differ", bad.len()));
+            }
+        }
+        Ok(())
+    }
+
     /// The census of §1.5 over published files: `POCA_ELF`, `POCA_FILES` (a
     /// path list), `POCA_LEVELS` (default 3).
     #[test]
@@ -442,5 +603,1144 @@ mod census_corpus {
             }
         }
         Ok(())
+    }
+}
+
+// =============================================================================
+// The routine layout (A3a, A4, A5, A8): templates, loops, instances.
+// =============================================================================
+
+use super::compiler::{chip, emit_rows};
+use crate::tables::types::{FE, FEE};
+
+static LAYOUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+/// Whether routine loops are laid out in slots (`POCA_LAYOUT=1`, or a test's
+/// [`set_layout`]). Off: every routine loop emits its bodies as today.
+pub(crate) fn layout_on() -> bool {
+    use std::sync::atomic::Ordering;
+    match LAYOUT.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => {
+            let on = std::env::var("POCA_LAYOUT").is_ok_and(|v| v == "1");
+            LAYOUT.store(on as u8, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// A test's switch for [`layout_on`].
+#[cfg(test)]
+pub(crate) fn set_layout(on: bool) {
+    LAYOUT.store(on as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+// Encoded addresses in a template: the class in the top byte.
+const SHIFT: u32 = 56;
+const C_FRAME: u64 = 1;
+const C_BASE: u64 = 2;
+const C_ABS: u64 = 3;
+const C_PAD: u64 = 4;
+const C_CONST: u64 = 5;
+const BIAS: i64 = 1 << 47;
+
+fn enc(class: u64, payload: u64) -> Addr {
+    Addr((class << SHIFT) | payload)
+}
+
+fn class_of(a: Addr) -> (u64, u64) {
+    (a.0 >> SHIFT, a.0 & ((1 << SHIFT) - 1))
+}
+
+/// What a template's encoded addresses stand for in one instance.
+pub(crate) struct Ctx<'a> {
+    pub(crate) fb: u64,
+    pub(crate) bases: &'a [u64],
+    pub(crate) pad: u64,
+    pub(crate) abs: &'a [u64],
+    pub(crate) consts: &'a [u64],
+}
+
+impl Ctx<'_> {
+    pub(crate) fn decode(&self, a: Addr) -> Addr {
+        let (class, p) = class_of(a);
+        Addr(match class {
+            0 => p,
+            C_FRAME => self.fb + p,
+            C_BASE => {
+                let comp = (p >> 48) as usize;
+                let off = (p & ((1 << 48) - 1)) as i64 - BIAS;
+                (self.bases[comp] as i64 + off) as u64
+            }
+            C_ABS => self.abs[p as usize],
+            C_PAD => self.pad + p,
+            C_CONST => self.consts[p as usize],
+            _ => unreachable!("an encoded address of class {class}"),
+        })
+    }
+}
+
+/// Every address field of `i` through `f`, in one fixed order.
+pub(crate) fn map_instr(i: &Instr, f: &mut impl FnMut(Addr) -> Addr) -> Instr {
+    use super::instr::{B3lOperands, B3lReversed, CapTableOperands};
+    match i {
+        Instr::Const { out, value, mult } => Instr::Const {
+            out: f(*out),
+            value: *value,
+            mult: *mult,
+        },
+        Instr::BaseAlu {
+            op,
+            out,
+            a,
+            b,
+            c,
+            mult,
+        } => {
+            let (a, b, c) = (f(*a), f(*b), f(*c));
+            Instr::BaseAlu {
+                op: *op,
+                out: f(*out),
+                a,
+                b,
+                c,
+                mult: *mult,
+            }
+        }
+        Instr::ExtAlu {
+            op,
+            out,
+            a,
+            b,
+            c,
+            mult,
+        } => {
+            let (a, b, c) = (f(*a), f(*b), f(*c));
+            Instr::ExtAlu {
+                op: *op,
+                out: f(*out),
+                a,
+                b,
+                c,
+                mult: *mult,
+            }
+        }
+        Instr::Select {
+            bit,
+            out_l,
+            out_r,
+            in_l,
+            in_r,
+            mult_l,
+            mult_r,
+        } => {
+            let (bit, in_l, in_r) = (f(*bit), f(*in_l), f(*in_r));
+            let (out_l, out_r) = (f(*out_l), f(*out_r));
+            Instr::Select {
+                bit,
+                out_l,
+                out_r,
+                in_l,
+                in_r,
+                mult_l: *mult_l,
+                mult_r: *mult_r,
+            }
+        }
+        Instr::Mux {
+            bit,
+            out,
+            in_l,
+            in_r,
+            mult,
+        } => {
+            let (bit, in_l, in_r) = (f(*bit), f(*in_l), f(*in_r));
+            Instr::Mux {
+                bit,
+                out: f(*out),
+                in_l,
+                in_r,
+                mult: *mult,
+            }
+        }
+        Instr::CapTable(t) => {
+            let nodes = t.nodes.iter().map(|&n| f(n)).collect();
+            Instr::CapTable(Box::new(CapTableOperands {
+                tag: t.tag,
+                nodes,
+                handle: f(t.handle),
+                handle_mult: t.handle_mult,
+            }))
+        }
+        Instr::CapRead {
+            handle,
+            index,
+            out,
+            mult,
+        } => {
+            let (handle, index) = (f(*handle), f(*index));
+            Instr::CapRead {
+                handle,
+                index,
+                out: f(*out),
+                mult: *mult,
+            }
+        }
+        Instr::BitDec {
+            input,
+            bits,
+            halves,
+        } => {
+            let input = f(*input);
+            let bits = bits.iter().map(|&(a, m)| (f(a), m)).collect();
+            let halves = halves.map(|h| h.map(|(a, m)| (f(a), m)));
+            Instr::BitDec {
+                input,
+                bits,
+                halves,
+            }
+        }
+        Instr::Hint {
+            arena,
+            index,
+            out,
+            mult,
+        } => Instr::Hint {
+            arena: *arena,
+            index: *index,
+            out: f(*out),
+            mult: *mult,
+        },
+        Instr::Pack { lanes, out, mult } => {
+            let lanes = lanes.map(&mut *f);
+            Instr::Pack {
+                lanes,
+                out: f(*out),
+                mult: *mult,
+            }
+        }
+        Instr::Unpack { input, outs, mults } => {
+            let input = f(*input);
+            Instr::Unpack {
+                input,
+                outs: outs.map(&mut *f),
+                mults: *mults,
+            }
+        }
+        Instr::B3l(k) => {
+            let cv = match k.cv {
+                B3lCv::Iv => B3lCv::Iv,
+                B3lCv::Words(w) => B3lCv::Words(w.map(&mut *f)),
+            };
+            let block = match k.block {
+                B3lBlock::Lanes(w) => B3lBlock::Lanes(w.map(&mut *f)),
+                B3lBlock::Felts(w) => B3lBlock::Felts(w.map(&mut *f)),
+            };
+            let outs = k.outs.map(&mut *f);
+            let rev = k.rev.as_ref().map(|r| B3lReversed {
+                outs: r.outs.map(&mut *f),
+                mults: r.mults,
+            });
+            Instr::B3l(Box::new(B3lOperands {
+                cv,
+                block,
+                block_len: k.block_len,
+                flags: k.flags,
+                outs,
+                mults: k.mults,
+                rev,
+            }))
+        }
+        Instr::Public { addr, index } => Instr::Public {
+            addr: f(*addr),
+            index: *index,
+        },
+    }
+}
+
+/// One no-effect instruction of `chip`: it reads `zero` and writes fresh
+/// cells from `alloc`.
+pub(crate) fn pad_instr(c: usize, zero: Addr, alloc: &mut impl FnMut() -> Addr) -> Instr {
+    use super::instr::{BaseOp, ExtOp};
+    match c {
+        chip::BALU => Instr::BaseAlu {
+            op: BaseOp::Add,
+            a: zero,
+            b: zero,
+            c: Addr(0),
+            out: alloc(),
+            mult: 0,
+        },
+        chip::XALU => Instr::ExtAlu {
+            op: ExtOp::Add,
+            a: zero,
+            b: zero,
+            c: Addr(0),
+            out: alloc(),
+            mult: 0,
+        },
+        chip::SELECT => {
+            let (out_l, out_r) = (alloc(), alloc());
+            Instr::Select {
+                bit: zero,
+                out_l,
+                out_r,
+                in_l: zero,
+                in_r: zero,
+                mult_l: 0,
+                mult_r: 0,
+            }
+        }
+        chip::MUX => Instr::Mux {
+            bit: zero,
+            out: alloc(),
+            in_l: zero,
+            in_r: zero,
+            mult: 0,
+        },
+        chip::LANES => Instr::Pack {
+            lanes: [zero; 4],
+            out: alloc(),
+            mult: 0,
+        },
+        chip::BITDEC => Instr::BitDec {
+            input: zero,
+            bits: Vec::new(),
+            halves: None,
+        },
+        _ => panic!("no no-effect instruction for chip {c}"),
+    }
+}
+
+/// A chip's slot size, log2, for `n` rows of one instance: R2's unit
+/// (four significant binary digits), none for the hash heads.
+fn slot_log(c: usize, n: usize) -> u32 {
+    if c == chip::B3L || n == 0 {
+        return 0;
+    }
+    (usize::BITS - n.leading_zeros()).saturating_sub(4)
+}
+
+/// A routine body recorded once, its addresses encoded.
+pub(crate) struct Template {
+    pub(crate) key: String,
+    /// The body (its selects as the select pass will leave them, its
+    /// multiplicities its own reads), then its pads.
+    pub(crate) instrs: Vec<Instr>,
+    pub(crate) body_len: usize,
+    pub(crate) frame_len: u64,
+    pub(crate) pad_len: u64,
+    pub(crate) consts: Vec<[u64; 4]>,
+    /// Base components: how many anchors of the call site it uses.
+    pub(crate) comps: usize,
+    pub(crate) abs: usize,
+    pub(crate) rows: [usize; NUM_CHIPS],
+    pub(crate) padded: [usize; NUM_CHIPS],
+    pub(crate) k: [u32; NUM_CHIPS],
+    /// The reads of cells outside the frame (each an encoded address).
+    pub(crate) outside_reads: Vec<Addr>,
+    /// The chips of the pads, in order.
+    pub(crate) pad_chips: Vec<usize>,
+}
+
+/// One loop of instances: its template, its anchors' columns, its
+/// loop-constant cells.
+pub(crate) struct Loop {
+    pub(crate) tmpl: u32,
+    pub(crate) comp_anchor: Vec<usize>,
+    pub(crate) abs: Vec<u64>,
+    pub(crate) consts: Vec<u64>,
+}
+
+/// One instance under the verifier's walk.
+pub(crate) struct SInst {
+    pub(crate) pos: usize,
+    pub(crate) lp: u32,
+    pub(crate) fb: u64,
+    pub(crate) bases: Vec<u64>,
+}
+
+/// A builder's routine state.
+#[derive(Default)]
+pub(crate) struct Rt {
+    pub(crate) skip: bool,
+    pub(crate) templates: Vec<Template>,
+    pub(crate) loops: Vec<Loop>,
+    /// Prover: instances as instruction ranges, by template.
+    pub(crate) pinst: Vec<(usize, usize, u32)>,
+    /// Verifier: instances not emitted.
+    pub(crate) sinst: Vec<SInst>,
+    pub(crate) fallbacks: Vec<String>,
+}
+
+impl Rt {
+    pub(crate) fn intern(&mut self, t: Template) -> u32 {
+        if let Some(i) = self.templates.iter().position(|o| {
+            o.key == t.key && o.instrs == t.instrs && o.comps == t.comps && o.abs == t.abs
+        }) {
+            return i as u32;
+        }
+        self.templates.push(t);
+        (self.templates.len() - 1) as u32
+    }
+}
+
+/// One scratch run of a body: its instructions, its frame, its read counts
+/// of its own cells (by offset).
+pub(crate) struct Run {
+    pub(crate) instrs: Vec<Instr>,
+    pub(crate) first: u64,
+    pub(crate) end: u64,
+    pub(crate) reads: Vec<u64>,
+}
+
+/// A template from one or two runs of a loop's body (instances 0 and 1) and
+/// their anchors: each outside read is a base (it moves with an anchor), a
+/// constant or a loop-constant cell. `consts` maps a constant's address to
+/// its value; `zero` is the zero constant's address. Returns the template,
+/// the anchors it uses (by component) and the loop's constant cells.
+pub(crate) fn make_template(
+    key: String,
+    r0: &Run,
+    r1: Option<&Run>,
+    a0: &[Addr],
+    a1: &[Addr],
+    consts: &HashMap<u64, [u64; 4]>,
+    zero: Addr,
+) -> Result<(Template, Vec<usize>, Vec<u64>), String> {
+    if r0.instrs.iter().any(|i| matches!(i, Instr::Const { .. })) {
+        return Err("a body made a constant after the hoist".into());
+    }
+    if let Some(r1) = r1
+        && (r1.instrs.len() != r0.instrs.len() || r1.end - r1.first != r0.end - r0.first)
+    {
+        return Err("two instances of different lengths".into());
+    }
+    // The run-1 addresses, field by field.
+    let mut addrs1: Vec<Addr> = Vec::new();
+    if let Some(r1) = r1 {
+        for i in &r1.instrs {
+            map_instr(i, &mut |a| {
+                addrs1.push(a);
+                a
+            });
+        }
+    }
+    let mut comp_anchor: Vec<usize> = Vec::new();
+    let mut abs: Vec<u64> = Vec::new();
+    let mut const_vals: Vec<[u64; 4]> = Vec::new();
+    let mut err: Option<String> = None;
+    let mut at = 0usize;
+    let mut body: Vec<Instr> = Vec::with_capacity(r0.instrs.len());
+    for i in &r0.instrs {
+        let mut f = |a: Addr| -> Addr {
+            let b = addrs1.get(at).copied();
+            at += 1;
+            if a.0 == 0 {
+                return Addr(0);
+            }
+            if (r0.first..r0.end).contains(&a.0) {
+                return enc(C_FRAME, a.0 - r0.first);
+            }
+            if let Some(v) = consts.get(&a.0) {
+                let idx = match const_vals.iter().position(|c| c == v) {
+                    Some(i) => i,
+                    None => {
+                        const_vals.push(*v);
+                        const_vals.len() - 1
+                    }
+                };
+                return enc(C_CONST, idx as u64);
+            }
+            match b {
+                Some(b) if b != a => {
+                    let delta = b.0 as i128 - a.0 as i128;
+                    let anchor = (0..a0.len().min(a1.len()))
+                        .find(|&i| a1[i].0 as i128 - a0[i].0 as i128 == delta);
+                    match anchor {
+                        Some(i) => {
+                            let comp = match comp_anchor.iter().position(|&c| c == i) {
+                                Some(c) => c,
+                                None => {
+                                    comp_anchor.push(i);
+                                    comp_anchor.len() - 1
+                                }
+                            };
+                            let off = a.0 as i64 - a0[i].0 as i64;
+                            if off.abs() >= BIAS || comp >= 255 {
+                                err = Some(format!("an offset {off} from anchor {i}"));
+                                return Addr(0);
+                            }
+                            enc(C_BASE, ((comp as u64) << 48) | (off + BIAS) as u64)
+                        }
+                        None => {
+                            err = Some(format!("a read moving by {delta} with no anchor"));
+                            Addr(0)
+                        }
+                    }
+                }
+                _ => {
+                    let idx = match abs.iter().position(|&x| x == a.0) {
+                        Some(i) => i,
+                        None => {
+                            abs.push(a.0);
+                            abs.len() - 1
+                        }
+                    };
+                    enc(C_ABS, idx as u64)
+                }
+            }
+        };
+        body.push(map_instr(i, &mut f));
+    }
+    if let Some(e) = err {
+        return Err(e);
+    }
+    // The select pass as the program's finish will make it (outputs no
+    // instruction of the body reads), then the body's own multiplicities.
+    let frame_reads = |a: Addr| -> u64 {
+        let (class, p) = class_of(a);
+        if class == C_FRAME {
+            r0.reads[p as usize]
+        } else {
+            u64::MAX
+        }
+    };
+    super::builder::one_output_selects(&mut body, |a| frame_reads(a) == 0);
+    for i in &mut body {
+        super::compiler::backfill(i, &mut |a| {
+            let n = frame_reads(a);
+            assert!(n != u64::MAX, "a body writes outside its frame");
+            n
+        });
+    }
+    let mut rows = [0usize; NUM_CHIPS];
+    for i in &body {
+        let (c, n) = chip_rows_of(i);
+        rows[c] += n;
+    }
+    // Pads per chip to R2.
+    let zero_idx = match const_vals.iter().position(|v| v == &[0u64; 4]) {
+        Some(i) => i,
+        None => {
+            const_vals.push([0; 4]);
+            const_vals.len() - 1
+        }
+    };
+    let _ = zero;
+    let mut k = [0u32; NUM_CHIPS];
+    let mut padded = [0usize; NUM_CHIPS];
+    let mut pad_chips = Vec::new();
+    let mut pad_len = 0u64;
+    let body_len = body.len();
+    for c in 0..NUM_CHIPS {
+        if rows[c] == 0 {
+            continue;
+        }
+        k[c] = slot_log(c, rows[c]);
+        let unit = 1usize << k[c];
+        padded[c] = rows[c].div_ceil(unit) * unit;
+        for _ in rows[c]..padded[c] {
+            let ins = pad_instr(c, enc(C_CONST, zero_idx as u64), &mut || {
+                pad_len += 1;
+                enc(C_PAD, pad_len - 1)
+            });
+            body.push(ins);
+            pad_chips.push(c);
+        }
+    }
+    let mut outside_reads = Vec::new();
+    let mut buf = Vec::new();
+    for i in &body {
+        buf.clear();
+        i.reads_into(&mut buf);
+        for &a in &buf {
+            let (class, p) = class_of(a);
+            if class != C_FRAME && !(class == 0 && p == 0 && false) {
+                outside_reads.push(a);
+            }
+        }
+    }
+    Ok((
+        Template {
+            key,
+            instrs: body,
+            body_len,
+            frame_len: r0.end - r0.first,
+            pad_len,
+            consts: const_vals,
+            comps: comp_anchor.len(),
+            abs: abs.len(),
+            rows,
+            padded,
+            k,
+            outside_reads,
+            pad_chips,
+        },
+        comp_anchor,
+        abs,
+    ))
+}
+
+/// The prover's layout pass (after the select pass): each instance's chips
+/// aligned to its slots by no-effect rows before it, its pads after it, the
+/// pads' cells from `next_addr` on. Returns the new instructions and the new
+/// address count; `reads` grows with the pads' cells and counts their reads.
+pub(crate) fn lay_out_prover(
+    instrs: Vec<Instr>,
+    rt: &Rt,
+    zero: Addr,
+    reads: &mut Vec<u64>,
+    next_addr: u64,
+) -> (Vec<Instr>, u64) {
+    let mut out = Vec::with_capacity(instrs.len() + instrs.len() / 16);
+    let mut cursor = [0usize; NUM_CHIPS];
+    let mut p = next_addr;
+    let mut alloc = |reads: &mut Vec<u64>| {
+        let a = Addr(p);
+        p += 1;
+        reads.push(0);
+        a
+    };
+    let _ = &mut alloc;
+    let mut next = 0usize;
+    let mut rows = [0usize; NUM_CHIPS];
+    let mut inside: Option<(usize, u32)> = None;
+    let mut buf = Vec::new();
+    for (i, ins) in instrs.into_iter().enumerate() {
+        if inside.is_none()
+            && let Some(&(start, end, tid)) = rt.pinst.get(next)
+            && start == i
+        {
+            let t = &rt.templates[tid as usize];
+            for c in 0..NUM_CHIPS {
+                if t.padded[c] == 0 {
+                    continue;
+                }
+                let unit = 1usize << t.k[c];
+                while !cursor[c].is_multiple_of(unit) {
+                    let pad = pad_instr(c, zero, &mut || alloc(reads));
+                    count_reads(&pad, reads, &mut buf);
+                    out.push(pad);
+                    cursor[c] += 1;
+                }
+            }
+            inside = Some((end, tid));
+            rows = [0; NUM_CHIPS];
+        }
+        let (c, n) = chip_rows_of(&ins);
+        if inside.is_some() {
+            rows[c] += n;
+        } else {
+            cursor[c] += n;
+        }
+        out.push(ins);
+        if let Some((end, tid)) = inside
+            && end == i + 1
+        {
+            let t = &rt.templates[tid as usize];
+            assert_eq!(rows, t.rows, "an instance's rows differ from its template's ({})", t.key);
+            for &c in &t.pad_chips {
+                let pad = pad_instr(c, zero, &mut || alloc(reads));
+                count_reads(&pad, reads, &mut buf);
+                out.push(pad);
+            }
+            for c in 0..NUM_CHIPS {
+                cursor[c] += t.padded[c];
+            }
+            inside = None;
+            next += 1;
+        }
+    }
+    assert_eq!(next, rt.pinst.len(), "every instance laid out");
+    (out, p)
+}
+
+fn count_reads(i: &Instr, reads: &mut [u64], buf: &mut Vec<Addr>) {
+    buf.clear();
+    i.reads_into(buf);
+    for a in buf.iter() {
+        reads[a.0 as usize] += 1;
+    }
+}
+
+/// Anything a routine returns, moved to another instance's frame.
+pub trait Relocate {
+    fn relocate(&self, f: &dyn Fn(Addr) -> Addr) -> Self;
+}
+
+impl Relocate for () {
+    fn relocate(&self, _: &dyn Fn(Addr) -> Addr) -> Self {}
+}
+
+impl Relocate for super::builder::Ext {
+    fn relocate(&self, f: &dyn Fn(Addr) -> Addr) -> Self {
+        super::builder::Ext(f(self.0))
+    }
+}
+
+/// FE of an address.
+fn fa(a: u64) -> FE {
+    FE::from(a)
+}
+
+#[allow(dead_code)]
+fn _unused(_: FEE) {}
+
+// =============================================================================
+// A5–A8: the verifier's structured fold of a level laid out in slots.
+// =============================================================================
+
+#[cfg(feature = "parallel")]
+pub(crate) mod structured {
+    use super::*;
+    use crate::lfm::compiler::backfill;
+    use crate::lfm::pieces::{LevelFrame, fold_chip};
+    use crate::lfm::wlfm::TableSource;
+
+    /// The residue in segments between instances (each with its first row
+    /// by chip), each instance's first rows and pad base, the rows by chip.
+    pub(crate) struct Laid {
+        pub(crate) segments: Vec<(Vec<Instr>, [usize; NUM_CHIPS])>,
+        pub(crate) firsts: Vec<([usize; NUM_CHIPS], u64)>,
+        pub(crate) totals: [usize; NUM_CHIPS],
+        pub(crate) reads: Vec<u64>,
+        pub(crate) rt: Box<Rt>,
+        pub(crate) residue_rows: usize,
+    }
+
+    /// The verifier's layout pass: the prover's ([`lay_out_prover`]) over
+    /// the residue and the instances it did not emit.
+    pub(crate) fn lay_out_skipped(
+        instrs: Vec<Instr>,
+        mut reads: Vec<u64>,
+        next_addr: u64,
+        rt: Box<Rt>,
+        zero: Addr,
+    ) -> Laid {
+        let mut cursor = [0usize; NUM_CHIPS];
+        let mut p = next_addr;
+        let mut segments = Vec::with_capacity(rt.sinst.len() + 1);
+        let mut firsts = Vec::with_capacity(rt.sinst.len());
+        let mut seg: Vec<Instr> = Vec::new();
+        let mut seg_first = cursor;
+        let mut it = instrs.into_iter();
+        let mut idx = 0usize;
+        let mut buf = Vec::new();
+        let mut residue_rows = 0usize;
+        for inst in &rt.sinst {
+            while idx < inst.pos {
+                let ins = it.next().expect("an instance past the residue");
+                let (c, n) = chip_rows_of(&ins);
+                cursor[c] += n;
+                residue_rows += n;
+                seg.push(ins);
+                idx += 1;
+            }
+            let t = &rt.templates[rt.loops[inst.lp as usize].tmpl as usize];
+            for c in 0..NUM_CHIPS {
+                if t.padded[c] == 0 {
+                    continue;
+                }
+                let unit = 1usize << t.k[c];
+                while !cursor[c].is_multiple_of(unit) {
+                    let pad = pad_instr(c, zero, &mut || {
+                        let a = Addr(p);
+                        p += 1;
+                        a
+                    });
+                    reads.resize(p as usize, 0);
+                    count_reads(&pad, &mut reads, &mut buf);
+                    seg.push(pad);
+                    cursor[c] += 1;
+                    residue_rows += 1;
+                }
+            }
+            segments.push((std::mem::take(&mut seg), seg_first));
+            firsts.push((cursor, p));
+            p += t.pad_len;
+            reads.resize(p as usize, 0);
+            for c in 0..NUM_CHIPS {
+                cursor[c] += t.padded[c];
+            }
+            seg_first = cursor;
+        }
+        for ins in it {
+            let (c, n) = chip_rows_of(&ins);
+            cursor[c] += n;
+            residue_rows += n;
+            seg.push(ins);
+        }
+        segments.push((seg, seg_first));
+        Laid {
+            segments,
+            firsts,
+            totals: cursor,
+            reads,
+            rt,
+            residue_rows,
+        }
+    }
+
+    fn eq_table(point: &[FEE]) -> Vec<FEE> {
+        let mut table = vec![FEE::one()];
+        for r in point {
+            let one_minus = FEE::one() - r;
+            table = table.iter().flat_map(|x| [x * &one_minus, x * r]).collect();
+        }
+        table
+    }
+
+    /// A table's equality weights by slot size.
+    struct TEq {
+        z: Vec<FEE>,
+        h: usize,
+        l: usize,
+        hi: Vec<FEE>,
+        mids: Vec<Option<Vec<FEE>>>,
+        lows: Vec<Option<Vec<FEE>>>,
+    }
+
+    impl TEq {
+        fn new(z: &[FEE]) -> Self {
+            let h = z.len();
+            let l = h.min(12);
+            TEq {
+                z: z.to_vec(),
+                h,
+                l,
+                hi: eq_table(&z[..h - l]),
+                mids: vec![None; 13],
+                lows: vec![None; 13],
+            }
+        }
+        fn prep(&mut self, k: u32) {
+            let k = k as usize;
+            assert!(k <= self.l, "a slot of 2^{k} rows in a table of 2^{}", self.h);
+            if self.mids[k].is_none() {
+                self.mids[k] = Some(eq_table(&self.z[self.h - self.l..self.h - k]));
+                self.lows[k] = Some(eq_table(&self.z[self.h - k..]));
+            }
+        }
+        /// `eq(z_high, σ)` for slots of `2^k` rows (after [`Self::prep`]).
+        fn high(&self, k: u32, sigma: usize) -> FEE {
+            let shift = self.l - k as usize;
+            let mid = self.mids[k as usize].as_ref().unwrap();
+            &self.hi[sigma >> shift] * &mid[sigma & ((1 << shift) - 1)]
+        }
+        fn low(&self, k: u32) -> &[FEE] {
+            self.lows[k as usize].as_ref().unwrap()
+        }
+    }
+
+    /// A template's columns: `t0` by chip (lines × width) at the reference
+    /// point, the components' sparse columns by `(chip, piece)`, the loop
+    /// constants' positions by `(chip, piece)`, and each frame cell's
+    /// multiplicity column.
+    struct Cols {
+        t0: Vec<Vec<FE>>,
+        width: [usize; NUM_CHIPS],
+        comps: HashMap<(usize, usize), Vec<(usize, usize, usize, FE)>>,
+        abs: HashMap<(usize, usize), Vec<(usize, usize, usize)>>,
+        writer: HashMap<u64, (usize, usize, usize)>,
+    }
+
+    const REF: u64 = 1 << 40;
+
+    fn render(t: &Template, ctx: &Ctx<'_>, b3l_first: usize) -> [crate::lfm::compiler::ColumnGroupBuilder; NUM_CHIPS] {
+        let instrs: Vec<Instr> = t
+            .instrs
+            .iter()
+            .map(|i| map_instr(i, &mut |a| ctx.decode(a)))
+            .collect();
+        emit_rows(&instrs, b3l_first).into_array()
+    }
+
+    fn cols_of(t: &Template, consts: &[u64]) -> Cols {
+        let nb = t.comps;
+        let ncomp = nb + 3; // fb, bases, pad, row
+        let base_ref = vec![REF; nb];
+        let abs0 = vec![0u64; t.abs];
+        let ctx0 = Ctx {
+            fb: REF,
+            bases: &base_ref,
+            pad: REF,
+            abs: &abs0,
+            consts,
+        };
+        let g0 = render(t, &ctx0, 0);
+        let width = core::array::from_fn(|c| g0[c].width);
+        let t0: Vec<Vec<FE>> = g0.iter().map(|g| g.data.clone()).collect();
+        let piece = |c: usize, line: usize| line >> t.k[c];
+        let mut comps: HashMap<(usize, usize), Vec<(usize, usize, usize, FE)>> = HashMap::new();
+        let diff = |g: &[crate::lfm::compiler::ColumnGroupBuilder; NUM_CHIPS], comp: usize, comps: &mut HashMap<(usize, usize), Vec<(usize, usize, usize, FE)>>| {
+            for c in 0..NUM_CHIPS {
+                let w = width[c];
+                for (i, (a, b)) in g[c].data.iter().zip(&t0[c]).enumerate() {
+                    if a != b {
+                        let line = i / w;
+                        comps.entry((c, piece(c, line))).or_default().push((
+                            line & ((1 << t.k[c]) - 1),
+                            i % w,
+                            comp,
+                            a - b,
+                        ));
+                    }
+                }
+            }
+        };
+        for comp in 0..ncomp {
+            let mut bases = base_ref.clone();
+            let (mut fb, mut pad, mut row) = (REF, REF, 0usize);
+            match comp {
+                0 => fb += 1,
+                c if c <= nb => bases[c - 1] += 1,
+                c if c == nb + 1 => pad += 1,
+                _ => row = 1,
+            }
+            let ctx = Ctx {
+                fb,
+                bases: &bases,
+                pad,
+                abs: &abs0,
+                consts,
+            };
+            let g = render(t, &ctx, row);
+            diff(&g, comp, &mut comps);
+        }
+        let mut abs: HashMap<(usize, usize), Vec<(usize, usize, usize)>> = HashMap::new();
+        for idx in 0..t.abs {
+            let mut one = abs0.clone();
+            one[idx] = 1;
+            let ctx = Ctx {
+                fb: REF,
+                bases: &base_ref,
+                pad: REF,
+                abs: &one,
+                consts,
+            };
+            let g = render(t, &ctx, 0);
+            for c in 0..NUM_CHIPS {
+                let w = width[c];
+                for (i, (a, b)) in g[c].data.iter().zip(&t0[c]).enumerate() {
+                    if a != b {
+                        let line = i / w;
+                        abs.entry((c, piece(c, line))).or_default().push((
+                            line & ((1 << t.k[c]) - 1),
+                            i % w,
+                            idx,
+                        ));
+                    }
+                }
+            }
+        }
+        // Each frame cell's writer: its row and its multiplicity column.
+        let mut writer = HashMap::new();
+        let mut line = [0usize; NUM_CHIPS];
+        for ins in &t.instrs[..t.body_len] {
+            let (c, _) = chip_rows_of(ins);
+            let mut outs = Vec::new();
+            ins.writes_into(&mut outs);
+            for o in outs {
+                let (class, off) = class_of(o);
+                if class != C_FRAME {
+                    continue;
+                }
+                let one = |target: Option<Addr>| {
+                    let mut i = map_instr(ins, &mut |a| ctx0.decode(a));
+                    backfill(&mut i, &mut |a| (Some(a) == target) as u64);
+                    emit_rows(std::slice::from_ref(&i), 0).into_array()[c].data.clone()
+                };
+                let (a, b) = (one(Some(ctx0.decode(o))), one(None));
+                let col = a.iter().zip(&b).position(|(x, y)| x != y).expect("a mult column");
+                writer.insert(off, (c, line[c], col));
+            }
+            line[c] += 1;
+        }
+        Cols {
+            t0,
+            width,
+            comps,
+            abs,
+            writer,
+        }
+    }
+
+    /// Seconds by part.
+    #[derive(Default, Debug)]
+    pub(crate) struct Stamps {
+        pub(crate) residue: f64,
+        pub(crate) templates: f64,
+        pub(crate) slots: f64,
+        pub(crate) contract: f64,
+        pub(crate) extras: f64,
+        pub(crate) fixed: f64,
+        pub(crate) slot_count: usize,
+        pub(crate) pieces: usize,
+        pub(crate) lines: usize,
+    }
+
+    /// Every chip table's instruction columns at its point (table index →
+    /// values), from the residue's rows and the instances' slots.
+    pub(crate) fn fold_level(
+        laid: Laid,
+        frame: &LevelFrame,
+        points: &[Vec<FEE>],
+        counts: &[usize],
+        stamps: &mut Stamps,
+    ) -> Result<HashMap<usize, Vec<FEE>>, String> {
+        let Laid {
+            segments,
+            firsts,
+            reads,
+            rt,
+            ..
+        } = laid;
+        let mut sums: HashMap<usize, Vec<FEE>> = HashMap::new();
+        // The residue, segment by segment.
+        let t = std::time::Instant::now();
+        for (mut seg, first) in segments {
+            for i in &mut seg {
+                backfill(i, &mut |a| reads.get(a.0 as usize).copied().unwrap_or(0));
+            }
+            let groups = emit_rows(&seg, first[chip::B3L]).into_array();
+            for (c, g) in groups.into_iter().enumerate() {
+                if g.real_rows > 0 {
+                    fold_chip(frame, c, first[c], &g.unpadded(), &mut sums)
+                        .map_err(|r| r.text())?;
+                }
+            }
+        }
+        stamps.residue = t.elapsed().as_secs_f64();
+        // The tables' points.
+        let mut teq: Vec<Option<TEq>> = Vec::with_capacity(counts.len());
+        let mut pts = points.iter();
+        for &count in counts {
+            teq.push((count > 0).then(|| TEq::new(pts.next().unwrap())));
+        }
+        let locate = |c: usize, row: usize| -> (usize, usize) {
+            for &t in &frame.by_chip[c] {
+                if let TableSource::Chip { from, real, .. } = frame.tables[t].source
+                    && (from..from + real).contains(&row)
+                {
+                    return (t, row - from);
+                }
+            }
+            panic!("chip {c}'s row {row} in no table");
+        };
+        // Templates' columns.
+        let t = std::time::Instant::now();
+        let mut cols: Vec<Option<Cols>> = (0..rt.templates.len()).map(|_| None).collect();
+        for lp in &rt.loops {
+            let i = lp.tmpl as usize;
+            if cols[i].is_none() {
+                cols[i] = Some(cols_of(&rt.templates[i], &lp.consts));
+                stamps.lines += rt.templates[i].instrs.len();
+            }
+        }
+        stamps.templates = t.elapsed().as_secs_f64();
+        // Slots: W and S by (table, template, chip, piece).
+        let t = std::time::Instant::now();
+        type Key = (usize, u32, usize, usize);
+        let mut acc: HashMap<Key, (FEE, Vec<FEE>)> = HashMap::new();
+        let refs = FE::from(REF);
+        for (inst, &(first, pad)) in rt.sinst.iter().zip(&firsts) {
+            let lp = &rt.loops[inst.lp as usize];
+            let tm = &rt.templates[lp.tmpl as usize];
+            let col = cols[lp.tmpl as usize].as_ref().unwrap();
+            let mut s: Vec<FE> = Vec::with_capacity(tm.comps + 3);
+            s.push(FE::from(inst.fb) - &refs);
+            s.extend(inst.bases.iter().map(|&b| FE::from(b) - &refs));
+            s.push(FE::from(pad) - &refs);
+            s.push(FE::from(first[chip::B3L] as u64));
+            for c in 0..NUM_CHIPS {
+                if tm.padded[c] == 0 {
+                    continue;
+                }
+                let k = tm.k[c];
+                for u in 0..(tm.padded[c] >> k) {
+                    let row = first[c] + (u << k);
+                    let (tab, local) = locate(c, row);
+                    let te = teq[tab].as_mut().expect("a chip table with a point");
+                    te.prep(k);
+                    let e = te.high(k, local >> k);
+                    stamps.slot_count += 1;
+                    let entry = acc
+                        .entry((tab, lp.tmpl, c, u))
+                        .or_insert_with(|| (FEE::zero(), vec![FEE::zero(); s.len()]));
+                    entry.0 += e.clone();
+                    for (a, si) in entry.1.iter_mut().zip(&s) {
+                        *a += si.clone() * &e;
+                    }
+                    if let Some(list) = col.abs.get(&(c, u)) {
+                        let low = te.low(k);
+                        let sum = sums
+                            .entry(tab)
+                            .or_insert_with(|| vec![FEE::zero(); col.width[c]]);
+                        for &(j, cl, idx) in list {
+                            let v = FE::from(lp.abs[idx]);
+                            sum[cl] += v * &(&e * &low[j]);
+                        }
+                    }
+                }
+            }
+        }
+        stamps.slots = t.elapsed().as_secs_f64();
+        // Each piece's columns at its table's low point.
+        let t = std::time::Instant::now();
+        stamps.pieces = acc.len();
+        for ((tab, tid, c, u), (w, sv)) in &acc {
+            let tm = &rt.templates[*tid as usize];
+            let col = cols[*tid as usize].as_ref().unwrap();
+            let k = tm.k[*c];
+            let te = teq[*tab].as_ref().unwrap();
+            let low = te.low(k);
+            let width = col.width[*c];
+            let sum = sums
+                .entry(*tab)
+                .or_insert_with(|| vec![FEE::zero(); width]);
+            let mut tmp = vec![FEE::zero(); width];
+            let base = (u << k) * width;
+            for (j, lw) in low.iter().enumerate() {
+                let row = &col.t0[*c][base + j * width..base + (j + 1) * width];
+                for (x, v) in tmp.iter_mut().zip(row) {
+                    if *v != FE::zero() {
+                        *x += v.clone() * lw;
+                    }
+                }
+            }
+            for (x, y) in sum.iter_mut().zip(&tmp) {
+                *x += w * y;
+            }
+            if let Some(list) = col.comps.get(&(*c, *u)) {
+                for &(j, cl, comp, ref coef) in list {
+                    sum[cl] += coef.clone() * &(&sv[comp] * &low[j]);
+                }
+            }
+        }
+        stamps.contract = t.elapsed().as_secs_f64();
+        // Reads of instances' cells from outside them.
+        let t = std::time::Instant::now();
+        for (inst, &(first, _)) in rt.sinst.iter().zip(&firsts) {
+            let lp = &rt.loops[inst.lp as usize];
+            let tm = &rt.templates[lp.tmpl as usize];
+            let col = cols[lp.tmpl as usize].as_ref().unwrap();
+            let cells = &reads[inst.fb as usize..(inst.fb + tm.frame_len) as usize];
+            for (off, &n) in cells.iter().enumerate() {
+                if n == 0 {
+                    continue;
+                }
+                let &(c, line, cl) = col
+                    .writer
+                    .get(&(off as u64))
+                    .ok_or("a frame cell with no writer")?;
+                let (tab, local) = locate(c, first[c] + line);
+                let w = frame.weights[tab].as_ref().unwrap().weight(local);
+                let sum = sums.get_mut(&tab).unwrap();
+                sum[cl] += FE::from(n) * &w;
+            }
+        }
+        stamps.extras = t.elapsed().as_secs_f64();
+        Ok(sums)
     }
 }

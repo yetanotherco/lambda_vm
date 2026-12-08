@@ -1532,6 +1532,19 @@ impl WhirBlockPlan {
         self.leaf_builder()
     }
 
+    /// PoC A: level 1's closed program walked onto `b` (a skipping builder).
+    pub(crate) fn walk_closed_onto(&self, b: &mut LfmBuilder) -> Result<(), String> {
+        emit_leaf_over(
+            b,
+            self,
+            self.partition.leaf(0),
+            true,
+            true,
+            LeafChecks::ALL,
+            None,
+        )
+    }
+
     /// [`Self::closed_block_program`] with where its arena's parts end: the
     /// front, then each group's words in group order ([`block_leaf_arena`]'s
     /// layout for leaf 0), so a caller can land them as phase B finishes the

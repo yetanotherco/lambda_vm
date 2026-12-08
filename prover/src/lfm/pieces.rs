@@ -88,7 +88,7 @@ pub(crate) struct LevelFrame {
     pub(crate) tables: Vec<TableRows>,
     pub(crate) weights: Vec<Option<Weights>>,
     /// Each chip's tables, by index, in row order.
-    by_chip: [Vec<usize>; NUM_CHIPS],
+    pub(crate) by_chip: [Vec<usize>; NUM_CHIPS],
     pub(crate) totals: [usize; NUM_CHIPS],
     pub(crate) mult_bound: u64,
     pub(crate) lean_selects: bool,
@@ -556,7 +556,7 @@ fn count_column(instr: &Instr, cell: Addr) -> Result<usize, Refusal> {
 
 /// Chip `c`'s rows `[first, first + group.real_rows)` folded into the
 /// tables they sit in; refused when a row sits in none.
-fn fold_chip(
+pub(crate) fn fold_chip(
     frame: &LevelFrame,
     c: usize,
     first: usize,

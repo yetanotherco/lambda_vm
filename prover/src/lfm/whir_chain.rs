@@ -1260,29 +1260,30 @@ fn emit_final_poly_phase(
     let coefficients = emit_power_coefficients(b, round.final_poly, rem);
     let omega = *next_domain.generator();
     let factors: Vec<FE> = (0..depth).map(|i| omega.pow(1u64 << i)).collect();
-    for (q, bits) in queries.iter().enumerate() {
-        let current = &round.current[q];
-        b.routine(
-            || {
-                format!(
-                    "final:r{r}:d{depth}:cap{}:v{}",
-                    current_trees[0].cap_height(),
-                    values_key(current.values)
-                )
-            },
-            |b| {
-                #[cfg(test)]
-                onechain_steps::mark(b, onechain_steps::opening(r, q, 0));
-                current_trees[0].verify_opening(b, current.values, bits, current.siblings);
-                #[cfg(test)]
-                onechain_steps::mark(b, onechain_steps::Step::Fold { round: r, query: q });
-                let folded = fold.fold(b, &block_ext(current.values), current_domain, bits);
-                let y = super::edsl::pow_bits(b, bits, &factors, FE::one());
-                let encoding = super::edsl::horner_ext(b, y.as_ext(), &coefficients);
-                b.assert_eq_ext(folded, encoding);
-            },
-        );
-    }
+    b.routine_loop(
+        || {
+            format!(
+                "final:r{r}:d{depth}:cap{}:v{}",
+                current_trees[0].cap_height(),
+                values_key(round.current[0].values)
+            )
+        },
+        queries.len(),
+        |q| opening_anchors(std::slice::from_ref(&round.current[q]), &queries[q]),
+        |b, q| {
+            let bits = &queries[q];
+            let current = &round.current[q];
+            #[cfg(test)]
+            onechain_steps::mark(b, onechain_steps::opening(r, q, 0));
+            current_trees[0].verify_opening(b, current.values, bits, current.siblings);
+            #[cfg(test)]
+            onechain_steps::mark(b, onechain_steps::Step::Fold { round: r, query: q });
+            let folded = fold.fold(b, &block_ext(current.values), current_domain, bits);
+            let y = super::edsl::pow_bits(b, bits, &factors, FE::one());
+            let encoding = super::edsl::horner_ext(b, y.as_ext(), &coefficients);
+            b.assert_eq_ext(folded, encoding);
+        },
+    );
 }
 
 /// The monomial coefficients of the multilinear polynomial whose hypercube
@@ -1660,11 +1661,13 @@ fn emit_query_phase(
     // than once per query.
     let fold = RoundFold::prepare(b, alphas);
 
-    for (q, bits) in queries.iter().enumerate() {
-        let blocks = &round.current[q * trees..(q + 1) * trees];
-        b.routine(
-            || opening_key("query", r, depth, joint, eqs.len(), current_trees, blocks),
-            |b| {
+    b.routine_loop(
+        || opening_key("query", r, depth, joint, eqs.len(), current_trees, &round.current[..trees]),
+        queries.len(),
+        |q| opening_anchors(&round.current[q * trees..(q + 1) * trees], &queries[q]),
+        |b, q| {
+                let bits = &queries[q];
+                let blocks = &round.current[q * trees..(q + 1) * trees];
                 for (p, current) in blocks.iter().enumerate() {
                     #[cfg(test)]
                     onechain_steps::mark(b, onechain_steps::opening(r, q, p));
@@ -1691,8 +1694,7 @@ fn emit_query_phase(
                 let folded = fold.fold(b, &block, current_domain, bits);
                 b.assert_eq_ext(folded, final_value);
             },
-        );
-    }
+    );
 }
 
 /// ★ The round form's queries of a round that commits a successor
@@ -1736,11 +1738,13 @@ fn emit_claim_queries(
         .collect();
     let fold = RoundFold::prepare(b, alphas);
     let mut folds = Vec::with_capacity(count);
-    for (q, bits) in queries.iter().enumerate() {
-        let blocks = &round.current[q * trees..(q + 1) * trees];
-        let folded = b.routine(
-            || opening_key("claim", r, depth, joint, eqs.len(), current_trees, blocks),
-            |b| {
+    let values = b.routine_loop(
+        || opening_key("claim", r, depth, joint, eqs.len(), current_trees, &round.current[..trees]),
+        queries.len(),
+        |q| opening_anchors(&round.current[q * trees..(q + 1) * trees], &queries[q]),
+        |b, q| {
+                let bits = &queries[q];
+                let blocks = &round.current[q * trees..(q + 1) * trees];
                 for (p, current) in blocks.iter().enumerate() {
                     #[cfg(test)]
                     onechain_steps::mark(b, onechain_steps::opening(r, q, p));
@@ -1764,9 +1768,11 @@ fn emit_claim_queries(
                 #[cfg(test)]
                 onechain_steps::mark(b, onechain_steps::Step::Fold { round: r, query: q });
                 let block = folded_block(b, blocks, eqs);
-                fold.fold(b, &block, current_domain, bits)
+                let folded = fold.fold(b, &block, current_domain, bits);
+                folded
             },
-        );
+    );
+    for (bits, folded) in queries.iter().zip(values) {
         folds.push((bits.clone(), folded));
     }
     folds
@@ -1969,6 +1975,24 @@ fn opening_key(
     let caps: Vec<usize> = trees.iter().map(|t| t.cap_height()).collect();
     let values: Vec<String> = blocks.iter().map(|o| values_key(o.values)).collect();
     format!("{site}:r{r}:d{depth}:j{joint}:e{eqs}:cap{caps:?}:v{values:?}")
+}
+
+/// The cells a query's openings read that move from query to query: each
+/// block's first value and first sibling, and the index bits.
+fn opening_anchors(blocks: &[QueryOpening<'_>], bits: &[Bit]) -> Vec<super::instr::Addr> {
+    let mut a = Vec::new();
+    for o in blocks {
+        match o.values {
+            BlockValues::Base(f) => a.extend(f.first().map(|x| x.addr())),
+            BlockValues::Ext(e) => a.extend(e.first().map(|x| x.addr())),
+        }
+        let Siblings::Child(s) = o.siblings;
+        if let Some(d) = s.first() {
+            a.push(d.cells()[0].addr());
+        }
+    }
+    a.extend(bits.first().map(|x| x.addr()));
+    a
 }
 
 fn values_key(values: BlockValues<'_>) -> String {
