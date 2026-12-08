@@ -112,7 +112,6 @@ pub const WORDS: &[(&str, &str)] = &[
     ("LAMBDA_VM_COMPRESSION", "the published proof's compression level (the CLI's --compression)"),
     ("LAMBDA_VM_DETERMINISTIC_GRIND", "switch: the grind returns the smallest valid nonce, for byte-identical proofs"),
     ("LAMBDA_VM_ENCODE_MOBIUS_IN_NTT", "switch: fold the Mobius step into the NTT (default on)"),
-    ("LAMBDA_VM_EXEC_AOT", "switch: translate the fast engine's stream ahead of time (Linux x86-64)"),
     ("LAMBDA_VM_EXEC_ENGINE", "the executor engine: `fast` (default) or `reference`"),
     ("LAMBDA_VM_EXEC_HISTORY", "switch: the executor's record mode for the walkers"),
     ("LAMBDA_VM_EXEC_HISTORY_CHECK", "number: in record mode, a thread re-checks every N-th window"),

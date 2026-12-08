@@ -3626,15 +3626,14 @@ mod tcp {
             const { std::cell::RefCell::new(None) };
     }
 
-    /// The rough weights, fitted for the stack this test process runs on
-    /// (`translated`: the opposite, to be refused).
+    /// The rough weights with the current prepared-card setting, or its opposite.
     fn staged_weights(other_stack: bool) -> crate::block_whir::cluster::cut::Staged {
         use crate::block_whir::cluster::cut::{Stack, Staged};
         let mut weights = Staged::fitted();
         weights.id = "test-weights".into();
         weights.stack = Stack::current();
         if other_stack {
-            weights.stack.coordinator_translated = !weights.stack.coordinator_translated;
+            weights.stack.prepared_on_card = !weights.stack.prepared_on_card;
         }
         weights
     }

@@ -1,4 +1,4 @@
-//! Automatic cuts use the same state-only count pass on every host. It counts cycles and expensive
+//! Automatic cuts use the interpreter's state-only pass. It counts cycles and expensive
 //! accelerator calls per window. [`place`] chooses the first cut minimizing the latest leaf's
 //! estimated arrival at the join, including transfer and coordinator work. `range::assemble`
 //! rejects a receipt whose range disagrees with the coordinator's cut. Proof verification accepts
@@ -165,7 +165,7 @@ pub(super) fn count(
     let mut counts = Counts::default();
     let mut before = EcallCounts::default();
     loop {
-        let cycles = advance(&mut vm, window).map_err(failed)?;
+        let cycles = vm.advance_state(window).map_err(failed)?;
         if cycles == 0 {
             break;
         }
@@ -200,19 +200,9 @@ fn new_pass(
             "the count pass refused by the test".into(),
         ));
     }
-    FastExecutor::new_translated_plain(program, input.to_vec())
+    FastExecutor::new(program, input.to_vec())
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn advance(
-    vm: &mut FastExecutor,
-    window: usize,
-) -> Result<usize, executor::vm::execution::ExecutorError> {
-    vm.advance_state(window)
-}
-
-/// Off Linux x86-64 the pass has no translated run: it refuses, and an
-/// automatic cut is not taken there.
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn new_pass(
     _program: &Elf,
@@ -221,14 +211,6 @@ fn new_pass(
     Err(executor::vm::execution::ExecutorError::History(
         "the automatic cut's count pass needs Linux x86-64".into(),
     ))
-}
-
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-fn advance(
-    _vm: &mut FastExecutor,
-    _window: usize,
-) -> Result<usize, executor::vm::execution::ExecutorError> {
-    unreachable!("no pass is built off Linux x86-64")
 }
 
 /// A placement: the cuts (one a worker, as a topology's `windows` names
@@ -392,37 +374,26 @@ impl Form {
     }
 }
 
-/// The stack words that change a term of [`Staged`]: a weights set is used
-/// only on the stack it was fitted for ([`Staged::stack`]). Each is the
-/// coordinator's word, forwarded to the workers in Start, so every machine
-/// reads the same ones.
+/// The setting that changes a term of [`Staged`]. The coordinator forwards
+/// it to the workers in Start so every machine uses the same setting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Stack {
-    /// The coordinator runs its prefix on the translated executor
-    /// (`LAMBDA_VM_EXEC_AOT`): the prefix's cost a window.
-    pub coordinator_translated: bool,
     /// The coordinator commits its prepared groups on its card
     /// (`LAMBDA_VM_CLUSTER_PREPARED_ON_OWN_CARD`): its tail.
     pub prepared_on_card: bool,
 }
 
 impl Stack {
-    /// The words as this thread sees them: on a worker, a thread with the
-    /// coordinator's forwarded settings.
+    /// The setting as this thread sees it, forwarded by the coordinator on a worker.
     pub(crate) fn current() -> Self {
-        let on = |name: &str| super::tcp::setting(name).as_deref() == Some("1");
         Self {
-            coordinator_translated: on(executor::vm::engine::AOT_KNOB),
-            prepared_on_card: on(super::tcp::PREPARED_ON_OWN_CARD),
+            prepared_on_card: super::tcp::setting(super::tcp::PREPARED_ON_OWN_CARD).as_deref()
+                == Some("1"),
         }
     }
 
     fn words(&self) -> String {
-        format!(
-            "translated={} prepared-on-card={}",
-            u8::from(self.coordinator_translated),
-            u8::from(self.prepared_on_card)
-        )
+        format!("prepared-on-card={}", u8::from(self.prepared_on_card))
     }
 }
 
@@ -527,7 +498,6 @@ impl Staged {
         Self {
             id: "fit-25368371-25475471-25481021-aot1-card1".into(),
             stack: Stack {
-                coordinator_translated: true,
                 prepared_on_card: true,
             },
             worker_before: Form {
@@ -573,8 +543,7 @@ impl Staged {
 
     /// The weights from their file (`cluster_cut_fit.py`'s weights output):
     /// a `key value` line a term, `#` comments, every term in integer
-    /// microseconds. Keys: `id`, `stack.coordinator_translated` and
-    /// `stack.prepared_on_card` (0 or 1), `prefix`, `counts_flight`,
+    /// microseconds. Keys: `id`, `stack.prepared_on_card` (0 or 1), `prefix`, `counts_flight`,
     /// `globals`, `coordinator_tail`, `worker_tail`, `leaf_flight`, and for
     /// each form (`worker_before`, `coordinator_before`, `worker_after`,
     /// `coordinator_after`) `<form>.fixed` and `<form>.window`, with
@@ -590,7 +559,6 @@ impl Staged {
         let coordinator_after = terms.form("coordinator_after")?;
         let weights = Self {
             stack: Stack {
-                coordinator_translated: terms.flag("stack.coordinator_translated")?,
                 prepared_on_card: terms.flag("stack.prepared_on_card")?,
             },
             worker_before,
@@ -620,9 +588,8 @@ impl Staged {
     #[cfg(test)]
     pub(crate) fn to_text(&self) -> String {
         let mut out = format!(
-            "id {}\nstack.coordinator_translated {}\nstack.prepared_on_card {}\n",
+            "id {}\nstack.prepared_on_card {}\n",
             self.id,
-            u8::from(self.stack.coordinator_translated),
             u8::from(self.stack.prepared_on_card)
         );
         for (name, f) in [
@@ -1685,13 +1652,7 @@ mod tests {
         let rule = CutRule::Staged(std::sync::Arc::new(m.clone()));
         assert!(matches!(rule.placement(m.stack), Placement::Staged(_)));
         let other = Stack {
-            coordinator_translated: !m.stack.coordinator_translated,
-            ..m.stack
-        };
-        assert!(matches!(rule.placement(other), Placement::Even(_)));
-        let other = Stack {
             prepared_on_card: !m.stack.prepared_on_card,
-            ..m.stack
         };
         assert!(matches!(rule.placement(other), Placement::Even(_)));
         assert!(matches!(CutRule::Sum.placement(other), Placement::Sum(_)));
@@ -1718,7 +1679,7 @@ mod tests {
         ));
         // The fit script's own output for these weights (its id renamed to
         // name the blocks) reads back to them.
-        let from_script = "id fit-25368371-25475471-25481021-aot1-card1\nstack.coordinator_translated 1\nstack.prepared_on_card 1\nworker_before.fixed 638703\nworker_before.window 36991\nworker_before.keccak 0\nworker_before.keccak256 0\nworker_before.ecrec 0\nworker_before.ecsm 0\nworker_before.memcpy 0\ncoordinator_before.fixed 711780\ncoordinator_before.window 23326\ncoordinator_before.keccak 0\ncoordinator_before.keccak256 0\ncoordinator_before.ecrec 0\ncoordinator_before.ecsm 0\ncoordinator_before.memcpy 0\nworker_after.fixed 522906\nworker_after.window 65126\nworker_after.keccak 0\nworker_after.keccak256 0\nworker_after.ecrec 0\nworker_after.ecsm 0\nworker_after.memcpy 0\ncoordinator_after.fixed 850745\ncoordinator_after.window 48122\ncoordinator_after.keccak 0\ncoordinator_after.keccak256 0\ncoordinator_after.ecrec 0\ncoordinator_after.ecsm 0\ncoordinator_after.memcpy 0\nprefix 3625\ncounts_flight 385810\nglobals 140714\ncoordinator_tail 382258\nworker_tail 217840\nleaf_flight 474778\n";
+        let from_script = "id fit-25368371-25475471-25481021-aot1-card1\nstack.prepared_on_card 1\nworker_before.fixed 638703\nworker_before.window 36991\nworker_before.keccak 0\nworker_before.keccak256 0\nworker_before.ecrec 0\nworker_before.ecsm 0\nworker_before.memcpy 0\ncoordinator_before.fixed 711780\ncoordinator_before.window 23326\ncoordinator_before.keccak 0\ncoordinator_before.keccak256 0\ncoordinator_before.ecrec 0\ncoordinator_before.ecsm 0\ncoordinator_before.memcpy 0\nworker_after.fixed 522906\nworker_after.window 65126\nworker_after.keccak 0\nworker_after.keccak256 0\nworker_after.ecrec 0\nworker_after.ecsm 0\nworker_after.memcpy 0\ncoordinator_after.fixed 850745\ncoordinator_after.window 48122\ncoordinator_after.keccak 0\ncoordinator_after.keccak256 0\ncoordinator_after.ecrec 0\ncoordinator_after.ecsm 0\ncoordinator_after.memcpy 0\nprefix 3625\ncounts_flight 385810\nglobals 140714\ncoordinator_tail 382258\nworker_tail 217840\nleaf_flight 474778\n";
         assert_eq!(Staged::from_text(from_script).unwrap(), Staged::fitted());
         // A call weight left out reads 0.
         let lean = text.replace(

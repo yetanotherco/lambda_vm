@@ -614,9 +614,9 @@ fn the_bn254_budget_takes_the_last_call_and_refuses_the_first_over() {
 }
 
 /// The same budget on the fast engine's other loops: the word history and
-/// the lean stream (the prover's run) and the translated engine's state-only
-/// run (the cluster's count pass). Each takes the four calls at the caps and
-/// stops with the same refusal at the same cycle as the plain loop over them.
+/// the lean stream (the prover's run) and the state-only run (the cluster's
+/// count pass). Each takes the four calls at the caps and stops with the same
+/// refusal at the same cycle as the plain loop over them.
 #[test]
 fn the_bn254_budget_stops_every_fast_loop_alike() {
     let (elf, g, last) = four_bn254_calls();
@@ -656,16 +656,15 @@ fn the_bn254_budget_stops_every_fast_loop_alike() {
         })();
         let (s, v) = stop(&lean, r);
         out.push(("lean", s, v));
-        let mut translated = FastExecutor::new_translated_plain(&elf, vec![]).unwrap();
-        translated.set_bn254_caps(caps.0, caps.1);
+        let mut state = fresh();
         let r = (|| {
-            while translated.pc() != 0 {
-                translated.advance_state(1 << 10)?;
+            while state.pc() != 0 {
+                state.advance_state(1 << 10)?;
             }
             Ok(())
         })();
-        let (s, v) = stop(&translated, r);
-        out.push(("translated", s, v));
+        let (s, v) = stop(&state, r);
+        out.push(("state-only", s, v));
         out
     };
     let five = ecsm::bn254::mul(&g, &[5, 0, 0, 0]).unwrap();
@@ -719,10 +718,9 @@ fn three_jumpdest_calls() -> (Elf, u64) {
 
 /// ★ The run's JUMPDEST budget on every engine loop alike: the reference,
 /// the fast engine's plain loop, its word history and lean stream (the
-/// prover's run) and the translated engine's state-only run (the cluster's
-/// count pass). Three calls of two rows run to the end under a cap of six
-/// rows; under five, the third is refused by name before it writes, every
-/// loop at the same cycle.
+/// prover's run) and the state-only run (the cluster's count pass).
+/// With a cap of six rows, three calls of two rows run to the end. With five,
+/// every loop refuses the third call by name at the same cycle before it writes.
 #[test]
 fn the_jumpdest_budget_stops_every_loop_alike() {
     let (elf, last) = three_jumpdest_calls();
@@ -771,16 +769,15 @@ fn the_jumpdest_budget_stops_every_loop_alike() {
         })();
         let (s, v) = stop(&lean, r);
         out.push(("lean", s, v));
-        let mut translated = FastExecutor::new_translated_plain(&elf, vec![]).unwrap();
-        translated.set_jumpdest_cap(cap);
+        let mut state = fresh();
         let r = (|| {
-            while translated.pc() != 0 {
-                translated.advance_state(1 << 10)?;
+            while state.pc() != 0 {
+                state.advance_state(1 << 10)?;
             }
             Ok(())
         })();
-        let (s, v) = stop(&translated, r);
-        out.push(("translated", s, v));
+        let (s, v) = stop(&state, r);
+        out.push(("state-only", s, v));
         out
     };
     for cap in [6, 5] {
@@ -1267,6 +1264,31 @@ fn history_mode_runs_its_last_cycle_and_refuses_the_next() {
         matches!(&next, Err(ExecutorError::History(m)) if m.contains("past the")),
         "{next:?}"
     );
+}
+
+// The count pass and the lean stream reach the same last representable state.
+#[test]
+fn state_only_and_lean_stop_at_the_last_representable_cycle() {
+    use crate::vm::history::HISTORY_MAX_CYCLES;
+    let elf = looping_program();
+    let mut state = FastExecutor::new(&elf, vec![]).unwrap();
+    let mut lean = FastExecutor::new(&elf, vec![]).unwrap();
+    lean.enable_word_history().unwrap();
+    lean.enable_lean_stream().unwrap();
+    for vm in [&mut state, &mut lean] {
+        vm.set_cycles(HISTORY_MAX_CYCLES - 2);
+    }
+    assert_eq!(state.advance_state(0).unwrap(), 0);
+    assert_eq!(state.advance_state(3).unwrap(), 3);
+    assert_eq!(lean.resume_word_lean(3).unwrap().unwrap().0, 3);
+    assert_eq!(
+        state.advance_state(1).unwrap_err().to_string(),
+        lean.resume_word_lean(1).unwrap_err().to_string()
+    );
+    assert_eq!(state.cycles(), HISTORY_MAX_CYCLES + 1);
+    assert_eq!(lean.cycles(), state.cycles());
+    assert_eq!(lean.pc(), state.pc());
+    assert_eq!(lean.registers().to_array(), state.registers().to_array());
 }
 
 // The shadow's range stamps and reads are the byte-by-byte ones: ranges on
@@ -1970,8 +1992,7 @@ fn the_lean_stream_turns_on_over_the_word_history_before_the_first_cycle() {
 type Stop = (Result<(), String>, u64, [u64; 32]);
 
 /// Where each engine's run of `elf` stopped, by engine. Every loop of the fast
-/// engine: the plain one, both histories, the lean stream, and on Linux
-/// x86-64 the translated engine's state-only and lean runs.
+/// engine: the plain one, both histories, the lean stream, and the state-only run.
 fn stops(elf: &Elf) -> Vec<(&'static str, Stop)> {
     type Run = Result<(), ExecutorError>;
     let mut out = Vec::new();
@@ -2022,25 +2043,14 @@ fn stops(elf: &Elf) -> Vec<(&'static str, Stop)> {
         Ok(())
     })();
     push("lean", r, &lean);
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        let mut native = FastExecutor::new_translated_plain(elf, vec![]).unwrap();
-        let r = (|| {
-            while native.pc() != 0 {
-                native.advance_state(1 << 10)?;
-            }
-            Ok(())
-        })();
-        push("translated", r, &native);
-        let mut native_lean = FastExecutor::with_translation(elf, vec![]).unwrap();
-        native_lean.enable_word_history().unwrap();
-        native_lean.enable_lean_stream().unwrap();
-        let r = (|| {
-            while native_lean.resume_word_lean(1 << 10)?.is_some() {}
-            Ok(())
-        })();
-        push("translated lean", r, &native_lean);
-    }
+    let mut state = FastExecutor::new(elf, vec![]).unwrap();
+    let r = (|| {
+        while state.pc() != 0 {
+            state.advance_state(7)?;
+        }
+        Ok(())
+    })();
+    push("state-only", r, &state);
     out
 }
 
