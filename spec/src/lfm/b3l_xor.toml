@@ -1,0 +1,79 @@
+# prover/src/lfm/blake3_lean.rs:40–48, 836–884, 938–949
+name = "B3L_XOR"
+
+[[variables.input]]
+name = "a"
+type = "Byte"
+desc = "Row index modulo 256"
+precomputed = true
+
+[[variables.input]]
+name = "b"
+type = "Byte"
+desc = "Row index divided by 256, rounded down"
+precomputed = true
+
+[[variables.input]]
+name = "x"
+type = "Byte"
+desc = "Byte XOR of the two inputs"
+precomputed = true
+
+[[variables.input]]
+name = "lo"
+type = "B4"
+desc = "Low nibble of the XOR"
+precomputed = true
+
+[[variables.input]]
+name = "hi"
+type = "B4"
+desc = "High nibble of the XOR"
+precomputed = true
+
+[[variables.multiplicity]]
+name = "m_xor"
+type = "BaseField"
+desc = "Lookup count for xor"
+
+[[variables.multiplicity]]
+name = "m_split"
+type = "BaseField"
+desc = "Lookup count for split"
+
+[[variables.multiplicity]]
+name = "m_pair"
+type = "BaseField"
+desc = "Lookup count for pair"
+
+[[variables.multiplicity]]
+name = "m_half"
+type = "BaseField"
+desc = "Lookup count for half"
+
+[[constraint_groups]]
+name = "row"
+
+[[constraints.row]]
+kind = "interaction"
+tag = "B3lXor"
+input = [0, "a", "b", "x"]
+multiplicity = ["-", "m_xor"]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "B3lXor"
+input = [1, "a", "b", "lo", "hi"]
+multiplicity = ["-", "m_split"]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "B3lXor"
+input = [2, "a", "b"]
+multiplicity = ["-", "m_pair"]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "B3lXor"
+input = [3, ["+", "a", ["*", 256, "b"]]]
+multiplicity = ["-", "m_half"]

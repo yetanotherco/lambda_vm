@@ -1,0 +1,145 @@
+# prover/src/lfm/chips.rs:117–147, 169–206; prover/src/lfm/layout.rs:13–26
+name = "LFM_BALU"
+
+[[variables.input]]
+name = "a_addr"
+type = "BaseField"
+desc = "A address"
+precomputed = true
+
+[[variables.input]]
+name = "b_addr"
+type = "BaseField"
+desc = "B address"
+precomputed = true
+
+[[variables.input]]
+name = "c_addr"
+type = "BaseField"
+desc = "C address"
+precomputed = true
+
+[[variables.input]]
+name = "out_addr"
+type = "BaseField"
+desc = "OUT address"
+precomputed = true
+
+[[variables.input]]
+name = "s_add"
+type = "Bit"
+desc = "add selector"
+precomputed = true
+
+[[variables.input]]
+name = "s_sub"
+type = "Bit"
+desc = "sub selector"
+precomputed = true
+
+[[variables.input]]
+name = "s_mul"
+type = "Bit"
+desc = "mul selector"
+precomputed = true
+
+[[variables.input]]
+name = "s_div"
+type = "Bit"
+desc = "div selector"
+precomputed = true
+
+[[variables.input]]
+name = "s_madd"
+type = "Bit"
+desc = "madd selector"
+precomputed = true
+
+[[variables.input]]
+name = "mult"
+type = "BaseField"
+desc = "Output read count"
+precomputed = true
+
+[[variables.input]]
+name = "a"
+type = "BaseField"
+desc = "Arithmetic operand A"
+
+[[variables.input]]
+name = "b"
+type = "BaseField"
+desc = "Arithmetic operand B"
+
+[[variables.input]]
+name = "c"
+type = "BaseField"
+desc = "Arithmetic operand C"
+
+[[variables.output]]
+name = "out"
+type = "BaseField"
+desc = "Arithmetic result"
+
+[[variables.virtual]]
+name = "active"
+type = "Bit"
+desc = "Sum of the opcode selectors"
+def = { poly = ["+", "s_add", "s_sub", "s_mul", "s_div", "s_madd"] }
+
+[[constraint_groups]]
+name = "row"
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = ["a_addr", ["arr", "a", 0, 0, 0]]
+multiplicity = ["-", "active"]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = ["b_addr", ["arr", "b", 0, 0, 0]]
+multiplicity = ["-", "active"]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = ["c_addr", ["arr", "c", 0, 0, 0]]
+multiplicity = ["-", "s_madd"]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = ["out_addr", ["arr", "out", 0, 0, 0]]
+multiplicity = "mult"
+
+[[constraints.row]]
+kind = "arith"
+constraint = "Addition"
+poly = ["*", "s_add", ["-", ["+", "a", "b"], "out"]]
+
+[[constraints.row]]
+kind = "arith"
+constraint = "Subtraction"
+poly = ["*", "s_sub", ["-", "a", "b", "out"]]
+
+[[constraints.row]]
+kind = "arith"
+constraint = "Multiplication"
+poly = ["*", "s_mul", ["-", ["*", "a", "b"], "out"]]
+
+[[constraints.row]]
+kind = "arith"
+constraint = "Division as reversed multiplication"
+poly = ["*", "s_div", ["-", ["*", "b", "out"], "a"]]
+
+[[constraints.row]]
+kind = "arith"
+constraint = "Multiply and add"
+poly = ["*", "s_madd", ["-", ["+", ["*", "a", "b"], "c"], "out"]]
+
+[[constraints.row]]
+kind = "arith"
+constraint = "The selector sum is boolean"
+poly = ["*", "active", ["-", 1, "active"]]

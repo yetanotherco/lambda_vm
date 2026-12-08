@@ -1,0 +1,34 @@
+# prover/src/lfm/chips.rs:93–106; prover/src/lfm/layout.rs:5–10
+name = "LFM_CONST"
+
+[[variables.input]]
+name = "addr"
+type = "BaseField"
+desc = "Constant address"
+precomputed = true
+
+[[variables.input]]
+name = "v"
+type = ["BaseField", 4]
+desc = "Constant word"
+precomputed = true
+
+[[variables.input]]
+name = "mult"
+type = "BaseField"
+desc = "Output read count"
+precomputed = true
+
+[[variables.auxiliary]]
+name = "pad"
+type = "BaseField"
+desc = "Unused main column"
+
+[[constraint_groups]]
+name = "row"
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = ["addr", "v"]
+multiplicity = "mult"

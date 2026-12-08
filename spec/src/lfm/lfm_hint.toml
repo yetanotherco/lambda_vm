@@ -1,0 +1,28 @@
+# prover/src/lfm/chips.rs:782–794; prover/src/lfm/layout.rs:213–218
+name = "LFM_HINT"
+
+[[variables.input]]
+name = "addr"
+type = "BaseField"
+desc = "Hint output address"
+precomputed = true
+
+[[variables.input]]
+name = "mult"
+type = "BaseField"
+desc = "Output read count"
+precomputed = true
+
+[[variables.input]]
+name = "v"
+type = ["BaseField", 4]
+desc = "Word supplied by the arena"
+
+[[constraint_groups]]
+name = "row"
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = ["addr", "v"]
+multiplicity = "mult"

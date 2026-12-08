@@ -1,0 +1,186 @@
+# I/O and range surface. prover/src/lfm/blake3_lean.rs:181–219, 288–348, 365–453, 478–536
+name = "B3L_ROUND"
+
+[[variables.input]]
+name = "real"
+type = "Bit"
+desc = "One on instruction rows"
+precomputed = true
+
+[[variables.input]]
+name = "tag"
+type = "BaseField"
+desc = "Compression tag"
+precomputed = true
+
+[[variables.input]]
+name = "round_index"
+type = "BaseField"
+desc = "Round index from 0 through 6"
+precomputed = true
+
+[[variables.input]]
+name = "in_a"
+type = ["Word", 4]
+desc = "Incoming state positions 0–3 as words"
+
+[[variables.input]]
+name = "in_b"
+type = ["Byte", 16]
+desc = "Incoming state positions 4–7 as bytes"
+
+[[variables.input]]
+name = "in_c"
+type = ["Word", 4]
+desc = "Incoming state positions 8–11 as words"
+
+[[variables.input]]
+name = "in_d"
+type = ["Byte", 16]
+desc = "Incoming state positions 12–15 as bytes"
+
+[[variables.output]]
+name = "out_a"
+type = ["Word", 4]
+desc = "Outgoing state positions 0–3 as words wired from the last four G mixes"
+
+[[variables.output]]
+name = "out_b"
+type = ["Byte", 16]
+desc = "Outgoing state positions 4–7 as bytes wired from the last four G mixes"
+
+[[variables.output]]
+name = "out_c"
+type = ["Word", 4]
+desc = "Outgoing state positions 8–11 as words wired from the last four G mixes"
+
+[[variables.output]]
+name = "out_d"
+type = ["Byte", 16]
+desc = "Outgoing state positions 12–15 as bytes wired from the last four G mixes"
+
+[[variables.input]]
+name = "msg"
+type = ["Word", 16]
+desc = "Message words in schedule order"
+
+[[variables.input]]
+name = "d"
+type = ["Byte", 32]
+desc = "First half input D in byte position 4g+k of the eight mixes"
+
+[[variables.input]]
+name = "a1"
+type = ["Byte", 32]
+desc = "First modular sum A in byte position 4g+k of the eight mixes"
+
+[[variables.input]]
+name = "x1"
+type = ["Byte", 32]
+desc = "First XOR before rotate-right 16 in byte position 4g+k of the eight mixes"
+
+[[variables.input]]
+name = "b"
+type = ["Byte", 32]
+desc = "First half input B in byte position 4g+k of the eight mixes"
+
+[[variables.input]]
+name = "c1"
+type = ["Byte", 32]
+desc = "First modular sum C in byte position 4g+k of the eight mixes"
+
+[[variables.input]]
+name = "d1"
+type = ["Byte", 32]
+desc = "D after rotate-right 16 in byte position 4g+k of the eight mixes"
+
+[[variables.input]]
+name = "a2"
+type = ["Byte", 32]
+desc = "Second modular sum A in byte position 4g+k of the eight mixes"
+
+[[variables.input]]
+name = "x3"
+type = ["Byte", 32]
+desc = "Second D XOR before rotate-right 8 in byte position 4g+k of the eight mixes"
+
+[[variables.input]]
+name = "b1"
+type = ["Byte", 32]
+desc = "B after rotate-right 12 in byte position 4g+k of the eight mixes"
+
+[[variables.input]]
+name = "c2"
+type = ["Byte", 32]
+desc = "Second modular sum C in byte position 4g+k of the eight mixes"
+
+[[variables.input]]
+name = "z"
+type = ["Byte", 32]
+desc = "Last XOR before rotate-right 7 in byte position 4g+k of the eight mixes"
+
+[[variables.input]]
+name = "lo"
+type = ["B4", 32]
+desc = "Low nibble of the first B XOR in each mix"
+
+[[variables.input]]
+name = "hi"
+type = ["B4", 32]
+desc = "High nibble of the first B XOR in each mix"
+
+[[constraint_groups]]
+name = "row"
+
+[[constraints.row]]
+kind = "interaction"
+tag = "B3lRound"
+input = ["tag", "round_index", "in_a", "in_b", "in_c", "in_d", "msg"]
+multiplicity = ["-", "real"]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "B3lRound"
+input = [
+    "tag",
+    ["+", "round_index", 1],
+    "out_a",
+    "out_b",
+    "out_c",
+    "out_d",
+    ["arr",
+        ["idx", "msg", 2], ["idx", "msg", 6], ["idx", "msg", 3], ["idx", "msg", 10],
+        ["idx", "msg", 7], ["idx", "msg", 0], ["idx", "msg", 4], ["idx", "msg", 13],
+        ["idx", "msg", 1], ["idx", "msg", 11], ["idx", "msg", 12], ["idx", "msg", 5],
+        ["idx", "msg", 9], ["idx", "msg", 14], ["idx", "msg", 15], ["idx", "msg", 8],
+    ],
+]
+multiplicity = "real"
+
+[[constraints.row]]
+kind = "interaction"
+tag = "B3lXor"
+input = [0, ["idx", "d", "i"], ["idx", "a1", "i"], ["idx", "x1", "i"]]
+multiplicity = "real"
+iter = ["i", 0, 31]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "B3lXor"
+input = [1, ["idx", "b", "i"], ["idx", "c1", "i"], ["idx", "lo", "i"], ["idx", "hi", "i"]]
+multiplicity = "real"
+iter = ["i", 0, 31]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "B3lXor"
+input = [0, ["idx", "d1", "i"], ["idx", "a2", "i"], ["idx", "x3", "i"]]
+multiplicity = "real"
+iter = ["i", 0, 31]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "B3lXor"
+input = [0, ["idx", "b1", "i"], ["idx", "c2", "i"], ["idx", "z", "i"]]
+multiplicity = "real"
+iter = ["i", 0, 31]

@@ -1,0 +1,279 @@
+# prover/src/lfm/layout.rs:125–161; prover/src/lfm/blake3_lean.rs:543–569, 574–615, 624–756, 783–826
+name = "B3L_HEAD"
+
+[[variables.input]]
+name = "real"
+type = "Bit"
+desc = "Instruction row"
+precomputed = true
+
+[[variables.input]]
+name = "iv"
+type = "Bit"
+desc = "Initialize from the IV"
+precomputed = true
+
+[[variables.input]]
+name = "lanes"
+type = "Bit"
+desc = "Read four words of message lanes"
+precomputed = true
+
+[[variables.input]]
+name = "felts"
+type = "Bit"
+desc = "Read two words of canonical field elements"
+precomputed = true
+
+[[variables.input]]
+name = "tag"
+type = "BaseField"
+desc = "Head row index plus one"
+precomputed = true
+
+[[variables.input]]
+name = "length"
+type = "Byte"
+desc = "Compression block length"
+precomputed = true
+
+[[variables.input]]
+name = "flags"
+type = "Byte"
+desc = "Compression flags"
+precomputed = true
+
+[[variables.input]]
+name = "cv_addr"
+type = ["BaseField", 2]
+desc = "Chaining value addresses"
+precomputed = true
+
+[[variables.input]]
+name = "msg_addr"
+type = ["BaseField", 4]
+desc = "Message addresses"
+precomputed = true
+
+[[variables.input]]
+name = "out_addr"
+type = ["BaseField", 2]
+desc = "Digest addresses"
+precomputed = true
+
+[[variables.input]]
+name = "out_mult"
+type = ["BaseField", 2]
+desc = "Digest read counts"
+precomputed = true
+
+[[variables.input]]
+name = "rev_addr"
+type = ["BaseField", 2]
+desc = "Reversed digest addresses"
+precomputed = true
+
+[[variables.input]]
+name = "rev_mult"
+type = ["BaseField", 2]
+desc = "Reversed digest read counts"
+precomputed = true
+
+[[variables.input]]
+name = "bytes"
+type = ["Byte", 64]
+desc = "Message bytes in block order"
+
+[[variables.input]]
+name = "hl"
+type = ["Half", 8]
+desc = "Two halfwords per initial chaining word 0–3"
+
+[[variables.input]]
+name = "hb"
+type = ["Byte", 16]
+desc = "Four bytes per initial chaining word 4–7"
+
+[[variables.input]]
+name = "fs"
+type = ["Byte", 64]
+desc = "Final state in little-endian words"
+
+[[variables.input]]
+name = "ob"
+type = ["Byte", 32]
+desc = "Feed-forward digest in little-endian words"
+
+[[variables.virtual]]
+name = "msg"
+type = ["Word", 16]
+desc = "Message words"
+def = { idx = "i", iter = [0, 15], poly = ["sum", ["=", "k", 0], 3, ["*", ["^", 2, ["*", 8, "k"]], ["idx", "bytes", ["+", ["*", 4, "i"], "k"]]]] }
+
+[[variables.virtual]]
+name = "felt"
+type = ["BaseField", 8]
+desc = "Canonical field inputs"
+def = { idx = "i", iter = [0, 7], poly = [
+    "sum",
+    ["=", "k", 0],
+    7,
+    ["*", ["^", 2, ["*", 8, ["-", 7, "k"]]], ["idx", "bytes", ["+", ["*", 8, "i"], "k"]]],
+] }
+
+[[variables.virtual]]
+name = "out"
+type = ["Word", 8]
+desc = "Digest lanes"
+def = { idx = "i", iter = [0, 7], poly = ["sum", ["=", "k", 0], 3, ["*", ["^", 2, ["*", 8, "k"]], ["idx", "ob", ["+", ["*", 4, "i"], "k"]]]] }
+
+[[variables.virtual]]
+name = "rev"
+type = ["Word", 8]
+desc = "Digest lanes in reverse byte order"
+def = { idx = "i", iter = [0, 7], poly = ["sum", ["=", "k", 0], 3, ["*", ["^", 2, ["*", 8, "k"]], ["idx", "ob", ["-", 31, ["*", 4, "i"], "k"]]]] }
+
+[[variables.virtual]]
+name = "final"
+type = ["Word", 16]
+desc = "Packed final state"
+def = { idx = "i", iter = [0, 15], poly = ["sum", ["=", "k", 0], 3, ["*", ["^", 2, ["*", 8, "k"]], ["idx", "fs", ["+", ["*", 4, "i"], "k"]]]] }
+
+[[variables.virtual]]
+name = "cv_low"
+type = ["Word", 4]
+desc = "First four chaining words"
+def = { idx = "i", iter = [0, 3], poly = ["+", ["idx", "hl", ["*", 2, "i"]], ["*", 65536, ["idx", "hl", ["+", ["*", 2, "i"], 1]]]] }
+
+[[variables.virtual]]
+name = "cv_high"
+type = ["Word", 4]
+desc = "Last four chaining words"
+def = { idx = "i", iter = [0, 3], poly = ["sum", ["=", "k", 0], 3, ["*", ["^", 2, ["*", 8, "k"]], ["idx", "hb", ["+", ["*", 4, "i"], "k"]]]] }
+
+[[constraint_groups]]
+name = "row"
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = [["idx", "cv_addr", 0], "cv_low"]
+multiplicity = ["-", "iv", "real"]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = [["idx", "cv_addr", 1], "cv_high"]
+multiplicity = ["-", "iv", "real"]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = [
+    ["idx", "msg_addr", "i"],
+    ["arr",
+        ["idx", "msg", ["+", ["*", 4, "i"], 0]], ["idx", "msg", ["+", ["*", 4, "i"], 1]], ["idx", "msg", ["+", ["*", 4, "i"], 2]], ["idx", "msg", ["+", ["*", 4, "i"], 3]],
+    ],
+]
+multiplicity = ["-", "lanes"]
+iter = ["i", 0, 3]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = [
+    ["idx", "msg_addr", "i"],
+    ["arr",
+        ["idx", "felt", ["+", ["*", 4, "i"], 0]], ["idx", "felt", ["+", ["*", 4, "i"], 1]], ["idx", "felt", ["+", ["*", 4, "i"], 2]], ["idx", "felt", ["+", ["*", 4, "i"], 3]],
+    ],
+]
+multiplicity = ["-", "felts"]
+iter = ["i", 0, 1]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = [
+    ["idx", "out_addr", "i"],
+    ["arr",
+        ["idx", "out", ["+", ["*", 4, "i"], 0]], ["idx", "out", ["+", ["*", 4, "i"], 1]], ["idx", "out", ["+", ["*", 4, "i"], 2]], ["idx", "out", ["+", ["*", 4, "i"], 3]],
+    ],
+]
+multiplicity = ["idx", "out_mult", "i"]
+iter = ["i", 0, 1]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = [
+    ["idx", "rev_addr", "i"],
+    ["arr",
+        ["idx", "rev", ["+", ["*", 4, "i"], 0]], ["idx", "rev", ["+", ["*", 4, "i"], 1]], ["idx", "rev", ["+", ["*", 4, "i"], 2]], ["idx", "rev", ["+", ["*", 4, "i"], 3]],
+    ],
+]
+multiplicity = ["idx", "rev_mult", "i"]
+iter = ["i", 0, 1]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "B3lRound"
+input = [
+    "tag",
+    0,
+    "cv_low",
+    "hb",
+    ["arr", 1779033703, 3144134277, 1013904242, 2773480762],
+    ["arr", 0, 0, 0, 0, 0, 0, 0, 0, "length", 0, 0, 0, "flags", 0, 0, 0],
+    "msg",
+]
+multiplicity = "real"
+
+[[constraints.row]]
+kind = "interaction"
+tag = "B3lRound"
+input = [
+    "tag",
+    7,
+    ["arr", ["idx", "final", 0], ["idx", "final", 1], ["idx", "final", 2], ["idx", "final", 3]],
+    ["arr",
+        ["idx", "fs", 16], ["idx", "fs", 17], ["idx", "fs", 18], ["idx", "fs", 19],
+        ["idx", "fs", 20], ["idx", "fs", 21], ["idx", "fs", 22], ["idx", "fs", 23],
+        ["idx", "fs", 24], ["idx", "fs", 25], ["idx", "fs", 26], ["idx", "fs", 27],
+        ["idx", "fs", 28], ["idx", "fs", 29], ["idx", "fs", 30], ["idx", "fs", 31],
+    ],
+    ["arr", ["idx", "final", 8], ["idx", "final", 9], ["idx", "final", 10], ["idx", "final", 11]],
+    ["arr",
+        ["idx", "fs", 48], ["idx", "fs", 49], ["idx", "fs", 50], ["idx", "fs", 51],
+        ["idx", "fs", 52], ["idx", "fs", 53], ["idx", "fs", 54], ["idx", "fs", 55],
+        ["idx", "fs", 56], ["idx", "fs", 57], ["idx", "fs", 58], ["idx", "fs", 59],
+        ["idx", "fs", 60], ["idx", "fs", 61], ["idx", "fs", 62], ["idx", "fs", 63],
+    ],
+    ["arr",
+        ["idx", "msg", 5], ["idx", "msg", 8], ["idx", "msg", 0], ["idx", "msg", 2],
+        ["idx", "msg", 6], ["idx", "msg", 11], ["idx", "msg", 1], ["idx", "msg", 4],
+        ["idx", "msg", 15], ["idx", "msg", 12], ["idx", "msg", 3], ["idx", "msg", 9],
+        ["idx", "msg", 10], ["idx", "msg", 7], ["idx", "msg", 13], ["idx", "msg", 14],
+    ],
+]
+multiplicity = ["-", "real"]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "B3lXor"
+input = [2, ["idx", "bytes", ["*", 2, "i"]], ["idx", "bytes", ["+", ["*", 2, "i"], 1]]]
+multiplicity = "real"
+iter = ["i", 0, 31]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "B3lXor"
+input = [3, ["idx", "hl", "i"]]
+multiplicity = "real"
+iter = ["i", 0, 7]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "B3lXor"
+input = [0, ["idx", "fs", "i"], ["idx", "fs", ["+", 32, "i"]], ["idx", "ob", "i"]]
+multiplicity = "real"
+iter = ["i", 0, 31]

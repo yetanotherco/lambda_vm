@@ -1,27 +1,7 @@
-# Description of the proof system
+# Proof system
 
-The proof system is the component responsible for generating the certificate of computational integrity and determines the efficiency and key properties of the virtual machine and proof. Among them, we want:
-1. Aim at least for 100 bits of provable security.
-2. Have a transparent setup.
-3. Ensure that the proof system is post-quantum secure.
-4. Have as few cryptographic primitives and assumptions as possible.
-5. Have short proofs.
+The prover commits the execution tables in groups with WHIR over BLAKE3. After the commitments and their out-of-domain answers enter the transcript, the prover and verifier derive common challenges. Each group proves its AIR constraints and LogUp contributions and opens the committed columns. The verifier checks the total contribution against the indexed bytes of public output. [Default format](../../prover/src/block_whir/format.rs#L712) · [Block protocol](../../crypto/stark/src/multilinear_block.rs#L1) · [Public output check](../../prover/src/block_whir/verifier.rs#L547)
 
-This section will cover the basic cryptographic primitives needed for the proof system and a description of the whole proof system and arguments used. Core concepts are:
+The default compression profile has two recursion levels. The first verifies the base block. The second verifies the first proof. The host derives the verifier programs from the trusted guest ELF and the statement, checks their instruction columns, and verifies the final proof. [Recursion specification](../../spec/recursion_levels.typ) · [Level derivation](../../prover/src/lfm/levels.rs#L119) · [File verification](../../prover/src/lfm/levels.rs#L2775)
 
-> **Note:** the chapters below are a work in progress.
-
-1. Finite field
-2. Polynomials
-3. Extension field
-4. Hash function
-5. Fast-Fourier transform
-6. Reed-Solomon codes
-7. Constraint
-8. Algebraic intermediate representation
-9. Interactive oracle proof
-10. Fast Reed-Solomon Interactive Oracle Proof of Proximity (FRI)
-11. Provable security and conjectured security
-12. Lookup argument
-
-The flow of the proof system is described in the following section. 
+The production target is 128 bits. The weakest round has 129.06 bits under the stated proximity bound. Summing the errors in the default published block proof gives about 123 bits. [Security assumptions and estimates](security.md) · [Production parameters](../../prover/src/security_posture.rs#L7)

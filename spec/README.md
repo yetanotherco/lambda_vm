@@ -1,19 +1,36 @@
-# Lambda VM Specification
+# Lambda VM specification
 
-Formal specification of the Lambda VM. Covers the per-chip AIR constraints (CPU, decode, bitwise, branch, LT, shift, MUL, DVRM, MEMW, LOAD, page, register, halt, commit, keccak), the memory argument, and the LogUp lookup framework that links the tables.
+The [book index](book.typ) lists the proof system, VM tables, constraint templates and accelerator chapters. Start with the [block statement](statement.typ) and [proof structure](block_proof.typ). The [WHIR chapter](whir.typ) covers openings and the [security chapter](security.typ) gives the parameters. [COPY_W](copy_w.typ) binds the public output, and the [ECALL chapter](about_ecalls.typ) lists the guest accelerators.
 
-The specification is written in [Typst](https://typst.app/) and rendered as either a PDF or a browsable HTML wiki using [shiroa](https://myriad-dreamin.github.io/shiroa/).
+The recursion part follows a block from its execution proof to the file checked by the host.
 
-## Rendering it locally
+- [LFM instructions and write-once memory](lfm.typ)
+- [Lean BLAKE3 tables](lean_blake3.typ)
+- [WHIR verification inside LFM](recursive_verifier.typ)
+- [Recursion levels and range proofs](recursion_levels.typ)
 
-1. [Install Typst](https://github.com/typst/typst?tab=readme-ov-file#installation).
-2. [Install shiroa](https://myriad-dreamin.github.io/shiroa/guide/installation.html).
-3. From this directory, run:
+The [word-memory argument](memory.typ) supersedes the byte-memory design of MEMW, LOAD and STORE. The [page tables](page_w.typ) initialize aligned eight-byte RAM words. The [CPU memory tables](word_cpu.typ) prove loads and stores, [MEMW_W](memw_w.typ) handles accelerator requests, and [REGISTER and MEMW_R](register.typ) handle register boundaries and residual accesses.
 
-   ```sh
-   shiroa serve
-   ```
+## Render the book
 
-   shiroa will host the HTML wiki locally and live-reload as you edit the `.typ` source files.
+From `spec/`, render the complete PDF with [Typst](https://typst.app/).
 
-To produce a PDF instead, see the shiroa documentation for the `build` command.
+```sh
+typst compile ebook.typ
+```
+
+For the HTML book, [install shiroa](https://myriad-dreamin.github.io/shiroa/guide/installation.html) and run `./build_shiroa.sh` on Linux. The script queries the PDF chapter metadata before rendering the site. For a live preview from this directory, run the same query and start the server.
+
+```sh
+typst query ebook.typ '<interaction_count>' --field value > interaction_count.json
+shiroa serve
+```
+
+## Check the table descriptions
+
+The [execution tables](src/) and [recursion tables](src/lfm/) use separate lookup signatures. From the repository root, run both checks with Python 3.12 or later.
+
+```sh
+python3 spec/tooling/chip.py spec/src/config.toml spec/src/signatures.toml spec/src/*.toml
+python3 spec/tooling/chip.py spec/src/config.toml spec/src/lfm/signatures.toml spec/src/lfm/*.toml
+```

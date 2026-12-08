@@ -1,31 +1,10 @@
 # Summary
 
-## Introduction
-
-- [Overview of VM flow](./general_flow.md)
-- [Proof System](./cryptography/proof_system.md)
-    - [Finite fields](./cryptography/finite_field.md)
-    - [Polynomials](./cryptography/polynomials.md)
-    - [Extension field](./cryptography/extension_field.md)
-    - [Hash function](./cryptography/hash_function.md)
-    - [Fast-Fourier transform](./cryptography/fast_fourier_transform.md)
-    - [Reed-Solomon codes](./cryptography/reed_solomon_codes.md)
-    - [Constraint](./cryptography/constraint.md)
-    - [Algebraic intermediate representation](./cryptography/air.md)
-    - [Interactive oracle proof](./cryptography/iop.md)
-    - [Fast Reed-Solomon Interactive Oracle Proof of Proximity (FRI)](./cryptography/fri.md)
-    - [Provable security and conjectured security](./cryptography/security.md)
-    - [Lookup argument](./cryptography/lookup.md)
-- [Virtual machine](./virtual_machine/introduction.md)
-
-## Getting started
-
 - [Getting started](getting_started.md)
-
-## Roadmap
-
-- [Roadmap](./roadmap.md)
-
-## Other resources
-
-- [Recommended reading resources](./other_resources.md)
+- [Virtual machine](virtual_machine/introduction.md)
+- [From guest program to proof](general_flow.md)
+- [Proof system](cryptography/proof_system.md)
+  - [Lookup argument](cryptography/lookup.md)
+  - [Production proof security](cryptography/security.md)
+- [Roadmap](roadmap.md)
+- [Reading resources](other_resources.md)

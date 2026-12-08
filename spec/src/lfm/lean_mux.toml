@@ -1,0 +1,96 @@
+# prover/src/lfm/chips.rs:412–484; prover/src/lfm/layout.rs:59–69
+name = "LEAN_MUX"
+
+[[variables.input]]
+name = "bit_addr"
+type = "BaseField"
+desc = "bit address"
+precomputed = true
+
+[[variables.input]]
+name = "l_addr"
+type = "BaseField"
+desc = "l address"
+precomputed = true
+
+[[variables.input]]
+name = "r_addr"
+type = "BaseField"
+desc = "r address"
+precomputed = true
+
+[[variables.input]]
+name = "left_addr"
+type = "BaseField"
+desc = "left address"
+precomputed = true
+
+[[variables.input]]
+name = "left_mult"
+type = "BaseField"
+desc = "left output read count"
+precomputed = true
+
+[[variables.input]]
+name = "real"
+type = "Bit"
+desc = "One on instruction rows"
+precomputed = true
+
+[[variables.input]]
+name = "bit"
+type = "Bit"
+desc = "Selection bit"
+
+[[variables.input]]
+name = "l"
+type = ["BaseField", 4]
+desc = "l word"
+
+[[variables.input]]
+name = "r"
+type = ["BaseField", 4]
+desc = "r word"
+
+[[variables.output]]
+name = "left"
+type = ["BaseField", 4]
+desc = "left word"
+
+[[constraint_groups]]
+name = "row"
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = ["bit_addr", ["arr", "bit", 0, 0, 0]]
+multiplicity = ["-", "real"]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = ["l_addr", "l"]
+multiplicity = ["-", "real"]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = ["r_addr", "r"]
+multiplicity = ["-", "real"]
+
+[[constraints.row]]
+kind = "arith"
+constraint = "The selection bit is boolean"
+poly = ["*", "bit", ["-", 1, "bit"]]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = ["left_addr", "left"]
+multiplicity = "left_mult"
+
+[[constraints.row]]
+kind = "arith"
+constraint = "Select a lane"
+poly = ["-", ["idx", "left", "j"], ["+", ["idx", "l", "j"], ["*", "bit", ["-", ["idx", "r", "j"], ["idx", "l", "j"]]]]]
+iter = ["j", 0, 3]

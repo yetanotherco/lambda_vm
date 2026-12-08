@@ -1,0 +1,40 @@
+# prover/src/lfm/chips.rs:804–821; prover/src/lfm/layout.rs:220–226
+name = "LFM_PUBLIC"
+
+[[variables.input]]
+name = "addr"
+type = "BaseField"
+desc = "Published cell address"
+precomputed = true
+
+[[variables.input]]
+name = "index"
+type = "BaseField"
+desc = "Public position"
+precomputed = true
+
+[[variables.input]]
+name = "real"
+type = "Bit"
+desc = "One on instruction rows"
+precomputed = true
+
+[[variables.input]]
+name = "v"
+type = ["BaseField", 4]
+desc = "Word lanes"
+
+[[constraint_groups]]
+name = "row"
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = ["addr", "v"]
+multiplicity = ["-", "real"]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmPublic"
+input = ["index", "v"]
+multiplicity = "real"
