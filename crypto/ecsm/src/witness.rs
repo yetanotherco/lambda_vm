@@ -98,6 +98,10 @@ fn limbs(a: &[i64; 64]) -> usize {
 /// gains `scale · Σ_{j=0}^{i} a[j]·b[i-j]`.
 pub(crate) fn mul_acc(acc: &mut [i64; 64], a: &[i64; 64], b: &[i64; 64], scale: i64) {
     let (la, lb) = (limbs(a), limbs(b));
+    debug_assert!(
+        la == 0 || lb == 0 || la + lb - 1 <= 64,
+        "limb product does not fit: {la} × {lb} limbs"
+    );
     for j in 0..la {
         let aj = scale * a[j];
         let n = lb.min(64 - j);
