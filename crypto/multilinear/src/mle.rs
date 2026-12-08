@@ -385,6 +385,16 @@ pub struct PointWeights<E: IsField> {
     eq_low: Vec<FieldElement<E>>,
 }
 
+/// A sparse fold of one table. Cells can arrive in any order. Accumulate
+/// the low row weights within a block, then apply its high weight once per
+/// touched column.
+pub struct SparseFold<E: IsField> {
+    block: usize,
+    acc: Vec<FieldElement<E>>,
+    live: Vec<usize>,
+    on: Vec<bool>,
+}
+
 impl<E: IsField> PointWeights<E> {
     /// The weights of a `2^point.len()`-row table at `point`, `point[0]`
     /// against the row index's most significant bit.
@@ -413,6 +423,75 @@ impl<E: IsField> PointWeights<E> {
         match self.eq_high.get(j >> self.low) {
             Some(high) => high * &self.eq_low[j & ((1 << self.low) - 1)],
             None => FieldElement::zero(),
+        }
+    }
+
+    /// Starts a sparse fold for this table and `width` columns.
+    pub fn sparse(&self, width: usize) -> SparseFold<E> {
+        SparseFold {
+            block: 0,
+            acc: vec![FieldElement::zero(); width],
+            live: Vec::new(),
+            on: vec![false; width],
+        }
+    }
+
+    /// Adds `value · weight(row)` to column `col` of the fold. A block
+    /// change writes the preceding block into `sums`. Use the same weights
+    /// and sums throughout the fold, and flush after the last cell.
+    #[inline]
+    pub fn sparse_add<F: IsSubFieldOf<E>>(
+        &self,
+        fold: &mut SparseFold<E>,
+        row: usize,
+        col: usize,
+        value: &FieldElement<F>,
+        sums: &mut [FieldElement<E>],
+    ) -> Result<(), Error> {
+        let block = row >> self.low;
+        if block >= self.eq_high.len() {
+            return Err(Error::VariableCountMismatch {
+                expected: self.rows(),
+                got: row.saturating_add(1),
+            });
+        }
+        let width = fold.acc.len();
+        if width != sums.len() {
+            return Err(Error::VariableCountMismatch {
+                expected: sums.len(),
+                got: width,
+            });
+        }
+        if col >= width {
+            return Err(Error::VariableCountMismatch {
+                expected: width,
+                got: col.saturating_add(1),
+            });
+        }
+        if block != fold.block {
+            self.sparse_flush(fold, sums);
+            fold.block = block;
+        }
+        if !fold.on[col] {
+            fold.on[col] = true;
+            fold.live.push(col);
+        }
+        let low = &self.eq_low[row & ((1 << self.low) - 1)];
+        if *value == FieldElement::one() {
+            fold.acc[col] += low.clone();
+        } else {
+            fold.acc[col] += value.clone() * low;
+        }
+        Ok(())
+    }
+
+    /// Adds the pending block to `sums`, of the width passed to [`Self::sparse`].
+    pub fn sparse_flush(&self, fold: &mut SparseFold<E>, sums: &mut [FieldElement<E>]) {
+        let high = &self.eq_high[fold.block];
+        for col in fold.live.drain(..) {
+            sums[col] += high * &fold.acc[col];
+            fold.acc[col] = FieldElement::zero();
+            fold.on[col] = false;
         }
     }
 
@@ -635,6 +714,56 @@ mod tests {
                 "a width other than the sums'"
             );
             assert_eq!(sums, before, "a refused fold adds nothing");
+        }
+    }
+
+    #[test]
+    fn sparse_cells_in_shuffled_order_match_their_weighted_sums() {
+        use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext;
+        type EE = FieldElement<Ext>;
+        let mut state = 0xa155_6f4d_8212_73b9u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let width = 5;
+        for num_vars in 0..=15 {
+            let rows = 1usize << num_vars;
+            let point: Vec<EE> = (0..num_vars)
+                .map(|_| EE::new([FE::from(next()), FE::from(next()), FE::from(next())]))
+                .collect();
+            let weights = PointWeights::new(&point);
+            let mut cells: Vec<_> = (0..1024)
+                .map(|_| {
+                    let row = next() as usize % rows;
+                    let col = next() as usize % width;
+                    let value = FE::from(next() % 4);
+                    (row, col, value)
+                })
+                .collect();
+            for i in (1..cells.len()).rev() {
+                cells.swap(i, next() as usize % (i + 1));
+            }
+            let mut fold = weights.sparse(width);
+            let mut sums = vec![EE::zero(); width];
+            let mut expected = sums.clone();
+            for (row, col, value) in cells {
+                expected[col] += value * &weights.weight(row);
+                weights
+                    .sparse_add(&mut fold, row, col, &value, &mut sums)
+                    .unwrap();
+            }
+            assert!(
+                weights
+                    .sparse_add(&mut fold, rows, 0, &FE::one(), &mut sums)
+                    .is_err()
+            );
+            weights.sparse_flush(&mut fold, &mut sums);
+            assert_eq!(sums, expected, "2^{num_vars} rows");
+            weights.sparse_flush(&mut fold, &mut sums);
+            assert_eq!(sums, expected, "an empty flush adds nothing");
         }
     }
 
