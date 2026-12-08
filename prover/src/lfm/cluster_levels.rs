@@ -1193,12 +1193,17 @@ fn prove_range_wrap(
                 .collect();
             let mut file = range_compression_header(compression, map);
             let header_and_map = file.len();
-            let points = match DEFERRED_POINTS.lock().unwrap().take() {
-                Some(handle) => handle
+            // The leaves' sets, computed beside the wrap, in place of their
+            // placeholders (the levels' sets after them stay).
+            if let Some(handle) = DEFERRED_POINTS.lock().unwrap().take() {
+                let leaves = handle
                     .join()
-                    .map_err(|_| "the leaf points thread panicked".to_string())??,
-                _ => points,
-            };
+                    .map_err(|_| "the leaf points thread panicked".to_string())??;
+                if leaves.len() > points.len() {
+                    return Err("more leaf point sets than the wrap counted".into());
+                }
+                points.splice(..leaves.len(), leaves);
+            }
             clock.mark("leaf-points-joined");
             put_group_point_sets(&mut file, &points)?;
             let point_bytes = file.len() - header_and_map;

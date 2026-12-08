@@ -158,6 +158,12 @@ pub(crate) fn coordinator_append(
     // EXTRA before SEQUENCE, as the finish takes them.
     let extra = EXTRA.lock().unwrap();
     let mut seq = SEQUENCE.lock().unwrap();
+    if own_len < seq.1 {
+        eprintln!(
+            "POC RND HANDOVER: coordinator's own list shrank from {} to {own_len}",
+            seq.1
+        );
+    }
     if own_len > seq.1 {
         let own = own_from(seq.1);
         seq.0.extend(own);
@@ -189,6 +195,11 @@ pub(crate) fn coordinator_sequence(own: &[KeccakOperation]) -> Option<Vec<Keccak
         .unwrap();
     let mut seq = SEQUENCE.lock().unwrap();
     let from = seq.1;
+    eprintln!(
+        "POC RND HANDOVER: coordinator's finish: own list {} (walk appended {from}), sequence so far {}",
+        own.len(),
+        seq.0.len()
+    );
     seq.0.extend_from_slice(&own[from.min(own.len())..]);
     seq.1 = own.len();
     let from = seq.2;
