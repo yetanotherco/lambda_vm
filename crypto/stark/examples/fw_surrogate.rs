@@ -20,6 +20,8 @@ use math::field::{
 };
 use multilinear::{
     whir::Domain,
+    whir_chain::{ChainProof, RoundOpenings},
+    whir_round::poc_query_log,
     whir_chain::{
         ArgueFormat, ChainConfig, FinalPoly, GrindBits, GroupFold, NonceLayout, Round0Trees,
         StackVars, WhirFolds,
@@ -150,7 +152,7 @@ fn config(lb: usize) -> ChainConfig {
         144,
         GrindBits::query_only(18),
     );
-    cfg.format.stack = StackVars::new(27).unwrap();
+    cfg.format.stack = StackVars::new(if lb == 3 { 27 } else { 26 }).unwrap();
     cfg.format.nonces = NonceLayout::Spent;
     cfg.format.argue = ArgueFormat::batched(30);
     cfg.format.group = GroupFold::Indexed;
@@ -158,6 +160,127 @@ fn config(lb: usize) -> ChainConfig {
     cfg.format.round0 = Round0Trees::One;
     cfg.format.final_poly = FinalPoly::vars(9).unwrap();
     cfg.with_whir_rounds(2, 144, 27).unwrap()
+}
+
+/// Siblings a deduplicated frontier carries for `positions` in a tree of
+/// `leaves` leaves: at every level, the siblings of the needed nodes that are
+/// not themselves needed.
+fn frontier(leaves: usize, positions: &[usize]) -> usize {
+    let mut level: Vec<usize> = positions.to_vec();
+    level.sort_unstable();
+    level.dedup();
+    let mut size = leaves;
+    let mut count = 0;
+    while size > 1 {
+        for &i in &level {
+            if level.binary_search(&(i ^ 1)).is_err() {
+                count += 1;
+            }
+        }
+        level = level.iter().map(|i| i >> 1).collect();
+        level.dedup();
+        size >>= 1;
+    }
+    count
+}
+
+/// Worst-case frontier for `q` distinct leaves in a depth-`h` tree.
+fn frontier_max(h: usize, q: usize) -> usize {
+    let c = (usize::BITS - (q.max(1) - 1).leading_zeros()) as usize;
+    let c = c.min(h);
+    q * (h - c) + (1usize << c) - q
+}
+
+fn ledger(proof: &ChainProof<Fp, Ext>, log: &[(usize, Vec<usize>)]) -> usize {
+    let (mut sum_b, mut root_b, mut ood_b, mut nonce_b, mut val_b, mut next_b, mut path_b) =
+        (0, 0, 0, 0, 0, 0, 0);
+    for (r, round) in proof.rounds.iter().enumerate() {
+        let s: usize = round.sumcheck.iter().map(|p| p.evaluations.len()).sum();
+        sum_b += s * 24;
+        root_b += round.next_root.map_or(0, |_| 32);
+        ood_b += round.ood_value.as_ref().map_or(0, |_| 24);
+        nonce_b += 8 * [round.nonces.folding, round.nonces.ood, round.nonces.query]
+            .iter()
+            .filter(|&&x| x != 0)
+            .count();
+        let (cur_vals, cur_elem, cur_paths, next_vals, nq) = match &round.openings {
+            RoundOpenings::Base(p) => (
+                p.current.iter().map(|c| c.values.len()).sum::<usize>(),
+                8,
+                p.current
+                    .iter()
+                    .map(|c| c.proof.merkle_path.len())
+                    .sum::<usize>()
+                    + p.next.iter().map(|c| c.proof.merkle_path.len()).sum::<usize>(),
+                p.next.iter().map(|c| c.values.len()).sum::<usize>(),
+                p.current.len(),
+            ),
+            RoundOpenings::Extension(p) => (
+                p.current.iter().map(|c| c.values.len()).sum::<usize>(),
+                24,
+                p.current
+                    .iter()
+                    .map(|c| c.proof.merkle_path.len())
+                    .sum::<usize>()
+                    + p.next.iter().map(|c| c.proof.merkle_path.len()).sum::<usize>(),
+                p.next.iter().map(|c| c.values.len()).sum::<usize>(),
+                p.current.len(),
+            ),
+            RoundOpenings::BaseJoint(p) => (
+                p.current.iter().map(|c| c.values.len()).sum::<usize>(),
+                8,
+                p.current
+                    .iter()
+                    .map(|c| c.proof.merkle_path.len())
+                    .sum::<usize>()
+                    + p.next.iter().map(|c| c.proof.merkle_path.len()).sum::<usize>(),
+                p.next.iter().map(|c| c.values.len()).sum::<usize>(),
+                p.current.len(),
+            ),
+            RoundOpenings::BaseGrouped(_) => panic!("grouped round 0 not used here"),
+        };
+        val_b += cur_vals * cur_elem;
+        next_b += next_vals * 24;
+        path_b += cur_paths * 32;
+        println!(
+            "round {r}: sumcheck evals {s}, root {}, ood {}, queries {nq}, opened values {cur_vals} x {cur_elem} B, next values {next_vals}, path nodes {cur_paths}",
+            round.next_root.is_some(),
+            round.ood_value.is_some()
+        );
+    }
+    let mut fr_actual = 0;
+    let mut fr_max = 0;
+    for (t, (bound, pos)) in log.iter().enumerate() {
+        let h = bound.trailing_zeros() as usize;
+        let mut d = pos.clone();
+        d.sort_unstable();
+        d.dedup();
+        let a = frontier(*bound, pos);
+        let m = frontier_max(h, pos.len());
+        println!(
+            "tree {t}: depth {h}, queries {} ({} distinct), frontier {a} (max {m})",
+            pos.len(),
+            d.len()
+        );
+        fr_actual += a;
+        fr_max += m;
+    }
+    let other = sum_b + root_b + ood_b + nonce_b + next_b + 24;
+    println!(
+        "BYTES sumcheck {sum_b} roots {root_b} ood {ood_b} nonces {nonce_b} final_poly+final {} values {val_b} paths_naive {path_b}",
+        next_b + 24
+    );
+    println!(
+        "BYTES naive_total {} | frontier_actual {} ({} nodes) -> dedup_total {} | frontier_max {} ({} nodes) -> fixed_total {}",
+        other + val_b + path_b,
+        fr_actual * 32,
+        fr_actual,
+        other + val_b + fr_actual * 32,
+        fr_max * 32,
+        fr_max,
+        other + val_b + fr_max * 32
+    );
+    other + val_b + fr_max * 32
 }
 
 fn stats(label: &str, mut v: Vec<f64>) {
@@ -285,8 +408,21 @@ fn main() {
             None,
         )
     };
+    poc_query_log::enable(true);
     verify().expect("verifies");
+    poc_query_log::enable(false);
     println!("VERIFY ok");
+    let log = poc_query_log::take();
+    let mut fixed = 0;
+    for chain in &proved.0.columns[0].polys {
+        fixed += ledger(chain, &log);
+    }
+    let roots = proved.0.roots.len() * 32;
+    let ood = proved.4.len() * 24;
+    println!(
+        "BYTES FIXED opening {fixed} + argue(bincode) {argue_bytes} + roots {roots} + commit_ood {ood} = {}",
+        fixed + argue_bytes + roots + ood
+    );
     // Negative: a flipped commit-time answer is refused.
     {
         let mut ood = proved.4.clone();
