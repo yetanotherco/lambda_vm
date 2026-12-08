@@ -53,6 +53,8 @@ pub mod per_table_aggregator;
 #[cfg(feature = "parallel")]
 pub(crate) mod pieces;
 #[cfg(all(test, feature = "parallel"))]
+mod pieces_oracle_tests;
+#[cfg(all(test, feature = "parallel"))]
 mod pieces_tests;
 /// Where level 1's streamed execution ran (a report).
 #[cfg(feature = "parallel")]
