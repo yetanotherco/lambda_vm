@@ -1896,14 +1896,18 @@ impl BuiltJoin {
         };
         // The points (and the check of each leaf's digest against the join's
         // words) beside the wrap: the file's encoding joins them.
-        let children = self.children;
-        let leaves = children.len();
-        let words = proof.public_words.clone();
-        *DEFERRED_POINTS.lock().unwrap() = Some(std::thread::spawn(move || {
-            leaf_points(&children, claims, &words)
-        }));
-        // One (empty) set a leaf until then: the wrap counts them.
-        let points = vec![Vec::new(); leaves];
+        let points = if claims.is_empty() {
+            Vec::new()
+        } else {
+            let children = self.children;
+            let leaves = children.len();
+            let words = proof.public_words.clone();
+            *DEFERRED_POINTS.lock().unwrap() = Some(std::thread::spawn(move || {
+                leaf_points(&children, claims, &words)
+            }));
+            // One (empty) set a leaf until then: the wrap counts them.
+            vec![Vec::new(); leaves]
+        };
         if !self.leaves_checked_beside {
             clock.mark("join-leaves-checked");
         }
