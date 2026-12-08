@@ -907,6 +907,10 @@ fn cmd_verify_block_levels(
             file.verify_compression_ethrex(&elf, level, chain_config_hash)
         }
     };
+    #[cfg(feature = "diagnostics")]
+    if verify_stamps::floor_enabled() {
+        return measure_verification_floor(*blake3::hash(&bytes).as_bytes(), verify);
+    }
     let verdict = if time {
         let (verdict, stamps, census) = verify_stamps::record_with_census(verify);
         print_verify_steps(read, &stamps);
@@ -923,6 +927,54 @@ fn cmd_verify_block_levels(
     println!("Output: {}", hex(&file.statement.public_output));
     if time {
         println!("Verification time: {:.3}s", start.elapsed().as_secs_f64());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "diagnostics")]
+fn measure_verification_floor<T>(
+    file_digest: [u8; 32],
+    verify: impl Fn() -> Result<T, String>,
+) -> Result<(), String> {
+    use prover::lfm::verify_stamps;
+    use stark::multilinear_table::poc_floor::ColumnEvaluations;
+
+    let mut evaluations = ColumnEvaluations::default();
+    let mut expected_tables = None;
+    for run in 1..=6 {
+        // Alternate which path goes first to share any within-round warm-up.
+        for reuse in [run % 2 == 0, run % 2 != 0] {
+            let mut tables = 0;
+            let (verdict, stamps) = verify_stamps::record(|| {
+                if reuse {
+                    let (verdict, count) = evaluations.measure(file_digest, &verify);
+                    tables = count;
+                    verdict
+                } else {
+                    verify()
+                }
+            });
+            verdict?;
+            if reuse {
+                let expected = *expected_tables.get_or_insert(tables);
+                if tables == 0 || tables != expected {
+                    return Err("verification floor did not visit the expected tables".into());
+                }
+            }
+            let step_ms = |name: &str| {
+                stamps.iter().find(|stamp| stamp.step == name)
+                    .map(|stamp| stamp.secs * 1000.0)
+                    .ok_or_else(|| format!("verification floor is missing {name}"))
+            };
+            let decode = step_ms("floor decode")?;
+            let check = step_ms("floor check")?;
+            let arm = match (reuse, run) {
+                (false, _) => "today",
+                (true, 1) => "fill",
+                (true, _) => "reuse",
+            };
+            println!("VERIFY FLOOR {run} {arm} {decode:.6} {check:.6} {tables}");
+        }
     }
     Ok(())
 }

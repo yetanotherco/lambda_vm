@@ -4399,7 +4399,11 @@ pub(crate) fn verify_wlfm(
     proof: &WlfmProof,
     claimed: &[(u32, LfmWord)],
 ) -> Result<(), String> {
-    verify_wlfm_with(artifacts, proof, claimed, VerifierChecks::ALL)
+    let check = || verify_wlfm_with(artifacts, proof, claimed, VerifierChecks::ALL);
+    #[cfg(feature = "diagnostics")]
+    return stark::multilinear_table::poc_floor::last_check(check);
+    #[cfg(not(feature = "diagnostics"))]
+    check()
 }
 
 /// [`verify_wlfm`] with the prepared openings skipped or the batched argue's

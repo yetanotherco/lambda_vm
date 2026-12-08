@@ -3344,19 +3344,27 @@ fn verify_levels_with_points(
         #[cfg(test)]
         LastProof::Legacy(proof) => proof,
         LastProof::Tight(body) => {
+            #[cfg(feature = "diagnostics")]
+            let clock = verify_stamps::floor_clock();
             let shape = super::wire::TightShape::of(&build.artifacts)?;
             let (words, state) = super::whir_block::tight_public_words(plan, &digests);
             decoded = super::wire::decode_tight(body, &shape, words, state)?;
+            #[cfg(feature = "diagnostics")]
+            verify_stamps::floor_stamp("floor decode", clock);
             lap.stamp("decode final proof");
             &decoded
         }
     };
+    #[cfg(feature = "diagnostics")]
+    let clock = verify_stamps::floor_clock();
     verify_wlfm(&build.artifacts, last, &last.public_words).map_err(|e| {
         format!(
             "the last level does not verify (this verifier checks the last level's format: \
              {last_level}, level 1 bound by evaluation; a proof made in another is refused): {e}"
         )
     })?;
+    #[cfg(feature = "diagnostics")]
+    verify_stamps::floor_stamp("floor check", clock);
     lap.stamp("last proof");
     if !top_claims(plan, &last.public_words[..top]) {
         return Err("the last level does not claim this block".into());

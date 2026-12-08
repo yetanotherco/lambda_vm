@@ -46,6 +46,9 @@ use crate::multilinear_logup;
 use multilinear::selector::Selector;
 
 pub mod batched;
+#[cfg(feature = "diagnostics")]
+#[doc(hidden)]
+pub mod poc_floor;
 pub use batched::{
     ArguePlan, ArgueShape, BatchedArgue, BatchedMultiProof, Chunking, argue_plan,
     argue_plan_packed, chunking, multi_prove_batched, multi_verify_batched,
@@ -1806,7 +1809,11 @@ where
             claims: claims.len(),
         });
     }
-    let values = multilinear::mle::Mle::evaluate_all_on_host(unsettled, &reduced.point)?;
+    let evaluate = || Mle::evaluate_all_on_host(unsettled, &reduced.point);
+    #[cfg(feature = "diagnostics")]
+    let values = poc_floor::evaluate(&reduced.point, evaluate)?;
+    #[cfg(not(feature = "diagnostics"))]
+    let values = evaluate()?;
     if values.len() != claims.len() {
         return Err(MlError::PreprocessedClaimCount {
             columns: values.len(),

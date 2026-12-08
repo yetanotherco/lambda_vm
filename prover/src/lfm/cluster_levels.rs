@@ -1461,11 +1461,19 @@ fn check_range_compression(
                 if remaining.next().is_some() {
                     return Err("the range file has extra ordinary level points".into());
                 }
+                #[cfg(feature = "diagnostics")]
+                let clock = super::verify_stamps::floor_clock();
                 let (words, state) = tight_public_words(&plan, &digests);
                 let proof = decode_tight(wire, &TightShape::of(&artifacts)?, words, state)?;
+                #[cfg(feature = "diagnostics")]
+                super::verify_stamps::floor_stamp("floor decode", clock);
                 lap.stamp("range decode final proof");
+                #[cfg(feature = "diagnostics")]
+                let clock = super::verify_stamps::floor_clock();
                 verify_wlfm(&artifacts, &proof, &proof.public_words)
                     .map_err(|error| format!("the range wrap does not verify: {error}"))?;
+                #[cfg(feature = "diagnostics")]
+                super::verify_stamps::floor_stamp("floor check", clock);
                 lap.stamp("range check final proof");
                 if !top_claims(&plan, &proof.public_words[..plan.top_layout().total()]) {
                     return Err("the range wrap does not claim this block".into());

@@ -37,6 +37,25 @@ pub fn record<R>(f: impl FnOnce() -> R) -> (R, Vec<VerifyStamp>) {
     (out, stamps)
 }
 
+#[cfg(feature = "diagnostics")]
+#[doc(hidden)]
+pub fn floor_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("LAMBDA_VM_MEASURE_VERIFICATION_FLOOR").as_deref() == Ok("1"))
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn floor_clock() -> Option<Instant> {
+    floor_enabled().then(Instant::now)
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn floor_stamp(step: &str, clock: Option<Instant>) {
+    if let Some(clock) = clock {
+        stamp_part(step, clock.elapsed().as_secs_f64());
+    }
+}
+
 /// [`record`], with the census lines the steps left ([`census`]): what each
 /// level's program holds (rows by chip, addresses, constants, instructions
 /// by part), in order. A report only, as the stamps are.
