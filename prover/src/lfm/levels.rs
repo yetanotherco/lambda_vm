@@ -3778,13 +3778,8 @@ pub(crate) fn fold_in_pieces<'a>(
         )?;
         piece_at(k, &out.piece)?;
         let folder = out.folder.ok_or("the group's folder")?;
-        check_made(first, folder.made(), &seats[k]).map_err(|r| r.text())?;
         let made = folder.made().to_vec();
-        if folder.publishes() {
-            return Err(format!(
-                "not admissible (level 1 in pieces): group piece {k} publishes"
-            ));
-        }
+        let publishes = folder.publishes();
         #[allow(unused_mut)]
         let mut declared: Vec<u64> = out
             .outputs
@@ -3802,6 +3797,12 @@ pub(crate) fn fold_in_pieces<'a>(
         let checked = folder
             .finish(&out.piece.reads, &out.piece.outside, &declared, &[])
             .map_err(|r| r.text())?;
+        check_made(first, &made, &seats[k]).map_err(|r| r.text())?;
+        if publishes {
+            return Err(format!(
+                "not admissible (level 1 in pieces): group piece {k} publishes"
+            ));
+        }
         if checked.rows != pieces.rows[k] {
             return Err(format!(
                 "not admissible (level 1 in pieces): piece {k} has rows {:?} and the count \
