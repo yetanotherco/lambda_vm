@@ -1,52 +1,38 @@
-# ethproofs-client
+# lambda-ethproofs
 
-Proves one Ethereum block with lambda-vm and builds its [EthProofs](https://ethproofs.org) submissions.
-By default it sends nothing: it prints the three request bodies (`queued`, `proving`, `proved`) and keeps the
-full `proved` body on disk.
+Follow Ethereum mainnet heads, prove one block at a time with Lambda VM on one GPU, and verify each proof locally. Dry runs print the EthProofs request bodies with the proof summarized and save the full proved body as JSON.
 
-The prover runs as the `cli` binary, as a subprocess, so the proof and its time come from the same binary
-the benchmarks use. This crate has its own workspace: its HTTP client stays out of the prover's build.
+## Build
 
-## One block
+From the repository root, with the CUDA build environment configured:
 
 ```bash
-# Tools: the CLI (with --features cuda on a GPU box), the converter, the guest.
-cargo build --release -p cli --features cuda
-(cd tooling/ethrex-block-converter && cargo build --release)
-make compile-programs-rust            # executor/program_artifacts/rust/ethrex.elf
-
-cd tooling/ethproofs && cargo run --release -- prove-block \
-  --block 25368400 --cluster-id 1 \
-  --elf ../../executor/program_artifacts/rust/ethrex.elf \
-  --cli ../../target/release/cli \
-  --converter ../ethrex-block-converter/target/release/ethrex-block-converter \
-  --cache cache_mainnet_25368400.json \
-  --work-dir /tmp/ethproofs
+cargo build --release --locked -p cli --features cuda
+cargo build --release --locked --manifest-path tooling/ethproofs/Cargo.toml
+(cd tooling/gp2-input && cargo +nightly-2026-02-01 build --release --locked)
+make executor/program_artifacts/rust/ethrex_gp2.elf
 ```
 
-Steps: `queued` → witness (`--cache`, or `--rpc-url` + `--replay`, which runs
-`ethrex-replay cache block <n> --rpc-url <url> --cache-dir <work>/cache`) → converter (checks the witness is
-this block) → `proving` → `cli prove --compression C --time` → `cli execute --cycles` → `cli verify` (a
-refused proof is never posted) → `proved`.
+Put `ethrex-replay` on `PATH` or pass its binary path with `--replay`. The RPC endpoint needs to serve `debug_executionWitness`. Set `CUDA_VISIBLE_DEVICES` to select the GPU. The prover uses the first visible CUDA device.
 
-- `proving_time` is the CLI's `Proving time:` (the guest's execution, the base and the recursion levels).
-  Fetching and converting the witness are outside it, as the API defines.
-- `proving_cycles` comes from a second, untimed execution.
-- `verifier_id` is `lambda-vm:elf-blake3:<BLAKE3 of the ELF>:c<profile>`: what a verifier must trust.
-- `--compression` defaults to 4: about 266 KB on the median block and 294 KB on the large one, under
-  300 KiB.
-- `--block-modulus` defaults to 100: single-GPU clusters prove the blocks whose number is a multiple of 100.
+## Run
 
-## Submitting
+```bash
+tooling/ethproofs/target/release/lambda-ethproofs \
+  --rpc.http-url "$ETHPROOFS_RPC_URL" \
+  --guest executor/program_artifacts/rust/ethrex_gp2.elf \
+  --cli target/release/cli \
+  --converter tooling/gp2-input/target/release/gp2-input
+```
 
-Only with `--submit --base-url <https URL>` and the key in `ETHPROOFS_API_KEY` (never a flag, never a file
-in the tree). Plain http is refused except to localhost. Transport errors and 5xx are retried three times;
-409 (already proved) is reported, not an error.
+The client follows new heads via `--rpc.ws-url` when supplied and polls `eth_blockNumber` every second otherwise. It selects observed heights divisible by `--input.block-modulus` (default 100). If a block is already in the pipeline, the client logs and skips the next eligible head. `--block <N>` proves a single height regardless of the modulus. With `--block`, `--cache <path>` can supply a witness already on disk.
 
-`cluster-payload` prints the `POST /clusters` body for registering a cluster; registration itself (team,
-zkVM listing, key) goes through the EthProofs team.
+The pipeline announces `queued`, fetches the witness and converts it with `gp2-input`, announces `proving`, runs `cli prove --time`, counts cycles with `cli execute --cycles`, and runs `cli verify` before emitting `proved`. `--compression` takes profiles 1 through 4 and defaults to 4. `-t/--prove-timeout` bounds the proving subprocess in seconds and defaults to 600.
 
-## Tests
+Each invocation creates a run directory under `--work-dir` (default `ethproofs-work`). Each block's directory contains the input, proof, stage logs, and `proved_<N>.json` after verification. The payload's `proving_time` is the CLI's measured execution and proving time in milliseconds. The client also logs fetch, conversion, and verification times separately. The `verifier_id` identifies the guest ELF by its BLAKE3 digest and the compression profile.
 
-`cargo test` runs against a mock API on 127.0.0.1 and fake tools (shell scripts); nothing leaves the
-machine.
+## Submit
+
+Add `--ethproofs.submit --ethproofs.api-url <API_URL> --ethproofs.cluster-id <ID>` and set `ETHPROOFS_API_KEY` or use `--ethproofs.api-token <TOKEN>`. Dry runs use cluster ID 1 when omitted. `cluster-payload` prints the body for registering a cluster.
+
+`cargo test --manifest-path tooling/ethproofs/Cargo.toml` exercises the submission flow against a local mock server with fake proving tools.

@@ -2,10 +2,12 @@
 //! local verification, proved. The prover runs as the `cli` binary, so the
 //! proof and its time are those of the binary we benchmark.
 
-use std::io::Write;
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Instant;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use wait_timeout::ChildExt;
 
 use serde_json::Value;
 
@@ -18,7 +20,7 @@ use crate::payload::{BlockRef, Proved, Stage, verifier_id};
 pub struct Tools {
     /// The lambda-vm `cli` binary (`prove`, `execute`, `verify`).
     pub cli: PathBuf,
-    /// `tooling/ethrex-block-converter`'s binary: cache JSON to guest input.
+    /// `gp2-input`: cache JSON to guest input.
     pub converter: PathBuf,
     /// `ethrex-replay` (only for [`Witness::Rpc`]).
     pub replay: Option<PathBuf>,
@@ -46,8 +48,8 @@ pub struct BlockJob {
     pub work_dir: PathBuf,
     /// `cli prove --compression` (1 to 4).
     pub compression: u8,
-    /// Run `cli verify` on the file before posting it (default on).
-    pub verify: bool,
+    /// Wall-clock deadline for the proving subprocess.
+    pub prove_timeout: Duration,
 }
 
 /// What happened, for the log and the caller.
@@ -61,7 +63,7 @@ pub struct BlockReport {
     /// Wall time of the `cli prove` process (reads, posture, write included).
     pub prove_wall_ms: u64,
     pub cycles: Option<u64>,
-    pub verify_ms: Option<u64>,
+    pub verify_ms: u64,
     pub proof_bytes: usize,
     pub verifier_id: String,
     pub proof_path: PathBuf,
@@ -77,30 +79,58 @@ struct Ran {
 /// Runs `program args`, writes its stdout and stderr to `log`, and refuses a
 /// non-zero exit.
 fn run(program: &Path, args: &[&std::ffi::OsStr], log: &Path) -> Result<Ran, String> {
+    run_command(Command::new(program).args(args), log, None, None)
+}
+
+fn run_command(
+    command: &mut Command,
+    log: &Path,
+    timeout: Option<Duration>,
+    redact: Option<&str>,
+) -> Result<Ran, String> {
+    let program = Path::new(command.get_program()).display().to_string();
+    // Files let the child emit output even while the parent waits on its deadline.
+    let output_file = || tempfile::tempfile().map_err(|e| format!("cannot open tool log: {e}"));
+    let (mut stdout, mut stderr) = (output_file()?, output_file()?);
+    let redirect = |file: &std::fs::File| {
+        file.try_clone().map(Stdio::from).map_err(|e| format!("cannot redirect tool output: {e}"))
+    };
     let start = Instant::now();
-    let output = Command::new(program)
-        .args(args)
-        .output()
-        .map_err(|e| format!("cannot run {}: {e}", program.display()))?;
-    let ms = start.elapsed().as_millis() as u64;
-    let mut text = Vec::new();
-    text.extend_from_slice(b"== stdout\n");
-    text.extend_from_slice(&output.stdout);
-    text.extend_from_slice(b"\n== stderr\n");
-    text.extend_from_slice(&output.stderr);
-    std::fs::write(log, &text).map_err(|e| format!("cannot write {}: {e}", log.display()))?;
-    if !output.status.success() {
-        return Err(format!(
-            "{} failed ({}); see {}",
-            program.display(),
-            output.status,
-            log.display()
-        ));
+    let mut child = command
+        .stdout(redirect(&stdout)?)
+        .stderr(redirect(&stderr)?)
+        .spawn()
+        .map_err(|e| format!("cannot run {program}: {e}"))?;
+    let status = match timeout {
+        Some(duration) => child.wait_timeout(duration),
+        None => child.wait().map(Some),
+    };
+    if !matches!(status, Ok(Some(_))) {
+        // Reap before the follower can admit another GPU job.
+        let _ = child.kill();
+        child.wait().map_err(|e| format!("cannot reap {program}: {e}"))?;
     }
-    Ok(Ran {
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        ms,
-    })
+    let ms = start.elapsed().as_millis() as u64;
+    let read = |file: &mut std::fs::File| -> Result<String, String> {
+        let mut bytes = Vec::new();
+        file.rewind().and_then(|()| file.read_to_end(&mut bytes))
+            .map_err(|e| format!("cannot read {program} output: {e}"))?;
+        let text = String::from_utf8_lossy(&bytes);
+        Ok(match redact {
+            Some(url) => text.replace(url, "[redacted RPC URL]"),
+            None => text.into_owned(),
+        })
+    };
+    let stdout = read(&mut stdout)?;
+    let stderr = read(&mut stderr)?;
+    std::fs::write(log, format!("== stdout\n{stdout}\n== stderr\n{stderr}"))
+        .map_err(|e| format!("cannot write {}: {e}", log.display()))?;
+    match status {
+        Ok(Some(status)) if status.success() => Ok(Ran { stdout, ms }),
+        Ok(Some(status)) => Err(format!("{program} failed ({status}); see {}", log.display())),
+        Ok(None) => Err(format!("{program} exceeded the prove timeout; see {}", log.display())),
+        Err(e) => Err(format!("cannot wait for {program}: {e}")),
+    }
 }
 
 fn post(
@@ -117,8 +147,8 @@ fn post(
 }
 
 /// Proves `job`'s block and posts its three stages to `sink`. Nothing is
-/// posted as proved unless the proof was produced, measured and (with
-/// `job.verify`) accepted by `cli verify`.
+/// posted as proved unless the proof was produced, measured and accepted by
+/// `cli verify`.
 pub fn run_block(
     job: &BlockJob,
     tools: &Tools,
@@ -158,9 +188,8 @@ pub fn run_block(
             std::fs::create_dir_all(&dir)
                 .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
             let number = n.to_string();
-            let ran = run(
-                replay,
-                &[
+            let ran = run_command(
+                Command::new(replay).args([
                     "cache".as_ref(),
                     "block".as_ref(),
                     number.as_ref(),
@@ -168,8 +197,10 @@ pub fn run_block(
                     url.as_ref(),
                     "--cache-dir".as_ref(),
                     dir.as_os_str(),
-                ],
+                ] as [&std::ffi::OsStr; 7]),
                 &at(format!("fetch_{n}.log")),
+                None,
+                Some(url),
             )?;
             let cache = dir.join(format!("cache_{network}_{n}.json"));
             if !cache.is_file() {
@@ -212,9 +243,8 @@ pub fn run_block(
     // The proof, timed by the CLI's own clock.
     let proof_path = at(format!("proof_{n}.bin"));
     let compression = job.compression.to_string();
-    let ran = run(
-        &tools.cli,
-        &[
+    let ran = run_command(
+        Command::new(&tools.cli).env("LAMBDA_VM_CARDS", "0").args([
             "prove".as_ref(),
             job.elf.as_os_str(),
             "--input".as_ref(),
@@ -224,8 +254,10 @@ pub fn run_block(
             "--compression".as_ref(),
             compression.as_ref(),
             "--time".as_ref(),
-        ],
+        ] as [&std::ffi::OsStr; 9]),
         &at(format!("prove_{n}.log")),
+        Some(job.prove_timeout),
+        None,
     )?;
     let proving_time_ms = parse::proving_time_ms(&ran.stdout)
         .ok_or("`cli prove --time` printed no proving time; see the prove log")?;
@@ -248,22 +280,17 @@ pub fn run_block(
     let cycles = parse::cycles(&ran.stdout);
 
     // Never post a proof our own verifier refuses.
-    let verify_ms = if job.verify {
-        let ran = run(
-            &tools.cli,
-            &[
-                "verify".as_ref(),
-                proof_path.as_os_str(),
-                job.elf.as_os_str(),
-                "--compression".as_ref(),
-                compression.as_ref(),
-            ],
-            &at(format!("verify_{n}.log")),
-        )?;
-        Some(ran.ms)
-    } else {
-        None
-    };
+    let verify_ms = run(
+        &tools.cli,
+        &[
+            "verify".as_ref(),
+            proof_path.as_os_str(),
+            job.elf.as_os_str(),
+            "--compression".as_ref(),
+            compression.as_ref(),
+        ],
+        &at(format!("verify_{n}.log")),
+    )?.ms;
 
     let verifier_id = verifier_id(&elf, job.compression);
     let proved = Proved::new(block, proving_time_ms, cycles, &proof, verifier_id.clone())?;
@@ -274,10 +301,9 @@ pub fn run_block(
     let _ = writeln!(
         log,
         "ETHPROOFS BLOCK {n}: proving_time {proving_time_ms} ms (cli wall {prove_wall_ms} ms) · \
-         cycles {} · proof {} B · fetch {fetch_ms} ms · convert {convert_ms} ms · verify {} · {}",
+         cycles {} · proof {} B · fetch {fetch_ms} ms · convert {convert_ms} ms · verify {verify_ms} ms · {}",
         cycles.map_or("n/a".into(), |c| c.to_string()),
         proof.len(),
-        verify_ms.map_or("skipped".into(), |ms| format!("{ms} ms")),
         printable(&proved_body),
     );
 

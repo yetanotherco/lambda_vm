@@ -80,19 +80,14 @@ impl std::fmt::Debug for Http {
 /// True when the URL may carry the key: https anywhere, plain http only to
 /// this machine (a local mock server).
 pub fn url_may_carry_key(url: &str) -> bool {
-    if url.starts_with("https://") {
-        return true;
-    }
-    let Some(rest) = url.strip_prefix("http://") else {
+    let Ok(url) = url::Url::parse(url) else {
         return false;
     };
-    let host = rest.split(['/', '?']).next().unwrap_or("");
-    let host = if host.starts_with('[') {
-        host.split(']').next().map(|h| &h[1..]).unwrap_or("")
-    } else {
-        host.split(':').next().unwrap_or("")
-    };
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    match (url.scheme(), url.host_str()) {
+        ("https", Some(_)) => true,
+        ("http", Some("127.0.0.1" | "localhost" | "[::1]")) => true,
+        _ => false,
+    }
 }
 
 impl Http {

@@ -327,7 +327,7 @@ fn job(dir: &Path) -> BlockJob {
         witness: Witness::Cache(cache),
         work_dir: dir.join("work"),
         compression: 2,
-        verify: true,
+        prove_timeout: Duration::from_secs(600),
     }
 }
 
