@@ -2995,6 +2995,10 @@ thread_local! {
     /// instrument sets it ([`level1_in_pieces`]).
     pub(crate) static FOLD_WORKERS_FOR_TEST: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
+
+    // Use production count parallelism and record seed timings in the ignored benchmark.
+    pub(super) static MEASURE_SEEDS_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -3638,15 +3642,17 @@ pub(crate) fn shape_in_pieces<'a>(
     } = level;
     #[cfg(test)]
     let fault = test_hooks::get().pieces;
-    // Under tests the count pass runs on the caller's thread, which holds a
-    // test's emitter faults (thread-local); the counts are the same on any
-    // number of threads (`the_count_pass_is_the_same_on_any_number_of_threads`).
-    #[cfg(test)]
-    let count_workers = 1;
-    #[cfg(not(test))]
+    // Tests with emitter faults need the caller's thread. The seed benchmark
+    // uses the verifier's count parallelism.
     let count_workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(COUNT_WORKERS);
+    #[cfg(test)]
+    let count_workers = if MEASURE_SEEDS_FOR_TEST.get() {
+        count_workers
+    } else {
+        1
+    };
     let mut counts = plan.count_parts(of, count_workers)?;
     let b3_lean = plan.closed_block_builder().b3_lean();
     #[allow(unused_mut)]
@@ -3743,13 +3749,21 @@ pub(crate) fn fold_in_pieces<'a>(
     }
     // Part `k`'s builder takes `taken[..ends[k]]`: the constants of every
     // part before it (the front's it makes itself).
-    let taken: Vec<([u64; 4], u64)> = seats.iter().flatten().copied().collect();
+    let tail_index = groups.len() + 1;
+    let seed_seats = &seats[..tail_index];
+    #[allow(unused_mut)]
+    let mut taken: Vec<([u64; 4], u64)> = seed_seats.iter().flatten().copied().collect();
     let ends: Vec<usize> = std::iter::once(0)
-        .chain(seats.iter().scan(0usize, |n, s| {
+        .chain(seed_seats.iter().scan(0usize, |n, s| {
             *n += s.len();
             Some(*n)
         }))
         .collect();
+    #[cfg(test)]
+    if fault == test_hooks::PiecesFault::SeedMoved && taken.len() > 1 {
+        let last = taken.len() - 1;
+        taken[last].1 = taken[0].1;
+    }
     let (front, front_at) = plan.emit_front_alone(of)?;
     // Every constant the parts make, as emitted and checked: each seed a
     // later part was handed is held to it (`MadeConsts::check_seeds`).
@@ -3789,6 +3803,19 @@ pub(crate) fn fold_in_pieces<'a>(
     type Fractions = Vec<(super::builder::Ext, super::builder::Ext)>;
     // Group `i` (part `k = i + 1`) emitted, checked and folded.
     type Made = Vec<([u64; 4], u64)>;
+    #[cfg(test)]
+    let seed_inserts = std::sync::atomic::AtomicU64::new(0);
+    #[cfg(test)]
+    let note_seed_inserts = {
+        let measure = MEASURE_SEEDS_FOR_TEST.get();
+        let total = &seed_inserts;
+        move || {
+            if measure {
+                let nanos = super::builder::SEED_INSERT_TIME.get().as_nanos() as u64;
+                total.fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    };
     let fold_group = |i: usize| -> Result<(super::pieces::PieceOut, Fractions, Made, f64), String> {
         let t = std::time::Instant::now();
         let k = i + 1;
@@ -3813,6 +3840,8 @@ pub(crate) fn fold_in_pieces<'a>(
             ats[i],
             Some(Box::new(folder)),
         )?;
+        #[cfg(test)]
+        note_seed_inserts();
         piece_at(k, &out.piece)?;
         let folder = out.folder.ok_or("the group's folder")?;
         let made = folder.made().to_vec();
@@ -3939,32 +3968,45 @@ pub(crate) fn fold_in_pieces<'a>(
             groups.len()
         ));
     }
-    // Each group's seeds, against what the parts before it made.
-    for k in 1..=groups.len() {
-        made.check_seeds(k, &taken[..ends[k]])
+    #[cfg(test)]
+    let seed_check_start = std::time::Instant::now();
+    // Every group takes a prefix ending before its own seats. The tail takes
+    // the whole list. Matching each slice to its owner checks all prefixes.
+    for (owner, range) in ends.windows(2).enumerate() {
+        made.check_seeds(owner, &taken[range[0]..range[1]])
             .map_err(|r| r.text())?;
     }
-    // The tail, over every group's bus fractions.
-    let k = groups.len() + 1;
-    #[allow(unused_mut)]
-    let mut tail_seeds = taken[..ends[k]].to_vec();
     #[cfg(test)]
-    if fault == test_hooks::PiecesFault::SeedMoved && tail_seeds.len() > 1 {
-        tail_seeds[0].1 = tail_seeds[1].1;
-    }
+    let seed_check = seed_check_start.elapsed();
+    // The tail, over every group's bus fractions.
+    let k = tail_index;
     let tail = plan.emit_part_alone(
         of,
         PartAlone::Tail(&outputs),
         &front,
         pieces.first_addrs[k],
         pieces.starts[k].cap_tables,
-        &tail_seeds,
+        &taken,
         ats[groups.len()],
         None,
     )?;
+    #[cfg(test)]
+    note_seed_inserts();
     piece_at(k, &tail.piece)?;
     super::pieces::check_seats(&tail.piece, &seats[k]).map_err(|r| r.text())?;
-    made.check_seeds(k, &tail_seeds).map_err(|r| r.text())?;
+    #[cfg(test)]
+    if MEASURE_SEEDS_FOR_TEST.get() {
+        let inserts = std::time::Duration::from_nanos(
+            seed_inserts.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        verify_stamps::stamp_part(
+            "resume_at seed inserts (sum across builders)",
+            inserts.as_secs_f64(),
+        );
+        verify_stamps::stamp_part("check_seeds", seed_check.as_secs_f64());
+        verify_stamps::census(|| format!("G={} C={}", groups.len(), taken.len()));
+    }
+
     let (num_addrs, arena_lens) = (tail.num_addrs, tail.arena_lens);
     let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         #[cfg(test)]

@@ -131,6 +131,12 @@ pub struct LfmProgramSource {
     pub public_len: u32,
 }
 
+#[cfg(all(test, feature = "parallel"))]
+thread_local! {
+    pub(super) static SEED_INSERT_TIME: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
 #[derive(Default)]
 pub struct LfmBuilder {
     instrs: Vec<Instr>,
@@ -427,6 +433,8 @@ impl LfmBuilder {
                 self.next_addr
             ));
         }
+        #[cfg(test)]
+        let seed_start = std::time::Instant::now();
         for &(value, addr) in consts {
             if addr >= first {
                 return Err(format!(
@@ -437,6 +445,8 @@ impl LfmBuilder {
                 return Err(format!("the constant at {addr} is in the pool twice"));
             }
         }
+        #[cfg(test)]
+        SEED_INSERT_TIME.with(|time| time.set(seed_start.elapsed()));
         self.cap_tables =
             u32::try_from(cap_tables).map_err(|_| "a cap table count out of range".to_string())?;
         self.next_addr = first;
