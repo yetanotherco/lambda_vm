@@ -455,7 +455,7 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
         });
     }
     let groups =
-        crate::block_whir::estimate_groups(&format, &proof_options, &mut tables, streamed)?;
+        crate::block_whir::estimate_groups(&format, &proof_options, &mut tables, streamed, &pages)?;
     Ok(EstimateLayout {
         cycles,
         tables,

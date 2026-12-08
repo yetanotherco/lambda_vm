@@ -1,5 +1,48 @@
 use super::{Key, PackPlan, StreamTable};
 
+#[test]
+fn prepared_run_stays_canonical_at_every_leftover_fill() {
+    use crate::tables::trace_builder::{hand_on_order_first, prepared_handout};
+
+    let cap = multilinear::whir_chain::StackVars::new(27).expect("a cap");
+    let pages = [3, 4, 5, 6, 7, 8, 9];
+    let mut first = Vec::new();
+    let prepared = prepared_handout(&mut first, &pages, &[1, 3, 5], 1, true, true);
+    let order = hand_on_order_first(10, &first, Some(0));
+    let shapes = [
+        (8, 20),
+        (6, 20),
+        (2, 20),
+        (4, 26),
+        (8, 15),
+        (4, 26),
+        (8, 15),
+        (4, 26),
+        (8, 15),
+        (4, 26),
+    ];
+    let prepared_shapes: Vec<_> = first[prepared].iter().map(|&i| shapes[i]).collect();
+    for fill in 0..=4 * 512 {
+        let mut plan = PackPlan::new(cap, 4, 16, true, true);
+        if fill > 0 {
+            plan.place(Key::Air(10), (fill, 18), false)
+                .expect("leftover fill");
+        }
+        plan.reserve_prepared(&prepared_shapes)
+            .expect("the prepared run fits");
+        for &i in &order {
+            plan.place(Key::Air(i), shapes[i], false).expect("placed");
+        }
+        let groups =
+            super::group_indices(plan.finish().expect("finished"), &Default::default(), 11)
+                .expect("AIR indices");
+        assert!(
+            super::canonical_prepared(&groups, &[4, 6, 8, 1]),
+            "fill {fill}/512 polynomials: {groups:?}"
+        );
+    }
+}
+
 /// A run of tables as they reach the packer: streamed chunks
 /// (KECCAK_RND's and another family's) first, then the rest's tables; a
 /// table's shape and whether it sends locally from a simple generator.

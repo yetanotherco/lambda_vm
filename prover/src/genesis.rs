@@ -175,6 +175,20 @@ pub(crate) struct GenesisStackPlan {
     pub savings: usize,
 }
 
+/// Page-table offsets of the dense genesis pages, in ascending page-base order.
+#[cfg(feature = "parallel")]
+pub(crate) fn dense_page_tables(
+    configs: &[PageConfig],
+    tables: &[crate::tables::page_w::PageTable],
+) -> Vec<usize> {
+    let plan = genesis_stack_plan(configs, crate::tables::page_w::NUM_VARS);
+    tables
+        .iter()
+        .enumerate()
+        .filter_map(|(i, table)| plan.routes[table.first].dense.then_some(i))
+        .collect()
+}
+
 /// Derive the routing from page configs: a page's route `table` is its index in `configs`, the AIR
 /// set's own page order. Prepared column indices must follow that order because prover and verifier
 /// match them positionally.
@@ -233,5 +247,37 @@ pub(crate) fn genesis_stack_plan(configs: &[PageConfig], num_vars: usize) -> Gen
         sparse_rows,
         n_fixed,
         savings,
+    }
+}
+
+#[cfg(all(test, feature = "parallel"))]
+#[test]
+fn genesis_dense_set_is_stable_across_runtime_page_counts() {
+    use crate::tables::{page::DEFAULT_PAGE_SIZE, page_w, trace_builder::Traces};
+
+    let bytes = crate::test_utils::asm_elf_bytes("dense_data_page_touch");
+    let elf = executor::elf::Elf::load(&bytes).expect("the dense-page ELF");
+    let dense_at = |count| {
+        let ranges = [crate::RuntimePageRange {
+            base: 0x1_0000_0000,
+            count,
+        }];
+        let configs = Traces::page_configs_from_elf_and_runtime(&elf, &ranges, 0, 16_400)
+            .expect("the ELF and runtime pages");
+        assert_eq!(
+            configs.iter().filter(|c| c.init_values.is_none()).count() as u64,
+            count
+        );
+        assert_eq!(ranges[0].base % DEFAULT_PAGE_SIZE as u64, 0);
+        genesis_stack_plan(&configs, page_w::NUM_VARS)
+            .routes
+            .into_iter()
+            .filter_map(|route| route.dense.then_some(route.page_base))
+            .collect::<Vec<_>>()
+    };
+    let dense = dense_at(100);
+    assert!(!dense.is_empty());
+    for count in [512, 513, 16_384] {
+        assert_eq!(dense_at(count), dense, "{count} runtime pages");
     }
 }

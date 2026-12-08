@@ -2199,12 +2199,9 @@ fn bitwise_from_tables_commits_bitwise_lasts_tables_and_verifies() {
     );
 }
 
-/// ★ The page tables handed on right after KECCAK_RND's
-/// ([`Deviations::pages_first`], the block's default; `Some(false)` rolls it
-/// back): every page table is packed before DECODE, the first other table of
-/// the rest in AIR order, and in the rollback every one after it. The
-/// partition moves, the tables and their counts do not, and both proofs
-/// verify under the unchanged verifier. The default is the knob on.
+/// ★ Pages-first moves the remaining pages after the prepared run and before
+/// KECCAK_RC. With the knob off they keep their AIR order. Both settings
+/// carry the same canonical prepared run and prove the same set of tables.
 #[test]
 fn pages_first_moves_the_partition_and_verifies() {
     let elf = asm_elf_bytes("test_keccak256");
@@ -2244,21 +2241,38 @@ fn pages_first_moves_the_partition_and_verifies() {
         .iter()
         .position(|n| n == "DECODE")
         .expect("a DECODE table") as u32;
+    let keccak_rc = names
+        .iter()
+        .position(|n| n == "KECCAK_RC")
+        .expect("a KECCAK_RC table") as u32;
+    let dense = crate::genesis::dense_page_tables(&frame.page_configs, &frame.page_tables);
+    let canonical: Vec<_> = dense.iter().map(|&i| pages[i]).chain([decode]).collect();
+    let other_pages: Vec<_> = pages.iter().filter(|p| !canonical.contains(p)).collect();
     assert!(!pages.is_empty(), "no page table");
+    assert!(!other_pages.is_empty(), "no unprepared page table");
     let flat = |p: &BlockWhirProof| p.groups.iter().flatten().copied().collect::<Vec<u32>>();
     let at = |order: &[u32], t: u32| order.iter().position(|&x| x == t).expect("in a group");
-    let before_decode = |p: &BlockWhirProof| {
+    let pages_before_keccak_rc = |p: &BlockWhirProof| {
+        assert!(block_whir::canonical_prepared(&p.groups, &canonical));
         let order = flat(p);
-        let d = at(&order, decode);
-        pages.iter().filter(|&&t| at(&order, t) < d).count()
+        let rc = at(&order, keccak_rc);
+        other_pages.iter().filter(|&&&t| at(&order, t) < rc).count()
     };
     assert_eq!(
-        before_decode(&default),
-        pages.len(),
+        pages_before_keccak_rc(&default),
+        other_pages.len(),
         "the default: the pages next"
     );
-    assert_eq!(before_decode(&first), pages.len(), "the pages next");
-    assert_eq!(before_decode(&rollback), 0, "the rollback: AIR order");
+    assert_eq!(
+        pages_before_keccak_rc(&first),
+        other_pages.len(),
+        "the pages next"
+    );
+    assert_eq!(
+        pages_before_keccak_rc(&rollback),
+        0,
+        "the rollback: AIR order"
+    );
     assert_eq!(default.groups, first.groups, "the default's partition");
     assert_ne!(
         rollback.groups, default.groups,
