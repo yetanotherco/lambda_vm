@@ -2,13 +2,12 @@ mod follow;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use ethproofs_client::client::{DryRun, Http, Sink};
 use ethproofs_client::payload::{CreateCluster, DeploymentType};
-use ethproofs_client::pipeline::{BlockJob, Tools, Witness, run_block, run_block_resident};
+use ethproofs_client::pipeline::{BlockJob, Tools, Witness, run_block, run_block_resident, start_follower};
 use ethproofs_client::resident::ResidentProver;
 use url::Url;
 
@@ -163,15 +162,19 @@ fn run(args: Cli) -> Result<(), String> {
         converter: args.converter,
         replay: Some(args.replay),
     };
-    let sink: Box<dyn Sink + Send> = if args.submit {
-        Box::new(Http::new(
-            &args.api_url.ok_or("give --ethproofs.api-url")?,
-            args.api_token
-                .ok_or("give --ethproofs.api-token or set ETHPROOFS_API_KEY")?,
-        )?)
-    } else {
-        Box::new(DryRun::new(std::io::stdout()))
+    let make_sink = || -> Result<Box<dyn Sink + Send>, String> {
+        if args.submit {
+            Ok(Box::new(Http::new(
+                args.api_url.as_deref().ok_or("give --ethproofs.api-url")?,
+                args.api_token
+                    .clone()
+                    .ok_or("give --ethproofs.api-token or set ETHPROOFS_API_KEY")?,
+            )?))
+        } else {
+            Ok(Box::new(DryRun::new(std::io::stdout())))
+        }
     };
+    let mut sink = make_sink()?;
     std::fs::create_dir_all(&args.work_dir)
         .map_err(|e| format!("cannot create {}: {e}", args.work_dir.display()))?;
     let run_dir = tempfile::Builder::new()
@@ -183,44 +186,39 @@ fn run(args: Cli) -> Result<(), String> {
     let resident = if args.one_shot {
         None
     } else {
-        Some(ResidentProver::start(
-            &tools.cli,
-            &elf,
-            &run_dir,
-            args.compression,
-        )?)
+        Some(ResidentProver::start(&tools.cli, &elf, &run_dir, args.compression)?)
     };
-    let pipeline = Mutex::new((sink, resident));
-    let prove = move |block| {
-        let job = BlockJob {
-            block_number: block,
-            cluster_id: args.cluster_id.unwrap_or(1),
-            elf: elf.clone(),
-            witness: witness.clone(),
-            work_dir: run_dir.join(format!("block-{block}")),
-            compression: args.compression,
-            prove_timeout: Duration::from_secs(args.prove_timeout),
-        };
-        let mut guard = pipeline
-            .lock()
-            .map_err(|_| "previous block worker panicked")?;
-        let (sink, resident) = &mut *guard;
-        let log = &mut std::io::stderr();
-        match resident {
-            Some(prover) => run_block_resident(&job, &tools, sink.as_mut(), log, prover),
-            None => run_block(&job, &tools, sink.as_mut(), log),
-        }
-        .map(|_| ())
+    let job = |block| BlockJob {
+        block_number: block,
+        cluster_id: args.cluster_id.unwrap_or(1),
+        elf: elf.clone(),
+        witness: witness.clone(),
+        work_dir: run_dir.join(format!("block-{block}")),
+        compression: args.compression,
+        prove_timeout: Duration::from_secs(args.prove_timeout),
     };
 
     match args.block {
-        Some(number) => prove(number),
-        None => follow::follow(
-            &args.http_url,
-            args.ws_url.as_deref(),
-            args.block_modulus,
-            prove,
-        ),
+        Some(number) => {
+            let job = job(number);
+            let log = &mut std::io::stderr();
+            match resident {
+                Some(mut prover) => run_block_resident(&job, &tools, sink.as_mut(), log, &mut prover),
+                None => run_block(&job, &tools, sink.as_mut(), log),
+            }.map(|_| ())
+        }
+        None => {
+            let heads = start_follower(tools, resident, make_sink()?, sink);
+            follow::follow(
+                &args.http_url,
+                args.ws_url.as_deref(),
+                args.block_modulus,
+                |number| {
+                    eprintln!("Starting block {number}");
+                    heads.send(job(number)).is_ok()
+                },
+            )
+        }
     }
 }
 

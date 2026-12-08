@@ -1,7 +1,6 @@
 use std::io::ErrorKind;
 use std::net::TcpStream;
-use std::sync::Arc;
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -17,42 +16,23 @@ pub fn follow(
     http_url: &str,
     ws_url: Option<&str>,
     modulus: u64,
-    prove: impl Fn(u64) -> Result<(), String> + Send + Sync + 'static,
-) -> ! {
-    let prove = Arc::new(prove);
+    mut enqueue: impl FnMut(u64) -> bool,
+) -> Result<(), String> {
     let mut latest = None;
-    let mut active: Option<(u64, JoinHandle<()>)> = None;
     let mut on_head = |number: u64| {
         if latest.is_some_and(|last| number <= last) {
-            return;
+            return true;
         }
         latest = Some(number);
-        if !number.is_multiple_of(modulus) {
-            return;
-        }
-        if let Some((block, worker)) = &active
-            && !worker.is_finished()
-        {
-            eprintln!("Block {number} skipped: block {block} is still being processed");
-            return;
-        }
-        eprintln!("Starting block {number}");
-        let prove = Arc::clone(&prove);
-        active = Some((
-            number,
-            thread::spawn(move || {
-                if let Err(e) = prove(number) {
-                    eprintln!("Block {number} failed: {e}");
-                }
-            }),
-        ));
+        !number.is_multiple_of(modulus) || enqueue(number)
     };
 
     if let Some(url) = ws_url {
         eprintln!("Following newHeads over WebSocket (modulus {modulus})");
         loop {
-            if let Err(error) = subscribe(url, &mut on_head) {
-                eprintln!("{error}; reconnecting in 1 second");
+            match subscribe(url, &mut on_head) {
+                Ok(()) => return Err("fetcher stopped".into()),
+                Err(error) => eprintln!("{error}; reconnecting in 1 second"),
             }
             thread::sleep(POLL_INTERVAL);
         }
@@ -73,7 +53,8 @@ pub fn follow(
             .and_then(|response| serde_json::from_reader::<_, Value>(response.into_reader()).ok())
             .and_then(|response| block_number(&response["result"]));
         match result {
-            Some(number) => on_head(number),
+            Some(number) if !on_head(number) => return Err("fetcher stopped".into()),
+            Some(_) => {}
             None => eprintln!("eth_blockNumber request failed"),
         }
         thread::sleep(POLL_INTERVAL.saturating_sub(start.elapsed()));
@@ -84,7 +65,7 @@ fn block_number(value: &Value) -> Option<u64> {
     u64::from_str_radix(value.as_str()?.strip_prefix("0x")?, 16).ok()
 }
 
-fn subscribe(url: &str, mut on_head: impl FnMut(u64)) -> Result<(), &'static str> {
+fn subscribe(url: &str, mut on_head: impl FnMut(u64) -> bool) -> Result<(), &'static str> {
     let url = Url::parse(url).map_err(|_| "invalid WebSocket URL")?;
     let addresses = url
         .socket_addrs(|| None)
@@ -152,8 +133,9 @@ fn subscribe(url: &str, mut on_head: impl FnMut(u64)) -> Result<(), &'static str
                         .as_deref()
                         .is_some_and(|id| params["subscription"] == id)
                     && let Some(number) = block_number(&params["result"]["number"])
+                    && !on_head(number)
                 {
-                    on_head(number);
+                    return Ok(());
                 }
             }
             Message::Ping(_) => socket.flush().map_err(|_| "WebSocket pong failed")?,

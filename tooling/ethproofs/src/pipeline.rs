@@ -5,6 +5,8 @@
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use wait_timeout::ChildExt;
@@ -204,32 +206,62 @@ fn run_block_with(
     log: &mut dyn Write,
     resident: Option<&mut ResidentProver>,
 ) -> Result<Option<BlockReport>, String> {
+    let Some(outcomes) = announce(job, sink, log)? else {
+        let _ = writeln!(log, "Block {} skipped: already proved", job.block_number);
+        return Ok(None);
+    };
+    let prepared = prepare(job, tools)?;
+    let proof = match resident {
+        Some(prover) => prover.prove(&prepared.input, job.prove_timeout)?,
+        None => prove_once(job, tools, &prepared.input)?,
+    };
+    finish(job, tools, prepared, proof, sink, log, outcomes).map(Some)
+}
+
+type StageOutcomes = Vec<(Stage, PostOutcome)>;
+
+impl BlockJob {
+    fn block_ref(&self) -> BlockRef {
+        BlockRef {
+            block_number: self.block_number,
+            cluster_id: self.cluster_id,
+        }
+    }
+}
+
+fn announce(
+    job: &BlockJob,
+    sink: &mut dyn Sink,
+    log: &mut dyn Write,
+) -> Result<Option<StageOutcomes>, String> {
+    let block_body = serde_json::to_value(job.block_ref()).map_err(|e| e.to_string())?;
+    let mut outcomes = Vec::new();
+    for stage in [Stage::Queued, Stage::Proving] {
+        if post(sink, stage, &block_body, log, &mut outcomes)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(outcomes))
+}
+
+struct Prepared {
+    input: PathBuf,
+    fetch_ms: u64,
+    convert_ms: u64,
+}
+
+fn prepare(job: &BlockJob, tools: &Tools) -> Result<Prepared, String> {
     if !(1..=4).contains(&job.compression) {
         return Err(format!(
             "compression {} is not a profile (1 to 4)",
             job.compression
         ));
     }
+
     let n = job.block_number;
     std::fs::create_dir_all(&job.work_dir)
         .map_err(|e| format!("cannot create {}: {e}", job.work_dir.display()))?;
     let at = |name: String| job.work_dir.join(name);
-    let block = BlockRef {
-        block_number: n,
-        cluster_id: job.cluster_id,
-    };
-    let block_body = serde_json::to_value(&block).map_err(|e| e.to_string())?;
-    let mut outcomes = Vec::new();
-
-    let elf = std::fs::read(&job.elf)
-        .map_err(|e| format!("cannot read the ELF {}: {e}", job.elf.display()))?;
-    for stage in [Stage::Queued, Stage::Proving] {
-        if post(sink, stage, &block_body, log, &mut outcomes)? {
-            let _ = writeln!(log, "Block {n} skipped: already proved");
-            return Ok(None);
-        }
-    }
-
     // The witness (data fetching: outside the proving time).
     let (cache, fetch_ms) = match &job.witness {
         Witness::Cache(path) => (path.clone(), 0),
@@ -289,18 +321,31 @@ fn run_block_with(
             converted.network
         ));
     }
-    let convert_ms = ran.ms;
+    Ok(Prepared {
+        input,
+        fetch_ms,
+        convert_ms: ran.ms,
+    })
+}
 
-    // The proof, timed by the CLI's own clock.
+fn finish(
+    job: &BlockJob,
+    tools: &Tools,
+    prepared: Prepared,
+    proof: Proof,
+    sink: &mut dyn Sink,
+    log: &mut dyn Write,
+    mut outcomes: StageOutcomes,
+) -> Result<BlockReport, String> {
+    let n = job.block_number;
+    let at = |name: String| job.work_dir.join(name);
+    let Prepared { input, fetch_ms, convert_ms } = prepared;
     let Proof {
         path: proof_path,
         proving_time_ms,
         wall_ms: prove_wall_ms,
         pool_lock_ms,
-    } = match resident {
-        Some(prover) => prover.prove(&input, job.prove_timeout)?,
-        None => prove_once(job, tools, &input)?,
-    };
+    } = proof;
     let compression = job.compression.to_string();
     let proof = std::fs::read(&proof_path)
         .map_err(|e| format!("cannot read the proof {}: {e}", proof_path.display()))?;
@@ -337,8 +382,10 @@ fn run_block_with(
     )?
     .ms;
 
+    let elf = std::fs::read(&job.elf)
+        .map_err(|e| format!("cannot read the ELF {}: {e}", job.elf.display()))?;
     let verifier_id = verifier_id(&elf, job.compression);
-    let proved = Proved::new(block, proving_time_ms, cycles, &proof, verifier_id.clone())?;
+    let proved = Proved::new(job.block_ref(), proving_time_ms, cycles, &proof, verifier_id.clone())?;
     let proved_body = serde_json::to_value(&proved).map_err(|e| e.to_string())?;
     let proved_body_path = at(format!("proved_{n}.json"));
     std::fs::write(&proved_body_path, proved_body.to_string())
@@ -355,7 +402,7 @@ fn run_block_with(
 
     post(sink, Stage::Proved, &proved_body, log, &mut outcomes)?;
 
-    Ok(Some(BlockReport {
+    Ok(BlockReport {
         block_number: n,
         fetch_ms,
         convert_ms,
@@ -369,7 +416,7 @@ fn run_block_with(
         proof_path,
         proved_body_path,
         outcomes,
-    }))
+    })
 }
 
 fn prove_once(job: &BlockJob, tools: &Tools, input: &Path) -> Result<Proof, String> {
@@ -401,4 +448,103 @@ fn prove_once(job: &BlockJob, tools: &Tools, input: &Path) -> Result<Proof, Stri
         wall_ms: ran.ms,
         pool_lock_ms: None,
     })
+}
+
+
+type Admission = Receiver<Result<Option<StageOutcomes>, String>>;
+
+/// Start the follower stages. Dropping the returned sender lets them drain.
+pub fn start_follower(
+    tools: Tools,
+    mut prover: Option<ResidentProver>,
+    mut stage_sink: Box<dyn Sink + Send>,
+    mut proved_sink: Box<dyn Sink + Send>,
+) -> Sender<BlockJob> {
+    let (heads, jobs) = mpsc::channel::<BlockJob>();
+    let (announcements, requests) = mpsc::channel::<(
+        BlockJob,
+        Sender<Result<Option<StageOutcomes>, String>>,
+    )>();
+    let (ready, inputs) = mpsc::channel::<(BlockJob, Prepared, Admission)>();
+    let (finished, proofs) = mpsc::channel::<(BlockJob, Prepared, Proof, StageOutcomes)>();
+    let fetch_tools = tools.clone();
+    let prove_tools = tools.clone();
+
+    thread::spawn(move || {
+        for (job, decision) in requests {
+            let _ = decision.send(announce(&job, stage_sink.as_mut(), &mut std::io::stderr()));
+        }
+    });
+    thread::spawn(move || {
+        for job in jobs {
+            let (decision, admission) = mpsc::channel();
+            if announcements.send((job.clone(), decision)).is_err() {
+                break;
+            }
+            match prepare(&job, &fetch_tools) {
+                Ok(prepared) => {
+                    if ready.send((job, prepared, admission)).is_err() {
+                        break;
+                    }
+                }
+                Err(error) => eprintln!("Block {} failed: {error}", job.block_number),
+            }
+        }
+    });
+    thread::spawn(move || {
+        while let Ok(first) = inputs.recv() {
+            let mut waiting = vec![first];
+            waiting.extend(inputs.try_iter());
+            while let Some((job, prepared, admission)) = waiting.pop() {
+                let n = job.block_number;
+                let outcomes = match admission.recv() {
+                    Ok(Ok(Some(outcomes))) => outcomes,
+                    Ok(Ok(None)) => {
+                        eprintln!("Block {n} skipped: already proved");
+                        continue;
+                    }
+                    Ok(Err(error)) => {
+                        eprintln!("Block {n} failed: {error}");
+                        continue;
+                    }
+                    Err(_) => {
+                        eprintln!("Block {n} failed: stage posting stopped");
+                        continue;
+                    }
+                };
+                for (skipped, _, _) in waiting.drain(..) {
+                    eprintln!("Block {} skipped: newer input {n} is ready", skipped.block_number);
+                }
+                let proof = match &mut prover {
+                    Some(prover) => prover.prove(&prepared.input, job.prove_timeout),
+                    None => prove_once(&job, &prove_tools, &prepared.input),
+                };
+                match proof {
+                    Ok(proof) => {
+                        if finished.send((job, prepared, proof, outcomes)).is_err() {
+                            return;
+                        }
+                    }
+                    Err(error) => eprintln!("Block {n} failed: {error}"),
+                }
+            }
+        }
+    });
+    thread::spawn(move || {
+        for (job, prepared, proof, outcomes) in proofs {
+            if let Err(error) = finish(
+                &job,
+                &tools,
+                prepared,
+                proof,
+                proved_sink.as_mut(),
+                &mut std::io::stderr(),
+                outcomes,
+            ) {
+                eprintln!("Block {} failed: {error}", job.block_number);
+            }
+        }
+    });
+
+    heads
 }
