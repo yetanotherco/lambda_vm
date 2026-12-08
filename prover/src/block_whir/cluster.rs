@@ -162,17 +162,6 @@ impl<'a> WitnessTable<'a> {
         }))
     }
 
-    /// A BITWISE witness built into its trace now, off the commit chain
-    /// (its counts all added); any other table is left as it is.
-    pub fn premake(&mut self) {
-        if matches!(self.data, WitnessData::Bitwise(_)) {
-            let placeholder = WitnessData::Trace(TraceTable::new_main(Vec::new(), 1, 1), true);
-            if let WitnessData::Bitwise(bitwise) = std::mem::replace(&mut self.data, placeholder) {
-                self.data = WitnessData::Trace(bitwise.materialize(), true);
-            }
-        }
-    }
-
     pub fn is_streamed(&self) -> bool {
         matches!(self.key, Key::Streamed(..))
     }
