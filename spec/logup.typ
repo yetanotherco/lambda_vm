@@ -1,145 +1,124 @@
-#import "/book.typ": book-page, aside, cdsg
-
+#import "/book.typ": book-page
 #show: book-page("logup")
-#show link: underline
 
-#show "constraint choice": link(<constraint_choices>)[constraint choice]
+Every table describes its interactions as sends and receives on named buses.
+The block proves that their signed multiplicities balance, with one public
+counterparty for output bytes. A table can contribute to several buses.
+The verifier compresses bus IDs and tuple elements into the same field, so
+one global equality covers all global buses.#footnote[`crypto/stark/src/multilinear_logup.rs:19`,
+`crypto/stark/src/multilinear_logup.rs:113`, `crypto/stark/src/multilinear_block.rs:7787`,
+`prover/src/block_whir/verifier.rs:545`, `crypto/stark/src/multilinear_block.rs:7651`]
 
-The _LogUp_ proof system conducts a permutation check based on summing partial derivatives. This check ensures that whatever tuple is sent to be "looked-up" by a _source table_ is indeed received in the expected _destination table_.
+= From a row to a fraction
 
-= Notation
+For an interaction on bus $b$, let $v_1,dots,v_l$ be its field elements in
+declared order *after packing*. A packed value may expand to several
+elements. A linear value contributes one affine combination of columns and
+constants. For example, `Word2L` takes two limbs to $c_0+2^16 c_1$.
+Let $m$ be the AIR's multiplicity evaluated on this row. Its numerator $N$
+is $m$ for a send and $-m$ for a receive. Its denominator is
+$ D = z - (b + sum_(j=1)^l alpha^j v_j). $
+Both expressions are affine in the row. The verifier recovers their
+constants at the zero row and their coefficients by evaluating on basis
+rows. The proof opens the trace columns used by these expressions.#footnote[`crypto/stark/src/lookup.rs:545`,
+`crypto/stark/src/multilinear_logup.rs:19`, `crypto/stark/src/multilinear_logup.rs:55`,
+`crypto/stark/src/multilinear_logup.rs:102`, `crypto/stark/src/multilinear_block.rs:7808`]
 
-#let BaseField = math.FF
-#let ExtensionField = math.GG
+A tree leaf holds $(N,D)$ with interaction-slot bits first and row bits last.
+Unused slots hold $(0,1)$. Combine two children by fraction addition,
+$ (N_0,D_0), (N_1,D_1) mapsto (N_0 D_1 + N_1 D_0, D_0 D_1). $
+Thus the root ratio is the sum of leaf fractions. Only the trace stack is
+needed to settle the leaf expressions. For each global root the verifier
+requires an invertible denominator and adds its ratio to the block total.
+This total must equal the positive public Commit sum. A local total must
+equal zero within its own group.#footnote[`crypto/multilinear/src/logup.rs:160`,
+`crypto/multilinear/src/gkr.rs:46`, `crypto/stark/src/multilinear_table.rs:1306`,
+`crypto/stark/src/multilinear_block.rs:7651`, `prover/src/block_whir/verifier.rs:547`,
+`crypto/stark/src/multilinear_table/batched.rs:3618`]
 
-== VM Notation
+= Fraction trees in lockstep
 
-=== Preliminary notation
-- $NN$: the set of non-negative natural integers.
-- $BaseField$: the base finite field used by the arithmetisation.
-- $ExtensionField$: a finite extension of $BaseField$ of cryptographic size.
-- $[n]$ for $n in NN$: the set of integers ${0, dots, n - 1}$.
-- $X[i]$ for tuple $X$: the $i$-th element of $X$, starting at $0$.
+The verifier derives the trees from the ordered interactions in each
+lookup class. For $m>=1$ interactions and $2^n$ rows, choose a chunk of
+$2^b$ adjacent slots, with $c=ceil(m/2^b)$ chunks. Minimize
+$c 2^(n+b)+(c-1)2^22$ over $0<=b<=ceil(log_2 m)$, taking the larger $b$
+on a tie. Keep all chunks of a table together. Pack tables by decreasing
+total input cells, table order breaking ties, into the first bin that fits
+$2^26$ cells. A table at or above that size takes a bin of its own. Process
+bins in creation order and tables within a bin in table order.#footnote[`crypto/multilinear/src/whir_chain.rs:491`,
+`crypto/multilinear/src/whir_chain.rs:587`, `crypto/stark/src/multilinear_table/batched.rs:116`,
+`crypto/stark/src/multilinear_table/batched.rs:194`]
 
-=== Arithmetisation notation
+For each bin absorb every root's numerator then denominator. Start at the
+roots and descend together. At a step, number the active trees from zero and
+draw $mu$. For tree $a$, multiply its numerator and denominator claims by
+$mu^(2a)$ and $mu^(2a+1)$. The shared sumcheck equates their sum to the
+same weighted combination of child folds, multiplied by the multilinear
+equality polynomial at the current point. A tree leaves the batch as soon as
+the verifier reaches its input layer.#footnote[`crypto/stark/src/multilinear_table/batched.rs:3294`,
+`crypto/multilinear/src/gkr_lockstep.rs:209`, `crypto/multilinear/src/gkr_lockstep.rs:1973`,
+`crypto/multilinear/src/gkr_lockstep.rs:1991`]
 
-#let numTables = $sans(t)$
-#let Table = $T$
-#let TableSet = ${Table_i}_(i in [t])$
-#let numColumns = $sans(m)$
-#let numRows = $sans(N)$
+The default step folds four grandchildren in pairs and then folds the two
+results. The verifier checks the degree-five relation at the sumcheck point
+against the supplied grandchild values. It absorbs those values and draws
+two independent coordinates to interpolate the next numerator and denominator.
+A tree with one layer left uses one binary fold (degree three) and one new
+coordinate. For multiple chunks of one table, draw fresh high coordinates
+after the ladder. Interpolate the chunks' final claims there, including a
+unit denominator for each missing chunk. This gives one input claim per
+table and class.#footnote[`prover/src/block_whir/format.rs:621`, `crypto/multilinear/src/gkr_lockstep.rs:28`,
+`crypto/multilinear/src/gkr_lockstep.rs:157`,
+`crypto/multilinear/src/gkr_lockstep.rs:2010`, `crypto/stark/src/multilinear_table/batched.rs:682`,
+`crypto/stark/src/multilinear_table/batched.rs:704`]
 
-- $numTables in NN$: number of tables $Table_i$ in the arithmetisation of the VM.
-- $TableSet$: set of all tables $Table_i$ in the arithmetisation of the VM.
-- $numColumns_i in NN$: number of _columns_ in table $Table_i$ (not the number of variables).
-- $numRows_i in NN$: number of _rows_ in table $Table_i$.
+= Checking local lookups
 
-== Interaction Notation
+LocalAreBytes (46) and LocalByteAlu (47) use the group's own challenges
+$(z_g,alpha_g)$. The verifier separates interactions by bus ID. Each group
+with a local sender ends in exactly one LOCAL_BYTES table, in the order of
+the groups with senders. Its $2^16$ rows enumerate byte pairs and their AND
+and XOR. A local receiver's tuple can read only fixed columns and constants.
+Its multiplicity can read the witness. The verifier checks the local ladders
+and sum, absorbs the local transcript state on the group fork, and carries
+the resulting input claims into the same constraint sumcheck as the global
+ones.#footnote[`prover/src/tables/types.rs:424`, `prover/src/tables/local_bytes.rs:19`,
+`prover/src/block_whir/verifier.rs:294`, `prover/src/block_whir/verifier.rs:335`,
+`crypto/stark/src/multilinear_table/batched.rs:1004`, `crypto/stark/src/multilinear_table/batched.rs:3610`,
+`crypto/stark/src/multilinear_table/batched.rs:3646`, `crypto/stark/src/multilinear_block.rs:7724`]
 
-#let Interaction = $I$
-#let id = $sans(id)$
-#let numElements = $ell$
-#let weightFunction = $w$
-#let multiplicity = $mu$
+= One constraint sumcheck per group
 
-The $j$-th _interaction_ $Interaction_j$ of table $Table_i$ is defined by the following tuple:
+Write $e(a,x)=product_j ((1-a_j)(1-x_j)+a_j x_j)$ for multilinear
+equality. Split a tree's final point into slot coordinates $s$ and row
+coordinates $v$. Its numerator rule at row $x$ is
+$e(v,x) sum_i e(s,i) N_i(x)$, with $i$ written in binary. The denominator
+rule uses $D_i(x)$ and includes the unused slots. Summing these rules over
+Boolean rows must give the GKR input numerator and denominator. The AIR
+rule has claimed sum zero. It weights constraint $j$ by $beta^j$ and the
+row by equality to a fresh point $xi$ restricted to the table's height.#footnote[`crypto/multilinear/src/eq.rs:1`,
+`crypto/multilinear/src/logup.rs:615`, `crypto/multilinear/src/logup.rs:656`,
+`crypto/stark/src/multilinear_air.rs:509`, `crypto/stark/src/multilinear_table/batched.rs:855`,
+`crypto/stark/src/multilinear_table/batched.rs:3172`, `crypto/multilinear/src/zerocheck.rs:1`]
 
-#table(
-  columns: (auto, auto),
-  inset: 6pt,
-  align: horizon,
-  stroke: none,
-  table.header([*Symbol*], [*Description*]),
-  table.hline(stroke: 1pt),
-  table.vline(stroke: 1pt, x: 1),
-  [$id_(i,j) in FF$], 
-  [the _type identifier_ of the interaction, usually the identifier of the chip that is constraining the relation expected to hold within the looked-up tuple.],
-  [$numElements_(i,j) in NN$], 
-  [the _length_ of the tuple of elements being looked-up.],
-  [
-    $weightFunction_(i,j) : FF^(numColumns_i) & arrow FF^(numElements_(i,j) + 1) \
-    R & mapsto arrow(t)_(i,j) || mu_(i,j)$
-  ],
-  [the _weight function_ that maps a row $R$ of table $Table_i$ to the looked-up tuple $arrow(t)_(i,j)$ and its multiplicity $mu_(i,j) in BaseField$.],
-)
+After drawing $xi$, absorb the input pairs in table order, all global claims
+first, then all local claims. Draw $lambda$. Table $t$ gets weight
+$lambda^(d t)$, where $d=3$ in a group with only global interactions and
+$d=5$ in a local group. Within that table the AIR, global numerator and
+global denominator have powers 0, 1 and 2 of $lambda$. The local numerator
+and denominator have powers 3 and 4. Absent pairs contribute nothing.#footnote[`crypto/stark/src/multilinear_table/batched.rs:803`,
+`crypto/stark/src/multilinear_table/batched.rs:954`, `crypto/stark/src/multilinear_table/batched.rs:3172`]
 
-
-= Vanilla LogUp
-
-== Protocol Description
-
-#let logupChallenge = math.alpha
-#let fingerprintCoeff = math.beta
-
-#set enum(numbering: "1.a.i.1.a.")
-
-+ Prover commits to all traces.
-
-+ Verifier samples a random _(global) LogUp challenge_ $logupChallenge in ExtensionField$ and a random _fingerprint coefficient_ $fingerprintCoeff in ExtensionField$ and sends them to the Prover.
-
-+ Prover commits to (i) interaction contribution, (ii) table running sum columns, and (iii) each table's contribution:
-
-  + For each table $Table_i$, populate the interaction contribution columns and compute the _table (LogUp) contribution_:
-
-    + For each interaction $Interaction_j$ of table $Table_i$, initialize an empty _interaction contribution column_ of length $numRows_i$.
-
-    + Initialise a _table running sum column_ $S_i in ExtensionField^(numRows_i)$ with the first value $S_i [0]$ populated according to the constraint choice.
-
-    + *Constrain* the first row if required by selected constraint choice.
-
-    + For each $j$-th row $R_j in BaseField^(numColumns_i)$ of $Table_i$, for $j in [numRows_i - 1]$:
-      + For each $k$-th interaction $Interaction_k$ of table $Table_i$:
-        + Compute the _interaction contribution numerator_ $ n_(j,k) = mu_(i,k) = w_(i,k)(R_j)[numElements_(i,k)] $
-        + If $n eq.not 0$, compute the _interaction contribution denominator_ $ d_(j,k) = logupChallenge + fingerprintCoeff dot id_(i,k) + sum_(l = 0)^(numElements_(i,k) - 1) fingerprintCoeff^(l + 2) dot weightFunction_(i,k) (R_j)[l]. $
-        + Save the _interaction contribution_ as $n_(j,k)/d_(j,k) in ExtensionField$ in the corresponding interaction contribution column for this interaction.
-        + *Constrain* the interaction contribution column according to the definitions of $n$ and~$d$.
-
-      + Compute the _row contribution_ as the sum $s_(j) = sum_k n_(j,k) / d_(j,k)$ and compute the next row's table running sum value $S_i [j+1] = S_i [j] + s_(j)$.
-
-      + *Constrain* the transition of the running sum column as indicated by the constraint choice.
-
-    + *Constrain* the last row if required by selected constraint choice.
-
-  + Batch-commit to every table's interaction contribution columns and running sum columns with the column commitment scheme and commit to the table's overall contribution $S_i [N_i - 1]$ by sending it in the clear to the verifier.
-
-+ Verifier checks that the sum of every table's overall contribution is equal to zero: $sum_i S_i [N_i - 1] = 0_ExtensionField$, and delegates the checks of the constraints to the STARK.
-
-== Running Sum Constraint Choices <constraint_choices>
-
-#cdsg[Write the constraints in this section more formally after STARK description has been written.]
-
-=== Choice 1: transitions looking back
-
-tl,dr: implicit $0_ExtensionField$ initial value, explicit final value.
-
-+ (*Boundary, first row*) Constrain first row of running sum column to equal the sum of the first row of every interaction contribution column. (This is analogous an implicit $-1$-th row initialised at $0_ExtensionField$.)
-+ (*Transition, looking back, applied to rows $1, dots, numRows_i - 1$*) For each row _other than the first_, constrain the _current_ running sum value to equal the sum of every current interaction contribution column added to the _previous_ running sum value.
-+ (*Boundary, last row*) Constrain last row of running sum column to equal the claimed table contribution.
-
-Total constraints: 2 boundary + 1 transition over $numRows_i - 1$ rows.
-
-=== Choice 2: transitions looking forward
-
-tl,dr: explicit $0_ExtensionField$ initial value, implicit final value.
-
-+ (*Boundary, first row*) Constrain first row of running sum column to equal $0_ExtensionField$.
-+ (*Transition, looking forward, applied to rows $0, dots, numRows_i - 2$*) For each row _other than the last_, constrain the _next_ running sum value to equal the sum of every current interaction contribution column added to the _current_ running sum value.
-+ (*Boundary, last row*) Constrain last row of running sum column added to sum of last row of every interaction column to equal the claimed table contribution. (That is, the claimed table contribution is implicit in the last row of the table, but not written to last value of running sum column.)
-
-Total constraints: 2 boundary + 1 transition over $numRows_i - 1$ rows.
-
-=== Choice 3: circular transitions looking back/forward
-
-+ For each row, constrain the _current/next_ (wrapping to first on last if "next") running sum value to equal the sum of every current interaction contribution value added to the _previous/current_ (wrapping to last on first if "previous") running sum value added to claimed table contribution divided by $numRows_i$.
-
-Total constraints: 1 _circular_ transition over $numRows_i$ rows.
-
-#aside("Justification")[
-  This single circular constraint checks that each row's contribution $s_(i,j)$ is added to the running sum column, either in the current row's cell or in the next row's.
-  In order to avoid boundary constraints, the look-back or peek-forward into the running sum column wraps around the beginning or end of the table.
-
-  This alone implies that difference between first and last row's values will be the table's overall real contribution $sum_j s_(i,j)$, which will be incompatible with the circularity of the constraint.
-  Since boundary constraints are avoided, the way to check that $sum_j s_(i,j)$ equals the claimed contribution $L_i$ is to remove a fraction of $L_i$ at each row in such a way that $L_i$ is removed completely after summing all $numRows_i$ rows; i.e., the constraint subtracts the public term $L_i / numRows_i$ from the running sum at every row.
-
-  If the expected equality $sum_j s_(i,j) = L_i$ holds, then the circularity of the constraint will also hold.
-]
+For a table with $n$ variables, multiply its rules by the product of the
+extra variables up to the maximum height in the group. Only the all-ones
+corner of these extra bits contributes to the Boolean sum. Each sumcheck
+round of degree $D$ sends $g(1),dots,g(D)$. Recover $g(0)$ as the incoming
+claim minus $g(1)$, absorb the sent evaluations, draw $r$ and interpolate
+$g(r)$ as the next claim. At the end the verifier evaluates each table's rules
+at the first $n$ coordinates and multiplies by the product of the remaining
+coordinates. It checks the sum against the residual, absorbs the claimed
+factor values, reduces shifted reads where present, and passes the resulting
+column claims to the group's WHIR opening.#footnote[`crypto/multilinear/src/front_loaded.rs:3`,
+`crypto/multilinear/src/sumcheck.rs:347`, `crypto/stark/src/multilinear_table/batched.rs:3194`,
+`crypto/stark/src/multilinear_table/batched.rs:3223`, `crypto/stark/src/multilinear_table/batched.rs:3235`,
+`crypto/stark/src/multilinear_block.rs:7787`]
