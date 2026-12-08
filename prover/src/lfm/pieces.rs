@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 
 use math::field::traits::IsPrimeField;
-use multilinear::mle::PointWeights;
+use multilinear::mle::{PointWeights, SparseFold};
 
 use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
 
@@ -935,6 +935,8 @@ impl Joiner {
 /// constants; the final merge deduplicates constants across parts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PartCount {
+    /// Total instructions emitted by this part when counted alone.
+    pub(crate) instrs: usize,
     pub(crate) allocs: u64,
     pub(crate) rows: [usize; NUM_CHIPS],
     pub(crate) consts: Vec<[u64; 4]>,
@@ -959,8 +961,9 @@ pub(crate) struct ChunkCounter {
     first_addr: u64,
     end_addr: u64,
     count: PartCount,
-    /// Each select's two outputs' reads so far, by output.
-    select_reads: HashMap<u64, u64>,
+    /// Reads plus one by address offset from `first_addr`, or zero for an address
+    /// that is not a select output.
+    select_reads: Vec<u64>,
     selects: Vec<(u64, u64)>,
     largest: usize,
 }
@@ -978,7 +981,7 @@ impl ChunkCounter {
                 front_reads: vec![0; front_end as usize],
                 ..PartCount::default()
             },
-            select_reads: HashMap::new(),
+            select_reads: Vec::new(),
             selects: Vec::new(),
             largest: 0,
         }
@@ -991,7 +994,12 @@ impl ChunkCounter {
     /// One sealed chunk counted.
     pub(crate) fn absorb(&mut self, piece: SealedPiece) {
         let first = piece.first_addr;
+        self.count.instrs += piece.instrs.len();
         self.largest = self.largest.max(piece.instrs.len());
+        let need = piece.end_addr.saturating_sub(self.first_addr) as usize;
+        if self.select_reads.len() < need {
+            self.select_reads.resize(need, 0);
+        }
         for instr in &piece.instrs {
             let (c, n) = chip_rows_of(instr);
             self.count.rows[c] += n;
@@ -1009,7 +1017,11 @@ impl ChunkCounter {
                             .and_then(|k| piece.reads.get(k as usize))
                             .copied()
                             .unwrap_or(0);
-                        self.select_reads.insert(out, reads);
+                        if let Some(k) = out.checked_sub(self.first_addr)
+                            && let Some(slot) = self.select_reads.get_mut(k as usize)
+                        {
+                            *slot = reads + 1;
+                        }
                     }
                     self.selects.push((out_l.0, out_r.0));
                 }
@@ -1020,8 +1032,11 @@ impl ChunkCounter {
         for &(a, n) in &piece.outside {
             if a < self.front_end {
                 self.count.front_reads[a as usize] += n;
-            } else if let Some(reads) = self.select_reads.get_mut(&a) {
-                *reads += n;
+            } else if let Some(k) = a.checked_sub(self.first_addr)
+                && let Some(slot) = self.select_reads.get_mut(k as usize)
+                && *slot != 0
+            {
+                *slot += n;
             }
         }
         self.end_addr = self.end_addr.max(piece.end_addr);
@@ -1030,7 +1045,11 @@ impl ChunkCounter {
     /// The part's count, its arena words and its bus fractions given; and
     /// the most instructions one chunk held.
     pub(crate) fn finish(self, arena_words: u32, outputs: usize) -> (PartCount, usize) {
-        let unread = |a: u64| self.select_reads.get(&a).is_none_or(|&n| n == 0);
+        let unread = |a: u64| {
+            a.checked_sub(self.first_addr)
+                .and_then(|k| self.select_reads.get(k as usize))
+                .is_none_or(|&n| n <= 1)
+        };
         let one_output_selects = self
             .selects
             .iter()
@@ -1590,11 +1609,11 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
         }
         // The select pass over the held selects and muxes, by the builder's
         // counts; an output it drops is unwritten.
-        let mut before: Vec<Vec<Addr>> = Vec::with_capacity(self.held.len());
+        let mut before = Vec::with_capacity(self.held.len());
+        let mut ends = Vec::with_capacity(self.held.len());
         for instr in &self.held {
-            let mut w = Vec::new();
-            instr.writes_into(&mut w);
-            before.push(w);
+            instr.writes_into(&mut before);
+            ends.push(before.len());
         }
         if self.frame.lean_selects {
             one_output_selects(&mut self.held, |a| {
@@ -1604,10 +1623,11 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
             });
         }
         let mut after = Vec::new();
-        for (instr, before) in self.held.iter().zip(&before) {
+        let mut start = 0;
+        for (instr, end) in self.held.iter().zip(ends) {
             after.clear();
             instr.writes_into(&mut after);
-            for &Addr(w) in before {
+            for &Addr(w) in &before[start..end] {
                 if !after.contains(&Addr(w)) {
                     let k = (w - first) as usize;
                     self.written[k / 64] &= !(1 << (k % 64));
@@ -1618,6 +1638,7 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
                     }
                 }
             }
+            start = end;
         }
         // The held reads: check 2 on the written set, then check 3.
         for &(r, idx, min_write) in &self.held_reads {
@@ -1741,7 +1762,29 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
         // Check 9 on every other multiplicity, then their fold at their
         // slots: the multiplicity columns' share of the sums.
         let bound = self.frame.mult_bound;
-        let mut located: [Option<(usize, usize, usize)>; NUM_CHIPS] = [None; NUM_CHIPS];
+        struct WeightedFold<'a> {
+            weights: &'a Weights,
+            fold: SparseFold<GoldilocksExtension>,
+            sum: Vec<FEE>,
+        }
+        struct TableFold<'a> {
+            table: usize,
+            from: usize,
+            real: usize,
+            weighted: Option<WeightedFold<'a>>,
+        }
+        let flush = |run: TableFold<'_>, sums: &mut HashMap<usize, Vec<FEE>>| {
+            if let Some(WeightedFold {
+                weights,
+                mut fold,
+                mut sum,
+            }) = run.weighted
+            {
+                weights.sparse_flush(&mut fold, &mut sum);
+                sums.insert(run.table, sum);
+            }
+        };
+        let mut located: [Option<TableFold<'_>>; NUM_CHIPS] = Default::default();
         for (k, (&slot, &count)) in self.slots.iter().zip(&counts).enumerate() {
             if slot == 0 || slot == SLOT_HELD || !self.is_written(k) {
                 continue;
@@ -1763,34 +1806,55 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
                 continue;
             }
             let global = self.start.rows[c] + row;
-            let (t, from, _) = match located[c] {
-                Some(at) if (at.1..at.1 + at.2).contains(&global) => at,
-                _ => {
-                    let at = self.frame.by_chip[c]
-                        .iter()
-                        .find_map(|&t| match self.frame.tables[t].source {
-                            TableSource::Chip { from, real, .. }
-                                if (from..from + real).contains(&global) =>
-                            {
-                                Some((t, from, real))
-                            }
-                            _ => None,
-                        })
-                        .ok_or_else(|| {
-                            Refusal::Piece(format!("chip {c}'s row {global} sits past its tables"))
-                        })?;
-                    located[c] = Some(at);
-                    at
+            let located = &mut located[c];
+            if !located
+                .as_ref()
+                .is_some_and(|run| (run.from..run.from + run.real).contains(&global))
+            {
+                if let Some(run) = located.take() {
+                    flush(run, &mut self.sums);
                 }
-            };
-            if let Some(weights) = &self.frame.weights[t] {
-                let width = self.frame.tables[t].width;
-                let sum = self
-                    .sums
-                    .entry(t)
-                    .or_insert_with(|| vec![FEE::zero(); width]);
-                sum[col] += FE::from(mult) * &weights.weight(global - from);
+                let (t, from, real) = self.frame.by_chip[c]
+                    .iter()
+                    .find_map(|&t| match self.frame.tables[t].source {
+                        TableSource::Chip { from, real, .. }
+                            if (from..from + real).contains(&global) =>
+                        {
+                            Some((t, from, real))
+                        }
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        Refusal::Piece(format!("chip {c}'s row {global} sits past its tables"))
+                    })?;
+                let weighted = self.frame.weights[t].as_ref().map(|weights| {
+                    let width = self.frame.tables[t].width;
+                    let sum = self
+                        .sums
+                        .remove(&t)
+                        .unwrap_or_else(|| vec![FEE::zero(); width]);
+                    WeightedFold {
+                        weights,
+                        fold: weights.sparse(width),
+                        sum,
+                    }
+                });
+                *located = Some(TableFold {
+                    table: t,
+                    from,
+                    real,
+                    weighted,
+                });
             }
+            let run = located.as_mut().expect("the chip's table fold");
+            if let Some(WeightedFold { weights, fold, sum }) = &mut run.weighted {
+                weights
+                    .sparse_add(fold, global - run.from, col, &FE::from(mult), sum)
+                    .map_err(|e| Refusal::Piece(format!("table {}'s fold: {e:?}", run.table)))?;
+            }
+        }
+        for run in located.into_iter().flatten() {
+            flush(run, &mut self.sums);
         }
         let consts = self
             .consts

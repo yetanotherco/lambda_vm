@@ -2849,6 +2849,11 @@ pub(super) fn verify_blake3_block_compression_using(
     refuse_a_panic(|| {
         let mut plan = verifier_level_plan_using(elf, &format, statement, CapMux::Packed, key)?;
         stamp_plan(lap.take());
+        // The process never returns freed pages on its own (the prover's
+        // allocator posture). Hand back what the plan freed before level 1's
+        // workers grow, so the two do not add up in the peak.
+        let _ = crate::alloc_purge::purge_now();
+        lap.stamp("purge after the plan");
         let verdict = verify_levels_with_points(
             &plan,
             compression.stop(),
@@ -3414,6 +3419,8 @@ fn upper_levels(
         stamp_build(index, &level.build, lap);
         let Level { program, build } = level;
         drop(program);
+        // Hand back the program's pages (level 2's is the largest freed block).
+        let _ = crate::alloc_purge::purge_now();
         lap.stamp(&format!("free level {index}'s program"));
         if !level_more(stop, index, &build) {
             if points.len() != index - 1 {
@@ -3876,16 +3883,19 @@ pub(crate) fn fold_in_pieces<'a>(
     type Folded = Result<(super::pieces::PieceOut, Fractions, Made, f64), String>;
     let mut done: Vec<Option<Folded>> = (0..groups.len()).map(|_| None).collect();
     if fold_on_workers() && workers > 1 {
+        // Only dispatch order changes. The join reads the original group slots.
+        let mut order: Vec<usize> = (0..groups.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(counts.groups[i].instrs));
         let next = std::sync::atomic::AtomicUsize::new(0);
         let results = std::sync::Mutex::new(&mut done);
         std::thread::scope(|scope| {
             for _ in 0..workers.min(groups.len()) {
                 scope.spawn(|| {
                     loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if i >= groups.len() {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&i) = order.get(k) else {
                             return;
-                        }
+                        };
                         let r = fold_caught(i);
                         let failed = r.is_err();
                         if let Ok(mut results) = results.lock() {
