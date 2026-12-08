@@ -56,30 +56,54 @@ pub fn follow(
         }
     }
 
-    eprintln!("Polling the latest block header over HTTP (modulus {modulus})");
+    eprintln!("Polling the block number over HTTP (modulus {modulus})");
     let agent = ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout(Duration::from_secs(5))
         .build();
-    let request = json!({"jsonrpc": "2.0", "id": 1, "method": "eth_getBlockByNumber", "params": ["latest", false]});
+    let mut last_header = None;
     loop {
         let start = Instant::now();
-        let result = agent
-            .post(http_url)
-            .set("Content-Type", "application/json")
-            .send_string(&request.to_string())
-            .ok()
-            .and_then(|response| serde_json::from_reader::<_, Value>(response.into_reader()).ok())
-            .and_then(|response| Head::read(&response["result"]));
-        match result {
-            Some(head) => {
-                if !on_head(head) {
-                    return Err("fetcher stopped".into());
+        let height = rpc_result(&agent, http_url, "eth_blockNumber", json!([]))
+            .and_then(|value| quantity(&value));
+        match height {
+            Some(height) if last_header != Some(height) => {
+                let head = rpc_result(
+                    &agent,
+                    http_url,
+                    "eth_getBlockByNumber",
+                    json!([format!("0x{height:x}"), false]),
+                )
+                .and_then(|value| Head::read(&value))
+                .filter(|head| head.number == height);
+                if let Some(head) = head {
+                    last_header = Some(height);
+                    if !on_head(head) {
+                        return Err("fetcher stopped".into());
+                    }
+                } else {
+                    eprintln!("eth_getBlockByNumber request failed for block {height}");
                 }
             }
-            None => eprintln!("eth_getBlockByNumber request failed"),
+            Some(_) => {}
+            None => eprintln!("eth_blockNumber request failed"),
         }
         thread::sleep(POLL_INTERVAL.saturating_sub(start.elapsed()));
     }
+}
+
+fn rpc_result(agent: &ureq::Agent, url: &str, method: &str, params: Value) -> Option<Value> {
+    let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    let response = agent
+        .post(url)
+        .set("Content-Type", "application/json")
+        .send_string(&request.to_string())
+        .ok()?;
+    if !(200..300).contains(&response.status()) {
+        return None;
+    }
+    let mut reply: Value = serde_json::from_reader(response.into_reader()).ok()?;
+    reply.as_object_mut()?.remove("result")
 }
 
 fn quantity(value: &Value) -> Option<u64> {
