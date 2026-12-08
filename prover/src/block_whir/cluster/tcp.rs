@@ -384,9 +384,9 @@ impl Topology {
     }
 }
 
-/// The largest range end (a cycle) a worker reported since the last
-/// [`take_last_range_end`]: the block's cycle count when a worker owns the
-/// last range, as in a two-machine topology.
+/// The largest range end (a cycle) of a coordinator's ranges, its own and
+/// its workers', since the last [`take_last_range_end`]: the block's cycle
+/// count.
 static LAST_RANGE_END: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Read and reset [`LAST_RANGE_END`].
@@ -4326,6 +4326,7 @@ fn prove_ranges_with(
             .map_err(stop)?;
         let cuts = placed.as_deref().unwrap_or(cuts);
         let own_meta = terminal.describe(&job).map_err(stop)?.0;
+        LAST_RANGE_END.fetch_max(own_meta.end, std::sync::atomic::Ordering::Relaxed);
         let streamed = own_meta.streamed;
         // The block's one SHA256_K table when only earlier ranges make
         // SHA-256 calls: its AIR, and its index among this range's tables
