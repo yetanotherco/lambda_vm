@@ -206,6 +206,28 @@ fn fit(work: u64, rows: usize, words: u64, cap_threads: u64) -> Option<(u32, u32
     Some((grid, block))
 }
 
+/// Rows a bus kernel's block owns (`BUS_ROWS` in `kernels/sumcheck.cu`).
+const BUS_ROWS: u64 = 32;
+
+/// The bus kernels' launch over `rows` rows of a bus of `num_terms` terms,
+/// `words` u64 of shared memory a thread: a block is 32 rows times a chunk of
+/// the terms each 32 threads, so a bus of many terms (a KECCAK_RND table's
+/// local lookups, well over a thousand) is spread over eight warps a row block
+/// instead of one thread walking every term of its row.
+fn bus_launch(rows: u64, num_terms: u64, words: u32) -> LaunchConfig {
+    let chunks = (num_terms / 16).clamp(1, 8) as u32;
+    let block = BUS_ROWS as u32 * chunks;
+    LaunchConfig {
+        grid_dim: (
+            rows.div_ceil(BUS_ROWS).clamp(1, MAX_GRID as u64) as u32,
+            1,
+            1,
+        ),
+        block_dim: (block, 1, 1),
+        shared_mem_bytes: block * words * 8,
+    }
+}
+
 /// The slot file's u64s: the grid pass's first launch (base slots) or the
 /// first later round's (ext3), whichever is wider.
 fn slot_words(rows: usize, num_slots: usize, grid_rows: usize, gruen_rows: usize) -> usize {
@@ -495,16 +517,9 @@ impl<'f> FusedZerocheck<'f> {
         };
         let be = backend()?;
         let q = (self.rows / 4) as u64;
-        let (grid, block) = (
-            q.div_ceil(BLOCK_DIM as u64).clamp(1, MAX_GRID as u64) as u32,
-            BLOCK_DIM,
-        );
+        let config = bus_launch(q, self.num_terms, 12);
+        let grid = config.grid_dim.0;
         let factors = self.source.ptrs;
-        let config = LaunchConfig {
-            grid_dim: (grid, 1, 1),
-            block_dim: (block, 1, 1),
-            shared_mem_bytes: block * 3 * 8,
-        };
         unsafe {
             match self.rows_l.as_mut() {
                 // Each row's bus value kept as well: `L`'s source ([`bus_rows`]).
@@ -551,10 +566,8 @@ impl<'f> FusedZerocheck<'f> {
         };
         let be = backend()?;
         let q = (self.rows / 4) as u64;
-        let (grid, block) = (
-            q.div_ceil(BLOCK_DIM as u64).clamp(1, MAX_GRID as u64) as u32,
-            BLOCK_DIM,
-        );
+        let config = bus_launch(q, second.num_terms, 12);
+        let grid = config.grid_dim.0;
         unsafe {
             self.stream
                 .launch_builder(&be.zc_bus_u)
@@ -567,11 +580,7 @@ impl<'f> FusedZerocheck<'f> {
                 .arg(&second.eq_rho)
                 .arg(&mut self.partials)
                 .arg(&self.source.stride)
-                .launch(LaunchConfig {
-                    grid_dim: (grid, 1, 1),
-                    block_dim: (block, 1, 1),
-                    shared_mem_bytes: block * 3 * 8,
-                })?;
+                .launch(config)?;
         }
         self.reduce(4, grid).map(Some)
     }
@@ -736,7 +745,6 @@ impl<'f> FusedZerocheck<'f> {
         };
         let be = backend()?;
         let rows = self.len as u64;
-        let grid = rows.div_ceil(BLOCK_DIM as u64).clamp(1, MAX_GRID as u64) as u32;
         let q = self.rows / 4;
         let at = (self.width + 1) * q * 3;
         let mut l = self.folded.slice_mut(at..at + q * 3);
@@ -750,11 +758,7 @@ impl<'f> FusedZerocheck<'f> {
                 .arg(&second.num_terms)
                 .arg(&second.constant)
                 .arg(&mut l)
-                .launch(LaunchConfig {
-                    grid_dim: (grid, 1, 1),
-                    block_dim: (BLOCK_DIM, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
+                .launch(bus_launch(rows, second.num_terms, 3))?;
         }
         Ok(())
     }
@@ -802,7 +806,6 @@ impl<'f> FusedZerocheck<'f> {
     fn bus_column(&mut self) -> Result<()> {
         let be = backend()?;
         let rows = self.len as u64;
-        let grid = rows.div_ceil(BLOCK_DIM as u64).clamp(1, MAX_GRID as u64) as u32;
         let q = self.rows / 4;
         let mut l = self
             .folded
@@ -817,11 +820,7 @@ impl<'f> FusedZerocheck<'f> {
                 .arg(&self.num_terms)
                 .arg(&self.constant)
                 .arg(&mut l)
-                .launch(LaunchConfig {
-                    grid_dim: (grid, 1, 1),
-                    block_dim: (BLOCK_DIM, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
+                .launch(bus_launch(rows, self.num_terms, 3))?;
         }
         Ok(())
     }
