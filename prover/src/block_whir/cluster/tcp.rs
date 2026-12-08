@@ -3495,14 +3495,10 @@ fn own_chain<'a>(
     streamed: usize,
 ) -> Result<(OwnChain<'a>, Vec<CommitAssignment<'a>>), Error> {
     let local_streamed = std::mem::take(&mut terminal.committed);
-    // The build committed its streamed groups and (the coordinator's own) its
-    // finish groups before the first global one: a prefix of the labels.
-    let streamed = local_streamed.len().max(streamed);
     if !local_streamed
         .iter()
         .map(|&(index, _)| index)
-        .eq(labels.iter().copied().take(local_streamed.len()))
-        || local_streamed.len() != streamed
+        .eq(labels.iter().copied().take(streamed))
     {
         return Err(fail("coordinator index base disagrees with range order"));
     }
