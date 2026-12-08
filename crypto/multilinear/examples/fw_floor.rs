@@ -85,7 +85,10 @@ fn ledger(proof: &ChainProof<F, Ext>, log: &[(usize, Vec<usize>)]) {
         sum_b += s * 24;
         root_b += round.next_root.map_or(0, |_| 32);
         ood_b += round.ood_value.as_ref().map_or(0, |_| 24);
-        nonce_b += 24;
+        nonce_b += 8 * [round.nonces.folding, round.nonces.ood, round.nonces.query]
+            .iter()
+            .filter(|&&x| x != 0)
+            .count();
         let (cur_vals, cur_elem, cur_paths, next_vals, nq) = match &round.openings {
             RoundOpenings::Base(p) => (
                 p.current.iter().map(|c| c.values.len()).sum::<usize>(),

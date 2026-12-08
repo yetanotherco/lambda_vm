@@ -4688,8 +4688,10 @@ where
     };
     let (check, first_siblings) = current.open::<C>(depth, first)?;
 
+    let mut poc_positions = Vec::new();
     for (i, opening) in current_openings.iter().enumerate() {
         let q = transcript.sample_u64(num_leaves as u64) as usize;
+        poc_positions.push(q);
         let siblings = if i == 0 {
             first_siblings
         } else {
@@ -4703,6 +4705,7 @@ where
             return Err(Error::FoldInconsistent { query: i });
         }
     }
+    whir_round::poc_query_log::record(num_leaves, &poc_positions);
 
     Ok(())
 }
