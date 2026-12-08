@@ -82,14 +82,14 @@ impl Mock {
                     body: serde_json::from_slice(&body).unwrap_or(Value::Null),
                 });
                 let mut stream = stream;
-                let location = if status == 307 {
-                    "Location: /redirect\r\n"
-                } else {
-                    ""
+                let headers = match status {
+                    307 => "Location: /redirect\r\n",
+                    429 => "Retry-After: 1\r\n",
+                    _ => "",
                 };
                 write!(
                     stream,
-                    "HTTP/1.1 {status} X\r\n{location}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    "HTTP/1.1 {status} X\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                     reply.len()
                 )
                 .unwrap();
@@ -218,6 +218,19 @@ fn http_retries_a_server_error_then_succeeds() {
     let outcome = client.post("/proofs/proving", &json!({})).unwrap();
     assert_eq!(outcome, PostOutcome::Accepted { proof_id: Some(1) });
     assert_eq!(mock.requests().len(), 3);
+}
+
+#[test]
+fn http_retries_rate_limiting_after_the_requested_delay() {
+    let mock = Mock::start(vec![(429, "Rate limited"), (200, "{}")]);
+    let mut client = http(&mock.url);
+    let start = std::time::Instant::now();
+    assert_eq!(
+        client.post("/proofs/queued", &json!({})).unwrap(),
+        PostOutcome::Accepted { proof_id: None }
+    );
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    assert_eq!(mock.requests().len(), 2);
 }
 
 #[test]

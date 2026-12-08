@@ -2,7 +2,7 @@
 //! API base URL with a bearer key.
 
 use std::io::Write;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
@@ -59,7 +59,7 @@ impl<W: Write> Sink for DryRun<W> {
 }
 
 /// Posts to `<base_url><path>` with `Authorization: Bearer <key>`. Retries a
-/// transport error or a 5xx; a 4xx other than 409 is final.
+/// transport error, a 5xx or a 429. A 409 means already proved.
 pub struct Http {
     agent: ureq::Agent,
     base_url: String,
@@ -141,6 +141,15 @@ fn proof_id(text: &str) -> Option<u64> {
         .as_u64()
 }
 
+fn retry_after(value: &str) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let date = httpdate::parse_http_date(value).ok()?;
+    Some(date.duration_since(SystemTime::now()).unwrap_or_default())
+}
+
 impl Sink for Http {
     fn post(&mut self, path: &str, body: &Value) -> Result<PostOutcome, String> {
         let url = format!("{}{path}", self.base_url);
@@ -148,6 +157,7 @@ impl Sink for Http {
         let mut wait = self.backoff;
         let mut last = String::new();
         for attempt in 1..=self.attempts {
+            let mut delay = wait;
             let response = self
                 .agent
                 .post(&url)
@@ -163,6 +173,12 @@ impl Sink for Http {
                 }
                 Ok(response) => return Err(format!("POST {path}: HTTP {}", response.status())),
                 Err(ureq::Error::Status(409, _)) => return Ok(PostOutcome::AlreadyProved),
+                Err(ureq::Error::Status(429, response)) => {
+                    last = "HTTP 429".into();
+                    if let Some(after) = response.header("Retry-After").and_then(retry_after) {
+                        delay = delay.max(after);
+                    }
+                }
                 Err(ureq::Error::Status(code, response)) if code < 500 => {
                     let reply = response.into_string().unwrap_or_default();
                     return Err(format!("POST {path}: HTTP {code}: {}", reply.trim()));
@@ -175,7 +191,7 @@ impl Sink for Http {
                 }
             }
             if attempt < self.attempts {
-                std::thread::sleep(wait);
+                std::thread::sleep(delay);
                 wait *= 2;
             }
         }
