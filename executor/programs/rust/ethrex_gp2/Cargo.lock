@@ -287,7 +287,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 [[package]]
 name = "crypto"
 version = "0.1.0"
-source = "git+https://github.com/yetanotherco/ethrex.git?rev=cc84ecdf3530126aea223882e551c2e466f2f9a5#cc84ecdf3530126aea223882e551c2e466f2f9a5"
+source = "git+https://github.com/yetanotherco/ethrex.git?rev=f1881d6db3a5b4412e7dd2339243ca21634b5f37#f1881d6db3a5b4412e7dd2339243ca21634b5f37"
 dependencies = [
  "primitives",
  "zkvm-interface",
@@ -460,7 +460,7 @@ dependencies = [
 [[package]]
 name = "evm"
 version = "0.1.0"
-source = "git+https://github.com/yetanotherco/ethrex.git?rev=cc84ecdf3530126aea223882e551c2e466f2f9a5#cc84ecdf3530126aea223882e551c2e466f2f9a5"
+source = "git+https://github.com/yetanotherco/ethrex.git?rev=f1881d6db3a5b4412e7dd2339243ca21634b5f37#f1881d6db3a5b4412e7dd2339243ca21634b5f37"
 dependencies = [
  "crypto",
  "primitives",
@@ -788,7 +788,7 @@ dependencies = [
 [[package]]
 name = "primitives"
 version = "0.1.0"
-source = "git+https://github.com/yetanotherco/ethrex.git?rev=cc84ecdf3530126aea223882e551c2e466f2f9a5#cc84ecdf3530126aea223882e551c2e466f2f9a5"
+source = "git+https://github.com/yetanotherco/ethrex.git?rev=f1881d6db3a5b4412e7dd2339243ca21634b5f37#f1881d6db3a5b4412e7dd2339243ca21634b5f37"
 
 [[package]]
 name = "proc-macro2"
@@ -1014,7 +1014,7 @@ dependencies = [
 [[package]]
 name = "ssz"
 version = "0.1.0"
-source = "git+https://github.com/yetanotherco/ethrex.git?rev=cc84ecdf3530126aea223882e551c2e466f2f9a5#cc84ecdf3530126aea223882e551c2e466f2f9a5"
+source = "git+https://github.com/yetanotherco/ethrex.git?rev=f1881d6db3a5b4412e7dd2339243ca21634b5f37#f1881d6db3a5b4412e7dd2339243ca21634b5f37"
 dependencies = [
  "crypto",
  "primitives",
@@ -1023,7 +1023,7 @@ dependencies = [
 [[package]]
 name = "stateless"
 version = "0.1.0"
-source = "git+https://github.com/yetanotherco/ethrex.git?rev=cc84ecdf3530126aea223882e551c2e466f2f9a5#cc84ecdf3530126aea223882e551c2e466f2f9a5"
+source = "git+https://github.com/yetanotherco/ethrex.git?rev=f1881d6db3a5b4412e7dd2339243ca21634b5f37#f1881d6db3a5b4412e7dd2339243ca21634b5f37"
 dependencies = [
  "crypto",
  "evm",
@@ -1118,7 +1118,7 @@ dependencies = [
 [[package]]
 name = "trie"
 version = "0.1.0"
-source = "git+https://github.com/yetanotherco/ethrex.git?rev=cc84ecdf3530126aea223882e551c2e466f2f9a5#cc84ecdf3530126aea223882e551c2e466f2f9a5"
+source = "git+https://github.com/yetanotherco/ethrex.git?rev=f1881d6db3a5b4412e7dd2339243ca21634b5f37#f1881d6db3a5b4412e7dd2339243ca21634b5f37"
 dependencies = [
  "crypto",
  "primitives",
