@@ -1350,3 +1350,74 @@ fn a_round_form_proof_on_the_card_is_the_hosts_byte_for_byte() {
         assert_eq!(card, host, "a grouped stack at shrink {shrink}");
     }
 }
+
+/// PoC C (final-wrap design, D-FINALWRAP-astra.md): the two proposed outer
+/// profiles' per-round floor and the design's SUMMED error (every subfold's
+/// exception term, the query term, OOD and batching, summed over rounds,
+/// each round at its own best slack). Diagnostic print only.
+#[test]
+fn poc_c_final_wrap_profiles() {
+    fn profile(lb: usize, n: usize) -> ChainConfig {
+        let mut cfg = ChainConfig::with_security_folds(
+            lb,
+            4,
+            folds(Some(4)),
+            27,
+            144,
+            GrindBits::query_only(18),
+        );
+        cfg.format.final_poly = FinalPoly::vars(9).unwrap();
+        let _ = n;
+        cfg.with_whir_rounds(2, 144, 27).unwrap()
+    }
+    fn summed(cfg: &ChainConfig, n: usize, index: usize) -> (f64, Vec<(usize, f64)>) {
+        let field_size = (math::field::goldilocks::GOLDILOCKS_PRIME as f64).powi(3);
+        let schedule = cfg.schedule(n);
+        let queries = cfg.round_queries(n);
+        let domain_logs = cfg.round_domain_logs(n);
+        let last = cfg.final_round(n).map_or(schedule.len() - 1, |(r, _)| r);
+        let mut vars = n;
+        let mut total = 0.0;
+        let mut per = Vec::new();
+        for round in 0..=last {
+            let index = if round == 0 { index } else { 0 };
+            let root_rate = 2f64.powf(-((domain_logs[round] - vars) as f64) / 2.0);
+            let (best_den, best) = (12..=1000)
+                .map(|den| {
+                    let eta = 1.0 / f64::from(den);
+                    let agreement = root_rate + eta;
+                    let list = (1.0 / (2.0 * eta * root_rate)).floor();
+                    let mut e = 0.0;
+                    for fold in 1..=schedule[round] + index {
+                        let domain = (1u64 << (domain_logs[round] + index - fold)) as f64;
+                        let degree = ((1u64 << (vars + index - fold)) - 1) as f64;
+                        e += (fold_exceptions(domain, degree, agreement, 1.0) + 3.0 * list)
+                            / field_size;
+                    }
+                    e += agreement.powf(queries[round] as f64)
+                        * 2f64.powi(-i32::from(cfg.grind.query));
+                    if round > 0 {
+                        e += (1u64 << vars) as f64 * list.powi(2) / (2.0 * field_size);
+                        e += list * (queries[round - 1] + 2) as f64 / field_size;
+                    }
+                    (den, e)
+                })
+                .fold((0, f64::INFINITY), |a, b| if b.1 < a.1 { b } else { a });
+            per.push((best_den, -best.log2()));
+            total += best;
+            vars -= schedule[round];
+        }
+        (-total.log2(), per)
+    }
+    for (label, lb, n, index) in [("x8", 3, 27, 0), ("x16", 4, 26, 1)] {
+        let cfg = profile(lb, n);
+        let floor = per_round_floor(&cfg, n, index, LIST_THEOREM_SLACK_FACTOR);
+        let (sum, per) = summed(&cfg, n, index);
+        println!(
+            "POC_C {label}: queries {:?} domains {:?} final {:?} per-round floor {floor:.3} bits, summed {sum:.3} bits, per round (denominator, bits) {per:?}",
+            cfg.round_queries(n),
+            cfg.round_domain_logs(n),
+            cfg.final_round(n)
+        );
+    }
+}
