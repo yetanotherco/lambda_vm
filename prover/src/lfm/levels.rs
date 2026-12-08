@@ -3457,13 +3457,6 @@ pub(crate) type Level1Pieces = (
     Vec<Vec<crate::tables::types::FEE>>,
 );
 
-/// The threads that count level 1's parts at most.
-#[cfg_attr(test, allow(dead_code))]
-const COUNT_WORKERS: usize = 12;
-/// The threads that emit, check and fold level 1's group pieces, a chunk of
-/// each at a time.
-const PIECE_WORKERS: usize = 12;
-
 /// ★ Level 1 derived in pieces, for the verifier under the evaluation
 /// binding: never the whole program, never its columns.
 /// 1. The count pass ([`WhirBlockPlan::count_closed_block_parts`],
@@ -3646,7 +3639,7 @@ pub(crate) fn shape_in_pieces<'a>(
     #[cfg(not(test))]
     let count_workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
-        .min(COUNT_WORKERS);
+        .min(super::pieces::PIECE_WORKER_LIMIT);
     let mut counts = plan.count_parts(of, count_workers)?;
     let b3_lean = plan.closed_block_builder().b3_lean();
     #[allow(unused_mut)]
@@ -3863,7 +3856,9 @@ pub(crate) fn fold_in_pieces<'a>(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fold_group(i)))
             .unwrap_or_else(|panic| Err(panicked(i + 1, panic)))
     };
-    let workers = machine.saturating_sub(1).clamp(1, PIECE_WORKERS);
+    let workers = machine
+        .saturating_sub(1)
+        .clamp(1, super::pieces::PIECE_WORKER_LIMIT);
     // A test instrument's worker count, set on this thread (never read
     // from the environment by the verifier).
     #[cfg(test)]
@@ -3878,9 +3873,9 @@ pub(crate) fn fold_in_pieces<'a>(
     if fold_on_workers() && workers > 1 {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let results = std::sync::Mutex::new(&mut done);
-        std::thread::scope(|scope| {
+        super::pieces::piece_worker_pool().in_place_scope(|scope| {
             for _ in 0..workers.min(groups.len()) {
-                scope.spawn(|| {
+                scope.spawn(|_| {
                     loop {
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if i >= groups.len() {

@@ -9,6 +9,7 @@
 //! padding contributes zero. A failed check returns an error.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use math::field::traits::IsPrimeField;
 use multilinear::mle::PointWeights;
@@ -22,6 +23,24 @@ use super::compiler::{
 use super::instr::{Addr, Instr};
 use super::validator::{self, LfmViolation, RowStarts};
 use super::wlfm::{TableRows, TableSource};
+
+pub(super) const PIECE_WORKER_LIMIT: usize = 12;
+
+/// Keep the count and fold workers alive so they can reuse their allocator
+/// caches across passes and verifications.
+pub(super) fn piece_worker_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(PIECE_WORKER_LIMIT);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .thread_name(|i| format!("lfm-piece-{i}"))
+            .build()
+            .expect("build the verifier's piece worker pool")
+    })
+}
 
 /// A table's row weights at its point.
 pub(crate) type Weights = PointWeights<GoldilocksExtension>;

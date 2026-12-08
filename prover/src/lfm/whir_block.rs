@@ -1421,26 +1421,23 @@ impl WhirBlockPlan {
             groups.iter().map(|&g| count_group(g)).collect()
         } else {
             let next = std::sync::atomic::AtomicUsize::new(0);
-            let mut out: Vec<(usize, Result<GroupCount, String>)> = std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..workers.min(groups.len()).max(1))
-                    .map(|_| {
-                        scope.spawn(|| {
-                            let mut out = Vec::new();
-                            loop {
-                                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                let Some(&g) = groups.get(k) else {
-                                    return out;
-                                };
-                                out.push((k, count_group(g)));
-                            }
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-                    .collect()
+            let mut out: Vec<_> = (0..workers.min(groups.len())).map(|_| Vec::new()).collect();
+            super::pieces::piece_worker_pool().in_place_scope(|scope| {
+                for worker_out in &mut out {
+                    let next = &next;
+                    let count_group = &count_group;
+                    scope.spawn(move |_| {
+                        loop {
+                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&g) = groups.get(k) else {
+                                return;
+                            };
+                            worker_out.push((k, count_group(g)));
+                        }
+                    });
+                }
             });
+            let mut out: Vec<_> = out.into_iter().flatten().collect();
             out.sort_by_key(|(k, _)| *k);
             if out.len() != groups.len() {
                 return Err(format!(
