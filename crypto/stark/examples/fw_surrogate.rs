@@ -296,11 +296,98 @@ fn stats(label: &str, mut v: Vec<f64>) {
     );
 }
 
+fn rss() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    status
+        .lines()
+        .filter(|l| l.starts_with("VmRSS") || l.starts_with("VmHWM"))
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+type Decoded = (
+    stark::multilinear_table::MultiProof<Fp, Ext>,
+    Vec<stark::multilinear_table::BatchedArgue<Ext>>,
+    Vec<multilinear::stacked_eval::StackedProof<Fp, Ext>>,
+    Vec<FieldElement<Ext>>,
+);
+
+/// A process that only builds the key, then decodes and verifies `path`.
+fn verify_only(lb: usize, scale: usize, reps: usize, path: &str) {
+    println!("MEM start {}", rss());
+    let bytes = std::fs::read(path).unwrap();
+    let t = Instant::now();
+    let cfg = config(lb);
+    let shapes = shapes(scale);
+    let options = ProofOptions::default_test_options();
+    let airs: Vec<Air> = shapes.iter().map(|s| air(s, &options)).collect();
+    let dims: Vec<(usize, usize)> = shapes.iter().map(|s| (s.width, s.log_rows)).collect();
+    let sizes = [shapes.len()];
+    let stacks = global_layouts(&dims, &sizes, cfg.format.stack).expect("the stacks");
+    let layouts: Vec<TableLayout<'_, Fp, Ext>> = airs
+        .iter()
+        .zip(&shapes)
+        .map(|(air, s)| {
+            TableLayout::new(
+                air.constraint_program(),
+                air.constraints_meta(),
+                air.bus_interactions(),
+                s.width,
+                s.log_rows,
+                Uniforms::default(),
+            )
+            .expect("a layout")
+        })
+        .collect();
+    let statements: Vec<TableStatement<'_, Fp, Ext>> =
+        layouts.iter().map(|l| l.statement()).collect();
+    let domains: Vec<Domain<Fp>> = stacks
+        .iter()
+        .map(|l| Domain::new(l.n_stack() + cfg.log_blowup).unwrap())
+        .collect();
+    println!("KEY built in {:.3} ms · {}", t.elapsed().as_secs_f64() * 1e3, rss());
+    let mut times = Vec::new();
+    for i in 0..reps + 1 {
+        let t = Instant::now();
+        let d: Decoded = bincode::deserialize(&bytes).unwrap();
+        let mut transcript = multilinear::whir_hash::whir_sponge();
+        multilinear_block::block_verify_with::<Fp, Ext, _>(
+            &d.0,
+            &d.3,
+            &d.1,
+            &d.2,
+            &[],
+            &statements,
+            &stacks,
+            &domains,
+            &sizes,
+            &FieldElement::<Ext>::zero(),
+            &cfg,
+            &mut transcript,
+            VerifierChecks::ALL,
+            None,
+        )
+        .expect("verifies");
+        times.push(t.elapsed().as_secs_f64() * 1e3);
+        if i == 0 {
+            println!("VERIFY-ONLY first decode+verify {:.3} ms · {}", times[0], rss());
+        }
+    }
+    if reps > 0 {
+        stats("decode+verify", times[1..].to_vec());
+    }
+    println!("MEM end {}", rss());
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let lb: usize = args.get(1).map_or(3, |s| s.parse().unwrap());
     let reps: usize = args.get(2).map_or(30, |s| s.parse().unwrap());
     let scale: usize = args.get(3).map_or(1, |s| s.parse().unwrap());
+    if let Ok(path) = std::env::var("FW_VERIFY_ONLY") {
+        return verify_only(lb, scale, reps, &path);
+    }
     let cfg = config(lb);
     let shapes = shapes(scale);
     println!(
@@ -360,6 +447,10 @@ fn main() {
     .expect("prove");
     println!("PROVE argue+open {:.2} s", t.elapsed().as_secs_f64());
     let bytes = bincode::serialize(&(&proved.0, &proved.1, &proved.2, &proved.4)).unwrap();
+    if let Ok(path) = std::env::var("FW_SAVE") {
+        std::fs::write(&path, &bytes).unwrap();
+        println!("SAVED {path}");
+    }
     let argue_bytes = bincode::serialize(&proved.1).unwrap().len();
     let open_bytes = bincode::serialize(&proved.0.columns).unwrap().len();
     println!(
