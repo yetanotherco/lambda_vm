@@ -2242,7 +2242,7 @@ fn build_of_program(
 /// admission (the validator's checks at once,
 /// [`super::validator::validate_at_once`]) beside its build, and the program
 /// refused unless admitted, before its build is read.
-fn build_level_admitting(
+pub(crate) fn build_level_admitting(
     program: LfmProgram,
     rounds: Option<u8>,
     at: (LevelStop, usize),
