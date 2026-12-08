@@ -4,7 +4,7 @@
 #   ./build.sh st   one thread (stable 1.94.0): pkg/ (bundler, what EthProofs
 #                   imports today), pkg-node/ (Node, CommonJS), pkg-web/
 #   ./build.sh mt   threads (nightly + build-std, wasm-bindgen-rayon):
-#                   pkg-mt/ (bundler), pkg-mt-web/ (web; also what node-mt.mjs loads)
+#                   pkg-mt-web/ (web target: browsers, bundlers, and node-mt.mjs)
 #
 # Needs wasm-bindgen-cli 0.2.106 (`cargo install wasm-bindgen-cli --version
 # 0.2.106 --locked`) and the wasm32-unknown-unknown target. wasm-opt is used
@@ -39,14 +39,24 @@ mt)
   # The linker flags make the memory shared and imported, and export the TLS
   # symbols wasm-bindgen's thread support initialises per worker. Main stack 8 MiB.
   RUSTFLAGS='-C target-feature=+atomics,+bulk-memory,+mutable-globals -C link-arg=-zstack-size=8388608 -C link-arg=--shared-memory -C link-arg=--import-memory -C link-arg=--max-memory=4294967296 -C link-arg=--export=__wasm_init_tls -C link-arg=--export=__tls_size -C link-arg=--export=__tls_align -C link-arg=--export=__tls_base' \
-    cargo "+$NIGHTLY" build --release --target wasm32-unknown-unknown --features threads \
+    cargo "+$NIGHTLY" build --release --target wasm32-unknown-unknown --features "threads${EXTRA_FEATURES:+,$EXTRA_FEATURES}" \
     --target-dir target-mt -Z build-std=panic_abort,std
   WASM=target-mt/wasm32-unknown-unknown/release/$NAME.wasm
-  export WASM_BINDGEN_THREADS_STACK_SIZE=$((8 << 20))
-  for t in web:pkg-mt-web nodejs:pkg-mt-node; do
-    wasm-bindgen --target "${t%%:*}" --out-dir "${t##*:}" "$WASM"
-    opt "${t##*:}/${NAME}_bg.wasm"
-  done
+  OUT=${MT_OUT:-pkg-mt-web}
+  wasm-bindgen --target web --out-dir "$OUT" "$WASM"
+  opt "$OUT/${NAME}_bg.wasm"
+  # wasm-bindgen-rayon's worker imports the package by its directory
+  # (`import('../../..')`): a manifest naming the entry lets bundlers (and
+  # test-serve.mjs) resolve it.
+  cat > "$OUT/package.json" <<JSON
+{
+  "name": "lambda-vm-wasm-stark-verifier-threads",
+  "type": "module",
+  "main": "${NAME}.js",
+  "types": "${NAME}.d.ts",
+  "sideEffects": ["./snippets/*"]
+}
+JSON
   ;;
 *)
   echo "usage: $0 st|mt" >&2

@@ -24,7 +24,7 @@ pub use std::thread::{Scope, ScopedJoinHandle, scope};
 pub use serial::{Scope, ScopedJoinHandle, scope};
 
 #[cfg(all(target_family = "wasm", target_feature = "atomics", feature = "parallel"))]
-pub use pooled::{Scope, ScopedJoinHandle, scope};
+pub use pooled::{Scope, ScopedJoinHandle, pool_sites, scope, set_pool_filter, set_pool_spawns};
 
 /// `std::thread::available_parallelism` natively; on wasm the rayon pool's
 /// size (1 without threads).
@@ -123,6 +123,45 @@ mod pooled {
         static IN_TASK: Cell<bool> = const { Cell::new(false) };
     }
 
+    /// Whether scopes off the pool queue their spawns on it (else they run
+    /// them serially, as on a pool thread).
+    static POOL_SPAWNS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+    /// Diagnostics: turn the pooled spawns off (or back on).
+    pub fn set_pool_spawns(on: bool) {
+        POOL_SPAWNS.store(on, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Diagnostics: pool only the scopes opened at a location containing one
+    /// of these words (`file.rs:line`); `None` pools every scope.
+    static POOL_FILTER: Mutex<Option<Vec<String>>> = Mutex::new(None);
+    /// Diagnostics: the pooled scopes' locations and their spawns.
+    static POOL_SITES: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+
+    pub fn set_pool_filter(words: Option<Vec<String>>) {
+        *POOL_FILTER.lock().unwrap() = words;
+    }
+
+    pub fn pool_sites() -> Vec<(String, usize)> {
+        POOL_SITES.lock().unwrap().clone()
+    }
+
+    fn pool_here(at: &core::panic::Location<'_>) -> bool {
+        let here = format!("{}:{}", at.file(), at.line());
+        let on = match &*POOL_FILTER.lock().unwrap() {
+            None => true,
+            Some(words) => words.iter().any(|w| here.contains(w.as_str())),
+        };
+        if on {
+            let mut sites = POOL_SITES.lock().unwrap();
+            match sites.iter_mut().find(|(s, _)| *s == here) {
+                Some((_, n)) => *n += 1,
+                None => sites.push((here, 1)),
+            }
+        }
+        on
+    }
+
     enum State<'a, T> {
         Pending(Box<dyn FnOnce() -> T + Send + 'a>),
         Running,
@@ -201,12 +240,16 @@ mod pooled {
 
     /// `std::thread::scope`'s signature. Every spawn is finished (run or
     /// waited for) before it returns.
+    #[track_caller]
     pub fn scope<'env, F, T>(f: F) -> T
     where
         F: for<'scope> FnOnce(&'scope Scope<'scope, 'env>) -> T,
     {
+        let at = core::panic::Location::caller();
         let scope = Scope {
-            pooled: rayon::current_thread_index().is_none(),
+            pooled: rayon::current_thread_index().is_none()
+                && POOL_SPAWNS.load(core::sync::atomic::Ordering::Relaxed)
+                && pool_here(at),
             tasks: Mutex::new(Vec::new()),
             scope: PhantomData,
             env: PhantomData,

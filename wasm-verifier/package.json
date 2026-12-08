@@ -1,0 +1,65 @@
+{
+  "name": "@ethproofs/lambda-vm-wasm-stark-verifier",
+  "version": "0.1.0",
+  "description": "WASM build of the Lambda VM block proof verifier: verify Lambda VM proofs in browsers and Node.js",
+  "type": "module",
+  "main": "pkg/lambda_vm_wasm_stark_verifier.js",
+  "module": "pkg/lambda_vm_wasm_stark_verifier.js",
+  "types": "pkg/lambda_vm_wasm_stark_verifier.d.ts",
+  "exports": {
+    ".": {
+      "types": "./pkg/lambda_vm_wasm_stark_verifier.d.ts",
+      "import": "./pkg/lambda_vm_wasm_stark_verifier.js",
+      "require": "./pkg/lambda_vm_wasm_stark_verifier.js"
+    },
+    "./threads": {
+      "types": "./pkg-mt-web/lambda_vm_wasm_stark_verifier.d.ts",
+      "import": "./pkg-mt-web/lambda_vm_wasm_stark_verifier.js"
+    },
+    "./pkg/*": "./pkg/*",
+    "./pkg-mt-web/*": "./pkg-mt-web/*"
+  },
+  "files": [
+    "pkg/",
+    "pkg-mt-web/",
+    "README.md",
+    "test-browser.html",
+    "test-serve.mjs"
+  ],
+  "sideEffects": [
+    "./pkg-mt-web/snippets/*"
+  ],
+  "scripts": {
+    "build": "./build.sh st",
+    "build:threads": "./build.sh mt",
+    "build:all": "./build.sh st && ./build.sh mt",
+    "test:node": "node test-node.cjs",
+    "test:threads": "node node-mt.mjs",
+    "test:browser": "node test-serve.mjs",
+    "prepublishOnly": "test -f pkg/lambda_vm_wasm_stark_verifier_bg.wasm && test -f pkg-mt-web/lambda_vm_wasm_stark_verifier_bg.wasm || { echo 'ERROR: run npm run build:all first'; exit 1; }"
+  },
+  "keywords": [
+    "wasm",
+    "webassembly",
+    "stark",
+    "whir",
+    "verifier",
+    "lambda-vm",
+    "zkvm",
+    "zero-knowledge",
+    "ethereum",
+    "ethproofs"
+  ],
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yetanotherco/lambda_vm",
+    "directory": "wasm-verifier"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

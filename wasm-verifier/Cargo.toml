@@ -18,19 +18,22 @@ default = []
 # (Node). Needs nightly with `+atomics,+bulk-memory,+mutable-globals` and
 # `-Z build-std` (see build.sh).
 threads = ["dep:wasm-bindgen-rayon", "dep:rayon", "dep:dlmalloc"]
+# Diagnostics: the threads build on std's allocator instead of src/alloc.rs.
+std-alloc = []
 
 [dependencies]
 # The verifier lives in the prover crate behind `parallel` (rayon). Without
 # the `threads` feature rayon runs every job on the calling thread.
 prover = { package = "lambda-vm-prover", path = "../prover", default-features = false, features = ["parallel"] }
 executor = { path = "../executor" }
+math = { path = "../crypto/math" }
 blake3 = { version = "1.8.5", default-features = false, features = ["std", "pure"] }
 wasm-bindgen = "=0.2.106"
 console_error_panic_hook = "0.1"
 rayon = { version = "1.11", optional = true }
 wasm-bindgen-rayon = { version = "1.3", optional = true }
 # The threads build's sharded allocator (src/alloc.rs).
-dlmalloc = { version = "0.2.11", optional = true }
+dlmalloc = { version = "=0.2.11", optional = true }
 
 [profile.release]
 opt-level = 3

@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lambda VM verifier</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 14px/1.4 ui-monospace, monospace; margin: 16px; }
+</style>
+</head>
+<body>
+<p>Lambda VM block proof verifier (WASM). Query: <code>?mode=st|mt&amp;threads=N&amp;proof=&lt;file&gt;&amp;vk=&lt;file&gt;</code>
+(files under <code>/data/</code>, see test-serve.mjs).</p>
+<pre id="log"></pre>
+<script type="module">
+const q = new URLSearchParams(location.search);
+const mode = q.get('mode') || 'mt';
+const threads = Number(q.get('threads') || navigator.hardwareConcurrency);
+const proofName = q.get('proof');
+const vkName = q.get('vk');
+const out = document.getElementById('log');
+const log = (s) => (out.textContent += s + '\n');
+async function report(result) {
+  log(JSON.stringify(result));
+  await fetch('/result', { method: 'POST', body: JSON.stringify(result) });
+}
+log(`crossOriginIsolated ${self.crossOriginIsolated}, ${navigator.hardwareConcurrency} cores, mode ${mode}`);
+const [proof, vk] = await Promise.all(
+  [proofName, vkName].map((n) => fetch('/data/' + n).then((r) => r.arrayBuffer()).then((b) => new Uint8Array(b)))
+);
+if (mode === 'st') {
+  // EthProofs' loader today: import, main(), verify_stark on the page's thread.
+  const pkg = await import('./pkg-web/lambda_vm_wasm_stark_verifier.js');
+  const wasm = await pkg.default();
+  pkg.main();
+  const runs = [];
+  for (let i = 0; i < 2; i++) {
+    const t = performance.now();
+    let valid, error;
+    try {
+      valid = pkg.verify_stark(proof, vk);
+    } catch (e) {
+      error = String(e);
+    }
+    runs.push({ valid, error, secs: (performance.now() - t) / 1000 });
+  }
+  const memMiB = Math.round(wasm.memory.buffer.byteLength / 2 ** 20);
+  await report({ mode, threads: 1, proof: proofName, memMiB, runs });
+} else {
+  // Threads: the verifier runs in a dedicated worker (a page's own thread
+  // may not block, and rayon's waits block).
+  const worker = new Worker(new URL('./browser-worker.mjs', import.meta.url), { type: 'module' });
+  worker.onmessage = (e) => report({ mode, proof: proofName, crossOriginIsolated: self.crossOriginIsolated, ...e.data });
+  worker.onerror = (e) => report({ mode, proof: proofName, error: String(e.message) });
+  worker.postMessage({ threads, proof, vk }, [proof.buffer, vk.buffer]);
+}
+</script>
+</body>
+</html>

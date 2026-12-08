@@ -26,7 +26,35 @@ pub use wasm_bindgen_rayon::init_thread_pool;
 #[cfg(all(feature = "threads", target_arch = "wasm32"))]
 mod alloc;
 
+/// Diagnostics (threads build): whether the verifier's scoped spawns run on
+/// the pool (default) or serially on the calling thread.
 #[cfg(all(feature = "threads", target_arch = "wasm32"))]
+#[wasm_bindgen]
+pub fn set_pool_spawns(on: bool) {
+    math::thread::set_pool_spawns(on);
+}
+
+/// Diagnostics (threads build): pool only the scopes opened at locations
+/// containing one of these comma-separated words; empty pools every scope.
+#[cfg(all(feature = "threads", target_arch = "wasm32"))]
+#[wasm_bindgen]
+pub fn set_pool_filter(words: &str) {
+    let words: Vec<String> = words.split(',').filter(|w| !w.is_empty()).map(String::from).collect();
+    math::thread::set_pool_filter((!words.is_empty()).then_some(words));
+}
+
+/// Diagnostics (threads build): the pooled scopes' locations and spawn counts.
+#[cfg(all(feature = "threads", target_arch = "wasm32"))]
+#[wasm_bindgen]
+pub fn pool_sites() -> String {
+    math::thread::pool_sites()
+        .iter()
+        .map(|(at, n)| format!("{at} x{n}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+#[cfg(all(feature = "threads", target_arch = "wasm32", not(feature = "std-alloc")))]
 #[global_allocator]
 static GLOBAL: alloc::ShardedDlmalloc = alloc::ShardedDlmalloc;
 

@@ -91,10 +91,12 @@ impl Heap {
     }
 
     fn try_lock(&self) -> Option<Guard<'_>> {
+        // Lazily: a guard built for a failed attempt would unlock the holder's
+        // lock when dropped.
         self.locked
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
-            .then_some(Guard(self))
+            .then(|| Guard(self))
     }
 
     fn lock(&self) -> Guard<'_> {
