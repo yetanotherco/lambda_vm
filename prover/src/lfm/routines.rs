@@ -57,7 +57,7 @@ thread_local! {
 }
 
 thread_local! {
-    static WALK_NS: std::cell::Cell<[u64; 5]> = const { std::cell::Cell::new([0; 5]) };
+    static WALK_NS: std::cell::Cell<[u64; 8]> = const { std::cell::Cell::new([0; 8]) };
 }
 
 /// PoC A walk counters: 0 scratch runs (carried loops), 1 skipped instances
@@ -78,8 +78,8 @@ pub(crate) fn add_count(n: u64) {
     });
 }
 
-pub(crate) fn take_walk() -> [u64; 5] {
-    WALK_NS.with(|c| c.replace([0; 5]))
+pub(crate) fn take_walk() -> [u64; 8] {
+    WALK_NS.with(|c| c.replace([0; 8]))
 }
 
 thread_local! {
@@ -473,9 +473,18 @@ mod census_corpus {
                 super::prof_arm();
             }
             let t = Instant::now();
-            let mut b = plan.closed_block_builder();
-            b.set_routine_skip();
-            plan.walk_closed_onto(&mut b)?;
+            let threads: usize = std::env::var("POCA_THREADS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1);
+            let b = if threads > 1 {
+                plan.walk_closed_parallel(threads)?
+            } else {
+                let mut b = plan.closed_block_builder();
+                b.set_routine_skip();
+                plan.walk_closed_onto(&mut b)?;
+                b
+            };
             if profile {
                 let ev = super::prof_take();
                 let mut by: BTreeMap<&str, [usize; NUM_CHIPS]> = BTreeMap::new();
@@ -561,6 +570,7 @@ mod census_corpus {
                     "walk_seq_scratch_ms": walk_parts[0] as f64 / 1e6, "walk_seq_skip_ms": walk_parts[1] as f64 / 1e6,
                     "walk_seq_skipped": walk_parts[2],
                     "walk_loop_scratch_ms": walk_parts[3] as f64 / 1e6, "walk_loop_skip_ms": walk_parts[4] as f64 / 1e6,
+                    "incl_loop_ms": walk_parts[5] as f64 / 1e6, "incl_seq_ms": walk_parts[6] as f64 / 1e6, "incl_call_ms": walk_parts[7] as f64 / 1e6,
                     "templates": templates, "loops": loops, "instances": instances,
                     "residue_rows": residue_rows, "rows": totals.iter().sum::<usize>(),
                     "rows_by_chip": totals, "fallbacks": fallbacks,
@@ -571,8 +581,15 @@ mod census_corpus {
             }
             // The prover's program under the layout, admitted, folded flat.
             let t = Instant::now();
-            let (program, _, _) = plan.closed_block_program_marked_timed(true)?;
+            let (program, _, (emit_walk_s, emit_compile_s)) = plan.closed_block_program_marked_timed(true)?;
             let prove_emit_s = t.elapsed().as_secs_f64();
+            println!("POCA-E {block} prover walk {:.1} ms compile {:.1} ms", emit_walk_s * 1e3, emit_compile_s * 1e3);
+            super::set_layout(false);
+            let t = Instant::now();
+            let (p0, _, (w0, c0)) = plan.closed_block_program_marked_timed(true)?;
+            println!("POCA-E {block} today's walk {:.1} ms compile {:.1} ms rows {} ({:.1} s total)", w0 * 1e3, c0 * 1e3, p0.instrs.len(), t.elapsed().as_secs_f64());
+            drop(p0);
+            super::set_layout(true);
             let t = Instant::now();
             crate::lfm::validator::validate(&program)
                 .map_err(|e| format!("the laid-out program is not admissible: {e:?}"))?;
@@ -1071,6 +1088,8 @@ pub(crate) struct Template {
     /// Reads from outside the instance each frame cell nobody inside reads
     /// is expected to get (the multiplicity the template carries).
     pub(crate) ext_reads: u64,
+    /// Which components are arena positions (a hint's index), not cells.
+    pub(crate) hint_comps: Vec<bool>,
 }
 
 impl Template {
@@ -1126,7 +1145,7 @@ pub(crate) struct CallT {
     pub(crate) first: u64,
     pub(crate) frame: u64,
     pub(crate) inputs0: HashMap<u64, usize>,
-    pub(crate) ret: Box<dyn std::any::Any>,
+    pub(crate) ret: Box<dyn std::any::Any + Send>,
 }
 
 impl Rt {
@@ -1220,6 +1239,7 @@ pub(crate) fn make_template_x(
         }
     }
     let mut hidx: Vec<(Option<usize>, i64)> = Vec::new();
+    let hint_comp_set: RefCell<Vec<usize>> = RefCell::new(Vec::new());
     let mut hint_arena = 0u32;
     let comp_anchor: RefCell<Vec<usize>> = RefCell::new(Vec::new());
     let mut abs: Vec<u64> = Vec::new();
@@ -1331,6 +1351,7 @@ pub(crate) fn make_template_x(
                                 }
                             }
                         };
+                        hint_comp_set.borrow_mut().push(comp);
                         hidx.push((Some(comp), x as i64 - a0[i].0 as i64));
                     }
                     None => {
@@ -1438,6 +1459,10 @@ pub(crate) fn make_template_x(
             hidx,
             hint_arena,
             ext_reads,
+            hint_comps: {
+                let set = hint_comp_set.into_inner();
+                (0..comp_anchor.len()).map(|c| set.contains(&c)).collect()
+            },
         },
         comp_anchor,
         abs,
@@ -1775,7 +1800,7 @@ pub(crate) mod structured {
         emit_rows(&instrs, b3l_first).into_array()
     }
 
-    fn cols_of(t: &Template, consts: &[u64], learned: &[u64]) -> Cols {
+    fn cols_of(t: &Template, consts: &[u64], varying: &[usize], learned: &[u64]) -> Cols {
         // The body's own reads of its cells; the multiplicities laid out are
         // those plus the reads from outside the first instance got.
         let mut inner = vec![0u64; t.frame_len as usize];
@@ -1865,14 +1890,20 @@ pub(crate) mod structured {
             diff(&g, ncomp - 1, &mut comps);
         }
         let mut abs: HashMap<(usize, usize), Vec<(usize, usize, usize)>> = HashMap::new();
-        if t.abs > 0 {
+        if t.abs > 0 || !varying.is_empty() {
             let marks: Vec<u64> = (0..t.abs).map(|i| (i as u64 + 1) << MARK).collect();
+            // Constants that differ between the template's loops (a group's
+            // own) are marked too, after the loop-constant cells.
+            let mut cmarks = consts.to_vec();
+            for (j, &idx) in varying.iter().enumerate() {
+                cmarks[idx] = (t.abs as u64 + j as u64 + 1) << MARK;
+            }
             let ctx = Ctx {
                 fb: REF,
                 bases: &base_ref,
                 pad: REF,
                 abs: &marks,
-                consts,
+                consts: &cmarks,
             };
             let g = render(t, body, &ctx, 0);
             for c in 0..NUM_CHIPS {
@@ -1988,10 +2019,19 @@ pub(crate) mod structured {
         use crate::lfm::pieces::fixed_sums;
         use crate::lfm::wlfm::{ProgramRows, check_digested_points, table_rows, wlfm_chunk_log};
         let t0 = std::time::Instant::now();
-        let mut b = plan.closed_block_builder();
+        let threads: usize = std::env::var("POCA_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        let b = if threads > 1 {
+            plan.walk_closed_parallel(threads)?
+        } else {
+            let mut b = plan.closed_block_builder();
+            b.set_routine_skip();
+            plan.walk_closed_onto(&mut b)?;
+            b
+        };
         let b3_lean = b.b3_lean();
-        b.set_routine_skip();
-        plan.walk_closed_onto(&mut b)?;
         let walk = t0.elapsed().as_secs_f64();
         let (instrs, reads, next, rt, zero) = b.finish_skipped();
         let laid = lay_out_skipped(instrs, reads, next, rt, zero);
@@ -2088,17 +2128,47 @@ pub(crate) mod structured {
             ..
         } = laid;
         let mut sums: HashMap<usize, Vec<FEE>> = HashMap::new();
-        // The residue, segment by segment.
+        // The residue, segment by segment (on `POCA_THREADS` threads).
+        let threads: usize = std::env::var("POCA_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .map_err(|e| e.to_string())?;
         let t = std::time::Instant::now();
-        for (mut seg, first) in segments {
-            for i in &mut seg {
-                backfill(i, &mut |a| reads.get(a.0 as usize).copied().unwrap_or(0));
-            }
-            let groups = emit_rows(&seg, first[chip::B3L]).into_array();
-            for (c, g) in groups.into_iter().enumerate() {
-                if g.real_rows > 0 {
-                    fold_chip(frame, c, first[c], &g.unpadded(), &mut sums)
-                        .map_err(|r| r.text())?;
+        {
+            use rayon::prelude::*;
+            let chunk = segments.len().div_ceil(threads * 8).max(1);
+            let partial: Vec<Result<HashMap<usize, Vec<FEE>>, String>> = pool.install(|| {
+                segments
+                    .into_par_iter()
+                    .chunks(chunk)
+                    .map(|segs| {
+                        let mut sums: HashMap<usize, Vec<FEE>> = HashMap::new();
+                        for (mut seg, first) in segs {
+                            for i in &mut seg {
+                                backfill(i, &mut |a| reads.get(a.0 as usize).copied().unwrap_or(0));
+                            }
+                            let groups = emit_rows(&seg, first[chip::B3L]).into_array();
+                            for (c, g) in groups.into_iter().enumerate() {
+                                if g.real_rows > 0 {
+                                    fold_chip(frame, c, first[c], &g.unpadded(), &mut sums)
+                                        .map_err(|r| r.text())?;
+                                }
+                            }
+                        }
+                        Ok(sums)
+                    })
+                    .collect()
+            });
+            for p in partial {
+                for (tab, v) in p? {
+                    let sum = sums.entry(tab).or_insert_with(|| vec![FEE::zero(); v.len()]);
+                    for (x, y) in sum.iter_mut().zip(&v) {
+                        *x += y.clone();
+                    }
                 }
             }
         }
@@ -2122,13 +2192,41 @@ pub(crate) mod structured {
         // Templates' columns.
         let t = std::time::Instant::now();
         let mut cols: Vec<Option<Cols>> = (0..rt.templates.len()).map(|_| None).collect();
+        // Each template's constants: one address in every loop (rendered in
+        // its columns), or not (summed per loop like a loop-constant cell).
+        let mut common: Vec<Option<Vec<u64>>> = vec![None; rt.templates.len()];
+        let mut varying: Vec<Vec<usize>> = vec![Vec::new(); rt.templates.len()];
+        for lp in &rt.loops {
+            let i = lp.tmpl as usize;
+            match &common[i] {
+                None => common[i] = Some(lp.consts.clone()),
+                Some(c) => {
+                    for (j, (a, b)) in c.iter().zip(&lp.consts).enumerate() {
+                        if a != b && !varying[i].contains(&j) {
+                            varying[i].push(j);
+                        }
+                    }
+                }
+            }
+        }
+        // A loop's values for its template's loop-constant positions.
+        let loop_vals = |lp: &Loop| -> Vec<u64> {
+            let mut v = lp.abs.clone();
+            v.extend(varying[lp.tmpl as usize].iter().map(|&j| lp.consts[j]));
+            v
+        };
+        let lvals: Vec<Vec<u64>> = rt.loops.iter().map(loop_vals).collect();
         for inst in &rt.sinst {
             let lp = &rt.loops[inst.lp as usize];
             let i = lp.tmpl as usize;
             if cols[i].is_none() {
                 let tm = &rt.templates[i];
                 let learned = &reads[inst.fb as usize..(inst.fb + tm.frame_len) as usize];
-                cols[i] = Some(cols_of(tm, &lp.consts, learned));
+                let mut render_consts = common[i].clone().unwrap_or_default();
+                for &j in &varying[i] {
+                    render_consts[j] = 0;
+                }
+                cols[i] = Some(cols_of(tm, &render_consts, &varying[i], learned));
                 stamps.lines += tm.instrs.len();
             }
         }
@@ -2250,7 +2348,7 @@ pub(crate) mod structured {
                             .entry(tab)
                             .or_insert_with(|| vec![FEE::zero(); col.width[c]]);
                         for &(jl, cl, idx) in list {
-                            let v = FE::from(lp.abs[idx]);
+                            let v = FE::from(lvals[lpid as usize][idx]);
                             sum[cl] += v * &(&w * &low[jl]);
                         }
                     }
@@ -2265,75 +2363,117 @@ pub(crate) mod structured {
             i = j;
         }
         stamps.seq = t_seq.elapsed().as_secs_f64();
-        let mut s: Vec<FE> = Vec::with_capacity(stride);
         // A mutant for the PoC's refusal check: one instance's slots left out.
         let dropped = std::env::var_os("POCA_MUTANT_DROP")
             .and_then(|_| (0..rt.sinst.len()).find(|&i| !handled[i]));
-        for (ii, (inst, &(first, pad))) in rt.sinst.iter().zip(&firsts).enumerate() {
-            if handled[ii] || Some(ii) == dropped {
-                continue;
+        for te in teq.iter_mut().flatten() {
+            for k in 0..=te.l as u32 {
+                te.prep(k);
             }
-            let lp = &rt.loops[inst.lp as usize];
-            let tid = lp.tmpl as usize;
-            let tm = &rt.templates[tid];
-            let col = cols[tid].as_ref().unwrap();
-            s.clear();
-            s.push(FE::from(inst.fb) - &refs);
-            s.extend(inst.bases.iter().map(|&b| FE::from(b) - &refs));
-            s.push(FE::from(pad) - &refs);
-            s.push(FE::from(first[chip::B3L] as u64));
-            for c in 0..NUM_CHIPS {
-                if tm.padded[c] == 0 {
-                    continue;
-                }
-                let k = tm.k[c];
-                for u in 0..(tm.padded[c] >> k) {
-                    let row = first[c] + (u << k);
-                    let (tab, local) = {
-                        let lt = last_tab[c];
-                        let hit = (lt != usize::MAX)
-                            .then(|| match frame.tables[lt].source {
-                                TableSource::Chip { from, real, .. }
-                                    if (from..from + real).contains(&row) =>
-                                {
-                                    Some((lt, row - from))
+        }
+        let teq_r = &teq;
+        let work: Vec<usize> = (0..rt.sinst.len())
+            .filter(|&i| !handled[i] && Some(i) != dropped)
+            .collect();
+        let chunk = work.len().div_ceil(threads * 4).max(1);
+        type Part = (Vec<Vec<FEE>>, HashMap<usize, Vec<FEE>>, usize);
+        let parts: Vec<Part> = {
+            use rayon::prelude::*;
+            pool.install(|| {
+                work.par_chunks(chunk)
+                    .map(|ids| {
+                        let mut acc: Vec<Vec<FEE>> = vec![Vec::new(); ntab];
+                        let mut sums: HashMap<usize, Vec<FEE>> = HashMap::new();
+                        let mut last_tab = [usize::MAX; NUM_CHIPS];
+                        let mut s: Vec<FE> = Vec::with_capacity(stride);
+                        let mut n = 0usize;
+                        for &ii in ids {
+                            let inst = &rt.sinst[ii];
+                            let (first, pad) = firsts[ii];
+                            let lp = &rt.loops[inst.lp as usize];
+                            let tid = lp.tmpl as usize;
+                            let tm = &rt.templates[tid];
+                            let col = cols[tid].as_ref().unwrap();
+                            s.clear();
+                            s.push(FE::from(inst.fb) - &refs);
+                            s.extend(inst.bases.iter().map(|&b| FE::from(b) - &refs));
+                            s.push(FE::from(pad) - &refs);
+                            s.push(FE::from(first[chip::B3L] as u64));
+                            for c in 0..NUM_CHIPS {
+                                if tm.padded[c] == 0 {
+                                    continue;
                                 }
-                                _ => None,
-                            })
-                            .flatten();
-                        match hit {
-                            Some(x) => x,
-                            None => {
-                                let x = locate(c, row);
-                                last_tab[c] = x.0;
-                                x
+                                let k = tm.k[c];
+                                for u in 0..(tm.padded[c] >> k) {
+                                    let row = first[c] + (u << k);
+                                    let lt = last_tab[c];
+                                    let hit = (lt != usize::MAX)
+                                        .then(|| match frame.tables[lt].source {
+                                            TableSource::Chip { from, real, .. }
+                                                if (from..from + real).contains(&row) =>
+                                            {
+                                                Some((lt, row - from))
+                                            }
+                                            _ => None,
+                                        })
+                                        .flatten();
+                                    let (tab, local) = match hit {
+                                        Some(x) => x,
+                                        None => {
+                                            let x = locate(c, row);
+                                            last_tab[c] = x.0;
+                                            x
+                                        }
+                                    };
+                                    let te = teq_r[tab].as_ref().expect("a chip table with a point");
+                                    let e = te.high(k, local >> k);
+                                    n += 1;
+                                    let a = &mut acc[tab];
+                                    if a.is_empty() {
+                                        *a = vec![FEE::zero(); total_acc];
+                                    }
+                                    let pid = piece_base[tid] + chip_base[tid][c] + u;
+                                    let slot = &mut a[piece_off[pid]..piece_off[pid] + 1 + s.len()];
+                                    slot[0] += e.clone();
+                                    for (x, si) in slot[1..].iter_mut().zip(&s) {
+                                        *x += si.clone() * &e;
+                                    }
+                                    if let Some(list) = col.abs.get(&(c, u)) {
+                                        let low = te.low(k);
+                                        let sum = sums
+                                            .entry(tab)
+                                            .or_insert_with(|| vec![FEE::zero(); col.width[c]]);
+                                        for &(j, cl, idx) in list {
+                                            let v = FE::from(lvals[inst.lp as usize][idx]);
+                                            sum[cl] += v * &(&e * &low[j]);
+                                        }
+                                    }
+                                }
                             }
                         }
-                    };
-                    let te = teq[tab].as_mut().expect("a chip table with a point");
-                    te.prep(k);
-                    let e = te.high(k, local >> k);
-                    stamps.slot_count += 1;
-                    let a = &mut acc[tab];
-                    if a.is_empty() {
-                        *a = vec![FEE::zero(); total_acc];
+                        (acc, sums, n)
+                    })
+                    .collect()
+            })
+        };
+        for (pacc, psums, n) in parts {
+            stamps.slot_count += n;
+            for (tab, a) in pacc.into_iter().enumerate() {
+                if a.is_empty() {
+                    continue;
+                }
+                if acc[tab].is_empty() {
+                    acc[tab] = a;
+                } else {
+                    for (x, y) in acc[tab].iter_mut().zip(&a) {
+                        *x += y.clone();
                     }
-                    let pid = piece_base[tid] + chip_base[tid][c] + u;
-                    let slot = &mut a[piece_off[pid]..piece_off[pid] + 1 + s.len()];
-                    slot[0] += e.clone();
-                    for (x, si) in slot[1..].iter_mut().zip(&s) {
-                        *x += si.clone() * &e;
-                    }
-                    if let Some(list) = col.abs.get(&(c, u)) {
-                        let low = te.low(k);
-                        let sum = sums
-                            .entry(tab)
-                            .or_insert_with(|| vec![FEE::zero(); col.width[c]]);
-                        for &(j, cl, idx) in list {
-                            let v = FE::from(lp.abs[idx]);
-                            sum[cl] += v * &(&e * &low[j]);
-                        }
-                    }
+                }
+            }
+            for (tab, v) in psums {
+                let sum = sums.entry(tab).or_insert_with(|| vec![FEE::zero(); v.len()]);
+                for (x, y) in sum.iter_mut().zip(&v) {
+                    *x += y.clone();
                 }
             }
         }

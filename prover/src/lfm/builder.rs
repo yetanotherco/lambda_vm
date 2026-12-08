@@ -526,6 +526,85 @@ impl LfmBuilder {
         out
     }
 
+    /// PoC A: the constant pool, to start each group from (the layout's
+    /// per-group pools).
+    pub(crate) fn pool_snapshot(&self) -> HashMap<[u64; 4], Addr> {
+        self.const_pool.clone()
+    }
+
+    /// PoC A: back to `pool` (its constants only), single-call templates
+    /// forgotten: a group starts as every group starts.
+    pub(crate) fn reset_pool(&mut self, pool: &HashMap<[u64; 4], Addr>) {
+        self.const_pool = pool.clone();
+        self.const_addrs = pool.iter().map(|(v, a)| (a.0, *v)).collect();
+        if let Some(rt) = self.rt.as_mut() {
+            rt.calls.clear();
+        }
+    }
+
+    /// PoC A: a part walked alone on a skipping builder from virtual address
+    /// `v` (arena positions from 0), appended here: its addresses moved to
+    /// this builder's next address, its arena positions by `arena`.
+    pub(crate) fn absorb_part(&mut self, mut part: LfmBuilder, v: u64, arena: u32) {
+        let real = self.next_addr;
+        let rebase = |a: Addr| if a.0 >= v { Addr(real + a.0 - v) } else { a };
+        let pos0 = self.instrs.len();
+        self.instrs.extend(
+            part.instrs
+                .iter()
+                .map(|i| super::routines::map_instr_h(i, &mut |a| rebase(a), &mut |h| h + arena)),
+        );
+        assert_eq!(self.read_counts.len() as u64, real - self.base);
+        self.read_counts.extend_from_slice(&part.read_counts);
+        for (&a, &n) in &part.outside {
+            assert!(a < v, "a part's outside read above its base");
+            match a.checked_sub(self.base) {
+                Some(k) => self.read_counts[k as usize] += n,
+                None => *self.outside.entry(a).or_insert(0) += n,
+            }
+        }
+        self.next_addr = real + (part.next_addr - v);
+        assert_eq!(part.cap_tables, self.cap_tables, "a part with cap tables");
+        if let Some(prt) = part.rt.take() {
+            let rt = self.rt.get_or_insert_with(Default::default);
+            let super::routines::Rt {
+                templates,
+                loops,
+                sinst,
+                fallbacks,
+                ..
+            } = *prt;
+            let ids: Vec<u32> = templates.into_iter().map(|t| rt.intern(t)).collect();
+            let lp0 = rt.loops.len() as u32;
+            for mut l in loops {
+                l.tmpl = ids[l.tmpl as usize];
+                for x in &mut l.abs {
+                    *x = rebase(Addr(*x)).0;
+                }
+                for x in &mut l.consts {
+                    *x = rebase(Addr(*x)).0;
+                }
+                rt.loops.push(l);
+            }
+            for mut si in sinst {
+                si.pos += pos0;
+                si.lp += lp0;
+                si.fb = rebase(Addr(si.fb)).0;
+                let t = &rt.templates[rt.loops[si.lp as usize].tmpl as usize];
+                for (c, x) in si.bases.iter_mut().enumerate() {
+                    *x = if t.hint_comps.get(c).copied().unwrap_or(false) {
+                        *x + u64::from(arena)
+                    } else {
+                        rebase(Addr(*x)).0
+                    };
+                }
+                rt.sinst.push(si);
+            }
+            rt.fallbacks.extend(fallbacks);
+        }
+        let _ = &mut part;
+    }
+
     /// PoC A: the verifier's walk does not emit routine bodies.
     pub(crate) fn set_routine_skip(&mut self) {
         self.rt.get_or_insert_with(Default::default).skip = true;
@@ -593,10 +672,28 @@ impl LfmBuilder {
         pow2: bool,
         body: impl Fn(&mut Self, usize) -> R,
     ) -> Vec<R> {
+        let t = std::time::Instant::now();
+        let out = self.routine_loop_ext_inner(key, count, anchors, ext_reads, pow2, body);
+        super::routines::add_time(5, t.elapsed());
+        out
+    }
+
+    fn routine_loop_ext_inner<R: super::routines::Relocate>(
+        &mut self,
+        key: impl Fn() -> String,
+        count: usize,
+        anchors: impl Fn(usize) -> Vec<Addr>,
+        ext_reads: u64,
+        pow2: bool,
+        body: impl Fn(&mut Self, usize) -> R,
+    ) -> Vec<R> {
         if self.plain || count == 0 || !super::routines::layout_on() {
             return (0..count).map(|q| body(self, q)).collect();
         }
-        assert!(self.base == 0 && self.sealed == 0, "a routine loop on a whole-program builder");
+        assert!(
+            self.rt.as_ref().is_some_and(|r| r.skip) || (self.base == 0 && self.sealed == 0),
+            "a routine loop on a whole-program builder"
+        );
         let t_scr = std::time::Instant::now();
         // The body's first-use constants, then the pads' zero, made here.
         let (probe, _) = self.scratch_run(&body, 0);
@@ -728,10 +825,27 @@ impl LfmBuilder {
         anchors: impl Fn(usize) -> Vec<Addr>,
         body: impl Fn(&mut Self, &mut S, usize) -> R,
     ) -> Vec<R> {
+        let t = std::time::Instant::now();
+        let out = self.routine_seq_inner(key, count, state, anchors, body);
+        super::routines::add_time(6, t.elapsed());
+        out
+    }
+
+    fn routine_seq_inner<S: super::routines::RoutineState, R: super::routines::Relocate>(
+        &mut self,
+        key: impl Fn() -> String,
+        count: usize,
+        state: &mut S,
+        anchors: impl Fn(usize) -> Vec<Addr>,
+        body: impl Fn(&mut Self, &mut S, usize) -> R,
+    ) -> Vec<R> {
         if self.plain || count < 4 || !super::routines::layout_on() {
             return (0..count).map(|q| body(self, state, q)).collect();
         }
-        assert!(self.base == 0 && self.sealed == 0, "a routine loop on a whole-program builder");
+        assert!(
+            self.rt.as_ref().is_some_and(|r| r.skip) || (self.base == 0 && self.sealed == 0),
+            "a routine loop on a whole-program builder"
+        );
         {
             let mut s = self.scratch();
             let mut st = state.clone();
@@ -904,7 +1018,19 @@ impl LfmBuilder {
     /// PoC A: one instance of a routine whose every outside read is one of
     /// `inputs` (or a constant), its template recorded at its key's first
     /// call and reused for every later call of that key.
-    pub fn routine_call<R: super::routines::Relocate + Clone + 'static>(
+    pub fn routine_call<R: super::routines::Relocate + Clone + Send + 'static>(
+        &mut self,
+        key: impl FnOnce() -> String,
+        inputs: &[Addr],
+        body: impl Fn(&mut Self) -> R,
+    ) -> R {
+        let t = std::time::Instant::now();
+        let out = self.routine_call_inner(key, inputs, body);
+        super::routines::add_time(7, t.elapsed());
+        out
+    }
+
+    fn routine_call_inner<R: super::routines::Relocate + Clone + Send + 'static>(
         &mut self,
         key: impl FnOnce() -> String,
         inputs: &[Addr],

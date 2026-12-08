@@ -1532,6 +1532,69 @@ impl WhirBlockPlan {
         self.leaf_builder()
     }
 
+    /// PoC A: level 1's closed program walked by the verifier on `threads`
+    /// threads: the front, each group on a skipping builder of its own from a
+    /// virtual base, appended in order, then the tail.
+    pub(crate) fn walk_closed_parallel(&self, threads: usize) -> Result<LfmBuilder, String> {
+        use rayon::prelude::*;
+        let mut b0 = self.closed_block_builder();
+        b0.set_routine_skip();
+        let mut at = 0u32;
+        let front = emit_leaf_front(&mut b0, self, &mut at)?;
+        let snapshot = b0.pool_snapshot();
+        let groups = self.partition.leaf(0);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .map_err(|e| e.to_string())?;
+        type Part = (LfmBuilder, u64, u32, Vec<(Ext, Ext)>);
+        let parts: Vec<Result<Part, String>> = pool.install(|| {
+            groups
+                .par_iter()
+                .enumerate()
+                .map(|(gi, &g)| {
+                    let mut b = self.closed_block_builder();
+                    b.set_routine_skip();
+                    let mut fat = 0u32;
+                    let front = emit_leaf_front(&mut b, self, &mut fat)?;
+                    drop(b.seal());
+                    b.rt = None;
+                    b.set_routine_skip();
+                    let v = (gi as u64 + 1) << 40;
+                    b.resume_at(v, 0, &[])?;
+                    b.reset_pool(&snapshot);
+                    let mut gat = 0u32;
+                    let outputs = emit_leaf_group(&mut b, self, &front, g, LeafChecks::ALL, &mut gat)?;
+                    Ok((b, v, gat, outputs))
+                })
+                .collect()
+        });
+        let mut outputs: Vec<(Ext, Ext)> = Vec::new();
+        for part in parts {
+            let (b, v, gat, outs) = part?;
+            let real = b0.next_addr();
+            outputs.extend(outs.into_iter().map(|(p, q)| {
+                let r = |e: Ext| if e.0.0 >= v { Ext(super::instr::Addr(real + e.0.0 - v)) } else { e };
+                (r(p), r(q))
+            }));
+            b0.absorb_part(b, v, at);
+            at += gat;
+        }
+        b0.reset_pool(&snapshot);
+        emit_leaf_tail(
+            &mut b0,
+            self,
+            &front,
+            &outputs,
+            true,
+            true,
+            LeafChecks::ALL,
+            at,
+            None,
+        );
+        Ok(b0)
+    }
+
     /// PoC A: level 1's closed program walked onto `b` (a skipping builder).
     pub(crate) fn walk_closed_onto(&self, b: &mut LfmBuilder) -> Result<(), String> {
         emit_leaf_over(
@@ -3314,12 +3377,21 @@ fn emit_leaf_over(
     }
     super::verify_stamps::mark_part_end(b.emitted());
     let mut outputs: Vec<(Ext, Ext)> = Vec::new();
+    // PoC A: under the routine layout every group, and the tail, starts from
+    // the front's constants (so groups can be walked apart).
+    let snapshot = super::routines::layout_on().then(|| b.pool_snapshot());
     for &g in groups {
+        if let Some(s) = &snapshot {
+            b.reset_pool(s);
+        }
         outputs.extend(emit_leaf_group(b, plan, &front, g, checks, &mut at)?);
         if let Some(m) = marks.as_deref_mut() {
             m.arena_ends.push(at);
         }
         super::verify_stamps::mark_part_end(b.emitted());
+    }
+    if let Some(s) = &snapshot {
+        b.reset_pool(s);
     }
     emit_leaf_tail(
         b, plan, &front, &outputs, carrier, closed, checks, at, marks,
