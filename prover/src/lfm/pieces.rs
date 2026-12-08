@@ -2121,19 +2121,21 @@ impl MadeConsts {
         Ok(())
     }
 
-    /// ★ Every seed part `k`'s builder took (`resume_at`'s constants, each
-    /// `(value, address)`) is a constant an earlier part made at that address
-    /// with that value. [`check_seats`] holds a part to its own constants
-    /// only; this ties the constants it was handed to the parts that made
-    /// them, so a seed at another address cannot rewire the part's reads.
-    pub(crate) fn check_seeds(&self, k: usize, seeds: &[([u64; 4], u64)]) -> Result<(), Refusal> {
+    /// ★ Each seed in this slice belongs to part `owner` and must match
+    /// the constant it made at that address. Every consumer takes exactly
+    /// the slices of its predecessors, so each slice is checked once.
+    pub(crate) fn check_seeds(
+        &self,
+        owner: usize,
+        seeds: &[([u64; 4], u64)],
+    ) -> Result<(), Refusal> {
         for &(value, addr) in seeds {
             match self.0.get(&addr) {
-                Some(&(j, made)) if j < k && made == value => {}
+                Some(&(part, made)) if part == owner && made == value => {}
                 held => {
                     return piece_err(format!(
-                        "part {k} was seeded with a constant at address {addr} that no earlier \
-                         part made there with that value (made there: {held:?})"
+                        "seed at address {addr} did not match the constant made there by part \
+                         {owner} (made there: {held:?})"
                     ));
                 }
             }
