@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 
 use math::field::traits::IsPrimeField;
-use multilinear::mle::PointWeights;
+use multilinear::mle::{PointWeights, SparseFold};
 
 use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
 
@@ -1609,11 +1609,11 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
         }
         // The select pass over the held selects and muxes, by the builder's
         // counts; an output it drops is unwritten.
-        let mut before: Vec<Vec<Addr>> = Vec::with_capacity(self.held.len());
+        let mut before = Vec::with_capacity(self.held.len());
+        let mut ends = Vec::with_capacity(self.held.len());
         for instr in &self.held {
-            let mut w = Vec::new();
-            instr.writes_into(&mut w);
-            before.push(w);
+            instr.writes_into(&mut before);
+            ends.push(before.len());
         }
         if self.frame.lean_selects {
             one_output_selects(&mut self.held, |a| {
@@ -1623,10 +1623,11 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
             });
         }
         let mut after = Vec::new();
-        for (instr, before) in self.held.iter().zip(&before) {
+        let mut start = 0;
+        for (instr, end) in self.held.iter().zip(ends) {
             after.clear();
             instr.writes_into(&mut after);
-            for &Addr(w) in before {
+            for &Addr(w) in &before[start..end] {
                 if !after.contains(&Addr(w)) {
                     let k = (w - first) as usize;
                     self.written[k / 64] &= !(1 << (k % 64));
@@ -1637,6 +1638,7 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
                     }
                 }
             }
+            start = end;
         }
         // The held reads: check 2 on the written set, then check 3.
         for &(r, idx, min_write) in &self.held_reads {
@@ -1760,7 +1762,29 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
         // Check 9 on every other multiplicity, then their fold at their
         // slots: the multiplicity columns' share of the sums.
         let bound = self.frame.mult_bound;
-        let mut located: [Option<(usize, usize, usize)>; NUM_CHIPS] = [None; NUM_CHIPS];
+        struct WeightedFold<'a> {
+            weights: &'a Weights,
+            fold: SparseFold<GoldilocksExtension>,
+            sum: Vec<FEE>,
+        }
+        struct TableFold<'a> {
+            table: usize,
+            from: usize,
+            real: usize,
+            weighted: Option<WeightedFold<'a>>,
+        }
+        let flush = |run: TableFold<'_>, sums: &mut HashMap<usize, Vec<FEE>>| {
+            if let Some(WeightedFold {
+                weights,
+                mut fold,
+                mut sum,
+            }) = run.weighted
+            {
+                weights.sparse_flush(&mut fold, &mut sum);
+                sums.insert(run.table, sum);
+            }
+        };
+        let mut located: [Option<TableFold<'_>>; NUM_CHIPS] = Default::default();
         for (k, (&slot, &count)) in self.slots.iter().zip(&counts).enumerate() {
             if slot == 0 || slot == SLOT_HELD || !self.is_written(k) {
                 continue;
@@ -1782,34 +1806,55 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
                 continue;
             }
             let global = self.start.rows[c] + row;
-            let (t, from, _) = match located[c] {
-                Some(at) if (at.1..at.1 + at.2).contains(&global) => at,
-                _ => {
-                    let at = self.frame.by_chip[c]
-                        .iter()
-                        .find_map(|&t| match self.frame.tables[t].source {
-                            TableSource::Chip { from, real, .. }
-                                if (from..from + real).contains(&global) =>
-                            {
-                                Some((t, from, real))
-                            }
-                            _ => None,
-                        })
-                        .ok_or_else(|| {
-                            Refusal::Piece(format!("chip {c}'s row {global} sits past its tables"))
-                        })?;
-                    located[c] = Some(at);
-                    at
+            let located = &mut located[c];
+            if !located
+                .as_ref()
+                .is_some_and(|run| (run.from..run.from + run.real).contains(&global))
+            {
+                if let Some(run) = located.take() {
+                    flush(run, &mut self.sums);
                 }
-            };
-            if let Some(weights) = &self.frame.weights[t] {
-                let width = self.frame.tables[t].width;
-                let sum = self
-                    .sums
-                    .entry(t)
-                    .or_insert_with(|| vec![FEE::zero(); width]);
-                sum[col] += FE::from(mult) * &weights.weight(global - from);
+                let (t, from, real) = self.frame.by_chip[c]
+                    .iter()
+                    .find_map(|&t| match self.frame.tables[t].source {
+                        TableSource::Chip { from, real, .. }
+                            if (from..from + real).contains(&global) =>
+                        {
+                            Some((t, from, real))
+                        }
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        Refusal::Piece(format!("chip {c}'s row {global} sits past its tables"))
+                    })?;
+                let weighted = self.frame.weights[t].as_ref().map(|weights| {
+                    let width = self.frame.tables[t].width;
+                    let sum = self
+                        .sums
+                        .remove(&t)
+                        .unwrap_or_else(|| vec![FEE::zero(); width]);
+                    WeightedFold {
+                        weights,
+                        fold: weights.sparse(width),
+                        sum,
+                    }
+                });
+                *located = Some(TableFold {
+                    table: t,
+                    from,
+                    real,
+                    weighted,
+                });
             }
+            let run = located.as_mut().expect("the chip's table fold");
+            if let Some(WeightedFold { weights, fold, sum }) = &mut run.weighted {
+                weights
+                    .sparse_add(fold, global - run.from, col, &FE::from(mult), sum)
+                    .map_err(|e| Refusal::Piece(format!("table {}'s fold: {e:?}", run.table)))?;
+            }
+        }
+        for run in located.into_iter().flatten() {
+            flush(run, &mut self.sums);
         }
         let consts = self
             .consts
