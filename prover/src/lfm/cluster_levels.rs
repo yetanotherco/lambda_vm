@@ -473,6 +473,10 @@ fn prove_filled_level_observed(
     on_group: super::wlfm::WlfmObserver<'_>,
 ) -> Result<WlfmProof, String> {
     clock.mark(format_args!("{stage}-prove-start"));
+    let grind_before = (
+        multilinear::whir_chain::GRIND_NANOS.load(std::sync::atomic::Ordering::Relaxed),
+        multilinear::whir_chain::GRIND_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+    );
     let proof = super::wlfm::prove_wlfm_traces_observed(
         &level.build,
         filled,
@@ -489,6 +493,28 @@ fn prove_filled_level_observed(
                 " prep={:.6} phase_a={:.6} phase_b={:.6} prefix_pack={:.6} record_tables={} record_bytes={} host_tables={} host_bytes={} pool_requested={pool_requested} pool_ready={pool_ready}",
                 stamps.prep, stamps.phase_a, stamps.phase_b, stamps.records_prefix_pack,
                 stamps.records_tables, stamps.records_bytes, stamps.host_tables, stamps.host_bytes,
+            ),
+        );
+        let grind = (
+            multilinear::whir_chain::GRIND_NANOS.load(std::sync::atomic::Ordering::Relaxed)
+                - grind_before.0,
+            multilinear::whir_chain::GRIND_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+                - grind_before.1,
+        );
+        let sum = |f: fn(&stark::multilinear_block::GroupStamps) -> f64| -> f64 {
+            stamps.groups.iter().map(f).sum()
+        };
+        clock.mark_with(
+            format_args!("{stage}-prove-split"),
+            format_args!(
+                " groups={} cells={} wait_a={:.6} upload_a={:.6} commit={:.6} retire={:.6} upload_b={:.6} argue={:.6} encode={:.6} open={:.6} revive={:.6} span_b={:.6} grind={:.6} grind_calls={} prep_parts={:?}",
+                stamps.groups.len(),
+                stamps.groups.iter().map(|g| g.cells).sum::<usize>(),
+                sum(|g| g.wait_a), sum(|g| g.upload_a), sum(|g| g.commit), sum(|g| g.retire),
+                sum(|g| g.upload_b), sum(|g| g.argue), sum(|g| g.encode), sum(|g| g.open),
+                sum(|g| g.prepared_revive),
+                stamps.groups.iter().map(|g| g.end_b).fold(0.0, f64::max),
+                grind.0 as f64 * 1e-9, grind.1, stamps.prep_parts,
             ),
         );
     }

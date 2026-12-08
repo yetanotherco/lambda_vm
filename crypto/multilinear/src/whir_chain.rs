@@ -197,12 +197,22 @@ where
         transcript.append_bytes(&nonce.to_be_bytes());
         return Ok(nonce);
     }
+    let started = std::time::Instant::now();
     let nonce =
         crypto::grinding::generate_nonce_maybe_gpu::<GrindingDigest>(&transcript.state(), bits)
             .ok_or(Error::GrindingFailed { bits })?;
+    GRIND_NANOS.fetch_add(
+        started.elapsed().as_nanos() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    GRIND_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     transcript.append_bytes(&nonce.to_be_bytes());
     Ok(nonce)
 }
+
+/// Process-wide grind time and calls, for the levels' readout.
+pub static GRIND_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static GRIND_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// [`grind`], or at a round-form round (`spoil`) under the test fault
 /// `fault` (one of the `SpoilRoundForm…Nonces`), a nonce that fails the work,
