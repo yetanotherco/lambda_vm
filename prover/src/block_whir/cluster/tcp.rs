@@ -936,6 +936,7 @@ fn start_peers(
     start: &Start,
     clock: Clock,
     on_checked: &mut dyn FnMut(Clock),
+    send_inputs: bool,
 ) -> WireResult<Vec<Connection>> {
     let elf = guest.program().elf;
     let session = guest.session();
@@ -1011,6 +1012,9 @@ fn start_peers(
                             None => socket.send(deadline, attempt, Kind::Start, start)?,
                         }
                         clock.mark(format_args!("start-sent-W{id}"));
+                        if !send_inputs {
+                            return Ok(socket);
+                        }
                         let request = send_requested_inputs(
                             &socket,
                             Instant::now() + topology.commit,
@@ -1060,6 +1064,7 @@ impl<'a> Coordinator<'a> {
         options: &BlockOptions,
         compression: ProofCompression,
         on_checked: &mut dyn FnMut(Clock),
+        defer_inputs: bool,
     ) -> Result<Self, Error> {
         let elf = guest.program().elf;
         let session = guest.session();
@@ -1108,9 +1113,16 @@ impl<'a> Coordinator<'a> {
             &start,
             clock,
             on_checked,
+            !defer_inputs,
         )
         .map_err(peer_io)?;
-        let commit_deadline = begin_commit(&peers, attempt, topology.commit).map_err(peer_io)?;
+        // Deferred inputs: each range reader sends its worker's inputs and
+        // BeginCommit while the coordinator's own range runs.
+        let commit_deadline = if defer_inputs {
+            Instant::now() + topology.commit
+        } else {
+            begin_commit(&peers, attempt, topology.commit).map_err(peer_io)?
+        };
         Ok(Self {
             topology,
             attempt,
@@ -3904,6 +3916,7 @@ pub(crate) fn prove_range_levels(
                     }));
                 }
             },
+            true,
         )?;
         let mut close = CloseOnDrop(&coordinator.peers);
         let result = prove_ranges_as(
@@ -4224,6 +4237,22 @@ fn prove_ranges_with(
                 let meta_tx = meta_tx.clone();
                 scope.spawn(move || {
                     let read = || {
+                        // The worker's inputs and BeginCommit, beside the
+                        // coordinator's own range.
+                        let request = send_requested_inputs(
+                            peer,
+                            Instant::now() + coordinator.topology.commit,
+                            attempt,
+                            (!coordinator.resident).then_some(elf),
+                            input,
+                        )
+                        .map_err(fail)?;
+                        clock.mark_with(
+                            format_args!("input-sent-W{id}"),
+                            format_args!(" elf={} input={}", request.elf, request.input),
+                        );
+                        peer.write_frame(deadline, Kind::BeginCommit, attempt, &[])
+                            .map_err(fail)?;
                         let mut reader = peer.reader();
                         // The counts frame may come
                         // before the stream's close or the range's
@@ -5336,6 +5365,7 @@ windows 2",
                     &BlockOptions::production(),
                     ProofCompression::DEFAULT,
                     &mut |_| {},
+                    false,
                 )
                 .map(|coordinator| coordinator.commit_deadline)
             });
@@ -5656,6 +5686,7 @@ mod repeat_tests {
                 &options,
                 ProofCompression::DEFAULT,
                 &mut |_| {},
+                false,
             )
             .unwrap();
             prove(&first);
