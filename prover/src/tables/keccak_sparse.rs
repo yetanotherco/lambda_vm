@@ -233,11 +233,14 @@ impl Round {
 
     /// The parity sum `Σ_y s(A[x][y][z])`.
     fn parity_sum(&self, x: usize, z: usize) -> u64 {
-        (0..5).map(|y| sparse(byte_of(self.start[x + 5 * y], z))).sum()
+        (0..5)
+            .map(|y| sparse(byte_of(self.start[x + 5 * y], z)))
+            .sum()
     }
 }
 
 /// One op's 24 rows, from row `first_row` on.
+#[allow(clippy::needless_range_loop)]
 fn fill_op<T: VmTable>(table: &mut T, op: &KeccakRoundOperation, first_row: usize) {
     let mut state = op.input;
     for round in 0..24 {
@@ -392,11 +395,7 @@ fn scaled(terms: Vec<LinearTerm>, by: i64) -> impl Iterator<Item = LinearTerm> {
 
 /// The state message of a row: `(T₀, T₁, round, 200 values)`, x major, then y, then byte.
 fn state_message(round: BusValue, byte: impl Fn(usize, usize, usize) -> usize) -> Vec<BusValue> {
-    let mut values = vec![
-        direct(cols::TIMESTAMP_0),
-        direct(cols::TIMESTAMP_1),
-        round,
-    ];
+    let mut values = vec![direct(cols::TIMESTAMP_0), direct(cols::TIMESTAMP_1), round];
     for x in 0..5 {
         for y in 0..5 {
             for z in 0..8 {
@@ -600,6 +599,7 @@ pub fn adapt_bus_interactions() -> Vec<BusInteraction> {
 }
 
 /// The adapter's rows for `ops`, one an op, zero past the last, `rows` rows.
+#[allow(clippy::needless_range_loop)]
 pub fn generate_adapt_trace(
     ops: &[KeccakRoundOperation],
     rows: usize,
@@ -1080,7 +1080,12 @@ pub fn count_from_columns(
                     theta_row_of(key)
                         .filter(|&r| {
                             let v = dict_row(r);
-                            v[c::TH_U] == u && h == if k == 0 { 0 } else { v[c::TH_H + k as usize - 1] }
+                            v[c::TH_U] == u
+                                && h == if k == 0 {
+                                    0
+                                } else {
+                                    v[c::TH_H + k as usize - 1]
+                                }
                         })
                         .map(|r| (&mut counts.theta[k as usize], r))
                 }

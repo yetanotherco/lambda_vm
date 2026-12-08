@@ -54,7 +54,9 @@ fn decode(s: u64) -> u8 {
 
 /// The lane `(x, y)` a row's 200-column block from `at(x, y, 0)` holds.
 fn lane_at(row: &[u64], at: impl Fn(usize, usize, usize) -> usize, x: usize, y: usize) -> u64 {
-    (0..8).fold(0, |acc, z| acc | (u64::from(decode(row[at(x, y, z)])) << (8 * z)))
+    (0..8).fold(0, |acc, z| {
+        acc | (u64::from(decode(row[at(x, y, z)])) << (8 * z))
+    })
 }
 
 fn out_col(x: usize, y: usize, z: usize) -> usize {
@@ -150,7 +152,10 @@ fn the_state_chain_closes_through_the_adapter() {
                 rows[first][cols::START + i],
                 "byte {i} in"
             );
-            assert_eq!(sparse(a[adapt_cols::BYTE_IN + i] as u8), a[adapt_cols::SPARSE_IN + i]);
+            assert_eq!(
+                sparse(a[adapt_cols::BYTE_IN + i] as u8),
+                a[adapt_cols::SPARSE_IN + i]
+            );
         }
         let mut want = o.input;
         keccak_f1600(&mut want);
@@ -158,7 +163,12 @@ fn the_state_chain_closes_through_the_adapter() {
             for y in 0..5 {
                 assert_eq!(
                     lane_at(&rows[first + 23], out_col, x, y),
-                    lane_at(a, |x, y, z| adapt_cols::at(adapt_cols::SPARSE_OUT, x, y, z), x, y)
+                    lane_at(
+                        a,
+                        |x, y, z| adapt_cols::at(adapt_cols::SPARSE_OUT, x, y, z),
+                        x,
+                        y
+                    )
                 );
                 let byte_out = (0..8).fold(0u64, |acc, z| {
                     acc | (a[adapt_cols::at(adapt_cols::BYTE_OUT, x, y, z)] << (8 * z))
@@ -212,7 +222,11 @@ fn local_sum(
             if m == FE::zero() {
                 continue;
             }
-            let tuple: Vec<FE> = i.values.iter().flat_map(|v| v.combine_from(column)).collect();
+            let tuple: Vec<FE> = i
+                .values
+                .iter()
+                .flat_map(|v| v.combine_from(column))
+                .collect();
             let term = m * (fe(GAMMA) - fingerprint(i.bus_id, &tuple)).inv().unwrap();
             if i.is_sender {
                 sum += term;
@@ -393,7 +407,12 @@ fn each_bus_has_one_tuple_length_and_distinct_tags() {
         let lens: std::collections::BTreeSet<usize> = all
             .iter()
             .filter(|i| i.bus_id == bus)
-            .map(|i| i.values.iter().map(|v| v.combine_from(|_| fe(0)).len()).sum())
+            .map(|i| {
+                i.values
+                    .iter()
+                    .map(|v| v.combine_from(|_| fe(0)).len())
+                    .sum()
+            })
             .collect();
         assert_eq!(lens.len(), 1, "bus {bus}: lengths {lens:?}");
     }
@@ -427,9 +446,15 @@ fn each_bus_has_one_tuple_length_and_distinct_tags() {
 #[test]
 fn every_dictionary_row_is_a_true_tuple() {
     use dict_cols as c;
-    for r in (0..DICT_ROWS).step_by(997).chain([0, DICT_ROWS - 1, 25, 31 << 15]) {
+    for r in (0..DICT_ROWS)
+        .step_by(997)
+        .chain([0, DICT_ROWS - 1, 25, 31 << 15])
+    {
         let v = dict_row(r);
-        assert_eq!(chi_row_of(v[c::CHI_KEY]).map(|q| dict_row(q)[c::CHI_KEY]), Some(v[c::CHI_KEY]));
+        assert_eq!(
+            chi_row_of(v[c::CHI_KEY]).map(|q| dict_row(q)[c::CHI_KEY]),
+            Some(v[c::CHI_KEY])
+        );
         for i in 0..8 {
             let d = (v[c::CHI_KEY] >> (3 * i)) & 7;
             assert_eq!((v[c::CHI_OUT] >> (3 * i)) & 7, CHI_MAP[d as usize]);
@@ -599,7 +624,10 @@ fn r10_the_adapter() {
     h.adapt[0][adapt_cols::BYTE_OUT + 199] ^= 0x80;
     assert!(refused_locally(&h.round, &h.adapt));
     let mut h = honest(2);
-    let (t0, t1) = (h.adapt[0][adapt_cols::TIMESTAMP_0], h.adapt[1][adapt_cols::TIMESTAMP_0]);
+    let (t0, t1) = (
+        h.adapt[0][adapt_cols::TIMESTAMP_0],
+        h.adapt[1][adapt_cols::TIMESTAMP_0],
+    );
     h.adapt[0][adapt_cols::TIMESTAMP_0] = t1;
     h.adapt[1][adapt_cols::TIMESTAMP_0] = t0;
     assert!(!state_imbalance(&h.round, &h.adapt).is_empty());
