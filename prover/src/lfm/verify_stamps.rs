@@ -113,6 +113,25 @@ pub(crate) fn stamp_part(step: &str, secs: f64) {
     }
 }
 
+/// Stamps and census lines recorded on another thread
+/// ([`record_with_census`]), added to this thread's armed recorder, if any,
+/// in their order.
+pub(crate) fn replay(stamps: Vec<VerifyStamp>, census: Vec<String>) {
+    if !armed() {
+        return;
+    }
+    STAMPS.with(|s| {
+        if let Some(own) = s.borrow_mut().as_mut() {
+            own.extend(stamps);
+        }
+    });
+    CENSUS.with(|c| {
+        if let Some(own) = c.borrow_mut().as_mut() {
+            own.extend(census);
+        }
+    });
+}
+
 fn push(step: &str, secs: f64, resident: Option<u64>, peak: Option<u64>) {
     STAMPS.with(|s| {
         if let Some(stamps) = s.borrow_mut().as_mut() {
