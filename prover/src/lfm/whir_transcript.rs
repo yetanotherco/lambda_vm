@@ -31,6 +31,17 @@ pub struct WhirTranscript {
     t: TranscriptReplay,
 }
 
+impl super::routines::RoutineState for WhirTranscript {
+    fn shape_key(&self) -> String {
+        self.t.shape_key()
+    }
+    fn map_cells(&self, f: &dyn Fn(super::instr::Addr) -> super::instr::Addr) -> Self {
+        Self {
+            t: self.t.map_cells(f),
+        }
+    }
+}
+
 impl WhirTranscript {
     /// Start the configured WHIR transcript empty, matching the host's
     /// `multilinear::whir_hash::whir_sponge` (`DefaultTranscript::new(&[])`).

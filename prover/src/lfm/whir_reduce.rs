@@ -133,18 +133,14 @@ pub fn emit_claim_reduce_verify(
         claimed = b.emul_add(*weight, value, claimed);
     }
 
-    let mut point = Vec::with_capacity(alpha.len());
     for round in proof.sumcheck {
         assert_eq!(
             round.len(),
             REDUCE_DEGREE,
             "the reduce sumcheck is degree two"
         );
-        for &evaluation in round {
-            transcript.absorb_ext(b, evaluation);
-        }
-        point.push(transcript.sample_ext(b));
     }
+    let point = super::whir_poly::emit_absorb_sample_rounds(b, transcript, proof.sumcheck);
     let residual = emit_sumcheck_rounds(b, claimed, proof.sumcheck, &point);
 
     let mut rebuilt: Option<Ext> = None;

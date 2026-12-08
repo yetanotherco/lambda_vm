@@ -99,6 +99,61 @@ pub struct TranscriptReplay {
 }
 
 impl TranscriptReplay {
+    /// PoC A: what a routine's body can depend on of this state, cells aside.
+    pub(crate) fn shape_key(&self) -> String {
+        use std::fmt::Write;
+        let mut s = String::new();
+        for a in &self.segment {
+            match a {
+                Append::Const(bytes) => {
+                    s.push('c');
+                    for x in bytes {
+                        let _ = write!(s, "{x:02x}");
+                    }
+                }
+                Append::Bytes { halves } => {
+                    let _ = write!(s, "h{}", halves.len());
+                }
+            }
+        }
+        let _ = write!(s, "|{}|{}|", self.segment_len, self.out_pos);
+        match &self.buf {
+            None => s.push('n'),
+            Some(b) => {
+                let _ = write!(s, "b{}", b.words.len());
+                for l in &b.lanes {
+                    s.push(if l.is_some() { '1' } else { '0' });
+                }
+            }
+        }
+        s
+    }
+
+    /// PoC A: this state with every cell moved by `f`.
+    pub(crate) fn map_cells(&self, f: &dyn Fn(super::instr::Addr) -> super::instr::Addr) -> Self {
+        use super::routines::Relocate;
+        let segment = self
+            .segment
+            .iter()
+            .map(|a| match a {
+                Append::Const(b) => Append::Const(b.clone()),
+                Append::Bytes { halves } => Append::Bytes {
+                    halves: halves.relocate(f),
+                },
+            })
+            .collect();
+        let buf = self.buf.as_ref().map(|b| SqueezeBuf {
+            words: b.words.relocate(f),
+            lanes: b.lanes.map(|l| l.map(|x| x.map(|y| y.relocate(f)))),
+        });
+        Self {
+            segment,
+            segment_len: self.segment_len,
+            buf,
+            out_pos: self.out_pos,
+        }
+    }
+
     /// `DefaultTranscript::new(seed)` — an empty sponge with `seed` absorbed.
     ///
     /// The seed is a program constant, interned by the builder. Anything the

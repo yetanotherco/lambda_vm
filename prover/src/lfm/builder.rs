@@ -602,6 +602,7 @@ impl LfmBuilder {
             &self.const_addrs,
             zero,
             ext_reads,
+            false,
         );
         let (tmpl, comp_anchor, abs) = match made {
             Ok(m) => m,
@@ -628,6 +629,7 @@ impl LfmBuilder {
         let skip = rt.skip;
         let lp = rt.loops.len() as u32;
         rt.loops.push(super::routines::Loop {
+            seq: false,
             tmpl: tid,
             comp_anchor: comp_anchor.clone(),
             abs: abs.clone(),
@@ -686,6 +688,171 @@ impl LfmBuilder {
                     a
                 }
             }));
+        }
+        out
+    }
+
+    /// PoC A: `count` instances of one routine that carry `state` from one
+    /// to the next (the transcript, a running claim). Instance 0 is emitted
+    /// as it stands; the rest are one template, recorded from instances 1
+    /// and 2 (reads of the previous instance's cells move with the frame),
+    /// each chip padded to a power of two, so the verifier sums the loop in
+    /// closed form. Under the verifier's walk only instance 0 is emitted.
+    pub fn routine_seq<S: super::routines::RoutineState, R: super::routines::Relocate>(
+        &mut self,
+        key: impl Fn() -> String,
+        count: usize,
+        state: &mut S,
+        anchors: impl Fn(usize) -> Vec<Addr>,
+        body: impl Fn(&mut Self, &mut S, usize) -> R,
+    ) -> Vec<R> {
+        if self.plain || count < 4 || !super::routines::layout_on() {
+            return (0..count).map(|q| body(self, state, q)).collect();
+        }
+        assert!(self.base == 0 && self.sealed == 0, "a routine loop on a whole-program builder");
+        {
+            let mut s = self.scratch();
+            let mut st = state.clone();
+            let _ = body(&mut s, &mut st, 0);
+            for i in &s.instrs {
+                if let Instr::Const { value, .. } = i {
+                    self.word_const(*value);
+                }
+            }
+        }
+        let zero = self.word_const(base_word(FE::zero()));
+        let mut out = Vec::with_capacity(count);
+        let f0 = self.next_addr;
+        self.plain = true;
+        out.push(body(self, state, 0));
+        self.plain = false;
+        let first = self.next_addr;
+        let entry = state.shape_key();
+        let mut s1 = self.scratch();
+        let mut st1 = state.clone();
+        let ret1 = body(&mut s1, &mut st1, 1);
+        let run1 = super::routines::Run {
+            first,
+            end: s1.next_addr,
+            instrs: std::mem::take(&mut s1.instrs),
+            reads: std::mem::take(&mut s1.read_counts),
+        };
+        let frame = run1.end - run1.first;
+        let mut s2 = self.scratch();
+        s2.next_addr = first + frame;
+        s2.base = first + frame;
+        let mut st2 = st1.clone();
+        let _ = body(&mut s2, &mut st2, 2);
+        let run2 = super::routines::Run {
+            first: first + frame,
+            end: s2.next_addr,
+            instrs: std::mem::take(&mut s2.instrs),
+            reads: std::mem::take(&mut s2.read_counts),
+        };
+        let mut a1 = anchors(1);
+        a1.push(Addr(first));
+        let mut a2 = anchors(2);
+        a2.push(Addr(first + frame));
+        let made = if first - f0 != frame {
+            Err(format!("instance 0's frame {} against {frame}", first - f0))
+        } else if st1.shape_key() != entry || st2.shape_key() != entry {
+            Err("the carried state changes shape".into())
+        } else {
+            super::routines::make_template(
+                key(),
+                &run1,
+                Some(&run2),
+                &a1,
+                &a2,
+                &self.const_addrs,
+                zero,
+                0,
+                true,
+            )
+        };
+        let (tmpl, comp_anchor, abs) = match made {
+            Ok(m) => m,
+            Err(why) => {
+                self.rt
+                    .get_or_insert_with(Default::default)
+                    .fallbacks
+                    .push(format!("{}: {why}", key()));
+                self.plain = true;
+                for q in 1..count {
+                    out.push(body(self, state, q));
+                }
+                self.plain = false;
+                return out;
+            }
+        };
+        let consts: Vec<u64> = tmpl.consts.iter().map(|v| self.const_pool[v].0).collect();
+        let outside = tmpl.outside_reads.clone();
+        let rt = self.rt.get_or_insert_with(Default::default);
+        let tid = rt.intern(tmpl);
+        let skip = rt.skip;
+        let lp = rt.loops.len() as u32;
+        rt.loops.push(super::routines::Loop {
+            seq: true,
+            tmpl: tid,
+            comp_anchor: comp_anchor.clone(),
+            abs: abs.clone(),
+            consts: consts.clone(),
+        });
+        if !skip {
+            for q in 1..count {
+                let start = self.instrs.len();
+                let fb = self.next_addr;
+                self.plain = true;
+                let r = body(self, state, q);
+                self.plain = false;
+                assert_eq!(self.next_addr - fb, frame, "an instance's frame");
+                let end = self.instrs.len();
+                self.rt.as_mut().unwrap().pinst.push((start, end, tid));
+                out.push(r);
+            }
+            return out;
+        }
+        for q in 1..count {
+            let fb = self.next_addr;
+            self.next_addr += frame;
+            self.read_counts.resize(self.read_counts.len() + frame as usize, 0);
+            let mut aq = match q {
+                1 => a1.clone(),
+                2 => a2.clone(),
+                _ => {
+                    let mut a = anchors(q);
+                    a.push(Addr(fb));
+                    a
+                }
+            };
+            if let Some(last) = aq.last_mut() {
+                *last = Addr(fb);
+            }
+            let bases: Vec<u64> = comp_anchor.iter().map(|&i| aq[i].0).collect();
+            let ctx = super::routines::Ctx {
+                fb,
+                bases: &bases,
+                pad: 0,
+                abs: &abs,
+                consts: &consts,
+            };
+            for &a in &outside {
+                let a = ctx.decode(a);
+                self.read(a);
+            }
+            let pos = self.instrs.len();
+            self.rt.as_mut().unwrap().sinst.push(super::routines::SInst { pos, lp, fb, bases });
+            let map = |a: Addr| {
+                if (first..first + frame).contains(&a.0) {
+                    Addr(fb + a.0 - first)
+                } else if (f0..first).contains(&a.0) {
+                    Addr(fb - frame + a.0 - f0)
+                } else {
+                    a
+                }
+            };
+            out.push(ret1.relocate(&map));
+            *state = st1.map_cells(&map);
         }
         out
     }

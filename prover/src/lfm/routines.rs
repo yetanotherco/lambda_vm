@@ -477,6 +477,8 @@ mod census_corpus {
                     "residue_s": stamps.residue, "templates_s": stamps.templates,
                     "slots_s": stamps.slots, "contract_s": stamps.contract, "extras_s": stamps.extras,
                     "slots": stamps.slot_count, "pieces": stamps.pieces, "lines": stamps.lines,
+                    "seq_s": stamps.seq, "seq_loops": stamps.seq_loops, "seq_instances": stamps.seq_instances,
+                    "seq_fallback_loops": stamps.seq_fallback_loops,
                     "templates": templates, "loops": loops, "instances": instances,
                     "residue_rows": residue_rows, "rows": totals.iter().sum::<usize>(),
                     "rows_by_chip": totals, "fallbacks": fallbacks,
@@ -933,6 +935,18 @@ pub(crate) fn pad_instr_a(
             bits: Vec::new(),
             halves: None,
         },
+        chip::B3L => {
+            use super::instr::B3lOperands;
+            Instr::B3l(Box::new(B3lOperands {
+                cv: B3lCv::Iv,
+                block: B3lBlock::Felts([zero; super::layout::b3l::FELT_WORDS]),
+                block_len: 0,
+                flags: 0,
+                outs: core::array::from_fn(|_| alloc()),
+                mults: [0; super::layout::b3l::DIGEST_WORDS],
+                rev: None,
+            }))
+        }
         _ => panic!("no no-effect instruction for chip {c}"),
     }
 }
@@ -989,6 +1003,9 @@ impl Template {
 /// One loop of instances: its template, its anchors' columns, its
 /// loop-constant cells.
 pub(crate) struct Loop {
+    /// A carried-state loop: its instances adjacent, every chip one slot of
+    /// a power of two each, so its sums over instances have closed forms.
+    pub(crate) seq: bool,
     pub(crate) tmpl: u32,
     pub(crate) comp_anchor: Vec<usize>,
     pub(crate) abs: Vec<u64>,
@@ -1051,6 +1068,7 @@ pub(crate) fn make_template(
     consts: &HashMap<u64, [u64; 4]>,
     zero: Addr,
     ext_reads: u64,
+    pow2: bool,
 ) -> Result<(Template, Vec<usize>, Vec<u64>), String> {
     if r0.instrs.iter().any(|i| matches!(i, Instr::Const { .. })) {
         return Err("a body made a constant after the hoist".into());
@@ -1230,7 +1248,11 @@ pub(crate) fn make_template(
         if rows[c] == 0 {
             continue;
         }
-        k[c] = slot_log(c, rows[c]);
+        k[c] = if pow2 {
+            usize::BITS - (rows[c] - 1).leading_zeros()
+        } else {
+            slot_log(c, rows[c])
+        };
         let unit = 1usize << k[c];
         padded[c] = rows[c].div_ceil(unit) * unit;
         for _ in rows[c]..padded[c] {
@@ -1357,6 +1379,31 @@ fn count_reads(i: &Instr, reads: &mut [u64], buf: &mut Vec<Addr>) {
     i.reads_into(buf);
     for a in buf.iter() {
         reads[a.0 as usize] += 1;
+    }
+}
+
+/// A routine loop's carried state (the transcript, a running claim): its
+/// shape, which the body may depend on, and its cells.
+pub trait RoutineState: Clone {
+    fn shape_key(&self) -> String;
+    fn map_cells(&self, f: &dyn Fn(Addr) -> Addr) -> Self;
+}
+
+impl RoutineState for super::builder::Ext {
+    fn shape_key(&self) -> String {
+        String::new()
+    }
+    fn map_cells(&self, f: &dyn Fn(Addr) -> Addr) -> Self {
+        super::builder::Ext(f(self.0))
+    }
+}
+
+impl<A: RoutineState, B: RoutineState> RoutineState for (A, B) {
+    fn shape_key(&self) -> String {
+        format!("{}/{}", self.0.shape_key(), self.1.shape_key())
+    }
+    fn map_cells(&self, f: &dyn Fn(Addr) -> Addr) -> Self {
+        (self.0.map_cells(f), self.1.map_cells(f))
     }
 }
 
@@ -1721,6 +1768,45 @@ pub(crate) mod structured {
         }
     }
 
+    fn fe_i(x: i128) -> FE {
+        if x >= 0 {
+            FE::from(x as u64)
+        } else {
+            -FE::from((-x) as u64)
+        }
+    }
+
+    /// `(Σ eq(zh, σ), Σ (σ − a)·eq(zh, σ))` over `σ ∈ [a, b)`, `zh` against
+    /// σ's most significant bit first: dyadic blocks, each a prefix's `eq`
+    /// (the free bits sum to one) and the free bits' mean.
+    fn range_sums(zh: &[FEE], a: usize, b: usize) -> (FEE, FEE) {
+        let hb = zh.len();
+        let mut w = FEE::zero();
+        let mut sw = FEE::zero();
+        let mut lo = a;
+        while lo < b {
+            let mut t = if lo == 0 { hb } else { lo.trailing_zeros() as usize }.min(hb);
+            while (1usize << t) > b - lo {
+                t -= 1;
+            }
+            let p = lo >> t;
+            let mut e = FEE::one();
+            for (i, z) in zh[..hb - t].iter().enumerate() {
+                let bit = (p >> (hb - t - 1 - i)) & 1;
+                e = if bit == 1 { &e * z } else { &e * &(FEE::one() - z) };
+            }
+            let mut mean = FEE::from((p << t) as u64);
+            for jb in 0..t {
+                mean += FEE::from(1u64 << jb) * &zh[hb - 1 - jb];
+            }
+            sw += &e * &mean;
+            w += e;
+            lo += 1 << t;
+        }
+        let q = sw - FEE::from(a as u64) * &w;
+        (w, q)
+    }
+
     /// Seconds by part.
     #[derive(Default, Debug)]
     pub(crate) struct Stamps {
@@ -1731,6 +1817,10 @@ pub(crate) mod structured {
         pub(crate) extras: f64,
         pub(crate) fixed: f64,
         pub(crate) slot_count: usize,
+        pub(crate) seq: f64,
+        pub(crate) seq_loops: usize,
+        pub(crate) seq_instances: usize,
+        pub(crate) seq_fallback_loops: usize,
         pub(crate) pieces: usize,
         pub(crate) lines: usize,
     }
@@ -1817,8 +1907,116 @@ pub(crate) mod structured {
         let mut acc: Vec<Vec<FEE>> = vec![Vec::new(); ntab];
         let mut last_tab = [usize::MAX; NUM_CHIPS];
         let refs = FE::from(REF);
+        // Carried-state loops: each chip's slots are consecutive, the
+        // instance's numbers affine in its index, so W and S have closed
+        // forms over the loop.
+        let t_seq = std::time::Instant::now();
+        let mut handled = vec![false; rt.sinst.len()];
+        let svec = |n: usize| -> Vec<i128> {
+            let inst = &rt.sinst[n];
+            let (first, pad) = firsts[n];
+            let mut v = vec![inst.fb as i128 - REF as i128];
+            v.extend(inst.bases.iter().map(|&b| b as i128 - REF as i128));
+            v.push(pad as i128 - REF as i128);
+            v.push(first[chip::B3L] as i128);
+            v
+        };
+        let mut i = 0;
+        while i < rt.sinst.len() {
+            let lpid = rt.sinst[i].lp;
+            let lp = &rt.loops[lpid as usize];
+            let mut j = i;
+            while j < rt.sinst.len() && rt.sinst[j].lp == lpid {
+                j += 1;
+            }
+            if !lp.seq || j - i < 2 {
+                i = j;
+                continue;
+            }
+            let tid = lp.tmpl as usize;
+            let tm = &rt.templates[tid];
+            let col = cols[tid].as_ref().unwrap();
+            let s0 = svec(i);
+            let d: Vec<i128> = svec(i + 1).iter().zip(&s0).map(|(a, b)| a - b).collect();
+            let mut ok = true;
+            for n in i..j {
+                let step = (n - i) as i128;
+                if svec(n).iter().zip(&s0).zip(&d).any(|((x, a), dd)| *x != a + step * dd) {
+                    ok = false;
+                    break;
+                }
+                for c in 0..NUM_CHIPS {
+                    if firsts[n].0[c] != firsts[i].0[c] + (n - i) * tm.padded[c] {
+                        ok = false;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if !ok {
+                stamps.seq_fallback_loops += 1;
+                i = j;
+                continue;
+            }
+            let dfe: Vec<FE> = d.iter().map(|&x| fe_i(x)).collect();
+            for c in 0..NUM_CHIPS {
+                if tm.padded[c] == 0 {
+                    continue;
+                }
+                let k = tm.k[c];
+                let m = tm.padded[c];
+                assert_eq!(m, 1usize << k, "a carried-state loop's chip is one slot");
+                let mut n = i;
+                while n < j {
+                    let row = firsts[n].0[c];
+                    let (tab, local) = locate(c, row);
+                    let TableSource::Chip { from, real, .. } = frame.tables[tab].source else {
+                        unreachable!()
+                    };
+                    let cnt = (from + real - row).div_ceil(m).min(j - n);
+                    let te = teq[tab].as_mut().expect("a chip table with a point");
+                    te.prep(k);
+                    let sa = local >> k;
+                    let (w, q) = range_sums(&te.z[..te.h - k as usize], sa, sa + cnt);
+                    let a = &mut acc[tab];
+                    if a.is_empty() {
+                        *a = vec![FEE::zero(); npieces * stride];
+                    }
+                    let pid = piece_base[tid] + chip_base[tid][c];
+                    let slot = &mut a[pid * stride..pid * stride + 1 + s0.len()];
+                    slot[0] += w.clone();
+                    let step = (n - i) as i128;
+                    for (x, (s0x, dx)) in s0.iter().zip(&d).enumerate() {
+                        let sn = fe_i(s0x + step * dx);
+                        slot[1 + x] += sn * &w + dfe[x].clone() * &q;
+                    }
+                    if let Some(list) = col.abs.get(&(c, 0)) {
+                        let low = te.low(k);
+                        let sum = sums
+                            .entry(tab)
+                            .or_insert_with(|| vec![FEE::zero(); col.width[c]]);
+                        for &(jl, cl, idx) in list {
+                            let v = FE::from(lp.abs[idx]);
+                            sum[cl] += v * &(&w * &low[jl]);
+                        }
+                    }
+                    n += cnt;
+                }
+            }
+            for h in &mut handled[i..j] {
+                *h = true;
+            }
+            stamps.seq_loops += 1;
+            stamps.seq_instances += j - i;
+            i = j;
+        }
+        stamps.seq = t_seq.elapsed().as_secs_f64();
         let mut s: Vec<FE> = Vec::with_capacity(stride);
-        for (inst, &(first, pad)) in rt.sinst.iter().zip(&firsts) {
+        for (ii, (inst, &(first, pad))) in rt.sinst.iter().zip(&firsts).enumerate() {
+            if handled[ii] {
+                continue;
+            }
             let lp = &rt.loops[inst.lp as usize];
             let tid = lp.tmpl as usize;
             let tm = &rt.templates[tid];

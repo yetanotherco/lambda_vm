@@ -208,10 +208,56 @@ pub fn emit_sumcheck_rounds(
         "a sumcheck group draws exactly one challenge per round"
     );
     let mut current = claim;
-    for (evaluations, &r) in rounds.iter().zip(challenges) {
-        current = emit_sumcheck_round(b, current, evaluations, r);
+    let degree = rounds.first().map_or(0, Vec::len);
+    if rounds.iter().any(|r| r.len() != degree) {
+        for (evaluations, &r) in rounds.iter().zip(challenges) {
+            current = emit_sumcheck_round(b, current, evaluations, r);
+        }
+        return current;
     }
+    let _ = b.routine_seq(
+        || format!("sumcheck-round:d{degree}"),
+        rounds.len(),
+        &mut current,
+        |q| vec![rounds[q][0].addr(), challenges[q].addr()],
+        |b, c, q| {
+            *c = emit_sumcheck_round(b, *c, &rounds[q], challenges[q]);
+        },
+    );
     current
+}
+
+/// PoC A: each round's evaluations absorbed, then its challenge drawn, as
+/// one carried-transcript routine loop. Returns the challenges.
+pub fn emit_absorb_sample_rounds(
+    b: &mut LfmBuilder,
+    transcript: &mut super::whir_transcript::WhirTranscript,
+    rounds: &[Vec<Ext>],
+) -> Vec<Ext> {
+    let degree = rounds.first().map_or(0, Vec::len);
+    if rounds.iter().any(|r| r.len() != degree || r.is_empty()) {
+        return rounds
+            .iter()
+            .map(|evaluations| {
+                for e in evaluations {
+                    transcript.absorb_ext(b, *e);
+                }
+                transcript.sample_ext(b)
+            })
+            .collect();
+    }
+    b.routine_seq(
+        || format!("absorb-sample:d{degree}"),
+        rounds.len(),
+        transcript,
+        |q| vec![rounds[q][0].addr()],
+        |b, t, q| {
+            for e in &rounds[q] {
+                t.absorb_ext(b, *e);
+            }
+            t.sample_ext(b)
+        },
+    )
 }
 
 /// `u_j = (r − j)/(j + 1)`, one `MulAdd` against two interned constants.
