@@ -33,6 +33,8 @@ st)
     wasm-bindgen --target "${t%%:*}" --out-dir "${t##*:}" "$WASM"
     opt "${t##*:}/${NAME}_bg.wasm"
   done
+  # The nodejs target is CommonJS; the package root is an ES module package.
+  printf '{ "type": "commonjs", "main": "%s.js" }\n' "$NAME" > pkg-node/package.json
   ;;
 mt)
   # Shared memory up to 4 GiB (the wasm32 ceiling); each worker's stack 8 MiB.

@@ -37,6 +37,10 @@ itself on every proof (about 4.6 s more on one thread in WASM, 0.5 s natively). 
 `vk_bytes` (no key). The key binds the ELF by its BLAKE3 and the verifier format by a digest: a key for another ELF or
 another verifier version is refused.
 
+Build the key with `make_vk` (in WASM): the key's stack digests hash `usize` values at the platform's width, so a
+key from the native `cli verifier-key` (64-bit) misses every entry in the 32-bit verifier, which then commits the
+columns itself (correct, about 4.6 s slower on one thread).
+
 For EthProofs this is the per-cluster-version VK upload: about 5.8 MB for `ethrex_gp2.elf`. A new guest build is a
 new VK, not a new npm release. The chain configuration hash comes from the public network table (mainnet, hoodi,
 sepolia); proofs for other chains are refused.
@@ -75,8 +79,25 @@ What the host needs:
 3. **`initThreadPool(n)` once** before the first verification. It spawns `n` Web Workers through
    `new Worker(new URL('./workerHelpers.js', import.meta.url), { type: 'module' })` (wasm-bindgen-rayon); webpack 5
    and Vite bundle that worker. `pkg-mt-web/package.json` lets the worker's `import('../../..')` resolve.
-4. Memory: up to about 1.0 GiB (one thread) and 1.4-1.9 GiB (4-8 threads) of wasm memory on current mainnet blocks;
-   the threads build reserves up to 4 GiB (`maximum`), which some mobile browsers refuse.
+4. Memory: about 0.9-1.0 GiB (one thread), 1.3-1.5 GiB (4 threads), 1.6-1.9 GiB (8 threads) and 2.0-2.8 GiB
+   (16 threads) of wasm memory on current mainnet blocks: cap the pool at 8 (no faster beyond it, see below). The
+   threads build declares a 4 GiB maximum, which some mobile browsers refuse.
+
+## Measured (compression 4, mainnet blocks 26587400 / 26587430 / 26587490, `make_vk` key)
+
+AMD 9950X, Node 22, first call / second call in one process (native `cli verify --verifier-key` on the same box:
+0.71 / 0.77 / 0.79 s, 32 threads):
+
+| build | 26587400 | 26587430 | 26587490 | wasm memory |
+|---|---|---|---|---|
+| one thread | 3.48 / 2.98 s | 4.65 / 4.11 s | 4.63 / 4.06 s | 0.86-0.99 GiB |
+| threads, 1 | 2.95 / 2.62 s | 4.08 / 3.73 s | 3.97 / 3.63 s | 1.03-1.17 GiB |
+| threads, 4 | 1.45 / 1.07 s | 1.85 / 1.52 s | 1.76 / 1.42 s | 1.26-1.51 GiB |
+| threads, 8 | 1.24 / 0.83 s | 1.38 / 0.97 s | 1.41 / 0.96 s | 1.62-1.88 GiB |
+| threads, 16 | 1.32 / 1.06 s | 1.61 / 1.30 s | 1.63 / 1.21 s | 1.98-2.72 GiB |
+
+Headless Chrome on an M3 Pro (block 26587400 unless noted): one thread on the page 3.27 / 2.84 s (0.86 GiB); threads
+in a Worker, 4 (block 26587430) 1.77 / 1.46 s, 8: 1.39 / 0.91 s (1.67 GiB).
 
 Node: the one-thread `pkg-node/` loads with `require`. For threads, `node-mt.mjs` shows the glue: a Web Worker shim
 on `worker_threads` (`node-globals.mjs`), `initSync`, `initThreadPool`.
@@ -113,6 +134,7 @@ node test-tamper.cjs <vk> <proof>        # refusals: proof, output, ELF and key 
 node node-mt.mjs <threads> <vk> <proof>... [--report] [--repeat N]
 ./bench-node.sh <vk> <proof>...          # one thread and 1 / 4 / 8 threads
 DATA_DIR=<dir> node test-serve.mjs       # then test-browser.html?mode=st|mt&threads=N&proof=..&vk=..
+./browser-smoke.sh <dir> <proof> <vk> st|mt [threads]   # the same in headless Chrome
 ```
 
 License: MIT OR Apache-2.0.
