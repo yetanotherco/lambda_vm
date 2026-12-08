@@ -831,15 +831,49 @@ fn peer_io(error: io::Error) -> Error {
         BrokenPipe, ConnectionAborted, ConnectionRefused, ConnectionReset, NotConnected,
         UnexpectedEof,
     };
-    match error.kind() {
-        BrokenPipe | ConnectionAborted | ConnectionRefused | ConnectionReset | NotConnected
-        | UnexpectedEof => Error::ClusterTransport(format!("cluster TCP: {error}")),
-        _ => fail(error),
+    let socket_error = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<IoContext>())
+        .map_or(&error, |context| &context.error);
+    if socket_error.raw_os_error() == Some(libc::ETIMEDOUT)
+        || matches!(
+            socket_error.kind(),
+            BrokenPipe
+                | ConnectionAborted
+                | ConnectionRefused
+                | ConnectionReset
+                | NotConnected
+                | UnexpectedEof
+        )
+    {
+        Error::ClusterTransport(format!("cluster TCP: {error}"))
+    } else {
+        fail(error)
     }
 }
 
+#[derive(Debug)]
+struct IoContext {
+    context: String,
+    error: io::Error,
+}
+
+impl std::fmt::Display for IoContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.context, self.error)
+    }
+}
+
+impl std::error::Error for IoContext {}
+
 fn io_context(error: io::Error, context: impl std::fmt::Display) -> io::Error {
-    io::Error::new(error.kind(), format!("{context}: {error}"))
+    io::Error::new(
+        error.kind(),
+        IoContext {
+            context: context.to_string(),
+            error,
+        },
+    )
 }
 
 fn hash(bytes: &[u8]) -> Digest32 {
@@ -5669,6 +5703,30 @@ mod repeat_tests {
 #[cfg(all(test, not(feature = "cuda")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_io_retries_only_kernel_timeouts() {
+        let kernel_timeout = || io::Error::from_raw_os_error(libc::ETIMEDOUT);
+        assert!(matches!(
+            peer_io(kernel_timeout()),
+            Error::ClusterTransport(_)
+        ));
+        assert!(matches!(
+            peer_io(io_context(kernel_timeout(), "worker 0 startup")),
+            Error::ClusterTransport(message) if message.starts_with("cluster TCP: worker 0 startup: ")
+        ));
+
+        let deadline = wire::remaining(Instant::now()).unwrap_err();
+        assert!(matches!(
+            peer_io(io_context(deadline, "worker 0 startup")),
+            Error::Prover(_)
+        ));
+        let would_block = io::Error::from_raw_os_error(libc::EAGAIN);
+        assert!(matches!(
+            peer_io(io_context(would_block, "worker 0 startup")),
+            Error::Prover(_)
+        ));
+    }
 
     /// The coordinator decodes a compact frame to the
     /// dense counts it encodes; an empty range must send empty dense counts,

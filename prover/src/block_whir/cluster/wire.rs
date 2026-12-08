@@ -539,18 +539,18 @@ impl Connection {
         };
         set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1)?;
 
-        // One second idle, then one unanswered one-second probe, below the
-        // default five-second startup limit. Kernel timers have a one-second
-        // floor. Replacement admission is independent of these timers.
+        // Two seconds idle, then three probes one second apart. A dead peer
+        // is detected in about five seconds, on the same scale as the default
+        // startup window. Replacement admission is independent of these timers.
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
         {
             #[cfg(target_os = "macos")]
             let idle = libc::TCP_KEEPALIVE;
             #[cfg(not(target_os = "macos"))]
             let idle = libc::TCP_KEEPIDLE;
-            for option in [idle, libc::TCP_KEEPINTVL, libc::TCP_KEEPCNT] {
-                set(libc::IPPROTO_TCP, option, 1)?;
-            }
+            set(libc::IPPROTO_TCP, idle, 2)?;
+            set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 1)?;
+            set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3)?;
         }
         Ok(())
     }
