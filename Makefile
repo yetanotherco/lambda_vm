@@ -185,11 +185,14 @@ endef
 $(RUST_ARTIFACTS_DIR)/%.elf: FORCE | prepare-sysroot $(RUST_ARTIFACTS_DIR)
 	$(call build_guest_elf,$(RUST_PROGRAMS_DIR)/$*,$*)
 
-# Let Cargo track verifier changes and select the CPU build of the CLI.
-target/release/cli: FORCE
+# Let Cargo track verifier changes and select the CPU build of the CLI,
+# wherever CARGO_TARGET_DIR puts it.
+VKEY_CLI := $(or $(CARGO_TARGET_DIR),target)/release/cli
+
+$(VKEY_CLI): FORCE
 	cargo build --release -p cli
 
-$(RUST_ARTIFACTS_DIR)/ethrex_gp2.vkey: $(RUST_ARTIFACTS_DIR)/ethrex_gp2.elf target/release/cli
+$(RUST_ARTIFACTS_DIR)/ethrex_gp2.vkey: $(RUST_ARTIFACTS_DIR)/ethrex_gp2.elf $(VKEY_CLI)
 	$(word 2,$^) verifier-key $< -o $@
 
 # Compile rust benches (64-bit)
