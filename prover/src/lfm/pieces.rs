@@ -1801,7 +1801,7 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
             declared: declared_at,
             unwritten,
             max_hint: self.max_hint,
-            reads_total: self.reads_total + later.iter().map(|&(_, n)| n).sum::<u64>(),
+            reads_total: self.reads_total,
             mults_total,
         })
     }
