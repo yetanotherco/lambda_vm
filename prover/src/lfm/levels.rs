@@ -3419,6 +3419,8 @@ fn upper_levels(
         stamp_build(index, &level.build, lap);
         let Level { program, build } = level;
         drop(program);
+        // Hand back the program's pages (level 2's is the largest freed block).
+        let _ = crate::alloc_purge::purge_now();
         lap.stamp(&format!("free level {index}'s program"));
         if !level_more(stop, index, &build) {
             if points.len() != index - 1 {
