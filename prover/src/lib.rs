@@ -564,14 +564,28 @@ pub(crate) fn block_airs(
         inputs.cpu_start,
     );
     if keccak_rnd != crate::tables::keccak_rnd::KeccakRndForm::Full {
-        airs.keccak_rnds = (0..airs.keccak_rnds.len())
+        // Under the sparse form the family's last table is the adapter
+        // (`tables::keccak_sparse`), the verifier's rule from its own format.
+        let n = airs.keccak_rnds.len();
+        airs.keccak_rnds = (0..n)
             .map(|i| {
-                Box::new(
-                    crate::table_airs::create_keccak_rnd_air_for(opts, keccak_rnd)
-                        .with_name(&format!("KECCAK_RND[{i}]")),
-                ) as VmAir
+                let name = format!("KECCAK_RND[{i}]");
+                if keccak_rnd.is_sparse() && i + 1 == n {
+                    return Box::new(crate::table_airs::create_keccak_adapt_air(opts).with_name(&name))
+                        as VmAir;
+                }
+                Box::new(crate::table_airs::create_keccak_rnd_air_for(opts, keccak_rnd).with_name(&name))
+                    as VmAir
             })
             .collect();
+        if keccak_rnd.is_sparse() {
+            airs.keccak_rc = Box::new(
+                crate::table_airs::create_keccak_rc_sparse_air(opts).with_preprocessed_columns(
+                    tables::keccak_rc::NUM_PRECOMPUTED_COLS,
+                    Arc::new(crate::tables::keccak_sparse::rc_preprocessed_columns),
+                ),
+            );
+        }
     }
     if ecdas != crate::tables::ecdas::EcdasForm::Bytes {
         airs.ecdases = (0..airs.ecdases.len())
@@ -1135,6 +1149,24 @@ impl VmAirs {
     /// after every other table in [`Self::air_refs`] order.
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
     pub(crate) fn with_local_bytes(&mut self, opts: &ProofOptions, count: usize) {
+        self.with_local_tables(opts, count, crate::tables::local_bytes::LocalKind::Bytes);
+    }
+
+    /// The block format's `count` local tables of `kind`, named `NAME[j]`
+    /// ([`crate::tables::local_bytes::LocalKind`]), after every other table.
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    pub(crate) fn with_local_tables(
+        &mut self,
+        opts: &ProofOptions,
+        count: usize,
+        kind: crate::tables::local_bytes::LocalKind,
+    ) {
+        if kind == crate::tables::local_bytes::LocalKind::Sparse {
+            self.local_bytes = (0..count)
+                .map(|j| Box::new(kind.air(opts).with_name(&kind.table_name(j))) as VmAir)
+                .collect();
+            return;
+        }
         self.local_bytes = (0..count)
             .map(|j| {
                 // A test's LOCAL_BYTES of another definition

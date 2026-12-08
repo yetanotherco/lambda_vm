@@ -1266,6 +1266,10 @@ impl<'a> FinishPlan<'a> {
                 chunks
             }
         };
+        // Under the sparse round the family ends with its adapter
+        // (`keccak_sparse::generate_adapt_trace`).
+        let keccak_rnd =
+            keccak_rnd + usize::from(skip.keccak_rnd_form.is_sparse() && !keccak_ops.is_empty());
         // [`cut_tables`]' count, or the one whole table.
         let accelerator = |n: usize, rows: usize| {
             if rows > 0 {
@@ -1837,6 +1841,9 @@ impl<'a> FinishPlan<'a> {
                     output: op.output,
                 })
                 .collect();
+            if skip.keccak_rnd_form.is_sparse() {
+                return sparse_keccak_rnd_tables(&keccak_rnd_ops, &skip, pack, form);
+            }
             if skip.keccak_rnd_rows == 0 {
                 // Whole, it may be cut after the build: it stays wide.
                 return generate_optional(&keccak_rnd_ops, keccak_rnd::generate_keccak_rnd_trace);
@@ -1851,6 +1858,12 @@ impl<'a> FinishPlan<'a> {
             )
         };
         let gen_keccak_rc = || {
+            if skip.keccak_rnd_form.is_sparse() {
+                return packed_if(
+                    pack,
+                    crate::tables::keccak_sparse::generate_rc_trace(keccak_ops.len()),
+                );
+            }
             let mut keccak_rc_trace = keccak_rc::generate_keccak_rc_trace();
             keccak_rc::update_multiplicities(&mut keccak_rc_trace, keccak_ops.len());
             packed_if(pack, keccak_rc_trace)
@@ -2948,10 +2961,15 @@ impl<'a> FinishPlan<'a> {
             });
         }
         let num_keccak = shared.keccak_ops.len();
+        let sparse_rc = skip.keccak_rnd_form.is_sparse();
         units.push(Unit::Build {
             family: family("KECCAK_RC"),
             rows: keccak_rc::NUM_ROWS,
             job: Box::new(move || {
+                if sparse_rc {
+                    let keccak_rc = crate::tables::keccak_sparse::generate_rc_trace(num_keccak);
+                    return Ok(packed_if(pack, keccak_rc));
+                }
                 let mut keccak_rc = keccak_rc::generate_keccak_rc_trace();
                 keccak_rc::update_multiplicities(&mut keccak_rc, num_keccak);
                 Ok(packed_if(pack, keccak_rc))
@@ -3838,18 +3856,127 @@ fn segmented_units_try<'a, T: Clone + Send + Sync + 'a, S: SegmentList<T> + 'a>(
     })
 }
 
+/// The sparse round's KECCAK_RND tables, as [`keccak_rnd_chunks`] cuts the
+/// byte form's (the first `skip.keccak_rnd` left as placeholders; the whole
+/// table wide when uncut), then the adapter
+/// (`keccak_sparse::generate_adapt_trace`): the family's last table.
+fn sparse_keccak_rnd_tables(
+    ops: &[KeccakRoundOperation],
+    skip: &StreamSkip,
+    pack: bool,
+    form: TraceForm,
+) -> Result<Vec<Table>, Error> {
+    use crate::tables::keccak_sparse;
+    let mut tables = Vec::new();
+    if ops.is_empty() {
+        return Ok(tables);
+    }
+    let round = keccak_rnd::KeccakRndForm::Sparse;
+    let total = (ops.len() * 24).next_power_of_two().max(4);
+    let rows = skip.keccak_rnd_rows;
+    if rows == 0 || total <= rows {
+        if skip.keccak_rnd > 0 {
+            return Err(Error::Prover(format!(
+                "{} KECCAK_RND chunks were streamed but the table is one of {total} rows",
+                skip.keccak_rnd
+            )));
+        }
+        let (pack, form) = if rows == 0 {
+            (false, TraceForm::Wide)
+        } else {
+            (pack, form)
+        };
+        tables.push(packed_if(
+            pack,
+            keccak_rnd::generate_rows_for(round, ops, 0, total, form),
+        ));
+    } else {
+        let chunks = skip.cut_padding.tables(ops.len() * 24, rows);
+        if skip.keccak_rnd > chunks {
+            return Err(Error::Prover(format!(
+                "{} KECCAK_RND chunks were streamed but the run has {chunks}",
+                skip.keccak_rnd
+            )));
+        }
+        for c in 0..chunks {
+            if c < skip.keccak_rnd {
+                tables.push(streamed_placeholder());
+                continue;
+            }
+            let (first, end) = keccak_rnd_op_range(c, rows, ops.len());
+            tables.push(packed_if(
+                pack,
+                keccak_rnd::generate_rows_for(
+                    round,
+                    &ops[first..end],
+                    c * rows - first * 24,
+                    rows,
+                    form,
+                ),
+            ));
+        }
+    }
+    let adapt = keccak_sparse::adapt_rows(ops.len());
+    tables.push(packed_if(
+        pack,
+        keccak_sparse::generate_adapt_trace(ops, adapt),
+    ));
+    Ok(tables)
+}
+
 /// KECCAK_RND's units ([`keccak_rnd_chunks`]' tables, as many as
 /// [`StreamSkip::cut_padding`] counts, or the whole table wide without
 /// chunks): a chunk's round ops are derived from the KECCAK ops that reach it
 /// as the chunk is built. With [`StreamSkip::card_fill`] a cut table holds
 /// those ops instead (`keccak_rnd::KeccakRndRecords`), for the card to fill.
+///
+/// Under the sparse round ([`StreamSkip::keccak_rnd_form`]) the round tables
+/// are the sparse round's, built here (no records), and the family ends with
+/// its adapter (`keccak_sparse::generate_adapt_trace`), one row a
+/// permutation.
 fn keccak_rnd_units<'a>(
     keccak_ops: &std::sync::Arc<BlockVec<KeccakOperation>>,
     skip: &StreamSkip,
     pack: bool,
     form: TraceForm,
 ) -> Result<Vec<Unit<'a>>, Error> {
+    let mut units = keccak_round_units(keccak_ops, skip, pack, form)?;
+    let n = keccak_ops.len();
+    if skip.keccak_rnd_form.is_sparse() && n > 0 {
+        let ops = std::sync::Arc::clone(keccak_ops);
+        let rows = crate::tables::keccak_sparse::adapt_rows(n);
+        units.push(Unit::Build {
+            family: family("KECCAK_RND"),
+            rows,
+            job: Box::new(move || {
+                let rounds: Vec<KeccakRoundOperation> = ops
+                    .whole()
+                    .iter()
+                    .map(|op| KeccakRoundOperation {
+                        timestamp: op.timestamp,
+                        input: op.input,
+                        output: op.output,
+                    })
+                    .collect();
+                Ok(packed_if(
+                    pack,
+                    crate::tables::keccak_sparse::generate_adapt_trace(&rounds, rows),
+                ))
+            }),
+        });
+    }
+    Ok(units)
+}
+
+/// [`keccak_rnd_units`]' round tables.
+fn keccak_round_units<'a>(
+    keccak_ops: &std::sync::Arc<BlockVec<KeccakOperation>>,
+    skip: &StreamSkip,
+    pack: bool,
+    form: TraceForm,
+) -> Result<Vec<Unit<'a>>, Error> {
     let f = family("KECCAK_RND");
+    let round = skip.keccak_rnd_form;
     let n = keccak_ops.len();
     let rounds = |ops: &[KeccakOperation]| -> Vec<KeccakRoundOperation> {
         ops.iter()
@@ -3860,7 +3987,8 @@ fn keccak_rnd_units<'a>(
             })
             .collect()
     };
-    let card_fill = skip.card_fill && pack;
+    // The sparse round's tables are built here (no card fill yet).
+    let card_fill = skip.card_fill && pack && !round.is_sparse();
     #[cfg(test)]
     let fault = skip.card_fill_fault;
     #[cfg(not(test))]
@@ -3882,7 +4010,7 @@ fn keccak_rnd_units<'a>(
         records.flatten().unwrap_or_else(|| {
             packed_if(
                 pack,
-                keccak_rnd::generate_keccak_rnd_rows_as(&rounds(ops), skip, rows, form),
+                keccak_rnd::generate_rows_for(round, &rounds(ops), skip, rows, form),
             )
         })
     };
@@ -3897,7 +4025,20 @@ fn keccak_rnd_units<'a>(
         return Ok(vec![Unit::Build {
             family: f,
             rows: total,
-            job: Box::new(move || Ok(keccak_rnd::generate_keccak_rnd_trace(&rounds(&ops.whole())))),
+            job: Box::new(move || {
+                if round.is_sparse() {
+                    let ops = rounds(&ops.whole());
+                    let total = (ops.len() * 24).next_power_of_two().max(4);
+                    return Ok(keccak_rnd::generate_rows_for(
+                        round,
+                        &ops,
+                        0,
+                        total,
+                        TraceForm::Wide,
+                    ));
+                }
+                Ok(keccak_rnd::generate_keccak_rnd_trace(&rounds(&ops.whole())))
+            }),
         }]);
     }
     if total <= rows {

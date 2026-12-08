@@ -163,7 +163,9 @@ pub(crate) fn block_frame_laps(
     );
     airs.with_word_memory_at(proof_options, words, &page_configs, format.page_run_log2)?;
     airs.with_call_tables(proof_options, &calls)?;
-    airs.with_local_bytes(proof_options, local_count);
+    if let Some(kind) = format.local_kind() {
+        airs.with_local_tables(proof_options, local_count, kind);
+    }
     lap("airs");
     // The CPU heights were read at `cpu_proof_start`: the tables must be there.
     airs.check_cpu_position(statement.table_counts)?;
@@ -218,7 +220,10 @@ pub(crate) fn block_frame_laps(
     // table, and every LOCAL_BYTES table is 2^16 rows.
     let local_base = format.local_lookups().then_some(expected);
     if let Some(base) = local_base {
-        check_local_airs(&air_refs, statement.table_num_vars, base)?;
+        let kind = format
+            .local_kind()
+            .ok_or_else(|| Error::Prover("local lookups without a local kind".to_string()))?;
+        check_local_airs_of(&air_refs, statement.table_num_vars, base, kind)?;
     }
     // The width is the AIR's, never the proof's; only the height is stated.
     let shapes: Vec<(usize, usize)> = air_refs
@@ -286,40 +291,59 @@ pub(crate) fn block_frame_laps(
 }
 
 /// The frame's static check of local lookups, over the verifier's own AIR
-/// set: no table before `base` receives on a local bus, and every table from
-/// `base` on is a LOCAL_BYTES table of 2^16 rows. With the multilinear
-/// verifier's own check that every local receiver reads fixed columns only,
-/// this is what makes each group's local argue a lookup into a table the
-/// verifier fixes.
+/// set: no table before `base` receives on a local bus (of either kind) or is
+/// a local table, and every table from `base` on is a LOCAL_BYTES table of
+/// 2^16 rows. With the multilinear verifier's own check that every local
+/// receiver reads fixed columns only, this is what makes each group's local
+/// argue a lookup into a table the verifier fixes.
+#[cfg(test)]
 pub(crate) fn check_local_airs(
     air_refs: &[AirRef<'_>],
     table_num_vars: &[u8],
     base: usize,
 ) -> Result<(), Error> {
+    check_local_airs_of(air_refs, table_num_vars, base, local_bytes::LocalKind::Bytes)
+}
+
+/// [`check_local_airs`] for the format's local `kind`: every table from
+/// `base` on is that kind's table at its one height, and no table before
+/// `base` is a local table of either kind or receives a local bus.
+pub(crate) fn check_local_airs_of(
+    air_refs: &[AirRef<'_>],
+    table_num_vars: &[u8],
+    base: usize,
+    kind: local_bytes::LocalKind,
+) -> Result<(), Error> {
+    let name = kind.name();
+    let log_rows = kind.shape().1;
+    let prefix = format!("{name}[");
     for (i, air) in air_refs.iter().enumerate() {
         let local_receiver = air
             .bus_interactions()
             .iter()
-            .any(|b| !b.is_sender && local_bytes::LOCAL_BUSES.contains(&b.bus_id));
-        let is_local_bytes = air.name().starts_with("LOCAL_BYTES[");
-        if i < base && (local_receiver || is_local_bytes) {
+            .any(|b| !b.is_sender && local_bytes::ALL_LOCAL_BUSES.contains(&b.bus_id));
+        let is_any_local = air.name().starts_with("LOCAL_BYTES[")
+            || air
+                .name()
+                .starts_with(&format!("{}[", local_bytes::LocalKind::Sparse.name()));
+        let is_local = air.name().starts_with(&prefix);
+        if i < base && (local_receiver || is_any_local) {
             return Err(Error::InvalidTableCounts(format!(
-                "{} (table {i}) receives a local bus: only LOCAL_BYTES does",
+                "{} (table {i}) receives a local bus: only {name} does",
                 air.name()
             )));
         }
         if i >= base {
-            if !is_local_bytes {
+            if !is_local {
                 return Err(Error::InvalidTableCounts(format!(
-                    "table {i} after the run's tables is {}, not LOCAL_BYTES",
+                    "table {i} after the run's tables is {}, not {name}",
                     air.name()
                 )));
             }
-            if usize::from(table_num_vars[i]) != local_bytes::LOG_ROWS {
+            if usize::from(table_num_vars[i]) != log_rows {
                 return Err(Error::InvalidTableCounts(format!(
-                    "LOCAL_BYTES (table {i}) states 2^{} rows — it has 2^{}",
+                    "{name} (table {i}) states 2^{} rows — it has 2^{log_rows}",
                     table_num_vars[i],
-                    local_bytes::LOG_ROWS
                 )));
             }
         }
@@ -550,8 +574,9 @@ pub(crate) fn verify_block_whir_traced(
         };
         // Each local group's digests are the block verifier's own, from the
         // statements above (`multilinear_block::statement_digests`).
+        let buses = format.local_kind().map_or(&local_bytes::LOCAL_BUSES[..], |k| k.buses());
         let local = local_argues.map(|argues| multilinear_block::BlockLocalCheck {
-            buses: &local_bytes::LOCAL_BUSES,
+            buses,
             argues,
         });
         multilinear_block::block_verify_with::<_, _, _>(

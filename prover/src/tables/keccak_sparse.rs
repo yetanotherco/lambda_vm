@@ -295,6 +295,73 @@ pub fn generate_rows_as(
     rows: usize,
     form: TraceForm,
 ) -> TraceTable<GoldilocksField, GoldilocksExtension> {
+    // A test's wrong round rows: the table's first rows, built wide, tampered, then packed as
+    // asked.
+    #[cfg(test)]
+    if skip == 0
+        && let Some(fault::SparseFault::Round(row, tamper)) = fault::get()
+    {
+        let mut table = generate_rows_honest(ops, skip, rows, TraceForm::Wide);
+        fault::tamper_row(&mut table, row, tamper);
+        if matches!(form, TraceForm::Narrow) {
+            table.pack_main_narrow();
+        }
+        return table;
+    }
+    generate_rows_honest(ops, skip, rows, form)
+}
+
+/// A test's wrong witness for the sparse tables, for the verifier to refuse: set for the whole
+/// process (the block tests that use it run one at a time).
+#[cfg(test)]
+pub(crate) mod fault {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum SparseFault {
+        /// The round table's row (of the table holding row 0) rewritten by the function.
+        Round(usize, fn(&mut [u64])),
+        /// The adapter's row rewritten by the function.
+        Adapt(usize, fn(&mut [u64])),
+        /// Every LOCAL_SPARSE table's counts rewritten by the function.
+        Counts(fn(&mut SparseCounts)),
+    }
+
+    static FAULT: std::sync::Mutex<Option<SparseFault>> = std::sync::Mutex::new(None);
+
+    pub(crate) fn set(fault: Option<SparseFault>) {
+        *FAULT.lock().unwrap_or_else(|e| e.into_inner()) = fault;
+    }
+
+    pub(crate) fn get() -> Option<SparseFault> {
+        *FAULT.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Row `row` of a wide table read as words, rewritten by `tamper`, written back.
+    pub(crate) fn tamper_row(
+        table: &mut TraceTable<GoldilocksField, GoldilocksExtension>,
+        row: usize,
+        tamper: fn(&mut [u64]),
+    ) {
+        let mut words: Vec<u64> = table
+            .main_table
+            .get_row(row)
+            .iter()
+            .map(|v| v.canonical_u64())
+            .collect();
+        tamper(&mut words);
+        for (col, w) in words.into_iter().enumerate() {
+            table.main_table.set_fe(row, col, FE::from(w));
+        }
+    }
+}
+
+fn generate_rows_honest(
+    ops: &[KeccakRoundOperation],
+    skip: usize,
+    rows: usize,
+    form: TraceForm,
+) -> TraceTable<GoldilocksField, GoldilocksExtension> {
     generate_main!(form, &WIDTHS, rows, cols::NUM_COLUMNS, |table| {
         for (op_idx, op) in ops.iter().enumerate() {
             let first = op_idx * 24;
@@ -627,6 +694,10 @@ pub fn generate_adapt_trace(
             }
         }
     }
+    #[cfg(test)]
+    if let Some(fault::SparseFault::Adapt(row, tamper)) = fault::get() {
+        fault::tamper_row(&mut trace, row, tamper);
+    }
     trace
 }
 
@@ -916,6 +987,11 @@ impl SparseCounts {
         v
     }
 
+    /// The count columns in the receivers' order, each at its dictionary's first period.
+    pub fn count_vecs(&self) -> Vec<&Vec<u32>> {
+        self.columns()
+    }
+
     /// Another sender's counts added in.
     pub fn add(&mut self, other: &Self) -> Result<(), String> {
         for (mine, theirs) in self.columns_mut().into_iter().zip(other.columns()) {
@@ -946,6 +1022,14 @@ impl SparseCounts {
 
     /// The LOCAL_SPARSE table over these counts: its fixed columns, then the twelve counts.
     pub fn trace(&self) -> TraceTable<GoldilocksField, GoldilocksExtension> {
+        #[cfg(test)]
+        if let Some(fault::SparseFault::Counts(tamper)) = fault::get() {
+            let mut wrong = self.clone();
+            tamper(&mut wrong);
+            let mut columns = dict_preprocessed_columns();
+            columns.extend(wrong.count_columns());
+            return TraceTable::from_columns_main(columns, 1);
+        }
         let mut columns = dict_preprocessed_columns();
         columns.extend(self.count_columns());
         TraceTable::from_columns_main(columns, 1)

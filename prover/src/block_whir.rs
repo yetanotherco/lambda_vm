@@ -5294,7 +5294,11 @@ impl StreamAirs {
                 Box::new(crate::table_airs::create_memw_w_air(opts)),
             ],
             keccak_rnd_form: keccak_rnd,
-            local_bytes: Box::new(create_local_bytes_air(opts)),
+            local_bytes: Box::new(
+                local_bytes::LocalKind::of(keccak_rnd)
+                    .unwrap_or(local_bytes::LocalKind::Bytes)
+                    .air(opts),
+            ),
         }
     }
 
@@ -5366,9 +5370,6 @@ fn local_counts_under(
     form: crate::tables::keccak_rnd::KeccakRndForm,
     table: &CommittedTable<'_, F, E>,
 ) -> Result<Option<LocalCounts>, Error> {
-    if !form.byte_lookups_local() {
-        return Ok(None);
-    }
     local_bytes::local_counts_of(table, form).map_err(Error::Prover)
 }
 
@@ -6090,7 +6091,7 @@ impl<'a> Packer<'a, '_> {
         let (Some(counts), Some(local)) = (counts, self.local.as_mut()) else {
             return Ok(());
         };
-        let shape = (local_bytes::cols::NUM_COLUMNS, local_bytes::LOG_ROWS);
+        let shape = counts.kind().shape();
         let table = if self.replicated {
             cluster::WitnessTable::local(local.made, local.air, shape, counts, local.fault)
         } else {
@@ -6234,13 +6235,19 @@ fn local_trace(
     mut counts: LocalCounts,
     fault: LocalBytesFault,
 ) -> Result<(TraceTable<F, E>, bool), Error> {
-    let trace = match fault {
-        LocalBytesFault::None => counts.trace(),
-        LocalBytesFault::OneMoreReceived => {
+    // A test's faults are LOCAL_BYTES' alone.
+    let trace = match (fault, &mut counts) {
+        (LocalBytesFault::None, _) => counts.trace(),
+        (_, LocalCounts::Sparse(_)) => {
+            return Err(Error::Prover(
+                "a LOCAL_BYTES fault under the sparse form".to_string(),
+            ));
+        }
+        (LocalBytesFault::OneMoreReceived, LocalCounts::Bytes(counts)) => {
             counts.are_bytes[local_bytes::row_of(1, 2)] += 1;
             counts.trace()
         }
-        LocalBytesFault::WrongUnusedXor => {
+        (LocalBytesFault::WrongUnusedXor, LocalCounts::Bytes(counts)) => {
             let row = counts.xor.iter().position(|&m| m == 0).ok_or_else(|| {
                 Error::Prover("every LOCAL_BYTES row is an XOR lookup's".to_string())
             })?;
@@ -6483,14 +6490,16 @@ pub(crate) fn estimate_groups(
         .filter(|key| matches!(key, Key::Local(_)))
         .count();
     let groups = group_indices(keys, &indices, base)?;
-    let air = crate::table_airs::create_local_bytes_air(opts);
+    let kind = format.local_kind().unwrap_or(local_bytes::LocalKind::Bytes);
+    let air = kind.air(opts);
     let (main, aux) = air.trace_layout();
+    let local_rows = 1usize << kind.shape().1;
     for i in 0..local_count {
         tables.push(TableShape {
-            name: format!("LOCAL_BYTES[{i}]"),
-            rows: local_bytes::NUM_ROWS,
-            padded_rows: local_bytes::NUM_ROWS,
-            chunk_rows: local_bytes::NUM_ROWS,
+            name: kind.table_name(i),
+            rows: local_rows,
+            padded_rows: local_rows,
+            chunk_rows: local_rows,
             main,
             aux,
             lookups: air.bus_interactions().len(),
@@ -6739,7 +6748,10 @@ fn early_statement(input: EarlyIn<'_>) -> EarlyOutcome {
             .filter(|key| matches!(key, Key::Local(_)))
             .count();
         shapes.extend(std::iter::repeat_n(
-            (local_bytes::cols::NUM_COLUMNS, local_bytes::LOG_ROWS),
+            format
+                .local_kind()
+                .unwrap_or(local_bytes::LocalKind::Bytes)
+                .shape(),
             locals,
         ));
         let groups = group_indices(keys, &names, n).map_err(e)?;
@@ -7844,11 +7856,18 @@ fn lay_out_rest_streamed<'a>(
             let range = keccak_rnd_range(&header.table_counts)?;
             let own = early.airs.get_or_init(|| {
                 (0..range.len())
-                    .map(|i| {
-                        let i = if early.misnamed { i + 1 } else { i };
+                    .map(|k| {
+                        let i = if early.misnamed { k + 1 } else { k };
+                        let name = format!("KECCAK_RND[{i}]");
+                        // The sparse round's family ends with its adapter.
+                        if keccak_rnd.is_sparse() && k + 1 == range.len() {
+                            return Box::new(
+                                crate::table_airs::create_keccak_adapt_air(opts).with_name(&name),
+                            ) as crate::VmAir;
+                        }
                         Box::new(
                             crate::table_airs::create_keccak_rnd_air_for(opts, keccak_rnd)
-                                .with_name(&format!("KECCAK_RND[{i}]")),
+                                .with_name(&name),
                         ) as crate::VmAir
                     })
                     .collect()
@@ -7955,7 +7974,7 @@ fn lay_out_rest_streamed<'a>(
             locals: refs
                 .iter()
                 .map(|air| {
-                    keccak_rnd.byte_lookups_local()
+                    local_bytes::LocalKind::of(keccak_rnd).is_some()
                         && local_bytes::sends_local(air.bus_interactions())
                 })
                 .collect(),
@@ -9246,7 +9265,9 @@ fn prove_streamed_on_host<'a>(
                         builder = builder.word_chunks_in_place()?;
                     }
                 }
-                if card_fill.keccak_rnd {
+                // The sparse round's tables are filled on the host (no card
+                // fill of its rows yet).
+                if card_fill.keccak_rnd && !format.keccak_rnd.is_sparse() {
                     builder = builder.card_fill_keccak_rnd();
                     // The finish holds its KECCAK_RND tables as records only
                     // when it packs them; the streamed ones follow it.
@@ -9944,10 +9965,8 @@ fn prove_streamed_on_host<'a>(
                     .count();
                 let base = shapes.len();
                 let mut shapes = shapes;
-                shapes.extend(std::iter::repeat_n(
-                    (local_bytes::cols::NUM_COLUMNS, local_bytes::LOG_ROWS),
-                    locals,
-                ));
+                let local_kind = format.local_kind().unwrap_or(local_bytes::LocalKind::Bytes);
+                shapes.extend(std::iter::repeat_n(local_kind.shape(), locals));
                 let groups = group_keys
                     .into_iter()
                     .map(|keys| {
@@ -9982,7 +10001,7 @@ fn prove_streamed_on_host<'a>(
                 let table_names = if range.is_some() || (cfg!(test) && deviations.host_only) {
                     refs.iter()
                         .map(|air| air.name().to_string())
-                        .chain((0..locals).map(|i| format!("LOCAL_BYTES[{i}]")))
+                        .chain((0..locals).map(|i| local_kind.table_name(i)))
                         .collect()
                 } else {
                     Vec::new()
@@ -10027,7 +10046,9 @@ fn prove_streamed_on_host<'a>(
             let local = || {
                 format.local_lookups().then(|| {
                     multilinear_block::LocalPhaseA::new(
-                        local_bytes::LOCAL_BUSES.to_vec(),
+                        format
+                            .local_kind()
+                            .map_or(local_bytes::LOCAL_BUSES.to_vec(), |k| k.buses().to_vec()),
                         local_lane,
                         local_lane_retry,
                     )
@@ -10342,7 +10363,7 @@ fn prove_streamed_on_host<'a>(
                  · records {} · group:tables [{}]",
                 groups.iter().map(|&(_, n)| n).sum::<usize>(),
                 laid.table_counts.keccak_rnd,
-                if card_fill.keccak_rnd && options.pack_finished {
+                if card_fill.keccak_rnd && options.pack_finished && !format.keccak_rnd.is_sparse() {
                     "on (the card fills them)"
                 } else {
                     "off (laid out on the host)"

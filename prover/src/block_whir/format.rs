@@ -759,11 +759,20 @@ impl BlockFormat {
     /// Whether this format argues local lookups per group: KECCAK_RND's byte
     /// lookups under [`KeccakRndForm::LeanLocal`], each group that holds a
     /// KECCAK_RND table ending with its LOCAL_BYTES table
-    /// ([`crate::tables::local_bytes`]).
+    /// ([`crate::tables::local_bytes`]); the sparse round's under
+    /// [`KeccakRndForm::Sparse`], each such group ending with its LOCAL_SPARSE
+    /// table ([`crate::tables::keccak_sparse`]).
     ///
     /// [`KeccakRndForm::LeanLocal`]: crate::tables::keccak_rnd::KeccakRndForm::LeanLocal
+    /// [`KeccakRndForm::Sparse`]: crate::tables::keccak_rnd::KeccakRndForm::Sparse
     pub fn local_lookups(&self) -> bool {
-        self.keccak_rnd.byte_lookups_local()
+        self.local_kind().is_some()
+    }
+
+    /// The local table kind this format's groups close with
+    /// ([`Self::local_lookups`]): the verifier's own, never the proof's.
+    pub fn local_kind(&self) -> Option<crate::tables::local_bytes::LocalKind> {
+        crate::tables::local_bytes::LocalKind::of(self.keccak_rnd)
     }
 
     /// Tests only: the fixtures' format before the BLAKE3 base's family:

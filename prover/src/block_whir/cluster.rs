@@ -179,7 +179,8 @@ impl<'a> WitnessTable<'a> {
             WitnessData::Trace(trace, _) => memlog::rows_bytes(trace),
             WitnessData::Bitwise(bitwise) => bitwise.bytes(),
             WitnessData::Chunk(chunk, _) => chunk.heap_bytes(),
-            WitnessData::Local(counts, _) => [&counts.are_bytes, &counts.and, &counts.xor]
+            WitnessData::Local(counts, _) => counts
+                .columns()
                 .iter()
                 .map(|column| column.capacity() * size_of::<u32>())
                 .sum(),
@@ -208,9 +209,9 @@ impl<'a> WitnessTable<'a> {
         let mut digest = Blake3Std::new();
         match &self.data {
             WitnessData::Local(counts, fault) => {
-                digest.update(b"LOCAL_BYTES");
+                digest.update(counts.kind().name().as_bytes());
                 digest.update([*fault as u8]);
-                for column in [&counts.are_bytes, &counts.and, &counts.xor] {
+                for column in counts.columns() {
                     put_words(&mut digest, column.iter().copied().map(u64::from));
                 }
             }
@@ -347,7 +348,9 @@ pub(super) fn local_counts(
     air: AirRef<'_>,
     trace: &TraceTable<F, E>,
 ) -> Result<Option<LocalCounts>, Error> {
-    if !form.byte_lookups_local() || !local_bytes::sends_local(air.bus_interactions()) {
+    if local_bytes::LocalKind::of(form).is_none()
+        || !local_bytes::sends_local(air.bus_interactions())
+    {
         return Ok(None);
     }
     local_bytes::local_counts_from_trace(trace, air.bus_interactions(), form).map_err(Error::Prover)

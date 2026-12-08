@@ -851,6 +851,14 @@ fn cmd_prove_block_base(
             return ExitCode::FAILURE;
         }
     };
+    // A/B only (deleted after the A/B): the sparse-byte Keccak round. The
+    // prover and the host verifier below share this format.
+    let format = if std::env::var("LAMBDA_VM_KECCAK_SPARSE").is_ok_and(|v| v.trim() == "1") {
+        eprintln!("BLOCK BASE KECCAK_RND: sparse (LAMBDA_VM_KECCAK_SPARSE=1)");
+        format.with_keccak_rnd(prover::tables::keccak_rnd::KeccakRndForm::Sparse)
+    } else {
+        format
+    };
     let elf_data = match std::fs::read(&elf_path) {
         Ok(data) => data,
         Err(e) => {

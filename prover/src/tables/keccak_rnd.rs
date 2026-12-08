@@ -316,6 +316,23 @@ pub fn padding_are_bytes_for(num_ops: usize, form: KeccakRndForm) -> u64 {
     ((rows.next_power_of_two().max(4) - rows) * form.are_bytes_per_row()) as u64
 }
 
+/// Rows `skip..skip + rows` of the round table `ops` make under `round`'s
+/// form, in `form`: the sparse round's own rows (`tables::keccak_sparse`), or
+/// [`generate_keccak_rnd_rows_as`]'s.
+pub fn generate_rows_for(
+    round: KeccakRndForm,
+    ops: &[KeccakRoundOperation],
+    skip: usize,
+    rows: usize,
+    form: crate::tables::gpack::TraceForm,
+) -> TraceTable<GoldilocksField, GoldilocksExtension> {
+    if round.is_sparse() {
+        super::keccak_sparse::generate_rows_as(ops, skip, rows, form)
+    } else {
+        generate_keccak_rnd_rows_as(ops, skip, rows, form)
+    }
+}
+
 #[allow(clippy::needless_range_loop)]
 /// Generate the KECCAK_RND trace table.
 ///

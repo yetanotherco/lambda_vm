@@ -3365,6 +3365,7 @@ fn chunk_jobs(
                     rows,
                     records: e.keccak_rnd_records,
                     fault: records_fault(e),
+                    form: e.keccak_rnd_form,
                 },
             });
             e.keccak_rnd += 1;
@@ -4680,6 +4681,7 @@ fn tail_jobs(
                     rows,
                     records: e.keccak_rnd_records,
                     fault: records_fault(e),
+                    form: e.keccak_rnd_form,
                 },
             });
             e.keccak_rnd += 1;
@@ -4893,6 +4895,8 @@ enum ChunkOps {
         /// first starting `fault` rows late (a test's fault, 0 otherwise).
         records: bool,
         fault: usize,
+        /// The round's form: the sparse round's rows are its own.
+        form: super::super::keccak_rnd::KeccakRndForm,
     },
     /// A word family's chunk ([`WindowedTraceBuilder::stream_word_tables`]).
     Word(WordFamilyChunk),
@@ -5063,8 +5067,12 @@ impl DeferredChunk {
                     rows,
                     records,
                     fault,
+                    form,
                 } => {
                     digest.records([(skip, rows, records, fault)]);
+                    if form.is_sparse() {
+                        digest.records(["sparse"]);
+                    }
                     digest.records(ops);
                 }
                 ChunkOps::Word(rows) => rows.write_rows(&mut digest),
@@ -5117,22 +5125,30 @@ impl ChunkJob {
         &self,
         form: super::super::keccak_rnd::KeccakRndForm,
     ) -> Result<Option<super::super::local_bytes::LocalCounts>, Error> {
-        use super::super::local_bytes::{LocalCounts, count_keccak_rnd_rows};
+        use super::super::local_bytes::{ByteCounts, LocalCounts, count_keccak_rnd_rows};
         let ChunkOps::KeccakRnd {
             ops,
             skip,
             rows,
             records,
             fault,
+            ..
         } = &self.ops
         else {
             return Ok(None);
         };
+        let skip = skip + if *records { *fault } else { 0 };
+        if form.is_sparse() {
+            let mut counts = Box::<super::super::keccak_sparse::SparseCounts>::default();
+            counts
+                .add_round_rows(ops.iter().map(|op| &op.input), skip, *rows)
+                .map_err(Error::Prover)?;
+            return Ok(Some(LocalCounts::Sparse(counts)));
+        }
         if !form.byte_lookups_local() {
             return Ok(None);
         }
-        let mut counts = LocalCounts::default();
-        let skip = skip + if *records { *fault } else { 0 };
+        let mut counts = ByteCounts::default();
         count_keccak_rnd_rows(
             ops.iter().map(|op| &op.input),
             skip,
@@ -5141,7 +5157,7 @@ impl ChunkJob {
             &mut counts,
         )
         .map_err(Error::Prover)?;
-        Ok(Some(counts))
+        Ok(Some(LocalCounts::Bytes(counts)))
     }
 
     /// This variant is already an unfilled record holder, and can hand out
@@ -5216,6 +5232,7 @@ impl ChunkJob {
                 rows,
                 records,
                 fault,
+                form: round,
             } => {
                 // Held as its records: the card fills its columns from them.
                 let held = records
@@ -5246,7 +5263,7 @@ impl ChunkJob {
                         output: op.output,
                     })
                     .collect();
-                keccak_rnd::generate_keccak_rnd_rows_as(&ops, skip, rows, form)
+                keccak_rnd::generate_rows_for(round, &ops, skip, rows, form)
             }
             ChunkOps::Word(rows) => rows.generate_as(form),
         };

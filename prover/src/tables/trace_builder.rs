@@ -5677,8 +5677,8 @@ fn for_each_keccak_lookup(
             emit_sponge_lookups(kop, sponge, &mut emit);
         }
         // Local byte lookups are received by each group's LOCAL_BYTES table,
-        // never by BITWISE.
-        if !form.byte_lookups_local() {
+        // never by BITWISE; the sparse round sends BITWISE nothing.
+        if !form.byte_lookups_local() && !form.is_sparse() {
             emit_round_lookups(kop, form, &mut emit);
         }
     }

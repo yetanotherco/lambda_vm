@@ -99,13 +99,13 @@ pub fn preprocessed_columns() -> Vec<Vec<FE>> {
 /// A group's local multiplicities: how many times each LOCAL_BYTES row is
 /// looked up by each receiver's tuple, summed over the group's senders.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LocalCounts {
+pub struct ByteCounts {
     pub are_bytes: Vec<u32>,
     pub and: Vec<u32>,
     pub xor: Vec<u32>,
 }
 
-impl Default for LocalCounts {
+impl Default for ByteCounts {
     fn default() -> Self {
         Self {
             are_bytes: vec![0; NUM_ROWS],
@@ -115,7 +115,7 @@ impl Default for LocalCounts {
     }
 }
 
-impl LocalCounts {
+impl ByteCounts {
     /// Another sender's counts added in.
     pub fn add(&mut self, other: &Self) -> Result<(), String> {
         for (mine, theirs) in [
@@ -175,7 +175,7 @@ pub fn count_keccak_rnd_rows<'i>(
     skip: usize,
     rows: usize,
     form: KeccakRndForm,
-    counts: &mut LocalCounts,
+    counts: &mut ByteCounts,
 ) -> Result<(), String> {
     if !form.byte_lookups_local() {
         return Err(format!("KECCAK_RND's {form:?} sends no local lookup"));
@@ -218,7 +218,7 @@ pub fn count_from_columns(
     interactions: &[BusInteraction],
     rows: usize,
     get: impl Fn(usize, usize) -> u64,
-    counts: &mut LocalCounts,
+    counts: &mut ByteCounts,
 ) -> Result<(), String> {
     let sends: Vec<&BusInteraction> = interactions
         .iter()
@@ -276,32 +276,198 @@ pub fn count_from_columns(
     Ok(())
 }
 
-/// Whether a table sends a local lookup.
+/// The local table kind a format's groups close with: LOCAL_BYTES under
+/// [`KeccakRndForm::LeanLocal`], LOCAL_SPARSE (`tables::keccak_sparse`) under
+/// [`KeccakRndForm::Sparse`]. The verifier takes it from its own format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalKind {
+    Bytes,
+    Sparse,
+}
+
+impl LocalKind {
+    /// The kind `form`'s local lookups go to; `None` when it sends none.
+    pub const fn of(form: KeccakRndForm) -> Option<Self> {
+        match form {
+            KeccakRndForm::LeanLocal => Some(Self::Bytes),
+            KeccakRndForm::Sparse => Some(Self::Sparse),
+            KeccakRndForm::Full | KeccakRndForm::Lean => None,
+        }
+    }
+
+    /// The kind's local buses: only its table receives them.
+    pub const fn buses(self) -> &'static [u64] {
+        match self {
+            Self::Bytes => &LOCAL_BUSES,
+            Self::Sparse => &crate::tables::keccak_sparse::SPARSE_LOCAL_BUSES,
+        }
+    }
+
+    /// The table's family name: its `j`-th table is `NAME[j]`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Bytes => "LOCAL_BYTES",
+            Self::Sparse => crate::tables::keccak_sparse::DICT_NAME,
+        }
+    }
+
+    /// The `j`-th table's name.
+    pub fn table_name(self, j: usize) -> String {
+        format!("{}[{j}]", self.name())
+    }
+
+    /// The table's `(width, height in variables)`: one height, the verifier's.
+    pub const fn shape(self) -> (usize, usize) {
+        match self {
+            Self::Bytes => (cols::NUM_COLUMNS, LOG_ROWS),
+            Self::Sparse => (
+                crate::tables::keccak_sparse::dict_cols::NUM_COLUMNS,
+                crate::tables::keccak_sparse::DICT_LOG_ROWS,
+            ),
+        }
+    }
+
+    /// The table's AIR, named `NAME`.
+    pub fn air(
+        self,
+        opts: &stark::proof::options::ProofOptions,
+    ) -> crate::table_airs::ConcreteVmAir<stark::constraints::builder::EmptyConstraints> {
+        match self {
+            Self::Bytes => crate::table_airs::create_local_bytes_air(opts),
+            Self::Sparse => crate::table_airs::create_local_sparse_air(opts),
+        }
+    }
+}
+
+/// Every kind's local buses.
+pub const ALL_LOCAL_BUSES: [u64; 6] = [
+    LOCAL_BUSES[0],
+    LOCAL_BUSES[1],
+    crate::tables::keccak_sparse::SPARSE_LOCAL_BUSES[0],
+    crate::tables::keccak_sparse::SPARSE_LOCAL_BUSES[1],
+    crate::tables::keccak_sparse::SPARSE_LOCAL_BUSES[2],
+    crate::tables::keccak_sparse::SPARSE_LOCAL_BUSES[3],
+];
+
+/// A group's local multiplicities, of its format's kind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalCounts {
+    Bytes(ByteCounts),
+    Sparse(Box<crate::tables::keccak_sparse::SparseCounts>),
+}
+
+impl LocalCounts {
+    /// Nothing counted yet, of `kind`.
+    pub fn new(kind: LocalKind) -> Self {
+        match kind {
+            LocalKind::Bytes => Self::Bytes(ByteCounts::default()),
+            LocalKind::Sparse => Self::Sparse(Box::default()),
+        }
+    }
+
+    pub fn kind(&self) -> LocalKind {
+        match self {
+            Self::Bytes(_) => LocalKind::Bytes,
+            Self::Sparse(_) => LocalKind::Sparse,
+        }
+    }
+
+    /// Another sender's counts added in: of the same kind, or refused.
+    pub fn add(&mut self, other: &Self) -> Result<(), String> {
+        match (self, other) {
+            (Self::Bytes(mine), Self::Bytes(theirs)) => mine.add(theirs),
+            (Self::Sparse(mine), Self::Sparse(theirs)) => mine.add(theirs),
+            _ => Err("local counts of two kinds in one group".to_string()),
+        }
+    }
+
+    /// Whether nothing was counted.
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Bytes(c) => c.is_empty(),
+            Self::Sparse(c) => c.is_empty(),
+        }
+    }
+
+    /// The kind's table over these counts.
+    pub fn trace(&self) -> TraceTable<GoldilocksField, GoldilocksExtension> {
+        match self {
+            Self::Bytes(c) => c.trace(),
+            Self::Sparse(c) => c.trace(),
+        }
+    }
+
+    /// The count columns, in the receivers' order (each its dictionary's
+    /// first period): for a digest or a byte size.
+    pub fn columns(&self) -> Vec<&Vec<u32>> {
+        match self {
+            Self::Bytes(c) => vec![&c.are_bytes, &c.and, &c.xor],
+            Self::Sparse(c) => c.count_vecs(),
+        }
+    }
+}
+
+/// Whether a table sends a local lookup, of either kind.
 pub fn sends_local(interactions: &[BusInteraction]) -> bool {
     interactions
         .iter()
-        .any(|i| i.is_sender && LOCAL_BUSES.contains(&i.bus_id))
+        .any(|i| i.is_sender && ALL_LOCAL_BUSES.contains(&i.bus_id))
+}
+
+/// A table's local sends counted from its columns (`get(row, column)`), by
+/// its kind's reference count.
+fn count_columns_into(
+    interactions: &[BusInteraction],
+    rows: usize,
+    get: impl Fn(usize, usize) -> u64,
+    counts: &mut LocalCounts,
+) -> Result<(), String> {
+    match counts {
+        LocalCounts::Bytes(c) => count_from_columns(interactions, rows, get, c),
+        LocalCounts::Sparse(c) => {
+            crate::tables::keccak_sparse::count_from_columns(interactions, rows, get, c)
+        }
+    }
+}
+
+/// KECCAK_RND's rows `skip..skip + rows` held as its records, replayed under
+/// `form`'s tuples.
+fn count_records_into<'i>(
+    inputs: impl IntoIterator<Item = &'i [u64; 25]>,
+    skip: usize,
+    rows: usize,
+    form: KeccakRndForm,
+    counts: &mut LocalCounts,
+) -> Result<(), String> {
+    match counts {
+        LocalCounts::Bytes(c) => count_keccak_rnd_rows(inputs, skip, rows, form, c),
+        LocalCounts::Sparse(c) => c.add_round_rows(inputs, skip, rows),
+    }
 }
 
 /// A laid-out table's local sends counted, wherever its data is: a
 /// KECCAK_RND table held as its records by replaying its rounds (`form`'s),
 /// any other from its packed or its host columns through its interactions
-/// ([`count_from_columns`]). `None` for a table with no local send.
+/// ([`count_from_columns`] or the sparse kind's). `None` for a table with no
+/// local send, or when `form` sends none.
 pub fn local_counts_of(
     table: &CommittedTable<'_, GoldilocksField, GoldilocksExtension>,
     form: KeccakRndForm,
 ) -> Result<Option<LocalCounts>, String> {
     let interactions = table.statement().interactions;
+    let Some(kind) = LocalKind::of(form) else {
+        return Ok(None);
+    };
     if !sends_local(interactions) {
         return Ok(None);
     }
-    let mut counts = LocalCounts::default();
+    let mut counts = LocalCounts::new(kind);
     let rows = 1usize << table.num_vars();
     if let Some(records) = table.records() {
         let multilinear::records::RecordsFill::KeccakRnd { ops, skip } = records.0.fill() else {
             return Err("a local sender held as records other than KECCAK_RND's".to_string());
         };
-        count_keccak_rnd_rows(
+        count_records_into(
             ops.iter().map(|op| &op.input),
             skip,
             rows,
@@ -309,13 +475,13 @@ pub fn local_counts_of(
             &mut counts,
         )?;
     } else if let Some(narrow) = table.narrow() {
-        count_from_columns(interactions, rows, |r, c| narrow.get(r, c), &mut counts)?;
+        count_columns_into(interactions, rows, |r, c| narrow.get(r, c), &mut counts)?;
     } else {
         let columns = table.columns();
         if columns.is_empty() {
             return Err("a local sender with no host columns to count".to_string());
         }
-        count_from_columns(
+        count_columns_into(
             interactions,
             rows,
             |r, c| columns[c].evals()[r].canonical_u64(),
@@ -332,13 +498,16 @@ pub(crate) fn local_counts_from_trace(
     interactions: &[BusInteraction],
     form: KeccakRndForm,
 ) -> Result<Option<LocalCounts>, String> {
+    let Some(kind) = LocalKind::of(form) else {
+        return Ok(None);
+    };
     let rows = trace.main_table.height;
-    let mut counts = LocalCounts::default();
+    let mut counts = LocalCounts::new(kind);
     if let Some(records) = trace.records_main() {
         let multilinear::records::RecordsFill::KeccakRnd { ops, skip } = records.fill() else {
             return Err("a local sender held as records other than KECCAK_RND's".to_string());
         };
-        count_keccak_rnd_rows(
+        count_records_into(
             ops.iter().map(|op| &op.input),
             skip,
             rows,
@@ -346,9 +515,9 @@ pub(crate) fn local_counts_from_trace(
             &mut counts,
         )?;
     } else if let Some(narrow) = trace.narrow_main() {
-        count_from_columns(interactions, rows, |r, c| narrow.get(r, c), &mut counts)?;
+        count_columns_into(interactions, rows, |r, c| narrow.get(r, c), &mut counts)?;
     } else {
-        count_from_columns(
+        count_columns_into(
             interactions,
             rows,
             |r, c| trace.main_table.get_row(r)[c].canonical_u64(),
@@ -385,10 +554,10 @@ mod tests {
 
     /// The reference count of KECCAK_RND's rows `skip..skip + rows` built on
     /// the host, through the local form's interactions.
-    fn from_columns(ops: &[KeccakRoundOperation], skip: usize, rows: usize) -> LocalCounts {
+    fn from_columns(ops: &[KeccakRoundOperation], skip: usize, rows: usize) -> ByteCounts {
         let trace = keccak_rnd::generate_keccak_rnd_rows(ops, skip, rows);
         let interactions = keccak_rnd::bus_interactions_for(KeccakRndForm::LeanLocal);
-        let mut counts = LocalCounts::default();
+        let mut counts = ByteCounts::default();
         count_from_columns(
             &interactions,
             rows,
@@ -399,8 +568,8 @@ mod tests {
         counts
     }
 
-    fn from_records(ops: &[KeccakRoundOperation], skip: usize, rows: usize) -> LocalCounts {
-        let mut counts = LocalCounts::default();
+    fn from_records(ops: &[KeccakRoundOperation], skip: usize, rows: usize) -> ByteCounts {
+        let mut counts = ByteCounts::default();
         count_keccak_rnd_rows(
             ops.iter().map(|op| &op.input),
             skip,
@@ -462,7 +631,7 @@ mod tests {
                 skip + rows
             );
         }
-        let mut chunks = LocalCounts::default();
+        let mut chunks = ByteCounts::default();
         for skip in (0..128).step_by(32) {
             chunks.add(&from_records(&ops, skip, 32)).unwrap();
         }
@@ -489,7 +658,7 @@ mod tests {
     #[test]
     fn only_the_local_form_counts() {
         let ops = ops(1);
-        let mut counts = LocalCounts::default();
+        let mut counts = ByteCounts::default();
         assert!(
             count_keccak_rnd_rows(
                 ops.iter().map(|op| &op.input),
@@ -516,7 +685,7 @@ mod tests {
             ],
         )];
         let rows = [[3u64, 5, 6], [3, 5, 7]];
-        let mut counts = LocalCounts::default();
+        let mut counts = ByteCounts::default();
         count_from_columns(&send, 2, |r, c| rows[r][c], &mut counts).unwrap();
         assert_eq!(counts.xor[row_of(3, 5)], 1, "the true tuple, once");
         assert_eq!(counts.xor.iter().map(|&m| u64::from(m)).sum::<u64>(), 1);
