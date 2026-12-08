@@ -2969,6 +2969,28 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
+    /// Tests only: on this thread, the fold pass's groups run on its
+    /// workers, as outside the tests ([`fold_on_workers`]).
+    pub(crate) static FOLD_ON_WORKERS_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Whether the fold pass's groups run on its workers: always, but under the
+/// tests unless a test asks ([`FOLD_ON_WORKERS_FOR_TEST`]), where they run
+/// on the caller's thread, the one that holds a test's emitter faults.
+fn fold_on_workers() -> bool {
+    #[cfg(test)]
+    {
+        FOLD_ON_WORKERS_FOR_TEST.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+#[cfg(test)]
+thread_local! {
     /// Tests only: on this thread, the verifier's plan panics at its start,
     /// as an emitter would on a hostile statement ([`refuse_a_panic`]'s
     /// test).
@@ -3294,10 +3316,9 @@ pub(crate) type Level1Pieces = (
 /// The threads that count level 1's parts at most.
 #[cfg_attr(test, allow(dead_code))]
 const COUNT_WORKERS: usize = 8;
-/// The threads that check and fold level 1's pieces, and the pieces that
-/// may wait for one: what bounds the pieces in flight.
-const PIECE_WORKERS: usize = 4;
-const PIECES_WAITING: usize = 2;
+/// The threads that emit, check and fold level 1's group pieces, a chunk of
+/// each at a time.
+const PIECE_WORKERS: usize = 8;
 
 /// ★ Level 1 derived in pieces, for the verifier under the evaluation
 /// binding: never the whole program, never its columns.
@@ -3411,11 +3432,11 @@ pub(crate) fn level_in_pieces<'a>(
     let count_workers = 1;
     #[cfg(not(test))]
     let count_workers = machine.min(COUNT_WORKERS);
-    let counts = plan.count_parts(of, count_workers)?;
+    let mut counts = plan.count_parts(of, count_workers)?;
     let b3_lean = plan.closed_block_builder().b3_lean();
     #[allow(unused_mut)]
     let mut pieces = plan_pieces(&counts, b3_lean)?;
-    let (count_stats, tail_held) = (counts.stats, counts.tail_held);
+    let (count_stats, tail_held) = (std::mem::take(&mut counts.stats), counts.tail_held);
     #[cfg(test)]
     if fault == test_hooks::PiecesFault::CountOff
         && let Some(first) = pieces.first_addrs.get_mut(2)
@@ -3459,12 +3480,141 @@ pub(crate) fn level_in_pieces<'a>(
     });
     lap.stamp(&format!("{name} shape"));
 
-    // The fold pass.
-    type Job = (usize, super::pieces::SealedPiece, Vec<u64>);
-    type Done = (usize, Result<super::pieces::PieceOut, String>);
-    let (to_workers, jobs) = std::sync::mpsc::sync_channel::<Job>(PIECES_WAITING);
-    let jobs = std::sync::Arc::new(std::sync::Mutex::new(jobs));
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<Done>();
+    // The fold pass: each part emitted on a builder of its own, where the
+    // count places it (its first address, its cap tables, the constants each
+    // earlier part made at their addresses, its arena position:
+    // `emit_part_alone`); each group checked and folded as it is emitted, a
+    // chunk at a time (`PartFolder`: `consume`'s checks and fold, streamed),
+    // held to its addresses, to the constants the count placed in it
+    // (`check_made`: the parts together are the one builder's program) and
+    // to its rows; the groups on the workers, the tail once every group's
+    // bus fractions are known, the front last (the join).
+    use super::pieces::{FOLD_CHUNK, PartFolder, check_made, const_seats};
+    use super::whir_block::PartAlone;
+    let frame = std::sync::Arc::new(frame);
+    let seats = const_seats(&counts, &pieces)?;
+    let groups = plan.parts_of(of)?.0.to_vec();
+    if counts.groups.len() != groups.len() || seats.len() != groups.len() + 2 {
+        return Err(format!(
+            "the count pass counted {} groups of {}",
+            counts.groups.len(),
+            groups.len()
+        ));
+    }
+    // Part `k`'s builder takes `taken[..ends[k]]`: the constants of every
+    // part before it (the front's it makes itself).
+    let taken: Vec<([u64; 4], u64)> = seats.iter().flatten().copied().collect();
+    let ends: Vec<usize> = std::iter::once(0)
+        .chain(seats.iter().scan(0usize, |n, s| {
+            *n += s.len();
+            Some(*n)
+        }))
+        .collect();
+    let (front, front_at) = plan.emit_front_alone(of)?;
+    let end_of = |k: usize| {
+        pieces
+            .first_addrs
+            .get(k + 1)
+            .copied()
+            .unwrap_or(pieces.num_addrs)
+    };
+    let piece_at = |k: usize, piece: &super::pieces::SealedPiece| -> Result<(), String> {
+        let want = pieces.first_addrs.get(k).copied();
+        let end = end_of(k);
+        if want != Some(piece.first_addr) || piece.end_addr != end {
+            return Err(format!(
+                "not admissible (level 1 in pieces): piece {k} holds addresses {}..{} and \
+                 the count pass counted {want:?}..{end}",
+                piece.first_addr, piece.end_addr
+            ));
+        }
+        Ok(())
+    };
+    piece_at(0, &front)?;
+    // Each later part's first arena word: the front's, then each group's
+    // words in order.
+    let mut ats = Vec::with_capacity(groups.len() + 1);
+    let mut at = front_at;
+    for g in &counts.groups {
+        ats.push(at);
+        at = at
+            .checked_add(g.arena_words)
+            .ok_or("the arena's words overflow")?;
+    }
+    ats.push(at);
+    type Fractions = Vec<(super::builder::Ext, super::builder::Ext)>;
+    // Group `i` (part `k = i + 1`) emitted, checked and folded.
+    let fold_group = |i: usize| -> Result<(super::pieces::PieceOut, Fractions, f64), String> {
+        let t = std::time::Instant::now();
+        let k = i + 1;
+        let first = *pieces
+            .first_addrs
+            .get(k)
+            .ok_or_else(|| format!("the count pass counted no piece {k}"))?;
+        let folder = PartFolder::new(
+            std::sync::Arc::clone(&frame),
+            pieces.starts[k],
+            first,
+            end_of(k),
+            FOLD_CHUNK,
+        );
+        let out = plan.emit_part_alone(
+            of,
+            PartAlone::Group(groups[i]),
+            first,
+            pieces.starts[k].cap_tables,
+            &taken[..ends[k]],
+            ats[i],
+            Some(Box::new(folder)),
+        )?;
+        piece_at(k, &out.piece)?;
+        let folder = out.folder.ok_or("the group's folder")?;
+        check_made(first, folder.made(), &seats[k]).map_err(|r| r.text())?;
+        if folder.publishes() {
+            return Err(format!(
+                "not admissible (level 1 in pieces): group piece {k} publishes"
+            ));
+        }
+        #[allow(unused_mut)]
+        let mut declared: Vec<u64> = out
+            .outputs
+            .iter()
+            .flat_map(|(p, q)| [p.addr().0, q.addr().0])
+            .collect();
+        #[cfg(test)]
+        if fault == test_hooks::PiecesFault::DeclaredLeftOut && k == 1 {
+            declared.remove(0);
+        }
+        #[cfg(test)]
+        if fault == test_hooks::PiecesFault::PanicInPiece {
+            panic!("a test's panic while a piece is checked");
+        }
+        let checked = folder
+            .finish(&out.piece.reads, &out.piece.outside, &declared, &[])
+            .map_err(|r| r.text())?;
+        if checked.rows != pieces.rows[k] {
+            return Err(format!(
+                "not admissible (level 1 in pieces): piece {k} has rows {:?} and the count \
+                 pass counted {:?}",
+                checked.rows, pieces.rows[k]
+            ));
+        }
+        Ok((checked, out.outputs, t.elapsed().as_secs_f64()))
+    };
+    let panicked = |k: usize, panic: Box<dyn std::any::Any + Send>| {
+        format!(
+            "the verifier's derivation panicked on this statement (piece {k}: {}): refused",
+            panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("no message")
+        )
+    };
+    let fold_caught = |i: usize| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fold_group(i)))
+            .unwrap_or_else(|panic| Err(panicked(i + 1, panic)))
+    };
     let workers = machine.saturating_sub(1).clamp(1, PIECE_WORKERS);
     // A test instrument's worker count, set on this thread (never read
     // from the environment by the verifier).
@@ -3472,142 +3622,121 @@ pub(crate) fn level_in_pieces<'a>(
     let workers = FOLD_WORKERS_FOR_TEST
         .with(std::cell::Cell::get)
         .unwrap_or(workers);
-    // The report below is made only while a recorder is armed
-    // (`verify --time`): unarmed, nothing is timed.
-    let armed = verify_stamps::armed();
-    let mut front = None;
-    let mut sent = 0usize;
-    // A report only (`verify --time`): each piece's worker seconds,
-    // waiting for it and checking it, and the emitter's seconds emitting and
-    // blocked on a full queue.
-    let worked = std::sync::Mutex::new(Vec::<(usize, f64, f64)>::new());
-    let (mut emit_secs, mut blocked_secs) = (0.0f64, 0.0f64);
-    let emitted: Result<(u64, Vec<u32>), String> = std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let jobs = std::sync::Arc::clone(&jobs);
-            let done = done_tx.clone();
-            let (pieces, frame, worked) = (&pieces, &frame, &worked);
-            scope.spawn(move || {
-                loop {
-                    let waited = armed.then(std::time::Instant::now);
-                    let job = match jobs.lock() {
-                        Ok(rx) => rx.recv(),
-                        Err(_) => return,
-                    };
-                    let Ok((k, piece, declared)) = job else {
-                        return;
-                    };
-                    let wait = waited.map_or(0.0, |t| t.elapsed().as_secs_f64());
-                    let busy = armed.then(std::time::Instant::now);
-                    // A panic while the piece is checked is a refusal that
-                    // names the piece, as the derivation's own panics are.
-                    let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        #[cfg(test)]
-                        if fault == test_hooks::PiecesFault::PanicInPiece {
-                            panic!("a test's panic while a piece is checked");
+    // The groups on the workers; under the tests on this thread, which holds
+    // a test's emitter faults (thread-local), unless a test asks for the
+    // workers.
+    type Folded = Result<(super::pieces::PieceOut, Fractions, f64), String>;
+    let mut done: Vec<Option<Folded>> = (0..groups.len()).map(|_| None).collect();
+    if fold_on_workers() && workers > 1 {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let results = std::sync::Mutex::new(&mut done);
+        std::thread::scope(|scope| {
+            for _ in 0..workers.min(groups.len()) {
+                scope.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= groups.len() {
+                            return;
                         }
-                        consume(piece, &pieces.starts[k], frame, &declared, &[])
-                    }));
-                    let out = match checked {
-                        Ok(out) => out.map_err(|r| r.text()),
-                        Err(panic) => Err(format!(
-                            "the verifier's derivation panicked on this statement (piece {k}: \
-                             {}): refused",
-                            panic
-                                .downcast_ref::<String>()
-                                .map(String::as_str)
-                                .or_else(|| panic.downcast_ref::<&str>().copied())
-                                .unwrap_or("no message")
-                        )),
-                    };
-                    if let Some(busy) = busy
-                        && let Ok(mut w) = worked.lock()
-                    {
-                        w.push((k, wait, busy.elapsed().as_secs_f64()));
-                    }
-                    let out = out.and_then(|out| {
-                        if out.rows == pieces.rows[k] {
-                            Ok(out)
-                        } else {
-                            Err(format!(
-                                "not admissible (level 1 in pieces): piece {k} has rows \
-                                     {:?} and the count pass counted {:?}",
-                                out.rows, pieces.rows[k]
-                            ))
+                        let r = fold_caught(i);
+                        let failed = r.is_err();
+                        if let Ok(mut results) = results.lock() {
+                            results[i] = Some(r);
                         }
-                    });
-                    if done.send((k, out)).is_err() {
-                        return;
+                        if failed {
+                            // Later groups are not needed: the verdict is a
+                            // refusal.
+                            next.fetch_add(groups.len(), std::sync::atomic::Ordering::Relaxed);
+                        }
                     }
-                }
-            });
+                });
+            }
+        });
+    } else {
+        for (i, slot) in done.iter_mut().enumerate() {
+            let r = fold_caught(i);
+            let failed = r.is_err();
+            *slot = Some(r);
+            if failed {
+                break;
+            }
         }
-        drop(jobs);
-        drop(done_tx);
-        let mut b = plan.closed_block_builder();
-        let mut k = 0usize;
-        let mut part_from = armed.then(std::time::Instant::now);
-        plan.emit_parts(of, &mut b, |b, part| {
-            let piece = b.seal();
-            emit_secs += part_from.map_or(0.0, |t| t.elapsed().as_secs_f64());
-            let want = pieces.first_addrs.get(k).copied();
-            let end = pieces
-                .first_addrs
-                .get(k + 1)
-                .copied()
-                .unwrap_or(pieces.num_addrs);
-            if want != Some(piece.first_addr) || piece.end_addr != end {
-                return Err(format!(
-                    "not admissible (level 1 in pieces): piece {k} holds addresses {}..{} and \
-                     the count pass counted {want:?}..{end}",
-                    piece.first_addr, piece.end_addr
-                ));
-            }
-            #[allow(unused_mut)]
-            let mut declared: Vec<u64> = match part {
-                super::whir_block::ClosedPart::Group { outputs } => outputs
-                    .iter()
-                    .flat_map(|(p, q)| [p.addr().0, q.addr().0])
-                    .collect(),
-                _ => Vec::new(),
-            };
-            #[cfg(test)]
-            if fault == test_hooks::PiecesFault::DeclaredLeftOut && k == 1 {
-                declared.remove(0);
-            }
-            match part {
-                super::whir_block::ClosedPart::Front => front = Some(piece),
-                _ => {
-                    let t = armed.then(std::time::Instant::now);
-                    to_workers
-                        .send((k, piece, declared))
-                        .map_err(|_| "the pieces' workers stopped".to_string())?;
-                    blocked_secs += t.map_or(0.0, |t| t.elapsed().as_secs_f64());
-                    sent += 1;
-                }
-            }
-            k += 1;
-            part_from = armed.then(std::time::Instant::now);
-            Ok(())
-        })?;
-        drop(to_workers);
-        Ok((b.next_addr(), b.arena_schema().lens.clone()))
-    });
-    let (num_addrs, arena_lens) = emitted?;
+    }
+    let mut join = Joiner::new();
+    let mut outputs = Vec::new();
+    let mut busy = Vec::with_capacity(groups.len());
+    for (i, r) in done.into_iter().enumerate() {
+        let k = i + 1;
+        let Some(r) = r else {
+            continue;
+        };
+        #[allow(unused_mut)]
+        let (mut out, fractions, secs) = r?;
+        busy.push(secs);
+        outputs.extend(fractions);
+        #[cfg(test)]
+        if fault == test_hooks::PiecesFault::CountMoved
+            && k == 1
+            && let Some((at, _)) = out.declared.values_mut().next()
+        {
+            at.row += 1;
+        }
+        join.add(out, &pieces.starts[k]).map_err(|r| r.text())?;
+    }
+    if busy.len() != groups.len() {
+        return Err(format!(
+            "{} of {} pieces were checked",
+            busy.len(),
+            groups.len()
+        ));
+    }
+    // The tail, over every group's bus fractions.
+    let k = groups.len() + 1;
+    let tail = plan.emit_part_alone(
+        of,
+        PartAlone::Tail(&outputs),
+        pieces.first_addrs[k],
+        pieces.starts[k].cap_tables,
+        &taken[..ends[k]],
+        ats[groups.len()],
+        None,
+    )?;
+    piece_at(k, &tail.piece)?;
+    super::pieces::check_seats(&tail.piece, &seats[k]).map_err(|r| r.text())?;
+    let (num_addrs, arena_lens) = (tail.num_addrs, tail.arena_lens);
+    let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[cfg(test)]
+        if fault == test_hooks::PiecesFault::PanicInPiece {
+            panic!("a test's panic while a piece is checked");
+        }
+        consume(tail.piece, &pieces.starts[k], &frame, &[], &[]).map_err(|r| r.text())
+    }));
+    #[allow(unused_mut)]
+    let mut tail_out = checked.unwrap_or_else(|panic| Err(panicked(k, panic)))?;
+    if tail_out.rows != pieces.rows[k] {
+        return Err(format!(
+            "not admissible (level 1 in pieces): piece {k} has rows {:?} and the count pass \
+             counted {:?}",
+            tail_out.rows, pieces.rows[k]
+        ));
+    }
+    #[cfg(test)]
+    if fault == test_hooks::PiecesFault::OutsideReadDropped {
+        tail_out.outside.pop();
+    }
+    join.add(tail_out, &pieces.starts[k])
+        .map_err(|r| r.text())?;
     lap.stamp(&format!("{name} pieces"));
     verify_stamps::census(|| {
-        let mut w = worked.lock().map(|w| w.clone()).unwrap_or_default();
-        w.sort_by(|a, b| a.2.total_cmp(&b.2));
-        let busy: f64 = w.iter().map(|x| x.2).sum();
-        let wait: f64 = w.iter().map(|x| x.1).sum();
-        let at = |q: usize| w.get(q).map_or(0.0, |x| x.2);
+        let mut b = busy.clone();
+        b.sort_by(f64::total_cmp);
         format!(
-            "{name} fold pass: {workers} workers · emission {emit_secs:.3}s, blocked on a full \
-             queue {blocked_secs:.3}s · workers checking {busy:.3}s, waiting {wait:.3}s · a \
-             piece's check min {:.3}s median {:.3}s max {:.3}s",
-            at(0),
-            at(w.len() / 2),
-            at(w.len().saturating_sub(1))
+            "{name} fold pass: {workers} workers · groups emitted, checked and folded in \
+             {:.3}s of their threads (min {:.3}s median {:.3}s max {:.3}s)",
+            b.iter().sum::<f64>(),
+            b.first().copied().unwrap_or(0.0),
+            b.get(b.len() / 2).copied().unwrap_or(0.0),
+            b.last().copied().unwrap_or(0.0)
         )
     });
     verify_stamps::census(|| {
@@ -3633,30 +3762,6 @@ pub(crate) fn level_in_pieces<'a>(
             stats.iter().map(|s| s.addrs).max().unwrap_or(0)
         )
     });
-    let mut outs: Vec<Done> = done_rx.into_iter().collect();
-    if outs.len() != sent {
-        return Err(format!("{} of {sent} pieces were checked", outs.len()));
-    }
-    outs.sort_by_key(|(k, _)| *k);
-    let mut join = Joiner::new();
-    for (k, out) in outs {
-        #[allow(unused_mut)]
-        let mut out = out?;
-        #[cfg(test)]
-        match fault {
-            test_hooks::PiecesFault::OutsideReadDropped if k + 1 == pieces.rows.len() => {
-                out.outside.pop();
-            }
-            test_hooks::PiecesFault::CountMoved if k == 1 => {
-                if let Some((at, _)) = out.declared.values_mut().next() {
-                    at.row += 1;
-                }
-            }
-            _ => {}
-        }
-        join.add(out, &pieces.starts[k]).map_err(|r| r.text())?;
-    }
-    let front = front.ok_or("the fold pass sealed no front")?;
     let sums = join
         .finish(front, &pieces.starts[0], &frame, num_addrs, &arena_lens)
         .map_err(|r| r.text())?;
