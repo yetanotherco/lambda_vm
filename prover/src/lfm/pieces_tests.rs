@@ -427,6 +427,167 @@ fn the_streamed_folder_is_consume_piece_by_piece() {
     }
 }
 
+/// ★ F's oracle on real blocks (a box test: `VK_ORACLE_ELF` names the
+/// guest, `VK_ORACLE_FILES` the published proofs, colon-separated): for
+/// each file's level 1, every group emitted alone and checked by
+/// [`consume`] and the same group folded as it is emitted (the verifier's
+/// path, `emit_part_alone` with a [`super::pieces::PartFolder`]) leave the
+/// same output, field by field, at seeded points; and the group's piece
+/// through the streamed folder in chunks of 7 instructions too.
+#[test]
+#[ignore = "box: real blocks"]
+fn the_folded_groups_are_consumes_on_real_blocks() {
+    use super::pieces::{FOLD_CHUNK, PartFolder, const_seats, plan_pieces};
+    use super::whir_block::{PartAlone, PartsOf};
+    let elf =
+        std::fs::read(std::env::var("VK_ORACLE_ELF").expect("VK_ORACLE_ELF")).expect("the ELF");
+    let files = std::env::var("VK_ORACLE_FILES").expect("VK_ORACLE_FILES");
+    let mut groups_checked = 0usize;
+    for path in files.split(':').filter(|p| !p.is_empty()) {
+        let bytes = std::fs::read(path).expect("a proof file");
+        let (_, file) =
+            super::levels_file::BlockLevelsFile::from_published(&bytes, None).expect("the file");
+        let plan = super::levels::verifier_level_plan(
+            &elf,
+            &crate::block_whir::BlockFormat::DEFAULT,
+            file.statement.view(),
+            super::merkle_cap::CapMux::Packed,
+        )
+        .expect("the plan");
+        let of = PartsOf::Closed;
+        let counts = plan.count_parts(of, 8).expect("the count pass");
+        let b3_lean = plan.closed_block_builder().b3_lean();
+        let pieces = plan_pieces(&counts, b3_lean).expect("the pieces plan");
+        let seats = const_seats(&counts, &pieces).expect("the seats");
+        let widths = super::compiler::emit_rows(&[], 0)
+            .into_array()
+            .map(|b| b.width);
+        let rows = ProgramRows {
+            greedy_lean_tail: false,
+            real: pieces.totals,
+            width: widths,
+        };
+        let build = super::levels::build_level_shape(
+            &rows,
+            level_rounds(&plan),
+            (LevelStop::DEFAULT, 1),
+            DEFAULT_BLOCK_LAST,
+            Some(*plan.id()),
+        )
+        .expect("the shape");
+        let a = &build.artifacts;
+        let points = points_for(&a.table_num_vars, &a.counts, 41);
+        let frame = std::sync::Arc::new(
+            LevelFrame::new(
+                table_rows(&rows, wlfm_chunk_log()).0,
+                &a.counts,
+                &points,
+                pieces.totals,
+                b3_lean,
+            )
+            .expect("the frame"),
+        );
+        let taken: Vec<([u64; 4], u64)> = seats.iter().flatten().copied().collect();
+        let mut ends = vec![0usize];
+        for s in &seats {
+            ends.push(ends.last().copied().unwrap_or(0) + s.len());
+        }
+        let (_, mut at) = plan.emit_front_alone(of).expect("the front");
+        let groups = plan.parts_of(of).expect("the parts").0.to_vec();
+        for (i, &g) in groups.iter().enumerate() {
+            let k = i + 1;
+            let first = pieces.first_addrs[k];
+            let end = pieces
+                .first_addrs
+                .get(k + 1)
+                .copied()
+                .unwrap_or(pieces.num_addrs);
+            let whole = plan
+                .emit_part_alone(
+                    of,
+                    PartAlone::Group(g),
+                    first,
+                    pieces.starts[k].cap_tables,
+                    &taken[..ends[k]],
+                    at,
+                    None,
+                )
+                .expect("the group whole");
+            let declared: Vec<u64> = whole
+                .outputs
+                .iter()
+                .flat_map(|(p, q)| [p.addr().0, q.addr().0])
+                .collect();
+            let want = consume(
+                whole.piece.clone(),
+                &pieces.starts[k],
+                &frame,
+                &declared,
+                &[],
+            )
+            .expect("consume admits the group");
+            let streamed = super::pieces::consume_streamed(
+                whole.piece.clone(),
+                &pieces.starts[k],
+                &frame,
+                &declared,
+                &[],
+            )
+            .expect("the folder admits the group's piece");
+            assert_eq!(
+                normal(&streamed),
+                normal(&want),
+                "{path}: group {g}, streamed"
+            );
+            let mut small = PartFolder::new(&*frame, pieces.starts[k], first, end, 7);
+            for chunk in whole.piece.instrs.chunks(7) {
+                small.absorb(chunk);
+            }
+            let small = small
+                .finish(&whole.piece.reads, &whole.piece.outside, &declared, &[])
+                .expect("chunks of 7");
+            assert_eq!(
+                normal(&small),
+                normal(&want),
+                "{path}: group {g}, chunks of 7"
+            );
+            drop(whole);
+            let folded = plan
+                .emit_part_alone(
+                    of,
+                    PartAlone::Group(g),
+                    first,
+                    pieces.starts[k].cap_tables,
+                    &taken[..ends[k]],
+                    at,
+                    Some(Box::new(PartFolder::new(
+                        std::sync::Arc::clone(&frame),
+                        pieces.starts[k],
+                        first,
+                        end,
+                        FOLD_CHUNK,
+                    ))),
+                )
+                .expect("the group folded");
+            assert!(
+                folded.piece.instrs.is_empty(),
+                "a folded part holds no instruction"
+            );
+            let got = folded
+                .folder
+                .expect("the folder")
+                .finish(&folded.piece.reads, &folded.piece.outside, &declared, &[])
+                .expect("the folder admits the group");
+            assert_eq!(normal(&got), normal(&want), "{path}: group {g}, folded");
+            at += counts.groups[i].arena_words;
+            groups_checked += 1;
+        }
+        println!("FOLD ORACLE {path}: {} groups equal", groups.len());
+    }
+    println!("FOLD ORACLE: {groups_checked} groups equal in all");
+    assert!(groups_checked > 0, "some group was checked");
+}
+
 /// The kind of check a refusal is: the validator's, by what it holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
