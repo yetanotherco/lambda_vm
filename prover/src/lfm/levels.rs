@@ -3977,6 +3977,85 @@ pub(crate) fn fold_in_pieces<'a>(
     Ok(((build, tables, values), points))
 }
 
+/// Tests only: level 1 derived as the verifier derived it before its parts
+/// were emitted alone: every part on one builder in order, each sealed as it
+/// ends and held to the count pass's addresses, each later part checked by
+/// [`super::pieces::consume`], the front by the join. The oracle's reference
+/// for [`level1_in_pieces`]; the same shape ([`shape_in_pieces`]).
+#[cfg(test)]
+pub(super) fn level1_on_one_builder(
+    plan: &WhirBlockPlan,
+    points: &[Vec<crate::tables::types::FEE>],
+) -> Result<Vec<Vec<crate::tables::types::FEE>>, String> {
+    use super::pieces::{Joiner, consume};
+    use super::whir_block::{ClosedPart, PartsOf};
+    let shape = shape_in_pieces(
+        plan,
+        PiecesLevel {
+            of: PartsOf::Closed,
+            name: "level 1 on one builder",
+            at: (LevelStop::DEFAULT, 1),
+            last: DEFAULT_BLOCK_LAST,
+            bound: *plan.id(),
+        },
+        points,
+        false,
+        &mut Lap::start(),
+    )?;
+    let PiecesShape {
+        of,
+        pieces,
+        frame,
+        tables,
+        ..
+    } = shape;
+    let mut b = plan.closed_block_builder();
+    let mut sealed = Vec::new();
+    plan.emit_parts(of, &mut b, |b, part| {
+        let declared: Vec<u64> = match part {
+            ClosedPart::Group { outputs } => outputs
+                .iter()
+                .flat_map(|(p, q)| [p.addr().0, q.addr().0])
+                .collect(),
+            _ => Vec::new(),
+        };
+        sealed.push((b.seal(), declared));
+        Ok(())
+    })?;
+    let (num_addrs, arena_lens) = (b.next_addr(), b.arena_schema().lens.clone());
+    if sealed.len() != pieces.rows.len() || num_addrs != pieces.num_addrs {
+        return Err(format!(
+            "one builder: {} parts and {num_addrs} addresses, the count pass {} and {}",
+            sealed.len(),
+            pieces.rows.len(),
+            pieces.num_addrs
+        ));
+    }
+    let mut join = Joiner::new();
+    let mut parts = sealed.into_iter().enumerate();
+    let (_, (front, _)) = parts.next().ok_or("one builder sealed no front")?;
+    for (k, (piece, declared)) in parts {
+        let end = pieces
+            .first_addrs
+            .get(k + 1)
+            .copied()
+            .unwrap_or(pieces.num_addrs);
+        if (piece.first_addr, piece.end_addr) != (pieces.first_addrs[k], end) {
+            return Err(format!("one builder: piece {k}'s addresses"));
+        }
+        let out =
+            consume(piece, &pieces.starts[k], &frame, &declared, &[]).map_err(|r| r.text())?;
+        if out.rows != pieces.rows[k] {
+            return Err(format!("one builder: piece {k}'s rows"));
+        }
+        join.add(out, &pieces.starts[k]).map_err(|r| r.text())?;
+    }
+    let sums = join
+        .finish(front, &pieces.starts[0], &frame, num_addrs, &arena_lens)
+        .map_err(|r| r.text())?;
+    Ok(tables.iter().map(|&(t, _, _)| sums[t].clone()).collect())
+}
+
 // ============================ the block's driver ===========================
 
 /// The seconds of one level, on the driver's clock (seconds since it
