@@ -1,0 +1,441 @@
+# prover/src/tables/bn254.rs:331–373, 784–958, 1058–1169
+name = "BN254"
+
+[[variables.input]]
+name = "T"
+type = "DWordWL"
+desc = "Call timestamp, low word first."
+
+[[variables.input]]
+name = "addr_R"
+type = "DWordWL"
+desc = "Guest address of R."
+
+[[variables.input]]
+name = "addr_P"
+type = "DWordWL"
+desc = "Guest address of P."
+
+[[variables.input]]
+name = "addr_K"
+type = "DWordWL"
+desc = "Guest address of K."
+
+[[variables.input]]
+name = "Px"
+type = ["Half", 16]
+desc = "Input coordinate, least significant limb first."
+
+[[variables.input]]
+name = "Py"
+type = ["Half", 16]
+desc = "Input coordinate, least significant limb first."
+
+[[variables.input]]
+name = "K"
+type = ["Half", 16]
+desc = "Raw 256-bit scalar."
+
+[[variables.output]]
+name = "Rx"
+type = ["Half", 16]
+desc = "Result coordinate, least significant limb first."
+
+[[variables.output]]
+name = "Ry"
+type = ["Half", 16]
+desc = "Result coordinate, least significant limb first."
+
+[[variables.auxiliary]]
+name = "h"
+type = "Byte"
+desc = "Index of leading set bit."
+
+[[variables.auxiliary]]
+name = "U"
+type = ["Half", 16]
+desc = "Witness for the square of the input abscissa modulo p."
+
+[[variables.auxiliary]]
+name = "k"
+type = ["Bit", 254]
+desc = "Canonical reduced scalar bits."
+
+[[variables.auxiliary]]
+name = "q"
+type = ["Bit", 3]
+desc = "Bits of the scalar-reduction quotient."
+
+[[variables.auxiliary]]
+name = "kc"
+type = ["Byte", 15]
+desc = "Internal scalar-reduction carries."
+
+[[variables.auxiliary]]
+name = "diff"
+type = ["Half", 80]
+desc = "Five strict-bound witnesses of 16 halfwords each."
+
+[[variables.auxiliary]]
+name = "Q"
+type = ["Half", 34]
+desc = "Two signed curve quotients with biased top limbs."
+
+[[variables.auxiliary]]
+name = "lo"
+type = ["Half", 30]
+desc = "Low halfwords of two sets of 15 carries."
+
+[[variables.auxiliary]]
+name = "hi"
+type = ["Byte", 30]
+desc = "High bytes of the same carries."
+
+[[variables.multiplicity]]
+name = "MU"
+type = "Bit"
+desc = "One on a real row."
+
+# prover/src/tables/bn254.rs:1058
+[[constraint_groups]]
+name = "flags"
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["MU"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = [["idx", "k", "i"]]
+iter = ["i", 0, 253]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = [["idx", "q", "i"]]
+iter = ["i", 0, 2]
+
+# prover/src/tables/bn254.rs:934
+[[constraint_groups]]
+name = "range"
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "Px", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 15]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "Py", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 15]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "Rx", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 15]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "Ry", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 15]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "K", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 15]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "U", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 15]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "diff", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 79]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "Q", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 33]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "lo", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 29]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "kc", ["*", 2, "i"]], ["idx", "kc", ["+", 1, ["*", 2, "i"]]]]
+multiplicity = "MU"
+iter = ["i", 0, 6]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "kc", 14], "h"]
+multiplicity = "MU"
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "hi", ["*", 2, "i"]], ["idx", "hi", ["+", 1, ["*", 2, "i"]]]]
+multiplicity = "MU"
+iter = ["i", 0, 14]
+
+# prover/src/tables/bn254.rs:816
+[[constraint_groups]]
+name = "call"
+
+[[constraints.call]]
+kind = "interaction"
+tag = "ECALL"
+input = ["T", ["arr", 4294967279, 4294967295]]
+multiplicity = ["-", "MU"]
+
+# prover/src/tables/bn254.rs:830
+[[constraint_groups]]
+name = "registers"
+
+[[constraints.registers]]
+kind = "interaction"
+tag = "MEMW"
+input = [
+  1,
+  ["arr", 22, 0],
+  ["arr", ["idx", "addr_P", 0], ["idx", "addr_P", 1], 0, 0, 0, 0, 0, 0],
+  ["arr", ["idx", "T", 0], ["idx", "T", 1]],
+  1,
+  0,
+  0
+]
+output = ["arr", ["idx", "addr_P", 0], ["idx", "addr_P", 1], 0, 0, 0, 0, 0, 0]
+multiplicity = "MU"
+
+[[constraints.registers]]
+kind = "interaction"
+tag = "MEMW"
+input = [
+  1,
+  ["arr", 24, 0],
+  ["arr", ["idx", "addr_K", 0], ["idx", "addr_K", 1], 0, 0, 0, 0, 0, 0],
+  ["arr", ["+", 1, ["idx", "T", 0]], ["idx", "T", 1]],
+  1,
+  0,
+  0
+]
+output = ["arr", ["idx", "addr_K", 0], ["idx", "addr_K", 1], 0, 0, 0, 0, 0, 0]
+multiplicity = "MU"
+
+[[constraints.registers]]
+kind = "interaction"
+tag = "MEMW"
+input = [
+  1,
+  ["arr", 26, 0],
+  ["arr", 1, 0, 0, 0, 0, 0, 0, 0],
+  ["arr", ["+", 1, ["idx", "T", 0]], ["idx", "T", 1]],
+  1,
+  0,
+  0
+]
+output = ["arr", 1, 0, 0, 0, 0, 0, 0, 0]
+multiplicity = "MU"
+
+[[constraints.registers]]
+kind = "interaction"
+tag = "MEMW"
+input = [
+  1,
+  ["arr", 20, 0],
+  ["arr", ["idx", "addr_R", 0], ["idx", "addr_R", 1], 0, 0, 0, 0, 0, 0],
+  ["arr", ["+", 2, ["idx", "T", 0]], ["idx", "T", 1]],
+  1,
+  0,
+  0
+]
+output = ["arr", ["idx", "addr_R", 0], ["idx", "addr_R", 1], 0, 0, 0, 0, 0, 0]
+multiplicity = "MU"
+
+# prover/src/tables/bn254.rs:855
+[[constraint_groups]]
+name = "memory"
+
+[[constraints.memory]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [
+  0,
+  ["arr", ["+", ["idx", "addr_P", 0], ["*", 8, "i"]], ["idx", "addr_P", 1]],
+  ["idx", "T", 0],
+  ["arr",
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "Px", ["+", ["*", 4, "i"], "k"]]]],
+    ["sum",
+      ["=", "k", 0],
+      1,
+      ["*", ["^", 65536, "k"], ["idx", "Px", ["+", ["+", 2, ["*", 4, "i"]], "k"]]]
+    ]
+  ],
+  ["arr",
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "Px", ["+", ["*", 4, "i"], "k"]]]],
+    ["sum",
+      ["=", "k", 0],
+      1,
+      ["*", ["^", 65536, "k"], ["idx", "Px", ["+", ["+", 2, ["*", 4, "i"]], "k"]]]
+    ]
+  ]
+]
+multiplicity = "MU"
+iter = ["i", 0, 3]
+
+[[constraints.memory]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [
+  1,
+  ["arr", ["+", ["idx", "addr_R", 0], ["*", 8, "i"]], ["idx", "addr_R", 1]],
+  ["+", 2, ["idx", "T", 0]],
+  ["arr",
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "Rx", ["+", ["*", 4, "i"], "k"]]]],
+    ["sum",
+      ["=", "k", 0],
+      1,
+      ["*", ["^", 65536, "k"], ["idx", "Rx", ["+", ["+", 2, ["*", 4, "i"]], "k"]]]
+    ]
+  ]
+]
+multiplicity = "MU"
+iter = ["i", 0, 3]
+
+[[constraints.memory]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [
+  0,
+  ["arr", ["+", ["idx", "addr_P", 0], ["+", 32, ["*", 8, "i"]]], ["idx", "addr_P", 1]],
+  ["idx", "T", 0],
+  ["arr",
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "Py", ["+", ["*", 4, "i"], "k"]]]],
+    ["sum",
+      ["=", "k", 0],
+      1,
+      ["*", ["^", 65536, "k"], ["idx", "Py", ["+", ["+", 2, ["*", 4, "i"]], "k"]]]
+    ]
+  ],
+  ["arr",
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "Py", ["+", ["*", 4, "i"], "k"]]]],
+    ["sum",
+      ["=", "k", 0],
+      1,
+      ["*", ["^", 65536, "k"], ["idx", "Py", ["+", ["+", 2, ["*", 4, "i"]], "k"]]]
+    ]
+  ]
+]
+multiplicity = "MU"
+iter = ["i", 0, 3]
+
+[[constraints.memory]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [
+  1,
+  ["arr", ["+", ["idx", "addr_R", 0], ["+", 32, ["*", 8, "i"]]], ["idx", "addr_R", 1]],
+  ["+", 2, ["idx", "T", 0]],
+  ["arr",
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "Ry", ["+", ["*", 4, "i"], "k"]]]],
+    ["sum",
+      ["=", "k", 0],
+      1,
+      ["*", ["^", 65536, "k"], ["idx", "Ry", ["+", ["+", 2, ["*", 4, "i"]], "k"]]]
+    ]
+  ]
+]
+multiplicity = "MU"
+iter = ["i", 0, 3]
+
+[[constraints.memory]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [
+  0,
+  ["arr", ["+", ["idx", "addr_K", 0], ["*", 8, "i"]], ["idx", "addr_K", 1]],
+  ["+", 1, ["idx", "T", 0]],
+  ["arr",
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "K", ["+", ["*", 4, "i"], "k"]]]],
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "K", ["+", ["+", 2, ["*", 4, "i"]], "k"]]]]
+  ],
+  ["arr",
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "K", ["+", ["*", 4, "i"], "k"]]]],
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "K", ["+", ["+", 2, ["*", 4, "i"]], "k"]]]]
+  ]
+]
+multiplicity = "MU"
+iter = ["i", 0, 3]
+
+# prover/src/tables/bn254.rs:897
+[[constraint_groups]]
+name = "chain"
+
+[[constraints.chain]]
+kind = "interaction"
+tag = "BN_CHAIN"
+input = [1, "T", "Px", "Py", "Px", "Py", ["-", "h", 1], 0]
+multiplicity = "MU"
+
+[[constraints.chain]]
+kind = "interaction"
+tag = "BN_CHAIN"
+input = [1, "T", "Rx", "Ry", "Px", "Py", -1, 0]
+multiplicity = ["-", "MU"]
+
+# prover/src/tables/bn254.rs:920
+[[constraint_groups]]
+name = "bits"
+
+[[constraints.bits]]
+kind = "interaction"
+tag = "BN_BIT"
+input = [1, "T", "h"]
+multiplicity = "MU"
+
+[[constraints.bits]]
+kind = "interaction"
+tag = "BN_BIT"
+input = [1, "T", "i"]
+multiplicity = ["-", ["idx", "k", "i"]]
+iter = ["i", 0, 253]
+
+# prover/src/tables/bn254.rs:1077–1092
+[[constraint_groups]]
+name = "scalar_range"
+
+[[constraints.scalar_range]]
+kind = "arith"
+constraint = "Padding receives no scalar bit tickets."
+poly = ["*", ["-", 1, "MU"], ["sum", ["=", "i", 0], 253, ["idx", "k", "i"]]]
+
+[[constraints.scalar_range]]
+kind = "arith"
+constraint = "The reduction quotient is at most five."
+poly = ["*", ["idx", "q", 2], ["idx", "q", 1]]

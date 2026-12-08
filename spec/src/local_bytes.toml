@@ -1,0 +1,65 @@
+# prover/src/tables/local_bytes.rs:19–97
+name = "LOCAL_BYTES"
+
+[[variables.input]]
+name = "X"
+type = "Byte"
+desc = "Row index modulo 256."
+precomputed = true
+
+[[variables.input]]
+name = "Y"
+type = "Byte"
+desc = "Row index divided by 256, rounded down."
+precomputed = true
+
+[[variables.input]]
+name = "xy_and"
+type = "Byte"
+desc = "Bitwise AND of X and Y."
+precomputed = true
+
+[[variables.input]]
+name = "xy_xor"
+type = "Byte"
+desc = "Bitwise XOR of X and Y."
+precomputed = true
+
+[[variables.multiplicity]]
+name = "pair"
+type = "BaseField"
+desc = "Multiplicity of the corresponding group-local receiver."
+
+[[variables.multiplicity]]
+name = "conj"
+type = "BaseField"
+desc = "Multiplicity of the corresponding group-local receiver."
+
+[[variables.multiplicity]]
+name = "xor"
+type = "BaseField"
+desc = "Multiplicity of the corresponding group-local receiver."
+
+# prover/src/tables/local_bytes.rs:54
+[[constraint_groups]]
+name = "local"
+
+[[constraints.local]]
+kind = "interaction"
+tag = "LOCAL_ARE_BYTES"
+input = ["X", "Y"]
+multiplicity = ["-", "pair"]
+
+[[constraints.local]]
+kind = "interaction"
+tag = "LOCAL_BYTE_ALU"
+input = [0, "X", "Y"]
+output = "xy_and"
+multiplicity = ["-", "conj"]
+
+[[constraints.local]]
+kind = "interaction"
+tag = "LOCAL_BYTE_ALU"
+input = [2, "X", "Y"]
+output = "xy_xor"
+multiplicity = ["-", "xor"]

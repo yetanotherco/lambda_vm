@@ -1,0 +1,717 @@
+# prover/src/tables/copy_w.rs:85–143, 782–915, 918–1090, 1175–1294
+name = "COPY_W"
+
+[[variables.input]]
+name = "T"
+type = "Word"
+desc = "Low word of the call timestamp."
+
+[[variables.input]]
+name = "rem"
+type = "WordHL"
+desc = "Count left after the window."
+
+[[variables.input]]
+name = "Slo"
+type = "WordHL"
+desc = "Low address word as two halfwords."
+
+[[variables.input]]
+name = "Shi"
+type = "Word"
+desc = "High address word."
+
+[[variables.input]]
+name = "Dlo"
+type = "WordHL"
+desc = "Low address word as two halfwords."
+
+[[variables.input]]
+name = "Dhi"
+type = "Word"
+desc = "High address word."
+
+[[variables.input]]
+name = "A"
+type = "DWordBL"
+desc = "First source word."
+
+[[variables.input]]
+name = "B"
+type = "DWordBL"
+desc = "Second source word."
+
+[[variables.input]]
+name = "old"
+type = "DWordBL"
+desc = "Previous destination word."
+
+[[variables.output]]
+name = "new"
+type = "DWordWL"
+desc = "Replacement destination word."
+
+[[variables.auxiliary]]
+name = "start"
+type = ["Bit", 8]
+desc = "First byte of the window. One-hot on a nonempty window."
+
+[[variables.auxiliary]]
+name = "last"
+type = ["Bit", 8]
+desc = "Last byte of the window. One-hot on a nonempty window."
+
+[[variables.auxiliary]]
+name = "shift"
+type = ["Bit", 8]
+desc = "Source shift. One-hot on a nonempty window."
+
+[[variables.auxiliary]]
+name = "sc"
+type = "Bit"
+desc = "Source key carry."
+
+[[variables.auxiliary]]
+name = "dc"
+type = "Bit"
+desc = "Destination key carry."
+
+[[variables.auxiliary]]
+name = "oc"
+type = "Bit"
+desc = "Source operand carry."
+
+[[variables.multiplicity]]
+name = "first"
+type = "Bit"
+desc = "First row."
+
+[[variables.multiplicity]]
+name = "end"
+type = "Bit"
+desc = "Final row."
+
+[[variables.multiplicity]]
+name = "MU"
+type = "Bit"
+desc = "Active row."
+
+[[variables.multiplicity]]
+name = "zero"
+type = "Bit"
+desc = "Zero-length call."
+
+[[variables.multiplicity]]
+name = "fill"
+type = "Bit"
+desc = "Forward fill."
+
+[[variables.multiplicity]]
+name = "write"
+type = "Bit"
+desc = "Public output."
+
+[[variables.multiplicity]]
+name = "fw"
+type = "Bit"
+desc = "First public-output row."
+
+[[variables.multiplicity]]
+name = "ra"
+type = "Bit"
+desc = "Read the first source word."
+
+[[variables.multiplicity]]
+name = "rb"
+type = "Bit"
+desc = "Read the second source word."
+
+[[variables.multiplicity]]
+name = "mw"
+type = "Bit"
+desc = "Replace the destination memory word."
+
+[[variables.multiplicity]]
+name = "commit"
+type = ["Bit", 8]
+desc = "Emit byte j to public output."
+
+[[variables.virtual]]
+name = "startv"
+type = "Byte"
+desc = "Selected byte offset."
+[variables.virtual.def]
+poly = ["sum", ["=", "k", 0], 7, ["*", "k", ["idx", "start", "k"]]]
+
+[[variables.virtual]]
+name = "lastv"
+type = "Byte"
+desc = "Selected byte offset."
+[variables.virtual.def]
+poly = ["sum", ["=", "k", 0], 7, ["*", "k", ["idx", "last", "k"]]]
+
+[[variables.virtual]]
+name = "shiftv"
+type = "Byte"
+desc = "Selected byte offset."
+[variables.virtual.def]
+poly = ["sum", ["=", "k", 0], 7, ["*", "k", ["idx", "shift", "k"]]]
+
+[[variables.virtual]]
+name = "live"
+type = "Bit"
+desc = "Nonempty window."
+[variables.virtual.def]
+poly = ["-", "MU", "zero"]
+
+[[variables.virtual]]
+name = "count"
+type = "Word"
+desc = "Count before the window."
+[variables.virtual.def]
+poly = ["+", ["+", ["idx", "rem", 0], ["*", 65536, ["idx", "rem", 1]]], "live", "lastv", ["-", "startv"]]
+
+[[variables.virtual]]
+name = "S"
+type = "DWordWL"
+desc = "Current key, low word first."
+[variables.virtual.def]
+poly = ["arr", ["+", ["idx", "Slo", 0], ["*", 65536, ["idx", "Slo", 1]]], "Shi"]
+
+[[variables.virtual]]
+name = "Snext"
+type = "DWordWL"
+desc = "Key advanced by eight."
+[variables.virtual.def]
+poly = ["arr",
+  ["-", ["+", 8, ["+", ["idx", "Slo", 0], ["*", 65536, ["idx", "Slo", 1]]]], ["*", 4294967296, "sc"]],
+  ["+", "Shi", "sc"]
+]
+
+[[variables.virtual]]
+name = "D"
+type = "DWordWL"
+desc = "Current key, low word first."
+[variables.virtual.def]
+poly = ["arr", ["+", ["idx", "Dlo", 0], ["*", 65536, ["idx", "Dlo", 1]]], "Dhi"]
+
+[[variables.virtual]]
+name = "Dnext"
+type = "DWordWL"
+desc = "Key advanced by eight."
+[variables.virtual.def]
+poly = ["arr",
+  ["-", ["+", 8, ["+", ["idx", "Dlo", 0], ["*", 65536, ["idx", "Dlo", 1]]]], ["*", 4294967296, "dc"]],
+  ["+", "Dhi", "dc"]
+]
+
+[[variables.virtual]]
+name = "mask"
+type = ["Bit", 8]
+desc = "One inside the window."
+[variables.virtual.def]
+poly = ["+",
+  ["sum", ["=", "k", 0], "i", ["-", ["idx", "start", "k"], ["idx", "last", "k"]]],
+  ["idx", "last", "i"]
+]
+idx = "i"
+iter = [0, 7]
+
+[[variables.virtual]]
+name = "AB"
+type = ["Byte", 16]
+desc = "Adjacent source words."
+[variables.virtual.def]
+poly = ["arr",
+  ["idx", "A", 0],
+  ["idx", "A", 1],
+  ["idx", "A", 2],
+  ["idx", "A", 3],
+  ["idx", "A", 4],
+  ["idx", "A", 5],
+  ["idx", "A", 6],
+  ["idx", "A", 7],
+  ["idx", "B", 0],
+  ["idx", "B", 1],
+  ["idx", "B", 2],
+  ["idx", "B", 3],
+  ["idx", "B", 4],
+  ["idx", "B", 5],
+  ["idx", "B", 6],
+  ["idx", "B", 7]
+]
+
+[[variables.virtual]]
+name = "placed"
+type = ["Byte", 8]
+desc = "Selected source byte."
+[variables.virtual.def]
+poly = ["sum", ["=", "k", 0], 7, ["*", ["idx", "shift", "k"], ["idx", "AB", ["+", "i", "k"]]]]
+idx = "i"
+iter = [0, 7]
+
+[[variables.virtual]]
+name = "selected"
+type = ["Byte", 8]
+desc = "Destination byte after placement."
+[variables.virtual.def]
+poly = ["+",
+  ["*", ["idx", "mask", "i"], ["idx", "placed", "i"]],
+  ["*", ["-", 1, ["idx", "mask", "i"]], ["idx", "old", "i"]]
+]
+idx = "i"
+iter = [0, 7]
+
+# prover/src/tables/copy_w.rs:1175
+[[constraint_groups]]
+name = "flags"
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["first"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["end"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["MU"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["zero"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["fill"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["write"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = [["idx", "start", "i"]]
+iter = ["i", 0, 7]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = [["idx", "last", "i"]]
+iter = ["i", 0, 7]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = [["idx", "shift", "i"]]
+iter = ["i", 0, 7]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["sc"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["dc"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["oc"]
+
+# prover/src/tables/copy_w.rs:1198
+[[constraint_groups]]
+name = "window"
+
+[[constraints.window]]
+kind = "arith"
+constraint = "Only active rows have endpoints."
+poly = ["*", ["+", "first", "end"], ["-", 1, "MU"]]
+
+[[constraints.window]]
+kind = "arith"
+constraint = "At most one special operation."
+poly = ["*", "fill", "write"]
+
+[[constraints.window]]
+kind = "arith"
+constraint = "Only active rows select an operation."
+poly = ["*", ["+", "fill", "write"], ["-", 1, "MU"]]
+
+[[constraints.window]]
+kind = "arith"
+constraint = "First write selector."
+poly = ["-", "fw", ["*", "first", "write"]]
+
+[[constraints.window]]
+kind = "arith"
+constraint = "A zero-length call starts here."
+poly = ["*", "zero", ["-", 1, "first"]]
+
+[[constraints.window]]
+kind = "arith"
+constraint = "A zero-length call ends here."
+poly = ["*", "zero", ["-", 1, "end"]]
+
+[[constraints.window]]
+kind = "arith"
+constraint = "Select one position on a nonempty window."
+poly = ["-", ["sum", ["=", "k", 0], 7, ["idx", "start", "k"]], "live"]
+
+[[constraints.window]]
+kind = "arith"
+constraint = "Select one position on a nonempty window."
+poly = ["-", ["sum", ["=", "k", 0], 7, ["idx", "last", "k"]], "live"]
+
+[[constraints.window]]
+kind = "arith"
+constraint = "Select one position on a nonempty window."
+poly = ["-", ["sum", ["=", "k", 0], 7, ["idx", "shift", "k"]], "live"]
+
+[[constraints.window]]
+kind = "arith"
+constraint = "Endpoints are ordered."
+poly = ["sum",
+  ["=", "k", 1],
+  7,
+  ["*", ["idx", "start", "k"], ["sum", ["=", "j", 0], ["-", "k", 1], ["idx", "last", "j"]]]
+]
+
+[[constraints.window]]
+kind = "arith"
+constraint = "A continuation starts at byte zero."
+poly = ["*", ["-", "MU", "first"], ["-", 1, ["idx", "start", 0]]]
+
+[[constraints.window]]
+kind = "arith"
+constraint = "A continuing row reaches byte seven."
+poly = ["*", ["-", "MU", "end"], ["-", 1, ["idx", "last", 7]]]
+
+[[constraints.window]]
+kind = "arith"
+constraint = "The final count is zero."
+poly = ["*", "end", ["+", ["idx", "rem", 0], ["idx", "rem", 1]]]
+
+[[constraints.window]]
+kind = "arith"
+constraint = "Read A once when needed."
+poly = ["-",
+  "ra",
+  ["*",
+    "first",
+    ["sum",
+      ["=", "j", 0],
+      7,
+      ["*", ["idx", "start", "j"], ["sum", ["=", "k", 0], ["-", 7, "j"], ["idx", "shift", "k"]]]
+    ]
+  ]
+]
+
+[[constraints.window]]
+kind = "arith"
+constraint = "Read B for the link or the final window."
+poly = ["-",
+  "rb",
+  ["-", "MU", "end"],
+  ["*",
+    "end",
+    ["sum",
+      ["=", "j", 1],
+      7,
+      ["*", ["idx", "last", "j"], ["sum", ["=", "k", ["-", 8, "j"]], 7, ["idx", "shift", "k"]]]
+    ]
+  ]
+]
+
+[[constraints.window]]
+kind = "arith"
+constraint = "Update RAM for a live memory window."
+poly = ["-", "mw", ["*", "live", ["-", 1, "write"]]]
+
+[[constraints.window]]
+kind = "arith"
+constraint = "Select a public byte."
+poly = ["-", ["idx", "commit", "i"], ["*", "write", ["idx", "mask", "i"]]]
+iter = ["i", 0, 7]
+
+[[constraints.window]]
+kind = "arith"
+constraint = "Pack four result bytes."
+poly = ["-",
+  ["idx", "new", "i"],
+  ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "selected", ["+", ["*", 4, "i"], "k"]]]]
+]
+iter = ["i", 0, 1]
+
+[[constraints.window]]
+kind = "arith"
+constraint = "Fill and public output use zero shift."
+poly = ["*", ["+", "fill", "write"], "shiftv"]
+
+[[constraints.window]]
+kind = "arith"
+constraint = "Fill uses the next source key."
+poly = ["*", "fill", ["-", ["idx", "D", 0], ["idx", "Snext", 0]]]
+
+[[constraints.window]]
+kind = "arith"
+constraint = "Fill uses the next source key."
+poly = ["*", "fill", ["-", ["idx", "D", 1], ["idx", "Snext", 1]]]
+
+[[constraints.window]]
+kind = "arith"
+constraint = "A carry starts at the last aligned low word."
+poly = ["*", "sc", ["-", ["idx", "S", 0], 4294967288]]
+
+[[constraints.window]]
+kind = "arith"
+constraint = "A carry starts at the last aligned low word."
+poly = ["*", "dc", ["-", ["idx", "D", 0], 4294967288]]
+
+[[constraints.window]]
+kind = "arith"
+constraint = "A carry starts at the last aligned low word."
+poly = ["*", "oc", ["-", ["idx", "S", 0], 4294967288]]
+
+# prover/src/tables/copy_w.rs:1024; prover/src/tables/copy_w.rs:1078
+[[constraint_groups]]
+name = "range"
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "rem", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 1]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "Slo", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 1]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "Dlo", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 1]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "A", ["*", 2, "i"]], ["idx", "A", ["+", 1, ["*", 2, "i"]]]]
+multiplicity = "ra"
+iter = ["i", 0, 3]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "B", ["*", 2, "i"]], ["idx", "B", ["+", 1, ["*", 2, "i"]]]]
+multiplicity = "rb"
+iter = ["i", 0, 3]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "old", ["*", 2, "i"]], ["idx", "old", ["+", 1, ["*", 2, "i"]]]]
+multiplicity = "mw"
+iter = ["i", 0, 3]
+
+# prover/src/tables/copy_w.rs:949
+[[constraint_groups]]
+name = "call"
+
+[[constraints.call]]
+kind = "interaction"
+tag = "ECALL"
+input = [
+  ["arr", "T", 0],
+  ["arr",
+    ["+", 4294967266, ["-", "fill"], ["*", -4294967202, "write"]],
+    ["*", 4294967295, ["-", 1, "write"]]
+  ]
+]
+multiplicity = ["-", "first"]
+
+# prover/src/tables/copy_w.rs:970
+[[constraint_groups]]
+name = "registers"
+
+[[constraints.registers]]
+kind = "interaction"
+tag = "MEMW"
+input = [
+  1,
+  ["arr", 22, 0],
+  ["arr",
+    ["-", ["+", ["idx", "S", 0], "startv", "shiftv"], ["*", 4294967296, "oc"]],
+    ["+", "Shi", "oc"],
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  ["arr", "T", 0],
+  1,
+  0,
+  0
+]
+output = ["arr",
+  ["-", ["+", ["idx", "S", 0], "startv", "shiftv"], ["*", 4294967296, "oc"]],
+  ["+", "Shi", "oc"],
+  0,
+  0,
+  0,
+  0,
+  0,
+  0
+]
+multiplicity = "first"
+
+[[constraints.registers]]
+kind = "interaction"
+tag = "MEMW"
+input = [1, ["arr", 24, 0], ["arr", "count", 0, 0, 0, 0, 0, 0, 0], ["arr", "T", 0], 1, 0, 0]
+output = ["arr", "count", 0, 0, 0, 0, 0, 0, 0]
+multiplicity = "first"
+
+[[constraints.registers]]
+kind = "interaction"
+tag = "MEMW"
+input = [
+  1,
+  ["arr", 20, 0],
+  ["arr", ["+", ["idx", "D", 0], "startv"], "Dhi", 0, 0, 0, 0, 0, 0],
+  ["arr", "T", 0],
+  1,
+  0,
+  0
+]
+output = ["arr", ["+", ["idx", "D", 0], "startv"], "Dhi", 0, 0, 0, 0, 0, 0]
+multiplicity = ["-", "first", "fw"]
+
+[[constraints.registers]]
+kind = "interaction"
+tag = "MEMW"
+input = [
+  1,
+  ["arr", 508, 0],
+  ["arr", ["+", ["-", ["+", ["idx", "D", 0], "startv"], 8], "count"], "Dhi", 0, 0, 0, 0, 0, 0],
+  ["arr", "T", 0],
+  1,
+  0,
+  0
+]
+output = ["arr", ["-", ["+", ["idx", "D", 0], "startv"], 8], "Dhi", 0, 0, 0, 0, 0, 0]
+multiplicity = "fw"
+
+[[constraints.registers]]
+kind = "interaction"
+tag = "MEMW"
+input = [1, ["arr", 20, 0], ["arr", "count", 0, 0, 0, 0, 0, 0, 0], ["arr", "T", 0], 1, 0, 0]
+output = ["arr", 1, 0, 0, 0, 0, 0, 0, 0]
+multiplicity = "fw"
+
+# prover/src/tables/copy_w.rs:1012
+[[constraint_groups]]
+name = "link"
+
+[[constraints.link]]
+kind = "interaction"
+tag = "COPY_WORD_NEXT"
+input = ["T",
+  "Dnext",
+  "Snext",
+  ["+", ["idx", "rem", 0], ["*", 65536, ["idx", "rem", 1]]],
+  "fill",
+  "write",
+  "shiftv",
+  "B"
+]
+multiplicity = ["-", "MU", "end"]
+
+[[constraints.link]]
+kind = "interaction"
+tag = "COPY_WORD_NEXT"
+input = ["T", "D", "S", "count", "fill", "write", "shiftv", "A"]
+multiplicity = ["-", "first", "MU"]
+
+# prover/src/tables/copy_w.rs:1035
+[[constraint_groups]]
+name = "memory"
+
+[[constraints.memory]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [
+  0,
+  "S",
+  ["+", "T", "fill"],
+  ["arr",
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "A", "k"]]],
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "A", ["+", 4, "k"]]]]
+  ],
+  ["arr",
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "A", "k"]]],
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "A", ["+", 4, "k"]]]]
+  ]
+]
+multiplicity = "ra"
+
+[[constraints.memory]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [
+  0,
+  "Snext",
+  ["+", "T", "fill"],
+  ["arr",
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "B", "k"]]],
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "B", ["+", 4, "k"]]]]
+  ],
+  ["arr",
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "B", "k"]]],
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "B", ["+", 4, "k"]]]]
+  ]
+]
+multiplicity = "rb"
+
+[[constraints.memory]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [
+  0,
+  "D",
+  ["-", ["+", 1, "T"], "fill"],
+  ["arr",
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "old", "k"]]],
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "old", ["+", 4, "k"]]]]
+  ],
+  "new"
+]
+multiplicity = "mw"
+
+# prover/src/tables/copy_w.rs:1066
+[[constraint_groups]]
+name = "public"
+
+[[constraints.public]]
+kind = "interaction"
+tag = "COMMIT"
+input = [["-", ["+", ["idx", "D", 0], "i"], 8], ["idx", "A", "i"]]
+multiplicity = ["idx", "commit", "i"]
+iter = ["i", 0, 7]

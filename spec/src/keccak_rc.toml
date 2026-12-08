@@ -1,9 +1,10 @@
+# prover/src/tables/keccak_rc.rs:24–64, 132–145
 name = "KECCAK_RC"
 
 [[variables.input]]
 name = "round"
 type = "BaseField"
-desc = ""
+desc = "Round index from 0 through 31."
 precomputed = true
 
 [[variables.input]]
@@ -15,8 +16,9 @@ precomputed = true
 [[variables.multiplicity]]
 name = "μ"
 type = "BaseField"
-desc = ""
+desc = "Receiver multiplicity for the fixed tuple."
 
+# prover/src/tables/keccak_rc.rs:135
 [[constraint_groups]]
 name = "contributions"
 

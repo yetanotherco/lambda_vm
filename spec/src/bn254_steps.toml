@@ -1,0 +1,184 @@
+# prover/src/tables/bn254_steps.rs:50–75, 398–451, 540–644
+name = "ECDAS_BN254"
+
+[[variables.input]]
+name = "T"
+type = "DWordWL"
+desc = "Call timestamp, low word first."
+
+[[variables.input]]
+name = "j"
+type = "Byte"
+desc = "Round index."
+
+[[variables.input]]
+name = "op"
+type = "Bit"
+desc = "One selects addition."
+
+[[variables.input]]
+name = "Ax"
+type = ["Half", 16]
+desc = "Input coordinate, least significant limb first."
+
+[[variables.input]]
+name = "Ay"
+type = ["Half", 16]
+desc = "Input coordinate, least significant limb first."
+
+[[variables.input]]
+name = "Gx"
+type = ["Half", 16]
+desc = "Input coordinate, least significant limb first."
+
+[[variables.input]]
+name = "Gy"
+type = ["Half", 16]
+desc = "Input coordinate, least significant limb first."
+
+[[variables.output]]
+name = "Rx"
+type = ["Half", 16]
+desc = "Result coordinate, least significant limb first."
+
+[[variables.output]]
+name = "Ry"
+type = ["Half", 16]
+desc = "Result coordinate, least significant limb first."
+
+[[variables.auxiliary]]
+name = "m"
+type = ["Half", 16]
+desc = "Slope in little-endian limbs."
+
+[[variables.auxiliary]]
+name = "Q"
+type = ["Half", 51]
+desc = "Three signed quotients with biased top limbs."
+
+[[variables.auxiliary]]
+name = "lo"
+type = ["Half", 45]
+desc = "Low halves of three sets of 15 carries."
+
+[[variables.auxiliary]]
+name = "hi"
+type = ["Byte", 45]
+desc = "High bytes of the same carries."
+
+[[variables.multiplicity]]
+name = "next"
+type = "Bit"
+desc = "Bit ticket and following operation."
+
+[[variables.multiplicity]]
+name = "MU"
+type = "Bit"
+desc = "One on a real row."
+
+# prover/src/tables/bn254_steps.rs:540
+[[constraint_groups]]
+name = "flags"
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["MU"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["op"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["next"]
+
+[[constraints.flags]]
+kind = "arith"
+constraint = "An add cannot request a second add."
+poly = ["*", "op", "next"]
+
+[[constraints.flags]]
+kind = "arith"
+constraint = "Only a live row requests an add."
+poly = ["*", "next", ["-", 1, "MU"]]
+
+# prover/src/tables/bn254_steps.rs:413
+[[constraint_groups]]
+name = "range"
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "Rx", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 15]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "Ry", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 15]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "m", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 15]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "Q", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 50]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "lo", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 44]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = ["j", ["idx", "hi", 0]]
+multiplicity = "MU"
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "hi", ["+", 1, ["*", 2, "i"]]], ["idx", "hi", ["+", 2, ["*", 2, "i"]]]]
+multiplicity = "MU"
+iter = ["i", 0, 21]
+
+# prover/src/tables/bn254_steps.rs:398
+[[constraint_groups]]
+name = "chain"
+
+[[constraints.chain]]
+kind = "interaction"
+tag = "BN_CHAIN"
+input = [1, "T", "Ax", "Ay", "Gx", "Gy", "j", "op"]
+multiplicity = ["-", "MU"]
+
+[[constraints.chain]]
+kind = "interaction"
+tag = "BN_CHAIN"
+input = [1, "T", "Rx", "Ry", "Gx", "Gy", ["-", ["+", "j", "next"], 1], "next"]
+multiplicity = "MU"
+
+# prover/src/tables/bn254_steps.rs:431
+[[constraint_groups]]
+name = "bits"
+
+[[constraints.bits]]
+kind = "interaction"
+tag = "BN_BIT"
+input = [1, "T", "j"]
+multiplicity = "next"

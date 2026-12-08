@@ -1,42 +1,29 @@
-#import "/book.typ": book-page, aside
-#import "/src.typ": load_config, load_chip
-#import "/chip.typ": (
-  render_chip_variable_table,
-  total_nr_variables,
-  total_nr_instantiated_columns,
-  render_constraint_table,
-  render_chip_assumptions,
-  render_chip_padding_table,
-)
-
-#let config = load_config()
-
+#import "/book.typ": book-page
 #show: book-page("about_ecalls.typ")
 
-ECALLs provide system-level functionalities to the guest program.
+= ECALL numbers
 
-When `ECALL` is executed, it is assumed that:
-- register `A7` contains the system call number
-  #footnote([The RISC-V system call ABI; libriscv.no, #link("https://web.archive.org/web/20260128152107/https://libriscv.no/docs/concepts/syscalls/#the-risc-v-system-call-abi")[[src]]]),
-- the arguments are located in registers `A0`-`A6`, and
-- the return value is written to `A0`,
-where `A0`-`A7` are symbolic names for the registers `x10`-`x17`
-#footnote([RISC-V - Register sets; en.wikipedia.org, #link("https://web.archive.org/web/20260209053447/https://en.wikipedia.org/wiki/RISC-V#Register_sets")[[src]]]).
+The executor decodes the raw 64-bit value in x17 (a7). The negative values below are written as signed integers and encoded in two's complement. Each call defines its own register and memory results. (`executor/src/vm/instruction/execution.rs:24–47`, `executor/src/vm/instruction/execution.rs:67–107`)
 
-= ECALL number overview
+#table(columns: (auto, 1fr), table.header([*a7*], [*Operation*]),
+  [1], [Print the UTF-8 string at x10 of length x11.],
+  [2], [Return a panic error with that UTF-8 string.],
+  [64], [Write x12 bytes at x11 to public output. x10 supplies file descriptor 1 and receives the byte count.],
+  [93], [Halt with next PC zero.],
+  [−1], [SHA-256 compression of one block into the supplied state.],
+  [−5], [Keccak-256 digest of a buffer.],
+  [−12], [Recover a secp256k1 public key and write its status.],
+  [−13], [256-bit modular multiplication, addition or subtraction.],
+  [−14], [256-bit multiply-add with low and high outputs.],
+  [−15], [512-by-256-bit division with quotient and remainder.],
+  [−17], [BN254 G1 scalar multiplication.],
+  [−19], [Arithmetic in the BLS12-381 base field.],
+  [−20], [Arithmetic in its quadratic extension.],
+  [−21], [Arithmetic in the BN254 base field.],
+  [−22], [Arithmetic in its quadratic extension.],
+  [−23], [Build the EVM JUMPDEST bitmap.],
+  [−30], [Copy a byte range with snapshot semantics (memcpy or memmove).],
+  [−31], [Copy forward at a gap of eight bytes to propagate a memset seed.],
+)
 
-We provide a list of supported ECALL numbers.
-Negative numbers (represented as 2s complement 64-bit numbers), are used for our own custom accelerators/extensions.
-
-/ 64: `write` (@commit)
-/ 93: `exit` (@halt)
-/ -1: `SHA256` (@sha256)
-/ -2: `KECCAK` (@keccak)
-/ -5: `KECCAK256` (@keccak) — Keccak-256 of a buffer in guest memory, proven by
-  the `KECCAK` chip's sponge mode.
-/ -3: `BLAKE3_6R` (@blake3) — the *6-round internal variant* of the BLAKE3
-  compression function, not standard BLAKE3; see the named assumption on its
-  page.
-/ -11: `ECSM` — secp256k1 scalar multiplication (implemented in
-  `executor/src/vm/instruction/execution.rs`; spec page pending).
-/ -12: `ECREC` — ECDSA public-key recovery on secp256k1 (@ecrec).
+Print and panic are executor operations. The write and halt behavior is defined in `executor/src/vm/instruction/execution.rs:687–726` and `executor/src/vm/instruction/execution.rs:1014–1016`. Hash, recovery and DMA numbers are defined in `executor/src/vm/instruction/execution.rs:113–151`, `executor/src/vm/instruction/execution.rs:233–251` and `executor/src/vm/instruction/execution.rs:298`. The integer, curve, field and bitmap contracts are in `executor/src/arith.rs:5–53`, `executor/src/bn254.rs:6–27`, `executor/src/fp381.rs:6–23` and `executor/src/jumpdest.rs:5–19`.

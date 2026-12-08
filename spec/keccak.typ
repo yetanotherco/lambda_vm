@@ -1,186 +1,39 @@
 #import "/book.typ": book-page
-#import "/src.typ": load_config, load_chip
-#import "/chip.typ": (
-  compute_nr_interactions,
-  render_chip_assumptions,
-  render_chip_variable_table,
-  total_nr_variables,
-  total_nr_instantiated_columns,
-  render_constraint_table,
-  render_chip_padding_table,
-)
+#import "/templates/accelerator.typ": chip-table
+#show: book-page("keccak.typ")
 
-#let config = load_config()
-#let chip = load_chip("src/keccak.toml", config)
+= Keccak-256 of a byte string
 
-#show: book-page(chip.name)
-#let keccak = raw(chip.name)
+ECALL −5 reads the byte string at x10, of length x11, and writes its 32-byte Keccak-256 digest at x12. The addresses may be unaligned and the ranges may overlap. The executor requires the low address word to accommodate all 136 bytes of each block window, including the padded block, and all 32 bytes of the output. For length $n$, even zero or a multiple of 136, the call makes $floor(n/136)+1$ permutations. (`executor/src/vm/instruction/execution.rs:132–176`)
 
-The #keccak chip applies the keccak permutation $kappa$ to a given memory range;
-other aspects of keccak hashing (such as repeated permutation invocation, 
-input padding and state initialization) fall outside the scope of this accelerator.
+== KECCAK_W
 
-This permutation $kappa: FF_2^1600 -> FF_2^1600$ operates on 1600 bits and is composed of 24 applications of round-permutation $Lambda: FF_2^1600 times NN -> FF_2^1600$, where the additional parameter is the round constant.
-$Lambda$ is defined as the composition $iota compose chi compose pi compose rho compose theta$, where only $iota$ depends on the round constant.
-#footnote("More details on the KECCAK permutation: FIPS 202, NIST, " + link("https://csrc.nist.gov/pubs/fips/202/final"))
+One active row absorbs one block. FIRST receives the call at time $T$, reads the three registers, binds the high word of the length to zero and starts block 0 with a zero state. On an active row the byte mask is a prefix. FULL selects all eight bytes of a lane, PART selects individual bytes 0 through 6 of an incomplete lane. Every non-final block has 136 input bytes. LAST takes COUNT bytes and leaves byte 135 outside the prefix. The link subtracts 136 from COUNT each time. The bound of $2^40$ rows keeps this count and the block index from wrapping in the field. (`prover/src/tables/keccak_w.rs:490–560`, `prover/src/tables/keccak.rs:148–163`, `prover/src/tables/keccak.rs:274–359`)
 
-The keccak accelerator comprises two chips: a core chip that interacts with the memory --- loading the input and writing the output, and a round chip that applies the round permutation.
+For a block at offset $o$ in its first aligned word, byte $i$ comes from byte $i+o$ of the concatenated covering words, multiplied by mask bit $s_i$. Word 0 is read when the block has input and is first or aligned. For subsequent words the first covered block byte must be input. An unaligned continuation inherits the preceding word 17 as its word 0. The sponge link carries $(T,j)$, the remaining count, the source and digest pointers, the 200 state bytes, the source offset and those eight overlapping bytes. The next source low word is the checked block end plus one. Reads at $T$ bind each used word to checked little-endian bytes. (`prover/src/tables/keccak_w.rs:174–185`, `prover/src/tables/keccak_w.rs:518–560`, `prover/src/tables/keccak_w.rs:599–630`, `prover/src/tables/keccak_w.rs:761–870`)
 
+Put $s_(-1)=1$. The padded byte is `MSG[i] + s[i−1] − s[i]`, with a further `128·LAST` at byte 135. This inserts `0x01` and `0x80`, or `0x81` when both fall on the last byte. A byte XOR absorbs the padded block into the previous rate. The remaining 64 capacity bytes pass directly into the permutation input. The Keccak bus sends the input at round 0 and receives the output at round 24 with the same key $(T,j)$. Its state tuple traverses $x$, then $y$, then the eight little-endian bytes of lane $x+5y$. (`prover/src/tables/keccak_w.rs:402–426`, `prover/src/tables/keccak_w.rs:552–595`)
 
-= Core chip
-== Columns
-#let nr_variables = total_nr_variables(chip)
-#let nr_columns = total_nr_instantiated_columns(chip, config)
-#let nr_interactions = compute_nr_interactions(chip)
+LAST writes the first four output lanes at $T+1$. Word 0 uses an old/new access, words 1 through 3 use writes, and word 4 uses an old/new access only at a nonzero digest offset. The offset selects the 32 digest bytes and preserves old bytes outside the digest. The old edge bytes and digest bytes are checked in pairs. The table has 1,031 columns and 271 interactions. (`prover/src/tables/keccak_w.rs:46–96`, `prover/src/tables/keccak_w.rs:187–213`, `prover/src/tables/keccak_w.rs:632–657`, `prover/src/tables/keccak_w.rs:692–704`)
 
-The #keccak chip is comprised of #nr_variables variables that are expressed using #nr_columns columns and leverages #nr_interactions interaction(s):
-#render_chip_variable_table(chip, config)
+#chip-table("keccak_w")
 
-== Constraints
-In this VM, we assign syscall number -2 to the #keccak accelerator.
-The chip therefore contributes the following interaction to the lookup-argument:
-#render_constraint_table(chip, config, groups: "output")
+== KECCAK_RND
 
-The address containing the state to be permuted is passed in as argument `A0 = x10`.
-The following constraints describe that this address is read into `addr` (@keccak:c:read_addr), from which `state_ptr` --- the collection of pointers to all lanes of the state --- is derived (@keccak:c:state_ptr).
-The state is then read into `input_state`, while the `output_state` is written back to the indicated address (@keccak:c:load_store_state).
-#render_constraint_table(chip, config, groups: "mem")
+One row receives a state at round $r$, reads its eight constant bytes, and sends the next state at $r+1$. In θ, XOR the five lanes in each column to get its parity $C_x$. XOR $C_(x-1)$ with the one-bit left rotation of $C_(x+1)$, then XOR that result into each lane of column $x$ (indices modulo 5). Each of the four halfwords of a parity obeys `2·input = low + 65536·carry` on an active row. The carry is a bit and feeds the adjacent halfword cyclically. (`prover/src/tables/keccak_rnd.rs:656–810`, `prover/src/tables/keccak_rnd.rs:841–905`, `prover/src/tables/keccak_rnd.rs:1055–1071`)
 
-Lastly, the input state is pushed to the Keccak-round function, while the output after 24 rounds is taken off the bus:
-#render_constraint_table(chip, config, groups: "round")
+For ρ, the low four bits $s$ of each lane's rotation give `2^s·input = left + 65536·right` on each active halfword. The higher rotation bits permute halfwords. The π lane at $(x,y)$ takes its rotated bytes from $((x+3y) mod 5,x)$. For χ each byte is `a XOR ((255 − b) AND c)` for three consecutive π lanes along $x$. For ι the eight constant bytes are XORed into lane $(0,0)$. (`prover/src/tables/keccak_rnd.rs:906–1036`, `prover/src/tables/keccak_rnd.rs:1066–1071`, `executor/src/vm/instruction/execution.rs:1313`)
 
-The table has a second mode (the sponge mode below), and its rows are split by two mode bits: $mu_p$ marks a row of this permutation ECALL, $mu_s$ a row of a Keccak-256 call.
-Every interaction above except the two round-chip ones is gated by $mu_p$.
-The two round-chip interactions are the only ones both modes share, and they are weighted by $mu_p + mu_s$: a row of either mode asks the round chip because of its own mode bit, so its output is the permutation of its input.
-The column $mu$ is the sum of the two bits (it marks the real rows for the table's cuts), so with all three bits a row is in at most one mode:
-#render_constraint_table(chip, config, groups: "mode")
+The three forms share 1,480 columns and 141 polynomial constraints. Full sends 1,031 interactions, including 20 explicitly checking pairs of shifted θ bytes. Lean drops those 20. Its XOR operands bound each odd byte and each even byte plus its adjacent carry. The parity of the halfword identity excludes the remaining even-byte candidate −1. Both forms retain the 200 unconditional pairs checking the ρ pieces. The default block form, LeanLocal, routes all 1,008 remaining byte lookups to its own group. The other three interactions are the round input, round output and constant. (`prover/src/tables/keccak_rnd.rs:216–248`, `prover/src/tables/keccak_rnd.rs:634–655`, `prover/src/tables/keccak_rnd.rs:909–932`, `prover/src/tables/keccak_rnd.rs:1055–1071`, `prover/src/block_whir/format.rs:638–640`)
 
-== Padding
-The #keccak table can be padded to the next power of two with the following value assignments:
-#render_chip_padding_table(chip, config)
+#chip-table("keccak_round")
 
-= Sponge mode: Keccak-256 of a buffer
-#let sponge = load_chip("src/keccak_sponge.toml", config)
+== LOCAL_BYTES and KECCAK_RC
 
-ECALL number -5 (`KECCAK256`) hashes a buffer in guest memory: `A0 = x10` holds its address, `A1 = x11` its length in bytes and `A2 = x12` the address the 32-byte digest is written to.
-Both addresses may have any alignment, and the digest may overlap the input: the input is read at the call's timestamp $T$ and the digest written at $T + 1$, so the hash is of the bytes as they were before the call.
-The hash is Keccak-256 with the original Keccak padding `0x01 ... 0x80` over the 136-byte rate.
-The call is refused unless every block's 136-byte window and the 32-byte digest stay below one $2^32$ boundary of the low address word: $(#`x10` mod 2^32) + 136 dot (floor(#`x11` / 136) + 1) <= 2^32$ and $(#`x12` mod 2^32) + 31 < 2^32$.
+A group with local sends has a LOCAL_BYTES receiver. At row $x+256y$ its four fixed columns hold $x$, $y$, their AND and their XOR. Three independent multiplicities receive a byte pair or one of the two operations. Group-local balance uses that group's challenges. Even an all-zero padding round contributes its 200 unconditional range checks. (`prover/src/tables/local_bytes.rs:19–97`, `prover/src/tables/local_bytes.rs:169–185`, `prover/src/block_whir/format.rs:760–764`)
 
-The call is proven by the #keccak chip itself, in a second mode.
-Two mode bits split the rows: `MU_P` marks a row of the permutation ECALL above, `MU_S` a row of a Keccak-256 call, with $mu = #`MU_P` + #`MU_S`$ and all three bits, so a row is in at most one mode.
-Every interaction and constraint of the permutation mode is gated by `MU_P`, and every one of the sponge mode by `MU_S`, `first`, `last` or a read-mask bit that is zero off a sponge row.
-The two round-chip interactions are weighted by `MU_P + MU_S`, so a sponge row's mode bit itself puts it on the round chip (on a sponge row that sum is `MU_S`, as written below).
-A call of $n$ bytes takes $floor(n / 136) + 1$ rows, one per permutation: row $j$ reads block $j$ of the input, XORs the padded block into the rate of the state the previous row's permutation ended in, and sends the result to the round chip; the last row writes the first four lanes of its own output.
+#chip-table("local_bytes")
 
-== Columns
-#let nr_variables = total_nr_variables(sponge)
-#let nr_columns = total_nr_instantiated_columns(sponge, config)
-#let nr_interactions = compute_nr_interactions(sponge)
+KECCAK_RC has 32 rows. The fixed round index runs from 0 to 31. Indices 0 through 23 carry the Keccak-f constants, least-significant byte first, and indices 24 through 31 carry eight zeros. Its only witness column is the receiver multiplicity. (`prover/src/tables/keccak_rc.rs:24–64`, `prover/src/tables/keccak_rc.rs:132–144`, `executor/src/vm/instruction/execution.rs:1285`)
 
-A sponge row uses #nr_variables variables, expressed using #nr_columns columns, and leverages #nr_interactions interaction(s):
-#render_chip_variable_table(sponge, config)
-
-On a sponge row the chip's `timestamp` holds the key $(T, j)$: the call's timestamp and the block index.
-The round chip links a request to its reply by that key alone, so it has to be unique per permutation: $j$ differs between the rows of one call, $T$ between calls, and a permutation row's key is $(T', 0)$ at its own ECALL's timestamp.
-Every memory access of a sponge row uses $(T, 0)$ or $(T + 1, 0)$, never $j$.
-
-== Constraints
-The first row receives the ECALL and reads its three operands. The length is read with a zero high word, so it is below $2^32$. The first row is block 0 and starts from the zero state:
-#render_constraint_table(sponge, config, groups: "call")
-
-Consecutive rows of one call are linked by the `KECCAK_SPONGE` interaction, which carries the remaining byte count, the next block's address and the state; the receiving row takes the previous output's rate into `prev` and its capacity directly into the capacity lanes of `input_state`:
-#render_constraint_table(sponge, config, groups: "chain")
-
-A lane wholly inside the input is read as one 8-byte access; the bytes of the lane the input ends in are read one at a time. Byte 7 of a lane is never read alone:
-#render_constraint_table(sponge, config, groups: "read")
-
-The read mask $s_(L,b) = "full"_L + "part"_(L,b)$ ($b < 7$), $s_(L,7) = "full"_L$, is a prefix of the block. A row that is not last reads all 136 bytes; the last row reads exactly `count` bytes, at most 135. Since `count` starts at the length and falls by 136 per row, this pins the number of rows to $floor(n / 136) + 1$: the KECCAK rows of one proof are at most `SPONGE_MAX_ROWS` $= 2^40$ (the block format's caps are checked against it when the prover is built), so $n - 136 j$ lies in $(-2^48, 2^32)$ and equals a value in $[0, 135]$ in the field only when it does in the integers. (The argument needs only $136 dot N + 2^32 < p$, about $N < 2^56$ rows.)
-Bytes past the input are never read and are zero:
-#render_constraint_table(sponge, config, groups: "mask")
-
-The padded block is a linear form of the columns: $m'_(L,b) = "msg"_(L,b) + s_"prev" - s_(L,b)$, where $s_"prev"$ is the mask bit of the byte before ($1$ before byte 0), plus `0x80` on byte 135 of the last row. The term $s_"prev" - s$ is the `0x01` right after the input; on byte 135 of a last block of 135 input bytes the two meet as `0x81`. The permutation input is the previous rate XOR the padded block:
-#render_constraint_table(sponge, config, groups: "absorb")
-
-The permutation itself is the round chip's, as in the permutation mode:
-#render_constraint_table(sponge, config, groups: "round")
-
-The last row writes the digest, the first four lanes of its own output, at $T + 1$:
-#render_constraint_table(sponge, config, groups: "digest")
-
-The block's last byte and the digest's last byte stay below $2^32$ in the low address word, so the offsets above add to the low word without a carry.
-The equation on `src_end` (@keccak_sponge:c:src_end) is more than a range check: the link sends $"src_end" + 1$ as the next row's `src`, so it is also what places every block after the first right after the one before; without it a block could be read from any address.
-#render_constraint_table(sponge, config, groups: "range")
-
-= Round chip
-#let round_chip = load_chip("src/keccak_round.toml", config)
-#let keccak_rnd = raw(round_chip.name)
-
-== Columns
-#let nr_variables = total_nr_variables(round_chip)
-#let nr_columns = total_nr_instantiated_columns(round_chip, config)
-#let nr_interactions = compute_nr_interactions(round_chip)
-
-The #keccak_rnd chip is comprised of #nr_variables variables that are expressed using #nr_columns columns and leverages #nr_interactions interaction(s):
-#render_chip_variable_table(round_chip, config)
-
-#strong("Note on " + raw("start") + ".")
-`start` contains the state to which the permutation should be applied.
-Its three-dimensional array mimics the specification's three-dimensional state
-#footnote("FIPS 202, NIST, Section 3.1 (" + link("https://csrc.nist.gov/pubs/fips/202/final") + ")")
-and orders the bits as prescribed.
-#footnote("FIPS 202, NIST, Section B.1, Algorithm 10 (" + link("https://csrc.nist.gov/pubs/fips/202/final") + ")")
-
-#strong("Note on " + raw("rnc") + " and " + raw("rbc") + ".")
-Rho rotates every lane by a rotation offset in $[0, 64)$.
-These offsets are identical for every round.
-#footnote("FIPS 202, NIST, page 13, Table 2 (" + link("https://csrc.nist.gov/pubs/fips/202/final") + ")")
-We decompose each offset in three components: the lower nibble (4 bits) are represented by `rnc`, while the upper two bits are represented by as `Bit`s in `rbc`.
-That is, $#`rho_offset[x][y]` = #`rnc[x][y]` + 16 dot #`rbc[x][y][0]` + 32 dot #`rbc[x][y][1]`$.
-
-
-== Constraints
-
-The following constraints ensure that `theta` captures the state after applying the first subpermutation of the round-permutation: $theta$.
-Note here that `Cxz_left` and `Cxz_right` do have to be range-checked; it cannot be assumed that this implicitly follows from @keccak:c:Dxz combined with `rotated_Cxz`'s definition.
-#render_constraint_table(round_chip, config, groups: "theta")
-
-Next, we constrain that `rho` captures the state after applying subpermutation $rho$.
-Note here as well that `rot_left` and `rot_right` do have to be range-checked; it cannot be assumed that this implicitly follows from later constraints.
-#render_constraint_table(round_chip, config, groups: "rho")
-
-Observe that the lane-permutation performed by $pi$ is absorbed in `pi`'s definition.
-The next permutation that is constrained in $chi$:
-#render_constraint_table(round_chip, config, groups: "chi")
-
-Lastly, the round constants are added to one of the lanes in the state.
-`iota` contains the updated lane.
-In the definition of `out`, the output of `chi` and `iota` is combined to construct the output of the permutation.
-#render_constraint_table(round_chip, config, groups: "iota")
-
-Lastly, the round chip contributes the following interactions to the lookup:
-#render_constraint_table(round_chip, config, groups: "io")
-
-== Notes/potential optimizations
-- one does not have to repeat `addr` in `state_ptr`; this saves 4 columns and 4 `IS_HALF` checks.
-- step $rho$ does not need to be applied to `state[0][0]`; its has a zero-shift. This saves 16 columns and 4 `HWSL` interactions.
-- when the output of `HWSL` are `Byte`s mapped as `Half`s, we find that out of every four output bytes, at least one is zero. 
-  Since `rnc` is constant, @keccak:c:rho_rotation makes those zero-bytes show up in `rot_left` and `rot_right` at constant locations.
-  This means 96 columns can be removed from the chip at no cost.
-  Likewise, 96 `IS_BYTE` interactions can be dropped from @keccak:c:range_rot_left and @keccak:c:range_rot_right.
-  - the shift-constants are equivalent to $1 mod 16$ for $(#`x`, #`y`) = (1, 0)$ and $-1 mod 16$ for $(2, 3)$. This means that for those lanes it suffices to constrain `rot_left`/`rot_right` as `Bit`s rather than `Byte`s, saving an additional 8 `IS_BYTE` interactions.
-- $#`rc[2]` = #`rc[4]` = #`rc[5]` = #`rc[6]` = 0$. As such, those elements need not be stored in `rc`, and need not be XORed into the state in the $iota$-step. This saves 8 columns and 4 `XOR_BYTE` interactions.
-- when executed in large volumnes, `KECCAK_RND` could benefit from having a three-way XOR lookup table. With this in place, the 80 interactions in @keccak:c:theta_cxz_start and @keccak:c:theta_cxz could be dropped.
-  Likewise, 80 columns could be removed from the chip (a \~5% savings).
-
-= Round constant lookup
-#let rc_chip = load_chip("src/keccak_rc.toml", config)
-#let keccak_rc = raw(rc_chip.name)
-
-== Columns
-#let nr_variables = total_nr_variables(rc_chip)
-#let nr_columns = total_nr_instantiated_columns(rc_chip, config)
-
-We provide the round constants through a short precomputed lookup table: #keccak_rc.
-#render_chip_variable_table(rc_chip, config)
-#render_constraint_table(rc_chip, config)
+#chip-table("keccak_rc")

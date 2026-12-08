@@ -1,0 +1,564 @@
+# prover/src/tables/keccak_w.rs:46–96, 402–426, 490–658, 761–865; prover/src/tables/keccak.rs:274–359
+name = "KECCAK_W"
+
+[[variables.input]]
+name = "T"
+type = "Word"
+desc = "Low word of the call timestamp."
+
+[[variables.input]]
+name = "j"
+type = "BaseField"
+desc = "Block index in the call."
+
+[[variables.input]]
+name = "ins"
+type = ["Byte", 200]
+desc = "Permutation input in lane order."
+
+[[variables.input]]
+name = "count"
+type = "Word"
+desc = "Input bytes still to absorb."
+
+[[variables.input]]
+name = "addr_src"
+type = "DWordWL"
+desc = "Guest address of src."
+
+[[variables.input]]
+name = "addr_out"
+type = "DWordWL"
+desc = "Guest address of out."
+
+[[variables.input]]
+name = "prev"
+type = ["Byte", 136]
+desc = "Rate before absorption."
+
+[[variables.input]]
+name = "msg"
+type = ["Byte", 136]
+desc = "Input bytes with zeros after the prefix."
+
+[[variables.input]]
+name = "words"
+type = ["Byte", 144]
+desc = "Eighteen covering words in address order."
+
+[[variables.input]]
+name = "old0"
+type = "DWordBL"
+desc = "Old first digest word."
+
+[[variables.input]]
+name = "old4"
+type = "DWordBL"
+desc = "Old fifth digest word."
+
+[[variables.output]]
+name = "outs"
+type = ["Byte", 200]
+desc = "Permutation output in lane order."
+
+[[variables.output]]
+name = "new"
+type = [["Word", 2], 5]
+desc = "Pairs of 32-bit limbs for the five possible digest words."
+
+[[variables.auxiliary]]
+name = "src_end"
+type = "WordHL"
+desc = "Low word, in two halfwords."
+
+[[variables.auxiliary]]
+name = "out_end"
+type = "WordHL"
+desc = "Low word, in two halfwords."
+
+[[variables.auxiliary]]
+name = "src_key"
+type = "WordHL"
+desc = "Low word, in two halfwords."
+
+[[variables.auxiliary]]
+name = "out_key"
+type = "WordHL"
+desc = "Low word, in two halfwords."
+
+[[variables.auxiliary]]
+name = "full"
+type = ["Bit", 17]
+desc = "Entire lane contains input."
+
+[[variables.auxiliary]]
+name = "part"
+type = [["Bit", 7], 17]
+desc = "Additional prefix bytes of a partial lane."
+
+[[variables.auxiliary]]
+name = "off"
+type = ["Bit", 8]
+desc = "One-hot source byte offset."
+
+[[variables.auxiliary]]
+name = "q"
+type = ["Bit", 8]
+desc = "One-hot digest offset on the final row."
+
+[[variables.multiplicity]]
+name = "MU"
+type = "Bit"
+desc = "One on a real row."
+
+[[variables.multiplicity]]
+name = "first"
+type = "Bit"
+desc = "First block."
+
+[[variables.multiplicity]]
+name = "last"
+type = "Bit"
+desc = "Final padded block."
+
+[[variables.multiplicity]]
+name = "read"
+type = ["Bit", 18]
+desc = "Read the corresponding aligned word."
+
+[[variables.multiplicity]]
+name = "w4"
+type = "Bit"
+desc = "Write the fifth digest word."
+
+[[variables.virtual]]
+name = "o"
+type = "Byte"
+desc = "Byte offset in the first source word."
+[variables.virtual.def]
+poly = ["sum", ["=", "k", 0], 7, ["*", "k", ["idx", "off", "k"]]]
+
+[[variables.virtual]]
+name = "insbus"
+type = [[["Byte", 8], 5], 5]
+desc = "Permutation state reordered to x, y, byte."
+[variables.virtual.def]
+poly = ["idx", "ins", ["+", ["*", 8, ["+", "x", ["*", 5, "y"]]], "b"]]
+iters = [["x", 0, 4], ["y", 0, 4], ["b", 0, 7]]
+
+[[variables.virtual]]
+name = "outsbus"
+type = [[["Byte", 8], 5], 5]
+desc = "Permutation state reordered to x, y, byte."
+[variables.virtual.def]
+poly = ["idx", "outs", ["+", ["*", 8, ["+", "x", ["*", 5, "y"]]], "b"]]
+iters = [["x", 0, 4], ["y", 0, 4], ["b", 0, 7]]
+
+[[variables.virtual]]
+name = "previous"
+type = ["Byte", 200]
+desc = "Previous rate and current capacity for the sponge link."
+[variables.virtual.def]
+polys = [{iters = [["i", 0, 135]], poly = ["idx", "prev", "i"]}, {iters = [["i", 136, 199]], poly = ["idx", "ins", "i"]}]
+
+[[variables.virtual]]
+name = "src"
+type = "DWordWL"
+desc = "Aligned source key."
+[variables.virtual.def]
+poly = ["arr", ["+", ["idx", "src_key", 0], ["*", 65536, ["idx", "src_key", 1]]], ["idx", "addr_src", 1]]
+
+[[variables.virtual]]
+name = "dst"
+type = "DWordWL"
+desc = "Aligned destination key."
+[variables.virtual.def]
+poly = ["arr", ["+", ["idx", "out_key", 0], ["*", 65536, ["idx", "out_key", 1]]], ["idx", "addr_out", 1]]
+
+[[variables.virtual]]
+name = "mask"
+type = [["Bit", 8], 17]
+desc = "Input prefix mask."
+[variables.virtual.def]
+polys = [{iters = [["l", 0, 16], ["b", 0, 6]], poly = ["+", ["idx", "full", "l"], ["idx", ["idx", "part", "l"], "b"]]}, {iters = [["l", 0, 16], ["b", 7]], poly = ["idx", "full", "l"]}]
+
+[[variables.virtual]]
+name = "before"
+type = [["Bit", 8], 17]
+desc = "Mask immediately before this byte."
+[variables.virtual.def]
+polys = [
+  {iters = [["l", 0], ["b", 0]], poly = 1},
+  {iters = [["l", 1, 16], ["b", 0]], poly = ["idx", ["idx", "mask", ["-", "l", 1]], 7]},
+  {iters = [["l", 0, 16], ["b", 1, 7]], poly = ["idx", ["idx", "mask", "l"], ["-", "b", 1]]}
+]
+
+# prover/src/tables/keccak_w.rs:496
+[[constraint_groups]]
+name = "call"
+
+[[constraints.call]]
+kind = "interaction"
+tag = "ECALL"
+input = [["arr", "T", 0], ["arr", 4294967291, 4294967295]]
+multiplicity = ["-", "first"]
+
+# prover/src/tables/keccak_w.rs:506
+[[constraint_groups]]
+name = "registers"
+
+[[constraints.registers]]
+kind = "interaction"
+tag = "MEMW"
+input = [
+  1,
+  ["arr", 20, 0],
+  ["arr", ["idx", "addr_src", 0], ["idx", "addr_src", 1], 0, 0, 0, 0, 0, 0],
+  ["arr", "T", 0],
+  1,
+  0,
+  0
+]
+output = ["arr", ["idx", "addr_src", 0], ["idx", "addr_src", 1], 0, 0, 0, 0, 0, 0]
+multiplicity = "first"
+
+[[constraints.registers]]
+kind = "interaction"
+tag = "MEMW"
+input = [1, ["arr", 22, 0], ["arr", "count", 0, 0, 0, 0, 0, 0, 0], ["arr", "T", 0], 1, 0, 0]
+output = ["arr", "count", 0, 0, 0, 0, 0, 0, 0]
+multiplicity = "first"
+
+[[constraints.registers]]
+kind = "interaction"
+tag = "MEMW"
+input = [
+  1,
+  ["arr", 24, 0],
+  ["arr", ["idx", "addr_out", 0], ["idx", "addr_out", 1], 0, 0, 0, 0, 0, 0],
+  ["arr", "T", 0],
+  1,
+  0,
+  0
+]
+output = ["arr", ["idx", "addr_out", 0], ["idx", "addr_out", 1], 0, 0, 0, 0, 0, 0]
+multiplicity = "first"
+
+# prover/src/tables/keccak_w.rs:599
+[[constraint_groups]]
+name = "range"
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "src_end", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 1]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "src_key", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 1]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "out_end", "i"]]
+multiplicity = "last"
+iter = ["i", 0, 1]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "out_key", "i"]]
+multiplicity = "last"
+iter = ["i", 0, 1]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "words", ["+", ["*", 8, "i"], ["*", 2, "k"]]], ["idx", "words", ["+", 1, ["*", 8, "i"], ["*", 2, "k"]]]]
+multiplicity = ["idx", "read", "i"]
+iters = [["i", 0, 17], ["k", 0, 3]]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "old0", ["*", 2, "i"]], ["idx", "old0", ["+", 1, ["*", 2, "i"]]]]
+multiplicity = "last"
+iter = ["i", 0, 3]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "old4", ["*", 2, "i"]], ["idx", "old4", ["+", 1, ["*", 2, "i"]]]]
+multiplicity = "w4"
+iter = ["i", 0, 3]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "outs", ["*", 2, "i"]], ["idx", "outs", ["+", 1, ["*", 2, "i"]]]]
+multiplicity = "last"
+iter = ["i", 0, 15]
+
+# prover/src/tables/keccak_w.rs:562
+[[constraint_groups]]
+name = "permutation"
+
+[[constraints.permutation]]
+kind = "interaction"
+tag = "KECCAK"
+input = [["arr", "T", "j"], 0, "insbus"]
+multiplicity = "MU"
+
+[[constraints.permutation]]
+kind = "interaction"
+tag = "KECCAK"
+input = [["arr", "T", "j"], 24, "outsbus"]
+multiplicity = ["-", "MU"]
+
+# prover/src/tables/keccak_w.rs:518
+[[constraint_groups]]
+name = "link"
+
+[[constraints.link]]
+kind = "interaction"
+tag = "KECCAK_SPONGE"
+input = [
+  ["arr", "T", ["+", 1, "j"]],
+  ["-", "count", 136],
+  ["arr",
+    ["+", 1, ["+", ["idx", "src_end", 0], ["*", 65536, ["idx", "src_end", 1]]]],
+    ["idx", "addr_src", 1]
+  ],
+  "addr_out",
+  "outs",
+  "o",
+  ["arr",
+    ["idx", "words", 136],
+    ["idx", "words", 137],
+    ["idx", "words", 138],
+    ["idx", "words", 139],
+    ["idx", "words", 140],
+    ["idx", "words", 141],
+    ["idx", "words", 142],
+    ["idx", "words", 143]
+  ]
+]
+multiplicity = ["-", "MU", "last"]
+
+[[constraints.link]]
+kind = "interaction"
+tag = "KECCAK_SPONGE"
+input = [
+  ["arr", "T", "j"],
+  "count",
+  "addr_src",
+  "addr_out",
+  "previous",
+  "o",
+  ["arr",
+    ["idx", "words", 0],
+    ["idx", "words", 1],
+    ["idx", "words", 2],
+    ["idx", "words", 3],
+    ["idx", "words", 4],
+    ["idx", "words", 5],
+    ["idx", "words", 6],
+    ["idx", "words", 7]
+  ]
+]
+multiplicity = ["-", "first", "MU"]
+
+# prover/src/tables/keccak_w.rs:585
+[[constraint_groups]]
+name = "absorb"
+
+[[constraints.absorb]]
+kind = "interaction"
+tag = "BYTE_ALU"
+input = [
+  2,
+  ["idx", "prev", ["+", ["*", 8, "l"], "b"]],
+  ["+",
+    ["idx", "msg", ["+", ["*", 8, "l"], "b"]],
+    ["idx", ["idx", "before", "l"], "b"],
+    ["-", ["idx", ["idx", "mask", "l"], "b"]]
+  ]
+]
+output = ["idx", "ins", ["+", ["*", 8, "l"], "b"]]
+multiplicity = "MU"
+iters = [["l", 0, 15], ["b", 0, 7]]
+
+[[constraints.absorb]]
+kind = "interaction"
+tag = "BYTE_ALU"
+input = [
+  2,
+  ["idx", "prev", ["+", ["*", 8, "l"], "b"]],
+  ["+",
+    ["idx", "msg", ["+", ["*", 8, "l"], "b"]],
+    ["idx", ["idx", "before", "l"], "b"],
+    ["-", ["idx", ["idx", "mask", "l"], "b"]]
+  ]
+]
+output = ["idx", "ins", ["+", ["*", 8, "l"], "b"]]
+multiplicity = "MU"
+iters = [["l", 16, 16], ["b", 0, 6]]
+
+[[constraints.absorb]]
+kind = "interaction"
+tag = "BYTE_ALU"
+input = [
+  2,
+  ["idx", "prev", ["+", ["*", 8, "l"], "b"]],
+  ["+",
+    ["idx", "msg", ["+", ["*", 8, "l"], "b"]],
+    ["idx", ["idx", "before", "l"], "b"],
+    ["-", ["idx", ["idx", "mask", "l"], "b"]],
+    ["*", 128, "last"]
+  ]
+]
+output = ["idx", "ins", ["+", ["*", 8, "l"], "b"]]
+multiplicity = "MU"
+iters = [["l", 16, 16], ["b", 7, 7]]
+
+# prover/src/tables/keccak_w.rs:614
+[[constraint_groups]]
+name = "memory"
+
+[[constraints.memory]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [
+  0,
+  ["arr", ["+", ["idx", "src", 0], ["*", 8, "i"]], ["idx", "src", 1]],
+  "T",
+  ["arr",
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "words", ["+", ["*", 8, "i"], "k"]]]],
+    ["sum",
+      ["=", "k", 0],
+      3,
+      ["*", ["^", 256, "k"], ["idx", "words", ["+", ["+", 4, ["*", 8, "i"]], "k"]]]
+    ]
+  ],
+  ["arr",
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "words", ["+", ["*", 8, "i"], "k"]]]],
+    ["sum",
+      ["=", "k", 0],
+      3,
+      ["*", ["^", 256, "k"], ["idx", "words", ["+", ["+", 4, ["*", 8, "i"]], "k"]]]
+    ]
+  ]
+]
+multiplicity = ["idx", "read", "i"]
+iter = ["i", 0, 17]
+
+[[constraints.memory]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [
+  0,
+  ["arr", ["idx", "dst", 0], ["idx", "dst", 1]],
+  ["+", 1, "T"],
+  ["arr",
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "old0", "k"]]],
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "old0", ["+", 4, "k"]]]]
+  ],
+  ["idx", "new", 0]
+]
+multiplicity = "last"
+
+[[constraints.memory]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [
+  0,
+  ["arr", ["+", 32, ["idx", "dst", 0]], ["idx", "dst", 1]],
+  ["+", 1, "T"],
+  ["arr",
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "old4", "k"]]],
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "old4", ["+", 4, "k"]]]]
+  ],
+  ["idx", "new", 4]
+]
+multiplicity = "w4"
+
+[[constraints.memory]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [
+  1,
+  ["arr", ["+", ["idx", "dst", 0], ["*", 8, "i"]], ["idx", "dst", 1]],
+  ["+", 1, "T"],
+  ["idx", "new", "i"]
+]
+multiplicity = "last"
+iter = ["i", 1, 3]
+
+# prover/src/tables/keccak.rs:291–341; prover/src/tables/keccak_w.rs:761–805
+[[constraint_groups]]
+name = "selectors"
+
+[[constraints.selectors]]
+kind = "template"
+tag = "IS_BIT"
+input = ["MU"]
+
+[[constraints.selectors]]
+kind = "template"
+tag = "IS_BIT"
+input = ["first"]
+
+[[constraints.selectors]]
+kind = "template"
+tag = "IS_BIT"
+input = ["last"]
+
+[[constraints.selectors]]
+kind = "arith"
+constraint = "Only an active row can be a call endpoint."
+poly = ["*", ["+", "first", "last"], ["-", 1, "MU"]]
+
+[[constraints.selectors]]
+kind = "template"
+tag = "IS_BIT"
+input = [["idx", "full", "l"]]
+iter = ["l", 0, 16]
+
+[[constraints.selectors]]
+kind = "template"
+tag = "IS_BIT"
+input = [["idx", ["idx", "part", "l"], "b"]]
+iters = [["l", 0, 16], ["b", 0, 6]]
+
+[[constraints.selectors]]
+kind = "arith"
+constraint = "Each selected byte belongs to one full or partial lane."
+poly = ["*", ["idx", "full", "l"], ["idx", ["idx", "part", "l"], "b"]]
+iters = [["l", 0, 16], ["b", 0, 6]]
+
+[[constraints.selectors]]
+kind = "template"
+tag = "IS_BIT"
+input = [["idx", "off", "i"]]
+iter = ["i", 0, 7]
+
+[[constraints.selectors]]
+kind = "template"
+tag = "IS_BIT"
+input = [["idx", "q", "i"]]
+iter = ["i", 0, 7]
+
+[[constraints.selectors]]
+kind = "arith"
+constraint = "Each active row selects one source offset."
+poly = ["-", ["sum", ["=", "i", 0], 7, ["idx", "off", "i"]], "MU"]
+
+[[constraints.selectors]]
+kind = "arith"
+constraint = "The final row selects one digest offset."
+poly = ["-", ["sum", ["=", "i", 0], 7, ["idx", "q", "i"]], "last"]

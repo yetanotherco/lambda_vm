@@ -1,22 +1,24 @@
+# prover/src/tables/sha256_k.rs:21–60
 name = "SHA256_K"
 
 [[variables.input]]
 name = "index"
 type = "BaseField"
-desc = ""
+desc = "Round index from 0 through 63."
 precomputed = true
 
 [[variables.input]]
 name = "K"
 type = "Word"
-desc = ""
+desc = "The SHA-256 constant for this round."
 precomputed = true
 
 [[variables.multiplicity]]
 name = "μ"
 type = "BaseField"
-desc = ""
+desc = "Receiver multiplicity for the fixed tuple."
 
+# prover/src/tables/sha256_k.rs:46
 [[constraint_groups]]
 name = "contributions"
 

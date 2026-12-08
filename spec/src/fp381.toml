@@ -1,0 +1,306 @@
+# prover/src/tables/fp381.rs:62–172, 711–812, 870–996
+name = "FP381"
+
+[[variables.input]]
+name = "T"
+type = "DWordWL"
+desc = "Call timestamp, low word first."
+
+[[variables.input]]
+name = "addr_D"
+type = "DWordWL"
+desc = "Guest address of D."
+
+[[variables.input]]
+name = "addr_X"
+type = "DWordWL"
+desc = "Guest address of X."
+
+[[variables.input]]
+name = "addr_Y"
+type = "DWordWL"
+desc = "Guest address of Y."
+
+[[variables.input]]
+name = "mulop"
+type = "Bit"
+desc = "Select multiplication."
+
+[[variables.input]]
+name = "addop"
+type = "Bit"
+desc = "Select addition."
+
+[[variables.input]]
+name = "subop"
+type = "Bit"
+desc = "Select subtraction."
+
+[[variables.input]]
+name = "invop"
+type = "Bit"
+desc = "Select inversion of Y."
+
+[[variables.input]]
+name = "X"
+type = ["Half", 24]
+desc = "First input in component order."
+
+[[variables.input]]
+name = "Y"
+type = ["Half", 24]
+desc = "Second input in component order."
+
+[[variables.output]]
+name = "D"
+type = ["Half", 24]
+desc = "Canonical result in component order."
+
+[[variables.auxiliary]]
+name = "Q"
+type = ["Half", 25]
+desc = "Quotient with biased top limb in component order."
+
+[[variables.auxiliary]]
+name = "lo"
+type = ["Half", 47]
+desc = "Low carry part in component order."
+
+[[variables.auxiliary]]
+name = "diff"
+type = ["Half", 24]
+desc = "Canonicality witness in component order."
+
+[[variables.auxiliary]]
+name = "hi"
+type = ["Byte", 47]
+desc = "High carry bytes in component order."
+
+[[variables.multiplicity]]
+name = "MU"
+type = "Bit"
+desc = "One on a real row."
+
+# prover/src/tables/fp381.rs:716
+[[constraint_groups]]
+name = "call"
+
+[[constraints.call]]
+kind = "interaction"
+tag = "ECALL"
+input = ["T", ["arr", 4294967277, 4294967295]]
+multiplicity = ["-", "MU"]
+
+# prover/src/tables/fp381.rs:880
+[[constraint_groups]]
+name = "flags"
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["MU"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["mulop"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["addop"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["subop"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["invop"]
+
+[[constraints.flags]]
+kind = "arith"
+constraint = "The operation flags sum to the active bit."
+poly = ["-", "MU", "mulop", "addop", "subop", "invop"]
+
+# prover/src/tables/fp381.rs:790
+[[constraint_groups]]
+name = "range"
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "X", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 23]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "Y", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 23]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "D", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 23]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "Q", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 24]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "lo", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 46]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "diff", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 23]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "hi", ["*", 2, "i"]], ["idx", "hi", ["+", 1, ["*", 2, "i"]]]]
+multiplicity = "MU"
+iter = ["i", 0, 22]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "hi", 46], 0]
+multiplicity = "MU"
+
+# prover/src/tables/fp381.rs:729
+[[constraint_groups]]
+name = "registers"
+
+[[constraints.registers]]
+kind = "interaction"
+tag = "MEMW"
+input = [
+  1,
+  ["arr", 22, 0],
+  ["arr", ["idx", "addr_X", 0], ["idx", "addr_X", 1], 0, 0, 0, 0, 0, 0],
+  ["arr", ["idx", "T", 0], ["idx", "T", 1]],
+  1,
+  0,
+  0
+]
+output = ["arr", ["idx", "addr_X", 0], ["idx", "addr_X", 1], 0, 0, 0, 0, 0, 0]
+multiplicity = "MU"
+
+[[constraints.registers]]
+kind = "interaction"
+tag = "MEMW"
+input = [
+  1,
+  ["arr", 24, 0],
+  ["arr", ["idx", "addr_Y", 0], ["idx", "addr_Y", 1], 0, 0, 0, 0, 0, 0],
+  ["arr", ["+", 1, ["idx", "T", 0]], ["idx", "T", 1]],
+  1,
+  0,
+  0
+]
+output = ["arr", ["idx", "addr_Y", 0], ["idx", "addr_Y", 1], 0, 0, 0, 0, 0, 0]
+multiplicity = "MU"
+
+[[constraints.registers]]
+kind = "interaction"
+tag = "MEMW"
+input = [
+  1,
+  ["arr", 20, 0],
+  ["arr", ["idx", "addr_D", 0], ["idx", "addr_D", 1], 0, 0, 0, 0, 0, 0],
+  ["arr", ["+", 2, ["idx", "T", 0]], ["idx", "T", 1]],
+  1,
+  0,
+  0
+]
+output = ["arr", ["idx", "addr_D", 0], ["idx", "addr_D", 1], 0, 0, 0, 0, 0, 0]
+multiplicity = "MU"
+
+[[constraints.registers]]
+kind = "interaction"
+tag = "MEMW"
+input = [
+  1,
+  ["arr", 26, 0],
+  ["arr", ["+", "addop", ["*", 2, "subop"], ["*", 3, "invop"]], 0, 0, 0, 0, 0, 0, 0],
+  ["arr", ["+", 1, ["idx", "T", 0]], ["idx", "T", 1]],
+  1,
+  0,
+  0
+]
+output = ["arr", ["+", "addop", ["*", 2, "subop"], ["*", 3, "invop"]], 0, 0, 0, 0, 0, 0, 0]
+multiplicity = "MU"
+
+# prover/src/tables/fp381.rs:758
+[[constraint_groups]]
+name = "memory"
+
+[[constraints.memory]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [
+  0,
+  ["arr", ["+", ["idx", "addr_X", 0], ["*", 8, "i"]], ["idx", "addr_X", 1]],
+  ["idx", "T", 0],
+  ["arr",
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "X", ["+", ["*", 4, "i"], "k"]]]],
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "X", ["+", ["+", 2, ["*", 4, "i"]], "k"]]]]
+  ],
+  ["arr",
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "X", ["+", ["*", 4, "i"], "k"]]]],
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "X", ["+", ["+", 2, ["*", 4, "i"]], "k"]]]]
+  ]
+]
+multiplicity = "MU"
+iter = ["i", 0, 5]
+
+[[constraints.memory]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [
+  0,
+  ["arr", ["+", ["idx", "addr_Y", 0], ["*", 8, "i"]], ["idx", "addr_Y", 1]],
+  ["+", 1, ["idx", "T", 0]],
+  ["arr",
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "Y", ["+", ["*", 4, "i"], "k"]]]],
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "Y", ["+", ["+", 2, ["*", 4, "i"]], "k"]]]]
+  ],
+  ["arr",
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "Y", ["+", ["*", 4, "i"], "k"]]]],
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "Y", ["+", ["+", 2, ["*", 4, "i"]], "k"]]]]
+  ]
+]
+multiplicity = "MU"
+iter = ["i", 0, 5]
+
+[[constraints.memory]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [
+  1,
+  ["arr", ["+", ["idx", "addr_D", 0], ["*", 8, "i"]], ["idx", "addr_D", 1]],
+  ["+", 2, ["idx", "T", 0]],
+  ["arr",
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "D", ["+", ["*", 4, "i"], "k"]]]],
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "D", ["+", ["+", 2, ["*", 4, "i"]], "k"]]]]
+  ]
+]
+multiplicity = "MU"
+iter = ["i", 0, 5]
