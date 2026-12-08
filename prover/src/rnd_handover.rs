@@ -13,7 +13,10 @@ use std::time::Duration;
 static WORKER: AtomicBool = AtomicBool::new(false);
 static COORDINATOR: AtomicBool = AtomicBool::new(false);
 static SINK: Mutex<Option<Sender<Vec<u8>>>> = Mutex::new(None);
-static EXTRA: Mutex<Option<Vec<KeccakOperation>>> = Mutex::new(None);
+/// The coordinator's received surplus and whether the worker sent its last.
+static EXTRA: Mutex<(Vec<KeccakOperation>, bool)> = Mutex::new((Vec::new(), false));
+/// The worker's surplus ops sent so far (an index into its KECCAK ops).
+static SENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static ARRIVED: Condvar = Condvar::new();
 
 const WORDS: usize = 51;
@@ -30,13 +33,14 @@ pub(crate) fn keep_tables() -> Option<usize> {
 /// A worker's range: its surplus goes to `sink` (`None` ends the range).
 pub(crate) fn set_worker(sink: Option<Sender<Vec<u8>>>) {
     WORKER.store(sink.is_some() && keep_tables().is_some(), Relaxed);
+    SENT.store(0, Relaxed);
     *SINK.lock().unwrap() = sink;
 }
 
 /// The coordinator's range: it waits for a worker's surplus at its finish.
 pub(crate) fn set_coordinator(on: bool) {
     COORDINATOR.store(on && keep_tables().is_some(), Relaxed);
-    *EXTRA.lock().unwrap() = None;
+    *EXTRA.lock().unwrap() = (Vec::new(), false);
 }
 
 /// The ops a worker's KECCAK_RND tables of `rows` rows stop at.
@@ -47,9 +51,12 @@ pub(crate) fn worker_cap_ops(rows: usize) -> Option<usize> {
     keep_tables().map(|tables| tables * rows / 24)
 }
 
-/// A worker's surplus ops, sent to the coordinator (an empty list too).
-pub(crate) fn send_surplus(ops: &[KeccakOperation]) {
-    let mut bytes = Vec::with_capacity(ops.len() * WORDS * 8);
+/// A piece of the worker's surplus: `ops`, its KECCAK ops up to `upto`;
+/// `last` once its walk is over (the rest, maybe none).
+pub(crate) fn send_piece(ops: &[KeccakOperation], upto: usize, last: bool) {
+    SENT.store(upto, Relaxed);
+    let mut bytes = Vec::with_capacity(1 + ops.len() * WORDS * 8);
+    bytes.push(u8::from(last));
     for op in ops {
         bytes.extend_from_slice(&op.timestamp.to_le_bytes());
         for word in op.input.iter().chain(&op.output) {
@@ -57,7 +64,7 @@ pub(crate) fn send_surplus(ops: &[KeccakOperation]) {
         }
     }
     eprintln!(
-        "POC RND HANDOVER: worker sends {} surplus ops ({} bytes)",
+        "POC RND HANDOVER: worker sends {} surplus ops ({} bytes, last {last})",
         ops.len(),
         bytes.len()
     );
@@ -66,43 +73,69 @@ pub(crate) fn send_surplus(ops: &[KeccakOperation]) {
     }
 }
 
-/// The coordinator's reader: a worker's surplus arrived.
+/// The ops the worker has sent so far (an index into its KECCAK ops).
+pub(crate) fn sent_upto() -> usize {
+    SENT.load(Relaxed)
+}
+
+/// The coordinator's reader: a piece of a worker's surplus arrived.
 pub(crate) fn deposit(bytes: &[u8]) -> Result<(), String> {
-    if bytes.len() % (WORDS * 8) != 0 {
+    let (&flag, body) = bytes.split_first().ok_or("an empty KECCAK_RND surplus frame")?;
+    if body.len() % (WORDS * 8) != 0 {
         return Err("a KECCAK_RND surplus frame of a partial op".into());
     }
     let word = |chunk: &[u8], i: usize| u64::from_le_bytes(chunk[8 * i..8 * i + 8].try_into().unwrap());
-    let ops: Vec<KeccakOperation> = bytes
-        .chunks_exact(WORDS * 8)
-        .map(|chunk| KeccakOperation {
-            timestamp: word(chunk, 0),
-            state_addr: 0,
-            input: std::array::from_fn(|i| word(chunk, 1 + i)),
-            output: std::array::from_fn(|i| word(chunk, 26 + i)),
-            sponge: None,
-        })
-        .collect();
-    eprintln!("POC RND HANDOVER: coordinator received {} surplus ops", ops.len());
-    *EXTRA.lock().unwrap() = Some(ops);
+    let ops = body.chunks_exact(WORDS * 8).map(|chunk| KeccakOperation {
+        timestamp: word(chunk, 0),
+        state_addr: 0,
+        input: std::array::from_fn(|i| word(chunk, 1 + i)),
+        output: std::array::from_fn(|i| word(chunk, 26 + i)),
+        sponge: None,
+    });
+    let mut extra = EXTRA.lock().unwrap();
+    extra.0.extend(ops);
+    extra.1 |= flag == 1;
+    eprintln!(
+        "POC RND HANDOVER: coordinator holds {} surplus ops (last {})",
+        extra.0.len(),
+        extra.1
+    );
     ARRIVED.notify_all();
     Ok(())
 }
 
-/// The coordinator's finish: the worker's surplus ops, waited for.
+/// The coordinator's streamed chunks: whether it waits for a surplus, and if
+/// so the surplus so far and whether it is whole. Its KECCAK_RND list is the
+/// surplus first, then its own ops.
+pub(crate) fn coordinator_surplus() -> Option<(usize, bool)> {
+    if !COORDINATOR.load(Relaxed) {
+        return None;
+    }
+    let extra = EXTRA.lock().unwrap();
+    Some((extra.0.len(), extra.1))
+}
+
+/// The surplus ops `from..to` (within what has arrived).
+pub(crate) fn surplus_range(from: usize, to: usize) -> Vec<KeccakOperation> {
+    EXTRA.lock().unwrap().0[from..to].to_vec()
+}
+
+/// The coordinator's finish: the worker's whole surplus, waited for.
 pub(crate) fn coordinator_extra() -> Option<Vec<KeccakOperation>> {
     if !COORDINATOR.load(Relaxed) {
         return None;
     }
     let t = std::time::Instant::now();
     let guard = EXTRA.lock().unwrap();
-    let (mut guard, _) = ARRIVED
-        .wait_timeout_while(guard, Duration::from_secs(30), |extra| extra.is_none())
+    let (guard, _) = ARRIVED
+        .wait_timeout_while(guard, Duration::from_secs(30), |extra| !extra.1)
         .unwrap();
-    let extra = guard.take();
+    let extra = guard.0.clone();
     eprintln!(
-        "POC RND HANDOVER: coordinator's finish took {:?} surplus ops after waiting {:.3}s",
-        extra.as_ref().map(Vec::len),
+        "POC RND HANDOVER: coordinator's finish took {} surplus ops (whole {}) after waiting {:.3}s",
+        extra.len(),
+        guard.1,
         t.elapsed().as_secs_f64()
     );
-    extra
+    Some(extra)
 }

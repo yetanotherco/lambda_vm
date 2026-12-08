@@ -4862,11 +4862,13 @@ fn rnd_list(ops: &BlockVec<KeccakOperation>, rows: usize) -> Option<BlockVec<Kec
     if let Some(cap) = crate::rnd_handover::worker_cap_ops(rows) {
         let whole = ops.whole();
         let keep = cap.min(whole.len());
-        crate::rnd_handover::send_surplus(&whole[keep..]);
+        let from = crate::rnd_handover::sent_upto().max(keep).min(whole.len());
+        crate::rnd_handover::send_piece(&whole[from..], whole.len(), true);
         return (keep < whole.len()).then(|| BlockVec::from_vec(whole[..keep].to_vec()));
     }
-    let extra = crate::rnd_handover::coordinator_extra()?;
-    let mut all = ops.whole().into_owned();
-    all.extend(extra);
+    // The surplus first, then the coordinator's own (the streamed chunks'
+    // order, [`super::windowed`]).
+    let mut all = crate::rnd_handover::coordinator_extra()?;
+    all.extend(ops.whole().iter().cloned());
     Some(BlockVec::from_vec(all))
 }
