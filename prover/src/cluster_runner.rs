@@ -54,7 +54,7 @@ use std::{
 use crate::{
     block_whir::{
         BlockFormat, BlockOptions, OwnedBlockStatement,
-        cluster_tcp::{Topology, alone_runs, local_fallbacks, serve_attempts},
+        cluster_tcp::{Topology, local_fallbacks, serve_attempts_with_inputs},
     },
     lfm::{
         cluster_levels::{
@@ -95,6 +95,16 @@ fn install_range_format() -> Result<BlockFormat, RunError> {
 /// worker's cards in `LAMBDA_VM_CARDS` first (CUDA and Rayon read their
 /// environment at initialization).
 pub fn worker(topology: &Path, id: usize, attempts: NonZeroUsize) -> Result<(), RunError> {
+    worker_with_inputs(topology, id, attempts, None)
+}
+
+/// Serve as a worker with an optional directory of inputs named by BLAKE3 digest.
+pub fn worker_with_inputs(
+    topology: &Path,
+    id: usize,
+    attempts: NonZeroUsize,
+    input_dir: Option<&Path>,
+) -> Result<(), RunError> {
     crate::setup::install();
     let topology = Topology::read(topology)?;
     let cards = topology.worker_cards(id)?;
@@ -107,7 +117,7 @@ pub fn worker(topology: &Path, id: usize, attempts: NonZeroUsize) -> Result<(), 
     }
     let format = install_range_format()?;
     let opts = block_base_options_under(&format.zf);
-    serve_attempts(&topology, id, &opts, &format, attempts)?;
+    serve_attempts_with_inputs(&topology, id, &opts, &format, attempts, input_dir)?;
     Ok(())
 }
 
@@ -132,12 +142,19 @@ pub fn prove(
     };
     install_range_format()?;
     let options = BlockOptions::production();
-    let elf = fs::read(elf)?;
-    let input = match input {
+    let elf_bytes = fs::read(elf)?;
+    let input_bytes = match input {
         Some(input) => fs::read(input)?,
         None => Vec::new(),
     };
-    prove_runs(&topology, &elf, &input, &options, settings, output)
+    prove_runs(
+        &topology,
+        &elf_bytes,
+        &input_bytes,
+        &options,
+        settings,
+        output,
+    )
 }
 
 /// `cli verify FILE ELF --statement STATEMENT`: [`verify_published`]'s check
@@ -303,7 +320,6 @@ fn prove_runs(
     for number in 1..=settings.runs.get() {
         let start = Instant::now();
         let fallbacks = local_fallbacks();
-        let alone = alone_runs();
         let mut shipment = prove_cluster_block_compression_unchecked(
             elf,
             input,
@@ -320,7 +336,6 @@ fn prove_runs(
             published_line(
                 number,
                 local_fallbacks() != fallbacks,
-                alone_runs() != alone,
                 start.elapsed().as_secs_f64()
             )
         );
@@ -364,13 +379,10 @@ fn prove_runs(
 /// The wall line printed once a run's file is published. A run whose TCP
 /// attempt fell back to a local proof says so in place of `PUBLISHED`, so a
 /// timing read that counts `PUBLISHED WALL` lines never counts a local proof
-/// as a cluster run. A block the coordinator proved alone
-/// (`LAMBDA_VM_CLUSTER_ALONE`) says `PUBLISHED ALONE`.
-fn published_line(number: usize, fell_back: bool, alone: bool, wall: f64) -> String {
+/// as a cluster run.
+fn published_line(number: usize, fell_back: bool, wall: f64) -> String {
     if fell_back {
         format!("CLUSTER PROVE RUN {number} LOCAL FALLBACK WALL {wall:.6}")
-    } else if alone {
-        format!("CLUSTER PROVE RUN {number} PUBLISHED ALONE WALL {wall:.6}")
     } else {
         format!("CLUSTER PROVE RUN {number} PUBLISHED WALL {wall:.6}")
     }
@@ -947,10 +959,6 @@ mod tests {
             worker(Path::new(&path), 0, NonZeroUsize::new(2).unwrap()).unwrap();
         }
 
-        /// `windows auto` with `LAMBDA_VM_CLUSTER_ALONE=1` (the caller's
-        /// environment): the coordinator proves the test program alone.
-        const ALONE_AUTO: &[usize] = &[usize::MAX];
-
         fn compare_runs(cuts: &[usize], refusal: Refusal) {
             for var in [
                 "LAMBDA_VM_FIXED_TRACE_HASH",
@@ -962,6 +970,7 @@ mod tests {
             // options read the process format.
             install_range_format().unwrap();
             let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
+            let input = [1];
             let mut options = BlockOptions::production();
             if crate::security_posture::TEST_POSTURE {
                 options.max_rows = crate::MaxRowsConfig::small();
@@ -973,13 +982,10 @@ mod tests {
             // The clock test compares its two checked runs. The CUDA tier
             // also compares with an independently generated reference in the
             // topology's proof format.
-            let alone = cuts == ALONE_AUTO;
-            // Proved alone: the one-range file, the reference with no cut.
-            let reference_cuts = if alone { &[][..] } else { cuts };
             // A run publishes at the default profile.
             let compression = ProofCompression::DEFAULT;
             let expected = (!crate::security_posture::TEST_POSTURE).then(|| {
-                prove_range_compression_reference(&elf, &[], &options, reference_cuts, compression)
+                prove_range_compression_reference(&elf, &input, &options, cuts, compression)
                     .unwrap()
                     .into_archive_bytes()
                     .unwrap()
@@ -999,9 +1005,7 @@ mod tests {
                 coordinator.local_addr().unwrap(),
                 1,
             );
-            if alone {
-                text.push_str("windows auto\n");
-            } else if let [cut] = cuts {
+            if let [cut] = cuts {
                 text.push_str(&format!("windows {cut}\n"));
             }
             let topology = Topology::parse(&text).unwrap();
@@ -1028,8 +1032,7 @@ mod tests {
                 ])
                 .env("LAMBDA_VM_TEST_REPEAT_TOPOLOGY", &path)
                 .env("LAMBDA_VM_CARDS", "0")
-                .env("RAYON_NUM_THREADS", "2")
-                .env_remove("LAMBDA_VM_CLUSTER_LEAF_PROOF_FIRST");
+                .env("RAYON_NUM_THREADS", "2");
             #[cfg(feature = "test-faults")]
             if let Refusal::Leaf = refusal {
                 worker.env("LAMBDA_VM_CLUSTER_TEST_FAULT", "leaf-proof-altered");
@@ -1053,7 +1056,7 @@ mod tests {
                 }
             });
             let settings = ProveSettings { runs, compression };
-            let result = prove_runs(&topology, &elf, &[], &options, settings, &output);
+            let result = prove_runs(&topology, &elf, &input, &options, settings, &output);
             let probe = PROBE.with_borrow_mut(std::mem::take);
             if result.is_err() {
                 let _ = child.kill();
@@ -1233,211 +1236,28 @@ mod tests {
             fs::remove_dir_all(dir).unwrap();
         }
 
-        /// Two runs of a block the coordinator proves alone
-        /// (`LAMBDA_VM_CLUSTER_ALONE=1`, set by the caller): the same checked
-        /// one-range file each time, the worker standing down twice.
-        #[test]
-        #[ignore = "two runs proved alone beside a standing-down worker"]
-        fn alone_runs_match_the_one_range_reference() {
-            assert_eq!(
-                std::env::var("LAMBDA_VM_CLUSTER_ALONE").as_deref(),
-                Ok("1"),
-                "run with LAMBDA_VM_CLUSTER_ALONE=1"
-            );
-            compare_runs(ALONE_AUTO, Refusal::None);
-        }
-
-        /// ★ The alone runs' wall lines and stages: each run `PUBLISHED
-        /// ALONE`, none a fallback; on the coordinator's clock the count pass,
-        /// the decision (with its window count and threshold), the alone
-        /// prove, then `PUBLISHED`; each worker attempt only stands down.
-        #[test]
-        #[cfg(not(feature = "cuda"))]
-        #[ignore = "runs two alone proofs and the worker on the host"]
-        fn alone_runs_log_their_stages_in_order() {
-            use std::collections::BTreeMap;
-            let output = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--ignored",
-                    "--exact",
-                    &test_name("alone_runs_match_the_one_range_reference"),
-                    "--nocapture",
-                ])
-                .env("LAMBDA_VM_FIXED_TRACE_HASH", "1")
-                .env("LAMBDA_VM_DETERMINISTIC_GRIND", "1")
-                .env("LAMBDA_VM_CLUSTER_ALONE", "1")
-                .env_remove("LAMBDA_VM_CLUSTER_ALONE_BELOW")
-                .env("RAYON_NUM_THREADS", "4")
-                .output()
-                .unwrap();
-            let stderr = String::from_utf8(output.stderr).unwrap();
-            assert!(output.status.success(), "{}\n{stderr}", output.status);
-            let mut lines = stderr.lines();
-            for prefix in [
-                "CLUSTER PROVE RUN 1 PUBLISHED ALONE WALL ",
-                "CLUSTER FILE CHECK 1 ACCEPTED ",
-                "CLUSTER PROVE RUN 2 PUBLISHED ALONE WALL ",
-                "CLUSTER FILE CHECK 2 ACCEPTED ",
-            ] {
-                assert!(
-                    lines.any(|line| line.starts_with(prefix)),
-                    "missing or out of order: {prefix}\n{stderr}"
-                );
-            }
-            assert!(!stderr.contains("LOCAL FALLBACK"), "{stderr}");
-            let mut attempts = BTreeMap::<(String, String), Vec<String>>::new();
-            for line in stderr.lines() {
-                let Some(line) = line.strip_prefix("CLUSTER STAGE ") else {
-                    continue;
-                };
-                let fields: Vec<_> = line.split_whitespace().collect();
-                attempts
-                    .entry((fields[0].to_string(), fields[1].to_string()))
-                    .or_default()
-                    .push(fields[2].to_string());
-                if fields[2] == "alone-decided" {
-                    assert!(
-                        fields[5].starts_with("windows=") && fields[6] == "threshold=29",
-                        "{line}"
-                    );
-                }
-            }
-            let roles: Vec<_> = attempts.keys().map(|(role, _)| role.as_str()).collect();
-            assert_eq!(
-                roles.iter().filter(|&&role| role == "C").count(),
-                2,
-                "{attempts:?}"
-            );
-            assert_eq!(
-                roles.iter().filter(|&&role| role == "W0").count(),
-                2,
-                "{attempts:?}"
-            );
-            for ((role, attempt), stages) in &attempts {
-                let at = |stage: &str| {
-                    stages
-                        .iter()
-                        .position(|s| s == stage)
-                        .unwrap_or_else(|| panic!("{role} {attempt}: no {stage}: {stages:?}"))
-                };
-                let order: &[&str] = if role == "C" {
-                    &[
-                        "attempt-start",
-                        "input-checked",
-                        "count-pass-start",
-                        "alone-decided",
-                        "alone-prove-start",
-                        "outer-encode-done",
-                        "PUBLISHED",
-                    ]
-                } else {
-                    &["attempt-start", "stood-down"]
-                };
-                for pair in order.windows(2) {
-                    assert!(
-                        at(pair[0]) < at(pair[1]),
-                        "{role} {attempt}: {pair:?} {stages:?}"
-                    );
-                }
-                if role == "C" {
-                    for never in ["split-decided", "start-sent-W0", "execute-start"] {
-                        assert!(!stages.iter().any(|s| s == never), "{role}: {never}");
-                    }
-                } else {
-                    assert_eq!(stages.len(), 2, "{role} {attempt}: {stages:?}");
-                }
-            }
-        }
-
-        /// Default scheduling with the opt-in overlap settings unset.
-        #[test]
-        #[cfg(not(feature = "cuda"))]
-        #[ignore = "runs the full TCP range proofs and reference on the host"]
-        fn both_range_roles_log_their_stages_in_order() {
-            stage_order(false, Tail::Off, false);
-        }
-
-        /// Every overhead cut on: prepared roots beside the last commits, the
-        /// leaf program at Bind, the early join and compact counts.
-        #[test]
-        #[cfg(not(feature = "cuda"))]
-        #[ignore = "runs the full TCP range proofs and reference on the host"]
-        fn both_range_roles_log_their_stages_in_order_with_every_cut() {
-            stage_order(true, Tail::Off, false);
-        }
-
-        /// Every cut and the coordinator's tail words on: its commit chain
-        /// from its own build, Assign once every range is described, the
-        /// receipts' preparation before its commits are joined, the counts
-        /// added on a thread of their own, and Assign sent on another.
-        #[test]
-        #[cfg(not(feature = "cuda"))]
-        #[ignore = "runs the full TCP range proofs and reference on the host"]
-        fn both_range_roles_log_their_stages_in_order_with_the_tail_words() {
-            stage_order(true, Tail::All, false);
-        }
-
-        /// As above with the counts added on the coordinator's own thread,
-        /// once Assign is out.
-        #[test]
-        #[cfg(not(feature = "cuda"))]
-        #[ignore = "runs the full TCP range proofs and reference on the host"]
-        fn both_range_roles_log_their_stages_in_order_with_the_counts_after_assign() {
-            stage_order(true, Tail::CountsAfterAssign, false);
-        }
-
         #[test]
         #[cfg(not(feature = "cuda"))]
         #[ignore = "runs the full TCP range proofs on the host"]
-        fn both_range_roles_log_their_stages_with_early_proof_and_publication() {
-            stage_order(true, Tail::Off, true);
+        fn both_range_roles_log_their_stages_in_order() {
+            stage_order();
         }
 
         #[test]
         #[cfg(feature = "test-faults")]
         #[ignore = "faulted TCP worker and join proof before publication"]
         fn an_altered_deferred_leaf_never_publishes() {
-            for word in [
-                "LAMBDA_VM_CLUSTER_EARLY_JOIN",
-                "LAMBDA_VM_CLUSTER_LEAF_PIECES",
-                "LAMBDA_VM_CLUSTER_JOIN_PROOFS_AFTER_FILL",
-            ] {
-                assert_eq!(std::env::var(word).as_deref(), Ok("1"), "set {word}=1");
-            }
             compare_runs(&[2], Refusal::Leaf);
         }
 
-        /// The coordinator's scheduling words between its build and the seal.
         #[cfg(not(feature = "cuda"))]
-        #[derive(Clone, Copy, PartialEq)]
-        enum Tail {
-            /// Every word off: the commit chain, Assign and the counts after
-            /// every reader is done.
-            Off,
-            /// The first three words: the counts after Assign, on the
-            /// coordinator's thread.
-            CountsAfterAssign,
-            /// All four, and Assign sent on a thread of its own.
-            All,
-        }
-
-        #[cfg(not(feature = "cuda"))]
-        fn stage_order(cuts: bool, tail: Tail, drops: bool) {
-            use crate::block_whir::cluster_tcp::EARLY_JOIN_ENV;
+        fn stage_order() {
             use std::collections::BTreeMap;
 
             assert!(
                 std::hint::black_box(crate::security_posture::TEST_POSTURE),
                 "run this test in the prover lib-test binary with test-security"
             );
-            let counts_at_finish =
-                std::env::var("LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH").as_deref() == Ok("1");
-            let knobs = [
-                "LAMBDA_VM_CLUSTER_PREPARED_ROOTS_BESIDE",
-                "LAMBDA_VM_CLUSTER_LEAF_AT_BIND",
-                EARLY_JOIN_ENV,
-                "LAMBDA_VM_CLUSTER_COMPACT_COUNTS",
-            ];
             let mut command = Command::new(std::env::current_exe().unwrap());
             command
                 .args([
@@ -1448,63 +1268,7 @@ mod tests {
                 ])
                 .env("LAMBDA_VM_FIXED_TRACE_HASH", "1")
                 .env("LAMBDA_VM_DETERMINISTIC_GRIND", "1")
-                .env_remove("LAMBDA_VM_CLUSTER_EARLY_BIND")
-                .env(
-                    "LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH",
-                    if counts_at_finish { "1" } else { "0" },
-                )
                 .env("RAYON_NUM_THREADS", "4");
-            for knob in [
-                "LAMBDA_VM_CLUSTER_OWNER_GROUPS",
-                "LAMBDA_VM_CLUSTER_EARLY_COMMITS",
-                "LAMBDA_VM_CLUSTER_LEAF_AT_ASSIGN",
-                "LAMBDA_VM_CLUSTER_STREAM_LEAF",
-                "LAMBDA_VM_CLUSTER_VALIDATE_BESIDE",
-                "LAMBDA_VM_CLUSTER_STREAM_JOIN",
-            ] {
-                command.env_remove(knob);
-            }
-            for knob in knobs {
-                if cuts {
-                    command.env(knob, "1");
-                } else {
-                    command.env_remove(knob);
-                }
-            }
-            for word in [
-                "LAMBDA_VM_CLUSTER_LEAF_PROOF_FIRST",
-                "LAMBDA_VM_CLUSTER_JOIN_PROOFS_AFTER_FILL",
-                "LAMBDA_VM_CLUSTER_LEAF_PIECES",
-                "LAMBDA_VM_CLUSTER_OWN_LEAF_PIECES",
-                "LAMBDA_VM_CLUSTER_LEAF_CHECKS_BESIDE_JOIN",
-                "LAMBDA_VM_CLUSTER_LEAF_FILL_EARLY",
-                "LAMBDA_VM_CLUSTER_PREFIXES_PREBUILT",
-            ] {
-                if drops {
-                    command.env(word, "1");
-                } else {
-                    command.env_remove(word);
-                }
-            }
-            let tail_words = [
-                "LAMBDA_VM_CLUSTER_FINISH_COMMITS_AT_BUILD",
-                "LAMBDA_VM_CLUSTER_ASSIGN_AT_RANGE_READY",
-                "LAMBDA_VM_CLUSTER_RECEIPT_PREP_BESIDE",
-                "LAMBDA_VM_CLUSTER_GLOBAL_COMMITS_AT_COUNTS",
-                "LAMBDA_VM_CLUSTER_ASSIGN_SENT_BESIDE",
-            ];
-            for (k, word) in tail_words.into_iter().enumerate() {
-                let on = match tail {
-                    Tail::Off => false,
-                    Tail::CountsAfterAssign => k < 3,
-                    Tail::All => true,
-                };
-                if on {
-                    command.env(word, "1");
-                } else {
-                    command.env_remove(word);
-                }
-            }
             let output = command.output().unwrap();
             let stderr = String::from_utf8(output.stderr).unwrap();
             assert!(
@@ -1518,13 +1282,11 @@ mod tests {
                 eprint!("{stderr}");
             }
 
-            if drops {
-                let bytes_logged = stderr.lines().filter(|line| {
-                    line.starts_with("CLUSTER TCP: worker 0 leaf: ")
-                        && line.contains(" bytes, then the whole proof ")
-                });
-                assert_eq!(bytes_logged.count(), 2, "{stderr}");
-            }
+            let bytes_logged = stderr.lines().filter(|line| {
+                line.starts_with("CLUSTER TCP: worker 0 leaf: ")
+                    && line.contains(" bytes, then the whole proof ")
+            });
+            assert_eq!(bytes_logged.count(), 2, "{stderr}");
             let mut lines = stderr.lines();
             for prefix in [
                 "CLUSTER PROVE RUN 1 PUBLISHED WALL ",
@@ -1621,48 +1383,25 @@ mod tests {
             for roles in tcp {
                 let c = &roles["C"];
                 let w = &roles["W0"];
-                // The coordinator's own thread, from its build to Assign: by
-                // default it waits for every reader (ranges and counts),
-                // then starts its commit chain; under the tail words the
-                // chain starts at its build and Assign once every range is
-                // described.
-                let to_assign: &[&str] = if tail == Tail::Off {
-                    &[
-                        "wait-range-readers",
-                        "range-readers-done",
-                        "own-commits-spawned",
-                        "plan-assembled",
-                    ]
-                } else {
-                    &[
-                        "own-commits-spawned",
-                        "wait-range-metas",
-                        "range-metas-done",
-                        "plan-assembled",
-                    ]
-                };
-                // Assign on this thread, unless sent beside (all the words).
-                let assign_here: &[&str] = if tail == Tail::All {
-                    &[]
-                } else {
-                    &["assign-encode-done", "assign-sent-W0"]
-                };
                 let main: Vec<&str> = [
                     "attempt-start",
                     "input-checked",
                     "wait-worker-connect-W0",
                     "worker-connected-W0",
                     "start-sent-W0",
-                    "input-sent-W0",
                     "execute-start",
                     "execute-prefix-done",
                     "execute-range-done",
                     "range-build-done",
                 ]
                 .into_iter()
-                .chain(to_assign.iter().copied())
-                .chain(assign_here.iter().copied())
                 .chain([
+                    "own-commits-spawned",
+                    "wait-range-metas",
+                    "range-metas-done",
+                    "plan-assembled",
+                    "assign-encode-done",
+                    "assign-sent-W0",
                     "prepared-roots-done",
                     "wait-receipts",
                     "receipts-received",
@@ -1680,31 +1419,19 @@ mod tests {
                 order(
                     c,
                     &[
-                        "input-sent-W0",
                         "stream-closed-received-W0",
                         "range-ready-received-W0",
                         "range-readers-done",
                     ],
                 );
-                if counts_at_finish {
-                    order(
-                        c,
-                        &[
-                            "input-sent-W0",
-                            "range-counts-received-W0",
-                            "range-ready-received-W0",
-                        ],
-                    );
-                } else {
-                    order(
-                        c,
-                        &[
-                            "range-ready-received-W0",
-                            "range-counts-received-W0",
-                            "range-readers-done",
-                        ],
-                    );
-                }
+                order(
+                    c,
+                    &[
+                        "start-sent-W0",
+                        "range-counts-received-W0",
+                        "range-ready-received-W0",
+                    ],
+                );
                 order(c, &["bind-sent-W0", "leaf-plan-done"]);
                 order(
                     c,
@@ -1728,123 +1455,57 @@ mod tests {
                         "wait-receipts",
                     ],
                 );
-                match tail {
-                    Tail::Off => {
-                        order(c, &["range-readers-done", "final-commits-start"]);
-                        for stage in ["wait-range-metas", "range-metas-done", "range-counts-added"]
-                        {
-                            assert!(!c.contains_key(stage), "{stage}: {c:?}");
-                        }
-                    }
-                    Tail::CountsAfterAssign | Tail::All => {
-                        order(c, &["range-build-done", "own-commits-spawned"]);
-                        order(c, &["range-ready-received-W0", "range-metas-done"]);
-                        // The receipts' preparation from the plan, beside
-                        // the prepared groups' commit, before the commits
-                        // are joined.
-                        order(
-                            c,
-                            &[
-                                "plan-assembled",
-                                "prepared-frame-done",
-                                "prepared-stacks-done",
-                                "receipt-layouts-done",
-                                "local-digests-done",
-                                "descriptors-done",
-                                "own-commits-joined",
-                                "wait-receipts",
-                            ],
-                        );
-                        order(
-                            c,
-                            &[
-                                "prepared-stacks-done",
-                                "prepared-roots-done",
-                                "own-commits-joined",
-                            ],
-                        );
-                        order(
-                            c,
-                            &[
-                                "range-counts-received-W0",
-                                "range-readers-done",
-                                "range-counts-added",
-                                "own-commits-joined",
-                            ],
-                        );
-                        if tail == Tail::All {
-                            // Assign on its own thread, joined before the
-                            // coordinator's commits.
-                            order(
-                                c,
-                                &[
-                                    "plan-assembled",
-                                    "assign-encode-done",
-                                    "assign-sent-W0",
-                                    "own-commits-joined",
-                                ],
-                            );
-                        }
-                        if tail == Tail::CountsAfterAssign {
-                            // The counts on this thread, once Assign is out.
-                            order(
-                                c,
-                                &[
-                                    "assign-sent-W0",
-                                    "range-readers-done",
-                                    "range-counts-added",
-                                    "prepared-frame-done",
-                                ],
-                            );
-                        }
-                    }
-                }
-                let early = [
-                    "leaf-artifacts-local",
-                    "leaf-artifacts-received-W0",
-                    "leaf-artifacts-sent",
-                ];
-                if cuts {
-                    order(
-                        c,
-                        &[
-                            "leaf-plan-done",
-                            "leaf-artifacts-local",
-                            "leaf-artifacts-ready",
-                        ],
-                    );
-                    order(
-                        c,
-                        &[
-                            "leaf-artifacts-received-W0",
-                            "leaf-received-W0",
-                            "leaf-relay-done",
-                        ],
-                    );
-                } else {
-                    // No early frame; each serial step after the one it waited on.
-                    for name in early {
-                        assert!(!c.contains_key(name) && !w.contains_key(name), "{name}");
-                    }
-                    order(
-                        c,
-                        &[
-                            "final-commits-done",
-                            "prepared-roots-done",
-                            "bind-sent-W0",
-                            "leaf-plan-done",
-                        ],
-                    );
-                    order(
-                        c,
-                        &[
-                            "leaf-received-W0",
-                            "leaf-relay-done",
-                            "finish-done",
-                            "leaf-artifacts-ready",
-                        ],
-                    );
-                }
+                order(c, &["range-build-done", "own-commits-spawned"]);
+                order(c, &["range-ready-received-W0", "range-metas-done"]);
+                // The receipts' preparation from the plan, beside
+                // the prepared groups' commit, before the commits
+                // are joined.
+                order(
+                    c,
+                    &[
+                        "plan-assembled",
+                        "prepared-frame-done",
+                        "prepared-stacks-done",
+                        "receipt-layouts-done",
+                        "local-digests-done",
+                        "descriptors-done",
+                        "own-commits-joined",
+                        "wait-receipts",
+                    ],
+                );
+                order(
+                    c,
+                    &[
+                        "prepared-stacks-done",
+                        "prepared-roots-done",
+                        "own-commits-joined",
+                    ],
+                );
+                order(
+                    c,
+                    &[
+                        "range-counts-received-W0",
+                        "range-readers-done",
+                        "range-counts-added",
+                        "own-commits-joined",
+                    ],
+                );
+                order(
+                    c,
+                    &[
+                        "leaf-plan-done",
+                        "leaf-artifacts-local",
+                        "leaf-artifacts-ready",
+                    ],
+                );
+                order(
+                    c,
+                    &[
+                        "leaf-artifacts-received-W0",
+                        "leaf-received-W0",
+                        "leaf-relay-done",
+                    ],
+                );
                 order(
                     c,
                     &[
@@ -1857,9 +1518,6 @@ mod tests {
                         "finish-done",
                     ],
                 );
-                if !drops {
-                    order(c, &["finish-done", "join-prove-start"]);
-                }
                 order(
                     c,
                     &[
@@ -1882,42 +1540,43 @@ mod tests {
                     c,
                     &["join-leaves-checked", "file-encode-start", "PUBLISHED"],
                 );
-                if drops {
-                    order(c, &["PUBLISHED", "join-level-dropped", "file-check-start"]);
-                    order(
-                        c,
-                        &[
-                            "leaf-prove-end",
-                            "leaf-received-local",
-                            "leaf-level-dropped",
-                            "join-local-card-free",
-                            "join-prove-start",
-                        ],
-                    );
-                    order(
-                        w,
-                        &[
-                            "leaf-prove-end",
-                            "leaf-sent",
-                            "leaf-level-dropped",
-                            "opened-all-sent",
-                        ],
-                    );
-                    for stage in ["join-proof-read-0", "join-proof-read-1"] {
-                        order(c, &["join-fill-done", stage, "join-leaves-checked"]);
-                    }
-                } else {
-                    order(
-                        c,
-                        &["join-prove-end", "join-level-dropped", "file-encode-start"],
-                    );
-                    order(w, &["leaf-prove-end", "leaf-level-dropped", "leaf-sent"]);
-                    if cuts {
-                        order(c, &["leaf-level-dropped", "leaf-received-local"]);
-                    }
-                    for stage in ["join-proof-read-0", "join-proof-read-1"] {
-                        order(c, &[stage, "join-fill-done"]);
-                    }
+                order(
+                    c,
+                    &[
+                        "inner-encode-done",
+                        "join-level-dropped",
+                        "outer-encode-done",
+                        "PUBLISHED",
+                        "file-check-start",
+                    ],
+                );
+                order(
+                    c,
+                    &[
+                        "leaf-prove-end",
+                        "leaf-level-dropped",
+                        "leaf-received-local",
+                    ],
+                );
+                order(
+                    c,
+                    &[
+                        "leaf-level-dropped",
+                        "join-local-card-free",
+                        "join-prove-start",
+                    ],
+                );
+                order(
+                    w,
+                    &[
+                        "leaf-prove-end",
+                        "leaf-level-dropped",
+                        "leaf-sent",
+                        "opened-all-sent",
+                    ],
+                );
+                for stage in ["join-proof-read-0", "join-proof-read-1"] {
+                    order(c, &["join-fill-done", stage, "join-leaves-checked"]);
                 }
                 order(
                     w,
@@ -1931,12 +1590,8 @@ mod tests {
                         "execute-range-done",
                         "range-build-done",
                         "range-ready-sent",
-                        // Each group labelled by owner: every commit and
-                        // receipt before Assign.
                         "final-commits-done",
                         "receipts-sent",
-                        "wait-assign",
-                        "assign-received",
                         "wait-bind",
                         "bind-received",
                         "seal-checked",
@@ -1953,33 +1608,20 @@ mod tests {
                         "range-build-done",
                     ],
                 );
-                if counts_at_finish {
-                    order(
-                        w,
-                        &[
-                            "execute-start",
-                            "range-counts-early-sent",
-                            "range-build-done",
-                        ],
-                    );
-                    assert!(!w.contains_key("range-counts-sent"), "{w:?}");
-                } else {
-                    order(
-                        w,
-                        &[
-                            "range-ready-sent",
-                            "range-counts-sent",
-                            "final-commits-done",
-                        ],
-                    );
-                    assert!(!w.contains_key("range-counts-early-sent"), "{w:?}");
-                }
-                if cuts {
-                    order(
-                        w,
-                        &["leaf-build-done", "leaf-artifacts-sent", "leaf-prove-start"],
-                    );
-                }
+                order(w, &["wait-assign", "assign-received", "wait-bind"]);
+                order(
+                    w,
+                    &[
+                        "execute-start",
+                        "range-counts-early-sent",
+                        "range-build-done",
+                    ],
+                );
+                assert!(!w.contains_key("range-counts-sent"), "{w:?}");
+                order(
+                    w,
+                    &["leaf-build-done", "leaf-artifacts-sent", "leaf-prove-start"],
+                );
                 order(
                     w,
                     &[
@@ -2069,34 +1711,18 @@ mod tests {
                     w,
                     &["assign-received", "leaf-assign-start", "leaf-plan-done"],
                 );
-                if drops {
-                    order(
-                        w,
-                        &[
-                            "leaf-prebuild-done",
-                            "leaf-prebuild-joined",
-                            "leaf-arena-done",
-                        ],
-                    );
-                    order(w, &["leaf-assign-checked", "leaf-arena-done"]);
-                } else {
-                    order(
-                        w,
-                        &[
-                            "leaf-prebuild-done",
-                            "leaf-assign-checked",
-                            "leaf-arena-done",
-                        ],
-                    );
-                }
+                order(
+                    w,
+                    &[
+                        "leaf-prebuild-done",
+                        "leaf-prebuild-joined",
+                        "leaf-arena-done",
+                    ],
+                );
+                order(w, &["leaf-assign-checked", "leaf-arena-done"]);
                 order(w, &["seal-checked", "leaf-assign-checked"]);
                 order(c, &["join-fill-done", "join-prove-start"]);
-                if cuts {
-                    order(c, &["leaf-artifacts-received-W0", "leaf-artifacts-ready"]);
-                    if !drops {
-                        order(c, &["leaf-received-W0", "join-fill-done"]);
-                    }
-                }
+                order(c, &["leaf-artifacts-received-W0", "leaf-artifacts-ready"]);
             }
         }
 

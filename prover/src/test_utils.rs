@@ -130,17 +130,7 @@ pub(crate) fn halted_register_commitment(
 
 /// Returns the raw ELF bytes for an assembly test program.
 pub fn asm_elf_bytes(name: &str) -> Vec<u8> {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir
-        .parent()
-        .expect("Failed to get workspace root from CARGO_MANIFEST_DIR");
-
-    let path = workspace_root
-        .join("executor")
-        .join("program_artifacts")
-        .join("asm")
-        .join(format!("{}.elf", name));
-
+    let path = asm_elf_path(name);
     std::fs::read(&path).unwrap_or_else(|_| {
         panic!(
             "Failed to read ELF: {} — the .elf artifacts are gitignored; run \
@@ -148,6 +138,19 @@ pub fn asm_elf_bytes(name: &str) -> Vec<u8> {
             path.display()
         )
     })
+}
+
+pub(crate) fn asm_elf_path(name: &str) -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir
+        .parent()
+        .expect("Failed to get workspace root from CARGO_MANIFEST_DIR");
+
+    workspace_root
+        .join("executor")
+        .join("program_artifacts")
+        .join("asm")
+        .join(format!("{name}.elf"))
 }
 
 /// Helper to run an ELF from the program_artifacts directory.

@@ -10044,7 +10044,6 @@ fn prove_streamed_on_host<'a>(
             let block = match pass {
                 cluster::Pass::Range(range)
                     if range.commits_streamed()
-                        && cluster::range::owner_groups()
                         && range
                             .worker
                             .is_none_or(|worker| worker.owner_card().is_some()) =>

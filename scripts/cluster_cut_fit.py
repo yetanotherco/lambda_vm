@@ -14,12 +14,9 @@ STAGES: files (or folders, read recursively) holding, for every attempt of a job
 processes' stage lines, in any order:
     ATTEMPT <attempt> job=<tag> block=<block> cut=<c> words=<w1,w2,...>
     CLUSTER STAGE <C|W0> <attempt> <stage> t=<seconds> unix_ms=<ms> [key=value ...]
-`words` names the stack words on in that attempt; the two that change a term are LAMBDA_VM_EXEC_AOT (on the
-coordinator) and LAMBDA_VM_CLUSTER_PREPARED_ON_OWN_CARD. Attempts are grouped by those two and one weights set is
-fitted for each group. Other header keys are read when present: `used=no` (a superseded pass) and `stalled=yes`
-attempts are left out; `published=<seconds>` is the measured PUBLISHED (else the coordinator's PUBLISHED mark).
-`--where KEY=REGEX` (repeatable) keeps only attempts whose header field matches, e.g. `--where job=cl33
---where 'arm=F1.*'`: fit one stack at a time.
+The fit uses the fixed cluster schedule. Header keys include `used=no` for superseded runs,
+`stalled=yes` for stalls and `published=<seconds>` for the measured PUBLISHED time. Use the
+repeatable `--where KEY=REGEX` filter to select comparable attempts from historical logs.
 
 An attempt that lacks a mark a stage needs is left out of that stage; each stage says how many it skipped.
 
@@ -54,7 +51,6 @@ import sys
 STAGE = re.compile(r"CLUSTER STAGE (\S+) ([0-9a-f]{32}) (\S+) t=([0-9.]+)")
 ATTEMPT = re.compile(r"^ATTEMPT ([0-9a-f]{32}) (.*)$")
 WINDOW = re.compile(r"CUT WINDOW \S+ (\d+) (.*)$")
-STACK_WORDS = ("LAMBDA_VM_EXEC_AOT", "LAMBDA_VM_CLUSTER_PREPARED_ON_OWN_CARD")
 FEATURES = ("window", "keccak", "keccak256", "ecrec", "ecsm", "memcpy", "sha256", "arith256", "field", "bn254")
 
 
@@ -211,11 +207,10 @@ def observations(attempts, blocks, args):
             left_out["no clock offset (missing frame marks)"] = left_out.get("no clock offset (missing frame marks)", 0) + 1
             continue
         w = {k: v + theta for k, v in w_marks.items()}
-        words = set(filter(None, head.get("words", "").split(",")))
         published = float(head["published"]) if head.get("published") else c_marks.get("PUBLISHED")
         rows.append({
             "attempt": attempt, "job": head.get("job", "?"), "block": block, "cut": int(head["cut"]),
-            "stack": tuple(word in words for word in STACK_WORDS), "c": c_marks, "w": w, "published": published,
+            "c": c_marks, "w": w, "published": published,
         })
     for why, count in sorted(left_out.items()):
         print(f"LEFT OUT {count} attempts: {why}")
@@ -223,7 +218,7 @@ def observations(attempts, blocks, args):
 
 
 def fit(obs, blocks, features):
-    """One weights set from observations of one stack; residual lines."""
+    """One weights set from the selected observations; residual lines."""
     report, weights = [], {}
 
     def regress(name, picks, coordinator_side, prefix=False, target=None):
@@ -422,50 +417,47 @@ def main():
     obs = observations(read_attempts(args.stages), blocks, args)
     if not obs:
         sys.exit("no attempt with a header, a known block and both machines' frames")
-    records = []
-    for stack in sorted({o["stack"] for o in obs}):
-        group = [o for o in obs if o["stack"] == stack]
-        jobs = sorted({o["job"] for o in group})
-        name = f"fit-{'-'.join(jobs)}-aot{int(stack[0])}-card{int(stack[1])}"[:64]
-        print(f"STACK translated={int(stack[0])} prepared-on-card={int(stack[1])}: {len(group)} attempts, jobs {jobs}")
-        weights, report = fit(group, blocks, features)
-        print("\n".join(report))
-        if weights is None:
+    jobs = sorted({o["job"] for o in obs})
+    name = f"fit-{'-'.join(jobs)}"[:64]
+    print(f"FIT {len(obs)} attempts, jobs {jobs}")
+    weights, report = fit(obs, blocks, features)
+    print("\n".join(report))
+    if weights is None:
+        sys.exit("too few observations to fit the selected attempts")
+    weights = {"id": name, **weights}
+    if weights["prefix"] > weights["coordinator_before"].get("window", 0):
+        print(f"  the fitted prefix ({weights['prefix']} us) exceeds the traced window: cut.rs refuses these weights")
+    print("CHECK (fitted on every block)")
+    print("\n".join(check(weights, obs, blocks, features)))
+    for block in sorted(set(blocks) - {o["block"] for o in obs}):
+        rows = blocks[block]
+        lowest = 16 if len(rows) > 32 else 1
+        model = {c: join_start(weights, rows, c, features) for c in range(lowest, len(rows))}
+        cut = min(model, key=lambda c: (model[c], c))
+        curve = "  ".join(f"{c}:{model[c]:.3f}" for c in sorted(model))
+        print(f"  block {block} (no selected attempt): model cut {cut} of {len(rows)} windows; join start a cut {curve}")
+    for held in sorted({o["block"] for o in obs}):
+        rest = [o for o in obs if o["block"] != held]
+        if not rest:
             continue
-        weights = {"id": name, "stack": {"coordinator_translated": stack[0], "prepared_on_card": stack[1]}, **weights}
-        if weights["prefix"] > weights["coordinator_before"].get("window", 0):
-            print(f"  the fitted prefix ({weights['prefix']} us) exceeds the traced window: cut.rs refuses these weights")
-        print("CHECK (fitted on every block)")
-        print("\n".join(check(weights, group, blocks, features)))
-        for block in sorted(set(blocks) - {o["block"] for o in group}):
-            rows = blocks[block]
-            lowest = 16 if len(rows) > 32 else 1
-            model = {c: join_start(weights, rows, c, features) for c in range(lowest, len(rows))}
-            cut = min(model, key=lambda c: (model[c], c))
-            curve = "  ".join(f"{c}:{model[c]:.3f}" for c in sorted(model))
-            print(f"  block {block} (no attempt of this stack): model cut {cut} of {len(rows)} windows; join start a cut {curve}")
-        for held in sorted({o["block"] for o in group}):
-            rest = [o for o in group if o["block"] != held]
-            if not rest:
-                continue
-            w_rest, _ = fit(rest, blocks, features)
-            if w_rest is None:
-                print(f"CHECK block {held} held out: too few observations without it")
-                continue
-            w_rest = {**weights, **w_rest}
-            print(f"CHECK block {held} held out of the fit")
-            print("\n".join(line for line in check(w_rest, [o for o in group if o["block"] == held], blocks, features)))
-        records.append({"jobs": jobs, "attempts": len(group), "features": features, "weights": weights})
-        print("RUST")
-        print(rust_literal(weights))
-        if args.out_weights:
-            path = args.out_weights if len(records) == 1 else f"{args.out_weights}.{len(records)}"
-            with open(path, "w") as f:
-                f.write(weights_text(weights))
-            print(f"weights written to {path}")
+        w_rest, _ = fit(rest, blocks, features)
+        if w_rest is None:
+            print(f"CHECK block {held} held out: too few observations without it")
+            continue
+        w_rest = {**weights, **w_rest}
+        print(f"CHECK block {held} held out of the fit")
+        print("\n".join(line for line in check(w_rest, [o for o in obs if o["block"] == held], blocks, features)))
+    record = {"jobs": jobs, "attempts": len(obs), "features": features, "weights": weights}
+    print("RUST")
+    print(rust_literal(weights))
+    if args.out_weights:
+        path = args.out_weights
+        with open(path, "w") as f:
+            f.write(weights_text(weights))
+        print(f"weights written to {path}")
     if args.out_json:
         with open(args.out_json, "w") as f:
-            json.dump(records, f, indent=1)
+            json.dump([record], f, indent=1)
 
 
 FORMS = ("worker_before", "coordinator_before", "worker_after", "coordinator_after")
@@ -474,8 +466,7 @@ SCALARS = ("prefix", "counts_flight", "globals", "coordinator_tail", "worker_tai
 
 def weights_text(w):
     """The file `cut-weights` names (cut.rs `Staged::from_text`)."""
-    lines = [f"id {w['id']}", f"stack.coordinator_translated {int(w['stack']['coordinator_translated'])}",
-             f"stack.prepared_on_card {int(w['stack']['prepared_on_card'])}"]
+    lines = [f"id {w['id']}"]
     for name in FORMS:
         for term in ("fixed",) + FEATURES:
             lines.append(f"{name}.{term} {w[name].get(term, 0)}")
@@ -490,8 +481,6 @@ def rust_literal(w):
     return (
         "Staged {\n"
         f"    id: \"{w['id']}\".into(),\n"
-        f"    stack: Stack {{ coordinator_translated: {str(w['stack']['coordinator_translated']).lower()}, "
-        f"prepared_on_card: {str(w['stack']['prepared_on_card']).lower()} }},\n"
         + "".join(f"    {name}: {f(w[name])},\n" for name in FORMS)
         + "".join(f"    {k}: {w[k]},\n" for k in SCALARS)
         + "}"

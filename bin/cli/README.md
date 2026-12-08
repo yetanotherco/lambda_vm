@@ -149,6 +149,17 @@ written to the environment. These include table parallelism, WHIR retention, the
 tree cache cap, execution scheduling, and the grind search. The `BLOCK POSTURE` lines
 on stderr show the resulting settings. The binary uses jemalloc's never-purge posture.
 
+#### Proving across machines
+
+Run `cli worker TOPOLOGY ID` on each worker and `cli prove PROGRAM.elf --topology TOPOLOGY`
+on the coordinator with the usual input and output options. To reuse local files,
+run the worker with `--input-dir DIR` and name each file with its lowercase BLAKE3
+digest in hex. Use a directory you control. The authenticated coordinator supplies
+lengths and digests and learns which files match. The coordinator streams each
+file the worker needs, and the worker checks its length and digest before proving.
+Use the same executable build on every machine and run on a private network or
+tunnel to keep inputs confidential.
+
 #### Running on a smaller machine
 
 `prove` sizes its host memory to a target: by default the smaller of the cgroup's memory limit and the

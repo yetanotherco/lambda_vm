@@ -717,35 +717,22 @@ test-prover-identities-cuda: compile-programs-asm
 	done < "$$scratch/tests"; \
 	exit "$$failed"
 
-# Cluster range ownership on one card: the stage-5A script (one process,
-# in-process and TCP workers, refusals, faults, a killed worker's fallback)
-# plus the range-levels, ECREC-in-two-ranges and repeated-process TCP tests.
-# Each list's run must report exactly its own count of passed tests. The
-# default and counts-at-finish empty-range cases each get a fresh process.
+# TCP range proofs, checked against the one-process reference, and refusals
+# on the fixed schedule. Run each in its own process.
 CLUSTER_TCP_TESTS := two_leaf_tcp_matches_one_process_reference \
 	four_leaf_tcp_matches_one_process_reference tcp_weakened_worker_returns_no_file \
 	a_failed_range_worker_falls_back_to_a_checked_reference \
 	the_range_reference_checks_its_file_before_returning_it \
 	ecrec_in_two_ranges_tcp_matches_one_process_reference \
-	early_artifacts_are_refused_when_early_join_is_off \
-	a_worker_leaf_above_the_shape_cap_never_reaches_the_join \
 	four_leaf_tcp_file_is_the_same_whatever_order_receipts_arrive_in \
 	every_worker_sends_its_receipts_with_assign_held_back \
-	assign_is_the_same_before_and_after_the_workers_counts \
 	a_range_with_no_window_takes_no_leaf_and_the_last_range_labels_its_groups_by_its_leaf \
 	four_leaves_with_one_empty_middle_range_label_by_their_leaves \
 	four_leaves_with_two_empty_middle_ranges_label_by_their_leaves \
 	a_halt_in_the_first_window_leaves_the_coordinator_the_only_leaf \
 	a_worker_with_finish_groups_and_no_streamed_group_labels_them_by_its_leaf \
 	a_worker_committing_under_another_label_falls_back_to_a_checked_reference \
-	a_sealed_plan_whose_derived_roots_disagree_with_its_groups_is_refused
-# The four opt-in overhead cuts, all on: the two-leaf byte identity, a real
-# refusal through the early join, and the early leaf-artifacts frame's faults
-# (each refused, then the checked fallback equals the one-process reference).
-CLUSTER_CUT_KNOBS := LAMBDA_VM_CLUSTER_PREPARED_ROOTS_BESIDE=1 LAMBDA_VM_CLUSTER_LEAF_AT_BIND=1 \
-	LAMBDA_VM_CLUSTER_EARLY_JOIN=1 LAMBDA_VM_CLUSTER_COMPACT_COUNTS=1
-CLUSTER_CUT_TESTS := two_leaf_tcp_matches_one_process_reference tcp_weakened_worker_returns_no_file \
-	four_leaf_tcp_matches_one_process_reference \
+	a_sealed_plan_whose_derived_roots_disagree_with_its_groups_is_refused \
 	early_join_refuses_duplicate_artifacts early_join_refuses_a_proof_before_its_artifacts \
 	early_join_refuses_artifacts_for_another_plan \
 	a_worker_that_sends_artifacts_and_no_proof_falls_back_to_a_checked_reference \
@@ -754,16 +741,22 @@ CLUSTER_CUT_TESTS := two_leaf_tcp_matches_one_process_reference tcp_weakened_wor
 	a_panicking_early_join_build_falls_back_to_a_checked_reference \
 	a_failing_early_join_build_falls_back_to_a_checked_reference \
 	a_panicking_join_build_beside_a_dead_worker_is_an_error_not_a_crash \
-	early_artifacts_above_the_shape_cap_never_reach_the_join
+	early_artifacts_above_the_shape_cap_never_reach_the_join \
+	a_leaf_piece_that_disagrees_with_its_proof_falls_back \
+	a_leaf_proof_that_disagrees_with_its_pieces_falls_back \
+	a_leaf_proof_read_after_the_join_fill_is_checked_before_any_point \
+	a_leaf_piece_altered_with_its_proof_read_late_is_refused_by_the_fill \
+	counts_at_finish_tcp_matches_one_process_reference_and_refuses_a_late_count \
+	chain_at_assign_reads_assign_beside_the_final_commits
 # Two ECREC tables from two ranges: the honest base, and a dropped, a
-# duplicated and a re-keyed call row refused by the bus balance (split and
-# word memory formats); a forged recovered key refused by the base's
+# duplicated and a re-keyed call row refused by the bus balance in the
+# word memory format; a forged recovered key refused by the base's
 # constraints and by its leaf, the same block's range levels verifying
 # untampered. A SHA-256 count one over in a range, which the coordinator's
 # agreement check passes, refused by the base's bus balance, by the join's
 # bus assert and at the public verifier.
 CLUSTER_ECREC_TESTS := two_ecrec_tables_from_two_ranges_verify \
-	an_ecrec_call_with_its_row_dropped_is_refused an_ecrec_row_in_both_tables_is_refused \
+	an_ecrec_call_with_its_row_dropped_is_refused \
 	a_wrong_key_in_the_second_ecrec_table_is_refused an_ecrec_w_row_in_both_tables_is_refused \
 	a_wrong_recovered_key_in_the_second_ecrec_table_is_refused \
 	test_ecrec_range_levels_at_the_ecrec_cuts_verify \
@@ -774,61 +767,13 @@ CLUSTER_REPEAT_RUNNER_TESTS := range_runs_match_local_reference \
 	a_refused_range_file_is_replaced_with_a_checked_local_proof \
 	a_refused_replacement_ends_in_an_error_with_the_refused_file_in_place \
 	verify_accepts_a_published_range_file_and_refuses_each_flipped_part
-# The runner's two attempts in one coordinator and one worker process with
-# the four cuts on: the host lane reused across attempts, and
-# publish-then-check, with a forced refusal replaced by a checked local proof.
-CLUSTER_CUT_RUNNER_TESTS := range_runs_match_local_reference \
-	a_refused_range_file_is_replaced_with_a_checked_local_proof
-# The leaves in pieces (the worker's and the coordinator's own), the leaf
-# checks beside the join's prove, on the cuts' knobs: the identities and the
-# piece/proof refusals; the two late-proof cases again with the checks after
-# the join's prove.
-CLUSTER_PIECES_KNOBS := $(CLUSTER_CUT_KNOBS) LAMBDA_VM_CLUSTER_LEAF_PIECES=1 \
-	LAMBDA_VM_CLUSTER_OWN_LEAF_PIECES=1
-CLUSTER_PIECES_TESTS := two_leaf_tcp_matches_one_process_reference \
-	four_leaf_tcp_matches_one_process_reference \
-	a_leaf_piece_that_disagrees_with_its_proof_falls_back \
-	a_leaf_proof_that_disagrees_with_its_pieces_falls_back \
-	a_leaf_proof_read_after_the_join_fill_is_checked_before_any_point \
-	a_leaf_piece_altered_with_its_proof_read_late_is_refused_by_the_fill
-CLUSTER_PIECES_LATE_TESTS := a_leaf_proof_read_after_the_join_fill_is_checked_before_any_point \
-	a_leaf_piece_altered_with_its_proof_read_late_is_refused_by_the_fill
-# A worker's counts sent at its finish, on the cuts' knobs: the identities,
-# and a count that moves after they went out refused by name.
-CLUSTER_COUNTS_AT_FINISH_TESTS := counts_at_finish_tcp_matches_one_process_reference_and_refuses_a_late_count \
-	two_leaf_tcp_matches_one_process_reference \
-	four_leaf_tcp_matches_one_process_reference
-# A small block proved by the coordinator alone (the tests turn the word on
-# themselves), a larger one and a fixed cut list split as before, a refused
-# count pass splits at once; two runner runs proved alone.
-CLUSTER_ALONE_TESTS := alone_proves_a_small_block_alone_and_the_worker_stands_down \
-	alone_splits_a_block_over_its_threshold_at_the_rules_cut \
-	alone_never_stands_down_a_fixed_cut_list
-# The newer opt-in words (the worker's leaf chain at Assign, the prepared
-# roots from Bind, the leaf proof first, the join's proofs after the fill): each alone on two leaves, then all of them with the cut and
-# pieces knobs and the counts at the finish on two and four leaves; the chain's
-# and the roots' own tests, and a worker error beside a chain waiting for
-# Bind's roots.
-CLUSTER_NEWER_WORDS := LAMBDA_VM_CLUSTER_CHAIN_AT_ASSIGN=1 LAMBDA_VM_CLUSTER_ROOTS_FROM_BIND=1 \
-	LAMBDA_VM_CLUSTER_LEAF_PROOF_FIRST=1 \
-	LAMBDA_VM_CLUSTER_JOIN_PROOFS_AFTER_FILL=1
-CLUSTER_NEWER_UNION_TESTS := two_leaf_tcp_matches_one_process_reference \
-	four_leaf_tcp_matches_one_process_reference
 # The automatic cut (`windows auto`) and the staged one (`windows staged`).
 CLUSTER_AUTO_TESTS := auto_cut_tcp_matches_one_process_reference_at_the_rules_cut \
 	auto_cut_a_worker_that_states_another_cut_falls_back \
 	auto_cut_worker_owns_window_0_before_the_pass_has_a_bound \
-	staged_cut_tcp_matches_one_process_reference_and_refuses_another_stack \
+	staged_cut_tcp_matches_one_process_reference \
 	a_one_window_block_proves_under_a_placed_cut_on_two_and_three_machines
-# The empty-range and no-streamed-group identities with the counts at the finish.
-CLUSTER_COUNTS_EMPTY_TESTS := four_leaves_with_one_empty_middle_range_label_by_their_leaves \
-	four_leaves_with_two_empty_middle_ranges_label_by_their_leaves \
-	a_worker_with_finish_groups_and_no_streamed_group_labels_them_by_its_leaf \
-	a_range_with_no_window_takes_no_leaf_and_the_last_range_labels_its_groups_by_its_leaf
-# The word memory format's call tables (SHA-256, 256-bit and field calls) on
-# both sides of the cut and on either side alone, with the counts at the finish
-# off and on, and on three machines; a SHA-256 count that disagrees with its
-# range's call tables, and one over that only the join refuses.
+# Call tables on both sides of the cut, on either side alone and on three machines.
 CLUSTER_CALL_TESTS := calls_on_both_sides_of_the_cut_match_the_reference \
 	calls_in_the_workers_range_alone_match_the_reference \
 	calls_in_the_coordinators_range_alone_match_the_reference \
@@ -841,6 +786,13 @@ CLUSTER_PROCESS_POOL_GIB := 8
 # The unchecked cluster file's two examples: the checked promotion compiles,
 # a conversion does not. CI's nextest shards run no doctests, so this tier does.
 CLUSTER_DOC_TESTS := lfm::cluster_levels::UncheckedClusterFile
+CLUSTER_INPROC_TEST := lfm::levels_tests::cluster_stage2_test_commit_4
+CLUSTER_INPUT_TESTS := $(addprefix block_whir::cluster::tcp::input_tests::, \
+	cluster_workers_request_only_files_without_a_local_digest_hit \
+	cluster_input_lookup_checks_the_opened_file \
+	cluster_worker_reports_start_refusals_before_input \
+	a_local_hit_waits_for_the_other_workers_before_starting_commit \
+	coordinator_error_closes_peers_before_joining_range_readers)
 test-cluster-cuda-smoke: compile-programs-asm
 	LAMBDA_VM_CARDS=0 LAMBDA_VM_DETERMINISTIC_GRIND=1 LAMBDA_VM_FIXED_TRACE_HASH=1 \
 	    $(GPU_TEST_TIMEOUT) cargo nextest run --release -p lambda-vm-prover --lib --features cuda,test-security \
@@ -849,9 +801,7 @@ test-cluster-cuda-smoke: compile-programs-asm
 
 test-cluster-cuda: compile-programs-asm
 	@set -eu; \
-	unset LAMBDA_VM_CLUSTER LAMBDA_VM_CLUSTER_WINDOWS LAMBDA_VM_CLUSTER_EARLY_BIND \
-	    LAMBDA_VM_CLUSTER_PREPARED_ROOTS_BESIDE LAMBDA_VM_CLUSTER_LEAF_AT_BIND \
-	    LAMBDA_VM_CLUSTER_EARLY_JOIN LAMBDA_VM_CLUSTER_COMPACT_COUNTS; \
+	unset LAMBDA_VM_CLUSTER LAMBDA_VM_CLUSTER_WINDOWS; \
 	export LAMBDA_VM_DETERMINISTIC_GRIND=1 LAMBDA_VM_FIXED_TRACE_HASH=1; \
 	logs=$$(mktemp -d) || exit 1; trap 'find "$$logs" -mindepth 1 -delete; rmdir "$$logs"' EXIT; \
 	output="$$logs/output"; summary="$$logs/summary"; \
@@ -879,20 +829,6 @@ test-cluster-cuda: compile-programs-asm
 	for test in $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_TCP_TESTS)); do \
 	    run_tests default "$$binary" -- "$$test"; \
 	done; \
-	run_tests cuts "$$binary" $(CLUSTER_CUT_KNOBS) -- \
-	    $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_CUT_TESTS)); \
-	run_tests pieces-beside "$$binary" $(CLUSTER_PIECES_KNOBS) LAMBDA_VM_CLUSTER_LEAF_CHECKS_BESIDE_JOIN=1 -- \
-	    $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_PIECES_TESTS)); \
-	run_tests pieces-late "$$binary" $(CLUSTER_PIECES_KNOBS) -- \
-	    $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_PIECES_LATE_TESTS)); \
-	run_tests counts-at-finish "$$binary" $(CLUSTER_CUT_KNOBS) LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH=1 -- \
-	    $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_COUNTS_AT_FINISH_TESTS)); \
-	run_tests alone "$$binary" -- \
-	    $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_ALONE_TESTS)); \
-	run_tests alone-refused-pass "$$binary" LV_CUT_PASS_REFUSES=1 -- \
-	    lfm::cluster_levels::tests::tcp::alone_with_a_refused_pass_splits_at_once; \
-	run_tests alone-runner "$$binary" LAMBDA_VM_CLUSTER_ALONE=1 -- \
-	    cluster_runner::tests::tcp::alone_runs_match_the_one_range_reference; \
 	run_tests ecrec "$$binary" -- \
 	    $(addprefix lfm::cluster_levels::tests::,$(CLUSTER_ECREC_TESTS)); \
 	export LAMBDA_VM_CARDS=0; \
@@ -900,61 +836,44 @@ test-cluster-cuda: compile-programs-asm
 	    $(addprefix block_whir::cluster::tcp::repeat_tests::,$(CLUSTER_REPEAT_WORKER_TESTS)); \
 	run_tests repeat-runner "$$binary" -- \
 	    $(addprefix cluster_runner::tests::tcp::,$(CLUSTER_REPEAT_RUNNER_TESTS)); \
-	run_tests cuts-runner "$$binary" $(CLUSTER_CUT_KNOBS) -- \
-	    $(addprefix cluster_runner::tests::tcp::,$(CLUSTER_CUT_RUNNER_TESTS)); \
-	for word in $(CLUSTER_NEWER_WORDS); do \
-	    run_tests "$$word" "$$binary" "$$word" -- \
-	        lfm::cluster_levels::tests::tcp::two_leaf_tcp_matches_one_process_reference; \
-	done; \
-	run_tests newer-union "$$binary" $(CLUSTER_PIECES_KNOBS) $(CLUSTER_NEWER_WORDS) LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH=1 -- \
-	    $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_NEWER_UNION_TESTS)); \
-	run_tests chain-at-assign "$$binary" LAMBDA_VM_CLUSTER_CHAIN_AT_ASSIGN=1 LAMBDA_VM_CLUSTER_ASSIGN_AT_RANGE_READY=1 -- \
-	    lfm::cluster_levels::tests::tcp::chain_at_assign_reads_assign_beside_the_final_commits; \
-	run_tests roots-from-bind "$$binary" LAMBDA_VM_CLUSTER_ROOTS_FROM_BIND=1 -- \
-	    lfm::cluster_levels::tests::tcp::roots_from_bind_tcp_matches_one_process_reference_and_refuses_a_wrong_root; \
-	run_tests late-count "$$binary" LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH=1 LAMBDA_VM_CLUSTER_CHAIN_AT_ASSIGN=1 LAMBDA_VM_CLUSTER_ROOTS_FROM_BIND=1 LAMBDA_VM_CLUSTER_ASSIGN_AT_RANGE_READY=1 -- \
-	    lfm::cluster_levels::tests::tcp::a_late_count_beside_a_chain_waiting_for_binds_roots_fails_at_once; \
 	run_tests auto "$$binary" -- \
 	    $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_AUTO_TESTS)); \
 	run_tests auto-refused-pass "$$binary" LV_CUT_PASS_REFUSES=1 -- \
 	    lfm::cluster_levels::tests::tcp::auto_cut_falls_back_to_the_even_cut_when_the_pass_refuses; \
-	for test in $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_COUNTS_EMPTY_TESTS)); do \
-	    run_tests counts-at-finish-empty "$$binary" $(CLUSTER_CUT_KNOBS) LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH=1 -- "$$test"; \
-	done; \
 	run_tests calls "$$binary" -- \
 	    $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_CALL_TESTS)) lfm::cluster_levels::tests::tcp::a_sha256_count_without_its_call_tables_or_the_reverse_is_refused \
 	    lfm::cluster_levels::tests::tcp::a_sha256_count_one_over_with_its_call_tables_fails_at_the_join; \
-	run_tests counts-at-finish-calls "$$binary" LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH=1 -- \
-	    $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_CALL_TESTS)); \
+	run_tests inputs "$$binary" -- $(CLUSTER_INPUT_TESTS); \
+	run_tests inproc "$$binary" LAMBDA_VM_CLUSTER=inproc:4 -- $(CLUSTER_INPROC_TEST); \
 	echo "CLUSTER CUDA SUMMARY"; \
 	cat "$$summary"; \
 	printf "CLUSTER CUDA TOTAL PASS=%s FAIL=0\n" "$$(wc -l < "$$summary")"
 
-# The cluster runner's stage-order tests run on a host build only (a cuda build
-# compiles them out): the five stage orders, words off and on. The host
-# library runner also has the worker's test-only leaf fault hook.
-CLUSTER_STAGE_ORDER_TESTS := both_range_roles_log_their_stages_in_order \
-	both_range_roles_log_their_stages_in_order_with_every_cut \
-	both_range_roles_log_their_stages_in_order_with_the_tail_words \
-	both_range_roles_log_their_stages_in_order_with_the_counts_after_assign \
-	both_range_roles_log_their_stages_with_early_proof_and_publication
+# The host runner checks stage ordering, a deferred leaf refusal, the
+# two- and four-leaf TCP byte comparisons, and in-process cluster proving.
+CLUSTER_HOST_TESTS := $(CLUSTER_INPUT_TESTS) \
+	cluster_runner::tests::tcp::both_range_roles_log_their_stages_in_order \
+	cluster_runner::tests::tcp::an_altered_deferred_leaf_never_publishes \
+	lfm::cluster_levels::tests::tcp::two_leaf_tcp_matches_one_process_reference \
+	lfm::cluster_levels::tests::tcp::four_leaf_tcp_matches_one_process_reference
 test-cluster-host: compile-programs-asm
 	@set -eu; \
+	unset LAMBDA_VM_CLUSTER LAMBDA_VM_CLUSTER_WINDOWS; \
 	export LAMBDA_VM_DETERMINISTIC_GRIND=1 LAMBDA_VM_FIXED_TRACE_HASH=1; \
 	mkdir -p target; output=target/test-cluster-host.log; \
 	cargo test --release -p lambda-vm-prover --lib --features test-security,test-faults --no-run \
 	    > "$$output" 2>&1 || { cat "$$output"; exit 1; }; \
 	runner=$$(sed -n 's|.*Executable unittests src/lib.rs (\(.*\))$$|\1|p' "$$output"); \
 	test -x "$$runner" || { cat "$$output"; exit 1; }; \
-	"$$runner" --ignored --exact --test-threads=1 $(addprefix cluster_runner::tests::tcp::,$(CLUSTER_STAGE_ORDER_TESTS)) \
+	for test in $(CLUSTER_HOST_TESTS); do \
+	    "$$runner" --ignored --exact --test-threads=1 "$$test" \
+	        > "$$output" 2>&1 || { cat "$$output"; exit 1; }; \
+	    cat "$$output"; \
+	    grep -Fq 'test result: ok. 1 passed;' "$$output"; \
+	done; \
+	LAMBDA_VM_CLUSTER=inproc:4 "$$runner" --ignored --exact --test-threads=1 $(CLUSTER_INPROC_TEST) \
 	    > "$$output" 2>&1 || { cat "$$output"; exit 1; }; \
 	cat "$$output"; \
-	grep -Fq 'test result: ok. $(words $(CLUSTER_STAGE_ORDER_TESTS)) passed;' "$$output"; \
-	env LAMBDA_VM_CLUSTER_EARLY_JOIN=1 LAMBDA_VM_CLUSTER_LEAF_PIECES=1 LAMBDA_VM_CLUSTER_JOIN_PROOFS_AFTER_FILL=1 \
-	    "$$runner" --ignored --exact --test-threads=1 \
-	    cluster_runner::tests::tcp::an_altered_deferred_leaf_never_publishes \
-	    >> "$$output" 2>&1 || { cat "$$output"; exit 1; }; \
-	tail -n 5 "$$output"; \
 	grep -Fq 'test result: ok. 1 passed;' "$$output"
 
 # The production-posture tests (`.config/production-posture-tests.txt`, one
