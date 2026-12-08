@@ -8,6 +8,8 @@ use super::*;
 /// once the statement's checks pass. The host verifier and the recursion's tree
 /// plan both start from it, so they check one statement the same way.
 pub(crate) struct BlockFrame {
+    pub(crate) tag: Vec<u8>,
+    pub(crate) decoded: std::sync::Arc<crate::tables::decode::Decoded>,
     pub(crate) page_configs: Vec<crate::tables::page::PageConfig>,
     /// The page tables cut from [`Self::page_configs`] under the format's page
     /// runs ([`block_page_tables`]), in AIR order.
@@ -145,13 +147,14 @@ pub(crate) fn block_frame_laps(
     check_chunked_heights(statement.table_counts, statement.table_num_vars)?;
 
     let cpu_heights = block_cpu_heights(statement.table_counts, statement.table_num_vars)?;
+    let tag = block_format_tag(format);
     let inputs = BlockAirInputs::new(
         proof_options,
         &program,
         cpu_heights,
         statement.public_output,
     )?
-    .decoded(&program, elf_bytes, &block_format_tag(format))?;
+    .decoded(&program, elf_bytes, &tag)?;
     // The page tables are built straight from the list.
     let mut airs = block_airs(
         &program,
@@ -272,6 +275,8 @@ pub(crate) fn block_frame_laps(
     }
     lap("stacks");
     Ok(BlockFrame {
+        tag,
+        decoded: inputs.decoded.expect("the verifier decoded the ELF"),
         page_configs,
         page_tables,
         airs,
