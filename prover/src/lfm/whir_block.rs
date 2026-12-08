@@ -649,6 +649,9 @@ impl WhirBlockPlan {
             return Err("the supplied prepared roots are for other groups".to_string());
         }
         let mut prepared = Vec::with_capacity(stacks.len());
+        // A report only (`verify --time`): the stacks whose roots the process
+        // kept ([`KeptRoots`]).
+        let mut kept = 0usize;
         for (index, stack) in stacks.into_iter().enumerate() {
             let group = stack.group;
             let start = groups[..group].iter().map(Vec::len).sum::<usize>();
@@ -671,8 +674,12 @@ impl WhirBlockPlan {
                 .map_err(|e| format!("prepared group {group}: {e:?}"))?;
             let roots = match prepared_roots {
                 Some(roots) => roots[index].1.clone(),
-                None => commit_prepared(stack, config)
-                    .map_err(|e| format!("prepared group {group}: {e:?}"))?,
+                None => {
+                    let (roots, was_kept) = commit_prepared(stack, config)
+                        .map_err(|e| format!("prepared group {group}: {e:?}"))?;
+                    kept += usize::from(was_kept);
+                    roots
+                }
             };
             let trees = multilinear::stacked_eval::round0_trees(layout.num_polys(), config).len();
             if roots.len() != trees {
@@ -691,6 +698,12 @@ impl WhirBlockPlan {
                 domain,
             });
         }
+        super::verify_stamps::census(|| {
+            format!(
+                "plan prepared stacks: {} ({kept} roots kept by the process)",
+                prepared.len()
+            )
+        });
         lap(2);
 
         // Each group's cost in socket rows: its tables' legs, its opening, its
@@ -3774,14 +3787,147 @@ impl<'a> From<Option<&'a [(usize, Vec<Commitment>)]>> for PreparedRootsFrom<'a> 
     }
 }
 
-/// A prepared stack's roots, committed under the base's hash.
+/// A prepared stack's roots, committed under the base's hash: the
+/// verifier's own, derived on the host (the prover supplies its own). A
+/// resident verifier derives the same stacks proof after proof (the ELF's
+/// DECODE and dense pages), so the process keeps the last few
+/// ([`KeptRoots`]) and takes a kept one only for a stack identical in
+/// everything the commitment reads.
+/// Returns the roots and whether they were kept ones.
 fn commit_prepared(
     stack: crate::block_whir::GroupStack,
     config: &multilinear::whir_chain::ChainConfig,
-) -> Result<Vec<Commitment>, crate::Error> {
-    // The verifier derives these roots on the host. The prover supplies its own.
-    Ok(crate::block_whir::commit_group_on_host(stack, config)?.roots)
+) -> Result<(Vec<Commitment>, bool), crate::Error> {
+    let keep = keep_roots();
+    let shapes = stack.shapes();
+    if keep && let Some(roots) = KeptRoots::find(config, &shapes, &stack.columns) {
+        return Ok((roots, true));
+    }
+    let prepared = crate::block_whir::commit_group_on_host(stack, config)?;
+    if keep {
+        KeptRoots::keep(*config, shapes, prepared.columns, prepared.roots.clone());
+    }
+    Ok((prepared.roots, false))
 }
+
+/// One prepared stack's roots kept for the process, with everything its host
+/// commitment reads ([`crate::block_whir::GroupStack::commit`]): the chain
+/// config, the stack's shapes (its layout's input) and every column's
+/// values. A lookup compares all three in full (no digest), so a kept root
+/// is returned only for the same commitment; nothing is read from a proof
+/// and nothing persists past the process.
+struct KeptRoots {
+    config: multilinear::whir_chain::ChainConfig,
+    shapes: Vec<(usize, usize)>,
+    columns: Vec<multilinear::mle::Mle<GoldilocksField>>,
+    roots: Vec<Commitment>,
+}
+
+/// The stacks a process keeps at most, and their columns' bytes at most
+/// (the DECODE stack is about 80 MB on the ethrex guest), the oldest dropped
+/// first.
+const KEPT_STACKS: usize = 32;
+const KEPT_BYTES: usize = 1 << 30;
+
+static KEPT_ROOTS: std::sync::Mutex<Vec<KeptRoots>> = std::sync::Mutex::new(Vec::new());
+
+impl KeptRoots {
+    fn find(
+        config: &multilinear::whir_chain::ChainConfig,
+        shapes: &[(usize, usize)],
+        columns: &[multilinear::mle::Mle<GoldilocksField>],
+    ) -> Option<Vec<Commitment>> {
+        let kept = KEPT_ROOTS.lock().ok()?;
+        kept.iter()
+            .find(|k| k.config == *config && k.shapes == shapes && k.columns == columns)
+            .map(|k| k.roots.clone())
+    }
+
+    fn keep(
+        config: multilinear::whir_chain::ChainConfig,
+        shapes: Vec<(usize, usize)>,
+        columns: Vec<multilinear::mle::Mle<GoldilocksField>>,
+        roots: Vec<Commitment>,
+    ) {
+        let bytes = |columns: &[multilinear::mle::Mle<GoldilocksField>]| -> usize {
+            columns.iter().map(|c| c.evals().len() * 8).sum()
+        };
+        if let Ok(mut kept) = KEPT_ROOTS.lock() {
+            let mut held = bytes(&columns) + kept.iter().map(|k| bytes(&k.columns)).sum::<usize>();
+            while !kept.is_empty() && (kept.len() >= KEPT_STACKS || held > KEPT_BYTES) {
+                held -= bytes(&kept.remove(0).columns);
+            }
+            kept.push(KeptRoots {
+                config,
+                shapes,
+                columns,
+                roots,
+            });
+        }
+    }
+}
+
+/// Whether the process keeps prepared roots ([`KeptRoots`]): always, but
+/// under the tests only on a thread that asks
+/// ([`KEEP_ROOTS_FOR_TEST`]), so no test's commitment comes from another
+/// test's.
+fn keep_roots() -> bool {
+    #[cfg(test)]
+    {
+        KEEP_ROOTS_FOR_TEST.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: on this thread the process's prepared roots are kept and
+    /// taken ([`keep_roots`]).
+    pub(crate) static KEEP_ROOTS_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Tests only: the stacks the process keeps now; with `edit`, the oldest
+/// kept stack's first root replaced (a stale root, to show a hit is taken)
+/// or its first column's first value moved (to show a miss is committed
+/// afresh).
+#[cfg(test)]
+pub(crate) fn kept_roots_for_test(edit: Option<KeptEdit>) -> usize {
+    let mut kept = KEPT_ROOTS.lock().expect("the kept roots");
+    if let Some(first) = kept.first_mut() {
+        match edit {
+            Some(KeptEdit::StaleRoot(root)) => {
+                if let Some(r) = first.roots.first_mut() {
+                    *r = root;
+                }
+            }
+            Some(KeptEdit::MoveValue) => {
+                if let Some(column) = first.columns.first_mut() {
+                    let mut cells = column.evals().to_vec();
+                    cells[0] += FE::one();
+                    *column =
+                        multilinear::mle::Mle::new(cells).expect("a column of the same length");
+                }
+            }
+            None => {}
+        }
+    }
+    kept.len()
+}
+
+/// Tests only: an edit of the oldest kept stack ([`kept_roots_for_test`]).
+#[cfg(test)]
+pub(crate) enum KeptEdit {
+    StaleRoot(Commitment),
+    MoveValue,
+}
+
+/// Tests only: the stacks a process keeps at most ([`KEPT_STACKS`]).
+#[cfg(test)]
+pub(crate) const KEPT_STACKS_FOR_TEST: usize = KEPT_STACKS;
 
 #[cfg(test)]
 #[path = "whir_block_words_tests.rs"]

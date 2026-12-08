@@ -2123,6 +2123,51 @@ pub(crate) fn default_level_1_fixture_statement() -> (&'static [u8], OwnedBlockS
     (elf, mix_statement(elf, &opts, &format, &mix, 2, 1))
 }
 
+/// ★ The process's kept prepared roots (`whir_block::KeptRoots`) are taken
+/// only for a stack identical in everything its commitment reads. With
+/// keeping on: the first derivation keeps the plan's stacks and gets the
+/// roots a fresh commit gets; a second takes them (nothing new kept); a kept
+/// root made stale is taken (the lookup is load-bearing); with one value of
+/// that kept stack's columns moved, the stack misses and is committed afresh.
+#[test]
+fn kept_prepared_roots_are_taken_only_for_the_same_stack() {
+    use super::{KEEP_ROOTS_FOR_TEST, KEPT_STACKS_FOR_TEST, KeptEdit, kept_roots_for_test};
+    let roots = |plan: &super::WhirBlockPlan| -> Vec<Vec<super::Commitment>> {
+        plan.prepared.iter().map(|p| p.roots.clone()).collect()
+    };
+    let fresh = roots(&default_level_1_fixture_plan());
+    assert!(
+        !fresh.is_empty() && fresh.len() <= KEPT_STACKS_FOR_TEST,
+        "{} prepared stacks",
+        fresh.len()
+    );
+    KEEP_ROOTS_FOR_TEST.with(|c| c.set(true));
+    let kept_before = kept_roots_for_test(None);
+    assert_eq!(kept_before, 0, "no other test keeps roots");
+    assert_eq!(
+        roots(&default_level_1_fixture_plan()),
+        fresh,
+        "kept on, the first derivation"
+    );
+    let kept = kept_roots_for_test(None);
+    assert_eq!(kept, fresh.len(), "each stack kept once");
+    assert_eq!(
+        roots(&default_level_1_fixture_plan()),
+        fresh,
+        "the second takes them"
+    );
+    assert_eq!(kept_roots_for_test(None), kept, "a hit keeps nothing new");
+    let stale = [7u8; 32];
+    kept_roots_for_test(Some(KeptEdit::StaleRoot(stale)));
+    let taken = roots(&default_level_1_fixture_plan());
+    assert_eq!(taken[0][0], stale, "a hit is the kept root");
+    assert_ne!(taken, fresh);
+    kept_roots_for_test(Some(KeptEdit::MoveValue));
+    let missed = roots(&default_level_1_fixture_plan());
+    KEEP_ROOTS_FOR_TEST.with(|c| c.set(false));
+    assert_eq!(missed, fresh, "a stack one value apart is committed afresh");
+}
+
 /// `verify --time`'s census of level 1: the emitter marks its front and
 /// each group, in order, inside the program, and the census reports every
 /// part.
