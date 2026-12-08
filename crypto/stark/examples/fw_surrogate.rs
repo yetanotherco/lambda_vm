@@ -296,6 +296,16 @@ fn stats(label: &str, mut v: Vec<f64>) {
     );
 }
 
+/// The block's sponge, seeded with `FW_SEED` (a block number) so each
+/// block's surrogate proof is an independent draw.
+fn sponge() -> multilinear::whir_hash::WhirSponge {
+    use crypto::fiat_shamir::is_transcript::IsTranscript;
+    let mut t = multilinear::whir_hash::whir_sponge();
+    let seed = std::env::var("FW_SEED").unwrap_or_default();
+    t.append_bytes(format!("pocC-final-wrap/{seed}").as_bytes());
+    t
+}
+
 fn rss() -> String {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     status
@@ -351,7 +361,7 @@ fn verify_only(lb: usize, scale: usize, reps: usize, path: &str) {
     for i in 0..reps + 1 {
         let t = Instant::now();
         let d: Decoded = bincode::deserialize(&bytes).unwrap();
-        let mut transcript = multilinear::whir_hash::whir_sponge();
+        let mut transcript = sponge();
         multilinear_block::block_verify_with::<Fp, Ext, _>(
             &d.0,
             &d.3,
@@ -434,7 +444,7 @@ fn main() {
     .expect("phase A");
     println!("PROVE commit {:.2} s", t.elapsed().as_secs_f64());
     let t = Instant::now();
-    let mut transcript = multilinear::whir_hash::whir_sponge();
+    let mut transcript = sponge();
     let proved = multilinear_block::block_prove_on_forks::<Fp, Ext, _>(
         committed,
         &cfg,
@@ -481,7 +491,7 @@ fn main() {
         .map(|l| Domain::new(l.n_stack() + cfg.log_blowup).unwrap())
         .collect();
     let verify = || {
-        let mut transcript = multilinear::whir_hash::whir_sponge();
+        let mut transcript = sponge();
         multilinear_block::block_verify_with::<Fp, Ext, _>(
             &proved.0,
             &proved.4,
@@ -518,7 +528,7 @@ fn main() {
     {
         let mut ood = proved.4.clone();
         ood[0] += FieldElement::<Ext>::one();
-        let mut transcript = multilinear::whir_hash::whir_sponge();
+        let mut transcript = sponge();
         let bad = multilinear_block::block_verify_with::<Fp, Ext, _>(
             &proved.0,
             &ood,
