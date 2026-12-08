@@ -1145,6 +1145,7 @@ impl WhirBlockPlan {
     /// [`Self::emit_closed_block_parts`] for the program `of` names: the
     /// closed block program, or range leaf `k`'s
     /// ([`Self::leaf_program`], the same stream).
+    #[cfg(test)]
     pub(crate) fn emit_parts(
         &self,
         of: PartsOf,
@@ -1173,6 +1174,102 @@ impl WhirBlockPlan {
             None,
         );
         part(b, ClosedPart::Tail)
+    }
+
+    /// The program `of`'s front alone, sealed: the piece the one builder of
+    /// [`Self::emit_parts`] seals first, and the arena words it hints.
+    pub(crate) fn emit_front_alone(
+        &self,
+        of: PartsOf,
+    ) -> Result<(super::pieces::SealedPiece, u32), String> {
+        self.parts_of(of)?;
+        let mut b = self.leaf_builder();
+        let mut at = 0u32;
+        emit_leaf_front(&mut b, self, &mut at)?;
+        Ok((b.seal(), at))
+    }
+
+    /// ★ One later part of the program `of` (a group, or the tail over the
+    /// groups' bus fractions) emitted on a builder of its own, as
+    /// [`Self::emit_parts`] emits it on its one builder: the front made and
+    /// set aside, the builder moved to the part's first address `first`, its
+    /// cap tables before `cap_tables` and the constants each earlier part
+    /// made `consts` ([`super::pieces::const_seats`],
+    /// [`super::builder::LfmBuilder::resume_at`]), its hints from `at`. The
+    /// emitters carry nothing from one part to the next but those (the count
+    /// pass's own rule, [`Self::count_parts`]). With `folder`, the part is
+    /// folded as it is emitted ([`super::builder::LfmBuilder::fold_from_here`])
+    /// and its sealed piece holds no instruction. The builder's own opening
+    /// part must be `reference`, the one the join checks
+    /// ([`Self::emit_front_alone`]): the same addresses, instructions and
+    /// reads. Returns the sealed part, the folder, a group's bus fractions,
+    /// and the addresses and arena lengths at its end.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_part_alone(
+        &self,
+        of: PartsOf,
+        part: PartAlone<'_>,
+        reference: &super::pieces::SealedPiece,
+        first: u64,
+        cap_tables: u64,
+        consts: &[([u64; 4], u64)],
+        mut at: u32,
+        folder: Option<super::builder::BuilderFolder>,
+    ) -> Result<PartAloneOut, String> {
+        let (_, carrier, closed) = self.parts_of(of)?;
+        let mut b = self.leaf_builder();
+        let mut front_at = 0u32;
+        let front = emit_leaf_front(&mut b, self, &mut front_at)?;
+        let copy = b.seal();
+        if (copy.first_addr, copy.end_addr) != (reference.first_addr, reference.end_addr)
+            || copy.instrs != reference.instrs
+            || copy.reads != reference.reads
+            || copy.outside != reference.outside
+        {
+            return Err(
+                "not admissible (level 1 in pieces): a part's opening part is not the one the \
+                 join checks"
+                    .into(),
+            );
+        }
+        drop(copy);
+        b.resume_at(first, cap_tables, consts)?;
+        let folding = folder.is_some();
+        if let Some(folder) = folder {
+            b.fold_from_here(folder)?;
+        }
+        let outputs = match part {
+            PartAlone::Group(g) => {
+                emit_leaf_group(&mut b, self, &front, g, LeafChecks::ALL, &mut at)?
+            }
+            PartAlone::Tail(outputs) => {
+                emit_leaf_tail(
+                    &mut b,
+                    self,
+                    &front,
+                    outputs,
+                    carrier,
+                    closed,
+                    LeafChecks::ALL,
+                    at,
+                    None,
+                );
+                Vec::new()
+            }
+        };
+        let (folder, piece) = if folding {
+            let (folder, piece) = b.finish_folding().ok_or("the part's folder")?;
+            (Some(folder), piece)
+        } else {
+            (None, b.seal())
+        };
+        Ok(PartAloneOut {
+            piece,
+            folder,
+            outputs,
+            num_addrs: b.next_addr(),
+            arena_lens: b.arena_schema().lens.clone(),
+        })
     }
 
     /// The groups of the program `of` names, in emission order, and its
@@ -3091,12 +3188,13 @@ pub(crate) fn held_part_count(
         let (c, n) = super::compiler::chip_rows_of(instr);
         count.rows[c] += n;
         match instr {
-            super::instr::Instr::Const { value, .. } => {
+            super::instr::Instr::Const { out, value, .. } => {
                 count.consts.push(core::array::from_fn(|i| {
                     <GoldilocksField as math::field::traits::IsPrimeField>::canonical(
                         value[i].value(),
                     )
-                }))
+                }));
+                count.const_at.push(out.0 - from_addr);
             }
             super::instr::Instr::Select { out_l, out_r, .. }
                 if unread(*out_l) != unread(*out_r) =>
@@ -3117,7 +3215,7 @@ pub(crate) fn held_part_count(
 
 /// The instructions a count-pass builder holds at most before it counts and
 /// drops them ([`WhirBlockPlan::count_closed_block_parts`]).
-const COUNT_CHUNK: usize = 1 << 16;
+const COUNT_CHUNK: usize = 1 << 13;
 
 /// The program a pass over a plan's parts covers
 /// ([`WhirBlockPlan::parts_of`]): the closed block program, one leaf over
@@ -3128,7 +3226,26 @@ pub(crate) enum PartsOf {
     Leaf(usize),
 }
 
+/// A later part of a program emitted alone ([`WhirBlockPlan::emit_part_alone`]).
+#[derive(Clone, Copy)]
+pub(crate) enum PartAlone<'a> {
+    Group(usize),
+    Tail(&'a [(Ext, Ext)]),
+}
+
+/// What [`WhirBlockPlan::emit_part_alone`] returns: the sealed part (no
+/// instruction when folded), its folder, a group's bus fractions, and the
+/// addresses and arena lengths at its end.
+pub(crate) struct PartAloneOut {
+    pub(crate) piece: super::pieces::SealedPiece,
+    pub(crate) folder: Option<super::builder::BuilderFolder>,
+    pub(crate) outputs: Vec<(Ext, Ext)>,
+    pub(crate) num_addrs: u64,
+    pub(crate) arena_lens: Vec<u32>,
+}
+
 /// A part of the closed block program ([`WhirBlockPlan::emit_closed_block_parts`]).
+#[cfg(test)]
 pub(crate) enum ClosedPart<'a> {
     /// The front: every group's roots and answers, the statement, `z, α, β`.
     Front,

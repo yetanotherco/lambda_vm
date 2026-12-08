@@ -196,6 +196,29 @@ impl LfmColumnGroups {
         }
     }
 
+    /// The groups, owned, in their declared order ([`Self::from_array`]'s
+    /// inverse).
+    #[cfg(feature = "parallel")]
+    pub(crate) fn into_array_owned(self) -> [ColumnGroup; NUM_CHIPS] {
+        let Self {
+            const_,
+            balu,
+            xalu,
+            select,
+            bitdec,
+            lanes,
+            hint,
+            public,
+            b3l,
+            mux,
+            cap,
+            cap_read,
+        } = self;
+        [
+            const_, balu, xalu, select, bitdec, lanes, hint, public, b3l, mux, cap, cap_read,
+        ]
+    }
+
     /// The groups in their declared order ([`chip`]).
     pub(crate) fn as_array(&self) -> [&ColumnGroup; NUM_CHIPS] {
         [
@@ -615,18 +638,109 @@ fn emit_column_groups(instrs: &[Instr], _public_len: u32) -> LfmColumnGroups {
 /// Pass 2 over a slice of a program whose lean head rows start at the group's
 /// row `b3l_first` (the one group whose rows bind their ordinal).
 pub(crate) fn emit_rows(instrs: &[Instr], b3l_first: usize) -> GroupBuilders {
-    let mut const_ = ColumnGroupBuilder::new(layout::const_::PREP_WIDTH);
-    let mut balu = ColumnGroupBuilder::new(layout::balu::PREP_WIDTH);
-    let mut xalu = ColumnGroupBuilder::new(layout::xalu::PREP_WIDTH);
-    let mut select = ColumnGroupBuilder::new(layout::select::PREP_WIDTH);
-    let mut bitdec = ColumnGroupBuilder::new(layout::bitdec::PREP_WIDTH);
-    let mut lanes = ColumnGroupBuilder::new(layout::lanes::PREP_WIDTH);
-    let mut hint = ColumnGroupBuilder::new(layout::hint::PREP_WIDTH);
-    let mut public = ColumnGroupBuilder::new(layout::public::PREP_WIDTH);
-    let mut b3l = ColumnGroupBuilder::starting_at(layout::b3l::PREP_WIDTH, b3l_first);
-    let mut mux = ColumnGroupBuilder::new(layout::mux::PREP_WIDTH);
-    let mut cap = ColumnGroupBuilder::new(layout::cap::PREP_WIDTH);
-    let mut cap_read = ColumnGroupBuilder::new(layout::cap_read::PREP_WIDTH);
+    let mut groups = GroupBuilders::new(b3l_first);
+    emit_rows_into(&mut groups, instrs);
+    groups
+}
+
+impl GroupBuilders {
+    /// Every chip's builder, empty, the lean heads' rows from `b3l_first`.
+    pub(crate) fn new(b3l_first: usize) -> Self {
+        GroupBuilders {
+            const_: ColumnGroupBuilder::new(layout::const_::PREP_WIDTH),
+            balu: ColumnGroupBuilder::new(layout::balu::PREP_WIDTH),
+            xalu: ColumnGroupBuilder::new(layout::xalu::PREP_WIDTH),
+            select: ColumnGroupBuilder::new(layout::select::PREP_WIDTH),
+            bitdec: ColumnGroupBuilder::new(layout::bitdec::PREP_WIDTH),
+            lanes: ColumnGroupBuilder::new(layout::lanes::PREP_WIDTH),
+            hint: ColumnGroupBuilder::new(layout::hint::PREP_WIDTH),
+            public: ColumnGroupBuilder::new(layout::public::PREP_WIDTH),
+            b3l: ColumnGroupBuilder::starting_at(layout::b3l::PREP_WIDTH, b3l_first),
+            mux: ColumnGroupBuilder::new(layout::mux::PREP_WIDTH),
+            cap: ColumnGroupBuilder::new(layout::cap::PREP_WIDTH),
+            cap_read: ColumnGroupBuilder::new(layout::cap_read::PREP_WIDTH),
+        }
+    }
+
+    fn all_mut(&mut self) -> [&mut ColumnGroupBuilder; NUM_CHIPS] {
+        [
+            &mut self.const_,
+            &mut self.balu,
+            &mut self.xalu,
+            &mut self.select,
+            &mut self.bitdec,
+            &mut self.lanes,
+            &mut self.hint,
+            &mut self.public,
+            &mut self.b3l,
+            &mut self.mux,
+            &mut self.cap,
+            &mut self.cap_read,
+        ]
+    }
+
+    /// The rows made so far as unpadded groups, their buffers moved out;
+    /// the builders left empty (for [`Self::restore`]).
+    #[cfg(feature = "parallel")]
+    pub(crate) fn take_groups(&mut self) -> LfmColumnGroups {
+        LfmColumnGroups::from_array(self.all_mut().map(|b| {
+            let real_rows = std::mem::take(&mut b.real_rows);
+            ColumnGroup {
+                width: b.width,
+                real_rows,
+                padded_rows: real_rows,
+                data: std::mem::take(&mut b.data),
+            }
+        }))
+    }
+
+    /// The builders made empty again, keeping `groups`' buffers (taken by
+    /// [`Self::take_groups`]) for their capacity, the lean heads' rows from
+    /// `b3l_first`.
+    #[cfg(feature = "parallel")]
+    pub(crate) fn restore(&mut self, groups: LfmColumnGroups, b3l_first: usize) {
+        let LfmColumnGroups {
+            const_,
+            balu,
+            xalu,
+            select,
+            bitdec,
+            lanes,
+            hint,
+            public,
+            b3l,
+            mux,
+            cap,
+            cap_read,
+        } = groups;
+        let given = [
+            const_, balu, xalu, select, bitdec, lanes, hint, public, b3l, mux, cap, cap_read,
+        ];
+        for (b, g) in self.all_mut().into_iter().zip(given) {
+            b.data = g.data;
+            b.data.clear();
+            b.real_rows = 0;
+        }
+        self.b3l.first = b3l_first;
+    }
+}
+
+/// [`emit_rows`] onto `groups`, after the rows they hold.
+pub(crate) fn emit_rows_into(groups: &mut GroupBuilders, instrs: &[Instr]) {
+    let GroupBuilders {
+        const_,
+        balu,
+        xalu,
+        select,
+        bitdec,
+        lanes,
+        hint,
+        public,
+        b3l,
+        mux,
+        cap,
+        cap_read,
+    } = groups;
 
     for instr in instrs {
         match instr {
@@ -854,20 +968,5 @@ pub(crate) fn emit_rows(instrs: &[Instr], b3l_first: usize) -> GroupBuilders {
                 public.set(r, l::IS_REAL, FE::one());
             }
         }
-    }
-
-    GroupBuilders {
-        const_,
-        balu,
-        xalu,
-        select,
-        bitdec,
-        lanes,
-        hint,
-        public,
-        b3l,
-        mux,
-        cap,
-        cap_read,
     }
 }
