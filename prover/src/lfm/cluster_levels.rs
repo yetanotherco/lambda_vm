@@ -382,6 +382,15 @@ fn join_level(
 ) -> Result<Level, String> {
     check_leaf_stop(stop, children.iter().map(|c| c.artifacts.sizes.len()).sum())?;
     let bound = join_bound(children, bound)?;
+    if on_host {
+        // The verifier's join: admitted beside its build.
+        let program = super::whir_block::finish_program_unadmitted(join_builder(
+            children,
+            layout,
+            |b, legs, layout| bind_and_publish(b, legs, layout, true),
+        )?);
+        return levels::build_level_admitting(program, rounds, (stop, 2), last, bound);
+    }
     levels::build_level_bound(
         join_program(children, layout)?,
         rounds,
