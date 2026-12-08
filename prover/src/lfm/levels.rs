@@ -2188,9 +2188,10 @@ pub fn level_rounds(plan: &WhirBlockPlan) -> Option<u8> {
 /// `rounds` ([`level_rounds`]), its prepared stacks committed on the host
 /// when `on_host`: level `at.1` of a chain stopping at `at.0`, under every
 /// level's levers, or `last`'s when it is the last ([`prepare_as_level_bound`]).
-/// On the host the verifier builds tiled columns in parallel with no prove
-/// layouts. On the card the process's scheduling words select the build.
-/// The same columns either way. Test-only: the unbound chain's level.
+/// On the host (a verifier's derivation) its columns are built as
+/// [`super::wlfm::ColumnBuild::VERIFIER`] says, whatever the process's
+/// scheduling words; on the card as the process's words say. The same
+/// columns either way. Test-only: the unbound chain's level.
 #[cfg(test)]
 pub(crate) fn build_level(
     program: LfmProgram,
@@ -2227,13 +2228,7 @@ fn build_of_program(
 ) -> Result<WlfmBuild, String> {
     let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
     let (place, columns) = if on_host {
-        (
-            StackPlace::Host,
-            super::wlfm::ColumnBuild {
-                par: true,
-                ..super::wlfm::ColumnBuild::VERIFIER
-            },
-        )
+        (StackPlace::Host, super::wlfm::ColumnBuild::VERIFIER)
     } else {
         (StackPlace::Card, super::wlfm::ColumnBuild::process())
     };

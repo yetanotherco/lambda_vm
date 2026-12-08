@@ -2278,7 +2278,7 @@ pub fn prepare_wlfm(
 /// columns, so the same prebuild and identity
 /// (`level_chain_tests::every_column_build_is_the_verifiers`). A prover takes
 /// its process's words ([`ColumnBuild::process`]); a verifier's derivation
-/// starts from [`ColumnBuild::VERIFIER`] and reads none.
+/// passes [`ColumnBuild::VERIFIER`] and reads none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ColumnBuild {
     pub tiled: bool,
@@ -2287,7 +2287,8 @@ pub struct ColumnBuild {
 }
 
 impl ColumnBuild {
-    /// The verifier's serial column build: by tiles, without prove layouts.
+    /// A verifier's column build: by tiles on one thread, as an unset
+    /// process builds, and no prove layouts, since it proves nothing.
     pub const VERIFIER: Self = Self {
         tiled: true,
         par: false,
@@ -2829,14 +2830,14 @@ pub(crate) fn prepare_wlfm_built(
         None
     };
     let columns_from = std::time::Instant::now();
-    let columns: Vec<PreparedColumns> = if par && (!tiled || !base_watched()) {
+    let columns: Vec<PreparedColumns> = if par && !tiled {
         use rayon::prelude::*;
         groups
             .par_iter()
             .zip(&counts)
             .enumerate()
             .filter(|&(_, (_, &count))| count > 0)
-            .map(|(table, (group, _))| (table, group.columns_on_pool(tiled)))
+            .map(|(table, (group, _))| (table, group_columns_par(&group.group)))
             .collect()
     } else if base_watched() {
         // Under `LAMBDA_VM_LEVELS_BUILDER_WHOLE_POOL`: one table at a time on
@@ -4935,10 +4936,10 @@ pub fn overlap_next_columns() -> bool {
 }
 
 /// `LAMBDA_VM_LEVELS_PREPARE_PAR=1`: a W-LFM build's host part turns its
-/// tables' row-major groups into columns on the prover's pool, every table at
-/// once. A tiled build watching the base still waits for it before using the
-/// pool. The same columns. Off by default (and for any word but `1`); read
-/// once a process.
+/// tables' row-major groups into columns on the prover's pool
+/// ([`group_columns_par`]), every table at once, where it otherwise does one
+/// table, one column, at a time. The same columns. Off by default (and for any
+/// word but `1`); read once a process.
 pub const PREPARE_PAR_ENV: &str = "LAMBDA_VM_LEVELS_PREPARE_PAR";
 
 /// Whether [`PREPARE_PAR_ENV`] is on.
@@ -4975,8 +4976,8 @@ fn prepare_parallel() -> bool {
 /// ([`group_columns_tiled`]), each tile read from memory once for all its
 /// columns, where it otherwise reads the whole table once a column; and a chip
 /// cut at the chunk cap is read in place, by its chunks' row ranges, where it
-/// is otherwise copied chunk by chunk first. The same columns, cell for
-/// cell. `0` off; unset (or any other word), on. The word
+/// is otherwise copied chunk by chunk first. One thread, as today. The same
+/// columns, cell for cell. `0` off; unset (or any other word), on. The word
 /// is read once a process, by a prover's column build alone
 /// ([`ColumnBuild::process`]); a verifier's derivation reads it nowhere.
 pub const COLUMNS_TILED_ENV: &str = "LAMBDA_VM_LEVELS_COLUMNS_TILED";

@@ -2618,30 +2618,20 @@ fn the_verifiers_level_columns_read_no_word() {
         body("build_level").contains("build_level_bound(program, rounds, on_host, at, last, None)"),
         "build_level is the bound build with no statement"
     );
-    assert!(
-        body("build_level_bound")
-            .contains("build_of_program(&program, rounds, on_host, at, last, bound)"),
-        "build_level_bound delegates to build_of_program"
-    );
-    let build = body("build_of_program");
+    let build_level = body("build_level_bound");
     for call in [
-        concat!(
-            "StackPlace::Host,\n",
-            "            super::wlfm::ColumnBuild {\n",
-            "                par: true,\n",
-            "                ..super::wlfm::ColumnBuild::VERIFIER",
-        ),
+        "(StackPlace::Host, super::wlfm::ColumnBuild::VERIFIER)",
         "(StackPlace::Card, super::wlfm::ColumnBuild::process())",
         "prepare_wlfm_built(",
     ] {
         assert!(
-            build.contains(call),
-            "build_of_program must contain `{call}`"
+            build_level.contains(call),
+            "build_level must contain `{call}`"
         );
     }
     assert!(
-        !build.contains("prepare_wlfm_rounds("),
-        "build_of_program builds through the process's words"
+        !build_level.contains("prepare_wlfm_rounds("),
+        "build_level builds through the process's words"
     );
     let mut ids: Vec<(&str, String)> = Vec::new();
     for (scenario, words) in COLUMN_WORD_CHILDREN {
