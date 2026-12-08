@@ -483,22 +483,9 @@ fn prove_filled_level_observed(
     Ok(proof)
 }
 
-/// `LAMBDA_VM_CLUSTER_PREFIXES_PREBUILT=1`: a leaf's and the join's chip
-/// prefixes packed in their prebuild, which runs beside the base openings
-/// (the leaf) or before the last leaf arrives (the join), as the default
-/// driver packs them in its level's build; otherwise the prove packs them
-/// itself, on the path. The same prefixes, so the same proof bytes.
-///
-/// A worker takes the word from the coordinator's forwarded settings, which
-/// live on the thread that installed them: [`prefixes_prebuilt`] is read
-/// there, before any thread of the prebuild is spawned.
-fn prefixes_prebuilt() -> bool {
-    cluster_tcp::setting(cluster_tcp::PREFIXES_PREBUILT).as_deref() == Some("1")
-        && super::wlfm::chip_records()
-}
-
-fn hold_prefixes_in_prebuild(pre: &mut WlfmPrebuild, hold: bool) -> Result<(), String> {
-    if hold {
+/// Pack chip prefixes during prebuild, before the leaf or join needs them.
+fn hold_prefixes_in_prebuild(pre: &mut WlfmPrebuild) -> Result<(), String> {
+    if super::wlfm::chip_records() {
         pre.hold_chip_prefixes()?;
     }
     Ok(())
@@ -531,7 +518,7 @@ impl LeafPrebuild {
     ) -> Result<Self, String> {
         let mut pre =
             levels::prepare_level_program(&program, rounds, (LevelStop::DEFAULT, 1), last, bound)?;
-        hold_prefixes_in_prebuild(&mut pre, prefixes_prebuilt())?;
+        hold_prefixes_in_prebuild(&mut pre)?;
         clock.mark("leaf-prebuild-done");
         Ok(Self { program, pre })
     }
@@ -638,7 +625,7 @@ impl LeafArena {
             match pieces {
                 Ok(pieces) => {
                     for (index, words) in pieces {
-                        sink(LeafOut::Piece(index, words));
+                        sink(index, words);
                     }
                 }
                 Err(e) => {
@@ -655,31 +642,20 @@ impl LeafArena {
     }
 }
 
-/// What a leaf's prove hands on before it returns ([`prove_leaf_with_artifacts`]):
-/// a piece of the join's leg arena over it, then the proof itself, before the
-/// level is let go.
-pub(crate) enum LeafOut {
-    Piece(usize, Vec<super::LfmWord>),
-    Proof(Box<WlfmProof>),
-}
-
-pub(crate) type LeafSink<'a> = &'a (dyn Fn(LeafOut) + Sync);
-pub(crate) type LeafProofSink<'a> = &'a mut dyn FnMut(&WlfmChild, WlfmProof) -> Result<(), String>;
+type LeafSink<'a> = &'a (dyn Fn(usize, Vec<super::LfmWord>) + Sync);
 
 fn prepare_admitted<T, B: Send>(
     program: &LfmProgram,
     at: (Option<u8>, usize, JoinFormat, Option<Commitment>),
-    validate_beside: bool,
     clock: Clock,
     finish_build: impl FnOnce(WlfmPrebuild) -> Result<B, String> + Send,
     execute: impl FnOnce() -> Result<T, String>,
 ) -> Result<(B, T), String> {
     let (rounds, index, format, bound) = at;
     let stage = if index == 1 { "leaf" } else { "join" };
-    let hold = prefixes_prebuilt();
     std::thread::scope(|scope| {
         let prebuild = scope.spawn(move || {
-            let validator = validate_beside.then(|| levels::spawn_validation(scope, program));
+            let validator = levels::spawn_validation(scope, program);
             let pre = levels::prepare_level_program(
                 program,
                 rounds,
@@ -688,16 +664,14 @@ fn prepare_admitted<T, B: Send>(
                 bound,
             )
             .and_then(|mut pre| {
-                hold_prefixes_in_prebuild(&mut pre, hold)?;
+                hold_prefixes_in_prebuild(&mut pre)?;
                 Ok(pre)
             });
             if pre.is_ok() {
                 clock.mark(format_args!("{stage}-prebuild-done"));
             }
-            if let Some(validator) = validator {
-                levels::joined_validation(validator)?;
-                clock.mark(format_args!("{stage}-validate-done"));
-            }
+            levels::joined_validation(validator)?;
+            clock.mark(format_args!("{stage}-validate-done"));
             finish_build(pre?)
         });
         let witness = execute();
@@ -711,12 +685,10 @@ fn prepare_admitted<T, B: Send>(
 pub(crate) fn prepare_range_leaf(
     plan: &WhirBlockPlan,
     leaf: usize,
-    stream: bool,
-    validate_beside: bool,
     clock: Clock,
     pieces: impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>,
 ) -> Result<(LeafPrebuild, LeafArena), String> {
-    let (program, marks) = range_leaf_program(plan, leaf, stream, validate_beside, clock)?;
+    let (program, marks) = range_leaf_program(plan, leaf, clock)?;
     let (pre, arena) = prepare_admitted(
         &program,
         (
@@ -725,10 +697,9 @@ pub(crate) fn prepare_range_leaf(
             JoinFormat::leaf(),
             range_leaf_bound(plan, leaf)?,
         ),
-        validate_beside,
         clock,
         Ok,
-        || fill_range_leaf(&program, &marks, stream, clock, pieces),
+        || fill_range_leaf(&program, &marks, clock, pieces),
     )?;
     Ok((LeafPrebuild { program, pre }, arena))
 }
@@ -743,54 +714,10 @@ fn range_leaf_bound(plan: &WhirBlockPlan, leaf: usize) -> Result<Option<Commitme
     Ok(Some(cluster_bounds(plan)?.leaves[leaf]))
 }
 
-pub(crate) struct MarkedLeaf {
-    prebuild: LeafPrebuild,
-    marks: Vec<u32>,
-}
-
-impl MarkedLeaf {
-    pub(crate) fn fill(
-        self,
-        stream: bool,
-        clock: Clock,
-        pieces: impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>,
-    ) -> Result<(LeafPrebuild, LeafArena), String> {
-        let arena = fill_range_leaf(&self.prebuild.program, &self.marks, stream, clock, pieces)?;
-        Ok((self.prebuild, arena))
-    }
-}
-
-pub(crate) fn prebuild_range_leaf(
-    plan: &WhirBlockPlan,
-    leaf: usize,
-    validate_beside: bool,
-    clock: Clock,
-) -> Result<MarkedLeaf, String> {
-    let (program, marks) = range_leaf_program(plan, leaf, true, validate_beside, clock)?;
-    let (pre, ()) = prepare_admitted(
-        &program,
-        (
-            level_rounds(plan),
-            1,
-            JoinFormat::leaf(),
-            range_leaf_bound(plan, leaf)?,
-        ),
-        validate_beside,
-        clock,
-        Ok,
-        || Ok(()),
-    )?;
-    Ok(MarkedLeaf {
-        prebuild: LeafPrebuild { program, pre },
-        marks,
-    })
-}
-
 /// A range leaf's program and arena marks, compiled and not yet prebuilt:
 /// its streamed fill can start while the prebuild runs on another thread.
 /// Both read the one program; [`CompiledLeaf::join`] takes it back once both
-/// are done. The same program and the same prebuild as
-/// [`prebuild_range_leaf`], so the same proof bytes.
+/// are done.
 #[derive(Clone)]
 pub(crate) struct CompiledLeaf {
     program: std::sync::Arc<LfmProgram>,
@@ -805,10 +732,9 @@ pub(crate) struct LeafPrebuilt(WlfmPrebuild);
 pub(crate) fn compile_range_leaf(
     plan: &WhirBlockPlan,
     leaf: usize,
-    validate_beside: bool,
     clock: Clock,
 ) -> Result<CompiledLeaf, String> {
-    let (program, marks) = range_leaf_program(plan, leaf, true, validate_beside, clock)?;
+    let (program, marks) = range_leaf_program(plan, leaf, clock)?;
     Ok(CompiledLeaf {
         program: std::sync::Arc::new(program),
         marks,
@@ -819,15 +745,10 @@ pub(crate) fn compile_range_leaf(
 
 impl CompiledLeaf {
     /// The prebuild (and the program's validation when it runs beside).
-    pub(crate) fn prebuild(
-        &self,
-        validate_beside: bool,
-        clock: Clock,
-    ) -> Result<LeafPrebuilt, String> {
+    pub(crate) fn prebuild(&self, clock: Clock) -> Result<LeafPrebuilt, String> {
         let (pre, ()) = prepare_admitted(
             &self.program,
             (self.rounds, 1, JoinFormat::leaf(), self.bound),
-            validate_beside,
             clock,
             Ok,
             || Ok(()),
@@ -838,11 +759,10 @@ impl CompiledLeaf {
     /// The leaf's arena, streamed into its execution as the pieces arrive.
     pub(crate) fn fill(
         &self,
-        stream: bool,
         clock: Clock,
         pieces: impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>,
     ) -> Result<LeafArena, String> {
-        fill_range_leaf(&self.program, &self.marks, stream, clock, pieces)
+        fill_range_leaf(&self.program, &self.marks, clock, pieces)
     }
 
     /// The prebuilt leaf, once every other holder of the program is gone.
@@ -859,20 +779,15 @@ impl CompiledLeaf {
 fn range_leaf_program(
     plan: &WhirBlockPlan,
     leaf: usize,
-    stream: bool,
-    validate_beside: bool,
     clock: Clock,
 ) -> Result<(LfmProgram, Vec<u32>), String> {
     let (program, marks) = if plan.partition().num_leaves() == 1 {
-        plan.closed_block_program_for_leaf(clock, stream, !validate_beside)?
+        plan.closed_block_program_for_leaf(clock, true, false)?
     } else {
-        plan.leaf_program_for_prover(leaf, clock, !validate_beside)?
+        plan.leaf_program_for_prover(leaf, clock, false)?
     };
-    if !validate_beside {
-        clock.mark("leaf-validate-done");
-    }
     #[cfg(test)]
-    let program = if validate_beside && cluster_tcp::fault_is("invalid-leaf-program") {
+    let program = if cluster_tcp::fault_is("invalid-leaf-program") {
         let mut program = program;
         let count = program
             .instrs
@@ -902,17 +817,14 @@ fn stream_opts() -> levels::StreamOpts {
 fn fill_range_leaf(
     program: &LfmProgram,
     marks: &[u32],
-    stream: bool,
     clock: Clock,
     mut pieces: impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>,
 ) -> Result<LeafArena, String> {
-    if !stream || marks.len() > levels::MAX_STREAM_PIECES {
-        if stream {
-            clock.mark_with(
-                "leaf-stream-fallback",
-                format_args!(" pieces={}", marks.len()),
-            );
-        }
+    if marks.len() > levels::MAX_STREAM_PIECES {
+        clock.mark_with(
+            "leaf-stream-fallback",
+            format_args!(" pieces={}", marks.len()),
+        );
         let mut words = Vec::new();
         for piece in pieces {
             words.extend(piece?.1);
@@ -1002,23 +914,12 @@ pub(crate) fn prove_leaf_with_artifacts(
     arena: LeafArena,
     clock: Clock,
     built: impl FnOnce(&WlfmChild) -> Result<(), String>,
-    pieces: Option<LeafSink<'_>>,
-    deliver: Option<LeafProofSink<'_>>,
-) -> Result<(WlfmChild, Option<WlfmProof>), String> {
+    pieces: LeafSink<'_>,
+) -> Result<(WlfmChild, WlfmProof), String> {
     pre.prove(leaf, clock, |level| {
         let child = leaf_child(plan, &level.build);
         built(&child)?;
-        let proof = match pieces {
-            Some(sink) => arena.prove_in_pieces(level, &child, clock, sink)?,
-            None => arena.prove(level, clock)?,
-        };
-        let proof = match deliver {
-            Some(deliver) => {
-                deliver(&child, proof)?;
-                None
-            }
-            None => Some(proof),
-        };
+        let proof = arena.prove_in_pieces(level, &child, clock, pieces)?;
         Ok((child, proof))
     })
 }
@@ -1226,15 +1127,20 @@ fn prove_range_wrap(
                 .proof
                 .columns
                 .iter()
-                .map(|group| group.polys.len())
+                .map(|group| group.polys.len().to_string())
                 .collect();
+            let program = artifacts
+                .program_id
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
             clock.mark_with(
                 "range-file-parts",
                 format_args!(
-                    " levels={index} sets={} polys={polys:?} header_map_bytes={header_and_map} point_bytes={point_bytes} body_bytes={} peak_rss_kib={peak:?} program={:02x?}",
+                    " levels={index} sets={} polys=[{}] header_map_bytes={header_and_map} point_bytes={point_bytes} body_bytes={} peak_rss_kib={peak:?} program={program}",
                     points.len(),
+                    polys.join(","),
                     body.len(),
-                    artifacts.program_id,
                 ),
             );
             file.extend_from_slice(&body);
@@ -1772,12 +1678,6 @@ fn leaf_points(
         .collect()
 }
 
-/// Test only: the join's lander leaves a leaf's proof unread while it fills
-/// its execution when every piece of that leaf landed on its own, as if the
-/// proof arrived after the execution was filled; it reads it with the rest.
-#[cfg(test)]
-pub(crate) static DEFER_JOIN_PROOFS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 /// Test only: the deferred proofs read with the rest, after the fill.
 #[cfg(test)]
 pub(crate) static DEFERRED_JOIN_PROOFS: std::sync::atomic::AtomicUsize =
@@ -1809,20 +1709,13 @@ impl BuiltJoin {
     /// Proves the join now, on this thread, before its leaves' proofs are all
     /// in: the leaves landed in pieces, and their proofs are only read for
     /// their points and checked against their pieces afterwards.
-    pub(crate) fn prove_filled(&mut self, clock: Clock, checks_beside: bool) -> Result<(), String> {
+    pub(crate) fn prove_filled(&mut self, clock: Clock) -> Result<(), String> {
         let filled = self
             .filled
             .take()
             .ok_or("missing streamed join execution")?;
-        // The proofs still to come, read beside the prove (`checks_beside`):
-        // each checked against its pieces and its claims replayed, all before
-        // any point is read.
-        let rest = if checks_beside {
-            self.rest.take()
-        } else {
-            None
-        };
-        let Some(rest) = rest else {
+        // Read the outstanding leaf proofs beside the join's prove.
+        let Some(rest) = self.rest.take() else {
             let (proof, wrap) = prove_filled_join(&self.level, filled, clock, self.format)?;
             self.proved = Some(proof);
             self.streamed_wrap = wrap;
@@ -1859,22 +1752,9 @@ impl BuiltJoin {
         clock: Clock,
         retained: &mut Option<JoinLevel>,
     ) -> Result<(WlfmProof, LeafPoints), String> {
-        let (proof, streamed_wrap) = match self.proved {
-            Some(proof) => (proof, self.streamed_wrap),
-            None => {
-                let filled = self.filled.ok_or("missing streamed join execution")?;
-                prove_filled_join(&self.level, filled, clock, self.format)?
-            }
-        };
-        let mut claims = self.claims;
-        if let Some(rest) = self.rest {
-            let checked = rest.finish(&self.children, &mut claims, clock);
-            #[cfg(test)]
-            if checked.is_err() {
-                DROPPED_JOIN_PROOFS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }
-            checked?;
-        }
+        let proof = self.proved.ok_or("missing streamed join proof")?;
+        let streamed_wrap = self.streamed_wrap;
+        let claims = self.claims;
         let claims = if joins_digested_leaves(&self.children)? {
             claims
                 .into_iter()
@@ -1890,19 +1770,6 @@ impl BuiltJoin {
         }
         clock.mark("leaf-points-done");
         finish_join_level(self.level, clock, retained, streamed_wrap);
-        Ok((proof, points))
-    }
-
-    pub(crate) fn prove_whole(
-        self,
-        children: &[WlfmChild],
-        proofs: Vec<WlfmProof>,
-        clock: Clock,
-        retained: &mut Option<JoinLevel>,
-    ) -> Result<(WlfmProof, LeafPoints), String> {
-        let (proof, points, streamed) =
-            prove_built_join(&self.level, children, proofs, clock, self.format)?;
-        finish_join_level(self.level, clock, retained, streamed);
         Ok((proof, points))
     }
 }
@@ -1935,7 +1802,6 @@ pub(crate) struct JoinLander {
     queue: std::collections::VecDeque<(usize, Vec<super::LfmWord>)>,
     /// Proofs left unread because their pieces already landed.
     deferred: Vec<JoinInput>,
-    defer_proofs: bool,
 }
 
 #[derive(Clone)]
@@ -1950,25 +1816,21 @@ impl JoinLander {
         inputs: mpsc::Receiver<JoinInput>,
         children: &[WlfmChild],
         lens: &[u32],
-        split: bool,
-        defer_proofs: bool,
     ) -> Result<Self, String> {
         let digested = joins_digested_leaves(children)?;
         let mut marks = Vec::with_capacity(children.len());
-        if split {
-            for (leaf, child) in children.iter().enumerate() {
-                let leaf_marks = super::wlfm_leg::leg_arena_marks(child)?;
-                if leaf_marks.last() != lens.get(leaf) {
-                    return Err(format!(
-                        "leaf {leaf}'s leg arena marks end at {:?}, its arena at {:?}",
-                        leaf_marks.last(),
-                        lens.get(leaf)
-                    ));
-                }
-                marks.push(leaf_marks);
+        for (leaf, child) in children.iter().enumerate() {
+            let leaf_marks = super::wlfm_leg::leg_arena_marks(child)?;
+            if leaf_marks.last() != lens.get(leaf) {
+                return Err(format!(
+                    "leaf {leaf}'s leg arena marks end at {:?}, its arena at {:?}",
+                    leaf_marks.last(),
+                    lens.get(leaf),
+                ));
             }
+            marks.push(leaf_marks);
         }
-        let split = split && marks.iter().map(Vec::len).sum::<usize>() <= 64;
+        let split = marks.iter().map(Vec::len).sum::<usize>() <= levels::MAX_STREAM_PIECES;
         if !split {
             marks = lens.iter().map(|&len| vec![len]).collect();
         }
@@ -1988,11 +1850,6 @@ impl JoinLander {
             digested,
             queue: std::collections::VecDeque::new(),
             deferred: Vec::new(),
-            #[cfg(test)]
-            defer_proofs: defer_proofs
-                || DEFER_JOIN_PROOFS.load(std::sync::atomic::Ordering::SeqCst),
-            #[cfg(not(test))]
-            defer_proofs,
         })
     }
 
@@ -2106,7 +1963,6 @@ impl JoinLander {
             }
             let input = self.inputs.recv().ok()?;
             if let JoinInput::Proof(leaf, _) = &input
-                && self.defer_proofs
                 && self.landed.get(*leaf).is_some_and(|landed| {
                     landed.iter().all(|piece| matches!(piece, Landed::Own(_)))
                 })
@@ -2165,8 +2021,7 @@ pub(crate) fn build_early_join(
     format: JoinFormat,
     bound: Option<Commitment>,
     clock: Clock,
-    validate_beside: bool,
-    inputs: Option<(mpsc::Receiver<JoinInput>, bool, bool)>,
+    inputs: mpsc::Receiver<JoinInput>,
 ) -> Result<BuiltJoin, String> {
     check_leaf_stop(
         format.stop,
@@ -2174,20 +2029,15 @@ pub(crate) fn build_early_join(
     )?;
     let bound = join_bound(children, bound)?;
     clock.mark("join-compile-start");
-    let program = if validate_beside {
-        let builder = join_builder(children, layout, |b, legs, layout| {
-            bind_and_publish(b, legs, layout, true)
-        })?;
-        super::compiler::compile(builder.finish())
-    } else {
-        join_program(children, layout)?
-    };
+    let builder = join_builder(children, layout, |b, legs, layout| {
+        bind_and_publish(b, legs, layout, true)
+    })?;
+    let program = super::compiler::compile(builder.finish());
     clock.mark("join-compile-end");
     clock.mark("join-build-start");
     let (build, (filled, claims, rest)) = prepare_admitted(
         &program,
         (rounds, 2, format, bound),
-        validate_beside,
         clock,
         |pre| {
             let build = pre.commit(StackPlace::Card)?;
@@ -2197,16 +2047,7 @@ pub(crate) fn build_early_join(
         || {
             let mut claims: Vec<Option<Vec<super::wlfm::ReducedPrefix>>> =
                 children.iter().map(|_| None).collect();
-            let Some((inputs, split, defer_proofs)) = inputs else {
-                return Ok((None, claims, None));
-            };
-            let mut lander = JoinLander::new(
-                inputs,
-                children,
-                &program.arena_schema.lens,
-                split,
-                defer_proofs,
-            )?;
+            let mut lander = JoinLander::new(inputs, children, &program.arena_schema.lens)?;
             clock.mark_with(
                 "join-lander-ready",
                 format_args!(
@@ -2462,7 +2303,7 @@ impl<'elf> UncheckedClusterFile<'elf> {
 
 /// Check the shipment's encoded proof using the coordinator's own inputs.
 /// Range checks derive on the host, as the public verifier does.
-pub(crate) fn check_shipment(
+pub fn check_shipment(
     mut shipment: UncheckedClusterFile<'_>,
 ) -> Result<VerifiedClusterFile, String> {
     shipment.release_join_level();
@@ -2543,6 +2384,7 @@ pub(crate) fn prove_cluster_block_compression(
     options: &BlockOptions,
     topology: &Topology,
     compression: ProofCompression,
+    paths: (&std::path::Path, Option<&std::path::Path>),
 ) -> Result<VerifiedClusterFile, String> {
     check_before_return(prove_cluster_block_compression_unchecked(
         elf,
@@ -2550,6 +2392,7 @@ pub(crate) fn prove_cluster_block_compression(
         options,
         topology,
         compression,
+        paths,
     )?)
 }
 
@@ -2560,18 +2403,13 @@ pub(crate) fn prove_cluster_block_compression_unchecked<'elf>(
     options: &BlockOptions,
     topology: &Topology,
     compression: ProofCompression,
+    paths: (&std::path::Path, Option<&std::path::Path>),
 ) -> Result<UncheckedClusterFile<'elf>, String> {
     let format = crate::block_whir::BlockFormat::DEFAULT;
     #[cfg(not(test))]
     crate::zf_format::ZfFormat::install(format.zf)?;
     let opts = super::proof::block_base_options_under(&format.zf);
     crate::base_only::refuse_recursion()?;
-    // `LAMBDA_VM_CLUSTER_ALONE`: a small block proved here alone, as one
-    // range, from the decision on, on the attempt's clock.
-    let alone = |clock: Clock| {
-        clock.mark("alone-prove-start");
-        prove_one_range(elf, input, &opts, &format, options, compression, clock)
-    };
     let ((statement, map, proof, points, join_level, plan), clock) =
         match cluster_tcp::prove_range_levels(
             topology,
@@ -2581,10 +2419,9 @@ pub(crate) fn prove_cluster_block_compression_unchecked<'elf>(
             &format,
             options,
             compression,
-            alone,
+            paths,
         ) {
-            Ok(cluster_tcp::RangeRun::Levels(levels, clock)) => (levels, clock),
-            Ok(cluster_tcp::RangeRun::Alone(file)) => return Ok(file),
+            Ok(result) => result,
             Err(error) if topology.local_fallback() => {
                 let cuts = topology.resolved_cuts(elf, input, options)?;
                 let count = cluster_tcp::count_local_fallback();
@@ -2604,7 +2441,7 @@ pub(crate) fn prove_cluster_block_compression_unchecked<'elf>(
             Err(error) => return Err(error),
         };
     let Some(map) = map else {
-        return alone(clock);
+        return prove_one_range(elf, input, &opts, &format, options, compression, clock);
     };
     compressed_join_shipment(
         elf,

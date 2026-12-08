@@ -350,7 +350,8 @@ enum Commands {
 
     /// Serve a TCP topology's `prove --topology` coordinator as one worker
     ///
-    /// Proves the attempts the coordinator assigns this worker. Under CUDA the
+    /// Workers use local ELF and input files when the paths and digests match.
+    /// The coordinator sends any files the worker needs. Under CUDA the
     /// process re-executes itself with the worker's cards from the topology.
     Worker {
         /// Path to the topology file

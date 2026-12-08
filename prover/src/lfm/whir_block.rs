@@ -629,16 +629,9 @@ impl WhirBlockPlan {
         let config = &frame.config;
         let stacks = group_stacks(columns, statement.groups)
             .map_err(|e| format!("prepared stacks: {e:?}"))?;
-        // Roots that come later are asked for only now, after the frame, the
-        // local plan and the stacks' layout.
-        let later;
         let prepared_roots = match prepared_roots {
             PreparedRootsFrom::Commit => None,
             PreparedRootsFrom::Given(roots) => Some(roots),
-            PreparedRootsFrom::Later(take) => {
-                later = take()?;
-                Some(later.as_slice())
-            }
         };
         if let Some(roots) = prepared_roots
             && roots
@@ -3762,10 +3755,6 @@ pub(crate) enum PreparedRootsFrom<'a> {
     Commit,
     /// The prover's own.
     Given(&'a [(usize, Vec<Commitment>)]),
-    /// Asked for once the prepared stacks are laid out, after the frame and
-    /// the local lookups' plan: a cluster worker's leaf plan, whose roots come
-    /// with Bind.
-    Later(&'a (dyn Fn() -> Result<Vec<(usize, Vec<Commitment>)>, String> + Sync)),
 }
 
 impl<'a> From<Option<&'a [(usize, Vec<Commitment>)]>> for PreparedRootsFrom<'a> {

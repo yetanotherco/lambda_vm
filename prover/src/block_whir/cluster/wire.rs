@@ -27,7 +27,7 @@ pub(super) const FRAME_OVERHEAD: usize = HEADER + 8 + 32;
 /// Frame version binds the layout, receipt ordering and count fields. Reject a mismatched
 /// version before reading payloads, including on the initial handshake. Authentication includes
 /// the version so peers cannot negotiate different interpretations.
-const VERSION: u16 = 8;
+const VERSION: u16 = 10;
 pub(super) type Attempt = [u8; 16];
 pub(super) type Digest32 = [u8; 32];
 
@@ -38,7 +38,7 @@ pub(super) enum Kind {
     Authenticate,
     Welcome,
     Start,
-    Input,
+    InputChunk,
     Assign,
     Witness,
     Committed,
@@ -56,9 +56,7 @@ pub(super) enum Kind {
     LeafArtifacts,
     CompactRangeCounts,
     LeafPiece,
-    /// The coordinator sends this instead of Start to end the worker's attempt and prove alone.
-    /// An unsupported kind is rejected before payload decoding.
-    StandDown,
+    InputRequest,
 }
 
 impl Kind {
@@ -69,7 +67,7 @@ impl Kind {
             Authenticate,
             Welcome,
             Start,
-            Input,
+            InputChunk,
             Assign,
             Witness,
             Committed,
@@ -87,7 +85,7 @@ impl Kind {
             LeafArtifacts,
             CompactRangeCounts,
             LeafPiece,
-            StandDown,
+            InputRequest,
         ]
         .into_iter()
         .find(|&kind| kind as u16 == value)
@@ -97,16 +95,18 @@ impl Kind {
     pub(super) fn limit(self) -> usize {
         match self {
             Self::Challenge | Self::Authenticate | Self::Welcome => 64,
-            Self::Start | Self::Error => 4096,
+            Self::Start => 16 << 10,
+            Self::InputRequest => 8,
+            Self::InputChunk => INPUT_CHUNK,
+            Self::Error => 4096,
             Self::Witness => 32,
             Self::Committed => 256 << 10,
-            Self::Input => INPUT_CHUNK + 32,
             Self::Assign | Self::Bind | Self::RangeReady | Self::LeafArtifacts => 8 << 20,
             Self::RangeCounts | Self::CompactRangeCounts => 96 << 20,
             Self::StreamClosed | Self::IndexBase => 8,
             Self::Result | Self::LeafPiece => 16 << 20,
             Self::Leaf => 64 << 20,
-            Self::CommittedAll | Self::OpenedAll | Self::Finish | Self::StandDown => 0,
+            Self::CommittedAll | Self::OpenedAll | Self::Finish => 0,
         }
     }
 }
@@ -529,33 +529,6 @@ impl Connection {
         result
     }
 
-    /// Writes `payloads` as consecutive frames of `kind` under one hold of
-    /// the outgoing state, so no other frame can be written between them;
-    /// `held` is called once the state is held, before the first frame.
-    pub fn write_frames_held(
-        &self,
-        deadline: Instant,
-        kind: Kind,
-        attempt: Attempt,
-        payloads: impl Iterator<Item = io::Result<AlignedVec>>,
-        held: impl FnOnce(),
-    ) -> io::Result<()> {
-        let mut state = self.outgoing.lock().unwrap();
-        held();
-        for payload in payloads {
-            let payload = payload?;
-            let head = header(kind, attempt, payload.len())?;
-            let sequence = state.sequence.to_be_bytes();
-            let mut mac = state.mac(&head, sequence);
-            mac.inner.update(&payload);
-            let tag = mac.finish();
-            write_parts(&self.stream, deadline, &[&head, &sequence, &payload, &tag])
-                .inspect_err(|_| self.close())?;
-            state.advance()?;
-        }
-        Ok(())
-    }
-
     pub fn send<T>(
         &self,
         deadline: Instant,
@@ -607,7 +580,7 @@ impl Drop for Connection {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::time::Duration;
@@ -623,7 +596,7 @@ mod tests {
         Instant::now() + Duration::from_secs(2)
     }
 
-    fn authenticated_pair() -> (Connection, Connection) {
+    pub(in crate::block_whir::cluster) fn authenticated_pair() -> (Connection, Connection) {
         let (sender, receiver) = pair();
         let token = [1; 32];
         let context = [2; 32];
@@ -648,29 +621,14 @@ mod tests {
         [&head[..], &sequence, payload, &mac.finish()].concat()
     }
 
-    /// `StandDown` reads back on a worker that takes it; a kind past the
-    /// last one this binary knows (what `StandDown` is to a binary without
-    /// it) is refused by name, not skipped.
     #[test]
-    fn cluster_wire_takes_stand_down_and_refuses_an_unknown_kind_by_name() {
+    fn cluster_wire_refuses_an_unknown_kind_by_name() {
         let attempt = [7; 16];
-        let (sender, receiver) = authenticated_pair();
-        sender
-            .write_frame(deadline(), Kind::StandDown, attempt, &[])
-            .unwrap();
-        let (got, kind, bytes) = receiver
-            .reader()
-            .receive(deadline(), None, &[Kind::Start, Kind::StandDown])
-            .unwrap();
-        assert_eq!((got, kind, bytes.len()), (attempt, Kind::StandDown, 0));
-        // A StandDown payload is refused: the kind carries no bytes.
-        assert!(header(Kind::StandDown, attempt, 1).is_err());
-
-        let unknown = Kind::StandDown as u16 + 1;
+        let unknown = Kind::InputRequest as u16 + 1;
         let error = Kind::parse(unknown).unwrap_err();
         assert!(error.to_string().contains("unknown frame kind"), "{error}");
         let (sender, receiver) = authenticated_pair();
-        let mut head = header(Kind::StandDown, attempt, 0).unwrap();
+        let mut head = header(Kind::Finish, attempt, 0).unwrap();
         head[2..4].copy_from_slice(&unknown.to_be_bytes());
         (&sender.stream).write_all(&head).unwrap();
         sender.stream.shutdown(Shutdown::Write).unwrap();
@@ -685,20 +643,20 @@ mod tests {
     /// first frame: the coordinator's challenge, before any authentication.
     #[test]
     fn a_frame_of_the_previous_version_is_refused_by_name_at_the_handshake() {
-        assert_eq!(VERSION, 8);
+        assert_eq!(VERSION, 10);
         let (coordinator, worker) = pair();
         let mut head = header(Kind::Challenge, [0; 16], 32).unwrap();
-        head[..2].copy_from_slice(&7u16.to_be_bytes());
+        head[..2].copy_from_slice(&9u16.to_be_bytes());
         (&coordinator).write_all(&head).unwrap();
         (&coordinator).write_all(&[0; 32]).unwrap();
         coordinator.shutdown(Shutdown::Write).unwrap();
         let error = authenticate(worker, deadline(), &[1; 32], &[2; 32], false)
             .err()
-            .expect("a version-7 challenge");
+            .expect("a version-9 challenge");
         assert!(
             error
                 .to_string()
-                .contains("unsupported frame version 7; this build speaks 8"),
+                .contains("unsupported frame version 9; this build speaks 10"),
             "{error}"
         );
     }

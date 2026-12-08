@@ -255,9 +255,9 @@ impl<'a> Job<'a> {
     }
 
     /// A worker's range sends its counts from its build, at its finish
-    /// ([`EarlyCounts`]), in the compact frame when `compact`.
-    pub(super) fn with_counts_at_finish(mut self, on: bool, compact: bool) -> Self {
-        self.counts_at_finish = (on && self.worker.is_some()).then(|| EarlyCounts::new(compact));
+    /// ([`EarlyCounts`]).
+    pub(super) fn with_counts_at_finish(mut self) -> Self {
+        self.counts_at_finish = self.worker.is_some().then(EarlyCounts::new);
         self
     }
 
@@ -286,7 +286,7 @@ impl<'a> Job<'a> {
     /// written before their digest is taken: at the last of the three global
     /// tables, or else once the rest is laid out, for a range that ran a
     /// cycle and whose BITWISE histogram is in. Otherwise they go after the
-    /// build, as without the word.
+    /// build.
     pub(in crate::block_whir) fn send_counts_at_finish(&self) -> Result<(), Error> {
         let (Some(early), Some(worker)) = (self.counts_at_finish(), self.worker) else {
             return Ok(());
@@ -299,7 +299,9 @@ impl<'a> Job<'a> {
         if state.sent.is_some() || state.seen & BITWISE_SEEN == 0 {
             return Ok(());
         }
-        worker.send_counts(&state.counts, early.compact, " at its finish")?;
+        #[cfg(test)]
+        tcp::fault_counts(&mut state.counts);
+        worker.send_counts(&state.counts, " at its finish")?;
         self.clock.mark("range-counts-early-sent");
         state.sent = Some(tcp::counts_digest(&state.counts)?);
         Ok(())
@@ -846,12 +848,11 @@ const KECCAK_RC_SEEN: u8 = 4;
 const SHA256_K_SEEN: u8 = 8;
 const ALL_SEEN: u8 = BITWISE_SEEN | DECODE_SEEN | KECCAK_RC_SEEN;
 
-/// Send [`COUNTS_AT_FINISH`](super::tcp::COUNTS_AT_FINISH) once BITWISE, DECODE, KECCAK_RC and any
+/// Send the range counts once BITWISE, DECODE, KECCAK_RC and any
 /// expected SHA256_K counts are ready, while streamed commits drain. Keep their digest so
 /// [`counts_unchanged`] can reject a final description that disagrees with the counts used for the
 /// global tables.
 pub(in crate::block_whir) struct EarlyCounts {
-    compact: bool,
     state: Mutex<EarlyState>,
 }
 
@@ -868,9 +869,8 @@ struct EarlyState {
 }
 
 impl EarlyCounts {
-    pub fn new(compact: bool) -> Self {
+    pub fn new() -> Self {
         Self {
-            compact,
             state: Mutex::new(EarlyState {
                 want: ALL_SEEN,
                 ..EarlyState::default()
@@ -1642,10 +1642,6 @@ pub(super) fn assemble(
     )
     .map_err(Error::Prover)?;
     Ok((laid, plan))
-}
-
-pub(in crate::block_whir) fn owner_groups() -> bool {
-    math::env_word::switch_or("LAMBDA_VM_CLUSTER_OWNER_GROUPS", true)
 }
 
 pub(in crate::block_whir) fn commit_many<'a>(
@@ -3029,7 +3025,7 @@ mod tests {
         };
         let order = ["BITWISE", "DECODE", "KECCAK_RC", sha256_k::NAME];
         let fired = |expect: Option<&[[u64; 2]]>| -> Vec<bool> {
-            let early = EarlyCounts::new(false);
+            let early = EarlyCounts::new();
             if let Some(calls) = expect {
                 early.expect_calls(calls);
             }
@@ -3042,7 +3038,7 @@ mod tests {
         );
         let sha = [[CallTable::Sha256.id(), 1], [CallTable::Sha256K.id(), 1]];
         assert_eq!(fired(Some(&sha)), [false, false, false, true]);
-        let early = EarlyCounts::new(false);
+        let early = EarlyCounts::new();
         early.expect_calls(&sha);
         for name in order {
             early.note(global(name));
