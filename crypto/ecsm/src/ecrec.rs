@@ -27,7 +27,7 @@
 //! row: the key is `B`.
 
 use k256::elliptic_curve::PrimeField;
-use k256::elliptic_curve::ops::Reduce;
+use k256::elliptic_curve::ops::{LinearCombination, Reduce};
 use k256::elliptic_curve::point::DecompressPoint;
 use k256::elliptic_curve::sec1::ToEncodedPoint;
 use num_bigint::{BigInt, BigUint};
@@ -90,8 +90,12 @@ fn scalar_big(s: &k256::Scalar) -> BigUint {
     BigUint::from_bytes_be(&s.to_bytes())
 }
 
-/// The call's answer (see the module documentation).
-fn answer(sig_be: &[u8; 64], msg_be: &[u8; 32], parity: u8) -> Answer {
+/// The call's checked inputs: `r` and `s` in `[1, N)`, and `R` the curve point
+/// with x = r and the requested parity; or the answer that needs no chain.
+fn inputs(
+    sig_be: &[u8; 64],
+    parity: u8,
+) -> Result<(k256::Scalar, k256::Scalar, k256::AffinePoint), Answer> {
     let mut r_be = [0u8; 32];
     let mut s_be = [0u8; 32];
     r_be.copy_from_slice(&sig_be[..32]);
@@ -101,18 +105,64 @@ fn answer(sig_be: &[u8; 64], msg_be: &[u8; 32], parity: u8) -> Answer {
             .filter(|v| !bool::from(v.is_zero()))
     };
     let (Some(r), Some(s)) = (scalar(r_be), scalar(s_be)) else {
-        return Answer::Bail;
+        return Err(Answer::Bail);
     };
     // r < N < p, so r is a canonical x; the parity selects the root.
     let Some(r_point) = Option::<k256::AffinePoint>::from(k256::AffinePoint::decompress(
         &r_be.into(),
         (parity & 1).into(),
     )) else {
-        return Answer::NotAnX;
+        return Err(Answer::NotAnX);
+    };
+    Ok((r, s, r_point))
+}
+
+/// `(u1, u2) = (−z·r⁻¹, s·r⁻¹) mod N`, and `r⁻¹`; `None` only for `r = 0`,
+/// which [`inputs`] refuses.
+fn scalars(
+    r: k256::Scalar,
+    s: k256::Scalar,
+    msg_be: &[u8; 32],
+) -> Option<(k256::Scalar, k256::Scalar, k256::Scalar)> {
+    let z = <k256::Scalar as Reduce<k256::U256>>::reduce_bytes(&(*msg_be).into());
+    let w = Option::<k256::Scalar>::from(r.invert())?;
+    Some((w, -(z * w), s * w))
+}
+
+/// The call's answer (see the module documentation).
+fn answer(sig_be: &[u8; 64], msg_be: &[u8; 32], parity: u8) -> Answer {
+    let (r, s, r_point) = match inputs(sig_be, parity) {
+        Ok(v) => v,
+        Err(a) => return a,
     };
     match recover(r, s, msg_be, &r_point) {
         Some(rec) => Answer::Chains(Box::new(rec)),
         None => Answer::Bail,
+    }
+}
+
+/// The key alone, `Q = u2·R + u1·G` by one joint multiplication: what the
+/// call writes, without the chains' points [`recover`] keeps for the witness.
+/// The same answer as [`answer`]: `u2·R` and `u1·G` are never the point at
+/// infinity when nonzero, so [`recover`] bails on nothing this answers.
+fn key_only(sig_be: &[u8; 64], msg_be: &[u8; 32], parity: u8) -> (EcrecAnswer, bool) {
+    let (r, s, r_point) = match inputs(sig_be, parity) {
+        Ok(v) => v,
+        Err(Answer::NotAnX) => return (EcrecAnswer::NoKey, false),
+        Err(_) => return (EcrecAnswer::Bail, false),
+    };
+    let Some((_, u1, u2)) = scalars(r, s, msg_be) else {
+        return (EcrecAnswer::Bail, false);
+    };
+    let q = <k256::ProjectivePoint as LinearCombination>::lincomb(
+        &k256::ProjectivePoint::from(r_point),
+        &u2,
+        &k256::ProjectivePoint::GENERATOR,
+        &u1,
+    );
+    match affine(&q.to_affine()) {
+        Some(q) => (EcrecAnswer::Key(be32(&q.x), be32(&q.y)), true),
+        None => (EcrecAnswer::NoKey, true),
     }
 }
 
@@ -125,22 +175,20 @@ fn recover(
     r_point: &k256::AffinePoint,
 ) -> Option<Recovered> {
     let r_point = *r_point;
-    let z = <k256::Scalar as Reduce<k256::U256>>::reduce_bytes(&(*msg_be).into());
-    let w = Option::<k256::Scalar>::from(r.invert())?;
-    let u1 = -(z * w);
-    let u2 = s * w;
+    let (w, u1, u2) = scalars(r, s, msg_be)?;
     // u2 is nonzero (s and w are) and R has order N, so B is a point.
-    let b = affine(&(k256::ProjectivePoint::from(r_point) * u2).to_affine())?;
-    let (a, dbl) = if bool::from(u1.is_zero()) {
-        (None, false)
+    let b_proj = k256::ProjectivePoint::from(r_point) * u2;
+    let b = affine(&b_proj.to_affine())?;
+    let (a, dbl, q) = if bool::from(u1.is_zero()) {
+        (None, false, b_proj)
     } else {
-        let a = affine(&(k256::ProjectivePoint::GENERATOR * u1).to_affine())?;
+        let a_proj = k256::ProjectivePoint::GENERATOR * u1;
+        let a = affine(&a_proj.to_affine())?;
         // A = B doubles; A = −B (same x, the other y) has no key, `q` below.
         let dbl = a.x == b.x && a.y == b.y;
-        (Some(a), dbl)
+        (Some(a), dbl, a_proj + b_proj)
     };
-    let q = (k256::ProjectivePoint::from(r_point) * u2 + k256::ProjectivePoint::GENERATOR * u1)
-        .to_affine();
+    let q = q.to_affine();
     Some(Recovered {
         w: scalar_big(&w),
         u1: scalar_big(&u1),
@@ -200,14 +248,7 @@ pub fn ecrec_answer_and_chains(
     if parity > 1 {
         return (EcrecAnswer::Bail, false);
     }
-    match answer(sig_be, msg_be, parity) {
-        Answer::Chains(rec) => match &rec.q {
-            Some(q) => (EcrecAnswer::Key(be32(&q.x), be32(&q.y)), true),
-            None => (EcrecAnswer::NoKey, true),
-        },
-        Answer::NotAnX => (EcrecAnswer::NoKey, false),
-        Answer::Bail => (EcrecAnswer::Bail, false),
-    }
+    key_only(sig_be, msg_be, parity)
 }
 
 /// The key `(Q.x, Q.y)` as 32-byte big-endian coordinates, or `None` where the
