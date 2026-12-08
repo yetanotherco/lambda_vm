@@ -3161,6 +3161,7 @@ pub(crate) fn verify_levels_with_digests(
 /// The last proof as the verifier reads it: the published file's tight body
 /// (its block words and digests derived, not carried), or, in tests, a whole
 /// proof whose published digests are compared with the derived ones.
+#[derive(Clone, Copy)]
 enum LastProof<'a> {
     #[cfg(test)]
     Legacy(&'a WlfmProof),
@@ -3201,8 +3202,64 @@ fn verify_levels_with_points(
     };
     let mut digests = Vec::with_capacity(points.len() * digest_words);
     let mut lap = Lap::start();
-    let ((level1, tables, values), level1_points) =
-        level1_with_points(plan, stop, last_level, points[0], grouped, &mut lap)?;
+    let shape = shape_in_pieces(
+        plan,
+        PiecesLevel {
+            of: super::whir_block::PartsOf::Closed,
+            name: "level 1",
+            at: (stop, 1),
+            last: last_level,
+            bound: *plan.id(),
+        },
+        points[0],
+        grouped,
+        &mut lap,
+    )?;
+    // Levels 2 on read level 1's shape and identity alone, never its
+    // columns: they are derived beside level 1's fold pass (tests: after
+    // it, on this thread, which holds a test's faults).
+    let child = child_of_build(plan, &shape.build, 1);
+    let upper =
+        |lap: &mut Lap| upper_levels(plan, stop, last_level, last, points, grouped, child, lap);
+    let (folded, upper) = if derive_beside() {
+        let armed = verify_stamps::armed();
+        std::thread::scope(|scope| {
+            let beside = scope.spawn(move || {
+                let mut lap = Lap::start();
+                if armed {
+                    verify_stamps::record_with_census(|| upper(&mut lap))
+                } else {
+                    (upper(&mut lap), Vec::new(), Vec::new())
+                }
+            });
+            let folded = fold_in_pieces(plan, shape, &mut lap);
+            let upper = beside.join().unwrap_or_else(|panic| {
+                (
+                    Err(format!(
+                        "the verifier's derivation panicked on this statement (levels 2 on: \
+                         {}): refused",
+                        panic
+                            .downcast_ref::<String>()
+                            .map(String::as_str)
+                            .or_else(|| panic.downcast_ref::<&str>().copied())
+                            .unwrap_or("no message")
+                    )),
+                    Vec::new(),
+                    Vec::new(),
+                )
+            });
+            (folded, upper)
+        })
+    } else {
+        let folded = fold_in_pieces(plan, shape, &mut lap);
+        let upper = match folded {
+            Ok(_) => upper(&mut lap),
+            Err(_) => Err(String::new()),
+        };
+        (folded, (upper, Vec::new(), Vec::new()))
+    };
+    let ((level1, tables, values), level1_points) = folded?;
+    let (upper, stamps, census) = upper;
     match last {
         #[cfg(test)]
         LastProof::Legacy(proof) if !test_hooks::get().skip_digested_check => {
@@ -3224,14 +3281,86 @@ fn verify_levels_with_points(
         )?),
     }
     lap.stamp("level 1 digested check");
-    let mut child = child_of_build(plan, &level1, 1);
     drop(level1);
-    lap.stamp("free level 1");
+    verify_stamps::replay(stamps, census);
+    let UpperLevels {
+        last: build,
+        digests: upper_digests,
+    } = upper?;
+    digests.extend(upper_digests);
+    let decoded;
+    let last = match last {
+        #[cfg(test)]
+        LastProof::Legacy(proof) => proof,
+        LastProof::Tight(body) => {
+            let shape = super::wire::TightShape::of(&build.artifacts)?;
+            let (words, state) = super::whir_block::tight_public_words(plan, &digests);
+            decoded = super::wire::decode_tight(body, &shape, words, state)?;
+            lap.stamp("decode final proof");
+            &decoded
+        }
+    };
+    verify_wlfm(&build.artifacts, last, &last.public_words).map_err(|e| {
+        format!(
+            "the last level does not verify (this verifier checks the last level's format: \
+             {last_level}, level 1 bound by evaluation; a proof made in another is refused): {e}"
+        )
+    })?;
+    lap.stamp("last proof");
+    if !top_claims(plan, &last.public_words[..top]) {
+        return Err("the last level does not claim this block".into());
+    }
+    lap.stamp("claims");
+    drop(build);
+    lap.stamp("free levels");
+    Ok(())
+}
+
+/// Levels 2 on, as the verifier derives them: the last level's build, and
+/// each digested level's columns digest at the file's points (tests: each
+/// compared with the last proof's published one).
+struct UpperLevels {
+    last: WlfmBuild,
+    digests: Vec<super::LfmWord>,
+}
+
+/// Whether levels 2 on are derived beside level 1's fold pass: always, but
+/// under the tests, where they follow it on the caller's thread.
+fn derive_beside() -> bool {
+    cfg!(not(test))
+}
+
+/// Levels 2 on, from level 1's shape (`child`): each level's program, its
+/// admission and build; each digested level's digest at its points; up to
+/// the last level, whose build is returned. The stop rule reads the derived
+/// layouts.
+#[allow(clippy::too_many_arguments)]
+fn upper_levels(
+    plan: &WhirBlockPlan,
+    stop: LevelStop,
+    last_level: LastLevel,
+    #[cfg_attr(not(test), allow(unused_variables))] last: LastProof<'_>,
+    points: &[&[Vec<crate::tables::types::FEE>]],
+    grouped: bool,
+    mut child: WlfmChild,
+    lap: &mut Lap,
+) -> Result<UpperLevels, String> {
+    #[cfg(test)]
+    let published = |proof: &WlfmProof, index: usize| {
+        let top = plan.top_layout().total();
+        let digest_words = super::wlfm_leg::DIGEST_PUBLIC_WORDS;
+        let from = top + digest_words * (index - 1);
+        proof.public_words[from..from + digest_words]
+            .iter()
+            .map(|(_, w)| *w)
+            .collect::<Vec<_>>()
+    };
+    let mut digests = Vec::new();
     let _ = verify_stamps::take_part_ends();
     for index in 2..=MAX_LEVELS {
         let program = super::wlfm_leg::levels_leg_program_unadmitted(&child)?
             .with_greedy_lean_tail(plan.greedy_lean_tail);
-        stamp_program(index, &mut lap);
+        stamp_program(index, lap);
         verify_stamps::census_program(index, &program);
         let level = build_level_admitting(
             program,
@@ -3240,7 +3369,7 @@ fn verify_levels_with_points(
             last_level,
             child.artifacts.bound,
         )?;
-        stamp_build(index, &level.build, &mut lap);
+        stamp_build(index, &level.build, lap);
         let Level { program, build } = level;
         drop(program);
         lap.stamp(&format!("free level {index}'s program"));
@@ -3252,32 +3381,10 @@ fn verify_levels_with_points(
                     points.len()
                 ));
             }
-            let decoded;
-            let last = match last {
-                #[cfg(test)]
-                LastProof::Legacy(proof) => proof,
-                LastProof::Tight(body) => {
-                    let shape = super::wire::TightShape::of(&build.artifacts)?;
-                    let (words, state) = super::whir_block::tight_public_words(plan, &digests);
-                    decoded = super::wire::decode_tight(body, &shape, words, state)?;
-                    lap.stamp("decode final proof");
-                    &decoded
-                }
-            };
-            verify_wlfm(&build.artifacts, last, &last.public_words).map_err(|e| {
-                format!(
-                    "the last level does not verify (this verifier checks the last level's format: \
-                     {last_level}, level 1 bound by evaluation; a proof made in another is refused): {e}"
-                )
-            })?;
-            lap.stamp("last proof");
-            if !top_claims(plan, &last.public_words[..top]) {
-                return Err("the last level does not claim this block".into());
-            }
-            lap.stamp("claims");
-            drop(build);
-            lap.stamp("free levels");
-            return Ok(());
+            return Ok(UpperLevels {
+                last: build,
+                digests,
+            });
         }
         let at = points
             .get(index - 1)
@@ -3364,6 +3471,7 @@ fn points_for_tables<'a>(
     }
 }
 
+#[cfg(test)]
 fn level1_with_points<'a>(
     plan: &WhirBlockPlan,
     stop: LevelStop,
@@ -3409,7 +3517,37 @@ pub(crate) fn level_in_pieces<'a>(
     grouped: bool,
     lap: &mut Lap,
 ) -> Result<(Level1Pieces, PointsForTables<'a>), String> {
-    use super::pieces::{Joiner, LevelFrame, consume, plan_pieces};
+    let shape = shape_in_pieces(plan, level, points, grouped, lap)?;
+    fold_in_pieces(plan, shape, lap)
+}
+
+/// A level derived in pieces up to its shape ([`shape_in_pieces`]): what
+/// its fold pass needs ([`fold_in_pieces`]), and its shape-only build, which
+/// is all the next level reads of it.
+pub(crate) struct PiecesShape<'a> {
+    of: super::whir_block::PartsOf,
+    name: String,
+    counts: super::pieces::ClosedCounts,
+    pieces: super::pieces::PiecesPlan,
+    count_stats: Vec<super::pieces::PartStats>,
+    tail_held: usize,
+    count_workers: usize,
+    pub(crate) build: WlfmBuild,
+    points: PointsForTables<'a>,
+    tables: Vec<(usize, u8, usize)>,
+    frame: super::pieces::LevelFrame,
+}
+
+/// [`level_in_pieces`]'s first half: the count pass, the shape and its
+/// build, and the file's points checked against the shape.
+pub(crate) fn shape_in_pieces<'a>(
+    plan: &WhirBlockPlan,
+    level: PiecesLevel<'_>,
+    points: &'a [Vec<crate::tables::types::FEE>],
+    grouped: bool,
+    lap: &mut Lap,
+) -> Result<PiecesShape<'a>, String> {
+    use super::pieces::{LevelFrame, plan_pieces};
     let PiecesLevel {
         of,
         name,
@@ -3419,14 +3557,15 @@ pub(crate) fn level_in_pieces<'a>(
     } = level;
     #[cfg(test)]
     let fault = test_hooks::get().pieces;
-    let machine = std::thread::available_parallelism().map_or(1, |n| n.get());
     // Under tests the count pass runs on the caller's thread, which holds a
     // test's emitter faults (thread-local); the counts are the same on any
     // number of threads (`the_count_pass_is_the_same_on_any_number_of_threads`).
     #[cfg(test)]
     let count_workers = 1;
     #[cfg(not(test))]
-    let count_workers = machine.min(COUNT_WORKERS);
+    let count_workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(COUNT_WORKERS);
     let mut counts = plan.count_parts(of, count_workers)?;
     let b3_lean = plan.closed_block_builder().b3_lean();
     #[allow(unused_mut)]
@@ -3474,6 +3613,45 @@ pub(crate) fn level_in_pieces<'a>(
         )
     });
     lap.stamp(&format!("{name} shape"));
+    Ok(PiecesShape {
+        of,
+        name: name.to_string(),
+        counts,
+        pieces,
+        count_stats,
+        tail_held,
+        count_workers,
+        build,
+        points,
+        tables,
+        frame,
+    })
+}
+
+/// [`level_in_pieces`]'s second half: the fold pass and the join over the
+/// shape [`shape_in_pieces`] derived.
+pub(crate) fn fold_in_pieces<'a>(
+    plan: &WhirBlockPlan,
+    shape: PiecesShape<'a>,
+    lap: &mut Lap,
+) -> Result<(Level1Pieces, PointsForTables<'a>), String> {
+    use super::pieces::{Joiner, consume};
+    let PiecesShape {
+        of,
+        name,
+        counts,
+        pieces,
+        count_stats,
+        tail_held,
+        count_workers,
+        build,
+        points,
+        tables,
+        frame,
+    } = shape;
+    #[cfg(test)]
+    let fault = test_hooks::get().pieces;
+    let machine = std::thread::available_parallelism().map_or(1, |n| n.get());
 
     // The fold pass: each part emitted on a builder of its own, where the
     // count places it (its first address, its cap tables, the constants each
