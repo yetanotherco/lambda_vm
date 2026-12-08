@@ -64,6 +64,36 @@ impl WhirTranscript {
         }
     }
 
+    /// PoC A: [`Self::absorb_ext`] of each value in order, the emission as a
+    /// routine loop (the appends depend on nothing it emits but its cells).
+    pub fn absorb_exts(&mut self, b: &mut LfmBuilder, values: &[Ext]) {
+        if values.len() < 4 || !self.t.segment_len().is_multiple_of(4) {
+            for v in values {
+                self.absorb_ext(b, *v);
+            }
+            return;
+        }
+        let halves = b.routine_loop_ext(
+            || "absorb-ext".to_string(),
+            values.len(),
+            |q| vec![values[q].addr()],
+            0,
+            true,
+            |b, q| {
+                let lanes = b.unpack(values[q].as_cell());
+                lanes[..COORDINATES_PER_EXT]
+                    .iter()
+                    .map(|f| super::transcript_replay::felt_be_halves(b, *f).to_vec())
+                    .collect::<Vec<Vec<Felt>>>()
+            },
+        );
+        for per_value in halves {
+            for h in per_value {
+                append_runtime_halves(&mut self.t, &h);
+            }
+        }
+    }
+
     /// `append_field_element` of a cubic extension element: its three
     /// coordinates, big-endian and in order, are three felts of the stream.
     pub fn absorb_ext(&mut self, b: &mut LfmBuilder, value: Ext) {

@@ -57,13 +57,20 @@ pub fn emit_eq_eval(b: &mut LfmBuilder, r: &[Ext], x: &[Ext]) -> Ext {
     );
     let one = b.ext_const(&FEE::one());
     let mut acc = one;
-    for (i, (&ri, &xi)) in r.iter().zip(x).enumerate() {
-        let rx = b.emul(ri, xi);
-        let not_r = b.esub(one, ri);
-        let not_x = b.esub(one, xi);
-        let term = b.emul_add(not_r, not_x, rx);
-        acc = if i == 0 { term } else { b.emul(acc, term) };
-    }
+    let _ = b.routine_seq(
+        || "eq-factor".to_string(),
+        r.len(),
+        &mut acc,
+        |i| vec![r[i].addr(), x[i].addr()],
+        |b, acc, i| {
+            let (ri, xi) = (r[i], x[i]);
+            let rx = b.emul(ri, xi);
+            let not_r = b.esub(one, ri);
+            let not_x = b.esub(one, xi);
+            let term = b.emul_add(not_r, not_x, rx);
+            *acc = if i == 0 { term } else { b.emul(*acc, term) };
+        },
+    );
     acc
 }
 

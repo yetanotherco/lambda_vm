@@ -100,6 +100,9 @@ pub fn emit_claim_reduce_verify(
     alpha: &[Ext],
     num_columns: usize,
 ) -> ReducedClaimWires {
+    super::routines::prof_begin(b, "reduce");
+    #[allow(clippy::redundant_closure_call)]
+    let __poca_out = (|| {
     assert_eq!(
         sources.len(),
         factor_values.len(),
@@ -175,4 +178,7 @@ pub fn emit_claim_reduce_verify(
         point,
         column_values: proof.column_values.to_vec(),
     }
+    })();
+    super::routines::prof_end(b);
+    __poca_out
 }

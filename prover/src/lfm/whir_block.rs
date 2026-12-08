@@ -2764,16 +2764,18 @@ fn emit_front(
     #[cfg(not(test))]
     let skipped = 0;
     if !late {
-        for answer in &answers[skipped..] {
-            transcript.absorb_ext(b, *answer);
+        #[allow(clippy::never_loop)]
+        for _ in 0..1 {
+            transcript.absorb_exts(b, &answers[skipped..]);
         }
     }
     let z = transcript.sample_ext(b);
     let alpha = transcript.sample_ext(b);
     let beta = transcript.sample_ext(b);
     if late {
-        for answer in &answers {
-            transcript.absorb_ext(b, *answer);
+        #[allow(clippy::never_loop)]
+        for _ in 0..1 {
+            transcript.absorb_exts(b, &answers);
         }
     }
     let state = transcript.state_digest(b);
@@ -3353,6 +3355,9 @@ fn emit_leaf_group(
     checks: LeafChecks,
     at: &mut u32,
 ) -> Result<Vec<(Ext, Ext)>, String> {
+    super::routines::prof_begin(b, "group");
+    #[allow(clippy::redundant_closure_call)]
+    let __poca_out = (|| {
     let frame = &plan.frame;
     let config = &frame.config;
     let refs = frame.airs.air_refs();
@@ -3687,6 +3692,9 @@ fn emit_leaf_group(
         );
     }
     Ok(walk.outputs.to_vec())
+    })();
+    super::routines::prof_end(b);
+    __poca_out
 }
 
 /// A leaf's tail after its groups: the sum of its shares `p · (1/q)`, less the

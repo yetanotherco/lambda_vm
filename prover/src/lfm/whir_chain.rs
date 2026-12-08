@@ -943,6 +943,9 @@ fn emit_chain(
     domain: &Domain<GoldilocksField>,
     weight_at: impl FnOnce(&mut LfmBuilder, &[Ext], &[Ext]) -> Ext,
 ) {
+    super::routines::prof_begin(b, "chain");
+    #[allow(clippy::redundant_closure_call)]
+    let __poca_out = (|| {
     assert_eq!(
         rounds.len(),
         shape.rounds(),
@@ -1220,6 +1223,9 @@ fn emit_chain(
         let value = emit_mle_eval(b, sent, &tail_alphas);
         b.assert_eq_ext(final_value, value);
     }
+    })();
+    super::routines::prof_end(b);
+    __poca_out
 }
 
 /// ★ The final-polynomial round's queries (`whir_chain::verify_final_against`
@@ -1802,6 +1808,9 @@ fn emit_shift_claims(
     mut claim: Ext,
     shift: &mut Vec<(Ext, Vec<Felt>, usize)>,
 ) -> Ext {
+    super::routines::prof_begin(b, "shift_claims");
+    #[allow(clippy::redundant_closure_call)]
+    let __poca_out = (|| {
     let depth = shape.current_depth(r);
     assert_eq!(
         folded_domain.log_size(),
@@ -1815,22 +1824,37 @@ fn emit_shift_claims(
     chain_draws::ext(gamma);
     let omega = *folded_domain.generator();
     let factors: Vec<FE> = (0..depth).map(|i| omega.pow(1u64 << i)).collect();
-    let mut power = gamma;
-    for (j, (bits, value)) in folds.iter().enumerate() {
-        if j > 0 {
-            power = b.emul(power, gamma);
-        }
-        let y = super::edsl::pow_bits(b, bits, &factors, FE::one());
-        let mut point = Vec::with_capacity(n_next);
-        point.push(y);
-        for i in 1..n_next {
-            let squared = b.mul(point[i - 1], point[i - 1]);
-            point.push(squared);
-        }
-        claim = b.emul_add(power, *value, claim);
+    let mut state = (claim, gamma);
+    let out = b.routine_seq(
+        || format!("shift-claim:d{depth}:n{n_next}"),
+        folds.len(),
+        &mut state,
+        |j| vec![folds[j].0[0].addr(), folds[j].1.addr()],
+        |b, st, j| {
+            let (bits, value) = &folds[j];
+            let (mut claim, mut power) = *st;
+            if j > 0 {
+                power = b.emul(power, gamma);
+            }
+            let y = super::edsl::pow_bits(b, bits, &factors, FE::one());
+            let mut point = Vec::with_capacity(n_next);
+            point.push(y);
+            for i in 1..n_next {
+                let squared = b.mul(point[i - 1], point[i - 1]);
+                point.push(squared);
+            }
+            claim = b.emul_add(power, *value, claim);
+            *st = (claim, power);
+            (power, point)
+        },
+    );
+    for (power, point) in out {
         shift.push((power, point, bound));
     }
-    claim
+    state.0
+    })();
+    super::routines::prof_end(b);
+    __poca_out
 }
 
 /// ★ The shift claims' share of the final weight: `Σ γ^{j+1}·eq(pow(y_j),
@@ -1864,17 +1888,37 @@ pub fn emit_shift_weight(
             alphas.len() - bound,
             "a shift claim's point has the successor's variables"
         );
-        let mut eq: Option<Ext> = None;
-        for (i, y) in point.iter().enumerate() {
-            let (low, slope) = prepared[bound - first + i];
-            let factor = b.emul_add(slope, y.as_ext(), low);
-            eq = Some(match eq {
-                None => factor,
-                Some(acc) => b.emul(acc, factor),
-            });
+    }
+    // Runs of claims of one bound, each a carried-weight routine loop.
+    let mut at = 0;
+    while at < shift.len() {
+        let bound = shift[at].2;
+        let mut end = at;
+        while end < shift.len() && shift[end].2 == bound {
+            end += 1;
         }
-        let eq = eq.expect("a shift claim has a variable");
-        weight = b.emul_add(*scale, eq, weight);
+        let run = &shift[at..end];
+        let _ = b.routine_seq(
+            || format!("shift-weight:n{}", run[0].1.len()),
+            run.len(),
+            &mut weight,
+            |j| vec![run[j].0.addr(), run[j].1[0].addr()],
+            |b, w, j| {
+                let (scale, point, bound) = &run[j];
+                let mut eq: Option<Ext> = None;
+                for (i, y) in point.iter().enumerate() {
+                    let (low, slope) = prepared[bound - first + i];
+                    let factor = b.emul_add(slope, y.as_ext(), low);
+                    eq = Some(match eq {
+                        None => factor,
+                        Some(acc) => b.emul(acc, factor),
+                    });
+                }
+                let eq = eq.expect("a shift claim has a variable");
+                *w = b.emul_add(*scale, eq, *w);
+            },
+        );
+        at = end;
     }
     weight
 }
@@ -2149,6 +2193,9 @@ impl RoundStorage {
         base: u32,
         shape: &ChainShape,
     ) -> Self {
+        super::routines::prof_begin(b, "storage_hint");
+        #[allow(clippy::redundant_closure_call)]
+        let __poca_out = (|| {
         let mut sumchecks: Vec<Vec<Vec<Ext>>> = Vec::new();
         let mut currents: Vec<Vec<(CurrentBlock, PathStore)>> = Vec::new();
         let mut nexts: Vec<Vec<(Vec<Ext>, PathStore)>> = Vec::new();
@@ -2222,6 +2269,7 @@ impl RoundStorage {
                 openings,
                 |q| vec![super::instr::Addr(u64::from(at0 + q as u32 * stride))],
                 1,
+                false,
                 |b, q| {
                     let mut at = at0 + q as u32 * stride;
                     let values = if r == 0 {
@@ -2295,6 +2343,9 @@ impl RoundStorage {
             next_caps,
             sent,
         }
+        })();
+        super::routines::prof_end(b);
+        __poca_out
     }
 
     /// The query openings, current and successor, borrowing this storage.

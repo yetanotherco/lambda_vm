@@ -180,6 +180,9 @@ pub struct LfmBuilder {
     pub(crate) rt: Option<Box<super::routines::Rt>>,
     /// PoC A: routine loops emit plainly (a scratch builder, or a body).
     plain: bool,
+    /// PoC A: a scratch builder's parent's constant pool (an address; 0:
+    /// none), read where its own has no entry. The parent outlives it.
+    parent_pool: usize,
 }
 
 /// A builder's part folder ([`LfmBuilder::fold_from_here`]).
@@ -483,6 +486,14 @@ impl LfmBuilder {
         if let Some(&addr) = self.const_pool.get(&key) {
             return addr;
         }
+        if self.parent_pool != 0 {
+            // SAFETY: a scratch builder lives inside its parent's routine call,
+            // which does not touch the parent's pool while the scratch runs.
+            let parent = unsafe { &*(self.parent_pool as *const HashMap<[u64; 4], Addr>) };
+            if let Some(&addr) = parent.get(&key) {
+                return addr;
+            }
+        }
         let out = self.alloc();
         self.push_instr(Instr::Const {
             out,
@@ -526,7 +537,11 @@ impl LfmBuilder {
         LfmBuilder {
             next_addr: self.next_addr,
             base: self.next_addr,
-            const_pool: self.const_pool.clone(),
+            parent_pool: if self.parent_pool != 0 {
+                self.parent_pool
+            } else {
+                &self.const_pool as *const HashMap<[u64; 4], Addr> as usize
+            },
             arena_schema: self.arena_schema.clone(),
             public_len: self.public_len,
             wrap_hash: self.wrap_hash,
@@ -564,7 +579,7 @@ impl LfmBuilder {
         anchors: impl Fn(usize) -> Vec<Addr>,
         body: impl Fn(&mut Self, usize) -> R,
     ) -> Vec<R> {
-        self.routine_loop_ext(key, count, anchors, 0, body)
+        self.routine_loop_ext(key, count, anchors, 0, false, body)
     }
 
     /// [`Self::routine_loop`] whose cells nobody inside reads are each read
@@ -575,12 +590,14 @@ impl LfmBuilder {
         count: usize,
         anchors: impl Fn(usize) -> Vec<Addr>,
         ext_reads: u64,
+        pow2: bool,
         body: impl Fn(&mut Self, usize) -> R,
     ) -> Vec<R> {
         if self.plain || count == 0 || !super::routines::layout_on() {
             return (0..count).map(|q| body(self, q)).collect();
         }
         assert!(self.base == 0 && self.sealed == 0, "a routine loop on a whole-program builder");
+        let t_scr = std::time::Instant::now();
         // The body's first-use constants, then the pads' zero, made here.
         let (probe, _) = self.scratch_run(&body, 0);
         for i in &probe.instrs {
@@ -593,6 +610,7 @@ impl LfmBuilder {
         let run1 = (count >= 2).then(|| self.scratch_run(&body, 1).0);
         let a0 = anchors(0);
         let a1 = if count >= 2 { anchors(1) } else { a0.clone() };
+        let t_scr2 = std::time::Instant::now();
         let made = super::routines::make_template(
             key(),
             &r0,
@@ -602,7 +620,7 @@ impl LfmBuilder {
             &self.const_addrs,
             zero,
             ext_reads,
-            false,
+            pow2,
         );
         let (tmpl, comp_anchor, abs) = match made {
             Ok(m) => m,
@@ -617,6 +635,8 @@ impl LfmBuilder {
                 return out;
             }
         };
+        super::routines::add_time(3, t_scr.elapsed());
+        let _ = t_scr2;
         let frame_len = tmpl.frame_len;
         let consts: Vec<u64> = tmpl
             .consts
@@ -629,7 +649,7 @@ impl LfmBuilder {
         let skip = rt.skip;
         let lp = rt.loops.len() as u32;
         rt.loops.push(super::routines::Loop {
-            seq: false,
+            seq: pow2,
             tmpl: tid,
             comp_anchor: comp_anchor.clone(),
             abs: abs.clone(),
@@ -650,6 +670,7 @@ impl LfmBuilder {
             }
             return out;
         }
+        let t_sk = std::time::Instant::now();
         for q in 0..count {
             let fb = self.next_addr;
             self.next_addr += frame_len;
@@ -689,6 +710,7 @@ impl LfmBuilder {
                 }
             }));
         }
+        super::routines::add_time(4, t_sk.elapsed());
         out
     }
 
@@ -722,54 +744,71 @@ impl LfmBuilder {
         }
         let zero = self.word_const(base_word(FE::zero()));
         let mut out = Vec::with_capacity(count);
-        let f0 = self.next_addr;
+        let mut lead = 0usize;
+        let mut f0 = self.next_addr;
         self.plain = true;
         out.push(body(self, state, 0));
         self.plain = false;
-        let first = self.next_addr;
-        let entry = state.shape_key();
-        let mut s1 = self.scratch();
-        let mut st1 = state.clone();
-        let ret1 = body(&mut s1, &mut st1, 1);
-        let run1 = super::routines::Run {
-            first,
-            end: s1.next_addr,
-            instrs: std::mem::take(&mut s1.instrs),
-            reads: std::mem::take(&mut s1.read_counts),
+        lead += 1;
+        let mut t_scratch;
+        let (first, frame, entry, st1, ret1, a1, a2, made) = loop {
+            let first = self.next_addr;
+            let entry = state.shape_key();
+            t_scratch = std::time::Instant::now();
+            let mut s1 = self.scratch();
+            let mut st1 = state.clone();
+            let ret1 = body(&mut s1, &mut st1, lead);
+            let run1 = super::routines::Run {
+                first,
+                end: s1.next_addr,
+                instrs: std::mem::take(&mut s1.instrs),
+                reads: std::mem::take(&mut s1.read_counts),
+            };
+            let frame = run1.end - run1.first;
+            let mut s2 = self.scratch();
+            s2.next_addr = first + frame;
+            s2.base = first + frame;
+            let mut st2 = st1.clone();
+            let _ = body(&mut s2, &mut st2, lead + 1);
+            let run2 = super::routines::Run {
+                first: first + frame,
+                end: s2.next_addr,
+                instrs: std::mem::take(&mut s2.instrs),
+                reads: std::mem::take(&mut s2.read_counts),
+            };
+            super::routines::add_time(0, t_scratch.elapsed());
+            let mut a1 = anchors(lead);
+            a1.push(Addr(first));
+            let mut a2 = anchors(lead + 1);
+            a2.push(Addr(first + frame));
+            let made = if st1.shape_key() != entry || st2.shape_key() != entry {
+                Err("the carried state changes shape".to_string())
+            } else {
+                super::routines::make_template(
+                    key(),
+                    &run1,
+                    Some(&run2),
+                    &a1,
+                    &a2,
+                    &self.const_addrs,
+                    zero,
+                    0,
+                    true,
+                )
+            };
+            if made.is_err() && lead == 1 && count >= 6 {
+                // Instance 1 may still read what only instance 0 had: emit
+                // it too and record from instances 2 and 3.
+                f0 = self.next_addr;
+                self.plain = true;
+                out.push(body(self, state, 1));
+                self.plain = false;
+                lead = 2;
+                continue;
+            }
+            break (first, frame, entry, st1, ret1, a1, a2, made);
         };
-        let frame = run1.end - run1.first;
-        let mut s2 = self.scratch();
-        s2.next_addr = first + frame;
-        s2.base = first + frame;
-        let mut st2 = st1.clone();
-        let _ = body(&mut s2, &mut st2, 2);
-        let run2 = super::routines::Run {
-            first: first + frame,
-            end: s2.next_addr,
-            instrs: std::mem::take(&mut s2.instrs),
-            reads: std::mem::take(&mut s2.read_counts),
-        };
-        let mut a1 = anchors(1);
-        a1.push(Addr(first));
-        let mut a2 = anchors(2);
-        a2.push(Addr(first + frame));
-        let made = if first - f0 != frame {
-            Err(format!("instance 0's frame {} against {frame}", first - f0))
-        } else if st1.shape_key() != entry || st2.shape_key() != entry {
-            Err("the carried state changes shape".into())
-        } else {
-            super::routines::make_template(
-                key(),
-                &run1,
-                Some(&run2),
-                &a1,
-                &a2,
-                &self.const_addrs,
-                zero,
-                0,
-                true,
-            )
-        };
+        let _ = (&entry, f0);
         let (tmpl, comp_anchor, abs) = match made {
             Ok(m) => m,
             Err(why) => {
@@ -778,7 +817,7 @@ impl LfmBuilder {
                     .fallbacks
                     .push(format!("{}: {why}", key()));
                 self.plain = true;
-                for q in 1..count {
+                for q in lead..count {
                     out.push(body(self, state, q));
                 }
                 self.plain = false;
@@ -799,7 +838,7 @@ impl LfmBuilder {
             consts: consts.clone(),
         });
         if !skip {
-            for q in 1..count {
+            for q in lead..count {
                 let start = self.instrs.len();
                 let fb = self.next_addr;
                 self.plain = true;
@@ -812,13 +851,14 @@ impl LfmBuilder {
             }
             return out;
         }
-        for q in 1..count {
+        let t_skip = std::time::Instant::now();
+        for q in lead..count {
             let fb = self.next_addr;
             self.next_addr += frame;
             self.read_counts.resize(self.read_counts.len() + frame as usize, 0);
-            let mut aq = match q {
-                1 => a1.clone(),
-                2 => a2.clone(),
+            let mut aq = match q - lead {
+                0 => a1.clone(),
+                1 => a2.clone(),
                 _ => {
                     let mut a = anchors(q);
                     a.push(Addr(fb));
@@ -842,11 +882,13 @@ impl LfmBuilder {
             }
             let pos = self.instrs.len();
             self.rt.as_mut().unwrap().sinst.push(super::routines::SInst { pos, lp, fb, bases });
+            // The template's own cells move with the frame; the previous
+            // instance's, read from the frame's start back.
             let map = |a: Addr| {
                 if (first..first + frame).contains(&a.0) {
                     Addr(fb + a.0 - first)
                 } else if (f0..first).contains(&a.0) {
-                    Addr(fb - frame + a.0 - f0)
+                    Addr(fb - (first - a.0))
                 } else {
                     a
                 }
@@ -854,6 +896,8 @@ impl LfmBuilder {
             out.push(ret1.relocate(&map));
             *state = st1.map_cells(&map);
         }
+        super::routines::add_time(1, t_skip.elapsed());
+        super::routines::add_count((count - lead) as u64);
         out
     }
 

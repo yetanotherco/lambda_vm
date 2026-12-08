@@ -56,6 +56,63 @@ thread_local! {
     static CENSUS: RefCell<Option<Census>> = const { RefCell::new(None) };
 }
 
+thread_local! {
+    static WALK_NS: std::cell::Cell<[u64; 5]> = const { std::cell::Cell::new([0; 5]) };
+}
+
+/// PoC A walk counters: 0 scratch runs (carried loops), 1 skipped instances
+/// (carried loops), 2 skipped instances counted.
+pub(crate) fn add_time(i: usize, d: std::time::Duration) {
+    WALK_NS.with(|c| {
+        let mut v = c.get();
+        v[i] += d.as_nanos() as u64;
+        c.set(v);
+    });
+}
+
+pub(crate) fn add_count(n: u64) {
+    WALK_NS.with(|c| {
+        let mut v = c.get();
+        v[2] += n;
+        c.set(v);
+    });
+}
+
+pub(crate) fn take_walk() -> [u64; 5] {
+    WALK_NS.with(|c| c.replace([0; 5]))
+}
+
+thread_local! {
+    static PROF: RefCell<Option<(Vec<(usize, &'static str)>, Vec<&'static str>)>> =
+        const { RefCell::new(None) };
+}
+
+pub(crate) fn prof_arm() {
+    PROF.with_borrow_mut(|p| *p = Some((vec![(0, "top")], vec!["top"])));
+}
+
+pub(crate) fn prof_take() -> Vec<(usize, &'static str)> {
+    PROF.with_borrow_mut(|p| p.take().map(|x| x.0).unwrap_or_default())
+}
+
+pub(crate) fn prof_begin(b: &super::builder::LfmBuilder, name: &'static str) {
+    PROF.with_borrow_mut(|p| {
+        if let Some((ev, st)) = p.as_mut() {
+            ev.push((b.instrs().len(), name));
+            st.push(name);
+        }
+    });
+}
+
+pub(crate) fn prof_end(b: &super::builder::LfmBuilder) {
+    PROF.with_borrow_mut(|p| {
+        if let Some((ev, st)) = p.as_mut() {
+            st.pop();
+            ev.push((b.instrs().len(), st.last().copied().unwrap_or("top")));
+        }
+    });
+}
+
 /// Arms a census on this thread.
 pub(crate) fn arm() {
     CENSUS.with_borrow_mut(|c| *c = Some(Census::default()));
@@ -409,11 +466,32 @@ mod census_corpus {
             )?;
             let b3_lean = plan.closed_block_builder().b3_lean();
             // The verifier's walk.
+            let _ = super::take_walk();
+            let profile = std::env::var_os("POCA_PROFILE").is_some();
+            if profile {
+                super::prof_arm();
+            }
             let t = Instant::now();
             let mut b = plan.closed_block_builder();
             b.set_routine_skip();
             plan.walk_closed_onto(&mut b)?;
+            if profile {
+                let ev = super::prof_take();
+                let mut by: BTreeMap<&str, [usize; NUM_CHIPS]> = BTreeMap::new();
+                let instrs = b.instrs();
+                for (n, w) in ev.windows(2).map(|w| (w[0], w[1].0)).chain(ev.last().map(|&l| (l, instrs.len()))) {
+                    let (from, name) = n;
+                    let e = by.entry(name).or_default();
+                    for i in &instrs[from..w] {
+                        let (c, k) = chip_rows_of(i);
+                        e[c] += k;
+                    }
+                }
+                let tot: BTreeMap<&str, usize> = by.iter().map(|(k, v)| (*k, v.iter().sum())).collect();
+                println!("POCA-P {}", serde_json::json!({"block": block, "rows": tot, "by_chip": by}));
+            }
             let walk_s = t.elapsed().as_secs_f64();
+            let walk_parts = super::take_walk();
             let t = Instant::now();
             let (instrs, reads, next, rt, zero) = b.finish_skipped();
             let fallbacks = rt.fallbacks.clone();
@@ -479,6 +557,9 @@ mod census_corpus {
                     "slots": stamps.slot_count, "pieces": stamps.pieces, "lines": stamps.lines,
                     "seq_s": stamps.seq, "seq_loops": stamps.seq_loops, "seq_instances": stamps.seq_instances,
                     "seq_fallback_loops": stamps.seq_fallback_loops,
+                    "walk_seq_scratch_ms": walk_parts[0] as f64 / 1e6, "walk_seq_skip_ms": walk_parts[1] as f64 / 1e6,
+                    "walk_seq_skipped": walk_parts[2],
+                    "walk_loop_scratch_ms": walk_parts[3] as f64 / 1e6, "walk_loop_skip_ms": walk_parts[4] as f64 / 1e6,
                     "templates": templates, "loops": loops, "instances": instances,
                     "residue_rows": residue_rows, "rows": totals.iter().sum::<usize>(),
                     "rows_by_chip": totals, "fallbacks": fallbacks,

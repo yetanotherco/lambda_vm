@@ -295,8 +295,9 @@ pub fn emit_stacked_verify_chains(
         "every stacked polynomial has the stack's variables"
     );
 
-    for value in values {
-        transcript.absorb_ext(b, *value);
+    #[allow(clippy::never_loop)]
+    for _ in 0..1 {
+        transcript.absorb_exts(b, values);
     }
     let gamma = transcript.sample_ext(b);
     let weights = emit_challenge_powers(b, gamma, values.len());

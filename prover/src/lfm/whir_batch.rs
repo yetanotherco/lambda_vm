@@ -277,6 +277,9 @@ pub(crate) fn emit_ladders(
     plan: &ArguePlan,
     ladder: GkrLadder,
 ) -> (Vec<ClassClaim>, Vec<(Ext, Ext)>) {
+    super::routines::prof_begin(b, "ladders");
+    #[allow(clippy::redundant_closure_call)]
+    let __poca_out = (|| {
     let n = plan.shapes.len();
     assert_eq!(bus_outputs.len(), plan.trees(), "one bus output per tree");
     assert_eq!(gkr.len(), plan.bins.len(), "one ladder per bin");
@@ -296,10 +299,11 @@ pub(crate) fn emit_ladders(
                 (0..plan.chunks[t].count).map(move |j| (t, first + j))
             })
             .collect();
-        for &(_, tree) in &members {
-            transcript.absorb_ext(b, proof.bus_outputs[tree].0);
-            transcript.absorb_ext(b, proof.bus_outputs[tree].1);
-        }
+        let flat: Vec<Ext> = members
+            .iter()
+            .flat_map(|&(_, tree)| [proof.bus_outputs[tree].0, proof.bus_outputs[tree].1])
+            .collect();
+        transcript.absorb_exts(b, &flat);
         let heights: Vec<usize> = members.iter().map(|&(t, _)| plan.tree_vars(t)).collect();
         // Every step's relations, degree and counts: the host's own schedule,
         // from the heights and the format alone.
@@ -333,11 +337,8 @@ pub(crate) fn emit_ladders(
                 assert_eq!(evaluations.len(), step.degree, "the step's degree");
             }
             let rounds = super::whir_poly::emit_absorb_sample_rounds(b, transcript, &wires.sumcheck);
-            for h in &wires.halves {
-                for v in h {
-                    transcript.absorb_ext(b, *v);
-                }
-            }
+            let flat: Vec<Ext> = wires.halves.iter().flatten().copied().collect();
+            transcript.absorb_exts(b, &flat);
             // `c₁`, then `c₂` — its own draw, never `c₁` again — when a tree
             // of the step descends two layers: on the diagonal `c₂ = c₁` the
             // plane cannot see `p₀₁ + δ, p₁₀ − δ`.
@@ -430,6 +431,9 @@ pub(crate) fn emit_ladders(
         .map(|o| o.expect("every table has its output"))
         .collect();
     (claims, outputs)
+    })();
+    super::routines::prof_end(b);
+    __poca_out
 }
 
 /// The ladders' messages a class carries: every tree's output and one
@@ -454,6 +458,9 @@ pub(crate) fn emit_argue_rest(
     local: bool,
     beta: Ext,
 ) -> Vec<(Vec<Ext>, Vec<Ext>)> {
+    super::routines::prof_begin(b, "argue_rest");
+    #[allow(clippy::redundant_closure_call)]
+    let __poca_out = (|| {
     let n = shapes.len();
     assert_eq!(plan.shapes.len(), n, "the plan is over these tables");
     assert_eq!(pairs.len(), n, "one pair set per table");
@@ -605,11 +612,8 @@ pub(crate) fn emit_argue_rest(
     let rebuilt = rebuilt.expect("a proof argues a table");
     // The host's `BatchMismatch`.
     b.assert_eq_ext(rebuilt, residual);
-    for values in proof.factor_values {
-        for v in values {
-            transcript.absorb_ext(b, *v);
-        }
-    }
+    let flat: Vec<Ext> = proof.factor_values.iter().flatten().copied().collect();
+    transcript.absorb_exts(b, &flat);
 
     // ── Rd ──
     let mut tables = Vec::with_capacity(n);
@@ -638,6 +642,9 @@ pub(crate) fn emit_argue_rest(
         }
     }
     tables
+    })();
+    super::routines::prof_end(b);
+    __poca_out
 }
 
 /// A table's column claims when every committed factor reads its column
