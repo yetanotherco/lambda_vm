@@ -340,7 +340,15 @@ enum Commands {
         inputs: Option<PathBuf>,
 
         /// The directory `--inputs` writes its proofs to
-        #[arg(long, value_hint = ValueHint::DirPath, requires = "inputs")]
+        // Also `conflicts_with = "output"`: clap drops the `requires` when a
+        // present `--output` conflicts with `--inputs`, which would let
+        // `--output-dir` be ignored silently.
+        #[arg(
+            long,
+            value_hint = ValueHint::DirPath,
+            requires = "inputs",
+            conflicts_with = "output"
+        )]
         output_dir: Option<PathBuf>,
 
         /// Recursion pipeline (levels)
