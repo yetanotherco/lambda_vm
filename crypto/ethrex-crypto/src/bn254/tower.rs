@@ -1,6 +1,6 @@
 //! Fp6 = Fp2[v]/(v³−ξ), Fp12 = Fp6[w]/(w²−v), ξ = 9+u.
 //! All coefficients are ordinary residues and every Fp2 operation is a single call.
-use super::constants::{FROB, X};
+use super::constants::{FROB, MODULUS, X};
 use super::field::{Fp, Fp2};
 use crate::curve::Field;
 
@@ -10,6 +10,8 @@ const XI: Fp2 = Fp2(Fp::small(9), Fp::ONE);
 pub(super) struct Fp6(Fp2, Fp2, Fp2);
 
 impl Fp6 {
+    const ZERO: Self = Self(Fp2::ZERO, Fp2::ZERO, Fp2::ZERO);
+
     fn add(&self, b: &Self) -> Self {
         Self(self.0.add(&b.0), self.1.add(&b.1), self.2.add(&b.2))
     }
@@ -65,13 +67,54 @@ impl Fp6 {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Fp12(Fp6, Fp6);
 
+#[derive(Clone, Copy)]
+pub(crate) struct Witness {
+    pub(super) root: Fp12,
+    scale: Fp6,
+}
+
+impl Witness {
+    pub(crate) fn decode(bytes: &[u8; crate::pairing_advice::PAYLOAD_LEN]) -> Option<Self> {
+        let mut coeffs = [Fp2::ZERO; 9];
+        for (coeff, bytes) in coeffs.iter_mut().zip(bytes.chunks_exact(64)) {
+            let field = |bytes| crate::pairing_advice::decode_field(bytes, &MODULUS).map(Fp);
+            *coeff = Fp2(field(&bytes[..32])?, field(&bytes[32..])?);
+        }
+        let [a0, a1, a2, b0, b1, b2, w0, w1, w2] = coeffs;
+        let root = Fp12(Fp6(a0, a1, a2), Fp6(b0, b1, b2));
+        let scale = Fp6(w0, w1, w2);
+        (!root.is_zero() && scale != Fp6::ZERO).then_some(Self { root, scale })
+    }
+
+    pub(super) fn accepts(&self, folded: &Fp12) -> bool {
+        let p = self.root.frob();
+        let p2 = p.frob();
+        let p3 = p2.frob();
+        // F·c^(6u+2+p+p³) = w·c^(p²), with c and w nonzero.
+        folded.mul(&p).mul(&p3) == Fp12(p2.0.mul(&self.scale), p2.1.mul(&self.scale))
+    }
+}
+
 impl Fp12 {
+    #[cfg(all(
+        not(target_arch = "riscv64"),
+        any(test, feature = "pairing-witness-host")
+    ))]
+    pub(super) fn to_ark(self) -> ark_bn254::Fq12 {
+        let convert = |Fp6(a, b, c)| ark_bn254::Fq6::new(a.to_ark(), b.to_ark(), c.to_ark());
+        ark_bn254::Fq12::new(convert(self.0), convert(self.1))
+    }
+
+    fn is_zero(&self) -> bool {
+        self.0 == Fp6::ZERO && self.1 == Fp6::ZERO
+    }
+
     pub const ONE: Self = Self(
         Fp6(Fp2::ONE, Fp2::ZERO, Fp2::ZERO),
         Fp6(Fp2::ZERO, Fp2::ZERO, Fp2::ZERO),
     );
 
-    fn mul(&self, b: &Self) -> Self {
+    pub(super) fn mul(&self, b: &Self) -> Self {
         let aa = self.0.mul(&b.0);
         let bb = self.1.mul(&b.1);
         Self(
@@ -106,7 +149,7 @@ impl Fp12 {
     fn conjugate(&self) -> Self {
         Self(self.0, self.1.neg())
     }
-    fn inverse(&self) -> Self {
+    pub(super) fn inverse(&self) -> Self {
         let k = self
             .0
             .mul(&self.0)
@@ -146,7 +189,11 @@ impl Fp12 {
         }
         a
     }
-    pub fn final_exponent(&self) -> Self {
+    pub(super) fn is_pairing_one(&self) -> bool {
+        !self.is_zero() && self.final_exponent() == Self::ONE
+    }
+
+    fn final_exponent(&self) -> Self {
         let t = self.conjugate().mul(&self.inverse());
         let m = t.frob().frob().mul(&t); // (p^6-1)(p²+1)
         let x = m.exp_x();
@@ -184,6 +231,17 @@ mod tests {
     fn ark(v: Fp2) -> Fq2 {
         let canonical = |f: Fp| Fq::from_bigint(BigInt(f.0)).unwrap();
         Fq2::new(canonical(v.0), canonical(v.1))
+    }
+
+    #[test]
+    fn zero_miller_product_cannot_pass_either_check() {
+        let zero = Fp12(Fp6::ZERO, Fp6::ZERO);
+        let witness = Witness {
+            root: Fp12::ONE,
+            scale: Fp12::ONE.0,
+        };
+        assert!(!zero.is_pairing_one());
+        assert!(!witness.accepts(&zero));
     }
 
     #[test]

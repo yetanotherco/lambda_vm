@@ -63,21 +63,21 @@ pub(crate) fn verify_kzg_proof(
     proof: &[u8; 48],
 ) -> Result<(), CryptoError> {
     #[cfg(target_arch = "riscv64")]
-    if let Some(answer) = crate::kzg_fast::verify_kzg_proof(commitment, z, y, proof) {
-        return answer;
-    }
-    let answer = verify_in_software(commitment, z, y, proof);
-    #[cfg(all(test, not(target_arch = "riscv64")))]
+    return crate::verify_kzg_proof_with_witness(commitment, z, y, proof, None);
+    #[cfg(not(target_arch = "riscv64"))]
     {
-        let fast = crate::kzg_fast::verify_kzg_proof(commitment, z, y, proof)
-            .expect("the host's work area is inside one window");
-        assert_eq!(
-            format!("{fast:?}"),
-            format!("{answer:?}"),
-            "the field-call check and the software check disagree"
-        );
+        let answer = verify_in_software(commitment, z, y, proof);
+        #[cfg(test)]
+        {
+            let fast = crate::verify_kzg_proof_with_witness(commitment, z, y, proof, None);
+            assert_eq!(
+                format!("{fast:?}"),
+                format!("{answer:?}"),
+                "the field-call check and the software check disagree"
+            );
+        }
+        answer
     }
-    answer
 }
 
 /// KZG verification over arkworks with cached line coefficients for the two G2 points.

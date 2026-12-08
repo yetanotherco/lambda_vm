@@ -37,7 +37,9 @@ pub fn main() {
     use gp2_trie::{StateError, WitnessIndex, WitnessState};
 
     let input = lambda_vm_syscalls::syscalls::get_private_input_slice();
-    let crypto = crypto::LambdaCrypto;
+    let (input, records) =
+        lambda_vm_ethrex_crypto::pairing_advice::split_input(input).expect("invalid LPR1 envelope");
+    let crypto = crypto::LambdaCrypto::new(records);
 
     // `stateless::run_with_stage` for the BPO2 schema, in one pass over one decoded
     // view, its statement fields read on the way. Each check is GP2's

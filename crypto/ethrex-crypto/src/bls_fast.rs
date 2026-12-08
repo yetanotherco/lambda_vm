@@ -13,6 +13,11 @@ use field::{Fp, Fp2, MapField};
 
 pub(super) use map::{map_fp2_to_g2, map_fp_to_g1};
 pub(super) use pairing::pairing_check;
+#[cfg(all(
+    not(target_arch = "riscv64"),
+    any(test, feature = "pairing-witness-host")
+))]
+pub(crate) use pairing::raw_pairing;
 
 const B1: Fp = Fp::small(4);
 const B2: Fp2 = Fp2::new(B1, B1);

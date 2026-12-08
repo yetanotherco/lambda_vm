@@ -130,7 +130,17 @@ pub(super) fn mul(p: &[u8], scalar: &[u8]) -> Result<[u8; 64], CryptoError> {
     Ok(encode(&p.mul(scalar)))
 }
 
-pub(super) fn pairing(pairs: &[(&[u8], &[u8])]) -> Result<bool, CryptoError> {
+pub(crate) use tower::Witness;
+
+pub(super) fn pairing(
+    pairs: &[(&[u8], &[u8])],
+    witness: Option<&Witness>,
+) -> Result<bool, CryptoError> {
+    let mut active = active_pairs(pairs)?;
+    Ok(active.is_empty() || pairing::check(&mut active, witness))
+}
+
+fn active_pairs(pairs: &[(&[u8], &[u8])]) -> Result<Vec<pairing::Pair>, CryptoError> {
     let mut active = Vec::new();
     let read_g1 = |bytes: &[u8]| g1(bytes, "G1 must be 64 bytes", "G1 not on BN254 curve");
     let mut terms = pairs.iter().peekable();
@@ -151,5 +161,32 @@ pub(super) fn pairing(pairs: &[(&[u8], &[u8])]) -> Result<bool, CryptoError> {
             active.push(pairing::Pair::new(p, q));
         }
     }
-    Ok(active.is_empty() || pairing::check(&mut active))
+    Ok(active)
+}
+
+#[cfg(all(
+    not(target_arch = "riscv64"),
+    any(test, feature = "pairing-witness-host")
+))]
+pub(crate) fn raw_pairing(
+    pairs: &[(&[u8], &[u8])],
+    witness: Option<&Witness>,
+) -> Result<Option<ark_bn254::Fq12>, CryptoError> {
+    let mut active = active_pairs(pairs)?;
+    Ok((!active.is_empty())
+        .then(|| pairing::miller(&mut active, witness.map(|witness| &witness.root)).to_ark()))
+}
+
+#[cfg(all(
+    not(target_arch = "riscv64"),
+    any(test, feature = "pairing-witness-host")
+))]
+pub(crate) use constants::X;
+
+#[cfg(test)]
+pub(crate) fn accepts_folded(pairs: &[(&[u8], &[u8])], witness: &Witness) -> bool {
+    witness.accepts(&pairing::miller(
+        &mut active_pairs(pairs).unwrap(),
+        Some(&witness.root),
+    ))
 }
