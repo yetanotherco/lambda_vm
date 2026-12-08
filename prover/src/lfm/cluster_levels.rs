@@ -1193,6 +1193,13 @@ fn prove_range_wrap(
                 .collect();
             let mut file = range_compression_header(compression, map);
             let header_and_map = file.len();
+            let points = match DEFERRED_POINTS.lock().unwrap().take() {
+                Some(handle) if points.is_empty() => handle
+                    .join()
+                    .map_err(|_| "the leaf points thread panicked".to_string())??,
+                _ => points,
+            };
+            clock.mark("leaf-points-joined");
             put_group_point_sets(&mut file, &points)?;
             let point_bytes = file.len() - header_and_map;
             let body = encode_wrap(plan, artifacts, &proof, &digests)?;
@@ -1682,7 +1689,7 @@ fn prove_built_join(
         (proof, claims)
     });
     let (proof, streamed) = proof?;
-    let points = leaf_points(children, claims?, &proof)?;
+    let points = leaf_points(children, claims?, &proof.public_words)?;
     clock.mark("join-leaves-checked");
     clock.mark("leaf-points-done");
     Ok((proof, points, streamed))
@@ -1738,16 +1745,21 @@ fn prove_filled_join(
 /// Each digested leaf's points from its reduced claims, once the claims'
 /// columns digest (as the join's leg digests them) is the one the join
 /// published for that leaf: the last `2·N` words, leaf `k`'s at `2k`.
+/// PoC: the join's leaf points computed beside the wrap ([`JoinLevel`]'s
+/// prove), joined where the file is encoded.
+static DEFERRED_POINTS: std::sync::Mutex<
+    Option<std::thread::JoinHandle<Result<LeafPoints, String>>>,
+> = std::sync::Mutex::new(None);
+
 fn leaf_points(
     children: &[WlfmChild],
     claims: Vec<Vec<super::wlfm::ReducedPrefix>>,
-    join: &WlfmProof,
+    words: &[(u32, super::LfmWord)],
 ) -> Result<LeafPoints, String> {
     use super::wlfm_leg::DIGEST_PUBLIC_WORDS;
     if claims.is_empty() {
         return Ok(Vec::new());
     }
-    let words = &join.public_words;
     let top = words
         .len()
         .checked_sub(DIGEST_PUBLIC_WORDS * children.len())
@@ -1882,7 +1894,14 @@ impl BuiltJoin {
         } else {
             Vec::new()
         };
-        let points = leaf_points(&self.children, claims, &proof)?;
+        // The points (and the check of each leaf's digest against the join's
+        // words) beside the wrap: the file's encoding joins them.
+        let children = self.children;
+        let words = proof.public_words.clone();
+        *DEFERRED_POINTS.lock().unwrap() = Some(std::thread::spawn(move || {
+            leaf_points(&children, claims, &words)
+        }));
+        let points = Vec::new();
         if !self.leaves_checked_beside {
             clock.mark("join-leaves-checked");
         }
