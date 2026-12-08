@@ -383,7 +383,7 @@ pub(crate) fn level_plan_measured(
     measure: bool,
 ) -> Result<WhirBlockPlan, String> {
     level_plan_with(
-        elf,
+        elf.into(),
         proof_options,
         format,
         statement,
@@ -399,7 +399,7 @@ pub(crate) fn level_plan_measured(
 /// [`level_plan_measured`]'s (a verifier never measures).
 #[allow(clippy::too_many_arguments)]
 fn level_plan_with(
-    elf: &[u8],
+    program: crate::block_whir::BlockProgram<'_>,
     proof_options: &crate::ProofOptions,
     format: &crate::block_whir::BlockFormat,
     statement: crate::block_whir::BlockStatement<'_>,
@@ -409,13 +409,13 @@ fn level_plan_with(
 ) -> Result<WhirBlockPlan, String> {
     crate::base_only::refuse_recursion()?;
     check_base(&format.zf.base)?;
-    let plan = WhirBlockPlan::derive_blake3_with_share(
-        elf,
+    let plan = WhirBlockPlan::derive_blake3_with_share_from(
+        program,
         proof_options,
         format,
         statement,
         1,
-        prepared_roots,
+        prepared_roots.into(),
         measure,
         cap_mux,
     )?;
@@ -2823,6 +2823,15 @@ pub(crate) fn verify_blake3_block_compression(
     file: &[u8],
     compression: ProofCompression,
 ) -> Result<(), String> {
+    verify_block_compression_for_program(elf.into(), statement, file, compression)
+}
+
+pub(super) fn verify_block_compression_for_program(
+    program: crate::block_whir::BlockProgram<'_>,
+    statement: crate::block_whir::BlockStatement<'_>,
+    file: &[u8],
+    compression: ProofCompression,
+) -> Result<(), String> {
     use super::last_level::{
         LAST_FILE_VERSION_COMPRESSION, compression_file_parts, take_group_point_sets,
     };
@@ -2836,7 +2845,7 @@ pub(crate) fn verify_blake3_block_compression(
     let last = compression.last();
     check_last_level_format(last)?;
     refuse_a_panic(|| {
-        let mut plan = verifier_level_plan(elf, &format, statement, CapMux::Packed)?;
+        let mut plan = verifier_level_plan_program(program, &format, statement, CapMux::Packed)?;
         stamp_plan(lap.take());
         let verdict = verify_levels_with_points(
             &plan,
@@ -2891,8 +2900,18 @@ pub fn pin_family(
 /// `format.zf` (never the process's), the share form `p · (1/q)` and the cap
 /// check `cap_mux`, named before any program is emitted. Neither the share
 /// form nor the cap check is read from the environment.
+#[cfg(test)]
 pub(crate) fn verifier_level_plan(
     elf: &[u8],
+    format: &crate::block_whir::BlockFormat,
+    statement: crate::block_whir::BlockStatement<'_>,
+    cap_mux: CapMux,
+) -> Result<WhirBlockPlan, String> {
+    verifier_level_plan_program(elf.into(), format, statement, cap_mux)
+}
+
+fn verifier_level_plan_program(
+    program: crate::block_whir::BlockProgram<'_>,
     format: &crate::block_whir::BlockFormat,
     statement: crate::block_whir::BlockStatement<'_>,
     cap_mux: CapMux,
@@ -2902,7 +2921,7 @@ pub(crate) fn verifier_level_plan(
         panic!("a test's derivation panic");
     }
     let options = super::proof::block_base_options_under(&format.zf);
-    verifier_level_plan_with(elf, &options, format, statement, cap_mux)
+    verifier_level_plan_with(program, &options, format, statement, cap_mux)
 }
 
 /// Tests only: a BLAKE3 verifier's level plan under the fixture's proof
@@ -2914,7 +2933,7 @@ pub(crate) fn verifier_level_plan_for_test(
     format: &crate::block_whir::BlockFormat,
     statement: crate::block_whir::BlockStatement<'_>,
 ) -> Result<WhirBlockPlan, String> {
-    verifier_level_plan_with(elf, proof_options, format, statement, CapMux::Packed)
+    verifier_level_plan_with(elf.into(), proof_options, format, statement, CapMux::Packed)
 }
 
 /// [`verifier_level_plan`] under the caller's proof options: the fixture
@@ -2923,14 +2942,14 @@ pub(crate) fn verifier_level_plan_for_test(
 /// chip, so nothing on the verifier's path reads them, and the programs are
 /// the measured plan's (`a_lean_level_plan_emits_the_measured_plans_program`).
 fn verifier_level_plan_with(
-    elf: &[u8],
+    program: crate::block_whir::BlockProgram<'_>,
     proof_options: &crate::ProofOptions,
     format: &crate::block_whir::BlockFormat,
     statement: crate::block_whir::BlockStatement<'_>,
     cap_mux: CapMux,
 ) -> Result<WhirBlockPlan, String> {
     level_plan_with(
-        elf,
+        program,
         proof_options,
         format,
         statement,
@@ -3028,7 +3047,8 @@ pub(crate) fn verify_block_levels_under(
     last: &WlfmProof,
     points: &[TablePoints],
 ) -> Result<(), String> {
-    let mut plan = verifier_level_plan_with(elf, proof_options, format, statement, CapMux::Packed)?;
+    let mut plan =
+        verifier_level_plan_with(elf.into(), proof_options, format, statement, CapMux::Packed)?;
     let points: Vec<_> = points.iter().map(Vec::as_slice).collect();
     verify_levels_with_digests(&plan, stop, super::last_level::last_level()?, last, &points)?;
     plan.keep_verified_roots();
@@ -4111,6 +4131,38 @@ pub(super) fn prove_block_levels_format(
     last: LastLevel,
     stream_wrap: bool,
 ) -> Result<LevelsRun, String> {
+    crate::base_only::refuse_recursion()?;
+    prove_block_levels_program(
+        elf.into(),
+        input,
+        base_options,
+        format,
+        options,
+        stop,
+        beside,
+        build_beside,
+        greedy_lean_tail,
+        last,
+        stream_wrap,
+    )
+}
+
+/// The levels driver with an optional preloaded guest.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prove_block_levels_program(
+    program: crate::block_whir::BlockProgram<'_>,
+    input: &[u8],
+    base_options: &crate::ProofOptions,
+    format: &crate::block_whir::BlockFormat,
+    options: &crate::block_whir::BlockOptions,
+
+    stop: LevelStop,
+    beside: bool,
+    build_beside: bool,
+    greedy_lean_tail: bool,
+    last: LastLevel,
+    stream_wrap: bool,
+) -> Result<LevelsRun, String> {
     use super::executor::{ArenaPiece, StreamedExecution};
     use super::word::LfmWord;
 
@@ -4232,7 +4284,7 @@ pub(super) fn prove_block_levels_format(
             ));
         }
     };
-    let (elf_ref, opts_ref, format_ref) = (elf, base_options, format);
+    let (elf_ref, opts_ref, format_ref) = (program, base_options, format);
     let plan_ref = &plan_cell;
     let mut times = LevelsTimes::default();
     // What level 1's thread hands back: when the plan and the program were
@@ -4331,12 +4383,13 @@ pub(super) fn prove_block_levels_format(
             let make = |statement: &crate::block_whir::OwnedBlockStatement,
                         roots: &[crate::block_whir::PreparedRoots]| {
                 on_program_pool(pool, || -> Result<Made, String> {
-                    let mut plan = level_plan_measured(
+                    let mut plan = level_plan_with(
                         elf_ref,
                         opts_ref,
                         format_ref,
                         statement.view(),
                         Some(roots),
+                        None,
                         false,
                     )?;
                     plan.greedy_lean_tail = greedy_lean_tail;
@@ -4668,7 +4721,7 @@ pub(super) fn prove_block_levels_format(
                 statement_early_on.then_some(&observe_early);
             if format.local_lookups() {
                 crate::block_whir::prove_block_whir_local_observed_early(
-                    elf,
+                    program,
                     input,
                     base_options,
                     format,
@@ -4679,7 +4732,7 @@ pub(super) fn prove_block_levels_format(
                 )
             } else {
                 crate::block_whir::prove_block_whir_observed_early(
-                    elf,
+                    program,
                     input,
                     base_options,
                     format,

@@ -302,7 +302,7 @@ impl TableCounts {
 }
 
 /// Error type for the prover crate.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Error {
     /// Failed to load ELF binary
     ElfLoad(String),
@@ -314,6 +314,8 @@ pub enum Error {
     Execution(String),
     /// STARK proving failed
     Prover(String),
+    /// A lost TCP peer that can be reconnected for a fresh cluster attempt.
+    ClusterTransport(String),
     /// Proof contains invalid table_counts (e.g. zero for a required table)
     InvalidTableCounts(String),
     /// A non-final continuation epoch contains the program-terminating
@@ -343,7 +345,7 @@ impl fmt::Display for Error {
                 write!(f, "program does not contain an ECALL (halt) instruction")
             }
             Error::Execution(msg) => write!(f, "execution error: {msg}"),
-            Error::Prover(msg) => write!(f, "proving error: {msg}"),
+            Error::Prover(msg) | Error::ClusterTransport(msg) => write!(f, "proving error: {msg}"),
             Error::InvalidTableCounts(msg) => write!(f, "invalid table_counts: {msg}"),
             Error::HaltInNonFinalEpoch => {
                 write!(

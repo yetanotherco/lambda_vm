@@ -1,0 +1,19 @@
+[package]
+name = "ethproofs-realtime"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Resident coordinator and worker for Ethereum block proofs"
+
+[workspace]
+
+[dependencies]
+prover = { path = "../../prover", package = "lambda-vm-prover" }
+clap = { version = "4.3.10", features = ["derive"] }
+env_logger = "0.11"
+tikv-jemallocator = "0.6"
+tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
+tikv-jemalloc-sys = { version = "0.6", default-features = false }
+
+[features]
+cuda = ["prover/cuda"]

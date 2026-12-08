@@ -14,7 +14,7 @@ pub(in crate::block_whir) struct Job<'a> {
     pub end: usize,
     pub worker: Option<&'a tcp::Worker<'a>>,
     pub clock: Clock,
-    coordinator_failure: Option<&'a std::sync::OnceLock<String>>,
+    coordinator_failure: Option<&'a std::sync::OnceLock<Error>>,
     /// The coordinator commits its own streamed groups.
     coordinator_commits: bool,
     /// Labels by owner ([`Self::with_owner_labels`]), or `None`: a streamed
@@ -243,7 +243,7 @@ impl<'a> Job<'a> {
 
     /// The coordinator commits its streamed groups under owner labels: no
     /// base to wait for; `failure` cancels its build.
-    pub(super) fn with_own_commits(mut self, failure: &'a std::sync::OnceLock<String>) -> Self {
+    pub(super) fn with_own_commits(mut self, failure: &'a std::sync::OnceLock<Error>) -> Self {
         self.coordinator_commits = true;
         self.coordinator_failure = Some(failure);
         self
@@ -1901,7 +1901,13 @@ pub(in crate::block_whir) fn prove_local(
         .map(|&(_, n)| n as u8)
         .collect::<Vec<_>>();
     let statement = laid.statement(&heights);
-    let frame = block_frame(statement, elf, opts, format)?;
+    let frame = block_frame_laps(
+        statement,
+        BlockProgram::loaded(elf, program),
+        opts,
+        format,
+        None,
+    )?;
     crate::block_whir::checked_base(&format.zf.base)?;
     {
         let mut parts = Vec::with_capacity(laid.groups.len());

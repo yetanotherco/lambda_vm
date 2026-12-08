@@ -55,8 +55,8 @@ use stark::multilinear_table::TableLayout;
 
 use crate::block_whir::cluster::stages::Clock;
 use crate::block_whir::{
-    BlockFormat, BlockFrame, BlockStatement, BlockWhirProof, block_frame, block_statement_bytes,
-    first_page_index, group_stacks, prepared_tables,
+    BlockFormat, BlockFrame, BlockStatement, BlockWhirProof, block_frame_laps,
+    block_statement_bytes, first_page_index, group_stacks, prepared_tables,
 };
 use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
 
@@ -520,7 +520,7 @@ impl WhirBlockPlan {
         cap_mux: Option<super::merkle_cap::CapMux>,
     ) -> Result<Self, String> {
         Self::derive_blake3_with_share_from(
-            elf_bytes,
+            elf_bytes.into(),
             proof_options,
             format,
             statement,
@@ -535,7 +535,7 @@ impl WhirBlockPlan {
     /// `prepared_roots` ([`PreparedRootsFrom`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn derive_blake3_with_share_from(
-        elf_bytes: &[u8],
+        program: crate::block_whir::BlockProgram<'_>,
         proof_options: &crate::ProofOptions,
         format: &BlockFormat,
         statement: BlockStatement<'_>,
@@ -551,7 +551,7 @@ impl WhirBlockPlan {
             ));
         }
         Self::derive_under(
-            elf_bytes,
+            program,
             proof_options,
             format,
             statement,
@@ -570,7 +570,7 @@ impl WhirBlockPlan {
     /// programs are emitted the same either way.
     #[allow(clippy::too_many_arguments)]
     fn derive_under(
-        elf_bytes: &[u8],
+        program: crate::block_whir::BlockProgram<'_>,
         proof_options: &crate::ProofOptions,
         format: &BlockFormat,
         statement: BlockStatement<'_>,
@@ -591,7 +591,8 @@ impl WhirBlockPlan {
         for (table, &num_vars) in statement.table_num_vars.iter().enumerate() {
             check_round_form_height(format_args!("table {table}"), usize::from(num_vars))?;
         }
-        let frame = block_frame(statement, elf_bytes, proof_options, format)
+        let elf_bytes = program.elf;
+        let frame = block_frame_laps(statement, program, proof_options, format, None)
             .map_err(|e| format!("statement: {e:?}"))?;
         lap(0);
         // Refused before anything else is derived: the leaves argue batched.
