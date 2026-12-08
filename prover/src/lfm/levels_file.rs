@@ -304,6 +304,27 @@ impl BlockLevelsFile {
         verify_blake3_block_compression(elf, self.statement.view(), &self.last_level, compression)
     }
 
+    pub(super) fn verify_prepared(
+        &self,
+        elf: &[u8],
+        compression: ProofCompression,
+        range: bool,
+        key: super::verifier_key::KeyMode<'_>,
+    ) -> Result<(), String> {
+        let verify = if range {
+            super::cluster_levels::verify_range_compression_using
+        } else {
+            super::levels::verify_blake3_block_compression_using
+        };
+        verify(
+            elf,
+            self.statement.view(),
+            &self.last_level,
+            compression,
+            key,
+        )
+    }
+
     /// Verify the ethrex statement and the proof under the trusted guest ELF:
     /// the public output must be the ethrex guest's ([`EthrexOutput`]), and its
     /// chain configuration hash must pass [`EthrexOutput::check_chain_config`]

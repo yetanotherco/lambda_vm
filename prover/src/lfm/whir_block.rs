@@ -63,6 +63,7 @@ use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
 use super::block_node::BlockLayout;
 use super::builder::{Cell, Ext, LfmBuilder};
 use super::compiler::{LfmProgram, compile};
+use super::verifier_key::KeyMode;
 use super::whir_chain::{ChainShape, ChipRows, LeafQuery};
 use super::whir_epoch::{
     BITWISE_NAME, DECODE_NAME, GroupChainWires, KECCAK_RC_NAME, PreprocessedPlan,
@@ -639,11 +640,12 @@ impl WhirBlockPlan {
         let config = &frame.config;
         let stacks = group_stacks(columns, statement.groups)
             .map_err(|e| format!("prepared stacks: {e:?}"))?;
-        let prepared_roots = match prepared_roots {
-            PreparedRootsFrom::Commit => None,
-            PreparedRootsFrom::Given(roots) => Some(roots),
+        let (given, mut key) = match prepared_roots {
+            PreparedRootsFrom::Commit => (None, KeyMode::Host),
+            PreparedRootsFrom::Verifier(key) => (None, key),
+            PreparedRootsFrom::Given(roots) => (Some(roots), KeyMode::Host),
         };
-        if let Some(roots) = prepared_roots
+        if let Some(roots) = given
             && roots
                 .iter()
                 .map(|(g, _)| *g)
@@ -657,6 +659,7 @@ impl WhirBlockPlan {
         // A report only (`verify --time`): the stacks whose roots the process
         // kept ([`KeptRoots`]).
         let mut kept = 0usize;
+        let mut from_key = 0usize;
         for (index, stack) in stacks.into_iter().enumerate() {
             let group = stack.group;
             let start = groups[..group].iter().map(Vec::len).sum::<usize>();
@@ -677,10 +680,10 @@ impl WhirBlockPlan {
             }
             let domain = Domain::<GoldilocksField>::new(layout.n_stack() + config.log_blowup)
                 .map_err(|e| format!("prepared group {group}: {e:?}"))?;
-            let roots = match prepared_roots {
+            let roots = match given {
                 Some(roots) => roots[index].1.clone(),
                 None => {
-                    let (roots, pending) = commit_prepared(stack, config)
+                    let (roots, pending) = commit_prepared(stack, config, &mut key)
                         .map_err(|e| format!("prepared group {group}: {e:?}"))?;
                     match pending {
                         Some(PendingRoot::Hit(hit)) => {
@@ -690,6 +693,7 @@ impl WhirBlockPlan {
                         Some(PendingRoot::Fresh(entry)) => {
                             pending_roots.insert(&entry, KEPT_BYTES);
                         }
+                        Some(PendingRoot::Key) => from_key += 1,
                         None => {}
                     }
                     roots
@@ -714,7 +718,7 @@ impl WhirBlockPlan {
         }
         super::verify_stamps::census(|| {
             format!(
-                "plan prepared stacks: {} ({kept} roots kept by the process)",
+                "plan prepared stacks: {} ({kept} kept by the process, {from_key} from the verifier key)",
                 prepared.len()
             )
         });
@@ -3895,10 +3899,11 @@ pub(crate) fn push_chains(
 }
 
 /// Where a plan's prepared roots come from.
-#[derive(Clone, Copy)]
 pub(crate) enum PreparedRootsFrom<'a> {
     /// Committed by the derivation itself, on the host ([`commit_prepared`]).
     Commit,
+    /// Use or capture roots through the verifier's key path.
+    Verifier(KeyMode<'a>),
     /// The prover's own.
     Given(&'a [(usize, Vec<Commitment>)]),
 }
@@ -3927,53 +3932,70 @@ fn on_plan_threads<T: Send>(
     }
 }
 
-/// Cache changes to apply if the proof is accepted.
+/// Where the roots came from, and cache changes pending acceptance.
 enum PendingRoot {
     Hit(Weak<KeptRoots>),
     Fresh(Arc<KeptRoots>),
+    Key,
 }
 
-/// Commit on the host or take a cached root for an identical stack.
+/// Use a trusted key entry, reuse a fully matching cache entry, or commit
+/// on the host. Only host-derived roots enter the process cache.
 fn commit_prepared(
     stack: crate::block_whir::GroupStack,
     config: &ChainConfig,
+    key: &mut KeyMode<'_>,
 ) -> Result<(Vec<Commitment>, Option<PendingRoot>), crate::Error> {
     let bytes = stack
         .columns
         .iter()
         .map(|c| std::mem::size_of_val(c.evals()))
         .sum();
-    let key = if keep_roots() && bytes <= KEPT_BYTES {
-        let shapes = stack.shapes();
-        let digest = stack_digest(config, &shapes, &stack.columns);
-        if let Some(entry) =
+    let cache = keep_roots() && bytes <= KEPT_BYTES;
+    if !cache && matches!(key, KeyMode::Host) {
+        let prepared = crate::block_whir::commit_group_on_host(stack, config)?;
+        return Ok((prepared.roots, None));
+    }
+
+    let shapes = stack.shapes();
+    let digest = stack_digest(config, &shapes, &stack.columns);
+    if let KeyMode::Read(key) = key
+        && let Some(roots) = key.roots(&digest)
+    {
+        return Ok((roots.to_vec(), Some(PendingRoot::Key)));
+    }
+    let (roots, pending) = if cache
+        && let Some(entry) =
             with_kept_roots(|cache| cache.find(digest, config, &shapes, &stack.columns))
-        {
-            return Ok((
-                entry.roots.clone(),
-                Some(PendingRoot::Hit(Arc::downgrade(&entry))),
-            ));
-        }
-        Some((digest, shapes))
+    {
+        (
+            entry.roots.clone(),
+            Some(PendingRoot::Hit(Arc::downgrade(&entry))),
+        )
     } else {
-        None
+        let prepared = crate::block_whir::commit_group_on_host(stack, config)?;
+        let pending = cache.then(|| {
+            PendingRoot::Fresh(Arc::new(KeptRoots {
+                digest,
+                config: *config,
+                shapes,
+                columns: prepared.columns,
+                roots: prepared.roots.clone(),
+                bytes,
+            }))
+        });
+        (prepared.roots, pending)
     };
-    let prepared = crate::block_whir::commit_group_on_host(stack, config)?;
-    let pending = key.map(|(digest, shapes)| {
-        PendingRoot::Fresh(Arc::new(KeptRoots {
-            digest,
-            config: *config,
-            shapes,
-            columns: prepared.columns,
-            roots: prepared.roots.clone(),
-            bytes,
-        }))
-    });
-    Ok((prepared.roots, pending))
+    if let KeyMode::Capture(entries) = key {
+        entries.insert(*digest.as_bytes(), roots.clone());
+    }
+    Ok((roots, pending))
 }
 
-/// The digest is a process-local index. Hash the config structurally and
-/// batch the canonical field encodings so large columns reach BLAKE3 in chunks.
+/// Hash the config and shapes structurally, then batch the canonical field
+/// encodings. The Rust Hash encoding can differ by platform or toolchain.
+/// Bind the native integer representation so another platform's encoding
+/// can only miss the key lookup.
 fn stack_digest(
     config: &ChainConfig,
     shapes: &[(usize, usize)],
@@ -3992,6 +4014,8 @@ fn stack_digest(
     }
 
     let mut hash = Blake3Hasher(blake3::Hasher::new());
+    hash.write(&[size_of::<usize>() as u8]);
+    hash.write(&1u16.to_ne_bytes());
     config.hash(&mut hash);
     shapes.hash(&mut hash);
     columns.len().hash(&mut hash);

@@ -12,6 +12,8 @@ use std::time::Instant;
 use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 use prover::cluster_runner;
 use prover::lfm::last_level::{ProofCompression, compression_setting};
+use prover::lfm::levels_file::{BlockLevelsFile, MAX_PUBLISHED_BYTES};
+use prover::lfm::verifier_key::VerifierKey;
 
 use clap::{Parser, Subcommand, ValueHint};
 use executor::ethrex_output::ChainConfigHash;
@@ -412,12 +414,36 @@ enum Commands {
         #[arg(long, value_parser = compression_parser(), conflicts_with = "statement")]
         compression: Option<ProofCompression>,
 
+        /// Trusted key file, recommended for one-shot verification.
+        ///
+        /// Trust it like the verifier binary and the guest ELF. A wrong root
+        /// can let a proof for another program pass. Never take roots from a
+        /// proof file. Reuse relies on BLAKE3 collision resistance for the
+        /// full prepared stack digest.
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        verifier_key: Option<PathBuf>,
+
         /// Print the verifier's time: the verification alone, after the
-        /// file and the ELF are read. It also prints one
+        /// proof, ELF and optional key are read. It also prints one
         /// `VERIFY STEP:` line a step of the verifier's derivation, with its
         /// seconds and the process's resident set and peak after it
         #[arg(long, conflicts_with = "statement")]
         time: bool,
+    },
+
+    /// Build a trusted verifier key from fully verified published proofs
+    VerifierKey {
+        /// Path to the trusted guest ELF
+        #[arg(value_hint = ValueHint::FilePath)]
+        elf: PathBuf,
+
+        /// Path to a published proof (repeatable)
+        #[arg(long, required = true, value_hint = ValueHint::FilePath)]
+        proof: Vec<PathBuf>,
+
+        /// Where to write the verifier key
+        #[arg(short, long, value_hint = ValueHint::FilePath)]
+        output: PathBuf,
     },
 
     /// Prove a program's WHIR base and verify it on the host
@@ -522,6 +548,7 @@ fn main() -> ExitCode {
         cli.command,
         Commands::Prove { .. }
             | Commands::Verify { .. }
+            | Commands::VerifierKey { .. }
             | Commands::ProveBase { .. }
             | Commands::Worker { .. }
     ) {
@@ -616,17 +643,22 @@ fn main() -> ExitCode {
             proof,
             elf,
             statement: Some(statement),
+            verifier_key,
             ..
-        } => report_runner(
-            cluster_runner::verify(&elf, statement.as_os_str(), &proof)
-                .map(|line| println!("{line}")),
-        ),
+        } => match read_verifier_key(verifier_key.as_deref()) {
+            Ok(key) => report_runner(
+                cluster_runner::verify_with_key(&elf, statement.as_os_str(), &proof, key.as_ref())
+                    .map(|line| println!("{line}")),
+            ),
+            Err(why) => report_block_levels(Err(why)),
+        },
         Commands::Verify {
             proof,
             elf,
             chain_config_hash,
             time,
             compression,
+            verifier_key,
             statement: None,
             ..
         } => report_block_levels(cmd_verify_block_levels(
@@ -635,7 +667,11 @@ fn main() -> ExitCode {
             time,
             chain_config_hash,
             compression,
+            verifier_key.as_deref(),
         )),
+        Commands::VerifierKey { elf, proof, output } => {
+            report_block_levels(cmd_verifier_key(&elf, &proof, &output))
+        }
         Commands::ProveBase {
             elf, input, output, ..
         } => cmd_prove_block_base(elf, input, output),
@@ -763,17 +799,7 @@ fn cmd_prove_block_levels(
     Ok(())
 }
 
-fn cmd_verify_block_levels(
-    proof: &Path,
-    elf: &Path,
-    time: bool,
-    chain_config_hash: Option<ChainConfigHash>,
-    expected: Option<ProofCompression>,
-) -> Result<(), String> {
-    use prover::lfm::levels_file::{BlockLevelsFile, MAX_PUBLISHED_BYTES};
-    use prover::lfm::verify_stamps;
-
-    let read = Instant::now();
+fn read_block_proof(proof: &Path) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     File::open(proof)
         .and_then(|file| {
@@ -786,18 +812,91 @@ fn cmd_verify_block_levels(
             "the block proof exceeds {MAX_PUBLISHED_BYTES} bytes"
         ));
     }
+    Ok(bytes)
+}
+
+fn parse_block_proof(
+    bytes: &[u8],
+    expected: Option<ProofCompression>,
+) -> Result<(bool, ProofCompression, BlockLevelsFile), String> {
+    let range = BlockLevelsFile::is_range_published(bytes);
+    let (level, file) = if range {
+        BlockLevelsFile::from_range_published(bytes, expected)?
+    } else {
+        BlockLevelsFile::from_published(bytes, expected)?
+    };
+    Ok((range, level, file))
+}
+
+fn cmd_verifier_key(elf: &Path, proofs: &[PathBuf], output: &Path) -> Result<(), String> {
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
+    let mut key = VerifierKey::new(&elf);
+    let mut accepted = 0;
+    for proof in proofs {
+        let mut verify = || {
+            let bytes = read_block_proof(proof)?;
+            let (range, level, file) = parse_block_proof(&bytes, None)?;
+            key.add_proof(&elf, &file, level, range)
+        };
+        match verify() {
+            Ok(()) => accepted += 1,
+            Err(why) => eprintln!("{}: REFUSED: {why}", proof.display()),
+        }
+    }
+    if accepted == 0 {
+        return Err("no proof accepted".into());
+    }
+    let dir = output
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(dir)
+        .map_err(|e| format!("Failed to create temporary verifier key: {e}"))?;
+    temp.write_all(&key.to_bytes())
+        .map_err(|e| format!("Failed to write verifier key: {e}"))?;
+    temp.persist(output)
+        .map_err(|e| format!("Failed to publish verifier key {}: {e}", output.display()))?;
+    if accepted != proofs.len() {
+        return Err(format!(
+            "wrote the verifier key from {accepted} of {} supplied proofs",
+            proofs.len()
+        ));
+    }
+    Ok(())
+}
+
+fn read_verifier_key(path: Option<&Path>) -> Result<Option<VerifierKey>, String> {
+    path.map(|path| {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("Failed to read verifier key {}: {e}", path.display()))?;
+        VerifierKey::from_bytes(&bytes)
+            .map_err(|e| format!("Invalid verifier key {}: {e}", path.display()))
+    })
+    .transpose()
+}
+
+fn cmd_verify_block_levels(
+    proof: &Path,
+    elf: &Path,
+    time: bool,
+    chain_config_hash: Option<ChainConfigHash>,
+    expected: Option<ProofCompression>,
+    verifier_key: Option<&Path>,
+) -> Result<(), String> {
+    use prover::lfm::verify_stamps;
+
+    let read = Instant::now();
+    let bytes = read_block_proof(proof)?;
+    let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
+    let key = read_verifier_key(verifier_key)?;
     let read = read.elapsed().as_secs_f64();
     let start = Instant::now();
-    let range = BlockLevelsFile::is_range_published(&bytes);
-    let (level, file) = if range {
-        BlockLevelsFile::from_range_published(&bytes, expected)?
-    } else {
-        BlockLevelsFile::from_published(&bytes, expected)?
-    };
+    let (range, level, file) = parse_block_proof(&bytes, expected)?;
     // The public output's chain configuration is checked before the proof.
     let verify = || {
-        if range {
+        if let Some(key) = &key {
+            key.verify_ethrex(&elf, &file, level, range, chain_config_hash)
+        } else if range {
             file.verify_range_compression_ethrex(&elf, level, chain_config_hash)
         } else {
             file.verify_compression_ethrex(&elf, level, chain_config_hash)
@@ -823,7 +922,7 @@ fn cmd_verify_block_levels(
     Ok(())
 }
 
-/// `verify --time`'s step lines: the file and ELF read (before the
+/// `verify --time`'s step lines: the input files read (before the
 /// verification time starts), then each step the verifier stamped, in order,
 /// with the process's resident set and peak after it, then their sum.
 fn print_verify_steps(read: f64, stamps: &[prover::lfm::verify_stamps::VerifyStamp]) {
@@ -833,7 +932,7 @@ fn print_verify_steps(read: f64, stamps: &[prover::lfm::verify_stamps::VerifySta
             |b| format!("{:.2} GiB", b as f64 / f64::from(1u32 << 30)),
         )
     };
-    println!("VERIFY STEP: read file and ELF {read:.3}s (before the verification time)");
+    println!("VERIFY STEP: read input files {read:.3}s (before the verification time)");
     for s in stamps {
         // A part of a step reported when the step returned carries no
         // memory reading: the step's last part carries the step's.
