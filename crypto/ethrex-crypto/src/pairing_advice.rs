@@ -157,9 +157,25 @@ impl Witness {
 
 /// Decode fixed-width little-endian field elements into aligned words.
 pub(crate) fn decode_field<const N: usize>(bytes: &[u8], modulus: &[u64; N]) -> Option<[u64; N]> {
+    if bytes.len() != 8 * N {
+        return None;
+    }
     let mut words = [0; N];
     for (word, chunk) in words.iter_mut().zip(bytes.chunks_exact(8)) {
         *word = u64::from_le_bytes(chunk.try_into().unwrap());
     }
     words.iter().rev().lt(modulus.iter().rev()).then_some(words)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_field;
+
+    #[test]
+    fn decode_field_requires_exact_width() {
+        let modulus = [17];
+        assert_eq!(decode_field(&[0; 7], &modulus), None);
+        assert_eq!(decode_field(&[0; 9], &modulus), None);
+        assert_eq!(decode_field(&1u64.to_le_bytes(), &modulus), Some([1]));
+    }
 }

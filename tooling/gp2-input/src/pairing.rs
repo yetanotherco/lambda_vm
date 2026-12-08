@@ -65,6 +65,8 @@ macro_rules! delegate {
 }
 
 impl Crypto for Replay {
+    const KEEPS_STATES: bool = HostCrypto::KEEPS_STATES;
+
     delegate! {
         fn keccak256(data: &[u8]) -> B256;
         fn keccak256_parts(parts: &[&[u8]]) -> B256;
