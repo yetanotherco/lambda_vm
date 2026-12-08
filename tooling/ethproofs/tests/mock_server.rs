@@ -418,7 +418,7 @@ fn a_block_posts_queued_proving_proved_in_order() {
 }
 
 #[test]
-fn an_already_proved_block_does_not_fetch_a_witness() {
+fn an_already_proved_block_is_skipped() {
     for (replies, last_path) in [
         (vec![(409, "")], "/api/v0/proofs/queued"),
         (vec![(200, "{}"), (409, "")], "/api/v0/proofs/proving"),
@@ -426,11 +426,13 @@ fn an_already_proved_block_does_not_fetch_a_witness() {
         let dir = tempfile::tempdir().unwrap();
         let tools = fake_tools(dir.path(), BLOCK, "mainnet", 0);
         let mut job = job(dir.path());
-        // There is no replay binary. Reaching the fetch stage would fail.
-        job.witness = Witness::Rpc {
-            url: "http://127.0.0.1:1".into(),
-            network: "mainnet".into(),
-        };
+        if last_path == "/api/v0/proofs/queued" {
+            // There is no replay binary. Reaching the fetch stage would fail.
+            job.witness = Witness::Rpc {
+                url: "http://127.0.0.1:1".into(),
+                network: "mainnet".into(),
+            };
+        }
         let mock = Mock::start(replies);
         let mut client = http(&mock.url);
         let mut log = Vec::new();
@@ -445,6 +447,7 @@ fn an_already_proved_block_does_not_fetch_a_witness() {
                 .contains("skipped: already proved")
         );
         assert_eq!(mock.requests().last().unwrap().path, last_path);
+        assert!(!job.work_dir.join(format!("proof_{BLOCK}.bin")).exists());
     }
 }
 
@@ -484,6 +487,24 @@ fn a_proof_is_posted_before_verification_and_retained_on_failure() {
 }
 
 #[test]
+fn a_failed_fetch_is_queued_without_announcing_proving() {
+    let dir = tempfile::tempdir().unwrap();
+    let tools = fake_tools(dir.path(), BLOCK, "mainnet", 0);
+    let mut job = job(dir.path());
+    job.witness = Witness::Rpc {
+        url: "http://127.0.0.1:1".into(),
+        network: "mainnet".into(),
+    };
+    let mut out = Vec::new();
+    let err = run_block(&job, &tools, &mut DryRun::new(&mut out), &mut Vec::new()).unwrap_err();
+    assert!(err.contains("needs the ethrex-replay binary"), "{err}");
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("/proofs/queued"), "{text}");
+    assert!(!text.contains("/proofs/proving"), "{text}");
+    assert!(!text.contains("/proofs/proved"), "{text}");
+}
+
+#[test]
 fn a_witness_for_another_block_is_refused_before_proving() {
     let dir = tempfile::tempdir().unwrap();
     let tools = fake_tools(dir.path(), BLOCK + 1, "mainnet", 0);
@@ -493,6 +514,7 @@ fn a_witness_for_another_block_is_refused_before_proving() {
     let err = run_block(&job, &tools, &mut sink, &mut Vec::new()).unwrap_err();
     assert!(err.contains("not block"), "{err}");
     let text = String::from_utf8(out).unwrap();
+    assert!(!text.contains("/proofs/proving"), "{text}");
     assert!(!text.contains("/proofs/proved"), "{text}");
     assert!(!job.work_dir.join(format!("proof_{BLOCK}.bin")).exists());
 }

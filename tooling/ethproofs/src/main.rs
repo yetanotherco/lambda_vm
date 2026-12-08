@@ -221,7 +221,7 @@ fn run(args: Cli) -> Result<(), String> {
             .map(|_| ())
         }
         None => {
-            let heads = start_follower(tools, resident, verifier, make_sink()?, sink);
+            let heads = start_follower(tools, resident, verifier, make_sink()?, make_sink()?, sink);
             follow::follow(
                 &args.http_url,
                 args.ws_url.as_deref(),

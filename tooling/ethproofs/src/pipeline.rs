@@ -1,11 +1,11 @@
-//! One block, start to end: queued, proving, witness, input, proof, cycles,
+//! One block, start to end: queued, witness, input, proving, proof, cycles,
 //! proved, local verification. The prover runs as the `cli` binary, so the
 //! proof and its time are those of the binary we benchmark.
 
 use std::io::{BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -298,11 +298,13 @@ pub fn run_block_with(
     verifier: Option<&Verifier>,
 ) -> Result<Option<BlockReport>, String> {
     let mut timeline = Timeline::new(job.block_number, None, SystemTime::now());
-    let Some(outcomes) = announce(job, sink, log)? else {
-        let _ = writeln!(log, "Block {} skipped: already proved", job.block_number);
+    let mut outcomes = Vec::new();
+    if announce(job, Stage::Queued, sink, log, &mut outcomes)? {
         return Ok(None);
-    };
-    let prepared = prepare(job, tools, &mut timeline)?;
+    }
+    let prepared = prepare(job, tools, &mut timeline).inspect_err(|error| {
+        let _ = writeln!(log, "Block {} failed: {error}", job.block_number);
+    })?;
     let built;
     let verifier = match verifier {
         Some(verifier) => verifier,
@@ -311,6 +313,9 @@ pub fn run_block_with(
             &built
         }
     };
+    if announce(job, Stage::Proving, sink, log, &mut outcomes)? {
+        return Ok(None);
+    }
     let proof = prove_input(job, tools, &prepared.input, resident, &mut timeline)?;
     let proven = Proven {
         prepared,
@@ -334,17 +339,17 @@ impl BlockJob {
 
 fn announce(
     job: &BlockJob,
+    stage: Stage,
     sink: &mut dyn Sink,
     log: &mut dyn Write,
-) -> Result<Option<StageOutcomes>, String> {
+    outcomes: &mut StageOutcomes,
+) -> Result<bool, String> {
     let block_body = serde_json::to_value(job.block_ref()).map_err(|e| e.to_string())?;
-    let mut outcomes = Vec::new();
-    for stage in [Stage::Queued, Stage::Proving] {
-        if post(sink, stage, &block_body, log, &mut outcomes)? {
-            return Ok(None);
-        }
+    let already_proved = post(sink, stage, &block_body, log, outcomes)?;
+    if already_proved {
+        let _ = writeln!(log, "Block {} skipped: already proved", job.block_number);
     }
-    Ok(Some(outcomes))
+    Ok(already_proved)
 }
 
 struct Prepared {
@@ -640,38 +645,47 @@ fn prove_once(job: &BlockJob, tools: &Tools, input: &Path) -> Result<Proof, Stri
     })
 }
 
-type Admission = Receiver<Result<Option<StageOutcomes>, String>>;
-
 /// Start the follower stages. Dropping the returned sender lets them drain.
 pub fn start_follower(
     tools: Tools,
     mut prover: Option<ResidentProver>,
     verifier: Verifier,
-    mut stage_sink: Box<dyn Sink + Send>,
+    mut queued_sink: Box<dyn Sink + Send>,
+    mut proving_sink: Box<dyn Sink + Send>,
     mut proved_sink: Box<dyn Sink + Send>,
 ) -> Sender<(BlockJob, Timeline)> {
-    let (heads, jobs) = mpsc::channel::<(BlockJob, Timeline)>();
-    let (announcements, requests) =
-        mpsc::channel::<(BlockJob, Sender<Result<Option<StageOutcomes>, String>>)>();
-    let (ready, inputs) = mpsc::channel::<(BlockJob, Prepared, Admission, Timeline)>();
+    let (heads, observed) = mpsc::channel::<(BlockJob, Timeline)>();
+    let (admitted, jobs) = mpsc::channel::<(BlockJob, StageOutcomes, Timeline)>();
+    let (ready, inputs) = mpsc::channel::<(BlockJob, Prepared, StageOutcomes, Timeline)>();
     let (finished, proofs) = mpsc::channel::<(BlockJob, Proven)>();
     let fetch_tools = tools.clone();
     let prove_tools = tools.clone();
 
     thread::spawn(move || {
-        for (job, decision) in requests {
-            let _ = decision.send(announce(&job, stage_sink.as_mut(), &mut std::io::stderr()));
+        for (job, timeline) in observed {
+            let mut outcomes = Vec::new();
+            match announce(
+                &job,
+                Stage::Queued,
+                queued_sink.as_mut(),
+                &mut std::io::stderr(),
+                &mut outcomes,
+            ) {
+                Ok(false) => {
+                    if admitted.send((job, outcomes, timeline)).is_err() {
+                        break;
+                    }
+                }
+                Ok(true) => {}
+                Err(error) => eprintln!("Block {} failed: {error}", job.block_number),
+            }
         }
     });
     thread::spawn(move || {
-        for (job, mut timeline) in jobs {
-            let (decision, admission) = mpsc::channel();
-            if announcements.send((job.clone(), decision)).is_err() {
-                break;
-            }
+        for (job, outcomes, mut timeline) in jobs {
             match prepare(&job, &fetch_tools, &mut timeline) {
                 Ok(prepared) => {
-                    if ready.send((job, prepared, admission, timeline)).is_err() {
+                    if ready.send((job, prepared, outcomes, timeline)).is_err() {
                         break;
                     }
                 }
@@ -683,23 +697,22 @@ pub fn start_follower(
         while let Ok(first) = inputs.recv() {
             let mut waiting = vec![first];
             waiting.extend(inputs.try_iter());
-            while let Some((job, prepared, admission, mut timeline)) = waiting.pop() {
+            while let Some((job, prepared, mut outcomes, mut timeline)) = waiting.pop() {
                 let n = job.block_number;
-                let outcomes = match admission.recv() {
-                    Ok(Ok(Some(outcomes))) => outcomes,
-                    Ok(Ok(None)) => {
-                        eprintln!("Block {n} skipped: already proved");
-                        continue;
-                    }
-                    Ok(Err(error)) => {
+                match announce(
+                    &job,
+                    Stage::Proving,
+                    proving_sink.as_mut(),
+                    &mut std::io::stderr(),
+                    &mut outcomes,
+                ) {
+                    Ok(false) => {}
+                    Ok(true) => continue,
+                    Err(error) => {
                         eprintln!("Block {n} failed: {error}");
                         continue;
                     }
-                    Err(_) => {
-                        eprintln!("Block {n} failed: stage posting stopped");
-                        continue;
-                    }
-                };
+                }
                 for (skipped, _, _, _timeline) in waiting.drain(..) {
                     eprintln!(
                         "Block {} skipped: newer input {n} is ready",
