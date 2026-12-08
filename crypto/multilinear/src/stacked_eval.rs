@@ -1624,10 +1624,12 @@ where
                 eval_proof,
                 &roots[tree_of[i]],
                 |at: &[FieldElement<E>]| {
+                    let t0 = std::time::Instant::now();
                     let mut weight = weight_at(layout, i, point, &weights, at)?;
                     if let Some((ood_point, scales)) = ood_at {
                         weight += &scales[i] * eq_eval(ood_point, at)?;
                     }
+                    crate::poc_timer::add(crate::poc_timer::WEIGHTS, t0);
                     Ok(weight)
                 },
                 claimed(layout, i, values, &weights).map_err(Refusal::Before)? + ood_claim(i),
@@ -1658,7 +1660,7 @@ where
                 &roots[tree_of[run.start]],
                 run.len(),
                 |at: &[FieldElement<E>]| {
-                    grouped_weight_at(layout, run.clone(), k0, point, &weights, ood_at, at)
+                    { let t0 = std::time::Instant::now(); let w = grouped_weight_at(layout, run.clone(), k0, point, &weights, ood_at, at); crate::poc_timer::add(crate::poc_timer::WEIGHTS, t0); w }
                 },
                 claim,
                 layout.n_stack(),
@@ -1673,7 +1675,7 @@ where
             eval_proof,
             &roots[run.clone()],
             |at: &[FieldElement<E>]| {
-                grouped_weight_at(layout, run.clone(), k0, point, &weights, ood_at, at)
+                { let t0 = std::time::Instant::now(); let w = grouped_weight_at(layout, run.clone(), k0, point, &weights, ood_at, at); crate::poc_timer::add(crate::poc_timer::WEIGHTS, t0); w }
             },
             claim,
             layout.n_stack(),

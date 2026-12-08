@@ -65,6 +65,7 @@ pub mod logup;
 pub mod mle;
 pub mod narrow;
 pub mod pinned;
+pub mod poc_timer;
 pub mod poly;
 pub mod program;
 pub mod query_count;

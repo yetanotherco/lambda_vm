@@ -7485,6 +7485,50 @@ where
         > + Clone
         + Default,
 {
+    if multilinear::poc_timer::enabled() {
+        multilinear::poc_timer::reset();
+    }
+    let t_block = std::time::Instant::now();
+    let out = block_verify_observed_inner::<F, E, T>(
+        proof, commit_ood, argues, prepared_openings, prepared, statements, layouts, domains,
+        sizes, expected, config, transcript, checks, local, observe,
+    );
+    multilinear::poc_timer::add(multilinear::poc_timer::BLOCK, t_block);
+    if multilinear::poc_timer::enabled() {
+        eprintln!("POC_SPLIT ms {}", multilinear::poc_timer::report());
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn block_verify_observed_inner<F, E, T>(
+    proof: &MultiProof<F, E>,
+    commit_ood: &[FieldElement<E>],
+    argues: &[BatchedArgue<E>],
+    prepared_openings: &[StackedProof<F, E>],
+    prepared: &[BlockPreparedCheck<'_, F>],
+    statements: &[TableStatement<'_, F, E>],
+    layouts: &[StackedLayout],
+    domains: &[Domain<F>],
+    sizes: &[usize],
+    expected: &FieldElement<E>,
+    config: &ChainConfig,
+    transcript: &mut T,
+    checks: VerifierChecks,
+    local: Option<BlockLocalCheck<'_, E>>,
+    observe: &mut dyn FnMut(usize, &multilinear::claim_reduce::ReducedClaim<E>),
+) -> Result<(), MlError>
+where
+    F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
+    E: IsField + Send + Sync + 'static,
+    FieldElement<F>: AsBytes + Sync + Send,
+    FieldElement<E>: AsBytes + Sync + Send,
+    T: crypto::fiat_shamir::is_transcript::IsTranscript<E>
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        > + Clone
+        + Default,
+{
     // The format is the verifier's config's, never the proof's: that format's
     // messages present in full, the other's absent.
     let (table_proofs, group_argues) = match config.format.argue {
@@ -7715,6 +7759,7 @@ where
             // The group's bins and trees come from its statements and the
             // verifier's cap, packing and ladder, never from the proof.
             let argue = opened.argue.ok_or(MlError::ArgueFormatMismatch)?;
+            let t_argue = std::time::Instant::now();
             let reduced = match local {
                 Some((buses, digests)) if group_is_local(group_statements, buses) => {
                     // The local challenges from the proof's roots and
@@ -7784,6 +7829,8 @@ where
                     )?
                 }
             };
+            multilinear::poc_timer::add(multilinear::poc_timer::ARGUE, t_argue);
+            let t_pre = std::time::Instant::now();
             for output in &argue.bus_outputs {
                 balance += contribution(output).ok_or(MlError::BusImbalance)?;
             }
@@ -7802,9 +7849,11 @@ where
                 }
                 values.extend(reduced.column_values);
             }
+            multilinear::poc_timer::add(multilinear::poc_timer::PREPROC, t_pre);
         }
     }
 
+    let t_stacked = std::time::Instant::now();
     let z0 = commit_ood_point::<E, T>(g, layout, opened.roots, config)?;
     let ood = checks.commit_ood.then_some(CommitOod {
         z0: &z0,
@@ -7821,6 +7870,8 @@ where
         config,
         &mut fork,
     )?;
+    multilinear::poc_timer::add(multilinear::poc_timer::STACKED, t_stacked);
+    let t_prep = std::time::Instant::now();
     if let Some(p) = prepared {
         let firsts: Vec<usize> = group_statements
             .iter()
@@ -7843,6 +7894,7 @@ where
             &mut fork,
         )?;
     }
+    multilinear::poc_timer::add(multilinear::poc_timer::PREPARED_OPEN, t_prep);
     Ok(balance)
 }
 

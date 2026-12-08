@@ -3154,9 +3154,12 @@ where
     if argue.gkr.len() != plan.bins.len() {
         return Err(MlError::ArgueShapeMismatch { part: "bins" });
     }
+    let t0 = std::time::Instant::now();
     let interactions: Vec<Vec<Interaction<E>>> = lower(&class_statements, z, alpha)?;
+    multilinear::poc_timer::add(multilinear::poc_timer::LOWER, t0);
 
     // ── G ─────────────────────────────────────────────────────────────────
+    let t0 = std::time::Instant::now();
     let member_claims = verify_ladders(
         &argue.bus_outputs,
         &argue.gkr,
@@ -3165,6 +3168,7 @@ where
         transcript,
         checks,
     )?;
+    multilinear::poc_timer::add(multilinear::poc_timer::LADDERS, t0);
     let mut claims: Vec<Option<GkrClaim<E>>> = vec![None; n];
     let mut global_lists: Vec<Option<&[Interaction<E>]>> = vec![None; n];
     for (k, claim) in member_claims.into_iter().enumerate() {
@@ -3202,6 +3206,7 @@ where
         acc + &weights[t]
             * pairs[t].claimed(&lambda_powers, claims[t].as_ref(), local_claims[t].as_ref())
     });
+    let t0 = std::time::Instant::now();
     let sumcheck = sumcheck::verify(
         &argue.constraint,
         claimed,
@@ -3209,12 +3214,16 @@ where
         degree_max,
         transcript,
     )?;
+    multilinear::poc_timer::add(multilinear::poc_timer::C_SUMCHECK, t0);
+    let t_rebuild = std::time::Instant::now();
     let point = &sumcheck.point;
     let mut rebuilt = FieldElement::<E>::zero();
     for (t, statement) in statements.iter().enumerate() {
         let num_vars = statement.num_vars;
         let at = &point[..num_vars];
+        let t1 = std::time::Instant::now();
         let (rules, powers, eq_points) = table_rules(statement, &pairs[t], &beta)?;
+        multilinear::poc_timer::add(multilinear::poc_timer::TABLE_RULES, t1);
         let mut public = statement.shape.public_values(at)?;
         public.push(eq_eval(&xi[..num_vars], at)?);
         for eq_point in &eq_points {
@@ -3229,14 +3238,18 @@ where
             });
         rebuilt += &weights[t] * value * front_loaded::padding_product(point, num_vars);
     }
+    multilinear::poc_timer::add(multilinear::poc_timer::C_REBUILD, t_rebuild);
     if checks.constraint && rebuilt != sumcheck.expected_evaluation {
         return Err(MlError::BatchMismatch);
     }
+    let t0 = std::time::Instant::now();
     for values in &argue.factor_values {
         for value in values {
             transcript.append_field_element(value);
         }
     }
+    multilinear::poc_timer::add(multilinear::poc_timer::C_ABSORB, t0);
+    let t_reduce = std::time::Instant::now();
 
     // ── Rd ────────────────────────────────────────────────────────────────
     let mut reduced_claims = Vec::with_capacity(n);
@@ -3279,6 +3292,7 @@ where
         };
         reduced_claims.push(reduced);
     }
+    multilinear::poc_timer::add(multilinear::poc_timer::REDUCE, t_reduce);
     Ok(reduced_claims)
 }
 
