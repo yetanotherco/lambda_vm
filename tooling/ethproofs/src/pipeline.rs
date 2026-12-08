@@ -186,36 +186,36 @@ pub fn run_block(
     sink: &mut dyn Sink,
     log: &mut dyn Write,
 ) -> Result<Option<BlockReport>, String> {
-    run_block_with(job, tools, sink, log, None)
+    run_block_with(job, tools, sink, log, None, None)
 }
 
-pub fn run_block_resident(
-    job: &BlockJob,
-    tools: &Tools,
-    sink: &mut dyn Sink,
-    log: &mut dyn Write,
-    prover: &mut ResidentProver,
-) -> Result<Option<BlockReport>, String> {
-    run_block_with(job, tools, sink, log, Some(prover))
-}
-
-fn run_block_with(
+pub fn run_block_with(
     job: &BlockJob,
     tools: &Tools,
     sink: &mut dyn Sink,
     log: &mut dyn Write,
     resident: Option<&mut ResidentProver>,
+    verifier: Option<&Verifier>,
 ) -> Result<Option<BlockReport>, String> {
     let Some(outcomes) = announce(job, sink, log)? else {
         let _ = writeln!(log, "Block {} skipped: already proved", job.block_number);
         return Ok(None);
     };
     let prepared = prepare(job, tools)?;
+    let built;
+    let verifier = match verifier {
+        Some(verifier) => verifier,
+        None => {
+            built = Verifier::build(tools, &job.elf, &job.work_dir, job.compression)?;
+            &built
+        }
+    };
     let proof = match resident {
         Some(prover) => prover.prove(&prepared.input, job.prove_timeout)?,
         None => prove_once(job, tools, &prepared.input)?,
     };
-    finish(job, tools, prepared, proof, sink, log, outcomes).map(Some)
+    let proven = Proven { prepared, proof, outcomes };
+    finish(job, tools, verifier, proven, sink, log).map(Some)
 }
 
 type StageOutcomes = Vec<(Stage, PostOutcome)>;
@@ -328,15 +328,42 @@ fn prepare(job: &BlockJob, tools: &Tools) -> Result<Prepared, String> {
     })
 }
 
+/// A trusted key built from the guest ELF before any block is proved.
+pub struct Verifier {
+    path: PathBuf,
+    id: String,
+}
+
+impl Verifier {
+    pub fn build(tools: &Tools, elf: &Path, work_dir: &Path, compression: u8) -> Result<Self, String> {
+        let path = work_dir.join("verifier-key.bin");
+        run(
+            &tools.cli,
+            &["verifier-key".as_ref(), elf.as_os_str(), "-o".as_ref(), path.as_os_str()],
+            &work_dir.join("verifier-key.log"),
+            VERIFY_TIMEOUT,
+        )?;
+        let elf = std::fs::read(elf)
+            .map_err(|e| format!("cannot read the ELF {}: {e}", elf.display()))?;
+        Ok(Self { path, id: verifier_id(&elf, compression) })
+    }
+}
+
+struct Proven {
+    prepared: Prepared,
+    proof: Proof,
+    outcomes: StageOutcomes,
+}
+
 fn finish(
     job: &BlockJob,
     tools: &Tools,
-    prepared: Prepared,
-    proof: Proof,
+    verifier: &Verifier,
+    proven: Proven,
     sink: &mut dyn Sink,
     log: &mut dyn Write,
-    mut outcomes: StageOutcomes,
 ) -> Result<BlockReport, String> {
+    let Proven { prepared, proof, mut outcomes } = proven;
     let n = job.block_number;
     let at = |name: String| job.work_dir.join(name);
     let Prepared { fetch_ms, convert_ms, .. } = prepared;
@@ -364,15 +391,15 @@ fn finish(
             compression.as_ref(),
             "--chain-config-hash".as_ref(),
             MAINNET_CONFIG_HASH.as_ref(),
+            "--verifier-key".as_ref(),
+            verifier.path.as_os_str(),
         ],
         &at(format!("verify_{n}.log")),
         VERIFY_TIMEOUT,
     )?
     .ms;
 
-    let elf = std::fs::read(&job.elf)
-        .map_err(|e| format!("cannot read the ELF {}: {e}", job.elf.display()))?;
-    let verifier_id = verifier_id(&elf, job.compression);
+    let verifier_id = verifier.id.clone();
     let proved = Proved::new(job.block_ref(), proving_time_ms, cycles, &proof, verifier_id.clone())?;
     let proved_body = serde_json::to_value(&proved).map_err(|e| e.to_string())?;
     let proved_body_path = at(format!("proved_{n}.json"));
@@ -447,6 +474,7 @@ type Admission = Receiver<Result<Option<StageOutcomes>, String>>;
 pub fn start_follower(
     tools: Tools,
     mut prover: Option<ResidentProver>,
+    verifier: Verifier,
     mut stage_sink: Box<dyn Sink + Send>,
     mut proved_sink: Box<dyn Sink + Send>,
 ) -> Sender<BlockJob> {
@@ -456,7 +484,7 @@ pub fn start_follower(
         Sender<Result<Option<StageOutcomes>, String>>,
     )>();
     let (ready, inputs) = mpsc::channel::<(BlockJob, Prepared, Admission)>();
-    let (finished, proofs) = mpsc::channel::<(BlockJob, Prepared, Proof, StageOutcomes)>();
+    let (finished, proofs) = mpsc::channel::<(BlockJob, Proven)>();
     let fetch_tools = tools.clone();
     let prove_tools = tools.clone();
 
@@ -511,7 +539,8 @@ pub fn start_follower(
                 };
                 match proof {
                     Ok(proof) => {
-                        if finished.send((job, prepared, proof, outcomes)).is_err() {
+                        let proven = Proven { prepared, proof, outcomes };
+                        if finished.send((job, proven)).is_err() {
                             return;
                         }
                     }
@@ -521,15 +550,14 @@ pub fn start_follower(
         }
     });
     thread::spawn(move || {
-        for (job, prepared, proof, outcomes) in proofs {
+        for (job, proven) in proofs {
             if let Err(error) = finish(
                 &job,
                 &tools,
-                prepared,
-                proof,
+                &verifier,
+                proven,
                 proved_sink.as_mut(),
                 &mut std::io::stderr(),
-                outcomes,
             ) {
                 eprintln!("Block {} failed: {error}", job.block_number);
             }

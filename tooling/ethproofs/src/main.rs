@@ -7,7 +7,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use ethproofs_client::client::{DryRun, Http, Sink};
 use ethproofs_client::payload::{CreateCluster, DeploymentType};
-use ethproofs_client::pipeline::{BlockJob, Tools, Witness, run_block, run_block_resident, start_follower};
+use ethproofs_client::pipeline::{BlockJob, Tools, Verifier, Witness, run_block_with, start_follower};
 use ethproofs_client::resident::ResidentProver;
 use url::Url;
 
@@ -183,7 +183,8 @@ fn run(args: Cli) -> Result<(), String> {
         .map_err(|e| format!("cannot create run directory: {e}"))?
         .keep();
     eprintln!("Writing artifacts to {}", run_dir.display());
-    let resident = if args.one_shot {
+    let verifier = Verifier::build(&tools, &elf, &run_dir, args.compression)?;
+    let mut resident = if args.one_shot {
         None
     } else {
         Some(ResidentProver::start(&tools.cli, &elf, &run_dir, args.compression)?)
@@ -202,13 +203,11 @@ fn run(args: Cli) -> Result<(), String> {
         Some(number) => {
             let job = job(number);
             let log = &mut std::io::stderr();
-            match resident {
-                Some(mut prover) => run_block_resident(&job, &tools, sink.as_mut(), log, &mut prover),
-                None => run_block(&job, &tools, sink.as_mut(), log),
-            }.map(|_| ())
+            run_block_with(&job, &tools, sink.as_mut(), log, resident.as_mut(), Some(&verifier))
+                .map(|_| ())
         }
         None => {
-            let heads = start_follower(tools, resident, make_sink()?, sink);
+            let heads = start_follower(tools, resident, verifier, make_sink()?, sink);
             follow::follow(
                 &args.http_url,
                 args.ws_url.as_deref(),

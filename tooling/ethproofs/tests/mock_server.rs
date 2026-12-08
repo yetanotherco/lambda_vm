@@ -324,8 +324,10 @@ fn fake_tools(dir: &Path, block: u64, network: &str, verify_exit: u8) -> Tools {
             r#"case "$1" in
   prove) out=""; while [ $# -gt 0 ]; do [ "$1" = "--output" ] && out="$2"; shift; done
          printf '{proof}' > "$out"; echo "Output: 00"; echo "Proving time: 1.234s (the levels driver's clock)"; echo "Cycles: 4242";;
+  verifier-key) [ "$3" = "-o" ]; printf key > "$4";;
   verify) [ "$6" = "--chain-config-hash" ]
           [ "$7" = "0xde8054a5fce1e2450db9591cf7e54c07a77200849e014bc211d67def16f26586" ]
+          [ "$8" = "--verifier-key" ]; [ -s "$9" ]
           exit {verify_exit};;
   *) exit 64;;
 esac"#,
