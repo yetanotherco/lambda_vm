@@ -58,6 +58,10 @@ struct Cli {
     /// Start a fresh prover subprocess for each block
     #[arg(long)]
     one_shot: bool,
+    /// Two machines: the resident prover coordinates this TCP topology's
+    /// resident workers (`cli worker TOPOLOGY ID --guest ELF`)
+    #[arg(long = "prover.topology", conflicts_with = "one_shot")]
+    topology: Option<PathBuf>,
     /// Time limit for proving one block in seconds
     #[arg(short = 't', long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
     prove_timeout: u64,
@@ -186,6 +190,10 @@ fn run(args: Cli) -> Result<(), String> {
         .keep();
     eprintln!("Writing artifacts to {}", run_dir.display());
     let verifier = Verifier::build(&tools, &elf, &run_dir, args.compression)?;
+    let verifier = match args.topology {
+        Some(_) => verifier.for_cluster(),
+        None => verifier,
+    };
     let mut resident = if args.one_shot {
         None
     } else {
@@ -194,6 +202,7 @@ fn run(args: Cli) -> Result<(), String> {
             &elf,
             &run_dir,
             args.compression,
+            args.topology.as_deref(),
         )?)
     };
     let job = |block| BlockJob {

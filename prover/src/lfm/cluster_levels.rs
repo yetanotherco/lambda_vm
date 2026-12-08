@@ -1362,7 +1362,14 @@ pub(super) fn verify_range_compression_using(
     compression: ProofCompression,
     key: super::verifier_key::KeyMode<'_>,
 ) -> Result<(), String> {
-    check_range_compression(elf.into(), statement, file, compression, FileCheck::Public, key)
+    check_range_compression(
+        elf.into(),
+        statement,
+        file,
+        compression,
+        FileCheck::Public,
+        key,
+    )
 }
 
 fn check_range_compression(

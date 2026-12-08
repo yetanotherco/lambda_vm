@@ -216,10 +216,14 @@ enum Commands {
         /// locked once, by the first block. A failed block is reported and
         /// the next one proved; the exit fails if any block failed. With stdin,
         /// each line is flushed and the levels clock excludes the pool lock.
+        /// With `--topology`, one resident coordinator proves every block with
+        /// the topology's resident workers (`worker --guest`); its levels
+        /// clock runs from the attempt's start to the published file, which
+        /// is not checked here (verify it with `verify --statement`).
         #[arg(
             long,
             value_hint = ValueHint::FilePath,
-            conflicts_with_all = ["input", "topology"],
+            conflicts_with = "input",
             requires = "output_dir"
         )]
         inputs: Option<PathBuf>,
@@ -285,6 +289,11 @@ enum Commands {
         /// How many of the coordinator's runs to serve
         #[arg(long, alias = "attempts", default_value = "1")]
         runs: NonZeroUsize,
+
+        /// Serve a resident coordinator (`prove --inputs --topology`) block
+        /// after block for this guest ELF, until the process is stopped
+        #[arg(long, value_hint = ValueHint::FilePath, conflicts_with = "runs")]
+        guest: Option<PathBuf>,
 
         /// Look up inputs as DIR/<lowercase BLAKE3 digest in hex>.
         ///
@@ -534,6 +543,20 @@ fn main() -> ExitCode {
             elf,
             inputs: Some(inputs),
             output_dir: Some(output_dir),
+            compression,
+            topology: Some(topology),
+            ..
+        } => report_block_levels(cmd_prove_cluster_series(
+            &elf,
+            &inputs,
+            &output_dir,
+            &topology,
+            compression,
+        )),
+        Commands::Prove {
+            elf,
+            inputs: Some(inputs),
+            output_dir: Some(output_dir),
             time,
             digest,
             compression,
@@ -573,8 +596,21 @@ fn main() -> ExitCode {
         Commands::Worker {
             topology,
             id,
+            guest: Some(guest),
+            input_dir,
+            ..
+        } => report_runner(cluster_runner::resident_worker(
+            &topology,
+            id,
+            &guest,
+            input_dir.as_deref(),
+        )),
+        Commands::Worker {
+            topology,
+            id,
             runs,
             input_dir,
+            guest: None,
         } => report_runner(cluster_runner::worker_with_inputs(
             &topology,
             id,
@@ -688,31 +724,7 @@ fn cmd_prove_block_series(
 ) -> Result<(), String> {
     let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
     let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
-    let stdin = inputs == Path::new("-");
-    let total: String;
-    let blocks: Box<dyn Iterator<Item = SeriesBlock>> = if stdin {
-        total = "?".into();
-        Box::new(
-            io::stdin()
-                .lock()
-                .lines()
-                .filter_map(|line| match line {
-                    Ok(line) if is_series_input(&line) => Some(Ok(line)),
-                    Ok(_) => None,
-                    Err(e) => Some(Err(format!("Failed to read an input path from stdin: {e}"))),
-                })
-                .enumerate()
-                .map(|(index, line)| {
-                    line.and_then(|line| series_output(line.trim(), output_dir, index + 1))
-                }),
-        )
-    } else {
-        let list = std::fs::read_to_string(inputs)
-            .map_err(|e| format!("Failed to read the input list {inputs:?}: {e}"))?;
-        let blocks = series_outputs(&list, output_dir)?;
-        total = blocks.len().to_string();
-        Box::new(blocks.into_iter().map(Ok))
-    };
+    let (stdin, total, blocks) = series_blocks(inputs, output_dir)?;
     std::fs::create_dir_all(output_dir)
         .map_err(|e| format!("Failed to create {output_dir:?}: {e}"))?;
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
@@ -777,6 +789,112 @@ fn cmd_prove_block_series(
                 .flush()
                 .map_err(|e| format!("Failed to flush the block result: {e}"))?;
         }
+    }
+    println!(
+        "BLOCK SERIES DONE: {} of {count} proved in {:.3}s",
+        count - failed,
+        series.elapsed().as_secs_f64()
+    );
+    if failed == 0 {
+        Ok(())
+    } else {
+        Err(format!("{failed} block(s) failed"))
+    }
+}
+
+type SeriesBlocks<'a> = Box<dyn Iterator<Item = SeriesBlock> + 'a>;
+
+/// The blocks of `--inputs`: whether they come from stdin, their total (`?`
+/// for stdin) and each block's input and output paths.
+fn series_blocks<'a>(
+    inputs: &Path,
+    output_dir: &'a Path,
+) -> Result<(bool, String, SeriesBlocks<'a>), String> {
+    if inputs == Path::new("-") {
+        let blocks = io::stdin()
+            .lock()
+            .lines()
+            .filter_map(|line| match line {
+                Ok(line) if is_series_input(&line) => Some(Ok(line)),
+                Ok(_) => None,
+                Err(e) => Some(Err(format!("Failed to read an input path from stdin: {e}"))),
+            })
+            .enumerate()
+            .map(move |(index, line)| {
+                line.and_then(|line| series_output(line.trim(), output_dir, index + 1))
+            });
+        Ok((true, "?".into(), Box::new(blocks)))
+    } else {
+        let list = std::fs::read_to_string(inputs)
+            .map_err(|e| format!("Failed to read the input list {inputs:?}: {e}"))?;
+        let blocks = series_outputs(&list, output_dir)?;
+        let total = blocks.len().to_string();
+        Ok((false, total, Box::new(blocks.into_iter().map(Ok))))
+    }
+}
+
+/// `--inputs` with `--topology`: one resident coordinator proves each block
+/// with the topology's resident workers and prints the same `BLOCK SERIES`
+/// lines. The levels clock runs from the attempt's start to the published
+/// file, the pool lock left out; the cycles are the last range's end.
+fn cmd_prove_cluster_series(
+    elf: &Path,
+    inputs: &Path,
+    output_dir: &Path,
+    topology: &Path,
+    compression: Option<ProofCompression>,
+) -> Result<(), String> {
+    let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
+    let (stdin, total, blocks) = series_blocks(inputs, output_dir)?;
+    std::fs::create_dir_all(output_dir)
+        .map_err(|e| format!("Failed to create {output_dir:?}: {e}"))?;
+    let cards = std::env::var("LAMBDA_VM_CARDS").unwrap_or_else(|_| "0".into());
+    let mut coordinator = cluster_runner::ResidentCoordinator::new(topology, elf, level, &cards)
+        .map_err(|e| format!("cluster: {e}"))?;
+    let series = Instant::now();
+    let mut count = 0;
+    let mut failed = 0;
+    for (index, block) in blocks.enumerate() {
+        let (input, output) = block?;
+        let index = index + 1;
+        count = index;
+        let before = ProcMemory::read();
+        let wall = Instant::now();
+        let lock_before = prover::block_whir::pinned_pool_lock_seconds();
+        let _ = prover::block_whir::cluster_tcp::take_last_range_end();
+        let proved = coordinator.prove_file_unchecked_to(&input, &output);
+        let wall = wall.elapsed().as_secs_f64();
+        let lock = prover::block_whir::pinned_pool_lock_seconds() - lock_before;
+        let cycles = prover::block_whir::cluster_tcp::take_last_range_end();
+        let memory = ProcMemory::read().line(&before);
+        let pool = if lock > 0.0 {
+            format!(" · pool lock {lock:.3}s")
+        } else {
+            String::new()
+        };
+        match proved {
+            Ok(()) => {
+                let levels = (wall - lock).max(0.0);
+                println!(
+                    "BLOCK SERIES {index}/{total}: {} · levels {levels:.3}s · wall {wall:.3}s{pool} · {memory} · cycles {cycles} · proof {}",
+                    input.display(),
+                    output.display()
+                );
+            }
+            Err(e) => {
+                println!(
+                    "BLOCK SERIES {index}/{total}: {} · FAILED after {wall:.3}s{pool} · {memory}: {e}",
+                    input.display()
+                );
+                failed += 1;
+            }
+        }
+        if stdin {
+            io::stdout()
+                .flush()
+                .map_err(|e| format!("Failed to flush the block result: {e}"))?;
+        }
+        coordinator.purge();
     }
     println!(
         "BLOCK SERIES DONE: {} of {count} proved in {:.3}s",
@@ -1751,8 +1869,9 @@ mod tests {
         }
     }
 
-    /// `prove --inputs` needs `--output-dir` and refuses `--output`,
-    /// `--input` and `--topology`; plain `prove` still needs `--output`.
+    /// `prove --inputs` needs `--output-dir` and refuses `--output` and
+    /// `--input`; it takes `--topology` (a resident coordinator); plain
+    /// `prove` still needs `--output`. `worker --guest` serves resident.
     #[test]
     fn the_series_prove_takes_a_list_and_a_directory() {
         let ok = |args: &[&str]| Cli::try_parse_from(args).is_ok();
@@ -1778,9 +1897,14 @@ mod tests {
             "p"
         ]));
         assert!(!ok(&["cli", "prove", "g.elf"]));
-        for extra in [&["-o", "p"][..], &["--input", "i"], &["--topology", "t"]] {
+        for extra in [&["-o", "p"][..], &["--input", "i"]] {
             assert!(!ok(&[&series[..], extra].concat()), "{extra:?}");
         }
+        assert!(ok(&[&series[..], &["--topology", "t"]].concat()));
+        assert!(ok(&["cli", "worker", "t", "0", "--guest", "g.elf"]));
+        assert!(!ok(&[
+            "cli", "worker", "t", "0", "--guest", "g.elf", "--runs", "2"
+        ]));
         assert!(ok(&["cli", "prove", "g.elf", "-o", "p"]));
         match Cli::try_parse_from(series).map(|c| c.command) {
             Ok(Commands::Prove {

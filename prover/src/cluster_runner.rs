@@ -137,7 +137,7 @@ pub fn resident_worker(
     input_dir: Option<&Path>,
 ) -> Result<(), RunError> {
     let topology = Topology::read(topology)?;
-    require_cards(&topology.worker_cards(id)?)?;
+    select_cards(&topology.worker_cards(id)?)?;
     crate::setup::install();
     let format = install_range_format()?;
     let opts = block_base_options_under(&format.zf);
@@ -222,6 +222,38 @@ impl ResidentCoordinator {
         }
         crate::alloc_purge::purge_resident_job();
         result
+    }
+
+    /// Read a private input within the wire limit, prove it and publish the
+    /// file at `output` without the coordinator's own file check: the caller
+    /// verifies the published file with the public verifier.
+    pub fn prove_file_unchecked_to(&mut self, input: &Path, output: &Path) -> Result<(), RunError> {
+        let input = read_limited_file(input, INPUT_LIMIT)?;
+        ensure_absent(output)?;
+        let result = (|| -> Result<(), RunError> {
+            let shipment = prove_cluster_attempt(
+                ClusterGuest::Session(&self.session),
+                &input,
+                &self.options,
+                &self.topology,
+                self.compression,
+            )?;
+            let clock = shipment.stage_clock();
+            let bytes = shipment.to_archive_bytes()?;
+            clock.mark("outer-encode-done");
+            publish_new(output, &bytes)?;
+            clock.mark("PUBLISHED");
+            Ok(())
+        })();
+        if result.is_err() {
+            self.session.close_peers();
+        }
+        result
+    }
+
+    /// Return the freed host pages of the last job.
+    pub fn purge(&self) {
+        crate::alloc_purge::purge_resident_job();
     }
 
     /// Read a private input within the wire limit, then prove and publish it.

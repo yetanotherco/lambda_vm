@@ -13,6 +13,8 @@ pub struct ResidentProver {
     guest: PathBuf,
     output_dir: PathBuf,
     compression: u8,
+    /// Two-machine mode: the `cli` coordinates this topology's workers.
+    topology: Option<PathBuf>,
     session: Option<Session>,
 }
 
@@ -30,6 +32,7 @@ impl ResidentProver {
         guest: &Path,
         work_dir: &Path,
         compression: u8,
+        topology: Option<&Path>,
     ) -> Result<Self, String> {
         let output_dir = std::path::absolute(work_dir.join("proofs"))
             .map_err(|e| format!("cannot resolve the proofs directory: {e}"))?;
@@ -40,6 +43,7 @@ impl ResidentProver {
             guest: guest.to_owned(),
             output_dir,
             compression,
+            topology: topology.map(Path::to_owned),
             session: None,
         };
         prover.restart()?;
@@ -96,13 +100,22 @@ impl Session {
         let stderr = log
             .try_clone()
             .map_err(|e| format!("cannot redirect resident prover stderr: {e}"))?;
-        let mut child = without_secrets(&mut Command::new(&prover.cli))
+        let mut command = Command::new(&prover.cli);
+        without_secrets(&mut command)
             .env("LAMBDA_VM_CARDS", "0")
             .arg("prove")
             .arg(&prover.guest)
             .args(["--inputs", "-", "--output-dir"])
-            .arg(&prover.output_dir)
-            .args(["--time", "--compression", &prover.compression.to_string()])
+            .arg(&prover.output_dir);
+        match &prover.topology {
+            // The coordinator prints its levels clock without `--time`.
+            Some(topology) => command
+                .args(["--compression", &prover.compression.to_string()])
+                .arg("--topology")
+                .arg(topology),
+            None => command.args(["--time", "--compression", &prover.compression.to_string()]),
+        };
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(stderr)
@@ -271,7 +284,8 @@ done
         )
         .unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut prover = ResidentProver::start(&cli, Path::new("guest"), work.path(), 4).unwrap();
+        let mut prover =
+            ResidentProver::start(&cli, Path::new("guest"), work.path(), 4, None).unwrap();
         let pid = |prover: &ResidentProver| prover.session.as_ref().unwrap().child.id();
         let first = pid(&prover);
         let timeout = Duration::from_secs(5);

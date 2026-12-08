@@ -455,6 +455,8 @@ fn prepare(job: &BlockJob, tools: &Tools, timeline: &mut Timeline) -> Result<Pre
 pub struct Verifier {
     path: PathBuf,
     id: String,
+    /// Two-machine proofs are range files, verified with `--statement -`.
+    cluster: bool,
 }
 
 impl Verifier {
@@ -481,7 +483,17 @@ impl Verifier {
         Ok(Self {
             path,
             id: verifier_id(&elf, compression),
+            cluster: false,
         })
+    }
+
+    /// The verifier of a two-machine prover's range files.
+    pub fn for_cluster(self) -> Self {
+        Self {
+            id: format!("{}:range", self.id),
+            cluster: true,
+            ..self
+        }
     }
 }
 
@@ -545,22 +557,53 @@ fn finish(
 
     let compression = job.compression.to_string();
     let verify_start = Instant::now();
-    let verification = run(
-        &tools.cli,
-        &[
-            "verify".as_ref(),
-            proof_path.as_os_str(),
-            job.elf.as_os_str(),
-            "--compression".as_ref(),
-            compression.as_ref(),
-            "--chain-config-hash".as_ref(),
-            MAINNET_CONFIG_HASH.as_ref(),
-            "--verifier-key".as_ref(),
-            verifier.path.as_os_str(),
-        ],
-        &at(format!("verify_{n}.log")),
-        VERIFY_TIMEOUT,
-    );
+    let verification = if verifier.cluster {
+        // A range file: the public verifier checks the proof, then the
+        // statement's chain configuration must be mainnet's.
+        run(
+            &tools.cli,
+            &[
+                "verify".as_ref(),
+                proof_path.as_os_str(),
+                job.elf.as_os_str(),
+                "--statement".as_ref(),
+                "-".as_ref(),
+                "--verifier-key".as_ref(),
+                verifier.path.as_os_str(),
+            ],
+            &at(format!("verify_{n}.log")),
+            VERIFY_TIMEOUT,
+        )
+        .and_then(|ran| {
+            let mainnet = format!("chain_config={MAINNET_CONFIG_HASH} (mainnet, chain ID 1;");
+            if ran
+                .stdout
+                .contains("CLUSTER VERIFY ACCEPTED chain_config_status=canonical")
+                && ran.stdout.contains(&mainnet)
+            {
+                Ok(ran)
+            } else {
+                Err("the range file's statement is not mainnet's chain configuration".into())
+            }
+        })
+    } else {
+        run(
+            &tools.cli,
+            &[
+                "verify".as_ref(),
+                proof_path.as_os_str(),
+                job.elf.as_os_str(),
+                "--compression".as_ref(),
+                compression.as_ref(),
+                "--chain-config-hash".as_ref(),
+                MAINNET_CONFIG_HASH.as_ref(),
+                "--verifier-key".as_ref(),
+                verifier.path.as_os_str(),
+            ],
+            &at(format!("verify_{n}.log")),
+            VERIFY_TIMEOUT,
+        )
+    };
     timeline.mark(Event::VerifyEnd);
     let verify_ms = match verification {
         Ok(ran) => ran.ms,

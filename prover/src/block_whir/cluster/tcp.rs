@@ -384,6 +384,16 @@ impl Topology {
     }
 }
 
+/// The largest range end (a cycle) a worker reported since the last
+/// [`take_last_range_end`]: the block's cycle count when a worker owns the
+/// last range, as in a two-machine topology.
+static LAST_RANGE_END: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Read and reset [`LAST_RANGE_END`].
+pub fn take_last_range_end() -> usize {
+    LAST_RANGE_END.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The fixed program and idle connections owned by a resident coordinator.
 pub(crate) struct Session {
     guest: SessionGuest,
@@ -4283,6 +4293,7 @@ fn prove_ranges_with(
                             return Err(fail("streamed group count disagrees with range receipt"));
                         }
                         let end = metadata.end;
+                        LAST_RANGE_END.fetch_max(end, std::sync::atomic::Ordering::Relaxed);
                         let _ = meta_tx.send((id, metadata));
                         drop(meta_tx);
                         let (kind, bytes) = match early {
