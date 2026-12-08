@@ -13,6 +13,7 @@ use wait_timeout::ChildExt;
 
 use serde_json::Value;
 
+use crate::affinity;
 use crate::client::{PostOutcome, Sink, printable};
 use crate::parse;
 use crate::payload::{BlockRef, Proved, Stage, verifier_id};
@@ -188,13 +189,18 @@ struct Ran {
 
 /// Runs `program args`, writes its stdout and stderr to `log`, and refuses a
 /// non-zero exit.
-fn run(
+fn run_side(
     program: &Path,
     args: &[&std::ffi::OsStr],
     log: &Path,
     timeout: Duration,
 ) -> Result<Ran, String> {
-    run_command(Command::new(program).args(args), log, timeout, None)
+    run_command(
+        affinity::side(Command::new(program).args(args)),
+        log,
+        timeout,
+        None,
+    )
 }
 
 pub(crate) fn without_secrets(command: &mut Command) -> &mut Command {
@@ -392,7 +398,7 @@ fn prepare(job: &BlockJob, tools: &Tools, timeline: &mut Timeline) -> Result<Pre
                 .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
             let number = n.to_string();
             let ran = run_command(
-                Command::new(replay).args([
+                affinity::side(Command::new(replay).args([
                     "block".as_ref(),
                     number.as_ref(),
                     "--no-zkvm".as_ref(),
@@ -400,7 +406,8 @@ fn prepare(job: &BlockJob, tools: &Tools, timeline: &mut Timeline) -> Result<Pre
                     url.as_ref(),
                     "--cache-dir".as_ref(),
                     dir.as_os_str(),
-                ] as [&std::ffi::OsStr; 7]),
+                ]
+                    as [&std::ffi::OsStr; 7])),
                 &at(format!("fetch_{n}.log")),
                 WITNESS_TOOL_TIMEOUT,
                 Some(url),
@@ -423,7 +430,7 @@ fn prepare(job: &BlockJob, tools: &Tools, timeline: &mut Timeline) -> Result<Pre
 
     // The guest input, checked to be this block.
     let input = at(format!("input_{n}.bin"));
-    let ran = run(
+    let ran = run_side(
         &tools.converter,
         &[cache.as_os_str(), input.as_os_str()],
         &at(format!("convert_{n}.log")),
@@ -465,7 +472,7 @@ impl Verifier {
         compression: u8,
     ) -> Result<Self, String> {
         let path = work_dir.join("verifier-key.bin");
-        run(
+        run_side(
             &tools.cli,
             &[
                 "verifier-key".as_ref(),
@@ -545,7 +552,7 @@ fn finish(
 
     let compression = job.compression.to_string();
     let verify_start = Instant::now();
-    let verification = run(
+    let verification = run_side(
         &tools.cli,
         &[
             "verify".as_ref(),
