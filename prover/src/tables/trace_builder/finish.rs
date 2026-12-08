@@ -4866,7 +4866,7 @@ fn rnd_list(ops: &BlockVec<KeccakOperation>, rows: usize) -> Option<BlockVec<Kec
         return (keep < whole.len()).then(|| BlockVec::from_vec(whole[..keep].to_vec()));
     }
     let extra = crate::rnd_handover::coordinator_extra()?;
-    let mut all = ops.to_vec();
+    let mut all = ops.whole().into_owned();
     all.extend(extra);
     Some(BlockVec::from_vec(all))
 }
