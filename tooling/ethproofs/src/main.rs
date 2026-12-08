@@ -7,7 +7,9 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use ethproofs_client::client::{DryRun, Http, Sink};
 use ethproofs_client::payload::{CreateCluster, DeploymentType};
-use ethproofs_client::pipeline::{BlockJob, Timeline, Tools, Verifier, Witness, run_block_with, start_follower};
+use ethproofs_client::pipeline::{
+    BlockJob, Timeline, Tools, Verifier, Witness, run_block_with, start_follower,
+};
 use ethproofs_client::resident::ResidentProver;
 use url::Url;
 
@@ -187,7 +189,12 @@ fn run(args: Cli) -> Result<(), String> {
     let mut resident = if args.one_shot {
         None
     } else {
-        Some(ResidentProver::start(&tools.cli, &elf, &run_dir, args.compression)?)
+        Some(ResidentProver::start(
+            &tools.cli,
+            &elf,
+            &run_dir,
+            args.compression,
+        )?)
     };
     let job = |block| BlockJob {
         block_number: block,
@@ -203,8 +210,15 @@ fn run(args: Cli) -> Result<(), String> {
         Some(number) => {
             let job = job(number);
             let log = &mut std::io::stderr();
-            run_block_with(&job, &tools, sink.as_mut(), log, resident.as_mut(), Some(&verifier))
-                .map(|_| ())
+            run_block_with(
+                &job,
+                &tools,
+                sink.as_mut(),
+                log,
+                resident.as_mut(),
+                Some(&verifier),
+            )
+            .map(|_| ())
         }
         None => {
             let heads = start_follower(tools, resident, verifier, make_sink()?, sink);

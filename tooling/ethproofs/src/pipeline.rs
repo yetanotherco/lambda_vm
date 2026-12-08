@@ -111,22 +111,31 @@ impl Timeline {
 
 impl Drop for Timeline {
     fn drop(&mut self) {
-        let timestamp = self.timestamp.map_or_else(|| "n/a".into(), |ts| ts.to_string());
-        let origin = self.timestamp.and_then(|ts| UNIX_EPOCH.checked_add(Duration::from_secs(ts)));
+        let timestamp = self
+            .timestamp
+            .map_or_else(|| "n/a".into(), |ts| ts.to_string());
+        let origin = self
+            .timestamp
+            .and_then(|ts| UNIX_EPOCH.checked_add(Duration::from_secs(ts)));
         let events = Event::ALL.map(|(event, name)| {
             let offset = match (origin, self.events[event as usize]) {
                 (Some(origin), Some(time)) => match time.duration_since(origin) {
                     Ok(after) => format!("+{:.3}s", after.as_secs_f64()),
                     Err(before) => format!("-{:.3}s", before.duration().as_secs_f64()),
                 },
-                (None, Some(time)) => time
-                    .duration_since(UNIX_EPOCH)
-                    .map_or_else(|_| "n/a".into(), |utc| format!("{:.3}utc", utc.as_secs_f64())),
+                (None, Some(time)) => time.duration_since(UNIX_EPOCH).map_or_else(
+                    |_| "n/a".into(),
+                    |utc| format!("{:.3}utc", utc.as_secs_f64()),
+                ),
                 (_, None) => "-".into(),
             };
             format!("{name}={offset}")
         });
-        eprintln!("ETHPROOFS TIMELINE {} block_timestamp_utc={timestamp} {}", self.number, events.join(" "));
+        eprintln!(
+            "ETHPROOFS TIMELINE {} block_timestamp_utc={timestamp} {}",
+            self.number,
+            events.join(" ")
+        );
     }
 }
 
@@ -145,7 +154,11 @@ fn cache_timestamp(cache: &Path) -> Option<u64> {
     }
     let file = BufReader::new(std::fs::File::open(cache).ok()?);
     let cache: Cache = serde_json::from_reader(file).ok()?;
-    u64::from_str_radix(cache.blocks.first()?.header.timestamp.strip_prefix("0x")?, 16).ok()
+    u64::from_str_radix(
+        cache.blocks.first()?.header.timestamp.strip_prefix("0x")?,
+        16,
+    )
+    .ok()
 }
 
 /// What happened, for the log and the caller.
@@ -299,7 +312,12 @@ pub fn run_block_with(
         }
     };
     let proof = prove_input(job, tools, &prepared.input, resident, &mut timeline)?;
-    let proven = Proven { prepared, proof, outcomes, timeline };
+    let proven = Proven {
+        prepared,
+        proof,
+        outcomes,
+        timeline,
+    };
     finish(job, tools, verifier, proven, sink, log).map(Some)
 }
 
@@ -427,17 +445,30 @@ pub struct Verifier {
 }
 
 impl Verifier {
-    pub fn build(tools: &Tools, elf: &Path, work_dir: &Path, compression: u8) -> Result<Self, String> {
+    pub fn build(
+        tools: &Tools,
+        elf: &Path,
+        work_dir: &Path,
+        compression: u8,
+    ) -> Result<Self, String> {
         let path = work_dir.join("verifier-key.bin");
         run(
             &tools.cli,
-            &["verifier-key".as_ref(), elf.as_os_str(), "-o".as_ref(), path.as_os_str()],
+            &[
+                "verifier-key".as_ref(),
+                elf.as_os_str(),
+                "-o".as_ref(),
+                path.as_os_str(),
+            ],
             &work_dir.join("verifier-key.log"),
             VERIFY_TIMEOUT,
         )?;
         let elf = std::fs::read(elf)
             .map_err(|e| format!("cannot read the ELF {}: {e}", elf.display()))?;
-        Ok(Self { path, id: verifier_id(&elf, compression) })
+        Ok(Self {
+            path,
+            id: verifier_id(&elf, compression),
+        })
     }
 }
 
@@ -456,10 +487,19 @@ fn finish(
     sink: &mut dyn Sink,
     log: &mut dyn Write,
 ) -> Result<BlockReport, String> {
-    let Proven { prepared, proof, mut outcomes, mut timeline } = proven;
+    let Proven {
+        prepared,
+        proof,
+        mut outcomes,
+        mut timeline,
+    } = proven;
     let n = job.block_number;
     let at = |name: String| job.work_dir.join(name);
-    let Prepared { fetch_ms, convert_ms, .. } = prepared;
+    let Prepared {
+        fetch_ms,
+        convert_ms,
+        ..
+    } = prepared;
     let Proof {
         path: proof_path,
         proving_time_ms,
@@ -494,7 +534,13 @@ fn finish(
 
     timeline.mark(Event::VerifyEnd);
     let verifier_id = verifier.id.clone();
-    let proved = Proved::new(job.block_ref(), proving_time_ms, cycles, &proof, verifier_id.clone())?;
+    let proved = Proved::new(
+        job.block_ref(),
+        proving_time_ms,
+        cycles,
+        &proof,
+        verifier_id.clone(),
+    )?;
     let proved_body = serde_json::to_value(&proved).map_err(|e| e.to_string())?;
     let proved_body_path = at(format!("proved_{n}.json"));
     std::fs::write(&proved_body_path, proved_body.to_string())
@@ -579,7 +625,6 @@ fn prove_once(job: &BlockJob, tools: &Tools, input: &Path) -> Result<Proof, Stri
     })
 }
 
-
 type Admission = Receiver<Result<Option<StageOutcomes>, String>>;
 
 /// Start the follower stages. Dropping the returned sender lets them drain.
@@ -591,10 +636,8 @@ pub fn start_follower(
     mut proved_sink: Box<dyn Sink + Send>,
 ) -> Sender<(BlockJob, Timeline)> {
     let (heads, jobs) = mpsc::channel::<(BlockJob, Timeline)>();
-    let (announcements, requests) = mpsc::channel::<(
-        BlockJob,
-        Sender<Result<Option<StageOutcomes>, String>>,
-    )>();
+    let (announcements, requests) =
+        mpsc::channel::<(BlockJob, Sender<Result<Option<StageOutcomes>, String>>)>();
     let (ready, inputs) = mpsc::channel::<(BlockJob, Prepared, Admission, Timeline)>();
     let (finished, proofs) = mpsc::channel::<(BlockJob, Proven)>();
     let fetch_tools = tools.clone();
@@ -643,14 +686,26 @@ pub fn start_follower(
                     }
                 };
                 for (skipped, _, _, _timeline) in waiting.drain(..) {
-                    eprintln!("Block {} skipped: newer input {n} is ready", skipped.block_number);
+                    eprintln!(
+                        "Block {} skipped: newer input {n} is ready",
+                        skipped.block_number
+                    );
                 }
                 let proof = prove_input(
-                    &job, &prove_tools, &prepared.input, prover.as_mut(), &mut timeline,
+                    &job,
+                    &prove_tools,
+                    &prepared.input,
+                    prover.as_mut(),
+                    &mut timeline,
                 );
                 match proof {
                     Ok(proof) => {
-                        let proven = Proven { prepared, proof, outcomes, timeline };
+                        let proven = Proven {
+                            prepared,
+                            proof,
+                            outcomes,
+                            timeline,
+                        };
                         if finished.send((job, proven)).is_err() {
                             return;
                         }

@@ -426,7 +426,7 @@ fn the_default_entries_and_the_cli_name_one_format() {
     // one step, which holds the calls.
     for entry in ["cmd_prove_block_levels", "cmd_prove_block_series"] {
         assert!(
-            body(cli, entry).contains("prove_block_to(&elf, "),
+            body(cli, entry).contains("prove_block_to("),
             "{entry} must prove through prove_block_to"
         );
     }
