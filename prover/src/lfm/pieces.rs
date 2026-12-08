@@ -935,6 +935,8 @@ impl Joiner {
 /// constants; the final merge deduplicates constants across parts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PartCount {
+    /// Total instructions emitted by this part when counted alone.
+    pub(crate) instrs: usize,
     pub(crate) allocs: u64,
     pub(crate) rows: [usize; NUM_CHIPS],
     pub(crate) consts: Vec<[u64; 4]>,
@@ -992,6 +994,7 @@ impl ChunkCounter {
     /// One sealed chunk counted.
     pub(crate) fn absorb(&mut self, piece: SealedPiece) {
         let first = piece.first_addr;
+        self.count.instrs += piece.instrs.len();
         self.largest = self.largest.max(piece.instrs.len());
         let need = piece.end_addr.saturating_sub(self.first_addr) as usize;
         if self.select_reads.len() < need {

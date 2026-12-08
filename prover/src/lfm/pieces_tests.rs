@@ -1432,6 +1432,46 @@ fn the_verifiers_level_1_in_pieces_is_the_whole_derivation() {
     }
 }
 
+#[test]
+fn largest_first_matches_group_order() {
+    use super::levels::{
+        FOLD_ON_WORKERS_FOR_TEST, FOLD_WORKERS_FOR_TEST, level1_in_pieces,
+        level1_piece_point_heights,
+    };
+
+    let plan = super::whir_block::words_tests::several_groups_default_plan();
+    let serial = plan.count_closed_block_parts(1).expect("group order");
+    let parallel = plan.count_closed_block_parts(4).expect("largest first");
+    assert_eq!(serial.parts(), parallel.parts());
+    assert!(plan.costs().windows(2).any(|g| g[0] < g[1]));
+    assert!(serial.groups.windows(2).any(|g| g[0].instrs < g[1].instrs));
+
+    let heights = level1_piece_point_heights(&plan).expect("the point heights");
+    let seed_points = points_for(&heights, &vec![1; heights.len()], 23);
+    let derive = || {
+        level1_in_pieces(
+            &plan,
+            LevelStop::DEFAULT,
+            DEFAULT_BLOCK_LAST,
+            &seed_points,
+            false,
+            &mut super::verify_stamps::Lap::start(),
+        )
+        .expect("level 1 in pieces")
+    };
+    let ((old_build, old_tables, old_sums), old_points) = derive();
+    FOLD_ON_WORKERS_FOR_TEST.with(|c| c.set(true));
+    FOLD_WORKERS_FOR_TEST.with(|c| c.set(Some(4)));
+    let ((build, tables, sums), points) = derive();
+    FOLD_ON_WORKERS_FOR_TEST.with(|c| c.set(false));
+    FOLD_WORKERS_FOR_TEST.with(|c| c.set(None));
+
+    assert_eq!(build.artifacts.program_id, old_build.artifacts.program_id);
+    assert_eq!(tables, old_tables);
+    assert_eq!(points, old_points);
+    assert_eq!(sums, old_sums);
+}
+
 /// The count pass counts the same on one, two and sixteen threads, and
 /// its prediction is the whole program's: its rows by chip, its addresses
 /// and each part's start.

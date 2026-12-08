@@ -3876,16 +3876,19 @@ pub(crate) fn fold_in_pieces<'a>(
     type Folded = Result<(super::pieces::PieceOut, Fractions, Made, f64), String>;
     let mut done: Vec<Option<Folded>> = (0..groups.len()).map(|_| None).collect();
     if fold_on_workers() && workers > 1 {
+        // Only dispatch order changes. The join reads the original group slots.
+        let mut order: Vec<usize> = (0..groups.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(counts.groups[i].instrs));
         let next = std::sync::atomic::AtomicUsize::new(0);
         let results = std::sync::Mutex::new(&mut done);
         std::thread::scope(|scope| {
             for _ in 0..workers.min(groups.len()) {
                 scope.spawn(|| {
                     loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if i >= groups.len() {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&i) = order.get(k) else {
                             return;
-                        }
+                        };
                         let r = fold_caught(i);
                         let failed = r.is_err();
                         if let Ok(mut results) = results.lock() {

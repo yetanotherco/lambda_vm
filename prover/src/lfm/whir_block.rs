@@ -1363,11 +1363,13 @@ impl WhirBlockPlan {
         };
         let (b, _, front_at) = front_only()?;
         let front_end = b.next_addr();
+        let front_instrs = b.instrs();
         let front = PartCount {
+            instrs: front_instrs.len(),
             allocs: front_end,
             rows: {
                 let mut rows = [0usize; super::compiler::NUM_CHIPS];
-                for instr in b.instrs() {
+                for instr in front_instrs {
                     let (c, n) = super::compiler::chip_rows_of(instr);
                     rows[c] += n;
                 }
@@ -1424,6 +1426,9 @@ impl WhirBlockPlan {
         let counted: Vec<Result<GroupCount, String>> = if workers <= 1 {
             groups.iter().map(|&g| count_group(g)).collect()
         } else {
+            // Schedule by the plan's estimated cost, keeping each group's original index.
+            let mut order: Vec<usize> = (0..groups.len()).collect();
+            order.sort_by_key(|&k| std::cmp::Reverse(self.costs[groups[k]]));
             let next = std::sync::atomic::AtomicUsize::new(0);
             let mut out: Vec<(usize, Result<GroupCount, String>)> = std::thread::scope(|scope| {
                 let handles: Vec<_> = (0..workers.min(groups.len()).max(1))
@@ -1431,11 +1436,11 @@ impl WhirBlockPlan {
                         scope.spawn(|| {
                             let mut out = Vec::new();
                             loop {
-                                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                let Some(&g) = groups.get(k) else {
+                                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(&k) = order.get(i) else {
                                     return out;
                                 };
-                                out.push((k, count_group(g)));
+                                out.push((k, count_group(groups[k])));
                             }
                         })
                     })
@@ -3184,7 +3189,9 @@ pub(crate) fn held_part_count(
     arena_words: u32,
     outputs: usize,
 ) -> super::pieces::PartCount {
+    let instrs = &b.instrs()[from..];
     let mut count = super::pieces::PartCount {
+        instrs: instrs.len(),
         allocs: b.next_addr() - from_addr,
         arena_words,
         outputs,
@@ -3192,7 +3199,7 @@ pub(crate) fn held_part_count(
     };
     let reads = b.read_counts();
     let unread = |a: super::instr::Addr| reads.get(a.0 as usize).is_none_or(|&n| n == 0);
-    for instr in &b.instrs()[from..] {
+    for instr in instrs {
         let (c, n) = super::compiler::chip_rows_of(instr);
         count.rows[c] += n;
         match instr {
