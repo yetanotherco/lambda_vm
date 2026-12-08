@@ -19,7 +19,7 @@ use crate::payload::{BlockRef, Proved, Stage, verifier_id};
 use crate::resident::{Proof, ResidentProver};
 
 const WITNESS_TOOL_TIMEOUT: Duration = Duration::from_secs(180);
-const EXECUTE_VERIFY_TIMEOUT: Duration = Duration::from_secs(120);
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(120);
 // Mainnet's canonical hash from KNOWN_CHAINS in executor/src/ethrex_output.rs.
 const MAINNET_CONFIG_HASH: &str =
     "0xde8054a5fce1e2450db9591cf7e54c07a77200849e014bc211d67def16f26586";
@@ -27,7 +27,7 @@ const MAINNET_CONFIG_HASH: &str =
 /// The executables this client drives.
 #[derive(Clone, Debug)]
 pub struct Tools {
-    /// The lambda-vm `cli` binary (`prove`, `execute`, `verify`).
+    /// The lambda-vm `cli` binary (`prove`, `verify`).
     pub cli: PathBuf,
     /// `gp2-input`: cache JSON to guest input.
     pub converter: PathBuf,
@@ -339,10 +339,11 @@ fn finish(
 ) -> Result<BlockReport, String> {
     let n = job.block_number;
     let at = |name: String| job.work_dir.join(name);
-    let Prepared { input, fetch_ms, convert_ms } = prepared;
+    let Prepared { fetch_ms, convert_ms, .. } = prepared;
     let Proof {
         path: proof_path,
         proving_time_ms,
+        cycles,
         wall_ms: prove_wall_ms,
         pool_lock_ms,
     } = proof;
@@ -350,20 +351,7 @@ fn finish(
     let proof = std::fs::read(&proof_path)
         .map_err(|e| format!("cannot read the proof {}: {e}", proof_path.display()))?;
 
-    // Cycles: a second, untimed execution.
-    let ran = run(
-        &tools.cli,
-        &[
-            "execute".as_ref(),
-            job.elf.as_os_str(),
-            "--private-input".as_ref(),
-            input.as_os_str(),
-            "--cycles".as_ref(),
-        ],
-        &at(format!("execute_{n}.log")),
-        EXECUTE_VERIFY_TIMEOUT,
-    )?;
-    let cycles = parse::cycles(&ran.stdout);
+    let cycles = Some(cycles);
 
     // Never post a proof our own verifier refuses.
     let verify_ms = run(
@@ -378,7 +366,7 @@ fn finish(
             MAINNET_CONFIG_HASH.as_ref(),
         ],
         &at(format!("verify_{n}.log")),
-        EXECUTE_VERIFY_TIMEOUT,
+        VERIFY_TIMEOUT,
     )?
     .ms;
 
@@ -445,6 +433,8 @@ fn prove_once(job: &BlockJob, tools: &Tools, input: &Path) -> Result<Proof, Stri
     Ok(Proof {
         path: proof_path,
         proving_time_ms,
+        cycles: parse::cycles(&ran.stdout)
+            .ok_or("`cli prove --time` printed no cycle count; see the prove log")?,
         wall_ms: ran.ms,
         pool_lock_ms: None,
     })

@@ -19,6 +19,7 @@ pub struct ResidentProver {
 pub(crate) struct Proof {
     pub path: PathBuf,
     pub proving_time_ms: u64,
+    pub cycles: u64,
     pub wall_ms: u64,
     pub pool_lock_ms: Option<u64>,
 }
@@ -183,10 +184,21 @@ impl Session {
         )
         .filter(|ms| *ms > 0)
         .ok_or("resident prover did not report a valid proving time")?;
-        let pool_lock_ms = fields.find_map(|field| seconds_ms(field.strip_prefix("pool lock ")));
+        let mut pool_lock_ms = None;
+        let mut cycles = None;
+        for field in fields {
+            if let Some(value) = field.strip_prefix("cycles ") {
+                cycles = value.parse().ok();
+            }
+            if let Some(ms) = seconds_ms(field.strip_prefix("pool lock ")) {
+                pool_lock_ms = Some(ms);
+            }
+        }
+        let cycles = cycles.ok_or("resident prover did not report a valid cycle count")?;
         Ok(Ok(Proof {
             path: PathBuf::from(path),
             proving_time_ms,
+            cycles,
             wall_ms: start.elapsed().as_millis() as u64,
             pool_lock_ms,
         }))
@@ -253,7 +265,7 @@ while IFS= read -r input; do
         */timeout) IFS= read -r more;;
         */fail) printf 'BLOCK SERIES %s/?: %s · FAILED after 0.1s\n' "$i" "$input"; continue;;
     esac
-    printf 'BLOCK SERIES %s/?: %s · levels 1.234s · wall 2.345s · pool lock 1.111s · proof %s/%s.proof\n' "$i" "$input" "$6" "$i"
+    printf 'BLOCK SERIES %s/?: %s · levels 1.234s · wall 2.345s · pool lock 1.111s · cycles 4242 · proof %s/%s.proof\n' "$i" "$input" "$6" "$i"
 done
 "#,
         )
@@ -265,6 +277,7 @@ done
         let timeout = Duration::from_secs(5);
         let proof = prover.prove(Path::new("input one"), timeout).unwrap();
         assert_eq!(proof.proving_time_ms, 1234);
+        assert_eq!(proof.cycles, 4242);
         assert_eq!(proof.pool_lock_ms, Some(1111));
         assert!(proof.path.ends_with("proofs/1.proof"));
         assert!(prover.prove(Path::new("fail"), timeout).is_err());

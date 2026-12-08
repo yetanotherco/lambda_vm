@@ -13,7 +13,7 @@ pub fn proving_time_ms(stdout: &str) -> Option<u64> {
     (ms > 0).then_some(ms)
 }
 
-/// `cli execute --cycles`: `Cycles: 20296269`.
+/// `cli prove --time`: `Cycles: 20296269`.
 pub fn cycles(stdout: &str) -> Option<u64> {
     stdout
         .lines()

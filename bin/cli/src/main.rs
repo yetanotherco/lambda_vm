@@ -869,7 +869,7 @@ fn cmd_prove_block_series(
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
     let series = Instant::now();
     let mut count = 0;
-    let mut failed = Vec::new();
+    let mut failed = 0;
     for (index, block) in blocks.enumerate() {
         let (input, output) = block?;
         let index = index + 1;
@@ -901,16 +901,16 @@ fn cmd_prove_block_series(
             0.0
         };
         let memory = ProcMemory::read().line(&before);
-        let pool = if stdin && (index == 1 || lock > 0.0) {
+        let pool = if stdin && lock > 0.0 {
             format!(" · pool lock {lock:.3}s")
         } else {
             String::new()
         };
         match proved {
-            Ok(levels) => {
+            Ok((levels, cycles)) => {
                 let levels = (levels - lock).max(0.0);
                 println!(
-                    "BLOCK SERIES {index}/{total}: {} · levels {levels:.3}s · wall {wall:.3}s{pool} · {memory} · proof {}",
+                    "BLOCK SERIES {index}/{total}: {} · levels {levels:.3}s · wall {wall:.3}s{pool} · {memory} · cycles {cycles} · proof {}",
                     input.display(),
                     output.display()
                 );
@@ -920,7 +920,7 @@ fn cmd_prove_block_series(
                     "BLOCK SERIES {index}/{total}: {} · FAILED after {wall:.3}s{pool} · {memory}: {e}",
                     input.display()
                 );
-                failed.push(input.display().to_string());
+                failed += 1;
             }
         }
         if stdin {
@@ -931,17 +931,13 @@ fn cmd_prove_block_series(
     }
     println!(
         "BLOCK SERIES DONE: {} of {count} proved in {:.3}s",
-        count - failed.len(),
+        count - failed,
         series.elapsed().as_secs_f64()
     );
-    if failed.is_empty() {
+    if failed == 0 {
         Ok(())
     } else {
-        Err(format!(
-            "{} block(s) failed: {}",
-            failed.len(),
-            failed.join(", ")
-        ))
+        Err(format!("{failed} block(s) failed"))
     }
 }
 
@@ -1030,7 +1026,7 @@ impl ProcMemory {
 }
 
 /// Prove one block and write its published file to `output`, with `prove`'s
-/// lines. Returns the levels driver's clock at the last level's end.
+/// lines. Returns the levels driver's clock and the guest cycle count.
 fn prove_block_to(
     elf: &[u8],
     input: &[u8],
@@ -1039,7 +1035,7 @@ fn prove_block_to(
     digest: bool,
     level: ProofCompression,
     stream_wrap: bool,
-) -> Result<f64, String> {
+) -> Result<(f64, u64), String> {
     use prover::lfm::levels::prove_blake3_block_compression;
     use prover::lfm::levels_file::BlockLevelsFile;
 
@@ -1085,9 +1081,10 @@ fn prove_block_to(
         .last()
         .map_or(run.times.base, |level| level.end);
     if time && !series_timing {
+        println!("Cycles: {}", run.base_stamps.executor.cycles);
         println!("Proving time: {end:.3}s (the levels driver's clock, base and recursion levels)");
     }
-    Ok(end)
+    Ok((end, run.base_stamps.executor.cycles))
 }
 
 fn read_block_proof(proof: &Path) -> Result<Vec<u8>, String> {
