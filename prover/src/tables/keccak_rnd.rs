@@ -246,6 +246,11 @@ pub enum KeccakRndForm {
     /// LOCAL_BYTES table (`tables::local_bytes`) and argued under the group's
     /// own challenges. The block format's local lookups.
     LeanLocal,
+    /// The sparse-byte round (`tables::keccak_sparse`): 956 columns, 491
+    /// interactions, its 488 lookups local into each group's LOCAL_SPARSE
+    /// table, its state on [`BusId::SparseState`] behind the KECCAK_ADAPT
+    /// table, which speaks to KECCAK_W in bytes.
+    Sparse,
 }
 
 impl KeccakRndForm {
@@ -255,12 +260,28 @@ impl KeccakRndForm {
         match self {
             Self::Full => ARE_BYTES_PER_ROW,
             Self::Lean | Self::LeanLocal => 200,
+            Self::Sparse => 0,
         }
     }
 
     /// Whether the 20 `Cxz_left` byte checks are sent.
     pub const fn checks_cxz_left(self) -> bool {
         matches!(self, Self::Full)
+    }
+
+    /// Whether the sparse round ([`Self::Sparse`]): no byte lookup, its own
+    /// columns, dictionaries and adapter.
+    pub const fn is_sparse(self) -> bool {
+        matches!(self, Self::Sparse)
+    }
+
+    /// The table's width under this form.
+    pub const fn num_columns(self) -> usize {
+        if self.is_sparse() {
+            super::keccak_sparse::cols::NUM_COLUMNS
+        } else {
+            cols::NUM_COLUMNS
+        }
     }
 
     /// Whether the table's byte lookups are local ([`Self::LeanLocal`]): none
@@ -636,6 +657,9 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
 /// [`KeccakRndForm::LeanLocal`] the lean list with each `AreBytes` send on
 /// `LocalAreBytes` and each `ByteAlu` send on `LocalByteAlu`, in place.
 pub fn bus_interactions_for(form: KeccakRndForm) -> Vec<BusInteraction> {
+    if form.is_sparse() {
+        return super::keccak_sparse::round_bus_interactions();
+    }
     if !form.byte_lookups_local() {
         return bus_interactions_of(form);
     }
@@ -1152,6 +1176,39 @@ impl ConstraintSet<GoldilocksField, GoldilocksExtension> for KeccakRndConstraint
         let mu = b.main(0, cols::MU);
         let one = b.one();
         b.emit_base(idx, mu.clone() * (one - mu));
+    }
+}
+
+/// KECCAK_RND's constraints under a form: the byte forms' 141
+/// ([`KeccakRndConstraints`]) or the sparse form's one, μ a bit.
+#[derive(Clone, Copy)]
+pub enum KeccakRndFormConstraints {
+    Bytes,
+    Sparse,
+}
+
+impl KeccakRndFormConstraints {
+    pub const fn of(form: KeccakRndForm) -> Self {
+        if form.is_sparse() {
+            Self::Sparse
+        } else {
+            Self::Bytes
+        }
+    }
+}
+
+impl ConstraintSet<GoldilocksField, GoldilocksExtension> for KeccakRndFormConstraints {
+    fn max_degree(&self) -> usize {
+        2
+    }
+
+    fn eval<B: ConstraintBuilder<GoldilocksField, GoldilocksExtension>>(&self, b: &mut B) {
+        match self {
+            Self::Bytes => KeccakRndConstraints.eval(b),
+            Self::Sparse => {
+                super::keccak_sparse::MuIsBit(super::keccak_sparse::cols::MU).eval(b);
+            }
+        }
     }
 }
 

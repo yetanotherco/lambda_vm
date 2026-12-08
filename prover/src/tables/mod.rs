@@ -54,6 +54,7 @@ pub mod jumpdest_step;
 pub mod keccak;
 pub mod keccak_rc;
 pub mod keccak_rnd;
+pub mod keccak_sparse;
 pub mod keccak_w;
 #[cfg(test)]
 mod keccak_w_tests;

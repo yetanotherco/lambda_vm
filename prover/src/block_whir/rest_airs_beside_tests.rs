@@ -142,7 +142,9 @@ fn the_early_keccak_rnd_airs_are_the_run_sets() {
             let misnamed = early(i + 1, form);
             assert!(same_air(misnamed.as_ref(), refs[position]).is_err());
             let other = match form {
-                KeccakRndForm::Lean | KeccakRndForm::LeanLocal => KeccakRndForm::Full,
+                KeccakRndForm::Lean | KeccakRndForm::LeanLocal | KeccakRndForm::Sparse => {
+                    KeccakRndForm::Full
+                }
                 KeccakRndForm::Full => KeccakRndForm::Lean,
             };
             assert!(

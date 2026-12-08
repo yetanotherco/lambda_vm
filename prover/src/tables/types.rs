@@ -461,6 +461,24 @@ pub enum BusId {
     /// The byte walk's lookups: `(state, byte, next, hit)`, sent by every
     /// JUMPDEST lane and received by JUMPDEST_STEP's fixed rows.
     JumpDestStep = 56,
+
+    // =========================================================================
+    // Keccak round, sparse form (`tables::keccak_sparse`)
+    // =========================================================================
+    /// The sparse state chain: `(T₀, T₁, round, 200 sparse bytes)`, from the adapter (round 0)
+    /// through the sparse round rows and back to the adapter (round 24).
+    SparseState = 57,
+    /// The sparse round constants: `(round, 8 sparse bytes)`, received by KECCAK_RC under the
+    /// sparse form. Its own domain, apart from [`BusId::KeccakRc`]'s byte constants.
+    KeccakRcSparse = 58,
+    /// Local: the θ parity dictionary, `(tag, key, P, T)`, received by LOCAL_SPARSE.
+    LocalSparseParity = 59,
+    /// Local: the θ dictionary, `(shift, key, U, h)`, received by LOCAL_SPARSE.
+    LocalSparseTheta = 60,
+    /// Local: the χ dictionary, `(key, out)`, received by LOCAL_SPARSE.
+    LocalSparseChi = 61,
+    /// Local: the byte converter, `(b, s(b))`, received by LOCAL_SPARSE.
+    LocalSparseConv = 62,
 }
 
 impl BusId {
@@ -508,6 +526,12 @@ impl BusId {
             BusId::BnBit => "BnBit",
             BusId::JumpDestNext => "JumpDestNext",
             BusId::JumpDestStep => "JumpDestStep",
+            BusId::SparseState => "SparseState",
+            BusId::KeccakRcSparse => "KeccakRcSparse",
+            BusId::LocalSparseParity => "LocalSparseParity",
+            BusId::LocalSparseTheta => "LocalSparseTheta",
+            BusId::LocalSparseChi => "LocalSparseChi",
+            BusId::LocalSparseConv => "LocalSparseConv",
         }
     }
 }
@@ -558,6 +582,12 @@ impl TryFrom<u64> for BusId {
             54 => Ok(BusId::BnBit),
             55 => Ok(BusId::JumpDestNext),
             56 => Ok(BusId::JumpDestStep),
+            57 => Ok(BusId::SparseState),
+            58 => Ok(BusId::KeccakRcSparse),
+            59 => Ok(BusId::LocalSparseParity),
+            60 => Ok(BusId::LocalSparseTheta),
+            61 => Ok(BusId::LocalSparseChi),
+            62 => Ok(BusId::LocalSparseConv),
             other => Err(other),
         }
     }

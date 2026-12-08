@@ -647,10 +647,17 @@ pub fn create_copy_w_air(
 
 /// Create KECCAK_RND AIR with pi constraints and bus interactions.
 pub fn create_keccak_rnd_air(proof_options: &ProofOptions) -> ConcreteVmAir<KeccakRndConstraints> {
-    create_keccak_rnd_air_for(
+    build_air(
+        keccak_rnd_cols::NUM_COLUMNS,
+        crate::tables::keccak_rnd::bus_interactions_for(
+            crate::tables::keccak_rnd::KeccakRndForm::Full,
+        ),
         proof_options,
-        crate::tables::keccak_rnd::KeccakRndForm::Full,
+        1,
+        KeccakRndConstraints,
+        "KECCAK_RND",
     )
+    .with_name("KECCAK_RND")
 }
 
 /// [`create_keccak_rnd_air`] with `form`'s byte checks: the same columns and
@@ -664,22 +671,75 @@ pub fn create_keccak_rnd_air(proof_options: &ProofOptions) -> ConcreteVmAir<Kecc
 pub fn create_keccak_rnd_air_for(
     proof_options: &ProofOptions,
     form: crate::tables::keccak_rnd::KeccakRndForm,
-) -> ConcreteVmAir<KeccakRndConstraints> {
-    use crate::tables::keccak_rnd::KeccakRndForm;
+) -> ConcreteVmAir<crate::tables::keccak_rnd::KeccakRndFormConstraints> {
+    use crate::tables::keccak_rnd::{KeccakRndForm, KeccakRndFormConstraints};
     let cached = match form {
         KeccakRndForm::Full => "KECCAK_RND",
         KeccakRndForm::Lean => "KECCAK_RND~lean",
         KeccakRndForm::LeanLocal => "KECCAK_RND~local",
+        KeccakRndForm::Sparse => "KECCAK_RND~sparse",
     };
     build_air(
-        keccak_rnd_cols::NUM_COLUMNS,
+        form.num_columns(),
         crate::tables::keccak_rnd::bus_interactions_for(form),
         proof_options,
         1,
-        KeccakRndConstraints,
+        KeccakRndFormConstraints::of(form),
         cached,
     )
     .with_name("KECCAK_RND")
+}
+
+/// The sparse form's adapter (`tables::keccak_sparse`): μ a bit, its 404
+/// interactions.
+pub fn create_keccak_adapt_air(
+    proof_options: &ProofOptions,
+) -> ConcreteVmAir<crate::tables::keccak_sparse::MuIsBit> {
+    use crate::tables::keccak_sparse as s;
+    build_air(
+        s::adapt_cols::NUM_COLUMNS,
+        s::adapt_bus_interactions(),
+        proof_options,
+        1,
+        s::MuIsBit(s::adapt_cols::MU),
+        s::ADAPT_NAME,
+    )
+    .with_name(s::ADAPT_NAME)
+}
+
+/// The sparse form's LOCAL_SPARSE table (`tables::keccak_sparse`): no
+/// constraint, its twelve local receivers, its sixteen leading columns
+/// preprocessed.
+pub fn create_local_sparse_air(proof_options: &ProofOptions) -> ConcreteVmAir<EmptyConstraints> {
+    use crate::tables::keccak_sparse as s;
+    build_air(
+        s::dict_cols::NUM_COLUMNS,
+        s::dict_bus_interactions(),
+        proof_options,
+        1,
+        EmptyConstraints,
+        s::DICT_NAME,
+    )
+    .with_name(s::DICT_NAME)
+    .with_preprocessed_columns(
+        s::dict_cols::NUM_PRECOMPUTED,
+        std::sync::Arc::new(s::dict_preprocessed_columns),
+    )
+}
+
+/// KECCAK_RC under the sparse form: the sparse constants on their own bus.
+pub fn create_keccak_rc_sparse_air(
+    proof_options: &ProofOptions,
+) -> ConcreteVmAir<EmptyConstraints> {
+    build_air(
+        keccak_rc_cols::NUM_COLUMNS,
+        crate::tables::keccak_sparse::rc_bus_interactions(),
+        proof_options,
+        1,
+        EmptyConstraints,
+        "KECCAK_RC~sparse",
+    )
+    .with_name("KECCAK_RC")
 }
 
 /// Create the LOCAL_BYTES AIR (`tables::local_bytes`): no constraint, its

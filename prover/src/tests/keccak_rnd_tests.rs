@@ -240,6 +240,8 @@ mod local_sender_multiplicity {
         for form in all {
             match form {
                 KeccakRndForm::Full | KeccakRndForm::Lean | KeccakRndForm::LeanLocal => {}
+                // Its own columns and checks (`tables::keccak_sparse`'s tests).
+                KeccakRndForm::Sparse => {}
             }
         }
         all.to_vec()

@@ -243,6 +243,7 @@ fn the_two_forms_never_share_an_air_prototype() {
         let want = match form {
             KeccakRndForm::Full => 1031,
             KeccakRndForm::Lean | KeccakRndForm::LeanLocal => 1011,
+            KeccakRndForm::Sparse => 491,
         };
         assert_eq!(air.bus_interactions().len(), want, "{form:?}");
         assert_eq!(air.name(), "KECCAK_RND", "{form:?}");
