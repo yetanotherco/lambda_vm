@@ -3166,7 +3166,7 @@ pub(crate) fn held_part_count(
 
 /// The instructions a count-pass builder holds at most before it counts and
 /// drops them ([`WhirBlockPlan::count_closed_block_parts`]).
-const COUNT_CHUNK: usize = 1 << 16;
+const COUNT_CHUNK: usize = 1 << 13;
 
 /// The program a pass over a plan's parts covers
 /// ([`WhirBlockPlan::parts_of`]): the closed block program, one leaf over
