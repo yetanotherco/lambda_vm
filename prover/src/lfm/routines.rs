@@ -726,7 +726,8 @@ const C_BASE: u64 = 2;
 const C_ABS: u64 = 3;
 const C_PAD: u64 = 4;
 const C_CONST: u64 = 5;
-const BIAS: i64 = 1 << 47;
+const BIAS: i64 = 1 << 39;
+const COMP_SHIFT: u32 = 40;
 
 fn enc(class: u64, payload: u64) -> Addr {
     Addr((class << SHIFT) | payload)
@@ -752,8 +753,8 @@ impl Ctx<'_> {
             0 => p,
             C_FRAME => self.fb + p,
             C_BASE => {
-                let comp = (p >> 48) as usize;
-                let off = (p & ((1 << 48) - 1)) as i64 - BIAS;
+                let comp = (p >> COMP_SHIFT) as usize;
+                let off = (p & ((1 << COMP_SHIFT) - 1)) as i64 - BIAS;
                 (self.bases[comp] as i64 + off) as u64
             }
             C_ABS => self.abs[p as usize],
@@ -1112,6 +1113,19 @@ pub(crate) struct Rt {
     /// Verifier: instances not emitted.
     pub(crate) sinst: Vec<SInst>,
     pub(crate) fallbacks: Vec<String>,
+    /// Single-call routines by key: none when the body would not record.
+    pub(crate) calls: HashMap<String, Option<CallT>>,
+}
+
+/// A single-call routine's template and how to move what it returns.
+pub(crate) struct CallT {
+    pub(crate) tid: u32,
+    pub(crate) comp_input: Vec<usize>,
+    pub(crate) consts: Vec<u64>,
+    pub(crate) first: u64,
+    pub(crate) frame: u64,
+    pub(crate) inputs0: HashMap<u64, usize>,
+    pub(crate) ret: Box<dyn std::any::Any>,
 }
 
 impl Rt {
@@ -1151,6 +1165,33 @@ pub(crate) fn make_template(
     ext_reads: u64,
     pow2: bool,
 ) -> Result<(Template, Vec<usize>, Vec<u64>), String> {
+    make_template_x(key, r0, r1, a0, a1, consts, zero, ext_reads, pow2, false)
+}
+
+/// [`make_template`]; with `exact`, every read outside the frame that is not
+/// a constant must be one of the anchors (`a0`) itself.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_template_x(
+    key: String,
+    r0: &Run,
+    r1: Option<&Run>,
+    a0: &[Addr],
+    a1: &[Addr],
+    consts: &HashMap<u64, [u64; 4]>,
+    zero: Addr,
+    ext_reads: u64,
+    pow2: bool,
+    exact: bool,
+) -> Result<(Template, Vec<usize>, Vec<u64>), String> {
+    let exact_index: HashMap<u64, usize> = if exact {
+        let mut m = HashMap::new();
+        for (i, a) in a0.iter().enumerate() {
+            m.entry(a.0).or_insert(i);
+        }
+        m
+    } else {
+        HashMap::new()
+    };
     if r0.instrs.iter().any(|i| matches!(i, Instr::Const { .. })) {
         return Err("a body made a constant after the hoist".into());
     }
@@ -1205,6 +1246,27 @@ pub(crate) fn make_template(
                 };
                 return enc(C_CONST, idx as u64);
             }
+            if exact {
+                return match exact_index.get(&a.0) {
+                    Some(&i) => {
+                        let comp = {
+                            let mut ca = comp_anchor.borrow_mut();
+                            match ca.iter().position(|&c| c == i) {
+                                Some(c) => c,
+                                None => {
+                                    ca.push(i);
+                                    ca.len() - 1
+                                }
+                            }
+                        };
+                        enc(C_BASE, ((comp as u64) << COMP_SHIFT) | BIAS as u64)
+                    }
+                    None => {
+                        *err.borrow_mut() = Some(format!("an undeclared read of {}", a.0));
+                        Addr(0)
+                    }
+                };
+            }
             match b {
                 Some(b) if b != a => {
                     let delta = b.0 as i128 - a.0 as i128;
@@ -1223,11 +1285,11 @@ pub(crate) fn make_template(
                                 }
                             };
                             let off = a.0 as i64 - a0[i].0 as i64;
-                            if off.abs() >= BIAS || comp >= 255 {
+                            if off.abs() >= BIAS || comp >= 65535 {
                                 *err.borrow_mut() = Some(format!("an offset {off} from anchor {i}"));
                                 return Addr(0);
                             }
-                            enc(C_BASE, ((comp as u64) << 48) | (off + BIAS) as u64)
+                            enc(C_BASE, ((comp as u64) << COMP_SHIFT) | (off + BIAS) as u64)
                         }
                         None => {
                             *err.borrow_mut() = Some(format!("a read moving by {delta} with no anchor"));
@@ -1768,41 +1830,55 @@ pub(crate) mod structured {
                 }
             }
         };
-        for comp in 0..ncomp {
-            let mut bases = base_ref.clone();
-            let (mut fb, mut pad, mut row) = (REF, REF, 0usize);
-            match comp {
-                0 => fb += 1,
-                c if c <= nb => bases[c - 1] += 1,
-                c if c == nb + 1 => pad += 1,
-                _ => row = 1,
-            }
+        // One render marks every component's cells: component `c` at the
+        // reference plus `(c + 1)·2^MARK` (an address column holds one
+        // address, so the difference names its component).
+        const MARK: u32 = 24;
+        {
+            let bases: Vec<u64> = (0..nb).map(|c| REF + ((c as u64 + 2) << MARK)).collect();
             let ctx = Ctx {
-                fb,
+                fb: REF + (1 << MARK),
                 bases: &bases,
-                pad,
+                pad: REF + ((nb as u64 + 2) << MARK),
                 abs: &abs0,
-                consts,
-            };
-            let g = render(t, body, &ctx, row);
-            diff(&g, comp, &mut comps);
-        }
-        let mut abs: HashMap<(usize, usize), Vec<(usize, usize, usize)>> = HashMap::new();
-        for idx in 0..t.abs {
-            let mut one = abs0.clone();
-            one[idx] = 1;
-            let ctx = Ctx {
-                fb: REF,
-                bases: &base_ref,
-                pad: REF,
-                abs: &one,
                 consts,
             };
             let g = render(t, body, &ctx, 0);
             for c in 0..NUM_CHIPS {
                 let w = width[c];
-                for (i, (a, b)) in g[c].data.iter().zip(&t0[c]).enumerate() {
-                    if a != b {
+                for (i, (x, y)) in g[c].data.iter().zip(&t0[c]).enumerate() {
+                    if x != y {
+                        let d = (x - y).canonical();
+                        let comp = (d >> MARK) as usize - 1;
+                        let line = i / w;
+                        comps.entry((c, piece(c, line))).or_default().push((
+                            line & ((1 << t.k[c]) - 1),
+                            i % w,
+                            comp,
+                            FE::one(),
+                        ));
+                    }
+                }
+            }
+            let g = render(t, body, &ctx0, 1);
+            diff(&g, ncomp - 1, &mut comps);
+        }
+        let mut abs: HashMap<(usize, usize), Vec<(usize, usize, usize)>> = HashMap::new();
+        if t.abs > 0 {
+            let marks: Vec<u64> = (0..t.abs).map(|i| (i as u64 + 1) << MARK).collect();
+            let ctx = Ctx {
+                fb: REF,
+                bases: &base_ref,
+                pad: REF,
+                abs: &marks,
+                consts,
+            };
+            let g = render(t, body, &ctx, 0);
+            for c in 0..NUM_CHIPS {
+                let w = width[c];
+                for (i, (x, y)) in g[c].data.iter().zip(&t0[c]).enumerate() {
+                    if x != y {
+                        let idx = ((x - y).canonical() >> MARK) as usize - 1;
                         let line = i / w;
                         abs.entry((c, piece(c, line))).or_default().push((
                             line & ((1 << t.k[c]) - 1),
@@ -1973,17 +2049,24 @@ pub(crate) mod structured {
         let mut piece_base = Vec::with_capacity(rt.templates.len());
         let mut chip_base: Vec<[usize; NUM_CHIPS]> = Vec::with_capacity(rt.templates.len());
         let mut npieces = 0usize;
-        let mut stride = 1usize;
+        // Each piece's accumulator: W, then one S a component.
+        let mut piece_off: Vec<usize> = vec![0];
         for tm in &rt.templates {
             piece_base.push(npieces);
             let mut cb = [0usize; NUM_CHIPS];
             for c in 0..NUM_CHIPS {
                 cb[c] = npieces - piece_base[piece_base.len() - 1];
-                npieces += tm.padded[c] >> tm.k[c];
+                let n = tm.padded[c] >> tm.k[c];
+                npieces += n;
+                for _ in 0..n {
+                    let last = *piece_off.last().unwrap();
+                    piece_off.push(last + tm.comps + 4);
+                }
             }
             chip_base.push(cb);
-            stride = stride.max(tm.comps + 4);
         }
+        let total_acc = *piece_off.last().unwrap();
+        let stride = rt.templates.iter().map(|t| t.comps + 4).max().unwrap_or(1);
         let ntab = frame.tables.len();
         let mut acc: Vec<Vec<FEE>> = vec![Vec::new(); ntab];
         let mut last_tab = [usize::MAX; NUM_CHIPS];
@@ -2062,10 +2145,10 @@ pub(crate) mod structured {
                     let (w, q) = range_sums(&te.z[..te.h - k as usize], sa, sa + cnt);
                     let a = &mut acc[tab];
                     if a.is_empty() {
-                        *a = vec![FEE::zero(); npieces * stride];
+                        *a = vec![FEE::zero(); total_acc];
                     }
                     let pid = piece_base[tid] + chip_base[tid][c];
-                    let slot = &mut a[pid * stride..pid * stride + 1 + s0.len()];
+                    let slot = &mut a[piece_off[pid]..piece_off[pid] + 1 + s0.len()];
                     slot[0] += w.clone();
                     let step = (n - i) as i128;
                     for (x, (s0x, dx)) in s0.iter().zip(&d).enumerate() {
@@ -2141,10 +2224,10 @@ pub(crate) mod structured {
                     stamps.slot_count += 1;
                     let a = &mut acc[tab];
                     if a.is_empty() {
-                        *a = vec![FEE::zero(); npieces * stride];
+                        *a = vec![FEE::zero(); total_acc];
                     }
                     let pid = piece_base[tid] + chip_base[tid][c] + u;
-                    let slot = &mut a[pid * stride..pid * stride + 1 + s.len()];
+                    let slot = &mut a[piece_off[pid]..piece_off[pid] + 1 + s.len()];
                     slot[0] += e.clone();
                     for (x, si) in slot[1..].iter_mut().zip(&s) {
                         *x += si.clone() * &e;
@@ -2175,7 +2258,7 @@ pub(crate) mod structured {
                     let k = tm.k[c];
                     for u in 0..(tm.padded[c] >> k) {
                         let pid = piece_base[tid] + chip_base[tid][c] + u;
-                        let slot = &a[pid * stride..pid * stride + stride];
+                        let slot = &a[piece_off[pid]..piece_off[pid + 1]];
                         if slot[0] == FEE::zero() {
                             continue;
                         }

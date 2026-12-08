@@ -148,6 +148,8 @@ pub fn emit_weight_at(
 
     let mut not_at: Vec<Option<Ext>> = vec![None; at.len()];
     let mut one: Option<Ext> = None;
+    let mut prefix_memo: std::collections::HashMap<(usize, u64), Ext> =
+        std::collections::HashMap::new();
     let mut total: Option<Ext> = None;
 
     for (_, members) in &groups {
@@ -162,9 +164,9 @@ pub fn emit_weight_at(
 
         let mut inner: Option<Ext> = None;
         for &column in members {
-            let mut indicator: Option<Ext> = None;
-            for (position, bit) in placements[column].prefix_bits().iter().enumerate() {
-                let factor = if *bit {
+            let bits = placements[column].prefix_bits();
+            let mut factor_at = |b: &mut LfmBuilder, position: usize, bit: bool| -> Ext {
+                if bit {
                     at[position]
                 } else {
                     match not_at[position] {
@@ -176,12 +178,43 @@ pub fn emit_weight_at(
                             complement
                         }
                     }
+                }
+            };
+            let indicator: Option<Ext> = if super::routines::layout_on() {
+                // PoC A: the indicators are the eq table's prefix products;
+                // a prefix two columns share is multiplied once.
+                let mask = |k: usize| -> u64 {
+                    bits[..k].iter().fold(0u64, |m, &x| (m << 1) | x as u64)
                 };
-                indicator = Some(match indicator {
-                    None => factor,
-                    Some(acc) => b.emul(acc, factor),
-                });
-            }
+                let mut k = bits.len();
+                let mut acc: Option<Ext> = None;
+                while k > 0 {
+                    if let Some(&e) = prefix_memo.get(&(k, mask(k))) {
+                        acc = Some(e);
+                        break;
+                    }
+                    k -= 1;
+                }
+                for position in k..bits.len() {
+                    let factor = factor_at(b, position, bits[position]);
+                    acc = Some(match acc {
+                        None => factor,
+                        Some(a) => b.emul(a, factor),
+                    });
+                    prefix_memo.insert((position + 1, mask(position + 1)), acc.unwrap());
+                }
+                acc
+            } else {
+                let mut indicator: Option<Ext> = None;
+                for (position, bit) in bits.iter().enumerate() {
+                    let factor = factor_at(b, position, *bit);
+                    indicator = Some(match indicator {
+                        None => factor,
+                        Some(acc) => b.emul(acc, factor),
+                    });
+                }
+                indicator
+            };
             // A column filling the whole stack has an empty indicator, which is
             // the interned `1` — so the fold below is one row either way.
             let indicator =

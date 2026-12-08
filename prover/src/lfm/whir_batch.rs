@@ -28,6 +28,31 @@ use super::whir_transcript::{
     sample_ext_rows,
 };
 
+/// PoC A: a key for a constraint DAG's evaluation (its steps and roots),
+/// cached by the shape's address for this thread.
+fn dag_key(ir: &stark::multilinear_air::IrShape<crate::tables::types::GoldilocksField, crate::tables::types::GoldilocksExtension>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    thread_local! {
+        static KEYS: std::cell::RefCell<std::collections::HashMap<usize, u64>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let at = ir as *const _ as usize;
+    if let Some(k) = KEYS.with_borrow(|m| m.get(&at).copied()) {
+        return k;
+    }
+    let text = format!(
+        "{:?}|{:?}|{:?}",
+        ir.steps_as_ops(),
+        ir.root_steps(),
+        ir.selector_of_root()
+    );
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    let k = h.finish();
+    KEYS.with_borrow_mut(|m| m.insert(at, k));
+    k
+}
+
 /// Rows an `assert_eq_ext` lowers to (`builder.rs:289-292`).
 const ASSERT_ROWS: usize = 2;
 
@@ -579,7 +604,16 @@ pub(crate) fn emit_argue_rest(
             public.push(emit_eq_eval(b, row_point, at));
         }
         let values = weave(shape.kinds, &proof.factor_values[t], &public);
-        let combined = emit_combine(b, shape.ir, &betas[..shape.ir.num_roots()], &values);
+        // PoC A: the constraint DAG's evaluation as one routine call keyed
+        // by the table's kind; its inputs are the challenges and the values.
+        let roots = &betas[..shape.ir.num_roots()];
+        let inputs: Vec<super::instr::Addr> =
+            roots.iter().chain(&values).map(|e| e.addr()).collect();
+        let combined = b.routine_call(
+            || format!("combine:{:x}:{}:{}", dag_key(shape.ir), roots.len(), values.len()),
+            &inputs,
+            |b| emit_combine(b, shape.ir, roots, &values),
+        );
         let zerocheck = b.emul(values[weight_r], combined);
         let mut value = zerocheck;
         for (k, (first, pair)) in present.iter().enumerate() {

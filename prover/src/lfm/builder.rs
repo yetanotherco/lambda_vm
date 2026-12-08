@@ -901,6 +901,144 @@ impl LfmBuilder {
         out
     }
 
+    /// PoC A: one instance of a routine whose every outside read is one of
+    /// `inputs` (or a constant), its template recorded at its key's first
+    /// call and reused for every later call of that key.
+    pub fn routine_call<R: super::routines::Relocate + Clone + 'static>(
+        &mut self,
+        key: impl FnOnce() -> String,
+        inputs: &[Addr],
+        body: impl Fn(&mut Self) -> R,
+    ) -> R {
+        if self.plain || !super::routines::layout_on() {
+            return body(self);
+        }
+        let key = key();
+        let known = self
+            .rt
+            .get_or_insert_with(Default::default)
+            .calls
+            .contains_key(&key);
+        if !known {
+            let t0 = std::time::Instant::now();
+            let (probe, _) = self.scratch_run(&|b: &mut Self, _| body(b), 0);
+            for i in &probe.instrs {
+                if let Instr::Const { value, .. } = i {
+                    self.word_const(*value);
+                }
+            }
+            let zero = self.word_const(base_word(FE::zero()));
+            let (run, r0) = self.scratch_run(&|b: &mut Self, _| body(b), 0);
+            let made = super::routines::make_template_x(
+                key.clone(),
+                &run,
+                None,
+                inputs,
+                inputs,
+                &self.const_addrs,
+                zero,
+                0,
+                false,
+                true,
+            );
+            let entry = match made {
+                Err(why) => {
+                    let rt = self.rt.as_mut().unwrap();
+                    rt.fallbacks.push(format!("{key}: {why}"));
+                    None
+                }
+                Ok((tmpl, comp_input, _)) => {
+                    let consts: Vec<u64> =
+                        tmpl.consts.iter().map(|v| self.const_pool[v].0).collect();
+                    let frame = tmpl.frame_len;
+                    let rt = self.rt.as_mut().unwrap();
+                    let tid = rt.intern(tmpl);
+                    let mut inputs0 = HashMap::new();
+                    for (i, a) in inputs.iter().enumerate() {
+                        inputs0.entry(a.0).or_insert(i);
+                    }
+                    Some(super::routines::CallT {
+                        tid,
+                        comp_input,
+                        consts,
+                        first: run.first,
+                        frame,
+                        inputs0,
+                        ret: Box::new(r0),
+                    })
+                }
+            };
+            self.rt.as_mut().unwrap().calls.insert(key.clone(), entry);
+            super::routines::add_time(3, t0.elapsed());
+        }
+        let rt = self.rt.as_mut().unwrap();
+        let skip = rt.skip;
+        let Some(ct) = rt.calls.get(&key).unwrap() else {
+            self.plain = true;
+            let r = body(self);
+            self.plain = false;
+            return r;
+        };
+        let (tid, frame) = (ct.tid, ct.frame);
+        if !skip {
+            let start = self.instrs.len();
+            let fb = self.next_addr;
+            self.plain = true;
+            let r = body(self);
+            self.plain = false;
+            assert_eq!(self.next_addr - fb, frame, "a call's frame ({key})");
+            let end = self.instrs.len();
+            if end > start {
+                self.rt.as_mut().unwrap().pinst.push((start, end, tid));
+            }
+            return r;
+        }
+        let t_sk = std::time::Instant::now();
+        let bases: Vec<u64> = ct.comp_input.iter().map(|&i| inputs[i].0).collect();
+        let consts = ct.consts.clone();
+        let comp_input = ct.comp_input.clone();
+        let first = ct.first;
+        let r0: R = ct.ret.downcast_ref::<R>().expect("a call's return type").clone();
+        let inputs0 = ct.inputs0.clone();
+        let outside = rt.templates[tid as usize].outside_reads.clone();
+        let fb = self.next_addr;
+        self.next_addr += frame;
+        self.read_counts.resize(self.read_counts.len() + frame as usize, 0);
+        let ctx = super::routines::Ctx {
+            fb,
+            bases: &bases,
+            pad: 0,
+            abs: &[],
+            consts: &consts,
+        };
+        for &a in &outside {
+            let a = ctx.decode(a);
+            self.read(a);
+        }
+        let pos = self.instrs.len();
+        let rt = self.rt.as_mut().unwrap();
+        let lp = rt.loops.len() as u32;
+        rt.loops.push(super::routines::Loop {
+            seq: false,
+            tmpl: tid,
+            comp_anchor: comp_input,
+            abs: Vec::new(),
+            consts,
+        });
+        rt.sinst.push(super::routines::SInst { pos, lp, fb, bases });
+        let r = r0.relocate(&|a: Addr| {
+            if (first..first + frame).contains(&a.0) {
+                Addr(fb + a.0 - first)
+            } else if let Some(&i) = inputs0.get(&a.0) {
+                inputs[i]
+            } else {
+                a
+            }
+        });
+        super::routines::add_time(4, t_sk.elapsed());
+        r
+    }
+
     /// PoC A, the verifier's walk handed over: the residue (its selects
     /// passed), its read counts, the next address, the routine state.
     pub(crate) fn finish_skipped(mut self) -> (Vec<Instr>, Vec<u64>, u64, Box<super::routines::Rt>, Addr) {
