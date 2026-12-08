@@ -160,9 +160,10 @@ fn key_only(sig_be: &[u8; 64], msg_be: &[u8; 32], parity: u8) -> (EcrecAnswer, b
         &k256::ProjectivePoint::GENERATOR,
         &u1,
     );
-    match affine(&q.to_affine()) {
-        Some(q) => (EcrecAnswer::Key(be32(&q.x), be32(&q.y)), true),
-        None => (EcrecAnswer::NoKey, true),
+    let encoded = q.to_affine().to_encoded_point(false);
+    match (encoded.x(), encoded.y()) {
+        (Some(x), Some(y)) => (EcrecAnswer::Key((*x).into(), (*y).into()), true),
+        _ => (EcrecAnswer::NoKey, true),
     }
 }
 
@@ -199,13 +200,6 @@ fn recover(
         b,
         q: affine(&q),
     })
-}
-
-/// 32 big-endian bytes of a value below 2^256.
-fn be32(v: &BigUint) -> [u8; 32] {
-    let mut out = to_le_32(v);
-    out.reverse();
-    out
 }
 
 /// What the call writes.
