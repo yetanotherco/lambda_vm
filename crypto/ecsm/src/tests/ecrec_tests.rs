@@ -578,7 +578,7 @@ fn the_chains_have_one_row_per_step() {
     for (u, len, chain) in [(&w.u1, w.len1, &w.chain1), (&w.u2, w.len2, &w.chain2)] {
         let ones: u32 = u.iter().map(|b| b.count_ones()).sum();
         assert_eq!(chain.len(), len as usize + ones as usize - 1);
-        assert_eq!(BigUint::from_bytes_le(u).bits() as u8 - 1, len);
+        assert_eq!(BigUint::from_bytes_le(u).bits() - 1, u64::from(len));
     }
     let add = w.add.as_ref().expect("the final addition");
     assert_eq!((add.op, add.next_op, add.round), (1, 0, 0));

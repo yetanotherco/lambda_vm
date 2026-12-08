@@ -380,10 +380,9 @@ fn sub_limbs(field: Field, d: &U384) -> [u16; MAX_LIMBS] {
     limbs16(&out)
 }
 
-/// Why `op`'s row cannot be laid out, if it cannot: its answer is not its
-/// operands' (the identity does not hold exactly, or `D ≥ p`), or a carry's
-/// high part is not a byte, or the quotient's top bits are set.
-pub(crate) fn row_problem(op: &Fp381Operation) -> Option<String> {
+/// Check a row and keep its carries for the fill, including any packed retry.
+/// The byte check on each carry's high part bounds it to a signed 24-bit value.
+fn check_row(op: &Fp381Operation, out: &mut [[i32; MAX_CARRIES]]) -> Result<(), String> {
     let limbs = RowLimbs::of(op);
     let field = op.call.field;
     for c in 0..field.components() {
@@ -392,18 +391,18 @@ pub(crate) fn row_problem(op: &Fp381Operation) -> Option<String> {
             .rev()
             .ge(field.modulus().iter().rev())
         {
-            return Some(format!("component {c}: D ≥ p"));
+            return Err(format!("component {c}: D ≥ p"));
         }
         let q = &op.call.answer.q[c];
         if q[field.words()] >> 16 != 0 || q[field.words() + 1..].iter().any(|&word| word != 0) {
-            return Some(format!(
+            return Err(format!(
                 "component {c}: the quotient is past {} limbs",
                 limbs.layout.quotient_limbs()
             ));
         }
         let (carries, exact) = limbs.carries(c);
         if !exact {
-            return Some(format!(
+            return Err(format!(
                 "component {c}: the selected field identity does not hold"
             ));
         }
@@ -411,10 +410,11 @@ pub(crate) fn row_problem(op: &Fp381Operation) -> Option<String> {
             .iter()
             .find(|&&k| !(0..1 << 8).contains(&split_carry(k).1))
         {
-            return Some(format!("component {c}: carry {bad} is out of range"));
+            return Err(format!("component {c}: carry {bad} is out of range"));
         }
+        out[c] = carries.map(|carry| carry as i32);
     }
-    None
+    Ok(())
 }
 
 // =========================================================================
@@ -462,13 +462,46 @@ pub fn generate_fp381_trace(
 }
 
 /// `field`'s table of `ops` in `form`, `num_rows` rows, refusing an op of
-/// another field and an op its row cannot hold ([`row_problem`]), named by
-/// its row and timestamp.
+/// another field and an op its row cannot hold ([`check_row`]), named by
+/// its row and timestamp. Its rows are checked and filled as up to
+/// [`super::gpack::SPLIT_MAX_PARTS`] row ranges at once ([`fill_bounds`]).
 pub fn try_generate_fp381_trace_as(
     field: Field,
     ops: &[Fp381Operation],
     num_rows: usize,
     form: TraceForm,
+) -> Result<TraceTable<GoldilocksField, GoldilocksExtension>, String> {
+    try_generate_fp381_trace_split_as(
+        field,
+        ops,
+        num_rows,
+        form,
+        &fill_bounds(num_rows),
+        widths(field),
+    )
+}
+
+/// The fewest rows a part of a split field-call fill holds: a row is a few
+/// hundred cells and its carries, so a part is a fill of milliseconds.
+pub(crate) const SPLIT_MIN_ROWS: usize = 1 << 12;
+
+/// The row ranges [`try_generate_fp381_trace_as`] fills a table of `rows`
+/// rows by.
+pub(crate) fn fill_bounds(rows: usize) -> Vec<usize> {
+    super::gpack::row_bounds_at(rows, SPLIT_MIN_ROWS, super::gpack::SPLIT_MAX_PARTS)
+}
+
+/// [`try_generate_fp381_trace_as`] filled as the row ranges `bounds` at once
+/// ([`super::gpack::generate_main_rows`]). A row reads its own op alone, so
+/// every cut is the same trace, word for word and packed byte for byte, and
+/// the same refusal (the first broken row's).
+fn try_generate_fp381_trace_split_as(
+    field: Field,
+    ops: &[Fp381Operation],
+    num_rows: usize,
+    form: TraceForm,
+    bounds: &[usize],
+    hint: &WidthHint,
 ) -> Result<TraceTable<GoldilocksField, GoldilocksExtension>, String> {
     let name = name(field);
     if num_rows < ops.len() {
@@ -477,20 +510,50 @@ pub fn try_generate_fp381_trace_as(
             ops.len()
         ));
     }
-    if let Some((row, op, why)) = ops.iter().enumerate().find_map(|(i, op)| {
-        let why = if op.call.field == field {
-            row_problem(op)
+    let layout = Layout::of(field);
+    let components = layout.components;
+    let mut carries = vec![[0; MAX_CARRIES]; ops.len() * components];
+    let problem = |(row, (op, out)): (usize, (&Fp381Operation, &mut [[i32; MAX_CARRIES]]))| {
+        let checked = if op.call.field == field {
+            check_row(op, out)
         } else {
-            Some(format!("a {:?} call", op.call.field))
+            Err(format!("a {:?} call", op.call.field))
         };
-        why.map(|w| (i, op, w))
-    }) {
-        return Err(format!(
-            "{name} call {row} (timestamp {}): {why}",
-            op.timestamp
-        ));
+        checked
+            .err()
+            .map(|why| format!("{name} call {row} (timestamp {}): {why}", op.timestamp))
+    };
+    #[cfg(feature = "parallel")]
+    let first = {
+        use rayon::prelude::*;
+        ops.par_iter()
+            .zip(carries.par_chunks_exact_mut(components))
+            .enumerate()
+            .find_map_first(problem)
+    };
+    #[cfg(not(feature = "parallel"))]
+    let first = ops
+        .iter()
+        .zip(carries.chunks_exact_mut(components))
+        .enumerate()
+        .find_map(problem);
+    if let Some(why) = first {
+        return Err(why);
     }
-    Ok(generate_rows(field, ops, num_rows, form))
+    Ok(super::gpack::generate_main_rows!(
+        form,
+        hint,
+        num_rows,
+        layout.num_columns(),
+        bounds,
+        |table, rows| {
+            for (row, op) in super::gpack::items_in(&[ops], rows) {
+                write_row(table, layout, row, op, |c| {
+                    carries[row * components + c].map(i64::from)
+                });
+            }
+        }
+    ))
 }
 
 fn generate_rows(
@@ -505,15 +568,31 @@ fn generate_rows(
         widths(field),
         num_rows,
         layout.num_columns(),
-        |table| {
-            for (row, op) in ops.iter().enumerate() {
-                write_row(table, layout, row, op);
-            }
-        }
+        |table| fill_range(table, layout, ops, 0..num_rows)
     )
 }
 
-fn write_row(table: &mut impl VmTable, layout: Layout, row: usize, op: &Fp381Operation) {
+/// The rows `range` of a zeroed table of `ops`: a row reads its own op
+/// alone, and the rows past the ops stay zero.
+fn fill_range<T: VmTable>(
+    table: &mut T,
+    layout: Layout,
+    ops: &[Fp381Operation],
+    range: std::ops::Range<usize>,
+) {
+    for (row, op) in super::gpack::items_in(&[ops], range) {
+        let limbs = RowLimbs::of(op);
+        write_row(table, layout, row, op, |c| limbs.carries(c).0);
+    }
+}
+
+fn write_row(
+    table: &mut impl VmTable,
+    layout: Layout,
+    row: usize,
+    op: &Fp381Operation,
+    carries: impl Fn(usize) -> [i64; MAX_CARRIES],
+) {
     let call = &op.call;
     table.set_dword_wl(row, cols::TIMESTAMP_0, op.timestamp);
     table.set_dword_wl(row, cols::ADDR_D_0, op.addr_d);
@@ -527,7 +606,6 @@ fn write_row(table: &mut impl VmTable, layout: Layout, row: usize, op: &Fp381Ope
         FieldOp::Inv => cols::F_INV,
     };
     table.set_fe(row, flag, FE::one());
-    let limbs = RowLimbs::of(op);
     for c in 0..layout.components {
         table.set_halves(row, layout.x(c), &limbs16(&call.x[c])[..layout.limbs()]);
         table.set_halves(row, layout.y(c), &limbs16(&call.y[c])[..layout.limbs()]);
@@ -541,8 +619,7 @@ fn write_row(table: &mut impl VmTable, layout: Layout, row: usize, op: &Fp381Ope
             layout.q(c),
             &q_limbs(&call.answer.q[c])[..layout.quotient_limbs()],
         );
-        let (carries, _) = limbs.carries(c);
-        for (k, &carry) in carries[..layout.carries()].iter().enumerate() {
+        for (k, &carry) in carries(c)[..layout.carries()].iter().enumerate() {
             let (lo, hi) = split_carry(carry);
             table.set_u64(row, layout.lo(c) + k, lo);
             table.set_fe(row, layout.hi(c) + k, fe_from_i64(hi));
