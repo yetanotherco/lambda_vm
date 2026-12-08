@@ -278,15 +278,18 @@ enum Commands {
         pair_keep: u32,
 
         /// `--inputs` with `--topology`: the cut at this fraction of the
-        /// block's windows, estimated from the input's size, sent to the
-        /// workers (no count pass). Unset: the topology's cut
+        /// block's windows, sent to the workers (no count pass). The block's
+        /// cycles are read from `INPUT.cycles` when present (a count made
+        /// ahead), else estimated from the input's size. Unset: the
+        /// topology's cut
         #[arg(long, requires = "inputs")]
         pair_cut: Option<f64>,
 
-        /// `--inputs` with `--topology`: an input smaller than this many bytes
-        /// is proved by this machine alone, as without `--topology`
+        /// `--inputs` with `--topology`: a block of fewer cycles than this many
+        /// millions (counted or estimated as for `--pair-cut`) is proved by
+        /// this machine alone, as without `--topology`
         #[arg(long, requires = "inputs", default_value = "0")]
-        pair_alone_below: u64,
+        pair_alone_below: f64,
     },
 
     /// Serve a TCP topology's `prove --topology` coordinator as one worker
@@ -865,7 +868,7 @@ fn series_blocks<'a>(
 struct PairChoice {
     keep: u32,
     cut: Option<f64>,
-    alone_below: u64,
+    alone_below: f64,
 }
 
 /// The block's cycles in millions estimated from its GP2 input's size (a fit
@@ -876,12 +879,17 @@ fn estimated_mcycles(input_bytes: u64) -> f64 {
 
 impl PairChoice {
     /// The plan for one input: `None` proves it alone.
-    fn plan(&self, input_bytes: u64) -> Option<prover::block_whir::cluster_tcp::PairPlan> {
-        if input_bytes < self.alone_below {
+    fn plan(
+        &self,
+        input_bytes: u64,
+        counted: Option<u64>,
+    ) -> Option<prover::block_whir::cluster_tcp::PairPlan> {
+        let mcycles = counted.map_or_else(|| estimated_mcycles(input_bytes), |c| c as f64 / 1e6);
+        if mcycles < self.alone_below {
             return None;
         }
         // A window is 2^20 cycles.
-        let windows = estimated_mcycles(input_bytes) * 1e6 / (1u64 << 20) as f64;
+        let windows = mcycles * 1e6 / (1u64 << 20) as f64;
         let cuts = self.cut.map(|fraction| {
             let cut = (fraction * windows).round() as usize;
             vec![cut.clamp(4, (windows as usize).saturating_sub(4).max(5))]
@@ -922,7 +930,10 @@ fn cmd_prove_cluster_series(
         let lock_before = prover::block_whir::pinned_pool_lock_seconds();
         let _ = prover::block_whir::cluster_tcp::take_last_range_end();
         let size = std::fs::metadata(&input).map_or(0, |m| m.len());
-        let plan = choice.plan(size);
+        let counted = std::fs::read_to_string(format!("{}.cycles", input.display()))
+            .ok()
+            .and_then(|count| count.trim().parse::<u64>().ok());
+        let plan = choice.plan(size, counted);
         let mode = match &plan {
             None => "alone".to_string(),
             Some(plan) => format!(
