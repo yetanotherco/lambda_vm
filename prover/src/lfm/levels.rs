@@ -3306,7 +3306,51 @@ fn level1_with_points<'a>(
     grouped: bool,
     lap: &mut Lap,
 ) -> Result<(Level1Pieces, PointsForTables<'a>), String> {
+    level_in_pieces(
+        plan,
+        PiecesLevel {
+            of: super::whir_block::PartsOf::Closed,
+            name: "level 1",
+            at: (stop, 1),
+            last: last_level,
+            bound: *plan.id(),
+        },
+        points,
+        grouped,
+        lap,
+    )
+}
+
+/// A level derived in pieces ([`level_in_pieces`]): the program (the closed
+/// block program, level 1, or a range leaf), its name in the stamps, its
+/// place in the chain and the last level's format it is shaped under, and
+/// the statement its identity is bound to.
+pub(crate) struct PiecesLevel<'n> {
+    pub(crate) of: super::whir_block::PartsOf,
+    pub(crate) name: &'n str,
+    pub(crate) at: (LevelStop, usize),
+    pub(crate) last: LastLevel,
+    pub(crate) bound: multilinear::whir_commit::Commitment,
+}
+
+/// [`level1_in_pieces`]'s derivation for the program `level` names: level
+/// 1's closed block program, or a range leaf's (shaped and bound as
+/// [`super::cluster_levels`] builds it whole).
+pub(crate) fn level_in_pieces<'a>(
+    plan: &WhirBlockPlan,
+    level: PiecesLevel<'_>,
+    points: &'a [Vec<crate::tables::types::FEE>],
+    grouped: bool,
+    lap: &mut Lap,
+) -> Result<(Level1Pieces, PointsForTables<'a>), String> {
     use super::pieces::{Joiner, LevelFrame, consume, plan_pieces};
+    let PiecesLevel {
+        of,
+        name,
+        at: (stop, index),
+        last: last_level,
+        bound,
+    } = level;
     #[cfg(test)]
     let fault = test_hooks::get().pieces;
     let machine = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -3317,7 +3361,7 @@ fn level1_with_points<'a>(
     let count_workers = 1;
     #[cfg(not(test))]
     let count_workers = machine.min(COUNT_WORKERS);
-    let counts = plan.count_closed_block_parts(count_workers)?;
+    let counts = plan.count_parts(of, count_workers)?;
     let b3_lean = plan.closed_block_builder().b3_lean();
     #[allow(unused_mut)]
     let mut pieces = plan_pieces(&counts, b3_lean)?;
@@ -3328,7 +3372,7 @@ fn level1_with_points<'a>(
     {
         *first += 1;
     }
-    lap.stamp("level 1 count pass");
+    lap.stamp(&format!("{name} count pass"));
     let widths = super::compiler::emit_rows(&[], 0)
         .into_array()
         .map(|b| b.width);
@@ -3340,9 +3384,9 @@ fn level1_with_points<'a>(
     let build = build_level_shape(
         &rows,
         level_rounds(plan),
-        (stop, 1),
+        (stop, index),
         last_level,
-        Some(*plan.id()),
+        Some(bound),
     )?;
     let points = points_for_tables(&build.artifacts, points, grouped)?;
     let tables = super::wlfm::check_digested_points(&build.artifacts, &points)?;
@@ -3356,14 +3400,14 @@ fn level1_with_points<'a>(
     .map_err(|r| r.text())?;
     verify_stamps::census(|| {
         format!(
-            "level 1 pieces: {} · {} addresses · rows by chip {:?} · first addresses {:?}",
+            "{name} pieces: {} · {} addresses · rows by chip {:?} · first addresses {:?}",
             pieces.rows.len(),
             pieces.num_addrs,
             pieces.totals,
             pieces.first_addrs
         )
     });
-    lap.stamp("level 1 shape");
+    lap.stamp(&format!("{name} shape"));
 
     // The fold pass.
     type Job = (usize, super::pieces::SealedPiece, Vec<u64>);
@@ -3453,7 +3497,7 @@ fn level1_with_points<'a>(
         let mut b = plan.closed_block_builder();
         let mut k = 0usize;
         let mut part_from = armed.then(std::time::Instant::now);
-        plan.emit_closed_block_parts(&mut b, |b, part| {
+        plan.emit_parts(of, &mut b, |b, part| {
             let piece = b.seal();
             emit_secs += part_from.map_or(0.0, |t| t.elapsed().as_secs_f64());
             let want = pieces.first_addrs.get(k).copied();
@@ -3500,7 +3544,7 @@ fn level1_with_points<'a>(
         Ok((b.next_addr(), b.arena_schema().lens.clone()))
     });
     let (num_addrs, arena_lens) = emitted?;
-    lap.stamp("level 1 pieces");
+    lap.stamp(&format!("{name} pieces"));
     verify_stamps::census(|| {
         let mut w = worked.lock().map(|w| w.clone()).unwrap_or_default();
         w.sort_by(|a, b| a.2.total_cmp(&b.2));
@@ -3508,7 +3552,7 @@ fn level1_with_points<'a>(
         let wait: f64 = w.iter().map(|x| x.1).sum();
         let at = |q: usize| w.get(q).map_or(0.0, |x| x.2);
         format!(
-            "level 1 fold pass: {workers} workers · emission {emit_secs:.3}s, blocked on a full \
+            "{name} fold pass: {workers} workers · emission {emit_secs:.3}s, blocked on a full \
              queue {blocked_secs:.3}s · workers checking {busy:.3}s, waiting {wait:.3}s · a \
              piece's check min {:.3}s median {:.3}s max {:.3}s",
             at(0),
@@ -3527,7 +3571,7 @@ fn level1_with_points<'a>(
             .max()
             .unwrap_or(0);
         format!(
-            "level 1 count pass: {count_workers} workers · {} groups counted in {:.3}s of their \
+            "{name} count pass: {count_workers} workers · {} groups counted in {:.3}s of their \
              threads (min {:.3}s median {:.3}s max {:.3}s) · the largest builder held {held} \
              instructions ({} B of instructions) and {} addresses",
             stats.len(),
@@ -3574,7 +3618,7 @@ fn level1_with_points<'a>(
         ));
     }
     let values = tables.iter().map(|&(t, _, _)| sums[t].clone()).collect();
-    lap.stamp("level 1 join");
+    lap.stamp(&format!("{name} join"));
     Ok(((build, tables, values), points))
 }
 

@@ -186,6 +186,63 @@ fn the_range_fixture_refuses_a_changed_point_in_either_leaf() {
     }
 }
 
+/// ★ Each range leaf the verifier derives in pieces
+/// (`levels::level_in_pieces`, as `check_range_compression` does) is its
+/// whole build (`build_leaf`): the same shape field by field, the same
+/// identity, and at the shipped 0x83 fixture's points the same columns
+/// digest; and a leaf's point set given to the other leaf is refused or
+/// digests differently.
+#[test]
+fn the_range_leaves_in_pieces_are_their_whole_builds() {
+    let elf = include_bytes!("testdata/range-levels-v83.elf");
+    let bytes = include_bytes!("testdata/range-levels-v83.wproof");
+    let (plan, bounds, points) = super::range_file_leaves(elf, bytes, RANGE_FIXTURE_PROFILE);
+    assert_eq!(points.len(), 2, "two leaves");
+    let in_pieces = |leaf: usize, at: &[Vec<crate::tables::types::FEE>]| {
+        let name = format!("range leaf {leaf}");
+        super::super::levels::level_in_pieces(
+            &plan,
+            super::super::levels::PiecesLevel {
+                of: super::super::whir_block::PartsOf::Leaf(leaf),
+                name: &name,
+                at: (LevelStop::DEFAULT, 1),
+                last: LastLevel::pinned(),
+                bound: bounds.leaves[leaf],
+            },
+            at,
+            true,
+            &mut super::super::verify_stamps::Lap::start(),
+        )
+        .map(|((build, tables, values), expanded)| {
+            let digest =
+                super::super::wlfm::digest_of_values(&build.artifacts, &tables, &expanded, &values)
+                    .expect("the leaf's digest");
+            (build, digest)
+        })
+    };
+    for (leaf, at) in points.iter().enumerate() {
+        let whole = build_leaf(&plan, leaf, true).expect("the whole leaf");
+        let expanded = expand_group_points(&whole.build.artifacts, at).expect("the leaf's points");
+        let want = derive_digest_words(&whole.build.artifacts, &expanded).expect("whole digest");
+        let (build, digest) = in_pieces(leaf, at).expect("the leaf in pieces");
+        assert_eq!(
+            format!("{:?}", whole.build.artifacts.without_columns()),
+            format!("{:?}", build.artifacts),
+            "leaf {leaf}: the shape"
+        );
+        assert_eq!(
+            whole.build.artifacts.program_id, build.artifacts.program_id,
+            "leaf {leaf}: the identity"
+        );
+        assert_eq!(digest, want, "leaf {leaf}: the columns digest");
+        let other = in_pieces(leaf, &points[1 - leaf]);
+        assert!(
+            other.as_ref().map_or(true, |(_, d)| *d != want),
+            "leaf {leaf}: the other leaf's points digest differently or are refused"
+        );
+    }
+}
+
 /// ★ The shipped 0x83 range fixture's point sets are read as their leaves'
 /// own, in order: each leaf's digest is derived at its own set. The fixture
 /// states one group point a leaf (16 and 17 coordinates), so: the two sets
@@ -1218,10 +1275,8 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
         ("prove_cluster_block_compression", "check_before_return("),
         ("prove_range_compression_reference", "check_before_return("),
         ("check_before_return", "check_shipment("),
-        (
-            "check_range_compression",
-            "derive_digest_words(artifacts, &expanded)",
-        ),
+        ("check_range_compression", "levels::level_in_pieces("),
+        ("check_range_compression", "digest_of_values("),
         (
             "check_range_compression",
             "tight_public_words(&plan, &digests)",
@@ -1234,14 +1289,14 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
     }
     let at = |text: &str, call: &str| text.find(call).unwrap_or_else(|| panic!("{call}"));
     let tight = body("check_range_compression");
-    assert!(at(tight, "build_leaf(&plan, leaf, true)") < at(tight, "join_level("));
+    assert!(at(tight, "levels::level_in_pieces(") < at(tight, "join_level("));
     // Data flow in the tight reader, whitespace aside: every derived digest
     // (each leaf's, then each digested level's) goes into `digests`, the
     // final proof's public words are built from them and decoded into it,
     // and the final proof's verdict and its claim are both acted on.
     let flat = tight.split_whitespace().collect::<Vec<_>>().join(" ");
     for anchor in [
-        "digests.extend(derive_digest_words(artifacts, &expanded)?);",
+        "digests.extend(digest_of_values( &build.artifacts, &tables, &expanded, &values, )?);",
         "digests.extend(derive_digest_words(&artifacts, &expanded)?);",
         "let (words, state) = tight_public_words(&plan, &digests);",
         "let proof = decode_tight(wire, &TightShape::of(&artifacts)?, words, state)?;",
@@ -1255,7 +1310,8 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
             "check_range_compression: `{anchor}`"
         );
     }
-    assert_eq!(flat.matches("derive_digest_words(").count(), 2);
+    assert_eq!(flat.matches("derive_digest_words(").count(), 1);
+    assert_eq!(flat.matches("digest_of_values(").count(), 1);
     assert!(at(tight, "tight_public_words(&plan, &digests)") < at(tight, "verify_wlfm(&artifacts"));
     assert_eq!(
         src.matches("verify_wlfm(").count(),

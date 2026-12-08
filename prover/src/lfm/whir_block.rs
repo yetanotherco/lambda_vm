@@ -1069,22 +1069,30 @@ impl WhirBlockPlan {
     /// group a later part reads besides its constants), and after the tail.
     /// The builder is not finished. Refused unless the plan is one leaf over
     /// every group.
+    #[cfg(test)]
     pub(crate) fn emit_closed_block_parts(
         &self,
         b: &mut LfmBuilder,
+        part: impl FnMut(&mut LfmBuilder, ClosedPart<'_>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.emit_parts(PartsOf::Closed, b, part)
+    }
+
+    /// [`Self::emit_closed_block_parts`] for the program `of` names: the
+    /// closed block program, or range leaf `k`'s
+    /// ([`Self::leaf_program`], the same stream).
+    pub(crate) fn emit_parts(
+        &self,
+        of: PartsOf,
+        b: &mut LfmBuilder,
         mut part: impl FnMut(&mut LfmBuilder, ClosedPart<'_>) -> Result<(), String>,
     ) -> Result<(), String> {
-        if self.partition.num_leaves() != 1 {
-            return Err(format!(
-                "a closed block program covers every group in one leaf; the plan has {} leaves",
-                self.partition.num_leaves()
-            ));
-        }
+        let (groups, carrier, closed) = self.parts_of(of)?;
         let mut at = 0u32;
         let front = emit_leaf_front(b, self, &mut at)?;
         part(b, ClosedPart::Front)?;
         let mut outputs: Vec<(Ext, Ext)> = Vec::new();
-        for &g in self.partition.leaf(0) {
+        for &g in groups {
             let group = emit_leaf_group(b, self, &front, g, LeafChecks::ALL, &mut at)?;
             part(b, ClosedPart::Group { outputs: &group })?;
             outputs.extend(group);
@@ -1094,13 +1102,31 @@ impl WhirBlockPlan {
             self,
             &front,
             &outputs,
-            true,
-            true,
+            carrier,
+            closed,
             LeafChecks::ALL,
             at,
             None,
         );
         part(b, ClosedPart::Tail)
+    }
+
+    /// The groups of the program `of` names, in emission order, and its
+    /// tail's flags: whether it carries the COMMIT-bus target and whether it
+    /// closes the bus. The closed block program is one leaf over every group,
+    /// the carrier, closed; range leaf `k` is the plan's leaf `k`, the
+    /// carrier when it is [`CARRIER`], open.
+    pub(crate) fn parts_of(&self, of: PartsOf) -> Result<(&[usize], bool, bool), String> {
+        let leaves = self.partition.num_leaves();
+        match of {
+            PartsOf::Closed if leaves == 1 => Ok((self.partition.leaf(0), true, true)),
+            PartsOf::Closed => Err(format!(
+                "a closed block program covers every group in one leaf; the plan has {leaves} \
+                 leaves"
+            )),
+            PartsOf::Leaf(k) if k < leaves => Ok((self.partition.leaf(k), k == CARRIER, false)),
+            PartsOf::Leaf(k) => Err(format!("no leaf {k} of {leaves}")),
+        }
     }
 
     /// ★ The count pass: each part of [`Self::closed_block_program`] counted
@@ -1115,11 +1141,21 @@ impl WhirBlockPlan {
     /// constants an earlier part made are taken out
     /// ([`super::pieces::plan_pieces`]); each piece is held to it as it is
     /// folded.
+    #[cfg(test)]
     pub(crate) fn count_closed_block_parts(
         &self,
         workers: usize,
     ) -> Result<super::pieces::ClosedCounts, String> {
-        self.count_closed_block_parts_chunked(workers, Some(COUNT_CHUNK))
+        self.count_parts(PartsOf::Closed, workers)
+    }
+
+    /// [`Self::count_closed_block_parts`] for the program `of` names.
+    pub(crate) fn count_parts(
+        &self,
+        of: PartsOf,
+        workers: usize,
+    ) -> Result<super::pieces::ClosedCounts, String> {
+        self.count_parts_chunked(of, workers, Some(COUNT_CHUNK))
     }
 
     /// [`Self::count_closed_block_parts`] with each group and the tail
@@ -1127,8 +1163,20 @@ impl WhirBlockPlan {
     /// time ([`super::pieces::ChunkCounter`]), or held whole and counted at
     /// the end (`None`): the same counts either way. The verifier always
     /// passes a chunk; the held count is kept as the tests' oracle.
+    #[cfg(test)]
     pub(crate) fn count_closed_block_parts_chunked(
         &self,
+        workers: usize,
+        chunk: Option<usize>,
+    ) -> Result<super::pieces::ClosedCounts, String> {
+        self.count_parts_chunked(PartsOf::Closed, workers, chunk)
+    }
+
+    /// [`Self::count_closed_block_parts_chunked`] for the program `of`
+    /// names.
+    pub(crate) fn count_parts_chunked(
+        &self,
+        of: PartsOf,
         workers: usize,
         chunk: Option<usize>,
     ) -> Result<super::pieces::ClosedCounts, String> {
@@ -1136,12 +1184,7 @@ impl WhirBlockPlan {
         // Each group's report is timed only while the caller's recorder is
         // armed (`verify --time`) or a test asks.
         let report = cfg!(test) || super::verify_stamps::armed();
-        if self.partition.num_leaves() != 1 {
-            return Err(format!(
-                "a closed block program covers every group in one leaf; the plan has {} leaves",
-                self.partition.num_leaves()
-            ));
-        }
+        let (groups, carrier, closed) = self.parts_of(of)?;
         // The front alone: its own reads of its cells, and its selects.
         let front_only = || -> Result<(LfmBuilder, LeafFront, u32), String> {
             let mut b = self.leaf_builder();
@@ -1179,7 +1222,6 @@ impl WhirBlockPlan {
             ..PartCount::default()
         };
         drop(b);
-        let groups = self.partition.leaf(0);
         let count_group = |g: usize| -> Result<GroupCount, String> {
             let t = report.then(std::time::Instant::now);
             let (mut b, front, mut at) = front_only()?;
@@ -1273,8 +1315,8 @@ impl WhirBlockPlan {
                     self,
                     &leaf_front,
                     &stand_ins,
-                    true,
-                    true,
+                    carrier,
+                    closed,
                     LeafChecks::ALL,
                     at,
                     None,
@@ -1290,8 +1332,8 @@ impl WhirBlockPlan {
                     self,
                     &leaf_front,
                     &stand_ins,
-                    true,
-                    true,
+                    carrier,
+                    closed,
                     LeafChecks::ALL,
                     at,
                     None,
@@ -3001,6 +3043,15 @@ pub(crate) fn held_part_count(
 /// The instructions a count-pass builder holds at most before it counts and
 /// drops them ([`WhirBlockPlan::count_closed_block_parts`]).
 const COUNT_CHUNK: usize = 1 << 16;
+
+/// The program a pass over a plan's parts covers
+/// ([`WhirBlockPlan::parts_of`]): the closed block program, one leaf over
+/// every group with the bus closed, or range leaf `k`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PartsOf {
+    Closed,
+    Leaf(usize),
+}
 
 /// A part of the closed block program ([`WhirBlockPlan::emit_closed_block_parts`]).
 pub(crate) enum ClosedPart<'a> {
