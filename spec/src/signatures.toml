@@ -272,25 +272,3 @@ input = ["BaseField", "DWordWL", "DWordWL", "BaseField", "Byte"]
 tag = "JUMPDEST_STEP"
 kind = "interaction"
 input = ["Byte", "Byte", "Byte", "Bit"]
-
-# Shapes used by the earlier copy and hash chapters.
-[[signatures]]
-tag = "CNB"
-kind = "interaction"
-input = ["DWordWL", "BaseField", "DWordWL", "DWordWL"]
-
-[[signatures]]
-tag = "SHA256ROUND"
-kind = "interaction"
-input = ["DWordWL", ["Word", 8], "BaseField"]
-
-[[signatures]]
-tag = "ROTXOR"
-kind = "interaction"
-input = ["Word", "Byte", "Byte", "Byte", "Bit"]
-output = "Word"
-
-[[signatures]]
-tag = "KECCAK_SPONGE"
-kind = "interaction"
-input = ["DWordWL", "BaseField", "DWordWL", "DWordWL", [[["Byte", 8], 5], 5]]
