@@ -86,7 +86,7 @@ elif [ ! -f "$INPUT_REL" ]; then
   echo "ERROR: missing $INPUT_REL — run WORKLOAD=synthetic scripts/bench_abba.sh once (it generates the synthetic fixture; the default workload is real and would not)." >&2
   exit 1
 fi
-echo "==> Workload: $WORKLOAD ($INPUT_REL)"
+echo "==> Workload: $WORKLOAD ($INPUT_REL), compression 1 on the BLAKE3 levels CLI"
 
 echo "==> Refs"
 git fetch origin --quiet || echo "WARNING: 'git fetch origin' failed -- resolving against possibly-stale local refs." >&2
@@ -131,15 +131,17 @@ fi
 
 # --- Record: warmup, then B A B A (interleaved so drift hits both sides) ---
 record() { # $1=binary $2=out.data
-  perf record -F 599 -o "$WORK/$2" -- \
-    "$WORK/$1" "$(proof_command "$WORK/$1" prove)" "${PROVE_ARGS[@]}" -o "$PROOF" --time \
-    >"$WORK/$2.log" 2>&1
+  local bin="$WORK/$1" data="$WORK/$2"
+  set -- "$(proof_command "$bin" prove)" "${PROVE_ARGS[@]}" -o "$PROOF" --time
+  if [ "$1" = prove ]; then set -- "$@" --compression 1; fi
+  perf record -F 599 -o "$data" -- "$bin" "$@" >"$data.log" 2>&1
   rm -f "$PROOF"
   grep -o 'Proving time: [0-9.]*' "$WORK/$2.log" || true
 }
 echo "==> Warmup (B, not recorded)"
-# shellcheck disable=SC2086
-"$WORK/cli_B" "$(proof_command "$WORK/cli_B" prove)" "${PROVE_ARGS[@]}" -o "$PROOF" --time >/dev/null 2>&1
+WARMUP_ARGS=("$(proof_command "$WORK/cli_B" prove)" "${PROVE_ARGS[@]}" -o "$PROOF" --time)
+if [ "${WARMUP_ARGS[0]}" = prove ]; then WARMUP_ARGS+=(--compression 1); fi
+"$WORK/cli_B" "${WARMUP_ARGS[@]}" >/dev/null 2>&1
 rm -f "$PROOF"
 echo "==> Recording B (main), run 1";  record cli_B B1.data
 echo "==> Recording A (PR),   run 1";  record cli_A A1.data

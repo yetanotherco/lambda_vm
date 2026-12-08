@@ -988,8 +988,8 @@ mod tests {
             // The clock test compares its two checked runs. The CUDA tier
             // also compares with an independently generated reference in the
             // topology's proof format.
-            // A run publishes at the default profile.
-            let compression = ProofCompression::DEFAULT;
+            // Keep the series and its reference on compression profile 1.
+            let compression = ProofCompression::One;
             let expected = (!crate::security_posture::TEST_POSTURE).then(|| {
                 prove_range_compression_reference(&elf, &input, &options, cuts, compression)
                     .unwrap()
@@ -1181,14 +1181,9 @@ mod tests {
             }
             options.window_log2 = Some(2);
             options.max_rows.cpu = 8;
-            let range = prove_range_compression_reference(
-                &elf,
-                &[],
-                &options,
-                &[2],
-                ProofCompression::DEFAULT,
-            )
-            .unwrap();
+            let range =
+                prove_range_compression_reference(&elf, &[], &options, &[2], ProofCompression::One)
+                    .unwrap();
             let published = range.into_archive_bytes().unwrap();
             let (_, read) = BlockLevelsFile::from_range_published(&published, None).unwrap();
             let (statement, file) = (read.statement, read.last_level);

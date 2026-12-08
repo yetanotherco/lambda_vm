@@ -286,10 +286,10 @@ enum Commands {
         cycles: bool,
     },
 
-    /// Prove a RISC-V program with a BLAKE3 WHIR base and two recursion levels
+    /// Prove a RISC-V program with a BLAKE3 WHIR base and recursion
     ///
     /// The file contains the execution statement, the last recursion proof
-    /// and the evaluation points for the first level's instruction columns.
+    /// and the evaluation points for the digested levels' instruction columns.
     /// The prover checks RAM by aligned 8-byte words. This supports halt, the
     /// copy accelerator (memcpy, memmove, memset and commit), keccak256, ECREC,
     /// SHA-256 compression, MULMOD and MODEXP, BLS12-381 and BN254 base and
@@ -381,8 +381,8 @@ enum Commands {
     ///
     /// The public output must be the ethrex guest's, under the chain
     /// configuration hash of its network or `--chain-config-hash`. The
-    /// verifier derives both recursion programs from the trusted ELF and
-    /// the claimed statement, checks the first level's instruction columns at
+    /// verifier derives the recursion programs from the trusted ELF and
+    /// the claimed statement, checks the digested levels' instruction columns at
     /// the file's points against the digest the last proof publishes, and
     /// verifies the last proof. Its time grows with the stated execution.
     #[command(alias = "verify-block")]

@@ -1008,7 +1008,8 @@ check-production-binaries:
 # times verify, a CPU-build time. The default runs the ethrex_gp2 guest on the
 # real block (input written by ethrex-gp2-real-block-input); the -legacy target
 # runs the ethrex guest over every checksummed mainnet input in
-# scripts/bench_mainnet_blocks.tsv.
+# scripts/bench_mainnet_blocks.tsv. Both targets record compression profile 1
+# in their summaries for comparisons with ZisK and other runs.
 .PHONY: bench-mainnet-blocks bench-mainnet-blocks-legacy bench-mainnet-blocks-clis
 bench-mainnet-blocks-clis:
 	cargo build --release --locked -p cli
@@ -1017,7 +1018,7 @@ bench-mainnet-blocks-clis:
 
 bench-mainnet-blocks: executor/program_artifacts/rust/ethrex_gp2.elf ethrex-gp2-real-block-input bench-mainnet-blocks-clis
 	python3 -u scripts/bench_mainnet_blocks.py --cli target/release/cli \
-		--verify-cli target/release/cli-verify-cpu \
+		--verify-cli target/release/cli-verify-cpu --compression 1 \
 		--elf executor/program_artifacts/rust/ethrex_gp2.elf \
 		--block $(ETHREX_REAL_BLOCK) --input $(ETHREX_GP2_REAL_BLOCK_INPUT) \
 		--inputs tooling/ethrex-block-converter/caches/mainnet-bench \
@@ -1025,7 +1026,7 @@ bench-mainnet-blocks: executor/program_artifacts/rust/ethrex_gp2.elf ethrex-gp2-
 
 bench-mainnet-blocks-legacy: executor/program_artifacts/rust/ethrex.elf bench-mainnet-blocks-clis
 	python3 -u scripts/bench_mainnet_blocks.py --cli target/release/cli \
-		--verify-cli target/release/cli-verify-cpu \
+		--verify-cli target/release/cli-verify-cpu --compression 1 \
 		--elf executor/program_artifacts/rust/ethrex.elf \
 		--inputs tooling/ethrex-block-converter/caches/mainnet-bench \
 		--out target/mainnet-bench-legacy

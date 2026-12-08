@@ -8,9 +8,9 @@
 //! [BCHKS25 Theorem 4.6](https://www.math.toronto.edu/swastik/rs-proximity-gaps-2025.pdf#page=28)
 //! (mutual correlated agreement up to the Johnson radius), whose bound is
 //! proven in [DKT26 Theorem 5.12](https://eprint.iacr.org/2026/2056) and machine-checked in
-//! [ArkLib](https://github.com/Verified-zkEVM/ArkLib). Summing all errors in the default published
-//! block proof gives about 123 bits. BLAKE3's 256-bit output caps the claim at
-//! 128 bits.
+//! [ArkLib](https://github.com/Verified-zkEVM/ArkLib). Summing all errors in the compression
+//! profile 1 block proof gives about 123 bits. BLAKE3's 256-bit output caps
+//! the claim at 128 bits.
 //!
 //! # What the test posture changes
 //!
@@ -346,7 +346,7 @@ mod tests {
             format!("{:x}", Sha256::digest(bytes)),
             "cfb67d3e76bd33a002acd5a7bed76f75b67e911eaf357b4e730809709b691105"
         );
-        let (level, file) = BlockLevelsFile::from_published(bytes, Some(ProofCompression::DEFAULT))
+        let (level, file) = BlockLevelsFile::from_published(bytes, Some(ProofCompression::One))
             .expect("read the default test-security fixture");
         assert_eq!(file.to_published_bytes(level).unwrap(), bytes);
         let result = file.verify_compression(elf, level);

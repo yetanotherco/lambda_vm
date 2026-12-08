@@ -118,7 +118,7 @@ echo "   pairs=$N_PAIRS  (=$((N_PAIRS * 2)) prove runs)"
 # never needs an edit here.
 if [ "$WORKLOAD" = "real" ]; then
   INPUT_REL="$(make -s print-real-block-fixture)"
-  echo "   workload=real  $INPUT_REL  (BLAKE3 levels)"
+  echo "   workload=real  $INPUT_REL  (BLAKE3 levels, compression 1)"
 else
   INPUT_REL="executor/tests/ethrex_${TX_COUNT}_transfers.bin"
   echo "   workload=synthetic  ${TX_COUNT}tx  $INPUT_REL"
@@ -199,8 +199,10 @@ fi
 
 # --- 3. Interleaved A/B/B/A measurement (fresh CSV -- pre-committed batch) ---
 run_prove() {  # $1=binary -> echoes proving time (s)
-  local out t
-  out="$("$1" "$(proof_command "$1" prove)" "$ELF" --input "$INPUT" -o "$PROOF" --time 2>&1)"
+  local bin="$1" out t
+  set -- "$(proof_command "$bin" prove)" "$ELF" --input "$INPUT" -o "$PROOF" --time
+  if [ "$1" = prove ]; then set -- "$@" --compression 1; fi
+  out="$("$bin" "$@" 2>&1)"
   rm -f "$PROOF"
   t="$(printf '%s\n' "$out" | grep -o 'Proving time: [0-9.]*' | awk '{print $3}')"
   if [ -z "$t" ]; then

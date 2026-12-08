@@ -23,6 +23,7 @@ REPORT_DIR=""
 NO_COLOR=false
 TARGET_CYCLES="${TARGET_CYCLES:-${TARGET_STEPS:-500000000}}"
 APPROX_STEPS_PER_ITERATION=5
+readonly LAMBDA_COMPRESSION=1
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -386,9 +387,9 @@ run_one() {
         local stderr_file="$TMP_DIR/lambda_${n}.stderr"
         write_u64_le "$n" "$input_file"
 
-        echo -e "  ${GREEN}[Lambda VM] Proving...${NC}"
+        echo -e "  ${GREEN}[Lambda VM] Proving with compression profile $LAMBDA_COMPRESSION...${NC}"
         local lambda_output
-        if ! lambda_output=$("$CLI" prove "$LAMBDA_ELF" -o "$proof_file" --input "$input_file" --time 2>"$stderr_file"); then
+        if ! lambda_output=$("$CLI" prove "$LAMBDA_ELF" -o "$proof_file" --input "$input_file" --compression "$LAMBDA_COMPRESSION" --time 2>"$stderr_file"); then
             echo -e "  ${RED}[Lambda VM] FAILED:${NC}"
             cat "$stderr_file"
             exit 1
@@ -625,6 +626,9 @@ if [ -n "$REPORT_DIR" ]; then
         echo "projection_axis=$PROJECTION_AXIS"
         echo "timing_window=setup_plus_end_to_end_prove_no_verify"
         echo "target_cycles=$TARGET_CYCLES"
+        if $RUN_LAMBDA; then
+            echo "lambda_compression=$LAMBDA_COMPRESSION"
+        fi
         echo "lambda_times=$(join_slash "${RESULT_LAMBDA[@]}")"
         echo "lambda_axis_values=$(join_slash "${RESULT_LAMBDA_AXIS[@]}")"
         echo "lambda_cycles=$(join_slash "${RESULT_LAMBDA_CYCLES[@]}")"
@@ -651,7 +655,10 @@ if [ -n "$REPORT_DIR" ]; then
     {
         echo "# Lambda VM vs SP1 v6 Benchmark"
         echo
-        echo "Timing window: \`single-shot end-to-end prove\` (SP1 includes setup; both exclude verification and recursion)."
+        echo "The timing window covers single-shot proving. SP1 runs in core mode and includes setup. Neither timer includes verification."
+        if $RUN_LAMBDA; then
+            echo "Lambda VM includes recursion at compression profile $LAMBDA_COMPRESSION."
+        fi
         echo
         echo "Projection axis: \`$PROJECTION_AXIS\` (measured dynamic instruction count per prover)."
         echo

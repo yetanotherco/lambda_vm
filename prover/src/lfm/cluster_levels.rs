@@ -2718,15 +2718,8 @@ pub(crate) fn prove_range_compression_reference_unchecked<'elf>(
 fn assert_card_artifacts_match_host(elf: &[u8], statement: BlockStatement<'_>, map: &LeafMap) {
     let derive = |on_host| {
         let format = crate::block_whir::BlockFormat::DEFAULT;
-        let (plan, leaves, join) = derive_join(
-            elf,
-            &format,
-            statement,
-            map,
-            ProofCompression::DEFAULT,
-            on_host,
-        )
-        .unwrap();
+        let (plan, leaves, join) =
+            derive_join(elf, &format, statement, map, ProofCompression::One, on_host).unwrap();
         let base_roots = plan
             .prepared()
             .iter()

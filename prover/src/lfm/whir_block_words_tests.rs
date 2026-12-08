@@ -2339,7 +2339,7 @@ fn kept_prepared_roots_ignore_an_invalid_proof() {
     use super::{KEEP_ROOTS_FOR_TEST, kept_roots_for_test};
 
     let (elf, statement) = default_level_1_fixture_statement();
-    let compression = ProofCompression::DEFAULT;
+    let compression = ProofCompression::One;
     let mut file = LAST_FILE_MAGIC.to_vec();
     file.extend_from_slice(&[
         LAST_FILE_VERSION_COMPRESSION,

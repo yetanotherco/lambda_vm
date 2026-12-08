@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 const LAST: LastLevel = LastLevel::pinned();
 
 /// The published profile these tests' range files take.
-const PROFILE: ProofCompression = ProofCompression::DEFAULT;
+const PROFILE: ProofCompression = ProofCompression::One;
 
 /// The public range verifier at [`PROFILE`].
 fn verify_file(elf: &[u8], statement: BlockStatement<'_>, file: &[u8]) -> Result<(), String> {
@@ -2361,13 +2361,13 @@ fn two_leaf_program_ids_are_pinned() {
             "6c8a0bf0c9e63d6af574823a7fcdbe796ddaf7b7a3588ad763a7bb1f66ad8f39",
         ]
     );
-    // The shipped join: the default profile's stop and last level, as the
+    // The shipped join: profile 1's stop and last level, as the
     // 0x83 file's verifier derives it.
     let join = join_level(
         &children,
         &f.plan.child_layout(),
-        ProofCompression::DEFAULT.stop(),
-        ProofCompression::DEFAULT.last(),
+        ProofCompression::One.stop(),
+        ProofCompression::One.last(),
         level_rounds(&f.plan),
         true,
         Some(cluster_bounds(&f.plan).unwrap().join),

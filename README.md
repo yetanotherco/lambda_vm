@@ -2,7 +2,7 @@
 
 A verifiable virtual machine developed in collaboration with [Lambdaclass](https://lambdaclass.com/) and [3MI Labs](https://www.3milabs.tech/).
 
-This open-source zkVM lets users prove the correct execution of a program over a given input stream. The prover builds a BLAKE3 WHIR base over the Goldilocks field and wraps it in two BLAKE3 recursion levels. LogUp links the execution tables.
+This open-source zkVM lets users prove the correct execution of a program over a given input stream. The prover builds a BLAKE3 WHIR base over the Goldilocks field and wraps it in BLAKE3 recursion levels. LogUp links the execution tables.
 
 Proof compression levels and GPU proving (`--features cuda`) are available; more proof accelerators and GPU work are under development. See the [Roadmap](#roadmap) for the full plan and how the pieces fit together.
 
@@ -117,7 +117,7 @@ cargo run -p cli --release -- execute executor/program_artifacts/asm/add.elf
 
 #### Prove
 
-Generate a block proof of the execution: a BLAKE3 WHIR base and two BLAKE3 recursion levels. The input is the guest's private input.
+Generate a block proof of the execution with a BLAKE3 WHIR base and BLAKE3 recursion at compression profile 4. The input is the guest's private input.
 
 ```sh
 make compile-programs-rust ethrex-gp2-real-block-input
@@ -141,12 +141,12 @@ cargo run -p cli --release -- verify /tmp/proof.bin executor/program_artifacts/r
 The block is on mainnet, so its configuration hash is built in. A block of another chain, such as the legacy guest's test-chain fixtures, needs `--chain-config-hash <HEX>` from its genesis file; see [`bin/cli/README.md`](./bin/cli/README.md#verify).
 
 For block proofs, `cli prove --compression 1|2|3|4` selects a
-compression level. The default is 1. Set `LAMBDA_VM_COMPRESSION` to choose a level without
-passing the flag. The verifier reads the level from the file, and
-`cli verify --compression` can require a specific level.
+compression level. The default is 4. Pass `--compression 1` for the two-recursion-level profile.
+Set `LAMBDA_VM_COMPRESSION` to choose a level without passing the flag. The verifier reads
+the level from the file, and `cli verify --compression` can require a specific level.
 
-`cli prove --topology` (the multi-machine coordinator) takes the same
-`--compression` flag and also reads `LAMBDA_VM_COMPRESSION`. The range archive it writes
+`cli prove --topology` (the multi-machine coordinator) uses the same
+`--compression` flag, environment word, and default for every run. The range archive it writes
 verifies with `cli verify`.
 
 For the full CLI reference — including private inputs, base-only format options, timing, and flamegraph profiling — see [`bin/cli/README.md`](./bin/cli/README.md).
@@ -163,8 +163,8 @@ To add a new Rust guest, drop a project under `executor/programs/rust/<name>/` a
 - The proof system is transparent (no trusted setup) and post-quantum secure (hash-based)
 - **128-bit security target.** The weakest round is 129.06 bits under [BCHKS25 Theorem 4.6](https://www.math.toronto.edu/swastik/rs-proximity-gaps-2025.pdf#page=28)
   (mutual correlated agreement up to the Johnson radius), whose bound is proven in
-  [DKT26 Theorem 5.12](https://eprint.iacr.org/2026/2056) and machine-checked in [ArkLib](https://github.com/Verified-zkEVM/ArkLib). Summing all errors in the default
-  published block proof gives about 123 bits. BLAKE3's 256-bit output caps the claim at 128 bits.
+  [DKT26 Theorem 5.12](https://eprint.iacr.org/2026/2056) and machine-checked in [ArkLib](https://github.com/Verified-zkEVM/ArkLib). Summing all errors in the
+  compression profile 1 block proof gives about 123 bits. BLAKE3's 256-bit output caps the claim at 128 bits.
 - The codebase of the whole project must be simple and minimalistic
 
 ## Design principles

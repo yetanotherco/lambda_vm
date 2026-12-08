@@ -16,6 +16,7 @@
 #   --no-build        reuse ./target/release/cli as-is
 # Env:
 #   PROFILE_FEATURES  cli features (default "nvtx,jemalloc-stats")
+#   LAMBDA_VM_COMPRESSION  compression profile (default: 1)
 #   EXTRA_PROVE_ARGS  appended to every `cli prove`
 set -euo pipefail
 
@@ -45,6 +46,7 @@ OUT="${OUT:-reports/$(basename "${ELF%.elf}")_${SHA}_${STAMP}}"
 mkdir -p "$OUT"
 
 FEATURES="${PROFILE_FEATURES:-nvtx,jemalloc-stats}"
+export LAMBDA_VM_COMPRESSION="${LAMBDA_VM_COMPRESSION:-1}"
 PROVE_ARGS=(prove "$ELF" -o "$OUT/proof.bin" --time)
 [[ -n "$INPUT" ]] && PROVE_ARGS+=(--input "$INPUT")
 # shellcheck disable=SC2206  # intentional word-split of extra args

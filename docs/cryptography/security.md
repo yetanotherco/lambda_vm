@@ -1,8 +1,8 @@
 # Production proof security
 
 **128-bit target.** The weakest round has 129.06 bits under [BCHKS25 Theorem 4.6](https://www.math.toronto.edu/swastik/rs-proximity-gaps-2025.pdf#page=28)
-(mutual correlated agreement up to the Johnson radius). The sum of all errors in the default
-published block proof corresponds to about 123 bits. BLAKE3's 256-bit output caps the claim at
+(mutual correlated agreement up to the Johnson radius). The sum of all errors in the compression
+profile 1 block proof corresponds to about 123 bits. BLAKE3's 256-bit output caps the claim at
 128 bits.
 
 The theorem's own proof in BCHKS25 is an outline. Its bound is proven in full, and in fact

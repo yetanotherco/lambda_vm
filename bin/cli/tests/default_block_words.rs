@@ -189,6 +189,17 @@ fn help_lists_only_the_current_command_spellings() {
     for name in ["prove-block", "verify-block", "prove-block-base"] {
         assert!(!help.contains(name), "{help}");
     }
+
+    let output = Command::new(env!("CARGO_BIN_EXE_cli"))
+        .args(["prove", "--help"])
+        .output()
+        .expect("the CLI runs");
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).expect("help is UTF-8");
+    assert!(
+        help.contains("The default is 4. Added times are relative to level 1."),
+        "{help}"
+    );
 }
 
 #[test]

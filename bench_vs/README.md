@@ -44,8 +44,9 @@ Compares proving time for an identical u64 wrapping Fibonacci computation.
 
 Both provers execute the same program: iterative Fibonacci with `u64::wrapping_add`.
 
-The timing window on both sides is **end-to-end single-shot proving, with no
-verification and no recursion/compression**. Concretely:
+The timing window on both sides covers **single-shot proving** and excludes
+verification. Lambda VM includes recursion at **compression profile 1**.
+SP1 uses core mode.
 
 | Phase                                      | Lambda VM timer | SP1 v6 timer |
 |--------------------------------------------|:---------------:|:------------:|
@@ -56,6 +57,7 @@ verification and no recursion/compression**. Concretely:
 | Trace build                                |        ✅       |       ✅     |
 | AIR construction                           |        ✅       |       ✅     |
 | STARK prove (`core` mode)                  |        ✅       |       ✅     |
+| Lambda VM recursion                        |        ✅       |       ❌     |
 | Proof serialization / write                |        ❌       |       ❌     |
 | Verify                                     |        ❌       |       ❌     |
 

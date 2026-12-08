@@ -1058,7 +1058,7 @@ fn a_block_with_a_bailing_ecrecover_in_a_process_of_its_own() {
     use crate::lfm::levels::{
         DEFAULT_BLOCK_CHILD_ENV, prove_blake3_block_compression, verify_blake3_block_compression,
     };
-    let level = ProofCompression::DEFAULT;
+    let level = ProofCompression::One;
     assert_eq!(
         std::env::var(DEFAULT_BLOCK_CHILD_ENV).as_deref(),
         Ok("ecrecover"),
@@ -1695,7 +1695,7 @@ fn an_arithmetic_block_proves_through_the_default_entry() {
 fn an_arithmetic_block_in_its_own_process() {
     use crate::lfm::last_level::{ProofCompression, compression_file};
     use crate::lfm::levels::{prove_blake3_block_compression, verify_blake3_block_compression};
-    let level = ProofCompression::DEFAULT;
+    let level = ProofCompression::One;
     let elf = asm_elf_bytes("test_arith256");
     let run = prove_blake3_block_compression(&elf, &[], level, true).expect("default entry");
     assert_eq!(run.proofs.len(), 2);

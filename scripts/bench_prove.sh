@@ -96,7 +96,13 @@ bench_one() {
     if ! "$cli" --help | grep -E '^[[:space:]]+prove-base[[:space:]]' >/dev/null; then
         prove_command=prove-block
     fi
-    echo -e "\n${BOLD}=== Benchmarking: $label ===${NC}"
+    local prove_args=("$prove_command" "$ELF" -o "$OUTPUT" --time)
+    local heading="$label"
+    if [ "$prove_command" = prove ]; then
+        prove_args+=(--compression 1)
+        heading="$label (compression 1)"
+    fi
+    echo -e "\n${BOLD}=== Benchmarking: $heading ===${NC}"
 
     for i in $(seq 1 "$RUNS"); do
         echo -e "${YELLOW}--- $label run $i/$RUNS ---${NC}"
@@ -107,7 +113,7 @@ bench_one() {
         START=$(date +%s%N 2>/dev/null || python3 -c 'import time; print(int(time.time()*1e9))')
 
         # stdout has "Peak heap:" and "Proving time:", stderr has getrusage from `time`
-        $TIME_CMD "$cli" "$prove_command" "$ELF" -o "$OUTPUT" --time > "$stdout_output" 2> "$time_output"
+        $TIME_CMD "$cli" "${prove_args[@]}" > "$stdout_output" 2> "$time_output"
         EXIT_CODE=$?
 
         END=$(date +%s%N 2>/dev/null || python3 -c 'import time; print(int(time.time()*1e9))')
@@ -256,8 +262,8 @@ if $INSTRUMENTS; then
     cargo build --release -p cli --features instruments --manifest-path "$ROOT_DIR/Cargo.toml" 2>&1 | tail -1
 
     INSTRUMENTS_OUTPUT="$TMP_DIR/instruments.txt"
-    echo -e "${GREEN}Running instrumented prove...${NC}"
-    "$ROOT_DIR/target/release/cli" prove "$ELF" -o "$TMP_DIR/proof_instruments.bin" 2>&1 | tee "$INSTRUMENTS_OUTPUT"
+    echo -e "${GREEN}Running instrumented prove with compression profile 1...${NC}"
+    "$ROOT_DIR/target/release/cli" prove "$ELF" -o "$TMP_DIR/proof_instruments.bin" --compression 1 2>&1 | tee "$INSTRUMENTS_OUTPUT"
     rm -f "$TMP_DIR/proof_instruments.bin"
 
     echo ""

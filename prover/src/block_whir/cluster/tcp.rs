@@ -4800,7 +4800,7 @@ windows 2",
                     &opts,
                     &format,
                     &BlockOptions::production(),
-                    ProofCompression::DEFAULT,
+                    ProofCompression::One,
                     &mut |_| {},
                 )
                 .map(|coordinator| coordinator.commit_deadline)
@@ -4977,7 +4977,7 @@ mod repeat_tests {
                 &opts,
                 &format,
                 &options,
-                ProofCompression::DEFAULT,
+                ProofCompression::One,
                 &mut |_| {},
             )
             .unwrap();
@@ -5014,7 +5014,7 @@ mod repeat_tests {
                 peers: vec![socket],
                 commit_deadline,
                 clock: Clock::default(),
-                compression: ProofCompression::DEFAULT,
+                compression: ProofCompression::One,
             });
             worker.join().unwrap().unwrap();
         });
@@ -5324,7 +5324,7 @@ mod tests {
                     &[],
                     &options,
                     &topology,
-                    ProofCompression::DEFAULT,
+                    ProofCompression::One,
                 )
                 .and_then(cluster_levels::check_shipment)
             };

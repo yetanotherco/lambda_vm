@@ -109,14 +109,15 @@ def cuda_build(binary):
     return [marker.decode() for marker in CUDA_MARKERS if marker in data]
 
 
-def production_runs(binary, verifier, elf, number_of_runs, block, input_path, out, env):
+def production_runs(binary, verifier, elf, number_of_runs, block, input_path, out, env, compression):
     proof = out / "proof.bin"
     samples = []
     for attempt in range(number_of_runs + 4):
         label = "warm" if attempt == 0 else str(attempt)
         before = pressure()
         prove, rss = logged_run(
-            [binary, "prove", elf, "--input", input_path, "-o", proof, "--time"],
+            [binary, "prove", elf, "--input", input_path, "-o", proof, "--time",
+             "--compression", str(compression)],
             out / f"{block}-{label}.prove.log", env,
         )
         after = pressure()
@@ -144,7 +145,8 @@ def production_runs(binary, verifier, elf, number_of_runs, block, input_path, ou
         if len(samples) == number_of_runs:
             seconds, sizes, peaks = zip(*samples)
             print(f"SUMMARY {block} median_seconds={statistics.median(seconds):.3f} "
-                  f"proof_bytes={max(sizes)} peak_rss_kib={max(peaks)} samples={list(seconds)}")
+                  f"proof_bytes={max(sizes)} peak_rss_kib={max(peaks)} samples={list(seconds)} "
+                  f"compression={compression}")
             return
     raise RuntimeError(f"{len(samples)}/{number_of_runs} clean timed runs")
 
@@ -161,6 +163,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="run logs and last proof directory")
     parser.add_argument("--manifest", type=Path, default=MANIFEST)
     parser.add_argument("--block", type=int, action="append", help="select a block, repeatable")
+    parser.add_argument("--compression", type=int, choices=(1, 2, 3, 4), default=1,
+                        help="production proof compression profile (default: 1)")
     parser.add_argument("--runs", type=int, default=3, help="clean timed production runs per block")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--input", type=Path,
@@ -178,6 +182,7 @@ def main():
             parser.error("--verify-cli is the proving CLI; build one without the cuda feature")
         if markers := cuda_build(verifier):
             parser.error(f"--verify-cli {verifier} is a cuda build (carries {markers})")
+        print(f"PROOF COMPRESSION {args.compression}")
         print(f"VERIFY CLI {verifier} sha256={sha256(verifier)} (no cuda: CPU-build verify times)")
     elif args.verify_cli is not None:
         parser.error("--verify-cli times verify after --cli; --test-bin does not time it")
@@ -217,7 +222,7 @@ def main():
             else:
                 cli = args.cli.resolve(strict=True)
                 execute_census(cli, elf, path, args.out / f"{block}.execute.log", env)
-                production_runs(cli, verifier, elf, args.runs, block, path, args.out, env)
+                production_runs(cli, verifier, elf, args.runs, block, path, args.out, env, args.compression)
         except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
             print(f"BLOCK FAILED {block} {error}", file=sys.stderr)
             failed.append(block)

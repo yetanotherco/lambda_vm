@@ -92,9 +92,9 @@ boundaries.
 
 ### Prove
 
-Prove a RISC-V program with a BLAKE3 WHIR base and two BLAKE3 recursion levels.
-The first level verifies the base and the second verifies the first level.
-The output file contains the block statement, the second level's proof, and the
+Prove a RISC-V program with a BLAKE3 WHIR base and BLAKE3 recursion.
+The first level verifies the base and each subsequent level verifies its predecessor.
+The output file contains the block statement, the final level's proof, and the
 points at which the verifier evaluates each digested level's instruction columns (a
 version-5 published file).
 For GPU proving, build with `cargo build --release -p cli --features cuda`.
@@ -105,7 +105,7 @@ proof format. Each compression level has fixed recursion parameters.
 
 **128-bit security target.** The weakest round is 129.06 bits under [BCHKS25 Theorem 4.6](https://www.math.toronto.edu/swastik/rs-proximity-gaps-2025.pdf#page=28)
 (mutual correlated agreement up to the Johnson radius), whose bound is proven in [DKT26 Theorem 5.12](https://eprint.iacr.org/2026/2056)
-and machine-checked in [ArkLib](https://github.com/Verified-zkEVM/ArkLib). Summing all errors in the default published block proof gives
+and machine-checked in [ArkLib](https://github.com/Verified-zkEVM/ArkLib). Summing all errors in the compression profile 1 block proof gives
 about 123 bits. BLAKE3's 256-bit output caps the claim at 128 bits.
 
 Run `verify` on the proof file.
@@ -123,7 +123,8 @@ cli prove <PROGRAM.elf> --input <INPUT.bin> -o block.proof [--compression 1|2|3|
 | `--compression <1\|2\|3\|4>` | Select a fixed compression level. The flag overrides `LAMBDA_VM_COMPRESSION`. |
 | `--pipeline levels` | Explicit spelling for the default. |
 
-Compression level 1 is the default. It uses two recursion levels and the file grows with the block.
+Compression level 4 is the default. Pass `--compression 1` to use two recursion levels,
+with proof size that grows with the block.
 Levels 2–4 stop when the final recursion program fits one group of at most two
 stacked polynomials. Usually this takes three recursion levels. Larger inputs
 can add an ordinary level. The wrap uses blowup 4, 8 or 16 (levels 2, 3 and 4

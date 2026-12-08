@@ -61,7 +61,7 @@ if [ $((N_PAIRS % 2)) -ne 0 ]; then
   echo "   WARNING: N_PAIRS=$N_PAIRS is odd; use an even count so AB/BA orders balance."
 fi
 INPUT_REL="$(make -s print-real-block-fixture)"
-BLOCK_LABEL="ethrex real block $(basename "$INPUT_REL") · BLAKE3 levels"
+BLOCK_LABEL="ethrex real block $(basename "$INPUT_REL") · BLAKE3 levels · compression 1"
 INPUT_FLAG=--input
 echo "   fixture=$INPUT_REL"
 echo "   pairs=$N_PAIRS  (=$((N_PAIRS * 2)) verify runs)"
@@ -159,7 +159,10 @@ PROOF_KEY_INPUT="$(cat "$ELF" "$INPUT" | sha256_of | cut -c1-16)"
 prove_cached() {  # $1=binary $2=proof-path $3=sha $4...=extra prove args
   local bin="$1" out="$2" sha="$3"; shift 3
   # Include the command and arguments in the proof cache key.
-  local marker="$sha $BENCH_FEATURES $PROOF_KEY_INPUT $(proof_command "$bin" prove) $*"
+  local command
+  command="$(proof_command "$bin" prove)"
+  if [ "$command" = prove ]; then set -- --compression 1 "$@"; fi
+  local marker="$sha $BENCH_FEATURES $PROOF_KEY_INPUT $command $*"
   if [ "${REBUILD:-0}" != "1" ] && [ -f "$out" ] && [ "$(cat "$out.sha" 2>/dev/null)" = "$marker" ]; then
     echo "==> Reusing cached proof for ${sha:0:10} ($(basename "$out"))"
     return 0

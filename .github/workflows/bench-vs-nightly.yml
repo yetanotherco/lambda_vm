@@ -41,14 +41,14 @@ jobs:
           fi
           cargo prove --version
 
-      - name: Run nightly benchmark
+      - name: Run nightly benchmark (Lambda VM compression 1)
         run: |
           bash ./bench_vs/run.sh \
             --steps 1000000 2000000 4000000 8000000 16000000 \
             --report-dir bench_vs_artifacts \
             --no-color
 
-      - name: Run ethrex block benchmarks
+      - name: Run ethrex block benchmarks (Lambda VM compression 1)
         id: ethrex_bench
         # continue-on-error so the artifact upload, summary, and Slack steps below still
         # run even when the ethrex bench fails; the "Fail if ethrex benchmark failed" step

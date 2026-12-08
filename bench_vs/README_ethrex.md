@@ -19,8 +19,8 @@ counts above were measured at `156cb8d6` and have not been re-measured since the
 `797df554` bump, which regenerated both fixtures. Treat them as an order of magnitude,
 and re-run the benchmark for real numbers.
 
-The timing window is **single-shot end-to-end prove** (ELF load + execution +
-trace build + AIR construction + STARK prove); it **excludes** verification.
+The timer measures **single-shot proving at compression profile 1**, including
+execution, trace construction, the base proof, and recursion. It excludes verification.
 
 ---
 

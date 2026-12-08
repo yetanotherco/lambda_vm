@@ -301,7 +301,7 @@ jobs:
             SAMPLE_TIMES=""
             for s in $(seq 1 $SAMPLES); do
               echo "--- Growth: $prog (sample $s/$SAMPLES, default parallelism) ---"
-              ./target/release/cli prove "$ELF" --input "$INPUT_PATH" -o /tmp/proof.bin --time \
+              ./target/release/cli prove "$ELF" --compression 1 --input "$INPUT_PATH" -o /tmp/proof.bin --time \
                 | tee /tmp/growth_${prog}_${s}.txt
               rm -f /tmp/proof.bin
               T=$(grep -o 'Proving time: [0-9.]*' /tmp/growth_${prog}_${s}.txt | awk '{print $3}')
@@ -372,8 +372,8 @@ jobs:
           TIMES=""
           HEAPS=""
           for i in $(seq 1 "$RUNS"); do
-            echo "--- Real block run $i/$RUNS (BLAKE3 levels) ---"
-            ./target/release/cli prove "$ELF" --input "$REAL_INPUT" \
+            echo "--- Real block run $i/$RUNS (BLAKE3 levels, compression 1) ---"
+            ./target/release/cli prove "$ELF" --compression 1 --input "$REAL_INPUT" \
               -o /tmp/real_proof.bin --time | tee /tmp/real_output_$i.txt
             rm -f /tmp/real_proof.bin
 
@@ -510,9 +510,9 @@ jobs:
 
           cargo build --release -p cli --features jemalloc-stats
 
-          PROVE_COMMAND=prove
+          PROVE_ARGS=(prove --compression 1)
           if ! ./target/release/cli --help | grep -E '^[[:space:]]+prove-base[[:space:]]' >/dev/null; then
-            PROVE_COMMAND=prove-block
+            PROVE_ARGS=(prove-block)
           fi
 
           # --- Growth benchmarks (default parallelism, 1 sample each) ---
@@ -531,7 +531,7 @@ jobs:
             SAMPLE_HEAPS=""
             for s in $(seq 1 $SAMPLES); do
               echo "--- Baseline growth: $prog (sample $s/$SAMPLES, default parallelism) ---"
-              ./target/release/cli "$PROVE_COMMAND" "$ELF" --input "$INPUT_PATH" -o /tmp/proof.bin --time \
+              ./target/release/cli "${PROVE_ARGS[@]}" "$ELF" --input "$INPUT_PATH" -o /tmp/proof.bin --time \
                 | tee /tmp/baseline_growth_${prog}_${s}.txt
               rm -f /tmp/proof.bin
               T=$(grep -o 'Proving time: [0-9.]*' /tmp/baseline_growth_${prog}_${s}.txt | awk '{print $3}')
@@ -589,8 +589,8 @@ jobs:
             # sampling exists to avoid.
             RTIMES=""; RHEAPS=""
             for i in $(seq 1 "$RUNS"); do
-              echo "--- Baseline real block run $i/$RUNS (BLAKE3 levels) ---"
-              ./target/release/cli "$PROVE_COMMAND" "$ELF" --input "$REAL_INPUT" \
+              echo "--- Baseline real block run $i/$RUNS (BLAKE3 levels, compression 1) ---"
+              ./target/release/cli "${PROVE_ARGS[@]}" "$ELF" --input "$REAL_INPUT" \
                 -o /tmp/real_proof.bin --time | tee /tmp/baseline_real_$i.txt
               rm -f /tmp/real_proof.bin
               T=$(grep -o 'Proving time: [0-9.]*' /tmp/baseline_real_$i.txt | awk '{print $3}')
@@ -828,7 +828,7 @@ jobs:
               body += `## Benchmark — real block${realInput ? ` (\`${realInput}\`)` : ''}${parseInt(realRuns) > 1 ? ` (median of ${realRuns})` : ''}\n\n`;
               // Run count lives in the heading ("median of N"); the subheading carries
               // only the prove configuration.
-              body += `<sub>BLAKE3 levels</sub>\n\n`;
+              body += `<sub>BLAKE3 levels, compression 1</sub>\n\n`;
 
               if (realMismatch) {
                 body += `> ⚠️ Baseline measured a different block (\`${realMismatch}\`) — showing the PR side only.\n\n`;

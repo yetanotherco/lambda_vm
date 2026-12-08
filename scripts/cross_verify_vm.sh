@@ -110,7 +110,11 @@ check() { # $1=prover bin  $2=verifier bin  $3=elf path  $4=direction label
   local tag
   tag="$(basename "$elf" .elf)"
   local proof="$WORK/$tag.$4.bin"
-  if ! "$WORK/$1" prove "$elf" -o "$proof" >"$WORK/$tag.$4.prove.log" 2>&1; then
+  local prove_args=(prove "$elf" -o "$proof")
+  if "$WORK/$1" prove --help | grep -F -- "--compression" >/dev/null; then
+    prove_args+=(--compression 1)
+  fi
+  if ! "$WORK/$1" "${prove_args[@]}" >"$WORK/$tag.$4.prove.log" 2>&1; then
     echo "FAIL $4 : $tag  (PROVE errored; see $WORK/$tag.$4.prove.log)"
     fail=1
     return

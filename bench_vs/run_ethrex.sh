@@ -22,6 +22,7 @@ TMP_DIR="/tmp/bench_ethrex"
 REPORT_DIR=""
 NO_COLOR=false
 REBUILD_ELF=false
+readonly LAMBDA_COMPRESSION=1
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -153,10 +154,11 @@ for entry in "${BLOCKS[@]}"; do
     proof_file="$TMP_DIR/$slug.proof"
     stderr_file="$TMP_DIR/$slug.stderr"
 
-    echo -e "  ${GREEN}[Lambda VM] Proving...${NC}"
+    echo -e "  ${GREEN}[Lambda VM] Proving with compression profile $LAMBDA_COMPRESSION...${NC}"
     if ! lambda_output=$("$CLI" prove "$ETHREX_ELF" \
             -o "$proof_file" \
             --private-input "$input_path" \
+            --compression "$LAMBDA_COMPRESSION" \
             --time 2>"$stderr_file"); then
         echo -e "  ${RED}[Lambda VM] FAILED:${NC}"
         cat "$stderr_file"
@@ -215,6 +217,7 @@ echo "Raw data in $TMP_DIR/"
 if [ -n "$REPORT_DIR" ]; then
     {
         echo "timing_window=single_shot_end_to_end_prove_no_verify"
+        echo "lambda_compression=$LAMBDA_COMPRESSION"
         for i in "${!labels[@]}"; do
             slug=$(slugify "${labels[$i]}")
             echo "${slug}_time_s=${times[$i]}"
@@ -225,7 +228,7 @@ if [ -n "$REPORT_DIR" ]; then
     {
         echo "# Ethrex Block Benchmarks — Lambda VM"
         echo
-        echo "Timing window: \`single-shot end-to-end prove\` (excludes verification)."
+        echo "The timing window covers single-shot proving at compression profile $LAMBDA_COMPRESSION and excludes verification."
         echo
         echo "| Program | Lambda VM (s) | Lambda cycles |"
         echo "|---------|--------------:|--------------:|"

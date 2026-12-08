@@ -14,7 +14,7 @@ use prover::lfm::levels_file::BlockLevelsFile;
 
 let elf = std::fs::read("ethrex.elf").unwrap();
 let input = std::fs::read("block.bin").unwrap();
-let level = ProofCompression::DEFAULT;
+let level = ProofCompression::DEFAULT; // Profile 4
 let run = prove_blake3_block_compression(&elf, &input, level, false).unwrap();
 let bytes = BlockLevelsFile::of_compression(&run, level)
     .unwrap()

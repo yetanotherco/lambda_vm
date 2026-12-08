@@ -118,7 +118,7 @@ jobs:
             PAIRS=$((PAIRS + 1))
             echo "::notice::rounded odd pair count up to $PAIRS so AB/BA orders balance"
           fi
-          WORKLOAD="ethrex real block, BLAKE3 levels"
+          WORKLOAD="ethrex real block, BLAKE3 levels, compression 1"
           {
             echo "pr_num=$OUT_PR_NUM"
             echo "head_sha=$OUT_HEAD_SHA"

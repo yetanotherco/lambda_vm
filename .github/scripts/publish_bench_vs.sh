@@ -23,6 +23,7 @@ parse_metric() {
 
 TARGET_STEPS_SERIES=$(parse_metric "target_steps_series")
 LAMBDA_TIMES=$(parse_metric "lambda_times")
+LAMBDA_COMPRESSION=$(parse_metric "lambda_compression")
 SP1_TIMES=$(parse_metric "sp1_times")
 RATIOS=$(parse_metric "ratios")
 TARGET_CYCLES=$(parse_metric "target_cycles")
@@ -82,6 +83,7 @@ fi
 ETHREX_METRICS_FILE="bench_vs_artifacts/ethrex_metrics.txt"
 ETHREX_SECTION=""
 if [ -f "$ETHREX_METRICS_FILE" ]; then
+    ETHREX_COMPRESSION=$(sed -n 's/^lambda_compression=//p' "$ETHREX_METRICS_FILE")
     # Render one "*<label>:* <time>s (<cycles> cycles)" line per block.
     ethrex_line() {
         local label=$1 key=$2 t c
@@ -100,10 +102,10 @@ if [ -f "$ETHREX_METRICS_FILE" ]; then
     [ -n "$EMPTY_LINE" ] && ETHREX_MRKDWN="$EMPTY_LINE"
     [ -n "$TX_LINE" ] && ETHREX_MRKDWN="${ETHREX_MRKDWN:+$ETHREX_MRKDWN\n}$TX_LINE"
     if [ -n "$ETHREX_MRKDWN" ]; then
-        ETHREX_SECTION=',{"type":"divider"},{"type":"header","text":{"type":"plain_text","text":"Lambda VM - Ethrex"}},{"type":"section","text":{"type":"mrkdwn","text":"'"$ETHREX_MRKDWN"'"}}'
+        ETHREX_SECTION=',{"type":"divider"},{"type":"header","text":{"type":"plain_text","text":"Lambda VM - Ethrex'"${ETHREX_COMPRESSION:+ (compression $ETHREX_COMPRESSION)}"'"}},{"type":"section","text":{"type":"mrkdwn","text":"'"$ETHREX_MRKDWN"'"}}'
     fi
 fi
 
 curl -X POST "$WEBHOOK_URL" \
     -H 'Content-Type: application/json; charset=utf-8' \
-    --data '{"blocks":[{"type":"header","text":{"type":"plain_text","text":"Lambda VM vs SP1 v6 - Nightly Benchmark"}},{"type":"context","elements":[{"type":"mrkdwn","text":"*Program:* Fibonacci  ·  *Device:* CPU"}]},{"type":"divider"},{"type":"section","text":{"type":"mrkdwn","text":"'"$RESULTS_MRKDWN"'"}}'"$PROJ_SECTION$ETHREX_SECTION"']}'
+    --data '{"blocks":[{"type":"header","text":{"type":"plain_text","text":"Lambda VM vs SP1 v6 - Nightly Benchmark"}},{"type":"context","elements":[{"type":"mrkdwn","text":"*Program:* Fibonacci  ·  *Device:* CPU'"${LAMBDA_COMPRESSION:+  ·  *Lambda VM compression:* $LAMBDA_COMPRESSION}"'"}]},{"type":"divider"},{"type":"section","text":{"type":"mrkdwn","text":"'"$RESULTS_MRKDWN"'"}}'"$PROJ_SECTION$ETHREX_SECTION"']}'

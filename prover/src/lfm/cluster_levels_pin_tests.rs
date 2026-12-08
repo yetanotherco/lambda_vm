@@ -4,7 +4,7 @@ use super::*;
 
 /// The two leaves' and the shipped join's program ids for the test fixture's
 /// block and map, under the production parameters every level proves at: the
-/// join at the default profile's stop and last level, as `cli verify` derives
+/// join at profile 1's stop and last level, as `cli verify` derives
 /// a 0x83 file's.
 #[test]
 #[ignore = "GPU tier: proves a small range block at the production posture"]
@@ -71,13 +71,13 @@ fn two_leaf_program_ids_are_pinned_at_the_production_posture() {
             "b14e0f79f11d5d5f7afe6ffec36b954314f50607fe28daccdf8693673c8acab3",
         ]
     );
-    // The shipped join: the default profile's stop and last level, as the
+    // The shipped join: profile 1's stop and last level, as the
     // 0x83 file's verifier derives it.
     let join = join_level(
         &children,
         &plan.child_layout(),
-        ProofCompression::DEFAULT.stop(),
-        ProofCompression::DEFAULT.last(),
+        ProofCompression::One.stop(),
+        ProofCompression::One.last(),
         level_rounds(&plan),
         true,
         Some(cluster_bounds(&plan).unwrap().join),

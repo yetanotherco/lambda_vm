@@ -210,7 +210,7 @@ fn a_block_with_sha256_calls_in_a_process_of_its_own() {
     use crate::lfm::levels::{
         DEFAULT_BLOCK_CHILD_ENV, prove_blake3_block_compression, verify_blake3_block_compression,
     };
-    let level = ProofCompression::DEFAULT;
+    let level = ProofCompression::One;
     assert_eq!(
         std::env::var(DEFAULT_BLOCK_CHILD_ENV).as_deref(),
         Ok("sha256"),
@@ -331,7 +331,7 @@ fn a_block_with_sha256_and_arithmetic_calls_in_a_process_of_its_own() {
     use crate::lfm::levels::{
         DEFAULT_BLOCK_CHILD_ENV, prove_blake3_block_compression, verify_blake3_block_compression,
     };
-    let level = ProofCompression::DEFAULT;
+    let level = ProofCompression::One;
     assert_eq!(
         std::env::var(DEFAULT_BLOCK_CHILD_ENV).as_deref(),
         Ok("sha256-arith"),

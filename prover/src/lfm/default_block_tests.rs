@@ -233,16 +233,16 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     assert_eq!(super::last_level::LAST_FILE_MAGIC, *b"LVLF");
     assert_eq!(super::last_level::LAST_FILE_VERSION, 1);
     assert_eq!(LAST_FILE_HEADER, 7);
-    // The published file: `LVBLOCK3`, version 5, the default profile's code,
+    // The published file: `LVBLOCK3`, version 5, profile 1's code,
     // its last level's tight body; the profile's chain stop and last level.
     assert!(BlockLevelsFile::is_published(b"LVBLOCK3"));
     assert_eq!(super::last_level::LAST_FILE_VERSION_COMPRESSION, 5);
     assert_eq!(super::last_level::TIGHT_WIRE_CODE, 3);
-    assert_eq!(ProofCompression::DEFAULT, ProofCompression::One);
-    assert_eq!(ProofCompression::DEFAULT.code(), 1);
-    assert_eq!(ProofCompression::DEFAULT.stop(), LevelStop::DEFAULT);
+    assert_eq!(ProofCompression::DEFAULT, ProofCompression::Four);
+    assert_eq!(ProofCompression::One.code(), 1);
+    assert_eq!(ProofCompression::One.stop(), LevelStop::DEFAULT);
     assert_eq!(
-        ProofCompression::DEFAULT.last(),
+        ProofCompression::One.last(),
         LastLevel {
             rate: super::wlfm::WlfmRate::Four,
             shrink: Some(2),
@@ -459,7 +459,7 @@ fn the_default_prover_refuses_the_shared_test_process() {
         return;
     }
     let refused =
-        super::levels::prove_blake3_block_compression(&[], &[], ProofCompression::DEFAULT, true)
+        super::levels::prove_blake3_block_compression(&[], &[], ProofCompression::One, true)
             .err()
             .expect("refused in the shared test process");
     assert!(
@@ -480,7 +480,7 @@ fn a_panic_in_the_default_verifiers_derivation_is_a_refusal() {
     use super::levels::{DERIVATION_PANICS_FOR_TEST, verify_blake3_block_compression};
     // A version-5 header and one empty group-point set, so the file's reader
     // does not refuse before the derivation.
-    let level = ProofCompression::DEFAULT;
+    let level = ProofCompression::One;
     let mut file = super::last_level::LAST_FILE_MAGIC.to_vec();
     file.extend_from_slice(&[
         super::last_level::LAST_FILE_VERSION_COMPRESSION,
@@ -640,7 +640,7 @@ const ACCEPT_GUEST: &str = "test_commit_4";
 /// the verifier's input by name. At the test posture, in a process of its
 /// own (the default prover installs the process format): a small block
 /// proved by [`super::levels::prove_blake3_block_compression`] at the
-/// default profile, published as `prove` writes it and read as `verify`
+/// compression profile 1, published as `prove` writes it and read as `verify`
 /// reads it ([`BlockLevelsFile::from_published`]), is accepted by
 /// [`BlockLevelsFile::verify_compression`]; then, sharing that one proof:
 /// - one value of the last proof changed (a state word's lane, a root's
@@ -697,7 +697,7 @@ fn the_default_block_entry_in_its_own_process() {
         Ok("accept"),
         "run by its parent"
     );
-    let level = ProofCompression::DEFAULT;
+    let level = ProofCompression::One;
     let elf = crate::test_utils::asm_elf_bytes(ACCEPT_GUEST);
     let run = super::levels::prove_blake3_block_compression(&elf, &[], level, true)
         .unwrap_or_else(|e| panic!("the default prover proves {ACCEPT_GUEST}: {e}"));
@@ -1342,7 +1342,7 @@ const NOT_TIGHT: &str = "tight proof encoding needs the evaluated BLAKE3 round f
 const STATEMENT_COUNTS_DIFFER: &str = "InvalidTableCounts(\"the statement implies ";
 
 /// What a prover moves off the default block: its format, the chain's stop,
-/// the last level's format (the file names the default profile, whose last
+/// the last level's format (the file names profile 1, whose last
 /// level the verifier takes), and the levels' rate.
 #[derive(Clone, Copy)]
 struct Change {
@@ -1378,8 +1378,8 @@ impl Change {
     fn none() -> Self {
         Self {
             format: crate::block_whir::BlockFormat::DEFAULT,
-            stop: ProofCompression::DEFAULT.stop(),
-            last: ProofCompression::DEFAULT.last(),
+            stop: ProofCompression::One.stop(),
+            last: ProofCompression::One.last(),
             level_rate_four: false,
             forge_level: None,
             digest_fault: super::wlfm_leg::faults::DigestFault::None,
@@ -2282,9 +2282,10 @@ const MUTANTS: &[Mutant] = &[
 /// survivors (inert at this format) are accepted. Each mutant is proved in a
 /// process of its own, under its environment (the process cells: the share
 /// form, the cap check), its format installed as the CLI does, its file
-/// published as the CLI writes it at the default profile; this process, every format word unset, reads and verifies each file as
+/// published as the CLI writes it with `--compression 1`. This process reads and
+/// verifies each file with every format word unset, as
 /// `verify` does ([`BlockLevelsFile`]). A last-level
-/// mutant's file names the default profile, whose last level the verifier
+/// mutant's file names profile 1, whose last level the verifier
 /// takes: the last proof's reading refuses it. A change the prover or its
 /// file writer refuses is asserted refused there, by its text. `DEFAULT_BLOCK_MUTANTS=a,b` runs those alone. Prints a
 /// `DEFAULT BLOCK MUTANT` line a mutant. The GPU tier runs it alone
@@ -2537,10 +2538,10 @@ fn a_default_block_mutant_in_its_own_process() {
         }
         println!("{}", digest_control(&run));
     }
-    // The file as `prove` publishes it at the default profile (a tail row's
+    // The file as `prove --compression 1` publishes it (a tail row's
     // keeps today's version, so only its cut differs), or with the row's own
     // version byte in its place.
-    let level = ProofCompression::DEFAULT;
+    let level = ProofCompression::One;
     let mut file = BlockLevelsFile::of_compression(&run, level)
         .unwrap_or_else(|e| panic!("PROVER REFUSED: the file: {e}"));
     assert_eq!(
@@ -2568,7 +2569,7 @@ fn a_default_block_mutant_in_its_own_process() {
 #[ignore = "proves a small default block in the test build; run make test-cross-posture"]
 fn the_default_block_file_rejects_test_posture() {
     let elf = crate::test_utils::asm_elf_bytes(ACCEPT_GUEST);
-    let level = ProofCompression::DEFAULT;
+    let level = ProofCompression::One;
     let bytes = if crate::security_posture::TEST_POSTURE {
         let format = crate::block_whir::BlockFormat::DEFAULT;
         let run = super::levels::prove_block_levels_format(
@@ -2813,7 +2814,7 @@ fn the_default_verifiers_plan_with_and_without_measuring_on_a_real_block() {
             .unwrap_or_else(|e| panic!("{word}: {e}"))
     };
     let (elf, input) = (read("BLOCK_WHIR_ELF"), read("BLOCK_WHIR_INPUT"));
-    let level = ProofCompression::DEFAULT;
+    let level = ProofCompression::One;
     let run = super::levels::prove_blake3_block_compression(&elf, &input, level, true)
         .expect("the block proves");
     let file = BlockLevelsFile::of_compression(&run, level).expect("the block's file");
@@ -2848,7 +2849,7 @@ fn the_default_verifiers_plan_with_and_without_measuring_on_a_real_block() {
 }
 
 /// Instrument (box): level 1 of a real block's published file
-/// (`VERIFY_PIECES_FILE`, as `prove` writes it at the default profile, and
+/// (`VERIFY_PIECES_FILE`, as `prove --compression 1` writes it, and
 /// `BLOCK_WHIR_ELF`)
 /// derived both ways from the file's statement: the whole program built with
 /// its columns, and in pieces as the verifier derives it
@@ -2877,7 +2878,7 @@ fn level_1_in_pieces_is_the_whole_derivation_on_a_real_block() {
     };
     let (elf, bytes) = (read("BLOCK_WHIR_ELF"), read("VERIFY_PIECES_FILE"));
     let (level, file) =
-        BlockLevelsFile::from_published(&bytes, Some(ProofCompression::DEFAULT)).expect("a file");
+        BlockLevelsFile::from_published(&bytes, Some(ProofCompression::One)).expect("a file");
     drop(bytes);
     let group_points = published_level_1_points(&file);
     let plan = super::levels::verifier_level_plan(
@@ -3010,7 +3011,7 @@ fn level_1_in_pieces_costs_on_a_real_block() {
     super::levels::FOLD_WORKERS_FOR_TEST.with(|c| c.set(fold_workers));
     let (elf, bytes) = (read("BLOCK_WHIR_ELF"), read("VERIFY_PIECES_FILE"));
     let (_, file) =
-        BlockLevelsFile::from_published(&bytes, Some(ProofCompression::DEFAULT)).expect("a file");
+        BlockLevelsFile::from_published(&bytes, Some(ProofCompression::One)).expect("a file");
     drop(bytes);
     let points = published_level_1_points(&file);
     let plan = super::levels::verifier_level_plan(
@@ -3309,7 +3310,7 @@ fn the_word_chips_in_their_own_process() {
                 ("test_jumpdest", crate::tables::jumpdest_step::NAME),
             ] {
                 let elf = crate::test_utils::asm_elf_bytes(guest);
-                let level = ProofCompression::DEFAULT;
+                let level = ProofCompression::One;
                 let run = super::levels::prove_blake3_block_compression(&elf, &[], level, true)
                     .unwrap_or_else(|e| panic!("{guest}: the default entry proves: {e}"));
                 let bytes = BlockLevelsFile::of_compression(&run, level)
@@ -3382,7 +3383,7 @@ fn the_word_chips_in_their_own_process() {
             let entry = super::levels::prove_blake3_block_compression(
                 &elf,
                 &[],
-                ProofCompression::DEFAULT,
+                ProofCompression::One,
                 true,
             )
             .err();
