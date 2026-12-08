@@ -4866,9 +4866,8 @@ fn rnd_list(ops: &BlockVec<KeccakOperation>, rows: usize) -> Option<BlockVec<Kec
         crate::rnd_handover::send_piece(&whole[from..], whole.len(), true);
         return (keep < whole.len()).then(|| BlockVec::from_vec(whole[..keep].to_vec()));
     }
-    // The surplus first, then the coordinator's own (the streamed chunks'
+    // The coordinator's sequence in arrival order (the streamed chunks'
     // order, [`super::windowed`]).
-    let mut all = crate::rnd_handover::coordinator_extra()?;
-    all.extend(ops.whole().iter().cloned());
+    let all = crate::rnd_handover::coordinator_sequence(&ops.whole())?;
     Some(BlockVec::from_vec(all))
 }

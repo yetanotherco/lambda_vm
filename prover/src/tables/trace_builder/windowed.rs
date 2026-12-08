@@ -4683,25 +4683,24 @@ fn tail_jobs(
                 );
             }
         }
-        let (extra, own) = match crate::rnd_handover::coordinator_surplus() {
-            Some((extra, true)) => (extra, keccak.len()),
-            Some((extra, false)) => (extra, 0),
-            None => (0, keccak.len()),
+        // The coordinator's sequence: its own ops and the surplus in arrival
+        // order.
+        let sequence = crate::rnd_handover::coordinator_append(keccak.len(), |from| {
+            keccak.range(from, keccak.len()).into_owned()
+        });
+        let len = match (cap, sequence) {
+            (Some(cap), _) => keccak.len().min(cap),
+            (None, Some(len)) => len,
+            (None, None) => keccak.len(),
         };
-        let len = cap.map_or(extra + own, |cap| keccak.len().min(cap));
         while (e.keccak_rnd + 1) * rows <= len * 24 {
             let index = e.keccak_rnd;
             let t = Instant::now();
             let (first, end) = super::keccak_rnd_op_range(index, rows, len);
-            let ops = if extra == 0 {
-                keccak.range(first, end).into_owned()
+            let ops = if sequence.is_some() {
+                crate::rnd_handover::sequence_range(first, end)
             } else {
-                let mut ops =
-                    crate::rnd_handover::surplus_range(first.min(extra), end.min(extra));
-                if end > extra {
-                    ops.extend_from_slice(&keccak.range(first.max(extra) - extra, end - extra));
-                }
-                ops
+                keccak.range(first, end).into_owned()
             };
             stamps.note(
                 StreamTable::KeccakRnd,

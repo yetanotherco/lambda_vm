@@ -15,6 +15,10 @@ static COORDINATOR: AtomicBool = AtomicBool::new(false);
 static SINK: Mutex<Option<Sender<Vec<u8>>>> = Mutex::new(None);
 /// The coordinator's received surplus and whether the worker sent its last.
 static EXTRA: Mutex<(Vec<KeccakOperation>, bool)> = Mutex::new((Vec::new(), false));
+/// The coordinator's KECCAK_RND op sequence in arrival order (its own ops
+/// as its walk absorbs them, the surplus as it arrives), how many of its own
+/// ops and of the surplus it holds.
+static SEQUENCE: Mutex<(Vec<KeccakOperation>, usize, usize)> = Mutex::new((Vec::new(), 0, 0));
 /// The worker's surplus ops sent so far (an index into its KECCAK ops).
 static SENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static ARRIVED: Condvar = Condvar::new();
@@ -41,6 +45,7 @@ pub(crate) fn set_worker(sink: Option<Sender<Vec<u8>>>) {
 pub(crate) fn set_coordinator(on: bool) {
     COORDINATOR.store(on && keep_tables().is_some(), Relaxed);
     *EXTRA.lock().unwrap() = (Vec::new(), false);
+    *SEQUENCE.lock().unwrap() = (Vec::new(), 0, 0);
 }
 
 /// The ops a worker's KECCAK_RND tables of `rows` rows stop at.
@@ -138,4 +143,63 @@ pub(crate) fn coordinator_extra() -> Option<Vec<KeccakOperation>> {
         t.elapsed().as_secs_f64()
     );
     Some(extra)
+}
+
+/// The coordinator's walk: its own ops so far (`own`, the whole list read
+/// from `own_seen`) and the surplus arrived so far appended to its sequence;
+/// the sequence's length. `None` off the handover.
+pub(crate) fn coordinator_append(
+    own_len: usize,
+    own_from: impl FnOnce(usize) -> Vec<KeccakOperation>,
+) -> Option<usize> {
+    if !COORDINATOR.load(Relaxed) {
+        return None;
+    }
+    let mut seq = SEQUENCE.lock().unwrap();
+    if own_len > seq.1 {
+        let own = own_from(seq.1);
+        seq.0.extend(own);
+        seq.1 = own_len;
+    }
+    let extra = EXTRA.lock().unwrap();
+    if extra.0.len() > seq.2 {
+        let from = seq.2;
+        seq.0.extend_from_slice(&extra.0[from..]);
+        seq.2 = extra.0.len();
+    }
+    Some(seq.0.len())
+}
+
+/// The sequence's ops `from..to`.
+pub(crate) fn sequence_range(from: usize, to: usize) -> Vec<KeccakOperation> {
+    SEQUENCE.lock().unwrap().0[from..to].to_vec()
+}
+
+/// The coordinator's finish: its whole sequence, its remaining own ops
+/// (`own`, the whole list) and the rest of the surplus (waited for) appended.
+pub(crate) fn coordinator_sequence(own: &[KeccakOperation]) -> Option<Vec<KeccakOperation>> {
+    if !COORDINATOR.load(Relaxed) {
+        return None;
+    }
+    let t = std::time::Instant::now();
+    let guard = EXTRA.lock().unwrap();
+    let (extra, _) = ARRIVED
+        .wait_timeout_while(guard, Duration::from_secs(30), |extra| !extra.1)
+        .unwrap();
+    let mut seq = SEQUENCE.lock().unwrap();
+    let from = seq.1;
+    seq.0.extend_from_slice(&own[from.min(own.len())..]);
+    seq.1 = own.len();
+    let from = seq.2;
+    seq.0.extend_from_slice(&extra.0[from..]);
+    seq.2 = extra.0.len();
+    eprintln!(
+        "POC RND HANDOVER: coordinator's finish: sequence of {} ops ({} own, {} surplus, whole {}) after waiting {:.3}s",
+        seq.0.len(),
+        seq.1,
+        seq.2,
+        extra.1,
+        t.elapsed().as_secs_f64()
+    );
+    Some(seq.0.clone())
 }
