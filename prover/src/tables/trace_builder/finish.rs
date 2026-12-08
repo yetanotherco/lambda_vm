@@ -175,6 +175,8 @@ pub(super) struct FinishPlan<'a> {
     mul_ops: BlockVec<(MulOperation, bool)>,
     dvrm_ops: BlockVec<(DvrmOperation, bool)>,
     keccak_ops: BlockVec<KeccakOperation>,
+    /// KECCAK_RND's ops when they are not KECCAK's ([`rnd_list`]).
+    rnd_ops: Option<BlockVec<KeccakOperation>>,
     eq_ops: CompactEq,
     bytewise_ops: CompactBytewise,
     cpu32_ops: BlockVec<cpu32::Cpu32Operation>,
@@ -1027,6 +1029,8 @@ impl<'a> FinishPlan<'a> {
             mut ecrec_ops,
             word_rows,
         } = ops;
+        let rnd_ops = rnd_list(&keccak_ops, skip.keccak_rnd_rows);
+        let rnd_len = rnd_ops.as_ref().map_or(keccak_ops.len(), BlockVec::len);
         // The ECREC witnesses the walkers handed to the pool, in place.
         let joined = super::resolve_deferred_ecrec(
             &mut ecdas_ops,
@@ -1189,7 +1193,7 @@ impl<'a> FinishPlan<'a> {
                 num_padding_rows,
                 padding_byte_checks: padding_byte_checks(
                     shift_ops.len(),
-                    keccak_ops.len(),
+                    rnd_len,
                     max_rows,
                     skip,
                 ),
@@ -1262,7 +1266,7 @@ impl<'a> FinishPlan<'a> {
 
         // Every table the plan builds, counted without building one.
         let tails = skip.tails;
-        let keccak_rnd = match (keccak_ops.len(), skip.keccak_rnd_rows) {
+        let keccak_rnd = match (rnd_len, skip.keccak_rnd_rows) {
             (n, 0) => usize::from(n > 0),
             (0, _) => 0,
             (n, rows) => {
@@ -1420,7 +1424,7 @@ impl<'a> FinishPlan<'a> {
             (
                 "KECCAK_RND",
                 skip.keccak_rnd_rows,
-                keccak_ops.len() * 24,
+                rnd_len * 24,
                 table_counts.keccak_rnd,
             ),
             (
@@ -1472,6 +1476,7 @@ impl<'a> FinishPlan<'a> {
             mul_ops,
             dvrm_ops,
             keccak_ops,
+            rnd_ops,
             eq_ops,
             bytewise_ops,
             cpu32_ops,
@@ -1586,6 +1591,7 @@ impl<'a> FinishPlan<'a> {
             mul_ops,
             dvrm_ops,
             keccak_ops,
+            rnd_ops,
             eq_ops,
             bytewise_ops,
             cpu32_ops,
@@ -1627,7 +1633,7 @@ impl<'a> FinishPlan<'a> {
                     num_padding_rows,
                     padding_byte_checks: padding_byte_checks(
                         shift_ops.len(),
-                        keccak_ops.len(),
+                        rnd_ops.as_ref().map_or(keccak_ops.len(), BlockVec::len),
                         max_rows,
                         &skip,
                     ),
@@ -1844,7 +1850,9 @@ impl<'a> FinishPlan<'a> {
             })
         };
         let gen_keccak_rnds = || {
-            let keccak_rnd_ops: Vec<KeccakRoundOperation> = keccak_ops
+            let keccak_rnd_ops: Vec<KeccakRoundOperation> = rnd_ops
+                .as_ref()
+                .unwrap_or(&keccak_ops)
                 .iter()
                 .map(|op| KeccakRoundOperation {
                     timestamp: op.timestamp,
@@ -1867,7 +1875,10 @@ impl<'a> FinishPlan<'a> {
         };
         let gen_keccak_rc = || {
             let mut keccak_rc_trace = keccak_rc::generate_keccak_rc_trace();
-            keccak_rc::update_multiplicities(&mut keccak_rc_trace, keccak_ops.len());
+            keccak_rc::update_multiplicities(
+                &mut keccak_rc_trace,
+                rnd_ops.as_ref().map_or(keccak_ops.len(), BlockVec::len),
+            );
             packed_if(pack, keccak_rc_trace)
         };
         // The plan's page configs: none without an image ([`FinishPlan::new`]).
@@ -2784,6 +2795,7 @@ impl<'a> FinishPlan<'a> {
             mul_ops,
             dvrm_ops,
             keccak_ops,
+            rnd_ops,
             eq_ops,
             bytewise_ops,
             cpu32_ops,
@@ -2824,7 +2836,8 @@ impl<'a> FinishPlan<'a> {
         if keccak_w_split() {
             build_stamps::mark("p5 KECCAK_W split by rows");
         }
-        let byte_checks = padding_byte_checks(shift_ops.len(), keccak_ops.len(), max_rows, &skip);
+        let rnd_len = rnd_ops.as_ref().map_or(keccak_ops.len(), BlockVec::len);
+        let byte_checks = padding_byte_checks(shift_ops.len(), rnd_len, max_rows, &skip);
         let p4_mode = P4Mode::of(&skip);
         // BITWISE's lookups from LT's, BRANCH's and BYTEWISE's tables as each
         // is built, the other sources counted beside the rest's builds.
@@ -2963,7 +2976,7 @@ impl<'a> FinishPlan<'a> {
                 }),
             });
         }
-        let num_keccak = shared.keccak_ops.len();
+        let num_keccak = rnd_len;
         units.push(Unit::Build {
             family: family("KECCAK_RC"),
             rows: keccak_rc::NUM_ROWS,
@@ -3043,10 +3056,11 @@ impl<'a> FinishPlan<'a> {
                 },
             )?);
         }
-        units.extend(keccak_rnd_units(&keccak_ops, &skip, pack, form)?);
+        let rnd_arc = rnd_ops.map_or_else(|| Arc::clone(&keccak_ops), Arc::new);
+        units.extend(keccak_rnd_units(&rnd_arc, &skip, pack, form)?);
         // Tables held as their records are never dropped: nothing to keep.
         if let Some(regen) = regen.as_mut().filter(|_| !(skip.card_fill && pack)) {
-            regen.keccak_ops = Some(Arc::clone(&keccak_ops));
+            regen.keccak_ops = Some(Arc::clone(&rnd_arc));
         }
         drop(keccak_ops);
         let ecdas_ops = Arc::clone(&shared.ecdas_ops);
@@ -4839,4 +4853,20 @@ fn register_trace(
             .get(&register::register_base_address(reg as u8))
             .map(|state| state.timestamp)
     })
+}
+
+/// KECCAK_RND's ops when they differ from KECCAK's (the pair's handover,
+/// [`crate::rnd_handover`]): a worker's capped, its surplus sent on; the
+/// coordinator's with the worker's surplus after its own.
+fn rnd_list(ops: &BlockVec<KeccakOperation>, rows: usize) -> Option<BlockVec<KeccakOperation>> {
+    if let Some(cap) = crate::rnd_handover::worker_cap_ops(rows) {
+        let whole = ops.whole();
+        let keep = cap.min(whole.len());
+        crate::rnd_handover::send_surplus(&whole[keep..]);
+        return (keep < whole.len()).then(|| BlockVec::from_vec(whole[..keep].to_vec()));
+    }
+    let extra = crate::rnd_handover::coordinator_extra()?;
+    let mut all = ops.to_vec();
+    all.extend(extra);
+    Some(BlockVec::from_vec(all))
 }

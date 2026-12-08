@@ -3227,6 +3227,19 @@ fn serve_attempt(
             })
         });
         let _close = CloseOnDrop(std::slice::from_ref(socket));
+        // The KECCAK_RND handover's surplus, written as the finish sends it.
+        let (surplus_tx, surplus_rx) = mpsc::channel::<Vec<u8>>();
+        crate::rnd_handover::set_worker(Some(surplus_tx));
+        scope.spawn(move || {
+            for bytes in surplus_rx {
+                let written =
+                    socket.write_frame(commit_deadline, Kind::RndSurplus, attempt, &bytes);
+                clock.mark_with(
+                    "rnd-surplus-sent",
+                    format_args!(" bytes={} ok={}", bytes.len(), written.is_ok()),
+                );
+            }
+        });
         let (watchdog, deadlines) = mpsc::channel();
         scope.spawn(|| watch_deadline(socket, &cancelled, deadlines, "commit", commit_deadline));
         let (atx, assign) = mpsc::sync_channel(1);
@@ -3312,8 +3325,9 @@ fn serve_attempt(
                 early,
             )
         };
-        with_settings(Some(settings), run)
-            .and_then(|()| {
+        let ran = with_settings(Some(settings), run);
+        crate::rnd_handover::set_worker(None);
+        ran.and_then(|()| {
                 if cancelled.load(Ordering::Relaxed) {
                     return Err(fail("worker attempt cancelled"));
                 }
@@ -3658,6 +3672,7 @@ fn prove_ranges_with(
     let start = Instant::now();
     let clock = coordinator.clock;
     set_up_card();
+    crate::rnd_handover::set_coordinator(true);
     let id = coordinator.workers();
     // `windows auto`: the coordinator's range starts at the cut, which the
     // count pass places while its prefix runs ([`range::LateCut`]).
@@ -3767,7 +3782,7 @@ fn prove_ranges_with(
                         // gives the range's end.
                         let mut early = None;
                         let mut next = |reader: &mut Reader<'_>, want: Kind| loop {
-                            let mut kinds = vec![want];
+                            let mut kinds = vec![want, Kind::RndSurplus];
                             if early.is_none() {
                                 kinds.extend_from_slice(COUNT_KINDS);
                             }
@@ -3776,6 +3791,14 @@ fn prove_ranges_with(
                                 .map_err(fail)?;
                             if kind == want {
                                 return Ok::<_, Error>(bytes);
+                            }
+                            if kind == Kind::RndSurplus {
+                                clock.mark_with(
+                                    format_args!("rnd-surplus-received-W{id}"),
+                                    format_args!(" bytes={}", bytes.len()),
+                                );
+                                crate::rnd_handover::deposit(&bytes).map_err(fail)?;
+                                continue;
                             }
                             clock.mark(format_args!("range-counts-received-W{id}"));
                             early = Some((kind, bytes));
@@ -3794,13 +3817,21 @@ fn prove_ranges_with(
                         drop(meta_tx);
                         let (kind, bytes) = match early {
                             Some(early) => early,
-                            None => {
+                            None => loop {
                                 let (_, kind, bytes) = reader
-                                    .receive(deadline, Some(attempt), COUNT_KINDS)
+                                    .receive(
+                                        deadline,
+                                        Some(attempt),
+                                        &[Kind::RangeCounts, Kind::CompactRangeCounts, Kind::RndSurplus],
+                                    )
                                     .map_err(fail)?;
+                                if kind == Kind::RndSurplus {
+                                    crate::rnd_handover::deposit(&bytes).map_err(fail)?;
+                                    continue;
+                                }
                                 clock.mark(format_args!("range-counts-received-W{id}"));
-                                (kind, bytes)
-                            }
+                                break (kind, bytes);
+                            },
                         };
                         let counts = range_counts(kind, &bytes, end)?;
                         Ok((end, counts))

@@ -3353,6 +3353,8 @@ fn chunk_jobs(
     if e.keccak_rnd_rows > 0 {
         let rows = e.keccak_rnd_rows;
         let len: usize = windows.iter().map(|w| list_keccak(w).len()).sum();
+        // A worker's handover cap ([`crate::rnd_handover`]).
+        let len = crate::rnd_handover::worker_cap_ops(rows).map_or(len, |cap| len.min(cap));
         while (e.keccak_rnd + 1) * rows <= len * 24 {
             let index = e.keccak_rnd;
             let (first, end) = super::keccak_rnd_op_range(index, rows, len);
@@ -4660,10 +4662,13 @@ fn tail_jobs(
     if e.keccak_rnd_rows > 0 {
         let rows = e.keccak_rnd_rows;
         let keccak = &kept.rest.keccak_ops;
-        while (e.keccak_rnd + 1) * rows <= keccak.len() * 24 {
+        // A worker's handover cap ([`crate::rnd_handover`]).
+        let len = crate::rnd_handover::worker_cap_ops(rows)
+            .map_or(keccak.len(), |cap| keccak.len().min(cap));
+        while (e.keccak_rnd + 1) * rows <= len * 24 {
             let index = e.keccak_rnd;
             let t = Instant::now();
-            let (first, end) = super::keccak_rnd_op_range(index, rows, keccak.len());
+            let (first, end) = super::keccak_rnd_op_range(index, rows, len);
             let ops = keccak.range(first, end).into_owned();
             stamps.note(
                 StreamTable::KeccakRnd,
