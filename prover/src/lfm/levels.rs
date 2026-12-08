@@ -2849,6 +2849,11 @@ pub(super) fn verify_blake3_block_compression_using(
     refuse_a_panic(|| {
         let mut plan = verifier_level_plan_using(elf, &format, statement, CapMux::Packed, key)?;
         stamp_plan(lap.take());
+        // The process never returns freed pages on its own (the prover's
+        // allocator posture). Hand back what the plan freed before level 1's
+        // workers grow, so the two do not add up in the peak.
+        let _ = crate::alloc_purge::purge_now();
+        lap.stamp("purge after the plan");
         let verdict = verify_levels_with_points(
             &plan,
             compression.stop(),
