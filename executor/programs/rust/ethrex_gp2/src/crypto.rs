@@ -12,9 +12,23 @@
 use ethrex_crypto::Crypto as Provider;
 use gp2_crypto::bls_encoding::{pack, unpack};
 use gp2_crypto::{Address, B256, Crypto, MODEXP_MAX_LEN};
-use lambda_vm_ethrex_crypto::LambdaVmEcsmCrypto;
+use lambda_vm_ethrex_crypto::pairing_advice::{Advice, Operation};
+use lambda_vm_ethrex_crypto::{
+    LambdaVmEcsmCrypto, bls12_381_pairing_check_with_witness, bn254_pairing_check_with_witness,
+    verify_kzg_proof_with_witness,
+};
 
-pub struct LambdaCrypto;
+pub struct LambdaCrypto<'a> {
+    advice: Advice<'a>,
+}
+
+impl<'a> LambdaCrypto<'a> {
+    pub fn new(records: &'a [u8]) -> Self {
+        Self {
+            advice: Advice::new(records),
+        }
+    }
+}
 
 const P: LambdaVmEcsmCrypto = LambdaVmEcsmCrypto;
 
@@ -43,7 +57,7 @@ fn g2(padded: &[u8; 256]) -> Option<([u8; 48], [u8; 48], [u8; 48], [u8; 48])> {
     Some((a, b, c, d))
 }
 
-impl Crypto for LambdaCrypto {
+impl Crypto for LambdaCrypto<'_> {
     fn keccak256(&self, data: &[u8]) -> B256 {
         B256(P.keccak256(data))
     }
@@ -131,6 +145,7 @@ impl Crypto for LambdaCrypto {
     }
 
     fn bn254_pairing_check(&self, pairs: &[u8]) -> Option<bool> {
+        let witness = self.advice.next(Operation::Bn254);
         if !pairs.len().is_multiple_of(gp2_crypto::BN254_PAIR_LEN) {
             return None;
         }
@@ -138,7 +153,7 @@ impl Crypto for LambdaCrypto {
             .chunks_exact(gp2_crypto::BN254_PAIR_LEN)
             .map(|pair| pair.split_at(64))
             .collect();
-        P.bn254_pairing_check(&pairs).ok()
+        bn254_pairing_check_with_witness(&pairs, witness.as_ref()).ok()
     }
 
     fn blake2f(&self, rounds: u32, h: &mut [u64; 8], m: &[u64; 16], t: &[u64; 2], last: bool) {
@@ -152,7 +167,8 @@ impl Crypto for LambdaCrypto {
         y: &[u8; 32],
         proof: &[u8; 48],
     ) -> bool {
-        P.verify_kzg_proof(z, y, commitment, proof).is_ok()
+        let witness = self.advice.next(Operation::Kzg);
+        verify_kzg_proof_with_witness(commitment, z, y, proof, witness.as_ref()).is_ok()
     }
 
     fn bls12_g1_add(&self, p1: &[u8; 128], p2: &[u8; 128]) -> Option<[u8; 128]> {
@@ -206,6 +222,7 @@ impl Crypto for LambdaCrypto {
     }
 
     fn bls12_pairing_check(&self, pairs: &[u8]) -> Option<bool> {
+        let witness = self.advice.next(Operation::Bls);
         if pairs.is_empty() || !pairs.len().is_multiple_of(gp2_crypto::BLS12_PAIR_LEN) {
             return None;
         }
@@ -218,7 +235,7 @@ impl Crypto for LambdaCrypto {
                 ))
             })
             .collect::<Option<Vec<_>>>()?;
-        P.bls12_381_pairing_check(&pairs).ok()
+        bls12_381_pairing_check_with_witness(&pairs, witness.as_ref()).ok()
     }
 
     fn bls12_map_fp_to_g1(&self, fp: &[u8; 64]) -> Option<[u8; 128]> {

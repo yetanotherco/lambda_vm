@@ -8,7 +8,7 @@ pub(super) const MODULUS: [u64; 4] = [
     0xb85045b68181585d,
     0x30644e72e131a029,
 ];
-pub(super) const X: u64 = 4965661367192848881;
+pub(crate) const X: u64 = 4965661367192848881;
 pub(super) const SIX_X_SQUARED: [u8; 16] = [
     111, 77, 130, 72, 238, 184, 89, 251, 248, 62, 150, 130, 232, 124, 253, 70,
 ];

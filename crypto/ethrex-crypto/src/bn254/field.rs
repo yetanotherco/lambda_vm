@@ -116,7 +116,7 @@ impl Fp2 {
         Self(self.0, self.1.neg())
     }
     #[cfg(not(target_arch = "riscv64"))]
-    fn to_ark(self) -> ark_bn254::Fq2 {
+    pub(super) fn to_ark(self) -> ark_bn254::Fq2 {
         ark_bn254::Fq2::new(self.0.to_ark(), self.1.to_ark())
     }
     #[cfg(not(target_arch = "riscv64"))]

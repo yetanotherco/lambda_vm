@@ -46,11 +46,11 @@ use ethrex_crypto::{Crypto, CryptoError};
 #[cfg(any(target_arch = "riscv64", test))]
 mod arith;
 mod bls;
-#[cfg(any(target_arch = "riscv64", test))]
+#[cfg(any(target_arch = "riscv64", test, feature = "pairing-witness-host"))]
 mod bls_fast;
-#[cfg(any(target_arch = "riscv64", test))]
+#[cfg(any(target_arch = "riscv64", test, feature = "pairing-witness-host"))]
 mod bn254;
-#[cfg(any(target_arch = "riscv64", test))]
+#[cfg(any(target_arch = "riscv64", test, feature = "pairing-witness-host"))]
 mod curve;
 mod ecrecover;
 mod keccak256;
@@ -60,8 +60,16 @@ mod secp256r1;
 #[cfg(target_arch = "riscv64")]
 mod sha256;
 // The guest's KZG check on the VM's field calls; the host builds it for tests.
-#[cfg(any(target_arch = "riscv64", test))]
+#[cfg(any(target_arch = "riscv64", test, feature = "pairing-witness-host"))]
 mod kzg_fast;
+
+#[cfg(any(target_arch = "riscv64", test, feature = "pairing-witness-host"))]
+pub mod pairing_advice;
+#[cfg(all(
+    not(target_arch = "riscv64"),
+    any(test, feature = "pairing-witness-host")
+))]
+pub mod pairing_witness_host;
 
 use bls::{G1Bytes, G2Bytes};
 
@@ -72,7 +80,7 @@ mod keccak_cache;
 /// entry on the same decoded input, including the error kind and reason.
 macro_rules! bls_call {
     ($op:ident, $($arg:expr),+) => {{
-        #[cfg(any(target_arch = "riscv64", test))]
+        #[cfg(any(target_arch = "riscv64", test, feature = "pairing-witness-host"))]
         {
             let result = bls_fast::$op($($arg),+);
             #[cfg(test)]
@@ -82,7 +90,7 @@ macro_rules! bls_call {
             );
             result
         }
-        #[cfg(not(any(target_arch = "riscv64", test)))]
+        #[cfg(not(any(target_arch = "riscv64", test, feature = "pairing-witness-host")))]
         {
             bls::$op($($arg),+)
         }
@@ -104,19 +112,19 @@ impl Crypto for LambdaVmEcsmCrypto {
         Ok(self.keccak256(&pk_bytes))
     }
 
-    #[cfg(any(target_arch = "riscv64", test))]
+    #[cfg(any(target_arch = "riscv64", test, feature = "pairing-witness-host"))]
     fn bn254_g1_add(&self, a: &[u8], b: &[u8]) -> Result<[u8; 64], CryptoError> {
         bn254::add(a, b)
     }
 
-    #[cfg(any(target_arch = "riscv64", test))]
+    #[cfg(any(target_arch = "riscv64", test, feature = "pairing-witness-host"))]
     fn bn254_g1_mul(&self, point: &[u8], scalar: &[u8]) -> Result<[u8; 64], CryptoError> {
         bn254::mul(point, scalar)
     }
 
-    #[cfg(any(target_arch = "riscv64", test))]
+    #[cfg(any(target_arch = "riscv64", test, feature = "pairing-witness-host"))]
     fn bn254_pairing_check(&self, pairs: &[(&[u8], &[u8])]) -> Result<bool, CryptoError> {
-        bn254::pairing(pairs)
+        bn254_pairing_check_with_witness(pairs, None)
     }
 
     /// KZG point evaluation (`0x0a`): [`kzg::verify_kzg_proof`].
@@ -152,7 +160,22 @@ impl Crypto for LambdaVmEcsmCrypto {
 
     /// PAIRING_CHECK (`0x0f`).
     fn bls12_381_pairing_check(&self, pairs: &[(G1Bytes, G2Bytes)]) -> Result<bool, CryptoError> {
-        bls_call!(pairing_check, pairs)
+        #[cfg(any(target_arch = "riscv64", test, feature = "pairing-witness-host"))]
+        {
+            let result = bls12_381_pairing_check_with_witness(pairs, None);
+            #[cfg(test)]
+            assert_eq!(
+                result.as_ref().map_err(ToString::to_string),
+                bls::pairing_check(pairs)
+                    .as_ref()
+                    .map_err(ToString::to_string)
+            );
+            result
+        }
+        #[cfg(not(any(target_arch = "riscv64", test, feature = "pairing-witness-host")))]
+        {
+            bls::pairing_check(pairs)
+        }
     }
 
     /// MAP_FP_TO_G1 (`0x10`).
@@ -237,6 +260,43 @@ impl Crypto for LambdaVmEcsmCrypto {
     fn sha256(&self, input: &[u8]) -> [u8; 32] {
         sha256::sha256(input)
     }
+}
+
+#[cfg(any(target_arch = "riscv64", test, feature = "pairing-witness-host"))]
+/// Check a BN254 pairing product with optional residue advice.
+pub fn bn254_pairing_check_with_witness(
+    pairs: &[(&[u8], &[u8])],
+    witness: Option<&pairing_advice::Witness>,
+) -> Result<bool, CryptoError> {
+    bn254::pairing(pairs, witness.and_then(pairing_advice::Witness::bn254))
+}
+
+#[cfg(any(target_arch = "riscv64", test, feature = "pairing-witness-host"))]
+/// Check a BLS12-381 pairing product with optional residue advice.
+pub fn bls12_381_pairing_check_with_witness(
+    pairs: &[(G1Bytes, G2Bytes)],
+    witness: Option<&pairing_advice::Witness>,
+) -> Result<bool, CryptoError> {
+    bls_fast::pairing_check(pairs, witness.and_then(pairing_advice::Witness::bls))
+}
+
+#[cfg(any(target_arch = "riscv64", test, feature = "pairing-witness-host"))]
+/// Verify a KZG opening with optional residue advice.
+pub fn verify_kzg_proof_with_witness(
+    commitment: &[u8; 48],
+    z: &[u8; 32],
+    y: &[u8; 32],
+    proof: &[u8; 48],
+    witness: Option<&pairing_advice::Witness>,
+) -> Result<(), CryptoError> {
+    kzg_fast::verify_kzg_proof(
+        commitment,
+        z,
+        y,
+        proof,
+        witness.and_then(pairing_advice::Witness::kzg),
+    )
+    .unwrap_or_else(|| kzg::verify_in_software(commitment, z, y, proof))
 }
 
 #[cfg(test)]

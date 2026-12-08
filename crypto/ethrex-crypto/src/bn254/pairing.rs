@@ -2,7 +2,7 @@
 //! The Miller square and final exponentiation are shared across the product.
 use super::constants::{ATE_DIGITS, HALF, TWIST_B};
 use super::field::{Fp, Fp2};
-use super::tower::Fp12;
+use super::tower::{Fp12, Witness};
 use super::Affine;
 use crate::curve::Field;
 
@@ -41,10 +41,27 @@ impl Pair {
     }
 }
 
-pub(super) fn check(pairs: &mut [Pair]) -> bool {
-    let mut f = Fp12::ONE;
+pub(super) fn check(pairs: &mut [Pair], witness: Option<&Witness>) -> bool {
+    if let Some(witness) = witness {
+        if witness.accepts(&miller(pairs, Some(&witness.root))) {
+            return true;
+        }
+        for pair in &mut *pairs {
+            pair.r = Homogeneous {
+                x: pair.q.x,
+                y: pair.q.y,
+                z: Fp2::ONE,
+            };
+        }
+    }
+    miller(pairs, None).is_pairing_one()
+}
+
+pub(super) fn miller(pairs: &mut [Pair], root: Option<&Fp12>) -> Fp12 {
+    let mut f = root.copied().unwrap_or(Fp12::ONE);
+    let inverse = root.map(Fp12::inverse);
     for (i, &digit) in ATE_DIGITS.iter().enumerate() {
-        if i != 0 {
+        if i != 0 || root.is_some() {
             f = f.square();
         }
         for pair in &mut *pairs {
@@ -57,6 +74,14 @@ pub(super) fn check(pairs: &mut [Pair]) -> bool {
                 f = pair.evaluate(&f, line);
             }
         }
+        let factor = match digit {
+            1 => root,
+            -1 => inverse.as_ref(),
+            _ => None,
+        };
+        if let Some(factor) = factor {
+            f = f.mul(factor);
+        }
     }
     for pair in pairs {
         let q1 = pair.q.psi();
@@ -67,5 +92,5 @@ pub(super) fn check(pairs: &mut [Pair]) -> bool {
         let line = pair.r.add_line(&q2);
         f = pair.evaluate(&f, line);
     }
-    f.final_exponent() == Fp12::ONE
+    f
 }

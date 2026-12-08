@@ -93,7 +93,7 @@ fn fast(
     proof: &[u8; 48],
 ) -> (Result<(), CryptoError>, [u64; 2]) {
     model::CALLS.with(|c| c.set([0, 0]));
-    let answer = verify_kzg_proof(commitment, z, y, proof).expect("inside one window");
+    let answer = verify_kzg_proof(commitment, z, y, proof, None).expect("inside one window");
     (answer, model::CALLS.with(|c| c.get()))
 }
 
@@ -314,7 +314,11 @@ fn decompress_cyclotomic_every_branch() {
     let m: Fp12 = [f0, f1, f2, f3, f4, f5].map(limbs2);
     let mm = fq12(&m);
     // In the cyclotomic subgroup: m^(p⁴ − p² + 1) = 1.
-    assert_eq!(mm.frobenius_map(4) * mm, mm.frobenius_map(2), "m is cyclotomic");
+    assert_eq!(
+        mm.frobenius_map(4) * mm,
+        mm.frobenius_map(2),
+        "m is cyclotomic"
+    );
     assert!(!f4.is_zero() && mm != Fq12::one());
     let one = limbs12(Fq12::one());
     for (what, want) in [("f1 = 0, f4 ≠ 0", m), ("the element 1", one)] {
@@ -468,7 +472,9 @@ fn the_pairing_value_is_arkworks() {
             fp2,
             fp2.wrapping_add(10),
             t,
+            None,
         );
+        conj12(f);
         let bufs = [buf(2), buf(3), buf(4), buf(5), buf(6), buf(7), buf(8)];
         let value = final_exponentiation(f, bufs, fp2.wrapping_add(12));
         let value = fq12(&unsafe { *(value as *const Fp12) });
@@ -710,4 +716,16 @@ fn a_window_is_two_to_the_32() {
     assert!(within_one_window(u64::MAX - 95, 96));
     assert!(!within_one_window(u64::MAX - 94, 96));
     assert!(!within_one_window(0, (1 << 32) + 1));
+}
+
+#[test]
+fn residue_requires_a_nonzero_sextic_and_zero_has_no_final_inverse() {
+    let mut work = Work::new();
+    assert!(!is_nonzero_sextic(&work.fp12[0]));
+    work.fp12[0][1] = K.one;
+    work.fp12[0][0] = K.one;
+    assert!(!is_nonzero_sextic(&work.fp12[0]));
+    work.fp12[0][1] = K.zero;
+    assert!(is_nonzero_sextic(&work.fp12[0]));
+    assert!(!finish_miller(&mut work, 1, 0));
 }

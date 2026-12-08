@@ -14,19 +14,34 @@
 //! must be below the modulus `p`. Points must be on the curve; the MSMs and the
 //! pairing also require the order-`r` subgroup, the additions do not.
 
-#[cfg(any(not(target_arch = "riscv64"), test))]
+#[cfg(any(
+    all(not(target_arch = "riscv64"), not(feature = "pairing-witness-host")),
+    test
+))]
 use ark_bls12_381::{g1, g2, Fr};
 use ark_bls12_381::{Bls12_381, Fq, Fq2, G1Affine, G2Affine};
-#[cfg(any(not(target_arch = "riscv64"), test))]
+#[cfg(any(
+    all(not(target_arch = "riscv64"), not(feature = "pairing-witness-host")),
+    test
+))]
 use ark_ec::hashing::curve_maps::wb::WBMap;
-#[cfg(any(not(target_arch = "riscv64"), test))]
+#[cfg(any(
+    all(not(target_arch = "riscv64"), not(feature = "pairing-witness-host")),
+    test
+))]
 use ark_ec::hashing::map_to_curve_hasher::MapToCurve;
 use ark_ec::pairing::Pairing;
 use ark_ec::short_weierstrass::{Affine, SWCurveConfig};
 use ark_ec::AffineRepr;
-#[cfg(any(not(target_arch = "riscv64"), test))]
+#[cfg(any(
+    all(not(target_arch = "riscv64"), not(feature = "pairing-witness-host")),
+    test
+))]
 use ark_ec::{short_weierstrass::Projective, CurveGroup, VariableBaseMSM};
-#[cfg(any(not(target_arch = "riscv64"), test))]
+#[cfg(any(
+    all(not(target_arch = "riscv64"), not(feature = "pairing-witness-host")),
+    test
+))]
 use ark_ff::BigInteger;
 use ark_ff::{BigInt, One, PrimeField, Zero};
 use ethrex_crypto::CryptoError;
@@ -41,7 +56,10 @@ pub(crate) type G2Bytes = ([u8; 48], [u8; 48], [u8; 48], [u8; 48]);
 // ── the seven operations ─────────────────────────────────────────────────────
 
 /// G1ADD (`0x0b`): `a + b` for two points on the curve (no subgroup check).
-#[cfg(any(not(target_arch = "riscv64"), test))]
+#[cfg(any(
+    all(not(target_arch = "riscv64"), not(feature = "pairing-witness-host")),
+    test
+))]
 pub(crate) fn g1_add(a: G1Bytes, b: G1Bytes) -> Result<[u8; 96], CryptoError> {
     let a = g1_on_curve(&a)?;
     let b = g1_on_curve(&b)?;
@@ -49,7 +67,10 @@ pub(crate) fn g1_add(a: G1Bytes, b: G1Bytes) -> Result<[u8; 96], CryptoError> {
 }
 
 /// G2ADD (`0x0d`): `a + b` for two points on the curve (no subgroup check).
-#[cfg(any(not(target_arch = "riscv64"), test))]
+#[cfg(any(
+    all(not(target_arch = "riscv64"), not(feature = "pairing-witness-host")),
+    test
+))]
 pub(crate) fn g2_add(a: G2Bytes, b: G2Bytes) -> Result<[u8; 192], CryptoError> {
     let a = g2_on_curve(&a)?;
     let b = g2_on_curve(&b)?;
@@ -60,14 +81,20 @@ pub(crate) fn g2_add(a: G2Bytes, b: G2Bytes) -> Result<[u8; 192], CryptoError> {
 /// subgroup, whatever its scalar; a scalar is any 256-bit integer, taken mod `r`
 /// (exact, the point having order `r`). Terms that add nothing (the point at
 /// infinity, a scalar that is a multiple of `r`) are left out of the sum.
-#[cfg(any(not(target_arch = "riscv64"), test))]
+#[cfg(any(
+    all(not(target_arch = "riscv64"), not(feature = "pairing-witness-host")),
+    test
+))]
 pub(crate) fn g1_msm(pairs: &[(G1Bytes, [u8; 32])]) -> Result<[u8; 96], CryptoError> {
     let (points, scalars) = msm_terms(pairs, g1_in_subgroup)?;
     Ok(encode_g1(&msm::<g1::Config>(&points, &scalars)))
 }
 
 /// G2MSM (`0x0e`): as [`g1_msm`], in G2.
-#[cfg(any(not(target_arch = "riscv64"), test))]
+#[cfg(any(
+    all(not(target_arch = "riscv64"), not(feature = "pairing-witness-host")),
+    test
+))]
 pub(crate) fn g2_msm(pairs: &[(G2Bytes, [u8; 32])]) -> Result<[u8; 192], CryptoError> {
     let (points, scalars) = msm_terms(pairs, g2_in_subgroup)?;
     Ok(encode_g2(&msm::<g2::Config>(&points, &scalars)))
@@ -97,7 +124,10 @@ pub(crate) fn pairing_check(pairs: &[(G1Bytes, G2Bytes)]) -> Result<bool, Crypto
 
 /// MAP_FP_TO_G1 (`0x10`): RFC 9380's map of a field element to G1 (simplified SWU on
 /// the 11-isogenous curve, the isogeny, then clearing the cofactor by `h_eff`).
-#[cfg(any(not(target_arch = "riscv64"), test))]
+#[cfg(any(
+    all(not(target_arch = "riscv64"), not(feature = "pairing-witness-host")),
+    test
+))]
 pub(crate) fn map_fp_to_g1(u: &[u8; 48]) -> Result<[u8; 96], CryptoError> {
     let u = read_fp(u)?;
     let point = WBMap::<g1::Config>::map_to_curve(u)
@@ -107,7 +137,10 @@ pub(crate) fn map_fp_to_g1(u: &[u8; 48]) -> Result<[u8; 96], CryptoError> {
 
 /// MAP_FP2_TO_G2 (`0x11`): RFC 9380's map of an Fp2 element to G2 (simplified SWU on
 /// the 3-isogenous curve, the isogeny, then clearing the cofactor by `h_eff`).
-#[cfg(any(not(target_arch = "riscv64"), test))]
+#[cfg(any(
+    all(not(target_arch = "riscv64"), not(feature = "pairing-witness-host")),
+    test
+))]
 pub(crate) fn map_fp2_to_g2(u: ([u8; 48], [u8; 48])) -> Result<[u8; 192], CryptoError> {
     let u = Fq2::new(read_fp(&u.0)?, read_fp(&u.1)?);
     let point = WBMap::<g2::Config>::map_to_curve(u)
@@ -181,7 +214,10 @@ fn in_subgroup<P: SWCurveConfig>(
 /// curve, in the subgroup) whatever its scalar, then left out when it is the point
 /// at infinity or its scalar is `0 mod r`.
 #[allow(clippy::type_complexity)]
-#[cfg(any(not(target_arch = "riscv64"), test))]
+#[cfg(any(
+    all(not(target_arch = "riscv64"), not(feature = "pairing-witness-host")),
+    test
+))]
 fn msm_terms<B, P: SWCurveConfig<ScalarField = Fr>>(
     pairs: &[(B, [u8; 32])],
     decode: impl Fn(&B) -> Result<Affine<P>, CryptoError>,
@@ -201,7 +237,10 @@ fn msm_terms<B, P: SWCurveConfig<ScalarField = Fr>>(
 
 /// `Σ sᵢ·Pᵢ` over points of the subgroup: one product alone, else arkworks'
 /// windowed MSM.
-#[cfg(any(not(target_arch = "riscv64"), test))]
+#[cfg(any(
+    all(not(target_arch = "riscv64"), not(feature = "pairing-witness-host")),
+    test
+))]
 fn msm<P: SWCurveConfig<ScalarField = Fr>>(points: &[Affine<P>], scalars: &[Fr]) -> Affine<P> {
     match points {
         [] => Affine::identity(),
@@ -217,7 +256,10 @@ fn msm<P: SWCurveConfig<ScalarField = Fr>>(points: &[Affine<P>], scalars: &[Fr])
 /// reach the G1 kernel are in the shared fixture. The G2 kernel point is not rational
 /// over Fp2. For each isogeny, both denominators are powers of the same polynomial
 /// and vanish together. Away from those roots the image is on the curve.
-#[cfg(any(not(target_arch = "riscv64"), test))]
+#[cfg(any(
+    all(not(target_arch = "riscv64"), not(feature = "pairing-witness-host")),
+    test
+))]
 pub(crate) fn kernel_to_identity<P: SWCurveConfig>(
     point: Affine<P>,
 ) -> Result<Affine<P>, CryptoError> {
@@ -231,7 +273,10 @@ pub(crate) fn kernel_to_identity<P: SWCurveConfig>(
 }
 
 /// A field element's 48 bytes big-endian.
-#[cfg(any(not(target_arch = "riscv64"), test))]
+#[cfg(any(
+    all(not(target_arch = "riscv64"), not(feature = "pairing-witness-host")),
+    test
+))]
 fn fp_bytes(x: &Fq) -> [u8; 48] {
     let mut out = [0u8; 48];
     out.copy_from_slice(&x.into_bigint().to_bytes_be());
@@ -239,7 +284,10 @@ fn fp_bytes(x: &Fq) -> [u8; 48] {
 }
 
 /// A G1 point as `x ‖ y`, all zeros for the point at infinity.
-#[cfg(any(not(target_arch = "riscv64"), test))]
+#[cfg(any(
+    all(not(target_arch = "riscv64"), not(feature = "pairing-witness-host")),
+    test
+))]
 pub(crate) fn encode_g1(point: &G1Affine) -> [u8; 96] {
     let mut out = [0u8; 96];
     if let Some((x, y)) = point.xy() {
@@ -250,7 +298,10 @@ pub(crate) fn encode_g1(point: &G1Affine) -> [u8; 96] {
 }
 
 /// A G2 point as `x.c0 ‖ x.c1 ‖ y.c0 ‖ y.c1`, all zeros for the point at infinity.
-#[cfg(any(not(target_arch = "riscv64"), test))]
+#[cfg(any(
+    all(not(target_arch = "riscv64"), not(feature = "pairing-witness-host")),
+    test
+))]
 pub(crate) fn encode_g2(point: &G2Affine) -> [u8; 192] {
     let mut out = [0u8; 192];
     if let Some((x, y)) = point.xy() {

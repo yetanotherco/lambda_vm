@@ -14,7 +14,13 @@
 //! The input is then validated natively with GP2's host crypto, and the tool
 //! prints the 43-byte `StatelessValidationResult` and the stage it stopped at.
 //!
+//! The successful pairing calls in the native replay supply optional LPR1
+//! advice. An existing legacy input can be enriched without the cache.
+//!
 //! Usage: gp2-input <cache.json> <output_path>
+//!        gp2-input --enrich <legacy_input> <output_path>
+
+mod pairing;
 
 use std::sync::Arc;
 
@@ -183,8 +189,15 @@ fn build(cache: Cache) -> Result<Input, Box<dyn std::error::Error>> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
+    if let [_, flag, in_path, out_path] = args.as_slice() {
+        if flag == "--enrich" {
+            return replay_and_write(std::fs::read(in_path)?, out_path);
+        }
+    }
     let [_, cache_path, out_path] = args.as_slice() else {
-        eprintln!("usage: gp2-input <cache.json> <output_path>");
+        eprintln!(
+            "usage: gp2-input <cache.json> <output_path> | --enrich <legacy_input> <output_path>"
+        );
         std::process::exit(2);
     };
     let cache: Cache =
@@ -199,13 +212,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let input = build(cache)?;
     let mut bytes = gp2_stateless::BPO2_SCHEMA_ID.to_be_bytes().to_vec();
     bytes.extend_from_slice(&input.body());
-    std::fs::write(out_path, &bytes)?;
-
-    let (result, stage) = gp2_stateless::run_with_stage(&bytes, &gp2_crypto::HostCrypto);
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
     println!(
-        "wrote {out_path} ({} bytes): block {} with {} transactions, {} state nodes, {} codes, {} headers, requests {}/{}/{}",
-        bytes.len(),
+        "block {} with {} transactions, {} state nodes, {} codes, {} headers, requests {}/{}/{}",
         input.payload.block_number,
         input.payload.transactions.len(),
         input.state.len(),
@@ -216,17 +225,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         input.requests.consolidations.len(),
     );
     println!(
-        "native result {} valid={} stage={stage:?}",
-        hex(&result),
-        result[32]
-    );
-    println!(
         "block hash {} state root {}",
         hex(&input.payload.block_hash),
         hex(&input.payload.state_root)
     );
+    replay_and_write(bytes, out_path)
+}
+
+fn replay_and_write(bytes: Vec<u8>, out_path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if !bytes.starts_with(&gp2_stateless::BPO2_SCHEMA_ID.to_be_bytes()) {
+        return Err("expected legacy 0x1401 input".into());
+    }
+    let replay = pairing::Replay::default();
+    let (result, stage) = gp2_stateless::run_with_stage(&bytes, &replay);
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    println!(
+        "native result {} valid={} stage={stage:?}",
+        hex(&result),
+        result[32]
+    );
     if result[32] != 1 {
         return Err("the input does not validate natively".into());
     }
+    let (records, invocations) = replay.finish();
+    let bytes = lambda_vm_ethrex_crypto::pairing_advice::enrich_input(bytes, &records);
+    let emitted = if bytes.starts_with(b"LPR1") {
+        records.len()
+    } else {
+        0
+    };
+    std::fs::write(out_path, &bytes)?;
+    println!(
+        "wrote {out_path} ({} bytes) with {emitted} pairing records from {invocations} calls",
+        bytes.len()
+    );
     Ok(())
 }
