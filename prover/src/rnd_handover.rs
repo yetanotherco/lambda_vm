@@ -155,13 +155,14 @@ pub(crate) fn coordinator_append(
     if !COORDINATOR.load(Relaxed) {
         return None;
     }
+    // EXTRA before SEQUENCE, as the finish takes them.
+    let extra = EXTRA.lock().unwrap();
     let mut seq = SEQUENCE.lock().unwrap();
     if own_len > seq.1 {
         let own = own_from(seq.1);
         seq.0.extend(own);
         seq.1 = own_len;
     }
-    let extra = EXTRA.lock().unwrap();
     if extra.0.len() > seq.2 {
         let from = seq.2;
         seq.0.extend_from_slice(&extra.0[from..]);
