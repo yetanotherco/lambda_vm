@@ -415,47 +415,57 @@ fn main() {
         println!("layout n_stack {} polys {}", l.n_stack(), l.num_polys());
     }
 
-    let t = Instant::now();
-    let tables: Vec<CommittedTable<'_, Fp, Ext>> = airs
-        .iter()
-        .zip(&shapes)
-        .map(|(air, s)| {
-            let rows = 1usize << s.log_rows;
-            CommittedTable::new(
-                air.constraint_program(),
-                air.constraints_meta(),
-                air.bus_interactions(),
-                s.width,
-                s.log_rows,
-                Uniforms::default(),
-                move |_| vec![FE::zero(); rows],
-            )
-            .expect("a table")
-        })
-        .collect();
-    let committed = BlockCommitted::commit::<multilinear::whir_hash::WhirSponge>(
-        tables,
-        &sizes,
-        &cfg,
-        TreeDrop::uniform(1),
-        Narrowing::Wide,
-        false,
-    )
-    .expect("phase A");
-    println!("PROVE commit {:.2} s", t.elapsed().as_secs_f64());
-    let t = Instant::now();
-    let mut transcript = sponge();
-    let proved = multilinear_block::block_prove_on_forks::<Fp, Ext, _>(
-        committed,
-        &cfg,
-        &mut transcript,
-        &[],
-        &[],
-        &|g| g,
-        &ArgueDeviation::default(),
-    )
-    .expect("prove");
-    println!("PROVE argue+open {:.2} s", t.elapsed().as_secs_f64());
+    let prove_reps: usize = std::env::var("FW_PROVE_REPS")
+        .ok()
+        .map_or(1, |v| v.parse().unwrap());
+    let mut last = None;
+    for rep in 0..prove_reps {
+        let t_all = Instant::now();
+        let t = Instant::now();
+        let tables: Vec<CommittedTable<'_, Fp, Ext>> = airs
+            .iter()
+            .zip(&shapes)
+            .map(|(air, s)| {
+                let rows = 1usize << s.log_rows;
+                CommittedTable::new(
+                    air.constraint_program(),
+                    air.constraints_meta(),
+                    air.bus_interactions(),
+                    s.width,
+                    s.log_rows,
+                    Uniforms::default(),
+                    move |_| vec![FE::zero(); rows],
+                )
+                .expect("a table")
+            })
+            .collect();
+        let committed = BlockCommitted::commit::<multilinear::whir_hash::WhirSponge>(
+            tables,
+            &sizes,
+            &cfg,
+            TreeDrop::uniform(1),
+            Narrowing::Wide,
+            false,
+        )
+        .expect("phase A");
+        println!("PROVE commit {:.3} s", t.elapsed().as_secs_f64());
+        let t = Instant::now();
+        let mut transcript = sponge();
+        let proved = multilinear_block::block_prove_on_forks::<Fp, Ext, _>(
+            committed,
+            &cfg,
+            &mut transcript,
+            &[],
+            &[],
+            &|g| g,
+            &ArgueDeviation::default(),
+        )
+        .expect("prove");
+        println!("PROVE argue+open {:.3} s", t.elapsed().as_secs_f64());
+        println!("PROVE rep {rep} total {:.3} s", t_all.elapsed().as_secs_f64());
+        last = Some(proved);
+    }
+    let proved = last.unwrap();
     let bytes = bincode::serialize(&(&proved.0, &proved.1, &proved.2, &proved.4)).unwrap();
     if let Ok(path) = std::env::var("FW_SAVE") {
         std::fs::write(&path, &bytes).unwrap();
