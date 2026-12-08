@@ -73,7 +73,7 @@ pub const WORDS: &[(&str, &str)] = &[
     ("LAMBDA_VM_CLUSTER_TEST_FAULT", "test only: a named cluster fault to inject"),
     ("LAMBDA_VM_CLUSTER_TEST_LOGS", "test only: print the cluster children's logs"),
     ("LAMBDA_VM_CLUSTER_WINDOWS", "test only: the cluster's range cuts in windows (`-` for none)"),
-    ("LAMBDA_VM_COMPRESSION", "the published proof's compression level (the CLI's --compression)"),
+    ("LAMBDA_VM_COMPRESSION", "the published proof's compression level (the CLI's --compression, default 4)"),
     ("LAMBDA_VM_DETERMINISTIC_GRIND", "switch: the grind returns the smallest valid nonce, for byte-identical proofs"),
     ("LAMBDA_VM_ENCODE_MOBIUS_IN_NTT", "switch: fold the Mobius step into the NTT (default on)"),
     ("LAMBDA_VM_EXEC_AOT", "switch: translate the fast engine's stream ahead of time (Linux x86-64)"),

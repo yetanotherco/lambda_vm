@@ -125,7 +125,7 @@ pub fn worker_with_inputs(
 /// [--compression N]`: this process coordinates `topology` and publishes
 /// each run's file at `output`, checks it, and replaces a refused file with a
 /// checked local proof (the module's description). Without `--compression`
-/// the profile is `LAMBDA_VM_COMPRESSION`'s, else the default.
+/// the profile is `LAMBDA_VM_COMPRESSION`'s, else `ProofCompression::DEFAULT` (4).
 pub fn prove(
     topology: &Path,
     elf: &Path,

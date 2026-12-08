@@ -322,7 +322,7 @@ enum Commands {
         pipeline: String,
 
         /// Proof compression profile. The flag overrides LAMBDA_VM_COMPRESSION.
-        /// The default is 1. Added times are relative to level 1.
+        /// The default is 4. Added times are relative to level 1.
         #[arg(long, value_parser = compression_parser())]
         compression: Option<ProofCompression>,
 
