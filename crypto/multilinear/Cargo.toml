@@ -37,3 +37,8 @@ cuda = ["crypto/cuda", "dep:math-cuda"]
 diagnostics = ["crypto/diagnostics"]
 test-faults = ["math-cuda?/test-faults", "diagnostics"]
 test-cuda-faults = ["cuda", "test-faults"]
+
+# PoC C (final-wrap opening floor), diagnostic only.
+[[example]]
+name = "fw_floor"
+required-features = ["parallel"]

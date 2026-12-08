@@ -171,9 +171,35 @@ where
     F: IsField,
     T: IsTranscript<F>,
 {
-    (0..num_queries)
+    let positions: Vec<usize> = (0..num_queries)
         .map(|_| transcript.sample_u64(bound as u64) as usize)
-        .collect()
+        .collect();
+    poc_query_log::record(bound, &positions);
+    positions
+}
+
+/// PoC C only (final-wrap opening floor): records every drawn position set
+/// while enabled, so a diagnostic can count the deduplicated Merkle frontier.
+pub mod poc_query_log {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    static LOG: Mutex<Vec<(usize, Vec<usize>)>> = Mutex::new(Vec::new());
+
+    pub fn enable(on: bool) {
+        ENABLED.store(on, Ordering::SeqCst);
+    }
+
+    pub(crate) fn record(bound: usize, positions: &[usize]) {
+        if ENABLED.load(Ordering::Relaxed) {
+            LOG.lock().unwrap().push((bound, positions.to_vec()));
+        }
+    }
+
+    pub fn take() -> Vec<(usize, Vec<usize>)> {
+        std::mem::take(&mut *LOG.lock().unwrap())
+    }
 }
 
 /// Produces the openings of a grouped round 0 that is the chain's last round:
