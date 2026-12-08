@@ -55,6 +55,24 @@ impl Crypto for LambdaCrypto {
         }
     }
 
+    /// A witness entry's hash, by the VM's call straight into the entry's key (GP2's index
+    /// passes the key's place): no digest returned by value and copied there, and no short-input
+    /// cache, which an entry hashed once never hits.
+    fn keccak256_entry<'o>(
+        &self,
+        data: &[u8],
+        out: &'o mut core::mem::MaybeUninit<B256>,
+    ) -> &'o mut B256 {
+        use lambda_vm_syscalls::syscalls;
+        let out = out.write(B256([0; 32]));
+        if !data.is_empty() && syscalls::keccak256_fits(data, &out.0) {
+            syscalls::keccak256(data, &mut out.0);
+        } else {
+            *out = self.keccak256(data);
+        }
+        out
+    }
+
     fn sha256(&self, data: &[u8]) -> B256 {
         B256(P.sha256(data))
     }
