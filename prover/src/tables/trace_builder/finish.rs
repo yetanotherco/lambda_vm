@@ -43,6 +43,11 @@ pub(crate) struct RestHeader {
     /// without them), in their AIR order ([`StreamSkip::pages_first`]): the
     /// order the layout admits.
     pub(crate) pages_first: bool,
+    /// Dense tables' offsets among the page tables, and DECODE's padded height.
+    #[cfg(feature = "parallel")]
+    pub(crate) dense_page_tables: Vec<usize>,
+    #[cfg(feature = "parallel")]
+    pub(crate) decode_rows: usize,
     /// The word memory format's tables, family by family (none under any other
     /// format), counted apart from [`crate::TableCounts`], which a proof
     /// archives as it always has.
@@ -1246,8 +1251,14 @@ impl<'a> FinishPlan<'a> {
         ));
         // The page tables the plan builds: refused here if the rule refuses
         // the pages.
-        super::super::page_w::page_tables(&page_configs, skip.page_run_log2)
+        let page_tables = super::super::page_w::page_tables(&page_configs, skip.page_run_log2)
             .map_err(Error::Prover)?;
+        #[cfg(feature = "parallel")]
+        let dense_page_tables = crate::genesis::dense_page_tables(&page_configs, &page_tables);
+        #[cfg(not(feature = "parallel"))]
+        drop(page_tables);
+        #[cfg(feature = "parallel")]
+        let decode_rows = decode_trace.num_rows();
 
         // Every table the plan builds, counted without building one.
         let tails = skip.tails;
@@ -1482,6 +1493,10 @@ impl<'a> FinishPlan<'a> {
                 bitwise_from_tables: false,
                 keccak_rnd_first: false,
                 pages_first: false,
+                #[cfg(feature = "parallel")]
+                dense_page_tables,
+                #[cfg(feature = "parallel")]
+                decode_rows,
                 word_counts,
                 call_counts,
                 page_run_log2: skip.page_run_log2,
@@ -2052,6 +2067,7 @@ impl<'a> FinishPlan<'a> {
             word_counts,
             call_counts,
             page_run_log2: _,
+            ..
         } = header;
         // The call tables: the SHA-256 calls' four kinds, each cut at its
         // rows, then the arithmetic calls' three, then the field calls' two.
@@ -4064,6 +4080,8 @@ impl<'a> FinishPlan<'a> {
         let last = (slide && self.header.bitwise_last).then_some(0);
         let keccak_rnd_first = slide && self.header.keccak_rnd_first;
         let pages_first = slide && self.header.pages_first;
+        #[cfg(feature = "parallel")]
+        let dense_page_tables = self.header.dense_page_tables.clone();
         let late_first = slide && self.skip.late_first;
         let ecdas_form = self.skip.ecdas_form;
         let (units, regen, side) = match self.units_keeping(keep, bitwise_slot) {
@@ -4080,9 +4098,21 @@ impl<'a> FinishPlan<'a> {
                 if keccak_rnd_first {
                     first.extend(positions_of(units, family("KECCAK_RND")));
                 }
-                if pages_first {
-                    first.extend(positions_of(units, family("PAGE")));
+                #[cfg(feature = "parallel")]
+                if slide {
+                    let pages = positions_of(units, family("PAGE"));
+                    let decode = positions_of(units, family("DECODE"))[0];
+                    prepared_handout(
+                        &mut first,
+                        &pages,
+                        &dense_page_tables,
+                        decode,
+                        pages_first,
+                        last.is_some(),
+                    );
                 }
+                #[cfg(not(feature = "parallel"))]
+                let _ = pages_first;
                 first
             }
             _ => Vec::new(),
@@ -4715,6 +4745,30 @@ pub(crate) fn hand_on_order_first(
     order.extend((0..total).filter(|&p| early.get(p) == Some(&false) && Some(p) != last));
     order.extend(last);
     order
+}
+
+/// Append the prepared run to the hand-off priority, followed by the remaining pages
+/// when pages-first is on. With it off, keep BITWISE in front of DECODE unless it goes last.
+#[cfg(feature = "parallel")]
+pub(crate) fn prepared_handout(
+    first: &mut Vec<usize>,
+    pages: &[usize],
+    dense: &[usize],
+    decode: usize,
+    pages_first: bool,
+    bitwise_last: bool,
+) -> std::ops::Range<usize> {
+    if !pages_first && !bitwise_last {
+        first.push(0); // BITWISE precedes DECODE in AIR order.
+    }
+    let start = first.len();
+    first.extend(dense.iter().map(|&i| pages[i]));
+    first.push(decode);
+    let prepared = start..first.len();
+    if pages_first {
+        first.extend(pages.iter().copied());
+    }
+    prepared
 }
 
 /// The positions of `units` of `family` ([`FAMILIES`]), ascending.
