@@ -12,11 +12,21 @@ pub(crate) fn block_statement_calls(
     elf_bytes: &[u8],
     config: &multilinear::whir_chain::ChainConfig,
 ) -> Result<Vec<Vec<u8>>, String> {
+    block_statement_calls_with_digest(statement, tag, &statement::elf_digest(elf_bytes), config)
+}
+
+/// The same calls when the verifier already has the ELF's digest.
+pub(crate) fn block_statement_calls_with_digest(
+    statement: BlockStatement<'_>,
+    tag: &[u8],
+    elf_digest: &[u8; 32],
+    config: &multilinear::whir_chain::ChainConfig,
+) -> Result<Vec<Vec<u8>>, String> {
     let mut calls = StatementCalls::default();
-    absorb_block(
+    absorb_block_with_digest(
         &mut calls,
         tag,
-        elf_bytes,
+        elf_digest,
         statement.public_output,
         statement.table_counts,
         &fused_statement_words(statement.word_memory, statement.call_tables),

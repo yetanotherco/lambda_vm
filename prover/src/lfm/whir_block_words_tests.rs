@@ -2154,47 +2154,180 @@ pub(crate) fn default_level_1_fixture_statement() -> (&'static [u8], OwnedBlockS
     (elf, mix_statement(elf, &opts, &format, &mix, 2, 1))
 }
 
-/// ★ The process's kept prepared roots (`whir_block::KeptRoots`) are taken
-/// only for a stack identical in everything its commitment reads. With
-/// keeping on: the first derivation gets the roots a fresh commit gets.
-/// After admission, a second derivation takes them. A kept root made stale
-/// is taken, but changing a value under the same digest forces a fresh commit.
+/// A resident verifier derives the same roots as a fresh host commitment,
+/// across several table mixes and with real ELF pages in the opening.
 #[test]
 fn kept_prepared_roots_are_taken_only_for_the_same_stack() {
-    use super::{KEEP_ROOTS_FOR_TEST, KEPT_STACKS_FOR_TEST, KeptEdit, kept_roots_for_test};
-    let roots = |plan: &super::WhirBlockPlan| -> Vec<Vec<super::Commitment>> {
-        plan.prepared.iter().map(|p| p.roots.clone()).collect()
+    use super::{KEEP_ROOTS_FOR_TEST, KEPT_STACKS_FOR_TEST, kept_roots_for_test};
+    use crate::block_whir::{
+        DENSE_PAGES_FORCED, commit_groups_on_host, group_stacks, prepared_tables,
     };
-    let fresh = roots(&default_level_1_fixture_plan());
-    assert!(
-        !fresh.is_empty() && fresh.len() <= KEPT_STACKS_FOR_TEST,
-        "{} prepared stacks",
-        fresh.len()
-    );
+    use crate::tables::page_w::OFFSET_COLUMNS_BUILT;
+
+    let format = BlockFormat::DEFAULT;
+    let (elf, _) = default_level_1_fixture_statement();
+    DENSE_PAGES_FORCED.with(|c| c.set(true));
     KEEP_ROOTS_FOR_TEST.with(|c| c.set(true));
-    let kept_before = kept_roots_for_test(None);
-    assert_eq!(kept_before, 0, "no other test keeps roots");
-    let mut first = default_level_1_fixture_plan();
-    assert_eq!(roots(&first), fresh, "kept on, the first derivation");
-    assert_eq!(kept_roots_for_test(None), 0, "derived roots stay pending");
-    first.keep_verified_roots();
-    let kept = kept_roots_for_test(None);
-    assert_eq!(kept, fresh.len(), "each stack kept once");
-    assert_eq!(
-        roots(&default_level_1_fixture_plan()),
-        fresh,
-        "the second takes them"
-    );
-    assert_eq!(kept_roots_for_test(None), kept, "a hit keeps nothing new");
-    let stale = [7u8; 32];
-    kept_roots_for_test(Some(KeptEdit::StaleRoot(stale)));
-    let taken = roots(&default_level_1_fixture_plan());
-    assert_eq!(taken[0][0], stale, "a hit is the kept root");
-    assert_ne!(taken, fresh);
-    kept_roots_for_test(Some(KeptEdit::MoveValue));
-    let missed = roots(&default_level_1_fixture_plan());
+    assert_eq!(kept_roots_for_test(), 0);
+    for build in [
+        default_level_1_fixture_plan,
+        small_words_default_plan,
+        several_groups_default_plan,
+    ] {
+        let kept_before = kept_roots_for_test();
+        let mut first = build();
+        assert_eq!(
+            kept_roots_for_test(),
+            kept_before,
+            "derived roots stay pending"
+        );
+        let columns = prepared_tables(&first.frame.airs, &first.frame.page_configs, &format)
+            .expect("the prepared columns");
+        assert!(
+            columns
+                .iter()
+                .any(|(table, _)| first.frame.airs.air_refs()[*table].name() != "DECODE"),
+            "the fixture has dense prepared pages"
+        );
+        let groups: Vec<Vec<u32>> = first
+            .groups
+            .iter()
+            .map(|group| group.iter().map(|&table| table as u32).collect())
+            .collect();
+        let stacks = group_stacks(columns, &groups).expect("the prepared stacks");
+        let fresh = commit_groups_on_host(stacks, &first.frame.config).expect("fresh roots");
+        assert!(!fresh.is_empty() && fresh.len() <= KEPT_STACKS_FOR_TEST);
+        let roots = |plan: &WhirBlockPlan| -> Vec<_> {
+            plan.prepared
+                .iter()
+                .map(|p| (p.group, p.roots.clone()))
+                .collect()
+        };
+        let fresh: Vec<_> = fresh.into_iter().map(|p| (p.group, p.roots)).collect();
+        assert_eq!(roots(&first), fresh);
+        first.keep_verified_roots();
+        assert!(kept_roots_for_test() >= fresh.len());
+        let offsets = OFFSET_COLUMNS_BUILT.with(std::cell::Cell::get);
+        let warm = build();
+        assert_eq!(
+            OFFSET_COLUMNS_BUILT.with(std::cell::Cell::get),
+            offsets,
+            "a hit builds no prepared page columns"
+        );
+        assert_eq!(roots(&warm), fresh);
+        assert_eq!(
+            warm.recent_roots.len(),
+            fresh.len(),
+            "all roots were reused"
+        );
+        assert!(warm.pending_roots.lru.is_empty());
+        assert!(super::with_kept_roots(|cache| cache
+            .entries
+            .lock()
+            .unwrap()
+            .lru
+            .iter()
+            .all(|entry| entry.elf.as_ref() == elf)));
+    }
     KEEP_ROOTS_FOR_TEST.with(|c| c.set(false));
-    assert_eq!(missed, fresh, "a digest collision is committed afresh");
+    DENSE_PAGES_FORCED.with(|c| c.set(false));
+}
+
+#[test]
+fn kept_prepared_roots_miss_on_each_changed_input() {
+    use std::borrow::Cow;
+    use std::sync::Arc;
+
+    use super::{KeptRoots, KeptRootsCache, StackInputs};
+    use crate::block_whir::TableInput;
+
+    let cache = KeptRootsCache::new(super::KEPT_BYTES);
+    let elf: Arc<[u8]> = Arc::from(&b"program"[..]);
+    let config = BlockFormat::DEFAULT.chain_config(&[]);
+    let prefix = crate::tables::page_w::NUM_PREPROCESSED_COLS;
+    let page = PageConfig::with_data(BASE, vec![0, 3, 5]);
+    let page_input = |config| TableInput::Page {
+        config: Cow::Owned(config),
+        prefix,
+    };
+    let tables = vec![
+        TableInput::Decode {
+            prefix: crate::tables::decode::NUM_PRECOMPUTED_COLS,
+        },
+        page_input(page.clone()),
+        page_input(PageConfig::with_data(
+            BASE + crate::tables::page::DEFAULT_PAGE_SIZE as u64,
+            vec![6, 7],
+        )),
+    ];
+    let tag = crate::block_whir::block_format_tag(&BlockFormat::DEFAULT);
+    let exact = StackInputs {
+        tag: Cow::Borrowed(&tag),
+        config,
+        tables: tables.clone(),
+    };
+    let entry = Arc::new(KeptRoots {
+        elf: elf.clone(),
+        bytes: exact.bytes(&elf),
+        inputs: exact.into_owned(),
+        roots: vec![[7; 32]],
+    });
+    assert_eq!(entry.bytes, elf.len() + 5, "the ELF and both pages' bytes");
+    cache.keep(&entry);
+    let fresh_input = || StackInputs {
+        tag: Cow::Borrowed(&tag),
+        config,
+        tables: tables.clone(),
+    };
+    let elf_copy = elf.to_vec();
+    assert!(Arc::ptr_eq(
+        &cache
+            .find(&elf_copy, &fresh_input())
+            .expect("equal bytes in another copy"),
+        &entry,
+    ));
+    let misses = |name, change: fn(&mut StackInputs<'_>)| {
+        let mut input = fresh_input();
+        change(&mut input);
+        assert!(
+            cache.find(&elf, &input).is_none(),
+            "changed {name} must miss"
+        );
+    };
+    misses("one page byte", |input| {
+        let TableInput::Page { config, .. } = &mut input.tables[1] else {
+            unreachable!()
+        };
+        config.to_mut().init_values.as_mut().unwrap()[0] ^= 1;
+    });
+    misses("one page base", |input| {
+        let TableInput::Page { config, .. } = &mut input.tables[1] else {
+            unreachable!()
+        };
+        config.to_mut().page_base -= crate::tables::page::DEFAULT_PAGE_SIZE as u64;
+    });
+    misses("page set", |input| {
+        input.tables.pop();
+    });
+    misses("group's table order", |input| input.tables.swap(1, 2));
+    misses("format tag", |input| input.tag.to_mut()[0] ^= 1);
+    misses("chain config", |input| input.config.num_queries += 1);
+    misses("prefix", |input| {
+        let TableInput::Decode { prefix } = &mut input.tables[0] else {
+            unreachable!()
+        };
+        *prefix -= 1;
+    });
+    misses("private page flag", |input| {
+        let TableInput::Page { config, .. } = &mut input.tables[1] else {
+            unreachable!()
+        };
+        config.to_mut().is_private_input = true;
+    });
+    assert!(
+        cache.find(b"prograM", &fresh_input()).is_none(),
+        "changed ELF byte must miss"
+    );
 }
 
 #[test]
@@ -2225,45 +2358,32 @@ fn kept_prepared_roots_ignore_an_invalid_proof() {
     .expect_err("the verifier refuses the empty point set after deriving the plan");
     KEEP_ROOTS_FOR_TEST.with(|c| c.set(false));
     assert!(refused.contains("point"), "{refused}");
-    assert_eq!(
-        kept_roots_for_test(None),
-        0,
-        "refusal leaves the cache empty"
-    );
+    assert_eq!(kept_roots_for_test(), 0, "refusal leaves the cache empty");
 }
 
-fn kept_entry(value: u64, len: usize) -> std::sync::Arc<super::KeptRoots> {
-    let config = super::ChainConfig {
-        log_blowup: 2,
-        log_folding: 1,
-        num_queries: 1,
-        grind: Default::default(),
-        format: Default::default(),
+fn kept_entry(value: u8, len: usize) -> std::sync::Arc<super::KeptRoots> {
+    let inputs = super::StackInputs {
+        tag: std::borrow::Cow::Borrowed(b"tag"),
+        config: BlockFormat::DEFAULT.chain_config(&[]),
+        tables: vec![crate::block_whir::TableInput::Decode { prefix: 5 }],
     };
-    let column = super::Mle::new(vec![FE::from(value); len]).expect("a test column");
-    let bytes = std::mem::size_of_val(column.evals());
-    let shapes = vec![(1, column.num_vars())];
-    let columns = vec![column];
+    let elf = std::sync::Arc::from(vec![value; len]);
     std::sync::Arc::new(super::KeptRoots {
-        digest: super::stack_digest(&config, &shapes, &columns),
-        config,
-        shapes,
-        columns,
-        roots: vec![[value as u8; 32]],
-        bytes,
+        bytes: inputs.bytes(&elf),
+        inputs,
+        elf,
+        roots: vec![[value; 32]],
     })
 }
 
 #[test]
 fn kept_prepared_roots_refresh_a_hot_entry_during_churn() {
-    let cache = super::KeptRootsCache::new(2 * size_of::<u64>());
+    let cache = super::KeptRootsCache::new(2);
     let hot = kept_entry(1, 1);
     let first_cold = kept_entry(2, 1);
     cache.keep(&hot);
     cache.keep(&first_cold);
-    let find = |entry: &super::KeptRoots| {
-        cache.find(entry.digest, &entry.config, &entry.shapes, &entry.columns)
-    };
+    let find = |entry: &super::KeptRoots| cache.find(&entry.elf, &entry.inputs);
     for value in 3..10 {
         let hit = find(&hot).expect("the hot entry survived");
         cache.refresh(&hit);
@@ -2275,20 +2395,17 @@ fn kept_prepared_roots_refresh_a_hot_entry_during_churn() {
 
 #[test]
 fn kept_prepared_roots_skip_an_oversized_stack_before_eviction() {
-    let cache = super::KeptRootsCache::new(size_of::<u64>());
+    let cache = super::KeptRootsCache::new(1);
     let resident = kept_entry(1, 1);
     let oversized = kept_entry(2, 2);
     cache.keep(&resident);
     cache.keep(&oversized);
-    // A second cold miss may offer an already admitted digest.
+    // A second cold miss can offer an already admitted stack.
     cache.keep(&kept_entry(1, 1));
     let kept = cache.entries.lock().expect("the kept roots");
     assert_eq!(kept.bytes, resident.bytes);
-    assert_eq!(kept.lru, [resident.digest]);
-    assert!(std::sync::Arc::ptr_eq(
-        &kept.by_digest[&resident.digest],
-        &resident
-    ));
+    assert_eq!(kept.lru.len(), 1);
+    assert!(std::sync::Arc::ptr_eq(&kept.lru[0], &resident));
 }
 
 /// `verify --time`'s census of level 1: the emitter marks its front and

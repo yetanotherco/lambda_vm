@@ -141,7 +141,7 @@ pub fn generate_decode_trace(
     // Pad to next power of 2, minimum 2
     // +1 for the CPU padding entry
     let num_entries = entries.len() + 1;
-    let num_rows = num_entries.next_power_of_two().max(2);
+    let num_rows = decode_rows(entries.len());
     let mut trace = TraceTable::new_main(
         crate::tables::types::zeroed_fe_vec(num_rows * cols::NUM_COLUMNS),
         cols::NUM_COLUMNS,
@@ -469,24 +469,49 @@ pub fn instructions_from_elf(elf: &Elf) -> Result<Instructions, InstructionError
     Ok(map)
 }
 
+/// Include the CPU padding row, then pad to a power of two.
+fn decode_rows(instructions: usize) -> usize {
+    (instructions + 1).next_power_of_two().max(2)
+}
+
 /// A program's instructions ([`instructions_from_elf`]) and DECODE's
 /// precomputed columns from them, built the first time they are asked for
 /// and then handed out as copies ([`Self::columns`]).
-pub struct Decoded {
+pub(crate) struct Decoded {
+    elf: std::sync::Arc<[u8]>,
+    elf_digest: std::sync::OnceLock<[u8; 32]>,
     instructions: Instructions,
     columns: std::sync::OnceLock<Vec<Vec<FE>>>,
 }
 
 impl Decoded {
-    pub fn new(instructions: Instructions) -> Self {
+    fn new(elf: &[u8], instructions: Instructions) -> Self {
         Self {
+            elf: elf.into(),
+            elf_digest: std::sync::OnceLock::new(),
             instructions,
             columns: std::sync::OnceLock::new(),
         }
     }
 
+    pub(crate) fn elf(&self) -> &std::sync::Arc<[u8]> {
+        &self.elf
+    }
+
+    /// The transcript digest of the same ELF whose bytes key the cache.
+    pub(crate) fn elf_digest(&self) -> &[u8; 32] {
+        self.elf_digest
+            .get_or_init(|| crate::statement::elf_digest(&self.elf))
+    }
+
+    /// The height of the ELF-derived columns. The verifier's instruction map
+    /// already excludes traps, so its length is the number of instruction rows.
+    pub(crate) fn num_vars(&self) -> usize {
+        decode_rows(self.instructions.len()).ilog2() as usize
+    }
+
     /// DECODE's precomputed columns ([`preprocessed_columns`]), built once.
-    pub fn columns(&self) -> Vec<Vec<FE>> {
+    pub(crate) fn columns(&self) -> Vec<Vec<FE>> {
         self.columns
             .get_or_init(|| preprocessed_columns(&self.instructions))
             .clone()
@@ -499,7 +524,6 @@ impl Decoded {
 /// alone; the format is in the key so that a format which changed DECODE
 /// could not share them.
 struct KeptDecode {
-    elf: Vec<u8>,
     format: Vec<u8>,
     decoded: std::sync::Arc<Decoded>,
 }
@@ -514,25 +538,26 @@ static KEPT_DECODE: std::sync::Mutex<Vec<KeptDecode>> = std::sync::Mutex::new(Ve
 /// so the process keeps the last few programs' ([`KeptDecode`]) and takes a
 /// kept one only for the same ELF bytes under the same format tag. A word
 /// that does not decode is an error, as [`instructions_from_elf`]'s.
-pub fn decoded_for_verifier(
+pub(crate) fn decoded_for_verifier(
     elf: &[u8],
     program: &Elf,
     format: &[u8],
 ) -> Result<std::sync::Arc<Decoded>, InstructionError> {
     if !keep_decode() {
-        return Ok(std::sync::Arc::new(Decoded::new(instructions_from_elf(
-            program,
-        )?)));
+        return Ok(std::sync::Arc::new(Decoded::new(
+            elf,
+            instructions_from_elf(program)?,
+        )));
     }
     let find = |kept: &[KeptDecode]| {
         kept.iter()
-            .find(|k| k.format == format && k.elf == elf)
+            .find(|k| k.format == format && k.decoded.elf.as_ref() == elf)
             .map(|k| std::sync::Arc::clone(&k.decoded))
     };
     if let Some(decoded) = KEPT_DECODE.lock().ok().and_then(|kept| find(&kept)) {
         return Ok(decoded);
     }
-    let decoded = std::sync::Arc::new(Decoded::new(instructions_from_elf(program)?));
+    let decoded = std::sync::Arc::new(Decoded::new(elf, instructions_from_elf(program)?));
     if let Ok(mut kept) = KEPT_DECODE.lock() {
         // Another thread may have kept the same program meanwhile.
         if let Some(theirs) = find(&kept) {
@@ -542,7 +567,6 @@ pub fn decoded_for_verifier(
             kept.remove(0);
         }
         kept.push(KeptDecode {
-            elf: elf.to_vec(),
             format: format.to_vec(),
             decoded: std::sync::Arc::clone(&decoded),
         });
@@ -633,6 +657,8 @@ mod kept_tests {
         KEEP_DECODE_FOR_TEST.with(|c| c.set(true));
         let first = decoded_for_verifier(a, &pa, b"tag one").expect("decodes");
         assert_eq!(first.columns(), fa, "the kept columns are a fresh build's");
+        assert_eq!(1 << first.num_vars(), fa[0].len());
+        assert_eq!(*first.elf_digest(), crate::statement::elf_digest(a));
         let copy = a.to_vec();
         let again = decoded_for_verifier(&copy, &pa, b"tag one").expect("decodes");
         assert!(
