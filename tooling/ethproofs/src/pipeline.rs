@@ -1,4 +1,4 @@
-//! One block, start to end: queued, witness, input, proving, proof, cycles,
+//! One block, start to end: queued, proving, witness, input, proof, cycles,
 //! local verification, proved. The prover runs as the `cli` binary, so the
 //! proof and its time are those of the binary we benchmark.
 
@@ -14,6 +14,12 @@ use serde_json::Value;
 use crate::client::{PostOutcome, Sink, printable};
 use crate::parse;
 use crate::payload::{BlockRef, Proved, Stage, verifier_id};
+
+const WITNESS_TOOL_TIMEOUT: Duration = Duration::from_secs(180);
+const EXECUTE_VERIFY_TIMEOUT: Duration = Duration::from_secs(120);
+// Mainnet's canonical hash from KNOWN_CHAINS in executor/src/ethrex_output.rs.
+const MAINNET_CONFIG_HASH: &str =
+    "0xde8054a5fce1e2450db9591cf7e54c07a77200849e014bc211d67def16f26586";
 
 /// The executables this client drives.
 #[derive(Clone, Debug)]
@@ -78,14 +84,19 @@ struct Ran {
 
 /// Runs `program args`, writes its stdout and stderr to `log`, and refuses a
 /// non-zero exit.
-fn run(program: &Path, args: &[&std::ffi::OsStr], log: &Path) -> Result<Ran, String> {
-    run_command(Command::new(program).args(args), log, None, None)
+fn run(
+    program: &Path,
+    args: &[&std::ffi::OsStr],
+    log: &Path,
+    timeout: Duration,
+) -> Result<Ran, String> {
+    run_command(Command::new(program).args(args), log, timeout, None)
 }
 
 fn run_command(
     command: &mut Command,
     log: &Path,
-    timeout: Option<Duration>,
+    timeout: Duration,
     redact: Option<&str>,
 ) -> Result<Ran, String> {
     let program = Path::new(command.get_program()).display().to_string();
@@ -93,27 +104,32 @@ fn run_command(
     let output_file = || tempfile::tempfile().map_err(|e| format!("cannot open tool log: {e}"));
     let (mut stdout, mut stderr) = (output_file()?, output_file()?);
     let redirect = |file: &std::fs::File| {
-        file.try_clone().map(Stdio::from).map_err(|e| format!("cannot redirect tool output: {e}"))
+        file.try_clone()
+            .map(Stdio::from)
+            .map_err(|e| format!("cannot redirect tool output: {e}"))
     };
     let start = Instant::now();
     let mut child = command
+        .env_remove("ETHPROOFS_API_KEY")
+        .env_remove("ETHPROOFS_RPC_URL")
+        .env_remove("SLACK_WEBHOOK_URL")
         .stdout(redirect(&stdout)?)
         .stderr(redirect(&stderr)?)
         .spawn()
         .map_err(|e| format!("cannot run {program}: {e}"))?;
-    let status = match timeout {
-        Some(duration) => child.wait_timeout(duration),
-        None => child.wait().map(Some),
-    };
+    let status = child.wait_timeout(timeout);
     if !matches!(status, Ok(Some(_))) {
         // Reap before the follower can admit another GPU job.
         let _ = child.kill();
-        child.wait().map_err(|e| format!("cannot reap {program}: {e}"))?;
+        child
+            .wait()
+            .map_err(|e| format!("cannot reap {program}: {e}"))?;
     }
     let ms = start.elapsed().as_millis() as u64;
     let read = |file: &mut std::fs::File| -> Result<String, String> {
         let mut bytes = Vec::new();
-        file.rewind().and_then(|()| file.read_to_end(&mut bytes))
+        file.rewind()
+            .and_then(|()| file.read_to_end(&mut bytes))
             .map_err(|e| format!("cannot read {program} output: {e}"))?;
         let text = String::from_utf8_lossy(&bytes);
         Ok(match redact {
@@ -127,8 +143,14 @@ fn run_command(
         .map_err(|e| format!("cannot write {}: {e}", log.display()))?;
     match status {
         Ok(Some(status)) if status.success() => Ok(Ran { stdout, ms }),
-        Ok(Some(status)) => Err(format!("{program} failed ({status}); see {}", log.display())),
-        Ok(None) => Err(format!("{program} exceeded the prove timeout; see {}", log.display())),
+        Ok(Some(status)) => Err(format!(
+            "{program} failed ({status}); see {}",
+            log.display()
+        )),
+        Ok(None) => Err(format!(
+            "{program} exceeded its {timeout:?} timeout; see {}",
+            log.display()
+        )),
         Err(e) => Err(format!("cannot wait for {program}: {e}")),
     }
 }
@@ -139,22 +161,23 @@ fn post(
     body: &Value,
     log: &mut dyn Write,
     outcomes: &mut Vec<(Stage, PostOutcome)>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let outcome = sink.post(stage.path(), body)?;
     let _ = writeln!(log, "ETHPROOFS {:?}: {:?}", stage, outcome);
+    let already_proved = outcome == PostOutcome::AlreadyProved;
     outcomes.push((stage, outcome));
-    Ok(())
+    Ok(already_proved)
 }
 
 /// Proves `job`'s block and posts its three stages to `sink`. Nothing is
 /// posted as proved unless the proof was produced, measured and accepted by
-/// `cli verify`.
+/// `cli verify`. Returns `None` if queued or proving reports an existing proof.
 pub fn run_block(
     job: &BlockJob,
     tools: &Tools,
     sink: &mut dyn Sink,
     log: &mut dyn Write,
-) -> Result<BlockReport, String> {
+) -> Result<Option<BlockReport>, String> {
     if !(1..=4).contains(&job.compression) {
         return Err(format!(
             "compression {} is not a profile (1 to 4)",
@@ -164,8 +187,6 @@ pub fn run_block(
     let n = job.block_number;
     std::fs::create_dir_all(&job.work_dir)
         .map_err(|e| format!("cannot create {}: {e}", job.work_dir.display()))?;
-    let elf = std::fs::read(&job.elf)
-        .map_err(|e| format!("cannot read the ELF {}: {e}", job.elf.display()))?;
     let at = |name: String| job.work_dir.join(name);
     let block = BlockRef {
         block_number: n,
@@ -174,11 +195,18 @@ pub fn run_block(
     let block_body = serde_json::to_value(&block).map_err(|e| e.to_string())?;
     let mut outcomes = Vec::new();
 
-    post(sink, Stage::Queued, &block_body, log, &mut outcomes)?;
+    let elf = std::fs::read(&job.elf)
+        .map_err(|e| format!("cannot read the ELF {}: {e}", job.elf.display()))?;
+    for stage in [Stage::Queued, Stage::Proving] {
+        if post(sink, stage, &block_body, log, &mut outcomes)? {
+            let _ = writeln!(log, "Block {n} skipped: already proved");
+            return Ok(None);
+        }
+    }
 
     // The witness (data fetching: outside the proving time).
-    let (cache, network, fetch_ms) = match &job.witness {
-        Witness::Cache(path) => (path.clone(), None, 0),
+    let (cache, fetch_ms) = match &job.witness {
+        Witness::Cache(path) => (path.clone(), 0),
         Witness::Rpc { url, network } => {
             let replay = tools
                 .replay
@@ -189,19 +217,17 @@ pub fn run_block(
                 .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
             let number = n.to_string();
             let ran = run_command(
-                Command::new(replay)
-                    .env_remove("SLACK_WEBHOOK_URL")
-                    .args([
-                        "block".as_ref(),
-                        number.as_ref(),
-                        "--no-zkvm".as_ref(),
-                        "--rpc-url".as_ref(),
-                        url.as_ref(),
-                        "--cache-dir".as_ref(),
-                        dir.as_os_str(),
-                    ] as [&std::ffi::OsStr; 7]),
+                Command::new(replay).args([
+                    "block".as_ref(),
+                    number.as_ref(),
+                    "--no-zkvm".as_ref(),
+                    "--rpc-url".as_ref(),
+                    url.as_ref(),
+                    "--cache-dir".as_ref(),
+                    dir.as_os_str(),
+                ] as [&std::ffi::OsStr; 7]),
                 &at(format!("fetch_{n}.log")),
-                None,
+                WITNESS_TOOL_TIMEOUT,
                 Some(url),
             )?;
             let cache = dir.join(format!("cache_{network}_{n}.json"));
@@ -211,7 +237,7 @@ pub fn run_block(
                     cache.display()
                 ));
             }
-            (cache, Some(network.clone()), ran.ms)
+            (cache, ran.ms)
         }
     };
 
@@ -221,6 +247,7 @@ pub fn run_block(
         &tools.converter,
         &[cache.as_os_str(), input.as_os_str()],
         &at(format!("convert_{n}.log")),
+        WITNESS_TOOL_TIMEOUT,
     )?;
     let converted = parse::converted(&ran.stdout)
         .ok_or("the converter's output names no block; see the convert log")?;
@@ -230,17 +257,13 @@ pub fn run_block(
             converted.blocks, converted.first_block
         ));
     }
-    if let Some(network) = network
-        && converted.network.to_lowercase() != network.to_lowercase()
-    {
+    if !converted.network.eq_ignore_ascii_case("mainnet") {
         return Err(format!(
-            "the witness is from {}, not {network}",
+            "expected a mainnet witness, got {}",
             converted.network
         ));
     }
     let convert_ms = ran.ms;
-
-    post(sink, Stage::Proving, &block_body, log, &mut outcomes)?;
 
     // The proof, timed by the CLI's own clock.
     let proof_path = at(format!("proof_{n}.bin"));
@@ -256,9 +279,10 @@ pub fn run_block(
             "--compression".as_ref(),
             compression.as_ref(),
             "--time".as_ref(),
-        ] as [&std::ffi::OsStr; 9]),
+        ]
+            as [&std::ffi::OsStr; 9]),
         &at(format!("prove_{n}.log")),
-        Some(job.prove_timeout),
+        job.prove_timeout,
         None,
     )?;
     let proving_time_ms = parse::proving_time_ms(&ran.stdout)
@@ -278,6 +302,7 @@ pub fn run_block(
             "--cycles".as_ref(),
         ],
         &at(format!("execute_{n}.log")),
+        EXECUTE_VERIFY_TIMEOUT,
     )?;
     let cycles = parse::cycles(&ran.stdout);
 
@@ -290,9 +315,13 @@ pub fn run_block(
             job.elf.as_os_str(),
             "--compression".as_ref(),
             compression.as_ref(),
+            "--chain-config-hash".as_ref(),
+            MAINNET_CONFIG_HASH.as_ref(),
         ],
         &at(format!("verify_{n}.log")),
-    )?.ms;
+        EXECUTE_VERIFY_TIMEOUT,
+    )?
+    .ms;
 
     let verifier_id = verifier_id(&elf, job.compression);
     let proved = Proved::new(block, proving_time_ms, cycles, &proof, verifier_id.clone())?;
@@ -311,7 +340,7 @@ pub fn run_block(
 
     post(sink, Stage::Proved, &proved_body, log, &mut outcomes)?;
 
-    Ok(BlockReport {
+    Ok(Some(BlockReport {
         block_number: n,
         fetch_ms,
         convert_ms,
@@ -324,5 +353,5 @@ pub fn run_block(
         proof_path,
         proved_body_path,
         outcomes,
-    })
+    }))
 }

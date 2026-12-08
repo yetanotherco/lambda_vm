@@ -191,7 +191,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     if let [_, flag, in_path, out_path] = args.as_slice() {
         if flag == "--enrich" {
-            return replay_and_write(std::fs::read(in_path)?, out_path);
+            return replay_and_write(std::fs::read(in_path)?, out_path, "");
         }
     }
     let [_, cache_path, out_path] = args.as_slice() else {
@@ -209,6 +209,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
+    let network = cache.network.to_string();
     let input = build(cache)?;
     let mut bytes = gp2_stateless::BPO2_SCHEMA_ID.to_be_bytes().to_vec();
     bytes.extend_from_slice(&input.body());
@@ -229,10 +230,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         hex(&input.payload.block_hash),
         hex(&input.payload.state_root)
     );
-    replay_and_write(bytes, out_path)
+    let summary = format!(
+        ": 1 block(s) from {network} starting at #{}, {} transaction(s), {} gas,",
+        input.payload.block_number,
+        input.payload.transactions.len(),
+        input.payload.gas_used,
+    );
+    replay_and_write(bytes, out_path, &summary)
 }
 
-fn replay_and_write(bytes: Vec<u8>, out_path: &str) -> Result<(), Box<dyn std::error::Error>> {
+fn replay_and_write(
+    bytes: Vec<u8>,
+    out_path: &str,
+    summary: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     if !bytes.starts_with(&gp2_stateless::BPO2_SCHEMA_ID.to_be_bytes()) {
         return Err("expected legacy 0x1401 input".into());
     }
@@ -256,7 +267,7 @@ fn replay_and_write(bytes: Vec<u8>, out_path: &str) -> Result<(), Box<dyn std::e
     };
     std::fs::write(out_path, &bytes)?;
     println!(
-        "wrote {out_path} ({} bytes) with {emitted} pairing records from {invocations} calls",
+        "wrote {out_path} ({} bytes){summary} with {emitted} pairing records from {invocations} calls",
         bytes.len()
     );
     Ok(())

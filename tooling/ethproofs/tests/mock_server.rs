@@ -74,9 +74,14 @@ impl Mock {
                     body: serde_json::from_slice(&body).unwrap_or(Value::Null),
                 });
                 let mut stream = stream;
+                let location = if status == 307 {
+                    "Location: /redirect\r\n"
+                } else {
+                    ""
+                };
                 write!(
                     stream,
-                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    "HTTP/1.1 {status} X\r\n{location}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                     reply.len()
                 )
                 .unwrap();
@@ -227,6 +232,16 @@ fn http_reads_409_as_already_proved() {
 }
 
 #[test]
+fn http_refuses_redirects() {
+    let mock = Mock::start(vec![(307, "")]);
+    let error = http(&mock.url)
+        .post("/proofs/queued", &json!({}))
+        .unwrap_err();
+    assert!(error.contains("HTTP 307"), "{error}");
+    assert_eq!(mock.requests().len(), 1);
+}
+
+#[test]
 fn http_gives_up_after_its_attempts() {
     let mock = Mock::start(vec![(503, ""), (503, ""), (503, "")]);
     let mut client = http(&mock.url);
@@ -246,6 +261,14 @@ fn the_key_only_goes_over_https_or_to_this_machine() {
         "http://127.0.0.1.example.invalid/api/v0"
     ));
     assert!(!url_may_carry_key("ftp://127.0.0.1/"));
+    for url in [
+        "https://example.invalid/api/v0?",
+        "https://example.invalid/api/v0#",
+        "https://user:secret@example.invalid/api/v0",
+        "https://@example.invalid/api/v0",
+    ] {
+        assert!(!url_may_carry_key(url));
+    }
     assert!(Http::new("http://example.invalid/api/v0", "k".into()).is_err());
     assert!(Http::new("https://example.invalid/api/v0", " ".into()).is_err());
     let debug = format!(
@@ -286,12 +309,12 @@ fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
 
 /// A converter that writes an input naming `block`, and a `cli` whose
 /// `verify` exits with `verify_exit`.
-fn fake_tools(dir: &Path, block: u64, verify_exit: u8) -> Tools {
+fn fake_tools(dir: &Path, block: u64, network: &str, verify_exit: u8) -> Tools {
     let converter = script(
         dir,
         "converter",
         &format!(
-            "printf input > \"$2\"\necho \"wrote $2 (5 bytes): 1 block(s) from mainnet starting at #{block}, 3 transaction(s), 63000 gas\""
+            "printf input > \"$2\"\necho \"block {block} with 3 transactions\"\necho \"wrote $2 (5 bytes): 1 block(s) from {network} starting at #{block}, 3 transaction(s), 63000 gas, with 0 pairing records from 0 calls\""
         ),
     );
     let cli = script(
@@ -302,7 +325,9 @@ fn fake_tools(dir: &Path, block: u64, verify_exit: u8) -> Tools {
   prove) out=""; while [ $# -gt 0 ]; do [ "$1" = "--output" ] && out="$2"; shift; done
          printf '{proof}' > "$out"; echo "Output: 00"; echo "Proving time: 1.234s (the levels driver's clock)";;
   execute) echo "Cycles: 4242";;
-  verify) exit {verify_exit};;
+  verify) [ "$6" = "--chain-config-hash" ]
+          [ "$7" = "0xde8054a5fce1e2450db9591cf7e54c07a77200849e014bc211d67def16f26586" ]
+          exit {verify_exit};;
   *) exit 64;;
 esac"#,
             proof = String::from_utf8_lossy(PROOF)
@@ -334,7 +359,7 @@ fn job(dir: &Path) -> BlockJob {
 #[test]
 fn a_block_posts_queued_proving_proved_in_order() {
     let dir = tempfile::tempdir().unwrap();
-    let tools = fake_tools(dir.path(), BLOCK, 0);
+    let tools = fake_tools(dir.path(), BLOCK, "mainnet", 0);
     let job = job(dir.path());
     let mock = Mock::start(vec![
         (200, r#"{"proof_id": 5}"#),
@@ -343,7 +368,9 @@ fn a_block_posts_queued_proving_proved_in_order() {
     ]);
     let mut client = http(&mock.url);
     let mut log = Vec::new();
-    let report = run_block(&job, &tools, &mut client, &mut log).unwrap();
+    let report = run_block(&job, &tools, &mut client, &mut log)
+        .unwrap()
+        .unwrap();
     let seen = mock.requests();
     let paths: Vec<_> = seen.iter().map(|r| r.path.as_str()).collect();
     assert_eq!(
@@ -382,9 +409,40 @@ fn a_block_posts_queued_proving_proved_in_order() {
 }
 
 #[test]
+fn an_already_proved_block_does_not_fetch_a_witness() {
+    for (replies, last_path) in [
+        (vec![(409, "")], "/api/v0/proofs/queued"),
+        (vec![(200, "{}"), (409, "")], "/api/v0/proofs/proving"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = fake_tools(dir.path(), BLOCK, "mainnet", 0);
+        let mut job = job(dir.path());
+        // There is no replay binary. Reaching the fetch stage would fail.
+        job.witness = Witness::Rpc {
+            url: "http://127.0.0.1:1".into(),
+            network: "mainnet".into(),
+        };
+        let mock = Mock::start(replies);
+        let mut client = http(&mock.url);
+        let mut log = Vec::new();
+        assert!(
+            run_block(&job, &tools, &mut client, &mut log)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            String::from_utf8(log)
+                .unwrap()
+                .contains("skipped: already proved")
+        );
+        assert_eq!(mock.requests().last().unwrap().path, last_path);
+    }
+}
+
+#[test]
 fn a_refused_proof_is_never_posted_as_proved() {
     let dir = tempfile::tempdir().unwrap();
-    let tools = fake_tools(dir.path(), BLOCK, 1);
+    let tools = fake_tools(dir.path(), BLOCK, "mainnet", 1);
     let job = job(dir.path());
     let mut out = Vec::new();
     let mut sink = DryRun::new(&mut out);
@@ -399,25 +457,40 @@ fn a_refused_proof_is_never_posted_as_proved() {
 #[test]
 fn a_witness_for_another_block_is_refused_before_proving() {
     let dir = tempfile::tempdir().unwrap();
-    let tools = fake_tools(dir.path(), BLOCK + 1, 0);
+    let tools = fake_tools(dir.path(), BLOCK + 1, "mainnet", 0);
     let job = job(dir.path());
     let mut out = Vec::new();
     let mut sink = DryRun::new(&mut out);
     let err = run_block(&job, &tools, &mut sink, &mut Vec::new()).unwrap_err();
     assert!(err.contains("not block"), "{err}");
     let text = String::from_utf8(out).unwrap();
-    assert!(!text.contains("/proofs/proving"), "{text}");
+    assert!(!text.contains("/proofs/proved"), "{text}");
+    assert!(!job.work_dir.join(format!("proof_{BLOCK}.bin")).exists());
+}
+
+#[test]
+fn a_cached_witness_for_another_network_is_refused_before_proving() {
+    let dir = tempfile::tempdir().unwrap();
+    let tools = fake_tools(dir.path(), BLOCK, "sepolia", 0);
+    let job = job(dir.path());
+    let err = run_block(&job, &tools, &mut DryRun::new(Vec::new()), &mut Vec::new()).unwrap_err();
+    assert!(
+        err.contains("expected a mainnet witness, got sepolia"),
+        "{err}"
+    );
     assert!(!job.work_dir.join(format!("proof_{BLOCK}.bin")).exists());
 }
 
 #[test]
 fn the_dry_run_pipeline_prints_three_stages() {
     let dir = tempfile::tempdir().unwrap();
-    let tools = fake_tools(dir.path(), BLOCK, 0);
+    let tools = fake_tools(dir.path(), BLOCK, "mainnet", 0);
     let job = job(dir.path());
     let mut out = Vec::new();
     let mut sink = DryRun::new(&mut out);
-    let report = run_block(&job, &tools, &mut sink, &mut Vec::new()).unwrap();
+    let report = run_block(&job, &tools, &mut sink, &mut Vec::new())
+        .unwrap()
+        .unwrap();
     assert_eq!(report.outcomes.len(), 3);
     assert!(
         report

@@ -78,16 +78,27 @@ impl std::fmt::Debug for Http {
 }
 
 /// True when the URL may carry the key: https anywhere, plain http only to
-/// this machine (a local mock server).
+/// this machine (a local mock server). The base URL must have no credentials,
+/// query or fragment.
 pub fn url_may_carry_key(url: &str) -> bool {
-    let Ok(url) = url::Url::parse(url) else {
+    let has_credentials = std::cell::Cell::new(false);
+    let Ok(url) = url::Url::options()
+        .syntax_violation_callback(Some(&|violation| {
+            if violation == url::SyntaxViolation::EmbeddedCredentials {
+                has_credentials.set(true);
+            }
+        }))
+        .parse(url)
+    else {
         return false;
     };
-    match (url.scheme(), url.host_str()) {
-        ("https", Some(_)) => true,
-        ("http", Some("127.0.0.1" | "localhost" | "[::1]")) => true,
-        _ => false,
+    if has_credentials.get() || url.query().is_some() || url.fragment().is_some() {
+        return false;
     }
+    matches!(
+        (url.scheme(), url.host_str()),
+        ("https", Some(_)) | ("http", Some("127.0.0.1" | "localhost" | "[::1]"))
+    )
 }
 
 impl Http {
@@ -98,11 +109,10 @@ impl Http {
             return Err("the API key is empty".into());
         }
         if !url_may_carry_key(base_url) {
-            return Err(format!(
-                "refusing to send the API key to {base_url}: use https (plain http only to localhost)"
-            ));
+            return Err("use an HTTPS API base URL (HTTP is allowed on localhost) without credentials, a query or a fragment".into());
         }
         let agent = ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(Duration::from_secs(10))
             .timeout(Duration::from_secs(120))
             .build();
@@ -145,12 +155,13 @@ impl Sink for Http {
                 .set("Content-Type", "application/json")
                 .send_string(&text);
             match response {
-                Ok(response) => {
+                Ok(response) if (200..300).contains(&response.status()) => {
                     let reply = response.into_string().unwrap_or_default();
                     return Ok(PostOutcome::Accepted {
                         proof_id: proof_id(&reply),
                     });
                 }
+                Ok(response) => return Err(format!("POST {path}: HTTP {}", response.status())),
                 Err(ureq::Error::Status(409, _)) => return Ok(PostOutcome::AlreadyProved),
                 Err(ureq::Error::Status(code, response)) if code < 500 => {
                     let reply = response.into_string().unwrap_or_default();

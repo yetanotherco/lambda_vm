@@ -23,7 +23,7 @@ pub fn cycles(stdout: &str) -> Option<u64> {
         .ok()
 }
 
-/// What `ethrex-block-converter` says it wrote.
+/// What `gp2-input` says it wrote.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Converted {
     pub blocks: u64,
@@ -33,19 +33,8 @@ pub struct Converted {
 
 /// `wrote <path> (<n> bytes): 1 block(s) from mainnet starting at #25368371, ...`
 pub fn converted(stdout: &str) -> Option<Converted> {
-    // gp2-input emits one validated mainnet block.
-    if let Some(number) = stdout.lines().find_map(|line| {
-        let (number, _) = line.strip_prefix("block ")?.split_once(" with ")?;
-        number.parse().ok()
-    }) {
-        return Some(Converted {
-            blocks: 1,
-            network: "mainnet".into(),
-            first_block: number,
-        });
-    }
     let line = stdout.lines().find(|l| l.starts_with("wrote "))?;
-    let (_, rest) = line.split_once("): ")?;
+    let (_, rest) = line.rsplit_once("): ")?;
     let (blocks, rest) = rest.split_once(" block(s) from ")?;
     let (network, rest) = rest.split_once(" starting at #")?;
     let first_block = rest.split(',').next()?.trim().parse().ok()?;

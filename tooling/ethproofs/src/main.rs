@@ -19,7 +19,12 @@ struct Cli {
     #[arg(long)]
     block: Option<u64>,
     /// HTTP RPC for Ethereum mainnet, with debug_executionWitness
-    #[arg(long = "rpc.http-url", env = "ETHPROOFS_RPC_URL", hide_env_values = true, default_value = "http://localhost:8545")]
+    #[arg(
+        long = "rpc.http-url",
+        env = "ETHPROOFS_RPC_URL",
+        hide_env_values = true,
+        default_value = "http://localhost:8545"
+    )]
     http_url: String,
     /// WebSocket RPC for newHeads, otherwise poll HTTP
     #[arg(long = "rpc.ws-url", conflicts_with = "block")]
@@ -58,7 +63,11 @@ struct Cli {
     #[arg(long = "ethproofs.api-url")]
     api_url: Option<String>,
     /// API bearer token
-    #[arg(long = "ethproofs.api-token", env = "ETHPROOFS_API_KEY", hide_env_values = true)]
+    #[arg(
+        long = "ethproofs.api-token",
+        env = "ETHPROOFS_API_KEY",
+        hide_env_values = true
+    )]
     api_token: Option<String>,
     /// EthProofs cluster ID (uses 1 for dry runs when omitted)
     #[arg(long = "ethproofs.cluster-id", value_parser = clap::value_parser!(u64).range(1..))]
@@ -105,7 +114,11 @@ fn check_rpc(value: &str, schemes: [&str; 2], flag: &str) -> Result<(), String> 
 
 fn run(args: Cli) -> Result<(), String> {
     if let Some(Command::ClusterPayload {
-        name, zkvm_version_id, num_gpus, hardware, deployment_type,
+        name,
+        zkvm_version_id,
+        num_gpus,
+        hardware,
+        deployment_type,
     }) = args.command
     {
         let body = CreateCluster {
@@ -127,7 +140,10 @@ fn run(args: Cli) -> Result<(), String> {
         Some(path) => Witness::Cache(path),
         None => {
             check_rpc(&args.http_url, ["http", "https"], "--rpc.http-url")?;
-            Witness::Rpc { url: args.http_url.clone(), network: "mainnet".into() }
+            Witness::Rpc {
+                url: args.http_url.clone(),
+                network: "mainnet".into(),
+            }
         }
     };
     if let Some(url) = &args.ws_url {
@@ -146,7 +162,8 @@ fn run(args: Cli) -> Result<(), String> {
     let sink: Box<dyn Sink + Send> = if args.submit {
         Box::new(Http::new(
             &args.api_url.ok_or("give --ethproofs.api-url")?,
-            args.api_token.ok_or("give --ethproofs.api-token or set ETHPROOFS_API_KEY")?,
+            args.api_token
+                .ok_or("give --ethproofs.api-token or set ETHPROOFS_API_KEY")?,
         )?)
     } else {
         Box::new(DryRun::new(std::io::stdout()))
@@ -176,7 +193,12 @@ fn run(args: Cli) -> Result<(), String> {
 
     match args.block {
         Some(number) => prove(number),
-        None => follow::follow(&args.http_url, args.ws_url.as_deref(), args.block_modulus, prove),
+        None => follow::follow(
+            &args.http_url,
+            args.ws_url.as_deref(),
+            args.block_modulus,
+            prove,
+        ),
     }
 }
 
