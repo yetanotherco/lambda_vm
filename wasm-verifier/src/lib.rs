@@ -23,6 +23,13 @@ use wasm_bindgen::prelude::*;
 #[cfg(feature = "threads")]
 pub use wasm_bindgen_rayon::init_thread_pool;
 
+#[cfg(all(feature = "threads", target_arch = "wasm32"))]
+mod alloc;
+
+#[cfg(all(feature = "threads", target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL: alloc::ShardedDlmalloc = alloc::ShardedDlmalloc;
+
 const VK_MAGIC: &[u8; 8] = b"LVMWVK01";
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
 

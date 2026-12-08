@@ -405,7 +405,7 @@ pub(crate) struct ResolvedEcrec {
 fn witness_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(16));
+        let threads = math::thread::available_parallelism().map_or(4, |n| n.get().min(16));
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .stack_size(8 << 20)

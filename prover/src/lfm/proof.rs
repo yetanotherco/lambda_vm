@@ -298,7 +298,7 @@ fn lfm_fill_parts_at_once(
     let has_lean = program.groups.b3l.real_rows > 0;
     let hold = fill_hold();
     // A part's panic is resumed here, as the same panic in series would be.
-    fn joined<T>(h: math::thread::ScopedJoinHandle<'_, T>) -> T {
+    fn joined<'a, T: 'a>(h: math::thread::ScopedJoinHandle<'a, T>) -> T {
         h.join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }

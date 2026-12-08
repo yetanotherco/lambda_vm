@@ -3651,7 +3651,7 @@ pub(crate) fn shape_in_pieces<'a>(
     let fault = test_hooks::get().pieces;
     // Tests with emitter faults need the caller's thread. The seed benchmark
     // uses the verifier's count parallelism.
-    let count_workers = std::thread::available_parallelism()
+    let count_workers = math::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(COUNT_WORKERS);
     #[cfg(test)]
@@ -3731,7 +3731,7 @@ pub(crate) fn fold_in_pieces<'a>(
     } = shape;
     #[cfg(test)]
     let fault = test_hooks::get().pieces;
-    let machine = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let machine = math::thread::available_parallelism().map_or(1, |n| n.get());
 
     // The fold pass: each part emitted on a builder of its own, where the
     // count places it (its first address, its cap tables, the constants each

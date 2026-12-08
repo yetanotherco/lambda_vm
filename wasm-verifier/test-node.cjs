@@ -23,10 +23,14 @@ if (mk >= 0) {
   fs.writeFileSync(args[mk + 1], vk);
   console.log(`make_vk: ${vk.length} bytes in ${((performance.now() - t) / 1000).toFixed(3)} s -> ${args[mk + 1]}`);
 }
-const proofs = args.slice(1).filter((a, i, all) => !a.startsWith('--') && all[i - 1] !== '--make-vk');
+const ri = args.indexOf('--repeat');
+const repeat = ri >= 0 ? Number(args[ri + 1]) : 1;
+// Positional arguments after the vk: the proofs (flag values excluded).
+const values = new Set([mk + 1, ri + 1].filter((i) => i > 0));
+const proofs = args.slice(1).filter((a, i) => !a.startsWith('--') && !values.has(i + 1));
 
 console.log(`vk ${vk.length} bytes, elf blake3 ${wasm.vk_elf_blake3(vk)}`);
-for (const p of proofs) {
+for (const p of proofs) for (let r = 0; r < repeat; r++) {
   const proof = fs.readFileSync(p);
   const t = performance.now();
   let verdict;

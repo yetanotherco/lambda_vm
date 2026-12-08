@@ -216,7 +216,7 @@ pub(crate) fn chip_loads_by_emission(
     };
     let n = plan.groups.len();
     let [front, _, tail] = probe(&[], true)?;
-    let workers = std::thread::available_parallelism()
+    let workers = math::thread::available_parallelism()
         .map_or(1, |p| p.get())
         .min(PROBE_WORKERS)
         .min(n)

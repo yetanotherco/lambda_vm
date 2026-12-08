@@ -5,3 +5,4 @@ pkg-*/
 node_modules/
 # Local test data (proofs, guest ELF, vk containers)
 data/
+target-mt/
