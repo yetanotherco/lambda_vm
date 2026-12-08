@@ -419,7 +419,7 @@ pub fn sends_local(interactions: &[BusInteraction]) -> bool {
 fn count_columns_into(
     interactions: &[BusInteraction],
     rows: usize,
-    get: impl Fn(usize, usize) -> u64,
+    get: impl Fn(usize, usize) -> u64 + Sync,
     counts: &mut LocalCounts,
 ) -> Result<(), String> {
     match counts {

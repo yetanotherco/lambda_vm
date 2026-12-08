@@ -76,6 +76,12 @@ pub const BLOCK_KECCAK_ROWS_LOG2: usize = 17;
 /// argument's tree taller than a 2^16-row table's.
 pub const BLOCK_KECCAK_RND_MAX_VARS: usize = 16;
 
+/// The tallest sparse-round adapter (`tables::keccak_sparse`, KECCAK_RND's last
+/// table under the sparse form) a block statement may state, in variables: a
+/// verifier constant. One row a permutation, 803 columns: at 2^18 rows it is
+/// charged 28 variables in the query count, as KECCAK_W's 2^17 rows are.
+pub const BLOCK_KECCAK_ADAPT_MAX_VARS: usize = 18;
+
 /// The tallest ECDAS table a block statement may state, in variables: a
 /// verifier constant ([`check_chunked_heights`]). At 2^17 rows ECDAS's argument
 /// tree is ≈ 3 GiB and its columns fit one polynomial of a 2^27 stack.

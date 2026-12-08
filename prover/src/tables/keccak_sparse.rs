@@ -1134,7 +1134,35 @@ pub const SPARSE_LOCAL_BUSES: [u64; 4] = [
 pub fn count_from_columns(
     interactions: &[BusInteraction],
     rows: usize,
-    get: impl Fn(usize, usize) -> u64,
+    get: impl Fn(usize, usize) -> u64 + Sync,
+    counts: &mut SparseCounts,
+) -> Result<(), String> {
+    // Row blocks counted apart in parallel, then added.
+    const BLOCK: usize = 1 << 12;
+    if rows > BLOCK {
+        use rayon::prelude::*;
+        let parts: Vec<SparseCounts> = (0..rows.div_ceil(BLOCK))
+            .into_par_iter()
+            .map(|b| {
+                let mut part = SparseCounts::default();
+                let start = b * BLOCK;
+                let n = BLOCK.min(rows - start);
+                count_rows(interactions, start..start + n, &get, &mut part)?;
+                Ok(part)
+            })
+            .collect::<Result<_, String>>()?;
+        for part in &parts {
+            counts.add(part)?;
+        }
+        return Ok(());
+    }
+    count_rows(interactions, 0..rows, &get, counts)
+}
+
+fn count_rows(
+    interactions: &[BusInteraction],
+    rows: std::ops::Range<usize>,
+    get: &(impl Fn(usize, usize) -> u64 + Sync),
     counts: &mut SparseCounts,
 ) -> Result<(), String> {
     use dict_cols as c;
@@ -1142,7 +1170,7 @@ pub fn count_from_columns(
         .iter()
         .filter(|i| i.is_sender && SPARSE_LOCAL_BUSES.contains(&i.bus_id))
         .collect();
-    for row in 0..rows {
+    for row in rows {
         let column = |col: usize| FE::from(get(row, col));
         for send in &sends {
             let m = send.multiplicity.evaluate_with(column).canonical_u64();

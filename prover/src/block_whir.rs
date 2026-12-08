@@ -2885,12 +2885,31 @@ pub(crate) fn check_bitwise_height(table_num_vars: &[u8]) -> Result<(), Error> {
 /// [`BLOCK_KECCAK_MAX_VARS`], KECCAK_RND [`BLOCK_KECCAK_RND_MAX_VARS`] and
 /// ECDAS [`BLOCK_ECDAS_MAX_VARS`]. Run once the heights are known to be one per
 /// table, after [`chip_tables`].
+#[cfg(test)]
 pub(crate) fn check_chunked_heights(
     counts: &TableCounts,
     table_num_vars: &[u8],
 ) -> Result<(), Error> {
+    check_chunked_heights_of(counts, table_num_vars, false)
+}
+
+/// [`check_chunked_heights`], with `sparse_adapter` (the format's sparse
+/// round, [`crate::tables::keccak_rnd::KeccakRndForm::Sparse`]): KECCAK_RND's
+/// last table is the adapter, one row a permutation, held to
+/// [`BLOCK_KECCAK_ADAPT_MAX_VARS`] instead.
+pub(crate) fn check_chunked_heights_of(
+    counts: &TableCounts,
+    table_num_vars: &[u8],
+    sparse_adapter: bool,
+) -> Result<(), Error> {
     for (name, range, max_vars) in chunked_table_ranges(counts) {
+        let last = range.end.checked_sub(1);
         for (k, idx) in range.enumerate() {
+            let max_vars = if sparse_adapter && name == "KECCAK_RND" && Some(idx) == last {
+                BLOCK_KECCAK_ADAPT_MAX_VARS
+            } else {
+                max_vars
+            };
             let num_vars = usize::from(table_num_vars[idx]);
             if num_vars > max_vars {
                 return Err(Error::InvalidTableCounts(format!(
@@ -6915,6 +6934,13 @@ fn lay_out_chunk<'a>(
                 .hash_streamed_witness(airs);
         return Ok((table, index, shape, witness, counts));
     }
+    // The sparse round's sends counted by replaying its ops (the reference
+    // count over its columns is far slower), before the job is consumed.
+    let replayed = if airs.keccak_rnd_form.is_sparse() {
+        job.keccak_local_counts(airs.keccak_rnd_form)?
+    } else {
+        None
+    };
     let mut chunk = job.generate_as(airs.form);
     // A chunk held as its records is never dropped: it has no recipe to
     // digest for.
@@ -6966,7 +6992,10 @@ fn lay_out_chunk<'a>(
     }
     // Its local sends counted here, on the layout worker.
     let table = table?;
-    let counts = airs.local_counts(&table)?;
+    let counts = match replayed {
+        Some(counts) => Some(counts),
+        None => airs.local_counts(&table)?,
+    };
     Ok((chunk.table, chunk.index, shape, table.into(), counts))
 }
 

@@ -142,7 +142,11 @@ pub(crate) fn block_frame_laps(
     };
     check_table_heights(statement.table_num_vars)?;
     check_bitwise_height(statement.table_num_vars)?;
-    check_chunked_heights(statement.table_counts, statement.table_num_vars)?;
+    check_chunked_heights_of(
+        statement.table_counts,
+        statement.table_num_vars,
+        format.keccak_rnd.is_sparse(),
+    )?;
 
     let cpu_heights = block_cpu_heights(statement.table_counts, statement.table_num_vars)?;
     let inputs = BlockAirInputs::new(
