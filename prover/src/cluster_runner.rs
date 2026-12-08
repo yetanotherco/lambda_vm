@@ -43,7 +43,7 @@
 use std::{
     ffi::OsStr,
     fs::{self, OpenOptions},
-    io::{ErrorKind, Write},
+    io::{self, ErrorKind, Read, Write},
     num::NonZeroUsize,
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
@@ -54,11 +54,14 @@ use std::{
 use crate::{
     block_whir::{
         BlockFormat, BlockOptions, OwnedBlockStatement,
-        cluster_tcp::{Topology, local_fallbacks, serve_attempts_with_inputs},
+        cluster_tcp::{
+            ClusterGuest, ELF_LIMIT, INPUT_LIMIT, Session, Topology, local_fallbacks,
+            serve_attempts_with_inputs, serve_resident,
+        },
     },
     lfm::{
         cluster_levels::{
-            UncheckedClusterFile, VerifiedClusterFile, check_shipment,
+            UncheckedClusterFile, VerifiedClusterFile, check_shipment, prove_cluster_attempt,
             prove_cluster_block_compression_unchecked, prove_range_compression_reference_unchecked,
         },
         last_level::{ProofCompression, compression_setting},
@@ -108,17 +111,141 @@ pub fn worker_with_inputs(
     crate::setup::install();
     let topology = Topology::read(topology)?;
     let cards = topology.worker_cards(id)?;
-    if cfg!(feature = "cuda") && std::env::var("LAMBDA_VM_CARDS").as_deref() != Ok(&cards) {
+    select_cards(&cards)?;
+    let format = install_range_format()?;
+    let opts = block_base_options_under(&format.zf);
+    serve_attempts_with_inputs(&topology, id, &opts, &format, attempts, input_dir)?;
+    Ok(())
+}
+
+fn select_cards(cards: &str) -> Result<(), RunError> {
+    if cfg!(feature = "cuda") && std::env::var("LAMBDA_VM_CARDS").as_deref() != Ok(cards) {
         return Err(Command::new(std::env::current_exe()?)
             .args(std::env::args_os().skip(1))
             .env("LAMBDA_VM_CARDS", cards)
             .exec()
             .into());
     }
+    Ok(())
+}
+
+/// Serve successive jobs in one process, including after a failed attempt.
+pub fn resident_worker(
+    topology: &Path,
+    id: usize,
+    elf: &Path,
+    input_dir: Option<&Path>,
+) -> Result<(), RunError> {
+    let topology = Topology::read(topology)?;
+    require_cards(&topology.worker_cards(id)?)?;
+    crate::setup::install();
     let format = install_range_format()?;
     let opts = block_base_options_under(&format.zf);
-    serve_attempts_with_inputs(&topology, id, &opts, &format, attempts, input_dir)?;
+    serve_resident(
+        &topology,
+        id,
+        &opts,
+        &format,
+        read_limited_file(elf, ELF_LIMIT)?,
+        input_dir,
+    )?;
     Ok(())
+}
+
+fn require_cards(cards: &str) -> Result<(), RunError> {
+    if cfg!(feature = "cuda") && std::env::var("LAMBDA_VM_CARDS").as_deref() != Ok(cards) {
+        return Err(format!("set LAMBDA_VM_CARDS={cards} before CUDA initializes").into());
+    }
+    Ok(())
+}
+
+fn read_limited(reader: impl Read, limit: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("input exceeds {limit} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_limited_file(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    read_limited(fs::File::open(path)?, limit)
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
+}
+
+/// An in-process coordinator that accepts different private inputs.
+pub struct ResidentCoordinator {
+    topology: Topology,
+    session: Session,
+    options: BlockOptions,
+    compression: ProofCompression,
+}
+
+impl ResidentCoordinator {
+    pub fn new(
+        topology: &Path,
+        elf: &Path,
+        compression: ProofCompression,
+        cards: &str,
+    ) -> Result<Self, RunError> {
+        require_cards(cards)?;
+        crate::setup::install();
+        install_range_format()?;
+        Ok(Self {
+            topology: Topology::read(topology)?,
+            session: Session::new(read_limited_file(elf, ELF_LIMIT)?)?,
+            options: BlockOptions::production(),
+            compression,
+        })
+    }
+
+    pub fn prove(&mut self, input: &[u8]) -> Result<VerifiedClusterFile, RunError> {
+        let result = (|| {
+            let shipment = prove_cluster_attempt(
+                ClusterGuest::Session(&self.session),
+                input,
+                &self.options,
+                &self.topology,
+                self.compression,
+            )?;
+            let clock = shipment.stage_clock();
+            clock.mark("file-check-start");
+            let checked = check_shipment(shipment);
+            clock.mark("file-check-end");
+            Ok(checked?)
+        })();
+        if result.is_err() {
+            self.session.close_peers();
+        }
+        crate::alloc_purge::purge_resident_job();
+        result
+    }
+
+    /// Read a private input within the wire limit, then prove and publish it.
+    pub fn prove_file_to(&mut self, input: &Path, output: &Path) -> Result<String, RunError> {
+        let input = read_limited_file(input, INPUT_LIMIT)?;
+        self.prove_to(&input, output)
+    }
+
+    /// Publish into a new path only after the coordinator's proof check succeeds.
+    pub fn prove_to(&mut self, input: &[u8], output: &Path) -> Result<String, RunError> {
+        ensure_absent(output)?;
+        let proof = self.prove(input)?;
+        let public_output = proof
+            .statement()
+            .public_output
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let clock = proof.stage_clock();
+        let bytes = proof.into_archive_bytes()?;
+        clock.mark("outer-encode-done");
+        publish_new(output, &bytes)?;
+        Ok(public_output)
+    }
 }
 
 /// `cli prove ELF --topology TOPOLOGY [--input INPUT] -o OUTPUT [--runs N]
@@ -142,9 +269,9 @@ pub fn prove(
     };
     install_range_format()?;
     let options = BlockOptions::production();
-    let elf_bytes = fs::read(elf)?;
+    let elf_bytes = read_limited_file(elf, ELF_LIMIT)?;
     let input_bytes = match input {
-        Some(input) => fs::read(input)?,
+        Some(input) => read_limited_file(input, INPUT_LIMIT)?,
         None => Vec::new(),
     };
     prove_runs(
@@ -498,8 +625,38 @@ const TEMPORARY_NAMES: u32 = 1000;
 /// `output` see the old file or the complete new one. A temporary left by an
 /// earlier process with the same pid is skipped, never reused or removed.
 fn publish(output: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    publish_with(output, bytes, |temporary, output| {
+        fs::rename(temporary, output)
+    })
+}
+
+fn ensure_absent(output: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(output) {
+        Ok(_) => Err(io::Error::new(
+            ErrorKind::AlreadyExists,
+            format!("{} already exists", output.display()),
+        )),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Linking the synced tempfile installs a complete file only if the destination
+/// is still absent. The tempfile is in the output directory.
+fn publish_new(output: &Path, bytes: &[u8]) -> io::Result<()> {
+    publish_with(output, bytes, |temporary, output| {
+        fs::hard_link(temporary, output)?;
+        fs::remove_file(temporary)
+    })
+}
+
+fn publish_with(
+    output: &Path,
+    bytes: &[u8],
+    install: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     let (temporary, file) = create_temporary(output)?;
-    let result = write_synced(file, bytes).and_then(|()| fs::rename(&temporary, output));
+    let result = write_synced(file, bytes).and_then(|()| install(&temporary, output));
     if result.is_err() {
         let _ = fs::remove_file(temporary);
     }
@@ -549,6 +706,40 @@ fn sync_directory(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_oversized_input_is_refused_after_one_extra_byte() {
+        let mut input = io::Cursor::new([0; 256]);
+        let error = read_limited(&mut input, 16).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(input.position(), 17);
+    }
+
+    #[test]
+    fn a_resident_publication_cannot_replace_a_path_created_after_the_precheck() {
+        let dir = scratch("new-proof");
+        let output = dir.join("block.proof");
+        let nonexistent = dir.join("absent");
+        ensure_absent(&output).unwrap();
+        std::os::unix::fs::symlink(&nonexistent, &output).unwrap();
+        assert_eq!(
+            ensure_absent(&output).unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            publish_new(&output, b"proof").unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read_link(&output).unwrap(), nonexistent);
+        fs::remove_file(&output).unwrap();
+        publish_new(&output, b"proof").unwrap();
+        assert_eq!(
+            publish_new(&output, b"another proof").unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&output).unwrap(), b"proof");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     /// A 192-byte ethrex output of chain `id` under configuration `hash`.
     fn ethrex_output(id: u64, hash: executor::ethrex_output::ChainConfigHash) -> Vec<u8> {
@@ -1341,8 +1532,15 @@ mod tests {
                 } else {
                     // A stage's own measurements follow as `key=value` words
                     // (a level's `execute=` and `fill=`, its prove's phases).
+                    // The file stage's debug-formatted lists use comma-space.
+                    let measurements = extra.join(" ");
+                    let measurements = if *stage == "range-file-parts" {
+                        measurements.replace(", ", ",")
+                    } else {
+                        measurements
+                    };
                     assert!(
-                        extra.iter().all(|word| word
+                        measurements.split_whitespace().all(|word| word
                             .split_once('=')
                             .is_some_and(|(k, v)| { !k.is_empty() && !v.is_empty() })),
                         "{line}"
@@ -1590,8 +1788,8 @@ mod tests {
                         "attempt-start",
                         "wait-input",
                         "input-received",
-                        "input-checked",
                         "elf-loaded",
+                        "input-checked",
                         "execute-start",
                         "execute-range-done",
                         "range-build-done",

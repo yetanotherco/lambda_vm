@@ -4475,7 +4475,7 @@ pub(crate) fn prove_block_whir_with(
     deviations: &Deviations,
 ) -> Result<(BlockWhirProof, BlockStamps), Error> {
     prove_block_whir_inner(
-        elf_bytes,
+        elf_bytes.into(),
         private_inputs,
         proof_options,
         format,
@@ -4538,7 +4538,7 @@ pub(crate) fn prove_block_whir_local_with(
         ));
     }
     prove_block_whir_inner(
-        elf_bytes,
+        elf_bytes.into(),
         private_inputs,
         proof_options,
         format,
@@ -4564,7 +4564,7 @@ pub fn prove_block_whir_local_observed_groups(
     on_group: GroupObserver<'_>,
 ) -> Result<(BlockWhirProof, BlockStamps), Error> {
     prove_block_whir_local_observed_early(
-        elf_bytes,
+        elf_bytes.into(),
         private_inputs,
         proof_options,
         format,
@@ -4582,7 +4582,7 @@ pub fn prove_block_whir_local_observed_groups(
 /// equal. The proof is the same.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prove_block_whir_local_observed_early(
-    elf_bytes: &[u8],
+    program: BlockProgram<'_>,
     private_inputs: &[u8],
     proof_options: &ProofOptions,
     format: &BlockFormat,
@@ -4597,7 +4597,7 @@ pub(crate) fn prove_block_whir_local_observed_early(
         ));
     }
     prove_block_whir_inner(
-        elf_bytes,
+        program,
         private_inputs,
         proof_options,
         format,
@@ -4636,7 +4636,7 @@ pub fn prove_block_whir_observed_groups(
     on_group: GroupObserver<'_>,
 ) -> Result<(BlockWhirProof, BlockStamps), Error> {
     prove_block_whir_observed_early(
-        elf_bytes,
+        elf_bytes.into(),
         private_inputs,
         proof_options,
         format,
@@ -4652,7 +4652,7 @@ pub fn prove_block_whir_observed_groups(
 /// it. The proof is the same.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prove_block_whir_observed_early(
-    elf_bytes: &[u8],
+    program: BlockProgram<'_>,
     private_inputs: &[u8],
     proof_options: &ProofOptions,
     format: &BlockFormat,
@@ -4662,7 +4662,7 @@ pub(crate) fn prove_block_whir_observed_early(
     on_group: GroupObserver<'_>,
 ) -> Result<(BlockWhirProof, BlockStamps), Error> {
     prove_block_whir_inner(
-        elf_bytes,
+        program,
         private_inputs,
         proof_options,
         format,
@@ -4732,7 +4732,7 @@ pub(crate) fn prove_block_whir_observed_with(
     on_statement: StatementObserver<'_>,
 ) -> Result<(BlockWhirProof, BlockStamps), Error> {
     prove_block_whir_inner(
-        elf_bytes,
+        elf_bytes.into(),
         private_inputs,
         proof_options,
         format,
@@ -4785,7 +4785,7 @@ fn inproc_workers() -> Result<Option<multilinear_block::InprocWorkers>, Error> {
 
 #[allow(clippy::too_many_arguments)]
 fn prove_block_whir_inner(
-    elf_bytes: &[u8],
+    program: BlockProgram<'_>,
     private_inputs: &[u8],
     proof_options: &ProofOptions,
     format: &BlockFormat,
@@ -4816,9 +4816,16 @@ fn prove_block_whir_inner(
     // `LAMBDA_VM_CARD_ROWS` (the card-built rows): the card keeps no logs from
     // another prove, keeps this one's only until it ends, and the line below
     // counts this one's uploads alone.
+    struct CardRowsGuard;
+    impl Drop for CardRowsGuard {
+        fn drop(&mut self) {
+            multilinear::gpu::card_rows_end();
+        }
+    }
     multilinear::gpu::card_rows_begin();
+    let card_rows = CardRowsGuard;
     let proved = prove_block_whir_body(
-        elf_bytes,
+        program,
         private_inputs,
         proof_options,
         format,
@@ -4835,7 +4842,7 @@ fn prove_block_whir_inner(
     if let Some(peak) = multilinear::gpu::card_reserved_peak() {
         eprintln!("BLOCK CARD LEDGER PEAK: {peak} B promised at most in this process");
     }
-    multilinear::gpu::card_rows_end();
+    drop(card_rows);
     // The base is proved: the pool's free bytes are no longer room for its
     // allocations, and later readings (the recursion's) count them again.
     multilinear::pinned::retire_netting();
@@ -4869,7 +4876,7 @@ fn prove_block_whir_inner(
         return proved;
     }
     let (proof, stamps) = proved?;
-    verify_cluster_base(&proof, elf_bytes, proof_options, format)?;
+    verify_cluster_base(&proof, program.elf, proof_options, format)?;
     Ok((proof, stamps))
 }
 
@@ -4935,7 +4942,7 @@ pub(crate) fn block_page_tables(
 /// [`prove_block_whir_inner`] once the pool is locked.
 #[allow(clippy::too_many_arguments)]
 fn prove_block_whir_body(
-    elf_bytes: &[u8],
+    program: BlockProgram<'_>,
     private_inputs: &[u8],
     proof_options: &ProofOptions,
     format: &BlockFormat,
@@ -4948,7 +4955,7 @@ fn prove_block_whir_body(
 ) -> Result<(BlockWhirProof, BlockStamps), Error> {
     let mut stamps = BlockStamps::default();
     check_memory_format(format)?;
-    let program = Elf::load(elf_bytes).map_err(|e| Error::ElfLoad(format!("{e}")))?;
+    let parsed = program.parse()?;
 
     let Some(window_log2) = options.window_log2 else {
         return Err(Error::Prover(
@@ -4956,8 +4963,8 @@ fn prove_block_whir_body(
         ));
     };
     let proof = prove_streamed(
-        &program,
-        elf_bytes,
+        parsed.as_ref(),
+        program.elf,
         private_inputs,
         1usize << window_log2,
         proof_options,
@@ -8374,8 +8381,28 @@ impl Laid {
 
 /// Local witness path of the range-levels reference. Its only whole-block
 /// verification is the file check in the reference entry point.
+#[cfg(test)]
 pub(crate) fn prove_range_reference(
     elf: &[u8],
+    input: &[u8],
+    opts: &ProofOptions,
+    format: &BlockFormat,
+    options: &BlockOptions,
+    cuts: &[usize],
+    clock: cluster::stages::Clock,
+) -> Result<
+    (
+        BlockWhirProof,
+        Vec<PreparedRoots>,
+        crate::lfm::cluster_levels::LeafOwners,
+    ),
+    Error,
+> {
+    prove_range_reference_program(elf.into(), input, opts, format, options, cuts, clock)
+}
+
+pub(crate) fn prove_range_reference_program(
+    program: BlockProgram<'_>,
     input: &[u8],
     opts: &ProofOptions,
     format: &BlockFormat,
@@ -8393,7 +8420,7 @@ pub(crate) fn prove_range_reference(
     let window =
         cluster::tcp::validate_options(options).map_err(|e| Error::Prover(e.to_string()))?;
     check_memory_format(format)?;
-    let program = Elf::load(elf).map_err(|e| Error::ElfLoad(e.to_string()))?;
+    let parsed = program.parse()?;
     lock_block_pool();
     clock.mark("input-checked");
     let roots = std::sync::OnceLock::new();
@@ -8402,8 +8429,8 @@ pub(crate) fn prove_range_reference(
         cluster::range::prove_local(
             cuts,
             None,
-            &program,
-            elf,
+            parsed.as_ref(),
+            program.elf,
             input,
             window,
             opts,

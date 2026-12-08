@@ -39,9 +39,9 @@ use super::{
 use crate::{
     ProofOptions,
     block_whir::{
-        BlockFormat, BlockOptions, BlockStatement, OwnedBlockStatement,
+        BlockFormat, BlockOptions, BlockProgram, BlockStatement, OwnedBlockStatement,
         cluster::stages::Clock,
-        cluster_tcp::{self, Topology},
+        cluster_tcp::{self, ClusterGuest, Topology},
     },
 };
 use multilinear::whir_commit::Commitment;
@@ -219,6 +219,7 @@ pub(crate) fn cluster_bounds(plan: &WhirBlockPlan) -> Result<ClusterBounds, Stri
     })
 }
 
+#[cfg(test)]
 pub(crate) fn cluster_plan(
     elf: &[u8],
     options: &ProofOptions,
@@ -227,13 +228,13 @@ pub(crate) fn cluster_plan(
     prepared: Option<&[(usize, Vec<Commitment>)]>,
     map: Option<&LeafMap>,
 ) -> Result<WhirBlockPlan, String> {
-    cluster_plan_from(elf, options, format, statement, prepared.into(), map)
+    cluster_plan_from(elf.into(), options, format, statement, prepared.into(), map)
 }
 
 /// [`cluster_plan`], its prepared roots from `prepared`
 /// ([`super::whir_block::PreparedRootsFrom`]).
 pub(crate) fn cluster_plan_from(
-    elf: &[u8],
+    program: BlockProgram<'_>,
     options: &ProofOptions,
     format: &BlockFormat,
     statement: BlockStatement<'_>,
@@ -242,7 +243,7 @@ pub(crate) fn cluster_plan_from(
 ) -> Result<WhirBlockPlan, String> {
     crate::base_only::refuse_recursion()?;
     let plan = WhirBlockPlan::derive_blake3_with_share_from(
-        elf,
+        program,
         options,
         format,
         statement,
@@ -1345,7 +1346,7 @@ pub(crate) fn verify_range_compression(
     compression: ProofCompression,
 ) -> Result<(), String> {
     check_range_compression(
-        elf,
+        elf.into(),
         statement,
         file,
         compression,
@@ -1361,11 +1362,11 @@ pub(super) fn verify_range_compression_using(
     compression: ProofCompression,
     key: super::verifier_key::KeyMode<'_>,
 ) -> Result<(), String> {
-    check_range_compression(elf, statement, file, compression, FileCheck::Public, key)
+    check_range_compression(elf.into(), statement, file, compression, FileCheck::Public, key)
 }
 
 fn check_range_compression(
-    elf: &[u8],
+    program: BlockProgram<'_>,
     statement: BlockStatement<'_>,
     file: &[u8],
     compression: ProofCompression,
@@ -1401,7 +1402,7 @@ fn check_range_compression(
         #[cfg(test)]
         DERIVATIONS.with(|count| count.set(count.get() + 1));
         let mut plan = cluster_plan_from(
-            elf,
+            program,
             &options,
             &format,
             statement,
@@ -2285,6 +2286,10 @@ impl VerifiedClusterFile {
     pub fn stage_clock(&self) -> Clock {
         self.clock
     }
+    pub(crate) fn statement(&self) -> &OwnedBlockStatement {
+        &self.statement
+    }
+
     pub fn into_parts(self) -> (OwnedBlockStatement, Vec<u8>) {
         (self.statement, self.file)
     }
@@ -2327,7 +2332,7 @@ impl VerifiedClusterFile {
 /// }
 /// ```
 pub struct UncheckedClusterFile<'elf> {
-    elf: &'elf [u8],
+    program: BlockProgram<'elf>,
     contents: (OwnedBlockStatement, Vec<u8>),
     check: ShipmentCheck,
     clock: Clock,
@@ -2373,7 +2378,7 @@ impl<'elf> UncheckedClusterFile<'elf> {
     }
 
     fn compressed(
-        elf: &'elf [u8],
+        program: BlockProgram<'elf>,
         statement: OwnedBlockStatement,
         file: Vec<u8>,
         map: Option<LeafMap>,
@@ -2382,7 +2387,7 @@ impl<'elf> UncheckedClusterFile<'elf> {
     ) -> Self {
         clock.mark("inner-encode-done");
         Self {
-            elf,
+            program,
             contents: (statement, file),
             check: ShipmentCheck { map, compression },
             clock,
@@ -2398,7 +2403,7 @@ pub(crate) fn check_shipment(
 ) -> Result<VerifiedClusterFile, String> {
     shipment.release_join_level();
     let UncheckedClusterFile {
-        elf,
+        program,
         contents: (statement, file),
         check,
         clock,
@@ -2409,14 +2414,20 @@ pub(crate) fn check_shipment(
             map: None,
             compression,
         } => {
-            levels::verify_blake3_block_compression(elf, statement.view(), &file, compression)?;
+            levels::verify_blake3_block_compression_using(
+                program.elf,
+                statement.view(),
+                &file,
+                compression,
+                super::verifier_key::KeyMode::Host,
+            )?;
             (compression, LAST_FILE_VERSION_COMPRESSION)
         }
         ShipmentCheck {
             map: Some(map),
             compression,
         } => {
-            check_range_shipment(elf, statement.view(), &map, &file, compression)?;
+            check_range_shipment(program, statement.view(), &map, &file, compression)?;
             (compression, CLUSTER_COMPRESSION_FILE_VERSION)
         }
     };
@@ -2434,7 +2445,7 @@ pub(crate) fn check_shipment(
 /// derivation on the host, under the coordinator's map, which the file must
 /// carry.
 pub(crate) fn check_range_shipment(
-    elf: &[u8],
+    program: BlockProgram<'_>,
     statement: BlockStatement<'_>,
     map: &LeafMap,
     file: &[u8],
@@ -2442,7 +2453,7 @@ pub(crate) fn check_range_shipment(
 ) -> Result<(), String> {
     let start = Instant::now();
     check_range_compression(
-        elf,
+        program,
         statement,
         file,
         compression,
@@ -2493,45 +2504,64 @@ pub(crate) fn prove_cluster_block_compression_unchecked<'elf>(
     topology: &Topology,
     compression: ProofCompression,
 ) -> Result<UncheckedClusterFile<'elf>, String> {
+    prove_cluster_attempt(
+        ClusterGuest::OneShot(elf),
+        input,
+        options,
+        topology,
+        compression,
+    )
+}
+
+pub(crate) fn prove_cluster_attempt<'elf>(
+    guest: ClusterGuest<'elf>,
+    input: &[u8],
+    options: &BlockOptions,
+    topology: &Topology,
+    compression: ProofCompression,
+) -> Result<UncheckedClusterFile<'elf>, String> {
     let format = crate::block_whir::BlockFormat::DEFAULT;
     #[cfg(not(test))]
     crate::zf_format::ZfFormat::install(format.zf)?;
     let opts = super::proof::block_base_options_under(&format.zf);
+    let program = guest.program();
+    let resident = guest.session().is_some();
     crate::base_only::refuse_recursion()?;
-    let ((statement, map, proof, points, join_level, plan), clock) =
-        match cluster_tcp::prove_range_levels(
+    let run = || {
+        cluster_tcp::prove_range_levels(
             topology,
-            elf,
+            guest,
             input,
             &opts,
             &format,
             options,
             compression,
-        ) {
-            Ok(result) => result,
-            Err(error) if topology.local_fallback() => {
-                let cuts = topology.resolved_cuts(elf, input, options)?;
-                let count = cluster_tcp::count_local_fallback();
-                eprintln!(
-                    "CLUSTER TCP: {error}; starting a fresh range reference attempt (fallback {count})"
-                );
-                #[cfg(test)]
-                FALLBACK_ERRORS.with(|errors| errors.borrow_mut().push(error.clone()));
-                return prove_range_compression_reference_unchecked(
-                    elf,
-                    input,
-                    options,
-                    &cuts,
-                    compression,
-                );
-            }
-            Err(error) => return Err(error),
-        };
+        )
+    };
+    let ((statement, map, proof, points, join_level, plan), clock) = match retry_disconnected(
+        resident, run,
+    ) {
+        Ok(result) => result,
+        Err(error)
+            if topology.local_fallback()
+                && (!resident || matches!(error, crate::Error::ClusterTransport(_))) =>
+        {
+            let cuts = topology.resolved_cuts(program, input, options)?;
+            let count = cluster_tcp::count_local_fallback();
+            eprintln!(
+                "CLUSTER TCP: {error}; starting a fresh range reference attempt (fallback {count})"
+            );
+            #[cfg(test)]
+            FALLBACK_ERRORS.with(|errors| errors.borrow_mut().push(error.to_string()));
+            return prove_reference_for_program(program, input, options, &cuts, compression);
+        }
+        Err(error) => return Err(error.to_string()),
+    };
     let Some(map) = map else {
-        return prove_one_range(elf, input, &opts, &format, options, compression, clock);
+        return prove_one_range(program, input, &opts, &format, options, compression, clock);
     };
     compressed_join_shipment(
-        elf,
+        program,
         statement,
         plan.as_deref().ok_or("missing range wrap plan")?,
         map,
@@ -2543,9 +2573,22 @@ pub(crate) fn prove_cluster_block_compression_unchecked<'elf>(
     )
 }
 
+fn retry_disconnected<T>(
+    resident: bool,
+    mut run: impl FnMut() -> Result<T, crate::Error>,
+) -> Result<T, crate::Error> {
+    match run() {
+        Err(error @ crate::Error::ClusterTransport(_)) if resident => {
+            eprintln!("{error}; retrying with a fresh attempt");
+            run()
+        }
+        result => result,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compressed_join_shipment<'elf>(
-    elf: &'elf [u8],
+    program: BlockProgram<'elf>,
     statement: OwnedBlockStatement,
     plan: &WhirBlockPlan,
     map: LeafMap,
@@ -2571,7 +2614,7 @@ fn compressed_join_shipment<'elf>(
         clock,
     )?;
     Ok(UncheckedClusterFile::compressed(
-        elf,
+        program,
         statement,
         file,
         Some(map),
@@ -2605,7 +2648,7 @@ pub(crate) fn prove_range_compression_reference(
 /// range format, its stage clock `clock`.
 #[allow(clippy::too_many_arguments)]
 fn prove_one_range<'elf>(
-    elf: &'elf [u8],
+    program: BlockProgram<'elf>,
     input: &[u8],
     opts: &ProofOptions,
     format: &BlockFormat,
@@ -2613,8 +2656,8 @@ fn prove_one_range<'elf>(
     compression: ProofCompression,
     clock: Clock,
 ) -> Result<UncheckedClusterFile<'elf>, String> {
-    let run = levels::prove_block_levels_format(
-        elf,
+    let run = levels::prove_block_levels_program(
+        program,
         input,
         opts,
         format,
@@ -2629,7 +2672,7 @@ fn prove_one_range<'elf>(
     clock.mark("file-encode-start");
     let file = compression_file(&run, compression)?;
     Ok(UncheckedClusterFile::compressed(
-        elf,
+        program,
         run.base_proof.statement().to_owned(),
         file,
         None,
@@ -2647,6 +2690,16 @@ pub(crate) fn prove_range_compression_reference_unchecked<'elf>(
     cuts: &[usize],
     compression: ProofCompression,
 ) -> Result<UncheckedClusterFile<'elf>, String> {
+    prove_reference_for_program(elf.into(), input, options, cuts, compression)
+}
+
+fn prove_reference_for_program<'elf>(
+    program: BlockProgram<'elf>,
+    input: &[u8],
+    options: &BlockOptions,
+    cuts: &[usize],
+    compression: ProofCompression,
+) -> Result<UncheckedClusterFile<'elf>, String> {
     crate::base_only::refuse_recursion()?;
     let format = crate::block_whir::BlockFormat::DEFAULT;
     #[cfg(not(test))]
@@ -2654,7 +2707,7 @@ pub(crate) fn prove_range_compression_reference_unchecked<'elf>(
     let opts = super::proof::block_base_options_under(&format.zf);
     if cuts.is_empty() {
         return prove_one_range(
-            elf,
+            program,
             input,
             &opts,
             &format,
@@ -2664,16 +2717,24 @@ pub(crate) fn prove_range_compression_reference_unchecked<'elf>(
         );
     }
     let clock = Clock::reference();
-    let (base, prepared, (map, owners)) =
-        crate::block_whir::prove_range_reference(elf, input, &opts, &format, options, cuts, clock)
-            .map_err(|e| e.to_string())?;
+    let (base, prepared, (map, owners)) = crate::block_whir::prove_range_reference_program(
+        program, input, &opts, &format, options, cuts, clock,
+    )
+    .map_err(|e| e.to_string())?;
     let statement = base.statement();
     let Some(map) = map else {
         drop(base);
         drop(prepared);
-        return prove_one_range(elf, input, &opts, &format, options, compression, clock);
+        return prove_one_range(program, input, &opts, &format, options, compression, clock);
     };
-    let plan = cluster_plan(elf, &opts, &format, statement, Some(&prepared), Some(&map))?;
+    let plan = cluster_plan_from(
+        program,
+        &opts,
+        &format,
+        statement,
+        Some(prepared.as_slice()).into(),
+        Some(&map),
+    )?;
     clock.mark("leaf-plan-done");
     let mut retained = None;
     let bounds = cluster_bounds(&plan)?;
@@ -2702,7 +2763,7 @@ pub(crate) fn prove_range_compression_reference_unchecked<'elf>(
         &mut retained,
     )?;
     compressed_join_shipment(
-        elf,
+        program,
         statement.to_owned(),
         &plan,
         map,
