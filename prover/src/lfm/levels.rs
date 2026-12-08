@@ -3253,61 +3253,74 @@ fn verify_levels_with_points(
     };
     let mut digests = Vec::with_capacity(points.len() * digest_words);
     let mut lap = Lap::start();
-    let shape = shape_in_pieces(
-        plan,
-        PiecesLevel {
-            of: super::whir_block::PartsOf::Closed,
-            name: "level 1",
-            at: (stop, 1),
-            last: last_level,
-            bound: *plan.id(),
-        },
-        points[0],
-        grouped,
-        &mut lap,
-    )?;
-    // Levels 2 on read level 1's shape and identity alone, never its
-    // columns: they are derived beside level 1's fold pass (tests: after
-    // it, on this thread, which holds a test's faults).
-    let child = child_of_build(plan, &shape.build, 1);
-    let upper =
-        |lap: &mut Lap| upper_levels(plan, stop, last_level, last, points, grouped, child, lap);
-    let (folded, upper) = if derive_beside() {
-        let armed = verify_stamps::armed();
-        std::thread::scope(|scope| {
-            let beside = scope.spawn(move || {
-                let mut lap = Lap::start();
-                if armed {
-                    verify_stamps::record_with_census(|| upper(&mut lap))
-                } else {
-                    (upper(&mut lap), Vec::new(), Vec::new())
-                }
-            });
-            let folded = fold_in_pieces(plan, shape, &mut lap);
-            let upper = beside.join().unwrap_or_else(|panic| {
-                (
-                    Err(format!(
-                        "the verifier's derivation panicked on this statement (levels 2 on: \
-                         {}): refused",
-                        panic
-                            .downcast_ref::<String>()
-                            .map(String::as_str)
-                            .or_else(|| panic.downcast_ref::<&str>().copied())
-                            .unwrap_or("no message")
-                    )),
-                    Vec::new(),
-                    Vec::new(),
-                )
-            });
-            (folded, upper)
-        })
+    let (folded, upper) = if super::routines::layout_on() {
+        // PoC A: level 1 under the slot layout, levels 2 on after it.
+        let (build, tables, values, pts) =
+            super::routines::structured::level1(plan, stop, last_level, points[0], grouped)?;
+        lap.stamp("level 1 routines");
+        let child = child_of_build(plan, &build, 1);
+        let up = upper_levels(plan, stop, last_level, last, points, grouped, child, &mut lap);
+        let folded: Result<(Level1Pieces, PointsForTables<'_>), String> =
+            Ok(((build, tables, values), std::borrow::Cow::Owned(pts)));
+        (folded, (up, Vec::new(), Vec::new()))
     } else {
-        let folded = fold_in_pieces(plan, shape, &mut lap);
-        let upper = match folded {
-            Ok(_) => upper(&mut lap),
-            Err(_) => Err(String::new()),
+    let shape = shape_in_pieces(
+            plan,
+            PiecesLevel {
+                of: super::whir_block::PartsOf::Closed,
+                name: "level 1",
+                at: (stop, 1),
+                last: last_level,
+                bound: *plan.id(),
+            },
+            points[0],
+            grouped,
+            &mut lap,
+        )?;
+        // Levels 2 on read level 1's shape and identity alone, never its
+        // columns: they are derived beside level 1's fold pass (tests: after
+        // it, on this thread, which holds a test's faults).
+        let child = child_of_build(plan, &shape.build, 1);
+        let upper =
+            |lap: &mut Lap| upper_levels(plan, stop, last_level, last, points, grouped, child, lap);
+        let (folded, upper) = if derive_beside() {
+            let armed = verify_stamps::armed();
+            std::thread::scope(|scope| {
+                let beside = scope.spawn(move || {
+                    let mut lap = Lap::start();
+                    if armed {
+                        verify_stamps::record_with_census(|| upper(&mut lap))
+                    } else {
+                        (upper(&mut lap), Vec::new(), Vec::new())
+                    }
+                });
+                let folded = fold_in_pieces(plan, shape, &mut lap);
+                let upper = beside.join().unwrap_or_else(|panic| {
+                    (
+                        Err(format!(
+                            "the verifier's derivation panicked on this statement (levels 2 on: \
+                             {}): refused",
+                            panic
+                                .downcast_ref::<String>()
+                                .map(String::as_str)
+                                .or_else(|| panic.downcast_ref::<&str>().copied())
+                                .unwrap_or("no message")
+                        )),
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                });
+                (folded, upper)
+            })
+        } else {
+            let folded = fold_in_pieces(plan, shape, &mut lap);
+            let upper = match folded {
+                Ok(_) => upper(&mut lap),
+                Err(_) => Err(String::new()),
+            };
+            (folded, (upper, Vec::new(), Vec::new()))
         };
-        (folded, (upper, Vec::new(), Vec::new()))
+    (folded, upper)
     };
     let ((level1, tables, values), level1_points) = folded?;
     let (upper, stamps, census) = upper;

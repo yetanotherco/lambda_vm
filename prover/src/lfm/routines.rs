@@ -289,6 +289,7 @@ impl Census {
 
     /// The census as one JSON value, against a program of `program_rows`
     /// instructions (by chip).
+    #[cfg(test)]
     pub(crate) fn report(&self, program_rows: &[usize; NUM_CHIPS]) -> serde_json::Value {
         let mut keys = Vec::new();
         let mut instances = 0usize;
@@ -1962,6 +1963,94 @@ pub(crate) mod structured {
         }
         let q = sw - FEE::from(a as u64) * &w;
         (w, q)
+    }
+
+    /// A9: level 1 for the verifier under the slot layout: the walk without
+    /// the routine bodies, the shape from its rows, every table's
+    /// instruction columns at the file's points. Returns the shape-only
+    /// build, the digested tables, their values and the points a table.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn level1(
+        plan: &crate::lfm::whir_block::WhirBlockPlan,
+        stop: crate::lfm::levels::LevelStop,
+        last: crate::lfm::last_level::LastLevel,
+        points: &[Vec<FEE>],
+        grouped: bool,
+    ) -> Result<
+        (
+            crate::lfm::wlfm::WlfmBuild,
+            Vec<(usize, u8, usize)>,
+            Vec<Vec<FEE>>,
+            Vec<Vec<FEE>>,
+        ),
+        String,
+    > {
+        use crate::lfm::pieces::fixed_sums;
+        use crate::lfm::wlfm::{ProgramRows, check_digested_points, table_rows, wlfm_chunk_log};
+        let t0 = std::time::Instant::now();
+        let mut b = plan.closed_block_builder();
+        let b3_lean = b.b3_lean();
+        b.set_routine_skip();
+        plan.walk_closed_onto(&mut b)?;
+        let walk = t0.elapsed().as_secs_f64();
+        let (instrs, reads, next, rt, zero) = b.finish_skipped();
+        let laid = lay_out_skipped(instrs, reads, next, rt, zero);
+        let layout = t0.elapsed().as_secs_f64() - walk;
+        let totals = laid.totals;
+        let width = emit_rows(&[], 0).into_array().map(|b| b.width);
+        let rows = ProgramRows {
+            real: totals,
+            width,
+            greedy_lean_tail: false,
+        };
+        let build = crate::lfm::levels::build_level_shape(
+            &rows,
+            crate::lfm::levels::level_rounds(plan),
+            (stop, 1),
+            last,
+            Some(*plan.id()),
+        )?;
+        let points: Vec<Vec<FEE>> = if grouped {
+            crate::lfm::wlfm::expand_group_points(&build.artifacts, points)?
+        } else {
+            points.to_vec()
+        };
+        let tables = check_digested_points(&build.artifacts, &points)?;
+        let frame = LevelFrame::new(
+            table_rows(&rows, wlfm_chunk_log()).0,
+            &build.artifacts.counts,
+            &points,
+            totals,
+            b3_lean,
+        )
+        .map_err(|r| r.text())?;
+        let shape = t0.elapsed().as_secs_f64() - walk - layout;
+        let mut stamps = Stamps::default();
+        let mut sums = fold_level(laid, &frame, &points, &build.artifacts.counts, &mut stamps)?;
+        for (tab, v) in fixed_sums(&frame).map_err(|r| r.text())? {
+            sums.insert(tab, v);
+        }
+        let values = tables
+            .iter()
+            .map(|&(t, _, count)| sums.remove(&t).unwrap_or_else(|| vec![FEE::zero(); count]))
+            .collect();
+        if std::env::var_os("POCA_STAMPS").is_some() {
+            eprintln!(
+                "POCA level 1: walk {:.1} ms, layout {:.1}, shape {:.1}, fold {:.1} (residue {:.1}, slots {:.1}, seq {:.1}, templates {:.1}, contract {:.1}, extras {:.1}), total {:.1} ms",
+                walk * 1e3,
+                layout * 1e3,
+                shape * 1e3,
+                (t0.elapsed().as_secs_f64() - walk - layout - shape) * 1e3,
+                stamps.residue * 1e3,
+                stamps.slots * 1e3,
+                stamps.seq * 1e3,
+                stamps.templates * 1e3,
+                stamps.contract * 1e3,
+                stamps.extras * 1e3,
+                t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        Ok((build, tables, values, points))
     }
 
     /// Seconds by part.
