@@ -755,6 +755,9 @@ fn cmd_prove_block_levels(
 
     let run = prove_blake3_block_compression(&elf, &input, level, stream_wrap)
         .map_err(|e| format!("Block proof failed: {e}"))?;
+    if let Ok(prefix) = std::env::var("POC_CAPTURE") {
+        prover::lfm::levels::poc_capture(&run, &prefix)?;
+    }
     let file = BlockLevelsFile::of_compression(&run, level)?;
     let bytes = file.to_published_bytes(level)?;
     std::fs::write(output, &bytes).map_err(|e| format!("Failed to write {output:?}: {e}"))?;

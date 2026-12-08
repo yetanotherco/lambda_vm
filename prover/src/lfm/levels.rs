@@ -2813,6 +2813,60 @@ pub(crate) fn prove_levels(
 /// The last-level format of the CLI's BLAKE3 block proof.
 pub const DEFAULT_BLOCK_LAST: LastLevel = LastLevel::pinned();
 
+/// PoC C piece 1: saves the ordinary inner L2 proof of a compression-4 run
+/// (`{prefix}-L2.rkyv`) and the final one (`{prefix}-L3.rkyv`), and checks
+/// the captured L2 natively under the prover's own L2 build.
+pub fn poc_capture(run: &LevelsRun, prefix: &str) -> Result<(), String> {
+    if run.proofs.len() < 3 {
+        return Err(format!("capture needs >= 3 levels, run has {}", run.proofs.len()));
+    }
+    for (k, name) in [(1usize, "L2"), (2, "L3")] {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&run.proofs[k])
+            .map_err(|e| format!("capture {name}: {e}"))?;
+        let path = format!("{prefix}-{name}.rkyv");
+        std::fs::write(&path, &bytes).map_err(|e| format!("{path}: {e}"))?;
+        eprintln!(
+            "POC_CAPTURE {name} {path} {} B rkyv, {} public words, tables {}",
+            bytes.len(),
+            run.proofs[k].public_words.len(),
+            run.levels[k].build.artifacts.table_num_vars.len()
+        );
+    }
+    let t = std::time::Instant::now();
+    let l2 = &run.proofs[1];
+    verify_wlfm(&run.levels[1].build.artifacts, l2, &l2.public_words)
+        .map_err(|e| format!("captured L2 does not verify under its build: {e}"))?;
+    eprintln!(
+        "POC_CAPTURE L2 native verify OK in {:.3} ms (prover's own build)",
+        t.elapsed().as_secs_f64() * 1e3
+    );
+    Ok(())
+}
+
+/// PoC C piece 1 reload: the captured L2 at `path`, verified natively under
+/// the level-2 build this verifier derived itself.
+fn poc_reload_l2(path: &str, artifacts: &WlfmArtifacts) {
+    let run = || -> Result<(usize, f64, Vec<f64>), String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        let proof: WlfmProof = rkyv::from_bytes::<WlfmProof, rkyv::rancor::Error>(&bytes)
+            .map_err(|e| format!("decode: {e}"))?;
+        let mut times = Vec::new();
+        for _ in 0..6 {
+            let t = std::time::Instant::now();
+            verify_wlfm(artifacts, &proof, &proof.public_words)
+                .map_err(|e| format!("verify: {e}"))?;
+            times.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        Ok((bytes.len(), times[0], times[1..].to_vec()))
+    };
+    match run() {
+        Ok((n, first, warm)) => eprintln!(
+            "POC_RELOAD L2 {path} ({n} B) verifies under the derived level-2 build: first {first:.3} ms, warm {warm:.3?} ms"
+        ),
+        Err(e) => eprintln!("POC_RELOAD L2 {path} REFUSED: {e}"),
+    }
+}
+
 /// Verify a version-5 file under the profile named by its header.
 ///
 /// Proof only: no chain configuration policy is applied. For the ethrex
@@ -3421,6 +3475,11 @@ fn upper_levels(
             child.artifacts.bound,
         )?;
         stamp_build(index, &level.build, lap);
+        if index == 2 {
+            if let Ok(path) = std::env::var("POC_L2_PROOF") {
+                poc_reload_l2(&path, &level.build.artifacts);
+            }
+        }
         let Level { program, build } = level;
         drop(program);
         // Hand back the program's pages (level 2's is the largest freed block).
