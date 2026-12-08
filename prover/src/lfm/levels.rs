@@ -3739,6 +3739,7 @@ pub(crate) fn fold_in_pieces<'a>(
         let out = plan.emit_part_alone(
             of,
             PartAlone::Group(groups[i]),
+            &front,
             first,
             pieces.starts[k].cap_tables,
             &taken[..ends[k]],
@@ -3873,6 +3874,7 @@ pub(crate) fn fold_in_pieces<'a>(
     let tail = plan.emit_part_alone(
         of,
         PartAlone::Tail(&outputs),
+        &front,
         pieces.first_addrs[k],
         pieces.starts[k].cap_tables,
         &taken[..ends[k]],

@@ -1199,14 +1199,17 @@ impl WhirBlockPlan {
     /// emitters carry nothing from one part to the next but those (the count
     /// pass's own rule, [`Self::count_parts`]). With `folder`, the part is
     /// folded as it is emitted ([`super::builder::LfmBuilder::fold_from_here`])
-    /// and its sealed piece holds no instruction. Returns the sealed part, the
-    /// folder, a group's bus fractions, and the addresses and arena lengths
-    /// at its end.
+    /// and its sealed piece holds no instruction. The builder's own opening
+    /// part must be `reference`, the one the join checks
+    /// ([`Self::emit_front_alone`]): the same addresses, instructions and
+    /// reads. Returns the sealed part, the folder, a group's bus fractions,
+    /// and the addresses and arena lengths at its end.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_part_alone(
         &self,
         of: PartsOf,
         part: PartAlone<'_>,
+        reference: &super::pieces::SealedPiece,
         first: u64,
         cap_tables: u64,
         consts: &[([u64; 4], u64)],
@@ -1217,7 +1220,19 @@ impl WhirBlockPlan {
         let mut b = self.leaf_builder();
         let mut front_at = 0u32;
         let front = emit_leaf_front(&mut b, self, &mut front_at)?;
-        drop(b.seal());
+        let copy = b.seal();
+        if (copy.first_addr, copy.end_addr) != (reference.first_addr, reference.end_addr)
+            || copy.instrs != reference.instrs
+            || copy.reads != reference.reads
+            || copy.outside != reference.outside
+        {
+            return Err(
+                "not admissible (level 1 in pieces): a part's opening part is not the one the \
+                 join checks"
+                    .into(),
+            );
+        }
+        drop(copy);
         b.resume_at(first, cap_tables, consts)?;
         let folding = folder.is_some();
         if let Some(folder) = folder {

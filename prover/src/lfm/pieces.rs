@@ -1292,7 +1292,6 @@ pub(crate) struct PartFolder<Fr: std::ops::Deref<Target = LevelFrame>> {
     max_hint: HashMap<u32, u32>,
     reads_total: u64,
     index: usize,
-    publishes: bool,
     error: Option<Refusal>,
     writes: Vec<Addr>,
     reads: Vec<Addr>,
@@ -1330,7 +1329,6 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
             max_hint: HashMap::new(),
             reads_total: 0,
             index: 0,
-            publishes: false,
             error: None,
             writes: Vec::new(),
             reads: Vec::new(),
@@ -1348,9 +1346,9 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
         &self.made
     }
 
-    /// Whether the part publishes a word.
+    /// Whether the part publishes a word (a row of the public chip).
     pub(crate) fn publishes(&self) -> bool {
-        self.publishes
+        self.rank[chip::PUBLIC] > 0
     }
 
     fn is_written(&self, k: usize) -> bool {
@@ -1373,6 +1371,7 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
         let (first, end) = (self.first, self.end);
         let rank_before = self.rank;
         let caps_before = self.cap_tables;
+        let mut cap_instrs = 0u64;
         for instr in instrs {
             let idx = self.index;
             self.index += 1;
@@ -1405,7 +1404,9 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
                 }
                 if r >= first {
                     let k = (r - first) as usize;
-                    self.recount[k] = self.recount[k].saturating_add(1);
+                    self.recount[k] = self.recount[k].checked_add(1).ok_or_else(|| {
+                        Refusal::Piece(format!("address {r}'s reads overflow a count"))
+                    })?;
                     if !self.is_written(k) {
                         self.held_reads.push((r, idx, min_write));
                         continue;
@@ -1423,8 +1424,15 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
                     .into());
                 }
             }
-            // The rows' bookkeeping: each written cell's slot.
+            // The rows' bookkeeping: each written cell's slot. An instruction
+            // that writes takes a row of its own (an empty cap table would
+            // give its handle the next table's row).
             let (c, n) = chip_rows_of(instr);
+            if n == 0 && !self.writes.is_empty() {
+                return piece_err(format!(
+                    "instruction {idx} writes and takes no row of chip {c}"
+                ));
+            }
             match instr {
                 Instr::Select { .. } | Instr::Mux { .. } => {
                     for &Addr(w) in &self.writes {
@@ -1444,8 +1452,7 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
                     let m = self.max_hint.entry(*arena).or_insert(*index);
                     *m = (*m).max(*index);
                 }
-                Instr::CapTable(t) if !t.nodes.is_empty() => self.cap_tables += 1,
-                Instr::Public { .. } => self.publishes = true,
+                Instr::CapTable(_) => cap_instrs += 1,
                 _ => {}
             }
             let row = self.rank[c];
@@ -1468,17 +1475,17 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
         #[allow(unused_mut)]
         let mut groups = rows.take_groups().into_array_owned();
         #[cfg(test)]
-        if let Some(f) = row_faults::get()
-            && f.first_addr == first
-            && f.chip != chip::SELECT
-            && f.chip != chip::MUX
-            && !self.slots_hold(f.chip, f.col, f.row)
-            && let Some(local) = f.row.checked_sub(rank_before[f.chip])
-            && let Some(cell) = groups[f.chip]
-                .data
-                .get_mut(local * groups[f.chip].width + f.col)
-        {
-            *cell = FE::from(f.value);
+        for f in row_faults::both().into_iter().flatten() {
+            if f.first_addr == first
+                && f.chip != chip::SELECT
+                && f.chip != chip::MUX
+                && let Some(local) = f.row.checked_sub(rank_before[f.chip])
+                && let Some(cell) = groups[f.chip]
+                    .data
+                    .get_mut(local * groups[f.chip].width + f.col)
+            {
+                *cell = FE::from(f.value);
+            }
         }
         let groups = LfmColumnGroups::from_array(groups);
         validator::check_group_shapes(&groups, instrs)?;
@@ -1491,6 +1498,24 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
             },
             self.frame.lean_tables,
         )?;
+        // Check 9 on the matrix: every multiplicity cell of every chip is
+        // zero as emitted (the counts are folded at their slots at the
+        // part's end, and bounded there).
+        validator::check_mult_ranges_under(&groups, 0)?;
+        // The cap tables, counted from the matrix: index-0 rows, one a table
+        // instruction.
+        let tables = (0..groups.cap.real_rows)
+            .filter(|&row| {
+                GoldilocksField::canonical(groups.cap.at(row, super::layout::cap::INDEX).value())
+                    == 0
+            })
+            .count() as u64;
+        if tables != cap_instrs {
+            return piece_err(format!(
+                "a chunk's cap rows open {tables} tables for {cap_instrs} table instructions"
+            ));
+        }
+        self.cap_tables += tables;
         for (c, group) in groups.as_array().into_iter().enumerate() {
             if c == chip::SELECT || c == chip::MUX {
                 continue;
@@ -1515,15 +1540,6 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
         Ok(())
     }
 
-    /// Tests only: whether some written cell's multiplicity sits at the
-    /// part's row `row` of chip `c`, column `col`.
-    #[cfg(test)]
-    fn slots_hold(&self, c: usize, col: usize, row: usize) -> bool {
-        self.slots
-            .iter()
-            .any(|&s| s != 0 && s != SLOT_HELD && unpack_slot(s) == (c, col, row))
-    }
-
     /// The part's end: [`consume`]'s checks that need the builder's counts,
     /// and its output. `reads` are the builder's counts of the part's cells,
     /// by address from the part's first; `outside` its counts of the cells
@@ -1540,7 +1556,10 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
             return Err(refusal);
         }
         let (first, end) = (self.first, self.end);
-        let len = (end - first) as usize;
+        let len = end
+            .checked_sub(first)
+            .ok_or_else(|| Refusal::Piece("a piece ends before it starts".into()))?
+            as usize;
         if reads.len() != len {
             return piece_err(format!(
                 "a piece of {len} addresses carries {} read counts",
@@ -1558,8 +1577,13 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
                 return piece_err(format!("a later read of address {a} outside the piece"));
             }
             let k = (a - first) as usize;
-            counts[k] += n;
-            self.recount[k] = self.recount[k].saturating_add(n as u32);
+            counts[k] = counts[k]
+                .checked_add(n)
+                .ok_or_else(|| Refusal::Piece(format!("address {a}'s reads overflow a count")))?;
+            self.recount[k] = u32::try_from(n)
+                .ok()
+                .and_then(|n| self.recount[k].checked_add(n))
+                .ok_or_else(|| Refusal::Piece(format!("address {a}'s reads overflow a count")))?;
         }
         // The select pass over the held selects and muxes, by the builder's
         // counts; an output it drops is unwritten.
@@ -1713,9 +1737,6 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
         }
         // Check 9 on every other multiplicity, then their fold at their
         // slots: the multiplicity columns' share of the sums.
-        #[cfg(test)]
-        let fault = row_faults::get()
-            .filter(|f| f.first_addr == first && f.chip != chip::SELECT && f.chip != chip::MUX);
         let bound = self.frame.mult_bound;
         let mut located: [Option<(usize, usize, usize)>; NUM_CHIPS] = [None; NUM_CHIPS];
         for (k, (&slot, &count)) in self.slots.iter().zip(&counts).enumerate() {
@@ -1723,14 +1744,7 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
                 continue;
             }
             let (c, col, row) = unpack_slot(slot);
-            #[allow(unused_mut)]
-            let mut mult = count;
-            #[cfg(test)]
-            if let Some(f) = fault
-                && (f.chip, f.col, f.row) == (c, col, row)
-            {
-                mult = f.value;
-            }
+            let mult = count;
             if mult > bound {
                 return Err(LfmViolation::MultOutOfRange {
                     chip: CHIP_NAMES[c],
@@ -1893,7 +1907,12 @@ pub(crate) fn const_seats(
                     let local = at
                         .checked_sub(reused)
                         .ok_or("a constant before the constants an earlier part made")?;
-                    own.push((value, plan.first_addrs[k] + local));
+                    own.push((
+                        value,
+                        plan.first_addrs[k]
+                            .checked_add(local)
+                            .ok_or("a constant's address overflows")?,
+                    ));
                 } else {
                     reused += 1;
                 }
@@ -1935,6 +1954,135 @@ pub(crate) fn check_seats(piece: &SealedPiece, seats: &[([u64; 4], u64)]) -> Res
     Ok(())
 }
 
+/// Tests only: [`mult_slots`] against today's encoder.
+#[cfg(test)]
+mod slot_tests {
+    use super::super::instr::{
+        B3lBlock, B3lCv, B3lOperands, B3lReversed, BaseOp, CapTableOperands, ExtOp,
+    };
+    use super::super::layout;
+    use super::*;
+
+    /// ★ For every instruction kind that writes and takes its own rows, each
+    /// output's multiplicity sits where [`mult_slots`] puts it: the column
+    /// the encoder moves when that output's multiplicity goes from 0 to 1
+    /// ([`count_column`], read off [`emit_rows`]), a multiplicity column of
+    /// the chip ([`validator::mult_columns`]), on the instruction's first
+    /// row; and no two outputs share a cell.
+    #[test]
+    fn every_output_sits_in_its_encoder_column() {
+        let a = |n: u64| Addr(n);
+        let instrs = vec![
+            Instr::Const {
+                out: a(100),
+                value: [FE::one(); 4],
+                mult: 0,
+            },
+            Instr::BaseAlu {
+                op: BaseOp::MulAdd,
+                out: a(101),
+                a: a(1),
+                b: a(2),
+                c: a(3),
+                mult: 0,
+            },
+            Instr::ExtAlu {
+                op: ExtOp::Mul,
+                out: a(102),
+                a: a(1),
+                b: a(2),
+                c: a(0),
+                mult: 0,
+            },
+            Instr::Hint {
+                arena: 0,
+                index: 3,
+                out: a(103),
+                mult: 0,
+            },
+            Instr::Pack {
+                lanes: [a(1), a(2), a(3), a(4)],
+                out: a(104),
+                mult: 0,
+            },
+            Instr::Unpack {
+                input: a(5),
+                outs: [a(105), a(106), a(107), a(108)],
+                mults: [0; 4],
+            },
+            Instr::CapRead {
+                handle: a(6),
+                index: a(7),
+                out: a(109),
+                mult: 0,
+            },
+            Instr::CapTable(Box::new(CapTableOperands {
+                tag: 0,
+                nodes: vec![a(1), a(2), a(3)],
+                handle: a(110),
+                handle_mult: 0,
+            })),
+            Instr::BitDec {
+                input: a(8),
+                bits: (0..5).map(|i| (a(111 + i), 0)).collect(),
+                halves: Some([(a(116), 0), (a(117), 0)]),
+            },
+            Instr::B3l(Box::new(B3lOperands {
+                cv: B3lCv::Iv,
+                block: B3lBlock::Lanes([a(1), a(2), a(3), a(4)]),
+                block_len: 64,
+                flags: 0,
+                outs: [a(118), a(119)],
+                mults: [0; layout::b3l::DIGEST_WORDS],
+                rev: Some(B3lReversed {
+                    outs: [a(120), a(121)],
+                    mults: [0; layout::b3l::DIGEST_WORDS],
+                }),
+            })),
+        ];
+        let mut checked = 0usize;
+        for instr in &instrs {
+            let (c, n) = chip_rows_of(instr);
+            assert!(n > 0, "{instr:?} takes rows");
+            let groups = LfmColumnGroups::from_array(
+                emit_rows(std::slice::from_ref(instr), 0)
+                    .into_array()
+                    .map(|b| b.unpadded()),
+            );
+            let chip_cols = validator::mult_columns(&groups)
+                .into_iter()
+                .find(|(name, _, _)| *name == CHIP_NAMES[c])
+                .map(|(_, _, cols)| cols)
+                .unwrap_or_default();
+            let mut writes = Vec::new();
+            instr.writes_into(&mut writes);
+            let mut slots = Vec::new();
+            mult_slots(instr, 0, |addr, col, row| slots.push((addr, col, row)));
+            assert_eq!(
+                slots.iter().map(|s| s.0).collect::<Vec<_>>(),
+                writes,
+                "{instr:?}: a slot for each output, in order"
+            );
+            let mut cells = std::collections::HashSet::new();
+            for &(addr, col, row) in &slots {
+                assert_eq!(row, 0, "{instr:?}: the multiplicity on the first row");
+                let want = count_column(instr, addr).expect("the encoder's column");
+                assert_eq!(col, want, "{instr:?}: output {addr:?}'s column");
+                assert!(
+                    chip_cols.contains(&col),
+                    "{instr:?}: column {col} is a multiplicity column"
+                );
+                assert!(
+                    cells.insert((row, col)),
+                    "{instr:?}: two outputs share a cell"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 22, "every output of every kind");
+    }
+}
+
 /// Tests only: one cell of one piece's rows changed after they are made,
 /// before they are checked, on this thread ([`consume`]).
 #[cfg(test)]
@@ -1952,10 +2100,30 @@ pub(crate) mod row_faults {
 
     std::thread_local! {
         static FAULT: std::cell::Cell<Option<RowFault>> = const { std::cell::Cell::new(None) };
+        /// A second cell changed beside the first, for the folder's rows
+        /// only ([`with_two`]).
+        static SECOND: std::cell::Cell<Option<RowFault>> = const { std::cell::Cell::new(None) };
     }
 
     pub(crate) fn get() -> Option<RowFault> {
         FAULT.with(std::cell::Cell::get)
+    }
+
+    /// The folder's faults: the first, then the second.
+    pub(crate) fn both() -> [Option<RowFault>; 2] {
+        [get(), SECOND.with(std::cell::Cell::get)]
+    }
+
+    /// Runs `f` with two cells changed in the folder's rows.
+    pub(crate) fn with_two<R>(first: RowFault, second: RowFault, f: impl FnOnce() -> R) -> R {
+        struct Restore(Option<RowFault>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                SECOND.with(|c| c.set(self.0));
+            }
+        }
+        let _restore = Restore(SECOND.with(|c| c.replace(Some(second))));
+        with(first, f)
     }
 
     /// Runs `f` with `fault` set on this thread.
