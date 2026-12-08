@@ -1599,7 +1599,10 @@ where
             }));
         }
         let mut workers = workers.into_iter();
-        let mut polys = Vec::with_capacity(tables.len());
+        // Every table's grid pass is queued, each on its table's stream, before
+        // any is read back, so they run side by side on the card; the rounds
+        // are made in table order all the same.
+        let mut queued = Vec::with_capacity(tables.len());
         for (t, table) in tables.iter().enumerate() {
             let n = table.num_vars();
             let pairs = &pairs[t];
@@ -1651,7 +1654,7 @@ where
             );
             let mut weight_points: Vec<&[FieldElement<E>]> = vec![xi_t];
             weight_points.extend(eq_points);
-            polys.push(front_loaded::TableRounds::new_with_rules(
+            queued.push(front_loaded::TableRounds::queue_with_rules(
                 rules,
                 lambdas,
                 &claim,
@@ -1662,6 +1665,10 @@ where
                 fused,
                 || table.trace.factors(),
             )?);
+        }
+        let mut polys = Vec::with_capacity(tables.len());
+        for rounds in queued {
+            polys.push(rounds.finish()?);
         }
         split.zc_setup += started.elapsed().as_secs_f64();
         let mut grid_splits = 0;

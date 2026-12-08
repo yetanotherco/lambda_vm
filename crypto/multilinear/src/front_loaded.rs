@@ -152,6 +152,94 @@ pub enum TableRounds<'a, E: IsField> {
     },
 }
 
+/// A table's rounds with the card's grid pass queued
+/// ([`TableRounds::queue_with_rules`]): ready already on the host, or the fused
+/// stepper with what the host needs should the read-back decline.
+pub enum QueuedRounds<'a, E: IsField, P> {
+    Ready(TableRounds<'a, E>),
+    #[cfg(feature = "cuda")]
+    Fused(Box<QueuedFused<'a, E, P>>),
+    /// No card: nothing is ever queued.
+    #[cfg(not(feature = "cuda"))]
+    #[doc(hidden)]
+    Never(std::convert::Infallible, std::marker::PhantomData<P>),
+}
+
+/// [`QueuedRounds::Fused`]'s parts.
+#[cfg(feature = "cuda")]
+#[doc(hidden)]
+pub struct QueuedFused<'a, E: IsField, P> {
+    stepper: crate::gpu_fused::QueuedStepper<'a, E>,
+    rules: TableRules<'a, E>,
+    lambdas: Vec<FieldElement<E>>,
+    degree: usize,
+    num_vars: usize,
+    weights: Vec<Vec<FieldElement<E>>>,
+    factors: P,
+}
+
+impl<'a, E, P> QueuedRounds<'a, E, P>
+where
+    E: IsField + 'static,
+    FieldElement<E>: Send + Sync,
+    P: FnOnce() -> Result<Vec<crate::mle::Mle<E>>, Error>,
+{
+    /// Reads the grid pass back and makes the table's rounds; a read the card
+    /// declines makes the host's, as [`TableRounds::new_with_rules`].
+    pub fn finish(self) -> Result<TableRounds<'a, E>, Error> {
+        match self {
+            Self::Ready(rounds) => Ok(rounds),
+            #[cfg(not(feature = "cuda"))]
+            Self::Never(never, _) => match never {},
+            #[cfg(feature = "cuda")]
+            Self::Fused(queued) => {
+                let QueuedFused {
+                    stepper,
+                    rules,
+                    lambdas,
+                    degree,
+                    num_vars,
+                    weights,
+                    factors,
+                } = *queued;
+                match stepper.finish() {
+                    Ok(Ok(stepper)) => {
+                        crate::whir_split::bump(&crate::whir_split::ZC_FUSED);
+                        let (batched, scoped) = match rules {
+                            TableRules::Immediate(rules) => (
+                                Some(crate::batch::Batched::new(Vec::new(), rules, lambdas)?),
+                                None,
+                            ),
+                            TableRules::Scoped(scoped) => (None, Some(scoped)),
+                        };
+                        let long = stepper.long();
+                        Ok(TableRounds::Fused {
+                            stepper: Some(Box::new(stepper)),
+                            batched,
+                            scoped,
+                            degree,
+                            vars: num_vars,
+                            long,
+                        })
+                    }
+                    Ok(Err(error)) => Err(error),
+                    Err(decline) => {
+                        crate::gpu_fused::note_decline();
+                        crate::whir_split::bump(&crate::whir_split::ZC_FUSED_DECLINED);
+                        let weights: Vec<&[FieldElement<E>]> =
+                            weights.iter().map(Vec::as_slice).collect();
+                        let rounds = TableRounds::host(rules, lambdas, &weights, factors)?;
+                        if crate::gpu_fused::worth_fused_rounds(num_vars) {
+                            decline.note_host(num_vars);
+                        }
+                        Ok(rounds)
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl<'a, E> TableRounds<'a, E>
 where
     E: IsField + 'static,
@@ -212,6 +300,32 @@ where
         B: IsField + math::field::traits::IsSubFieldOf<E> + 'static,
         P: FnOnce() -> Result<Vec<crate::mle::Mle<E>>, Error>,
     {
+        Self::queue_with_rules(
+            rules, lambdas, claim, weights, num_vars, device, columns, fused, factors,
+        )?
+        .finish()
+    }
+
+    /// [`new_with_rules`](Self::new_with_rules) with the card's grid pass
+    /// queued and not read back: the batched argue queues every table's, each
+    /// on its own stream, before it finishes any ([`QueuedRounds::finish`]),
+    /// so the grid passes run side by side. The rounds are the same.
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_with_rules<B, P>(
+        rules: TableRules<'a, E>,
+        lambdas: Vec<FieldElement<E>>,
+        claim: &FieldElement<E>,
+        weights: &[&[FieldElement<E>]],
+        num_vars: usize,
+        device: Option<&'a crate::gpu::DeviceFactors>,
+        columns: Option<&'a crate::gpu::ColumnFactors>,
+        fused: Option<crate::gpu_fused::FusedInput<'_, B, E>>,
+        factors: P,
+    ) -> Result<QueuedRounds<'a, E, P>, Error>
+    where
+        B: IsField + math::field::traits::IsSubFieldOf<E> + 'static,
+        P: FnOnce() -> Result<Vec<crate::mle::Mle<E>>, Error>,
+    {
         // The fused rounds read the lifted factors when a device holds them,
         // else the table's base columns where they lie (no lift).
         #[cfg(feature = "cuda")]
@@ -229,7 +343,7 @@ where
                 TableRules::Scoped(scoped) => scoped.degree,
             };
             let check = crate::gpu_fused::argue_fused_xcheck();
-            match crate::gpu_fused::FusedStepper::new(
+            match crate::gpu_fused::FusedStepper::queue(
                 source,
                 input,
                 &lambdas,
@@ -238,23 +352,15 @@ where
                 check,
             ) {
                 Ok(Ok(stepper)) => {
-                    crate::whir_split::bump(&crate::whir_split::ZC_FUSED);
-                    let (batched, scoped) = match rules {
-                        TableRules::Immediate(rules) => (
-                            Some(crate::batch::Batched::new(Vec::new(), rules, lambdas)?),
-                            None,
-                        ),
-                        TableRules::Scoped(scoped) => (None, Some(scoped)),
-                    };
-                    let long = stepper.long();
-                    return Ok(Self::Fused {
-                        stepper: Some(Box::new(stepper)),
-                        batched,
-                        scoped,
+                    return Ok(QueuedRounds::Fused(Box::new(QueuedFused {
+                        stepper,
+                        rules,
+                        lambdas,
                         degree,
-                        vars: num_vars,
-                        long,
-                    });
+                        num_vars,
+                        weights: weights.iter().map(|w| w.to_vec()).collect(),
+                        factors,
+                    })));
                 }
                 Ok(Err(error)) => return Err(error),
                 Err(decline) => {
@@ -269,7 +375,28 @@ where
                 .filter(|_| crate::gpu_fused::argue_fused())
                 .map(|_| crate::gpu_fused::ZerocheckDecline::no_factors())
         };
-        let _ = (device, columns, &fused, claim, num_vars);
+        let _ = (device, columns, &fused, claim);
+        let rounds = Self::host(rules, lambdas, weights, factors)?;
+        #[cfg(feature = "cuda")]
+        if let Some(decline) = decline
+            && crate::gpu_fused::worth_fused_rounds(num_vars)
+        {
+            decline.note_host(num_vars);
+        }
+        let _ = num_vars;
+        Ok(QueuedRounds::Ready(rounds))
+    }
+
+    /// The host's rounds over `factors()` and one `eq` factor a weight point.
+    fn host<P>(
+        rules: TableRules<'a, E>,
+        lambdas: Vec<FieldElement<E>>,
+        weights: &[&[FieldElement<E>]],
+        factors: P,
+    ) -> Result<Self, Error>
+    where
+        P: FnOnce() -> Result<Vec<crate::mle::Mle<E>>, Error>,
+    {
         let mut polys = factors()?;
         for weight in weights {
             polys.push(crate::eq::eq_mle(weight)?);
@@ -278,12 +405,6 @@ where
             TableRules::Immediate(rules) => crate::batch::Batched::new(polys, rules, lambdas)?,
             TableRules::Scoped(scoped) => scoped.finish(polys)?,
         };
-        #[cfg(feature = "cuda")]
-        if let Some(decline) = decline
-            && crate::gpu_fused::worth_fused_rounds(num_vars)
-        {
-            decline.note_host(num_vars);
-        }
         Ok(Self::Host(batched))
     }
 
