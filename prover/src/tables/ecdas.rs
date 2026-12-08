@@ -1272,18 +1272,21 @@ fn generate_halves_rows_of<R: EcdasRow + Sync>(
     let (_, hi_zero) = split_carry(0);
     // The fill can run twice (a packed write that misses its widths is
     // written again); the first problem is kept.
-    let problem = std::cell::RefCell::new(None::<String>);
+    let problem = std::sync::Mutex::new(None::<String>);
     let note = |row_idx: usize, timestamp: u64, what: String| {
-        let mut p = problem.borrow_mut();
+        let mut p = problem.lock().unwrap_or_else(|e| e.into_inner());
         if p.is_none() {
             *p = Some(format!(
                 "ECDAS step {row_idx} (timestamp {timestamp}) {what}"
             ));
         }
     };
-    let table = generate_main!(form, &WIDTHS_HALVES, num_rows, h::NUM_COLUMNS, |table| {
+    // The rows filled in parts at once: a row reads its own step alone.
+    let bounds = super::gpack::row_bounds_at(num_rows, 1 << 14, super::gpack::SPLIT_MAX_PARTS);
+    let table = super::gpack::generate_main_rows!(form, &WIDTHS_HALVES, num_rows, h::NUM_COLUMNS, &bounds, |table, range| {
         let table = &mut OutOfLineCells(table);
-        for (row_idx, row) in rows.iter().enumerate() {
+        for row_idx in range.start.min(n)..range.end.min(n) {
+            let row = &rows[row_idx];
             let s = row.step_bytes();
             if check && s.op == DEFERRED_ECREC_OP {
                 note(
@@ -1333,7 +1336,7 @@ fn generate_halves_rows_of<R: EcdasRow + Sync>(
             table.set_fe(row_idx, h::MU, FE::one());
         }
         // Padding rows: q = 0, op = 1, μ = 0, every carry zero.
-        for row_idx in n..num_rows {
+        for row_idx in range.start.max(n)..range.end {
             table.set_byte(row_idx, h::OP, 1);
             for &(_, hi, _) in &h::RELATIONS {
                 for k in 0..HALVES_CARRIES {
@@ -1342,7 +1345,7 @@ fn generate_halves_rows_of<R: EcdasRow + Sync>(
             }
         }
     });
-    (table, problem.into_inner())
+    (table, problem.into_inner().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// The bytes the limb form checks, in the order they are paired: `ROUND`, λ,
