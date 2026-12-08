@@ -1382,9 +1382,9 @@ fn poc_c_final_wrap_profiles() {
         for round in 0..=last {
             let index = if round == 0 { index } else { 0 };
             let root_rate = 2f64.powf(-((domain_logs[round] - vars) as f64) / 2.0);
-            let (best_den, best) = (12..=1000)
+            let (best_den, best) = (12usize..=1000)
                 .map(|den| {
-                    let eta = 1.0 / f64::from(den);
+                    let eta = 1.0 / den as f64;
                     let agreement = root_rate + eta;
                     let list = (1.0 / (2.0 * eta * root_rate)).floor();
                     let mut e = 0.0;
