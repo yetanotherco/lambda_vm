@@ -14,6 +14,7 @@ use serde_json::Value;
 use crate::client::{PostOutcome, Sink, printable};
 use crate::parse;
 use crate::payload::{BlockRef, Proved, Stage, verifier_id};
+use crate::resident::{Proof, ResidentProver};
 
 const WITNESS_TOOL_TIMEOUT: Duration = Duration::from_secs(180);
 const EXECUTE_VERIFY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -66,8 +67,9 @@ pub struct BlockReport {
     pub convert_ms: u64,
     /// The CLI's own proving time (execution, base and recursion levels).
     pub proving_time_ms: u64,
-    /// Wall time of the `cli prove` process (reads, posture, write included).
+    /// Wall time of the proving request (reads and writes included).
     pub prove_wall_ms: u64,
+    pub pool_lock_ms: Option<u64>,
     pub cycles: Option<u64>,
     pub verify_ms: u64,
     pub proof_bytes: usize,
@@ -93,6 +95,13 @@ fn run(
     run_command(Command::new(program).args(args), log, timeout, None)
 }
 
+pub(crate) fn without_secrets(command: &mut Command) -> &mut Command {
+    command
+        .env_remove("ETHPROOFS_API_KEY")
+        .env_remove("ETHPROOFS_RPC_URL")
+        .env_remove("SLACK_WEBHOOK_URL")
+}
+
 fn run_command(
     command: &mut Command,
     log: &Path,
@@ -109,10 +118,7 @@ fn run_command(
             .map_err(|e| format!("cannot redirect tool output: {e}"))
     };
     let start = Instant::now();
-    let mut child = command
-        .env_remove("ETHPROOFS_API_KEY")
-        .env_remove("ETHPROOFS_RPC_URL")
-        .env_remove("SLACK_WEBHOOK_URL")
+    let mut child = without_secrets(command)
         .stdout(redirect(&stdout)?)
         .stderr(redirect(&stderr)?)
         .spawn()
@@ -177,6 +183,26 @@ pub fn run_block(
     tools: &Tools,
     sink: &mut dyn Sink,
     log: &mut dyn Write,
+) -> Result<Option<BlockReport>, String> {
+    run_block_with(job, tools, sink, log, None)
+}
+
+pub fn run_block_resident(
+    job: &BlockJob,
+    tools: &Tools,
+    sink: &mut dyn Sink,
+    log: &mut dyn Write,
+    prover: &mut ResidentProver,
+) -> Result<Option<BlockReport>, String> {
+    run_block_with(job, tools, sink, log, Some(prover))
+}
+
+fn run_block_with(
+    job: &BlockJob,
+    tools: &Tools,
+    sink: &mut dyn Sink,
+    log: &mut dyn Write,
+    resident: Option<&mut ResidentProver>,
 ) -> Result<Option<BlockReport>, String> {
     if !(1..=4).contains(&job.compression) {
         return Err(format!(
@@ -266,28 +292,16 @@ pub fn run_block(
     let convert_ms = ran.ms;
 
     // The proof, timed by the CLI's own clock.
-    let proof_path = at(format!("proof_{n}.bin"));
+    let Proof {
+        path: proof_path,
+        proving_time_ms,
+        wall_ms: prove_wall_ms,
+        pool_lock_ms,
+    } = match resident {
+        Some(prover) => prover.prove(&input, job.prove_timeout)?,
+        None => prove_once(job, tools, &input)?,
+    };
     let compression = job.compression.to_string();
-    let ran = run_command(
-        Command::new(&tools.cli).env("LAMBDA_VM_CARDS", "0").args([
-            "prove".as_ref(),
-            job.elf.as_os_str(),
-            "--input".as_ref(),
-            input.as_os_str(),
-            "--output".as_ref(),
-            proof_path.as_os_str(),
-            "--compression".as_ref(),
-            compression.as_ref(),
-            "--time".as_ref(),
-        ]
-            as [&std::ffi::OsStr; 9]),
-        &at(format!("prove_{n}.log")),
-        job.prove_timeout,
-        None,
-    )?;
-    let proving_time_ms = parse::proving_time_ms(&ran.stdout)
-        .ok_or("`cli prove --time` printed no proving time; see the prove log")?;
-    let prove_wall_ms = ran.ms;
     let proof = std::fs::read(&proof_path)
         .map_err(|e| format!("cannot read the proof {}: {e}", proof_path.display()))?;
 
@@ -329,10 +343,11 @@ pub fn run_block(
     let proved_body_path = at(format!("proved_{n}.json"));
     std::fs::write(&proved_body_path, proved_body.to_string())
         .map_err(|e| format!("cannot write {}: {e}", proved_body_path.display()))?;
+    let pool_lock = pool_lock_ms.map_or_else(String::new, |ms| format!(" · pool lock {ms} ms"));
     let _ = writeln!(
         log,
         "ETHPROOFS BLOCK {n}: proving_time {proving_time_ms} ms (cli wall {prove_wall_ms} ms) · \
-         cycles {} · proof {} B · fetch {fetch_ms} ms · convert {convert_ms} ms · verify {verify_ms} ms · {}",
+         cycles {} · proof {} B · fetch {fetch_ms} ms · convert {convert_ms} ms · verify {verify_ms} ms{pool_lock} · {}",
         cycles.map_or("n/a".into(), |c| c.to_string()),
         proof.len(),
         printable(&proved_body),
@@ -346,6 +361,7 @@ pub fn run_block(
         convert_ms,
         proving_time_ms,
         prove_wall_ms,
+        pool_lock_ms,
         cycles,
         verify_ms,
         proof_bytes: proof.len(),
@@ -354,4 +370,35 @@ pub fn run_block(
         proved_body_path,
         outcomes,
     }))
+}
+
+fn prove_once(job: &BlockJob, tools: &Tools, input: &Path) -> Result<Proof, String> {
+    let n = job.block_number;
+    let proof_path = job.work_dir.join(format!("proof_{n}.bin"));
+    let compression = job.compression.to_string();
+    let ran = run_command(
+        Command::new(&tools.cli).env("LAMBDA_VM_CARDS", "0").args([
+            "prove".as_ref(),
+            job.elf.as_os_str(),
+            "--input".as_ref(),
+            input.as_os_str(),
+            "--output".as_ref(),
+            proof_path.as_os_str(),
+            "--compression".as_ref(),
+            compression.as_ref(),
+            "--time".as_ref(),
+        ]
+            as [&std::ffi::OsStr; 9]),
+        &job.work_dir.join(format!("prove_{n}.log")),
+        job.prove_timeout,
+        None,
+    )?;
+    let proving_time_ms = parse::proving_time_ms(&ran.stdout)
+        .ok_or("`cli prove --time` printed no proving time; see the prove log")?;
+    Ok(Proof {
+        path: proof_path,
+        proving_time_ms,
+        wall_ms: ran.ms,
+        pool_lock_ms: None,
+    })
 }

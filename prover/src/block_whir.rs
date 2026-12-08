@@ -4745,6 +4745,11 @@ pub(crate) fn prove_block_whir_observed_with(
     .and_then(todays)
 }
 
+/// The process's one-time pool lock duration, or zero before locking.
+pub fn pinned_pool_lock_seconds() -> f64 {
+    multilinear::pinned::stats().map_or(0.0, |pool| pool.lock_seconds)
+}
+
 /// Arm the page-locked pool before the block's build and commits.
 fn lock_block_pool() {
     if let Some(pool) = multilinear::pinned::lock_pool() {

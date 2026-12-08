@@ -3,7 +3,7 @@
 prover::require_production_build!();
 
 use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+use std::io::{self, BufRead, BufWriter, Read, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -324,7 +324,8 @@ enum Commands {
         output: Option<PathBuf>,
 
         /// Prove several blocks in this one process, one after another: a file
-        /// listing one private input path a line (blank lines and lines
+        /// listing one private input path a line, or `-` to read paths from stdin
+        /// as they arrive (blank lines and lines
         /// starting with `#` are skipped; an input may repeat). Each proof is
         /// written to `--output-dir` as `<position>-<input file stem>.proof`,
         /// and each block prints a `BLOCK SERIES` line with the levels
@@ -332,7 +333,8 @@ enum Commands {
         /// the memory after it (resident set, peak, free memory, compaction
         /// stalls and huge page fallbacks during the block; Linux). The pinned pool is
         /// locked once, by the first block. A failed block is reported and
-        /// the next one proved; the exit fails if any block failed.
+        /// the next one proved; the exit fails if any block failed. With stdin,
+        /// each line is flushed and the levels clock excludes the pool lock.
         #[arg(
             long,
             value_hint = ValueHint::FilePath,
@@ -809,18 +811,24 @@ fn cmd_prove_block_levels(
     #[cfg(feature = "jemalloc-stats")]
     let tracker = heap_tracker::HeapTracker::start();
 
-    prove_block_to(&elf, &input, output, time, digest, level, stream_wrap)?;
+    prove_block_to(
+        &elf,
+        &input,
+        output,
+        (time, false),
+        digest,
+        level,
+        stream_wrap,
+    )?;
     #[cfg(feature = "jemalloc-stats")]
     println!("Peak heap: {} MB", tracker.stop() / (1024 * 1024));
     Ok(())
 }
 
-/// `prove --inputs`: every listed block proved in turn by this one process
-/// (the pinned pool locked once, by the first), each proof written to
-/// `output_dir` as `<position>-<input file stem>.proof`. A block's failure is
-/// printed and the next block proved; the result is an error if any block
-/// failed. Each block's line carries the process's memory after it
-/// ([`ProcMemory`]), so a long series shows growth or fragmentation.
+type SeriesBlock = Result<(PathBuf, PathBuf), String>;
+
+/// Prove a list or a stream in one process, keeping the pool locked between
+/// blocks. Stdin has no total until EOF, so it uses `?` in the block lines.
 fn cmd_prove_block_series(
     elf: &Path,
     inputs: &Path,
@@ -831,47 +839,99 @@ fn cmd_prove_block_series(
 ) -> Result<(), String> {
     let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
     let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
-    let list = std::fs::read_to_string(inputs)
-        .map_err(|e| format!("Failed to read the input list {inputs:?}: {e}"))?;
-    let blocks = series_outputs(&list, output_dir)?;
+    let stdin = inputs == Path::new("-");
+    let total: String;
+    let blocks: Box<dyn Iterator<Item = SeriesBlock>> = if stdin {
+        total = "?".into();
+        Box::new(
+            io::stdin()
+                .lock()
+                .lines()
+                .filter_map(|line| match line {
+                    Ok(line) if is_series_input(&line) => Some(Ok(line)),
+                    Ok(_) => None,
+                    Err(e) => Some(Err(format!("Failed to read an input path from stdin: {e}"))),
+                })
+                .enumerate()
+                .map(|(index, line)| {
+                    line.and_then(|line| series_output(line.trim(), output_dir, index + 1))
+                }),
+        )
+    } else {
+        let list = std::fs::read_to_string(inputs)
+            .map_err(|e| format!("Failed to read the input list {inputs:?}: {e}"))?;
+        let blocks = series_outputs(&list, output_dir)?;
+        total = blocks.len().to_string();
+        Box::new(blocks.into_iter().map(Ok))
+    };
     std::fs::create_dir_all(output_dir)
         .map_err(|e| format!("Failed to create {output_dir:?}: {e}"))?;
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
-    let total = blocks.len();
     let series = Instant::now();
+    let mut count = 0;
     let mut failed = Vec::new();
-    let mut memory = ProcMemory::read();
-    for (index, (input, output)) in blocks.iter().enumerate() {
+    for (index, block) in blocks.enumerate() {
+        let (input, output) = block?;
+        let index = index + 1;
+        count = index;
+        let before = ProcMemory::read();
         let wall = Instant::now();
-        let proved = std::fs::read(input)
+        let lock_before = if stdin {
+            prover::block_whir::pinned_pool_lock_seconds()
+        } else {
+            0.0
+        };
+        let proved = std::fs::read(&input)
             .map_err(|e| format!("Failed to read private input file {input:?}: {e}"))
             .and_then(|bytes| {
-                prove_block_to(&elf, &bytes, output, time, digest, level, stream_wrap)
+                prove_block_to(
+                    &elf,
+                    &bytes,
+                    &output,
+                    (time, stdin),
+                    digest,
+                    level,
+                    stream_wrap,
+                )
             });
         let wall = wall.elapsed().as_secs_f64();
-        let after = ProcMemory::read();
-        let mem = after.line(&memory);
-        memory = after;
+        let lock = if stdin {
+            prover::block_whir::pinned_pool_lock_seconds() - lock_before
+        } else {
+            0.0
+        };
+        let memory = ProcMemory::read().line(&before);
+        let pool = if stdin && (index == 1 || lock > 0.0) {
+            format!(" · pool lock {lock:.3}s")
+        } else {
+            String::new()
+        };
         match proved {
-            Ok(levels) => println!(
-                "BLOCK SERIES {}/{total}: {} · levels {levels:.3}s · wall {wall:.3}s · {mem} · proof {}",
-                index + 1,
-                input.display(),
-                output.display()
-            ),
+            Ok(levels) => {
+                let levels = (levels - lock).max(0.0);
+                println!(
+                    "BLOCK SERIES {index}/{total}: {} · levels {levels:.3}s · wall {wall:.3}s{pool} · {memory} · proof {}",
+                    input.display(),
+                    output.display()
+                );
+            }
             Err(e) => {
                 println!(
-                    "BLOCK SERIES {}/{total}: {} · FAILED after {wall:.3}s · {mem}: {e}",
-                    index + 1,
+                    "BLOCK SERIES {index}/{total}: {} · FAILED after {wall:.3}s{pool} · {memory}: {e}",
                     input.display()
                 );
                 failed.push(input.display().to_string());
             }
         }
+        if stdin {
+            io::stdout()
+                .flush()
+                .map_err(|e| format!("Failed to flush the block result: {e}"))?;
+        }
     }
     println!(
-        "BLOCK SERIES DONE: {} of {total} proved in {:.3}s",
-        total - failed.len(),
+        "BLOCK SERIES DONE: {} of {count} proved in {:.3}s",
+        count - failed.len(),
         series.elapsed().as_secs_f64()
     );
     if failed.is_empty() {
@@ -885,30 +945,33 @@ fn cmd_prove_block_series(
     }
 }
 
-/// The input paths `prove --inputs` lists (one a line; blank lines and lines
-/// starting with `#` skipped, surrounding spaces ignored), each with its proof
-/// path in `output_dir`: `<position>-<input file stem>.proof`, the position
-/// 1-based and three digits wide, so a list may name an input more than once.
-/// Refuses an empty list.
+fn is_series_input(line: &str) -> bool {
+    let line = line.trim();
+    !line.is_empty() && !line.starts_with('#')
+}
+
+fn series_output(line: &str, output_dir: &Path, index: usize) -> SeriesBlock {
+    let input = PathBuf::from(line);
+    let stem = input
+        .file_stem()
+        .ok_or_else(|| format!("the input {line:?} names no file"))?
+        .to_string_lossy();
+    let output = output_dir.join(format!("{index:03}-{stem}.proof"));
+    Ok((input, output))
+}
+
+/// Read a file list before proving, so an invalid path fails the whole list.
 fn series_outputs(list: &str, output_dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
-    let mut out = Vec::new();
-    for line in list.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let input = PathBuf::from(line);
-        let stem = input
-            .file_stem()
-            .ok_or_else(|| format!("the input {line:?} names no file"))?
-            .to_string_lossy()
-            .into_owned();
-        let name = format!("{:03}-{stem}.proof", out.len() + 1);
-        out.push((input, output_dir.join(name)));
-    }
-    if out.is_empty() {
+    let blocks = list
+        .lines()
+        .filter(|line| is_series_input(line))
+        .enumerate()
+        .map(|(index, line)| series_output(line.trim(), output_dir, index + 1))
+        .collect::<Result<Vec<_>, _>>()?;
+    if blocks.is_empty() {
         return Err("the input list names no input".into());
     }
-    Ok(out)
+    Ok(blocks)
 }
 
 /// The process's and the machine's memory, read from `/proc` (Linux; every
@@ -972,7 +1035,7 @@ fn prove_block_to(
     elf: &[u8],
     input: &[u8],
     output: &Path,
-    time: bool,
+    timing: (bool, bool),
     digest: bool,
     level: ProofCompression,
     stream_wrap: bool,
@@ -994,6 +1057,7 @@ fn prove_block_to(
             file.last_level.len()
         );
     }
+    let (time, series_timing) = timing;
     if time {
         let base = &run.base_stamps;
         eprintln!(
@@ -1020,7 +1084,7 @@ fn prove_block_to(
         .levels
         .last()
         .map_or(run.times.base, |level| level.end);
-    if time {
+    if time && !series_timing {
         println!("Proving time: {end:.3}s (the levels driver's clock, base and recursion levels)");
     }
     Ok(end)

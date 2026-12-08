@@ -8,7 +8,8 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use ethproofs_client::client::{DryRun, Http, Sink};
 use ethproofs_client::payload::{CreateCluster, DeploymentType};
-use ethproofs_client::pipeline::{BlockJob, Tools, Witness, run_block};
+use ethproofs_client::pipeline::{BlockJob, Tools, Witness, run_block, run_block_resident};
+use ethproofs_client::resident::ResidentProver;
 use url::Url;
 
 #[derive(Parser)]
@@ -53,7 +54,10 @@ struct Cli {
     /// Proof compression profile
     #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=4))]
     compression: u8,
-    /// Time limit for the proving subprocess in seconds
+    /// Start a fresh prover subprocess for each block
+    #[arg(long)]
+    one_shot: bool,
+    /// Time limit for proving one block in seconds
     #[arg(short = 't', long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
     prove_timeout: u64,
     /// Post the bodies to EthProofs
@@ -168,7 +172,6 @@ fn run(args: Cli) -> Result<(), String> {
     } else {
         Box::new(DryRun::new(std::io::stdout()))
     };
-    let sink = Mutex::new(sink);
     std::fs::create_dir_all(&args.work_dir)
         .map_err(|e| format!("cannot create {}: {e}", args.work_dir.display()))?;
     let run_dir = tempfile::Builder::new()
@@ -177,6 +180,17 @@ fn run(args: Cli) -> Result<(), String> {
         .map_err(|e| format!("cannot create run directory: {e}"))?
         .keep();
     eprintln!("Writing artifacts to {}", run_dir.display());
+    let resident = if args.one_shot {
+        None
+    } else {
+        Some(ResidentProver::start(
+            &tools.cli,
+            &elf,
+            &run_dir,
+            args.compression,
+        )?)
+    };
+    let pipeline = Mutex::new((sink, resident));
     let prove = move |block| {
         let job = BlockJob {
             block_number: block,
@@ -187,8 +201,16 @@ fn run(args: Cli) -> Result<(), String> {
             compression: args.compression,
             prove_timeout: Duration::from_secs(args.prove_timeout),
         };
-        let mut sink = sink.lock().map_err(|_| "previous block worker panicked")?;
-        run_block(&job, &tools, sink.as_mut(), &mut std::io::stderr()).map(|_| ())
+        let mut guard = pipeline
+            .lock()
+            .map_err(|_| "previous block worker panicked")?;
+        let (sink, resident) = &mut *guard;
+        let log = &mut std::io::stderr();
+        match resident {
+            Some(prover) => run_block_resident(&job, &tools, sink.as_mut(), log, prover),
+            None => run_block(&job, &tools, sink.as_mut(), log),
+        }
+        .map(|_| ())
     };
 
     match args.block {
