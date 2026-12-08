@@ -1069,7 +1069,7 @@ where
             });
         }
         if let Codeword::Source(source) = &self.codeword {
-            let started = std::time::Instant::now();
+            let started = web_time::Instant::now();
             let host_before = crate::gpu::open_host_reencode_nanos();
             let paths = if self.others.is_empty() {
                 self.source_top_paths(source, top, indices)
@@ -1089,14 +1089,14 @@ where
         }
         let on_device = matches!(self.codeword, Codeword::Device(_));
         if on_device && !top_paths_on_host() {
-            let started = std::time::Instant::now();
+            let started = web_time::Instant::now();
             if let Some(paths) = self.card_top_paths(top, indices) {
                 TOP_DEVICE_CALLS.fetch_add(1, Relaxed);
                 TOP_DEVICE_NANOS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
                 return paths;
             }
         }
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         let paths = self.host_top_paths(top, indices);
         if on_device {
             TOP_HOST_FALLBACK_CALLS.fetch_add(1, Relaxed);
@@ -1283,7 +1283,7 @@ where
                 got: stacks.len(),
             });
         }
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         let encoder = crate::gpu::HostReencoder::for_stacks(stacks)?;
         let (blocks, leaves) = self.queried_blocks(top, indices);
         let positions = self.positions(&leaves);
@@ -1478,7 +1478,7 @@ where
         indices: &[usize],
     ) -> Result<Vec<Proof<Commitment>>, Error> {
         let (blocks, leaves) = self.queried_blocks(top, indices);
-        let gathering = std::time::Instant::now();
+        let gathering = web_time::Instant::now();
         // A position's leaf is the block the order puts there.
         let values = self.gather(&self.positions(&leaves))?;
         TOP_GATHER_NANOS.fetch_add(
@@ -1517,7 +1517,7 @@ where
         let num_leaves = self.num_leaves();
         let block_bits = top.dropped;
         let span = 1usize << block_bits;
-        let rehashing = std::time::Instant::now();
+        let rehashing = web_time::Instant::now();
         TOP_PATH_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         TOP_LEAVES_REHASHED.fetch_add(
             (blocks.len() * span) as u64,

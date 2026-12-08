@@ -6,6 +6,8 @@ edition = "2024"
 license.workspace = true
 
 [dependencies]
+# `std::time::Instant` on native; the browser clock on wasm32 (where std's panics).
+web-time = "1.1"
 # Same feature set as `stark`: the proofs this crate produces have to serialize
 # in the same format.
 math = { path = "../math", features = [

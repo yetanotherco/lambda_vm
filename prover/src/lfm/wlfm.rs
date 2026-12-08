@@ -1682,7 +1682,7 @@ impl WlfmBuild {
     /// exactly what the card writes. A builder's work, off the prove; a prove
     /// on a build without it packs the prefixes it needs itself.
     pub fn hold_chip_prefixes(&mut self) -> Result<(), String> {
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let airs = self.artifacts.airs();
         let refs = airs.air_refs();
         let mut prefixes = vec![None; refs.len()];
@@ -2113,7 +2113,7 @@ impl WlfmPrebuild {
     /// with their seconds: from `&self`, so beside
     /// [`Self::narrow_packs_made`].
     pub fn chip_prefixes_made(&self) -> Result<ChipPrefixes, String> {
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let airs = self.artifacts.airs();
         let refs = airs.air_refs();
         let mut prefixes = vec![None; refs.len()];
@@ -2208,7 +2208,7 @@ impl WlfmPrebuild {
         place: StackPlace,
         commit_cards: Option<Vec<u8>>,
     ) -> Result<WlfmBuild, String> {
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let WlfmPrebuild {
             mut artifacts,
             prove_layouts,
@@ -2623,7 +2623,7 @@ pub(crate) fn prepare_wlfm_shape(
     levers: WlfmLevers,
     rounds: Option<u8>,
 ) -> Result<WlfmPrebuild, String> {
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     let WlfmLevers {
         prep,
         final_poly,
@@ -2705,7 +2705,7 @@ pub(crate) fn prepare_wlfm_built(
         par,
         layouts,
     } = build;
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     let WlfmLevers {
         prep,
         final_poly,
@@ -2829,7 +2829,7 @@ pub(crate) fn prepare_wlfm_built(
     } else {
         None
     };
-    let columns_from = std::time::Instant::now();
+    let columns_from = web_time::Instant::now();
     let columns: Vec<PreparedColumns> = if par && !tiled {
         use rayon::prelude::*;
         groups
@@ -2924,7 +2924,7 @@ pub(crate) fn prepare_wlfm_built(
         // prove, where the commit is on the level's own critical path. A
         // digested level's identity holds no column: its commit settles it
         // once the prebuild is bound ([`WlfmPrebuild::bind`]).
-        let identity_from = std::time::Instant::now();
+        let identity_from = web_time::Instant::now();
         if prep == WlfmPrep::Evaluated {
             artifacts.program_id = wlfm_program_id(&artifacts);
         }
@@ -2939,7 +2939,7 @@ pub(crate) fn prepare_wlfm_built(
             chip_prefix_secs: 0.0,
         });
     }
-    let stacks_from = std::time::Instant::now();
+    let stacks_from = web_time::Instant::now();
     let stacks = group_stacks(columns, &group_lists).map_err(|e| format!("{e:?}"))?;
     let stacks_secs = stacks_from.elapsed().as_secs_f64();
     let artifacts = WlfmArtifacts {
@@ -3812,7 +3812,7 @@ fn prove_traces_under(
 ) -> Result<WlfmProof, String> {
     let artifacts = &build.artifacts;
     let mut filled = filled;
-    let t_prep = std::time::Instant::now();
+    let t_prep = web_time::Instant::now();
     let mut parts = [0f64; 6];
     let mut b3l = filled.take_b3l();
     let chips = filled.take_chips();
@@ -3825,11 +3825,11 @@ fn prove_traces_under(
             artifacts.hasher
         ));
     }
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     let airs = artifacts.airs();
     let shapes = artifacts.shapes(&airs);
     parts[1] = t.elapsed().as_secs_f64();
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     // A chip table held as records carries its prefix: the build's, or
     // packed here from the stacks when the build holds none.
     let mut prefix_pack = 0f64;
@@ -3837,7 +3837,7 @@ fn prove_traces_under(
         if let Some(Some(p)) = build.chip_prefixes.get(table) {
             return Ok(std::sync::Arc::clone(p));
         }
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let packed = table_prefix(artifacts, stacks, table)
             .and_then(|columns| super::chip_records::pack_prefix(&columns))
             .ok_or_else(|| format!("table {table}: no prefix to hold its records"))?;
@@ -3885,7 +3885,7 @@ fn prove_traces_under(
         // values against its own columns after the prove
         // ([`check_claims_against_columns`]). (The host-against-card fill test
         // and the proofs' byte equality check the fill.)
-        let t_check = std::time::Instant::now();
+        let t_check = web_time::Instant::now();
         if check_prefix
             && !table.is_records()
             && let Some((s, at, n)) = prefix_of[t]
@@ -3912,18 +3912,18 @@ fn prove_traces_under(
             }
         }
         let check_secs = t_check.elapsed().as_secs_f64();
-        let t_layout = std::time::Instant::now();
+        let t_layout = web_time::Instant::now();
         let layout = match &build.prove_layouts {
             Some(layouts) => layouts[t].clone(),
             None => layout_of(air, width, num_vars).map_err(|e| format!("{e:?}"))?,
         };
         let layout_secs = t_layout.elapsed().as_secs_f64();
-        let t_table = std::time::Instant::now();
+        let t_table = web_time::Instant::now();
         // The chips packed narrow: seconds, tables, cells, packed bytes.
         let mut narrow = (0f64, 0usize, 0usize, 0usize);
         // The chips held as records: tables, cells, records bytes.
         let mut pack_narrow = |cells: &[FieldElement<F>], width: usize, rows: usize| {
-            let t = std::time::Instant::now();
+            let t = web_time::Instant::now();
             let packed = pack_rows_narrow(cells, width, rows);
             narrow.0 += t.elapsed().as_secs_f64();
             if let Ok(p) = &packed {
@@ -4041,13 +4041,13 @@ fn prove_traces_under(
     let prep_secs =
         t_prep.elapsed().as_secs_f64() - prefix_pack - if prep_parallel { 0.0 } else { narrow.0 };
     let waited_before = super::device_permit::waited_secs();
-    let t_held = std::time::Instant::now();
+    let t_held = web_time::Instant::now();
     // ⛔ THE CARD, for the prove's device phases: the permit the STARK prover
     // holds around `multi_prove`. Taken after the host prep above.
     let _card = super::device_permit::hold_labeled("multi_prove");
     let card_budget = multilinear::gpu::reserve_budget();
     let card_reserved_at_start = multilinear::gpu::ledger_reserved();
-    let t_a = std::time::Instant::now();
+    let t_a = web_time::Instant::now();
     let config = &artifacts.config;
     let mut transcript = multilinear::whir_hash::whir_sponge();
     absorb_wlfm_statement_for(&mut transcript, &artifacts.program_id, &public_words);
@@ -4167,7 +4167,7 @@ fn prove_traces_under(
         block = block.with_two_card_levels(vec![false; artifacts.sizes.len()]);
     }
     let phase_a = t_a.elapsed().as_secs_f64();
-    let t_b = std::time::Instant::now();
+    let t_b = web_time::Instant::now();
     let block = if lanes.is_some() {
         block
             .with_phase_b_overlap(phase_b_overlap(stacks))
@@ -4278,7 +4278,7 @@ pub(crate) fn execute_and_fill(
     arenas: &[Vec<LfmWord>],
     hasher: HasherKind,
 ) -> Result<LfmFilled, String> {
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     let execution = super::executor::execute(program, arenas)
         .map_err(|e| format!("the program does not execute: {e:?}"))?;
     Ok(super::proof::lfm_fill_executed_holding(

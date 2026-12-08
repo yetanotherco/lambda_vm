@@ -1909,7 +1909,7 @@ fn one_byte_windows_take_each_class_in_its_order() {
     use crate::block_whir::regen::RegenMode;
     let elf = asm_elf_bytes("test_keccak256");
     let format = many_groups();
-    let started = std::time::Instant::now();
+    let started = web_time::Instant::now();
     let (plain, _) =
         regenerated(&elf, &format, RegenMode::Off, Deviations::default()).expect("prove");
     let bound = hang_bound(started.elapsed());
@@ -1963,7 +1963,7 @@ fn a_mixed_boundary_group_drops_one_class_only() {
     let elf = asm_elf_bytes("test_keccak256");
     let mut format = many_groups();
     format.zf.whir_stack = StackVars::new(24).expect("a valid stack");
-    let started = std::time::Instant::now();
+    let started = web_time::Instant::now();
     let (plain, plain_stamps) =
         regenerated(&elf, &format, RegenMode::Off, Deviations::default()).expect("prove");
     let bound = hang_bound(started.elapsed());
@@ -5061,7 +5061,7 @@ fn block_whir_on_a_real_block() {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f64())
     );
-    let wall = std::time::Instant::now();
+    let wall = web_time::Instant::now();
     let (proof, stamps) = block_whir::prove_block_whir(&elf, &input, &opts, &format, &options)
         .expect("the block proves");
     let prove_wall = wall.elapsed().as_secs_f64();
@@ -5083,7 +5083,7 @@ fn block_whir_on_a_real_block() {
         "BLOCK PROVE WALL: {prove_wall:.2}s · host peak {:.2} GiB",
         host_peak_gib()
     );
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     let ok = verify_block_whir(&proof, &elf, &opts, &format).expect("the verifier runs");
     println!(
         "BLOCK VERIFY: {} in {:.2}s · proof {} tables, {} batched argues, {} groups, {} roots",

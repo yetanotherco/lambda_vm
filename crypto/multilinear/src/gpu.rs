@@ -937,7 +937,8 @@ pub fn note_gkr_tree_host_built(
 pub fn wait_for_batched_tree_opening(rows: usize, interactions: usize) -> bool {
     #[cfg(feature = "cuda")]
     {
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
+use web_time::Instant;
 
         let cells = rows * interactions.next_power_of_two();
         let asked = math_cuda::gkr::padded_peak_bytes(rows * interactions, cells);
@@ -2674,7 +2675,7 @@ enum ZerocheckRounds {
 
 #[cfg(feature = "cuda")]
 impl ZerocheckRounds {
-    fn note(self, half: usize, start: Option<std::time::Instant>) {
+    fn note(self, half: usize, start: Option<web_time::Instant>) {
         use crate::whir_split::{self, add_tick, bump};
         match self {
             Self::Big if half >= whir_split::LATE_HALF => {
@@ -5672,7 +5673,7 @@ where
     {
         return None;
     }
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     // SAFETY: `F == GoldilocksField`, a transparent wrapper over `u64`.
     let raw: Vec<&[u64]> = columns
         .iter()
@@ -5747,7 +5748,7 @@ fn upload_packed_on(
     if columns_disabled() {
         return None;
     }
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     let uploads: Vec<TableUpload<'_>> = packed
         .runs
         .iter()

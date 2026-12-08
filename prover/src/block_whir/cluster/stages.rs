@@ -2,8 +2,9 @@
 
 use std::{
     fmt::{Display, Write},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use web_time::Instant;
 
 #[derive(Clone, Copy, Default)]
 pub struct Clock(Option<AttemptClock>);

@@ -105,7 +105,7 @@ pub fn validate_at_once(program: &LfmProgram) -> Result<(), LfmViolation> {
         check_arenas,
         check_groups,
     ];
-    let verdicts: Vec<Result<(), LfmViolation>> = std::thread::scope(|scope| {
+    let verdicts: Vec<Result<(), LfmViolation>> = math::thread::scope(|scope| {
         let others: Vec<_> = CHECKS[1..]
             .iter()
             .map(|&check| scope.spawn(move || check(program)))

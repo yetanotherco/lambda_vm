@@ -281,7 +281,7 @@ fn a_streamed_round_form_base_proves_and_verifies() {
 #[ignore = "a real block: box only"]
 fn rf_level_1_over_a_real_block() {
     use crate::zf_format::{LeafOrder, ZfFormat};
-    use std::time::Instant;
+    use web_time::Instant;
     let _permit = super::device_permit::serial_for_test();
     let elf = std::fs::read(std::env::var("BLOCK_WHIR_ELF").expect("BLOCK_WHIR_ELF"))
         .expect("read the ELF");

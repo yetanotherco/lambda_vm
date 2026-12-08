@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::hash::BuildHasher;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use web_time::Instant;
 
 use executor::vm::history::{RegisterCells, WindowHistory, WordHistoryFinal};
 use executor::vm::logs::Log;
@@ -901,7 +901,7 @@ fn walk_numbered<W: Into<ExecWindow> + Send>(
         let (mut accumulator, image) = builder.accumulator_and_image();
         let (job_tx, job_rx) = sync_channel::<Ticket>(walkers);
         let job_rx = Mutex::new(job_rx);
-        std::thread::scope(|scope| -> Result<_, Error> {
+        math::thread::scope(|scope| -> Result<_, Error> {
             #[allow(clippy::type_complexity)]
             let (done_tx, done_rx) = sync_channel::<(
                 u32,

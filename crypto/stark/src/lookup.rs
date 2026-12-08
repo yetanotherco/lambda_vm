@@ -1699,7 +1699,7 @@ where
     let process_chunk = |chunk_start: usize, result_chunk: &mut [FieldElement<E>]| {
         let chunk_len = result_chunk.len();
         #[cfg(feature = "instruments")]
-        let _t0 = std::time::Instant::now();
+        let _t0 = web_time::Instant::now();
 
         // Phase 1 — fingerprints, laid out as [int_0 rows…, int_1 rows…].
         // fp[k*chunk_len + i] = interaction k at row chunk_start+i.
@@ -1752,13 +1752,13 @@ where
         }
 
         #[cfg(feature = "instruments")]
-        let _t1 = std::time::Instant::now();
+        let _t1 = web_time::Instant::now();
         // Phase 2: batch invert
         FieldElement::inplace_batch_inverse(&mut fingerprints)
             .expect("fingerprint is zero - probability of sampling zero is negligible");
 
         #[cfg(feature = "instruments")]
-        let _t2 = std::time::Instant::now();
+        let _t2 = web_time::Instant::now();
         // Phase 3: Compute terms
         for (i, result_elem) in result_chunk.iter_mut().enumerate() {
             let row = chunk_start + i;
@@ -1773,7 +1773,7 @@ where
             *result_elem = acc;
         }
         #[cfg(feature = "instruments")]
-        crate::instruments::accum_aux_term(_t1 - _t0, _t2 - _t1, std::time::Instant::now() - _t2);
+        crate::instruments::accum_aux_term(_t1 - _t0, _t2 - _t1, web_time::Instant::now() - _t2);
     };
 
     #[cfg(feature = "parallel")]
@@ -1805,7 +1805,7 @@ where
     }
     let trace_len = term_columns[0].len();
     #[cfg(feature = "instruments")]
-    let _t_acc = std::time::Instant::now();
+    let _t_acc = web_time::Instant::now();
 
     // Compute L = sum of all terms across all rows
     let mut table_contribution = FieldElement::<E>::zero();
@@ -1833,7 +1833,7 @@ where
     }
 
     #[cfg(feature = "instruments")]
-    crate::instruments::accum_aux_accumulate(std::time::Instant::now() - _t_acc);
+    crate::instruments::accum_aux_accumulate(web_time::Instant::now() - _t_acc);
     table_contribution
 }
 

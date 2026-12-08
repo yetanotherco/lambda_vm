@@ -456,7 +456,7 @@ fn the_card_fills_a_real_blocks_cpu_chunk_as_the_host_does() {
     let program = Elf::load(&elf).expect("the ELF loads");
     let options = crate::block_whir::BlockOptions::production();
     let window = 1usize << options.window_log2.expect("the block streams");
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     let chunks = records_chunks(
         &program,
         &input,
@@ -477,7 +477,7 @@ fn the_card_fills_a_real_blocks_cpu_chunk_as_the_host_does() {
     );
     {
         let (table, index, records) = cpu;
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         check(&format!("real {table:?}[{index}]"), records);
         println!(
             "CARD FILL REAL {table:?}[{index}] identity 0 words differ secs={:.2}",
@@ -554,7 +554,7 @@ fn the_card_fills_every_in_row_cpu_chunk_of_a_real_block_as_the_host_does() {
     let program = Elf::load(&elf).expect("the ELF loads");
     let options = crate::block_whir::BlockOptions::production();
     let window = 1usize << options.window_log2.expect("the block streams");
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     let mut chunks = Vec::new();
     for_each_records_chunk(
         &program,
@@ -565,7 +565,7 @@ fn the_card_fills_every_in_row_cpu_chunk_of_a_real_block_as_the_host_does() {
         false,
         &mut |table, index, records| {
             assert_eq!(table, StreamTable::Cpu, "only CPU is held under in-row");
-            let c = std::time::Instant::now();
+            let c = web_time::Instant::now();
             check(&format!("real in-row CPU[{index}]"), &records);
             println!(
                 "CARD FILL IN-ROW CPU[{index}] rows={} cols={} 0 words differ secs={:.2}",
@@ -601,7 +601,7 @@ fn the_card_fills_a_real_blocks_row_family_chunks_as_the_host_does() {
     let program = Elf::load(&elf).expect("the ELF loads");
     let options = crate::block_whir::BlockOptions::production();
     let window = 1usize << options.window_log2.expect("the block streams");
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     let mut builder = WindowedTraceBuilder::new(&program, &input, &options.max_rows)
         .and_then(WindowedTraceBuilder::drop_streamed_ops)
         .and_then(|b| b.card_fill_streamed(always(), false))
@@ -656,7 +656,7 @@ fn the_card_fills_a_real_blocks_row_family_chunks_as_the_host_does() {
             t.elapsed().as_secs_f64(),
             records.rows()
         );
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         check(&format!("real {table:?}[{index}]"), records);
         println!(
             "CARD FILL REAL ROWS {table:?}[{index}] identity 0 words differ secs={:.2}",

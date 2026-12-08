@@ -82,7 +82,7 @@ impl ByteGate {
     /// lowest not yet released, and holds them. An error once the gate stops.
     pub(crate) fn acquire(&self, table: usize, bytes: usize) -> Result<(), Error> {
         let mut state = self.state();
-        let mut since: Option<std::time::Instant> = None;
+        let mut since: Option<web_time::Instant> = None;
         loop {
             state.check()?;
             if state.admits(self.budget, table, bytes) {
@@ -98,7 +98,7 @@ impl ByteGate {
                 {
                     state.wait_starts += 1;
                 }
-                std::time::Instant::now()
+                web_time::Instant::now()
             });
             state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
         }

@@ -3514,7 +3514,7 @@ fn resolve_deferred_ecrec(
     if !ecrec_ops.iter().any(|op| op.pending.is_some()) {
         return Ok(DeferredJoin::default());
     }
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     let (mut calls, mut waited, mut busy) = (0usize, 0.0f64, 0.0f64);
     let mut join = DeferredJoin {
         joined: true,
@@ -5300,7 +5300,7 @@ fn count_row_lookups(
     max_rows: &crate::tables::MaxRowsConfig,
     by: RowCount,
 ) -> RowCounts {
-    let started = std::time::Instant::now();
+    let started = web_time::Instant::now();
     let tasks: Vec<RowChunk> = list_chunks(lt.len(), max_rows.lt)
         .into_iter()
         .map(|(s, e)| RowChunk::Lt(s, e))
@@ -6083,7 +6083,7 @@ fn page_configs_of<I: ImageSource>(
 
     // Per-page init bytes from the initial-memory image.
     // Its seconds on the build marks (a no-op unless a build records them).
-    let pass_t = std::time::Instant::now();
+    let pass_t = web_time::Instant::now();
     let init_page_data = build_init_page_data(image);
     build_stamps::mark(&format!(
         "p3 pages init data took {:.3}s",
@@ -7838,7 +7838,7 @@ pub(crate) fn take_bitwise_line() -> Option<String> {
 pub(crate) mod build_stamps {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Instant;
+    use web_time::Instant;
 
     /// A build's start and its marks, `(label, seconds since the start)`.
     type Marks = (Instant, Vec<(String, f64)>);

@@ -1865,7 +1865,7 @@ where
 struct HostRoundTimes {
     on: bool,
     trees: usize,
-    started: std::time::Instant,
+    started: web_time::Instant,
     spent: f64,
     calls: u64,
 }
@@ -1877,7 +1877,7 @@ impl HostRoundTimes {
         Self {
             on,
             trees,
-            started: std::time::Instant::now(),
+            started: web_time::Instant::now(),
             spent: 0.0,
             calls: 0,
         }
@@ -1887,7 +1887,7 @@ impl HostRoundTimes {
         if !self.on {
             return work();
         }
-        let at = std::time::Instant::now();
+        let at = web_time::Instant::now();
         let out = work();
         self.spent += at.elapsed().as_secs_f64();
         self.calls += 1;

@@ -132,7 +132,7 @@ pub fn commit_indexed<T: Send, R: Send, E: Send>(
         lanes[lane].push((g, job));
     }
     let cancel = AtomicBool::new(false);
-    let results = std::thread::scope(|scope| {
+    let results = math::thread::scope(|scope| {
         let workers: Vec<_> = cards
             .iter()
             .copied()

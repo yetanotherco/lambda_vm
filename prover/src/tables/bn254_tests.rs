@@ -4706,7 +4706,7 @@ fn bn_a_wrong_result_is_refused_where_its_rows_are_made() {
 #[ignore = "box measurement: prints seconds, checks nothing"]
 fn bn_measure_one_cut_of_each_table() {
     use crate::tables::bitwise::BitwisePlane;
-    use std::time::Instant;
+    use web_time::Instant;
 
     fn count<R>(rows: &[R], ops: impl Fn(&R) -> Vec<BitwiseOperation>) -> (f64, u64) {
         let t = Instant::now();

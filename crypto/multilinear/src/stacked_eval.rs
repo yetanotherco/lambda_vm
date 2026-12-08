@@ -290,7 +290,7 @@ fn commit_pair_off_pool<P: Sync, T: Send>(
     // (the openings' card under the two-card openings, the second card in its
     // commit lane) and counts on its card.
     let here = crate::gpu::card_here();
-    std::thread::scope(|scope| {
+    math::thread::scope(|scope| {
         let second = pair.get(1).map(|p| {
             scope.spawn(move || {
                 let _card = here.enter();

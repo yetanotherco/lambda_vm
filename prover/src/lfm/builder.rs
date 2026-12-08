@@ -434,7 +434,7 @@ impl LfmBuilder {
             ));
         }
         #[cfg(test)]
-        let seed_start = std::time::Instant::now();
+        let seed_start = web_time::Instant::now();
         for &(value, addr) in consts {
             if addr >= first {
                 return Err(format!(
@@ -835,7 +835,7 @@ impl LfmBuilder {
             "a cap table is a lean table: a lean BLAKE3 program only"
         );
         assert!(
-            !nodes.is_empty() && nodes.len() <= 1 << 32,
+            !nodes.is_empty() && nodes.len() as u64 <= 1 << 32,
             "a cap table holds 1..=2^32 nodes, got {}",
             nodes.len()
         );

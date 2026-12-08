@@ -3128,7 +3128,7 @@ fn the_join_build_cost_of_every_admitted_worker_shape() {
         let children = [a.0.clone(), child];
         let reset = std::fs::write("/proc/self/clear_refs", "5").is_ok();
         let before = resident_kib();
-        let start = std::time::Instant::now();
+        let start = web_time::Instant::now();
         let built = build_join(
             &children,
             &layout,

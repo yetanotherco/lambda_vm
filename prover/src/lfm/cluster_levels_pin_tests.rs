@@ -133,7 +133,7 @@ fn range_map_and_rest(
 #[ignore = "GPU tier: reads a cluster runner's output named in the environment"]
 fn a_shipped_cluster_file_verifies_and_refuses_a_moved_map() {
     let (elf, statement, file, compression) = read_shipped_cluster_file();
-    let start = std::time::Instant::now();
+    let start = web_time::Instant::now();
     verify_range_compression(&elf, statement.view(), &file, compression).unwrap();
     eprintln!(
         "CLUSTER SHIPPED FILE VERIFY {:.3}s ({} bytes)",
@@ -158,7 +158,7 @@ fn a_shipped_cluster_file_verifies_and_refuses_a_moved_map() {
     let moved = LeafMap::decode(&moved, moved.len()).unwrap();
     let mut altered = range_compression_header(compression, &moved);
     altered.extend_from_slice(rest);
-    let start = std::time::Instant::now();
+    let start = web_time::Instant::now();
     let error =
         verify_range_compression(&elf, statement.view(), &altered, compression).unwrap_err();
     eprintln!(

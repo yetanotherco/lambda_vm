@@ -2616,7 +2616,7 @@ fn a_kzg_point_evaluation_proves_with_the_field_call_tables() {
 
     let words = format();
     let max_rows = MaxRowsConfig::uniform(1 << 16);
-    let start = std::time::Instant::now();
+    let start = web_time::Instant::now();
     let mut built = word_build_rows(&elf, &words, &input, &max_rows, 1 << 12);
     let rows: Vec<(CallTable, usize, usize)> = built
         .call_tables
@@ -2645,7 +2645,7 @@ fn a_kzg_point_evaluation_proves_with_the_field_call_tables() {
         ]
         .map(|kind| [kind.id(), 1])
     );
-    let start = std::time::Instant::now();
+    let start = web_time::Instant::now();
     assert!(verifies(&proof, &elf, &words), "the block verifies");
     assert_eq!(&proof.public_output, output, "the run's public output");
     println!(

@@ -10,7 +10,8 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use math::field::{
     extensions_goldilocks::Degree3GoldilocksExtensionField as Ext,

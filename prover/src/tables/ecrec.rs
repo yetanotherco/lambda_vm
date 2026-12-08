@@ -514,7 +514,7 @@ impl DeferredEcrec {
     /// The witness and rows, computed here (a panic in the witness caught
     /// and returned as its message).
     fn compute(&self) -> Result<ResolvedEcrec, String> {
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         #[cfg(test)]
         let _nest = nesting::enter();
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -563,7 +563,7 @@ impl DeferredEcrec {
     /// The witness and rows, taken: computed here if the pool has not started
     /// them, waited for if it is computing them. With the seconds it waited.
     pub(crate) fn take(&self) -> Result<(ResolvedEcrec, f64), crate::Error> {
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let mut state = self.lock();
         loop {
             match std::mem::replace(&mut *state, DeferState::Taken) {

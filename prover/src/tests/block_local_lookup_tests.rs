@@ -54,7 +54,7 @@ fn prove_local(_elf: &[u8]) -> BlockWhirProof {
     static PROOF: std::sync::OnceLock<BlockWhirProof> = std::sync::OnceLock::new();
     PROOF
         .get_or_init(|| {
-            let t = std::time::Instant::now();
+            let t = web_time::Instant::now();
             let proof = prove_block_whir_local_with(
                 &elf(),
                 &[],
@@ -76,7 +76,7 @@ fn prove_lean(_elf: &[u8]) -> BlockWhirProof {
     static PROOF: std::sync::OnceLock<BlockWhirProof> = std::sync::OnceLock::new();
     PROOF
         .get_or_init(|| {
-            let t = std::time::Instant::now();
+            let t = web_time::Instant::now();
             let proof = prove_block_whir_with(
                 &elf(),
                 &[],
@@ -382,7 +382,7 @@ fn the_local_lane_moves_no_byte_on_a_real_block() {
     );
     let elf = elf();
     let prove_with = |lane: bool| {
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let proved = prove_block_whir_local_with(
             &elf,
             &[],

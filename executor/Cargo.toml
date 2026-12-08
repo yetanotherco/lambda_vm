@@ -5,6 +5,8 @@ edition = "2024"
 license.workspace = true
 
 [dependencies]
+# `std::time::Instant` on native; the browser clock on wasm32 (where std's panics).
+web-time = "1.1"
 num-bigint = "0.4.6"
 thiserror = "1.0.68"
 rustc-demangle = "0.1"

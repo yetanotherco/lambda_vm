@@ -1175,14 +1175,14 @@ fn validate_level(program: &LfmProgram) -> Result<(), super::validator::LfmViola
 /// The admission validator over `program` on a thread of `scope`'s: its
 /// seconds, or why the program is not admissible.
 pub(crate) fn spawn_validation<'scope, 'env>(
-    scope: &'scope std::thread::Scope<'scope, 'env>,
+    scope: &'scope math::thread::Scope<'scope, 'env>,
     program: &'env LfmProgram,
-) -> std::thread::ScopedJoinHandle<'scope, Result<f64, String>> {
+) -> math::thread::ScopedJoinHandle<'scope, Result<f64, String>> {
     scope.spawn(move || {
         if beside_nice() {
             super::block_settings::lower_this_threads_priority(BESIDE_NICE);
         }
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         validate_level(program)
             .map_err(|e| format!("level 1's program is not admissible: {e:?}"))?;
         Ok(t.elapsed().as_secs_f64())
@@ -1191,7 +1191,7 @@ pub(crate) fn spawn_validation<'scope, 'env>(
 
 /// [`spawn_validation`]'s verdict: its seconds, or the refusal.
 pub(crate) fn joined_validation(
-    handle: std::thread::ScopedJoinHandle<'_, Result<f64, String>>,
+    handle: math::thread::ScopedJoinHandle<'_, Result<f64, String>>,
 ) -> Result<f64, String> {
     handle
         .join()
@@ -1259,7 +1259,7 @@ fn prepare_level_packs_as(
             // A fresh std thread would send these packs to the global pool.
             rayon::join(|| pre.chip_prefixes_made(), || pre.narrow_packs_made())
         } else {
-            std::thread::scope(|scope| {
+            math::thread::scope(|scope| {
                 let pre = &pre;
                 let packs =
                     scope.spawn(move || on_program_pool(pack_pool(), || pre.narrow_packs_made()));
@@ -1844,14 +1844,14 @@ pub(super) fn with_range_leaf_memory<T>(
         memory.activate(Some(leaf))?;
         clock.mark("leaf-card-acquired");
         result = prove();
-        release = std::time::Instant::now();
+        release = web_time::Instant::now();
         drop(memory);
     } else {
         let (pad, budget) = (PadRelease, BudgetRelease);
         activate_levels_memory(&mut None, range_leaf_card(leaf, 0))?;
         clock.mark("leaf-card-acquired");
         result = prove();
-        release = std::time::Instant::now();
+        release = web_time::Instant::now();
         drop(budget);
         drop(pad);
     }
@@ -2091,7 +2091,7 @@ pub fn settle_late() -> bool {
 /// trimmed as today, or under [`settle_late`] untrimmed. Its seconds and
 /// whether it trimmed, for the times.
 fn settle_base_end(late: bool) -> (Option<CardReading>, f64, bool) {
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     multilinear::gpu::settle_peer_cards(!late);
     let reading = card_settle_on("base end", !late);
     (reading, t.elapsed().as_secs_f64(), !late)
@@ -2250,9 +2250,9 @@ pub(crate) fn build_level_admitting(
     last: LastLevel,
     bound: Option<[u8; 32]>,
 ) -> Result<Level, String> {
-    let (build, admitted) = std::thread::scope(|scope| {
+    let (build, admitted) = math::thread::scope(|scope| {
         let admitted = scope.spawn(|| {
-            let t = std::time::Instant::now();
+            let t = web_time::Instant::now();
             let verdict = super::validator::validate_at_once(&program);
             (verdict, t.elapsed().as_secs_f64())
         });
@@ -2318,9 +2318,9 @@ pub(super) const MAX_STREAM_PIECES: usize = 64;
 /// driver has stopped taking it. Its fill runs its parts at once under
 /// `fill_parts` ([`fill_parts`]).
 fn stream_next_level(
-    prepared: std::thread::ScopedJoinHandle<'_, Result<PreparedNext, String>>,
+    prepared: math::thread::ScopedJoinHandle<'_, Result<PreparedNext, String>>,
     pieces: mpsc::Receiver<(usize, Vec<LfmWord>)>,
-    t0: std::time::Instant,
+    t0: web_time::Instant,
     opts: StreamOpts,
     early: Option<mpsc::SyncSender<WlfmPrebuild>>,
 ) -> Result<StreamedNext, String> {
@@ -2407,7 +2407,7 @@ pub(super) fn stream_next_level_beside(
     index: usize,
     last: LastLevel,
     pieces: mpsc::Receiver<(usize, Vec<LfmWord>)>,
-    t0: std::time::Instant,
+    t0: web_time::Instant,
     opts: StreamOpts,
     early: Option<mpsc::SyncSender<WlfmPrebuild>>,
     greedy_lean_tail: bool,
@@ -2444,12 +2444,12 @@ pub(super) fn prepare_and_stream(
     marks: &[u32],
     prepare: impl FnOnce() -> Result<WlfmPrebuild, String> + Send,
     pieces: mpsc::Receiver<(usize, Vec<LfmWord>)>,
-    t0: std::time::Instant,
+    t0: web_time::Instant,
     opts: StreamOpts,
     early: Option<mpsc::SyncSender<WlfmPrebuild>>,
 ) -> Result<PreparedBeside, String> {
     let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
-    std::thread::scope(|inner| {
+    math::thread::scope(|inner| {
         let prepare = inner.spawn(move || -> Result<(Option<WlfmPrebuild>, f64), String> {
             let pre = prepare()?;
             let at = t0.elapsed().as_secs_f64();
@@ -2479,7 +2479,7 @@ fn stream_level_over_pieces_parts(
     marks: &[u32],
     hasher: super::HasherKind,
     pieces: mpsc::Receiver<(usize, Vec<LfmWord>)>,
-    t0: std::time::Instant,
+    t0: web_time::Instant,
     opts: StreamOpts,
 ) -> Result<(super::proof::LfmFilled, NextStream), String> {
     let arena_pieces = arena_pieces_from_marks(marks)?;
@@ -2524,7 +2524,7 @@ pub(super) fn stream_level_over_arenas(
     arena_pieces: Vec<super::executor::ArenaPiece>,
     hasher: super::HasherKind,
     pieces: impl IntoIterator<Item = Result<(usize, Vec<LfmWord>), String>>,
-    t0: std::time::Instant,
+    t0: web_time::Instant,
     opts: StreamOpts,
     mut landed_piece: impl FnMut(usize),
 ) -> Result<(super::proof::LfmFilled, NextStream), String> {
@@ -2588,7 +2588,7 @@ pub(super) fn stream_level_over_arenas(
         ex.finish().map_err(|e| format!("the execution: {e:?}"))?
     };
     times.executed = now();
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     let filled = super::proof::lfm_fill_executed_parts(
         program,
         execution,
@@ -2787,7 +2787,7 @@ pub(crate) fn prove_levels(
     let mut proofs: Vec<WlfmProof> = Vec::with_capacity(levels.len());
     let mut secs = Vec::with_capacity(levels.len());
     for (k, level) in levels.iter().enumerate() {
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let arenas = if k == 0 {
             block_leaf_arena(plan, base, 0)?
         } else {
@@ -2795,7 +2795,7 @@ pub(crate) fn prove_levels(
             vec![wlfm_leg_arena(&child, &proofs[k - 1])?]
         };
         let arena = t.elapsed().as_secs_f64();
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let filled =
             super::wlfm::execute_and_fill(&level.program, &arenas, level.build.artifacts.hasher)?;
         let proof =
@@ -3274,7 +3274,7 @@ fn verify_levels_with_points(
         |lap: &mut Lap| upper_levels(plan, stop, last_level, last, points, grouped, child, lap);
     let (folded, upper) = if derive_beside() {
         let armed = verify_stamps::armed();
-        std::thread::scope(|scope| {
+        math::thread::scope(|scope| {
             let beside = scope.spawn(move || {
                 let mut lap = Lap::start();
                 if armed {
@@ -3824,7 +3824,7 @@ pub(crate) fn fold_in_pieces<'a>(
         }
     };
     let fold_group = |i: usize| -> Result<(super::pieces::PieceOut, Fractions, Made, f64), String> {
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let k = i + 1;
         let first = *pieces
             .first_addrs
@@ -3917,7 +3917,7 @@ pub(crate) fn fold_in_pieces<'a>(
         order.sort_by_key(|&i| std::cmp::Reverse(counts.groups[i].instrs));
         let next = std::sync::atomic::AtomicUsize::new(0);
         let results = std::sync::Mutex::new(&mut done);
-        std::thread::scope(|scope| {
+        math::thread::scope(|scope| {
             for _ in 0..workers.min(groups.len()) {
                 scope.spawn(|| {
                     loop {
@@ -3979,7 +3979,7 @@ pub(crate) fn fold_in_pieces<'a>(
         ));
     }
     #[cfg(test)]
-    let seed_check_start = std::time::Instant::now();
+    let seed_check_start = web_time::Instant::now();
     // Every group takes a prefix ending before its own seats. The tail takes
     // the whole list. Matching each slice to its owner checks all prefixes.
     for (owner, range) in ends.windows(2).enumerate() {
@@ -4671,7 +4671,7 @@ pub(super) fn prove_block_levels_format(
     let peak_reset = reset_peak_rss();
     // What an earlier block left in the card's pool goes back too.
     let at_start = if keep { None } else { card_settle("start") };
-    let t0 = std::time::Instant::now();
+    let t0 = web_time::Instant::now();
     let now = || t0.elapsed().as_secs_f64();
     let (stx, srx) = mpsc::channel::<Stated>();
     let stx = std::sync::Mutex::new(Some(stx));
@@ -4792,7 +4792,7 @@ pub(super) fn prove_block_levels_format(
     let program_cell: std::sync::OnceLock<LfmProgram> = std::sync::OnceLock::new();
     let program_ref = &program_cell;
     let (btx, brx) = mpsc::channel::<()>();
-    let result = std::thread::scope(|scope| {
+    let result = math::thread::scope(|scope| {
         // The builder's thread (`build_beside`): level 1's stacks' columns,
         // on the host, as soon as its program exists. The card is the base's
         // until it ends: nothing is committed here.
@@ -4866,7 +4866,7 @@ pub(super) fn prove_block_levels_format(
                 Stated::Early((early, early_roots), stated_at) => {
                     let made_early = make(&early, &early_roots);
                     let made_at = now();
-                    let t = std::time::Instant::now();
+                    let t = web_time::Instant::now();
                     let Stated::Final((statement, roots)) =
                         srx.recv().map_err(|_| "the prover never stated")?
                     else {
@@ -4915,7 +4915,7 @@ pub(super) fn prove_block_levels_format(
                 program if carried.forges(1) => forged_for_test(program),
                 program => program,
             };
-            let t = std::time::Instant::now();
+            let t = web_time::Instant::now();
             let emit_split = (walk, compiled, t.elapsed().as_secs_f64());
             let emitted = now();
             let _ = plan_ref.set(plan);
@@ -5019,7 +5019,7 @@ pub(super) fn prove_block_levels_format(
                     hand_on_lean(&mut ex, lean_tx.as_ref());
                     landed[0] = true;
                 }
-                let t_words = std::time::Instant::now();
+                let t_words = web_time::Instant::now();
                 let words = super::whir_block::group_arena_words(
                     plan,
                     g,
@@ -5046,7 +5046,7 @@ pub(super) fn prove_block_levels_format(
                     if placing {
                         let _ = super::placement::take_jobs();
                     }
-                    let t = std::time::Instant::now();
+                    let t = web_time::Instant::now();
                     let words = held[i].get().ok_or("a piece")?;
                     on_program_pool(pool, || ex.land_piece(i, words))
                         .map_err(|e| format!("level 1's piece {i}: {e:?}"))?;
@@ -5110,7 +5110,7 @@ pub(super) fn prove_block_levels_format(
                     ),
                     None => (None, None),
                 };
-                let t = std::time::Instant::now();
+                let t = web_time::Instant::now();
                 let filled = super::proof::lfm_fill_executed_parts(
                     program,
                     execution,
@@ -5137,7 +5137,7 @@ pub(super) fn prove_block_levels_format(
             // refused before anything of it is proved.
             let validated = match checker {
                 Some(handle) => {
-                    let t = std::time::Instant::now();
+                    let t = web_time::Instant::now();
                     let secs = joined_validation(handle)?;
                     let _ = after_fill_wait_ref.set(t.elapsed().as_secs_f64());
                     Some((secs, now()))
@@ -5391,7 +5391,7 @@ pub(super) fn prove_block_levels_format(
     let mut level1_claims: Option<Level1Claims> = None;
     let mut deeper_claims = Vec::new();
     // Read on the driver's thread (a test's override is that thread's).
-    std::thread::scope(|scope| -> Result<(), String> {
+    math::thread::scope(|scope| -> Result<(), String> {
         let spawn_next = |build: &WlfmBuild, count: usize| {
             let child = child_of_build(&plan, build, count);
             level_more(stop, count, build).then(|| {
@@ -5417,7 +5417,7 @@ pub(super) fn prove_block_levels_format(
         };
         // Under the knob, level 2 executes beside level 1's prove, its arena
         // landing piece by piece as level 1 opens its groups.
-        let mut streamed: Option<std::thread::ScopedJoinHandle<'_, Result<StreamedNext, String>>> =
+        let mut streamed: Option<math::thread::ScopedJoinHandle<'_, Result<StreamedNext, String>>> =
             None;
         let (piece_tx, piece_rx) = mpsc::channel::<(usize, Vec<LfmWord>)>();
         let mut piece_rx = Some(piece_rx);
@@ -5464,7 +5464,7 @@ pub(super) fn prove_block_levels_format(
         };
         // Level 1's program let go: here, or under the knob on the purge's
         // thread below, beside the prove.
-        let t_release = std::time::Instant::now();
+        let t_release = web_time::Instant::now();
         let free_beside_on = free_beside();
         let taken = take_program(&mut levels[0].program, &mut times.sizes);
         let taken = match free_beside_on {
@@ -5511,7 +5511,7 @@ pub(super) fn prove_block_levels_format(
             .map(|chips| chips.upload_values())
             .unwrap_or_default();
         let uploads = multilinear::pinned::upload_sources();
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let proved = super::wlfm::prove_wlfm_traces_observed(
             &levels[0].build,
             filled,
@@ -5665,11 +5665,11 @@ pub(super) fn prove_block_levels_format(
                 }
             };
             let mut program = program;
-            let t_release = std::time::Instant::now();
+            let t_release = web_time::Instant::now();
             let release_worker = if k == 1 && free_l2_beside() {
                 let taken = take_program(&mut program, &mut times.sizes);
                 Some(scope.spawn(move || {
-                    let t = std::time::Instant::now();
+                    let t = web_time::Instant::now();
                     drop(taken);
                     t.elapsed().as_secs_f64()
                 }))
@@ -5723,7 +5723,7 @@ pub(super) fn prove_block_levels_format(
                 .map(|chips| chips.upload_values())
                 .unwrap_or_default();
             let uploads = multilinear::pinned::upload_sources();
-            let t = std::time::Instant::now();
+            let t = web_time::Instant::now();
             let proof = if let Some(tx) = sender {
                 let child = child_of_build(&plan, &build, k + 1);
                 let public = filled.public_words().to_vec();
@@ -5805,7 +5805,7 @@ pub(super) fn prove_block_levels_format(
     // After level 2's prove, off the proving clock: the prover's own digest
     // of the replayed claims (checked already against its own columns,
     // beside level 2) against level 2's words.
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     let claims = claims.map_err(|e| format!("level 1's claims: {e}"))?;
     // A test's leg digest fault makes level 2's digest wrong on purpose: then
     // the self-check is left out, on the log, so the file reaches the
@@ -5876,7 +5876,7 @@ pub(super) fn prove_block_levels_format(
 }
 
 fn join_level_claims(
-    handle: std::thread::ScopedJoinHandle<'_, Result<Vec<super::wlfm::ReducedPrefix>, String>>,
+    handle: math::thread::ScopedJoinHandle<'_, Result<Vec<super::wlfm::ReducedPrefix>, String>>,
     claims: &mut Vec<Vec<super::wlfm::ReducedPrefix>>,
 ) -> Result<(), String> {
     claims.push(handle.join().map_err(|_| "digested replay panicked")??);

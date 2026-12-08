@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
-use std::time::Instant;
+use web_time::Instant;
 
 use super::super::{
     CpuOperation, LtOperation, RegRow, ShiftOperation, bitwise, collect_bitwise_from_lt_ops,

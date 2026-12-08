@@ -108,7 +108,7 @@ host_stepper!(
 /// The combined host rule program being built by a table's scoped worker.
 pub struct ScopedBatch<'a, E: IsField> {
     pub degree: usize,
-    pub program: std::thread::ScopedJoinHandle<'a, Result<crate::program::Program<E>, Error>>,
+    pub program: math::thread::ScopedJoinHandle<'a, Result<crate::program::Program<E>, Error>>,
 }
 
 impl<'a, E: IsField + 'static> ScopedBatch<'a, E> {
@@ -470,7 +470,7 @@ where
                 ..
             } => match stepper {
                 None => {
-                    let tick = std::time::Instant::now();
+                    let tick = web_time::Instant::now();
                     let batched = batched.as_ref().expect("host tail has a batch");
                     let out = round_evaluations(batched, degree, false);
                     let (long, spent) = (usize::from(*long), tick.elapsed().as_secs_f64());
@@ -523,7 +523,7 @@ where
                 *vars -= 1;
                 match stepper.as_mut() {
                     None => {
-                        let tick = std::time::Instant::now();
+                        let tick = web_time::Instant::now();
                         let out = batched
                             .as_mut()
                             .expect("host tail has a batch")

@@ -540,26 +540,26 @@ impl<'a> WindowedTraceBuilder<'a> {
         hoist: super::HostHoist,
         prefix: bool,
     ) -> Result<Self, Error> {
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         // The initial image as pages, and the walk's memory state seeded from
         // them page by page: the state the image as a map of bytes, seeded byte
         // by byte, gives.
         // The state's map is timed apart on the builder's setup line.
         let (image, mut memory_state, state_secs) = if hoist.image {
             let image = super::build_initial_image_by_runs(elf, private_input);
-            let mapped = std::time::Instant::now();
+            let mapped = web_time::Instant::now();
             let memory_state = MemoryState::from_pages_on_pool(&image);
             (image, memory_state, mapped.elapsed().as_secs_f64())
         } else {
             let image = build_initial_image_paged(elf, private_input);
-            let mapped = std::time::Instant::now();
+            let mapped = web_time::Instant::now();
             let memory_state = MemoryState::from_pages(&image);
             (image, memory_state, mapped.elapsed().as_secs_f64())
         };
         let register_init = register::register_init_from_entry_point(elf.entry_point);
         let register_state = RegisterState::from_init(&register_init);
         let image_secs = t.elapsed().as_secs_f64();
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let instructions = decode::instructions_from_elf(elf)
             .map_err(|e| Error::Execution(format!("Failed to parse instructions: {e}")))?;
         let decode = Arc::new(DecodeTable::from_instructions(&instructions));
@@ -694,7 +694,7 @@ impl<'a> WindowedTraceBuilder<'a> {
             return Ok(());
         };
         let counts = counter.finish()?;
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let handout_count::Counts {
             histogram,
             decode_rows,
@@ -1767,7 +1767,7 @@ impl<'a> WindowedTraceBuilder<'a> {
                 // The walkers' counts, added to the run's; the finish counts
                 // each tail from the first row they did not count.
                 if walked_rows.on {
-                    let t = std::time::Instant::now();
+                    let t = web_time::Instant::now();
                     let walkers = made_counts.len() + 1;
                     let mut made_counts = made_counts;
                     made_counts.push(own_counts);
@@ -2371,7 +2371,7 @@ impl Walker<'_> {
 
     /// [`Self::walk`], keeping the window's CPU list (`list`) or not.
     fn walk_listing(&mut self, logs: &[Log], list: bool) -> Result<WalkedWindow, Error> {
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let walked = walk_window(
             self.decode,
             self.lookups,
@@ -2500,10 +2500,10 @@ fn walk_window(
 ) -> Result<WalkedWindow, Error> {
     // Each part's seconds added to `times` when the walk is timed.
     let mut times = walk_times_on().then(WalkTimes::default);
-    let mut at = times.map(|_| std::time::Instant::now());
+    let mut at = times.map(|_| web_time::Instant::now());
     let mut lap = |part: fn(&mut WalkTimes) -> &mut f64, times: &mut Option<WalkTimes>| {
         if let (Some(t), Some(at)) = (times.as_mut(), at.as_mut()) {
-            let now = std::time::Instant::now();
+            let now = web_time::Instant::now();
             *part(t) += (now - *at).as_secs_f64();
             *at = now;
         }
@@ -2619,7 +2619,7 @@ fn walk_window(
             // CPU slot's step: counted here, on the walker's thread, and none
             // left for the accumulator to count.
             if !lookups {
-                let listed = times.map(|_| std::time::Instant::now());
+                let listed = times.map(|_| web_time::Instant::now());
                 counts.count_listed(&walk.bitwise_ops[marks.bitwise..]);
                 walk.bitwise_ops.truncate(marks.bitwise);
                 if let (Some(t), Some(listed)) = (times.as_mut(), listed) {
@@ -2784,7 +2784,7 @@ impl WalkCounts {
         times: Option<&mut WalkTimes>,
     ) {
         // Its parts timed into `times` when the walk is timed.
-        let t0 = times.as_ref().map(|_| std::time::Instant::now());
+        let t0 = times.as_ref().map(|_| web_time::Instant::now());
         let histogram = self
             .histogram
             .get_or_insert_with(bitwise::BitwiseHistogram::new);
@@ -2801,7 +2801,7 @@ impl WalkCounts {
                 }
             }
         }
-        let t1 = t0.map(|_| std::time::Instant::now());
+        let t1 = t0.map(|_| web_time::Instant::now());
         // The word tables' rows'.
         if count_direct {
             walk.word_rows
@@ -2814,7 +2814,7 @@ impl WalkCounts {
             &walk.memw.register_rows[marks.register_rows..],
             histogram,
         );
-        let t2 = t0.map(|_| std::time::Instant::now());
+        let t2 = t0.map(|_| web_time::Instant::now());
         let shifts = &walk.shift_ops[marks.shift..];
         if count_direct {
             shift::count_bitwise_from_shift(shifts, histogram);
@@ -3128,7 +3128,7 @@ impl Accumulator<'_> {
         self.field_budget
             .take(&mut window.walk.word_rows, self.emitted.bn254_steps_cut());
         self.refusal()?;
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         keccak_rnd_arrivals::note(window.walk.keccak_ops.len());
         // Routed and counted by its walker: the routing appended; the CPU,
         // MEMW_R and SHIFT rows noted as counted.
@@ -3213,7 +3213,7 @@ impl Accumulator<'_> {
             drop(std::mem::take(&mut window.walk.bitwise_ops));
             kept.append(window, self.decode);
             *self.route_secs += t.elapsed().as_secs_f64();
-            let t = std::time::Instant::now();
+            let t = web_time::Instant::now();
             let counter = self.count.counter(self.decode);
             let jobs = tail_jobs(
                 self.max_rows,
@@ -3239,7 +3239,7 @@ impl Accumulator<'_> {
             window.logs = None;
             self.windows.push(window);
             *self.route_secs += t.elapsed().as_secs_f64();
-            let t = std::time::Instant::now();
+            let t = web_time::Instant::now();
             let jobs = chunk_jobs(self.max_rows, self.decode, self.windows, self.emitted);
             *self.handout_secs += t.elapsed().as_secs_f64();
             Ok(jobs)
@@ -4500,7 +4500,7 @@ fn tail_jobs(
     mut card: Option<(&StreamedCardFill, &mut CardFillStamps)>,
     counter: Option<&HandoutCounter>,
 ) -> Vec<ChunkJob> {
-    use std::time::Instant;
+    use web_time::Instant;
     let mut jobs = Vec::new();
     macro_rules! take_chunks {
         ($table:expr, $variant:ident, $tail:expr, $max:expr, $done:expr) => {
@@ -5844,7 +5844,7 @@ mod tail_tests;
 pub(crate) mod keccak_rnd_arrivals {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    use std::time::Instant;
+    use web_time::Instant;
 
     static ON: AtomicBool = AtomicBool::new(false);
     /// The tables' rows, the operations seen, and each complete table's stamp.

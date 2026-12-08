@@ -878,7 +878,7 @@ pub struct FusedStepper<'f, E: IsField> {
     pending: Option<Vec<FieldElement<E>>>,
     /// A round queued on the card by [`Self::prefetch`], its rows unread.
     queued: Option<usize>,
-    started: std::time::Instant,
+    started: web_time::Instant,
     times: FusedTimes,
 }
 
@@ -889,7 +889,7 @@ pub struct FusedStepper<'f, E: IsField> {
 pub struct QueuedStepper<'f, E: IsField> {
     session: math_cuda::argue_fused::FusedZerocheck<'f>,
     queued: math_cuda::argue_fused::GridQueued,
-    tick: std::time::Instant,
+    tick: web_time::Instant,
     /// The session's reservation, for a decline's report.
     asked: u64,
     num_vars: usize,
@@ -907,7 +907,7 @@ pub struct QueuedStepper<'f, E: IsField> {
     crossover: usize,
     steps: usize,
     claim: FieldElement<E>,
-    started: std::time::Instant,
+    started: web_time::Instant,
     roots: usize,
     terms: usize,
     slots: usize,
@@ -1090,7 +1090,7 @@ where
         use crate::fused::BusColumn;
         use crate::gpu::ext3_raw;
         use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
-        use std::time::Instant;
+        use web_time::Instant;
 
         let unsupported = || ZerocheckDecline::new("unsupported fused zerocheck", 0);
 
@@ -1428,7 +1428,7 @@ where
                 }
             }
             _ => {
-                let tick = std::time::Instant::now();
+                let tick = web_time::Instant::now();
                 let from = |limbs: &[u64]| ext3_from_raw::<E>(limbs);
                 let rows = match self.queued.take() {
                     Some(rows) => rows,
@@ -1510,7 +1510,7 @@ where
             0 => {}
             1 => {
                 // ── both folds at once ──
-                let tick = std::time::Instant::now();
+                let tick = web_time::Instant::now();
                 let (s0, s1) = (&self.bound[0], &self.bound[1]);
                 let mut w = [0u64; 12];
                 for a in 0..2u64 {
@@ -1533,7 +1533,7 @@ where
                 self.times.fold2 = tick.elapsed().as_secs_f64();
             }
             _ => {
-                let tick = std::time::Instant::now();
+                let tick = web_time::Instant::now();
                 let limbs = ext3_raw(s).ok_or(failed("fused challenge"))?;
                 self.session
                     .fold(&limbs, j + 1 < self.there)

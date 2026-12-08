@@ -5,8 +5,9 @@ use std::{
     io::{self, Read, Write},
     net::{Shutdown, TcpStream},
     sync::Mutex,
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use crypto::hash::blake3::chain::Blake3Std;
 use digest::Digest;

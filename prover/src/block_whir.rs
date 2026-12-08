@@ -39,7 +39,7 @@ use stark::multilinear_table::{
 use stark::table::Table;
 use stark::trace::TraceTable;
 use std::borrow::Cow;
-use std::time::Instant;
+use web_time::Instant;
 
 use crate::multilinear_prove::{
     absorb_tagged, chain_config_under, layout_of, preprocessed_mles, stacks,

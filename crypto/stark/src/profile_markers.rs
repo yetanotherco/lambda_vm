@@ -9,7 +9,7 @@
 //! encoding space for anything other than step markers.
 //!
 //! Kept separate from the `instruments` feature: `instruments` uses
-//! `std::time::Instant::now()`, which panics on the guest target.
+//! `web_time::Instant::now()`, which panics on the guest target.
 
 pub const STEP_DECODE_DONE: u32 = 1;
 pub const STEP_AIRS_AND_BUS_BALANCE_DONE: u32 = 2;

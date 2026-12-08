@@ -449,9 +449,9 @@ fn watch(
     stop: &(std::sync::Mutex<bool>, std::sync::Condvar),
 ) -> (usize, f64) {
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
-    let t0 = std::time::Instant::now();
+    let t0 = web_time::Instant::now();
     // The last fire: when, and the bytes it returned.
-    let (mut fires, mut secs, mut last) = (0usize, 0.0f64, None::<(std::time::Instant, u64)>);
+    let (mut fires, mut secs, mut last) = (0usize, 0.0f64, None::<(web_time::Instant, u64)>);
     let mut stopped = stop.0.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         stopped = stop
@@ -492,7 +492,7 @@ fn watch(
         let back = returned(&purge);
         fires += 1;
         secs += purge.secs;
-        last = Some((std::time::Instant::now(), back));
+        last = Some((web_time::Instant::now(), back));
         eprintln!(
             "ALLOC WATERMARK fire #{fires} at {:.1}s: VmRSS {:.2} → {} GiB · jemalloc resident {:.2} \
              → {:.2} GiB · {:.3}s · purgeable {:.2} GiB, returned {:.2} · next ≥ {}s",
@@ -557,7 +557,7 @@ fn purge_all_arenas() -> Option<Purge> {
 fn purge_with(hooks: AllocatorHooks) -> Option<Purge> {
     let resident = || (hooks.stats)().map(|s| s.resident);
     let resident_before = resident()?;
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     if !(hooks.purge_all)() {
         return None;
     }

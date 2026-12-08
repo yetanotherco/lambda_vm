@@ -22,7 +22,7 @@
 //! run also prints one `RTP GROUP` line a group (its stamps: uploads, commit,
 //! argue, codewords, openings, and the ledger's promises in GiB).
 
-use std::time::Instant;
+use web_time::Instant;
 
 use crate::tables::types::FE;
 

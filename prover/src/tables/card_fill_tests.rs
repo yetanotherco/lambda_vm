@@ -46,7 +46,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::time::Instant;
+use web_time::Instant;
 
 use executor::elf::Elf;
 use executor::vm::execution::Executor;

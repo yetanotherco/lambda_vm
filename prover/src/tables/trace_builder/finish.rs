@@ -709,11 +709,11 @@ fn count_bitwise(
             f64,
         );
         let run_bucket = |bucket: &Vec<(&'static str, Collector)>| -> Run {
-            let begun = std::time::Instant::now();
+            let begun = web_time::Instant::now();
             let mut h = bitwise::BitwiseHistogram::new();
             let mut by: Vec<(&'static str, f64)> = Vec::new();
             for (name, f) in bucket {
-                let t = std::time::Instant::now();
+                let t = web_time::Instant::now();
                 f(&mut h);
                 add_source_seconds(&mut by, name, t.elapsed().as_secs_f64());
             }
@@ -732,9 +732,9 @@ fn count_bitwise(
         // On the pool, or beside the rest's builds on threads of their own, so
         // the pool's queue of builds cannot hold the buckets back.
         let run_buckets = |own: bool| {
-            let started = std::time::Instant::now();
+            let started = web_time::Instant::now();
             let reduced = if own {
-                std::thread::scope(|scope| {
+                math::thread::scope(|scope| {
                     let running: Vec<_> = buckets
                         .iter()
                         .map(|bucket| scope.spawn(move || run_bucket(bucket)))
@@ -750,7 +750,7 @@ fn count_bitwise(
             (reduced, started.elapsed().as_secs_f64())
         };
         let (reduced, rows) = if own_threads {
-            std::thread::scope(|scope| {
+            math::thread::scope(|scope| {
                 let counting = scope.spawn(count_rows);
                 let reduced = run_buckets(true);
                 let rows = counting
@@ -1117,7 +1117,7 @@ impl<'a> FinishPlan<'a> {
         // readers below take it: the same configs as computing it twice.
         let hoisted_pages: Option<Arc<Vec<PageConfig>>> = match initial_image {
             Some(image) if skip.host_hoist.pages => {
-                let layout_t = std::time::Instant::now();
+                let layout_t = web_time::Instant::now();
                 let configs = super::page_configs_hoisted(image, memory_state, private_input);
                 build_stamps::mark(&format!(
                     "p3 pages hoisted took {:.3}s",
@@ -1141,7 +1141,7 @@ impl<'a> FinishPlan<'a> {
                 });
             }
             // The first page layout, timed on the build marks.
-            let layout_t = std::time::Instant::now();
+            let layout_t = web_time::Instant::now();
             let private: Vec<PageConfig> = page_configs_of(image, memory_state, private_input)
                 .into_iter()
                 .filter(|config| config.is_private_input)
@@ -1237,7 +1237,7 @@ impl<'a> FinishPlan<'a> {
         // The PAGE layout: none without an image.
         // The second page layout, timed on the build marks (the hoisted
         // layout's move or copy when `pages` is on).
-        let layout_t = std::time::Instant::now();
+        let layout_t = web_time::Instant::now();
         let page_configs = match (hoisted_pages, initial_image) {
             // The hoisted layout: moved out if BITWISE's count no longer
             // holds it, else copied.
@@ -2243,16 +2243,16 @@ pub(crate) struct BitwiseWitness {
 pub(crate) struct BitwiseSlot {
     witness: std::sync::Mutex<Option<BitwiseWitness>>,
     #[cfg(feature = "parallel")]
-    walk_end: std::sync::OnceLock<std::time::Instant>,
+    walk_end: std::sync::OnceLock<web_time::Instant>,
 }
 
 #[cfg(feature = "parallel")]
 impl BitwiseSlot {
     pub(crate) fn note_walk_end(&self) {
-        let _ = self.walk_end.set(std::time::Instant::now());
+        let _ = self.walk_end.set(web_time::Instant::now());
     }
 
-    pub(crate) fn walk_end(&self) -> Option<std::time::Instant> {
+    pub(crate) fn walk_end(&self) -> Option<web_time::Instant> {
         self.walk_end.get().copied()
     }
 
@@ -2926,7 +2926,7 @@ impl<'a> FinishPlan<'a> {
                 // Under the local tail path, keep the existing timed
                 // log digest alongside the row-range writer.
                 if bitwise_tail && bitwise_slot.is_none() {
-                    let trace = std::thread::scope(|scope| {
+                    let trace = math::thread::scope(|scope| {
                         scope.spawn(|| note_bitwise(&histogram, from));
                         materialize_bitwise(&histogram, pack, form, direct_bitwise, true)
                     });
@@ -4494,7 +4494,7 @@ fn emit_units_sliding<'a>(
 ) -> Result<(), Error> {
     let units = units?;
     let last_waits = side.is_some();
-    std::thread::scope(|threads| {
+    math::thread::scope(|threads| {
         if let Some(side) = side {
             // A side that panics drops what it would have sent: its reader
             // fails instead of waiting.
@@ -4635,7 +4635,7 @@ fn slide_units(
                         }
                         let (tx, number) = (tx.clone(), numbers[position]);
                         scope.spawn_fifo(move |_| {
-                            let t = std::time::Instant::now();
+                            let t = web_time::Instant::now();
                             let table = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
                                 .unwrap_or_else(|_| {
                                     Err(Error::Prover(format!(

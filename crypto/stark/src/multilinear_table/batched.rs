@@ -1510,7 +1510,7 @@ where
         weights[t] = &weights[t] * &lambda;
     }
     let lambda_powers = multilinear::challenge_powers(&lambda, 5);
-    let started = std::time::Instant::now();
+    let started = web_time::Instant::now();
     // What each table's fused rounds read, held for as long as the rounds do:
     // the base columns on the card with no lift (`gpu::argue_no_lift`), the
     // lifted factors for a table they cannot read that way (lifted here, as the
@@ -1570,7 +1570,7 @@ where
         tail,
         factor_values,
         (grid_splits, cubic_full_height, cubic_full_height_split),
-    ) = std::thread::scope(|scope| {
+    ) = math::thread::scope(|scope| {
         // The card needs the lowered constraints and bus columns during setup.
         // Only the host tail needs the combined rule program.
         let mut workers = Vec::new();
@@ -1687,7 +1687,7 @@ where
         split.ledger_zc = multilinear::gpu::ledger_reserved();
         // What an earlier argue on this thread left, so the line below is this one's.
         multilinear::gpu_fused::take_tail();
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         let (constraint, point) = front_loaded::prove_with(
             &mut polys,
             &weights,
@@ -1732,7 +1732,7 @@ where
     }
 
     // ── Rd: a shifted table's reduction; the others read their columns ────
-    let started = std::time::Instant::now();
+    let started = web_time::Instant::now();
     let mut reduces = Vec::with_capacity(tables.len());
     let mut reduced = Vec::with_capacity(tables.len());
     for (t, table) in tables.iter().enumerate() {
@@ -2027,7 +2027,7 @@ where
         )))
     };
 
-    let bin_started = std::time::Instant::now();
+    let bin_started = web_time::Instant::now();
     // The bin's trees: each table's chunks, in order.
     let members: Vec<(usize, usize)> = bin
         .iter()
@@ -2086,7 +2086,7 @@ where
             // with no lift (`gpu::argue_no_lift`), else from the
             // lifted factors on the card, else here — and a big host tree
             // still folds on a device. The same tree every way.
-            let started = std::time::Instant::now();
+            let started = web_time::Instant::now();
             let mut resident_seen = None;
             let mut public_tried = false;
             let mut public_why: Option<String> = None;
@@ -2186,7 +2186,7 @@ where
     }
     // The queued trees' outputs, now that the bin's every tree is queued;
     // one that cannot be read is built here, before anything is absorbed.
-    let started = std::time::Instant::now();
+    let started = web_time::Instant::now();
     let trees: Vec<BinTree<E>> = pending
         .into_iter()
         .zip(&members)
@@ -2297,7 +2297,7 @@ where
         transcript.append_field_element(&output.1);
         state.bus_outputs[i] = Some(output);
     }
-    let started = std::time::Instant::now();
+    let started = web_time::Instant::now();
     let trims_before = multilinear::gpu::rewrite_trims();
     let (steps, inputs) = gkr_lockstep::prove_trees(&refs, ladder, transcript)?;
     split.rewrite_trims += multilinear::gpu::rewrite_trims() - trims_before;
@@ -2473,7 +2473,7 @@ where
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>,
 {
-    let started = std::time::Instant::now();
+    let started = web_time::Instant::now();
     let z: FieldElement<E> = transcript.sample_field_element();
     let alpha: FieldElement<E> = transcript.sample_field_element();
     let beta: FieldElement<E> = transcript.sample_field_element();
@@ -2647,7 +2647,7 @@ fn probe_rounds<E, T>(
     mut polys: Vec<front_loaded::TableRounds<'_, E>>,
     weights: &[FieldElement<E>],
     degree: usize,
-    started: std::time::Instant,
+    started: web_time::Instant,
     transcript: &mut T,
 ) -> Result<ConstraintProbe, MlError>
 where
@@ -2659,7 +2659,7 @@ where
     let setup = started.elapsed().as_secs_f64();
     // What this thread's tail held before is not the probe's.
     multilinear::gpu_fused::take_tail();
-    let started = std::time::Instant::now();
+    let started = web_time::Instant::now();
     front_loaded::prove_with(
         &mut polys,
         weights,
@@ -2735,7 +2735,7 @@ where
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>,
 {
-    let started = std::time::Instant::now();
+    let started = web_time::Instant::now();
     let statements: Vec<TableStatement<'_, F, E>> = tables.iter().map(|t| t.statement()).collect();
     let shapes: Vec<ArgueShape> = statements.iter().map(ArgueShape::of).collect();
     let plan = argue_plan_packed(&shapes, bin_log_cells, pack);

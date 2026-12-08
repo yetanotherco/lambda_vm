@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 const GIB: u64 = 1 << 30;
 
@@ -451,7 +452,7 @@ pub fn emit_ordered<T: Send>(
     let next = AtomicUsize::new(items.start);
     let stop = std::sync::atomic::AtomicBool::new(false);
     let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<T, String>)>();
-    std::thread::scope(|scope| {
+    math::thread::scope(|scope| {
         for _ in 0..threads.max(1) {
             let (tx, next, stop) = (tx.clone(), &next, &stop);
             scope.spawn(move || {
@@ -729,7 +730,7 @@ mod tests {
     fn a_program_never_jumps_a_lower_waiter() {
         let b = bytes_budget(50 * MIB, 1);
         let p0 = b.try_acquire(0, 50 * MIB).expect("room");
-        std::thread::scope(|scope| {
+        math::thread::scope(|scope| {
             let waiter = scope.spawn(|| b.acquire(1, 10 * MIB).map(|p| p.order()));
             while b.lock().waiting.is_empty() {
                 std::thread::yield_now();
@@ -766,7 +767,7 @@ mod tests {
         let max_alive = AtomicUsize::new(0);
         let stop = std::sync::atomic::AtomicBool::new(false);
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-        let finished = std::thread::scope(|scope| {
+        let finished = math::thread::scope(|scope| {
             // Two emitters: the leaves in order, the nodes in order.
             for orders in [0..12usize, 12..16] {
                 let (b, slots) = (&b, &slots);
@@ -784,7 +785,7 @@ mod tests {
                 for level in levels {
                     // Three provers a level, each taking the next order.
                     let next = AtomicUsize::new(level.start);
-                    std::thread::scope(|s| {
+                    math::thread::scope(|s| {
                         for _ in 0..3 {
                             s.spawn(|| {
                                 loop {
@@ -835,7 +836,7 @@ mod tests {
     fn a_failed_budget_wakes_every_waiter() {
         let b = bytes_budget(0, 1);
         let held = b.try_acquire(0, MIB).expect("the next to be taken");
-        std::thread::scope(|scope| {
+        math::thread::scope(|scope| {
             let w = scope.spawn(|| b.acquire(1, MIB).err());
             while b.lock().waiting.is_empty() {
                 std::thread::yield_now();

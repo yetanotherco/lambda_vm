@@ -649,7 +649,7 @@ where
     let inert = crate::gpu_fused::faults().xcheck_inert;
     let mut at = 0usize;
     let mut parted: Option<usize> = None;
-    let started = std::time::Instant::now();
+    let started = web_time::Instant::now();
     let replay =
         crate::gpu::prove_sumcheck_resident(device, views, program, degree, |evaluations| {
             let k = at.min(point.len() - 1);

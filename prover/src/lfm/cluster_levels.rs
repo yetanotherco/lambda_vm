@@ -7,7 +7,8 @@
 //! check is the last level. The soundness ledger's per-proof convention applies to each proof;
 //! the optional union bound over the chain counts M + 2 proofs.
 
-use std::{sync::mpsc, time::Instant};
+use std::sync::mpsc;
+use web_time::Instant;
 
 use super::{
     block_node::{BlockLayout, bind_and_publish},
@@ -665,7 +666,7 @@ fn prepare_admitted<T, B: Send>(
 ) -> Result<(B, T), String> {
     let (rounds, index, format, bound) = at;
     let stage = if index == 1 { "leaf" } else { "join" };
-    std::thread::scope(|scope| {
+    math::thread::scope(|scope| {
         let prebuild = scope.spawn(move || {
             let validator = levels::spawn_validation(scope, program);
             let pre = levels::prepare_level_program(
@@ -1633,7 +1634,7 @@ fn prove_built_join(
 ) -> Result<ProvedJoin, String> {
     let arenas = join_arenas(children, &proofs, clock)?;
     let digested = joins_digested_leaves(children)?;
-    let (proof, claims) = std::thread::scope(|scope| {
+    let (proof, claims) = math::thread::scope(|scope| {
         let claims = scope.spawn(|| {
             if !digested {
                 return Ok(Vec::new());
@@ -1682,7 +1683,7 @@ fn prove_filled_join(
     let pieces = levels::LevelPieces::default();
     let opts = stream_opts();
     let t0 = Instant::now();
-    std::thread::scope(|scope| {
+    math::thread::scope(|scope| {
         let streamed_child = child.clone();
         let wrap = scope.spawn(move || {
             levels::stream_next_level_beside(
@@ -1814,7 +1815,7 @@ impl BuiltJoin {
             return Ok(());
         };
         let (level, children, claims) = (&self.level, &self.children, &mut self.claims);
-        let (proved, checked) = std::thread::scope(|scope| {
+        let (proved, checked) = math::thread::scope(|scope| {
             let checks = scope.spawn(move || {
                 rest.finish(children, claims, clock)?;
                 clock.mark("join-leaves-checked");

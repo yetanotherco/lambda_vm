@@ -590,7 +590,7 @@ fn a_failing_prepare_fails_level_2_beside_without_hanging() {
         &MARKS,
         || prepare_level(&program, Some(0)),
         pieces_in(&[]),
-        std::time::Instant::now(),
+        web_time::Instant::now(),
         StreamOpts::default(),
         Some(tx),
     )

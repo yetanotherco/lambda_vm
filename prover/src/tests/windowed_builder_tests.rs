@@ -763,7 +763,7 @@ fn a_late_decode_trace_is_waited_for_before_its_rows_are_counted() {
     // rows are added to the trace once the windows are walked).
     for on_thread in [false, true] {
         for split in [true, false] {
-            let t = std::time::Instant::now();
+            let t = web_time::Instant::now();
             let (late, _, streamed) =
                 windowed_streaming(&program, &logs, &max_rows, 7, split, |b| {
                     b.count_handout_on_thread(on_thread)

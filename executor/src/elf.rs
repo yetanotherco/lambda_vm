@@ -809,7 +809,7 @@ mod tests {
     /// the file, or with more file bytes than memory, is refused too.
     #[test]
     fn the_memory_the_segments_ask_for_is_bounded() {
-        let start = std::time::Instant::now();
+        let start = web_time::Instant::now();
         let zeros = minimal_elf_with_segment(0x10000, 0xFE00_0000);
         assert!(Elf::load(&zeros).is_err(), "~4 GiB of zeros");
         let quarter = MAX_LOADED_BYTES / 128;

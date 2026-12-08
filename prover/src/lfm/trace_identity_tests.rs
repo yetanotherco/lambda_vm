@@ -28,7 +28,7 @@
 //! true by construction on that arm and says nothing. It is the default build it
 //! is written for.
 
-use std::time::Instant;
+use web_time::Instant;
 
 use stark::trace::TraceTable;
 

@@ -2,7 +2,7 @@
 //! per-chip witness values. The preprocessed program supplies addresses, selectors and
 //! multiplicities. Check duplicate writes and early reads independently of compiler admission.
 
-use std::time::Instant;
+use web_time::Instant;
 
 use math::field::traits::IsPrimeField;
 
@@ -1390,7 +1390,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         let (need, need_pass, prebuilt) = if setup_fast {
             // The schedule on a thread of its own, beside the need pass: both
             // read the program and nothing else.
-            std::thread::scope(|scope| {
+            math::thread::scope(|scope| {
                 let schedule = scope.spawn(|| {
                     let t = Instant::now();
                     let levels = exec_schedule::build_with_merge(program, 1);

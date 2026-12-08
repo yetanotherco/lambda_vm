@@ -3244,12 +3244,12 @@ fn rta_one_run(
     if let RtaRunVerify::Skip(word) = verify {
         println!("RTA VERIFIED: skipped (RTA_VERIFY={word})");
     } else {
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let ok_base =
             crate::block_whir::verify_block_whir(&run.base_proof, &elf, &opts, &cfg.format)
                 .expect("verify runs");
         let base_s = t.elapsed().as_secs_f64();
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let mut ok_levels = true;
         for (level, p) in run.levels.iter().zip(&run.proofs) {
             // A digested level's prover keeps no column: its proof is
@@ -3268,7 +3268,7 @@ fn rta_one_run(
             // The block check: the verifier's own plan, each digested
             // level evaluated at the run's points, the last level checked.
             use super::levels::{verifier_level_plan, verify_levels_with_digests};
-            let t = std::time::Instant::now();
+            let t = web_time::Instant::now();
             let format = super::last_level::last_level().unwrap_or_else(|e| panic!("{e}"));
             let plan = verifier_level_plan(
                 &elf,
@@ -3298,7 +3298,7 @@ fn rta_one_run(
         println!("RTA VERIFIED: base {ok_base} · levels {ok_levels} · block {block}");
         // A tampered last proof (one published word changed) is refused against
         // the last level's artifacts.
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let mut tampered = last.clone();
         if let Some((_, w)) = tampered.public_words.first_mut() {
             w[0] += crate::tables::types::FE::one();
@@ -3501,7 +3501,7 @@ fn cluster_stage2_test_commit_4() {
             true,
         )
     };
-    let start = std::time::Instant::now();
+    let start = web_time::Instant::now();
     let result = prove();
     println!("CLUSTER PROVE {:.6}s", start.elapsed().as_secs_f64());
     let run = result.expect("the BLAKE3 fixture proves");
@@ -3542,7 +3542,7 @@ fn cluster_stage4_base(
     let opts = ProofOptions::default_test_options();
     let prove =
         || prove_block_whir_with(elf, input, &opts, format, options, &Deviations::default());
-    let start = std::time::Instant::now();
+    let start = web_time::Instant::now();
     let result = prove();
     println!("CLUSTER PROVE {:.6}s", start.elapsed().as_secs_f64());
     let (proof, stamps) = result.expect("the base fixture proves");
@@ -3577,7 +3577,7 @@ fn write_identity_files(
     // The last proof as shipped: its compact bytes, every repeated Merkle
     // sibling sent once.
     let shipped = super::wire::encode_dedup(run.proofs.last().expect("last level proof"));
-    let start = std::time::Instant::now();
+    let start = web_time::Instant::now();
     let decoded = super::wire::decode_dedup(&shipped).expect("decode shipped proof");
     super::levels::verify_block_levels_under(
         elf,
@@ -3687,7 +3687,7 @@ fn prove_first_groups(
 ) -> Result<FirstGroupsRun, String> {
     use super::levels::{prefix_check, prepare_level, stack_place};
     use super::wlfm::{WlfmProving, prove_wlfm_traces_as, take_wlfm_stamps};
-    use std::time::Instant;
+    use web_time::Instant;
     let t = Instant::now();
     let (program, _) = plan.first_groups_program_marked(k)?;
     let emit = t.elapsed().as_secs_f64();
@@ -3906,7 +3906,7 @@ fn rta_first_groups(
     ks: &[usize],
     stacks: Option<StackPlace>,
 ) {
-    use std::time::Instant;
+    use web_time::Instant;
     let roots: std::sync::Mutex<Option<Vec<crate::block_whir::PreparedRoots>>> =
         std::sync::Mutex::new(None);
     let observe = |_: crate::block_whir::BlockStatement<'_>,

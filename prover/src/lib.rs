@@ -30,7 +30,7 @@ pub mod base_only;
 pub mod block_whir;
 pub mod call_tables;
 // The `cli worker` / `cli prove --topology` / `cli verify --statement` roles.
-#[cfg(feature = "parallel")]
+#[cfg(all(feature = "parallel", not(target_family = "wasm")))]
 pub mod cluster_runner;
 pub mod constraints;
 #[cfg(feature = "debug-checks")]

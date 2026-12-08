@@ -222,7 +222,7 @@ pub(crate) fn chip_loads_by_emission(
         .min(n)
         .max(1);
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let measured: Vec<(usize, Result<[ChipRows; 3], String>)> = std::thread::scope(|scope| {
+    let measured: Vec<(usize, Result<[ChipRows; 3], String>)> = math::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 scope.spawn(|| {
@@ -586,10 +586,10 @@ impl WhirBlockPlan {
         // The derivation's seconds by part, for the levels' stamps
         // ([`take_plan_split`]).
         let mut split = [0.0f64; 6];
-        let mut t = std::time::Instant::now();
+        let mut t = web_time::Instant::now();
         let mut lap = |part: usize| {
             split[part] = t.elapsed().as_secs_f64();
-            t = std::time::Instant::now();
+            t = web_time::Instant::now();
         };
         for (table, &num_vars) in statement.table_num_vars.iter().enumerate() {
             check_round_form_height(format_args!("table {table}"), usize::from(num_vars))?;
@@ -1394,7 +1394,7 @@ impl WhirBlockPlan {
         };
         drop(b);
         let count_group = |g: usize| -> Result<GroupCount, String> {
-            let t = report.then(std::time::Instant::now);
+            let t = report.then(web_time::Instant::now);
             let (mut b, front, mut at) = front_only()?;
             let (count, held) = match chunk {
                 Some(every) => {
@@ -1430,7 +1430,7 @@ impl WhirBlockPlan {
             let mut order: Vec<usize> = (0..groups.len()).collect();
             order.sort_by_key(|&k| std::cmp::Reverse(self.costs[groups[k]]));
             let next = std::sync::atomic::AtomicUsize::new(0);
-            let mut out: Vec<(usize, Result<GroupCount, String>)> = std::thread::scope(|scope| {
+            let mut out: Vec<(usize, Result<GroupCount, String>)> = math::thread::scope(|scope| {
                 let handles: Vec<_> = (0..workers.min(groups.len()).max(1))
                     .map(|_| {
                         scope.spawn(|| {
@@ -1553,7 +1553,7 @@ impl WhirBlockPlan {
         &self,
         parallel: bool,
     ) -> Result<TimedProgram, String> {
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         if self.partition.num_leaves() != 1 {
             return Err(format!(
                 "a closed block program covers every group in one leaf; the plan has {} leaves",
@@ -1573,7 +1573,7 @@ impl WhirBlockPlan {
         )?;
         let source = b.finish();
         let walk = t.elapsed().as_secs_f64();
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let program = if parallel {
             super::compiler::compile_parallel(source)
         } else {
@@ -1876,14 +1876,14 @@ fn finish_leaf(b: LfmBuilder, clock: Clock) -> Result<LfmProgram, String> {
 fn finish_leaf_program(b: LfmBuilder, clock: Clock, validate: bool) -> Result<LfmProgram, String> {
     let source = b.finish();
     clock.mark("leaf-emit-done");
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     let program = compile(source);
     let compiled = t.elapsed().as_secs_f64();
     clock.mark("leaf-compile-done");
     if !validate {
         return Ok(program);
     }
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     let admitted =
         super::validator::validate(&program).map_err(|e| format!("not admissible: {e:?}"));
     super::verify_stamps::note_finish(compiled, t.elapsed().as_secs_f64());
@@ -1902,7 +1902,7 @@ pub(crate) fn finish_program(b: LfmBuilder) -> Result<LfmProgram, String> {
 /// noted for the stamps.
 pub(crate) fn finish_program_unadmitted(b: LfmBuilder) -> LfmProgram {
     let source = b.finish();
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     let program = compile(source);
     super::verify_stamps::note_finish(t.elapsed().as_secs_f64(), 0.0);
     program

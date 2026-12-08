@@ -2,7 +2,7 @@
 //! the duration of its verifier call.
 
 use std::cell::{Cell, RefCell};
-use std::time::Instant;
+use web_time::Instant;
 
 /// One step of a verification: its name, its seconds, and the process's
 /// resident set and peak resident set (Linux `VmRSS`, `VmHWM`; `None`

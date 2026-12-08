@@ -419,7 +419,7 @@ fn every_table_of_a_real_block_written_packed_is_the_wide_table_packed() {
         .expect("the block runs")
         .logs;
     let max_rows = &options.max_rows;
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     let want = table_digests(&block_build(
         &program, &input, &logs, max_rows, window, kr_rows, false, true,
     ));
@@ -432,7 +432,7 @@ fn every_table_of_a_real_block_written_packed_is_the_wide_table_packed() {
     let mut equal = 0;
     for pass in 0..2 {
         let start = counts();
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let got = table_digests(&block_build(
             &program, &input, &logs, max_rows, window, kr_rows, true, true,
         ));

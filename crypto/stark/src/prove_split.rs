@@ -48,7 +48,8 @@
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
+use web_time::Instant;
 
 /// `LAMBDA_VM_TRACE=split` turns the line on.
 pub fn enabled() -> bool {
@@ -314,7 +315,7 @@ mod tests {
         static S: Slot = Slot::new();
         // Written directly rather than through `mark`, which is off in this
         // binary by design (see `disabled_is_inert`).
-        std::thread::scope(|sc| {
+        math::thread::scope(|sc| {
             for _ in 0..4 {
                 sc.spawn(|| S.0.fetch_add(250_000_000, Ordering::Relaxed));
             }

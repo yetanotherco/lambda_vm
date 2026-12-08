@@ -11,7 +11,8 @@
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 /// How many sibling proofs the driver intends to run at once. 1 = the serial
 /// driver, and the permit is inert.
@@ -486,7 +487,7 @@ mod tests {
         // whatever phase was running and the per-node numbers stop being
         // comparable between arms.
         let self_reported = Mutex::new(0.0f64);
-        std::thread::scope(|s| {
+        math::thread::scope(|s| {
             s.spawn(|| {
                 let _card = hold();
                 first_is_in.wait();
@@ -614,7 +615,7 @@ mod tests {
         let g = ARM.lock().unwrap_or_else(|e| e.into_inner());
         disarm(&g);
         arm(2);
-        let sum = std::thread::scope(|scope| {
+        let sum = math::thread::scope(|scope| {
             let card = hold_labeled("build_artifacts");
             let other = scope.spawn(|| {
                 let _card = hold_labeled("build_artifacts");
@@ -649,7 +650,7 @@ mod tests {
         let prove_at = Mutex::new(None);
         let opened_at = Mutex::new(None);
         let t0 = Instant::now();
-        std::thread::scope(|s| {
+        math::thread::scope(|s| {
             s.spawn(|| {
                 let _deferred = defer_multi_prove_until(latch.clone());
                 {

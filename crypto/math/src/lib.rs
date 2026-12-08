@@ -16,6 +16,8 @@ pub mod fft;
 pub mod polynomial;
 #[cfg(feature = "std")]
 pub mod trace;
+#[cfg(feature = "std")]
+pub mod thread;
 
 #[cfg(test)]
 pub mod tests;

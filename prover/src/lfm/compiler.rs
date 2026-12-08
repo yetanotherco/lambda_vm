@@ -486,7 +486,7 @@ pub fn take_compile_split() -> Option<[f64; 3]> {
 #[cfg(feature = "parallel")]
 pub(crate) fn compile_parallel_sliced(source: LfmProgramSource, slice: usize) -> LfmProgram {
     use rayon::prelude::*;
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     let LfmProgramSource {
         mut instrs,
         num_addrs,
@@ -504,7 +504,7 @@ pub(crate) fn compile_parallel_sliced(source: LfmProgramSource, slice: usize) ->
     });
     drop(read_counts);
     let multiplicities = t.elapsed().as_secs_f64();
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     // Pass 2: each slice's rows from where its ordinal-bound group starts.
     let counts: Vec<usize> = instrs
         .par_chunks(slice)
@@ -528,7 +528,7 @@ pub(crate) fn compile_parallel_sliced(source: LfmProgramSource, slice: usize) ->
         parts.push(emit_rows(&[], 0).into_array());
     }
     let rows = t.elapsed().as_secs_f64();
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     // Chip by chip, the slices' rows in order, padded: each cell copied once,
     // in parallel, into the group's one buffer.
     let mut by_chip: Vec<Vec<ColumnGroupBuilder>> = (0..NUM_CHIPS).map(|_| Vec::new()).collect();

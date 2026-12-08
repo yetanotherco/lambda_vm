@@ -1,7 +1,7 @@
 //! Execution and trace fill shared by the BLAKE3 W-LFM levels.
 
 use std::cell::Cell;
-use std::time::Instant;
+use web_time::Instant;
 
 use crate::tables::types::{BusId, GoldilocksExtension as E, GoldilocksField};
 use math::field::element::FieldElement;
@@ -298,13 +298,13 @@ fn lfm_fill_parts_at_once(
     let has_lean = program.groups.b3l.real_rows > 0;
     let hold = fill_hold();
     // A part's panic is resumed here, as the same panic in series would be.
-    fn joined<T>(h: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    fn joined<T>(h: math::thread::ScopedJoinHandle<'_, T>) -> T {
         h.join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
     let t = Instant::now();
     let (traces, chips, chips_secs, (b3l, lean_prefilled, tables_secs), selects) =
-        std::thread::scope(|scope| {
+        math::thread::scope(|scope| {
             let lean_part = scope.spawn(move || {
                 let t = Instant::now();
                 let prefilled =

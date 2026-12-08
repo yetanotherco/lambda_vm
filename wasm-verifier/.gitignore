@@ -1,0 +1,7 @@
+pkg/
+pkg-node/
+pkg-web/
+pkg-*/
+node_modules/
+# Local test data (proofs, guest ELF, vk containers)
+data/

@@ -146,7 +146,7 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
 
     // Execution and counting are independent once a batch of execution logs
     // exists. Bound the queue so even large guests keep only a few batches.
-    let committed_len = std::thread::scope(|scope| {
+    let committed_len = math::thread::scope(|scope| {
         let (send, receive) = std::sync::mpsc::sync_channel(1);
         let (recycled, reuse) = std::sync::mpsc::sync_channel(1);
         let vm_input = input.clone();

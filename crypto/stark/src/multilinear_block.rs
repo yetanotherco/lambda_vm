@@ -78,7 +78,7 @@ use inproc::{Committed, GroupParts, GroupShape, InprocRequest};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::time::Instant;
+use web_time::Instant;
 
 use math::{
     field::{
@@ -3073,7 +3073,7 @@ where
             )
             .map(|(block, _)| block);
         };
-        let (block, close_wait) = std::thread::scope(|scope| {
+        let (block, close_wait) = math::thread::scope(|scope| {
             let worker = scope.spawn(multilinear::gpu::inherit_card(|| lane.run::<T>()));
             let block = Self::commit_groups_with::<T>(
                 groups,
@@ -3357,7 +3357,7 @@ where
             let committed = if upload_ahead {
                 // Whether the next group (or the producer's end) has come.
                 let next_came = std::sync::atomic::AtomicBool::new(false);
-                let (committed, next) = std::thread::scope(|scope| {
+                let (committed, next) = math::thread::scope(|scope| {
                     let (room_tx, room_rx) = std::sync::mpsc::channel::<()>();
                     let columns = &columns;
                     let (group_ref, next_came) = (&group, &next_came);
@@ -6406,7 +6406,7 @@ where
             let opened_on_own_ref = &opened_on_own;
             let second_declined_ref = &second_declined;
             let (argue_result, argue_end, next_store, joined, opened, open_paid) =
-                std::thread::scope(|scope| {
+                math::thread::scope(|scope| {
                     let uploader = next.map(|next| {
                         scope.spawn(move || {
                             on_lane_upload(indexed, card_id, move || upload_group(next))
@@ -7010,7 +7010,7 @@ where
     let mut driver = 0.0;
     let mut worker_join = 0.0;
     let mut collector_join = 0.0;
-    let (results, worker_result, remote_parts) = std::thread::scope(|scope| {
+    let (results, worker_result, remote_parts) = math::thread::scope(|scope| {
         let mut remote_workers = remote_workers;
         let sender: Option<Arc<SendGroup<F, E>>> = remote_workers
             .as_ref()
@@ -8427,7 +8427,7 @@ mod spill_tests {
         let fate = |regen: &BlockRegen, rank: u64| {
             let regen = regen.clone();
             let waiter = std::thread::spawn(move || regen.await_rank(0, rank).0);
-            let t = std::time::Instant::now();
+            let t = web_time::Instant::now();
             while !waiter.is_finished() {
                 assert!(
                     t.elapsed() < std::time::Duration::from_secs(5),

@@ -1,4 +1,4 @@
-use std::time::Instant;
+use web_time::Instant;
 
 use super::{Key, Packer, StreamAirs, table_of};
 use crate::tables::gpack::TraceForm;

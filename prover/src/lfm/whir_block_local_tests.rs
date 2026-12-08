@@ -104,7 +104,7 @@ fn honest(format: &BlockFormat) -> BlockWhirProof {
     static PROOF: std::sync::OnceLock<BlockWhirProof> = std::sync::OnceLock::new();
     PROOF
         .get_or_init(|| {
-            let t = std::time::Instant::now();
+            let t = web_time::Instant::now();
             let proof = prove_local(format, &Deviations::default()).expect("the local base proves");
             eprintln!(
                 "LOCAL REC BASE {:?}: proved in {:.1}s",

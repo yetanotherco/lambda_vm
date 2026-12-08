@@ -2289,11 +2289,11 @@ pub(crate) mod consume_timing {
         static TOTALS: Cell<[f64; 8]> = const { Cell::new([0.0; 8]) };
     }
 
-    pub(crate) struct Timer(std::time::Instant);
+    pub(crate) struct Timer(web_time::Instant);
 
     impl Timer {
         pub(crate) fn start() -> Self {
-            Self(std::time::Instant::now())
+            Self(web_time::Instant::now())
         }
 
         pub(crate) fn lap(&mut self, section: usize) {
@@ -2303,7 +2303,7 @@ pub(crate) mod consume_timing {
                 v[section] += secs;
                 t.set(v);
             });
-            self.0 = std::time::Instant::now();
+            self.0 = web_time::Instant::now();
         }
     }
 

@@ -722,7 +722,7 @@ fn estimate_heights_match_a_small_production_trace() {
 fn assert_estimate_heights(elf: &[u8], input: Vec<u8>) {
     use crate::tables::trace_builder::estimate::estimate_layout;
     use std::collections::{BTreeMap, BTreeSet};
-    use std::time::Instant;
+    use web_time::Instant;
 
     let guest = executor::elf::Elf::load(elf).unwrap();
     let start = Instant::now();

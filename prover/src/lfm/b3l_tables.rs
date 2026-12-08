@@ -1604,7 +1604,7 @@ impl<'p> LeanFillBeside<'p> {
     /// One wave's compressions: `(row, values)`, the row a compression's
     /// ordinal in the program.
     pub fn feed(&mut self, wave: &[(u32, B3lValues)]) {
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let g = &self.program.groups.b3l;
         let n = self.fed.len();
         for (k, values) in wave {

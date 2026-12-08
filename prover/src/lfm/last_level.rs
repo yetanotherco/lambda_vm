@@ -796,7 +796,7 @@ pub(crate) fn encode_wrap(
     // The prover decodes what it wrote and re-encodes it in the full wire
     // format before publishing, so a writer bug fails here instead of at a
     // verifier. It costs about 0.5-2 ms on a real block's final proof.
-    let check_start = std::time::Instant::now();
+    let check_start = web_time::Instant::now();
     let decoded = super::wire::decode_tight(&wire, &shape, words, state)?;
     if super::wire::encode(&decoded) != super::wire::encode(final_proof) {
         return Err("the tight proof did not round trip byte-for-byte".into());

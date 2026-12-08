@@ -2350,7 +2350,7 @@ fn run_mutants(only: Option<Vec<String>>) {
                 path.to_str().expect("a UTF-8 path").to_string(),
             ),
         ]);
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let (ok, stdout, stderr) = child(
             "lfm::default_block_tests::a_default_block_mutant_in_its_own_process",
             &env,
@@ -2372,7 +2372,7 @@ fn run_mutants(only: Option<Vec<String>>) {
                     .and_then(|(level, f)| f.verify_compression(&elf, level)),
             )
         };
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let got = if ok {
             check(&path)
         } else {
@@ -2822,7 +2822,7 @@ fn the_default_verifiers_plan_with_and_without_measuring_on_a_real_block() {
     let opts = super::proof::block_base_options_under(&format.zf);
     for round in 1..=2 {
         for measure in [true, false] {
-            let t = std::time::Instant::now();
+            let t = web_time::Instant::now();
             let plan = super::levels::level_plan_measured(
                 &elf,
                 &opts,
@@ -2841,7 +2841,7 @@ fn the_default_verifiers_plan_with_and_without_measuring_on_a_real_block() {
             );
         }
     }
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     file.verify_compression(&elf, level)
         .expect("the default verifier accepts the block");
     println!("VERIFY WHOLE: {:.3}s", t.elapsed().as_secs_f64());
@@ -2887,9 +2887,9 @@ fn level_1_in_pieces_is_the_whole_derivation_on_a_real_block() {
         super::merkle_cap::CapMux::Packed,
     )
     .expect("the default verifier's plan");
-    let t0 = std::time::Instant::now();
+    let t0 = web_time::Instant::now();
     let mut lap = super::verify_stamps::Lap::start();
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     let (from_file, file_points) = super::levels::level1_in_pieces(
         &plan,
         LevelStop::DEFAULT,
@@ -2919,7 +2919,7 @@ fn level_1_in_pieces_is_the_whole_derivation_on_a_real_block() {
                 .collect()
         })
         .collect();
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     let pieces = [
         from_file,
         super::levels::level1_in_pieces(
@@ -2938,7 +2938,7 @@ fn level_1_in_pieces_is_the_whole_derivation_on_a_real_block() {
         t.elapsed().as_secs_f64(),
         peak()
     );
-    let t_whole = std::time::Instant::now();
+    let t_whole = web_time::Instant::now();
     let whole = super::levels::build_level_bound(
         plan.closed_block_program().expect("level 1"),
         super::levels::level_rounds(&plan),
@@ -2971,7 +2971,7 @@ fn level_1_in_pieces_is_the_whole_derivation_on_a_real_block() {
         }
     }
     drop(whole);
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     file.verify_compression(&elf, level)
         .expect("the default verifier accepts the block");
     println!(
@@ -3054,7 +3054,7 @@ fn pieces_costs(
         format!("resident {} peak {}", field("VmRSS:"), field("VmHWM:"))
     };
     println!("PIECES COST plan: {}", memory());
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     let counts = plan
         .count_closed_block_parts(workers)
         .expect("the count pass");
@@ -3071,7 +3071,7 @@ fn pieces_costs(
         memory()
     );
     drop(counts);
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     let mut b = plan.closed_block_builder();
     let mut parts = 0usize;
     plan.emit_closed_block_parts(&mut b, |b, _| {
@@ -3137,7 +3137,7 @@ fn pieces_costs(
         let _ = consume_timing::take();
         let mut b = plan.closed_block_builder();
         let (mut k, mut instrs) = (0usize, 0usize);
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         plan.emit_closed_block_parts(&mut b, |b, part| {
             let piece = b.seal();
             if let super::whir_block::ClosedPart::Group { outputs } = part {

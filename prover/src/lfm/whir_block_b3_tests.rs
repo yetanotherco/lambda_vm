@@ -345,7 +345,7 @@ fn blake3_level0_census_on_a_real_block() {
     cfg.format.group = GroupFold::Indexed;
     assert_eq!(cfg.format.zf.base, BaseFormat::B3_WHIR);
     let opts = super::proof::block_base_options();
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     // Under local lookups (the BLAKE3 base's) the base carries its local
     // argues.
     let proof: crate::block_whir::BlockWhirProof = {
@@ -383,7 +383,7 @@ fn blake3_level0_census_on_a_real_block() {
     let prove_secs = t.elapsed().as_secs_f64();
     let (host, one_copy, per_point) = multilinear::whir_chain::final_message_reads();
     println!("B3 CENSUS FINAL READS: one-copy {one_copy} · host {host} · per-point {per_point}");
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     let verified = verify_block_whir(&proof, &elf, &opts, &cfg.format).expect("verify runs");
     println!(
         "B3 CENSUS BASE: groups {} · prove {prove_secs:.2} s · host verify {:.2} s · verified {verified} · proof bytes {}",
@@ -394,7 +394,7 @@ fn blake3_level0_census_on_a_real_block() {
     assert!(verified, "the host verifier accepts the BLAKE3 base");
 
     let groups = proof.proof.columns.len();
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     let plan =
         WhirBlockPlan::derive_blake3(&elf, &opts, &cfg.format, proof.statement(), groups, None)
             .expect("the BLAKE3 plan derives");
@@ -445,7 +445,7 @@ fn blake3_level0_census_on_a_real_block() {
         // The leaf's (front and group): its chips at their padded heights,
         // and its compressions at the lean tables' cells each.
         let hash_cells = leaf_b3l as u64 * lean_cells_per_compression;
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let words = run_leaf(&plan, &proof, k);
         let exec_secs = t.elapsed().as_secs_f64();
         println!(
@@ -532,7 +532,7 @@ fn blake3_level0_census_on_a_real_block() {
                 .expect("the one-leaf plan");
         let program = whole.leaf_program(0).expect("the whole block's leaf");
         let b3l = hash_rows(&program);
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let ok = run_leaf(&whole, &proof, 0).is_ok();
         println!(
             "B3 CENSUS WHOLE: compressions {b3l} · instructions {} · rows {:?} · execute {:.2} s · executed {ok}",

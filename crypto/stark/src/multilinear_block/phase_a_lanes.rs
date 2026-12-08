@@ -275,7 +275,7 @@ where
                 Some((&feed, lane)),
             )
         };
-        let (first, second) = std::thread::scope(|scope| {
+        let (first, second) = math::thread::scope(|scope| {
             // The second lane: a plain thread in the second card's role (not
             // the second card's pool), handing its role on to the threads it
             // starts.
