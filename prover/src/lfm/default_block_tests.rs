@@ -395,6 +395,10 @@ fn the_default_entries_and_the_cli_name_one_format() {
     for (entry, calls) in [
         (
             "verify_blake3_block_compression",
+            &["verify_block_compression_for_program(elf.into(), statement, file, compression)"][..],
+        ),
+        (
+            "verify_block_compression_for_program",
             &[
                 "let format = crate::block_whir::BlockFormat::DEFAULT;",
                 "let last = compression.last();",

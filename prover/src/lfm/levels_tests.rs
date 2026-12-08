@@ -1141,7 +1141,7 @@ fn the_early_statement_is_the_final_one() {
         // argues local lookups proves a proof of its own kind.
         if format.local_lookups() {
             crate::block_whir::prove_block_whir_local_observed_early(
-                &elf,
+                elf.as_slice().into(),
                 &[],
                 &opts,
                 &format,
@@ -1153,7 +1153,7 @@ fn the_early_statement_is_the_final_one() {
             .map(|_| ())
         } else {
             crate::block_whir::prove_block_whir_observed_early(
-                &elf,
+                elf.as_slice().into(),
                 &[],
                 &opts,
                 &format,
@@ -4288,19 +4288,23 @@ fn the_levels_verifier_derives_its_plan_and_takes_none() {
     let links = [
         (
             "verify_blake3_block_compression",
-            "verifier_level_plan(elf, &format, statement, CapMux::Packed)?",
+            "verify_block_compression_for_program(elf.into(), statement, file, compression)",
         ),
         (
-            "verify_blake3_block_compression",
+            "verify_block_compression_for_program",
             "verify_levels_with_points(",
         ),
-        ("verifier_level_plan", "verifier_level_plan_with("),
+        (
+            "verify_block_compression_for_program",
+            "verifier_level_plan_program(program, &format, statement, CapMux::Packed)?",
+        ),
+        ("verifier_level_plan_program", "verifier_level_plan_with("),
         ("verifier_level_plan_with", "level_plan_with("),
         ("verifier_level_plan_with", "None, Some(cap_mux), false"),
         // A verifier's plan measures no chip rows, whatever the prover's
         // lean-plan knob says: nothing on its path reads them.
         ("verifier_level_plan_with", "Some(cap_mux), false, )"),
-        ("level_plan_with", "derive_blake3_with_share("),
+        ("level_plan_with", "derive_blake3_with_share_from("),
         ("level_plan_with", "measure, cap_mux, )"),
         ("child_of_build", "cap_mux: plan.cap_mux()"),
     ];
@@ -4331,9 +4335,10 @@ fn the_levels_verifier_derives_its_plan_and_takes_none() {
     );
     for function in [
         "verify_blake3_block_compression",
+        "verify_block_compression_for_program",
         "verify_levels_with_points",
         "level1_with_points",
-        "verifier_level_plan",
+        "verifier_level_plan_program",
         "verifier_level_plan_with",
         "level_plan_with",
         "build_level_bound",

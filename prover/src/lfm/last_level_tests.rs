@@ -281,14 +281,20 @@ fn a_two_lever_last_level_is_refused_until_it_is_tested() {
         assert!(refused.contains("not been proved end to end"), "{refused}");
     }
     let src = include_str!("levels.rs");
-    let at = src
-        .find("fn verify_blake3_block_compression(")
-        .expect("the published file's verifier");
-    let body = &src[at..at + src[at..].find("\n}\n").expect("its end")];
-    assert!(
-        body.contains("check_last_level_format(last)?;"),
-        "the published file's verifier refuses an untested profile's last level"
-    );
+    let body = |name| {
+        let start = src.find(name).expect("the published file's verifier");
+        let end = start + src[start..].find("\n}\n").expect("its end");
+        &src[start..end]
+    };
+    assert!(body("fn verify_blake3_block_compression(").contains(
+        "verify_block_compression_for_program(elf.into(), statement, file, compression)"
+    ));
+    let verifier = body("fn verify_block_compression_for_program(");
+    let check = verifier
+        .find("check_last_level_format(last)?;")
+        .expect("reject an untested profile");
+    assert!(check < verifier.find("verifier_level_plan_program(").unwrap());
+    assert!(check < verifier.find("verify_levels_with_points(").unwrap());
 }
 
 /// Which level is the last: by its index under `Levels`, by its group count
