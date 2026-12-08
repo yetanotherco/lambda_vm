@@ -3920,17 +3920,18 @@ impl<'a> From<Option<&'a [(usize, Vec<Commitment>)]>> for PreparedRootsFrom<'a> 
     }
 }
 
-/// `work(0..n)`, in order: on the plan's threads (rayon), or under the tests
-/// on this thread, which holds a test's thread-local faults.
+/// `work(0..n)`, in order: on the plan's threads (rayon, with the `parallel`
+/// feature), or on this thread without it and under the tests, which hold a
+/// test's thread-local faults.
 fn on_plan_threads<T: Send>(
     n: usize,
     work: impl Fn(usize) -> Result<T, String> + Sync + Send,
 ) -> Result<Vec<T>, String> {
-    #[cfg(test)]
+    #[cfg(any(test, not(feature = "parallel")))]
     {
         (0..n).map(work).collect()
     }
-    #[cfg(not(test))]
+    #[cfg(all(not(test), feature = "parallel"))]
     {
         use rayon::prelude::*;
         (0..n).into_par_iter().map(work).collect()
