@@ -469,6 +469,114 @@ pub fn instructions_from_elf(elf: &Elf) -> Result<Instructions, InstructionError
     Ok(map)
 }
 
+/// A program's instructions ([`instructions_from_elf`]) and DECODE's
+/// precomputed columns from them, built the first time they are asked for
+/// and then handed out as copies ([`Self::columns`]).
+pub struct Decoded {
+    instructions: Instructions,
+    columns: std::sync::OnceLock<Vec<Vec<FE>>>,
+}
+
+impl Decoded {
+    pub fn new(instructions: Instructions) -> Self {
+        Self {
+            instructions,
+            columns: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// DECODE's precomputed columns ([`preprocessed_columns`]), built once.
+    pub fn columns(&self) -> Vec<Vec<FE>> {
+        self.columns
+            .get_or_init(|| preprocessed_columns(&self.instructions))
+            .clone()
+    }
+}
+
+/// One program a verifier process framed, by its key: the ELF's bytes and
+/// the block format's tag, both kept and compared in full (no digest, no
+/// path). The instructions and DECODE's columns are a function of the bytes
+/// alone; the format is in the key so that a format which changed DECODE
+/// could not share them.
+struct KeptDecode {
+    elf: Vec<u8>,
+    format: Vec<u8>,
+    decoded: std::sync::Arc<Decoded>,
+}
+
+/// The programs a process keeps at most, the oldest dropped first.
+const KEPT_DECODES: usize = 4;
+
+static KEPT_DECODE: std::sync::Mutex<Vec<KeptDecode>> = std::sync::Mutex::new(Vec::new());
+
+/// `elf`'s instructions and DECODE (`program` is `elf` loaded) for a
+/// verifier: a resident one frames statement after statement over one ELF,
+/// so the process keeps the last few programs' ([`KeptDecode`]) and takes a
+/// kept one only for the same ELF bytes under the same format tag. A word
+/// that does not decode is an error, as [`instructions_from_elf`]'s.
+pub fn decoded_for_verifier(
+    elf: &[u8],
+    program: &Elf,
+    format: &[u8],
+) -> Result<std::sync::Arc<Decoded>, InstructionError> {
+    if !keep_decode() {
+        return Ok(std::sync::Arc::new(Decoded::new(instructions_from_elf(
+            program,
+        )?)));
+    }
+    let find = |kept: &[KeptDecode]| {
+        kept.iter()
+            .find(|k| k.format == format && k.elf == elf)
+            .map(|k| std::sync::Arc::clone(&k.decoded))
+    };
+    if let Some(decoded) = KEPT_DECODE.lock().ok().and_then(|kept| find(&kept)) {
+        return Ok(decoded);
+    }
+    let decoded = std::sync::Arc::new(Decoded::new(instructions_from_elf(program)?));
+    if let Ok(mut kept) = KEPT_DECODE.lock() {
+        // Another thread may have kept the same program meanwhile.
+        if let Some(theirs) = find(&kept) {
+            return Ok(theirs);
+        }
+        if kept.len() >= KEPT_DECODES {
+            kept.remove(0);
+        }
+        kept.push(KeptDecode {
+            elf: elf.to_vec(),
+            format: format.to_vec(),
+            decoded: std::sync::Arc::clone(&decoded),
+        });
+    }
+    Ok(decoded)
+}
+
+/// Whether the process keeps programs' DECODE ([`decoded_for_verifier`]):
+/// always, but under the tests only on a thread that asks
+/// ([`KEEP_DECODE_FOR_TEST`]), so no test's DECODE is another test's.
+fn keep_decode() -> bool {
+    #[cfg(test)]
+    {
+        KEEP_DECODE_FOR_TEST.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: on this thread, the process keeps programs' DECODE.
+    pub(crate) static KEEP_DECODE_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Tests only: how many programs the process keeps.
+#[cfg(test)]
+pub(crate) fn kept_decodes_for_test() -> usize {
+    KEPT_DECODE.lock().map_or(0, |kept| kept.len())
+}
+
 /// Tests only: executable segments, by their words, whose trap words
 /// [`instructions_from_elf`] keeps as [`TRAP_AS_NOP`]: the DECODE of a prover
 /// (or a verifier) that runs a trap as a no-op, for a forging test. Keyed by
@@ -486,3 +594,69 @@ pub(crate) const TRAP_AS_NOP: Instruction = Instruction::ArithImm {
     imm: 0,
     op: executor::vm::instruction::decoding::ArithOp::Add,
 };
+
+#[cfg(test)]
+mod kept_tests {
+    use super::*;
+
+    /// ★ A verifier process keeps a program's DECODE by its ELF bytes and
+    /// format tag, compared in full: the same bytes (another copy) under the
+    /// same tag take the kept one, its columns built once and equal to a
+    /// fresh build; other bytes, or the same bytes under another tag, are
+    /// other programs, each with its own columns; at most
+    /// [`KEPT_DECODES`] are kept. Without the thread's ask (every other
+    /// test) nothing is kept.
+    #[test]
+    fn a_verifier_keeps_decode_by_elf_bytes_and_format() {
+        let a: &[u8] = include_bytes!("../lfm/testdata/basic-program.elf");
+        let b: &[u8] = include_bytes!("../lfm/testdata/poc_rodata_commit.elf");
+        let load = |bytes: &[u8]| Elf::load(bytes).expect("the ELF loads");
+        let (pa, pb) = (load(a), load(b));
+        let fresh = |p: &Elf| preprocessed_columns(&instructions_from_elf(p).expect("decodes"));
+        let (fa, fb) = (fresh(&pa), fresh(&pb));
+        assert_ne!(fa, fb, "two programs, two DECODEs");
+        // Not asked: nothing kept.
+        let off = decoded_for_verifier(a, &pa, b"tag one").expect("decodes");
+        assert_eq!(off.columns(), fa);
+        assert_eq!(kept_decodes_for_test(), 0);
+
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                KEEP_DECODE_FOR_TEST.with(|c| c.set(false));
+                if let Ok(mut kept) = KEPT_DECODE.lock() {
+                    kept.clear();
+                }
+            }
+        }
+        let _restore = Restore;
+        KEEP_DECODE_FOR_TEST.with(|c| c.set(true));
+        let first = decoded_for_verifier(a, &pa, b"tag one").expect("decodes");
+        assert_eq!(first.columns(), fa, "the kept columns are a fresh build's");
+        let copy = a.to_vec();
+        let again = decoded_for_verifier(&copy, &pa, b"tag one").expect("decodes");
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &again),
+            "the same bytes, another copy: the kept program"
+        );
+        assert!(again.columns.get().is_some(), "built once, kept");
+        let other = decoded_for_verifier(b, &pb, b"tag one").expect("decodes");
+        assert!(!std::sync::Arc::ptr_eq(&first, &other), "other bytes");
+        assert_eq!(other.columns(), fb, "other bytes, their own columns");
+        let retagged = decoded_for_verifier(a, &pa, b"tag two").expect("decodes");
+        assert!(
+            !std::sync::Arc::ptr_eq(&first, &retagged),
+            "the same bytes under another format tag"
+        );
+        assert_eq!(kept_decodes_for_test(), 3);
+        for tag in [&b"tag 3"[..], b"tag 4", b"tag 5"] {
+            decoded_for_verifier(b, &pb, tag).expect("decodes");
+        }
+        assert_eq!(kept_decodes_for_test(), KEPT_DECODES);
+        let evicted = decoded_for_verifier(a, &pa, b"tag one").expect("decodes");
+        assert!(
+            !std::sync::Arc::ptr_eq(&first, &evicted),
+            "the oldest dropped first"
+        );
+    }
+}
