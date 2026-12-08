@@ -31,6 +31,8 @@
 //!
 //! - **Receiver**: DECODE bus - receives lookups from CPU table
 
+use std::sync::{Arc, Mutex};
+
 use executor::elf::Elf;
 use executor::vm::instruction::decoding::{Instruction, InstructionError};
 use executor::vm::memory::U64HashMap;
@@ -478,7 +480,7 @@ fn decode_rows(instructions: usize) -> usize {
 /// precomputed columns from them, built the first time they are asked for
 /// and then handed out as copies ([`Self::columns`]).
 pub(crate) struct Decoded {
-    elf: std::sync::Arc<[u8]>,
+    elf: Arc<[u8]>,
     elf_digest: std::sync::OnceLock<[u8; 32]>,
     instructions: Instructions,
     columns: std::sync::OnceLock<Vec<Vec<FE>>>,
@@ -494,7 +496,7 @@ impl Decoded {
         }
     }
 
-    pub(crate) fn elf(&self) -> &std::sync::Arc<[u8]> {
+    pub(crate) fn elf(&self) -> &Arc<[u8]> {
         &self.elf
     }
 
@@ -518,60 +520,153 @@ impl Decoded {
     }
 }
 
-/// One program a verifier process framed, by its key: the ELF's bytes and
-/// the block format's tag, both kept and compared in full (no digest, no
-/// path). The instructions and DECODE's columns are a function of the bytes
-/// alone; the format is in the key so that a format which changed DECODE
-/// could not share them.
+/// One framed program, keyed by the full ELF bytes and block format tag.
+/// DECODE's instructions and columns depend only on the ELF. The prepared
+/// root cache also compares the full ChainConfig for the commitment.
 struct KeptDecode {
     format: Vec<u8>,
-    decoded: std::sync::Arc<Decoded>,
+    decoded: Arc<Decoded>,
+    bytes: usize,
 }
 
-/// The programs a process keeps at most, the oldest dropped first.
 const KEPT_DECODES: usize = 4;
+const KEPT_DECODE_BYTES: usize = 256 * 1024 * 1024;
 
-static KEPT_DECODE: std::sync::Mutex<Vec<KeptDecode>> = std::sync::Mutex::new(Vec::new());
+struct KeptDecodeEntries {
+    lru: Vec<Arc<KeptDecode>>,
+    bytes: usize,
+}
+
+struct KeptDecodeCache {
+    entries: Mutex<KeptDecodeEntries>,
+    byte_limit: usize,
+}
+
+impl KeptDecodeCache {
+    const fn new(byte_limit: usize) -> Self {
+        Self {
+            entries: Mutex::new(KeptDecodeEntries {
+                lru: Vec::new(),
+                bytes: 0,
+            }),
+            byte_limit,
+        }
+    }
+
+    fn candidates(&self) -> Option<Vec<Arc<KeptDecode>>> {
+        Some(self.entries.lock().ok()?.lru.clone())
+    }
+
+    fn find_and_refresh(
+        &self,
+        candidates: &[Arc<KeptDecode>],
+        elf: &[u8],
+        format: &[u8],
+    ) -> Option<Arc<Decoded>> {
+        let hit = candidates
+            .iter()
+            .rev()
+            .find(|entry| entry.format == format && entry.decoded.elf.as_ref() == elf)?;
+        if let Ok(mut kept) = self.entries.lock()
+            && let Some(at) = kept.lru.iter().position(|entry| Arc::ptr_eq(entry, hit))
+        {
+            kept.lru[at..].rotate_left(1);
+        }
+        Some(hit.decoded.clone())
+    }
+
+    fn get_or_keep(&self, decoded: Arc<Decoded>, format: &[u8]) -> Arc<Decoded> {
+        // Budget for the columns even before they are built. Allow twice the
+        // map's usable capacity for allocated buckets and their control bytes.
+        let map_bytes = decoded
+            .instructions
+            .capacity()
+            .saturating_mul(2 * (size_of::<(u64, Instruction)>() + 1));
+        let column_bytes = decode_rows(decoded.instructions.len())
+            .saturating_mul(NUM_PRECOMPUTED_COLS * size_of::<FE>());
+        let bytes = decoded
+            .elf
+            .len()
+            .saturating_add(map_bytes)
+            .saturating_add(column_bytes);
+        if bytes > self.byte_limit {
+            return decoded;
+        }
+
+        while let Some(candidates) = self.candidates() {
+            // Another thread may have admitted the program while we decoded.
+            if let Some(hit) = self.find_and_refresh(&candidates, &decoded.elf, format) {
+                return hit;
+            }
+            let Ok(mut kept) = self.entries.lock() else {
+                break;
+            };
+            // Retry if the compared candidates changed. Hits only reorder
+            // the entries, so they do not invalidate this check.
+            if kept.lru.len() != candidates.len()
+                || kept
+                    .lru
+                    .iter()
+                    .any(|entry| !candidates.iter().any(|other| Arc::ptr_eq(entry, other)))
+            {
+                continue;
+            }
+            while kept.lru.len() >= KEPT_DECODES || kept.bytes > self.byte_limit - bytes {
+                // The snapshot pins evicted entries until the lock is dropped.
+                let oldest = kept.lru.remove(0);
+                kept.bytes -= oldest.bytes;
+            }
+            kept.bytes += bytes;
+            kept.lru.push(Arc::new(KeptDecode {
+                format: format.to_vec(),
+                decoded: decoded.clone(),
+                bytes,
+            }));
+            break;
+        }
+        decoded
+    }
+}
+
+#[cfg(not(test))]
+static KEPT_DECODE: KeptDecodeCache = KeptDecodeCache::new(KEPT_DECODE_BYTES);
+
+fn with_kept_decode<T>(f: impl FnOnce(&KeptDecodeCache) -> T) -> T {
+    #[cfg(test)]
+    {
+        KEPT_DECODE.with(f)
+    }
+    #[cfg(not(test))]
+    {
+        f(&KEPT_DECODE)
+    }
+}
 
 /// `elf`'s instructions and DECODE (`program` is `elf` loaded) for a
 /// verifier: a resident one frames statement after statement over one ELF,
-/// so the process keeps the last few programs' ([`KeptDecode`]) and takes a
-/// kept one only for the same ELF bytes under the same format tag. A word
+/// so the process keeps recently used programs ([`KeptDecode`]) within a
+/// budget and reuses them for the same ELF bytes and format tag. A word
 /// that does not decode is an error, as [`instructions_from_elf`]'s.
 pub(crate) fn decoded_for_verifier(
     elf: &[u8],
     program: &Elf,
     format: &[u8],
-) -> Result<std::sync::Arc<Decoded>, InstructionError> {
-    if !keep_decode() {
-        return Ok(std::sync::Arc::new(Decoded::new(
-            elf,
-            instructions_from_elf(program)?,
-        )));
-    }
-    let find = |kept: &[KeptDecode]| {
-        kept.iter()
-            .find(|k| k.format == format && k.decoded.elf.as_ref() == elf)
-            .map(|k| std::sync::Arc::clone(&k.decoded))
+) -> Result<Arc<Decoded>, InstructionError> {
+    let decode = || {
+        instructions_from_elf(program).map(|instructions| Arc::new(Decoded::new(elf, instructions)))
     };
-    if let Some(decoded) = KEPT_DECODE.lock().ok().and_then(|kept| find(&kept)) {
-        return Ok(decoded);
+    if keep_decode() {
+        with_kept_decode(|cache| {
+            if let Some(candidates) = cache.candidates()
+                && let Some(hit) = cache.find_and_refresh(&candidates, elf, format)
+            {
+                return Ok(hit);
+            }
+            Ok(cache.get_or_keep(decode()?, format))
+        })
+    } else {
+        decode()
     }
-    let decoded = std::sync::Arc::new(Decoded::new(elf, instructions_from_elf(program)?));
-    if let Ok(mut kept) = KEPT_DECODE.lock() {
-        // Another thread may have kept the same program meanwhile.
-        if let Some(theirs) = find(&kept) {
-            return Ok(theirs);
-        }
-        if kept.len() >= KEPT_DECODES {
-            kept.remove(0);
-        }
-        kept.push(KeptDecode {
-            format: format.to_vec(),
-            decoded: std::sync::Arc::clone(&decoded),
-        });
-    }
-    Ok(decoded)
 }
 
 /// Whether the process keeps programs' DECODE ([`decoded_for_verifier`]):
@@ -590,6 +685,7 @@ fn keep_decode() -> bool {
 
 #[cfg(test)]
 thread_local! {
+    static KEPT_DECODE: KeptDecodeCache = const { KeptDecodeCache::new(KEPT_DECODE_BYTES) };
     /// Tests only: on this thread, the process keeps programs' DECODE.
     pub(crate) static KEEP_DECODE_FOR_TEST: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
@@ -598,7 +694,7 @@ thread_local! {
 /// Tests only: how many programs the process keeps.
 #[cfg(test)]
 pub(crate) fn kept_decodes_for_test() -> usize {
-    KEPT_DECODE.lock().map_or(0, |kept| kept.len())
+    with_kept_decode(|cache| cache.entries.lock().expect("the kept programs").lru.len())
 }
 
 /// Tests only: executable segments, by their words, whose trap words
@@ -644,16 +740,6 @@ mod kept_tests {
         assert_eq!(off.columns(), fa);
         assert_eq!(kept_decodes_for_test(), 0);
 
-        struct Restore;
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                KEEP_DECODE_FOR_TEST.with(|c| c.set(false));
-                if let Ok(mut kept) = KEPT_DECODE.lock() {
-                    kept.clear();
-                }
-            }
-        }
-        let _restore = Restore;
         KEEP_DECODE_FOR_TEST.with(|c| c.set(true));
         let first = decoded_for_verifier(a, &pa, b"tag one").expect("decodes");
         assert_eq!(first.columns(), fa, "the kept columns are a fresh build's");
@@ -662,27 +748,51 @@ mod kept_tests {
         let copy = a.to_vec();
         let again = decoded_for_verifier(&copy, &pa, b"tag one").expect("decodes");
         assert!(
-            std::sync::Arc::ptr_eq(&first, &again),
+            Arc::ptr_eq(&first, &again),
             "the same bytes, another copy: the kept program"
         );
         assert!(again.columns.get().is_some(), "built once, kept");
         let other = decoded_for_verifier(b, &pb, b"tag one").expect("decodes");
-        assert!(!std::sync::Arc::ptr_eq(&first, &other), "other bytes");
+        assert!(!Arc::ptr_eq(&first, &other), "other bytes");
         assert_eq!(other.columns(), fb, "other bytes, their own columns");
         let retagged = decoded_for_verifier(a, &pa, b"tag two").expect("decodes");
         assert!(
-            !std::sync::Arc::ptr_eq(&first, &retagged),
+            !Arc::ptr_eq(&first, &retagged),
             "the same bytes under another format tag"
         );
         assert_eq!(kept_decodes_for_test(), 3);
-        for tag in [&b"tag 3"[..], b"tag 4", b"tag 5"] {
-            decoded_for_verifier(b, &pb, tag).expect("decodes");
-        }
+        let touched = decoded_for_verifier(a, &pa, b"tag one").expect("decodes");
+        assert!(Arc::ptr_eq(&first, &touched));
+        decoded_for_verifier(b, &pb, b"tag 3").expect("decodes");
+        decoded_for_verifier(b, &pb, b"tag 4").expect("decodes");
         assert_eq!(kept_decodes_for_test(), KEPT_DECODES);
-        let evicted = decoded_for_verifier(a, &pa, b"tag one").expect("decodes");
-        assert!(
-            !std::sync::Arc::ptr_eq(&first, &evicted),
-            "the oldest dropped first"
-        );
+        let hot = decoded_for_verifier(a, &pa, b"tag one").expect("decodes");
+        assert!(Arc::ptr_eq(&first, &hot), "the recent hit survives");
+        let cold = decoded_for_verifier(b, &pb, b"tag one").expect("decodes");
+        assert!(!Arc::ptr_eq(&other, &cold), "the oldest entry was evicted");
+    }
+
+    #[test]
+    fn kept_decode_budgets_lazy_columns_before_admission() {
+        let column_bytes = 2 * NUM_PRECOMPUTED_COLS * size_of::<FE>();
+        let budget = column_bytes + 1;
+        let cache = KeptDecodeCache::new(budget);
+        let decode = |elf: &[u8]| Arc::new(Decoded::new(elf, Instructions::default()));
+
+        cache.get_or_keep(decode(b"a"), b"tag");
+        let resident = cache.get_or_keep(decode(b"b"), b"tag");
+        assert!(resident.columns.get().is_none());
+
+        let mut instructions = Instructions::default();
+        instructions.insert(0, TRAP_AS_NOP);
+        for oversized in [decode(b"ab"), Arc::new(Decoded::new(b"c", instructions))] {
+            let request_local = cache.get_or_keep(oversized.clone(), b"tag");
+            assert!(Arc::ptr_eq(&oversized, &request_local));
+            assert!(oversized.columns.get().is_none());
+        }
+        let kept = cache.entries.lock().unwrap();
+        assert_eq!(kept.bytes, budget);
+        assert_eq!(kept.lru.len(), 1);
+        assert!(Arc::ptr_eq(&kept.lru[0].decoded, &resident));
     }
 }

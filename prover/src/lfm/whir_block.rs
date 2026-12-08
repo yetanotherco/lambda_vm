@@ -4080,14 +4080,20 @@ fn commit_prepared(
     let elf = frame.decoded.elf();
     let bytes = inputs.bytes(elf);
     let cacheable = keep_roots() && bytes <= KEPT_BYTES;
-    if cacheable
-        && matches!(key, KeyMode::Host)
-        && let Some(entry) = with_kept_roots(|cache| cache.find(elf, &inputs))
-    {
-        return Ok((
+    let resident = || {
+        if !cacheable {
+            return None;
+        }
+        let entry = with_kept_roots(|cache| cache.find(elf, &inputs))?;
+        Some((
             entry.roots.clone(),
             Some(PendingRoot::Hit(Arc::downgrade(&entry))),
-        ));
+        ))
+    };
+    if matches!(key, KeyMode::Host)
+        && let Some(hit) = resident()
+    {
+        return Ok(hit);
     }
 
     let airs = frame.airs.air_refs();
@@ -4098,14 +4104,17 @@ fn commit_prepared(
         ));
     }
 
-    // Key-file reads and captures need the legacy column digest. They use
-    // the trusted file's roots or a host commitment.
+    // Key-file reads and captures need the legacy column digest. Reads give
+    // the trusted file priority over resident roots.
     let digest = (!matches!(key, KeyMode::Host))
         .then(|| stack_digest(&inputs.config, shapes, &stack.columns));
-    if let (KeyMode::Read(key), Some(digest)) = (&*key, digest)
-        && let Some(roots) = key.roots(&digest)
-    {
-        return Ok((roots.to_vec(), Some(PendingRoot::Key)));
+    if let (KeyMode::Read(key), Some(digest)) = (&*key, digest) {
+        if let Some(roots) = key.roots(&digest) {
+            return Ok((roots.to_vec(), Some(PendingRoot::Key)));
+        }
+        if let Some(hit) = resident() {
+            return Ok(hit);
+        }
     }
     let roots = crate::block_whir::commit_group_on_host(stack, &inputs.config)?.roots;
     let pending = cacheable.then(|| {
@@ -4199,9 +4208,9 @@ impl StackInputs<'_> {
     }
 }
 
-/// One prepared stack's host-committed roots and full inputs. Equal inputs
-/// give equal columns: DECODE is a function of the ELF, each page of its
-/// config, under the functions identified by the format tag.
+/// One prepared stack's host-committed roots and full inputs. The key compares
+/// the format tag and the full ChainConfig used by the commitment. DECODE
+/// reads only the ELF, and each prepared page reads only its PageConfig.
 struct KeptRoots {
     elf: Arc<[u8]>,
     inputs: StackInputs<'static>,
