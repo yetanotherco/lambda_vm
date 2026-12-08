@@ -22,13 +22,14 @@ use super::{
     merkle_cap::CapMux,
     proof::LfmFilled,
     whir_block::{
-        BlockPartition, WhirBlockPlan, block_leaf_arena, finish_program, tight_public_words,
-        top_claims,
+        BlockPartition, PartsOf, WhirBlockPlan, block_leaf_arena, finish_program,
+        tight_public_words, top_claims,
     },
     wire::{Reader, TightShape, decode_tight},
     wlfm::{
         StackPlace, WlfmArtifacts, WlfmBuild, WlfmPrebuild, WlfmPrep, WlfmProof, WlfmProving,
-        compress_group_points, derive_digest_words, expand_group_points, verify_wlfm,
+        compress_group_points, derive_digest_words, digest_of_values, expand_group_points,
+        verify_wlfm,
     },
     wlfm_leg::{
         DIGEST_PUBLIC_WORDS, WlfmChild, cluster_join_leg, emit_wlfm_leg, levels_leg_program,
@@ -393,6 +394,7 @@ fn join_level(
 
 /// Leaf `leaf` of a plan of several leaves, bound by evaluation to its
 /// statement ([`cluster_bounds`]).
+#[cfg(test)]
 fn build_leaf(plan: &WhirBlockPlan, leaf: usize, on_host: bool) -> Result<Level, String> {
     let bound = cluster_bounds(plan)?.leaves[leaf];
     build_leaf_program(
@@ -403,6 +405,7 @@ fn build_leaf(plan: &WhirBlockPlan, leaf: usize, on_host: bool) -> Result<Level,
     )
 }
 
+#[cfg(test)]
 fn build_leaf_program(
     program: LfmProgram,
     rounds: Option<u8>,
@@ -1097,6 +1100,42 @@ impl JoinFormat {
     }
 }
 
+/// A 0x83 file's plan, its leaf map's bounds and its leaves' point sets,
+/// as `check_range_compression` reads them (tests: the leaves in pieces
+/// against their whole builds).
+#[cfg(all(test, feature = "test-security"))]
+fn range_file_leaves(
+    elf: &[u8],
+    bytes: &[u8],
+    level: ProofCompression,
+) -> (WhirBlockPlan, ClusterBounds, LeafPoints) {
+    use crate::lfm::levels_file::BlockLevelsFile;
+    let (level, file) =
+        BlockLevelsFile::from_range_published(bytes, Some(level)).expect("read the range file");
+    let rest =
+        compression_file_parts(&file.last_level, level, CLUSTER_COMPRESSION_FILE_VERSION).unwrap();
+    let mut reader = Reader::new(rest);
+    let size = reader.length(file.statement.groups.len()).unwrap();
+    let map = LeafMap::decode(reader.take(size).unwrap(), file.statement.groups.len()).unwrap();
+    let leaves = map.num_leaves();
+    let (mut points, _) =
+        take_group_point_sets(reader.rest(), leaves, leaves + levels::MAX_LEVELS - 2).unwrap();
+    points.truncate(leaves);
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let options = super::proof::block_base_options_under(&format.zf);
+    let plan = cluster_plan(
+        elf,
+        &options,
+        &format,
+        file.statement.view(),
+        None,
+        Some(&map),
+    )
+    .expect("the range plan");
+    let bounds = cluster_bounds(&plan).expect("the range bounds");
+    (plan, bounds, points)
+}
+
 /// A test's edit of a 0x83 file's point sets ([`range_file_with_edited_points`]).
 #[cfg(test)]
 type PointsEdit = Box<dyn Fn(&mut LeafPoints)>;
@@ -1433,15 +1472,33 @@ fn check_range_compression(
         lap.stamp("range derive plan");
         let mut digests = Vec::new();
         let mut children = Vec::with_capacity(map.num_leaves());
+        // Each leaf derived in pieces, as level 1 is: never the whole
+        // program, never its columns; its shape as the whole build's, its
+        // columns' values at the file's points folded piece by piece.
         for (leaf, points) in points.iter().take(map.num_leaves()).enumerate() {
-            let level = build_leaf(&plan, leaf, true)?;
-            lap.stamp(&format!("range derive leaf {leaf}"));
-            let artifacts = &level.build.artifacts;
-            let expanded = expand_group_points(artifacts, points)
-                .map_err(|error| format!("range leaf {leaf}: {error}"))?;
-            digests.extend(derive_digest_words(artifacts, &expanded)?);
-            children.push(leaf_child(&plan, &level.build));
-            drop(level);
+            let name = format!("range leaf {leaf}");
+            let ((build, tables, values), expanded) = levels::level_in_pieces(
+                &plan,
+                levels::PiecesLevel {
+                    of: PartsOf::Leaf(leaf),
+                    name: &name,
+                    at: (LevelStop::DEFAULT, 1),
+                    last: LastLevel::pinned(),
+                    bound: bounds.leaves[leaf],
+                },
+                points,
+                true,
+                &mut lap,
+            )
+            .map_err(|error| format!("range leaf {leaf}: {error}"))?;
+            digests.extend(digest_of_values(
+                &build.artifacts,
+                &tables,
+                &expanded,
+                &values,
+            )?);
+            children.push(leaf_child(&plan, &build));
+            drop(build);
             lap.stamp(&format!("range check leaf {leaf} digest"));
         }
         let last = compression.last();
