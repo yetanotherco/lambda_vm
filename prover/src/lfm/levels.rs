@@ -3507,6 +3507,45 @@ pub(crate) struct PiecesLevel<'n> {
     pub(crate) bound: multilinear::whir_commit::Commitment,
 }
 
+fn pieces_level_shape(
+    plan: &WhirBlockPlan,
+    pieces: &super::pieces::PiecesPlan,
+    at: (LevelStop, usize),
+    last: LastLevel,
+    bound: multilinear::whir_commit::Commitment,
+) -> Result<(super::wlfm::ProgramRows, WlfmBuild), String> {
+    let width = super::compiler::emit_rows(&[], 0)
+        .into_array()
+        .map(|b| b.width);
+    let rows = super::wlfm::ProgramRows {
+        greedy_lean_tail: false,
+        real: pieces.totals,
+        width,
+    };
+    let build = build_level_shape(&rows, level_rounds(plan), at, last, Some(bound))?;
+    Ok((rows, build))
+}
+
+/// The heights of level 1's points, in the order the ungrouped verifier takes them.
+#[cfg(test)]
+pub(super) fn level1_piece_point_heights(plan: &WhirBlockPlan) -> Result<Vec<u8>, String> {
+    let counts = plan.count_closed_block_parts(1)?;
+    let pieces = super::pieces::plan_pieces(&counts, plan.closed_block_builder().b3_lean())?;
+    let (_, build) = pieces_level_shape(
+        plan,
+        &pieces,
+        (LevelStop::DEFAULT, 1),
+        DEFAULT_BLOCK_LAST,
+        *plan.id(),
+    )?;
+    Ok(build
+        .artifacts
+        .digested_tables()
+        .into_iter()
+        .map(|(_, height, _)| height)
+        .collect())
+}
+
 /// [`level1_in_pieces`]'s derivation for the program `level` names: level
 /// 1's closed block program, or a range leaf's (shaped and bound as
 /// [`super::cluster_levels`] builds it whole).
@@ -3578,21 +3617,7 @@ pub(crate) fn shape_in_pieces<'a>(
         *first += 1;
     }
     lap.stamp(&format!("{name} count pass"));
-    let widths = super::compiler::emit_rows(&[], 0)
-        .into_array()
-        .map(|b| b.width);
-    let rows = super::wlfm::ProgramRows {
-        greedy_lean_tail: false,
-        real: pieces.totals,
-        width: widths,
-    };
-    let build = build_level_shape(
-        &rows,
-        level_rounds(plan),
-        (stop, index),
-        last_level,
-        Some(bound),
-    )?;
+    let (rows, build) = pieces_level_shape(plan, &pieces, (stop, index), last_level, bound)?;
     let points = points_for_tables(&build.artifacts, points, grouped)?;
     let tables = super::wlfm::check_digested_points(&build.artifacts, &points)?;
     let frame = LevelFrame::new(

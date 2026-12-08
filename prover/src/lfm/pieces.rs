@@ -183,6 +183,7 @@ pub(crate) struct CountAt {
 
 /// What a checked piece leaves the join.
 #[derive(Debug, Default)]
+#[cfg_attr(test, derive(Clone, PartialEq, Eq))]
 pub(crate) struct PieceOut {
     pub(crate) first_addr: u64,
     pub(crate) end_addr: u64,
@@ -704,6 +705,8 @@ impl Joiner {
 
     /// Adds one piece's output, the piece checked from `start`.
     pub(crate) fn add(&mut self, out: PieceOut, start: &PieceStart) -> Result<(), Refusal> {
+        #[cfg(test)]
+        super::pieces_oracle_tests::record_piece(&out);
         let PieceOut {
             first_addr,
             end_addr,
