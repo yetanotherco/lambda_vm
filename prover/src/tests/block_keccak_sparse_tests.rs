@@ -122,8 +122,8 @@ fn a_sparse_block_proves_and_verifies() {
         matches!(verdict, Ok(Ok(()))),
         "the sparse verifier: {verdict:?}"
     );
-    let frame = block_whir::block_frame(proof.statement(), &elf(), &opts(), &sparse())
-        .expect("frame");
+    let frame =
+        block_whir::block_frame(proof.statement(), &elf(), &opts(), &sparse()).expect("frame");
     let base = frame.local_base.expect("a local frame");
     let refs = frame.airs.air_refs();
     let family: Vec<usize> = (0..base)
@@ -177,7 +177,10 @@ fn a_sparse_block_proves_and_verifies() {
 #[ignore = "proves a real block: box tier, run with --ignored --test-threads=1"]
 fn each_formats_verifier_refuses_the_others_proof() {
     let sparse_proof = prove_sparse();
-    assert!(verify(&sparse_proof, &sparse()), "the sparse proof verifies");
+    assert!(
+        verify(&sparse_proof, &sparse()),
+        "the sparse proof verifies"
+    );
     for other in [
         KeccakRndForm::LeanLocal,
         KeccakRndForm::Lean,
@@ -202,8 +205,8 @@ fn each_formats_verifier_refuses_the_others_proof() {
 #[ignore = "proves a real block: box tier, run with --ignored --test-threads=1"]
 fn the_frame_refuses_local_sparse_out_of_place() {
     let honest = prove_sparse();
-    let frame = block_whir::block_frame(honest.statement(), &elf(), &opts(), &sparse())
-        .expect("frame");
+    let frame =
+        block_whir::block_frame(honest.statement(), &elf(), &opts(), &sparse()).expect("frame");
     let base = frame.local_base.expect("a local frame");
     let k: Vec<usize> = (0..honest.groups.len())
         .filter(|&g| honest.groups[g].iter().any(|&i| i as usize >= base))
@@ -339,7 +342,10 @@ fn r11_mu_not_a_bit_is_refused() {
         SparseFault::Round(5, |r| r[cols::MU] = MINUS_ONE),
         "R11 round mu -1",
     );
-    refused_with(SparseFault::Adapt(0, |r| r[adapt_cols::MU] = 2), "R11 adapter mu 2");
+    refused_with(
+        SparseFault::Adapt(0, |r| r[adapt_cols::MU] = 2),
+        "R11 adapter mu 2",
+    );
 }
 
 /// R12: one count moved between two shapes' columns; one count off by one.
@@ -347,15 +353,15 @@ fn r11_mu_not_a_bit_is_refused() {
 #[ignore = "proves a real block: box tier, run with --ignored --test-threads=1"]
 fn r12_wrong_local_counts_are_refused() {
     refused_with(
-        SparseFault::Counts(|c: &mut SparseCounts| {
-            match c.theta[1].iter().position(|&m| m != 0) {
+        SparseFault::Counts(
+            |c: &mut SparseCounts| match c.theta[1].iter().position(|&m| m != 0) {
                 Some(r) => {
                     c.theta[1][r] -= 1;
                     c.theta[2][r] += 1;
                 }
                 None => c.theta[2][0] += 1,
-            }
-        }),
+            },
+        ),
         "R12 count moved",
     );
     refused_with(

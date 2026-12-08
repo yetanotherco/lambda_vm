@@ -302,7 +302,12 @@ pub(crate) fn check_local_airs(
     table_num_vars: &[u8],
     base: usize,
 ) -> Result<(), Error> {
-    check_local_airs_of(air_refs, table_num_vars, base, local_bytes::LocalKind::Bytes)
+    check_local_airs_of(
+        air_refs,
+        table_num_vars,
+        base,
+        local_bytes::LocalKind::Bytes,
+    )
 }
 
 /// [`check_local_airs`] for the format's local `kind`: every table from
@@ -574,11 +579,10 @@ pub(crate) fn verify_block_whir_traced(
         };
         // Each local group's digests are the block verifier's own, from the
         // statements above (`multilinear_block::statement_digests`).
-        let buses = format.local_kind().map_or(&local_bytes::LOCAL_BUSES[..], |k| k.buses());
-        let local = local_argues.map(|argues| multilinear_block::BlockLocalCheck {
-            buses,
-            argues,
-        });
+        let buses = format
+            .local_kind()
+            .map_or(&local_bytes::LOCAL_BUSES[..], |k| k.buses());
+        let local = local_argues.map(|argues| multilinear_block::BlockLocalCheck { buses, argues });
         multilinear_block::block_verify_with::<_, _, _>(
             &proof.proof,
             &proof.commit_ood,

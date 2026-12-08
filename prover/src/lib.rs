@@ -571,11 +571,13 @@ pub(crate) fn block_airs(
             .map(|i| {
                 let name = format!("KECCAK_RND[{i}]");
                 if keccak_rnd.is_sparse() && i + 1 == n {
-                    return Box::new(crate::table_airs::create_keccak_adapt_air(opts).with_name(&name))
-                        as VmAir;
+                    return Box::new(
+                        crate::table_airs::create_keccak_adapt_air(opts).with_name(&name),
+                    ) as VmAir;
                 }
-                Box::new(crate::table_airs::create_keccak_rnd_air_for(opts, keccak_rnd).with_name(&name))
-                    as VmAir
+                Box::new(
+                    crate::table_airs::create_keccak_rnd_air_for(opts, keccak_rnd).with_name(&name),
+                ) as VmAir
             })
             .collect();
         if keccak_rnd.is_sparse() {
