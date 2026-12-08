@@ -164,7 +164,16 @@ pub struct LfmBuilder {
     /// ([`Self::count_from_here`]).
     #[cfg(feature = "parallel")]
     counting: Option<Box<super::pieces::ChunkCounter>>,
+    /// A part's folder, when the builder folds instead of holding
+    /// ([`Self::fold_from_here`]).
+    #[cfg(feature = "parallel")]
+    folding: Option<Box<super::pieces::PartFolder<std::sync::Arc<super::pieces::LevelFrame>>>>,
 }
+
+/// A builder's part folder ([`LfmBuilder::fold_from_here`]).
+#[cfg(feature = "parallel")]
+pub(crate) type BuilderFolder =
+    Box<super::pieces::PartFolder<std::sync::Arc<super::pieces::LevelFrame>>>;
 
 /// [`LfmBuilder::finish`]'s select pass over `instrs`, a whole program or a
 /// part of one: each select of which exactly one output is `unread` becomes
@@ -280,6 +289,41 @@ impl LfmBuilder {
                 c.absorb(piece);
             }
         }
+        #[cfg(feature = "parallel")]
+        if let Some(folder) = self.folding.as_mut()
+            && self.instrs.len() >= folder.every()
+        {
+            folder.absorb(&self.instrs);
+            self.sealed += self.instrs.len();
+            self.instrs.clear();
+        }
+    }
+
+    /// From here on, hands every `every` instructions emitted ([`super::pieces::PartFolder::every`])
+    /// to `folder`, which checks and folds them, and drops them; the read
+    /// counts and the reads below the part are kept for the part's end
+    /// ([`Self::finish_folding`]). The emission is the same instruction for
+    /// instruction. Refused unless the builder holds no instruction and
+    /// neither counts nor folds.
+    #[cfg(feature = "parallel")]
+    pub(crate) fn fold_from_here(&mut self, folder: BuilderFolder) -> Result<(), String> {
+        if !self.instrs.is_empty() || self.counting.is_some() || self.folding.is_some() {
+            return Err("a builder folds a part from a seal, once".into());
+        }
+        self.folding = Some(folder);
+        Ok(())
+    }
+
+    /// The folder, with what is still held handed to it, and the part sealed:
+    /// its addresses, the builder's read counts of its cells and of the cells
+    /// below it (no instruction).
+    #[cfg(feature = "parallel")]
+    pub(crate) fn finish_folding(&mut self) -> Option<(BuilderFolder, super::pieces::SealedPiece)> {
+        let mut folder = self.folding.take()?;
+        folder.absorb(&self.instrs);
+        self.sealed += self.instrs.len();
+        self.instrs.clear();
+        Some((folder, self.seal()))
     }
 
     /// From here on, counts what is emitted instead of holding it: what is
@@ -356,6 +400,48 @@ impl LfmBuilder {
             reads,
             outside,
         }
+    }
+
+    /// Moves a builder that just sealed (it holds no instruction) to where a
+    /// later part of the program starts, for that part to be emitted on it
+    /// alone: its first address `first` (at or past where the builder
+    /// stands), the cap tables before it `cap_tables`, and the constants the
+    /// parts between made `consts`, each `(value, address)`
+    /// ([`super::pieces::const_seats`]), taken into its pool so the part
+    /// reads them as the whole program's builder would. Refused when the
+    /// builder holds instructions, `first` lies behind it, or a constant is
+    /// already in its pool.
+    #[cfg(feature = "parallel")]
+    pub(crate) fn resume_at(
+        &mut self,
+        first: u64,
+        cap_tables: u64,
+        consts: &[([u64; 4], u64)],
+    ) -> Result<(), String> {
+        if !self.instrs.is_empty() || !self.read_counts.is_empty() || !self.outside.is_empty() {
+            return Err("a builder resumes only right after a seal".into());
+        }
+        if first < self.next_addr {
+            return Err(format!(
+                "a builder at address {} cannot resume at {first}",
+                self.next_addr
+            ));
+        }
+        for &(value, addr) in consts {
+            if addr >= first {
+                return Err(format!(
+                    "a constant at {addr} is not before the part's first address {first}"
+                ));
+            }
+            if self.const_pool.insert(value, Addr(addr)).is_some() {
+                return Err(format!("the constant at {addr} is in the pool twice"));
+            }
+        }
+        self.cap_tables =
+            u32::try_from(cap_tables).map_err(|_| "a cap table count out of range".to_string())?;
+        self.next_addr = first;
+        self.base = first;
+        Ok(())
     }
 
     fn alloc(&mut self) -> Addr {
