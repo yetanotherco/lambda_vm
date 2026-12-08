@@ -10335,12 +10335,19 @@ fn prove_streamed_on_host<'a>(
                             .is_none_or(|worker| worker.owner_card().is_some()) =>
                 {
                     let mut groups = Vec::new();
+                    // The coordinator also commits its finish groups as they
+                    // close (every group before its first global one).
+                    let own_finish = range.worker.is_none();
+                    let mut seen_global = false;
                     let mut commit = || {
                         let jobs = take_witness().filter_map(|mut group| {
-                            let job = group
+                            seen_global |=
+                                group.witness.iter().any(cluster::WitnessTable::is_global);
+                            let job = (group
                                 .witness
                                 .iter()
                                 .any(cluster::WitnessTable::is_streamed)
+                                || own_finish && !seen_global)
                                 .then(|| {
                                     range.check_cancelled()?;
                                     // By owner: the range's leaf and the
