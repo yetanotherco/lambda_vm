@@ -3353,6 +3353,15 @@ fn chunk_jobs(
     if e.keccak_rnd_rows > 0 {
         let rows = e.keccak_rnd_rows;
         let len: usize = windows.iter().map(|w| list_keccak(w).len()).sum();
+        // A worker's handover cap ([`crate::rnd_handover`]).
+        let len = crate::rnd_handover::worker_cap_ops(rows).map_or(len, |cap| len.min(cap));
+        // The coordinator under the handover builds them all at its finish
+        // (surplus first) on this path.
+        let len = if crate::rnd_handover::coordinator_surplus().is_some() {
+            0
+        } else {
+            len
+        };
         while (e.keccak_rnd + 1) * rows <= len * 24 {
             let index = e.keccak_rnd;
             let (first, end) = super::keccak_rnd_op_range(index, rows, len);
@@ -4660,11 +4669,39 @@ fn tail_jobs(
     if e.keccak_rnd_rows > 0 {
         let rows = e.keccak_rnd_rows;
         let keccak = &kept.rest.keccak_ops;
-        while (e.keccak_rnd + 1) * rows <= keccak.len() * 24 {
+        // The handover ([`crate::rnd_handover`]): a worker's ops capped, its
+        // surplus so far sent on; the coordinator's list the surplus first
+        // (its own ops only once the surplus is whole).
+        let cap = crate::rnd_handover::worker_cap_ops(rows);
+        if let Some(cap) = cap {
+            let from = cap.max(crate::rnd_handover::sent_upto());
+            if keccak.len() > from {
+                crate::rnd_handover::send_piece(
+                    &keccak.range(from, keccak.len()),
+                    keccak.len(),
+                    false,
+                );
+            }
+        }
+        // The coordinator's sequence: its own ops and the surplus in arrival
+        // order.
+        let sequence = crate::rnd_handover::coordinator_append(keccak.len(), |from| {
+            keccak.range(from, keccak.len()).into_owned()
+        });
+        let len = match (cap, sequence) {
+            (Some(cap), _) => keccak.len().min(cap),
+            (None, Some(len)) => len,
+            (None, None) => keccak.len(),
+        };
+        while (e.keccak_rnd + 1) * rows <= len * 24 {
             let index = e.keccak_rnd;
             let t = Instant::now();
-            let (first, end) = super::keccak_rnd_op_range(index, rows, keccak.len());
-            let ops = keccak.range(first, end).into_owned();
+            let (first, end) = super::keccak_rnd_op_range(index, rows, len);
+            let ops = if sequence.is_some() {
+                crate::rnd_handover::sequence_range(first, end)
+            } else {
+                keccak.range(first, end).into_owned()
+            };
             stamps.note(
                 StreamTable::KeccakRnd,
                 t.elapsed().as_secs_f64(),

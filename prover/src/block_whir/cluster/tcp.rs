@@ -384,6 +384,32 @@ impl Topology {
     }
 }
 
+/// A coordinator's plan for its next attempts, set before each block: the
+/// window cuts (`None`: the topology's, maybe automatic) and the worker's
+/// KECCAK_RND quota sent in Start (0: no hand-over). Prover side only.
+#[derive(Clone, Default, Debug)]
+pub struct PairPlan {
+    pub cuts: Option<Vec<usize>>,
+    pub rnd_keep: u32,
+}
+
+static NEXT_PLAN: Mutex<Option<PairPlan>> = Mutex::new(None);
+
+/// The plan of the coordinator's next attempts (retries keep it).
+pub fn set_next_plan(plan: PairPlan) {
+    if let Ok(mut next) = NEXT_PLAN.lock() {
+        *next = Some(plan);
+    }
+}
+
+fn next_plan() -> PairPlan {
+    NEXT_PLAN
+        .lock()
+        .ok()
+        .and_then(|plan| plan.clone())
+        .unwrap_or_default()
+}
+
 /// The largest range end (a cycle) of a coordinator's ranges, its own and
 /// its workers', since the last [`take_last_range_end`]: the block's cycle
 /// count.
@@ -581,6 +607,8 @@ pub(crate) static WRONG_DERIVED_ROOT: AtomicBool = AtomicBool::new(false);
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct Start {
     cuts: Vec<usize>,
+    /// The worker's quota of KECCAK_RND tables ([`crate::rnd_handover`]); 0 off.
+    rnd_keep: u32,
     trace_seed: [u8; 16],
     options: BlockOptions,
     settings: Vec<Option<String>>,
@@ -593,6 +621,7 @@ struct Start {
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct JobStart {
     cuts: Vec<usize>,
+    rnd_keep: u32,
     trace_seed: [u8; 16],
     options: BlockOptions,
     settings: Vec<Option<String>>,
@@ -604,6 +633,7 @@ impl JobStart {
     fn into_start(self, guest: &SessionGuest) -> Start {
         Start {
             cuts: self.cuts,
+            rnd_keep: self.rnd_keep,
             trace_seed: self.trace_seed,
             options: self.options,
             settings: self.settings,
@@ -975,6 +1005,7 @@ fn start_peers(
         .chain(std::iter::repeat_with(|| None));
     let job = session.map(|_| JobStart {
         cuts: start.cuts.clone(),
+        rnd_keep: start.rnd_keep,
         trace_seed: start.trace_seed,
         options: start.options.clone(),
         settings: start.settings.clone(),
@@ -1073,6 +1104,7 @@ impl<'a> Coordinator<'a> {
         format: &BlockFormat,
         options: &BlockOptions,
         compression: ProofCompression,
+        plan: &PairPlan,
         on_checked: &mut dyn FnMut(Clock),
         defer_inputs: bool,
     ) -> Result<Self, Error> {
@@ -1099,13 +1131,15 @@ impl<'a> Coordinator<'a> {
             .position(|&name| name == "LAMBDA_VM_BLOCK_WALKERS")
             .unwrap();
         settings[walkers] = Some(block_walkers()?.to_string());
+        let cuts = plan.cuts.clone().unwrap_or_else(|| topology.cuts.clone());
         range::validate_cuts(
-            &topology.cuts,
+            &cuts,
             validate_options(options).map_err(fail)?,
             options.max_rows.cpu,
         )?;
         let start = Start {
-            cuts: topology.cuts.clone(),
+            cuts,
+            rnd_keep: plan.rnd_keep,
             trace_seed,
             options: options.clone(),
             settings,
@@ -3675,6 +3709,7 @@ fn serve_attempt(
     };
     clock.mark("input-checked");
     let cancelled = AtomicBool::new(false);
+    let surplus_failed = AtomicBool::new(false);
     // Automatic cuts start once the job's private input has been checked.
     let auto = start.cuts.is_empty();
     let early_late = range::LateCut::new(commit_deadline);
@@ -3700,6 +3735,25 @@ fn serve_attempt(
             })
         });
         let mut close = CloseOnDrop(std::slice::from_ref(socket));
+        // The KECCAK_RND handover's surplus, written as the finish sends it,
+        // under the coordinator's quota from Start.
+        let (surplus_tx, surplus_rx) = mpsc::channel::<Vec<u8>>();
+        let rnd_keep = (start.rnd_keep > 0).then_some(start.rnd_keep as usize);
+        crate::rnd_handover::set_worker(Some(surplus_tx), rnd_keep);
+        let surplus_failed = &surplus_failed;
+        scope.spawn(move || {
+            for bytes in surplus_rx {
+                let written =
+                    socket.write_frame(commit_deadline, Kind::RndSurplus, attempt, &bytes);
+                clock.mark_with(
+                    "rnd-surplus-sent",
+                    format_args!(" bytes={} ok={}", bytes.len(), written.is_ok()),
+                );
+                if written.is_err() {
+                    surplus_failed.store(true, Ordering::Relaxed);
+                }
+            }
+        });
         let (watchdog, deadlines) = mpsc::channel();
         scope.spawn(|| watch_deadline(socket, &cancelled, deadlines, "commit", commit_deadline));
         let (atx, assign) = mpsc::sync_channel(1);
@@ -3786,6 +3840,14 @@ fn serve_attempt(
             )
         };
         let result = with_settings(Some(settings), run);
+        crate::rnd_handover::set_worker(None, None);
+        let result = result.and_then(|()| {
+            if surplus_failed.load(Ordering::Relaxed) {
+                Err(fail("a KECCAK_RND surplus piece was not written"))
+            } else {
+                Ok(())
+            }
+        });
         if let Err(error) = &result {
             report_error(socket, attempt, error);
         } else if !cancelled.load(Ordering::Relaxed) {
@@ -3881,7 +3943,8 @@ pub(crate) fn prove_range_levels(
 ) -> Result<(RangeLevels, Clock), Error> {
     let elf = guest.program().elf;
     let session = guest.session();
-    let cuts = topology.range_cuts();
+    let plan = next_plan();
+    let cuts: &[usize] = plan.cuts.as_deref().unwrap_or(topology.range_cuts());
     if topology.workers() >= cluster_levels::MAX_CLUSTER_LEAVES {
         return Err(fail("range topology exceeds the leaf cap"));
     }
@@ -3910,6 +3973,7 @@ pub(crate) fn prove_range_levels(
             format,
             options,
             compression,
+            &plan,
             &mut |clock| {
                 if cuts.is_empty() {
                     early = Some(EarlyPass::spawn(outer, early_late, clock, move |late| {
@@ -4167,6 +4231,8 @@ fn prove_ranges_with(
     let clock = coordinator.clock;
     let guest = BlockProgram::loaded(elf, program);
     set_up_card();
+    // The hand-over's state lives for this attempt only, on every exit.
+    let _rnd = crate::rnd_handover::CoordinatorGuard::start(coordinator.start.rnd_keep > 0);
     let id = coordinator.workers();
     // `windows auto`: the coordinator's range starts at the cut, which the
     // count pass places while its prefix runs ([`range::LateCut`]).
@@ -4177,6 +4243,7 @@ fn prove_ranges_with(
     // its next window or streamed group.
     let failure = OnceLock::new();
     let cancel = |error: &Error| {
+        crate::rnd_handover::fail_surplus();
         if failure.set(error.clone()).is_ok() {
             drop(CloseOnDrop(&coordinator.peers));
         }
@@ -4270,7 +4337,7 @@ fn prove_ranges_with(
                         // gives the range's end.
                         let mut early = None;
                         let mut next = |reader: &mut Reader<'_>, want: Kind| loop {
-                            let mut kinds = vec![want];
+                            let mut kinds = vec![want, Kind::RndSurplus];
                             if early.is_none() {
                                 kinds.extend_from_slice(COUNT_KINDS);
                             }
@@ -4279,6 +4346,14 @@ fn prove_ranges_with(
                                 .map_err(peer_io)?;
                             if kind == want {
                                 return Ok::<_, Error>(bytes);
+                            }
+                            if kind == Kind::RndSurplus {
+                                clock.mark_with(
+                                    format_args!("rnd-surplus-received-W{id}"),
+                                    format_args!(" bytes={}", bytes.len()),
+                                );
+                                crate::rnd_handover::deposit(&bytes).map_err(fail)?;
+                                continue;
                             }
                             clock.mark(format_args!("range-counts-received-W{id}"));
                             early = Some((kind, bytes));
@@ -4298,13 +4373,25 @@ fn prove_ranges_with(
                         drop(meta_tx);
                         let (kind, bytes) = match early {
                             Some(early) => early,
-                            None => {
+                            None => loop {
                                 let (_, kind, bytes) = reader
-                                    .receive(deadline, Some(attempt), COUNT_KINDS)
+                                    .receive(
+                                        deadline,
+                                        Some(attempt),
+                                        &[
+                                            Kind::RangeCounts,
+                                            Kind::CompactRangeCounts,
+                                            Kind::RndSurplus,
+                                        ],
+                                    )
                                     .map_err(peer_io)?;
+                                if kind == Kind::RndSurplus {
+                                    crate::rnd_handover::deposit(&bytes).map_err(fail)?;
+                                    continue;
+                                }
                                 clock.mark(format_args!("range-counts-received-W{id}"));
-                                (kind, bytes)
-                            }
+                                break (kind, bytes);
+                            },
                         };
                         let counts = range_counts(kind, &bytes, end)?;
                         Ok((end, counts))
@@ -4990,7 +5077,8 @@ fn validate_start(
     if format.zf.base != BaseFormat::B3_WHIR {
         return Err(fail("range-owned levels require a BLAKE3 range topology"));
     }
-    if start.cuts != topology.cuts {
+    // An automatic topology takes the coordinator's per-block cuts.
+    if !topology.cuts.is_empty() && start.cuts != topology.cuts {
         return Err(fail("Start range list disagrees with topology"));
     }
     if start.settings.len() != BUILD_SETTINGS.len() {
@@ -5149,6 +5237,7 @@ mod input_tests {
     fn start_for(elf: &[u8], input: &[u8]) -> Start {
         Start {
             cuts: vec![2],
+            rnd_keep: 0,
             trace_seed: [0; 16],
             options: BlockOptions::production(),
             settings: vec![None; BUILD_SETTINGS.len()],
@@ -5376,6 +5465,7 @@ windows 2",
                     &format,
                     &BlockOptions::production(),
                     ProofCompression::DEFAULT,
+                    &PairPlan::default(),
                     &mut |_| {},
                     false,
                 )
@@ -5627,6 +5717,7 @@ mod repeat_tests {
             let attempt = [1; 16];
             let start = Start {
                 cuts: vec![2],
+                rnd_keep: 0,
                 trace_seed: [0; 16],
                 options: BlockOptions::production(),
                 settings: vec![None; BUILD_SETTINGS.len()],
@@ -5697,6 +5788,7 @@ mod repeat_tests {
                 &format,
                 &options,
                 ProofCompression::DEFAULT,
+                &PairPlan::default(),
                 &mut |_| {},
                 false,
             )
@@ -5969,6 +6061,7 @@ mod tests {
                 let attempt = [7; 16];
                 let start = Start {
                     cuts: vec![2],
+                    rnd_keep: 0,
                     trace_seed: [0; 16],
                     options: BlockOptions {
                         window_log2: Some(window),
