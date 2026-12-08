@@ -7488,6 +7488,27 @@ where
     if multilinear::poc_timer::enabled() {
         multilinear::poc_timer::reset();
     }
+    if multilinear::poc_timer::enabled() {
+        eprintln!(
+            "POC_SHAPE config lb={} fold={} q={} format={:?} groups={} sizes={:?}",
+            config.log_blowup, config.log_folding, config.num_queries, config.format, sizes.len(), sizes
+        );
+        for l in layouts {
+            eprintln!("POC_SHAPE layout n_stack={} polys={}", l.n_stack(), l.num_polys());
+        }
+        for (t, s) in statements.iter().enumerate() {
+            eprintln!(
+                "POC_SHAPE table {t} vars={} cols={} factors={} interactions={} degree={} roots={} prep={}",
+                s.num_vars,
+                s.slot_of.len(),
+                s.kinds.len(),
+                s.interactions.len(),
+                s.shape.degree(),
+                s.shape.num_roots(),
+                s.num_preprocessed
+            );
+        }
+    }
     let t_block = std::time::Instant::now();
     let out = block_verify_observed_inner::<F, E, T>(
         proof, commit_ood, argues, prepared_openings, prepared, statements, layouts, domains,
