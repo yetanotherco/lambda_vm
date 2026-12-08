@@ -1601,7 +1601,7 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
         ),
         (
             PiecesFault::SeedMoved,
-            "was seeded with a constant at address",
+            "did not match the constant made there by part",
         ),
     ] {
         let (refused, _) = {
@@ -2879,6 +2879,10 @@ fn a_part_emitted_alone_from_a_wrong_seed_is_refused() {
         made.add(p, &super::pieces::made_of(piece))
             .expect("the honest parts make each constant once");
     }
+    assert!(
+        made.check_seeds(k, &seeds[j..=j]).is_err(),
+        "the right address and value with a different owner are refused"
+    );
     let attempt = |seeds: &[([u64; 4], u64)], seed_check: bool| -> Result<Vec<Vec<FEE>>, String> {
         let alone = plan
             .emit_part_alone(
@@ -2898,8 +2902,10 @@ fn a_part_emitted_alone_from_a_wrong_seed_is_refused() {
         super::pieces::check_seats(&alone.piece, &seats[k])
             .map_err(|r| format!("check_seats: {}", r.text()))?;
         if seed_check {
-            made.check_seeds(k, seeds)
-                .map_err(|r| format!("check_seeds: {}", r.text()))?;
+            for (owner, range) in ends[..=k].windows(2).enumerate() {
+                made.check_seeds(owner, &seeds[range[0]..range[1]])
+                    .map_err(|r| format!("check_seeds: {}", r.text()))?;
+            }
         }
         let mut mutated = pieces.clone();
         mutated[k] = alone.piece;

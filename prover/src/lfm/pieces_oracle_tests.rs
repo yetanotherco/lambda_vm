@@ -402,3 +402,82 @@ fn generated_level_1_oracle() {
 fn generated_level_1_oracle_large() {
     check_cases(2048, 0, 8);
 }
+
+/// Use repeat CPU tables to fill the default format's group slots, with every
+/// table in its own group. The first statement counts the fixed tables.
+fn singleton_groups_at_cap() -> OwnedBlockStatement {
+    let opts = super::proof::block_base_options_under(&FORMAT.zf);
+    let statement = |cpus| {
+        mix_statement_with_groups(
+            ELF,
+            &opts,
+            &FORMAT,
+            &[
+                ("CPU", &[(1 << 8, cpus)]),
+                ("MEMW_R", &[(1 << 10, 1)]),
+                (crate::tables::copy_w::NAME, &[(1 << 6, 1)]),
+            ],
+            Vec::new(),
+            0,
+            &[],
+            |_, shapes| (0..shapes.len() as u32).map(|i| vec![i]).collect(),
+        )
+    };
+    let fixed_and_one_cpu = statement(1).groups.len();
+    let at_cap = statement(FORMAT.max_groups - fixed_and_one_cpu + 1);
+    assert_eq!(at_cap.groups.len(), FORMAT.max_groups);
+    assert!(at_cap.groups.iter().all(|group| group.len() == 1));
+    at_cap
+}
+
+#[test]
+#[ignore = "times level 1 at the group cap on a build box"]
+fn measure_level_1_seeds() {
+    use super::last_level::ProofCompression;
+    use super::levels::MEASURE_SEEDS_FOR_TEST;
+    use super::levels_file::BlockLevelsFile;
+    use super::verify_stamps::record_with_census;
+
+    let cap = singleton_groups_at_cap();
+    // The shipped proof is the default control. Point both paths at a corpus
+    // block to measure the same derivation on a larger, real statement.
+    let (honest_elf, honest_proof) = match (
+        std::env::var_os("VP_SEED_BENCH_ELF"),
+        std::env::var_os("VP_SEED_BENCH_PROOF"),
+    ) {
+        (Some(elf), Some(proof)) => (
+            std::fs::read(elf).expect("read the corpus ELF"),
+            std::fs::read(proof).expect("read the corpus proof"),
+        ),
+        (None, None) => (
+            include_bytes!("testdata/basic-program.elf").to_vec(),
+            include_bytes!("testdata/basic-program-levels-v5.wproof").to_vec(),
+        ),
+        _ => panic!("set both VP_SEED_BENCH_ELF and VP_SEED_BENCH_PROOF"),
+    };
+    let (_, honest) = BlockLevelsFile::from_published(&honest_proof, Some(ProofCompression::One))
+        .expect("decode the honest block");
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .saturating_sub(1)
+        .clamp(1, 12);
+    for (label, elf, statement) in [
+        ("honest", honest_elf.as_slice(), honest.statement.view()),
+        ("cap", ELF, cap.view()),
+    ] {
+        eprintln!("{label}: deriving level 1 with {workers} fold workers");
+        let plan = plan(elf, statement).expect("valid statement");
+        let points = points_for(&plan, 0).expect("level-1 points");
+        MEASURE_SEEDS_FOR_TEST.set(true);
+        let (result, stamps, census) =
+            record_with_census(|| parts_alone(Some(workers))(&plan, &points));
+        MEASURE_SEEDS_FOR_TEST.set(false);
+        result.expect("level 1 derives");
+        for line in census.iter().filter(|line| line.starts_with("G=")) {
+            eprintln!("{label}: {line}");
+        }
+        for stamp in stamps {
+            eprintln!("{label}: {} {:.9}s", stamp.step, stamp.secs);
+        }
+    }
+}

@@ -687,6 +687,10 @@ fn the_default_block_entry_accepts_its_own_file_and_refuses_every_tamper() {
 #[ignore = "run in a process of its own by the_default_block_entry_accepts_its_own_file_and_refuses_every_tamper"]
 fn the_default_block_entry_in_its_own_process() {
     use super::last_level::{encode_wrap, put_group_point_sets, take_group_point_sets};
+    use super::verifier_key::VerifierKey;
+    use super::verify_stamps::record_with_census;
+    use super::whir_block::{KEEP_ROOTS_FOR_TEST, kept_roots_for_test};
+    use crate::tables::decode::{KEEP_DECODE_FOR_TEST, kept_decodes_for_test};
     use crate::tables::types::{FE, FEE};
     assert_eq!(
         std::env::var("DEFAULT_BLOCK_CHILD").as_deref(),
@@ -745,6 +749,35 @@ fn the_default_block_entry_in_its_own_process() {
     other
         .verify_compression(&other_elf, level)
         .expect("the default verifier accepts the second block");
+
+    // Exercise both resident caches with a key that has no prepared stacks.
+    KEEP_DECODE_FOR_TEST.with(|c| c.set(true));
+    KEEP_ROOTS_FOR_TEST.with(|c| c.set(true));
+    let empty_key = VerifierKey::new(&elf);
+    for kept in [0, 1] {
+        let (verdict, _, census) =
+            record_with_census(|| empty_key.verify(&elf, &file, level, false));
+        assert_eq!(
+            verdict.expect("the empty key falls back"),
+            run.base_proof.public_output.as_slice()
+        );
+        assert!(
+            census.contains(&format!(
+                "plan prepared stacks: 1 ({kept} kept by the process, 0 from the verifier key)"
+            )),
+            "{census:?}"
+        );
+        assert_eq!(kept_decodes_for_test(), 1);
+        assert_eq!(kept_roots_for_test(), 1);
+    }
+    let refused = file
+        .verify_compression(&other_elf, level)
+        .expect_err("the other ELF cannot use the cached program and roots");
+    assert!(refused.contains("its prepared columns are"), "{refused}");
+    assert_eq!(kept_decodes_for_test(), 2);
+    assert_eq!(kept_roots_for_test(), 1);
+    KEEP_ROOTS_FOR_TEST.with(|c| c.set(false));
+    KEEP_DECODE_FOR_TEST.with(|c| c.set(false));
 
     // The last level's parts: its header, level 1's group points (profile 1
     // carries one set), the tight final proof.

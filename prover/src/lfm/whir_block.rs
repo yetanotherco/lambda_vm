@@ -38,7 +38,8 @@
 //! partition and its carrier are the plan's. The proof is read only to fill a
 //! leaf's arena — the witness.
 
-use std::collections::{HashMap, VecDeque};
+use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -55,8 +56,9 @@ use stark::multilinear_table::TableLayout;
 
 use crate::block_whir::cluster::stages::Clock;
 use crate::block_whir::{
-    BlockFormat, BlockFrame, BlockStatement, BlockWhirProof, block_frame, block_statement_bytes,
-    first_page_index, group_stacks, prepared_tables,
+    BlockFormat, BlockFrame, BlockStatement, BlockWhirProof, PreparedGroup, TableInput,
+    block_frame, block_statement_bytes, block_statement_calls_with_digest, first_page_index,
+    group_prepared, prepared_table_list,
 };
 use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
 
@@ -615,11 +617,11 @@ impl WhirBlockPlan {
             None
         };
         lap(1);
-        let elf_digest = crate::statement::elf_digest(elf_bytes);
-        let tag = crate::block_whir::block_format_tag(format);
-        let statement_bytes = block_statement_bytes(statement, &tag, &elf_digest, &frame.config);
+        let elf_digest = frame.decoded.elf_digest();
+        let tag = &frame.tag;
+        let statement_bytes = block_statement_bytes(statement, tag, elf_digest, &frame.config);
         let statement_calls =
-            crate::block_whir::block_statement_calls(statement, &tag, elf_bytes, &frame.config)?;
+            block_statement_calls_with_digest(statement, tag, elf_digest, &frame.config)?;
         let groups: Vec<Vec<usize>> = statement
             .groups
             .iter()
@@ -635,10 +637,10 @@ impl WhirBlockPlan {
                     .to_string(),
             );
         }
-        let columns = prepared_tables(&frame.airs, &frame.page_configs, format)
+        let prepared_tables = prepared_table_list(&frame.airs, &frame.page_configs, format)
             .map_err(|e| format!("prepared tables: {e:?}"))?;
         let config = &frame.config;
-        let stacks = group_stacks(columns, statement.groups)
+        let stacks = group_prepared(prepared_tables, statement.groups)
             .map_err(|e| format!("prepared stacks: {e:?}"))?;
         let (given, mut key) = match prepared_roots {
             PreparedRootsFrom::Commit => (None, KeyMode::Host),
@@ -660,18 +662,24 @@ impl WhirBlockPlan {
         // kept ([`KeptRoots`]).
         let mut kept = 0usize;
         let mut from_key = 0usize;
+        let decode_num_vars = frame.decoded.num_vars();
         for (index, stack) in stacks.into_iter().enumerate() {
             let group = stack.group;
             let start = groups[..group].iter().map(Vec::len).sum::<usize>();
-            let tables: Vec<(usize, usize, usize)> = stack
+            let shapes: Vec<_> = stack
                 .tables
                 .iter()
-                .map(|&(position, air, n)| (position - start, air, n))
+                .map(|(_, _, table)| table.shape(decode_num_vars))
                 .collect();
-            let vars: Vec<usize> = stack.shapes().iter().map(|&(_, v)| v).collect();
-            let layout =
-                stark::multilinear_table::global_layout(&stack.shapes(), config.format.stack)
-                    .map_err(|e| format!("prepared group {group}: {e:?}"))?;
+            let tables: Vec<_> = stack
+                .tables
+                .iter()
+                .zip(&shapes)
+                .map(|(&(position, air, _), &(n, _))| (position - start, air, n))
+                .collect();
+            let vars: Vec<_> = shapes.iter().map(|&(_, v)| v).collect();
+            let layout = stark::multilinear_table::global_layout(&shapes, config.format.stack)
+                .map_err(|e| format!("prepared group {group}: {e:?}"))?;
             if round_form {
                 check_round_form_height(
                     format_args!("prepared group {group}'s stack"),
@@ -683,7 +691,7 @@ impl WhirBlockPlan {
             let roots = match given {
                 Some(roots) => roots[index].1.clone(),
                 None => {
-                    let (roots, pending) = commit_prepared(stack, config, &mut key)
+                    let (roots, pending) = commit_prepared(stack, &shapes, &frame, &mut key)
                         .map_err(|e| format!("prepared group {group}: {e:?}"))?;
                     match pending {
                         Some(PendingRoot::Hit(hit)) => {
@@ -960,17 +968,13 @@ impl WhirBlockPlan {
     /// Refresh hits and admit fresh roots after the verifier accepts the proof.
     pub(super) fn keep_verified_roots(&mut self) {
         let hits = std::mem::take(&mut self.recent_roots);
-        let KeptRootEntries {
-            mut by_digest, lru, ..
-        } = std::mem::take(&mut self.pending_roots);
+        let pending = std::mem::take(&mut self.pending_roots);
         with_kept_roots(|cache| {
             for entry in hits.into_iter().filter_map(|hit| hit.upgrade()) {
                 cache.refresh(&entry);
             }
-            for digest in lru {
-                if let Some(entry) = by_digest.remove(&digest) {
-                    cache.keep(&entry);
-                }
+            for entry in pending.lru {
+                cache.keep(&entry);
             }
         });
     }
@@ -4066,51 +4070,69 @@ enum PendingRoot {
 /// Use a trusted key entry, reuse a fully matching cache entry, or commit
 /// on the host. Only host-derived roots enter the process cache.
 fn commit_prepared(
-    stack: crate::block_whir::GroupStack,
-    config: &ChainConfig,
+    stack: PreparedGroup<TableInput<'_>>,
+    shapes: &[(usize, usize)],
+    frame: &BlockFrame,
     key: &mut KeyMode<'_>,
 ) -> Result<(Vec<Commitment>, Option<PendingRoot>), crate::Error> {
-    let bytes = stack
-        .columns
-        .iter()
-        .map(|c| std::mem::size_of_val(c.evals()))
-        .sum();
-    let cache = keep_roots() && bytes <= KEPT_BYTES;
-    if !cache && matches!(key, KeyMode::Host) {
-        let prepared = crate::block_whir::commit_group_on_host(stack, config)?;
-        return Ok((prepared.roots, None));
-    }
-
-    let shapes = stack.shapes();
-    let digest = stack_digest(config, &shapes, &stack.columns);
-    if let KeyMode::Read(key) = key
-        && let Some(roots) = key.roots(&digest)
-    {
-        return Ok((roots.to_vec(), Some(PendingRoot::Key)));
-    }
-    let (roots, pending) = if cache
-        && let Some(entry) =
-            with_kept_roots(|cache| cache.find(digest, config, &shapes, &stack.columns))
-    {
-        (
+    let inputs = StackInputs {
+        tag: Cow::Borrowed(&frame.tag),
+        config: frame.config,
+        tables: stack
+            .tables
+            .iter()
+            .map(|(_, _, table)| table.clone())
+            .collect(),
+    };
+    let elf = frame.decoded.elf();
+    let bytes = inputs.bytes(elf);
+    let cacheable = keep_roots() && bytes <= KEPT_BYTES;
+    let resident = || {
+        if !cacheable {
+            return None;
+        }
+        let entry = with_kept_roots(|cache| cache.find(elf, &inputs))?;
+        Some((
             entry.roots.clone(),
             Some(PendingRoot::Hit(Arc::downgrade(&entry))),
-        )
-    } else {
-        let prepared = crate::block_whir::commit_group_on_host(stack, config)?;
-        let pending = cache.then(|| {
-            PendingRoot::Fresh(Arc::new(KeptRoots {
-                digest,
-                config: *config,
-                shapes,
-                columns: prepared.columns,
-                roots: prepared.roots.clone(),
-                bytes,
-            }))
-        });
-        (prepared.roots, pending)
+        ))
     };
-    if let KeyMode::Capture(entries) = key {
+    if matches!(key, KeyMode::Host)
+        && let Some(hit) = resident()
+    {
+        return Ok(hit);
+    }
+
+    let airs = frame.airs.air_refs();
+    let stack = stack.into_stack(|air, input| input.columns(airs[air]))?;
+    if stack.shapes() != shapes {
+        return Err(crate::Error::Prover(
+            "prepared column shapes differ from their inputs".into(),
+        ));
+    }
+
+    // Key-file reads and captures need the legacy column digest. Reads give
+    // the trusted file priority over resident roots.
+    let digest = (!matches!(key, KeyMode::Host))
+        .then(|| stack_digest(&inputs.config, shapes, &stack.columns));
+    if let (KeyMode::Read(key), Some(digest)) = (&*key, digest) {
+        if let Some(roots) = key.roots(&digest) {
+            return Ok((roots.to_vec(), Some(PendingRoot::Key)));
+        }
+        if let Some(hit) = resident() {
+            return Ok(hit);
+        }
+    }
+    let roots = crate::block_whir::commit_group_on_host(stack, &inputs.config)?.roots;
+    let pending = cacheable.then(|| {
+        PendingRoot::Fresh(Arc::new(KeptRoots {
+            elf: elf.clone(),
+            inputs: inputs.into_owned(),
+            roots: roots.clone(),
+            bytes,
+        }))
+    });
+    if let (KeyMode::Capture(entries), Some(digest)) = (key, digest) {
         entries.insert(*digest.as_bytes(), roots.clone());
     }
     Ok((roots, pending))
@@ -4158,48 +4180,89 @@ pub(super) fn stack_digest(
     hash.0.finalize()
 }
 
-/// One prepared stack's roots and the full inputs to its host commitment.
-/// Only a full input match can reuse the roots.
-struct KeptRoots {
-    digest: blake3::Hash,
+/// Everything besides the ELF that determines the host commitment. The
+/// order and prefixes of these tables determine the layout of the columns.
+#[derive(PartialEq, Eq)]
+struct StackInputs<'a> {
+    tag: Cow<'a, [u8]>,
     config: ChainConfig,
-    shapes: Vec<(usize, usize)>,
-    columns: Vec<Mle<GoldilocksField>>,
+    tables: Vec<TableInput<'a>>,
+}
+
+impl StackInputs<'_> {
+    fn bytes(&self, elf: &[u8]) -> usize {
+        let pages: usize = self
+            .tables
+            .iter()
+            .map(|table| match table {
+                TableInput::Decode { .. } => 0,
+                TableInput::Page { config, .. } => config.init_values.as_ref().map_or(0, Vec::len),
+            })
+            .sum();
+        elf.len() + pages
+    }
+
+    fn into_owned(self) -> StackInputs<'static> {
+        StackInputs {
+            tag: Cow::Owned(self.tag.into_owned()),
+            config: self.config,
+            tables: self
+                .tables
+                .into_iter()
+                .map(TableInput::into_owned)
+                .collect(),
+        }
+    }
+}
+
+/// One prepared stack's host-committed roots and full inputs. The key compares
+/// the format tag and the full ChainConfig used by the commitment. DECODE
+/// reads only the ELF, and each prepared page reads only its PageConfig.
+struct KeptRoots {
+    elf: Arc<[u8]>,
+    inputs: StackInputs<'static>,
     roots: Vec<Commitment>,
     bytes: usize,
 }
 
-/// The stack count and total column bytes allowed in either the process
-/// cache or one verifier plan's pending entries.
+impl KeptRoots {
+    fn matches(&self, elf: &[u8], inputs: &StackInputs<'_>) -> bool {
+        self.inputs == *inputs && self.elf.as_ref() == elf
+    }
+}
+
+/// The stack count and total ELF and page bytes allowed in either the
+/// process cache or one verifier plan's pending entries. Charge each entry
+/// for the full ELF even when several stacks share it.
 const KEPT_STACKS: usize = 32;
 const KEPT_BYTES: usize = 1 << 30;
 
 #[derive(Default)]
 struct KeptRootEntries {
-    by_digest: HashMap<blake3::Hash, Arc<KeptRoots>>,
-    lru: VecDeque<blake3::Hash>,
+    lru: VecDeque<Arc<KeptRoots>>,
     bytes: usize,
 }
 
 impl KeptRootEntries {
-    /// Return evicted entries so the caller can free their columns outside
-    /// the cache lock.
+    /// Return evicted entries so the caller can free them outside the lock.
     fn insert(&mut self, entry: &Arc<KeptRoots>, byte_limit: usize) -> Vec<Arc<KeptRoots>> {
-        // Concurrent misses can bring the same digest here. One entry per
-        // digest suffices: a collision can only make the other stack miss.
-        if entry.bytes > byte_limit || self.by_digest.contains_key(&entry.digest) {
+        // Concurrent misses can offer the same stack for admission.
+        if entry.bytes > byte_limit
+            || self
+                .lru
+                .iter()
+                .any(|kept| kept.matches(&entry.elf, &entry.inputs))
+        {
             return Vec::new();
         }
         let mut evicted = Vec::new();
         while self.lru.len() >= KEPT_STACKS || self.bytes > byte_limit - entry.bytes {
             let oldest = self.lru.pop_front().expect("an entry to evict");
-            let oldest = self.by_digest.remove(&oldest).expect("the oldest entry");
             self.bytes -= oldest.bytes;
             evicted.push(oldest);
         }
         self.bytes += entry.bytes;
-        self.lru.push_back(entry.digest);
-        self.by_digest.insert(entry.digest, entry.clone());
+        self.lru.push_back(entry.clone());
         evicted
     }
 }
@@ -4217,35 +4280,24 @@ impl KeptRootsCache {
         }
     }
 
-    fn find(
-        &self,
-        digest: blake3::Hash,
-        config: &ChainConfig,
-        shapes: &[(usize, usize)],
-        columns: &[Mle<GoldilocksField>],
-    ) -> Option<Arc<KeptRoots>> {
-        // Pin only the digest match, then compare potentially large columns
-        // while other threads can access the cache.
-        let entry = self.entries.lock().ok()?.by_digest.get(&digest)?.clone();
-        (entry.config == *config && entry.shapes == shapes && entry.columns == columns)
-            .then_some(entry)
+    fn find(&self, elf: &[u8], inputs: &StackInputs<'_>) -> Option<Arc<KeptRoots>> {
+        // Pin the bounded set of candidates and compare the bytes outside the lock.
+        let candidates = self.entries.lock().ok()?.lru.clone();
+        candidates
+            .into_iter()
+            .rev()
+            .find(|entry| entry.matches(elf, inputs))
     }
 
     fn refresh(&self, entry: &Arc<KeptRoots>) {
-        let digest = entry.digest;
         if let Ok(mut kept) = self.entries.lock()
-            && kept
-                .by_digest
-                .get(&digest)
-                .is_some_and(|current| Arc::ptr_eq(current, entry))
-        {
-            let at = kept
+            && let Some(at) = kept
                 .lru
                 .iter()
-                .position(|key| *key == digest)
-                .expect("the entry's LRU position");
-            kept.lru.remove(at);
-            kept.lru.push_back(digest);
+                .position(|current| Arc::ptr_eq(current, entry))
+        {
+            let current = kept.lru.remove(at).expect("the entry's LRU position");
+            kept.lru.push_back(current);
         }
     }
 
@@ -4296,32 +4348,9 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
-/// Tests can replace the oldest entry's root to detect hits, or change one
-/// column value under the same digest to simulate a collision.
 #[cfg(test)]
-pub(crate) fn kept_roots_for_test(edit: Option<KeptEdit>) -> usize {
-    with_kept_roots(|cache| {
-        let mut kept = cache.entries.lock().expect("the kept roots");
-        if let (Some(digest), Some(edit)) = (kept.lru.front().copied(), edit) {
-            let first = Arc::get_mut(kept.by_digest.get_mut(&digest).expect("the first entry"))
-                .expect("the test owns the first entry");
-            match edit {
-                KeptEdit::StaleRoot(root) => first.roots[0] = root,
-                KeptEdit::MoveValue => {
-                    let mut cells = first.columns[0].evals().to_vec();
-                    cells[0] += FE::one();
-                    first.columns[0] = Mle::new(cells).expect("a column of the same length");
-                }
-            }
-        }
-        kept.by_digest.len()
-    })
-}
-
-#[cfg(test)]
-pub(crate) enum KeptEdit {
-    StaleRoot(Commitment),
-    MoveValue,
+pub(crate) fn kept_roots_for_test() -> usize {
+    with_kept_roots(|cache| cache.entries.lock().expect("the kept roots").lru.len())
 }
 
 #[cfg(test)]

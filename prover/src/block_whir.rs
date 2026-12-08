@@ -38,6 +38,7 @@ use stark::multilinear_table::{
 };
 use stark::table::Table;
 use stark::trace::TraceTable;
+use std::borrow::Cow;
 use std::time::Instant;
 
 use crate::multilinear_prove::{
@@ -3225,11 +3226,40 @@ pub(crate) fn absorb_block(
     config: &multilinear::whir_chain::ChainConfig,
     groups: &[Vec<u32>],
 ) {
+    absorb_block_with_digest(
+        t,
+        tag,
+        &statement::elf_digest(elf_bytes),
+        public_output,
+        table_counts,
+        more_counts,
+        num_private_input_pages,
+        runtime_page_ranges,
+        table_num_vars,
+        config,
+        groups,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn absorb_block_with_digest(
+    t: &mut impl IsTranscript<E>,
+    tag: &[u8],
+    elf_digest: &[u8; 32],
+    public_output: &[u8],
+    table_counts: &TableCounts,
+    more_counts: &[u64],
+    num_private_input_pages: usize,
+    runtime_page_ranges: &[RuntimePageRange],
+    table_num_vars: &[u8],
+    config: &multilinear::whir_chain::ChainConfig,
+    groups: &[Vec<u32>],
+) {
     absorb_tagged(
         t,
         tag,
         "block",
-        &statement::elf_digest(elf_bytes),
+        elf_digest,
         public_output,
         table_counts,
         more_counts,
@@ -3585,29 +3615,63 @@ pub(crate) fn group_stacks(
     prepared: Vec<PreparedColumns>,
     groups: &[Vec<u32>],
 ) -> Result<Vec<GroupStack>, Error> {
-    let mut by_table: Vec<Option<Vec<Vec<FieldElement<F>>>>> = Vec::new();
-    for (table, columns) in prepared {
+    group_prepared(prepared, groups)?
+        .into_iter()
+        .map(|group| group.into_stack(|_, columns| columns))
+        .collect()
+}
+
+/// The prepared entries of one group in commitment order. Each entry records
+/// its position in proof order and its AIR index.
+pub(crate) struct PreparedGroup<T> {
+    pub(crate) group: usize,
+    pub(crate) tables: Vec<(usize, usize, T)>,
+}
+
+impl<T> PreparedGroup<T> {
+    pub(crate) fn into_stack(
+        self,
+        columns_of: impl Fn(usize, T) -> Vec<Vec<FieldElement<F>>>,
+    ) -> Result<GroupStack, Error> {
+        let mut stack = GroupStack {
+            group: self.group,
+            tables: Vec::with_capacity(self.tables.len()),
+            columns: Vec::new(),
+            packed: None,
+        };
+        for (position, air, input) in self.tables {
+            let columns = columns_of(air, input);
+            stack.tables.push((position, air, columns.len()));
+            for column in columns {
+                stack.columns.push(prepared_column(self.group, column)?);
+            }
+        }
+        Ok(stack)
+    }
+}
+
+pub(crate) fn group_prepared<T>(
+    prepared: Vec<(usize, T)>,
+    groups: &[Vec<u32>],
+) -> Result<Vec<PreparedGroup<T>>, Error> {
+    let mut by_table = Vec::new();
+    for (table, input) in prepared {
         if by_table.len() <= table {
             by_table.resize_with(table + 1, || None);
         }
-        by_table[table] = Some(columns);
+        by_table[table] = Some(input);
     }
     let mut stacks = Vec::new();
     let mut position = 0usize;
     for (g, group) in groups.iter().enumerate() {
-        let mut stack = GroupStack {
+        let mut stack = PreparedGroup {
             group: g,
             tables: Vec::new(),
-            columns: Vec::new(),
-            packed: None,
         };
         for &table in group {
             let table = table as usize;
-            if let Some(columns) = by_table.get_mut(table).and_then(Option::take) {
-                stack.tables.push((position, table, columns.len()));
-                for column in columns {
-                    stack.columns.push(prepared_column(g, column)?);
-                }
+            if let Some(input) = by_table.get_mut(table).and_then(Option::take) {
+                stack.tables.push((position, table, input));
             }
             position += 1;
         }
@@ -3653,11 +3717,50 @@ pub(crate) fn decode_table_index(
     }
 }
 
+/// Inputs to one prepared table's fixed columns. DECODE takes the stack's ELF;
+/// a page takes its full config, which is borrowed until a root is kept.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum TableInput<'a> {
+    Decode {
+        prefix: usize,
+    },
+    Page {
+        config: Cow<'a, crate::tables::page::PageConfig>,
+        prefix: usize,
+    },
+}
+
+impl TableInput<'_> {
+    pub(crate) fn shape(&self, decode_num_vars: usize) -> (usize, usize) {
+        match self {
+            Self::Decode { prefix } => (*prefix, decode_num_vars),
+            Self::Page { prefix, .. } => (*prefix, crate::tables::page_w::NUM_VARS),
+        }
+    }
+
+    pub(crate) fn columns(&self, air: AirRef<'_>) -> Vec<Vec<FieldElement<F>>> {
+        match self {
+            Self::Decode { .. } => air.precomputed_columns(),
+            Self::Page { config, .. } => crate::tables::page_w::preprocessed_columns(config),
+        }
+    }
+
+    pub(crate) fn into_owned(self) -> TableInput<'static> {
+        match self {
+            Self::Decode { prefix } => TableInput::Decode { prefix },
+            Self::Page { config, prefix } => TableInput::Page {
+                config: Cow::Owned(config.into_owned()),
+                prefix,
+            },
+        }
+    }
+}
+
 /// The tables a block opens out of band, in [`VmAirs::air_refs`] order, with
-/// the columns each opening settles:
+/// the inputs to the columns each opening settles:
 /// - DECODE: its ELF-derived columns, all of them;
 /// - every genesis page the genesis rule stacks
-///   ([`crate::genesis::genesis_stack_plan`]): both its columns.
+///   ([`crate::genesis::genesis_stack_plan`]): its offset and four initial word columns.
 ///
 /// These are the columns an in-guest verifier cannot evaluate: five columns of
 /// 2^20, and a dense page whose sparse form is millions of rows. So the block
@@ -3665,11 +3768,11 @@ pub(crate) fn decode_table_index(
 /// function of the ELF and the page configs alone. The rule reads no private
 /// page's bytes, so the prover's and the verifier's views of the configs give
 /// the same set.
-pub(crate) fn prepared_tables(
+pub(crate) fn prepared_table_list<'a>(
     airs: &VmAirs,
-    page_configs: &[crate::tables::page::PageConfig],
+    page_configs: &'a [crate::tables::page::PageConfig],
     format: &BlockFormat,
-) -> Result<Vec<PreparedColumns>, Error> {
+) -> Result<Vec<(usize, TableInput<'a>)>, Error> {
     if !format.prepared {
         return Ok(Vec::new());
     }
@@ -3686,9 +3789,12 @@ pub(crate) fn prepared_tables(
     }
     let first_page = first_page_index(airs)?;
     let decode = decode_table_index(&refs)?;
-    let mut tables = vec![(decode, refs[decode].precomputed_columns())];
-    // The page tables are PAGE_W's: a word a row, its preprocessed columns
-    // `OFFSET` and the initial word's halves.
+    let mut tables = vec![(
+        decode,
+        TableInput::Decode {
+            prefix: refs[decode].num_precomputed_columns(),
+        },
+    )];
     let num_vars = crate::tables::page_w::NUM_VARS;
     // The rule reads the pages, never the tables: the page count it is
     // charged at and each page's candidacy are the same at any page run.
@@ -3714,11 +3820,34 @@ pub(crate) fn prepared_tables(
                     route.page_base
                 ))
             })?;
-        let columns = crate::tables::page_w::preprocessed_columns(&page_configs[page]);
-        tables.push((first_page + table, columns));
+        tables.push((
+            first_page + table,
+            TableInput::Page {
+                config: Cow::Borrowed(&page_configs[page]),
+                prefix: crate::tables::page_w::NUM_PREPROCESSED_COLS,
+            },
+        ));
     }
     tables.sort_by_key(|&(table, _)| table);
     Ok(tables)
+}
+
+/// Materialize the listed prepared tables' columns for the prover and the
+/// host base verifier.
+pub(crate) fn prepared_tables(
+    airs: &VmAirs,
+    page_configs: &[crate::tables::page::PageConfig],
+    format: &BlockFormat,
+) -> Result<Vec<PreparedColumns>, Error> {
+    let tables = prepared_table_list(airs, page_configs, format)?;
+    if tables.is_empty() {
+        return Ok(Vec::new());
+    }
+    let refs = airs.air_refs();
+    Ok(tables
+        .into_iter()
+        .map(|(air, input)| (air, input.columns(refs[air])))
+        .collect())
 }
 
 /// Whether the partition has a single prepared stack with exactly the canonical table order.
