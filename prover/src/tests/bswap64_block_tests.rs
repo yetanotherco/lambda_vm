@@ -35,7 +35,8 @@ fn verdict(proof: &BlockWhirProof, elf: &[u8], checks: VerifierChecks) -> bool {
     )
 }
 
-/// `test_bswap64.s`'s committed bytes.
+/// `test_bswap64.s`'s committed bytes: the swaps, then the bitmap of a
+/// one-byte JUMPDEST code.
 fn swaps() -> Vec<u8> {
     let x = 0x0123_4567_89ab_cdefu64;
     [
@@ -45,6 +46,7 @@ fn swaps() -> Vec<u8> {
         0xffu64.swap_bytes().wrapping_mul(2),
         x,
         x.swap_bytes(),
+        1,
     ]
     .iter()
     .flat_map(|w| w.to_le_bytes())
@@ -52,8 +54,9 @@ fn swaps() -> Vec<u8> {
 }
 
 /// ★ A block of byte swaps proves and verifies, streamed and from a windowed
-/// build: nine calls (x10 read by the next instruction, calls back to back),
-/// one BSWAP64 table stated, its public output the executor's swaps, and it is
+/// build: nine calls (x10 read by the next instruction, calls back to back)
+/// and a JUMPDEST call (the call tables in kind order), one BSWAP64 table
+/// stated, its public output the executor's swaps, and it is
 /// refused with the kind left out (only the balance refuses: the CPU's calls
 /// have no receiver).
 #[test]
@@ -69,7 +72,11 @@ fn a_bswap64_block_proves_and_verifies() {
         &Deviations::default(),
     )
     .expect("the block proves");
-    let stated = vec![[CallTable::Bswap64.id(), 1]];
+    let stated = vec![
+        [CallTable::Jumpdest.id(), 1],
+        [CallTable::JumpdestStep.id(), 1],
+        [CallTable::Bswap64.id(), 1],
+    ];
     assert_eq!(proof.call_tables, stated);
     assert_eq!(proof.public_output, swaps());
     assert!(verify_block_whir(&proof, &elf, &test, &words_format()).unwrap_or(false));
