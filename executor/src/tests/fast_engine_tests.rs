@@ -1968,8 +1968,10 @@ fn the_lean_stream_turns_on_over_the_word_history_before_the_first_cycle() {
 
 /// A program for the checkpoint pass: `rounds` rounds of a loop over every
 /// load and store width, aligned, across a word, across a 4 KiB chunk and
-/// across a 64 KiB page, with reads of the private input and a JALR; then a
-/// commit, a copy, Keccak-256, SHA-256 and ECREC call, and the halt.
+/// across a 64 KiB page, with reads of the private input, a JALR and an
+/// inner loop whose branch is taken in native code (the register stamps
+/// written before it leaves the block); then a commit, a copy, Keccak-256,
+/// SHA-256 and ECREC call, and the halt.
 fn pass_program(rounds: u64) -> Elf {
     let mut regs: Vec<u64> = (1..32).collect();
     regs[4] = crate::vm::memory::PRIVATE_INPUT_START_INDEX; // x5
@@ -2003,6 +2005,10 @@ fn pass_program(rounds: u64) -> Elf {
         i(0x67, 12, 22, 0, 23),    // jalr x23, 12(x22): over the next word
         i(0x13, 1, 24, 0, 24),     // addi x24, x24, 1 (jumped over)
         r(0x33, 0, 21, 10, 0, 25), // add x25, x10, x21
+        i(0x13, 20, 0, 0, 28),     // addi x28, x0, 20
+        i(0x13, 1, 29, 0, 29),     // addi x29, x29, 1: a native block of its own
+        i(0x13, -1, 28, 0, 28),    // addi x28, x28, -1
+        b(-8, 0, 28, 1),           // bne x28, x0, -8: taken natively 19 times
         i(0x13, 24, 6, 0, 6),      // addi x6, x6, 24
         i(0x13, 1, 8, 0, 8),       // addi x8, x8, 1
     ];
