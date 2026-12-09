@@ -5032,8 +5032,7 @@ fn validate_start(
     if format.zf.base != BaseFormat::B3_WHIR {
         return Err(fail("range-owned levels require a BLAKE3 range topology"));
     }
-    // An automatic topology takes the coordinator's per-block cuts.
-    if !topology.cuts.is_empty() && start.cuts != topology.cuts {
+    if start.cuts != topology.cuts {
         return Err(fail("Start range list disagrees with topology"));
     }
     if start.settings.len() != BUILD_SETTINGS.len() {
@@ -5200,6 +5199,34 @@ mod input_tests {
             elf_hash: hash(elf),
             input_hash: hash(input),
         }
+    }
+
+    /// A worker takes only its own topology's cuts: a fixed list must match
+    /// it, and an automatic topology (no list: each machine's count pass
+    /// places the cut) refuses any list the coordinator sends.
+    ///
+    /// Mutation: the check skipped for an automatic topology.
+    #[test]
+    fn a_worker_refuses_a_start_whose_cuts_are_not_its_topologys() {
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let topology = |windows: &str| {
+            Topology::parse(&format!(
+                "coordinator 127.0.0.1:1\nworker 127.0.0.1:2 0 {:064x}\nwindows {windows}",
+                1
+            ))
+            .unwrap()
+        };
+        let (fixed, auto) = (topology("2"), topology("auto"));
+        let mut start = start_for(b"ELF", b"private input");
+        assert!(validate_start(&start, &fixed, &format).is_ok());
+        let refused = validate_start(&start, &auto, &format).unwrap_err();
+        assert!(
+            refused.to_string().contains("disagrees with topology"),
+            "{refused}"
+        );
+        start.cuts.clear();
+        assert!(validate_start(&start, &auto, &format).is_ok());
+        assert!(validate_start(&start, &fixed, &format).is_err());
     }
 
     #[test]
