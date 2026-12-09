@@ -103,7 +103,7 @@ struct Cached {
 /// The images built so far in this process: a resident prover translates
 /// its guest once, not once a block.
 static IMAGES: Mutex<Vec<Cached>> = Mutex::new(Vec::new());
-/// The images [`IMAGES`] keeps; the oldest goes first.
+/// The images [`IMAGES`] keeps; the least recently used goes first.
 const CACHED_IMAGES: usize = 8;
 
 impl Drop for Image {
@@ -550,14 +550,28 @@ impl Image {
         lean: bool,
         records: bool,
     ) -> Option<Arc<Self>> {
-        let mut images = images.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = images
-            .iter()
-            .find(|c| c.base == base && c.lean == lean && c.records == records && *c.ops == *ops)
-        {
-            return Some(hit.image.clone());
+        let same =
+            |c: &Cached| c.base == base && c.lean == lean && c.records == records && *c.ops == *ops;
+        // A hit moves to the back: the front is the least recently used.
+        let take = |images: &mut Vec<Cached>| {
+            let at = images.iter().position(same)?;
+            let hit = images.remove(at);
+            let image = hit.image.clone();
+            images.push(hit);
+            Some(image)
+        };
+        let lock = || images.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(image) = take(&mut lock()) {
+            return Some(image);
         }
+        // Built outside the lock: another program or form (the count pass's
+        // beside the coordinator's pass) builds at the same time.
         let image = Arc::new(Self::build(base, ops, lean, records)?);
+        let mut images = lock();
+        // The same image built meanwhile by another thread: keep one.
+        if let Some(kept) = take(&mut images) {
+            return Some(kept);
+        }
         if images.len() >= CACHED_IMAGES {
             images.remove(0);
         }
@@ -1293,6 +1307,22 @@ mod tests {
         let stamps = Image::cached_in(&cache, base, &a, true, false).unwrap();
         assert!(!Arc::ptr_eq(&lean, &stamps), "the pass's image");
         assert_eq!(cache.lock().unwrap().len(), 4);
+        // A hit is the most recently used: the next insert past the cap
+        // drops the least recently used entry, not the hit.
+        let a_hit = Image::cached_in(&cache, base, &a, false, true).unwrap();
+        assert!(Arc::ptr_eq(&first, &a_hit));
+        for step in 3..3 + CACHED_IMAGES as u32 - 3 {
+            let (base, ops) = ops(&stepping_program(step));
+            Image::cached_in(&cache, base, &ops, false, true).unwrap();
+        }
+        assert_eq!(cache.lock().unwrap().len(), CACHED_IMAGES);
+        let other_again = Image::cached_in(&cache, base, &b, false, true).unwrap();
+        assert!(
+            !Arc::ptr_eq(&other, &other_again),
+            "the least recently used kept"
+        );
+        let first_again = Image::cached_in(&cache, base, &a, false, true).unwrap();
+        assert!(Arc::ptr_eq(&first, &first_again), "a recent hit evicted");
 
         // Through the process's cache: each program its own run.
         for (elf, step) in [(&one, 1), (&two, 2), (&one, 1)] {
