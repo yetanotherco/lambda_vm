@@ -2562,6 +2562,27 @@ mod tests {
         assert_eq!(LOOKUPS.load(Ordering::SeqCst), 2);
     }
 
+    /// A lookup that ends inside the wait wakes its caller at once (Fable
+    /// R2 L8: only lookups that outlived the wait were covered).
+    #[test]
+    fn a_host_lookup_that_ends_in_time_wakes_its_caller() {
+        fn quick(_: &str) -> io::Result<Vec<SocketAddr>> {
+            thread::sleep(Duration::from_millis(100));
+            Ok(vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 8545))])
+        }
+        static CACHE: DnsCache = DnsCache::new(quick, Duration::from_secs(2));
+        let start = Instant::now();
+        assert_eq!(
+            CACHE.resolve("node.example:443", None).unwrap(),
+            [SocketAddr::from((Ipv4Addr::LOCALHOST, 8545))]
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(600),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
     /// A host-name lookup never holds a call past the caller's own
     /// deadline, even when that comes before the wait ends (both
     /// reviewers' R2 Low).
