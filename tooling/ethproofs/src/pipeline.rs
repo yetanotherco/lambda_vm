@@ -730,7 +730,7 @@ fn prove_once(job: &BlockJob, tools: &Tools, input: &Path) -> Result<Proof, Stri
     let proof_path = job.work_dir.join(format!("proof_{n}.bin"));
     let compression = job.compression.to_string();
     let ran = run_command(
-        Command::new(&tools.cli).env("LAMBDA_VM_CARDS", "0").args([
+        affinity::prover(Command::new(&tools.cli).env("LAMBDA_VM_CARDS", "0").args([
             "prove".as_ref(),
             job.elf.as_os_str(),
             "--input".as_ref(),
@@ -741,7 +741,7 @@ fn prove_once(job: &BlockJob, tools: &Tools, input: &Path) -> Result<Proof, Stri
             compression.as_ref(),
             "--time".as_ref(),
         ]
-            as [&std::ffi::OsStr; 9]),
+            as [&std::ffi::OsStr; 9])),
         &job.work_dir.join(format!("prove_{n}.log")),
         job.prove_timeout,
         None,
