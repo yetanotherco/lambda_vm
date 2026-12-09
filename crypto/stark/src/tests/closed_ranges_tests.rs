@@ -201,6 +201,7 @@ fn statement() -> BlockStatement {
             .zip(FINAL)
             .map(|(&(a, _), w)| (a, w))
             .collect(),
+        unbound: false,
     }
 }
 
@@ -249,7 +250,7 @@ fn run(data: [RangeData; 2], faults: Faults, mutants: Mutants) -> Result<ClosedP
     let airs = airs();
     let cfg = config();
     let committed = commit(&airs, &data, &cfg);
-    let proof = closed_ranges::prove(&committed, &cfg, BLOCK, faults)?;
+    let proof = closed_ranges::prove(&committed, &cfg, &statement(), faults)?;
     closed_ranges::verify(&proof, &shapes(&committed), &statement(), &cfg, mutants)?;
     Ok(proof)
 }
@@ -403,4 +404,35 @@ fn closedr_lookup_moved_balances_under_one_challenge() {
         None,
     )
     .expect("under one shared challenge the moved lookup balances");
+}
+
+/// The block statement is bound into the block transcript (R2): the honest
+/// proof, verified against the same final image listed in another order (the
+/// same residue, so the balance alone cannot tell), is refused because the
+/// block challenge moved. The mutant that absorbs no statement on either side
+/// accepts it, so the absorption is what binds the statement.
+#[test]
+fn closedr_block_statement_is_bound_before_the_block_challenge() {
+    let airs = airs();
+    let cfg = config();
+    let data = honest();
+    let committed = commit(&airs, &data, &cfg);
+    let check = |unbound: bool| {
+        let mut prover_side = statement();
+        prover_side.unbound = unbound;
+        let proof = closed_ranges::prove(&committed, &cfg, &prover_side, Faults::default())
+            .expect("proves");
+        let mut verifier_side = statement();
+        verifier_side.unbound = unbound;
+        verifier_side.final_image.reverse();
+        closed_ranges::verify(
+            &proof,
+            &shapes(&committed),
+            &verifier_side,
+            &cfg,
+            Mutants::default(),
+        )
+    };
+    assert!(check(false).is_err(), "a different statement is refused");
+    check(true).expect("mutant: with no statement absorbed the reordered image passes");
 }

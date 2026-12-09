@@ -109,6 +109,9 @@ pub struct BlockStatement {
     pub genesis: Vec<(u64, u64)>,
     /// `(address, word)` of the claimed final image.
     pub final_image: Vec<(u64, u64)>,
+    /// MUTANT (both sides): the statement is not absorbed into the block
+    /// transcript. Always false outside the mutant test.
+    pub unbound: bool,
 }
 
 /// Prover faults for the soundness probes.
@@ -125,6 +128,15 @@ pub struct Mutants {
     pub skip_balance: bool,
 }
 
+/// Every list preceded by its count (R1): the byte transcript concatenates
+/// with no lengths.
+fn absorb_counted(t: &mut WhirSponge, edge: &[Commitment], inner: &[Commitment]) {
+    t.append_bytes(&(edge.len() as u64).to_le_bytes());
+    absorb_roots::<Ext, _>(t, edge, &[]);
+    t.append_bytes(&(inner.len() as u64).to_le_bytes());
+    absorb_roots::<Ext, _>(t, inner, &[]);
+}
+
 fn range_transcript(
     index: usize,
     header: &[u8],
@@ -135,7 +147,7 @@ fn range_transcript(
     t.append_bytes(&(index as u64).to_le_bytes());
     t.append_bytes(&(header.len() as u64).to_le_bytes());
     t.append_bytes(header);
-    absorb_roots::<Ext, _>(&mut t, edge, inner);
+    absorb_counted(&mut t, edge, inner);
     t
 }
 
@@ -147,15 +159,36 @@ fn draw(t: &mut WhirSponge) -> Challenges {
     )
 }
 
+/// The block transcript (R2): the block statement (both images, the tags)
+/// BEFORE every range's commitments and before `(z, α)`, so no statement word
+/// can be chosen after the block challenge.
 fn block_transcript<'h>(
-    ranges: impl Iterator<Item = (&'h [u8], &'h [Commitment], &'h [Commitment])>,
+    statement: &BlockStatement,
+    ranges: impl ExactSizeIterator<Item = (&'h [u8], &'h [Commitment], &'h [Commitment])>,
 ) -> WhirSponge {
     let mut t = WhirSponge::new(BLOCK_LABEL);
+    if !statement.unbound {
+        for word in [
+            statement.block_bus,
+            statement.genesis_tag,
+            statement.last_tag,
+        ] {
+            t.append_bytes(&word.to_le_bytes());
+        }
+        for image in [&statement.genesis, &statement.final_image] {
+            t.append_bytes(&(image.len() as u64).to_le_bytes());
+            for &(a, w) in image.iter() {
+                t.append_bytes(&a.to_le_bytes());
+                t.append_bytes(&w.to_le_bytes());
+            }
+        }
+    }
+    t.append_bytes(&(ranges.len() as u64).to_le_bytes());
     for (index, (header, edge, inner)) in ranges.enumerate() {
         t.append_bytes(&(index as u64).to_le_bytes());
         t.append_bytes(&(header.len() as u64).to_le_bytes());
         t.append_bytes(header);
-        absorb_roots::<Ext, _>(&mut t, edge, inner);
+        absorb_counted(&mut t, edge, inner);
     }
     t
 }
@@ -195,9 +228,10 @@ fn argue_and_open(
 pub fn prove(
     ranges: &[RangeCommitted<'_>],
     config: &ChainConfig,
-    block_bus: u64,
+    statement: &BlockStatement,
     faults: Faults,
 ) -> Result<ClosedProof, MlError> {
+    let block_bus = statement.block_bus;
     let mut range_chals = Vec::with_capacity(ranges.len());
     for (r, range) in ranges.iter().enumerate() {
         let mut t = range_transcript(r, &range.header, range.edge.roots(), range.inner.roots());
@@ -217,6 +251,7 @@ pub fn prove(
     }
 
     let mut tb = block_transcript(
+        statement,
         ranges
             .iter()
             .map(|r| (r.header.as_slice(), r.edge.roots(), r.inner.roots())),
@@ -331,13 +366,16 @@ pub fn verify(
         balance += verify_part(&range.inner, &shape.inner, config, &mut t, &chal, None)?;
         range_chals.push(chal);
     }
-    let mut tb = block_transcript(proof.ranges.iter().zip(shapes).map(|(range, shape)| {
-        (
-            shape.header.as_slice(),
-            range.edge.roots.as_slice(),
-            range.inner.roots.as_slice(),
-        )
-    }));
+    let mut tb = block_transcript(
+        statement,
+        proof.ranges.iter().zip(shapes).map(|(range, shape)| {
+            (
+                shape.header.as_slice(),
+                range.edge.roots.as_slice(),
+                range.inner.roots.as_slice(),
+            )
+        }),
+    );
     let block = draw(&mut tb);
     for ((range, shape), rc) in proof.ranges.iter().zip(shapes).zip(&range_chals) {
         let bus = statement.block_bus;
