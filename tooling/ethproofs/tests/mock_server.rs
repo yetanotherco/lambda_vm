@@ -936,6 +936,68 @@ fn a_queued_409_during_proving_stops_publication() {
     assert!(posts.of("/proofs/proved").is_empty());
 }
 
+/// Sends a proved body twice, as after a 429, calling `before_send` before
+/// each attempt like `Http`; it opens `gate` after the first attempt.
+struct Retrying {
+    posts: Posts,
+    gate: Arc<AtomicBool>,
+}
+
+impl Sink for Retrying {
+    fn post(&mut self, path: &str, body: &Value) -> Result<PostOutcome, String> {
+        self.post_checked(path, body, &mut || Ok(()))
+    }
+
+    fn post_checked(
+        &mut self,
+        path: &str,
+        body: &Value,
+        before_send: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<PostOutcome, String> {
+        let block = body["block_number"].as_u64().unwrap();
+        for attempt in 0..2 {
+            before_send()?;
+            self.posts.0.lock().unwrap().push((path.to_owned(), block));
+            if attempt == 0 {
+                // The 429's backoff, during which the queued 409 arrives.
+                self.gate.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        }
+        Ok(PostOutcome::DryRun)
+    }
+}
+
+/// Astra R3-2: a queued 409 that arrives after the first proved send is
+/// read before the retry, which is then not sent.
+#[test]
+fn a_queued_409_during_a_proved_retry_stops_the_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tools, release) = follower_tools(dir.path());
+    std::fs::write(release, "").unwrap();
+    let posts = Posts::default();
+    let queued_open = Arc::new(AtomicBool::new(false));
+    let open = Arc::new(AtomicBool::new(true));
+    let verifier = Verifier::build(&tools, &dir.path().join("ethrex.elf"), dir.path(), 2).unwrap();
+    let follower = start_follower(
+        tools,
+        None,
+        verifier,
+        Box::new(gated(&posts, &queued_open, PostOutcome::AlreadyProved)),
+        Box::new(gated(&posts, &open, PostOutcome::DryRun)),
+        Box::new(Retrying {
+            posts: posts.clone(),
+            gate: Arc::clone(&queued_open),
+        }),
+    );
+    let job = follower_job(dir.path(), BLOCK, false);
+    assert!(follower.enqueue(job, Timeline::new(BLOCK, None, SystemTime::now())));
+    follower.shutdown().unwrap();
+    assert_eq!(posts.of("/proofs/queued"), [BLOCK]);
+    assert_eq!(posts.of("/proofs/proved"), [BLOCK]);
+    assert!(!dir.path().join(format!("block-{BLOCK}/verify_{BLOCK}.log")).exists());
+}
+
 #[test]
 fn a_reorg_blocks_publication_after_proving() {
     let dir = tempfile::tempdir().unwrap();

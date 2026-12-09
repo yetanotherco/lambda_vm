@@ -532,8 +532,8 @@ pub fn run_block_with(
     }
     let job = &job;
     let mut timeline = Timeline::new(job.block_number, None, SystemTime::now());
-    let mut outcomes = Vec::new();
-    if announce(job, Stage::Queued, sink, log, &mut outcomes)? {
+    let mut statuses = Statuses::default();
+    if announce(job, Stage::Queued, sink, log, &mut statuses.outcomes)? {
         return Ok(None);
     }
     let prepared = prepare(job, tools, &mut timeline)
@@ -549,23 +549,49 @@ pub fn run_block_with(
             &built
         }
     };
-    if announce(job, Stage::Proving, sink, log, &mut outcomes)? {
+    if announce(job, Stage::Proving, sink, log, &mut statuses.outcomes)? {
         return Ok(None);
     }
     let proof = prove_input(job, tools, &prepared.input, resident, &mut timeline)?;
     let proven = Proven {
         prepared,
         proof,
-        outcomes,
+        statuses,
         timeline,
     };
     Ok(match finish(job, tools, verifier, proven, sink, log)? {
         Finished::Report(report) => Some(report),
-        Finished::Replaced(_) => None,
+        Finished::Replaced(_) | Finished::AlreadyProved => None,
     })
 }
 
 type StageOutcomes = Vec<(Stage, PostOutcome)>;
+
+/// One block's status replies: those that have arrived, and the receipts of
+/// posts still in flight. Polled, never waited on.
+#[derive(Default)]
+struct Statuses {
+    outcomes: StageOutcomes,
+    pending: Vec<(Stage, Receipt)>,
+}
+
+impl Statuses {
+    /// Reads every reply that has arrived; true once one of them is a 409.
+    fn already_proved(&mut self) -> bool {
+        let outcomes = &mut self.outcomes;
+        self.pending.retain(|(stage, receipt)| match receipt.try_recv() {
+            Ok(Some(outcome)) => {
+                outcomes.push((*stage, outcome));
+                false
+            }
+            Ok(None) | Err(TryRecvError::Disconnected) => false,
+            Err(TryRecvError::Empty) => true,
+        });
+        self.outcomes
+            .iter()
+            .any(|(_, outcome)| *outcome == PostOutcome::AlreadyProved)
+    }
+}
 
 impl BlockJob {
     fn block_ref(&self) -> BlockRef {
@@ -866,12 +892,14 @@ enum Finished {
     /// Not published: the block was replaced, by this canonical block when
     /// known.
     Replaced(Option<BlockHash>),
+    /// Not published: a status post answered 409.
+    AlreadyProved,
 }
 
 struct Proven {
     prepared: Prepared,
     proof: Proof,
-    outcomes: StageOutcomes,
+    statuses: Statuses,
     timeline: Timeline,
 }
 
@@ -886,10 +914,17 @@ fn finish(
     let Proven {
         prepared,
         proof,
-        mut outcomes,
+        mut statuses,
         mut timeline,
     } = proven;
     let n = job.block_number;
+    let skip_proved = |log: &mut dyn Write| {
+        let _ = writeln!(log, "Block {n} not published: already proved");
+        Ok(Finished::AlreadyProved)
+    };
+    if statuses.already_proved() {
+        return skip_proved(log);
+    }
     let at = |name: String| job.work_dir.join(name);
     let Prepared {
         block_hash,
@@ -949,26 +984,36 @@ fn finish(
     let proved_body_path = at(format!("proved_{n}.json"));
     std::fs::write(&proved_body_path, proved_body.to_string())
         .map_err(|e| format!("cannot write {}: {e}", proved_body_path.display()))?;
-    // The block must still be canonical before every send, retries included.
+    // Before every send, retries included: the block must still be
+    // canonical, and no status post may have answered 409 meanwhile.
     let mut replaced = None;
+    let mut already_proved = false;
     let outcome = post_checked(sink, Stage::Proved, &proved_body, log, &mut || {
-        let Witness::Rpc { url, .. } = &job.witness else {
-            return Ok(());
-        };
-        match rpc::canonical_hash(url, n) {
-            Some(canonical) if canonical == expected_hash => Ok(()),
-            Some(canonical) => {
-                replaced = Some(canonical);
-                Err(format!("block {n} is now {}", parse::hex(&canonical)))
+        if let Witness::Rpc { url, .. } = &job.witness {
+            match rpc::canonical_hash(url, n) {
+                Some(canonical) if canonical == expected_hash => {}
+                Some(canonical) => {
+                    replaced = Some(canonical);
+                    return Err(format!("block {n} is now {}", parse::hex(&canonical)));
+                }
+                None => return Err(format!("cannot re-check canonical hash for block {n}")),
             }
-            None => Err(format!("cannot re-check canonical hash for block {n}")),
         }
+        already_proved = statuses.already_proved();
+        if already_proved {
+            return Err(format!("block {n} is already proved"));
+        }
+        Ok(())
     });
     if let Some(canonical) = replaced {
         let _ = writeln!(log, "ETHPROOFS SKIP REORG block {n}");
         return Ok(Finished::Replaced(Some(canonical)));
     }
+    if already_proved {
+        return skip_proved(log);
+    }
     let outcome = outcome?;
+    let mut outcomes = statuses.outcomes;
     if outcome != PostOutcome::AlreadyProved {
         timeline.mark(Event::ProvedPosted);
     }
@@ -1243,16 +1288,13 @@ type Receipt = Receiver<Option<PostOutcome>>;
 struct Ready {
     job: BlockJob,
     prepared: Prepared,
-    queued: Receipt,
+    statuses: Statuses,
     timeline: Timeline,
 }
 
 struct Published {
     job: BlockJob,
     proven: Proven,
-    /// The queued reply, when it had not arrived when proving started.
-    queued: Option<Receipt>,
-    proving: Receipt,
 }
 
 fn start_announcer(
@@ -1431,7 +1473,10 @@ pub fn start_follower(
                     Ok(prepared) => match inputs.put(Ready {
                         job,
                         prepared,
-                        queued: receipt,
+                        statuses: Statuses {
+                            outcomes: Vec::new(),
+                            pending: vec![(Stage::Queued, receipt)],
+                        },
                         timeline,
                     }) {
                         Err(_) => break,
@@ -1457,31 +1502,24 @@ pub fn start_follower(
             while let Some(Ready {
                 job,
                 prepared,
-                queued,
+                mut statuses,
                 mut timeline,
             }) = inputs.take()
             {
                 let n = job.block_number;
-                let mut outcomes = Vec::new();
                 // A queued 409 that has arrived stops proving. A queued post
-                // still in flight never holds proving up: the publisher reads
-                // its reply, and a 409 then stops publication.
-                let queued = match queued.try_recv() {
-                    Ok(Some(PostOutcome::AlreadyProved)) => {
-                        eprintln!("Block {n} skipped: already proved");
-                        continue;
-                    }
-                    Ok(Some(outcome)) => {
-                        outcomes.push((Stage::Queued, outcome));
-                        None
-                    }
-                    Ok(None) | Err(TryRecvError::Disconnected) => None,
-                    Err(TryRecvError::Empty) => Some(queued),
-                };
+                // still in flight never holds proving up: its receipt travels
+                // with the proof, and a 409 found before any proved send stops
+                // publication.
+                if statuses.already_proved() {
+                    eprintln!("Block {n} skipped: already proved");
+                    continue;
+                }
                 let Some(announced) = announce_later(&proving, Stage::Proving, job.block_ref())
                 else {
                     break;
                 };
+                statuses.pending.push((Stage::Proving, announced));
                 let proof = prove_input(
                     &job,
                     &prove_tools,
@@ -1501,11 +1539,9 @@ pub fn start_follower(
                     proven: Proven {
                         prepared,
                         proof,
-                        outcomes,
+                        statuses,
                         timeline,
                     },
-                    queued,
-                    proving: announced,
                 };
                 match proofs.put(published) {
                     Err(_) => break,
@@ -1523,32 +1559,10 @@ pub fn start_follower(
         thread::spawn(move || {
             let _close = CloseOnExit(&finished);
             let mut readmitted = None;
-            while let Some(Published {
-                job,
-                mut proven,
-                queued,
-                proving,
-            }) = finished.take()
-            {
+            while let Some(Published { job, proven }) = finished.take() {
                 let n = job.block_number;
-                // A status reply that has arrived can stop publication, but only
-                // a 409 does. The proof never waits for one.
-                let mut already_proved = false;
-                for (stage, receipt) in [(Stage::Queued, queued), (Stage::Proving, Some(proving))] {
-                    let Some(receipt) = receipt else { continue };
-                    match receipt.try_recv() {
-                        Ok(Some(PostOutcome::AlreadyProved)) => already_proved = true,
-                        Ok(Some(outcome)) => proven.outcomes.push((stage, outcome)),
-                        Ok(None) | Err(TryRecvError::Disconnected) => {}
-                        Err(TryRecvError::Empty) => {
-                            eprintln!("Block {n}: POST {} has not answered yet", stage.path())
-                        }
-                    }
-                }
-                if already_proved {
-                    eprintln!("Block {n} not published: already proved");
-                    continue;
-                }
+                // `finish` reads the status replies that have arrived before
+                // every send; it never waits for one.
                 match finish(
                     &job,
                     &tools,
