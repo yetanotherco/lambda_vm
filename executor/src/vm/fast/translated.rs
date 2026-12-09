@@ -5,6 +5,7 @@
 use super::super::history::{WordAccess, WordCell};
 use super::*;
 use std::ptr::NonNull;
+use std::sync::{Arc, Mutex};
 
 // The host assembler encodes fixed sequences at build time. The startup
 // emitter supplies guest-specific operands, branches and exit fixups.
@@ -85,6 +86,24 @@ struct Image {
 
 // SAFETY: the RX mapping and its resolved entry table are immutable.
 unsafe impl Send for Image {}
+// SAFETY: as above: nothing in an Image is written after it is built, and
+// its native code keeps its state in registers and the caller's frame.
+unsafe impl Sync for Image {}
+
+/// An image kept for the process, with the program and form it was built
+/// from: a hit compares the ops themselves, never a digest of them.
+struct Cached {
+    base: u64,
+    lean: bool,
+    ops: Box<[Op]>,
+    image: Arc<Image>,
+}
+
+/// The images built so far in this process: a resident prover translates
+/// its guest once, not once a block.
+static IMAGES: Mutex<Vec<Cached>> = Mutex::new(Vec::new());
+/// The images [`IMAGES`] keeps; the oldest goes first.
+const CACHED_IMAGES: usize = 8;
 
 impl Drop for Image {
     fn drop(&mut self) {
@@ -457,6 +476,38 @@ fn target(index: usize, imm: i32, len: usize) -> Option<usize> {
 }
 
 impl Image {
+    /// [`Image::build`], kept for the process: a later run of the same ops
+    /// in the same form takes the same image. A refused build is not kept.
+    fn cached(base: u64, ops: &[Op], lean: bool) -> Option<Arc<Self>> {
+        Self::cached_in(&IMAGES, base, ops, lean)
+    }
+
+    fn cached_in(
+        images: &Mutex<Vec<Cached>>,
+        base: u64,
+        ops: &[Op],
+        lean: bool,
+    ) -> Option<Arc<Self>> {
+        let mut images = images.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = images
+            .iter()
+            .find(|c| c.base == base && c.lean == lean && *c.ops == *ops)
+        {
+            return Some(hit.image.clone());
+        }
+        let image = Arc::new(Self::build(base, ops, lean)?);
+        if images.len() >= CACHED_IMAGES {
+            images.remove(0);
+        }
+        images.push(Cached {
+            base,
+            lean,
+            ops: ops.into(),
+            image: image.clone(),
+        });
+        Some(image)
+    }
+
     fn build(base: u64, ops: &[Op], lean: bool) -> Option<Self> {
         let n = ops.len();
         if !base.is_multiple_of(4)
@@ -672,7 +723,7 @@ impl Image {
 
 #[derive(Default)]
 pub(super) struct NativeBlocks {
-    image: Option<Image>,
+    image: Option<Arc<Image>>,
     pub(super) marks: Vec<u8>,
     shadow_pages: Vec<usize>,
     known_pages: usize,
@@ -727,7 +778,7 @@ impl FastExecutor {
 
 impl NativeBlocks {
     pub(super) fn compile(&mut self, base: u64, ops: &[Op], lean: bool) {
-        self.image = Image::build(base, ops, lean);
+        self.image = Image::cached(base, ops, lean);
         if self.image.is_some() {
             self.marks.resize((FLAT_BYTES >> 12) as usize, 0);
             if lean {
@@ -997,5 +1048,59 @@ mod tests {
         let mut over = FastExecutor::new_translated_plain(&elf, vec![]).unwrap();
         assert_eq!(over.translated_code_bytes(), 0, "an image over the cap");
         same_as_the_interpreter(&elf, &mut over, 5000);
+    }
+
+    /// A short loop at 0x1000 adding `step` to `x10` five times, then the
+    /// halt: programs of one base and length whose ops differ by `step`.
+    fn stepping_program(step: u32) -> Elf {
+        Elf {
+            entry_point: 0x1000,
+            data: vec![Segment {
+                base_addr: 0x1000,
+                values: vec![
+                    0x0050_0593,              // addi x11, x0, 5
+                    step << 20 | 0x0005_0513, // addi x10, x10, step
+                    0xfff5_8593,              // addi x11, x11, -1
+                    0xfe05_9ce3,              // bne x11, x0, -8
+                    0x05d0_0893,              // addi x17, x0, 93
+                    0x73,                     // ecall: halt
+                ],
+                is_executable: true,
+            }],
+        }
+    }
+
+    /// The image cache tells programs apart by their ops: two programs of
+    /// one base and length take two images, each runs as its interpreter
+    /// run does; the same program in the same form again takes the image
+    /// already built, another form builds its own.
+    #[test]
+    fn the_image_cache_compares_the_ops() {
+        let ops = |elf: &Elf| {
+            let vm = FastExecutor::new(elf, vec![]).unwrap();
+            (vm.ops_base, vm.ops.clone())
+        };
+        let (one, two) = (stepping_program(1), stepping_program(2));
+        let ((base, a), (base_b, b)) = (ops(&one), ops(&two));
+        assert_eq!((base, a.len()), (base_b, b.len()));
+        assert_ne!(a, b);
+        let cache = Mutex::new(Vec::new());
+        let first = Image::cached_in(&cache, base, &a, false).unwrap();
+        let other = Image::cached_in(&cache, base, &b, false).unwrap();
+        assert!(!Arc::ptr_eq(&first, &other), "another program's image");
+        let again = Image::cached_in(&cache, base, &a, false).unwrap();
+        assert!(Arc::ptr_eq(&first, &again), "the same program built twice");
+        let lean = Image::cached_in(&cache, base, &a, true).unwrap();
+        assert!(!Arc::ptr_eq(&first, &lean), "another form's image");
+        assert_eq!(cache.lock().unwrap().len(), 3);
+
+        // Through the process's cache: each program its own run.
+        for (elf, step) in [(&one, 1), (&two, 2), (&one, 1)] {
+            let mut vm = FastExecutor::new_translated_plain(elf, vec![]).unwrap();
+            assert!(vm.translated_code_bytes() > 0);
+            same_as_the_interpreter(elf, &mut vm, 1000);
+            assert_eq!(vm.pc(), 0, "halted");
+            assert_eq!(vm.registers().to_array()[10], 5 * step);
+        }
     }
 }
