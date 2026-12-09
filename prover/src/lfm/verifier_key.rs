@@ -8,7 +8,7 @@ use multilinear::whir_commit::Commitment;
 
 use super::last_level::ProofCompression;
 use super::levels_file::BlockLevelsFile;
-use super::whir_block::stack_digest;
+use super::whir_block::{stack_digest, stack_inputs_digest};
 use super::wire::Reader;
 use crate::block_whir::{
     BLOCK_MAX_RUNTIME_PAGES, BlockFormat, block_format_tag, commit_group_on_host, group_stacks,
@@ -16,7 +16,10 @@ use crate::block_whir::{
 use crate::genesis::genesis_stack_plan_with_count;
 use crate::tables::{decode, page_w, trace_builder::Traces};
 
-const MAGIC: &[u8; 8] = b"LVKEY\0\0\x01";
+/// Version 1: entries only. Version 2 adds the inputs index
+/// ([`VerifierKey::inputs`]). Both are read.
+const MAGIC_V1: &[u8; 8] = b"LVKEY\0\0\x01";
+const MAGIC: &[u8; 8] = b"LVKEY\0\0\x02";
 
 pub(crate) type KeyEntries = BTreeMap<[u8; 32], Vec<Commitment>>;
 
@@ -37,6 +40,10 @@ pub struct VerifierKey {
     format: blake3::Hash,
     elf: blake3::Hash,
     entries: KeyEntries,
+    /// The ELF's canonical stacks by their inputs ([`stack_inputs_digest`]):
+    /// each to its entry's stack digest. A verifier that finds its stack here
+    /// takes the entry's roots without building the stack's columns.
+    inputs: BTreeMap<[u8; 32], [u8; 32]>,
 }
 
 /// Both published envelopes and compression profiles use the same base
@@ -59,6 +66,7 @@ impl VerifierKey {
             format: verifier_format(),
             elf: blake3::hash(elf),
             entries: BTreeMap::new(),
+            inputs: BTreeMap::new(),
         }
     }
 
@@ -93,6 +101,7 @@ impl VerifierKey {
         // The published format's round form uses a fixed union bound, so
         // this is the same configuration the verifier derives with all shapes.
         let config = BlockFormat::DEFAULT.chain_config(&[]);
+        let tag = block_format_tag(&BlockFormat::DEFAULT);
         for dense in variants {
             // ELF pages are in base order. DECODE follows them in the one
             // prepared group. Only the shapes and columns enter its digest.
@@ -106,10 +115,21 @@ impl VerifierKey {
             let mut stacks =
                 group_stacks(prepared, &[group]).map_err(|e| format!("prepared stack: {e:?}"))?;
             let stack = stacks.pop().expect("the canonical stack includes DECODE");
-            let digest = stack_digest(&config, &stack.shapes(), &stack.columns);
+            let shapes = stack.shapes();
+            let digest = stack_digest(&config, &shapes, &stack.columns);
+            let inputs = stack_inputs_digest(
+                &tag,
+                &config,
+                &shapes,
+                dense
+                    .iter()
+                    .map(|&page| Some(&pages[page]))
+                    .chain(std::iter::once(None)),
+            );
             let prepared = commit_group_on_host(stack, &config)
                 .map_err(|e| format!("prepared stack: {e:?}"))?;
             key.entries.insert(*digest.as_bytes(), prepared.roots);
+            key.inputs.insert(*inputs.as_bytes(), *digest.as_bytes());
         }
         Ok(key)
     }
@@ -120,13 +140,20 @@ impl VerifierKey {
     }
 
     /// Read a trusted key. The header is followed by the format and ELF
-    /// digests. Each entry to EOF has a 32-byte stack digest, a little-endian
-    /// u32 root count and that many 32-byte roots.
+    /// digests. Version 2 then has a little-endian u32 count of inputs pairs,
+    /// each a 32-byte inputs digest and the 32-byte stack digest of an entry.
+    /// Each entry to EOF has a 32-byte stack digest, a little-endian u32 root
+    /// count and that many 32-byte roots.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         let mut reader = Reader::new(bytes);
-        if reader.take(MAGIC.len())? != MAGIC {
+        let magic = reader.take(MAGIC.len())?;
+        let indexed = if magic == MAGIC {
+            true
+        } else if magic == MAGIC_V1 {
+            false
+        } else {
             return Err("unknown verifier key magic or version".into());
-        }
+        };
         let digest = |reader: &mut Reader<'_>| -> Result<blake3::Hash, String> {
             Ok(blake3::Hash::from_bytes(
                 reader.take(32)?.try_into().unwrap(),
@@ -134,6 +161,17 @@ impl VerifierKey {
         };
         let format = digest(&mut reader)?;
         let elf = digest(&mut reader)?;
+        let mut inputs = BTreeMap::new();
+        if indexed {
+            let count = u32::from_le_bytes(reader.take(4)?.try_into().unwrap());
+            for _ in 0..count {
+                let by = *digest(&mut reader)?.as_bytes();
+                let stack = *digest(&mut reader)?.as_bytes();
+                if inputs.insert(by, stack).is_some() {
+                    return Err("duplicate inputs digest in verifier key".into());
+                }
+            }
+        }
         let mut entries = BTreeMap::new();
         while reader.left() != 0 {
             let stack = *digest(&mut reader)?.as_bytes();
@@ -148,10 +186,17 @@ impl VerifierKey {
                 return Err("duplicate stack digest in verifier key".into());
             }
         }
+        if let Some(stack) = inputs.values().find(|stack| !entries.contains_key(*stack)) {
+            return Err(format!(
+                "verifier key inputs index names a stack it has no entry for ({})",
+                blake3::Hash::from_bytes(*stack)
+            ));
+        }
         Ok(Self {
             format,
             elf,
             entries,
+            inputs,
         })
     }
 
@@ -160,6 +205,12 @@ impl VerifierKey {
         let mut bytes = MAGIC.to_vec();
         bytes.extend_from_slice(self.format.as_bytes());
         bytes.extend_from_slice(self.elf.as_bytes());
+        let count = u32::try_from(self.inputs.len()).expect("a key's inputs count fits");
+        bytes.extend_from_slice(&count.to_le_bytes());
+        for (by, stack) in &self.inputs {
+            bytes.extend_from_slice(by);
+            bytes.extend_from_slice(stack);
+        }
         for (digest, roots) in &self.entries {
             bytes.extend_from_slice(digest);
             let count = u32::try_from(roots.len()).expect("a prepared stack's root count fits");
@@ -181,6 +232,13 @@ impl VerifierKey {
 
     pub(super) fn roots(&self, digest: &blake3::Hash) -> Option<&[Commitment]> {
         self.entries.get(digest.as_bytes()).map(Vec::as_slice)
+    }
+
+    /// The roots of the entry whose stack has these inputs
+    /// ([`stack_inputs_digest`]).
+    pub(super) fn roots_by_inputs(&self, inputs: &blake3::Hash) -> Option<&[Commitment]> {
+        let stack = self.inputs.get(inputs.as_bytes())?;
+        self.entries.get(stack).map(Vec::as_slice)
     }
 
     /// Verify the entire published proof, then record its host-derived roots
@@ -260,7 +318,48 @@ pub(super) fn check_default_proof(
         )),
         "{census:?}"
     );
+    assert!(
+        census.contains(&format!(
+            "plan prepared stacks found by their inputs: {stacks}"
+        )),
+        "the ELF key finds its stacks by their inputs, no column built: {census:?}"
+    );
     println!("DEFAULT BLOCK VERIFIER KEY: all {stacks} prepared stacks taken from the ELF key");
+
+    // A version-1 key (no inputs index) still verifies, by the column digest.
+    let mut v1 = MAGIC_V1.to_vec();
+    v1.extend_from_slice(elf_key.format.as_bytes());
+    v1.extend_from_slice(elf_key.elf.as_bytes());
+    v1.extend_from_slice(&bytes[MAGIC.len() + 64 + 4 + 64 * elf_key.inputs.len()..]);
+    let v1 = VerifierKey::from_bytes(&v1).expect("a version-1 key reads");
+    assert!(v1.inputs.is_empty() && v1.entries == elf_key.entries);
+    let (verdict, _, census) = record_with_census(|| v1.verify(elf, file, compression, false));
+    assert_eq!(verdict.expect("a version-1 key verifies"), public_output);
+    assert!(
+        census.contains(&format!(
+            "plan prepared stacks: {stacks} (0 kept by the process, {stacks} from the verifier key)"
+        )) && census.contains(&"plan prepared stacks found by their inputs: 0".to_string()),
+        "{census:?}"
+    );
+    // An index naming a stack with no entry is refused at read.
+    let mut dangling = elf_key.to_bytes();
+    dangling[MAGIC.len() + 64 + 4 + 32] ^= 1;
+    assert!(
+        VerifierKey::from_bytes(&dangling)
+            .unwrap_err()
+            .contains("no entry")
+    );
+    // An index entry whose inputs are another stack's misses and falls back:
+    // the inputs digest is the only way in.
+    let mut moved = VerifierKey::from_bytes(&bytes).expect("the serialized key");
+    let (_, stack) = moved.inputs.pop_first().expect("an indexed stack");
+    moved.inputs.insert([7u8; 32], stack);
+    let (verdict, _, census) = record_with_census(|| moved.verify(elf, file, compression, false));
+    assert_eq!(verdict.expect("an index miss falls back"), public_output);
+    assert!(
+        census.contains(&"plan prepared stacks found by their inputs: 0".to_string()),
+        "{census:?}"
+    );
 
     key.entries.values_mut().next().unwrap()[0][0] ^= 1;
     key.verify(elf, file, compression, false)
@@ -303,4 +402,99 @@ pub(super) fn check_default_proof(
     );
     assert!(empty.entries.is_empty(), "refusal records no entries");
     println!("DEFAULT BLOCK VERIFIER KEY: all checks passed ({stacks} stacks)");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tables::page::PageConfig;
+
+    /// Every input of a prepared stack's columns moves its inputs digest:
+    /// the tag, the config, the shapes, the table order and kinds, and each
+    /// page's base, privacy and bytes. A key hit is then a hit on the same
+    /// columns.
+    #[test]
+    fn the_stack_inputs_digest_reads_every_input() {
+        let tag = block_format_tag(&BlockFormat::DEFAULT);
+        let config = BlockFormat::DEFAULT.chain_config(&[]);
+        let page = PageConfig::with_data(0x1000, vec![1, 2, 3]);
+        let other = PageConfig::with_data(0x2000, vec![4]);
+        let shapes = [(4, 12), (4, 12), (5, 20)];
+        let of = |tag: &[u8], config, shapes: &[(usize, usize)], pages: &[Option<&PageConfig>]| {
+            stack_inputs_digest(tag, config, shapes, pages.iter().copied())
+        };
+        let base = of(&tag, &config, &shapes, &[Some(&page), Some(&other), None]);
+        assert_eq!(
+            base,
+            of(&tag, &config, &shapes, &[Some(&page), Some(&other), None])
+        );
+        let mut changed = Vec::new();
+        changed.push(of(
+            b"another tag",
+            &config,
+            &shapes,
+            &[Some(&page), Some(&other), None],
+        ));
+        let mut config2 = config;
+        config2.log_blowup += 1;
+        changed.push(of(
+            &tag,
+            &config2,
+            &shapes,
+            &[Some(&page), Some(&other), None],
+        ));
+        changed.push(of(
+            &tag,
+            &config,
+            &[(4, 12), (4, 12), (5, 21)],
+            &[Some(&page), Some(&other), None],
+        ));
+        changed.push(of(
+            &tag,
+            &config,
+            &shapes,
+            &[Some(&other), Some(&page), None],
+        ));
+        changed.push(of(
+            &tag,
+            &config,
+            &shapes,
+            &[None, Some(&page), Some(&other)],
+        ));
+        changed.push(of(&tag, &config, &shapes, &[Some(&page), None]));
+        let mut moved = page.clone();
+        moved.page_base += 0x1000;
+        changed.push(of(
+            &tag,
+            &config,
+            &shapes,
+            &[Some(&moved), Some(&other), None],
+        ));
+        let mut private = page.clone();
+        private.is_private_input = true;
+        changed.push(of(
+            &tag,
+            &config,
+            &shapes,
+            &[Some(&private), Some(&other), None],
+        ));
+        let mut byte = page.clone();
+        byte.init_values.as_mut().unwrap()[1] ^= 1;
+        changed.push(of(
+            &tag,
+            &config,
+            &shapes,
+            &[Some(&byte), Some(&other), None],
+        ));
+        let zero = PageConfig::zero_init(0x1000);
+        changed.push(of(
+            &tag,
+            &config,
+            &shapes,
+            &[Some(&zero), Some(&other), None],
+        ));
+        for (k, digest) in changed.iter().enumerate() {
+            assert_ne!(*digest, base, "change {k} kept the digest");
+        }
+    }
 }

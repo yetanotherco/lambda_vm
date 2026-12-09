@@ -662,6 +662,7 @@ impl WhirBlockPlan {
         // kept ([`KeptRoots`]).
         let mut kept = 0usize;
         let mut from_key = 0usize;
+        let mut by_inputs = 0usize;
         let decode_num_vars = frame.decoded.num_vars();
         for (index, stack) in stacks.into_iter().enumerate() {
             let group = stack.group;
@@ -702,6 +703,10 @@ impl WhirBlockPlan {
                             pending_roots.insert(&entry, KEPT_BYTES);
                         }
                         Some(PendingRoot::Key) => from_key += 1,
+                        Some(PendingRoot::KeyInputs) => {
+                            from_key += 1;
+                            by_inputs += 1;
+                        }
                         None => {}
                     }
                     roots
@@ -729,6 +734,9 @@ impl WhirBlockPlan {
                 "plan prepared stacks: {} ({kept} kept by the process, {from_key} from the verifier key)",
                 prepared.len()
             )
+        });
+        super::verify_stamps::census(|| {
+            format!("plan prepared stacks found by their inputs: {by_inputs}")
         });
         lap(2);
 
@@ -4065,6 +4073,8 @@ enum PendingRoot {
     Hit(Weak<KeptRoots>),
     Fresh(Arc<KeptRoots>),
     Key,
+    /// A key's entry found by the stack's inputs, no column built.
+    KeyInputs,
 }
 
 /// Use a trusted key entry, reuse a fully matching cache entry, or commit
@@ -4101,6 +4111,18 @@ fn commit_prepared(
         && let Some(hit) = resident()
     {
         return Ok(hit);
+    }
+    // A trusted key's entry found by the stack's inputs: its columns are
+    // never built ([`stack_inputs_digest`]). A miss takes the column digest.
+    if let KeyMode::Read(key) = &*key {
+        let pages = inputs.tables.iter().map(|table| match table {
+            TableInput::Decode { .. } => None,
+            TableInput::Page { config, .. } => Some(config.as_ref()),
+        });
+        let digest = stack_inputs_digest(&inputs.tag, &inputs.config, shapes, pages);
+        if let Some(roots) = key.roots_by_inputs(&digest) {
+            return Ok((roots.to_vec(), Some(PendingRoot::KeyInputs)));
+        }
     }
 
     let airs = frame.airs.air_refs();
@@ -4147,18 +4169,6 @@ pub(super) fn stack_digest(
     shapes: &[(usize, usize)],
     columns: &[Mle<GoldilocksField>],
 ) -> blake3::Hash {
-    struct Blake3Hasher(blake3::Hasher);
-
-    impl Hasher for Blake3Hasher {
-        fn write(&mut self, bytes: &[u8]) {
-            self.0.update(bytes);
-        }
-
-        fn finish(&self) -> u64 {
-            u64::from_le_bytes(*self.0.finalize().as_bytes().first_chunk::<8>().unwrap())
-        }
-    }
-
     let mut hash = Blake3Hasher(blake3::Hasher::new());
     hash.write(&[size_of::<usize>() as u8]);
     hash.write(&1u16.to_ne_bytes());
@@ -4177,6 +4187,55 @@ pub(super) fn stack_digest(
             hash.write(bytes);
         }
     }
+    hash.0.finalize()
+}
+
+struct Blake3Hasher(blake3::Hasher);
+
+impl Hasher for Blake3Hasher {
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    fn finish(&self) -> u64 {
+        u64::from_le_bytes(*self.0.finalize().as_bytes().first_chunk::<8>().unwrap())
+    }
+}
+
+/// The digest of what a prepared stack's columns are a function of, besides
+/// the ELF: the format tag, the commitment config, the stack's shapes and,
+/// table by table in stack order, DECODE (its columns read the ELF alone) or
+/// a page's whole config. A trusted key bound to the ELF maps it to the
+/// stack's column digest ([`stack_digest`]), so a verifier finds its roots
+/// without building the columns. Two stacks with one inputs digest have the
+/// same columns; a stack whose inputs differ in any byte only misses.
+pub(super) fn stack_inputs_digest<'p>(
+    tag: &[u8],
+    config: &ChainConfig,
+    shapes: &[(usize, usize)],
+    pages: impl IntoIterator<Item = Option<&'p crate::tables::page::PageConfig>>,
+) -> blake3::Hash {
+    let mut hash = Blake3Hasher(blake3::Hasher::new());
+    hash.write(b"lambda-vm/prepared-stack-inputs/v1\0");
+    hash.write(&[size_of::<usize>() as u8]);
+    hash.write(&1u16.to_ne_bytes());
+    tag.hash(&mut hash);
+    config.hash(&mut hash);
+    shapes.hash(&mut hash);
+    let mut tables = 0usize;
+    for page in pages {
+        tables += 1;
+        match page {
+            None => hash.write(&[0]),
+            Some(page) => {
+                hash.write(&[1]);
+                page.page_base.hash(&mut hash);
+                page.is_private_input.hash(&mut hash);
+                page.init_values.hash(&mut hash);
+            }
+        }
+    }
+    tables.hash(&mut hash);
     hash.0.finalize()
 }
 
