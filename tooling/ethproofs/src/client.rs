@@ -100,6 +100,8 @@ pub struct Http {
     api_key: String,
     attempts: u32,
     backoff: Duration,
+    /// For all attempts of one post, retries and their checks included.
+    budget: Duration,
 }
 
 impl std::fmt::Debug for Http {
@@ -151,6 +153,7 @@ impl Http {
             api_key,
             attempts: 3,
             backoff: Duration::from_millis(500),
+            budget: REQUEST_BUDGET,
         })
     }
 
@@ -210,15 +213,16 @@ impl Sink for Http {
     ) -> Result<PostOutcome, String> {
         let url = format!("{}{path}", self.base_url);
         let text = body.to_string();
-        let deadline = Instant::now() + REQUEST_BUDGET;
+        let deadline = Instant::now() + self.budget;
         let mut wait = self.backoff;
         let mut last = String::new();
         for attempt in 1..=self.attempts {
+            before_send()?;
+            // Read after the check, which may itself take time.
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(format!("POST {path}: retry deadline reached ({last})"));
             }
-            before_send()?;
             // ureq's connect timeout takes priority over its request timeout.
             let short_attempt;
             let agent = if remaining < CONNECT_TIMEOUT {
@@ -273,5 +277,34 @@ impl Sink for Http {
             "POST {path}: failed after {} attempts ({last})",
             self.attempts
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Astra R3-9: a pre-send check that uses up the budget is not followed
+    /// by a send.
+    #[test]
+    fn a_slow_check_that_uses_the_budget_sends_nothing() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/api/v0", listener.local_addr().unwrap());
+        let mut http = Http {
+            budget: Duration::from_millis(100),
+            ..Http::new(&url, "key".into()).unwrap()
+        };
+        let error = http
+            .post_checked("/proofs/proved", &Value::Null, &mut || {
+                std::thread::sleep(Duration::from_millis(200));
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.contains("retry deadline reached"), "{error}");
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 }
