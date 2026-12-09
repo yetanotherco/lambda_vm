@@ -469,8 +469,8 @@ const MAX_KEPT_FAILURE_BYTES: usize = 64 << 10;
 /// With a `fallback`, a read call goes to the primary alone, which must
 /// answer it within its per-call timeout; a call the primary fails (no
 /// reply, an HTTP error, a JSON-RPC error or a null result) or does not
-/// answer in time goes once to the fallback, with what is left of the
-/// deadline. Any other call goes to the primary only.
+/// answer in time goes once to the fallback, within a per-call cap (see
+/// [`fail_over`]). Any other call goes to the primary only.
 pub(crate) fn with_relay<T>(
     upstream: &str,
     fallback: Option<&str>,
@@ -1013,10 +1013,11 @@ fn fetch(upstream: &Upstream, body: &[u8], until: Instant) -> Result<(u16, Vec<u
 /// fallback's attempt ends within its own per-call cap, and leaves the
 /// primary's per-call time before the deadline. When the fallback fails
 /// too, a primary that gave no reply (its per-call timeout, or a connect
-/// past its 500 ms cap) is asked once more with what is left of the
-/// deadline and the 5 s connect, as it would have been without a fallback. When all fail, replay gets the primary's reply, or
-/// the fallback's when the primary gave none: what it would have got from
-/// either alone.
+/// past its 500 ms cap) is asked once more with the 5 s connect, within the
+/// same per-call cap as the fallback: a primary that hangs never holds the
+/// call to the stage deadline. When all fail, replay gets the primary's
+/// reply, or the fallback's when the primary gave none: what it would have
+/// got from either alone.
 fn fail_over(
     local: &mut Local,
     primary: &Upstream,
@@ -1061,7 +1062,7 @@ fn fail_over(
     let (first, outcome) = if failed == Failure::NoReply {
         let asked = Instant::now();
         let patient = Upstream::new(&primary.url, RELAY_CONNECT_TIMEOUT);
-        match fetch(&patient, body, local.deadline) {
+        match fetch(&patient, body, local.deadline.min(asked + fallback_cap)) {
             Ok(answer) => {
                 eprintln!(
                     "ETHPROOFS RELAY FAILOVER {method}: the primary {reason}; the fallback {} too; the primary answered on a second try in {} ms",
@@ -2146,6 +2147,37 @@ mod tests {
                 assert_eq!(fallback.connections_from_test(), 1);
             }
         }
+    }
+
+    /// Fable R2 M2: a primary that accepts a call and never answers gets
+    /// its second try within the fallback's per-call cap, not the stage
+    /// deadline: replay gets the fallback's "block not found" in time to
+    /// retry, and the call ends by the cap.
+    #[test]
+    fn a_hanging_primary_holds_its_second_try_only_for_the_cap() {
+        let hanging = serving(Duration::from_secs(60), 200, RESULT);
+        let fallback = serving(Duration::ZERO, 200, NOT_FOUND);
+        let relay = Relay::start(
+            &hanging.url,
+            Some(&fallback.url),
+            Instant::now() + Duration::from_secs(60),
+        )
+        .unwrap();
+        let start = Instant::now();
+        let answer = call(&relay, CHAIN_ID);
+        let took = start.elapsed();
+        assert_eq!(body_of(&answer), NOT_FOUND, "{answer}");
+        assert!(
+            took >= PRIMARY_CALL_TIMEOUT + FALLBACK_CALL_TIMEOUT,
+            "{took:?}"
+        );
+        assert!(
+            took < PRIMARY_CALL_TIMEOUT + FALLBACK_CALL_TIMEOUT + Duration::from_millis(800),
+            "{took:?}"
+        );
+        drop(relay);
+        hanging.connections_from_test();
+        assert_eq!(fallback.connections_from_test(), 1);
     }
 
     /// A primary that gave no reply for any reason, not only its per-call
