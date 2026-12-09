@@ -236,9 +236,12 @@ const PRIMARY_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 /// no response, a timeout), hand the next try to the fallback, whose hash
 /// counts only if it already has block `number + 1` built on it: a fallback
 /// that has not moved past the height cannot vouch for it. Otherwise the
-/// primary goes first again until the deadline. A caller compares the hash
-/// with the block it holds and skips that block on any difference, as for a
-/// reorg.
+/// primary goes first again until the deadline. A primary that gave no
+/// clean hash is suspect until it gives one again: its later lookups give
+/// it one attempt of at most [`SUSPECT_ATTEMPT`] before each try of the
+/// fallback, so an outage does not cost every post two full attempts. A
+/// caller compares the hash with the block it holds and skips that block on
+/// any difference, as for a reorg.
 pub fn canonical_hash(
     url: &str,
     fallback: Option<&str>,
@@ -256,6 +259,12 @@ fn canonical_hash_within(
     deadline: Instant,
     attempt: Duration,
 ) -> Option<BlockHash> {
+    let suspect = fallback.is_some() && Suspects::of(url);
+    let (primary_attempt, misses_per_try) = if suspect {
+        (attempt.min(SUSPECT_ATTEMPT), 1)
+    } else {
+        (attempt, 2)
+    };
     // Primary attempts that gave no hash.
     let mut missed = 0u32;
     loop {
@@ -263,24 +272,63 @@ fn canonical_hash_within(
         if remaining.is_zero() {
             return None;
         }
-        let limit = remaining.min(attempt);
+        let limit = remaining.min(primary_attempt);
         if let Some(hash) = clean_header(&agent_within(limit), url, number)
             .and_then(|header| hash_in(&header, "hash"))
         {
+            if suspect {
+                Suspects::set(url, false);
+            }
             return Some(hash);
         }
         missed += 1;
-        if let Some(fallback) = fallback
-            && missed.is_multiple_of(2)
-            && let Some(hash) = ask_fallback(fallback, number, deadline, attempt)
-        {
-            return Some(hash);
+        if let Some(fallback) = fallback {
+            if !suspect {
+                Suspects::set(url, true);
+            }
+            if missed.is_multiple_of(misses_per_try)
+                && let Some(hash) = ask_fallback(fallback, number, deadline, attempt)
+            {
+                return Some(hash);
+            }
         }
         if Instant::now() + CANONICAL_RETRY >= deadline {
             return None;
         }
         eprintln!("Block {number}: canonical hash lookup failed, retrying");
         thread::sleep(CANONICAL_RETRY);
+    }
+}
+
+/// A suspect primary's attempt before each try of the fallback.
+const SUSPECT_ATTEMPT: Duration = Duration::from_secs(1);
+
+/// Primaries that gave a canonical lookup no clean hash and have given none
+/// since: one URL in practice, a bounded list in any case.
+struct Suspects;
+
+static SUSPECTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The most suspects kept; the oldest goes first.
+const SUSPECTS_KEPT: usize = 64;
+
+impl Suspects {
+    fn of(url: &str) -> bool {
+        SUSPECTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|suspect| suspect == url)
+    }
+
+    fn set(url: &str, suspect: bool) {
+        let mut suspects = SUSPECTS.lock().unwrap_or_else(PoisonError::into_inner);
+        suspects.retain(|known| known != url);
+        if suspect {
+            if suspects.len() >= SUSPECTS_KEPT {
+                suspects.remove(0);
+            }
+            suspects.push(url.to_owned());
+        }
     }
 }
 
@@ -322,7 +370,7 @@ fn ask_fallback(
         }
     };
     eprintln!(
-        "ETHPROOFS RPC FAILOVER block {number} canonical hash: the primary gave no hash twice; the fallback {}",
+        "ETHPROOFS RPC FAILOVER block {number} canonical hash: the primary gave no hash; the fallback {}",
         match &decided {
             Ok(_) => "answered, and has built on it",
             Err(why) => why,
@@ -2520,6 +2568,8 @@ mod tests {
     fn a_failing_primary_hands_the_hash_to_a_fallback_that_built_on_it() {
         for (case, url, primary) in failing_primaries() {
             let fallback = moved_on();
+            // A port reused from an earlier test must not start suspect.
+            Suspects::set(&url, false);
             let start = Instant::now();
             let found = canonical_hash_within(
                 &url,
@@ -2585,6 +2635,56 @@ mod tests {
         }
     }
 
+    /// A primary that gave no hash is suspect: the next lookup gives it
+    /// one short attempt before the fallback, not two full ones, until it
+    /// gives a clean hash again.
+    #[test]
+    fn a_suspect_primary_gets_one_short_attempt_until_it_answers() {
+        // Silent on its first three connections, then healthy.
+        let primary = Upstream::start(|index, mut stream| {
+            thread::spawn(move || {
+                if index < 3 {
+                    let _ = read_request(&mut stream);
+                    thread::sleep(Duration::from_secs(4));
+                } else {
+                    while read_request(&mut stream).is_ok() {
+                        reply(&mut stream, 200, header_of("b"));
+                    }
+                }
+            });
+        });
+        let fallback = moved_on();
+        Suspects::set(&primary.url, false);
+        let lookup = || {
+            let start = Instant::now();
+            let found = canonical_hash_within(
+                &primary.url,
+                Some(&fallback.url),
+                7,
+                start + Duration::from_secs(10),
+                Duration::from_secs(2),
+            );
+            assert_eq!(found.map(|found| found[0]), Some(0xbb));
+            start.elapsed()
+        };
+        // Two full attempts, then the fallback.
+        let first = lookup();
+        assert!(first >= Duration::from_millis(4400), "{first:?}");
+        assert!(Suspects::of(&primary.url));
+        // One short attempt, then the fallback.
+        let second = lookup();
+        assert!(
+            second >= SUSPECT_ATTEMPT && second < SUSPECT_ATTEMPT + Duration::from_millis(600),
+            "{second:?}"
+        );
+        // A clean hash from the primary ends the suspicion.
+        let third = lookup();
+        assert!(third < Duration::from_millis(500), "{third:?}");
+        assert!(!Suspects::of(&primary.url));
+        assert_eq!(fallback.connections_from_test(), 4);
+        assert_eq!(primary.connections_from_test(), 4);
+    }
+
     /// The primary goes first again after a fallback that could not vouch,
     /// and the fallback is asked again after every second miss: here its
     /// block 8 arrives between the two rounds.
@@ -2604,6 +2704,7 @@ mod tests {
             8 if index > 1 => block_reply(8, 'c', 'b'),
             _ => NO_BLOCK.into(),
         });
+        Suspects::set(&primary.url, false);
         let found = canonical_hash_within(
             &primary.url,
             Some(&fallback.url),
