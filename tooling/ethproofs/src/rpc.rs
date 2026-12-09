@@ -851,14 +851,15 @@ fn has_result(body: &[u8]) -> bool {
             .is_ok_and(|reply| reply.result.is_some() && reply.error.is_none())
 }
 
-/// Whether `body` is a JSON-RPC answer, an object with a `result` or an
-/// `error`: a reply replay can act on (such as "block not found"), unlike an
-/// empty body, an HTML page or JSON cut short.
+/// Whether `body` is a JSON-RPC 2.0 answer: `"jsonrpc":"2.0"`, an `id`, and
+/// a `result` or an `error` object with a numeric `code`. Replay can act on
+/// one (such as "block not found"), unlike an empty body, an HTML page, JSON
+/// cut short or a gateway's own `{"error":"..."}`.
 fn is_json_rpc_answer(body: &[u8]) -> bool {
     serde_json::from_slice::<Value>(body).is_ok_and(|reply| {
-        reply
-            .as_object()
-            .is_some_and(|object| object.contains_key("result") || object.contains_key("error"))
+        reply["jsonrpc"] == "2.0"
+            && reply.get("id").is_some()
+            && (reply.get("result").is_some() || reply["error"]["code"].is_i64())
     })
 }
 
@@ -2109,6 +2110,17 @@ mod tests {
             ),
             (
                 Some(serving(Duration::ZERO, 200, "")),
+                Some(not_found()),
+                "200",
+                NOT_FOUND,
+            ),
+            // Astra R5: a gateway's own error object is no JSON-RPC answer.
+            (
+                Some(serving(
+                    Duration::ZERO,
+                    200,
+                    r#"{"error":"upstream unavailable"}"#,
+                )),
                 Some(not_found()),
                 "200",
                 NOT_FOUND,
