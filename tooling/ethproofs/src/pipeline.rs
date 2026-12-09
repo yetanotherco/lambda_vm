@@ -528,7 +528,7 @@ fn prepare(job: &BlockJob, tools: &Tools, timeline: &mut Timeline) -> Result<Pre
                 .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
             let number = n.to_string();
             let deadline = Instant::now() + WITNESS_TOOL_TIMEOUT;
-            let fetch_ms = rpc::with_relay(url, |relay_url| {
+            let fetch_ms = rpc::with_relay(url, deadline, |relay_url| {
                 fetch_witness(
                     affinity::side(Command::new(replay).env("NO_PROXY", "127.0.0.1").args([
                         "block".as_ref(),
