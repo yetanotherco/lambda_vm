@@ -725,11 +725,27 @@ fn finish(
     let proof = std::fs::read(&proof_path)
         .map_err(|e| format!("cannot read the proof {}: {e}", proof_path.display()))?;
 
+    // The proof's own header must name the configured profile and the
+    // selected block, or nothing is posted.
+    let profile = parse::proof_profile(&proof).ok_or("the proof has no LVBLOCK3 header")?;
+    if profile != job.compression {
+        return Err(format!(
+            "the proof's compression profile {profile} is not the configured {}",
+            job.compression
+        ));
+    }
     let expected_hash = job.head_hash.unwrap_or(block_hash);
-    let proved_hash = parse::proved_hash(&proof).ok_or("proof contains no GP2 block hash")?;
-    if block_hash != expected_hash || proved_hash != expected_hash {
+    if block_hash != expected_hash {
         let _ = writeln!(log, "ETHPROOFS SKIP REORG block {n}");
         return Ok(Finished::Replaced(None));
+    }
+    let proved_hash = parse::proved_hash(&proof).ok_or("proof contains no GP2 block hash")?;
+    if proved_hash != expected_hash {
+        return Err(format!(
+            "ETHPROOFS PROOF HASH MISMATCH block {n}: the proof names block {}, not {}",
+            parse::hex(&proved_hash),
+            parse::hex(&expected_hash)
+        ));
     }
 
     let cycles = Some(cycles);

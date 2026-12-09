@@ -330,7 +330,8 @@ fn proof() -> Vec<u8> {
 }
 
 fn proof_of_hash(hash: [u8; 32]) -> Vec<u8> {
-    let mut proof = b"LVBLOCK3\x05\x01".to_vec();
+    // Version 5 under profile 2, the jobs' compression.
+    let mut proof = b"LVBLOCK3\x05\x02".to_vec();
     proof.extend([0; 25]); // No table variables or ranges, followed by 23 counts.
     proof.extend([0xc0, 0x01]); // 192-byte GP2 public output.
     proof.extend([0; 64]);
@@ -980,28 +981,31 @@ fn a_retried_proved_post_rechecks_the_canonical_hash() {
     );
 }
 
+/// Invariant 4: a proof whose public output names another block, or whose
+/// header names another profile, is not posted.
 #[test]
-fn a_proof_for_another_hash_is_not_published() {
-    let dir = tempfile::tempdir().unwrap();
-    let job = job(dir.path());
-    let tools = fake_tools(dir.path(), BLOCK, "mainnet", 0);
-    let mut wrong_proof = proof();
-    let hash_offset = wrong_proof.len() - 128;
-    wrong_proof[hash_offset] ^= 1;
-    std::fs::write(dir.path().join("proof-fixture.bin"), wrong_proof).unwrap();
-    let mut out = Vec::new();
-    let mut log = Vec::new();
-    assert!(
-        run_block(&job, &tools, &mut DryRun::new(&mut out), &mut log)
-            .unwrap()
-            .is_none()
-    );
-    assert!(!String::from_utf8(out).unwrap().contains("/proofs/proved"));
-    assert!(
-        String::from_utf8(log)
-            .unwrap()
-            .contains(&format!("ETHPROOFS SKIP REORG block {BLOCK}"))
-    );
+fn a_proof_for_another_hash_or_profile_is_not_published() {
+    let mut wrong_hash = proof();
+    let hash_offset = wrong_hash.len() - 128;
+    wrong_hash[hash_offset] ^= 1;
+    let mut wrong_profile = proof();
+    wrong_profile[9] = 3;
+    for (fixture, refusal) in [
+        (wrong_hash, format!("ETHPROOFS PROOF HASH MISMATCH block {BLOCK}")),
+        (
+            wrong_profile,
+            "the proof's compression profile 3 is not the configured 2".into(),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let job = job(dir.path());
+        let tools = fake_tools(dir.path(), BLOCK, "mainnet", 0);
+        std::fs::write(dir.path().join("proof-fixture.bin"), fixture).unwrap();
+        let mut out = Vec::new();
+        let err = run_block(&job, &tools, &mut DryRun::new(&mut out), &mut Vec::new()).unwrap_err();
+        assert!(err.contains(&refusal), "{err}");
+        assert!(!String::from_utf8(out).unwrap().contains("/proofs/proved"));
+    }
 }
 
 #[test]

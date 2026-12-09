@@ -77,6 +77,14 @@ pub(crate) fn converted_hash(stdout: &str) -> Option<BlockHash> {
     block_hash(line.split_once(" state root ")?.0)
 }
 
+/// The compression profile in a published proof's header (1 to 4).
+pub(crate) fn proof_profile(proof: &[u8]) -> Option<u8> {
+    match proof.strip_prefix(b"LVBLOCK3")? {
+        [5 | 0x83, profile, ..] => Some(*profile),
+        _ => None,
+    }
+}
+
 /// The flat LVBLOCK3 statement prefix (prover/src/lfm/levels_file.rs).
 /// Version 5 and the range envelope share this layout.
 pub(crate) fn proved_hash(proof: &[u8]) -> Option<BlockHash> {
