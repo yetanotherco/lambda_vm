@@ -7611,6 +7611,7 @@ struct RestLaid<'a> {
 fn lay_out_rest<'a>(
     mut traces: Box<Traces>,
     program: &Elf,
+    kept: Option<&std::sync::Arc<crate::tables::decode::Decoded>>,
     opts: &ProofOptions,
     format: &BlockFormat,
     run_airs: &'a std::sync::OnceLock<VmAirs>,
@@ -7656,6 +7657,9 @@ fn lay_out_rest<'a>(
         rest_cpu_heights(&traces, cpu_rows)?,
         &public_output,
     )?;
+    if let Some(decoded) = kept {
+        inputs = inputs.with_kept_columns(decoded.clone());
+    }
     inputs.cpu_start = cpu_start.unwrap_or(0);
     let mut built = Ok(());
     let airs = run_airs.get_or_init(|| {
@@ -7906,6 +7910,7 @@ fn same_air(laid: AirRef<'_>, run: AirRef<'_>) -> Result<(), Error> {
 fn lay_out_rest_streamed<'a>(
     stream: Box<RestStream>,
     program: &Elf,
+    kept: Option<&std::sync::Arc<crate::tables::decode::Decoded>>,
     opts: &ProofOptions,
     run_airs: &'a std::sync::OnceLock<VmAirs>,
     early: Option<EarlyAirs<'a>>,
@@ -7974,6 +7979,9 @@ fn lay_out_rest_streamed<'a>(
             header.cpu_heights.clone(),
             &header.public_output_bytes,
         )?;
+        if let Some(decoded) = kept {
+            inputs = inputs.with_kept_columns(decoded.clone());
+        }
         inputs.cpu_start = cpu_start.unwrap_or(0);
         let inputs_secs = t.elapsed().as_secs_f64();
         let mut parts = None;
@@ -8579,6 +8587,19 @@ fn prove_streamed_on_host<'a>(
     let settings = cluster::tcp::witness_settings();
     let bitwise_slot = replicated.then(crate::tables::trace_builder::BitwiseSlot::default);
     let bitwise_slot = bitwise_slot.as_ref();
+    // A pair's machines keep DECODE's columns for the program and BITWISE's for
+    // the process ([`BlockAirInputs::with_kept_columns`]).
+    let kept = replicated
+        .then(|| {
+            crate::tables::decode::decoded_for_verifier(
+                elf_bytes,
+                program,
+                &block_format_tag(format),
+            )
+        })
+        .transpose()
+        .map_err(|e| Error::ElfLoad(format!("an executable word does not decode: {e}")))?;
+    let kept = kept.as_ref();
     let stream_airs = &airs.stream;
     let stream_form = stream_airs.form;
     let gpack_start = gpack::counts();
@@ -10143,6 +10164,7 @@ fn prove_streamed_on_host<'a>(
                         RestIn::Whole(traces) => lay_out_rest(
                             traces,
                             program,
+                            kept,
                             opts,
                             format,
                             run_airs,
@@ -10160,6 +10182,7 @@ fn prove_streamed_on_host<'a>(
                         RestIn::Stream(stream) => lay_out_rest_streamed(
                             stream,
                             program,
+                            kept,
                             opts,
                             run_airs,
                             airs_beside.then_some(EarlyAirs {

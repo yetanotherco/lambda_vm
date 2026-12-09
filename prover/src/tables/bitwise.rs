@@ -198,6 +198,19 @@ pub fn preprocessed_columns() -> Vec<Vec<FE>> {
     }
 }
 
+/// [`preprocessed_columns`], made once for the process and copied out: a
+/// pair's prover checks every BITWISE table it lays out against them
+/// ([`crate::BlockAirInputs::with_kept_columns`]) and would otherwise make
+/// them again for each one.
+pub fn kept_preprocessed_columns() -> Vec<Vec<FE>> {
+    static KEPT: std::sync::OnceLock<Vec<Vec<FE>>> = std::sync::OnceLock::new();
+    let kept = KEPT.get_or_init(preprocessed_columns);
+    #[cfg(feature = "parallel")]
+    return kept.par_iter().cloned().collect();
+    #[cfg(not(feature = "parallel"))]
+    kept.clone()
+}
+
 // =========================================================================
 // The precomputed columns' multilinear extensions, in closed form
 // =========================================================================
