@@ -43,11 +43,24 @@ impl Mock {
         replies: Vec<(u16, &'static str)>,
         observe: impl Fn(&str) + Send + 'static,
     ) -> Self {
+        Self::start_after_drops(0, replies, observe)
+    }
+
+    /// Closes the first `drops` connections before any response, then
+    /// serves `replies`.
+    fn start_after_drops(
+        drops: usize,
+        replies: Vec<(u16, &'static str)>,
+        observe: impl Fn(&str) + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/api/v0", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let record = Arc::clone(&seen);
         let handle = std::thread::spawn(move || {
+            for _ in 0..drops {
+                drop(listener.accept().unwrap());
+            }
             for (status, reply) in replies {
                 let (stream, _) = listener.accept().unwrap();
                 stream
@@ -822,6 +835,34 @@ fn the_canonical_replacement_of_a_selected_head_is_proved() {
     follower.shutdown().unwrap();
     assert_eq!(posts.of("/proofs/proved"), [BLOCK]);
     assert_eq!(rpc.requests().len(), 2);
+}
+
+/// Astra R2 H1: adopting a replacement block as the head asks the primary
+/// only. The primary closes two lookups before any response, then names the
+/// selected head; a fallback naming the witness's block is never asked, so
+/// the witness is refused and nothing is posted.
+#[test]
+fn a_replacement_block_is_adopted_on_the_primary_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tools, release) = follower_tools(dir.path());
+    std::fs::write(release, "").unwrap();
+    std::fs::write(dir.path().join("hashes"), "11\n").unwrap();
+    let rpc = Mock::start_after_drops(2, vec![(200, REORG_HEADER)], |_| {});
+    let fallback = Mock::start(vec![(200, HEADER), (200, HEADER)]);
+    let posts = Posts::default();
+    let open = Arc::new(AtomicBool::new(true));
+    let sink = || gated(&posts, &open, PostOutcome::DryRun);
+    let follower = start(dir.path(), tools, [sink(), sink(), sink()]);
+    let mut job = rpc_job(dir.path(), &rpc, 0x22);
+    if let Witness::Rpc { fallback: f, .. } = &mut job.witness {
+        *f = Some(fallback.url.clone());
+    }
+    assert!(follower.enqueue(job, Timeline::new(BLOCK, None, SystemTime::now())));
+    let failed = follower.shutdown().unwrap_err();
+    assert!(failed.contains("not the selected head"), "{failed}");
+    assert!(posts.of("/proofs/proved").is_empty());
+    assert!(fallback.seen.lock().unwrap().is_empty());
+    assert_eq!(rpc.requests().len(), 1);
 }
 
 /// Astra R3-4: a finished proof whose block was replaced is not published,

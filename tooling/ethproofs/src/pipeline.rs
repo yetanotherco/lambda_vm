@@ -784,12 +784,13 @@ fn check_submittable(job: &BlockJob, sink: &dyn Sink) -> Result<(), String> {
     }
 }
 
-/// The canonical hash at the job's height, when the job reads the chain.
+/// The primary's canonical hash at the job's height, when the job reads the
+/// chain: adopting a replacement block as the head never asks the fallback.
 fn canonical_of(job: &BlockJob) -> Option<BlockHash> {
     match &job.witness {
-        Witness::Rpc { url, fallback, .. } => rpc::canonical_hash(
+        Witness::Rpc { url, .. } => rpc::canonical_hash(
             url,
-            fallback.as_deref(),
+            None,
             job.block_number,
             Instant::now() + rpc::LOOKUP_BUDGET,
         ),
