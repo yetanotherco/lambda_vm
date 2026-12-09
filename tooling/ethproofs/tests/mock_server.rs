@@ -426,15 +426,20 @@ fn job(dir: &Path) -> BlockJob {
 }
 
 /// Fetches `job`'s witness through a fake replay and an RPC mock that
-/// answers `lookups` canonical-hash reads with the block's header: a
-/// submitted proof needs the chain.
-fn from_rpc(dir: &Path, tools: &mut Tools, job: &mut BlockJob, lookups: usize) -> Mock {
+/// answers the canonical-hash reads with `replies`: a submitted proof needs
+/// the chain.
+fn from_rpc(
+    dir: &Path,
+    tools: &mut Tools,
+    job: &mut BlockJob,
+    replies: Vec<(u16, &'static str)>,
+) -> Mock {
     tools.replay = Some(script(
         dir,
         "replay",
         &format!("printf '{{}}' > \"$7/cache_mainnet_{BLOCK}.json\""),
     ));
-    let rpc = Mock::start(vec![(200, HEADER); lookups]);
+    let rpc = Mock::start(replies);
     job.witness = Witness::Rpc {
         url: rpc.url.clone(),
         network: "mainnet".into(),
@@ -448,7 +453,7 @@ fn a_block_posts_queued_proving_proved_in_order() {
     let mut tools = fake_tools(dir.path(), BLOCK, "mainnet", 0);
     let mut job = job(dir.path());
     // The selected head, then the proved send's check.
-    let rpc = from_rpc(dir.path(), &mut tools, &mut job, 2);
+    let rpc = from_rpc(dir.path(), &mut tools, &mut job, vec![(200, HEADER); 2]);
     let mock = Mock::start(vec![
         (200, r#"{"proof_id": 5}"#),
         (200, r#"{"proof_id": 5}"#),
@@ -546,7 +551,7 @@ fn an_already_proved_block_is_skipped() {
             };
         } else {
             job.head_hash = Some(HASH);
-            from_rpc(dir.path(), &mut tools, &mut job, 0);
+            from_rpc(dir.path(), &mut tools, &mut job, vec![]);
         }
         let mock = Mock::start(replies);
         let mut client = http(&mock.url);
@@ -1122,6 +1127,27 @@ fn a_retried_proved_post_rechecks_the_canonical_hash() {
     );
 }
 
+/// Fable R2 M3: a failed canonical-hash read before the proved send is
+/// retried, and the proof is posted once the chain confirms its block.
+#[test]
+fn a_failed_canonical_lookup_is_retried_before_dropping_a_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tools = fake_tools(dir.path(), BLOCK, "mainnet", 0);
+    let mut job = job(dir.path());
+    job.head_hash = Some(HASH);
+    let rpc = from_rpc(
+        dir.path(),
+        &mut tools,
+        &mut job,
+        vec![(500, ""), (200, HEADER)],
+    );
+    let mut out = Vec::new();
+    let report = run_block(&job, &tools, &mut DryRun::new(&mut out), &mut Vec::new()).unwrap();
+    assert!(report.is_some());
+    assert!(String::from_utf8(out).unwrap().contains("/proofs/proved"));
+    assert_eq!(rpc.requests().len(), 2);
+}
+
 /// Invariant 4: a proof whose public output names another block, or whose
 /// header names another profile, is not posted.
 #[test]
@@ -1157,7 +1183,7 @@ fn a_proof_is_posted_before_verification_and_retained_on_failure() {
     let dir = tempfile::tempdir().unwrap();
     let mut tools = fake_tools(dir.path(), BLOCK, "mainnet", 1);
     let mut job = job(dir.path());
-    let _rpc = from_rpc(dir.path(), &mut tools, &mut job, 2);
+    let _rpc = from_rpc(dir.path(), &mut tools, &mut job, vec![(200, HEADER); 2]);
     let verify_log = job.work_dir.join(format!("verify_{BLOCK}.log"));
     let mock = Mock::start_observing(
         vec![(200, "{}"), (200, "{}"), (200, r#"{"proof_id": 42}"#)],

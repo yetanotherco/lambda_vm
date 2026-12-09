@@ -12,7 +12,7 @@ use crate::parse::{BlockHash, block_hash};
 pub fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .redirects(0)
-        .timeout(Duration::from_secs(5))
+        .timeout(RPC_TIMEOUT)
         .build()
 }
 
@@ -26,8 +26,29 @@ pub fn header(agent: &ureq::Agent, url: &str, number: u64) -> Option<Value> {
     (quantity(&header["number"])? == number).then_some(header)
 }
 
+/// How long a canonical-hash lookup keeps trying: one failed call never
+/// decides, only a hash the node returns does.
+const CANONICAL_BUDGET: Duration = Duration::from_secs(15);
+const CANONICAL_RETRY: Duration = Duration::from_millis(500);
+const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The canonical hash at `number`, retried for [`CANONICAL_BUDGET`]; `None`
+/// when no attempt got an answer.
 pub fn canonical_hash(url: &str, number: u64) -> Option<BlockHash> {
-    block_hash(header(&agent(), url, number)?["hash"].as_str()?)
+    let deadline = Instant::now() + CANONICAL_BUDGET;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let agent = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout(remaining.min(RPC_TIMEOUT))
+            .build();
+        let hash = header(&agent, url, number).and_then(|header| block_hash(header["hash"].as_str()?));
+        if hash.is_some() || Instant::now() + CANONICAL_RETRY >= deadline {
+            return hash;
+        }
+        eprintln!("Block {number}: canonical hash lookup failed, retrying");
+        thread::sleep(CANONICAL_RETRY);
+    }
 }
 
 pub fn rpc_result(agent: &ureq::Agent, url: &str, method: &str, params: Value) -> Option<Value> {
