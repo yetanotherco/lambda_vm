@@ -10,7 +10,7 @@ update-ethrex-fixture-checksums check-ethrex-fixture-checksums ethrex-real-block
 ethrex-real-block-cache ethrex-real-block-converter-cache print-real-block-fixture \
 ethrex-gp2-real-block-input print-gp2-real-block-input \
 print-real-block-fixture-url \
-test-ethrex-real-block-converter regen-real-block-fixture
+test-ethrex-real-block-converter regen-real-block-fixture test-ethproofs-client
 
 UNAME := $(shell uname)
 
@@ -961,6 +961,7 @@ clippy:
 
 fmt:
 	cargo fmt --all
+	cargo fmt --manifest-path $(ETHPROOFS_CLIENT)
 
 # Run the fmt check, the `clippy` passes and the passes below (used by CI)
 lint:
@@ -993,6 +994,16 @@ lint:
 	# same binary with `diagnostics`, the performance build.
 	cargo clippy -p cli --features cuda -- -D warnings -A clippy::op_ref
 	cargo clippy -p cli --features cuda,diagnostics -- -D warnings -A clippy::op_ref
+	# The EthProofs client is a detached workspace (its own lock file and
+	# target), so no pass above reaches it.
+	cargo fmt --check --manifest-path $(ETHPROOFS_CLIENT)
+	cargo clippy --locked --manifest-path $(ETHPROOFS_CLIENT) --all-targets -- -D warnings
+
+# The EthProofs client against a local mock API and fake tools: no card, no
+# network, about ten seconds once built.
+ETHPROOFS_CLIENT := tooling/ethproofs/Cargo.toml
+test-ethproofs-client:
+	cargo test --locked --manifest-path $(ETHPROOFS_CLIENT)
 
 .PHONY: check-production-binaries
 check-production-binaries:

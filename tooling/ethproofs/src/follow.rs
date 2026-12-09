@@ -340,20 +340,21 @@ mod tests {
     #[test]
     fn the_watchdog_forgets_a_too_high_head() {
         let mut admitted = Vec::new();
-        let mut heads = Heads::new(1, Duration::from_millis(100), |head: Head| {
-            admitted.push(head.number);
-            true
-        });
-        assert!(heads.offer(head(1_000_000, 1)));
-        assert!(heads.offer(head(100, 2)));
-        assert!(!heads.silent());
-        thread::sleep(Duration::from_millis(150));
-        assert!(heads.silent());
-        assert!(heads.offer(head(1_000_000, 1)));
-        assert!(heads.offer(head(101, 3)));
-        assert!(heads.offer(head(101, 4)));
-        assert!(heads.offer(head(100, 5)));
-        drop(heads);
+        {
+            let mut heads = Heads::new(1, Duration::from_millis(100), |head: Head| {
+                admitted.push(head.number);
+                true
+            });
+            assert!(heads.offer(head(1_000_000, 1)));
+            assert!(heads.offer(head(100, 2)));
+            assert!(!heads.silent());
+            thread::sleep(Duration::from_millis(150));
+            assert!(heads.silent());
+            assert!(heads.offer(head(1_000_000, 1)));
+            assert!(heads.offer(head(101, 3)));
+            assert!(heads.offer(head(101, 4)));
+            assert!(heads.offer(head(100, 5)));
+        }
         assert_eq!(admitted, [1_000_000, 101, 101]);
     }
 
