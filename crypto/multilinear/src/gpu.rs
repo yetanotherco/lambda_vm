@@ -1332,6 +1332,25 @@ pub fn settle_card_untrimmed() -> Option<(u64, u64, u64, u64)> {
     settle_card_on(false)
 }
 
+/// PoC (bind chain), measure only: [`settle_card`] with the pool left holding
+/// its pages, and the pages it holds idle counted as free: `(pool used, its
+/// peak, device free + the pool's idle bytes, device total)`, then the seconds
+/// the drain took. A caller that allocates again at once (a range's leaf right
+/// after its base openings) skips the trim and the pages' mapping anew.
+#[cfg(feature = "cuda")]
+pub fn settle_card_keeping_pool() -> Option<((u64, u64, u64, u64), f64)> {
+    let t = std::time::Instant::now();
+    let (used, peak, free, total) = settle_card_on(false)?;
+    let secs = t.elapsed().as_secs_f64();
+    let (held, _) = math_cuda::device::pool_reserved_bytes().ok()?;
+    Some(((used, peak, free.saturating_add(held.saturating_sub(used)), total), secs))
+}
+
+#[cfg(not(feature = "cuda"))]
+pub fn settle_card_keeping_pool() -> Option<((u64, u64, u64, u64), f64)> {
+    None
+}
+
 #[cfg(feature = "cuda")]
 fn settle_card_on(trim: bool) -> Option<(u64, u64, u64, u64)> {
     let be = math_cuda::device::backend().ok()?;

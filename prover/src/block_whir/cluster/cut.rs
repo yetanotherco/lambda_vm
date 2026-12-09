@@ -234,12 +234,15 @@ pub(super) fn count(
     let failed = |e: executor::vm::execution::ExecutorError| {
         CountEnd::Refused(Error::Prover(format!("the cut's count pass: {e}")))
     };
+    let made = Instant::now();
     let mut vm = new_pass(program, input).map_err(failed)?;
+    // PoC (bind chain) read-out: the pass's executor, before its first cycle.
+    let made = made.elapsed().as_secs_f64();
     // Whether the pass runs native code: an image refused (over the
     // translator's caps, or its mapping denied) leaves the interpreter.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     eprintln!(
-        "BLOCK CLUSTER CUT PASS ENGINE: {} native code bytes (0: the interpreter)",
+        "BLOCK CLUSTER CUT PASS ENGINE: {} native code bytes (0: the interpreter) · POC BIND: the pass's executor made in {made:.4}s",
         vm.translated_code_bytes()
     );
     vm.enable_ecall_counts();

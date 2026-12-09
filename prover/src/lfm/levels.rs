@@ -1812,15 +1812,25 @@ fn activate_levels_memory(
 fn range_leaf_card(leaf: usize, card: usize) -> Option<u64> {
     use multilinear::gpu;
 
-    let (_, _, free, total) = gpu::settle_card()?;
+    // PoC (bind chain), measure only: `LAMBDA_VM_POC_BIND_LEAFCARD=1` leaves
+    // the pool its pages (no trim) and counts its idle pages as free.
+    let keep = std::env::var("LAMBDA_VM_POC_BIND_LEAFCARD").as_deref() == Ok("1");
+    let t = std::time::Instant::now();
+    let (_, _, free, total) = if keep {
+        gpu::settle_card_keeping_pool()?.0
+    } else {
+        gpu::settle_card()?
+    };
+    let settled = t.elapsed().as_secs_f64();
     let reserved = gpu::ledger_reserved();
     let gib = |b| b as f64 / (1u64 << 30) as f64;
     eprintln!(
-        "RANGE LEAF {leaf} card {card} entry: free {:.2} GiB · used {:.2} GiB · total {:.2} GiB · ledger {:.2} GiB promised",
+        "RANGE LEAF {leaf} card {card} entry: free {:.2} GiB · used {:.2} GiB · total {:.2} GiB · ledger {:.2} GiB promised · settled in {settled:.4}s ({})",
         gib(free),
         gib(total.saturating_sub(free)),
         gib(total),
         gib(reserved),
+        if keep { "PoC: pool kept, its idle pages counted free" } else { "drained and trimmed" },
     );
     Some(free.saturating_add(reserved).min(total))
 }
