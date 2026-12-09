@@ -1,0 +1,874 @@
+# prover/src/tables/ecrec_w.rs:20–38, 130–182, 185–204; prover/src/tables/ecrec.rs:99–162, 898–1282, 1379–1416
+name = "ECREC_W"
+
+[[variables.input]]
+name = "T"
+type = "DWordWL"
+desc = "Call timestamp, low word first."
+
+[[variables.input]]
+name = "addr_out"
+type = "DWordWL"
+desc = "Guest address of out."
+
+[[variables.input]]
+name = "addr_sig"
+type = "DWordWL"
+desc = "Guest address of sig."
+
+[[variables.input]]
+name = "addr_msg"
+type = "DWordWL"
+desc = "Guest address of msg."
+
+[[variables.input]]
+name = "par"
+type = "Bit"
+desc = "Requested y parity."
+
+[[variables.input]]
+name = "Z0"
+type = "Bit"
+desc = "First scalar is zero."
+
+[[variables.input]]
+name = "DBL"
+type = "Bit"
+desc = "Double for the finishing addition."
+
+[[variables.input]]
+name = "INF"
+type = "Bit"
+desc = "Final sum is infinity."
+
+[[variables.input]]
+name = "NQR"
+type = "Bit"
+desc = "Proved a nonsquare."
+
+[[variables.input]]
+name = "r"
+type = ["Byte", 32]
+desc = "Little-endian decomposition of the big-endian memory integer."
+
+[[variables.input]]
+name = "s"
+type = ["Byte", 32]
+desc = "Little-endian decomposition of the big-endian memory integer."
+
+[[variables.input]]
+name = "z"
+type = ["Byte", 32]
+desc = "Little-endian decomposition of the big-endian memory integer."
+
+[[variables.output]]
+name = "Qx"
+type = ["Byte", 32]
+desc = "Little-endian coordinate bytes."
+
+[[variables.output]]
+name = "Qy"
+type = ["Byte", 32]
+desc = "Little-endian coordinate bytes."
+
+[[variables.output]]
+name = "status"
+type = "Byte"
+desc = "Low byte of the final output word."
+
+[[variables.auxiliary]]
+name = "H"
+type = "Byte"
+desc = "Half the low byte after removing parity."
+
+[[variables.auxiliary]]
+name = "len1"
+type = "Byte"
+desc = "Leading bit index of the first scalar."
+
+[[variables.auxiliary]]
+name = "len2"
+type = "Byte"
+desc = "Leading bit index of the second scalar."
+
+[[variables.auxiliary]]
+name = "w"
+type = ["Byte", 32]
+desc = "Recovery witness, least significant byte first."
+
+[[variables.auxiliary]]
+name = "qw"
+type = ["Byte", 32]
+desc = "Recovery witness, least significant byte first."
+
+[[variables.auxiliary]]
+name = "qz"
+type = ["Byte", 32]
+desc = "Recovery witness, least significant byte first."
+
+[[variables.auxiliary]]
+name = "qu"
+type = ["Byte", 32]
+desc = "Recovery witness, least significant byte first."
+
+[[variables.auxiliary]]
+name = "yr"
+type = ["Byte", 32]
+desc = "Recovery witness, least significant byte first."
+
+[[variables.auxiliary]]
+name = "x2"
+type = ["Byte", 32]
+desc = "Recovery witness, least significant byte first."
+
+[[variables.auxiliary]]
+name = "q0"
+type = ["Byte", 32]
+desc = "Recovery witness, least significant byte first."
+
+[[variables.auxiliary]]
+name = "q1"
+type = ["Byte", 33]
+desc = "Quotient of the second curve identity."
+
+[[variables.auxiliary]]
+name = "u1"
+type = ["Bit", 256]
+desc = "Scalar bits, least significant first."
+
+[[variables.auxiliary]]
+name = "u2"
+type = ["Bit", 256]
+desc = "Scalar bits, least significant first."
+
+[[variables.auxiliary]]
+name = "cw"
+type = ["BaseField", 64]
+desc = "Signed byte-position carries. The terminal carry must vanish when the relation is enabled."
+
+[[variables.auxiliary]]
+name = "cz"
+type = ["BaseField", 64]
+desc = "Signed byte-position carries. The terminal carry must vanish when the relation is enabled."
+
+[[variables.auxiliary]]
+name = "cu"
+type = ["BaseField", 64]
+desc = "Signed byte-position carries. The terminal carry must vanish when the relation is enabled."
+
+[[variables.auxiliary]]
+name = "c0"
+type = ["BaseField", 64]
+desc = "Signed byte-position carries. The terminal carry must vanish when the relation is enabled."
+
+[[variables.auxiliary]]
+name = "c1"
+type = ["BaseField", 64]
+desc = "Signed byte-position carries. The terminal carry must vanish when the relation is enabled."
+
+[[variables.auxiliary]]
+name = "Ax"
+type = ["Byte", 32]
+desc = "Little-endian coordinate bytes."
+
+[[variables.auxiliary]]
+name = "Ay"
+type = ["Byte", 32]
+desc = "Little-endian coordinate bytes."
+
+[[variables.auxiliary]]
+name = "Bx"
+type = ["Byte", 32]
+desc = "Little-endian coordinate bytes."
+
+[[variables.auxiliary]]
+name = "By"
+type = ["Byte", 32]
+desc = "Little-endian coordinate bytes."
+
+[[variables.auxiliary]]
+name = "dinv"
+type = ["BaseField", 8]
+desc = "Inverse witnesses on coordinate-word differences."
+
+[[variables.auxiliary]]
+name = "diff"
+type = ["Half", 144]
+desc = "Nine 16-halfword subtraction witnesses."
+
+[[variables.multiplicity]]
+name = "MU"
+type = "Bit"
+desc = "Active row."
+
+[[variables.multiplicity]]
+name = "OK"
+type = "Bit"
+desc = "Computed scalars and ladder results."
+
+[[variables.virtual]]
+name = "curve"
+type = "BaseField"
+desc = "Gate for the two curve identities."
+[variables.virtual.def]
+poly = ["+", "OK", "NQR"]
+
+[[variables.virtual]]
+name = "firstchain"
+type = "Bit"
+desc = "The generator ladder runs."
+[variables.virtual.def]
+poly = ["-", "OK", "Z0"]
+
+[[variables.virtual]]
+name = "finish"
+type = "Bit"
+desc = "The finishing step runs."
+[variables.virtual.def]
+poly = ["-", "firstchain", "INF"]
+
+[[variables.virtual]]
+name = "rbe"
+type = ["Byte", 32]
+desc = "Bytes in memory order."
+[variables.virtual.def]
+poly = ["idx", "r", ["-", 31, "i"]]
+idx = "i"
+iter = [0, 31]
+
+[[variables.virtual]]
+name = "sbe"
+type = ["Byte", 32]
+desc = "Bytes in memory order."
+[variables.virtual.def]
+poly = ["idx", "s", ["-", 31, "i"]]
+idx = "i"
+iter = [0, 31]
+
+[[variables.virtual]]
+name = "zbe"
+type = ["Byte", 32]
+desc = "Bytes in memory order."
+[variables.virtual.def]
+poly = ["idx", "z", ["-", 31, "i"]]
+idx = "i"
+iter = [0, 31]
+
+[[variables.virtual]]
+name = "Qxbe"
+type = ["Byte", 32]
+desc = "Bytes in memory order."
+[variables.virtual.def]
+poly = ["idx", "Qx", ["-", 31, "i"]]
+idx = "i"
+iter = [0, 31]
+
+[[variables.virtual]]
+name = "Qybe"
+type = ["Byte", 32]
+desc = "Bytes in memory order."
+[variables.virtual.def]
+poly = ["idx", "Qy", ["-", 31, "i"]]
+idx = "i"
+iter = [0, 31]
+
+[[variables.virtual]]
+name = "Gx"
+type = ["Byte", 32]
+desc = "Fixed secp256k1 generator coordinate."
+[variables.virtual.def]
+poly = ["arr",
+  152,
+  23,
+  248,
+  22,
+  91,
+  129,
+  242,
+  89,
+  217,
+  40,
+  206,
+  45,
+  219,
+  252,
+  155,
+  2,
+  7,
+  11,
+  135,
+  206,
+  149,
+  98,
+  160,
+  85,
+  172,
+  187,
+  220,
+  249,
+  126,
+  102,
+  190,
+  121
+]
+
+[[variables.virtual]]
+name = "Gy"
+type = ["Byte", 32]
+desc = "Fixed secp256k1 generator coordinate."
+[variables.virtual.def]
+poly = ["arr",
+  184,
+  212,
+  16,
+  251,
+  143,
+  208,
+  71,
+  156,
+  25,
+  84,
+  133,
+  166,
+  72,
+  180,
+  23,
+  253,
+  168,
+  8,
+  17,
+  14,
+  252,
+  251,
+  164,
+  93,
+  101,
+  196,
+  163,
+  38,
+  119,
+  218,
+  58,
+  72
+]
+
+# prover/src/tables/ecrec.rs:1379
+[[constraint_groups]]
+name = "flags"
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["par"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["MU"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["OK"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["Z0"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["INF"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["NQR"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = [["idx", "u1", "i"]]
+iter = ["i", 0, 255]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = [["idx", "u2", "i"]]
+iter = ["i", 0, 255]
+
+# prover/src/tables/ecrec_w.rs:197
+[[constraint_groups]]
+name = "status"
+
+[[constraints.status]]
+kind = "arith"
+constraint = "Bind the output status."
+poly = ["-", "status", ["+", ["-", "MU", "OK"], "NQR", ["*", 2, "INF"]]]
+
+# prover/src/tables/ecrec.rs:942
+[[constraint_groups]]
+name = "call"
+
+[[constraints.call]]
+kind = "interaction"
+tag = "ECALL"
+input = ["T", ["arr", 4294967284, 4294967295]]
+multiplicity = ["-", "MU"]
+
+# prover/src/tables/ecrec.rs:954
+[[constraint_groups]]
+name = "registers"
+
+[[constraints.registers]]
+kind = "interaction"
+tag = "MEMW"
+input = [
+  1,
+  ["arr", 22, 0],
+  ["arr", ["idx", "addr_sig", 0], ["idx", "addr_sig", 1], 0, 0, 0, 0, 0, 0],
+  ["arr", ["idx", "T", 0], ["idx", "T", 1]],
+  1,
+  0,
+  0
+]
+output = ["arr", ["idx", "addr_sig", 0], ["idx", "addr_sig", 1], 0, 0, 0, 0, 0, 0]
+multiplicity = "MU"
+
+[[constraints.registers]]
+kind = "interaction"
+tag = "MEMW"
+input = [
+  1,
+  ["arr", 24, 0],
+  ["arr", ["idx", "addr_msg", 0], ["idx", "addr_msg", 1], 0, 0, 0, 0, 0, 0],
+  ["arr", ["+", 1, ["idx", "T", 0]], ["idx", "T", 1]],
+  1,
+  0,
+  0
+]
+output = ["arr", ["idx", "addr_msg", 0], ["idx", "addr_msg", 1], 0, 0, 0, 0, 0, 0]
+multiplicity = "MU"
+
+[[constraints.registers]]
+kind = "interaction"
+tag = "MEMW"
+input = [
+  1,
+  ["arr", 26, 0],
+  ["arr", "par", 0, 0, 0, 0, 0, 0, 0],
+  ["arr", ["+", 1, ["idx", "T", 0]], ["idx", "T", 1]],
+  1,
+  0,
+  0
+]
+output = ["arr", "par", 0, 0, 0, 0, 0, 0, 0]
+multiplicity = "MU"
+
+[[constraints.registers]]
+kind = "interaction"
+tag = "MEMW"
+input = [
+  1,
+  ["arr", 20, 0],
+  ["arr", ["idx", "addr_out", 0], ["idx", "addr_out", 1], 0, 0, 0, 0, 0, 0],
+  ["arr", ["+", 2, ["idx", "T", 0]], ["idx", "T", 1]],
+  1,
+  0,
+  0
+]
+output = ["arr", ["idx", "addr_out", 0], ["idx", "addr_out", 1], 0, 0, 0, 0, 0, 0]
+multiplicity = "MU"
+
+# prover/src/tables/ecrec.rs:972; prover/src/tables/ecrec_w.rs:130
+[[constraint_groups]]
+name = "memory"
+
+[[constraints.memory]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [
+  0,
+  ["arr", ["+", ["idx", "addr_sig", 0], ["*", 8, "i"]], ["idx", "addr_sig", 1]],
+  ["idx", "T", 0],
+  ["arr",
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "rbe", ["+", ["*", 8, "i"], "k"]]]],
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "rbe", ["+", ["+", 4, ["*", 8, "i"]], "k"]]]]
+  ],
+  ["arr",
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "rbe", ["+", ["*", 8, "i"], "k"]]]],
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "rbe", ["+", ["+", 4, ["*", 8, "i"]], "k"]]]]
+  ]
+]
+multiplicity = "MU"
+iter = ["i", 0, 3]
+
+[[constraints.memory]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [
+  0,
+  ["arr", ["+", ["idx", "addr_sig", 0], ["+", 32, ["*", 8, "i"]]], ["idx", "addr_sig", 1]],
+  ["idx", "T", 0],
+  ["arr",
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "sbe", ["+", ["*", 8, "i"], "k"]]]],
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "sbe", ["+", ["+", 4, ["*", 8, "i"]], "k"]]]]
+  ],
+  ["arr",
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "sbe", ["+", ["*", 8, "i"], "k"]]]],
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "sbe", ["+", ["+", 4, ["*", 8, "i"]], "k"]]]]
+  ]
+]
+multiplicity = "MU"
+iter = ["i", 0, 3]
+
+[[constraints.memory]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [
+  0,
+  ["arr", ["+", ["idx", "addr_msg", 0], ["*", 8, "i"]], ["idx", "addr_msg", 1]],
+  ["+", 1, ["idx", "T", 0]],
+  ["arr",
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "zbe", ["+", ["*", 8, "i"], "k"]]]],
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "zbe", ["+", ["+", 4, ["*", 8, "i"]], "k"]]]]
+  ],
+  ["arr",
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "zbe", ["+", ["*", 8, "i"], "k"]]]],
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "zbe", ["+", ["+", 4, ["*", 8, "i"]], "k"]]]]
+  ]
+]
+multiplicity = "MU"
+iter = ["i", 0, 3]
+
+[[constraints.memory]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [
+  1,
+  ["arr", ["+", ["idx", "addr_out", 0], ["*", 8, "i"]], ["idx", "addr_out", 1]],
+  ["+", 2, ["idx", "T", 0]],
+  ["arr",
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "Qxbe", ["+", ["*", 8, "i"], "k"]]]],
+    ["sum",
+      ["=", "k", 0],
+      3,
+      ["*", ["^", 256, "k"], ["idx", "Qxbe", ["+", ["+", 4, ["*", 8, "i"]], "k"]]]
+    ]
+  ]
+]
+multiplicity = "MU"
+iter = ["i", 0, 3]
+
+[[constraints.memory]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [
+  1,
+  ["arr", ["+", ["idx", "addr_out", 0], ["+", 32, ["*", 8, "i"]]], ["idx", "addr_out", 1]],
+  ["+", 2, ["idx", "T", 0]],
+  ["arr",
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "Qybe", ["+", ["*", 8, "i"], "k"]]]],
+    ["sum",
+      ["=", "k", 0],
+      3,
+      ["*", ["^", 256, "k"], ["idx", "Qybe", ["+", ["+", 4, ["*", 8, "i"]], "k"]]]
+    ]
+  ]
+]
+multiplicity = "MU"
+iter = ["i", 0, 3]
+
+[[constraints.memory]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [
+  1,
+  ["arr", ["+", 64, ["idx", "addr_out", 0]], ["idx", "addr_out", 1]],
+  ["+", 2, ["idx", "T", 0]],
+  ["arr", "status", 0]
+]
+multiplicity = "MU"
+
+# prover/src/tables/ecrec.rs:1060; prover/src/tables/ecrec_w.rs:175
+[[constraint_groups]]
+name = "range"
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "r", ["*", 2, "i"]], ["idx", "r", ["+", 1, ["*", 2, "i"]]]]
+multiplicity = "MU"
+iter = ["i", 0, 15]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "s", ["*", 2, "i"]], ["idx", "s", ["+", 1, ["*", 2, "i"]]]]
+multiplicity = "MU"
+iter = ["i", 0, 15]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "z", ["*", 2, "i"]], ["idx", "z", ["+", 1, ["*", 2, "i"]]]]
+multiplicity = "MU"
+iter = ["i", 0, 15]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "Qx", ["*", 2, "i"]], ["idx", "Qx", ["+", 1, ["*", 2, "i"]]]]
+multiplicity = "MU"
+iter = ["i", 0, 15]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "Qy", ["*", 2, "i"]], ["idx", "Qy", ["+", 1, ["*", 2, "i"]]]]
+multiplicity = "MU"
+iter = ["i", 0, 15]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "w", "i"], 0]
+multiplicity = "OK"
+iter = ["i", 0, 31]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "qw", "i"], 0]
+multiplicity = "OK"
+iter = ["i", 0, 31]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "qz", "i"], 0]
+multiplicity = "OK"
+iter = ["i", 0, 31]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "qu", "i"], 0]
+multiplicity = "OK"
+iter = ["i", 0, 31]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "yr", "i"], 0]
+multiplicity = "curve"
+iter = ["i", 0, 31]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "x2", "i"], 0]
+multiplicity = "curve"
+iter = ["i", 0, 31]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "q0", "i"], 0]
+multiplicity = "curve"
+iter = ["i", 0, 31]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "q1", "i"], 0]
+multiplicity = "curve"
+iter = ["i", 0, 32]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = ["H", 0]
+multiplicity = "OK"
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["+", 16384, ["idx", "cw", "i"]]]
+multiplicity = "OK"
+iter = ["i", 0, 62]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["+", 16384, ["idx", "cz", "i"]]]
+multiplicity = "OK"
+iter = ["i", 0, 62]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["+", 16384, ["idx", "cu", "i"]]]
+multiplicity = "OK"
+iter = ["i", 0, 62]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["+", 8160, ["idx", "c0", "i"]]]
+multiplicity = "curve"
+iter = ["i", 0, 62]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["+", 16319, ["idx", "c1", "i"]]]
+multiplicity = "curve"
+iter = ["i", 0, 62]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "diff", "i"]]
+multiplicity = "OK"
+iter = ["i", 0, 143]
+
+# prover/src/tables/ecrec.rs:1117
+[[constraint_groups]]
+name = "nonzero"
+
+[[constraints.nonzero]]
+kind = "interaction"
+tag = "ZERO"
+input = [["sum", ["=", "k", 0], 31, ["idx", "r", "k"]]]
+output = 0
+multiplicity = "OK"
+
+[[constraints.nonzero]]
+kind = "interaction"
+tag = "ZERO"
+input = [["sum", ["=", "k", 0], 31, ["idx", "s", "k"]]]
+output = 0
+multiplicity = "OK"
+
+[[constraints.nonzero]]
+kind = "interaction"
+tag = "ZERO"
+input = [["sum", ["=", "k", 0], 255, ["*", ["^", 2, ["mod", "k", 8]], ["idx", "u1", "k"]]]]
+output = "Z0"
+multiplicity = "OK"
+
+[[constraints.nonzero]]
+kind = "interaction"
+tag = "ZERO"
+input = [["sum", ["=", "k", 0], 255, ["*", ["^", 2, ["mod", "k", 8]], ["idx", "u2", "k"]]]]
+output = 0
+multiplicity = "OK"
+
+# prover/src/tables/ecrec.rs:1147
+[[constraint_groups]]
+name = "bits"
+
+[[constraints.bits]]
+kind = "interaction"
+tag = "BIT"
+input = [["arr", ["idx", "T", 0], ["idx", "T", 1]], "i"]
+multiplicity = ["-", ["idx", "u1", "i"]]
+iter = ["i", 0, 255]
+
+[[constraints.bits]]
+kind = "interaction"
+tag = "BIT"
+input = [["arr", ["idx", "T", 0], ["idx", "T", 1]], "len1"]
+multiplicity = "firstchain"
+
+[[constraints.bits]]
+kind = "interaction"
+tag = "BIT"
+input = [["arr", ["+", 1, ["idx", "T", 0]], ["idx", "T", 1]], "i"]
+multiplicity = ["-", ["idx", "u2", "i"]]
+iter = ["i", 0, 255]
+
+[[constraints.bits]]
+kind = "interaction"
+tag = "BIT"
+input = [["arr", ["+", 1, ["idx", "T", 0]], ["idx", "T", 1]], "len2"]
+multiplicity = "OK"
+
+# prover/src/tables/ecrec.rs:1154
+[[constraint_groups]]
+name = "chain"
+
+[[constraints.chain]]
+kind = "interaction"
+tag = "ECDAS"
+input = [0, ["arr", ["idx", "T", 0], ["idx", "T", 1]], "Gx", "Gy", "Gx", "Gy", ["-", "len1", 1], 0]
+multiplicity = "firstchain"
+
+[[constraints.chain]]
+kind = "interaction"
+tag = "ECDAS"
+input = [0, ["arr", ["idx", "T", 0], ["idx", "T", 1]], "Ax", "Ay", "Gx", "Gy", -1, 0]
+multiplicity = ["-", "firstchain"]
+
+[[constraints.chain]]
+kind = "interaction"
+tag = "ECDAS"
+input = [0, ["arr", ["+", 1, ["idx", "T", 0]], ["idx", "T", 1]], "r", "yr", "r", "yr", ["-", "len2", 1], 0]
+multiplicity = "OK"
+
+[[constraints.chain]]
+kind = "interaction"
+tag = "ECDAS"
+input = [0, ["arr", ["+", 1, ["idx", "T", 0]], ["idx", "T", 1]], "Bx", "By", "r", "yr", -1, 0]
+multiplicity = ["-", "OK"]
+
+[[constraints.chain]]
+kind = "interaction"
+tag = "ECDAS"
+input = [0, ["arr", ["+", 2, ["idx", "T", 0]], ["idx", "T", 1]], "Ax", "Ay", "Bx", "By", 0, ["-", 1, "DBL"]]
+multiplicity = "finish"
+
+[[constraints.chain]]
+kind = "interaction"
+tag = "ECDAS"
+input = [0, ["arr", ["+", 2, ["idx", "T", 0]], ["idx", "T", 1]], "Qx", "Qy", "Bx", "By", -1, 0]
+multiplicity = ["-", "finish"]
+
+# prover/src/tables/ecrec.rs:1379–1402, 1574–1647, 1720–1740
+[[constraint_groups]]
+name = "cases"
+
+[[constraints.cases]]
+kind = "arith"
+constraint = "Only an active row can compute the key."
+poly = ["*", "OK", ["-", 1, "MU"]]
+
+[[constraints.cases]]
+kind = "arith"
+constraint = "A row outside recovery supplies no scalar bit multiplicities."
+poly = ["*", ["-", 1, "OK"],
+  ["sum", ["=", "i", 0], 255, ["+", ["idx", "u1", "i"], ["idx", "u2", "i"]]]
+]
+
+[[constraints.cases]]
+kind = "arith"
+constraint = "The zero first scalar case requires recovery."
+poly = ["*", "Z0", ["-", 1, "OK"]]
+
+[[constraints.cases]]
+kind = "arith"
+constraint = "Infinity requires recovery and a nonzero first scalar."
+poly = ["*", "INF", ["+", ["-", 1, "OK"], "Z0"]]
+
+[[constraints.cases]]
+kind = "arith"
+constraint = "The nonsquare case requires an active row outside recovery."
+poly = ["*", "NQR", ["+", ["-", 1, "MU"], "OK"]]
+
+[[constraints.cases]]
+kind = "template"
+tag = "IS_BIT"
+input = [["idx", "q1", 32]]
+cond = "curve"

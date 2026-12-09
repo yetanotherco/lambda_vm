@@ -1,0 +1,273 @@
+name = "MEM_STORE2W"
+
+# prover/src/tables/mem_store2w.rs:28
+# prover/src/tables/mem_store2w.rs:275
+# prover/src/tables/mem_store2w.rs:347
+# prover/src/tables/word_cpu.rs:92, :131, :162, :248, :265, :280
+# prover/src/tables/word_memory.rs:140, :197, :210
+
+[[variables.input]]
+name = "address"
+type = "DWordWL"
+desc = "Byte address, low word first."
+
+[[variables.input]]
+name = "T"
+type = "BaseField"
+desc = "Access timestamp."
+
+[[variables.auxiliary]]
+name = "off"
+type = ["Bit", 8]
+desc = "One-hot byte offset in the first aligned word."
+
+[[variables.auxiliary]]
+name = "w2"
+type = "Bit"
+desc = "Selects width 2 bytes."
+
+[[variables.auxiliary]]
+name = "w4"
+type = "Bit"
+desc = "Selects width 4 bytes."
+
+[[variables.auxiliary]]
+name = "w8"
+type = "Bit"
+desc = "Selects width 8 bytes."
+
+[[variables.auxiliary]]
+name = "bytes"
+type = ["Byte", 16]
+desc = "Bytes of the consumed word or words, in address order."
+
+[[variables.input]]
+name = "value"
+type = ["Byte", 8]
+desc = "Low source register bytes in address order."
+
+[[variables.output]]
+name = "after"
+type = ["Word", 4]
+desc = "Updated 32-bit halves in address order."
+
+[[variables.auxiliary]]
+name = "step"
+type = "WordHL"
+desc = "Low and high halfwords of the timestamp difference less one."
+
+[[variables.auxiliary]]
+name = "step2"
+type = "WordHL"
+desc = "Low and high halfwords of the timestamp difference less one."
+
+[[variables.multiplicity]]
+name = "μ"
+type = "Bit"
+desc = "One on an access row."
+
+[[variables.auxiliary]]
+name = "carry"
+type = "Bit"
+desc = "Carry into the high address word of the second key."
+
+[[variables.virtual]]
+name = "offset"
+type = "Byte"
+desc = "Offset selected by the row."
+def = ["sum", ["=", "k", 1], 7, ["*", "k", ["idx", "off", "k"]]]
+
+[[variables.virtual]]
+name = "key"
+type = "DWordWL"
+desc = "Aligned first word."
+def = ["arr", ["-", ["idx", "address", 0], "offset"], ["idx", "address", 1]]
+
+[[variables.virtual]]
+name = "key2"
+type = "DWordWL"
+desc = "Aligned second word."
+def = ["arr", ["-", ["+", ["idx", "key", 0], 8], ["*", 4294967296, "carry"]], ["+", ["idx", "key", 1], "carry"]]
+
+[[variables.virtual]]
+name = "take"
+type = ["Bit", 8]
+desc = "Width gate for each source byte. Entries equal to one are unconditional."
+def = ["arr", 1, 1, ["+", "w4", "w8"], ["+", "w4", "w8"], "w8", "w8", "w8", "w8"]
+
+[[variables.virtual]]
+name = "old0"
+type = "DWordWL"
+desc = "Consumed word from its eight checked bytes."
+def = ["arr", ["sum", ["=", "b", 0], 3, ["*", ["^", 256, "b"], ["idx", "bytes", "b"]]], ["sum", ["=", "b", 0], 3, ["*", ["^", 256, "b"], ["idx", "bytes", ["+", 4, "b"]]]]]
+
+[[variables.virtual]]
+name = "prev_step"
+type = "BaseField"
+desc = "Timestamp carried by the old word."
+def = ["-", "T", 1, ["idx", "step", 0], ["*", 65536, ["idx", "step", 1]]]
+
+[[variables.virtual]]
+name = "old1"
+type = "DWordWL"
+desc = "Consumed word from its eight checked bytes."
+def = ["arr", ["sum", ["=", "b", 0], 3, ["*", ["^", 256, "b"], ["idx", "bytes", ["+", 8, "b"]]]], ["sum", ["=", "b", 0], 3, ["*", ["^", 256, "b"], ["idx", "bytes", ["+", 12, "b"]]]]]
+
+[[variables.virtual]]
+name = "prev_step2"
+type = "BaseField"
+desc = "Timestamp carried by the old word."
+def = ["-", "T", 1, ["idx", "step2", 0], ["*", 65536, ["idx", "step2", 1]]]
+
+[[variables.virtual]]
+name = "updated"
+type = ["Byte", 16]
+desc = "Original byte plus the selected source byte minus the overwritten byte."
+def = {idx = "i", polys = [
+  {iter = [0, 7], poly = ["+", ["idx", "bytes", "i"], ["sum", ["=", "j", 0], "i", ["*", ["idx", "take", "j"], ["idx", "off", ["-", "i", "j"]], ["-", ["idx", "value", "j"], ["idx", "bytes", "i"]]]]]},
+  {iter = [8, 15], poly = ["+", ["idx", "bytes", "i"], ["sum", ["=", "j", ["-", "i", 7]], 7, ["*", ["idx", "take", "j"], ["idx", "off", ["-", "i", "j"]], ["-", ["idx", "value", "j"], ["idx", "bytes", "i"]]]]]},
+]}
+
+[[variables.virtual]]
+name = "source"
+type = "DWordWL"
+desc = "Source register packed into two words."
+def = ["arr", ["sum", ["=", "b", 0], 3, ["*", ["^", 256, "b"], ["idx", "value", "b"]]], ["sum", ["=", "b", 0], 3, ["*", ["^", 256, "b"], ["idx", "value", ["+", 4, "b"]]]]]
+
+[[variables.virtual]]
+name = "flags"
+type = "Byte"
+desc = "Packed memory dispatch flags."
+def = ["+", 1, ["*", 4, "w2"], ["*", 8, "w4"], ["*", 16, "w8"]]
+
+[[constraint_groups]]
+name = "equations"
+
+[[constraints.equations]]
+kind = "template"
+tag = "IS_BIT"
+input = ["carry"]
+
+[[constraints.equations]]
+kind = "arith"
+constraint = "`carry is allowed only at low key 2^32 − 8`"
+poly = ["*", "carry", ["-", ["idx", "key", 0], 4294967288]]
+
+[[constraints.equations]]
+kind = "template"
+tag = "IS_BIT"
+input = [["idx", "off", "i"]]
+iter = ["i", 0, 7]
+
+[[constraints.equations]]
+kind = "arith"
+constraint = "`sum(off) = μ`"
+poly = ["-", ["sum", ["=", "k", 0], 7, ["idx", "off", "k"]], "μ"]
+
+[[constraints.equations]]
+kind = "template"
+tag = "IS_BIT"
+input = ["μ"]
+
+[[constraints.equations]]
+kind = "template"
+tag = "IS_BIT"
+input = ["w2"]
+
+[[constraints.equations]]
+kind = "template"
+tag = "IS_BIT"
+input = ["w4"]
+
+[[constraints.equations]]
+kind = "template"
+tag = "IS_BIT"
+input = ["w8"]
+
+[[constraints.equations]]
+kind = "arith"
+constraint = "`w2 + w4 + w8 = μ`"
+poly = ["-", ["+", "w2", "w4", "w8"], "μ"]
+
+[[constraints.equations]]
+kind = "arith"
+constraint = "`w2 excludes offsets 0 through 6`"
+poly = ["*", "w2", ["sum", ["=", "k", 0], 6, ["idx", "off", "k"]]]
+
+[[constraints.equations]]
+kind = "arith"
+constraint = "`w4 excludes offsets 0 through 4`"
+poly = ["*", "w4", ["sum", ["=", "k", 0], 4, ["idx", "off", "k"]]]
+
+[[constraints.equations]]
+kind = "arith"
+constraint = "`w8 excludes offsets 0 through 0`"
+poly = ["*", "w8", ["sum", ["=", "k", 0], 0, ["idx", "off", "k"]]]
+
+[[constraints.equations]]
+kind = "arith"
+constraint = "`updated word half is the sum of its four little-endian bytes`"
+poly = ["-", ["idx", "after", "h"], ["sum", ["=", "b", 0], 3, ["*", ["^", 256, "b"], ["idx", "updated", ["+", ["*", 4, "h"], "b"]]]]]
+iter = ["h", 0, 3]
+
+[[constraint_groups]]
+name = "lookups"
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "step", "i"]]
+multiplicity = "μ"
+iter = ["i", 0, 1]
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "MEM_WORD"
+input = ["key", "prev_step", "old0"]
+multiplicity = "μ"
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "MEM_WORD"
+input = ["key", "T", ["arr", ["idx", "after", 0], ["idx", "after", 1]]]
+multiplicity = ["-", "μ"]
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "step2", "i"]]
+multiplicity = "μ"
+iter = ["i", 0, 1]
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "MEM_WORD"
+input = ["key2", "prev_step2", "old1"]
+multiplicity = "μ"
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "MEM_WORD"
+input = ["key2", "T", ["arr", ["idx", "after", 2], ["idx", "after", 3]]]
+multiplicity = ["-", "μ"]
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "bytes", ["*", 2, "i"]], ["idx", "bytes", ["+", ["*", 2, "i"], 1]]]
+multiplicity = "μ"
+iter = ["i", 0, 7]
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "value", ["*", 2, "i"]], ["idx", "value", ["+", ["*", 2, "i"], 1]]]
+multiplicity = "μ"
+iter = ["i", 0, 3]
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "MEMOP"
+input = [["arr", "T", 0], "address", "source", "flags"]
+output = ["arr", 0, 0]
+multiplicity = ["-", "μ"]

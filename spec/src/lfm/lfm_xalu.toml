@@ -1,0 +1,218 @@
+# prover/src/lfm/chips.rs:218–249, 254–322; prover/src/lfm/layout.rs:29–43
+name = "LFM_XALU"
+
+[[variables.input]]
+name = "a_addr"
+type = "BaseField"
+desc = "A address"
+precomputed = true
+
+[[variables.input]]
+name = "b_addr"
+type = "BaseField"
+desc = "B address"
+precomputed = true
+
+[[variables.input]]
+name = "c_addr"
+type = "BaseField"
+desc = "C address"
+precomputed = true
+
+[[variables.input]]
+name = "out_addr"
+type = "BaseField"
+desc = "OUT address"
+precomputed = true
+
+[[variables.input]]
+name = "s_add"
+type = "Bit"
+desc = "add selector"
+precomputed = true
+
+[[variables.input]]
+name = "s_sub"
+type = "Bit"
+desc = "sub selector"
+precomputed = true
+
+[[variables.input]]
+name = "s_mul"
+type = "Bit"
+desc = "mul selector"
+precomputed = true
+
+[[variables.input]]
+name = "s_div"
+type = "Bit"
+desc = "div selector"
+precomputed = true
+
+[[variables.input]]
+name = "s_madd"
+type = "Bit"
+desc = "madd selector"
+precomputed = true
+
+[[variables.input]]
+name = "s_mbase"
+type = "Bit"
+desc = "mbase selector"
+precomputed = true
+
+[[variables.input]]
+name = "mult"
+type = "BaseField"
+desc = "Output read count"
+precomputed = true
+
+[[variables.input]]
+name = "a"
+type = ["BaseField", 3]
+desc = "Arithmetic operand A"
+
+[[variables.input]]
+name = "b"
+type = ["BaseField", 3]
+desc = "Arithmetic operand B"
+
+[[variables.input]]
+name = "c"
+type = ["BaseField", 3]
+desc = "Arithmetic operand C"
+
+[[variables.output]]
+name = "out"
+type = ["BaseField", 3]
+desc = "Arithmetic result"
+
+[[variables.virtual]]
+name = "active"
+type = "Bit"
+desc = "Sum of the opcode selectors"
+def = { poly = ["+", "s_add", "s_sub", "s_mul", "s_div", "s_madd", "s_mbase"] }
+
+[[variables.virtual]]
+name = "prod_ab"
+type = ["BaseField", 3]
+desc = "Product reduced modulo the cubic relation"
+def = { idx = "j", polys = [
+    { iter = [0, 0], poly = [
+        "+",
+        ["*", ["idx", "a", 0], ["idx", "b", 0]],
+        ["*", 2, ["idx", "a", 1], ["idx", "b", 2]],
+        ["*", 2, ["idx", "a", 2], ["idx", "b", 1]],
+    ] },
+    { iter = [1, 1], poly = [
+        "+",
+        ["*", ["idx", "a", 0], ["idx", "b", 1]],
+        ["*", ["idx", "a", 1], ["idx", "b", 0]],
+        ["*", 2, ["idx", "a", 2], ["idx", "b", 2]],
+    ] },
+    { iter = [2, 2], poly = [
+        "+",
+        ["*", ["idx", "a", 0], ["idx", "b", 2]],
+        ["*", ["idx", "a", 1], ["idx", "b", 1]],
+        ["*", ["idx", "a", 2], ["idx", "b", 0]],
+    ] },
+] }
+
+[[variables.virtual]]
+name = "prod_bout"
+type = ["BaseField", 3]
+desc = "Product reduced modulo the cubic relation"
+def = { idx = "j", polys = [
+    { iter = [0, 0], poly = [
+        "+",
+        ["*", ["idx", "b", 0], ["idx", "out", 0]],
+        ["*", 2, ["idx", "b", 1], ["idx", "out", 2]],
+        ["*", 2, ["idx", "b", 2], ["idx", "out", 1]],
+    ] },
+    { iter = [1, 1], poly = [
+        "+",
+        ["*", ["idx", "b", 0], ["idx", "out", 1]],
+        ["*", ["idx", "b", 1], ["idx", "out", 0]],
+        ["*", 2, ["idx", "b", 2], ["idx", "out", 2]],
+    ] },
+    { iter = [2, 2], poly = [
+        "+",
+        ["*", ["idx", "b", 0], ["idx", "out", 2]],
+        ["*", ["idx", "b", 1], ["idx", "out", 1]],
+        ["*", ["idx", "b", 2], ["idx", "out", 0]],
+    ] },
+] }
+
+[[constraint_groups]]
+name = "row"
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = ["a_addr", ["arr", ["idx", "a", 0], ["idx", "a", 1], ["idx", "a", 2], 0]]
+multiplicity = ["-", "active"]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = ["b_addr", ["arr", ["idx", "b", 0], ["idx", "b", 1], ["idx", "b", 2], 0]]
+multiplicity = ["-", "active"]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = ["c_addr", ["arr", ["idx", "c", 0], ["idx", "c", 1], ["idx", "c", 2], 0]]
+multiplicity = ["-", "s_madd"]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = ["out_addr", ["arr", ["idx", "out", 0], ["idx", "out", 1], ["idx", "out", 2], 0]]
+multiplicity = "mult"
+
+[[constraints.row]]
+kind = "arith"
+constraint = "Addition"
+poly = ["*", "s_add", ["-", ["+", ["idx", "a", "j"], ["idx", "b", "j"]], ["idx", "out", "j"]]]
+iter = ["j", 0, 2]
+
+[[constraints.row]]
+kind = "arith"
+constraint = "Subtraction"
+poly = ["*", "s_sub", ["-", ["idx", "a", "j"], ["idx", "b", "j"], ["idx", "out", "j"]]]
+iter = ["j", 0, 2]
+
+[[constraints.row]]
+kind = "arith"
+constraint = "Multiplication"
+poly = ["*", "s_mul", ["-", ["idx", "prod_ab", "j"], ["idx", "out", "j"]]]
+iter = ["j", 0, 2]
+
+[[constraints.row]]
+kind = "arith"
+constraint = "Division as reversed multiplication"
+poly = ["*", "s_div", ["-", ["idx", "prod_bout", "j"], ["idx", "a", "j"]]]
+iter = ["j", 0, 2]
+
+[[constraints.row]]
+kind = "arith"
+constraint = "Multiply and add"
+poly = ["*", "s_madd", ["-", ["+", ["idx", "prod_ab", "j"], ["idx", "c", "j"]], ["idx", "out", "j"]]]
+iter = ["j", 0, 2]
+
+[[constraints.row]]
+kind = "arith"
+constraint = "Multiply each lane by the base scalar"
+poly = ["*", "s_mbase", ["-", ["*", ["idx", "a", "j"], ["idx", "b", 0]], ["idx", "out", "j"]]]
+iter = ["j", 0, 2]
+
+[[constraints.row]]
+kind = "arith"
+constraint = "Zero high scalar lanes"
+poly = ["*", "s_mbase", ["idx", "b", "j"]]
+iter = ["j", 1, 2]
+
+[[constraints.row]]
+kind = "arith"
+constraint = "The selector sum is boolean"
+poly = ["*", "active", ["-", 1, "active"]]

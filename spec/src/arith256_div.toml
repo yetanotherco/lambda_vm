@@ -1,0 +1,351 @@
+# prover/src/tables/arith256_div.rs:63–99, 333–417, 441–511
+name = "ARITH256_DIV"
+
+[[variables.input]]
+name = "T"
+type = "DWordWL"
+desc = "Call timestamp, low word first."
+
+[[variables.input]]
+name = "addr_Nhi"
+type = "DWordWL"
+desc = "Guest address of Nhi."
+
+[[variables.input]]
+name = "addr_Nlo"
+type = "DWordWL"
+desc = "Guest address of Nlo."
+
+[[variables.input]]
+name = "addr_M"
+type = "DWordWL"
+desc = "Guest address of M."
+
+[[variables.input]]
+name = "Nhi"
+type = ["Half", 16]
+desc = "Little-endian limbs of Nhi."
+
+[[variables.input]]
+name = "Nlo"
+type = ["Half", 16]
+desc = "Little-endian limbs of Nlo."
+
+[[variables.input]]
+name = "M"
+type = ["Half", 16]
+desc = "Little-endian limbs of M."
+
+[[variables.output]]
+name = "Q"
+type = ["Half", 16]
+desc = "Little-endian limbs of Q."
+
+[[variables.output]]
+name = "D"
+type = ["Half", 16]
+desc = "Little-endian limbs of D."
+
+[[variables.auxiliary]]
+name = "lo"
+type = ["Half", 31]
+desc = "Low halfwords of the biased carries."
+
+[[variables.auxiliary]]
+name = "hi"
+type = ["Byte", 31]
+desc = "High bytes of the biased carries."
+
+[[variables.auxiliary]]
+name = "diff"
+type = ["Half", 16]
+desc = "Difference witness for the strict remainder bound."
+
+[[variables.multiplicity]]
+name = "MU"
+type = "Bit"
+desc = "One on a real row."
+
+[[variables.virtual]]
+name = "QM"
+type = ["BaseField", 32]
+desc = "Limb coefficients of the product, before carrying."
+[variables.virtual.def]
+polys = [
+  {iters = [["k", 0, 15]], poly = ["sum", ["=", "j", 0], "k", ["*", ["idx", "Q", "j"], ["idx", "M", ["-", "k", "j"]]]]},
+  {iters = [["k", 16, 30]], poly = ["sum", ["=", "j", ["-", "k", 15]], 15, ["*", ["idx", "Q", "j"], ["idx", "M", ["-", "k", "j"]]]]},
+  {iters = [["k", 31]], poly = 0}
+]
+
+[[variables.virtual]]
+name = "coef"
+type = ["BaseField", 32]
+desc = "Coefficient of the selected integer identity."
+[variables.virtual.def]
+polys = [{iters = [["k", 0, 15]], poly = ["-", ["idx", "Nlo", "k"], ["idx", "QM", "k"], ["idx", "D", "k"]]}, {iters = [["k", 16, 31]], poly = ["-", ["idx", "Nhi", ["-", "k", 16]], ["idx", "QM", "k"]]}]
+
+[[variables.virtual]]
+name = "chain"
+type = ["BaseField", 33]
+desc = "Boundary carries are zero. Index one is the carry out of position zero."
+[variables.virtual.def]
+polys = [
+  {iters = [["k", 0]], poly = 0},
+  {iters = [["k", 1, 31]], poly = ["-",
+      ["+", ["idx", "lo", ["-", "k", 1]], ["*", 65536, ["idx", "hi", ["-", "k", 1]]]],
+      ["*", 8388608, "MU"]
+    ]},
+  {iters = [["k", 32]], poly = 0}
+]
+
+[[variables.virtual]]
+name = "delta"
+type = ["BaseField", 8]
+desc = "Word coefficient of modulus plus difference less remainder."
+[variables.virtual.def]
+poly = ["-",
+  ["+",
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "M", ["+", ["*", 2, "i"], "k"]]]],
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "diff", ["+", ["*", 2, "i"], "k"]]]]
+  ],
+  ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "D", ["+", ["*", 2, "i"], "k"]]]]
+]
+idx = "i"
+iter = [0, 7]
+
+[[variables.virtual]]
+name = "borrow"
+type = ["BaseField", 8]
+desc = "Carry out of each word in the strict bound. The factor is the field inverse of 2^32."
+[variables.virtual.def]
+poly = ["sum", ["=", "j", 0], "i", ["*", ["^", -4294967295, ["+", 1, ["-", "i", "j"]]], ["idx", "delta", "j"]]]
+idx = "i"
+iter = [0, 7]
+
+# prover/src/tables/arith256_div.rs:347
+[[constraint_groups]]
+name = "call"
+
+[[constraints.call]]
+kind = "interaction"
+tag = "ECALL"
+input = ["T", ["arr", 4294967281, 4294967295]]
+multiplicity = ["-", "MU"]
+
+# prover/src/tables/arith256_div.rs:441
+[[constraint_groups]]
+name = "flags"
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["MU"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = [["idx", "borrow", "i"]]
+iter = ["i", 0, 6]
+
+# prover/src/tables/arith256_div.rs:381
+[[constraint_groups]]
+name = "range"
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "Nhi", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 15]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "Nlo", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 15]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "M", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 15]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "Q", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 15]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "D", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 15]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "lo", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 30]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "hi", ["*", 2, "i"]], ["idx", "hi", ["+", 1, ["*", 2, "i"]]]]
+multiplicity = "MU"
+iter = ["i", 0, 14]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "hi", 30], 0]
+multiplicity = "MU"
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "diff", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 15]
+
+# prover/src/tables/arith256_div.rs:356
+[[constraint_groups]]
+name = "registers"
+
+[[constraints.registers]]
+kind = "interaction"
+tag = "MEMW"
+input = [
+  1,
+  ["arr", 24, 0],
+  ["arr", ["idx", "addr_M", 0], ["idx", "addr_M", 1], 0, 0, 0, 0, 0, 0],
+  ["arr", ["+", 1, ["idx", "T", 0]], ["idx", "T", 1]],
+  1,
+  0,
+  0
+]
+output = ["arr", ["idx", "addr_M", 0], ["idx", "addr_M", 1], 0, 0, 0, 0, 0, 0]
+multiplicity = "MU"
+
+[[constraints.registers]]
+kind = "interaction"
+tag = "MEMW"
+input = [
+  1,
+  ["arr", 20, 0],
+  ["arr", ["idx", "addr_Nhi", 0], ["idx", "addr_Nhi", 1], 0, 0, 0, 0, 0, 0],
+  ["arr", ["+", 2, ["idx", "T", 0]], ["idx", "T", 1]],
+  1,
+  0,
+  0
+]
+output = ["arr", ["idx", "addr_Nhi", 0], ["idx", "addr_Nhi", 1], 0, 0, 0, 0, 0, 0]
+multiplicity = "MU"
+
+[[constraints.registers]]
+kind = "interaction"
+tag = "MEMW"
+input = [
+  1,
+  ["arr", 22, 0],
+  ["arr", ["idx", "addr_Nlo", 0], ["idx", "addr_Nlo", 1], 0, 0, 0, 0, 0, 0],
+  ["arr", ["+", 2, ["idx", "T", 0]], ["idx", "T", 1]],
+  1,
+  0,
+  0
+]
+output = ["arr", ["idx", "addr_Nlo", 0], ["idx", "addr_Nlo", 1], 0, 0, 0, 0, 0, 0]
+multiplicity = "MU"
+
+# prover/src/tables/arith256_div.rs:361
+[[constraint_groups]]
+name = "memory"
+
+[[constraints.memory]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [
+  0,
+  ["arr", ["+", ["idx", "addr_M", 0], ["*", 8, "i"]], ["idx", "addr_M", 1]],
+  ["+", 1, ["idx", "T", 0]],
+  ["arr",
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "M", ["+", ["*", 4, "i"], "k"]]]],
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "M", ["+", ["+", 2, ["*", 4, "i"]], "k"]]]]
+  ],
+  ["arr",
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "M", ["+", ["*", 4, "i"], "k"]]]],
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "M", ["+", ["+", 2, ["*", 4, "i"]], "k"]]]]
+  ]
+]
+multiplicity = "MU"
+iter = ["i", 0, 3]
+
+[[constraints.memory]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [
+  0,
+  ["arr", ["+", ["idx", "addr_Nhi", 0], ["*", 8, "i"]], ["idx", "addr_Nhi", 1]],
+  ["+", 2, ["idx", "T", 0]],
+  ["arr",
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "Nhi", ["+", ["*", 4, "i"], "k"]]]],
+    ["sum",
+      ["=", "k", 0],
+      1,
+      ["*", ["^", 65536, "k"], ["idx", "Nhi", ["+", ["+", 2, ["*", 4, "i"]], "k"]]]
+    ]
+  ],
+  ["arr",
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "Q", ["+", ["*", 4, "i"], "k"]]]],
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "Q", ["+", ["+", 2, ["*", 4, "i"]], "k"]]]]
+  ]
+]
+multiplicity = "MU"
+iter = ["i", 0, 3]
+
+[[constraints.memory]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [
+  0,
+  ["arr", ["+", ["idx", "addr_Nlo", 0], ["*", 8, "i"]], ["idx", "addr_Nlo", 1]],
+  ["+", 2, ["idx", "T", 0]],
+  ["arr",
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "Nlo", ["+", ["*", 4, "i"], "k"]]]],
+    ["sum",
+      ["=", "k", 0],
+      1,
+      ["*", ["^", 65536, "k"], ["idx", "Nlo", ["+", ["+", 2, ["*", 4, "i"]], "k"]]]
+    ]
+  ],
+  ["arr",
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "D", ["+", ["*", 4, "i"], "k"]]]],
+    ["sum", ["=", "k", 0], 1, ["*", ["^", 65536, "k"], ["idx", "D", ["+", ["+", 2, ["*", 4, "i"]], "k"]]]]
+  ]
+]
+multiplicity = "MU"
+iter = ["i", 0, 3]
+
+# prover/src/tables/arith256_div.rs:461
+[[constraint_groups]]
+name = "identity"
+
+[[constraints.identity]]
+kind = "arith"
+constraint = "Carry from one limb to the next."
+poly = ["-", ["*", 65536, ["idx", "chain", ["+", 1, "k"]]], ["idx", "chain", "k"], ["idx", "coef", "k"]]
+iter = ["k", 0, 31]
+
+# prover/src/tables/arith256_div.rs:495
+[[constraint_groups]]
+name = "bound"
+
+[[constraints.bound]]
+kind = "arith"
+constraint = "The final addition carry equals the active bit."
+poly = ["-", ["idx", "borrow", 7], "MU"]

@@ -1,0 +1,74 @@
+# prover/src/lfm/chips.rs:569–605; prover/src/lfm/layout.rs:85–94
+name = "LEAN_CAP_READ"
+
+[[variables.input]]
+name = "handle"
+type = "BaseField"
+desc = "handle address"
+precomputed = true
+
+[[variables.input]]
+name = "index_addr"
+type = "BaseField"
+desc = "index_addr address"
+precomputed = true
+
+[[variables.input]]
+name = "out_addr"
+type = "BaseField"
+desc = "out_addr address"
+precomputed = true
+
+[[variables.input]]
+name = "mult"
+type = "BaseField"
+desc = "Output read count"
+precomputed = true
+
+[[variables.input]]
+name = "real"
+type = "Bit"
+desc = "One on instruction rows"
+precomputed = true
+
+[[variables.input]]
+name = "tag"
+type = "BaseField"
+desc = "Handle value"
+
+[[variables.input]]
+name = "index"
+type = "BaseField"
+desc = "Requested index"
+
+[[variables.input]]
+name = "out"
+type = ["BaseField", 4]
+desc = "Selected node word"
+
+[[constraint_groups]]
+name = "row"
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = ["handle", ["arr", "tag", 0, 0, 0]]
+multiplicity = ["-", "real"]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = ["index_addr", ["arr", "index", 0, 0, 0]]
+multiplicity = ["-", "real"]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "CapLookup"
+input = ["tag", "index", "out"]
+multiplicity = "real"
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = ["out_addr", "out"]
+multiplicity = "mult"

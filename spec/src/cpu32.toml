@@ -1,5 +1,8 @@
 name = "CPU32"
 
+# Columns, register requests and dispatch: prover/src/tables/cpu32.rs:37, :291, :364.
+# Range and extension lookups: prover/src/tables/cpu32.rs:433, :528. Row equations: prover/src/tables/cpu32.rs:614.
+
 [[variables.input]]
 name = "timestamp"
 type = "DWordWL"
@@ -16,7 +19,7 @@ pad = 0
 name = "half_instruction_length"
 type = "Byte"
 desc = "The length of this instruction"
-pad = 2
+pad = 0
 
 [[variables.auxiliary]]
 name = "rs1"
@@ -30,7 +33,6 @@ type = "Bit"
 desc = "Whether to read from `rs1` or not"
 pad = 0
 
-# Note in case we inline register accesses here: We don't need the upper word
 [[variables.auxiliary]]
 name = "rv1"
 type = "DWordWHH"
@@ -130,13 +132,13 @@ pad = 0
 [[variables.auxiliary]]
 name = "ADD"
 type = "Bit"
-desc = "Whether the full ALU is active"
+desc = "Selects the addition fast path."
 pad = 0
 
 [[variables.auxiliary]]
 name = "SUB"
 type = "Bit"
-desc = "Whether the full ALU is active"
+desc = "Selects the subtraction fast path."
 pad = 0
 
 [[variables.auxiliary]]
@@ -179,7 +181,7 @@ desc = "`IS_WORD[pc[i]]`"
 iter = ["i", 0, 1]
 
 [[assumptions]]
-desc = "`read_register2 = 0` or `imm = 0`, enforced by decoding."
+desc = "Reading rs2 forces each immediate word to zero."
 
 [[constraint_groups]]
 name = "assumptions"
@@ -187,7 +189,8 @@ name = "assumptions"
 [[constraints.assumptions]]
 kind = "arith"
 constraint = "$#`read_register2` = 0 or #`imm[i] = 0`$"
-poly = ["*", "read_register2", ["+", ["idx", "imm", 0], ["idx", "imm", 1]]]
+poly = ["*", "read_register2", ["idx", "imm", "i"]]
+iter = ["i", 0, 1]
 
 [[constraint_groups]]
 name = "decode"
@@ -224,19 +227,9 @@ input = ["write_register"]
 
 [[constraints.range]]
 kind = "template"
-tag = "IS_BYTE"
-input = ["half_instruction_length"]
-
-[[constraints.range]]
-kind = "template"
 tag = "IS_BIT"
 input = ["ALU"]
 
-# Technically constraint by the BYTE_ALU in `ext`, but this is safer/cleaner
-[[constraints.range]]
-kind = "template"
-tag = "IS_BYTE"
-input = ["alu_flags"]
 
 [[constraints.range]]
 kind = "template"
@@ -247,21 +240,6 @@ input = ["ADD"]
 kind = "template"
 tag = "IS_BIT"
 input = ["SUB"]
-
-[[constraints.range]]
-kind = "template"
-tag = "IS_BYTE"
-input = ["rs1"]
-
-[[constraints.range]]
-kind = "template"
-tag = "IS_BYTE"
-input = ["rs2"]
-
-[[constraints.range]]
-kind = "template"
-tag = "IS_BYTE"
-input = ["rd"]
 
 [[constraints.range]]
 kind = "interaction"
@@ -284,6 +262,35 @@ input = [["idx", "res", "i"]]
 multiplicity = "μ"
 iter = ["i", 0, 3]
 
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = ["half_instruction_length", 0]
+multiplicity = "μ"
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = ["alu_flags", 0]
+multiplicity = "μ"
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = ["rs1", 0]
+multiplicity = "μ"
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = ["rs2", 0]
+multiplicity = "μ"
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = ["rd", 0]
+multiplicity = "μ"
 
 [[constraint_groups]]
 name = "alu"
@@ -316,15 +323,39 @@ constraint = "$#`!μ` => #`ALU = 0`$"
 desc = "A padding row sends no ALU lookup"
 poly = ["*", ["not", "μ"], "ALU"]
 
+[[constraints.alu]]
+kind = "arith"
+constraint = "`padding forces read_register1 to zero`"
+poly = ["*", ["-", 1, "μ"], "read_register1"]
+
+[[constraints.alu]]
+kind = "arith"
+constraint = "`padding forces read_register2 to zero`"
+poly = ["*", ["-", 1, "μ"], "read_register2"]
+
+[[constraints.alu]]
+kind = "arith"
+constraint = "`padding forces write_register to zero`"
+poly = ["*", ["-", 1, "μ"], "write_register"]
+
+[[constraints.alu]]
+kind = "arith"
+constraint = "`padding forces signed to zero`"
+poly = ["*", ["-", 1, "μ"], "signed"]
+
+[[constraints.alu]]
+kind = "arith"
+constraint = "`padding forces res_sign to zero`"
+poly = ["*", ["-", 1, "μ"], "res_sign"]
+
 [[constraint_groups]]
 name = "mem"
 prefix = "M"
 
-
 [[constraints.mem]]
 kind = "interaction"
 tag = "MEMW"
-input = [1, ["*", ["cast", 2, "DWordWL"], "rs1"], ["arr", ["idx", ["cast", "rv1", "DWordWL"], 0], ["idx", "rv1", 2], 0, 0, 0, 0, 0, 0], ["+", "timestamp", ["cast", 0, "DWordWL"]], 1, 0, 0]
+input = [1, ["arr", ["*", 2, "rs1"], 0], ["arr", ["idx", ["cast", "rv1", "DWordWL"], 0], ["idx", "rv1", 2], 0, 0, 0, 0, 0, 0], "timestamp", 1, 0, 0]
 output = ["arr", ["idx", ["cast", "rv1", "DWordWL"], 0], ["idx", "rv1", 2], 0, 0, 0, 0, 0, 0]
 multiplicity = "read_register1"
 
@@ -337,7 +368,7 @@ iter = ["i", 0, 2]
 [[constraints.mem]]
 kind = "interaction"
 tag = "MEMW"
-input = [1, ["*", ["cast", 2, "DWordWL"], "rs2"], ["arr", ["idx", ["cast", "rv2", "DWordWL"], 0], ["idx", "rv2", 2], 0, 0, 0, 0, 0, 0], ["+", "timestamp", ["cast", 1, "DWordWL"]], 1, 0, 0]
+input = [1, ["arr", ["*", 2, "rs2"], 0], ["arr", ["idx", ["cast", "rv2", "DWordWL"], 0], ["idx", "rv2", 2], 0, 0, 0, 0, 0, 0], ["arr", ["+", ["idx", "timestamp", 0], 1], ["idx", "timestamp", 1]], 1, 0, 0]
 output = ["arr", ["idx", ["cast", "rv2", "DWordWL"], 0], ["idx", "rv2", 2], 0, 0, 0, 0, 0, 0]
 multiplicity = "read_register2"
 
@@ -350,7 +381,7 @@ iter = ["i", 0, 2]
 [[constraints.mem]]
 kind = "interaction"
 tag = "MEMW"
-input = [1, ["*", ["cast", 2, "DWordWL"], "rd"], ["arr", ["idx", "rvd", 0], ["idx", "rvd", 1], 0, 0, 0, 0, 0, 0], ["+", "timestamp", ["cast", 2, "DWordWL"]], 1, 0, 0]
+input = [1, ["arr", ["*", 2, "rd"], 0], ["arr", ["idx", "rvd", 0], ["idx", "rvd", 1], 0, 0, 0, 0, 0, 0], ["arr", ["+", ["idx", "timestamp", 0], 2], ["idx", "timestamp", 1]], 1, 0, 0]
 multiplicity = "write_register"
 
 [[constraint_groups]]
@@ -406,12 +437,6 @@ constraint = "$#`arg2[1]` = (2^(32) - 1) dot #`rv2_sign` + #`imm[1]`$"
 poly = ["-", ["idx", "arg2", 1], ["*", ["-", ["^", 2, 32], 1], "rv2_sign"], ["idx", "imm", 1]]
 
 [[constraints.ext]]
-kind = "template"
-tag = "SIGN"
-input = [["idx", "res", 1], 1]
-output = "res_sign"
-
-[[constraints.ext]]
 kind = "arith"
 constraint = "$#`rvd[0]` = #`res[:2]`$"
 poly = ["-", ["idx", "rvd", 0], ["idx", ["cast", "res", "DWordWL"], 0]]
@@ -420,3 +445,10 @@ poly = ["-", ["idx", "rvd", 0], ["idx", ["cast", "res", "DWordWL"], 0]]
 kind = "arith"
 constraint = "$#`rvd[1]` = (2^(32) - 1) dot #`res_sign`$"
 poly = ["-", ["idx", "rvd", 1], ["*", ["-", ["^", 2, 32], 1], "res_sign"]]
+
+[[constraints.ext]]
+kind = "interaction"
+tag = "MSB16"
+input = [["idx", "res", 1]]
+multiplicity = "μ"
+output = "res_sign"

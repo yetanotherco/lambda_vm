@@ -1,0 +1,103 @@
+name = "MEMW_W"
+
+# prover/src/tables/memw_w.rs:21, :220, :253
+# prover/src/tables/word_memory.rs:67, :86, :140
+
+[[variables.input]]
+name = "address"
+type = "DWordWL"
+desc = "Byte address, low word first."
+
+[[variables.input]]
+name = "T"
+type = "BaseField"
+desc = "Access timestamp."
+
+[[variables.auxiliary]]
+name = "old"
+type = "DWordWL"
+desc = "Consumed word."
+
+[[variables.auxiliary]]
+name = "new"
+type = "DWordWL"
+desc = "Produced word."
+
+[[variables.auxiliary]]
+name = "step"
+type = "WordHL"
+desc = "Low and high halfwords of the timestamp difference less one."
+
+[[variables.multiplicity]]
+name = "write"
+type = "Bit"
+desc = "Selects the write message."
+
+[[variables.multiplicity]]
+name = "access"
+type = "Bit"
+desc = "Selects the access message."
+
+[[variables.virtual]]
+name = "μ"
+type = "Bit"
+desc = "One when either message is selected."
+def = ["+", "write", "access"]
+
+[[variables.virtual]]
+name = "prev_step"
+type = "BaseField"
+desc = "Timestamp carried by the old word."
+def = ["-", "T", 1, ["idx", "step", 0], ["*", 65536, ["idx", "step", 1]]]
+
+[[constraint_groups]]
+name = "equations"
+
+[[constraints.equations]]
+kind = "template"
+tag = "IS_BIT"
+input = ["write"]
+
+[[constraints.equations]]
+kind = "template"
+tag = "IS_BIT"
+input = ["access"]
+
+[[constraints.equations]]
+kind = "template"
+tag = "IS_BIT"
+input = ["μ"]
+
+[[constraint_groups]]
+name = "lookups"
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "step", "i"]]
+multiplicity = "μ"
+iter = ["i", 0, 1]
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "MEM_WORD"
+input = ["address", "prev_step", "old"]
+multiplicity = "μ"
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "MEM_WORD"
+input = ["address", "T", "new"]
+multiplicity = ["-", "μ"]
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [1, "address", "T", "new"]
+multiplicity = ["-", "write"]
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [0, "address", "T", "old", "new"]
+multiplicity = ["-", "access"]

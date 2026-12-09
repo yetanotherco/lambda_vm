@@ -1,0 +1,312 @@
+# prover/src/tables/jumpdest.rs:75–118, 405–490, 566–620
+name = "JUMPDEST"
+
+[[variables.input]]
+name = "rh"
+type = "Bit"
+desc = "High bit of remaining count less one."
+
+[[variables.input]]
+name = "T"
+type = "Word"
+desc = "Low word of the call timestamp."
+
+[[variables.input]]
+name = "Slo"
+type = "WordHL"
+desc = "Checked low address limbs."
+
+[[variables.input]]
+name = "Shi"
+type = "Word"
+desc = "High address word."
+
+[[variables.input]]
+name = "Dlo"
+type = "WordHL"
+desc = "Checked low address limbs."
+
+[[variables.input]]
+name = "Dhi"
+type = "Word"
+desc = "High address word."
+
+[[variables.input]]
+name = "rl"
+type = "Half"
+desc = "Low limb of remaining count less one."
+
+[[variables.input]]
+name = "v"
+type = ["Bit", 64]
+desc = "One per real byte."
+
+[[variables.input]]
+name = "b"
+type = ["Byte", 64]
+desc = "Code bytes in address order."
+
+[[variables.output]]
+name = "out"
+type = "DWordWL"
+desc = "Bitmap word, little-endian."
+
+[[variables.auxiliary]]
+name = "s"
+type = ["Byte", 65]
+desc = "Pending PUSH bytes at the 65 lane boundaries."
+
+[[variables.auxiliary]]
+name = "h"
+type = ["Bit", 64]
+desc = "Opcode hit bits from the fixed step lookup."
+
+[[variables.multiplicity]]
+name = "A"
+type = "Bit"
+desc = "Active row."
+
+[[variables.multiplicity]]
+name = "F"
+type = "Bit"
+desc = "First row."
+
+[[variables.multiplicity]]
+name = "E"
+type = "Bit"
+desc = "Last row."
+
+[[variables.virtual]]
+name = "S"
+type = "DWordWL"
+desc = "Address of the source."
+[variables.virtual.def]
+poly = ["arr", ["+", ["idx", "Slo", 0], ["*", 65536, ["idx", "Slo", 1]]], "Shi"]
+
+[[variables.virtual]]
+name = "D"
+type = "DWordWL"
+desc = "Address of the bitmap word."
+[variables.virtual.def]
+poly = ["arr", ["+", ["idx", "Dlo", 0], ["*", 65536, ["idx", "Dlo", 1]]], "Dhi"]
+
+[[variables.virtual]]
+name = "R"
+type = "Word"
+desc = "Real bytes remaining less one."
+[variables.virtual.def]
+poly = ["+", "rl", ["*", 65536, "rh"]]
+
+[[variables.virtual]]
+name = "U"
+type = "Byte"
+desc = "Real lanes in this row."
+[variables.virtual.def]
+poly = ["sum", ["=", "k", 0], 63, ["idx", "v", "k"]]
+
+# prover/src/tables/jumpdest.rs:566
+[[constraint_groups]]
+name = "flags"
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["A"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["F"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["E"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["rh"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = [["idx", "v", "i"]]
+iter = ["i", 0, 63]
+
+# prover/src/tables/jumpdest.rs:438
+[[constraint_groups]]
+name = "range"
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "Slo", "i"]]
+multiplicity = "A"
+iter = ["i", 0, 1]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "Dlo", "i"]]
+multiplicity = "A"
+iter = ["i", 0, 1]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = ["rl"]
+multiplicity = "A"
+
+# prover/src/tables/jumpdest.rs:421
+[[constraint_groups]]
+name = "call"
+
+[[constraints.call]]
+kind = "interaction"
+tag = "ECALL"
+input = [["arr", "T", 0], ["arr", 4294967273, 4294967295]]
+multiplicity = ["-", "F"]
+
+# prover/src/tables/jumpdest.rs:381
+[[constraint_groups]]
+name = "registers"
+
+[[constraints.registers]]
+kind = "interaction"
+tag = "MEMW"
+input = [1, ["arr", 20, 0], ["arr", ["idx", "D", 0], ["idx", "D", 1], 0, 0, 0, 0, 0, 0], ["arr", "T", 0], 1, 0, 0]
+output = ["arr", ["idx", "D", 0], ["idx", "D", 1], 0, 0, 0, 0, 0, 0]
+multiplicity = "F"
+
+[[constraints.registers]]
+kind = "interaction"
+tag = "MEMW"
+input = [1, ["arr", 22, 0], ["arr", ["idx", "S", 0], ["idx", "S", 1], 0, 0, 0, 0, 0, 0], ["arr", "T", 0], 1, 0, 0]
+output = ["arr", ["idx", "S", 0], ["idx", "S", 1], 0, 0, 0, 0, 0, 0]
+multiplicity = "F"
+
+[[constraints.registers]]
+kind = "interaction"
+tag = "MEMW"
+input = [1, ["arr", 24, 0], ["arr", ["+", 1, "R"], 0, 0, 0, 0, 0, 0, 0], ["arr", "T", 0], 1, 0, 0]
+output = ["arr", ["+", 1, "R"], 0, 0, 0, 0, 0, 0, 0]
+multiplicity = "F"
+
+# prover/src/tables/jumpdest.rs:468
+[[constraint_groups]]
+name = "chain"
+
+[[constraints.chain]]
+kind = "interaction"
+tag = "JUMPDEST_NEXT"
+input = ["T", "S", "D", "R", ["idx", "s", 0]]
+multiplicity = ["-", "F", "A"]
+
+[[constraints.chain]]
+kind = "interaction"
+tag = "JUMPDEST_NEXT"
+input = ["T",
+  ["arr", ["+", 64, ["idx", "S", 0]], ["idx", "S", 1]],
+  ["arr", ["+", 8, ["idx", "D", 0]], ["idx", "D", 1]],
+  ["-", "R", 64],
+  ["idx", "s", 64]
+]
+multiplicity = ["-", "A", "E"]
+
+# prover/src/tables/jumpdest.rs:478
+[[constraint_groups]]
+name = "step"
+
+[[constraints.step]]
+kind = "interaction"
+tag = "JUMPDEST_STEP"
+input = [["idx", "s", "i"], ["idx", "b", "i"], ["idx", "s", ["+", 1, "i"]], ["idx", "h", "i"]]
+multiplicity = "A"
+iter = ["i", 0, 63]
+
+# prover/src/tables/jumpdest.rs:445
+[[constraint_groups]]
+name = "memory"
+
+[[constraints.memory]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [
+  0,
+  ["arr", ["+", ["idx", "S", 0], ["*", 8, "i"]], ["idx", "S", 1]],
+  "T",
+  ["arr",
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "b", ["+", ["*", 8, "i"], "k"]]]],
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "b", ["+", ["+", 4, ["*", 8, "i"]], "k"]]]]
+  ],
+  ["arr",
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "b", ["+", ["*", 8, "i"], "k"]]]],
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "b", ["+", ["+", 4, ["*", 8, "i"]], "k"]]]]
+  ]
+]
+multiplicity = ["idx", "v", ["*", 8, "i"]]
+iter = ["i", 0, 7]
+
+[[constraints.memory]]
+kind = "interaction"
+tag = "MEM_WORD_MSG"
+input = [1, ["arr", ["idx", "D", 0], ["idx", "D", 1]], ["+", 1, "T"], "out"]
+multiplicity = "A"
+
+# prover/src/tables/jumpdest.rs:566
+[[constraint_groups]]
+name = "rows"
+
+[[constraints.rows]]
+kind = "arith"
+constraint = "An endpoint is active."
+poly = ["*", "F", ["-", 1, "A"]]
+
+[[constraints.rows]]
+kind = "arith"
+constraint = "An endpoint is active."
+poly = ["*", "E", ["-", 1, "A"]]
+
+[[constraints.rows]]
+kind = "arith"
+constraint = "The prefix starts on an active row."
+poly = ["-", ["idx", "v", 0], "A"]
+
+[[constraints.rows]]
+kind = "arith"
+constraint = "The real lanes form a prefix."
+poly = ["*", ["idx", "v", ["+", 1, "i"]], ["-", 1, ["idx", "v", "i"]]]
+iter = ["i", 0, 62]
+
+[[constraints.rows]]
+kind = "arith"
+constraint = "A continuing row uses all lanes."
+poly = ["*", ["-", "A", "E"], ["-", 64, "U"]]
+
+[[constraints.rows]]
+kind = "arith"
+constraint = "The final prefix consumes the remaining count."
+poly = ["*", "E", ["-", ["+", 1, "R"], "U"]]
+
+[[constraints.rows]]
+kind = "arith"
+constraint = "The call starts at an opcode."
+poly = ["*", "F", ["idx", "s", 0]]
+
+[[constraints.rows]]
+kind = "arith"
+constraint = "Pack the hits in the real prefix."
+poly = ["-",
+  ["idx", "out", "i"],
+  ["sum",
+    ["=", "j", 0],
+    31,
+    ["*",
+      ["^", 2, "j"],
+      ["idx", "v", ["+", ["*", 32, "i"], "j"]],
+      ["idx", "h", ["+", ["*", 32, "i"], "j"]]
+    ]
+  ]
+]
+iter = ["i", 0, 1]

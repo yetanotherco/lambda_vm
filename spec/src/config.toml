@@ -134,8 +134,9 @@ desc = """\
 
 [[variables.types]]
 label = "Timestamp"
-subtypes = ["DWordWL"]
-desc = "A preprocessed column holding timestamps as `DWordWL`. Row `i` of the column contains the value $2^2 dot (i + 1)$. Used in the CPU chip (@cpu), see there for more details about the magic number."
+subtypes = ["BaseField"]
+range = [0, 4294967295]
+desc = "The preprocessed CPU clock column. Row `i` holds $4(i+1)$. Bus timestamps include the table base."
 preprocessed = true
 
 [[variables.types]]

@@ -1,0 +1,93 @@
+name = "MEM_STORE8"
+
+# prover/src/tables/mem_store8.rs:22
+# prover/src/tables/mem_store8.rs:198
+# prover/src/tables/mem_store8.rs:241
+# prover/src/tables/word_cpu.rs:92, :131, :162, :248, :265, :280
+# prover/src/tables/word_memory.rs:140, :197, :210
+
+[[variables.input]]
+name = "address"
+type = "DWordWL"
+desc = "Byte address, low word first."
+
+[[variables.input]]
+name = "T"
+type = "BaseField"
+desc = "Access timestamp."
+
+[[variables.auxiliary]]
+name = "old"
+type = "DWordWL"
+desc = "Word consumed."
+
+[[variables.input]]
+name = "limb"
+type = "DWordHL"
+desc = "Four little-endian halfwords from the source register."
+
+[[variables.virtual]]
+name = "word"
+type = "DWordWL"
+desc = "Word written."
+def = ["arr", ["sum", ["=", "b", 0], 1, ["*", ["^", 65536, "b"], ["idx", "limb", "b"]]], ["sum", ["=", "b", 0], 1, ["*", ["^", 65536, "b"], ["idx", "limb", ["+", 2, "b"]]]]]
+
+[[variables.auxiliary]]
+name = "step"
+type = "WordHL"
+desc = "Low and high halfwords of the timestamp difference less one."
+
+[[variables.multiplicity]]
+name = "μ"
+type = "Bit"
+desc = "One on an access row."
+
+[[variables.virtual]]
+name = "prev_step"
+type = "BaseField"
+desc = "Timestamp carried by the old word."
+def = ["-", "T", 1, ["idx", "step", 0], ["*", 65536, ["idx", "step", 1]]]
+
+[[constraint_groups]]
+name = "lookups"
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "limb", "i"]]
+multiplicity = "μ"
+iter = ["i", 0, 3]
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "step", "i"]]
+multiplicity = "μ"
+iter = ["i", 0, 1]
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "MEM_WORD"
+input = ["address", "prev_step", "old"]
+multiplicity = "μ"
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "MEM_WORD"
+input = ["address", "T", "word"]
+multiplicity = ["-", "μ"]
+
+[[constraints.lookups]]
+kind = "interaction"
+tag = "MEMOP"
+input = [["arr", "T", 0], "address", "word", 17]
+output = ["arr", 0, 0]
+multiplicity = ["-", "μ"]
+
+[[constraint_groups]]
+name = "equations"
+
+[[constraints.equations]]
+kind = "template"
+tag = "IS_BIT"
+input = ["μ"]

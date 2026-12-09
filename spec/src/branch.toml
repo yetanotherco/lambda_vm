@@ -1,5 +1,7 @@
 name = "BRANCH"
 
+# Layout and counts: prover/src/tables/branch.rs:44, :164. Range, mask and target lookups: prover/src/tables/branch.rs:243.
+# Unmasked address and carry equations: prover/src/tables/branch.rs:390, :443.
 
 # Input
 
@@ -77,7 +79,7 @@ def = {idx = "i", polys = [
 
 [[variables.multiplicity]]
 name = "μ"
-type = "Bit"
+type = "Byte"
 desc = ""
 pad = 0
 
@@ -95,7 +97,6 @@ iter = ["i", 0, 1]
 
 [[assumptions]]
 desc = "`IS_BIT<JALR>`"
-
 
 [[constraint_groups]]
 name = "assumptions"
@@ -123,12 +124,6 @@ output = "next_pc_unmasked"
 cond = "JALR"
 
 [[constraints.all]]
-kind = "template"
-tag = "IS_BYTE"
-input = [["idx", "next_pc_low", 1]]
-cond = "μ"
-
-[[constraints.all]]
 kind = "interaction"
 tag = "BYTE_ALU"
 input = [["opsel", "AND"], "unmasked_low_byte", 254]
@@ -142,6 +137,11 @@ input = [["idx", "next_pc_high", "i"]]
 iter = ["i", 0, 2]
 multiplicity = "μ"
 
+[[constraints.all]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = ["μ", ["idx", "next_pc_low", 1]]
+multiplicity = 1
 
 [[constraint_groups]]
 name = "output"

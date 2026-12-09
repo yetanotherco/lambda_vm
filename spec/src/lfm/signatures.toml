@@ -1,0 +1,47 @@
+# prover/src/lfm/chips.rs:62–84, 508–531, 810–820, 838–843
+# prover/src/lfm/blake3_lean.rs:328–363, 853–883
+
+[[signatures]]
+tag = "LfmMem"
+kind = "interaction"
+input = ["BaseField", ["BaseField", 4]]
+
+[[signatures]]
+tag = "LfmPublic"
+kind = "interaction"
+input = ["BaseField", ["BaseField", 4]]
+
+[[signatures]]
+tag = "LfmRange"
+kind = "interaction"
+input = ["BaseField"]
+
+[[signatures]]
+tag = "CapLookup"
+kind = "interaction"
+input = ["BaseField", "BaseField", ["BaseField", 4]]
+
+[[signatures]]
+tag = "B3lXor"
+kind = "interaction"
+input = ["BaseField", "BaseField", "BaseField", "BaseField"]
+
+[[signatures]]
+tag = "B3lXor"
+kind = "interaction"
+input = ["BaseField", "BaseField", "BaseField", "BaseField", "BaseField"]
+
+[[signatures]]
+tag = "B3lXor"
+kind = "interaction"
+input = ["BaseField", "BaseField", "BaseField"]
+
+[[signatures]]
+tag = "B3lXor"
+kind = "interaction"
+input = ["BaseField", "BaseField"]
+
+[[signatures]]
+tag = "B3lRound"
+kind = "interaction"
+input = ["BaseField", "BaseField", ["Word", 4], ["Byte", 16], ["Word", 4], ["Byte", 16], ["Word", 16]]

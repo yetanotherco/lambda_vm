@@ -1,5 +1,7 @@
 name = "BITWISE"
 
+# Columns and fixed values: prover/src/tables/bitwise.rs:45, :116. All ten receivers: prover/src/tables/bitwise.rs:942.
+
 [[variables.input]]
 name = "X"
 type = "Byte"
@@ -97,11 +99,6 @@ type = "BaseField"
 desc = ""
 
 [[variables.multiplicity]]
-name = "μ_IS_BYTE"
-type = "BaseField"
-desc = ""
-
-[[variables.multiplicity]]
 name = "μ_ARE_BYTES"
 type = "BaseField"
 desc = ""
@@ -120,7 +117,6 @@ desc = ""
 name = "μ_HWSL"
 type = "BaseField"
 desc = ""
-
 
 [[constraint_groups]]
 name = "contributions"

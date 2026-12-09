@@ -9,8 +9,19 @@
   version: "0.2",
   summary: (
     ("PROOF SYSTEM", (
-        ("logup.typ", [`LogUp` argument], <logup>),
-        ("memory.typ", [Memory argument], <memory>),
+      ("statement.typ", [Block statement and public output], <statement>),
+      ("transcript.typ", [Fiat–Shamir transcript], <transcript>),
+      ("block_proof.typ", [Block proof structure], <block-proof>),
+      ("logup.typ", [LogUp argument], <logup>),
+      ("memory.typ", [Word memory and register argument], <memory>),
+      ("whir.typ", [WHIR openings], <whir>),
+      ("security.typ", [Parameters and security], <security>),
+    )),
+    ("RECURSION", (
+      ("lfm.typ", [LFM instructions and write-once memory], <lfm>),
+      ("lean_blake3.typ", [Lean BLAKE3 tables], <lean-hash>),
+      ("recursive_verifier.typ", [WHIR verification inside LFM], <recursive-verifier>),
+      ("recursion_levels.typ", [Recursion levels and range proofs], <recursion-levels>),
     )),
     ("OVERVIEW", (
         ("variables.typ", [Variables], <vars>),
@@ -39,18 +50,23 @@
       ("bytewise.typ", [`BYTEWISE` chip], <bytewise>)
     )),
     ("MEMORY", (
-      ("memw.typ", [`MEMW` chip], <memw>),
-      ("load.typ", [`LOAD` chip], <load>),
-      ("store.typ", [`STORE` chip], <store>),
+      ("register.typ", [`REGISTER` and `MEMW_R`], <register>),
+      ("page_w.typ", [Word pages and page runs], <page-w>),
+      ("memw_w.typ", [`MEMW_W` requests], <memw-w>),
+      ("word_cpu.typ", [CPU word loads and stores], <word-cpu>),
     )),
     ("ECALLS", (
       ("about_ecalls.typ", [About `ECALL`], <ecall>),
       ("halt.typ", [`HALT` chip], <halt>),
-      ("commit.typ", [`COMMIT` chip], <commit>),
+      ("copy_w.typ", [`COPY_W` and public output], <copy-w>),
       ("sha256.typ", [`SHA256` accelerator], <sha256>),
-      ("keccak.typ", [`KECCAK` accelerator], <keccak>),
-      ("blake3.typ", [`BLAKE3_6R` accelerator], <blake3>),
-      ("ecrec.typ", [`ECREC` accelerator], <ecrec>),
+      ("keccak.typ", [Keccak-256 sponge and rounds], <keccak>),
+      ("ecdas.typ", [`ECDAS` curve step], <ecdas>),
+      ("ecrec.typ", [`ECREC_W` public-key recovery], <ecrec>),
+      ("arith256.typ", [256-bit arithmetic], <arith256>),
+      ("bn254.typ", [BN254 scalar multiplication], <bn254>),
+      ("field_calls.typ", [Prime and extension field calls], <field-calls>),
+      ("jumpdest.typ", [EVM jump destinations], <jumpdest>),
     ))
   )
 )

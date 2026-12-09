@@ -1,163 +1,230 @@
-name = "SHA256MSGSCHED"
+# prover/src/tables/sha256_schedule.rs:46–69, 99–135, 173–198; prover/src/tables/sha256_common.rs:87–123
+name = "SHA256_SCHEDULE"
 
 [[variables.input]]
-name = "timestamp"
+name = "T"
 type = "DWordWL"
-desc = "The timestamp/identifier for this execution of the message schedule"
-pad = 0
+desc = "Call timestamp, low word first."
 
 [[variables.input]]
-name = "index"
+name = "iword"
 type = "BaseField"
-desc = "The index of the output word"
-pad = 0
+desc = "Index of this schedule word."
 
 [[variables.input]]
-name = "amount"
-type = "BaseField"
-desc = "The multiplicity with which to output the resulting word"
-pad = 0
+name = "back7"
+type = "Word"
+desc = "Word seven positions earlier."
+
+[[variables.input]]
+name = "back16"
+type = "Word"
+desc = "Word sixteen positions earlier."
+
+[[variables.input]]
+name = "b15"
+type = ["Bit", 32]
+desc = "Bits of the word fifteen positions earlier."
+
+[[variables.input]]
+name = "b2"
+type = ["Bit", 32]
+desc = "Bits of the word two positions earlier."
 
 [[variables.output]]
 name = "out"
 type = "WordHL"
-desc = "The output, `w[index]`"
+desc = "Low and high halves of the schedule word."
 
 [[variables.auxiliary]]
-name = "back2"
-type = "Word"
-desc = "`w[index - 2]`"
-pad = 0
-
-[[variables.auxiliary]]
-name = "back7"
-type = "Word"
-desc = "`w[index - 7]`"
-pad = 0
-
-[[variables.auxiliary]]
-name = "back15"
-type = "Word"
-desc = "`w[index - 15]`"
-pad = 0
-
-[[variables.auxiliary]]
-name = "back16"
-type = "Word"
-desc = "`w[index - 16]`"
-pad = 0
-
-[[variables.auxiliary]]
-name = "s0"
-type = "Word"
-desc = "$#`back15` >>> 7 xor #`back15` >>> 18 xor #`back15` >> 3$"
-pad = 0
-
-[[variables.auxiliary]]
-name = "s1"
-type = "Word"
-desc = "$#`back2` >>> 17 xor #`back2` >>> 19 xor #`back2` >> 10$"
-pad = 0
-
-[[variables.virtual]]
 name = "carry"
 type = "Byte"
-desc = "The carry of computing `out`"
-def = ["*", ["^", 2, -32], ["-", ["+", "back16", "s0", "back7", "s1"], ["cast", "out", "Word"]]]
+desc = "Carry from the four-term sum."
 
 [[variables.multiplicity]]
-name = "μ"
+name = "amount"
+type = "BaseField"
+desc = "Receiver multiplicity for the output word."
+
+[[variables.multiplicity]]
+name = "MU"
 type = "Bit"
-desc = ""
-pad = 0
+desc = "One on a real row."
 
-[[assumptions]]
-desc = "#`IS_WORD[SHA256_M[timestamp, i]]` for $0 <= i < #`index`$"
+[[variables.virtual]]
+name = "b15pad"
+type = ["Bit", 64]
+desc = "Bit string extended by zero for a logical shift."
+[variables.virtual.def]
+idx = "i"
+polys = [{iter = [0, 31], poly = ["idx", "b15", "i"]}, {iter = [32, 63], poly = 0}]
 
+[[variables.virtual]]
+name = "sigma0"
+type = ["Bit", 32]
+desc = "Bit parity of the three rotated or shifted operands."
+[variables.virtual.def]
+poly = ["+",
+  ["-",
+    ["+",
+      ["idx", "b15", ["mod", ["+", 7, "i"], 32]],
+      ["idx", "b15", ["mod", ["+", 18, "i"], 32]],
+      ["idx", "b15pad", ["+", 3, "i"]]
+    ],
+    ["*",
+      2,
+      ["+",
+        ["*", ["idx", "b15", ["mod", ["+", 7, "i"], 32]], ["idx", "b15", ["mod", ["+", 18, "i"], 32]]],
+        ["*", ["idx", "b15", ["mod", ["+", 7, "i"], 32]], ["idx", "b15pad", ["+", 3, "i"]]],
+        ["*", ["idx", "b15", ["mod", ["+", 18, "i"], 32]], ["idx", "b15pad", ["+", 3, "i"]]]
+      ]
+    ]
+  ],
+  ["*",
+    4,
+    ["idx", "b15", ["mod", ["+", 7, "i"], 32]],
+    ["idx", "b15", ["mod", ["+", 18, "i"], 32]],
+    ["idx", "b15pad", ["+", 3, "i"]]
+  ]
+]
+idx = "i"
+iter = [0, 31]
 
+[[variables.virtual]]
+name = "b2pad"
+type = ["Bit", 64]
+desc = "Bit string extended by zero for a logical shift."
+[variables.virtual.def]
+idx = "i"
+polys = [{iter = [0, 31], poly = ["idx", "b2", "i"]}, {iter = [32, 63], poly = 0}]
+
+[[variables.virtual]]
+name = "sigma1"
+type = ["Bit", 32]
+desc = "Bit parity of the three rotated or shifted operands."
+[variables.virtual.def]
+poly = ["+",
+  ["-",
+    ["+",
+      ["idx", "b2", ["mod", ["+", 17, "i"], 32]],
+      ["idx", "b2", ["mod", ["+", 19, "i"], 32]],
+      ["idx", "b2pad", ["+", 10, "i"]]
+    ],
+    ["*",
+      2,
+      ["+",
+        ["*", ["idx", "b2", ["mod", ["+", 17, "i"], 32]], ["idx", "b2", ["mod", ["+", 19, "i"], 32]]],
+        ["*", ["idx", "b2", ["mod", ["+", 17, "i"], 32]], ["idx", "b2pad", ["+", 10, "i"]]],
+        ["*", ["idx", "b2", ["mod", ["+", 19, "i"], 32]], ["idx", "b2pad", ["+", 10, "i"]]]
+      ]
+    ]
+  ],
+  ["*",
+    4,
+    ["idx", "b2", ["mod", ["+", 17, "i"], 32]],
+    ["idx", "b2", ["mod", ["+", 19, "i"], 32]],
+    ["idx", "b2pad", ["+", 10, "i"]]
+  ]
+]
+idx = "i"
+iter = [0, 31]
+
+# prover/src/tables/sha256_schedule.rs:99
 [[constraint_groups]]
-name = "lookback"
+name = "schedule"
 
-[[constraints.lookback]]
-kind = "template"
-tag = "IS_BYTE"
-input = [["-", "index", 16]]
-cond = "μ"
-
-[[constraints.lookback]]
+[[constraints.schedule]]
 kind = "interaction"
 tag = "SHA256_M"
-input = ["timestamp", ["-", "index", 2]]
-output = "back2"
-multiplicity = "μ"
+input = ["T", ["-", "iword", 2]]
+output = ["sum", ["=", "k", 0], 31, ["*", ["^", 2, "k"], ["idx", "b2", "k"]]]
+multiplicity = "MU"
 
-[[constraints.lookback]]
+[[constraints.schedule]]
 kind = "interaction"
 tag = "SHA256_M"
-input = ["timestamp", ["-", "index", 7]]
+input = ["T", ["-", "iword", 7]]
 output = "back7"
-multiplicity = "μ"
+multiplicity = "MU"
 
-[[constraints.lookback]]
+[[constraints.schedule]]
 kind = "interaction"
 tag = "SHA256_M"
-input = ["timestamp", ["-", "index", 15]]
-output = "back15"
-multiplicity = "μ"
+input = ["T", ["-", "iword", 15]]
+output = ["sum", ["=", "k", 0], 31, ["*", ["^", 2, "k"], ["idx", "b15", "k"]]]
+multiplicity = "MU"
 
-[[constraints.lookback]]
+[[constraints.schedule]]
 kind = "interaction"
 tag = "SHA256_M"
-input = ["timestamp", ["-", "index", 16]]
+input = ["T", ["-", "iword", 16]]
 output = "back16"
-multiplicity = "μ"
+multiplicity = "MU"
 
+[[constraints.schedule]]
+kind = "interaction"
+tag = "SHA256_M"
+input = ["T", "iword"]
+output = ["+", ["idx", "out", 0], ["*", 65536, ["idx", "out", 1]]]
+multiplicity = ["-", "amount"]
+
+# prover/src/tables/sha256_schedule.rs:113
 [[constraint_groups]]
-name = "calc"
+name = "range"
 
-[[constraints.calc]]
-kind = "interaction"
-tag = "ROTXOR"
-input = ["back15", 2, 11, 3, 0]
-output = "s0"
-multiplicity = "μ"
-
-[[constraints.calc]]
-kind = "interaction"
-tag = "ROTXOR"
-input = ["back2", 3, 2, 10, 0]
-output = "s1"
-multiplicity = "μ"
-
-[[constraints.calc]]
-kind = "template"
-tag = "IS_BYTE"
-input = ["carry"]
-cond = "μ"
-
-[[constraints.calc]]
+[[constraints.range]]
 kind = "interaction"
 tag = "IS_HALF"
 input = [["idx", "out", "i"]]
+multiplicity = "MU"
 iter = ["i", 0, 1]
-multiplicity = "μ"
 
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["-", "iword", 16], "carry"]
+multiplicity = "MU"
+
+# prover/src/tables/sha256_schedule.rs:173
 [[constraint_groups]]
-name = "output"
+name = "flags"
 
-[[constraints.output]]
+[[constraints.flags]]
 kind = "template"
 tag = "IS_BIT"
-input = ["μ"]
+input = ["MU"]
 
-[[constraints.output]]
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = [["idx", "b15", "i"]]
+iter = ["i", 0, 31]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = [["idx", "b2", "i"]]
+iter = ["i", 0, 31]
+
+# prover/src/tables/sha256_schedule.rs:178
+[[constraint_groups]]
+name = "sum"
+
+[[constraints.sum]]
 kind = "arith"
-constraint = "$#`μ` = 0 => #`amount` = 0$"
-poly = ["*", ["not", "μ"], "amount"]
+constraint = "Four-term schedule recurrence."
+poly = ["-",
+  ["+",
+    "back16",
+    ["sum", ["=", "k", 0], 31, ["*", ["^", 2, "k"], ["idx", "sigma0", "k"]]],
+    "back7",
+    ["sum", ["=", "k", 0], 31, ["*", ["^", 2, "k"], ["idx", "sigma1", "k"]]]
+  ],
+  ["+", ["idx", "out", 0], ["*", 65536, ["idx", "out", 1]]],
+  ["*", 4294967296, "carry"]
+]
 
-[[constraints.output]]
-kind = "interaction"
-tag = "SHA256_M"
-input = ["timestamp", "index"]
-output = ["cast", "out", "Word"]
-multiplicity = ["-", "amount"]
+[[constraints.sum]]
+kind = "arith"
+constraint = "A padding row offers zero words."
+poly = ["*", ["-", 1, "MU"], "amount"]

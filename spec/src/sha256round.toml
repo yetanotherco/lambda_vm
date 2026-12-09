@@ -1,288 +1,382 @@
-name = "SHA256ROUND"
+# prover/src/tables/sha256_round.rs:15–42, 110–179, 193–221; prover/src/tables/sha256_common.rs:87–123
+name = "SHA256_ROUND"
 
 [[variables.input]]
-name = "timestamp"
+name = "T"
 type = "DWordWL"
-desc = "The timestamp/identifier for this execution of the round function"
-pad = 0
+desc = "Call timestamp, low word first."
+
+[[variables.input]]
+name = "j"
+type = "BaseField"
+desc = "Round index."
 
 [[variables.input]]
 name = "a"
-type = "WordBL"
-desc = "State element"
-pad = 0
+type = ["Bit", 32]
+desc = "Input state word a."
 
 [[variables.input]]
 name = "b"
 type = "WordBL"
-desc = "State element"
-pad = 0
+desc = "Input state word b."
 
 [[variables.input]]
 name = "c"
 type = "WordBL"
-desc = "State element"
-pad = 0
+desc = "Input state word c."
 
 [[variables.input]]
 name = "d"
 type = "Word"
-desc = "State element"
-pad = 0
+desc = "Input state word d."
 
 [[variables.input]]
 name = "e"
-type = "WordBL"
-desc = "State element"
-pad = 0
+type = ["Bit", 32]
+desc = "Input state word e."
 
 [[variables.input]]
 name = "f"
 type = "WordBL"
-desc = "State element"
-pad = 0
+desc = "Input state word f."
 
 [[variables.input]]
 name = "g"
 type = "WordBL"
-desc = "State element"
-pad = 0
+desc = "Input state word g."
 
 [[variables.input]]
 name = "h"
 type = "Word"
-desc = "State element"
-pad = 0
+desc = "Input state word h."
 
 [[variables.input]]
-name = "index"
-type = "BaseField"
-desc = "The round number/index"
-pad = 0
+name = "K"
+type = "Word"
+desc = "Round constant."
+
+[[variables.input]]
+name = "w"
+type = "Word"
+desc = "Schedule word."
 
 [[variables.output]]
 name = "out_a"
 type = "WordHL"
-desc = "$#`temp1` + #`temp2`$"
-pad = 0
+desc = "New first state word."
 
 [[variables.output]]
 name = "out_e"
 type = "WordHL"
-desc = "$#`d` + #`temp1`$"
-pad = 0
+desc = "New fifth state word."
 
 [[variables.auxiliary]]
-name = "a_and_b"
+name = "ab"
 type = "WordBL"
-desc = "$#`a` class(\"binary\", amp) #`b`$. Part of `maj`"
-pad = 0
+desc = "a AND b."
 
 [[variables.auxiliary]]
-name = "a_xor_b"
+name = "axb"
 type = "WordBL"
-desc = "$#`a` xor #`b`$. Part of `maj`"
-pad = 0
+desc = "a XOR b."
 
 [[variables.auxiliary]]
-name = "c_and_a_xor_b"
+name = "cx"
 type = "WordBL"
-desc = "$#`c` class(\"binary\", amp) (#`a` xor #`b`)$. Part of `maj`"
-pad = 0
+desc = "c AND (a XOR b)."
 
 [[variables.auxiliary]]
-name = "e_and_f"
+name = "ef"
 type = "WordBL"
-desc = "$#`e` class(\"binary\", amp) #`f`$. Part of `ch`"
-pad = 0
+desc = "e AND f."
 
 [[variables.auxiliary]]
-name = "not_e_and_g"
+name = "ng"
 type = "WordBL"
-desc = "$(not #`e`) class(\"binary\", amp) #`g`$. Part of `ch`"
-pad = 0
+desc = "(NOT e) AND g."
 
 [[variables.auxiliary]]
-name = "kval"
-type = "Word"
-desc = "`k[index]`"
-pad = 0
-
-[[variables.auxiliary]]
-name = "S0"
-type = "Word"
-desc = "Transformation of `a`"
-pad = 0
-
-[[variables.auxiliary]]
-name = "S1"
-type = "Word"
-desc = "Transformation of `e`"
-pad = 0
-
-[[variables.auxiliary]]
-name = "wval"
-type = "Word"
-desc = "`w[index]`"
-pad = 0
-
-[[variables.virtual]]
-name = "carry_a"
+name = "ca"
 type = "Byte"
-desc = "The carry from `out_a`"
-def = ["*", ["^", 2, -32], ["-", ["+", "temp1", "temp2"], ["cast", "out_a", "Word"]]]
+desc = "Carry for the first result."
 
-[[variables.virtual]]
-name = "carry_e"
+[[variables.auxiliary]]
+name = "ce"
 type = "Byte"
-desc = "The carry from `out_e`"
-def = ["*", ["^", 2, -32], ["-", ["+", "d", "temp1"], ["cast", "out_e", "Word"]]]
-
-[[variables.virtual]]
-name = "ch"
-type = "Word"
-desc = "ch value"
-def = ["+", ["cast", "e_and_f", "Word"], ["cast", "not_e_and_g", "Word"]]
-
-[[variables.virtual]]
-name = "maj"
-type = "Word"
-desc = "maj value"
-def = ["+", ["cast", "a_and_b", "Word"], ["cast", "c_and_a_xor_b", "Word"]]
-
-[[variables.virtual]]
-name = "temp1"
-type = "BaseField"
-desc = "`temp1` value"
-def = ["+", "h", "S1", "ch", "kval", "wval"]
-
-[[variables.virtual]]
-name = "temp2"
-type = "BaseField"
-desc = "`temp2` value"
-def = ["+", "S0", "maj"]
+desc = "Carry for the fifth result."
 
 [[variables.multiplicity]]
-name = "μ"
+name = "MU"
 type = "Bit"
-desc = ""
-pad = 0
+desc = "One on a real row."
 
-[[assumptions]]
-desc = "All state values are valid words"
+[[variables.virtual]]
+name = "abyte"
+type = ["Byte", 4]
+desc = "Eight adjacent bits as a byte."
+[variables.virtual.def]
+poly = ["sum", ["=", "k", 0], 7, ["*", ["^", 2, "k"], ["idx", "a", ["+", ["*", 8, "i"], "k"]]]]
+idx = "i"
+iter = [0, 3]
 
+[[variables.virtual]]
+name = "ebyte"
+type = ["Byte", 4]
+desc = "Eight adjacent bits as a byte."
+[variables.virtual.def]
+poly = ["sum", ["=", "k", 0], 7, ["*", ["^", 2, "k"], ["idx", "e", ["+", ["*", 8, "i"], "k"]]]]
+idx = "i"
+iter = [0, 3]
 
+[[variables.virtual]]
+name = "Sigma0"
+type = ["Bit", 32]
+desc = "Bit parity of the three rotated or shifted operands."
+[variables.virtual.def]
+poly = ["+",
+  ["-",
+    ["+",
+      ["idx", "a", ["mod", ["+", 2, "i"], 32]],
+      ["idx", "a", ["mod", ["+", 13, "i"], 32]],
+      ["idx", "a", ["mod", ["+", 22, "i"], 32]]
+    ],
+    ["*",
+      2,
+      ["+",
+        ["*", ["idx", "a", ["mod", ["+", 2, "i"], 32]], ["idx", "a", ["mod", ["+", 13, "i"], 32]]],
+        ["*", ["idx", "a", ["mod", ["+", 2, "i"], 32]], ["idx", "a", ["mod", ["+", 22, "i"], 32]]],
+        ["*", ["idx", "a", ["mod", ["+", 13, "i"], 32]], ["idx", "a", ["mod", ["+", 22, "i"], 32]]]
+      ]
+    ]
+  ],
+  ["*",
+    4,
+    ["idx", "a", ["mod", ["+", 2, "i"], 32]],
+    ["idx", "a", ["mod", ["+", 13, "i"], 32]],
+    ["idx", "a", ["mod", ["+", 22, "i"], 32]]
+  ]
+]
+idx = "i"
+iter = [0, 31]
+
+[[variables.virtual]]
+name = "Sigma1"
+type = ["Bit", 32]
+desc = "Bit parity of the three rotated or shifted operands."
+[variables.virtual.def]
+poly = ["+",
+  ["-",
+    ["+",
+      ["idx", "e", ["mod", ["+", 6, "i"], 32]],
+      ["idx", "e", ["mod", ["+", 11, "i"], 32]],
+      ["idx", "e", ["mod", ["+", 25, "i"], 32]]
+    ],
+    ["*",
+      2,
+      ["+",
+        ["*", ["idx", "e", ["mod", ["+", 6, "i"], 32]], ["idx", "e", ["mod", ["+", 11, "i"], 32]]],
+        ["*", ["idx", "e", ["mod", ["+", 6, "i"], 32]], ["idx", "e", ["mod", ["+", 25, "i"], 32]]],
+        ["*", ["idx", "e", ["mod", ["+", 11, "i"], 32]], ["idx", "e", ["mod", ["+", 25, "i"], 32]]]
+      ]
+    ]
+  ],
+  ["*",
+    4,
+    ["idx", "e", ["mod", ["+", 6, "i"], 32]],
+    ["idx", "e", ["mod", ["+", 11, "i"], 32]],
+    ["idx", "e", ["mod", ["+", 25, "i"], 32]]
+  ]
+]
+idx = "i"
+iter = [0, 31]
+
+[[variables.virtual]]
+name = "t1"
+type = "BaseField"
+desc = "First temporary sum."
+[variables.virtual.def]
+poly = ["+",
+  "h",
+  ["sum", ["=", "k", 0], 31, ["*", ["^", 2, "k"], ["idx", "Sigma1", "k"]]],
+  ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "ef", "k"]]],
+  ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "ng", "k"]]],
+  "K",
+  "w"
+]
+
+[[variables.virtual]]
+name = "t2"
+type = "BaseField"
+desc = "Second temporary sum."
+[variables.virtual.def]
+poly = ["+",
+  ["sum", ["=", "k", 0], 31, ["*", ["^", 2, "k"], ["idx", "Sigma0", "k"]]],
+  ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "ab", "k"]]],
+  ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "cx", "k"]]]
+]
+
+# prover/src/tables/sha256_round.rs:110
 [[constraint_groups]]
-name = "value"
+name = "bytes"
 
-[[constraints.value]]
+[[constraints.bytes]]
 kind = "interaction"
 tag = "BYTE_ALU"
-input = [["opsel", "AND"], ["idx", "a", "i"], ["idx", "b", "i"]]
-output = ["idx", "a_and_b", "i"]
-multiplicity = "μ"
+input = [0, ["idx", "abyte", "i"], ["idx", "b", "i"]]
+output = ["idx", "ab", "i"]
+multiplicity = "MU"
 iter = ["i", 0, 3]
 
-[[constraints.value]]
+[[constraints.bytes]]
 kind = "interaction"
 tag = "BYTE_ALU"
-input = [["opsel", "XOR"], ["idx", "a", "i"], ["idx", "b", "i"]]
-output = ["idx", "a_xor_b", "i"]
-multiplicity = "μ"
+input = [2, ["idx", "abyte", "i"], ["idx", "b", "i"]]
+output = ["idx", "axb", "i"]
+multiplicity = "MU"
 iter = ["i", 0, 3]
 
-[[constraints.value]]
+[[constraints.bytes]]
 kind = "interaction"
 tag = "BYTE_ALU"
-input = [["opsel", "AND"], ["idx", "c", "i"], ["idx", "a_xor_b", "i"]]
-output = ["idx", "c_and_a_xor_b", "i"]
-multiplicity = "μ"
+input = [0, ["idx", "c", "i"], ["idx", "axb", "i"]]
+output = ["idx", "cx", "i"]
+multiplicity = "MU"
 iter = ["i", 0, 3]
 
-[[constraints.value]]
+[[constraints.bytes]]
 kind = "interaction"
 tag = "BYTE_ALU"
-input = [["opsel", "AND"], ["idx", "e", "i"], ["idx", "f", "i"]]
-output = ["idx", "e_and_f", "i"]
-multiplicity = "μ"
+input = [0, ["idx", "ebyte", "i"], ["idx", "f", "i"]]
+output = ["idx", "ef", "i"]
+multiplicity = "MU"
 iter = ["i", 0, 3]
 
-[[constraints.value]]
+[[constraints.bytes]]
 kind = "interaction"
 tag = "BYTE_ALU"
-input = [["opsel", "AND"], ["-", 255, ["idx", "e", "i"]], ["idx", "g", "i"]]
-output = ["idx", "not_e_and_g", "i"]
-multiplicity = "μ"
+input = [0, ["-", 255, ["idx", "ebyte", "i"]], ["idx", "g", "i"]]
+output = ["idx", "ng", "i"]
+multiplicity = "MU"
 iter = ["i", 0, 3]
 
-[[constraints.value]]
+# prover/src/tables/sha256_round.rs:141
+[[constraint_groups]]
+name = "round"
+
+[[constraints.round]]
 kind = "interaction"
 tag = "SHA256_K"
-input = ["index"]
-output = "kval"
-multiplicity = "μ"
+input = ["j"]
+output = "K"
+multiplicity = "MU"
 
-[[constraints.value]]
+[[constraints.round]]
 kind = "interaction"
 tag = "SHA256_M"
-input = ["timestamp", "index"]
-output = "wval"
-multiplicity = "μ"
+input = ["T", "j"]
+output = "w"
+multiplicity = "MU"
 
-[[constraints.value]]
+[[constraints.round]]
 kind = "interaction"
-tag = "ROTXOR"
-input = [["cast", "a", "Word"], 6, 9, 2, 1]
-output = "S0"
-multiplicity = "μ"
+tag = "SHA_ROUND"
+input = ["T",
+  "j",
+  ["arr",
+    ["sum", ["=", "k", 0], 31, ["*", ["^", 2, "k"], ["idx", "a", "k"]]],
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "b", "k"]]],
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "c", "k"]]],
+    "d",
+    ["sum", ["=", "k", 0], 31, ["*", ["^", 2, "k"], ["idx", "e", "k"]]],
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "f", "k"]]],
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "g", "k"]]],
+    "h"
+  ]
+]
+multiplicity = ["-", "MU"]
 
-[[constraints.value]]
+[[constraints.round]]
 kind = "interaction"
-tag = "ROTXOR"
-input = [["cast", "e", "Word"], 9, 14, 6, 1]
-output = "S1"
-multiplicity = "μ"
+tag = "SHA_ROUND"
+input = ["T",
+  ["+", 1, "j"],
+  ["arr",
+    ["+", ["idx", "out_a", 0], ["*", 65536, ["idx", "out_a", 1]]],
+    ["sum", ["=", "k", 0], 31, ["*", ["^", 2, "k"], ["idx", "a", "k"]]],
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "b", "k"]]],
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "c", "k"]]],
+    ["+", ["idx", "out_e", 0], ["*", 65536, ["idx", "out_e", 1]]],
+    ["sum", ["=", "k", 0], 31, ["*", ["^", 2, "k"], ["idx", "e", "k"]]],
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "f", "k"]]],
+    ["sum", ["=", "k", 0], 3, ["*", ["^", 256, "k"], ["idx", "g", "k"]]]
+  ]
+]
+multiplicity = "MU"
 
+# prover/src/tables/sha256_round.rs:147
 [[constraint_groups]]
-name = "addition"
+name = "range"
 
-[[constraints.addition]]
+[[constraints.range]]
 kind = "interaction"
 tag = "IS_HALF"
 input = [["idx", "out_a", "i"]]
-multiplicity = "μ"
+multiplicity = "MU"
 iter = ["i", 0, 1]
 
-[[constraints.addition]]
-kind = "template"
-tag = "IS_BYTE"
-input = ["carry_a"]
-cond = "μ"
-
-[[constraints.addition]]
+[[constraints.range]]
 kind = "interaction"
 tag = "IS_HALF"
 input = [["idx", "out_e", "i"]]
-multiplicity = "μ"
+multiplicity = "MU"
 iter = ["i", 0, 1]
 
-[[constraints.addition]]
-kind = "template"
-tag = "IS_BYTE"
-input = ["carry_e"]
-cond = "μ"
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = ["ca", "ce"]
+multiplicity = "MU"
 
+# prover/src/tables/sha256_round.rs:201
 [[constraint_groups]]
-name = "output"
+name = "flags"
 
-[[constraints.output]]
-kind = "interaction"
-tag = "SHA256ROUND"
-input = ["timestamp", ["arr", ["cast", "a", "Word"], ["cast", "b", "Word"], ["cast", "c", "Word"], "d", ["cast", "e", "Word"], ["cast", "f", "Word"], ["cast", "g", "Word"], "h"], "index"]
-multiplicity = ["-", "μ"]
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["MU"]
 
-[[constraints.output]]
-kind = "interaction"
-tag = "SHA256ROUND"
-input = ["timestamp", ["arr", ["cast", "out_a", "Word"], ["cast", "a", "Word"], ["cast", "b", "Word"], ["cast", "c", "Word"], ["cast", "out_e", "Word"], ["cast", "e", "Word"], ["cast", "f", "Word"], ["cast", "g", "Word"]], ["+", "index", 1]]
-multiplicity = "μ"
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = [["idx", "a", "i"]]
+iter = ["i", 0, 31]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = [["idx", "e", "i"]]
+iter = ["i", 0, 31]
+
+# prover/src/tables/sha256_round.rs:206
+[[constraint_groups]]
+name = "sum"
+
+[[constraints.sum]]
+kind = "arith"
+constraint = "Reduce the first new word."
+poly = ["-",
+  ["+", "t1", "t2"],
+  ["+", ["idx", "out_a", 0], ["*", 65536, ["idx", "out_a", 1]]],
+  ["*", 4294967296, "ca"]
+]
+
+[[constraints.sum]]
+kind = "arith"
+constraint = "Reduce the fifth new word."
+poly = ["-",
+  ["+", "d", "t1"],
+  ["+", ["idx", "out_e", 0], ["*", 65536, ["idx", "out_e", 1]]],
+  ["*", 4294967296, "ce"]
+]

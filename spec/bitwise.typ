@@ -1,47 +1,28 @@
-#import "/book.typ": book-page, rj
+#import "/book.typ": book-page
 #import "/src.typ": load_config, load_chip
-#import "/chip.typ": (
-  render_chip_assumptions,
-  render_chip_variable_table,
-  total_nr_variables,
-  total_nr_instantiated_columns,
-  render_constraint_table,
-)
+#import "/chip.typ": render_chip_variable_table, render_constraint_table
 
+#show: book-page("bitwise.typ")
 #let config = load_config()
 #let chip = load_chip("src/bitwise.toml", config)
 
-#let bitwise = raw(chip.name)
-
-#show: book-page(chip.name)
-#let bitwise = raw(chip.name)
-
-The #bitwise chips deal with precomputed lookup tables for bitwise boolean operations
-and convenience functionalities over small domains.
-
-= Variables
-#let nr_variables = total_nr_variables(chip)
-#let nr_columns = total_nr_instantiated_columns(chip, config)
-#let nr_precomputed = ("input", "output").map(c => chip.variables.at(c)).flatten().len()
-
-The #bitwise chip is comprised of #nr_variables variables that are expressed using #nr_columns columns.
-Of these, the _input_ and _output_ variables (#nr_precomputed in total) are precomputed.
+The fixed table enumerates $2^20$ rows. Index $x + 256y + 65536z$ selects
+two bytes and a four-bit shift. Eleven preprocessed columns hold the inputs,
+the three byte logic results, the two sign bits, the zero test and the two
+halfword-shift outputs. The other ten columns count requests for these
+relations and the range checks.
+`prover/src/tables/bitwise.rs:45`, `prover/src/tables/bitwise.rs:93`,
+`prover/src/tables/bitwise.rs:116`.
 
 #render_chip_variable_table(chip, config)
 
-*Note*: This table contains one row for every possible value of `(X, Y, Z)`.
-As such, it has length $2^8 dot 2^8 dot 2^4 = 2^(20)$.
+= Lookup relations
 
-We use the ALU operation descriptors from @decode to identify the operations in the `BYTE_ALU` interaction.
-Since each of the three columns is only $2^16$ rows long, they can be combined in a single $2^20$ column (with room to spare).
+Each receiver takes its own count. BYTE_ALU selects AND, OR or XOR with
+operation codes 0, 1 or 2. ARE_BYTES checks two bytes with a single lookup.
+A caller checks one byte by sending it paired with zero. The 16- and 20-bit
+checks use the packed row index components.
+`prover/src/tables/bitwise.rs:942`, `prover/src/tables/types.rs:244`,
+`prover/src/tables/types.rs:690`.
 
-= Lookup
-This chip adds the following interactions to the lookup:
-#render_constraint_table(chip, config)
-
-= Notes/Optimizations
-The following ideas may prove to be optimizations for the #bitwise chip:
-+ Drop `MSB8` column, and instead define the `MSB8` lookup as `MSB8<X> := MSB16[256X]`.
-  Note: currently, `MSB8` also implicity range checks the input `X` (the lookup fails if `X` is not a `Byte`).
-  This optimization should only be executed when all chips leveraging `MSB8` do _not_ need this implicit range check.
-+ Place the 16-bit (`AND`, `OR`, `XOR`, `MSB16`, etc.) and 20-bit (`HWSL`, `IS_B20`, `ZERO`) lookups in separate tables.
+#render_constraint_table(chip, config, groups: ("contributions", ))

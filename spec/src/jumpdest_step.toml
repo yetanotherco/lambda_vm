@@ -1,0 +1,41 @@
+# prover/src/tables/jumpdest_step.rs:5–19, 74–94
+name = "JUMPDEST_STEP"
+
+[[variables.input]]
+name = "s"
+type = "Byte"
+desc = "Row index divided by 256, rounded down."
+precomputed = true
+
+[[variables.input]]
+name = "b"
+type = "Byte"
+desc = "Row index modulo 256."
+precomputed = true
+
+[[variables.input]]
+name = "n"
+type = "Byte"
+desc = "For a positive state, s − 1. At state zero, b − 95 for PUSH1 through PUSH32 and zero otherwise."
+precomputed = true
+
+[[variables.input]]
+name = "hit"
+type = "Bit"
+desc = "One exactly when s = 0 and b = 91."
+precomputed = true
+
+[[variables.multiplicity]]
+name = "MU"
+type = "BaseField"
+desc = "Multiplicity for this fixed transition."
+
+# prover/src/tables/jumpdest_step.rs:74
+[[constraint_groups]]
+name = "step"
+
+[[constraints.step]]
+kind = "interaction"
+tag = "JUMPDEST_STEP"
+input = ["s", "b", "n", "hit"]
+multiplicity = ["-", "MU"]

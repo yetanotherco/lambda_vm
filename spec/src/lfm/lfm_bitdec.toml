@@ -1,0 +1,158 @@
+# prover/src/lfm/chips.rs:616–674, 684–720; prover/src/lfm/layout.rs:96–115
+name = "LFM_BITDEC"
+
+[[variables.input]]
+name = "a"
+type = "BaseField"
+desc = "Input address"
+precomputed = true
+
+[[variables.input]]
+name = "real"
+type = "Bit"
+desc = "One on instruction rows"
+precomputed = true
+
+[[variables.input]]
+name = "bit_addr"
+type = ["BaseField", 64]
+desc = "Output address for each consumed bit"
+precomputed = true
+
+[[variables.input]]
+name = "bit_mult"
+type = ["BaseField", 64]
+desc = "Read count for each bit"
+precomputed = true
+
+[[variables.input]]
+name = "half_addr"
+type = ["BaseField", 2]
+desc = "Addresses of the byte-swapped high and low words"
+precomputed = true
+
+[[variables.input]]
+name = "half_mult"
+type = ["BaseField", 2]
+desc = "Read counts for those words"
+precomputed = true
+
+[[variables.input]]
+name = "bits"
+type = ["Bit", 64]
+desc = "Canonical bits in increasing order"
+
+[[variables.auxiliary]]
+name = "z"
+type = "BaseField"
+desc = "Indicator of maximal high word"
+
+[[variables.auxiliary]]
+name = "inv"
+type = "BaseField"
+desc = "Inverse witness for the high-word gap"
+
+[[variables.virtual]]
+name = "low"
+type = "Word"
+desc = "low 32-bit half"
+def = { poly = ["sum", ["=", "j", 0], 31, ["*", ["^", 2, "j"], ["idx", "bits", ["+", "j", 0]]]] }
+
+[[variables.virtual]]
+name = "high"
+type = "Word"
+desc = "high 32-bit half"
+def = { poly = ["sum", ["=", "j", 0], 31, ["*", ["^", 2, "j"], ["idx", "bits", ["+", "j", 32]]]] }
+
+[[variables.virtual]]
+name = "gap"
+type = "Word"
+desc = "Gap from the maximum high half"
+def = { poly = ["-", 4294967295, "high"] }
+
+[[constraint_groups]]
+name = "row"
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = ["a", ["arr", ["+", "low", ["*", 4294967296, "high"]], 0, 0, 0]]
+multiplicity = ["-", "real"]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = [["idx", "bit_addr", "i"], ["arr", ["idx", "bits", "i"], 0, 0, 0]]
+multiplicity = ["idx", "bit_mult", "i"]
+iter = ["i", 0, 63]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = [
+    ["idx", "half_addr", 0],
+    [
+        "arr",
+        [
+            "sum",
+            ["=", "k", 0],
+            3,
+            [
+                "sum",
+                ["=", "j", 0],
+                7,
+                ["*", ["^", 2, ["+", "j", ["*", 8, ["-", 3, "k"]]]], ["idx", "bits", ["+", 32, ["*", 8, "k"], "j"]]],
+            ],
+        ],
+        0,
+        0,
+        0,
+    ],
+]
+multiplicity = ["idx", "half_mult", 0]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = [
+    ["idx", "half_addr", 1],
+    [
+        "arr",
+        [
+            "sum",
+            ["=", "k", 0],
+            3,
+            [
+                "sum",
+                ["=", "j", 0],
+                7,
+                ["*", ["^", 2, ["+", "j", ["*", 8, ["-", 3, "k"]]]], ["idx", "bits", ["+", 0, ["*", 8, "k"], "j"]]],
+            ],
+        ],
+        0,
+        0,
+        0,
+    ],
+]
+multiplicity = ["idx", "half_mult", 1]
+
+[[constraints.row]]
+kind = "arith"
+constraint = "Each bit is boolean"
+poly = ["*", ["idx", "bits", "i"], ["-", 1, ["idx", "bits", "i"]]]
+iter = ["i", 0, 63]
+
+[[constraints.row]]
+kind = "arith"
+constraint = "Zero test"
+poly = ["*", "z", "gap"]
+
+[[constraints.row]]
+kind = "arith"
+constraint = "Inverse on real rows"
+poly = ["*", "real", ["-", 1, "z", ["*", "gap", "inv"]]]
+
+[[constraints.row]]
+kind = "arith"
+constraint = "Canonical low half"
+poly = ["*", "z", "low"]

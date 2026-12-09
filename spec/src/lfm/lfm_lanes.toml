@@ -1,0 +1,72 @@
+# prover/src/lfm/chips.rs:738–772; prover/src/lfm/layout.rs:199–211
+name = "LFM_LANES"
+
+[[variables.input]]
+name = "word_addr"
+type = "BaseField"
+desc = "Packed word address"
+precomputed = true
+
+[[variables.input]]
+name = "lanes"
+type = ["BaseField", 4]
+desc = "Base-cell addresses"
+precomputed = true
+
+[[variables.input]]
+name = "pack"
+type = "Bit"
+desc = "Pack mode"
+precomputed = true
+
+[[variables.input]]
+name = "unpack"
+type = "Bit"
+desc = "Unpack mode"
+precomputed = true
+
+[[variables.input]]
+name = "word_mult"
+type = "BaseField"
+desc = "Packed output read count"
+precomputed = true
+
+[[variables.input]]
+name = "lane_mult"
+type = ["BaseField", 4]
+desc = "Unpacked output read counts"
+precomputed = true
+
+[[variables.input]]
+name = "v"
+type = ["BaseField", 4]
+desc = "Word lanes"
+
+[[constraint_groups]]
+name = "row"
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = ["word_addr", "v"]
+multiplicity = "word_mult"
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = ["word_addr", "v"]
+multiplicity = ["-", "unpack"]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = [["idx", "lanes", "j"], ["arr", ["idx", "v", "j"], 0, 0, 0]]
+multiplicity = ["idx", "lane_mult", "j"]
+iter = ["j", 0, 3]
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmMem"
+input = [["idx", "lanes", "j"], ["arr", ["idx", "v", "j"], 0, 0, 0]]
+multiplicity = ["-", "pack"]
+iter = ["j", 0, 3]

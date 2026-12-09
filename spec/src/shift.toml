@@ -1,5 +1,8 @@
 name = "SHIFT"
 
+# Layout and padding: prover/src/tables/shift.rs:32, :399. Lookups: prover/src/tables/shift.rs:463.
+# Limb selection and row equations: prover/src/tables/shift.rs:773, :863.
+
 # Input
 
 [[variables.input]]
@@ -38,7 +41,7 @@ pad = 0
 [[variables.output]]
 name = "out"
 type = "DWordWL"
-desc = "$#`in <</>>/>>>` (#`shift` mod 32 dot (2 - #`word_instr`))$"
+desc = "Four result limbs after applying the selected displacement and fill."
 pad = 0
 
 # Auxiliary
@@ -126,7 +129,7 @@ def = {idx="i", iter=[0, 3], poly=["+", ["idx", "Y", "i"], ["idx", "X", ["+", "i
 [[variables.virtual]]
 name = "shifted"
 type = "DWordHL"
-desc = "$#`in <</>>/>>>` (#`shift` mod 32 dot (2 - #`word_instr`))$"
+desc = "Four result limbs after applying the selected displacement and fill."
 def = {idx="i", iter=[0, 3], poly=["+", ["*", "left", ["sum", ["=", "j", 0], "i", ["*", ["idx", "limb_shift", "j"], ["idx", "intra_limb_left", ["-", "i", "j"]]]]], ["*", "right", ["+", ["sum", ["=", "j", 0], ["-", 3, "i"], ["*", ["idx", "limb_shift", "j"], ["idx", "intra_limb_right", ["+", "i", "j"]]]], ["*", "extension", ["sum", ["=", "j", ["-", 4, "i"]], 3, ["idx", "limb_shift", "j"]]]]]]}
 
 # Multiplicities
@@ -158,13 +161,6 @@ multiplicity = "μ"
 
 [[constraints.input]]
 kind = "template"
-tag = "IS_BYTE"
-input = [["idx", "shift", "i"]]
-iter = ["i", 0, 1]
-ref = "shift:c:range_shift"
-
-[[constraints.input]]
-kind = "template"
 tag = "IS_BIT"
 input = ["direction"]
 ref = "shift:c:direction"
@@ -181,6 +177,22 @@ tag = "IS_BIT"
 input = ["word_instr"]
 ref = "shift:c:word_instr"
 
+[[constraints.input]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "shift", 0], ["idx", "shift", 1]]
+multiplicity = 1
+
+[[constraints.input]]
+kind = "template"
+tag = "IS_BIT"
+input = ["zbs"]
+
+[[constraints.input]]
+kind = "template"
+tag = "IS_BIT"
+input = ["μ"]
+
 [[constraint_groups]]
 name = "left_flag"
 
@@ -190,7 +202,6 @@ desc = "enforces `left` is `Bit`."
 constraint = "$#`direction` => #`μ` = 1$"
 poly = ["*", "direction", ["not", "μ"]]
 ref = "shift:c:direction_implies_mu"
-
 
 [[constraint_groups]]
 name = "is_negative"
@@ -203,6 +214,10 @@ output = "is_negative"
 multiplicity = "signed"
 ref = "shift:c:is_negative_if_signed"
 
+[[constraints.is_negative]]
+kind = "arith"
+constraint = "`unsigned rows use zero extension`"
+poly = ["*", ["-", 1, "signed"], "is_negative"]
 
 [[constraint_groups]]
 name = "bit_shift"
@@ -230,7 +245,6 @@ input = ["bit_shift"]
 output = "zbs"
 ref = "shift:c:zbs"
 multiplicity = "μ"
-
 
 [[constraint_groups]]
 name = "intra_limb_shift"
@@ -271,7 +285,6 @@ kind = "arith"
 constraint = "$#`zbs` => #`X[4]` = 0$"
 poly = ["*", "zbs", ["idx", "X", 4]]
 ref = "shift:c:zbs_implies_X_4"
-
 
 [[constraint_groups]]
 name = "limb_shifting"

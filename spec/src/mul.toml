@@ -1,5 +1,6 @@
 name = "MUL"
 
+# Layout and split counts: prover/src/tables/mul.rs:57, :296. Range checks and ALU outputs: prover/src/tables/mul.rs:396. Convolution: prover/src/tables/mul.rs:754, :839.
 
 # Input
 
@@ -111,13 +112,13 @@ def = ["+", "μ_lo", "μ_hi"]
 
 [[variables.multiplicity]]
 name = "μ_lo"
-type = "BaseField"
+type = "Byte"
 desc = ""
 pad = 0
 
 [[variables.multiplicity]]
 name = "μ_hi"
-type = "BaseField"
+type = "Byte"
 desc = ""
 pad = 0
 
@@ -189,9 +190,14 @@ iter = ["i", 0, 3]
 multiplicity = "μ_sum"
 ref = "mul:c:carry"
 
+[[constraints.def]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = ["μ_lo", "μ_hi"]
+multiplicity = 1
+
 [[constraint_groups]]
 name = "prod"
-
 
 [[constraints.prod]]
 kind = "arith"

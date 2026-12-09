@@ -1,0 +1,292 @@
+# prover/src/tables/ecdas.rs:371–391, 715–723, 760–783, 1348–1455, 1487–1499
+name = "ECDAS"
+
+[[variables.input]]
+name = "T"
+type = "DWordWL"
+desc = "Call timestamp, low word first."
+
+[[variables.input]]
+name = "j"
+type = "Byte"
+desc = "Round index."
+
+[[variables.input]]
+name = "op"
+type = "Bit"
+desc = "One selects addition."
+
+[[variables.input]]
+name = "Ax"
+type = ["Byte", 32]
+desc = "Input coordinate, least significant limb first."
+
+[[variables.input]]
+name = "Ay"
+type = ["Byte", 32]
+desc = "Input coordinate, least significant limb first."
+
+[[variables.input]]
+name = "Gx"
+type = ["Byte", 32]
+desc = "Input coordinate, least significant limb first."
+
+[[variables.input]]
+name = "Gy"
+type = ["Byte", 32]
+desc = "Input coordinate, least significant limb first."
+
+[[variables.output]]
+name = "Rx"
+type = ["Byte", 32]
+desc = "Result coordinate, least significant limb first."
+
+[[variables.output]]
+name = "Ry"
+type = ["Byte", 32]
+desc = "Result coordinate, least significant limb first."
+
+[[variables.auxiliary]]
+name = "m"
+type = ["Byte", 32]
+desc = "Slope in little-endian limbs."
+
+[[variables.auxiliary]]
+name = "q0"
+type = ["Byte", 33]
+desc = "Biased quotient in little-endian bytes."
+
+[[variables.auxiliary]]
+name = "q1"
+type = ["Byte", 33]
+desc = "Biased quotient in little-endian bytes."
+
+[[variables.auxiliary]]
+name = "q2"
+type = ["Byte", 33]
+desc = "Biased quotient in little-endian bytes."
+
+[[variables.auxiliary]]
+name = "lo0"
+type = ["Half", 31]
+desc = "Low part of a biased carry."
+
+[[variables.auxiliary]]
+name = "hi0"
+type = ["Byte", 31]
+desc = "High part of a biased carry."
+
+[[variables.auxiliary]]
+name = "lo1"
+type = ["Half", 31]
+desc = "Low part of a biased carry."
+
+[[variables.auxiliary]]
+name = "hi1"
+type = ["Byte", 31]
+desc = "High part of a biased carry."
+
+[[variables.auxiliary]]
+name = "lo2"
+type = ["Half", 31]
+desc = "Low part of a biased carry."
+
+[[variables.auxiliary]]
+name = "hi2"
+type = ["Byte", 31]
+desc = "High part of a biased carry."
+
+[[variables.multiplicity]]
+name = "next"
+type = "Bit"
+desc = "Bit ticket and following operation."
+
+[[variables.multiplicity]]
+name = "MU"
+type = "Bit"
+desc = "One on a real row."
+
+# prover/src/tables/ecdas.rs:1487
+[[constraint_groups]]
+name = "flags"
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["MU"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["op"]
+
+[[constraints.flags]]
+kind = "template"
+tag = "IS_BIT"
+input = ["next"]
+
+[[constraints.flags]]
+kind = "arith"
+constraint = "An add cannot request a second add."
+poly = ["*", "op", "next"]
+
+[[constraints.flags]]
+kind = "arith"
+constraint = "Only a live row requests an add."
+poly = ["*", "next", ["-", 1, "MU"]]
+
+# prover/src/tables/ecdas.rs:1387
+[[constraint_groups]]
+name = "chain"
+
+[[constraints.chain]]
+kind = "interaction"
+tag = "ECDAS"
+input = [0, "T", "Ax", "Ay", "Gx", "Gy", "j", "op"]
+multiplicity = ["-", "MU"]
+
+[[constraints.chain]]
+kind = "interaction"
+tag = "ECDAS"
+input = [0, "T", "Rx", "Ry", "Gx", "Gy", ["-", ["+", "j", "next"], 1], "next"]
+multiplicity = "MU"
+
+# prover/src/tables/ecdas.rs:1426
+[[constraint_groups]]
+name = "bits"
+
+[[constraints.bits]]
+kind = "interaction"
+tag = "BIT"
+input = ["T", "j"]
+multiplicity = "next"
+
+# prover/src/tables/ecdas.rs:1402
+[[constraint_groups]]
+name = "range"
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = ["j", ["idx", "m", 0]]
+multiplicity = "MU"
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "m", ["+", 1, ["*", 2, "i"]]], ["idx", "m", ["+", 2, ["*", 2, "i"]]]]
+multiplicity = "MU"
+iter = ["i", 0, 14]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "m", 31], ["idx", "q0", 0]]
+multiplicity = "MU"
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "q0", ["+", 1, ["*", 2, "i"]]], ["idx", "q0", ["+", 2, ["*", 2, "i"]]]]
+multiplicity = "MU"
+iter = ["i", 0, 15]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "Rx", ["*", 2, "i"]], ["idx", "Rx", ["+", 1, ["*", 2, "i"]]]]
+multiplicity = "MU"
+iter = ["i", 0, 15]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "q1", ["*", 2, "i"]], ["idx", "q1", ["+", 1, ["*", 2, "i"]]]]
+multiplicity = "MU"
+iter = ["i", 0, 15]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "q1", 32], ["idx", "Ry", 0]]
+multiplicity = "MU"
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "Ry", ["+", 1, ["*", 2, "i"]]], ["idx", "Ry", ["+", 2, ["*", 2, "i"]]]]
+multiplicity = "MU"
+iter = ["i", 0, 14]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "Ry", 31], ["idx", "q2", 0]]
+multiplicity = "MU"
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "q2", ["+", 1, ["*", 2, "i"]]], ["idx", "q2", ["+", 2, ["*", 2, "i"]]]]
+multiplicity = "MU"
+iter = ["i", 0, 15]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "lo0", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 30]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "hi0", ["*", 2, "i"]], ["idx", "hi0", ["+", 1, ["*", 2, "i"]]]]
+multiplicity = "MU"
+iter = ["i", 0, 14]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "hi0", 30], 0]
+multiplicity = "MU"
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "lo1", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 30]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "hi1", ["*", 2, "i"]], ["idx", "hi1", ["+", 1, ["*", 2, "i"]]]]
+multiplicity = "MU"
+iter = ["i", 0, 14]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "hi1", 30], 0]
+multiplicity = "MU"
+
+[[constraints.range]]
+kind = "interaction"
+tag = "IS_HALF"
+input = [["idx", "lo2", "i"]]
+multiplicity = "MU"
+iter = ["i", 0, 30]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "hi2", ["*", 2, "i"]], ["idx", "hi2", ["+", 1, ["*", 2, "i"]]]]
+multiplicity = "MU"
+iter = ["i", 0, 14]
+
+[[constraints.range]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = [["idx", "hi2", 30], 0]
+multiplicity = "MU"

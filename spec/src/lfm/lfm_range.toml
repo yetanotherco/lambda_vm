@@ -1,0 +1,22 @@
+# prover/src/lfm/chips.rs:832–844; prover/src/lfm/layout.rs:228–234
+name = "LFM_RANGE"
+
+[[variables.input]]
+name = "v"
+type = "Half"
+desc = "Row index, from 0 through 65535"
+precomputed = true
+
+[[variables.multiplicity]]
+name = "m"
+type = "BaseField"
+desc = "Lookup count"
+
+[[constraint_groups]]
+name = "row"
+
+[[constraints.row]]
+kind = "interaction"
+tag = "LfmRange"
+input = ["v"]
+multiplicity = ["-", "m"]

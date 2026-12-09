@@ -1,5 +1,7 @@
 name = "BYTEWISE"
 
+# Byte columns and counts: prover/src/tables/bytewise.rs:30, :106. All lookups: prover/src/tables/bytewise.rs:153.
+
 [[variables.input]]
 name = "a"
 type = "DWordBL"
@@ -26,7 +28,7 @@ pad = 0
 
 [[variables.multiplicity]]
 name = "μ"
-type = "BaseField"
+type = "Byte"
 desc = ""
 pad = 0
 
@@ -47,3 +49,9 @@ tag = "ALU"
 input = [["cast", "a", "DWordWL"], ["cast", "b", "DWordWL"], "op"]
 output = ["cast", "res", "DWordWL"]
 multiplicity = ["-", "μ"]
+
+[[constraints.all]]
+kind = "interaction"
+tag = "ARE_BYTES"
+input = ["μ", 0]
+multiplicity = 1
