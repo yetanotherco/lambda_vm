@@ -13,7 +13,7 @@ cargo build --release --locked --manifest-path tooling/ethproofs/Cargo.toml
 make executor/program_artifacts/rust/ethrex_gp2.elf
 ```
 
-Put `ethrex-replay` on `PATH` or pass its binary path with `--replay`. The client uses `ethrex-replay block --no-zkvm` to fetch and cache the witness. Replay connects to a loopback relay in the client, which forwards requests to the configured RPC endpoint. The endpoint needs to serve `debug_executionWitness`. Set `CUDA_VISIBLE_DEVICES` to select the GPU. The prover uses the first visible CUDA device.
+Put `ethrex-replay` on `PATH` or pass its binary path with `--replay`. The client uses `ethrex-replay block --no-zkvm` to fetch and cache the witness. Replay connects to a loopback relay in the client, which forwards requests to the configured RPC endpoint, one request a connection; every read, write and forward of the relay ends by the witness stage's deadline. The endpoint needs to serve `debug_executionWitness`. Set `CUDA_VISIBLE_DEVICES` to select the GPU. The prover uses the first visible CUDA device.
 
 ## Run
 

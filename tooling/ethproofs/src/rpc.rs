@@ -1,12 +1,11 @@
-use std::io::Read;
-use std::net::Ipv4Addr;
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 use crate::parse::{BlockHash, block_hash};
 
@@ -49,84 +48,212 @@ pub fn quantity(value: &Value) -> Option<u64> {
     u64::from_str_radix(value.as_str()?.strip_prefix("0x")?, 16).ok()
 }
 
-const RELAY_WORKERS: usize = 4;
-const RELAY_POLL: Duration = Duration::from_millis(50);
+/// Connections served at once; more are closed unanswered.
+const RELAY_CONNECTIONS: usize = 8;
+const RELAY_POLL: Duration = Duration::from_millis(20);
 const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RPC_REQUEST_BYTES: u64 = 16 << 20;
+const MAX_RPC_HEAD_BYTES: usize = 64 << 10;
 
 /// Serve replay's JSON-RPC requests on loopback while `replay` runs. Each
 /// forwarded request may run until the calling stage's `deadline`, so the
-/// relay never cuts a request the stage still waits for. The forwarders are
-/// detached: returning never waits for a hung upstream, and a forwarder still
-/// in flight ends by the deadline.
+/// relay never cuts a request the stage still waits for. Returning never
+/// waits for a request in flight, and every thread of the relay ends by the
+/// deadline: each local read and write and the upstream request are bounded
+/// by it.
 pub(crate) fn with_relay<T>(
     upstream: &str,
     deadline: Instant,
     replay: impl FnOnce(&str) -> Result<T, String>,
 ) -> Result<T, String> {
-    let server = Arc::new(
-        Server::http((Ipv4Addr::LOCALHOST, 0))
-            .map_err(|e| format!("cannot start the RPC relay: {e}"))?,
-    );
-    let local_url = format!("http://{}", server.server_addr());
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout_connect(RELAY_CONNECT_TIMEOUT)
-        .build();
+    let relay = Relay::start(upstream, deadline)?;
+    replay(&relay.url)
+}
 
-    struct Stop(Arc<AtomicBool>);
-    impl Drop for Stop {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Relaxed);
-        }
+/// A loopback HTTP relay: one request a connection, answered with
+/// `Connection: close`.
+struct Relay {
+    url: String,
+    stop: Arc<AtomicBool>,
+    /// The accepting thread and the connections it serves.
+    #[cfg(test)]
+    live: Arc<AtomicUsize>,
+}
+
+/// Counts a relay thread for as long as it lives.
+struct Live(Arc<AtomicUsize>);
+
+impl Live {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(count))
     }
+}
 
-    let stop = Stop(Arc::new(AtomicBool::new(false)));
-    for _ in 0..RELAY_WORKERS {
-        let (server, agent, stop) = (Arc::clone(&server), agent.clone(), Arc::clone(&stop.0));
-        let upstream = upstream.to_owned();
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Relay {
+    fn start(upstream: &str, deadline: Instant) -> Result<Self, String> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .and_then(|listener| listener.set_nonblocking(true).map(|()| listener))
+            .map_err(|e| format!("cannot start the RPC relay: {e}"))?;
+        let url = format!(
+            "http://{}",
+            listener
+                .local_addr()
+                .map_err(|e| format!("cannot start the RPC relay: {e}"))?
+        );
+        let agent = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(RELAY_CONNECT_TIMEOUT)
+            .build();
+        let stop = Arc::new(AtomicBool::new(false));
+        let live = Arc::new(AtomicUsize::new(0));
+        let accepting = Live::new(&live);
+        let (stopped, upstream) = (Arc::clone(&stop), upstream.to_owned());
         thread::Builder::new()
             .name("rpc-relay".into())
             .spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    match server.recv_timeout(RELAY_POLL) {
-                        Ok(Some(request)) => forward(request, &agent, &upstream, deadline),
-                        Ok(None) => {}
-                        Err(_) => break,
+                let count = Arc::clone(&accepting.0);
+                while !stopped.load(Ordering::Relaxed) && Instant::now() < deadline {
+                    let Ok((stream, _)) = listener.accept() else {
+                        thread::sleep(RELAY_POLL);
+                        continue;
+                    };
+                    if count.load(Ordering::SeqCst) > RELAY_CONNECTIONS {
+                        continue;
                     }
+                    let serving = Live::new(&count);
+                    let (agent, upstream) = (agent.clone(), upstream.clone());
+                    let _ = thread::Builder::new()
+                        .name("rpc-relay".into())
+                        .spawn(move || {
+                            let _serving = serving;
+                            let _ = serve(stream, &agent, &upstream, deadline);
+                        });
                 }
+                drop(accepting);
             })
             .map_err(|e| format!("cannot start the RPC relay: {e}"))?;
+        Ok(Self {
+            url,
+            stop,
+            #[cfg(test)]
+            live,
+        })
     }
-    replay(&local_url)
 }
 
-fn forward(mut request: Request, agent: &ureq::Agent, upstream: &str, deadline: Instant) {
-    if request.method() != &Method::Post || request.url() != "/" {
-        let _ = request.respond(Response::empty(404));
-        return;
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A local connection whose every read and write ends by the deadline.
+struct Local {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl Local {
+    fn remaining(&self) -> io::Result<Duration> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "relay deadline"))
+        } else {
+            Ok(remaining)
+        }
     }
 
-    let mut body = Vec::new();
-    if request
-        .as_reader()
-        .take(MAX_RPC_REQUEST_BYTES + 1)
-        .read_to_end(&mut body)
-        .is_err()
-    {
-        let _ = request.respond(Response::empty(400));
-        return;
+    /// A body-less answer.
+    fn status(&mut self, code: u16) -> io::Result<()> {
+        write!(
+            self,
+            "HTTP/1.1 {code} Relay\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
     }
-    if body.len() as u64 > MAX_RPC_REQUEST_BYTES {
-        let _ = request.respond(Response::empty(413));
-        return;
+}
+
+impl Read for Local {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for Local {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write(buf)
     }
 
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        let _ = request.respond(Response::empty(504));
-        return;
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
     }
+}
+
+/// The body length a request head asks to send, for `POST /` only, or the
+/// status that refuses it.
+fn body_length(head: &str) -> Result<u64, u16> {
+    let mut lines = head.split("\r\n");
+    let mut request = lines.next().unwrap_or_default().split(' ');
+    if request.next() != Some("POST") || request.next() != Some("/") {
+        return Err(404);
+    }
+    let mut length = None;
+    for (name, value) in lines.filter_map(|line| line.split_once(':')) {
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(501);
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            length = Some(value.trim().parse::<u64>().map_err(|_| 400u16)?);
+        }
+    }
+    match length {
+        None => Err(411),
+        Some(length) if length > MAX_RPC_REQUEST_BYTES => Err(413),
+        Some(length) => Ok(length),
+    }
+}
+
+fn serve(stream: TcpStream, agent: &ureq::Agent, upstream: &str, deadline: Instant) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    let mut local = Local { stream, deadline };
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let head_end = loop {
+        if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            break end;
+        }
+        if bytes.len() > MAX_RPC_HEAD_BYTES {
+            return local.status(431);
+        }
+        match local.read(&mut chunk)? {
+            0 => return Ok(()),
+            read => bytes.extend_from_slice(&chunk[..read]),
+        }
+    };
+    let length = match body_length(&String::from_utf8_lossy(&bytes[..head_end])) {
+        Ok(length) => length,
+        Err(code) => return local.status(code),
+    };
+    let mut body = bytes.split_off(head_end + 4);
+    if body.len() as u64 > length {
+        return local.status(400);
+    }
+    // Content-Length is at most MAX_RPC_REQUEST_BYTES, so this fits.
+    let missing = length - body.len() as u64;
+    (&mut local).take(missing).read_to_end(&mut body)?;
+    if (body.len() as u64) < length {
+        return Ok(());
+    }
+
+    let remaining = local.remaining()?;
     // ureq's request timeout also bounds reading the reply's body.
     let response = agent
         .post(upstream)
@@ -135,27 +262,27 @@ fn forward(mut request: Request, agent: &ureq::Agent, upstream: &str, deadline: 
         .send_bytes(&body);
     match response {
         Ok(reply) if (200..300).contains(&reply.status()) => {
-            let response = Response::new(
-                StatusCode(reply.status()),
-                vec![Header::from_bytes("Content-Type", "application/json").unwrap()],
-                reply.into_reader(),
-                None,
-                None,
-            );
-            let _ = request.respond(response);
+            let length = reply
+                .header("Content-Length")
+                .and_then(|length| length.trim().parse::<u64>().ok())
+                .map_or_else(String::new, |length| format!("Content-Length: {length}\r\n"));
+            write!(
+                local,
+                "HTTP/1.1 {} Relay\r\nContent-Type: application/json\r\n{length}Connection: close\r\n\r\n",
+                reply.status()
+            )?;
+            io::copy(&mut reply.into_reader(), &mut local)?;
+            local.flush()
         }
-        Ok(_) | Err(ureq::Error::Transport(_)) => {
-            let _ = request.respond(Response::empty(502));
-        }
-        Err(ureq::Error::Status(status, _)) => {
-            let _ = request.respond(Response::empty(status));
-        }
+        Ok(_) | Err(ureq::Error::Transport(_)) => local.status(502),
+        Err(ureq::Error::Status(status, _)) => local.status(status),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tiny_http::{Response, Server};
 
     #[test]
     fn relay_forwards_the_body_to_the_configured_upstream_url() {
@@ -257,5 +384,64 @@ mod tests {
             start.elapsed()
         );
         slow.join().unwrap();
+    }
+
+    /// Astra R3-5: a local client that stalls in the middle of its request,
+    /// or never reads its reply, holds no relay thread past the deadline.
+    #[test]
+    fn relay_threads_end_by_the_deadline() {
+        let upstream = Server::http((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}/", upstream.server_addr());
+        thread::spawn(move || {
+            while let Ok(Some(request)) = upstream.recv_timeout(Duration::from_secs(5)) {
+                let _ = request.respond(Response::from_data(vec![b' '; 64 << 20]));
+            }
+        });
+        let start = Instant::now();
+        let relay = Relay::start(&url, start + Duration::from_millis(500)).unwrap();
+        let address = relay.url.trim_start_matches("http://");
+        let mut stalled_read = TcpStream::connect(address).unwrap();
+        stalled_read
+            .write_all(b"POST / HTTP/1.1\r\nContent-Length: 100\r\n\r\n{")
+            .unwrap();
+        let mut stalled_write = TcpStream::connect(address).unwrap();
+        stalled_write
+            .write_all(b"POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}")
+            .unwrap();
+        while relay.live.load(Ordering::SeqCst) > 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "{} relay threads alive after the deadline",
+                relay.live.load(Ordering::SeqCst)
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            start.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            start.elapsed()
+        );
+        // Both clients were still connected, neither had read anything.
+        drop((stalled_read, stalled_write));
+    }
+
+    #[test]
+    fn the_relay_reads_only_a_post_with_a_length() {
+        assert_eq!(body_length("POST / HTTP/1.1\r\nContent-Length: 7"), Ok(7));
+        assert_eq!(body_length("POST / HTTP/1.1\r\ncontent-length:7"), Ok(7));
+        assert_eq!(body_length("GET / HTTP/1.1\r\nContent-Length: 7"), Err(404));
+        assert_eq!(body_length("POST /x HTTP/1.1\r\nContent-Length: 7"), Err(404));
+        assert_eq!(body_length("POST / HTTP/1.1"), Err(411));
+        assert_eq!(
+            body_length("POST / HTTP/1.1\r\nTransfer-Encoding: chunked"),
+            Err(501)
+        );
+        assert_eq!(
+            body_length(&format!(
+                "POST / HTTP/1.1\r\nContent-Length: {}",
+                MAX_RPC_REQUEST_BYTES + 1
+            )),
+            Err(413)
+        );
     }
 }
