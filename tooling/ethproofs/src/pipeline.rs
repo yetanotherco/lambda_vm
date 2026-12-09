@@ -1249,9 +1249,12 @@ struct Published {
     proven: Proven,
 }
 
+/// Posts each announcement to `sink`. The reply reaches its receipt before
+/// anything is written to `log`, so a 409 is never held up by a slow log.
 fn start_announcer(
     stage: Stage,
     mut sink: Box<dyn Sink + Send>,
+    mut log: impl Write + Send + 'static,
 ) -> (Arc<Mailbox<Announcement>>, JoinHandle<()>) {
     let mailbox = Mailbox::<Announcement>::new(STATUS_SLOTS);
     let inbox = Arc::clone(&mailbox);
@@ -1259,10 +1262,13 @@ fn start_announcer(
         let _close = CloseOnExit(&inbox);
         while let Some((block, reply)) = inbox.take() {
             let n = block.block_number;
-            let outcome = post_status(sink.as_mut(), stage, block, &mut std::io::stderr())
-                .inspect_err(|error| eprintln!("Block {n}: POST {} failed: {error}", stage.path()))
-                .ok();
-            let _ = reply.send(outcome);
+            let mut line = Vec::new();
+            let outcome = post_status(sink.as_mut(), stage, block, &mut line);
+            let _ = reply.send(outcome.as_ref().ok().cloned());
+            let _ = log.write_all(&line);
+            if let Err(error) = outcome {
+                let _ = writeln!(log, "Block {n}: POST {} failed: {error}", stage.path());
+            }
         }
     });
     (mailbox, worker)
@@ -1399,8 +1405,9 @@ pub fn start_follower(
     let fetch_tools = tools.clone();
     let prove_tools = tools.clone();
 
-    let (queued, queued_announcer) = start_announcer(Stage::Queued, queued_sink);
-    let (proving, proving_announcer) = start_announcer(Stage::Proving, proving_sink);
+    let (queued, queued_announcer) = start_announcer(Stage::Queued, queued_sink, std::io::stderr());
+    let (proving, proving_announcer) =
+        start_announcer(Stage::Proving, proving_sink, std::io::stderr());
     let fetcher = {
         let (jobs, inputs, health) = (Arc::clone(&heads), Arc::clone(&ready), Arc::clone(&health));
         thread::spawn(move || {
@@ -1839,6 +1846,42 @@ sleep 5"#,
         assert!(health.last.is_none());
         assert!((11..=14).all(|n| health.failed(n, "again").is_none()));
         assert!(health.failed(15, "again").is_some());
+    }
+
+    /// Astra R4-M3: a 409 reaches its receipt while the log is blocked.
+    #[test]
+    fn a_status_reply_is_delivered_before_it_is_logged() {
+        struct Conflict;
+        impl Sink for Conflict {
+            fn post(&mut self, _: &str, _: &Value) -> Result<PostOutcome, String> {
+                Ok(PostOutcome::AlreadyProved)
+            }
+        }
+        /// A log whose writes wait until the test ends.
+        struct Stuck(Receiver<()>);
+        impl Write for Stuck {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let _ = self.0.recv();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (release, stuck) = mpsc::channel();
+        let (mailbox, worker) = start_announcer(Stage::Queued, Box::new(Conflict), Stuck(stuck));
+        let block = BlockRef {
+            block_number: 7,
+            cluster_id: 1,
+        };
+        let receipt = announce_later(&mailbox, Stage::Queued, block).unwrap();
+        assert_eq!(
+            receipt.recv_timeout(Duration::from_secs(5)),
+            Ok(Some(PostOutcome::AlreadyProved))
+        );
+        mailbox.close();
+        drop(release);
+        worker.join().unwrap();
     }
 
     /// Invariant 6: a child process inherits none of the client's secrets.
