@@ -276,9 +276,9 @@ fn canonical_hash_within(
         if let Some(hash) = clean_header(&agent_within(limit), url, number)
             .and_then(|header| hash_in(&header, "hash"))
         {
-            if suspect {
-                Suspects::set(url, false);
-            }
+            // Any clean hash ends the suspicion, from this lookup's own
+            // retry or a primary-only lookup too.
+            Suspects::set(url, false);
             return Some(hash);
         }
         missed += 1;
@@ -849,6 +849,17 @@ fn has_result(body: &[u8]) -> bool {
             .is_ok_and(|reply| reply.result.is_some() && reply.error.is_none())
 }
 
+/// Whether `body` is a JSON-RPC answer, an object with a `result` or an
+/// `error`: a reply replay can act on (such as "block not found"), unlike an
+/// empty body, an HTML page or JSON cut short.
+fn is_json_rpc_answer(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body).is_ok_and(|reply| {
+        reply
+            .as_object()
+            .is_some_and(|object| object.contains_key("result") || object.contains_key("error"))
+    })
+}
+
 /// A local connection whose every read and write ends by the deadline.
 struct Local {
     stream: TcpStream,
@@ -1132,6 +1143,8 @@ fn fail_over(
         }
         Err(second) => second,
     };
+    let answers =
+        |failure: &Failure| matches!(failure, Failure::Reply(_, body) if is_json_rpc_answer(body));
     let (first, outcome) = if failed == Failure::NoReply {
         let asked = Instant::now();
         let patient = Upstream::new(&primary.url, RELAY_CONNECT_TIMEOUT);
@@ -1159,8 +1172,9 @@ fn fail_over(
     answer_with(
         local,
         Err(match (first, second) {
-            (first @ Failure::Reply(..), _) => first,
-            (_, second @ Failure::Reply(..)) | (Failure::NoReply, second) => second,
+            (first, _) if answers(&first) => first,
+            (_, second) if answers(&second) => second,
+            (Failure::NoReply, second) => second,
             (first, _) => first,
         }),
     )
@@ -2083,6 +2097,20 @@ mod tests {
                 "429",
                 "",
             ),
+            // Astra R4 M2: a 200 body that is no JSON-RPC answer (an HTML
+            // page, nothing) never outranks one.
+            (
+                Some(serving(Duration::ZERO, 200, "<html>busy</html>")),
+                Some(not_found()),
+                "200",
+                NOT_FOUND,
+            ),
+            (
+                Some(serving(Duration::ZERO, 200, "")),
+                Some(not_found()),
+                "200",
+                NOT_FOUND,
+            ),
             (Some(busy()), None, "429", ""),
             (None, Some(not_found()), "200", NOT_FOUND),
             (None, None, "502", ""),
@@ -2683,6 +2711,36 @@ mod tests {
         assert!(!Suspects::of(&primary.url));
         assert_eq!(fallback.connections_from_test(), 4);
         assert_eq!(primary.connections_from_test(), 4);
+    }
+
+    /// Astra R4 M1: a lookup that misses once and then gets a clean hash
+    /// from the primary on its retry leaves the primary trusted.
+    #[test]
+    fn a_clean_retry_clears_the_suspicion() {
+        let primary = Upstream::start(|index, mut stream| {
+            thread::spawn(move || {
+                while read_request(&mut stream).is_ok() {
+                    if index == 0 {
+                        reply(&mut stream, 503, "");
+                    } else {
+                        reply(&mut stream, 200, header_of("b"));
+                    }
+                }
+            });
+        });
+        let fallback = moved_on();
+        Suspects::set(&primary.url, false);
+        let found = canonical_hash_within(
+            &primary.url,
+            Some(&fallback.url),
+            7,
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_millis(400),
+        );
+        assert_eq!(found.map(|found| found[0]), Some(0xbb));
+        assert!(!Suspects::of(&primary.url));
+        assert_eq!(fallback.connections_from_test(), 0);
+        assert_eq!(primary.connections_from_test(), 2);
     }
 
     /// The primary goes first again after a fallback that could not vouch,
