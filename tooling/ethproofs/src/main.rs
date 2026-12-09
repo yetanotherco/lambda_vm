@@ -267,7 +267,7 @@ fn run(args: Cli) -> Result<(), String> {
     // hold it up, and a failed one does not lose it.
     let head = match (args.block, &witness) {
         (Some(number), Witness::Rpc { url, .. }) => Some(
-            rpc::canonical_hash(url, number)
+            rpc::canonical_hash(url, number, std::time::Instant::now() + rpc::LOOKUP_BUDGET)
                 .ok_or_else(|| format!("cannot read canonical hash for block {number}"))?,
         ),
         _ => None,

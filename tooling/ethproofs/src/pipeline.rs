@@ -447,10 +447,12 @@ pub fn run_block(
     if let Witness::Rpc { url, .. } = &job.witness
         && job.head_hash.is_none()
     {
-        job.head_hash =
-            Some(rpc::canonical_hash(url, job.block_number).ok_or_else(|| {
-                format!("cannot read canonical hash for block {}", job.block_number)
-            })?);
+        job.head_hash = Some(
+            rpc::canonical_hash(url, job.block_number, Instant::now() + rpc::LOOKUP_BUDGET)
+                .ok_or_else(|| {
+                    format!("cannot read canonical hash for block {}", job.block_number)
+                })?,
+        );
     }
     let job = &job;
     let mut timeline = Timeline::new(job.block_number, None, SystemTime::now());
@@ -736,7 +738,9 @@ fn check_submittable(job: &BlockJob, sink: &dyn Sink) -> Result<(), String> {
 /// The canonical hash at the job's height, when the job reads the chain.
 fn canonical_of(job: &BlockJob) -> Option<BlockHash> {
     match &job.witness {
-        Witness::Rpc { url, .. } => rpc::canonical_hash(url, job.block_number),
+        Witness::Rpc { url, .. } => {
+            rpc::canonical_hash(url, job.block_number, Instant::now() + rpc::LOOKUP_BUDGET)
+        }
         Witness::Cache(_) => None,
     }
 }
@@ -942,9 +946,11 @@ fn finish(
     // canonical, and no status post may have answered 409 meanwhile.
     let mut replaced = None;
     let mut already_proved = false;
+    // A lookup never outlives the post's own budget.
+    let publish_by = Instant::now() + crate::client::POST_BUDGET;
     let outcome = post_checked(sink, Stage::Proved, &proved_body, log, &mut || {
         if let Witness::Rpc { url, .. } = &job.witness {
-            match rpc::canonical_hash(url, n) {
+            match rpc::canonical_hash(url, n, publish_by) {
                 Some(canonical) if canonical == expected_hash => {}
                 Some(canonical) => {
                     replaced = Some(canonical);

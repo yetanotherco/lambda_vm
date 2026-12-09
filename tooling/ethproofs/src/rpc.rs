@@ -10,9 +10,16 @@ use serde_json::{Value, json};
 use crate::parse::{BlockHash, block_hash};
 
 pub fn agent() -> ureq::Agent {
+    agent_within(RPC_TIMEOUT)
+}
+
+/// An agent whose every request, connect included, ends within `limit`.
+/// ureq's connect timeout (30 s by default) otherwise outranks the request's.
+fn agent_within(limit: Duration) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .redirects(0)
-        .timeout(RPC_TIMEOUT)
+        .timeout_connect(limit)
+        .timeout(limit)
         .build()
 }
 
@@ -26,22 +33,22 @@ pub fn header(agent: &ureq::Agent, url: &str, number: u64) -> Option<Value> {
     (quantity(&header["number"])? == number).then_some(header)
 }
 
-/// How long a canonical-hash lookup keeps trying: one failed call never
-/// decides, only a hash the node returns does.
-const CANONICAL_BUDGET: Duration = Duration::from_secs(15);
+/// A canonical-hash lookup's time when its caller has no deadline of its
+/// own.
+pub const LOOKUP_BUDGET: Duration = Duration::from_secs(15);
 const CANONICAL_RETRY: Duration = Duration::from_millis(500);
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The canonical hash at `number`, retried for [`CANONICAL_BUDGET`]; `None`
-/// when no attempt got an answer.
-pub fn canonical_hash(url: &str, number: u64) -> Option<BlockHash> {
-    let deadline = Instant::now() + CANONICAL_BUDGET;
+/// The canonical hash at `number`, retried until `deadline`: one failed call
+/// never decides, only a hash the node returns does. Every attempt, connect
+/// included, ends by the deadline; `None` when none got an answer.
+pub fn canonical_hash(url: &str, number: u64, deadline: Instant) -> Option<BlockHash> {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let agent = ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout(remaining.min(RPC_TIMEOUT))
-            .build();
+        if remaining.is_zero() {
+            return None;
+        }
+        let agent = agent_within(remaining.min(RPC_TIMEOUT));
         let hash =
             header(&agent, url, number).and_then(|header| block_hash(header["hash"].as_str()?));
         if hash.is_some() || Instant::now() + CANONICAL_RETRY >= deadline {
@@ -349,6 +356,25 @@ mod tests {
         )
         .unwrap();
         worker.join().unwrap();
+    }
+
+    /// Astra R4-M1: a lookup against a node that never answers ends by its
+    /// deadline, connect and request included.
+    #[test]
+    fn a_canonical_lookup_ends_by_its_deadline() {
+        let node = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}/", node.local_addr().unwrap());
+        let start = Instant::now();
+        assert_eq!(
+            canonical_hash(&url, 7, start + Duration::from_millis(800)),
+            None
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            start.elapsed()
+        );
+        drop(node);
     }
 
     /// Invariant 3: teardown never waits for a hung upstream once replay

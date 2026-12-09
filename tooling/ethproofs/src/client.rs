@@ -6,7 +6,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
-const REQUEST_BUDGET: Duration = Duration::from_secs(60);
+/// The time for all attempts of one post, retries and their checks included.
+pub const POST_BUDGET: Duration = Duration::from_secs(60);
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(10);
@@ -153,7 +154,7 @@ impl Http {
             api_key,
             attempts: 3,
             backoff: Duration::from_millis(500),
-            budget: REQUEST_BUDGET,
+            budget: POST_BUDGET,
         })
     }
 
