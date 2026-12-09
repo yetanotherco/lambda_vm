@@ -1812,9 +1812,9 @@ fn activate_levels_memory(
 fn range_leaf_card(leaf: usize, card: usize) -> Option<u64> {
     use multilinear::gpu;
 
-    // PoC (bind chain), measure only: `LAMBDA_VM_POC_BIND_LEAFCARD=1` leaves
+    // PoC (bind chain), measure only: `POC_BIND_LEAFCARD=1` leaves
     // the pool its pages (no trim) and counts its idle pages as free.
-    let keep = std::env::var("LAMBDA_VM_POC_BIND_LEAFCARD").as_deref() == Ok("1");
+    let keep = std::env::var("POC_BIND_LEAFCARD").as_deref() == Ok("1");
     let t = std::time::Instant::now();
     let (_, _, free, total) = if keep {
         gpu::settle_card_keeping_pool()?.0
@@ -1847,14 +1847,14 @@ type EarlyAdmissionThread = std::thread::JoinHandle<Result<EarlyAdmission, Strin
 static POC_EARLY_ADMISSION: std::sync::Mutex<Option<EarlyAdmissionThread>> =
     std::sync::Mutex::new(None);
 
-/// PoC (bind chain), measure only: `LAMBDA_VM_POC_BIND_ADMIT=1` (either
+/// PoC (bind chain), measure only: `POC_BIND_ADMIT=1` (either
 /// machine). The range leaf's card admission (the context's drain, the pool's
 /// trim, the card's reading and the levels' budget and pad) starts here, at
 /// the base openings' end, on a thread of its own, beside the leaf's last
 /// pieces and its fill; [`with_range_leaf_memory`] takes it. The same drain,
 /// trim and budget, earlier.
 pub(crate) fn poc_admit_range_leaf_early(leaf: usize, clock: Clock) {
-    if std::env::var("LAMBDA_VM_POC_BIND_ADMIT").as_deref() != Ok("1")
+    if std::env::var("POC_BIND_ADMIT").as_deref() != Ok("1")
         || !multilinear::gpu::has_indexed_cards()
     {
         return;
@@ -2611,13 +2611,13 @@ pub(super) fn stream_level_over_arenas(
         from,
         ..NextStream::default()
     };
-    // PoC (bind chain), measure only: `LAMBDA_VM_POC_BIND_LEANFILL=1` (either
+    // PoC (bind chain), measure only: `POC_BIND_LEANFILL=1` (either
     // machine). The lean round tables are filled beside the execution, each
     // wave's compressions as its piece lands, as the one-machine driver's
     // level 1 does ([`super::b3l_tables::LeanFillBeside`]); the fill after the
     // last piece takes them filled. Only where they are held as records, and
     // a prefill that does not check is dropped for the whole fill.
-    let lean_beside = std::env::var("LAMBDA_VM_POC_BIND_LEANFILL").as_deref() == Ok("1")
+    let lean_beside = std::env::var("POC_BIND_LEANFILL").as_deref() == Ok("1")
         && super::b3l_tables::fill_hold() == super::b3l_tables::B3lHold::Records;
     let (execution, prefilled) = std::thread::scope(|scope| {
         let mut ex = StreamedExecution::new_pieced_in_order(

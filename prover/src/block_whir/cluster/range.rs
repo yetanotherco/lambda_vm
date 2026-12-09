@@ -1727,14 +1727,14 @@ pub(super) fn assemble(
     Ok((laid, plan))
 }
 
-/// PoC (bind chain), measure only: `LAMBDA_VM_POC_BIND_GLOBALS=1` on the
+/// PoC (bind chain), measure only: `POC_BIND_GLOBALS=1` on the
 /// coordinator. Its last groups before Bind (the finish group, the global
 /// groups) have their tables materialized in parallel, the global groups off
 /// the commit chain, and DECODE's counts are added on the pool's threads.
 /// Same tables, same commit order, same labels: the proof's bytes do not move.
 pub(in crate::block_whir) fn poc_bind_globals() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LAMBDA_VM_POC_BIND_GLOBALS").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("POC_BIND_GLOBALS").as_deref() == Ok("1"))
 }
 
 /// PoC (bind chain): a group's witness tables materialized on the pool's

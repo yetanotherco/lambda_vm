@@ -4976,12 +4976,12 @@ fn serve_assigned(
             if fault_is("weakened-leaf") {
                 return None;
             }
-            // PoC (bind chain), measure only: `LAMBDA_VM_POC_BIND_WLEAF=1` on
+            // PoC (bind chain), measure only: `POC_BIND_WLEAF=1` on
             // the worker. Its leaf chain starts at Bind with the sealed plan's
             // prepared roots (the derivation at Bind, as when no chain was
             // started) and does not commit the prepared tables on its host
             // from Assign.
-            if std::env::var("LAMBDA_VM_POC_BIND_WLEAF").as_deref() == Ok("1") {
+            if std::env::var("POC_BIND_WLEAF").as_deref() == Ok("1") {
                 return None;
             }
             owns.then(|| {

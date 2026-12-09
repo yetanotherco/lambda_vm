@@ -1214,10 +1214,10 @@ fn prove_range_wrap(
             )?;
             Ok::<_, String>((grouped, digest))
         };
-        // PoC (bind chain), measure only: `LAMBDA_VM_POC_BIND_WRAPCLAIMS=1`
+        // PoC (bind chain), measure only: `POC_BIND_WRAPCLAIMS=1`
         // (coordinator) derives them on a thread of its own beside the next
         // level's commit and prove; the same check still precedes the file.
-        let beside = std::env::var("LAMBDA_VM_POC_BIND_WRAPCLAIMS").as_deref() == Ok("1");
+        let beside = std::env::var("POC_BIND_WRAPCLAIMS").as_deref() == Ok("1");
         let child = range_wrap_child(plan, artifacts, points.sets.len());
         let (next, next_proof, (grouped, digest)) = std::thread::scope(|scope| {
             let derived_beside = beside.then(|| scope.spawn(|| derive()));
