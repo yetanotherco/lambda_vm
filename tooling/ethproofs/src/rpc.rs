@@ -81,7 +81,12 @@ pub fn quantity(value: &Value) -> Option<u64> {
 const RELAY_CONNECTIONS: usize = 8;
 const RELAY_POLL: Duration = Duration::from_millis(20);
 const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_RPC_REQUEST_BYTES: u64 = 16 << 20;
+/// The largest request body the relay forwards. Replay's JSON-RPC calls
+/// (`debug_executionWitness`, `eth_*`) are a few hundred bytes. The bound
+/// keeps the upstream write to one small write that fits in a socket's send
+/// buffer: ureq sets a reused (pooled) connection's timeouts only after it
+/// writes the request, so a larger write could block past the stage deadline.
+const MAX_RPC_REQUEST_BYTES: u64 = 64 << 10;
 const MAX_RPC_HEAD_BYTES: usize = 64 << 10;
 
 /// Serve replay's JSON-RPC requests on loopback while `replay` runs. Each
@@ -136,6 +141,12 @@ impl Relay {
                 .local_addr()
                 .map_err(|e| format!("cannot start the RPC relay: {e}"))?
         );
+        // One agent for the relay: its pooled connections spare each request
+        // a DNS lookup, a TCP connect and a TLS handshake.
+        let agent = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(RELAY_CONNECT_TIMEOUT)
+            .build();
         let stop = Arc::new(AtomicBool::new(false));
         let live = Arc::new(AtomicUsize::new(0));
         let accepting = Live::new(&live);
@@ -153,12 +164,12 @@ impl Relay {
                         continue;
                     }
                     let serving = Live::new(&count);
-                    let upstream = upstream.clone();
+                    let (agent, upstream) = (agent.clone(), upstream.clone());
                     let _ = thread::Builder::new()
                         .name("rpc-relay".into())
                         .spawn(move || {
                             let _serving = serving;
-                            let _ = serve(stream, &upstream, deadline);
+                            let _ = serve(stream, &agent, &upstream, deadline);
                         });
                 }
                 drop(accepting);
@@ -246,7 +257,12 @@ fn body_length(head: &str) -> Result<u64, u16> {
     }
 }
 
-fn serve(stream: TcpStream, upstream: &str, deadline: Instant) -> io::Result<()> {
+fn serve(
+    stream: TcpStream,
+    agent: &ureq::Agent,
+    upstream: &str,
+    deadline: Instant,
+) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     let mut local = Local { stream, deadline };
     let mut bytes = Vec::new();
@@ -279,17 +295,19 @@ fn serve(stream: TcpStream, upstream: &str, deadline: Instant) -> io::Result<()>
     }
 
     let remaining = local.remaining()?;
-    // A fresh connection for each request, never a pooled one: ureq sets a
-    // new socket's timeouts from the request's deadline before it writes,
-    // but clears them on a pooled one and writes before setting them again.
-    // The connect and the whole request, reply body included, end by the
-    // stage deadline.
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .max_idle_connections(0)
-        .max_idle_connections_per_host(0)
-        .timeout_connect(remaining.min(RELAY_CONNECT_TIMEOUT))
-        .build();
+    // ureq's connect timeout outranks the request's: near the deadline, a
+    // one-off agent caps the connect at what is left. The request timeout
+    // bounds the reply, its body included.
+    let short;
+    let agent = if remaining < RELAY_CONNECT_TIMEOUT {
+        short = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(remaining)
+            .build();
+        &short
+    } else {
+        agent
+    };
     let response = agent
         .post(upstream)
         .timeout(remaining)
@@ -363,11 +381,12 @@ mod tests {
     /// deadline, connect and request included.
     #[test]
     fn a_canonical_lookup_ends_by_its_deadline() {
-        let node = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let url = format!("http://{}/", node.local_addr().unwrap());
+        // TEST-NET-1 (RFC 5737): a connect there is never answered, so only
+        // the connect cap ends it (ureq's own default is 30 s).
+        let url = "http://192.0.2.1:9/";
         let start = Instant::now();
         assert_eq!(
-            canonical_hash(&url, 7, start + Duration::from_millis(800)),
+            canonical_hash(url, 7, start + Duration::from_millis(800)),
             None
         );
         assert!(
@@ -375,18 +394,37 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
-        drop(node);
+    }
+
+    /// The test's end of a connection, or a panic after `limit`: a fixture
+    /// never hangs the test.
+    fn accept_within(listener: &TcpListener, limit: Duration) -> TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + limit;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    return stream;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "no connection within {limit:?}");
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("accept failed: {error}"),
+            }
+        }
     }
 
     /// Invariant 3: teardown never waits for a hung upstream once replay
     /// has returned.
     #[test]
     fn relay_teardown_does_not_wait_for_a_hung_upstream() {
-        let upstream = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let url = format!("http://{}/", upstream.local_addr().unwrap());
         let (accepted, connected) = std::sync::mpsc::channel();
         let holder = thread::spawn(move || {
-            let (connection, _) = upstream.accept().unwrap();
+            let connection = accept_within(&upstream, Duration::from_secs(5));
             accepted.send(()).unwrap();
             // Hold the connection, unanswered, until the test ends.
             thread::sleep(Duration::from_secs(3));
@@ -481,39 +519,99 @@ mod tests {
         drop((stalled_read, stalled_write));
     }
 
-    /// Astra R4-M2: an upstream that stops reading a large request holds no
-    /// relay thread past the deadline.
+    /// Reads one request off `stream`: its head and its Content-Length body.
+    fn read_request(stream: &mut TcpStream) -> io::Result<()> {
+        let mut head = Vec::new();
+        let mut byte = [0u8];
+        while !head.ends_with(b"\r\n\r\n") {
+            if stream.read(&mut byte)? == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            head.push(byte[0]);
+        }
+        let length = String::from_utf8_lossy(&head)
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0);
+        stream.read_exact(&mut vec![0; length])
+    }
+
+    /// Astra R4-M2, Fable R5 L2: the relay reuses its upstream connection,
+    /// and a reused connection whose upstream stops answering holds no relay
+    /// thread past the deadline.
     #[test]
-    fn an_upstream_that_stops_reading_holds_no_thread_past_the_deadline() {
+    fn a_reused_upstream_connection_ends_by_the_deadline() {
         let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let url = format!("http://{}/", upstream.local_addr().unwrap());
+        let (second, reused) = std::sync::mpsc::channel();
         let holder = thread::spawn(move || {
-            // Accepted, never read, held until the test ends.
-            let (connection, _) = upstream.accept().unwrap();
-            thread::sleep(Duration::from_secs(3));
-            drop(connection);
+            let mut connection = accept_within(&upstream, Duration::from_secs(5));
+            read_request(&mut connection).unwrap();
+            let reply = r#"{"result":"0x1"}"#;
+            write!(
+                connection,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+            // The second request on the same connection, never answered.
+            connection
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            second.send(read_request(&mut connection).is_ok()).unwrap();
+            thread::sleep(Duration::from_secs(7));
         });
+        // Past the connect timeout: in its last 5 s a request takes a
+        // one-off agent, which reuses nothing.
         let start = Instant::now();
-        let relay = Relay::start(&url, start + Duration::from_millis(500)).unwrap();
-        let address = relay.url.trim_start_matches("http://").to_owned();
-        let body = vec![b' '; 12 << 20];
-        let client = thread::spawn(move || {
-            let mut local = TcpStream::connect(address).unwrap();
-            let head = format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n", body.len());
-            let _ = local.write_all(head.as_bytes());
-            let _ = local.write_all(&body);
-            thread::sleep(Duration::from_secs(3));
-        });
+        let relay = Relay::start(&url, start + Duration::from_millis(5500)).unwrap();
+        assert_eq!(
+            rpc_result(&agent(), &relay.url, "eth_chainId", json!([])),
+            Some(json!("0x1"))
+        );
+        let local_url = relay.url.clone();
+        let client =
+            thread::spawn(move || rpc_result(&agent(), &local_url, "eth_chainId", json!([])));
+        assert_eq!(reused.recv_timeout(Duration::from_secs(5)), Ok(true));
         while relay.live.load(Ordering::SeqCst) > 0 {
             assert!(
-                start.elapsed() < Duration::from_secs(2),
+                start.elapsed() < Duration::from_millis(6500),
                 "{} relay threads alive after the deadline",
                 relay.live.load(Ordering::SeqCst)
             );
             thread::sleep(Duration::from_millis(10));
         }
-        client.join().unwrap();
+        assert_eq!(client.join().unwrap(), None);
         holder.join().unwrap();
+    }
+
+    /// A body over the bound is refused before anything reaches upstream.
+    #[test]
+    fn a_request_body_over_64_kib_is_refused() {
+        let relay = Relay::start(
+            "http://192.0.2.1:9/",
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        let mut local = TcpStream::connect(relay.url.trim_start_matches("http://")).unwrap();
+        local
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        // The head alone is refused: a body the relay never reads would
+        // reset the connection under its reply.
+        write!(
+            local,
+            "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            (64 << 10) + 1
+        )
+        .unwrap();
+        let mut reply = String::new();
+        let _ = local.read_to_string(&mut reply);
+        assert!(reply.starts_with("HTTP/1.1 413 "), "{reply}");
     }
 
     #[test]
