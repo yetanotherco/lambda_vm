@@ -373,35 +373,61 @@ fn no_response(transport: &ureq::Transport) -> bool {
     }
 }
 
-/// Refuses, at start, a fallback on another chain than mainnet or than the
-/// primary: the fallback is idle until an outage, so a wrong one would
-/// otherwise go unnoticed until then. A source that does not answer is not
-/// refused; the fallback's silence is logged.
+/// How long the start waits for both chain ids.
+const CHAIN_CHECK_WAIT: Duration = Duration::from_secs(15);
+
+/// Refuses, at start, a source positively on another chain than mainnet:
+/// the fallback is idle until an outage, so a wrong one would otherwise go
+/// unnoticed until then. Both are asked at once and the start waits at most
+/// [`CHAIN_CHECK_WAIT`]; a source that does not answer by then is logged
+/// and not refused.
 pub fn check_fallback_chain(primary: &str, fallback: &str) -> Result<(), String> {
+    check_chains(
+        (agent(), primary),
+        (fallback_agent(), fallback),
+        CHAIN_CHECK_WAIT,
+    )
+}
+
+fn check_chains(
+    primary: (ureq::Agent, &str),
+    fallback: (ureq::Agent, &str),
+    wait: Duration,
+) -> Result<(), String> {
     const MAINNET: u64 = 1;
-    let chain = |agent: ureq::Agent, url: &str| {
-        rpc_result(&agent, url, "eth_chainId", json!([])).and_then(|id| quantity(&id))
-    };
-    let (primary, fallback) = thread::scope(|scope| {
-        let primary = scope.spawn(|| chain(agent(), primary));
-        let fallback = chain(fallback_agent(), fallback);
-        (primary.join().ok().flatten(), fallback)
-    });
-    match (primary, fallback) {
-        (_, Some(fallback)) if fallback != MAINNET => Err(format!(
-            "the fallback RPC is on chain {fallback}, not mainnet"
-        )),
-        (Some(primary), Some(fallback)) if primary != fallback => Err(format!(
-            "the fallback RPC is on chain {fallback}, the primary on chain {primary}"
-        )),
-        (_, None) => {
-            eprintln!(
-                "ETHPROOFS cannot read the fallback RPC's chain id at start; it is not checked"
-            );
-            Ok(())
-        }
-        _ => Ok(()),
+    let until = Instant::now() + wait;
+    let (sender, results) = std::sync::mpsc::channel();
+    for (index, (agent, url)) in [primary, fallback].into_iter().enumerate() {
+        let (sender, url) = (sender.clone(), url.to_owned());
+        // Detached: a probe held by the system resolver (the primary's has
+        // no bound on DNS) must not hold the start.
+        let _ = thread::Builder::new()
+            .name("rpc-chain".into())
+            .spawn(move || {
+                let id =
+                    rpc_result(&agent, &url, "eth_chainId", json!([])).and_then(|id| quantity(&id));
+                let _ = sender.send((index, id));
+            });
     }
+    drop(sender);
+    let mut ids = [None, None];
+    while let Ok((index, id)) =
+        results.recv_timeout(until.saturating_duration_since(Instant::now()))
+    {
+        ids[index] = id;
+    }
+    for (id, name) in ids.into_iter().zip(["primary", "fallback"]) {
+        match id {
+            Some(id) if id != MAINNET => {
+                return Err(format!("the {name} RPC is on chain {id}, not mainnet"));
+            }
+            Some(_) => {}
+            None => eprintln!(
+                "ETHPROOFS cannot read the {name} RPC's chain id at start; it is not checked"
+            ),
+        }
+    }
+    Ok(())
 }
 
 pub fn rpc_result(agent: &ureq::Agent, url: &str, method: &str, params: Value) -> Option<Value> {
@@ -2509,7 +2535,29 @@ mod tests {
         assert_eq!(LOOKUPS.load(Ordering::SeqCst), 2);
     }
 
-    /// A fallback on another chain is refused at start, without naming
+    /// Astra R2 M2: the start waits for the chain ids at most its wait,
+    /// even when neither source answers (here both hang well past it).
+    #[test]
+    fn the_chain_check_at_start_is_bounded() {
+        let hanging = || serving(Duration::from_secs(20), 200, r#"{"result":"0x1"}"#);
+        let (primary, fallback) = (hanging(), hanging());
+        let start = Instant::now();
+        let checked = check_chains(
+            (agent_within(Duration::from_secs(30)), &primary.url),
+            (agent_within(Duration::from_secs(30)), &fallback.url),
+            Duration::from_millis(500),
+        );
+        assert_eq!(checked, Ok(()));
+        assert!(
+            start.elapsed() < Duration::from_millis(900),
+            "{:?}",
+            start.elapsed()
+        );
+        primary.connections_from_test();
+        fallback.connections_from_test();
+    }
+
+    /// A source on another chain is refused at start, without naming
     /// either URL; one that does not answer is not.
     #[test]
     fn a_fallback_on_another_chain_is_refused() {
@@ -2523,8 +2571,11 @@ mod tests {
         for (primary, fallback, refusal) in [
             ("0x1", Some("0x1"), None),
             ("0x1", Some("0xaa36a7"), Some("chain 11155111, not mainnet")),
-            ("0x5", Some("0x1"), Some("the primary on chain 5")),
+            ("0x5", Some("0x1"), Some("the primary RPC is on chain 5")),
             ("0x1", None, None),
+            // Astra R2 Low: a primary known to be on another chain is
+            // refused even when the fallback is silent.
+            ("0x5", None, Some("the primary RPC is on chain 5")),
         ] {
             let primary = chain(primary);
             let fallback = fallback.map(chain);
