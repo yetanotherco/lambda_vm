@@ -337,3 +337,12 @@ pub enum Error {
     #[error("round {round} opens its successor, which the round form never does")]
     SuccessorOpened { round: usize },
 }
+
+/// PoC STUB, timing only (`POC_STUB_CLOSED_RANGE=1`, closed-ranges experiment): UNSOUND on
+/// purpose. The levels above a stub's openings prove unsatisfied traces; under the stub the
+/// prover-side re-check of a batched claim lets a mismatch through so the next level still
+/// runs its full work. Off unless the variable is `1`.
+pub fn poc_closed_range_stub() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("POC_STUB_CLOSED_RANGE").as_deref() == Ok("1"))
+}
