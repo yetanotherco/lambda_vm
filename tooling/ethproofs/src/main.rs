@@ -216,8 +216,11 @@ fn run(args: Cli) -> Result<(), String> {
     let sink = make_sink()?;
     std::fs::create_dir_all(&args.work_dir)
         .map_err(|e| format!("cannot create {}: {e}", args.work_dir.display()))?;
-    pipeline::prune_runs(&args.work_dir, pipeline::RETAINED_RUNS);
-    let (run_dir, _run_lock) = pipeline::create_run(&args.work_dir)?;
+    let run_dir = tempfile::Builder::new()
+        .prefix("run-")
+        .tempdir_in(&args.work_dir)
+        .map_err(|e| format!("cannot create run directory: {e}"))?
+        .keep();
     eprintln!("Writing artifacts to {}", run_dir.display());
     // One copy of the guest and the prover for the whole run: the verifier
     // identity, the key and every prover process use the same bytes, however
