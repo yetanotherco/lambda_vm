@@ -145,6 +145,8 @@ mod levels_tests;
 
 #[cfg(test)]
 mod preprocessed_tests;
+#[cfg(test)]
+mod row_cost_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod program_fast_tests;
 #[cfg(all(test, feature = "parallel"))]
