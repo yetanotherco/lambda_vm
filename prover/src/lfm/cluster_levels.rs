@@ -727,68 +727,6 @@ fn range_leaf_bound(plan: &WhirBlockPlan, leaf: usize) -> Result<Option<Commitme
     Ok(Some(cluster_bounds(plan)?.leaves[leaf]))
 }
 
-/// A range leaf's program and arena marks, compiled and not yet prebuilt:
-/// its streamed fill can start while the prebuild runs on another thread.
-/// Both read the one program; [`CompiledLeaf::join`] takes it back once both
-/// are done.
-#[derive(Clone)]
-pub(crate) struct CompiledLeaf {
-    program: std::sync::Arc<LfmProgram>,
-    marks: Vec<u32>,
-    rounds: Option<u8>,
-    bound: Option<Commitment>,
-}
-
-/// A [`CompiledLeaf`]'s prebuild, before the program is joined back to it.
-pub(crate) struct LeafPrebuilt(WlfmPrebuild);
-
-pub(crate) fn compile_range_leaf(
-    plan: &WhirBlockPlan,
-    leaf: usize,
-    clock: Clock,
-) -> Result<CompiledLeaf, String> {
-    let (program, marks) = range_leaf_program(plan, leaf, clock)?;
-    Ok(CompiledLeaf {
-        program: std::sync::Arc::new(program),
-        marks,
-        rounds: level_rounds(plan),
-        bound: range_leaf_bound(plan, leaf)?,
-    })
-}
-
-impl CompiledLeaf {
-    /// The prebuild (and the program's validation when it runs beside).
-    pub(crate) fn prebuild(&self, clock: Clock) -> Result<LeafPrebuilt, String> {
-        let (pre, ()) = prepare_admitted(
-            &self.program,
-            (self.rounds, 1, JoinFormat::leaf(), self.bound),
-            clock,
-            Ok,
-            || Ok(()),
-        )?;
-        Ok(LeafPrebuilt(pre))
-    }
-
-    /// The leaf's arena, streamed into its execution as the pieces arrive.
-    pub(crate) fn fill(
-        &self,
-        clock: Clock,
-        pieces: impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>,
-    ) -> Result<LeafArena, String> {
-        fill_range_leaf(&self.program, &self.marks, clock, pieces)
-    }
-
-    /// The prebuilt leaf, once every other holder of the program is gone.
-    pub(crate) fn join(self, pre: LeafPrebuilt) -> Result<LeafPrebuild, String> {
-        let program = std::sync::Arc::try_unwrap(self.program)
-            .map_err(|_| "the leaf program is still shared after its prebuild")?;
-        Ok(LeafPrebuild {
-            program,
-            pre: pre.0,
-        })
-    }
-}
-
 fn range_leaf_program(
     plan: &WhirBlockPlan,
     leaf: usize,
