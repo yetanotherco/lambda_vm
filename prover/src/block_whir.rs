@@ -3441,7 +3441,20 @@ fn rest_cpu_heights(traces: &Traces, cpu_rows: usize) -> Result<Vec<usize>, Erro
 pub(crate) fn table_of_narrow<'a>(
     air: &'a dyn stark::traits::AIR<Field = F, FieldExtension = E, PublicInputs = ()>,
     trace: &mut TraceTable<F, E>,
+    shape: (usize, usize),
+) -> Result<CommittedTable<'a, F, E>, Error> {
+    table_of_narrow_checked(air, trace, shape, true)
+}
+
+/// [`table_of_narrow`], its preprocessed-column check made or not. PoC (bind
+/// chain), measure only: unchecked stands in for a check against columns kept
+/// for the process instead of regenerated at every call (the read-out it
+/// prints says what the regeneration and comparison cost when made).
+pub(crate) fn table_of_narrow_checked<'a>(
+    air: &'a dyn stark::traits::AIR<Field = F, FieldExtension = E, PublicInputs = ()>,
+    trace: &mut TraceTable<F, E>,
     (width, num_vars): (usize, usize),
+    check: bool,
 ) -> Result<CommittedTable<'a, F, E>, Error> {
     let layout = layout_of(air, width, num_vars)
         .map_err(|e| Error::Prover(format!("{}: {e:?}", air.name())))?;
@@ -3457,7 +3470,12 @@ pub(crate) fn table_of_narrow<'a>(
             packed.rows()
         )));
     }
-    for (col, expected) in air.precomputed_columns().iter().enumerate() {
+    let fixed = if check {
+        air.precomputed_columns()
+    } else {
+        Vec::new()
+    };
+    for (col, expected) in fixed.iter().enumerate() {
         let same = col < packed.cols()
             && packed
                 .column(col)

@@ -246,12 +246,24 @@ impl<'a> WitnessTable<'a> {
     }
 
     pub fn materialize(self) -> Result<CommittedTable<'a, F, E>, Error> {
+        // PoC (bind chain), measure only: `POC_BIND_GLOBALS_FIXED=1` leaves
+        // out the fixed-column self-check of the global tables (BITWISE,
+        // DECODE, the page tables), which regenerates those columns at every
+        // call: the upper bound of keeping them for the process.
+        let global = self.is_global();
+        let poc_unchecked =
+            global && std::env::var("POC_BIND_GLOBALS_FIXED").as_deref() == Ok("1");
+        let built = std::time::Instant::now();
         let (mut trace, check) = match self.data {
             WitnessData::Trace(trace, check) => (trace, check),
             WitnessData::Bitwise(bitwise) => (bitwise.materialize(), true),
             WitnessData::Chunk(chunk, form) => (chunk.materialize(form), true),
             WitnessData::Local(counts, fault) => local_trace(counts, fault)?,
         };
+        let built = built.elapsed().as_secs_f64();
+        if built > 0.02 && global {
+            eprintln!("POC BIND MATERIALIZE: {} trace made in {built:.3}s", self.air.name());
+        }
         if (trace.main_table.width, trace.main_table.height) != (self.shape.0, 1 << self.shape.1) {
             return Err(Error::Prover(format!(
                 "cluster group table {} materialized with a different shape",
@@ -261,7 +273,7 @@ impl<'a> WitnessTable<'a> {
         if trace.records_main().is_some() {
             table_of_records(self.air, &mut trace, self.shape)
         } else if trace.narrow_main().is_some() {
-            table_of_narrow(self.air, &mut trace, self.shape)
+            table_of_narrow_checked(self.air, &mut trace, self.shape, !poc_unchecked)
         } else {
             table_of_checked(self.air, &mut trace, self.shape, true, check)
         }
