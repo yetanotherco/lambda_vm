@@ -326,6 +326,37 @@ fn lookup(agent: &ureq::Agent, url: &str, number: u64) -> Lookup {
     }
 }
 
+/// Refuses, at start, a fallback on another chain than mainnet or than the
+/// primary: the fallback is idle until an outage, so a wrong one would
+/// otherwise go unnoticed until then. A source that does not answer is not
+/// refused; the fallback's silence is logged.
+pub fn check_fallback_chain(primary: &str, fallback: &str) -> Result<(), String> {
+    const MAINNET: u64 = 1;
+    let chain = |agent: ureq::Agent, url: &str| {
+        rpc_result(&agent, url, "eth_chainId", json!([])).and_then(|id| quantity(&id))
+    };
+    let (primary, fallback) = thread::scope(|scope| {
+        let primary = scope.spawn(|| chain(agent(), primary));
+        let fallback = chain(fallback_agent(), fallback);
+        (primary.join().ok().flatten(), fallback)
+    });
+    match (primary, fallback) {
+        (_, Some(fallback)) if fallback != MAINNET => Err(format!(
+            "the fallback RPC is on chain {fallback}, not mainnet"
+        )),
+        (Some(primary), Some(fallback)) if primary != fallback => Err(format!(
+            "the fallback RPC is on chain {fallback}, the primary on chain {primary}"
+        )),
+        (_, None) => {
+            eprintln!(
+                "ETHPROOFS cannot read the fallback RPC's chain id at start; it is not checked"
+            );
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 pub fn rpc_result(agent: &ureq::Agent, url: &str, method: &str, params: Value) -> Option<Value> {
     let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
     let response = agent
@@ -2248,6 +2279,42 @@ mod tests {
             [SocketAddr::from((Ipv4Addr::LOCALHOST, 9))]
         );
         assert_eq!(LOOKUPS.load(Ordering::SeqCst), 2);
+    }
+
+    /// A fallback on another chain is refused at start, without naming
+    /// either URL; one that does not answer is not.
+    #[test]
+    fn a_fallback_on_another_chain_is_refused() {
+        let chain = |id: &'static str| {
+            serving(
+                Duration::ZERO,
+                200,
+                format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{id}"}}"#).leak(),
+            )
+        };
+        for (primary, fallback, refusal) in [
+            ("0x1", Some("0x1"), None),
+            ("0x1", Some("0xaa36a7"), Some("chain 11155111, not mainnet")),
+            ("0x5", Some("0x1"), Some("the primary on chain 5")),
+            ("0x1", None, None),
+        ] {
+            let primary = chain(primary);
+            let fallback = fallback.map(chain);
+            let fallback_url = fallback.as_ref().map_or_else(refused, |up| up.url.clone());
+            let checked = check_fallback_chain(&primary.url, &fallback_url);
+            match refusal {
+                None => assert_eq!(checked, Ok(())),
+                Some(reason) => {
+                    let error = checked.unwrap_err();
+                    assert!(error.contains(reason), "{error}");
+                    assert!(!error.contains("127.0.0.1"), "{error}");
+                }
+            }
+            primary.connections_from_test();
+            if let Some(fallback) = fallback {
+                fallback.connections_from_test();
+            }
+        }
     }
 
     #[test]

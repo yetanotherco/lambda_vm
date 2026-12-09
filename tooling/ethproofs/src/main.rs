@@ -209,6 +209,14 @@ fn run(args: Cli) -> Result<(), String> {
     if let Some(url) = &args.ws_url {
         check_rpc(url, ["ws", "wss"], "--rpc.ws-url")?;
     }
+    if let Witness::Rpc {
+        url,
+        fallback: Some(fallback),
+        ..
+    } = &witness
+    {
+        rpc::check_fallback_chain(url, fallback)?;
+    }
 
     let elf = args.guest.ok_or("give --guest")?;
     if !elf.is_file() {
