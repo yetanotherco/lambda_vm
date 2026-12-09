@@ -686,8 +686,9 @@ pub(in crate::block_whir) struct Built<'a> {
     pub groups: Vec<CommitAssignment<'a>>,
     pub committed: Owned<'a>,
     /// PoC STUB (`POC_STUB_CLOSED_RANGE=1`): a non-terminal range's global
-    /// groups (BITWISE, KECCAK_RC, SHA256_K, REGISTER, HALT; DECODE dropped,
-    /// its fixed columns are the coordinator's prepared stack), kept after
+    /// lookup tables (BITWISE, KECCAK_RC, SHA256_K; DECODE dropped, its fixed
+    /// columns are the coordinator's prepared stack; REGISTER and HALT, empty
+    /// in a non-terminal range, dropped), kept after
     /// their counts are read so the range commits and opens its own copies.
     pub poc_globals: Vec<CommitAssignment<'a>>,
 }
@@ -975,7 +976,12 @@ impl<'a> Built<'a> {
                     add_global(&mut counts, table)?;
                 }
                 if keep {
-                    group.witness.retain(|table| table.air.name() != "DECODE");
+                    group.witness.retain(|table| {
+                        let name = table.air.name();
+                        name == "BITWISE"
+                            || name == "KECCAK_RC"
+                            || family(name) == crate::tables::sha256_k::NAME
+                    });
                     if !group.witness.is_empty() {
                         self.poc_globals.push(group);
                     }
