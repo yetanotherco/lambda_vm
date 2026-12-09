@@ -148,17 +148,91 @@ pub(super) fn floor_windows(window: usize) -> usize {
     (FLOOR_CYCLES / window).max(1)
 }
 
+/// The most cycles a count runs: the block's clock limit, past which no block
+/// proves (`HISTORY_MAX_CYCLES + 1`, the CPU rows a block may have).
+const MAX_COUNT_CYCLES: u64 = executor::vm::history::HISTORY_MAX_CYCLES + 1;
+
+/// When a count gives up, read before each window: past its attempt's
+/// deadline, once its attempt is cancelled, or once it has run
+/// [`MAX_COUNT_CYCLES`] without the guest halting. Each ends the count with
+/// the attempt's error; the count is not restarted.
+#[derive(Clone, Copy)]
+pub(crate) struct Stop<'a> {
+    deadline: Option<Instant>,
+    cancelled: &'a dyn Fn() -> bool,
+    max_cycles: u64,
+}
+
+fn never() -> bool {
+    false
+}
+
+impl<'a> Stop<'a> {
+    /// No deadline and no cancellation: the clock limit alone (a count with
+    /// no attempt around it, the local reference's).
+    pub(crate) const UNBOUNDED: Stop<'static> = Stop {
+        deadline: None,
+        cancelled: &never,
+        max_cycles: MAX_COUNT_CYCLES,
+    };
+
+    /// The attempt's deadline and its cancellation.
+    pub(crate) fn new(deadline: Instant, cancelled: &'a dyn Fn() -> bool) -> Self {
+        Self {
+            deadline: Some(deadline),
+            cancelled,
+            max_cycles: MAX_COUNT_CYCLES,
+        }
+    }
+
+    /// A test's clock limit in place of the block's.
+    #[cfg(test)]
+    pub(crate) fn with_max_cycles(self, max_cycles: u64) -> Self {
+        Self { max_cycles, ..self }
+    }
+
+    /// The cycles the next window may run, at most `window` with `seen`
+    /// cycles run so far, or why the count ends here.
+    fn window(&self, window: usize, seen: u64) -> Result<usize, Error> {
+        let stopped = |why: &str| Err(Error::Prover(format!("the cut's count stopped: {why}")));
+        if (self.cancelled)() {
+            return stopped("its attempt was cancelled");
+        }
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return stopped("its attempt's deadline passed");
+        }
+        match self.max_cycles.saturating_sub(seen) {
+            0 => stopped(&format!("the guest ran {seen} cycles without halting")),
+            left => Ok(usize::try_from(left).map_or(window, |left| window.min(left))),
+        }
+    }
+}
+
+/// Why [`count`] gave no counts.
+#[derive(Debug)]
+pub(super) enum CountEnd {
+    /// The translated pass could not be built, or its run failed: the plain
+    /// interpreter counts the windows ([`even_cuts`]).
+    Refused(Error),
+    /// The attempt's own end ([`Stop`]): no recount.
+    Stopped(Error),
+}
+
 /// The count pass: the block's state-only run, a window at a time.
 /// `on_window(seen)` is called after each window with the windows counted
-/// so far.
+/// so far. `stop` is read before each window.
 pub(super) fn count(
     program: &Elf,
     input: &[u8],
     window: usize,
+    stop: &Stop<'_>,
     mut on_window: impl FnMut(&Counts),
-) -> Result<Counts, Error> {
+) -> Result<Counts, CountEnd> {
     let failed = |e: executor::vm::execution::ExecutorError| {
-        Error::Prover(format!("the cut's count pass: {e}"))
+        CountEnd::Refused(Error::Prover(format!("the cut's count pass: {e}")))
     };
     let mut vm = new_pass(program, input).map_err(failed)?;
     // Whether the pass runs native code: an image refused (over the
@@ -171,11 +245,14 @@ pub(super) fn count(
     vm.enable_ecall_counts();
     let mut counts = Counts::default();
     let mut before = EcallCounts::default();
+    let mut seen = 0;
     loop {
-        let cycles = advance(&mut vm, window).map_err(failed)?;
+        let limit = stop.window(window, seen).map_err(CountEnd::Stopped)?;
+        let cycles = advance(&mut vm, limit).map_err(failed)?;
         if cycles == 0 {
             break;
         }
+        seen += cycles as u64;
         let now = vm.ecall_counts().cloned().unwrap_or_default();
         let mut window_calls = EcallCounts {
             other: now.other - before.other,
@@ -869,16 +946,18 @@ fn placed_cuts(
 }
 
 /// The cuts the rule places for `workers` workers over the block: the pass,
-/// the selected model, and the log line.
+/// the selected model, and the log line. `stop` ends the pass and its
+/// fallback ([`Stop`]).
 pub(crate) fn rule_cuts(
     program: &Elf,
     input: &[u8],
     window: usize,
     workers: usize,
     rule: &CutRule,
+    stop: &Stop<'_>,
 ) -> Result<Vec<usize>, Error> {
     let t = Instant::now();
-    match count(program, input, window, |_| {}) {
+    match count(program, input, window, stop, |_| {}) {
         Ok(counts) => Ok(placed_cuts(
             &counts,
             workers,
@@ -886,7 +965,10 @@ pub(crate) fn rule_cuts(
             rule,
             t.elapsed().as_secs_f64(),
         )),
-        Err(refused) => even_cuts(program, input, window, workers, &refused),
+        Err(CountEnd::Refused(refused)) => {
+            even_cuts(program, input, window, workers, &refused, stop)
+        }
+        Err(CountEnd::Stopped(error)) => Err(error),
     }
 }
 
@@ -894,17 +976,18 @@ pub(crate) fn rule_cuts(
 /// of its run): the block's windows counted by the plain interpreter, and the
 /// cuts that give each machine as many windows ([`even`]). Every machine that
 /// refuses alike takes the same cuts, and the attempt goes on; one log line
-/// says so. An error of the interpreter too (the guest's own) is the
-/// attempt's.
+/// says so. An error of the interpreter too (the guest's own), or its `stop`,
+/// is the attempt's.
 fn even_cuts(
     program: &Elf,
     input: &[u8],
     window: usize,
     workers: usize,
     refused: &Error,
+    stop: &Stop<'_>,
 ) -> Result<Vec<usize>, Error> {
     let t = Instant::now();
-    let windows = count_windows(program, input, window)?;
+    let windows = count_windows(program, input, window, stop)?;
     let cuts = even(windows, workers);
     EVEN_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     eprintln!(
@@ -922,14 +1005,24 @@ pub(crate) fn even_fallbacks() -> usize {
     EVEN_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The block's windows of `window` cycles, by the plain interpreter.
-fn count_windows(program: &Elf, input: &[u8], window: usize) -> Result<usize, Error> {
+/// The block's windows of `window` cycles, by the plain interpreter, `stop`
+/// read before each window.
+fn count_windows(
+    program: &Elf,
+    input: &[u8],
+    window: usize,
+    stop: &Stop<'_>,
+) -> Result<usize, Error> {
     let failed = |e: executor::vm::execution::ExecutorError| {
         Error::Prover(format!("the cut's window count: {e}"))
     };
     let mut vm = FastExecutor::new(program, input.to_vec()).map_err(failed)?;
     let mut windows = 0;
-    while vm.resume_with_limit(window).map_err(failed)?.is_some() {
+    while vm.pc() != 0 {
+        let limit = stop.window(window, vm.cycles())?;
+        if vm.resume_with_limit(limit).map_err(failed)?.is_none() {
+            break;
+        }
         windows += 1;
     }
     Ok(windows)
@@ -1001,6 +1094,7 @@ impl Lower {
 /// [`rule_cuts`] for a range that runs before its cut is known
 /// ([`super::range::LateCut`]): the bound as the pass goes, then the cut that
 /// range waits for (`side`), after `before` has seen it. Returns every cut.
+/// `stop` ends the pass and its fallback ([`Stop`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn place_late(
     program: &Elf,
@@ -1010,6 +1104,7 @@ pub(super) fn place_late(
     side: LateSide,
     late: &super::range::LateCut,
     rule: &CutRule,
+    stop: &Stop<'_>,
     before: impl FnOnce(usize),
 ) -> Result<Vec<usize>, Error> {
     // A pass that starts late, so its range reaches the cut first.
@@ -1021,7 +1116,7 @@ pub(super) fn place_late(
     let placement = rule.placement();
     let mut lower = Lower::new();
     let mut staged = LowerStaged::new();
-    let counts = count(program, input, window, |counts| {
+    let counts = count(program, input, window, stop, |counts| {
         let bound = match &placement {
             Placement::Sum(w) => lower.advance(counts, window, workers, w),
             Placement::Staged(m) => staged.advance(counts, window, workers, m),
@@ -1036,7 +1131,10 @@ pub(super) fn place_late(
             rule,
             t.elapsed().as_secs_f64(),
         )),
-        Err(refused) => even_cuts(program, input, window, workers, &refused),
+        Err(CountEnd::Refused(refused)) => {
+            even_cuts(program, input, window, workers, &refused, stop)
+        }
+        Err(CountEnd::Stopped(error)) => Err(error),
     };
     #[cfg_attr(not(test), allow(unused_mut))]
     let mut cuts = match placed {
@@ -1080,6 +1178,19 @@ pub(super) fn describe(counts: &Counts, placed: &Placed, seconds: f64, weights: 
         placed.cuts,
         placed.times.iter().map(|&t| t / 1000).collect::<Vec<_>>(),
     )
+}
+
+/// `addi a0,a0,1; jal zero,-4`: a guest that never halts (a test's).
+#[cfg(test)]
+pub(super) fn endless() -> Elf {
+    Elf {
+        entry_point: 4,
+        data: vec![executor::elf::Segment {
+            base_addr: 4,
+            values: vec![0x0015_0513, 0xffdf_f06f],
+            is_executable: true,
+        }],
+    }
 }
 
 #[cfg(test)]
@@ -1531,6 +1642,51 @@ mod tests {
         assert_eq!(Staged::from_text(&called.to_text()).unwrap(), called);
     }
 
+    /// A count of a guest that never halts ends with the attempt's error at
+    /// the clock limit, at its attempt's cancellation and at its deadline, in
+    /// the translated pass and in the interpreter's window count alike (off
+    /// Linux x86-64 the pass refuses and the interpreter counts); the pass's
+    /// end is not counted again.
+    ///
+    /// Mutation: the clock limit, the cancellation or the deadline dropped
+    /// from `Stop::window` (the count runs on to the block's clock limit, and
+    /// the message names another end).
+    #[test]
+    fn a_count_of_a_guest_that_never_halts_stops_at_its_limit_cancellation_and_deadline() {
+        let program = endless();
+        let limited = Stop::UNBOUNDED.with_max_cycles(1 << 14);
+        let error = count_windows(&program, &[], 1 << 10, &limited).unwrap_err();
+        assert!(
+            error.to_string().contains("16384 cycles without halting"),
+            "{error}"
+        );
+        let error = rule_cuts(&program, &[], 1 << 10, 1, &CutRule::Sum, &limited).unwrap_err();
+        assert!(error.to_string().contains("without halting"), "{error}");
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert!(matches!(
+            count(&program, &[], 1 << 10, &limited, |_| {}),
+            Err(CountEnd::Stopped(_))
+        ));
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let stopped = || cancelled.load(std::sync::atomic::Ordering::Relaxed);
+        let far = Instant::now() + std::time::Duration::from_secs(600);
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            let stop = Stop::new(far, &stopped);
+            let error = rule_cuts(&program, &[], 1 << 12, 1, &CutRule::Sum, &stop).unwrap_err();
+            assert!(error.to_string().contains("was cancelled"), "{error}");
+        });
+        let soon = Instant::now() + std::time::Duration::from_millis(100);
+        let stop = Stop::new(soon, &never);
+        let error = rule_cuts(&program, &[], 1 << 12, 1, &CutRule::Sum, &stop).unwrap_err();
+        assert!(error.to_string().contains("deadline passed"), "{error}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+
     /// The pass over a test program, twice: the same counts both times, its
     /// cycles the run's, its ECALLs seen.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1538,8 +1694,8 @@ mod tests {
     fn the_count_pass_is_deterministic_and_counts_every_cycle() {
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
         let program = Elf::load(&elf).expect("the test program");
-        let a = count(&program, &[], 4, |_| {}).expect("the pass");
-        let b = count(&program, &[], 4, |_| {}).expect("the pass");
+        let a = count(&program, &[], 4, &Stop::UNBOUNDED, |_| {}).expect("the pass");
+        let b = count(&program, &[], 4, &Stop::UNBOUNDED, |_| {}).expect("the pass");
         assert_eq!(a, b);
         assert!(a.windows() > 1);
         assert!(a.cycles[..a.windows() - 1].iter().all(|&c| c == 4));
@@ -1562,7 +1718,8 @@ mod tests {
             let program = Elf::load(&std::fs::read(elf).unwrap()).unwrap();
             let input = std::fs::read(input).unwrap();
             let t = Instant::now();
-            let counts = count(&program, &input, window, |_| {}).expect("the pass");
+            let counts =
+                count(&program, &input, window, &Stop::UNBOUNDED, |_| {}).expect("the pass");
             let seconds = t.elapsed().as_secs_f64();
             for i in 0..counts.windows() {
                 let c = &counts.calls[i];

@@ -3772,14 +3772,14 @@ mod tcp {
     #[test]
     #[ignore = "two prover processes and the serial range reference"]
     fn staged_cut_tcp_matches_one_process_reference() {
-        use crate::block_whir::cluster::cut::{CutRule, Staged, rule_cuts};
+        use crate::block_whir::cluster::cut::{CutRule, Staged, Stop, rule_cuts};
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
         let program = executor::elf::Elf::load(&elf).unwrap();
         let window = 1 << options().window_log2.unwrap();
         let mut weights = Staged::fitted();
         weights.id = "test-weights".into();
         let rule = CutRule::Staged(std::sync::Arc::new(weights.clone()));
-        let cuts = rule_cuts(&program, &[], window, 1, &rule).unwrap();
+        let cuts = rule_cuts(&program, &[], window, 1, &rule, &Stop::UNBOUNDED).unwrap();
         STAGED_WEIGHTS.with(|w| *w.borrow_mut() = Some(weights));
         let actual = proof(STAGED, None);
         STAGED_WEIGHTS.with(|w| *w.borrow_mut() = None);
@@ -3799,6 +3799,7 @@ mod tcp {
             window,
             1,
             &crate::block_whir::cluster::cut::CutRule::Sum,
+            &crate::block_whir::cluster::cut::Stop::UNBOUNDED,
         )
         .unwrap()
     }
@@ -3866,7 +3867,7 @@ mod tcp {
     #[test]
     #[ignore = "three prover processes and the serial range reference"]
     fn a_one_window_block_proves_under_a_placed_cut_on_two_and_three_machines() {
-        use crate::block_whir::cluster::cut::{CutRule, rule_cuts};
+        use crate::block_whir::cluster::cut::{CutRule, Stop, rule_cuts};
         for word in [
             "LAMBDA_VM_DETERMINISTIC_GRIND",
             "LAMBDA_VM_FIXED_TRACE_HASH",
@@ -3888,7 +3889,8 @@ mod tcp {
                 } else {
                     CutRule::Sum
                 };
-                let cuts = rule_cuts(&program, &[], 1 << 8, workers, &rule).unwrap();
+                let cuts =
+                    rule_cuts(&program, &[], 1 << 8, workers, &rule, &Stop::UNBOUNDED).unwrap();
                 assert_eq!(cuts, (1..=workers).collect::<Vec<_>>(), "{case}");
                 let words = vec![if staged { STAGED[0] } else { AUTO[0] }; workers];
                 if staged {

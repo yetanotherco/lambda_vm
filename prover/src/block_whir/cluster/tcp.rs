@@ -332,6 +332,7 @@ impl Topology {
             window,
             self.workers(),
             &self.cut_rule,
+            &super::cut::Stop::UNBOUNDED,
         )
         .map_err(|e| e.to_string())
     }
@@ -3679,9 +3680,11 @@ fn serve_attempt(
     let early_late = range::LateCut::new(commit_deadline);
     let result = std::thread::scope(|scope| {
         let early = auto.then(|| {
-            let (inputs, early_late) = (&inputs, &early_late);
+            let (inputs, early_late, cancelled) = (&inputs, &early_late, &cancelled);
             EarlyPass::spawn(scope, early_late, clock, move |late| {
                 let (workers, rule) = (topology.workers(), topology.cut_rule());
+                let stopped = || late.cancelled() || cancelled.load(Ordering::Relaxed);
+                let stop = super::cut::Stop::new(late.deadline(), &stopped);
                 if id == 0 {
                     super::cut::place_late(
                         program,
@@ -3691,10 +3694,11 @@ fn serve_attempt(
                         super::cut::LateSide::End,
                         late,
                         rule,
+                        &stop,
                         |_| {},
                     )
                 } else {
-                    super::cut::rule_cuts(program, inputs, window, workers, rule)
+                    super::cut::rule_cuts(program, inputs, window, workers, rule, &stop)
                 }
             })
         });
@@ -3821,14 +3825,27 @@ fn serve_attempt(
 /// [`range::LateCut`] follows ([`Self::follow`]); the cuts it returns are the
 /// attempt's. Prover-side scheduling only: the same pass places the same
 /// cuts.
+///
+/// A pass whose cuts no one reads (dropped unjoined, its attempt ended or
+/// unwound first) is cancelled ([`range::LateCut::cancel`]) and stops at its
+/// next window: the scope joining it is not held to the pass's end.
 pub(in crate::block_whir) struct EarlyPass<'scope> {
     late: &'scope range::LateCut,
-    cuts: std::thread::ScopedJoinHandle<'scope, Result<Vec<usize>, Error>>,
+    cuts: Option<std::thread::ScopedJoinHandle<'scope, Result<Vec<usize>, Error>>>,
+}
+
+impl Drop for EarlyPass<'_> {
+    fn drop(&mut self) {
+        if self.cuts.is_some() {
+            self.late.cancel();
+        }
+    }
 }
 
 impl<'scope> EarlyPass<'scope> {
     /// Runs `pass` on its own thread of `scope` against `late`, marking
-    /// `count-pass-start` and, once it places the cuts, `cut-placed`.
+    /// `count-pass-start` and, once it places the cuts, `cut-placed`. The
+    /// pass stops at `late`'s cancellation.
     fn spawn(
         scope: &'scope std::thread::Scope<'scope, '_>,
         late: &'scope range::LateCut,
@@ -3845,25 +3862,36 @@ impl<'scope> EarlyPass<'scope> {
             }
             placed
         });
-        Self { late, cuts }
+        Self {
+            late,
+            cuts: Some(cuts),
+        }
+    }
+
+    /// The cut this pass places, which [`range::LateCut::cancel`] stops.
+    fn source(&self) -> &'scope range::LateCut {
+        self.late
     }
 
     /// The range's `late` takes this pass's bounds and cut as they come,
-    /// `before` seeing the cut first; then the pass's cuts.
+    /// `before` seeing the cut first; then the pass's cuts. A follow that
+    /// ends without the cut (the range's deadline, or its cancellation)
+    /// stops the pass before joining it.
     fn follow(
         self,
         late: &range::LateCut,
         before: impl FnOnce(usize),
     ) -> Result<Vec<usize>, Error> {
         late.follow(self.late, before);
+        // A pass that set its cut has ended: this stops only one still counting.
+        self.late.cancel();
         self.cuts()
     }
 
     /// The pass's cuts, once it ends.
-    fn cuts(self) -> Result<Vec<usize>, Error> {
-        self.cuts
-            .join()
-            .map_err(|_| fail("the count pass panicked"))?
+    fn cuts(mut self) -> Result<Vec<usize>, Error> {
+        let cuts = self.cuts.take().expect("a pass joined once");
+        cuts.join().map_err(|_| fail("the count pass panicked"))?
     }
 }
 
@@ -3912,6 +3940,7 @@ pub(crate) fn prove_range_levels(
             &mut |clock| {
                 if cuts.is_empty() {
                     early = Some(EarlyPass::spawn(outer, early_late, clock, move |late| {
+                        let stopped = || late.cancelled();
                         super::cut::place_late(
                             program,
                             input,
@@ -3920,6 +3949,7 @@ pub(crate) fn prove_range_levels(
                             super::cut::LateSide::Start,
                             late,
                             topology.cut_rule(),
+                            &super::cut::Stop::new(late.deadline(), &stopped),
                             |_| {},
                         )
                     }));
@@ -4175,8 +4205,13 @@ fn prove_ranges_with(
     // the others: the peers are closed and the build stops at
     // its next window or streamed group.
     let failure = OnceLock::new();
+    // The count pass started at `input-checked`, stopped by a failure too.
+    let source = early.as_ref().map(EarlyPass::source);
     let cancel = |error: &Error| {
         if failure.set(error.clone()).is_ok() {
+            if let Some(source) = source {
+                source.cancel();
+            }
             drop(CloseOnDrop(&coordinator.peers));
         }
     };
@@ -4210,7 +4245,7 @@ fn prove_ranges_with(
     let config = format.chain_config(&[]);
     CloseOnDrop::scope(&coordinator.peers, |scope| {
         let pass = auto.then(|| {
-            let (job, airs) = (&job, &airs);
+            let (job, airs, failure) = (&job, &airs, &failure);
             scope.spawn(move || {
                 let late = job.late().expect("a late start");
                 let set_start = |cut| airs.stream.set_cpu_start(cut * window);
@@ -4219,6 +4254,7 @@ fn prove_ranges_with(
                 if let Some(early) = early {
                     return early.follow(late, set_start);
                 }
+                let stopped = || late.cancelled() || failure.get().is_some();
                 let placed = super::cut::place_late(
                     program,
                     input,
@@ -4227,6 +4263,7 @@ fn prove_ranges_with(
                     super::cut::LateSide::Start,
                     late,
                     coordinator.topology.cut_rule(),
+                    &super::cut::Stop::new(late.deadline(), &stopped),
                     set_start,
                 );
                 if placed.is_ok() {
@@ -4312,10 +4349,12 @@ fn prove_ranges_with(
             })
             .collect();
         drop(meta_tx);
-        let terminal = with_settings(Some(coordinator.settings()), || {
-            range::build(
-                &job, &airs, program, elf, input, window, opts, format, options,
-            )
+        let terminal = range::cancel_on_failure(job.late(), || {
+            with_settings(Some(coordinator.settings()), || {
+                range::build(
+                    &job, &airs, program, elf, input, window, opts, format, options,
+                )
+            })
         });
         let mut terminal = terminal.map_err(stop)?;
         let placed = pass
@@ -4560,12 +4599,14 @@ fn serve_range(
             placed = match early.take() {
                 Some(early) => early.cuts()?,
                 None => {
+                    let stopped = || worker.cancelled.load(Ordering::Relaxed);
                     let placed = super::cut::rule_cuts(
                         program,
                         input,
                         window,
                         topology.workers(),
                         topology.cut_rule(),
+                        &super::cut::Stop::new(worker.commit_deadline, &stopped),
                     )?;
                     clock.mark("cut-placed");
                     placed
@@ -4595,6 +4636,7 @@ fn serve_range(
                 if let Some(early) = early {
                     return early.follow(late, |_| {});
                 }
+                let stopped = || late.cancelled() || worker.cancelled.load(Ordering::Relaxed);
                 let placed = super::cut::place_late(
                     program,
                     input,
@@ -4603,6 +4645,7 @@ fn serve_range(
                     super::cut::LateSide::End,
                     late,
                     topology.cut_rule(),
+                    &super::cut::Stop::new(late.deadline(), &stopped),
                     |_| {},
                 );
                 if placed.is_ok() {
@@ -4610,7 +4653,7 @@ fn serve_range(
                 }
                 placed
             });
-            let built = build();
+            let built = range::cancel_on_failure(job.late(), build);
             let placed = pass.join().map_err(|_| fail("the count pass panicked"))?;
             built.and_then(|built| placed.map(|_| built))
         })?
@@ -5568,6 +5611,62 @@ mod resident_transport_tests {
             assert_eq!(attempt, [2; 16]);
             assert!(sessions.claim());
         });
+    }
+
+    /// A count pass whose range ends first stops at its next window, however
+    /// long its guest would run: dropped unjoined (the range failed before it
+    /// read the cuts), dropped while its range unwinds from a panic, and
+    /// followed by a range whose build failed ([`range::cancel_on_failure`]).
+    /// The scope joining the pass ends at once, so a resident worker is free
+    /// for its next job, and a panic leaves the process.
+    ///
+    /// Mutation: `EarlyPass`'s drop or the build's guard no longer cancels
+    /// (the pass runs on to the block's clock limit, and ends there instead).
+    #[test]
+    fn a_count_pass_stops_when_its_range_fails_panics_or_leaves_it() {
+        use super::super::cut::{CutRule, Stop, endless, rule_cuts};
+        let program = endless();
+        let far = Instant::now() + Duration::from_secs(600);
+        let ended = Mutex::new(Vec::new());
+        let pass = |late: &range::LateCut| {
+            let stopped = || late.cancelled();
+            let stop = Stop::new(late.deadline(), &stopped);
+            let placed = rule_cuts(&program, &[], 1 << 12, 1, &CutRule::Sum, &stop);
+            if let Err(error) = &placed {
+                ended.lock().unwrap().push(error.to_string());
+            }
+            placed
+        };
+        let start = Instant::now();
+        for panics in [false, true] {
+            let late = range::LateCut::new(far);
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                std::thread::scope(|scope| {
+                    let early = EarlyPass::spawn(scope, &late, Clock::default(), pass);
+                    assert!(!panics, "the range panicked");
+                    drop(early);
+                })
+            }));
+            assert_eq!(unwound.is_err(), panics);
+        }
+        let (source, own) = (range::LateCut::new(far), range::LateCut::new(far));
+        std::thread::scope(|scope| {
+            let early = EarlyPass::spawn(scope, &source, Clock::default(), pass);
+            let follower = scope.spawn(|| early.follow(&own, |_| {}));
+            let built = range::cancel_on_failure(Some(&own), || {
+                std::thread::sleep(Duration::from_millis(100));
+                Err::<(), _>(fail("the range failed"))
+            });
+            assert!(built.is_err());
+            assert!(follower.join().unwrap().is_err());
+        });
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let ended = ended.into_inner().unwrap();
+        assert_eq!(ended.len(), 3, "{ended:?}");
+        assert!(
+            ended.iter().all(|e| e.contains("was cancelled")),
+            "{ended:?}"
+        );
     }
 }
 
