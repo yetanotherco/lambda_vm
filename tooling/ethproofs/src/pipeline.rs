@@ -7,6 +7,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -396,9 +397,11 @@ pub fn run_block_with(
     if announce(job, Stage::Queued, sink, log, &mut outcomes)? {
         return Ok(None);
     }
-    let prepared = prepare(job, tools, &mut timeline).inspect_err(|error| {
-        let _ = writeln!(log, "Block {} failed: {error}", job.block_number);
-    })?;
+    let prepared = prepare(job, tools, &mut timeline)
+        .and_then(|prepared| check_head(job, &prepared).map(|()| prepared))
+        .inspect_err(|error| {
+            let _ = writeln!(log, "Block {} failed: {error}", job.block_number);
+        })?;
     let built;
     let verifier = match verifier {
         Some(verifier) => verifier,
@@ -417,7 +420,10 @@ pub fn run_block_with(
         outcomes,
         timeline,
     };
-    finish(job, tools, verifier, proven, sink, log)
+    Ok(match finish(job, tools, verifier, proven, sink, log)? {
+        Finished::Report(report) => Some(report),
+        Finished::Replaced(_) => None,
+    })
 }
 
 type StageOutcomes = Vec<(Stage, PostOutcome)>;
@@ -596,17 +602,6 @@ fn prepare(job: &BlockJob, tools: &Tools, timeline: &mut Timeline) -> Result<Pre
     }
     let block_hash = parse::converted_hash(&ran.stdout)
         .ok_or("the converter printed no block hash; see the convert log")?;
-    // A head replaced at its height since it was selected: refuse it before
-    // the proving post and before proving. `finish` checks again.
-    if let Some(head) = job.head_hash
-        && head != block_hash
-    {
-        return Err(format!(
-            "ETHPROOFS SKIP REORG block {n}: the witness is block {}, not the selected head {}",
-            parse::hex(&block_hash),
-            parse::hex(&head)
-        ));
-    }
     timeline.mark(Event::InputReady);
     Ok(Prepared {
         block_hash,
@@ -614,6 +609,28 @@ fn prepare(job: &BlockJob, tools: &Tools, timeline: &mut Timeline) -> Result<Pre
         fetch_ms,
         convert_ms: ran.ms,
     })
+}
+
+/// A head replaced at its height since it was selected is refused before the
+/// proving post and before proving. `finish` checks again before posting.
+fn check_head(job: &BlockJob, prepared: &Prepared) -> Result<(), String> {
+    match job.head_hash {
+        Some(head) if head != prepared.block_hash => Err(format!(
+            "ETHPROOFS SKIP REORG block {}: the witness is block {}, not the selected head {}",
+            job.block_number,
+            parse::hex(&prepared.block_hash),
+            parse::hex(&head)
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The canonical hash at the job's height, when the job reads the chain.
+fn canonical_of(job: &BlockJob) -> Option<BlockHash> {
+    match &job.witness {
+        Witness::Rpc { url, .. } => rpc::canonical_hash(url, job.block_number),
+        Witness::Cache(_) => None,
+    }
 }
 
 /// A trusted key built from the guest ELF before any block is proved.
@@ -661,6 +678,14 @@ impl Verifier {
     }
 }
 
+/// What became of a finished proof.
+enum Finished {
+    Report(BlockReport),
+    /// Not published: the block was replaced, by this canonical block when
+    /// known.
+    Replaced(Option<BlockHash>),
+}
+
 struct Proven {
     prepared: Prepared,
     proof: Proof,
@@ -675,7 +700,7 @@ fn finish(
     proven: Proven,
     sink: &mut dyn Sink,
     log: &mut dyn Write,
-) -> Result<Option<BlockReport>, String> {
+) -> Result<Finished, String> {
     let Proven {
         prepared,
         proof,
@@ -704,7 +729,7 @@ fn finish(
     let proved_hash = parse::proved_hash(&proof).ok_or("proof contains no GP2 block hash")?;
     if block_hash != expected_hash || proved_hash != expected_hash {
         let _ = writeln!(log, "ETHPROOFS SKIP REORG block {n}");
-        return Ok(None);
+        return Ok(Finished::Replaced(None));
     }
 
     let cycles = Some(cycles);
@@ -727,7 +752,7 @@ fn finish(
     std::fs::write(&proved_body_path, proved_body.to_string())
         .map_err(|e| format!("cannot write {}: {e}", proved_body_path.display()))?;
     // The block must still be canonical before every send, retries included.
-    let mut replaced = false;
+    let mut replaced = None;
     let outcome = post_checked(sink, Stage::Proved, &proved_body, log, &mut || {
         let Witness::Rpc { url, .. } = &job.witness else {
             return Ok(());
@@ -735,15 +760,15 @@ fn finish(
         match rpc::canonical_hash(url, n) {
             Some(canonical) if canonical == expected_hash => Ok(()),
             Some(canonical) => {
-                replaced = true;
+                replaced = Some(canonical);
                 Err(format!("block {n} is now {}", parse::hex(&canonical)))
             }
             None => Err(format!("cannot re-check canonical hash for block {n}")),
         }
     });
-    if replaced {
+    if let Some(canonical) = replaced {
         let _ = writeln!(log, "ETHPROOFS SKIP REORG block {n}");
-        return Ok(None);
+        return Ok(Finished::Replaced(Some(canonical)));
     }
     let outcome = outcome?;
     if outcome != PostOutcome::AlreadyProved {
@@ -828,7 +853,7 @@ fn finish(
         printable(&proved_body),
     );
 
-    Ok(Some(BlockReport {
+    Ok(Finished::Report(BlockReport {
         block_number: n,
         fetch_ms,
         convert_ms,
@@ -956,6 +981,19 @@ impl<T> Mailbox<T> {
         Ok(dropped)
     }
 
+    /// Puts the item only when none is waiting: `Err(item)` otherwise, or
+    /// once closed.
+    fn put_if_empty(&self, item: T) -> Result<(), T> {
+        let mut slots = self.slots();
+        if slots.closed || !slots.items.is_empty() {
+            return Err(item);
+        }
+        slots.items.push_back(item);
+        drop(slots);
+        self.filled.notify_one();
+        Ok(())
+    }
+
     /// The oldest item, waiting for one; `None` once closed and empty.
     fn take(&self) -> Option<T> {
         let mut slots = self.slots();
@@ -1059,6 +1097,8 @@ fn announce_later(
 
 pub struct Follower {
     heads: Arc<Mailbox<(BlockJob, Timeline)>>,
+    /// The highest height enqueued.
+    newest: Arc<AtomicU64>,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -1067,6 +1107,7 @@ impl Follower {
     /// newer one. False once the follower has stopped.
     pub fn enqueue(&self, job: BlockJob, timeline: Timeline) -> bool {
         let n = job.block_number;
+        self.newest.fetch_max(n, Ordering::SeqCst);
         match self.heads.put((job, timeline)) {
             Err(_) => false,
             Ok(Some((skipped, _timeline))) => {
@@ -1100,6 +1141,36 @@ impl Drop for Follower {
     }
 }
 
+/// Queues the block that replaced a dropped one at its height, once, unless a
+/// newer head has arrived or is waiting.
+fn readmit(
+    heads: &Mailbox<(BlockJob, Timeline)>,
+    newest: &AtomicU64,
+    job: &BlockJob,
+    canonical: BlockHash,
+) {
+    let n = job.block_number;
+    let mut work_dir = job.work_dir.clone().into_os_string();
+    work_dir.push("-canonical");
+    let replacement = BlockJob {
+        head_hash: Some(canonical),
+        work_dir: work_dir.into(),
+        ..job.clone()
+    };
+    let admitted = newest.load(Ordering::SeqCst) <= n
+        && heads
+            .put_if_empty((replacement, Timeline::new(n, None, SystemTime::now())))
+            .is_ok();
+    if admitted {
+        eprintln!(
+            "ETHPROOFS REORG block {n}: re-admitted the canonical block {}",
+            parse::hex(&canonical)
+        );
+    } else {
+        eprintln!("Block {n}: the canonical block is not re-admitted, a newer head came first");
+    }
+}
+
 /// Start the follower stages. No stage waits for another stage's work or for
 /// EthProofs: every hand-off is a [`Mailbox`], and status posts run on their
 /// own threads.
@@ -1112,6 +1183,7 @@ pub fn start_follower(
     mut proved_sink: Box<dyn Sink + Send>,
 ) -> Follower {
     let heads = Mailbox::<(BlockJob, Timeline)>::new(HEAD_SLOTS);
+    let newest = Arc::new(AtomicU64::new(0));
     let ready = Mailbox::<Ready>::new(INPUT_SLOTS);
     let finished = Mailbox::<Published>::new(PUBLISH_SLOTS);
     let fetch_tools = tools.clone();
@@ -1129,7 +1201,7 @@ pub fn start_follower(
             );
             let retention = Arc::new(Mutex::new(Retention::default()));
             let mut sequence = 0;
-            while let Some((job, mut timeline)) = jobs.take() {
+            while let Some((mut job, mut timeline)) = jobs.take() {
                 // Preparation overlaps the queued post.
                 let Some(receipt) = announce_later(&queued, Stage::Queued, job.block_ref()) else {
                     break;
@@ -1141,7 +1213,22 @@ pub fn start_follower(
                     retention: Arc::clone(&retention),
                 });
                 let n = job.block_number;
-                match prepare(&job, &fetch_tools, &mut timeline) {
+                let prepared = prepare(&job, &fetch_tools, &mut timeline).and_then(|prepared| {
+                    if let Err(error) = check_head(&job, &prepared) {
+                        // The witness may hold the block that replaced the
+                        // head at its height: prove it if it is canonical now.
+                        if canonical_of(&job) != Some(prepared.block_hash) {
+                            return Err(error);
+                        }
+                        eprintln!(
+                            "ETHPROOFS REORG block {n}: proving the canonical block {} that replaced the selected head",
+                            parse::hex(&prepared.block_hash)
+                        );
+                        job.head_hash = Some(prepared.block_hash);
+                    }
+                    Ok(prepared)
+                });
+                match prepared {
                     Ok(prepared) => match inputs.put(Ready {
                         job,
                         prepared,
@@ -1232,49 +1319,59 @@ pub fn start_follower(
             }
         })
     };
-    let publisher = thread::spawn(move || {
-        let _close = CloseOnExit(&finished);
-        while let Some(Published {
-            job,
-            mut proven,
-            queued,
-            proving,
-        }) = finished.take()
-        {
-            let n = job.block_number;
-            // A status reply that has arrived can stop publication, but only
-            // a 409 does. The proof never waits for one.
-            let mut already_proved = false;
-            for (stage, receipt) in [(Stage::Queued, queued), (Stage::Proving, Some(proving))] {
-                let Some(receipt) = receipt else { continue };
-                match receipt.try_recv() {
-                    Ok(Some(PostOutcome::AlreadyProved)) => already_proved = true,
-                    Ok(Some(outcome)) => proven.outcomes.push((stage, outcome)),
-                    Ok(None) | Err(TryRecvError::Disconnected) => {}
-                    Err(TryRecvError::Empty) => {
-                        eprintln!("Block {n}: POST {} has not answered yet", stage.path())
+    let publisher = {
+        let (heads, newest) = (Arc::clone(&heads), Arc::clone(&newest));
+        thread::spawn(move || {
+            let _close = CloseOnExit(&finished);
+            let mut readmitted = None;
+            while let Some(Published {
+                job,
+                mut proven,
+                queued,
+                proving,
+            }) = finished.take()
+            {
+                let n = job.block_number;
+                // A status reply that has arrived can stop publication, but only
+                // a 409 does. The proof never waits for one.
+                let mut already_proved = false;
+                for (stage, receipt) in [(Stage::Queued, queued), (Stage::Proving, Some(proving))] {
+                    let Some(receipt) = receipt else { continue };
+                    match receipt.try_recv() {
+                        Ok(Some(PostOutcome::AlreadyProved)) => already_proved = true,
+                        Ok(Some(outcome)) => proven.outcomes.push((stage, outcome)),
+                        Ok(None) | Err(TryRecvError::Disconnected) => {}
+                        Err(TryRecvError::Empty) => {
+                            eprintln!("Block {n}: POST {} has not answered yet", stage.path())
+                        }
                     }
                 }
+                if already_proved {
+                    eprintln!("Block {n} not published: already proved");
+                    continue;
+                }
+                match finish(
+                    &job,
+                    &tools,
+                    &verifier,
+                    proven,
+                    proved_sink.as_mut(),
+                    &mut std::io::stderr(),
+                ) {
+                    Ok(Finished::Replaced(Some(canonical))) if readmitted != Some(n) => {
+                        readmitted = Some(n);
+                        readmit(&heads, &newest, &job, canonical);
+                    }
+                    Ok(_) => {}
+                    Err(error) => eprintln!("Block {n} failed: {error}"),
+                }
             }
-            if already_proved {
-                eprintln!("Block {n} not published: already proved");
-                continue;
-            }
-            if let Err(error) = finish(
-                &job,
-                &tools,
-                &verifier,
-                proven,
-                proved_sink.as_mut(),
-                &mut std::io::stderr(),
-            ) {
-                eprintln!("Block {n} failed: {error}");
-            }
-        }
-    });
+        })
+    };
 
     Follower {
         heads,
+        newest,
         workers: vec![
             queued_announcer,
             fetcher,

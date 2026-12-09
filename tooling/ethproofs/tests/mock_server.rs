@@ -326,11 +326,15 @@ const HEADER: &str = r#"{"result":{"number":"0x1831750","hash":"0x11111111111111
 const REORG_HEADER: &str = r#"{"result":{"number":"0x1831750","hash":"0x2222222222222222222222222222222222222222222222222222222222222222"}}"#;
 
 fn proof() -> Vec<u8> {
+    proof_of_hash(HASH)
+}
+
+fn proof_of_hash(hash: [u8; 32]) -> Vec<u8> {
     let mut proof = b"LVBLOCK3\x05\x01".to_vec();
     proof.extend([0; 25]); // No table variables or ranges, followed by 23 counts.
     proof.extend([0xc0, 0x01]); // 192-byte GP2 public output.
     proof.extend([0; 64]);
-    proof.extend(HASH);
+    proof.extend(hash);
     proof.extend([0; 96]);
     proof
 }
@@ -514,19 +518,20 @@ fn the_follower_overlaps_status_posts_with_work() {
     let verifier = Verifier::build(&tools, &job.elf, dir.path(), job.compression).unwrap();
     let work = job.work_dir.clone();
     let location = work.clone();
-    let mock = Mock::start_observing(
-        vec![(200, "{}"), (200, "{}"), (200, "{}")],
-        move |path| match path {
-            "/api/v0/proofs/queued" => {
-                wait_for(&location.join(format!("input_{BLOCK}.bin")));
-            }
-            "/api/v0/proofs/proving" => wait_for(&location.join(format!("prove_{BLOCK}.log"))),
-            "/api/v0/proofs/proved" => {
-                assert!(!location.join(format!("verify_{BLOCK}.log")).exists());
-            }
-            _ => panic!("unexpected request {path}"),
-        },
-    );
+    let mock =
+        Mock::start_observing(
+            vec![(200, "{}"), (200, "{}"), (200, "{}")],
+            move |path| match path {
+                "/api/v0/proofs/queued" => {
+                    wait_for(&location.join(format!("input_{BLOCK}.bin")));
+                }
+                "/api/v0/proofs/proving" => wait_for(&location.join(format!("prove_{BLOCK}.log"))),
+                "/api/v0/proofs/proved" => {
+                    assert!(!location.join(format!("verify_{BLOCK}.log")).exists());
+                }
+                _ => panic!("unexpected request {path}"),
+            },
+        );
     let follower = start_follower(
         tools,
         None,
@@ -585,42 +590,62 @@ impl Sink for Gated {
     }
 }
 
-/// Fake tools for the follower: the converter names the block written in
-/// the cache file, and `cli prove` marks its start, then waits for `release`.
+/// Fake tools for the follower. The cache file names the block, its speed
+/// and its hash byte (0x11 by default); the converter passes the hash byte
+/// on as the input, and `cli prove` marks its start, waits for `release`,
+/// then writes a proof of that hash. The replay writes the hash bytes listed
+/// in `hashes`, one a fetch.
 fn follower_tools(dir: &Path) -> (Tools, PathBuf) {
     std::fs::write(dir.join("ethrex.elf"), b"\x7fELF fake").unwrap();
-    let fixture = dir.join("proof-fixture.bin");
-    std::fs::write(&fixture, proof()).unwrap();
+    for byte in [0x11, 0x22] {
+        let fixture = dir.join(format!("proof-{byte:02x}.bin"));
+        std::fs::write(fixture, proof_of_hash([byte; 32])).unwrap();
+    }
     let release = dir.join("release");
-    let hash = "11".repeat(32);
     let converter = script(
         dir,
         "converter",
-        &format!(
-            "n=$(sed -n 1p \"$1\")\nif [ \"$(sed -n 2p \"$1\")\" = slow ]; then sleep 1; fi\nprintf input > \"$2\"\necho \"block hash {hash} state root 00\"\necho \"wrote $2 (5 bytes): 1 block(s) from mainnet starting at #$n, 3 transaction(s), 63000 gas\""
-        ),
+        r#"n=$(sed -n 1p "$1")
+if [ "$(sed -n 2p "$1")" = slow ]; then sleep 1; fi
+h=$(sed -n 3p "$1"); [ -n "$h" ] || h=11
+printf '%s' "$h" > "$2"
+hash=""; i=0; while [ $i -lt 32 ]; do hash="$hash$h"; i=$((i + 1)); done
+echo "block hash $hash state root 00"
+echo "wrote $2 (2 bytes): 1 block(s) from mainnet starting at #$n, 3 transaction(s), 63000 gas""#,
     );
     let cli = script(
         dir,
         "cli",
         &format!(
             r#"case "$1" in
-  prove) out=""; while [ $# -gt 0 ]; do [ "$1" = "--output" ] && out="$2"; shift; done
+  prove) in=""; out=""
+         while [ $# -gt 0 ]; do
+           [ "$1" = "--input" ] && in="$2"; [ "$1" = "--output" ] && out="$2"; shift
+         done
          : > "$out.started"
          i=0; while [ ! -e '{release}' ]; do i=$((i + 1)); [ $i -lt 600 ]; sleep 0.05; done
-         cp '{fixture}' "$out"; echo "Proving time: 1.234s"; echo "Cycles: 4242";;
+         cp "{dir}/proof-$(cat "$in").bin" "$out"; echo "Proving time: 1.234s"; echo "Cycles: 4242";;
   verifier-key) printf key > "$4";;
   verify) ;;
   *) exit 64;;
 esac"#,
             release = release.display(),
-            fixture = fixture.display()
+            dir = dir.display()
+        ),
+    );
+    let replay = script(
+        dir,
+        "replay",
+        &format!(
+            r#"k=$(cat '{dir}/fetches' 2>/dev/null || echo 0); k=$((k + 1)); echo "$k" > '{dir}/fetches'
+printf '%s\nfast\n%s\n' "$2" "$(sed -n "${{k}}p" '{dir}/hashes')" > "$7/cache_mainnet_$2.json""#,
+            dir = dir.display()
         ),
     );
     let tools = Tools {
         cli,
         converter,
-        replay: None,
+        replay: Some(replay),
     };
     (tools, release)
 }
@@ -664,6 +689,71 @@ fn gated(posts: &Posts, open: &Arc<AtomicBool>, outcome: PostOutcome) -> Gated {
         open: Arc::clone(open),
         outcome,
     }
+}
+
+/// A follower job fetched through `rpc`, selected at head hash `head`.
+fn rpc_job(dir: &Path, rpc: &Mock, head: u8) -> BlockJob {
+    BlockJob {
+        head_hash: Some([head; 32]),
+        witness: Witness::Rpc {
+            url: rpc.url.clone(),
+            network: "mainnet".into(),
+        },
+        ..follower_job(dir, BLOCK, false)
+    }
+}
+
+/// N-M2: a witness holding the block that replaced the selected head is
+/// proved once the chain confirms it is canonical.
+#[test]
+fn the_canonical_replacement_of_a_selected_head_is_proved() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tools, release) = follower_tools(dir.path());
+    std::fs::write(release, "").unwrap();
+    std::fs::write(dir.path().join("hashes"), "11\n").unwrap();
+    // The fetcher's canonical lookup, then the proved post's check.
+    let rpc = Mock::start(vec![(200, HEADER), (200, HEADER)]);
+    let posts = Posts::default();
+    let open = Arc::new(AtomicBool::new(true));
+    let sink = || gated(&posts, &open, PostOutcome::DryRun);
+    let follower = start(dir.path(), tools, [sink(), sink(), sink()]);
+    let job = rpc_job(dir.path(), &rpc, 0x22);
+    assert!(follower.enqueue(job, Timeline::new(BLOCK, None, SystemTime::now())));
+    follower.shutdown().unwrap();
+    assert_eq!(posts.of("/proofs/proved"), [BLOCK]);
+    assert_eq!(rpc.requests().len(), 2);
+}
+
+/// N-M2: a finished proof dropped because its block was replaced re-admits
+/// the canonical block at that height.
+#[test]
+fn a_replaced_proof_readmits_the_canonical_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tools, release) = follower_tools(dir.path());
+    std::fs::write(release, "").unwrap();
+    std::fs::write(dir.path().join("hashes"), "11\n22\n").unwrap();
+    // The first proof's check finds the block replaced; the second passes.
+    let rpc = Mock::start(vec![(200, REORG_HEADER), (200, REORG_HEADER)]);
+    let posts = Posts::default();
+    let open = Arc::new(AtomicBool::new(true));
+    let sink = || gated(&posts, &open, PostOutcome::DryRun);
+    let follower = start(dir.path(), tools, [sink(), sink(), sink()]);
+    let job = rpc_job(dir.path(), &rpc, 0x11);
+    let canonical = dir.path().join(format!("block-{BLOCK}-canonical"));
+    assert!(follower.enqueue(job, Timeline::new(BLOCK, None, SystemTime::now())));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while posts.of("/proofs/proved").is_empty() {
+        assert!(Instant::now() < deadline, "the canonical block was not published");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    follower.shutdown().unwrap();
+    assert_eq!(posts.of("/proofs/proved"), [BLOCK]);
+    assert!(proof_of(dir.path(), BLOCK).exists());
+    assert_eq!(
+        std::fs::read(canonical.join(format!("proof_{BLOCK}.bin"))).unwrap(),
+        proof_of_hash([0x22; 32])
+    );
+    assert_eq!(rpc.requests().len(), 2);
 }
 
 /// Invariant 1: status posts never hold up fetching, proving or publication.
@@ -740,7 +830,10 @@ fn enqueue_never_waits_and_the_newest_head_wins() {
     let follower = enqueuer.join().unwrap();
 
     let newest = *newer.last().unwrap();
-    wait_for(&dir.path().join(format!("block-{newest}/input_{newest}.bin")));
+    wait_for(
+        &dir.path()
+            .join(format!("block-{newest}/input_{newest}.bin")),
+    );
     std::thread::sleep(Duration::from_millis(300));
     std::fs::write(release, "").unwrap();
     wait_for(&proof_of(dir.path(), newest));

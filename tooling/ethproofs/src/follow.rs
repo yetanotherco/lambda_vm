@@ -391,7 +391,11 @@ mod tests {
         let start = Instant::now();
         let error = subscribe(&silent_ws(false), &mut heads, &TEST_LIMITS).unwrap_err();
         assert!(error.contains("not acknowledged"), "{error}");
-        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
     }
 
     /// Astra 3 and Fable F1: a socket that answers pings but delivers no head
@@ -402,6 +406,10 @@ mod tests {
         let start = Instant::now();
         let error = subscribe(&silent_ws(true), &mut heads, &TEST_LIMITS).unwrap_err();
         assert!(error.contains("NO NEW HEAD"), "{error}");
-        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
     }
 }

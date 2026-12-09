@@ -174,19 +174,23 @@ mod tests {
                 .unwrap();
         });
 
-        with_relay(&url, Instant::now() + Duration::from_secs(30), |local_url| {
-            assert_ne!(local_url, url);
-            assert_eq!(
-                rpc_result(
-                    &agent(),
-                    local_url,
-                    "debug_executionWitness",
-                    json!(["0x1"])
-                ),
-                Some(json!({"witness": true}))
-            );
-            Ok(())
-        })
+        with_relay(
+            &url,
+            Instant::now() + Duration::from_secs(30),
+            |local_url| {
+                assert_ne!(local_url, url);
+                assert_eq!(
+                    rpc_result(
+                        &agent(),
+                        local_url,
+                        "debug_executionWitness",
+                        json!(["0x1"])
+                    ),
+                    Some(json!({"witness": true}))
+                );
+                Ok(())
+            },
+        )
         .unwrap();
         worker.join().unwrap();
     }
@@ -206,14 +210,22 @@ mod tests {
             drop(connection);
         });
         let start = Instant::now();
-        with_relay(&url, Instant::now() + Duration::from_secs(60), |local_url| {
-            let local_url = local_url.to_owned();
-            thread::spawn(move || rpc_result(&agent(), &local_url, "eth_chainId", json!([])));
-            connected.recv_timeout(Duration::from_secs(5)).unwrap();
-            Ok(())
-        })
+        with_relay(
+            &url,
+            Instant::now() + Duration::from_secs(60),
+            |local_url| {
+                let local_url = local_url.to_owned();
+                thread::spawn(move || rpc_result(&agent(), &local_url, "eth_chainId", json!([])));
+                connected.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(())
+            },
+        )
         .unwrap();
-        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
         holder.join().unwrap();
     }
 
@@ -239,7 +251,11 @@ mod tests {
         assert_eq!(call(Duration::from_secs(4)), Some(json!("0x1")));
         let start = Instant::now();
         assert_eq!(call(Duration::from_millis(300)), None);
-        assert!(start.elapsed() < Duration::from_millis(1200), "{:?}", start.elapsed());
+        assert!(
+            start.elapsed() < Duration::from_millis(1200),
+            "{:?}",
+            start.elapsed()
+        );
         slow.join().unwrap();
     }
 }
