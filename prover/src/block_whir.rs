@@ -9197,23 +9197,37 @@ fn prove_streamed_on_host<'a>(
                 let t = Instant::now();
                 let failed =
                     |e: executor::vm::execution::ExecutorError| Error::Execution(format!("{e}"));
+                // A range with windows before its own runs them by the
+                // checkpoint pass ([`Engine::advance_stamps`]): the machine
+                // state and each word's last-access timestamp, no records
+                // (nothing of those windows is sent to a walker).
+                let mut pass = lean_stream && range.is_some_and(|range| range.id > 0);
                 // The interpreter ([`exec_mode`]), and on the fast one the
                 // sampled re-execution by the reference
-                // (`LAMBDA_VM_EXEC_SHADOW`).
-                let mut executor =
-                    Engine::new(kind, program, private_inputs.to_vec()).map_err(failed)?;
+                // (`LAMBDA_VM_EXEC_SHADOW`). The history keeps a timestamp
+                // an aligned word: what the word walk reads.
+                let start_engine = |pass: bool| -> Result<Engine, Error> {
+                    let inputs = private_inputs.to_vec();
+                    let mut executor = if pass {
+                        Engine::with_checkpoint_pass(kind, program, inputs)
+                    } else {
+                        Engine::new(kind, program, inputs)
+                    }
+                    .map_err(failed)?;
+                    if history {
+                        executor.enable_word_history().map_err(failed)?;
+                        if lean_stream {
+                            executor.enable_lean_stream().map_err(failed)?;
+                        }
+                    }
+                    Ok(executor)
+                };
+                let mut executor = start_engine(pass)?;
+                let mut pass_logged = false;
                 let mut shadow = shadow_every
                     .map(|every| ShadowCheck::new(program, every))
                     .transpose()
                     .map_err(failed)?;
-                // The history keeps a timestamp an aligned word: what the
-                // word walk reads.
-                if history {
-                    executor.enable_word_history().map_err(failed)?;
-                    if lean_stream {
-                        executor.enable_lean_stream().map_err(failed)?;
-                    }
-                }
                 own.setup = t.elapsed().as_secs_f64();
                 eprintln!(
                     "BLOCK EXECUTOR ENGINE: {} · shadow check {} · log buffers fresh · history {}",
@@ -9300,8 +9314,50 @@ fn prove_streamed_on_host<'a>(
                         && history_check > 0
                         && own.windows.is_multiple_of(history_check))
                     .then(|| executor.snapshot());
+                    let by_pass = match range {
+                        Some(range) if pass => own.windows < range.first_at(own.windows)?,
+                        _ => false,
+                    };
                     // `ran`: the window executed.
-                    let (logs, ran) = if lean_stream {
+                    let (logs, ran) = if by_pass {
+                        let ran = executor.advance_stamps(window).map_err(failed)?;
+                        if !pass_logged {
+                            pass_logged = true;
+                            eprintln!(
+                                "BLOCK EXECUTOR CHECKPOINT PASS: the windows before the range · {} native code bytes (0: the interpreter)",
+                                executor.translated_code_bytes()
+                            );
+                        }
+                        if executor.pc() == 0 {
+                            // The block halts before the range: a range
+                            // before the last ends here, as on the lean
+                            // stream; the last owns the halting window and
+                            // needs its records, so it runs the block again
+                            // from cycle 0 on the lean stream alone.
+                            if !terminal {
+                                break;
+                            }
+                            eprintln!(
+                                "BLOCK EXECUTOR CHECKPOINT PASS: the block halts before the range; the lean stream again from cycle 0"
+                            );
+                            pass = false;
+                            executor = start_engine(false)?;
+                            own.windows = 0;
+                            own.cycles = 0;
+                            cycles = 0;
+                            continue;
+                        }
+                        let history = executor::vm::history::WindowHistory {
+                            words: true,
+                            lean: true,
+                            cycles: ran,
+                            ..Default::default()
+                        };
+                        (
+                            (ran > 0).then(|| (Vec::new(), Some(history))),
+                            Instant::now(),
+                        )
+                    } else if lean_stream {
                         // No logs: the window's walker re-runs it.
                         let window = executor.resume_word_lean(window).map_err(failed)?;
                         (

@@ -85,6 +85,26 @@ impl Engine {
         })
     }
 
+    /// [`Engine::new`] for a run that takes windows by the checkpoint pass
+    /// ([`Engine::advance_stamps`]) before its own: on Linux x86-64 the fast
+    /// engine translates the pass where its image builds (the lean stream
+    /// stays as [`Engine::new`] has it); elsewhere, and on the reference, the
+    /// same engine as [`Engine::new`].
+    pub fn with_checkpoint_pass(
+        kind: EngineKind,
+        program: &Elf,
+        private_inputs: Vec<u8>,
+    ) -> Result<Self, ExecutorError> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if kind == EngineKind::Fast && std::env::var(AOT_KNOB).as_deref() != Ok("1") {
+            return Ok(Self::Fast(Box::new(FastExecutor::with_translated_stamps(
+                program,
+                private_inputs,
+            )?)));
+        }
+        Self::new(kind, program, private_inputs)
+    }
+
     /// Which engine this is.
     pub fn kind(&self) -> EngineKind {
         match self {
@@ -196,6 +216,26 @@ impl Engine {
                 "the lean stream needs the fast engine".into(),
             )),
             Self::Fast(e) => e.resume_word_lean(limit),
+        }
+    }
+
+    /// [`FastExecutor::advance_stamps`]: the checkpoint pass. The reference
+    /// has none.
+    pub fn advance_stamps(&mut self, limit: usize) -> Result<usize, ExecutorError> {
+        match self {
+            Self::Reference(_) => Err(ExecutorError::History(
+                "the checkpoint pass needs the fast engine".into(),
+            )),
+            Self::Fast(e) => e.advance_stamps(limit),
+        }
+    }
+
+    /// The native code the engine runs, in bytes: 0 on the interpreter.
+    pub fn translated_code_bytes(&self) -> usize {
+        match self {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Self::Fast(e) => e.translated_code_bytes(),
+            _ => 0,
         }
     }
 

@@ -1617,3 +1617,48 @@ impl Keeper for LeanWords<'_> {
     #[inline(always)]
     fn push_extra(&mut self, _extra: HistExtra) {}
 }
+
+/// The checkpoint pass's keeper: the word history's timestamps and register
+/// cells kept exactly as [`LeanWords`] keeps them, and nothing recorded (no
+/// access, no ECALL group, no window). A run that switches from it to the lean
+/// stream at a window's start writes that window and every later one as a
+/// lean run from the program's start would.
+pub(crate) struct StampWords<'a>(pub(crate) &'a mut WordHistory, pub(crate) Vec<RegAccess>);
+
+impl Keeper for StampWords<'_> {
+    const LEAN: bool = true;
+
+    #[inline(always)]
+    fn cells(&mut self) -> &mut RegisterCells {
+        &mut self.0.cells
+    }
+
+    #[inline(always)]
+    fn before_access<M: GuestMemory>(&mut self, _memory: &M, _address: u64, _width: u8) -> u32 {
+        NO_ACCESS
+    }
+
+    #[inline(always)]
+    fn after_access(&mut self, address: u64, count: u8, ts: u64) {
+        Keeper::after_access(self.0, address, count, ts)
+    }
+
+    fn before_ecall<M: GuestMemory>(&mut self, _memory: &M, _log_before: &Log, _ts: u64) -> u32 {
+        ECALL
+    }
+
+    #[inline(always)]
+    fn after_ecall(&mut self, log: &Log, cells_before: &RegisterCells, ts: u64) {
+        Keeper::after_ecall(self.0, log, cells_before, ts)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ecall_registers(&mut self, log: &Log, ts: u64) {
+        ecall_registers(&mut self.0.cells, log, ts, &mut self.1);
+        self.1.clear();
+    }
+
+    #[inline(always)]
+    fn push_extra(&mut self, _extra: HistExtra) {}
+}
