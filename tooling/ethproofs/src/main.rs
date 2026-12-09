@@ -198,7 +198,8 @@ fn run(args: Cli) -> Result<(), String> {
             args.compression,
         )?)
     };
-    let job = |block| BlockJob {
+    let job = |block, head_hash| BlockJob {
+        head_hash,
         block_number: block,
         cluster_id: args.cluster_id.unwrap_or(1),
         elf: elf.clone(),
@@ -210,7 +211,7 @@ fn run(args: Cli) -> Result<(), String> {
 
     match args.block {
         Some(number) => {
-            let job = job(number);
+            let job = job(number, None);
             let log = &mut std::io::stderr();
             run_block_with(
                 &job,
@@ -225,6 +226,7 @@ fn run(args: Cli) -> Result<(), String> {
         None => {
             let follower =
                 start_follower(tools, resident, verifier, make_sink()?, make_sink()?, sink);
+            let mut sequence = 0u64;
             let result = follow::follow(
                 &args.http_url,
                 args.ws_url.as_deref(),
@@ -232,7 +234,10 @@ fn run(args: Cli) -> Result<(), String> {
                 |head| {
                     eprintln!("Starting block {}", head.number);
                     let timeline = Timeline::new(head.number, Some(head.timestamp), head.seen);
-                    follower.enqueue(job(head.number), timeline)
+                    sequence += 1;
+                    let mut job = job(head.number, Some(head.hash));
+                    job.work_dir = run_dir.join(format!("block-{}-{sequence}", head.number));
+                    follower.enqueue(job, timeline)
                 },
             );
             result.and(follower.shutdown())

@@ -320,7 +320,19 @@ fn dry_run_prints_and_sends_nothing() {
 // ---- The whole block against fake tools ----
 
 const BLOCK: u64 = 25368400;
-const PROOF: &[u8] = b"fake proof bytes";
+const HASH: [u8; 32] = [0x11; 32];
+const HEADER: &str = r#"{"result":{"number":"0x1831750","hash":"0x1111111111111111111111111111111111111111111111111111111111111111"}}"#;
+const REORG_HEADER: &str = r#"{"result":{"number":"0x1831750","hash":"0x2222222222222222222222222222222222222222222222222222222222222222"}}"#;
+
+fn proof() -> Vec<u8> {
+    let mut proof = b"LVBLOCK3\x05\x01".to_vec();
+    proof.extend([0; 25]); // No table variables or ranges, followed by 23 counts.
+    proof.extend([0xc0, 0x01]); // 192-byte GP2 public output.
+    proof.extend([0; 64]);
+    proof.extend(HASH);
+    proof.extend([0; 96]);
+    proof
+}
 
 fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -333,11 +345,14 @@ fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
 /// A converter that writes an input naming `block`, and a `cli` whose
 /// `verify` exits with `verify_exit`.
 fn fake_tools(dir: &Path, block: u64, network: &str, verify_exit: u8) -> Tools {
+    let fixture = dir.join("proof-fixture.bin");
+    std::fs::write(&fixture, proof()).unwrap();
+    let hash = "11".repeat(32);
     let converter = script(
         dir,
         "converter",
         &format!(
-            "printf input > \"$2\"\necho \"block {block} with 3 transactions\"\necho \"wrote $2 (5 bytes): 1 block(s) from {network} starting at #{block}, 3 transaction(s), 63000 gas, with 0 pairing records from 0 calls\""
+            "printf input > \"$2\"\necho \"block {block} with 3 transactions\"\necho \"block hash {hash} state root 00\"\necho \"wrote $2 (5 bytes): 1 block(s) from {network} starting at #{block}, 3 transaction(s), 63000 gas, with 0 pairing records from 0 calls\""
         ),
     );
     let cli = script(
@@ -346,7 +361,7 @@ fn fake_tools(dir: &Path, block: u64, network: &str, verify_exit: u8) -> Tools {
         &format!(
             r#"case "$1" in
   prove) out=""; while [ $# -gt 0 ]; do [ "$1" = "--output" ] && out="$2"; shift; done
-         printf '{proof}' > "$out"; echo "Output: 00"; echo "Proving time: 1.234s (the levels driver's clock)"; echo "Cycles: 4242";;
+         cp '{fixture}' "$out"; echo "Output: 00"; echo "Proving time: 1.234s (the levels driver's clock)"; echo "Cycles: 4242";;
   verifier-key) [ "$3" = "-o" ]; printf key > "$4";;
   verify) [ "$6" = "--chain-config-hash" ]
           [ "$7" = "0xde8054a5fce1e2450db9591cf7e54c07a77200849e014bc211d67def16f26586" ]
@@ -354,7 +369,7 @@ fn fake_tools(dir: &Path, block: u64, network: &str, verify_exit: u8) -> Tools {
           exit {verify_exit};;
   *) exit 64;;
 esac"#,
-            proof = String::from_utf8_lossy(PROOF)
+            fixture = fixture.display()
         ),
     );
     Tools {
@@ -371,6 +386,7 @@ fn job(dir: &Path) -> BlockJob {
     std::fs::write(&cache, b"{}").unwrap();
     BlockJob {
         block_number: BLOCK,
+        head_hash: None,
         cluster_id: 9,
         elf,
         witness: Witness::Cache(cache),
@@ -417,7 +433,7 @@ fn a_block_posts_queued_proving_proved_in_order() {
         base64::engine::general_purpose::STANDARD
             .decode(proved["proof"].as_str().unwrap())
             .unwrap(),
-        PROOF
+        proof()
     );
     assert_eq!(
         proved["verifier_id"],
@@ -425,7 +441,7 @@ fn a_block_posts_queued_proving_proved_in_order() {
     );
     assert_eq!(report.proving_time_ms, 1234);
     assert_eq!(report.cycles, Some(4242));
-    assert_eq!(report.proof_bytes, PROOF.len());
+    assert_eq!(report.proof_bytes, proof().len());
     // The full proved body is kept on disk, byte for byte what was posted.
     let kept: Value =
         serde_json::from_slice(&std::fs::read(&report.proved_body_path).unwrap()).unwrap();
@@ -443,6 +459,7 @@ fn an_already_proved_block_is_skipped() {
         let mut job = job(dir.path());
         if last_path == "/api/v0/proofs/queued" {
             // There is no replay binary. Reaching the fetch stage would fail.
+            job.head_hash = Some(HASH);
             job.witness = Witness::Rpc {
                 url: "http://127.0.0.1:1".into(),
                 network: "mainnet".into(),
@@ -485,9 +502,15 @@ fn the_follower_overlaps_status_posts_with_work() {
             "replay",
             &format!("printf '{{}}' > \"$7/cache_mainnet_{BLOCK}.json\""),
         ));
+        let rpc = Mock::start(if queued_status == 200 {
+            vec![(200, HEADER)]
+        } else {
+            vec![]
+        });
         let job = BlockJob {
+            head_hash: Some(HASH),
             witness: Witness::Rpc {
-                url: "http://127.0.0.1:1".into(),
+                url: rpc.url.clone(),
                 network: "mainnet".into(),
             },
             ..job
@@ -533,7 +556,73 @@ fn the_follower_overlaps_status_posts_with_work() {
         let seen = mock.requests();
         let paths: Vec<_> = seen.iter().map(|r| r.path.as_str()).collect();
         assert_eq!(paths, expected);
+        let rpc_requests = rpc.requests();
+        if queued_status == 200 {
+            assert_eq!(rpc_requests[0].body["method"], "eth_getBlockByNumber");
+        }
     }
+}
+
+#[test]
+fn a_reorg_blocks_publication_after_proving() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = job(dir.path());
+    let mut tools = fake_tools(dir.path(), BLOCK, "mainnet", 0);
+    tools.replay = Some(script(
+        dir.path(),
+        "replay",
+        &format!("printf '{{}}' > \"$7/cache_mainnet_{BLOCK}.json\""),
+    ));
+    let rpc = Mock::start(vec![(200, HEADER), (200, REORG_HEADER)]);
+    job.witness = Witness::Rpc {
+        url: rpc.url.clone(),
+        network: "mainnet".into(),
+    };
+    let mut out = Vec::new();
+    let mut log = Vec::new();
+    assert!(
+        run_block(&job, &tools, &mut DryRun::new(&mut out), &mut log)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!String::from_utf8(out).unwrap().contains("/proofs/proved"));
+    assert!(
+        String::from_utf8(log)
+            .unwrap()
+            .contains(&format!("ETHPROOFS SKIP REORG block {BLOCK}"))
+    );
+    assert!(job.work_dir.join(format!("proof_{BLOCK}.bin")).exists());
+    let requests = rpc.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.body["method"] == "eth_getBlockByNumber")
+    );
+}
+
+#[test]
+fn a_proof_for_another_hash_is_not_published() {
+    let dir = tempfile::tempdir().unwrap();
+    let job = job(dir.path());
+    let tools = fake_tools(dir.path(), BLOCK, "mainnet", 0);
+    let mut wrong_proof = proof();
+    let hash_offset = wrong_proof.len() - 128;
+    wrong_proof[hash_offset] ^= 1;
+    std::fs::write(dir.path().join("proof-fixture.bin"), wrong_proof).unwrap();
+    let mut out = Vec::new();
+    let mut log = Vec::new();
+    assert!(
+        run_block(&job, &tools, &mut DryRun::new(&mut out), &mut log)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!String::from_utf8(out).unwrap().contains("/proofs/proved"));
+    assert!(
+        String::from_utf8(log)
+            .unwrap()
+            .contains(&format!("ETHPROOFS SKIP REORG block {BLOCK}"))
+    );
 }
 
 #[test]
@@ -558,7 +647,7 @@ fn a_proof_is_posted_before_verification_and_retained_on_failure() {
         mock.requests().last().unwrap().path,
         "/api/v0/proofs/proved"
     );
-    assert_eq!(std::fs::read(&report.proof_path).unwrap(), PROOF);
+    assert_eq!(std::fs::read(&report.proof_path).unwrap(), proof());
     let log = String::from_utf8(log).unwrap();
     let failures: Vec<_> = log
         .lines()
@@ -576,6 +665,7 @@ fn a_failed_fetch_is_queued_without_announcing_proving() {
     let dir = tempfile::tempdir().unwrap();
     let tools = fake_tools(dir.path(), BLOCK, "mainnet", 0);
     let mut job = job(dir.path());
+    job.head_hash = Some(HASH);
     job.witness = Witness::Rpc {
         url: "http://127.0.0.1:1".into(),
         network: "mainnet".into(),

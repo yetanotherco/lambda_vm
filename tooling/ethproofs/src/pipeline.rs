@@ -15,9 +15,10 @@ use serde_json::Value;
 
 use crate::affinity;
 use crate::client::{PostOutcome, Sink, printable};
-use crate::parse;
+use crate::parse::{self, BlockHash};
 use crate::payload::{BlockRef, Proved, Stage, verifier_id};
 use crate::resident::{Proof, ResidentProver};
+use crate::rpc;
 
 const WITNESS_TOOL_TIMEOUT: Duration = Duration::from_secs(180);
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -50,6 +51,8 @@ pub enum Witness {
 #[derive(Clone, Debug)]
 pub struct BlockJob {
     pub block_number: u64,
+    /// Selected header hash for a live head.
+    pub head_hash: Option<BlockHash>,
     pub cluster_id: u64,
     /// The trusted guest ELF (ethrex).
     pub elf: PathBuf,
@@ -300,6 +303,16 @@ pub fn run_block_with(
     resident: Option<&mut ResidentProver>,
     verifier: Option<&Verifier>,
 ) -> Result<Option<BlockReport>, String> {
+    let mut job = job.clone();
+    if let Witness::Rpc { url, .. } = &job.witness
+        && job.head_hash.is_none()
+    {
+        job.head_hash =
+            Some(rpc::canonical_hash(url, job.block_number).ok_or_else(|| {
+                format!("cannot read canonical hash for block {}", job.block_number)
+            })?);
+    }
+    let job = &job;
     let mut timeline = Timeline::new(job.block_number, None, SystemTime::now());
     let mut outcomes = Vec::new();
     if announce(job, Stage::Queued, sink, log, &mut outcomes)? {
@@ -326,7 +339,7 @@ pub fn run_block_with(
         outcomes,
         timeline,
     };
-    finish(job, tools, verifier, proven, sink, log).map(Some)
+    finish(job, tools, verifier, proven, sink, log)
 }
 
 type StageOutcomes = Vec<(Stage, PostOutcome)>;
@@ -367,6 +380,7 @@ fn post_status(
 }
 
 struct Prepared {
+    block_hash: BlockHash,
     input: PathBuf,
     fetch_ms: u64,
     convert_ms: u64,
@@ -450,8 +464,11 @@ fn prepare(job: &BlockJob, tools: &Tools, timeline: &mut Timeline) -> Result<Pre
             converted.network
         ));
     }
+    let block_hash = parse::converted_hash(&ran.stdout)
+        .ok_or("the converter printed no block hash; see the convert log")?;
     timeline.mark(Event::InputReady);
     Ok(Prepared {
+        block_hash,
         input,
         fetch_ms,
         convert_ms: ran.ms,
@@ -506,7 +523,7 @@ fn finish(
     proven: Proven,
     sink: &mut dyn Sink,
     log: &mut dyn Write,
-) -> Result<BlockReport, String> {
+) -> Result<Option<BlockReport>, String> {
     let Proven {
         prepared,
         proof,
@@ -516,6 +533,7 @@ fn finish(
     let n = job.block_number;
     let at = |name: String| job.work_dir.join(name);
     let Prepared {
+        block_hash,
         fetch_ms,
         convert_ms,
         ..
@@ -529,6 +547,13 @@ fn finish(
     } = proof;
     let proof = std::fs::read(&proof_path)
         .map_err(|e| format!("cannot read the proof {}: {e}", proof_path.display()))?;
+
+    let expected_hash = job.head_hash.unwrap_or(block_hash);
+    let proved_hash = parse::proved_hash(&proof).ok_or("proof contains no GP2 block hash")?;
+    if block_hash != expected_hash || proved_hash != expected_hash {
+        let _ = writeln!(log, "ETHPROOFS SKIP REORG block {n}");
+        return Ok(None);
+    }
 
     let cycles = Some(cycles);
 
@@ -544,6 +569,14 @@ fn finish(
     let proved_body_path = at(format!("proved_{n}.json"));
     std::fs::write(&proved_body_path, proved_body.to_string())
         .map_err(|e| format!("cannot write {}: {e}", proved_body_path.display()))?;
+    if let Witness::Rpc { url, .. } = &job.witness {
+        let canonical = rpc::canonical_hash(url, n)
+            .ok_or_else(|| format!("cannot re-check canonical hash for block {n}"))?;
+        if canonical != expected_hash {
+            let _ = writeln!(log, "ETHPROOFS SKIP REORG block {n}");
+            return Ok(None);
+        }
+    }
     let outcome = post(sink, Stage::Proved, &proved_body, log)?;
     if outcome != PostOutcome::AlreadyProved {
         timeline.mark(Event::ProvedPosted);
@@ -596,7 +629,7 @@ fn finish(
         printable(&proved_body),
     );
 
-    Ok(BlockReport {
+    Ok(Some(BlockReport {
         block_number: n,
         fetch_ms,
         convert_ms,
@@ -610,7 +643,7 @@ fn finish(
         proof_path,
         proved_body_path,
         outcomes,
-    })
+    }))
 }
 
 fn prove_input(

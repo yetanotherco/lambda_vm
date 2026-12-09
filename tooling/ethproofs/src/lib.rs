@@ -9,3 +9,4 @@ pub mod parse;
 pub mod payload;
 pub mod pipeline;
 pub mod resident;
+pub mod rpc;

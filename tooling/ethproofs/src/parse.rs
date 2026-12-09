@@ -45,6 +45,75 @@ pub fn converted(stdout: &str) -> Option<Converted> {
     })
 }
 
+pub type BlockHash = [u8; 32];
+
+pub fn block_hash(hex: &str) -> Option<BlockHash> {
+    let hex = hex.strip_prefix("0x").unwrap_or(hex);
+    let mut hash = [0; 32];
+    if hex.len() != 64 || !hex.is_ascii() {
+        return None;
+    }
+    for (i, byte) in hash.iter_mut().enumerate() {
+        let pair = &hex[2 * i..2 * i + 2];
+        if !pair.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        *byte = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(hash)
+}
+
+pub(crate) fn converted_hash(stdout: &str) -> Option<BlockHash> {
+    let line = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("block hash "))?;
+    block_hash(line.split_once(" state root ")?.0)
+}
+
+/// The flat LVBLOCK3 statement prefix (prover/src/lfm/levels_file.rs).
+/// Version 5 and the range envelope share this layout.
+pub(crate) fn proved_hash(proof: &[u8]) -> Option<BlockHash> {
+    fn varint(input: &mut &[u8]) -> Option<u64> {
+        let mut value = 0;
+        for shift in (0..64).step_by(7) {
+            let (byte, rest) = input.split_first()?;
+            *input = rest;
+            let bits = u64::from(byte & 0x7f);
+            if shift == 63 && bits > 1 {
+                return None;
+            }
+            value |= bits << shift;
+            if byte & 0x80 == 0 {
+                return (shift == 0 || bits != 0).then_some(value);
+            }
+        }
+        None
+    }
+
+    fn count(input: &mut &[u8]) -> Option<usize> {
+        usize::try_from(varint(input)?).ok()
+    }
+
+    let input = &mut proof.strip_prefix(b"LVBLOCK3")?;
+    if !matches!(input.first(), Some(5 | 0x83)) {
+        return None;
+    }
+    *input = input.get(2..)?; // Version and compression profile.
+    let table_vars = count(input)?;
+    *input = input.get(table_vars..)?;
+    let ranges = count(input)?;
+    for _ in 0..ranges {
+        varint(input)?; // Base page.
+        varint(input)?; // Page count.
+    }
+    for _ in 0..23 {
+        varint(input)?; // Table counts.
+    }
+    let output_len = count(input)?;
+    let output: &[u8; 192] = input.get(..output_len)?.try_into().ok()?;
+    output[64..96].try_into().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
