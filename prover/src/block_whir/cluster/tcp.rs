@@ -2677,6 +2677,7 @@ impl Worker<'_> {
     fn open_sent(
         &self,
         plan: &Plan,
+        leaf_statement: &OwnedBlockStatement,
         private: Vec<SentGroup<'_>>,
         config: &multilinear::whir_chain::ChainConfig,
         (program, opts, format): (BlockProgram<'_>, &ProofOptions, &BlockFormat),
@@ -2711,6 +2712,15 @@ impl Worker<'_> {
                 .any(|(_, _, reply)| !bind.plan.groups[reply.group].matches(&reply.receipt))
         {
             return Err(fail("invalid sealed plan"));
+        }
+        // The leaf is derived from the statement Assign carried and was
+        // checked against: Bind's must be the same one.
+        let same = |a: &OwnedBlockStatement, b: &OwnedBlockStatement| {
+            let bytes = |s| rkyv::to_bytes::<rkyv::rancor::Error>(s).map_err(fail);
+            Ok::<_, Error>(bytes(a)?.as_slice() == bytes(b)?.as_slice())
+        };
+        if !same(leaf_statement, &bind.leaf_statement)? {
+            return Err(fail("Bind's leaf statement disagrees with Assign's"));
         }
         self.clock.mark("seal-checked");
         #[cfg(test)]
@@ -2790,7 +2800,7 @@ impl Worker<'_> {
         // (`PreparedRootsFrom::Verifier`), so a leaf over other roots fails
         // its check.
         let derive_plan = || {
-            let statement = bind.leaf_statement.view();
+            let statement = leaf_statement.view();
             let roots: Vec<_> = bind
                 .plan
                 .groups
@@ -4795,7 +4805,7 @@ fn serve_assigned(
         {
             return Err(fail("leaf statement disagrees with Assign"));
         }
-        Ok::<_, Error>((plan, indices, config))
+        Ok::<_, Error>((plan, leaf_statement, indices, config))
     };
     std::thread::scope(|scope| {
         // Read Assign beside the final commits and receipts. The leaf starts
@@ -4812,7 +4822,7 @@ fn serve_assigned(
             counts_check,
         )
         .inspect_err(|_| abandon.store(true, Ordering::Relaxed))?;
-        let (plan, indices, config) = early
+        let (plan, leaf_statement, indices, config) = early
             .join()
             .map_err(|_| fail("the Assign reader panicked"))??;
         // Each receipt was sent under its group's index in the range: its
@@ -4826,7 +4836,13 @@ fn serve_assigned(
                 Ok((committed, card, reply))
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        worker.open_sent(&plan, private, &config, (program, opts, format))
+        worker.open_sent(
+            &plan,
+            &leaf_statement,
+            private,
+            &config,
+            (program, opts, format),
+        )
     })
 }
 
