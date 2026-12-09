@@ -9202,6 +9202,13 @@ fn prove_streamed_on_host<'a>(
                 // (`LAMBDA_VM_EXEC_SHADOW`).
                 let mut executor =
                     Engine::new(kind, program, private_inputs.to_vec()).map_err(failed)?;
+                let fast_prefix = executor::vm::engine::fast_prefix().map_err(Error::Prover)?;
+                if let (Some(aot), Some(_)) = (fast_prefix, range) {
+                    eprintln!(
+                        "★ POC FAST PREFIX: the windows before the range by the checkpoint pass ({})",
+                        if aot { "translated" } else { "interpreter" }
+                    );
+                }
                 let mut shadow = shadow_every
                     .map(|every| ShadowCheck::new(program, every))
                     .transpose()
@@ -9300,8 +9307,33 @@ fn prove_streamed_on_host<'a>(
                         && history_check > 0
                         && own.windows.is_multiple_of(history_check))
                     .then(|| executor.snapshot());
+                    // PoC checkpoint pass: a window before the range runs
+                    // state and stamps only ([`Engine::advance_stamps`]).
+                    let stamps_only = match (range, fast_prefix) {
+                        (Some(range), Some(_)) if lean_stream => {
+                            own.windows < range.first_at(own.windows)?
+                        }
+                        _ => false,
+                    };
                     // `ran`: the window executed.
-                    let (logs, ran) = if lean_stream {
+                    let (logs, ran) = if stamps_only {
+                        let ran = executor.advance_stamps(window).map_err(failed)?;
+                        if executor.pc() == 0 {
+                            return Err(Error::Prover(
+                                "PoC fast prefix: the program halted before the range".into(),
+                            ));
+                        }
+                        let history = executor::vm::history::WindowHistory {
+                            words: true,
+                            lean: true,
+                            cycles: ran,
+                            ..Default::default()
+                        };
+                        (
+                            (ran > 0).then(|| (Vec::new(), Some(history))),
+                            Instant::now(),
+                        )
+                    } else if lean_stream {
                         // No logs: the window's walker re-runs it.
                         let window = executor.resume_word_lean(window).map_err(failed)?;
                         (

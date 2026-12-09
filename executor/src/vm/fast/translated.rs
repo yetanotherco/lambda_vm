@@ -101,6 +101,9 @@ const _: () = assert!(STACK_BYTES == 1 << 28);
 
 struct Assembler {
     lean: bool,
+    // Under the lean ABI: write each access's record (the lean stream), or
+    // only stamp the shadow (the checkpoint pass).
+    records: bool,
     bytes: Vec<u8>,
     // rel32 locations for guest block transfers and the indirect dispatcher.
     jumps: Vec<(usize, usize)>,
@@ -273,6 +276,25 @@ impl Assembler {
         self.put(&[0x49, 0x83, 0xc4, 24]); // add r12, sizeof(WordAccess)
     }
 
+    // The checkpoint pass's access: the word's shadow cell (and the next
+    // word's, for an access crossing into it) set to the cycle's timestamp,
+    // nothing recorded. Every exit comes before the first effect.
+    fn stamp_word(&mut self, pc: u32, refund: u8, width: u8) {
+        template!(self, shadow_page);
+        let absent = self.rel32(&[0x0f, 0x84]);
+        self.faults.push((absent, pc, refund));
+        template!(self, shadow_cell);
+        if width > 1 {
+            self.put(&[0x89, 0xc1, 0x83, 0xe1, 7, 0x83, 0xf9, 8 - width]);
+            let single = self.rel32(&[0x0f, 0x86]); // jbe: inside one word
+            self.timestamp(1, -4 * i32::from(refund));
+            self.put(&[0x41, 0x89, 0x4a, 4]); // mov [r10 + 4], ecx
+            self.patch(single, self.bytes.len());
+        }
+        self.timestamp(1, -4 * i32::from(refund));
+        self.put(&[0x41, 0x89, 0x0a]); // mov [r10], ecx
+    }
+
     fn memory(&mut self, op: Op, pc: u32, refund: u8) {
         use Kind::*;
         self.read_rax(op.rs1);
@@ -297,8 +319,10 @@ impl Assembler {
             let crosses_chunk = self.rel32(&[0x0f, 0x87]);
             self.faults.push((crosses_chunk, pc, refund));
         }
-        if self.lean {
+        if self.lean && self.records {
             self.record_word(pc, refund, width);
+        } else if self.lean {
+            self.stamp_word(pc, refund, width);
         }
         self.stamp_regs(op, refund);
         if matches!(op.kind, Sb | Sh | Sw | Sd) {
@@ -450,7 +474,7 @@ fn target(index: usize, imm: i32, len: usize) -> Option<usize> {
 }
 
 impl Image {
-    fn build(base: u64, ops: &[Op], lean: bool) -> Option<Self> {
+    fn build(base: u64, ops: &[Op], lean: bool, records: bool) -> Option<Self> {
         let n = ops.len();
         if !base.is_multiple_of(4)
             || n == 0
@@ -487,6 +511,7 @@ impl Image {
         }
         let mut asm = Assembler {
             lean,
+            records,
             bytes: Vec::new(),
             jumps: Vec::new(),
             indirect: Vec::new(),
@@ -663,6 +688,13 @@ impl Image {
 #[derive(Default)]
 pub(super) struct NativeBlocks {
     image: Option<Image>,
+    /// The checkpoint pass's image ([`FastExecutor::advance_stamps`]), built
+    /// at its first call.
+    stamp_image: Option<Image>,
+    stamp_tried: bool,
+    /// Translate only the checkpoint pass: the lean stream stays on the
+    /// interpreter ([`FastExecutor::with_translated_stamps`]).
+    pub(super) stamps_only: bool,
     pub(super) marks: Vec<u8>,
     shadow_pages: Vec<usize>,
     known_pages: usize,
@@ -680,6 +712,17 @@ impl FastExecutor {
         Ok(vm)
     }
 
+    /// [`FastExecutor::with_translation`] translating only the checkpoint
+    /// pass ([`FastExecutor::advance_stamps`]): the lean stream's windows
+    /// stay on the interpreter.
+    pub fn with_translated_stamps(elf: &Elf, input: Vec<u8>) -> Result<Self, ExecutorError> {
+        let mut vm = Self::with_translation(elf, input)?;
+        if let Some(n) = &mut vm.native {
+            n.stamps_only = true;
+        }
+        Ok(vm)
+    }
+
     /// Start a state-only translated run on the same architectural state
     /// and interpreter fallback as a recording run.
     pub fn new_translated_plain(elf: &Elf, input: Vec<u8>) -> Result<Self, ExecutorError> {
@@ -694,7 +737,7 @@ impl FastExecutor {
     pub fn translated_code_bytes(&self) -> usize {
         self.native
             .as_ref()
-            .and_then(|n| n.image.as_ref())
+            .and_then(|n| n.image.as_ref().or(n.stamp_image.as_ref()))
             .map_or(0, |i| i.len)
     }
 
@@ -716,8 +759,114 @@ impl FastExecutor {
 }
 
 impl NativeBlocks {
+    /// [`FastExecutor::advance_stamps`] on the translated image (built at
+    /// the first call; the interpreter where it cannot be built).
+    pub(super) fn run_stamps(
+        &mut self,
+        vm: &mut FastExecutor,
+        limit: usize,
+    ) -> Result<usize, ExecutorError> {
+        if !self.stamp_tried {
+            self.stamp_tried = true;
+            self.stamp_image = Image::build(vm.ops_base, &vm.ops, true, false);
+            if self.stamp_image.is_some() {
+                self.marks.resize((FLAT_BYTES >> 12) as usize, 0);
+                if self.shadow_pages.is_empty() {
+                    self.shadow_pages = vec![0; (FLAT_BYTES >> 16) as usize];
+                    self.known_pages = 0;
+                }
+            }
+        }
+        let first = vm.cycles;
+        let Some(image) = &self.stamp_image else {
+            vm.interpret_word_stamps(limit)?;
+            return Ok((vm.cycles - first) as usize);
+        };
+        // Pages the interpreter stamped since the last native run.
+        vm.word_history
+            .as_mut()
+            .ok_or_else(|| ExecutorError::History("the word history is off".into()))?
+            .shadow
+            .export_new_pages(&mut self.known_pages, &mut self.shadow_pages);
+        let mut left = (limit as u64).min((HISTORY_MAX_CYCLES + 1).saturating_sub(first));
+        while left != 0 && vm.pc != 0 {
+            let index = vm.pc.wrapping_sub(vm.ops_base).rotate_right(2);
+            if let Some(&address) = image.entries.get(index as usize)
+                && address != 0
+            {
+                let run: Entry = unsafe { std::mem::transmute(image.trampoline) };
+                let budget = left.min(1 << 20);
+                let h = vm.word_history.as_mut().unwrap();
+                let mut frame = LeanFrame {
+                    dirty: self.marks.as_mut_ptr(),
+                    cursor: std::ptr::null_mut(),
+                    entries: image.entries.as_ptr(),
+                    end_ts: cycle_timestamp(vm.cycles + budget) as u32,
+                    stamps: h.cells.regs.map(|(_, t)| t as u32),
+                    pages: self.shadow_pages.as_ptr(),
+                    next: std::ptr::null_mut(),
+                    next_end: std::ptr::null_mut(),
+                    next_index: 0,
+                };
+                // SAFETY: as the lean run's call: a sealed entry of this
+                // image, every emitted access inside the checked flat range
+                // and one dirty chunk, shadow cells only through registered
+                // pages; the stamp image writes no record.
+                let exit = unsafe {
+                    run(
+                        vm.regs.as_mut_ptr(),
+                        vm.memory.translated_base(),
+                        budget,
+                        address as *const usize,
+                        FLAT_BYTES - 8,
+                        (&raw mut frame).cast(),
+                    )
+                };
+                if exit.left < budget {
+                    for ((cell, &stamp), &value) in
+                        h.cells.regs.iter_mut().zip(&frame.stamps).zip(&vm.regs)
+                    {
+                        if cell.1 != u64::from(stamp) {
+                            *cell = (value, u64::from(stamp));
+                        }
+                    }
+                    h.cells.pc = (
+                        exit.pc,
+                        cycle_timestamp(vm.cycles + budget - exit.left - 1) + 1,
+                    );
+                }
+                vm.pc = exit.pc;
+                let ran = budget - exit.left;
+                vm.cycles += ran;
+                left -= ran;
+                if vm.pc == 0 || left == 0 {
+                    break;
+                }
+                if exit.left == 0 {
+                    continue;
+                }
+            }
+            vm.interpret_word_stamps(1)?;
+            vm.word_history
+                .as_mut()
+                .unwrap()
+                .shadow
+                .export_new_pages(&mut self.known_pages, &mut self.shadow_pages);
+            left -= 1;
+        }
+        let done = (vm.cycles - first) as usize;
+        if done < limit && vm.pc != 0 {
+            return Err(ExecutorError::History(format!(
+                "cycle {} is past the {HISTORY_MAX_CYCLES} a history's timestamps hold",
+                vm.cycles
+            )));
+        }
+        Ok(done)
+    }
+
+impl NativeBlocks {
     pub(super) fn compile(&mut self, base: u64, ops: &[Op], lean: bool) {
-        self.image = Image::build(base, ops, lean);
+        self.image = Image::build(base, ops, lean, true);
         if self.image.is_some() {
             self.marks.resize((FLAT_BYTES >> 12) as usize, 0);
             if lean {

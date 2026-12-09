@@ -19,6 +19,24 @@ pub const ENGINE_KNOB: &str = "LAMBDA_VM_EXEC_ENGINE";
 /// Translate the fast engine's lean stream on Linux x86-64. Default off.
 pub const AOT_KNOB: &str = "LAMBDA_VM_EXEC_AOT";
 
+/// PoC: the coordinator's prefix (the windows before its range) run by the
+/// checkpoint pass ([`FastExecutor::advance_stamps`]): unset or `off`, the
+/// lean stream as before; `interp`, the pass on the interpreter; `aot`, the
+/// pass translated (Linux x86-64; the lean stream stays interpreted).
+pub const FAST_PREFIX_KNOB: &str = "LAMBDA_VM_POC_FAST_PREFIX";
+
+/// [`FAST_PREFIX_KNOB`]'s value: `None` off, `Some(true)` translated.
+pub fn fast_prefix() -> Result<Option<bool>, String> {
+    match std::env::var(FAST_PREFIX_KNOB).ok().as_deref().map(str::trim) {
+        None | Some("") | Some("off") => Ok(None),
+        Some("interp") => Ok(Some(false)),
+        Some("aot") => Ok(Some(true)),
+        Some(other) => Err(format!(
+            "{FAST_PREFIX_KNOB}={other:?}: expected `off`, `interp` or `aot`"
+        )),
+    }
+}
+
 /// An interpreter of the guest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EngineKind {
@@ -76,6 +94,13 @@ impl Engine {
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 if std::env::var(AOT_KNOB).as_deref() == Ok("1") {
                     return Ok(Self::Fast(Box::new(FastExecutor::with_translation(
+                        program,
+                        private_inputs,
+                    )?)));
+                }
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                if fast_prefix() == Ok(Some(true)) {
+                    return Ok(Self::Fast(Box::new(FastExecutor::with_translated_stamps(
                         program,
                         private_inputs,
                     )?)));
@@ -196,6 +221,16 @@ impl Engine {
                 "the lean stream needs the fast engine".into(),
             )),
             Self::Fast(e) => e.resume_word_lean(limit),
+        }
+    }
+
+    /// [`FastExecutor::advance_stamps`]: the checkpoint pass.
+    pub fn advance_stamps(&mut self, limit: usize) -> Result<usize, ExecutorError> {
+        match self {
+            Self::Reference(_) => Err(ExecutorError::History(
+                "the checkpoint pass needs the fast engine".into(),
+            )),
+            Self::Fast(e) => e.advance_stamps(limit),
         }
     }
 
