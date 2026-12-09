@@ -3,11 +3,15 @@
 //! memory accesses and its own edge page table; the block bus carries only
 //! the pages handed from range 0 to range 1 and the final image.
 //!
-//! Honest proof accepted; the probes the brief names refused: an edge word
+//! Piece 2: an edge table is argued on two bus pairs, so each range's bus
+//! closes by itself (a leaf could assert it alone) and the block bus closes
+//! apart. Honest proof accepted with every range closed; refused: an edge word
 //! changed between the ranges, a page handed off twice, a page not handed
-//! off, a range argued under the other range's challenge, a lookup moved from
-//! one range to the other. Plus the mutant (final balance off) that accepts
-//! the changed edge word, so the balance is the check that refuses it.
+//! off (block bus); a range bus left open, a lookup moved from one range to
+//! the other (that range's own balance); a range argued under the other
+//! range's challenge, a late fork that skips the range's final state, a
+//! re-listed statement (argue checks). Each balance has a mutant (that check
+//! off) that accepts its cheat, so each is load-bearing.
 
 #![allow(clippy::needless_range_loop)]
 
@@ -15,13 +19,10 @@ use math::field::{
     element::FieldElement, extensions_goldilocks::Degree3GoldilocksExtensionField as Ext,
     goldilocks::GoldilocksField as Fp,
 };
-use multilinear::{
-    Error as MlError,
-    whir_chain::{ArgueFormat, ChainConfig, GroupFold},
-};
+use multilinear::whir_chain::{ArgueFormat, ChainConfig, GroupFold};
 
 use crate::closed_ranges::{
-    self, BlockStatement, ClosedProof, Faults, Mutants, PartShape, RangeCommitted, RangeShape,
+    self, BlockStatement, Faults, Mutants, PartShape, RangeCommitted, RangeShape, Refusal, Verdict,
 };
 use crate::constraints::builder::EmptyConstraints;
 use crate::examples::multi_table_lookup::{
@@ -246,18 +247,35 @@ fn shapes<'s>(committed: &'s [RangeCommitted<'_>]) -> Vec<RangeShape<'s>> {
         .collect()
 }
 
-fn run(data: [RangeData; 2], faults: Faults, mutants: Mutants) -> Result<ClosedProof, MlError> {
+fn run(data: [RangeData; 2], faults: Faults, mutants: Mutants) -> Result<Verdict, Refusal> {
     let airs = airs();
     let cfg = config();
     let committed = commit(&airs, &data, &cfg);
-    let proof = closed_ranges::prove(&committed, &cfg, &statement(), faults)?;
-    closed_ranges::verify(&proof, &shapes(&committed), &statement(), &cfg, mutants)?;
-    Ok(proof)
+    let proof = closed_ranges::prove(&committed, &cfg, &statement(), faults).expect("proves");
+    closed_ranges::verify(&proof, &shapes(&committed), &statement(), &cfg, mutants)
 }
 
+fn ok(data: [RangeData; 2]) -> Result<Verdict, Refusal> {
+    run(data, Faults::default(), Mutants::default())
+}
+
+const RANGE_OFF: Mutants = Mutants {
+    skip_range_balance: true,
+    skip_block_balance: false,
+};
+const BLOCK_OFF: Mutants = Mutants {
+    skip_range_balance: false,
+    skip_block_balance: true,
+};
+
 #[test]
-fn closedr_honest_two_ranges_verify() {
-    run(honest(), Faults::default(), Mutants::default()).expect("the honest proof verifies");
+fn closedr_honest_each_range_closes_by_itself() {
+    let verdict = ok(honest()).expect("the honest proof verifies");
+    assert_eq!(verdict.range_sums.len(), 2);
+    for (r, sum) in verdict.range_sums.iter().enumerate() {
+        assert_eq!(*sum, FieldElement::<Ext>::zero(), "range {r} closes alone");
+    }
+    assert_eq!(verdict.block_sum, FieldElement::<Ext>::zero());
 }
 
 /// Range 1 starts page 1 from 99 instead of range 0's 11, and its own range
@@ -270,21 +288,15 @@ fn changed_edge_word() -> [RangeData; 2] {
 }
 
 #[test]
-fn closedr_changed_edge_word_is_refused() {
-    assert_eq!(
-        run(changed_edge_word(), Faults::default(), Mutants::default()).unwrap_err(),
-        MlError::BusImbalance
+fn closedr_changed_edge_word_is_refused_by_the_block_bus() {
+    assert_eq!(ok(changed_edge_word()).unwrap_err(), Refusal::BlockOpen);
+    let v = run(changed_edge_word(), Faults::default(), BLOCK_OFF)
+        .expect("mutant: block balance off accepts it");
+    assert!(
+        v.range_sums
+            .iter()
+            .all(|s| *s == FieldElement::<Ext>::zero())
     );
-}
-
-#[test]
-fn closedr_changed_edge_word_mutant_accepts_without_the_balance() {
-    run(
-        changed_edge_word(),
-        Faults::default(),
-        Mutants { skip_balance: true },
-    )
-    .expect("with the balance off the changed edge word passes: the balance is load-bearing");
 }
 
 /// Range 0 holds page 3 twice (and page 4 not at all), consistently on its own
@@ -294,10 +306,7 @@ fn closedr_page_handed_off_twice_is_refused() {
     let mut d = honest();
     d[0].edge[3] = d[0].edge[2];
     d[0].access[3] = d[0].access[2];
-    assert_eq!(
-        run(d, Faults::default(), Mutants::default()).unwrap_err(),
-        MlError::BusImbalance
-    );
+    assert_eq!(ok(d).unwrap_err(), Refusal::BlockOpen);
 }
 
 /// Range 1 never takes page 2 over (it holds page 1 twice instead, consistently
@@ -307,10 +316,22 @@ fn closedr_page_not_handed_off_is_refused() {
     let mut d = honest();
     d[1].edge[1] = d[1].edge[0];
     d[1].access[1] = d[1].access[0];
-    assert_eq!(
-        run(d, Faults::default(), Mutants::default()).unwrap_err(),
-        MlError::BusImbalance
-    );
+    assert_eq!(ok(d).unwrap_err(), Refusal::BlockOpen);
+}
+
+/// Range 0's first access reads 15 where its edge table produced 10: range 0's
+/// own bus is left open while the block bus balances. Refused by range 0's
+/// own balance; with that check off it passes, and the published sums show
+/// range 1 still closed alone.
+#[test]
+fn closedr_range_bus_left_open_is_refused() {
+    let mut d = honest();
+    d[0].access[0][1] = 15;
+    assert_eq!(ok(d.clone()).unwrap_err(), Refusal::RangeOpen(0));
+    let v = run(d, Faults::default(), RANGE_OFF).expect("mutant: range balance off accepts it");
+    assert_ne!(v.range_sums[0], FieldElement::<Ext>::zero());
+    assert_eq!(v.range_sums[1], FieldElement::<Ext>::zero());
+    assert_eq!(v.block_sum, FieldElement::<Ext>::zero());
 }
 
 /// Range 1's inner tables argued under range 0's challenge.
@@ -320,20 +341,36 @@ fn closedr_range_under_the_other_ranges_challenge_is_refused() {
         honest(),
         Faults {
             inner_under: Some((1, 0)),
+            ..Faults::default()
         },
         Mutants::default(),
     )
     .unwrap_err();
-    // The verifier recomputes the fingerprints under range 1's own challenge:
-    // the GKR or constraint check refuses before any balance.
     eprintln!("closedr other-challenge refusal: {err:?}");
-    assert_ne!(err, MlError::BusImbalance, "refused before the balance");
+    assert!(
+        matches!(err, Refusal::Check(_)),
+        "refused before any balance"
+    );
 }
 
-/// The ADD row of range 0's first add moves to range 1's ADD table: range 0's
-/// CPU still sends it, range 1's ADD receives it.
+/// R6: the late fork must absorb the range's final transcript state.
 #[test]
-fn closedr_lookup_moved_across_ranges_is_refused() {
+fn closedr_late_fork_without_the_range_state_is_refused() {
+    let err = run(
+        honest(),
+        Faults {
+            late_fork_unbound: true,
+            ..Faults::default()
+        },
+        Mutants::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Refusal::Check(_)), "{err:?}");
+}
+
+/// The ADD row of range 0's first add moved into range 1's ADD table, range 0's
+/// CPU still sending it. Under one shared challenge it would balance (below).
+fn moved_lookup() -> [RangeData; 2] {
     let mut d = honest();
     let moved: Vec<FE> = d[0].add.iter().map(|c| c[0]).collect();
     for c in d[0].add.iter_mut() {
@@ -343,30 +380,26 @@ fn closedr_lookup_moved_across_ranges_is_refused() {
         c.push(*v);
         c.extend([FE::zero(); 3]);
     }
-    assert_eq!(
-        run(d, Faults::default(), Mutants::default()).unwrap_err(),
-        MlError::BusImbalance
-    );
+    d
 }
 
-/// The same move, but checked under ONE challenge for both ranges (today's
-/// rule: the bus balances over the block) — it balances, which is why the
-/// per-range challenges are what refuse it above. (Sanity: this shows the
-/// probe is a real cross-range lookup, not a malformed table.)
+#[test]
+fn closedr_lookup_moved_across_ranges_is_refused() {
+    assert_eq!(ok(moved_lookup()).unwrap_err(), Refusal::RangeOpen(0));
+    let v = run(moved_lookup(), Faults::default(), RANGE_OFF)
+        .expect("mutant: range balance off accepts it (the block bus is balanced)");
+    assert_ne!(v.range_sums[0], FieldElement::<Ext>::zero());
+    assert_ne!(v.range_sums[1], FieldElement::<Ext>::zero());
+}
+
+/// The same move, checked under ONE challenge for both ranges (today's rule)
+/// balances: the probe is a real cross-range lookup, not a malformed table.
 #[test]
 fn closedr_lookup_moved_balances_under_one_challenge() {
     use crate::multilinear_table::{multi_prove, multi_verify};
     let airs = airs();
     let cfg = config();
-    let mut d = honest();
-    let moved: Vec<FE> = d[0].add.iter().map(|c| c[0]).collect();
-    for c in d[0].add.iter_mut() {
-        c[0] = FE::zero();
-    }
-    for (c, v) in d[1].add.iter_mut().zip(&moved) {
-        c.push(*v);
-        c.extend([FE::zero(); 3]);
-    }
+    let d = moved_lookup();
     let all: Vec<_> = d
         .iter()
         .flat_map(|d| {
@@ -410,7 +443,7 @@ fn closedr_lookup_moved_balances_under_one_challenge() {
 /// proof, verified against the same final image listed in another order (the
 /// same residue, so the balance alone cannot tell), is refused because the
 /// block challenge moved. The mutant that absorbs no statement on either side
-/// accepts it, so the absorption is what binds the statement.
+/// accepts it.
 #[test]
 fn closedr_block_statement_is_bound_before_the_block_challenge() {
     let airs = airs();
@@ -435,4 +468,27 @@ fn closedr_block_statement_is_bound_before_the_block_challenge() {
     };
     assert!(check(false).is_err(), "a different statement is refused");
     check(true).expect("mutant: with no statement absorbed the reordered image passes");
+}
+
+/// An edge table's range-pair output (the value range r's own balance reads)
+/// changed by one: refused by the argue checks, so a range cannot claim it
+/// closed.
+#[test]
+fn closedr_tampered_range_pair_output_is_refused() {
+    let airs = airs();
+    let cfg = config();
+    let data = honest();
+    let committed = commit(&airs, &data, &cfg);
+    let mut proof =
+        closed_ranges::prove(&committed, &cfg, &statement(), Faults::default()).expect("proves");
+    proof.ranges[0].edge.seconds[0].bus_output.0 += FieldElement::<Ext>::one();
+    let err = closed_ranges::verify(
+        &proof,
+        &shapes(&committed),
+        &statement(),
+        &cfg,
+        Mutants::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Refusal::Check(_)), "{err:?}");
 }
