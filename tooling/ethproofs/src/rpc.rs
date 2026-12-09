@@ -1,7 +1,7 @@
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -133,8 +133,74 @@ impl Drop for Live {
     }
 }
 
+/// Relay workers alive in this process, across every relay: workers stranded
+/// in a blocked write (one relay's bound does not survive it) can never pile
+/// up past `limit` over many blocks.
+struct Workers {
+    live: AtomicUsize,
+    limit: usize,
+    /// When the last alert was printed, and how many were.
+    alerted: Mutex<Option<Instant>>,
+    alerts: AtomicUsize,
+}
+
+/// The process-wide ceiling: well above one relay's 8, so a few stuck threads
+/// do not refuse every later block, and loud when reached.
+static WORKERS: Workers = Workers::new(32);
+const STUCK_ALERT_EVERY: Duration = Duration::from_secs(60);
+
+impl Workers {
+    const fn new(limit: usize) -> Self {
+        Self {
+            live: AtomicUsize::new(0),
+            limit,
+            alerted: Mutex::new(None),
+            alerts: AtomicUsize::new(0),
+        }
+    }
+
+    /// A slot held until the returned guard drops; `None` at the limit.
+    fn take(&'static self) -> Option<Slot> {
+        self.live
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |live| {
+                (live < self.limit).then_some(live + 1)
+            })
+            .ok()
+            .map(|_| Slot(self))
+    }
+
+    /// One alert line a minute at most.
+    fn alert(&self) {
+        let mut alerted = self.alerted.lock().unwrap_or_else(PoisonError::into_inner);
+        if alerted.is_none_or(|at| at.elapsed() >= STUCK_ALERT_EVERY) {
+            *alerted = Some(Instant::now());
+            self.alerts.fetch_add(1, Ordering::SeqCst);
+            eprintln!(
+                "ETHPROOFS ALERT relay workers stuck: {}",
+                self.live.load(Ordering::SeqCst)
+            );
+        }
+    }
+}
+
+struct Slot(&'static Workers);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl Relay {
     fn start(upstream: &str, deadline: Instant) -> Result<Self, String> {
+        Self::start_in(upstream, deadline, &WORKERS)
+    }
+
+    fn start_in(
+        upstream: &str,
+        deadline: Instant,
+        workers: &'static Workers,
+    ) -> Result<Self, String> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .and_then(|listener| listener.set_nonblocking(true).map(|()| listener))
             .map_err(|e| format!("cannot start the RPC relay: {e}"))?;
@@ -164,7 +230,16 @@ impl Relay {
                         continue;
                     };
                     // The count includes this thread.
-                    if count.load(Ordering::SeqCst) > RELAY_WORKERS {
+                    let slot = if count.load(Ordering::SeqCst) > RELAY_WORKERS {
+                        None
+                    } else {
+                        let slot = workers.take();
+                        if slot.is_none() {
+                            workers.alert();
+                        }
+                        slot
+                    };
+                    let Some(slot) = slot else {
                         // A short write into a fresh socket's empty buffer;
                         // non-blocking, so it never holds this thread.
                         let mut stream = stream;
@@ -174,8 +249,8 @@ impl Relay {
                             )
                         });
                         continue;
-                    }
-                    let serving = Live::new(&count);
+                    };
+                    let serving = (Live::new(&count), slot);
                     let (agent, upstream) = (agent.clone(), upstream.clone());
                     let _ = thread::Builder::new()
                         .name("rpc-relay".into())
@@ -648,6 +723,34 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         drop(stalled);
+    }
+
+    /// Astra R7: at the process-wide limit, a new relay answers 503 at once
+    /// and raises one alert, however many requests come.
+    #[test]
+    fn at_the_process_wide_limit_a_relay_answers_503_and_alerts() {
+        static FULL: Workers = Workers::new(2);
+        let held = [FULL.take().unwrap(), FULL.take().unwrap()];
+        let relay = Relay::start_in(
+            "http://192.0.2.1:9/",
+            Instant::now() + Duration::from_secs(5),
+            &FULL,
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let asked = Instant::now();
+            let mut local = TcpStream::connect(relay.url.trim_start_matches("http://")).unwrap();
+            local
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reply = String::new();
+            let _ = local.read_to_string(&mut reply);
+            assert!(reply.starts_with("HTTP/1.1 503 "), "{reply}");
+            assert!(asked.elapsed() < Duration::from_millis(500));
+        }
+        assert_eq!(FULL.alerts.load(Ordering::SeqCst), 1);
+        drop(held);
+        assert_eq!(FULL.live.load(Ordering::SeqCst), 0);
     }
 
     /// A body over the bound is refused before anything reaches upstream.
