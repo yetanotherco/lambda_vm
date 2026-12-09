@@ -1919,6 +1919,7 @@ fn range_leaf_inputs(
             }
             Some(
                 group_arena_words(
+                    &plan,
                     group,
                     parts.argue.as_ref(),
                     parts.local.as_ref(),
@@ -2340,6 +2341,7 @@ fn open_levels(
                     let _ = tx.send(cluster_levels::JoinInput::Piece(local_leaf, index, words));
                 };
                 let proved = cluster_levels::prove_leaf_with_artifacts(
+                    &plan,
                     local_leaf,
                     pre,
                     arena,
@@ -2998,6 +3000,7 @@ impl Worker<'_> {
                     let _ = out_tx.send((index, words));
                 };
                 let proved = cluster_levels::prove_leaf_with_artifacts(
+                    &plan,
                     leaf,
                     pre,
                     arena,
@@ -4925,7 +4928,13 @@ fn serve_assigned(
                 Ok((committed, card, reply))
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        worker.open_sent(private, &config, (program, opts, format), assigned_leaf)
+        worker.open_sent(
+            &plan,
+            private,
+            &config,
+            (program, opts, format),
+            assigned_leaf,
+        )
     })
 }
 

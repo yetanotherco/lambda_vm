@@ -4376,6 +4376,14 @@ pub struct LevelsRun {
 }
 
 impl LevelsRun {
+    /// The levels clock when the final proof is in memory.
+    pub fn proving_seconds(&self) -> f64 {
+        self.times
+            .levels
+            .last()
+            .map_or(self.times.base, |level| level.end)
+    }
+
     /// Padded rows committed in the base proof for crypto calls, summed by table kind.
     pub fn call_table_rows(&self) -> Vec<(&'static str, usize)> {
         use crate::call_tables::CallTable;

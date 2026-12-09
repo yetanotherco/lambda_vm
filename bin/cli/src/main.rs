@@ -249,13 +249,8 @@ enum Commands {
         #[arg(long, value_parser = compression_parser())]
         compression: Option<ProofCompression>,
 
-        /// Print the proving time from the levels
-        /// driver's clock, from its start (after the allocator's purge and the
-        /// card's settle) to the last level's end. It includes the process's
-        /// first lock of the pinned-memory pool, which the base takes at its
-        /// entry (seconds at a 32 GiB pool; the `BLOCK PINNED POOL LOCKED`
-        /// line gives them), and leaves out reading the files and writing the
-        /// proof, so it is not the process's wall time.
+        /// Print the levels driver's proving time. This excludes pinned-pool
+        /// locking, file reads, encoding and proof publication.
         #[arg(long, conflicts_with = "topology")]
         time: bool,
 
@@ -769,7 +764,6 @@ fn cmd_prove_block_series(
         };
         match proved {
             Ok((levels, cycles)) => {
-                let levels = (levels - lock).max(0.0);
                 println!(
                     "BLOCK SERIES {index}/{total}: {} · levels {levels:.3}s · wall {wall:.3}s{pool} · {memory} · cycles {cycles} · proof {}",
                     input.display(),
@@ -875,7 +869,6 @@ fn cmd_prove_cluster_series(
         let proved = if pair {
             coordinator
                 .prove_file_unchecked_to(&input, &output)
-                .map(|cycles| (None, cycles))
                 .map_err(|e| e.to_string())
         } else {
             std::fs::read(&input)
@@ -891,7 +884,6 @@ fn cmd_prove_cluster_series(
                         stream_wrap,
                     )
                 })
-                .map(|(levels, cycles)| (Some(levels), cycles))
         };
         let wall = wall.elapsed().as_secs_f64();
         let lock = prover::block_whir::pinned_pool_lock_seconds() - lock_before;
@@ -903,7 +895,6 @@ fn cmd_prove_cluster_series(
         };
         match proved {
             Ok((levels, cycles)) => {
-                let levels = (levels.unwrap_or(wall) - lock).max(0.0);
                 println!(
                     "BLOCK SERIES {index}/{total}: {} · levels {levels:.3}s · wall {wall:.3}s{pool} · {memory} · cycles {cycles} · {mode} · input {size} B · proof {}",
                     input.display(),
@@ -1035,8 +1026,11 @@ fn prove_block_to(
     use prover::lfm::levels::prove_blake3_block_compression;
     use prover::lfm::levels_file::BlockLevelsFile;
 
+    let lock_before = prover::block_whir::pinned_pool_lock_seconds();
     let run = prove_blake3_block_compression(elf, input, level, stream_wrap)
         .map_err(|e| format!("Block proof failed: {e}"))?;
+    let lock = prover::block_whir::pinned_pool_lock_seconds() - lock_before;
+    let end = (run.proving_seconds() - lock).max(0.0);
     let file = BlockLevelsFile::of_compression(&run, level)?;
     let bytes = file.to_published_bytes(level)?;
     std::fs::write(output, &bytes).map_err(|e| format!("Failed to write {output:?}: {e}"))?;
@@ -1071,11 +1065,6 @@ fn prove_block_to(
         }
         eprintln!("BLOCK SECURITY: {}", prover::security_posture::name());
     }
-    let end = run
-        .times
-        .levels
-        .last()
-        .map_or(run.times.base, |level| level.end);
     if time && !series_timing {
         println!("Cycles: {}", run.base_stamps.executor.cycles);
         println!("Proving time: {end:.3}s (the levels driver's clock, base and recursion levels)");

@@ -231,10 +231,11 @@ impl ResidentCoordinator {
         &mut self,
         input: &Path,
         output: &Path,
-    ) -> Result<u64, RunError> {
+    ) -> Result<(f64, u64), RunError> {
         let input = read_limited_file(input, INPUT_LIMIT)?;
         ensure_absent(output)?;
-        let result = (|| -> Result<u64, RunError> {
+        let result = (|| -> Result<(f64, u64), RunError> {
+            let lock_before = crate::block_whir::pinned_pool_lock_seconds();
             let shipment = prove_cluster_attempt(
                 ClusterGuest::Session(&self.session),
                 &input,
@@ -242,12 +243,14 @@ impl ResidentCoordinator {
                 &self.topology,
                 self.compression,
             )?;
+            let lock = crate::block_whir::pinned_pool_lock_seconds() - lock_before;
+            let proving_seconds = (shipment.proving_seconds - lock).max(0.0);
             let clock = shipment.stage_clock();
             let bytes = shipment.to_archive_bytes()?;
             clock.mark("outer-encode-done");
             publish_new(output, &bytes)?;
             clock.mark("PUBLISHED");
-            Ok(shipment.cycles)
+            Ok((proving_seconds, shipment.cycles))
         })();
         if result.is_err() {
             self.session.close_peers();

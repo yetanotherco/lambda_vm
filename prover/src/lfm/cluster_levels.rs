@@ -1150,7 +1150,7 @@ fn prove_range_wrap(
     mut points: LeafPoints,
     mut streamed: Option<levels::StreamedNext>,
     clock: Clock,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, f64), String> {
     let format = JoinFormat::compression(compression);
     for index in 2..=levels::MAX_LEVELS {
         let top = plan.top_layout().total();
@@ -1161,13 +1161,10 @@ fn prove_range_wrap(
         }
         let artifacts = &level.build.artifacts;
         if artifacts.prep != WlfmPrep::Digested {
-            clock.mark("file-encode-start");
             let digests: Vec<_> = proof.public_words[top..]
                 .iter()
                 .map(|(_, word)| *word)
                 .collect();
-            let mut file = range_compression_header(compression, map);
-            let header_and_map = file.len();
             // The leaves' sets, computed beside the wrap, in place of their
             // placeholders (the levels' sets after them stay).
             if let Some(handle) = DEFERRED_POINTS.lock().unwrap().take() {
@@ -1180,6 +1177,10 @@ fn prove_range_wrap(
                 points.splice(..leaves.len(), leaves);
             }
             clock.mark("leaf-points-joined");
+            let proving_seconds = clock.elapsed().unwrap_or_default();
+            clock.mark("file-encode-start");
+            let mut file = range_compression_header(compression, map);
+            let header_and_map = file.len();
             put_group_point_sets(&mut file, &points)?;
             let point_bytes = file.len() - header_and_map;
             let body = encode_wrap(plan, artifacts, &proof, &digests)?;
@@ -1205,7 +1206,7 @@ fn prove_range_wrap(
                 ),
             );
             file.extend_from_slice(&body);
-            return Ok(file);
+            return Ok((file, proving_seconds));
         }
         let claims = super::wlfm::wlfm_reduced_claims(artifacts, &proof)?;
         super::wlfm::check_claims_against_columns(artifacts, &artifacts.evaluated, &claims)?;
@@ -1308,6 +1309,7 @@ pub(crate) fn range_file_of(
         retained.streamed_wrap.take().map(|next| *next),
         Clock::default(),
     )
+    .map(|(file, _)| file)
 }
 
 /// Test only: [`range_file_of`] with the join's program `program` (a
@@ -1333,7 +1335,7 @@ pub(crate) fn range_file_of_program(
     let (children, proofs): (Vec<_>, Vec<_>) = leaves.into_iter().unzip();
     let (proof, points, streamed) =
         prove_built_join(&level, &children, proofs, Clock::default(), format)?;
-    let file = prove_range_wrap(
+    let (file, _) = prove_range_wrap(
         plan,
         map,
         compression,
@@ -2375,6 +2377,7 @@ pub struct UncheckedClusterFile<'elf> {
     clock: Clock,
     join_level: Option<JoinLevel>,
     pub(crate) cycles: u64,
+    pub(crate) proving_seconds: f64,
 }
 
 /// The published file a shipment's check reads: a 0x83 range file under
@@ -2415,6 +2418,7 @@ impl<'elf> UncheckedClusterFile<'elf> {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compressed(
         program: BlockProgram<'elf>,
         statement: OwnedBlockStatement,
@@ -2423,6 +2427,7 @@ impl<'elf> UncheckedClusterFile<'elf> {
         compression: ProofCompression,
         clock: Clock,
         cycles: u64,
+        proving_seconds: f64,
     ) -> Self {
         clock.mark("inner-encode-done");
         Self {
@@ -2432,6 +2437,7 @@ impl<'elf> UncheckedClusterFile<'elf> {
             clock,
             join_level: None,
             cycles,
+            proving_seconds,
         }
     }
 }
@@ -2644,7 +2650,7 @@ fn compressed_join_shipment<'elf>(
         .level
         .take()
         .ok_or("missing range join artifacts")?;
-    let file = prove_range_wrap(
+    let (file, proving_seconds) = prove_range_wrap(
         plan,
         &map,
         compression,
@@ -2662,6 +2668,7 @@ fn compressed_join_shipment<'elf>(
         compression,
         clock,
         cycles,
+        proving_seconds,
     ))
 }
 
@@ -2711,6 +2718,7 @@ fn prove_one_range<'elf>(
         compression.last(),
         wrap_stream_setting()?,
     )?;
+    let proving_seconds = clock.elapsed().unwrap_or_else(|| run.proving_seconds());
     clock.mark("file-encode-start");
     let file = compression_file(&run, compression)?;
     Ok(UncheckedClusterFile::compressed(
@@ -2721,6 +2729,7 @@ fn prove_one_range<'elf>(
         compression,
         clock,
         run.base_stamps.executor.cycles,
+        proving_seconds,
     ))
 }
 
