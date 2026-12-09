@@ -2038,6 +2038,40 @@ mod tests {
         }
     }
 
+    /// The fallback's attempt leaves the primary its per-call time before
+    /// the deadline: a primary that was slow once and the fallback hangs,
+    /// with 4 s left, still answers on its second try.
+    #[test]
+    fn a_hanging_fallback_leaves_the_primary_time_for_its_second_try() {
+        let primary = Upstream::start(|index, mut stream| {
+            thread::spawn(move || {
+                while read_request(&mut stream).is_ok() {
+                    if index == 0 {
+                        thread::sleep(Duration::from_millis(1500));
+                    }
+                    reply(&mut stream, 200, RESULT);
+                }
+            });
+        });
+        let hanging = serving(Duration::from_secs(60), 200, RESULT);
+        let start = Instant::now();
+        let relay = Relay::start(
+            &primary.url,
+            Some(&hanging.url),
+            start + Duration::from_secs(4),
+        )
+        .unwrap();
+        let answer = call(&relay, CHAIN_ID);
+        assert_eq!(body_of(&answer), RESULT, "{answer}");
+        assert!(
+            start.elapsed() < Duration::from_millis(3600),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(primary.connections_from(relay), 2);
+        hanging.connections_from_test();
+    }
+
     /// A primary that only ran out of its per-call timeout is asked once
     /// more when the fallback fails too: a fallback that refuses or errors
     /// never costs a call the primary would have answered without one.
