@@ -82,18 +82,21 @@ enum Event {
     InputReady,
     ProveStart,
     ProveEnd,
+    /// The first proved request starts: every check before it has passed.
+    ProvedSendStart,
     ProvedPosted,
     VerifyEnd,
 }
 
 impl Event {
-    const ALL: [(Self, &'static str); 8] = [
+    const ALL: [(Self, &'static str); 9] = [
         (Self::HeadSeen, "head_seen"),
         (Self::FetchStart, "fetch_start"),
         (Self::FetchEnd, "fetch_end"),
         (Self::InputReady, "input_ready"),
         (Self::ProveStart, "prove_start"),
         (Self::ProveEnd, "prove_end"),
+        (Self::ProvedSendStart, "proved_send_start"),
         (Self::ProvedPosted, "proved_posted"),
         (Self::VerifyEnd, "verify_end"),
     ];
@@ -420,6 +423,19 @@ fn run_command(
         )
         .into()),
         Err(e) => Err(format!("cannot wait for {program}: {e}").into()),
+    }
+}
+
+/// `check`, noting in `started` when it first passes: the moment the first
+/// request of a post starts, after every check and before anything is sent.
+fn noting_first_send<'a>(
+    started: &'a mut Option<SystemTime>,
+    mut check: impl FnMut() -> Result<(), String> + 'a,
+) -> impl FnMut() -> Result<(), String> + 'a {
+    move || {
+        check()?;
+        started.get_or_insert_with(SystemTime::now);
+        Ok(())
     }
 }
 
@@ -983,23 +999,32 @@ fn finish(
     let mut already_proved = false;
     // A lookup never outlives the post's own budget.
     let publish_by = Instant::now() + crate::client::POST_BUDGET;
-    let outcome = post_checked(sink, Stage::Proved, &proved_body, log, &mut || {
-        if let Witness::Rpc { url, fallback, .. } = &job.witness {
-            match rpc::canonical_hash(url, fallback.as_deref(), n, publish_by) {
-                Some(canonical) if canonical == expected_hash => {}
-                Some(canonical) => {
-                    replaced = Some(canonical);
-                    return Err(format!("block {n} is now {}", parse::hex(&canonical)));
+    let mut send_started = None;
+    let outcome = post_checked(
+        sink,
+        Stage::Proved,
+        &proved_body,
+        log,
+        &mut noting_first_send(&mut send_started, || {
+            if let Witness::Rpc { url, fallback, .. } = &job.witness {
+                match rpc::canonical_hash(url, fallback.as_deref(), n, publish_by) {
+                    Some(canonical) if canonical == expected_hash => {}
+                    Some(canonical) => {
+                        replaced = Some(canonical);
+                        return Err(format!("block {n} is now {}", parse::hex(&canonical)));
+                    }
+                    None => return Err(format!("cannot re-check canonical hash for block {n}")),
                 }
-                None => return Err(format!("cannot re-check canonical hash for block {n}")),
             }
-        }
-        already_proved = statuses.already_proved();
-        if already_proved {
-            return Err(format!("block {n} is already proved"));
-        }
-        Ok(())
-    });
+            already_proved = statuses.already_proved();
+            if already_proved {
+                return Err(format!("block {n} is already proved"));
+            }
+            Ok(())
+        }),
+    );
+    // Set even when a later retry stops the post: that request went out.
+    timeline.events[Event::ProvedSendStart as usize] = send_started;
     if let Some(canonical) = replaced {
         // The canonical block is not proved: the next selected head is.
         let _ = writeln!(
@@ -1942,6 +1967,60 @@ sleep 5"#,
         mailbox.close();
         drop(release);
         worker.join().unwrap();
+    }
+
+    /// The proved send's start is noted once its checks pass, before the
+    /// request goes out and so before its response, and only for the first
+    /// attempt; with no request sent, nothing is noted.
+    #[test]
+    fn the_send_start_is_noted_before_the_response_and_only_when_sent() {
+        struct Slow {
+            sent: Vec<SystemTime>,
+        }
+        impl Sink for Slow {
+            fn post(&mut self, _: &str, _: &Value) -> Result<PostOutcome, String> {
+                self.sent.push(SystemTime::now());
+                thread::sleep(Duration::from_millis(200));
+                Ok(PostOutcome::Accepted { proof_id: None })
+            }
+            fn post_checked(
+                &mut self,
+                path: &str,
+                body: &Value,
+                before_send: &mut dyn FnMut() -> Result<(), String>,
+            ) -> Result<PostOutcome, String> {
+                // Two attempts, as a retried send makes.
+                before_send()?;
+                let _ = self.post(path, body);
+                before_send()?;
+                self.post(path, body)
+            }
+        }
+        let mut sink = Slow { sent: Vec::new() };
+        let mut started = None;
+        sink.post_checked(
+            "/proofs/proved",
+            &Value::Null,
+            &mut noting_first_send(&mut started, || Ok(())),
+        )
+        .unwrap();
+        let responded = SystemTime::now();
+        let started = started.expect("a request was sent");
+        assert!(started <= sink.sent[0], "noted after the request started");
+        assert!(
+            responded.duration_since(started).unwrap() >= Duration::from_millis(400),
+            "noted at a later attempt or after the response"
+        );
+
+        let mut never = None;
+        let refused = sink.post_checked(
+            "/proofs/proved",
+            &Value::Null,
+            &mut noting_first_send(&mut never, || Err("block 7 is now 0xbb".into())),
+        );
+        assert!(refused.is_err());
+        assert_eq!(never, None);
+        assert_eq!(sink.sent.len(), 2);
     }
 
     /// Invariant 6: a child process inherits none of the client's secrets.

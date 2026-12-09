@@ -45,4 +45,4 @@ Add `--ethproofs.submit --ethproofs.api-url <API_URL> --ethproofs.cluster-id <ID
 
 `cargo test --manifest-path tooling/ethproofs/Cargo.toml` exercises the submission flow against a local mock server with fake proving tools.
 
-The timeline records each observed block's UTC timestamp and the offsets for head arrival, fetch, conversion, proving, the proved post, and verification. During a dry run `proved_posted` marks when the client printed the proved payload. `verify_end` marks when the verification attempt completed, including failures.
+The timeline records each observed block's UTC timestamp and the offsets for head arrival, fetch, conversion, proving, the proved post, and verification. `proved_send_start` marks when the first `proved` request starts, after its canonical-hash re-check and the 409 check and before anything is sent (EthProofs stamps a proof's time at the request's start); it is missing when no request was sent. `proved_posted` marks the response. During a dry run `proved_posted` marks when the client printed the proved payload. `verify_end` marks when the verification attempt completed, including failures.
