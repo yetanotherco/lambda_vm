@@ -477,6 +477,23 @@ struct Prepared {
     convert_ms: u64,
 }
 
+/// Replay talks only to the loopback relay: no proxy, in either spelling of
+/// the variables.
+fn replay_command(replay: &Path, number: &str, relay_url: &str, cache_dir: &Path) -> Command {
+    let mut command = Command::new(replay);
+    for proxy in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+        command
+            .env_remove(proxy)
+            .env_remove(proxy.to_ascii_lowercase());
+    }
+    command
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1")
+        .args(["block", number, "--no-zkvm", "--rpc-url", relay_url, "--cache-dir"])
+        .arg(cache_dir);
+    command
+}
+
 /// Runs `ethrex-replay` until the stage `deadline`. While the RPC node lags
 /// the head ("block not found"), another attempt starts every 250 ms for up
 /// to 4 s after the first such reply. That window bounds only when an attempt
@@ -553,16 +570,7 @@ fn prepare(job: &BlockJob, tools: &Tools, timeline: &mut Timeline) -> Result<Pre
             let deadline = Instant::now() + WITNESS_TOOL_TIMEOUT;
             let fetch_ms = rpc::with_relay(url, deadline, |relay_url| {
                 fetch_witness(
-                    affinity::side(Command::new(replay).env("NO_PROXY", "127.0.0.1").args([
-                        "block".as_ref(),
-                        number.as_ref(),
-                        "--no-zkvm".as_ref(),
-                        "--rpc-url".as_ref(),
-                        relay_url.as_ref(),
-                        "--cache-dir".as_ref(),
-                        dir.as_os_str(),
-                    ]
-                        as [&std::ffi::OsStr; 7])),
+                    affinity::side(&mut replay_command(replay, &number, relay_url, &dir)),
                     &at(format!("fetch_{n}.log")),
                     url,
                     n,
@@ -1499,5 +1507,44 @@ sleep 5"#,
         drop(timeline);
         let retention = retention.lock().unwrap_or_else(PoisonError::into_inner);
         assert_eq!(retention.complete.len(), 1);
+    }
+
+    /// neon L2: replay reaches the loopback relay without a proxy, whichever
+    /// spelling of the proxy variables its HTTP client reads.
+    #[test]
+    fn replay_bypasses_every_proxy() {
+        let command = replay_command(
+            Path::new("ethrex-replay"),
+            "7",
+            "http://127.0.0.1:9",
+            Path::new("cache"),
+        );
+        let envs: BTreeMap<_, _> = command.get_envs().collect();
+        for name in ["NO_PROXY", "no_proxy"] {
+            assert_eq!(envs[std::ffi::OsStr::new(name)], Some("127.0.0.1".as_ref()));
+        }
+        for name in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            assert_eq!(envs[std::ffi::OsStr::new(name)], None, "{name}");
+        }
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                "block",
+                "7",
+                "--no-zkvm",
+                "--rpc-url",
+                "http://127.0.0.1:9",
+                "--cache-dir",
+                "cache"
+            ]
+        );
     }
 }
