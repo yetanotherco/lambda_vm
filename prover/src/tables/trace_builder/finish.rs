@@ -3468,13 +3468,6 @@ impl<'a> FinishPlan<'a> {
             (pack, form),
             arith256_div::try_generate_arith256_div_trace_as,
         )?);
-        units.extend(arithmetic_units(
-            CallTable::Bswap64,
-            &shared.arithmetic,
-            |rows| &rows.bswap,
-            (pack, form),
-            super::super::bswap64::try_generate_bswap64_trace_as,
-        )?);
         // Then the field calls' kinds, each job one cut.
         for (field, ops) in Field::ALL.into_iter().zip(&shared.field_calls) {
             units.extend(chunked_units(
@@ -3538,6 +3531,15 @@ impl<'a> FinishPlan<'a> {
                 }),
             });
         }
+        // Then the byte swaps' (kind 20, after JUMPDEST_STEP: the units are in
+        // kind order, as the AIRs are).
+        units.extend(arithmetic_units(
+            CallTable::Bswap64,
+            &shared.arithmetic,
+            |rows| &rows.bswap,
+            (pack, form),
+            super::super::bswap64::try_generate_bswap64_trace_as,
+        )?);
 
         // The units are the tables the header counted, or the build is refused.
         check_units(
