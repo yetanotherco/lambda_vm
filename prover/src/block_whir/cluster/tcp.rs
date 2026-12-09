@@ -404,6 +404,11 @@ impl Session {
     pub(crate) fn close_peers(&self) {
         self.peers.lock().unwrap().clear();
     }
+
+    /// The fixed guest's ELF bytes.
+    pub(crate) fn elf(&self) -> &[u8] {
+        &self.guest.elf
+    }
 }
 
 struct SessionGuest {

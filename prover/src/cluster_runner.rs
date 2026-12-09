@@ -184,10 +184,18 @@ pub struct ResidentCoordinator {
     compression: ProofCompression,
 }
 
+/// Read a guest ELF within the cluster's limit, once for a whole series: its
+/// resident coordinator ([`ResidentCoordinator::new`]) and the blocks it
+/// proves alone take these same bytes.
+pub fn read_guest_elf(elf: &Path) -> io::Result<Vec<u8>> {
+    read_limited_file(elf, ELF_LIMIT)
+}
+
 impl ResidentCoordinator {
+    /// A coordinator whose session proves `elf` ([`read_guest_elf`]'s bytes).
     pub fn new(
         topology: &Path,
-        elf: &Path,
+        elf: Vec<u8>,
         compression: ProofCompression,
         cards: &str,
     ) -> Result<Self, RunError> {
@@ -196,10 +204,15 @@ impl ResidentCoordinator {
         install_range_format()?;
         Ok(Self {
             topology: Topology::read(topology)?,
-            session: Session::new(read_limited_file(elf, ELF_LIMIT)?)?,
+            session: Session::new(elf)?,
             options: BlockOptions::production(),
             compression,
         })
+    }
+
+    /// The ELF bytes this coordinator's session proves.
+    pub fn elf(&self) -> &[u8] {
+        self.session.elf()
     }
 
     pub fn prove(&mut self, input: &[u8]) -> Result<VerifiedClusterFile, RunError> {

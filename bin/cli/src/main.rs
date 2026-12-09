@@ -856,7 +856,10 @@ fn cmd_prove_cluster_series(
 ) -> Result<(), String> {
     let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
     let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
-    let elf_bytes = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
+    // Read once, within the cluster's limit: the pair and the local blocks
+    // prove the same bytes ([`cluster_runner::ResidentCoordinator::elf`]).
+    let elf =
+        cluster_runner::read_guest_elf(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
     let (stdin, total, blocks) = series_blocks(inputs, output_dir)?;
     std::fs::create_dir_all(output_dir)
         .map_err(|e| format!("Failed to create {output_dir:?}: {e}"))?;
@@ -885,7 +888,7 @@ fn cmd_prove_cluster_series(
                 .map_err(|e| format!("Failed to read private input file {input:?}: {e}"))
                 .and_then(|bytes| {
                     prove_block_to(
-                        &elf_bytes,
+                        coordinator.elf(),
                         &bytes,
                         ProofOutput::New(&output),
                         (false, true),
