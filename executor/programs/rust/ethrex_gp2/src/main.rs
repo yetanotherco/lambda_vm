@@ -15,6 +15,8 @@
 //! never a public output.
 
 #[cfg(target_arch = "riscv64")]
+mod code_dict;
+#[cfg(target_arch = "riscv64")]
 mod crypto;
 
 /// `lambda-vm/ethrex/chain-config/v1` hash of mainnet's configuration
