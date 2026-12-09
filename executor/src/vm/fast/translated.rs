@@ -85,6 +85,14 @@ struct Image {
 
 // SAFETY: the RX mapping and its resolved entry table are immutable.
 unsafe impl Send for Image {}
+// SAFETY: as above: nothing in an Image is written after it is built.
+unsafe impl Sync for Image {}
+
+/// The images built so far in this process, by program and form: a resident
+/// prover translates its guest once, not once a block.
+type ImageKey = (u64, bool, bool, usize, u64);
+static IMAGES: std::sync::Mutex<Vec<(ImageKey, std::sync::Arc<Image>)>> =
+    std::sync::Mutex::new(Vec::new());
 
 impl Drop for Image {
     fn drop(&mut self) {
@@ -100,6 +108,7 @@ const MAX_BLOCK: usize = 64;
 // any jump is patched).
 const MAX_IMAGE_OPS: usize = 1 << 22;
 const MAX_CODE: usize = 1 << 30;
+const NO_STAMP: i32 = i32::MIN;
 const STACK_BYTES: u64 = 0u64.wrapping_sub(FlatLayout::GUEST.high_base);
 const FLAT_BYTES: u64 = STACK_BYTES + FlatLayout::GUEST.low_end;
 const _: () = assert!(STACK_BYTES == 1 << 28);
@@ -109,6 +118,10 @@ struct Assembler {
     // Under the lean ABI: write each access's record (the lean stream), or
     // only stamp the shadow (the checkpoint pass).
     records: bool,
+    // The checkpoint pass's register stamps, deferred: each register's last
+    // stamp (offset from r11) since the last flush, written at the next
+    // point the block may leave (a guard, a jump, its end).
+    pending: [i32; 32],
     bytes: Vec<u8>,
     // rel32 locations for guest block transfers and the indirect dispatcher.
     jumps: Vec<(usize, usize)>,
@@ -229,11 +242,38 @@ impl Assembler {
         if !self.lean {
             return;
         }
+        if !self.records {
+            for (slot, reg) in [op.rs1, op.rs2, op.rd].into_iter().enumerate() {
+                if reg != 0 {
+                    self.pending[usize::from(reg & 31)] = slot as i32 - 4 * i32::from(refund);
+                }
+            }
+            return;
+        }
         for (slot, reg) in [op.rs1, op.rs2, op.rd].into_iter().enumerate() {
             if reg == 0 {
                 continue;
             }
             self.timestamp(10, slot as i32 - 4 * i32::from(refund));
+            self.put(&[0x45, 0x89]); // mov [r9 + stamps + reg*4], r10d
+            let offset = 28 + reg * 4;
+            if offset <= 127 {
+                self.put(&[0x51, offset]);
+            } else {
+                self.put(&[0x91]);
+                self.u32(u32::from(offset));
+            }
+        }
+    }
+
+    // The deferred register stamps written (the checkpoint pass).
+    fn flush(&mut self) {
+        for reg in 1..32u8 {
+            let delta = std::mem::replace(&mut self.pending[usize::from(reg)], NO_STAMP);
+            if delta == NO_STAMP {
+                continue;
+            }
+            self.timestamp(10, delta);
             self.put(&[0x45, 0x89]); // mov [r9 + stamps + reg*4], r10d
             let offset = 28 + reg * 4;
             if offset <= 127 {
@@ -302,6 +342,7 @@ impl Assembler {
 
     fn memory(&mut self, op: Op, pc: u32, refund: u8) {
         use Kind::*;
+        self.flush();
         self.read_rax(op.rs1);
         // Unsigned addition deliberately wraps the guest stack to offset zero.
         self.immediate(0, op.imm + STACK_BYTES as i32, true);
@@ -479,6 +520,28 @@ fn target(index: usize, imm: i32, len: usize) -> Option<usize> {
 }
 
 impl Image {
+    /// [`Image::build`], kept for the process: a later run of the same ops
+    /// in the same form takes the same image.
+    fn cached(base: u64, ops: &[Op], lean: bool, records: bool) -> Option<std::sync::Arc<Self>> {
+        use std::hash::{Hash, Hasher};
+        // SAFETY: `Op` is 8 bytes of plain integers with no padding.
+        let bytes = unsafe { std::slice::from_raw_parts(ops.as_ptr().cast::<u8>(), ops.len() * 8) };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut h);
+        let key = (base, lean, records, ops.len(), h.finish());
+        let mut images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, image)) = images.iter().find(|(k, _)| *k == key) {
+            return Some(image.clone());
+        }
+        let image = std::sync::Arc::new(Self::build(base, ops, lean, records)?);
+        // A handful of programs and forms at most; the oldest goes first.
+        if images.len() >= 8 {
+            images.remove(0);
+        }
+        images.push((key, image.clone()));
+        Some(image)
+    }
+
     fn build(base: u64, ops: &[Op], lean: bool, records: bool) -> Option<Self> {
         let n = ops.len();
         if !base.is_multiple_of(4)
@@ -517,6 +580,7 @@ impl Image {
         let mut asm = Assembler {
             lean,
             records,
+            pending: [NO_STAMP; 32],
             bytes: Vec::new(),
             jumps: Vec::new(),
             indirect: Vec::new(),
@@ -561,6 +625,9 @@ impl Image {
                 ) {
                     asm.stamp_regs(op, (i - j) as u8);
                 }
+                if branch(op.kind).is_some() || op.kind == Kind::Jal {
+                    asm.flush();
+                }
                 if let Some(cc) = branch(op.kind) {
                     asm.read_rax(op.rs1);
                     asm.put(&[0x48, 0x3b]);
@@ -589,6 +656,7 @@ impl Image {
                             }
                         }
                         Kind::Jalr => {
+                            asm.flush();
                             asm.read_rax(op.rs1);
                             if op.imm != 0 {
                                 asm.immediate(0, op.imm, true);
@@ -601,6 +669,7 @@ impl Image {
                             let zero = asm.rel32(&[0x0f, 0x84]); // jz
                             asm.faults.push((zero, pc(j), (i - j) as u8));
                             asm.stamp_regs(op, (i - j) as u8);
+                            asm.flush();
                             asm.write_link(op.rd, pc(j + 1));
                             let at = asm.rel32(&[0xe9]);
                             asm.indirect.push(at);
@@ -620,6 +689,8 @@ impl Image {
                     }
                 }
             }
+            // The block falls through into the next one's budget check.
+            asm.flush();
         }
         asm.exit(pc(n));
         if asm.bytes.len() > MAX_CODE {
@@ -695,10 +766,10 @@ impl Image {
 
 #[derive(Default)]
 pub(super) struct NativeBlocks {
-    image: Option<Image>,
+    image: Option<std::sync::Arc<Image>>,
     /// The checkpoint pass's image ([`FastExecutor::advance_stamps`]), built
     /// at its first call.
-    stamp_image: Option<Image>,
+    stamp_image: Option<std::sync::Arc<Image>>,
     stamp_tried: bool,
     /// Translate only the checkpoint pass: the lean stream stays on the
     /// interpreter ([`FastExecutor::with_translated_stamps`]).
@@ -776,7 +847,7 @@ impl NativeBlocks {
     ) -> Result<usize, ExecutorError> {
         if !self.stamp_tried {
             self.stamp_tried = true;
-            self.stamp_image = Image::build(vm.ops_base, &vm.ops, true, false);
+            self.stamp_image = Image::cached(vm.ops_base, &vm.ops, true, false);
             if self.stamp_image.is_some() {
                 self.marks.resize((FLAT_BYTES >> 12) as usize, 0);
                 if self.shadow_pages.is_empty() {
@@ -873,7 +944,7 @@ impl NativeBlocks {
     }
 
     pub(super) fn compile(&mut self, base: u64, ops: &[Op], lean: bool) {
-        self.image = Image::build(base, ops, lean, true);
+        self.image = Image::cached(base, ops, lean, true);
         if self.image.is_some() {
             self.marks.resize((FLAT_BYTES >> 12) as usize, 0);
             if lean {

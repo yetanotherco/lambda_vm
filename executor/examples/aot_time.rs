@@ -259,7 +259,7 @@ fn stamps(elf: &executor::elf::Elf, input: &[u8], args: &[String], max: u64) {
             let a = aot.advance_stamps(window).unwrap();
             let i = interp.advance_stamps(window).unwrap();
             assert_eq!((c, c), (a, i), "cycles of window {w}");
-            if w % 8 == 7 || w + 1 == cut {
+            {
                 let k = control.checkpoint().unwrap();
                 assert!(
                     k.same(&aot.checkpoint().unwrap()),
