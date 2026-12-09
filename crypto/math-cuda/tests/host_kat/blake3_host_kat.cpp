@@ -8,7 +8,7 @@
 // source through `cuda_host_shim.h` and runs external known-answer vectors
 // through it, in seconds, with no GPU and no cargo.
 //
-// WHAT IT COVERS: the compression function at both round counts, the field
+// WHAT IT COVERS: the compression function, the field
 // element serialization, the 64-byte block framing, the Merkle parent, the
 // `Blake3Chain` construction over multi-block messages, and every leaf kernel's
 // byte stream (replayed thread by thread through the shim).
@@ -20,12 +20,11 @@
 // never sufficient.
 //
 // HOW THE ANCHORING LAYERS. Nothing here is checked against itself:
-//   1. The compression function is anchored by the OFFICIAL BLAKE3 vectors at 7
-//      rounds (Table 1) and by the canonical vectors at 6 (Table 2).
+//   1. The compression function is anchored by the OFFICIAL BLAKE3 vectors
+//      (Table 1) and by the canonical vectors (Table 2).
 //   2. `HostChain` below — a byte-level transcription of the construction — is
-//      anchored by the OFFICIAL multi-block vectors at 7 rounds (Table 3) and
-//      the committed 6-round chain KAT (Table 4). It is built ON the device
-//      compression, so layer 1 carries into it.
+//      anchored by the OFFICIAL multi-block vectors (Table 3). It is built ON
+//      the device compression, so layer 1 carries into it.
 //   3. The device `Blake3Chain` is checked against `HostChain`, at word
 //      granularity, which is all the kernels ever need.
 //   4. Each leaf kernel is replayed on host and checked against `HostChain` over
@@ -42,7 +41,7 @@
 //
 // ⚠ CONVERSELY, one thing here pins LESS than it appears to. The compression
 // loop's `if (r < ROUNDS - 1)` permutation guard is UNOBSERVABLE: always
-// permuting produces identical output at both round counts, because the schedule
+// permuting produces identical output, because the schedule
 // permuted after the final round is never read. It is an optimization, not a
 // convention any known-answer test can validate — upstream expresses the same
 // schedule as an indexed table with no guard at all. Do not cite these vectors
@@ -84,7 +83,7 @@ void official_input(uint32_t len, uint8_t *out) {
 // `h = IV`, `t = 0`, the block zero-padded and read as little-endian words,
 // `block_len` the true length, and the one-block flag set. The digest is the low
 // eight output words, little-endian.
-std::string hash_one_block(const uint8_t *msg, uint32_t len, int rounds) {
+std::string hash_one_block(const uint8_t *msg, uint32_t len) {
     uint8_t block[64] = {0};
     memcpy(block, msg, len);
     uint32_t m[16];
@@ -93,11 +92,7 @@ std::string hash_one_block(const uint8_t *msg, uint32_t len, int rounds) {
                ((uint32_t)block[4 * i + 2] << 16) | ((uint32_t)block[4 * i + 3] << 24);
     }
     uint32_t out[16];
-    if (rounds == 6) {
-        blake3_compress<6>(BLAKE3_IV, m, 0, len, BLAKE3_FLAGS_ONE_BLOCK, out);
-    } else {
-        blake3_compress<7>(BLAKE3_IV, m, 0, len, BLAKE3_FLAGS_ONE_BLOCK, out);
-    }
+    blake3_compress<7>(BLAKE3_IV, m, 0, len, BLAKE3_FLAGS_ONE_BLOCK, out);
     char hex[65];
     for (int i = 0; i < 8; ++i) {
         for (int b = 0; b < 4; ++b) {
@@ -118,7 +113,7 @@ void official_vectors_at_seven_rounds() {
         const OfficialVector &v = OFFICIAL_VECTORS[i];
         uint8_t msg[64];
         official_input(v.input_len, msg);
-        std::string got = hash_one_block(msg, v.input_len, 7);
+        std::string got = hash_one_block(msg, v.input_len);
         if (got != v.hash_hex) {
             printf("FAIL official vector len=%u\n  got  %s\n  want %s\n", v.input_len, got.c_str(),
                    v.hash_hex);
@@ -128,44 +123,15 @@ void official_vectors_at_seven_rounds() {
     printf("official BLAKE3 vectors at 7 rounds: %d checked\n", NUM_OFFICIAL_VECTORS);
 }
 
-// NEGATIVE CONTROL for the anchor above: at 6 rounds nothing must match.
-//
-// Without this the anchor would pass just as well if the round count were being
-// ignored — the one bug that makes the whole external-anchor argument vacuous,
-// since the 6-round arm's only defence is "the same code path with the loop
-// bound changed". The zero-length case is skipped: an empty message is the one
-// input where the rounds have nothing to diffuse and a collision would not be
-// evidence of anything.
-void six_rounds_is_not_standard_blake3() {
-    int discriminated = 0;
-    for (int i = 0; i < NUM_OFFICIAL_VECTORS; ++i) {
-        const OfficialVector &v = OFFICIAL_VECTORS[i];
-        if (v.input_len == 0) continue;
-        uint8_t msg[64];
-        official_input(v.input_len, msg);
-        check(hash_one_block(msg, v.input_len, 6) != v.hash_hex,
-              "6 rounds reproduced an official 7-round vector");
-        ++discriminated;
-    }
-    printf("6-round negative control: %d lengths discriminated\n", discriminated);
-}
-
-// ★ The 6-round known-answer test, and the reason it is worth more than a
-// self-comparison: `out6` came from the Python oracle, not from any code in
-// this tree. All 16 output words are checked, not just the chaining value.
-void canonical_vectors_at_both_round_counts() {
+// The canonical vectors: all 16 output words are checked, not just the
+// chaining value, and every vector carries `t >= 2^32`.
+void canonical_vectors_at_seven_rounds() {
     check(NUM_CANONICAL_VECTORS == 10, "canonical vector table lost entries");
     for (int i = 0; i < NUM_CANONICAL_VECTORS; ++i) {
         const CanonicalVector &v = CANONICAL_VECTORS[i];
-        uint32_t out6[16], out7[16];
-        blake3_compress<6>(v.h, v.m, v.t, v.block_len, v.flags, out6);
+        uint32_t out7[16];
         blake3_compress<7>(v.h, v.m, v.t, v.block_len, v.flags, out7);
         for (int w = 0; w < 16; ++w) {
-            if (out6[w] != v.out6[w]) {
-                printf("FAIL canonical %d word %d at 6 rounds: got %08x want %08x\n", i, w, out6[w],
-                       v.out6[w]);
-                ++failures;
-            }
             if (out7[w] != v.out7[w]) {
                 printf("FAIL canonical %d word %d at 7 rounds: got %08x want %08x\n", i, w, out7[w],
                        v.out7[w]);
@@ -173,7 +139,7 @@ void canonical_vectors_at_both_round_counts() {
             }
         }
     }
-    printf("canonical vectors at 6 AND 7 rounds: %d checked, all 16 words each\n",
+    printf("canonical vectors at 7 rounds: %d checked, all 16 words each\n",
            NUM_CANONICAL_VECTORS);
 }
 
@@ -240,7 +206,7 @@ void parent_is_the_one_block_hash_of_its_children() {
     blake3_hash_merkle_parent(nodes, 0, 1, 0);
     char hex[65];
     for (int i = 0; i < 32; ++i) snprintf(hex + i * 2, 3, "%02x", (unsigned)nodes[i]);
-    check(std::string(hex, 64) == hash_one_block(children, 64, BLAKE3_ROUNDS),
+    check(std::string(hex, 64) == hash_one_block(children, 64),
           "parent must equal the one-block hash of left || right");
     printf("Merkle parent at BLAKE3_ROUNDS=%d: %s\n", BLAKE3_ROUNDS, hex);
 }
@@ -248,17 +214,6 @@ void parent_is_the_one_block_hash_of_its_children() {
 // ===========================================================================
 // The chain construction.
 // ===========================================================================
-
-// The device compression with the round count as a run-time argument, so the
-// reference below can be evaluated at either arm from one code path.
-void compress_dyn(const uint32_t *h, const uint32_t *m, uint64_t t, uint32_t block_len,
-                  uint32_t flags, int rounds, uint32_t *out) {
-    if (rounds == 6) {
-        blake3_compress<6>(h, m, t, block_len, flags, out);
-    } else {
-        blake3_compress<7>(h, m, t, block_len, flags, out);
-    }
-}
 
 // `Blake3Chain` at BYTE granularity, written out directly from its definition.
 //
@@ -277,14 +232,12 @@ struct HostChain {
     uint8_t block[64];
     uint32_t block_len;
     bool started;
-    int rounds;
 
-    void init(int r) {
+    void init() {
         memcpy(cv, BLAKE3_IV, sizeof(cv));
         memset(block, 0, sizeof(block));
         block_len = 0;
         started = false;
-        rounds = r;
     }
 
     void block_words(uint32_t *m) const {
@@ -302,7 +255,7 @@ struct HostChain {
     void compress_pending() {
         uint32_t m[16], out[16];
         block_words(m);
-        compress_dyn(cv, m, 0, 64, flags(false), rounds, out);
+        blake3_compress<7>(cv, m, 0, 64, flags(false), out);
         memcpy(cv, out, sizeof(cv));
         memset(block, 0, sizeof(block));
         block_len = 0;
@@ -325,7 +278,7 @@ struct HostChain {
     void finalize(uint8_t *out32) const {
         uint32_t m[16], out[16];
         block_words(m);
-        compress_dyn(cv, m, 0, block_len, flags(true), rounds, out);
+        blake3_compress<7>(cv, m, 0, block_len, flags(true), out);
         for (int i = 0; i < 8; ++i) {
             out32[4 * i] = (uint8_t)(out[i] & 0xff);
             out32[4 * i + 1] = (uint8_t)((out[i] >> 8) & 0xff);
@@ -335,9 +288,9 @@ struct HostChain {
     }
 };
 
-void host_chain(const uint8_t *msg, size_t len, int rounds, uint8_t *out32) {
+void host_chain(const uint8_t *msg, size_t len, uint8_t *out32) {
     HostChain c;
-    c.init(rounds);
+    c.init();
     c.update(msg, len);
     c.finalize(out32);
 }
@@ -348,7 +301,7 @@ std::string to_hex(const uint8_t *b, size_t n) {
     return s;
 }
 
-// The KAT message for Table 4: byte `i` is `37i + 11 (mod 256)`.
+// The KAT message of `CHAIN_KAT_LENS`: byte `i` is `37i + 11 (mod 256)`.
 void kat_message(size_t len, std::vector<uint8_t> &out) {
     out.resize(len);
     for (size_t i = 0; i < len; ++i) out[i] = (uint8_t)((i * 37 + 11) & 0xff);
@@ -370,7 +323,7 @@ void chain_against_official_multiblock_vectors() {
         std::vector<uint8_t> msg(v.input_len);
         for (uint32_t k = 0; k < v.input_len; ++k) msg[k] = (uint8_t)(k % 251);
         uint8_t digest[32];
-        host_chain(msg.data(), msg.size(), 7, digest);
+        host_chain(msg.data(), msg.size(), digest);
         std::string got = to_hex(digest, 32);
         if (v.agrees) {
             if (got != v.hash_hex) {
@@ -388,26 +341,6 @@ void chain_against_official_multiblock_vectors() {
     }
     printf("chain vs official multi-block vectors at 7 rounds: %d must-match, %d P3 controls\n",
            matched, diverged);
-}
-
-// ★ The 6-round chain anchor: the committed table, whose digests came from the
-// Python oracle rather than from any code in this tree.
-void chain_against_the_committed_six_round_table() {
-    check(NUM_CHAIN_KAT_6ROUND == 12, "6-round chain KAT table lost entries");
-    for (int i = 0; i < NUM_CHAIN_KAT_6ROUND; ++i) {
-        const ChainKat6Round &v = CHAIN_KAT_6ROUND[i];
-        std::vector<uint8_t> msg;
-        kat_message(v.input_len, msg);
-        uint8_t digest[32];
-        host_chain(msg.data(), msg.size(), 6, digest);
-        std::string got = to_hex(digest, 32);
-        if (got != v.hash_hex) {
-            printf("FAIL 6-round chain KAT len=%u\n  got  %s\n  want %s\n", v.input_len, got.c_str(),
-                   v.hash_hex);
-            ++failures;
-        }
-    }
-    printf("chain vs committed 6-round KAT: %d lengths checked\n", NUM_CHAIN_KAT_6ROUND);
 }
 
 // The DEVICE chain against the anchored reference, at every word-multiple length
@@ -434,7 +367,7 @@ void device_chain_matches_the_reference() {
         dev.finalize(got);
 
         uint8_t want[32];
-        host_chain(msg.data(), msg.size(), BLAKE3_ROUNDS, want);
+        host_chain(msg.data(), msg.size(), want);
         if (memcmp(got, want, 32) != 0) {
             printf("FAIL device chain at len=%zu\n  got  %s\n  want %s\n", len,
                    to_hex(got, 32).c_str(), to_hex(want, 32).c_str());
@@ -510,7 +443,7 @@ void check_leaves(const std::vector<uint8_t> &got, const std::vector<std::vector
     }
     for (size_t i = 0; i < want.size(); ++i) {
         uint8_t expect[32];
-        host_chain(want[i].data(), want[i].size(), BLAKE3_ROUNDS, expect);
+        host_chain(want[i].data(), want[i].size(), expect);
         if (memcmp(got.data() + i * 32, expect, 32) != 0) {
             printf("FAIL %s: leaf %zu\n  got  %s\n  want %s\n", what, i,
                    to_hex(got.data() + i * 32, 32).c_str(), to_hex(expect, 32).c_str());
@@ -800,14 +733,12 @@ int main() {
     printf("BLAKE3 device-kernel known-answer tests, host-compiled from "
            "crypto/math-cuda/kernels/blake3.cu\n\n");
     official_vectors_at_seven_rounds();
-    six_rounds_is_not_standard_blake3();
-    canonical_vectors_at_both_round_counts();
+    canonical_vectors_at_seven_rounds();
     serialization_is_the_canonical_big_endian_bytes();
     block_framing_completes_and_pads();
     parent_is_the_one_block_hash_of_its_children();
     printf("\n-- chain construction --\n");
     chain_against_official_multiblock_vectors();
-    chain_against_the_committed_six_round_table();
     device_chain_matches_the_reference();
     device_chain_at_64_bytes_is_the_parent();
     printf("\n-- leaf kernels --\n");

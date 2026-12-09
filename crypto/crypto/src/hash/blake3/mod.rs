@@ -1,18 +1,8 @@
 //! Shared BLAKE3 compression for the Merkle backends, prover chip and CUDA parity tests.
 //!
-//! [`BLAKE3_ROUNDS`] is seven by default and six with `blake3-6round`. The prover
-//! forwards the feature so the chip and host commitments use the same round count.
-//! CUDA compiles the count into its kernel and exports it for callers to check.
-//! A mismatch would make the chip or device commit to a different digest.
-//!
-//! The oracle in `tooling/blake3-second-source/blake3-oracle/blake3_ref.py` checks its
-//! seven-round message schedule, counter split and feed-forward against official
-//! BLAKE3 vectors. At six rounds it supplies [`CANONICAL_VECTORS`]. This is an
-//! indirect check of the six-round port. [`Blake3Chain`] also checks the seven-round
-//! framing against standard BLAKE3 for inputs of up to 1024 bytes.
-//!
-//! The six-round variant assumes collision resistance of six-round compression.
-//! The vectors check the implementation.
+//! [`BLAKE3_ROUNDS`] is the standard seven. The chips, the host commitments and the
+//! CUDA kernels all compute standard BLAKE3; [`CANONICAL_OUT_7ROUND`] and
+//! [`Blake3Chain`]'s tests check the port against the official `blake3` crate.
 
 pub mod chain;
 mod vectors;
@@ -37,31 +27,15 @@ pub const BLAKE3_MSG_PERMUTATION: [usize; 16] =
 /// `tests::seven_rounds_is_the_blake3_crate`.
 pub const BLAKE3_STANDARD_ROUNDS: usize = 7;
 
-/// Rounds of the 6-round internal variant. Reachable only through the
-/// `blake3-6round` feature; [`CANONICAL_VECTORS`] pin it unconditionally.
-pub const BLAKE3_SIX_ROUNDS: usize = 6;
-
 /// The round count every BLAKE3 chip in this tree is compiled for — the
 /// standalone `LFM_BLAKE3` probe and the `LFM_HASH` socket arm alike. They share
 /// one knob deliberately: two would let a sweep leave the two chips describing
 /// different hashes.
 ///
-/// **7 by default**, i.e. standard BLAKE3, which is what the A6R sign-off
-/// instantiates. At 7 rounds the `blake3` crate is a direct known-answer test
-/// for the primitive *and* for the socket, and no unratified assumption is
-/// carried. `--features blake3-6round` selects the 6-round internal variant:
-/// the measured performance variant, resting on **A6R**.
-///
-/// It is a compile-time constant rather than a parameter because both chips'
-/// column layouts are `8 · rounds` G-blocks wide and their width functions are
-/// `const fn`. The round count is the ONLY thing it varies — the G function, the
-/// message schedule, the counter split and the feed-forward are fixed — which is
-/// what lets the 7-round anchor certify the whole code path rather than a
-/// separate 7-round copy of it.
-#[cfg(not(feature = "blake3-6round"))]
+/// Standard BLAKE3, so the `blake3` crate is a direct known-answer test for the
+/// primitive *and* for the socket. Both chips' column layouts are `8 · rounds`
+/// G-blocks wide.
 pub const BLAKE3_ROUNDS: usize = BLAKE3_STANDARD_ROUNDS;
-#[cfg(feature = "blake3-6round")]
-pub const BLAKE3_ROUNDS: usize = BLAKE3_SIX_ROUNDS;
 
 /// The BLAKE3 quarter-round G (spec §2.1).
 #[inline]
@@ -76,25 +50,14 @@ fn blake3_g(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, 
     v[b] = (v[b] ^ v[c]).rotate_right(7);
 }
 
-/// The BLAKE3 compression function `f` at 6 rounds (spec §2.2, oracle §2.4).
+/// The BLAKE3 compression function `f` (spec §2.2) with the round count as an
+/// argument; [`BLAKE3_ROUNDS`] everywhere in production.
 ///
 /// State init: `v[0..8] = h`, `v[8..12] = IV[0..4]`, `v[12] = t as u32`,
-/// `v[13] = (t >> 32) as u32`, `v[14] = block_len`, `v[15] = flags`. Six rounds
-/// of 8 G-calls (4 columns then 4 diagonals), permuting the message schedule
-/// between rounds (`r < rounds - 1`, i.e. 5 permutes — the trailing permute is
-/// never consumed). Feed-forward: `out[i] = v[i] ^ v[i+8]`,
+/// `v[13] = (t >> 32) as u32`, `v[14] = block_len`, `v[15] = flags`. Each round
+/// is 8 G-calls (4 columns then 4 diagonals), permuting the message schedule
+/// between rounds. Feed-forward: `out[i] = v[i] ^ v[i+8]`,
 /// `out[i+8] = v[i+8] ^ h[i]`. The truncated chaining value is `out[0..8]`.
-pub fn blake3_compress_6round(
-    h: &[u32; 8],
-    m: &[u32; 16],
-    t: u64,
-    block_len: u32,
-    flags: u32,
-) -> [u32; 16] {
-    blake3_compress_rounds(h, m, t, block_len, flags, BLAKE3_SIX_ROUNDS)
-}
-
-/// [`blake3_compress_6round`] with the round count as an argument.
 ///
 /// The round count is the *only* parameter: everything else — the G function,
 /// the message schedule, the counter split, the feed-forward — is fixed. That
@@ -158,12 +121,8 @@ pub fn blake3_compress_rounds(
     out
 }
 
-/// The 16-word output of `CANONICAL_VECTORS[i]` at the compiled-in
-/// [`BLAKE3_ROUNDS`] — what a chip built from this module must produce.
+/// The 16-word output of `CANONICAL_VECTORS[i]` — what a chip built from this
+/// module must produce.
 pub const fn canonical_expected_out(i: usize) -> [u32; 16] {
-    if BLAKE3_ROUNDS == BLAKE3_STANDARD_ROUNDS {
-        CANONICAL_OUT_7ROUND[i]
-    } else {
-        CANONICAL_VECTORS[i].out
-    }
+    CANONICAL_OUT_7ROUND[i]
 }

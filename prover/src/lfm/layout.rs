@@ -157,7 +157,7 @@ pub mod b3l {
     pub const LANE_WORDS: usize = 4;
     /// Words in a block of field elements.
     pub const FELT_WORDS: usize = 2;
-    /// Standard BLAKE3's rounds, whatever the build's `blake3-6round` says.
+    /// Standard BLAKE3's rounds.
     pub const ROUNDS: usize = 7;
 
     pub const fn haddr(word: usize) -> usize {

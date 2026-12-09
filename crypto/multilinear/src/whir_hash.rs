@@ -8,12 +8,9 @@
 //!
 //! The leaf is the fold block's canonical big-endian bytes under `Blake3Std`,
 //! a parent the one compression over its two 32-byte children, the sponge
-//! [`Blake3StdTranscriptHash`] and the grind its digest's. The round count is
-//! this module's, never the build's: the crate default `blake3-6round` moves
-//! the STARK pipeline's BLAKE3, not this one. Under `cuda` the trees are
-//! hashed by `math_cuda::DeviceHash::Blake3`'s kernels, which compile the WHIR
-//! hash at 7 rounds whatever the STARK cubin's count
-//! (`math_cuda::blake3_whir`).
+//! [`Blake3StdTranscriptHash`] and the grind its digest's: standard 7-round
+//! BLAKE3. Under `cuda` the trees are hashed by `math_cuda::DeviceHash::Blake3`'s
+//! kernels (`math_cuda::blake3_whir`).
 //!
 //! [`Commitment`] stays `[u8; 32]`, so every proof type on this path
 //! (`ChainProof`, `StackedProof`, `CosetOpening`, `Proof<Commitment>`, and

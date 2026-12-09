@@ -1,6 +1,5 @@
 //! The 7-round BLAKE3 configuration (`Blake3StdTranscriptHash`, `Blake3Std`):
-//! standard BLAKE3 whatever the build's `blake3-6round` feature selects, for
-//! the sponge and for the grind.
+//! standard BLAKE3, for the sponge and for the grind.
 
 use alloc::vec::Vec;
 use digest::Digest;
@@ -12,7 +11,7 @@ use crate::fiat_shamir::transcript_hash::{
     Blake3StdTranscriptHash, Blake3TranscriptHash, TranscriptHash,
 };
 use crate::grinding::{DeviceGrindKey, GrindDigest, generate_nonce, is_valid_nonce};
-use crate::hash::blake3::{BLAKE3_ROUNDS, Blake3Std};
+use crate::hash::blake3::Blake3Std;
 
 type E = Degree3GoldilocksExtensionField;
 
@@ -30,12 +29,10 @@ fn the_std_transcript_state_is_blake3_of_what_was_absorbed() {
     assert_eq!(t.state(), *blake3::hash(&absorbed).as_bytes());
 }
 
-/// The configuration keeps the build's BLAKE3 transcript conventions and
-/// moves the round count alone: under the default build (6 rounds) the two
-/// transcripts' states differ from the first absorb; under a 7-round build
-/// they are the same stream.
+/// The configuration keeps the build's BLAKE3 transcript conventions, and
+/// both are standard 7-round BLAKE3, so they are the same stream.
 #[test]
-fn the_std_transcript_differs_from_the_builds_by_the_rounds_alone() {
+fn the_std_transcript_is_the_builds_transcript() {
     assert_eq!(
         Blake3StdTranscriptHash::REVERSES_SQUEEZE,
         Blake3TranscriptHash::REVERSES_SQUEEZE
@@ -54,12 +51,7 @@ fn the_std_transcript_differs_from_the_builds_by_the_rounds_alone() {
         let x: FieldElement<E> = t.sample_field_element();
         (t.state(), x)
     };
-    if BLAKE3_ROUNDS == 7 {
-        assert_eq!(std, build);
-    } else {
-        assert_ne!(std.0, build.0);
-        assert_ne!(std.1, build.1);
-    }
+    assert_eq!(std, build);
 }
 
 /// ★ The grind: a nonce the host search finds is valid, the same nonce under
