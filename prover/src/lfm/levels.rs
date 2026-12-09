@@ -1835,8 +1835,10 @@ fn range_leaf_card(leaf: usize, card: usize) -> Option<u64> {
     Some(free.saturating_add(reserved).min(total))
 }
 
-/// PoC (bind chain): a levels memory admitted on another thread.
-struct EarlyAdmission(IndexedLevelsMemory);
+/// PoC (bind chain): a levels memory admitted on another thread: the
+/// indexed cards' guards, or `None` for the legacy driver's (its budget and
+/// pad are process-wide, released by [`BudgetRelease`] and [`PadRelease`]).
+struct EarlyAdmission(Option<IndexedLevelsMemory>);
 // SAFETY (PoC, measure only): the guards inside are a card budget override
 // and a ledger promise, both process-wide state of the card's backend; they
 // are made on one thread and dropped on the leaf's proving thread, as a
@@ -1854,17 +1856,20 @@ static POC_EARLY_ADMISSION: std::sync::Mutex<Option<EarlyAdmissionThread>> =
 /// pieces and its fill; [`with_range_leaf_memory`] takes it. The same drain,
 /// trim and budget, earlier.
 pub(crate) fn poc_admit_range_leaf_early(leaf: usize, clock: Clock) {
-    if std::env::var("POC_BIND_ADMIT").as_deref() != Ok("1")
-        || !multilinear::gpu::has_indexed_cards()
-    {
+    if std::env::var("POC_BIND_ADMIT").as_deref() != Ok("1") {
         return;
     }
     let admit = multilinear::gpu::inherit_card(move || {
         clock.mark("leaf-card-early-request");
-        let mut memory = IndexedLevelsMemory::default();
-        let admitted = memory.activate(Some(leaf));
+        let admitted = if multilinear::gpu::has_indexed_cards() {
+            let mut memory = IndexedLevelsMemory::default();
+            memory.activate(Some(leaf)).map(|()| EarlyAdmission(Some(memory)))
+        } else {
+            activate_levels_memory(&mut None, range_leaf_card(leaf, 0))
+                .map(|()| EarlyAdmission(None))
+        };
         clock.mark("leaf-card-early-acquired");
-        admitted.map(|()| EarlyAdmission(memory))
+        admitted
     });
     let stale = POC_EARLY_ADMISSION
         .lock()
@@ -1890,19 +1895,23 @@ pub(super) fn with_range_leaf_memory<T>(
         .unwrap_or_else(|e| e.into_inner());
     let result;
     let release;
+    // PoC (bind chain): the admission started at the base openings' end
+    // ([`poc_admit_range_leaf_early`]) is taken here; none, the admission
+    // runs now as before.
+    let early = POC_EARLY_ADMISSION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
     if multilinear::gpu::has_indexed_cards() {
-        // PoC (bind chain): the admission started at the base openings' end
-        // ([`poc_admit_range_leaf_early`]) is taken here; none, the admission
-        // runs now as before.
-        let early = POC_EARLY_ADMISSION
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
         let memory = match early {
             Some(early) => early
                 .join()
                 .map_err(|_| "the leaf's early card admission panicked".to_string())??
                 .0,
+            None => None,
+        };
+        let memory = match memory {
+            Some(memory) => memory,
             None => {
                 let mut memory = IndexedLevelsMemory::default();
                 memory.activate(Some(leaf))?;
@@ -1914,8 +1923,17 @@ pub(super) fn with_range_leaf_memory<T>(
         release = std::time::Instant::now();
         drop(memory);
     } else {
+        // The guards first: an early admission's budget and pad are theirs to
+        // release as well.
         let (pad, budget) = (PadRelease, BudgetRelease);
-        activate_levels_memory(&mut None, range_leaf_card(leaf, 0))?;
+        match early {
+            Some(early) => {
+                early
+                    .join()
+                    .map_err(|_| "the leaf's early card admission panicked".to_string())??;
+            }
+            None => activate_levels_memory(&mut None, range_leaf_card(leaf, 0))?,
+        }
         clock.mark("leaf-card-acquired");
         result = prove();
         release = std::time::Instant::now();
