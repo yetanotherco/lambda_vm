@@ -666,29 +666,42 @@ fn gated(posts: &Posts, open: &Arc<AtomicBool>, outcome: PostOutcome) -> Gated {
     }
 }
 
-/// Invariant 1: status posts never hold up fetching or proving.
+/// Invariant 1: status posts never hold up fetching, proving or publication.
 #[test]
 fn a_blocked_status_sink_never_delays_fetching_or_proving() {
-    let dir = tempfile::tempdir().unwrap();
-    let (tools, release) = follower_tools(dir.path());
-    std::fs::write(release, "").unwrap();
-    let posts = Posts::default();
-    let open = Arc::new(AtomicBool::new(false));
-    let sink = || gated(&posts, &open, PostOutcome::DryRun);
-    let follower = start(dir.path(), tools, [sink(), sink(), sink()]);
-    let blocks = [BLOCK, BLOCK + 1, BLOCK + 2];
-    for block in blocks {
-        let job = follower_job(dir.path(), block, false);
-        assert!(follower.enqueue(job, Timeline::new(block, None, SystemTime::now())));
-        // Fetched and proved while every status post is still held.
-        wait_for(&proof_of(dir.path(), block));
+    // Held queued and proving posts, then every post held.
+    for hold_proved in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (tools, release) = follower_tools(dir.path());
+        std::fs::write(release, "").unwrap();
+        let posts = Posts::default();
+        let open = Arc::new(AtomicBool::new(false));
+        let proved_open = Arc::new(AtomicBool::new(!hold_proved));
+        let sink = || gated(&posts, &open, PostOutcome::DryRun);
+        let proved = gated(&posts, &proved_open, PostOutcome::DryRun);
+        let follower = start(dir.path(), tools, [sink(), sink(), proved]);
+        let blocks = [BLOCK, BLOCK + 1, BLOCK + 2];
+        for block in blocks {
+            let job = follower_job(dir.path(), block, false);
+            assert!(follower.enqueue(job, Timeline::new(block, None, SystemTime::now())));
+            // Fetched and proved while the status posts are held.
+            wait_for(&proof_of(dir.path(), block));
+            if !hold_proved {
+                // Published without waiting for their replies.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !posts.of("/proofs/proved").contains(&block) {
+                    assert!(Instant::now() < deadline, "block {block} was not published");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        open.store(true, Ordering::SeqCst);
+        proved_open.store(true, Ordering::SeqCst);
+        follower.shutdown().unwrap();
+        // The queued post for the middle block gave way to the newer one.
+        assert_eq!(posts.of("/proofs/queued"), [BLOCK, BLOCK + 2]);
+        assert_eq!(posts.of("/proofs/proved"), blocks);
     }
-    assert!(posts.of("/proofs/proved").is_empty());
-    open.store(true, Ordering::SeqCst);
-    follower.shutdown().unwrap();
-    // The queued post for the middle block gave way to the newer one.
-    assert_eq!(posts.of("/proofs/queued"), [BLOCK, BLOCK + 2]);
-    assert_eq!(posts.of("/proofs/proved"), blocks);
 }
 
 /// Invariant 2: a new head is accepted at once while the prover is busy, and

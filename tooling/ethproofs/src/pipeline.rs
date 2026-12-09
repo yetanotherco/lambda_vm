@@ -7,7 +7,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,7 +17,7 @@ use wait_timeout::ChildExt;
 use serde_json::Value;
 
 use crate::affinity;
-use crate::client::{PostOutcome, REQUEST_BUDGET, Sink, printable};
+use crate::client::{PostOutcome, Sink, printable};
 use crate::parse::{self, BlockHash};
 use crate::payload::{BlockRef, Proved, Stage, verifier_id};
 use crate::resident::{Proof, ResidentProver};
@@ -976,10 +976,6 @@ const INPUT_SLOTS: usize = 1;
 const STATUS_SLOTS: usize = 1;
 /// Proofs waiting for the publisher.
 const PUBLISH_SLOTS: usize = 4;
-/// How long the publisher waits for the queued and proving replies before it
-/// posts proved anyway: the post in flight and the block's own, each within
-/// its retry budget.
-const STATUS_WAIT: Duration = REQUEST_BUDGET.saturating_mul(2);
 
 /// A status post and where its reply goes: `Some(outcome)`, or `None` when
 /// the post failed. A post dropped from a full mailbox disconnects its receipt.
@@ -996,7 +992,7 @@ struct Ready {
 struct Published {
     job: BlockJob,
     proven: Proven,
-    /// The queued reply, when it had not arrived by the start of proving.
+    /// The queued reply, when it had not arrived when proving started.
     queued: Option<Receipt>,
     proving: Receipt,
 }
@@ -1225,18 +1221,17 @@ pub fn start_follower(
         }) = finished.take()
         {
             let n = job.block_number;
-            // Proved follows the status posts that answer in time. Only a 409
-            // stops it: a failed, dropped or late status post does not.
-            let deadline = Instant::now() + STATUS_WAIT;
+            // A status reply that has arrived can stop publication, but only
+            // a 409 does. The proof never waits for one.
             let mut already_proved = false;
             for (stage, receipt) in [(Stage::Queued, queued), (Stage::Proving, Some(proving))] {
                 let Some(receipt) = receipt else { continue };
-                match receipt.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                match receipt.try_recv() {
                     Ok(Some(PostOutcome::AlreadyProved)) => already_proved = true,
                     Ok(Some(outcome)) => proven.outcomes.push((stage, outcome)),
-                    Ok(None) | Err(RecvTimeoutError::Disconnected) => {}
-                    Err(RecvTimeoutError::Timeout) => {
-                        eprintln!("Block {n}: POST {} has not answered", stage.path())
+                    Ok(None) | Err(TryRecvError::Disconnected) => {}
+                    Err(TryRecvError::Empty) => {
+                        eprintln!("Block {n}: POST {} has not answered yet", stage.path())
                     }
                 }
             }
