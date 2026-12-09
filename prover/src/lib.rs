@@ -41,7 +41,6 @@ pub mod hash_pin;
 pub mod lfm;
 pub mod multilinear_prove;
 mod paged_mem;
-pub(crate) mod rnd_handover;
 pub use stark::profile_markers;
 pub mod recursion;
 pub mod security_posture;

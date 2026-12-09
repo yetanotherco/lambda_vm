@@ -27,7 +27,7 @@ pub(super) const FRAME_OVERHEAD: usize = HEADER + 8 + 32;
 /// Frame version binds the layout, receipt ordering and count fields. Reject a mismatched
 /// version before reading payloads, including on the initial handshake. Authentication includes
 /// the version so peers cannot negotiate different interpretations.
-const VERSION: u16 = 12;
+const VERSION: u16 = 13;
 pub(super) type Attempt = [u8; 16];
 pub(super) type Digest32 = [u8; 32];
 
@@ -61,7 +61,6 @@ pub(super) enum Kind {
     BeginCommit,
     /// Start a job on a session that has already authenticated its fixed ELF.
     Job,
-    RndSurplus,
 }
 
 impl Kind {
@@ -94,7 +93,6 @@ impl Kind {
             InputsReady,
             BeginCommit,
             Job,
-            RndSurplus,
         ]
         .into_iter()
         .find(|&kind| kind as u16 == value)
@@ -111,7 +109,7 @@ impl Kind {
             Self::Witness => 32,
             Self::Committed => 256 << 10,
             Self::Assign | Self::Bind | Self::RangeReady | Self::LeafArtifacts => 8 << 20,
-            Self::RangeCounts | Self::CompactRangeCounts | Self::RndSurplus => 96 << 20,
+            Self::RangeCounts | Self::CompactRangeCounts => 96 << 20,
             Self::StreamClosed | Self::IndexBase => 8,
             Self::Result | Self::LeafPiece => 16 << 20,
             Self::Leaf => 64 << 20,
@@ -776,22 +774,22 @@ pub(super) mod tests {
     /// Both roles refuse the previous frame version before reading a payload.
     #[test]
     fn a_frame_of_the_previous_version_is_refused_by_name_at_the_handshake() {
-        assert_eq!(VERSION, 12);
+        assert_eq!(VERSION, 13);
         for (as_coordinator, kind, len) in
             [(false, Kind::Challenge, 32), (true, Kind::Authenticate, 64)]
         {
             let (remote, local) = pair();
             let mut head = header(kind, [0; 16], len).unwrap();
-            head[..2].copy_from_slice(&11u16.to_be_bytes());
+            head[..2].copy_from_slice(&12u16.to_be_bytes());
             (&remote).write_all(&head).unwrap();
             remote.shutdown(Shutdown::Write).unwrap();
             let error = authenticate(local, deadline(), &[1; 32], &[2; 32], as_coordinator)
                 .err()
-                .expect("a version-11 handshake frame");
+                .expect("a version-12 handshake frame");
             assert!(
                 error
                     .to_string()
-                    .contains("unsupported frame version 11; this build speaks 12"),
+                    .contains("unsupported frame version 12; this build speaks 13"),
                 "{error}"
             );
         }

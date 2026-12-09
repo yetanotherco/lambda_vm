@@ -271,27 +271,6 @@ enum Commands {
         /// published and checked before the next starts
         #[arg(long, requires = "topology", default_value = "1")]
         runs: NonZeroUsize,
-
-        /// `--inputs` with `--topology`: the worker keeps this many KECCAK_RND
-        /// tables and hands the rest to this coordinator (0: none)
-        #[arg(long, requires = "inputs", default_value = "0")]
-        pair_keep: u32,
-
-        /// `--inputs` with `--topology`: the cut at this fraction of the
-        /// block's windows, sent to the workers (no count pass). The block's
-        /// cycles are read from `INPUT.cycles` when present (a count made
-        /// ahead), else estimated from the input's size. Unset: the
-        /// topology's cut
-        #[arg(long, requires = "inputs")]
-        pair_cut: Option<f64>,
-
-        /// `--inputs` with `--topology`: a block of fewer cycles than this many
-        /// millions (counted or estimated as for `--pair-cut`) is proved by
-        /// this machine alone, as without `--topology`. The default is where
-        /// one 5090 pair stops beating its coordinator's card alone (between
-        /// 10 and 30 M cycles on 12 mainnet blocks; about 4 % of blocks)
-        #[arg(long, requires = "inputs", default_value = "14")]
-        pair_alone_below: f64,
     },
 
     /// Serve a TCP topology's `prove --topology` coordinator as one worker
@@ -566,9 +545,6 @@ fn main() -> ExitCode {
             output_dir: Some(output_dir),
             compression,
             topology: Some(topology),
-            pair_keep,
-            pair_cut,
-            pair_alone_below,
             ..
         } => report_block_levels(cmd_prove_cluster_series(
             &elf,
@@ -576,11 +552,6 @@ fn main() -> ExitCode {
             &output_dir,
             &topology,
             compression,
-            PairChoice {
-                keep: pair_keep,
-                cut: pair_cut,
-                alone_below: pair_alone_below,
-            },
         )),
         Commands::Prove {
             elf,
@@ -862,54 +833,22 @@ fn series_blocks<'a>(
     }
 }
 
-/// `--inputs` with `--topology`: one resident coordinator proves each block
-/// with the topology's resident workers and prints the same `BLOCK SERIES`
-/// lines. The levels clock runs from the attempt's start to the published
-/// file, the pool lock left out; the cycles are the last range's end.
-/// The pair's per-block choices ([`cmd_prove_cluster_series`]).
-struct PairChoice {
-    keep: u32,
-    cut: Option<f64>,
-    alone_below: f64,
-}
-
 /// The block's cycles in millions estimated from its GP2 input's size (a fit
 /// over 180 mainnet blocks of 3–117 M cycles; R² 0.78), never below 1.
 fn estimated_mcycles(input_bytes: u64) -> f64 {
     (-5.48 + 9.168 * input_bytes as f64 / 1e6).max(1.0)
 }
 
-impl PairChoice {
-    /// The plan for one input: `None` proves it alone.
-    fn plan(
-        &self,
-        input_bytes: u64,
-        counted: Option<u64>,
-    ) -> Option<prover::block_whir::cluster_tcp::PairPlan> {
-        let mcycles = counted.map_or_else(|| estimated_mcycles(input_bytes), |c| c as f64 / 1e6);
-        if mcycles < self.alone_below {
-            return None;
-        }
-        // A window is 2^20 cycles.
-        let windows = mcycles * 1e6 / (1u64 << 20) as f64;
-        let cuts = self.cut.map(|fraction| {
-            let cut = (fraction * windows).round() as usize;
-            vec![cut.clamp(4, (windows as usize).saturating_sub(4).max(5))]
-        });
-        Some(prover::block_whir::cluster_tcp::PairPlan {
-            cuts,
-            rnd_keep: self.keep,
-        })
-    }
-}
+// Below 14 million estimated cycles, the coordinator proves on its own card.
+const PAIR_ALONE_BELOW_MCYCLES: f64 = 14.0;
 
+/// Prove the input series with one resident coordinator and workers.
 fn cmd_prove_cluster_series(
     elf: &Path,
     inputs: &Path,
     output_dir: &Path,
     topology: &Path,
     compression: Option<ProofCompression>,
-    choice: PairChoice,
 ) -> Result<(), String> {
     let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
     let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
@@ -932,29 +871,15 @@ fn cmd_prove_cluster_series(
         let lock_before = prover::block_whir::pinned_pool_lock_seconds();
         let _ = prover::block_whir::cluster_tcp::take_last_range_end();
         let size = std::fs::metadata(&input).map_or(0, |m| m.len());
-        let counted = std::fs::read_to_string(format!("{}.cycles", input.display()))
-            .ok()
-            .and_then(|count| count.trim().parse::<u64>().ok());
-        let plan = choice.plan(size, counted);
-        let mode = match &plan {
-            None => "alone".to_string(),
-            Some(plan) => format!(
-                "pair cut {} keep {}",
-                plan.cuts
-                    .as_ref()
-                    .map_or("topology".to_string(), |c| format!("{c:?}")),
-                plan.rnd_keep
-            ),
-        };
+        let pair = estimated_mcycles(size) >= PAIR_ALONE_BELOW_MCYCLES;
+        let mode = if pair { "pair" } else { "alone" };
         let mut alone = None;
-        let proved = match plan {
-            Some(plan) => {
-                prover::block_whir::cluster_tcp::set_next_plan(plan);
-                coordinator
-                    .prove_file_unchecked_to(&input, &output)
-                    .map_err(|e| e.to_string())
-            }
-            None => std::fs::read(&input)
+        let proved = if pair {
+            coordinator
+                .prove_file_unchecked_to(&input, &output)
+                .map_err(|e| e.to_string())
+        } else {
+            std::fs::read(&input)
                 .map_err(|e| format!("Failed to read private input file {input:?}: {e}"))
                 .and_then(|bytes| {
                     prove_block_to(
@@ -967,7 +892,7 @@ fn cmd_prove_cluster_series(
                         stream_wrap,
                     )
                 })
-                .map(|run| alone = Some(run)),
+                .map(|run| alone = Some(run))
         };
         let wall = wall.elapsed().as_secs_f64();
         let lock = prover::block_whir::pinned_pool_lock_seconds() - lock_before;
