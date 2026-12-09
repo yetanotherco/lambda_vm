@@ -225,7 +225,10 @@ fn run(args: Cli) -> Result<(), String> {
     let pinned = run_dir.join("pinned");
     let elf = snapshot(&elf, &pinned)?;
     let tools = Tools {
-        cli: snapshot(&cli, &pinned)?,
+        cli: snapshot(
+            &pipeline::find_program(&cli, std::env::var_os("PATH").as_deref())?,
+            &pinned,
+        )?,
         converter: args.converter,
         replay: Some(args.replay),
     };

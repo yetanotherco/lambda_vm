@@ -809,6 +809,32 @@ fn canonical_of(job: &BlockJob) -> Option<BlockHash> {
     }
 }
 
+/// Finds `program` the way `Command::new` does: a name without a `/` in the
+/// directories of `search` (the `PATH` value), in order, the first
+/// executable file; any other path as given.
+pub fn find_program(program: &Path, search: Option<&std::ffi::OsStr>) -> Result<PathBuf, String> {
+    if program.as_os_str().as_encoded_bytes().contains(&b'/') {
+        return Ok(program.to_owned());
+    }
+    search
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| dir.join(program))
+        .find(|candidate| is_executable(candidate))
+        .ok_or_else(|| format!("{} is not an executable on PATH", program.display()))
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
+}
+
 /// Copies `path` into `dir` under a name led by its BLAKE3 digest, read-only,
 /// and returns the copy. A run uses the copy for every process, so replacing
 /// the original (a rebuild in the same checkout) changes nothing in the run.
@@ -1762,6 +1788,31 @@ sleep 5"#,
             verifier_id(&fs::read(&pinned).unwrap(), 4),
             verifier_id(b"guest one", 4)
         );
+    }
+
+    /// Astra R3-8: a bare `--cli` name is found on `PATH` as the launch
+    /// would find it, never in the working directory; a path stays as given.
+    #[cfg(unix)]
+    #[test]
+    fn a_bare_program_name_is_found_on_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        // Not executable: skipped, as the shell would.
+        fs::write(first.join("cli"), "data").unwrap();
+        let program = script(&second, "cli", "exit 0");
+        let search = std::env::join_paths([&first, &second]).unwrap();
+        assert_eq!(
+            find_program(Path::new("cli"), Some(&search)).unwrap(),
+            program
+        );
+        let error = find_program(Path::new("absent"), Some(&search)).unwrap_err();
+        assert!(error.contains("not an executable on PATH"), "{error}");
+        assert!(find_program(Path::new("cli"), None).is_err());
+        for path in ["./cli", "bin/cli", "/opt/cli"] {
+            assert_eq!(find_program(Path::new(path), Some(&search)).unwrap(), Path::new(path));
+        }
     }
 
     /// Invariant 5 across restarts: a start removes only this client's
