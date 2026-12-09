@@ -10,7 +10,7 @@ use ethproofs_client::affinity;
 use ethproofs_client::client::{DryRun, Http, Sink};
 use ethproofs_client::payload::{CreateCluster, DeploymentType};
 use ethproofs_client::pipeline::{
-    BlockJob, Timeline, Tools, Verifier, Witness, run_block_with, start_follower,
+    BlockJob, Timeline, Tools, Verifier, Witness, run_block_with, snapshot, start_follower,
 };
 use ethproofs_client::resident::ResidentProver;
 use url::Url;
@@ -200,11 +200,7 @@ fn run(args: Cli) -> Result<(), String> {
     if !elf.is_file() {
         return Err(format!("guest ELF does not exist at {}", elf.display()));
     }
-    let tools = Tools {
-        cli: args.cli.ok_or("give --cli")?,
-        converter: args.converter,
-        replay: Some(args.replay),
-    };
+    let cli = args.cli.ok_or("give --cli")?;
     let make_sink = || -> Result<Box<dyn Sink + Send>, String> {
         if args.submit {
             Ok(Box::new(Http::new(
@@ -225,6 +221,16 @@ fn run(args: Cli) -> Result<(), String> {
         .map_err(|e| format!("cannot create run directory: {e}"))?
         .keep();
     eprintln!("Writing artifacts to {}", run_dir.display());
+    // One copy of the guest and the prover for the whole run: the verifier
+    // identity, the key and every prover process use the same bytes, however
+    // the originals change.
+    let pinned = run_dir.join("pinned");
+    let elf = snapshot(&elf, &pinned)?;
+    let tools = Tools {
+        cli: snapshot(&cli, &pinned)?,
+        converter: args.converter,
+        replay: Some(args.replay),
+    };
     affinity::initialize();
     let verifier = Verifier::build(&tools, &elf, &run_dir, args.compression)?;
     let verifier = match args.topology {

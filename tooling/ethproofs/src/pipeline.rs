@@ -649,6 +649,34 @@ fn canonical_of(job: &BlockJob) -> Option<BlockHash> {
     }
 }
 
+/// Copies `path` into `dir` under a name led by its BLAKE3 digest, read-only,
+/// and returns the copy. A run uses the copy for every process, so replacing
+/// the original (a rebuild in the same checkout) changes nothing in the run.
+pub fn snapshot(path: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("{} names no file", path.display()))?;
+    fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let copying = dir.join(".copying");
+    fs::copy(path, &copying).map_err(|e| format!("cannot copy {}: {e}", path.display()))?;
+    let mut hasher = blake3::Hasher::new();
+    fs::File::open(&copying)
+        .and_then(|mut file| io::copy(&mut file, &mut hasher))
+        .map_err(|e| format!("cannot read {}: {e}", copying.display()))?;
+    let digest = hasher.finalize().to_hex();
+    let mut pinned = std::ffi::OsString::from(format!("{}-", &digest[..16]));
+    pinned.push(name);
+    let pinned = dir.join(pinned);
+    let mut permissions = fs::metadata(&copying)
+        .map_err(|e| format!("cannot read {}: {e}", copying.display()))?
+        .permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&copying, permissions)
+        .and_then(|()| fs::rename(&copying, &pinned))
+        .map_err(|e| format!("cannot pin {}: {e}", pinned.display()))?;
+    Ok(pinned)
+}
+
 /// A trusted key built from the guest ELF before any block is proved.
 pub struct Verifier {
     path: PathBuf,
@@ -1547,6 +1575,32 @@ sleep 5"#,
                 "--cache-dir",
                 "cache"
             ]
+        );
+    }
+
+    /// Astra 5: the run's guest is a pinned copy, so the posted verifier id
+    /// and every prover process keep naming the same bytes after the
+    /// original file is replaced.
+    #[test]
+    fn a_pinned_guest_outlives_its_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("ethrex_gp2.elf");
+        fs::write(&original, b"guest one").unwrap();
+        let pinned = snapshot(&original, &dir.path().join("pinned")).unwrap();
+        fs::write(&original, b"guest two").unwrap();
+        assert_eq!(fs::read(&pinned).unwrap(), b"guest one");
+        let name = pinned.file_name().unwrap().to_str().unwrap();
+        assert_eq!(
+            name,
+            format!(
+                "{}-ethrex_gp2.elf",
+                &blake3::hash(b"guest one").to_hex()[..16]
+            )
+        );
+        assert!(fs::metadata(&pinned).unwrap().permissions().readonly());
+        assert_eq!(
+            verifier_id(&fs::read(&pinned).unwrap(), 4),
+            verifier_id(b"guest one", 4)
         );
     }
 }
