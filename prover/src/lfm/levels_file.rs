@@ -169,12 +169,12 @@ impl BlockLevelsFile {
 
     /// Publish a flat statement and the version-5 proof, with no padding.
     pub fn to_published_bytes(&self, compression: ProofCompression) -> Result<Vec<u8>, String> {
-        Self::write_published(
-            &self.statement,
-            &self.last_level,
-            compression,
-            LAST_FILE_VERSION_COMPRESSION,
-        )
+        // A version-5 last level (no rows by chip) keeps its outer version.
+        let version = match self.last_level.get(4) {
+            Some(&v) if super::last_level::reads_unhinted(LAST_FILE_VERSION_COMPRESSION, v) => v,
+            _ => LAST_FILE_VERSION_COMPRESSION,
+        };
+        Self::write_published(&self.statement, &self.last_level, compression, version)
     }
 
     pub(crate) fn write_published(
@@ -254,7 +254,7 @@ impl BlockLevelsFile {
             return Err("missing LVBLOCK3 header".into());
         }
         let header = reader.take(2)?;
-        if header[0] != version {
+        if header[0] != version && !super::last_level::reads_unhinted(version, header[0]) {
             return Err(format!(
                 "block proof version {:#x}, expected {version:#x}",
                 header[0]
@@ -287,6 +287,10 @@ impl BlockLevelsFile {
             .get(LAST_FILE_HEADER..)
             .ok_or("truncated last-level header")?;
         let (_, body) = take_group_point_sets(all, 1, super::levels::MAX_LEVELS - 1)?;
+        let (_, body) = match self.last_level[4] {
+            super::last_level::LAST_FILE_VERSION_COMPRESSION_UNHINTED => (None, body),
+            _ => super::last_level::take_level1_rows(body).map(|(r, b)| (Some(r), b))?,
+        };
         Ok((body.len(), all.len() - body.len()))
     }
 

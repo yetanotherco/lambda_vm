@@ -2837,12 +2837,21 @@ pub(super) fn verify_blake3_block_compression_using(
     key: KeyMode<'_>,
 ) -> Result<(), String> {
     use super::last_level::{
-        LAST_FILE_VERSION_COMPRESSION, compression_file_parts, take_group_point_sets,
+        LAST_FILE_MAGIC, LAST_FILE_VERSION_COMPRESSION, compression_file_parts,
+        take_group_point_sets, take_level1_rows,
     };
 
     let mut lap = Lap::start();
     let body = compression_file_parts(file, compression, LAST_FILE_VERSION_COMPRESSION)?;
     let (sets, body) = take_group_point_sets(body, 1, MAX_LEVELS - 1)?;
+    // Version 5 has no rows by chip: level 1's shape is derived first.
+    let (level1_rows, body) = if file.get(LAST_FILE_MAGIC.len())
+        == Some(&super::last_level::LAST_FILE_VERSION_COMPRESSION_UNHINTED)
+    {
+        (None, body)
+    } else {
+        take_level1_rows(body).map(|(rows, body)| (Some(rows), body))?
+    };
     lap.stamp("decode group points");
     let points: Vec<_> = sets.iter().map(Vec::as_slice).collect();
     let format = crate::block_whir::BlockFormat::DEFAULT;
@@ -2863,6 +2872,7 @@ pub(super) fn verify_blake3_block_compression_using(
             LastProof::Tight(body),
             &points,
             true,
+            level1_rows,
         );
         lap.take();
         if verdict.is_ok() {
@@ -3208,6 +3218,7 @@ pub(crate) fn verify_levels_with_digests(
         LastProof::Legacy(last),
         points,
         false,
+        None,
     )
 }
 
@@ -3228,6 +3239,7 @@ fn verify_levels_with_points(
     last: LastProof<'_>,
     points: &[&[Vec<crate::tables::types::FEE>]],
     grouped: bool,
+    level1_rows: Option<[usize; super::compiler::NUM_CHIPS]>,
 ) -> Result<(), String> {
     check_stop(stop)?;
     let top = plan.top_layout().total();
@@ -3255,23 +3267,58 @@ fn verify_levels_with_points(
     };
     let mut digests = Vec::with_capacity(points.len() * digest_words);
     let mut lap = Lap::start();
-    let shape = shape_in_pieces(
-        plan,
-        PiecesLevel {
-            of: super::whir_block::PartsOf::Closed,
-            name: "level 1",
-            at: (stop, 1),
-            last: last_level,
-            bound: *plan.id(),
-        },
-        points[0],
-        grouped,
-        &mut lap,
-    )?;
+    let level1 = PiecesLevel {
+        of: super::whir_block::PartsOf::Closed,
+        name: "level 1",
+        at: (stop, 1),
+        last: last_level,
+        bound: *plan.id(),
+    };
+    // Level 1's shape from the file's rows by chip, held to the file's
+    // points first: level 2 is derived from it beside level 1's count pass,
+    // and the file is refused below unless the rows are the derived ones.
+    let hinted = match level1_rows {
+        Some(rows) => {
+            let (_, build) = level_shape_of_rows(plan, rows, (stop, 1), last_level, level1.bound)?;
+            let table_points = points_for_tables(&build.artifacts, points[0], grouped)?;
+            super::wlfm::check_digested_points(&build.artifacts, &table_points)
+                .map_err(|e| format!("the file's level-1 rows by chip: {e}"))?;
+            lap.stamp("level 1 shape from the file's rows");
+            Some((rows, build))
+        }
+        None => None,
+    };
+    let derive_shape = |lap: &mut Lap| {
+        let shape = shape_in_pieces(plan, level1, points[0], grouped, lap)?;
+        if let Some((rows, _)) = &hinted
+            && shape.pieces.totals != *rows
+        {
+            return Err(format!(
+                "the file's level-1 rows by chip {rows:?} are not the derived ones {:?}",
+                shape.pieces.totals
+            ));
+        }
+        Ok(shape)
+    };
+    // Without the file's rows, level 1's shape comes first.
+    let (shape, child) = match &hinted {
+        Some((_, build)) => (None, child_of_build(plan, build, 1)),
+        None => {
+            let shape = derive_shape(&mut lap)?;
+            let child = child_of_build(plan, &shape.build, 1);
+            (Some(shape), child)
+        }
+    };
+    let level1_fold = |shape, lap: &mut Lap| {
+        let shape = match shape {
+            Some(shape) => shape,
+            None => derive_shape(lap)?,
+        };
+        fold_in_pieces(plan, shape, lap)
+    };
     // Levels 2 on read level 1's shape and identity alone, never its
-    // columns: they are derived beside level 1's fold pass (tests: after
-    // it, on this thread, which holds a test's faults).
-    let child = child_of_build(plan, &shape.build, 1);
+    // columns: they are derived beside level 1's passes (tests: after
+    // them, on this thread, which holds a test's faults).
     let upper =
         |lap: &mut Lap| upper_levels(plan, stop, last_level, last, points, grouped, child, lap);
     let (folded, upper) = if derive_beside() {
@@ -3285,7 +3332,7 @@ fn verify_levels_with_points(
                     (upper(&mut lap), Vec::new(), Vec::new())
                 }
             });
-            let folded = fold_in_pieces(plan, shape, &mut lap);
+            let folded = level1_fold(shape, &mut lap);
             let upper = beside.join().unwrap_or_else(|panic| {
                 (
                     Err(format!(
@@ -3304,7 +3351,7 @@ fn verify_levels_with_points(
             (folded, upper)
         })
     } else {
-        let folded = fold_in_pieces(plan, shape, &mut lap);
+        let folded = level1_fold(shape, &mut lap);
         let upper = match folded {
             Ok(_) => upper(&mut lap),
             Err(_) => Err(String::new()),
@@ -3554,6 +3601,7 @@ fn level1_with_points<'a>(
 /// block program, level 1, or a range leaf), its name in the stamps, its
 /// place in the chain and the last level's format it is shaped under, and
 /// the statement its identity is bound to.
+#[derive(Clone, Copy)]
 pub(crate) struct PiecesLevel<'n> {
     pub(crate) of: super::whir_block::PartsOf,
     pub(crate) name: &'n str,
@@ -3569,12 +3617,24 @@ fn pieces_level_shape(
     last: LastLevel,
     bound: multilinear::whir_commit::Commitment,
 ) -> Result<(super::wlfm::ProgramRows, WlfmBuild), String> {
+    level_shape_of_rows(plan, pieces.totals, at, last, bound)
+}
+
+/// A level's shape-only build from its real rows by chip: all of the level
+/// the next one reads ([`child_of_build`]).
+fn level_shape_of_rows(
+    plan: &WhirBlockPlan,
+    real: [usize; super::compiler::NUM_CHIPS],
+    at: (LevelStop, usize),
+    last: LastLevel,
+    bound: multilinear::whir_commit::Commitment,
+) -> Result<(super::wlfm::ProgramRows, WlfmBuild), String> {
     let width = super::compiler::emit_rows(&[], 0)
         .into_array()
         .map(|b| b.width);
     let rows = super::wlfm::ProgramRows {
         greedy_lean_tail: false,
-        real: pieces.totals,
+        real,
         width,
     };
     let build = build_level_shape(&rows, level_rounds(plan), at, last, Some(bound))?;

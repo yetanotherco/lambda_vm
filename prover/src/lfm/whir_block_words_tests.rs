@@ -2347,6 +2347,7 @@ fn kept_prepared_roots_ignore_an_invalid_proof() {
         TIGHT_WIRE_CODE,
     ]);
     put_group_point_sets(&mut file, &[Vec::new()]).expect("an empty point set");
+    super::super::last_level::put_level1_rows(&mut file, &[0; super::super::compiler::NUM_CHIPS]);
 
     KEEP_ROOTS_FOR_TEST.with(|c| c.set(true));
     let refused = super::super::levels::verify_blake3_block_compression(

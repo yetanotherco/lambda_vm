@@ -2640,6 +2640,13 @@ fn range_and_default_readers_refuse_other_versions_before_derivation() {
         ),
         (
             with(4, LAST_FILE_VERSION_COMPRESSION),
+            "LVLF version 6, expected",
+        ),
+        (
+            with(
+                4,
+                crate::lfm::last_level::LAST_FILE_VERSION_COMPRESSION_UNHINTED,
+            ),
             "LVLF version 5, expected",
         ),
         (

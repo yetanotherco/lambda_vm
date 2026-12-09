@@ -233,10 +233,12 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     assert_eq!(super::last_level::LAST_FILE_MAGIC, *b"LVLF");
     assert_eq!(super::last_level::LAST_FILE_VERSION, 1);
     assert_eq!(LAST_FILE_HEADER, 7);
-    // The published file: `LVBLOCK3`, version 5, the default profile's code,
-    // its last level's tight body; the profile's chain stop and last level.
+    // The published file: `LVBLOCK3`, version 6, the default profile's code,
+    // level 1's rows by chip and its last level's tight body; the profile's
+    // chain stop and last level.
     assert!(BlockLevelsFile::is_published(b"LVBLOCK3"));
-    assert_eq!(super::last_level::LAST_FILE_VERSION_COMPRESSION, 5);
+    assert_eq!(super::last_level::LAST_FILE_VERSION_COMPRESSION, 6);
+    assert_eq!(super::last_level::LAST_FILE_VERSION_COMPRESSION_UNHINTED, 5);
     assert_eq!(super::last_level::TIGHT_WIRE_CODE, 3);
     assert_eq!(ProofCompression::DEFAULT, ProofCompression::One);
     assert_eq!(ProofCompression::DEFAULT.code(), 1);
@@ -486,8 +488,8 @@ fn the_default_prover_refuses_the_shared_test_process() {
 #[test]
 fn a_panic_in_the_default_verifiers_derivation_is_a_refusal() {
     use super::levels::{DERIVATION_PANICS_FOR_TEST, verify_blake3_block_compression};
-    // A version-5 header and one empty group-point set, so the file's reader
-    // does not refuse before the derivation.
+    // A version-6 header, one empty group-point set and level 1's rows, so
+    // the file's reader does not refuse before the derivation.
     let level = ProofCompression::DEFAULT;
     let mut file = super::last_level::LAST_FILE_MAGIC.to_vec();
     file.extend_from_slice(&[
@@ -496,6 +498,7 @@ fn a_panic_in_the_default_verifiers_derivation_is_a_refusal() {
         super::last_level::TIGHT_WIRE_CODE,
     ]);
     super::last_level::put_group_point_sets(&mut file, &[Vec::new()]).expect("one empty set");
+    super::last_level::put_level1_rows(&mut file, &[0; super::compiler::NUM_CHIPS]);
     let counts = crate::TableCounts {
         cpu: 0,
         lt: 0,
@@ -694,7 +697,9 @@ fn the_default_block_entry_accepts_its_own_file_and_refuses_every_tamper() {
 #[test]
 #[ignore = "run in a process of its own by the_default_block_entry_accepts_its_own_file_and_refuses_every_tamper"]
 fn the_default_block_entry_in_its_own_process() {
-    use super::last_level::{encode_wrap, put_group_point_sets, take_group_point_sets};
+    use super::last_level::{
+        encode_wrap, put_group_point_sets, put_level1_rows, take_group_point_sets, take_level1_rows,
+    };
     use super::verifier_key::VerifierKey;
     use super::verify_stamps::record_with_census;
     use super::whir_block::{KEEP_ROOTS_FOR_TEST, kept_roots_for_test};
@@ -788,10 +793,18 @@ fn the_default_block_entry_in_its_own_process() {
     KEEP_DECODE_FOR_TEST.with(|c| c.set(false));
 
     // The last level's parts: its header, level 1's group points (profile 1
-    // carries one set), the tight final proof.
+    // carries one set), level 1's rows by chip, the tight final proof
+    // (`tight` here: the rows and the proof, all after the points).
     let after_header = &file.last_level[LAST_FILE_HEADER..];
     let (sets, tight) = take_group_point_sets(after_header, 1, super::levels::MAX_LEVELS - 1)
         .expect("the honest points");
+    let (rows, proof_bytes) = take_level1_rows(tight).expect("the honest rows by chip");
+    assert_eq!(
+        rows,
+        super::wlfm::ProgramRows::of(&run.levels[0].program).real,
+        "the file carries level 1's rows by chip"
+    );
+    let rows_len = tight.len() - proof_bytes.len();
     assert_eq!(
         sets.len(),
         1,
@@ -799,8 +812,8 @@ fn the_default_block_entry_in_its_own_process() {
     );
     let points = sets[0].clone();
     let points_len = after_header.len() - tight.len();
-    let body = tight.len();
-    let prefix = LAST_FILE_HEADER + points_len;
+    let body = proof_bytes.len();
+    let prefix = LAST_FILE_HEADER + points_len + rows_len;
     // The final proof re-encoded as the prover encodes it: the block's words
     // and the digests are the verifier's (derived), the state words carried.
     let proof = run.proofs.last().expect("a last proof").clone();
@@ -906,32 +919,32 @@ fn the_default_block_entry_in_its_own_process() {
         (
             "version 0",
             v(&with_last_level(&file, |b| b[4] = 0)),
-            "LVLF version 0, expected version 5",
+            "LVLF version 0, expected version 6",
         ),
         (
             "version 1",
             v(&with_last_level(&file, |b| b[4] = 1)),
-            "LVLF version 1, expected version 5",
+            "LVLF version 1, expected version 6",
         ),
         (
             "version 2",
             v(&with_last_level(&file, |b| b[4] = 2)),
-            "LVLF version 2, expected version 5",
+            "LVLF version 2, expected version 6",
         ),
         (
             "version 3",
             v(&with_last_level(&file, |b| b[4] = 3)),
-            "LVLF version 3, expected version 5",
+            "LVLF version 3, expected version 6",
         ),
         (
             "version 4",
             v(&with_last_level(&file, |b| b[4] = 4)),
-            "LVLF version 4, expected version 5",
+            "LVLF version 4, expected version 6",
         ),
         (
             "version 0x83",
             v(&with_last_level(&file, |b| b[4] = 0x83)),
-            "LVLF version 131, expected version 5",
+            "LVLF version 131, expected version 6",
         ),
         (
             "profile 2's code",
@@ -1055,6 +1068,110 @@ fn the_default_block_entry_in_its_own_process() {
             "the encoding ends at byte",
         ),
     ]);
+    // Level 1's rows by chip: level 2 is derived from them beside level 1,
+    // and the file is refused unless they are the rows level 1 derives. A
+    // count one off keeps the shape the points state, so only that check
+    // refuses it; a count past the points' heights is refused before
+    // anything is derived from it.
+    let rerowed = |edit: &dyn Fn(&mut Vec<u8>)| -> BlockLevelsFile {
+        let mut hint = Vec::new();
+        put_level1_rows(&mut hint, &rows);
+        edit(&mut hint);
+        let mut last_level = file.last_level[..LAST_FILE_HEADER + points_len].to_vec();
+        last_level.extend_from_slice(&hint);
+        last_level.extend_from_slice(proof_bytes);
+        BlockLevelsFile {
+            last_level,
+            ..file.clone()
+        }
+    };
+    let with_rows = |rows: [usize; super::compiler::NUM_CHIPS]| {
+        rerowed(&|hint| {
+            hint.clear();
+            put_level1_rows(hint, &rows);
+        })
+    };
+    assert_eq!(
+        rerowed(&|_| {}).last_level,
+        file.last_level,
+        "the honest rows re-encode to their own bytes"
+    );
+    for chip in 0..super::compiler::NUM_CHIPS {
+        let mut more = rows;
+        more[chip] += 1;
+        cases.push((
+            "a chip's rows one more",
+            v(&with_rows(more)),
+            ROWS_NOT_DERIVED,
+        ));
+        if rows[chip] > 0 {
+            let mut fewer = rows;
+            fewer[chip] -= 1;
+            cases.push((
+                "a chip's rows one fewer",
+                v(&with_rows(fewer)),
+                ROWS_NOT_DERIVED,
+            ));
+        }
+    }
+    let mut far = rows;
+    far[super::compiler::chip::BALU] = rows[super::compiler::chip::BALU] * 4 + (1 << 16);
+    let mut swapped = rows;
+    swapped.swap(super::compiler::chip::BALU, super::compiler::chip::XALU);
+    cases.extend([
+        (
+            "a chip's rows past the points' heights",
+            v(&with_rows(far)),
+            "the file's level-1 rows by chip",
+        ),
+        (
+            "two chips' rows swapped",
+            v(&with_rows(swapped)),
+            "the file's level-1 rows",
+        ),
+        (
+            "a chip's rows above the cap",
+            v(&rerowed(&|hint| {
+                hint.clear();
+                hint.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0x7F]);
+            })),
+            "level 1's rows by chip: a length of",
+        ),
+        (
+            // The last count's byte dropped: the proof's first byte is read
+            // as it, and the proof is one byte short.
+            "the rows cut short",
+            v(&rerowed(&|hint| {
+                hint.pop();
+            })),
+            "",
+        ),
+        ("an extra count", v(&rerowed(&|hint| hint.push(0))), ""),
+    ]);
+    // A version-5 file (no rows by chip) still verifies: level 1's shape
+    // is then derived before level 2.
+    let mut v5 = file.last_level[..LAST_FILE_HEADER + points_len].to_vec();
+    v5[4] = super::last_level::LAST_FILE_VERSION_COMPRESSION_UNHINTED;
+    v5.extend_from_slice(proof_bytes);
+    let v5 = BlockLevelsFile {
+        last_level: v5,
+        ..file.clone()
+    };
+    let v5_bytes = v5
+        .to_published_bytes(level)
+        .expect("a version-5 file publishes");
+    assert_eq!(
+        v5_bytes[8],
+        super::last_level::LAST_FILE_VERSION_COMPRESSION_UNHINTED,
+        "its outer version is 5 too"
+    );
+    let (_, v5_read) =
+        BlockLevelsFile::from_published(&v5_bytes, Some(level)).expect("a version-5 file reads");
+    cases.push((
+        "a version-5 file (no rows by chip)",
+        v(&v5_read),
+        "ACCEPTED",
+    ));
     // Each statement field. Group 0 holds at least two tables and the block
     // states a page range, so every row below runs; a test-sized block is
     // one group at the default format, so two groups cannot be swapped.
@@ -1327,6 +1444,10 @@ const SECOND_GUEST: &str = "basic_program";
 
 /// What the default verifier must say: the refusal's text holds one of these.
 const DOES_NOT_VERIFY: &str = "the last level does not verify";
+
+/// Level 1's rows by chip in the file against the rows level 1 derives.
+#[cfg(feature = "test-security")]
+const ROWS_NOT_DERIVED: &str = "are not the derived ones";
 
 /// The published file's group points against level 1's groups: their count
 /// (`wlfm::expand_group_points`).

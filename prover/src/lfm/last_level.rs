@@ -539,8 +539,25 @@ pub const LAST_FILE_VERSION: u8 = 1;
 pub const LAST_FILE_VERSION_POINTS: u8 = 4;
 
 /// Inner compression-profile file: an ordered group-point list for every
-/// digested level, followed by a deduplicated final proof.
-pub const LAST_FILE_VERSION_COMPRESSION: u8 = 5;
+/// digested level, level 1's rows by chip ([`put_level1_rows`]), then a
+/// deduplicated final proof.
+pub const LAST_FILE_VERSION_COMPRESSION: u8 = 6;
+
+/// The version of [`LAST_FILE_VERSION_COMPRESSION`] before level 1's rows by
+/// chip: the same layout without them. Still read ([`reads_unhinted`]); no
+/// prover writes it.
+pub const LAST_FILE_VERSION_COMPRESSION_UNHINTED: u8 = 5;
+
+/// Whether a reader of `expected` also reads `actual`: the version-6 reader
+/// reads version 5, whose verifier derives level 1's rows before level 2.
+pub(crate) fn reads_unhinted(expected: u8, actual: u8) -> bool {
+    expected == LAST_FILE_VERSION_COMPRESSION && actual == LAST_FILE_VERSION_COMPRESSION_UNHINTED
+}
+
+/// The most rows a chip of level 1 may be said to have in the file
+/// ([`take_level1_rows`]): a reader refuses more before it derives anything
+/// from them.
+pub const MAX_HINTED_CHIP_ROWS: usize = u32::MAX as usize;
 
 /// A retired version of [`LAST_FILE_VERSION_POINTS`]: the same layout, its
 /// levels' challenge sampler testing a candidate's range on 32-bit
@@ -668,6 +685,36 @@ pub(crate) fn put_group_point_sets(
     Ok(())
 }
 
+/// Level 1's real rows by chip ([`super::compiler::chip`] order), as the
+/// prover's level-1 program has them: what level 2's program is a function
+/// of. The verifier derives level 2 from them while it derives level 1, and
+/// refuses the file unless they equal the rows it derives
+/// ([`super::levels`]' check), so they only move work earlier.
+pub(crate) fn put_level1_rows(out: &mut Vec<u8>, rows: &[usize; super::compiler::NUM_CHIPS]) {
+    use super::wire::{Out, Wire};
+    let mut writer = Out::new(false);
+    for &r in rows {
+        (r as u64).put(&mut writer);
+    }
+    out.extend_from_slice(&writer.into_bytes());
+}
+
+/// [`put_level1_rows`]' reader: twelve counts, each at most
+/// [`MAX_HINTED_CHIP_ROWS`].
+pub(crate) fn take_level1_rows(
+    bytes: &[u8],
+) -> Result<([usize; super::compiler::NUM_CHIPS], &[u8]), String> {
+    use super::wire::Reader;
+    let mut r = Reader::new(bytes);
+    let mut rows = [0usize; super::compiler::NUM_CHIPS];
+    for row in &mut rows {
+        *row = r
+            .length(MAX_HINTED_CHIP_ROWS)
+            .map_err(|e| format!("level 1's rows by chip: {e}"))?;
+    }
+    Ok((rows, r.rest()))
+}
+
 pub(crate) fn take_group_point_sets(
     bytes: &[u8],
     min: usize,
@@ -710,6 +757,34 @@ pub(crate) fn take_group_point_sets(
         sets.push(points);
     }
     Ok((sets, r.rest()))
+}
+
+/// Level 1's rows by chip read back as written, the rest after them; any
+/// cut is refused, and a count past the cap is refused before use.
+#[cfg(test)]
+#[test]
+fn level1_rows_round_trip_and_refuse_a_cut_or_a_count_past_the_cap() {
+    let rows: [usize; super::compiler::NUM_CHIPS] =
+        std::array::from_fn(|k| if k % 3 == 0 { 0 } else { 1usize << (k + 9) });
+    let mut encoded = Vec::new();
+    put_level1_rows(&mut encoded, &rows);
+    encoded.extend_from_slice(b"proof");
+    assert_eq!(take_level1_rows(&encoded).unwrap(), (rows, &b"proof"[..]));
+    for end in 0..encoded.len() - 5 {
+        assert!(
+            take_level1_rows(&encoded[..end]).is_err(),
+            "accepted rows cut to {end} bytes"
+        );
+    }
+    let mut past = Vec::new();
+    let mut over = rows;
+    over[4] = MAX_HINTED_CHIP_ROWS + 1;
+    put_level1_rows(&mut past, &over);
+    let err = take_level1_rows(&past).unwrap_err();
+    assert!(err.contains("level 1's rows by chip: a length of"), "{err}");
+    assert!(reads_unhinted(LAST_FILE_VERSION_COMPRESSION, 5));
+    assert!(!reads_unhinted(LAST_FILE_VERSION_COMPRESSION, 4));
+    assert!(!reads_unhinted(CLUSTER_COMPRESSION_FILE_VERSION, 5));
 }
 
 #[cfg(test)]
@@ -768,6 +843,8 @@ pub(crate) fn compression_file(
         TIGHT_WIRE_CODE,
     ]);
     put_group_point_sets(&mut file, &points)?;
+    let level1 = &run.levels.first().ok_or("no level 1")?.program;
+    put_level1_rows(&mut file, &super::wlfm::ProgramRows::of(level1).real);
     let final_level = &run.levels.last().ok_or("no final level")?.build.artifacts;
     let top = run.plan.top_layout().total();
     let digests: Vec<_> = final_proof
@@ -822,7 +899,7 @@ pub(crate) fn compression_file_parts(
     if header[..4] != LAST_FILE_MAGIC {
         return Err("missing LVLF compression header".into());
     }
-    if header[4] != version {
+    if header[4] != version && !reads_unhinted(version, header[4]) {
         return Err(format!(
             "LVLF version {}, expected version {version}",
             header[4]
