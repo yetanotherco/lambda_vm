@@ -1,5 +1,5 @@
 //! Minimal NVTX bindings so Nsight Systems timelines show named host-side
-//! ranges (mirrored instruments spans — prover phases and per-epoch marks)
+//! ranges (mirrored instruments spans — prover phases and marks)
 //! instead of a wall of anonymous CUDA API calls.
 //!
 //! Loading mirrors the crate's cudarc `dynamic-loading` philosophy: no
@@ -181,7 +181,7 @@ mod imp {
     // --- CUDA profiler capture-range control -------------------------------
     //
     // cuProfilerStart/Stop gate `nsys profile --capture-range=cudaProfilerApi`,
-    // letting a session capture one phase/epoch of a long prove instead of the
+    // letting a session capture one phase of a long prove instead of the
     // whole run. Loaded from libcuda (already resident via cudarc) — separate
     // dlopen so this module stays independent of cudarc's bound symbol set.
 

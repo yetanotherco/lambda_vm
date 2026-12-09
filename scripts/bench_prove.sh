@@ -92,7 +92,10 @@ parse_peak_rss_kb() {
 }
 
 bench_one() {
-    local cli=$1 label=$2
+    local cli=$1 label=$2 prove_command=prove
+    if ! "$cli" --help | grep -E '^[[:space:]]+prove-base[[:space:]]' >/dev/null; then
+        prove_command=prove-block
+    fi
     echo -e "\n${BOLD}=== Benchmarking: $label ===${NC}"
 
     for i in $(seq 1 "$RUNS"); do
@@ -104,7 +107,7 @@ bench_one() {
         START=$(date +%s%N 2>/dev/null || python3 -c 'import time; print(int(time.time()*1e9))')
 
         # stdout has "Peak heap:" and "Proving time:", stderr has getrusage from `time`
-        $TIME_CMD "$cli" prove "$ELF" -o "$OUTPUT" --time > "$stdout_output" 2> "$time_output"
+        $TIME_CMD "$cli" "$prove_command" "$ELF" -o "$OUTPUT" --time > "$stdout_output" 2> "$time_output"
         EXIT_CODE=$?
 
         END=$(date +%s%N 2>/dev/null || python3 -c 'import time; print(int(time.time()*1e9))')
@@ -124,7 +127,7 @@ bench_one() {
         echo "$RSS_KB" >> "$TMP_DIR/${label}_rss.txt"
 
         # Peak heap from jemalloc (deterministic)
-        PEAK_HEAP_MB=$(grep -o 'Peak heap: [0-9]*' "$stdout_output" | awk '{print $3}')
+        PEAK_HEAP_MB=$(awk '/^Peak heap: / {print $3}' "$stdout_output")
         if [ -n "$PEAK_HEAP_MB" ]; then
             echo "$PEAK_HEAP_MB" >> "$TMP_DIR/${label}_heap.txt"
         fi

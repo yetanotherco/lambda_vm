@@ -19,8 +19,8 @@
 //!   rows `2i` and `2i+1`). Used by BOTH the main/aux trace LDE and the
 //!   composition-polynomial parts: a FRI query opens a value and its symmetric
 //!   counterpart — exactly this pair — so one Merkle path authenticates both.
-//! - `rows_per_leaf == 1`: one row per leaf. No longer used by the prover; kept
-//!   only so the GPU parity tests can compare against the per-row code path.
+//! - `rows_per_leaf == 1`: one row per leaf. Not used by the prover; kept only
+//!   so the GPU parity tests can compare against the per-row code path.
 //!
 //! The field-element serialization (`write_bytes_be`) + `hash_bytes` path is kept
 //! exactly as before.
@@ -33,7 +33,16 @@ use math::traits::{AsBytes, ByteConversion};
 #[cfg(feature = "parallel")]
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 
-use crate::config::{BatchedMerkleTree, BatchedMerkleTreeBackend, Commitment};
+use crypto::merkle_tree::merkle::MerkleTree;
+use crypto::merkle_tree::traits::IsStreamingLeafBackend;
+
+use crate::config::{
+    BatchedMerkleTree, BatchedMerkleTreeBackend, Commitment, KeccakStarkHash, StarkHash,
+};
+
+/// Explicit Keccak leaf backend for CUDA parity tests. Using the default hash
+/// alias could make a default change look like a device kernel mismatch.
+type KeccakBatched<E> = <KeccakStarkHash as StarkHash>::Batched<E>;
 
 /// Number of consecutive (bit-reversed) rows packed into one Merkle leaf for the
 /// trace AND composition-polynomial commitments: the row-pair leaf the FRI
@@ -49,12 +58,13 @@ pub const ROWS_PER_LEAF: usize = 2;
 /// exact leaf byte layout. This is the single code path behind both the per-row
 /// ([`keccak_leaves_bit_reversed`]) and per-row-pair
 /// ([`keccak_leaves_row_pair_bit_reversed`]) commitments.
-pub fn keccak_leaves_bit_reversed_grouped<E>(
+pub fn leaves_bit_reversed_grouped<E, B>(
     columns: &[Vec<FieldElement<E>>],
     rows_per_leaf: usize,
 ) -> Vec<Commitment>
 where
     E: IsField,
+    B: IsStreamingLeafBackend<E, Node = Commitment>,
     FieldElement<E>: AsBytes + Sync + Send + ByteConversion,
 {
     if columns.is_empty() || columns[0].is_empty() {
@@ -87,7 +97,7 @@ where
                 offset += byte_len;
             }
         }
-        BatchedMerkleTreeBackend::<E>::hash_bytes(buf)
+        <B as IsStreamingLeafBackend<E>>::hash_bytes(buf)
     };
 
     // Per-thread buffer reuse (map_init) avoids millions of small allocations.
@@ -106,18 +116,30 @@ where
     result
 }
 
-/// Per-row Keccak-256 leaf hashes (one leaf per bit-reversed row). Thin wrapper
-/// over [`keccak_leaves_bit_reversed_grouped`] with `rows_per_leaf = 1`.
+/// [`leaves_bit_reversed_grouped`] at the keccak backend — the leaf hash the
+/// CUDA keccak kernels and their parity tests mirror.
 ///
-/// The prover no longer commits per-row (trace and composition both use the
-/// row-pair layout, `ROWS_PER_LEAF`); this stays a named public function only so
-/// the GPU parity tests in dependent crates can compare the per-row code path.
-pub fn keccak_leaves_bit_reversed<E>(columns: &[Vec<FieldElement<E>>]) -> Vec<Commitment>
+/// ⚠ This is not the *default* leaf hash; it is the keccak one, which is what
+/// the keccak kernels compute and therefore what their parity tests need. For
+/// the production leaf hash of the current configuration, use [`commit_bit_reversed`] or the alias directly.
+pub fn keccak_leaves_bit_reversed_grouped<E>(
+    columns: &[Vec<FieldElement<E>>],
+    rows_per_leaf: usize,
+) -> Vec<Commitment>
 where
-    E: IsField,
+    E: IsField + 'static,
     FieldElement<E>: AsBytes + Sync + Send + ByteConversion,
 {
-    keccak_leaves_bit_reversed_grouped(columns, 1)
+    leaves_bit_reversed_grouped::<E, KeccakBatched<E>>(columns, rows_per_leaf)
+}
+
+/// Keccak leaf per bit-reversed row, used to check the device's per-row layout.
+pub fn keccak_leaves_bit_reversed<E>(columns: &[Vec<FieldElement<E>>]) -> Vec<Commitment>
+where
+    E: IsField + 'static,
+    FieldElement<E>: AsBytes + Sync + Send + ByteConversion,
+{
+    leaves_bit_reversed_grouped::<E, KeccakBatched<E>>(columns, 1)
 }
 
 /// Per-row-pair Keccak-256 leaf hashes (leaf `i` hashes bit-reversed rows `2i`,
@@ -125,10 +147,10 @@ where
 /// over [`keccak_leaves_bit_reversed_grouped`] with `rows_per_leaf = 2`.
 pub fn keccak_leaves_row_pair_bit_reversed<E>(parts: &[Vec<FieldElement<E>>]) -> Vec<Commitment>
 where
-    E: IsField,
+    E: IsField + 'static,
     FieldElement<E>: AsBytes + Sync + Send + ByteConversion,
 {
-    keccak_leaves_bit_reversed_grouped(parts, 2)
+    leaves_bit_reversed_grouped::<E, KeccakBatched<E>>(parts, 2)
 }
 
 /// Builds the Merkle tree committing to `columns`' bit-reversed, column-major LDE
@@ -145,11 +167,29 @@ where
     E: IsField,
     FieldElement<E>: AsBytes + Sync + Send + ByteConversion,
 {
+    commit_bit_reversed_with::<E, BatchedMerkleTreeBackend<E>>(columns, rows_per_leaf)
+}
+
+/// [`commit_bit_reversed`] under an explicit leaf backend.
+///
+/// The backend is a parameter rather than the fixed alias because the prover is
+/// generic over its commitment configuration; `commit_bit_reversed` is this
+/// function at the keccak backend, and is what every caller that commits a
+/// fixed production table still uses.
+pub fn commit_bit_reversed_with<E, B>(
+    columns: &[Vec<FieldElement<E>>],
+    rows_per_leaf: usize,
+) -> Option<(MerkleTree<B>, Commitment)>
+where
+    E: IsField,
+    B: IsStreamingLeafBackend<E, Node = Commitment>,
+    FieldElement<E>: AsBytes + Sync + Send + ByteConversion,
+{
     if columns.is_empty() || columns[0].is_empty() {
         return None;
     }
-    let hashed_leaves = keccak_leaves_bit_reversed_grouped(columns, rows_per_leaf);
-    let tree = BatchedMerkleTree::<E>::build_from_hashed_leaves(hashed_leaves)?;
+    let hashed_leaves = leaves_bit_reversed_grouped::<E, B>(columns, rows_per_leaf);
+    let tree = MerkleTree::<B>::build_from_hashed_leaves(hashed_leaves)?;
     let root = tree.root;
     Some((tree, root))
 }

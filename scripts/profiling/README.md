@@ -19,7 +19,6 @@ requirements.
 
 ```bash
 sudo scripts/profiling/bench_mode.sh on   # lock SM clocks, persistence, governor
-make test-cuda-integration                # sanity: every GPU counter fires
 ```
 
 `bench_mode.sh off` restores defaults. Numbers taken with floating clocks are
@@ -35,7 +34,7 @@ tooling/ethrex-fixtures/target/release/ethrex-fixtures 5 executor/tests/ethrex_5
 ```
 
 ```bash
-# 3 instrumented runs + phase table with GPU util per phase:
+# A BLAKE3 levels proof with timing logs and GPU utilization:
 scripts/profiling/run_profile.sh executor/program_artifacts/rust/ethrex.elf \
   --private-input executor/tests/ethrex_5_transfers.bin
 
@@ -44,10 +43,6 @@ scripts/profiling/run_profile.sh --nsys \
   executor/program_artifacts/rust/ethrex.elf \
   --private-input executor/tests/ethrex_5_transfers.bin
 
-# big continuation run, nsys capture limited to one `epoch_prove` span (one epoch):
-LAMBDA_VM_NSYS_CAPTURE_SPAN=epoch_prove scripts/profiling/run_profile.sh --nsys --continuations \
-  executor/program_artifacts/rust/ethrex.elf \
-  --private-input executor/tests/ethrex_10_transfers.bin
 ```
 
 Each invocation produces a self-contained bundle under
@@ -56,9 +51,8 @@ Each invocation produces a self-contained bundle under
 | file | what |
 |---|---|
 | `env.json` | driver, clocks, sha, env — the context that makes numbers comparable |
-| `phase_table.md` | warm-run phase tree: median ms, % of total, jitter, GPU util per phase |
-| `phase_table_cold.md` | run 1 alone (module load, twiddle build, mempool growth) |
-| `trace_perfetto.json` | span tree for ui.perfetto.dev |
+| `run<N>.log` | proof results, level timings and diagnostic output |
+| `util_run<N>.csv` | GPU utilization and VRAM samples |
 | `nsys_report.nsys-rep` | open in the Nsight Systems GUI (scp to a laptop) |
 | `nsys_stats.txt` | stock nsys summaries (kernels, memcpy, API, NVTX) |
 | `phase_busy.md` | **the ranking input**: per-phase GPU busy %, memcpy, top kernels |
@@ -68,17 +62,6 @@ pipeline/overlap/syncs, don't touch its kernels. A phase with high busy% is
 kernel-bound — take its top kernels to Nsight Compute.
 
 ## What each column means
-
-`phase_table.md` (from the instruments spans + the NVML sampler):
-
-| column | meaning |
-|---|---|
-| `median` | wall-clock of the span, median across warm runs; repeated spans (per-epoch, per-table) are **summed within a run** first (`n/run` = instances) |
-| `% of total` | share of the root span (`prove_total` / `prove_continuation_total`) |
-| `cv%` | run-to-run spread (stdev/mean) — the noise floor an optimization claim must beat |
-| `gpu% / mem%` | average `nvidia-smi` utilization **sampled at 10 Hz inside the span's wall window**. Coarse: SM-occupancy-ish, includes other phases' async kernels landing in the window |
-| `vram MiB` | max VRAM sampled inside the window |
-| instances tables | per-instance wall, `gap→next` (host time between consecutive instances), gpu% inside the span vs inside the gap |
 
 `phase_busy.md` (from the nsys sqlite export; only exists with `--nsys`):
 
@@ -98,8 +81,8 @@ the phase that enqueued them even if they execute later.
 
 | script | what it does / flags |
 |---|---|
-| `run_profile.sh [opts] <elf> [--private-input <bin>]` | the bundle. `--runs N` (default 3; run 1 kept separately as cold), `--nsys`, `--gpu-metrics` (needs the counters permission), `--continuations`, `--out DIR`, `--no-build`. Env: `PROFILE_FEATURES` (default `nvtx,jemalloc-stats`), `EXTRA_PROVE_ARGS` |
-| `flamegraphs.sh [opts] <elf> …` | on-CPU + off-CPU SVGs. `--offcpu-secs N` overrides the capture window, `--skip-offcpu`, `--no-build`, `--continuations` |
+| `run_profile.sh [opts] <elf> [--private-input <bin>]` | the bundle. `--runs N` (default 3; run 1 reflects a cold process), `--nsys`, `--gpu-metrics` (needs the counters permission), `--out DIR`, `--no-build`. Env: `PROFILE_FEATURES` (default `nvtx,jemalloc-stats`), `EXTRA_PROVE_ARGS` |
+| `flamegraphs.sh [opts] <elf> …` | on-CPU + off-CPU SVGs. `--offcpu-secs N` overrides the capture window, `--skip-offcpu`, `--no-build` |
 | `bench_mode.sh on [mhz] / off` | lock/unlock SM clocks (default 90% of max), persistence, governor |
 | `capture_env.sh` | env JSON to stdout — attach to anything you measure by hand |
 | `phase_table.py [--util u.csv]… tl.json…` | aggregate timelines; `--instances LABEL` adds per-instance tables for deeper repeated spans, `--min-pct X` hides noise rows |
@@ -112,57 +95,51 @@ Environment variables the tooling understands:
 
 | var | effect |
 |---|---|
-| `LAMBDA_VM_TIMELINE_JSON=<path>` | prover writes the span timeline there (needs `instruments`) |
-| `LAMBDA_VM_NSYS_CAPTURE_SPAN=<label>` | cuProfilerStart/Stop around that span → with `run_profile.sh --nsys`, capture only that window (`epoch_prove`, `rounds_2to4`, …) |
+| `LAMBDA_VM_TIMELINE_JSON=<path>` | records a span timeline in tools that emit instruments JSON |
+| `LAMBDA_VM_NSYS_CAPTURE_SPAN=<label>` | cuProfilerStart/Stop around that span → with `run_profile.sh --nsys`, capture only that window (`rounds_2to4`, …) |
 | `LAMBDA_VM_NVTX_LIB=<path>` | where to dlopen `libnvToolsExt.so.1` from |
 | `LAMBDA_VM_NVCC_LINEINFO=1` | build cubins with SASS→source mapping for ncu |
 
-Useful prover knobs for A/B experiments (pre-existing, see plan §11):
-`LAMBDA_VM_DISABLE_GPU_COMPOSITION`, `LAMBDA_VM_NO_GPU_LOGUP`,
-`LAMBDA_VM_DISABLE_DEVICE_ONLY`, `LAMBDA_VM_GPU_LDE_THRESHOLD`,
-`LAMBDA_VM_GPU_BARY_THRESHOLD`, `LAMBDA_VM_VRAM_BUDGET_MB`,
-`TABLE_PARALLELISM`.
+Useful prover knob for A/B experiments: `LAMBDA_VM_VRAM_BUDGET_MB`.
+
+### Diagnostics build
+
+The words below force a host path, cross-check the card against the host, or
+perturb a run to measure something. A release build never reads them. Build with
+the `diagnostics` feature to use them, for example
+`cargo build --release -p cli --features cuda,diagnostics` (`test-faults`
+implies it). `make check-production-binaries` refuses a shipped binary with it.
+Each word is on when set to anything but empty or `0`, unless it takes a value.
 
 | var | effect |
 |---|---|
-| `LAMBDA_VM_NO_GPU_GRIND=1` | force the round-4 proof-of-work nonce search onto the CPU (presence-based, like `LAMBDA_VM_NO_GPU_LOGUP`). The production escape hatch if the device search ever misbehaves; also the way to A/B the grind on its own. Below grinding factor 12 the GPU path declines regardless, so wrap and recursion proves (factor 1) never use it |
+| `LAMBDA_VM_NO_GPU_SUMCHECK` | sumcheck rounds on the host |
+| `LAMBDA_VM_NO_GPU_WHIR_FOLD` | WHIR folds on the host |
+| `LAMBDA_VM_NO_GPU_MLE_EVAL` | multilinear evaluations on the host |
+| `LAMBDA_VM_NO_GPU_GKR` | GKR trees on the host |
+| `LAMBDA_VM_NO_GPU_COLUMNS` | no column store on the card |
+| `LAMBDA_VM_NO_GPU_FACTORS` | a table's factors built on the host instead of on the card from its base columns |
+| `LAMBDA_VM_NO_GPU_WHIR_COMMIT` | WHIR commit trees on the host |
+| `LAMBDA_VM_NO_GPU_OPEN` | openings of host-built factors on the host |
+| `LAMBDA_VM_NO_GPU_GRIND` | the proof-of-work nonce search on the CPU (times the grind on its own) |
+| `LAMBDA_VM_TOP_PATHS_HOST` | kept-top paths of codewords on the card re-hashed on the host (the fallback; the block prints a WARN line with its seconds) |
+| `LAMBDA_VM_GPU_XCHECK` | after each table, re-run the composition consistency check; on a mismatch recompute each device stage on the host, name the one that diverged, and abort |
+| `LAMBDA_VM_ARGUE_XCHECK` | every value the card computes for the argue recomputed on the host and compared |
+| `LAMBDA_VM_ARGUE_FUSED_XCHECK` | the fused argue rounds checked against the unfused ones |
+| `LAMBDA_VM_ARGUE_GKR_GRUEN_XCHECK` | each Gruen GKR round checked against the plain program |
+| `LAMBDA_VM_EXEC_PAD_PROBE=<executor bytes>,<walker bytes>[,w\|r]` | the executor and each walker write (or read, `r`) that many dead bytes a cycle, to price a byte a cycle on each thread; the tables are the same |
+| `W3_PROBE_FIRST_GROUPS=g,g,…` | phase B takes these groups first; every order proves the same bytes |
 
-Residency and diagnostic knobs:
+### Reports (`LAMBDA_VM_TRACE`)
 
-| var | effect |
-|---|---|
-| `LAMBDA_VM_GPU_DEVICE_ONLY_THRESHOLD=<lde_size>` | minimum LDE size for the device-only envelope (default 2^19), independent of `LAMBDA_VM_GPU_LDE_THRESHOLD`. Raise it to shed device-only tables without giving up GPU commits — a finer instrument than `LAMBDA_VM_DISABLE_DEVICE_ONLY=1` |
-| `LAMBDA_VM_TRACE_PREUPLOAD_MB=<mb>` | budget for pre-uploading the epoch's biggest main traces from the builder thread, so R1 commits D2D-copy instead of paying their H2D. Default 0 (off); capped at a quarter of the device VRAM budget. Wall-neutral on a 5090 and it competes with the prove peak on small cards, so it is for PCIe-bound setups |
-| `LAMBDA_VM_GPU_FORCE_DOWNGRADE=1` | test hook: decline the device R2 path unconditionally, so every device-only table exercises the host recovery. Used by the `gpu_force_downgrade` test |
-| `LAMBDA_VM_GPU_XCHECK=1` | after each table, re-run the verifier's composition consistency check in-process; on a mismatch, recompute each device stage on host, report which one diverged, and abort. For localizing silent device-side corruption |
+Any build prints these when `LAMBDA_VM_TRACE=<comma list>` names them; none
+moves a proof byte: `argue-rounds`, `card`, `head`, `memlog`, `open` (synchronizes
+the card), `placement`, `prefix-check`, `schedstat`, `split`, `uploads`, `walk`.
+The list with one line each is in `crypto/math/src/trace.rs`.
 
-## Continuations: per-epoch data for parallelization
+## Proof profiles
 
-`prove_continuation` is instrumented independently of the monolithic path
-(`prover/src/continuation.rs`): a `prove_continuation_total` root, per-epoch
-`epoch_execute` / `epoch_collect` / `epoch_trace_build` / `epoch_prove` spans,
-a `prove_global` span, and dynamic `epoch_collect[i=N]` /
-`epoch_trace_build[i=N]` / `epoch_prove[i=N]` NVTX ranges per epoch and
-pipeline stage — and it writes `LAMBDA_VM_TIMELINE_JSON` at the end (before
-this instrumentation, continuation runs produced no timeline at all).
-
-With `run_profile.sh --continuations` the reports gain the epoch-level view
-that drives parallelization decisions:
-
-- `phase_table.md` — per-epoch instances table: wall per epoch (uniformity —
-  can epochs be scheduled symmetrically?), gap→next, and **GPU util inside the
-  span vs inside the gap**. `epoch_execute`/`epoch_trace_build` rows with ~0
-  GPU% while `epoch_prove` is high = the fraction of wall recoverable by
-  overlapping epoch N+1's CPU work with epoch N's GPU proving.
-- `phase_busy.md` — "Epochs (continuations)" section from the
-  `epoch_{prove,trace_build,collect}[i=N]` ranges, grouped per stage:
-  per-instance GPU busy%, gaps to the next instance of the same stage and GPU
-  work inside them (a gap ≈0 on `epoch_prove` = the pipeline keeps the prover
-  fed; a growing one = collect/build stopped hiding behind the proves).
-- In the Nsight GUI, epochs appear as named `epoch_prove[i=N]` (and
-  `epoch_trace_build[i=N]` / `epoch_collect[i=N]`) ranges, so cross-epoch
-  overlap (or the lack of it) is visible at a glance; combine with
-  `LAMBDA_VM_NSYS_CAPTURE_SPAN=epoch_prove` to capture a single epoch's prove.
+The run log contains BLAKE3 levels timings. Use `--nsys` to capture GPU activity.
 
 ## The `nvtx` cargo feature
 
@@ -171,8 +148,7 @@ that drives parallelization decisions:
 
 1. every `instruments` span (prover phases) becomes an NVTX range, so Nsight
    timelines carry the same names as the phase table;
-2. the finer `gpu_span!`/dynamic ranges some call sites emit (e.g.
-   `epoch_prove[i=3]`) appear nested inside those phase ranges;
+2. finer `gpu_span!` ranges appear nested inside those phase ranges;
 3. `LAMBDA_VM_NSYS_CAPTURE_SPAN=<label>` brackets that span with
    cuProfilerStart/Stop, gating `nsys --capture-range=cudaProfilerApi` (used
    automatically by `run_profile.sh --nsys` when the env var is set).
@@ -222,22 +198,20 @@ graph names the stack. For an interactive view, `samply record
 - **No NVTX ranges in the nsys report** (`nsys_phase_busy.py` warns): the
   binary didn't find `libnvToolsExt.so.1`. Check `LAMBDA_VM_NVTX_LIB` /
   `~/nvtx/` — a missing library no-ops silently by design.
-- **Numbers look great but the GPU path silently fell back to CPU**: every
-  dataset must be gated on `make test-cuda-integration` (it asserts every
-  `gpu_*_calls()` counter fired). A cubin/arch mismatch falls back without
-  erroring.
+- **GPU fallback**: use `make test-prover-identities-cuda` to check host and
+  card proof parity.
 - **Empty `offcpu.folded`**: rerun with `--offcpu-secs <prove seconds + 10>`;
   the bcc tool needs `linux-headers` for the running kernel.
 - **`Proving time` jitter above ~1%**: clocks aren't locked (`bench_mode.sh
   on`) or something else is running on the box; check
   `nvidia-smi -q -d PERFORMANCE` for throttle reasons.
-- **Spans from concurrent threads** (e.g. the epoch-pipeline branch): the
+- **Spans from concurrent threads**: the
   tree in `phase_table.md` mis-nests spans recorded on different threads
   (order-based reconstruction, no tid in `SpanRecord`). The per-instance
   tables and everything nsys-side stay correct — use those.
 
 ## Not yet built (next steps on the box)
 
-- kernel microbenchmark harness with CUDA events (plan §10) — needs GPU
+- kernel microbenchmark harness with CUDA events — needs GPU
   iteration to be worth writing;
-- nightly regression cron (plan §2.5) — depends on the microbench.
+- nightly regression cron — depends on the microbench.

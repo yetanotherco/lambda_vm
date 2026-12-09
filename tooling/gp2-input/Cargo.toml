@@ -1,0 +1,34 @@
+# GP2's trie crate uses `if let` guards (rustc 1.95); built, like the guest, with the
+# Makefile's guest nightly and the feature on for that crate alone.
+cargo-features = ["profile-rustflags"]
+
+[package]
+name = "gp2-input"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Its own workspace, like ethrex-block-converter: the ethrex host tree and GP2's
+# host test oracles stay out of every other lockfile.
+[workspace]
+
+[profile.release.package.trie]
+rustflags = ["-Z", "crate-attr=feature(if_let_guard)"]
+
+[dependencies]
+lambda-vm-ethrex-crypto = { path = "../../crypto/ethrex-crypto", features = ["pairing-witness-host"] }
+# The cache's types, at the same rev as ethrex-block-converter, which reads the same file.
+ethrex-common = { git = "https://github.com/lambdaclass/ethrex.git", rev = "797df5540c7d35cafd69b6971a74b2a49c67d1dd", package = "ethrex-common", default-features = false }
+# Native execution of the block, for the execution requests the cache only hashes, and the
+# chain rules it runs under (as ethrex-block-converter does).
+ethrex-config = { git = "https://github.com/lambdaclass/ethrex.git", rev = "797df5540c7d35cafd69b6971a74b2a49c67d1dd", package = "ethrex-config", default-features = false }
+# `blst`: the native run executes BLS12-381 precompile calls (EIP-2537); without it they fail.
+ethrex-crypto = { git = "https://github.com/lambdaclass/ethrex.git", rev = "797df5540c7d35cafd69b6971a74b2a49c67d1dd", package = "ethrex-crypto", default-features = false, features = ["blst"] }
+ethrex-vm = { git = "https://github.com/lambdaclass/ethrex.git", rev = "797df5540c7d35cafd69b6971a74b2a49c67d1dd", package = "ethrex-vm" }
+# guest-program-v2 at the guest's revision (executor/programs/rust/ethrex_gp2): the
+# SSZ encoder, and the validator with host crypto for the native check.
+gp2-crypto = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f1881d6db3a5b4412e7dd2339243ca21634b5f37", package = "crypto", features = ["host"] }
+gp2-ssz = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f1881d6db3a5b4412e7dd2339243ca21634b5f37", package = "ssz" }
+gp2-stateless = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f1881d6db3a5b4412e7dd2339243ca21634b5f37", package = "stateless" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

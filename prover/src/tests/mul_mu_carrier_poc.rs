@@ -23,8 +23,6 @@
 
 use std::collections::HashMap;
 
-use crypto::fiat_shamir::default_transcript::DefaultTranscript;
-use math::field::element::FieldElement;
 use stark::constraints::builder::EmptyConstraints;
 use stark::lookup::{
     AirWithBuses, AuxiliaryTraceBuildData, BusInteraction, BusValue, Multiplicity,
@@ -32,12 +30,11 @@ use stark::lookup::{
 };
 use stark::proof::options::ProofOptions;
 use stark::trace::TraceTable;
-use stark::traits::AIR;
-use stark::verifier::{IsStarkVerifier, Verifier};
 
 use crate::tables::mul::{MulOperation, bus_interactions, cols, generate_mul_trace};
 use crate::tables::types::{BusId, FE, GoldilocksExtension, GoldilocksField};
-use crate::test_utils::{create_mul_air, multi_prove_ram};
+use crate::test_utils::create_mul_air;
+use crate::tests::ml_harness::{MlTable, verifies};
 
 type F = GoldilocksField;
 type E = GoldilocksExtension;
@@ -202,12 +199,12 @@ fn prove_and_verify(rows: &[Vec<FE>], extra_half: Option<u64>) -> bool {
     for (r, row) in rows.iter().enumerate() {
         mul_data[r * cols::NUM_COLUMNS..(r + 1) * cols::NUM_COLUMNS].copy_from_slice(row);
     }
-    let mut mul_trace = TraceTable::new_main(mul_data, cols::NUM_COLUMNS, 1);
-    let mut cpu_trace = mock_trace(&cpu, 7);
-    let mut range_trace = mock_trace(&range, 1);
-    let mut range20_trace = mock_trace(&range20, 1);
-    let mut arebytes_trace = mock_trace(&arebytes, 2);
-    let mut carrier_trace = mock_trace(&carrier, 1);
+    let mul_trace = TraceTable::new_main(mul_data, cols::NUM_COLUMNS, 1);
+    let cpu_trace = mock_trace(&cpu, 7);
+    let range_trace = mock_trace(&range, 1);
+    let range20_trace = mock_trace(&range20, 1);
+    let arebytes_trace = mock_trace(&arebytes, 2);
+    let carrier_trace = mock_trace(&carrier, 1);
 
     let mul_air = create_mul_air(&opts);
     let cpu_air = mock(&opts, BusId::Alu, 7, true);
@@ -215,38 +212,17 @@ fn prove_and_verify(rows: &[Vec<FE>], extra_half: Option<u64>) -> bool {
     let range20_air = mock(&opts, BusId::IsB20, 1, false);
     let arebytes_air = mock(&opts, BusId::AreBytes, 2, false);
     let carrier_air = mock(&opts, BusId::IsHalfword, 1, true);
-
-    let pairs: Vec<(
-        &dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>,
-        _,
-        _,
-    )> = vec![
-        (&cpu_air, &mut cpu_trace, &()),
-        (&mul_air, &mut mul_trace, &()),
-        (&range_air, &mut range_trace, &()),
-        (&range20_air, &mut range20_trace, &()),
-        (&arebytes_air, &mut arebytes_trace, &()),
-        (&carrier_air, &mut carrier_trace, &()),
-    ];
-    let proof = multi_prove_ram(pairs, &mut DefaultTranscript::<E>::new(&[])).unwrap();
-    let airs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> = vec![
-        &cpu_air,
-        &mul_air,
-        &range_air,
-        &range20_air,
-        &arebytes_air,
-        &carrier_air,
-    ];
-    Verifier::multi_verify(
-        &airs,
-        &proof,
-        &mut DefaultTranscript::<E>::new(&[]),
-        &FieldElement::zero(),
-    )
+    verifies(&[
+        MlTable::new(&cpu_air, &cpu_trace),
+        MlTable::new(&mul_air, &mul_trace),
+        MlTable::new(&range_air, &range_trace),
+        MlTable::new(&range20_air, &range20_trace),
+        MlTable::new(&arebytes_air, &arebytes_trace),
+        MlTable::new(&carrier_air, &carrier_trace),
+    ])
 }
 
 /// Positive control: honest `3 * 5 = 15` answering the CPU verifies.
-#[test]
 fn control_honest_mul_verifies() {
     let honest = generate_mul_trace(&[(MulOperation::new(3, false, 5, false), false)]);
     let row = honest.main_table.get_row(0).to_vec();
@@ -257,7 +233,6 @@ fn control_honest_mul_verifies() {
 /// `+1` at `ARE_BYTES[1, p−1]` (out of byte range, no receiver), which is why an
 /// IS_HALFWORD carrier cannot cancel it. The IS_HALFWORD bus carries no
 /// out-of-range residue from the bound.
-#[test]
 fn forgery_bound_residue_is_on_are_bytes() {
     let half: u64 = BusId::IsHalfword.into();
     let byte: u64 = BusId::AreBytes.into();
@@ -277,7 +252,6 @@ fn forgery_bound_residue_is_on_are_bytes() {
 }
 
 /// Known attack, no carrier: rejected (matches `multiplicity_forgery_poc`).
-#[test]
 fn forgery_without_carrier_is_rejected() {
     assert!(!prove_and_verify(&forged_mul_rows(), None));
 }
@@ -287,10 +261,21 @@ fn forgery_without_carrier_is_rejected() {
 /// can no longer cancel the twin's `μ_hi = −1` bound send (it lands on
 /// ARE_BYTES[1, p−1], out of byte range, with no receiver). The forgery is
 /// rejected even WITH the carrier.
-#[test]
 fn is_halfword_carrier_no_longer_defeats_byte_bound() {
     assert!(
         !prove_and_verify(&forged_mul_rows(), Some(minus_one())),
         "ARE_BYTES bound must resist an IS_HALFWORD carrier"
+    );
+}
+
+/// Each control above is accepted and each forgery refused, one case per
+/// test function; a failure names every case that failed.
+#[test]
+fn mul_mu_carrier_poc_cases_hold() {
+    crate::tables::run_cases!(
+        control_honest_mul_verifies,
+        forgery_bound_residue_is_on_are_bytes,
+        forgery_without_carrier_is_rejected,
+        is_halfword_carrier_no_longer_defeats_byte_bound,
     );
 }

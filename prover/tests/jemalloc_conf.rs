@@ -1,8 +1,8 @@
 //! jemalloc's purge policy is compiled into the binary — checked by reading it
 //! back out of the allocator serving this process.
 //!
-//! `bin/cli/src/main.rs` and `calibration.rs` each export
-//! `_rjem_malloc_conf = "dirty_decay_ms:-1,muzzy_decay_ms:-1"` beside their
+//! `bin/cli/src/main.rs` exports
+//! `_rjem_malloc_conf = "dirty_decay_ms:-1,muzzy_decay_ms:-1"` beside its
 //! `#[global_allocator]`, so the never-purge policy travels in the binary
 //! rather than in a launcher's environment. Nothing about that export is
 //! checked by the compiler: a misspelled symbol, a wrong value type, or a
@@ -10,28 +10,24 @@
 //! compiles, links, runs — and quietly purges.
 //!
 //! This is its own test binary because the check needs a jemalloc process of
-//! its own: the prover's lib tests run under the platform allocator, where a
-//! `mallctl` read would say nothing, and `calibration.rs` is behind
-//! `disk-spill` and pays for a full proof. What it pins is the export pattern —
-//! symbol, type, initializer, edition spelling — in the copy below, which is
-//! byte-identical to the two production sites but not mechanically tied to
-//! them: delete either of those and this still passes. It is a self-test of the
-//! pattern, not a regression guard on the two sites that ship it. That the
-//! shipped `cli` binary carries the symbol is a link-time property, read with
-//! `nm` rather than asserted here.
+//! its own, with nothing else in it. What it pins is the export pattern —
+//! symbol, type, initializer, edition spelling — over the value every site
+//! exports (`lambda_vm_prover::alloc_purge::NEVER_PURGE_CONF`): the copy of the pattern
+//! below is not mechanically tied to the sites that ship it, so it is a
+//! self-test of the pattern, not a regression guard on them. Those are read
+//! back by their own tests: the CLI's `the_binary_runs_its_never_purge_posture`
+//! and the prover lib's `the_lib_tests_run_the_clis_allocator_options`.
 
 use tikv_jemalloc_ctl::raw;
 
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-/// The same string the two production sites export, character for character.
-const NEVER_PURGE: &[u8] = b"dirty_decay_ms:-1,muzzy_decay_ms:-1\0";
-
 #[allow(non_upper_case_globals)]
 #[unsafe(export_name = "_rjem_malloc_conf")]
-pub static malloc_conf: Option<&'static core::ffi::c_char> =
-    Some(unsafe { &*(NEVER_PURGE.as_ptr() as *const core::ffi::c_char) });
+pub static malloc_conf: Option<&'static core::ffi::c_char> = Some(unsafe {
+    &*(lambda_vm_prover::alloc_purge::NEVER_PURGE_CONF.as_ptr() as *const core::ffi::c_char)
+});
 
 /// jemalloc's default `opt.dirty_decay_ms`, quoted in the failure message so a
 /// red test says which value it found and where that value comes from.
@@ -78,4 +74,32 @@ fn jemalloc_never_purge_is_compiled_in() {
          missing, misspelled, or was not read, and a binary built this way \
          unmaps muzzy pages immediately"
     );
+}
+
+/// On Linux the compiled conf also asks for transparent huge pages:
+/// `opt.thp` and `opt.metadata_thp` read back `always`. A misspelled word is
+/// ignored by jemalloc with a warning, and leaves the default (`default` /
+/// `disabled`) here.
+#[cfg(target_os = "linux")]
+#[test]
+fn jemalloc_transparent_huge_pages_are_compiled_in() {
+    for var in ["_RJEM_MALLOC_CONF", "MALLOC_CONF"] {
+        assert!(
+            std::env::var_os(var).is_none(),
+            "{var} is set in this process's environment; unset it and re-run"
+        );
+    }
+    let read = |name: &[u8]| -> String {
+        // SAFETY: the name is NUL-terminated and the option is a `const char *`
+        // jemalloc keeps for the process's life.
+        let ptr: *const std::ffi::c_char =
+            unsafe { raw::read(name) }.expect("the option is readable");
+        assert!(!ptr.is_null(), "the option is set");
+        // SAFETY: a non-null option string is NUL-terminated.
+        unsafe { std::ffi::CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    assert_eq!(read(b"opt.thp\0"), "always", "opt.thp");
+    assert_eq!(read(b"opt.metadata_thp\0"), "always", "opt.metadata_thp");
 }

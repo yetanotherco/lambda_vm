@@ -1,16 +1,8 @@
-use crate::domain::{Domain, DomainConstants};
 use crate::table::Table;
 use math::field::traits::{IsField, IsSubFieldOf};
 use math::field::{element::FieldElement, traits::IsFFTField};
-use math::polynomial::barycentric_inv_denoms;
-#[cfg(feature = "disk-spill")]
-use math::spill_safe::SpillSafe;
 #[cfg(feature = "parallel")]
-use rayon::prelude::{
-    IndexedParallelIterator, IntoParallelIterator, ParallelIterator, ParallelSliceMut,
-};
-#[cfg(feature = "cuda")]
-use std::sync::{Arc, OnceLock};
+use rayon::prelude::{IndexedParallelIterator, ParallelIterator, ParallelSliceMut};
 
 /// A two-dimensional representation of an execution trace of the STARK
 /// protocol.
@@ -30,133 +22,17 @@ where
     pub num_main_columns: usize,
     pub num_aux_columns: usize,
     pub step_size: usize,
-    /// LogUp aux columns built resident on device (pre-LDE), threaded from the
-    /// R1 aux build to the R1 aux commit so they feed the aux LDE without a host
-    /// round-trip. None on the CPU / download path.
-    #[cfg(feature = "cuda")]
-    pub(crate) aux_resident: Option<math_cuda::logup::ResidentAux>,
-    /// Whether the GPU-resident aux build is allowed (false under disk-spill,
-    /// which needs the aux columns in the host trace to spill them).
-    #[cfg(feature = "cuda")]
-    pub(crate) resident_aux_ok: bool,
-    /// Trace-domain main columns kept resident on device from the R1 main LDE
-    /// (column-major `[col*rows + row]`), so the R1 LogUp aux fingerprint kernel
-    /// reads them in place instead of re-uploading ~3 GB. None when the GPU main
-    /// LDE did not run for this table.
-    #[cfg(feature = "cuda")]
-    pub(crate) main_trace_dev: Option<ResidentMainTrace>,
-    /// Row-major main trace pre-uploaded to device off the prove critical path
-    /// (by the epoch pipeline's builder thread, which finishes ~1s before the
-    /// prover consumes the epoch). The R1 main commit D2D-copies from it
-    /// instead of paying the H2D inside its chain.
-    #[cfg(feature = "cuda")]
-    pub(crate) main_rowmajor_dev: Option<PreUploadedMainTrace>,
+    /// The main trace packed at the bytes its columns need
+    /// ([`Self::pack_main_narrow`]), column by column: `main_table` then holds
+    /// no data, only its width and height. Only the WHIR block prover packs a
+    /// trace, and it takes the packed columns as they are.
+    pub(crate) narrow_main: Option<multilinear::narrow::NarrowColumns>,
+    /// The main trace held as the records its rows come from
+    /// ([`Self::from_records_main`]): `main_table` then holds no data, only
+    /// its width and height. Only the WHIR block prover takes such a trace;
+    /// the card fills its columns from the records.
+    pub(crate) records_main: Option<multilinear::records::Records>,
 }
-
-/// Device-resident row-major main trace, pre-uploaded ahead of the prove.
-/// Opaque in `Debug` like [`ResidentMainTrace`], and fully excluded from
-/// logical trace equality: this is a cache of data the host trace still owns,
-/// so two traces that differ only here are equal. (`ResidentMainTrace` still
-/// compares its row count, because it can be the sole owner of the data.)
-#[cfg(feature = "cuda")]
-#[derive(Clone)]
-pub(crate) struct PreUploadedMainTrace {
-    pub(crate) buf: std::sync::Arc<math_cuda::CudaSlice<u64>>,
-}
-
-#[cfg(feature = "cuda")]
-impl core::fmt::Debug for PreUploadedMainTrace {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("PreUploadedMainTrace")
-            .finish_non_exhaustive()
-    }
-}
-
-#[cfg(feature = "cuda")]
-impl PartialEq for PreUploadedMainTrace {
-    fn eq(&self, _other: &Self) -> bool {
-        true
-    }
-}
-
-#[cfg(feature = "cuda")]
-impl Eq for PreUploadedMainTrace {}
-
-// Separate impl: the `TypeId` tower check needs `'static`, which the main
-// `TraceTable` impl does not require of its parameters.
-#[cfg(feature = "cuda")]
-impl<F, E> TraceTable<F, E>
-where
-    E: IsField + 'static,
-    F: IsSubFieldOf<E> + IsFFTField + 'static,
-{
-    /// Pre-upload the row-major main trace to device, off the prove critical
-    /// path (called from the epoch pipeline's builder thread). Returns the
-    /// bytes uploaded (0 = skipped: non-Goldilocks tower, empty, below the
-    /// size floor, or upload failure — the commit then does its own H2D).
-    /// The upload stream is synchronized before publishing, so any stream may
-    /// read the buffer afterwards.
-    pub fn preupload_main_to_device(&mut self, min_bytes: usize) -> usize {
-        use std::any::TypeId;
-        if self.main_rowmajor_dev.is_some() {
-            return 0;
-        }
-        if TypeId::of::<F>() != TypeId::of::<math::field::goldilocks::GoldilocksField>() {
-            return 0;
-        }
-        let (data, cols) = self.main_data_row_major();
-        let bytes = std::mem::size_of_val(data);
-        if cols == 0 || data.is_empty() || bytes < min_bytes {
-            return 0;
-        }
-        let Ok(be) = math_cuda::device::backend() else {
-            return 0;
-        };
-        let stream = be.next_stream();
-        // SAFETY: F == Goldilocks per the TypeId check; FieldElement<Gl> is
-        // #[repr(transparent)] over u64.
-        let raw: &[u64] =
-            unsafe { core::slice::from_raw_parts(data.as_ptr() as *const u64, data.len()) };
-        let Ok(buf) = stream.clone_htod(raw) else {
-            return 0;
-        };
-        if stream.synchronize().is_err() {
-            return 0;
-        }
-        self.main_rowmajor_dev = Some(PreUploadedMainTrace { buf: Arc::new(buf) });
-        bytes
-    }
-}
-
-/// Device-resident trace-domain main columns (column-major `[col*rows + row]`),
-/// retained from the R1 main LDE for the aux fingerprint kernel. GPU-only and
-/// transient; the device buffer is excluded from logical trace equality (only
-/// `rows` participates) and opaque in `Debug`, matching `ResidentAux`.
-#[cfg(feature = "cuda")]
-#[derive(Clone)]
-pub(crate) struct ResidentMainTrace {
-    pub(crate) buf: std::sync::Arc<math_cuda::CudaSlice<u64>>,
-    pub(crate) rows: usize,
-}
-
-#[cfg(feature = "cuda")]
-impl core::fmt::Debug for ResidentMainTrace {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("ResidentMainTrace")
-            .field("rows", &self.rows)
-            .finish_non_exhaustive()
-    }
-}
-
-#[cfg(feature = "cuda")]
-impl PartialEq for ResidentMainTrace {
-    fn eq(&self, other: &Self) -> bool {
-        self.rows == other.rows
-    }
-}
-
-#[cfg(feature = "cuda")]
-impl Eq for ResidentMainTrace {}
 
 impl<F, E> TraceTable<F, E>
 where
@@ -180,14 +56,8 @@ where
             num_main_columns,
             num_aux_columns,
             step_size,
-            #[cfg(feature = "cuda")]
-            aux_resident: None,
-            #[cfg(feature = "cuda")]
-            resident_aux_ok: true,
-            #[cfg(feature = "cuda")]
-            main_trace_dev: None,
-            #[cfg(feature = "cuda")]
-            main_rowmajor_dev: None,
+            narrow_main: None,
+            records_main: None,
         }
     }
 
@@ -210,14 +80,8 @@ where
             num_main_columns,
             num_aux_columns,
             step_size,
-            #[cfg(feature = "cuda")]
-            aux_resident: None,
-            #[cfg(feature = "cuda")]
-            resident_aux_ok: true,
-            #[cfg(feature = "cuda")]
-            main_trace_dev: None,
-            #[cfg(feature = "cuda")]
-            main_rowmajor_dev: None,
+            narrow_main: None,
+            records_main: None,
         }
     }
 
@@ -233,14 +97,8 @@ where
             num_main_columns,
             num_aux_columns,
             step_size,
-            #[cfg(feature = "cuda")]
-            aux_resident: None,
-            #[cfg(feature = "cuda")]
-            resident_aux_ok: true,
-            #[cfg(feature = "cuda")]
-            main_trace_dev: None,
-            #[cfg(feature = "cuda")]
-            main_rowmajor_dev: None,
+            narrow_main: None,
+            records_main: None,
         }
     }
 
@@ -248,70 +106,120 @@ where
         self.main_table.height
     }
 
-    /// Store the resident (pre-LDE) LogUp aux columns, threaded to the aux commit.
-    #[cfg(feature = "cuda")]
-    pub fn set_aux_resident(&mut self, ra: math_cuda::logup::ResidentAux) {
-        self.aux_resident = Some(ra);
+    /// Packs the main trace at the bytes its columns need
+    /// ([`multilinear::narrow::NarrowColumns::pack_row_major`]) and frees the
+    /// 64-bit copy; the raw words come back bit for bit. Only a Goldilocks
+    /// trace held whole in memory packs: `false` leaves the trace as it was.
+    pub fn pack_main_narrow(&mut self) -> bool
+    where
+        F: 'static,
+    {
+        if self.narrow_main.is_some() {
+            return true;
+        }
+        let table = &self.main_table;
+        if std::any::TypeId::of::<F>()
+            != std::any::TypeId::of::<math::field::goldilocks::GoldilocksField>()
+            || table.width == 0
+            || table.data.len() != table.width * table.height
+        {
+            return false;
+        }
+        // SAFETY: `F == GoldilocksField`, a transparent wrapper over `u64`.
+        let words = unsafe {
+            core::slice::from_raw_parts(table.data.as_ptr() as *const u64, table.data.len())
+        };
+        let Some(packed) = multilinear::narrow::NarrowColumns::pack_row_major(words, table.width)
+        else {
+            return false;
+        };
+        self.main_table.data = Vec::new();
+        self.narrow_main = Some(packed);
+        true
     }
 
-    /// Borrow the resident aux columns (read by the aux commit for the LDE).
-    #[cfg(feature = "cuda")]
-    pub fn aux_resident(&self) -> Option<&math_cuda::logup::ResidentAux> {
-        self.aux_resident.as_ref()
+    /// A trace held packed from the start: `packed`'s rows and columns, with
+    /// no 64-bit copy ever made (the prover's G-pack). `Err` gives `packed`
+    /// back where a trace cannot be held packed, as [`Self::pack_main_narrow`]
+    /// refuses it: not Goldilocks, or no columns.
+    pub fn try_from_narrow_main(
+        packed: multilinear::narrow::NarrowColumns,
+        step_size: usize,
+    ) -> Result<Self, multilinear::narrow::NarrowColumns>
+    where
+        F: 'static,
+    {
+        if std::any::TypeId::of::<F>()
+            != std::any::TypeId::of::<math::field::goldilocks::GoldilocksField>()
+            || packed.cols() == 0
+        {
+            return Err(packed);
+        }
+        let mut trace = Self::new_main(Vec::new(), packed.cols(), step_size);
+        trace.main_table.height = packed.rows();
+        trace.narrow_main = Some(packed);
+        Ok(trace)
     }
 
-    /// Whether the GPU-resident aux build is allowed (false under disk-spill).
-    #[cfg(feature = "cuda")]
-    pub fn resident_aux_ok(&self) -> bool {
-        self.resident_aux_ok
+    /// A trace held as the records its rows come from: `records`' rows and
+    /// columns, with no column of words made on the host. `Err` gives
+    /// `records` back where a trace cannot be held so: not Goldilocks, or no
+    /// columns.
+    pub fn try_from_records_main(
+        records: multilinear::records::Records,
+        step_size: usize,
+    ) -> Result<Self, multilinear::records::Records>
+    where
+        F: 'static,
+    {
+        if std::any::TypeId::of::<F>()
+            != std::any::TypeId::of::<math::field::goldilocks::GoldilocksField>()
+            || records.cols() == 0
+        {
+            return Err(records);
+        }
+        let mut trace = Self::new_main(Vec::new(), records.cols(), step_size);
+        trace.main_table.height = records.rows();
+        trace.records_main = Some(records);
+        Ok(trace)
     }
 
-    /// Disable the GPU-resident aux build (host trace needed, e.g. disk-spill).
-    #[cfg(feature = "cuda")]
-    pub fn set_resident_aux_ok(&mut self, ok: bool) {
-        self.resident_aux_ok = ok;
+    /// The records the main trace is held as, when it is.
+    pub fn records_main(&self) -> Option<&multilinear::records::Records> {
+        self.records_main.as_ref()
     }
 
-    /// Stash the device-resident trace-domain main columns from the R1 main LDE
-    /// (column-major `[col*rows + row]`) so the aux fingerprint kernel reads them
-    /// in place.
-    #[cfg(feature = "cuda")]
-    pub fn set_main_trace_dev(
-        &mut self,
-        buf: std::sync::Arc<math_cuda::CudaSlice<u64>>,
-        rows: usize,
-    ) {
-        self.main_trace_dev = Some(ResidentMainTrace { buf, rows });
+    /// Takes the records out, leaving the table's shape.
+    pub fn take_records_main(&mut self) -> Option<multilinear::records::Records> {
+        self.records_main.take()
     }
 
-    /// The device-resident main trace `(buffer, rows)`, if retained by R1.
-    #[cfg(feature = "cuda")]
-    pub fn main_trace_dev(&self) -> Option<(&math_cuda::CudaSlice<u64>, usize)> {
-        self.main_trace_dev
-            .as_ref()
-            .map(|r| (r.buf.as_ref(), r.rows))
+    /// The packed main trace, when [`Self::pack_main_narrow`] packed it.
+    pub fn narrow_main(&self) -> Option<&multilinear::narrow::NarrowColumns> {
+        self.narrow_main.as_ref()
     }
 
-    /// Drop the retained device-resident main trace. Its only consumer is the
-    /// aux build, so the prover clears it right after that pass to reclaim the
-    /// snapshot's VRAM before the aux-commit + DEEP/FRI peak.
-    #[cfg(feature = "cuda")]
-    pub fn clear_main_trace_dev(&mut self) {
-        self.main_trace_dev = None;
+    /// The packed main trace, to edit in place (a cell rewritten within its
+    /// column's width).
+    pub fn narrow_main_mut(&mut self) -> Option<&mut multilinear::narrow::NarrowColumns> {
+        self.narrow_main.as_mut()
     }
 
-    /// The pre-uploaded row-major main trace, if the builder produced one.
-    #[cfg(feature = "cuda")]
-    pub(crate) fn main_rowmajor_dev(&self) -> Option<&math_cuda::CudaSlice<u64>> {
-        self.main_rowmajor_dev.as_ref().map(|p| p.buf.as_ref())
+    /// Takes the packed main trace out, leaving the table's shape.
+    pub fn take_narrow_main(&mut self) -> Option<multilinear::narrow::NarrowColumns> {
+        self.narrow_main.take()
     }
 
-    /// Drop the pre-uploaded row-major trace. Its only consumer is the R1 main
-    /// commit, so the prover clears it alongside `clear_main_trace_dev` to
-    /// reclaim the VRAM before the aux-commit + DEEP/FRI peak.
-    #[cfg(feature = "cuda")]
-    pub fn clear_main_rowmajor_dev(&mut self) {
-        self.main_rowmajor_dev = None;
+    /// Free the auxiliary columns, keeping the declared aux width.
+    ///
+    /// Called by `multi_prove` under `ResidencyMode::RecomputeLde` once a
+    /// table's proof exists: `allocate_aux_table` writes the LogUp columns into
+    /// this caller-owned trace and nothing reads them afterwards, so under that
+    /// mode they are released rather than carried to the end of the prove.
+    /// Callers that do read a trace's aux columns after proving must use
+    /// `ResidencyMode::Retain`.
+    pub fn release_aux_columns(&mut self) {
+        self.aux_table = Table::new(Vec::new(), self.aux_table.width);
     }
 
     pub fn num_steps(&self) -> usize {
@@ -364,26 +272,6 @@ where
         self.num_aux_columns = num_aux_columns;
     }
 
-    /// Write main trace data to a temp file and free the in-memory vector.
-    /// Accessors read from the mmap after this call.
-    #[cfg(feature = "disk-spill")]
-    pub fn spill_main_to_disk(&mut self) -> std::io::Result<()>
-    where
-        F: Copy + 'static,
-        F::BaseType: SpillSafe,
-    {
-        self.main_table.spill_to_disk()
-    }
-
-    #[cfg(feature = "disk-spill")]
-    pub fn spill_aux_to_disk(&mut self) -> std::io::Result<()>
-    where
-        E: Copy + 'static,
-        E::BaseType: SpillSafe,
-    {
-        self.aux_table.spill_to_disk()
-    }
-
     /// Extract main columns as owned vectors, each allocated at `capacity`.
     /// Pass the LDE size so downstream FFT expansion is in-place.
     pub fn extract_columns_main(&self, capacity: usize) -> Vec<Vec<FieldElement<F>>> {
@@ -428,59 +316,6 @@ where
     pub(crate) num_rows: usize,
     pub(crate) lde_step_size: usize,
     pub(crate) blowup_factor: usize,
-    /// Full-residency (Stage 3): when true the round-1 D2H was intentionally
-    /// skipped and at least one of `main_data`/`aux_data` is empty — those
-    /// columns are read off the device instead. Set by `build_round1` when the
-    /// device-only gate kept this table's round-1 LDE on the GPU, and cleared
-    /// again by `set_host_data` once a downgrade has downloaded the resident
-    /// LDEs back into the host buffers.
-    ///
-    /// The R4 and host-evaluator guards hard-abort on this flag rather than
-    /// index an empty buffer, so a mis-gate or an unexpected GPU fallback
-    /// fails loudly instead of producing a wrong proof. The R3 barycentric
-    /// arms instead check the individual buffer they are about to read: mixed
-    /// states (one side host-backed, the other device-only) are valid, and the
-    /// populated side stays readable.
-    #[cfg(feature = "cuda")]
-    pub(crate) host_trace_empty: bool,
-    /// Per table GPU residency session: owns this table's device LDE buffers
-    /// and bound stream. Threaded R1 to R4. Empty on the CPU path.
-    #[cfg(feature = "cuda")]
-    pub(crate) gpu_session: GpuTableSession,
-}
-
-/// Per table GPU residency session.
-///
-/// Owns the device buffers for one trace table: the main and aux trace LDE
-/// (resident R1 to R4), the composition parts LDE (R2 to R4), and a bound
-/// stream. The R4 local inv_denoms and FRI state stay local to R4.
-#[cfg(feature = "cuda")]
-pub(crate) struct GpuTableSession {
-    /// Main trace LDE, resident from the R1 fused pipeline through R4. None
-    /// when the GPU LDE did not run (below threshold, preprocessed main, not
-    /// Goldilocks, or a GPU error).
-    main_lde: Option<math_cuda::lde::GpuLdeBase>,
-    /// Aux trace LDE (ext3, deinterleaved on device), resident R1 to R4.
-    aux_lde: Option<math_cuda::lde::GpuLdeExt3>,
-    /// Composition parts LDE (ext3, deinterleaved on device), produced in R2
-    /// and resident R2 to R4 so R4 DEEP reads them on device. None when the R2
-    /// GPU path did not run.
-    composition_parts: Option<math_cuda::lde::GpuLdeExt3>,
-    /// Stream bound to this table's GPU work, acquired lazily from the backend
-    /// pool and cached. None is cached when the backend is unavailable.
-    stream: OnceLock<Option<Arc<math_cuda::CudaStream>>>,
-}
-
-#[cfg(feature = "cuda")]
-impl GpuTableSession {
-    fn new() -> Self {
-        Self {
-            main_lde: None,
-            aux_lde: None,
-            composition_parts: None,
-            stream: OnceLock::new(),
-        }
-    }
 }
 
 impl<F, E> LDETraceTable<F, E>
@@ -574,10 +409,6 @@ where
             num_rows,
             lde_step_size,
             blowup_factor,
-            #[cfg(feature = "cuda")]
-            host_trace_empty: false,
-            #[cfg(feature = "cuda")]
-            gpu_session: GpuTableSession::new(),
         }
     }
 
@@ -611,109 +442,7 @@ where
             num_rows,
             lde_step_size,
             blowup_factor,
-            #[cfg(feature = "cuda")]
-            host_trace_empty: false,
-            #[cfg(feature = "cuda")]
-            gpu_session: GpuTableSession::new(),
         }
-    }
-
-    /// Attach the device LDE handle for the main columns, produced by the GPU
-    /// fused pipeline. Leave unset on the CPU path.
-    #[cfg(feature = "cuda")]
-    pub fn set_gpu_main(&mut self, h: math_cuda::lde::GpuLdeBase) {
-        self.gpu_session.main_lde = Some(h);
-    }
-
-    /// Attach an already-populated device LDE handle for the aux columns.
-    #[cfg(feature = "cuda")]
-    pub fn set_gpu_aux(&mut self, h: math_cuda::lde::GpuLdeExt3) {
-        self.gpu_session.aux_lde = Some(h);
-    }
-
-    /// Mark this table's host LDE trace as intentionally empty (Stage-3
-    /// device-only path): the round-1 D2H was skipped, so the R4 and
-    /// host-evaluator reads hard-abort on the flag instead of indexing the
-    /// empty buffers, while the R3 arms consult the individual buffer. Cleared
-    /// by [`Self::set_host_data`] once a downgrade has downloaded the resident
-    /// LDEs back to the host.
-    #[cfg(feature = "cuda")]
-    pub fn set_host_trace_empty(&mut self, empty: bool) {
-        self.host_trace_empty = empty;
-    }
-
-    /// Override the LDE row count. Needed on the device-only path: the host
-    /// buffers are empty, so `from_row_major` cannot infer `num_rows` from
-    /// `main_data.len()` — the caller supplies it from the device handle's
-    /// `lde_size` instead.
-    #[cfg(feature = "cuda")]
-    pub fn set_num_rows(&mut self, num_rows: usize) {
-        self.num_rows = num_rows;
-    }
-
-    /// Install downloaded host buffers on a device-only table and clear the
-    /// flag: from here every host read is valid again. An empty Vec keeps
-    /// that side's existing buffer (either the side has no columns or it
-    /// already held a host copy in a mixed state). Only meaningful from
-    /// [`crate::gpu_lde::materialize_lde_trace_host`], which guarantees the
-    /// buffers match the device handles' layout.
-    #[cfg(feature = "cuda")]
-    pub(crate) fn set_host_data(
-        &mut self,
-        main_data: Vec<FieldElement<F>>,
-        aux_data: Vec<FieldElement<E>>,
-    ) {
-        if !main_data.is_empty() {
-            self.main_data = main_data;
-        }
-        if !aux_data.is_empty() {
-            self.aux_data = aux_data;
-        }
-        self.host_trace_empty = false;
-    }
-
-    /// Whether the host LDE trace was intentionally left empty (see
-    /// [`Self::set_host_trace_empty`]). The R4 and host-evaluator fallbacks
-    /// check this before touching `main_data`/`aux_data`; the R3 barycentric
-    /// arms check the individual buffer instead, since a mixed state leaves
-    /// one side readable. False again once a downgrade has repopulated the
-    /// buffers through [`Self::set_host_data`].
-    #[cfg(feature = "cuda")]
-    pub fn host_trace_empty(&self) -> bool {
-        self.host_trace_empty
-    }
-
-    #[cfg(feature = "cuda")]
-    pub fn gpu_main(&self) -> Option<&math_cuda::lde::GpuLdeBase> {
-        self.gpu_session.main_lde.as_ref()
-    }
-
-    #[cfg(feature = "cuda")]
-    pub fn gpu_aux(&self) -> Option<&math_cuda::lde::GpuLdeExt3> {
-        self.gpu_session.aux_lde.as_ref()
-    }
-
-    /// Attach the composition parts LDE produced in R2. Read by R4 DEEP so the
-    /// parts are not re-uploaded.
-    #[cfg(feature = "cuda")]
-    pub fn set_gpu_composition_parts(&mut self, h: math_cuda::lde::GpuLdeExt3) {
-        self.gpu_session.composition_parts = Some(h);
-    }
-
-    #[cfg(feature = "cuda")]
-    pub fn gpu_composition_parts(&self) -> Option<&math_cuda::lde::GpuLdeExt3> {
-        self.gpu_session.composition_parts.as_ref()
-    }
-
-    /// The stream bound to this table's GPU work. Acquired lazily from the
-    /// backend pool on first call and cached, so all of a table's stream ops
-    /// share one queue. Returns None (cached) when the backend is unavailable.
-    #[cfg(feature = "cuda")]
-    pub fn bound_stream(&self) -> Option<Arc<math_cuda::CudaStream>> {
-        self.gpu_session
-            .stream
-            .get_or_init(|| math_cuda::device::backend().ok().map(|b| b.next_stream()))
-            .clone()
     }
 
     pub fn num_main_cols(&self) -> usize {
@@ -789,344 +518,4 @@ where
     pub fn step_to_row(&self, step: usize) -> usize {
         self.lde_step_size * step
     }
-}
-
-// Diagnostic (see `gpu_lde::gpu_xcheck`): while set on the current thread,
-// `get_trace_evaluations_from_lde` skips every GPU dispatch and runs the
-// host arms, so a second call can cross-check the device results.
-#[cfg(feature = "cuda")]
-thread_local! {
-    static R3_FORCE_HOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Run `f` with the R3 GPU dispatches disabled on this thread.
-#[cfg(feature = "cuda")]
-pub(crate) fn with_r3_force_host<R>(f: impl FnOnce() -> R) -> R {
-    R3_FORCE_HOST.with(|c| c.set(true));
-    let out = f();
-    R3_FORCE_HOST.with(|c| c.set(false));
-    out
-}
-
-/// Evaluates trace polynomials at OOD points using barycentric interpolation
-/// on the LDE evaluations, without needing coefficient-form polynomials.
-///
-/// This replaces `get_trace_evaluations` for use in Round 3 of the STARK prover.
-/// Instead of evaluating coefficient-form polynomials via Horner's method, it uses
-/// the LDE evaluations (already computed in Round 1) and performs barycentric
-/// interpolation. This decouples Round 3 from `trace_polys`.
-///
-/// The key insight: the LDE contains evaluations on a coset of size N*blowup_factor.
-/// Taking every blowup_factor-th point gives N evaluations on the trace-size coset
-/// {g * w_trace^i}, which is sufficient to interpolate a degree < N polynomial.
-///
-/// Accepts a [`DomainConstants`] to avoid redundant computation when the caller
-/// has already derived these values (e.g., round_3 shares them with composition
-/// poly evaluation).
-///
-/// Takes `lde_trace` by `&mut` so a device-only table whose GPU barycentric arm
-/// declines can recover in place: the arm downloads the resident LDEs into the
-/// host buffers ([`crate::gpu_lde::materialize_lde_trace_host`]) and continues
-/// on the host path, rather than reading an empty host trace.
-pub fn get_trace_evaluations_from_lde<F, E>(
-    lde_trace: &mut LDETraceTable<F, E>,
-    domain: &Domain<F>,
-    z: &FieldElement<E>,
-    frame_offsets: &[usize],
-    step_size: usize,
-    dc: &DomainConstants<F>,
-) -> Table<E>
-where
-    F: IsSubFieldOf<E> + IsFFTField + 'static,
-    E: IsField + 'static,
-{
-    let n = domain.interpolation_domain_size;
-    let bf = domain.blowup_factor;
-    let num_main_cols = lde_trace.num_main_cols();
-    let num_aux_cols = lde_trace.num_aux_cols();
-    let table_width = num_main_cols + num_aux_cols;
-
-    debug_assert_eq!(
-        dc.points.len(),
-        n,
-        "DomainConstants.points length must equal domain.interpolation_domain_size"
-    );
-
-    // Build evaluation points: for each frame offset and step within, z * w_trace^exponent
-    let evaluation_points =
-        compute_frame_evaluation_points(z, frame_offsets, &domain.trace_primitive_root, step_size);
-
-    // Precompute size_inv * offset_pow_n_inv once — shared across all eval points and columns.
-    let n_inv_g_n_inv: FieldElement<F> = &dc.size_inv * &dc.offset_pow_n_inv;
-
-    let mut table_data = Vec::with_capacity(evaluation_points.len() * table_width);
-
-    // GPU fast path for R3 OOD: bundle the inverted inv_denoms (all
-    // eval points in one buffer) and the trace-size coset_points upload
-    // into a single device context. The barycentric kernels below read
-    // both via offset, with no per-eval-point or per-{main,aux} H2D.
-    #[cfg(feature = "cuda")]
-    let r3_force_host = R3_FORCE_HOST.with(|c| c.get());
-    #[cfg(feature = "cuda")]
-    let r3_ctx: Option<crate::gpu_lde::R3DevContext> = if r3_force_host {
-        None
-    } else {
-        crate::gpu_lde::try_prep_r3_dev_context::<F, E>(
-            &dc.points,
-            &evaluation_points,
-            lde_trace.bound_stream(),
-        )
-    };
-    #[allow(unused_variables)]
-    #[cfg(not(feature = "cuda"))]
-    let r3_ctx: Option<()> = None;
-
-    // Multi-eval-point GPU fast path: ONE kernel pass per {main, aux} computes
-    // the barycentric sums for every evaluation point (the per-point loop below
-    // then just consumes its slice). `None` (handle absent, too many points,
-    // kernel error) falls through to the per-point dispatch inside the loop,
-    // which preserves the original behavior arm by arm.
-    #[cfg(feature = "cuda")]
-    let (main_multi, aux_multi) = match r3_ctx.as_ref() {
-        Some(ctx) => {
-            let z_pows: Vec<FieldElement<E>> = evaluation_points.iter().map(|p| p.pow(n)).collect();
-            (
-                crate::gpu_lde::try_barycentric_base_on_handle_multi::<F, E>(
-                    lde_trace,
-                    bf,
-                    n,
-                    &dc.offset_pow_n,
-                    &dc.size_inv,
-                    &dc.offset_pow_n_inv,
-                    &z_pows,
-                    ctx,
-                ),
-                crate::gpu_lde::try_barycentric_ext3_on_handle_multi::<F, E>(
-                    lde_trace,
-                    bf,
-                    n,
-                    &dc.offset_pow_n,
-                    &dc.size_inv,
-                    &dc.offset_pow_n_inv,
-                    &z_pows,
-                    ctx,
-                ),
-            )
-        }
-        None => (None, None),
-    };
-
-    #[cfg_attr(not(feature = "cuda"), allow(clippy::unused_enumerate_index))]
-    for (eval_point_idx, eval_point) in evaluation_points.iter().enumerate() {
-        // Silence unused warning under non-cuda where eval_point_idx is
-        // only read inside the cuda-only block below.
-        #[cfg(not(feature = "cuda"))]
-        let _ = eval_point_idx;
-        // z_pow_n for this evaluation point
-        let z_pow_n = eval_point.pow(n);
-
-        // vanishing_factor = (z^N - offset^N) * size_inv * offset_pow_n_inv
-        let vanishing = z_pow_n.sub_subfield(&dc.offset_pow_n);
-        let vanishing_factor = &n_inv_g_n_inv * &vanishing;
-
-        // CPU inv_denoms = 1/(eval_point - coset_point_i). Materialised
-        // eagerly only when the GPU dispatcher will need to H2D it (no
-        // device-side inv_denoms buffer available). On the all-GPU happy
-        // path it stays None and the `barycentric_inv_denoms` call is
-        // skipped entirely (the GPU buffer covers every eval point).
-        #[cfg(feature = "cuda")]
-        let mut inv_denoms: Option<Vec<FieldElement<E>>> = if r3_ctx.is_some() {
-            None
-        } else {
-            Some(barycentric_inv_denoms(eval_point, &dc.points))
-        };
-        #[cfg(not(feature = "cuda"))]
-        let mut inv_denoms: Option<Vec<FieldElement<E>>> =
-            Some(barycentric_inv_denoms(eval_point, &dc.points));
-
-        // col_scale[i] = point[i] * inv_denom[i], shared across ALL CPU column
-        // loops below. Computed lazily on first CPU-fallback use so the all-GPU
-        // path pays nothing, while the all-CPU and mixed paths only pay once.
-        let mut col_scale: Option<Vec<FieldElement<E>>> = None;
-
-        // GPU fast path: batched strided barycentric over the main-trace LDE
-        // already on device. Returns `None` when the GPU R1 path didn't run
-        // for this table (handle absent), the size is below threshold, types
-        // don't match, or the math-cuda call errored. Caller falls through
-        // to the existing rayon CPU loop.
-        // Per-eval-point block offset into the GPU inv_denoms buffer:
-        // block k starts at u64 index k * 3 * n.
-        #[cfg(feature = "cuda")]
-        let r3_arg = r3_ctx.as_ref().map(|ctx| (ctx, eval_point_idx * 3 * n));
-        #[cfg(feature = "cuda")]
-        let main_gpu = if r3_force_host {
-            None
-        } else {
-            main_multi
-                .as_ref()
-                .map(|per_point| per_point[eval_point_idx].clone())
-                .or_else(|| {
-                    crate::gpu_lde::try_barycentric_base_on_handle::<F, E>(
-                        lde_trace,
-                        bf,
-                        &dc.points,
-                        &dc.offset_pow_n,
-                        &dc.size_inv,
-                        &dc.offset_pow_n_inv,
-                        &z_pow_n,
-                        inv_denoms.as_deref().unwrap_or(&[]),
-                        r3_arg,
-                    )
-                })
-        };
-        #[cfg(not(feature = "cuda"))]
-        let main_gpu: Option<Vec<FieldElement<E>>> = None;
-
-        let main_evals: Vec<FieldElement<E>> = if let Some(v) = main_gpu {
-            v
-        } else {
-            // Device-only tables have no host trace; a GPU fall-through here
-            // would read empty `main_data` — download the resident LDEs rather
-            // than abort (the materialize fills both missing sides and clears
-            // the flag). The check is on the buffer itself, not the table-wide
-            // flag: a mixed state can leave a valid host copy on one side
-            // only. The assert fires only when the handles cannot serve the
-            // data.
-            #[cfg(feature = "cuda")]
-            if lde_trace.num_main_cols() > 0 && lde_trace.main_data.is_empty() {
-                crate::gpu_lde::materialize_lde_trace_host(lde_trace);
-                assert!(
-                    !lde_trace.main_data.is_empty(),
-                    "R3 barycentric (main) fell back to the host trace on a \
-                     device-only table and the resident handles could not be \
-                     downloaded"
-                );
-            }
-            let inv_denoms_v =
-                inv_denoms.get_or_insert_with(|| barycentric_inv_denoms(eval_point, &dc.points));
-            let col_scale = col_scale.get_or_insert_with(|| {
-                dc.points
-                    .iter()
-                    .zip(inv_denoms_v.iter())
-                    .map(|(point, inv_d)| point * inv_d)
-                    .collect()
-            });
-            // Evaluate all main columns directly from LDE (no extraction copy).
-            // For main columns (base field F): sum = sum over i of col_scale[i] * lde_col[i*bf].
-            // lde_col[i*bf] is F, col_scale[i] is E; use F*E -> E mixed arithmetic.
-            #[cfg(feature = "parallel")]
-            let main_iter = (0..num_main_cols).into_par_iter();
-            #[cfg(not(feature = "parallel"))]
-            let main_iter = 0..num_main_cols;
-            main_iter
-                .map(|col_idx| {
-                    let sum = col_scale
-                        .iter()
-                        .enumerate()
-                        .fold(FieldElement::<E>::zero(), |acc, (i, scale)| {
-                            acc + lde_trace.get_main(i * bf, col_idx) * scale
-                        });
-                    &vanishing_factor * &sum
-                })
-                .collect()
-        };
-        table_data.extend(main_evals);
-
-        // GPU fast path for aux columns reading the de-interleaved ext3 LDE handle.
-        #[cfg(feature = "cuda")]
-        let r3_arg_aux = r3_ctx.as_ref().map(|ctx| (ctx, eval_point_idx * 3 * n));
-        #[cfg(feature = "cuda")]
-        let aux_gpu = if r3_force_host {
-            None
-        } else {
-            aux_multi
-                .as_ref()
-                .map(|per_point| per_point[eval_point_idx].clone())
-                .or_else(|| {
-                    crate::gpu_lde::try_barycentric_ext3_on_handle::<F, E>(
-                        lde_trace,
-                        bf,
-                        &dc.points,
-                        &dc.offset_pow_n,
-                        &dc.size_inv,
-                        &dc.offset_pow_n_inv,
-                        &z_pow_n,
-                        inv_denoms.as_deref().unwrap_or(&[]),
-                        r3_arg_aux,
-                    )
-                })
-        };
-        #[cfg(not(feature = "cuda"))]
-        let aux_gpu: Option<Vec<FieldElement<E>>> = None;
-
-        let aux_evals: Vec<FieldElement<E>> = if let Some(v) = aux_gpu {
-            v
-        } else {
-            // Device-only tables have no host trace; a GPU fall-through here
-            // would read empty `aux_data` — download rather than abort. Same
-            // buffer-level check as the main arm: mixed states are valid here.
-            #[cfg(feature = "cuda")]
-            if lde_trace.num_aux_cols() > 0 && lde_trace.aux_data.is_empty() {
-                crate::gpu_lde::materialize_lde_trace_host(lde_trace);
-                assert!(
-                    !lde_trace.aux_data.is_empty(),
-                    "R3 barycentric (aux) fell back to the host trace on a \
-                     device-only table and the resident handles could not be \
-                     downloaded"
-                );
-            }
-            let inv_denoms_v =
-                inv_denoms.get_or_insert_with(|| barycentric_inv_denoms(eval_point, &dc.points));
-            let col_scale = col_scale.get_or_insert_with(|| {
-                dc.points
-                    .iter()
-                    .zip(inv_denoms_v.iter())
-                    .map(|(point, inv_d)| point * inv_d)
-                    .collect()
-            });
-            // Evaluate all aux columns directly from LDE (no extraction copy).
-            // For aux columns (extension field E): sum = sum over i of col_scale[i] * lde_col[i*bf].
-            // Both col_scale and lde_col are in E, so each multiply is E*E -> E.
-            #[cfg(feature = "parallel")]
-            let aux_iter = (0..num_aux_cols).into_par_iter();
-            #[cfg(not(feature = "parallel"))]
-            let aux_iter = 0..num_aux_cols;
-            aux_iter
-                .map(|col_idx| {
-                    let sum = col_scale
-                        .iter()
-                        .enumerate()
-                        .fold(FieldElement::<E>::zero(), |acc, (i, scale)| {
-                            acc + scale * lde_trace.get_aux(i * bf, col_idx)
-                        });
-                    &vanishing_factor * &sum
-                })
-                .collect()
-        };
-        table_data.extend(aux_evals);
-    }
-
-    Table::new(table_data, table_width)
-}
-
-pub(crate) fn compute_frame_evaluation_points<F, E>(
-    x: &FieldElement<E>,
-    frame_offsets: &[usize],
-    primitive_root: &FieldElement<F>,
-    step_size: usize,
-) -> Vec<FieldElement<E>>
-where
-    F: IsSubFieldOf<E>,
-    E: IsField,
-{
-    let mut evaluation_points = Vec::with_capacity(frame_offsets.len() * step_size);
-    for &offset in frame_offsets {
-        let start_exponent = offset * step_size;
-        let mut current = primitive_root.pow(start_exponent) * x;
-        for _ in 0..step_size {
-            evaluation_points.push(current.clone());
-            current = primitive_root * &current;
-        }
-    }
-    evaluation_points
 }

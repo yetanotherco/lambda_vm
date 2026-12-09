@@ -16,6 +16,8 @@ FIXTURES = (
     # the recursion profile target rather than the executor tests. Omitting it left
     # a committed fixture that a rev bump silently staled with nothing to catch it.
     "ethrex_bench_4.bin",
+    # `modexp-failure` mode, read by tooling/ethrex-tests/tests/pre_osaka_modexp.rs.
+    "ethrex_pre_osaka_modexp.bin",
 )
 
 

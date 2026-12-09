@@ -1,0 +1,243 @@
+//! Preprocessed instruction layouts shared by the compiler, admission validator and AIRs. Each
+//! group's commitment binds its addresses, selectors, multiplicities and constants. Value columns
+//! start at `PREP_WIDTH`.
+
+/// `LFM_CONST` — pooled constants and immediates.
+pub mod const_ {
+    pub const ADDR: usize = 0;
+    pub const V0: usize = 1; // .. V3 = 4
+    pub const MULT: usize = 5;
+    pub const PREP_WIDTH: usize = 6;
+}
+
+/// `LFM_BALU` — Goldilocks ALU.
+pub mod balu {
+    pub const A_ADDR: usize = 0;
+    pub const B_ADDR: usize = 1;
+    pub const C_ADDR: usize = 2;
+    pub const OUT_ADDR: usize = 3;
+    pub const SEL_ADD: usize = 4;
+    pub const SEL_SUB: usize = 5;
+    pub const SEL_MUL: usize = 6;
+    pub const SEL_DIV: usize = 7;
+    pub const SEL_MULADD: usize = 8;
+    pub const MULT: usize = 9;
+    pub const PREP_WIDTH: usize = 10;
+    pub const NUM_SELECTORS: usize = 5;
+}
+
+/// `LFM_XALU` — Fp3 ALU (word lanes 0–2, `w³ = 2`).
+pub mod xalu {
+    pub const A_ADDR: usize = 0;
+    pub const B_ADDR: usize = 1;
+    pub const C_ADDR: usize = 2;
+    pub const OUT_ADDR: usize = 3;
+    pub const SEL_ADD: usize = 4;
+    pub const SEL_SUB: usize = 5;
+    pub const SEL_MUL: usize = 6;
+    pub const SEL_DIV: usize = 7;
+    pub const SEL_MULADD: usize = 8;
+    pub const SEL_MULBASE: usize = 9;
+    pub const MULT: usize = 10;
+    pub const PREP_WIDTH: usize = 11;
+    pub const NUM_SELECTORS: usize = 6;
+}
+
+/// `LFM_SELECT` — conditional cell swap.
+pub mod select {
+    pub const BIT_ADDR: usize = 0;
+    pub const INL_ADDR: usize = 1;
+    pub const INR_ADDR: usize = 2;
+    pub const OUTL_ADDR: usize = 3;
+    pub const OUTR_ADDR: usize = 4;
+    pub const MULT_L: usize = 5;
+    pub const MULT_R: usize = 6;
+    pub const IS_REAL: usize = 7;
+    pub const PREP_WIDTH: usize = 8;
+}
+
+/// `LEAN_MUX` — a one-output select (`Instr::Mux`), a lean table of the
+/// W-LFM prover: one row an instruction.
+pub mod mux {
+    pub const BIT_ADDR: usize = 0;
+    pub const INL_ADDR: usize = 1;
+    pub const INR_ADDR: usize = 2;
+    pub const OUT_ADDR: usize = 3;
+    pub const MULT: usize = 4;
+    pub const IS_REAL: usize = 5;
+    pub const PREP_WIDTH: usize = 6;
+}
+
+/// `LEAN_CAP` — an authenticated Merkle cap as a lookup table
+/// (`Instr::CapTable`), a lean table of the W-LFM prover: one row a cap node.
+/// `H_ADDR` / `H_MULT` (the handle's write) are set on a table's index-0 row
+/// only.
+pub mod cap {
+    pub const TAG: usize = 0;
+    pub const INDEX: usize = 1;
+    pub const NODE_ADDR: usize = 2;
+    pub const H_ADDR: usize = 3;
+    pub const H_MULT: usize = 4;
+    pub const IS_REAL: usize = 5;
+    pub const PREP_WIDTH: usize = 6;
+}
+
+/// `LEAN_CAP_READ` — one read of a cap table at a computed index
+/// (`Instr::CapRead`), a lean table of the W-LFM prover: one row a read.
+pub mod cap_read {
+    pub const HANDLE_ADDR: usize = 0;
+    pub const INDEX_ADDR: usize = 1;
+    pub const OUT_ADDR: usize = 2;
+    pub const MULT: usize = 3;
+    pub const IS_REAL: usize = 4;
+    pub const PREP_WIDTH: usize = 5;
+}
+
+/// `LFM_BITDEC` — canonical 64-bit decomposition. Per-bit pairs
+/// `(BIT_ADDR_i, MULT_i)` at `2 + 2i` / `3 + 2i`.
+pub mod bitdec {
+    pub const IN_ADDR: usize = 0;
+    pub const IS_REAL: usize = 1;
+    pub const NUM_BITS: usize = 64;
+    pub const fn bit_addr(i: usize) -> usize {
+        2 + 2 * i
+    }
+    pub const fn bit_mult(i: usize) -> usize {
+        3 + 2 * i
+    }
+    /// Send the two big-endian halves as linear forms over `BitDec` bit columns. Bus coefficients
+    /// do the byte swap without value columns.
+    pub const HALF0_ADDR: usize = 2 + 2 * NUM_BITS; // 130
+    pub const HALF0_MULT: usize = HALF0_ADDR + 1;
+    pub const HALF1_ADDR: usize = HALF0_ADDR + 2;
+    pub const HALF1_MULT: usize = HALF0_ADDR + 3;
+    pub const PREP_WIDTH: usize = 2 + 2 * NUM_BITS + 4; // 134
+}
+
+/// `B3L_HEAD` — one standard 7-round BLAKE3 compression on the lean tables
+/// ([`super::instr::Instr::B3l`]): the head row's instruction group. One row a
+/// compression; the round rows' group ([`b3l::round`]) follows from it.
+///
+/// The compression always runs at counter `t = 0` — every message the block
+/// format hashes is one chunk that never ends (`crypto::hash::blake3::chain`) —
+/// so the counter is a constant of the chip, not a column. `block_len` and
+/// `flags` are emit-time constants, hence instruction columns.
+pub mod b3l {
+    /// Is-real flag: gates every read, write and lookup of the row.
+    pub const MU: usize = 0;
+    /// The compression's tag on the round chain: its row ordinal + 1
+    /// ([`tag_for_row`]), so uniqueness is structural.
+    pub const TAG: usize = 1;
+    /// The chaining value is BLAKE3's IV (no `h` read).
+    pub const IVF: usize = 2;
+    /// The block is 16 `u32` lanes in four words.
+    pub const MLANES: usize = 3;
+    /// The block is 8 field elements in two words, each its canonical value's
+    /// eight big-endian bytes.
+    pub const MFELTS: usize = 4;
+    pub const BLEN: usize = 5;
+    pub const FLAGS: usize = 6;
+    /// The chaining value's two words (`h[0..4]`, `h[4..8]`); 0 under `IVF`.
+    pub const HADDR0: usize = 7; // ..9
+    /// The block's words: four under `MLANES`, the first two under `MFELTS`
+    /// (the last two are then 0).
+    pub const MADDR0: usize = 9; // ..13
+    /// The digest's two words (`out[0..4]`, `out[4..8]`) and their read counts.
+    pub const OADDR0: usize = 13; // ..15
+    pub const OCNT0: usize = 15; // ..17
+    /// The byte-reversed digest's two words and their read counts: 0 on a row
+    /// that writes none. Free on the bus (a relabel of the digest's bytes).
+    pub const RADDR0: usize = 17; // ..19
+    pub const RCNT0: usize = 19; // ..21
+    pub const PREP_WIDTH: usize = 21;
+
+    /// Words in a digest (and in a chaining value).
+    pub const DIGEST_WORDS: usize = 2;
+    /// Words in a block of `u32` lanes.
+    pub const LANE_WORDS: usize = 4;
+    /// Words in a block of field elements.
+    pub const FELT_WORDS: usize = 2;
+    /// Standard BLAKE3's rounds, whatever the build's `blake3-6round` says.
+    pub const ROUNDS: usize = 7;
+
+    pub const fn haddr(word: usize) -> usize {
+        HADDR0 + word
+    }
+    pub const fn maddr(word: usize) -> usize {
+        MADDR0 + word
+    }
+    pub const fn oaddr(word: usize) -> usize {
+        OADDR0 + word
+    }
+    pub const fn ocnt(word: usize) -> usize {
+        OCNT0 + word
+    }
+    pub const fn raddr(word: usize) -> usize {
+        RADDR0 + word
+    }
+    pub const fn rcnt(word: usize) -> usize {
+        RCNT0 + word
+    }
+
+    /// The round-chain tag of the compression on head row `row` (0-based):
+    /// `row + 1`, so no real compression takes tag 0, which the all-zero
+    /// padding rows carry.
+    pub const fn tag_for_row(row: usize) -> u64 {
+        row as u64 + 1
+    }
+
+    /// `B3L_ROUND` — the round rows' instruction group: row `7k + r` is round
+    /// `r` of the compression on head row `k`.
+    pub mod round {
+        pub const MU: usize = 0;
+        pub const TAG: usize = 1;
+        pub const RND: usize = 2;
+        pub const PREP_WIDTH: usize = 3;
+    }
+}
+
+/// `LFM_LANES` — word ↔ lane conversion (Pack / Unpack). Pack rows receive
+/// four lane cells and send the assembled word; Unpack rows receive a word
+/// and send its four lanes as base cells. The shared value columns appear in
+/// both tuples, which IS the semantics — the chip has no constraints.
+pub mod lanes {
+    pub const WORD_ADDR: usize = 0;
+    pub const LANE_ADDR0: usize = 1; // ..LANE_ADDR3 = 4
+    pub const MODE_PACK: usize = 5;
+    pub const MODE_UNPACK: usize = 6;
+    pub const WORD_MULT: usize = 7; // write-mult of the word (Pack rows only)
+    pub const LANE_MULT0: usize = 8; // ..LANE_MULT3 = 11 (Unpack rows only)
+    pub const PREP_WIDTH: usize = 12;
+}
+
+/// `LFM_HINT` — arena ingestion.
+pub mod hint {
+    pub const OUT_ADDR: usize = 0;
+    pub const MULT: usize = 1;
+    pub const PREP_WIDTH: usize = 2;
+}
+
+/// `LFM_PUBLIC` — attestation output.
+pub mod public {
+    pub const IN_ADDR: usize = 0;
+    pub const INDEX: usize = 1;
+    pub const IS_REAL: usize = 2;
+    pub const PREP_WIDTH: usize = 3;
+}
+
+/// `LFM_RANGE` — the fixed 2^16 lookup table (program-independent; its group
+/// is materialized at commitment time, Milestone B).
+pub mod range {
+    pub const VALUE: usize = 0;
+    pub const PREP_WIDTH: usize = 1;
+    pub const NUM_ROWS: usize = 1 << 16;
+}
+
+/// Minimum padded height for any instruction column group (the in-tree
+/// `.next_power_of_two().max(4)` convention).
+pub const MIN_GROUP_ROWS: usize = 4;
+
+/// Pads a real row count to its committed height.
+pub fn padded_rows(real_rows: usize) -> usize {
+    real_rows.next_power_of_two().max(MIN_GROUP_ROWS)
+}
