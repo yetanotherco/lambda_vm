@@ -209,6 +209,8 @@ enum Commands {
         /// as they arrive (blank lines and lines
         /// starting with `#` are skipped; an input may repeat). Each proof is
         /// written to `--output-dir` as `<position>-<input file stem>.proof`,
+        /// a new file published whole (a block whose file already exists, as
+        /// in a series restarted in the same directory, is reported failed),
         /// and each block prints a `BLOCK SERIES` line with the levels
         /// driver's clock, the block's wall (input read to proof written) and
         /// the memory after it (resident set, peak, free memory, compaction
@@ -700,7 +702,7 @@ fn cmd_prove_block_levels(
     prove_block_to(
         &elf,
         &input,
-        output,
+        ProofOutput::Replace(output),
         (time, false),
         digest,
         level,
@@ -749,7 +751,7 @@ fn cmd_prove_block_series(
                 prove_block_to(
                     &elf,
                     &bytes,
-                    &output,
+                    ProofOutput::New(&output),
                     (time, stdin),
                     digest,
                     level,
@@ -885,7 +887,7 @@ fn cmd_prove_cluster_series(
                     prove_block_to(
                         &elf_bytes,
                         &bytes,
-                        &output,
+                        ProofOutput::New(&output),
                         (false, true),
                         false,
                         level,
@@ -1022,12 +1024,24 @@ impl ProcMemory {
     }
 }
 
+/// Where [`prove_block_to`] writes its file.
+#[derive(Clone, Copy)]
+enum ProofOutput<'a> {
+    /// One-shot `--output`: written over, as a rerun expects.
+    Replace(&'a Path),
+    /// A series position, which restarts at 1: refused before the proof if
+    /// the path exists, then published only while it is still absent, from a
+    /// synced temporary file ([`cluster_runner::publish_new`]). An earlier
+    /// proof is never truncated, and an interruption leaves no partial file.
+    New(&'a Path),
+}
+
 /// Prove one block and write its published file to `output`, with `prove`'s
-/// lines. Returns the levels driver's clock and the guest cycle count.
+/// lines. Returns the levels driver's raw clock and the guest cycle count.
 fn prove_block_to(
     elf: &[u8],
     input: &[u8],
-    output: &Path,
+    output: ProofOutput<'_>,
     timing: (bool, bool),
     digest: bool,
     level: ProofCompression,
@@ -1036,12 +1050,26 @@ fn prove_block_to(
     use prover::lfm::levels::prove_blake3_block_compression;
     use prover::lfm::levels_file::BlockLevelsFile;
 
+    if let ProofOutput::New(output) = output {
+        cluster_runner::ensure_absent(output).map_err(|e| e.to_string())?;
+    }
     let run = prove_blake3_block_compression(elf, input, level, stream_wrap)
         .map_err(|e| format!("Block proof failed: {e}"))?;
     let end = run.proving_seconds();
     let file = BlockLevelsFile::of_compression(&run, level)?;
     let bytes = file.to_published_bytes(level)?;
-    std::fs::write(output, &bytes).map_err(|e| format!("Failed to write {output:?}: {e}"))?;
+    let output = match output {
+        ProofOutput::Replace(output) => {
+            std::fs::write(output, &bytes)
+                .map_err(|e| format!("Failed to write {output:?}: {e}"))?;
+            output
+        }
+        ProofOutput::New(output) => {
+            cluster_runner::publish_new(output, &bytes)
+                .map_err(|e| format!("Failed to publish {output:?}: {e}"))?;
+            output
+        }
+    };
     eprintln!("Block proof written to {output:?} ({} bytes)", bytes.len());
     println!("Output: {}", hex(&file.statement.public_output));
     if digest {
@@ -1756,6 +1784,31 @@ fn cmd_execute(
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    /// A series never replaces a proof: a position whose file exists (a
+    /// series restarted in the same directory) fails before it proves, and
+    /// the earlier file is left as it was.
+    ///
+    /// Mutation: the series written like a one-shot `--output` (the proof is
+    /// attempted, and its error is another).
+    #[test]
+    fn a_series_block_refuses_an_existing_proof_before_proving() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("001-block.proof");
+        std::fs::write(&output, b"an earlier proof").unwrap();
+        let error = prove_block_to(
+            b"",
+            b"",
+            ProofOutput::New(&output),
+            (false, true),
+            false,
+            ProofCompression::DEFAULT,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(std::fs::read(&output).unwrap(), b"an earlier proof");
+    }
 
     /// `verify` checks the chain configuration on both compression paths: the
     /// CLI calls the version-5 and range entries only in their `_ethrex`

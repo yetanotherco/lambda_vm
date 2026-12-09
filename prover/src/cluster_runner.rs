@@ -670,7 +670,10 @@ fn publish(output: &Path, bytes: &[u8]) -> std::io::Result<()> {
     })
 }
 
-fn ensure_absent(output: &Path) -> io::Result<()> {
+/// Refuse a path that already exists (a dangling link included): checked
+/// before a proof, so a taken name costs no proving; [`publish_new`] refuses
+/// it again when it publishes.
+pub fn ensure_absent(output: &Path) -> io::Result<()> {
     match fs::symlink_metadata(output) {
         Ok(_) => Err(io::Error::new(
             ErrorKind::AlreadyExists,
@@ -683,7 +686,7 @@ fn ensure_absent(output: &Path) -> io::Result<()> {
 
 /// Linking the synced tempfile installs a complete file only if the destination
 /// is still absent. The tempfile is in the output directory.
-fn publish_new(output: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn publish_new(output: &Path, bytes: &[u8]) -> io::Result<()> {
     publish_with(output, bytes, |temporary, output| {
         fs::hard_link(temporary, output)?;
         fs::remove_file(temporary)
