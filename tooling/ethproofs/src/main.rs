@@ -54,8 +54,9 @@ struct Cli {
     /// ethrex-replay binary used to fetch the witness
     #[arg(long, default_value = "ethrex-replay")]
     replay: PathBuf,
-    /// Cached ethrex-replay JSON for a single block
-    #[arg(long, requires = "block")]
+    /// Cached ethrex-replay JSON for a single block, for dry runs only: a
+    /// submitted proof needs the chain's canonical hash, which a cache lacks
+    #[arg(long, requires = "block", conflicts_with = "submit")]
     cache: Option<PathBuf>,
     /// Directory for per-run inputs, proofs, logs and payloads
     #[arg(long, default_value = "ethproofs-work")]
@@ -299,6 +300,38 @@ mod tests {
         assert_eq!(cli.compression, 4);
         assert_eq!(cli.block_modulus, 100);
         assert!(!cli.submit);
+    }
+
+    /// Invariant 4: a cached witness carries no independent canonical hash,
+    /// so it can be proved in a dry run but never submitted.
+    #[test]
+    fn a_cached_witness_is_never_submitted() {
+        let args = |submit: bool| {
+            let mut args = vec![
+                "lambda-ethproofs",
+                "--guest",
+                "e",
+                "--cli",
+                "c",
+                "--block",
+                "7",
+                "--cache",
+                "cache.json",
+            ];
+            if submit {
+                args.extend([
+                    "--ethproofs.submit",
+                    "--ethproofs.api-url",
+                    "https://api.example/api/v0",
+                    "--ethproofs.cluster-id",
+                    "3",
+                ]);
+            }
+            Cli::try_parse_from(args)
+        };
+        assert!(args(false).is_ok());
+        let error = args(true).err().unwrap();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     /// Invariant 6: no credential on argv. The API key has no flag, and an
