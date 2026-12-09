@@ -1226,23 +1226,37 @@ fn prove_range_wrap(
 /// `work` on the claims lane: a pool of its own, beside a level's prove,
 /// which keeps the prover's pool busy; queued there, the claims would end
 /// after the prove. One pool for the process (a pool built per call leaks
-/// its registry, rayon-core 1.13).
+/// its registry, rayon-core 1.13). A pool that fails to build is not kept:
+/// that call's `work` runs on the calling thread (its own, beside the prove)
+/// and the next call builds again.
 fn beside_the_prove<T: Send>(work: impl FnOnce() -> Result<T, String> + Send) -> Result<T, String> {
     #[cfg(feature = "parallel")]
     {
-        static CLAIMS_LANE: std::sync::OnceLock<Result<rayon::ThreadPool, String>> =
-            std::sync::OnceLock::new();
-        CLAIMS_LANE
-            .get_or_init(|| {
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(CLAIMS_LANE_THREADS)
-                    .thread_name(|_| "range-claims-lane".into())
-                    .build()
-                    .map_err(|e| e.to_string())
-            })
-            .as_ref()
-            .map_err(|e| format!("the claims lane: {e}"))?
-            .install(work)
+        static CLAIMS_LANE: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+        let lane = match CLAIMS_LANE.get() {
+            Some(lane) => Some(lane),
+            None => match rayon::ThreadPoolBuilder::new()
+                .num_threads(CLAIMS_LANE_THREADS)
+                .thread_name(|_| "range-claims-lane".into())
+                .build()
+            {
+                // A pool built at the same time by another caller is dropped.
+                Ok(pool) => {
+                    let _ = CLAIMS_LANE.set(pool);
+                    CLAIMS_LANE.get()
+                }
+                Err(why) => {
+                    eprintln!(
+                        "RANGE CLAIMS LANE not built ({why}): the claims run on their thread"
+                    );
+                    None
+                }
+            },
+        };
+        match lane {
+            Some(lane) => lane.install(work),
+            None => work(),
+        }
     }
     #[cfg(not(feature = "parallel"))]
     work()

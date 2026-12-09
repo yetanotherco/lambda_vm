@@ -4607,3 +4607,33 @@ mod tcp {
         falls_back(Some("early-artifacts-exit"), "worker 0 leaf");
     }
 }
+
+/// The wrap's claims run on one four-thread pool for the process, the same
+/// pool across calls and after a call that panics.
+#[cfg(feature = "parallel")]
+#[test]
+fn the_claims_lane_is_one_pool_for_the_process() {
+    let lane = || {
+        super::beside_the_prove(|| {
+            let threads: std::collections::HashSet<_> =
+                rayon::broadcast(|_| std::thread::current().id())
+                    .into_iter()
+                    .collect();
+            Ok((
+                rayon::current_num_threads(),
+                std::thread::current().name().map(str::to_owned),
+                threads,
+            ))
+        })
+        .expect("the lane runs the work")
+    };
+    let first = lane();
+    assert_eq!(first.0, super::CLAIMS_LANE_THREADS);
+    assert_eq!(first.1.as_deref(), Some("range-claims-lane"));
+    assert_eq!(first.2.len(), super::CLAIMS_LANE_THREADS);
+    let panicked = std::panic::catch_unwind(|| {
+        super::beside_the_prove(|| -> Result<(), String> { panic!("the claims panic") })
+    });
+    assert!(panicked.is_err());
+    assert_eq!(lane(), first, "the same threads");
+}
