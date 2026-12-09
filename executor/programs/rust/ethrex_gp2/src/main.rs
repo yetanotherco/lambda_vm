@@ -14,6 +14,8 @@
 //! Any input that does not validate stops the guest before the commit: a panic,
 //! never a public output.
 
+#[cfg(all(target_arch = "riscv64", feature = "code-dict"))]
+mod code_dict;
 #[cfg(target_arch = "riscv64")]
 mod crypto;
 

@@ -454,6 +454,7 @@ dependencies = [
  "primitives",
  "ssz",
  "stateless",
+ "tiny-keccak",
  "trie",
 ]
 
