@@ -77,9 +77,12 @@ pub fn quantity(value: &Value) -> Option<u64> {
     u64::from_str_radix(value.as_str()?.strip_prefix("0x")?, 16).ok()
 }
 
-/// Connections served at once. Another is answered 503 at once, never given a
-/// thread, so even a worker whose write blocks past the deadline leaves at
-/// most this many threads, each holding at most one bounded request.
+/// Connections one relay serves at once, within the process-wide [`WORKERS`]
+/// ceiling. Another is answered 503 at once, never given a thread. A worker
+/// whose pooled write blocks past the deadline (ureq clears that socket's
+/// write timeout) holds its thread and one bounded request until the write
+/// ends; against a dead peer that is when TCP gives up retransmitting, and
+/// both bounds cap how many such threads there can be.
 const RELAY_WORKERS: usize = 8;
 const RELAY_POLL: Duration = Duration::from_millis(20);
 const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
