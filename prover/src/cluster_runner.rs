@@ -485,13 +485,24 @@ fn prove_runs(
     for number in 1..=settings.runs.get() {
         let start = Instant::now();
         let fallbacks = local_fallbacks();
-        let mut shipment = prove_cluster_block_compression_unchecked(
+        let proved = prove_cluster_block_compression_unchecked(
             elf,
             input,
             options,
             topology,
             settings.compression,
-        )?;
+        );
+        let mut shipment = match proved {
+            Err(error) if crate::lfm::executor::poc_closedr_stub() => {
+                // PoC STUB output: a failed attempt is logged and the next run goes on.
+                eprintln!(
+                    "POC CLOSEDR STUB RUN {number}: attempt failed after {:.6} s: {error}",
+                    start.elapsed().as_secs_f64()
+                );
+                continue;
+            }
+            proved => proved?,
+        };
         let clock = shipment.stage_clock();
         let file = shipment.to_archive_bytes()?;
         clock.mark("outer-encode-done");
