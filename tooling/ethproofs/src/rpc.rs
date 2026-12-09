@@ -445,9 +445,10 @@ fn read_method(body: &[u8]) -> Option<&'static str> {
         .find(|method| *method == call.method)
 }
 
-/// Whether `body` is a JSON-RPC reply with a result: valid JSON, no error
-/// member and a result that is not null (a node that lacks a block answers
-/// `eth_getBlockByNumber` with null).
+/// Whether `body` is a JSON-RPC reply with a result: one JSON object, no
+/// error member and a result that is not null (a node that lacks a block
+/// answers `eth_getBlockByNumber` with null). serde would also read the
+/// struct from an array, so the first byte must open an object.
 fn has_result(body: &[u8]) -> bool {
     use serde::de::IgnoredAny;
     #[derive(serde::Deserialize)]
@@ -457,8 +458,13 @@ fn has_result(body: &[u8]) -> bool {
         #[serde(default)]
         error: Option<IgnoredAny>,
     }
-    serde_json::from_slice::<Reply>(body)
-        .is_ok_and(|reply| reply.result.is_some() && reply.error.is_none())
+    let object = body
+        .iter()
+        .find(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+        == Some(&b'{');
+    object
+        && serde_json::from_slice::<Reply>(body)
+            .is_ok_and(|reply| reply.result.is_some() && reply.error.is_none())
 }
 
 /// A local connection whose every read and write ends by the deadline.
@@ -1552,6 +1558,7 @@ mod tests {
             Some((200, NOT_FOUND)),
             Some((200, r#"{"jsonrpc":"2.0","id":1,"result":null}"#)),
             Some((200, "<html>")),
+            Some((200, r#"["0x1"]"#)),
         ] {
             let (primary, primary_url) = match failure {
                 None => (None, refused()),
