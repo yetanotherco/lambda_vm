@@ -4933,7 +4933,7 @@ fn owner_receipts<'a>(
 /// PoC STUB: labels of a range's own lookup-table copies, past any group.
 const POC_EXTRA_LABEL: usize = 1000;
 
-/// PoC STUB (`LAMBDA_VM_POC_CLOSEDR=1`, timing only, UNSOUND): a range's
+/// PoC STUB (`POC_STUB_CLOSED_RANGE=1`, timing only, UNSOUND): a range's
 /// openings started at its own commit end, under challenges drawn from its
 /// own roots (a placeholder transcript), the last planned group held until
 /// the block's challenge (Bind) as the block bus's argument.
