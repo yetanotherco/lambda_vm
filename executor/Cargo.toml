@@ -5,18 +5,24 @@ edition = "2024"
 license.workspace = true
 
 [dependencies]
+num-bigint = "0.4.6"
 thiserror = "1.0.68"
 rustc-demangle = "0.1"
 ecsm = { path = "../crypto/ecsm" }
-# Host-side computation of non-constraining hints (modular inverse / sqrt) for the
-# `Hint` ecall — same k256 arithmetic the guest verifies against. Production code:
-# `compute_hint` runs in every proving execution of a hint-using guest.
+# The field calls' modular inverses (`fp381::inverse`), through k256's re-exported
+# big-integer arithmetic.
 k256 = { version = "0.13", default-features = false, features = ["arithmetic", "expose-field"] }
+
+# The fast engine's flat guest memory maps its regions anonymously (lazily
+# zeroed, unmapped on drop) rather than through the global allocator, which
+# could hand back a reused range it would then have to zero in full.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 proptest = "1.9"
-# Test-only: the guest-side syscall crate re-declares the `hint` selectors as `usize`
-# and they must stay equal to the `u64` copies here (see `hint_selectors_match_the_guest`).
+# Test-only: the guest-side syscall crate re-declares constants (the field calls'
+# moduli) that must stay equal to the copies here.
 # Unlike `crypto/crypto`'s and `ethrex-crypto`'s copies of this dep, it is NOT
 # target-gated, so it does build on the host — safe because the only guest-only items
 # (the `#[global_allocator]` and the `_start`/`main` entrypoint) are already

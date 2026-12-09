@@ -7,6 +7,8 @@
 # rejects anything else), so repointing ETHREX_REAL_BLOCK_NETWORK in the Makefile
 # cannot silently make a ~1 MB fixture committable.
 /tests/ethrex_mainnet_*.bin
+# The ethrex_gp2 guest's input, written by `make ethrex-gp2-real-block-input`.
+/tests/ethrex_gp2_*.bin
 /tests/ethrex_hoodi*.bin
 /tests/ethrex_sepolia_*.bin
 /tests/ethrex_bench_*.bin

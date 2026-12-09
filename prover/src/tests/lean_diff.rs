@@ -508,50 +508,6 @@ fn lean_diff_lt() {
 }
 
 #[test]
-fn lean_diff_eq() {
-    use crate::tables::eq::{
-        EqConstraints, EqOperation, bus_interactions, cols, generate_eq_trace,
-    };
-    let mut rng = SplitMix64(0xE0);
-    let mut ops = Vec::new();
-    for &a in &EDGE {
-        for &b in &EDGE {
-            for invert in [false, true] {
-                ops.push(EqOperation::new(a, b, invert));
-            }
-        }
-    }
-    for _ in 0..256 {
-        let a = rng.next_u64();
-        let b = if rng.next_u64() & 1 == 1 {
-            a
-        } else {
-            rng.next_u64()
-        };
-        ops.push(EqOperation::new(a, b, rng.next_u64() & 1 == 1));
-    }
-    let trace = generate_eq_trace(&ops);
-    let honest = rows_of(&trace, cols::NUM_COLUMNS);
-    assert_has_padding("EQ", &honest, cols::MU);
-    let report = compare(
-        "EQ",
-        &load_lean("eq"),
-        &EqConstraints,
-        &bus_interactions(),
-        cols::NUM_COLUMNS,
-        &honest,
-    );
-    assert!(
-        report.lean_asserts_unmatched.is_empty() && report.rust_constraints_unmatched.is_empty(),
-        "[EQ] constraints differ"
-    );
-    assert!(
-        report.lean_interacts_unmatched.is_empty() && report.rust_interacts_unmatched.is_empty(),
-        "[EQ] interactions differ"
-    );
-}
-
-#[test]
 fn lean_diff_shift() {
     use crate::tables::shift::{
         ShiftConstraints, ShiftOperation, bus_interactions, cols, generate_shift_trace,

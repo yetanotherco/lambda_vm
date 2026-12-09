@@ -18,12 +18,14 @@
 use core::arch::asm;
 
 #[cfg(target_arch = "riscv64")]
-use crate::syscalls::{PRIVATE_INPUT_START, SyscallNumbers};
+use crate::syscalls::{PRIVATE_INPUT_START, SyscallNumbers, private_input_len};
 
 /// EF IO: return a zero-copy pointer and size for the private input.
 ///
 /// Per the spec this function is idempotent, callable multiple times, and
 /// cannot fail. If `buf_size` is 0, the value of `buf_ptr` is unspecified.
+/// The size is the prover-written prefix clamped to the host's input cap, as
+/// every reader takes it (`syscalls::private_input_len`).
 /// Privacy of the input is the guest's responsibility; the VM does not
 /// enforce it.
 ///
@@ -35,20 +37,14 @@ use crate::syscalls::{PRIVATE_INPUT_START, SyscallNumbers};
 pub unsafe extern "C" fn read_input(buf_ptr: *mut *const u8, buf_size: *mut usize) {
     unsafe {
         let len_ptr = PRIVATE_INPUT_START as *const u32;
-        let len = core::ptr::read_volatile(len_ptr) as usize;
+        let len = private_input_len(core::ptr::read_volatile(len_ptr));
         *buf_ptr = (PRIVATE_INPUT_START + 4) as *const u8;
         *buf_size = len;
     }
 }
 
-/// EF IO: append `size` bytes from `output` to the public output.
-///
-/// Multiple calls concatenate. Per the spec this function cannot fail; in
-/// practice the executor enforces a total-output cap (see
-/// `MAX_PUBLIC_OUTPUT_TOTAL_SIZE` in `executor::vm::memory`). Exceeding it
-/// causes the executor to return an error and abort proving — not a graceful
-/// failure mode at the C boundary, but consistent with "cannot fail" for
-/// well-formed programs that stay under the limit.
+/// Append `size` bytes to public output. The executor enforces
+/// `MAX_PUBLIC_OUTPUT_TOTAL_SIZE` across all calls. Exceeding it aborts execution.
 ///
 /// # Safety
 ///

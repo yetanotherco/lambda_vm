@@ -1,35 +1,10 @@
-//! HALT (ECALL) table for program termination.
+//! HALT receives ECALL 93 on one row. MEMW zeroes the general-purpose registers at `2^32 - 1`
+//! and reads zero from x10 to enforce a successful exit. The CPU row limit
+//! ([`super::cpu::MAX_CPU_ROWS`]) keeps its accesses earlier than that timestamp.
 //!
-//! This is a single-row table that handles program termination via the `ecall`
-//! instruction with syscall number 93 (`sys_exit`).
-//!
-//! ## Columns
-//! - `timestamp`: DWordWL (2 columns) - timestamp at which to halt the program
-//! - `pc`: DWordWL (2 columns) - the `next_pc` the CPU wrote during the halting
-//!   instruction (consumed off the `memory` bus and replaced by the padding PC=1)
-//!
-//! ## Bus Interactions
-//! - **Receiver**: ECALL bus - receives `[timestamp, cast(rv1, DWordWL)]` from CPU
-//!   when the ECALL flag is set (rv1 must be 93 = sys_exit)
-//! - **Sender**: MEMW bus - 31 register finalization interactions at `ts = 2^32-1`:
-//!   - x1-x9: write 0 (zeroize lo GPRs)
-//!   - x10: read with old=0 (enforce exit_code=0; non-zero → bus imbalance → proof failure)
-//!   - x11-x31: write 0 (zeroize hi GPRs)
-//! - **`memory` bus (PC finalization, per spec halt:c:consume_pc/emit_pc)**: at
-//!   `ts = timestamp + 1` the chip *consumes* the real `next_pc` the CPU wrote for
-//!   the halting instruction and *re-emits* `pc = 1`. This bridges the last real PC
-//!   write to the CPU padding rows (which all carry PC=1); the padding chain then
-//!   carries PC=1 to the REGISTER table's final token. x255 is therefore NOT
-//!   finalized via MEMW at `2^32-1` anymore.
-//!
-//! `2^32-1` is the largest `Word` timestamp (spec `halt.toml`). Every CPU
-//! timestamp stays below it: an epoch has at most
-//! [`super::cpu::MAX_CPU_ROWS`] CPU rows, whose last access is at `4·N + 2`.
-//!
-//! Corresponding MEMW table rows are generated in trace_builder.
-//!
-//! ## Padding
-//! Single-row table (2^0 = 1), no padding needed.
+//! At `T+1`, consume the CPU's last next PC token and produce sentinel PC 1. This lets the
+//! padding chain reach REGISTER's final token. Omitting the bridge would leave the last real PC
+//! or the padding PC unmatched.
 
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity, Packing};
 use stark::trace::TraceTable;
@@ -67,10 +42,9 @@ pub mod cols {
 /// Generates the HALT trace table from the halt timestamp.
 ///
 /// This produces a single-row table with the timestamp split into DWordWL format.
-/// The HALT table expects exactly one ECALL per execution: the executor stops on the
-/// first ECALL, so a valid trace always contains exactly one. If a program had multiple
-/// ECALLs, the CPU would send multiple bus interactions but HALT only receives one,
-/// causing a bus imbalance and proof failure.
+/// The HALT table holds exactly one row: the executor stops at the first halt call
+/// (ECALL 93), and the register chain allows one HALT row (two would produce the
+/// same register at the same timestamp twice). Other ECALLs go to their own tables.
 pub fn generate_halt_trace(
     timestamp: u64,
     next_pc: u64,
@@ -158,16 +132,54 @@ fn halt_write_bus_values(base_addr: u64, value_lo: u64) -> Vec<BusValue> {
     ]
 }
 
-/// Creates all bus interactions for the HALT table.
-///
-/// - **ECALL receiver**: receives `[timestamp, cast(rv1, DWordWL)]` from CPU
-/// - **MEMW senders** (31 total): register finalization at `ts = 2^32-1`
-///   - x1-x9: write 0 (zeroize lo GPRs)
-///   - x10: read with old=0 (enforce exit_code=0)
-///   - x11-x31: write 0 (zeroize hi GPRs)
-/// - **`memory` bus (4 total)**: consume_pc (x2) + emit_pc (x2) at `ts = timestamp+1`,
-///   bridging the last real PC write to the PC=1 padding chain.
+/// HALT's interactions: the ECALL receiver, the 31 register finalizations
+/// (MEMW sends the residual register table takes), and the PC bridge on
+/// [`BusId::Reg`]: consume the CPU's last next PC at `T+1` and produce the
+/// sentinel PC 1, both on x255.
 pub fn bus_interactions() -> Vec<BusInteraction> {
+    let mut interactions = finalization_interactions();
+    let ts_plus_one = || {
+        BusValue::linear(vec![
+            LinearTerm::Column {
+                coefficient: 1,
+                column: cols::TIMESTAMP_0,
+            },
+            LinearTerm::Column {
+                coefficient: 1 << 32,
+                column: cols::TIMESTAMP_1,
+            },
+            LinearTerm::Constant(1),
+        ])
+    };
+    let column = |c: usize| BusValue::Packed {
+        start_column: c,
+        packing: Packing::Direct,
+    };
+    interactions.push(BusInteraction::sender(
+        BusId::Reg,
+        Multiplicity::One,
+        vec![
+            BusValue::constant(255),
+            ts_plus_one(),
+            column(cols::PC_0),
+            column(cols::PC_1),
+        ],
+    ));
+    interactions.push(BusInteraction::receiver(
+        BusId::Reg,
+        Multiplicity::One,
+        vec![
+            BusValue::constant(255),
+            ts_plus_one(),
+            BusValue::constant(1),
+            BusValue::constant(0),
+        ],
+    ));
+    interactions
+}
+
+/// The ECALL receiver and the 31 register finalizations (MEMW sends).
+fn finalization_interactions() -> Vec<BusInteraction> {
     let mut interactions = Vec::with_capacity(36);
 
     // ECALL receiver: receives [timestamp, cast(rv1, DWordWL)] from CPU
@@ -213,59 +225,6 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
             BusId::Memw,
             Multiplicity::One,
             halt_write_bus_values(2 * i, 0),
-        ));
-    }
-
-    // PC finalization on the low-level `memory` token bus at ts = timestamp + 1
-    // (per spec halt:c:consume_pc / halt:c:emit_pc). The CPU's halting row wrote
-    // its real `next_pc` to x255 (addresses 510/511) at this same timestamp; we
-    // consume it (sender, +1) and re-emit pc=1 (receiver, -1) so the CPU padding
-    // rows — which all carry pc=1 — chain cleanly to the REGISTER final token.
-    // `value` layout on the bus: [is_register, addr_lo, addr_hi, ts_lo, ts_hi, value].
-    let ts_plus_one_lo = || {
-        BusValue::linear(vec![
-            LinearTerm::Column {
-                coefficient: 1,
-                column: cols::TIMESTAMP_0,
-            },
-            LinearTerm::Constant(1),
-        ])
-    };
-    let ts_hi = || BusValue::Packed {
-        start_column: cols::TIMESTAMP_1,
-        packing: Packing::Direct,
-    };
-    for (addr, pc_col) in [(510u64, cols::PC_0), (511u64, cols::PC_1)] {
-        // consume_pc (sender, +1): consume the real next_pc the CPU wrote.
-        interactions.push(BusInteraction::sender(
-            BusId::Memory,
-            Multiplicity::One,
-            vec![
-                BusValue::constant(1),
-                BusValue::constant(addr),
-                BusValue::constant(0),
-                ts_plus_one_lo(),
-                ts_hi(),
-                BusValue::Packed {
-                    start_column: pc_col,
-                    packing: Packing::Direct,
-                },
-            ],
-        ));
-    }
-    for (addr, value) in [(510u64, 1u64), (511u64, 0u64)] {
-        // emit_pc (receiver, -1): re-emit pc = 1 (value [1, 0]).
-        interactions.push(BusInteraction::receiver(
-            BusId::Memory,
-            Multiplicity::One,
-            vec![
-                BusValue::constant(1),
-                BusValue::constant(addr),
-                BusValue::constant(0),
-                ts_plus_one_lo(),
-                ts_hi(),
-                BusValue::constant(value),
-            ],
         ));
     }
 

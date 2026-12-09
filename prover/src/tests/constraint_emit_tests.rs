@@ -157,7 +157,6 @@ fn check_emit<T: EmitBody>(label: &str, body: &T, max_degree: usize) {
 // templates.rs: IS_BIT
 // =============================================================================
 
-#[test]
 fn emit_is_bit_folder_capture_agree() {
     emit_body!(Uncond, 1, |b| { emit_is_bit(b, 0, 7, None) });
     check_emit("is_bit_unconditional", &Uncond, 2);
@@ -176,7 +175,6 @@ fn check_add_pair_case<T: EmitBody>(label: &str, body: &T, conditional: bool) {
     check_emit(label, body, max_degree);
 }
 
-#[test]
 fn emit_add_pair_conditional_dword() {
     emit_body!(Body, 2, |b| {
         emit_add_pair(
@@ -191,7 +189,6 @@ fn emit_add_pair_conditional_dword() {
     check_add_pair_case("add_pair_conditional_dword", &Body, true);
 }
 
-#[test]
 fn emit_add_pair_linear_unconditional() {
     // DWordHL repack lhs; negative-coefficient + constant linear rhs —
     // exercises const_signed on both signs.
@@ -220,7 +217,6 @@ fn emit_add_pair_linear_unconditional() {
     check_add_pair_case("add_pair_linear_unconditional", &Body, false);
 }
 
-#[test]
 fn emit_add_pair_conditional_whh_sum() {
     // DWordBL lhs + constant, DWordWHH sum: the KECCAK state_ptr shape.
     emit_body!(Body, 2, |b| {
@@ -236,7 +232,6 @@ fn emit_add_pair_conditional_whh_sum() {
     check_add_pair_case("add_pair_conditional_whh_sum", &Body, true);
 }
 
-#[test]
 fn emit_add_pair_multi_cond_bytes() {
     // Multi-column condition (flag sum), Word + Constant operands, and a
     // DWordBL byte-repacked sum — the remaining AddOperand variants.
@@ -257,13 +252,11 @@ fn emit_add_pair_multi_cond_bytes() {
 // cpu.rs: decode / assumption constraints
 // =============================================================================
 
-#[test]
 fn emit_product_zero_folder_capture_agree() {
     emit_body!(Body, 1, |b| { emit_product_zero(b, 0, 12, 17) });
     check_emit("product_zero", &Body, 2);
 }
 
-#[test]
 fn emit_arg2_exclusive_folder_capture_agree() {
     emit_body!(Body0, 1, |b| { emit_arg2_exclusive(b, 0, cols::IMM_0) });
     check_emit("arg2_exclusive_imm0", &Body0, 3);
@@ -272,13 +265,11 @@ fn emit_arg2_exclusive_folder_capture_agree() {
     check_emit("arg2_exclusive_imm1", &Body1, 3);
 }
 
-#[test]
 fn emit_mem_flags_bit_folder_capture_agree() {
     emit_body!(Body, 1, |b| { emit_mem_flags_bit(b, 0) });
     check_emit("mem_flags_bit", &Body, 3);
 }
 
-#[test]
 fn emit_reg_not_read_is_zero_folder_capture_agree() {
     emit_body!(Body, 1, |b| {
         emit_reg_not_read_is_zero(b, 0, cols::READ_REGISTER1, cols::RV1_0)
@@ -295,7 +286,6 @@ fn emit_reg_not_read_is_zero_folder_capture_agree() {
 // cpu.rs: alu / mem / branch groups
 // =============================================================================
 
-#[test]
 fn emit_arg2_folder_capture_agree() {
     emit_body!(Body0, 1, |b| { emit_arg2(b, 0, 0) });
     check_emit("arg2_word0", &Body0, 2);
@@ -303,7 +293,6 @@ fn emit_arg2_folder_capture_agree() {
     check_emit("arg2_word1", &Body1, 2);
 }
 
-#[test]
 fn emit_rvd_eq_res_folder_capture_agree() {
     emit_body!(Body0, 1, |b| { emit_rvd_eq_res(b, 0, 0) });
     check_emit("rvd_eq_res_word0", &Body0, 2);
@@ -311,20 +300,39 @@ fn emit_rvd_eq_res_folder_capture_agree() {
     check_emit("rvd_eq_res_word1", &Body1, 2);
 }
 
-#[test]
 fn emit_branch_rvd_pair_folder_capture_agree() {
     emit_body!(Body, 2, |b| { emit_branch_rvd_pair(b, 0) });
     check_emit("branch_rvd_pair", &Body, 3);
 }
 
-#[test]
 fn emit_branch_cond_folder_capture_agree() {
     emit_body!(Body, 1, |b| { emit_branch_cond(b, 0) });
     check_emit("branch_cond", &Body, 3);
 }
 
-#[test]
 fn emit_next_pc_add_pair_folder_capture_agree() {
     emit_body!(Body, 2, |b| { emit_next_pc_add_pair(b, 0) });
     check_emit("next_pc_add_pair", &Body, 3);
+}
+
+/// The folder and the capture agree on each emitted constraint, one case per
+/// emit above; a failure names every case that failed.
+#[test]
+fn the_folder_and_the_capture_agree_on_every_emit() {
+    crate::tables::run_cases!(
+        emit_is_bit_folder_capture_agree,
+        emit_add_pair_conditional_dword,
+        emit_add_pair_linear_unconditional,
+        emit_add_pair_conditional_whh_sum,
+        emit_add_pair_multi_cond_bytes,
+        emit_product_zero_folder_capture_agree,
+        emit_arg2_exclusive_folder_capture_agree,
+        emit_mem_flags_bit_folder_capture_agree,
+        emit_reg_not_read_is_zero_folder_capture_agree,
+        emit_arg2_folder_capture_agree,
+        emit_rvd_eq_res_folder_capture_agree,
+        emit_branch_rvd_pair_folder_capture_agree,
+        emit_branch_cond_folder_capture_agree,
+        emit_next_pc_add_pair_folder_capture_agree,
+    );
 }

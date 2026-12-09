@@ -17,8 +17,6 @@
 
 use std::collections::HashMap;
 
-use crypto::fiat_shamir::default_transcript::DefaultTranscript;
-use math::field::element::FieldElement;
 use stark::constraints::builder::EmptyConstraints;
 use stark::lookup::{
     AirWithBuses, AuxiliaryTraceBuildData, BusInteraction, BusValue, LinearTerm, Multiplicity,
@@ -26,12 +24,11 @@ use stark::lookup::{
 };
 use stark::proof::options::ProofOptions;
 use stark::trace::TraceTable;
-use stark::traits::AIR;
-use stark::verifier::{IsStarkVerifier, Verifier};
 
 use crate::tables::branch::{BranchOperation, bus_interactions, cols, generate_branch_trace};
 use crate::tables::types::{BusId, FE, GoldilocksExtension, GoldilocksField};
-use crate::test_utils::{create_branch_air, multi_prove_ram};
+use crate::test_utils::create_branch_air;
+use crate::tests::ml_harness::{MlTable, verifies};
 
 type F = GoldilocksField;
 type E = GoldilocksExtension;
@@ -213,47 +210,39 @@ fn prove_and_verify(rows: &[Row], victim: Option<u64>) -> bool {
     for (r, row) in rows.iter().enumerate() {
         branch_data[r * cols::NUM_COLUMNS..(r + 1) * cols::NUM_COLUMNS].copy_from_slice(row);
     }
-    let mut branch_trace = TraceTable::new_main(branch_data, cols::NUM_COLUMNS, 1);
+    let branch_trace = TraceTable::new_main(branch_data, cols::NUM_COLUMNS, 1);
     let branch_air = create_branch_air(&opts);
 
-    let mut pairs: Vec<(
-        &dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>,
-        _,
-        _,
-    )> = vec![(&branch_air, &mut branch_trace, &())];
-    for (a, t) in airs.iter().zip(traces.iter_mut()) {
-        pairs.push((a, t, &()));
+    let mut tables = vec![MlTable::new(&branch_air, &branch_trace)];
+    for (a, t) in airs.iter().zip(traces.iter()) {
+        tables.push(MlTable::new(a, t));
     }
-    let proof = multi_prove_ram(pairs, &mut DefaultTranscript::<E>::new(&[])).unwrap();
-
-    let mut air_refs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> =
-        vec![&branch_air];
-    for a in &airs {
-        air_refs.push(a);
-    }
-    Verifier::multi_verify(
-        &air_refs,
-        &proof,
-        &mut DefaultTranscript::<E>::new(&[]),
-        &FieldElement::zero(),
-    )
+    verifies(&tables)
 }
 
 /// Positive control: an honest BRANCH row answering the CPU verifies.
-#[test]
 fn control_honest_row_verifies() {
     assert!(prove_and_verify(&[honest_row()], None));
 }
 
 /// Control: an out-of-range IS_HALFWORD send with no twin has no receiver.
-#[test]
 fn control_out_of_range_victim_is_rejected() {
     assert!(!prove_and_verify(&[honest_row()], Some(HALF)));
 }
 
 /// Regression: the `μ = −1` twin can no longer absorb the victim's
 /// IS_HALFWORD[2^16] (accepted before BRANCH's μ was bounded).
-#[test]
 fn regression_negative_mu_twin_cannot_absorb_victim() {
     assert!(!prove_and_verify(&[honest_row(), twin_row()], Some(HALF)));
+}
+
+/// Each control above is accepted and each forgery refused, one case per
+/// test function; a failure names every case that failed.
+#[test]
+fn branch_multiplicity_poc_cases_hold() {
+    crate::tables::run_cases!(
+        control_honest_row_verifies,
+        control_out_of_range_victim_is_rejected,
+        regression_negative_mu_twin_cannot_absorb_victim,
+    );
 }

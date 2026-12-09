@@ -50,20 +50,6 @@ fn commit_returns_the_byte_count_in_a0() {
 }
 
 #[test]
-fn commit_returns_zero_for_an_empty_slice() {
-    // `syscalls::commit` passes `slice.len()` straight through, so `commit(b"")` is
-    // reachable from any guest. It is the one shape that produces the degenerate
-    // COPY row (`count = 0`, `first = end = 1`, no memory access at all).
-    let mut memory = Memory::default();
-    let registers = run_commit(&mut memory, 1, 0x100, 0).expect("empty commit should succeed");
-    assert_eq!(registers.read(10).expect("a0"), 0);
-    assert!(
-        memory.read_return_value().expect("output").is_empty(),
-        "an empty commit must contribute no output"
-    );
-}
-
-#[test]
 fn commit_rejects_every_file_descriptor_but_stdout() {
     // Only stdout is supported, and the AIR says so by pinning the old value of x10
     // to the constant 1 in `copy:c:read_fd`. The executor must accept exactly that

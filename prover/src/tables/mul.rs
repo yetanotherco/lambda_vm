@@ -34,8 +34,9 @@
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity, Packing};
 use stark::trace::TraceTable;
 
-use std::collections::HashMap;
+use super::trace_hash::{OpMap, trace_hash_state};
 
+use super::gpack::{TraceForm, WidthHint, generate_main};
 use super::types::{
     BusId, GoldilocksExtension, GoldilocksField, INV_2_32, INV_2_64, INV_2_96, INV_2_128, MU_MAX,
     NEG_INV_2_16, NEG_INV_2_32, NEG_INV_2_48, NEG_INV_2_64, NEG_INV_2_80, NEG_INV_2_96,
@@ -295,7 +296,7 @@ impl MulOperation {
 pub fn dedup_mul_rows(
     operations: &[(MulOperation, bool)],
 ) -> Vec<(MulOperation, MulMultiplicities)> {
-    let mut op_map: HashMap<MulOperation, MulMultiplicities> = HashMap::new();
+    let mut op_map: OpMap<MulOperation, MulMultiplicities> = OpMap::with_hasher(trace_hash_state());
     for (op, wants_hi) in operations {
         let entry = op_map.entry(op.clone()).or_default();
         if *wants_hi {
@@ -330,50 +331,54 @@ pub fn dedup_mul_rows(
 pub fn generate_mul_trace(
     operations: &[(MulOperation, bool)],
 ) -> TraceTable<GoldilocksField, GoldilocksExtension> {
+    generate_mul_trace_as(operations, TraceForm::Wide)
+}
+
+/// The widths MUL traces needed so far in this process (`tables::gpack`).
+pub(crate) static WIDTHS: WidthHint = WidthHint::new();
+
+/// [`generate_mul_trace`] in `form` (`tables::gpack`).
+pub fn generate_mul_trace_as(
+    operations: &[(MulOperation, bool)],
+    form: TraceForm,
+) -> TraceTable<GoldilocksField, GoldilocksExtension> {
     let unique_ops = dedup_mul_rows(operations);
     let num_rows = unique_ops.len().next_power_of_two().max(4);
-    let mut trace = TraceTable::new_main(
-        crate::tables::types::zeroed_fe_vec(num_rows * cols::NUM_COLUMNS),
-        cols::NUM_COLUMNS,
-        1,
-    );
-    let table = &mut trace.main_table;
+    generate_main!(form, &WIDTHS, num_rows, cols::NUM_COLUMNS, |table| {
+        for (row_idx, (op, multiplicities)) in unique_ops.iter().enumerate() {
+            // Compute product
+            let (lo, hi) = op.compute_product();
 
-    for (row_idx, (op, multiplicities)) in unique_ops.iter().enumerate() {
-        // Compute product
-        let (lo, hi) = op.compute_product();
+            // Fill lhs as DWordHL (4 halfwords)
+            table.set_dword_hl(row_idx, cols::LHS_0, op.lhs);
+            table.set_bool(row_idx, cols::LHS_SIGNED, op.lhs_signed);
 
-        // Fill lhs as DWordHL (4 halfwords)
-        table.set_dword_hl(row_idx, cols::LHS_0, op.lhs);
-        table.set_bool(row_idx, cols::LHS_SIGNED, op.lhs_signed);
+            // Fill rhs as DWordHL (4 halfwords)
+            table.set_dword_hl(row_idx, cols::RHS_0, op.rhs);
+            table.set_bool(row_idx, cols::RHS_SIGNED, op.rhs_signed);
 
-        // Fill rhs as DWordHL (4 halfwords)
-        table.set_dword_hl(row_idx, cols::RHS_0, op.rhs);
-        table.set_bool(row_idx, cols::RHS_SIGNED, op.rhs_signed);
+            // Fill lo as DWordHL (4 halfwords)
+            table.set_dword_hl(row_idx, cols::LO_0, lo);
 
-        // Fill lo as DWordHL (4 halfwords)
-        table.set_dword_hl(row_idx, cols::LO_0, lo);
+            // Fill hi as DWordHL (4 halfwords)
+            table.set_dword_hl(row_idx, cols::HI_0, hi);
 
-        // Fill hi as DWordHL (4 halfwords)
-        table.set_dword_hl(row_idx, cols::HI_0, hi);
+            // Fill auxiliary columns
+            table.set_bool(row_idx, cols::LHS_IS_NEGATIVE, op.lhs_is_negative());
+            table.set_bool(row_idx, cols::RHS_IS_NEGATIVE, op.rhs_is_negative());
 
-        // Fill auxiliary columns
-        table.set_bool(row_idx, cols::LHS_IS_NEGATIVE, op.lhs_is_negative());
-        table.set_bool(row_idx, cols::RHS_IS_NEGATIVE, op.rhs_is_negative());
+            // Fill raw_product columns
+            let raw = op.compute_raw_products();
+            table.set_u64(row_idx, cols::RAW_PRODUCT_0, raw[0]);
+            table.set_u64(row_idx, cols::RAW_PRODUCT_1, raw[1]);
+            table.set_u64(row_idx, cols::RAW_PRODUCT_2, raw[2]);
+            table.set_u64(row_idx, cols::RAW_PRODUCT_3, raw[3]);
 
-        // Fill raw_product columns
-        let raw = op.compute_raw_products();
-        table.set_u64(row_idx, cols::RAW_PRODUCT_0, raw[0]);
-        table.set_u64(row_idx, cols::RAW_PRODUCT_1, raw[1]);
-        table.set_u64(row_idx, cols::RAW_PRODUCT_2, raw[2]);
-        table.set_u64(row_idx, cols::RAW_PRODUCT_3, raw[3]);
-
-        // Fill multiplicities (ALU bus, lo/hi)
-        table.set_u64(row_idx, cols::MU_LO, multiplicities.mu_lo);
-        table.set_u64(row_idx, cols::MU_HI, multiplicities.mu_hi);
-    }
-
-    trace
+            // Fill multiplicities (ALU bus, lo/hi)
+            table.set_u64(row_idx, cols::MU_LO, multiplicities.mu_lo);
+            table.set_u64(row_idx, cols::MU_HI, multiplicities.mu_hi);
+        }
+    })
 }
 
 // =========================================================================
@@ -426,15 +431,9 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
         ],
     ));
 
-    // -------------------------------------------------------------------------
-    // IS_BYTE[μ_lo], IS_BYTE[μ_hi] = ARE_BYTES[μ_lo, μ_hi] | 1.
-    // Every check below fires with μ_lo + μ_hi, so the multiplicities themselves
-    // must be bounded and non-negative. Otherwise μ_lo = 1, μ_hi = −1 receives a
-    // `lo` lookup with all range checks off (forged product),
-    // and an honest μ_hi = 1 copy of the row cancels the stray −1.
-    // Both checks share the spec's default `cond` (1), so they batch into one
-    // interaction; padding rows send ARE_BYTES[0, 0]. See `MU_MAX`.
-    // -------------------------------------------------------------------------
+    // Check both multiplicities with AreBytes at weight 1. Every range lookup below uses their sum.
+    // Opposite signed weights could otherwise receive a product on ALU while disabling all of its
+    // range checks. Padding sends AreBytes[0, 0]. See `MU_MAX`.
     interactions.push(BusInteraction::sender(
         BusId::AreBytes,
         Multiplicity::One,
@@ -450,11 +449,8 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
         ],
     ));
 
-    // -------------------------------------------------------------------------
-    // IS_HALF lookups for lhs/rhs INPUT range checks (multiplicity: mu_lo + mu_hi).
-    // The bus binds only the packed 32-bit words, so without these the input
-    // half-limbs are free (non-canonical halves re-packing to the same word).
-    // -------------------------------------------------------------------------
+    // IS_HALF bounds the input limbs at `mu_lo + mu_hi`. ALU matches only their packed words, so
+    // without these checks different half-limbs could encode the same input and change its product.
     for col in [
         cols::LHS_0,
         cols::LHS_1,

@@ -1,20 +1,11 @@
-//! Flat intermediate representation (IR) for captured transition constraints.
+//! Flat, topologically ordered transition constraints with one root per
+//! constraint. [`crate::constraint_ir::builder`] captures the program and
+//! [`crate::constraint_ir::interp`] evaluates it.
 //!
-//! A [`ConstraintProgram`] is a topologically ordered list of [`Op`] nodes plus
-//! a per-constraint root id. It is produced by the builder capture front-end
-//! (see [`crate::constraint_ir::builder`]) and consumed by the CPU interpreter
-//! (see [`crate::constraint_ir::interp`]).
-//!
-//! The IR is generic over a field tower `<F, E>` (default: the Goldilocks base
-//! field and its degree-3 extension). Each node carries a [`Dim`] tag
-//! distinguishing base-field values ([`Dim::Base`]) from extension-field values
-//! ([`Dim::Ext`]). Field constants live in side tables (`base_consts` /
-//! `ext_consts`) referenced by index, so [`Op`] stays a plain `Copy + Eq + Hash`
-//! payload of `u32`s with no bounds on `F`/`E` — this keeps the builder's
-//! `(Op, Dim)` common-subexpression map cheap and correct regardless of the
-//! field (`FieldElement` values would otherwise poison that key type, since
-//! non-canonical representations compare equal under `PartialEq` but hash
-//! differently).
+//! Each node's [`Dim`] selects the base or extension field. Constants are
+//! indexed through side tables so [`Op`] can be hashed with its dimension.
+//! Do not key common subexpressions by raw field values: equal field elements
+//! can have different noncanonical representations.
 
 use math::field::element::FieldElement;
 use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as GoldilocksExtension;
@@ -99,6 +90,13 @@ pub struct ConstraintProgram<F: IsField = GoldilocksField, E: IsField = Goldiloc
     /// The prover interpreter writes these into `base_evals`; the rest (LogUp,
     /// always [`Dim::Ext`]) go into `ext_evals[num_base..]`.
     pub num_base: usize,
+    /// The indices below `roots.len()` the capture saw emitted more than once
+    /// (their root is the first expression) or never (their root the zero
+    /// node), in increasing order: empty for a well-formed body. A layout
+    /// refuses a program with any
+    /// ([`crate::constraints::builder::check_captured_constraints`]). A
+    /// program read back from an artifact carries none.
+    pub emit_faults: Vec<usize>,
 }
 
 impl<F: IsField, E: IsField> ConstraintProgram<F, E> {

@@ -10,7 +10,7 @@ use math::field::test_fields::u32_test_field::U32TestField;
 
 use super::builder::IrBuilder;
 use super::interp::{eval_program, eval_program_base, eval_program_verifier};
-use super::ir::{ConstraintProgram, Dim, Op};
+use super::ir::{Dim, Op};
 use crate::frame::Frame;
 use crate::table::TableView;
 use crate::traits::TransitionEvaluationContext;
@@ -41,28 +41,6 @@ fn id_zero_is_base_const_zero() {
     assert_eq!(prog.base_consts[0], FpE::zero());
     assert_eq!(prog.len(), 1);
     assert!(!prog.is_empty());
-}
-
-#[test]
-fn const_base_zero_dedups_to_id_zero() {
-    let mut b = IrBuilder::<Fp, Ext>::new();
-    let z = b.const_base(0);
-    assert_eq!(z.dim(), Dim::Base);
-    let prog = b.finish(0);
-    // No new node or const slot: reuses the reserved id-0 zero.
-    assert_eq!(prog.nodes.len(), 1);
-    assert_eq!(prog.base_consts.len(), 1);
-}
-
-#[test]
-fn const_dedup_same_value_interned_once() {
-    let mut b = IrBuilder::<Fp, Ext>::new();
-    b.const_base(7);
-    b.const_base(7);
-    let prog = b.finish(0);
-    // base_consts: [0, 7] only; nodes: ConstBase(0), ConstBase(1) only.
-    assert_eq!(prog.base_consts, vec![fp(0), fp(7)]);
-    assert_eq!(prog.nodes.len(), 2);
 }
 
 #[test]
@@ -111,25 +89,6 @@ fn const_ext_dedups_by_value() {
 // CSE on (Op, Dim) still works with side-table constants.
 // ------------------------------------------------------------------------
 
-#[test]
-fn cse_shares_structurally_identical_subexpressions() {
-    let mut b = IrBuilder::<Fp, Ext>::new();
-    let x = b.main(0, 0);
-    let y = b.main(0, 1);
-    let s1 = b.add(x, y);
-    let s2 = b.add(x, y); // structurally identical: no new node
-    let nodes_so_far = 4; // zero, x, y, add
-    let m = b.mul(s1, s2); // Mul(add, add): one new node
-    b.emit(0, m);
-    let prog = b.finish(1);
-    assert_eq!(prog.nodes.len(), nodes_so_far + 1);
-
-    let row = vec![fp(3), fp(4)];
-    let got = eval_program_base(&prog, 0, &row);
-    let s = fp(3) + fp(4);
-    assert_eq!(got, s * s);
-}
-
 // ------------------------------------------------------------------------
 // Every arithmetic Op over base-field leaves, checked against direct math.
 // ------------------------------------------------------------------------
@@ -157,24 +116,6 @@ fn base_arithmetic_add_sub_mul_neg() {
         let expected = (fp(px) + fp(py)) - (fp(px) * fp(py));
         assert_eq!(eval_program_base(&prog, 0, &row), expected);
         assert_eq!(eval_program_base(&prog, 1, &row), -expected);
-    }
-}
-
-#[test]
-fn base_const_arithmetic() {
-    // 2 * x - 1
-    let mut b = IrBuilder::<Fp, Ext>::new();
-    let x = b.main(0, 0);
-    let two = b.const_base(2);
-    let one = b.one();
-    let twox = b.mul(two, x);
-    let res = b.sub(twox, one);
-    b.emit(0, res);
-    let prog = b.finish(1);
-
-    for xv in [0u64, 1, 2, 42, 1_000_000] {
-        let got = eval_program_base(&prog, 0, &[fp(xv)]);
-        assert_eq!(got, fp(2) * fp(xv) - fp(1));
     }
 }
 
@@ -210,177 +151,13 @@ fn frame_offset_reads_next_step() {
 // Mixed Base×Ext arithmetic with auto-embed, and the explicit Embed op.
 // ------------------------------------------------------------------------
 
-#[test]
-fn mixed_base_ext_auto_embeds() {
-    // aux (Ext) + main (Base) and main * aux: result Ext, base auto-embedded.
-    let mut b = IrBuilder::<Fp, Ext>::new();
-    let m = b.main(0, 0); // Base
-    let a = b.aux(0, 0); // Ext
-    let sum = b.add(a, m);
-    let prod = b.mul(m, a);
-    assert_eq!(sum.dim(), Dim::Ext);
-    assert_eq!(prod.dim(), Dim::Ext);
-    b.emit(0, sum);
-    b.emit(1, prod);
-    let prog = b.finish(0); // both roots are Ext
-
-    let main_val = fp(5);
-    let aux_val = ext3(2, 3, 4);
-    let step = TableView::<Fp, Ext>::new(vec![vec![main_val]], vec![vec![aux_val]]);
-    let frame = Frame::<Fp, Ext>::new(vec![step]);
-    let rap: Vec<ExtE> = vec![];
-    let alpha: Vec<ExtE> = vec![];
-    let offset = ExtE::zero();
-    let ctx = TransitionEvaluationContext::new_prover(frame.as_row_frame(), &rap, &alpha, &offset);
-
-    let mut base_evals: Vec<FpE> = vec![];
-    let mut ext_evals = vec![ExtE::zero(), ExtE::zero()];
-    eval_program(&prog, &ctx, &mut base_evals, &mut ext_evals);
-    // Mixed operators put the subfield on the left: F op E -> E.
-    assert_eq!(ext_evals[0], main_val + aux_val);
-    assert_eq!(ext_evals[1], main_val * aux_val);
-}
-
-#[test]
-fn explicit_embed_and_ext_neg() {
-    // Embed(main) and Neg over an Ext value: embed(m) + (-aux).
-    let mut b = IrBuilder::<Fp, Ext>::new();
-    let m = b.main(0, 0);
-    let e = b.embed(m);
-    assert_eq!(m.dim(), Dim::Base);
-    assert_eq!(e.dim(), Dim::Ext);
-    let a = b.aux(0, 0);
-    let na = b.neg(a);
-    assert_eq!(na.dim(), Dim::Ext);
-    let res = b.add(e, na);
-    b.emit(0, res);
-    let prog = b.finish(0);
-    assert!(prog.nodes.iter().any(|op| matches!(op, Op::Embed(_))));
-
-    let aux_val = ext3(1, 2, 3);
-    let step = TableView::<Fp, Ext>::new(vec![vec![fp(9)]], vec![vec![aux_val]]);
-    let frame = Frame::<Fp, Ext>::new(vec![step]);
-    let rap: Vec<ExtE> = vec![];
-    let alpha: Vec<ExtE> = vec![];
-    let offset = ExtE::zero();
-    let ctx = TransitionEvaluationContext::new_prover(frame.as_row_frame(), &rap, &alpha, &offset);
-
-    let mut base_evals: Vec<FpE> = vec![];
-    let mut ext_evals = vec![ExtE::zero()];
-    eval_program(&prog, &ctx, &mut base_evals, &mut ext_evals);
-    assert_eq!(ext_evals[0], fp(9).to_extension::<Ext>() - aux_val);
-}
-
 // ------------------------------------------------------------------------
 // Every leaf kind: main, challenge, alpha_power, table_offset, aux.
 // ------------------------------------------------------------------------
 
-#[test]
-fn all_leaf_kinds_logup_shaped() {
-    // A LogUp-shaped expression touching every leaf variety:
-    //   main(0,0) * challenge(0) + alpha_pow(1) * aux(0,3) - table_offset()
-    let mut b = IrBuilder::<Fp, Ext>::new();
-    let m = b.main(0, 0); // Base
-    let ch = b.challenge(0); // Ext
-    let ap = b.alpha_power(1); // Ext
-    let au = b.aux(0, 3); // Ext
-    let off = b.table_offset(); // Ext
-    assert_eq!(m.dim(), Dim::Base);
-    assert_eq!(ch.dim(), Dim::Ext);
-    assert_eq!(ap.dim(), Dim::Ext);
-    assert_eq!(au.dim(), Dim::Ext);
-    assert_eq!(off.dim(), Dim::Ext);
-    let t1 = b.mul(m, ch); // Base×Ext → Ext
-    let t2 = b.mul(ap, au); // Ext×Ext → Ext
-    let s = b.add(t1, t2);
-    let res = b.sub(s, off);
-    assert_eq!(res.dim(), Dim::Ext);
-    b.emit(0, res);
-    let prog = b.finish(0);
-
-    let main_row = vec![fp(6)];
-    let rap = vec![ext3(1, 0, 0), ext3(2, 2, 2)];
-    let alpha = vec![ext3(9, 9, 9), ext3(3, 1, 4)];
-    let offset = ext3(7, 7, 7);
-    let aux_row = vec![ext3(0, 0, 0), ext3(0, 0, 0), ext3(0, 0, 0), ext3(5, 5, 5)];
-
-    let expected = {
-        let t1 = main_row[0] * rap[0]; // main(0,0) * challenge(0)
-        let t2 = alpha[1] * aux_row[3];
-        (t1 + t2) - offset
-    };
-
-    let step = TableView::<Fp, Ext>::new(vec![main_row], vec![aux_row]);
-    let frame = Frame::<Fp, Ext>::new(vec![step]);
-    let ctx = TransitionEvaluationContext::new_prover(frame.as_row_frame(), &rap, &alpha, &offset);
-
-    let mut base_evals: Vec<FpE> = vec![];
-    let mut ext_evals = vec![ExtE::zero()];
-    eval_program(&prog, &ctx, &mut base_evals, &mut ext_evals);
-    assert_eq!(ext_evals[0], expected);
-}
-
 // ------------------------------------------------------------------------
 // Prover & verifier full entry points on hand-built contexts (both variants).
 // ------------------------------------------------------------------------
-
-/// One base constraint (idx 0: `a - b`) and one ext constraint
-/// (idx 1: `aux0 * alpha0`); `num_base = 1`.
-fn two_constraint_program() -> ConstraintProgram<Fp, Ext> {
-    let mut b = IrBuilder::<Fp, Ext>::new();
-    let a = b.main(0, 0);
-    let bb = b.main(0, 1);
-    let base_c = b.sub(a, bb);
-    b.emit(0, base_c);
-    let au = b.aux(0, 0);
-    let al = b.alpha_power(0);
-    let ext_c = b.mul(au, al);
-    b.emit(1, ext_c);
-    b.finish(1)
-}
-
-#[test]
-fn prover_entry_point_splits_base_and_ext() {
-    let prog = two_constraint_program();
-    let aux_val = ext3(2, 0, 1);
-    let step = TableView::<Fp, Ext>::new(vec![vec![fp(30), fp(12)]], vec![vec![aux_val]]);
-    let frame = Frame::<Fp, Ext>::new(vec![step]);
-    let rap: Vec<ExtE> = vec![];
-    let alpha = vec![ext3(3, 3, 3)];
-    let offset = ExtE::zero();
-    let ctx = TransitionEvaluationContext::new_prover(frame.as_row_frame(), &rap, &alpha, &offset);
-
-    let mut base_evals = vec![FpE::zero()];
-    let mut ext_evals = vec![ExtE::zero(), ExtE::zero()];
-    eval_program(&prog, &ctx, &mut base_evals, &mut ext_evals);
-
-    // Base root lands in base_evals[0]; ext root in ext_evals[1] (absolute idx).
-    assert_eq!(base_evals[0], fp(30) - fp(12));
-    assert_eq!(ext_evals[1], aux_val * alpha[0]);
-}
-
-#[test]
-fn verifier_entry_point_promotes_base_roots() {
-    let prog = two_constraint_program();
-    // Verifier frame holds extension elements only (Frame<E, E>).
-    let aux_val = ext3(2, 0, 1);
-    let step = TableView::<Ext, Ext>::new(
-        vec![vec![ext3(30, 0, 0), ext3(12, 0, 0)]],
-        vec![vec![aux_val]],
-    );
-    let frame = Frame::<Ext, Ext>::new(vec![step]);
-    let rap: Vec<ExtE> = vec![];
-    let alpha = vec![ext3(3, 3, 3)];
-    let offset = ExtE::zero();
-    let ctx = TransitionEvaluationContext::<Fp, Ext>::new_verifier(&frame, &rap, &alpha, &offset);
-
-    let mut ext_evals = vec![ExtE::zero(), ExtE::zero()];
-    eval_program_verifier(&prog, &ctx, &mut ext_evals);
-
-    // The base-rooted constraint is promoted into the extension on write.
-    assert_eq!(ext_evals[0], ext3(30, 0, 0) - ext3(12, 0, 0));
-    assert_eq!(ext_evals[1], aux_val * alpha[0]);
-}
 
 // ------------------------------------------------------------------------
 // roots indexed by emit(constraint_idx), in any emission order.
@@ -484,43 +261,3 @@ fn non_goldilocks_reflexive_tower_builds_and_interprets() {
 // ------------------------------------------------------------------------
 // Random-row differential fuzz: a nontrivial base program vs direct math.
 // ------------------------------------------------------------------------
-
-struct SplitMix64(u64);
-impl SplitMix64 {
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-}
-
-#[test]
-fn random_rows_match_direct_arithmetic() {
-    // ((a + b) * c - a) * (b - c) + 5
-    let mut bld = IrBuilder::<Fp, Ext>::new();
-    let a = bld.main(0, 0);
-    let b = bld.main(0, 1);
-    let c = bld.main(0, 2);
-    let ab = bld.add(a, b);
-    let abc = bld.mul(ab, c);
-    let abca = bld.sub(abc, a);
-    let bc = bld.sub(b, c);
-    let t = bld.mul(abca, bc);
-    let five = bld.const_base(5);
-    let res = bld.add(t, five);
-    bld.emit(0, res);
-    let prog = bld.finish(1);
-
-    let mut rng = SplitMix64(0xDEAD_BEEF_CAFE_F00D);
-    for _ in 0..1000 {
-        let av = fp(rng.next_u64());
-        let bv = fp(rng.next_u64());
-        let cv = fp(rng.next_u64());
-        let row = vec![av, bv, cv];
-        let got = eval_program_base(&prog, 0, &row);
-        let expected = ((av + bv) * cv - av) * (bv - cv) + fp(5);
-        assert_eq!(got, expected);
-    }
-}

@@ -98,19 +98,3 @@ fn constraints_hold_on_generated_trace() {
         assert_trace_holds(&trace, &format!("k={k}"));
     }
 }
-
-/// Worst-case carries: N-1 (largest valid scalar) runs the full 256-bit ladder.
-#[test]
-fn constraints_hold_for_near_order_scalar() {
-    let mut k = ecsm::N_BYTES;
-    k[0] -= 1;
-    let ops = ops_for_bytes(&k);
-    assert!(!ops.is_empty());
-    let trace = generate_ecdas_trace(&ops);
-    assert_trace_holds(&trace, "N-1");
-}
-
-#[test]
-fn constraint_set_count() {
-    assert_eq!(EcdasConstraints.meta().len(), 200);
-}

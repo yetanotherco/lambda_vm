@@ -1,0 +1,133 @@
+//! The W-LFM prover's knobs read from the environment, each a switch
+//! ([`math::env_word::switch`]). They choose how the prove holds its tables,
+//! never what the proof is; [`super::wlfm`] holds the format and reads no
+//! environment.
+
+/// `LAMBDA_VM_WLFM_NARROW_CHIPS=1` packs chip columns before upload. The device widens the same
+/// values, so proof bytes stay fixed. Off by default and read once per process.
+pub const NARROW_CHIPS_ENV: &str = "LAMBDA_VM_WLFM_NARROW_CHIPS";
+
+/// Whether the prove packs the LFM chips narrow: [`NARROW_CHIPS_ENV`], or a
+/// test's override.
+pub fn narrow_chips() -> bool {
+    #[cfg(test)]
+    if let Some(on) = super::wlfm::test_format::narrow_chips() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| math::env_word::switch_or(NARROW_CHIPS_ENV, false))
+}
+
+/// `LAMBDA_VM_WLFM_CHIP_RECORDS=1` uploads packed prefixes and executor records for non-hash LFM
+/// chips. The device reconstructs the same table values. Off by default and read once per process.
+pub const CHIP_RECORDS_ENV: &str = "LAMBDA_VM_WLFM_CHIP_RECORDS";
+
+/// Whether the base or levels driver places work on a second card. Their `auto` defaults require at
+/// least two devices.
+pub fn two_cards() -> bool {
+    multilinear::gpu::two_card_split_on() || multilinear::gpu::two_card_levels_on()
+}
+
+/// Whether the W-LFM prover holds the chips as their records:
+/// [`CHIP_RECORDS_ENV`], or a test's override.
+pub fn chip_records() -> bool {
+    #[cfg(test)]
+    if let Some(on) = super::wlfm::test_format::chip_records() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| math::env_word::switch_or(CHIP_RECORDS_ENV, true))
+}
+
+/// `LAMBDA_VM_WLFM_LEAN_BESIDE=1` fills lean round tables as execution waves finish. It requires
+/// `LAMBDA_VM_B3L_RECORDS=1`. The head and byte tables still finish afterward.
+pub const LEAN_BESIDE_ENV: &str = "LAMBDA_VM_WLFM_LEAN_BESIDE";
+
+/// `LAMBDA_VM_LEVELS_TAIL`: the levels' tail after the base taken off the
+/// path in one switch: level 1's lean round tables filled beside its
+/// execution ([`LEAN_BESIDE_ENV`]'s fill), and every card reading the level
+/// driver makes inside the levels (the base's end, each level committed and
+/// proved) taken without trimming the pool, which keeps its pages for the
+/// levels' own allocations (each still trims on a failed allocation). The
+/// reading at the clock's start is unchanged. On by default; `0` turns it off
+/// (any other word leaves it on); the same bytes either way. Read once a
+/// process.
+pub const TAIL_ENV: &str = "LAMBDA_VM_LEVELS_TAIL";
+
+/// A test's [`tail`], process wide (0 the knob, 1 off, 2 on).
+static TAIL_FOR_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Tests only: [`tail`] forced for the whole process (`None` restores the
+/// knob). A test that sets it runs alone.
+#[doc(hidden)]
+pub fn set_tail_for_test(on: Option<bool>) {
+    let v = match on {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    TAIL_FOR_TEST.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`TAIL_ENV`] is on (or a test's override).
+pub fn tail() -> bool {
+    match TAIL_FOR_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| math::env_word::switch_or(TAIL_ENV, true))
+}
+
+/// `LAMBDA_VM_LEVELS_UNTRIMMED=1`: [`TAIL_ENV`]'s second half alone, every card
+/// reading inside the levels taken without trimming the pool; the lean fill
+/// as its own knob says. Off by default (and for any word but `1`); the same
+/// bytes. Read once a process.
+pub const UNTRIMMED_ENV: &str = "LAMBDA_VM_LEVELS_UNTRIMMED";
+
+/// A test's [`untrimmed_only`], process wide (0 the knob, 1 off, 2 on).
+static UNTRIMMED_FOR_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Tests only: [`UNTRIMMED_ENV`] forced for the whole process (`None`
+/// restores the knob). A test that sets it runs alone.
+#[doc(hidden)]
+pub fn set_untrimmed_for_test(on: Option<bool>) {
+    let v = match on {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    UNTRIMMED_FOR_TEST.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`UNTRIMMED_ENV`] alone is on (or a test's override).
+fn untrimmed_only() -> bool {
+    match UNTRIMMED_FOR_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| math::env_word::switch_or(UNTRIMMED_ENV, false))
+}
+
+/// Whether the level driver reads the card inside the levels without
+/// trimming the pool: [`UNTRIMMED_ENV`] or [`TAIL_ENV`].
+pub fn levels_untrimmed() -> bool {
+    untrimmed_only() || tail()
+}
+
+/// Whether the level driver fills level 1's lean round tables beside its
+/// execution: [`LEAN_BESIDE_ENV`], [`TAIL_ENV`], or a test's override.
+pub fn lean_beside() -> bool {
+    #[cfg(test)]
+    if let Some(on) = super::wlfm::test_format::lean_beside() {
+        return on;
+    }
+    if tail() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| math::env_word::switch_or(LEAN_BESIDE_ENV, false))
+}
