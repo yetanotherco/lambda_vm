@@ -876,6 +876,47 @@ fn a_blocked_status_sink_never_delays_fetching_or_proving() {
     }
 }
 
+/// Refuses every post, as an API that is down would.
+struct Refusing(Posts);
+
+impl Sink for Refusing {
+    fn post(&mut self, path: &str, body: &Value) -> Result<PostOutcome, String> {
+        let block = body["block_number"].as_u64().unwrap();
+        self.0.0.lock().unwrap().push((path.to_owned(), block));
+        Err(format!("POST {path}: HTTP 503"))
+    }
+
+    fn dry_run(&self) -> bool {
+        true
+    }
+}
+
+/// Astra R3-7: failed status posts lose no block. The single-block mode runs
+/// through this same follower.
+#[test]
+fn failed_status_posts_do_not_lose_the_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tools, release) = follower_tools(dir.path());
+    std::fs::write(release, "").unwrap();
+    let posts = Posts::default();
+    let open = Arc::new(AtomicBool::new(true));
+    let verifier = Verifier::build(&tools, &dir.path().join("ethrex.elf"), dir.path(), 2).unwrap();
+    let follower = start_follower(
+        tools,
+        None,
+        verifier,
+        Box::new(Refusing(posts.clone())),
+        Box::new(Refusing(posts.clone())),
+        Box::new(gated(&posts, &open, PostOutcome::DryRun)),
+    );
+    let job = follower_job(dir.path(), BLOCK, false);
+    assert!(follower.enqueue(job, Timeline::new(BLOCK, None, SystemTime::now())));
+    follower.shutdown().unwrap();
+    assert_eq!(posts.of("/proofs/queued"), [BLOCK]);
+    assert_eq!(posts.of("/proofs/proving"), [BLOCK]);
+    assert_eq!(posts.of("/proofs/proved"), [BLOCK]);
+}
+
 /// Invariant 2: a new head is accepted at once while the prover is busy, and
 /// the newest head wins.
 #[test]

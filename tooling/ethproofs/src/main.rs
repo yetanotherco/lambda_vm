@@ -10,9 +10,10 @@ use ethproofs_client::affinity;
 use ethproofs_client::client::{DryRun, Http, Sink};
 use ethproofs_client::payload::{CreateCluster, DeploymentType};
 use ethproofs_client::pipeline::{
-    self, BlockJob, Timeline, Tools, Verifier, Witness, run_block_with, snapshot, start_follower,
+    self, BlockJob, Timeline, Tools, Verifier, Witness, snapshot, start_follower,
 };
 use ethproofs_client::resident::ResidentProver;
+use ethproofs_client::rpc;
 use url::Url;
 
 #[derive(Parser)]
@@ -212,7 +213,7 @@ fn run(args: Cli) -> Result<(), String> {
             Ok(Box::new(DryRun::new(std::io::stdout())))
         }
     };
-    let mut sink = make_sink()?;
+    let sink = make_sink()?;
     std::fs::create_dir_all(&args.work_dir)
         .map_err(|e| format!("cannot create {}: {e}", args.work_dir.display()))?;
     pipeline::prune_runs(&args.work_dir, pipeline::RETAINED_RUNS);
@@ -234,7 +235,7 @@ fn run(args: Cli) -> Result<(), String> {
         Some(_) => verifier.for_cluster(),
         None => verifier,
     };
-    let mut resident = if args.one_shot {
+    let resident = if args.one_shot {
         None
     } else {
         Some(ResidentProver::start(
@@ -256,23 +257,23 @@ fn run(args: Cli) -> Result<(), String> {
         prove_timeout: Duration::from_secs(args.prove_timeout),
     };
 
+    // One block goes through the follower's stages too: status posts never
+    // hold it up, and a failed one does not lose it.
+    let head = match (args.block, &witness) {
+        (Some(number), Witness::Rpc { url, .. }) => Some(
+            rpc::canonical_hash(url, number)
+                .ok_or_else(|| format!("cannot read canonical hash for block {number}"))?,
+        ),
+        _ => None,
+    };
+    let follower = start_follower(tools, resident, verifier, make_sink()?, make_sink()?, sink);
     match args.block {
         Some(number) => {
-            let job = job(number, None);
-            let log = &mut std::io::stderr();
-            run_block_with(
-                &job,
-                &tools,
-                sink.as_mut(),
-                log,
-                resident.as_mut(),
-                Some(&verifier),
-            )
-            .map(|_| ())
+            let timeline = Timeline::new(number, None, std::time::SystemTime::now());
+            follower.enqueue(job(number, head), timeline);
+            follower.shutdown()
         }
         None => {
-            let follower =
-                start_follower(tools, resident, verifier, make_sink()?, make_sink()?, sink);
             let mut sequence = 0u64;
             let result = follow::follow(
                 &args.http_url,

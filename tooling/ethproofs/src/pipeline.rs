@@ -500,25 +500,16 @@ fn post_checked(
     Ok(outcome)
 }
 
-/// Proves `job`'s block and posts its three stages to `sink`. After the proved
-/// post, it runs `cli verify` and logs any verification failure.
-/// Returns `None` if queued or proving reports an existing proof.
+/// Proves `job`'s block with a one-shot prover and posts its three stages to
+/// `sink`, one after the other: the library's simple form (the client runs
+/// every block through [`start_follower`]). After the proved post, it runs
+/// `cli verify` and logs any verification failure. Returns `None` if a post
+/// reports an existing proof or the block was replaced.
 pub fn run_block(
     job: &BlockJob,
     tools: &Tools,
     sink: &mut dyn Sink,
     log: &mut dyn Write,
-) -> Result<Option<BlockReport>, String> {
-    run_block_with(job, tools, sink, log, None, None)
-}
-
-pub fn run_block_with(
-    job: &BlockJob,
-    tools: &Tools,
-    sink: &mut dyn Sink,
-    log: &mut dyn Write,
-    resident: Option<&mut ResidentProver>,
-    verifier: Option<&Verifier>,
 ) -> Result<Option<BlockReport>, String> {
     check_submittable(job, sink)?;
     let mut job = job.clone();
@@ -541,25 +532,18 @@ pub fn run_block_with(
         .inspect_err(|error| {
             let _ = writeln!(log, "Block {} failed: {error}", job.block_number);
         })?;
-    let built;
-    let verifier = match verifier {
-        Some(verifier) => verifier,
-        None => {
-            built = Verifier::build(tools, &job.elf, &job.work_dir, job.compression)?;
-            &built
-        }
-    };
+    let verifier = Verifier::build(tools, &job.elf, &job.work_dir, job.compression)?;
     if announce(job, Stage::Proving, sink, log, &mut statuses.outcomes)? {
         return Ok(None);
     }
-    let proof = prove_input(job, tools, &prepared.input, resident, &mut timeline)?;
+    let proof = prove_input(job, tools, &prepared.input, None, &mut timeline)?;
     let proven = Proven {
         prepared,
         proof,
         statuses,
         timeline,
     };
-    Ok(match finish(job, tools, verifier, proven, sink, log)? {
+    Ok(match finish(job, tools, &verifier, proven, sink, log)? {
         Finished::Report(report) => Some(report),
         Finished::Replaced | Finished::AlreadyProved => None,
     })
