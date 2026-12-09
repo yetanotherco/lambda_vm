@@ -49,6 +49,11 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 /// gets it: [`PRIMARY_WITNESS_TIMEOUT`] for a witness, this for any other.
 pub const PRIMARY_CALL_TIMEOUT: Duration = Duration::from_secs(1);
 const PRIMARY_WITNESS_TIMEOUT: Duration = Duration::from_millis(2500);
+/// The longest one relay call may wait on the fallback: [`FALLBACK_WITNESS_TIMEOUT`]
+/// for a witness, this for any other. A fallback that accepts a call and
+/// never answers costs at most this, not the stage deadline.
+const FALLBACK_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+const FALLBACK_WITNESS_TIMEOUT: Duration = Duration::from_secs(10);
 /// With a fallback, the relay's connect to the primary: short, so a call
 /// with [`PRIMARY_CALL_TIMEOUT`] left still takes the pooled agent.
 const PRIMARY_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
@@ -675,12 +680,14 @@ fn fetch(upstream: &Upstream, body: &[u8], until: Instant) -> Result<(u16, Vec<u
 }
 
 /// Serves a read call from the primary, or once from the fallback when the
-/// primary fails it or does not answer within its per-call timeout. When
-/// the fallback fails too, a primary that only ran out of its per-call
-/// timeout is asked once more with what is left of the deadline, as it
-/// would have been given without a fallback. When all fail, replay gets the
-/// primary's reply, or the fallback's when the primary gave none: what it
-/// would have got from either alone.
+/// primary fails it or does not answer within its per-call timeout. The
+/// fallback's attempt ends within its own per-call cap, and leaves the
+/// primary's per-call time before the deadline. When the fallback fails
+/// too, a primary that only ran out of its per-call timeout is asked once
+/// more with what is left of the deadline, as it would have been given
+/// without a fallback. When all fail, replay gets the primary's reply, or
+/// the fallback's when the primary gave none: what it would have got from
+/// either alone.
 fn fail_over(
     local: &mut Local,
     primary: &Upstream,
@@ -688,10 +695,10 @@ fn fail_over(
     method: &str,
     body: &[u8],
 ) -> io::Result<()> {
-    let budget = if method == "debug_executionWitness" {
-        PRIMARY_WITNESS_TIMEOUT
+    let (budget, fallback_cap) = if method == "debug_executionWitness" {
+        (PRIMARY_WITNESS_TIMEOUT, FALLBACK_WITNESS_TIMEOUT)
     } else {
-        PRIMARY_CALL_TIMEOUT
+        (PRIMARY_CALL_TIMEOUT, FALLBACK_CALL_TIMEOUT)
     };
     let start = Instant::now();
     let failed = match fetch(primary, body, local.deadline.min(start + budget)) {
@@ -705,7 +712,14 @@ fn fail_over(
         failed.describe()
     };
     let asked = Instant::now();
-    let second = match fetch(fallback, body, local.deadline) {
+    // The primary's per-call time stays in reserve for its second try,
+    // unless less than that is left.
+    let reserve = local
+        .deadline
+        .checked_sub(budget)
+        .filter(|from| *from > asked)
+        .unwrap_or(local.deadline);
+    let second = match fetch(fallback, body, reserve.min(asked + fallback_cap)) {
         Ok(answer) => {
             eprintln!(
                 "ETHPROOFS RELAY FAILOVER {method}: the primary {reason}; the fallback answered in {} ms",
@@ -1706,9 +1720,43 @@ mod tests {
         assert_eq!(fallback.connections_from_test(), 1);
     }
 
+    /// A fallback that accepts a call and never answers holds it only for
+    /// its per-call cap: replay then gets the primary's error, or the
+    /// primary's answer on its second try, not a stall until the deadline.
+    #[test]
+    fn a_hanging_fallback_holds_a_call_only_for_its_cap() {
+        for (primary, delay, reply) in [(NOT_FOUND, 0, NOT_FOUND), (RESULT, 1500, RESULT)] {
+            let primary = serving(Duration::from_millis(delay), 200, primary);
+            let hanging = serving(Duration::from_secs(60), 200, RESULT);
+            let relay = Relay::start(
+                &primary.url,
+                Some(&hanging.url),
+                Instant::now() + Duration::from_secs(60),
+            )
+            .unwrap();
+            let start = Instant::now();
+            let answer = call(&relay, CHAIN_ID);
+            let took = start.elapsed();
+            assert_eq!(body_of(&answer), reply, "{answer}");
+            let least = if delay == 0 {
+                FALLBACK_CALL_TIMEOUT
+            } else {
+                PRIMARY_CALL_TIMEOUT + FALLBACK_CALL_TIMEOUT + Duration::from_millis(delay)
+            };
+            assert!(took >= least, "{delay}: {took:?}");
+            assert!(
+                took < least + Duration::from_millis(800),
+                "{delay}: {took:?}"
+            );
+            drop(relay);
+            primary.connections_from_test();
+            hanging.connections_from_test();
+        }
+    }
+
     /// A primary that only ran out of its per-call timeout is asked once
-    /// more when the fallback fails too: a dead fallback never costs a call
-    /// the primary would have answered without one.
+    /// more when the fallback fails too: a fallback that refuses or errors
+    /// never costs a call the primary would have answered without one.
     #[test]
     fn a_slow_primary_is_asked_again_when_the_fallback_fails() {
         for fallback in [None, Some(serving(Duration::ZERO, 200, NOT_FOUND))] {
