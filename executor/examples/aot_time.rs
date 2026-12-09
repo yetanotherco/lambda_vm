@@ -252,14 +252,23 @@ fn stamps(elf: &executor::elf::Elf, input: &[u8], args: &[String], max: u64) {
         };
         let (mut control, mut aot, mut interp) = (make(false), make(true), make(false));
         for w in 0..cut {
-            let c = control.resume_word_lean(window).unwrap().map_or(0, |(n, _)| n);
+            let c = control
+                .resume_word_lean(window)
+                .unwrap()
+                .map_or(0, |(n, _)| n);
             let a = aot.advance_stamps(window).unwrap();
             let i = interp.advance_stamps(window).unwrap();
             assert_eq!((c, c), (a, i), "cycles of window {w}");
             if w % 8 == 7 || w + 1 == cut {
                 let k = control.checkpoint().unwrap();
-                assert!(k.same(&aot.checkpoint().unwrap()), "translated pass differs at window {w}");
-                assert!(k.same(&interp.checkpoint().unwrap()), "interpreted pass differs at window {w}");
+                assert!(
+                    k.same(&aot.checkpoint().unwrap()),
+                    "translated pass differs at window {w}"
+                );
+                assert!(
+                    k.same(&interp.checkpoint().unwrap()),
+                    "interpreted pass differs at window {w}"
+                );
             }
         }
         let mut windows = cut;
@@ -267,7 +276,10 @@ fn stamps(elf: &executor::elf::Elf, input: &[u8], args: &[String], max: u64) {
             let c = control.resume_word_lean(window).unwrap();
             let a = aot.resume_word_lean(window).unwrap();
             let i = interp.resume_word_lean(window).unwrap();
-            assert!(c == a && c == i, "lean window {windows} differs after the pass");
+            assert!(
+                c == a && c == i,
+                "lean window {windows} differs after the pass"
+            );
             if c.is_none() {
                 break;
             }

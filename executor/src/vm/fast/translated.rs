@@ -864,7 +864,6 @@ impl NativeBlocks {
         Ok(done)
     }
 
-impl NativeBlocks {
     pub(super) fn compile(&mut self, base: u64, ops: &[Op], lean: bool) {
         self.image = Image::build(base, ops, lean, true);
         if self.image.is_some() {

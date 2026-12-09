@@ -27,7 +27,11 @@ pub const FAST_PREFIX_KNOB: &str = "LAMBDA_VM_POC_FAST_PREFIX";
 
 /// [`FAST_PREFIX_KNOB`]'s value: `None` off, `Some(true)` translated.
 pub fn fast_prefix() -> Result<Option<bool>, String> {
-    match std::env::var(FAST_PREFIX_KNOB).ok().as_deref().map(str::trim) {
+    match std::env::var(FAST_PREFIX_KNOB)
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
         None | Some("") | Some("off") => Ok(None),
         Some("interp") => Ok(Some(false)),
         Some("aot") => Ok(Some(true)),

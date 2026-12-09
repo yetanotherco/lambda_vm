@@ -14,8 +14,8 @@ use super::{
     flat_memory::{FlatLayout, FlatMemory},
     history::{
         HISTORY_MAX_CYCLES, HistExtra, History, HistoryFinal, Keeper, LeanWords, NO_ACCESS, RegUse,
-        RegisterCells, StampWords, WORD_BYTES, WindowHistory, WordHistory, WordHistoryFinal, cycle_timestamp,
-        step_registers,
+        RegisterCells, StampWords, WORD_BYTES, WindowHistory, WordHistory, WordHistoryFinal,
+        cycle_timestamp, step_registers,
     },
     instruction::{
         decoding::{ArithOp, Comparison, Instruction, LoadStoreWidth},
