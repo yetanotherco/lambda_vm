@@ -1220,7 +1220,32 @@ fn prove_range_wrap(
         let beside = std::env::var("POC_BIND_WRAPCLAIMS").as_deref() == Ok("1");
         let child = range_wrap_child(plan, artifacts, points.sets.len());
         let (next, next_proof, (grouped, digest)) = std::thread::scope(|scope| {
-            let derived_beside = beside.then(|| scope.spawn(|| derive()));
+            // On threads of its own: the prove beside it keeps the shared
+            // pool's workers, and a replay queued there waited for its end
+            // (measured: the claims ended 0.05 s after the wrap's prove).
+            let derived_beside = beside.then(|| {
+                scope.spawn(|| {
+                    #[cfg(feature = "parallel")]
+                    {
+                        static POOL: std::sync::OnceLock<Result<rayon::ThreadPool, String>> =
+                            std::sync::OnceLock::new();
+                        match POOL.get_or_init(|| {
+                            rayon::ThreadPoolBuilder::new()
+                                .num_threads(4)
+                                .thread_name(|_| "poc-claims-lane".into())
+                                .build()
+                                .map_err(|e| e.to_string())
+                        }) {
+                            Ok(pool) => pool.install(|| derive()),
+                            Err(why) => Err(why.clone()),
+                        }
+                    }
+                    #[cfg(not(feature = "parallel"))]
+                    {
+                        derive()
+                    }
+                })
+            });
             let derived_now = if beside { None } else { Some(derive()?) };
             let (next, filled) = if let Some((program, prebuild, execution)) = streamed.take() {
                 let build = prebuild
