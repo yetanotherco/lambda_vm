@@ -683,9 +683,9 @@ fn fetch(upstream: &Upstream, body: &[u8], until: Instant) -> Result<(u16, Vec<u
 /// primary fails it or does not answer within its per-call timeout. The
 /// fallback's attempt ends within its own per-call cap, and leaves the
 /// primary's per-call time before the deadline. When the fallback fails
-/// too, a primary that only ran out of its per-call timeout is asked once
-/// more with what is left of the deadline, as it would have been given
-/// without a fallback. When all fail, replay gets the primary's reply, or
+/// too, a primary that gave no reply (its per-call timeout, or a connect
+/// past its 500 ms cap) is asked once more with what is left of the
+/// deadline and the 5 s connect, as it would have been without a fallback. When all fail, replay gets the primary's reply, or
 /// the fallback's when the primary gave none: what it would have got from
 /// either alone.
 fn fail_over(
@@ -729,9 +729,10 @@ fn fail_over(
         }
         Err(second) => second,
     };
-    let (first, outcome) = if timed_out {
+    let (first, outcome) = if failed == Failure::NoReply {
         let asked = Instant::now();
-        match fetch(primary, body, local.deadline) {
+        let patient = Upstream::new(&primary.url, RELAY_CONNECT_TIMEOUT);
+        match fetch(&patient, body, local.deadline) {
             Ok(answer) => {
                 eprintln!(
                     "ETHPROOFS RELAY FAILOVER {method}: the primary {reason}; the fallback {} too; the primary answered on a second try in {} ms",
@@ -1781,6 +1782,33 @@ mod tests {
                 assert_eq!(fallback.connections_from_test(), 1);
             }
         }
+    }
+
+    /// A primary that gave no reply for any reason, not only its per-call
+    /// timeout, gets its second try when the fallback fails: here it drops
+    /// the call and the relay's resend before answering a third connection.
+    #[test]
+    fn a_primary_that_gave_no_reply_gets_its_second_try() {
+        let primary = Upstream::start(|index, mut stream| {
+            if index < 2 {
+                let _ = read_request(&mut stream);
+                return;
+            }
+            thread::spawn(move || {
+                while read_request(&mut stream).is_ok() {
+                    reply(&mut stream, 200, RESULT);
+                }
+            });
+        });
+        let relay = Relay::start(
+            &primary.url,
+            Some(&refused()),
+            Instant::now() + Duration::from_secs(30),
+        )
+        .unwrap();
+        let answer = call(&relay, CHAIN_ID);
+        assert_eq!(body_of(&answer), RESULT, "{answer}");
+        assert_eq!(primary.connections_from(relay), 3);
     }
 
     /// Without a fallback the relay is today's: a JSON-RPC error reaches
