@@ -331,8 +331,10 @@ fn ask_fallback(
     decided.ok()
 }
 
-/// `url`'s header for block `number` from a clean reply: a 2xx status,
-/// whole JSON, and a header at that height.
+/// `url`'s header for block `number` from a clean JSON-RPC reply: a 2xx
+/// status, whole JSON, the request's id, no error, and a header at that
+/// height. A reply carrying an error is never clean, even beside a
+/// plausible result.
 fn clean_header(agent: &ureq::Agent, url: &str, number: u64) -> Option<Value> {
     let request = json!({
         "jsonrpc": "2.0",
@@ -349,6 +351,9 @@ fn clean_header(agent: &ureq::Agent, url: &str, number: u64) -> Option<Value> {
         return None;
     }
     let mut reply: Value = serde_json::from_reader(response.into_reader()).ok()?;
+    if reply["id"] != 1 || !reply["error"].is_null() {
+        return None;
+    }
     let header = reply.get_mut("result")?.take();
     (quantity(&header["number"])? == number).then_some(header)
 }
@@ -365,7 +370,8 @@ const CHAIN_CHECK_WAIT: Duration = Duration::from_secs(15);
 /// the fallback is idle until an outage, so a wrong one would otherwise go
 /// unnoticed until then. Both are asked at once and the start waits at most
 /// [`CHAIN_CHECK_WAIT`]; a source that does not answer by then is logged
-/// and not refused.
+/// and not refused, and an answer that arrives later prints an alert when
+/// it is not mainnet.
 pub fn check_fallback_chain(primary: &str, fallback: &str) -> Result<(), String> {
     check_chains((agent(), primary), (agent(), fallback), CHAIN_CHECK_WAIT)
 }
@@ -387,7 +393,15 @@ fn check_chains(
             .spawn(move || {
                 let id =
                     rpc_result(&agent, &url, "eth_chainId", json!([])).and_then(|id| quantity(&id));
-                let _ = sender.send((index, id));
+                // The start no longer waits: say so if the answer is wrong.
+                if sender.send((index, id)).is_err()
+                    && let Some(id) = id.filter(|id| *id != MAINNET)
+                {
+                    eprintln!(
+                        "ETHPROOFS ALERT the {} RPC answered after the start's check: chain {id}, not mainnet",
+                        ["primary", "fallback"][index]
+                    );
+                }
             });
     }
     drop(sender);
@@ -397,6 +411,8 @@ fn check_chains(
     {
         ids[index] = id;
     }
+    // A late answer now fails to send, and its probe alerts.
+    drop(results);
     for (id, name) in ids.into_iter().zip(["primary", "fallback"]) {
         match id {
             Some(id) if id != MAINNET => {
@@ -466,18 +482,21 @@ const MAX_HELD_REPLY_BYTES: u64 = 256 << 20;
 /// so a worker holds at most one large body, the one it is reading.
 const MAX_KEPT_FAILURE_BYTES: usize = 64 << 10;
 
-/// Serve replay's JSON-RPC requests on loopback while `replay` runs. Each
-/// forwarded request may run until the calling stage's `deadline`, so the
-/// relay never cuts a request the stage still waits for. Returning never
-/// waits for a request in flight, and every thread of the relay ends by the
-/// deadline: each local read and write and the upstream request are bounded
-/// by it.
+/// Serve replay's JSON-RPC requests on loopback while `replay` runs.
+/// Without a fallback, each forwarded request may run until the calling
+/// stage's `deadline`, so the relay never cuts a request the stage still
+/// waits for. Returning never waits for a request in flight, and every
+/// thread of the relay ends by the deadline: each local read and write and
+/// the upstream request are bounded by it.
 ///
 /// With a `fallback`, a read call goes to the primary alone, which must
 /// answer it within its per-call timeout; a call the primary fails (no
 /// reply, an HTTP error, a JSON-RPC error or a null result) or does not
 /// answer in time goes once to the fallback, within a per-call cap (see
-/// [`fail_over`]). Any other call goes to the primary only.
+/// [`fail_over`]). Any other call goes to the primary only. One read call
+/// then has at most 2.5 + 10 + 10 s for a witness and 1 + 5 + 5 s for any
+/// other, by design shorter than the stage: a call that no source answers
+/// within that is failed (replay gets a 502), not held to the deadline.
 pub(crate) fn with_relay<T>(
     upstream: &str,
     fallback: Option<&str>,
@@ -2301,6 +2320,42 @@ mod tests {
             assert_eq!(stale.connections_from_test(), 0, "{delay}");
             assert_eq!(primary.connections_from_test(), 1, "{delay}");
         }
+    }
+
+    /// Astra R3 L1: a reply that carries an error, or answers another
+    /// request's id, is never a clean hash, even beside a plausible header.
+    #[test]
+    fn a_reply_with_an_error_or_another_id_is_never_a_hash() {
+        let result = r#""result":{"number":"0x7","hash":"0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#;
+        for (case, body) in [
+            (
+                "error",
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"error":{{"code":-32000,"message":"x"}},{result}}}"#
+                ),
+            ),
+            (
+                "another id",
+                format!(r#"{{"jsonrpc":"2.0","id":2,{result}}}"#),
+            ),
+            ("no id", format!(r#"{{"jsonrpc":"2.0",{result}}}"#)),
+        ] {
+            let primary = serving(Duration::ZERO, 200, body.leak());
+            let start = Instant::now();
+            let found = canonical_hash(&primary.url, None, 7, start + Duration::from_millis(700));
+            assert_eq!(found, None, "{case}");
+            assert!(primary.connections_from_test() >= 1, "{case}");
+        }
+        // The same header in a clean reply is a hash.
+        let primary = serving(Duration::ZERO, 200, header_of("b"));
+        let found = canonical_hash(
+            &primary.url,
+            None,
+            7,
+            Instant::now() + Duration::from_millis(700),
+        );
+        assert_eq!(found.map(|found| found[0]), Some(0xbb));
+        primary.connections_from_test();
     }
 
     /// A header reply for `number`, its hash every byte `hash` and its
