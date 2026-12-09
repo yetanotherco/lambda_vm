@@ -151,6 +151,10 @@ const READ_METHODS: [&str; 6] = [
 /// The largest reply the relay holds while it decides whether a primary
 /// with a fallback answered. A mainnet witness is tens of MiB.
 const MAX_HELD_REPLY_BYTES: u64 = 256 << 20;
+/// The largest failed reply kept to pass on should every source fail: a
+/// JSON-RPC error is a few hundred bytes. A larger one is dropped at once,
+/// so a worker holds at most one large body, the one it is reading.
+const MAX_KEPT_FAILURE_BYTES: usize = 64 << 10;
 
 /// Serve replay's JSON-RPC requests on loopback while `replay` runs. Each
 /// forwarded request may run until the calling stage's `deadline`, so the
@@ -639,8 +643,11 @@ enum Failure {
     NoReply,
     /// An HTTP status other than 2xx, passed on.
     Status(u16),
-    /// A 2xx reply without a result, passed on as it came.
+    /// A small 2xx reply without a result, passed on as it came.
     Reply(u16, Vec<u8>),
+    /// A reply that cannot be used or kept (too large, or a large one
+    /// without a result): 502.
+    Unusable(&'static str),
 }
 
 impl Failure {
@@ -649,6 +656,7 @@ impl Failure {
             Self::NoReply => "gave no reply".into(),
             Self::Status(status) => format!("answered HTTP {status}"),
             Self::Reply(..) => "answered without a result".into(),
+            Self::Unusable(why) => format!("answered {why}"),
         }
     }
 }
@@ -670,12 +678,14 @@ fn fetch(upstream: &Upstream, body: &[u8], until: Instant) -> Result<(u16, Vec<u
         .read_to_end(&mut bytes)
         .map_err(|_| Failure::NoReply)?;
     if bytes.len() as u64 > MAX_HELD_REPLY_BYTES {
-        return Err(Failure::NoReply);
+        return Err(Failure::Unusable("a reply over 256 MiB"));
     }
     if has_result(&bytes) {
         Ok((status, bytes))
-    } else {
+    } else if bytes.len() <= MAX_KEPT_FAILURE_BYTES {
         Err(Failure::Reply(status, bytes))
+    } else {
+        Err(Failure::Unusable("a large reply without a result"))
     }
 }
 
@@ -767,7 +777,7 @@ fn answer_with(local: &mut Local, answer: Result<(u16, Vec<u8>), Failure>) -> io
     let (status, bytes) = match answer {
         Ok(answer) => answer,
         Err(Failure::Reply(status, bytes)) => (status, bytes),
-        Err(Failure::NoReply) => return local.status(502),
+        Err(Failure::NoReply | Failure::Unusable(_)) => return local.status(502),
         Err(Failure::Status(status)) => return local.status(status),
     };
     write!(
@@ -1809,6 +1819,50 @@ mod tests {
         let answer = call(&relay, CHAIN_ID);
         assert_eq!(body_of(&answer), RESULT, "{answer}");
         assert_eq!(primary.connections_from(relay), 3);
+    }
+
+    /// A large failed reply is not kept while the fallback is asked:
+    /// when every source fails, replay gets a 502, not that body. A small
+    /// one (a JSON-RPC error) is still passed on.
+    #[test]
+    fn a_large_failed_reply_is_dropped_at_once() {
+        let large: &'static str = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"error":{{"code":-1,"message":"{}"}}}}"#,
+            "x".repeat(MAX_KEPT_FAILURE_BYTES)
+        )
+        .leak();
+        for (body, status) in [(large, "502"), (NOT_FOUND, "200")] {
+            let primary = serving(Duration::ZERO, 200, body);
+            let fallback = serving(Duration::ZERO, 503, "");
+            let relay = Relay::start(
+                &primary.url,
+                Some(&fallback.url),
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap();
+            let answer = call(&relay, CHAIN_ID);
+            assert!(
+                answer.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{}",
+                &answer[..40.min(answer.len())]
+            );
+            if status == "200" {
+                assert_eq!(body_of(&answer), NOT_FOUND);
+            }
+            primary.connections_from(relay);
+            fallback.connections_from_test();
+        }
+        let primary = serving(Duration::ZERO, 200, large);
+        let failed = fetch(
+            &super::Upstream::new(&primary.url, RELAY_CONNECT_TIMEOUT),
+            CHAIN_ID.as_bytes(),
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert_eq!(
+            failed,
+            Err(Failure::Unusable("a large reply without a result"))
+        );
+        primary.connections_from_test();
     }
 
     /// Without a fallback the relay is today's: a JSON-RPC error reaches
