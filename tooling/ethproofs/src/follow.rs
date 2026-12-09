@@ -14,6 +14,9 @@ const WS_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const WS_PING: &[u8] = b"newHeads";
+/// Mainnet makes a block every 12 s: this long without a new head means the
+/// head source has stopped.
+const HEAD_SILENCE: Duration = Duration::from_secs(90);
 
 pub struct Head {
     pub number: u64,
@@ -33,28 +36,88 @@ impl Head {
     }
 }
 
+/// Admits each new head once: never one below the highest admitted height,
+/// and a known hash at that height only once. After `silence` without a new
+/// head, the height floor is forgotten, so one wrong, too-high head number
+/// cannot stop the follower for good.
+struct Heads<F> {
+    floor: Option<(u64, BlockHash)>,
+    last: Option<(u64, BlockHash)>,
+    admitted: Instant,
+    silence: Duration,
+    modulus: u64,
+    enqueue: F,
+}
+
+impl<F: FnMut(Head) -> bool> Heads<F> {
+    fn new(modulus: u64, silence: Duration, enqueue: F) -> Self {
+        Self {
+            floor: None,
+            last: None,
+            admitted: Instant::now(),
+            silence,
+            modulus,
+            enqueue,
+        }
+    }
+
+    /// False once the follower stopped.
+    fn offer(&mut self, head: Head) -> bool {
+        let seen = (head.number, head.hash);
+        if self.last == Some(seen)
+            || self.floor.is_some_and(|(height, hash)| {
+                head.number < height || (head.number == height && head.hash == hash)
+            })
+        {
+            return true;
+        }
+        self.floor = Some(seen);
+        self.last = Some(seen);
+        self.admitted = Instant::now();
+        !head.number.is_multiple_of(self.modulus) || (self.enqueue)(head)
+    }
+
+    /// True once per `silence` without a new head; it then forgets the floor.
+    fn silent(&mut self) -> bool {
+        if self.admitted.elapsed() < self.silence {
+            return false;
+        }
+        self.admitted = Instant::now();
+        if let Some((height, _)) = self.floor.take() {
+            eprintln!("ETHPROOFS NO NEW HEAD: forgetting the highest head {height}");
+        }
+        true
+    }
+}
+
+/// How the WebSocket follower times its reads.
+struct WsLimits {
+    /// Each read waits at most this long, so the watchdogs run.
+    poll: Duration,
+    /// Ping after this long without a message; fail if no pong as long.
+    ping: Duration,
+    /// The subscription must be acknowledged within this.
+    ack: Duration,
+}
+
+const WS_LIMITS: WsLimits = WsLimits {
+    poll: Duration::from_secs(1),
+    ping: WS_IO_TIMEOUT,
+    ack: Duration::from_secs(10),
+};
+
 pub fn follow(
     http_url: &str,
     ws_url: Option<&str>,
     modulus: u64,
-    mut enqueue: impl FnMut(Head) -> bool,
+    enqueue: impl FnMut(Head) -> bool,
 ) -> Result<(), String> {
-    let mut latest = None;
-    let mut on_head = |head: Head| {
-        let number = head.number;
-        if latest.is_some_and(|(height, hash)| {
-            number < height || (number == height && head.hash == hash)
-        }) {
-            return true;
-        }
-        latest = Some((number, head.hash));
-        !number.is_multiple_of(modulus) || enqueue(head)
-    };
+    let mut heads = Heads::new(modulus, HEAD_SILENCE, enqueue);
 
     if let Some(url) = ws_url {
         eprintln!("Following newHeads over WebSocket (modulus {modulus})");
         loop {
-            match subscribe(url, &mut on_head) {
+            match subscribe(url, &mut heads, &WS_LIMITS) {
                 Ok(()) => return Err("fetcher stopped".into()),
                 Err(error) => eprintln!("{error}; reconnecting in 1 second"),
             }
@@ -65,20 +128,22 @@ pub fn follow(
     eprintln!("Polling the block number over HTTP (modulus {modulus})");
     let agent = rpc::agent();
     let mut last_header = None;
+    let mut last_height = None;
     loop {
         let start = Instant::now();
         let height = rpc_result(&agent, http_url, "eth_blockNumber", json!([]))
             .and_then(|value| quantity(&value));
+        last_height = height.or(last_height);
         match height {
             // While a selected height is the tip, its header is read again on
             // every poll, so a block replaced at that height is admitted
-            // (`on_head` admits a new hash at the same height).
+            // (`Heads::offer` admits a new hash at the same height).
             Some(height) if last_header != Some(height) || height.is_multiple_of(modulus) => {
                 let head =
                     rpc::header(&agent, http_url, height).and_then(|value| Head::read(&value));
                 if let Some(head) = head {
                     last_header = Some(height);
-                    if !on_head(head) {
+                    if !heads.offer(head) {
                         return Err("fetcher stopped".into());
                     }
                 } else {
@@ -88,11 +153,27 @@ pub fn follow(
             Some(_) => {}
             None => eprintln!("eth_blockNumber request failed"),
         }
+        if heads.silent() {
+            eprintln!(
+                "ETHPROOFS NO NEW HEAD for {} s: the RPC node reports height {}",
+                HEAD_SILENCE.as_secs(),
+                last_height.map_or("n/a".into(), |height| height.to_string())
+            );
+            // The next poll reads the tip's header again.
+            last_header = None;
+        }
         thread::sleep(POLL_INTERVAL.saturating_sub(start.elapsed()));
     }
 }
 
-fn subscribe(url: &str, mut on_head: impl FnMut(Head) -> bool) -> Result<(), &'static str> {
+/// Follows newHeads until the follower stops (`Ok`) or the subscription
+/// fails, goes unacknowledged or delivers no new head for the silence
+/// (`Err`, and the caller reconnects).
+fn subscribe<F: FnMut(Head) -> bool>(
+    url: &str,
+    heads: &mut Heads<F>,
+    limits: &WsLimits,
+) -> Result<(), String> {
     let url = Url::parse(url).map_err(|_| "invalid WebSocket URL")?;
     let addresses = url
         .socket_addrs(|| None)
@@ -106,7 +187,7 @@ fn subscribe(url: &str, mut on_head: impl FnMut(Head) -> bool) -> Result<(), &'s
         })
         .ok_or("WebSocket connection failed")?;
     stream
-        .set_read_timeout(Some(WS_IO_TIMEOUT))
+        .set_read_timeout(Some(limits.poll))
         .map_err(|_| "cannot set WebSocket read timeout")?;
     stream
         .set_write_timeout(Some(WS_IO_TIMEOUT))
@@ -119,28 +200,45 @@ fn subscribe(url: &str, mut on_head: impl FnMut(Head) -> bool) -> Result<(), &'s
         .send(Message::text(request.to_string()))
         .map_err(|_| "WebSocket subscription request failed")?;
 
+    let opened = Instant::now();
     let mut subscription = None;
+    let mut last_read = Instant::now();
     let mut ping_sent: Option<Instant> = None;
     loop {
-        if ping_sent.is_some_and(|sent| sent.elapsed() >= WS_IO_TIMEOUT) {
-            return Err("WebSocket pong timed out");
+        if subscription.is_none() && opened.elapsed() >= limits.ack {
+            return Err(format!(
+                "newHeads subscription not acknowledged within {} s",
+                limits.ack.as_secs_f64()
+            ));
+        }
+        if heads.silent() {
+            return Err(format!(
+                "ETHPROOFS NO NEW HEAD over WebSocket for {} s",
+                heads.silence.as_secs_f64()
+            ));
         }
         let message = match socket.read() {
             Ok(message) => message,
             Err(Error::Io(error))
                 if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
             {
-                if ping_sent.is_some() {
-                    return Err("WebSocket pong timed out");
+                match ping_sent {
+                    Some(sent) if sent.elapsed() >= limits.ping => {
+                        return Err("WebSocket pong timed out".into());
+                    }
+                    None if last_read.elapsed() >= limits.ping => {
+                        socket
+                            .send(Message::Ping(WS_PING.into()))
+                            .map_err(|_| "WebSocket ping failed")?;
+                        ping_sent = Some(Instant::now());
+                    }
+                    _ => {}
                 }
-                socket
-                    .send(Message::Ping(WS_PING.into()))
-                    .map_err(|_| "WebSocket ping failed")?;
-                ping_sent = Some(Instant::now());
                 continue;
             }
-            Err(_) => return Err("WebSocket read failed"),
+            Err(_) => return Err("WebSocket read failed".into()),
         };
+        last_read = Instant::now();
         match message {
             Message::Text(text) => {
                 let Ok(message) = serde_json::from_str::<Value>(&text) else {
@@ -160,14 +258,14 @@ fn subscribe(url: &str, mut on_head: impl FnMut(Head) -> bool) -> Result<(), &'s
                         .as_deref()
                         .is_some_and(|id| params["subscription"] == id)
                     && let Some(head) = Head::read(&params["result"])
-                    && !on_head(head)
+                    && !heads.offer(head)
                 {
                     return Ok(());
                 }
             }
             Message::Ping(_) => socket.flush().map_err(|_| "WebSocket pong failed")?,
             Message::Pong(payload) if payload.as_ref() == WS_PING => ping_sent = None,
-            Message::Close(_) => return Err("WebSocket closed"),
+            Message::Close(_) => return Err("WebSocket closed".into()),
             _ => {}
         }
     }
@@ -231,5 +329,79 @@ mod tests {
             _ => header(100, if call < 3 { 0xaa } else { 0xbb }),
         });
         assert_eq!(followed(url, None, 100, 2), [(100, 0xaa), (100, 0xbb)]);
+    }
+
+    fn head(number: u64, hash: u8) -> Head {
+        Head::read(&header(number, hash)).unwrap()
+    }
+
+    /// Fable F1: a too-high head number stops admitting heads only until the
+    /// watchdog fires; a head already admitted is not admitted twice.
+    #[test]
+    fn the_watchdog_forgets_a_too_high_head() {
+        let mut admitted = Vec::new();
+        let mut heads = Heads::new(1, Duration::from_millis(100), |head: Head| {
+            admitted.push(head.number);
+            true
+        });
+        assert!(heads.offer(head(1_000_000, 1)));
+        assert!(heads.offer(head(100, 2)));
+        assert!(!heads.silent());
+        thread::sleep(Duration::from_millis(150));
+        assert!(heads.silent());
+        assert!(heads.offer(head(1_000_000, 1)));
+        assert!(heads.offer(head(101, 3)));
+        assert!(heads.offer(head(101, 4)));
+        assert!(heads.offer(head(100, 5)));
+        drop(heads);
+        assert_eq!(admitted, [1_000_000, 101, 101]);
+    }
+
+    /// A WebSocket server that acknowledges the subscription (or not), then
+    /// answers nothing but pings.
+    fn silent_ws(ack: bool) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            let _request = socket.read().unwrap();
+            if ack {
+                let reply = json!({"jsonrpc": "2.0", "id": 1, "result": "0xfeed"});
+                socket.send(Message::text(reply.to_string())).unwrap();
+            }
+            while socket.read().is_ok() {}
+        });
+        url
+    }
+
+    const TEST_LIMITS: WsLimits = WsLimits {
+        poll: Duration::from_millis(50),
+        ping: Duration::from_millis(100),
+        ack: Duration::from_millis(500),
+    };
+
+    /// Astra 3: a subscription that is never acknowledged reconnects.
+    #[test]
+    fn an_unacknowledged_subscription_reconnects() {
+        let mut heads = Heads::new(1, Duration::from_secs(60), |_| true);
+        let start = Instant::now();
+        let error = subscribe(&silent_ws(false), &mut heads, &TEST_LIMITS).unwrap_err();
+        assert!(error.contains("not acknowledged"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+    }
+
+    /// Astra 3 and Fable F1: a socket that answers pings but delivers no head
+    /// reconnects after the silence.
+    #[test]
+    fn a_socket_without_new_heads_reconnects() {
+        let mut heads = Heads::new(1, Duration::from_secs(1), |_| true);
+        let start = Instant::now();
+        let error = subscribe(&silent_ws(true), &mut heads, &TEST_LIMITS).unwrap_err();
+        assert!(error.contains("NO NEW HEAD"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
     }
 }
