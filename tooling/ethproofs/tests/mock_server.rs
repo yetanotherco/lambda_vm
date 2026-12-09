@@ -808,39 +808,28 @@ fn the_canonical_replacement_of_a_selected_head_is_proved() {
     assert_eq!(rpc.requests().len(), 2);
 }
 
-/// N-M2: a finished proof dropped because its block was replaced re-admits
-/// the canonical block at that height.
+/// Astra R3-4: a finished proof whose block was replaced is not published,
+/// and the canonical block at that height is not re-admitted: the next
+/// selected head is proved instead.
 #[test]
-fn a_replaced_proof_readmits_the_canonical_block() {
+fn a_replaced_proof_is_dropped_without_readmission() {
     let dir = tempfile::tempdir().unwrap();
     let (tools, release) = follower_tools(dir.path());
     std::fs::write(release, "").unwrap();
-    std::fs::write(dir.path().join("hashes"), "11\n22\n").unwrap();
-    // The first proof's check finds the block replaced; the second passes.
-    let rpc = Mock::start(vec![(200, REORG_HEADER), (200, REORG_HEADER)]);
+    std::fs::write(dir.path().join("hashes"), "11\n").unwrap();
+    // The proved send's check finds the block replaced.
+    let rpc = Mock::start(vec![(200, REORG_HEADER)]);
     let posts = Posts::default();
     let open = Arc::new(AtomicBool::new(true));
     let sink = || gated(&posts, &open, PostOutcome::DryRun);
     let follower = start(dir.path(), tools, [sink(), sink(), sink()]);
     let job = rpc_job(dir.path(), &rpc, 0x11);
-    let canonical = dir.path().join(format!("block-{BLOCK}-canonical"));
     assert!(follower.enqueue(job, Timeline::new(BLOCK, None, SystemTime::now())));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while posts.of("/proofs/proved").is_empty() {
-        assert!(
-            Instant::now() < deadline,
-            "the canonical block was not published"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
     follower.shutdown().unwrap();
-    assert_eq!(posts.of("/proofs/proved"), [BLOCK]);
     assert!(proof_of(dir.path(), BLOCK).exists());
-    assert_eq!(
-        std::fs::read(canonical.join(format!("proof_{BLOCK}.bin"))).unwrap(),
-        proof_of_hash([0x22; 32])
-    );
-    assert_eq!(rpc.requests().len(), 2);
+    assert!(posts.of("/proofs/proved").is_empty());
+    assert_eq!(posts.of("/proofs/queued"), [BLOCK]);
+    assert_eq!(rpc.requests().len(), 1);
 }
 
 /// Invariant 1: status posts never hold up fetching, proving or publication.

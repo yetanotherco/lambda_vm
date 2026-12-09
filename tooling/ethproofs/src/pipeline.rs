@@ -7,7 +7,6 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -562,7 +561,7 @@ pub fn run_block_with(
     };
     Ok(match finish(job, tools, verifier, proven, sink, log)? {
         Finished::Report(report) => Some(report),
-        Finished::Replaced(_) | Finished::AlreadyProved => None,
+        Finished::Replaced | Finished::AlreadyProved => None,
     })
 }
 
@@ -902,9 +901,8 @@ impl Verifier {
 /// What became of a finished proof.
 enum Finished {
     Report(BlockReport),
-    /// Not published: the block was replaced, by this canonical block when
-    /// known.
-    Replaced(Option<BlockHash>),
+    /// Not published: the block was replaced.
+    Replaced,
     /// Not published: a status post answered 409.
     AlreadyProved,
 }
@@ -968,7 +966,7 @@ fn finish(
     let expected_hash = job.head_hash.unwrap_or(block_hash);
     if block_hash != expected_hash {
         let _ = writeln!(log, "ETHPROOFS SKIP REORG block {n}");
-        return Ok(Finished::Replaced(None));
+        return Ok(Finished::Replaced);
     }
     let proved_hash = parse::proved_hash(&proof).ok_or("proof contains no GP2 block hash")?;
     if proved_hash != expected_hash {
@@ -1020,8 +1018,13 @@ fn finish(
         Ok(())
     });
     if let Some(canonical) = replaced {
-        let _ = writeln!(log, "ETHPROOFS SKIP REORG block {n}");
-        return Ok(Finished::Replaced(Some(canonical)));
+        // The canonical block is not proved: the next selected head is.
+        let _ = writeln!(
+            log,
+            "ETHPROOFS SKIP REORG block {n}: the proved block was replaced by {}, which is not proved",
+            parse::hex(&canonical)
+        );
+        return Ok(Finished::Replaced);
     }
     if already_proved {
         return skip_proved(log);
@@ -1239,19 +1242,6 @@ impl<T> Mailbox<T> {
         Ok(dropped)
     }
 
-    /// Puts the item only when none is waiting: `Err(item)` otherwise, or
-    /// once closed.
-    fn put_if_empty(&self, item: T) -> Result<(), T> {
-        let mut slots = self.slots();
-        if slots.closed || !slots.items.is_empty() {
-            return Err(item);
-        }
-        slots.items.push_back(item);
-        drop(slots);
-        self.filled.notify_one();
-        Ok(())
-    }
-
     /// The oldest item, waiting for one; `None` once closed and empty.
     fn take(&self) -> Option<T> {
         let mut slots = self.slots();
@@ -1352,8 +1342,6 @@ fn announce_later(
 
 pub struct Follower {
     heads: Arc<Mailbox<(BlockJob, Timeline)>>,
-    /// The highest height enqueued.
-    newest: Arc<AtomicU64>,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -1362,7 +1350,6 @@ impl Follower {
     /// newer one. False once the follower has stopped.
     pub fn enqueue(&self, job: BlockJob, timeline: Timeline) -> bool {
         let n = job.block_number;
-        self.newest.fetch_max(n, Ordering::SeqCst);
         match self.heads.put((job, timeline)) {
             Err(_) => false,
             Ok(Some((skipped, _timeline))) => {
@@ -1396,36 +1383,6 @@ impl Drop for Follower {
     }
 }
 
-/// Queues the block that replaced a dropped one at its height, once, unless a
-/// newer head has arrived or is waiting.
-fn readmit(
-    heads: &Mailbox<(BlockJob, Timeline)>,
-    newest: &AtomicU64,
-    job: &BlockJob,
-    canonical: BlockHash,
-) {
-    let n = job.block_number;
-    let mut work_dir = job.work_dir.clone().into_os_string();
-    work_dir.push("-canonical");
-    let replacement = BlockJob {
-        head_hash: Some(canonical),
-        work_dir: work_dir.into(),
-        ..job.clone()
-    };
-    let admitted = newest.load(Ordering::SeqCst) <= n
-        && heads
-            .put_if_empty((replacement, Timeline::new(n, None, SystemTime::now())))
-            .is_ok();
-    if admitted {
-        eprintln!(
-            "ETHPROOFS REORG block {n}: re-admitted the canonical block {}",
-            parse::hex(&canonical)
-        );
-    } else {
-        eprintln!("Block {n}: the canonical block is not re-admitted, a newer head came first");
-    }
-}
-
 /// Start the follower stages. No stage waits for another stage's work or for
 /// EthProofs: every hand-off is a [`Mailbox`], and status posts run on their
 /// own threads.
@@ -1438,7 +1395,6 @@ pub fn start_follower(
     mut proved_sink: Box<dyn Sink + Send>,
 ) -> Follower {
     let heads = Mailbox::<(BlockJob, Timeline)>::new(HEAD_SLOTS);
-    let newest = Arc::new(AtomicU64::new(0));
     let ready = Mailbox::<Ready>::new(INPUT_SLOTS);
     let finished = Mailbox::<Published>::new(PUBLISH_SLOTS);
     let fetch_tools = tools.clone();
@@ -1569,10 +1525,8 @@ pub fn start_follower(
         })
     };
     let publisher = {
-        let (heads, newest) = (Arc::clone(&heads), Arc::clone(&newest));
         thread::spawn(move || {
             let _close = CloseOnExit(&finished);
-            let mut readmitted = None;
             while let Some(Published { job, proven }) = finished.take() {
                 let n = job.block_number;
                 // `finish` reads the status replies that have arrived before
@@ -1585,10 +1539,6 @@ pub fn start_follower(
                     proved_sink.as_mut(),
                     &mut std::io::stderr(),
                 ) {
-                    Ok(Finished::Replaced(Some(canonical))) if readmitted != Some(n) => {
-                        readmitted = Some(n);
-                        readmit(&heads, &newest, &job, canonical);
-                    }
                     Ok(_) => {}
                     Err(error) => eprintln!("Block {n} failed: {error}"),
                 }
@@ -1598,7 +1548,6 @@ pub fn start_follower(
 
     Follower {
         heads,
-        newest,
         workers: vec![
             queued_announcer,
             fetcher,
