@@ -2,10 +2,13 @@
 //! proved, local verification. The prover runs as the `cli` binary, so the
 //! proof and its time are those of the binary we benchmark.
 
-use std::io::{BufReader, Read, Seek, Write};
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,12 +18,15 @@ use serde_json::Value;
 
 use crate::affinity;
 use crate::client::{PostOutcome, Sink, printable};
-use crate::parse;
+use crate::parse::{self, BlockHash};
 use crate::payload::{BlockRef, Proved, Stage, verifier_id};
 use crate::resident::{Proof, ResidentProver};
+use crate::rpc;
 
 const WITNESS_TOOL_TIMEOUT: Duration = Duration::from_secs(180);
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(120);
+const RETAINED_BLOCKS: usize = 50;
+const STAGE_CAPACITY: usize = 1;
 // Mainnet's canonical hash from KNOWN_CHAINS in executor/src/ethrex_output.rs.
 const MAINNET_CONFIG_HASH: &str =
     "0xde8054a5fce1e2450db9591cf7e54c07a77200849e014bc211d67def16f26586";
@@ -50,11 +56,13 @@ pub enum Witness {
 #[derive(Clone, Debug)]
 pub struct BlockJob {
     pub block_number: u64,
+    /// Selected header hash for a live head.
+    pub head_hash: Option<BlockHash>,
     pub cluster_id: u64,
     /// The trusted guest ELF (ethrex).
     pub elf: PathBuf,
     pub witness: Witness,
-    /// Receives the input, proof, logs and the full proved body.
+    /// Dedicated directory for this block's input, proof, logs and proved body.
     pub work_dir: PathBuf,
     /// `cli prove --compression` (1 to 4).
     pub compression: u8,
@@ -92,6 +100,7 @@ pub struct Timeline {
     number: u64,
     timestamp: Option<u64>,
     events: [Option<SystemTime>; Event::ALL.len()],
+    artifacts: Option<BlockArtifacts>,
 }
 
 impl Timeline {
@@ -100,6 +109,7 @@ impl Timeline {
             number,
             timestamp,
             events: [None; Event::ALL.len()],
+            artifacts: None,
         };
         timeline.events[Event::HeadSeen as usize] = Some(seen);
         timeline
@@ -132,12 +142,52 @@ impl Drop for Timeline {
             };
             format!("{name}={offset}")
         });
-        eprintln!(
+        let summary = format!(
             "ETHPROOFS TIMELINE {} block_timestamp_utc={timestamp} {}",
             self.number,
             events.join(" ")
         );
+        eprintln!("{summary}");
+        if let Some(artifacts) = self.artifacts.take() {
+            artifacts.complete(summary);
+        }
     }
+}
+
+#[derive(Default)]
+struct Retention {
+    complete: BTreeMap<u64, (PathBuf, String)>,
+}
+
+struct BlockArtifacts {
+    sequence: u64,
+    dir: PathBuf,
+    retention: Arc<Mutex<Retention>>,
+}
+
+impl BlockArtifacts {
+    fn complete(self, summary: String) {
+        let mut retention = self.retention.lock().unwrap();
+        retention
+            .complete
+            .insert(self.sequence, (self.dir, summary));
+        while retention.complete.len() > RETAINED_BLOCKS {
+            let (_, (dir, summary)) = retention.complete.pop_first().unwrap();
+            if let Err(error) = prune_block(&dir, &summary) {
+                eprintln!("Cannot prune block directory {}: {error}", dir.display());
+            }
+        }
+    }
+}
+
+fn prune_block(dir: &Path, summary: &str) -> io::Result<()> {
+    if !dir.try_exists()? {
+        return Ok(());
+    }
+    let log = dir.with_file_name("blocks.log");
+    let mut log = OpenOptions::new().create(true).append(true).open(log)?;
+    writeln!(log, "{summary}")?;
+    fs::remove_dir_all(dir)
 }
 
 fn cache_timestamp(cache: &Path) -> Option<u64> {
@@ -322,6 +372,16 @@ pub fn run_block_with(
     resident: Option<&mut ResidentProver>,
     verifier: Option<&Verifier>,
 ) -> Result<Option<BlockReport>, String> {
+    let mut job = job.clone();
+    if let Witness::Rpc { url, .. } = &job.witness
+        && job.head_hash.is_none()
+    {
+        job.head_hash =
+            Some(rpc::canonical_hash(url, job.block_number).ok_or_else(|| {
+                format!("cannot read canonical hash for block {}", job.block_number)
+            })?);
+    }
+    let job = &job;
     let mut timeline = Timeline::new(job.block_number, None, SystemTime::now());
     let mut outcomes = Vec::new();
     if announce(job, Stage::Queued, sink, log, &mut outcomes)? {
@@ -348,7 +408,7 @@ pub fn run_block_with(
         outcomes,
         timeline,
     };
-    finish(job, tools, verifier, proven, sink, log).map(Some)
+    finish(job, tools, verifier, proven, sink, log)
 }
 
 type StageOutcomes = Vec<(Stage, PostOutcome)>;
@@ -389,6 +449,7 @@ fn post_status(
 }
 
 struct Prepared {
+    block_hash: BlockHash,
     input: PathBuf,
     fetch_ms: u64,
     convert_ms: u64,
@@ -466,21 +527,23 @@ fn prepare(job: &BlockJob, tools: &Tools, timeline: &mut Timeline) -> Result<Pre
             std::fs::create_dir_all(&dir)
                 .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
             let number = n.to_string();
-            let fetch_ms = fetch_witness(
-                affinity::side(Command::new(replay).args([
-                    "block".as_ref(),
-                    number.as_ref(),
-                    "--no-zkvm".as_ref(),
-                    "--rpc-url".as_ref(),
-                    url.as_ref(),
-                    "--cache-dir".as_ref(),
-                    dir.as_os_str(),
-                ]
-                    as [&std::ffi::OsStr; 7])),
-                &at(format!("fetch_{n}.log")),
-                url,
-                n,
-            )?;
+            let fetch_ms = rpc::with_relay(url, |relay_url| {
+                fetch_witness(
+                    affinity::side(Command::new(replay).env("NO_PROXY", "127.0.0.1").args([
+                        "block".as_ref(),
+                        number.as_ref(),
+                        "--no-zkvm".as_ref(),
+                        "--rpc-url".as_ref(),
+                        relay_url.as_ref(),
+                        "--cache-dir".as_ref(),
+                        dir.as_os_str(),
+                    ]
+                        as [&std::ffi::OsStr; 7])),
+                    &at(format!("fetch_{n}.log")),
+                    url,
+                    n,
+                )
+            })?;
             let cache = dir.join(format!("cache_{network}_{n}.json"));
             if !cache.is_file() {
                 return Err(format!(
@@ -519,8 +582,11 @@ fn prepare(job: &BlockJob, tools: &Tools, timeline: &mut Timeline) -> Result<Pre
             converted.network
         ));
     }
+    let block_hash = parse::converted_hash(&ran.stdout)
+        .ok_or("the converter printed no block hash; see the convert log")?;
     timeline.mark(Event::InputReady);
     Ok(Prepared {
+        block_hash,
         input,
         fetch_ms,
         convert_ms: ran.ms,
@@ -586,7 +652,7 @@ fn finish(
     proven: Proven,
     sink: &mut dyn Sink,
     log: &mut dyn Write,
-) -> Result<BlockReport, String> {
+) -> Result<Option<BlockReport>, String> {
     let Proven {
         prepared,
         proof,
@@ -596,6 +662,7 @@ fn finish(
     let n = job.block_number;
     let at = |name: String| job.work_dir.join(name);
     let Prepared {
+        block_hash,
         fetch_ms,
         convert_ms,
         ..
@@ -609,6 +676,13 @@ fn finish(
     } = proof;
     let proof = std::fs::read(&proof_path)
         .map_err(|e| format!("cannot read the proof {}: {e}", proof_path.display()))?;
+
+    let expected_hash = job.head_hash.unwrap_or(block_hash);
+    let proved_hash = parse::proved_hash(&proof).ok_or("proof contains no GP2 block hash")?;
+    if block_hash != expected_hash || proved_hash != expected_hash {
+        let _ = writeln!(log, "ETHPROOFS SKIP REORG block {n}");
+        return Ok(None);
+    }
 
     let cycles = Some(cycles);
 
@@ -629,6 +703,14 @@ fn finish(
     let proved_body_path = at(format!("proved_{n}.json"));
     std::fs::write(&proved_body_path, proved_body.to_string())
         .map_err(|e| format!("cannot write {}: {e}", proved_body_path.display()))?;
+    if let Witness::Rpc { url, .. } = &job.witness {
+        let canonical = rpc::canonical_hash(url, n)
+            .ok_or_else(|| format!("cannot re-check canonical hash for block {n}"))?;
+        if canonical != expected_hash {
+            let _ = writeln!(log, "ETHPROOFS SKIP REORG block {n}");
+            return Ok(None);
+        }
+    }
     let outcome = post(sink, Stage::Proved, &proved_body, log)?;
     if outcome != PostOutcome::AlreadyProved {
         timeline.mark(Event::ProvedPosted);
@@ -712,7 +794,7 @@ fn finish(
         printable(&proved_body),
     );
 
-    Ok(BlockReport {
+    Ok(Some(BlockReport {
         block_number: n,
         fetch_ms,
         convert_ms,
@@ -726,7 +808,7 @@ fn finish(
         proof_path,
         proved_body_path,
         outcomes,
-    })
+    }))
 }
 
 fn prove_input(
@@ -738,6 +820,20 @@ fn prove_input(
 ) -> Result<Proof, String> {
     timeline.mark(Event::ProveStart);
     let proof = match resident {
+        Some(prover) if timeline.artifacts.is_some() => prover
+            .prove(input, job.prove_timeout)
+            .and_then(|mut proof| {
+                let path = job.work_dir.join(format!("proof_{}.bin", job.block_number));
+                fs::rename(&proof.path, &path).map_err(|e| {
+                    format!(
+                        "cannot move resident proof {} to {}: {e}",
+                        proof.path.display(),
+                        path.display()
+                    )
+                })?;
+                proof.path = path;
+                Ok(proof)
+            }),
         Some(prover) => prover.prove(input, job.prove_timeout),
         None => prove_once(job, tools, input),
     };
@@ -750,7 +846,7 @@ fn prove_once(job: &BlockJob, tools: &Tools, input: &Path) -> Result<Proof, Stri
     let proof_path = job.work_dir.join(format!("proof_{n}.bin"));
     let compression = job.compression.to_string();
     let ran = run_command(
-        Command::new(&tools.cli).env("LAMBDA_VM_CARDS", "0").args([
+        affinity::prover(Command::new(&tools.cli).env("LAMBDA_VM_CARDS", "0").args([
             "prove".as_ref(),
             job.elf.as_os_str(),
             "--input".as_ref(),
@@ -761,7 +857,7 @@ fn prove_once(job: &BlockJob, tools: &Tools, input: &Path) -> Result<Proof, Stri
             compression.as_ref(),
             "--time".as_ref(),
         ]
-            as [&std::ffi::OsStr; 9]),
+            as [&std::ffi::OsStr; 9])),
         &job.work_dir.join(format!("prove_{n}.log")),
         job.prove_timeout,
         None,
@@ -784,8 +880,8 @@ type PendingAnnouncement = Receiver<Option<PostOutcome>>;
 fn start_announcer(
     stage: Stage,
     mut sink: Box<dyn Sink + Send>,
-) -> (Sender<Announcement>, JoinHandle<()>) {
-    let (send, receive) = mpsc::channel::<Announcement>();
+) -> (SyncSender<Announcement>, JoinHandle<()>) {
+    let (send, receive) = mpsc::sync_channel::<Announcement>(STAGE_CAPACITY);
     let worker = thread::spawn(move || {
         for (block, reply) in receive {
             let n = block.block_number;
@@ -811,22 +907,18 @@ fn start_announcer(
 }
 
 pub struct Follower {
-    heads: Sender<(BlockJob, PendingAnnouncement, Timeline)>,
-    queued: Sender<Announcement>,
+    heads: SyncSender<(BlockJob, Timeline)>,
     workers: [JoinHandle<()>; 5],
 }
 
 impl Follower {
     pub fn enqueue(&self, job: BlockJob, timeline: Timeline) -> bool {
-        let (reply, queued) = mpsc::channel();
-        self.queued.send((job.block_ref(), reply)).is_ok()
-            && self.heads.send((job, queued, timeline)).is_ok()
+        self.heads.send((job, timeline)).is_ok()
     }
 
     /// Close admission and wait for the stages to drain and release the prover.
     pub fn shutdown(self) -> Result<(), String> {
         drop(self.heads);
-        drop(self.queued);
         let mut result = Ok(());
         for worker in self.workers {
             if worker.join().is_err() {
@@ -846,27 +938,41 @@ pub fn start_follower(
     proving_sink: Box<dyn Sink + Send>,
     mut proved_sink: Box<dyn Sink + Send>,
 ) -> Follower {
-    let (heads, jobs) = mpsc::channel::<(BlockJob, PendingAnnouncement, Timeline)>();
-    let (ready, inputs) = mpsc::channel::<(BlockJob, Prepared, PendingAnnouncement, Timeline)>();
-    let (finished, proofs) = mpsc::channel::<(BlockJob, Proven, PendingAnnouncement)>();
+    let (heads, jobs) = mpsc::sync_channel::<(BlockJob, Timeline)>(STAGE_CAPACITY);
+    let (ready, inputs) =
+        mpsc::sync_channel::<(BlockJob, Prepared, PendingAnnouncement, Timeline)>(STAGE_CAPACITY);
+    let (finished, proofs) =
+        mpsc::sync_channel::<(BlockJob, Proven, PendingAnnouncement)>(STAGE_CAPACITY);
     let fetch_tools = tools.clone();
     let prove_tools = tools.clone();
 
     let (queued, queued_announcer) = start_announcer(Stage::Queued, queued_sink);
     let (proving, proving_announcer) = start_announcer(Stage::Proving, proving_sink);
     let fetcher = thread::spawn(move || {
+        let retention = Arc::new(Mutex::new(Retention::default()));
+        let mut sequence = 0;
         while let Ok(mut newest) = jobs.recv() {
-            for next in jobs.try_iter() {
+            for next in jobs.try_iter().take(STAGE_CAPACITY) {
                 eprintln!(
                     "Block {} skipped: newer head {} is queued",
                     newest.0.block_number, next.0.block_number
                 );
                 newest = next;
             }
-            let (job, queued, mut timeline) = newest;
+            let (job, mut timeline) = newest;
+            let (reply, receipt) = mpsc::channel();
+            if queued.send((job.block_ref(), reply)).is_err() {
+                break;
+            }
+            sequence += 1;
+            timeline.artifacts = Some(BlockArtifacts {
+                sequence,
+                dir: job.work_dir.clone(),
+                retention: Arc::clone(&retention),
+            });
             match prepare(&job, &fetch_tools, &mut timeline) {
                 Ok(prepared) => {
-                    if ready.send((job, prepared, queued, timeline)).is_err() {
+                    if ready.send((job, prepared, receipt, timeline)).is_err() {
                         break;
                     }
                 }
@@ -877,7 +983,7 @@ pub fn start_follower(
     let prover = thread::spawn(move || {
         while let Ok(first) = inputs.recv() {
             let mut waiting = vec![first];
-            waiting.extend(inputs.try_iter());
+            waiting.extend(inputs.try_iter().take(STAGE_CAPACITY));
             while let Some((job, prepared, queued, mut timeline)) = waiting.pop() {
                 let n = job.block_number;
                 // Preparation can overlap queued, but a queued 409 must stop proving.
@@ -940,7 +1046,6 @@ pub fn start_follower(
 
     Follower {
         heads,
-        queued,
         workers: [
             queued_announcer,
             fetcher,
@@ -948,5 +1053,39 @@ pub fn start_follower(
             proving_announcer,
             publisher,
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pruning_keeps_the_latest_fifty_completed_blocks() {
+        let run = tempfile::tempdir().unwrap();
+        let retention = Arc::new(Mutex::new(Retention::default()));
+        let block = |sequence| {
+            let dir = run.path().join(format!("block-{sequence}"));
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("proof.bin"), "proof").unwrap();
+            BlockArtifacts {
+                sequence,
+                dir,
+                retention: Arc::clone(&retention),
+            }
+        };
+
+        let first = block(0);
+        for sequence in 1..=RETAINED_BLOCKS as u64 {
+            block(sequence).complete(format!("summary {sequence}"));
+        }
+        assert!(first.dir.join("proof.bin").exists());
+        first.complete("summary 0".into());
+        assert!(!run.path().join("block-0").exists());
+        assert!(run.path().join("block-1/proof.bin").exists());
+        assert_eq!(
+            fs::read_to_string(run.path().join("blocks.log")).unwrap(),
+            "summary 0\n"
+        );
     }
 }

@@ -3,6 +3,8 @@ use std::net::TcpStream;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use ethproofs_client::parse::{BlockHash, block_hash};
+use ethproofs_client::rpc::{self, quantity, rpc_result};
 use serde_json::{Value, json};
 use tungstenite::{Error, Message};
 use url::Url;
@@ -16,6 +18,7 @@ const WS_PING: &[u8] = b"newHeads";
 pub struct Head {
     pub number: u64,
     pub timestamp: u64,
+    pub hash: BlockHash,
     pub seen: SystemTime,
 }
 
@@ -25,6 +28,7 @@ impl Head {
             seen: SystemTime::now(),
             number: quantity(&value["number"])?,
             timestamp: quantity(&value["timestamp"])?,
+            hash: block_hash(value["hash"].as_str()?)?,
         })
     }
 }
@@ -38,10 +42,12 @@ pub fn follow(
     let mut latest = None;
     let mut on_head = |head: Head| {
         let number = head.number;
-        if latest.is_some_and(|last| number <= last) {
+        if latest.is_some_and(|(height, hash)| {
+            number < height || (number == height && head.hash == hash)
+        }) {
             return true;
         }
-        latest = Some(number);
+        latest = Some((number, head.hash));
         !number.is_multiple_of(modulus) || enqueue(head)
     };
 
@@ -57,10 +63,7 @@ pub fn follow(
     }
 
     eprintln!("Polling the block number over HTTP (modulus {modulus})");
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout(Duration::from_secs(5))
-        .build();
+    let agent = rpc::agent();
     let mut last_header = None;
     loop {
         let start = Instant::now();
@@ -68,14 +71,8 @@ pub fn follow(
             .and_then(|value| quantity(&value));
         match height {
             Some(height) if last_header != Some(height) => {
-                let head = rpc_result(
-                    &agent,
-                    http_url,
-                    "eth_getBlockByNumber",
-                    json!([format!("0x{height:x}"), false]),
-                )
-                .and_then(|value| Head::read(&value))
-                .filter(|head| head.number == height);
+                let head =
+                    rpc::header(&agent, http_url, height).and_then(|value| Head::read(&value));
                 if let Some(head) = head {
                     last_header = Some(height);
                     if !on_head(head) {
@@ -90,24 +87,6 @@ pub fn follow(
         }
         thread::sleep(POLL_INTERVAL.saturating_sub(start.elapsed()));
     }
-}
-
-fn rpc_result(agent: &ureq::Agent, url: &str, method: &str, params: Value) -> Option<Value> {
-    let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-    let response = agent
-        .post(url)
-        .set("Content-Type", "application/json")
-        .send_string(&request.to_string())
-        .ok()?;
-    if !(200..300).contains(&response.status()) {
-        return None;
-    }
-    let mut reply: Value = serde_json::from_reader(response.into_reader()).ok()?;
-    reply.as_object_mut()?.remove("result")
-}
-
-fn quantity(value: &Value) -> Option<u64> {
-    u64::from_str_radix(value.as_str()?.strip_prefix("0x")?, 16).ok()
 }
 
 fn subscribe(url: &str, mut on_head: impl FnMut(Head) -> bool) -> Result<(), &'static str> {
