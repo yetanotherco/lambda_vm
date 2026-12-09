@@ -458,21 +458,23 @@ fn prepare(job: &BlockJob, tools: &Tools, timeline: &mut Timeline) -> Result<Pre
             std::fs::create_dir_all(&dir)
                 .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
             let number = n.to_string();
-            let ran = run_command(
-                affinity::side(Command::new(replay).args([
-                    "block".as_ref(),
-                    number.as_ref(),
-                    "--no-zkvm".as_ref(),
-                    "--rpc-url".as_ref(),
-                    url.as_ref(),
-                    "--cache-dir".as_ref(),
-                    dir.as_os_str(),
-                ]
-                    as [&std::ffi::OsStr; 7])),
-                &at(format!("fetch_{n}.log")),
-                WITNESS_TOOL_TIMEOUT,
-                Some(url),
-            )?;
+            let ran = rpc::with_relay(url, |relay_url| {
+                run_command(
+                    affinity::side(Command::new(replay).env("NO_PROXY", "127.0.0.1").args([
+                        "block".as_ref(),
+                        number.as_ref(),
+                        "--no-zkvm".as_ref(),
+                        "--rpc-url".as_ref(),
+                        relay_url.as_ref(),
+                        "--cache-dir".as_ref(),
+                        dir.as_os_str(),
+                    ]
+                        as [&std::ffi::OsStr; 7])),
+                    &at(format!("fetch_{n}.log")),
+                    WITNESS_TOOL_TIMEOUT,
+                    Some(url),
+                )
+            })?;
             let cache = dir.join(format!("cache_{network}_{n}.json"));
             if !cache.is_file() {
                 return Err(format!(
