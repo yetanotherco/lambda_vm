@@ -810,8 +810,9 @@ fn finish(
     let compression = job.compression.to_string();
     let verify_start = Instant::now();
     let verification = if verifier.cluster {
-        // A range file: the public verifier checks the proof, then the
-        // statement's chain configuration must be mainnet's.
+        // A cluster run's file, a range archive or a one-card file: the
+        // verifier reads the kind from its header and checks the proof, then
+        // the statement's chain configuration must be mainnet's.
         run_side(
             &tools.cli,
             &[
@@ -835,7 +836,7 @@ fn finish(
             {
                 Ok(ran)
             } else {
-                Err("the range file's statement is not mainnet's chain configuration".into())
+                Err("the proof's statement is not mainnet's chain configuration".into())
             }
         })
     } else {
