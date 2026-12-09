@@ -9206,10 +9206,13 @@ fn prove_streamed_on_host<'a>(
                 // sampled re-execution by the reference
                 // (`LAMBDA_VM_EXEC_SHADOW`). The history keeps a timestamp
                 // an aligned word: what the word walk reads.
+                // The pass is translated wherever it can be; the lean stream
+                // as `LAMBDA_VM_EXEC_AOT` says, as in [`Engine::new`].
+                let translate_lean = executor::vm::engine::lean_stream_translated();
                 let start_engine = |pass: bool| -> Result<Engine, Error> {
                     let inputs = private_inputs.to_vec();
                     let mut executor = if pass {
-                        Engine::with_checkpoint_pass(kind, program, inputs)
+                        Engine::with_checkpoint_pass(kind, program, inputs, translate_lean)
                     } else {
                         Engine::new(kind, program, inputs)
                     }
@@ -9274,12 +9277,15 @@ fn prove_streamed_on_host<'a>(
                     range.clock.mark("execute-start");
                 }
                 loop {
+                    // The range's first window, read once a window: every
+                    // decision below compares this window with it.
+                    let mut first = usize::MAX;
                     if let Some(range) = range {
                         range.check_cancelled()?;
                         if own.windows >= range.end_at(own.windows)? {
                             break;
                         }
-                        let first = range.first_at(own.windows)?;
+                        first = range.first_at(own.windows)?;
                         if first != usize::MAX && first > 0 && own.windows == first {
                             range.clock.mark("execute-prefix-done");
                         }
@@ -9314,18 +9320,21 @@ fn prove_streamed_on_host<'a>(
                         && history_check > 0
                         && own.windows.is_multiple_of(history_check))
                     .then(|| executor.snapshot());
-                    let by_pass = match range {
-                        Some(range) if pass => own.windows < range.first_at(own.windows)?,
-                        _ => false,
-                    };
+                    let by_pass = pass && range.is_some() && own.windows < first;
                     // `ran`: the window executed.
                     let (logs, ran) = if by_pass {
                         let ran = executor.advance_stamps(window).map_err(failed)?;
                         if !pass_logged {
                             pass_logged = true;
+                            let (lean, pass) = executor.translated_images();
+                            let engine = |bytes: usize| match bytes {
+                                0 => "the interpreter".to_string(),
+                                n => format!("translated ({n} native code bytes)"),
+                            };
                             eprintln!(
-                                "BLOCK EXECUTOR CHECKPOINT PASS: the windows before the range · {} native code bytes (0: the interpreter)",
-                                executor.translated_code_bytes()
+                                "BLOCK EXECUTOR CHECKPOINT PASS: the windows before the range · pass {} · lean stream {}",
+                                engine(pass),
+                                engine(lean)
                             );
                         }
                         if executor.pc() == 0 {
@@ -9426,17 +9435,19 @@ fn prove_streamed_on_host<'a>(
                     }
                     if let Some(range) = range {
                         let halts = executor.pc() == 0;
-                        let owns = own.windows >= range.first_at(own.windows)?;
+                        let owns = own.windows >= first;
                         own.windows += 1;
                         if halts && !terminal {
                             break;
                         }
-                        if !owns && !halts {
+                        // A pass window has no records: never sent (it
+                        // never halts here, see above, and never owns).
+                        if by_pass || (!owns && !halts) {
                             continue;
                         }
                         own.windows -= 1;
                         #[cfg(test)]
-                        if range.worker.is_some() && own.windows == range.first_at(own.windows)? {
+                        if range.worker.is_some() && own.windows == first {
                             cluster::tcp::fault_pause("range-build");
                             cluster::range::tamper_boundary(&mut logs, &mut window_history);
                         }

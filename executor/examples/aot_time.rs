@@ -270,6 +270,8 @@ fn stamps(elf: &executor::elf::Elf, input: &[u8], args: &[String], max: u64) {
                 "interpreted pass differs at window {w}"
             );
         }
+        // The pass's native code (the run's end drops the images).
+        let code = aot.translated_code_bytes();
         let mut windows = cut;
         loop {
             let c = control.resume_word_lean(window).unwrap();
@@ -297,7 +299,7 @@ fn stamps(elf: &executor::elf::Elf, input: &[u8], args: &[String], max: u64) {
             args[1],
             args[2],
             control.cycles(),
-            aot.translated_code_bytes()
+            code
         );
         return;
     }

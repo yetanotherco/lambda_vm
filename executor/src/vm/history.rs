@@ -992,24 +992,36 @@ pub fn step_registers(cells: &mut RegisterCells, uses: RegUse, log: &Log, ts: u6
 }
 
 /// An ECALL's register cells, as the walk writes them.
-fn ecall_registers(cells: &mut RegisterCells, log: &Log, ts: u64, before: &mut Vec<RegAccess>) {
+fn ecall_registers(
+    cells: &mut RegisterCells,
+    log: &Log,
+    ts: u64,
+    mut before: Option<&mut Vec<RegAccess>>,
+) {
     let number = log.src1_val;
-    let note = |before: &mut Vec<RegAccess>, cells: &RegisterCells, reg: u8| {
-        let (value, at) = cells.regs[usize::from(reg & 31)];
-        before.push(RegAccess {
-            reg,
-            value,
-            ts: at as u32,
-        });
+    // The cells before the call, where the caller keeps them (the checkpoint
+    // pass keeps none).
+    let note = |before: &mut Option<&mut Vec<RegAccess>>, cells: &RegisterCells, reg: u8| {
+        if let Some(before) = before {
+            let (value, at) = cells.regs[usize::from(reg & 31)];
+            before.push(RegAccess {
+                reg,
+                value,
+                ts: at as u32,
+            });
+        }
     };
-    let keep = |cells: &mut RegisterCells, before: &mut Vec<RegAccess>, reg: u8, at: u64| {
+    let keep = |cells: &mut RegisterCells,
+                before: &mut Option<&mut Vec<RegAccess>>,
+                reg: u8,
+                at: u64| {
         note(before, cells, reg);
         let value = cells.value(reg);
         cells.write(reg, value, at);
     };
     if let Some(kind) = crate::arith::ArithmeticCall::from_syscall(number) {
         for &(reg, offset) in kind.register_reads() {
-            keep(cells, before, reg, ts + offset);
+            keep(cells, &mut before, reg, ts + offset);
         }
         return;
     }
@@ -1017,13 +1029,15 @@ fn ecall_registers(cells: &mut RegisterCells, log: &Log, ts: u64, before: &mut V
         64 => {
             let (buf, count) = (log.src2_val, log.dst_val);
             for reg in [10, 11, 12] {
-                note(before, cells, reg);
+                note(&mut before, cells, reg);
             }
-            before.push(RegAccess {
-                reg: 254,
-                value: u64::from(cells.index.0),
-                ts: cells.index.1 as u32,
-            });
+            if let Some(before) = before.as_deref_mut() {
+                before.push(RegAccess {
+                    reg: 254,
+                    value: u64::from(cells.index.0),
+                    ts: cells.index.1 as u32,
+                });
+            }
             cells.write(10, count, ts);
             cells.write(11, buf, ts);
             cells.write(12, count, ts);
@@ -1035,21 +1049,21 @@ fn ecall_registers(cells: &mut RegisterCells, log: &Log, ts: u64, before: &mut V
             || n == JUMPDEST_SYSCALL_NUMBER =>
         {
             for reg in [10, 11, 12] {
-                keep(cells, before, reg, ts);
+                keep(cells, &mut before, reg, ts);
             }
         }
         n if n == ECREC_SYSCALL_NUMBER
             || n == BN254_SYSCALL_NUMBER
             || Field::from_syscall(n).is_some() =>
         {
-            keep(cells, before, 11, ts);
-            keep(cells, before, 12, ts + 1);
-            keep(cells, before, 10, ts + 2);
-            keep(cells, before, 13, ts + 1);
+            keep(cells, &mut before, 11, ts);
+            keep(cells, &mut before, 12, ts + 1);
+            keep(cells, &mut before, 10, ts + 2);
+            keep(cells, &mut before, 13, ts + 1);
         }
         n if n == SHA256_SYSCALL_NUMBER => {
-            keep(cells, before, 10, ts);
-            keep(cells, before, 11, ts);
+            keep(cells, &mut before, 10, ts);
+            keep(cells, &mut before, 11, ts);
         }
         _ => {}
     }
@@ -1306,7 +1320,7 @@ impl History {
     pub(crate) fn ecall_registers(&mut self, log: &Log, ts: u64) {
         let w = &mut self.window;
         let first = w.reg_cells.len() as u32;
-        ecall_registers(&mut self.cells, log, ts, &mut w.reg_cells);
+        ecall_registers(&mut self.cells, log, ts, Some(&mut w.reg_cells));
         let count = w.reg_cells.len() as u32 - first;
         w.reg_groups.push(SideGroup { first, count });
     }
@@ -1558,7 +1572,7 @@ impl Keeper for WordHistory {
     fn ecall_registers(&mut self, log: &Log, ts: u64) {
         let w = &mut self.window;
         let first = w.reg_cells.len() as u32;
-        ecall_registers(&mut self.cells, log, ts, &mut w.reg_cells);
+        ecall_registers(&mut self.cells, log, ts, Some(&mut w.reg_cells));
         let count = w.reg_cells.len() as u32 - first;
         w.reg_groups.push(SideGroup { first, count });
     }
@@ -1623,7 +1637,7 @@ impl Keeper for LeanWords<'_> {
 /// access, no ECALL group, no window). A run that switches from it to the lean
 /// stream at a window's start writes that window and every later one as a
 /// lean run from the program's start would.
-pub(crate) struct StampWords<'a>(pub(crate) &'a mut WordHistory, pub(crate) Vec<RegAccess>);
+pub(crate) struct StampWords<'a>(pub(crate) &'a mut WordHistory);
 
 impl Keeper for StampWords<'_> {
     const LEAN: bool = true;
@@ -1655,8 +1669,7 @@ impl Keeper for StampWords<'_> {
     #[cold]
     #[inline(never)]
     fn ecall_registers(&mut self, log: &Log, ts: u64) {
-        ecall_registers(&mut self.0.cells, log, ts, &mut self.1);
-        self.1.clear();
+        ecall_registers(&mut self.0.cells, log, ts, None);
     }
 
     #[inline(always)]

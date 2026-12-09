@@ -855,13 +855,20 @@ impl FastExecutor {
         Ok(vm)
     }
 
-    /// Size of the executable image (the checkpoint pass's once it is
-    /// built), zero while interpreting.
+    /// Size of the executable images, both forms together, zero while
+    /// interpreting ([`FastExecutor::translated_images`]).
     pub fn translated_code_bytes(&self) -> usize {
+        let (run, pass) = self.translated_images();
+        run + pass
+    }
+
+    /// Sizes of the state or lean stream's image and of the checkpoint
+    /// pass's image (built at its first window), zero where there is none.
+    pub fn translated_images(&self) -> (usize, usize) {
+        let len = |image: &Option<Arc<Image>>| image.as_ref().map_or(0, |i| i.len);
         self.native
             .as_ref()
-            .and_then(|n| n.image.as_ref().or(n.stamp_image.as_ref()))
-            .map_or(0, |i| i.len)
+            .map_or((0, 0), |n| (len(&n.image), len(&n.stamp_image)))
     }
 
     /// Run at most this many instructions, stopping at halt or the block clock limit.

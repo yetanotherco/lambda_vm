@@ -376,6 +376,8 @@ pub struct Checkpoint {
     /// Every stamped page's base address and its word timestamps.
     pub shadow: Vec<(u64, Box<[u32]>)>,
     pub public_output: Vec<u8>,
+    /// The block-wide call caps used so far (BN254, JUMPDEST).
+    pub budget: CallBudget,
 }
 
 impl Checkpoint {
@@ -388,6 +390,7 @@ impl Checkpoint {
             && self.public_output == other.public_output
             && self.memory.same_bytes(&other.memory)
             && self.shadow == other.shadow
+            && self.budget == other.budget
     }
 
     /// Bytes the shadow copy holds.
@@ -685,7 +688,7 @@ impl FastExecutor {
             return Err(ExecutorError::History("the word history is off".into()));
         };
         let mut count = CycleCount(0);
-        let mut keeper = StampWords(history, Vec::new());
+        let mut keeper = StampWords(history);
         let (pc, cycle, result) = run_kept(
             &mut keeper,
             &self.ops,
@@ -724,6 +727,7 @@ impl FastExecutor {
             memory,
             shadow,
             public_output: self.memory.public_output_bytes().to_vec(),
+            budget: self.budget,
         })
     }
 
