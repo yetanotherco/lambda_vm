@@ -2696,7 +2696,8 @@ mod tests {
             assert_eq!(resolved(name), 1, "{name}");
         }
         // The first try waits 500 ms, the fallback refuses at once, the
-        // second try waits 2 s.
+        // second try waits 2 s. A witness, so that the second try has more
+        // than its 5 s connect left and takes its own kept agent.
         let relay = Relay::start(
             &hung("relay"),
             Some(&refused()),
@@ -2704,7 +2705,7 @@ mod tests {
         )
         .unwrap();
         let start = Instant::now();
-        let reply = call(&relay, CHAIN_ID);
+        let reply = call(&relay, WITNESS);
         assert!(reply.starts_with("HTTP/1.1 502"), "{reply}");
         assert!(
             start.elapsed() < Duration::from_millis(3500),
