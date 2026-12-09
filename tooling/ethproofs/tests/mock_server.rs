@@ -5,6 +5,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -483,84 +484,323 @@ fn an_already_proved_block_is_skipped() {
     }
 }
 
+fn wait_for(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "waiting for {}", path.display());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn the_follower_overlaps_status_posts_with_work() {
-    fn wait_for(path: &Path) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !path.exists() {
-            assert!(Instant::now() < deadline, "waiting for {}", path.display());
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    for queued_status in [200, 409] {
-        let dir = tempfile::tempdir().unwrap();
-        let job = job(dir.path());
-        let mut tools = fake_tools(dir.path(), BLOCK, "mainnet", 0);
-        tools.replay = Some(script(
-            dir.path(),
-            "replay",
-            &format!("printf '{{}}' > \"$7/cache_mainnet_{BLOCK}.json\""),
-        ));
-        let rpc = Mock::start(if queued_status == 200 {
-            vec![(200, HEADER)]
-        } else {
-            vec![]
-        });
-        let job = BlockJob {
-            head_hash: Some(HASH),
-            witness: Witness::Rpc {
-                url: rpc.url.clone(),
-                network: "mainnet".into(),
-            },
-            ..job
-        };
-        let verifier = Verifier::build(&tools, &job.elf, dir.path(), job.compression).unwrap();
-        let work = job.work_dir.clone();
-        let location = work.clone();
-        let mut replies = vec![(queued_status, "{}")];
-        let mut expected = vec!["/api/v0/proofs/queued"];
-        if queued_status == 200 {
-            replies.extend([(200, "{}"), (200, "{}")]);
-            expected.extend(["/api/v0/proofs/proving", "/api/v0/proofs/proved"]);
-        }
-        let mock = Mock::start_observing(replies, move |path| match path {
+    let dir = tempfile::tempdir().unwrap();
+    let job = job(dir.path());
+    let mut tools = fake_tools(dir.path(), BLOCK, "mainnet", 0);
+    tools.replay = Some(script(
+        dir.path(),
+        "replay",
+        &format!("printf '{{}}' > \"$7/cache_mainnet_{BLOCK}.json\""),
+    ));
+    let rpc = Mock::start(vec![(200, HEADER)]);
+    let job = BlockJob {
+        head_hash: Some(HASH),
+        witness: Witness::Rpc {
+            url: rpc.url.clone(),
+            network: "mainnet".into(),
+        },
+        ..job
+    };
+    let verifier = Verifier::build(&tools, &job.elf, dir.path(), job.compression).unwrap();
+    let work = job.work_dir.clone();
+    let location = work.clone();
+    let mock = Mock::start_observing(
+        vec![(200, "{}"), (200, "{}"), (200, "{}")],
+        move |path| match path {
             "/api/v0/proofs/queued" => {
                 wait_for(&location.join(format!("input_{BLOCK}.bin")));
-                assert!(!location.join(format!("proof_{BLOCK}.bin")).exists());
             }
             "/api/v0/proofs/proving" => wait_for(&location.join(format!("prove_{BLOCK}.log"))),
             "/api/v0/proofs/proved" => {
                 assert!(!location.join(format!("verify_{BLOCK}.log")).exists());
             }
             _ => panic!("unexpected request {path}"),
-        });
-        let follower = start_follower(
-            tools,
-            None,
-            verifier,
-            Box::new(http(&mock.url)),
-            Box::new(http(&mock.url)),
-            Box::new(http(&mock.url)),
-        );
-        assert!(follower.enqueue(job, Timeline::new(BLOCK, None, SystemTime::now())));
-        follower.shutdown().unwrap();
-        assert_eq!(
-            work.join(format!("prove_{BLOCK}.log")).exists(),
-            queued_status == 200
-        );
-        assert_eq!(
-            work.join(format!("verify_{BLOCK}.log")).exists(),
-            queued_status == 200
-        );
-        let seen = mock.requests();
-        let paths: Vec<_> = seen.iter().map(|r| r.path.as_str()).collect();
-        assert_eq!(paths, expected);
-        let rpc_requests = rpc.requests();
-        if queued_status == 200 {
-            assert_eq!(rpc_requests[0].body["method"], "eth_getBlockByNumber");
-        }
+        },
+    );
+    let follower = start_follower(
+        tools,
+        None,
+        verifier,
+        Box::new(http(&mock.url)),
+        Box::new(http(&mock.url)),
+        Box::new(http(&mock.url)),
+    );
+    assert!(follower.enqueue(job, Timeline::new(BLOCK, None, SystemTime::now())));
+    follower.shutdown().unwrap();
+    assert!(work.join(format!("prove_{BLOCK}.log")).exists());
+    assert!(work.join(format!("verify_{BLOCK}.log")).exists());
+    let paths: Vec<_> = mock.requests().into_iter().map(|r| r.path).collect();
+    assert_eq!(
+        paths,
+        [
+            "/api/v0/proofs/queued",
+            "/api/v0/proofs/proving",
+            "/api/v0/proofs/proved"
+        ]
+    );
+    assert_eq!(rpc.requests()[0].body["method"], "eth_getBlockByNumber");
+}
+
+/// Status posts recorded as `(path, block)` when they start. A closed gate
+/// holds every post until it opens.
+#[derive(Clone, Default)]
+struct Posts(Arc<Mutex<Vec<(String, u64)>>>);
+
+impl Posts {
+    fn of(&self, path: &str) -> Vec<u64> {
+        let posts = self.0.lock().unwrap();
+        posts
+            .iter()
+            .filter(|(seen, _)| seen == path)
+            .map(|(_, block)| *block)
+            .collect()
     }
+}
+
+struct Gated {
+    posts: Posts,
+    open: Arc<AtomicBool>,
+    outcome: PostOutcome,
+}
+
+impl Sink for Gated {
+    fn post(&mut self, path: &str, body: &Value) -> Result<PostOutcome, String> {
+        let block = body["block_number"].as_u64().unwrap();
+        self.posts.0.lock().unwrap().push((path.to_owned(), block));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !self.open.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(self.outcome.clone())
+    }
+}
+
+/// Fake tools for the follower: the converter names the block written in
+/// the cache file, and `cli prove` marks its start, then waits for `release`.
+fn follower_tools(dir: &Path) -> (Tools, PathBuf) {
+    std::fs::write(dir.join("ethrex.elf"), b"\x7fELF fake").unwrap();
+    let fixture = dir.join("proof-fixture.bin");
+    std::fs::write(&fixture, proof()).unwrap();
+    let release = dir.join("release");
+    let hash = "11".repeat(32);
+    let converter = script(
+        dir,
+        "converter",
+        &format!(
+            "n=$(sed -n 1p \"$1\")\nif [ \"$(sed -n 2p \"$1\")\" = slow ]; then sleep 1; fi\nprintf input > \"$2\"\necho \"block hash {hash} state root 00\"\necho \"wrote $2 (5 bytes): 1 block(s) from mainnet starting at #$n, 3 transaction(s), 63000 gas\""
+        ),
+    );
+    let cli = script(
+        dir,
+        "cli",
+        &format!(
+            r#"case "$1" in
+  prove) out=""; while [ $# -gt 0 ]; do [ "$1" = "--output" ] && out="$2"; shift; done
+         : > "$out.started"
+         i=0; while [ ! -e '{release}' ]; do i=$((i + 1)); [ $i -lt 600 ]; sleep 0.05; done
+         cp '{fixture}' "$out"; echo "Proving time: 1.234s"; echo "Cycles: 4242";;
+  verifier-key) printf key > "$4";;
+  verify) ;;
+  *) exit 64;;
+esac"#,
+            release = release.display(),
+            fixture = fixture.display()
+        ),
+    );
+    let tools = Tools {
+        cli,
+        converter,
+        replay: None,
+    };
+    (tools, release)
+}
+
+fn follower_job(dir: &Path, block: u64, slow: bool) -> BlockJob {
+    let cache = dir.join(format!("cache-{block}.json"));
+    let speed = if slow { "slow" } else { "fast" };
+    std::fs::write(&cache, format!("{block}\n{speed}\n")).unwrap();
+    BlockJob {
+        block_number: block,
+        head_hash: Some(HASH),
+        cluster_id: 9,
+        elf: dir.join("ethrex.elf"),
+        witness: Witness::Cache(cache),
+        work_dir: dir.join(format!("block-{block}")),
+        compression: 2,
+        prove_timeout: Duration::from_secs(60),
+    }
+}
+
+fn proof_of(dir: &Path, block: u64) -> PathBuf {
+    dir.join(format!("block-{block}/proof_{block}.bin"))
+}
+
+fn start(dir: &Path, tools: Tools, sinks: [Gated; 3]) -> ethproofs_client::pipeline::Follower {
+    let verifier = Verifier::build(&tools, &dir.join("ethrex.elf"), dir, 2).unwrap();
+    let [queued, proving, proved] = sinks;
+    start_follower(
+        tools,
+        None,
+        verifier,
+        Box::new(queued),
+        Box::new(proving),
+        Box::new(proved),
+    )
+}
+
+fn gated(posts: &Posts, open: &Arc<AtomicBool>, outcome: PostOutcome) -> Gated {
+    Gated {
+        posts: posts.clone(),
+        open: Arc::clone(open),
+        outcome,
+    }
+}
+
+/// Invariant 1: status posts never hold up fetching or proving.
+#[test]
+fn a_blocked_status_sink_never_delays_fetching_or_proving() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tools, release) = follower_tools(dir.path());
+    std::fs::write(release, "").unwrap();
+    let posts = Posts::default();
+    let open = Arc::new(AtomicBool::new(false));
+    let sink = || gated(&posts, &open, PostOutcome::DryRun);
+    let follower = start(dir.path(), tools, [sink(), sink(), sink()]);
+    let blocks = [BLOCK, BLOCK + 1, BLOCK + 2];
+    for block in blocks {
+        let job = follower_job(dir.path(), block, false);
+        assert!(follower.enqueue(job, Timeline::new(block, None, SystemTime::now())));
+        // Fetched and proved while every status post is still held.
+        wait_for(&proof_of(dir.path(), block));
+    }
+    assert!(posts.of("/proofs/proved").is_empty());
+    open.store(true, Ordering::SeqCst);
+    follower.shutdown().unwrap();
+    // The queued post for the middle block gave way to the newer one.
+    assert_eq!(posts.of("/proofs/queued"), [BLOCK, BLOCK + 2]);
+    assert_eq!(posts.of("/proofs/proved"), blocks);
+}
+
+/// Invariant 2: a new head is accepted at once while the prover is busy, and
+/// the newest head wins.
+#[test]
+fn enqueue_never_waits_and_the_newest_head_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tools, release) = follower_tools(dir.path());
+    let posts = Posts::default();
+    let open = Arc::new(AtomicBool::new(true));
+    let sink = || gated(&posts, &open, PostOutcome::DryRun);
+    let follower = start(dir.path(), tools, [sink(), sink(), sink()]);
+    let first = follower_job(dir.path(), BLOCK, false);
+    assert!(follower.enqueue(first, Timeline::new(BLOCK, None, SystemTime::now())));
+    let mut started = proof_of(dir.path(), BLOCK).into_os_string();
+    started.push(".started");
+    wait_for(Path::new(&started));
+
+    let newer: Vec<_> = (1..=6).map(|i| BLOCK + i).collect();
+    let (done, enqueued) = std::sync::mpsc::channel();
+    let path = dir.path().to_owned();
+    let heads = newer.clone();
+    let enqueuer = std::thread::spawn(move || {
+        let start = Instant::now();
+        for block in heads {
+            let job = follower_job(&path, block, block == BLOCK + 1);
+            assert!(follower.enqueue(job, Timeline::new(block, None, SystemTime::now())));
+        }
+        done.send(start.elapsed()).unwrap();
+        follower
+    });
+    let elapsed = enqueued
+        .recv_timeout(Duration::from_secs(5))
+        .expect("enqueue waited for the busy prover");
+    assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+    let follower = enqueuer.join().unwrap();
+
+    let newest = *newer.last().unwrap();
+    wait_for(&dir.path().join(format!("block-{newest}/input_{newest}.bin")));
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::write(release, "").unwrap();
+    wait_for(&proof_of(dir.path(), newest));
+    follower.shutdown().unwrap();
+    assert!(proof_of(dir.path(), BLOCK).exists());
+    for block in &newer[..newer.len() - 1] {
+        assert!(!proof_of(dir.path(), *block).exists(), "block {block}");
+    }
+    assert_eq!(posts.of("/proofs/proved"), [BLOCK, newest]);
+}
+
+/// The one exception to invariant 1: a queued 409 cancels the block. Known
+/// before proving, it stops proving.
+#[test]
+fn a_queued_409_before_proving_stops_proving() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tools, release) = follower_tools(dir.path());
+    std::fs::write(release, "").unwrap();
+    let posts = Posts::default();
+    let open = Arc::new(AtomicBool::new(true));
+    let follower = start(
+        dir.path(),
+        tools,
+        [
+            gated(&posts, &open, PostOutcome::AlreadyProved),
+            gated(&posts, &open, PostOutcome::DryRun),
+            gated(&posts, &open, PostOutcome::DryRun),
+        ],
+    );
+    // The slow conversion lets the 409 arrive first.
+    let job = follower_job(dir.path(), BLOCK, true);
+    assert!(follower.enqueue(job, Timeline::new(BLOCK, None, SystemTime::now())));
+    follower.shutdown().unwrap();
+    assert!(
+        dir.path()
+            .join(format!("block-{BLOCK}/input_{BLOCK}.bin"))
+            .exists()
+    );
+    let mut started = proof_of(dir.path(), BLOCK).into_os_string();
+    started.push(".started");
+    assert!(!Path::new(&started).exists());
+    assert_eq!(posts.of("/proofs/queued"), [BLOCK]);
+    assert!(posts.of("/proofs/proving").is_empty());
+    assert!(posts.of("/proofs/proved").is_empty());
+}
+
+/// A queued 409 that arrives while proving stops publication.
+#[test]
+fn a_queued_409_during_proving_stops_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tools, release) = follower_tools(dir.path());
+    let posts = Posts::default();
+    let queued_open = Arc::new(AtomicBool::new(false));
+    let open = Arc::new(AtomicBool::new(true));
+    let follower = start(
+        dir.path(),
+        tools,
+        [
+            gated(&posts, &queued_open, PostOutcome::AlreadyProved),
+            gated(&posts, &open, PostOutcome::DryRun),
+            gated(&posts, &open, PostOutcome::DryRun),
+        ],
+    );
+    let job = follower_job(dir.path(), BLOCK, false);
+    assert!(follower.enqueue(job, Timeline::new(BLOCK, None, SystemTime::now())));
+    let mut started = proof_of(dir.path(), BLOCK).into_os_string();
+    started.push(".started");
+    wait_for(Path::new(&started));
+    queued_open.store(true, Ordering::SeqCst);
+    std::fs::write(release, "").unwrap();
+    follower.shutdown().unwrap();
+    assert!(proof_of(dir.path(), BLOCK).exists());
+    assert!(posts.of("/proofs/proved").is_empty());
 }
 
 #[test]

@@ -2,13 +2,13 @@
 //! proved, local verification. The prover runs as the `cli` binary, so the
 //! proof and its time are those of the binary we benchmark.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,7 +17,7 @@ use wait_timeout::ChildExt;
 use serde_json::Value;
 
 use crate::affinity;
-use crate::client::{PostOutcome, Sink, printable};
+use crate::client::{PostOutcome, REQUEST_BUDGET, Sink, printable};
 use crate::parse::{self, BlockHash};
 use crate::payload::{BlockRef, Proved, Stage, verifier_id};
 use crate::resident::{Proof, ResidentProver};
@@ -26,7 +26,6 @@ use crate::rpc;
 const WITNESS_TOOL_TIMEOUT: Duration = Duration::from_secs(180);
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(120);
 const RETAINED_BLOCKS: usize = 50;
-const STAGE_CAPACITY: usize = 1;
 // Mainnet's canonical hash from KNOWN_CHAINS in executor/src/ethrex_output.rs.
 const MAINNET_CONFIG_HASH: &str =
     "0xde8054a5fce1e2450db9591cf7e54c07a77200849e014bc211d67def16f26586";
@@ -874,53 +873,187 @@ fn prove_once(job: &BlockJob, tools: &Tools, input: &Path) -> Result<Proof, Stri
     })
 }
 
+/// A bounded hand-off whose producer never waits. A full mailbox drops its
+/// oldest item and `put` returns it for the caller to log, so the newest item
+/// wins. The consumer waits in `take`; after `close`, it drains what is left.
+struct Mailbox<T> {
+    capacity: usize,
+    state: Mutex<Slots<T>>,
+    filled: Condvar,
+}
+
+struct Slots<T> {
+    items: VecDeque<T>,
+    closed: bool,
+}
+
+impl<T> Mailbox<T> {
+    fn new(capacity: usize) -> Arc<Self> {
+        Arc::new(Self {
+            capacity,
+            state: Mutex::new(Slots {
+                items: VecDeque::with_capacity(capacity + 1),
+                closed: false,
+            }),
+            filled: Condvar::new(),
+        })
+    }
+
+    // A panic elsewhere must not stop the hand-off or panic its cleanup.
+    fn slots(&self) -> MutexGuard<'_, Slots<T>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `Err(item)` once closed; `Ok(Some(oldest))` when the item displaced it.
+    fn put(&self, item: T) -> Result<Option<T>, T> {
+        let mut slots = self.slots();
+        if slots.closed {
+            return Err(item);
+        }
+        slots.items.push_back(item);
+        let dropped = if slots.items.len() > self.capacity {
+            slots.items.pop_front()
+        } else {
+            None
+        };
+        drop(slots);
+        self.filled.notify_one();
+        Ok(dropped)
+    }
+
+    /// The oldest item, waiting for one; `None` once closed and empty.
+    fn take(&self) -> Option<T> {
+        let mut slots = self.slots();
+        loop {
+            if let Some(item) = slots.items.pop_front() {
+                return Some(item);
+            }
+            if slots.closed {
+                return None;
+            }
+            slots = self
+                .filled
+                .wait(slots)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn close(&self) {
+        self.slots().closed = true;
+        self.filled.notify_all();
+    }
+}
+
+/// Closes a mailbox when its thread ends, also by a panic, so the threads on
+/// either side stop instead of waiting for it.
+struct CloseOnExit<'a, T>(&'a Mailbox<T>);
+
+impl<T> Drop for CloseOnExit<'_, T> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// Heads waiting for the fetcher: the newest wins.
+const HEAD_SLOTS: usize = 1;
+/// Prepared inputs waiting for the prover: the newest wins.
+const INPUT_SLOTS: usize = 1;
+/// Status posts waiting behind the one in flight.
+const STATUS_SLOTS: usize = 1;
+/// Proofs waiting for the publisher.
+const PUBLISH_SLOTS: usize = 4;
+/// How long the publisher waits for the queued and proving replies before it
+/// posts proved anyway: the post in flight and the block's own, each within
+/// its retry budget.
+const STATUS_WAIT: Duration = REQUEST_BUDGET.saturating_mul(2);
+
+/// A status post and where its reply goes: `Some(outcome)`, or `None` when
+/// the post failed. A post dropped from a full mailbox disconnects its receipt.
 type Announcement = (BlockRef, Sender<Option<PostOutcome>>);
-type PendingAnnouncement = Receiver<Option<PostOutcome>>;
+type Receipt = Receiver<Option<PostOutcome>>;
+
+struct Ready {
+    job: BlockJob,
+    prepared: Prepared,
+    queued: Receipt,
+    timeline: Timeline,
+}
+
+struct Published {
+    job: BlockJob,
+    proven: Proven,
+    /// The queued reply, when it had not arrived by the start of proving.
+    queued: Option<Receipt>,
+    proving: Receipt,
+}
 
 fn start_announcer(
     stage: Stage,
     mut sink: Box<dyn Sink + Send>,
-) -> (SyncSender<Announcement>, JoinHandle<()>) {
-    let (send, receive) = mpsc::sync_channel::<Announcement>(STAGE_CAPACITY);
+) -> (Arc<Mailbox<Announcement>>, JoinHandle<()>) {
+    let mailbox = Mailbox::<Announcement>::new(STATUS_SLOTS);
+    let inbox = Arc::clone(&mailbox);
     let worker = thread::spawn(move || {
-        for (block, reply) in receive {
+        let _close = CloseOnExit(&inbox);
+        while let Some((block, reply)) = inbox.take() {
             let n = block.block_number;
-            let outcome = match post_status(sink.as_mut(), stage, block, &mut std::io::stderr()) {
-                Ok(PostOutcome::AlreadyProved) => {
-                    if stage == Stage::Queued {
-                        eprintln!("Block {n} skipped: already proved");
-                    } else {
-                        eprintln!("Block {n} not published: already proved");
-                    }
-                    None
-                }
-                Ok(outcome) => Some(outcome),
-                Err(error) => {
-                    eprintln!("Block {n} failed: {error}");
-                    None
-                }
-            };
+            let outcome = post_status(sink.as_mut(), stage, block, &mut std::io::stderr())
+                .inspect_err(|error| eprintln!("Block {n}: POST {} failed: {error}", stage.path()))
+                .ok();
             let _ = reply.send(outcome);
         }
     });
-    (send, worker)
+    (mailbox, worker)
+}
+
+/// Queues a status post without waiting. `None` once the announcer stopped.
+fn announce_later(
+    announcer: &Mailbox<Announcement>,
+    stage: Stage,
+    block: BlockRef,
+) -> Option<Receipt> {
+    let (reply, receipt) = mpsc::channel();
+    let n = block.block_number;
+    match announcer.put((block, reply)) {
+        Err(_) => return None,
+        Ok(Some((dropped, _))) => eprintln!(
+            "Block {}: POST {} dropped, block {n} is newer",
+            dropped.block_number,
+            stage.path()
+        ),
+        Ok(None) => {}
+    }
+    Some(receipt)
 }
 
 pub struct Follower {
-    heads: SyncSender<(BlockJob, Timeline)>,
-    workers: [JoinHandle<()>; 5],
+    heads: Arc<Mailbox<(BlockJob, Timeline)>>,
+    workers: Vec<JoinHandle<()>>,
 }
 
 impl Follower {
+    /// Never waits: a head the fetcher has not taken yet gives way to this
+    /// newer one. False once the follower has stopped.
     pub fn enqueue(&self, job: BlockJob, timeline: Timeline) -> bool {
-        self.heads.send((job, timeline)).is_ok()
+        let n = job.block_number;
+        match self.heads.put((job, timeline)) {
+            Err(_) => false,
+            Ok(Some((skipped, _timeline))) => {
+                eprintln!(
+                    "Block {} skipped: newer head {n} is queued",
+                    skipped.block_number
+                );
+                true
+            }
+            Ok(None) => true,
+        }
     }
 
     /// Close admission and wait for the stages to drain and release the prover.
-    pub fn shutdown(self) -> Result<(), String> {
-        drop(self.heads);
+    pub fn shutdown(mut self) -> Result<(), String> {
+        self.heads.close();
         let mut result = Ok(());
-        for worker in self.workers {
+        for worker in std::mem::take(&mut self.workers) {
             if worker.join().is_err() {
                 result = Err("a follower worker panicked".into());
             }
@@ -929,7 +1062,16 @@ impl Follower {
     }
 }
 
-/// Start the follower stages.
+impl Drop for Follower {
+    fn drop(&mut self) {
+        // Without a shutdown, the stages drain and stop on their own.
+        self.heads.close();
+    }
+}
+
+/// Start the follower stages. No stage waits for another stage's work or for
+/// EthProofs: every hand-off is a [`Mailbox`], and status posts run on their
+/// own threads.
 pub fn start_follower(
     tools: Tools,
     mut prover: Option<ResidentProver>,
@@ -938,68 +1080,91 @@ pub fn start_follower(
     proving_sink: Box<dyn Sink + Send>,
     mut proved_sink: Box<dyn Sink + Send>,
 ) -> Follower {
-    let (heads, jobs) = mpsc::sync_channel::<(BlockJob, Timeline)>(STAGE_CAPACITY);
-    let (ready, inputs) =
-        mpsc::sync_channel::<(BlockJob, Prepared, PendingAnnouncement, Timeline)>(STAGE_CAPACITY);
-    let (finished, proofs) =
-        mpsc::sync_channel::<(BlockJob, Proven, PendingAnnouncement)>(STAGE_CAPACITY);
+    let heads = Mailbox::<(BlockJob, Timeline)>::new(HEAD_SLOTS);
+    let ready = Mailbox::<Ready>::new(INPUT_SLOTS);
+    let finished = Mailbox::<Published>::new(PUBLISH_SLOTS);
     let fetch_tools = tools.clone();
     let prove_tools = tools.clone();
 
     let (queued, queued_announcer) = start_announcer(Stage::Queued, queued_sink);
     let (proving, proving_announcer) = start_announcer(Stage::Proving, proving_sink);
-    let fetcher = thread::spawn(move || {
-        let retention = Arc::new(Mutex::new(Retention::default()));
-        let mut sequence = 0;
-        while let Ok(mut newest) = jobs.recv() {
-            for next in jobs.try_iter().take(STAGE_CAPACITY) {
-                eprintln!(
-                    "Block {} skipped: newer head {} is queued",
-                    newest.0.block_number, next.0.block_number
-                );
-                newest = next;
-            }
-            let (job, mut timeline) = newest;
-            let (reply, receipt) = mpsc::channel();
-            if queued.send((job.block_ref(), reply)).is_err() {
-                break;
-            }
-            sequence += 1;
-            timeline.artifacts = Some(BlockArtifacts {
-                sequence,
-                dir: job.work_dir.clone(),
-                retention: Arc::clone(&retention),
-            });
-            match prepare(&job, &fetch_tools, &mut timeline) {
-                Ok(prepared) => {
-                    if ready.send((job, prepared, receipt, timeline)).is_err() {
-                        break;
-                    }
-                }
-                Err(error) => eprintln!("Block {} failed: {error}", job.block_number),
-            }
-        }
-    });
-    let prover = thread::spawn(move || {
-        while let Ok(first) = inputs.recv() {
-            let mut waiting = vec![first];
-            waiting.extend(inputs.try_iter().take(STAGE_CAPACITY));
-            while let Some((job, prepared, queued, mut timeline)) = waiting.pop() {
-                let n = job.block_number;
-                // Preparation can overlap queued, but a queued 409 must stop proving.
-                let Ok(Some(queued)) = queued.recv() else {
-                    continue;
+    let fetcher = {
+        let (jobs, inputs) = (Arc::clone(&heads), Arc::clone(&ready));
+        thread::spawn(move || {
+            let _close = (
+                CloseOnExit(&jobs),
+                CloseOnExit(&queued),
+                CloseOnExit(&inputs),
+            );
+            let retention = Arc::new(Mutex::new(Retention::default()));
+            let mut sequence = 0;
+            while let Some((job, mut timeline)) = jobs.take() {
+                // Preparation overlaps the queued post.
+                let Some(receipt) = announce_later(&queued, Stage::Queued, job.block_ref()) else {
+                    break;
                 };
-                for (skipped, _, _, _timeline) in waiting.drain(..) {
-                    eprintln!(
-                        "Block {} skipped: newer input {n} is ready",
-                        skipped.block_number
-                    );
+                sequence += 1;
+                timeline.artifacts = Some(BlockArtifacts {
+                    sequence,
+                    dir: job.work_dir.clone(),
+                    retention: Arc::clone(&retention),
+                });
+                let n = job.block_number;
+                match prepare(&job, &fetch_tools, &mut timeline) {
+                    Ok(prepared) => match inputs.put(Ready {
+                        job,
+                        prepared,
+                        queued: receipt,
+                        timeline,
+                    }) {
+                        Err(_) => break,
+                        Ok(Some(skipped)) => eprintln!(
+                            "Block {} skipped: newer input {n} is ready",
+                            skipped.job.block_number
+                        ),
+                        Ok(None) => {}
+                    },
+                    Err(error) => eprintln!("Block {n} failed: {error}"),
                 }
-                let (reply, announced) = mpsc::channel();
-                if proving.send((job.block_ref(), reply)).is_err() {
-                    return;
-                }
+            }
+        })
+    };
+    let prover = {
+        let (inputs, proofs) = (Arc::clone(&ready), Arc::clone(&finished));
+        thread::spawn(move || {
+            let _close = (
+                CloseOnExit(&inputs),
+                CloseOnExit(&proving),
+                CloseOnExit(&proofs),
+            );
+            while let Some(Ready {
+                job,
+                prepared,
+                queued,
+                mut timeline,
+            }) = inputs.take()
+            {
+                let n = job.block_number;
+                let mut outcomes = Vec::new();
+                // A queued 409 that has arrived stops proving. A queued post
+                // still in flight never holds proving up: the publisher reads
+                // its reply, and a 409 then stops publication.
+                let queued = match queued.try_recv() {
+                    Ok(Some(PostOutcome::AlreadyProved)) => {
+                        eprintln!("Block {n} skipped: already proved");
+                        continue;
+                    }
+                    Ok(Some(outcome)) => {
+                        outcomes.push((Stage::Queued, outcome));
+                        None
+                    }
+                    Ok(None) | Err(TryRecvError::Disconnected) => None,
+                    Err(TryRecvError::Empty) => Some(queued),
+                };
+                let Some(announced) = announce_later(&proving, Stage::Proving, job.block_ref())
+                else {
+                    break;
+                };
                 let proof = prove_input(
                     &job,
                     &prove_tools,
@@ -1007,30 +1172,64 @@ pub fn start_follower(
                     prover.as_mut(),
                     &mut timeline,
                 );
-                match proof {
-                    Ok(proof) => {
-                        let proven = Proven {
-                            prepared,
-                            proof,
-                            outcomes: vec![(Stage::Queued, queued)],
-                            timeline,
-                        };
-                        if finished.send((job, proven, announced)).is_err() {
-                            return;
-                        }
+                let proof = match proof {
+                    Ok(proof) => proof,
+                    Err(error) => {
+                        eprintln!("Block {n} failed: {error}");
+                        continue;
                     }
-                    Err(error) => eprintln!("Block {n} failed: {error}"),
+                };
+                let published = Published {
+                    job,
+                    proven: Proven {
+                        prepared,
+                        proof,
+                        outcomes,
+                        timeline,
+                    },
+                    queued,
+                    proving: announced,
+                };
+                match proofs.put(published) {
+                    Err(_) => break,
+                    Ok(Some(dropped)) => eprintln!(
+                        "Block {} not published: {PUBLISH_SLOTS} newer proofs wait for the publisher",
+                        dropped.job.block_number
+                    ),
+                    Ok(None) => {}
                 }
             }
-        }
-    });
+        })
+    };
     let publisher = thread::spawn(move || {
-        for (job, mut proven, announced) in proofs {
-            // Keep proved behind the proving POST without holding up the prover.
-            let Ok(Some(proving)) = announced.recv() else {
+        let _close = CloseOnExit(&finished);
+        while let Some(Published {
+            job,
+            mut proven,
+            queued,
+            proving,
+        }) = finished.take()
+        {
+            let n = job.block_number;
+            // Proved follows the status posts that answer in time. Only a 409
+            // stops it: a failed, dropped or late status post does not.
+            let deadline = Instant::now() + STATUS_WAIT;
+            let mut already_proved = false;
+            for (stage, receipt) in [(Stage::Queued, queued), (Stage::Proving, Some(proving))] {
+                let Some(receipt) = receipt else { continue };
+                match receipt.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(Some(PostOutcome::AlreadyProved)) => already_proved = true,
+                    Ok(Some(outcome)) => proven.outcomes.push((stage, outcome)),
+                    Ok(None) | Err(RecvTimeoutError::Disconnected) => {}
+                    Err(RecvTimeoutError::Timeout) => {
+                        eprintln!("Block {n}: POST {} has not answered", stage.path())
+                    }
+                }
+            }
+            if already_proved {
+                eprintln!("Block {n} not published: already proved");
                 continue;
-            };
-            proven.outcomes.push((Stage::Proving, proving));
+            }
             if let Err(error) = finish(
                 &job,
                 &tools,
@@ -1039,14 +1238,14 @@ pub fn start_follower(
                 proved_sink.as_mut(),
                 &mut std::io::stderr(),
             ) {
-                eprintln!("Block {} failed: {error}", job.block_number);
+                eprintln!("Block {n} failed: {error}");
             }
         }
     });
 
     Follower {
         heads,
-        workers: [
+        workers: vec![
             queued_announcer,
             fetcher,
             prover,
