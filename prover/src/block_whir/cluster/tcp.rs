@@ -1306,14 +1306,14 @@ type RangeLevels = (
     OwnedBlockStatement,
     Option<LeafMap>,
     WlfmProof,
-    cluster_levels::LeafPoints,
+    cluster_levels::JoinPoints,
     Option<cluster_levels::JoinLevel>,
     Option<Box<crate::lfm::whir_block::WhirBlockPlan>>,
 );
 
 type OpenedLevels = (
     WlfmProof,
-    cluster_levels::LeafPoints,
+    cluster_levels::JoinPoints,
     Option<Box<crate::lfm::whir_block::WhirBlockPlan>>,
 );
 
@@ -2528,7 +2528,7 @@ fn open_levels(
         Ok::<_, Error>((plan, local, join))
     })?;
     if let Some(proof) = closed_proof {
-        return Ok((proof, Vec::new(), None));
+        return Ok((proof, cluster_levels::JoinPoints::ready(Vec::new()), None));
     }
     built_join
         .ok_or_else(|| fail("missing early join"))?

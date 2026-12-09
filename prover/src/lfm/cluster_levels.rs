@@ -1147,14 +1147,14 @@ fn prove_range_wrap(
     compression: ProofCompression,
     mut level: Level,
     mut proof: WlfmProof,
-    mut points: LeafPoints,
+    mut points: JoinPoints,
     mut streamed: Option<levels::StreamedNext>,
     clock: Clock,
 ) -> Result<(Vec<u8>, f64), String> {
     let format = JoinFormat::compression(compression);
     for index in 2..=levels::MAX_LEVELS {
         let top = plan.top_layout().total();
-        if proof.public_words.len() != top + DIGEST_PUBLIC_WORDS * points.len() {
+        if proof.public_words.len() != top + DIGEST_PUBLIC_WORDS * points.sets.len() {
             return Err(format!(
                 "range level {index} has the wrong carried digest count"
             ));
@@ -1165,17 +1165,7 @@ fn prove_range_wrap(
                 .iter()
                 .map(|(_, word)| *word)
                 .collect();
-            // The leaves' sets, computed beside the wrap, in place of their
-            // placeholders (the levels' sets after them stay).
-            if let Some(handle) = DEFERRED_POINTS.lock().unwrap().take() {
-                let leaves = handle
-                    .join()
-                    .map_err(|_| "the leaf points thread panicked".to_string())??;
-                if leaves.len() > points.len() {
-                    return Err("more leaf point sets than the wrap counted".into());
-                }
-                points.splice(..leaves.len(), leaves);
-            }
+            let points = points.joined()?;
             clock.mark("leaf-points-joined");
             let proving_seconds = clock.elapsed().unwrap_or_default();
             clock.mark("file-encode-start");
@@ -1218,7 +1208,7 @@ fn prove_range_wrap(
             &table_points,
             &values,
         )?;
-        let child = range_wrap_child(plan, artifacts, points.len());
+        let child = range_wrap_child(plan, artifacts, points.sets.len());
         let (next, filled) = if let Some((program, prebuild, execution)) = streamed.take() {
             let build = prebuild
                 .ok_or("missing streamed wrap prebuild")?
@@ -1267,7 +1257,7 @@ fn prove_range_wrap(
                 index + 1
             ));
         }
-        points.push(grouped);
+        points.sets.push(grouped);
         level = next;
         proof = next_proof;
     }
@@ -1305,7 +1295,7 @@ pub(crate) fn range_file_of(
         compression,
         *level,
         proof,
-        points,
+        JoinPoints::ready(points),
         retained.streamed_wrap.take().map(|next| *next),
         Clock::default(),
     )
@@ -1341,7 +1331,7 @@ pub(crate) fn range_file_of_program(
         compression,
         level,
         proof.clone(),
-        points,
+        JoinPoints::ready(points),
         streamed,
         Clock::default(),
     )?;
@@ -1731,15 +1721,51 @@ fn prove_filled_join(
     })
 }
 
+/// The point sets a join's result carries to its file: each leaf's, then
+/// each level's as the wrap adds them. The leaves' sets are known, or are
+/// computed beside the wrap ([`BuiltJoin::prove_streamed`]), with the check of
+/// each leaf's digest against the join's words, one placeholder set a leaf
+/// meanwhile. That thread belongs to this result alone: it is joined where the
+/// file is encoded ([`Self::joined`]) or, if the attempt ends first, where the
+/// result is dropped, so no other attempt or coordinator reads its points.
+pub(crate) struct JoinPoints {
+    sets: LeafPoints,
+    beside: Option<std::thread::JoinHandle<Result<LeafPoints, String>>>,
+}
+
+impl JoinPoints {
+    pub(crate) fn ready(sets: LeafPoints) -> Self {
+        Self { sets, beside: None }
+    }
+
+    /// Every set, the leaves' computed beside in place of their placeholders
+    /// (the levels' sets after them stay).
+    fn joined(mut self) -> Result<LeafPoints, String> {
+        let mut sets = std::mem::take(&mut self.sets);
+        if let Some(beside) = self.beside.take() {
+            let leaves = beside
+                .join()
+                .map_err(|_| "the leaf points thread panicked".to_string())??;
+            if leaves.len() > sets.len() {
+                return Err("more leaf point sets than the wrap counted".into());
+            }
+            sets.splice(..leaves.len(), leaves);
+        }
+        Ok(sets)
+    }
+}
+
+impl Drop for JoinPoints {
+    fn drop(&mut self) {
+        if let Some(beside) = self.beside.take() {
+            let _ = beside.join();
+        }
+    }
+}
+
 /// Each digested leaf's points from its reduced claims, once the claims'
 /// columns digest (as the join's leg digests them) is the one the join
 /// published for that leaf: the last `2·N` words, leaf `k`'s at `2k`.
-/// PoC: the join's leaf points computed beside the wrap ([`JoinLevel`]'s
-/// prove), joined where the file is encoded.
-static DEFERRED_POINTS: std::sync::Mutex<
-    Option<std::thread::JoinHandle<Result<LeafPoints, String>>>,
-> = std::sync::Mutex::new(None);
-
 fn leaf_points(
     children: &[WlfmChild],
     claims: Vec<Vec<super::wlfm::ReducedPrefix>>,
@@ -1870,7 +1896,7 @@ impl BuiltJoin {
         self,
         clock: Clock,
         retained: &mut Option<JoinLevel>,
-    ) -> Result<(WlfmProof, LeafPoints), String> {
+    ) -> Result<(WlfmProof, JoinPoints), String> {
         let proof = self.proved.ok_or("missing streamed join proof")?;
         let streamed_wrap = self.streamed_wrap;
         let claims = self.claims;
@@ -1886,16 +1912,18 @@ impl BuiltJoin {
         // The points (and the check of each leaf's digest against the join's
         // words) beside the wrap: the file's encoding joins them.
         let points = if claims.is_empty() {
-            Vec::new()
+            JoinPoints::ready(Vec::new())
         } else {
             let children = self.children;
             let leaves = children.len();
             let words = proof.public_words.clone();
-            *DEFERRED_POINTS.lock().unwrap() = Some(std::thread::spawn(move || {
-                leaf_points(&children, claims, &words)
-            }));
-            // One (empty) set a leaf until then: the wrap counts them.
-            vec![Vec::new(); leaves]
+            JoinPoints {
+                // One (empty) set a leaf until then: the wrap counts them.
+                sets: vec![Vec::new(); leaves],
+                beside: Some(std::thread::spawn(move || {
+                    leaf_points(&children, claims, &words)
+                })),
+            }
         };
         if !self.leaves_checked_beside {
             clock.mark("join-leaves-checked");
@@ -2640,7 +2668,7 @@ fn compressed_join_shipment<'elf>(
     map: LeafMap,
     compression: ProofCompression,
     proof: WlfmProof,
-    points: LeafPoints,
+    points: JoinPoints,
     retained: Option<JoinLevel>,
     clock: Clock,
     cycles: u64,
@@ -2821,7 +2849,7 @@ fn prove_reference_for_program<'elf>(
         map,
         compression,
         proof,
-        points,
+        JoinPoints::ready(points),
         retained,
         clock,
         cycles,

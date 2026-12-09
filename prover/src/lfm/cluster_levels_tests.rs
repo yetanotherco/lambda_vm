@@ -24,6 +24,39 @@ fn verify_file(elf: &[u8], statement: BlockStatement<'_>, file: &[u8]) -> Result
     verify_range_compression(elf, statement, file, PROFILE)
 }
 
+/// Each join result owns its leaf points thread: two results' sets never
+/// mix (each takes its own over its own placeholders, the levels' sets after
+/// them kept), and a result dropped before its file (its attempt failed)
+/// joins its thread there.
+///
+/// Mutation: the drop leaves the thread running (the dropped result's thread
+/// has not finished when the drop returns).
+#[test]
+fn a_join_result_owns_its_leaf_points_thread() {
+    use crate::tables::types::FEE;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let beside = |value: FEE, done: std::sync::Arc<AtomicBool>| JoinPoints {
+        sets: vec![Vec::new(); 2],
+        beside: Some(std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            done.store(true, SeqCst);
+            Ok(vec![vec![vec![value]]; 2])
+        })),
+    };
+    let (one, zero) = (FEE::one(), FEE::zero());
+    let dropped = std::sync::Arc::new(AtomicBool::new(false));
+    drop(beside(one, dropped.clone()));
+    assert!(dropped.load(SeqCst), "a dropped result joins its thread");
+    let a = beside(one, Default::default());
+    let mut b = beside(zero, Default::default());
+    b.sets.push(vec![vec![one]]);
+    assert_eq!(
+        b.joined().unwrap(),
+        vec![vec![vec![zero]], vec![vec![zero]], vec![vec![one]]]
+    );
+    assert_eq!(a.joined().unwrap(), vec![vec![vec![one]]; 2]);
+}
+
 #[test]
 fn sixty_five_leaf_pieces_use_the_whole_arena_and_keep_proof_bytes() {
     const PIECES: usize = 65;
