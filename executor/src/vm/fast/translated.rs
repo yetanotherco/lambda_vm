@@ -116,9 +116,8 @@ impl Drop for Image {
 const NO_ENTRY: usize = usize::MAX;
 const MAX_BLOCK: usize = 64;
 // The decoded ops an image translates (the block guest's text is about
-// 1.2 M instructions) and the code it may emit before its jumps are patched:
-// every later addition (dispatcher, fault stubs, trampoline) keeps the
-// offsets below i32::MAX.
+// 1.2 M instructions) and the maximum emitted code, including the dispatcher,
+// fault stubs and trampoline. Code offsets always fit in a rel32 displacement.
 const MAX_IMAGE_OPS: usize = 1 << 22;
 const MAX_CODE: usize = 1 << 30;
 const NO_STAMP: i32 = i32::MIN;
@@ -136,6 +135,8 @@ struct Assembler {
     // point the block may leave (a guard, a jump, its end).
     pending: [i32; 32],
     bytes: Vec<u8>,
+    code_limit: usize,
+    exhausted: bool,
     // rel32 locations for guest block transfers and the indirect dispatcher.
     jumps: Vec<(usize, usize)>,
     indirect: Vec<usize>,
@@ -145,7 +146,22 @@ struct Assembler {
 
 impl Assembler {
     fn put(&mut self, bytes: &[u8]) {
+        if self.exhausted || bytes.len() > self.code_limit - self.bytes.len() {
+            self.exhausted = true;
+            return;
+        }
         self.bytes.extend_from_slice(bytes);
+    }
+
+    fn add_fault(&mut self, at: usize, pc: u32, refund: u8) {
+        // Reserve the stub's add and exit while the body is emitted.
+        const FAULT_STUB_BYTES: usize = 4 + 6;
+        if self.exhausted || FAULT_STUB_BYTES > self.code_limit - self.bytes.len() {
+            self.exhausted = true;
+            return;
+        }
+        self.code_limit -= FAULT_STUB_BYTES;
+        self.faults.push((at, pc, refund));
     }
 
     fn u32(&mut self, value: u32) {
@@ -160,8 +176,10 @@ impl Assembler {
     }
 
     fn patch(&mut self, at: usize, to: usize) {
-        // `MAX_CODE`, checked before any block-to-block jump is patched,
-        // bounds all code offsets below i32::MAX.
+        // The partial instruction's displacement may not have been emitted.
+        if self.exhausted {
+            return;
+        }
         let delta = i32::try_from(to as i64 - (at + 4) as i64).expect("bounded code");
         self.bytes[at..at + 4].copy_from_slice(&delta.to_le_bytes());
     }
@@ -306,7 +324,7 @@ impl Assembler {
         // this page. Derive its index from the already range-checked offset.
         template!(self, shadow_page);
         let absent = self.rel32(&[0x0f, 0x84]);
-        self.faults.push((absent, pc, refund));
+        self.add_fault(absent, pc, refund);
         template!(self, shadow_cell);
         if width > 1 {
             // A crossing within a 4 KiB chunk shares the first word's
@@ -316,7 +334,7 @@ impl Assembler {
             let single = self.rel32(&[0x0f, 0x86]);
             template!(self, check_next_word);
             let full = self.rel32(&[0x0f, 0x83]);
-            self.faults.push((full, pc, refund));
+            self.add_fault(full, pc, refund);
             template!(self, capture_next_word);
             self.timestamp(1, -4 * i32::from(refund));
             template!(self, stamp_next_word);
@@ -343,7 +361,7 @@ impl Assembler {
     fn stamp_word(&mut self, pc: u32, refund: u8, width: u8) {
         template!(self, shadow_page);
         let absent = self.rel32(&[0x0f, 0x84]);
-        self.faults.push((absent, pc, refund));
+        self.add_fault(absent, pc, refund);
         template!(self, shadow_cell);
         if width > 1 {
             self.put(&[0x89, 0xc1, 0x83, 0xe1, 7, 0x83, 0xf9, 8 - width]);
@@ -365,7 +383,7 @@ impl Assembler {
         self.immediate(0, op.imm + STACK_BYTES as i32, true);
         self.put(&[0x4c, 0x39, 0xc0]); // cmp rax, r8
         let range = self.rel32(&[0x0f, 0x87]); // ja
-        self.faults.push((range, pc, refund));
+        self.add_fault(range, pc, refund);
         let width = match op.kind {
             Lb | Lbu | Sb => 1,
             Lh | Lhu | Sh => 2,
@@ -380,7 +398,7 @@ impl Assembler {
             self.put(&[0x41, 0x81, 0xfa]);
             self.u32(4096 - u32::from(width));
             let crosses_chunk = self.rel32(&[0x0f, 0x87]);
-            self.faults.push((crosses_chunk, pc, refund));
+            self.add_fault(crosses_chunk, pc, refund);
         }
         if self.lean && self.records {
             self.record_word(pc, refund, width);
@@ -625,6 +643,8 @@ impl Image {
             records,
             pending: [NO_STAMP; 32],
             bytes: Vec::new(),
+            code_limit: MAX_CODE,
+            exhausted: false,
             jumps: Vec::new(),
             indirect: Vec::new(),
             faults: Vec::new(),
@@ -632,6 +652,9 @@ impl Image {
         let mut entries = vec![NO_ENTRY; n];
         let mut i = 0;
         while i < n {
+            if asm.exhausted {
+                return None;
+            }
             let start = i;
             i += 1;
             while !leaders[i] && i - start < MAX_BLOCK {
@@ -710,7 +733,7 @@ impl Image {
                             // guard does: it refuses the jump.
                             asm.put(&[0x48, 0x85, 0xc0]); // test rax, rax
                             let zero = asm.rel32(&[0x0f, 0x84]); // jz
-                            asm.faults.push((zero, pc(j), (i - j) as u8));
+                            asm.add_fault(zero, pc(j), (i - j) as u8);
                             asm.stamp_regs(op, (i - j) as u8);
                             asm.flush();
                             asm.write_link(op.rd, pc(j + 1));
@@ -736,7 +759,7 @@ impl Image {
             asm.flush();
         }
         asm.exit(pc(n));
-        if asm.bytes.len() > MAX_CODE {
+        if asm.exhausted {
             return None;
         }
         // Indirect jumps validate the byte address before indexing a table
@@ -757,6 +780,7 @@ impl Image {
         for (at, dest) in std::mem::take(&mut asm.jumps) {
             asm.patch(at, entries[dest]);
         }
+        asm.code_limit = MAX_CODE;
         for (at, pc, refund) in std::mem::take(&mut asm.faults) {
             asm.patch(at, asm.bytes.len());
             asm.put(&[0x48, 0x83, 0xc2, refund]); // add rdx,refund
@@ -769,6 +793,9 @@ impl Image {
         let trampoline = asm.bytes.len();
         if lean {
             template!(asm, lean_entry);
+        }
+        if asm.exhausted {
+            return None;
         }
         let len = asm.bytes.len();
         // SAFETY: allocate a private RW mapping, copy exactly len bytes and
