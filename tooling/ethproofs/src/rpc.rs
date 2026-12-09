@@ -42,7 +42,8 @@ pub fn canonical_hash(url: &str, number: u64) -> Option<BlockHash> {
             .redirects(0)
             .timeout(remaining.min(RPC_TIMEOUT))
             .build();
-        let hash = header(&agent, url, number).and_then(|header| block_hash(header["hash"].as_str()?));
+        let hash =
+            header(&agent, url, number).and_then(|header| block_hash(header["hash"].as_str()?));
         if hash.is_some() || Instant::now() + CANONICAL_RETRY >= deadline {
             return hash;
         }
@@ -242,7 +243,12 @@ fn body_length(head: &str) -> Result<u64, u16> {
     }
 }
 
-fn serve(stream: TcpStream, agent: &ureq::Agent, upstream: &str, deadline: Instant) -> io::Result<()> {
+fn serve(
+    stream: TcpStream,
+    agent: &ureq::Agent,
+    upstream: &str,
+    deadline: Instant,
+) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     let mut local = Local { stream, deadline };
     let mut bytes = Vec::new();
@@ -286,7 +292,9 @@ fn serve(stream: TcpStream, agent: &ureq::Agent, upstream: &str, deadline: Insta
             let length = reply
                 .header("Content-Length")
                 .and_then(|length| length.trim().parse::<u64>().ok())
-                .map_or_else(String::new, |length| format!("Content-Length: {length}\r\n"));
+                .map_or_else(String::new, |length| {
+                    format!("Content-Length: {length}\r\n")
+                });
             write!(
                 local,
                 "HTTP/1.1 {} Relay\r\nContent-Type: application/json\r\n{length}Connection: close\r\n\r\n",
@@ -451,7 +459,10 @@ mod tests {
         assert_eq!(body_length("POST / HTTP/1.1\r\nContent-Length: 7"), Ok(7));
         assert_eq!(body_length("POST / HTTP/1.1\r\ncontent-length:7"), Ok(7));
         assert_eq!(body_length("GET / HTTP/1.1\r\nContent-Length: 7"), Err(404));
-        assert_eq!(body_length("POST /x HTTP/1.1\r\nContent-Length: 7"), Err(404));
+        assert_eq!(
+            body_length("POST /x HTTP/1.1\r\nContent-Length: 7"),
+            Err(404)
+        );
         assert_eq!(body_length("POST / HTTP/1.1"), Err(411));
         assert_eq!(
             body_length("POST / HTTP/1.1\r\nTransfer-Encoding: chunked"),

@@ -511,7 +511,10 @@ fn a_cached_witness_is_never_submitted() {
     let job = job(dir.path());
     let mock = Mock::start(vec![]);
     let error = run_block(&job, &tools, &mut http(&mock.url), &mut Vec::new()).unwrap_err();
-    assert!(error.contains("a cached witness is never submitted"), "{error}");
+    assert!(
+        error.contains("a cached witness is never submitted"),
+        "{error}"
+    );
     assert!(mock.requests().is_empty());
     assert!(!job.work_dir.exists());
 
@@ -529,7 +532,10 @@ fn a_cached_witness_is_never_submitted() {
     let job = follower_job(dir.path(), BLOCK, false);
     assert!(follower.enqueue(job, Timeline::new(BLOCK, None, SystemTime::now())));
     let error = follower.shutdown().unwrap_err();
-    assert!(error.contains("a cached witness is never submitted"), "{error}");
+    assert!(
+        error.contains("a cached witness is never submitted"),
+        "{error}"
+    );
     assert!(proof_of(dir.path(), BLOCK).exists());
     assert!(posts.of("/proofs/proved").is_empty());
 }
@@ -1095,7 +1101,11 @@ fn a_queued_409_during_a_proved_retry_stops_the_retry() {
     follower.shutdown().unwrap();
     assert_eq!(posts.of("/proofs/queued"), [BLOCK]);
     assert_eq!(posts.of("/proofs/proved"), [BLOCK]);
-    assert!(!dir.path().join(format!("block-{BLOCK}/verify_{BLOCK}.log")).exists());
+    assert!(
+        !dir.path()
+            .join(format!("block-{BLOCK}/verify_{BLOCK}.log"))
+            .exists()
+    );
 }
 
 #[test]

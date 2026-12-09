@@ -449,12 +449,13 @@ mod tests {
             while socket.read().is_ok() {}
         });
         let mut admitted = Vec::new();
-        let mut heads = Heads::new(1, Duration::from_secs(60), |head: Head| {
-            admitted.push(head.number);
-            false
-        });
-        subscribe(&url, &mut heads, &TEST_LIMITS).unwrap();
-        drop(heads);
+        {
+            let mut heads = Heads::new(1, Duration::from_secs(60), |head: Head| {
+                admitted.push(head.number);
+                false
+            });
+            subscribe(&url, &mut heads, &TEST_LIMITS).unwrap();
+        }
         assert_eq!(admitted, [100]);
     }
 }

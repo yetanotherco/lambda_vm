@@ -563,14 +563,15 @@ impl Statuses {
     /// Reads every reply that has arrived; true once one of them is a 409.
     fn already_proved(&mut self) -> bool {
         let outcomes = &mut self.outcomes;
-        self.pending.retain(|(stage, receipt)| match receipt.try_recv() {
-            Ok(Some(outcome)) => {
-                outcomes.push((*stage, outcome));
-                false
-            }
-            Ok(None) | Err(TryRecvError::Disconnected) => false,
-            Err(TryRecvError::Empty) => true,
-        });
+        self.pending
+            .retain(|(stage, receipt)| match receipt.try_recv() {
+                Ok(Some(outcome)) => {
+                    outcomes.push((*stage, outcome));
+                    false
+                }
+                Ok(None) | Err(TryRecvError::Disconnected) => false,
+                Err(TryRecvError::Empty) => true,
+            });
         self.outcomes
             .iter()
             .any(|(_, outcome)| *outcome == PostOutcome::AlreadyProved)
@@ -1811,7 +1812,10 @@ sleep 5"#,
         assert!(error.contains("not an executable on PATH"), "{error}");
         assert!(find_program(Path::new("cli"), None).is_err());
         for path in ["./cli", "bin/cli", "/opt/cli"] {
-            assert_eq!(find_program(Path::new(path), Some(&search)).unwrap(), Path::new(path));
+            assert_eq!(
+                find_program(Path::new(path), Some(&search)).unwrap(),
+                Path::new(path)
+            );
         }
     }
 
@@ -1962,7 +1966,12 @@ sleep 5"#,
             Some("ETHPROOFS ALERT 5 blocks failed in a row; last block 5: no witness")
         );
         assert!(alerts[5..9].iter().all(Option::is_none));
-        assert!(alerts[9].as_deref().unwrap().starts_with("ETHPROOFS ALERT 10 "));
+        assert!(
+            alerts[9]
+                .as_deref()
+                .unwrap()
+                .starts_with("ETHPROOFS ALERT 10 ")
+        );
         health.published();
         assert!(health.last.is_none());
         assert!((11..=14).all(|n| health.failed(n, "again").is_none()));
