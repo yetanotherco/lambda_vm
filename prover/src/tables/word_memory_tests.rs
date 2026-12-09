@@ -3942,6 +3942,7 @@ fn every_landed_call_kind_is_in_the_census() {
             (CallTable::Fp2Bn254, 1),
             (CallTable::Jumpdest, 1),
             (CallTable::JumpdestStep, 1),
+            (CallTable::Bswap64, 1),
         ],
         "the census states each landed kind's table"
     );
