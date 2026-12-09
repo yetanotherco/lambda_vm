@@ -138,7 +138,7 @@ impl<'a> Sources<'a> {
         };
         Self {
             primary: (primary, agent),
-            fallback: fallback.map(|url| (url, rpc::agent())),
+            fallback: fallback.map(|url| (url, rpc::fallback_agent())),
             patient: rpc::agent(),
             fallback_first: None,
             failed_over: false,

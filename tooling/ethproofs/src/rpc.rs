@@ -1,7 +1,7 @@
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,14 +19,166 @@ pub fn primary_agent() -> ureq::Agent {
     agent_within(PRIMARY_CALL_TIMEOUT)
 }
 
+/// The agent for a fallback: as [`agent`], with its host name resolved
+/// through [`BoundedDns`].
+pub fn fallback_agent() -> ureq::Agent {
+    agent_within_resolving(RPC_TIMEOUT, true)
+}
+
 /// An agent whose every request, connect included, ends within `limit`.
 /// ureq's connect timeout (30 s by default) otherwise outranks the request's.
 fn agent_within(limit: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .redirects(0)
+    agent_within_resolving(limit, false)
+}
+
+/// [`agent_within`], resolving through [`BoundedDns`] when `bounded`.
+fn agent_within_resolving(limit: Duration, bounded: bool) -> ureq::Agent {
+    builder(bounded)
         .timeout_connect(limit)
         .timeout(limit)
         .build()
+}
+
+/// No redirects; a fallback's host name resolved through [`BoundedDns`].
+fn builder(bounded_dns: bool) -> ureq::AgentBuilder {
+    let builder = ureq::AgentBuilder::new().redirects(0);
+    if bounded_dns {
+        builder.resolver(BoundedDns)
+    } else {
+        builder
+    }
+}
+
+/// How long a fallback's host-name lookup may hold a call. ureq puts no
+/// deadline on DNS: a hung resolver would hold head polling, a relay worker
+/// or the publisher past every budget.
+const DNS_WAIT: Duration = Duration::from_secs(2);
+/// How long a resolved address is used before it is looked up again. While
+/// a new lookup fails or is slow, the last addresses are still used.
+const DNS_FRESH: Duration = Duration::from_secs(60);
+/// Host names kept; the client resolves one fallback host.
+const DNS_ENTRIES: usize = 8;
+
+/// The resolver for a fallback's agents: the cache in [`DNS`].
+struct BoundedDns;
+
+impl ureq::Resolver for BoundedDns {
+    fn resolve(&self, netloc: &str) -> io::Result<Vec<SocketAddr>> {
+        DNS.resolve(netloc)
+    }
+}
+
+static DNS: DnsCache = DnsCache::new(system_lookup, DNS_WAIT);
+
+fn system_lookup(netloc: &str) -> io::Result<Vec<SocketAddr>> {
+    netloc.to_socket_addrs().map(Iterator::collect)
+}
+
+/// Host-name lookups with a bound on the wait: each runs on a thread of its
+/// own, at most one at a time a name, and a caller waits at most `wait` for
+/// it, and only when no address is known yet. A lookup that outlives the
+/// wait finishes in the background and fills the cache for later calls.
+struct DnsCache {
+    entries: Mutex<Vec<DnsEntry>>,
+    done: Condvar,
+    lookup: fn(&str) -> io::Result<Vec<SocketAddr>>,
+    wait: Duration,
+}
+
+struct DnsEntry {
+    netloc: String,
+    /// The last addresses found, and when.
+    found: Option<(Vec<SocketAddr>, Instant)>,
+    /// A lookup thread is running.
+    pending: bool,
+}
+
+impl DnsCache {
+    const fn new(lookup: fn(&str) -> io::Result<Vec<SocketAddr>>, wait: Duration) -> Self {
+        Self {
+            entries: Mutex::new(Vec::new()),
+            done: Condvar::new(),
+            lookup,
+            wait,
+        }
+    }
+
+    fn resolve(&'static self, netloc: &str) -> io::Result<Vec<SocketAddr>> {
+        if let Ok(address) = netloc.parse::<SocketAddr>() {
+            return Ok(vec![address]);
+        }
+        let until = Instant::now() + self.wait;
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let index = match entries.iter().position(|entry| entry.netloc == netloc) {
+            Some(index) => index,
+            None => {
+                if entries.len() >= DNS_ENTRIES {
+                    entries.retain(|entry| entry.pending);
+                }
+                entries.push(DnsEntry {
+                    netloc: netloc.to_owned(),
+                    found: None,
+                    pending: false,
+                });
+                entries.len() - 1
+            }
+        };
+        let fresh = |entry: &DnsEntry| {
+            entry
+                .found
+                .as_ref()
+                .is_some_and(|(_, at)| at.elapsed() < DNS_FRESH)
+        };
+        if fresh(&entries[index]) {
+            return Ok(entries[index]
+                .found
+                .as_ref()
+                .map(|(found, _)| found.clone())
+                .unwrap_or_default());
+        }
+        if !entries[index].pending {
+            let name = netloc.to_owned();
+            let started = thread::Builder::new()
+                .name("rpc-dns".into())
+                .spawn(move || {
+                    let found = (self.lookup)(&name).ok().filter(|found| !found.is_empty());
+                    let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(entry) = entries.iter_mut().find(|entry| entry.netloc == name) {
+                        entry.pending = false;
+                        if let Some(found) = found {
+                            entry.found = Some((found, Instant::now()));
+                        }
+                    }
+                    self.done.notify_all();
+                });
+            entries[index].pending = started.is_ok();
+        }
+        // Stale addresses are used at once while the lookup refreshes them.
+        if let Some((found, _)) = &entries[index].found {
+            return Ok(found.clone());
+        }
+        loop {
+            let entry = entries.iter().find(|entry| entry.netloc == netloc);
+            let (pending, found) = entry.map_or((false, None), |entry| {
+                (
+                    entry.pending,
+                    entry.found.as_ref().map(|(found, _)| found.clone()),
+                )
+            });
+            let remaining = until.saturating_duration_since(Instant::now());
+            if !pending || remaining.is_zero() {
+                // The last addresses found, even if stale, beat none.
+                return found.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::TimedOut, "fallback host name not resolved")
+                });
+            }
+            entries = self
+                .done
+                .wait_timeout(entries, remaining)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
 }
 
 pub fn header(agent: &ureq::Agent, url: &str, number: u64) -> Option<Value> {
@@ -74,26 +226,28 @@ pub fn canonical_hash(
     number: u64,
     deadline: Instant,
 ) -> Option<BlockHash> {
-    let agent = || {
+    let agent = |bounded_dns: bool| {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        (!remaining.is_zero()).then(|| agent_within(remaining.min(RPC_TIMEOUT)))
+        (!remaining.is_zero())
+            .then(|| agent_within_resolving(remaining.min(RPC_TIMEOUT), bounded_dns))
     };
     loop {
         if Instant::now() >= deadline {
             return None;
         }
         let hash = match fallback {
-            None => agent().and_then(|agent| {
+            None => agent(false).and_then(|agent| {
                 header(&agent, url, number).and_then(|header| block_hash(header["hash"].as_str()?))
             }),
-            Some(fallback) => match agent().map(|agent| lookup(&agent, url, number)) {
+            Some(fallback) => match agent(false).map(|agent| lookup(&agent, url, number)) {
                 Some(Lookup::Hash(hash)) => Some(hash),
                 None | Some(Lookup::Slow) => None,
                 Some(Lookup::Failed) => {
-                    let hash = agent().and_then(|agent| match lookup(&agent, fallback, number) {
-                        Lookup::Hash(hash) => Some(hash),
-                        Lookup::Slow | Lookup::Failed => None,
-                    });
+                    let hash =
+                        agent(true).and_then(|agent| match lookup(&agent, fallback, number) {
+                            Lookup::Hash(hash) => Some(hash),
+                            Lookup::Slow | Lookup::Failed => None,
+                        });
                     eprintln!(
                         "ETHPROOFS RPC FAILOVER block {number} canonical hash: the primary failed, the fallback {}",
                         if hash.is_some() {
@@ -364,7 +518,7 @@ impl Relay {
                     RELAY_CONNECT_TIMEOUT
                 },
             ),
-            fallback: fallback.map(|url| Upstream::new(url, RELAY_CONNECT_TIMEOUT)),
+            fallback: fallback.map(Upstream::fallback),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let live = Arc::new(AtomicUsize::new(0));
@@ -430,27 +584,36 @@ impl Drop for Relay {
 /// An agent with the relay's settings and a connect capped at `limit` and at
 /// [`RELAY_CONNECT_TIMEOUT`]. Every agent has a pool of its own, so a new
 /// one's first request opens a new connection.
-fn relay_agent(limit: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .redirects(0)
+fn relay_agent(limit: Duration, bounded_dns: bool) -> ureq::Agent {
+    builder(bounded_dns)
         .timeout_connect(limit.min(RELAY_CONNECT_TIMEOUT))
         .build()
 }
 
 /// One upstream of a relay, with its pooled agent and that agent's connect
-/// timeout.
+/// timeout; a fallback resolves through [`BoundedDns`].
 struct Upstream {
     url: String,
     agent: ureq::Agent,
     connect: Duration,
+    bounded_dns: bool,
 }
 
 impl Upstream {
     fn new(url: &str, connect: Duration) -> Self {
+        Self::resolving(url, connect, false)
+    }
+
+    fn fallback(url: &str) -> Self {
+        Self::resolving(url, RELAY_CONNECT_TIMEOUT, true)
+    }
+
+    fn resolving(url: &str, connect: Duration, bounded_dns: bool) -> Self {
         Self {
             url: url.to_owned(),
-            agent: relay_agent(connect),
+            agent: relay_agent(connect, bounded_dns),
             connect,
+            bounded_dns,
         }
     }
 }
@@ -694,7 +857,7 @@ fn send(
     // ureq's connect timeout outranks the request's: near the deadline, a
     // one-off agent caps the connect at what is left.
     let first = if remaining < upstream.connect {
-        request(&relay_agent(remaining), remaining)
+        request(&relay_agent(remaining, upstream.bounded_dns), remaining)
     } else {
         request(&upstream.agent, remaining)
     };
@@ -707,7 +870,8 @@ fn send(
         eprintln!(
             "ETHPROOFS RELAY RETRY upstream closed the connection before replying ({kind:?})"
         );
-        response = request(&relay_agent(remaining), remaining).send_bytes(body);
+        response =
+            request(&relay_agent(remaining, upstream.bounded_dns), remaining).send_bytes(body);
     }
     Ok(response)
 }
@@ -2038,6 +2202,52 @@ mod tests {
                 primary.connections_from_test();
             }
         }
+    }
+
+    /// A fallback's host-name lookup holds a call at most its wait: a hung
+    /// resolver gets one thread, later calls do not start another, and its
+    /// late answer fills the cache. An address needs no lookup.
+    #[test]
+    fn a_slow_host_lookup_holds_a_call_only_for_its_wait() {
+        static LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+        fn slow(_: &str) -> io::Result<Vec<SocketAddr>> {
+            LOOKUPS.fetch_add(1, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(700));
+            Ok(vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 8545))])
+        }
+        static CACHE: DnsCache = DnsCache::new(slow, Duration::from_millis(150));
+        for _ in 0..2 {
+            let start = Instant::now();
+            let error = CACHE.resolve("node.example:443").unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert!(
+                start.elapsed() < Duration::from_millis(400),
+                "{:?}",
+                start.elapsed()
+            );
+        }
+        assert_eq!(LOOKUPS.load(Ordering::SeqCst), 1);
+        thread::sleep(Duration::from_millis(800));
+        let start = Instant::now();
+        assert_eq!(
+            CACHE.resolve("node.example:443").unwrap(),
+            [SocketAddr::from((Ipv4Addr::LOCALHOST, 8545))]
+        );
+        assert!(start.elapsed() < Duration::from_millis(50));
+        assert_eq!(LOOKUPS.load(Ordering::SeqCst), 1);
+        // Stale: used at once while a new lookup runs.
+        CACHE.entries.lock().unwrap()[0].found.as_mut().unwrap().1 -= DNS_FRESH;
+        let start = Instant::now();
+        assert!(CACHE.resolve("node.example:443").is_ok());
+        assert!(start.elapsed() < Duration::from_millis(50));
+        // The refresh counts once its thread runs.
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(LOOKUPS.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            CACHE.resolve("127.0.0.1:9").unwrap(),
+            [SocketAddr::from((Ipv4Addr::LOCALHOST, 9))]
+        );
+        assert_eq!(LOOKUPS.load(Ordering::SeqCst), 2);
     }
 
     #[test]
