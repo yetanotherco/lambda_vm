@@ -34,9 +34,3 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Keccak-256 of the witness codes, to leave out the ones the guest's dictionary holds.
 tiny-keccak = { version = "2", features = ["keccak"] }
-
-[features]
-# For the guest built with its `code-dict` feature: every witness code the dictionary's
-# named list (executor/programs/rust/ethrex_gp2/code_dict.list) holds is left out of the
-# input written, after the native check has run on the whole witness.
-code-dict = []

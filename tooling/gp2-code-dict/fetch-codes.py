@@ -6,7 +6,7 @@ usage: fetch-codes.py [LIST [OUT]]   (stdin, line 1: an Ethereum mainnet RPC URL
 LIST defaults to executor/programs/rust/ethrex_gp2/code_dict.list and OUT to code_dict.bin
 beside it. For each list line `<keccak-256> <address>` the code is read with
 `eth_getCode(address, "latest")` and written as `length (u32 LE) || code`, in list order.
-Nothing here is trusted: the guest's build script (build.rs, `code-dict` feature) hashes
+Nothing here is trusted: the guest's build script (build.rs) hashes
 every code with Keccak-256 and refuses the build if any is not its line's hash. When the
 local `openssl` has KECCAK-256 the codes are also checked here, so a bad fetch is reported
 before the build.

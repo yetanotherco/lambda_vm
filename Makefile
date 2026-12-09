@@ -185,13 +185,6 @@ endef
 $(RUST_ARTIFACTS_DIR)/%.elf: FORCE | prepare-sysroot $(RUST_ARTIFACTS_DIR)
 	$(call build_guest_elf,$(RUST_PROGRAMS_DIR)/$*,$*)
 
-# The ethrex_gp2 guest with its dictionary of known contract codes in the image
-# (feature `code-dict`; executor/programs/rust/ethrex_gp2/code_dict.list). Needs
-# code_dict.bin beside the list: `tooling/gp2-code-dict/fetch-codes.py` writes it
-# (stdin: an RPC URL). Pair it with gp2-input built with `--features code-dict`.
-$(RUST_ARTIFACTS_DIR)/ethrex_gp2_dict.elf: FORCE | prepare-sysroot $(RUST_ARTIFACTS_DIR)
-	$(call build_guest_elf,$(RUST_PROGRAMS_DIR)/ethrex_gp2,ethrex_gp2,--features code-dict)
-
 # Let Cargo track verifier changes and select the CPU build of the CLI,
 # wherever CARGO_TARGET_DIR puts it.
 VKEY_CLI := $(or $(CARGO_TARGET_DIR),target)/release/cli

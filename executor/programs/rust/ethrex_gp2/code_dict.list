@@ -1,6 +1,5 @@
 # lambda-vm/ethrex-gp2/code-dict/v1
-# The contract codes the ethrex_gp2 guest holds in its program image (feature `code-dict`,
-# src/code_dict.rs). One line a code: its Keccak-256, then an address that holds it on mainnet.
+# The contract codes the ethrex_gp2 guest holds in its program image (src/code_dict.rs). One line a code: its Keccak-256, then an address that holds it on mainnet.
 # The order is the order of the codes in the image. build.rs hashes every code and refuses any
 # that is not its line's hash; tooling/gp2-code-dict/fetch-codes.py writes code_dict.bin from
 # this list (eth_getCode at each address).

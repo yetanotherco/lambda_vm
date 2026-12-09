@@ -51,7 +51,7 @@ edition = "2024"
 # memory or calldata word skips the byte swap in MLOAD, MSTORE and CALLDATALOAD,
 # about 3 % of cycles) and the `Crypto::known_code` seam: the witness index finds a
 # code the witness does not carry by asking the crypto for it by its Keccak hash
-# (this crate's `code-dict`, src/code_dict.rs).
+# (src/code_dict.rs, the dictionary of known codes in this program's image).
 [dependencies]
 gp2-crypto = { git = "https://github.com/yetanotherco/ethrex.git", rev = "5f632b6af8c6e6dabd1d26b2ede9688ff5e37498", package = "crypto" }
 gp2-primitives = { git = "https://github.com/yetanotherco/ethrex.git", rev = "5f632b6af8c6e6dabd1d26b2ede9688ff5e37498", package = "primitives" }
@@ -65,12 +65,11 @@ default = ["jumpdest"]
 # Each prepared code's JUMPDEST bitmap by one proven JUMPDEST-analysis call (ECALL -23)
 # instead of GP2's software walk; `--no-default-features` builds the walk alone.
 jumpdest = ["gp2-evm/lambda-jumpdest"]
-# The most used contract codes held in the program image under their Keccak hash
-# (src/code_dict.rs): the build script checks every one against the named list
-# code_dict.list; tooling/gp2-input built with its own `code-dict` leaves them out of
-# the witness. Needs code_dict.bin (tooling/gp2-code-dict/fetch-codes.py).
-code-dict = []
 
+# The most used contract codes are held in the program image under their Keccak hash
+# (src/code_dict.rs; tooling/gp2-input leaves them out of the witness). build.rs builds
+# the dictionary from the committed named list code_dict.list and codes code_dict.bin,
+# hashing every code and refusing any that is not its line's hash.
 [build-dependencies]
 # Keccak-256 of every dictionary code at build time (build.rs).
 tiny-keccak = { version = "2", features = ["keccak"] }

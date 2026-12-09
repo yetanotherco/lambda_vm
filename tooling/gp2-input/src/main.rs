@@ -17,8 +17,8 @@
 //! The successful pairing calls in the native replay supply optional LPR1
 //! advice. An existing legacy input can be enriched without the cache.
 //!
-//! Built with the `code-dict` feature, the input written leaves out every witness
-//! code whose Keccak-256 the guest's dictionary names (its named list,
+//! The input written leaves out every witness code whose Keccak-256 the guest's
+//! dictionary names (its named list,
 //! executor/programs/rust/ethrex_gp2/code_dict.list): that guest finds them in its
 //! program image. The native check still runs on the whole witness. `--enrich`
 //! writes the codes it reads.
@@ -26,7 +26,6 @@
 //! Usage: gp2-input <cache.json> <output_path>
 //!        gp2-input --enrich <legacy_input> <output_path>
 
-#[cfg(feature = "code-dict")]
 #[path = "../../../executor/programs/rust/ethrex_gp2/code_dict_build.rs"]
 mod code_dict_build;
 mod pairing;
@@ -206,7 +205,6 @@ fn keccak256(data: &[u8]) -> [u8; 32] {
 }
 
 /// The codes the guest's dictionary holds, by their Keccak-256: its named list.
-#[cfg(feature = "code-dict")]
 fn known_codes() -> Result<std::collections::HashSet<[u8; 32]>, Box<dyn std::error::Error>> {
     let list = include_str!("../../../executor/programs/rust/ethrex_gp2/code_dict.list");
     Ok(code_dict_build::parse_list(list)?
@@ -216,7 +214,6 @@ fn known_codes() -> Result<std::collections::HashSet<[u8; 32]>, Box<dyn std::err
 }
 
 /// The input's codes without those in `known`: (codes left out, their bytes).
-#[cfg_attr(not(feature = "code-dict"), allow(dead_code))]
 fn leave_out(input: &mut Input, known: &std::collections::HashSet<[u8; 32]>) -> (usize, usize) {
     let before = (
         input.codes.len(),
@@ -256,17 +253,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
     let network = cache.network.to_string();
-    #[allow(unused_mut)]
     let mut input = build(cache)?;
     let bytes = encode(&input);
-    #[allow(unused_mut)]
-    let mut written = None;
-    #[cfg(feature = "code-dict")]
-    {
-        let (codes, code_bytes) = leave_out(&mut input, &known_codes()?);
-        println!("left out {codes} codes ({code_bytes} bytes) the guest's dictionary holds");
-        written = Some(encode(&input));
-    }
+    let (codes, code_bytes) = leave_out(&mut input, &known_codes()?);
+    println!("left out {codes} codes ({code_bytes} bytes) the guest's dictionary holds");
+    let written = Some(encode(&input));
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
     println!(
         "block {} with {} transactions, {} state nodes, {} codes, {} headers, requests {}/{}/{}",
@@ -331,7 +322,7 @@ fn replay_and_write(
     Ok(())
 }
 
-#[cfg(all(test, feature = "code-dict"))]
+#[cfg(test)]
 mod tests {
     use super::code_dict_build::{Entry, LIST_HEADER, PAD, build, parse_codes, parse_list};
     use super::keccak256;
