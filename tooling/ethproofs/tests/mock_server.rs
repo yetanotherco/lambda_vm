@@ -934,6 +934,27 @@ fn a_witness_for_another_block_is_refused_before_proving() {
     assert!(!job.work_dir.join(format!("proof_{BLOCK}.bin")).exists());
 }
 
+/// Invariant 4: the selected head and the converted block agree before the
+/// proving post and before proving.
+#[test]
+fn a_head_hash_mismatch_is_refused_before_proving() {
+    let dir = tempfile::tempdir().unwrap();
+    let tools = fake_tools(dir.path(), BLOCK, "mainnet", 0);
+    let mut job = job(dir.path());
+    job.head_hash = Some([0x22; 32]);
+    let mut out = Vec::new();
+    let err = run_block(&job, &tools, &mut DryRun::new(&mut out), &mut Vec::new()).unwrap_err();
+    assert!(
+        err.contains(&format!("ETHPROOFS SKIP REORG block {BLOCK}"))
+            && err.contains(&format!("not the selected head 0x{}", "22".repeat(32))),
+        "{err}"
+    );
+    let text = String::from_utf8(out).unwrap();
+    assert!(!text.contains("/proofs/proving"), "{text}");
+    assert!(!job.work_dir.join(format!("prove_{BLOCK}.log")).exists());
+    assert!(!job.work_dir.join(format!("proof_{BLOCK}.bin")).exists());
+}
+
 #[test]
 fn a_cached_witness_for_another_network_is_refused_before_proving() {
     let dir = tempfile::tempdir().unwrap();

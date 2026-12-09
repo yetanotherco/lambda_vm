@@ -63,6 +63,13 @@ pub fn block_hash(hex: &str) -> Option<BlockHash> {
     Some(hash)
 }
 
+pub fn hex(hash: &BlockHash) -> String {
+    hash.iter().fold(String::from("0x"), |mut text, byte| {
+        text.push_str(&format!("{byte:02x}"));
+        text
+    })
+}
+
 pub(crate) fn converted_hash(stdout: &str) -> Option<BlockHash> {
     let line = stdout
         .lines()

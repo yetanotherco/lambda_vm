@@ -583,6 +583,17 @@ fn prepare(job: &BlockJob, tools: &Tools, timeline: &mut Timeline) -> Result<Pre
     }
     let block_hash = parse::converted_hash(&ran.stdout)
         .ok_or("the converter printed no block hash; see the convert log")?;
+    // A head replaced at its height since it was selected: refuse it before
+    // the proving post and before proving. `finish` checks again.
+    if let Some(head) = job.head_hash
+        && head != block_hash
+    {
+        return Err(format!(
+            "ETHPROOFS SKIP REORG block {n}: the witness is block {}, not the selected head {}",
+            parse::hex(&block_hash),
+            parse::hex(&head)
+        ));
+    }
     timeline.mark(Event::InputReady);
     Ok(Prepared {
         block_hash,
