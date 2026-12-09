@@ -1,0 +1,305 @@
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::affinity;
+use crate::pipeline::without_secrets;
+
+pub struct ResidentProver {
+    cli: PathBuf,
+    guest: PathBuf,
+    output_dir: PathBuf,
+    compression: u8,
+    session: Option<Session>,
+}
+
+pub(crate) struct Proof {
+    pub path: PathBuf,
+    pub proving_time_ms: u64,
+    pub cycles: u64,
+    pub wall_ms: u64,
+    pub pool_lock_ms: Option<u64>,
+}
+
+impl ResidentProver {
+    pub fn start(
+        cli: &Path,
+        guest: &Path,
+        work_dir: &Path,
+        compression: u8,
+    ) -> Result<Self, String> {
+        let output_dir = std::path::absolute(work_dir.join("proofs"))
+            .map_err(|e| format!("cannot resolve the proofs directory: {e}"))?;
+        std::fs::create_dir_all(&output_dir)
+            .map_err(|e| format!("cannot create {}: {e}", output_dir.display()))?;
+        let mut prover = Self {
+            cli: cli.to_owned(),
+            guest: guest.to_owned(),
+            output_dir,
+            compression,
+            session: None,
+        };
+        prover.restart()?;
+        Ok(prover)
+    }
+
+    fn restart(&mut self) -> Result<(), String> {
+        drop(self.session.take());
+        self.session = Some(Session::start(self)?);
+        Ok(())
+    }
+
+    pub(crate) fn prove(&mut self, input: &Path, timeout: Duration) -> Result<Proof, String> {
+        let input = std::path::absolute(input)
+            .map_err(|e| format!("cannot resolve the private input path: {e}"))?;
+        let input = input
+            .to_str()
+            .filter(|path| !path.contains(['\n', '\r']))
+            .ok_or("resident input paths must be UTF-8 without line breaks")?;
+        if self.session.is_none() {
+            self.restart()?;
+        }
+        let session = self.session.as_mut().unwrap();
+        match session.prove(input, timeout) {
+            Ok(result) => result,
+            Err(error) => {
+                let error = format!("{error}; see {}", session.log_path.display());
+                match self.restart() {
+                    Ok(()) => Err(error),
+                    Err(restart) => Err(format!("{error}; restart failed: {restart}")),
+                }
+            }
+        }
+    }
+}
+
+struct Session {
+    child: Child,
+    requests: Option<Sender<String>>,
+    replies: Receiver<Result<String, String>>,
+    io: Option<JoinHandle<()>>,
+    log_path: PathBuf,
+    position: usize,
+}
+
+impl Session {
+    fn start(prover: &ResidentProver) -> Result<Self, String> {
+        let (mut log, log_path) = tempfile::Builder::new()
+            .prefix("resident-")
+            .suffix(".log")
+            .tempfile_in(prover.output_dir.parent().unwrap())
+            .and_then(|log| log.keep().map_err(|e| e.error))
+            .map_err(|e| format!("cannot open resident prover log: {e}"))?;
+        let stderr = log
+            .try_clone()
+            .map_err(|e| format!("cannot redirect resident prover stderr: {e}"))?;
+        let mut child = without_secrets(affinity::prover(&mut Command::new(&prover.cli)))
+            .env("LAMBDA_VM_CARDS", "0")
+            .arg("prove")
+            .arg(&prover.guest)
+            .args(["--inputs", "-", "--output-dir"])
+            .arg(&prover.output_dir)
+            .args(["--time", "--compression", &prover.compression.to_string()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(stderr)
+            .spawn()
+            .map_err(|e| format!("cannot start resident prover {}: {e}", prover.cli.display()))?;
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let (requests, inbox) = mpsc::channel::<String>();
+        let (outbox, replies) = mpsc::channel();
+        let io = thread::Builder::new()
+            .name("resident-prover-io".into())
+            .spawn(move || {
+                for (index, input) in inbox.into_iter().enumerate() {
+                    let prefix = format!("BLOCK SERIES {}/?: {input} · ", index + 1);
+                    let response = writeln!(stdin, "{input}")
+                        .and_then(|()| stdin.flush())
+                        .map_err(|e| format!("cannot send input to resident prover: {e}"))
+                        .and_then(|()| read_result(&mut stdout, &mut log, &prefix));
+                    let failed = response.is_err();
+                    if outbox.send(response).is_err() || failed {
+                        break;
+                    }
+                }
+            });
+        let io = match io {
+            Ok(io) => io,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("cannot start resident prover I/O thread: {e}"));
+            }
+        };
+        eprintln!(
+            "Resident prover PID {} logging to {}",
+            child.id(),
+            log_path.display()
+        );
+        Ok(Self {
+            child,
+            requests: Some(requests),
+            replies,
+            io: Some(io),
+            log_path,
+            position: 0,
+        })
+    }
+
+    // An outer error means the conversation is no longer usable. The inner
+    // result is the CLI's reply for this block, which can report failure.
+    fn prove(&mut self, input: &str, timeout: Duration) -> Result<Result<Proof, String>, String> {
+        let start = Instant::now();
+        self.requests
+            .as_ref()
+            .unwrap()
+            .send(input.to_owned())
+            .map_err(|_| "resident prover stopped accepting inputs")?;
+        let line = self.replies.recv_timeout(timeout).map_err(|e| match e {
+            mpsc::RecvTimeoutError::Timeout => {
+                format!("resident prover exceeded its {timeout:?} timeout")
+            }
+            mpsc::RecvTimeoutError::Disconnected => "resident prover exited before replying".into(),
+        })??;
+        self.position += 1;
+        if line.starts_with("FAILED ") {
+            return Ok(Err(format!(
+                "resident prover block {} {line}; see {}",
+                self.position,
+                self.log_path.display()
+            )));
+        }
+        let (metrics, path) = line
+            .split_once(" · proof ")
+            .ok_or("resident prover did not report a proof path")?;
+        let mut fields = metrics.split(" · ");
+        let proving_time_ms = seconds_ms(
+            fields
+                .next()
+                .and_then(|field| field.strip_prefix("levels ")),
+        )
+        .filter(|ms| *ms > 0)
+        .ok_or("resident prover did not report a valid proving time")?;
+        let mut pool_lock_ms = None;
+        let mut cycles = None;
+        for field in fields {
+            if let Some(value) = field.strip_prefix("cycles ") {
+                cycles = value.parse().ok();
+            }
+            if let Some(ms) = seconds_ms(field.strip_prefix("pool lock ")) {
+                pool_lock_ms = Some(ms);
+            }
+        }
+        let cycles = cycles.ok_or("resident prover did not report a valid cycle count")?;
+        Ok(Ok(Proof {
+            path: PathBuf::from(path),
+            proving_time_ms,
+            cycles,
+            wall_ms: start.elapsed().as_millis() as u64,
+            pool_lock_ms,
+        }))
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        drop(self.requests.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(io) = self.io.take() {
+            let _ = io.join();
+        }
+    }
+}
+
+fn read_result(stdout: &mut impl BufRead, log: &mut File, prefix: &str) -> Result<String, String> {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if stdout
+            .read_until(b'\n', &mut line)
+            .map_err(|e| format!("cannot read resident prover output: {e}"))?
+            == 0
+        {
+            return Err("resident prover exited before replying".into());
+        }
+        log.write_all(&line)
+            .map_err(|e| format!("cannot write resident prover log: {e}"))?;
+        if let Some(result) = String::from_utf8_lossy(&line)
+            .trim_end_matches('\n')
+            .strip_prefix(prefix)
+        {
+            return Ok(result.to_owned());
+        }
+    }
+}
+
+fn seconds_ms(value: Option<&str>) -> Option<u64> {
+    let seconds: f64 = value?.strip_suffix('s')?.parse().ok()?;
+    (seconds.is_finite() && seconds >= 0.0).then(|| (seconds * 1000.0).round() as u64)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn reuses_the_prover_and_restarts_after_exit_or_timeout() {
+        let work = tempfile::tempdir().unwrap();
+        let cli = work.path().join("cli");
+        std::fs::write(
+            &cli,
+            r#"#!/bin/sh
+set -eu
+[ "$1 $3 $4 $5 $7 $8 $9" = "prove --inputs - --output-dir --time --compression 4" ]
+i=0
+while IFS= read -r input; do
+    i=$((i + 1))
+    case "$input" in
+        */exit) exit 17;;
+        */timeout) IFS= read -r more;;
+        */fail) printf 'BLOCK SERIES %s/?: %s · FAILED after 0.1s\n' "$i" "$input"; continue;;
+    esac
+    printf 'BLOCK SERIES %s/?: %s · levels 1.234s · wall 2.345s · pool lock 1.111s · cycles 4242 · proof %s/%s.proof\n' "$i" "$input" "$6" "$i"
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut prover = ResidentProver::start(&cli, Path::new("guest"), work.path(), 4).unwrap();
+        let pid = |prover: &ResidentProver| prover.session.as_ref().unwrap().child.id();
+        let first = pid(&prover);
+        let timeout = Duration::from_secs(5);
+        let proof = prover.prove(Path::new("input one"), timeout).unwrap();
+        assert_eq!(proof.proving_time_ms, 1234);
+        assert_eq!(proof.cycles, 4242);
+        assert_eq!(proof.pool_lock_ms, Some(1111));
+        assert!(proof.path.ends_with("proofs/1.proof"));
+        assert!(prover.prove(Path::new("fail"), timeout).is_err());
+        let proof = prover.prove(Path::new("input two"), timeout).unwrap();
+        assert!(proof.path.ends_with("proofs/3.proof"));
+        assert_eq!(pid(&prover), first);
+
+        let error = prover.prove(Path::new("exit"), timeout).err().unwrap();
+        assert!(error.contains("exited before replying"), "{error}");
+        let second = pid(&prover);
+        assert_ne!(second, first);
+        let proof = prover.prove(Path::new("input three"), timeout).unwrap();
+        assert!(proof.path.ends_with("proofs/1.proof"));
+
+        let error = prover
+            .prove(Path::new("timeout"), Duration::from_millis(100))
+            .err()
+            .unwrap();
+        assert!(error.contains("exceeded"), "{error}");
+        assert_ne!(pid(&prover), second);
+        let proof = prover.prove(Path::new("input four"), timeout).unwrap();
+        assert!(proof.path.ends_with("proofs/1.proof"));
+    }
+}
