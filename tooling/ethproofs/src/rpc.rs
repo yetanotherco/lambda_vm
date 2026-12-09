@@ -1038,9 +1038,11 @@ fn fetch(upstream: &Upstream, body: &[u8], until: Instant) -> Result<(u16, Vec<u
 /// too, a primary that gave no reply (its per-call timeout, or a connect
 /// past its 500 ms cap) is asked once more with the 5 s connect, within the
 /// same per-call cap as the fallback: a primary that hangs never holds the
-/// call to the stage deadline. When all fail, replay gets the primary's
-/// reply, or the fallback's when the primary gave none: what it would have
-/// got from either alone.
+/// call to the stage deadline. When all fail, replay gets a JSON-RPC
+/// answer if a source gave one, the primary's first (such as "block not
+/// found", which replay retries), else the primary's failure, or the
+/// fallback's when the primary gave no reply: what it would have got from
+/// either alone.
 fn fail_over(
     local: &mut Local,
     primary: &Upstream,
@@ -1108,9 +1110,10 @@ fn fail_over(
     );
     answer_with(
         local,
-        Err(match first {
-            Failure::NoReply => second,
-            first => first,
+        Err(match (first, second) {
+            (first @ Failure::Reply(..), _) => first,
+            (_, second @ Failure::Reply(..)) | (Failure::NoReply, second) => second,
+            (first, _) => first,
         }),
     )
 }
@@ -2018,12 +2021,20 @@ mod tests {
     /// fallback, or the fallback's when the primary gave none; a 502 when
     /// neither replied.
     #[test]
-    fn when_both_fail_replay_gets_the_primary_failure() {
+    fn when_both_fail_replay_gets_a_json_rpc_answer_first() {
         let not_found = || serving(Duration::ZERO, 200, NOT_FOUND);
         let busy = || serving(Duration::ZERO, 429, "");
         for (primary, fallback, status, body) in [
             (Some(not_found()), Some(busy()), "200", NOT_FOUND),
-            (Some(busy()), Some(not_found()), "429", ""),
+            // An HTTP error from the primary gives way to the fallback's
+            // JSON-RPC answer, which replay can act on (dry run E).
+            (Some(busy()), Some(not_found()), "200", NOT_FOUND),
+            (
+                Some(busy()),
+                Some(serving(Duration::ZERO, 503, "")),
+                "429",
+                "",
+            ),
             (Some(busy()), None, "429", ""),
             (None, Some(not_found()), "200", NOT_FOUND),
             (None, None, "502", ""),
