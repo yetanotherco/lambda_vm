@@ -430,6 +430,34 @@ impl EcallCounts {
     }
 }
 
+/// PoC (bind chain), measure only: the program's decoded instructions, kept
+/// for the process under a hash of its segments and copied out.
+fn poc_decoded(program: &Elf) -> Result<(InstructionCache, u64, Box<[Op]>), ExecutorError> {
+    type Kept = (u64, usize, InstructionCache, u64, Box<[Op]>);
+    static KEPT: std::sync::Mutex<Option<Kept>> = std::sync::Mutex::new(None);
+    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ program.entry_point;
+    let mut words = 0usize;
+    for segment in &program.data {
+        hash = (hash ^ segment.base_addr).wrapping_mul(0x0100_0000_01b3);
+        hash = (hash ^ u64::from(segment.is_executable)).wrapping_mul(0x0100_0000_01b3);
+        for &value in &segment.values {
+            hash = (hash ^ u64::from(value)).wrapping_mul(0x0100_0000_01b3);
+        }
+        words += segment.values.len();
+    }
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((key, n, instructions, base, ops)) = kept.as_ref()
+        && *key == hash
+        && *n == words
+    {
+        return Ok((instructions.clone(), *base, ops.clone()));
+    }
+    let instructions = InstructionCache::new(&program.data)?;
+    let (base, ops) = decode_ops(&instructions);
+    *kept = Some((hash, words, instructions.clone(), base, ops.clone()));
+    Ok((instructions, base, ops))
+}
+
 impl FastExecutor {
     /// A run of `program` on `private_inputs`, set up as
     /// [`Executor::new`](super::execution::Executor::new) sets one up, with
@@ -454,10 +482,32 @@ impl FastExecutor {
         mut memory: FlatMemory,
     ) -> Result<Self, ExecutorError> {
         // In the reference's order: the input, the decode, the program.
+        // PoC (bind chain), measure only: `POC_BIND_SETUP=laps` prints this
+        // setup's parts; `POC_BIND_SETUP=cache` also keeps the program's
+        // decoded instructions for the process (by the segments' contents)
+        // and copies them instead of decoding again.
+        let poc = std::env::var("POC_BIND_SETUP").ok();
+        let t = std::time::Instant::now();
         GuestMemory::store_private_inputs(&mut memory, private_inputs)?;
-        let instructions = InstructionCache::new(&program.data)?;
+        let inputs = t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
+        let (instructions, ops_base, ops) = if poc.as_deref() == Some("cache") {
+            poc_decoded(program)?
+        } else {
+            let instructions = InstructionCache::new(&program.data)?;
+            let (ops_base, ops) = decode_ops(&instructions);
+            (instructions, ops_base, ops)
+        };
+        let decode = t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
         load_program(&program.data, &mut memory)?;
-        let (ops_base, ops) = decode_ops(&instructions);
+        if poc.is_some() {
+            eprintln!(
+                "POC BIND EXECUTOR SETUP: inputs stored {inputs:.4}s · decode {decode:.4}s ({}) · program loaded {:.4}s",
+                if poc.as_deref() == Some("cache") { "kept for the process" } else { "made anew" },
+                t.elapsed().as_secs_f64()
+            );
+        }
         let mut regs = [0u64; 32];
         regs[2] = STACK_TOP;
         debug_assert_eq!(Registers::default().to_array(), regs);

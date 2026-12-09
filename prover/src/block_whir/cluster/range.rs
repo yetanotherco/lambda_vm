@@ -1745,10 +1745,33 @@ pub(in crate::block_whir) fn materialize_group<'a>(
     #[cfg(feature = "parallel")]
     {
         use rayon::prelude::*;
-        witness
+        // PoC read-out: the slowest tables of a group of many (the global
+        // group), by name.
+        let many = witness.len() > 16;
+        let timed: Vec<(String, f64, Result<CommittedTable<'a, F, E>, Error>)> = witness
             .into_par_iter()
-            .map(WitnessTable::materialize)
-            .collect::<Result<_, _>>()
+            .map(|table| {
+                let name = table.air.name().to_string();
+                let t = std::time::Instant::now();
+                let table = table.materialize();
+                (name, t.elapsed().as_secs_f64(), table)
+            })
+            .collect();
+        if many {
+            let mut slow: Vec<(&str, f64)> =
+                timed.iter().map(|(n, s, _)| (n.as_str(), *s)).collect();
+            slow.sort_by(|a, b| b.1.total_cmp(&a.1));
+            eprintln!(
+                "POC BIND MATERIALIZE: {} tables on the pool · slowest {}",
+                slow.len(),
+                slow.iter()
+                    .take(5)
+                    .map(|(n, s)| format!("{n} {s:.3}s"))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            );
+        }
+        timed.into_iter().map(|(_, _, table)| table).collect()
     }
     #[cfg(not(feature = "parallel"))]
     {
