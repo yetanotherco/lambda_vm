@@ -15,16 +15,14 @@ use multilinear::whir_commit::{CodewordCommitment, LeafOrder};
 
 type FE = FieldElement<F>;
 
-/// The module's kernels are standard BLAKE3, and the STARK cubin keeps its own
-/// count (6 under the default `blake3-6round`).
+/// The module's kernels are standard BLAKE3, like the STARK cubin's.
 #[test]
 fn the_whir_module_is_seven_rounds() {
     assert_eq!(
         math_cuda::blake3_whir::device_rounds().expect("needs a GPU"),
         7
     );
-    let stark = math_cuda::blake3::device_rounds().expect("needs a GPU");
-    println!("STARK BLAKE3 cubin rounds: {stark}");
+    assert_eq!(math_cuda::blake3::device_rounds().expect("needs a GPU"), 7);
 }
 
 /// At a factor whose smallest nonce is cheap to scan for, the card returns

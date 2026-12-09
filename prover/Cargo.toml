@@ -26,24 +26,6 @@ instruments = ["stark/instruments"]
 # GPU profiling build (Nsight): implies cuda — the toolkit always traces the GPU prover.
 nvtx = ["cuda", "instruments", "stark/nvtx"]
 profile-markers = ["stark/profile-markers"]
-# The BLAKE3 round count, for the `LFM_HASH` arm and for the commitment
-# backends the whole prover commits under. Off = 7 rounds (standard BLAKE3,
-# externally anchored), the default: `crypto` does not turn it on. On = the
-# 6-round variant.
-# It is a compile-time knob rather than a parameter because the chip's column
-# layout is `8 · rounds` G-blocks wide and `hash::num_columns` is a `const fn`.
-#
-# Naming this feature explicitly is therefore redundant on a default build. It
-# stays because it is the knob `make lint`'s matrix and any `--no-default-features`
-# consumer need in order to name the round count at all.
-#
-# It FORWARDS to `crypto`, where the primitive now lives, rather than declaring a
-# second knob: the chip and the commitment backends must be at the same round
-# count or a build commits under one hash and prices another. `crypto`'s is the
-# only definition. The remaining way to desync them is enabling `crypto`'s alone,
-# which the `SOCKET_ROUNDS == BLAKE3_ROUNDS` assertion in `lfm::blake3_socket`
-# catches at compile time.
-blake3-6round = ["crypto/blake3-6round"]
 # Host-only verification hash counters (see `crypto::hash_metrics`).
 hash-metrics = ["crypto/hash-metrics"]
 # TEST ONLY: the prover crate's own unit-test binary proves and verifies at a low

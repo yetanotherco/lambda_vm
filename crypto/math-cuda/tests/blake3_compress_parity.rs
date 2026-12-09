@@ -1,24 +1,21 @@
 //! Parity: the device BLAKE3 compression function must equal the host reference
-//! bit-for-bit, at both round counts.
+//! bit-for-bit.
 //!
 //! The reference is one function whose only parameter is the round count
 //! (`crypto::hash::blake3::blake3_compress_rounds`, re-exported through
 //! `blake3_reference` — the same function the host commitment backends and the
-//! in-circuit chip use, not a copy of it). So the 7-round arm, where the `blake3` crate
-//! is an external known-answer test, certifies the whole device code path — the
-//! G function, the message schedule, the counter split, the feed-forward — and
-//! the 6-round arm differs from it by a loop bound alone. That is why the
-//! anchor below is worth more than a table of 6-round vectors would be.
+//! in-circuit chip use, not a copy of it). At 7 rounds the `blake3` crate is an
+//! external known-answer test that certifies the whole device code path — the
+//! G function, the message schedule, the counter split, the feed-forward.
 //!
 //! Every test here needs a GPU, like the rest of this crate's parity suite.
 
 mod blake3_reference;
 
 use blake3_reference::{
-    BLAKE3_IV, BLAKE3_SIX_ROUNDS, BLAKE3_STANDARD_ROUNDS, FLAGS_ONE_BLOCK, blake3_compress_rounds,
-    expected_device_rounds,
+    BLAKE3_IV, BLAKE3_STANDARD_ROUNDS, FLAGS_ONE_BLOCK, blake3_compress_rounds,
 };
-use math_cuda::blake3::{CompressInput, ProbeRounds, compress_probe, device_rounds};
+use math_cuda::blake3::{CompressInput, compress_probe, device_rounds};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -80,9 +77,9 @@ fn host_outputs(inputs: &[CompressInput], rounds: usize) -> Vec<[u32; 16]> {
         .collect()
 }
 
-fn assert_parity(rounds: usize, probe: ProbeRounds, seed: u64) {
+fn assert_parity(rounds: usize, seed: u64) {
     let inputs = vectors(seed);
-    let device = compress_probe(&inputs, probe).unwrap();
+    let device = compress_probe(&inputs).unwrap();
     let host = host_outputs(&inputs, rounds);
     assert_eq!(device.len(), host.len());
     for (i, (d, h)) in device.iter().zip(host.iter()).enumerate() {
@@ -95,13 +92,8 @@ fn assert_parity(rounds: usize, probe: ProbeRounds, seed: u64) {
 }
 
 #[test]
-fn device_compression_matches_host_at_six_rounds() {
-    assert_parity(BLAKE3_SIX_ROUNDS, ProbeRounds::Six, 6001);
-}
-
-#[test]
 fn device_compression_matches_host_at_seven_rounds() {
-    assert_parity(BLAKE3_STANDARD_ROUNDS, ProbeRounds::Seven, 7001);
+    assert_parity(BLAKE3_STANDARD_ROUNDS, 7001);
 }
 
 /// ★ **The external anchor.** At 7 rounds a message of at most 64 bytes is one
@@ -132,7 +124,7 @@ fn seven_rounds_on_device_is_the_blake3_crate() {
         })
         .collect();
 
-    let device = compress_probe(&inputs, ProbeRounds::Seven).unwrap();
+    let device = compress_probe(&inputs).unwrap();
     for (len, out) in device.iter().enumerate() {
         let msg: Vec<u8> = (0..len)
             .map(|i| (i as u8).wrapping_mul(37).wrapping_add(11))
@@ -149,68 +141,13 @@ fn seven_rounds_on_device_is_the_blake3_crate() {
     }
 }
 
-/// NEGATIVE CONTROL for the anchor above: at 6 rounds the device must NOT match
-/// the crate. Without it, the anchor would pass just as well if the round count
-/// were being ignored on device — the one bug that makes the whole
-/// external-anchor argument vacuous, since the 6-round arm's only defence is
-/// "the same code path with the loop bound changed".
+/// The cubin's compiled-in round count is standard BLAKE3's, so the number
+/// the production kernels report matches the host's `BLAKE3_ROUNDS`.
 #[test]
-fn six_rounds_on_device_is_not_the_blake3_crate() {
-    let msg: [u8; 36] = core::array::from_fn(|i| i as u8);
-    let mut block = [0u8; 64];
-    block[..36].copy_from_slice(&msg);
-    let input = CompressInput {
-        h: BLAKE3_IV,
-        m: core::array::from_fn(|i| {
-            u32::from_le_bytes(block[4 * i..4 * i + 4].try_into().unwrap())
-        }),
-        t: 0,
-        block_len: 36,
-        flags: FLAGS_ONE_BLOCK,
-    };
-    let out = compress_probe(&[input], ProbeRounds::Six).unwrap()[0];
-    let mut ours = [0u8; 32];
-    for i in 0..8 {
-        ours[4 * i..4 * i + 4].copy_from_slice(&out[i].to_le_bytes());
-    }
-    assert_ne!(ours, *blake3::hash(&msg).as_bytes());
-}
-
-/// The two round counts must actually differ on device. Guards the shape of the
-/// port itself: `blake3_compress` is one template instantiated twice, and a
-/// template that collapsed (or a `#pragma unroll` that outran the bound) would
-/// leave both parity tests above passing against a single arm.
-#[test]
-fn the_two_device_round_counts_differ() {
-    let inputs = vectors(4242);
-    let six = compress_probe(&inputs, ProbeRounds::Six).unwrap();
-    let seven = compress_probe(&inputs, ProbeRounds::Seven).unwrap();
-    for (i, (a, b)) in six.iter().zip(seven.iter()).enumerate() {
-        assert_ne!(a, b, "6r and 7r agree on vector {i}");
-    }
-}
-
-/// The round count the production kernels are compiled for must be the one the
-/// `blake3-6round` feature selects.
-///
-/// This is the tripwire for a cross-crate feature mismatch: math-cuda's feature
-/// and the host tree's are separate, nothing forces them equal, and the symptom
-/// of a mismatch is a GPU tree that commits under a different hash than the CPU
-/// one — no panic, no log line, just a proof that fails to verify. Asserting the
-/// cubin's own round count is what turns that into a test failure.
-#[test]
-fn the_compiled_in_round_count_is_the_feature() {
+fn the_compiled_in_round_count_is_standard() {
     assert_eq!(
         device_rounds().unwrap() as usize,
-        expected_device_rounds(),
-        "kernels/blake3.cu was compiled for a different round count than the \
-         math-cuda `blake3-6round` feature selects — check build.rs's -D plumbing"
+        BLAKE3_STANDARD_ROUNDS,
+        "kernels/blake3.cu was compiled for a non-standard round count"
     );
-
-    // And the default probe must be the corresponding explicit arm, which is what
-    // ties `blake3_merkle_level`'s hash to the number reported above.
-    let inputs = vectors(909);
-    let default = compress_probe(&inputs, ProbeRounds::CompiledIn).unwrap();
-    let host = host_outputs(&inputs, expected_device_rounds());
-    assert_eq!(default, host);
 }

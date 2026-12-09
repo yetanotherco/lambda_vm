@@ -9,18 +9,12 @@
 //! gap here: a device port checked against the same code path it was derived
 //! from.
 //!
-//! Two references close it, and neither is Rust in this repository:
-//!
-//! - **At 7 rounds, the official `blake3` crate.** `Blake3Chain` over any
-//!   message of at most one chunk (1024 bytes) IS `blake3::hash`, because
-//!   standard BLAKE3's first chunk is this chain and a one-chunk message has
-//!   that chunk's output as its root. So for the whole
-//!   range the prover actually hashes in, the device is checked against a
-//!   published, externally maintained implementation with nothing in between.
-//! - **At 6 rounds, `CHAIN_KAT_6ROUND`.** Those digests came from the Python
-//!   oracle in `tooling/blake3-second-source`, not from this code (see
-//!   `crypto/crypto/src/hash/blake3/chain.rs`). Asserting the device
-//!   against them is a check against an artifact this tree did not compute.
+//! The official `blake3` crate closes it. `Blake3Chain` over any message of at
+//! most one chunk (1024 bytes) IS `blake3::hash`, because standard BLAKE3's
+//! first chunk is this chain and a one-chunk message has that chunk's output as
+//! its root. So for the whole range the prover actually hashes in, the device
+//! is checked against a published, externally maintained implementation with
+//! nothing in between.
 //!
 //! # Why the coverage is at multiples of four bytes
 //!
@@ -40,10 +34,7 @@
 mod blake3_reference;
 
 use blake3_reference::{expected_device_rounds, merkle_parent};
-use crypto::hash::blake3::BLAKE3_ROUNDS;
-use crypto::hash::blake3::chain::{
-    CHAIN_KAT_6ROUND, CHAIN_KAT_LENS, blake3_chain_rounds, kat_message_byte,
-};
+use crypto::hash::blake3::chain::{CHAIN_KAT_LENS, blake3_chain_rounds, kat_message_byte};
 use math_cuda::blake3::chain_probe;
 
 /// The KAT message of a given length: byte `i` is `37i + 11 (mod 256)`.
@@ -61,16 +52,8 @@ fn words(msg: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-fn assert_lockstep() {
-    assert_eq!(
-        BLAKE3_ROUNDS,
-        expected_device_rounds(),
-        "crypto's blake3-6round and math-cuda's are out of lockstep"
-    );
-}
-
 /// The KAT lengths the device can hash, paired with their index into
-/// `CHAIN_KAT_6ROUND`.
+/// `CHAIN_KAT_LENS`.
 fn device_reachable_lengths() -> Vec<(usize, usize)> {
     CHAIN_KAT_LENS
         .iter()
@@ -88,16 +71,8 @@ fn device_reachable_lengths() -> Vec<(usize, usize)> {
 /// bytes. It pins the block splitting, the zero padding, the final block's
 /// `block_len`, the CHUNK_START/CHUNK_END/ROOT schedule, `t = 0` throughout, and
 /// the little-endian digest read-back, all at once.
-///
-/// Only meaningful when the cubin is built for 7 rounds; under `blake3-6round`
-/// nothing external recomputes this, which is why the 6-round arm needs the
-/// committed table instead.
 #[test]
 fn device_chain_is_the_blake3_crate_at_seven_rounds() {
-    assert_lockstep();
-    if expected_device_rounds() != 7 {
-        return;
-    }
     for (_, len) in device_reachable_lengths() {
         if len > 1024 {
             continue;
@@ -119,10 +94,6 @@ fn device_chain_is_the_blake3_crate_at_seven_rounds() {
 /// device implements the single-chunk chain" would be unfalsifiable.
 #[test]
 fn device_chain_leaves_the_blake3_crate_past_one_chunk() {
-    assert_lockstep();
-    if expected_device_rounds() != 7 {
-        return;
-    }
     // 1024 is the last length where they agree; 1088 the first reachable one
     // past it. Asserting both locates the divergence rather than just observing
     // one.
@@ -140,33 +111,12 @@ fn device_chain_leaves_the_blake3_crate_past_one_chunk() {
     );
 }
 
-/// ★ THE 6-ROUND ANCHOR. The device must reproduce the committed KAT table,
-/// whose digests came from a Python oracle rather than from this code.
-///
-/// At the round count the prover ships, the device port is pinned by numbers no Rust in this tree produced.
-#[test]
-fn device_chain_matches_the_committed_table_at_six_rounds() {
-    assert_lockstep();
-    if expected_device_rounds() != 6 {
-        return;
-    }
-    for (i, len) in device_reachable_lengths() {
-        let device = chain_probe(&words(&message(len))).unwrap();
-        assert_eq!(
-            device, CHAIN_KAT_6ROUND[i],
-            "device chain must match the committed 6-round KAT at length {len}"
-        );
-    }
-}
-
-/// The device chain against the host chain at whatever round count this build
-/// uses. Weaker than the two anchors above — both sides are ours — but it is the
-/// one that runs in every configuration, and it is the property the commitment
-/// path actually needs: a GPU tree and a CPU tree over the same leaves must be
+/// The device chain against the host chain. Weaker than the anchors above —
+/// both sides are ours — but it is the property the commitment path actually
+/// needs: a GPU tree and a CPU tree over the same leaves must be
 /// the same tree.
 #[test]
 fn device_chain_matches_the_host_chain() {
-    assert_lockstep();
     let rounds = expected_device_rounds();
     for (_, len) in device_reachable_lengths() {
         let msg = message(len);
@@ -197,7 +147,6 @@ fn device_chain_matches_the_host_chain() {
 /// would part here while every leaf test still passed.
 #[test]
 fn a_sixty_four_byte_chain_is_the_parent_compression() {
-    assert_lockstep();
     let left: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(7));
     let right: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(31).wrapping_add(3));
     let mut msg = [0u8; 64];
@@ -217,7 +166,6 @@ fn a_sixty_four_byte_chain_is_the_parent_compression() {
 /// one that dropped the final partial block would collide 64 with 128.
 #[test]
 fn device_digests_are_distinct_across_lengths() {
-    assert_lockstep();
     let mut seen: Vec<[u8; 32]> = Vec::new();
     for len in (0..=256usize).step_by(4) {
         let d = chain_probe(&words(&message(len))).unwrap();
@@ -229,15 +177,14 @@ fn device_digests_are_distinct_across_lengths() {
     }
 }
 
-/// The cubin's compiled-in round count must be the one the Rust side thinks it
-/// is. Reading it back is the only way to observe from host code which arm
-/// `blake3_merkle_level` and the leaf kernels were built for; a mismatch here is
-/// a GPU tree committing under a different hash with no other symptom.
+/// The cubin's compiled-in round count must be standard BLAKE3's. Reading it
+/// back is the only way to observe from host code which round count
+/// `blake3_merkle_level` and the leaf kernels were built for.
 #[test]
-fn the_cubin_round_count_is_what_the_feature_selected() {
+fn the_cubin_round_count_is_standard() {
     assert_eq!(
         math_cuda::blake3::device_rounds().unwrap() as usize,
         expected_device_rounds(),
-        "cubin round count disagrees with math-cuda's blake3-6round feature"
+        "cubin round count is not standard BLAKE3's"
     );
 }

@@ -198,22 +198,10 @@ fn main() {
     compile_kernel("deep.cu", "deep.cubin", have_nvcc, &[]);
     compile_kernel("fri.cu", "fri.cubin", have_nvcc, &[]);
     compile_kernel("inverse.cu", "inverse.cubin", have_nvcc, &[]);
-    // The BLAKE3 kernels' round count is a compile-time knob with the same
-    // polarity as the host tree's `blake3-6round` feature: 7 rounds (standard
-    // BLAKE3) unless the feature selects the 6-round variant. The `.cu` defaults
-    // to 7 on its own, so a stale `-D` can never silently pick 6.
-    // `CARGO_FEATURE_*`, not `cfg!(feature = ..)`: cargo passes a build script
-    // the active features as environment variables and does NOT cfg them into
-    // its compilation, so the `cfg!` form here would silently always be false.
-    let blake3_defines: &[&str] = if env::var_os("CARGO_FEATURE_BLAKE3_6ROUND").is_some() {
-        &["-DBLAKE3_ROUNDS=6"]
-    } else {
-        &[]
-    };
-    compile_kernel("blake3.cu", "blake3.cubin", have_nvcc, blake3_defines);
+    // The BLAKE3 kernels are standard 7-round BLAKE3, fixed in the `.cu` itself.
+    compile_kernel("blake3.cu", "blake3.cubin", have_nvcc, &[]);
     // The WHIR base proof's BLAKE3 kernels (`src/blake3_whir.rs`): `blake3.cu`
-    // instantiated at 7 rounds by the file itself, so no define is passed —
-    // least of all the 6-round one above. Loaded on first use, never by the
+    // instantiated at 7 rounds by the file itself. Loaded on first use, never by the
     // backend.
     println!("cargo:rerun-if-changed=kernels/blake3.cu");
     compile_kernel("blake3_whir.cu", "blake3_whir.cubin", have_nvcc, &[]);

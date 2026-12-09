@@ -988,7 +988,6 @@
 0.007	stark	multilinear_table::tests::three_tables_argue_and_their_buses_balance
 0.007	stark	narrow::tests::narrow_round_trips_at_every_width_boundary
 0.006	crypto	hash::blake3::chain::tests::seven_round_chain_is_the_blake3_crate
-0.006	crypto	hash::blake3::chain::tests::six_round_chain_matches_the_committed_table
 0.006	crypto	merkle_tree::cap::tests::a_path_one_node_too_long_or_short_is_rejected
 0.006	crypto	merkle_tree::cap::tests::a_proof_capped_at_one_height_fails_at_another
 0.006	crypto	merkle_tree::cap::tests::auto_heights_are_pinned
@@ -1056,7 +1055,7 @@
 0.006	lambda-vm-prover	lfm::b3l_wlfm_tests::the_lean_shape_is_cut_under_the_formats_tail_rule
 0.006	lambda-vm-prover	lfm::b3l_wlfm_tests::the_lean_tail_at_its_bounds_is_one_chunk_or_the_greedy_cut
 0.006	lambda-vm-prover	lfm::blake3::tests::breaking_one_convention_at_a_time_breaks_the_vectors
-0.006	lambda-vm-prover	lfm::blake3::tests::canonical_expected_out_follows_the_round_knob
+0.006	lambda-vm-prover	lfm::blake3::tests::canonical_expected_out_is_the_seven_round_table
 0.006	lambda-vm-prover	lfm::blake3::tests::the_compression_matches_the_canonical_vectors_at_seven_rounds
 0.006	lambda-vm-prover	lfm::blake3::tests::the_counter_halves_are_not_interchangeable
 0.006	lambda-vm-prover	lfm::cluster_levels::tests::a_leaf_map_that_skips_a_leaf_is_refused
@@ -1425,7 +1424,6 @@
 0.005	lambda-vm-prover	env_words::tests::a_bad_value_refuses_at_startup_naming_what_it_takes
 0.005	lambda-vm-prover	env_words::tests::the_registry_is_sorted_unique_and_documented
 0.005	lambda-vm-prover	lfm::b3l_wlfm_tests::the_lean_tail_rule_folds_each_familys_tail_into_one_padded_chunk
-0.005	lambda-vm-prover	lfm::blake3::tests::the_six_and_seven_round_vector_tables_differ_everywhere
 0.005	lambda-vm-prover	lfm::blake3::tests::the_variant_at_canonical_parameters_is_the_port
 0.005	lambda-vm-prover	lfm::cluster_levels::tests::a_leaf_map_of_another_length_is_refused
 0.005	lambda-vm-prover	lfm::device_permit::tests::unarmed_the_permit_takes_no_lock_and_counts_nothing
@@ -1647,7 +1645,6 @@
 0.004	crypto	hash::blake3::chain::tests::blake3_std_is_the_blake3_crate
 0.004	crypto	hash::blake3::chain::tests::reset_returns_to_the_initial_state
 0.004	crypto	hash::blake3::chain::tests::streaming_splits_agree_with_one_shot
-0.004	crypto	hash::blake3::chain::tests::the_committed_table_entries_are_distinct
 0.004	crypto	hash::blake3::chain::tests::the_digest_trait_route_agrees_with_the_free_function
 0.004	crypto	merkle_tree::backends::blake3_joint::tests::a_joint_leaf_from_its_midstate_is_the_leaf
 0.004	crypto	merkle_tree::backends::blake3_joint::tests::a_joint_leaf_is_blake3_over_its_prefix_and_values
@@ -1662,7 +1659,7 @@
 0.004	crypto	merkle_tree::cap::tests::the_cost_law_is_bounded_for_every_input
 0.004	crypto	merkle_tree::cap::tests::uncapped_is_the_full_path_check_plus_exact_length
 0.004	crypto	tests::blake3_std_tests::a_std_grind_nonce_verifies_and_a_wrong_one_is_refused
-0.004	crypto	tests::blake3_std_tests::the_std_transcript_differs_from_the_builds_by_the_rounds_alone
+0.004	crypto	tests::blake3_std_tests::the_std_transcript_is_the_builds_transcript
 0.004	crypto	tests::blake3_transcript_tests::an_extension_draw_consumes_two_candidates_per_coordinate
 0.004	crypto	tests::blake3_transcript_tests::only_the_blake3_configuration_takes_the_fixed_schedule
 0.004	crypto	tests::blake3_transcript_tests::the_blake3_squeeze_chain_matches_the_construction
@@ -1689,8 +1686,6 @@
 0.004	ecsm	tests::lib_tests::scalar_mul_n_minus_one_shares_x_with_g
 0.004	ecsm	tests::lib_tests::scalar_mul_one_is_identity
 0.004	ecsm	tests::lib_tests::scalar_mul_two_matches_known_2g
-0.004	lambda-vm-prover	lfm::blake3::tests::six_rounds_is_not_the_blake3_crate
-0.004	lambda-vm-prover	lfm::blake3::tests::the_compression_matches_the_canonical_six_round_vectors
 0.004	lambda-vm-prover	tests::cpu_tests::test_from_log_sub
 0.004	lambda-vm-prover	tests::mul_tests::test_zero_multiplication
 0.004	lambda-vm-prover	tests::shift_tests::test_shift_byte_checks_match_collector
@@ -1804,7 +1799,6 @@
 0.004	stark	tests::proof_options_tests::default_test_options_sets_final_poly_log_degree
 0.004	stark	tests::proof_options_tests::rejects_blowup_one
 0.004	stark	tests::proof_options_tests::with_blowup_sets_default_final_poly_log_degree
-0.003	crypto	hash::blake3::chain::tests::six_round_chain_is_not_the_blake3_crate
 0.003	crypto	hash::blake3::chain::tests::the_parent_specialization_equals_the_streaming_path
 0.003	crypto	hash::blake3::chain::tests::the_streaming_chain_follows_the_closed_form_schedule
 0.003	crypto	merkle_tree::backends::blake3_joint::tests::a_leaf_with_no_shape_is_none
