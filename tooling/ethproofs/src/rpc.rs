@@ -230,20 +230,18 @@ const FALLBACK_WITNESS_TIMEOUT: Duration = Duration::from_secs(10);
 const PRIMARY_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// The canonical hash at `number`, retried until `deadline`: one failed call
-/// never decides, only a hash the node returns does. Every attempt, connect
+/// never decides, only a hash a node returns does. Every attempt, connect
 /// included, ends by the deadline; `None` when none got an answer.
 ///
-/// With a `fallback`, the primary stays the authority, with the 5 s an
-/// attempt has without one. The fallback may decide only when the primary
-/// is down, never when it is merely odd: a primary that gave any HTTP
-/// response without a clean hash (an error status, a JSON-RPC error, no
-/// such block, a body that is not whole JSON, another height) is alive, and
-/// only the primary is asked again. The fallback is asked only after two
-/// primary attempts in a row got no HTTP response at all (DNS, a refused,
-/// reset or timed-out connect, a failed TLS handshake, a connection closed
-/// before a response, or silence for a whole attempt). A caller compares
-/// the hash with the block it holds and skips that block on any
-/// difference, as for a reorg.
+/// The primary decides whenever it returns a clean hash for `number`. With a
+/// `fallback`, two primary attempts in a row without one, however they
+/// failed (an error status, a rate limit, a JSON-RPC error, no such block,
+/// no response, a timeout), hand the next try to the fallback, whose hash
+/// counts only if it already has block `number + 1` built on it: a fallback
+/// that has not moved past the height cannot vouch for it. Otherwise the
+/// primary goes first again until the deadline. A caller compares the hash
+/// with the block it holds and skips that block on any difference, as for a
+/// reorg.
 pub fn canonical_hash(
     url: &str,
     fallback: Option<&str>,
@@ -261,135 +259,106 @@ fn canonical_hash_within(
     deadline: Instant,
     attempt: Duration,
 ) -> Option<BlockHash> {
-    // Primary attempts in a row that got no HTTP response.
-    let mut unanswered = 0;
+    // Primary attempts that gave no hash.
+    let mut missed = 0u32;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return None;
         }
         let limit = remaining.min(attempt);
-        let hash = match fallback {
-            None => header(&agent_within(limit), url, number)
-                .and_then(|header| block_hash(header["hash"].as_str()?)),
-            Some(fallback) => match lookup(&agent_within(limit), url, number) {
-                Lookup::Hash(hash) => Some(hash),
-                Lookup::Answered => {
-                    unanswered = 0;
-                    None
-                }
-                Lookup::Unanswered => {
-                    unanswered += 1;
-                    (unanswered >= 2)
-                        .then(|| ask_fallback(fallback, number, deadline, attempt))
-                        .flatten()
-                }
-            },
-        };
-        if hash.is_some() || Instant::now() + CANONICAL_RETRY >= deadline {
-            return hash;
+        if let Some(hash) = clean_header(&agent_within(limit), url, number)
+            .and_then(|header| hash_in(&header, "hash"))
+        {
+            return Some(hash);
+        }
+        missed += 1;
+        if let Some(fallback) = fallback
+            && missed.is_multiple_of(2)
+            && let Some(hash) = ask_fallback(fallback, number, deadline, attempt)
+        {
+            return Some(hash);
+        }
+        if Instant::now() + CANONICAL_RETRY >= deadline {
+            return None;
         }
         eprintln!("Block {number}: canonical hash lookup failed, retrying");
         thread::sleep(CANONICAL_RETRY);
     }
 }
 
-/// The fallback's hash for block `number`, when the primary is down.
+/// The fallback's hash for block `number`, once its block `number + 1` is
+/// built on it: both calls end within one attempt and by the deadline.
 fn ask_fallback(
     fallback: &str,
     number: u64,
     deadline: Instant,
     attempt: Duration,
 ) -> Option<BlockHash> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let hash = (!remaining.is_zero())
-        .then(|| {
-            let limit = remaining.min(attempt);
-            match lookup(&agent_within_resolving(limit, true), fallback, number) {
-                Lookup::Hash(hash) => Some(hash),
-                Lookup::Answered | Lookup::Unanswered => None,
+    let until = deadline.min(Instant::now() + attempt);
+    // Each call on an agent of its own: ureq's connect timeout is fixed per
+    // agent, and a second connect must end by `until` too.
+    let header = |number| {
+        let left = until.saturating_duration_since(Instant::now());
+        (!left.is_zero())
+            .then(|| clean_header(&agent_within_resolving(left, true), fallback, number))
+            .flatten()
+    };
+    let decided = if until <= Instant::now() {
+        Err("was not asked: no time was left".to_owned())
+    } else {
+        match header(number).and_then(|header| hash_in(&header, "hash")) {
+            None => Err("gave no hash".to_owned()),
+            Some(hash) => {
+                match header(number + 1).and_then(|child| hash_in(&child, "parentHash")) {
+                    Some(parent) if parent == hash => Ok(hash),
+                    Some(_) => Err(format!(
+                        "is not trusted: its block {} is not built on its hash",
+                        number + 1
+                    )),
+                    None => Err(format!(
+                        "is not trusted: it has no block {} yet",
+                        number + 1
+                    )),
+                }
             }
-        })
-        .flatten();
+        }
+    };
     eprintln!(
-        "ETHPROOFS RPC FAILOVER block {number} canonical hash: the primary gave no response twice, the fallback {}",
-        if hash.is_some() {
-            "answered"
-        } else {
-            "failed too"
+        "ETHPROOFS RPC FAILOVER block {number} canonical hash: the primary gave no hash twice; the fallback {}",
+        match &decided {
+            Ok(_) => "answered, and has built on it",
+            Err(why) => why,
         }
     );
-    hash
+    decided.ok()
 }
 
-/// How one source answered a canonical lookup.
-#[derive(Debug, PartialEq)]
-enum Lookup {
-    Hash(BlockHash),
-    /// An HTTP response without a clean hash: the source is up.
-    Answered,
-    /// No HTTP response: DNS, a refused, reset or timed-out connect, a
-    /// failed TLS handshake, a connection closed before a response, or no
-    /// response within the attempt.
-    Unanswered,
-}
-
-/// `url`'s hash for block `number`, and why there is none.
-fn lookup(agent: &ureq::Agent, url: &str, number: u64) -> Lookup {
+/// `url`'s header for block `number` from a clean reply: a 2xx status,
+/// whole JSON, and a header at that height.
+fn clean_header(agent: &ureq::Agent, url: &str, number: u64) -> Option<Value> {
     let request = json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "eth_getBlockByNumber",
         "params": [format!("0x{number:x}"), false],
     });
-    let response = match agent
+    let response = agent
         .post(url)
         .set("Content-Type", "application/json")
         .send_string(&request.to_string())
-    {
-        Ok(response) if (200..300).contains(&response.status()) => response,
-        Err(ureq::Error::Transport(transport)) if no_response(&transport) => {
-            return Lookup::Unanswered;
-        }
-        Ok(_) | Err(_) => return Lookup::Answered,
-    };
-    // From here on the source answered: a body cut short, slow or not JSON
-    // is an odd answer, not an outage.
-    let Ok(reply) = serde_json::from_reader::<_, Value>(response.into_reader()) else {
-        return Lookup::Answered;
-    };
-    let header = &reply["result"];
-    match (
-        quantity(&header["number"]),
-        header["hash"].as_str().and_then(block_hash),
-    ) {
-        (Some(found), Some(hash)) if found == number => Lookup::Hash(hash),
-        _ => Lookup::Answered,
+        .ok()?;
+    if !(200..300).contains(&response.status()) {
+        return None;
     }
+    let mut reply: Value = serde_json::from_reader(response.into_reader()).ok()?;
+    let header = reply.get_mut("result")?.take();
+    (quantity(&header["number"])? == number).then_some(header)
 }
 
-/// Whether `transport` failed before any HTTP response: ureq reports DNS
-/// as `Dns`, a refused or timed-out connect and a failed or timed-out TLS
-/// handshake as `ConnectionFailed` (`stream.rs` 426, `rtls.rs` 108), and a
-/// send or a status-line read that found the connection closed, reset or
-/// silent as `Io` (`response.rs` 773-801), over an `io::Error` whose kind
-/// varies by platform (macOS reads a reset socket as `InvalidInput`). Not
-/// HTTP (a bad status line or header, a header line over 100 KiB: `Other`)
-/// or a TLS record that is not valid (`InvalidData`) is an answer, as is
-/// any other kind.
-fn no_response(transport: &ureq::Transport) -> bool {
-    match transport.kind() {
-        ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed => true,
-        ureq::ErrorKind::Io => std::error::Error::source(transport)
-            .and_then(|source| source.downcast_ref::<io::Error>())
-            .is_some_and(|error| {
-                !matches!(
-                    error.kind(),
-                    io::ErrorKind::Other | io::ErrorKind::InvalidData
-                )
-            }),
-        _ => false,
-    }
+/// The block hash in `header`'s `field`.
+fn hash_in(header: &Value, field: &str) -> Option<BlockHash> {
+    block_hash(header[field].as_str()?)
 }
 
 /// How long the start waits for both chain ids.
@@ -1351,6 +1320,11 @@ mod tests {
 
     /// Reads one request off `stream`: its head and its Content-Length body.
     fn read_request(stream: &mut TcpStream) -> io::Result<()> {
+        read_body(stream).map(drop)
+    }
+
+    /// Reads one request off `stream` and returns its body.
+    fn read_body(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
         let mut head = Vec::new();
         let mut byte = [0u8];
         while !head.ends_with(b"\r\n\r\n") {
@@ -1367,7 +1341,8 @@ mod tests {
                     .then(|| value.trim().parse::<usize>().ok())?
             })
             .unwrap_or(0);
-        stream.read_exact(&mut vec![0; length])
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).map(|()| body)
     }
 
     /// Astra R4-M2, Fable R5 L2: the relay reuses its upstream connection,
@@ -2320,50 +2295,86 @@ mod tests {
         }
     }
 
-    /// The primary stays the authority: one that is only slow keeps the
-    /// 5 s it has without a fallback, and a fallback still on the replaced
-    /// block is never asked. Astra's case: the primary has moved to B and
-    /// answers in 2 s, the fallback still says A. A primary that never
-    /// answers within the deadline gives no hash at all, not the fallback's.
+    /// The primary decides whenever it gives a clean hash, even a slow one
+    /// within its 5 s attempt (Astra's case: the primary has moved to B and
+    /// answers in 2 s, a fallback still says A): the fallback is never asked.
     #[test]
-    fn a_slow_primary_is_never_overruled_by_a_stale_fallback() {
-        let header = |hash: &str| {
-            format!(
-                r#"{{"jsonrpc":"2.0","id":1,"result":{{"number":"0x7","hash":"0x{}"}}}}"#,
-                hash.repeat(64)
-            )
-            .leak() as &'static str
-        };
-        // The second case outlasts one 5 s attempt, so a slow primary could
-        // be overruled within the deadline.
-        for (delay, deadline, found) in [(2000, 10_000, Some(0xbb)), (60_000, 7_000, None)] {
-            let primary = serving(Duration::from_millis(delay), 200, header("b"));
-            let stale = serving(Duration::ZERO, 200, header("a"));
+    fn a_primary_that_gives_a_hash_decides_alone() {
+        for delay in [0, 2000] {
+            let primary = serving(Duration::from_millis(delay), 200, header_of("b"));
+            let stale = chain(|_, number| block_reply(number, 'a', 'a'));
             let start = Instant::now();
             let hash = canonical_hash(
                 &primary.url,
                 Some(&stale.url),
                 7,
-                start + Duration::from_millis(deadline),
+                start + Duration::from_secs(10),
             );
-            assert_eq!(hash.map(|hash| hash[0]), found, "{delay}");
+            assert_eq!(hash.map(|hash| hash[0]), Some(0xbb), "{delay}");
             assert!(
-                start.elapsed() < Duration::from_millis(delay.min(deadline) + 600),
+                start.elapsed() < Duration::from_millis(delay + 600),
                 "{:?}",
                 start.elapsed()
             );
             assert_eq!(stale.connections_from_test(), 0, "{delay}");
-            primary.connections_from_test();
+            assert_eq!(primary.connections_from_test(), 1, "{delay}");
         }
     }
 
-    /// A header for block 7 with every hash byte `byte`.
-    fn header_of(byte: &str) -> &'static str {
+    /// A header reply for `number`, its hash every byte `hash` and its
+    /// parent's every byte `parent`.
+    fn block_reply(number: u64, hash: char, parent: char) -> String {
         format!(
-            r#"{{"jsonrpc":"2.0","id":1,"result":{{"number":"0x7","hash":"0x{}"}}}}"#,
-            byte.repeat(64)
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"number":"0x{number:x}","hash":"0x{}","parentHash":"0x{}"}}}}"#,
+            hash.to_string().repeat(64),
+            parent.to_string().repeat(64)
         )
-        .leak()
+    }
+
+    const NO_BLOCK: &str = r#"{"jsonrpc":"2.0","id":1,"result":null}"#;
+
+    /// A node that answers each `eth_getBlockByNumber` with `answer(the
+    /// connection's index, the block number asked)`.
+    fn chain(answer: impl Fn(usize, u64) -> String + Send + Sync + 'static) -> Upstream {
+        let answer = Arc::new(answer);
+        Upstream::start(move |index, mut stream| {
+            let answer = Arc::clone(&answer);
+            thread::spawn(move || {
+                while let Ok(body) = read_body(&mut stream) {
+                    let asked = serde_json::from_slice::<Value>(&body)
+                        .ok()
+                        .and_then(|call| quantity(&call["params"][0]))
+                        .unwrap_or(0);
+                    reply(&mut stream, 200, &answer(index, asked));
+                }
+            });
+        })
+    }
+
+    /// A fallback that has block 8 built on its block 7 (hash `b`).
+    fn moved_on() -> Upstream {
+        chain(|_, number| match number {
+            7 => block_reply(7, 'b', '6'),
+            8 => block_reply(8, 'c', 'b'),
+            _ => NO_BLOCK.into(),
+        })
+    }
+
+    /// A fallback still at block 7 (hash `b`): it has no block 8.
+    fn at_the_tip() -> Upstream {
+        chain(|_, number| match number {
+            7 => block_reply(7, 'b', '6'),
+            _ => NO_BLOCK.into(),
+        })
+    }
+
+    /// A fallback whose block 8 is built on another block 7.
+    fn on_another_branch() -> Upstream {
+        chain(|_, number| match number {
+            7 => block_reply(7, 'b', '6'),
+            8 => block_reply(8, 'c', 'd'),
+            _ => NO_BLOCK.into(),
+        })
     }
 
     /// An upstream that writes `raw` on every connection once it has read
@@ -2376,65 +2387,20 @@ mod tests {
         })
     }
 
-    /// The primary is the authority while it answers at all: any HTTP
-    /// response without a clean hash is retried at the primary only, and
-    /// the lookup ends without a hash rather than ask a fallback that may
-    /// lag a reorg (Astra R2 H1, M1).
-    #[test]
-    fn an_answering_primary_is_never_overruled_by_the_fallback() {
-        let answers = [
-            serving(Duration::ZERO, 500, ""),
-            serving(Duration::ZERO, 429, ""),
-            serving(Duration::ZERO, 200, NOT_FOUND),
-            serving(
-                Duration::ZERO,
-                200,
-                r#"{"jsonrpc":"2.0","id":1,"result":null}"#,
-            ),
-            serving(Duration::ZERO, 200, "{"),
-            serving(
-                Duration::ZERO,
-                200,
-                r#"{"jsonrpc":"2.0","id":1,"result":{"number":"0x8","hash":"0x11"}}"#,
-            ),
-            // A body cut short: 100 bytes announced, 10 sent, then closed.
-            writing("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"jsonrpc\""),
-            // A status line that is not HTTP, and one too long to be.
-            writing("garbage\r\n\r\n"),
-            writing(format!("HTTP/1.1 200 {}\r\n\r\n", "x".repeat(101 << 10)).leak()),
-        ];
-        for (case, primary) in answers.into_iter().enumerate() {
-            let fallback = serving(Duration::ZERO, 200, header_of("b"));
-            let start = Instant::now();
-            let found = canonical_hash(
-                &primary.url,
-                Some(&fallback.url),
-                7,
-                start + Duration::from_millis(1600),
-            );
-            assert_eq!(found, None, "{case}");
-            assert!(
-                start.elapsed() < Duration::from_millis(2200),
-                "{case}: {:?}",
-                start.elapsed()
-            );
-            assert_eq!(fallback.connections_from_test(), 0, "{case}");
-            assert!(primary.connections_from_test() >= 2, "{case}");
-        }
+    /// A header for block 7 with every hash byte `byte`.
+    fn header_of(byte: &str) -> &'static str {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"number":"0x7","hash":"0x{}"}}}}"#,
+            byte.repeat(64)
+        )
+        .leak()
     }
 
-    /// The fallback decides only when the primary is down: two attempts
-    /// in a row with no HTTP response at all. The primary's tunnel usually
-    /// fails as a connection closed before a response or as silence; a TLS
-    /// handshake that fails or times out is no response too (Astra R2 H1).
-    #[test]
-    fn a_primary_with_no_response_twice_hands_the_lookup_to_the_fallback() {
-        let closed_at_once = || Upstream::start(|_, stream| drop(stream));
-        let closed_after_reading = || {
-            Upstream::start(|_, mut stream| {
-                let _ = read_request(&mut stream);
-            })
-        };
+    /// Every way a primary can fail to give a clean hash, however it
+    /// failed: an HTTP answer without one, or no answer at all.
+    fn failing_primaries() -> Vec<(&'static str, String, Option<Upstream>)> {
+        let up =
+            |case: &'static str, upstream: Upstream| (case, upstream.url.clone(), Some(upstream));
         let silent = || {
             Upstream::start(|_, mut stream| {
                 thread::spawn(move || {
@@ -2443,30 +2409,69 @@ mod tests {
                 });
             })
         };
-        let silent_tls = || {
-            Upstream::start(|_, stream| {
-                thread::spawn(move || {
-                    thread::sleep(Duration::from_secs(3));
-                    drop(stream);
-                });
-            })
-        };
-        let https = |up: &Upstream| up.url.replace("http://", "https://");
-        let cases: [(&str, Option<Upstream>, bool); 6] = [
-            ("refused", None, false),
-            ("closed at once", Some(closed_at_once()), false),
-            ("closed after reading", Some(closed_after_reading()), false),
-            ("silent", Some(silent()), false),
-            ("tls closed", Some(closed_at_once()), true),
-            ("tls silent", Some(silent_tls()), true),
-        ];
-        for (case, primary, tls) in cases {
-            let url = match (&primary, tls) {
-                (None, _) => refused(),
-                (Some(up), false) => up.url.clone(),
-                (Some(up), true) => https(up),
-            };
-            let fallback = serving(Duration::ZERO, 200, header_of("b"));
+        let silent_tls = Upstream::start(|_, stream| {
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(3));
+                drop(stream);
+            });
+        });
+        let closed_tls = Upstream::start(|_, stream| drop(stream));
+        vec![
+            up("500", serving(Duration::ZERO, 500, "")),
+            up("503", serving(Duration::ZERO, 503, "")),
+            up("429", serving(Duration::ZERO, 429, "")),
+            up("not found", serving(Duration::ZERO, 200, NOT_FOUND)),
+            up("null", serving(Duration::ZERO, 200, NO_BLOCK)),
+            up("not json", serving(Duration::ZERO, 200, "{")),
+            up(
+                "another height",
+                serving(
+                    Duration::ZERO,
+                    200,
+                    header_of("b").replace("0x7", "0x8").leak(),
+                ),
+            ),
+            // A body cut short: 100 bytes announced, 10 sent, then closed.
+            up(
+                "cut body",
+                writing("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"jsonrpc\""),
+            ),
+            // Astra R3 H1: a status line, then the head cut.
+            up("cut head", writing("HTTP/1.1 200 OK\r\n")),
+            up("not http", writing("garbage\r\n\r\n")),
+            up(
+                "status line over 100 KiB",
+                writing(format!("HTTP/1.1 200 {}\r\n\r\n", "x".repeat(101 << 10)).leak()),
+            ),
+            ("refused", refused(), None),
+            up("closed at once", Upstream::start(|_, stream| drop(stream))),
+            up(
+                "closed after reading",
+                Upstream::start(|_, mut stream| {
+                    let _ = read_request(&mut stream);
+                }),
+            ),
+            up("silent", silent()),
+            (
+                "tls closed",
+                closed_tls.url.replace("http://", "https://"),
+                Some(closed_tls),
+            ),
+            (
+                "tls silent",
+                silent_tls.url.replace("http://", "https://"),
+                Some(silent_tls),
+            ),
+        ]
+    }
+
+    /// Fable R3 M1: whatever way the primary fails, two misses in a row
+    /// hand the lookup to a fallback that has built block 8 on its block 7,
+    /// and the post goes out.
+    #[test]
+    fn a_failing_primary_hands_the_hash_to_a_fallback_that_built_on_it() {
+        for (case, url, primary) in failing_primaries() {
+            let fallback = moved_on();
             let start = Instant::now();
             let found = canonical_hash_within(
                 &url,
@@ -2481,20 +2486,64 @@ mod tests {
                 "{case}: {:?}",
                 start.elapsed()
             );
-            assert_eq!(fallback.connections_from_test(), 1, "{case}");
+            // Block 7, then block 8, each on a connection of its own.
+            assert_eq!(fallback.connections_from_test(), 2, "{case}");
             if let Some(primary) = primary {
                 assert_eq!(primary.connections_from_test(), 2, "{case}");
             }
         }
     }
 
-    /// The two attempts with no response must be in a row: one that
-    /// answered in between proves the primary alive and starts the count
-    /// again.
+    /// Astra R3 H1: a fallback that has not moved past the height, or whose
+    /// next block is on another branch, is asked but never trusted, however
+    /// the primary failed: the lookup ends without a hash and the post is
+    /// skipped.
     #[test]
-    fn the_fallback_needs_two_unanswered_attempts_in_a_row() {
+    fn a_fallback_that_has_not_built_on_the_block_is_never_trusted() {
+        // One case of each kind, to keep the test short.
+        let kept = ["503", "429", "cut head", "refused", "silent", "tls silent"];
+        for (case, url, primary) in failing_primaries() {
+            if !kept.contains(&case) {
+                primary.map(Upstream::connections_from_test);
+                continue;
+            }
+            for (fallback_case, fallback) in [
+                ("at the tip", at_the_tip()),
+                ("another branch", on_another_branch()),
+            ] {
+                let start = Instant::now();
+                let found = canonical_hash_within(
+                    &url,
+                    Some(&fallback.url),
+                    7,
+                    start + Duration::from_millis(1500),
+                    Duration::from_millis(400),
+                );
+                assert_eq!(found, None, "{case}, {fallback_case}");
+                assert!(
+                    start.elapsed() < Duration::from_millis(2100),
+                    "{case}, {fallback_case}: {:?}",
+                    start.elapsed()
+                );
+                // Asked for blocks 7 and 8 at least once.
+                assert!(
+                    fallback.connections_from_test() >= 2,
+                    "{case}, {fallback_case}"
+                );
+            }
+            if let Some(primary) = primary {
+                assert!(primary.connections_from_test() >= 2, "{case}");
+            }
+        }
+    }
+
+    /// The primary goes first again after a fallback that could not vouch,
+    /// and the fallback is asked again after every second miss: here its
+    /// block 8 arrives between the two rounds.
+    #[test]
+    fn the_fallback_is_asked_again_after_every_second_primary_miss() {
         let primary = Upstream::start(|index, mut stream| {
-            if index == 1 {
+            if index % 2 == 1 {
                 thread::spawn(move || {
                     while read_request(&mut stream).is_ok() {
                         reply(&mut stream, 503, "");
@@ -2502,7 +2551,11 @@ mod tests {
                 });
             }
         });
-        let fallback = serving(Duration::ZERO, 200, header_of("b"));
+        let fallback = chain(|index, number| match number {
+            7 => block_reply(7, 'b', '6'),
+            8 if index > 1 => block_reply(8, 'c', 'b'),
+            _ => NO_BLOCK.into(),
+        });
         let found = canonical_hash_within(
             &primary.url,
             Some(&fallback.url),
@@ -2511,8 +2564,9 @@ mod tests {
             Duration::from_millis(400),
         );
         assert_eq!(found.map(|found| found[0]), Some(0xbb));
-        assert_eq!(fallback.connections_from_test(), 1);
-        // Dropped, answered 503, dropped, dropped: then the fallback.
+        // Blocks 7 and 8 (none yet), then 7 and 8 again.
+        assert_eq!(fallback.connections_from_test(), 4);
+        // Dropped, answered 503, fallback; dropped, answered 503, fallback.
         assert_eq!(primary.connections_from_test(), 4);
     }
 

@@ -359,6 +359,8 @@ fn dry_run_prints_and_sends_nothing() {
 const BLOCK: u64 = 25368400;
 const HASH: [u8; 32] = [0x11; 32];
 const HEADER: &str = r#"{"result":{"number":"0x1831750","hash":"0x1111111111111111111111111111111111111111111111111111111111111111"}}"#;
+/// Block N + 1, built on [`HEADER`].
+const CHILD_HEADER: &str = r#"{"result":{"number":"0x1831751","hash":"0x3333333333333333333333333333333333333333333333333333333333333333","parentHash":"0x1111111111111111111111111111111111111111111111111111111111111111"}}"#;
 const REORG_HEADER: &str = r#"{"result":{"number":"0x1831750","hash":"0x2222222222222222222222222222222222222222222222222222222222222222"}}"#;
 
 fn proof() -> Vec<u8> {
@@ -1227,10 +1229,10 @@ fn a_retried_proved_post_rechecks_the_canonical_hash() {
     );
 }
 
-/// Astra R1075 High: the primary stays the authority before posting. It
+/// Astra R1075 High: a hash from the primary decides before posting. It
 /// has moved to another block and answers the final check in 2 s; a
-/// fallback still on the proved block would confirm it at once, but is
-/// never asked, and the proof is not posted.
+/// fallback still on the proved block is never asked, and the proof is not
+/// posted.
 #[test]
 fn a_stale_fallback_never_confirms_a_post_while_the_primary_is_slow() {
     let dir = tempfile::tempdir().unwrap();
@@ -1290,6 +1292,47 @@ fn a_failed_canonical_lookup_is_retried_before_dropping_a_proof() {
     assert!(report.is_some());
     assert!(String::from_utf8(out).unwrap().contains("/proofs/proved"));
     assert_eq!(rpc.requests().len(), 2);
+}
+
+/// Fable R3 M1: a primary that answers HTTP errors or is rate limited no
+/// longer stops the post. Two misses hand the check to the fallback, which
+/// confirms the proved block because its next block is built on it.
+#[test]
+fn a_fallback_that_built_on_the_block_confirms_a_post_while_the_primary_errs() {
+    for status in [503, 429] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tools = fake_tools(dir.path(), BLOCK, "mainnet", 0);
+        let mut job = job(dir.path());
+        job.head_hash = Some(HASH);
+        let rpc = from_rpc(
+            dir.path(),
+            &mut tools,
+            &mut job,
+            vec![(status, ""), (status, "")],
+        );
+        let fallback = Mock::start(vec![(200, HEADER), (200, CHILD_HEADER)]);
+        if let Witness::Rpc { fallback: f, .. } = &mut job.witness {
+            *f = Some(fallback.url.clone());
+        }
+        let mut out = Vec::new();
+        let report = run_block(&job, &tools, &mut DryRun::new(&mut out), &mut Vec::new()).unwrap();
+        assert!(report.is_some(), "{status}");
+        assert!(
+            String::from_utf8(out).unwrap().contains("/proofs/proved"),
+            "{status}"
+        );
+        assert_eq!(rpc.requests().len(), 2, "{status}");
+        let asked: Vec<_> = fallback
+            .requests()
+            .into_iter()
+            .map(|request| request.body["params"][0].clone())
+            .collect();
+        assert_eq!(
+            asked,
+            [format!("0x{BLOCK:x}"), format!("0x{:x}", BLOCK + 1)],
+            "{status}"
+        );
+    }
 }
 
 /// Invariant 4: a proof whose public output names another block, or whose
