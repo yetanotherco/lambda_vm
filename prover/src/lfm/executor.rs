@@ -14,14 +14,14 @@ use super::exec_schedule::{self, LevelSchedule};
 use super::instr::{Addr, ArenaId, BaseOp, ExtOp, Instr};
 use super::word::{LfmWord, base_word, ext_word};
 
-/// PoC STUB, timing only (`LAMBDA_VM_POC_CLOSEDR=1`, closed-ranges experiment): UNSOUND
+/// PoC STUB, timing only (`POC_STUB_CLOSED_RANGE=1`, closed-ranges experiment): UNSOUND
 /// on purpose. Each range opens under a challenge drawn from its own roots, so the levels
 /// above execute over openings that do not match the block transcript; under the stub a
 /// failed assertion (`x / 0`) and a non-boolean bit are counted and the execution goes on,
 /// so the leaf, join and wrap still run their full work. Off unless the variable is `1`.
 pub fn poc_closedr_stub() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LAMBDA_VM_POC_CLOSEDR").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("POC_STUB_CLOSED_RANGE").as_deref() == Ok("1"))
 }
 
 /// Assertions the stub let through ([`poc_closedr_stub`]).

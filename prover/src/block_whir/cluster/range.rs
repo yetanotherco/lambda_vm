@@ -685,7 +685,7 @@ pub(in crate::block_whir) struct Built<'a> {
     pub laid: Laid,
     pub groups: Vec<CommitAssignment<'a>>,
     pub committed: Owned<'a>,
-    /// PoC STUB (`LAMBDA_VM_POC_CLOSEDR=1`): a non-terminal range's global
+    /// PoC STUB (`POC_STUB_CLOSED_RANGE=1`): a non-terminal range's global
     /// groups (BITWISE, KECCAK_RC, SHA256_K, REGISTER, HALT; DECODE dropped,
     /// its fixed columns are the coordinator's prepared stack), kept after
     /// their counts are read so the range commits and opens its own copies.
