@@ -11,7 +11,7 @@ use crate::vm::flat_memory::{FlatLayout, FlatMemory};
 use crate::vm::history::NO_ACCESS;
 use crate::vm::instruction::execution::{
     BN254_SYSCALL_NUMBER, DMA_MEMCPY_SYSCALL_NUMBER, DMA_MEMSET_SYSCALL_NUMBER,
-    ECREC_SYSCALL_NUMBER, JUMPDEST_SYSCALL_NUMBER, KECCAK256_SYSCALL_NUMBER,
+    ECREC_SYSCALL_NUMBER, JUMPDEST_SYSCALL_NUMBER, KECCAK256_SYSCALL_NUMBER, SHA256_SYSCALL_NUMBER,
 };
 use crate::vm::logs::Log;
 use crate::vm::memory::{GuestMemory, Memory, MemoryError};
@@ -1962,6 +1962,190 @@ fn the_lean_stream_turns_on_over_the_word_history_before_the_first_cycle() {
     let mut engine = Engine::new(EngineKind::Reference, &elf, vec![]).unwrap();
     assert!(engine.enable_lean_stream().is_err());
     assert!(engine.resume_word_lean(4).is_err());
+}
+
+// --- the checkpoint pass ------------------------------------------------------------
+
+/// A program for the checkpoint pass: `rounds` rounds of a loop over every
+/// load and store width, aligned, across a word, across a 4 KiB chunk and
+/// across a 64 KiB page, with reads of the private input and a JALR; then a
+/// commit, a copy, Keccak-256, SHA-256 and ECREC call, and the halt.
+fn pass_program(rounds: u64) -> Elf {
+    let mut regs: Vec<u64> = (1..32).collect();
+    regs[4] = crate::vm::memory::PRIVATE_INPUT_START_INDEX; // x5
+    regs[5] = 0x2000; // x6: a buffer, 24 bytes on a round
+    regs[6] = 0x3000; // x7: a chunk's edge
+    regs[7] = 0; // x8: the round
+    regs[8] = rounds; // x9
+    regs[25] = 0x1_0000; // x26: a page's edge
+    let mut body = vec![
+        i(0x03, 0, 5, 3, 10),      // ld x10, 0(x5): the input's length and first bytes
+        i(0x03, 4, 5, 2, 11),      // lw x11, 4(x5)
+        i(0x03, 9, 5, 4, 12),      // lbu x12, 9(x5)
+        s(0, 10, 6, 0),            // sb x10, 0(x6)
+        s(2, 11, 6, 1),            // sh x11, 2(x6)
+        s(4, 12, 6, 2),            // sw x12, 4(x6)
+        s(8, 10, 6, 3),            // sd x10, 8(x6)
+        s(13, 11, 6, 3),           // sd x11, 13(x6): across a word
+        i(0x03, 7, 6, 1, 13),      // lh x13, 7(x6): across a word
+        i(0x03, 6, 6, 2, 14),      // lw x14, 6(x6): across a word
+        i(0x03, 1, 6, 0, 15),      // lb x15, 1(x6)
+        i(0x03, 3, 6, 5, 16),      // lhu x16, 3(x6)
+        i(0x03, 12, 6, 6, 18),     // lwu x18, 12(x6)
+        i(0x03, 9, 6, 3, 19),      // ld x19, 9(x6): across a word
+        s(-2, 13, 7, 2),           // sw x13, -2(x7): across a chunk
+        i(0x03, -2, 7, 2, 20),     // lw x20, -2(x7)
+        s(-4, 19, 7, 3),           // sd x19, -4(x7): across a chunk
+        i(0x03, -4, 7, 3, 21),     // ld x21, -4(x7)
+        s(-1, 14, 26, 1),          // sh x14, -1(x26): across a page
+        i(0x03, -1, 26, 5, 27),    // lhu x27, -1(x26)
+        0x0000_0b17,               // auipc x22, 0
+        i(0x67, 12, 22, 0, 23),    // jalr x23, 12(x22): over the next word
+        i(0x13, 1, 24, 0, 24),     // addi x24, x24, 1 (jumped over)
+        r(0x33, 0, 21, 10, 0, 25), // add x25, x10, x21
+        i(0x13, 24, 6, 0, 6),      // addi x6, x6, 24
+        i(0x13, 1, 8, 0, 8),       // addi x8, x8, 1
+    ];
+    body.push(b(-4 * body.len() as i32, 9, 8, 4)); // blt x8, x9: the next round
+    let calls: [(u64, [u64; 4]); 5] = [
+        (64, [1, 0x2000, 24, 0]),
+        (DMA_MEMCPY_SYSCALL_NUMBER, [0x7005, 0x2001, 77, 0]),
+        (KECCAK256_SYSCALL_NUMBER, [0x2003, 150, 0x4000, 0]),
+        (SHA256_SYSCALL_NUMBER, [0x9400, 0x2000, 0, 0]),
+        (ECREC_SYSCALL_NUMBER, [0x9000, 0x9100, 0x9200, 1]),
+    ];
+    for (number, operands) in calls {
+        let k = regs.len() as u64;
+        for (j, rd) in [10u32, 11, 12, 13].into_iter().enumerate() {
+            body.push(ld_data(rd, k + j as u64));
+        }
+        body.push(ld_data(17, k + 4));
+        body.push(0x73);
+        regs.extend_from_slice(&operands);
+        regs.push(number);
+    }
+    program(0x1000, &regs, &[0x41; 64], &body)
+}
+
+/// The private input [`pass_program`] reads.
+fn pass_input() -> Vec<u8> {
+    (0..64u8).map(|b| b ^ 0x5a).collect()
+}
+
+/// A run under the word history and the lean stream; on Linux x86-64 with
+/// `translated`, the checkpoint pass translated.
+fn lean_run(elf: &Elf, input: &[u8], translated: bool) -> FastExecutor {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let mut vm = if translated {
+        FastExecutor::with_translated_stamps(elf, input.to_vec()).unwrap()
+    } else {
+        FastExecutor::new(elf, input.to_vec()).unwrap()
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let mut vm = {
+        assert!(!translated, "no translation off Linux x86-64");
+        FastExecutor::new(elf, input.to_vec()).unwrap()
+    };
+    vm.enable_word_history().unwrap();
+    vm.enable_lean_stream().unwrap();
+    vm
+}
+
+/// The checkpoint pass for `pass` windows of `window` cycles, then the lean
+/// stream, against the lean stream from cycle 0: the same cycles and state
+/// (pc, registers, register cells, memory, every stamped page) after every
+/// pass window, the same records in every later window, and the same end
+/// (register cells, memory, the stamped pages in the order they were first
+/// stamped). The windows run, or what differed.
+fn same_after_the_pass(
+    elf: &Elf,
+    input: &[u8],
+    window: usize,
+    pass: usize,
+    translated: bool,
+) -> Result<usize, String> {
+    let mut control = lean_run(elf, input, false);
+    let mut run = lean_run(elf, input, translated);
+    let mut windows = 0;
+    while windows < pass {
+        let want = control.resume_word_lean(window).map_err(|e| error(&e))?;
+        let got = run.advance_stamps(window).map_err(|e| error(&e))?;
+        let want = want.map_or(0, |(n, _)| n);
+        if got != want {
+            return Err(format!(
+                "pass window {windows}: {got} cycles, the lean stream {want}"
+            ));
+        }
+        if !control
+            .checkpoint()
+            .unwrap()
+            .same(&run.checkpoint().unwrap())
+        {
+            return Err(format!("the state after pass window {windows}"));
+        }
+        windows += 1;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if translated && pass > 0 && run.translated_code_bytes() == 0 {
+        return Err("the pass ran on the interpreter: no image".into());
+    }
+    loop {
+        let want = control.resume_word_lean(window).map_err(|e| error(&e))?;
+        let got = run.resume_word_lean(window).map_err(|e| error(&e))?;
+        if want != got {
+            return Err(format!("lean window {windows} after the pass"));
+        }
+        if want.is_none() {
+            break;
+        }
+        windows += 1;
+    }
+    let (want, got) = (
+        control.take_word_history_final().unwrap(),
+        run.take_word_history_final().unwrap(),
+    );
+    if want.registers != got.registers {
+        return Err("the final register cells".into());
+    }
+    if !want.memory.same_bytes(&got.memory) {
+        return Err("the final memory".into());
+    }
+    if want.shadow.pages() != got.shadow.pages() {
+        return Err("the final stamped pages or their order".into());
+    }
+    Ok(windows)
+}
+
+/// ★ The checkpoint pass leaves the state the lean stream leaves: on the
+/// interpreter and (Linux x86-64) translated, for no window, one, half and
+/// all but the last, at windows of 7, 64 and 1024 cycles (cuts inside
+/// translated blocks), on a program with every access width, accesses
+/// across a word, a chunk and a page, private-input reads, a JALR and the
+/// commit, copy, Keccak-256, SHA-256 and ECREC calls.
+#[test]
+fn the_checkpoint_pass_leaves_the_lean_streams_state() {
+    let elf = pass_program(40);
+    let input = pass_input();
+    let engines: &[bool] = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        &[false, true]
+    } else {
+        &[false]
+    };
+    for window in [7, 64, 1024] {
+        let total = same_after_the_pass(&elf, &input, window, 0, false).unwrap();
+        assert!(total >= 2, "window {window}: {total} windows");
+        let mut passes = vec![1, total / 2, total - 1];
+        passes.dedup();
+        for pass in passes {
+            for &translated in engines {
+                let windows = same_after_the_pass(&elf, &input, window, pass, translated)
+                    .unwrap_or_else(|e| {
+                        panic!("window {window}, pass {pass}, translated {translated}: {e}")
+                    });
+                assert_eq!(windows, total);
+            }
+        }
+    }
 }
 
 // --- trap words and the way out of a run ----------------------------------------
