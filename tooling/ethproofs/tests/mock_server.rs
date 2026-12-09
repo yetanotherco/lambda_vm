@@ -528,7 +528,8 @@ fn a_cached_witness_is_never_submitted() {
     let follower = start(dir.path(), tools, [sink(), sink(), live]);
     let job = follower_job(dir.path(), BLOCK, false);
     assert!(follower.enqueue(job, Timeline::new(BLOCK, None, SystemTime::now())));
-    follower.shutdown().unwrap();
+    let error = follower.shutdown().unwrap_err();
+    assert!(error.contains("a cached witness is never submitted"), "{error}");
     assert!(proof_of(dir.path(), BLOCK).exists());
     assert!(posts.of("/proofs/proved").is_empty());
 }

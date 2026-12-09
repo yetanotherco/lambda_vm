@@ -1340,8 +1340,52 @@ fn announce_later(
     Some(receipt)
 }
 
+/// Every this many failed blocks in a row, one `ETHPROOFS ALERT` line.
+const ALERT_EVERY: u32 = 5;
+
+/// Failed blocks since the last published one. A failure that repeats (an
+/// expired RPC key, a gone worker) gets a loud line; the client keeps going.
+#[derive(Default)]
+struct Health {
+    failed_in_a_row: u32,
+    last: Option<String>,
+}
+
+impl Health {
+    /// Counts a failed block; returns the alert line when one is due.
+    fn failed(&mut self, n: u64, error: &str) -> Option<String> {
+        self.failed_in_a_row += 1;
+        let last = format!("block {n}: {error}");
+        let alert = self.failed_in_a_row.is_multiple_of(ALERT_EVERY).then(|| {
+            format!(
+                "ETHPROOFS ALERT {} blocks failed in a row; last {last}",
+                self.failed_in_a_row
+            )
+        });
+        self.last = Some(last);
+        alert
+    }
+
+    fn published(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Logs a failed block, and the alert when one is due.
+fn failed(health: &Mutex<Health>, n: u64, error: &str) {
+    eprintln!("Block {n} failed: {error}");
+    let alert = health
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .failed(n, error);
+    if let Some(alert) = alert {
+        eprintln!("{alert}");
+    }
+}
+
 pub struct Follower {
     heads: Arc<Mailbox<(BlockJob, Timeline)>>,
+    health: Arc<Mutex<Health>>,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -1363,7 +1407,9 @@ impl Follower {
         }
     }
 
-    /// Close admission and wait for the stages to drain and release the prover.
+    /// Close admission and wait for the stages to drain and release the
+    /// prover. An error when a stage panicked, or when the last block that
+    /// ended failed.
     pub fn shutdown(mut self) -> Result<(), String> {
         self.heads.close();
         let mut result = Ok(());
@@ -1372,7 +1418,11 @@ impl Follower {
                 result = Err("a follower worker panicked".into());
             }
         }
-        result
+        let health = self.health.lock().unwrap_or_else(PoisonError::into_inner);
+        match &health.last {
+            Some(last) => result.and(Err(format!("failed {last}"))),
+            None => result,
+        }
     }
 }
 
@@ -1395,6 +1445,7 @@ pub fn start_follower(
     mut proved_sink: Box<dyn Sink + Send>,
 ) -> Follower {
     let heads = Mailbox::<(BlockJob, Timeline)>::new(HEAD_SLOTS);
+    let health = Arc::new(Mutex::new(Health::default()));
     let ready = Mailbox::<Ready>::new(INPUT_SLOTS);
     let finished = Mailbox::<Published>::new(PUBLISH_SLOTS);
     let fetch_tools = tools.clone();
@@ -1403,7 +1454,7 @@ pub fn start_follower(
     let (queued, queued_announcer) = start_announcer(Stage::Queued, queued_sink);
     let (proving, proving_announcer) = start_announcer(Stage::Proving, proving_sink);
     let fetcher = {
-        let (jobs, inputs) = (Arc::clone(&heads), Arc::clone(&ready));
+        let (jobs, inputs, health) = (Arc::clone(&heads), Arc::clone(&ready), Arc::clone(&health));
         thread::spawn(move || {
             let _close = (
                 CloseOnExit(&jobs),
@@ -1456,13 +1507,17 @@ pub fn start_follower(
                         ),
                         Ok(None) => {}
                     },
-                    Err(error) => eprintln!("Block {n} failed: {error}"),
+                    Err(error) => failed(&health, n, &error),
                 }
             }
         })
     };
     let prover = {
-        let (inputs, proofs) = (Arc::clone(&ready), Arc::clone(&finished));
+        let (inputs, proofs, health) = (
+            Arc::clone(&ready),
+            Arc::clone(&finished),
+            Arc::clone(&health),
+        );
         thread::spawn(move || {
             let _close = (
                 CloseOnExit(&inputs),
@@ -1500,7 +1555,7 @@ pub fn start_follower(
                 let proof = match proof {
                     Ok(proof) => proof,
                     Err(error) => {
-                        eprintln!("Block {n} failed: {error}");
+                        failed(&health, n, &error);
                         continue;
                     }
                 };
@@ -1525,6 +1580,7 @@ pub fn start_follower(
         })
     };
     let publisher = {
+        let health = Arc::clone(&health);
         thread::spawn(move || {
             let _close = CloseOnExit(&finished);
             while let Some(Published { job, proven }) = finished.take() {
@@ -1539,8 +1595,12 @@ pub fn start_follower(
                     proved_sink.as_mut(),
                     &mut std::io::stderr(),
                 ) {
+                    Ok(Finished::Report(_)) => health
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .published(),
                     Ok(_) => {}
-                    Err(error) => eprintln!("Block {n} failed: {error}"),
+                    Err(error) => failed(&health, n, &error),
                 }
             }
         })
@@ -1548,6 +1608,7 @@ pub fn start_follower(
 
     Follower {
         heads,
+        health,
         workers: vec![
             queued_announcer,
             fetcher,
@@ -1852,6 +1913,25 @@ sleep 5"#,
         assert!(retention.lock().unwrap().failed.is_empty());
         let log = fs::read_to_string(run.path().join("blocks.log")).unwrap();
         assert_eq!(log, "summary 0\nsummary 1\n");
+    }
+
+    /// Fable R2 M2: one alert line every five failed blocks in a row, with
+    /// the last error; a published block starts the count again.
+    #[test]
+    fn repeated_failures_raise_one_alert_every_five() {
+        let mut health = Health::default();
+        let alerts: Vec<_> = (1..=10).map(|n| health.failed(n, "no witness")).collect();
+        assert!(alerts[..4].iter().all(Option::is_none));
+        assert_eq!(
+            alerts[4].as_deref(),
+            Some("ETHPROOFS ALERT 5 blocks failed in a row; last block 5: no witness")
+        );
+        assert!(alerts[5..9].iter().all(Option::is_none));
+        assert!(alerts[9].as_deref().unwrap().starts_with("ETHPROOFS ALERT 10 "));
+        health.published();
+        assert!(health.last.is_none());
+        assert!((11..=14).all(|n| health.failed(n, "again").is_none()));
+        assert!(health.failed(15, "again").is_some());
     }
 
     /// Invariant 6: a child process inherits none of the client's secrets.
