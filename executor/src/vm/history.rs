@@ -1011,14 +1011,12 @@ fn ecall_registers(
             });
         }
     };
-    let keep = |cells: &mut RegisterCells,
-                before: &mut Option<&mut Vec<RegAccess>>,
-                reg: u8,
-                at: u64| {
-        note(before, cells, reg);
-        let value = cells.value(reg);
-        cells.write(reg, value, at);
-    };
+    let keep =
+        |cells: &mut RegisterCells, before: &mut Option<&mut Vec<RegAccess>>, reg: u8, at: u64| {
+            note(before, cells, reg);
+            let value = cells.value(reg);
+            cells.write(reg, value, at);
+        };
     if let Some(kind) = crate::arith::ArithmeticCall::from_syscall(number) {
         for &(reg, offset) in kind.register_reads() {
             keep(cells, &mut before, reg, ts + offset);
