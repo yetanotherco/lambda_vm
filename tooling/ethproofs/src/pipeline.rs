@@ -7,7 +7,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,6 +26,7 @@ use crate::rpc;
 const WITNESS_TOOL_TIMEOUT: Duration = Duration::from_secs(180);
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(120);
 const RETAINED_BLOCKS: usize = 50;
+const STAGE_CAPACITY: usize = 1;
 // Mainnet's canonical hash from KNOWN_CHAINS in executor/src/ethrex_output.rs.
 const MAINNET_CONFIG_HASH: &str =
     "0xde8054a5fce1e2450db9591cf7e54c07a77200849e014bc211d67def16f26586";
@@ -761,8 +762,8 @@ type PendingAnnouncement = Receiver<Option<PostOutcome>>;
 fn start_announcer(
     stage: Stage,
     mut sink: Box<dyn Sink + Send>,
-) -> (Sender<Announcement>, JoinHandle<()>) {
-    let (send, receive) = mpsc::channel::<Announcement>();
+) -> (SyncSender<Announcement>, JoinHandle<()>) {
+    let (send, receive) = mpsc::sync_channel::<Announcement>(STAGE_CAPACITY);
     let worker = thread::spawn(move || {
         for (block, reply) in receive {
             let n = block.block_number;
@@ -788,22 +789,18 @@ fn start_announcer(
 }
 
 pub struct Follower {
-    heads: Sender<(BlockJob, PendingAnnouncement, Timeline)>,
-    queued: Sender<Announcement>,
+    heads: SyncSender<(BlockJob, Timeline)>,
     workers: [JoinHandle<()>; 5],
 }
 
 impl Follower {
     pub fn enqueue(&self, job: BlockJob, timeline: Timeline) -> bool {
-        let (reply, queued) = mpsc::channel();
-        self.queued.send((job.block_ref(), reply)).is_ok()
-            && self.heads.send((job, queued, timeline)).is_ok()
+        self.heads.send((job, timeline)).is_ok()
     }
 
     /// Close admission and wait for the stages to drain and release the prover.
     pub fn shutdown(self) -> Result<(), String> {
         drop(self.heads);
-        drop(self.queued);
         let mut result = Ok(());
         for worker in self.workers {
             if worker.join().is_err() {
@@ -823,9 +820,11 @@ pub fn start_follower(
     proving_sink: Box<dyn Sink + Send>,
     mut proved_sink: Box<dyn Sink + Send>,
 ) -> Follower {
-    let (heads, jobs) = mpsc::channel::<(BlockJob, PendingAnnouncement, Timeline)>();
-    let (ready, inputs) = mpsc::channel::<(BlockJob, Prepared, PendingAnnouncement, Timeline)>();
-    let (finished, proofs) = mpsc::channel::<(BlockJob, Proven, PendingAnnouncement)>();
+    let (heads, jobs) = mpsc::sync_channel::<(BlockJob, Timeline)>(STAGE_CAPACITY);
+    let (ready, inputs) =
+        mpsc::sync_channel::<(BlockJob, Prepared, PendingAnnouncement, Timeline)>(STAGE_CAPACITY);
+    let (finished, proofs) =
+        mpsc::sync_channel::<(BlockJob, Proven, PendingAnnouncement)>(STAGE_CAPACITY);
     let fetch_tools = tools.clone();
     let prove_tools = tools.clone();
 
@@ -835,14 +834,18 @@ pub fn start_follower(
         let retention = Arc::new(Mutex::new(Retention::default()));
         let mut sequence = 0;
         while let Ok(mut newest) = jobs.recv() {
-            for next in jobs.try_iter() {
+            for next in jobs.try_iter().take(STAGE_CAPACITY) {
                 eprintln!(
                     "Block {} skipped: newer head {} is queued",
                     newest.0.block_number, next.0.block_number
                 );
                 newest = next;
             }
-            let (job, queued, mut timeline) = newest;
+            let (job, mut timeline) = newest;
+            let (reply, receipt) = mpsc::channel();
+            if queued.send((job.block_ref(), reply)).is_err() {
+                break;
+            }
             sequence += 1;
             timeline.artifacts = Some(BlockArtifacts {
                 sequence,
@@ -851,7 +854,7 @@ pub fn start_follower(
             });
             match prepare(&job, &fetch_tools, &mut timeline) {
                 Ok(prepared) => {
-                    if ready.send((job, prepared, queued, timeline)).is_err() {
+                    if ready.send((job, prepared, receipt, timeline)).is_err() {
                         break;
                     }
                 }
@@ -862,7 +865,7 @@ pub fn start_follower(
     let prover = thread::spawn(move || {
         while let Ok(first) = inputs.recv() {
             let mut waiting = vec![first];
-            waiting.extend(inputs.try_iter());
+            waiting.extend(inputs.try_iter().take(STAGE_CAPACITY));
             while let Some((job, prepared, queued, mut timeline)) = waiting.pop() {
                 let n = job.block_number;
                 // Preparation can overlap queued, but a queued 409 must stop proving.
@@ -925,7 +928,6 @@ pub fn start_follower(
 
     Follower {
         heads,
-        queued,
         workers: [
             queued_announcer,
             fetcher,

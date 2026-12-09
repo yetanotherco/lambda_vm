@@ -2,9 +2,21 @@
 //! API base URL with a bearer key.
 
 use std::io::Write;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
+
+const REQUEST_BUDGET: Duration = Duration::from_secs(60);
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(20);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(10);
+
+fn agent(connect_timeout: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(connect_timeout)
+        .build()
+}
 
 /// What a post came to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,13 +123,8 @@ impl Http {
         if !url_may_carry_key(base_url) {
             return Err("use an HTTPS API base URL (HTTP is allowed on localhost) without credentials, a query or a fragment".into());
         }
-        let agent = ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout_connect(Duration::from_secs(10))
-            .timeout(Duration::from_secs(120))
-            .build();
         Ok(Self {
-            agent,
+            agent: agent(CONNECT_TIMEOUT),
             base_url: base_url.trim_end_matches('/').to_owned(),
             api_key,
             attempts: 3,
@@ -154,13 +161,26 @@ impl Sink for Http {
     fn post(&mut self, path: &str, body: &Value) -> Result<PostOutcome, String> {
         let url = format!("{}{path}", self.base_url);
         let text = body.to_string();
+        let deadline = Instant::now() + REQUEST_BUDGET;
         let mut wait = self.backoff;
         let mut last = String::new();
         for attempt in 1..=self.attempts {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!("POST {path}: retry deadline reached ({last})"));
+            }
+            // ureq's connect timeout takes priority over its request timeout.
+            let short_attempt;
+            let agent = if remaining < CONNECT_TIMEOUT {
+                short_attempt = agent(remaining);
+                &short_attempt
+            } else {
+                &self.agent
+            };
             let mut delay = wait;
-            let response = self
-                .agent
+            let response = agent
                 .post(&url)
+                .timeout(remaining.min(ATTEMPT_TIMEOUT))
                 .set("Authorization", &format!("Bearer {}", self.api_key))
                 .set("Content-Type", "application/json")
                 .send_string(&text);
@@ -191,8 +211,12 @@ impl Sink for Http {
                 }
             }
             if attempt < self.attempts {
+                let delay = delay.min(MAX_RETRY_WAIT);
+                if delay >= deadline.saturating_duration_since(Instant::now()) {
+                    return Err(format!("POST {path}: retry deadline reached ({last})"));
+                }
                 std::thread::sleep(delay);
-                wait *= 2;
+                wait = wait.saturating_mul(2);
             }
         }
         Err(format!(
