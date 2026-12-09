@@ -403,7 +403,11 @@ fn run_command(
             .and_then(|()| file.read_to_end(&mut bytes))
             .map_err(|e| format!("cannot read {program} output: {e}"))?;
         let text = String::from_utf8_lossy(&bytes);
-        Ok(redact.iter().fold(text.into_owned(), |text, url| {
+        // Longest first: a URL that starts another would otherwise leave
+        // the longer one's tail, where a key lives.
+        let mut urls: Vec<_> = redact.iter().filter(|url| !url.is_empty()).collect();
+        urls.sort_by_key(|url| std::cmp::Reverse(url.len()));
+        Ok(urls.into_iter().fold(text.into_owned(), |text, url| {
             text.replace(url, "[redacted RPC URL]")
         }))
     };
@@ -2021,6 +2025,36 @@ sleep 5"#,
         assert!(refused.is_err());
         assert_eq!(never, None);
         assert_eq!(sink.sent.len(), 2);
+    }
+
+    /// Invariant 6: a tool's output names neither RPC URL, also when one
+    /// URL starts the other, whichever order they are given in.
+    #[test]
+    fn overlapping_urls_are_redacted_longest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = script(
+            dir.path(),
+            "echo",
+            "echo 'up https://node.example/KEY0123 and https://node.example.' >&2",
+        );
+        let log = dir.path().join("tool.log");
+        for urls in [
+            ["https://node.example", "https://node.example/KEY0123"],
+            ["https://node.example/KEY0123", "https://node.example"],
+        ] {
+            run_command(
+                &mut Command::new(&tool),
+                &log,
+                Duration::from_secs(10),
+                &urls,
+            )
+            .map_err(|e| e.message)
+            .unwrap();
+            let text = fs::read_to_string(&log).unwrap();
+            assert!(!text.contains("KEY0123"), "{text}");
+            assert!(!text.contains("node.example"), "{text}");
+            assert_eq!(text.matches("[redacted RPC URL]").count(), 2, "{text}");
+        }
     }
 
     /// Invariant 6: a child process inherits none of the client's secrets.
