@@ -425,11 +425,30 @@ fn job(dir: &Path) -> BlockJob {
     }
 }
 
+/// Fetches `job`'s witness through a fake replay and an RPC mock that
+/// answers `lookups` canonical-hash reads with the block's header: a
+/// submitted proof needs the chain.
+fn from_rpc(dir: &Path, tools: &mut Tools, job: &mut BlockJob, lookups: usize) -> Mock {
+    tools.replay = Some(script(
+        dir,
+        "replay",
+        &format!("printf '{{}}' > \"$7/cache_mainnet_{BLOCK}.json\""),
+    ));
+    let rpc = Mock::start(vec![(200, HEADER); lookups]);
+    job.witness = Witness::Rpc {
+        url: rpc.url.clone(),
+        network: "mainnet".into(),
+    };
+    rpc
+}
+
 #[test]
 fn a_block_posts_queued_proving_proved_in_order() {
     let dir = tempfile::tempdir().unwrap();
-    let tools = fake_tools(dir.path(), BLOCK, "mainnet", 0);
-    let job = job(dir.path());
+    let mut tools = fake_tools(dir.path(), BLOCK, "mainnet", 0);
+    let mut job = job(dir.path());
+    // The selected head, then the proved send's check.
+    let rpc = from_rpc(dir.path(), &mut tools, &mut job, 2);
     let mock = Mock::start(vec![
         (200, r#"{"proof_id": 5}"#),
         (200, r#"{"proof_id": 5}"#),
@@ -475,6 +494,38 @@ fn a_block_posts_queued_proving_proved_in_order() {
     let kept: Value =
         serde_json::from_slice(&std::fs::read(&report.proved_body_path).unwrap()).unwrap();
     assert_eq!(&kept, proved);
+    assert_eq!(rpc.requests().len(), 2);
+}
+
+/// Astra R3-3: the library refuses to submit a proof of a cached witness,
+/// as the command line does; a dry run still proves it.
+#[test]
+fn a_cached_witness_is_never_submitted() {
+    let dir = tempfile::tempdir().unwrap();
+    let tools = fake_tools(dir.path(), BLOCK, "mainnet", 0);
+    let job = job(dir.path());
+    let mock = Mock::start(vec![]);
+    let error = run_block(&job, &tools, &mut http(&mock.url), &mut Vec::new()).unwrap_err();
+    assert!(error.contains("a cached witness is never submitted"), "{error}");
+    assert!(mock.requests().is_empty());
+    assert!(!job.work_dir.exists());
+
+    // The follower's publisher refuses it too.
+    let (tools, release) = follower_tools(dir.path());
+    std::fs::write(release, "").unwrap();
+    let posts = Posts::default();
+    let open = Arc::new(AtomicBool::new(true));
+    let live = Gated {
+        dry_run: false,
+        ..gated(&posts, &open, PostOutcome::DryRun)
+    };
+    let sink = || gated(&posts, &open, PostOutcome::DryRun);
+    let follower = start(dir.path(), tools, [sink(), sink(), live]);
+    let job = follower_job(dir.path(), BLOCK, false);
+    assert!(follower.enqueue(job, Timeline::new(BLOCK, None, SystemTime::now())));
+    follower.shutdown().unwrap();
+    assert!(proof_of(dir.path(), BLOCK).exists());
+    assert!(posts.of("/proofs/proved").is_empty());
 }
 
 #[test]
@@ -484,7 +535,7 @@ fn an_already_proved_block_is_skipped() {
         (vec![(200, "{}"), (409, "")], "/api/v0/proofs/proving"),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let tools = fake_tools(dir.path(), BLOCK, "mainnet", 0);
+        let mut tools = fake_tools(dir.path(), BLOCK, "mainnet", 0);
         let mut job = job(dir.path());
         if last_path == "/api/v0/proofs/queued" {
             // There is no replay binary. Reaching the fetch stage would fail.
@@ -493,6 +544,9 @@ fn an_already_proved_block_is_skipped() {
                 url: "http://127.0.0.1:1".into(),
                 network: "mainnet".into(),
             };
+        } else {
+            job.head_hash = Some(HASH);
+            from_rpc(dir.path(), &mut tools, &mut job, 0);
         }
         let mock = Mock::start(replies);
         let mut client = http(&mock.url);
@@ -600,9 +654,14 @@ struct Gated {
     posts: Posts,
     open: Arc<AtomicBool>,
     outcome: PostOutcome,
+    dry_run: bool,
 }
 
 impl Sink for Gated {
+    fn dry_run(&self) -> bool {
+        self.dry_run
+    }
+
     fn post(&mut self, path: &str, body: &Value) -> Result<PostOutcome, String> {
         let block = body["block_number"].as_u64().unwrap();
         self.posts.0.lock().unwrap().push((path.to_owned(), block));
@@ -712,6 +771,7 @@ fn gated(posts: &Posts, open: &Arc<AtomicBool>, outcome: PostOutcome) -> Gated {
         posts: posts.clone(),
         open: Arc::clone(open),
         outcome,
+        dry_run: true,
     }
 }
 
@@ -944,6 +1004,10 @@ struct Retrying {
 }
 
 impl Sink for Retrying {
+    fn dry_run(&self) -> bool {
+        true
+    }
+
     fn post(&mut self, path: &str, body: &Value) -> Result<PostOutcome, String> {
         self.post_checked(path, body, &mut || Ok(()))
     }
@@ -1102,8 +1166,9 @@ fn a_proof_for_another_hash_or_profile_is_not_published() {
 #[test]
 fn a_proof_is_posted_before_verification_and_retained_on_failure() {
     let dir = tempfile::tempdir().unwrap();
-    let tools = fake_tools(dir.path(), BLOCK, "mainnet", 1);
-    let job = job(dir.path());
+    let mut tools = fake_tools(dir.path(), BLOCK, "mainnet", 1);
+    let mut job = job(dir.path());
+    let _rpc = from_rpc(dir.path(), &mut tools, &mut job, 2);
     let verify_log = job.work_dir.join(format!("verify_{BLOCK}.log"));
     let mock = Mock::start_observing(
         vec![(200, "{}"), (200, "{}"), (200, r#"{"proof_id": 42}"#)],

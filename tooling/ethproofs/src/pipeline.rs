@@ -521,6 +521,7 @@ pub fn run_block_with(
     resident: Option<&mut ResidentProver>,
     verifier: Option<&Verifier>,
 ) -> Result<Option<BlockReport>, String> {
+    check_submittable(job, sink)?;
     let mut job = job.clone();
     if let Witness::Rpc { url, .. } = &job.witness
         && job.head_hash.is_none()
@@ -805,6 +806,18 @@ fn check_head(job: &BlockJob, prepared: &Prepared) -> Result<(), String> {
     }
 }
 
+/// A cached witness carries no independent canonical hash: its proof may be
+/// printed in a dry run, never submitted.
+fn check_submittable(job: &BlockJob, sink: &dyn Sink) -> Result<(), String> {
+    match job.witness {
+        Witness::Cache(_) if !sink.dry_run() => Err(format!(
+            "block {}: a cached witness is never submitted, only the RPC confirms the block is canonical",
+            job.block_number
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// The canonical hash at the job's height, when the job reads the chain.
 fn canonical_of(job: &BlockJob) -> Option<BlockHash> {
     match &job.witness {
@@ -917,6 +930,7 @@ fn finish(
         mut statuses,
         mut timeline,
     } = proven;
+    check_submittable(job, sink)?;
     let n = job.block_number;
     let skip_proved = |log: &mut dyn Write| {
         let _ = writeln!(log, "Block {n} not published: already proved");
@@ -1820,7 +1834,13 @@ sleep 5"#,
         prune_runs(work.path(), 0);
         assert!(run.exists());
         drop(held);
-        prune_runs(work.path(), 0);
+        // A child another test is spawning may hold a copy of the lock until
+        // its exec: the free run goes at the next start.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while run.exists() && Instant::now() < deadline {
+            prune_runs(work.path(), 0);
+            thread::sleep(Duration::from_millis(10));
+        }
         assert!(!run.exists());
     }
 

@@ -44,6 +44,12 @@ pub trait Sink {
         before_send()?;
         self.post(path, body)
     }
+
+    /// True when nothing reaches EthProofs. Only such a sink may take a proof
+    /// of a cached witness.
+    fn dry_run(&self) -> bool {
+        false
+    }
 }
 
 /// Prints each body instead of sending it. The `proof` field is replaced by
@@ -79,6 +85,10 @@ impl<W: Write> Sink for DryRun<W> {
         writeln!(self.out, "DRY RUN POST {path} {}", printable(body))
             .map_err(|e| format!("cannot print the dry-run body: {e}"))?;
         Ok(PostOutcome::DryRun)
+    }
+
+    fn dry_run(&self) -> bool {
+        true
     }
 }
 
