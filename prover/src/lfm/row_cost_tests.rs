@@ -67,6 +67,9 @@ const ROM_PC: usize = 0;
 const ROM_MULT: usize = 1 + INSTR;
 const ROM_COLUMNS: usize = ROM_MULT + 1;
 
+/// A form's chip columns and its program table's.
+type Columns = (Vec<Vec<FE>>, Vec<Vec<FE>>);
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Form {
     Plain,
@@ -247,7 +250,7 @@ fn instruction(l: usize) -> [FE; INSTR] {
 
 /// Every column of the chip under `form` (row `r` runs line `r mod 2^16`),
 /// and the program table's columns with each line's fetch count.
-fn columns(form: Form, log: usize) -> (Vec<Vec<FE>>, Vec<Vec<FE>>) {
+fn columns(form: Form, log: usize) -> Columns {
     use xalu::cols as c;
     let rows = 1usize << log;
     let rom_rows = 1usize << ROM_LOG;
@@ -315,7 +318,9 @@ fn columns(form: Form, log: usize) -> (Vec<Vec<FE>>, Vec<Vec<FE>>) {
         .collect();
     drop(row_major);
     let fetches = (rows / rom_rows) as u64;
-    let mut rom: Vec<Vec<FE>> = vec![Vec::with_capacity(rom_rows); ROM_COLUMNS];
+    let mut rom: Vec<Vec<FE>> = (0..ROM_COLUMNS)
+        .map(|_| Vec::with_capacity(rom_rows))
+        .collect();
     for (l, line) in lines.iter().enumerate() {
         rom[ROM_PC].push(FE::from(l as u64));
         for (i, v) in line.iter().enumerate() {
@@ -379,16 +384,17 @@ fn prove_once(
     let commit = t_a.elapsed().as_secs_f64();
     let mut transcript = multilinear::whir_hash::whir_sponge();
     let t_b = Instant::now();
-    let proved = multilinear_block::block_prove_on_forks::<F, E, multilinear::whir_hash::WhirSponge>(
-        committed,
-        &config,
-        &mut transcript,
-        &[],
-        &[],
-        &|g| g,
-        &ArgueDeviation::default(),
-    )
-    .expect("phase B");
+    let proved =
+        multilinear_block::block_prove_on_forks::<F, E, multilinear::whir_hash::WhirSponge>(
+            committed,
+            &config,
+            &mut transcript,
+            &[],
+            &[],
+            &|g| g,
+            &ArgueDeviation::default(),
+        )
+        .expect("phase B");
     let prove = t_b.elapsed().as_secs_f64();
     // Groups opened: a check that the prove ran over every group.
     (commit, prove, proved.0.columns.len())
@@ -415,7 +421,7 @@ fn row_cost_fetch_and_chain() {
     let forms = [Form::Plain, Form::Fetch, Form::Chain];
     let airs: Vec<ChipAir> = forms.iter().map(|&f| chip_air(f, &options)).collect();
     let rom_air = rom_air(&options);
-    let cols: Vec<(Vec<Vec<FE>>, Vec<Vec<FE>>)> = forms.iter().map(|&f| columns(f, log)).collect();
+    let cols: Vec<Columns> = forms.iter().map(|&f| columns(f, log)).collect();
     let _card = super::device_permit::hold_labeled("row_cost");
     eprintln!(
         "ROWCOST log={log} reps={reps} widths plain={} fetch={}+rom{} chain={}+rom{} \
