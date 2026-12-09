@@ -25,7 +25,7 @@ edition = "2024"
 # `zisk` vendor, so every ZisK arm in them is compiled out, and so are the
 # host-only test oracles of `crypto`.
 #
-# Pinned to yetanotherco/ethrex, branch lambda-vm/gp2-call-gas-first: ethrex's f0bbb995
+# Pinned to yetanotherco/ethrex, branch lambda-vm/gp2-combined: ethrex's f0bbb995
 # plus, in order: the evm crate's `extern-arith` feature, through which the opcode
 # hooks in src/crypto.rs take ADDMOD, MULMOD, DIV, MOD, SDIV and SMOD; and the
 # JUMPDEST analysis unrolled eight opcodes a step; and the `tail-calls` feature,
@@ -46,14 +46,19 @@ edition = "2024"
 # 5,000 and the beneficiary's access before reading it. A call those checks stop fails
 # the spec's charge as well, and a static frame halts whatever it would read, so every
 # outcome is unchanged; a witness without the accounts such a call would have read
-# now validates (mainnet witnesses lack them: nine blocks were refused).
+# now validates (mainnet witnesses lack them: nine blocks were refused); then, on
+# branch lambda-vm/gp2-combined, the `zero-limb-skip` feature (a zero limb of a
+# memory or calldata word skips the byte swap in MLOAD, MSTORE and CALLDATALOAD,
+# about 3 % of cycles) and the `Crypto::known_code` seam: the witness index finds a
+# code the witness does not carry by asking the crypto for it by its Keccak hash
+# (this crate's `code-dict`, src/code_dict.rs).
 [dependencies]
-gp2-crypto = { git = "https://github.com/yetanotherco/ethrex.git", rev = "2be54836f85b3932f5e6b07cf017c61826e17486", package = "crypto" }
-gp2-primitives = { git = "https://github.com/yetanotherco/ethrex.git", rev = "2be54836f85b3932f5e6b07cf017c61826e17486", package = "primitives" }
-gp2-evm = { git = "https://github.com/yetanotherco/ethrex.git", rev = "2be54836f85b3932f5e6b07cf017c61826e17486", package = "evm", features = ["extern-arith", "tail-calls", "masked-bswap", "lane-sum"] }
-gp2-ssz = { git = "https://github.com/yetanotherco/ethrex.git", rev = "2be54836f85b3932f5e6b07cf017c61826e17486", package = "ssz" }
-gp2-stateless = { git = "https://github.com/yetanotherco/ethrex.git", rev = "2be54836f85b3932f5e6b07cf017c61826e17486", package = "stateless" }
-gp2-trie = { git = "https://github.com/yetanotherco/ethrex.git", rev = "2be54836f85b3932f5e6b07cf017c61826e17486", package = "trie" }
+gp2-crypto = { git = "https://github.com/yetanotherco/ethrex.git", rev = "5f632b6af8c6e6dabd1d26b2ede9688ff5e37498", package = "crypto" }
+gp2-primitives = { git = "https://github.com/yetanotherco/ethrex.git", rev = "5f632b6af8c6e6dabd1d26b2ede9688ff5e37498", package = "primitives" }
+gp2-evm = { git = "https://github.com/yetanotherco/ethrex.git", rev = "5f632b6af8c6e6dabd1d26b2ede9688ff5e37498", package = "evm", features = ["extern-arith", "tail-calls", "masked-bswap", "lane-sum", "zero-limb-skip"] }
+gp2-ssz = { git = "https://github.com/yetanotherco/ethrex.git", rev = "5f632b6af8c6e6dabd1d26b2ede9688ff5e37498", package = "ssz" }
+gp2-stateless = { git = "https://github.com/yetanotherco/ethrex.git", rev = "5f632b6af8c6e6dabd1d26b2ede9688ff5e37498", package = "stateless" }
+gp2-trie = { git = "https://github.com/yetanotherco/ethrex.git", rev = "5f632b6af8c6e6dabd1d26b2ede9688ff5e37498", package = "trie" }
 
 [features]
 default = ["jumpdest"]
