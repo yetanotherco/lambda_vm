@@ -1,8 +1,8 @@
 //! Parity test for `ext3::sub` in kernels/ext3.cuh. This device
 //! function is part of the public ext3 header but is not invoked by any
-//! kernel in the PR — every other ext3 caller uses `mul`, `add`, or
-//! `mul_base`. The PR's review test infrastructure adds an
-//! `ext3_sub_kernel` so we can call it directly here for parity vs the
+//! kernel — every other ext3 caller uses `mul`, `add`, or
+//! `mul_base`. `ext3_sub_kernel` (in `kernels/arith.cu`) lets us call it
+//! directly here for parity vs the
 //! CPU `Degree3GoldilocksExtensionField::sub`.
 
 use math::field::element::FieldElement;

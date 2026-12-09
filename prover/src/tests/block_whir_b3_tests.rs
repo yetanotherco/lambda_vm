@@ -1,0 +1,592 @@
+//! The block's base proof under standard 7-round BLAKE3.
+//!
+//! Covers standalone base verification, tamper rejection, and the parameter
+//! choices shared with the levels pipeline.
+
+use crate::block_whir::{
+    self, BlockFormat, BlockOptions, BlockRefusal, BlockWhirProof, Deviations,
+    prove_block_whir_with, verify_block_whir, verify_block_whir_traced,
+};
+use crate::tables::MaxRowsConfig;
+use crate::test_utils::asm_elf_bytes;
+use crate::zf_format::ZfFormat;
+use math::field::element::FieldElement;
+use multilinear::whir_chain::{ArgueFormat, StackVars};
+use multilinear::whir_chain::{LeafOrder, RoundOpenings};
+use stark::multilinear_table::batched::VerifierChecks;
+use stark::proof::options::{BaseFormat, ProofOptions};
+
+type F = crate::tables::types::GoldilocksField;
+type E = crate::tables::types::GoldilocksExtension;
+
+fn prove(elf: &[u8], format: &BlockFormat, drop_levels: usize) -> BlockWhirProof {
+    prove_block_whir_with(
+        elf,
+        &[],
+        &ProofOptions::default_test_options(),
+        format,
+        &options(drop_levels),
+        &Deviations::default(),
+    )
+    .expect("prove")
+    .0
+}
+
+fn verify(proof: &BlockWhirProof, elf: &[u8], format: &BlockFormat) -> bool {
+    verify_block_whir(proof, elf, &ProofOptions::default_test_options(), format).unwrap_or(false)
+}
+
+/// The refusal a verifier gives `proof`, by cause, or `None` when it accepts.
+fn refusal(proof: &BlockWhirProof, elf: &[u8], format: &BlockFormat) -> Option<String> {
+    match verify_block_whir_traced(
+        proof,
+        elf,
+        &ProofOptions::default_test_options(),
+        format,
+        VerifierChecks::ALL,
+    ) {
+        Ok(Ok(())) => None,
+        Ok(Err(BlockRefusal::Proof(e))) => Some(format!("{e:?}")),
+        Ok(Err(other)) => Some(format!("{other:?}")),
+        Err(e) => Some(format!("{e:?}")),
+    }
+}
+
+/// The levels and range drivers refuse a base-only process before recursion.
+/// The process latch cannot be set in the shared test process.
+#[test]
+fn the_recursion_entry_points_refuse_a_base_only_process() {
+    let levels = include_str!("../lfm/levels.rs");
+    let cluster = include_str!("../lfm/cluster_levels.rs");
+    for (source, entry, plan) in [
+        (
+            levels,
+            "fn level_plan_with(",
+            "WhirBlockPlan::derive_blake3",
+        ),
+        (levels, "fn prove_block_levels_format(", "check_stop(stop)"),
+        (
+            cluster,
+            "fn cluster_plan_from(",
+            "WhirBlockPlan::derive_blake3",
+        ),
+        (
+            cluster,
+            "fn prove_cluster_block_compression_unchecked",
+            "cluster_tcp::prove_range_levels",
+        ),
+        (
+            cluster,
+            "fn prove_range_compression_reference_unchecked",
+            "BlockFormat::DEFAULT",
+        ),
+    ] {
+        let body = source.split_once(entry).expect("the entry point").1;
+        let checks = body.split_once(plan).expect("the proof or verifier path").0;
+        assert!(
+            checks.contains("crate::base_only::refuse_recursion()?;"),
+            "{entry}"
+        );
+    }
+}
+
+/// A BLAKE3 base with groups retired and revived between phases verifies in
+/// coset order. Tampering with a leaf value, root, out-of-domain answer or
+/// query grind nonce is refused.
+#[test]
+fn a_blake3_base_proves_verifies_and_refuses_its_tampers() {
+    let elf = asm_elf_bytes("all_instructions_64");
+    let b3 = many_groups(BaseFormat::B3_WHIR);
+    assert_eq!(b3.zf.whir_leaves, LeafOrder::Coset);
+
+    let honest = prove(&elf, &b3, 3);
+    assert!(honest.proof.columns.len() > 1, "several groups");
+    assert_eq!(
+        refusal(&honest, &elf, &b3),
+        None,
+        "the BLAKE3 base verifies"
+    );
+    let tampered = |name: &str, edit: &dyn Fn(&mut BlockWhirProof)| {
+        let mut proof = honest.clone();
+        edit(&mut proof);
+        let why = refusal(&proof, &elf, &b3);
+        println!("B3 TAMPER {name}: {why:?}");
+        assert!(why.is_some(), "{name}: accepted");
+    };
+    // An opened leaf value of round 0, chain 0 of group 0.
+    tampered(
+        "round-0 leaf value",
+        &|p| match &mut p.proof.columns[0].polys[0].rounds[0].openings {
+            RoundOpenings::Base(round) => {
+                round.current[0].values[0] += FieldElement::<F>::one();
+            }
+            other => panic!("a per-polynomial round 0 opens base blocks: {other:?}"),
+        },
+    );
+    // A committed root: absorbed before every challenge, and every path of
+    // its tree is checked against it.
+    tampered("root byte", &|p| p.proof.roots[0][0] ^= 1);
+    // The commit-time out-of-domain answers, absorbed after the roots.
+    tampered("commit-time OOD answer", &|p| {
+        p.commit_ood[0] += FieldElement::<E>::one();
+    });
+    // Round 0's out-of-domain value of its successor, absorbed in the
+    // chain's transcript.
+    tampered("round OOD value", &|p| {
+        let round = &mut p.proof.columns[0].polys[0].rounds[0];
+        let value = round.ood_value.as_mut().expect("round 0 has a successor");
+        *value += FieldElement::<E>::one();
+    });
+    // A query grind's nonce. The block's verifier reports a chain's
+    // refusal as its column's opening; that the grind itself is what
+    // refuses is pinned where the cause is visible
+    // (`multilinear::whir_coset_tests::a_blake3_grind_nonce_moved_is_refused_by_the_grind`).
+    tampered("query nonce", &|p| {
+        p.proof.columns[0].polys[0].rounds[0].nonces.query ^= 1;
+    });
+}
+
+/// The BLAKE3 base in the natural leaf order proves and verifies too, and is
+/// refused under the coset order: the leaf order is a verifier constant under
+/// either hash.
+#[test]
+fn a_blake3_base_in_the_natural_order_is_its_own_format() {
+    let elf = asm_elf_bytes("sub");
+    let coset = many_groups(BaseFormat::B3_WHIR);
+    let mut natural = coset;
+    natural.zf.whir_leaves = LeafOrder::Natural;
+
+    let proof = prove(&elf, &natural, 0);
+    assert!(verify(&proof, &elf, &natural));
+    assert!(!verify(&proof, &elf, &coset));
+}
+
+/// ★★ The BLAKE3 base with grouped chains takes one round-0 tree a run by
+/// default (the format's `whir_trees`, as under Poseidon1): under the permit
+/// it proves and verifies with groups retired and revived (drop 3), its
+/// grouped runs open joint leaves, it carries fewer roots than the same block
+/// under one tree a polynomial (`each`, the rollback, which proves and
+/// verifies too), and each format's verifier refuses the other's proof. A
+/// joint leaf's tampers are refused: a value moved in any of its blocks, two
+/// blocks swapped, and a value short.
+#[test]
+fn a_blake3_base_commits_one_tree_a_run_and_refuses_its_tampers() {
+    use multilinear::whir_chain::{GroupFold, Round0Trees};
+    let elf = asm_elf_bytes("all_instructions_64");
+    let mut one = many_groups(BaseFormat::B3_WHIR);
+    one.group = GroupFold::Indexed;
+    assert_eq!(one.zf.whir_trees, Round0Trees::One, "the default");
+    assert_eq!(one.zf.check_trees(), Ok(()));
+    let mut each = one;
+    each.zf.whir_trees = Round0Trees::Each;
+
+    let honest = prove(&elf, &one, 3);
+    let per_tree = prove(&elf, &each, 3);
+    assert_eq!(
+        refusal(&honest, &elf, &one),
+        None,
+        "one tree a run verifies"
+    );
+    assert_eq!(refusal(&per_tree, &elf, &each), None, "each verifies");
+    assert!(!verify(&honest, &elf, &each), "a joint proof under each");
+    assert!(!verify(&per_tree, &elf, &one), "a per-tree proof under one");
+    assert!(
+        honest.proof.roots.len() < per_tree.proof.roots.len(),
+        "{} roots against {}",
+        honest.proof.roots.len(),
+        per_tree.proof.roots.len()
+    );
+    // The first joint round 0: (group, chain) and its leaf width.
+    let (g, c, width) =
+        honest
+            .proof
+            .columns
+            .iter()
+            .enumerate()
+            .find_map(|(g, column)| {
+                column.polys.iter().enumerate().find_map(|(c, chain)| {
+                    match &chain.rounds[0].openings {
+                        RoundOpenings::BaseJoint(p) => Some((g, c, p.current[0].values.len())),
+                        _ => None,
+                    }
+                })
+            })
+            .expect("a grouped run opens a joint leaf");
+    let block = match one.zf.whir_folds {
+        multilinear::whir_chain::WhirFolds::First(k0) => 1usize << k0.get(),
+        other => panic!("the default folds its first round wider: {other:?}"),
+    };
+    assert!(
+        width >= 2 * block && width.is_multiple_of(block),
+        "width {width}"
+    );
+    fn joint_at(
+        p: &mut BlockWhirProof,
+        g: usize,
+        c: usize,
+    ) -> &mut multilinear::whir_round::RoundProof<F, E> {
+        match &mut p.proof.columns[g].polys[c].rounds[0].openings {
+            RoundOpenings::BaseJoint(p) => p,
+            other => panic!("group {g} chain {c} is joint: {other:?}"),
+        }
+    }
+    let tampered = |name: &str, edit: &dyn Fn(&mut BlockWhirProof)| {
+        let mut proof = honest.clone();
+        edit(&mut proof);
+        let why = refusal(&proof, &elf, &one);
+        println!("B3 JOINT TAMPER {name}: {why:?}");
+        assert!(why.is_some(), "{name}: accepted");
+    };
+    for at in [0, block - 1, block, width - 1] {
+        tampered(&format!("value {at}"), &|p| {
+            joint_at(p, g, c).current[0].values[at] += FieldElement::<F>::one();
+        });
+    }
+    tampered("blocks 0 and 1 swapped", &|p| {
+        let values = &mut joint_at(p, g, c).current[0].values;
+        for t in 0..block {
+            values.swap(t, block + t);
+        }
+    });
+    tampered("a value short", &|p| {
+        joint_at(p, g, c).current[0].values.pop();
+    });
+}
+
+// ───────────────────────────── the WHIR round form ───────────────────────────
+
+/// ★ A BLAKE3 base whose groups argue on the two-layer GKR ladder proves and
+/// verifies on the host, its ladders over trees of both parities (a ladder
+/// whose tallest tree is odd ends on a one-layer step); each ladder's
+/// verifier refuses the other's proof; the tag is bound (a proof is refused
+/// by a verifier whose tag leaves `/L2` out, and one made and verified that
+/// way is accepted, so the tag is all the mutation moves); and its ladder's
+/// tampers are refused.
+#[test]
+fn a_blake3_base_on_the_two_layer_ladder_proves_and_each_ladder_refuses_the_other() {
+    use crate::block_whir::LADDER_TAG_OMITTED;
+    use multilinear::whir_chain::{ArgueFormat, GkrLadder};
+    let elf = asm_elf_bytes("all_instructions_64");
+    let single = BlockFormat {
+        argue: ArgueFormat::BATCHED,
+        ..many_groups(BaseFormat::B3_WHIR)
+    };
+    let double = BlockFormat {
+        argue: ArgueFormat::BATCHED.with_ladder(GkrLadder::Double),
+        ..single
+    };
+
+    let two = prove(&elf, &double, 3);
+    let one = prove(&elf, &single, 3);
+    assert_eq!(refusal(&two, &elf, &double), None, "two layers a step");
+    assert_eq!(refusal(&one, &elf, &single), None, "one layer a step");
+    assert!(
+        !verify(&two, &elf, &single),
+        "a two-layer proof, one-layer verifier"
+    );
+    assert!(
+        !verify(&one, &elf, &double),
+        "a one-layer proof, two-layer verifier"
+    );
+
+    // Both parities: a ladder ending on a degree-5 step (its tallest tree
+    // even) and one ending on a degree-3 step with rounds (odd).
+    let (mut even, mut odd, mut ladders) = (0, 0, 0);
+    for argue in &two.argues {
+        for ladder in &argue.gkr {
+            ladders += 1;
+            let Some(last) = ladder.layers.last() else {
+                continue;
+            };
+            match last.sumcheck.rounds.first().map(|r| r.evaluations.len()) {
+                Some(5) => even += 1,
+                Some(3) => odd += 1,
+                _ => {}
+            }
+        }
+    }
+    println!("B3 TWO-LAYER LADDERS: {ladders} · tallest even {even} · tallest odd {odd}");
+    assert!(even > 0 && odd > 0, "ladders of both parities");
+    assert!(
+        two.argues.iter().zip(&one.argues).all(|(a, b)| a
+            .gkr
+            .iter()
+            .zip(&b.gkr)
+            .all(|(x, y)| 2 * x.layers.len() >= y.layers.len()
+                && x.layers.len() < y.layers.len().max(2))),
+        "about half the steps"
+    );
+
+    // The tag is bound.
+    LADDER_TAG_OMITTED.with(|omitted| omitted.set(true));
+    let refused = !verify(&two, &elf, &double);
+    let untagged = prove(&elf, &double, 3);
+    let both_untagged = verify(&untagged, &elf, &double);
+    LADDER_TAG_OMITTED.with(|omitted| omitted.set(false));
+    assert!(
+        refused,
+        "a two-layer proof verified under the tag without /L2"
+    );
+    assert!(both_untagged, "the mutation is the tag alone");
+    assert!(
+        !verify(&untagged, &elf, &double),
+        "a proof without /L2 under the tag"
+    );
+
+    // Its ladder's tampers.
+    let tampered = |name: &str, edit: &dyn Fn(&mut BlockWhirProof)| {
+        let mut proof = two.clone();
+        edit(&mut proof);
+        let why = refusal(&proof, &elf, &double);
+        println!("B3 TWO-LAYER TAMPER {name}: {why:?}");
+        assert!(why.is_some(), "{name}: accepted");
+    };
+    let (g, b) = two
+        .argues
+        .iter()
+        .enumerate()
+        .find_map(|(g, a)| {
+            a.gkr
+                .iter()
+                .position(|l| {
+                    l.layers.len() > 1
+                        && l.layers[1]
+                            .sumcheck
+                            .rounds
+                            .first()
+                            .is_some_and(|r| r.evaluations.len() == 5)
+                })
+                .map(|b| (g, b))
+        })
+        .expect("a ladder whose second step is of degree 5");
+    tampered("a half's value at step 1", &|p| {
+        p.argues[g].gkr[b].layers[1].halves[1].q_lo += FieldElement::<E>::one();
+    });
+    // Two adjacent halves that differ (an all-padding tree's halves are
+    // equal, and swapping those would change nothing).
+    let at = two.argues[g].gkr[b].layers[0]
+        .halves
+        .windows(2)
+        .position(|w| {
+            [&w[0].p_lo, &w[0].p_hi, &w[0].q_lo, &w[0].q_hi]
+                != [&w[1].p_lo, &w[1].p_hi, &w[1].q_lo, &w[1].q_hi]
+        })
+        .expect("two halves that differ at step 0");
+    tampered("two differing halves swapped at step 0", &|p| {
+        p.argues[g].gkr[b].layers[0].halves.swap(at, at + 1);
+    });
+    tampered("a degree-5 round value", &|p| {
+        p.argues[g].gkr[b].layers[1].sumcheck.rounds[0].evaluations[4] += FieldElement::<E>::one();
+    });
+    tampered("a half missing", &|p| {
+        p.argues[g].gkr[b].layers[0].halves.pop();
+    });
+}
+
+/// ★ The cap rule is a verifier constant: a BLAKE3 base under the round form
+/// with caps by Q (`/W3/Cq`, production) and one with the base's cap at every
+/// tree (`/W3`) each verify under their own format and are refused under the
+/// other's. And the trees' drop is the prover's alone: the same block under
+/// the round form at first fold 4 (one joint round-0 tree a run) proved with 3,
+/// 5, 8 and 10 dropped levels verifies, and is the same proof byte for byte
+/// when the grind is deterministic (`LAMBDA_VM_DETERMINISTIC_GRIND`, read once
+/// per process: run this test alone with it to see the bytes; otherwise a
+/// parallel grind's nonces differ between any two proves).
+#[test]
+fn a_blake3_round_form_proof_under_another_cap_rule_is_refused_and_the_drop_moves_no_byte() {
+    use crate::block_whir::B3Rounds;
+    use multilinear::whir_chain::{GroupFold, WhirFolds};
+    let elf = asm_elf_bytes("all_instructions_64");
+    let mut base = many_groups(BaseFormat::B3_WHIR);
+    base.group = GroupFold::Indexed;
+    base.zf.whir_folds = WhirFolds::Uniform;
+    let by_q = BlockFormat {
+        b3_rounds: B3Rounds::WHIR3,
+        ..base
+    };
+    let policy = BlockFormat {
+        b3_rounds: B3Rounds::Whir {
+            shrink: 3,
+            caps_by_q: false,
+        },
+        ..base
+    };
+    let bytes = |p: &BlockWhirProof| {
+        rkyv::to_bytes::<rkyv::rancor::Error>(p)
+            .expect("serialize")
+            .to_vec()
+    };
+
+    let q = prove(&elf, &by_q, 3);
+    let p = prove(&elf, &policy, 3);
+    assert_eq!(refusal(&q, &elf, &by_q), None, "caps by Q verifies");
+    assert_eq!(refusal(&p, &elf, &policy), None, "the base's caps verify");
+    assert!(
+        !verify(&q, &elf, &policy),
+        "a caps-by-Q proof under the base's caps"
+    );
+    assert!(
+        !verify(&p, &elf, &by_q),
+        "a base's-caps proof under caps by Q"
+    );
+
+    let reference = bytes(&q);
+    for drop in [5usize, 8, 10] {
+        let other = prove(&elf, &by_q, drop);
+        assert_eq!(refusal(&other, &elf, &by_q), None, "drop {drop} verifies");
+        if crypto::grinding::deterministic() {
+            assert_eq!(bytes(&other), reference, "drop {drop} against drop 3");
+            println!("B3 ROUND FORM DROP {drop}: the same bytes as drop 3");
+        }
+    }
+}
+
+/// ★★ THE PRODUCTION PATH: the streamed prove (windows, the production
+/// options' and the levels driver's), whose phase A commits under the config
+/// of no shapes before the block's are known, and requires the block's own
+/// config to carry the same format — the fold word every commit-time
+/// out-of-domain point absorbed. A BLAKE3 base under the round form proves and
+/// verifies on it at first fold 4 and 6, beside today's form, at a stack cap
+/// (2^10) under the block's tallest stack: the round form's union bound reads
+/// no shape.
+#[test]
+fn a_streamed_blake3_base_under_the_round_form_proves_and_verifies() {
+    use crate::block_whir::{B3Rounds, prove_block_whir_with};
+    use multilinear::whir_chain::{ArgueFormat, FirstFold, GroupFold, WhirFolds};
+    let elf = asm_elf_bytes("test_commit_4");
+    let mut streamed = options(3);
+    streamed.window_log2 = Some(4);
+    for (rounds, folds) in [
+        (B3Rounds::WHIR3, WhirFolds::Uniform),
+        (B3Rounds::WHIR3, WhirFolds::Uniform),
+        (
+            B3Rounds::WHIR3,
+            WhirFolds::First(FirstFold::new(6).unwrap()),
+        ),
+    ] {
+        let mut format = many_groups(BaseFormat::B3_WHIR);
+        format.group = GroupFold::Indexed;
+        format.argue = ArgueFormat::BATCHED;
+        format.zf.whir_folds = folds;
+        format.b3_rounds = rounds;
+        let label = format!("{rounds:?} {folds:?}");
+
+        let proof = prove_block_whir_with(
+            &elf,
+            &[],
+            &ProofOptions::default_test_options(),
+            &format,
+            &streamed,
+            &crate::block_whir::Deviations::default(),
+        )
+        .unwrap_or_else(|e| panic!("{label}: the streamed prove: {e}"))
+        .0;
+        assert_eq!(refusal(&proof, &elf, &format), None, "{label}");
+    }
+}
+
+/// The card's drop under the format: today's 8 at the default (first fold 6),
+/// and under a first fold of 4 or 5 enough levels that a `2^27` stack's
+/// round-0 cosets stay within the card's coset plan (`k0 + dropped ≥ 27 −
+/// 13`); the host's 4 throughout. A prover's choice: no proof byte moves.
+#[test]
+fn the_card_drop_keeps_round_zero_cosets_within_the_cards_plan() {
+    use crate::block_whir::{
+        BLOCK_TREE_DROP_LEVELS, BLOCK_TREE_DROP_LEVELS_DEVICE, CARD_COSET_FOLD_LEVELS,
+        tree_drop_for,
+    };
+    use multilinear::whir_chain::{FirstFold, StackVars, WhirFolds};
+    let at = |folds: WhirFolds, stack: usize| {
+        let mut zf = ZfFormat::DEFAULT;
+        zf.whir_folds = folds;
+        zf.whir_stack = StackVars::new(stack).unwrap();
+        tree_drop_for(&zf)
+    };
+    let first = |k: usize| WhirFolds::First(FirstFold::new(k).unwrap());
+    assert_eq!(
+        tree_drop_for(&ZfFormat::DEFAULT).device,
+        BLOCK_TREE_DROP_LEVELS_DEVICE
+    );
+    // ★ One process, one drop: the production options' drop (the knob unset,
+    // as here) follows the process format, the same one the production block
+    // format takes its first fold and stack from; the round form is not an
+    // input, so a process proving both forms takes one drop, right for both.
+    let production = BlockFormat::production();
+    assert_eq!(production.zf, *ZfFormat::global());
+    assert_eq!(
+        crate::block_whir::tree_drop_from_env(),
+        tree_drop_for(&production.zf)
+    );
+    let mut either = production.zf;
+    either.base = BaseFormat::B3_WHIR;
+    assert_eq!(tree_drop_for(&either), tree_drop_for(&production.zf));
+    assert_eq!(BLOCK_TREE_DROP_LEVELS_DEVICE, 8);
+    assert_eq!(at(first(6), 27).device, 8);
+    assert_eq!(at(first(5), 27).device, 9);
+    assert_eq!(at(WhirFolds::Uniform, 27).device, 10);
+    assert_eq!(at(WhirFolds::Uniform, 25).device, 8);
+    for folds in [first(5), first(6), WhirFolds::Uniform] {
+        for stack in 20..=27 {
+            let drop = at(folds, stack);
+            let k0 = match folds {
+                WhirFolds::Uniform => 4,
+                WhirFolds::First(k) => k.get(),
+            };
+            assert!(
+                k0 + drop.device + CARD_COSET_FOLD_LEVELS >= stack,
+                "{folds:?} {stack}"
+            );
+            assert_eq!(drop.host, BLOCK_TREE_DROP_LEVELS);
+        }
+    }
+}
+
+/// A stack of 2^10 and two polynomials a group, so a small program spans
+/// several groups, under `base`.
+pub(crate) fn many_groups(base: BaseFormat) -> BlockFormat {
+    let mut zf = ZfFormat::DEFAULT.with_base(base);
+    zf.whir_stack = StackVars::new(10).expect("a valid stack");
+    BlockFormat {
+        zf,
+        group_polys: 2,
+        b3_rounds: crate::block_whir::B3Rounds::WHIR3,
+        max_groups: block_whir::BLOCK_MAX_GROUPS,
+        prepared: true,
+        argue: ArgueFormat::PerTable,
+        group: multilinear::whir_chain::GroupFold::PerPoly,
+
+        leaf_query: crate::lfm::whir_chain::LeafQuery::V1,
+        keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Full,
+        ecdas: crate::tables::ecdas::EcdasForm::Bytes,
+        page_run_log2: 0,
+    }
+}
+
+/// `block_whir_tests`' small-program options, `drop_levels` dropped from each
+/// retired tree.
+pub(crate) fn options(drop_levels: usize) -> BlockOptions {
+    BlockOptions {
+        max_rows: MaxRowsConfig::small(),
+        keccak_rnd_rows_log2: 16,
+        ecdas_rows_log2: block_whir::BLOCK_ECDAS_ROWS_LOG2,
+        keccak_rows_log2: block_whir::BLOCK_KECCAK_ROWS_LOG2,
+        copy_rows_log2: block_whir::BLOCK_COPY_ROWS_LOG2,
+        drop_levels: multilinear::whir_commit::TreeDrop::uniform(drop_levels),
+        window_log2: Some(crate::block_whir::BLOCK_WINDOW_LOG2),
+        drop_streamed_ops: false,
+        layout_workers: 0,
+        layout_ahead: Some(2),
+        narrow: stark::multilinear_block::Narrowing::Card { min_cells: 0 },
+        upload_ahead: true,
+        memlog: false,
+        finish_keccak_rnd_chunks: true,
+        finish_cuts: true,
+        finish_stream: true,
+        rest_layout_bytes: Some(1 << 20),
+        rest_build_bytes: None,
+        pack_finished: true,
+        gpack: true,
+        regen: None,
+        phase_b_overlap: stark::multilinear_block::PhaseBOverlap::Off,
+    }
+}

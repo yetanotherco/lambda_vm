@@ -2,8 +2,8 @@
 #
 # cross_verify_vm.sh — cross-version verification of the FULL VM prover/verifier.
 #
-# WHY: the single-source constraints migration must preserve the constraint
-# system EXACTLY — order, indices, num_base split, per-constraint degree,
+# WHY: a refactor of the constraint system must preserve it EXACTLY — order,
+# indices, num_base split, per-constraint degree,
 # zerofier shape, and the transcript. Prove/verify within one version cannot
 # see a self-consistent drift (a version that reorders constraints still
 # accepts its own proofs). Cross-verifying — each side's proofs checked by the
@@ -13,7 +13,7 @@
 # determinism (this system's proofs are nondeterministic by design: grinding +
 # order-free HashMap trace tables).
 #
-# This is the VM-scale analog of scripts/cross_verify_examples.sh: it builds the
+# It builds the
 # `cli` binary (cargo build --release -p cli) at REF_OLD and REF_NEW in an
 # isolated worktree (same build-both-refs pattern as scripts/bench_abba.sh) and
 # exchanges real VM proofs over a handful of small test ELFs.
@@ -22,14 +22,14 @@
 #   1. Builds bin/cli at REF_OLD and REF_NEW (isolated worktree).
 #   2. Per ELF: prove NEW -> verify OLD, and prove OLD -> verify NEW.
 #   3. Prints a per-ELF, per-direction PASS/FAIL table; exits nonzero on any
-#      failure. A failing direction is a REAL migration finding (ordering /
+#      failure. A failing direction is a REAL finding (ordering /
 #      num_base / alpha-power indexing / zerofier grouping / transcript) —
 #      diagnose and fix the NEW side, never the old one.
 #
 # USAGE:
 #   scripts/cross_verify_vm.sh REF_OLD REF_NEW
-#     REF_OLD  ref or SHA with the pre-migration (boxed) constraint system
-#     REF_NEW  ref or SHA with the migrated (single-source) constraint system
+#     REF_OLD  ref or SHA with the old constraint system
+#     REF_NEW  ref or SHA with the new constraint system
 #   Env: WORK  work/output dir   (default /tmp/cross_verify_vm)
 #        WT    build worktree    (default /tmp/cross_verify_vm_wt)
 #        ELFS  space-separated absolute ELF paths (default: a few small asm ELFs

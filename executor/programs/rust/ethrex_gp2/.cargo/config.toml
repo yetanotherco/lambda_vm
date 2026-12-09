@@ -1,0 +1,41 @@
+[target.riscv64im-lambda-vm-elf]
+rustflags = [
+  "--cfg", "getrandom_backend=\"custom\"",
+  "-C", "passes=lower-atomic",
+  # compiler_builtins turns its `mem-unaligned` setting on for x86, aarch64 and bpf only,
+  # so on RISC-V its `memmove` reassembles every misaligned word with shifts; this VM
+  # executes an unaligned doubleword access as one instruction. Only compiler_builtins
+  # reads the name, in its own build script, with no stability guarantee. With the copy
+  # accelerator's stubs as `memcpy`, `memmove` and `memset`, and the runtime's own
+  # `memcmp`, it reaches only the library `memmove` of a build with syscalls'
+  # `fast-memcpy` feature.
+  "--cfg", "feature=\"mem-unaligned\"",
+  # LLVM's inlining, unrolling and memory-dependence limits of guest-program-v2's ZisK
+  # build (its .cargo/config.toml: eth-act/ere's `ethrex` profile less four knobs), which
+  # GP2's threaded interpreter is tuned under. Against the same guest without them:
+  # mainnet 25368371 8,080,375 -> 7,605,483 cycles, 26552294 187,899,813 -> 179,299,826,
+  # 26552227 21,295,850 -> 19,787,928.
+  "-C", "llvm-args=--inline-threshold=4749",
+  "-C", "llvm-args=--unroll-threshold=378",
+  "-C", "llvm-args=--memdep-block-number-limit=2510",
+  "-C", "llvm-args=--memdep-block-scan-limit=98",
+  "-C", "llvm-args=--jump-threading-threshold=16",
+  "-C", "llvm-args=--licm-versioning-max-depth-threshold=0",
+  "-C", "llvm-args=--max-uses-for-sinking=119",
+  "-C", "llvm-args=--inline-instr-cost=1",
+  "-C", "llvm-args=--inline-memaccess-cost=1",
+  "-C", "llvm-args=--available-load-scan-limit=23",
+  "-C", "llvm-args=--loop-interchange-threshold=2",
+  "-C", "llvm-args=--licm-max-num-uses-traversed=24",
+  "-C", "llvm-args=--early-ifcvt-limit=29",
+  "-C", "llvm-args=--jump-threading-implication-search-threshold=6",
+  "-C", "llvm-args=--loop-distribute-scev-check-threshold=0",
+  "-C", "llvm-args=--loop-load-elimination-scev-check-threshold=7",
+  "-C", "llvm-args=--max-dependences=6",
+  "-C", "llvm-args=--max-nested-scalar-reduction-interleave=2",
+  "-C", "llvm-args=--disable-licm-promotion"
+]
+
+[env]
+CC_riscv64im_lambda_vm_elf = "clang"
+CFLAGS_riscv64im_lambda_vm_elf = "--target=riscv64 -march=rv64im -mabi=lp64 --sysroot=/opt/lambda-vm-sysroot"

@@ -186,19 +186,15 @@ pub trait IsField: Debug + Clone {
     /// Takes as input an element of BaseType and returns the internal representation
     /// of that element in the field.
     fn from_base_type(x: Self::BaseType) -> Self::BaseType;
-}
 
-/// Provides the Legendre symbol for an element modulo p
-/// The Legendre symbol is Zero if a is congruent to 0 modulo p
-/// It is equal to One if a is a square modulo p (which means it has a square root)
-/// It is equal to MinusOne if a is not a square modulo p
-/// For example, p - 1 is not a square modulo p if p is congruent to 3 modulo 4
-/// This applies to Mersenne primes, for example
-#[derive(PartialEq)]
-pub enum LegendreSymbol {
-    MinusOne,
-    Zero,
-    One,
+    /// One representative per value: equal elements (by [`eq`](Self::eq))
+    /// canonicalize to the same base value. What hashing and decoding read, so
+    /// a raw word at or above the modulus hashes and decodes as its residue.
+    /// The default suits a field whose base type holds one representative a
+    /// value.
+    fn canonicalize(a: &Self::BaseType) -> Self::BaseType {
+        a.clone()
+    }
 }
 
 pub trait IsPrimeField: IsField {
@@ -225,75 +221,6 @@ pub trait IsPrimeField: IsField {
     /// Returns the number of bits of the max element of the field, as per field documentation, not internal representation.
     /// This is `log2(max FE)` rounded up
     fn field_bit_size() -> usize;
-
-    /// Computes the Legendre symbol using Euler's criterion
-    /// This is important to ensure that we find the square root of elements that are quadratic residues
-    fn legendre_symbol(a: &Self::BaseType) -> LegendreSymbol {
-        let symbol = Self::pow(a, Self::modulus_minus_one() >> 1);
-
-        match symbol {
-            x if Self::eq(&x, &Self::zero()) => LegendreSymbol::Zero,
-            x if Self::eq(&x, &Self::one()) => LegendreSymbol::One,
-            _ => LegendreSymbol::MinusOne,
-        }
-    }
-
-    /// Returns the two square roots of `self` if they exist and
-    /// `None` otherwise
-    fn sqrt(a: &Self::BaseType) -> Option<(Self::BaseType, Self::BaseType)> {
-        match Self::legendre_symbol(a) {
-            LegendreSymbol::Zero => return Some((Self::zero(), Self::zero())),
-            LegendreSymbol::MinusOne => return None,
-            LegendreSymbol::One => (),
-        };
-
-        let integer_one = Self::CanonicalType::from(1_u16);
-        let mut s: usize = 0;
-        let mut q = Self::modulus_minus_one();
-
-        while q & integer_one != integer_one {
-            s += 1;
-            q >>= 1;
-        }
-
-        let mut c = {
-            // Calculate a non residue:
-            let mut non_qr = Self::from_u64(2);
-            while Self::legendre_symbol(&non_qr) != LegendreSymbol::MinusOne {
-                non_qr = Self::add(&non_qr, &Self::one());
-            }
-
-            Self::pow(&non_qr, q)
-        };
-
-        let mut x = Self::pow(a, (q + integer_one) >> 1);
-        let mut t = Self::pow(a, q);
-        let mut m = s;
-
-        let one = Self::one();
-        while !Self::eq(&t, &one) {
-            let i = {
-                let mut i = 0;
-                let mut t = t.clone();
-                let minus_one = Self::neg(&Self::one());
-                while !Self::eq(&t, &minus_one) {
-                    i += 1;
-                    t = Self::mul(&t, &t);
-                }
-                i + 1
-            };
-
-            let b = (0..(m - i - 1)).fold(c, |acc, _| Self::square(&acc));
-
-            c = Self::mul(&b, &b);
-            x = Self::mul(&x, &b);
-            t = Self::mul(&t, &c);
-            m = i;
-        }
-
-        let neg_x = Self::neg(&x);
-        Some((x, neg_x))
-    }
 }
 
 /// This trait is necessary for sampling a random field element with a uniform distribution.
@@ -305,4 +232,19 @@ pub trait HasDefaultTranscript: IsField {
     /// straight from the Fiat-Shamir sponge, so no separate CSPRNG keystream is
     /// generated (see `DefaultTranscript`).
     fn sample_field_element_from(next_u64: impl FnMut() -> u64) -> FieldElement<Self>;
+
+    /// Would [`Self::sample_field_element_from`] accept `candidate` as one
+    /// coordinate, or reject it and pull another?
+    ///
+    /// This exposes the acceptance predicate so a caller can pre-filter the
+    /// candidate stream and thereby control *how many* candidates a draw
+    /// consumes — see `DefaultTranscript`'s constant-consumption mode. It has to
+    /// agree with what `sample_field_element_from` actually does: a pre-filtering
+    /// caller that disagreed would hand the sampler values it rejects, and the
+    /// consumption schedule the caller believes it is enforcing would not be the
+    /// real one.
+    ///
+    /// For an extension field this is the predicate for a single *base*
+    /// coordinate, because that is the granularity the rejection loop runs at.
+    fn candidate_in_range(candidate: u64) -> bool;
 }

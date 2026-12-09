@@ -1,7 +1,4 @@
-//! 64-bit VM prover constraint templates.
-//!
-//! This module provides constraint templates for the 64-bit VM prover
-//! using the Goldilocks field.
+//! Goldilocks constraint templates for the 64-bit VM prover.
 
 pub mod cpu;
 pub mod templates;

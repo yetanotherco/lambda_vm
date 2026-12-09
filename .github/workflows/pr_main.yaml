@@ -15,15 +15,58 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
   cancel-in-progress: true
 
+# Layout (12 jobs on a PR, under twenty minutes): Lint (with the kernel host-KATs), Guest ELFs (built once and
+# passed on as an artifact), Build prover tests, ten time-packed prover shards, Executor tests, CLI tests and the
+# Test gate. The critical path is Build, then the longest shard: about 8.5 + 1 + 3 minutes. Every job carries a
+# timeout so an overlong one fails rather than stretching the run, and the shards run under nextest's `ci` profile,
+# which fails any single test past 120 s by name (move it to .config/ci-slow-tests.txt or shrink it).
+
 jobs:
   lint:
     # "Lint" is a required check, don't change the name
     name: Lint
-    runs-on: ubuntu-latest
+    runs-on: lambda-vm-16core
+    timeout-minutes: 12
     if: github.event_name != 'push' || github.actor != 'github-merge-queue[bot]'
     steps:
       - name: Checkout sources
         uses: actions/checkout@v4
+
+      - name: Check SHA-256 model citations
+        run: python3 -B formal_verification/sha256/check_citations.py
+
+      # The device kernels' known-answer gates. `make test-*-host-kat` compiles the
+      # REAL `.cu` sources as host C++ through
+      # `crypto/math-cuda/tests/host_kat/cuda_host_shim.h` and runs them against
+      # external vectors (the official BLAKE3 vectors)
+      # and the committed oracle tables — g++ only, no CUDA, no cargo, seconds. It
+      # is the only per-PR check on the kernel arithmetic: the GPU parity suites
+      # (gpu-tests.yml) run on merge_group alone. Arithmetic only — nvcc
+      # acceptance and everything about execution stay with the GPU tests.
+      - name: BLAKE3 host-KAT (7-round and 6-round arms)
+        run: make test-blake3-host-kat
+
+      - name: Column-major LDE engine host-KAT (NTT passes, coset LDE)
+        run: make test-ntt-cm-host-kat
+
+      - name: WHIR host-KAT (fused round fold, lean first rounds)
+        run: make test-whir-host-kat
+
+      - name: GKR host-KAT (layer rounds over an input layer kept without its padding)
+        run: make test-gkr-host-kat
+
+      - name: Commit-time answers host-KAT (columns' values at one point, one pass)
+        run: make test-eq-dot-host-kat
+
+      - name: Round-slot host-KAT (a round's sums reduced by its last block)
+        run: make test-round-slot-host-kat
+
+      # Second source for the TABLES the BLAKE3 host-KAT trusts: upstream
+      # BLAKE3's portable C with its round loop parameterised, against the
+      # committed 6-round vectors and the Python oracle (cc + python3, both on
+      # the runner).
+      - name: BLAKE3 second-source check of the 6-round tables
+        run: make test-blake3-second-source
 
       - name: Setup Rust Environment
         uses: ./.github/actions/setup-rust
@@ -55,9 +98,36 @@ jobs:
       - name: Check benchmark comment wiring
         run: node scripts/render_bench_comment.js
 
+  # The ASM and Rust guest ELFs, built (or restored from the cache) in this one job and handed to every job that
+  # reads them as the `guest-elfs` artifact. Only this job writes the ELF caches on a PR, so no other job rebuilds
+  # the guests on a miss and no two jobs race to save the same key.
+  guest-elfs:
+    name: Guest ELFs
+    runs-on: lambda-vm-16core
+    timeout-minutes: 10
+    if: github.event_name != 'push' || github.actor != 'github-merge-queue[bot]'
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+
+      - name: Restore or build the guest ELFs
+        uses: ./.github/actions/guest-elfs
+
+      - name: Upload the guest ELFs
+        uses: actions/upload-artifact@v4
+        with:
+          name: guest-elfs
+          path: |
+            executor/program_artifacts/asm
+            executor/program_artifacts/rust
+          if-no-files-found: error
+          retention-days: 1
+
   test-executor:
     name: Executor tests
+    needs: guest-elfs
     runs-on: ubuntu-latest
+    timeout-minutes: 12
     if: github.event_name != 'push' || github.actor != 'github-merge-queue[bot]'
     steps:
       - name: Checkout sources
@@ -84,33 +154,11 @@ jobs:
             . -> target
             tooling/ethrex-tests -> target
 
-      - name: Cache compiled ASM ELF artifacts
-        id: cache-asm-elfs
-        uses: actions/cache@v4
+      - name: Download the guest ELFs
+        uses: actions/download-artifact@v4
         with:
-          path: executor/program_artifacts/asm
-          key: asm-elf-artifacts-${{ hashFiles('executor/programs/asm/**') }}
-
-      - name: Compile ASM programs to ELF
-        if: steps.cache-asm-elfs.outputs.cache-hit != 'true'
-        run: |
-          make compile-programs-asm
-
-      - name: Cache compiled Rust ELF artifacts and build cache
-        id: cache-rust-elfs
-        uses: actions/cache@v4
-        with:
-          path: |
-            executor/program_artifacts/rust
-            executor/shared_target
-          key: rust-elf-artifacts-${{ hashFiles('executor/programs/rust/**', 'executor/programs/riscv64im-lambda-vm-elf.json', 'syscalls/**', 'Makefile') }}
-          restore-keys: |
-            rust-elf-artifacts-
-
-      - name: Compile Rust programs to ELF
-        if: steps.cache-rust-elfs.outputs.cache-hit != 'true'
-        run: |
-          make compile-programs-rust
+          name: guest-elfs
+          path: executor/program_artifacts
 
       - name: Run asm tests (no compile)
         run: |
@@ -132,6 +180,9 @@ jobs:
       - name: Run executor lib unit tests
         run: |
           cargo test --release -p executor --lib
+
+      - name: Run multilinear tests
+        run: cargo test --locked --release -p multilinear --features parallel,test-faults
 
       - name: Run ignored executor tests
         run: |
@@ -156,7 +207,7 @@ jobs:
       #
       # This is `make test-ethrex-offline` spelled out, matching the other test steps
       # in this job: they all bypass make so its dependency check cannot decide the
-      # cache-restored ELFs are stale and trigger a rebuild.
+      # downloaded ELFs are stale and trigger a rebuild.
       - name: Run ethrex host-reference tests (detached workspace)
         run: |
           cd tooling/ethrex-tests && \
@@ -164,7 +215,8 @@ jobs:
 
   test-cli:
     name: CLI tests
-    runs-on: ubuntu-latest
+    runs-on: lambda-vm-16core
+    timeout-minutes: 15
     if: github.event_name != 'push' || github.actor != 'github-merge-queue[bot]'
     steps:
       - name: Checkout sources
@@ -173,14 +225,52 @@ jobs:
       - name: Setup Rust Environment
         uses: ./.github/actions/setup-rust
 
+      # syscalls and ethrex-crypto are detached workspaces with their own target dirs; without them listed here
+      # their debug and release trees compiled cold on every run.
       - name: Cache cargo build artifacts
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: "lambda-vm-cli-test"
           cache-all-crates: "true"
+          workspaces: |
+            . -> target
+            syscalls -> target
+            crypto/ethrex-crypto -> target
 
+      - name: Build the shipped binaries without test faults
+        run: make check-production-binaries
+
+      # In the release profile, so the tests reuse the prover stack the step above built instead of compiling it
+      # again in the dev profile.
       - name: Run CLI tests
-        run: cargo test -p cli
+        run: cargo test --release -p cli
+
+      # This job reads one ASM guest and no Rust guest, so it restores the ASM cache the Guest ELFs job saves (or
+      # builds the ASM programs, seconds) instead of waiting for that job.
+      - name: Restore the ASM guest ELFs
+        id: asm-elfs
+        uses: actions/cache/restore@v4
+        with:
+          path: executor/program_artifacts/asm
+          key: asm-elf-artifacts-${{ hashFiles('executor/programs/asm/**', 'Makefile') }}
+
+      - name: Build the ASM guest ELFs
+        if: steps.asm-elfs.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang lld
+          make compile-programs-asm
+
+      # The verifier runs on the CPU in every build. The CLI built WITHOUT the
+      # cuda feature (the binary `check-production-binaries` built above) proves
+      # a small block and checks it with the host verifier: `prove-base` exits
+      # non-zero unless that verifier accepts (pipefail keeps that exit through
+      # `tee`), and its result line must read `s verified · peak`.
+      - name: Verify a real proof with the CLI built without cuda
+        run: |
+          set -o pipefail
+          cargo build --locked --release -p cli --bin cli
+          target/release/cli prove-base executor/program_artifacts/asm/all_instructions_64.elf | tee prove-base.out
+          grep -q 'host verify [0-9.]* s verified · peak' prove-base.out
 
       - name: Run syscalls host tests (allocator + keccak differential vs sha3)
         run: make test-syscalls
@@ -193,137 +283,37 @@ jobs:
           cargo test --features dlmalloc-alloc
           cargo test --release --features dlmalloc-alloc
 
-      - name: Run ethrex-crypto host tests (hint verify-then-fallback + ecrecover)
+      - name: Run ethrex-crypto host tests (ecrecover + keccak)
         run: make test-ethrex-crypto
 
   # "Test" is a required check — keep this name to avoid branch protection changes.
-  # This gate job passes only when CLI, executor, disk-spill, and prover tests succeed.
+  # It fails when any job it needs failed or was cancelled. A job skipped because a job it needs failed is caught
+  # through that failed job, so a failed Build or Guest ELFs job fails the gate rather than passing as skipped shards.
   test:
     name: Test
     if: always()
-    needs: [test-executor, test-cli, test-prover, test-disk-spill, test-stark-cuda-lib]
+    needs: [lint, guest-elfs, build-prover-tests, test-prover, test-executor, test-cli]
     runs-on: ubuntu-latest
+    timeout-minutes: 3
     steps:
       - name: Check results
-        run: |
-          executor="${{ needs.test-executor.result }}"
-          cli="${{ needs.test-cli.result }}"
-          prover="${{ needs.test-prover.result }}"
-          disk_spill="${{ needs.test-disk-spill.result }}"
-          stark_cuda_lib="${{ needs.test-stark-cuda-lib.result }}"
-
-          echo "test-executor: $executor"
-          echo "test-cli: $cli"
-          echo "test-prover: $prover"
-          echo "test-disk-spill: $disk_spill"
-          echo "test-stark-cuda-lib: $stark_cuda_lib"
-
-          # Allow "success" or "skipped" (skipped on merge queue pushes)
-          if [[ "$executor" != "success" && "$executor" != "skipped" ]]; then
-            exit 1
-          fi
-          if [[ "$cli" != "success" && "$cli" != "skipped" ]]; then
-            exit 1
-          fi
-          if [[ "$prover" != "success" && "$prover" != "skipped" ]]; then
-            exit 1
-          fi
-          if [[ "$disk_spill" != "success" && "$disk_spill" != "skipped" ]]; then
-            exit 1
-          fi
-          if [[ "$stark_cuda_lib" != "success" && "$stark_cuda_lib" != "skipped" ]]; then
-            exit 1
-          fi
-
-  test-disk-spill:
-    name: Disk-spill tests
-    runs-on: ubuntu-latest
-    if: github.event_name != 'push' || github.actor != 'github-merge-queue[bot]'
-    steps:
-      - name: Checkout sources
-        uses: actions/checkout@v4
-
-      - name: Setup Rust Environment
-        uses: ./.github/actions/setup-rust
-
-      - name: Cache cargo build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "lambda-vm-disk-spill"
-          cache-all-crates: "true"
-
-      - name: Cache compiled ASM ELF artifacts
-        id: cache-asm-elfs
-        uses: actions/cache@v4
-        with:
-          path: executor/program_artifacts/asm
-          key: asm-elf-artifacts-${{ hashFiles('executor/programs/asm/**') }}
-
-      - name: Install clang and lld
-        if: steps.cache-asm-elfs.outputs.cache-hit != 'true'
-        run: sudo apt-get update && sudo apt-get install -y clang lld
-
-      - name: Compile ASM programs to ELF
-        if: steps.cache-asm-elfs.outputs.cache-hit != 'true'
-        run: |
-          make compile-programs-asm
-
-      - name: Cache compiled Rust ELF artifacts and build cache
-        id: cache-rust-elfs
-        uses: actions/cache@v4
-        with:
-          path: |
-            executor/program_artifacts/rust
-            executor/shared_target
-          key: rust-elf-artifacts-${{ hashFiles('executor/programs/rust/**', 'executor/programs/riscv64im-lambda-vm-elf.json', 'syscalls/**', 'Makefile') }}
-          restore-keys: |
-            rust-elf-artifacts-
-
-      - name: Compile Rust programs to ELF
-        if: steps.cache-rust-elfs.outputs.cache-hit != 'true'
-        run: |
-          make compile-programs-rust
-
-      - name: Run stark disk-spill tests
-        run: |
-          cargo test --release -p stark --features disk-spill disk_spill
-
-      - name: Run prover disk-spill tests
         env:
-          FORCE_DISK_SPILL: "1"
+          RESULTS: ${{ toJSON(needs) }}
         run: |
-          cargo test --release -p lambda-vm-prover --features disk-spill -- disk_spill count_table_lengths
-
-  test-stark-cuda-lib:
-    name: Stark cuda-feature lib tests
-    runs-on: ubuntu-latest
-    if: github.event_name != 'push' || github.actor != 'github-merge-queue[bot]'
-    steps:
-      - name: Checkout sources
-        uses: actions/checkout@v4
-
-      - name: Setup Rust Environment
-        uses: ./.github/actions/setup-rust
-
-      - name: Cache cargo build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "lambda-vm-stark-cuda-lib"
-          cache-all-crates: "true"
-
-      # The cuda feature gates the logup_gpu module, whose descriptor /
-      # CPU-mirror parity tests are pure CPU (they never touch the driver).
-      # Without nvcc the kernels build as empty PTX stubs, so these run on a
-      # plain runner; GPU-dependent tests are #[ignore] and stay skipped.
-      # Scoped to logup_gpu: the rest of the cuda-feature lib suite dispatches
-      # to the GPU and needs the CUDA driver.
-      - name: Run stark logup_gpu parity tests (no GPU required)
-        run: |
-          cargo test --release -p stark --features cuda --lib logup_gpu
+          echo "$RESULTS" | python3 -c '
+          import json, sys
+          results = {job: need["result"] for job, need in json.load(sys.stdin).items()}
+          for job, result in sorted(results.items()):
+              print(f"{job}: {result}")
+          # "skipped" is allowed: the jobs are skipped on merge-queue pushes to main.
+          bad = sorted(job for job, result in results.items() if result not in ("success", "skipped"))
+          sys.exit(f"failed or cancelled: {bad}" if bad else 0)
+          '
 
   build-prover-tests:
     name: Build prover tests
-    runs-on: ubuntu-latest
+    runs-on: lambda-vm-16core
+    timeout-minutes: 10
     if: github.event_name != 'push' || github.actor != 'github-merge-queue[bot]'
     steps:
       - name: Checkout sources
@@ -346,81 +336,42 @@ jobs:
       - name: Build and archive prover + crypto tests
         run: |
           cargo nextest archive --release \
-            -p lambda-vm-prover -p stark -p crypto -p ecsm \
+            -p lambda-vm-prover -p stark -p crypto -p ecsm -p math \
+            --features lambda-vm-prover/test-security \
             --archive-file prover-tests.tar.zst
+
+      # The prover shards skip the tests listed in .config/ci-slow-tests.txt (they run in full on the project's own
+      # machines). Fails unless the filter skips exactly the listed tests and every test binary keeps a test.
+      - name: Check the slow-test list against the archive
+        run: python3 scripts/ci_slow_tests.py check prover-tests.tar.zst
+
+      # Packs the kept tests into the shards by their recorded seconds (.config/ci-test-times.tsv), longest first.
+      # Fails if a shard is planned past six minutes.
+      - name: Plan the prover shards
+        run: python3 .github/scripts/ci_shards.py plan prover-tests.tar.zst 10 ci-shards
 
       - name: Upload test archive
         uses: actions/upload-artifact@v4
         with:
           name: prover-tests
-          path: prover-tests.tar.zst
+          path: |
+            prover-tests.tar.zst
+            ci-shards/
+          if-no-files-found: error
           retention-days: 1
 
   test-prover:
-    name: Prover tests (${{ matrix.partition }}/4)
-    needs: build-prover-tests
+    name: Prover tests (${{ matrix.partition }}/${{ strategy.job-total }})
+    needs: [build-prover-tests, guest-elfs]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        partition: [1, 2, 3, 4]
+        partition: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     steps:
       - name: Checkout sources
         uses: actions/checkout@v4
-
-      - name: Cache compiled ASM ELF artifacts
-        id: cache-asm-elfs
-        uses: actions/cache@v4
-        with:
-          path: executor/program_artifacts/asm
-          key: asm-elf-artifacts-${{ hashFiles('executor/programs/asm/**') }}
-
-      - name: Install clang and lld
-        if: steps.cache-asm-elfs.outputs.cache-hit != 'true'
-        run: sudo apt-get update && sudo apt-get install -y clang lld
-
-      - name: Compile ASM programs to ELF
-        if: steps.cache-asm-elfs.outputs.cache-hit != 'true'
-        run: |
-          make compile-programs-asm
-
-      - name: Cache compiled Rust ELF artifacts and build cache
-        id: cache-rust-elfs
-        uses: actions/cache@v4
-        with:
-          path: |
-            executor/program_artifacts/rust
-            executor/shared_target
-          key: rust-elf-artifacts-${{ hashFiles('executor/programs/rust/**', 'executor/programs/riscv64im-lambda-vm-elf.json', 'syscalls/**', 'Makefile') }}
-          restore-keys: |
-            rust-elf-artifacts-
-
-      - name: Setup Rust Environment
-        if: steps.cache-rust-elfs.outputs.cache-hit != 'true'
-        uses: ./.github/actions/setup-rust
-
-      - name: Compile Rust programs to ELF
-        if: steps.cache-rust-elfs.outputs.cache-hit != 'true'
-        run: |
-          make compile-programs-rust
-
-      - name: Cache compiled recursion guest ELF artifacts
-        id: cache-recursion-elfs
-        uses: actions/cache@v4
-        with:
-          path: executor/program_artifacts/recursion
-          key: recursion-elf-artifacts-${{ hashFiles('bench_vs/lambda/**', 'prover/src/**', 'prover/Cargo.toml', 'crypto/**/src/**', 'crypto/**/Cargo.toml', 'executor/src/**', 'executor/Cargo.toml', 'syscalls/**', 'executor/programs/riscv64im-lambda-vm-elf.json', 'Makefile') }}
-          restore-keys: |
-            recursion-elf-artifacts-
-
-      - name: Setup Rust Environment (recursion ELFs)
-        if: steps.cache-recursion-elfs.outputs.cache-hit != 'true' && steps.cache-rust-elfs.outputs.cache-hit == 'true'
-        uses: ./.github/actions/setup-rust
-
-      - name: Compile recursion guest ELFs
-        if: steps.cache-recursion-elfs.outputs.cache-hit != 'true'
-        run: |
-          make compile-recursion-elfs
 
       - name: Install nextest
         uses: taiki-e/install-action@v2
@@ -432,67 +383,44 @@ jobs:
         with:
           name: prover-tests
 
-      - name: Run prover tests (shard ${{ matrix.partition }}/4)
+      - name: Download the guest ELFs
+        uses: actions/download-artifact@v4
+        with:
+          name: guest-elfs
+          path: executor/program_artifacts
+
+      # Fails unless the shard's filter selects exactly the tests planned for it, so the ten shards together run
+      # every test the slow-test filter keeps, each once.
+      - name: Check the shard's filter
+        run: python3 .github/scripts/ci_shards.py verify prover-tests.tar.zst ci-shards ${{ matrix.partition }}
+
+      - name: Run prover tests (shard ${{ matrix.partition }}/${{ strategy.job-total }})
         # Shard 1 only: force k > 1 so the per-table admission scheduler really
         # runs several table closures concurrently. ubuntu-latest has 2-4 vCPU
         # and table_parallelism() defaults to (cores / 3).max(1), so every
         # other shard proves with a single driver thread and never exercises
         # the concurrent path or VramGate's blocking path on a PR. The other
-        # three shards keep the default-k coverage. An empty value on those
+        # shards keep the default-k coverage. An empty value on those
         # fails to parse and falls back to the default, so this is inert there.
+        # The project's own machines run the remaining slow fixtures in .config/ci-slow-tests.txt.
         env:
           TABLE_PARALLELISM: ${{ matrix.partition == 1 && '6' || '' }}
         run: |
           cargo nextest run \
+            --profile ci \
             --archive-file prover-tests.tar.zst \
-            --partition hash:${{ matrix.partition }}/4 \
-            --test-threads=1
+            --test-threads=1 \
+            -E "$(cat ci-shards/${{ matrix.partition }}.expr)"
 
   test-prover-comprehensive:
     name: Prover comprehensive tests
-    needs: build-prover-tests
+    needs: [build-prover-tests, guest-elfs]
     if: github.event_name == 'merge_group'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout sources
         uses: actions/checkout@v4
 
-      - name: Cache compiled ASM ELF artifacts
-        id: cache-asm-elfs
-        uses: actions/cache@v4
-        with:
-          path: executor/program_artifacts/asm
-          key: asm-elf-artifacts-${{ hashFiles('executor/programs/asm/**') }}
-
-      - name: Install clang and lld
-        if: steps.cache-asm-elfs.outputs.cache-hit != 'true'
-        run: sudo apt-get update && sudo apt-get install -y clang lld
-
-      - name: Compile ASM programs to ELF
-        if: steps.cache-asm-elfs.outputs.cache-hit != 'true'
-        run: |
-          make compile-programs-asm
-
-      - name: Cache compiled Rust ELF artifacts and build cache
-        id: cache-rust-elfs
-        uses: actions/cache@v4
-        with:
-          path: |
-            executor/program_artifacts/rust
-            executor/shared_target
-          key: rust-elf-artifacts-${{ hashFiles('executor/programs/rust/**', 'executor/programs/riscv64im-lambda-vm-elf.json', 'syscalls/**', 'Makefile') }}
-          restore-keys: |
-            rust-elf-artifacts-
-
-      - name: Setup Rust Environment
-        if: steps.cache-rust-elfs.outputs.cache-hit != 'true'
-        uses: ./.github/actions/setup-rust
-
-      - name: Compile Rust programs to ELF
-        if: steps.cache-rust-elfs.outputs.cache-hit != 'true'
-        run: |
-          make compile-programs-rust
-
       - name: Install nextest
         uses: taiki-e/install-action@v2
         with:
@@ -503,31 +431,24 @@ jobs:
         with:
           name: prover-tests
 
-      - name: Cache compiled recursion guest ELF artifacts
-        id: cache-recursion-elfs
-        uses: actions/cache@v4
+      - name: Download the guest ELFs
+        uses: actions/download-artifact@v4
         with:
-          path: executor/program_artifacts/recursion
-          key: recursion-elf-artifacts-${{ hashFiles('bench_vs/lambda/**', 'prover/src/**', 'prover/Cargo.toml', 'crypto/**/src/**', 'crypto/**/Cargo.toml', 'executor/src/**', 'executor/Cargo.toml', 'syscalls/**', 'executor/programs/riscv64im-lambda-vm-elf.json', 'Makefile') }}
-          restore-keys: |
-            recursion-elf-artifacts-
-
-      - name: Setup Rust Environment (recursion ELFs)
-        if: steps.cache-recursion-elfs.outputs.cache-hit != 'true' && steps.cache-rust-elfs.outputs.cache-hit == 'true'
-        uses: ./.github/actions/setup-rust
-
-      - name: Compile recursion guest ELFs
-        if: steps.cache-recursion-elfs.outputs.cache-hit != 'true'
-        run: |
-          make compile-recursion-elfs
+          name: guest-elfs
+          path: executor/program_artifacts
 
       - name: Run comprehensive prover tests
         run: |
           cargo nextest run \
             --archive-file prover-tests.tar.zst \
             --test-threads=1 \
-            -E 'test(test_prove_elfs_all_instructions_64_full) | test(test_recursion_execute)' \
-            --run-ignored ignored-only
+            --run-ignored ignored-only \
+            -E 'test(=tests::block_whir_b3_tests::a_blake3_base_proves_verifies_and_refuses_its_tampers) | test(=lfm::levels_tests::the_blake3_levels_driver_proves_a_small_block)'
+
+      - name: Check production posture and prover doctests on the host
+        run: |
+          make test-production-posture
+          cargo test --release -p lambda-vm-prover -p stark -p crypto -p ecsm --doc
 
   # Seed ELF caches on refs/heads/main so merge-queue runs can restore them.
   # GitHub Actions caches are branch-scoped: merge_group branches can only read
@@ -542,53 +463,5 @@ jobs:
       - name: Checkout sources
         uses: actions/checkout@v4
 
-      - name: Cache compiled ASM ELF artifacts
-        id: cache-asm-elfs
-        uses: actions/cache@v4
-        with:
-          path: executor/program_artifacts/asm
-          key: asm-elf-artifacts-${{ hashFiles('executor/programs/asm/**') }}
-
-      - name: Install clang and lld
-        if: steps.cache-asm-elfs.outputs.cache-hit != 'true'
-        run: sudo apt-get update && sudo apt-get install -y clang lld
-
-      - name: Compile ASM programs to ELF
-        if: steps.cache-asm-elfs.outputs.cache-hit != 'true'
-        run: make compile-programs-asm
-
-      - name: Cache compiled Rust ELF artifacts and build cache
-        id: cache-rust-elfs
-        uses: actions/cache@v4
-        with:
-          path: |
-            executor/program_artifacts/rust
-            executor/shared_target
-          key: rust-elf-artifacts-${{ hashFiles('executor/programs/rust/**', 'executor/programs/riscv64im-lambda-vm-elf.json', 'syscalls/**', 'Makefile') }}
-          restore-keys: |
-            rust-elf-artifacts-
-
-      - name: Setup Rust Environment
-        if: steps.cache-rust-elfs.outputs.cache-hit != 'true'
-        uses: ./.github/actions/setup-rust
-
-      - name: Compile Rust programs to ELF
-        if: steps.cache-rust-elfs.outputs.cache-hit != 'true'
-        run: make compile-programs-rust
-
-      - name: Cache compiled recursion guest ELF artifacts
-        id: cache-recursion-elfs
-        uses: actions/cache@v4
-        with:
-          path: executor/program_artifacts/recursion
-          key: recursion-elf-artifacts-${{ hashFiles('bench_vs/lambda/**', 'prover/src/**', 'prover/Cargo.toml', 'crypto/**/src/**', 'crypto/**/Cargo.toml', 'executor/src/**', 'executor/Cargo.toml', 'syscalls/**', 'executor/programs/riscv64im-lambda-vm-elf.json', 'Makefile') }}
-          restore-keys: |
-            recursion-elf-artifacts-
-
-      - name: Setup Rust Environment (recursion ELFs)
-        if: steps.cache-recursion-elfs.outputs.cache-hit != 'true' && steps.cache-rust-elfs.outputs.cache-hit == 'true'
-        uses: ./.github/actions/setup-rust
-
-      - name: Compile recursion guest ELFs
-        if: steps.cache-recursion-elfs.outputs.cache-hit != 'true'
-        run: make compile-recursion-elfs
+      - name: Restore or build the guest ELFs
+        uses: ./.github/actions/guest-elfs

@@ -157,7 +157,7 @@ for entry in "${BLOCKS[@]}"; do
     if ! lambda_output=$("$CLI" prove "$ETHREX_ELF" \
             -o "$proof_file" \
             --private-input "$input_path" \
-            --time --cycles 2>"$stderr_file"); then
+            --time 2>"$stderr_file"); then
         echo -e "  ${RED}[Lambda VM] FAILED:${NC}"
         cat "$stderr_file"
         exit 1
@@ -165,13 +165,15 @@ for entry in "${BLOCKS[@]}"; do
     rm -f "$proof_file"
 
     lambda_time=$(printf "%s\n" "$lambda_output" | extract_proving_time)
-    lambda_cycles=$(printf "%s\n" "$lambda_output" | extract_cycles)
 
     if [ -z "$lambda_time" ]; then
         echo -e "  ${RED}[Lambda VM] FAILED: could not parse proving time${NC}"
         printf "%s\n" "$lambda_output"
         exit 1
     fi
+
+    execute_output=$("$CLI" execute "$ETHREX_ELF" --private-input "$input_path" --cycles)
+    lambda_cycles=$(printf "%s\n" "$execute_output" | extract_cycles)
     if [ -z "$lambda_cycles" ]; then
         lambda_cycles="n/a"
     fi

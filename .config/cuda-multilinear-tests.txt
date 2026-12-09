@@ -1,0 +1,11 @@
+# The integration binaries cover device kernels, dispatch and fallback.
+multilinear::* *
+
+# CUDA-specific unit tests and tests that exercise device residency or dispatch.
+multilinear gpu::lean_rounds_default_to_auto_and_zero_materialises_up_front
+multilinear gpu::streamed_quiet_decline_tests::a_streamed_commit_declines_quietly_before_the_card_is_asked
+multilinear gpu::tests::the_big_batch_gate_is_where_a_round_drops_below_64k_threads
+multilinear gpu_fused::tests::a_tree_timeout_leaves_the_opening_signal_for_the_zerocheck
+multilinear gpu_fused::tests::a_zerocheck_retries_once_when_the_opening_releases_its_room
+multilinear lean_tiles::tests::the_device_fits_what_the_plan_fits
+multilinear whir_commit::tests::the_card_rehashes_a_retired_trees_blocks_to_the_host_paths

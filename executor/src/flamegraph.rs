@@ -350,15 +350,37 @@ pub fn run_with_flamegraph(
     private_inputs: Vec<u8>,
     cycle_budget: Option<u64>,
     on_chunk: impl FnMut(u64, &FlamegraphGenerator),
-) -> (FlamegraphGenerator, Result<u64, FlamegraphDriveError>) {
+) -> (
+    FlamegraphGenerator,
+    Result<FlamegraphRun, FlamegraphDriveError>,
+) {
     let symbols = SymbolTable::parse(elf_bytes);
     let mut generator = FlamegraphGenerator::new(symbols, program.entry_point);
     let mut executor = match Executor::new(program, private_inputs) {
         Ok(executor) => executor,
         Err(e) => return (generator, Err(e.into())),
     };
-    let result = drive_with_flamegraph(&mut executor, &mut generator, cycle_budget, on_chunk);
+    let result = drive_with_flamegraph(&mut executor, &mut generator, cycle_budget, on_chunk)
+        .and_then(|cycles| {
+            // pc 0 is the halted state (only the halt call enters it); a run
+            // stopped by the cycle budget has no exit code yet.
+            let exit_code = if executor.pc() == 0 {
+                Some(executor.finish()?.register_values.0)
+            } else {
+                None
+            };
+            Ok(FlamegraphRun { cycles, exit_code })
+        });
     (generator, result)
+}
+
+/// How a [`run_with_flamegraph`] run ended: its cycles, and the program's
+/// exit code (`a0` at the halt call) when it halted — `None` when the cycle
+/// budget stopped it first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlamegraphRun {
+    pub cycles: u64,
+    pub exit_code: Option<i64>,
 }
 
 /// Demangle a Rust symbol name using the official rustc-demangle crate.

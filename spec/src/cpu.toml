@@ -262,6 +262,12 @@ poly = ["*", "word_instr", "ECALL"]
 
 [[constraints.decode]]
 kind = "arith"
+constraint = "$#`word_instr` => #`ALU = 0`$"
+desc = "A word delegate row sends no ALU lookup: CPU32 sends the operation's"
+poly = ["*", "word_instr", "ALU"]
+
+[[constraints.decode]]
+kind = "arith"
 constraint = "$#`word_instr` => #`read_register1 = 0`$"
 poly = ["*", "word_instr", "read_register1"]
 
@@ -534,6 +540,13 @@ input = ["pc", ["arr", ["*", 2, "half_instruction_length"], 0]]
 output = "rvd"
 cond = "BRANCH"
 desc = "Compute the next instruction address in `rvd` when BRANCH is active to enable JALR"
+
+[[constraints.branch]]
+kind = "arith"
+constraint = "$#`BRANCH` and #`JALR` => #`rvd` = #`res`$"
+desc = "The link a JAL/JALR writes is `res`'s range-checked halves, which the ADD template's `IS_WORD[sum[i]]` assumption needs"
+poly = ["*", "BRANCH", "JALR", ["-", ["idx", "rvd", "i"], ["idx", ["cast", "res", "DWordWL"], "i"]]]
+iter = ["i", 0, 1]
 
 
 [[constraint_groups]]

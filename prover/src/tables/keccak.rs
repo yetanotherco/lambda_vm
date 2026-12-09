@@ -1,525 +1,359 @@
-//! KECCAK core chip — handles ECALL, memory I/O, and delegation to the round chip.
+//! The Keccak-256 sponge KECCAK_W (`super::keccak_w`) proves: the call's rows
+//! ([`KeccakOperation`], [`sponge_ops`]), the row cap the counting argument needs
+//! ([`SPONGE_MAX_ROWS`]) and the sponge rules ([`emit_sponge_rules`]).
 //!
-//! One row per keccak permutation call. Reads/writes 25 u64 lanes from/to memory,
-//! sends input state to the round chip via the Keccak bus, and receives the output
-//! state after 24 rounds.
+//! The FULL and PART selectors form a byte prefix and gate memory reads; KECCAK_W's placement
+//! writes the MSG cells past the input as zero ([`emit_sponge_rules`]). The first gap inserts 0x01
+//! and LAST inserts 0x80 on byte 135, combining when both land there. Thus the XOR absorbs exactly
+//! the padded input.
 //!
-//! ## Column layout (486 columns)
-//!
-//! | Group          | Size | Description                                    |
-//! |----------------|------|------------------------------------------------|
-//! | timestamp      |    2 | DWordWL                                        |
-//! | addr           |    8 | State address as DWordBL (8 bytes)             |
-//! | input_state    |  200 | Input state bytes [5][5][8]                    |
-//! | output_state   |  200 | Output state bytes [5][5][8]                   |
-//! | state_ptr      |   75 | Per-lane DWordWHH addresses [25][3]            |
-//! | mu             |    1 | Multiplicity flag                              |
+//! The high length word is zero. COUNT drops by 136, and the last row's mask has COUNT bytes, at
+//! most 135. Both block and STARK table height caps keep the chain below [`SPONGE_MAX_ROWS`]. This
+//! keeps the count difference in integer range and the index from wrapping. Without that bound,
+//! field wrap could change the chain length or reuse a round key.
 
-use executor::vm::instruction::execution::KECCAK_SYSCALL_NUMBER;
-use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity, Packing};
-use stark::trace::TraceTable;
+use executor::vm::instruction::execution::KECCAK256_RATE_BYTES;
+use stark::constraints::builder::ConstraintBuilder;
 
-use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
+use super::types::{GoldilocksExtension, GoldilocksField};
 
-use super::is_wh::{IsWhKey, is_whh};
-use super::types::{BusId, FE, GoldilocksExtension, GoldilocksField, VmTable, alu_op};
-use crate::constraints::templates::{AddOperand, INV_SHIFT_32};
-
-// =========================================================================
-// Column indices
-// =========================================================================
-
-pub mod cols {
-    pub const TIMESTAMP_0: usize = 0;
-    pub const TIMESTAMP_1: usize = 1;
-
-    // addr[8] — state address as 8 bytes (DWordBL)
-    pub const ADDR: usize = 2;
-
-    // input_state[5][5][8] = 200 bytes
-    pub const INPUT_STATE: usize = ADDR + 8; // 10
-
-    // output_state[5][5][8] = 200 bytes
-    pub const OUTPUT_STATE: usize = INPUT_STATE + 200; // 210
-
-    // state_ptr[25][3] = 75 columns (DWordWHH per lane: half_lo, half_mid, word_hi)
-    pub const STATE_PTR: usize = OUTPUT_STATE + 200; // 410
-
-    pub const MU: usize = STATE_PTR + 75; // 485
-
-    pub const NUM_COLUMNS: usize = MU + 1; // 486
-
-    // -------------------------------------------------------------------------
-    // Index helpers
-    // -------------------------------------------------------------------------
-
-    #[inline]
-    pub const fn addr(byte: usize) -> usize {
-        ADDR + byte
-    }
-
-    /// Index into input_state[x][y][byte]
-    #[inline]
-    pub const fn input_state(x: usize, y: usize, byte: usize) -> usize {
-        INPUT_STATE + (x + 5 * y) * 8 + byte
-    }
-
-    /// Index into output_state[x][y][byte]
-    #[inline]
-    pub const fn output_state(x: usize, y: usize, byte: usize) -> usize {
-        OUTPUT_STATE + (x + 5 * y) * 8 + byte
-    }
-
-    /// Index into state_ptr[lane_idx][limb] (DWordWHH = [half_lo, half_mid, word_hi])
-    #[inline]
-    pub const fn state_ptr(lane_idx: usize, limb: usize) -> usize {
-        STATE_PTR + lane_idx * 3 + limb
-    }
-}
+/// Bytes of a block (the rate).
+pub const RATE: usize = 136;
+/// Lanes of a block.
+pub const RATE_LANES: usize = 17;
 
 // =========================================================================
 // Operation struct
 // =========================================================================
 
+/// One KECCAK row: one permutation.
+///
+/// `timestamp` is the row's Keccak-bus key as a `DWordWL`: `T | j << 32` for
+/// block `j` of a Keccak-256 call at `T` (`TIMESTAMP_0 = T`, `TIMESTAMP_1 = j`).
+/// Every row is such a block: no call permutes a state in memory. The round
+/// chip's rows are built from the same field, so they carry the same key.
 #[derive(Debug, Clone)]
 pub struct KeccakOperation {
     pub timestamp: u64,
+    /// 0: every row is a sponge row (no call permutes a state in memory).
     pub state_addr: u64,
     pub input: [u64; 25],
     pub output: [u64; 25],
+    /// `Some` on a sponge row (block of a `keccak256` call).
+    pub sponge: Option<SpongeRow>,
 }
 
-/// The `IS_WH` sends of the KECCAK table: one per lane of every call, the top
-/// 48 bits of `state_ptr[lane] = state_addr + 8·lane` (`keccak:c:range_state_ptr`).
-pub fn is_wh_keys(ops: &[KeccakOperation]) -> impl Iterator<Item = IsWhKey> + '_ {
-    ops.iter().flat_map(|op| {
-        (0..25u64).map(move |lane_idx| {
-            let ptr = op
-                .state_addr
-                .checked_add(lane_idx * 8)
-                .expect("keccak state address range must be validated by the executor");
-            IsWhKey::of_dword(ptr)
+/// What a sponge row holds beyond the permutation.
+#[derive(Debug, Clone)]
+pub struct SpongeRow {
+    /// Address of this row's block (`ptr + 136·j`).
+    pub src: u64,
+    /// Digest address (`x12`).
+    pub out: u64,
+    /// Input bytes left before this block (`len − 136·j`).
+    pub count: u64,
+    pub first: bool,
+    pub last: bool,
+    /// The block's input bytes, zero past the input.
+    pub msg: [u8; 136],
+    /// The read mask `s`: `s[i]` = byte `i` of the block is input and read. All
+    /// 136 on a row that is not the last, the first `count` on the last.
+    pub mask: [bool; 136],
+    /// Under the word memory format, the block's words as the walk read them
+    /// (`tables::keccak_w`); `None` under any other.
+    pub words: Option<Box<super::keccak_w::SpongeWords>>,
+}
+
+impl SpongeRow {
+    /// The read mask of a block holding `taken` input bytes.
+    pub fn prefix(taken: usize) -> [bool; 136] {
+        std::array::from_fn(|i| i < taken)
+    }
+
+    /// Input bytes the block reads.
+    pub fn taken(&self) -> usize {
+        self.mask.iter().filter(|&&s| s).count()
+    }
+
+    /// `FULL[k]`: the whole lane is read as one access.
+    pub fn full(&self, lane: usize) -> bool {
+        self.mask[8 * lane..8 * lane + 8].iter().all(|&s| s)
+    }
+
+    /// `PART[k][b]`: byte `b < 7` of lane `k` is read alone (the lane is not whole).
+    pub fn part(&self, lane: usize, byte: usize) -> bool {
+        !self.full(lane) && self.mask[8 * lane + byte]
+    }
+
+    /// The padded block, the chip's linear form `m'_i = msg_i + s_{i−1} − s_i
+    /// + [i = 135]·0x80·last` (`s_{−1} = 1`): on a prefix mask, the input bytes,
+    /// then on the last row `0x01` right after them and `0x80` on byte 135.
+    pub fn padded(&self) -> [u8; 136] {
+        std::array::from_fn(|i| {
+            let before = if i == 0 { true } else { self.mask[i - 1] };
+            let mut v = i32::from(self.msg[i]) + i32::from(before) - i32::from(self.mask[i]);
+            if i == RATE - 1 && self.last {
+                v += 0x80;
+            }
+            v as u8
         })
-    })
+    }
 }
 
-// =========================================================================
-// Trace generation
-// =========================================================================
-
-pub fn generate_keccak_trace(
-    ops: &[KeccakOperation],
-) -> TraceTable<GoldilocksField, GoldilocksExtension> {
-    let n = ops.len();
-    let num_rows = n.next_power_of_two().max(4);
-    let mut trace = TraceTable::new_main(
-        crate::tables::types::zeroed_fe_vec(num_rows * cols::NUM_COLUMNS),
-        cols::NUM_COLUMNS,
-        1,
-    );
-    let table = &mut trace.main_table;
-
-    for (row_idx, op) in ops.iter().enumerate() {
-        // Timestamp
-        table.set_dword_wl(row_idx, cols::TIMESTAMP_0, op.timestamp);
-
-        // Address as 8 bytes
-        table.set_dword_bl(row_idx, cols::addr(0), op.state_addr);
-
-        // Input state as bytes
-        for x in 0..5 {
-            for y in 0..5 {
-                let lane = op.input[x + 5 * y];
-                table.set_dword_bl(row_idx, cols::input_state(x, y, 0), lane);
-            }
-        }
-
-        // Output state as bytes
-        for x in 0..5 {
-            for y in 0..5 {
-                let lane = op.output[x + 5 * y];
-                table.set_dword_bl(row_idx, cols::output_state(x, y, 0), lane);
-            }
-        }
-
-        // State pointers: state_ptr[lane] = addr + 8 * lane_idx
-        for lane_idx in 0..25 {
-            let ptr = op
-                .state_addr
-                .checked_add(lane_idx as u64 * 8)
-                .expect("keccak state address range must be validated by the executor");
-            table.set_dword_whh(row_idx, cols::state_ptr(lane_idx, 0), ptr);
-        }
-
-        // mu = 1 (real row)
-        table.set_fe(row_idx, cols::MU, FE::one());
+impl KeccakOperation {
+    /// The previous permutation's output rate on a sponge row: this row's input
+    /// with the padded block XORed back out (zero on the first row).
+    pub fn sponge_prev(&self, sponge: &SpongeRow) -> [u8; 136] {
+        let padded = sponge.padded();
+        std::array::from_fn(|i| ((self.input[i / 8] >> (8 * (i % 8))) as u8) ^ padded[i])
     }
-
-    // Padding rows: state_ptr[lane][0] = 8 * lane_idx (per spec keccak.toml pad).
-    // half_mid and word_hi stay zero since 8*24 = 192 fits in half_lo.
-    // mu = 0 gates all bus interactions and the ADD constraint, so these values
-    // only need to satisfy the pad requirement, not reconstruct a real address.
-    for row_idx in n..num_rows {
-        for lane_idx in 0..25 {
-            table.set_u64(row_idx, cols::state_ptr(lane_idx, 0), (lane_idx as u64) * 8);
-        }
-    }
-
-    trace
 }
 
-// =========================================================================
-// Bus interactions
-// =========================================================================
-
-pub fn bus_interactions() -> Vec<BusInteraction> {
-    let syscall_lo = KECCAK_SYSCALL_NUMBER & 0xFFFF_FFFF;
-    let syscall_hi = KECCAK_SYSCALL_NUMBER >> 32;
-    let mut interactions = Vec::with_capacity(84);
-
-    // 1. ECALL receiver (shared bus, per spec keccak:c:output)
-    // Payload: [ts_lo, ts_hi, syscall_lo32, syscall_hi32] in DWordWL [lo, hi]
-    // ordering, matching the CPU ECALL sender shared with HALT/COPY/ECSM/HINT.
-    interactions.push(BusInteraction::receiver(
-        BusId::Ecall,
-        Multiplicity::Column(cols::MU),
-        vec![
-            BusValue::Packed {
-                start_column: cols::TIMESTAMP_0,
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::TIMESTAMP_1,
-                packing: Packing::Direct,
-            },
-            BusValue::constant(syscall_lo),
-            BusValue::constant(syscall_hi),
-        ],
-    ));
-
-    // 2. MEMW read_addr: read register x10 to bind addr (per spec keccak:c:read_addr)
-    // Format: [old[8], is_register=1, base_addr=[20,0], value[8], ts, ts_hi, write2=1, write4=0, write8=0]
-    // For register read: old = value = addr as WL + 6 zeros
-    {
-        // addr as DWordWL from DWordBL bytes: lo32 = sum(addr[0..4] * 256^i), hi32 = sum(addr[4..8] * 256^i)
-        let addr_lo = BusValue::linear(vec![
-            LinearTerm::Column {
-                coefficient: 1,
-                column: cols::addr(0),
-            },
-            LinearTerm::Column {
-                coefficient: 256,
-                column: cols::addr(1),
-            },
-            LinearTerm::Column {
-                coefficient: 65536,
-                column: cols::addr(2),
-            },
-            LinearTerm::Column {
-                coefficient: 16777216,
-                column: cols::addr(3),
-            },
-        ]);
-        let addr_hi = BusValue::linear(vec![
-            LinearTerm::Column {
-                coefficient: 1,
-                column: cols::addr(4),
-            },
-            LinearTerm::Column {
-                coefficient: 256,
-                column: cols::addr(5),
-            },
-            LinearTerm::Column {
-                coefficient: 65536,
-                column: cols::addr(6),
-            },
-            LinearTerm::Column {
-                coefficient: 16777216,
-                column: cols::addr(7),
-            },
-        ]);
-        let mut values = Vec::with_capacity(24);
-        // old[0..7] = addr as WL + 6 zeros
-        values.push(addr_lo.clone());
-        values.push(addr_hi.clone());
-        for _ in 2..8 {
-            values.push(BusValue::constant(0));
-        }
-        // is_register = 1
-        values.push(BusValue::constant(1));
-        // base_address = 2*10 = 20 (register x10)
-        values.push(BusValue::constant(20));
-        values.push(BusValue::constant(0));
-        // value[0..7] = same as old (read)
-        values.push(addr_lo);
-        values.push(addr_hi);
-        for _ in 2..8 {
-            values.push(BusValue::constant(0));
-        }
-        // timestamp
-        values.push(BusValue::Packed {
-            start_column: cols::TIMESTAMP_0,
-            packing: Packing::Direct,
-        });
-        values.push(BusValue::Packed {
-            start_column: cols::TIMESTAMP_1,
-            packing: Packing::Direct,
-        });
-        // write2=1, write4=0, write8=0 (register access)
-        values.push(BusValue::constant(1));
-        values.push(BusValue::constant(0));
-        values.push(BusValue::constant(0));
-        interactions.push(BusInteraction::sender(
-            BusId::Memw,
-            Multiplicity::Column(cols::MU),
-            values,
-        ));
-    }
-
-    // 2. Keccak bus: send (timestamp, 0, input_state[200])
-    // Per spec keccak.toml: input = ["timestamp", 0, "input_state"] where
-    // input_state is [[[Byte, 8], 5], 5] — 200 Byte elements, each its own
-    // bus element (no packing).
-    {
-        let mut values = vec![
-            BusValue::Packed {
-                start_column: cols::TIMESTAMP_0,
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::TIMESTAMP_1,
-                packing: Packing::Direct,
-            },
-            BusValue::constant(0), // round = 0
-        ];
-        for x in 0..5 {
-            for y in 0..5 {
-                for b in 0..8 {
-                    values.push(BusValue::Packed {
-                        start_column: cols::input_state(x, y, b),
-                        packing: Packing::Direct,
-                    });
-                }
+/// The KECCAK rows of one `keccak256` call at timestamp `t` over `input`, at
+/// `ptr` with the digest at `out`: one per permutation, from the executor's own
+/// [`executor::vm::instruction::execution::keccak256_permutations`].
+pub fn sponge_ops(t: u64, ptr: u64, out: u64, input: &[u8]) -> Vec<KeccakOperation> {
+    use executor::vm::instruction::execution::keccak256_permutations;
+    let rate = KECCAK256_RATE_BYTES as usize;
+    let perms = keccak256_permutations(input);
+    let n = perms.len();
+    perms
+        .into_iter()
+        .enumerate()
+        .map(|(j, (start, end))| {
+            let begin = j * rate;
+            let take = input.len().saturating_sub(begin).min(rate);
+            let mut msg = [0u8; 136];
+            msg[..take].copy_from_slice(&input[begin..begin + take]);
+            KeccakOperation {
+                timestamp: t | ((j as u64) << 32),
+                state_addr: 0,
+                input: start,
+                output: end,
+                sponge: Some(SpongeRow {
+                    src: ptr.wrapping_add((j * rate) as u64),
+                    out,
+                    count: (input.len() - begin) as u64,
+                    first: j == 0,
+                    last: j + 1 == n,
+                    msg,
+                    mask: SpongeRow::prefix(take),
+                    words: None,
+                }),
             }
-        }
-        interactions.push(BusInteraction::sender(
-            BusId::Keccak,
-            Multiplicity::Column(cols::MU),
-            values,
-        ));
-    }
-
-    // 3. Keccak bus: receive (timestamp, 24, output_state[200])
-    {
-        let mut values = vec![
-            BusValue::Packed {
-                start_column: cols::TIMESTAMP_0,
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::TIMESTAMP_1,
-                packing: Packing::Direct,
-            },
-            BusValue::constant(24), // round = 24
-        ];
-        for x in 0..5 {
-            for y in 0..5 {
-                for b in 0..8 {
-                    values.push(BusValue::Packed {
-                        start_column: cols::output_state(x, y, b),
-                        packing: Packing::Direct,
-                    });
-                }
-            }
-        }
-        interactions.push(BusInteraction::receiver(
-            BusId::Keccak,
-            Multiplicity::Column(cols::MU),
-            values,
-        ));
-    }
-
-    // 4. IS_WHH range checks on state_ptr (keccak:c:range_state_ptr): IS_WH on the
-    // top 48 bits and IS_HALF on half_lo, 50 interactions. μ is a bit (idx 51 below),
-    // as the template's `cond: Bit` requires.
-    for lane_idx in 0..25 {
-        interactions.extend(is_whh(
-            cols::state_ptr(lane_idx, 0),
-            Multiplicity::Column(cols::MU),
-        ));
-    }
-
-    // 5. Alignment: addr[0] & 7 = 0, which enforces addr % 8 == 0.
-    interactions.push(BusInteraction::sender(
-        BusId::ByteAlu,
-        Multiplicity::Column(cols::MU),
-        vec![
-            BusValue::constant(alu_op::AND as u64),
-            BusValue::Packed {
-                start_column: cols::addr(0),
-                packing: Packing::Direct,
-            },
-            BusValue::constant(7),
-            BusValue::constant(0),
-        ],
-    ));
-
-    // 6. Range-check every addr byte (4 ARE_BYTES pairs). The addr columns are
-    // reconstructed as a linear combination (addr_lo = b0 + 256*b1 + 65536*b2 +
-    // 2^24*b3, etc.) for the MEMW lookup and the no-overflow / alignment
-    // constraints. Without an explicit byte range check on each cell, an
-    // attacker can keep the field-element value of that linear combination
-    // correct while encoding arbitrary non-byte values in the individual cells
-    // (e.g. addr[0]=0, addr[1]=V_lo * 256^{-1} mod p), bypassing the alignment
-    // check. Spec emits 8 IS_BYTE templates; we merge `(addr[2i], addr[2i+1])`.
-    for i in 0..4 {
-        interactions.push(BusInteraction::sender(
-            BusId::AreBytes,
-            Multiplicity::Column(cols::MU),
-            vec![
-                BusValue::Packed {
-                    start_column: cols::addr(2 * i),
-                    packing: Packing::Direct,
-                },
-                BusValue::Packed {
-                    start_column: cols::addr(2 * i + 1),
-                    packing: Packing::Direct,
-                },
-            ],
-        ));
-    }
-
-    // 7. MEMW interactions: 25 combined read+write per lane (per spec)
-    // Format: [old[8], is_register, addr_lo32, addr_hi32, value[8], ts[2], w2, w4, w8] = 24
-    // old = input_state (read), value = output_state (write)
-    for lane_idx in 0..25 {
-        let x = lane_idx % 5;
-        let y = lane_idx / 5;
-
-        // Address as DWordWL: lo32 = half_lo + 2^16*half_mid, hi32 = word_hi
-        let addr_lo = BusValue::linear(vec![
-            LinearTerm::Column {
-                coefficient: 1,
-                column: cols::state_ptr(lane_idx, 0),
-            },
-            LinearTerm::Column {
-                coefficient: 65536,
-                column: cols::state_ptr(lane_idx, 1),
-            },
-        ]);
-        let addr_hi = BusValue::Packed {
-            start_column: cols::state_ptr(lane_idx, 2),
-            packing: Packing::Direct,
-        };
-
-        let mut values = Vec::with_capacity(24);
-        // old[0..8] = input_state bytes (the value being read)
-        for b in 0..8 {
-            values.push(BusValue::Packed {
-                start_column: cols::input_state(x, y, b),
-                packing: Packing::Direct,
-            });
-        }
-        // is_register = 0
-        values.push(BusValue::constant(0));
-        // address as DWordWL
-        values.push(addr_lo);
-        values.push(addr_hi);
-        // value[0..8] = output_state bytes (the value being written)
-        for b in 0..8 {
-            values.push(BusValue::Packed {
-                start_column: cols::output_state(x, y, b),
-                packing: Packing::Direct,
-            });
-        }
-        // timestamp
-        values.push(BusValue::Packed {
-            start_column: cols::TIMESTAMP_0,
-            packing: Packing::Direct,
-        });
-        values.push(BusValue::Packed {
-            start_column: cols::TIMESTAMP_1,
-            packing: Packing::Direct,
-        });
-        // write2=0, write4=0, write8=1
-        values.push(BusValue::constant(0));
-        values.push(BusValue::constant(0));
-        values.push(BusValue::constant(1));
-
-        interactions.push(BusInteraction::sender(
-            BusId::Memw,
-            Multiplicity::Column(cols::MU),
-            values,
-        ));
-    }
-
-    interactions
+        })
+        .collect()
 }
 
-// =========================================================================
-// Single-source constraint set (ConstraintBuilder front-end)
-// =========================================================================
+/// The most KECCAK rows one proof may hold for the sponge mode's counting
+/// argument (module docs): with `N` rows, `len − 136·J` stays in
+/// `(−136·N, 2^32)`, which must not reach `p ≈ 2^64`; and the block index must
+/// not wrap. 2^40 leaves a margin of 2^16 over what either needs. A cap that
+/// lets one proof hold more KECCAK rows has to stay under this; `block_whir`
+/// asserts its own at compile time.
+pub const SPONGE_MAX_ROWS: u128 = 1 << 40;
 
-/// The KECCAK core table's 52 transition constraints as a single [`ConstraintSet`]:
-/// - idx 0-49: for `lane_idx ∈ 0..25`, the `ADD` carry pair (gated on `μ`)
-///   enforcing `state_ptr[lane] = addr + 8·lane_idx` (`addr` DWordBL,
-///   `state_ptr` DWordWHH);
-/// - idx 50:   `μ · carry_1 = 0` (top-lane no-overflow), where `carry_1` is the
-///   high carry of `addr + 192 = state_ptr[24]`;
-/// - idx 51:   `μ · (1 − μ) = 0` (MuIsBit).
-#[derive(Clone, Copy)]
-pub struct KeccakConstraints;
+// The sponge's round-chip key is `(T, j)`: the block index `j` sits where a
+// timestamp's high word would be. That holds because every CPU timestamp has a
+// high word of 0, which the CPU's row cap gives (the last row's last slot is
+// `4·MAX_CPU_ROWS + 3`). Raising the cap past this bound needs the key changed
+// first.
+const _: () = assert!(
+    super::cpu::TIMESTAMP_STRIDE * super::cpu::MAX_CPU_ROWS + (super::cpu::TIMESTAMP_STRIDE - 1)
+        < 1u64 << 32,
+    "a CPU timestamp would reach 2^32: the keccak256 sponge's round-chip key (T, block index) \
+     would no longer hold T in its low word"
+);
 
-impl ConstraintSet<GoldilocksField, GoldilocksExtension> for KeccakConstraints {
-    fn max_degree(&self) -> usize {
-        3
+/// The sponge mode's checks by what they stop, so a test can leave one out and
+/// show the forgery it stops then passes (`keccak_w_tests`). Outside the tests
+/// [`dropped`] is always `false`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SpongeCheck {
+    /// `(FIRST + LAST)(1 − MU_S) = 0` (idx 57).
+    FlagsOnSponge,
+    /// `FULL`, `PART` bits.
+    MaskBits,
+    /// `FULL_k · PART_{k,b} = 0`.
+    OneRead,
+    /// The mask is a prefix.
+    Prefix,
+    /// No read off a sponge row.
+    ReadsOnSponge,
+    /// A row that is not last reads a whole block.
+    FullUnlessLast,
+    /// The last block holds at most 135 bytes.
+    LastNotFull,
+    /// The last block holds exactly `COUNT` bytes.
+    CountOnLast,
+    /// The first row is block 0.
+    FirstBlock,
+    /// The first row starts from the zero state.
+    FirstState,
+    /// `SRC_END` and `OUT_END` hold the addresses' ends; `SRC_END + 1` is also
+    /// the next block's address on the link.
+    AddressHalves,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The checks a test leaves out ([`SpongeCheck`]), one bit each; set
+    /// through [`leave_out`].
+    pub(crate) static DROPPED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether a test left `check` out; never outside the tests.
+#[inline(always)]
+pub(crate) fn dropped(check: SpongeCheck) -> bool {
+    #[cfg(test)]
+    {
+        let bits = DROPPED.with(|d| d.get());
+        bits & (1 << check as u32) != 0
     }
+    #[cfg(not(test))]
+    {
+        let _ = check;
+        false
+    }
+}
 
-    fn eval<B: ConstraintBuilder<GoldilocksField, GoldilocksExtension>>(&self, b: &mut B) {
-        use crate::constraints::templates::emit_add_pair;
+/// Leaves `checks` out on this thread until the next call (an empty slice puts
+/// every check back).
+#[cfg(test)]
+pub(crate) fn leave_out(checks: &[SpongeCheck]) {
+    let bits = checks.iter().fold(0u32, |a, c| a | (1 << *c as u32));
+    DROPPED.with(|d| d.set(bits));
+}
 
-        // idx 0-49: state_ptr[lane] = addr + 8*lane_idx (gated on μ).
-        for lane_idx in 0..25 {
-            let offset = (lane_idx * 8) as i64;
-            emit_add_pair(
-                b,
-                lane_idx * 2,
-                &[cols::MU],
-                &AddOperand::from_dword_bl(cols::ADDR),
-                &AddOperand::constant(offset),
-                &AddOperand::from_dword_whh(cols::state_ptr(lane_idx, 0)),
-            );
+/// Recomputes a call's permutations from its rows' masks and messages, starting
+/// from `start`: a test's forgery made consistent with the round chip.
+#[cfg(test)]
+pub(crate) fn rechain(rows: &mut [KeccakOperation], start: [u64; 25]) {
+    use executor::vm::instruction::execution::keccak_f1600;
+    let mut state = start;
+    for row in rows {
+        let padded = row.sponge.as_ref().expect("a sponge row").padded();
+        for (lane, chunk) in state.iter_mut().zip(padded.chunks_exact(8)) {
+            *lane ^= u64::from_le_bytes(chunk.try_into().expect("8 bytes"));
         }
-
-        // idx 50: μ · carry_1 (top-lane no-overflow).
-        let c256 = b.const_base(256);
-        let c65536 = b.const_base(65536);
-        let c16777216 = b.const_base(16777216);
-        let addr_lo = b.main(0, cols::addr(0))
-            + b.main(0, cols::addr(1)) * c256.clone()
-            + b.main(0, cols::addr(2)) * c65536.clone()
-            + b.main(0, cols::addr(3)) * c16777216.clone();
-        let addr_hi = b.main(0, cols::addr(4))
-            + b.main(0, cols::addr(5)) * c256
-            + b.main(0, cols::addr(6)) * c65536.clone()
-            + b.main(0, cols::addr(7)) * c16777216;
-        let ptr_lo = b.main(0, cols::state_ptr(24, 0)) + b.main(0, cols::state_ptr(24, 1)) * c65536;
-        let ptr_hi = b.main(0, cols::state_ptr(24, 2));
-
-        let inv_2_32 = b.const_base(INV_SHIFT_32);
-        let c192 = b.const_base(192);
-        let carry_0 = (addr_lo + c192 - ptr_lo) * inv_2_32.clone();
-        let carry_1 = (addr_hi + carry_0 - ptr_hi) * inv_2_32;
-        let mu = b.main(0, cols::MU);
-        b.emit_base(50, mu * carry_1);
-
-        // idx 51: MuIsBit — μ·(1−μ). Every other constraint and bus send is
-        // weighted by μ, so μ ≠ 0 is indistinguishable from μ = 1 at the
-        // constraint level, while on the bus a μ = −1 row inverts a range check
-        // (carrier). KECCAK does not deduplicate (one row per hash, μ ∈ {0,1}),
-        // so the bit constraint is honest and forbids μ = −1.
-        let mu = b.main(0, cols::MU);
-        let one = b.one();
-        b.emit_base(51, mu.clone() * (one - mu));
+        row.input = state;
+        keccak_f1600(&mut state);
+        row.output = state;
     }
+}
+
+/// The columns the sponge rules read ([`emit_sponge_rules`]): KECCAK_W's
+/// (`tables::keccak_w`).
+pub(crate) struct SpongeColumns {
+    /// The column that marks a sponge row: KECCAK_W's `MU`.
+    pub sponge: usize,
+    pub first: usize,
+    pub last: usize,
+    pub count: usize,
+    pub timestamp_1: usize,
+    pub src_lo: usize,
+    pub src_end: usize,
+    pub out_lo: usize,
+    pub out_end: usize,
+    /// The first of the 136 `PREV`, 17 `FULL`, 17 × 7 `PART` (lane-major)
+    /// and 200 permutation input columns.
+    pub prev: usize,
+    pub full: usize,
+    pub part: usize,
+    pub input_state: usize,
+}
+
+/// The sponge mode's rules, from constraint `*idx` on: the mask's bits and one
+/// read a byte, the prefix, no read off a sponge row, whole blocks but the
+/// last, the last below 136 bytes and `COUNT` of them, the first row block 0
+/// from the zero state, and `SRC_END`, `OUT_END` the ends' halves. Bytes past
+/// the input are 0 by KECCAK_W's placement, which writes `MSG_i = s_i · …`.
+/// `halves(b, start)` reads two 16-bit halves from `start` as a word. Each rule
+/// names its check, so a test can leave it out ([`leave_out`]); outside the
+/// tests none is ever left out.
+pub(crate) fn emit_sponge_rules<B: ConstraintBuilder<GoldilocksField, GoldilocksExtension>>(
+    b: &mut B,
+    c: &SpongeColumns,
+    idx: &mut usize,
+    halves: impl Fn(&B, usize) -> B::Expr,
+) {
+    let mut emit = |b: &mut B, check: SpongeCheck, e: B::Expr| {
+        let e = if dropped(check) { b.zero() } else { e };
+        b.emit_base(*idx, e);
+        *idx += 1;
+    };
+    let sponge = b.main(0, c.sponge);
+    let first = b.main(0, c.first);
+    let last = b.main(0, c.last);
+    let full = |lane: usize| c.full + lane;
+    let part = |lane: usize, byte: usize| c.part + lane * 7 + byte;
+
+    // FULL_k, PART_{k,b} bits.
+    for lane in 0..RATE_LANES {
+        let f = b.main(0, full(lane));
+        let e = f.clone() * (b.one() - f);
+        emit(b, SpongeCheck::MaskBits, e);
+        for byte in 0..7 {
+            let p = b.main(0, part(lane, byte));
+            let e = p.clone() * (b.one() - p);
+            emit(b, SpongeCheck::MaskBits, e);
+        }
+    }
+    // FULL_k · PART_{k,b} = 0: each s_i is a bit.
+    for lane in 0..RATE_LANES {
+        for byte in 0..7 {
+            let f = b.main(0, full(lane));
+            let p = b.main(0, part(lane, byte));
+            emit(b, SpongeCheck::OneRead, f * p);
+        }
+    }
+    // s_i as an expression.
+    let s = |b: &B, i: usize| -> B::Expr {
+        let (lane, byte) = (i / 8, i % 8);
+        let f = b.main(0, full(lane));
+        if byte < 7 {
+            f + b.main(0, part(lane, byte))
+        } else {
+            f
+        }
+    };
+    // Prefix: (1 − s_i) · s_{i+1} = 0.
+    for i in 0..RATE - 1 {
+        let e = (b.one() - s(b, i)) * s(b, i + 1);
+        emit(b, SpongeCheck::Prefix, e);
+    }
+    // No read off a sponge row: (1 − sponge) · s_0 = 0.
+    let e = (b.one() - sponge.clone()) * s(b, 0);
+    emit(b, SpongeCheck::ReadsOnSponge, e);
+    // A row that is not last reads a whole block: (sponge − LAST)(1 − FULL_16).
+    let full_last = b.main(0, full(RATE_LANES - 1));
+    let e = (sponge.clone() - last.clone()) * (b.one() - full_last.clone());
+    emit(b, SpongeCheck::FullUnlessLast, e);
+    // The last block holds at most 135 input bytes: LAST · FULL_16 = 0.
+    emit(b, SpongeCheck::LastNotFull, last.clone() * full_last);
+    // The last block holds exactly COUNT bytes: LAST · (COUNT − Σ s_i) = 0.
+    let mut taken = b.zero();
+    for i in 0..RATE {
+        taken = taken + s(b, i);
+    }
+    let count = b.main(0, c.count);
+    emit(b, SpongeCheck::CountOnLast, last.clone() * (count - taken));
+    // The first row is block 0 and starts from the zero state.
+    let e = first.clone() * b.main(0, c.timestamp_1);
+    emit(b, SpongeCheck::FirstBlock, e);
+    for i in 0..RATE {
+        let e = first.clone() * b.main(0, c.prev + i);
+        emit(b, SpongeCheck::FirstState, e);
+    }
+    for i in RATE..200 {
+        let e = first.clone() * b.main(0, c.input_state + i);
+        emit(b, SpongeCheck::FirstState, e);
+    }
+    // SRC_LO + 135 and OUT_LO + 31 as halves (each half range-checked).
+    // SRC_END + 1 is also the next block's address on the link, so this
+    // equation is load-bearing at any address, not only near 2^32.
+    let e = sponge * (b.main(0, c.src_lo) + b.const_base(135) - halves(b, c.src_end));
+    emit(b, SpongeCheck::AddressHalves, e);
+    let e = last * (b.main(0, c.out_lo) + b.const_base(31) - halves(b, c.out_end));
+    emit(b, SpongeCheck::AddressHalves, e);
 }

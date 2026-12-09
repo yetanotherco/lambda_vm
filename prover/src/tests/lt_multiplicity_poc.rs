@@ -25,8 +25,6 @@
 
 use std::collections::HashMap;
 
-use crypto::fiat_shamir::default_transcript::DefaultTranscript;
-use math::field::element::FieldElement;
 use stark::constraints::builder::EmptyConstraints;
 use stark::lookup::{
     AirWithBuses, AuxiliaryTraceBuildData, BusInteraction, BusValue, LinearTerm, Multiplicity,
@@ -34,12 +32,11 @@ use stark::lookup::{
 };
 use stark::proof::options::ProofOptions;
 use stark::trace::TraceTable;
-use stark::traits::AIR;
-use stark::verifier::{IsStarkVerifier, Verifier};
 
 use crate::tables::lt::{LtOperation, bus_interactions, cols, generate_lt_trace};
 use crate::tables::types::{BusId, FE, GoldilocksExtension, GoldilocksField, alu_op};
-use crate::test_utils::{create_lt_air, multi_prove_ram};
+use crate::test_utils::create_lt_air;
+use crate::tests::ml_harness::{MlTable, verifies};
 
 type F = GoldilocksField;
 type E = GoldilocksExtension;
@@ -165,7 +162,8 @@ pub(crate) fn twin_row(op: &LtOperation, x: u64) -> Row {
     row
 }
 
-/// Proves CPU + LT + VICTIM + RANGE + MSB16 and returns whether it verifies.
+/// Proves CPU + LT + VICTIM + RANGE + MSB16 + ARE_BYTES with the multilinear
+/// argument and returns whether its verifier accepts.
 ///
 /// `cpu`: the ALU lookups the CPU sends (once each). `victim`: IS_HALFWORD
 /// values sent by another table. RANGE/MSB16 absorb the net demand for every
@@ -215,12 +213,12 @@ fn prove_and_verify(lt_rows: &[Row], cpu: &[Vec<u64>], victim: &[u64]) -> bool {
     for (r, row) in lt_rows.iter().enumerate() {
         lt_data[r * cols::NUM_COLUMNS..(r + 1) * cols::NUM_COLUMNS].copy_from_slice(row);
     }
-    let mut lt_trace = TraceTable::new_main(lt_data, cols::NUM_COLUMNS, 1);
-    let mut cpu_trace = lookup_trace(&cpu_rows, 7);
-    let mut victim_trace = lookup_trace(&victim_rows, 1);
-    let mut range_trace = lookup_trace(&range, 1);
-    let mut msb16_trace = lookup_trace(&msb16, 2);
-    let mut arebytes_trace = lookup_trace(&arebytes, 2);
+    let lt_trace = TraceTable::new_main(lt_data, cols::NUM_COLUMNS, 1);
+    let cpu_trace = lookup_trace(&cpu_rows, 7);
+    let victim_trace = lookup_trace(&victim_rows, 1);
+    let range_trace = lookup_trace(&range, 1);
+    let msb16_trace = lookup_trace(&msb16, 2);
+    let arebytes_trace = lookup_trace(&arebytes, 2);
 
     let lt_air = create_lt_air(&opts);
     let cpu_air = lookup_air(&opts, BusId::Alu, 7, true);
@@ -229,33 +227,14 @@ fn prove_and_verify(lt_rows: &[Row], cpu: &[Vec<u64>], victim: &[u64]) -> bool {
     let msb16_air = lookup_air(&opts, BusId::Msb16, 2, false);
     let arebytes_air = lookup_air(&opts, BusId::AreBytes, 2, false);
 
-    let pairs: Vec<(
-        &dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>,
-        _,
-        _,
-    )> = vec![
-        (&cpu_air, &mut cpu_trace, &()),
-        (&victim_air, &mut victim_trace, &()),
-        (&lt_air, &mut lt_trace, &()),
-        (&range_air, &mut range_trace, &()),
-        (&msb16_air, &mut msb16_trace, &()),
-        (&arebytes_air, &mut arebytes_trace, &()),
-    ];
-    let proof = multi_prove_ram(pairs, &mut DefaultTranscript::<E>::new(&[])).unwrap();
-    let airs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> = vec![
-        &cpu_air,
-        &victim_air,
-        &lt_air,
-        &range_air,
-        &msb16_air,
-        &arebytes_air,
-    ];
-    Verifier::multi_verify(
-        &airs,
-        &proof,
-        &mut DefaultTranscript::<E>::new(&[]),
-        &FieldElement::zero(),
-    )
+    verifies(&[
+        MlTable::new(&cpu_air, &cpu_trace),
+        MlTable::new(&victim_air, &victim_trace),
+        MlTable::new(&lt_air, &lt_trace),
+        MlTable::new(&range_air, &range_trace),
+        MlTable::new(&msb16_air, &msb16_trace),
+        MlTable::new(&arebytes_air, &arebytes_trace),
+    ])
 }
 
 /// The honest LT row's out, as the CPU would receive it.
@@ -280,7 +259,6 @@ fn p_minus_1_carrier() -> (LtOperation, Row) {
 
 /// Positive control: honest LT rows answering the CPU verify. Without this, a
 /// "rejected" below would say nothing.
-#[test]
 fn control_honest_rows_verify() {
     let ops = [
         LtOperation::new(5, 3, false),
@@ -292,7 +270,6 @@ fn control_honest_rows_verify() {
 }
 
 /// Control: an out-of-range IS_HALFWORD send with no twin has no receiver.
-#[test]
 fn control_out_of_range_victim_is_rejected() {
     let op = LtOperation::new(HALF, 0, false);
     assert!(!prove_and_verify(
@@ -303,7 +280,6 @@ fn control_out_of_range_victim_is_rejected() {
 }
 
 /// Control: a twin whose carry no longer holds is rejected by `LtConstraints`.
-#[test]
 fn control_twin_with_broken_carry_is_rejected() {
     let op = LtOperation::new(HALF, 0, false);
     let mut twin = twin_row(&op, HALF);
@@ -313,7 +289,6 @@ fn control_twin_with_broken_carry_is_rejected() {
 
 /// Regression: a `μ = −1` twin absorbing another table's out-of-range
 /// IS_HALFWORD[2^16] (accepted before LT's μ was bounded).
-#[test]
 fn regression_negative_mu_twin_cannot_absorb_victim() {
     let op = LtOperation::new(HALF, 0, false);
     assert!(!prove_and_verify(
@@ -331,7 +306,6 @@ fn regression_negative_mu_twin_cannot_absorb_victim() {
 /// LT constraint holds, but `sub_3` is not a halfword. Twin C (`μ = −1`, op
 /// `2^16 − 0`) absorbs IS_HALFWORD[2^16]; D, the honest `2^16 − 0` row, cancels
 /// C on the ALU bus.
-#[test]
 fn regression_negative_mu_twin_cannot_forge_5_lt_3() {
     let op = LtOperation::new(5, 3, false);
     assert_eq!(honest_out(&op), 0);
@@ -358,7 +332,6 @@ fn regression_negative_mu_twin_cannot_forge_5_lt_3() {
 /// With the bound on ARE_BYTES, T's `μ=p−1` send lands on `ARE_BYTES[p−1]` (out
 /// of byte range, no receiver) and C's `IS_HALF[p−1]` is now itself uncancelled:
 /// both buses reject. A limb (IS_HALF) carrier can no longer reach the bound.
-#[test]
 fn are_bytes_bound_resists_in_table_carrier() {
     let op_a = LtOperation::new(5, 3, false);
     let mut a = honest_row(&op_a);
@@ -380,5 +353,19 @@ fn are_bytes_bound_resists_in_table_carrier() {
     assert!(
         !verified,
         "carrier no longer defeats the ARE_BYTES-bus bound"
+    );
+}
+
+/// Each control above is accepted and each forgery refused, one case per
+/// test function; a failure names every case that failed.
+#[test]
+fn lt_multiplicity_poc_cases_hold() {
+    crate::tables::run_cases!(
+        control_honest_rows_verify,
+        control_out_of_range_victim_is_rejected,
+        control_twin_with_broken_carry_is_rejected,
+        regression_negative_mu_twin_cannot_absorb_victim,
+        regression_negative_mu_twin_cannot_forge_5_lt_3,
+        are_bytes_bound_resists_in_table_carrier,
     );
 }
