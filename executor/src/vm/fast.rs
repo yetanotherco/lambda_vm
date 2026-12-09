@@ -409,6 +409,11 @@ pub struct EcallCounts {
 }
 
 impl EcallCounts {
+    // Counted by the translated run alone (Linux x86-64).
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "x86_64")),
+        allow(dead_code)
+    )]
     fn add(&mut self, number: u64) {
         let k = u64::MAX - number;
         if k < 32 {
