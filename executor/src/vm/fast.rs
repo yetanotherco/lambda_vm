@@ -8,6 +8,8 @@
 //! an access failing before it changes state.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod translated;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use translated::{STAMP_CALLS, STAMP_EXITS};
 
 use super::{
     execution::{CallBudget, ExecutorError, InstructionCache, ReturnValues, load_program, step},

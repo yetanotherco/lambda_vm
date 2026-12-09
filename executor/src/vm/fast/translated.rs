@@ -113,6 +113,10 @@ const STACK_BYTES: u64 = 0u64.wrapping_sub(FlatLayout::GUEST.high_base);
 const FLAT_BYTES: u64 = STACK_BYTES + FlatLayout::GUEST.low_end;
 const _: () = assert!(STACK_BYTES == 1 << 28);
 
+/// PoC: the pass's exits to the interpreter, and its native calls.
+pub static STAMP_EXITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static STAMP_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 struct Assembler {
     lean: bool,
     // Under the lean ABI: write each access's record (the lean stream), or
@@ -122,6 +126,10 @@ struct Assembler {
     // stamp (offset from r11) since the last flush, written at the next
     // point the block may leave (a guard, a jump, its end).
     pending: [i32; 32],
+    // PoC timing probe (`LAMBDA_VM_POC_STAMP_PROBE`): parts of the pass's
+    // image left out to price them (the stamps are then wrong).
+    probe_nomem: bool,
+    probe_noregs: bool,
     bytes: Vec<u8>,
     // rel32 locations for guest block transfers and the indirect dispatcher.
     jumps: Vec<(usize, usize)>,
@@ -243,6 +251,9 @@ impl Assembler {
             return;
         }
         if !self.records {
+            if self.probe_noregs {
+                return;
+            }
             for (slot, reg) in [op.rs1, op.rs2, op.rd].into_iter().enumerate() {
                 if reg != 0 {
                     self.pending[usize::from(reg & 31)] = slot as i32 - 4 * i32::from(refund);
@@ -367,7 +378,7 @@ impl Assembler {
         }
         if self.lean && self.records {
             self.record_word(pc, refund, width);
-        } else if self.lean {
+        } else if self.lean && !self.probe_nomem {
             self.stamp_word(pc, refund, width);
         }
         self.stamp_regs(op, refund);
@@ -581,6 +592,10 @@ impl Image {
             lean,
             records,
             pending: [NO_STAMP; 32],
+            probe_nomem: !records
+                && std::env::var("LAMBDA_VM_POC_STAMP_PROBE").is_ok_and(|v| v.contains("nomem")),
+            probe_noregs: !records
+                && std::env::var("LAMBDA_VM_POC_STAMP_PROBE").is_ok_and(|v| v.contains("noregs")),
             bytes: Vec::new(),
             jumps: Vec::new(),
             indirect: Vec::new(),
@@ -874,6 +889,7 @@ impl NativeBlocks {
                 && address != 0
             {
                 let run: Entry = unsafe { std::mem::transmute(image.trampoline) };
+                STAMP_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let budget = left.min(1 << 20);
                 let h = vm.word_history.as_mut().unwrap();
                 let mut frame = LeanFrame {
@@ -925,6 +941,7 @@ impl NativeBlocks {
                     continue;
                 }
             }
+            STAMP_EXITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             vm.interpret_word_stamps(1)?;
             vm.word_history
                 .as_mut()

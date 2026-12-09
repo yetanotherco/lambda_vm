@@ -343,10 +343,12 @@ fn stamps(elf: &executor::elf::Elf, input: &[u8], args: &[String], max: u64) {
     let dump = vm.checkpoint().unwrap();
     let dump_secs = t.elapsed().as_secs_f64();
     println!(
-        "STAMPS {mode} {} {} cycles={} windows={windows} image_build={build:.6} setup={:.6} first_window={:.6} run={:.6} mhz={:.1} cpu_ns={:.3} dump={dump_secs:.6} shadow_pages={} shadow_bytes={} code={}",
+        "STAMPS {mode} {} {} cycles={} windows={windows} calls={} exits={} image_build={build:.6} setup={:.6} first_window={:.6} run={:.6} mhz={:.1} cpu_ns={:.3} dump={dump_secs:.6} shadow_pages={} shadow_bytes={} code={}",
         args[1],
         args[2],
         vm.cycles(),
+        executor::vm::fast::STAMP_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+        executor::vm::fast::STAMP_EXITS.load(std::sync::atomic::Ordering::Relaxed),
         setup.as_secs_f64(),
         first.map_or(0.0, |d| d.as_secs_f64()),
         run.as_secs_f64(),
