@@ -355,16 +355,17 @@ fn ask_fallback(
         match header(number).and_then(|header| hash_in(&header, "hash")) {
             None => Err("gave no hash".to_owned()),
             Some(hash) => {
-                match header(number + 1).and_then(|child| hash_in(&child, "parentHash")) {
+                // The child must be a whole block: its own hash and its parent.
+                let parent = number.checked_add(1).and_then(header).and_then(|child| {
+                    hash_in(&child, "hash")?;
+                    hash_in(&child, "parentHash")
+                });
+                match parent {
                     Some(parent) if parent == hash => Ok(hash),
-                    Some(_) => Err(format!(
-                        "is not trusted: its block {} is not built on its hash",
-                        number + 1
-                    )),
-                    None => Err(format!(
-                        "is not trusted: it has no block {} yet",
-                        number + 1
-                    )),
+                    Some(_) => {
+                        Err("is not trusted: its next block is not built on its hash".into())
+                    }
+                    None => Err("is not trusted: it has no next block yet".into()),
                 }
             }
         }
@@ -399,7 +400,8 @@ fn clean_header(agent: &ureq::Agent, url: &str, number: u64) -> Option<Value> {
         return None;
     }
     let mut reply: Value = serde_json::from_reader(response.into_reader()).ok()?;
-    if reply["id"] != 1 || !reply["error"].is_null() {
+    // An `error` member, even null, means the reply is not a clean result.
+    if reply["id"] != 1 || reply.get("error").is_some() {
         return None;
     }
     let header = reply.get_mut("result")?.take();
@@ -2443,6 +2445,46 @@ mod tests {
         );
         assert_eq!(found.map(|found| found[0]), Some(0xbb));
         primary.connections_from_test();
+    }
+
+    /// Astra R4 L1, L2: a child without a hash of its own vouches for
+    /// nothing, and an `error: null` member makes a reply unclean.
+    #[test]
+    fn a_child_without_a_hash_or_an_error_member_is_not_clean() {
+        let no_child_hash = chain(|_, number| match number {
+            7 => block_reply(7, 'b', '6'),
+            8 => format!(
+                r#"{{"jsonrpc":"2.0","id":1,"result":{{"number":"0x8","parentHash":"0x{}"}}}}"#,
+                "b".repeat(64)
+            ),
+            _ => NO_BLOCK.into(),
+        });
+        let refused = refused();
+        Suspects::set(&refused, false);
+        let found = canonical_hash_within(
+            &refused,
+            Some(&no_child_hash.url),
+            7,
+            Instant::now() + Duration::from_millis(1200),
+            Duration::from_millis(300),
+        );
+        assert_eq!(found, None);
+        no_child_hash.connections_from_test();
+        let null_error = serving(
+            Duration::ZERO,
+            200,
+            header_of("b")
+                .replace(r#""id":1,"#, r#""id":1,"error":null,"#)
+                .leak(),
+        );
+        let found = canonical_hash(
+            &null_error.url,
+            None,
+            7,
+            Instant::now() + Duration::from_millis(700),
+        );
+        assert_eq!(found, None);
+        null_error.connections_from_test();
     }
 
     /// A header reply for `number`, its hash every byte `hash` and its
