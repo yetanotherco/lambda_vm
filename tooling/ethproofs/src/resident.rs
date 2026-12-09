@@ -1,13 +1,13 @@
-use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::affinity;
-use crate::pipeline::without_secrets;
+use crate::pipeline::{CappedLog, LOG_CAP, without_secrets};
 
 pub struct ResidentProver {
     cli: PathBuf,
@@ -92,15 +92,16 @@ struct Session {
 
 impl Session {
     fn start(prover: &ResidentProver) -> Result<Self, String> {
-        let (mut log, log_path) = tempfile::Builder::new()
-            .prefix("resident-")
-            .suffix(".log")
-            .tempfile_in(prover.output_dir.parent().unwrap())
-            .and_then(|log| log.keep().map_err(|e| e.error))
+        // One capped log for every session of the run: the prover's stderr
+        // and its result lines.
+        let log_path = prover
+            .output_dir
+            .parent()
+            .unwrap_or(&prover.output_dir)
+            .join("resident.log");
+        let log = CappedLog::open(log_path.clone(), LOG_CAP)
             .map_err(|e| format!("cannot open resident prover log: {e}"))?;
-        let stderr = log
-            .try_clone()
-            .map_err(|e| format!("cannot redirect resident prover stderr: {e}"))?;
+        let log = Arc::new(Mutex::new(log));
         let mut command = Command::new(&prover.cli);
         without_secrets(affinity::prover(&mut command))
             .env("LAMBDA_VM_CARDS", "0")
@@ -119,11 +120,24 @@ impl Session {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(stderr)
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("cannot start resident prover {}: {e}", prover.cli.display()))?;
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut stderr = child.stderr.take().unwrap();
+        // Detached: it ends when the pipe closes, and keeps reading after a
+        // failed write so the prover never blocks on its stderr.
+        let pump_log = Arc::clone(&log);
+        let pump = thread::Builder::new()
+            .name("resident-prover-stderr".into())
+            .spawn(move || {
+                let mut buffer = [0; 8192];
+                while let Ok(read @ 1..) = stderr.read(&mut buffer) {
+                    let mut log = pump_log.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _ = log.write(&buffer[..read]);
+                }
+            });
         let (requests, inbox) = mpsc::channel::<String>();
         let (outbox, replies) = mpsc::channel();
         let io = thread::Builder::new()
@@ -134,14 +148,14 @@ impl Session {
                     let response = writeln!(stdin, "{input}")
                         .and_then(|()| stdin.flush())
                         .map_err(|e| format!("cannot send input to resident prover: {e}"))
-                        .and_then(|()| read_result(&mut stdout, &mut log, &prefix));
+                        .and_then(|()| read_result(&mut stdout, &log, &prefix));
                     let failed = response.is_err();
                     if outbox.send(response).is_err() || failed {
                         break;
                     }
                 }
             });
-        let io = match io {
+        let io = match io.and_then(|io| pump.map(|_| io)) {
             Ok(io) => io,
             Err(e) => {
                 let _ = child.kill();
@@ -230,7 +244,11 @@ impl Drop for Session {
     }
 }
 
-fn read_result(stdout: &mut impl BufRead, log: &mut File, prefix: &str) -> Result<String, String> {
+fn read_result(
+    stdout: &mut impl BufRead,
+    log: &Mutex<CappedLog>,
+    prefix: &str,
+) -> Result<String, String> {
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -241,7 +259,9 @@ fn read_result(stdout: &mut impl BufRead, log: &mut File, prefix: &str) -> Resul
         {
             return Err("resident prover exited before replying".into());
         }
-        log.write_all(&line)
+        log.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .write(&line)
             .map_err(|e| format!("cannot write resident prover log: {e}"))?;
         if let Some(result) = String::from_utf8_lossy(&line)
             .trim_end_matches('\n')

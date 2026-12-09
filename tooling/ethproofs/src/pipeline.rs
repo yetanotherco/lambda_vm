@@ -238,13 +238,54 @@ pub fn prune_runs(work_dir: &Path, keep: usize) {
     }
 }
 
+/// The size past which a run's log moves to `<name>.1`.
+pub(crate) const LOG_CAP: u64 = 64 << 20;
+
+/// An append-only log that moves itself to `<name>.1`, replacing the
+/// previous one, when a write would take it past its cap: at most two caps
+/// on disk.
+pub(crate) struct CappedLog {
+    path: PathBuf,
+    file: fs::File,
+    size: u64,
+    cap: u64,
+}
+
+impl CappedLog {
+    pub(crate) fn open(path: PathBuf, cap: u64) -> io::Result<Self> {
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let size = file.metadata()?.len();
+        Ok(Self {
+            path,
+            file,
+            size,
+            cap,
+        })
+    }
+
+    pub(crate) fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.size > 0 && self.size.saturating_add(bytes.len() as u64) > self.cap {
+            let mut previous = self.path.clone().into_os_string();
+            previous.push(".1");
+            fs::rename(&self.path, previous)?;
+            self.file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)?;
+            self.size = 0;
+        }
+        self.file.write_all(bytes)?;
+        self.size += bytes.len() as u64;
+        Ok(())
+    }
+}
+
 fn prune_block(dir: &Path, summary: &str) -> io::Result<()> {
     if !dir.try_exists()? {
         return Ok(());
     }
     let log = dir.with_file_name("blocks.log");
-    let mut log = OpenOptions::new().create(true).append(true).open(log)?;
-    writeln!(log, "{summary}")?;
+    CappedLog::open(log, LOG_CAP)?.write(format!("{summary}\n").as_bytes())?;
     fs::remove_dir_all(dir)
 }
 
@@ -1684,5 +1725,25 @@ sleep 5"#,
         assert!(!old.exists());
         assert!(!older.exists());
         assert!(other.exists());
+    }
+
+    /// Invariant 5: a log keeps at most two caps on disk.
+    #[test]
+    fn a_capped_log_keeps_two_caps_at_most() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resident.log");
+        let previous = dir.path().join("resident.log.1");
+        let mut log = CappedLog::open(path.clone(), 10).unwrap();
+        log.write(b"12345678").unwrap();
+        log.write(b"ab").unwrap();
+        assert!(!previous.exists());
+        log.write(b"cd").unwrap();
+        assert_eq!(fs::read(&previous).unwrap(), b"12345678ab");
+        assert_eq!(fs::read(&path).unwrap(), b"cd");
+        // Reopened, it counts the two bytes already there: 2 + 9 > 10.
+        let mut log = CappedLog::open(path.clone(), 10).unwrap();
+        log.write(b"efghijklm").unwrap();
+        assert_eq!(fs::read(&previous).unwrap(), b"cd");
+        assert_eq!(fs::read(&path).unwrap(), b"efghijklm");
     }
 }
