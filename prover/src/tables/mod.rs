@@ -31,6 +31,7 @@ pub mod bitwise;
 pub mod bn254;
 pub mod bn254_steps;
 pub mod branch;
+pub mod bswap64;
 pub mod bytewise;
 #[cfg(test)]
 mod call_tables_tests;

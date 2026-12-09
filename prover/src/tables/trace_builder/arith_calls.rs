@@ -17,6 +17,8 @@ pub(super) struct ArithmeticRows {
     pub(super) modular: Vec<Arith256Operation>,
     pub(super) wide: Vec<Arith256WideOperation>,
     pub(super) divide: Vec<Arith256DivOperation>,
+    /// The byte swaps (BSWAP64's rows): no memory, one register update each.
+    pub(super) bswap: Vec<crate::tables::bswap64::Bswap64Operation>,
 }
 
 impl ArithmeticRows {
@@ -24,10 +26,14 @@ impl ArithmeticRows {
         self.modular.append(&mut other.modular);
         self.wide.append(&mut other.wide);
         self.divide.append(&mut other.divide);
+        self.bswap.append(&mut other.bswap);
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
-        vec_heap_bytes(&self.modular) + vec_heap_bytes(&self.wide) + vec_heap_bytes(&self.divide)
+        vec_heap_bytes(&self.modular)
+            + vec_heap_bytes(&self.wide)
+            + vec_heap_bytes(&self.divide)
+            + vec_heap_bytes(&self.bswap)
     }
 }
 

@@ -534,6 +534,15 @@ fn count_bitwise(
             }
         }));
     }
+    // The byte swaps' lookups: four byte pairs a call.
+    starts.push((super::super::bswap64::NAME, collectors.len()));
+    for slice in arithmetic.bswap.chunks(1024) {
+        collectors.push(Box::new(move |h| {
+            for op in slice {
+                h.add_ops(&super::super::bswap64::bitwise_ops(op));
+            }
+        }));
+    }
     // The field calls' tables' lookups (up to ~380 a call): a collector a
     // block of calls, kind by kind.
     starts.push(("FIELD_CALLS", collectors.len()));
@@ -1358,6 +1367,10 @@ impl<'a> FinishPlan<'a> {
                 CallTable::Arith256Div,
                 rows.divide.len().div_ceil(ARITHMETIC_ROWS_PER_TABLE),
             ),
+            (
+                CallTable::Bswap64,
+                rows.bswap.len().div_ceil(ARITHMETIC_ROWS_PER_TABLE),
+            ),
         ]);
         // Then the field calls', each kind cut at its rows.
         tables.extend(Field::ALL.map(|field| {
@@ -2097,6 +2110,15 @@ impl<'a> FinishPlan<'a> {
                     arith256_div::try_generate_arith256_div_trace_as,
                 )?,
             ),
+            (
+                CallTable::Bswap64,
+                arithmetic_tables(
+                    &rows.bswap,
+                    pack,
+                    form,
+                    super::super::bswap64::try_generate_bswap64_trace_as,
+                )?,
+            ),
         ] {
             if !traces.is_empty() {
                 call_tables.push((kind, traces));
@@ -2383,7 +2405,7 @@ pub(crate) struct Emitted {
 /// The rest's families in AIR order (`VmAirs::air_refs`), each with its
 /// columns at eight bytes a cell: what a family's first table is estimated
 /// at, before one of them has been built.
-const FAMILIES: [(&str, usize); 39 + Field::ALL.len()] = [
+const FAMILIES: [(&str, usize); 40 + Field::ALL.len()] = [
     ("BITWISE", bitwise::cols::NUM_COLUMNS),
     ("DECODE", decode::cols::NUM_COLUMNS),
     ("KECCAK_RC", keccak_rc::cols::NUM_COLUMNS),
@@ -2441,6 +2463,10 @@ const FAMILIES: [(&str, usize); 39 + Field::ALL.len()] = [
     ),
     (jumpdest::NAME, jumpdest::cols::NUM_COLUMNS),
     (jumpdest_step::NAME, jumpdest_step::WIDTH),
+    (
+        super::super::bswap64::NAME,
+        super::super::bswap64::cols::NUM_COLUMNS,
+    ),
 ];
 
 /// Which of the finish's tables are written straight into their packed form
@@ -3505,6 +3531,15 @@ impl<'a> FinishPlan<'a> {
                 }),
             });
         }
+        // Then the byte swaps' (kind 20, after JUMPDEST_STEP: the units are in
+        // kind order, as the AIRs are).
+        units.extend(arithmetic_units(
+            CallTable::Bswap64,
+            &shared.arithmetic,
+            |rows| &rows.bswap,
+            (pack, form),
+            super::super::bswap64::try_generate_bswap64_trace_as,
+        )?);
 
         // The units are the tables the header counted, or the build is refused.
         check_units(
