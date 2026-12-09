@@ -77,8 +77,10 @@ pub fn quantity(value: &Value) -> Option<u64> {
     u64::from_str_radix(value.as_str()?.strip_prefix("0x")?, 16).ok()
 }
 
-/// Connections served at once; more are closed unanswered.
-const RELAY_CONNECTIONS: usize = 8;
+/// Connections served at once. Another is answered 503 at once, never given a
+/// thread, so even a worker whose write blocks past the deadline leaves at
+/// most this many threads, each holding at most one bounded request.
+const RELAY_WORKERS: usize = 8;
 const RELAY_POLL: Duration = Duration::from_millis(20);
 const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The largest request body the relay forwards. Replay's JSON-RPC calls
@@ -161,7 +163,16 @@ impl Relay {
                         thread::sleep(RELAY_POLL);
                         continue;
                     };
-                    if count.load(Ordering::SeqCst) > RELAY_CONNECTIONS {
+                    // The count includes this thread.
+                    if count.load(Ordering::SeqCst) > RELAY_WORKERS {
+                        // A short write into a fresh socket's empty buffer;
+                        // non-blocking, so it never holds this thread.
+                        let mut stream = stream;
+                        let _ = stream.set_nonblocking(true).and_then(|()| {
+                            stream.write_all(
+                                b"HTTP/1.1 503 Relay\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                        });
                         continue;
                     }
                     let serving = Live::new(&count);
@@ -588,6 +599,55 @@ mod tests {
         }
         assert_eq!(client.join().unwrap(), None);
         holder.join().unwrap();
+    }
+
+    /// With every worker slot held by a stalled client, the next request is
+    /// answered 503 at once, and the relay still ends by the deadline.
+    #[test]
+    fn a_request_past_the_worker_slots_gets_503_at_once() {
+        let start = Instant::now();
+        let relay =
+            Relay::start("http://192.0.2.1:9/", start + Duration::from_millis(1500)).unwrap();
+        let address = relay.url.trim_start_matches("http://").to_owned();
+        let stalled: Vec<_> = (0..RELAY_WORKERS)
+            .map(|_| {
+                let mut client = TcpStream::connect(&address).unwrap();
+                client
+                    .write_all(b"POST / HTTP/1.1\r\nContent-Length: 2\r\n")
+                    .unwrap();
+                client
+            })
+            .collect();
+        while relay.live.load(Ordering::SeqCst) < RELAY_WORKERS + 1 {
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "the workers did not start"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let asked = Instant::now();
+        let mut extra = TcpStream::connect(&address).unwrap();
+        extra
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reply = String::new();
+        let _ = extra.read_to_string(&mut reply);
+        assert!(reply.starts_with("HTTP/1.1 503 "), "{reply}");
+        assert!(
+            asked.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            asked.elapsed()
+        );
+        assert_eq!(relay.live.load(Ordering::SeqCst), RELAY_WORKERS + 1);
+        while relay.live.load(Ordering::SeqCst) > 0 {
+            assert!(
+                start.elapsed() < Duration::from_millis(2500),
+                "{} relay threads alive after the deadline",
+                relay.live.load(Ordering::SeqCst)
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(stalled);
     }
 
     /// A body over the bound is refused before anything reaches upstream.
