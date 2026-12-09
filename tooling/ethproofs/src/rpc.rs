@@ -82,11 +82,12 @@ const RELAY_CONNECTIONS: usize = 8;
 const RELAY_POLL: Duration = Duration::from_millis(20);
 const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The largest request body the relay forwards. Replay's JSON-RPC calls
-/// (`debug_executionWitness`, `eth_*`) are a few hundred bytes. The bound
-/// keeps the upstream write to one small write that fits in a socket's send
-/// buffer: ureq sets a reused (pooled) connection's timeouts only after it
-/// writes the request, so a larger write could block past the stage deadline.
-const MAX_RPC_REQUEST_BYTES: u64 = 64 << 10;
+/// (`debug_executionWitness`, `eth_*`) are a few hundred bytes. ureq writes a
+/// request on a reused (pooled) connection with no write timer, so the bound
+/// keeps that write one small write into an empty send buffer: a pooled
+/// connection's buffer was drained when its previous reply was read, and a
+/// stock send buffer holds about five times this.
+const MAX_RPC_REQUEST_BYTES: u64 = 16 << 10;
 const MAX_RPC_HEAD_BYTES: usize = 64 << 10;
 
 /// Serve replay's JSON-RPC requests on loopback while `replay` runs. Each
@@ -591,7 +592,7 @@ mod tests {
 
     /// A body over the bound is refused before anything reaches upstream.
     #[test]
-    fn a_request_body_over_64_kib_is_refused() {
+    fn a_request_body_over_the_bound_is_refused() {
         let relay = Relay::start(
             "http://192.0.2.1:9/",
             Instant::now() + Duration::from_secs(5),
@@ -606,7 +607,7 @@ mod tests {
         write!(
             local,
             "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
-            (64 << 10) + 1
+            MAX_RPC_REQUEST_BYTES + 1
         )
         .unwrap();
         let mut reply = String::new();
