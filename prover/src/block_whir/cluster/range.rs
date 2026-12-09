@@ -685,6 +685,11 @@ pub(in crate::block_whir) struct Built<'a> {
     pub laid: Laid,
     pub groups: Vec<CommitAssignment<'a>>,
     pub committed: Owned<'a>,
+    /// PoC STUB (`LAMBDA_VM_POC_CLOSEDR=1`): a non-terminal range's global
+    /// groups (BITWISE, KECCAK_RC, SHA256_K, REGISTER, HALT; DECODE dropped,
+    /// its fixed columns are the coordinator's prepared stack), kept after
+    /// their counts are read so the range commits and opens its own copies.
+    pub poc_globals: Vec<CommitAssignment<'a>>,
 }
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -964,9 +969,16 @@ impl<'a> Built<'a> {
             .count();
         let finish = self.first_global_group();
         if !job.terminal() {
-            for group in self.groups.drain(finish..) {
-                for table in group.witness {
-                    add_global(&mut counts, &table)?;
+            let keep = crate::lfm::executor::poc_closedr_stub();
+            for mut group in self.groups.drain(finish..).collect::<Vec<_>>() {
+                for table in &group.witness {
+                    add_global(&mut counts, table)?;
+                }
+                if keep {
+                    group.witness.retain(|table| table.air.name() != "DECODE");
+                    if !group.witness.is_empty() {
+                        self.poc_globals.push(group);
+                    }
                 }
             }
         }

@@ -520,6 +520,15 @@ fn prove_runs(
             Err(reason) => {
                 let reason = one_line(&reason);
                 eprintln!("CLUSTER FILE CHECK {number} REFUSED {check_wall:.6} {reason}");
+                if crate::lfm::executor::poc_closedr_stub() {
+                    // PoC STUB output: refused by design (timing only), not re-proved.
+                    eprintln!(
+                        "POC CLOSEDR STUB RUN {number}: file refused as expected; assertions let through {}",
+                        crate::lfm::executor::POC_CLOSEDR_SUPPRESSED
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                    );
+                    continue;
+                }
                 replace_refused(number, output, &marker, &reason, || {
                     let local = prove_range_compression_reference_unchecked(
                         elf,

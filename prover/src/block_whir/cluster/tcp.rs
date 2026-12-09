@@ -2867,6 +2867,7 @@ impl Worker<'_> {
         config: &multilinear::whir_chain::ChainConfig,
         (program, opts, format): (BlockProgram<'_>, &ProofOptions, &BlockFormat),
         assigned_leaf: Option<Assigned<'_>>,
+        stub: Option<StubOpened<'_>>,
     ) -> Result<(), Error> {
         let bind_deadline = self.commit_deadline + self.startup;
         let _ = self.watchdog.send(("bind", bind_deadline));
@@ -2896,14 +2897,38 @@ impl Worker<'_> {
             || private
                 .iter()
                 .any(|(_, _, reply)| !bind.plan.groups[reply.group].matches(&reply.receipt))
+            || stub.as_ref().is_some_and(|stub| {
+                stub.replies
+                    .iter()
+                    .any(|reply| !bind.plan.groups[reply.group].matches(&reply.receipt))
+            })
         {
             return Err(fail("invalid sealed plan"));
         }
         self.clock.mark("seal-checked");
         #[cfg(test)]
         fault_pause("bind");
-        let has_leaf = !private.is_empty();
+        let has_leaf =
+            !private.is_empty() || stub.as_ref().is_some_and(|stub| !stub.replies.is_empty());
+        let stub = stub.map(|stub| {
+            let _ = stub.bind_seen.send(());
+            (stub.parts, stub.thread, stub.indices)
+        });
         let open_groups = |leaf_groups: LeafGroups| {
+            if let Some((parts, thread, indices)) = stub {
+                self.clock.mark("poc-forward-start");
+                for (k, opened) in parts {
+                    let group = *indices
+                        .get(k)
+                        .ok_or_else(|| fail("stub: a group past the range's"))?;
+                    leaf_groups.send((group, worker_group_parts(opened)));
+                }
+                thread
+                    .join()
+                    .map_err(|_| fail("stub openings panicked"))??;
+                self.clock.mark("poc-forward-end");
+                return Ok(());
+            }
             self.clock.mark("base-openings-start");
             if let Some(card) = self.owner_card() {
                 let owned = private
@@ -3132,6 +3157,12 @@ impl Worker<'_> {
                     )
                     .map_err(fail)?;
                 clock.mark("leaf-sent");
+                if crate::lfm::executor::poc_closedr_stub() {
+                    eprintln!(
+                        "POC CLOSEDR STUB worker leaf: assertions let through {}",
+                        crate::lfm::executor::POC_CLOSEDR_SUPPRESSED.load(Ordering::Relaxed)
+                    );
+                }
                 eprintln!(
                     "CLUSTER TCP: worker {id} leaf: {pieces} pieces {piece_bytes} bytes, then the whole proof {proof_bytes} bytes"
                 );
@@ -4791,7 +4822,7 @@ fn owner_receipts<'a>(
     format: &BlockFormat,
     options: &BlockOptions,
     counts_check: Option<CountsCheck<'_>>,
-) -> Result<Vec<SentGroup<'a>>, Error> {
+) -> Result<(Vec<SentGroup<'a>>, Owned<'a>), Error> {
     // Final commits that take a while, so Assign lands before they end.
     #[cfg(test)]
     if fault_is("slow-final-commits") {
@@ -4835,6 +4866,25 @@ fn owner_receipts<'a>(
             ));
         }
     }
+    // PoC STUB: the range's own copies of the block-wide lookup tables,
+    // committed on its card before its commit end (their cost counted).
+    let poc_extras = if crate::lfm::executor::poc_closedr_stub() && !built.poc_globals.is_empty() {
+        let jobs = std::mem::take(&mut built.poc_globals)
+            .into_iter()
+            .enumerate()
+            .map(|(i, group)| Ok((POC_EXTRA_LABEL + i, group)));
+        let card = worker.owner_card().unwrap_or_else(|| worker.range_card(0));
+        let extras = multilinear::gpu::on_indexed_card(card, false, || {
+            range::commit_many(jobs, &config, options, format)
+        })?;
+        worker.clock.mark_with(
+            "poc-globals-committed",
+            format_args!(" groups={}", extras.len()),
+        );
+        extras
+    } else {
+        Vec::new()
+    };
     worker.clock.mark("final-commits-done");
     // A test reads each group's label as committed, against the file's map.
     #[cfg(test)]
@@ -4877,7 +4927,114 @@ fn owner_receipts<'a>(
         sent.len(),
         meta.streamed
     );
-    Ok(sent)
+    Ok((sent, poc_extras))
+}
+
+/// PoC STUB: labels of a range's own lookup-table copies, past any group.
+const POC_EXTRA_LABEL: usize = 1000;
+
+/// PoC STUB (`LAMBDA_VM_POC_CLOSEDR=1`, timing only, UNSOUND): a range's
+/// openings started at its own commit end, under challenges drawn from its
+/// own roots (a placeholder transcript), the last planned group held until
+/// the block's challenge (Bind) as the block bus's argument.
+struct StubOpened<'scope> {
+    /// Each receipt sent, its group the range's own index until Assign.
+    replies: Vec<CommitReply>,
+    /// Opened planned groups `(range index, parts)` in opening order.
+    parts: mpsc::Receiver<(usize, Parts)>,
+    bind_seen: mpsc::Sender<()>,
+    thread: std::thread::ScopedJoinHandle<'scope, Result<(), Error>>,
+    /// Range index to the plan's group, set once Assign is read.
+    indices: Vec<usize>,
+}
+
+fn spawn_stub_openings<'scope, 'env, 'a: 'scope>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    worker: &'scope Worker<'_>,
+    sent: Vec<SentGroup<'a>>,
+    extras: Owned<'a>,
+    shapes: &[(usize, usize)],
+    format: &BlockFormat,
+) -> StubOpened<'scope> {
+    let clock = worker.clock;
+    let card = worker.owner_card().unwrap_or_else(|| worker.range_card(0));
+    let config = format.chain_config(shapes);
+    let mut replies = Vec::with_capacity(sent.len());
+    let mut owned: Owned<'a> = Vec::with_capacity(sent.len() + extras.len());
+    for (committed, _, reply) in sent {
+        owned.push((reply.group, committed));
+        replies.push(reply);
+    }
+    let planned = owned.len();
+    let receipts = replies
+        .iter()
+        .map(|reply| reply.receipt.clone())
+        .chain(
+            extras
+                .iter()
+                .map(|(_, committed)| committed.replica_receipt(Vec::new())),
+        )
+        .collect();
+    let sealed = SealedPlan::<E> {
+        statement: vec![b"POC CLOSED RANGES STUB: own roots only".to_vec()],
+        groups: receipts,
+        derived: Vec::new(),
+    };
+    let mut post = multilinear::whir_hash::whir_sponge();
+    let challenges = sealed.replay(&mut post);
+    clock.mark("poc-stub-challenge");
+    let held = owned.pop();
+    owned.extend(extras);
+    let (tx, parts) = mpsc::channel();
+    let (bind_seen, bind_rx) = mpsc::channel::<()>();
+    let thread = scope.spawn(move || {
+        multilinear::gpu::on_indexed_card(card, false, move || {
+            clock.mark("base-openings-start");
+            let deliver = |group: usize, parts: Parts| {
+                if group < planned {
+                    let _ = tx.send((group, parts));
+                }
+            };
+            let first = open_owner(
+                owned,
+                &config,
+                &post,
+                challenges,
+                &[],
+                clock,
+                Some(card),
+                Some(&deliver),
+            )?;
+            drop(first);
+            clock.mark("poc-stub-first-done");
+            if let Some(held) = held {
+                bind_rx
+                    .recv()
+                    .map_err(|_| fail("stub: Bind never seen"))?;
+                clock.mark("poc-stub-held-start");
+                let last = open_owner(
+                    vec![held],
+                    &config,
+                    &post,
+                    challenges,
+                    &[],
+                    clock,
+                    Some(card),
+                    Some(&deliver),
+                )?;
+                drop(last);
+            }
+            clock.mark("base-openings-end");
+            Ok(())
+        })
+    });
+    StubOpened {
+        replies,
+        parts,
+        bind_seen,
+        thread,
+        indices: Vec::new(),
+    }
 }
 
 /// A range worker's part from its counts on: under range levels every
@@ -5000,7 +5157,8 @@ fn serve_assigned(
                 Ok::<_, Error>((plan, indices, config, leaf))
             })
         });
-        let sent = owner_receipts(
+        let shapes = built.laid.shapes.clone();
+        let (sent, extras) = owner_receipts(
             worker,
             job,
             &mut built,
@@ -5010,9 +5168,23 @@ fn serve_assigned(
             counts_check,
         )
         .inspect_err(|_| abandon.store(true, Ordering::Relaxed))?;
+        let (sent, mut stub) = if crate::lfm::executor::poc_closedr_stub() {
+            let stub = spawn_stub_openings(scope, worker, sent, extras, &shapes, format);
+            (Vec::new(), Some(stub))
+        } else {
+            (sent, None)
+        };
         let (plan, indices, config, assigned_leaf) = early
             .join()
             .map_err(|_| fail("the Assign reader panicked"))??;
+        if let Some(stub) = stub.as_mut() {
+            for reply in &mut stub.replies {
+                reply.group = *indices
+                    .get(reply.group)
+                    .ok_or_else(|| fail("a receipt past the range's groups"))?;
+            }
+            stub.indices = indices.clone();
+        }
         // Each receipt was sent under its group's index in the range: its
         // place in the block is the plan's.
         let private = sent
@@ -5030,6 +5202,7 @@ fn serve_assigned(
             &config,
             (program, opts, format),
             assigned_leaf,
+            stub,
         )
     })
 }

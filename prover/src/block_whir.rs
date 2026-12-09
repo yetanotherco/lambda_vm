@@ -10799,6 +10799,7 @@ fn prove_streamed_on_host<'a>(
                     laid,
                     groups,
                     committed,
+                    poc_globals: Vec::new(),
                 }));
             }
             StreamPhaseA::Local(block) => block.map_err(|e| Error::Prover(format!("{e:?}")))?,
