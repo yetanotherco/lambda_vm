@@ -442,6 +442,7 @@ fn from_rpc(
     let rpc = Mock::start(replies);
     job.witness = Witness::Rpc {
         url: rpc.url.clone(),
+        fallback: None,
         network: "mainnet".into(),
     };
     rpc
@@ -554,6 +555,7 @@ fn an_already_proved_block_is_skipped() {
             job.head_hash = Some(HASH);
             job.witness = Witness::Rpc {
                 url: "http://127.0.0.1:1".into(),
+                fallback: None,
                 network: "mainnet".into(),
             };
         } else {
@@ -601,6 +603,7 @@ fn the_follower_overlaps_status_posts_with_work() {
         head_hash: Some(HASH),
         witness: Witness::Rpc {
             url: rpc.url.clone(),
+            fallback: None,
             network: "mainnet".into(),
         },
         ..job
@@ -793,6 +796,7 @@ fn rpc_job(dir: &Path, rpc: &Mock, head: u8) -> BlockJob {
         head_hash: Some([head; 32]),
         witness: Witness::Rpc {
             url: rpc.url.clone(),
+            fallback: None,
             network: "mainnet".into(),
         },
         ..follower_job(dir, BLOCK, false)
@@ -1121,6 +1125,7 @@ fn a_reorg_blocks_publication_after_proving() {
     let rpc = Mock::start(vec![(200, HEADER), (200, REORG_HEADER)]);
     job.witness = Witness::Rpc {
         url: rpc.url.clone(),
+        fallback: None,
         network: "mainnet".into(),
     };
     let mut out = Vec::new();
@@ -1162,6 +1167,7 @@ fn a_retried_proved_post_rechecks_the_canonical_hash() {
     let rpc = Mock::start(vec![(200, HEADER), (200, HEADER), (200, REORG_HEADER)]);
     job.witness = Witness::Rpc {
         url: rpc.url.clone(),
+        fallback: None,
         network: "mainnet".into(),
     };
     let mock = Mock::start(vec![(200, "{}"), (200, "{}"), (429, "")]);
@@ -1274,6 +1280,7 @@ fn a_failed_fetch_is_queued_without_announcing_proving() {
     job.head_hash = Some(HASH);
     job.witness = Witness::Rpc {
         url: "http://127.0.0.1:1".into(),
+        fallback: None,
         network: "mainnet".into(),
     };
     let mut out = Vec::new();

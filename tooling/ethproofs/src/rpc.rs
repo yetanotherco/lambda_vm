@@ -13,6 +13,12 @@ pub fn agent() -> ureq::Agent {
     agent_within(RPC_TIMEOUT)
 }
 
+/// The agent for a primary that has a fallback: each call, connect
+/// included, ends within [`PRIMARY_CALL_TIMEOUT`].
+pub fn primary_agent() -> ureq::Agent {
+    agent_within(PRIMARY_CALL_TIMEOUT)
+}
+
 /// An agent whose every request, connect included, ends within `limit`.
 /// ureq's connect timeout (30 s by default) otherwise outranks the request's.
 fn agent_within(limit: Duration) -> ureq::Agent {
@@ -39,18 +45,48 @@ pub const LOOKUP_BUDGET: Duration = Duration::from_secs(15);
 const CANONICAL_RETRY: Duration = Duration::from_millis(500);
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// With a fallback, how long the primary has for a call before the fallback
+/// gets it: [`PRIMARY_WITNESS_TIMEOUT`] for a witness, this for any other.
+pub const PRIMARY_CALL_TIMEOUT: Duration = Duration::from_secs(1);
+const PRIMARY_WITNESS_TIMEOUT: Duration = Duration::from_millis(2500);
+/// With a fallback, the relay's connect to the primary: short, so a call
+/// with [`PRIMARY_CALL_TIMEOUT`] left still takes the pooled agent.
+const PRIMARY_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// The canonical hash at `number`, retried until `deadline`: one failed call
 /// never decides, only a hash the node returns does. Every attempt, connect
-/// included, ends by the deadline; `None` when none got an answer.
-pub fn canonical_hash(url: &str, number: u64, deadline: Instant) -> Option<BlockHash> {
-    loop {
+/// included, ends by the deadline; `None` when none got an answer. With a
+/// `fallback`, an attempt the primary fails or does not answer within
+/// [`PRIMARY_CALL_TIMEOUT`] asks the fallback.
+pub fn canonical_hash(
+    url: &str,
+    fallback: Option<&str>,
+    number: u64,
+    deadline: Instant,
+) -> Option<BlockHash> {
+    let lookup = |url: &str, limit: Duration| {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return None;
         }
-        let agent = agent_within(remaining.min(RPC_TIMEOUT));
-        let hash =
-            header(&agent, url, number).and_then(|header| block_hash(header["hash"].as_str()?));
+        header(&agent_within(remaining.min(limit)), url, number)
+            .and_then(|header| block_hash(header["hash"].as_str()?))
+    };
+    loop {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let hash = match fallback {
+            None => lookup(url, RPC_TIMEOUT),
+            Some(fallback) => lookup(url, PRIMARY_CALL_TIMEOUT).or_else(|| {
+                let hash = lookup(fallback, RPC_TIMEOUT);
+                eprintln!(
+                    "ETHPROOFS RPC FAILOVER block {number} canonical hash: the primary failed, the fallback {}",
+                    if hash.is_some() { "answered" } else { "failed too" }
+                );
+                hash
+            }),
+        };
         if hash.is_some() || Instant::now() + CANONICAL_RETRY >= deadline {
             return hash;
         }
@@ -106,18 +142,29 @@ const READ_METHODS: [&str; 6] = [
     "eth_getCode",
 ];
 
+/// The largest reply the relay holds while it decides whether a primary
+/// with a fallback answered. A mainnet witness is tens of MiB.
+const MAX_HELD_REPLY_BYTES: u64 = 256 << 20;
+
 /// Serve replay's JSON-RPC requests on loopback while `replay` runs. Each
 /// forwarded request may run until the calling stage's `deadline`, so the
 /// relay never cuts a request the stage still waits for. Returning never
 /// waits for a request in flight, and every thread of the relay ends by the
 /// deadline: each local read and write and the upstream request are bounded
 /// by it.
+///
+/// With a `fallback`, a read call goes to the primary alone, which must
+/// answer it within its per-call timeout; a call the primary fails (no
+/// reply, an HTTP error, a JSON-RPC error or a null result) or does not
+/// answer in time goes once to the fallback, with what is left of the
+/// deadline. Any other call goes to the primary only.
 pub(crate) fn with_relay<T>(
     upstream: &str,
+    fallback: Option<&str>,
     deadline: Instant,
     replay: impl FnOnce(&str) -> Result<T, String>,
 ) -> Result<T, String> {
-    let relay = Relay::start(upstream, deadline)?;
+    let relay = Relay::start(upstream, fallback, deadline)?;
     replay(&relay.url)
 }
 
@@ -206,12 +253,13 @@ impl Drop for Slot {
 }
 
 impl Relay {
-    fn start(upstream: &str, deadline: Instant) -> Result<Self, String> {
-        Self::start_in(upstream, deadline, &WORKERS)
+    fn start(upstream: &str, fallback: Option<&str>, deadline: Instant) -> Result<Self, String> {
+        Self::start_in(upstream, fallback, deadline, &WORKERS)
     }
 
     fn start_in(
         upstream: &str,
+        fallback: Option<&str>,
         deadline: Instant,
         workers: &'static Workers,
     ) -> Result<Self, String> {
@@ -224,13 +272,23 @@ impl Relay {
                 .local_addr()
                 .map_err(|e| format!("cannot start the RPC relay: {e}"))?
         );
-        // One agent for the relay: its pooled connections spare each request
+        // One agent an upstream: its pooled connections spare each request
         // a DNS lookup, a TCP connect and a TLS handshake.
-        let agent = relay_agent(RELAY_CONNECT_TIMEOUT);
+        let upstreams = Arc::new(Upstreams {
+            primary: Upstream::new(
+                upstream,
+                if fallback.is_some() {
+                    PRIMARY_CONNECT_TIMEOUT
+                } else {
+                    RELAY_CONNECT_TIMEOUT
+                },
+            ),
+            fallback: fallback.map(|url| Upstream::new(url, RELAY_CONNECT_TIMEOUT)),
+        });
         let stop = Arc::new(AtomicBool::new(false));
         let live = Arc::new(AtomicUsize::new(0));
         let accepting = Live::new(&live);
-        let (stopped, upstream) = (Arc::clone(&stop), upstream.to_owned());
+        let stopped = Arc::clone(&stop);
         thread::Builder::new()
             .name("rpc-relay".into())
             .spawn(move || {
@@ -262,12 +320,12 @@ impl Relay {
                         continue;
                     };
                     let serving = (Live::new(&count), slot);
-                    let (agent, upstream) = (agent.clone(), upstream.clone());
+                    let upstreams = Arc::clone(&upstreams);
                     let _ = thread::Builder::new()
                         .name("rpc-relay".into())
                         .spawn(move || {
                             let _serving = serving;
-                            let _ = serve(stream, &agent, &upstream, deadline);
+                            let _ = serve(stream, &upstreams, deadline);
                         });
                 }
                 drop(accepting);
@@ -296,6 +354,29 @@ fn relay_agent(limit: Duration) -> ureq::Agent {
         .redirects(0)
         .timeout_connect(limit.min(RELAY_CONNECT_TIMEOUT))
         .build()
+}
+
+/// One upstream of a relay, with its pooled agent and that agent's connect
+/// timeout.
+struct Upstream {
+    url: String,
+    agent: ureq::Agent,
+    connect: Duration,
+}
+
+impl Upstream {
+    fn new(url: &str, connect: Duration) -> Self {
+        Self {
+            url: url.to_owned(),
+            agent: relay_agent(connect),
+            connect,
+        }
+    }
+}
+
+struct Upstreams {
+    primary: Upstream,
+    fallback: Option<Upstream>,
 }
 
 /// The kind of `error` when the upstream closed or reset the connection
@@ -339,12 +420,35 @@ fn closed_before_reply(error: &ureq::Error) -> Option<io::ErrorKind> {
 /// Whether `body` is one JSON-RPC call to a method in [`READ_METHODS`]. A
 /// batch, an unknown method or a repeated `method` key is never resent.
 fn is_read_call(body: &[u8]) -> bool {
+    read_method(body).is_some()
+}
+
+/// The method of a call [`is_read_call`] accepts.
+fn read_method(body: &[u8]) -> Option<&'static str> {
     #[derive(serde::Deserialize)]
     struct Call {
         method: String,
     }
-    serde_json::from_slice::<Call>(body)
-        .is_ok_and(|call| READ_METHODS.contains(&call.method.as_str()))
+    let call = serde_json::from_slice::<Call>(body).ok()?;
+    READ_METHODS
+        .into_iter()
+        .find(|method| *method == call.method)
+}
+
+/// Whether `body` is a JSON-RPC reply with a result: valid JSON, no error
+/// member and a result that is not null (a node that lacks a block answers
+/// `eth_getBlockByNumber` with null).
+fn has_result(body: &[u8]) -> bool {
+    use serde::de::IgnoredAny;
+    #[derive(serde::Deserialize)]
+    struct Reply {
+        #[serde(default)]
+        result: Option<IgnoredAny>,
+        #[serde(default)]
+        error: Option<IgnoredAny>,
+    }
+    serde_json::from_slice::<Reply>(body)
+        .is_ok_and(|reply| reply.result.is_some() && reply.error.is_none())
 }
 
 /// A local connection whose every read and write ends by the deadline.
@@ -414,12 +518,7 @@ fn body_length(head: &str) -> Result<u64, u16> {
     }
 }
 
-fn serve(
-    stream: TcpStream,
-    agent: &ureq::Agent,
-    upstream: &str,
-    deadline: Instant,
-) -> io::Result<()> {
+fn serve(stream: TcpStream, upstreams: &Upstreams, deadline: Instant) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     let mut local = Local { stream, deadline };
     let mut bytes = Vec::new();
@@ -451,38 +550,13 @@ fn serve(
         return Ok(());
     }
 
-    let remaining = local.remaining()?;
-    // The request timeout bounds the reply, its body included.
-    let request = |agent: &ureq::Agent, remaining: Duration| {
-        agent
-            .post(upstream)
-            .timeout(remaining)
-            .set("Content-Type", "application/json")
-    };
-    // ureq's connect timeout outranks the request's: near the deadline, a
-    // one-off agent caps the connect at what is left.
-    let first = if remaining < RELAY_CONNECT_TIMEOUT {
-        request(&relay_agent(remaining), remaining)
-    } else {
-        request(agent, remaining)
-    };
-    let mut response = first.send_bytes(&body);
-    // The upstream may close a pooled connection just as a request goes out
-    // on it. A read call it dropped that way is sent once more, on a new
-    // connection, in this worker and within the deadline. Nothing has been
-    // written to replay yet: the reply below starts only from a response
-    // head, which this error comes before.
-    if let Err(error) = &response
-        && let Some(kind) = closed_before_reply(error)
-        && is_read_call(&body)
-        && let Ok(remaining) = local.remaining()
+    let primary = &upstreams.primary;
+    if let Some(fallback) = &upstreams.fallback
+        && let Some(method) = read_method(&body)
     {
-        eprintln!(
-            "ETHPROOFS RELAY RETRY upstream closed the connection before replying ({kind:?})"
-        );
-        response = request(&relay_agent(remaining), remaining).send_bytes(&body);
+        return fail_over(&mut local, primary, fallback, method, &body);
     }
-    match response {
+    match send(primary, &body, deadline)? {
         Ok(reply) if (200..300).contains(&reply.status()) => {
             let length = reply
                 .header("Content-Length")
@@ -501,6 +575,157 @@ fn serve(
         Ok(_) | Err(ureq::Error::Transport(_)) => local.status(502),
         Err(ureq::Error::Status(status, _)) => local.status(status),
     }
+}
+
+/// Sends `body` to `upstream`, the whole reply due by `until`. The upstream
+/// may close a pooled connection just as a request goes out on it: a read
+/// call it dropped that way is sent once more, on a new connection, within
+/// `until`. Nothing has been written to replay yet: a reply starts only from
+/// a response head, which this error comes before. An error when no time is
+/// left.
+fn send(
+    upstream: &Upstream,
+    body: &[u8],
+    until: Instant,
+) -> io::Result<Result<ureq::Response, ureq::Error>> {
+    let left = || {
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "relay deadline"))
+        } else {
+            Ok(remaining)
+        }
+    };
+    let remaining = left()?;
+    // The request timeout bounds the reply, its body included.
+    let request = |agent: &ureq::Agent, remaining: Duration| {
+        agent
+            .post(&upstream.url)
+            .timeout(remaining)
+            .set("Content-Type", "application/json")
+    };
+    // ureq's connect timeout outranks the request's: near the deadline, a
+    // one-off agent caps the connect at what is left.
+    let first = if remaining < upstream.connect {
+        request(&relay_agent(remaining), remaining)
+    } else {
+        request(&upstream.agent, remaining)
+    };
+    let mut response = first.send_bytes(body);
+    if let Err(error) = &response
+        && let Some(kind) = closed_before_reply(error)
+        && is_read_call(body)
+        && let Ok(remaining) = left()
+    {
+        eprintln!(
+            "ETHPROOFS RELAY RETRY upstream closed the connection before replying ({kind:?})"
+        );
+        response = request(&relay_agent(remaining), remaining).send_bytes(body);
+    }
+    Ok(response)
+}
+
+/// How an upstream failed a call, as replay is told when no upstream
+/// answered.
+#[derive(Debug, PartialEq)]
+enum Failure {
+    /// No reply in time, or none at all: 502.
+    NoReply,
+    /// An HTTP status other than 2xx, passed on.
+    Status(u16),
+    /// A 2xx reply without a result, passed on as it came.
+    Reply(u16, Vec<u8>),
+}
+
+impl Failure {
+    fn describe(&self) -> String {
+        match self {
+            Self::NoReply => "gave no reply".into(),
+            Self::Status(status) => format!("answered HTTP {status}"),
+            Self::Reply(..) => "answered without a result".into(),
+        }
+    }
+}
+
+/// `body`'s reply from `upstream` by `until`, whole and with a result: its
+/// status and bytes.
+fn fetch(upstream: &Upstream, body: &[u8], until: Instant) -> Result<(u16, Vec<u8>), Failure> {
+    let reply = match send(upstream, body, until) {
+        Err(_) | Ok(Err(ureq::Error::Transport(_))) => return Err(Failure::NoReply),
+        Ok(Err(ureq::Error::Status(status, _))) => return Err(Failure::Status(status)),
+        Ok(Ok(reply)) if !(200..300).contains(&reply.status()) => return Err(Failure::Status(502)),
+        Ok(Ok(reply)) => reply,
+    };
+    let status = reply.status();
+    let mut bytes = Vec::new();
+    reply
+        .into_reader()
+        .take(MAX_HELD_REPLY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Failure::NoReply)?;
+    if bytes.len() as u64 > MAX_HELD_REPLY_BYTES {
+        return Err(Failure::NoReply);
+    }
+    if has_result(&bytes) {
+        Ok((status, bytes))
+    } else {
+        Err(Failure::Reply(status, bytes))
+    }
+}
+
+/// Serves a read call from the primary, or once from the fallback when the
+/// primary fails it or does not answer within its per-call timeout. When
+/// both fail, replay gets the primary's reply, or the fallback's when the
+/// primary gave none: what it would have got from either alone.
+fn fail_over(
+    local: &mut Local,
+    primary: &Upstream,
+    fallback: &Upstream,
+    method: &str,
+    body: &[u8],
+) -> io::Result<()> {
+    let budget = if method == "debug_executionWitness" {
+        PRIMARY_WITNESS_TIMEOUT
+    } else {
+        PRIMARY_CALL_TIMEOUT
+    };
+    let start = Instant::now();
+    let answer = match fetch(primary, body, local.deadline.min(start + budget)) {
+        Ok(answer) => Ok(answer),
+        Err(failed) => {
+            let reason = if failed == Failure::NoReply && start.elapsed() >= budget {
+                format!("gave no reply within {} ms", budget.as_millis())
+            } else {
+                failed.describe()
+            };
+            let asked = Instant::now();
+            let answer = fetch(fallback, body, local.deadline);
+            eprintln!(
+                "ETHPROOFS RELAY FAILOVER {method}: the primary {reason}; the fallback {}",
+                match &answer {
+                    Ok(_) => format!("answered in {} ms", asked.elapsed().as_millis()),
+                    Err(failure) => format!("{} too", failure.describe()),
+                }
+            );
+            answer.map_err(|second| match failed {
+                Failure::NoReply => second,
+                first => first,
+            })
+        }
+    };
+    let (status, bytes) = match answer {
+        Ok(answer) => answer,
+        Err(Failure::Reply(status, bytes)) => (status, bytes),
+        Err(Failure::NoReply) => return local.status(502),
+        Err(Failure::Status(status)) => return local.status(status),
+    };
+    write!(
+        local,
+        "HTTP/1.1 {status} Relay\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    )?;
+    local.write_all(&bytes)?;
+    local.flush()
 }
 
 #[cfg(test)]
@@ -527,6 +752,7 @@ mod tests {
 
         with_relay(
             &url,
+            None,
             Instant::now() + Duration::from_secs(30),
             |local_url| {
                 assert_ne!(local_url, url);
@@ -555,7 +781,7 @@ mod tests {
         let url = "http://192.0.2.1:9/";
         let start = Instant::now();
         assert_eq!(
-            canonical_hash(url, 7, start + Duration::from_millis(800)),
+            canonical_hash(url, None, 7, start + Duration::from_millis(800)),
             None
         );
         assert!(
@@ -602,6 +828,7 @@ mod tests {
         let start = Instant::now();
         with_relay(
             &url,
+            None,
             Instant::now() + Duration::from_secs(60),
             |local_url| {
                 let local_url = local_url.to_owned();
@@ -633,7 +860,7 @@ mod tests {
             }
         });
         let call = |deadline: Duration| {
-            with_relay(&url, Instant::now() + deadline, |local_url| {
+            with_relay(&url, None, Instant::now() + deadline, |local_url| {
                 Ok(rpc_result(&agent(), local_url, "eth_chainId", json!([])))
             })
             .unwrap()
@@ -661,7 +888,7 @@ mod tests {
             }
         });
         let start = Instant::now();
-        let relay = Relay::start(&url, start + Duration::from_millis(500)).unwrap();
+        let relay = Relay::start(&url, None, start + Duration::from_millis(500)).unwrap();
         let address = relay.url.trim_start_matches("http://");
         let mut stalled_read = TcpStream::connect(address).unwrap();
         stalled_read
@@ -737,7 +964,7 @@ mod tests {
         // Past the connect timeout: in its last 5 s a request takes a
         // one-off agent, which reuses nothing.
         let start = Instant::now();
-        let relay = Relay::start(&url, start + Duration::from_millis(5500)).unwrap();
+        let relay = Relay::start(&url, None, start + Duration::from_millis(5500)).unwrap();
         assert_eq!(
             rpc_result(&agent(), &relay.url, "eth_chainId", json!([])),
             Some(json!("0x1"))
@@ -763,8 +990,12 @@ mod tests {
     #[test]
     fn a_request_past_the_worker_slots_gets_503_at_once() {
         let start = Instant::now();
-        let relay =
-            Relay::start("http://192.0.2.1:9/", start + Duration::from_millis(1500)).unwrap();
+        let relay = Relay::start(
+            "http://192.0.2.1:9/",
+            None,
+            start + Duration::from_millis(1500),
+        )
+        .unwrap();
         let address = relay.url.trim_start_matches("http://").to_owned();
         let stalled: Vec<_> = (0..RELAY_WORKERS)
             .map(|_| {
@@ -815,6 +1046,7 @@ mod tests {
         let held = [FULL.take().unwrap(), FULL.take().unwrap()];
         let relay = Relay::start_in(
             "http://192.0.2.1:9/",
+            None,
             Instant::now() + Duration::from_secs(5),
             &FULL,
         )
@@ -840,6 +1072,7 @@ mod tests {
     fn a_request_body_over_the_bound_is_refused() {
         let relay = Relay::start(
             "http://192.0.2.1:9/",
+            None,
             Instant::now() + Duration::from_secs(5),
         )
         .unwrap();
@@ -961,6 +1194,14 @@ mod tests {
             }
         }
 
+        /// The connections opened here so far, once the test is done with
+        /// this upstream.
+        fn connections_from_test(self) -> usize {
+            self.stop.store(true, Ordering::SeqCst);
+            self.thread.join().unwrap();
+            self.accepted.load(Ordering::SeqCst)
+        }
+
         /// The connections `relay` opened here, counted once every relay
         /// thread has ended.
         fn connections_from(self, relay: Relay) -> usize {
@@ -1053,8 +1294,12 @@ mod tests {
                 }
             });
             // Long enough that every request takes the relay's pooled agent.
-            let relay =
-                Relay::start(&upstream.url, Instant::now() + Duration::from_secs(30)).unwrap();
+            let relay = Relay::start(
+                &upstream.url,
+                None,
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap();
             assert_eq!(
                 rpc_result(&agent(), &relay.url, "eth_chainId", json!([])),
                 Some(json!("0x1")),
@@ -1087,7 +1332,12 @@ mod tests {
     #[test]
     fn a_dropped_request_is_resent_at_most_once() {
         let upstream = Upstream::start(|_, mut stream| read_request(&mut stream).unwrap());
-        let relay = Relay::start(&upstream.url, Instant::now() + Duration::from_secs(30)).unwrap();
+        let relay = Relay::start(
+            &upstream.url,
+            None,
+            Instant::now() + Duration::from_secs(30),
+        )
+        .unwrap();
         let reply = call(&relay, CHAIN_ID);
         assert!(reply.starts_with("HTTP/1.1 502 "), "{reply}");
         assert_eq!(upstream.connections_from(relay), 2);
@@ -1104,7 +1354,7 @@ mod tests {
             reset(stream);
         });
         let url = upstream.url.replacen("http://", "https://", 1);
-        let relay = Relay::start(&url, Instant::now() + Duration::from_secs(30)).unwrap();
+        let relay = Relay::start(&url, None, Instant::now() + Duration::from_secs(30)).unwrap();
         let reply = call(&relay, CHAIN_ID);
         assert!(reply.starts_with("HTTP/1.1 502 "), "{reply}");
         assert_eq!(upstream.connections_from(relay), 1);
@@ -1114,7 +1364,12 @@ mod tests {
     #[test]
     fn a_dropped_call_that_is_not_a_read_is_not_resent() {
         let upstream = Upstream::start(|_, mut stream| read_request(&mut stream).unwrap());
-        let relay = Relay::start(&upstream.url, Instant::now() + Duration::from_secs(30)).unwrap();
+        let relay = Relay::start(
+            &upstream.url,
+            None,
+            Instant::now() + Duration::from_secs(30),
+        )
+        .unwrap();
         let reply = call(
             &relay,
             r#"{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x00"]}"#,
@@ -1139,8 +1394,12 @@ mod tests {
                 read_request(&mut stream).unwrap();
                 stream.write_all(sent.as_bytes()).unwrap();
             });
-            let relay =
-                Relay::start(&upstream.url, Instant::now() + Duration::from_secs(30)).unwrap();
+            let relay = Relay::start(
+                &upstream.url,
+                None,
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap();
             let reply = call(&relay, CHAIN_ID);
             assert!(reply.starts_with(relayed), "{reply}");
             if relayed.contains("200") {
@@ -1160,7 +1419,7 @@ mod tests {
             thread::sleep(Duration::from_millis(if index == 0 { 1200 } else { 3000 }));
         });
         let start = Instant::now();
-        let relay = Relay::start(&upstream.url, start + Duration::from_secs(2)).unwrap();
+        let relay = Relay::start(&upstream.url, None, start + Duration::from_secs(2)).unwrap();
         let reply = call(&relay, CHAIN_ID);
         assert!(
             reply.is_empty() || reply.starts_with("HTTP/1.1 502 "),
@@ -1180,6 +1439,291 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(upstream.connections_from(relay), 2);
+    }
+
+    /// Writes one keep-alive HTTP reply.
+    fn reply(stream: &mut TcpStream, status: u16, body: &str) {
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+    }
+
+    /// An upstream that answers every request on every connection with
+    /// `status` and `body` after `delay`.
+    fn serving(delay: Duration, status: u16, body: &'static str) -> Upstream {
+        Upstream::start(move |_, mut stream| {
+            thread::spawn(move || {
+                while read_request(&mut stream).is_ok() {
+                    thread::sleep(delay);
+                    reply(&mut stream, status, body);
+                }
+            });
+        })
+    }
+
+    const RESULT: &str = r#"{"jsonrpc":"2.0","id":1,"result":"0xfa11"}"#;
+    const NOT_FOUND: &str =
+        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"block not found"}}"#;
+    const WITNESS: &str =
+        r#"{"jsonrpc":"2.0","id":1,"method":"debug_executionWitness","params":["0x7"]}"#;
+
+    /// The body of a relayed reply.
+    fn body_of(reply: &str) -> &str {
+        reply.split_once("\r\n\r\n").map_or("", |(_, body)| body)
+    }
+
+    /// A port with nothing listening: a connect is refused at once.
+    fn refused() -> String {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        format!("http://{}/", listener.local_addr().unwrap())
+    }
+
+    /// A read call the primary fails goes to the fallback at once, whatever
+    /// the failure: no connection, an HTTP error, a JSON-RPC error, a null
+    /// result or a reply that is not JSON.
+    #[test]
+    fn a_failing_primary_hands_the_call_to_the_fallback_at_once() {
+        for failure in [
+            None,
+            Some((503, "")),
+            Some((200, NOT_FOUND)),
+            Some((200, r#"{"jsonrpc":"2.0","id":1,"result":null}"#)),
+            Some((200, "<html>")),
+        ] {
+            let (primary, primary_url) = match failure {
+                None => (None, refused()),
+                Some((status, body)) => {
+                    let upstream = serving(Duration::ZERO, status, body);
+                    let url = upstream.url.clone();
+                    (Some(upstream), url)
+                }
+            };
+            let fallback = serving(Duration::ZERO, 200, RESULT);
+            let relay = Relay::start(
+                &primary_url,
+                Some(&fallback.url),
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap();
+            let start = Instant::now();
+            let reply = call(&relay, CHAIN_ID);
+            assert!(reply.starts_with("HTTP/1.1 200 "), "{failure:?}: {reply}");
+            assert_eq!(body_of(&reply), RESULT, "{failure:?}");
+            assert!(
+                start.elapsed() < Duration::from_millis(500),
+                "{failure:?}: {:?}",
+                start.elapsed()
+            );
+            match primary {
+                Some(primary) => assert_eq!(primary.connections_from(relay), 1, "{failure:?}"),
+                None => drop(relay),
+            }
+            assert_eq!(fallback.connections_from_test(), 1, "{failure:?}");
+        }
+    }
+
+    /// A primary that does not answer within its per-call timeout loses the
+    /// call to the fallback: 1 s for a small call, 2.5 s for a witness, and
+    /// a witness answered within its longer timeout stays with the primary.
+    #[test]
+    fn a_primary_past_its_timeout_hands_the_call_to_the_fallback() {
+        for (body, delay, budget, fallback_answers) in [
+            (CHAIN_ID, 1500, PRIMARY_CALL_TIMEOUT, true),
+            (WITNESS, 3500, PRIMARY_WITNESS_TIMEOUT, true),
+            (WITNESS, 1500, PRIMARY_WITNESS_TIMEOUT, false),
+        ] {
+            let primary = serving(
+                Duration::from_millis(delay),
+                200,
+                r#"{"jsonrpc":"2.0","id":1,"result":"0x9"}"#,
+            );
+            let fallback = serving(Duration::ZERO, 200, RESULT);
+            let relay = Relay::start(
+                &primary.url,
+                Some(&fallback.url),
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap();
+            let start = Instant::now();
+            let reply = call(&relay, body);
+            let took = start.elapsed();
+            if fallback_answers {
+                assert_eq!(body_of(&reply), RESULT, "{delay}");
+                assert!(took >= budget, "{delay}: {took:?}");
+                assert!(
+                    took < budget + Duration::from_millis(500),
+                    "{delay}: {took:?}"
+                );
+            } else {
+                assert!(body_of(&reply).contains("0x9"), "{delay}: {reply}");
+            }
+            assert_eq!(primary.connections_from(relay), 1);
+            assert_eq!(
+                fallback.connections_from_test(),
+                usize::from(fallback_answers),
+                "{delay}"
+            );
+        }
+    }
+
+    /// A healthy primary answers everything: the fallback is never
+    /// contacted. A call that is not a read never goes to the fallback,
+    /// even when the primary fails it.
+    #[test]
+    fn a_healthy_primary_never_reaches_the_fallback() {
+        let primary = serving(Duration::ZERO, 200, RESULT);
+        let fallback = serving(Duration::ZERO, 200, RESULT);
+        let relay = Relay::start(
+            &primary.url,
+            Some(&fallback.url),
+            Instant::now() + Duration::from_secs(30),
+        )
+        .unwrap();
+        for body in [CHAIN_ID, WITNESS, CHAIN_ID] {
+            let reply = call(&relay, body);
+            assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+            assert_eq!(body_of(&reply), RESULT);
+        }
+        let failing = serving(Duration::ZERO, 200, NOT_FOUND);
+        let write_relay = Relay::start(
+            &failing.url,
+            Some(&fallback.url),
+            Instant::now() + Duration::from_secs(30),
+        )
+        .unwrap();
+        let reply = call(
+            &write_relay,
+            r#"{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x00"]}"#,
+        );
+        assert_eq!(body_of(&reply), NOT_FOUND);
+        assert_eq!(failing.connections_from(write_relay), 1);
+        assert!(primary.connections_from(relay) >= 1);
+        assert_eq!(fallback.connections_from_test(), 0);
+    }
+
+    /// Both failing: replay gets the primary's own reply, as with no
+    /// fallback, or the fallback's when the primary gave none; a 502 when
+    /// neither replied.
+    #[test]
+    fn when_both_fail_replay_gets_the_primary_failure() {
+        let not_found = || serving(Duration::ZERO, 200, NOT_FOUND);
+        let busy = || serving(Duration::ZERO, 429, "");
+        for (primary, fallback, status, body) in [
+            (Some(not_found()), Some(busy()), "200", NOT_FOUND),
+            (Some(busy()), Some(not_found()), "429", ""),
+            (Some(busy()), None, "429", ""),
+            (None, Some(not_found()), "200", NOT_FOUND),
+            (None, None, "502", ""),
+        ] {
+            let url = |upstream: &Option<Upstream>| {
+                upstream.as_ref().map_or_else(refused, |up| up.url.clone())
+            };
+            let relay = Relay::start(
+                &url(&primary),
+                Some(&url(&fallback)),
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap();
+            let reply = call(&relay, CHAIN_ID);
+            assert!(
+                reply.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{status}: {reply}"
+            );
+            assert_eq!(body_of(&reply), body, "{status}");
+            drop(relay);
+            for upstream in [primary, fallback].into_iter().flatten() {
+                upstream.connections_from_test();
+            }
+        }
+    }
+
+    /// The fallback gets only what is left of the stage deadline, and every
+    /// relay thread ends by it.
+    #[test]
+    fn a_failover_ends_by_the_stage_deadline() {
+        let primary = serving(Duration::from_secs(4), 200, RESULT);
+        let fallback = serving(Duration::from_secs(4), 200, RESULT);
+        let start = Instant::now();
+        let relay = Relay::start(
+            &primary.url,
+            Some(&fallback.url),
+            start + Duration::from_millis(1800),
+        )
+        .unwrap();
+        let reply = call(&relay, CHAIN_ID);
+        assert!(
+            reply.is_empty() || reply.starts_with("HTTP/1.1 502 "),
+            "{reply}"
+        );
+        while relay.live.load(Ordering::SeqCst) > 0 {
+            assert!(
+                start.elapsed() < Duration::from_millis(2400),
+                "{} relay threads alive after the deadline",
+                relay.live.load(Ordering::SeqCst)
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(primary.connections_from(relay), 1);
+        assert_eq!(fallback.connections_from_test(), 1);
+    }
+
+    /// Without a fallback the relay is today's: a JSON-RPC error reaches
+    /// replay as it came, and a slow call is not cut at the primary's
+    /// per-call timeout.
+    #[test]
+    fn without_a_fallback_every_reply_passes_through() {
+        for (delay, body) in [(0, NOT_FOUND), (1500, RESULT)] {
+            let primary = serving(Duration::from_millis(delay), 200, body);
+            let relay =
+                Relay::start(&primary.url, None, Instant::now() + Duration::from_secs(30)).unwrap();
+            let reply = call(&relay, CHAIN_ID);
+            assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+            assert_eq!(body_of(&reply), body);
+            assert_eq!(primary.connections_from(relay), 1);
+        }
+    }
+
+    /// The canonical lookup asks the fallback when the primary fails or is
+    /// slow, and never when the primary answers.
+    #[test]
+    fn a_canonical_lookup_fails_over_to_the_fallback() {
+        let header = |hash: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"result":{{"number":"0x7","hash":"0x{}"}}}}"#,
+                hash.repeat(64)
+            )
+            .leak() as &'static str
+        };
+        let (good, other) = (header("a"), header("b"));
+        for (primary, delay, fallback_calls, hash) in [
+            (Some(good), 0, 0, 0xaa),
+            (None, 0, 1, 0xbb),
+            (Some(NOT_FOUND), 0, 1, 0xbb),
+            (Some(good), 2000, 1, 0xbb),
+        ] {
+            let primary = primary.map(|body| serving(Duration::from_millis(delay), 200, body));
+            let primary_url = primary.as_ref().map_or_else(refused, |up| up.url.clone());
+            let fallback = serving(Duration::ZERO, 200, other);
+            let start = Instant::now();
+            let found = canonical_hash(
+                &primary_url,
+                Some(&fallback.url),
+                7,
+                start + Duration::from_secs(10),
+            );
+            assert_eq!(found.map(|found| found[0]), Some(hash), "{delay}");
+            assert!(
+                start.elapsed() < PRIMARY_CALL_TIMEOUT + Duration::from_millis(500),
+                "{:?}",
+                start.elapsed()
+            );
+            assert_eq!(fallback.connections_from_test(), fallback_calls);
+            if let Some(primary) = primary {
+                primary.connections_from_test();
+            }
+        }
     }
 
     #[test]

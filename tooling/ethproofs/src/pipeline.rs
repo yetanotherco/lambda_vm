@@ -47,8 +47,13 @@ pub enum Witness {
     /// An `ethrex-replay` cache JSON already on disk.
     Cache(PathBuf),
     /// Fetched by `ethrex-replay block <n> --no-zkvm --rpc-url <url>`; the node must
-    /// serve `debug_executionWitness` (reth, ethrex) or `eth_getProof`.
-    Rpc { url: String, network: String },
+    /// serve `debug_executionWitness` (reth, ethrex) or `eth_getProof`. A call
+    /// the node at `url` fails goes to `fallback`, when there is one.
+    Rpc {
+        url: String,
+        fallback: Option<String>,
+        network: String,
+    },
 }
 
 /// One block to prove.
@@ -345,7 +350,7 @@ fn run_side(
         affinity::side(Command::new(program).args(args)),
         log,
         timeout,
-        None,
+        &[],
     )
     .map_err(String::from)
 }
@@ -354,6 +359,7 @@ pub(crate) fn without_secrets(command: &mut Command) -> &mut Command {
     command
         .env_remove("ETHPROOFS_API_KEY")
         .env_remove("ETHPROOFS_RPC_URL")
+        .env_remove("ETHPROOFS_RPC_URL_FALLBACK")
         .env_remove("ETHPROOFS_RPC_WS_URL")
         .env_remove("SLACK_WEBHOOK_URL")
 }
@@ -362,7 +368,7 @@ fn run_command(
     command: &mut Command,
     log: &Path,
     timeout: Duration,
-    redact: Option<&str>,
+    redact: &[&str],
 ) -> Result<Ran, CommandFailure> {
     let program = Path::new(command.get_program()).display().to_string();
     // Files let the child emit output even while the parent waits on its deadline.
@@ -394,10 +400,9 @@ fn run_command(
             .and_then(|()| file.read_to_end(&mut bytes))
             .map_err(|e| format!("cannot read {program} output: {e}"))?;
         let text = String::from_utf8_lossy(&bytes);
-        Ok(match redact {
-            Some(url) => text.replace(url, "[redacted RPC URL]"),
-            None => text.into_owned(),
-        })
+        Ok(redact.iter().fold(text.into_owned(), |text, url| {
+            text.replace(url, "[redacted RPC URL]")
+        }))
     };
     let stdout = read(&mut stdout)?;
     let stderr = read(&mut stderr)?;
@@ -452,14 +457,17 @@ pub fn run_block(
 ) -> Result<Option<BlockReport>, String> {
     check_submittable(job, sink)?;
     let mut job = job.clone();
-    if let Witness::Rpc { url, .. } = &job.witness
+    if let Witness::Rpc { url, fallback, .. } = &job.witness
         && job.head_hash.is_none()
     {
         job.head_hash = Some(
-            rpc::canonical_hash(url, job.block_number, Instant::now() + rpc::LOOKUP_BUDGET)
-                .ok_or_else(|| {
-                    format!("cannot read canonical hash for block {}", job.block_number)
-                })?,
+            rpc::canonical_hash(
+                url,
+                fallback.as_deref(),
+                job.block_number,
+                Instant::now() + rpc::LOOKUP_BUDGET,
+            )
+            .ok_or_else(|| format!("cannot read canonical hash for block {}", job.block_number))?,
         );
     }
     let job = &job;
@@ -592,7 +600,7 @@ fn replay_command(replay: &Path, number: &str, relay_url: &str, cache_dir: &Path
 fn fetch_witness(
     command: &mut Command,
     log: &Path,
-    rpc_url: &str,
+    rpc_urls: &[&str],
     block: u64,
     deadline: Instant,
 ) -> Result<u64, String> {
@@ -615,7 +623,7 @@ fn fetch_witness(
     let mut attempt = 1;
     loop {
         let timeout = deadline.saturating_duration_since(Instant::now());
-        let error = match run_command(command, log, timeout, Some(rpc_url)) {
+        let error = match run_command(command, log, timeout, rpc_urls) {
             Ok(_) => return Ok(start.elapsed().as_millis() as u64),
             Err(error) => error,
         };
@@ -649,7 +657,11 @@ fn prepare(job: &BlockJob, tools: &Tools, timeline: &mut Timeline) -> Result<Pre
     // The witness (data fetching: outside the proving time).
     let (cache, fetch_ms) = match &job.witness {
         Witness::Cache(path) => (path.clone(), 0),
-        Witness::Rpc { url, network } => {
+        Witness::Rpc {
+            url,
+            fallback,
+            network,
+        } => {
             let replay = tools
                 .replay
                 .as_ref()
@@ -659,11 +671,15 @@ fn prepare(job: &BlockJob, tools: &Tools, timeline: &mut Timeline) -> Result<Pre
                 .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
             let number = n.to_string();
             let deadline = Instant::now() + WITNESS_TOOL_TIMEOUT;
-            let fetch_ms = rpc::with_relay(url, deadline, |relay_url| {
+            let fallback = fallback.as_deref();
+            let fetch_ms = rpc::with_relay(url, fallback, deadline, |relay_url| {
                 fetch_witness(
                     affinity::side(&mut replay_command(replay, &number, relay_url, &dir)),
                     &at(format!("fetch_{n}.log")),
-                    url,
+                    &[Some(url.as_str()), fallback]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>(),
                     n,
                     deadline,
                 )
@@ -746,9 +762,12 @@ fn check_submittable(job: &BlockJob, sink: &dyn Sink) -> Result<(), String> {
 /// The canonical hash at the job's height, when the job reads the chain.
 fn canonical_of(job: &BlockJob) -> Option<BlockHash> {
     match &job.witness {
-        Witness::Rpc { url, .. } => {
-            rpc::canonical_hash(url, job.block_number, Instant::now() + rpc::LOOKUP_BUDGET)
-        }
+        Witness::Rpc { url, fallback, .. } => rpc::canonical_hash(
+            url,
+            fallback.as_deref(),
+            job.block_number,
+            Instant::now() + rpc::LOOKUP_BUDGET,
+        ),
         Witness::Cache(_) => None,
     }
 }
@@ -965,8 +984,8 @@ fn finish(
     // A lookup never outlives the post's own budget.
     let publish_by = Instant::now() + crate::client::POST_BUDGET;
     let outcome = post_checked(sink, Stage::Proved, &proved_body, log, &mut || {
-        if let Witness::Rpc { url, .. } = &job.witness {
-            match rpc::canonical_hash(url, n, publish_by) {
+        if let Witness::Rpc { url, fallback, .. } = &job.witness {
+            match rpc::canonical_hash(url, fallback.as_deref(), n, publish_by) {
                 Some(canonical) if canonical == expected_hash => {}
                 Some(canonical) => {
                     replaced = Some(canonical);
@@ -1144,7 +1163,7 @@ fn prove_once(job: &BlockJob, tools: &Tools, input: &Path) -> Result<Proof, Stri
             as [&std::ffi::OsStr; 9])),
         &job.work_dir.join(format!("prove_{n}.log")),
         job.prove_timeout,
-        None,
+        &[],
     )?;
     let proving_time_ms = parse::proving_time_ms(&ran.stdout)
         .ok_or("`cli prove --time` printed no proving time; see the prove log")?;
@@ -1624,7 +1643,7 @@ sleep 5"#,
         fetch_witness(
             Command::new(&replay).arg(&count),
             &dir.path().join("fetch.log"),
-            "http://127.0.0.1:1",
+            &["http://127.0.0.1:1"],
             7,
             Instant::now() + Duration::from_secs(60),
         )
@@ -1936,6 +1955,7 @@ sleep 5"#,
         for name in [
             "ETHPROOFS_API_KEY",
             "ETHPROOFS_RPC_URL",
+            "ETHPROOFS_RPC_URL_FALLBACK",
             "ETHPROOFS_RPC_WS_URL",
             "SLACK_WEBHOOK_URL",
         ] {
