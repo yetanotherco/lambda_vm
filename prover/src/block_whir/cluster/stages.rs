@@ -40,10 +40,6 @@ impl Clock {
         clock
     }
 
-    pub(crate) fn elapsed(self) -> Option<f64> {
-        self.0.map(|clock| clock.start.elapsed().as_secs_f64())
-    }
-
     pub(crate) fn for_worker(self, id: usize) -> Self {
         Self(self.0.map(|clock| AttemptClock {
             worker: Some(id),

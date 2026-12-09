@@ -226,7 +226,9 @@ impl ResidentCoordinator {
 
     /// Read a private input within the wire limit, prove it and publish the
     /// file at `output` without the coordinator's own file check: the caller
-    /// verifies the published file with the public verifier.
+    /// verifies the published file with the public verifier. Returns the
+    /// proving seconds, from the start of the proving call (every attempt,
+    /// retry and fallback in it) to the proof in memory, and the cycles.
     pub fn prove_file_unchecked_to(
         &mut self,
         input: &Path,
@@ -235,7 +237,7 @@ impl ResidentCoordinator {
         let input = read_limited_file(input, INPUT_LIMIT)?;
         ensure_absent(output)?;
         let result = (|| -> Result<(f64, u64), RunError> {
-            let lock_before = crate::block_whir::pinned_pool_lock_seconds();
+            let start = std::time::Instant::now();
             let shipment = prove_cluster_attempt(
                 ClusterGuest::Session(&self.session),
                 &input,
@@ -243,8 +245,7 @@ impl ResidentCoordinator {
                 &self.topology,
                 self.compression,
             )?;
-            let lock = crate::block_whir::pinned_pool_lock_seconds() - lock_before;
-            let proving_seconds = (shipment.proving_seconds - lock).max(0.0);
+            let proving_seconds = shipment.proving_seconds_since(start);
             let clock = shipment.stage_clock();
             let bytes = shipment.to_archive_bytes()?;
             clock.mark("outer-encode-done");

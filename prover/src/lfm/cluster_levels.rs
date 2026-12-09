@@ -1150,7 +1150,7 @@ fn prove_range_wrap(
     mut points: JoinPoints,
     mut streamed: Option<levels::StreamedNext>,
     clock: Clock,
-) -> Result<(Vec<u8>, f64), String> {
+) -> Result<(Vec<u8>, Instant), String> {
     let format = JoinFormat::compression(compression);
     for index in 2..=levels::MAX_LEVELS {
         let top = plan.top_layout().total();
@@ -1167,7 +1167,8 @@ fn prove_range_wrap(
                 .collect();
             let points = points.joined()?;
             clock.mark("leaf-points-joined");
-            let proving_seconds = clock.elapsed().unwrap_or_default();
+            // The proof is in memory: proving ends here, before the encoding.
+            let proved_at = Instant::now();
             clock.mark("file-encode-start");
             let mut file = range_compression_header(compression, map);
             let header_and_map = file.len();
@@ -1196,7 +1197,7 @@ fn prove_range_wrap(
                 ),
             );
             file.extend_from_slice(&body);
-            return Ok((file, proving_seconds));
+            return Ok((file, proved_at));
         }
         let claims = super::wlfm::wlfm_reduced_claims(artifacts, &proof)?;
         super::wlfm::check_claims_against_columns(artifacts, &artifacts.evaluated, &claims)?;
@@ -2405,7 +2406,8 @@ pub struct UncheckedClusterFile<'elf> {
     clock: Clock,
     join_level: Option<JoinLevel>,
     pub(crate) cycles: u64,
-    pub(crate) proving_seconds: f64,
+    /// When the proof was in memory, before its encoding.
+    proved_at: Instant,
 }
 
 /// The published file a shipment's check reads: a 0x83 range file under
@@ -2455,7 +2457,7 @@ impl<'elf> UncheckedClusterFile<'elf> {
         compression: ProofCompression,
         clock: Clock,
         cycles: u64,
-        proving_seconds: f64,
+        proved_at: Instant,
     ) -> Self {
         clock.mark("inner-encode-done");
         Self {
@@ -2465,8 +2467,17 @@ impl<'elf> UncheckedClusterFile<'elf> {
             clock,
             join_level: None,
             cycles,
-            proving_seconds,
+            proved_at,
         }
+    }
+
+    /// Seconds from `start` to the proof in memory, before its encoding: from
+    /// the start of the call that proved it, every attempt, retry and
+    /// fallback in that call included.
+    pub(crate) fn proving_seconds_since(&self, start: Instant) -> f64 {
+        self.proved_at
+            .saturating_duration_since(start)
+            .as_secs_f64()
     }
 }
 
@@ -2678,7 +2689,7 @@ fn compressed_join_shipment<'elf>(
         .level
         .take()
         .ok_or("missing range join artifacts")?;
-    let (file, proving_seconds) = prove_range_wrap(
+    let (file, proved_at) = prove_range_wrap(
         plan,
         &map,
         compression,
@@ -2696,7 +2707,7 @@ fn compressed_join_shipment<'elf>(
         compression,
         clock,
         cycles,
-        proving_seconds,
+        proved_at,
     ))
 }
 
@@ -2746,7 +2757,7 @@ fn prove_one_range<'elf>(
         compression.last(),
         wrap_stream_setting()?,
     )?;
-    let proving_seconds = clock.elapsed().unwrap_or_else(|| run.proving_seconds());
+    let proved_at = Instant::now();
     clock.mark("file-encode-start");
     let file = compression_file(&run, compression)?;
     Ok(UncheckedClusterFile::compressed(
@@ -2757,7 +2768,7 @@ fn prove_one_range<'elf>(
         compression,
         clock,
         run.base_stamps.executor.cycles,
-        proving_seconds,
+        proved_at,
     ))
 }
 

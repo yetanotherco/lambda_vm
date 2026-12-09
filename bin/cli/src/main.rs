@@ -218,8 +218,10 @@ enum Commands {
         /// each line is flushed and the levels clock excludes the pool lock.
         /// With `--topology`, one resident coordinator proves every block with
         /// the topology's resident workers (`worker --guest`); its levels
-        /// clock runs from the attempt's start to the published file, which
-        /// is not checked here (verify it with `verify --statement`).
+        /// clock runs from the start of the block's proving to its proof in
+        /// memory, every pair attempt, retry and local fallback included, and
+        /// leaves out the pool lock. The published file is not checked here
+        /// (verify it with `verify --statement`).
         #[arg(
             long,
             value_hint = ValueHint::FilePath,
@@ -249,8 +251,12 @@ enum Commands {
         #[arg(long, value_parser = compression_parser())]
         compression: Option<ProofCompression>,
 
-        /// Print the levels driver's proving time. This excludes pinned-pool
-        /// locking, file reads, encoding and proof publication.
+        /// Print the levels driver's proving time: its raw clock, from its
+        /// start (after the allocator's purge and the card's settle) to the
+        /// last level's proof in memory. It includes the process's one-time
+        /// lock of the pinned-memory pool, which the base takes at its entry
+        /// (the `BLOCK PINNED POOL LOCKED` line gives its seconds), and leaves
+        /// out reading the files, encoding and writing the proof.
         #[arg(long, conflicts_with = "topology")]
         time: bool,
 
@@ -764,6 +770,8 @@ fn cmd_prove_block_series(
         };
         match proved {
             Ok((levels, cycles)) => {
+                // A stdin series is resident: its one-time pool lock is left out.
+                let levels = (levels - lock).max(0.0);
                 println!(
                     "BLOCK SERIES {index}/{total}: {} · levels {levels:.3}s · wall {wall:.3}s{pool} · {memory} · cycles {cycles} · proof {}",
                     input.display(),
@@ -895,6 +903,8 @@ fn cmd_prove_cluster_series(
         };
         match proved {
             Ok((levels, cycles)) => {
+                // One resident coordinator: a one-time pool lock is left out.
+                let levels = (levels - lock).max(0.0);
                 println!(
                     "BLOCK SERIES {index}/{total}: {} · levels {levels:.3}s · wall {wall:.3}s{pool} · {memory} · cycles {cycles} · {mode} · input {size} B · proof {}",
                     input.display(),
@@ -1026,11 +1036,9 @@ fn prove_block_to(
     use prover::lfm::levels::prove_blake3_block_compression;
     use prover::lfm::levels_file::BlockLevelsFile;
 
-    let lock_before = prover::block_whir::pinned_pool_lock_seconds();
     let run = prove_blake3_block_compression(elf, input, level, stream_wrap)
         .map_err(|e| format!("Block proof failed: {e}"))?;
-    let lock = prover::block_whir::pinned_pool_lock_seconds() - lock_before;
-    let end = (run.proving_seconds() - lock).max(0.0);
+    let end = run.proving_seconds();
     let file = BlockLevelsFile::of_compression(&run, level)?;
     let bytes = file.to_published_bytes(level)?;
     std::fs::write(output, &bytes).map_err(|e| format!("Failed to write {output:?}: {e}"))?;
