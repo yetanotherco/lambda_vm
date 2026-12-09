@@ -4105,6 +4105,7 @@ fn add_counts_and_hand<'a>(
     sha256_k: (AirRef<'a>, usize),
     sha256_calls: &[bool],
 ) -> Result<(), Error> {
+    let t = Instant::now();
     for (id, (end, counts)) in counts.into_iter().enumerate() {
         let states = sha256_calls
             .get(id)
@@ -4115,6 +4116,37 @@ fn add_counts_and_hand<'a>(
             range::add_global_counts(&mut globals, &counts, Some(sha256_k))?;
         }
     }
+    let added = t.elapsed().as_secs_f64();
+    // PoC (bind chain): the global groups' tables materialized here, on the
+    // pool's threads, beside the finish group's commit: the commit chain
+    // takes them materialized ([`range::commit_many`]).
+    let mut premade = 0.0;
+    let mut tables = 0;
+    if range::poc_bind_globals() {
+        let t = Instant::now();
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            globals
+                .par_iter_mut()
+                .map(|group| {
+                    group.tables = range::materialize_group(std::mem::take(&mut group.witness))?;
+                    Ok(())
+                })
+                .collect::<Result<(), Error>>()?;
+        }
+        #[cfg(not(feature = "parallel"))]
+        for group in &mut globals {
+            group.tables = range::materialize_group(std::mem::take(&mut group.witness))?;
+        }
+        tables = globals.iter().map(|group| group.tables.len()).sum();
+        premade = t.elapsed().as_secs_f64();
+    }
+    eprintln!(
+        "POC BIND GLOBALS: {} · counts added in {added:.3}s · {} global groups · {tables} tables materialized beside the finish group in {premade:.3}s",
+        if range::poc_bind_globals() { "on" } else { "off" },
+        globals.len(),
+    );
     chain.send(globals).map_err(fail)
 }
 
@@ -4936,6 +4968,14 @@ fn serve_assigned(
         let start_chain = |statement: OwnedBlockStatement, owners: Vec<usize>, owns: bool| {
             #[cfg(test)]
             if fault_is("weakened-leaf") {
+                return None;
+            }
+            // PoC (bind chain), measure only: `LAMBDA_VM_POC_BIND_WLEAF=1` on
+            // the worker. Its leaf chain starts at Bind with the sealed plan's
+            // prepared roots (the derivation at Bind, as when no chain was
+            // started) and does not commit the prepared tables on its host
+            // from Assign.
+            if std::env::var("LAMBDA_VM_POC_BIND_WLEAF").as_deref() == Ok("1") {
                 return None;
             }
             owns.then(|| {

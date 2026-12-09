@@ -1231,19 +1231,46 @@ pub(super) fn add_global_counts<'a>(
                         .ok_or_else(|| invalid("invalid DECODE count"))?;
                 }
                 // The fixed columns are the same ones the existing finish built.
-                let mut out = TraceTable::new_main(
-                    crate::tables::types::zeroed_fe_vec(rows * decode::cols::NUM_COLUMNS),
-                    decode::cols::NUM_COLUMNS,
-                    1,
-                );
-                for (row, count) in sums.into_iter().enumerate() {
-                    for col in 0..decode::cols::NUM_COLUMNS {
-                        let value = if col == decode::cols::MU {
-                            count
-                        } else {
-                            multiplicity(trace, row, col)
-                        };
-                        out.main_table.set_u64(row, col, value);
+                let cols = decode::cols::NUM_COLUMNS;
+                let mut data = crate::tables::types::zeroed_fe_vec(rows * cols);
+                #[cfg(feature = "parallel")]
+                let in_parallel = poc_bind_globals();
+                #[cfg(not(feature = "parallel"))]
+                let in_parallel = false;
+                let mut out;
+                if in_parallel {
+                    // PoC (bind chain): the same cells, written by row on the
+                    // pool's threads.
+                    #[cfg(feature = "parallel")]
+                    {
+                        use rayon::prelude::*;
+                        let old: &TraceTable<F, E> = trace;
+                        data.par_chunks_mut(cols)
+                            .zip(sums.par_iter())
+                            .enumerate()
+                            .for_each(|(row, (cells, &count))| {
+                                for (col, cell) in cells.iter_mut().enumerate() {
+                                    let value = if col == decode::cols::MU {
+                                        count
+                                    } else {
+                                        multiplicity(old, row, col)
+                                    };
+                                    *cell = crate::tables::types::FE::from(value);
+                                }
+                            });
+                    }
+                    out = TraceTable::new_main(data, cols, 1);
+                } else {
+                    out = TraceTable::new_main(data, cols, 1);
+                    for (row, count) in sums.into_iter().enumerate() {
+                        for col in 0..cols {
+                            let value = if col == decode::cols::MU {
+                                count
+                            } else {
+                                multiplicity(trace, row, col)
+                            };
+                            out.main_table.set_u64(row, col, value);
+                        }
                     }
                 }
                 if trace.narrow_main().is_some() {
@@ -1700,6 +1727,38 @@ pub(super) fn assemble(
     Ok((laid, plan))
 }
 
+/// PoC (bind chain), measure only: `LAMBDA_VM_POC_BIND_GLOBALS=1` on the
+/// coordinator. Its last groups before Bind (the finish group, the global
+/// groups) have their tables materialized in parallel, the global groups off
+/// the commit chain, and DECODE's counts are added on the pool's threads.
+/// Same tables, same commit order, same labels: the proof's bytes do not move.
+pub(in crate::block_whir) fn poc_bind_globals() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LAMBDA_VM_POC_BIND_GLOBALS").as_deref() == Ok("1"))
+}
+
+/// PoC (bind chain): a group's witness tables materialized on the pool's
+/// threads, in the group's order.
+pub(in crate::block_whir) fn materialize_group<'a>(
+    witness: Vec<WitnessTable<'a>>,
+) -> Result<Vec<CommittedTable<'a, F, E>>, Error> {
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        witness
+            .into_par_iter()
+            .map(WitnessTable::materialize)
+            .collect::<Result<_, _>>()
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        witness
+            .into_iter()
+            .map(WitnessTable::materialize)
+            .collect::<Result<_, _>>()
+    }
+}
+
 pub(in crate::block_whir) fn commit_many<'a>(
     groups: impl Iterator<Item = Result<(usize, CommitAssignment<'a>), Error>>,
     config: &ChainConfig,
@@ -1710,14 +1769,60 @@ pub(in crate::block_whir) fn commit_many<'a>(
         multilinear_block::LocalPhaseA::new(local_bytes::LOCAL_BUSES.to_vec(), true, true)
     });
     let mut error = None;
+    // PoC (bind chain) read-out: each group's label, its tables and the
+    // seconds its tables took to materialize on this chain (0 when they came
+    // materialized).
+    let materialized = std::cell::RefCell::new(Vec::<(usize, usize, f64, String)>::new());
     let groups = groups
         .map_while(|group| {
             let group = group.and_then(|(index, group)| {
-                let tables = group
-                    .witness
-                    .into_iter()
-                    .map(WitnessTable::materialize)
-                    .collect::<Result<_, _>>()?;
+                // PoC (bind chain): a group handed over with its tables
+                // already materialized (the global groups, beside the finish
+                // group's commit) is taken as it is.
+                if !group.tables.is_empty() {
+                    materialized.borrow_mut().push((
+                        index,
+                        group.tables.len(),
+                        0.0,
+                        "premade".to_string(),
+                    ));
+                    return Ok((index, group.tables));
+                }
+                let t = std::time::Instant::now();
+                let names = {
+                    let mut kinds: Vec<(String, usize)> = Vec::new();
+                    for table in &group.witness {
+                        let name = family(table.air.name()).to_string();
+                        match kinds.last_mut() {
+                            Some((last, n)) if *last == name => *n += 1,
+                            _ => kinds.push((name, 1)),
+                        }
+                    }
+                    kinds
+                        .iter()
+                        .map(|(name, n)| {
+                            if *n == 1 {
+                                name.clone()
+                            } else {
+                                format!("{name}x{n}")
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                let count = group.witness.len();
+                let tables = if poc_bind_globals() {
+                    materialize_group(group.witness)?
+                } else {
+                    group
+                        .witness
+                        .into_iter()
+                        .map(WitnessTable::materialize)
+                        .collect::<Result<_, _>>()?
+                };
+                materialized
+                    .borrow_mut()
+                    .push((index, count, t.elapsed().as_secs_f64(), names));
                 Ok((index, tables))
             });
             match group {
@@ -1766,6 +1871,20 @@ pub(in crate::block_whir) fn commit_many<'a>(
         done(f64::min),
         done(f64::max),
     );
+    // PoC (bind chain) read-out, a group: label, tables, materialize seconds
+    // on this chain, wait for tables, upload paid, commit, done@.
+    let each: Vec<String> = materialized
+        .borrow()
+        .iter()
+        .zip(&stamps)
+        .map(|((label, tables, secs, names), s)| {
+            format!(
+                "[{label}: {tables} tables · materialize {secs:.3} · wait {:.3} · upload {:.3} · commit {:.3} · done@{:.3} · {names}]",
+                s.wait_a, s.upload_paid, s.commit, s.committed_at
+            )
+        })
+        .collect();
+    eprintln!("POC BIND OWNER GROUPS: {}", each.join(" "));
     Ok(committed)
 }
 
