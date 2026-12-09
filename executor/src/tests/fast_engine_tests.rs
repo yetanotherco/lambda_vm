@@ -1863,7 +1863,7 @@ fn a_replay_refuses_records_out_of_step() {
     let windows = lean_windows(&elf, 1 << 10);
     assert_eq!(windows.len(), 1);
     let h = &windows[0];
-    assert!(h.word_accesses.len() > 10 && h.groups.len() == 8);
+    assert!(h.word_accesses.len() > 10 && h.groups.len() == 9);
     replay_window(&elf, h).expect("the honest window replays");
     let refused = |what: &str, h: &crate::vm::history::WindowHistory| {
         let got = replay_window(&elf, h);

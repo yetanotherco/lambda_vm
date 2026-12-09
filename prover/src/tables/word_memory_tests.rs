@@ -5634,9 +5634,9 @@ fn the_word_frame_with_chips_has_their_receivers_and_no_ram_byte_sender() {
         ARITH256_DIV_SYSCALL_NUMBER, ARITH256_SYSCALL_NUMBER, ARITH256_WIDE_SYSCALL_NUMBER,
     };
     use executor::vm::instruction::execution::{
-        DMA_MEMCPY_SYSCALL_NUMBER, DMA_MEMSET_SYSCALL_NUMBER, ECREC_SYSCALL_NUMBER,
-        FP2_254_SYSCALL_NUMBER, FP2_381_SYSCALL_NUMBER, FP254_SYSCALL_NUMBER, FP381_SYSCALL_NUMBER,
-        KECCAK256_SYSCALL_NUMBER, SHA256_SYSCALL_NUMBER,
+        BSWAP64_SYSCALL_NUMBER, DMA_MEMCPY_SYSCALL_NUMBER, DMA_MEMSET_SYSCALL_NUMBER,
+        ECREC_SYSCALL_NUMBER, FP2_254_SYSCALL_NUMBER, FP2_381_SYSCALL_NUMBER, FP254_SYSCALL_NUMBER,
+        FP381_SYSCALL_NUMBER, KECCAK256_SYSCALL_NUMBER, SHA256_SYSCALL_NUMBER,
     };
     let format = block_whir::BlockFormat::pinned().with_page_run(0);
     let mut counts = chip_free_counts();
@@ -5700,6 +5700,7 @@ fn the_word_frame_with_chips_has_their_receivers_and_no_ram_byte_sender() {
             "ARITH256_DIV",
             "ARITH256_WIDE",
             "BN254",
+            "BSWAP64",
             "COPY_W",
             "ECREC_W",
             "FP254",
@@ -5735,6 +5736,7 @@ fn the_word_frame_with_chips_has_their_receivers_and_no_ram_byte_sender() {
         ("FP2_254", FP2_254_SYSCALL_NUMBER),
         ("BN254", executor::bn254::BN254_SYSCALL_NUMBER),
         ("JUMPDEST", executor::jumpdest::JUMPDEST_SYSCALL_NUMBER),
+        ("BSWAP64", BSWAP64_SYSCALL_NUMBER),
     ] {
         assert_eq!(*takes(family), BTreeSet::from([number]), "{family}");
     }
