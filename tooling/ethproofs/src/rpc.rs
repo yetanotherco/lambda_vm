@@ -57,7 +57,8 @@ const PRIMARY_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 /// never decides, only a hash the node returns does. Every attempt, connect
 /// included, ends by the deadline; `None` when none got an answer. With a
 /// `fallback`, an attempt the primary fails or does not answer within
-/// [`PRIMARY_CALL_TIMEOUT`] asks the fallback.
+/// [`PRIMARY_CALL_TIMEOUT`] asks the fallback, and when that fails too, the
+/// primary once more with the time it has without a fallback.
 pub fn canonical_hash(
     url: &str,
     fallback: Option<&str>,
@@ -84,7 +85,7 @@ pub fn canonical_hash(
                     "ETHPROOFS RPC FAILOVER block {number} canonical hash: the primary failed, the fallback {}",
                     if hash.is_some() { "answered" } else { "failed too" }
                 );
-                hash
+                hash.or_else(|| lookup(url, RPC_TIMEOUT))
             }),
         };
         if hash.is_some() || Instant::now() + CANONICAL_RETRY >= deadline {
@@ -675,8 +676,11 @@ fn fetch(upstream: &Upstream, body: &[u8], until: Instant) -> Result<(u16, Vec<u
 
 /// Serves a read call from the primary, or once from the fallback when the
 /// primary fails it or does not answer within its per-call timeout. When
-/// both fail, replay gets the primary's reply, or the fallback's when the
-/// primary gave none: what it would have got from either alone.
+/// the fallback fails too, a primary that only ran out of its per-call
+/// timeout is asked once more with what is left of the deadline, as it
+/// would have been given without a fallback. When all fail, replay gets the
+/// primary's reply, or the fallback's when the primary gave none: what it
+/// would have got from either alone.
 fn fail_over(
     local: &mut Local,
     primary: &Upstream,
@@ -690,29 +694,61 @@ fn fail_over(
         PRIMARY_CALL_TIMEOUT
     };
     let start = Instant::now();
-    let answer = match fetch(primary, body, local.deadline.min(start + budget)) {
-        Ok(answer) => Ok(answer),
-        Err(failed) => {
-            let reason = if failed == Failure::NoReply && start.elapsed() >= budget {
-                format!("gave no reply within {} ms", budget.as_millis())
-            } else {
-                failed.describe()
-            };
-            let asked = Instant::now();
-            let answer = fetch(fallback, body, local.deadline);
-            eprintln!(
-                "ETHPROOFS RELAY FAILOVER {method}: the primary {reason}; the fallback {}",
-                match &answer {
-                    Ok(_) => format!("answered in {} ms", asked.elapsed().as_millis()),
-                    Err(failure) => format!("{} too", failure.describe()),
-                }
-            );
-            answer.map_err(|second| match failed {
-                Failure::NoReply => second,
-                first => first,
-            })
-        }
+    let failed = match fetch(primary, body, local.deadline.min(start + budget)) {
+        Ok(answer) => return answer_with(local, Ok(answer)),
+        Err(failed) => failed,
     };
+    let timed_out = failed == Failure::NoReply && start.elapsed() >= budget;
+    let reason = if timed_out {
+        format!("gave no reply within {} ms", budget.as_millis())
+    } else {
+        failed.describe()
+    };
+    let asked = Instant::now();
+    let second = match fetch(fallback, body, local.deadline) {
+        Ok(answer) => {
+            eprintln!(
+                "ETHPROOFS RELAY FAILOVER {method}: the primary {reason}; the fallback answered in {} ms",
+                asked.elapsed().as_millis()
+            );
+            return answer_with(local, Ok(answer));
+        }
+        Err(second) => second,
+    };
+    let (first, outcome) = if timed_out {
+        let asked = Instant::now();
+        match fetch(primary, body, local.deadline) {
+            Ok(answer) => {
+                eprintln!(
+                    "ETHPROOFS RELAY FAILOVER {method}: the primary {reason}; the fallback {} too; the primary answered on a second try in {} ms",
+                    second.describe(),
+                    asked.elapsed().as_millis()
+                );
+                return answer_with(local, Ok(answer));
+            }
+            Err(again) => {
+                let outcome = format!("; the primary {} on a second try", again.describe());
+                (again, outcome)
+            }
+        }
+    } else {
+        (failed, String::new())
+    };
+    eprintln!(
+        "ETHPROOFS RELAY FAILOVER {method}: the primary {reason}; the fallback {} too{outcome}",
+        second.describe()
+    );
+    answer_with(
+        local,
+        Err(match first {
+            Failure::NoReply => second,
+            first => first,
+        }),
+    )
+}
+
+/// Writes a held answer, or a failure as replay would have got it.
+fn answer_with(local: &mut Local, answer: Result<(u16, Vec<u8>), Failure>) -> io::Result<()> {
     let (status, bytes) = match answer {
         Ok(answer) => answer,
         Err(Failure::Reply(status, bytes)) => (status, bytes),
@@ -1665,8 +1701,38 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(primary.connections_from(relay), 1);
+        // A second try at the primary gets nothing past the deadline.
+        assert!((1..=2).contains(&primary.connections_from(relay)));
         assert_eq!(fallback.connections_from_test(), 1);
+    }
+
+    /// A primary that only ran out of its per-call timeout is asked once
+    /// more when the fallback fails too: a dead fallback never costs a call
+    /// the primary would have answered without one.
+    #[test]
+    fn a_slow_primary_is_asked_again_when_the_fallback_fails() {
+        for fallback in [None, Some(serving(Duration::ZERO, 200, NOT_FOUND))] {
+            let primary = serving(Duration::from_millis(1500), 200, RESULT);
+            let fallback_url = fallback.as_ref().map_or_else(refused, |up| up.url.clone());
+            let relay = Relay::start(
+                &primary.url,
+                Some(&fallback_url),
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap();
+            let start = Instant::now();
+            let reply = call(&relay, CHAIN_ID);
+            assert_eq!(body_of(&reply), RESULT, "{reply}");
+            assert!(
+                start.elapsed() >= PRIMARY_CALL_TIMEOUT + Duration::from_millis(1500),
+                "{:?}",
+                start.elapsed()
+            );
+            assert_eq!(primary.connections_from(relay), 2);
+            if let Some(fallback) = fallback {
+                assert_eq!(fallback.connections_from_test(), 1);
+            }
+        }
     }
 
     /// Without a fallback the relay is today's: a JSON-RPC error reaches
@@ -1683,6 +1749,28 @@ mod tests {
             assert_eq!(body_of(&reply), body);
             assert_eq!(primary.connections_from(relay), 1);
         }
+    }
+
+    /// With the fallback down, a primary slower than its per-call timeout
+    /// still gets the time it has without a fallback.
+    #[test]
+    fn a_canonical_lookup_waits_for_a_slow_primary_when_the_fallback_fails() {
+        let body = r#"{"jsonrpc":"2.0","id":1,"result":{"number":"0x7","hash":"0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}}"#;
+        let primary = serving(Duration::from_millis(1500), 200, body);
+        let start = Instant::now();
+        let found = canonical_hash(
+            &primary.url,
+            Some(&refused()),
+            7,
+            start + Duration::from_secs(10),
+        );
+        assert_eq!(found.map(|found| found[0]), Some(0xcc));
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(primary.connections_from_test(), 2);
     }
 
     /// The canonical lookup asks the fallback when the primary fails or is

@@ -116,9 +116,13 @@ const WS_LIMITS: WsLimits = WsLimits {
 /// The polled head sources: the primary, and with a fallback, the fallback
 /// for every call the first fails or does not answer within
 /// [`rpc::PRIMARY_CALL_TIMEOUT`]. The watchdog swaps which one goes first.
+/// When both fail, the primary is asked once more with the time it has
+/// without a fallback.
 struct Sources<'a> {
     primary: (&'a str, ureq::Agent),
     fallback: Option<(&'a str, ureq::Agent)>,
+    /// The primary's agent without a fallback, for that last try.
+    patient: ureq::Agent,
     /// Since when the fallback goes first.
     fallback_first: Option<Instant>,
     /// Whether the second source answered the last call: one log line when
@@ -135,6 +139,7 @@ impl<'a> Sources<'a> {
         Self {
             primary: (primary, agent),
             fallback: fallback.map(|url| (url, rpc::agent())),
+            patient: rpc::agent(),
             fallback_first: None,
             failed_over: false,
         }
@@ -170,7 +175,7 @@ impl<'a> Sources<'a> {
                 "ETHPROOFS HEADS FAILOVER {what}: the {first_name} failed, the {second_name} answered"
             );
         }
-        value
+        value.or_else(|| call(&self.patient, self.primary.0))
     }
 
     /// The watchdog found no new head: with a fallback, the other source
@@ -492,6 +497,24 @@ mod tests {
             let (fallback, _) = counted(100, 0xbb);
             assert_eq!(followed_with(primary, fallback, 1), [(100, 0xbb)]);
         }
+    }
+
+    /// With the fallback down, a primary slower than its per-call timeout
+    /// still gives heads.
+    #[test]
+    fn a_slow_primary_gives_heads_when_the_fallback_is_down() {
+        let primary = rpc_mock(|method, _| match method {
+            "eth_blockNumber" => {
+                thread::sleep(Duration::from_millis(1200));
+                json!("0x64")
+            }
+            _ => header(100, 0xaa),
+        });
+        let refused = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        assert_eq!(followed_with(primary, refused, 1), [(100, 0xaa)]);
     }
 
     /// The watchdog's switch puts the fallback first, then the primary
