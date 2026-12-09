@@ -1137,52 +1137,72 @@ fn prove_range_wrap(
             file.extend_from_slice(&body);
             return Ok((file, proved_at));
         }
-        let claims = super::wlfm::wlfm_reduced_claims(artifacts, &proof)?;
-        super::wlfm::check_claims_against_columns(artifacts, &artifacts.evaluated, &claims)?;
-        let (table_points, values): (Vec<_>, Vec<_>) = claims.into_iter().unzip();
-        let grouped = compress_group_points(artifacts, &table_points)?;
-        let digest = super::wlfm::digest_of_values(
-            artifacts,
-            &artifacts.digested_tables(),
-            &table_points,
-            &values,
-        )?;
-        let child = range_wrap_child(plan, artifacts, points.sets.len());
-        let (next, filled) = if let Some((program, prebuild, execution)) = streamed.take() {
-            let build = prebuild
-                .ok_or("missing streamed wrap prebuild")?
-                .commit(StackPlace::Card)?;
-            let filled = execution.map(|(filled, times)| {
-                clock.mark_with(
-                    "wrap-stream-done",
-                    format_args!(
-                        " pieces={} execute={:.6} fill={:.6}",
-                        times.pieces,
-                        times.executed - times.from,
-                        times.fill
-                    ),
-                );
-                mark_filled_level(&filled, clock, "wrap");
-                filled
-            });
-            (Level { program, build }, filled)
-        } else {
-            let level = levels::build_level_bound(
-                levels_leg_program(&child)?,
-                child.artifacts.rounds,
-                false,
-                (format.stop, index + 1),
-                format.last,
-                child.artifacts.bound,
+        // The level's reduced claims, their check against its columns, its
+        // points and its digest: nothing the next level's prove reads, so
+        // they are made beside it, on threads of their own
+        // ([`beside_the_prove`]), and checked before the next level is taken.
+        let derive = || {
+            let claims = super::wlfm::wlfm_reduced_claims(artifacts, &proof)?;
+            super::wlfm::check_claims_against_columns(artifacts, &artifacts.evaluated, &claims)?;
+            let (table_points, values): (Vec<_>, Vec<_>) = claims.into_iter().unzip();
+            let grouped = compress_group_points(artifacts, &table_points)?;
+            let digest = super::wlfm::digest_of_values(
+                artifacts,
+                &artifacts.digested_tables(),
+                &table_points,
+                &values,
             )?;
-            (level, None)
+            Ok::<_, String>((grouped, digest))
         };
-        let next_proof = if let Some(filled) = filled {
-            prove_filled_level(&next, filled, clock, "wrap")?
-        } else {
-            let arena = wlfm_leg_arena(&child, &proof)?;
-            prove_level_staged(&next, &[arena], clock, "wrap")?
-        };
+        let child = range_wrap_child(plan, artifacts, points.sets.len());
+        let (derived, proved) = std::thread::scope(|scope| {
+            let derived = scope.spawn(|| beside_the_prove(derive));
+            let proved = (|| {
+                let (next, filled) = if let Some((program, prebuild, execution)) = streamed.take() {
+                    let build = prebuild
+                        .ok_or("missing streamed wrap prebuild")?
+                        .commit(StackPlace::Card)?;
+                    let filled = execution.map(|(filled, times)| {
+                        clock.mark_with(
+                            "wrap-stream-done",
+                            format_args!(
+                                " pieces={} execute={:.6} fill={:.6}",
+                                times.pieces,
+                                times.executed - times.from,
+                                times.fill
+                            ),
+                        );
+                        mark_filled_level(&filled, clock, "wrap");
+                        filled
+                    });
+                    (Level { program, build }, filled)
+                } else {
+                    let level = levels::build_level_bound(
+                        levels_leg_program(&child)?,
+                        child.artifacts.rounds,
+                        false,
+                        (format.stop, index + 1),
+                        format.last,
+                        child.artifacts.bound,
+                    )?;
+                    (level, None)
+                };
+                let next_proof = if let Some(filled) = filled {
+                    prove_filled_level(&next, filled, clock, "wrap")?
+                } else {
+                    let arena = wlfm_leg_arena(&child, &proof)?;
+                    prove_level_staged(&next, &[arena], clock, "wrap")?
+                };
+                Ok::<_, String>((next, next_proof))
+            })();
+            let derived = derived
+                .join()
+                .unwrap_or_else(|_| Err("the level's claims panicked".to_string()));
+            (derived, proved)
+        });
+        // The claims' refusal first, as when they were made before the prove.
+        let (grouped, digest) = derived?;
+        let (next, next_proof) = proved?;
         let child_words = child.num_public_words;
         if next_proof.public_words.len() != child_words + DIGEST_PUBLIC_WORDS
             || next_proof.public_words[..child_words] != proof.public_words
@@ -1202,6 +1222,35 @@ fn prove_range_wrap(
     }
     Err("the range chain did not reach a wrap".into())
 }
+
+/// `work` on the claims lane: a pool of its own, beside a level's prove,
+/// which keeps the prover's pool busy; queued there, the claims would end
+/// after the prove. One pool for the process (a pool built per call leaks
+/// its registry, rayon-core 1.13).
+fn beside_the_prove<T: Send>(work: impl FnOnce() -> Result<T, String> + Send) -> Result<T, String> {
+    #[cfg(feature = "parallel")]
+    {
+        static CLAIMS_LANE: std::sync::OnceLock<Result<rayon::ThreadPool, String>> =
+            std::sync::OnceLock::new();
+        CLAIMS_LANE
+            .get_or_init(|| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(CLAIMS_LANE_THREADS)
+                    .thread_name(|_| "range-claims-lane".into())
+                    .build()
+                    .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| format!("the claims lane: {e}"))?
+            .install(work)
+    }
+    #[cfg(not(feature = "parallel"))]
+    work()
+}
+
+/// The claims lane's threads ([`beside_the_prove`]).
+#[cfg(feature = "parallel")]
+const CLAIMS_LANE_THREADS: usize = 4;
 
 /// Test only: the 0x83 range file of `leaves` under `plan` and `map`, their
 /// join proved at `compression`'s format, then its wrap, as the range
