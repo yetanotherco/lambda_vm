@@ -427,6 +427,7 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
             fini: register::halted_fini(committed_bytes),
         },
         decoded: None,
+        kept_bitwise: false,
     };
     let mut airs = crate::block_airs(
         program,

@@ -8,7 +8,7 @@ use super::wire::{self, Attempt, Connection, Digest32, Kind, Reader};
 use super::{super::*, Owned, Plan, range};
 use crate::lfm::{
     block_node::BlockLayout,
-    cluster_levels::{self, BuiltJoin, CompiledLeaf, LeafArena, LeafMap, LeafPrebuild},
+    cluster_levels::{self, BuiltJoin, LeafArena, LeafMap, LeafPrebuild},
     last_level::{LastLevel, ProofCompression},
     levels::level_rounds,
     merkle_cap::CapMux,
@@ -684,52 +684,6 @@ struct RangeAssignment {
     leaf_statement: OwnedBlockStatement,
 }
 
-/// A leaf chain's compiled program, handed to the fill before the prebuild.
-struct EarlyLeaf {
-    statement: OwnedBlockStatement,
-    plan: WhirBlockPlan,
-    leaf: usize,
-    compiled: CompiledLeaf,
-}
-
-/// A leaf chain started at Assign and the program it hands over before prebuild.
-struct Assigned<'scope> {
-    chain: std::thread::ScopedJoinHandle<'scope, Result<cluster_levels::LeafPrebuilt, Error>>,
-    early: mpsc::Receiver<EarlyLeaf>,
-}
-
-/// The fill's source in [`range_leaf_inputs`].
-enum Fill<'scope> {
-    Derive,
-    Compiled(
-        CompiledLeaf,
-        std::thread::ScopedJoinHandle<'scope, Result<cluster_levels::LeafPrebuilt, Error>>,
-    ),
-}
-
-/// A leaf chain from Assign: the leaf's plan, then its program and prebuild.
-/// With `early`, the compiled program goes out on it before the prebuild.
-fn assigned_leaf_chain(
-    statement: OwnedBlockStatement,
-    early: mpsc::Sender<EarlyLeaf>,
-    clock: Clock,
-    plan_leaf: impl FnOnce() -> Result<(WhirBlockPlan, usize), Error>,
-) -> Result<cluster_levels::LeafPrebuilt, Error> {
-    clock.mark("leaf-assign-start");
-    let (plan, leaf) = plan_leaf()?;
-    let compiled = cluster_levels::compile_range_leaf(&plan, leaf, clock).map_err(fail)?;
-    early
-        .send(EarlyLeaf {
-            statement,
-            plan,
-            leaf,
-            compiled: compiled.clone(),
-        })
-        .map_err(|_| fail("the leaf fill stopped before its program arrived"))?;
-    compiled.prebuild(clock).map_err(fail)
-}
-
-/// Spawns a leaf chain from Assign on the host lane, panics caught.
 /// `leaf-plan-done`, with the plan's derivation split by part when it was
 /// derived on this thread (`whir_block::take_plan_split`): its frame, its
 /// local lookups' plan, its prepared tables (their stacks committed here
@@ -745,25 +699,6 @@ fn mark_plan_done(clock: Clock) {
         ),
         None => clock.mark("leaf-plan-done"),
     }
-}
-
-fn spawn_leaf_chain<'scope>(
-    scope: &'scope std::thread::Scope<'scope, '_>,
-    settings: Option<Arc<[Option<String>]>>,
-    statement: OwnedBlockStatement,
-    clock: Clock,
-    plan_leaf: impl FnOnce() -> Result<(WhirBlockPlan, usize), Error> + Send + 'scope,
-) -> Assigned<'scope> {
-    let (early_tx, early) = mpsc::channel();
-    let chain = scope.spawn(move || {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            build_beside_openings(settings, || {
-                assigned_leaf_chain(statement, early_tx, clock, plan_leaf)
-            })
-        }))
-        .unwrap_or_else(|_| Err(fail("leaf prebuild panicked")))
-    });
-    Assigned { chain, early }
 }
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -1885,23 +1820,20 @@ impl Drop for LeafGroups {
     }
 }
 
+/// A range's leaf (the coordinator's own or a worker's), from Bind: its plan
+/// derived with the sealed plan's prepared roots (`derive`), then its program,
+/// prebuild and fill on the host lane, beside the base openings (`open`),
+/// whose pieces the fill takes as they land.
 fn range_leaf_inputs(
     derive: impl FnOnce() -> Result<(WhirBlockPlan, usize), Error> + Send,
     open: impl FnOnce(LeafGroups) -> Result<(), Error>,
     bind: &Bind,
-    assigned: Option<Assigned<'_>>,
     clock: Clock,
 ) -> Result<(WhirBlockPlan, usize, LeafPrebuild, LeafArena), Error> {
     let (tx, rx) = mpsc::channel();
     let tx = LeafGroups { tx, clock };
-    let build = move |assigned: Option<(WhirBlockPlan, usize, Fill<'_>)>| {
-        let (plan, leaf, fill) = match assigned {
-            Some(early) => early,
-            None => {
-                let (plan, leaf) = derive()?;
-                (plan, leaf, Fill::Derive)
-            }
-        };
+    let build = move || {
+        let (plan, leaf) = derive()?;
         let (roots, answers) = bind.plan.front();
         let front = leaf_arena_under(&roots, &answers, Vec::new(), plan.wrap_hash())
             .pop()
@@ -1956,71 +1888,14 @@ fn range_leaf_inputs(
             }
             return Ok((plan, leaf, pre, LeafArena::Whole(vec![arena])));
         }
-        let (pre, arena) = match fill {
-            Fill::Derive => {
-                cluster_levels::prepare_range_leaf(&plan, leaf, clock, pieces).map_err(fail)?
-            }
-            Fill::Compiled(compiled, chain) => {
-                let arena = compiled.fill(clock, pieces).map_err(fail)?;
-                let pre = chain.join().map_err(|_| fail("leaf prebuild panicked"))??;
-                clock.mark("leaf-prebuild-joined");
-                (compiled.join(pre).map_err(fail)?, arena)
-            }
-        };
+        let (pre, arena) =
+            cluster_levels::prepare_range_leaf(&plan, leaf, clock, pieces).map_err(fail)?;
         clock.mark("leaf-arena-done");
         Ok((plan, leaf, pre, arena))
     };
-    // The chain's plan is checked against Bind before its fill starts: after
-    // the prebuild, or (early) as soon as the program is handed over.
-    let take_assigned = move || -> Result<Option<(WhirBlockPlan, usize, Fill<'_>)>, Error> {
-        let Some(Assigned { chain, early }) = assigned else {
-            return Ok(None);
-        };
-        let EarlyLeaf {
-            statement,
-            plan,
-            leaf,
-            compiled,
-        } = match early.recv() {
-            Ok(early) => early,
-            Err(_) => {
-                chain.join().map_err(|_| fail("leaf prebuild panicked"))??;
-                return Err(fail("the leaf chain ended without its program"));
-            }
-        };
-        let fill = Fill::Compiled(compiled, chain);
-        let early_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&statement).map_err(fail)?;
-        let sealed_bytes =
-            rkyv::to_bytes::<rkyv::rancor::Error>(&bind.leaf_statement).map_err(fail)?;
-        if early_bytes.as_slice() != sealed_bytes.as_slice()
-            || !plan
-                .prepared()
-                .iter()
-                .map(|p| (p.group, p.roots.as_slice()))
-                .eq(bind
-                    .plan
-                    .groups
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, g)| !g.prepared_roots.is_empty())
-                    .map(|(g, reply)| (g, reply.prepared_roots.as_slice())))
-        {
-            return Err(fail("Assign leaf front disagrees with Bind"));
-        }
-        clock.mark("leaf-assign-checked");
-        Ok(Some((plan, leaf, fill)))
-    };
     let settings = witness_settings();
     std::thread::scope(|scope| {
-        let host = scope.spawn(|| {
-            let assigned = take_assigned()?;
-            let lane = if assigned.is_some() {
-                Lane::Stream
-            } else {
-                Lane::Host
-            };
-            on_lane(lane, settings, || build(assigned))
-        });
+        let host = scope.spawn(|| build_beside_openings(settings, build));
         let opened = open(tx);
         let result = host.join().map_err(|_| fail("leaf preparation panicked"));
         opened?;
@@ -2028,64 +1903,38 @@ fn range_leaf_inputs(
     })
 }
 
+/// A range leaf's build on the host lane, beside the base openings: its
+/// plan, emit, compile, prebuild, validation and streamed fill.
 fn build_beside_openings<T: Send>(
     settings: Option<Arc<[Option<String>]>>,
     build: impl FnOnce() -> Result<T, Error> + Send,
 ) -> Result<T, Error> {
-    on_lane(Lane::Host, settings, build)
-}
-
-/// The host lanes a leaf runs on beside the base openings.
-#[derive(Clone, Copy)]
-enum Lane {
-    /// The leaf chain: plan, emit, compile, prebuild, validation, and the
-    /// streamed fill unless [`Lane::Stream`] takes it.
-    Host,
-    /// The streamed fill of a program handed over early from Assign.
-    Stream,
-}
-
-fn on_lane<T: Send>(
-    lane: Lane,
-    settings: Option<Arc<[Option<String>]>>,
-    build: impl FnOnce() -> Result<T, Error> + Send,
-) -> Result<T, Error> {
     let build = || with_settings(settings, build);
-    // The early chain and streamed fill use dedicated four-thread pools.
-    // The base openings continue to use the prover's pool. The lane is one
-    // pool for the whole process: a pool built per call with
-    // `use_current_thread` leaks its registry (rayon-core 1.13), once per leaf
-    // per attempt. Two callers at once take turns on the lane.
+    // The leaf uses a dedicated four-thread pool. The base openings continue
+    // to use the prover's pool. The lane is one pool for the whole process: a
+    // pool built per call with `use_current_thread` leaks its registry
+    // (rayon-core 1.13), once per leaf per attempt. Two callers at once take
+    // turns on the lane.
     #[cfg(feature = "parallel")]
     {
-        type Pool = OnceLock<Result<rayon::ThreadPool, String>>;
-        static HOST_LANE: Pool = OnceLock::new();
-        static STREAM_LANE: Pool = OnceLock::new();
-        let (pool, name) = match lane {
-            Lane::Host => (&HOST_LANE, "cluster-host-lane"),
-            Lane::Stream => (&STREAM_LANE, "cluster-stream-lane"),
-        };
-        pool.get_or_init(|| {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(LEAF_LANE_THREADS)
-                .thread_name(move |_| name.into())
-                .start_handler(move |_| {
-                    if matches!(lane, Lane::Host) {
+        static HOST_LANE: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
+        HOST_LANE
+            .get_or_init(|| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(LEAF_LANE_THREADS)
+                    .thread_name(|_| "cluster-host-lane".into())
+                    .start_handler(|_| {
                         HOST_LANE_THREADS.fetch_add(1, Ordering::Relaxed);
-                    }
-                })
-                .build()
-                .map_err(|e| e.to_string())
-        })
-        .as_ref()
-        .map_err(|e| fail(format!("host lane pool: {e}")))?
-        .install(build)
+                    })
+                    .build()
+                    .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| fail(format!("host lane pool: {e}")))?
+            .install(build)
     }
     #[cfg(not(feature = "parallel"))]
-    {
-        let _ = lane;
-        build()
-    }
+    build()
 }
 
 /// Threads the host lane's pool has started in this process.
@@ -2330,13 +2179,7 @@ fn open_levels(
         });
         let local_proof = scope.spawn(move || {
             let (plan, _, pre, arena) = with_settings(Some(coordinator.settings()), || {
-                range_leaf_inputs(
-                    || Ok((derive_plan()?, local_leaf)),
-                    open_local,
-                    bind,
-                    None,
-                    clock,
-                )
+                range_leaf_inputs(|| Ok((derive_plan()?, local_leaf)), open_local, bind, clock)
             })?;
             let proof = if closed {
                 cluster_levels::prove_closed_leaf(&plan, pre, last, clock, |level| {
@@ -2834,10 +2677,10 @@ impl Worker<'_> {
     fn open_sent(
         &self,
         plan: &Plan,
+        leaf_statement: &OwnedBlockStatement,
         private: Vec<SentGroup<'_>>,
         config: &multilinear::whir_chain::ChainConfig,
         (program, opts, format): (BlockProgram<'_>, &ProofOptions, &BlockFormat),
-        assigned_leaf: Option<Assigned<'_>>,
     ) -> Result<(), Error> {
         let bind_deadline = self.commit_deadline + self.startup;
         let _ = self.watchdog.send(("bind", bind_deadline));
@@ -2869,6 +2712,15 @@ impl Worker<'_> {
                 .any(|(_, _, reply)| !bind.plan.groups[reply.group].matches(&reply.receipt))
         {
             return Err(fail("invalid sealed plan"));
+        }
+        // The leaf is derived from the statement Assign carried and was
+        // checked against: Bind's must be the same one.
+        let same = |a: &OwnedBlockStatement, b: &OwnedBlockStatement| {
+            let bytes = |s| rkyv::to_bytes::<rkyv::rancor::Error>(s).map_err(fail);
+            Ok::<_, Error>(bytes(a)?.as_slice() == bytes(b)?.as_slice())
+        };
+        if !same(leaf_statement, &bind.leaf_statement)? {
+            return Err(fail("Bind's leaf statement disagrees with Assign's"));
         }
         self.clock.mark("seal-checked");
         #[cfg(test)]
@@ -2939,8 +2791,16 @@ impl Worker<'_> {
             self.clock.mark("base-openings-end");
             Ok::<_, Error>(())
         };
+        // The leaf's plan from Bind, with the sealed plan's prepared roots
+        // rather than this worker's own commit of the prepared tables (0.8 s
+        // on one host thread). They were checked above against the plan's
+        // derived list, which the challenges replay absorbs. Wrong roots
+        // cannot make a wrong proof pass: no verifier takes them from a proof;
+        // it commits the prepared tables itself or reads its trusted key
+        // (`PreparedRootsFrom::Verifier`), so a leaf over other roots fails
+        // its check.
         let derive_plan = || {
-            let statement = bind.leaf_statement.view();
+            let statement = leaf_statement.view();
             let roots: Vec<_> = bind
                 .plan
                 .groups
@@ -2958,7 +2818,7 @@ impl Worker<'_> {
         };
         if has_leaf {
             let (plan, leaf, pre, arena) =
-                range_leaf_inputs(derive_plan, open_groups, &bind, assigned_leaf, self.clock)?;
+                range_leaf_inputs(derive_plan, open_groups, &bind, self.clock)?;
             // Test faults exercise the order and validation of artifact and proof frames.
             let send_artifacts = |plan: Digest32, artifacts: LeafArtifacts, stage: &str| {
                 self.socket
@@ -4097,13 +3957,16 @@ fn commit_own_chain<'a>(
 
 /// Every worker's range counts (`(end, counts)` a worker, in range order)
 /// added into the coordinator's global groups, which then go to its commit
-/// chain. An empty range has no counts.
+/// chain with their tables made: here, on the pool's threads, beside the
+/// chain's finish commits rather than one after another on the chain. An
+/// empty range has no counts.
 fn add_counts_and_hand<'a>(
     mut globals: Vec<CommitAssignment<'a>>,
     counts: Vec<(usize, range::Counts)>,
     chain: mpsc::SyncSender<Vec<CommitAssignment<'a>>>,
     sha256_k: (AirRef<'a>, usize),
     sha256_calls: &[bool],
+    clock: Clock,
 ) -> Result<(), Error> {
     for (id, (end, counts)) in counts.into_iter().enumerate() {
         let states = sha256_calls
@@ -4115,6 +3978,20 @@ fn add_counts_and_hand<'a>(
             range::add_global_counts(&mut globals, &counts, Some(sha256_k))?;
         }
     }
+    clock.mark("range-counts-added");
+    let make = |group: &mut CommitAssignment<'a>| {
+        let made = range::materialize_all(std::mem::take(&mut group.witness))?;
+        group.tables.extend(made);
+        Ok::<_, Error>(())
+    };
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        globals.par_iter_mut().try_for_each(make)?;
+    }
+    #[cfg(not(feature = "parallel"))]
+    globals.iter_mut().try_for_each(make)?;
+    clock.mark("global-tables-made");
     chain.send(globals).map_err(fail)
 }
 
@@ -4433,10 +4310,8 @@ fn prove_ranges_with(
         let failure = &failure;
         let counts_thread = scope.spawn(move || {
             let counts = join_readers(readers, failure, clock).inspect_err(cancel)?;
-            add_counts_and_hand(globals, counts, global_tx, sha256_k, &sha256_calls)
-                .inspect_err(cancel)?;
-            clock.mark("range-counts-added");
-            Ok::<_, Error>(())
+            add_counts_and_hand(globals, counts, global_tx, sha256_k, &sha256_calls, clock)
+                .inspect_err(cancel)
         });
         let assembled = (|| {
             let (laid, plan) = range::assemble(
@@ -4841,8 +4716,8 @@ fn owner_receipts<'a>(
 }
 
 /// A range worker's part from its counts on: under range levels every
-/// receipt first ([`owner_receipts`]); then Assign, the leaf chain beside the
-/// openings, and the openings.
+/// receipt first ([`owner_receipts`]); then Assign, and at Bind the openings
+/// with the leaf beside them.
 #[allow(clippy::too_many_arguments)]
 fn serve_assigned(
     worker: &Worker<'_>,
@@ -4933,33 +4808,10 @@ fn serve_assigned(
         Ok::<_, Error>((plan, leaf_statement, indices, config))
     };
     std::thread::scope(|scope| {
-        let start_chain = |statement: OwnedBlockStatement, owners: Vec<usize>, owns: bool| {
-            #[cfg(test)]
-            if fault_is("weakened-leaf") {
-                return None;
-            }
-            owns.then(|| {
-                let view = statement.clone();
-                spawn_leaf_chain(scope, settings.clone(), statement, clock, move || {
-                    worker.leaf_plan(
-                        (program, opts, format),
-                        &owners,
-                        view.view(),
-                        crate::lfm::whir_block::PreparedRootsFrom::Commit,
-                    )
-                })
-            })
-        };
-        // Read Assign beside the final commits and receipts.
-        let early_settings = settings.clone();
+        // Read Assign beside the final commits and receipts. The leaf starts
+        // at Bind ([`Worker::open_sent`]).
         let take_assign = &take_assign;
-        let early = scope.spawn(move || {
-            with_settings(early_settings, || {
-                let (plan, leaf_statement, indices, config) = take_assign(&assign)?;
-                let leaf = start_chain(leaf_statement, plan.owners.clone(), !indices.is_empty());
-                Ok::<_, Error>((plan, indices, config, leaf))
-            })
-        });
+        let early = scope.spawn(move || with_settings(settings, || take_assign(&assign)));
         let sent = owner_receipts(
             worker,
             job,
@@ -4970,7 +4822,7 @@ fn serve_assigned(
             counts_check,
         )
         .inspect_err(|_| abandon.store(true, Ordering::Relaxed))?;
-        let (plan, indices, config, assigned_leaf) = early
+        let (plan, leaf_statement, indices, config) = early
             .join()
             .map_err(|_| fail("the Assign reader panicked"))??;
         // Each receipt was sent under its group's index in the range: its
@@ -4986,10 +4838,10 @@ fn serve_assigned(
             .collect::<Result<Vec<_>, Error>>()?;
         worker.open_sent(
             &plan,
+            &leaf_statement,
             private,
             &config,
             (program, opts, format),
-            assigned_leaf,
         )
     })
 }
@@ -5968,7 +5820,7 @@ mod tests {
         }
     }
 
-    /// The early leaf build reuses one four-thread host pool across callers
+    /// The leaf build reuses one four-thread host pool across callers
     /// and after a build panics.
     ///
     /// Mutation: a pool built per call (as before, without

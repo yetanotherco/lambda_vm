@@ -499,6 +499,9 @@ pub(crate) struct BlockAirInputs {
     /// ([`BlockAirInputs::decoded`], the verifier's frame); else
     /// [`block_airs`] decodes them from the ELF.
     decoded: Option<Arc<decode::Decoded>>,
+    /// BITWISE's fixed columns made once for the process rather than at every
+    /// call ([`BlockAirInputs::with_kept_columns`]).
+    kept_bitwise: bool,
 }
 
 impl BlockAirInputs {
@@ -526,7 +529,20 @@ impl BlockAirInputs {
             cpu_start: 0,
             register: RegisterFiles::halted(program.entry_point, committed),
             decoded: None,
+            kept_bitwise: false,
         })
+    }
+
+    /// A pair's prover inputs: DECODE's columns from `decoded`, the process's
+    /// copy for its program ([`decode::decoded_for_verifier`]), and BITWISE's
+    /// made once for the process ([`bitwise::kept_preprocessed_columns`]).
+    /// The same columns as made at every call, so the same proofs: the
+    /// prover's check of every table it lays out against its AIR's columns
+    /// stays, without making them again for each table and block.
+    pub(crate) fn with_kept_columns(mut self, decoded: Arc<decode::Decoded>) -> Self {
+        self.decoded = Some(decoded);
+        self.kept_bitwise = true;
+        self
     }
 
     /// These inputs with `program`'s instructions decoded now (`program` is
@@ -587,6 +603,12 @@ pub(crate) fn block_airs(
         airs.ecdases = (0..airs.ecdases.len())
             .map(|i| crate::table_airs::create_ecdas_air_for(opts, ecdas, &format!("ECDAS[{i}]")))
             .collect();
+    }
+    if inputs.kept_bitwise {
+        airs.bitwise = Box::new(create_bitwise_air(opts).with_preprocessed_columns(
+            bitwise::NUM_PRECOMPUTED_COLS,
+            Arc::new(bitwise::kept_preprocessed_columns),
+        ));
     }
     airs
 }

@@ -1747,6 +1747,8 @@ mod tests {
                         "range-counts-received-W0",
                         "range-readers-done",
                         "range-counts-added",
+                        "global-tables-made",
+                        "global-groups-received",
                         "own-commits-joined",
                     ],
                 );
@@ -1967,20 +1969,21 @@ mod tests {
                         order(stages, &["base-openings-start", group, "owner-groups"]);
                     }
                 }
-                order(
-                    w,
-                    &["assign-received", "leaf-assign-start", "leaf-plan-done"],
-                );
+                // The worker's leaf starts at Bind, from the sealed plan's
+                // prepared roots: nothing of it before.
                 order(
                     w,
                     &[
-                        "leaf-prebuild-done",
-                        "leaf-prebuild-joined",
+                        "assign-received",
+                        "bind-received",
+                        "seal-checked",
+                        "leaf-plan-done",
                         "leaf-arena-done",
                     ],
                 );
-                order(w, &["leaf-assign-checked", "leaf-arena-done"]);
-                order(w, &["seal-checked", "leaf-assign-checked"]);
+                for stage in ["leaf-assign-start", "leaf-assign-checked"] {
+                    assert!(!w.contains_key(stage), "{stage}: {w:?}");
+                }
                 order(c, &["join-fill-done", "join-prove-start"]);
                 order(c, &["leaf-artifacts-received-W0", "leaf-artifacts-ready"]);
             }
