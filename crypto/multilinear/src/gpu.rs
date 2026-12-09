@@ -1332,6 +1332,24 @@ pub fn settle_card_untrimmed() -> Option<(u64, u64, u64, u64)> {
     settle_card_on(false)
 }
 
+/// [`settle_card_untrimmed`] with the pages the pool holds idle counted as
+/// free: `(pool bytes in use, its peak, the device's free bytes plus the
+/// pool's idle ones, the device's total)`. For a caller that allocates again at
+/// once through the same pool (a range's leaf right after its base openings):
+/// it reuses those pages, so it neither waits for their trim nor maps them
+/// anew, and its budget still counts them.
+#[cfg(feature = "cuda")]
+pub fn settle_card_keeping_pool() -> Option<(u64, u64, u64, u64)> {
+    let (used, peak, free, total) = settle_card_on(false)?;
+    let (held, _) = math_cuda::device::pool_reserved_bytes().ok()?;
+    Some((
+        used,
+        peak,
+        free.saturating_add(held.saturating_sub(used)),
+        total,
+    ))
+}
+
 #[cfg(feature = "cuda")]
 fn settle_card_on(trim: bool) -> Option<(u64, u64, u64, u64)> {
     let be = math_cuda::device::backend().ok()?;
@@ -1470,6 +1488,11 @@ pub fn settle_card() -> Option<(u64, u64, u64, u64)> {
 
 #[cfg(not(feature = "cuda"))]
 pub fn settle_card_untrimmed() -> Option<(u64, u64, u64, u64)> {
+    None
+}
+
+#[cfg(not(feature = "cuda"))]
+pub fn settle_card_keeping_pool() -> Option<(u64, u64, u64, u64)> {
     None
 }
 

@@ -1808,11 +1808,13 @@ fn activate_levels_memory(
 
 /// Settle and measure the card after the range's base openings have released
 /// their stores. The scoped budget can promise a share of the memory available
-/// to this prover, including promises it already holds.
+/// to this prover, including promises it already holds. The pool keeps its
+/// pages for the leaf, which allocates again at once: no trim, and the pages
+/// it holds idle count as free ([`multilinear::gpu::settle_card_keeping_pool`]).
 fn range_leaf_card(leaf: usize, card: usize) -> Option<u64> {
     use multilinear::gpu;
 
-    let (_, _, free, total) = gpu::settle_card()?;
+    let (_, _, free, total) = gpu::settle_card_keeping_pool()?;
     let reserved = gpu::ledger_reserved();
     let gib = |b| b as f64 / (1u64 << 30) as f64;
     eprintln!(
