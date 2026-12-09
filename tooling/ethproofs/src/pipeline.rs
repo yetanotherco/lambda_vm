@@ -187,6 +187,26 @@ struct Ran {
     ms: u64,
 }
 
+struct CommandFailure {
+    message: String,
+    exit_code: Option<i32>,
+}
+
+impl From<String> for CommandFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            exit_code: None,
+        }
+    }
+}
+
+impl From<CommandFailure> for String {
+    fn from(error: CommandFailure) -> Self {
+        error.message
+    }
+}
+
 /// Runs `program args`, writes its stdout and stderr to `log`, and refuses a
 /// non-zero exit.
 fn run_side(
@@ -201,6 +221,7 @@ fn run_side(
         timeout,
         None,
     )
+    .map_err(String::from)
 }
 
 pub(crate) fn without_secrets(command: &mut Command) -> &mut Command {
@@ -215,7 +236,7 @@ fn run_command(
     log: &Path,
     timeout: Duration,
     redact: Option<&str>,
-) -> Result<Ran, String> {
+) -> Result<Ran, CommandFailure> {
     let program = Path::new(command.get_program()).display().to_string();
     // Files let the child emit output even while the parent waits on its deadline.
     let output_file = || tempfile::tempfile().map_err(|e| format!("cannot open tool log: {e}"));
@@ -257,15 +278,16 @@ fn run_command(
         .map_err(|e| format!("cannot write {}: {e}", log.display()))?;
     match status {
         Ok(Some(status)) if status.success() => Ok(Ran { stdout, ms }),
-        Ok(Some(status)) => Err(format!(
-            "{program} failed ({status}); see {}",
-            log.display()
-        )),
+        Ok(Some(status)) => Err(CommandFailure {
+            message: format!("{program} failed ({status}); see {}", log.display()),
+            exit_code: status.code(),
+        }),
         Ok(None) => Err(format!(
             "{program} exceeded its {timeout:?} timeout; see {}",
             log.display()
-        )),
-        Err(e) => Err(format!("cannot wait for {program}: {e}")),
+        )
+        .into()),
+        Err(e) => Err(format!("cannot wait for {program}: {e}").into()),
     }
 }
 
@@ -372,6 +394,53 @@ struct Prepared {
     convert_ms: u64,
 }
 
+fn fetch_witness(
+    command: &mut Command,
+    log: &Path,
+    rpc_url: &str,
+    block: u64,
+) -> Result<u64, String> {
+    const RETRY_DELAY: Duration = Duration::from_millis(250);
+    const RETRY_WINDOW: Duration = Duration::from_secs(4);
+    let start = Instant::now();
+    let needle = format!("debug_executionWitness: block not found: {block}");
+    let mut deadline = None;
+    let mut timeout = WITNESS_TOOL_TIMEOUT;
+    let mut attempt = 1;
+    loop {
+        match run_command(command, log, timeout, Some(rpc_url)) {
+            Ok(_) => return Ok(start.elapsed().as_millis() as u64),
+            Err(error) => {
+                if error.exit_code != Some(1)
+                    || !std::fs::read_to_string(log).is_ok_and(|text| {
+                        text.match_indices(&needle).any(|(offset, matched)| {
+                            !text
+                                .as_bytes()
+                                .get(offset + matched.len())
+                                .is_some_and(u8::is_ascii_digit)
+                        })
+                    })
+                {
+                    return Err(error.into());
+                }
+                let limit = *deadline.get_or_insert_with(|| Instant::now() + RETRY_WINDOW);
+                if limit.saturating_duration_since(Instant::now()) <= RETRY_DELAY {
+                    return Err(error.into());
+                }
+                thread::sleep(RETRY_DELAY);
+                timeout = limit.saturating_duration_since(Instant::now());
+                if timeout.is_zero() {
+                    return Err(error.into());
+                }
+                attempt += 1;
+                eprintln!(
+                    "ETHPROOFS WITNESS RETRY block {block} attempt {attempt}: block not found"
+                );
+            }
+        }
+    }
+}
+
 fn prepare(job: &BlockJob, tools: &Tools, timeline: &mut Timeline) -> Result<Prepared, String> {
     if !(1..=4).contains(&job.compression) {
         return Err(format!(
@@ -397,7 +466,7 @@ fn prepare(job: &BlockJob, tools: &Tools, timeline: &mut Timeline) -> Result<Pre
             std::fs::create_dir_all(&dir)
                 .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
             let number = n.to_string();
-            let ran = run_command(
+            let fetch_ms = fetch_witness(
                 affinity::side(Command::new(replay).args([
                     "block".as_ref(),
                     number.as_ref(),
@@ -409,8 +478,8 @@ fn prepare(job: &BlockJob, tools: &Tools, timeline: &mut Timeline) -> Result<Pre
                 ]
                     as [&std::ffi::OsStr; 7])),
                 &at(format!("fetch_{n}.log")),
-                WITNESS_TOOL_TIMEOUT,
-                Some(url),
+                url,
+                n,
             )?;
             let cache = dir.join(format!("cache_{network}_{n}.json"));
             if !cache.is_file() {
@@ -419,7 +488,7 @@ fn prepare(job: &BlockJob, tools: &Tools, timeline: &mut Timeline) -> Result<Pre
                     cache.display()
                 ));
             }
-            (cache, ran.ms)
+            (cache, fetch_ms)
         }
     };
 
