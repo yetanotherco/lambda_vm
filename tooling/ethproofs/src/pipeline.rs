@@ -454,50 +454,51 @@ struct Prepared {
     convert_ms: u64,
 }
 
+/// Runs `ethrex-replay` until the stage `deadline`. While the RPC node lags
+/// the head ("block not found"), another attempt starts every 250 ms for up
+/// to 4 s after the first such reply. That window bounds only when an attempt
+/// may start: each attempt may run until the stage deadline.
 fn fetch_witness(
     command: &mut Command,
     log: &Path,
     rpc_url: &str,
     block: u64,
+    deadline: Instant,
 ) -> Result<u64, String> {
     const RETRY_DELAY: Duration = Duration::from_millis(250);
     const RETRY_WINDOW: Duration = Duration::from_secs(4);
     let start = Instant::now();
     let needle = format!("debug_executionWitness: block not found: {block}");
-    let mut deadline = None;
-    let mut timeout = WITNESS_TOOL_TIMEOUT;
+    let lagging = |error: &CommandFailure| {
+        error.exit_code == Some(1)
+            && std::fs::read_to_string(log).is_ok_and(|text| {
+                text.match_indices(&needle).any(|(offset, matched)| {
+                    !text
+                        .as_bytes()
+                        .get(offset + matched.len())
+                        .is_some_and(u8::is_ascii_digit)
+                })
+            })
+    };
+    let mut retry_until = None;
     let mut attempt = 1;
     loop {
-        match run_command(command, log, timeout, Some(rpc_url)) {
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        let error = match run_command(command, log, timeout, Some(rpc_url)) {
             Ok(_) => return Ok(start.elapsed().as_millis() as u64),
-            Err(error) => {
-                if error.exit_code != Some(1)
-                    || !std::fs::read_to_string(log).is_ok_and(|text| {
-                        text.match_indices(&needle).any(|(offset, matched)| {
-                            !text
-                                .as_bytes()
-                                .get(offset + matched.len())
-                                .is_some_and(u8::is_ascii_digit)
-                        })
-                    })
-                {
-                    return Err(error.into());
-                }
-                let limit = *deadline.get_or_insert_with(|| Instant::now() + RETRY_WINDOW);
-                if limit.saturating_duration_since(Instant::now()) <= RETRY_DELAY {
-                    return Err(error.into());
-                }
-                thread::sleep(RETRY_DELAY);
-                timeout = limit.saturating_duration_since(Instant::now());
-                if timeout.is_zero() {
-                    return Err(error.into());
-                }
-                attempt += 1;
-                eprintln!(
-                    "ETHPROOFS WITNESS RETRY block {block} attempt {attempt}: block not found"
-                );
-            }
+            Err(error) => error,
+        };
+        if !lagging(&error) {
+            return Err(error.into());
         }
+        let until = *retry_until.get_or_insert_with(|| Instant::now() + RETRY_WINDOW);
+        let next = Instant::now() + RETRY_DELAY;
+        if next >= until || next >= deadline {
+            return Err(error.into());
+        }
+        thread::sleep(RETRY_DELAY);
+        attempt += 1;
+        eprintln!("ETHPROOFS WITNESS RETRY block {block} attempt {attempt}: block not found");
     }
 }
 
@@ -526,6 +527,7 @@ fn prepare(job: &BlockJob, tools: &Tools, timeline: &mut Timeline) -> Result<Pre
             std::fs::create_dir_all(&dir)
                 .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
             let number = n.to_string();
+            let deadline = Instant::now() + WITNESS_TOOL_TIMEOUT;
             let fetch_ms = rpc::with_relay(url, |relay_url| {
                 fetch_witness(
                     affinity::side(Command::new(replay).env("NO_PROXY", "127.0.0.1").args([
@@ -541,6 +543,7 @@ fn prepare(job: &BlockJob, tools: &Tools, timeline: &mut Timeline) -> Result<Pre
                     &at(format!("fetch_{n}.log")),
                     url,
                     n,
+                    deadline,
                 )
             })?;
             let cache = dir.join(format!("cache_{network}_{n}.json"));
@@ -1269,6 +1272,45 @@ pub fn start_follower(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// Invariant 3: the lag-retry window bounds when an attempt may start,
+    /// never how long an admitted attempt may run.
+    #[cfg(unix)]
+    #[test]
+    fn a_witness_retry_keeps_the_stage_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let replay = script(
+            dir.path(),
+            "replay",
+            r#"n=$(cat "$1" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$1"
+if [ "$n" -le 2 ]; then
+    echo "debug_executionWitness: block not found: 7" >&2
+    exit 1
+fi
+sleep 5"#,
+        );
+        let count = dir.path().join("count");
+        let start = Instant::now();
+        fetch_witness(
+            Command::new(&replay).arg(&count),
+            &dir.path().join("fetch.log"),
+            "http://127.0.0.1:1",
+            7,
+            Instant::now() + Duration::from_secs(60),
+        )
+        .unwrap();
+        assert!(start.elapsed() >= Duration::from_secs(5));
+        assert_eq!(fs::read_to_string(count).unwrap().trim(), "3");
+    }
 
     #[test]
     fn pruning_keeps_the_latest_fifty_completed_blocks() {
