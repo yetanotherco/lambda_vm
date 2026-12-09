@@ -713,7 +713,14 @@ fn cmd_prove_block_levels(
     Ok(())
 }
 
-type SeriesBlock = Result<(PathBuf, PathBuf), String>;
+/// A series block: its input and output paths, or its line and why that
+/// line names no input, which the series reports FAILED and goes on.
+type SeriesBlock = Result<(PathBuf, PathBuf), (String, String)>;
+
+/// A series block whose line names no input: its FAILED line.
+fn print_unnamed_block(index: usize, total: &str, (line, why): (String, String)) {
+    println!("BLOCK SERIES {index}/{total}: {line} · FAILED after 0.000s: {why}");
+}
 
 /// Prove a list or a stream in one process, keeping the pool locked between
 /// blocks. Stdin has no total until EOF, so it uses `?` in the block lines.
@@ -735,9 +742,17 @@ fn cmd_prove_block_series(
     let mut count = 0;
     let mut failed = 0;
     for (index, block) in blocks.enumerate() {
-        let (input, output) = block?;
         let index = index + 1;
         count = index;
+        let (input, output) = match block? {
+            Ok(paths) => paths,
+            Err(unnamed) => {
+                print_unnamed_block(index, &total, unnamed);
+                failed += 1;
+                flush_series_line(stdin)?;
+                continue;
+            }
+        };
         let before = ProcMemory::read();
         let wall = Instant::now();
         let lock_before = if stdin {
@@ -788,11 +803,7 @@ fn cmd_prove_block_series(
                 failed += 1;
             }
         }
-        if stdin {
-            io::stdout()
-                .flush()
-                .map_err(|e| format!("Failed to flush the block result: {e}"))?;
-        }
+        flush_series_line(stdin)?;
     }
     println!(
         "BLOCK SERIES DONE: {} of {count} proved in {:.3}s",
@@ -806,7 +817,18 @@ fn cmd_prove_block_series(
     }
 }
 
-type SeriesBlocks<'a> = Box<dyn Iterator<Item = SeriesBlock> + 'a>;
+/// A stdin series flushes each block's line as it is printed.
+fn flush_series_line(stdin: bool) -> Result<(), String> {
+    if stdin {
+        io::stdout()
+            .flush()
+            .map_err(|e| format!("Failed to flush the block result: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Each block of a series, or the read error that ends it.
+type SeriesBlocks<'a> = Box<dyn Iterator<Item = Result<SeriesBlock, String>> + 'a>;
 
 /// The blocks of `--inputs`: whether they come from stdin, their total (`?`
 /// for stdin) and each block's input and output paths.
@@ -815,26 +837,50 @@ fn series_blocks<'a>(
     output_dir: &'a Path,
 ) -> Result<(bool, String, SeriesBlocks<'a>), String> {
     if inputs == Path::new("-") {
-        let blocks = io::stdin()
-            .lock()
-            .lines()
-            .filter_map(|line| match line {
-                Ok(line) if is_series_input(&line) => Some(Ok(line)),
-                Ok(_) => None,
-                Err(e) => Some(Err(format!("Failed to read an input path from stdin: {e}"))),
-            })
-            .enumerate()
-            .map(move |(index, line)| {
-                line.and_then(|line| series_output(line.trim(), output_dir, index + 1))
-            });
-        Ok((true, "?".into(), Box::new(blocks)))
+        Ok((
+            true,
+            "?".into(),
+            series_lines(io::stdin().lock(), output_dir),
+        ))
     } else {
         let list = std::fs::read_to_string(inputs)
             .map_err(|e| format!("Failed to read the input list {inputs:?}: {e}"))?;
         let blocks = series_outputs(&list, output_dir)?;
         let total = blocks.len().to_string();
-        Ok((false, total, Box::new(blocks.into_iter().map(Ok))))
+        Ok((
+            false,
+            total,
+            Box::new(blocks.into_iter().map(|b| Ok(Ok(b)))),
+        ))
     }
+}
+
+/// A stream's blocks, one an input line as it arrives (blank and `#` lines
+/// skipped). A line that names no file, or is not UTF-8, is its position's
+/// FAILED block and the series goes on; only a failed read ends it.
+fn series_lines<'a>(stream: impl BufRead + 'a, output_dir: &'a Path) -> SeriesBlocks<'a> {
+    let blocks = stream
+        .split(b'\n')
+        .filter_map(|line| match line {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                let utf8 = std::str::from_utf8(&bytes).is_ok();
+                is_series_input(&text).then_some(Ok((text, utf8)))
+            }
+            Err(e) => Some(Err(format!("Failed to read an input path from stdin: {e}"))),
+        })
+        .enumerate()
+        .map(move |(index, line)| {
+            line.map(|(text, utf8)| {
+                let text = text.trim();
+                if utf8 {
+                    series_output(text, output_dir, index + 1)
+                } else {
+                    Err((text.to_owned(), "the input path is not UTF-8".into()))
+                }
+            })
+        });
+    Box::new(blocks)
 }
 
 /// The block's cycles in millions estimated from its GP2 input's size (a fit
@@ -870,9 +916,17 @@ fn cmd_prove_cluster_series(
     let mut count = 0;
     let mut failed = 0;
     for (index, block) in blocks.enumerate() {
-        let (input, output) = block?;
         let index = index + 1;
         count = index;
+        let (input, output) = match block? {
+            Ok(paths) => paths,
+            Err(unnamed) => {
+                print_unnamed_block(index, &total, unnamed);
+                failed += 1;
+                flush_series_line(stdin)?;
+                continue;
+            }
+        };
         let before = ProcMemory::read();
         let wall = Instant::now();
         let lock_before = prover::block_whir::pinned_pool_lock_seconds();
@@ -924,11 +978,7 @@ fn cmd_prove_cluster_series(
                 failed += 1;
             }
         }
-        if stdin {
-            io::stdout()
-                .flush()
-                .map_err(|e| format!("Failed to flush the block result: {e}"))?;
-        }
+        flush_series_line(stdin)?;
         coordinator.purge();
     }
     println!(
@@ -952,7 +1002,7 @@ fn series_output(line: &str, output_dir: &Path, index: usize) -> SeriesBlock {
     let input = PathBuf::from(line);
     let stem = input
         .file_stem()
-        .ok_or_else(|| format!("the input {line:?} names no file"))?
+        .ok_or_else(|| (line.to_owned(), format!("the input {line:?} names no file")))?
         .to_string_lossy();
     let output = output_dir.join(format!("{index:03}-{stem}.proof"));
     Ok((input, output))
@@ -965,7 +1015,8 @@ fn series_outputs(list: &str, output_dir: &Path) -> Result<Vec<(PathBuf, PathBuf
         .filter(|line| is_series_input(line))
         .enumerate()
         .map(|(index, line)| series_output(line.trim(), output_dir, index + 1))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|(_, why)| why)?;
     if blocks.is_empty() {
         return Err("the input list names no input".into());
     }
@@ -1787,6 +1838,38 @@ fn cmd_execute(
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    /// A stream's line that names no file, or is not UTF-8, is its
+    /// position's FAILED block and the series goes on at the next position;
+    /// blank and `#` lines take none; only a failed read ends the series.
+    ///
+    /// Mutation: a bad line read as a read error (the series ends there).
+    #[test]
+    fn a_bad_series_line_fails_its_block_and_the_series_goes_on() {
+        let dir = Path::new("out");
+        let stream: &[u8] = b"a/b.in\n/\n\n# note\n\xff.in\r\nc.in\n";
+        let blocks: Vec<_> = series_lines(stream, dir).collect();
+        assert_eq!(blocks.len(), 4, "{blocks:?}");
+        let named = |input: &str, output: &str| Ok(Ok((PathBuf::from(input), dir.join(output))));
+        assert_eq!(blocks[0], named("a/b.in", "001-b.proof"));
+        assert!(
+            matches!(&blocks[1], Ok(Err((line, why))) if line == "/" && why.contains("names no file")),
+            "{blocks:?}"
+        );
+        assert!(
+            matches!(&blocks[2], Ok(Err((_, why))) if why.contains("not UTF-8")),
+            "{blocks:?}"
+        );
+        assert_eq!(blocks[3], named("c.in", "004-c.proof"));
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("the pipe is gone"))
+            }
+        }
+        let mut broken = series_lines(io::BufReader::new(Broken), dir);
+        assert!(matches!(broken.next(), Some(Err(e)) if e.contains("the pipe is gone")));
+    }
 
     /// A series never replaces a proof: a position whose file exists (a
     /// series restarted in the same directory) fails before it proves, and
