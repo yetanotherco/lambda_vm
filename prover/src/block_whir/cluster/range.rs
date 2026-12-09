@@ -1803,11 +1803,15 @@ pub(in crate::block_whir) fn commit<'a>(
     options: &BlockOptions,
     format: &BlockFormat,
 ) -> Result<Committed<'a>, Error> {
-    let tables = group
-        .witness
-        .into_iter()
-        .map(WitnessTable::materialize)
-        .collect::<Result<_, _>>()?;
+    // As [`commit_many`]: the tables already made, then the witness tables.
+    let mut tables = group.tables;
+    tables.extend(
+        group
+            .witness
+            .into_iter()
+            .map(WitnessTable::materialize)
+            .collect::<Result<Vec<_>, _>>()?,
+    );
     let local = format.local_lookups().then(|| {
         multilinear_block::LocalPhaseA::new(local_bytes::LOCAL_BUSES.to_vec(), false, false)
     });
