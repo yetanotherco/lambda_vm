@@ -16,6 +16,11 @@ pub struct ResidentProver {
     compression: u8,
     /// Two-machine mode: the `cli` coordinates this topology's workers.
     topology: Option<PathBuf>,
+    /// One capped log for every session of the run: the prover's stderr and
+    /// its result lines. A dead session's stderr reader may still drain into
+    /// it while the next session starts; one instance rotates it once.
+    log: Arc<Mutex<CappedLog>>,
+    log_path: PathBuf,
     session: Option<Session>,
 }
 
@@ -39,12 +44,20 @@ impl ResidentProver {
             .map_err(|e| format!("cannot resolve the proofs directory: {e}"))?;
         std::fs::create_dir_all(&output_dir)
             .map_err(|e| format!("cannot create {}: {e}", output_dir.display()))?;
+        let log_path = output_dir
+            .parent()
+            .unwrap_or(&output_dir)
+            .join("resident.log");
+        let log = CappedLog::open(log_path.clone(), LOG_CAP)
+            .map_err(|e| format!("cannot open resident prover log: {e}"))?;
         let mut prover = Self {
             cli: cli.to_owned(),
             guest: guest.to_owned(),
             output_dir,
             compression,
             topology: topology.map(Path::to_owned),
+            log: Arc::new(Mutex::new(log)),
+            log_path,
             session: None,
         };
         prover.restart()?;
@@ -53,6 +66,13 @@ impl ResidentProver {
 
     fn restart(&mut self) -> Result<(), String> {
         drop(self.session.take());
+        // Each session numbers its outputs from 001: an output a dead session
+        // published but never reported would refuse the next session's block
+        // of the same name. Every proof the client keeps was moved out of
+        // here when its reply arrived.
+        let _ = std::fs::remove_dir_all(&self.output_dir);
+        std::fs::create_dir_all(&self.output_dir)
+            .map_err(|e| format!("cannot create {}: {e}", self.output_dir.display()))?;
         self.session = Some(Session::start(self)?);
         Ok(())
     }
@@ -92,16 +112,8 @@ struct Session {
 
 impl Session {
     fn start(prover: &ResidentProver) -> Result<Self, String> {
-        // One capped log for every session of the run: the prover's stderr
-        // and its result lines.
-        let log_path = prover
-            .output_dir
-            .parent()
-            .unwrap_or(&prover.output_dir)
-            .join("resident.log");
-        let log = CappedLog::open(log_path.clone(), LOG_CAP)
-            .map_err(|e| format!("cannot open resident prover log: {e}"))?;
-        let log = Arc::new(Mutex::new(log));
+        let log = Arc::clone(&prover.log);
+        let log_path = prover.log_path.clone();
         let mut command = Command::new(&prover.cli);
         without_secrets(affinity::prover(&mut command))
             .env("LAMBDA_VM_CARDS", "0")
@@ -335,5 +347,45 @@ done
         assert_ne!(pid(&prover), second);
         let proof = prover.prove(Path::new("input four"), timeout).unwrap();
         assert!(proof.path.ends_with("proofs/1.proof"));
+    }
+
+    /// neon final review 2: a session that published its first proof and
+    /// died before reporting it leaves `001-<name>.proof` behind. The next
+    /// session numbers from 001 again, and the same input proves.
+    #[test]
+    fn a_restart_clears_a_dead_session_output() {
+        let work = tempfile::tempdir().unwrap();
+        let cli = work.path().join("cli");
+        // Outputs are create-only, as the real cli's are. The first session
+        // publishes, then exits before its reply.
+        std::fs::write(
+            &cli,
+            r#"#!/bin/sh
+set -eu
+i=0
+while IFS= read -r input; do
+    i=$((i + 1))
+    out="$6/$(printf %03d "$i")-$(basename "$input").proof"
+    if [ -e "$out" ]; then
+        printf 'BLOCK SERIES %s/?: %s · FAILED %s already exists\n' "$i" "$input" "$out"
+        continue
+    fi
+    : > "$out"
+    if [ ! -e "$6/../died" ]; then : > "$6/../died"; exit 17; fi
+    printf 'BLOCK SERIES %s/?: %s · levels 1.000s · cycles 1 · proof %s\n' "$i" "$input" "$out"
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut prover =
+            ResidentProver::start(&cli, Path::new("guest"), work.path(), 4, None).unwrap();
+        let input = work.path().join("block-7/input_7.bin");
+        let timeout = Duration::from_secs(5);
+        let error = prover.prove(&input, timeout).err().unwrap();
+        assert!(error.contains("exited before replying"), "{error}");
+        let proof = prover.prove(&input, timeout).unwrap();
+        assert!(proof.path.ends_with("proofs/001-input_7.bin.proof"));
+        assert!(proof.path.is_file());
     }
 }

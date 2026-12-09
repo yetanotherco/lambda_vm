@@ -230,7 +230,15 @@ impl CappedLog {
         if self.size > 0 && self.size.saturating_add(bytes.len() as u64) > self.cap {
             let mut previous = self.path.clone().into_os_string();
             previous.push(".1");
-            fs::rename(&self.path, previous)?;
+            match fs::rename(&self.path, previous) {
+                // Gone already: removed, or moved by a rotation whose reopen
+                // failed. Nothing to keep; reopen.
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+            // Until a reopen succeeds, every write retries it: none lands in
+            // the file just moved, and the path does not stay missing.
+            self.size = self.cap.max(1);
             self.file = OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -1096,7 +1104,8 @@ fn prove_input(
 ) -> Result<Proof, String> {
     timeline.mark(Event::ProveStart);
     let proof = match resident {
-        Some(prover) if timeline.artifacts.is_some() => prover
+        // Moved out at once: a prover restart clears its output directory.
+        Some(prover) => prover
             .prove(input, job.prove_timeout)
             .and_then(|mut proof| {
                 let path = job.work_dir.join(format!("proof_{}.bin", job.block_number));
@@ -1110,7 +1119,6 @@ fn prove_input(
                 proof.path = path;
                 Ok(proof)
             }),
-        Some(prover) => prover.prove(input, job.prove_timeout),
         None => prove_once(job, tools, input),
     };
     timeline.mark(Event::ProveEnd);
@@ -1789,6 +1797,31 @@ sleep 5"#,
         log.write(b"efghijklm").unwrap();
         assert_eq!(fs::read(&previous).unwrap(), b"cd");
         assert_eq!(fs::read(&path).unwrap(), b"efghijklm");
+    }
+
+    /// neon final review 3d: a log whose file vanished before its rotation
+    /// starts a new file, and a failed reopen is retried by the next write,
+    /// however small.
+    #[test]
+    fn a_capped_log_recovers_when_its_file_vanished() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        fs::create_dir(&logs).unwrap();
+        let path = logs.join("resident.log");
+        let previous = logs.join("resident.log.1");
+        let mut log = CappedLog::open(path.clone(), 10).unwrap();
+        log.write(b"12345678").unwrap();
+        fs::remove_file(&path).unwrap();
+        log.write(b"abcde").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"abcde");
+        assert!(!previous.exists());
+        // With its directory gone the reopen fails; once it is back, a write
+        // well under the cap recreates the file.
+        fs::remove_dir_all(&logs).unwrap();
+        assert!(log.write(b"fghijk").is_err());
+        fs::create_dir(&logs).unwrap();
+        log.write(b"x").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"x");
     }
 
     /// Invariant 5: a directory whose removal failed stays known and is
