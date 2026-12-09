@@ -604,6 +604,19 @@ impl Image {
     }
 
     fn build(base: u64, ops: &[Op], lean: bool, records: bool) -> Option<Self> {
+        Self::build_within(base, ops, lean, records, MAX_CODE)
+    }
+
+    /// [`Image::build`] under a budget of `code_limit` emitted bytes (a
+    /// test's tighter one; [`MAX_CODE`] otherwise): an image that needs more
+    /// is refused.
+    fn build_within(
+        base: u64,
+        ops: &[Op],
+        lean: bool,
+        records: bool,
+        code_limit: usize,
+    ) -> Option<Self> {
         let n = ops.len();
         if !base.is_multiple_of(4)
             || n == 0
@@ -643,7 +656,7 @@ impl Image {
             records,
             pending: [NO_STAMP; 32],
             bytes: Vec::new(),
-            code_limit: MAX_CODE,
+            code_limit,
             exhausted: false,
             jumps: Vec::new(),
             indirect: Vec::new(),
@@ -780,7 +793,7 @@ impl Image {
         for (at, dest) in std::mem::take(&mut asm.jumps) {
             asm.patch(at, entries[dest]);
         }
-        asm.code_limit = MAX_CODE;
+        asm.code_limit = code_limit;
         for (at, pc, refund) in std::mem::take(&mut asm.faults) {
             asm.patch(at, asm.bytes.len());
             asm.put(&[0x48, 0x83, 0xc2, refund]); // add rdx,refund
@@ -1313,6 +1326,58 @@ mod tests {
                 ],
                 is_executable: true,
             }],
+        }
+    }
+
+    /// The code budget latches once exhausted (c7cf6e2a9): an image that
+    /// needs `need` bytes is refused under every tighter budget, wherever the
+    /// budget runs out (an instruction, a fault stub's reservation, the
+    /// dispatcher, a stub, the trampoline), with no panic and no image, and is
+    /// built at `need` with the same code. Swept over every budget, in the
+    /// plain, lean and checkpoint-pass forms, of a program with loads, stores,
+    /// a branch, an indirect jump and an ECALL.
+    ///
+    /// Mutation: `put` emits past the budget (an image is built under it), or
+    /// `patch` writes once exhausted (a displacement past the emitted code:
+    /// a panic).
+    #[test]
+    fn an_image_over_its_code_budget_is_refused_under_every_tighter_budget() {
+        let addi = |rd: u32, rs1: u32, imm: u32| (imm & 0xfff) << 20 | rs1 << 15 | rd << 7 | 0x13;
+        let elf = Elf {
+            entry_point: 0x400,
+            data: vec![Segment {
+                base_addr: 0x400,
+                values: vec![
+                    addi(10, 10, 1),
+                    0x00a1_3023, // sd x10, 0(x2)
+                    0x0001_3583, // ld x11, 0(x2)
+                    0x0081_2603, // lw x12, 8(x2)
+                    0x00a1_01a3, // sb x10, 3(x2)
+                    0x00c5_d463, // bge x11, x12, +8
+                    0x0006_8067, // jalr x0, 0(x13)
+                    addi(17, 0, 93),
+                    0x73, // ecall: halt
+                ],
+                is_executable: true,
+            }],
+        };
+        let vm = FastExecutor::new(&elf, vec![]).unwrap();
+        let (base, ops) = (vm.ops_base, vm.ops.clone());
+        let code = |image: &Image| {
+            // SAFETY: the image's sealed mapping of `len` readable bytes.
+            unsafe { std::slice::from_raw_parts(image.code.as_ptr(), image.len) }.to_vec()
+        };
+        for (lean, records) in [(false, true), (true, true), (true, false)] {
+            let full = Image::build(base, &ops, lean, records).expect("the image");
+            let need = full.len;
+            for limit in 0..need {
+                assert!(
+                    Image::build_within(base, &ops, lean, records, limit).is_none(),
+                    "built under {limit} of {need} bytes (lean {lean}, records {records})"
+                );
+            }
+            let exact = Image::build_within(base, &ops, lean, records, need).expect("at its size");
+            assert_eq!(code(&exact), code(&full));
         }
     }
 
