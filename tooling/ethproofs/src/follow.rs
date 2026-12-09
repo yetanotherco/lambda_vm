@@ -92,7 +92,10 @@ impl<F: FnMut(Head) -> bool> Heads<F> {
 
 /// How the WebSocket follower times its reads.
 struct WsLimits {
-    /// Each read waits at most this long, so the watchdogs run.
+    /// Each read of the TLS and WebSocket handshakes waits at most this long.
+    handshake: Duration,
+    /// After the handshake, each read waits at most this long, so the
+    /// watchdogs run.
     poll: Duration,
     /// Ping after this long without a message; fail if no pong as long.
     ping: Duration,
@@ -101,6 +104,7 @@ struct WsLimits {
 }
 
 const WS_LIMITS: WsLimits = WsLimits {
+    handshake: WS_IO_TIMEOUT,
     poll: Duration::from_secs(1),
     ping: WS_IO_TIMEOUT,
     ack: Duration::from_secs(10),
@@ -186,14 +190,22 @@ fn subscribe<F: FnMut(Head) -> bool>(
             TcpStream::connect_timeout(&address, remaining).ok()
         })
         .ok_or("WebSocket connection failed")?;
+    // The timeouts belong to the socket: a clone sets them after the
+    // handshake has taken the stream.
+    let watchdog = stream
+        .try_clone()
+        .map_err(|_| "cannot set WebSocket read timeout")?;
     stream
-        .set_read_timeout(Some(limits.poll))
+        .set_read_timeout(Some(limits.handshake))
         .map_err(|_| "cannot set WebSocket read timeout")?;
     stream
         .set_write_timeout(Some(WS_IO_TIMEOUT))
         .map_err(|_| "cannot set WebSocket write timeout")?;
     let (mut socket, _) =
         tungstenite::client_tls(url.as_str(), stream).map_err(|_| "WebSocket handshake failed")?;
+    watchdog
+        .set_read_timeout(Some(limits.poll))
+        .map_err(|_| "cannot set WebSocket read timeout")?;
     let request =
         json!({"jsonrpc": "2.0", "id": 1, "method": "eth_subscribe", "params": ["newHeads"]});
     socket
@@ -380,6 +392,7 @@ mod tests {
     }
 
     const TEST_LIMITS: WsLimits = WsLimits {
+        handshake: Duration::from_secs(5),
         poll: Duration::from_millis(50),
         ping: Duration::from_millis(100),
         ack: Duration::from_millis(500),
@@ -412,5 +425,36 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
+    }
+
+    /// Fable R3 M-new: a handshake slower than the watchdog's poll still
+    /// connects, and heads then arrive.
+    #[test]
+    fn a_handshake_slower_than_the_poll_connects() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_millis(300));
+            let mut socket = tungstenite::accept(stream).unwrap();
+            let _request = socket.read().unwrap();
+            let ack = json!({"jsonrpc": "2.0", "id": 1, "result": "0xfeed"});
+            socket.send(Message::text(ack.to_string())).unwrap();
+            let head = json!({
+                "jsonrpc": "2.0",
+                "method": "eth_subscription",
+                "params": {"subscription": "0xfeed", "result": header(100, 0xaa)},
+            });
+            socket.send(Message::text(head.to_string())).unwrap();
+            while socket.read().is_ok() {}
+        });
+        let mut admitted = Vec::new();
+        let mut heads = Heads::new(1, Duration::from_secs(60), |head: Head| {
+            admitted.push(head.number);
+            false
+        });
+        subscribe(&url, &mut heads, &TEST_LIMITS).unwrap();
+        drop(heads);
+        assert_eq!(admitted, [100]);
     }
 }
