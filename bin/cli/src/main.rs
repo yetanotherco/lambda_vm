@@ -1140,6 +1140,15 @@ fn prove_block_to(
             "BLOCK PHASES: execute {:.3} · build {:.3} · prep {:.3} · A {:.3} · B {:.3}",
             base.execute, base.build, base.prep, base.phase_a, base.phase_b,
         );
+        // PoC probe (zf/poc-exec-ab): the base's executor, walker and
+        // producer stamps, which `prove-base` prints, under `--time` here too.
+        for line in base.report().lines().filter(|line| {
+            ["BLOCK STREAM:", "BLOCK WINDOWS:", "BLOCK PRODUCER:", "BLOCK EXECUTOR"]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+        }) {
+            eprintln!("{line}");
+        }
         for (index, level) in run.times.levels.iter().enumerate() {
             eprintln!(
                 "BLOCK LEVEL {}: execute {:.3} · fill {:.3} · prove {:.3} · end {:.3}",
