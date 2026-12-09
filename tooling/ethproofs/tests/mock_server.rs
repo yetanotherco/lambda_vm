@@ -5,7 +5,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -1183,6 +1183,50 @@ fn a_retried_proved_post_rechecks_the_canonical_hash() {
             .unwrap()
             .contains(&format!("ETHPROOFS SKIP REORG block {BLOCK}"))
     );
+}
+
+/// Astra R1075 High: the primary stays the authority before posting. It
+/// has moved to another block and answers the final check in 2 s; a
+/// fallback still on the proved block would confirm it at once, but is
+/// never asked, and the proof is not posted.
+#[test]
+fn a_stale_fallback_never_confirms_a_post_while_the_primary_is_slow() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = job(dir.path());
+    let mut tools = fake_tools(dir.path(), BLOCK, "mainnet", 0);
+    tools.replay = Some(script(
+        dir.path(),
+        "replay",
+        &format!("printf '{{}}' > \"$7/cache_mainnet_{BLOCK}.json\""),
+    ));
+    // The selected head at once, then the final check after 2 s.
+    let calls = AtomicUsize::new(0);
+    let rpc = Mock::start_observing(vec![(200, HEADER), (200, REORG_HEADER)], move |_| {
+        if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
+    let stale = Mock::start(vec![(200, HEADER)]);
+    job.witness = Witness::Rpc {
+        url: rpc.url.clone(),
+        fallback: Some(stale.url.clone()),
+        network: "mainnet".into(),
+    };
+    let mut out = Vec::new();
+    let mut log = Vec::new();
+    assert!(
+        run_block(&job, &tools, &mut DryRun::new(&mut out), &mut log)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!String::from_utf8(out).unwrap().contains("/proofs/proved"));
+    assert!(
+        String::from_utf8(log)
+            .unwrap()
+            .contains(&format!("ETHPROOFS SKIP REORG block {BLOCK}"))
+    );
+    assert_eq!(rpc.requests().len(), 2);
+    assert!(stale.seen.lock().unwrap().is_empty());
 }
 
 /// Fable R2 M3: a failed canonical-hash read before the proved send is

@@ -60,44 +60,115 @@ const PRIMARY_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// The canonical hash at `number`, retried until `deadline`: one failed call
 /// never decides, only a hash the node returns does. Every attempt, connect
-/// included, ends by the deadline; `None` when none got an answer. With a
-/// `fallback`, an attempt the primary fails or does not answer within
-/// [`PRIMARY_CALL_TIMEOUT`] asks the fallback, and when that fails too, the
-/// primary once more with the time it has without a fallback.
+/// included, ends by the deadline; `None` when none got an answer.
+///
+/// With a `fallback`, the primary stays the authority and keeps the 5 s an
+/// attempt has without one. The fallback is asked only when the primary is
+/// unreachable or answers with an error or no such block, never because it
+/// is slow: a fallback that lags a reorg would otherwise confirm the
+/// replaced block. A caller compares the hash with the block it holds and
+/// skips that block on any difference, as for a reorg.
 pub fn canonical_hash(
     url: &str,
     fallback: Option<&str>,
     number: u64,
     deadline: Instant,
 ) -> Option<BlockHash> {
-    let lookup = |url: &str, limit: Duration| {
+    let agent = || {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return None;
-        }
-        header(&agent_within(remaining.min(limit)), url, number)
-            .and_then(|header| block_hash(header["hash"].as_str()?))
+        (!remaining.is_zero()).then(|| agent_within(remaining.min(RPC_TIMEOUT)))
     };
     loop {
         if Instant::now() >= deadline {
             return None;
         }
         let hash = match fallback {
-            None => lookup(url, RPC_TIMEOUT),
-            Some(fallback) => lookup(url, PRIMARY_CALL_TIMEOUT).or_else(|| {
-                let hash = lookup(fallback, RPC_TIMEOUT);
-                eprintln!(
-                    "ETHPROOFS RPC FAILOVER block {number} canonical hash: the primary failed, the fallback {}",
-                    if hash.is_some() { "answered" } else { "failed too" }
-                );
-                hash.or_else(|| lookup(url, RPC_TIMEOUT))
+            None => agent().and_then(|agent| {
+                header(&agent, url, number).and_then(|header| block_hash(header["hash"].as_str()?))
             }),
+            Some(fallback) => match agent().map(|agent| lookup(&agent, url, number)) {
+                Some(Lookup::Hash(hash)) => Some(hash),
+                None | Some(Lookup::Slow) => None,
+                Some(Lookup::Failed) => {
+                    let hash = agent().and_then(|agent| match lookup(&agent, fallback, number) {
+                        Lookup::Hash(hash) => Some(hash),
+                        Lookup::Slow | Lookup::Failed => None,
+                    });
+                    eprintln!(
+                        "ETHPROOFS RPC FAILOVER block {number} canonical hash: the primary failed, the fallback {}",
+                        if hash.is_some() {
+                            "answered"
+                        } else {
+                            "failed too"
+                        }
+                    );
+                    hash
+                }
+            },
         };
         if hash.is_some() || Instant::now() + CANONICAL_RETRY >= deadline {
             return hash;
         }
         eprintln!("Block {number}: canonical hash lookup failed, retrying");
         thread::sleep(CANONICAL_RETRY);
+    }
+}
+
+/// How one source answered a canonical lookup.
+#[derive(Debug, PartialEq)]
+enum Lookup {
+    Hash(BlockHash),
+    /// Connected, but no whole answer in time: it may still know better.
+    Slow,
+    /// Unreachable (DNS, a refused or timed-out connect), an HTTP or
+    /// JSON-RPC error, or no such block.
+    Failed,
+}
+
+/// `url`'s hash for block `number`, and why there is none.
+fn lookup(agent: &ureq::Agent, url: &str, number: u64) -> Lookup {
+    let timed_out = |kind: Option<io::ErrorKind>| {
+        matches!(
+            kind,
+            Some(io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+        )
+    };
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "eth_getBlockByNumber",
+        "params": [format!("0x{number:x}"), false],
+    });
+    let response = match agent
+        .post(url)
+        .set("Content-Type", "application/json")
+        .send_string(&request.to_string())
+    {
+        Ok(response) if (200..300).contains(&response.status()) => response,
+        Err(ureq::Error::Transport(transport))
+            if transport.kind() == ureq::ErrorKind::Io
+                && timed_out(
+                    std::error::Error::source(&transport)
+                        .and_then(|source| source.downcast_ref::<io::Error>())
+                        .map(io::Error::kind),
+                ) =>
+        {
+            return Lookup::Slow;
+        }
+        Ok(_) | Err(_) => return Lookup::Failed,
+    };
+    let reply: Value = match serde_json::from_reader(response.into_reader()) {
+        Ok(reply) => reply,
+        Err(error) if timed_out(error.io_error_kind()) => return Lookup::Slow,
+        Err(_) => return Lookup::Failed,
+    };
+    let header = &reply["result"];
+    match (
+        quantity(&header["number"]),
+        header["hash"].as_str().and_then(block_hash),
+    ) {
+        (Some(found), Some(hash)) if found == number => Lookup::Hash(hash),
+        _ => Lookup::Failed,
     }
 }
 
@@ -1888,30 +1959,43 @@ mod tests {
         }
     }
 
-    /// With the fallback down, a primary slower than its per-call timeout
-    /// still gets the time it has without a fallback.
+    /// The primary stays the authority: one that is only slow keeps the
+    /// 5 s it has without a fallback, and a fallback still on the replaced
+    /// block is never asked. Astra's case: the primary has moved to B and
+    /// answers in 2 s, the fallback still says A. A primary that never
+    /// answers within the deadline gives no hash at all, not the fallback's.
     #[test]
-    fn a_canonical_lookup_waits_for_a_slow_primary_when_the_fallback_fails() {
-        let body = r#"{"jsonrpc":"2.0","id":1,"result":{"number":"0x7","hash":"0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}}"#;
-        let primary = serving(Duration::from_millis(1500), 200, body);
-        let start = Instant::now();
-        let found = canonical_hash(
-            &primary.url,
-            Some(&refused()),
-            7,
-            start + Duration::from_secs(10),
-        );
-        assert_eq!(found.map(|found| found[0]), Some(0xcc));
-        assert!(
-            start.elapsed() < Duration::from_secs(4),
-            "{:?}",
-            start.elapsed()
-        );
-        assert_eq!(primary.connections_from_test(), 2);
+    fn a_slow_primary_is_never_overruled_by_a_stale_fallback() {
+        let header = |hash: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"result":{{"number":"0x7","hash":"0x{}"}}}}"#,
+                hash.repeat(64)
+            )
+            .leak() as &'static str
+        };
+        for (delay, deadline, found) in [(2000, 10_000, Some(0xbb)), (60_000, 2_500, None)] {
+            let primary = serving(Duration::from_millis(delay), 200, header("b"));
+            let stale = serving(Duration::ZERO, 200, header("a"));
+            let start = Instant::now();
+            let hash = canonical_hash(
+                &primary.url,
+                Some(&stale.url),
+                7,
+                start + Duration::from_millis(deadline),
+            );
+            assert_eq!(hash.map(|hash| hash[0]), found, "{delay}");
+            assert!(
+                start.elapsed() < Duration::from_millis(delay.min(deadline) + 600),
+                "{:?}",
+                start.elapsed()
+            );
+            assert_eq!(stale.connections_from_test(), 0, "{delay}");
+            primary.connections_from_test();
+        }
     }
 
-    /// The canonical lookup asks the fallback when the primary fails or is
-    /// slow, and never when the primary answers.
+    /// The canonical lookup asks the fallback when the primary is
+    /// unreachable or has no such block, and never when it answers.
     #[test]
     fn a_canonical_lookup_fails_over_to_the_fallback() {
         let header = |hash: &str| {
@@ -1926,7 +2010,12 @@ mod tests {
             (Some(good), 0, 0, 0xaa),
             (None, 0, 1, 0xbb),
             (Some(NOT_FOUND), 0, 1, 0xbb),
-            (Some(good), 2000, 1, 0xbb),
+            (
+                Some(r#"{"jsonrpc":"2.0","id":1,"result":null}"#),
+                0,
+                1,
+                0xbb,
+            ),
         ] {
             let primary = primary.map(|body| serving(Duration::from_millis(delay), 200, body));
             let primary_url = primary.as_ref().map_or_else(refused, |up| up.url.clone());
