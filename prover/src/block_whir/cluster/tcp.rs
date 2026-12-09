@@ -914,11 +914,19 @@ impl Drop for CloseOnDrop<'_> {
 }
 
 fn connect(address: SocketAddr, deadline: Instant) -> WireResult<TcpStream> {
+    let mut left = wire::remaining(deadline)?;
     loop {
-        match TcpStream::connect_timeout(&address, wire::remaining(deadline)?) {
+        match TcpStream::connect_timeout(&address, left) {
             Ok(stream) => return Ok(stream),
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                std::thread::sleep(wire::remaining(deadline)?.min(Duration::from_millis(20)));
+                let Ok(wait) = wire::remaining(deadline) else {
+                    return Err(e);
+                };
+                std::thread::sleep(wait.min(Duration::from_millis(20)));
+                let Ok(remaining) = wire::remaining(deadline) else {
+                    return Err(e);
+                };
+                left = remaining;
             }
             Err(e) => return Err(e),
         }
@@ -4247,13 +4255,13 @@ fn prove_ranges_with(
                             (!coordinator.resident).then_some(elf),
                             input,
                         )
-                        .map_err(fail)?;
+                        .map_err(peer_io)?;
                         clock.mark_with(
                             format_args!("input-sent-W{id}"),
                             format_args!(" elf={} input={}", request.elf, request.input),
                         );
                         peer.write_frame(deadline, Kind::BeginCommit, attempt, &[])
-                            .map_err(fail)?;
+                            .map_err(peer_io)?;
                         let mut reader = peer.reader();
                         // The counts frame may come
                         // before the stream's close or the range's
