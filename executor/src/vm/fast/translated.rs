@@ -95,6 +95,11 @@ impl Drop for Image {
 
 const NO_ENTRY: usize = usize::MAX;
 const MAX_BLOCK: usize = 64;
+// The decoded ops an image translates: the block guest's text is about
+// 1.2 M instructions. Code offsets stay far below i32::MAX (checked before
+// any jump is patched).
+const MAX_IMAGE_OPS: usize = 1 << 22;
+const MAX_CODE: usize = 1 << 30;
 const STACK_BYTES: u64 = 0u64.wrapping_sub(FlatLayout::GUEST.high_base);
 const FLAT_BYTES: u64 = STACK_BYTES + FlatLayout::GUEST.low_end;
 const _: () = assert!(STACK_BYTES == 1 << 28);
@@ -478,7 +483,7 @@ impl Image {
         let n = ops.len();
         if !base.is_multiple_of(4)
             || n == 0
-            || n > (1 << 20)
+            || n > MAX_IMAGE_OPS
             || base.checked_add(n as u64 * 4)? > u32::MAX as u64
         {
             return None;
@@ -617,6 +622,9 @@ impl Image {
             }
         }
         asm.exit(pc(n));
+        if asm.bytes.len() > MAX_CODE {
+            return None;
+        }
         // Indirect jumps validate the byte address before indexing a table
         // whose nonzero entries are all generated block starts.
         let dispatch = asm.bytes.len();
