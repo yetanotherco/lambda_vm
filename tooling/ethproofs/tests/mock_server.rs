@@ -1055,7 +1055,7 @@ impl Sink for Retrying {
     }
 
     fn post(&mut self, path: &str, body: &Value) -> Result<PostOutcome, String> {
-        self.post_checked(path, body, &mut || Ok(()))
+        self.post_checked(path, body, &mut || Ok(()), &mut || {})
     }
 
     fn post_checked(
@@ -1063,6 +1063,7 @@ impl Sink for Retrying {
         path: &str,
         body: &Value,
         before_send: &mut dyn FnMut() -> Result<(), String>,
+        _sending: &mut dyn FnMut(),
     ) -> Result<PostOutcome, String> {
         let block = body["block_number"].as_u64().unwrap();
         for attempt in 0..2 {

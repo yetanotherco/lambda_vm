@@ -35,14 +35,18 @@ pub trait Sink {
     fn post(&mut self, path: &str, body: &Value) -> Result<PostOutcome, String>;
 
     /// Posts like [`Sink::post`], calling `before_send` before every attempt,
-    /// retries included. An error from it stops the post, unsent.
+    /// retries included. An error from it stops the post, unsent. `sending`
+    /// runs immediately before each request goes out, after every check, the
+    /// sink's own included.
     fn post_checked(
         &mut self,
         path: &str,
         body: &Value,
         before_send: &mut dyn FnMut() -> Result<(), String>,
+        sending: &mut dyn FnMut(),
     ) -> Result<PostOutcome, String> {
         before_send()?;
+        sending();
         self.post(path, body)
     }
 
@@ -203,7 +207,7 @@ fn retry_after(value: &str) -> Option<Duration> {
 
 impl Sink for Http {
     fn post(&mut self, path: &str, body: &Value) -> Result<PostOutcome, String> {
-        self.post_checked(path, body, &mut || Ok(()))
+        self.post_checked(path, body, &mut || Ok(()), &mut || {})
     }
 
     fn post_checked(
@@ -211,6 +215,7 @@ impl Sink for Http {
         path: &str,
         body: &Value,
         before_send: &mut dyn FnMut() -> Result<(), String>,
+        sending: &mut dyn FnMut(),
     ) -> Result<PostOutcome, String> {
         let url = format!("{}{path}", self.base_url);
         let text = body.to_string();
@@ -233,6 +238,7 @@ impl Sink for Http {
                 &self.agent
             };
             let mut delay = wait;
+            sending();
             let response = agent
                 .post(&url)
                 .timeout(remaining.min(ATTEMPT_TIMEOUT))
@@ -296,13 +302,20 @@ mod tests {
             budget: Duration::from_millis(100),
             ..Http::new(&url, "key".into()).unwrap()
         };
+        let mut sent = false;
         let error = http
-            .post_checked("/proofs/proved", &Value::Null, &mut || {
-                std::thread::sleep(Duration::from_millis(200));
-                Ok(())
-            })
+            .post_checked(
+                "/proofs/proved",
+                &Value::Null,
+                &mut || {
+                    std::thread::sleep(Duration::from_millis(200));
+                    Ok(())
+                },
+                &mut || sent = true,
+            )
             .unwrap_err();
         assert!(error.contains("retry deadline reached"), "{error}");
+        assert!(!sent, "the send hook ran for a request that never went out");
         assert_eq!(
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
