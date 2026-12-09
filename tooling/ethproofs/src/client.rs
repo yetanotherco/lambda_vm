@@ -1,7 +1,7 @@
 //! Where the stage bodies go: printed (the default dry run) or posted to an
 //! API base URL with a bearer key.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
@@ -160,6 +160,24 @@ fn proof_id(text: &str) -> Option<u64> {
         .as_u64()
 }
 
+/// A refusal's body as a log line: its first 4 KiB read, the API key masked,
+/// printable characters only, at most 200 of them.
+fn diagnostic(response: ureq::Response, api_key: &str) -> String {
+    const MAX_CHARS: usize = 200;
+    let mut bytes = Vec::new();
+    let _ = response.into_reader().take(4096).read_to_end(&mut bytes);
+    let text = String::from_utf8_lossy(&bytes).replace(api_key, "<redacted>");
+    let printable: String = text
+        .chars()
+        .map(|c| if c.is_ascii_graphic() { c } else { ' ' })
+        .collect();
+    let words = printable.split_whitespace().collect::<Vec<_>>().join(" ");
+    match words.char_indices().nth(MAX_CHARS) {
+        Some((end, _)) => format!("{}...", &words[..end]),
+        None => words,
+    }
+}
+
 fn retry_after(value: &str) -> Option<Duration> {
     let value = value.trim();
     if let Ok(seconds) = value.parse() {
@@ -222,8 +240,8 @@ impl Sink for Http {
                     }
                 }
                 Err(ureq::Error::Status(code, response)) if code < 500 => {
-                    let reply = response.into_string().unwrap_or_default();
-                    return Err(format!("POST {path}: HTTP {code}: {}", reply.trim()));
+                    let reply = diagnostic(response, &self.api_key);
+                    return Err(format!("POST {path}: HTTP {code}: {reply}"));
                 }
                 Err(ureq::Error::Status(code, _)) => {
                     last = format!("HTTP {code}");

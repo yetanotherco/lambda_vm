@@ -246,6 +246,29 @@ fn http_does_not_retry_a_client_error() {
     assert_eq!(mock.requests().len(), 1);
 }
 
+/// Astra 10: a refusal's body reaches the log bounded, printable and
+/// without the API key.
+#[test]
+fn http_logs_a_refusal_body_bounded_and_masked() {
+    const BODY: &str = "{\"error\": \"bad token test-key\"}\u{1b}[31m\r\nX-Trace: 0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789 tail";
+    let mock = Mock::start(vec![(403, BODY)]);
+    let err = http(&mock.url)
+        .post("/proofs/queued", &json!({}))
+        .unwrap_err();
+    assert!(
+        err.starts_with("POST /proofs/queued: HTTP 403: {\"error\": \"bad token <redacted>\"}"),
+        "{err}"
+    );
+    assert!(!err.contains("test-key"), "{err}");
+    assert!(!err.contains("tail"), "{err}");
+    assert!(
+        err.chars().all(|c| c.is_ascii_graphic() || c == ' '),
+        "{err:?}"
+    );
+    assert!(err.ends_with("..."), "{err}");
+    assert_eq!(mock.requests().len(), 1);
+}
+
 #[test]
 fn http_reads_409_as_already_proved() {
     let mock = Mock::start(vec![(409, "Proof already proved")]);
