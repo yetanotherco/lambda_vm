@@ -302,6 +302,16 @@ fn stamps(elf: &executor::elf::Elf, input: &[u8], args: &[String], max: u64) {
         return;
     }
     let aot = mode == "time-stamps";
+    // The image built once (as a resident prover does), timed apart.
+    let t = Instant::now();
+    if aot {
+        let mut warm = FastExecutor::with_translated_stamps(elf, input.to_vec()).unwrap();
+        warm.enable_word_history().unwrap();
+        warm.enable_lean_stream().unwrap();
+        warm.advance_stamps(1).unwrap();
+    }
+    let build = t.elapsed().as_secs_f64();
+    let start = Instant::now();
     let mut vm = if aot {
         FastExecutor::with_translated_stamps(elf, input.to_vec()).unwrap()
     } else {
@@ -333,7 +343,7 @@ fn stamps(elf: &executor::elf::Elf, input: &[u8], args: &[String], max: u64) {
     let dump = vm.checkpoint().unwrap();
     let dump_secs = t.elapsed().as_secs_f64();
     println!(
-        "STAMPS {mode} {} {} cycles={} windows={windows} setup={:.6} first_window={:.6} run={:.6} mhz={:.1} cpu_ns={:.3} dump={dump_secs:.6} shadow_pages={} shadow_bytes={} code={}",
+        "STAMPS {mode} {} {} cycles={} windows={windows} image_build={build:.6} setup={:.6} first_window={:.6} run={:.6} mhz={:.1} cpu_ns={:.3} dump={dump_secs:.6} shadow_pages={} shadow_bytes={} code={}",
         args[1],
         args[2],
         vm.cycles(),
