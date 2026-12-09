@@ -1835,6 +1835,47 @@ fn range_leaf_card(leaf: usize, card: usize) -> Option<u64> {
     Some(free.saturating_add(reserved).min(total))
 }
 
+/// PoC (bind chain): a levels memory admitted on another thread.
+struct EarlyAdmission(IndexedLevelsMemory);
+// SAFETY (PoC, measure only): the guards inside are a card budget override
+// and a ledger promise, both process-wide state of the card's backend; they
+// are made on one thread and dropped on the leaf's proving thread, as a
+// budget made by a driver thread and released at its return is today.
+unsafe impl Send for EarlyAdmission {}
+
+type EarlyAdmissionThread = std::thread::JoinHandle<Result<EarlyAdmission, String>>;
+static POC_EARLY_ADMISSION: std::sync::Mutex<Option<EarlyAdmissionThread>> =
+    std::sync::Mutex::new(None);
+
+/// PoC (bind chain), measure only: `LAMBDA_VM_POC_BIND_ADMIT=1` (either
+/// machine). The range leaf's card admission (the context's drain, the pool's
+/// trim, the card's reading and the levels' budget and pad) starts here, at
+/// the base openings' end, on a thread of its own, beside the leaf's last
+/// pieces and its fill; [`with_range_leaf_memory`] takes it. The same drain,
+/// trim and budget, earlier.
+pub(crate) fn poc_admit_range_leaf_early(leaf: usize, clock: Clock) {
+    if std::env::var("LAMBDA_VM_POC_BIND_ADMIT").as_deref() != Ok("1")
+        || !multilinear::gpu::has_indexed_cards()
+    {
+        return;
+    }
+    let admit = multilinear::gpu::inherit_card(move || {
+        clock.mark("leaf-card-early-request");
+        let mut memory = IndexedLevelsMemory::default();
+        let admitted = memory.activate(Some(leaf));
+        clock.mark("leaf-card-early-acquired");
+        admitted.map(|()| EarlyAdmission(memory))
+    });
+    let stale = POC_EARLY_ADMISSION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(std::thread::spawn(admit));
+    // An admission no leaf took (its attempt failed first): joined and dropped.
+    if let Some(stale) = stale {
+        let _ = stale.join();
+    }
+}
+
 /// Keep the local driver's levels budget and pad through the leaf's build and
 /// proof. Range TCP uses one indexed card per process. The reference may also
 /// use the legacy driver.
@@ -1850,8 +1891,24 @@ pub(super) fn with_range_leaf_memory<T>(
     let result;
     let release;
     if multilinear::gpu::has_indexed_cards() {
-        let mut memory = IndexedLevelsMemory::default();
-        memory.activate(Some(leaf))?;
+        // PoC (bind chain): the admission started at the base openings' end
+        // ([`poc_admit_range_leaf_early`]) is taken here; none, the admission
+        // runs now as before.
+        let early = POC_EARLY_ADMISSION
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let memory = match early {
+            Some(early) => early
+                .join()
+                .map_err(|_| "the leaf's early card admission panicked".to_string())??
+                .0,
+            None => {
+                let mut memory = IndexedLevelsMemory::default();
+                memory.activate(Some(leaf))?;
+                memory
+            }
+        };
         clock.mark("leaf-card-acquired");
         result = prove();
         release = std::time::Instant::now();
@@ -2554,11 +2611,19 @@ pub(super) fn stream_level_over_arenas(
         from,
         ..NextStream::default()
     };
-    let execution = {
+    // PoC (bind chain), measure only: `LAMBDA_VM_POC_BIND_LEANFILL=1` (either
+    // machine). The lean round tables are filled beside the execution, each
+    // wave's compressions as its piece lands, as the one-machine driver's
+    // level 1 does ([`super::b3l_tables::LeanFillBeside`]); the fill after the
+    // last piece takes them filled. Only where they are held as records, and
+    // a prefill that does not check is dropped for the whole fill.
+    let lean_beside = std::env::var("LAMBDA_VM_POC_BIND_LEANFILL").as_deref() == Ok("1")
+        && super::b3l_tables::fill_hold() == super::b3l_tables::B3lHold::Records;
+    let (execution, prefilled) = std::thread::scope(|scope| {
         let mut ex = StreamedExecution::new_pieced_in_order(
             program,
             arena_pieces,
-            false,
+            lean_beside,
             // Bucketed waves and the fast setup: the same execution and proofs.
             true,
             true,
@@ -2566,6 +2631,20 @@ pub(super) fn stream_level_over_arenas(
         )
         .map_err(|e| format!("the streamed execution: {e:?}"))?;
         times.setup = now();
+        let (lean_tx, lean_fill) = if lean_beside {
+            let (tx, rx) = std::sync::mpsc::channel::<Vec<(u32, super::b3l::B3lValues)>>();
+            let fill = scope.spawn(move || {
+                let mut fill = super::b3l_tables::LeanFillBeside::new(program);
+                for wave in rx {
+                    fill.feed(&wave);
+                }
+                fill.finish()
+            });
+            (Some(tx), Some(fill))
+        } else {
+            (None, None)
+        };
+        hand_on_lean(&mut ex, lean_tx.as_ref());
         let mut landed = 0usize;
         for piece in pieces {
             let (i, words) = piece?;
@@ -2582,6 +2661,7 @@ pub(super) fn stream_level_over_arenas(
             }
             ex.land_piece(i, words)
                 .map_err(|e| format!("piece {i}: {e:?}"))?;
+            hand_on_lean(&mut ex, lean_tx.as_ref());
             landed_piece(i);
             landed += 1;
             if landed == 1 {
@@ -2595,9 +2675,23 @@ pub(super) fn stream_level_over_arenas(
         if landed != npieces {
             return Err(format!("the pieces stopped at {landed} of {npieces}"));
         }
-        ex.finish().map_err(|e| format!("the execution: {e:?}"))?
-    };
+        let execution = ex.finish().map_err(|e| format!("the execution: {e:?}"))?;
+        drop(lean_tx);
+        let prefilled = match lean_fill {
+            Some(fill) => match fill.join() {
+                Ok(Ok(prefilled)) => Some(prefilled),
+                Ok(Err(why)) => {
+                    eprintln!("POC BIND LEANFILL: prefill dropped, the whole fill runs: {why}");
+                    None
+                }
+                Err(_) => return Err("the lean fill thread panicked".to_string()),
+            },
+            None => None,
+        };
+        Ok::<_, String>((execution, prefilled))
+    })?;
     times.executed = now();
+    let prefilled_on = prefilled.is_some();
     let t = std::time::Instant::now();
     let filled = super::proof::lfm_fill_executed_parts(
         program,
@@ -2605,9 +2699,17 @@ pub(super) fn stream_level_over_arenas(
         hasher,
         times.executed - from,
         super::wlfm::chip_records(),
-        None,
+        prefilled,
         opts.fill_parts,
     );
+    if lean_beside {
+        eprintln!(
+            "POC BIND LEANFILL: {} pieces · lean tables prefilled {} · fill after the last piece {:.4}s",
+            npieces,
+            prefilled_on,
+            t.elapsed().as_secs_f64()
+        );
+    }
     times.fill = t.elapsed().as_secs_f64();
     Ok((filled, times))
 }

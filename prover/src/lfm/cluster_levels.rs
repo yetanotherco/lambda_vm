@@ -1199,52 +1199,73 @@ fn prove_range_wrap(
             file.extend_from_slice(&body);
             return Ok((file, proved_at));
         }
-        let claims = super::wlfm::wlfm_reduced_claims(artifacts, &proof)?;
-        super::wlfm::check_claims_against_columns(artifacts, &artifacts.evaluated, &claims)?;
-        let (table_points, values): (Vec<_>, Vec<_>) = claims.into_iter().unzip();
-        let grouped = compress_group_points(artifacts, &table_points)?;
-        let digest = super::wlfm::digest_of_values(
-            artifacts,
-            &artifacts.digested_tables(),
-            &table_points,
-            &values,
-        )?;
-        let child = range_wrap_child(plan, artifacts, points.sets.len());
-        let (next, filled) = if let Some((program, prebuild, execution)) = streamed.take() {
-            let build = prebuild
-                .ok_or("missing streamed wrap prebuild")?
-                .commit(StackPlace::Card)?;
-            let filled = execution.map(|(filled, times)| {
-                clock.mark_with(
-                    "wrap-stream-done",
-                    format_args!(
-                        " pieces={} execute={:.6} fill={:.6}",
-                        times.pieces,
-                        times.executed - times.from,
-                        times.fill
-                    ),
-                );
-                mark_filled_level(&filled, clock, "wrap");
-                filled
-            });
-            (Level { program, build }, filled)
-        } else {
-            let level = levels::build_level_bound(
-                levels_leg_program(&child)?,
-                child.artifacts.rounds,
-                false,
-                (format.stop, index + 1),
-                format.last,
-                child.artifacts.bound,
+        // The level's reduced claims, their check against its columns, its
+        // points and its digest: read only after the next level is proved.
+        let derive = || {
+            let claims = super::wlfm::wlfm_reduced_claims(artifacts, &proof)?;
+            super::wlfm::check_claims_against_columns(artifacts, &artifacts.evaluated, &claims)?;
+            let (table_points, values): (Vec<_>, Vec<_>) = claims.into_iter().unzip();
+            let grouped = compress_group_points(artifacts, &table_points)?;
+            let digest = super::wlfm::digest_of_values(
+                artifacts,
+                &artifacts.digested_tables(),
+                &table_points,
+                &values,
             )?;
-            (level, None)
+            Ok::<_, String>((grouped, digest))
         };
-        let next_proof = if let Some(filled) = filled {
-            prove_filled_level(&next, filled, clock, "wrap")?
-        } else {
-            let arena = wlfm_leg_arena(&child, &proof)?;
-            prove_level_staged(&next, &[arena], clock, "wrap")?
-        };
+        // PoC (bind chain), measure only: `LAMBDA_VM_POC_BIND_WRAPCLAIMS=1`
+        // (coordinator) derives them on a thread of its own beside the next
+        // level's commit and prove; the same check still precedes the file.
+        let beside = std::env::var("LAMBDA_VM_POC_BIND_WRAPCLAIMS").as_deref() == Ok("1");
+        let child = range_wrap_child(plan, artifacts, points.sets.len());
+        let (next, next_proof, (grouped, digest)) = std::thread::scope(|scope| {
+            let derived_beside = beside.then(|| scope.spawn(|| derive()));
+            let derived_now = if beside { None } else { Some(derive()?) };
+            let (next, filled) = if let Some((program, prebuild, execution)) = streamed.take() {
+                let build = prebuild
+                    .ok_or("missing streamed wrap prebuild")?
+                    .commit(StackPlace::Card)?;
+                let filled = execution.map(|(filled, times)| {
+                    clock.mark_with(
+                        "wrap-stream-done",
+                        format_args!(
+                            " pieces={} execute={:.6} fill={:.6}",
+                            times.pieces,
+                            times.executed - times.from,
+                            times.fill
+                        ),
+                    );
+                    mark_filled_level(&filled, clock, "wrap");
+                    filled
+                });
+                (Level { program, build }, filled)
+            } else {
+                let level = levels::build_level_bound(
+                    levels_leg_program(&child)?,
+                    child.artifacts.rounds,
+                    false,
+                    (format.stop, index + 1),
+                    format.last,
+                    child.artifacts.bound,
+                )?;
+                (level, None)
+            };
+            let next_proof = if let Some(filled) = filled {
+                prove_filled_level(&next, filled, clock, "wrap")?
+            } else {
+                let arena = wlfm_leg_arena(&child, &proof)?;
+                prove_level_staged(&next, &[arena], clock, "wrap")?
+            };
+            let derived = match (derived_beside, derived_now) {
+                (Some(thread), _) => thread
+                    .join()
+                    .map_err(|_| "the level's claims thread panicked".to_string())??,
+                (None, Some(derived)) => derived,
+                (None, None) => unreachable!("derived on this thread when not beside"),
+            };
+            Ok::<_, String>((next, next_proof, derived))
+        })?;
         let child_words = child.num_public_words;
         if next_proof.public_words.len() != child_words + DIGEST_PUBLIC_WORDS
             || next_proof.public_words[..child_words] != proof.public_words

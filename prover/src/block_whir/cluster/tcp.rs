@@ -1779,6 +1779,8 @@ fn prove_as<'a>(
             "opened-parts-dropped",
             format_args!(" seconds={:.6}", start.elapsed().as_secs_f64()),
         );
+        // PoC (bind chain): the leaf's card admission from here.
+        crate::lfm::levels::poc_admit_range_leaf_early(peers.len(), clock);
         Ok(())
     };
     let (map, owners) = LeafMap::from_owners(&plan.owners, peers.len() + 1).map_err(fail)?;
@@ -2903,6 +2905,10 @@ impl Worker<'_> {
                     format_args!(" seconds={:.6}", start.elapsed().as_secs_f64()),
                 );
                 self.clock.mark("base-openings-end");
+                // PoC (bind chain): the leaf's card admission from here.
+                if has_leaf {
+                    crate::lfm::levels::poc_admit_range_leaf_early(self.id, self.clock);
+                }
                 return Ok(());
             }
             let mut delivered = None;
