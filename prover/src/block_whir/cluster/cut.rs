@@ -161,6 +161,13 @@ pub(super) fn count(
         Error::Prover(format!("the cut's count pass: {e}"))
     };
     let mut vm = new_pass(program, input).map_err(failed)?;
+    // Whether the pass runs native code: an image refused (over the
+    // translator's caps, or its mapping denied) leaves the interpreter.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    eprintln!(
+        "BLOCK CLUSTER CUT PASS ENGINE: {} native code bytes (0: the interpreter)",
+        vm.translated_code_bytes()
+    );
     vm.enable_ecall_counts();
     let mut counts = Counts::default();
     let mut before = EcallCounts::default();

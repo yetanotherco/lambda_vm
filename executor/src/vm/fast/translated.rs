@@ -95,6 +95,12 @@ impl Drop for Image {
 
 const NO_ENTRY: usize = usize::MAX;
 const MAX_BLOCK: usize = 64;
+// The decoded ops an image translates (the block guest's text is about
+// 1.2 M instructions) and the code it may emit before its jumps are patched:
+// every later addition (dispatcher, fault stubs, trampoline) keeps the
+// offsets below i32::MAX.
+const MAX_IMAGE_OPS: usize = 1 << 22;
+const MAX_CODE: usize = 1 << 30;
 const STACK_BYTES: u64 = 0u64.wrapping_sub(FlatLayout::GUEST.high_base);
 const FLAT_BYTES: u64 = STACK_BYTES + FlatLayout::GUEST.low_end;
 const _: () = assert!(STACK_BYTES == 1 << 28);
@@ -126,7 +132,8 @@ impl Assembler {
     }
 
     fn patch(&mut self, at: usize, to: usize) {
-        // The decoded-op cap below bounds all code offsets below i32::MAX.
+        // `MAX_CODE`, checked before any block-to-block jump is patched,
+        // bounds all code offsets below i32::MAX.
         let delta = i32::try_from(to as i64 - (at + 4) as i64).expect("bounded code");
         self.bytes[at..at + 4].copy_from_slice(&delta.to_le_bytes());
     }
@@ -454,7 +461,7 @@ impl Image {
         let n = ops.len();
         if !base.is_multiple_of(4)
             || n == 0
-            || n > (1 << 20)
+            || n > MAX_IMAGE_OPS
             || base.checked_add(n as u64 * 4)? > u32::MAX as u64
         {
             return None;
@@ -592,6 +599,9 @@ impl Image {
             }
         }
         asm.exit(pc(n));
+        if asm.bytes.len() > MAX_CODE {
+            return None;
+        }
         // Indirect jumps validate the byte address before indexing a table
         // whose nonzero entries are all generated block starts.
         let dispatch = asm.bytes.len();
@@ -923,5 +933,69 @@ mod tests {
         assert_eq!(lean.cycles(), HISTORY_MAX_CYCLES + 1);
         assert_eq!(lean.pc(), plain.pc());
         assert_eq!(lean.registers().to_array(), plain.registers().to_array());
+    }
+
+    /// A program of `n` decoded ops at 0x400: `x10` counted up by `n - 7`
+    /// straight-line `addi`s, run three times through a JALR back to the
+    /// top, then the halt.
+    fn long_program(n: usize) -> Elf {
+        let addi = |rd: u32, rs1: u32, imm: u32| (imm & 0xfff) << 20 | rs1 << 15 | rd << 7 | 0x13;
+        let mut code = vec![addi(12, 0, 3), addi(13, 0, 0x408)];
+        code.resize(n - 5, addi(10, 10, 1));
+        code.extend([
+            addi(11, 11, 1),
+            0x00c5_d463, // bge x11, x12, +8: out after the third round
+            0x0006_8067, // jalr x0, 0(x13): back to the first addi of x10
+            addi(17, 0, 93),
+            0x73, // ecall: halt
+        ]);
+        assert_eq!(code.len(), n);
+        Elf {
+            entry_point: 0x400,
+            data: vec![Segment {
+                base_addr: 0x400,
+                values: code,
+                is_executable: true,
+            }],
+        }
+    }
+
+    /// `limit` cycles of the translated run and of the interpreter: the same
+    /// pc, registers and cycles.
+    fn same_as_the_interpreter(elf: &Elf, translated: &mut FastExecutor, limit: usize) {
+        let mut control = FastExecutor::new(elf, vec![]).unwrap();
+        let ran = translated.advance_state(limit).unwrap();
+        assert_eq!(control.advance_state(limit).unwrap(), ran);
+        assert_eq!(translated.cycles(), control.cycles());
+        assert_eq!(translated.pc(), control.pc());
+        assert_eq!(
+            translated.registers().to_array(),
+            control.registers().to_array()
+        );
+    }
+
+    /// The block guest's text is over 2^20 decoded ops: a program just over
+    /// that is translated (native code, not the interpreter a cycle at a
+    /// time) and runs to its halt as the interpreter does; one just over the
+    /// 2^22 cap is refused an image and still runs, interpreted.
+    #[test]
+    fn a_program_over_a_million_ops_is_translated_and_one_over_the_cap_is_not() {
+        let n = (1 << 20) + 4096;
+        let elf = long_program(n);
+        let mut translated = FastExecutor::new_translated_plain(&elf, vec![]).unwrap();
+        assert!(
+            translated.translated_code_bytes() > 0,
+            "no image for {n} ops"
+        );
+        same_as_the_interpreter(&elf, &mut translated, 5000);
+        let mut whole = FastExecutor::new_translated_plain(&elf, vec![]).unwrap();
+        same_as_the_interpreter(&elf, &mut whole, usize::MAX >> 1);
+        assert_eq!(whole.pc(), 0, "halted");
+        assert_eq!(whole.registers().to_array()[10], 3 * (n as u64 - 7));
+
+        let elf = long_program((1 << 22) + 1);
+        let mut over = FastExecutor::new_translated_plain(&elf, vec![]).unwrap();
+        assert_eq!(over.translated_code_bytes(), 0, "an image over the cap");
+        same_as_the_interpreter(&elf, &mut over, 5000);
     }
 }
