@@ -152,6 +152,8 @@ pub const WORDS: &[(&str, &str)] = &[
     ("LAMBDA_VM_PINNED_POOL_GIB", "number: the page-locked pool's size in GiB (0: off; unset: sized from the host)"),
     ("LAMBDA_VM_PINNED_POOL_PREFAULT", "switch: prefault the page-locked pool (default on)"),
     ("LAMBDA_VM_PINNED_PRODUCER_TEST_CHILD", "test only: the pinned producer test's child process"),
+    ("LAMBDA_VM_POC_FAST_PREFIX", "PoC: the coordinator's prefix by the checkpoint pass (off, interp, aot)"),
+    ("LAMBDA_VM_POC_STAMP_PROBE", "PoC probe: parts of the translated checkpoint pass left out (nomem, noregs)"),
     ("LAMBDA_VM_POOL_EXEC_LOGS", "switch: the executor's window logs in the page-locked pool (default on)"),
     ("LAMBDA_VM_PROBE_SKIP_REG_CHECK", "measurement: skip the walk's register check on non-ECALL cycles"),
     ("LAMBDA_VM_REST_AIRS_BESIDE", "the rest's AIRs built beside the build"),
