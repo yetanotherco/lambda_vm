@@ -1,0 +1,12 @@
+M-c4-a|6adbf1ca8|auto|25475471|4|4||
+M-c3-a|6adbf1ca8|auto|25475471|4|3||
+M-c3-b|6adbf1ca8|auto|25475471|4|3||
+M-c4-b|6adbf1ca8|auto|25475471|4|4||
+L-c4-a|6adbf1ca8|auto|25481021|4|4||
+L-c3-a|6adbf1ca8|auto|25481021|4|3||
+L-c3-b|6adbf1ca8|auto|25481021|4|3||
+L-c4-b|6adbf1ca8|auto|25481021|4|4||
+K-c4-a|6adbf1ca8|auto|26427147|4|4||
+K-c3-a|6adbf1ca8|auto|26427147|4|3||
+K-c3-b|6adbf1ca8|auto|26427147|4|3||
+K-c4-b|6adbf1ca8|auto|26427147|4|4||
