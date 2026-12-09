@@ -2374,6 +2374,7 @@ pub struct UncheckedClusterFile<'elf> {
     check: ShipmentCheck,
     clock: Clock,
     join_level: Option<JoinLevel>,
+    pub(crate) cycles: u64,
 }
 
 /// The published file a shipment's check reads: a 0x83 range file under
@@ -2421,6 +2422,7 @@ impl<'elf> UncheckedClusterFile<'elf> {
         map: Option<LeafMap>,
         compression: ProofCompression,
         clock: Clock,
+        cycles: u64,
     ) -> Self {
         clock.mark("inner-encode-done");
         Self {
@@ -2429,6 +2431,7 @@ impl<'elf> UncheckedClusterFile<'elf> {
             check: ShipmentCheck { map, compression },
             clock,
             join_level: None,
+            cycles,
         }
     }
 }
@@ -2444,7 +2447,7 @@ pub(crate) fn check_shipment(
         contents: (statement, file),
         check,
         clock,
-        join_level: _,
+        ..
     } = shipment;
     let published = match check {
         ShipmentCheck {
@@ -2575,25 +2578,24 @@ pub(crate) fn prove_cluster_attempt<'elf>(
             compression,
         )
     };
-    let ((statement, map, proof, points, join_level, plan), clock) = match retry_disconnected(
-        resident, run,
-    ) {
-        Ok(result) => result,
-        Err(error)
-            if topology.local_fallback()
-                && (!resident || matches!(error, crate::Error::ClusterTransport(_))) =>
-        {
-            let cuts = topology.resolved_cuts(program, input, options)?;
-            let count = cluster_tcp::count_local_fallback();
-            eprintln!(
-                "CLUSTER TCP: {error}; starting a fresh range reference attempt (fallback {count})"
-            );
-            #[cfg(test)]
-            FALLBACK_ERRORS.with(|errors| errors.borrow_mut().push(error.to_string()));
-            return prove_reference_for_program(program, input, options, &cuts, compression);
-        }
-        Err(error) => return Err(error.to_string()),
-    };
+    let ((statement, map, proof, points, join_level, plan), clock, cycles) =
+        match retry_disconnected(resident, run) {
+            Ok(result) => result,
+            Err(error)
+                if topology.local_fallback()
+                    && (!resident || matches!(error, crate::Error::ClusterTransport(_))) =>
+            {
+                let cuts = topology.resolved_cuts(program, input, options)?;
+                let count = cluster_tcp::count_local_fallback();
+                eprintln!(
+                    "CLUSTER TCP: {error}; starting a fresh range reference attempt (fallback {count})"
+                );
+                #[cfg(test)]
+                FALLBACK_ERRORS.with(|errors| errors.borrow_mut().push(error.to_string()));
+                return prove_reference_for_program(program, input, options, &cuts, compression);
+            }
+            Err(error) => return Err(error.to_string()),
+        };
     let Some(map) = map else {
         return prove_one_range(program, input, &opts, &format, options, compression, clock);
     };
@@ -2607,6 +2609,7 @@ pub(crate) fn prove_cluster_attempt<'elf>(
         points,
         join_level,
         clock,
+        cycles,
     )
 }
 
@@ -2634,6 +2637,7 @@ fn compressed_join_shipment<'elf>(
     points: LeafPoints,
     retained: Option<JoinLevel>,
     clock: Clock,
+    cycles: u64,
 ) -> Result<UncheckedClusterFile<'elf>, String> {
     let mut retained = retained.ok_or("missing range join level")?;
     let level = retained
@@ -2657,6 +2661,7 @@ fn compressed_join_shipment<'elf>(
         Some(map),
         compression,
         clock,
+        cycles,
     ))
 }
 
@@ -2715,6 +2720,7 @@ fn prove_one_range<'elf>(
         None,
         compression,
         clock,
+        run.base_stamps.executor.cycles,
     ))
 }
 
@@ -2754,7 +2760,7 @@ fn prove_reference_for_program<'elf>(
         );
     }
     let clock = Clock::reference();
-    let (base, prepared, (map, owners)) = crate::block_whir::prove_range_reference_program(
+    let (base, prepared, (map, owners), cycles) = crate::block_whir::prove_range_reference_program(
         program, input, &opts, &format, options, cuts, clock,
     )
     .map_err(|e| e.to_string())?;
@@ -2809,6 +2815,7 @@ fn prove_reference_for_program<'elf>(
         points,
         retained,
         clock,
+        cycles,
     )
 }
 

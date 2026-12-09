@@ -384,16 +384,6 @@ impl Topology {
     }
 }
 
-/// The largest range end (a cycle) of a coordinator's ranges, its own and
-/// its workers', since the last [`take_last_range_end`]: the block's cycle
-/// count.
-static LAST_RANGE_END: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Read and reset [`LAST_RANGE_END`].
-pub fn take_last_range_end() -> usize {
-    LAST_RANGE_END.swap(0, std::sync::atomic::Ordering::Relaxed)
-}
-
 /// The fixed program and idle connections owned by a resident coordinator.
 pub(crate) struct Session {
     guest: SessionGuest,
@@ -3876,7 +3866,7 @@ pub(crate) fn prove_range_levels(
     format: &BlockFormat,
     options: &BlockOptions,
     compression: ProofCompression,
-) -> Result<(RangeLevels, Clock), Error> {
+) -> Result<(RangeLevels, Clock, u64), Error> {
     let elf = guest.program().elf;
     let session = guest.session();
     let cuts: &[usize] = topology.range_cuts();
@@ -3927,7 +3917,7 @@ pub(crate) fn prove_range_levels(
             true,
         )?;
         let mut close = CloseOnDrop(&coordinator.peers);
-        let result = prove_ranges_as(
+        let (result, cycles) = prove_ranges_as(
             &coordinator,
             cuts,
             program,
@@ -3948,7 +3938,7 @@ pub(crate) fn prove_range_levels(
             drop(close);
             *session.peers.lock().unwrap() = coordinator.peers;
         }
-        Ok((result, clock))
+        Ok((result, clock, cycles))
     })
 }
 
@@ -3965,7 +3955,7 @@ fn prove_ranges_as(
     options: &BlockOptions,
     stamps: &mut BlockStamps,
     early: Option<EarlyPass<'_>>,
-) -> Result<RangeLevels, Error> {
+) -> Result<(RangeLevels, u64), Error> {
     crate::block_whir::checked_base(&format.zf.base)?;
     prove_ranges_with(
         coordinator,
@@ -4160,7 +4150,7 @@ fn prove_ranges_with(
     options: &BlockOptions,
     stamps: &mut BlockStamps,
     early: Option<EarlyPass<'_>>,
-) -> Result<RangeLevels, Error> {
+) -> Result<(RangeLevels, u64), Error> {
     let start = Instant::now();
     let clock = coordinator.clock;
     let guest = BlockProgram::loaded(elf, program);
@@ -4291,7 +4281,6 @@ fn prove_ranges_with(
                             return Err(fail("streamed group count disagrees with range receipt"));
                         }
                         let end = metadata.end;
-                        LAST_RANGE_END.fetch_max(end, std::sync::atomic::Ordering::Relaxed);
                         let _ = meta_tx.send((id, metadata));
                         drop(meta_tx);
                         let (kind, bytes) = match early {
@@ -4324,7 +4313,6 @@ fn prove_ranges_with(
             .map_err(stop)?;
         let cuts = placed.as_deref().unwrap_or(cuts);
         let own_meta = terminal.describe(&job).map_err(stop)?.0;
-        LAST_RANGE_END.fetch_max(own_meta.end, std::sync::atomic::Ordering::Relaxed);
         let streamed = own_meta.streamed;
         // The block's one SHA256_K table when only earlier ranges make
         // SHA-256 calls: its AIR, and its index among this range's tables
@@ -4358,6 +4346,7 @@ fn prove_ranges_with(
         // Which earlier ranges state SHA-256 call tables: each one's
         // SHA-256 count must agree ([`range::sha256_count_agrees`]).
         let sha256_calls: Vec<bool> = metas.iter().map(range::states_sha256_calls).collect();
+        let cycles = own_meta.end as u64;
         metas.push(own_meta);
         if let Some((own, earlier)) = metas.split_last_mut() {
             range::with_block_sha256_k(own, earlier);
@@ -4491,6 +4480,7 @@ fn prove_ranges_with(
             stamps,
             join_commits,
         )
+        .map(|proof| (proof, cycles))
         .map_err(stop)
     })
 }
@@ -5663,7 +5653,7 @@ mod repeat_tests {
         let program = Elf::load(&elf).unwrap();
         let inputs = [1];
         let prove = |coordinator: &Coordinator<'_>| {
-            let proof = prove_ranges_as(
+            let (proof, _) = prove_ranges_as(
                 coordinator,
                 &[2],
                 &program,

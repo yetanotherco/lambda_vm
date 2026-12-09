@@ -869,14 +869,13 @@ fn cmd_prove_cluster_series(
         let before = ProcMemory::read();
         let wall = Instant::now();
         let lock_before = prover::block_whir::pinned_pool_lock_seconds();
-        let _ = prover::block_whir::cluster_tcp::take_last_range_end();
         let size = std::fs::metadata(&input).map_or(0, |m| m.len());
         let pair = estimated_mcycles(size) >= PAIR_ALONE_BELOW_MCYCLES;
         let mode = if pair { "pair" } else { "alone" };
-        let mut alone = None;
         let proved = if pair {
             coordinator
                 .prove_file_unchecked_to(&input, &output)
+                .map(|cycles| (None, cycles))
                 .map_err(|e| e.to_string())
         } else {
             std::fs::read(&input)
@@ -892,14 +891,10 @@ fn cmd_prove_cluster_series(
                         stream_wrap,
                     )
                 })
-                .map(|run| alone = Some(run))
+                .map(|(levels, cycles)| (Some(levels), cycles))
         };
         let wall = wall.elapsed().as_secs_f64();
         let lock = prover::block_whir::pinned_pool_lock_seconds() - lock_before;
-        let cycles = match alone {
-            Some((_, cycles)) => cycles as usize,
-            None => prover::block_whir::cluster_tcp::take_last_range_end(),
-        };
         let memory = ProcMemory::read().line(&before);
         let pool = if lock > 0.0 {
             format!(" · pool lock {lock:.3}s")
@@ -907,11 +902,8 @@ fn cmd_prove_cluster_series(
             String::new()
         };
         match proved {
-            Ok(()) => {
-                let levels = match alone {
-                    Some((end, _)) => (end - lock).max(0.0),
-                    None => (wall - lock).max(0.0),
-                };
+            Ok((levels, cycles)) => {
+                let levels = (levels.unwrap_or(wall) - lock).max(0.0);
                 println!(
                     "BLOCK SERIES {index}/{total}: {} · levels {levels:.3}s · wall {wall:.3}s{pool} · {memory} · cycles {cycles} · {mode} · input {size} B · proof {}",
                     input.display(),

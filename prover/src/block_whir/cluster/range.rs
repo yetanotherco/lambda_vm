@@ -1874,6 +1874,7 @@ pub(in crate::block_whir) fn prove_local(
         format,
         by_owner,
     )?;
+    stamps.executor.cycles = metas[cuts.len()].end as u64;
     let verify_base = !by_owner;
     let labels = match cluster_map {
         Some(map) => {

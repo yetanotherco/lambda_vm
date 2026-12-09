@@ -227,10 +227,14 @@ impl ResidentCoordinator {
     /// Read a private input within the wire limit, prove it and publish the
     /// file at `output` without the coordinator's own file check: the caller
     /// verifies the published file with the public verifier.
-    pub fn prove_file_unchecked_to(&mut self, input: &Path, output: &Path) -> Result<(), RunError> {
+    pub fn prove_file_unchecked_to(
+        &mut self,
+        input: &Path,
+        output: &Path,
+    ) -> Result<u64, RunError> {
         let input = read_limited_file(input, INPUT_LIMIT)?;
         ensure_absent(output)?;
-        let result = (|| -> Result<(), RunError> {
+        let result = (|| -> Result<u64, RunError> {
             let shipment = prove_cluster_attempt(
                 ClusterGuest::Session(&self.session),
                 &input,
@@ -243,7 +247,7 @@ impl ResidentCoordinator {
             clock.mark("outer-encode-done");
             publish_new(output, &bytes)?;
             clock.mark("PUBLISHED");
-            Ok(())
+            Ok(shipment.cycles)
         })();
         if result.is_err() {
             self.session.close_peers();

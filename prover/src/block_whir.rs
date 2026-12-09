@@ -8399,6 +8399,7 @@ pub(crate) fn prove_range_reference(
     Error,
 > {
     prove_range_reference_program(elf.into(), input, opts, format, options, cuts, clock)
+        .map(|(proof, roots, owners, _)| (proof, roots, owners))
 }
 
 pub(crate) fn prove_range_reference_program(
@@ -8414,6 +8415,7 @@ pub(crate) fn prove_range_reference_program(
         BlockWhirProof,
         Vec<PreparedRoots>,
         crate::lfm::cluster_levels::LeafOwners,
+        u64,
     ),
     Error,
 > {
@@ -8425,6 +8427,7 @@ pub(crate) fn prove_range_reference_program(
     clock.mark("input-checked");
     let roots = std::sync::OnceLock::new();
     let mut owners = Default::default();
+    let mut stamps = BlockStamps::default();
     let proof = {
         cluster::range::prove_local(
             cuts,
@@ -8440,7 +8443,7 @@ pub(crate) fn prove_range_reference_program(
                 let _ = roots.set(prepared.to_vec());
             },
             &|_| {},
-            &mut BlockStamps::default(),
+            &mut stamps,
             Some(&mut owners),
             clock,
         )
@@ -8448,7 +8451,7 @@ pub(crate) fn prove_range_reference_program(
     let roots = roots
         .into_inner()
         .ok_or_else(|| Error::Prover("missing reference prepared roots".into()))?;
-    Ok((proof, roots, owners))
+    Ok((proof, roots, owners, stamps.executor.cycles))
 }
 
 /// The block's proof with the build streamed into phase A: a builder thread
