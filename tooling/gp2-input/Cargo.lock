@@ -1703,6 +1703,7 @@ dependencies = [
  "serde_json",
  "ssz",
  "stateless",
+ "tiny-keccak",
 ]
 
 [[package]]
