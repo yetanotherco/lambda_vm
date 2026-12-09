@@ -12,7 +12,8 @@ for V in "$@"; do
   E=$G/elf/stripped/$V.elf
   [ -f $E ] || llvm-objcopy --strip-debug $G/elf/$V.elf $E
   L=$G/out/prove/$TAG-$V.list; : > $L
-  for i in $(seq $REPS); do echo $G/inputs/input_$B.bin >> $L; done
+  IN=$G/inputs; case $V in cdict*|cboth*) IN=$G/inputs-strip;; esac
+  for i in $(seq $REPS); do echo $IN/input_$B.bin >> $L; done
   O=$G/out/prove/$TAG-$n-$V; rm -rf $O; mkdir -p $O
   $G/cli-live prove $E --inputs $L --output-dir $O --time --compression 4 > $O/log.txt 2>&1
   rc=$?
