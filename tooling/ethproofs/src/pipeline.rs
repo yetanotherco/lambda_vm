@@ -187,6 +187,57 @@ impl BlockArtifacts {
     }
 }
 
+/// Earlier run directories kept when a client starts: the newest one.
+pub const RETAINED_RUNS: usize = 1;
+const RUN_LOCK: &str = ".lock";
+
+/// Marks `run_dir` as in use for as long as the returned file lives, so a
+/// client starting in the same work directory never prunes it.
+pub fn lock_run(run_dir: &Path) -> Result<fs::File, String> {
+    let path = run_dir.join(RUN_LOCK);
+    let lock = fs::File::create(&path)
+        .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    lock.try_lock()
+        .map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
+    Ok(lock)
+}
+
+/// Removes the earlier `run-*` directories under `work_dir` but the newest
+/// `keep`, so restarts keep the disk bounded. A run another client still
+/// holds (its lock is taken) is never removed.
+pub fn prune_runs(work_dir: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(work_dir) else {
+        return;
+    };
+    let mut runs: Vec<_> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry.file_name().to_string_lossy().starts_with("run-")
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        })
+        .map(|entry| {
+            let modified = entry.metadata().and_then(|meta| meta.modified());
+            (modified.unwrap_or(UNIX_EPOCH), entry.path())
+        })
+        .collect();
+    runs.sort_by(|a, b| b.cmp(a));
+    for (_, run) in runs.into_iter().skip(keep) {
+        let lock = run.join(RUN_LOCK);
+        let free = match fs::File::open(&lock) {
+            Ok(file) => file.try_lock().is_ok(),
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        };
+        if !free {
+            eprintln!("Keeping the earlier run {}: it is in use", run.display());
+            continue;
+        }
+        match fs::remove_dir_all(&run) {
+            Ok(()) => eprintln!("Removed the earlier run {}", run.display()),
+            Err(error) => eprintln!("Cannot remove the earlier run {}: {error}", run.display()),
+        }
+    }
+}
+
 fn prune_block(dir: &Path, summary: &str) -> io::Result<()> {
     if !dir.try_exists()? {
         return Ok(());
@@ -1602,5 +1653,36 @@ sleep 5"#,
             verifier_id(&fs::read(&pinned).unwrap(), 4),
             verifier_id(b"guest one", 4)
         );
+    }
+
+    /// Invariant 5 across restarts: a start keeps the newest earlier run and
+    /// any run still in use, and removes the rest.
+    #[test]
+    fn a_start_prunes_earlier_runs_but_the_newest_and_live_ones() {
+        let work = tempfile::tempdir().unwrap();
+        let run = |name: &str| {
+            let dir = work.path().join(name);
+            fs::create_dir_all(dir.join("block-1")).unwrap();
+            dir
+        };
+        let live = run("run-live");
+        let _held = lock_run(&live).unwrap();
+        let old = run("run-old");
+        let older = run("run-older");
+        let newest = run("run-newest");
+        fs::write(older.join(RUN_LOCK), "").unwrap();
+        let other = work.path().join("not-a-run");
+        fs::create_dir_all(&other).unwrap();
+        // Ages in seconds before now, set last: creating entries touches them.
+        for (dir, age) in [(&live, 40), (&old, 30), (&older, 20), (&newest, 10)] {
+            let when = SystemTime::now() - Duration::from_secs(age);
+            fs::File::open(dir).unwrap().set_modified(when).unwrap();
+        }
+        prune_runs(work.path(), 1);
+        assert!(newest.exists());
+        assert!(live.exists());
+        assert!(!old.exists());
+        assert!(!older.exists());
+        assert!(other.exists());
     }
 }

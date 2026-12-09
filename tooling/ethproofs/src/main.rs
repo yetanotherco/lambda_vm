@@ -10,7 +10,7 @@ use ethproofs_client::affinity;
 use ethproofs_client::client::{DryRun, Http, Sink};
 use ethproofs_client::payload::{CreateCluster, DeploymentType};
 use ethproofs_client::pipeline::{
-    BlockJob, Timeline, Tools, Verifier, Witness, run_block_with, snapshot, start_follower,
+    self, BlockJob, Timeline, Tools, Verifier, Witness, run_block_with, snapshot, start_follower,
 };
 use ethproofs_client::resident::ResidentProver;
 use url::Url;
@@ -215,11 +215,13 @@ fn run(args: Cli) -> Result<(), String> {
     let mut sink = make_sink()?;
     std::fs::create_dir_all(&args.work_dir)
         .map_err(|e| format!("cannot create {}: {e}", args.work_dir.display()))?;
+    pipeline::prune_runs(&args.work_dir, pipeline::RETAINED_RUNS);
     let run_dir = tempfile::Builder::new()
         .prefix("run-")
         .tempdir_in(&args.work_dir)
         .map_err(|e| format!("cannot create run directory: {e}"))?
         .keep();
+    let _run_lock = pipeline::lock_run(&run_dir)?;
     eprintln!("Writing artifacts to {}", run_dir.display());
     // One copy of the guest and the prover for the whole run: the verifier
     // identity, the key and every prover process use the same bytes, however
