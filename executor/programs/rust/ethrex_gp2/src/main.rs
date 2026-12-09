@@ -16,6 +16,10 @@
 
 #[cfg(target_arch = "riscv64")]
 mod crypto;
+#[cfg(all(target_arch = "riscv64", feature = "code-table"))]
+mod code_table;
+#[cfg(all(target_arch = "riscv64", feature = "code-dict"))]
+mod code_dict;
 
 /// `lambda-vm/ethrex/chain-config/v1` hash of mainnet's configuration
 /// (`KNOWN_CHAINS` in executor/src/ethrex_output.rs).

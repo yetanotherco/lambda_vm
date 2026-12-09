@@ -52,6 +52,12 @@ default = ["jumpdest"]
 # Each prepared code's JUMPDEST bitmap by one proven JUMPDEST-analysis call (ECALL -23)
 # instead of GP2's software walk; `--no-default-features` builds the walk alone.
 jumpdest = ["gp2-evm/lambda-jumpdest"]
+# Measure-only: witness codes bound to their Keccak hash by SHA-256 against a pinned table
+# (src/code_table.rs) instead of being hashed with Keccak.
+code-table = []
+# Measure-only: the most used contract codes held in the program image under their Keccak
+# hash (src/code_dict.rs); the input writer leaves them out of the witness and nothing hashes them.
+code-dict = []
 
 [target.'cfg(target_arch = "riscv64")'.dependencies]
 lambda-vm-syscalls = { path = "../../../../syscalls" }

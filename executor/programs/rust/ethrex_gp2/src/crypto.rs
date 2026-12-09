@@ -87,6 +87,30 @@ impl Crypto for LambdaCrypto<'_> {
         out
     }
 
+    /// A witness code's Keccak hash from the pinned table of known codes, by the code's
+    /// SHA-256 digest (`code_table`), with no Keccak call; hashed as any entry when the table
+    /// does not have it.
+    #[cfg(feature = "code-table")]
+    fn keccak256_code_entry<'o>(
+        &self,
+        code: &[u8],
+        out: &'o mut core::mem::MaybeUninit<B256>,
+    ) -> &'o mut B256 {
+        if code.len() >= crate::code_table::MIN_CODE_LEN {
+            let digest = crate::code_table::sha256(code);
+            if let Some(hash) = crate::code_table::keccak_of(&digest) {
+                return out.write(B256(*hash));
+            }
+        }
+        self.keccak256_entry(code, out)
+    }
+
+    /// A code of the pinned dictionary in the program image (`code_dict`), by its Keccak hash.
+    #[cfg(feature = "code-dict")]
+    fn known_code(hash: &B256) -> Option<&'static [u8]> {
+        crate::code_dict::code_of(&hash.0)
+    }
+
     fn sha256(&self, data: &[u8]) -> B256 {
         B256(P.sha256(data))
     }
