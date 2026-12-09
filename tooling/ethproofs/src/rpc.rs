@@ -2202,7 +2202,9 @@ mod tests {
             )
             .leak() as &'static str
         };
-        for (delay, deadline, found) in [(2000, 10_000, Some(0xbb)), (60_000, 2_500, None)] {
+        // The second case outlasts one 5 s attempt, so a slow primary could
+        // be overruled within the deadline.
+        for (delay, deadline, found) in [(2000, 10_000, Some(0xbb)), (60_000, 7_000, None)] {
             let primary = serving(Duration::from_millis(delay), 200, header("b"));
             let stale = serving(Duration::ZERO, 200, header("a"));
             let start = Instant::now();
