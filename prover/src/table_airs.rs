@@ -592,6 +592,20 @@ pub fn create_jumpdest_air(
     )
 }
 
+/// The byte-swap call's table (`tables::bswap64`).
+pub fn create_bswap64_air(
+    proof_options: &ProofOptions,
+) -> ConcreteVmAir<crate::tables::bswap64::Bswap64Constraints> {
+    build_air(
+        crate::tables::bswap64::cols::NUM_COLUMNS,
+        crate::tables::bswap64::bus_interactions(),
+        proof_options,
+        1,
+        crate::tables::bswap64::Bswap64Constraints,
+        crate::tables::bswap64::NAME,
+    )
+}
+
 /// Its step table, ECDAS_BN254 (`tables::bn254_steps`).
 pub fn create_bn254_steps_air(
     proof_options: &ProofOptions,

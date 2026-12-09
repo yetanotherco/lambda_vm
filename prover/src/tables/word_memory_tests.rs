@@ -2853,6 +2853,7 @@ fn chip_rows(name: &str) -> &'static [Vec<FE>] {
     static BN254: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
     static BN254_STEPS: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
     static JUMPDEST: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
+    static BSWAP64: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
     static FIELDS: [OnceLock<Vec<Vec<FE>>>; Field::ALL.len()] =
         [const { OnceLock::new() }; Field::ALL.len()];
     match name.split('[').next().unwrap_or(name) {
@@ -2865,6 +2866,7 @@ fn chip_rows(name: &str) -> &'static [Vec<FE>] {
         "BN254" => BN254.get_or_init(super::bn254::tests::census_rows),
         "ECDAS_BN254" => BN254_STEPS.get_or_init(super::bn254::tests::step_census_rows),
         "JUMPDEST" => JUMPDEST.get_or_init(super::jumpdest::tests::census_rows),
+        "BSWAP64" => BSWAP64.get_or_init(super::bswap64::tests::census_rows),
         family => Field::ALL
             .into_iter()
             .find(|&field| super::fp381::name(field) == family)
