@@ -2,6 +2,7 @@ pub mod block_commit_ood_tests;
 #[cfg(feature = "debug-checks")]
 pub mod bus_debug_tests;
 pub mod bus_tests;
+pub mod closed_ranges_tests;
 pub mod commitment_tests;
 pub mod constraint_index_tests;
 pub mod grinding_tests;

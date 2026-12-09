@@ -6,6 +6,7 @@ compile_error!("the RISC-V and WASM verifiers cannot be built with test-faults")
 
 #[cfg(feature = "debug-checks")]
 pub mod bus_debug;
+pub mod closed_ranges;
 pub mod commitment;
 pub mod constraint_ir;
 pub mod constraints;

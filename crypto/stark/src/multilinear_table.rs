@@ -1345,14 +1345,70 @@ where
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>,
 {
+    prove_under(table, z, alpha, None, beta, transcript, prebuilt)
+}
+
+/// PoC (closed ranges): a bus's own `(z, α)`, by bus id. `None` is today's
+/// one pair for every interaction of the table.
+pub type BusChallenge<'c, E> = &'c dyn Fn(u64) -> (FieldElement<E>, FieldElement<E>);
+
+/// The table's interactions, each under its bus's own `(z, α)` when `mixed`
+/// says so, else all under `(z, α)` (today's call, unchanged).
+pub(crate) fn interactions_under<E, S>(
+    buses: &[BusInteraction],
+    num_main_columns: usize,
+    z: &FieldElement<E>,
+    alpha: &FieldElement<E>,
+    mixed: Option<BusChallenge<'_, E>>,
+    mut slot_of: S,
+) -> Result<Vec<multilinear::logup::Interaction<E>>, MlError>
+where
+    E: IsField + 'static,
+    S: FnMut(usize) -> Result<usize, MlError>,
+{
+    let Some(mixed) = mixed else {
+        return multilinear_logup::interactions(buses, num_main_columns, z, alpha, slot_of);
+    };
+    let mut out = Vec::with_capacity(buses.len());
+    for bus in buses {
+        let (bz, balpha) = mixed(bus.bus_id);
+        out.extend(multilinear_logup::interactions(
+            std::slice::from_ref(bus),
+            num_main_columns,
+            &bz,
+            &balpha,
+            &mut slot_of,
+        )?);
+    }
+    Ok(out)
+}
+
+/// [`prove`], each interaction under its bus's own `(z, α)` when `mixed` is set.
+pub fn prove_under<F, E, T>(
+    table: &CommittedTable<'_, F, E>,
+    z: &FieldElement<E>,
+    alpha: &FieldElement<E>,
+    mixed: Option<BusChallenge<'_, E>>,
+    beta: &FieldElement<E>,
+    transcript: &mut T,
+    prebuilt: Option<FractionTree<E>>,
+) -> Result<(TableProof<E>, Vec<FieldElement<E>>), MlError>
+where
+    F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
+    E: IsField + Send + Sync + 'static,
+    FieldElement<F>: AsBytes + Sync + Send,
+    FieldElement<E>: AsBytes + Sync + Send,
+    T: crypto::fiat_shamir::is_transcript::IsTranscript<E>,
+{
     use multilinear::whir_split::{self as split, lap, tick};
 
     let t = tick();
-    let interactions = multilinear_logup::interactions(
+    let interactions = interactions_under(
         table.layout.interactions(),
         table.slot_of().len(),
         z,
         alpha,
+        mixed,
         |col| slot(table.slot_of(), col),
     )?;
     lap(&split::REST_INTERACTIONS, t);
@@ -1645,11 +1701,43 @@ where
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>,
 {
-    let interactions = multilinear_logup::interactions(
+    verify_under(
+        proof,
+        statement,
+        z,
+        alpha,
+        None,
+        beta,
+        transcript,
+        settled_out_of_band,
+    )
+}
+
+/// [`verify`], each interaction under its bus's own `(z, α)` when `mixed` is set.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_under<F, E, T>(
+    proof: &TableProof<E>,
+    statement: TableStatement<'_, F, E>,
+    z: &FieldElement<E>,
+    alpha: &FieldElement<E>,
+    mixed: Option<BusChallenge<'_, E>>,
+    beta: &FieldElement<E>,
+    transcript: &mut T,
+    settled_out_of_band: usize,
+) -> Result<TableVerdict<E>, MlError>
+where
+    F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Sync + 'static,
+    FieldElement<F>: Send + Sync,
+    E: IsField + Send + Sync + 'static,
+    FieldElement<E>: AsBytes + Sync + Send,
+    T: crypto::fiat_shamir::is_transcript::IsTranscript<E>,
+{
+    let interactions = interactions_under(
         statement.interactions,
         statement.slot_of.len(),
         z,
         alpha,
+        mixed,
         |col| slot(statement.slot_of, col),
     )?;
 
@@ -2203,7 +2291,7 @@ type Openings<F, E> = (Vec<StackedProof<F, E>>, Option<StackedProof<F, E>>);
 /// one point and one value per column in the global column order, and where
 /// each table's columns start. Shared by both argue formats, so the openings
 /// are one spelling whatever argued the claims.
-fn prove_openings<F, E, T>(
+pub(crate) fn prove_openings<F, E, T>(
     committed: &CommittedTables<'_, F, E>,
     config: &ChainConfig,
     transcript: &mut T,
@@ -2394,7 +2482,7 @@ where
 /// Every group's opening and the prepared one, verified against the claims an
 /// argue left. Shared by both argue formats.
 #[allow(clippy::too_many_arguments)]
-fn verify_openings<F, E, T>(
+pub(crate) fn verify_openings<F, E, T>(
     all_roots: &[Commitment],
     columns: &[StackedProof<F, E>],
     preprocessed: Option<&StackedProof<F, E>>,
