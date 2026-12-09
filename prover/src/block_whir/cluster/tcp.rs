@@ -5829,7 +5829,7 @@ mod repeat_tests {
                 &options,
                 ProofCompression::DEFAULT,
                 &mut |_| {},
-                false,
+                true,
             )
             .unwrap();
             prove(&first);
@@ -5847,23 +5847,16 @@ mod repeat_tests {
             let stream = connect(topology.endpoints[0].address, deadline).unwrap();
             let socket = authenticate_worker(stream, deadline, &topology, &opts, &format).unwrap();
             socket.send(deadline, attempt, Kind::Start, &start).unwrap();
-            // The worker discards the earlier Assign while receiving input.
+            // The worker discards the earlier Assign while it waits for its
+            // inputs, which the range reader sends with BeginCommit (the
+            // deferred start every coordinator uses).
             socket.send(deadline, earlier, Kind::Assign, &0u8).unwrap();
-            assert_eq!(
-                send_requested_inputs(&socket, deadline, attempt, Some(&elf), &inputs).unwrap(),
-                InputRequest {
-                    elf: true,
-                    input: true
-                },
-            );
-            let commit_deadline =
-                begin_commit(std::slice::from_ref(&socket), attempt, topology.commit).unwrap();
             prove(&Coordinator {
                 topology: &topology,
                 attempt,
                 start,
                 peers: vec![socket],
-                commit_deadline,
+                commit_deadline: Instant::now() + topology.commit,
                 clock: Clock::default(),
                 compression: ProofCompression::DEFAULT,
                 finished: AtomicBool::new(false),
