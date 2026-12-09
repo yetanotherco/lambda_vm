@@ -14,6 +14,28 @@ use super::exec_schedule::{self, LevelSchedule};
 use super::instr::{Addr, ArenaId, BaseOp, ExtOp, Instr};
 use super::word::{LfmWord, base_word, ext_word};
 
+/// PoC STUB, timing only (`LAMBDA_VM_POC_CLOSEDR=1`, closed-ranges experiment): UNSOUND
+/// on purpose. Each range opens under a challenge drawn from its own roots, so the levels
+/// above execute over openings that do not match the block transcript; under the stub a
+/// failed assertion (`x / 0`) and a non-boolean bit are counted and the execution goes on,
+/// so the leaf, join and wrap still run their full work. Off unless the variable is `1`.
+pub fn poc_closedr_stub() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LAMBDA_VM_POC_CLOSEDR").as_deref() == Ok("1"))
+}
+
+/// Assertions the stub let through ([`poc_closedr_stub`]).
+pub static POC_CLOSEDR_SUPPRESSED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn poc_suppress() -> bool {
+    let on = poc_closedr_stub();
+    if on {
+        POC_CLOSEDR_SUPPRESSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    on
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LfmExecError {
     DoubleWrite(u64),
@@ -539,6 +561,8 @@ fn step(
                         if bv == FE::zero() {
                             if av == FE::zero() {
                                 zero_over_zero() // the 0/0 = 1 convention
+                            } else if poc_suppress() {
+                                FE::zero()
                             } else {
                                 return Err(LfmExecError::DivByZero { addr: a.0 });
                             }
@@ -582,6 +606,8 @@ fn step(
                         if be == FEE::zero() {
                             if ae == FEE::zero() {
                                 FEE::one() // 0/0 = (1, 0, 0)
+                            } else if poc_suppress() {
+                                FEE::zero()
                             } else {
                                 return Err(LfmExecError::DivByZero { addr: a.0 });
                             }
@@ -626,6 +652,8 @@ fn step(
                     (l, r)
                 } else if bv == FE::one() {
                     (r, l)
+                } else if poc_suppress() {
+                    (l, r)
                 } else {
                     return Err(LfmExecError::NonBooleanBit(bit.0));
                 };
@@ -659,6 +687,8 @@ fn step(
                     l
                 } else if bv == FE::one() {
                     r
+                } else if poc_suppress() {
+                    l
                 } else {
                     return Err(LfmExecError::NonBooleanBit(bit.0));
                 };
