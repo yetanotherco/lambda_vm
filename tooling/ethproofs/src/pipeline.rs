@@ -2,13 +2,14 @@
 //! proved, local verification. The prover runs as the `cli` binary, so the
 //! proof and its time are those of the binary we benchmark.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,7 +27,6 @@ use crate::rpc;
 const WITNESS_TOOL_TIMEOUT: Duration = Duration::from_secs(180);
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(120);
 const RETAINED_BLOCKS: usize = 50;
-const STAGE_CAPACITY: usize = 1;
 // Mainnet's canonical hash from KNOWN_CHAINS in executor/src/ethrex_output.rs.
 const MAINNET_CONFIG_HASH: &str =
     "0xde8054a5fce1e2450db9591cf7e54c07a77200849e014bc211d67def16f26586";
@@ -157,6 +157,8 @@ impl Drop for Timeline {
 #[derive(Default)]
 struct Retention {
     complete: BTreeMap<u64, (PathBuf, String)>,
+    /// Directories whose removal failed, retried after each later block.
+    failed: VecDeque<(PathBuf, String)>,
 }
 
 struct BlockArtifacts {
@@ -166,17 +168,130 @@ struct BlockArtifacts {
 }
 
 impl BlockArtifacts {
+    /// Runs from `Timeline::drop`: it must not panic, also after a panic
+    /// elsewhere poisoned the lock.
     fn complete(self, summary: String) {
-        let mut retention = self.retention.lock().unwrap();
+        let mut retention = self
+            .retention
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         retention
             .complete
             .insert(self.sequence, (self.dir, summary));
+        let mut due: Vec<_> = retention.failed.drain(..).collect();
         while retention.complete.len() > RETAINED_BLOCKS {
-            let (_, (dir, summary)) = retention.complete.pop_first().unwrap();
+            let Some((_, entry)) = retention.complete.pop_first() else {
+                break;
+            };
+            due.push(entry);
+        }
+        for (dir, summary) in due {
             if let Err(error) = prune_block(&dir, &summary) {
-                eprintln!("Cannot prune block directory {}: {error}", dir.display());
+                eprintln!(
+                    "Cannot prune block directory {}: {error}; retrying after the next block",
+                    dir.display()
+                );
+                retention.failed.push_back((dir, summary));
             }
         }
+        while retention.failed.len() > RETAINED_BLOCKS {
+            if let Some((dir, _)) = retention.failed.pop_front() {
+                eprintln!("ETHPROOFS PRUNE GAVE UP on {}", dir.display());
+            }
+        }
+    }
+}
+
+/// Earlier run directories kept when a client starts: the newest one.
+pub const RETAINED_RUNS: usize = 1;
+const RUN_LOCK: &str = ".lock";
+
+/// Marks `run_dir` as in use for as long as the returned file lives, so a
+/// client starting in the same work directory never prunes it.
+pub fn lock_run(run_dir: &Path) -> Result<fs::File, String> {
+    let path = run_dir.join(RUN_LOCK);
+    let lock =
+        fs::File::create(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    lock.try_lock()
+        .map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
+    Ok(lock)
+}
+
+/// Removes the earlier `run-*` directories under `work_dir` but the newest
+/// `keep`, so restarts keep the disk bounded. A run another client still
+/// holds (its lock is taken) is never removed.
+pub fn prune_runs(work_dir: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(work_dir) else {
+        return;
+    };
+    let mut runs: Vec<_> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry.file_name().to_string_lossy().starts_with("run-")
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        })
+        .map(|entry| {
+            let modified = entry.metadata().and_then(|meta| meta.modified());
+            (modified.unwrap_or(UNIX_EPOCH), entry.path())
+        })
+        .collect();
+    runs.sort_by(|a, b| b.cmp(a));
+    for (_, run) in runs.into_iter().skip(keep) {
+        let lock = run.join(RUN_LOCK);
+        let free = match fs::File::open(&lock) {
+            Ok(file) => file.try_lock().is_ok(),
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        };
+        if !free {
+            eprintln!("Keeping the earlier run {}: it is in use", run.display());
+            continue;
+        }
+        match fs::remove_dir_all(&run) {
+            Ok(()) => eprintln!("Removed the earlier run {}", run.display()),
+            Err(error) => eprintln!("Cannot remove the earlier run {}: {error}", run.display()),
+        }
+    }
+}
+
+/// The size past which a run's log moves to `<name>.1`.
+pub(crate) const LOG_CAP: u64 = 64 << 20;
+
+/// An append-only log that moves itself to `<name>.1`, replacing the
+/// previous one, when a write would take it past its cap: at most two caps
+/// on disk.
+pub(crate) struct CappedLog {
+    path: PathBuf,
+    file: fs::File,
+    size: u64,
+    cap: u64,
+}
+
+impl CappedLog {
+    pub(crate) fn open(path: PathBuf, cap: u64) -> io::Result<Self> {
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let size = file.metadata()?.len();
+        Ok(Self {
+            path,
+            file,
+            size,
+            cap,
+        })
+    }
+
+    pub(crate) fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.size > 0 && self.size.saturating_add(bytes.len() as u64) > self.cap {
+            let mut previous = self.path.clone().into_os_string();
+            previous.push(".1");
+            fs::rename(&self.path, previous)?;
+            self.file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)?;
+            self.size = 0;
+        }
+        self.file.write_all(bytes)?;
+        self.size += bytes.len() as u64;
+        Ok(())
     }
 }
 
@@ -184,10 +299,15 @@ fn prune_block(dir: &Path, summary: &str) -> io::Result<()> {
     if !dir.try_exists()? {
         return Ok(());
     }
+    // Removed first: a failed removal is retried, and logs its summary once.
+    fs::remove_dir_all(dir)?;
     let log = dir.with_file_name("blocks.log");
-    let mut log = OpenOptions::new().create(true).append(true).open(log)?;
-    writeln!(log, "{summary}")?;
-    fs::remove_dir_all(dir)
+    if let Err(error) = CappedLog::open(log, LOG_CAP)
+        .and_then(|mut log| log.write(format!("{summary}\n").as_bytes()))
+    {
+        eprintln!("Cannot log the pruned block {}: {error}", dir.display());
+    }
+    Ok(())
 }
 
 fn cache_timestamp(cache: &Path) -> Option<u64> {
@@ -278,6 +398,7 @@ pub(crate) fn without_secrets(command: &mut Command) -> &mut Command {
     command
         .env_remove("ETHPROOFS_API_KEY")
         .env_remove("ETHPROOFS_RPC_URL")
+        .env_remove("ETHPROOFS_RPC_WS_URL")
         .env_remove("SLACK_WEBHOOK_URL")
 }
 
@@ -347,7 +468,17 @@ fn post(
     body: &Value,
     log: &mut dyn Write,
 ) -> Result<PostOutcome, String> {
-    let outcome = sink.post(stage.path(), body)?;
+    post_checked(sink, stage, body, log, &mut || Ok(()))
+}
+
+fn post_checked(
+    sink: &mut dyn Sink,
+    stage: Stage,
+    body: &Value,
+    log: &mut dyn Write,
+    before_send: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<PostOutcome, String> {
+    let outcome = sink.post_checked(stage.path(), body, before_send)?;
     let _ = writeln!(log, "ETHPROOFS {:?}: {:?}", stage, outcome);
     Ok(outcome)
 }
@@ -387,9 +518,11 @@ pub fn run_block_with(
     if announce(job, Stage::Queued, sink, log, &mut outcomes)? {
         return Ok(None);
     }
-    let prepared = prepare(job, tools, &mut timeline).inspect_err(|error| {
-        let _ = writeln!(log, "Block {} failed: {error}", job.block_number);
-    })?;
+    let prepared = prepare(job, tools, &mut timeline)
+        .and_then(|prepared| check_head(job, &prepared).map(|()| prepared))
+        .inspect_err(|error| {
+            let _ = writeln!(log, "Block {} failed: {error}", job.block_number);
+        })?;
     let built;
     let verifier = match verifier {
         Some(verifier) => verifier,
@@ -408,7 +541,10 @@ pub fn run_block_with(
         outcomes,
         timeline,
     };
-    finish(job, tools, verifier, proven, sink, log)
+    Ok(match finish(job, tools, verifier, proven, sink, log)? {
+        Finished::Report(report) => Some(report),
+        Finished::Replaced(_) => None,
+    })
 }
 
 type StageOutcomes = Vec<(Stage, PostOutcome)>;
@@ -455,50 +591,75 @@ struct Prepared {
     convert_ms: u64,
 }
 
+/// Replay talks only to the loopback relay: no proxy, in either spelling of
+/// the variables.
+fn replay_command(replay: &Path, number: &str, relay_url: &str, cache_dir: &Path) -> Command {
+    let mut command = Command::new(replay);
+    for proxy in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+        command
+            .env_remove(proxy)
+            .env_remove(proxy.to_ascii_lowercase());
+    }
+    command
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1")
+        .args([
+            "block",
+            number,
+            "--no-zkvm",
+            "--rpc-url",
+            relay_url,
+            "--cache-dir",
+        ])
+        .arg(cache_dir);
+    command
+}
+
+/// Runs `ethrex-replay` until the stage `deadline`. While the RPC node lags
+/// the head ("block not found"), another attempt starts every 250 ms for up
+/// to 4 s after the first such reply. That window bounds only when an attempt
+/// may start: each attempt may run until the stage deadline.
 fn fetch_witness(
     command: &mut Command,
     log: &Path,
     rpc_url: &str,
     block: u64,
+    deadline: Instant,
 ) -> Result<u64, String> {
     const RETRY_DELAY: Duration = Duration::from_millis(250);
     const RETRY_WINDOW: Duration = Duration::from_secs(4);
     let start = Instant::now();
     let needle = format!("debug_executionWitness: block not found: {block}");
-    let mut deadline = None;
-    let mut timeout = WITNESS_TOOL_TIMEOUT;
+    let lagging = |error: &CommandFailure| {
+        error.exit_code == Some(1)
+            && std::fs::read_to_string(log).is_ok_and(|text| {
+                text.match_indices(&needle).any(|(offset, matched)| {
+                    !text
+                        .as_bytes()
+                        .get(offset + matched.len())
+                        .is_some_and(u8::is_ascii_digit)
+                })
+            })
+    };
+    let mut retry_until = None;
     let mut attempt = 1;
     loop {
-        match run_command(command, log, timeout, Some(rpc_url)) {
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        let error = match run_command(command, log, timeout, Some(rpc_url)) {
             Ok(_) => return Ok(start.elapsed().as_millis() as u64),
-            Err(error) => {
-                if error.exit_code != Some(1)
-                    || !std::fs::read_to_string(log).is_ok_and(|text| {
-                        text.match_indices(&needle).any(|(offset, matched)| {
-                            !text
-                                .as_bytes()
-                                .get(offset + matched.len())
-                                .is_some_and(u8::is_ascii_digit)
-                        })
-                    })
-                {
-                    return Err(error.into());
-                }
-                let limit = *deadline.get_or_insert_with(|| Instant::now() + RETRY_WINDOW);
-                if limit.saturating_duration_since(Instant::now()) <= RETRY_DELAY {
-                    return Err(error.into());
-                }
-                thread::sleep(RETRY_DELAY);
-                timeout = limit.saturating_duration_since(Instant::now());
-                if timeout.is_zero() {
-                    return Err(error.into());
-                }
-                attempt += 1;
-                eprintln!(
-                    "ETHPROOFS WITNESS RETRY block {block} attempt {attempt}: block not found"
-                );
-            }
+            Err(error) => error,
+        };
+        if !lagging(&error) {
+            return Err(error.into());
         }
+        let until = *retry_until.get_or_insert_with(|| Instant::now() + RETRY_WINDOW);
+        let next = Instant::now() + RETRY_DELAY;
+        if next >= until || next >= deadline {
+            return Err(error.into());
+        }
+        thread::sleep(RETRY_DELAY);
+        attempt += 1;
+        eprintln!("ETHPROOFS WITNESS RETRY block {block} attempt {attempt}: block not found");
     }
 }
 
@@ -527,21 +688,14 @@ fn prepare(job: &BlockJob, tools: &Tools, timeline: &mut Timeline) -> Result<Pre
             std::fs::create_dir_all(&dir)
                 .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
             let number = n.to_string();
-            let fetch_ms = rpc::with_relay(url, |relay_url| {
+            let deadline = Instant::now() + WITNESS_TOOL_TIMEOUT;
+            let fetch_ms = rpc::with_relay(url, deadline, |relay_url| {
                 fetch_witness(
-                    affinity::side(Command::new(replay).env("NO_PROXY", "127.0.0.1").args([
-                        "block".as_ref(),
-                        number.as_ref(),
-                        "--no-zkvm".as_ref(),
-                        "--rpc-url".as_ref(),
-                        relay_url.as_ref(),
-                        "--cache-dir".as_ref(),
-                        dir.as_os_str(),
-                    ]
-                        as [&std::ffi::OsStr; 7])),
+                    affinity::side(&mut replay_command(replay, &number, relay_url, &dir)),
                     &at(format!("fetch_{n}.log")),
                     url,
                     n,
+                    deadline,
                 )
             })?;
             let cache = dir.join(format!("cache_{network}_{n}.json"));
@@ -593,6 +747,56 @@ fn prepare(job: &BlockJob, tools: &Tools, timeline: &mut Timeline) -> Result<Pre
     })
 }
 
+/// A head replaced at its height since it was selected is refused before the
+/// proving post and before proving. `finish` checks again before posting.
+fn check_head(job: &BlockJob, prepared: &Prepared) -> Result<(), String> {
+    match job.head_hash {
+        Some(head) if head != prepared.block_hash => Err(format!(
+            "ETHPROOFS SKIP REORG block {}: the witness is block {}, not the selected head {}",
+            job.block_number,
+            parse::hex(&prepared.block_hash),
+            parse::hex(&head)
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The canonical hash at the job's height, when the job reads the chain.
+fn canonical_of(job: &BlockJob) -> Option<BlockHash> {
+    match &job.witness {
+        Witness::Rpc { url, .. } => rpc::canonical_hash(url, job.block_number),
+        Witness::Cache(_) => None,
+    }
+}
+
+/// Copies `path` into `dir` under a name led by its BLAKE3 digest, read-only,
+/// and returns the copy. A run uses the copy for every process, so replacing
+/// the original (a rebuild in the same checkout) changes nothing in the run.
+pub fn snapshot(path: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("{} names no file", path.display()))?;
+    fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let copying = dir.join(".copying");
+    fs::copy(path, &copying).map_err(|e| format!("cannot copy {}: {e}", path.display()))?;
+    let mut hasher = blake3::Hasher::new();
+    fs::File::open(&copying)
+        .and_then(|mut file| io::copy(&mut file, &mut hasher))
+        .map_err(|e| format!("cannot read {}: {e}", copying.display()))?;
+    let digest = hasher.finalize().to_hex();
+    let mut pinned = std::ffi::OsString::from(format!("{}-", &digest[..16]));
+    pinned.push(name);
+    let pinned = dir.join(pinned);
+    let mut permissions = fs::metadata(&copying)
+        .map_err(|e| format!("cannot read {}: {e}", copying.display()))?
+        .permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&copying, permissions)
+        .and_then(|()| fs::rename(&copying, &pinned))
+        .map_err(|e| format!("cannot pin {}: {e}", pinned.display()))?;
+    Ok(pinned)
+}
+
 /// A trusted key built from the guest ELF before any block is proved.
 pub struct Verifier {
     path: PathBuf,
@@ -638,6 +842,14 @@ impl Verifier {
     }
 }
 
+/// What became of a finished proof.
+enum Finished {
+    Report(BlockReport),
+    /// Not published: the block was replaced, by this canonical block when
+    /// known.
+    Replaced(Option<BlockHash>),
+}
+
 struct Proven {
     prepared: Prepared,
     proof: Proof,
@@ -652,7 +864,7 @@ fn finish(
     proven: Proven,
     sink: &mut dyn Sink,
     log: &mut dyn Write,
-) -> Result<Option<BlockReport>, String> {
+) -> Result<Finished, String> {
     let Proven {
         prepared,
         proof,
@@ -677,11 +889,27 @@ fn finish(
     let proof = std::fs::read(&proof_path)
         .map_err(|e| format!("cannot read the proof {}: {e}", proof_path.display()))?;
 
+    // The proof's own header must name the configured profile and the
+    // selected block, or nothing is posted.
+    let profile = parse::proof_profile(&proof).ok_or("the proof has no LVBLOCK3 header")?;
+    if profile != job.compression {
+        return Err(format!(
+            "the proof's compression profile {profile} is not the configured {}",
+            job.compression
+        ));
+    }
     let expected_hash = job.head_hash.unwrap_or(block_hash);
-    let proved_hash = parse::proved_hash(&proof).ok_or("proof contains no GP2 block hash")?;
-    if block_hash != expected_hash || proved_hash != expected_hash {
+    if block_hash != expected_hash {
         let _ = writeln!(log, "ETHPROOFS SKIP REORG block {n}");
-        return Ok(None);
+        return Ok(Finished::Replaced(None));
+    }
+    let proved_hash = parse::proved_hash(&proof).ok_or("proof contains no GP2 block hash")?;
+    if proved_hash != expected_hash {
+        return Err(format!(
+            "ETHPROOFS PROOF HASH MISMATCH block {n}: the proof names block {}, not {}",
+            parse::hex(&proved_hash),
+            parse::hex(&expected_hash)
+        ));
     }
 
     let cycles = Some(cycles);
@@ -703,15 +931,26 @@ fn finish(
     let proved_body_path = at(format!("proved_{n}.json"));
     std::fs::write(&proved_body_path, proved_body.to_string())
         .map_err(|e| format!("cannot write {}: {e}", proved_body_path.display()))?;
-    if let Witness::Rpc { url, .. } = &job.witness {
-        let canonical = rpc::canonical_hash(url, n)
-            .ok_or_else(|| format!("cannot re-check canonical hash for block {n}"))?;
-        if canonical != expected_hash {
-            let _ = writeln!(log, "ETHPROOFS SKIP REORG block {n}");
-            return Ok(None);
+    // The block must still be canonical before every send, retries included.
+    let mut replaced = None;
+    let outcome = post_checked(sink, Stage::Proved, &proved_body, log, &mut || {
+        let Witness::Rpc { url, .. } = &job.witness else {
+            return Ok(());
+        };
+        match rpc::canonical_hash(url, n) {
+            Some(canonical) if canonical == expected_hash => Ok(()),
+            Some(canonical) => {
+                replaced = Some(canonical);
+                Err(format!("block {n} is now {}", parse::hex(&canonical)))
+            }
+            None => Err(format!("cannot re-check canonical hash for block {n}")),
         }
+    });
+    if let Some(canonical) = replaced {
+        let _ = writeln!(log, "ETHPROOFS SKIP REORG block {n}");
+        return Ok(Finished::Replaced(Some(canonical)));
     }
-    let outcome = post(sink, Stage::Proved, &proved_body, log)?;
+    let outcome = outcome?;
     if outcome != PostOutcome::AlreadyProved {
         timeline.mark(Event::ProvedPosted);
     }
@@ -720,8 +959,9 @@ fn finish(
     let compression = job.compression.to_string();
     let verify_start = Instant::now();
     let verification = if verifier.cluster {
-        // A range file: the public verifier checks the proof, then the
-        // statement's chain configuration must be mainnet's.
+        // A cluster run's file, a range archive or a one-card file: the
+        // verifier reads the kind from its header and checks the proof, then
+        // the statement's chain configuration must be mainnet's.
         run_side(
             &tools.cli,
             &[
@@ -745,7 +985,7 @@ fn finish(
             {
                 Ok(ran)
             } else {
-                Err("the range file's statement is not mainnet's chain configuration".into())
+                Err("the proof's statement is not mainnet's chain configuration".into())
             }
         })
     } else {
@@ -794,7 +1034,7 @@ fn finish(
         printable(&proved_body),
     );
 
-    Ok(Some(BlockReport {
+    Ok(Finished::Report(BlockReport {
         block_number: n,
         fetch_ms,
         convert_ms,
@@ -874,53 +1114,199 @@ fn prove_once(job: &BlockJob, tools: &Tools, input: &Path) -> Result<Proof, Stri
     })
 }
 
+/// A bounded hand-off whose producer never waits. A full mailbox drops its
+/// oldest item and `put` returns it for the caller to log, so the newest item
+/// wins. The consumer waits in `take`; after `close`, it drains what is left.
+struct Mailbox<T> {
+    capacity: usize,
+    state: Mutex<Slots<T>>,
+    filled: Condvar,
+}
+
+struct Slots<T> {
+    items: VecDeque<T>,
+    closed: bool,
+}
+
+impl<T> Mailbox<T> {
+    fn new(capacity: usize) -> Arc<Self> {
+        Arc::new(Self {
+            capacity,
+            state: Mutex::new(Slots {
+                items: VecDeque::with_capacity(capacity + 1),
+                closed: false,
+            }),
+            filled: Condvar::new(),
+        })
+    }
+
+    // A panic elsewhere must not stop the hand-off or panic its cleanup.
+    fn slots(&self) -> MutexGuard<'_, Slots<T>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `Err(item)` once closed; `Ok(Some(oldest))` when the item displaced it.
+    fn put(&self, item: T) -> Result<Option<T>, T> {
+        let mut slots = self.slots();
+        if slots.closed {
+            return Err(item);
+        }
+        slots.items.push_back(item);
+        let dropped = if slots.items.len() > self.capacity {
+            slots.items.pop_front()
+        } else {
+            None
+        };
+        drop(slots);
+        self.filled.notify_one();
+        Ok(dropped)
+    }
+
+    /// Puts the item only when none is waiting: `Err(item)` otherwise, or
+    /// once closed.
+    fn put_if_empty(&self, item: T) -> Result<(), T> {
+        let mut slots = self.slots();
+        if slots.closed || !slots.items.is_empty() {
+            return Err(item);
+        }
+        slots.items.push_back(item);
+        drop(slots);
+        self.filled.notify_one();
+        Ok(())
+    }
+
+    /// The oldest item, waiting for one; `None` once closed and empty.
+    fn take(&self) -> Option<T> {
+        let mut slots = self.slots();
+        loop {
+            if let Some(item) = slots.items.pop_front() {
+                return Some(item);
+            }
+            if slots.closed {
+                return None;
+            }
+            slots = self
+                .filled
+                .wait(slots)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn close(&self) {
+        self.slots().closed = true;
+        self.filled.notify_all();
+    }
+}
+
+/// Closes a mailbox when its thread ends, also by a panic, so the threads on
+/// either side stop instead of waiting for it.
+struct CloseOnExit<'a, T>(&'a Mailbox<T>);
+
+impl<T> Drop for CloseOnExit<'_, T> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// Heads waiting for the fetcher: the newest wins.
+const HEAD_SLOTS: usize = 1;
+/// Prepared inputs waiting for the prover: the newest wins.
+const INPUT_SLOTS: usize = 1;
+/// Status posts waiting behind the one in flight.
+const STATUS_SLOTS: usize = 1;
+/// Proofs waiting for the publisher.
+const PUBLISH_SLOTS: usize = 4;
+
+/// A status post and where its reply goes: `Some(outcome)`, or `None` when
+/// the post failed. A post dropped from a full mailbox disconnects its receipt.
 type Announcement = (BlockRef, Sender<Option<PostOutcome>>);
-type PendingAnnouncement = Receiver<Option<PostOutcome>>;
+type Receipt = Receiver<Option<PostOutcome>>;
+
+struct Ready {
+    job: BlockJob,
+    prepared: Prepared,
+    queued: Receipt,
+    timeline: Timeline,
+}
+
+struct Published {
+    job: BlockJob,
+    proven: Proven,
+    /// The queued reply, when it had not arrived when proving started.
+    queued: Option<Receipt>,
+    proving: Receipt,
+}
 
 fn start_announcer(
     stage: Stage,
     mut sink: Box<dyn Sink + Send>,
-) -> (SyncSender<Announcement>, JoinHandle<()>) {
-    let (send, receive) = mpsc::sync_channel::<Announcement>(STAGE_CAPACITY);
+) -> (Arc<Mailbox<Announcement>>, JoinHandle<()>) {
+    let mailbox = Mailbox::<Announcement>::new(STATUS_SLOTS);
+    let inbox = Arc::clone(&mailbox);
     let worker = thread::spawn(move || {
-        for (block, reply) in receive {
+        let _close = CloseOnExit(&inbox);
+        while let Some((block, reply)) = inbox.take() {
             let n = block.block_number;
-            let outcome = match post_status(sink.as_mut(), stage, block, &mut std::io::stderr()) {
-                Ok(PostOutcome::AlreadyProved) => {
-                    if stage == Stage::Queued {
-                        eprintln!("Block {n} skipped: already proved");
-                    } else {
-                        eprintln!("Block {n} not published: already proved");
-                    }
-                    None
-                }
-                Ok(outcome) => Some(outcome),
-                Err(error) => {
-                    eprintln!("Block {n} failed: {error}");
-                    None
-                }
-            };
+            let outcome = post_status(sink.as_mut(), stage, block, &mut std::io::stderr())
+                .inspect_err(|error| eprintln!("Block {n}: POST {} failed: {error}", stage.path()))
+                .ok();
             let _ = reply.send(outcome);
         }
     });
-    (send, worker)
+    (mailbox, worker)
+}
+
+/// Queues a status post without waiting. `None` once the announcer stopped.
+fn announce_later(
+    announcer: &Mailbox<Announcement>,
+    stage: Stage,
+    block: BlockRef,
+) -> Option<Receipt> {
+    let (reply, receipt) = mpsc::channel();
+    let n = block.block_number;
+    match announcer.put((block, reply)) {
+        Err(_) => return None,
+        Ok(Some((dropped, _))) => eprintln!(
+            "Block {}: POST {} dropped, block {n} is newer",
+            dropped.block_number,
+            stage.path()
+        ),
+        Ok(None) => {}
+    }
+    Some(receipt)
 }
 
 pub struct Follower {
-    heads: SyncSender<(BlockJob, Timeline)>,
-    workers: [JoinHandle<()>; 5],
+    heads: Arc<Mailbox<(BlockJob, Timeline)>>,
+    /// The highest height enqueued.
+    newest: Arc<AtomicU64>,
+    workers: Vec<JoinHandle<()>>,
 }
 
 impl Follower {
+    /// Never waits: a head the fetcher has not taken yet gives way to this
+    /// newer one. False once the follower has stopped.
     pub fn enqueue(&self, job: BlockJob, timeline: Timeline) -> bool {
-        self.heads.send((job, timeline)).is_ok()
+        let n = job.block_number;
+        self.newest.fetch_max(n, Ordering::SeqCst);
+        match self.heads.put((job, timeline)) {
+            Err(_) => false,
+            Ok(Some((skipped, _timeline))) => {
+                eprintln!(
+                    "Block {} skipped: newer head {n} is queued",
+                    skipped.block_number
+                );
+                true
+            }
+            Ok(None) => true,
+        }
     }
 
     /// Close admission and wait for the stages to drain and release the prover.
-    pub fn shutdown(self) -> Result<(), String> {
-        drop(self.heads);
+    pub fn shutdown(mut self) -> Result<(), String> {
+        self.heads.close();
         let mut result = Ok(());
-        for worker in self.workers {
+        for worker in std::mem::take(&mut self.workers) {
             if worker.join().is_err() {
                 result = Err("a follower worker panicked".into());
             }
@@ -929,7 +1315,46 @@ impl Follower {
     }
 }
 
-/// Start the follower stages.
+impl Drop for Follower {
+    fn drop(&mut self) {
+        // Without a shutdown, the stages drain and stop on their own.
+        self.heads.close();
+    }
+}
+
+/// Queues the block that replaced a dropped one at its height, once, unless a
+/// newer head has arrived or is waiting.
+fn readmit(
+    heads: &Mailbox<(BlockJob, Timeline)>,
+    newest: &AtomicU64,
+    job: &BlockJob,
+    canonical: BlockHash,
+) {
+    let n = job.block_number;
+    let mut work_dir = job.work_dir.clone().into_os_string();
+    work_dir.push("-canonical");
+    let replacement = BlockJob {
+        head_hash: Some(canonical),
+        work_dir: work_dir.into(),
+        ..job.clone()
+    };
+    let admitted = newest.load(Ordering::SeqCst) <= n
+        && heads
+            .put_if_empty((replacement, Timeline::new(n, None, SystemTime::now())))
+            .is_ok();
+    if admitted {
+        eprintln!(
+            "ETHPROOFS REORG block {n}: re-admitted the canonical block {}",
+            parse::hex(&canonical)
+        );
+    } else {
+        eprintln!("Block {n}: the canonical block is not re-admitted, a newer head came first");
+    }
+}
+
+/// Start the follower stages. No stage waits for another stage's work or for
+/// EthProofs: every hand-off is a [`Mailbox`], and status posts run on their
+/// own threads.
 pub fn start_follower(
     tools: Tools,
     mut prover: Option<ResidentProver>,
@@ -938,68 +1363,107 @@ pub fn start_follower(
     proving_sink: Box<dyn Sink + Send>,
     mut proved_sink: Box<dyn Sink + Send>,
 ) -> Follower {
-    let (heads, jobs) = mpsc::sync_channel::<(BlockJob, Timeline)>(STAGE_CAPACITY);
-    let (ready, inputs) =
-        mpsc::sync_channel::<(BlockJob, Prepared, PendingAnnouncement, Timeline)>(STAGE_CAPACITY);
-    let (finished, proofs) =
-        mpsc::sync_channel::<(BlockJob, Proven, PendingAnnouncement)>(STAGE_CAPACITY);
+    let heads = Mailbox::<(BlockJob, Timeline)>::new(HEAD_SLOTS);
+    let newest = Arc::new(AtomicU64::new(0));
+    let ready = Mailbox::<Ready>::new(INPUT_SLOTS);
+    let finished = Mailbox::<Published>::new(PUBLISH_SLOTS);
     let fetch_tools = tools.clone();
     let prove_tools = tools.clone();
 
     let (queued, queued_announcer) = start_announcer(Stage::Queued, queued_sink);
     let (proving, proving_announcer) = start_announcer(Stage::Proving, proving_sink);
-    let fetcher = thread::spawn(move || {
-        let retention = Arc::new(Mutex::new(Retention::default()));
-        let mut sequence = 0;
-        while let Ok(mut newest) = jobs.recv() {
-            for next in jobs.try_iter().take(STAGE_CAPACITY) {
-                eprintln!(
-                    "Block {} skipped: newer head {} is queued",
-                    newest.0.block_number, next.0.block_number
-                );
-                newest = next;
-            }
-            let (job, mut timeline) = newest;
-            let (reply, receipt) = mpsc::channel();
-            if queued.send((job.block_ref(), reply)).is_err() {
-                break;
-            }
-            sequence += 1;
-            timeline.artifacts = Some(BlockArtifacts {
-                sequence,
-                dir: job.work_dir.clone(),
-                retention: Arc::clone(&retention),
-            });
-            match prepare(&job, &fetch_tools, &mut timeline) {
-                Ok(prepared) => {
-                    if ready.send((job, prepared, receipt, timeline)).is_err() {
-                        break;
-                    }
-                }
-                Err(error) => eprintln!("Block {} failed: {error}", job.block_number),
-            }
-        }
-    });
-    let prover = thread::spawn(move || {
-        while let Ok(first) = inputs.recv() {
-            let mut waiting = vec![first];
-            waiting.extend(inputs.try_iter().take(STAGE_CAPACITY));
-            while let Some((job, prepared, queued, mut timeline)) = waiting.pop() {
-                let n = job.block_number;
-                // Preparation can overlap queued, but a queued 409 must stop proving.
-                let Ok(Some(queued)) = queued.recv() else {
-                    continue;
+    let fetcher = {
+        let (jobs, inputs) = (Arc::clone(&heads), Arc::clone(&ready));
+        thread::spawn(move || {
+            let _close = (
+                CloseOnExit(&jobs),
+                CloseOnExit(&queued),
+                CloseOnExit(&inputs),
+            );
+            let retention = Arc::new(Mutex::new(Retention::default()));
+            let mut sequence = 0;
+            while let Some((mut job, mut timeline)) = jobs.take() {
+                // Preparation overlaps the queued post.
+                let Some(receipt) = announce_later(&queued, Stage::Queued, job.block_ref()) else {
+                    break;
                 };
-                for (skipped, _, _, _timeline) in waiting.drain(..) {
-                    eprintln!(
-                        "Block {} skipped: newer input {n} is ready",
-                        skipped.block_number
-                    );
+                sequence += 1;
+                timeline.artifacts = Some(BlockArtifacts {
+                    sequence,
+                    dir: job.work_dir.clone(),
+                    retention: Arc::clone(&retention),
+                });
+                let n = job.block_number;
+                let prepared = prepare(&job, &fetch_tools, &mut timeline).and_then(|prepared| {
+                    if let Err(error) = check_head(&job, &prepared) {
+                        // The witness may hold the block that replaced the
+                        // head at its height: prove it if it is canonical now.
+                        if canonical_of(&job) != Some(prepared.block_hash) {
+                            return Err(error);
+                        }
+                        eprintln!(
+                            "ETHPROOFS REORG block {n}: proving the canonical block {} that replaced the selected head",
+                            parse::hex(&prepared.block_hash)
+                        );
+                        job.head_hash = Some(prepared.block_hash);
+                    }
+                    Ok(prepared)
+                });
+                match prepared {
+                    Ok(prepared) => match inputs.put(Ready {
+                        job,
+                        prepared,
+                        queued: receipt,
+                        timeline,
+                    }) {
+                        Err(_) => break,
+                        Ok(Some(skipped)) => eprintln!(
+                            "Block {} skipped: newer input {n} is ready",
+                            skipped.job.block_number
+                        ),
+                        Ok(None) => {}
+                    },
+                    Err(error) => eprintln!("Block {n} failed: {error}"),
                 }
-                let (reply, announced) = mpsc::channel();
-                if proving.send((job.block_ref(), reply)).is_err() {
-                    return;
-                }
+            }
+        })
+    };
+    let prover = {
+        let (inputs, proofs) = (Arc::clone(&ready), Arc::clone(&finished));
+        thread::spawn(move || {
+            let _close = (
+                CloseOnExit(&inputs),
+                CloseOnExit(&proving),
+                CloseOnExit(&proofs),
+            );
+            while let Some(Ready {
+                job,
+                prepared,
+                queued,
+                mut timeline,
+            }) = inputs.take()
+            {
+                let n = job.block_number;
+                let mut outcomes = Vec::new();
+                // A queued 409 that has arrived stops proving. A queued post
+                // still in flight never holds proving up: the publisher reads
+                // its reply, and a 409 then stops publication.
+                let queued = match queued.try_recv() {
+                    Ok(Some(PostOutcome::AlreadyProved)) => {
+                        eprintln!("Block {n} skipped: already proved");
+                        continue;
+                    }
+                    Ok(Some(outcome)) => {
+                        outcomes.push((Stage::Queued, outcome));
+                        None
+                    }
+                    Ok(None) | Err(TryRecvError::Disconnected) => None,
+                    Err(TryRecvError::Empty) => Some(queued),
+                };
+                let Some(announced) = announce_later(&proving, Stage::Proving, job.block_ref())
+                else {
+                    break;
+                };
                 let proof = prove_input(
                     &job,
                     &prove_tools,
@@ -1007,46 +1471,89 @@ pub fn start_follower(
                     prover.as_mut(),
                     &mut timeline,
                 );
-                match proof {
-                    Ok(proof) => {
-                        let proven = Proven {
-                            prepared,
-                            proof,
-                            outcomes: vec![(Stage::Queued, queued)],
-                            timeline,
-                        };
-                        if finished.send((job, proven, announced)).is_err() {
-                            return;
+                let proof = match proof {
+                    Ok(proof) => proof,
+                    Err(error) => {
+                        eprintln!("Block {n} failed: {error}");
+                        continue;
+                    }
+                };
+                let published = Published {
+                    job,
+                    proven: Proven {
+                        prepared,
+                        proof,
+                        outcomes,
+                        timeline,
+                    },
+                    queued,
+                    proving: announced,
+                };
+                match proofs.put(published) {
+                    Err(_) => break,
+                    Ok(Some(dropped)) => eprintln!(
+                        "Block {} not published: {PUBLISH_SLOTS} newer proofs wait for the publisher",
+                        dropped.job.block_number
+                    ),
+                    Ok(None) => {}
+                }
+            }
+        })
+    };
+    let publisher = {
+        let (heads, newest) = (Arc::clone(&heads), Arc::clone(&newest));
+        thread::spawn(move || {
+            let _close = CloseOnExit(&finished);
+            let mut readmitted = None;
+            while let Some(Published {
+                job,
+                mut proven,
+                queued,
+                proving,
+            }) = finished.take()
+            {
+                let n = job.block_number;
+                // A status reply that has arrived can stop publication, but only
+                // a 409 does. The proof never waits for one.
+                let mut already_proved = false;
+                for (stage, receipt) in [(Stage::Queued, queued), (Stage::Proving, Some(proving))] {
+                    let Some(receipt) = receipt else { continue };
+                    match receipt.try_recv() {
+                        Ok(Some(PostOutcome::AlreadyProved)) => already_proved = true,
+                        Ok(Some(outcome)) => proven.outcomes.push((stage, outcome)),
+                        Ok(None) | Err(TryRecvError::Disconnected) => {}
+                        Err(TryRecvError::Empty) => {
+                            eprintln!("Block {n}: POST {} has not answered yet", stage.path())
                         }
                     }
+                }
+                if already_proved {
+                    eprintln!("Block {n} not published: already proved");
+                    continue;
+                }
+                match finish(
+                    &job,
+                    &tools,
+                    &verifier,
+                    proven,
+                    proved_sink.as_mut(),
+                    &mut std::io::stderr(),
+                ) {
+                    Ok(Finished::Replaced(Some(canonical))) if readmitted != Some(n) => {
+                        readmitted = Some(n);
+                        readmit(&heads, &newest, &job, canonical);
+                    }
+                    Ok(_) => {}
                     Err(error) => eprintln!("Block {n} failed: {error}"),
                 }
             }
-        }
-    });
-    let publisher = thread::spawn(move || {
-        for (job, mut proven, announced) in proofs {
-            // Keep proved behind the proving POST without holding up the prover.
-            let Ok(Some(proving)) = announced.recv() else {
-                continue;
-            };
-            proven.outcomes.push((Stage::Proving, proving));
-            if let Err(error) = finish(
-                &job,
-                &tools,
-                &verifier,
-                proven,
-                proved_sink.as_mut(),
-                &mut std::io::stderr(),
-            ) {
-                eprintln!("Block {} failed: {error}", job.block_number);
-            }
-        }
-    });
+        })
+    };
 
     Follower {
         heads,
-        workers: [
+        newest,
+        workers: vec![
             queued_announcer,
             fetcher,
             prover,
@@ -1059,6 +1566,45 @@ pub fn start_follower(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// Invariant 3: the lag-retry window bounds when an attempt may start,
+    /// never how long an admitted attempt may run.
+    #[cfg(unix)]
+    #[test]
+    fn a_witness_retry_keeps_the_stage_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let replay = script(
+            dir.path(),
+            "replay",
+            r#"n=$(cat "$1" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$1"
+if [ "$n" -le 2 ]; then
+    echo "debug_executionWitness: block not found: 7" >&2
+    exit 1
+fi
+sleep 5"#,
+        );
+        let count = dir.path().join("count");
+        let start = Instant::now();
+        fetch_witness(
+            Command::new(&replay).arg(&count),
+            &dir.path().join("fetch.log"),
+            "http://127.0.0.1:1",
+            7,
+            Instant::now() + Duration::from_secs(60),
+        )
+        .unwrap();
+        assert!(start.elapsed() >= Duration::from_secs(5));
+        assert_eq!(fs::read_to_string(count).unwrap().trim(), "3");
+    }
 
     #[test]
     fn pruning_keeps_the_latest_fifty_completed_blocks() {
@@ -1087,5 +1633,204 @@ mod tests {
             fs::read_to_string(run.path().join("blocks.log")).unwrap(),
             "summary 0\n"
         );
+    }
+
+    /// Invariant 7: dropping a block's timeline does not panic when another
+    /// thread's panic poisoned the retention lock.
+    #[test]
+    fn drop_with_a_poisoned_retention_lock_does_not_panic() {
+        let run = tempfile::tempdir().unwrap();
+        let retention = Arc::new(Mutex::new(Retention::default()));
+        let holder = Arc::clone(&retention);
+        let poisoner = thread::spawn(move || {
+            let _guard = holder.lock().unwrap();
+            panic!("poison the retention lock");
+        });
+        assert!(poisoner.join().is_err());
+        assert!(retention.is_poisoned());
+        let mut timeline = Timeline::new(7, None, SystemTime::now());
+        timeline.artifacts = Some(BlockArtifacts {
+            sequence: 1,
+            dir: run.path().join("block-7"),
+            retention: Arc::clone(&retention),
+        });
+        drop(timeline);
+        let retention = retention.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(retention.complete.len(), 1);
+    }
+
+    /// neon L2: replay reaches the loopback relay without a proxy, whichever
+    /// spelling of the proxy variables its HTTP client reads.
+    #[test]
+    fn replay_bypasses_every_proxy() {
+        let command = replay_command(
+            Path::new("ethrex-replay"),
+            "7",
+            "http://127.0.0.1:9",
+            Path::new("cache"),
+        );
+        let envs: BTreeMap<_, _> = command.get_envs().collect();
+        for name in ["NO_PROXY", "no_proxy"] {
+            assert_eq!(envs[std::ffi::OsStr::new(name)], Some("127.0.0.1".as_ref()));
+        }
+        for name in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            assert_eq!(envs[std::ffi::OsStr::new(name)], None, "{name}");
+        }
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                "block",
+                "7",
+                "--no-zkvm",
+                "--rpc-url",
+                "http://127.0.0.1:9",
+                "--cache-dir",
+                "cache"
+            ]
+        );
+    }
+
+    /// Astra 5: the run's guest is a pinned copy, so the posted verifier id
+    /// and every prover process keep naming the same bytes after the
+    /// original file is replaced.
+    #[test]
+    fn a_pinned_guest_outlives_its_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("ethrex_gp2.elf");
+        fs::write(&original, b"guest one").unwrap();
+        let pinned = snapshot(&original, &dir.path().join("pinned")).unwrap();
+        fs::write(&original, b"guest two").unwrap();
+        assert_eq!(fs::read(&pinned).unwrap(), b"guest one");
+        let name = pinned.file_name().unwrap().to_str().unwrap();
+        assert_eq!(
+            name,
+            format!(
+                "{}-ethrex_gp2.elf",
+                &blake3::hash(b"guest one").to_hex()[..16]
+            )
+        );
+        assert!(fs::metadata(&pinned).unwrap().permissions().readonly());
+        assert_eq!(
+            verifier_id(&fs::read(&pinned).unwrap(), 4),
+            verifier_id(b"guest one", 4)
+        );
+    }
+
+    /// Invariant 5 across restarts: a start keeps the newest earlier run and
+    /// any run still in use, and removes the rest.
+    #[test]
+    fn a_start_prunes_earlier_runs_but_the_newest_and_live_ones() {
+        let work = tempfile::tempdir().unwrap();
+        let run = |name: &str| {
+            let dir = work.path().join(name);
+            fs::create_dir_all(dir.join("block-1")).unwrap();
+            dir
+        };
+        let live = run("run-live");
+        let _held = lock_run(&live).unwrap();
+        let old = run("run-old");
+        let older = run("run-older");
+        let newest = run("run-newest");
+        fs::write(older.join(RUN_LOCK), "").unwrap();
+        let other = work.path().join("not-a-run");
+        fs::create_dir_all(&other).unwrap();
+        // Ages in seconds before now, set last: creating entries touches them.
+        for (dir, age) in [(&live, 40), (&old, 30), (&older, 20), (&newest, 10)] {
+            let when = SystemTime::now() - Duration::from_secs(age);
+            fs::File::open(dir).unwrap().set_modified(when).unwrap();
+        }
+        prune_runs(work.path(), 1);
+        assert!(newest.exists());
+        assert!(live.exists());
+        assert!(!old.exists());
+        assert!(!older.exists());
+        assert!(other.exists());
+    }
+
+    /// Invariant 5: a log keeps at most two caps on disk.
+    #[test]
+    fn a_capped_log_keeps_two_caps_at_most() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resident.log");
+        let previous = dir.path().join("resident.log.1");
+        let mut log = CappedLog::open(path.clone(), 10).unwrap();
+        log.write(b"12345678").unwrap();
+        log.write(b"ab").unwrap();
+        assert!(!previous.exists());
+        log.write(b"cd").unwrap();
+        assert_eq!(fs::read(&previous).unwrap(), b"12345678ab");
+        assert_eq!(fs::read(&path).unwrap(), b"cd");
+        // Reopened, it counts the two bytes already there: 2 + 9 > 10.
+        let mut log = CappedLog::open(path.clone(), 10).unwrap();
+        log.write(b"efghijklm").unwrap();
+        assert_eq!(fs::read(&previous).unwrap(), b"cd");
+        assert_eq!(fs::read(&path).unwrap(), b"efghijklm");
+    }
+
+    /// Invariant 5: a directory whose removal failed stays known and is
+    /// removed once that succeeds.
+    #[test]
+    fn a_failed_prune_is_retried() {
+        let run = tempfile::tempdir().unwrap();
+        let retention = Arc::new(Mutex::new(Retention::default()));
+        let block = |sequence| {
+            let dir = run.path().join(format!("block-{sequence}"));
+            fs::create_dir_all(&dir).unwrap();
+            BlockArtifacts {
+                sequence,
+                dir,
+                retention: Arc::clone(&retention),
+            }
+        };
+        // A file where the directory should be: removing it as a directory
+        // fails, as root too.
+        let stuck = run.path().join("block-0");
+        fs::write(&stuck, "not a directory").unwrap();
+        BlockArtifacts {
+            sequence: 0,
+            dir: stuck.clone(),
+            retention: Arc::clone(&retention),
+        }
+        .complete("summary 0".into());
+        for sequence in 1..=RETAINED_BLOCKS as u64 {
+            block(sequence).complete(format!("summary {sequence}"));
+        }
+        assert!(stuck.exists());
+        assert_eq!(retention.lock().unwrap().failed.len(), 1);
+
+        fs::remove_file(&stuck).unwrap();
+        fs::create_dir(&stuck).unwrap();
+        block(RETAINED_BLOCKS as u64 + 1).complete("summary next".into());
+        assert!(!stuck.exists());
+        assert!(!run.path().join("block-1").exists());
+        assert!(retention.lock().unwrap().failed.is_empty());
+        let log = fs::read_to_string(run.path().join("blocks.log")).unwrap();
+        assert_eq!(log, "summary 0\nsummary 1\n");
+    }
+
+    /// Invariant 6: a child process inherits none of the client's secrets.
+    /// Every tool runs through `run_command` and the resident prover through
+    /// `Session::start`, both of which apply this.
+    #[test]
+    fn children_inherit_no_secret() {
+        let mut command = Command::new("tool");
+        without_secrets(&mut command);
+        let envs: BTreeMap<_, _> = command.get_envs().collect();
+        for name in [
+            "ETHPROOFS_API_KEY",
+            "ETHPROOFS_RPC_URL",
+            "ETHPROOFS_RPC_WS_URL",
+            "SLACK_WEBHOOK_URL",
+        ] {
+            assert_eq!(envs.get(std::ffi::OsStr::new(name)), Some(&None), "{name}");
+        }
     }
 }

@@ -1,7 +1,7 @@
 //! Where the stage bodies go: printed (the default dry run) or posted to an
 //! API base URL with a bearer key.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
@@ -32,6 +32,18 @@ pub enum PostOutcome {
 /// A destination for the stage bodies.
 pub trait Sink {
     fn post(&mut self, path: &str, body: &Value) -> Result<PostOutcome, String>;
+
+    /// Posts like [`Sink::post`], calling `before_send` before every attempt,
+    /// retries included. An error from it stops the post, unsent.
+    fn post_checked(
+        &mut self,
+        path: &str,
+        body: &Value,
+        before_send: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<PostOutcome, String> {
+        before_send()?;
+        self.post(path, body)
+    }
 }
 
 /// Prints each body instead of sending it. The `proof` field is replaced by
@@ -148,6 +160,24 @@ fn proof_id(text: &str) -> Option<u64> {
         .as_u64()
 }
 
+/// A refusal's body as a log line: its first 4 KiB read, the API key masked,
+/// printable characters only, at most 200 of them.
+fn diagnostic(response: ureq::Response, api_key: &str) -> String {
+    const MAX_CHARS: usize = 200;
+    let mut bytes = Vec::new();
+    let _ = response.into_reader().take(4096).read_to_end(&mut bytes);
+    let text = String::from_utf8_lossy(&bytes).replace(api_key, "<redacted>");
+    let printable: String = text
+        .chars()
+        .map(|c| if c.is_ascii_graphic() { c } else { ' ' })
+        .collect();
+    let words = printable.split_whitespace().collect::<Vec<_>>().join(" ");
+    match words.char_indices().nth(MAX_CHARS) {
+        Some((end, _)) => format!("{}...", &words[..end]),
+        None => words,
+    }
+}
+
 fn retry_after(value: &str) -> Option<Duration> {
     let value = value.trim();
     if let Ok(seconds) = value.parse() {
@@ -159,6 +189,15 @@ fn retry_after(value: &str) -> Option<Duration> {
 
 impl Sink for Http {
     fn post(&mut self, path: &str, body: &Value) -> Result<PostOutcome, String> {
+        self.post_checked(path, body, &mut || Ok(()))
+    }
+
+    fn post_checked(
+        &mut self,
+        path: &str,
+        body: &Value,
+        before_send: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<PostOutcome, String> {
         let url = format!("{}{path}", self.base_url);
         let text = body.to_string();
         let deadline = Instant::now() + REQUEST_BUDGET;
@@ -169,6 +208,7 @@ impl Sink for Http {
             if remaining.is_zero() {
                 return Err(format!("POST {path}: retry deadline reached ({last})"));
             }
+            before_send()?;
             // ureq's connect timeout takes priority over its request timeout.
             let short_attempt;
             let agent = if remaining < CONNECT_TIMEOUT {
@@ -200,8 +240,8 @@ impl Sink for Http {
                     }
                 }
                 Err(ureq::Error::Status(code, response)) if code < 500 => {
-                    let reply = response.into_string().unwrap_or_default();
-                    return Err(format!("POST {path}: HTTP {code}: {}", reply.trim()));
+                    let reply = diagnostic(response, &self.api_key);
+                    return Err(format!("POST {path}: HTTP {code}: {reply}"));
                 }
                 Err(ureq::Error::Status(code, _)) => {
                     last = format!("HTTP {code}");
