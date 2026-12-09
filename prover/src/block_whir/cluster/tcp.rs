@@ -4097,13 +4097,16 @@ fn commit_own_chain<'a>(
 
 /// Every worker's range counts (`(end, counts)` a worker, in range order)
 /// added into the coordinator's global groups, which then go to its commit
-/// chain. An empty range has no counts.
+/// chain with their tables made: here, on the pool's threads, beside the
+/// chain's finish commits rather than one after another on the chain. An
+/// empty range has no counts.
 fn add_counts_and_hand<'a>(
     mut globals: Vec<CommitAssignment<'a>>,
     counts: Vec<(usize, range::Counts)>,
     chain: mpsc::SyncSender<Vec<CommitAssignment<'a>>>,
     sha256_k: (AirRef<'a>, usize),
     sha256_calls: &[bool],
+    clock: Clock,
 ) -> Result<(), Error> {
     for (id, (end, counts)) in counts.into_iter().enumerate() {
         let states = sha256_calls
@@ -4115,6 +4118,20 @@ fn add_counts_and_hand<'a>(
             range::add_global_counts(&mut globals, &counts, Some(sha256_k))?;
         }
     }
+    clock.mark("range-counts-added");
+    let make = |group: &mut CommitAssignment<'a>| {
+        let made = range::materialize_all(std::mem::take(&mut group.witness))?;
+        group.tables.extend(made);
+        Ok::<_, Error>(())
+    };
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        globals.par_iter_mut().try_for_each(make)?;
+    }
+    #[cfg(not(feature = "parallel"))]
+    globals.iter_mut().try_for_each(make)?;
+    clock.mark("global-tables-made");
     chain.send(globals).map_err(fail)
 }
 
@@ -4433,10 +4450,8 @@ fn prove_ranges_with(
         let failure = &failure;
         let counts_thread = scope.spawn(move || {
             let counts = join_readers(readers, failure, clock).inspect_err(cancel)?;
-            add_counts_and_hand(globals, counts, global_tx, sha256_k, &sha256_calls)
-                .inspect_err(cancel)?;
-            clock.mark("range-counts-added");
-            Ok::<_, Error>(())
+            add_counts_and_hand(globals, counts, global_tx, sha256_k, &sha256_calls, clock)
+                .inspect_err(cancel)
         });
         let assembled = (|| {
             let (laid, plan) = range::assemble(

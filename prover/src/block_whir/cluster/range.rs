@@ -2,7 +2,6 @@
 
 use super::stages::Clock;
 use super::*;
-use crate::tables::types::VmTable;
 use stark::multilinear_block::Narrowing;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
@@ -1230,22 +1229,33 @@ pub(super) fn add_global_counts<'a>(
                         .filter(|&n| n <= crate::tables::cpu::MAX_CPU_ROWS)
                         .ok_or_else(|| invalid("invalid DECODE count"))?;
                 }
-                // The fixed columns are the same ones the existing finish built.
-                let mut out = TraceTable::new_main(
-                    crate::tables::types::zeroed_fe_vec(rows * decode::cols::NUM_COLUMNS),
-                    decode::cols::NUM_COLUMNS,
-                    1,
-                );
-                for (row, count) in sums.into_iter().enumerate() {
-                    for col in 0..decode::cols::NUM_COLUMNS {
+                // The fixed columns are the same ones the existing finish
+                // built. The rows are written on the pool's threads: the
+                // coordinator adds these counts on its way to Bind.
+                let cols = decode::cols::NUM_COLUMNS;
+                let mut data = crate::tables::types::zeroed_fe_vec(rows * cols);
+                let old: &TraceTable<F, E> = trace;
+                let fill = |(row, (cells, &count)): (usize, (&mut [_], &u64))| {
+                    for (col, cell) in cells.iter_mut().enumerate() {
                         let value = if col == decode::cols::MU {
                             count
                         } else {
-                            multiplicity(trace, row, col)
+                            multiplicity(old, row, col)
                         };
-                        out.main_table.set_u64(row, col, value);
+                        *cell = crate::tables::types::FE::from(value);
                     }
+                };
+                #[cfg(feature = "parallel")]
+                {
+                    use rayon::prelude::*;
+                    data.par_chunks_mut(cols)
+                        .zip(sums.par_iter())
+                        .enumerate()
+                        .for_each(fill);
                 }
+                #[cfg(not(feature = "parallel"))]
+                data.chunks_mut(cols).zip(&sums).enumerate().for_each(fill);
+                let mut out = TraceTable::new_main(data, cols, 1);
                 if trace.narrow_main().is_some() {
                     out.pack_main_narrow();
                 }
@@ -1700,6 +1710,23 @@ pub(super) fn assemble(
     Ok((laid, plan))
 }
 
+/// A group's witness tables made into committed tables on the pool's threads,
+/// in the group's order.
+pub(in crate::block_whir) fn materialize_all<'a>(
+    witness: Vec<WitnessTable<'a>>,
+) -> Result<Vec<CommittedTable<'a, F, E>>, Error> {
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        witness
+            .into_par_iter()
+            .map(WitnessTable::materialize)
+            .collect()
+    }
+    #[cfg(not(feature = "parallel"))]
+    witness.into_iter().map(WitnessTable::materialize).collect()
+}
+
 pub(in crate::block_whir) fn commit_many<'a>(
     groups: impl Iterator<Item = Result<(usize, CommitAssignment<'a>), Error>>,
     config: &ChainConfig,
@@ -1713,11 +1740,11 @@ pub(in crate::block_whir) fn commit_many<'a>(
     let groups = groups
         .map_while(|group| {
             let group = group.and_then(|(index, group)| {
-                let tables = group
-                    .witness
-                    .into_iter()
-                    .map(WitnessTable::materialize)
-                    .collect::<Result<_, _>>()?;
+                // A group comes with its tables made (the coordinator's global
+                // groups, [`materialize_all`] beside its finish commits) or as
+                // witness tables, made here.
+                let mut tables = group.tables;
+                tables.extend(materialize_all(group.witness)?);
                 Ok((index, tables))
             });
             match group {
@@ -3107,6 +3134,44 @@ mod tests {
             early.note(global(name));
         }
         assert_eq!(early.state.lock().unwrap().counts.sha256, 2);
+    }
+
+    /// DECODE after the other ranges' counts are added: its multiplicity
+    /// column is the range's own count plus every added one, and every other
+    /// column as the range's finish built it, row by row (the rows are
+    /// written on the pool's threads).
+    ///
+    /// Mutation: the rows' counts taken one row off.
+    #[cfg(feature = "test-security")]
+    #[test]
+    fn added_decode_counts_keep_every_row_in_place() {
+        use crate::tables::decode::cols::{MU, NUM_COLUMNS};
+        let f = fixture();
+        let cuts = [1, 2];
+        let (_, counts, _) = f.receipts(&cuts);
+        assert!(counts.iter().any(|c| !c.decode.is_empty()), "counts to add");
+        let job = Job::new(&cuts, cuts.len(), None);
+        let airs = f.airs(std::slice::from_ref(&job));
+        let mut built = f.build(&job, &airs[0]);
+        let rows = |built: &mut Built<'_>| {
+            built
+                .groups
+                .iter_mut()
+                .flat_map(|group| group.witness.iter_mut())
+                .find(|table| table.name() == "DECODE")
+                .expect("the terminal range builds DECODE")
+                .rows_for_test()
+        };
+        let (before, width) = rows(&mut built);
+        assert_eq!(width, NUM_COLUMNS);
+        let mut expected = before;
+        for &(row, count) in counts.iter().flat_map(|c| &c.decode) {
+            expected[row * width + MU] += count;
+        }
+        for counts in &counts {
+            built.add_counts(counts, None).unwrap();
+        }
+        assert_eq!(rows(&mut built).0, expected);
     }
 
     #[test]
