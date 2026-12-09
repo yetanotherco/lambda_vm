@@ -136,10 +136,6 @@ impl Relay {
                 .local_addr()
                 .map_err(|e| format!("cannot start the RPC relay: {e}"))?
         );
-        let agent = ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout_connect(RELAY_CONNECT_TIMEOUT)
-            .build();
         let stop = Arc::new(AtomicBool::new(false));
         let live = Arc::new(AtomicUsize::new(0));
         let accepting = Live::new(&live);
@@ -157,12 +153,12 @@ impl Relay {
                         continue;
                     }
                     let serving = Live::new(&count);
-                    let (agent, upstream) = (agent.clone(), upstream.clone());
+                    let upstream = upstream.clone();
                     let _ = thread::Builder::new()
                         .name("rpc-relay".into())
                         .spawn(move || {
                             let _serving = serving;
-                            let _ = serve(stream, &agent, &upstream, deadline);
+                            let _ = serve(stream, &upstream, deadline);
                         });
                 }
                 drop(accepting);
@@ -250,12 +246,7 @@ fn body_length(head: &str) -> Result<u64, u16> {
     }
 }
 
-fn serve(
-    stream: TcpStream,
-    agent: &ureq::Agent,
-    upstream: &str,
-    deadline: Instant,
-) -> io::Result<()> {
+fn serve(stream: TcpStream, upstream: &str, deadline: Instant) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     let mut local = Local { stream, deadline };
     let mut bytes = Vec::new();
@@ -288,7 +279,17 @@ fn serve(
     }
 
     let remaining = local.remaining()?;
-    // ureq's request timeout also bounds reading the reply's body.
+    // A fresh connection for each request, never a pooled one: ureq sets a
+    // new socket's timeouts from the request's deadline before it writes,
+    // but clears them on a pooled one and writes before setting them again.
+    // The connect and the whole request, reply body included, end by the
+    // stage deadline.
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .max_idle_connections(0)
+        .max_idle_connections_per_host(0)
+        .timeout_connect(remaining.min(RELAY_CONNECT_TIMEOUT))
+        .build();
     let response = agent
         .post(upstream)
         .timeout(remaining)
@@ -478,6 +479,41 @@ mod tests {
         );
         // Both clients were still connected, neither had read anything.
         drop((stalled_read, stalled_write));
+    }
+
+    /// Astra R4-M2: an upstream that stops reading a large request holds no
+    /// relay thread past the deadline.
+    #[test]
+    fn an_upstream_that_stops_reading_holds_no_thread_past_the_deadline() {
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}/", upstream.local_addr().unwrap());
+        let holder = thread::spawn(move || {
+            // Accepted, never read, held until the test ends.
+            let (connection, _) = upstream.accept().unwrap();
+            thread::sleep(Duration::from_secs(3));
+            drop(connection);
+        });
+        let start = Instant::now();
+        let relay = Relay::start(&url, start + Duration::from_millis(500)).unwrap();
+        let address = relay.url.trim_start_matches("http://").to_owned();
+        let body = vec![b' '; 12 << 20];
+        let client = thread::spawn(move || {
+            let mut local = TcpStream::connect(address).unwrap();
+            let head = format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n", body.len());
+            let _ = local.write_all(head.as_bytes());
+            let _ = local.write_all(&body);
+            thread::sleep(Duration::from_secs(3));
+        });
+        while relay.live.load(Ordering::SeqCst) > 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "{} relay threads alive after the deadline",
+                relay.live.load(Ordering::SeqCst)
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        client.join().unwrap();
+        holder.join().unwrap();
     }
 
     #[test]
