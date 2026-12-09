@@ -760,10 +760,18 @@ pub fn find_program(program: &Path, search: Option<&std::ffi::OsStr>) -> Result<
         .ok_or_else(|| format!("{} is not an executable on PATH", program.display()))
 }
 
+/// A file this process may execute, by its effective user and groups, as
+/// the shell's search decides.
 #[cfg(unix)]
 fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `name` is a NUL-terminated path that lives across the call.
+    path.is_file()
+        && unsafe { libc::faccessat(libc::AT_FDCWD, name.as_ptr(), libc::X_OK, libc::AT_EACCESS) }
+            == 0
 }
 
 #[cfg(not(unix))]
