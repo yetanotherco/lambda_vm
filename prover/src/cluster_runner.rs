@@ -1747,6 +1747,8 @@ mod tests {
                         "range-counts-received-W0",
                         "range-readers-done",
                         "range-counts-added",
+                        "global-tables-made",
+                        "global-groups-received",
                         "own-commits-joined",
                     ],
                 );
