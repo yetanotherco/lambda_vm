@@ -2114,6 +2114,18 @@ mod tests {
                 "200",
                 NOT_FOUND,
             ),
+            // Astra R5: an error that is no JSON-RPC error object (no
+            // numeric code) is no answer, even inside an envelope.
+            (
+                Some(serving(
+                    Duration::ZERO,
+                    200,
+                    r#"{"jsonrpc":"2.0","id":1,"error":"upstream unavailable"}"#,
+                )),
+                Some(not_found()),
+                "200",
+                NOT_FOUND,
+            ),
             // Astra R5: a gateway's own error object is no JSON-RPC answer.
             (
                 Some(serving(
