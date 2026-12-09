@@ -204,22 +204,41 @@ impl BlockArtifacts {
 
 /// Earlier run directories kept when a client starts: the newest one.
 pub const RETAINED_RUNS: usize = 1;
+/// A run of this client holds this file locked for its whole life. Its
+/// presence is also the mark of a run this client made: startup pruning
+/// leaves every other directory alone (runs of earlier builds, which have no
+/// lock, and anything else under the work directory).
 const RUN_LOCK: &str = ".lock";
 
-/// Marks `run_dir` as in use for as long as the returned file lives, so a
-/// client starting in the same work directory never prunes it.
-pub fn lock_run(run_dir: &Path) -> Result<fs::File, String> {
-    let path = run_dir.join(RUN_LOCK);
+/// Creates a run directory under `work_dir` and returns it with its lock
+/// held. The directory is made and locked under a hidden name, then renamed
+/// to `run-*`: a pruning client never sees it unlocked.
+pub fn create_run(work_dir: &Path) -> Result<(PathBuf, fs::File), String> {
+    let hidden = tempfile::Builder::new()
+        .prefix(".new-run-")
+        .tempdir_in(work_dir)
+        .map_err(|e| format!("cannot create run directory: {e}"))?
+        .keep();
+    let path = hidden.join(RUN_LOCK);
     let lock =
         fs::File::create(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
     lock.try_lock()
         .map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
-    Ok(lock)
+    let name = hidden
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(".new-"))
+        .ok_or("the run directory has no name")?;
+    let run = work_dir.join(name);
+    fs::rename(&hidden, &run).map_err(|e| format!("cannot publish {}: {e}", run.display()))?;
+    Ok((run, lock))
 }
 
-/// Removes the earlier `run-*` directories under `work_dir` but the newest
-/// `keep`, so restarts keep the disk bounded. A run another client still
-/// holds (its lock is taken) is never removed.
+/// Removes this client's earlier `run-*` directories under `work_dir` but
+/// the newest `keep`, so restarts keep the disk bounded. Only a directory
+/// holding the run lock is a candidate, and it is removed while this client
+/// holds that lock: a run in use, a run of an earlier build and any other
+/// directory are never removed.
 pub fn prune_runs(work_dir: &Path, keep: usize) {
     let Ok(entries) = fs::read_dir(work_dir) else {
         return;
@@ -229,6 +248,7 @@ pub fn prune_runs(work_dir: &Path, keep: usize) {
         .filter(|entry| {
             entry.file_name().to_string_lossy().starts_with("run-")
                 && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && entry.path().join(RUN_LOCK).is_file()
         })
         .map(|entry| {
             let modified = entry.metadata().and_then(|meta| meta.modified());
@@ -237,12 +257,9 @@ pub fn prune_runs(work_dir: &Path, keep: usize) {
         .collect();
     runs.sort_by(|a, b| b.cmp(a));
     for (_, run) in runs.into_iter().skip(keep) {
-        let lock = run.join(RUN_LOCK);
-        let free = match fs::File::open(&lock) {
-            Ok(file) => file.try_lock().is_ok(),
-            Err(error) => error.kind() == io::ErrorKind::NotFound,
-        };
-        if !free {
+        // Held until the directory is gone.
+        let lock = fs::File::open(run.join(RUN_LOCK));
+        if !lock.as_ref().is_ok_and(|lock| lock.try_lock().is_ok()) {
             eprintln!("Keeping the earlier run {}: it is in use", run.display());
             continue;
         }
@@ -250,6 +267,7 @@ pub fn prune_runs(work_dir: &Path, keep: usize) {
             Ok(()) => eprintln!("Removed the earlier run {}", run.display()),
             Err(error) => eprintln!("Cannot remove the earlier run {}: {error}", run.display()),
         }
+        drop(lock);
     }
 }
 
@@ -1724,35 +1742,72 @@ sleep 5"#,
         );
     }
 
-    /// Invariant 5 across restarts: a start keeps the newest earlier run and
-    /// any run still in use, and removes the rest.
+    /// Invariant 5 across restarts: a start removes only this client's
+    /// earlier runs that no process holds, but the newest. A run in use, a run
+    /// without the lock (an earlier build's) and any other directory stay.
     #[test]
-    fn a_start_prunes_earlier_runs_but_the_newest_and_live_ones() {
+    fn a_start_prunes_only_free_runs_of_this_client() {
         let work = tempfile::tempdir().unwrap();
-        let run = |name: &str| {
+        let ours = |name: &str| {
             let dir = work.path().join(name);
             fs::create_dir_all(dir.join("block-1")).unwrap();
+            fs::write(dir.join(RUN_LOCK), "").unwrap();
             dir
         };
-        let live = run("run-live");
-        let _held = lock_run(&live).unwrap();
-        let old = run("run-old");
-        let older = run("run-older");
-        let newest = run("run-newest");
-        fs::write(older.join(RUN_LOCK), "").unwrap();
+        let (live, _held) = create_run(work.path()).unwrap();
+        let old = ours("run-old");
+        let older = ours("run-older");
+        let newest = ours("run-newest");
+        let legacy = work.path().join("run-legacy");
+        fs::create_dir_all(legacy.join("block-1")).unwrap();
         let other = work.path().join("not-a-run");
         fs::create_dir_all(&other).unwrap();
         // Ages in seconds before now, set last: creating entries touches them.
-        for (dir, age) in [(&live, 40), (&old, 30), (&older, 20), (&newest, 10)] {
+        for (dir, age) in [
+            (&legacy, 50),
+            (&live, 40),
+            (&old, 30),
+            (&older, 20),
+            (&newest, 10),
+        ] {
             let when = SystemTime::now() - Duration::from_secs(age);
             fs::File::open(dir).unwrap().set_modified(when).unwrap();
         }
         prune_runs(work.path(), 1);
         assert!(newest.exists());
-        assert!(live.exists());
+        assert!(live.join(RUN_LOCK).exists());
+        assert!(legacy.join("block-1").exists());
+        assert!(other.exists());
         assert!(!old.exists());
         assert!(!older.exists());
-        assert!(other.exists());
+        // Nothing but the published runs is left behind.
+        let mut names: Vec<_> = fs::read_dir(work.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), 4, "{names:?}");
+        assert!(names.iter().all(|name| !name.starts_with(".new-")));
+    }
+
+    /// A new run is published only with its lock held.
+    #[test]
+    fn a_new_run_is_locked_when_it_appears() {
+        let work = tempfile::tempdir().unwrap();
+        let (run, held) = create_run(work.path()).unwrap();
+        assert!(
+            run.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("run-")
+        );
+        let lock = fs::File::open(run.join(RUN_LOCK)).unwrap();
+        assert!(lock.try_lock().is_err());
+        prune_runs(work.path(), 0);
+        assert!(run.exists());
+        drop(held);
+        prune_runs(work.path(), 0);
+        assert!(!run.exists());
     }
 
     /// Invariant 5: a log keeps at most two caps on disk.
