@@ -9,85 +9,82 @@ use serde_json::{Value, json};
 
 use crate::parse::{BlockHash, block_hash};
 
+/// An agent kept across calls, each of which, connect and host-name lookup
+/// included, ends within [`RPC_TIMEOUT`].
 pub fn agent() -> ureq::Agent {
-    agent_within(RPC_TIMEOUT)
+    kept_agent(RPC_TIMEOUT)
 }
 
-/// The agent for a primary that has a fallback: each call, connect
-/// included, ends within [`PRIMARY_CALL_TIMEOUT`].
+/// The agent for a primary that has a fallback: each call, connect and
+/// host-name lookup included, ends within [`PRIMARY_CALL_TIMEOUT`].
 pub fn primary_agent() -> ureq::Agent {
-    agent_within(PRIMARY_CALL_TIMEOUT)
+    kept_agent(PRIMARY_CALL_TIMEOUT)
 }
 
-/// The agent for a fallback: as [`agent`], with its host name resolved
-/// through [`BoundedDns`]. It is kept across calls, each with
-/// [`RPC_TIMEOUT`], longer than [`DNS_WAIT`].
-pub fn fallback_agent() -> ureq::Agent {
-    builder(Some(BoundedDns { by: None }))
-        .timeout_connect(RPC_TIMEOUT)
-        .timeout(RPC_TIMEOUT)
-        .build()
-}
-
-/// An agent whose every request, connect included, ends within `limit`.
-/// ureq's connect timeout (30 s by default) otherwise outranks the request's.
-fn agent_within(limit: Duration) -> ureq::Agent {
-    agent_within_resolving(limit, false)
-}
-
-/// [`agent_within`], resolving through [`BoundedDns`] when `bounded`, its
-/// wait capped at `limit` too.
-fn agent_within_resolving(limit: Duration, bounded: bool) -> ureq::Agent {
-    builder(bounded.then(|| BoundedDns::within(limit)))
+fn kept_agent(limit: Duration) -> ureq::Agent {
+    builder(BoundedDns::Each(limit))
         .timeout_connect(limit)
         .timeout(limit)
         .build()
 }
 
-/// No redirects; a fallback's host name resolved through `dns`.
-fn builder(dns: Option<BoundedDns>) -> ureq::AgentBuilder {
-    let builder = ureq::AgentBuilder::new().redirects(0);
-    match dns {
-        Some(dns) => builder.resolver(dns),
-        None => builder,
-    }
+/// An agent used at once, whose every request, connect and host-name lookup
+/// included, ends within `limit`. ureq's connect timeout (30 s by default)
+/// otherwise outranks the request's.
+fn agent_within(limit: Duration) -> ureq::Agent {
+    builder(BoundedDns::By(Instant::now() + limit))
+        .timeout_connect(limit)
+        .timeout(limit)
+        .build()
 }
 
-/// How long a fallback's host-name lookup may hold a call. ureq puts no
+/// No redirects; host names resolved through `dns`.
+fn builder(dns: BoundedDns) -> ureq::AgentBuilder {
+    ureq::AgentBuilder::new().redirects(0).resolver(dns)
+}
+
+/// How long a host-name lookup may hold a call at most. ureq puts no
 /// deadline on DNS: a hung resolver would hold head polling, a relay worker
 /// or the publisher past every budget.
 const DNS_WAIT: Duration = Duration::from_secs(2);
 /// How long a resolved address is used before it is looked up again. While
 /// a new lookup fails or is slow, the last addresses are still used.
 const DNS_FRESH: Duration = Duration::from_secs(60);
-/// Host names kept; the client resolves one fallback host.
+/// Host names kept; the client resolves two, the primary's and the
+/// fallback's.
 const DNS_ENTRIES: usize = 8;
 
-/// The resolver for a fallback's agents: the cache in [`DNS`], its wait
-/// also ending `by` the caller's deadline. An agent kept across calls has
-/// none, and is used only with more than [`DNS_WAIT`] left.
-struct BoundedDns {
-    by: Option<Instant>,
-}
-
-impl BoundedDns {
-    /// For an agent used at once, for at most `limit`.
-    fn within(limit: Duration) -> Self {
-        Self {
-            by: Some(Instant::now() + limit),
-        }
-    }
+/// The resolver for every RPC agent: the cache in [`DNS`], its wait also
+/// ending by the caller's deadline.
+enum BoundedDns {
+    /// An agent used at once: every lookup ends by this.
+    By(Instant),
+    /// An agent kept across calls: a lookup ends this long after it starts.
+    Each(Duration),
 }
 
 impl ureq::Resolver for BoundedDns {
     fn resolve(&self, netloc: &str) -> io::Result<Vec<SocketAddr>> {
-        DNS.resolve(netloc, self.by)
+        #[cfg(test)]
+        tests::RESOLVED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(netloc.to_owned());
+        let by = match *self {
+            Self::By(by) => by,
+            Self::Each(limit) => Instant::now() + limit,
+        };
+        DNS.resolve(netloc, Some(by))
     }
 }
 
 static DNS: DnsCache = DnsCache::new(system_lookup, DNS_WAIT);
 
 fn system_lookup(netloc: &str) -> io::Result<Vec<SocketAddr>> {
+    #[cfg(test)]
+    if netloc.starts_with(tests::HUNG) {
+        thread::sleep(Duration::from_secs(5));
+    }
     netloc.to_socket_addrs().map(Iterator::collect)
 }
 
@@ -188,7 +185,7 @@ impl DnsCache {
             if !pending || remaining.is_zero() {
                 // The last addresses found, even if stale, beat none.
                 return found.ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::TimedOut, "fallback host name not resolved")
+                    io::Error::new(io::ErrorKind::TimedOut, "host name not resolved")
                 });
             }
             entries = self
@@ -301,7 +298,7 @@ fn ask_fallback(
     let header = |number| {
         let left = until.saturating_duration_since(Instant::now());
         (!left.is_zero())
-            .then(|| clean_header(&agent_within_resolving(left, true), fallback, number))
+            .then(|| clean_header(&agent_within(left), fallback, number))
             .flatten()
     };
     let decided = if until <= Instant::now() {
@@ -370,11 +367,7 @@ const CHAIN_CHECK_WAIT: Duration = Duration::from_secs(15);
 /// [`CHAIN_CHECK_WAIT`]; a source that does not answer by then is logged
 /// and not refused.
 pub fn check_fallback_chain(primary: &str, fallback: &str) -> Result<(), String> {
-    check_chains(
-        (agent(), primary),
-        (fallback_agent(), fallback),
-        CHAIN_CHECK_WAIT,
-    )
+    check_chains((agent(), primary), (agent(), fallback), CHAIN_CHECK_WAIT)
 }
 
 fn check_chains(
@@ -387,8 +380,8 @@ fn check_chains(
     let (sender, results) = std::sync::mpsc::channel();
     for (index, (agent, url)) in [primary, fallback].into_iter().enumerate() {
         let (sender, url) = (sender.clone(), url.to_owned());
-        // Detached: a probe held by the system resolver (the primary's has
-        // no bound on DNS) must not hold the start.
+        // Detached: a probe stuck past its agent's bounds (a pooled write,
+        // a TLS handshake) must not hold the start.
         let _ = thread::Builder::new()
             .name("rpc-chain".into())
             .spawn(move || {
@@ -676,39 +669,33 @@ impl Drop for Relay {
 /// An agent with the relay's settings and a connect capped at `limit` and at
 /// [`RELAY_CONNECT_TIMEOUT`], resolving through `dns`. Every agent has a
 /// pool of its own, so a new one's first request opens a new connection.
-fn relay_agent(limit: Duration, dns: Option<BoundedDns>) -> ureq::Agent {
+fn relay_agent(limit: Duration, dns: BoundedDns) -> ureq::Agent {
     builder(dns)
         .timeout_connect(limit.min(RELAY_CONNECT_TIMEOUT))
         .build()
 }
 
 /// One upstream of a relay, with its pooled agent and that agent's connect
-/// timeout; a fallback resolves through [`BoundedDns`].
+/// timeout.
 struct Upstream {
     url: String,
     agent: ureq::Agent,
     connect: Duration,
-    bounded_dns: bool,
 }
 
 impl Upstream {
     fn new(url: &str, connect: Duration) -> Self {
-        Self::resolving(url, connect, false)
+        Self {
+            url: url.to_owned(),
+            // Used only with at least `connect` left (see `send`); a host
+            // lookup waits at most as long.
+            agent: relay_agent(connect, BoundedDns::Each(connect)),
+            connect,
+        }
     }
 
     fn fallback(url: &str) -> Self {
-        Self::resolving(url, RELAY_CONNECT_TIMEOUT, true)
-    }
-
-    fn resolving(url: &str, connect: Duration, bounded_dns: bool) -> Self {
-        Self {
-            url: url.to_owned(),
-            // Used only with at least `connect` left (see `send`), more
-            // than the DNS wait: no deadline of its own.
-            agent: relay_agent(connect, bounded_dns.then_some(BoundedDns { by: None })),
-            connect,
-            bounded_dns,
-        }
+        Self::new(url, RELAY_CONNECT_TIMEOUT)
     }
 }
 
@@ -949,14 +936,9 @@ fn send(
             .set("Content-Type", "application/json")
     };
     // ureq's connect timeout outranks the request's: near the deadline, a
-    // one-off agent caps the connect, and a fallback's DNS wait, at what is
-    // left.
-    let one_off = |remaining: Duration| {
-        relay_agent(
-            remaining,
-            upstream.bounded_dns.then(|| BoundedDns::within(remaining)),
-        )
-    };
+    // one-off agent caps the connect, and its DNS wait, at what is left.
+    let one_off =
+        |remaining: Duration| relay_agent(remaining, BoundedDns::By(Instant::now() + remaining));
     let first = if remaining < upstream.connect {
         request(&one_off(remaining), remaining)
     } else {
@@ -2657,6 +2639,79 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
+    }
+
+    /// Host names whose lookup hangs: the system lookup sleeps 5 s on them.
+    pub(super) const HUNG: &str = "hung-resolver-";
+    /// Every host name an agent resolved through [`BoundedDns`].
+    pub(super) static RESOLVED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// How often `name`'s netloc went through [`BoundedDns`].
+    fn resolved(name: &str) -> usize {
+        let netloc = format!("{HUNG}{name}.invalid:1");
+        RESOLVED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|resolved| **resolved == netloc)
+            .count()
+    }
+
+    /// Astra R3 M1, Fable R3 L8: the primary's agents resolve through the
+    /// bounded cache too. A hung resolver holds a canonical lookup, a polled
+    /// call and the relay's fresh second try only for their bounds.
+    #[test]
+    fn a_hung_resolver_holds_no_primary_call_past_its_bound() {
+        let hung = |name: &str| format!("http://{HUNG}{name}.invalid:1/");
+        for (name, fallback) in [("canonical", None), ("canonical-f", Some(refused()))] {
+            let start = Instant::now();
+            let found = canonical_hash(
+                &hung(name),
+                fallback.as_deref(),
+                7,
+                start + Duration::from_millis(800),
+            );
+            assert_eq!(found, None, "{name}");
+            assert!(
+                start.elapsed() < Duration::from_millis(1300),
+                "{name}: {:?}",
+                start.elapsed()
+            );
+            assert!(resolved(name) >= 1, "{name}");
+        }
+        for (name, agent, bound) in [
+            ("polled", agent(), DNS_WAIT),
+            ("polled-primary", primary_agent(), PRIMARY_CALL_TIMEOUT),
+        ] {
+            let start = Instant::now();
+            assert_eq!(
+                rpc_result(&agent, &hung(name), "eth_blockNumber", json!([])),
+                None
+            );
+            assert!(
+                start.elapsed() < bound + Duration::from_millis(300),
+                "{name}: {:?}",
+                start.elapsed()
+            );
+            assert_eq!(resolved(name), 1, "{name}");
+        }
+        // The first try waits 500 ms, the fallback refuses at once, the
+        // second try waits 2 s.
+        let relay = Relay::start(
+            &hung("relay"),
+            Some(&refused()),
+            Instant::now() + Duration::from_secs(30),
+        )
+        .unwrap();
+        let start = Instant::now();
+        let reply = call(&relay, CHAIN_ID);
+        assert!(reply.starts_with("HTTP/1.1 502"), "{reply}");
+        assert!(
+            start.elapsed() < Duration::from_millis(3500),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(resolved("relay"), 2);
     }
 
     /// Astra R2 M2: the start waits for the chain ids at most its wait,
