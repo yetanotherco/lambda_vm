@@ -346,7 +346,17 @@ fn post(
     body: &Value,
     log: &mut dyn Write,
 ) -> Result<PostOutcome, String> {
-    let outcome = sink.post(stage.path(), body)?;
+    post_checked(sink, stage, body, log, &mut || Ok(()))
+}
+
+fn post_checked(
+    sink: &mut dyn Sink,
+    stage: Stage,
+    body: &Value,
+    log: &mut dyn Write,
+    before_send: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<PostOutcome, String> {
+    let outcome = sink.post_checked(stage.path(), body, before_send)?;
     let _ = writeln!(log, "ETHPROOFS {:?}: {:?}", stage, outcome);
     Ok(outcome)
 }
@@ -716,15 +726,26 @@ fn finish(
     let proved_body_path = at(format!("proved_{n}.json"));
     std::fs::write(&proved_body_path, proved_body.to_string())
         .map_err(|e| format!("cannot write {}: {e}", proved_body_path.display()))?;
-    if let Witness::Rpc { url, .. } = &job.witness {
-        let canonical = rpc::canonical_hash(url, n)
-            .ok_or_else(|| format!("cannot re-check canonical hash for block {n}"))?;
-        if canonical != expected_hash {
-            let _ = writeln!(log, "ETHPROOFS SKIP REORG block {n}");
-            return Ok(None);
+    // The block must still be canonical before every send, retries included.
+    let mut replaced = false;
+    let outcome = post_checked(sink, Stage::Proved, &proved_body, log, &mut || {
+        let Witness::Rpc { url, .. } = &job.witness else {
+            return Ok(());
+        };
+        match rpc::canonical_hash(url, n) {
+            Some(canonical) if canonical == expected_hash => Ok(()),
+            Some(canonical) => {
+                replaced = true;
+                Err(format!("block {n} is now {}", parse::hex(&canonical)))
+            }
+            None => Err(format!("cannot re-check canonical hash for block {n}")),
         }
+    });
+    if replaced {
+        let _ = writeln!(log, "ETHPROOFS SKIP REORG block {n}");
+        return Ok(None);
     }
-    let outcome = post(sink, Stage::Proved, &proved_body, log)?;
+    let outcome = outcome?;
     if outcome != PostOutcome::AlreadyProved {
         timeline.mark(Event::ProvedPosted);
     }

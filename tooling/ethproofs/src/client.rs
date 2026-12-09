@@ -32,6 +32,18 @@ pub enum PostOutcome {
 /// A destination for the stage bodies.
 pub trait Sink {
     fn post(&mut self, path: &str, body: &Value) -> Result<PostOutcome, String>;
+
+    /// Posts like [`Sink::post`], calling `before_send` before every attempt,
+    /// retries included. An error from it stops the post, unsent.
+    fn post_checked(
+        &mut self,
+        path: &str,
+        body: &Value,
+        before_send: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<PostOutcome, String> {
+        before_send()?;
+        self.post(path, body)
+    }
 }
 
 /// Prints each body instead of sending it. The `proof` field is replaced by
@@ -159,6 +171,15 @@ fn retry_after(value: &str) -> Option<Duration> {
 
 impl Sink for Http {
     fn post(&mut self, path: &str, body: &Value) -> Result<PostOutcome, String> {
+        self.post_checked(path, body, &mut || Ok(()))
+    }
+
+    fn post_checked(
+        &mut self,
+        path: &str,
+        body: &Value,
+        before_send: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<PostOutcome, String> {
         let url = format!("{}{path}", self.base_url);
         let text = body.to_string();
         let deadline = Instant::now() + REQUEST_BUDGET;
@@ -169,6 +190,7 @@ impl Sink for Http {
             if remaining.is_zero() {
                 return Err(format!("POST {path}: retry deadline reached ({last})"));
             }
+            before_send()?;
             // ureq's connect timeout takes priority over its request timeout.
             let short_attempt;
             let agent = if remaining < CONNECT_TIMEOUT {

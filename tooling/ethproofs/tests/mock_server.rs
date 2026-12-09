@@ -854,6 +854,39 @@ fn a_reorg_blocks_publication_after_proving() {
     );
 }
 
+/// Invariant 4: a proved post retried after a rate limit is re-checked
+/// against the chain, and a block replaced meanwhile is not published.
+#[test]
+fn a_retried_proved_post_rechecks_the_canonical_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = job(dir.path());
+    let mut tools = fake_tools(dir.path(), BLOCK, "mainnet", 0);
+    tools.replay = Some(script(
+        dir.path(),
+        "replay",
+        &format!("printf '{{}}' > \"$7/cache_mainnet_{BLOCK}.json\""),
+    ));
+    // The selected head, the first send's check, then the retry's check.
+    let rpc = Mock::start(vec![(200, HEADER), (200, HEADER), (200, REORG_HEADER)]);
+    job.witness = Witness::Rpc {
+        url: rpc.url.clone(),
+        network: "mainnet".into(),
+    };
+    let mock = Mock::start(vec![(200, "{}"), (200, "{}"), (429, "")]);
+    let mut log = Vec::new();
+    let result = run_block(&job, &tools, &mut http(&mock.url), &mut log).unwrap();
+    assert!(result.is_none());
+    let paths: Vec<_> = mock.requests().into_iter().map(|r| r.path).collect();
+    assert_eq!(paths.last().unwrap(), "/api/v0/proofs/proved");
+    assert_eq!(paths.len(), 3);
+    assert_eq!(rpc.requests().len(), 3);
+    assert!(
+        String::from_utf8(log)
+            .unwrap()
+            .contains(&format!("ETHPROOFS SKIP REORG block {BLOCK}"))
+    );
+}
+
 #[test]
 fn a_proof_for_another_hash_is_not_published() {
     let dir = tempfile::tempdir().unwrap();
