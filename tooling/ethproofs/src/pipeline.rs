@@ -47,8 +47,13 @@ pub enum Witness {
     /// An `ethrex-replay` cache JSON already on disk.
     Cache(PathBuf),
     /// Fetched by `ethrex-replay block <n> --no-zkvm --rpc-url <url>`; the node must
-    /// serve `debug_executionWitness` (reth, ethrex) or `eth_getProof`.
-    Rpc { url: String, network: String },
+    /// serve `debug_executionWitness` (reth, ethrex) or `eth_getProof`. A call
+    /// the node at `url` fails goes to `fallback`, when there is one.
+    Rpc {
+        url: String,
+        fallback: Option<String>,
+        network: String,
+    },
 }
 
 /// One block to prove.
@@ -77,18 +82,21 @@ enum Event {
     InputReady,
     ProveStart,
     ProveEnd,
+    /// The first proved request starts: every check before it has passed.
+    ProvedSendStart,
     ProvedPosted,
     VerifyEnd,
 }
 
 impl Event {
-    const ALL: [(Self, &'static str); 8] = [
+    const ALL: [(Self, &'static str); 9] = [
         (Self::HeadSeen, "head_seen"),
         (Self::FetchStart, "fetch_start"),
         (Self::FetchEnd, "fetch_end"),
         (Self::InputReady, "input_ready"),
         (Self::ProveStart, "prove_start"),
         (Self::ProveEnd, "prove_end"),
+        (Self::ProvedSendStart, "proved_send_start"),
         (Self::ProvedPosted, "proved_posted"),
         (Self::VerifyEnd, "verify_end"),
     ];
@@ -345,7 +353,7 @@ fn run_side(
         affinity::side(Command::new(program).args(args)),
         log,
         timeout,
-        None,
+        &[],
     )
     .map_err(String::from)
 }
@@ -354,6 +362,7 @@ pub(crate) fn without_secrets(command: &mut Command) -> &mut Command {
     command
         .env_remove("ETHPROOFS_API_KEY")
         .env_remove("ETHPROOFS_RPC_URL")
+        .env_remove("ETHPROOFS_RPC_URL_FALLBACK")
         .env_remove("ETHPROOFS_RPC_WS_URL")
         .env_remove("SLACK_WEBHOOK_URL")
 }
@@ -362,7 +371,7 @@ fn run_command(
     command: &mut Command,
     log: &Path,
     timeout: Duration,
-    redact: Option<&str>,
+    redact: &[&str],
 ) -> Result<Ran, CommandFailure> {
     let program = Path::new(command.get_program()).display().to_string();
     // Files let the child emit output even while the parent waits on its deadline.
@@ -394,10 +403,13 @@ fn run_command(
             .and_then(|()| file.read_to_end(&mut bytes))
             .map_err(|e| format!("cannot read {program} output: {e}"))?;
         let text = String::from_utf8_lossy(&bytes);
-        Ok(match redact {
-            Some(url) => text.replace(url, "[redacted RPC URL]"),
-            None => text.into_owned(),
-        })
+        // Longest first: a URL that starts another would otherwise leave
+        // the longer one's tail, where a key lives.
+        let mut urls: Vec<_> = redact.iter().filter(|url| !url.is_empty()).collect();
+        urls.sort_by_key(|url| std::cmp::Reverse(url.len()));
+        Ok(urls.into_iter().fold(text.into_owned(), |text, url| {
+            text.replace(url, "[redacted RPC URL]")
+        }))
     };
     let stdout = read(&mut stdout)?;
     let stderr = read(&mut stderr)?;
@@ -418,13 +430,30 @@ fn run_command(
     }
 }
 
+/// Posts the proved body after `check`, noting in `timeline` when the first
+/// request is dispatched: after every check, the sink's budget included, so
+/// a post stopped before it sends anything leaves the mark unset. A retry
+/// does not move it.
+fn post_proved(
+    sink: &mut dyn Sink,
+    body: &Value,
+    log: &mut dyn Write,
+    timeline: &mut Timeline,
+    check: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<PostOutcome, String> {
+    let mark = &mut timeline.events[Event::ProvedSendStart as usize];
+    post_checked(sink, Stage::Proved, body, log, check, &mut || {
+        mark.get_or_insert_with(SystemTime::now);
+    })
+}
+
 fn post(
     sink: &mut dyn Sink,
     stage: Stage,
     body: &Value,
     log: &mut dyn Write,
 ) -> Result<PostOutcome, String> {
-    post_checked(sink, stage, body, log, &mut || Ok(()))
+    post_checked(sink, stage, body, log, &mut || Ok(()), &mut || {})
 }
 
 fn post_checked(
@@ -433,8 +462,9 @@ fn post_checked(
     body: &Value,
     log: &mut dyn Write,
     before_send: &mut dyn FnMut() -> Result<(), String>,
+    sending: &mut dyn FnMut(),
 ) -> Result<PostOutcome, String> {
-    let outcome = sink.post_checked(stage.path(), body, before_send)?;
+    let outcome = sink.post_checked(stage.path(), body, before_send, sending)?;
     let _ = writeln!(log, "ETHPROOFS {:?}: {:?}", stage, outcome);
     Ok(outcome)
 }
@@ -452,14 +482,17 @@ pub fn run_block(
 ) -> Result<Option<BlockReport>, String> {
     check_submittable(job, sink)?;
     let mut job = job.clone();
-    if let Witness::Rpc { url, .. } = &job.witness
+    if let Witness::Rpc { url, fallback, .. } = &job.witness
         && job.head_hash.is_none()
     {
         job.head_hash = Some(
-            rpc::canonical_hash(url, job.block_number, Instant::now() + rpc::LOOKUP_BUDGET)
-                .ok_or_else(|| {
-                    format!("cannot read canonical hash for block {}", job.block_number)
-                })?,
+            rpc::canonical_hash(
+                url,
+                fallback.as_deref(),
+                job.block_number,
+                Instant::now() + rpc::LOOKUP_BUDGET,
+            )
+            .ok_or_else(|| format!("cannot read canonical hash for block {}", job.block_number))?,
         );
     }
     let job = &job;
@@ -592,7 +625,7 @@ fn replay_command(replay: &Path, number: &str, relay_url: &str, cache_dir: &Path
 fn fetch_witness(
     command: &mut Command,
     log: &Path,
-    rpc_url: &str,
+    rpc_urls: &[&str],
     block: u64,
     deadline: Instant,
 ) -> Result<u64, String> {
@@ -615,7 +648,7 @@ fn fetch_witness(
     let mut attempt = 1;
     loop {
         let timeout = deadline.saturating_duration_since(Instant::now());
-        let error = match run_command(command, log, timeout, Some(rpc_url)) {
+        let error = match run_command(command, log, timeout, rpc_urls) {
             Ok(_) => return Ok(start.elapsed().as_millis() as u64),
             Err(error) => error,
         };
@@ -649,7 +682,11 @@ fn prepare(job: &BlockJob, tools: &Tools, timeline: &mut Timeline) -> Result<Pre
     // The witness (data fetching: outside the proving time).
     let (cache, fetch_ms) = match &job.witness {
         Witness::Cache(path) => (path.clone(), 0),
-        Witness::Rpc { url, network } => {
+        Witness::Rpc {
+            url,
+            fallback,
+            network,
+        } => {
             let replay = tools
                 .replay
                 .as_ref()
@@ -659,11 +696,15 @@ fn prepare(job: &BlockJob, tools: &Tools, timeline: &mut Timeline) -> Result<Pre
                 .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
             let number = n.to_string();
             let deadline = Instant::now() + WITNESS_TOOL_TIMEOUT;
-            let fetch_ms = rpc::with_relay(url, deadline, |relay_url| {
+            let fallback = fallback.as_deref();
+            let fetch_ms = rpc::with_relay(url, fallback, deadline, |relay_url| {
                 fetch_witness(
                     affinity::side(&mut replay_command(replay, &number, relay_url, &dir)),
                     &at(format!("fetch_{n}.log")),
-                    url,
+                    &[Some(url.as_str()), fallback]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>(),
                     n,
                     deadline,
                 )
@@ -743,12 +784,16 @@ fn check_submittable(job: &BlockJob, sink: &dyn Sink) -> Result<(), String> {
     }
 }
 
-/// The canonical hash at the job's height, when the job reads the chain.
+/// The primary's canonical hash at the job's height, when the job reads the
+/// chain: adopting a replacement block as the head never asks the fallback.
 fn canonical_of(job: &BlockJob) -> Option<BlockHash> {
     match &job.witness {
-        Witness::Rpc { url, .. } => {
-            rpc::canonical_hash(url, job.block_number, Instant::now() + rpc::LOOKUP_BUDGET)
-        }
+        Witness::Rpc { url, .. } => rpc::canonical_hash(
+            url,
+            None,
+            job.block_number,
+            Instant::now() + rpc::LOOKUP_BUDGET,
+        ),
         Witness::Cache(_) => None,
     }
 }
@@ -964,9 +1009,9 @@ fn finish(
     let mut already_proved = false;
     // A lookup never outlives the post's own budget.
     let publish_by = Instant::now() + crate::client::POST_BUDGET;
-    let outcome = post_checked(sink, Stage::Proved, &proved_body, log, &mut || {
-        if let Witness::Rpc { url, .. } = &job.witness {
-            match rpc::canonical_hash(url, n, publish_by) {
+    let outcome = post_proved(sink, &proved_body, log, &mut timeline, &mut || {
+        if let Witness::Rpc { url, fallback, .. } = &job.witness {
+            match rpc::canonical_hash(url, fallback.as_deref(), n, publish_by) {
                 Some(canonical) if canonical == expected_hash => {}
                 Some(canonical) => {
                     replaced = Some(canonical);
@@ -1144,7 +1189,7 @@ fn prove_once(job: &BlockJob, tools: &Tools, input: &Path) -> Result<Proof, Stri
             as [&std::ffi::OsStr; 9])),
         &job.work_dir.join(format!("prove_{n}.log")),
         job.prove_timeout,
-        None,
+        &[],
     )?;
     let proving_time_ms = parse::proving_time_ms(&ran.stdout)
         .ok_or("`cli prove --time` printed no proving time; see the prove log")?;
@@ -1624,7 +1669,7 @@ sleep 5"#,
         fetch_witness(
             Command::new(&replay).arg(&count),
             &dir.path().join("fetch.log"),
-            "http://127.0.0.1:1",
+            &["http://127.0.0.1:1"],
             7,
             Instant::now() + Duration::from_secs(60),
         )
@@ -1925,6 +1970,118 @@ sleep 5"#,
         worker.join().unwrap();
     }
 
+    /// The block's timeline gets the proved send's start once a request is
+    /// dispatched: before its response, at the first attempt only, and not
+    /// at all when a check refuses the send or the sink sends nothing.
+    #[test]
+    fn the_send_start_is_marked_at_dispatch_and_only_when_sent() {
+        struct Slow {
+            sent: Vec<SystemTime>,
+            /// Passes its checks, then finds its budget spent.
+            spent: bool,
+        }
+        impl Sink for Slow {
+            fn post(&mut self, _: &str, _: &Value) -> Result<PostOutcome, String> {
+                self.sent.push(SystemTime::now());
+                thread::sleep(Duration::from_millis(200));
+                Ok(PostOutcome::Accepted { proof_id: None })
+            }
+            fn post_checked(
+                &mut self,
+                path: &str,
+                body: &Value,
+                before_send: &mut dyn FnMut() -> Result<(), String>,
+                sending: &mut dyn FnMut(),
+            ) -> Result<PostOutcome, String> {
+                // Two attempts, as a retried send makes.
+                for _ in 0..2 {
+                    before_send()?;
+                    if self.spent {
+                        return Err("retry deadline reached".into());
+                    }
+                    sending();
+                    let _ = self.post(path, body);
+                }
+                Ok(PostOutcome::Accepted { proof_id: None })
+            }
+        }
+        let mark = |timeline: &Timeline| timeline.events[Event::ProvedSendStart as usize];
+        let mut sink = Slow {
+            sent: Vec::new(),
+            spent: false,
+        };
+        let mut timeline = Timeline::new(7, None, SystemTime::now());
+        post_proved(
+            &mut sink,
+            &Value::Null,
+            &mut Vec::new(),
+            &mut timeline,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        let responded = SystemTime::now();
+        let started = mark(&timeline).expect("a request was sent");
+        assert!(started <= sink.sent[0], "marked after the request started");
+        assert!(
+            responded.duration_since(started).unwrap() >= Duration::from_millis(400),
+            "marked at a later attempt or after the response"
+        );
+
+        let mut refused = Timeline::new(7, None, SystemTime::now());
+        let error = post_proved(
+            &mut sink,
+            &Value::Null,
+            &mut Vec::new(),
+            &mut refused,
+            &mut || Err("block 7 is now 0xbb".into()),
+        );
+        assert!(error.is_err());
+        assert_eq!(mark(&refused), None);
+
+        sink.spent = true;
+        let mut unsent = Timeline::new(7, None, SystemTime::now());
+        let error = post_proved(
+            &mut sink,
+            &Value::Null,
+            &mut Vec::new(),
+            &mut unsent,
+            &mut || Ok(()),
+        );
+        assert!(error.is_err());
+        assert_eq!(mark(&unsent), None);
+        assert_eq!(sink.sent.len(), 2);
+    }
+
+    /// Invariant 6: a tool's output names neither RPC URL, also when one
+    /// URL starts the other, whichever order they are given in.
+    #[test]
+    fn overlapping_urls_are_redacted_longest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = script(
+            dir.path(),
+            "echo",
+            "echo 'up https://node.example/KEY0123 and https://node.example.' >&2",
+        );
+        let log = dir.path().join("tool.log");
+        for urls in [
+            ["https://node.example", "https://node.example/KEY0123"],
+            ["https://node.example/KEY0123", "https://node.example"],
+        ] {
+            run_command(
+                &mut Command::new(&tool),
+                &log,
+                Duration::from_secs(10),
+                &urls,
+            )
+            .map_err(|e| e.message)
+            .unwrap();
+            let text = fs::read_to_string(&log).unwrap();
+            assert!(!text.contains("KEY0123"), "{text}");
+            assert!(!text.contains("node.example"), "{text}");
+            assert_eq!(text.matches("[redacted RPC URL]").count(), 2, "{text}");
+        }
+    }
+
     /// Invariant 6: a child process inherits none of the client's secrets.
     /// Every tool runs through `run_command` and the resident prover through
     /// `Session::start`, both of which apply this.
@@ -1936,6 +2093,7 @@ sleep 5"#,
         for name in [
             "ETHPROOFS_API_KEY",
             "ETHPROOFS_RPC_URL",
+            "ETHPROOFS_RPC_URL_FALLBACK",
             "ETHPROOFS_RPC_WS_URL",
             "SLACK_WEBHOOK_URL",
         ] {

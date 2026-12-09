@@ -17,6 +17,9 @@ const WS_PING: &[u8] = b"newHeads";
 /// Mainnet makes a block every 12 s: this long without a new head means the
 /// head source has stopped.
 const HEAD_SILENCE: Duration = Duration::from_secs(90);
+/// After the watchdog put the fallback first, how long it stays first
+/// before the primary gets its turn again.
+const FALLBACK_FIRST_FOR: Duration = Duration::from_secs(600);
 
 pub struct Head {
     pub number: u64,
@@ -110,8 +113,96 @@ const WS_LIMITS: WsLimits = WsLimits {
     ack: Duration::from_secs(10),
 };
 
+/// The polled head sources: the primary, and with a fallback, the fallback
+/// for every call the first fails or does not answer within
+/// [`rpc::PRIMARY_CALL_TIMEOUT`]. The watchdog swaps which one goes first.
+/// When both fail, the primary is asked once more with the time it has
+/// without a fallback.
+struct Sources<'a> {
+    primary: (&'a str, ureq::Agent),
+    fallback: Option<(&'a str, ureq::Agent)>,
+    /// The primary's agent without a fallback, for that last try.
+    patient: ureq::Agent,
+    /// Since when the fallback goes first.
+    fallback_first: Option<Instant>,
+    /// Whether the second source answered the last call: one log line when
+    /// that changes, not one a poll.
+    failed_over: bool,
+}
+
+impl<'a> Sources<'a> {
+    fn new(primary: &'a str, fallback: Option<&'a str>) -> Self {
+        let agent = match fallback {
+            Some(_) => rpc::primary_agent(),
+            None => rpc::agent(),
+        };
+        Self {
+            primary: (primary, agent),
+            fallback: fallback.map(|url| (url, rpc::agent())),
+            patient: rpc::agent(),
+            fallback_first: None,
+            failed_over: false,
+        }
+    }
+
+    /// `call`'s answer from the first source, else from the second.
+    fn call<T>(&mut self, what: &str, call: impl Fn(&ureq::Agent, &str) -> Option<T>) -> Option<T> {
+        let Some(fallback) = &self.fallback else {
+            return call(&self.primary.1, self.primary.0);
+        };
+        if self
+            .fallback_first
+            .is_some_and(|since| since.elapsed() >= FALLBACK_FIRST_FOR)
+        {
+            self.fallback_first = None;
+            eprintln!("ETHPROOFS HEADS SWITCH: the primary goes first again");
+        }
+        let ((first, first_name), (second, second_name)) = if self.fallback_first.is_some() {
+            ((fallback, "fallback"), (&self.primary, "primary"))
+        } else {
+            ((&self.primary, "primary"), (fallback, "fallback"))
+        };
+        if let Some(value) = call(&first.1, first.0) {
+            if std::mem::take(&mut self.failed_over) {
+                eprintln!("ETHPROOFS HEADS: the {first_name} answers again");
+            }
+            return Some(value);
+        }
+        let value = call(&second.1, second.0);
+        if value.is_some() && !self.failed_over {
+            self.failed_over = true;
+            eprintln!(
+                "ETHPROOFS HEADS FAILOVER {what}: the {first_name} failed, the {second_name} answered"
+            );
+        }
+        value.or_else(|| call(&self.patient, self.primary.0))
+    }
+
+    /// The watchdog found no new head: with a fallback, the other source
+    /// goes first.
+    fn switch(&mut self) {
+        if self.fallback.is_none() {
+            return;
+        }
+        self.failed_over = false;
+        self.fallback_first = match self.fallback_first {
+            None => Some(Instant::now()),
+            Some(_) => None,
+        };
+        eprintln!(
+            "ETHPROOFS HEADS SWITCH: the {} goes first",
+            if self.fallback_first.is_some() {
+                "fallback"
+            } else {
+                "primary"
+            }
+        );
+    }
+}
+
 pub fn follow(
     http_url: &str,
+    fallback: Option<&str>,
     ws_url: Option<&str>,
     modulus: u64,
     enqueue: impl FnMut(Head) -> bool,
@@ -130,21 +221,23 @@ pub fn follow(
     }
 
     eprintln!("Polling the block number over HTTP (modulus {modulus})");
-    let agent = rpc::agent();
+    let mut sources = Sources::new(http_url, fallback);
     let mut last_header = None;
     let mut last_height = None;
     loop {
         let start = Instant::now();
-        let height = rpc_result(&agent, http_url, "eth_blockNumber", json!([]))
-            .and_then(|value| quantity(&value));
+        let height = sources.call("eth_blockNumber", |agent, url| {
+            rpc_result(agent, url, "eth_blockNumber", json!([])).and_then(|value| quantity(&value))
+        });
         last_height = height.or(last_height);
         match height {
             // While a selected height is the tip, its header is read again on
             // every poll, so a block replaced at that height is admitted
             // (`Heads::offer` admits a new hash at the same height).
             Some(height) if last_header != Some(height) || height.is_multiple_of(modulus) => {
-                let head =
-                    rpc::header(&agent, http_url, height).and_then(|value| Head::read(&value));
+                let head = sources.call("eth_getBlockByNumber", |agent, url| {
+                    rpc::header(agent, url, height).and_then(|value| Head::read(&value))
+                });
                 if let Some(head) = head {
                     last_header = Some(height);
                     if !heads.offer(head) {
@@ -165,6 +258,7 @@ pub fn follow(
             );
             // The next poll reads the tip's header again.
             last_header = None;
+            sources.switch();
         }
         thread::sleep(POLL_INTERVAL.saturating_sub(start.elapsed()));
     }
@@ -321,7 +415,7 @@ mod tests {
         let (sent, heads) = mpsc::channel();
         thread::spawn(move || {
             let mut seen = 0;
-            let _ = follow(&url, ws.as_deref(), modulus, |head| {
+            let _ = follow(&url, None, ws.as_deref(), modulus, |head| {
                 seen += 1;
                 let _ = sent.send((head.number, head.hash[0]));
                 seen < wanted
@@ -341,6 +435,114 @@ mod tests {
             _ => header(100, if call < 3 { 0xaa } else { 0xbb }),
         });
         assert_eq!(followed(url, None, 100, 2), [(100, 0xaa), (100, 0xbb)]);
+    }
+
+    /// Polls with a fallback until `wanted` heads are enqueued, or panics
+    /// after 5 s.
+    fn followed_with(url: String, fallback: String, wanted: usize) -> Vec<(u64, u8)> {
+        let (sent, heads) = mpsc::channel();
+        thread::spawn(move || {
+            let mut seen = 0;
+            let _ = follow(&url, Some(&fallback), None, 1, |head| {
+                seen += 1;
+                let _ = sent.send((head.number, head.hash[0]));
+                seen < wanted
+            });
+        });
+        (0..wanted)
+            .map(|_| heads.recv_timeout(Duration::from_secs(5)).expect("no head"))
+            .collect()
+    }
+
+    /// A mock whose calls are counted.
+    fn counted(height: u64, hash: u8) -> (String, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let url = rpc_mock(move |method, _| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            match method {
+                "eth_blockNumber" => json!(format!("0x{height:x}")),
+                _ => header(height, hash),
+            }
+        });
+        (url, calls)
+    }
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A healthy primary gives every head; the fallback is never asked.
+    #[test]
+    fn a_healthy_primary_keeps_the_fallback_idle() {
+        let (primary, _) = counted(100, 0xaa);
+        let (fallback, fallback_calls) = counted(101, 0xbb);
+        assert_eq!(followed_with(primary, fallback, 1), [(100, 0xaa)]);
+        thread::sleep(Duration::from_millis(600));
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// A primary that refuses connections, or answers without a result,
+    /// leaves the heads to the fallback.
+    #[test]
+    fn a_failing_primary_hands_heads_to_the_fallback() {
+        let refused = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let lagging = rpc_mock(|method, _| match method {
+            "eth_blockNumber" => json!("0x64"),
+            _ => Value::Null,
+        });
+        for primary in [refused, lagging] {
+            let (fallback, _) = counted(100, 0xbb);
+            assert_eq!(followed_with(primary, fallback, 1), [(100, 0xbb)]);
+        }
+    }
+
+    /// With the fallback down, a primary slower than its per-call timeout
+    /// still gives heads.
+    #[test]
+    fn a_slow_primary_gives_heads_when_the_fallback_is_down() {
+        let primary = rpc_mock(|method, _| match method {
+            "eth_blockNumber" => {
+                thread::sleep(Duration::from_millis(1200));
+                json!("0x64")
+            }
+            _ => header(100, 0xaa),
+        });
+        let refused = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        assert_eq!(followed_with(primary, refused, 1), [(100, 0xaa)]);
+    }
+
+    /// The watchdog's switch puts the fallback first, then the primary
+    /// again on the next switch.
+    #[test]
+    fn the_watchdog_switch_puts_the_other_source_first() {
+        let (primary, primary_calls) = counted(100, 0xaa);
+        let (fallback, fallback_calls) = counted(100, 0xbb);
+        let mut sources = Sources::new(&primary, Some(&fallback));
+        let number = |sources: &mut Sources| {
+            sources.call("eth_blockNumber", |agent, url| {
+                rpc_result(agent, url, "eth_blockNumber", json!([]))
+            })
+        };
+        assert!(number(&mut sources).is_some());
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+        sources.switch();
+        assert!(number(&mut sources).is_some());
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+        sources.switch();
+        assert!(number(&mut sources).is_some());
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 2);
+        // Without a fallback, the switch changes nothing.
+        let mut alone = Sources::new(&primary, None);
+        alone.switch();
+        assert!(number(&mut alone).is_some());
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 3);
     }
 
     fn head(number: u64, hash: u8) -> Head {

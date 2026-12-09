@@ -5,7 +5,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -43,11 +43,24 @@ impl Mock {
         replies: Vec<(u16, &'static str)>,
         observe: impl Fn(&str) + Send + 'static,
     ) -> Self {
+        Self::start_after_drops(0, replies, observe)
+    }
+
+    /// Closes the first `drops` connections before any response, then
+    /// serves `replies`.
+    fn start_after_drops(
+        drops: usize,
+        replies: Vec<(u16, &'static str)>,
+        observe: impl Fn(&str) + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/api/v0", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let record = Arc::clone(&seen);
         let handle = std::thread::spawn(move || {
+            for _ in 0..drops {
+                drop(listener.accept().unwrap());
+            }
             for (status, reply) in replies {
                 let (stream, _) = listener.accept().unwrap();
                 stream
@@ -345,8 +358,10 @@ fn dry_run_prints_and_sends_nothing() {
 
 const BLOCK: u64 = 25368400;
 const HASH: [u8; 32] = [0x11; 32];
-const HEADER: &str = r#"{"result":{"number":"0x1831750","hash":"0x1111111111111111111111111111111111111111111111111111111111111111"}}"#;
-const REORG_HEADER: &str = r#"{"result":{"number":"0x1831750","hash":"0x2222222222222222222222222222222222222222222222222222222222222222"}}"#;
+const HEADER: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"number":"0x1831750","hash":"0x1111111111111111111111111111111111111111111111111111111111111111"}}"#;
+/// Block N + 1, built on [`HEADER`].
+const CHILD_HEADER: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"number":"0x1831751","hash":"0x3333333333333333333333333333333333333333333333333333333333333333","parentHash":"0x1111111111111111111111111111111111111111111111111111111111111111"}}"#;
+const REORG_HEADER: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"number":"0x1831750","hash":"0x2222222222222222222222222222222222222222222222222222222222222222"}}"#;
 
 fn proof() -> Vec<u8> {
     proof_of_hash(HASH)
@@ -442,6 +457,7 @@ fn from_rpc(
     let rpc = Mock::start(replies);
     job.witness = Witness::Rpc {
         url: rpc.url.clone(),
+        fallback: None,
         network: "mainnet".into(),
     };
     rpc
@@ -554,6 +570,7 @@ fn an_already_proved_block_is_skipped() {
             job.head_hash = Some(HASH);
             job.witness = Witness::Rpc {
                 url: "http://127.0.0.1:1".into(),
+                fallback: None,
                 network: "mainnet".into(),
             };
         } else {
@@ -601,6 +618,7 @@ fn the_follower_overlaps_status_posts_with_work() {
         head_hash: Some(HASH),
         witness: Witness::Rpc {
             url: rpc.url.clone(),
+            fallback: None,
             network: "mainnet".into(),
         },
         ..job
@@ -793,6 +811,7 @@ fn rpc_job(dir: &Path, rpc: &Mock, head: u8) -> BlockJob {
         head_hash: Some([head; 32]),
         witness: Witness::Rpc {
             url: rpc.url.clone(),
+            fallback: None,
             network: "mainnet".into(),
         },
         ..follower_job(dir, BLOCK, false)
@@ -818,6 +837,34 @@ fn the_canonical_replacement_of_a_selected_head_is_proved() {
     follower.shutdown().unwrap();
     assert_eq!(posts.of("/proofs/proved"), [BLOCK]);
     assert_eq!(rpc.requests().len(), 2);
+}
+
+/// Astra R2 H1: adopting a replacement block as the head asks the primary
+/// only. The primary closes two lookups before any response, then names the
+/// selected head; a fallback naming the witness's block is never asked, so
+/// the witness is refused and nothing is posted.
+#[test]
+fn a_replacement_block_is_adopted_on_the_primary_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tools, release) = follower_tools(dir.path());
+    std::fs::write(release, "").unwrap();
+    std::fs::write(dir.path().join("hashes"), "11\n").unwrap();
+    let rpc = Mock::start_after_drops(2, vec![(200, REORG_HEADER)], |_| {});
+    let fallback = Mock::start(vec![(200, HEADER), (200, HEADER)]);
+    let posts = Posts::default();
+    let open = Arc::new(AtomicBool::new(true));
+    let sink = || gated(&posts, &open, PostOutcome::DryRun);
+    let follower = start(dir.path(), tools, [sink(), sink(), sink()]);
+    let mut job = rpc_job(dir.path(), &rpc, 0x22);
+    if let Witness::Rpc { fallback: f, .. } = &mut job.witness {
+        *f = Some(fallback.url.clone());
+    }
+    assert!(follower.enqueue(job, Timeline::new(BLOCK, None, SystemTime::now())));
+    let failed = follower.shutdown().unwrap_err();
+    assert!(failed.contains("not the selected head"), "{failed}");
+    assert!(posts.of("/proofs/proved").is_empty());
+    assert!(fallback.seen.lock().unwrap().is_empty());
+    assert_eq!(rpc.requests().len(), 1);
 }
 
 /// Astra R3-4: a finished proof whose block was replaced is not published,
@@ -1051,7 +1098,7 @@ impl Sink for Retrying {
     }
 
     fn post(&mut self, path: &str, body: &Value) -> Result<PostOutcome, String> {
-        self.post_checked(path, body, &mut || Ok(()))
+        self.post_checked(path, body, &mut || Ok(()), &mut || {})
     }
 
     fn post_checked(
@@ -1059,6 +1106,7 @@ impl Sink for Retrying {
         path: &str,
         body: &Value,
         before_send: &mut dyn FnMut() -> Result<(), String>,
+        _sending: &mut dyn FnMut(),
     ) -> Result<PostOutcome, String> {
         let block = body["block_number"].as_u64().unwrap();
         for attempt in 0..2 {
@@ -1121,6 +1169,7 @@ fn a_reorg_blocks_publication_after_proving() {
     let rpc = Mock::start(vec![(200, HEADER), (200, REORG_HEADER)]);
     job.witness = Witness::Rpc {
         url: rpc.url.clone(),
+        fallback: None,
         network: "mainnet".into(),
     };
     let mut out = Vec::new();
@@ -1162,6 +1211,7 @@ fn a_retried_proved_post_rechecks_the_canonical_hash() {
     let rpc = Mock::start(vec![(200, HEADER), (200, HEADER), (200, REORG_HEADER)]);
     job.witness = Witness::Rpc {
         url: rpc.url.clone(),
+        fallback: None,
         network: "mainnet".into(),
     };
     let mock = Mock::start(vec![(200, "{}"), (200, "{}"), (429, "")]);
@@ -1177,6 +1227,50 @@ fn a_retried_proved_post_rechecks_the_canonical_hash() {
             .unwrap()
             .contains(&format!("ETHPROOFS SKIP REORG block {BLOCK}"))
     );
+}
+
+/// Astra R1075 High: a hash from the primary decides before posting. It
+/// has moved to another block and answers the final check in 2 s; a
+/// fallback still on the proved block is never asked, and the proof is not
+/// posted.
+#[test]
+fn a_stale_fallback_never_confirms_a_post_while_the_primary_is_slow() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = job(dir.path());
+    let mut tools = fake_tools(dir.path(), BLOCK, "mainnet", 0);
+    tools.replay = Some(script(
+        dir.path(),
+        "replay",
+        &format!("printf '{{}}' > \"$7/cache_mainnet_{BLOCK}.json\""),
+    ));
+    // The selected head at once, then the final check after 2 s.
+    let calls = AtomicUsize::new(0);
+    let rpc = Mock::start_observing(vec![(200, HEADER), (200, REORG_HEADER)], move |_| {
+        if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
+    let stale = Mock::start(vec![(200, HEADER)]);
+    job.witness = Witness::Rpc {
+        url: rpc.url.clone(),
+        fallback: Some(stale.url.clone()),
+        network: "mainnet".into(),
+    };
+    let mut out = Vec::new();
+    let mut log = Vec::new();
+    assert!(
+        run_block(&job, &tools, &mut DryRun::new(&mut out), &mut log)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!String::from_utf8(out).unwrap().contains("/proofs/proved"));
+    assert!(
+        String::from_utf8(log)
+            .unwrap()
+            .contains(&format!("ETHPROOFS SKIP REORG block {BLOCK}"))
+    );
+    assert_eq!(rpc.requests().len(), 2);
+    assert!(stale.seen.lock().unwrap().is_empty());
 }
 
 /// Fable R2 M3: a failed canonical-hash read before the proved send is
@@ -1198,6 +1292,49 @@ fn a_failed_canonical_lookup_is_retried_before_dropping_a_proof() {
     assert!(report.is_some());
     assert!(String::from_utf8(out).unwrap().contains("/proofs/proved"));
     assert_eq!(rpc.requests().len(), 2);
+}
+
+/// Fable R3 M1: a primary that answers HTTP errors or is rate limited no
+/// longer stops the post. Two misses hand the check to the fallback, which
+/// confirms the proved block because its next block is built on it.
+#[test]
+fn a_fallback_that_built_on_the_block_confirms_a_post_while_the_primary_errs() {
+    for status in [503, 429] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tools = fake_tools(dir.path(), BLOCK, "mainnet", 0);
+        let mut job = job(dir.path());
+        job.head_hash = Some(HASH);
+        let rpc = from_rpc(
+            dir.path(),
+            &mut tools,
+            &mut job,
+            vec![(status, ""), (status, "")],
+        );
+        let fallback = Mock::start(vec![(200, HEADER), (200, CHILD_HEADER)]);
+        if let Witness::Rpc { fallback: f, .. } = &mut job.witness {
+            *f = Some(fallback.url.clone());
+        }
+        let mut out = Vec::new();
+        let report = run_block(&job, &tools, &mut DryRun::new(&mut out), &mut Vec::new()).unwrap();
+        assert!(report.is_some(), "{status}");
+        assert!(
+            String::from_utf8(out).unwrap().contains("/proofs/proved"),
+            "{status}"
+        );
+        // Two attempts, or one if this port served a suspect primary
+        // earlier in the run.
+        assert!((1..=2).contains(&rpc.requests().len()), "{status}");
+        let asked: Vec<_> = fallback
+            .requests()
+            .into_iter()
+            .map(|request| request.body["params"][0].clone())
+            .collect();
+        assert_eq!(
+            asked,
+            [format!("0x{BLOCK:x}"), format!("0x{:x}", BLOCK + 1)],
+            "{status}"
+        );
+    }
 }
 
 /// Invariant 4: a proof whose public output names another block, or whose
@@ -1274,6 +1411,7 @@ fn a_failed_fetch_is_queued_without_announcing_proving() {
     job.head_hash = Some(HASH);
     job.witness = Witness::Rpc {
         url: "http://127.0.0.1:1".into(),
+        fallback: None,
         network: "mainnet".into(),
     };
     let mut out = Vec::new();

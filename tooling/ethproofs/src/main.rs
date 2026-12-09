@@ -151,6 +151,18 @@ fn main() -> ExitCode {
     }
 }
 
+/// The fallback HTTP RPC, from `ETHPROOFS_RPC_URL_FALLBACK` only: a call
+/// the primary fails goes there. Unset or empty means no fallback.
+fn rpc_fallback(value: Result<String, std::env::VarError>) -> Result<Option<String>, String> {
+    const NAME: &str = "ETHPROOFS_RPC_URL_FALLBACK";
+    match value {
+        Ok(url) if url.is_empty() => Ok(None),
+        Ok(url) => check_rpc(&url, ["http", "https"], NAME).map(|()| Some(url)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("invalid URL for {NAME}")),
+    }
+}
+
 fn check_rpc(value: &str, schemes: [&str; 2], flag: &str) -> Result<(), String> {
     if Url::parse(value).is_ok_and(|url| schemes.contains(&url.scheme()) && url.has_host()) {
         Ok(())
@@ -189,12 +201,21 @@ fn run(args: Cli) -> Result<(), String> {
             check_rpc(&args.http_url, ["http", "https"], "--rpc.http-url")?;
             Witness::Rpc {
                 url: args.http_url.clone(),
+                fallback: rpc_fallback(std::env::var("ETHPROOFS_RPC_URL_FALLBACK"))?,
                 network: "mainnet".into(),
             }
         }
     };
     if let Some(url) = &args.ws_url {
         check_rpc(url, ["ws", "wss"], "--rpc.ws-url")?;
+    }
+    if let Witness::Rpc {
+        url,
+        fallback: Some(fallback),
+        ..
+    } = &witness
+    {
+        rpc::check_fallback_chain(url, fallback)?;
     }
 
     let elf = args.guest.ok_or("give --guest")?;
@@ -270,9 +291,14 @@ fn run(args: Cli) -> Result<(), String> {
     // One block goes through the follower's stages too: status posts never
     // hold it up, and a failed one does not lose it.
     let head = match (args.block, &witness) {
-        (Some(number), Witness::Rpc { url, .. }) => Some(
-            rpc::canonical_hash(url, number, std::time::Instant::now() + rpc::LOOKUP_BUDGET)
-                .ok_or_else(|| format!("cannot read canonical hash for block {number}"))?,
+        (Some(number), Witness::Rpc { url, fallback, .. }) => Some(
+            rpc::canonical_hash(
+                url,
+                fallback.as_deref(),
+                number,
+                std::time::Instant::now() + rpc::LOOKUP_BUDGET,
+            )
+            .ok_or_else(|| format!("cannot read canonical hash for block {number}"))?,
         ),
         _ => None,
     };
@@ -285,8 +311,13 @@ fn run(args: Cli) -> Result<(), String> {
         }
         None => {
             let mut sequence = 0u64;
+            let fallback = match &witness {
+                Witness::Rpc { fallback, .. } => fallback.as_deref(),
+                Witness::Cache(_) => None,
+            };
             let result = follow::follow(
                 &args.http_url,
+                fallback,
                 args.ws_url.as_deref(),
                 args.block_modulus,
                 |head| {
@@ -406,6 +437,31 @@ mod tests {
                 .join("verifier-key.log")
                 .is_file()
         );
+    }
+
+    /// Invariant 6: the fallback RPC comes from the environment only. It
+    /// has no flag, and a refused value is not echoed.
+    #[test]
+    fn the_fallback_rpc_comes_from_the_environment_only() {
+        use std::env::VarError;
+        let parse = |extra: &[&str]| {
+            let args = ["lambda-ethproofs", "--guest", "e", "--cli", "c"];
+            Cli::command().try_get_matches_from(args.iter().chain(extra))
+        };
+        for flag in ["--rpc.http-url-fallback", "--rpc.fallback", "--fallback"] {
+            assert!(parse(&[flag, "http://localhost:8545"]).is_err(), "{flag}");
+        }
+        assert_eq!(rpc_fallback(Err(VarError::NotPresent)), Ok(None));
+        assert_eq!(rpc_fallback(Ok(String::new())), Ok(None));
+        let url = "https://node.example/0123456789abcdef";
+        assert_eq!(rpc_fallback(Ok(url.into())), Ok(Some(url.into())));
+        for refused in [
+            "wss://node.example/0123456789abcdef",
+            "node.example/0123456789abcdef",
+        ] {
+            let error = rpc_fallback(Ok(refused.into())).unwrap_err();
+            assert_eq!(error, "invalid URL for ETHPROOFS_RPC_URL_FALLBACK");
+        }
     }
 
     /// Invariant 6: no credential on argv. The API key has no flag, and an
