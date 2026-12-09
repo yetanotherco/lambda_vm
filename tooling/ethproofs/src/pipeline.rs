@@ -1815,4 +1815,22 @@ sleep 5"#,
         let log = fs::read_to_string(run.path().join("blocks.log")).unwrap();
         assert_eq!(log, "summary 0\nsummary 1\n");
     }
+
+    /// Invariant 6: a child process inherits none of the client's secrets.
+    /// Every tool runs through `run_command` and the resident prover through
+    /// `Session::start`, both of which apply this.
+    #[test]
+    fn children_inherit_no_secret() {
+        let mut command = Command::new("tool");
+        without_secrets(&mut command);
+        let envs: BTreeMap<_, _> = command.get_envs().collect();
+        for name in [
+            "ETHPROOFS_API_KEY",
+            "ETHPROOFS_RPC_URL",
+            "ETHPROOFS_RPC_WS_URL",
+            "SLACK_WEBHOOK_URL",
+        ] {
+            assert_eq!(envs.get(std::ffi::OsStr::new(name)), Some(&None), "{name}");
+        }
+    }
 }
