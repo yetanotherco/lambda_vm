@@ -204,11 +204,27 @@ pub fn preprocessed_columns() -> Vec<Vec<FE>> {
 /// them again for each one.
 pub fn kept_preprocessed_columns() -> Vec<Vec<FE>> {
     static KEPT: std::sync::OnceLock<Vec<Vec<FE>>> = std::sync::OnceLock::new();
-    let kept = KEPT.get_or_init(preprocessed_columns);
+    let kept = kept_or_made(&KEPT, preprocessed_columns);
     #[cfg(feature = "parallel")]
     return kept.par_iter().cloned().collect();
     #[cfg(not(feature = "parallel"))]
     kept.clone()
+}
+
+/// `cell`'s value, made by `make` when the cell is empty, outside the cell:
+/// nothing waits on the cell while `make` runs. `make` may run parallel work
+/// on the pool, and a pool thread that waits for that work can take another
+/// task asking for the same cell; under `OnceLock::get_or_init` that task
+/// would wait on the initialization suspended on its own stack. Here two
+/// first callers each make a copy, the first to finish keeps it and the
+/// other's is dropped.
+fn kept_or_made<T>(cell: &std::sync::OnceLock<T>, make: impl FnOnce() -> T) -> &T {
+    if let Some(kept) = cell.get() {
+        return kept;
+    }
+    let made = make();
+    let _ = cell.set(made);
+    cell.get().expect("the cell was set")
 }
 
 // =========================================================================
@@ -1160,4 +1176,48 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
             ],
         ),
     ]
+}
+
+#[cfg(test)]
+mod kept_tests {
+    use super::*;
+    use std::sync::OnceLock;
+
+    /// A cell's maker that asks for the same cell on its own thread (as a pool
+    /// thread waiting on the maker's parallel work can) gets an answer: the
+    /// cell is not held while its value is made.
+    ///
+    /// Mutation: `get_or_init` in place of [`kept_or_made`] (the inner ask
+    /// waits on, or panics at, the initialization on its own stack).
+    #[test]
+    fn a_maker_asking_for_its_own_cell_is_answered() {
+        let cell = OnceLock::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outer = *kept_or_made(&cell, || *kept_or_made(&cell, || 7u64) + 1);
+            let _ = tx.send((outer, cell.get().copied()));
+        });
+        let (outer, kept) = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the maker is answered");
+        assert_eq!((outer, kept), (7, Some(7)), "the first made value is kept");
+    }
+
+    /// Two threads asking for BITWISE's kept columns at once, both on a cold
+    /// cell, both get [`preprocessed_columns`].
+    #[test]
+    fn two_cold_first_asks_for_the_kept_columns_agree() {
+        let barrier = std::sync::Barrier::new(2);
+        let (a, b) = std::thread::scope(|scope| {
+            let ask = || {
+                barrier.wait();
+                kept_preprocessed_columns()
+            };
+            let a = scope.spawn(ask);
+            let b = scope.spawn(ask);
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        let made = preprocessed_columns();
+        assert!(a == made && b == made, "the kept columns are the made ones");
+    }
 }
