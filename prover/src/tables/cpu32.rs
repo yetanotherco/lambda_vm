@@ -20,6 +20,7 @@
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity, Packing};
 use stark::trace::TraceTable;
 
+use super::gpack::{TraceForm, WidthHint, generate_main};
 use super::types::{
     BusId, FE, GoldilocksExtension, GoldilocksField, SHIFT_16, VmTable, alu_op,
     packed_decode_shrunk,
@@ -166,8 +167,8 @@ impl Cpu32Operation {
         let arg1_hi = if rv1_sign { HI_FILL } else { 0 };
         let arg1 = (self.rv1 & 0xFFFF_FFFF) | (arg1_hi << 32);
 
-        // arg2 = ext(rv2 low word) + imm. By the decoding assumption exactly one
-        // of rv2 / imm is non-zero, so the per-word sums never overflow.
+        // Decode ensures at most one of extended `rv2` and `imm` is nonzero, so their wordwise sum
+        // yields `arg2` without carry.
         let arg2_lo = (self.rv2 & 0xFFFF_FFFF) + (self.imm & 0xFFFF_FFFF);
         let arg2_hi = if rv2_sign { HI_FILL } else { 0 } + (self.imm >> 32);
         let arg2 = (arg2_lo & 0xFFFF_FFFF) | (arg2_hi << 32);
@@ -195,61 +196,65 @@ impl Cpu32Operation {
 pub fn generate_cpu32_trace(
     operations: &[Cpu32Operation],
 ) -> TraceTable<GoldilocksField, GoldilocksExtension> {
+    generate_cpu32_trace_as(operations, TraceForm::Wide)
+}
+
+/// The widths CPU32 traces needed so far in this process (`tables::gpack`).
+pub(crate) static WIDTHS: WidthHint = WidthHint::new();
+
+/// [`generate_cpu32_trace`] in `form` (`tables::gpack`).
+pub fn generate_cpu32_trace_as(
+    operations: &[Cpu32Operation],
+    form: TraceForm,
+) -> TraceTable<GoldilocksField, GoldilocksExtension> {
     let num_rows = operations.len().next_power_of_two().max(4);
-    let mut trace = TraceTable::new_main(
-        crate::tables::types::zeroed_fe_vec(num_rows * cols::NUM_COLUMNS),
-        cols::NUM_COLUMNS,
-        1,
-    );
-    let table = &mut trace.main_table;
+    generate_main!(form, &WIDTHS, num_rows, cols::NUM_COLUMNS, |table| {
+        for (row_idx, op) in operations.iter().enumerate() {
+            let aux = op.compute_aux();
 
-    for (row_idx, op) in operations.iter().enumerate() {
-        let aux = op.compute_aux();
+            // Inputs
+            table.set_dword_wl(row_idx, cols::TIMESTAMP_0, op.timestamp);
+            table.set_dword_wl(row_idx, cols::PC_0, op.pc);
 
-        // Inputs
-        table.set_dword_wl(row_idx, cols::TIMESTAMP_0, op.timestamp);
-        table.set_dword_wl(row_idx, cols::PC_0, op.pc);
+            // rv1 as DWordWHH: [Half, Half, Word]
+            table.set_byte(row_idx, cols::RS1, op.rs1);
+            table.set_bool(row_idx, cols::READ_REGISTER1, op.read_register1);
+            table.set_dword_whh(row_idx, cols::RV1_0, op.rv1);
+            table.set_bool(row_idx, cols::RV1_SIGN, aux.rv1_sign);
+            table.set_dword_wl(row_idx, cols::ARG1_0, aux.arg1);
 
-        // rv1 as DWordWHH: [Half, Half, Word]
-        table.set_byte(row_idx, cols::RS1, op.rs1);
-        table.set_bool(row_idx, cols::READ_REGISTER1, op.read_register1);
-        table.set_dword_whh(row_idx, cols::RV1_0, op.rv1);
-        table.set_bool(row_idx, cols::RV1_SIGN, aux.rv1_sign);
-        table.set_dword_wl(row_idx, cols::ARG1_0, aux.arg1);
+            // rv2 as DWordWHH
+            table.set_byte(row_idx, cols::RS2, op.rs2);
+            table.set_bool(row_idx, cols::READ_REGISTER2, op.read_register2);
+            table.set_dword_whh(row_idx, cols::RV2_0, op.rv2);
+            table.set_bool(row_idx, cols::RV2_SIGN, aux.rv2_sign);
+            table.set_dword_wl(row_idx, cols::IMM_0, op.imm);
+            table.set_dword_wl(row_idx, cols::ARG2_0, aux.arg2);
 
-        // rv2 as DWordWHH
-        table.set_byte(row_idx, cols::RS2, op.rs2);
-        table.set_bool(row_idx, cols::READ_REGISTER2, op.read_register2);
-        table.set_dword_whh(row_idx, cols::RV2_0, op.rv2);
-        table.set_bool(row_idx, cols::RV2_SIGN, aux.rv2_sign);
-        table.set_dword_wl(row_idx, cols::IMM_0, op.imm);
-        table.set_dword_wl(row_idx, cols::ARG2_0, aux.arg2);
+            // res as DWordHL: 4 halves
+            table.set_dword_hl(row_idx, cols::RES_0, op.res);
+            table.set_bool(row_idx, cols::RES_SIGN, aux.res_sign);
 
-        // res as DWordHL: 4 halves
-        table.set_dword_hl(row_idx, cols::RES_0, op.res);
-        table.set_bool(row_idx, cols::RES_SIGN, aux.res_sign);
+            // rd write
+            table.set_byte(row_idx, cols::RD, op.rd);
+            table.set_bool(row_idx, cols::WRITE_REGISTER, op.write_register);
+            table.set_dword_wl(row_idx, cols::RVD_0, aux.rvd);
 
-        // rd write
-        table.set_byte(row_idx, cols::RD, op.rd);
-        table.set_bool(row_idx, cols::WRITE_REGISTER, op.write_register);
-        table.set_dword_wl(row_idx, cols::RVD_0, aux.rvd);
+            // ALU control
+            table.set_bool(row_idx, cols::ALU, op.alu);
+            table.set_byte(row_idx, cols::ALU_FLAGS, op.alu_flags);
+            table.set_bool(row_idx, cols::ADD, op.add);
+            table.set_bool(row_idx, cols::SUB, op.sub);
+            table.set_byte(
+                row_idx,
+                cols::HALF_INSTRUCTION_LENGTH,
+                op.half_instruction_length,
+            );
+            table.set_bool(row_idx, cols::SIGNED, aux.signed);
 
-        // ALU control
-        table.set_bool(row_idx, cols::ALU, op.alu);
-        table.set_byte(row_idx, cols::ALU_FLAGS, op.alu_flags);
-        table.set_bool(row_idx, cols::ADD, op.add);
-        table.set_bool(row_idx, cols::SUB, op.sub);
-        table.set_byte(
-            row_idx,
-            cols::HALF_INSTRUCTION_LENGTH,
-            op.half_instruction_length,
-        );
-        table.set_bool(row_idx, cols::SIGNED, aux.signed);
-
-        table.set_fe(row_idx, cols::MU, FE::one());
-    }
-
-    trace
+            table.set_fe(row_idx, cols::MU, FE::one());
+        }
+    })
 }
 
 // =========================================================================
@@ -586,7 +591,7 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
 // Single-source constraint set (ConstraintBuilder front-end)
 // =========================================================================
 
-/// The CPU32 table's 32 transition constraints as a single [`ConstraintSet`]:
+/// The CPU32 table's 33 transition constraints as a single [`ConstraintSet`]:
 /// - idx 0-6:   `IS_BIT` on `read_register1/2`, `write_register`, `alu`, `add`,
 ///   `sub`, `μ`;
 /// - idx 7,8:   `ADD` pair `arg1 + arg2 = res` (gated on `add`);
@@ -596,7 +601,8 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
 /// - idx 23,24: `(1 − signed)·rv·_sign` (sign zero when unsigned);
 /// - idx 25,26: `read_register2·imm[i]` (arg2 exclusivity);
 /// - idx 27-31: `(1 − μ)·flag` for `read_register1/2`, `write_register`,
-///   `signed`, `res_sign`.
+///   `signed`, `res_sign`;
+/// - idx 32:    `(1 − μ)·ALU` (a padding row sends no ALU lookup).
 #[derive(Clone, Copy)]
 pub struct Cpu32Constraints;
 
@@ -720,5 +726,11 @@ impl ConstraintSet<GoldilocksField, GoldilocksExtension> for Cpu32Constraints {
             let flag = b.main(0, flag_col);
             b.emit_base(27 + i, (one - mu) * flag);
         }
+
+        // idx 32: (1 - μ)·ALU — a padding row sends no ALU lookup.
+        let one = b.one();
+        let mu = b.main(0, cols::MU);
+        let alu = b.main(0, cols::ALU);
+        b.emit_base(32, (one - mu) * alu);
     }
 }

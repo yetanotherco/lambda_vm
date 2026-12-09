@@ -1,20 +1,11 @@
-//! ECSM / ECDAS witness generation.
+//! Generate the byte-limb witnesses the ECSM and ECDAS chips check: point
+//! reconstruction, scalar bounds, and each step's slope, quotients and carries.
 //!
-//! For one `ECALL`, the prover must fill the byte-limb witnesses that the ECSM and ECDAS
-//! chips constrain: the `yG` reconstruction, the scalar range data, and — per double/add
-//! step — the slope `λ`, three quotients, and three carry arrays. This module computes all
-//! of them by literally reproducing the spec's limb-convolution recurrences, so the values
-//! it emits satisfy the AIR constraints by construction.
-//!
-//! ## Limb-convolution carries
-//!
-//! Each "`x ≡ y mod p`" relation is expressed in the spec as a 512-bit integer identity
-//! `LHS − RHS = 0`, written limb-by-limb (8-bit limbs) with a chain of carries:
-//! `2^8·c_i = c_{i-1} + S_i`, `c_{-1} = 0`, closing with `c_63 = 0` (see `ecsm.typ`
-//! "Discussing the carries"). `S_i` is the coefficient of `2^{8i}` in `LHS − RHS`
-//! (a sum of byte products — the convolution — plus single-limb terms). Carries can be
-//! negative; the chip range-checks `c_i + offset` as a halfword. We reproduce the exact
-//! integer recurrence here; the prover converts the resulting integers to field elements.
+//! Each modular relation becomes a 512-bit integer identity. Its byte-limb
+//! coefficient `S_i` sums byte products and single-limb terms. The carry chain
+//! satisfies `256·c_i = c_{i-1} + S_i` with `c_{-1} = c_63 = 0`.
+//! The chip range-checks `c_i + offset` as a halfword, bounding signed carries
+//! so a modular equality cannot masquerade as the integer identity.
 
 use num_bigint::{BigInt, BigUint};
 use num_integer::Integer;
@@ -22,7 +13,7 @@ use num_traits::{Signed, Zero};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
-use crate::curve::{StepPts, replay_double_and_add};
+use crate::curve::{AffinePoint, StepPts, replay_double_and_add};
 use crate::{B, EcsmError, P_BYTES, R_BYTES, n, p, prepare, to_le_32};
 
 /// Full ECSM-chip witness for one scalar multiplication (one ECSM row).
@@ -85,32 +76,58 @@ pub struct EcdasStep {
 // Limb helpers
 // =========================================================================
 
-/// Zero-extends a little-endian byte slice (≤ 64 bytes) to 64 `i128` limbs.
-fn ext64(bytes: &[u8]) -> [i128; 64] {
-    let mut a = [0i128; 64];
+/// Zero-extends a little-endian byte slice (≤ 64 bytes) to 64 limbs.
+///
+/// Every limb array here holds bytes or differences of bytes, at most 33 of
+/// them nonzero, and a relation's limb sums at most six such products:
+/// below 6 · 33 · 255² < 2^24, so every term and carry fits an `i64`.
+pub(crate) fn ext64(bytes: &[u8]) -> [i64; 64] {
+    let mut a = [0i64; 64];
     for (i, &b) in bytes.iter().enumerate() {
-        a[i] = b as i128;
+        a[i] = i64::from(b);
     }
     a
 }
 
-/// Convolution `Σ_{j=0}^{i} a[j]·b[i-j]`.
-fn conv(a: &[i128; 64], b: &[i128; 64], i: usize) -> i128 {
-    let mut s = 0i128;
-    for j in 0..=i {
-        s += a[j] * b[i - j];
-    }
-    s
+/// One past the last nonzero limb.
+fn limbs(a: &[i64; 64]) -> usize {
+    a.iter().rposition(|&v| v != 0).map_or(0, |i| i + 1)
 }
 
-/// Computes the 64 carries from per-limb terms via `2^8·c_i = c_{i-1} + terms_i`,
-/// `c_{-1} = 0`, asserting exact divisibility at every limb and the closing `c_63 = 0`.
-///
-/// These asserts catch any transcription error in the `terms` builders: for valid inputs
-/// the relation `LHS − RHS = 0` holds exactly, so every partial sum is divisible by 256.
-fn limb_carries(relation: &str, terms: &[i128; 64]) -> [i64; 64] {
+/// `acc += scale · a·b` as limb polynomials, truncated at 64 limbs: limb `i`
+/// gains `scale · Σ_{j=0}^{i} a[j]·b[i-j]`.
+pub(crate) fn mul_acc(acc: &mut [i64; 64], a: &[i64; 64], b: &[i64; 64], scale: i64) {
+    let (la, lb) = (limbs(a), limbs(b));
+    debug_assert!(
+        la == 0 || lb == 0 || la + lb - 1 <= 64,
+        "limb product does not fit: {la} × {lb} limbs"
+    );
+    for j in 0..la {
+        let aj = scale * a[j];
+        let n = lb.min(64 - j);
+        for (t, &bk) in acc[j..j + n].iter_mut().zip(&b[..n]) {
+            *t += aj * bk;
+        }
+    }
+}
+
+/// `a − b`, limb by limb.
+pub(crate) fn sub64(a: &[i64; 64], b: &[i64; 64]) -> [i64; 64] {
+    std::array::from_fn(|i| a[i] - b[i])
+}
+
+/// `acc += scale · a`, limb by limb.
+fn add_acc(acc: &mut [i64; 64], a: &[i64; 64], scale: i64) {
+    for (t, &v) in acc.iter_mut().zip(a) {
+        *t += scale * v;
+    }
+}
+
+/// Build the 64 carries from `256·c_i = c_{i-1} + terms_i`. Check exact
+/// division and a zero closing carry so a bad term cannot pass unnoticed.
+pub(crate) fn limb_carries(relation: &str, terms: &[i64; 64]) -> [i64; 64] {
     let mut c = [0i64; 64];
-    let mut carry: i128 = 0;
+    let mut carry: i64 = 0;
     for i in 0..64 {
         let s = carry + terms[i];
         assert!(
@@ -120,7 +137,7 @@ fn limb_carries(relation: &str, terms: &[i128; 64]) -> [i64; 64] {
         // `s` is a multiple of 256 (asserted), so the arithmetic shift equals the
         // truncating division `s / 256` even when `s` is negative.
         carry = s >> 8;
-        c[i] = carry as i64;
+        c[i] = carry;
     }
     assert!(
         c[63] == 0,
@@ -130,31 +147,38 @@ fn limb_carries(relation: &str, terms: &[i128; 64]) -> [i64; 64] {
 }
 
 // =========================================================================
-// Per-relation carry builders (mirror the spec TOML polys exactly)
+// Per-relation carry builders (mirror the spec TOML polys exactly; a term
+// `r·p − q·p` is taken as one product `(r − q)·p`, the same integers)
 // =========================================================================
 
 /// ECSM `x2` relation: `xG^2 − x2 − q0·p = 0`.
-fn carries_x2(xg: &[i128; 64], x2: &[i128; 64], q0: &[i128; 64], pp: &[i128; 64]) -> [i64; 64] {
-    let mut terms = [0i128; 64];
-    for i in 0..64 {
-        terms[i] = conv(xg, xg, i) - x2[i] - conv(q0, pp, i);
-    }
+pub(crate) fn carries_x2(
+    xg: &[i64; 64],
+    x2: &[i64; 64],
+    q0: &[i64; 64],
+    pp: &[i64; 64],
+) -> [i64; 64] {
+    let mut terms = [0i64; 64];
+    mul_acc(&mut terms, xg, xg, 1);
+    add_acc(&mut terms, x2, -1);
+    mul_acc(&mut terms, q0, pp, -1);
     limb_carries("x2", &terms)
 }
 
 /// ECSM `yG` relation: `yG^2 + p^2 − xG·x2 − b − q1·p = 0`.
-fn carries_yg(
-    yg: &[i128; 64],
-    pp: &[i128; 64],
-    x2: &[i128; 64],
-    xg: &[i128; 64],
-    q1: &[i128; 64],
-    b: &[i128; 64],
+pub(crate) fn carries_yg(
+    yg: &[i64; 64],
+    pp: &[i64; 64],
+    x2: &[i64; 64],
+    xg: &[i64; 64],
+    q1: &[i64; 64],
+    b: &[i64; 64],
 ) -> [i64; 64] {
-    let mut terms = [0i128; 64];
-    for i in 0..64 {
-        terms[i] = conv(yg, yg, i) + conv(pp, pp, i) - conv(x2, xg, i) - conv(q1, pp, i) - b[i];
-    }
+    let mut terms = [0i64; 64];
+    mul_acc(&mut terms, yg, yg, 1);
+    mul_acc(&mut terms, &sub64(pp, q1), pp, 1);
+    mul_acc(&mut terms, x2, xg, -1);
+    add_acc(&mut terms, b, -1);
     limb_carries("yG", &terms)
 }
 
@@ -163,34 +187,24 @@ fn carries_yg(
 #[allow(clippy::too_many_arguments)]
 fn carries_lambda(
     op: u8,
-    lam: &[i128; 64],
-    xg: &[i128; 64],
-    xa: &[i128; 64],
-    ya: &[i128; 64],
-    yg: &[i128; 64],
-    r: &[i128; 64],
-    pp: &[i128; 64],
-    q0: &[i128; 64],
+    lam: &[i64; 64],
+    xg: &[i64; 64],
+    xa: &[i64; 64],
+    ya: &[i64; 64],
+    yg: &[i64; 64],
+    r: &[i64; 64],
+    pp: &[i64; 64],
+    q0: &[i64; 64],
 ) -> [i64; 64] {
-    let mut terms = [0i128; 64];
-    for i in 0..64 {
-        let branch = if op == 1 {
-            // op · (Σ_j λ_j (xG_{i-j} − xA_{i-j}) + (yA_i − yG_i))
-            let mut s = ya[i] - yg[i];
-            for j in 0..=i {
-                s += lam[j] * (xg[i - j] - xa[i - j]);
-            }
-            s
-        } else {
-            // (1−op) · Σ_j (2 λ_j yA_{i-j} − 3 xA_j xA_{i-j})
-            let mut s = 0i128;
-            for j in 0..=i {
-                s += 2 * lam[j] * ya[i - j] - 3 * xa[j] * xa[i - j];
-            }
-            s
-        };
-        terms[i] = branch + conv(r, pp, i) - conv(q0, pp, i);
+    let mut terms = [0i64; 64];
+    if op == 1 {
+        mul_acc(&mut terms, lam, &sub64(xg, xa), 1);
+        add_acc(&mut terms, &sub64(ya, yg), 1);
+    } else {
+        mul_acc(&mut terms, lam, ya, 2);
+        mul_acc(&mut terms, xa, xa, -3);
     }
+    mul_acc(&mut terms, &sub64(r, q0), pp, 1);
     limb_carries("lambda", &terms)
 }
 
@@ -199,43 +213,43 @@ fn carries_lambda(
 #[allow(clippy::too_many_arguments)]
 fn carries_xr(
     op: u8,
-    lam: &[i128; 64],
-    xa: &[i128; 64],
-    xg: &[i128; 64],
-    xr: &[i128; 64],
-    r: &[i128; 64],
-    pp: &[i128; 64],
-    q1: &[i128; 64],
+    lam: &[i64; 64],
+    xa: &[i64; 64],
+    xg: &[i64; 64],
+    xr: &[i64; 64],
+    r: &[i64; 64],
+    pp: &[i64; 64],
+    q1: &[i64; 64],
 ) -> [i64; 64] {
-    let mut terms = [0i128; 64];
-    for i in 0..64 {
-        let op_term = if op == 0 { xa[i] - xg[i] } else { 0 };
-        terms[i] =
-            conv(lam, lam, i) - xa[i] - xg[i] - xr[i] - op_term + conv(r, pp, i) - conv(q1, pp, i);
+    let mut terms = [0i64; 64];
+    mul_acc(&mut terms, lam, lam, 1);
+    add_acc(&mut terms, xa, -1);
+    add_acc(&mut terms, xg, -1);
+    add_acc(&mut terms, xr, -1);
+    if op == 0 {
+        add_acc(&mut terms, &sub64(xa, xg), -1);
     }
+    mul_acc(&mut terms, &sub64(r, q1), pp, 1);
     limb_carries("xR", &terms)
 }
 
 /// ECDAS `yR` relation: `λ(xA − xR) − yA − yR + (r − q2)p = 0`.
 #[allow(clippy::too_many_arguments)]
 fn carries_yr(
-    lam: &[i128; 64],
-    xa: &[i128; 64],
-    xr: &[i128; 64],
-    ya: &[i128; 64],
-    yr: &[i128; 64],
-    r: &[i128; 64],
-    pp: &[i128; 64],
-    q2: &[i128; 64],
+    lam: &[i64; 64],
+    xa: &[i64; 64],
+    xr: &[i64; 64],
+    ya: &[i64; 64],
+    yr: &[i64; 64],
+    r: &[i64; 64],
+    pp: &[i64; 64],
+    q2: &[i64; 64],
 ) -> [i64; 64] {
-    let mut terms = [0i128; 64];
-    for i in 0..64 {
-        let mut conv_lam = 0i128;
-        for j in 0..=i {
-            conv_lam += lam[j] * (xa[i - j] - xr[i - j]);
-        }
-        terms[i] = conv_lam - ya[i] - yr[i] + conv(r, pp, i) - conv(q2, pp, i);
-    }
+    let mut terms = [0i64; 64];
+    mul_acc(&mut terms, lam, &sub64(xa, xr), 1);
+    add_acc(&mut terms, ya, -1);
+    add_acc(&mut terms, yr, -1);
+    mul_acc(&mut terms, &sub64(r, q2), pp, 1);
     limb_carries("yR", &terms)
 }
 
@@ -244,7 +258,7 @@ fn carries_yr(
 // =========================================================================
 
 /// Little-endian 33 bytes of a non-negative value that fits in 264 bits.
-fn to_le_33(relation: &str, v: &BigUint) -> [u8; 33] {
+pub(crate) fn to_le_33(relation: &str, v: &BigUint) -> [u8; 33] {
     let mut bytes = v.to_bytes_le();
     assert!(
         bytes.len() <= 33,
@@ -258,7 +272,12 @@ fn to_le_33(relation: &str, v: &BigUint) -> [u8; 33] {
 
 /// `r + numerator / p`, where `numerator` must be divisible by `p`. Asserts divisibility
 /// and that the result is non-negative (guaranteed by the spec quotient ranges).
-fn shifted_quotient(relation: &str, numerator: &BigInt, p_big: &BigInt, r_big: &BigInt) -> BigUint {
+pub(crate) fn shifted_quotient(
+    relation: &str,
+    numerator: &BigInt,
+    p_big: &BigInt,
+    r_big: &BigInt,
+) -> BigUint {
     let (q, rem) = numerator.div_rem(p_big);
     assert!(
         rem.is_zero(),
@@ -280,6 +299,26 @@ fn shifted_quotient(relation: &str, numerator: &BigInt, p_big: &BigInt, r_big: &
 /// little-endian 32-byte values. This is the prover's entry point.
 pub fn compute_witness(k_le: &[u8; 32], xg_le: &[u8; 32]) -> Result<EcsmWitness, EcsmError> {
     let (k, g) = prepare(k_le, xg_le)?;
+    Ok(witness_for_point(&k, &g, k_le))
+}
+
+/// [`compute_witness`] for a scalar already checked to be in `[1, N)` and a point already
+/// on the curve with canonical coordinates, whichever root its `y` is (`k_le` is `k`'s
+/// bytes). The ECDSA-recovery call builds its two chains with it.
+pub(crate) fn witness_for_point(k: &BigUint, g: &AffinePoint, k_le: &[u8; 32]) -> EcsmWitness {
+    witness_for_point_in(k, g, k_le, true)
+}
+
+/// [`witness_for_point`], its steps built in parallel (`parallel`, with the
+/// `parallel` feature) or one after another on the calling thread. The same
+/// witness either way.
+pub(crate) fn witness_for_point_in(
+    k: &BigUint,
+    g: &AffinePoint,
+    k_le: &[u8; 32],
+    parallel: bool,
+) -> EcsmWitness {
+    let (k, g) = (k.clone(), g.clone());
 
     let p_big = BigInt::from(p());
     let r_big = BigInt::from(BigUint::from_bytes_le(&R_BYTES)); // r = 3p
@@ -332,17 +371,27 @@ pub fn compute_witness(k_le: &[u8; 32], xg_le: &[u8; 32]) -> Result<EcsmWitness,
     // Steps are independent witnesses (each builds its own λ/quotient/carry data
     // from one StepPts), so they parallelize freely when rayon is available.
     #[cfg(feature = "parallel")]
-    let steps = steps_pts
-        .par_iter()
-        .map(|s| build_step(s, &p_big, &r_big, &r_ext, &pp))
-        .collect();
+    let steps = if parallel {
+        steps_pts
+            .par_iter()
+            .map(|s| build_step(s, &p_big, &r_big, &r_ext, &pp))
+            .collect()
+    } else {
+        steps_pts
+            .iter()
+            .map(|s| build_step(s, &p_big, &r_big, &r_ext, &pp))
+            .collect()
+    };
     #[cfg(not(feature = "parallel"))]
-    let steps = steps_pts
-        .iter()
-        .map(|s| build_step(s, &p_big, &r_big, &r_ext, &pp))
-        .collect();
+    let steps = {
+        let _ = parallel;
+        steps_pts
+            .iter()
+            .map(|s| build_step(s, &p_big, &r_big, &r_ext, &pp))
+            .collect()
+    };
 
-    Ok(EcsmWitness {
+    EcsmWitness {
         x_g: xg_b,
         y_g: yg_b,
         k: *k_le,
@@ -358,16 +407,16 @@ pub fn compute_witness(k_le: &[u8; 32], xg_le: &[u8; 32]) -> Result<EcsmWitness,
         x_r,
         y_r,
         steps,
-    })
+    }
 }
 
 /// Builds one ECDAS step witness (λ, quotients, carries) from a point-level step.
-fn build_step(
+pub(crate) fn build_step(
     s: &StepPts,
     p_big: &BigInt,
     r_big: &BigInt,
-    r_ext: &[i128; 64],
-    pp: &[i128; 64],
+    r_ext: &[i64; 64],
+    pp: &[i64; 64],
 ) -> EcdasStep {
     // λ is precomputed (batched) during the double-and-add replay.
     let lam_b = to_le_32(&s.lambda);

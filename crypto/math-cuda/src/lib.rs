@@ -1,24 +1,83 @@
-//! GPU backend for the lambda-vm STARK prover.
+//! GPU backend for the lambda-vm prover.
 //!
-//! Primary entry points: [`lde::coset_lde_base`] for the LDE pipeline and
-//! [`logup::logup_aux_resident`] for the device-resident LogUp aux build.
-//! Everything else (`ntt`, element-wise arith) is either internal to those
-//! pipelines or used by the parity test suite.
+//! Entry points by stage: [`lde::coset_lde_base`] for the LDE pipeline,
+//! [`fill`] and [`card_rows`] for table fills on the card, [`whir`] and
+//! [`whir_open`] for the WHIR commit and opening, and [`sumcheck`], [`gkr`] and
+//! [`argue_fused`] for the argument. [`device`] owns the backend, its streams
+//! and the memory budget they share. Everything else (`ntt`, element-wise
+//! arith) is either internal to those pipelines or used by the parity test
+//! suite.
 
+/// A launcher's precondition, refused as an error rather than a panic: the
+/// caller handed a shape the kernel does not take, which is
+/// `CUDA_ERROR_INVALID_VALUE` (the callers map a device error to a refusal or
+/// a host fallback). The message is the check's documentation; it is not
+/// evaluated.
+macro_rules! ensure {
+    ($cond:expr $(, $($msg:tt)+)?) => {
+        if !$cond {
+            return Err($crate::invalid_value());
+        }
+    };
+}
+
+/// [`ensure!`] for an equality.
+macro_rules! ensure_eq {
+    ($left:expr, $right:expr $(, $($msg:tt)+)?) => {
+        if $left != $right {
+            return Err($crate::invalid_value());
+        }
+    };
+}
+
+// Compile the override and its state only into test builds.
+macro_rules! test_setting {
+    ($override:expr, $default:expr) => {
+        test_setting!(@cfg any(test, feature = "test-faults"), $override, $default)
+    };
+    (unit $override:expr, $default:expr) => {
+        test_setting!(@cfg test, $override, $default)
+    };
+    (@cfg $enabled:meta, $override:expr, $default:expr) => {{
+        #[cfg($enabled)]
+        { $override }
+        #[cfg(not($enabled))]
+        { $default }
+    }};
+}
+
+pub mod argue_fused;
+pub mod argue_probe;
 pub mod barycentric;
-pub mod constraint_interp;
+pub mod blake3;
+pub mod blake3_whir;
+pub mod card_rows;
+pub mod columns;
 pub mod deep;
+pub mod deep_inv;
 pub mod device;
 #[cfg(feature = "test-faults")]
 pub mod faults;
+pub mod fill;
 pub mod fri;
+pub mod gkr;
 pub mod grinding;
 pub mod inverse;
 pub mod lde;
-pub mod logup;
+pub mod lde_cm;
 pub mod merkle;
+pub mod narrow;
 pub mod ntt;
 pub mod nvtx;
+pub mod pinned;
+pub mod readback;
+pub mod registered;
+pub mod round_slot;
+pub mod stream_class;
+pub mod sumcheck;
+pub mod whir;
+pub mod whir_coset;
+pub mod whir_open;
 
 // Re-exported for downstream crates so they can refer to CUDA primitive
 // types without depending on cudarc directly.
@@ -29,6 +88,56 @@ use cudarc::driver::{LaunchConfig, PushKernelArg};
 use crate::device::{Backend, backend};
 
 pub type Result<T> = std::result::Result<T, cudarc::driver::DriverError>;
+
+/// The error a refused launcher precondition returns ([`ensure!`]).
+pub(crate) fn invalid_value() -> cudarc::driver::DriverError {
+    cudarc::driver::DriverError(cudarc::driver::sys::CUresult::CUDA_ERROR_INVALID_VALUE)
+}
+
+/// Which hash family a device tree build launches.
+///
+/// The fused LDE+commit pipelines ([`lde`]), the composition-poly tree
+/// builders ([`merkle`] / [`blake3`]) and the FRI layer commits ([`fri`])
+/// each exist kernel-for-kernel in both BYTE families; this enum is the
+/// dispatch key callers pass down. It deliberately carries no round counts or
+/// parameters: within one build each family is a single concrete hash
+/// (keccak-256, or `Blake3Chain` at the compiled round count), exactly as on
+/// the host.
+///
+/// ★ **Why the key travels with the request at all.** On the host a Merkle
+/// backend both NAMES a hash and computes it, so a tree cannot wear a name its
+/// own code did not produce. On the device the backend only names it — the
+/// kernels hash — so without a key travelling alongside, a tree labelled BLAKE3
+/// could be built by keccak's kernels and nothing would notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeviceHash {
+    /// Keccak-256 leaves and parents.
+    Keccak256,
+    /// `Blake3Chain` leaves and parents at the compiled round count.
+    Blake3,
+}
+
+impl DeviceHash {
+    /// The name a tree built under this key may be called by.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Keccak256 => "keccak256",
+            Self::Blake3 => "blake3-chain",
+        }
+    }
+}
+
+/// Stored nodes of a device tree over `leaves` leaves under `hash`: the binary
+/// heap's `2·leaves − 1`.
+pub fn tree_nodes(_hash: DeviceHash, leaves: usize) -> usize {
+    2 * leaves - 1
+}
+
+/// Where the leaves start in that node buffer, in nodes: both layouts store
+/// the leaves last.
+pub fn leaves_offset(hash: DeviceHash, leaves: usize) -> usize {
+    tree_nodes(hash, leaves) - leaves
+}
 
 /// Toolchain sanity: plain wrapping u64 vector add. Not a field op.
 pub fn vector_add_u64(a: &[u64], b: &[u64]) -> Result<Vec<u64>> {
@@ -70,7 +179,7 @@ pub fn gl_neg_u64(a: &[u64]) -> Result<Vec<u64>> {
             .launch(cfg)?;
     }
 
-    let out = stream.clone_dtoh(&c_dev)?;
+    let out = crate::readback::clone_dtoh(&stream, &c_dev)?;
     stream.synchronize()?;
     Ok(out)
 }
@@ -100,7 +209,7 @@ pub fn ext3_mul_u64(a: &[u64], b: &[u64]) -> Result<Vec<u64>> {
             .arg(&n_u64)
             .launch(cfg)?;
     }
-    let out = stream.clone_dtoh(&c_dev)?;
+    let out = crate::readback::clone_dtoh(&stream, &c_dev)?;
     stream.synchronize()?;
     Ok(out)
 }
@@ -129,7 +238,7 @@ pub fn ext3_sub_u64(a: &[u64], b: &[u64]) -> Result<Vec<u64>> {
             .arg(&n_u64)
             .launch(cfg)?;
     }
-    let out = stream.clone_dtoh(&c_dev)?;
+    let out = crate::readback::clone_dtoh(&stream, &c_dev)?;
     stream.synchronize()?;
     Ok(out)
 }
@@ -158,7 +267,7 @@ pub fn ext3_add_u64(a: &[u64], b: &[u64]) -> Result<Vec<u64>> {
             .arg(&n_u64)
             .launch(cfg)?;
     }
-    let out = stream.clone_dtoh(&c_dev)?;
+    let out = crate::readback::clone_dtoh(&stream, &c_dev)?;
     stream.synchronize()?;
     Ok(out)
 }
@@ -191,7 +300,7 @@ where
             .launch(cfg)?;
     }
 
-    let out = stream.clone_dtoh(&c_dev)?;
+    let out = crate::readback::clone_dtoh(&stream, &c_dev)?;
     stream.synchronize()?;
     Ok(out)
 }

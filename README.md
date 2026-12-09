@@ -2,9 +2,9 @@
 
 A verifiable virtual machine developed in collaboration with [Lambdaclass](https://lambdaclass.com/) and [3MI Labs](https://www.3milabs.tech/).
 
-This open-source zkVM lets users prove the correct execution of a program over a given input stream. The current implementation generates base proofs using STARKs over the Goldilocks field, with 128 bits of security and LogUp as the lookup argument linking tables.
+This open-source zkVM lets users prove the correct execution of a program over a given input stream. The prover builds a BLAKE3 WHIR base over the Goldilocks field and wraps it in two BLAKE3 recursion levels. LogUp links the execution tables.
 
-Proof accelerators, GPU support, and proof compression are under development; see the [Roadmap](#roadmap) for the full plan and how the pieces fit together.
+Proof compression levels and GPU proving (`--features cuda`) are available; more proof accelerators and GPU work are under development. See the [Roadmap](#roadmap) for the full plan and how the pieces fit together.
 
 > ⚠️ **This project is under active development and experimentation — do not use in production.**
 
@@ -16,7 +16,7 @@ The **[public roadmap](https://yetanotherco.github.io/lambda_vm_roadmap/)** lays
 
 ### Dependencies
 
-- Rust nightly with `rust-src` component
+- Rust 1.94.0 (pinned by `rust-toolchain.toml`; rustup installs it) and, for guest programs, the nightly toolchain `nightly-2026-02-01` with the `rust-src` component
 - Clang with RISC-V target support and LLD linker (used by `make compile-programs-asm`)
   - **macOS**: `brew install llvm` (the Homebrew LLVM includes `clang` and `lld` with RISC-V support)
   - **Linux**: use LLVM 21+ from apt.llvm.org or your distribution; older distro clang packages may reject the assembly fixtures' RISC-V ISA attributes
@@ -99,13 +99,13 @@ cargo build --release -p cli
 
 The binary will be available at `target/release/cli`.
 
-To get a sample program to work with, compile the bundled assembly tests:
+To get sample programs to work with, compile the bundled assembly tests:
 
 ```sh
 make compile-programs-asm
 ```
 
-This emits ELF files under `executor/program_artifacts/asm/`. With those in place, you can run the three core commands:
+This emits ELF files under `executor/program_artifacts/asm/`. They are enough for `execute`. `prove` and `verify` below use the ethrex guest `ethrex_gp2` (ethrex's guest-program-v2), built by `make compile-programs-rust`, on a mainnet block whose input `make ethrex-gp2-real-block-input` writes. With those in place, you can run the three core commands:
 
 #### Execute
 
@@ -117,21 +117,39 @@ cargo run -p cli --release -- execute executor/program_artifacts/asm/add.elf
 
 #### Prove
 
-Generate a STARK proof of the execution:
+Generate a block proof of the execution: a BLAKE3 WHIR base and two BLAKE3 recursion levels. The input is the guest's private input.
 
 ```sh
-cargo run -p cli --release -- prove executor/program_artifacts/asm/add.elf -o /tmp/proof.bin
+make compile-programs-rust ethrex-gp2-real-block-input
+cargo run -p cli --release -- prove executor/program_artifacts/rust/ethrex_gp2.elf \
+    --input executor/tests/ethrex_gp2_mainnet_25368371.bin -o /tmp/proof.bin
 ```
+
+`make executor/program_artifacts/rust/ethrex_gp2.vkey` generates the trusted verifier key beside the GP2 ELF.
+Regenerate it whenever the ELF or verifier format changes, and pass it to `cli verify --verifier-key`.
+
+The legacy guest `executor/program_artifacts/rust/ethrex.elf` (rkyv input, e.g. `executor/tests/ethrex_empty_block.bin`) is still built and proves the same 192-byte statement.
 
 #### Verify
 
-Verify a proof against the ELF it was generated from. The command exits `0` on success and `1` on failure:
+Verify a proof against the trusted ELF. `verify` accepts only the ethrex guest's output, under the chain configuration hash of its network or the one given with `--chain-config-hash`. The command exits `0` on success and `1` on failure:
 
 ```sh
-cargo run -p cli --release -- verify /tmp/proof.bin executor/program_artifacts/asm/add.elf
+cargo run -p cli --release -- verify /tmp/proof.bin executor/program_artifacts/rust/ethrex_gp2.elf
 ```
 
-For the full CLI reference — including private inputs, blowup factor tuning, timing, and flamegraph profiling — see [`bin/cli/README.md`](./bin/cli/README.md).
+The block is on mainnet, so its configuration hash is built in. A block of another chain, such as the legacy guest's test-chain fixtures, needs `--chain-config-hash <HEX>` from its genesis file; see [`bin/cli/README.md`](./bin/cli/README.md#verify).
+
+For block proofs, `cli prove --compression 1|2|3|4` selects a
+compression level. The default is 1. Set `LAMBDA_VM_COMPRESSION` to choose a level without
+passing the flag. The verifier reads the level from the file, and
+`cli verify --compression` can require a specific level.
+
+`cli prove --topology` (the multi-machine coordinator) takes the same
+`--compression` flag and also reads `LAMBDA_VM_COMPRESSION`. The range archive it writes
+verifies with `cli verify`.
+
+For the full CLI reference — including private inputs, base-only format options, timing, and flamegraph profiling — see [`bin/cli/README.md`](./bin/cli/README.md).
 
 ### Writing a guest program
 
@@ -143,7 +161,10 @@ To add a new Rust guest, drop a project under `executor/programs/rust/<name>/` a
 
 - The Instruction Set Architecture is RISCV64IM
 - The proof system is transparent (no trusted setup) and post-quantum secure (hash-based)
-- The security is over 100 bits of provable security (not conjectured)
+- **128-bit security target.** The weakest round is 129.06 bits under [BCHKS25 Theorem 4.6](https://www.math.toronto.edu/swastik/rs-proximity-gaps-2025.pdf#page=28)
+  (mutual correlated agreement up to the Johnson radius), whose bound is proven in
+  [DKT26 Theorem 5.12](https://eprint.iacr.org/2026/2056) and machine-checked in [ArkLib](https://github.com/Verified-zkEVM/ArkLib). Summing all errors in the default
+  published block proof gives about 123 bits. BLAKE3's 256-bit output caps the claim at 128 bits.
 - The codebase of the whole project must be simple and minimalistic
 
 ## Design principles
@@ -186,10 +207,8 @@ See [`spec/README.md`](./spec/README.md) for full setup instructions.
 | `make test-rust` | Compile and run Rust tests |
 | `make test-executor` | Compile all programs and run executor tests |
 | `make test-math-cuda` | math-cuda GPU kernel parity tests (requires NVIDIA GPU + nvcc; see GPU Tests) |
-| `make test-cuda-integration` | End-to-end GPU dispatch + proof verification (requires NVIDIA GPU + nvcc) |
-| `make test-cuda-fallback` | GPU error-path / CPU-fallback tests (requires NVIDIA GPU + nvcc) |
-| `make test-prover-cuda` | Prover/stark/crypto/ecsm suite on the GPU path (requires NVIDIA GPU + nvcc) |
-| `make test-prover-comprehensive-cuda` | Comprehensive all-instructions prove on the GPU path (requires NVIDIA GPU + nvcc) |
+| `make test-prover-cuda` | Selected prover and STARK device tests (requires NVIDIA GPU + nvcc) |
+| `make test-prover-comprehensive-cuda` | Production-posture proof through the CUDA levels driver |
 | `make build` | Build all workspace crates |
 | `make check` | Check all crates (faster than build, no codegen) |
 | `make clippy` | Run clippy on all crates |
@@ -205,7 +224,7 @@ To run all tests across the project use
 ### ASM Tests
 
 In order to add a new asm test you should add the `.s` file under `executor/programs/asm`
-Then add the corresponding test under `executor/tests/asm.rs`
+Then add its name to `EXIT_ZERO_PROGRAMS` in `executor/tests/asm.rs`
 
 To run them you can use
 
@@ -228,10 +247,13 @@ You can run it with
 The CUDA test groups run only on a machine with an NVIDIA GPU and `nvcc`:
 
 - `make test-math-cuda` — GPU-vs-CPU kernel parity (NTT, LDE, barycentric, FRI, …)
-- `make test-cuda-integration` — proves a guest on GPU and checks every dispatch fired + the proof verifies
-- `make test-cuda-fallback` — forces GPU dispatch errors and checks the CPU fallback still verifies
-- `make test-prover-cuda` — the prover/stark/crypto/ecsm suite with the GPU path enabled
-- `make test-prover-comprehensive-cuda` — the comprehensive all-instructions prove on the GPU path
+- `make test-multilinear-cuda` — multilinear crate device tests (`.config/cuda-multilinear-tests.txt`)
+- `make test-prover-cuda` — device test selection in `.config/cuda-prover-tests.txt`
+- `make test-prover-comprehensive-cuda` — production-posture proof through the CUDA levels driver
+- `make test-cluster-cuda-smoke` — a TCP range proof compared with the local proof
+
+The dedicated box targets `make test-cluster-cuda` and `make test-prover-identities-cuda`
+run their full scenario lists.
 
 The kernels are AOT-compiled by `nvcc` into native cubin (SASS) for the host GPU's real arch
 (detected via `nvidia-smi`, or overridden with `CUDARC_NVCC_ARCH`), not PTX. This sidesteps the
@@ -248,16 +270,11 @@ These groups run automatically on a rented GPU in the merge queue via
 
 ## Benchmarking & Profiling
 
-You can create a flamegraph for proof generation using the following target:
+To profile proof generation for a RISC-V ELF through the CLI, use the profiling
+scripts.
 
 ```sh
-make flamegraph-prover
-```
-
-This profiles the synthetic `fibonacci_multi_column` STARK example in `crypto/stark` (i.e. the STARK engine itself, not a real guest ELF). To profile the VM prover end-to-end on a real ELF, use the dedicated bench in the `prover` crate:
-
-```sh
-samply record cargo bench --bench profile_vm_prover --features parallel
+scripts/profiling/flamegraphs.sh program.elf
 ```
 
 For a quick GPU microbench (requires an NVIDIA GPU + `nvcc`):

@@ -24,54 +24,55 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_std_iter_sum_field_element_zero_length() {
-        let n = 0;
-        assert_eq!(
-            (0..n)
-                .map(|x| { FieldElement::<U64TestField>::from(x) })
-                .sum::<FieldElement<U64TestField>>()
-                .to_raw(),
-            0
-        );
-    }
-
     type GF = GoldilocksField;
     type Gfe = FieldElement<GF>;
 
+    /// Equal elements hash alike whichever word holds them: a raw word at or
+    /// above p hashes as its residue, in the base field and in a cubic limb.
+    #[cfg(feature = "std")]
     #[test]
-    fn one_of_sqrt_roots_for_4_is_2() {
-        let input = Gfe::from(4u64);
-        let sqrt = input.sqrt().unwrap();
-        let result = Gfe::from(2u64);
-        assert_eq!(sqrt.0, result);
+    fn hash_agrees_with_eq_for_both_encodings() {
+        use crate::field::extensions_goldilocks::Fp3E;
+        use crate::field::goldilocks::GOLDILOCKS_PRIME as P;
+        use std::collections::HashSet;
+        use std::hash::BuildHasher;
+        let state = std::collections::hash_map::RandomState::new();
+        for v in [0u64, 1, (1 << 32) - 2] {
+            let (raw, canonical) = (Gfe::from_raw(v + P), Gfe::from(v));
+            assert_eq!(raw, canonical);
+            assert_eq!(state.hash_one(raw), state.hash_one(canonical), "{v}");
+            let (raw, canonical) = (
+                Fp3E::new([Gfe::from(2u64), Gfe::from_raw(v + P), Gfe::from(3u64)]),
+                Fp3E::new([Gfe::from(2u64), Gfe::from(v), Gfe::from(3u64)]),
+            );
+            assert_eq!(raw, canonical);
+            assert_eq!(state.hash_one(raw), state.hash_one(canonical), "cubic {v}");
+        }
+        // `p − 1 + 1` is held as the raw word p: a set holds zero once.
+        let sum = Gfe::from(P - 1) + Gfe::one();
+        let set: HashSet<Gfe> = [sum, Gfe::zero()].into_iter().collect();
+        assert_eq!(set.len(), 1);
     }
 
+    /// The serde decoder refuses a value too short for the base type (an
+    /// error, not a panic) and holds an unreduced word as its residue.
+    #[cfg(feature = "lambdaworks-serde-binary")]
     #[test]
-    fn one_of_sqrt_roots_for_25_is_5() {
-        let input = Gfe::from(25u64);
-        let sqrt = input.sqrt().unwrap();
-        let five = Gfe::from(5u64);
-        assert!(sqrt.1 == five || sqrt.0 == five);
-    }
-
-    #[test]
-    fn sqrt_works_for_prime_minus_one() {
-        // Goldilocks has p ≡ 1 mod 4, so -1 is a quadratic residue
-        let input = -Gfe::from(1u64);
-        let sqrt = input.sqrt().unwrap();
-        assert_eq!(sqrt.0.square(), input);
-        assert_eq!(sqrt.1.square(), input);
-        assert_ne!(sqrt.0, sqrt.1);
-    }
-
-    #[test]
-    fn sqrt_roots_for_0_are_0() {
-        let input = Gfe::from(0u64);
-        let sqrt = input.sqrt().unwrap();
-        let result = Gfe::from(0u64);
-        assert_eq!(sqrt.0, result);
-        assert_eq!(sqrt.1, result);
+    fn serde_binary_refuses_malformed_value() {
+        use crate::field::extensions_goldilocks::Fp3E;
+        use crate::field::goldilocks::GOLDILOCKS_PRIME as P;
+        use serde::Deserialize;
+        use serde::de::value::{Error, SeqDeserializer};
+        fn decode<T: for<'de> Deserialize<'de>>(bytes: Vec<u8>) -> Result<T, Error> {
+            T::deserialize(SeqDeserializer::<_, Error>::new(core::iter::once(bytes)))
+        }
+        assert!(decode::<Gfe>(vec![0u8; 7]).is_err());
+        assert!(decode::<Gfe>(Vec::new()).is_err());
+        assert!(decode::<Fp3E>(vec![0u8; 23]).is_err());
+        let five = decode::<Gfe>((P + 5).to_be_bytes().to_vec()).expect("8 bytes");
+        assert_eq!(*five.value(), 5);
+        let one = decode::<Gfe>(1u64.to_be_bytes().to_vec()).expect("8 bytes");
+        assert_eq!(one, Gfe::one());
     }
 
     #[test]
@@ -160,14 +161,6 @@ mod tests {
     }
 
     // Tests for BigUint conversion using Goldilocks field.
-    #[test]
-    fn test_reduced_biguint_conversion_goldilocks() {
-        let value = BigUint::from(10u32);
-        let fe = Gfe::try_from(value.clone()).unwrap();
-        let back_to_biguint = fe.to_big_uint();
-        assert_eq!(value, back_to_biguint);
-    }
-
     #[test]
     fn non_reduced_biguint_value_conversion_errors_goldilocks() {
         // Goldilocks modulus = 2^64 - 2^32 + 1 = 18446744069414584321

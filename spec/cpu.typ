@@ -53,7 +53,9 @@ Similarly, since `next_pc` will propagate through the memory argument and be loo
 in the instruction decoding on the next cycle, it is forced to be in the correct range;
 the final value for `next_pc` is similarly fixed by the memory finalization.
 For the auxiliary columns, we need to check the limbs of `res`, since
-`rv1` and `rv2` are enforced by the memory argument, and `rvd` is correct by the correctness of the dependent chips.
+`rv1` and `rv2` are enforced by the memory argument, and `rvd` is correct by the correctness of the dependent chips,
+except on a `JAL`/`JALR` row, where no chip produces it: there `rvd` is also bound to `res`, so the link it writes is two
+range-checked words, which the carry pair computing it as `pc` plus the instruction length needs.
 The ranges of the other auxiliary columns are enforced through later constraints.
 
 #render_constraint_table(chip, config, groups: "range")

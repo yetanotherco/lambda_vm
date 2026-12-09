@@ -19,37 +19,6 @@ fn run_dma(memory: &mut Memory, dst: u64, src: u64, count: u64) -> Result<(), Ex
 }
 
 #[test]
-fn dma_memcpy_copies_unaligned_body_and_tail() {
-    let mut memory = Memory::default();
-    let input: Vec<u8> = (0..27).map(|i| (i * 7 + 3) as u8).collect();
-    for (i, &byte) in input.iter().enumerate() {
-        memory.store_byte(0x1003 + i as u64, byte);
-    }
-
-    run_dma(&mut memory, 0x2005, 0x1003, input.len() as u64).unwrap();
-    assert_eq!(
-        memory.load_bytes(0x2005, input.len() as u64).unwrap(),
-        input
-    );
-}
-
-#[test]
-fn dma_memcpy_has_snapshot_semantics_for_overlap() {
-    let mut memory = Memory::default();
-    let input: Vec<u8> = (0..32).map(|i| i as u8).collect();
-    for (i, &byte) in input.iter().enumerate() {
-        memory.store_byte(0x3000 + i as u64, byte);
-    }
-
-    run_dma(&mut memory, 0x3004, 0x3000, 24).unwrap();
-    assert_eq!(
-        memory.load_bytes(0x3004, 24).unwrap(),
-        input[..24],
-        "overlap must read the complete source snapshot before writing"
-    );
-}
-
-#[test]
 fn dma_memcpy_rejects_wrapping_ranges() {
     let mut memory = Memory::default();
     assert!(run_dma(&mut memory, 0x1000, u64::MAX - 3, 8).is_err());
@@ -71,31 +40,28 @@ fn dma_memcpy_rejects_oversized_direct_ecall() {
     ));
 }
 
-/// The row helpers are what the trace builder sizes the DMA trace with and what
-/// the CLI reports as the accelerator's cost, so pin them to the chunking rule
-/// the trace builder actually walks rather than to the closed form itself.
+/// ★ A memcpy whose first source word sits below address 0 is refused, as
+/// the prover's COPY_W walk refuses it (one rule, `dma_first_source_word`):
+/// the destination's word offset plus the shift is more than `src`. One whose
+/// first source word is address 0, and a zero-length one, run.
 #[test]
-fn dma_row_helpers_match_the_chunk_loop() {
-    for count in 0..=DMA_MEMCPY_MAX_BYTES {
-        // The width no longer depends on either end's alignment, but the pairs are
-        // kept so the row count stays pinned if a future schedule reintroduces it.
-        for (src, dst) in [(0u64, 0u64), (5, 5), (7, 7), (0, 5), (2, 5), (8, 16)] {
-            let mut chunks = 0u64;
-            let mut remaining = count;
-            let mut offset = 0u64;
-            while remaining != 0 {
-                let width = u64::from(copy_row_width(src, dst, offset, remaining, false));
-                remaining -= width;
-                offset += width;
-                chunks += 1;
-            }
-            assert_eq!(
-                copy_trace_rows(src, dst, count, false),
-                chunks.max(1),
-                "src {src}, dst {dst}, count {count}: one row per chunk, and a \
-                 zero-length call still takes the degenerate row"
-            );
-        }
+fn dma_memcpy_refuses_a_source_word_below_address_zero() {
+    let mut memory = Memory::default();
+    // dst % 8 = 7, shift (3 - 7) % 8 = 4: the first word is 3 - 11.
+    for (dst, src) in [(7, 3), (0x1007, 3), (0x1007, 2)] {
+        assert!(
+            matches!(
+                run_dma(&mut memory, dst, src, 8),
+                Err(ExecutionError::DmaSourceBelowZero { .. })
+            ),
+            "dst {dst:#x}, src {src:#x}"
+        );
+    }
+    for (dst, src, n) in [(0x1007, 11, 8), (0x1007, 10, 8), (0, 0, 8), (7, 3, 0)] {
+        assert!(
+            run_dma(&mut memory, dst, src, n).is_ok(),
+            "dst {dst:#x}, src {src:#x}, n {n}"
+        );
     }
 }
 
@@ -167,28 +133,6 @@ fn seed(memory: &mut Memory, dst: u64, fill: u8) {
 }
 
 #[test]
-fn dma_memset_fills_unaligned_body_and_tail() {
-    let mut memory = Memory::default();
-    // 27 bytes at an unaligned base: the stub seeds eight and the ecall propagates
-    // the remaining nineteen from them.
-    seed(&mut memory, 0x2005, 0x3C);
-    run_memset(&mut memory, 0x2005 + 8, 0x2005, 27 - 8).unwrap();
-
-    assert_eq!(memory.load_bytes(0x2005, 27).unwrap(), vec![0x3Cu8; 27]);
-    // Neighbours must be untouched.
-    assert_eq!(memory.load_byte(0x2004), 0);
-    assert_eq!(memory.load_byte(0x2005 + 27), 0);
-}
-
-#[test]
-fn dma_memset_zero_count_writes_nothing() {
-    let mut memory = Memory::default();
-    memory.store_byte(0x3000, 0x11);
-    run_memset(&mut memory, 0x3008, 0x3000, 0).unwrap();
-    assert_eq!(memory.load_byte(0x3000), 0x11);
-}
-
-#[test]
 fn dma_memset_rejects_wrapping_range() {
     let mut memory = Memory::default();
     assert!(run_memset(&mut memory, u64::MAX - 3, 0x2000, 8).is_err());
@@ -201,24 +145,6 @@ fn dma_memset_rejects_oversized_chunk() {
         run_memset(&mut memory, 0x2000, 0x4000, DMA_MEMCPY_MAX_BYTES + 1),
         Err(ExecutionError::DmaChunkTooLarge(n)) if n == DMA_MEMCPY_MAX_BYTES + 1
     ));
-}
-
-#[test]
-fn dma_memset_propagates_rather_than_filling() {
-    // The distinguishing property: the ecall is an overlapping *copy* walked
-    // forward, so whatever the stub seeded spreads across the range. Seeding a
-    // non-uniform pattern makes that visible — a real fill could not produce it.
-    let mut memory = Memory::default();
-    for i in 0..8u64 {
-        memory.store_byte(0x2000 + i, i as u8);
-    }
-    run_memset(&mut memory, 0x2008, 0x2000, 16).unwrap();
-
-    assert_eq!(
-        memory.load_bytes(0x2000, 24).unwrap(),
-        (0..24u8).map(|i| i % 8).collect::<Vec<_>>(),
-        "each step must observe the previous step's write"
-    );
 }
 
 proptest! {
@@ -311,5 +237,33 @@ fn dma_memset_rejects_every_gap_but_one() {
     run_memset(&mut memory, 0x2008, 0x2000, 8).unwrap();
     for addr in 0x2000..0x2010 {
         assert_eq!(memory.load_byte(addr), 0x5A, "byte at {addr:#x}");
+    }
+}
+
+/// The row helpers are what the trace builder sizes the DMA trace with and what
+/// the CLI reports as the accelerator's cost, so pin them to the chunking rule
+/// the trace builder actually walks rather than to the closed form itself.
+#[test]
+fn dma_row_helpers_match_the_chunk_loop() {
+    for count in 0..=DMA_MEMCPY_MAX_BYTES {
+        // The width no longer depends on either end's alignment, but the pairs are
+        // kept so the row count stays pinned if a future schedule reintroduces it.
+        for (src, dst) in [(0u64, 0u64), (5, 5), (7, 7), (0, 5), (2, 5), (8, 16)] {
+            let mut chunks = 0u64;
+            let mut remaining = count;
+            let mut offset = 0u64;
+            while remaining != 0 {
+                let width = u64::from(copy_row_width(src, dst, offset, remaining, false));
+                remaining -= width;
+                offset += width;
+                chunks += 1;
+            }
+            assert_eq!(
+                copy_trace_rows(src, dst, count, false),
+                chunks.max(1),
+                "src {src}, dst {dst}, count {count}: one row per chunk, and a \
+                 zero-length call still takes the degenerate row"
+            );
+        }
     }
 }

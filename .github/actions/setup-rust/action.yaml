@@ -4,7 +4,9 @@ runs:
   using: "composite"
   steps:
 
+    # The 16-core runner has a 600 GB disk: nothing to free there.
     - name: Free Disk Space
+      if: ${{ !startsWith(runner.name, 'lambda-vm-16core') }}
       uses: ./.github/actions/free-disk
 
     - name: Install Rust stable

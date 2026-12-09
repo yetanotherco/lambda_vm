@@ -31,15 +31,9 @@
 #   Env: REBUILD=1 forces a rebuild even if cached binaries exist.
 #        BENCH_FEATURES=<list> cargo features for the cli build (default: jemalloc-stats).
 #          The GPU ABBA workflow passes "jemalloc-stats,prover/cuda" to bench the GPU path.
-#        CONTINUATIONS=1 proves with --continuations (epochs; flat peak memory) on
-#          both sides — needed for large workloads that OOM monolithically.
-#        EPOCH_SIZE_LOG2=<n> continuation epoch size (default 20; min 18).
-#        TX_COUNT=<n> ethrex transfer fixture to prove (default 5; use 20 for a
-#          large continuation trace where GPU-residency wins are visible).
-#          Ignored when WORKLOAD=real.
 #        WORKLOAD=real|synthetic (default real) which block to prove. `real`
 #          fetches the real-block fixture (block identity lives in the Makefile) and
-#          forces --continuations; TX_COUNT and CONTINUATIONS do not apply to it.
+#          uses the block prover. TX_COUNT applies to synthetic fixtures.
 #
 #   On WORKLOAD: a real block is keccak- and trie-bound, while the synthetic option is
 #   N plain transfers — ecrecover-heavy over a near-empty state — so a prover change can
@@ -58,7 +52,8 @@
 #     20      ~1h55m     0.9% / 0.5%
 #     32      ~3h        0.7% / 0.4%
 #
-#   Wall assumes epoch 2^22 (158.8 s per prove, two per pair) plus ~8 min of setup.
+#   Wall assumes 158.8 s per prove (the retired continuation prover's CPU time, not
+#   re-measured for the levels prover), two per pair, plus ~8 min of setup.
 #   The first real ABBA run MEASURES that sd — read it off the `sd` field of the
 #   paired-t line printed below — and this table should be re-pinned to it.
 #
@@ -78,13 +73,6 @@ N_PAIRS="${3:-20}"
 # cli build features. Default matches the CPU bench; the GPU ABBA workflow overrides
 # with "jemalloc-stats,prover/cuda" to exercise the CUDA prover path.
 BENCH_FEATURES="${BENCH_FEATURES:-jemalloc-stats}"
-# Continuation mode: split execution into epochs (flat peak memory) instead of a
-# single monolithic prove. Required for large workloads (e.g. ethrex-20tx) that
-# OOM monolithically, and the only way to bench a per-epoch GPU-residency change
-# at a realistic trace size. When on, both binaries prove with
-# `--continuations --epoch-size-log2 $EPOCH_SIZE_LOG2`.
-CONTINUATIONS="${CONTINUATIONS:-0}"
-EPOCH_SIZE_LOG2="${EPOCH_SIZE_LOG2:-20}"
 # ethrex transfer-count fixture to prove (executor/tests/ethrex_${TX_COUNT}_transfers.bin).
 TX_COUNT="${TX_COUNT:-5}"
 WORKLOAD="${WORKLOAD:-real}"
@@ -92,19 +80,6 @@ case "$WORKLOAD" in
   synthetic|real) ;;
   *) echo "ERROR: WORKLOAD must be 'synthetic' or 'real' (got '$WORKLOAD')." >&2; exit 2 ;;
 esac
-# A real block sits far past the monolithic memory ceiling (~4.9 GB of peak heap per
-# million cycles puts it in the hundreds of GB), so continuations are forced rather
-# than offered: CONTINUATIONS=0 here could only produce an OOM.
-if [ "$WORKLOAD" = "real" ] && [ "$CONTINUATIONS" != "1" ]; then
-  echo "   NOTE: WORKLOAD=real always proves with continuations (monolithic would OOM)."
-  CONTINUATIONS=1
-fi
-if [ "$CONTINUATIONS" = "1" ]; then
-  CONT_ARGS="--continuations --epoch-size-log2 $EPOCH_SIZE_LOG2"
-else
-  CONT_ARGS=""
-fi
-
 ELF_REL="executor/program_artifacts/rust/ethrex.elf"
 # Resolved after the cd to the repo root (WORKLOAD=real reads it from the Makefile).
 INPUT_REL=""
@@ -114,6 +89,16 @@ PROOF="/tmp/abba_proof.bin"
 
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
+
+# Select the command on each tested revision, including pre-rename revisions.
+proof_command() {
+  local bin="$1" command="$2"
+  if "$bin" --help | grep -E '^[[:space:]]+prove-base[[:space:]]' >/dev/null; then
+    printf '%s\n' "$command"
+  else
+    printf '%s-block\n' "$command"
+  fi
+}
 
 # Fail fast on the toolchain the final stats step needs, before the ~30-min build.
 command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 is required (final stats step)." >&2; exit 1; }
@@ -133,7 +118,7 @@ echo "   pairs=$N_PAIRS  (=$((N_PAIRS * 2)) prove runs)"
 # never needs an edit here.
 if [ "$WORKLOAD" = "real" ]; then
   INPUT_REL="$(make -s print-real-block-fixture)"
-  echo "   workload=real  $INPUT_REL  (continuations, epoch 2^$EPOCH_SIZE_LOG2)"
+  echo "   workload=real  $INPUT_REL  (BLAKE3 levels)"
 else
   INPUT_REL="executor/tests/ethrex_${TX_COUNT}_transfers.bin"
   echo "   workload=synthetic  ${TX_COUNT}tx  $INPUT_REL"
@@ -215,8 +200,7 @@ fi
 # --- 3. Interleaved A/B/B/A measurement (fresh CSV -- pre-committed batch) ---
 run_prove() {  # $1=binary -> echoes proving time (s)
   local out t
-  # shellcheck disable=SC2086  # CONT_ARGS is intentionally word-split (0 or 2 args)
-  out="$("$1" prove "$ELF" --private-input "$INPUT" -o "$PROOF" --time $CONT_ARGS 2>&1)"
+  out="$("$1" "$(proof_command "$1" prove)" "$ELF" --input "$INPUT" -o "$PROOF" --time 2>&1)"
   rm -f "$PROOF"
   t="$(printf '%s\n' "$out" | grep -o 'Proving time: [0-9.]*' | awk '{print $3}')"
   if [ -z "$t" ]; then

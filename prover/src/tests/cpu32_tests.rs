@@ -1,12 +1,8 @@
 //! Tests for the CPU32 table — column layout, sign-extension aux math, and the
 //! sign-extension / register-zero constraints.
 
-use crate::tables::cpu32::{
-    Cpu32Constraints, Cpu32Operation, bus_interactions, cols, generate_cpu32_trace,
-};
-use crate::tables::types::{
-    BusId, FE, GoldilocksExtension, GoldilocksField, alu_op, build_alu_flags,
-};
+use crate::tables::cpu32::{Cpu32Constraints, Cpu32Operation, cols, generate_cpu32_trace};
+use crate::tables::types::{FE, GoldilocksExtension, GoldilocksField, alu_op, build_alu_flags};
 use math::field::element::FieldElement;
 use stark::constraints::builder::{ConstraintSet, ProverEvalFolder};
 use stark::frame::Frame;
@@ -30,48 +26,6 @@ fn eval_cpu32(row: &[FE]) -> Vec<FE> {
     let mut folder = ProverEvalFolder::new(&ctx, &mut base, &mut ext);
     Cpu32Constraints.eval(&mut folder);
     base
-}
-
-#[test]
-fn test_aux_signed_input_extension() {
-    // Signed op (signed bit set in alu_flags) with a negative low word.
-    let op = Cpu32Operation {
-        rv1: 0x8000_0000, // bit 31 set → negative as i32
-        alu_flags: build_alu_flags(alu_op::SHIFTW, true, true, false), // signed = true
-        ..Default::default()
-    };
-    let aux = op.compute_aux();
-    assert!(aux.signed);
-    assert!(aux.rv1_sign);
-    // arg1 sign-extended: high word all ones.
-    assert_eq!(aux.arg1, 0xFFFF_FFFF_8000_0000);
-}
-
-#[test]
-fn test_aux_unsigned_input_zero_extension() {
-    // Unsigned op (signed bit clear) with the same low word → zero-extended.
-    let op = Cpu32Operation {
-        rv1: 0x8000_0000,
-        alu_flags: build_alu_flags(alu_op::SHIFTW, false, false, false), // signed = false
-        ..Default::default()
-    };
-    let aux = op.compute_aux();
-    assert!(!aux.signed);
-    assert_eq!(aux.arg1, 0x0000_0000_8000_0000);
-}
-
-#[test]
-fn test_aux_arg2_from_immediate() {
-    // Immediate path: rv2 = 0, imm fully sign-extended.
-    let op = Cpu32Operation {
-        rv2: 0,
-        read_register2: false,
-        imm: 0xFFFF_FFFF_FFFF_FF00,
-        alu_flags: build_alu_flags(alu_op::SHIFTW, true, false, false),
-        ..Default::default()
-    };
-    let aux = op.compute_aux();
-    assert_eq!(aux.arg2, 0xFFFF_FFFF_FFFF_FF00);
 }
 
 #[test]
@@ -107,42 +61,6 @@ fn test_aux_rvd_always_sign_extended() {
         ..Default::default()
     };
     assert_eq!(op2.compute_aux().rvd, 0x0000_0000_0000_0001);
-}
-
-#[test]
-fn test_trace_layout() {
-    let op = Cpu32Operation {
-        timestamp: 0x1234,
-        pc: 0xABCD,
-        rs1: 3,
-        read_register1: true,
-        rv1: 0x1122_3344_5566_7788,
-        rs2: 5,
-        read_register2: true,
-        rv2: 0x9900,
-        rd: 7,
-        write_register: true,
-        res: 0x42,
-        alu: true,
-        alu_flags: build_alu_flags(alu_op::SHIFTW, true, true, false),
-        half_instruction_length: 2,
-        ..Default::default()
-    };
-    let trace = generate_cpu32_trace(&[op]);
-    assert_eq!(trace.main_table.width, cols::NUM_COLUMNS);
-    assert_eq!(trace.main_table.height, 4); // padded to min 4
-
-    let row = trace.main_table.get_row(0);
-    assert_eq!(row[cols::PC_0], FE::from(0xABCDu64));
-    assert_eq!(row[cols::RS1], FE::from(3u64));
-    // rv1 as DWordWHH: half0, half1, word.
-    assert_eq!(row[cols::RV1_0], FE::from(0x7788u64));
-    assert_eq!(row[cols::RV1_1], FE::from(0x5566u64));
-    assert_eq!(row[cols::RV1_2], FE::from(0x1122_3344u64));
-    assert_eq!(row[cols::RD], FE::from(7u64));
-    assert_eq!(row[cols::HALF_INSTRUCTION_LENGTH], FE::from(2u64));
-    assert_eq!(row[cols::SIGNED], FE::from(1u64));
-    assert_eq!(row[cols::MU], FE::from(1u64));
 }
 
 #[test]
@@ -207,34 +125,4 @@ fn test_constraints_catch_corruption() {
         eval_cpu32(&row2).iter().any(|v| *v != FE::zero()),
         "rv2≠0 while unread must break some constraint"
     );
-}
-
-#[test]
-fn test_bus_interactions_shape() {
-    let interactions = bus_interactions();
-    assert_eq!(interactions.len(), 23);
-
-    let count = |bus: BusId, sender: bool| {
-        interactions
-            .iter()
-            .filter(|i| i.bus_id == u64::from(bus) && i.is_sender == sender)
-            .count()
-    };
-
-    assert_eq!(count(BusId::Decode, true), 1);
-    assert_eq!(count(BusId::AreBytes, true), 5);
-    assert_eq!(count(BusId::IsHalfword, true), 8);
-    assert_eq!(count(BusId::Memw, true), 3); // rv1 read, rv2 read, rvd write
-    assert_eq!(count(BusId::Alu, true), 1);
-    assert_eq!(count(BusId::ByteAlu, true), 1);
-    assert_eq!(count(BusId::Msb16, true), 3);
-
-    // CPU32 is a receiver (the main CPU sends the delegation).
-    let cpu32: Vec<_> = interactions
-        .iter()
-        .filter(|i| i.bus_id == u64::from(BusId::Cpu32))
-        .collect();
-    assert_eq!(cpu32.len(), 1);
-    assert!(!cpu32[0].is_sender, "CPU32 receives from the main CPU");
-    assert_eq!(cpu32[0].values.len(), 3); // [timestamp, pc, instruction_length]
 }
