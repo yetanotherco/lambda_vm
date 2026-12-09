@@ -166,13 +166,20 @@ struct BlockArtifacts {
 }
 
 impl BlockArtifacts {
+    /// Runs from `Timeline::drop`: it must not panic, also after a panic
+    /// elsewhere poisoned the lock.
     fn complete(self, summary: String) {
-        let mut retention = self.retention.lock().unwrap();
+        let mut retention = self
+            .retention
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         retention
             .complete
             .insert(self.sequence, (self.dir, summary));
         while retention.complete.len() > RETAINED_BLOCKS {
-            let (_, (dir, summary)) = retention.complete.pop_first().unwrap();
+            let Some((_, (dir, summary))) = retention.complete.pop_first() else {
+                break;
+            };
             if let Err(error) = prune_block(&dir, &summary) {
                 eprintln!("Cannot prune block directory {}: {error}", dir.display());
             }
@@ -1468,5 +1475,29 @@ sleep 5"#,
             fs::read_to_string(run.path().join("blocks.log")).unwrap(),
             "summary 0\n"
         );
+    }
+
+    /// Invariant 7: dropping a block's timeline does not panic when another
+    /// thread's panic poisoned the retention lock.
+    #[test]
+    fn drop_with_a_poisoned_retention_lock_does_not_panic() {
+        let run = tempfile::tempdir().unwrap();
+        let retention = Arc::new(Mutex::new(Retention::default()));
+        let holder = Arc::clone(&retention);
+        let poisoner = thread::spawn(move || {
+            let _guard = holder.lock().unwrap();
+            panic!("poison the retention lock");
+        });
+        assert!(poisoner.join().is_err());
+        assert!(retention.is_poisoned());
+        let mut timeline = Timeline::new(7, None, SystemTime::now());
+        timeline.artifacts = Some(BlockArtifacts {
+            sequence: 1,
+            dir: run.path().join("block-7"),
+            retention: Arc::clone(&retention),
+        });
+        drop(timeline);
+        let retention = retention.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(retention.complete.len(), 1);
     }
 }
