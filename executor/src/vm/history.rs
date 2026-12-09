@@ -19,8 +19,9 @@ use super::{
     flat_memory::{FlatLayout, Region},
     instruction::decoding::Instruction,
     instruction::execution::{
-        DMA_MEMCPY_MAX_BYTES, DMA_MEMCPY_SYSCALL_NUMBER, DMA_MEMSET_SYSCALL_NUMBER,
-        ECREC_SYSCALL_NUMBER, KECCAK256_SYSCALL_NUMBER, SHA256_SYSCALL_NUMBER, copy_row_width,
+        BSWAP64_SYSCALL_NUMBER, DMA_MEMCPY_MAX_BYTES, DMA_MEMCPY_SYSCALL_NUMBER,
+        DMA_MEMSET_SYSCALL_NUMBER, ECREC_SYSCALL_NUMBER, KECCAK256_SYSCALL_NUMBER,
+        SHA256_SYSCALL_NUMBER, copy_row_width,
     },
     logs::Log,
     memory::{
@@ -1062,6 +1063,11 @@ fn ecall_registers(
         n if n == SHA256_SYSCALL_NUMBER => {
             keep(cells, &mut before, 10, ts);
             keep(cells, &mut before, 11, ts);
+        }
+        n if n == BSWAP64_SYSCALL_NUMBER => {
+            // One update of x10 at T: the old value consumed, the swap left.
+            note(&mut before, cells, 10);
+            cells.write(10, log.dst_val, ts);
         }
         _ => {}
     }

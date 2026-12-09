@@ -2240,6 +2240,7 @@ mod tests {
         (SyscallNumbers::Panic, None),
         (SyscallNumbers::Commit, None),
         (SyscallNumbers::Halt, None),
+        (SyscallNumbers::Bswap64, None),
     ];
 
     // `accelerator_of` must match the prover's `CpuOperation::from_log`: count an
