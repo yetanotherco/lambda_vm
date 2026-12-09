@@ -216,9 +216,9 @@ fn run(args: Cli) -> Result<(), String> {
     let sink = make_sink()?;
     std::fs::create_dir_all(&args.work_dir)
         .map_err(|e| format!("cannot create {}: {e}", args.work_dir.display()))?;
-    // Removed if startup fails, so a restart loop cannot fill the disk; kept
-    // once the follower runs. Declared first, it is dropped after the
-    // resident prover that works in it.
+    // Removed if pinning the guest or the prover fails, so a restart loop
+    // cannot fill the disk; kept from the verifier key on, whose failures
+    // name logs inside it.
     let run = tempfile::Builder::new()
         .prefix("run-")
         .tempdir_in(&args.work_dir)
@@ -238,6 +238,7 @@ fn run(args: Cli) -> Result<(), String> {
         converter: args.converter,
         replay: Some(args.replay),
     };
+    let _ = run.keep();
     affinity::initialize();
     let verifier = Verifier::build(&tools, &elf, &run_dir, args.compression)?;
     let verifier = match args.topology {
@@ -276,7 +277,6 @@ fn run(args: Cli) -> Result<(), String> {
         _ => None,
     };
     let follower = start_follower(tools, resident, verifier, make_sink()?, make_sink()?, sink);
-    let _ = run.keep();
     match args.block {
         Some(number) => {
             let timeline = Timeline::new(number, None, std::time::SystemTime::now());
@@ -348,8 +348,8 @@ mod tests {
         assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
-    /// Fable R5 L3: a start that fails after making its run directory
-    /// removes it, so a restart loop cannot fill the disk.
+    /// Fable round 6 L3: a start that fails pinning its tools after making
+    /// its run directory removes it, so a restart loop cannot fill the disk.
     #[test]
     fn a_failed_start_leaves_no_run_directory() {
         let dir = tempfile::tempdir().unwrap();
@@ -373,6 +373,39 @@ mod tests {
         let error = run(args).unwrap_err();
         assert!(error.contains("no-such-cli"), "{error}");
         assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0);
+
+        // Fable round 7 L1: a failed key build keeps the run and the log its
+        // error names.
+        use std::os::unix::fs::PermissionsExt;
+        let cli = dir.path().join("cli");
+        std::fs::write(&cli, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let args = Cli::try_parse_from([
+            "lambda-ethproofs".as_ref(),
+            "--guest".as_ref(),
+            elf.as_os_str(),
+            "--cli".as_ref(),
+            cli.as_os_str(),
+            "--work-dir".as_ref(),
+            work.as_os_str(),
+            "--block".as_ref(),
+            "7".as_ref(),
+            "--cache".as_ref(),
+            "cache.json".as_ref(),
+        ] as [&std::ffi::OsStr; 11])
+        .unwrap();
+        let error = run(args).unwrap_err();
+        assert!(error.contains("verifier-key.log"), "{error}");
+        let runs: Vec<_> = std::fs::read_dir(&work).unwrap().collect();
+        assert_eq!(runs.len(), 1);
+        assert!(
+            runs[0]
+                .as_ref()
+                .unwrap()
+                .path()
+                .join("verifier-key.log")
+                .is_file()
+        );
     }
 
     /// Invariant 6: no credential on argv. The API key has no flag, and an
