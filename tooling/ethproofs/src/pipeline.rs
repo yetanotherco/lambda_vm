@@ -2,10 +2,13 @@
 //! proved, local verification. The prover runs as the `cli` binary, so the
 //! proof and its time are those of the binary we benchmark.
 
-use std::io::{BufReader, Read, Seek, Write};
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -22,6 +25,7 @@ use crate::rpc;
 
 const WITNESS_TOOL_TIMEOUT: Duration = Duration::from_secs(180);
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(120);
+const RETAINED_BLOCKS: usize = 50;
 // Mainnet's canonical hash from KNOWN_CHAINS in executor/src/ethrex_output.rs.
 const MAINNET_CONFIG_HASH: &str =
     "0xde8054a5fce1e2450db9591cf7e54c07a77200849e014bc211d67def16f26586";
@@ -57,7 +61,7 @@ pub struct BlockJob {
     /// The trusted guest ELF (ethrex).
     pub elf: PathBuf,
     pub witness: Witness,
-    /// Receives the input, proof, logs and the full proved body.
+    /// Dedicated directory for this block's input, proof, logs and proved body.
     pub work_dir: PathBuf,
     /// `cli prove --compression` (1 to 4).
     pub compression: u8,
@@ -95,6 +99,7 @@ pub struct Timeline {
     number: u64,
     timestamp: Option<u64>,
     events: [Option<SystemTime>; Event::ALL.len()],
+    artifacts: Option<BlockArtifacts>,
 }
 
 impl Timeline {
@@ -103,6 +108,7 @@ impl Timeline {
             number,
             timestamp,
             events: [None; Event::ALL.len()],
+            artifacts: None,
         };
         timeline.events[Event::HeadSeen as usize] = Some(seen);
         timeline
@@ -135,12 +141,52 @@ impl Drop for Timeline {
             };
             format!("{name}={offset}")
         });
-        eprintln!(
+        let summary = format!(
             "ETHPROOFS TIMELINE {} block_timestamp_utc={timestamp} {}",
             self.number,
             events.join(" ")
         );
+        eprintln!("{summary}");
+        if let Some(artifacts) = self.artifacts.take() {
+            artifacts.complete(summary);
+        }
     }
+}
+
+#[derive(Default)]
+struct Retention {
+    complete: BTreeMap<u64, (PathBuf, String)>,
+}
+
+struct BlockArtifacts {
+    sequence: u64,
+    dir: PathBuf,
+    retention: Arc<Mutex<Retention>>,
+}
+
+impl BlockArtifacts {
+    fn complete(self, summary: String) {
+        let mut retention = self.retention.lock().unwrap();
+        retention
+            .complete
+            .insert(self.sequence, (self.dir, summary));
+        while retention.complete.len() > RETAINED_BLOCKS {
+            let (_, (dir, summary)) = retention.complete.pop_first().unwrap();
+            if let Err(error) = prune_block(&dir, &summary) {
+                eprintln!("Cannot prune block directory {}: {error}", dir.display());
+            }
+        }
+    }
+}
+
+fn prune_block(dir: &Path, summary: &str) -> io::Result<()> {
+    if !dir.try_exists()? {
+        return Ok(());
+    }
+    let log = dir.with_file_name("blocks.log");
+    let mut log = OpenOptions::new().create(true).append(true).open(log)?;
+    writeln!(log, "{summary}")?;
+    fs::remove_dir_all(dir)
 }
 
 fn cache_timestamp(cache: &Path) -> Option<u64> {
@@ -655,6 +701,20 @@ fn prove_input(
 ) -> Result<Proof, String> {
     timeline.mark(Event::ProveStart);
     let proof = match resident {
+        Some(prover) if timeline.artifacts.is_some() => prover
+            .prove(input, job.prove_timeout)
+            .and_then(|mut proof| {
+                let path = job.work_dir.join(format!("proof_{}.bin", job.block_number));
+                fs::rename(&proof.path, &path).map_err(|e| {
+                    format!(
+                        "cannot move resident proof {} to {}: {e}",
+                        proof.path.display(),
+                        path.display()
+                    )
+                })?;
+                proof.path = path;
+                Ok(proof)
+            }),
         Some(prover) => prover.prove(input, job.prove_timeout),
         None => prove_once(job, tools, input),
     };
@@ -772,6 +832,8 @@ pub fn start_follower(
     let (queued, queued_announcer) = start_announcer(Stage::Queued, queued_sink);
     let (proving, proving_announcer) = start_announcer(Stage::Proving, proving_sink);
     let fetcher = thread::spawn(move || {
+        let retention = Arc::new(Mutex::new(Retention::default()));
+        let mut sequence = 0;
         while let Ok(mut newest) = jobs.recv() {
             for next in jobs.try_iter() {
                 eprintln!(
@@ -781,6 +843,12 @@ pub fn start_follower(
                 newest = next;
             }
             let (job, queued, mut timeline) = newest;
+            sequence += 1;
+            timeline.artifacts = Some(BlockArtifacts {
+                sequence,
+                dir: job.work_dir.clone(),
+                retention: Arc::clone(&retention),
+            });
             match prepare(&job, &fetch_tools, &mut timeline) {
                 Ok(prepared) => {
                     if ready.send((job, prepared, queued, timeline)).is_err() {
@@ -865,5 +933,39 @@ pub fn start_follower(
             proving_announcer,
             publisher,
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pruning_keeps_the_latest_fifty_completed_blocks() {
+        let run = tempfile::tempdir().unwrap();
+        let retention = Arc::new(Mutex::new(Retention::default()));
+        let block = |sequence| {
+            let dir = run.path().join(format!("block-{sequence}"));
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("proof.bin"), "proof").unwrap();
+            BlockArtifacts {
+                sequence,
+                dir,
+                retention: Arc::clone(&retention),
+            }
+        };
+
+        let first = block(0);
+        for sequence in 1..=RETAINED_BLOCKS as u64 {
+            block(sequence).complete(format!("summary {sequence}"));
+        }
+        assert!(first.dir.join("proof.bin").exists());
+        first.complete("summary 0".into());
+        assert!(!run.path().join("block-0").exists());
+        assert!(run.path().join("block-1/proof.bin").exists());
+        assert_eq!(
+            fs::read_to_string(run.path().join("blocks.log")).unwrap(),
+            "summary 0\n"
+        );
     }
 }
