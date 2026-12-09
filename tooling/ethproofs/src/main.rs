@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::parser::ValueSource;
+use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand};
 use ethproofs_client::affinity;
 use ethproofs_client::client::{DryRun, Http, Sink};
 use ethproofs_client::payload::{CreateCluster, DeploymentType};
@@ -21,7 +22,8 @@ struct Cli {
     /// Prove this block once, regardless of the follow modulus
     #[arg(long)]
     block: Option<u64>,
-    /// HTTP RPC for Ethereum mainnet, with debug_executionWitness
+    /// HTTP RPC for Ethereum mainnet, with debug_executionWitness. A URL
+    /// with a key goes in the environment variable only
     #[arg(
         long = "rpc.http-url",
         env = "ETHPROOFS_RPC_URL",
@@ -29,8 +31,13 @@ struct Cli {
         default_value = "http://localhost:8545"
     )]
     http_url: String,
-    /// WebSocket RPC for newHeads, otherwise poll HTTP
-    #[arg(long = "rpc.ws-url", conflicts_with = "block")]
+    /// WebSocket RPC for newHeads, otherwise poll HTTP. A URL with a key goes
+    /// in the environment variable only
+    #[arg(
+        long = "rpc.ws-url",
+        env = "ETHPROOFS_RPC_WS_URL",
+        hide_env_values = true
+    )]
     ws_url: Option<String>,
     /// Follow blocks whose number is a multiple of this value
     #[arg(long = "input.block-modulus", default_value_t = 100, value_parser = clap::value_parser!(u64).range(1..))]
@@ -66,19 +73,13 @@ struct Cli {
     /// Time limit for proving one block in seconds
     #[arg(short = 't', long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
     prove_timeout: u64,
-    /// Post the bodies to EthProofs and verify each proof locally after posting
-    #[arg(long = "ethproofs.submit", requires_all = ["api_url", "api_token", "cluster_id"])]
+    /// Post the bodies to EthProofs and verify each proof locally after
+    /// posting. The API key comes from ETHPROOFS_API_KEY only
+    #[arg(long = "ethproofs.submit", requires_all = ["api_url", "cluster_id"])]
     submit: bool,
     /// API base URL, including /api/v0
     #[arg(long = "ethproofs.api-url")]
     api_url: Option<String>,
-    /// API bearer token
-    #[arg(
-        long = "ethproofs.api-token",
-        env = "ETHPROOFS_API_KEY",
-        hide_env_values = true
-    )]
-    api_token: Option<String>,
     /// EthProofs cluster ID (uses 1 for dry runs when omitted)
     #[arg(long = "ethproofs.cluster-id", value_parser = clap::value_parser!(u64).range(1..))]
     cluster_id: Option<u64>,
@@ -104,8 +105,42 @@ enum Command {
     },
 }
 
+/// Secrets never reach argv: an RPC URL given on the command line may not
+/// carry a credential. Providers put keys in the path, the query or the
+/// user info, so only a bare scheme, host and port pass.
+fn check_argv(matches: &ArgMatches) -> Result<(), String> {
+    for (id, flag, variable) in [
+        ("http_url", "--rpc.http-url", "ETHPROOFS_RPC_URL"),
+        ("ws_url", "--rpc.ws-url", "ETHPROOFS_RPC_WS_URL"),
+    ] {
+        if matches.value_source(id) == Some(ValueSource::CommandLine)
+            && matches
+                .get_one::<String>(id)
+                .is_some_and(|url| may_carry_credential(url))
+        {
+            return Err(format!(
+                "{flag} may carry a credential: set {variable} instead"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn may_carry_credential(url: &str) -> bool {
+    Url::parse(url).map_or(true, |url| {
+        !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !matches!(url.path(), "" | "/")
+    })
+}
+
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let matches = Cli::command().get_matches();
+    let cli = check_argv(&matches)
+        .and_then(|()| Cli::from_arg_matches(&matches).map_err(|e| e.to_string()));
+    match cli.and_then(run) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("lambda-ethproofs: {e}");
@@ -173,9 +208,8 @@ fn run(args: Cli) -> Result<(), String> {
         if args.submit {
             Ok(Box::new(Http::new(
                 args.api_url.as_deref().ok_or("give --ethproofs.api-url")?,
-                args.api_token
-                    .clone()
-                    .ok_or("give --ethproofs.api-token or set ETHPROOFS_API_KEY")?,
+                std::env::var("ETHPROOFS_API_KEY")
+                    .map_err(|_| "set ETHPROOFS_API_KEY to submit")?,
             )?))
         } else {
             Ok(Box::new(DryRun::new(std::io::stdout())))
@@ -265,5 +299,39 @@ mod tests {
         assert_eq!(cli.compression, 4);
         assert_eq!(cli.block_modulus, 100);
         assert!(!cli.submit);
+    }
+
+    /// Invariant 6: no credential on argv. The API key has no flag, and an
+    /// RPC URL that may carry a key is refused on the command line.
+    #[test]
+    fn secrets_are_refused_on_the_command_line() {
+        let parse = |extra: &[&str]| {
+            let args = ["lambda-ethproofs", "--guest", "e", "--cli", "c"];
+            Cli::command().try_get_matches_from(args.iter().chain(extra))
+        };
+        assert!(parse(&["--ethproofs.api-token", "secret"]).is_err());
+        for url in [
+            "https://node.example/0123456789abcdef/",
+            "https://node.example/v2?key=abc",
+            "https://user:pass@node.example",
+            "wss://node.example/ws/0123456789abcdef",
+        ] {
+            let flag = if url.starts_with("wss") {
+                "--rpc.ws-url"
+            } else {
+                "--rpc.http-url"
+            };
+            let error = check_argv(&parse(&[flag, url]).unwrap()).unwrap_err();
+            assert!(error.contains("may carry a credential"), "{error}");
+            assert!(!error.contains("example"), "{error}");
+        }
+        for url in ["http://localhost:8545", "ws://127.0.0.1:8546/"] {
+            let flag = if url.starts_with("ws") {
+                "--rpc.ws-url"
+            } else {
+                "--rpc.http-url"
+            };
+            check_argv(&parse(&[flag, url]).unwrap()).unwrap();
+        }
     }
 }

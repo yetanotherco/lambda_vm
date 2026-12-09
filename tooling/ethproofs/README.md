@@ -18,14 +18,16 @@ Put `ethrex-replay` on `PATH` or pass its binary path with `--replay`. The clien
 ## Run
 
 ```bash
+export ETHPROOFS_RPC_URL=...      # the HTTP RPC endpoint
 tooling/ethproofs/target/release/lambda-ethproofs \
-  --rpc.http-url "$ETHPROOFS_RPC_URL" \
   --guest executor/program_artifacts/rust/ethrex_gp2.elf \
   --cli target/release/cli \
   --converter tooling/gp2-input/target/release/gp2-input
 ```
 
-The client follows new heads via `--rpc.ws-url` when supplied and polls `eth_blockNumber` every 250 ms otherwise, fetching the header when the height changes. While a selected height is the tip, the poller reads its header on every poll, so a block replaced at that height is admitted. If no new head arrives for 90 seconds, the client logs `ETHPROOFS NO NEW HEAD`, forgets the highest head seen (so a wrong, too-high number cannot stop it) and, over WebSocket, reconnects; a subscription not acknowledged within 10 seconds also reconnects. It selects observed heights divisible by `--input.block-modulus` (default 100). Witness fetching and conversion run while the resident prover handles another block. No stage waits for the next one: a head the fetcher has not taken yet gives way to a newer head, a prepared input the prover has not taken gives way to a newer input, and at most four proofs wait for the publisher. Each skipped block is logged. `--block <N>` proves a single height regardless of the modulus. With `--block`, `--cache <path>` can supply a witness already on disk.
+Secrets come from the environment only, never from argv: `ETHPROOFS_RPC_URL` (HTTP RPC), `ETHPROOFS_RPC_WS_URL` (WebSocket RPC) and `ETHPROOFS_API_KEY`. `--rpc.http-url` and `--rpc.ws-url` accept only a URL without a path, query or credentials, such as a local node's; the client refuses any other on the command line. Child processes get none of the three variables.
+
+The client follows new heads over the WebSocket RPC when one is set and polls `eth_blockNumber` every 250 ms otherwise, fetching the header when the height changes. While a selected height is the tip, the poller reads its header on every poll, so a block replaced at that height is admitted. If no new head arrives for 90 seconds, the client logs `ETHPROOFS NO NEW HEAD`, forgets the highest head seen (so a wrong, too-high number cannot stop it) and, over WebSocket, reconnects; a subscription not acknowledged within 10 seconds also reconnects. It selects observed heights divisible by `--input.block-modulus` (default 100). Witness fetching and conversion run while the resident prover handles another block. No stage waits for the next one: a head the fetcher has not taken yet gives way to a newer head, a prepared input the prover has not taken gives way to a newer input, and at most four proofs wait for the publisher. Each skipped block is logged. `--block <N>` proves a single height regardless of the modulus. With `--block`, `--cache <path>` can supply a witness already on disk.
 
 The follower announces `queued` after selecting a head for witness preparation and `proving` when proving starts. Status posts run on their own threads and never hold up fetching or proving; when they fall behind, a waiting post gives way to a newer block's, with a log line. Neither the prover nor the publisher waits for a status answer. A queued 409 that has arrived when the prover selects the input prevents proving, and a queued or proving 409 that has arrived when the proof is ready prevents publication. A failed, dropped or unanswered status post does not stop the block. The selected head's hash, the converted block's hash and the hash in the proof's public output must agree: a witness for another block is refused before the proving post, unless the chain confirms it is the canonical block that replaced the head, which is then proved. The canonical hash is read again before every `proved` send, retries included. When a finished proof is dropped because its block was replaced, the follower re-admits the canonical block at that height once, unless a newer head has arrived. If a block is skipped or witness preparation fails, the follower logs it locally. The client uses `gp2-input` to convert the witness and sends the input to a resident `cli prove --inputs -` process. It reads the proof file and uses the proving time and cycle count from the prover in the `proved` payload. After submitting the payload or printing it in a dry run, the client verifies the proof against mainnet's chain configuration with `cli verify --verifier-key` using a key built once from the guest ELF. A verification failure logs `ETHPROOFS VERIFY FAILED AFTER POST` with the block number, proof ID if provided, and reason. The follower continues with the next block.
 
@@ -37,7 +39,7 @@ The payload's `proving_time` is the CLI's proving clock in milliseconds for both
 
 ## Submit
 
-Add `--ethproofs.submit --ethproofs.api-url <API_URL> --ethproofs.cluster-id <ID>` and set `ETHPROOFS_API_KEY` or use `--ethproofs.api-token <TOKEN>`. Dry runs use cluster ID 1 when omitted. `cluster-payload` prints the body for registering a cluster.
+Add `--ethproofs.submit --ethproofs.api-url <API_URL> --ethproofs.cluster-id <ID>` and set `ETHPROOFS_API_KEY`. Dry runs use cluster ID 1 when omitted. `cluster-payload` prints the body for registering a cluster.
 
 `cargo test --manifest-path tooling/ethproofs/Cargo.toml` exercises the submission flow against a local mock server with fake proving tools.
 

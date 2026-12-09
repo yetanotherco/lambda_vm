@@ -285,6 +285,7 @@ pub(crate) fn without_secrets(command: &mut Command) -> &mut Command {
     command
         .env_remove("ETHPROOFS_API_KEY")
         .env_remove("ETHPROOFS_RPC_URL")
+        .env_remove("ETHPROOFS_RPC_WS_URL")
         .env_remove("SLACK_WEBHOOK_URL")
 }
 
