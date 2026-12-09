@@ -1027,6 +1027,7 @@ impl<'a> FinishPlan<'a> {
             mut ecrec_ops,
             word_rows,
         } = ops;
+        let rnd_len = keccak_ops.len();
         // The ECREC witnesses the walkers handed to the pool, in place.
         let joined = super::resolve_deferred_ecrec(
             &mut ecdas_ops,
@@ -1187,12 +1188,7 @@ impl<'a> FinishPlan<'a> {
                 jumpdest: &word_rows.jumpdest,
                 max_rows,
                 num_padding_rows,
-                padding_byte_checks: padding_byte_checks(
-                    shift_ops.len(),
-                    keccak_ops.len(),
-                    max_rows,
-                    skip,
-                ),
+                padding_byte_checks: padding_byte_checks(shift_ops.len(), rnd_len, max_rows, skip),
                 mode: P4Mode::of(skip),
             };
             let page = page.as_deref().map(|p| p as _);
@@ -1262,7 +1258,7 @@ impl<'a> FinishPlan<'a> {
 
         // Every table the plan builds, counted without building one.
         let tails = skip.tails;
-        let keccak_rnd = match (keccak_ops.len(), skip.keccak_rnd_rows) {
+        let keccak_rnd = match (rnd_len, skip.keccak_rnd_rows) {
             (n, 0) => usize::from(n > 0),
             (0, _) => 0,
             (n, rows) => {
@@ -1420,7 +1416,7 @@ impl<'a> FinishPlan<'a> {
             (
                 "KECCAK_RND",
                 skip.keccak_rnd_rows,
-                keccak_ops.len() * 24,
+                rnd_len * 24,
                 table_counts.keccak_rnd,
             ),
             (
@@ -2824,7 +2820,8 @@ impl<'a> FinishPlan<'a> {
         if keccak_w_split() {
             build_stamps::mark("p5 KECCAK_W split by rows");
         }
-        let byte_checks = padding_byte_checks(shift_ops.len(), keccak_ops.len(), max_rows, &skip);
+        let rnd_len = keccak_ops.len();
+        let byte_checks = padding_byte_checks(shift_ops.len(), rnd_len, max_rows, &skip);
         let p4_mode = P4Mode::of(&skip);
         // BITWISE's lookups from LT's, BRANCH's and BYTEWISE's tables as each
         // is built, the other sources counted beside the rest's builds.
@@ -2963,7 +2960,7 @@ impl<'a> FinishPlan<'a> {
                 }),
             });
         }
-        let num_keccak = shared.keccak_ops.len();
+        let num_keccak = rnd_len;
         units.push(Unit::Build {
             family: family("KECCAK_RC"),
             rows: keccak_rc::NUM_ROWS,

@@ -1141,7 +1141,7 @@ fn the_early_statement_is_the_final_one() {
         // argues local lookups proves a proof of its own kind.
         if format.local_lookups() {
             crate::block_whir::prove_block_whir_local_observed_early(
-                &elf,
+                elf.as_slice().into(),
                 &[],
                 &opts,
                 &format,
@@ -1153,7 +1153,7 @@ fn the_early_statement_is_the_final_one() {
             .map(|_| ())
         } else {
             crate::block_whir::prove_block_whir_observed_early(
-                &elf,
+                elf.as_slice().into(),
                 &[],
                 &opts,
                 &format,

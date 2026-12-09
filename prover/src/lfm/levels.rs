@@ -384,7 +384,7 @@ pub(crate) fn level_plan_measured(
     measure: bool,
 ) -> Result<WhirBlockPlan, String> {
     level_plan_with(
-        elf,
+        elf.into(),
         proof_options,
         format,
         statement,
@@ -400,7 +400,7 @@ pub(crate) fn level_plan_measured(
 /// [`level_plan_measured`]'s (a verifier never measures).
 #[allow(clippy::too_many_arguments)]
 fn level_plan_with(
-    elf: &[u8],
+    program: crate::block_whir::BlockProgram<'_>,
     proof_options: &crate::ProofOptions,
     format: &crate::block_whir::BlockFormat,
     statement: crate::block_whir::BlockStatement<'_>,
@@ -411,7 +411,7 @@ fn level_plan_with(
     crate::base_only::refuse_recursion()?;
     check_base(&format.zf.base)?;
     let plan = WhirBlockPlan::derive_blake3_with_share_from(
-        elf,
+        program,
         proof_options,
         format,
         statement,
@@ -2965,7 +2965,7 @@ fn verifier_level_plan_with(
     key: KeyMode<'_>,
 ) -> Result<WhirBlockPlan, String> {
     level_plan_with(
-        elf,
+        elf.into(),
         proof_options,
         format,
         statement,
@@ -4376,6 +4376,14 @@ pub struct LevelsRun {
 }
 
 impl LevelsRun {
+    /// The levels clock when the final proof is in memory.
+    pub fn proving_seconds(&self) -> f64 {
+        self.times
+            .levels
+            .last()
+            .map_or(self.times.base, |level| level.end)
+    }
+
     /// Padded rows committed in the base proof for crypto calls, summed by table kind.
     pub fn call_table_rows(&self) -> Vec<(&'static str, usize)> {
         use crate::call_tables::CallTable;
@@ -4609,6 +4617,38 @@ pub(super) fn prove_block_levels_format(
     last: LastLevel,
     stream_wrap: bool,
 ) -> Result<LevelsRun, String> {
+    crate::base_only::refuse_recursion()?;
+    prove_block_levels_program(
+        elf.into(),
+        input,
+        base_options,
+        format,
+        options,
+        stop,
+        beside,
+        build_beside,
+        greedy_lean_tail,
+        last,
+        stream_wrap,
+    )
+}
+
+/// The levels driver with an optional preloaded guest.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prove_block_levels_program(
+    program: crate::block_whir::BlockProgram<'_>,
+    input: &[u8],
+    base_options: &crate::ProofOptions,
+    format: &crate::block_whir::BlockFormat,
+    options: &crate::block_whir::BlockOptions,
+
+    stop: LevelStop,
+    beside: bool,
+    build_beside: bool,
+    greedy_lean_tail: bool,
+    last: LastLevel,
+    stream_wrap: bool,
+) -> Result<LevelsRun, String> {
     use super::executor::{ArenaPiece, StreamedExecution};
     use super::word::LfmWord;
 
@@ -4730,7 +4770,7 @@ pub(super) fn prove_block_levels_format(
             ));
         }
     };
-    let (elf_ref, opts_ref, format_ref) = (elf, base_options, format);
+    let (elf_ref, opts_ref, format_ref) = (program, base_options, format);
     let plan_ref = &plan_cell;
     let mut times = LevelsTimes::default();
     // What level 1's thread hands back: when the plan and the program were
@@ -4829,12 +4869,13 @@ pub(super) fn prove_block_levels_format(
             let make = |statement: &crate::block_whir::OwnedBlockStatement,
                         roots: &[crate::block_whir::PreparedRoots]| {
                 on_program_pool(pool, || -> Result<Made, String> {
-                    let mut plan = level_plan_measured(
+                    let mut plan = level_plan_with(
                         elf_ref,
                         opts_ref,
                         format_ref,
                         statement.view(),
-                        Some(roots),
+                        Some(roots).into(),
+                        None,
                         false,
                     )?;
                     plan.greedy_lean_tail = greedy_lean_tail;
@@ -5166,7 +5207,7 @@ pub(super) fn prove_block_levels_format(
                 statement_early_on.then_some(&observe_early);
             if format.local_lookups() {
                 crate::block_whir::prove_block_whir_local_observed_early(
-                    elf,
+                    program,
                     input,
                     base_options,
                     format,
@@ -5177,7 +5218,7 @@ pub(super) fn prove_block_levels_format(
                 )
             } else {
                 crate::block_whir::prove_block_whir_observed_early(
-                    elf,
+                    program,
                     input,
                     base_options,
                     format,

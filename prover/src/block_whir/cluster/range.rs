@@ -6,7 +6,7 @@ use crate::tables::types::VmTable;
 use stark::multilinear_block::Narrowing;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub(in crate::block_whir) struct Job<'a> {
     pub id: usize,
@@ -14,7 +14,7 @@ pub(in crate::block_whir) struct Job<'a> {
     pub end: usize,
     pub worker: Option<&'a tcp::Worker<'a>>,
     pub clock: Clock,
-    coordinator_failure: Option<&'a std::sync::OnceLock<String>>,
+    coordinator_failure: Option<&'a std::sync::OnceLock<Error>>,
     /// The coordinator commits its own streamed groups.
     coordinator_commits: bool,
     /// Labels by owner ([`Self::with_owner_labels`]), or `None`: a streamed
@@ -43,7 +43,12 @@ pub(in crate::block_whir) struct LateCut {
     placed: std::sync::OnceLock<Vec<usize>>,
     changed: std::sync::Condvar,
     deadline: Instant,
+    /// Set by [`Self::cancel`].
+    cancelled: AtomicBool,
 }
+
+/// How often [`LateCut::follow`] looks for its own cancellation.
+const FOLLOW_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
 impl LateCut {
     pub fn new(deadline: Instant) -> Self {
@@ -52,7 +57,25 @@ impl LateCut {
             placed: std::sync::OnceLock::new(),
             changed: std::sync::Condvar::new(),
             deadline,
+            cancelled: AtomicBool::new(false),
         }
+    }
+
+    /// The attempt's deadline for this cut.
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// No one waits for this cut any more (its range failed or unwound): the
+    /// count pass placing it stops at its next window ([`Self::cancelled`],
+    /// read by its [`super::cut::Stop`]), and so does a [`Self::follow`] of
+    /// another cut.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
     }
 
     /// The cut, `cut`, and every cut the pass placed, `cuts`, which are
@@ -116,7 +139,7 @@ impl LateCut {
     /// this cut as they come, `before` seeing the cut before this cut is
     /// set: a count pass started ahead of its range writes `source`, the
     /// range reads this one. Returns once the cut is set, or at this cut's
-    /// deadline with a failure.
+    /// deadline or its cancellation with a failure.
     pub fn follow(&self, source: &LateCut, before: impl FnOnce(usize)) {
         // Lock order: `source` then `self`; nothing takes them the other way.
         let mut state = source.state.lock().unwrap();
@@ -139,9 +162,42 @@ impl LateCut {
                 self.set(Err("the count pass placed no cut in time".into()));
                 return;
             }
-            state = source.changed.wait_timeout(state, left).unwrap().0;
+            if self.cancelled() {
+                drop(state);
+                self.set(Err("the range's count pass was cancelled".into()));
+                return;
+            }
+            state = source
+                .changed
+                .wait_timeout(state, left.min(FOLLOW_POLL))
+                .unwrap()
+                .0;
         }
     }
+}
+
+/// Runs a range's `build` and, if it fails or unwinds, cancels `late`
+/// ([`LateCut::cancel`]): the count pass placing that cut stops at its next
+/// window, so the scope that joins the pass is not held to the pass's end or
+/// its deadline.
+pub(in crate::block_whir) fn cancel_on_failure<T>(
+    late: Option<&LateCut>,
+    build: impl FnOnce() -> Result<T, Error>,
+) -> Result<T, Error> {
+    struct Guard<'a>(Option<&'a LateCut>);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            if let Some(late) = self.0 {
+                late.cancel();
+            }
+        }
+    }
+    let mut guard = Guard(late);
+    let built = build();
+    if built.is_ok() {
+        guard.0 = None;
+    }
+    built
 }
 
 /// Sets a [`LateCut`] that is still unset when dropped: a count pass that
@@ -243,7 +299,7 @@ impl<'a> Job<'a> {
 
     /// The coordinator commits its streamed groups under owner labels: no
     /// base to wait for; `failure` cancels its build.
-    pub(super) fn with_own_commits(mut self, failure: &'a std::sync::OnceLock<String>) -> Self {
+    pub(super) fn with_own_commits(mut self, failure: &'a std::sync::OnceLock<Error>) -> Self {
         self.coordinator_commits = true;
         self.coordinator_failure = Some(failure);
         self
@@ -1874,6 +1930,7 @@ pub(in crate::block_whir) fn prove_local(
         format,
         by_owner,
     )?;
+    stamps.executor.cycles = metas[cuts.len()].end as u64;
     let verify_base = !by_owner;
     let labels = match cluster_map {
         Some(map) => {
@@ -1901,7 +1958,13 @@ pub(in crate::block_whir) fn prove_local(
         .map(|&(_, n)| n as u8)
         .collect::<Vec<_>>();
     let statement = laid.statement(&heights);
-    let frame = block_frame(statement, elf, opts, format)?;
+    let frame = block_frame_laps(
+        statement,
+        BlockProgram::loaded(elf, program),
+        opts,
+        format,
+        None,
+    )?;
     crate::block_whir::checked_base(&format.zf.base)?;
     {
         let mut parts = Vec::with_capacity(laid.groups.len());
