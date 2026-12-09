@@ -1291,8 +1291,9 @@ fn generate_halves_rows_of<R: EcdasRow + Sync>(
         &bounds,
         |table, range| {
             let table = &mut OutOfLineCells(table);
-            for row_idx in range.start.min(n)..range.end.min(n) {
-                let row = &rows[row_idx];
+            let start = range.start.min(n);
+            for (offset, row) in rows[start..range.end.min(n)].iter().enumerate() {
+                let row_idx = start + offset;
                 let s = row.step_bytes();
                 if check && s.op == DEFERRED_ECREC_OP {
                     note(

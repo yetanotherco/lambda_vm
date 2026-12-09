@@ -416,7 +416,7 @@ fn level_plan_with(
         format,
         statement,
         1,
-        prepared_roots.into(),
+        prepared_roots,
         measure,
         cap_mux,
     )?;
