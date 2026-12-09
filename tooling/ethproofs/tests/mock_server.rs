@@ -744,7 +744,10 @@ fn a_replaced_proof_readmits_the_canonical_block() {
     assert!(follower.enqueue(job, Timeline::new(BLOCK, None, SystemTime::now())));
     let deadline = Instant::now() + Duration::from_secs(10);
     while posts.of("/proofs/proved").is_empty() {
-        assert!(Instant::now() < deadline, "the canonical block was not published");
+        assert!(
+            Instant::now() < deadline,
+            "the canonical block was not published"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
     follower.shutdown().unwrap();
@@ -991,7 +994,10 @@ fn a_proof_for_another_hash_or_profile_is_not_published() {
     let mut wrong_profile = proof();
     wrong_profile[9] = 3;
     for (fixture, refusal) in [
-        (wrong_hash, format!("ETHPROOFS PROOF HASH MISMATCH block {BLOCK}")),
+        (
+            wrong_hash,
+            format!("ETHPROOFS PROOF HASH MISMATCH block {BLOCK}"),
+        ),
         (
             wrong_profile,
             "the proof's compression profile 3 is not the configured 2".into(),

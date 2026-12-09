@@ -157,6 +157,8 @@ impl Drop for Timeline {
 #[derive(Default)]
 struct Retention {
     complete: BTreeMap<u64, (PathBuf, String)>,
+    /// Directories whose removal failed, retried after each later block.
+    failed: VecDeque<(PathBuf, String)>,
 }
 
 struct BlockArtifacts {
@@ -176,12 +178,25 @@ impl BlockArtifacts {
         retention
             .complete
             .insert(self.sequence, (self.dir, summary));
+        let mut due: Vec<_> = retention.failed.drain(..).collect();
         while retention.complete.len() > RETAINED_BLOCKS {
-            let Some((_, (dir, summary))) = retention.complete.pop_first() else {
+            let Some((_, entry)) = retention.complete.pop_first() else {
                 break;
             };
+            due.push(entry);
+        }
+        for (dir, summary) in due {
             if let Err(error) = prune_block(&dir, &summary) {
-                eprintln!("Cannot prune block directory {}: {error}", dir.display());
+                eprintln!(
+                    "Cannot prune block directory {}: {error}; retrying after the next block",
+                    dir.display()
+                );
+                retention.failed.push_back((dir, summary));
+            }
+        }
+        while retention.failed.len() > RETAINED_BLOCKS {
+            if let Some((dir, _)) = retention.failed.pop_front() {
+                eprintln!("ETHPROOFS PRUNE GAVE UP on {}", dir.display());
             }
         }
     }
@@ -195,8 +210,8 @@ const RUN_LOCK: &str = ".lock";
 /// client starting in the same work directory never prunes it.
 pub fn lock_run(run_dir: &Path) -> Result<fs::File, String> {
     let path = run_dir.join(RUN_LOCK);
-    let lock = fs::File::create(&path)
-        .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    let lock =
+        fs::File::create(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
     lock.try_lock()
         .map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
     Ok(lock)
@@ -284,9 +299,15 @@ fn prune_block(dir: &Path, summary: &str) -> io::Result<()> {
     if !dir.try_exists()? {
         return Ok(());
     }
+    // Removed first: a failed removal is retried, and logs its summary once.
+    fs::remove_dir_all(dir)?;
     let log = dir.with_file_name("blocks.log");
-    CappedLog::open(log, LOG_CAP)?.write(format!("{summary}\n").as_bytes())?;
-    fs::remove_dir_all(dir)
+    if let Err(error) = CappedLog::open(log, LOG_CAP)
+        .and_then(|mut log| log.write(format!("{summary}\n").as_bytes()))
+    {
+        eprintln!("Cannot log the pruned block {}: {error}", dir.display());
+    }
+    Ok(())
 }
 
 fn cache_timestamp(cache: &Path) -> Option<u64> {
@@ -582,7 +603,14 @@ fn replay_command(replay: &Path, number: &str, relay_url: &str, cache_dir: &Path
     command
         .env("NO_PROXY", "127.0.0.1")
         .env("no_proxy", "127.0.0.1")
-        .args(["block", number, "--no-zkvm", "--rpc-url", relay_url, "--cache-dir"])
+        .args([
+            "block",
+            number,
+            "--no-zkvm",
+            "--rpc-url",
+            relay_url,
+            "--cache-dir",
+        ])
         .arg(cache_dir);
     command
 }
@@ -1745,5 +1773,46 @@ sleep 5"#,
         log.write(b"efghijklm").unwrap();
         assert_eq!(fs::read(&previous).unwrap(), b"cd");
         assert_eq!(fs::read(&path).unwrap(), b"efghijklm");
+    }
+
+    /// Invariant 5: a directory whose removal failed stays known and is
+    /// removed once that succeeds.
+    #[test]
+    fn a_failed_prune_is_retried() {
+        let run = tempfile::tempdir().unwrap();
+        let retention = Arc::new(Mutex::new(Retention::default()));
+        let block = |sequence| {
+            let dir = run.path().join(format!("block-{sequence}"));
+            fs::create_dir_all(&dir).unwrap();
+            BlockArtifacts {
+                sequence,
+                dir,
+                retention: Arc::clone(&retention),
+            }
+        };
+        // A file where the directory should be: removing it as a directory
+        // fails, as root too.
+        let stuck = run.path().join("block-0");
+        fs::write(&stuck, "not a directory").unwrap();
+        BlockArtifacts {
+            sequence: 0,
+            dir: stuck.clone(),
+            retention: Arc::clone(&retention),
+        }
+        .complete("summary 0".into());
+        for sequence in 1..=RETAINED_BLOCKS as u64 {
+            block(sequence).complete(format!("summary {sequence}"));
+        }
+        assert!(stuck.exists());
+        assert_eq!(retention.lock().unwrap().failed.len(), 1);
+
+        fs::remove_file(&stuck).unwrap();
+        fs::create_dir(&stuck).unwrap();
+        block(RETAINED_BLOCKS as u64 + 1).complete("summary next".into());
+        assert!(!stuck.exists());
+        assert!(!run.path().join("block-1").exists());
+        assert!(retention.lock().unwrap().failed.is_empty());
+        let log = fs::read_to_string(run.path().join("blocks.log")).unwrap();
+        assert_eq!(log, "summary 0\nsummary 1\n");
     }
 }
