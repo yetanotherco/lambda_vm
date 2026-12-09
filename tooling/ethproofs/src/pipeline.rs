@@ -462,7 +462,7 @@ fn prepare(job: &BlockJob, tools: &Tools, timeline: &mut Timeline) -> Result<Pre
 pub struct Verifier {
     path: PathBuf,
     id: String,
-    /// Two-machine proofs are range files, verified with `--statement -`.
+    /// The cluster CLI path verifies the embedded statement with `--statement -`.
     cluster: bool,
 }
 
@@ -494,10 +494,9 @@ impl Verifier {
         })
     }
 
-    /// The verifier of a two-machine prover's range files.
+    /// Use the cluster CLI verifier for both range and one-card files.
     pub fn for_cluster(self) -> Self {
         Self {
-            id: format!("{}:range", self.id),
             cluster: true,
             ..self
         }
@@ -544,7 +543,12 @@ fn finish(
 
     let cycles = Some(cycles);
 
-    let verifier_id = verifier.id.clone();
+    // The range archive is identified by the LVBLOCK3 magic and version 0x83.
+    let verifier_id = if proof.starts_with(b"LVBLOCK3\x83") {
+        format!("{}:range", verifier.id)
+    } else {
+        verifier.id.clone()
+    };
     let proved = Proved::new(
         job.block_ref(),
         proving_time_ms,
