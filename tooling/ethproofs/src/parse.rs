@@ -163,4 +163,26 @@ mod tests {
         );
         assert_eq!(converted("something else"), None);
     }
+
+    /// neon L3: the parser against the real LVBLOCK3 layout. The fixture is
+    /// the first 512 bytes of a version-5, profile-4 proof of mainnet block
+    /// 26587400 written by the prover (`BlockLevelsFile::to_published_bytes`)
+    /// in a 12-08 run; its GP2 output names that block's canonical hash.
+    #[test]
+    fn reads_a_real_published_proof() {
+        let proof = include_bytes!("../tests/fixtures/proof_26587400.prefix");
+        let canonical =
+            block_hash("0x9e3ceece872a9df5252499ab7c8b424145aa7bf6abadb3b6bfc0aea93d6f348f");
+        assert_eq!(proof_profile(proof), Some(4));
+        assert_eq!(proved_hash(proof), canonical);
+        // The range envelope shares the statement layout.
+        let mut range = proof.to_vec();
+        range[8] = 0x83;
+        assert_eq!(proved_hash(&range), canonical);
+        // Another version, or a statement cut short, names no block.
+        range[8] = 6;
+        assert_eq!(proved_hash(&range), None);
+        assert_eq!(proof_profile(&range), None);
+        assert_eq!(proved_hash(&proof[..400]), None);
+    }
 }
