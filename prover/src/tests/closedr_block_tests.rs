@@ -704,3 +704,210 @@ fn closedr_real_block() {
     );
     assert_eq!(verdict, Ok(()));
 }
+
+/// Range 0's traces and header, the cut image (range 1's memory).
+fn prepare_range0(run: &Run, cut: usize) -> (Traces, crate::paged_mem::PagedMem<u8>, RangeHeader) {
+    let (mut traces0, image, exit0) = run.build_range0(cut);
+    let edge_pages: Vec<u64> = traces0.page_configs.iter().map(|c| c.page_base).collect();
+    let header0 = RangeHeader {
+        id: 0,
+        entry: register::register_init_from_entry_point(run.program.entry_point),
+        exit: exit0,
+        halts: false,
+        commit_start: 0,
+        edge_pages: edge_pages.clone(),
+    };
+    traces0.edges = edge_traces(&image, &edge_pages);
+    (traces0, image, header0)
+}
+
+/// Range 1's traces and header from range 0's cut.
+fn prepare_range1(
+    run: &Run,
+    cut: usize,
+    image: crate::paged_mem::PagedMem<u8>,
+    header0: &RangeHeader,
+    committed0: u32,
+) -> (Traces, RangeHeader) {
+    let header1 = |exit: Vec<u32>| RangeHeader {
+        id: 1,
+        entry: header0.exit.clone(),
+        exit,
+        halts: true,
+        commit_start: committed0,
+        edge_pages: header0.edge_pages.clone(),
+    };
+    closedr::set(Some(header1(Vec::new())));
+    let edges1 = edge_traces(&image, &header0.edge_pages);
+    let mut traces1 = run.build_range1(cut, image, header0.exit.clone());
+    closedr::set(None);
+    traces1.edges = edges1;
+    let total = committed0 + traces1.public_output_bytes.len() as u32;
+    (traces1, header1(register::halted_fini(total)))
+}
+
+fn print_stamps(
+    label: &str,
+    build: f64,
+    prove: f64,
+    s: &block_whir::BlockStamps,
+    proof: &BlockWhirProof,
+) {
+    eprintln!(
+        "CLOSEDR PART {label}: build {build:.2}s prove {prove:.2}s (prep {:.2} phase_a {:.2} phase_b {:.2}; \
+         commit end = prep+phase_a = {:.2}s into the prove) tables {} groups {} bytes {}",
+        s.prep,
+        s.phase_a,
+        s.phase_b,
+        s.prep + s.phase_a,
+        proof.table_num_vars.len(),
+        proof.groups.len(),
+        proof_bytes(proof)
+    );
+}
+
+/// One part of a real block on this machine (`CLOSEDR_PART` = `whole`, `0`
+/// or `1`; `CLOSEDR_CUT` cycles, default the middle CPU table boundary),
+/// its proof and header written under `CLOSEDR_OUT`. Range 1 builds range
+/// 0's traces too (for the cut image), unproved and untimed. Skipped without
+/// `CLOSEDR_PART`.
+#[test]
+fn closedr_real_part() {
+    let (Some(part), Some(elf), Some(input)) = (
+        std::env::var("CLOSEDR_PART").ok(),
+        std::env::var_os("CLOSEDR_ELF"),
+        std::env::var_os("CLOSEDR_INPUT"),
+    ) else {
+        eprintln!("CLOSEDR part: CLOSEDR_PART / CLOSEDR_ELF / CLOSEDR_INPUT unset, skipped");
+        return;
+    };
+    let out = std::path::PathBuf::from(std::env::var("CLOSEDR_OUT").expect("CLOSEDR_OUT"));
+    std::fs::create_dir_all(&out).expect("the output directory");
+    let _guard = lock();
+    let run = Run::real(elf.to_str().unwrap(), input.to_str().unwrap());
+    let cut = std::env::var("CLOSEDR_CUT")
+        .ok()
+        .map(|c| c.parse::<usize>().expect("a cycle count"))
+        .unwrap_or_else(|| run.middle_cut());
+    assert_eq!(cut % run.max_rows.cpu, 0, "a cut at a CPU table boundary");
+    eprintln!(
+        "CLOSEDR PART {part}: {} cycles, cut at {cut} (range 0 {cut} cycles, range 1 {})",
+        run.logs.len(),
+        run.logs.len() - cut
+    );
+    let write = |name: &str, proof: &BlockWhirProof, header: Option<&RangeHeader>| {
+        std::fs::write(
+            out.join(format!("{name}.proof")),
+            rkyv::to_bytes::<rkyv::rancor::Error>(proof).unwrap(),
+        )
+        .unwrap();
+        if let Some(h) = header {
+            std::fs::write(
+                out.join(format!("{name}.header")),
+                rkyv::to_bytes::<rkyv::rancor::Error>(h).unwrap(),
+            )
+            .unwrap();
+        }
+    };
+    let repeat: usize = std::env::var("CLOSEDR_REPEAT")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(1);
+    match part.as_str() {
+        "whole" => {
+            for _ in 0..repeat {
+                let (proof, s, build, prove) = run.prove_whole();
+                print_stamps("whole", build, prove, &s, &proof);
+                write("whole", &proof, None);
+            }
+        }
+        "0" => {
+            for _ in 0..repeat {
+                let t = std::time::Instant::now();
+                let (mut traces0, _, header0) = prepare_range0(&run, cut);
+                let build = t.elapsed().as_secs_f64();
+                let t = std::time::Instant::now();
+                let (proof, s) = run
+                    .prove_range(&mut traces0, &header0, &Deviations::default())
+                    .expect("range 0 proves");
+                print_stamps("range0", build, t.elapsed().as_secs_f64(), &s, &proof);
+                write("range0", &proof, Some(&header0));
+            }
+        }
+        "1" => {
+            for _ in 0..repeat {
+                let t = std::time::Instant::now();
+                let (traces0, image, header0) = prepare_range0(&run, cut);
+                let committed0 = traces0.public_output_bytes.len() as u32;
+                drop(traces0);
+                let (mut traces1, header1) = prepare_range1(&run, cut, image, &header0, committed0);
+                let build = t.elapsed().as_secs_f64();
+                let t = std::time::Instant::now();
+                let (proof, s) = run
+                    .prove_range(&mut traces1, &header1, &Deviations::default())
+                    .expect("range 1 proves");
+                print_stamps("range1", build, t.elapsed().as_secs_f64(), &s, &proof);
+                write("range1", &proof, Some(&header1));
+            }
+        }
+        other => panic!("CLOSEDR_PART {other}"),
+    }
+}
+
+/// The pair under `CLOSEDR_OUT` (range0/range1 proofs and headers) and,
+/// when present, the whole proof, verified. Skipped without `CLOSEDR_VERIFY`.
+#[test]
+fn closedr_real_verify() {
+    let (Some(dir), Some(elf)) = (
+        std::env::var_os("CLOSEDR_VERIFY"),
+        std::env::var_os("CLOSEDR_ELF"),
+    ) else {
+        eprintln!("CLOSEDR verify: CLOSEDR_VERIFY / CLOSEDR_ELF unset, skipped");
+        return;
+    };
+    let _guard = lock();
+    let dir = std::path::PathBuf::from(dir);
+    let elf = std::fs::read(elf).unwrap();
+    let format = BlockFormat::production().with_page_run(0);
+    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+    let read_proof = |name: &str| -> BlockWhirProof {
+        let bytes = std::fs::read(dir.join(format!("{name}.proof"))).unwrap();
+        rkyv::from_bytes::<BlockWhirProof, rkyv::rancor::Error>(&bytes).unwrap()
+    };
+    let read_header = |name: &str| -> RangeHeader {
+        let bytes = std::fs::read(dir.join(format!("{name}.header"))).unwrap();
+        rkyv::from_bytes::<RangeHeader, rkyv::rancor::Error>(&bytes).unwrap()
+    };
+    let (p0, p1) = (read_proof("range0"), read_proof("range1"));
+    let (h0, h1) = (read_header("range0"), read_header("range1"));
+    let t = std::time::Instant::now();
+    let verdict = closedr::verify_pair([&p0, &p1], [&h0, &h1], &elf, &opts, &format);
+    eprintln!(
+        "CLOSEDR VERIFY pair: {verdict:?} in {:.2}s; bytes {} + {} = {}; outputs {} + {} bytes",
+        t.elapsed().as_secs_f64(),
+        proof_bytes(&p0),
+        proof_bytes(&p1),
+        proof_bytes(&p0) + proof_bytes(&p1),
+        p0.public_output.len(),
+        p1.public_output.len()
+    );
+    if dir.join("whole.proof").exists() {
+        let w = read_proof("whole");
+        let t = std::time::Instant::now();
+        let ok = block_whir::verify_block_whir_traced(
+            &w,
+            &elf,
+            &opts,
+            &format,
+            stark::multilinear_table::batched::VerifierChecks::ALL,
+        );
+        eprintln!(
+            "CLOSEDR VERIFY whole: {:?} in {:.2}s; bytes {}; output equal to the pair's: {}",
+            ok.as_ref().map(|r| r.is_ok()),
+            t.elapsed().as_secs_f64(),
+            proof_bytes(&w),
+            w.public_output == [p0.public_output.clone(), p1.public_output.clone()].concat()
+        );
+    }
+    assert_eq!(verdict, Ok(()));
+}

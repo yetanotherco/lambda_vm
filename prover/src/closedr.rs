@@ -34,7 +34,7 @@ use crate::tables::page::PageConfig;
 use crate::tables::register;
 
 /// A range's public header.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct RangeHeader {
     /// 0 or 1.
     pub id: u8,
