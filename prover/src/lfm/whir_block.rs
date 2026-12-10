@@ -2621,6 +2621,14 @@ fn route_for(
     if columns.is_empty() {
         return Ok(Route::None);
     }
+    // PoC closed ranges: an EDGE table's one preprocessed column is a page's
+    // OFFSET ramp (the AIR from the verifier's header).
+    if air
+        .name()
+        .starts_with(crate::tables::page_w::edge::NAME_PREFIX)
+    {
+        return Ok(Route::Page(vec![crate::tables::page_w::offset_column()]));
+    }
     match air.name() {
         BITWISE_NAME => Ok(Route::Bitwise),
         KECCAK_RC_NAME | REGISTER_NAME => Ok(Route::ConstMle(columns)),
