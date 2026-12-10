@@ -1425,3 +1425,289 @@ fn closedr_prod_levels() {
         }
     }
 }
+
+// ============================ piece 5 C2: the join ============================
+
+use crate::lfm::cluster_levels::closedr_join::{self as cj, EdgeChecks, RangeLayout};
+use crate::lfm::whir_block::{EdgeWord, LeafChecks, WhirBlockPlan};
+
+/// One range proved by the streamed prover under `format` (the local-lookup
+/// entry under DEFAULT): its proof and header; the process statics cleared.
+fn prove_range_streamed(
+    elf: &[u8],
+    input: &[u8],
+    opts: &ProofOptions,
+    format: &BlockFormat,
+    options: &BlockOptions,
+    id: u8,
+    cut: usize,
+) -> (BlockWhirProof, RangeHeader) {
+    closedr::set(None);
+    closedr::set_prover_range(Some(closedr::ProverRange { id, cut }));
+    let proved = prove_in(elf, input, opts, format, options);
+    let header = closedr::get();
+    closedr::set_prover_range(None);
+    closedr::set(None);
+    let (proof, _) = proved.unwrap_or_else(|e| panic!("range {id} at {cut}: {e:?}"));
+    (proof, header.expect("a header"))
+}
+
+/// A range's levels plan, derived as a verifier derives it: under the
+/// range's header as this thread's context (no process static).
+fn range_plan(
+    elf: &[u8],
+    opts: &ProofOptions,
+    format: &BlockFormat,
+    proof: &BlockWhirProof,
+    header: &RangeHeader,
+) -> WhirBlockPlan {
+    closedr::with_header(Some(header), || {
+        crate::lfm::levels::level_plan_measured(elf, opts, format, proof.statement(), None, false)
+    })
+    .unwrap_or_else(|e| panic!("range {}'s plan: {e}", header.id))
+}
+
+type Leaf = (
+    crate::lfm::wlfm_leg::WlfmChild,
+    crate::lfm::wlfm::WlfmProof,
+    RangeLayout,
+);
+
+fn range_leaf(
+    plan: &WhirBlockPlan,
+    proof: &BlockWhirProof,
+    header: &RangeHeader,
+    checks: LeafChecks,
+) -> Leaf {
+    range_leaf_clocked(plan, proof, header, checks, Default::default())
+}
+
+fn range_leaf_clocked(
+    plan: &WhirBlockPlan,
+    proof: &BlockWhirProof,
+    header: &RangeHeader,
+    checks: LeafChecks,
+    clock: crate::block_whir::cluster::stages::Clock,
+) -> Leaf {
+    closedr::with_header(Some(header), || {
+        cj::prove_range_leaf(plan, header.id, proof, checks, false, clock)
+    })
+    .unwrap_or_else(|e| panic!("range {}'s leaf: {e}", header.id))
+}
+
+fn edge_words(leaf: &Leaf) -> Vec<crate::lfm::LfmWord> {
+    let layout = &leaf.2;
+    let words = &leaf.1.public_words;
+    assert_eq!(words.len(), layout.total(), "a leaf's word count");
+    words[layout.top.total()..]
+        .iter()
+        .map(|(_, w)| *w)
+        .collect()
+}
+
+fn join(a: &Leaf, b: &Leaf, checks: EdgeChecks) -> Result<usize, String> {
+    cj::execute_range_join(
+        &[a.0.clone(), b.0.clone()],
+        &[a.2.clone(), b.2.clone()],
+        &[a.1.clone(), b.1.clone()],
+        checks,
+    )
+    .map(|words| words.len())
+}
+
+/// ★ Piece 5 C2, J1 + J2 on the small program (DEFAULT format, both ranges
+/// on the streamed prover): each range's leaf proves (bound by evaluation to
+/// its own id and range) and publishes its EDGE words, equal word for word
+/// across the ranges whose EDGE groups sit at their own indices; the join
+/// over both executes. Probes: a leaf publishing one EDGE word other than the
+/// one it checked (a root cell, the point, an answer) is refused by the join
+/// and accepted by the join without that kind's assert; range 1 from a later
+/// cut is refused (by its EDGE words or by their layout).
+#[test]
+fn closedr_small_join() {
+    let _guard = lock();
+    let mut run = Run::asm("closedr_two_ranges");
+    let (format, opts, _) = crate::lfm::levels::default_block_base().expect("the default base");
+    run.format = format;
+    run.opts = opts;
+    run.options = super::block_whir_tests::streamed(MaxRowsConfig::small(), 5, 3);
+    run.options.layout_workers = 2;
+    let prove = |id: u8, cut: usize| {
+        prove_range_streamed(
+            &run.elf,
+            &run.private,
+            &run.opts,
+            &run.format,
+            &run.options,
+            id,
+            cut,
+        )
+    };
+    let (p0, h0) = prove(0, 96);
+    let (p1, h1) = prove(1, 96);
+    let plan0 = range_plan(&run.elf, &run.opts, &run.format, &p0, &h0);
+    let plan1 = range_plan(&run.elf, &run.opts, &run.format, &p1, &h1);
+    eprintln!(
+        "CLOSEDR JOIN small: range 0 {} groups, EDGE groups {:?}; range 1 {} groups, EDGE groups {:?}; {} EDGE words",
+        plan0.num_groups(),
+        plan0.edge_groups(),
+        plan1.num_groups(),
+        plan1.edge_groups(),
+        plan0.edge_word_count()
+    );
+    assert_ne!(plan0.id(), plan1.id());
+    assert_eq!(plan0.edge_words(), plan1.edge_words());
+    let l0 = range_leaf(&plan0, &p0, &h0, LeafChecks::ALL);
+    let l1 = range_leaf(&plan1, &p1, &h1, LeafChecks::ALL);
+    assert_eq!(edge_words(&l0), edge_words(&l1), "the EDGE words agree");
+    let words = join(&l0, &l1, EdgeChecks::ALL).expect("the honest join executes");
+    eprintln!("CLOSEDR JOIN small honest: the join publishes {words} words");
+
+    // Each kind of EDGE word: a leaf that publishes another one than it
+    // checked is refused by the join, and accepted without that assert.
+    for kind in [EdgeWord::Root, EdgeWord::Point, EdgeWord::Answer] {
+        let lying = range_leaf(
+            &plan1,
+            &p1,
+            &h1,
+            LeafChecks {
+                edge_lie: Some(kind),
+                ..LeafChecks::ALL
+            },
+        );
+        assert_ne!(edge_words(&l0), edge_words(&lying), "{kind:?} lies");
+        let refused = join(&l0, &lying, EdgeChecks::ALL);
+        let weakened = join(&l0, &lying, EdgeChecks::without(kind));
+        eprintln!(
+            "CLOSEDR JOIN small {kind:?} lie: join {:?}, without the {kind:?} assert {:?}",
+            refused.as_ref().map(|_| ()),
+            weakened.as_ref().map(|_| ())
+        );
+        assert!(refused.is_err(), "the join refuses a {kind:?} lie");
+        assert!(weakened.is_ok(), "the {kind:?} assert is the one refusing");
+    }
+
+    // Range 1 from a later cut against range 0: other EDGE words.
+    let (q1, g1) = prove(1, 128);
+    let later = closedr::with_header(Some(&g1), || {
+        crate::lfm::levels::level_plan_measured(
+            &run.elf,
+            &run.opts,
+            &run.format,
+            q1.statement(),
+            None,
+            false,
+        )
+    });
+    match later {
+        Err(e) => eprintln!("CLOSEDR JOIN small later cut: plan refused ({e})"),
+        Ok(plan) if plan.edge_words() != plan0.edge_words() => {
+            eprintln!(
+                "CLOSEDR JOIN small later cut: EDGE layout differs, the join refuses to build"
+            )
+        }
+        Ok(plan) => {
+            let m1 = range_leaf(&plan, &q1, &g1, LeafChecks::ALL);
+            let refused = join(&l0, &m1, EdgeChecks::ALL);
+            let none = join(&l0, &m1, EdgeChecks::NONE);
+            eprintln!(
+                "CLOSEDR JOIN small later cut: EDGE words equal {}, join {:?}, without EDGE asserts {:?}",
+                edge_words(&l0) == edge_words(&m1),
+                refused.as_ref().map(|_| ()),
+                none.as_ref().map(|_| ())
+            );
+            assert!(refused.is_err());
+            assert!(none.is_ok(), "the EDGE asserts are what refuse it");
+        }
+    }
+}
+
+/// ★ Piece 5 C2, J3a: a real block's two ranges proved one after the other
+/// in this process (base on the streamed prover, DEFAULT format; the range's
+/// leaf), then the join at compression 4's format, built and proved
+/// `CLOSEDR_REPEAT` times. Prints each leaf's and the join's seconds.
+/// `CLOSEDR_ELF`, `CLOSEDR_INPUT`, `CLOSEDR_CUT`; skipped without them.
+#[test]
+fn closedr_real_join() {
+    use crate::lfm::last_level::ProofCompression;
+    let (Some(elf), Some(input), Some(cut)) = (
+        std::env::var_os("CLOSEDR_ELF"),
+        std::env::var_os("CLOSEDR_INPUT"),
+        std::env::var("CLOSEDR_CUT").ok(),
+    ) else {
+        eprintln!("CLOSEDR JOIN real: CLOSEDR_ELF / CLOSEDR_INPUT / CLOSEDR_CUT unset, skipped");
+        return;
+    };
+    let elf = std::fs::read(elf).expect("the ELF");
+    let input = std::fs::read(input).expect("the input");
+    let cut: usize = cut.parse().expect("a cycle count");
+    let repeat: usize = std::env::var("CLOSEDR_REPEAT")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(1);
+    let _guard = lock();
+    let (format, opts, options) =
+        crate::lfm::levels::default_block_base().expect("the default base");
+    let mut leaves = Vec::new();
+    let mut plans = Vec::new();
+    for id in 0..2u8 {
+        let t = std::time::Instant::now();
+        let (proof, header) = prove_range_streamed(&elf, &input, &opts, &format, &options, id, cut);
+        let base = t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
+        let plan = range_plan(&elf, &opts, &format, &proof, &header);
+        let planned = t.elapsed().as_secs_f64();
+        // Twice: the first is cold.
+        let mut leaf = None;
+        for k in 0..2 {
+            let t = std::time::Instant::now();
+            let clock = crate::block_whir::cluster::stages::Clock::reference();
+            leaf = Some(range_leaf_clocked(
+                &plan,
+                &proof,
+                &header,
+                LeafChecks::ALL,
+                clock,
+            ));
+            eprintln!(
+                "CLOSEDR JOIN real range {id} leaf run {k}: {:.2}s (base {base:.2}s, plan {planned:.2}s, {} groups, EDGE groups {:?}, {} EDGE words)",
+                t.elapsed().as_secs_f64(),
+                plan.num_groups(),
+                plan.edge_groups(),
+                plan.edge_word_count()
+            );
+        }
+        leaves.push(leaf.unwrap());
+        plans.push(plan);
+    }
+    assert_eq!(
+        edge_words(&leaves[0]),
+        edge_words(&leaves[1]),
+        "the EDGE words agree"
+    );
+    let format = crate::lfm::cluster_levels::JoinFormat::compression(ProofCompression::Four);
+    let children = [leaves[0].0.clone(), leaves[1].0.clone()];
+    let layouts = [leaves[0].2.clone(), leaves[1].2.clone()];
+    for run in 0..repeat {
+        let clock = crate::block_whir::cluster::stages::Clock::reference();
+        let t = std::time::Instant::now();
+        let level =
+            cj::build_range_join([&plans[0], &plans[1]], &children, &layouts, format, clock)
+                .expect("the join builds");
+        let built = t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
+        let (proof, _) = cj::prove_range_join(
+            &level,
+            &children,
+            [leaves[0].1.clone(), leaves[1].1.clone()],
+            format,
+            clock,
+        )
+        .expect("the join proves");
+        eprintln!(
+            "CLOSEDR JOIN real join run {run}: build {built:.2}s, prove {:.2}s, {} words",
+            t.elapsed().as_secs_f64(),
+            proof.public_words.len()
+        );
+    }
+}

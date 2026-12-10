@@ -2993,3 +2993,7 @@ mod tests;
 #[cfg(all(test, not(feature = "test-security")))]
 #[path = "cluster_levels_pin_tests.rs"]
 mod production_pin;
+
+/// PoC closed ranges: the join of two closed ranges' leaves.
+#[path = "closedr_join.rs"]
+pub(crate) mod closedr_join;
