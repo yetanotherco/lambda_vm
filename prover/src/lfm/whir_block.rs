@@ -1151,6 +1151,121 @@ impl WhirBlockPlan {
         Ok((program, marks.arena_ends))
     }
 
+    /// PoC closed ranges: the EDGE groups, the trailing groups under the
+    /// shared EDGE label (`closedr::edge_from`); empty for a block.
+    pub(crate) fn edge_groups(&self) -> std::ops::Range<usize> {
+        self.closedr_edge_from.map_or(0..0, |first| {
+            first.min(self.num_groups())..self.num_groups()
+        })
+    }
+
+    /// The EDGE words a closed range's leaf publishes after the top's
+    /// ([`Self::closed_range_program`]): per EDGE group, its round-0 roots
+    /// ([`Self::digest_words`] each), its commit-time point's first
+    /// coordinate, its commit-time answers.
+    pub(crate) fn edge_word_count(&self) -> usize {
+        self.edge_words().len()
+    }
+
+    /// The kind of each EDGE word, in publish order.
+    pub(crate) fn edge_words(&self) -> Vec<EdgeWord> {
+        let mut words = Vec::new();
+        for g in self.edge_groups() {
+            let layout = &self.frame.stack_layouts[g];
+            let roots = self.digest_words() * self.trees(layout).len();
+            words.extend(std::iter::repeat_n(EdgeWord::Root, roots));
+            words.push(EdgeWord::Point);
+            words.extend(std::iter::repeat_n(EdgeWord::Answer, layout.num_polys()));
+        }
+        words
+    }
+
+    /// ★ PoC closed ranges: a range's leaf, the join's child. The closed
+    /// block program (every group, the range's bus closed, the top's words
+    /// published), then its EDGE words ([`Self::edge_word_count`]): per EDGE
+    /// group the front's root cells, the commit-time point the leaf opened
+    /// that group at (drawn again from the same prefix and root cells: the
+    /// same value) and the front's answer cells. The leaf opened each EDGE
+    /// group against exactly these cells, so the join, asserting two ranges'
+    /// EDGE words equal, holds both to one codeword per EDGE stack. `checks`
+    /// other than [`LeafChecks::ALL`]: a test's weakened leaf. Refused
+    /// unless the plan is one leaf over every group with EDGE groups.
+    pub(crate) fn closed_range_program(
+        &self,
+        clock: Clock,
+        checks: LeafChecks,
+    ) -> Result<(LfmProgram, Vec<u32>), String> {
+        if self.partition.num_leaves() != 1 {
+            return Err(format!(
+                "a closed range's leaf covers every group; the plan has {} leaves",
+                self.partition.num_leaves()
+            ));
+        }
+        if self.edge_groups().is_empty() {
+            return Err("a closed range's leaf needs EDGE groups".to_string());
+        }
+        let mut b = self.leaf_builder();
+        let mut marks = LeafMarks::default();
+        let front = emit_leaf_body(
+            &mut b,
+            self,
+            self.partition.leaf(0),
+            true,
+            true,
+            checks,
+            Some(&mut marks),
+        )?;
+        let config = &self.frame.config;
+        let dw = self.digest_words();
+        for g in self.edge_groups() {
+            let layout = &self.frame.stack_layouts[g];
+            let root_at = self.root_start(g);
+            let roots =
+                &front.front.carried[dw * root_at..dw * (root_at + self.trees(layout).len())];
+            let point = emit_commit_ood_point(
+                &mut b,
+                &stark::multilinear_block::commit_ood_prefix(self.commit_label(g), layout, config),
+                roots,
+                layout.n_stack(),
+                layout.n_stack() + config.log_blowup,
+            );
+            #[cfg(test)]
+            let lie = checks.edge_lie.filter(|_| g == self.edge_groups().start);
+            #[cfg(not(test))]
+            let lie: Option<EdgeWord> = None;
+            for (k, &cell) in roots.iter().enumerate() {
+                let cell = match lie {
+                    Some(EdgeWord::Root) if k == 0 => b.digest_const([FE::one(); 4]).as_cell(),
+                    _ => cell,
+                };
+                b.public(cell);
+            }
+            let point = match lie {
+                Some(EdgeWord::Point) => {
+                    let one = b.ext_const(&FEE::one());
+                    b.eadd(point[0], one)
+                }
+                _ => point[0],
+            };
+            b.public(point.as_cell());
+            let answer_at = self.answer_start(g);
+            let answers = &front.front.answers[answer_at..answer_at + layout.num_polys()];
+            for (k, &answer) in answers.iter().enumerate() {
+                let answer = match lie {
+                    Some(EdgeWord::Answer) if k == 0 => {
+                        let one = b.ext_const(&FEE::one());
+                        b.eadd(answer, one)
+                    }
+                    _ => answer,
+                };
+                b.public(answer.as_cell());
+            }
+        }
+        let program =
+            finish_leaf_program(b, clock, false)?.with_greedy_lean_tail(self.greedy_lean_tail);
+        Ok((program, marks.arena_ends))
+    }
+
     /// ★ [`Self::closed_block_program`]'s instructions emitted on `b` (a
     /// builder of [`Self::closed_block_builder`]) part by part, the same
     /// stream: `part` is called on the builder after the front, after each
@@ -3124,6 +3239,11 @@ pub struct LeafChecks {
     pub(crate) target: bool,
     #[cfg(test)]
     pub(crate) opening: bool,
+    /// Test only: a closed range's leaf publishes one EDGE word of this kind
+    /// other than the one it checked (the first EDGE group's first), so a
+    /// test shows the join's assert on that kind is the one refusing.
+    #[cfg(test)]
+    pub(crate) edge_lie: Option<EdgeWord>,
 }
 
 impl LeafChecks {
@@ -3132,7 +3252,21 @@ impl LeafChecks {
         target: true,
         #[cfg(test)]
         opening: true,
+        #[cfg(test)]
+        edge_lie: None,
     };
+}
+
+/// PoC closed ranges: the kind of each EDGE word a closed range's leaf
+/// publishes ([`WhirBlockPlan::closed_range_program`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EdgeWord {
+    /// A cell of a round-0 root.
+    Root,
+    /// The commit-time point's first coordinate.
+    Point,
+    /// A commit-time answer.
+    Answer,
 }
 
 /// ★ Emit block leaf `k`: the shared front, then its groups on their forks,
@@ -3315,8 +3449,23 @@ fn emit_leaf_over(
     carrier: bool,
     closed: bool,
     checks: LeafChecks,
-    mut marks: Option<&mut LeafMarks>,
+    marks: Option<&mut LeafMarks>,
 ) -> Result<(), String> {
+    emit_leaf_body(b, plan, groups, carrier, closed, checks, marks).map(drop)
+}
+
+/// [`emit_leaf_over`], returning the leaf's front (its root and answer
+/// cells), which a closed range's leaf publishes from
+/// ([`WhirBlockPlan::closed_range_program`]).
+fn emit_leaf_body(
+    b: &mut LfmBuilder,
+    plan: &WhirBlockPlan,
+    groups: &[usize],
+    carrier: bool,
+    closed: bool,
+    checks: LeafChecks,
+    mut marks: Option<&mut LeafMarks>,
+) -> Result<LeafFront, String> {
     let mut at = 0u32;
     let front = emit_leaf_front(b, plan, &mut at)?;
     if let Some(m) = marks.as_deref_mut() {
@@ -3335,7 +3484,7 @@ fn emit_leaf_over(
     emit_leaf_tail(
         b, plan, &front, &outputs, carrier, closed, checks, at, marks,
     );
-    Ok(())
+    Ok(front)
 }
 
 /// A leaf's front ([`emit_front`]) on the leaf's arena, its hints from `at`.
