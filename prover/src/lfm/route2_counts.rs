@@ -259,6 +259,25 @@ pub(crate) const fn class_step_cap(class: char) -> Option<usize> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test only: on this thread, one class's capacity replaced (the boundary refusal's test: a
+    /// verifier cap of 13 against an admitted 14-step F bin).
+    pub(crate) static CAP_OVERRIDE: std::cell::Cell<Option<(char, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// [`class_step_cap`], or a test's override on this thread.
+fn cap_of(class: char) -> Option<usize> {
+    #[cfg(test)]
+    if let Some((c, cap)) = CAP_OVERRIDE.with(std::cell::Cell::get)
+        && c == class
+    {
+        return Some(cap);
+    }
+    class_step_cap(class)
+}
+
 /// Each group's ladder step capacity under the bounded form: its class's ([`class_step_cap`]),
 /// `None` for the straight classes. Refuses a statement with a bin over its class's capacity.
 pub(crate) fn ladder_caps(
@@ -267,7 +286,7 @@ pub(crate) fn ladder_caps(
 ) -> Result<Vec<Option<usize>>, String> {
     let bins = counted_bins(frame, format)?;
     if let Some((over, cap)) = bins.iter().find_map(|b| {
-        class_step_cap(b.class)
+        cap_of(b.class)
             .filter(|&cap| b.steps.len() > cap)
             .map(|cap| (b, cap))
     }) {
@@ -282,7 +301,7 @@ pub(crate) fn ladder_caps(
     }
     Ok(crate::block_whir::slot_plan::frame_classes(frame)
         .into_iter()
-        .map(|c| c.and_then(class_step_cap))
+        .map(|c| c.and_then(cap_of))
         .collect())
 }
 
@@ -491,5 +510,64 @@ mod tests {
             );
         }
         println!("R2 CLASS caps seen {class_seen:?}");
+    }
+
+    /// ★ Review L2 (R-ROUTE2-R3): the capacity refusal is the production boundary. On the admitted
+    /// run-5 statements (census), the production L1 derivation (`WhirBlockPlan::derive`) accepts
+    /// 26427147 (an F bin of 14 steps, at the F capacity) and refuses it under a verifier F cap of 13,
+    /// naming the bin; likewise 25481021's 13-step W bins under a W cap of 12. Each cap restored
+    /// accepts again.
+    #[test]
+    #[ignore = "needs CENSUS_ELF and CENSUS_FILES (the run-5 proofs)"]
+    fn route2_capacity_refusal_is_the_production_boundary() {
+        use crate::lfm::levels_file::BlockLevelsFile;
+        use crate::lfm::whir_block::WhirBlockPlan;
+        let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let canonical = |block: &str| {
+            let path = std::env::var("CENSUS_FILES")
+                .expect("CENSUS_FILES")
+                .split(':')
+                .find(|p| p.contains(block))
+                .map(str::to_owned)
+                .unwrap_or_else(|| panic!("{block} in CENSUS_FILES"));
+            let bytes = std::fs::read(path).expect("proof");
+            let mut st = BlockLevelsFile::from_published(&bytes, None)
+                .or_else(|_| BlockLevelsFile::from_range_published(&bytes, None))
+                .expect("decode")
+                .1
+                .statement;
+            let raw =
+                crate::block_whir::block_frame(st.view(), &elf, &opts, &format).expect("frame");
+            let sp = crate::block_whir::slot_plan::canonical_order(
+                &crate::block_whir::slot_plan::frame_labels(&raw),
+            );
+            st.groups = crate::block_whir::slot_plan::stated_groups(
+                &st.groups,
+                &sp,
+                raw.local_base.unwrap_or(usize::MAX),
+            );
+            st
+        };
+        for (block, class, cap) in [("26427147", 'F', 13usize), ("25481021", 'W', 12)] {
+            let st = canonical(block);
+            let derive =
+                || WhirBlockPlan::derive(&elf, &opts, &format, st.view(), None).map(|_| ());
+            derive().unwrap_or_else(|e| panic!("{block}: admitted at the production caps: {e}"));
+            CAP_OVERRIDE.with(|c| c.set(Some((class, cap))));
+            let refused = derive();
+            CAP_OVERRIDE.with(|c| c.set(None));
+            let e = refused.expect_err("a bin over the capacity");
+            println!("R2 L2 {block} {class} cap {cap}: {e}");
+            assert!(
+                e.contains(&format!(
+                    "runs {} ladder steps, over the normal profile's {class} capacity {cap}",
+                    cap + 1
+                )),
+                "{block}: {e}"
+            );
+            derive().unwrap_or_else(|e| panic!("{block}: admitted again: {e}"));
+        }
     }
 }

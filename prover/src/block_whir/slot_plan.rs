@@ -2874,6 +2874,71 @@ mod tests {
         layout_of(&l1_build(plan, rows, cuts))
     }
 
+    /// Route 2 T3 inventory: what a tuple pins. Two corpus statements, each slot-packed (piece 1's
+    /// `slot_pack`, the census's own packer: the corpus proofs predate the slot packer); asserts they
+    /// share a tuple, then prints each group's tables as kind@vars side by side and counts the groups
+    /// whose members or heights differ. The tuple is group counts by class and the last tail group's
+    /// polynomials; a K, C or E group's tables sit at nominal heights, so only W, F and page groups
+    /// can differ within one tuple. Measurement only.
+    #[test]
+    #[ignore = "route-2 T3 inventory: needs CENSUS_ELF + CENSUS_FILES (exactly two proofs)"]
+    fn route2_t3_same_tuple_inventory() {
+        let blocks = load();
+        let plans: Vec<(String, SlotPlan)> = blocks
+            .iter()
+            .map(|(block, _, census)| {
+                let tables: Vec<Tab> = census.iter().map(|(_, t)| t.clone()).collect();
+                (block.clone(), slot_pack(&tables).expect("fits"))
+            })
+            .collect();
+        let [(na, a), (nb, b)] = &plans[..] else {
+            panic!("CENSUS_FILES names two proofs")
+        };
+        println!("R2T3 {na} tuple {:?} | {nb} tuple {:?}", a.tuple, b.tuple);
+        assert_eq!(a.tuple, b.tuple, "the pair shares a tuple");
+        let show = |g: &[Tab]| -> Vec<String> {
+            g.iter().map(|t| format!("{}@{}", t.kind, t.vars)).collect()
+        };
+        let groups = |p: &SlotPlan| -> Vec<(char, Vec<String>)> {
+            p.full_groups
+                .iter()
+                .map(|g| ('K', show(g)))
+                .chain(p.tail.iter().map(|g| ('T', show(g))))
+                .chain(std::iter::once(('P', show(&p.page))))
+                .collect()
+        };
+        let (ga, gb) = (groups(a), groups(b));
+        assert_eq!(ga.len(), gb.len(), "one group count");
+        let mut differ = BTreeMap::<char, (usize, usize)>::new();
+        for (g, ((ca, ma), (_, mb))) in ga.iter().zip(&gb).enumerate() {
+            let e = differ.entry(*ca).or_default();
+            e.1 += 1;
+            if ma == mb {
+                println!("R2T3 g{g} {ca}: same ({} tables)", ma.len());
+                continue;
+            }
+            e.0 += 1;
+            let kinds = |m: &[String]| -> Vec<String> {
+                m.iter()
+                    .map(|x| x.split('@').next().unwrap_or("").to_owned())
+                    .collect()
+            };
+            println!(
+                "R2T3 g{g} {ca}: DIFF ({} vs {} tables; kinds {})",
+                ma.len(),
+                mb.len(),
+                if kinds(ma) == kinds(mb) {
+                    "same, heights differ"
+                } else {
+                    "differ"
+                }
+            );
+            println!("R2T3   {na}: {ma:?}");
+            println!("R2T3   {nb}: {mb:?}");
+        }
+        println!("R2T3 groups differing / groups, by class: {differ:?}");
+    }
+
     /// Piece 8b′ (D-ROUTE2-PIECE8-astra, "Repricing after 8b"): price the normal profile on the
     /// PRODUCTION level-1 layout. Real `ProgramRows` by compiler family from the closed-block count
     /// pass (`count_closed_block_parts` + `plan_pieces`, per part: front, each group, tail), laid out by
