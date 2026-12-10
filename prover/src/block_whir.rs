@@ -79,7 +79,7 @@ pub use verifier::*;
 /// Route-2 prototype (branch constant, never an env word): the prover cuts its groups by the slot
 /// plan ([`slot_plan`]): KECCAK_RND's own full groups as today, CPU at 2^21 six a group, every other
 /// table held to the finish and packed into slot tail groups and one page group.
-pub(crate) const ROUTE2_SLOT_GROUPS: bool = true;
+pub(crate) const ROUTE2_SLOT_GROUPS: bool = false;
 
 /// The prover's own choices: none of them is in the proof.
 #[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
