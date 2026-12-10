@@ -242,7 +242,11 @@ pub(crate) fn cluster_plan_from(
     map: Option<&LeafMap>,
 ) -> Result<WhirBlockPlan, String> {
     crate::base_only::refuse_recursion()?;
-    let plan = WhirBlockPlan::derive_blake3_with_share_from(
+    let regime = match map {
+        Some(_) => super::whir_block::LabelRegime::RangeMap,
+        None => super::whir_block::LabelRegime::Block,
+    };
+    let plan = WhirBlockPlan::derive_blake3_regime(
         program,
         options,
         format,
@@ -251,6 +255,7 @@ pub(crate) fn cluster_plan_from(
         prepared,
         false,
         Some(CapMux::Packed),
+        regime,
     )?;
     match map {
         Some(map) => plan.with_cluster_leaf_map(map),

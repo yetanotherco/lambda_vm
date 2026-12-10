@@ -1163,6 +1163,66 @@ pub(crate) fn slot_schedule(frame: &crate::block_whir::BlockFrame) -> Result<Slo
     })
 }
 
+/// Whether route-2 admission governs `format`: the stack its slot classes are sized for, at most
+/// [`MAXP`] polynomials of `2^`[`CAP`] cells a group. A verifier constant, never read from a proof.
+/// Any other format (the fixtures' small stacks) is the generic base: its groups still take class
+/// labels, and it makes no route-2 claim (no statement language, no slot schedule).
+pub(crate) fn route2_governs(format: &crate::block_whir::BlockFormat) -> bool {
+    format.group_polys == MAXP && format.zf.whir_stack.get() == CAP
+}
+
+/// ★ Route-2 admission: the one fallible operation both verifier entries run, the host's
+/// (`verify_block_whir_traced`) and the recursion plan's (`whir_block`'s `derive_under`). Under a
+/// governed format ([`route2_governs`]) the statement's groups must pass [`slot_schedule`]: every
+/// group a class (an F over the cell budget has none), its members within the class's slot
+/// multiplicities and in canonical order, the classes sorted `K* C* W* E* F* P` with exactly one P,
+/// last. Returns each group's commit-time label ([`frame_labels`]), derived from the same accepted
+/// frame.
+pub(crate) fn route2_admit(
+    frame: &crate::block_whir::BlockFrame,
+    format: &crate::block_whir::BlockFormat,
+) -> Result<Vec<usize>, String> {
+    if route2_governs(format) {
+        let schedule =
+            slot_schedule(frame).map_err(|e| format!("route 2 refuses the statement: {e}"))?;
+        check_f_degrees(frame, &schedule.classes)
+            .map_err(|e| format!("route 2 refuses the statement: {e}"))?;
+    }
+    Ok(frame_labels(frame))
+}
+
+/// The F certificate's constraint degree (`D_T = max(d_C + 1, 2)` of a table's batched rule): its
+/// payload bound charges this many evaluations a constraint round. A verifier constant.
+pub(crate) const F_CERT_DMAX: usize = 6;
+
+/// The F certificate's degree premise at admission: every member of an F group has a batched-rule
+/// degree at most [`F_CERT_DMAX`] at its stated height. (The cell premise is [`class_of`]'s
+/// four-polynomial limit.)
+fn check_f_degrees(frame: &crate::block_whir::BlockFrame, classes: &str) -> Result<(), String> {
+    let refs = frame.airs.air_refs();
+    let mut at = 0usize;
+    for (g, (&size, class)) in frame.sizes.iter().zip(classes.chars()).enumerate() {
+        let members = &frame.order[at..at + size];
+        at += size;
+        if class != 'F' {
+            continue;
+        }
+        for &air in members {
+            let (width, vars) = frame.shapes[air];
+            let layout = crate::multilinear_prove::layout_of(refs[air], width, vars)
+                .map_err(|e| format!("group {g}: {e:?}"))?;
+            let degree = stark::multilinear_table::ArgueShape::of(&layout.statement()).degree;
+            if degree > F_CERT_DMAX {
+                return Err(format!(
+                    "group {g}: {} at degree {degree}, past the F certificate's {F_CERT_DMAX}",
+                    refs[air].name()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Today's committed cells: each stated group at its own layout.
 pub(crate) fn today_committed(groups: &[Vec<(usize, usize)>]) -> u128 {
     groups.iter().map(|g| layout(g, None).2).sum()
@@ -1539,6 +1599,15 @@ mod tests {
             if only.as_ref().is_some_and(|o| !o.contains(block)) {
                 continue;
             }
+            // Route-2 admission takes the canonical order (O2); run 5 stated commit order.
+            let st = &{
+                let mut st = st.clone();
+                let f =
+                    crate::block_whir::block_frame(st.view(), &elf, &opts, &format).expect("frame");
+                let canon = canonical_order(&frame_labels(&f));
+                st.groups = stated_groups(&st.groups, &canon, f.local_base.unwrap_or(usize::MAX));
+                st
+            };
             let frame =
                 crate::block_whir::block_frame(st.view(), &elf, &opts, &format).expect("frame");
             let tabs = census_of(&frame);
@@ -1549,8 +1618,18 @@ mod tests {
             let today =
                 WhirBlockPlan::derive(&elf, &opts, &format, st.view(), None).expect("derive today");
             let t1 = t0.elapsed().as_secs_f64();
-            let slot = WhirBlockPlan::derive(&elf, &opts, &format, st2.view(), None)
-                .unwrap_or_else(|e| panic!("{block}: derive slot: {e}"));
+            // Piece 2's specialised slot layout predates the class rules: route-2 admission may
+            // refuse it (the class layout of pieces 4–7 replaced it). Such a block is skipped.
+            let slot = match WhirBlockPlan::derive(&elf, &opts, &format, st2.view(), None) {
+                Ok(slot) => slot,
+                Err(e) if e.contains("route 2 refuses") => {
+                    println!(
+                        "R2P2 {block}: piece 2's layout is outside the admitted language: {e}"
+                    );
+                    continue;
+                }
+                Err(e) => panic!("{block}: derive slot: {e}"),
+            };
             let t2 = t0.elapsed().as_secs_f64() - t1;
             let (c_today, r_today) = chips_total(&today);
             let (c_slot, r_slot) = chips_total(&slot);
@@ -1966,6 +2045,132 @@ mod tests {
     /// order): the classes `ClassTables::split` / `all`, `argue_plan_packed` at the format's cap and
     /// packing, `ladder_steps` at its ladder. Prints slot -> member order, trees, bins, degrees, rounds,
     /// halves and absorb-segment lengths per group, and the block totals.
+    /// ★ Review fix 1 (R-ROUTE2-BUNDLE-astra H1): route-2 admission runs at BOTH verifier entries —
+    /// the host's statement step (`admit_block_statement`, what `verify_block_whir_traced` calls)
+    /// and the recursion plan's derivation (`WhirBlockPlan::derive_blake3_with_share`). On each
+    /// saved statement (re-planned canonically) the honest statement is admitted by the host step;
+    /// unsorted classes, a repeated P group, a no-class group and an over-budget F are refused by
+    /// both, each by the check named.
+    #[test]
+    #[ignore = "route-2 review fix 1: needs CENSUS_ELF + CENSUS_FILES (slot-packed proofs)"]
+    fn route2_admission_at_both_verifier_entries() {
+        use crate::lfm::levels_file::BlockLevelsFile;
+        use crate::lfm::whir_block::WhirBlockPlan;
+        let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        assert!(
+            super::route2_governs(&format),
+            "the product format is route 2's"
+        );
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let host = |st: &crate::block_whir::OwnedBlockStatement| {
+            crate::block_whir::admit_block_statement(st.view(), &elf, &opts, &format)
+                .map(|(_, labels)| labels)
+                .map_err(|e| format!("{e:?}"))
+        };
+        let l1 = |st: &crate::block_whir::OwnedBlockStatement| {
+            WhirBlockPlan::derive_blake3_with_share(
+                &elf,
+                &opts,
+                &format,
+                st.view(),
+                1,
+                None,
+                false,
+                None,
+            )
+            .map(|_| ())
+        };
+        let frame_of = |st: &crate::block_whir::OwnedBlockStatement| {
+            crate::block_whir::block_frame(st.view(), &elf, &opts, &format)
+        };
+        for path in std::env::var("CENSUS_FILES")
+            .expect("CENSUS_FILES")
+            .split(':')
+        {
+            let bytes = std::fs::read(path).expect("proof");
+            let mut st = BlockLevelsFile::from_published(&bytes, None)
+                .or_else(|_| BlockLevelsFile::from_range_published(&bytes, None))
+                .expect("decode")
+                .1
+                .statement;
+            let block = block_of(path);
+            // Run 5 stated commit order; O2's canonical order is the admitted statement. The raw
+            // commit-order statement is refused at both entries.
+            let frame = frame_of(&st).expect("frame");
+            let raw = st.clone();
+            let canon = super::canonical_order(&super::frame_labels(&frame));
+            st.groups =
+                super::stated_groups(&st.groups, &canon, frame.local_base.unwrap_or(usize::MAX));
+            if canon.iter().enumerate().any(|(i, &p)| i != p) {
+                let h = host(&raw).expect_err("commit order refused");
+                assert!(h.contains("route 2 refuses"), "{h}");
+                assert!(l1(&raw).is_err_and(|e| e.contains("route 2 refuses")));
+            }
+            let labels = host(&st).expect("the canonical statement is admitted");
+            let frame = frame_of(&st).expect("frame");
+            assert_eq!(
+                labels,
+                super::frame_labels(&frame),
+                "labels from the admitted frame"
+            );
+            let classes: Vec<char> = super::frame_classes(&frame)
+                .iter()
+                .map(|c| c.expect("every group a class"))
+                .collect();
+            println!(
+                "R2ADM {block} admitted {}",
+                classes.iter().collect::<String>()
+            );
+            // A mutant must reach admission (the frame takes it) and both entries refuse it there.
+            let refuse = |name: &str, m: &crate::block_whir::OwnedBlockStatement, want: &str| {
+                let h = host(m).expect_err(name);
+                let p = l1(m).expect_err(name);
+                println!("R2ADM {block} {name}: host {h} | L1 {p}");
+                assert!(frame_of(m).is_ok(), "{name}: the frame takes it");
+                assert!(
+                    h.contains("route 2 refuses") && h.contains(want),
+                    "{name}: {h}"
+                );
+                assert!(
+                    p.contains("route 2 refuses") && p.contains(want),
+                    "{name}: {p}"
+                );
+            };
+            // Unsorted classes: the first C and the last F group swapped.
+            let c = classes.iter().position(|&k| k == 'C').expect("a C group");
+            let f = classes.iter().rposition(|&k| k == 'F').expect("an F group");
+            let mut m = st.clone();
+            m.groups.swap(c, f);
+            refuse("unsorted classes", &m, "not in canonical order");
+            // Repeated P: the page group split in two (two groups of pages, both P).
+            let pg = st.groups.len() - 1;
+            let mut m = st.clone();
+            let half = m.groups[pg].len() / 2;
+            let tail = m.groups[pg].split_off(half);
+            m.groups.push(tail);
+            refuse("repeated P", &m, "not one page group");
+            // No-class group: the last F group's first table moved into the page group.
+            let mut m = st.clone();
+            let t = m.groups[f].remove(0);
+            m.groups[pg].insert(0, t);
+            refuse("no-class group", &m, "no slot class admits it");
+            // Over-budget F: the two last F groups merged. Past four polynomials the frame's stack
+            // budget refuses it first (both entries build that frame); at four or fewer it is
+            // either a valid F or no class (P2).
+            let f2 = classes[..f]
+                .iter()
+                .rposition(|&k| k == 'F')
+                .expect("two F groups");
+            let mut m = st.clone();
+            let moved = m.groups.remove(f);
+            m.groups[f2].extend(moved);
+            let h = host(&m).expect_err("over-budget F");
+            let p = l1(&m).expect_err("over-budget F");
+            println!("R2ADM {block} over-budget F: host {h} | L1 {p}");
+        }
+    }
+
     #[test]
     #[ignore = "route-2 piece 8a: needs CENSUS_ELF + CENSUS_FILES (slot-packed proofs)"]
     fn route2_piece8a_planner_counts() {
@@ -3375,7 +3580,19 @@ mod tests {
             .iter()
             .map(|(k, v)| mult(k) * v.iter().map(|c| c.meta.1 as u128).max().unwrap_or(0))
             .sum();
-        let dmax = 6u128;
+        // The degree premise: the observed maximum over every admitted variant, at most the
+        // certificate's literal (admission enforces it on every F member: `check_f_degrees`).
+        let observed = pinned
+            .values()
+            .flat_map(|v| v.iter().map(|c| c.meta.2))
+            .max()
+            .expect("F kinds");
+        println!("R2P8B2 F degree observed max {observed} (certificate {F_CERT_DMAX})");
+        assert!(
+            observed <= F_CERT_DMAX,
+            "an F variant past the certificate's degree"
+        );
+        let dmax = F_CERT_DMAX as u128;
         let payloads =
             2 * trees + 5 * rounds + 4 * halves + 2 * claims + row_h as u128 * dmax + factors;
         let draws = 3 * steps + rounds + combine + 2 * row_h as u128 + 1;

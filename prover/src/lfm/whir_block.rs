@@ -547,6 +547,33 @@ impl WhirBlockPlan {
         measure: bool,
         cap_mux: Option<super::merkle_cap::CapMux>,
     ) -> Result<Self, String> {
+        Self::derive_blake3_regime(
+            program,
+            proof_options,
+            format,
+            statement,
+            num_leaves,
+            prepared_roots,
+            measure,
+            cap_mux,
+            LabelRegime::Block,
+        )
+    }
+
+    /// [`Self::derive_blake3_with_share_from`] under `regime`: the block's (route-2 admission, the
+    /// host verifier's labels) or a range map's (its labels replace them; no route-2 claim).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn derive_blake3_regime(
+        program: crate::block_whir::BlockProgram<'_>,
+        proof_options: &crate::ProofOptions,
+        format: &BlockFormat,
+        statement: BlockStatement<'_>,
+        num_leaves: usize,
+        prepared_roots: PreparedRootsFrom<'_>,
+        measure: bool,
+        cap_mux: Option<super::merkle_cap::CapMux>,
+        regime: LabelRegime,
+    ) -> Result<Self, String> {
         if format.zf.base != stark::proof::options::BaseFormat::B3_WHIR {
             return Err(format!(
                 "a BLAKE3 plan is over the 7-round BLAKE3 base, not {:?}",
@@ -562,6 +589,7 @@ impl WhirBlockPlan {
             prepared_roots,
             measure,
             cap_mux,
+            regime,
         )
     }
 
@@ -581,6 +609,7 @@ impl WhirBlockPlan {
         prepared_roots: PreparedRootsFrom<'_>,
         measure: bool,
         cap_mux: Option<super::merkle_cap::CapMux>,
+        regime: LabelRegime,
     ) -> Result<Self, String> {
         let wrap_hash = super::edsl::WrapHash::Blake3;
         // The derivation's seconds by part, for the levels' stamps
@@ -596,6 +625,16 @@ impl WhirBlockPlan {
         }
         let frame = block_frame_laps(statement, program, proof_options, format, None)
             .map_err(|e| format!("statement: {e:?}"))?;
+        // Route 2: the host verifier's admission, the same fallible operation, before anything is
+        // derived from the groups; the labels come from the admitted frame.
+        let route2_labels = match regime {
+            LabelRegime::Block if crate::block_whir::ROUTE2_SLOT_GROUPS => {
+                Some(crate::block_whir::slot_plan::route2_admit(&frame, format)?)
+            }
+            LabelRegime::Block => None,
+            // A range map's labels replace these ([`Self::with_cluster_leaf_map`]).
+            LabelRegime::RangeMap => None,
+        };
         lap(0);
         // Refused before anything else is derived: the leaves argue batched.
         let planning = batched_cap(&frame.config)?;
@@ -904,8 +943,7 @@ impl WhirBlockPlan {
         let partition = partition_groups(&costs, 1);
         // Route 2: each group's commit-time label from its class and rank, the
         // block verifier's derivation (a range map's labels replace these).
-        let commit_labels = crate::block_whir::ROUTE2_SLOT_GROUPS
-            .then(|| crate::block_whir::slot_plan::frame_labels(&frame));
+        let commit_labels = route2_labels;
         let mut plan = Self {
             frame,
             statement_calls,
@@ -4693,4 +4731,13 @@ mod pack_tests {
             })
         );
     }
+}
+
+/// Which commit-label regime a plan derives under: the block's (route-2 admission over the
+/// statement, then the host verifier's class labels) or a range map's (the map's labels, attached
+/// by [`WhirBlockPlan::with_cluster_leaf_map`]; the range regime makes no route-2 claim).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LabelRegime {
+    Block,
+    RangeMap,
 }

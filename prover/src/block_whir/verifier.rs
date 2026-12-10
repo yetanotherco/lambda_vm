@@ -92,6 +92,26 @@ pub(crate) fn block_frame(
     block_frame_laps(statement, elf_bytes.into(), proof_options, format, None)
 }
 
+/// The host verifier's statement step: [`block_frame`], then route-2 admission
+/// ([`slot_plan::route2_admit`](crate::block_whir::slot_plan::route2_admit)) before anything is
+/// built from the groups. Returns the frame and each group's commit-time label, the verifier's own
+/// derivation from the admitted statement (class and rank; positional with route 2 off).
+pub(crate) fn admit_block_statement(
+    statement: BlockStatement<'_>,
+    elf_bytes: &[u8],
+    proof_options: &ProofOptions,
+    format: &BlockFormat,
+) -> Result<(BlockFrame, Vec<usize>), Error> {
+    let frame = block_frame(statement, elf_bytes, proof_options, format)?;
+    let labels = if crate::block_whir::ROUTE2_SLOT_GROUPS {
+        crate::block_whir::slot_plan::route2_admit(&frame, format)
+            .map_err(Error::InvalidTableCounts)?
+    } else {
+        (0..frame.sizes.len()).collect()
+    };
+    Ok((frame, labels))
+}
+
 /// [`block_frame`], with the seconds of its parts pushed onto `laps` when
 /// given: the ELF, the pages, the AIRs, the statement's checks and config,
 /// the groups' stacks.
@@ -503,7 +523,8 @@ pub(crate) fn verify_block_whir_traced(
             format.argue,
         )));
     }
-    let frame = block_frame(proof.statement(), elf_bytes, proof_options, format)?;
+    let (frame, labels) =
+        admit_block_statement(proof.statement(), elf_bytes, proof_options, format)?;
     let BlockFrame {
         airs,
         page_configs,
@@ -602,13 +623,6 @@ pub(crate) fn verify_block_whir_traced(
             buses: &local_bytes::LOCAL_BUSES,
             argues,
         });
-        // Route 2: each group's commit-time label from its class and rank,
-        // the verifier's own derivation from the statement's groups.
-        let labels: Vec<usize> = if crate::block_whir::ROUTE2_SLOT_GROUPS {
-            crate::block_whir::slot_plan::frame_labels(&frame)
-        } else {
-            (0..sizes.len()).collect()
-        };
         multilinear_block::block_verify_labeled::<_, _, _>(
             &proof.proof,
             &proof.commit_ood,
