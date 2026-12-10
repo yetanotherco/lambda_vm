@@ -266,6 +266,9 @@ pub enum PairRefusal {
 /// - range 1's entry file is range 0's exit file (registers, the cut PC in
 ///   x255, the commit index in x254), and its commit start is range 0's
 ///   output length;
+/// - the two outputs, concatenated, are `expected_output` (the block the
+///   caller asks about: a valid pair of another block is refused, not
+///   reported as this one);
 /// - range 1's EDGE pages are exactly range 0's pages, each once, sorted,
 ///   as the verifier derives them from range 0's statement; range 1's other
 ///   pages are zero runtime pages and none is an EDGE page (refused in its
@@ -274,10 +277,20 @@ pub fn verify_pair(
     proofs: [&crate::block_whir::BlockWhirProof; 2],
     headers: [&RangeHeader; 2],
     elf_bytes: &[u8],
+    expected_output: &[u8],
     opts: &crate::ProofOptions,
     format: &crate::block_whir::BlockFormat,
 ) -> Result<(), PairRefusal> {
     let [h0, h1] = headers;
+    let (out0, out1) = (&proofs[0].public_output, &proofs[1].public_output);
+    if out0.len().checked_add(out1.len()) != Some(expected_output.len())
+        || expected_output[..out0.len()] != out0[..]
+        || expected_output[out0.len()..] != out1[..]
+    {
+        return Err(PairRefusal::Header(
+            "the pair's output is not the expected block's",
+        ));
+    }
     let program = executor::elf::Elf::load(elf_bytes)
         .map_err(|_| PairRefusal::Header("the ELF does not load"))?;
     if h0.id != 0 || h1.id != 1 {

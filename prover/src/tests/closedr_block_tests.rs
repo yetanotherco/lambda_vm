@@ -18,6 +18,9 @@ pub(crate) struct Run {
     pub program: Elf,
     pub private: Vec<u8>,
     pub logs: Vec<Log>,
+    /// The run's committed bytes, from the executor: the output a pair of
+    /// this run must show.
+    pub output: Vec<u8>,
     pub max_rows: MaxRowsConfig,
     pub window: usize,
     pub format: BlockFormat,
@@ -59,16 +62,16 @@ impl Run {
     pub fn asm(name: &str) -> Self {
         let elf = crate::test_utils::asm_elf_bytes(name);
         let program = Elf::load(&elf).expect("the ELF loads");
-        let logs = executor::vm::execution::Executor::new(&program, vec![])
+        let ran = executor::vm::execution::Executor::new(&program, vec![])
             .expect("the executor")
             .run()
-            .expect("the run")
-            .logs;
+            .expect("the run");
         Self {
             elf,
             program,
             private: Vec::new(),
-            logs,
+            logs: ran.logs,
+            output: ran.return_values.memory_values,
             max_rows: MaxRowsConfig::small(),
             window: 1 << 3,
             format: BlockFormat::production().with_page_run(0),
@@ -85,11 +88,11 @@ impl Run {
         let private = std::fs::read(input).expect("the input");
         let program = Elf::load(&elf).expect("the ELF loads");
         let t = std::time::Instant::now();
-        let logs = executor::vm::execution::Executor::new(&program, private.clone())
+        let ran = executor::vm::execution::Executor::new(&program, private.clone())
             .expect("the executor")
             .run()
-            .expect("the run")
-            .logs;
+            .expect("the run");
+        let (logs, output) = (ran.logs, ran.return_values.memory_values);
         eprintln!(
             "CLOSEDR real: executed {} cycles in {:.2}s",
             logs.len(),
@@ -104,6 +107,7 @@ impl Run {
             program,
             private,
             logs,
+            output,
             max_rows: options.max_rows.clone(),
             window: 1 << block_whir::BLOCK_WINDOW_LOG2,
             format,
@@ -347,10 +351,21 @@ impl Run {
     }
 
     pub fn verify_pair(&self, pair: &Pair, headers: [&RangeHeader; 2]) -> Result<(), PairRefusal> {
+        self.verify_pair_as(pair, headers, &self.output)
+    }
+
+    /// [`Self::verify_pair`] against `expected` output.
+    pub fn verify_pair_as(
+        &self,
+        pair: &Pair,
+        headers: [&RangeHeader; 2],
+        expected: &[u8],
+    ) -> Result<(), PairRefusal> {
         closedr::verify_pair(
             [&pair.proofs[0], &pair.proofs[1]],
             headers,
             &self.elf,
+            expected,
             &self.opts,
             &self.format,
         )
@@ -555,11 +570,24 @@ fn closedr_small_program_two_ranges() {
         [&pair.proofs[1], &pair.proofs[0]],
         [h0, h1],
         &run.elf,
+        &run.output,
         &run.opts,
         &run.format,
     );
     assert!(swapped.is_err(), "{swapped:?}");
     eprintln!("CLOSEDR small: header probes refused; swapped proofs: {swapped:?}");
+    // The pair checked as another block's (one output byte different, or
+    // one byte more) is refused: a valid pair is not reported as block B.
+    let not_this = Err(PairRefusal::Header(
+        "the pair's output is not the expected block's",
+    ));
+    let mut other = run.output.clone();
+    *other.last_mut().expect("an output") ^= 1;
+    assert_eq!(run.verify_pair_as(&pair, [h0, h1], &other), not_this);
+    let mut longer = run.output.clone();
+    longer.push(0);
+    assert_eq!(run.verify_pair_as(&pair, [h0, h1], &longer), not_this);
+    assert_eq!(run.verify_pair_as(&pair, [h0, h1], &[]), not_this);
 }
 
 /// ★ The hand-over is bound: range 1 starting one EDGE word at another value
@@ -880,8 +908,16 @@ fn closedr_real_verify() {
     };
     let (p0, p1) = (read_proof("range0"), read_proof("range1"));
     let (h0, h1) = (read_header("range0"), read_header("range1"));
+    // The block's output, from the executor on the block's input.
+    let input = std::fs::read(std::env::var_os("CLOSEDR_INPUT").expect("CLOSEDR_INPUT")).unwrap();
+    let expected = executor::vm::execution::Executor::new(&Elf::load(&elf).unwrap(), input)
+        .expect("the executor")
+        .run()
+        .expect("the run")
+        .return_values
+        .memory_values;
     let t = std::time::Instant::now();
-    let verdict = closedr::verify_pair([&p0, &p1], [&h0, &h1], &elf, &opts, &format);
+    let verdict = closedr::verify_pair([&p0, &p1], [&h0, &h1], &elf, &expected, &opts, &format);
     eprintln!(
         "CLOSEDR VERIFY pair: {verdict:?} in {:.2}s; bytes {} + {} = {}; outputs {} + {} bytes",
         t.elapsed().as_secs_f64(),
@@ -910,4 +946,15 @@ fn closedr_real_verify() {
         );
     }
     assert_eq!(verdict, Ok(()));
+    // The same pair as another block's output: refused.
+    let mut other = expected.clone();
+    other[0] ^= 1;
+    let as_other = closedr::verify_pair([&p0, &p1], [&h0, &h1], &elf, &other, &opts, &format);
+    eprintln!("CLOSEDR VERIFY pair as another block: {as_other:?}");
+    assert_eq!(
+        as_other,
+        Err(PairRefusal::Header(
+            "the pair's output is not the expected block's"
+        ))
+    );
 }
