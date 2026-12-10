@@ -1401,7 +1401,10 @@ fn level_more(stop: LevelStop, count: usize, last: &WlfmBuild) -> bool {
     match stop {
         LevelStop::Levels(n) => count < n.clamp(1, MAX_LEVELS),
         LevelStop::Groups(g) => count < MAX_LEVELS && last.artifacts.sizes.len() > g,
-        LevelStop::Wrap { .. } => last.artifacts.prep == WlfmPrep::Digested,
+        LevelStop::Wrap { .. } => {
+            last.artifacts.prep == WlfmPrep::Digested
+                || (pinned_poc() && last.artifacts.prep == WlfmPrep::Stacked)
+        }
     }
 }
 
