@@ -44,8 +44,13 @@ struct Node {
 };
 
 __device__ __forceinline__ Node load_node(const uint64_t *d_nodes, uint64_t i) {
+#if defined(__CUDA_ARCH__)
+    uint64_t w0 = __ldg(&d_nodes[2 * i]);
+    uint64_t w1 = __ldg(&d_nodes[2 * i + 1]);
+#else
     uint64_t w0 = d_nodes[2 * i];
     uint64_t w1 = d_nodes[2 * i + 1];
+#endif
     Node n;
     n.op = (uint32_t)(w0 & 0xFFFFFFFFull);
     n.a = (uint32_t)(w0 >> 32);
@@ -839,11 +844,10 @@ extern "C" __global__ void gather_factor_heads_ext3(uint64_t *const *__restrict_
 
 // Binds the round's variable: `f(j) <- f(j) + r·(f(j + half) − f(j))` for every
 // factor, halving the cube. One thread per (factor, index) pair.
-extern "C" __global__ void sumcheck_fold_ext3(uint64_t *const *__restrict__ d_factors,
-                                              uint64_t half, uint64_t width,
-                                              const uint64_t *__restrict__ d_r) {
+__device__ __forceinline__ void sumcheck_fold_ext3_body(uint64_t *const *__restrict__ d_factors,
+                                                        uint64_t half, uint64_t width,
+                                                        const Fe3 &r) {
     uint64_t total = width * half;
-    Fe3 r = load_ext(d_r);
 #if defined(__CUDA_ARCH__)
     bool half_pow2 = half != 0 && (half & (half - 1)) == 0;
     unsigned half_shift = half_pow2 ? (unsigned)(__ffsll((long long)half) - 1) : 0u;
@@ -866,6 +870,19 @@ extern "C" __global__ void sumcheck_fold_ext3(uint64_t *const *__restrict__ d_fa
         column[j * 3 + 1] = v.b;
         column[j * 3 + 2] = v.c;
     }
+}
+
+extern "C" __global__ void sumcheck_fold_ext3(uint64_t *const *__restrict__ d_factors,
+                                              uint64_t half, uint64_t width,
+                                              const uint64_t *__restrict__ d_r) {
+    sumcheck_fold_ext3_body(d_factors, half, width, load_ext(d_r));
+}
+
+// Same fold with challenge passed by value (avoids a pageable H2D sync per round).
+extern "C" __global__ void sumcheck_fold_ext3_val(uint64_t *const *__restrict__ d_factors,
+                                                  uint64_t half, uint64_t width, uint64_t r0,
+                                                  uint64_t r1, uint64_t r2) {
+    sumcheck_fold_ext3_body(d_factors, half, width, ext3::make(r0, r1, r2));
 }
 
 // ── the fused zerocheck ──────────────────────────────────────────────────────
@@ -946,6 +963,61 @@ __device__ __forceinline__ uint64_t grid_value(const uint64_t *__restrict__ colu
 // is not is kept in `d_violation` (atomicMin), and it adds nothing to `T`.
 // Kept (`keep_corners == 1`, random columns in a test): it adds to `T` like
 // any point.
+__device__ __forceinline__ void zc_reduce_block_to_partial(Fe3 acc, uint64_t *shared,
+                                                           uint64_t *__restrict__ d_partials) {
+#if defined(__CUDA_ARCH__)
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned warps = blockDim.x >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        Fe3 o = ext3::make(__shfl_sync(0xffffffffu, acc.a, (int)(lane ^ off)),
+                           __shfl_sync(0xffffffffu, acc.b, (int)(lane ^ off)),
+                           __shfl_sync(0xffffffffu, acc.c, (int)(lane ^ off)));
+        acc = ext3::add(acc, o);
+    }
+    __syncthreads();
+    if (lane == 0) {
+        shared[warp * 3 + 0] = acc.a;
+        shared[warp * 3 + 1] = acc.b;
+        shared[warp * 3 + 2] = acc.c;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        Fe3 sum = ext3::zero();
+        for (unsigned w = 0; w < warps; w++) {
+            sum = ext3::add(sum, load_ext(shared + w * 3));
+        }
+        uint64_t at = ((uint64_t)blockIdx.y * gridDim.x + blockIdx.x) * 3;
+        d_partials[at + 0] = sum.a;
+        d_partials[at + 1] = sum.b;
+        d_partials[at + 2] = sum.c;
+    }
+#else
+    __syncthreads();
+    shared[threadIdx.x * 3 + 0] = acc.a;
+    shared[threadIdx.x * 3 + 1] = acc.b;
+    shared[threadIdx.x * 3 + 2] = acc.c;
+    __syncthreads();
+    for (uint32_t width = blockDim.x / 2; width > 0; width >>= 1) {
+        if (threadIdx.x < width) {
+            Fe3 sum = ext3::add(load_ext(shared + threadIdx.x * 3),
+                                load_ext(shared + (threadIdx.x + width) * 3));
+            shared[threadIdx.x * 3 + 0] = sum.a;
+            shared[threadIdx.x * 3 + 1] = sum.b;
+            shared[threadIdx.x * 3 + 2] = sum.c;
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        uint64_t at = ((uint64_t)blockIdx.y * gridDim.x + blockIdx.x) * 3;
+        d_partials[at + 0] = shared[0];
+        d_partials[at + 1] = shared[1];
+        d_partials[at + 2] = shared[2];
+    }
+#endif
+}
+
 extern "C" __global__ __launch_bounds__(256) void zc_grid01(
     const uint64_t *const *__restrict__ d_factors, uint64_t q,
     const uint64_t *__restrict__ d_nodes, uint64_t num_nodes,
@@ -953,6 +1025,7 @@ extern "C" __global__ __launch_bounds__(256) void zc_grid01(
     const uint64_t *__restrict__ d_points, const uint64_t *__restrict__ d_eq_r,
     uint64_t *__restrict__ d_slots, uint64_t *__restrict__ d_partials,
     unsigned long long *__restrict__ d_violation, uint32_t keep_corners, uint64_t stride) {
+    extern __shared__ uint64_t shared[];
     uint64_t tid = ((uint64_t)blockIdx.y * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
     uint64_t num_threads = (uint64_t)gridDim.x * gridDim.y * blockDim.x;
     uint64_t *slots = d_slots + tid;
@@ -1012,27 +1085,7 @@ extern "C" __global__ __launch_bounds__(256) void zc_grid01(
         t_acc = ext3::add(t_acc, ext3::mul(load_ext(d_eq_r + x * 3), c));
     }
 
-    extern __shared__ uint64_t shared[];
-    shared[threadIdx.x * 3 + 0] = t_acc.a;
-    shared[threadIdx.x * 3 + 1] = t_acc.b;
-    shared[threadIdx.x * 3 + 2] = t_acc.c;
-    __syncthreads();
-    for (uint32_t width = blockDim.x / 2; width > 0; width >>= 1) {
-        if (threadIdx.x < width) {
-            Fe3 sum = ext3::add(load_ext(shared + threadIdx.x * 3),
-                                load_ext(shared + (threadIdx.x + width) * 3));
-            shared[threadIdx.x * 3 + 0] = sum.a;
-            shared[threadIdx.x * 3 + 1] = sum.b;
-            shared[threadIdx.x * 3 + 2] = sum.c;
-        }
-        __syncthreads();
-    }
-    if (threadIdx.x == 0) {
-        uint64_t at = ((uint64_t)blockIdx.y * gridDim.x + blockIdx.x) * 3;
-        d_partials[at + 0] = shared[0];
-        d_partials[at + 1] = shared[1];
-        d_partials[at + 2] = shared[2];
-    }
+    zc_reduce_block_to_partial(t_acc, shared, d_partials);
 }
 
 // The bus kernels' block: 32 rows (groups) × `blockDim.x / 32` chunks of the
@@ -1232,11 +1285,37 @@ extern "C" __global__ void zc_halve(uint64_t *__restrict__ table, uint64_t half)
     }
 }
 
+// Fused halve of 2 or 3 eq tables in one launch (cuts halve launches 2-3x).
+extern "C" __global__ void zc_halve_many(uint64_t *__restrict__ t0, uint64_t *__restrict__ t1,
+                                         uint64_t *__restrict__ t2, uint32_t has_t2,
+                                         uint64_t half) {
+    for (uint64_t x = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; x < half;
+         x += (uint64_t)gridDim.x * blockDim.x) {
+        Fe3 v0 = ext3::add(load_ext(t0 + x * 3), load_ext(t0 + (x + half) * 3));
+        t0[x * 3 + 0] = v0.a;
+        t0[x * 3 + 1] = v0.b;
+        t0[x * 3 + 2] = v0.c;
+        Fe3 v1 = ext3::add(load_ext(t1 + x * 3), load_ext(t1 + (x + half) * 3));
+        t1[x * 3 + 0] = v1.a;
+        t1[x * 3 + 1] = v1.b;
+        t1[x * 3 + 2] = v1.c;
+        if (has_t2) {
+            Fe3 v2 = ext3::add(load_ext(t2 + x * 3), load_ext(t2 + (x + half) * 3));
+            t2[x * 3 + 0] = v2.a;
+            t2[x * 3 + 1] = v2.b;
+            t2[x * 3 + 2] = v2.c;
+        }
+    }
+}
+
 // A later round, with integer nodes: `gridDim.y` is `num_a + 2` and each block owns
 // one of them. Block row `y < num_a` sums `eq_r[j]·C(j, node[y])`, every factor
 // read at the integer node `k = node[y]` as `lo + k·(hi − lo)` (`lo` itself at
 // `k = 0`); row `num_a + b` sums `eq_rho[j]·L[j + b·half]`. The per-block sums go
 // to `d_partials[(y·gridDim.x + block)·3]`.
+// Hot slots `< smem_slots` live in bank-conflict-free dynamic shared memory; any
+// overflow slot falls back to global `d_slots`. For `num_a <= 4`, `nodes_lo`/`nodes_hi`
+// supply the integer nodes inline (zero H2D sync); otherwise `d_node_ints` is used.
 extern "C" __global__ __launch_bounds__(256, 2) void zc_round_gruen(
     const uint64_t *const *__restrict__ d_factors, uint64_t half,
     const uint64_t *__restrict__ d_nodes, uint64_t num_nodes,
@@ -1244,7 +1323,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void zc_round_gruen(
     const uint32_t *__restrict__ d_node_ints, uint32_t num_a,
     const uint64_t *__restrict__ d_eq_r, const uint64_t *__restrict__ d_eq_rho,
     const uint64_t *__restrict__ d_l, uint64_t *__restrict__ d_slots,
-    uint64_t *__restrict__ d_partials) {
+    uint64_t *__restrict__ d_partials, uint64_t inline_nodes_lo, uint64_t inline_nodes_hi) {
+    extern __shared__ uint64_t shared[];
     uint64_t tid = ((uint64_t)blockIdx.y * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
     uint64_t num_threads = (uint64_t)gridDim.x * gridDim.y * blockDim.x;
     uint64_t *slots = d_slots + tid;
@@ -1253,7 +1333,13 @@ extern "C" __global__ __launch_bounds__(256, 2) void zc_round_gruen(
 
     Fe3 acc = ext3::zero();
     if (blockIdx.y < num_a) {
-        uint32_t k = d_node_ints[blockIdx.y];
+        uint32_t k;
+        if (num_a <= 4u) {
+            uint64_t word = blockIdx.y < 2u ? inline_nodes_lo : inline_nodes_hi;
+            k = (uint32_t)(word >> ((blockIdx.y & 1u) * 32u));
+        } else {
+            k = d_node_ints[blockIdx.y];
+        }
         for (uint64_t j = start; j < half; j += step) {
             Fe3 c = ext3::zero();
             for (uint64_t i = 0; i < num_nodes; i++) {
@@ -1329,27 +1415,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void zc_round_gruen(
         }
     }
 
-    extern __shared__ uint64_t shared[];
-    shared[threadIdx.x * 3 + 0] = acc.a;
-    shared[threadIdx.x * 3 + 1] = acc.b;
-    shared[threadIdx.x * 3 + 2] = acc.c;
-    __syncthreads();
-    for (uint32_t width = blockDim.x / 2; width > 0; width >>= 1) {
-        if (threadIdx.x < width) {
-            Fe3 sum = ext3::add(load_ext(shared + threadIdx.x * 3),
-                                load_ext(shared + (threadIdx.x + width) * 3));
-            shared[threadIdx.x * 3 + 0] = sum.a;
-            shared[threadIdx.x * 3 + 1] = sum.b;
-            shared[threadIdx.x * 3 + 2] = sum.c;
-        }
-        __syncthreads();
-    }
-    if (threadIdx.x == 0) {
-        uint64_t at = ((uint64_t)blockIdx.y * gridDim.x + blockIdx.x) * 3;
-        d_partials[at + 0] = shared[0];
-        d_partials[at + 1] = shared[1];
-        d_partials[at + 2] = shared[2];
-    }
+    zc_reduce_block_to_partial(acc, shared, d_partials);
 }
 
 // ── a GKR layer's rounds with Gruen's split (`crate::gkr::GruenLayer`) ─────────────
@@ -1549,6 +1615,40 @@ __device__ __forceinline__ void gkr_round_gruen_body(
 
     extern __shared__ uint64_t shared[];
     uint32_t rows = want_h0 ? 3 : 2;
+#if defined(__CUDA_ARCH__)
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned warps = blockDim.x >> 5;
+    for (uint32_t row = 0; row < rows; row++) {
+        Fe3 v = row == 0 ? acc1 : row == 1 ? acc2 : acc0;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            Fe3 o = ext3::make(__shfl_sync(0xffffffffu, v.a, (int)(lane ^ off)),
+                               __shfl_sync(0xffffffffu, v.b, (int)(lane ^ off)),
+                               __shfl_sync(0xffffffffu, v.c, (int)(lane ^ off)));
+            v = ext3::add(v, o);
+        }
+        if (lane == 0) {
+            uint64_t idx = ((uint64_t)row * warps + warp) * 3;
+            shared[idx + 0] = v.a;
+            shared[idx + 1] = v.b;
+            shared[idx + 2] = v.c;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (uint32_t row = 0; row < rows; row++) {
+            Fe3 sum = ext3::zero();
+            for (unsigned w = 0; w < warps; w++) {
+                sum = ext3::add(sum, load_ext(shared + ((uint64_t)row * warps + w) * 3));
+            }
+            uint64_t at = ((uint64_t)row * gridDim.x + blockIdx.x) * 3;
+            d_partials[at + 0] = sum.a;
+            d_partials[at + 1] = sum.b;
+            d_partials[at + 2] = sum.c;
+        }
+    }
+#else
     for (uint32_t row = 0; row < rows; row++) {
         Fe3 mine = row == 0 ? acc1 : row == 1 ? acc2 : acc0;
         shared[threadIdx.x * 3 + 0] = mine.a;
@@ -1573,6 +1673,7 @@ __device__ __forceinline__ void gkr_round_gruen_body(
         }
         __syncthreads();
     }
+#endif
     if (SLOT) slot_sums(d_partials, rows, d_ticket, d_slot, seq);
 }
 

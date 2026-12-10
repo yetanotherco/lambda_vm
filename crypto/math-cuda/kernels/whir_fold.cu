@@ -433,15 +433,19 @@ __device__ void whir_lean_round_at(const uint16_t *__restrict__ colmap,
     }
 }
 
+#if defined(__CUDACC__)
+#define WHIR_LAUNCH_BOUNDS(...) __launch_bounds__(__VA_ARGS__)
+#else
+#define WHIR_LAUNCH_BOUNDS(...)
+#endif
+
 // Round `s`'s evaluations at the `num_t` nodes, one partial per (node, block) in
 // `sum_partials_ext3`'s layout. Grid-stride over the `2^(n−s)` rest positions.
-extern "C" __global__ void whir_lean_round(const uint16_t *__restrict__ colmap,
-                                           const uint64_t *__restrict__ shares,
-                                           const uint64_t *__restrict__ eqbuf,
-                                           const uint64_t *__restrict__ data, uint32_t n,
-                                           uint32_t s, const uint64_t *__restrict__ eqc,
-                                           const uint64_t *__restrict__ d_t, uint32_t num_t,
-                                           uint64_t *__restrict__ d_partials) {
+extern "C" __global__ WHIR_LAUNCH_BOUNDS(256, 2) void whir_lean_round(
+    const uint16_t *__restrict__ colmap, const uint64_t *__restrict__ shares,
+    const uint64_t *__restrict__ eqbuf, const uint64_t *__restrict__ data, uint32_t n, uint32_t s,
+    const uint64_t *__restrict__ eqc, const uint64_t *__restrict__ d_t, uint32_t num_t,
+    uint64_t *__restrict__ d_partials) {
     Fe3 acc[WHIR_LEAN_MAX_T];
     for (uint32_t ti = 0; ti < num_t; ++ti) acc[ti] = ext3::zero();
     uint64_t rests = 1ull << (n - s);
@@ -451,6 +455,39 @@ extern "C" __global__ void whir_lean_round(const uint16_t *__restrict__ colmap,
         whir_lean_round_at(colmap, shares, eqbuf, data, n, s, eqc, d_t, num_t, rest, acc);
     }
     extern __shared__ uint64_t shared[];
+#if defined(__CUDA_ARCH__)
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned warp = threadIdx.x >> 5;
+    const unsigned warps = blockDim.x >> 5;
+    for (uint32_t ti = 0; ti < num_t; ++ti) {
+        Fe3 v = acc[ti];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            Fe3 o = ext3::make(__shfl_sync(0xffffffffu, v.a, (int)(lane ^ off)),
+                               __shfl_sync(0xffffffffu, v.b, (int)(lane ^ off)),
+                               __shfl_sync(0xffffffffu, v.c, (int)(lane ^ off)));
+            v = ext3::add(v, o);
+        }
+        if (lane == 0) {
+            shared[warp * 3 + 0] = v.a;
+            shared[warp * 3 + 1] = v.b;
+            shared[warp * 3 + 2] = v.c;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            Fe3 sum = ext3::zero();
+            for (unsigned w = 0; w < warps; ++w) {
+                sum = ext3::add(sum,
+                                ext3::make(shared[w * 3], shared[w * 3 + 1], shared[w * 3 + 2]));
+            }
+            uint64_t at = ((uint64_t)ti * gridDim.x + blockIdx.x) * 3;
+            d_partials[at + 0] = sum.a;
+            d_partials[at + 1] = sum.b;
+            d_partials[at + 2] = sum.c;
+        }
+        __syncthreads();
+    }
+#else
     for (uint32_t ti = 0; ti < num_t; ++ti) {
         shared[threadIdx.x * 3 + 0] = acc[ti].a;
         shared[threadIdx.x * 3 + 1] = acc[ti].b;
@@ -478,6 +515,7 @@ extern "C" __global__ void whir_lean_round(const uint16_t *__restrict__ colmap,
         }
         __syncthreads();
     }
+#endif
 }
 
 // The factors bound at the `bound` challenges so far, materialised:
@@ -493,12 +531,13 @@ __device__ void whir_lean_materialize_at(const uint16_t *__restrict__ colmap,
     Fe3 w_acc = ext3::zero(), f_acc = ext3::zero();
     uint64_t prefixes = 1ull << bound;
     for (uint64_t p = 0; p < prefixes; ++p) {
-        Fe3 c = ext3::make(eqfull[p * 3], eqfull[p * 3 + 1], eqfull[p * 3 + 2]);
         Fe3 w;
         uint64_t f;
-        whir_lean_value(colmap, shares, eqbuf, data, (p << below) | y, w, f);
-        w_acc = ext3::add(w_acc, ext3::mul(c, w));
-        f_acc = ext3::add(f_acc, ext3::mul_base(c, f));
+        if (whir_lean_value_opt(colmap, shares, eqbuf, data, (p << below) | y, w, f)) {
+            Fe3 c = ext3::make(eqfull[p * 3], eqfull[p * 3 + 1], eqfull[p * 3 + 2]);
+            w_acc = ext3::add(w_acc, ext3::mul(c, w));
+            f_acc = ext3::add(f_acc, ext3::mul_base(c, f));
+        }
     }
     w_out = w_acc;
     f_out = f_acc;
@@ -917,4 +956,50 @@ extern "C" __global__ void ext3_limb_scatter(const uint64_t *__restrict__ plane,
     uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     values[i * 3 + limb] = plane[i];
+}
+
+// Fused coalesced 3-plane gather: reads `3·256` contiguous u64s from `values` into shared memory
+// and writes `p0[i], p1[i], p2[i]` coalesced (1 pass instead of 3 strided reads).
+extern "C" __global__ WHIR_LAUNCH_BOUNDS(256) void ext3_limb_gather3(
+    const uint64_t *__restrict__ values, uint64_t n, uint64_t *__restrict__ p0,
+    uint64_t *__restrict__ p1, uint64_t *__restrict__ p2) {
+    __shared__ uint64_t smem[256 * 3];
+    const uint32_t tid = threadIdx.x;
+    const uint64_t base = (uint64_t)blockIdx.x * 256ull;
+    const uint64_t count = base < n ? ((n - base) < 256ull ? (n - base) : 256ull) : 0ull;
+    const uint64_t total_words = count * 3ull;
+    const uint64_t *src = values + base * 3ull;
+    for (uint64_t w = tid; w < total_words; w += 256ull) {
+        smem[w] = src[w];
+    }
+    __syncthreads();
+    if (tid < count) {
+        const uint64_t i = base + tid;
+        p0[i] = smem[tid * 3 + 0];
+        p1[i] = smem[tid * 3 + 1];
+        p2[i] = smem[tid * 3 + 2];
+    }
+}
+
+// Fused coalesced 3-plane scatter: reads `p0[i], p1[i], p2[i]` coalesced into shared memory and
+// writes `3·256` contiguous u64s to `values` (eliminates 3x strided read-modify-write in GDDR7).
+extern "C" __global__ WHIR_LAUNCH_BOUNDS(256) void ext3_limb_scatter3(
+    const uint64_t *__restrict__ p0, const uint64_t *__restrict__ p1,
+    const uint64_t *__restrict__ p2, uint64_t n, uint64_t *__restrict__ values) {
+    __shared__ uint64_t smem[256 * 3];
+    const uint32_t tid = threadIdx.x;
+    const uint64_t base = (uint64_t)blockIdx.x * 256ull;
+    const uint64_t count = base < n ? ((n - base) < 256ull ? (n - base) : 256ull) : 0ull;
+    if (tid < count) {
+        const uint64_t i = base + tid;
+        smem[tid * 3 + 0] = p0[i];
+        smem[tid * 3 + 1] = p1[i];
+        smem[tid * 3 + 2] = p2[i];
+    }
+    __syncthreads();
+    const uint64_t total_words = count * 3ull;
+    uint64_t *dst = values + base * 3ull;
+    for (uint64_t w = tid; w < total_words; w += 256ull) {
+        dst[w] = smem[w];
+    }
 }

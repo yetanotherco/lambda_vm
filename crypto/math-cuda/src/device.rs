@@ -377,6 +377,7 @@ pub struct Backend {
     pub zc_fold2: CudaFunction,
     pub zc_bus_column: CudaFunction,
     pub zc_halve: CudaFunction,
+    pub zc_halve_many: CudaFunction,
     pub zc_round_gruen: CudaFunction,
     // GKR layer rounds used by `crate::gkr::GruenLayer`.
     pub gkr_eq_levels_ext3: CudaFunction,
@@ -404,6 +405,7 @@ pub struct Backend {
     // The input layer from the base columns (`crate::gkr::input_from_columns`).
     pub gkr_input_from_columns: CudaFunction,
     pub sumcheck_fold_ext3: CudaFunction,
+    pub sumcheck_fold_ext3_val: CudaFunction,
     pub mle_fold_base_ext3: CudaFunction,
     pub eq_expand_level_ext3: CudaFunction,
     pub eq_seed_shares_ext3: CudaFunction,
@@ -450,6 +452,8 @@ pub struct Backend {
     /// encoded from its bound message, `whir::encode_successor`).
     pub ext3_limb_gather: CudaFunction,
     pub ext3_limb_scatter: CudaFunction,
+    pub ext3_limb_gather3: CudaFunction,
+    pub ext3_limb_scatter3: CudaFunction,
 
     // Twiddle caches keyed by log_n.
     fwd_twiddles: Mutex<Vec<Option<Arc<CudaSlice<u64>>>>>,
@@ -1383,6 +1387,8 @@ impl Backend {
             whir_tile_materialize_check: whir_fold.load_function("whir_tile_materialize_check")?,
             ext3_limb_gather: whir_fold.load_function("ext3_limb_gather")?,
             ext3_limb_scatter: whir_fold.load_function("ext3_limb_scatter")?,
+            ext3_limb_gather3: whir_fold.load_function("ext3_limb_gather3")?,
+            ext3_limb_scatter3: whir_fold.load_function("ext3_limb_scatter3")?,
             sumcheck_round_ext3: sumcheck.load_function("sumcheck_round_ext3")?,
             sumcheck_round_ext3_int: sumcheck.load_function("sumcheck_round_ext3_int")?,
             sum_partials_ext3: sumcheck.load_function("sum_partials_ext3")?,
@@ -1392,6 +1398,7 @@ impl Backend {
             zc_fold2: sumcheck.load_function("zc_fold2")?,
             zc_bus_column: sumcheck.load_function("zc_bus_column")?,
             zc_halve: sumcheck.load_function("zc_halve")?,
+            zc_halve_many: sumcheck.load_function("zc_halve_many")?,
             zc_round_gruen: sumcheck.load_function("zc_round_gruen")?,
             gkr_eq_levels_ext3: sumcheck.load_function("gkr_eq_levels_ext3")?,
             gkr_round_gruen: sumcheck.load_function("gkr_round_gruen")?,
@@ -1410,6 +1417,7 @@ impl Backend {
             gkr2_finish_real: sumcheck.load_function("gkr2_finish_real")?,
             gkr_input_from_columns: sumcheck.load_function("gkr_input_from_columns")?,
             sumcheck_fold_ext3: sumcheck.load_function("sumcheck_fold_ext3")?,
+            sumcheck_fold_ext3_val: sumcheck.load_function("sumcheck_fold_ext3_val")?,
             mle_fold_base_ext3: sumcheck.load_function("mle_fold_base_ext3")?,
             eq_expand_level_ext3: sumcheck.load_function("eq_expand_level_ext3")?,
             eq_seed_shares_ext3: sumcheck.load_function("eq_seed_shares_ext3")?,

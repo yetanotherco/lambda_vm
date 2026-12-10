@@ -862,10 +862,9 @@ impl<'f> FusedZerocheck<'f> {
     fn bus_from_rows(&mut self, challenges: &[u64; 6]) -> Result<()> {
         let be = backend()?;
         let q = (self.rows / 4) as u64;
-        let Some((values, table, limbs)) = self.rows_l.as_mut() else {
+        let Some((values, table, _limbs)) = self.rows_l.as_mut() else {
             return Ok(());
         };
-        self.stream.memcpy_htod(&challenges[..], limbs)?;
         let folds: &[(usize, u64)] = if bus_rows::fault() {
             &[(0, 2 * q)]
         } else {
@@ -874,14 +873,18 @@ impl<'f> FusedZerocheck<'f> {
         for &(round, half) in folds {
             let one = 1u64;
             let grid = half.div_ceil(BLOCK_DIM as u64).clamp(1, MAX_GRID as u64) as u32;
-            let s = limbs.slice(round * 3..round * 3 + 3);
+            let r0 = challenges[round * 3];
+            let r1 = challenges[round * 3 + 1];
+            let r2 = challenges[round * 3 + 2];
             unsafe {
                 self.stream
-                    .launch_builder(&be.sumcheck_fold_ext3)
+                    .launch_builder(&be.sumcheck_fold_ext3_val)
                     .arg(&mut *table)
                     .arg(&half)
                     .arg(&one)
-                    .arg(&s)
+                    .arg(&r0)
+                    .arg(&r1)
+                    .arg(&r2)
                     .launch(LaunchConfig {
                         grid_dim: (grid, 1, 1),
                         block_dim: (BLOCK_DIM, 1, 1),
@@ -919,26 +922,39 @@ impl<'f> FusedZerocheck<'f> {
         Ok(())
     }
 
-    /// Both weights to the next round's `eq(·_{>j+1})`: their halves added. The
-    /// weights are always half the folded cube after this.
+    /// Both weights to the next round's `eq(·_{>j+1})`: their halves added in one
+    /// fused launch. The weights are always half the folded cube after this.
     pub fn halve_weights(&mut self) -> Result<()> {
         let be = backend()?;
         let half = (self.len / 2) as u64;
         let grid = half.div_ceil(BLOCK_DIM as u64).clamp(1, MAX_GRID as u64) as u32;
-        let tables = [&mut self.eq_r, &mut self.eq_rho]
-            .into_iter()
-            .chain(self.second.as_mut().map(|second| &mut second.eq_rho));
-        for table in tables {
-            unsafe {
+        let has_t2 = u32::from(self.second.is_some());
+        let cfg = LaunchConfig {
+            grid_dim: (grid, 1, 1),
+            block_dim: (BLOCK_DIM, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            if let Some(second) = self.second.as_mut() {
                 self.stream
-                    .launch_builder(&be.zc_halve)
-                    .arg(table)
+                    .launch_builder(&be.zc_halve_many)
+                    .arg(&mut self.eq_r)
+                    .arg(&mut self.eq_rho)
+                    .arg(&mut second.eq_rho)
+                    .arg(&has_t2)
                     .arg(&half)
-                    .launch(LaunchConfig {
-                        grid_dim: (grid, 1, 1),
-                        block_dim: (BLOCK_DIM, 1, 1),
-                        shared_mem_bytes: 0,
-                    })?;
+                    .launch(cfg)?;
+            } else {
+                // `t2` is not dereferenced when `has_t2 == 0`.
+                let null_ptr = 0u64;
+                self.stream
+                    .launch_builder(&be.zc_halve_many)
+                    .arg(&mut self.eq_r)
+                    .arg(&mut self.eq_rho)
+                    .arg(&null_ptr)
+                    .arg(&has_t2)
+                    .arg(&half)
+                    .launch(cfg)?;
             }
         }
         Ok(())
@@ -963,14 +979,24 @@ impl<'f> FusedZerocheck<'f> {
         assert!(rows + extra <= MAX_ROWS, "nodes per launch");
         let be = backend()?;
         let half = (self.len / 2) as u64;
-        {
-            let mut head = self.node_ints.slice_mut(0..nodes.len().max(1));
-            let ints: Vec<u32> = if nodes.is_empty() {
-                vec![0]
-            } else {
-                nodes.to_vec()
-            };
-            self.stream.memcpy_htod(&ints, &mut head)?;
+        let mut inline_lo = 0u64;
+        let mut inline_hi = 0u64;
+        if nodes.len() <= 4 {
+            if let Some(&n0) = nodes.first() {
+                inline_lo |= u64::from(n0);
+            }
+            if let Some(&n1) = nodes.get(1) {
+                inline_lo |= u64::from(n1) << 32;
+            }
+            if let Some(&n2) = nodes.get(2) {
+                inline_hi |= u64::from(n2);
+            }
+            if let Some(&n3) = nodes.get(3) {
+                inline_hi |= u64::from(n3) << 32;
+            }
+        } else {
+            let mut head = self.node_ints.slice_mut(0..nodes.len());
+            self.stream.memcpy_htod(nodes, &mut head)?;
         }
         let (grid, block) = self.shape(half, rows, 3 * self.num_slots as u64)?;
         let num_a = nodes.len() as u32;
@@ -994,6 +1020,8 @@ impl<'f> FusedZerocheck<'f> {
                 .arg(&l)
                 .arg(&mut self.slots)
                 .arg(&mut self.partials)
+                .arg(&inline_lo)
+                .arg(&inline_hi)
                 .launch(LaunchConfig {
                     grid_dim: (grid, rows as u32, 1),
                     block_dim: (block, 1, 1),
@@ -1020,6 +1048,7 @@ impl<'f> FusedZerocheck<'f> {
         let Some(second) = self.second.as_ref() else {
             return Ok(());
         };
+        let zero_u64 = 0u64;
         unsafe {
             self.stream
                 .launch_builder(&be.zc_round_gruen)
@@ -1036,6 +1065,8 @@ impl<'f> FusedZerocheck<'f> {
                 .arg(&l)
                 .arg(&mut self.slots)
                 .arg(&mut self.partials)
+                .arg(&zero_u64)
+                .arg(&zero_u64)
                 .launch(LaunchConfig {
                     grid_dim: (grid, 2, 1),
                     block_dim: (block, 1, 1),
@@ -1051,19 +1082,19 @@ impl<'f> FusedZerocheck<'f> {
         assert!(self.len >= 2, "a fold needs a variable to bind");
         let be = backend()?;
         let half = (self.len / 2) as u64;
-        self.stream
-            .memcpy_htod(&s[..], &mut self.scratch.slice_mut(0..3))?;
         // The factors and `L` (and `L'`), through the one pointer table.
         let width = (self.width + 1 + usize::from(self.second.is_some())) as u64;
         let total = width * half;
         let grid = total.div_ceil(BLOCK_DIM as u64).clamp(1, MAX_GRID as u64) as u32;
         unsafe {
             self.stream
-                .launch_builder(&be.sumcheck_fold_ext3)
+                .launch_builder(&be.sumcheck_fold_ext3_val)
                 .arg(&mut self.fold_ptrs)
                 .arg(&half)
                 .arg(&width)
-                .arg(&self.scratch)
+                .arg(&s[0])
+                .arg(&s[1])
+                .arg(&s[2])
                 .launch(LaunchConfig {
                     grid_dim: (grid, 1, 1),
                     block_dim: (BLOCK_DIM, 1, 1),

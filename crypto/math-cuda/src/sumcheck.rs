@@ -468,7 +468,6 @@ impl SumcheckSession {
         assert!(self.len >= 2, "a fold needs a variable to bind");
         let be = backend()?;
         let half = (self.len / 2) as u64;
-        self.stream.memcpy_htod(r, &mut self.r_dev)?;
         let total = self.width as u64 * half;
         let grid = total.div_ceil(BLOCK_DIM as u64).min(4096) as u32;
         let cfg = LaunchConfig {
@@ -479,11 +478,13 @@ impl SumcheckSession {
         let width = self.width as u64;
         unsafe {
             self.stream
-                .launch_builder(&be.sumcheck_fold_ext3)
+                .launch_builder(&be.sumcheck_fold_ext3_val)
                 .arg(&mut self.factor_ptrs)
                 .arg(&half)
                 .arg(&width)
-                .arg(&self.r_dev)
+                .arg(&r[0])
+                .arg(&r[1])
+                .arg(&r[2])
                 .launch(cfg)?;
         }
         self.len /= 2;
@@ -499,17 +500,18 @@ impl SumcheckSession {
         assert!(count <= self.width, "the factors to fold are the session's");
         let be = backend()?;
         let half = (self.len / 2) as u64;
-        self.stream.memcpy_htod(r, &mut self.r_dev)?;
         let total = count as u64 * half;
         let grid = total.div_ceil(BLOCK_DIM as u64).min(4096) as u32;
         let width = count as u64;
         unsafe {
             self.stream
-                .launch_builder(&be.sumcheck_fold_ext3)
+                .launch_builder(&be.sumcheck_fold_ext3_val)
                 .arg(&mut self.factor_ptrs)
                 .arg(&half)
                 .arg(&width)
-                .arg(&self.r_dev)
+                .arg(&r[0])
+                .arg(&r[1])
+                .arg(&r[2])
                 .launch(LaunchConfig {
                     grid_dim: (grid.max(1), 1, 1),
                     block_dim: (BLOCK_DIM, 1, 1),
