@@ -1557,3 +1557,105 @@ fn a_departure_past_the_second_step_is_refused_by_the_next_residual() {
         );
     }
 }
+
+/// Run `f` with the bounded counted-step ladder on this thread ([`super::whir_batch::BOUNDED_DEAD_STEPS`]).
+fn bounded<R>(dead: usize, f: impl FnOnce() -> R) -> R {
+    super::whir_batch::BOUNDED_DEAD_STEPS.with(|c| c.set(Some(dead)));
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    super::whir_batch::BOUNDED_DEAD_STEPS.with(|c| c.set(None));
+    out.unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
+/// ★ Route 2 (R3): the production emitter with each bin's two-layer steps as the bounded counted
+/// form (slot `k` live iff `[n_d > k]`, the count a verifier constant; dead slots executed and
+/// discarded) computes what the host computes — plain and packed fixtures (cut tables combined
+/// after the ladder), both caps, mixed steps and a closing one-layer step among them — with 0, 1
+/// and 3 dead slots; the bounded program is larger than the straight one.
+#[test]
+fn route2_bounded_ladder_steps_are_the_host() {
+    for (name, fixture) in [
+        ("plain", Fixture::new as fn() -> Fixture),
+        ("packed", Fixture::packed),
+    ] {
+        for cap in [27u8, 0] {
+            let straight = with_run_on(
+                fixture().on(GkrLadder::Double),
+                cap,
+                |_| {},
+                |run| run.program_with(true, false).instrs.len(),
+            );
+            for dead in [0usize, 1, 3] {
+                let rows = bounded(dead, || {
+                    with_run_on(
+                        fixture().on(GkrLadder::Double),
+                        cap,
+                        |_| {},
+                        |run| {
+                            let what = format!("bounded {name} cap {cap} dead {dead}");
+                            let counted: usize = schedules(&run)
+                                .iter()
+                                .map(|s| {
+                                    s.iter().take_while(|x| x.draws_second_challenge()).count()
+                                })
+                                .filter(|&n_d| n_d >= 2)
+                                .map(|n_d| n_d - 1)
+                                .sum();
+                            assert!(counted > 0, "{what}: a bin with counted steps");
+                            // Bins whose counted steps are followed by a closing one-layer step
+                            // (odd tallest tree): the carried state resumes a straight step.
+                            let closing = schedules(&run)
+                                .iter()
+                                .filter(|s| {
+                                    let n_d =
+                                        s.iter().take_while(|x| x.draws_second_challenge()).count();
+                                    n_d >= 2 && s.len() > n_d
+                                })
+                                .count();
+                            println!(
+                                "R2 R3 {what}: {counted} counted steps, {closing} closing bins"
+                            );
+                            the_leg_is_the_host(&run, &what);
+                            run.program_with(true, false).instrs.len()
+                        },
+                    )
+                });
+                assert!(
+                    rows > straight,
+                    "{name} cap {cap} dead {dead}: {rows} > {straight}"
+                );
+                println!(
+                    "R2 R3 bounded {name} cap {cap} dead {dead}: host-equal, instrs {rows} (straight {straight})"
+                );
+            }
+        }
+    }
+}
+
+/// Route 2 (R3): under the bounded ladder the forgeries the residual alone catches are still
+/// refused in the machine: the diagonal forgery (refused at step 1, a counted live slot, by its
+/// gated residual) on each table.
+#[test]
+fn route2_bounded_ladder_refuses_the_diagonal_forgery() {
+    for t in 0..3 {
+        ARGUE_FAULTS.with(|f| {
+            f.set(ProverFaults {
+                diagonal: Some(t),
+                ..ProverFaults::default()
+            })
+        });
+        let (host, executes) = bounded(2, || {
+            with_run_on(
+                Fixture::new().on(GkrLadder::Double),
+                27,
+                |_| {},
+                |run| (run.host.clone().map(|_| ()), run.execute().is_ok()),
+            )
+        });
+        ARGUE_FAULTS.with(|f| f.set(ProverFaults::default()));
+        assert!(host.is_err(), "table {t}: the host refuses");
+        assert!(
+            !executes,
+            "table {t}: the bounded machine executed the diagonal forgery"
+        );
+    }
+}

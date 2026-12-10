@@ -15,7 +15,8 @@
 use multilinear::gkr_lockstep::{LadderStep, ladder_steps};
 use multilinear::whir_chain::GkrLadder;
 
-use super::builder::{Felt, LfmBuilder};
+use super::builder::{Bit, Felt, LfmBuilder};
+use super::transcript_replay::SqueezedState;
 use crate::tables::types::FE;
 
 /// One bin's ladder counts, the host's own schedule from its tree heights alone: each step's
@@ -51,6 +52,72 @@ pub(crate) fn check_counts(what: &str, stated: &[u64], expected: &[u64]) -> Resu
 pub(crate) fn emit_count_is(b: &mut LfmBuilder, m: Felt, expected: u64) {
     let want = b.felt_const(FE::from(expected));
     b.assert_eq(m, want);
+}
+
+/// `active[j] = [m > j]` for `j < cap`, and `[m > cap]` asserted zero, over a counter range-checked
+/// to `bits` bits: `x_j = m + 2^bits − 1 − j < 2^(bits+1)`, whose bit `bits` is `[m ≥ j + 1]`. The
+/// bounded routine's live prefix: fixing `m` fixes the mask to `1^m 0^(cap−m)`.
+pub(crate) fn emit_active_bits(b: &mut LfmBuilder, m: Felt, cap: usize, bits: usize) -> Vec<Bit> {
+    assert!(cap < (1 << bits), "the capacity fits the counter's bits");
+    let low = b.bit_dec(m, bits);
+    let mut acc = b.felt_const(FE::zero());
+    for (i, bit) in low.iter().enumerate() {
+        let w = b.felt_const(FE::from(1u64 << i));
+        acc = b.mul_add(bit.as_felt(), w, acc);
+    }
+    b.assert_eq(acc, m);
+    let mut active = Vec::with_capacity(cap);
+    for j in 0..=cap {
+        let shift = b.felt_const(FE::from((1u64 << bits) - 1 - j as u64));
+        let x = b.add(m, shift);
+        let a = b.bit_dec(x, bits + 1)[bits];
+        if j < cap {
+            active.push(a);
+        } else {
+            let zero = b.felt_const(FE::zero());
+            b.assert_eq(a.as_felt(), zero);
+        }
+    }
+    active
+}
+
+/// Select between two post-squeeze replay states at one cursor: `a ? new : old` on every carried
+/// cell (the pending segment's halves, the output buffer's words).
+pub(crate) fn mux_squeezed_state(
+    b: &mut LfmBuilder,
+    a: Bit,
+    old: &SqueezedState,
+    new: &SqueezedState,
+) -> SqueezedState {
+    assert_eq!(
+        old.out_pos, new.out_pos,
+        "a state selects only at one cursor"
+    );
+    assert_eq!(
+        old.buf.is_some(),
+        new.buf.is_some(),
+        "both buffered or neither"
+    );
+    let halves = old
+        .halves
+        .iter()
+        .zip(&new.halves)
+        .map(|(o, n)| Felt(b.select(a, o.as_cell(), n.as_cell()).0.addr()))
+        .collect();
+    let buf = old.buf.zip(new.buf).map(|(o, n)| {
+        let cells: Vec<_> = o
+            .cells()
+            .iter()
+            .zip(n.cells())
+            .map(|(x, y)| b.select(a, *x, *y).0)
+            .collect();
+        super::edsl::WrapDigest::from_cells(&cells)
+    });
+    SqueezedState {
+        halves,
+        buf,
+        out_pos: new.out_pos,
+    }
 }
 
 /// One bin of an admitted block's argue: where it is (group in statement order, its class, its

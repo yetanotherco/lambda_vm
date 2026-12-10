@@ -320,7 +320,44 @@ pub(crate) fn emit_ladders(
             }
         }
         let mut point: Vec<Ext> = Vec::new();
-        for (wires, step) in ladder.iter().zip(&schedule) {
+        // Route 2 (R3): the bin's two-layer steps after its first as counted slots, past them
+        // `dead` inert slots; the first step and a closing one-layer step stay straight.
+        let counted = bounded_dead_steps().filter(|_| {
+            form == GkrLadder::Double && schedule.len() >= 2 && schedule[0].draws_second_challenge()
+        });
+        let straight_steps: Vec<usize> = match counted {
+            None => (0..schedule.len()).collect(),
+            Some(_) => {
+                let n_d = schedule
+                    .iter()
+                    .take_while(|s| s.draws_second_challenge())
+                    .count();
+                std::iter::once(0).chain(n_d..schedule.len()).collect()
+            }
+        };
+        let mut counted_done = counted.is_none();
+        for (k, (wires, step)) in ladder.iter().zip(&schedule).enumerate() {
+            if !straight_steps.contains(&k) {
+                if !counted_done {
+                    counted_done = true;
+                    let n_d = schedule
+                        .iter()
+                        .take_while(|s| s.draws_second_challenge())
+                        .count();
+                    emit_counted_steps(
+                        b,
+                        transcript,
+                        &ladder[..n_d],
+                        &schedule[..n_d],
+                        counted.expect("counted"),
+                        &heights,
+                        &mut running,
+                        &mut leaves,
+                        &mut point,
+                    );
+                }
+                continue;
+            }
             let i = step.parent;
             assert_eq!(
                 wires.halves.len(),
@@ -434,6 +471,163 @@ pub(crate) fn emit_ladders(
         .map(|o| o.expect("every table has its output"))
         .collect();
     (claims, outputs)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test only (route 2, R3): on this thread, each bin's two-layer ladder runs its steps after
+    /// the first as the bounded counted form ([`emit_counted_steps`]) with this many dead slots.
+    pub(crate) static BOUNDED_DEAD_STEPS: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn bounded_dead_steps() -> Option<usize> {
+    #[cfg(test)]
+    {
+        BOUNDED_DEAD_STEPS.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
+}
+
+/// ★ Route 2 (R3): a bin's two-layer steps `1..n_d` as the bounded form. `schedule[..n_d]` are the
+/// bin's steps that draw `c₂` (a prefix: every step but a closing one-layer one); step 0 has run
+/// straight, so the transcript is post-squeeze at its `c₂` and `point` is `c₁ ‖ c₂`. The routine
+/// runs `n_d − 1 + dead` slots; slot `k` is live iff `a_k = [n_d > k]`, the bits derived from the
+/// count `n_d`, a verifier constant (the program the verifier derives from the admitted statement).
+/// Every slot draws `μ`, `2k` rounds, absorbs its halves and draws `c₁, c₂` from the carried state
+/// (one cursor: just after a `c₂`); a live slot is the real step (its relations, degree and halves,
+/// the proof's wires), a dead slot a nominal one (every tree two layers, zero payloads). The step's
+/// residual check is gated by `a_k`; the sponge state (pending halves and buffer), the running
+/// claims and the zero-padded point are carried through one MUX each. A tree's leaf is read at
+/// the live slot that reaches its input layer.
+#[allow(clippy::too_many_arguments)]
+fn emit_counted_steps(
+    b: &mut LfmBuilder,
+    transcript: &mut WhirTranscript,
+    wires: &[LadderStepWires],
+    schedule: &[LadderStep],
+    dead: usize,
+    heights: &[usize],
+    running: &mut [(Ext, Ext)],
+    leaves: &mut [Option<(Vec<Ext>, Ext, Ext)>],
+    point: &mut Vec<Ext>,
+) {
+    use super::route2_counts::{emit_active_bits, mux_squeezed_state};
+    let n_d = schedule.len();
+    let cap = n_d + dead;
+    let bits = usize::BITS as usize - cap.leading_zeros() as usize;
+    let count = b.felt_const(crate::tables::types::FE::from(n_d as u64));
+    let active = emit_active_bits(b, count, cap, bits);
+    let zero = b.ext_const(&FEE::zero());
+    let mut state = transcript
+        .squeezed_state()
+        .expect("the first step ends just after a draw");
+    let mut padded: Vec<Ext> = point.clone();
+    padded.resize(2 * cap, zero);
+    let nominal = |k: usize| LadderStep {
+        parent: 2 * k,
+        degree: Relation::Double.degree(),
+        relations: (0..heights.len()).map(|a| (a, Relation::Double)).collect(),
+    };
+    for (k, &a_k) in active.iter().enumerate().skip(1) {
+        let live = k < n_d;
+        let step = if live {
+            schedule[k].clone()
+        } else {
+            nominal(k)
+        };
+        let (sumcheck, halves): (Vec<Vec<Ext>>, Vec<[Ext; 4]>) = if live {
+            (wires[k].sumcheck.clone(), wires[k].halves.clone())
+        } else {
+            (
+                vec![vec![zero; step.degree]; step.parent],
+                vec![[zero; 4]; step.halves()],
+            )
+        };
+        assert_eq!(step.parent, 2 * k, "a two-layer step over layer 2k");
+        assert!(step.draws_second_challenge(), "a counted slot draws c₂");
+        let mut t = WhirTranscript::from_squeezed_state(state.clone());
+        let mu = t.sample_ext(b);
+        let mut rounds = Vec::with_capacity(step.parent);
+        for evaluations in &sumcheck {
+            assert_eq!(evaluations.len(), step.degree, "the step's degree");
+            for e in evaluations {
+                t.absorb_ext(b, *e);
+            }
+            rounds.push(t.sample_ext(b));
+        }
+        for h in &halves {
+            for v in h {
+                t.absorb_ext(b, *v);
+            }
+        }
+        let c1 = t.sample_ext(b);
+        let c2 = t.sample_ext(b);
+        let weights = emit_challenge_powers(b, mu, 2 * step.relations.len());
+        let mut claimed: Option<Ext> = None;
+        for (j, &(a, _)) in step.relations.iter().enumerate() {
+            let (p, q) = running[a];
+            let with_p = match claimed {
+                None => p,
+                Some(acc) => b.emul_add(weights[2 * j], p, acc),
+            };
+            claimed = Some(b.emul_add(weights[2 * j + 1], q, with_p));
+        }
+        let claimed = claimed.expect("a step has a tree");
+        let residual = emit_sumcheck_rounds(b, claimed, &sumcheck, &rounds);
+        let eq_at = emit_eq_eval(b, &padded[..step.parent], &rounds);
+        let relation = emit_relation(b, &weights, &step.relations, &halves);
+        let expected = b.emul(eq_at, relation);
+        // Gated: a dead slot's residual is the prover's garbage, a live one must vanish.
+        let diff = b.esub(expected, residual);
+        let gated = b.emul_base(diff, a_k.as_felt());
+        b.assert_eq_ext(gated, zero);
+        let fresh_point: Vec<Ext> = [c1, c2].into_iter().chain(rounds).collect();
+        let mut at = 0;
+        for &(a, relation) in &step.relations {
+            let (p, q) = match relation {
+                Relation::Single => {
+                    let [p_lo, p_hi, q_lo, q_hi] = halves[at];
+                    (emit_line(b, p_lo, p_hi, c1), emit_line(b, q_lo, q_hi, c1))
+                }
+                Relation::Double => {
+                    let [p0_lo, p0_hi, q0_lo, q0_hi] = halves[at];
+                    let [p1_lo, p1_hi, q1_lo, q1_hi] = halves[at + 1];
+                    let p0 = emit_line(b, p0_lo, p0_hi, c1);
+                    let p1 = emit_line(b, p1_lo, p1_hi, c1);
+                    let q0 = emit_line(b, q0_lo, q0_hi, c1);
+                    let q1 = emit_line(b, q1_lo, q1_hi, c1);
+                    (emit_line(b, p0, p1, c2), emit_line(b, q0, q1, c2))
+                }
+            };
+            at += relation.halves();
+            let (old_p, old_q) = running[a];
+            running[a] = (
+                b.select(a_k, old_p.as_cell(), p.as_cell()).0.as_ext(),
+                b.select(a_k, old_q.as_cell(), q.as_cell()).0.as_ext(),
+            );
+            if live && heights[a] == step.parent + relation.layers() {
+                let reached: Vec<Ext> = match relation {
+                    Relation::Single => std::iter::once(c1)
+                        .chain(fresh_point[2..].iter().copied())
+                        .collect(),
+                    Relation::Double => fresh_point.clone(),
+                };
+                leaves[a] = Some((reached, running[a].0, running[a].1));
+            }
+        }
+        let fresh = t.squeezed_state().expect("a slot ends just after c₂");
+        state = mux_squeezed_state(b, a_k, &state, &fresh);
+        for (x, f) in padded.iter_mut().zip(fresh_point) {
+            *x = b.select(a_k, x.as_cell(), f.as_cell()).0.as_ext();
+        }
+    }
+    *transcript = WhirTranscript::from_squeezed_state(state);
+    padded.truncate(2 * n_d);
+    *point = padded;
 }
 
 /// The ladders' messages a class carries: every tree's output and one
