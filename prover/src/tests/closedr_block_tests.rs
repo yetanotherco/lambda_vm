@@ -1723,6 +1723,7 @@ fn closedr_real_join() {
     let layouts = [leaves[0].2.clone(), leaves[1].2.clone()];
     if streamed {
         let plans = [&plans[0], &plans[1]];
+        let mut last_file = Vec::new();
         for run in 0..repeat {
             let clock = crate::block_whir::cluster::stages::Clock::reference();
             let (file, times) = streamed_pair_run(
@@ -1743,7 +1744,29 @@ fn closedr_real_join() {
                 std::fs::create_dir_all(&out).unwrap();
                 std::fs::write(std::path::Path::new(&out).join("pair.file"), &file).unwrap();
             }
+            last_file = file;
         }
+        // Review L2: the streamed file verifies (and as another output is refused).
+        let program = Elf::load(&elf).expect("the ELF loads");
+        let output = executor::vm::execution::Executor::new(&program, input.clone())
+            .expect("the executor")
+            .run()
+            .expect("the run")
+            .return_values
+            .memory_values;
+        let t = std::time::Instant::now();
+        let verdict = cj::verify_pair_file(&elf, &output, &last_file, ProofCompression::Four);
+        eprintln!(
+            "CLOSEDR JOIN real streamed file verify: {verdict:?} in {:.2}s",
+            t.elapsed().as_secs_f64()
+        );
+        assert_eq!(verdict, Ok(()));
+        let mut other = output;
+        let last = other.len() - 1;
+        other[last] ^= 1;
+        let refused = cj::verify_pair_file(&elf, &other, &last_file, ProofCompression::Four);
+        eprintln!("CLOSEDR JOIN real streamed file as another output: {refused:?}");
+        assert!(refused.is_err());
         return;
     }
     for run in 0..repeat {
@@ -1985,6 +2008,23 @@ fn closedr_small_file() {
         t.elapsed().as_secs_f64()
     );
     assert_eq!(honest, Ok(()));
+
+    // The streamed join's file (J3c: leaves in pieces, the join landed from
+    // them) verifies by the same verifier (review L2).
+    let (streamed, _) = streamed_pair_run(
+        [&plan0, &plan1],
+        [&p0, &p1],
+        [&statements[0], &statements[1]],
+        &cut,
+        crate::lfm::cluster_levels::JoinFormat::compression(ProofCompression::Four),
+        crate::block_whir::cluster::stages::Clock::default(),
+    );
+    let verdict = verify(&run.elf, &run.output, &streamed, ProofCompression::Four);
+    eprintln!(
+        "CLOSEDR FILE small streamed: {} bytes, verify {verdict:?}",
+        streamed.len()
+    );
+    assert_eq!(verdict, Ok(()));
 
     // The file's head re-written with other statements or another cut.
     let head_len = cj::pair_file_head(

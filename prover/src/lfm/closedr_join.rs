@@ -562,17 +562,19 @@ pub(crate) fn verify_pair_file(
     let format = crate::block_whir::BlockFormat::DEFAULT;
     let options = crate::lfm::proof::block_base_options_under(&format.zf);
     let statements = [pair.statements[0].view(), pair.statements[1].view()];
-    let headers = crate::closedr::derive_pair_headers(
-        statements,
-        &pair.cut,
-        elf_bytes,
-        expected_output,
-        &options,
-        &format,
-    )
-    .map_err(|e| format!("pair headers: {e:?}"))?;
-    lap.stamp("pair headers");
+    // Inside the guard (review L1): a statement on which a frame check
+    // panics is refused, never a panic out of the verifier.
     levels::refuse_a_panic(|| {
+        let headers = crate::closedr::derive_pair_headers(
+            statements,
+            &pair.cut,
+            elf_bytes,
+            expected_output,
+            &options,
+            &format,
+        )
+        .map_err(|e| format!("pair headers: {e:?}"))?;
+        lap.stamp("pair headers");
         let on_host = true;
         let mut plans = Vec::with_capacity(2);
         let mut children = Vec::with_capacity(2);
