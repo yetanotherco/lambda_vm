@@ -92,6 +92,21 @@ thread_local! {
     static VERIFYING: RefCell<Option<Option<RangeHeader>>> = const { RefCell::new(None) };
 }
 
+/// The tag a range leaf's bound statement opens with ([`leaf_bound`]).
+pub const CLOSEDR_LEAF_BOUND_TAG: &[u8] = b"LAMBDAVM_CLOSEDR_LEAF_BOUND_V1";
+
+/// Range `r`'s leaf's bound statement: `Keccak256(tag ‖ id ‖ r)`, `id` its
+/// plan's (which binds its statement and header).
+pub(crate) fn leaf_bound(id: &[u8; 32], r: u8) -> [u8; 32] {
+    use crypto::hash::platform_keccak::PlatformKeccak256 as Keccak256;
+    use digest::Digest;
+    let mut h = Keccak256::new();
+    h.update(CLOSEDR_LEAF_BOUND_TAG);
+    h.update(id);
+    h.update([r]);
+    h.finalize().into()
+}
+
 /// Sets (or clears) the process's range header: the PROVER's (tests only).
 pub fn set(header: Option<RangeHeader>) {
     *HEADER.lock().unwrap_or_else(|e| e.into_inner()) = header;

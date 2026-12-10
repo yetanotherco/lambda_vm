@@ -23,8 +23,6 @@ use super::*;
 use crate::lfm::per_table_aggregator::{LegCells, assert_words_equal};
 use crate::lfm::whir_block::{EdgeWord, LeafChecks};
 
-/// The tag a range leaf's bound statement opens with ([`leaf_bound`]).
-pub const CLOSEDR_LEAF_BOUND_TAG: &[u8] = b"LAMBDAVM_CLOSEDR_LEAF_BOUND_V1";
 /// The tag the range join's bound statement opens with ([`join_bound`]).
 pub const CLOSEDR_JOIN_BOUND_TAG: &[u8] = b"LAMBDAVM_CLOSEDR_JOIN_BOUND_V1";
 
@@ -38,9 +36,9 @@ fn keccak(parts: &[&[u8]]) -> Commitment {
     h.finalize().into()
 }
 
-/// Range `r`'s leaf's bound statement: `Keccak256(tag ‖ id ‖ r)`.
+/// Range `r`'s leaf's bound statement ([`crate::closedr::leaf_bound`]).
 pub(crate) fn leaf_bound(plan: &WhirBlockPlan, r: u8) -> Commitment {
-    keccak(&[CLOSEDR_LEAF_BOUND_TAG, plan.id(), &[r]])
+    crate::closedr::leaf_bound(plan.id(), r)
 }
 
 /// The join's bound statement: `Keccak256(tag ‖ id₀ ‖ id₁)`.
@@ -664,4 +662,44 @@ pub(crate) fn verify_pair_file(
         }
         Err("the pair's chain did not reach a wrap".into())
     })
+}
+
+// ------------------ J5: a range's leaf through the levels driver ------------------
+
+/// A closed range proved by the levels driver to its leaf (the prover range
+/// set by the caller, `closedr::set_prover_range`): today's DEFAULT format
+/// and production options, level 1 run beside the base's openings as
+/// `cli prove` runs it, the EDGE words published, bound to the range, and
+/// the run ended there. The run, the leaf's child and its layout.
+pub(crate) fn prove_range_leaf_levels(
+    elf: &[u8],
+    input: &[u8],
+) -> Result<(levels::LevelsRun, WlfmChild, RangeLayout), String> {
+    if crate::closedr::prover_range().is_none() {
+        return Err("a range's leaf needs the prover range".into());
+    }
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    crate::zf_format::ZfFormat::install(format.zf)?;
+    let run = levels::prove_block_levels_format(
+        elf,
+        input,
+        &crate::lfm::proof::block_base_options_under(&format.zf),
+        &format,
+        &crate::block_whir::BlockOptions::production(),
+        LevelStop::DEFAULT,
+        true,
+        true,
+        false,
+        ProofCompression::Four.last(),
+        false,
+    )?;
+    if run.proofs.len() != 1 || run.levels.len() != 1 {
+        return Err(format!(
+            "a range's run ends at its leaf, not after {} levels",
+            run.proofs.len()
+        ));
+    }
+    let layout = RangeLayout::of(&run.plan);
+    let child = range_child(&layout, &run.levels[0].build);
+    Ok((run, child, layout))
 }

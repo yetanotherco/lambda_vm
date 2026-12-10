@@ -2154,3 +2154,210 @@ fn closedr_real_file_verify() {
     eprintln!("CLOSEDR FILE real as another output: {verdict:?}");
     assert!(verdict.is_err());
 }
+
+/// ★ Piece 5 C2, J5 (one machine's side): range `CLOSEDR_LEVELS_PART` (0 or
+/// 1) cut at `CLOSEDR_CUT` proved by the levels driver to its leaf
+/// (`closedr_join::prove_range_leaf_levels`), `CLOSEDR_REPEAT` times. Prints
+/// the base's end and level 1's execute, fill, prove and end (seconds from
+/// the prove's start) and writes the statement, the header and the leaf's
+/// proof (rkyv) to `CLOSEDR_OUT` for the coordinator's join
+/// ([`closedr_pair_files_join`]).
+#[test]
+fn closedr_range_leaf_part() {
+    let (Some(part), Some(elf), Some(input), Some(cut)) = (
+        std::env::var("CLOSEDR_LEVELS_PART").ok(),
+        std::env::var_os("CLOSEDR_ELF"),
+        std::env::var_os("CLOSEDR_INPUT"),
+        std::env::var("CLOSEDR_CUT").ok(),
+    ) else {
+        eprintln!(
+            "CLOSEDR LEAF part: CLOSEDR_LEVELS_PART / CLOSEDR_ELF / CLOSEDR_INPUT / CLOSEDR_CUT unset, skipped"
+        );
+        return;
+    };
+    let elf = std::fs::read(elf).expect("the ELF");
+    let input = std::fs::read(input).expect("the input");
+    let id: u8 = part.parse().expect("0 or 1");
+    let cut: usize = cut.parse().expect("a cycle count");
+    let repeat: usize = std::env::var("CLOSEDR_REPEAT")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(1);
+    let _guard = lock();
+    for run in 0..repeat {
+        closedr::set(None);
+        closedr::set_prover_range(Some(closedr::ProverRange { id, cut }));
+        let t = std::time::Instant::now();
+        let proved = cj::prove_range_leaf_levels(&elf, &input);
+        let wall = t.elapsed().as_secs_f64();
+        let header = closedr::get();
+        closedr::set_prover_range(None);
+        closedr::set(None);
+        let (levels, _child, layout) =
+            proved.unwrap_or_else(|e| panic!("range {id} run {run}: {e}"));
+        let l = &levels.times.levels[0];
+        eprintln!(
+            "CLOSEDR LEAF part {id} run {run}: wall {wall:.2}s · base end {:.2}s · L1 exec {:.2}->{:.2} fill {:.2} prove {:.2} end {:.2} · base end -> leaf end {:.2}s · {} groups, EDGE {:?}, {} words",
+            levels.times.base,
+            l.execute_from,
+            l.executed,
+            l.fill,
+            l.prove,
+            l.end,
+            l.end - levels.times.base,
+            levels.plan.num_groups(),
+            levels.plan.edge_groups(),
+            layout.total()
+        );
+        if let Some(out) = std::env::var_os("CLOSEDR_OUT") {
+            let out = std::path::PathBuf::from(out);
+            std::fs::create_dir_all(&out).unwrap();
+            let write = |name: &str, bytes: &[u8]| std::fs::write(out.join(name), bytes).unwrap();
+            write(
+                "statement.bin",
+                &rkyv::to_bytes::<rkyv::rancor::Error>(&levels.base_proof.statement().to_owned())
+                    .unwrap(),
+            );
+            write(
+                "header.bin",
+                &rkyv::to_bytes::<rkyv::rancor::Error>(header.as_ref().expect("a header")).unwrap(),
+            );
+            write(
+                "leaf.bin",
+                &rkyv::to_bytes::<rkyv::rancor::Error>(&levels.proofs[0]).unwrap(),
+            );
+        }
+    }
+}
+
+/// ★ Piece 5 C2, J5 (the coordinator's side, from files): the two ranges'
+/// statements, headers and leaf proofs from `CLOSEDR_DIR0` / `CLOSEDR_DIR1`
+/// ([`closedr_range_leaf_part`]); the leaves' children derived here, the join
+/// and the wrap proved (the join not streamed: its seconds after both
+/// proofs are in), the file written to `CLOSEDR_OUT` and verified for
+/// `CLOSEDR_ELF` and the run's output on `CLOSEDR_INPUT`.
+#[test]
+fn closedr_pair_files_join() {
+    use crate::lfm::last_level::ProofCompression;
+    let (Some(d0), Some(d1), Some(elf), Some(input)) = (
+        std::env::var_os("CLOSEDR_DIR0"),
+        std::env::var_os("CLOSEDR_DIR1"),
+        std::env::var_os("CLOSEDR_ELF"),
+        std::env::var_os("CLOSEDR_INPUT"),
+    ) else {
+        eprintln!(
+            "CLOSEDR PAIR files: CLOSEDR_DIR0 / CLOSEDR_DIR1 / CLOSEDR_ELF / CLOSEDR_INPUT unset, skipped"
+        );
+        return;
+    };
+    let elf = std::fs::read(elf).expect("the ELF");
+    let input = std::fs::read(input).expect("the input");
+    let _guard = lock();
+    let (format, opts, _) = crate::lfm::levels::default_block_base().expect("the default base");
+    let read = |dir: &std::ffi::OsStr, name: &str| {
+        std::fs::read(std::path::Path::new(dir).join(name)).expect(name)
+    };
+    let mut plans = Vec::new();
+    let mut leaves = Vec::new();
+    let mut statements = Vec::new();
+    let mut cut = Vec::new();
+    for (r, dir) in [d0, d1].iter().enumerate() {
+        let statement: crate::block_whir::OwnedBlockStatement =
+            rkyv::from_bytes::<_, rkyv::rancor::Error>(&read(dir, "statement.bin")).unwrap();
+        let header: RangeHeader =
+            rkyv::from_bytes::<_, rkyv::rancor::Error>(&read(dir, "header.bin")).unwrap();
+        let proof: crate::lfm::wlfm::WlfmProof =
+            rkyv::from_bytes::<_, rkyv::rancor::Error>(&read(dir, "leaf.bin")).unwrap();
+        assert_eq!(usize::from(header.id), r);
+        if r == 0 {
+            cut = header.exit.clone();
+        }
+        let t = std::time::Instant::now();
+        let plan = closedr::with_header(Some(&header), || {
+            crate::lfm::levels::level_plan_measured(
+                &elf,
+                &opts,
+                &format,
+                statement.view(),
+                None,
+                false,
+            )
+        })
+        .expect("the plan");
+        let layout = RangeLayout::of(&plan);
+        let (program, _) = cj::range_leaf_program(&plan, Default::default()).expect("the leaf");
+        let level = crate::lfm::levels::build_level_bound(
+            program,
+            crate::lfm::levels::level_rounds(&plan),
+            false,
+            (crate::lfm::levels::LevelStop::DEFAULT, 1),
+            crate::lfm::last_level::LastLevel::pinned(),
+            Some(cj::leaf_bound(&plan, r as u8)),
+        )
+        .expect("the leaf's build");
+        eprintln!(
+            "CLOSEDR PAIR files: range {r}'s plan and leaf build {:.2}s",
+            t.elapsed().as_secs_f64()
+        );
+        leaves.push((cj::range_child(&layout, &level.build), proof, layout));
+        plans.push(plan);
+        statements.push(statement);
+    }
+    assert_eq!(
+        edge_words(&leaves[0]),
+        edge_words(&leaves[1]),
+        "the EDGE words agree"
+    );
+    let clock = crate::block_whir::cluster::stages::Clock::reference();
+    let format = crate::lfm::cluster_levels::JoinFormat::compression(ProofCompression::Four);
+    let children = [leaves[0].0.clone(), leaves[1].0.clone()];
+    let layouts = [leaves[0].2.clone(), leaves[1].2.clone()];
+    let level = cj::build_range_join([&plans[0], &plans[1]], &children, &layouts, format, clock)
+        .expect("the join builds");
+    let t = std::time::Instant::now();
+    let (proof, points, streamed) = cj::prove_range_join(
+        &level,
+        &children,
+        [leaves[0].1.clone(), leaves[1].1.clone()],
+        format,
+        clock,
+    )
+    .expect("the join proves");
+    let joined = t.elapsed().as_secs_f64();
+    let t = std::time::Instant::now();
+    let file = cj::prove_pair_wrap(
+        [&plans[0], &plans[1]],
+        &layouts,
+        [&statements[0], &statements[1]],
+        &cut,
+        ProofCompression::Four,
+        (
+            level,
+            proof,
+            crate::lfm::cluster_levels::JoinPoints::ready(points),
+            streamed,
+        ),
+        clock,
+    )
+    .expect("the wrap proves");
+    let wrapped = t.elapsed().as_secs_f64();
+    if let Some(out) = std::env::var_os("CLOSEDR_OUT") {
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(std::path::Path::new(&out).join("pair.file"), &file).unwrap();
+    }
+    let program = Elf::load(&elf).expect("the ELF loads");
+    let output = executor::vm::execution::Executor::new(&program, input)
+        .expect("the executor")
+        .run()
+        .expect("the run")
+        .return_values
+        .memory_values;
+    let t = std::time::Instant::now();
+    let verdict = cj::verify_pair_file(&elf, &output, &file, ProofCompression::Four);
+    eprintln!(
+        "CLOSEDR PAIR files: join {joined:.2}s (not streamed), wrap + file {wrapped:.2}s, file {} bytes, verify {verdict:?} in {:.2}s",
+        file.len(),
+        t.elapsed().as_secs_f64()
+    );
+    assert_eq!(verdict, Ok(()));
+}

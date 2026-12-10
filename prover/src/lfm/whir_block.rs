@@ -1185,6 +1185,60 @@ impl WhirBlockPlan {
         words
     }
 
+    /// The EDGE words a closed range's leaf publishes after its tail, from
+    /// its front's cells ([`Self::closed_range_program`]).
+    #[cfg_attr(not(test), allow(unused_variables))]
+    fn emit_edge_tail(&self, b: &mut LfmBuilder, front: &LeafFront, checks: LeafChecks) {
+        let config = &self.frame.config;
+        let dw = self.digest_words();
+        // Test only: the EDGE word (by position) a weakened leaf lies on.
+        #[cfg(test)]
+        let lies = |at: usize| checks.edge_lie == Some(at);
+        #[cfg(not(test))]
+        let lies = |_: usize| false;
+        let mut at = 0usize;
+        for g in self.edge_groups() {
+            let layout = &self.frame.stack_layouts[g];
+            let root_at = self.root_start(g);
+            let roots =
+                &front.front.carried[dw * root_at..dw * (root_at + self.trees(layout).len())];
+            let point = emit_commit_ood_point(
+                b,
+                &stark::multilinear_block::commit_ood_prefix(self.commit_label(g), layout, config),
+                roots,
+                layout.n_stack(),
+                layout.n_stack() + config.log_blowup,
+            );
+            for (k, &cell) in roots.iter().enumerate() {
+                let cell = if lies(at + k) {
+                    b.digest_const([FE::one(); 4]).as_cell()
+                } else {
+                    cell
+                };
+                b.public(cell);
+            }
+            at += roots.len();
+            let mut point = point[0];
+            if lies(at) {
+                let one = b.ext_const(&FEE::one());
+                point = b.eadd(point, one);
+            }
+            b.public(point.as_cell());
+            at += 1;
+            let answer_at = self.answer_start(g);
+            let answers = &front.front.answers[answer_at..answer_at + layout.num_polys()];
+            for (k, &answer) in answers.iter().enumerate() {
+                let mut answer = answer;
+                if lies(at + k) {
+                    let one = b.ext_const(&FEE::one());
+                    answer = b.eadd(answer, one);
+                }
+                b.public(answer.as_cell());
+            }
+            at += answers.len();
+        }
+    }
+
     /// ★ PoC closed ranges: a range's leaf, the join's child. The closed
     /// block program (every group, the range's bus closed, the top's words
     /// published), then its EDGE words ([`Self::edge_word_count`]): per EDGE
@@ -1239,54 +1293,7 @@ impl WhirBlockPlan {
             checks,
             Some(&mut marks),
         )?;
-        let config = &self.frame.config;
-        let dw = self.digest_words();
-        // Test only: the EDGE word (by position) a weakened leaf lies on.
-        #[cfg(test)]
-        let lies = |at: usize| checks.edge_lie == Some(at);
-        #[cfg(not(test))]
-        let lies = |_: usize| false;
-        let mut at = 0usize;
-        for g in self.edge_groups() {
-            let layout = &self.frame.stack_layouts[g];
-            let root_at = self.root_start(g);
-            let roots =
-                &front.front.carried[dw * root_at..dw * (root_at + self.trees(layout).len())];
-            let point = emit_commit_ood_point(
-                &mut b,
-                &stark::multilinear_block::commit_ood_prefix(self.commit_label(g), layout, config),
-                roots,
-                layout.n_stack(),
-                layout.n_stack() + config.log_blowup,
-            );
-            for (k, &cell) in roots.iter().enumerate() {
-                let cell = if lies(at + k) {
-                    b.digest_const([FE::one(); 4]).as_cell()
-                } else {
-                    cell
-                };
-                b.public(cell);
-            }
-            at += roots.len();
-            let mut point = point[0];
-            if lies(at) {
-                let one = b.ext_const(&FEE::one());
-                point = b.eadd(point, one);
-            }
-            b.public(point.as_cell());
-            at += 1;
-            let answer_at = self.answer_start(g);
-            let answers = &front.front.answers[answer_at..answer_at + layout.num_polys()];
-            for (k, &answer) in answers.iter().enumerate() {
-                let mut answer = answer;
-                if lies(at + k) {
-                    let one = b.ext_const(&FEE::one());
-                    answer = b.eadd(answer, one);
-                }
-                b.public(answer.as_cell());
-            }
-            at += answers.len();
-        }
+        self.emit_edge_tail(&mut b, &front, checks);
         let program =
             finish_leaf_program(b, clock, validate)?.with_greedy_lean_tail(self.greedy_lean_tail);
         Ok((program, marks.arena_ends))
@@ -1711,6 +1718,27 @@ impl WhirBlockPlan {
         &self,
         parallel: bool,
     ) -> Result<TimedProgram, String> {
+        self.closed_program_marked_timed(parallel, false)
+    }
+
+    /// PoC closed ranges: [`Self::closed_block_program_marked_timed`] of a
+    /// range's leaf: its EDGE words published after the tail
+    /// ([`Self::closed_range_program`]'s program, the levels driver's level 1).
+    pub(crate) fn closed_range_program_marked_timed(
+        &self,
+        parallel: bool,
+    ) -> Result<TimedProgram, String> {
+        if self.edge_groups().is_empty() {
+            return Err("a closed range's leaf needs EDGE groups".to_string());
+        }
+        self.closed_program_marked_timed(parallel, true)
+    }
+
+    fn closed_program_marked_timed(
+        &self,
+        parallel: bool,
+        edge: bool,
+    ) -> Result<TimedProgram, String> {
         let t = std::time::Instant::now();
         if self.partition.num_leaves() != 1 {
             return Err(format!(
@@ -1720,7 +1748,7 @@ impl WhirBlockPlan {
         }
         let mut b = self.leaf_builder();
         let mut marks = LeafMarks::default();
-        emit_leaf_over(
+        let front = emit_leaf_body(
             &mut b,
             self,
             self.partition.leaf(0),
@@ -1729,6 +1757,9 @@ impl WhirBlockPlan {
             LeafChecks::ALL,
             Some(&mut marks),
         )?;
+        if edge {
+            self.emit_edge_tail(&mut b, &front, LeafChecks::ALL);
+        }
         let source = b.finish();
         let walk = t.elapsed().as_secs_f64();
         let t = std::time::Instant::now();

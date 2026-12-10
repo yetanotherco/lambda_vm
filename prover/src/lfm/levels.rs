@@ -4671,6 +4671,16 @@ pub(super) fn prove_block_levels_program(
                 .into(),
         );
     }
+    // PoC closed ranges: a range's run ends at its leaf (level 1, the EDGE
+    // words published, bound to its range), the join's child.
+    let range = crate::closedr::prover_range().map(|r| r.id);
+    let level1_bound = |plan: &WhirBlockPlan| match range {
+        Some(r) => crate::closedr::leaf_bound(plan.id(), r),
+        None => *plan.id(),
+    };
+    let level_more = |stop: LevelStop, count: usize, build: &WlfmBuild| {
+        range.is_none() && level_more(stop, count, build)
+    };
     let pool = program_pool()?;
     let pool = pool.as_ref();
     // What the process freed before this block (an earlier block, its
@@ -4847,8 +4857,12 @@ pub(super) fn prove_block_levels_program(
                 let rounds = level_rounds(plan);
                 // The whole-pool watch's note of the prebuild kept.
                 let note = std::cell::Cell::new(None);
-                let pre =
-                    prepare_as_level_bound(stop, 1, last, Some(*plan.id()), |rate, levers| {
+                let pre = prepare_as_level_bound(
+                    stop,
+                    1,
+                    last,
+                    Some(level1_bound(&plan)),
+                    |rate, levers| {
                         let (pre, n) = prepare_level_watching(
                             program,
                             rate,
@@ -4859,7 +4873,8 @@ pub(super) fn prove_block_levels_program(
                         )?;
                         note.set(n);
                         Ok(pre)
-                    })?;
+                    },
+                )?;
                 let _ = whole_pool_note_ref.set(note.into_inner());
                 Ok((pre, now()))
             })
@@ -4883,8 +4898,11 @@ pub(super) fn prove_block_levels_program(
                     plan.greedy_lean_tail = greedy_lean_tail;
                     let planned = now();
                     let plan_split = super::whir_block::take_plan_split();
-                    let (program, marks, (walk, compiled)) =
-                        plan.closed_block_program_marked_timed(true)?;
+                    let (program, marks, (walk, compiled)) = if range.is_some() {
+                        plan.closed_range_program_marked_timed(true)?
+                    } else {
+                        plan.closed_block_program_marked_timed(true)?
+                    };
                     let compile_split = super::compiler::take_compile_split();
                     Ok(Made {
                         plan,
@@ -5381,9 +5399,13 @@ pub(super) fn prove_block_levels_program(
         Some(built) => built?,
         None => {
             let rounds = level_rounds(&plan);
-            let pre = prepare_as_level_bound(stop, 1, last, Some(*plan.id()), |rate, levers| {
-                prepare_level_as(&program, rate, levers, rounds)
-            })?;
+            let pre = prepare_as_level_bound(
+                stop,
+                1,
+                last,
+                Some(level1_bound(&plan)),
+                |rate, levers| prepare_level_as(&program, rate, levers, rounds),
+            )?;
             let (prepare, cells) = ((pre.secs(), pre.prepare_split()), pre.prepared_cells());
             let (settled, settle_secs, trimmed) =
                 settle_base_end(settle_late() || super::wlfm_knobs::levels_untrimmed());
@@ -5857,7 +5879,11 @@ pub(super) fn prove_block_levels_program(
     let digest_checked = !carried.faults_the_digest();
     #[cfg(not(test))]
     let digest_checked = true;
-    let level1_points = if digest_checked {
+    let level1_points = if range.is_some() {
+        // A range's leaf publishes no digest of its own: the join checks its
+        // points against the digest it publishes for it.
+        claims.into_iter().map(|(point, _)| point).collect()
+    } else if digest_checked {
         level1_points_checked(
             &levels[0].build.artifacts,
             claims,
