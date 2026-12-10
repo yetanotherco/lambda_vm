@@ -6258,8 +6258,8 @@ impl<'a> Packer<'a, '_> {
                 place,
                 bytes,
             };
-            let full_cpu = matches!(key, Key::Streamed(StreamTable::Cpu, _))
-                && shape.1 == SLOT_CPU_VARS;
+            let full_cpu =
+                matches!(key, Key::Streamed(StreamTable::Cpu, _)) && shape.1 == SLOT_CPU_VARS;
             let slot = self.slot.as_mut().expect("slot packing");
             if full_cpu {
                 slot.cpu.push(item);

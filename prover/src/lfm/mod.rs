@@ -47,6 +47,8 @@ pub mod levels;
 /// The default block proof's file (`prove`, `verify`).
 #[cfg(feature = "parallel")]
 pub mod levels_file;
+/// The batched argue as a machine leg (D-BATCH B-4a).
+pub mod mask;
 pub mod merkle_cap;
 pub mod per_table_aggregator;
 /// A level program checked and evaluated piece by piece.
@@ -78,7 +80,6 @@ pub mod verifier_key;
 #[cfg(feature = "parallel")]
 pub mod verify_stamps;
 pub mod whir_air;
-/// The batched argue as a machine leg (D-BATCH B-4a).
 pub mod whir_batch;
 #[cfg(feature = "parallel")]
 pub mod whir_block;
