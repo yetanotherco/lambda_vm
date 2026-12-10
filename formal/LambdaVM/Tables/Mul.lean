@@ -140,7 +140,9 @@ def main (r : Var Row (F p)) : Circuit (F p) Unit := do
   -- prod: raw_product[i] is the convolution of the sign-extended operands. Written
   -- `raw_product - convolution`, the way `mul.rs` emits it and the way the `constraint` field of
   -- `spec/src/mul.toml` reads it. Its `poly` field there is the negation of its own `constraint`,
-  -- the one place in the spec that breaks the left-hand-side-first convention EQ and SHIFT follow.
+  -- one of the two places in the spec that break the left-hand-side-first convention EQ and SHIFT
+  -- follow. `dvrm.toml:267-268` is the other, and it produced no divergence only because both
+  -- implementations happened to follow the `poly` there rather than the prose.
   let le4 := 65535 * r.lhsNeg
   let re4 := 65535 * r.rhsNeg
   assertZero (r.raw0 - rawE 0 r.lhs0 r.lhs1 r.lhs2 r.lhs3 le4 le4 le4 le4
@@ -152,7 +154,7 @@ def main (r : Var Row (F p)) : Circuit (F p) Unit := do
   assertZero (r.raw3 - rawE 3 r.lhs0 r.lhs1 r.lhs2 r.lhs3 le4 le4 le4 le4
     r.rhs0 r.rhs1 r.rhs2 r.rhs3 re4 re4 re4 re4)
   -- output: ALU[lhs, rhs, opsel(MUL) + 32·lhs_signed + 64·rhs_signed (+128)] -> lo, hi
-  let flags := 7 + 32 * r.lhsSigned + 64 * r.rhsSigned
+  let flags := (opselMUL : F p) + 32 * r.lhsSigned + 64 * r.rhsSigned
   Alu.channel.emitUpTo muMax r.muLo
     ⟨word r.lhs0 r.lhs1, word r.lhs2 r.lhs3, word r.rhs0 r.rhs1, word r.rhs2 r.rhs3,
      flags, res0, res1⟩
@@ -176,12 +178,16 @@ def Row.hiVal (r : Row (F p)) : ℕ :=
   MulCore.ofHalves4 r.hi0.val r.hi1.val r.hi2.val r.hi3.val
 
 /-- An active row holds the 128-bit product of its two operands, each read as signed or unsigned
-by its own flag. This is the whole meaning of the chip; everything else in the row is the
-apparatus that computes it. -/
+by its own flag: `lo` is its low half and `hi` its high half, the two `MUL` results of
+`Alu.mulResult`. The halves of both are 16-bit limbs, so the result columns are determined, the
+way `SHIFT.RowSpec` bounds `out0` and `out1`. This is the whole meaning of the chip; everything
+else in the row is the apparatus that computes it. -/
 def RowSpec (r : Row (F p)) : Prop :=
   r.muLo + r.muHi ≠ 0 →
-    r.loVal + 2^64 * r.hiVal
-      = (Alu.ext128 r.lhsSigned.val r.lhsVal * Alu.ext128 r.rhsSigned.val r.rhsVal) % 2^128
+    r.lo0.val < 2^16 ∧ r.lo1.val < 2^16 ∧ r.lo2.val < 2^16 ∧ r.lo3.val < 2^16 ∧
+    r.hi0.val < 2^16 ∧ r.hi1.val < 2^16 ∧ r.hi2.val < 2^16 ∧ r.hi3.val < 2^16 ∧
+    r.loVal = Alu.mulResult r.lhsSigned.val r.rhsSigned.val 0 r.lhsVal r.rhsVal ∧
+    r.hiVal = Alu.mulResult r.lhsSigned.val r.rhsSigned.val 1 r.lhsVal r.rhsVal
 
 /-- The honest prover's row, as `dedup_mul_rows` and the trace generator of `mul.rs` fill it:
 byte multiplicities, bit sign flags, half limbs throughout, the two sign bits `SIGN` computes,
@@ -237,7 +243,7 @@ theorem soundness :
     GeneralFormalCircuit.Soundness (F p) (Input := Row) (Output := unit) main (fun _ _ => True)
       (fun r _ _ => RowSpec r) := by
   circuit_proof_start [main, areBytes, isBit, sign, word, rawE, RowSpec, Row.lhsVal, Row.rhsVal,
-    Row.loVal, Row.hiVal, Alu.channel, Alu.Guarantees, dword, Bitwise.areBytesTable,
+    Row.loVal, Row.hiVal, Alu.channel, dword, Bitwise.areBytesTable,
     Bitwise.isHalfTable, Bitwise.isB20Table, Bitwise.msb16Table]
   obtain ⟨⟨hmuLo, hmuHi⟩, h_ls, h_rs, h_l0, h_l1, h_l2, h_l3, h_r0, h_r1, h_r2, h_r3,
     h_sgnL, h_negL, h_sgnR, h_negR, h_lo0, h_lo1, h_lo2, h_lo3, h_hi0, h_hi1, h_hi2, h_hi3,
@@ -397,7 +403,7 @@ theorem soundness :
     (by rw [← hraw0]; omega) (by rw [← hraw1]; omega) (by rw [← hraw2]; omega)
     (by rw [← hraw3]; omega)
   rw [hextL, hextR] at hprod
-  -- the whole meaning of the row
+  -- the 128-bit product, which both halves of the row spec are read off
   have hkey : MulCore.ofHalves4 input_lo0.val input_lo1.val input_lo2.val input_lo3.val
       + 2^64 * MulCore.ofHalves4 input_hi0.val input_hi1.val input_hi2.val input_hi3.val
       = (Alu.ext128 input_lhsSigned.val (MulCore.ofHalves4 input_lhs0.val input_lhs1.val
@@ -431,59 +437,30 @@ theorem soundness :
       + 2^32 * (input_rhs2 + 65536 * input_rhs3).val
       = MulCore.ofHalves4 input_rhs0.val input_rhs1.val input_rhs2.val input_rhs3.val := by
     simp only [MulCore.ofHalves4, hu2, hu3]; ring
-  refine ⟨fun _ => hkey, .inr hcount, .inr hcount, .inr hcount, .inr hcount, .inr hcount,
+  refine ⟨fun _ => ⟨hlo0, hlo1, hlo2, hlo3, hhi0, hhi1, hhi2, hhi3, hmul0.symm, hmul1.symm⟩,
+    .inr hcount, .inr hcount, .inr hcount, .inr hcount, .inr hcount,
     .inr hcount, .inr hcount, .inr hcount, eq_zero_or_countUpTo hlsb,
     eq_zero_or_countUpTo hrsb, .inr hcount, .inr hcount, .inr hcount,
     .inr hcount, .inr hcount, .inr hcount, .inr hcount, .inr hcount, .inr hcount, .inr hcount,
     .inr hcount, .inr hcount, ?_, ?_⟩
-  · -- the `high = 0` message: the low 64 bits of the product
+  · -- the `high = 0` message: the low 64 bits of the product, the MUL clause at `high = 0`
     intro _
-    have hflags : (7 + 32 * input_lhsSigned + 64 * input_rhsSigned : F p).val
-        = 7 + 32 * input_lhsSigned.val + 64 * input_rhsSigned.val :=
-      val_eq_of_eq_natCast (by push_cast; simp only [ZMod.natCast_zmod_val]) (by omega)
-    refine ⟨fun s i hs hi h => by
-        exfalso; rw [hflags] at h; simp only [opselLT] at h; omega,
-      fun i hi h => by exfalso; rw [hflags] at h; simp only [opselEQ] at h; omega,
-      fun w s d hw hs hd h => by
-        exfalso; rw [hflags] at h; simp only [opselSHIFT] at h; omega,
-      fun h => by exfalso; rw [hflags] at h; simp only [opselAND] at h; omega,
-      fun h => by exfalso; rw [hflags] at h; simp only [opselOR] at h; omega,
-      fun h => by exfalso; rw [hflags] at h; simp only [opselXOR] at h; omega, ?_,
-      fun s rm hs hrm h => by
-        exfalso; rw [hflags] at h; simp only [opselDIVREM] at h; omega⟩
-    intro ls rs hgh hls hrs hh h
-    rw [hflags] at h
-    simp only [opselMUL] at h
-    obtain ⟨rfl, rfl, rfl⟩ : ls = input_lhsSigned.val ∧ rs = input_rhsSigned.val ∧ hgh = 0 := by
-      omega
-    refine ⟨by omega, by omega, ?_⟩
-    rw [hLval, hRval, hmul0, hv0, hv1]
-    simp only [MulCore.ofHalves4]
-    ring
-  · -- the `high = 1` message: the high 64 bits of the product
+    refine Alu.Guarantees.of_mul (high := 0) hls2 hrs2 (by norm_num) ?_ ?_
+    · flag_byte
+    · dsimp only [dword]
+      refine ⟨by omega, by omega, ?_⟩
+      rw [hLval, hRval, hmul0, hv0, hv1]
+      simp only [MulCore.ofHalves4]
+      ring
+  · -- the `high = 1` message: the high 64 bits of the product, the MUL clause at `high = 1`
     intro _
-    have hflags : (7 + 32 * input_lhsSigned + 64 * input_rhsSigned + 128 : F p).val
-        = 7 + 32 * input_lhsSigned.val + 64 * input_rhsSigned.val + 128 :=
-      val_eq_of_eq_natCast (by push_cast; simp only [ZMod.natCast_zmod_val]) (by omega)
-    refine ⟨fun s i hs hi h => by
-        exfalso; rw [hflags] at h; simp only [opselLT] at h; omega,
-      fun i hi h => by exfalso; rw [hflags] at h; simp only [opselEQ] at h; omega,
-      fun w s d hw hs hd h => by
-        exfalso; rw [hflags] at h; simp only [opselSHIFT] at h; omega,
-      fun h => by exfalso; rw [hflags] at h; simp only [opselAND] at h; omega,
-      fun h => by exfalso; rw [hflags] at h; simp only [opselOR] at h; omega,
-      fun h => by exfalso; rw [hflags] at h; simp only [opselXOR] at h; omega, ?_,
-      fun s rm hs hrm h => by
-        exfalso; rw [hflags] at h; simp only [opselDIVREM] at h; omega⟩
-    intro ls rs hgh hls hrs hh h
-    rw [hflags] at h
-    simp only [opselMUL] at h
-    obtain ⟨rfl, rfl, rfl⟩ : ls = input_lhsSigned.val ∧ rs = input_rhsSigned.val ∧ hgh = 1 := by
-      omega
-    refine ⟨by omega, by omega, ?_⟩
-    rw [hLval, hRval, hmul1, hv2, hv3]
-    simp only [MulCore.ofHalves4]
-    ring
+    refine Alu.Guarantees.of_mul (high := 1) hls2 hrs2 (by norm_num) ?_ ?_
+    · flag_byte
+    · dsimp only [dword]
+      refine ⟨by omega, by omega, ?_⟩
+      rw [hLval, hRval, hmul1, hv2, hv3]
+      simp only [MulCore.ofHalves4]
+      ring
 
 /-- **The honest carries, on naturals.** From the limb bounds, the two sign bits and the product
 equation an honest row satisfies, the four carries of the chain exist, each below `2^20` — the
@@ -647,16 +624,24 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
   elaborated
   Spec r _ _ := RowSpec r
   channelsWithRequirements :=
-    [Alu.channelC, IsHalfC, IsB20C, Msb16C, Bitwise.AreBytes.toRaw]
+    [Alu.channelC, IsHalfC, IsB20C]
 
   requirementsChannelsLawful input_var i₀ := by
     obtain ⟨lhs0, lhs1, lhs2, lhs3, lhsSigned, rhs0, rhs1, rhs2, rhs3, rhsSigned,
       lo0, lo1, lo2, lo3, hi0, hi1, hi2, hi3, lhsNeg, rhsNeg,
       raw0, raw1, raw2, raw3, muLo, muHi⟩ := input_var
     simp only [circuit_norm, main, Alu.channelC, areBytes, isBit, sign, word, rawE, IsHalfC, IsB20C,
-      Msb16C, Bitwise.IsHalf, Bitwise.IsB20, Bitwise.Msb16, Bitwise.AreBytes, Alu.channel]
-    intro channel h
-    tauto
+      Bitwise.IsHalf, Bitwise.IsB20, Bitwise.Msb16, Bitwise.AreBytes, Alu.channel]
+    constructor
+    · intro channel h; tauto
+    · -- the two MSB16 pulls carry a sign flag, which the chip constrains to a bit, so their
+      -- obligation is met here rather than deferred
+      intro env h
+      and_intros <;>
+        first
+          | tauto
+          | (apply Or.inr; apply eq_zero_or_countUpTo
+             apply mul_one_sub_eq_zero_iff.mp; tauto)
 
   soundness := soundness
   ProverAssumptions r _ _ := Honest r

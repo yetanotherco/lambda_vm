@@ -43,8 +43,13 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
   DIVREM), which is now every value `alu_op` takes in `types.rs`. Each clause
   takes as hypotheses the `IS_WORD` assumptions of its chip's spec (BYTEWISE:
   none; LT: the low words; EQ: all four words; SHIFT, MUL and DIVREM: none). The
-  flag byte is read as a natural, so a chip pushing with one `opsel` discharges
-  the other clauses by `omega`.
+  flag byte is read as a natural, and no two clauses share a flag value.
+  `Guarantees.of_lt`, `of_mul` and the rest build `Guarantees` from one clause
+  and refute the other clauses once: a pusher uses them in soundness, and a
+  puller in completeness, where Clean asks the honest prover to show that every
+  message it pulls is true. A puller reads one clause back with `Guarantees.lt`,
+  `Guarantees.mul` and the rest, so no chip depends on the position of a clause
+  in the conjunction.
 - `LambdaVM/Tables/` — one file per chip. `Bitwise.lean` transcribes the
   precomputed row function of `prover/src/tables/bitwise.rs` and defines each bus
   the table serves as a `StaticLookupChannel` (read through `toChannel`), with
@@ -75,7 +80,8 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
   itself, which only type-checks as a `SoundEnsemble` because every channel is
   finished before the tables that pull from it; the theorem says something
   about active rows once a component pulls from ALU. `LtStaged.lean` is the
-  counted-pulls ensemble (see below).
+  counted-pulls ensemble, and `DvrmStaged.lean` the one that orders a single
+  bus by class of message (both below).
 - `LambdaVM/Tables/ShiftCore.lean` and `Shift.lean` — the SHIFT chip. `ShiftCore`
   is the two-phase shift argument of `spec/src/shift.toml` on naturals (HWSL
   per limb, then whole limbs, left and right, logical and arithmetic), ending in
@@ -84,17 +90,19 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
   overrides) and concludes `shiftResult`. `Shift.lean` mirrors the 22 constraints
   and 17 interactions of `shift.rs` and proves soundness and completeness, the
   latter for both the honest active row and the padding row.
-- `LambdaVM/Tables/Bytewise.lean` — the BYTEWISE chip: `AND`, `OR` and `XOR` of
-  two 64-bit operands, looked up one byte triple at a time in `BYTE_ALU` with a
-  common `op` and pushed on the `ALU` bus with the operands re-limbed to
-  `DWordWL`. `Bits.compose` is the arithmetic behind the re-limbing: an
-  operation that acts on each bit independently commutes with reading bytes as a
-  little-endian number, so the eight byte results assemble into the operation on
-  the whole values. `op` is never constrained — `BYTE_ALU` only has rows for the
-  three operations, so the lookup is the range check — and the operand bytes are
-  not assumed either, since that same guarantee supplies them, which is why
-  soundness needs no assumption at all. `IS_BYTE[μ]` is a constraint of the chip,
-  which is what makes the eight pulls counted pulls of multiplicity at most 255.
+- `LambdaVM/Tables/BytewiseCore.lean` and `Bytewise.lean` — the BYTEWISE chip:
+  `AND`, `OR` and `XOR` of two 64-bit operands, looked up one byte triple at a
+  time in `BYTE_ALU` with a common `op` and pushed on the `ALU` bus with the
+  operands re-limbed to `DWordWL`. `BytewiseCore` is the arithmetic on naturals,
+  the way `ShiftCore` is for SHIFT, and `BytewiseCore.compose` is the part
+  behind the re-limbing: an operation that acts on each bit independently
+  commutes with reading bytes as a little-endian number, so the eight byte
+  results assemble into the operation on the whole values. `op` is never
+  constrained — `BYTE_ALU` only has rows for the three operations, so the lookup
+  is the range check — and the operand bytes are not assumed either, since that
+  same guarantee supplies them, which is why soundness needs no assumption at
+  all. `IS_BYTE[μ]` is a constraint of the chip, which is what makes the eight
+  pulls counted pulls of multiplicity at most 255.
 - `LambdaVM/Tables/MulCore.lean` and `Mul.lean` — the MUL chip, the 128-bit
   product of two 64-bit operands, each read as signed or unsigned by its own
   flag, so one chip serves `MUL`, `MULH`, `MULHU` and `MULHSU`. `MulCore` is the
@@ -290,10 +298,11 @@ since the chip receives on its pulls and owes on its pushes, so ordering the
 `Ensemble.tableSoundness_of_stagedRequirementsOn` finishes one bus in two classes of
 messages, which is how a puller and a pusher of one bus are ordered.
 
-That ensemble is not written yet, but the two obstacles to it are gone. Both were
-the same bug on a different bus: a chip pulling with a multiplicity above `1` has
-to use the counted channel, a chip pulling under a bit could use either, and the
-two spellings are different `RawChannel`s carrying one name.
+That ensemble is `Ensembles/DvrmStaged.lean`, written once the two obstacles to
+it were gone. Both were the same bug on a different bus: a chip pulling with a
+multiplicity above `1` has to use the counted channel, a chip pulling under a
+bit could use either, and the two spellings are different `RawChannel`s carrying
+one name.
 
 On `ALU` the bus used to be two `RawChannel`s under one name: the five chips
 that push used
@@ -348,12 +357,13 @@ applies.
 `countedPushStatic` emits the entries of a real `StaticLookupChannel` and proves the guarantee
 from membership in the table, so `eq_rows_correct` discharges `witness.Assumptions`
 outright — "no component assumes anything". It has no ALU consumer, though, so its
-conclusion about EQ rows is vacuous for now (see `Ensembles/` above). There is no
-`lt_rows_correct`. Writing one needs LT's three range checks served by the static-table
-providers (`pushStatic` for `ARE_BYTES`, `countedPushStatic` for `IS_HALF` and `MSB16`)
-rather than by stand-ins, together with an ALU consumer, and `LtStaged` has only the
-consumer. What `LtStaged` does establish is that the staged finishing order
-admits counted pulls, which is what it was written for.
+conclusion about EQ rows is vacuous for now (see `Ensembles/` above). `LtStaged` has no
+`lt_rows_correct` of its own: writing one there needs LT's three range checks served by the
+static-table providers rather than by stand-ins. The DVRM ensemble below does that — it
+puts all five of its providers on real static tables (`pushStatic` for `ARE_BYTES`,
+`countedPushStatic` for the rest) — and `lt_rows_correct` is stated there, about that
+ensemble. What `LtStaged` does establish is that the staged finishing order admits counted
+pulls, which is what it was written for.
 
 A prototype of the counted channel lived in `LambdaVM/Channels/Counted.lean`
 until the fork carried the real one. Its `not_consistent` is why the fork's
@@ -390,6 +400,98 @@ ensemble over all six chips, and `modelChannels_unique_names` is its `unique_cha
 `ARE_BYTES` and `HWSL` are the two buses on `toRaw`: the first is pulled with multiplicity
 `1` everywhere, in the model and in the prover, and the second has a single puller.
 
+## The DVRM ensemble
+
+`Ensembles/DvrmStaged.lean` is nine components: the five providers of the
+static lookups DVRM's dependency cone needs, the chips LT, MUL and DVRM, and
+`aluConsumer`, a counted consumer of the `ALU` bus that stands in for the CPU.
+It is the only user of `Ensemble.tableSoundness_of_stagedRequirementsOn` in
+either repository.
+
+DVRM is the first chip that both receives and owes on one bus. It pulls `ALU`
+three times, once for an `LT` comparison (`|r| < |d|`) and twice for `MUL`
+products (`d·q = n − r`), and pushes `ALU` twice with its own `DIVREM` results.
+A finishing order over whole channels cannot say that: `ALU` would have to
+finish both before and after DVRM. A `Stage` is a channel together with a class
+of its messages, and the class is read off `flags`, the fifth element of an
+`Alu.Msg`, which carries the `alu_op` descriptor. `divremFlags` is
+`[8, 40, 136, 168]`, the four bytes DVRM writes; `stageQuery` is the
+complement, where the `LT` and `MUL` answers live. The nine entries of
+`finished` end with `stageQuery` and then `stageDivrem`.
+
+The `staged` premise is nine stages for each of the three chips and the
+consumer. Five of each chip's nine are buses it does not require, and are
+vacuous; the consumer requires only `ALU`, where its one pull is a count of one
+whatever has finished before.
+
+The chain behind `dvrm_stageDivrem` is the content; the rest is plumbing. If
+`muQ ≠ 0` then `mu ≠ 0`, so the counted pulls are active; `ZERO` answers, which
+is what makes `overflow` a bit; with `IS_BIT signed` that fixes
+`signQ = signed·(1 − overflow)`, so the flag bytes of the three `ALU` pulls
+are the literal `4` of the `LT` comparison and `7 + 32·signed + 64·signQ`, plus
+`128` for the high half, of the two `MUL` products: `{7, 39, 71, 103}` and
+`{135, 167, 199, 231}`, none of which meets `divremFlags`. The pulls are therefore in the query class, which has already
+finished, and soundness at the row gives the guarantee of the push. If
+`muQ = 0` the push is suppressed and nothing is owed, which is where the case
+split goes.
+
+That chain is also why `MSB16` has to finish before `ZERO`. DVRM's
+multiplicities come in three kinds: `mu = muQ + muR`, bounded by its own
+`ARE_BYTES` pull; the literal `1` of that pull, which is already a bit; and the
+sign flags, with which each `NEG` template pulls `ZERO` twice. The chip does not
+constrain those flags to be bits. They are bits because `MSB16` returned them.
+
+`dvrm_rows_correct` is what the ensemble is for. The nine components assume
+nothing, so `component_rows_correct` discharges `witness.Assumptions` rather
+than leaving it to the caller, and the conclusion is about rows: for any witness
+whose constraints hold, whose channels carry few enough interactions for the
+balance check and whose channels balance, every `DVRM` row carries the quotient
+and remainder of its two operands, signed or unsigned, with the division-by-zero
+and overflow cases the spec names. That is the shape `eq_rows_correct` has and
+`LtStaged` still lacks.
+
+`lt_rows_correct` and `mul_rows_correct` are the same conclusion,
+`component_rows_correct`, read at the other two chips, and cost nothing beyond
+their statements: the providers that answer LT's and MUL's range checks are the
+same static tables. Every `LT` row of this ensemble carries the comparison bit
+its operands determine, and every `MUL` row holds the low and high halves of the
+128-bit product of its two operands, each read as signed or unsigned by its own
+flag. **Every chip of this ensemble concludes about its rows, and no component
+assumes anything.**
+
+Without the consumer the three would be vacuous; with it, active rows are admissible, though
+no lemma here exhibits a witness that has one. `Balanced` is
+`LogUpBalanced`, every message summing to zero, and `InteractionsFit` keeps the
+sums from wrapping, so a `DIVREM` push nobody pulls forces `muQ` and `muR` to
+zero; then DVRM's own pulls are off, the `LT` and `MUL` pushes they matched go
+unmatched too, and every row spec's `μ ≠ 0` guard is false.
+
+All three are stated about this ensemble, which asks all of `LT`, `MUL` and
+`DVRM` to balance together, among these nine tables only. A prover trace
+balances each bus over every table that touches it, the CPU and the other chips
+included, so a statement about such a trace needs the ensemble that holds all of
+them. The narrower statement, about one chip and its own
+providers alone, still needs `LtStaged` to move off the providers that assume
+their own answers.
+
+Two general facts came out of this and belong in Clean rather than here:
+`requirementsChannelsLawful_of_cover`, which lets a chip not declare every
+channel it touches, and `requirementsAfterOn_of_rows`, which reads a stage's
+obligation one row and one interaction at a time. They sit in `Dvrm.lean` and
+`DvrmStaged.lean` for now.
+
+The row facts the chip does not state on its own live in `Dvrm.lean`, where the
+goals are small and legible: `bytes_mu`, `flags_of_constraints`,
+`isBool_overflow` and `isBool_signs`. The ensemble only plugs them in. Three
+costs are worth not rediscovering. Heartbeats are per declaration, which is why
+`dvrm_fullGuarantees` and `dvrm_rowRequirements` are two theorems and not one.
+An `exact` that fails on `(!divremFlags.contains e) = true` sends the unifier
+into decidable equality of `ZMod p` at a 64-bit modulus, so the three `ALU`
+pulls are dispatched by position rather than through `first`, which took that
+proof from a timeout to four seconds. And `tauto` over a context holding the
+whole conjunction of the chip's constraints cost more than the rest of its
+branch; naming the disjunct and clearing the conjunction took it from 15s to 9s.
+
 ## What is intentionally not proven
 
 Scope limits, not bugs. Each is also noted where it applies.
@@ -397,15 +499,17 @@ Scope limits, not bugs. Each is also noted where it applies.
 - **The lookups a row makes are assumed, not proven.** Every chip theorem is
   about one row, given that each range check or lookup the row pulls is
   answered correctly. Nothing discharges that for the whole system:
-  `eq_rows_correct` is trivially true because `EqLookup` has no ALU consumer, the
-  ensembles this branch adds prove `Ensemble.TableSoundness` from providers
-  that assume their own answers, and SHIFT has no ensemble. A negative
+  `eq_rows_correct` is trivially true because `EqLookup` has no ALU consumer,
+  `LtStaged` proves `Ensemble.TableSoundness` from providers that assume their
+  own answers, `DvrmStaged` concludes only about witnesses of its own nine
+  tables, and SHIFT has no ensemble. A negative
   multiplicity in an unmodelled table that shares `IS_HALF` (the bug PR #1016
   fixed) leaves every theorem and `lean_diff` green.
-- **There is no `lt_rows_correct`.** LT's soundness and completeness do cover
-  the deduplicated rows `lt.rs` produces (`μ = 2…255`), but the `ARE_BYTES`,
-  `IS_HALF` and `MSB16` providers assume their own answers, so nothing
-  concludes about the LT rows of a real trace. See "Counted pulls".
+- **`DvrmStaged`'s `ALU` consumer is a stand-in.** `aluConsumer` pulls any
+  `ALU` message once and stands for the CPU, which is not modelled. It is what
+  lets `dvrm_rows_correct`, `lt_rows_correct` and `mul_rows_correct` speak about
+  active rows; what the CPU itself pulls, and with which multiplicity, is not
+  checked.
 - **The Lean BITWISE table is compared with Rust on 656 sampled rows.** The
   loop over all 2^20 rows compares `generate_bitwise_row` with a Rust
   transcription of `Bitwise.row`, not with Lean.
@@ -413,10 +517,10 @@ Scope limits, not bugs. Each is also noted where it applies.
   consumer, `../formal-riscv/`: it proves that the LT, EQ and SHIFT clauses give
   the Sail results of 22 RV64 shift, set-less-than and branch-condition
   instructions, assuming the operands the CPU sends. The CPU is not modelled,
-  and the stand-in consumer inside `LtStaged` concludes `True`, so it keeps the
-  ensemble theorem from being vacuous without saying anything about meaning.
-  "Proved against the spec" means `spec/main@2eaf1f080`, not the `spec/` copy
-  in this repository.
+  and the stand-in consumers inside `LtStaged` and `DvrmStaged` conclude `True`,
+  so they keep the ensemble theorems from being vacuous without saying anything
+  about meaning. "Proved against the spec" means `spec/main@2eaf1f080`, not the
+  `spec/` copy in this repository.
 
 ## Known differences from the Rust prover
 

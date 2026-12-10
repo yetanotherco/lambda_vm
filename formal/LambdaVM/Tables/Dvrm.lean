@@ -112,7 +112,7 @@ def main (r : Var Row (F p)) : Circuit (F p) Unit := do
   assertZero ((r.r.x0 + r.r.x1 + r.r.x2 + r.r.x3) * (r.signR - r.signN))
   -- abs_diff: ALU[abs_r, abs_d, opsel(LT)] -> [not div_by_zero, 0], so |r| < |d| unless d = 0
   Alu.channel.pullUpTo muMax mu
-    ⟨r.absR.lo, r.absR.hi, r.absD.lo, r.absD.hi, 4, 1 - r.divByZero, 0⟩
+    ⟨r.absR.lo, r.absR.hi, r.absD.lo, r.absD.hi, (opselLT : F p), 1 - r.divByZero, 0⟩
   -- abs_r is −r when r is negative and r otherwise, and the same for d
   neg r.signR r.r.x0 r.r.x1 r.r.x2 r.r.x3 r.absR
   assertZero ((1 - r.signR) * (r.absR.lo - word r.r.x0 r.r.x1))
@@ -153,7 +153,7 @@ def main (r : Var Row (F p)) : Circuit (F p) Unit := do
   isBit c3
   isBit r.signNSubR
   -- equality: ALU[d, q, opsel(MUL) + 32·signed + 64·sign_q] -> n − r, low and high halves
-  let mulFlags := 7 + 32 * r.signed + 64 * r.signQ
+  let mulFlags := (opselMUL : F p) + 32 * r.signed + 64 * r.signQ
   Alu.channel.pullUpTo muMax mu
     ⟨word r.d.x0 r.d.x1, word r.d.x2 r.d.x3, word r.q.x0 r.q.x1, word r.q.x2 r.q.x3, mulFlags, es0, es1⟩
   Alu.channel.pullUpTo muMax mu
@@ -173,7 +173,7 @@ def main (r : Var Row (F p)) : Circuit (F p) Unit := do
   assertZero (r.divByZero * (r.q.x3 - 65535))
   Zero.pullUpTo muMax mu (r.d.x0 + r.d.x1 + r.d.x2 + r.d.x3, r.divByZero)
   -- output: ALU[n, d, opsel(DIVREM) + 32·signed (+128)] -> q, r
-  let dvFlags := 8 + 32 * r.signed
+  let dvFlags := (opselDIVREM : F p) + 32 * r.signed
   Alu.channel.emitUpTo muMax r.muQ
     ⟨en0, en1, word r.d.x0 r.d.x1, word r.d.x2 r.d.x3, dvFlags, word r.q.x0 r.q.x1, word r.q.x2 r.q.x3⟩
   Alu.channel.emitUpTo muMax r.muR
@@ -193,9 +193,12 @@ def Halves4.value (x : Halves4 (F p)) : ℕ :=
 /-- An active row holds the truncated quotient and remainder of its two operands, each read as
 signed or unsigned by the one flag. `Alu.divremResult` carries the RISC-V special cases: division
 by zero gives quotient `2^64 - 1` and remainder the numerator, and `-2^63 / -1` needs none, since
-`Int.tdiv` already wraps to `-2^63` with remainder `0`. -/
+`Int.tdiv` already wraps to `-2^63` with remainder `0`. The halves of `q` and `r` are 16-bit
+limbs, so the result columns are determined, the way `SHIFT.RowSpec` bounds `out0` and `out1`. -/
 def RowSpec (row : Row (F p)) : Prop :=
   row.muQ + row.muR ≠ 0 →
+    row.q.x0.val < 2^16 ∧ row.q.x1.val < 2^16 ∧ row.q.x2.val < 2^16 ∧ row.q.x3.val < 2^16 ∧
+    row.r.x0.val < 2^16 ∧ row.r.x1.val < 2^16 ∧ row.r.x2.val < 2^16 ∧ row.r.x3.val < 2^16 ∧
     row.qVal = Alu.divremResult row.signed.val 0 row.nVal row.dVal ∧
     row.rVal = Alu.divremResult row.signed.val 1 row.nVal row.dVal
 
@@ -407,7 +410,7 @@ lemma prod128_of_halves {lo0 lo1 h : F p} {s M : ℕ} (hs : h.val = (2^32 - 1) *
   simp only [dword] at hlo hhi ⊢
   omega
 
-/-! ### The `ALU` bus, one lemma per clause the chip uses -/
+/-! ### The `LT` pull, read unsigned -/
 
 /-- The `LT` clause at `opsel(LT)` with both flag bits clear: the output is the comparison bit
 of the two operands, read unsigned. -/
@@ -415,56 +418,9 @@ lemma lt_of_guarantees {a0 a1 b0 b1 o : F p} (ha0 : a0.val < 2^32) (ha1 : a1.val
     (hb0 : b0.val < 2^32) (hb1 : b1.val < 2^32)
     (h : Alu.Guarantees (⟨a0, a1, b0, b1, 4, o, 0⟩ : Alu.Msg (F p))) :
     o = ((if dword a0 a1 < dword b0 b1 then 1 else 0 : ℕ) : F p) := by
-  simp only [Alu.Guarantees] at h
-  obtain ⟨hlt, -, -, -, -, -, -, -⟩ := h
-  obtain ⟨-, ho⟩ := hlt 0 0 (by norm_num) (by norm_num)
-    (by rw [val_ofNat 4 (by norm_num)]; simp [opselLT]) ha0 hb0
-  have hL : dword a0 a1 < 2^64 := by simp only [dword]; omega
-  have hR : dword b0 b1 < 2^64 := by simp only [dword]; omega
-  have hu := Alu.ult_ofNat_iff hL hR
-  have hbit : Alu.ltBit 0 0 (dword a0 a1) (dword b0 b1)
-      = if dword a0 a1 < dword b0 b1 then 1 else 0 := by
-    unfold Alu.ltBit Alu.ltRaw
-    by_cases hc : dword a0 a1 < dword b0 b1
-    · rw [ite_eq_right (by norm_num : ¬ (0:ℕ) = 1), ite_eq_left (hu.mpr hc), ite_eq_left hc]
-      norm_num
-    · rw [ite_eq_right (by norm_num : ¬ (0:ℕ) = 1), ite_eq_right (fun hx => hc (hu.mp hx)),
-        ite_eq_right hc]
-      norm_num
-  rw [ho, hbit]
-
-/-- The `MUL` clause at `opsel(MUL) + 32·ls + 64·rs + 128·high`. -/
-lemma mul_of_guarantees {a0 a1 b0 b1 o0 o1 f : F p} {ls rs hi : ℕ}
-    (ha0 : a0.val < 2^32) (ha1 : a1.val < 2^32) (hb0 : b0.val < 2^32) (hb1 : b1.val < 2^32)
-    (hls : ls < 2) (hrs : rs < 2) (hhi : hi < 2) (hf : f.val = 7 + 32 * ls + 64 * rs + 128 * hi)
-    (h : Alu.Guarantees (⟨a0, a1, b0, b1, f, o0, o1⟩ : Alu.Msg (F p))) :
-    dword o0 o1 = Alu.mulResult ls rs hi (dword a0 a1) (dword b0 b1) := by
-  simp only [Alu.Guarantees] at h
-  obtain ⟨-, -, -, -, -, -, hmul, -⟩ := h
-  exact (hmul ls rs hi hls hrs hhi (by rw [hf]; simp only [opselMUL])).2.2
-
-/-- What a `DIVREM` pusher owes: at `opsel(DIVREM) + 32·signed + 128·rem` no other clause of the
-bus can fire, and that one says the output is `Alu.divremResult` of the operands. -/
-lemma divrem_guarantees {a0 a1 b0 b1 o0 o1 f : F p} {s rm : ℕ} (hs : s < 2) (hrm : rm < 2)
-    (hf : f.val = 8 + 32 * s + 128 * rm) (ho0 : o0.val < 2^32) (ho1 : o1.val < 2^32)
-    (hout : dword o0 o1 = Alu.divremResult s rm (dword a0 a1) (dword b0 b1)) :
-    Alu.Guarantees (⟨a0, a1, b0, b1, f, o0, o1⟩ : Alu.Msg (F p)) := by
-  simp only [Alu.Guarantees]
-  refine ⟨fun s' i hs' hi hfl => by
-      exfalso; rw [hf] at hfl; simp only [opselLT] at hfl; omega,
-    fun i hi hfl => by exfalso; rw [hf] at hfl; simp only [opselEQ] at hfl; omega,
-    fun w s' d hw hs' hd hfl => by
-      exfalso; rw [hf] at hfl; simp only [opselSHIFT] at hfl; omega,
-    fun hfl => by exfalso; rw [hf] at hfl; simp only [opselAND] at hfl; omega,
-    fun hfl => by exfalso; rw [hf] at hfl; simp only [opselOR] at hfl; omega,
-    fun hfl => by exfalso; rw [hf] at hfl; simp only [opselXOR] at hfl; omega,
-    fun ls rs hi hls hrs hhi hfl => by
-      exfalso; rw [hf] at hfl; simp only [opselMUL] at hfl; omega, ?_⟩
-  intro s' rm' hs' hrm' hfl
-  rw [hf] at hfl
-  simp only [opselDIVREM] at hfl
-  obtain ⟨rfl, rfl⟩ : s' = s ∧ rm' = rm := by omega
-  exact ⟨ho0, ho1, hout⟩
+  obtain ⟨-, ho⟩ := h.lt (s := 0) (i := 0) (by norm_num) (by norm_num) (by flag_byte) ha0 hb0
+  dsimp only at ho
+  rw [ho, Alu.ltBit_unsigned (by simp only [dword]; omega) (by simp only [dword]; omega)]
 
 theorem soundness :
     GeneralFormalCircuit.Soundness (F p) (Input := Row) (Output := unit) main (fun _ _ => True)
@@ -733,19 +689,11 @@ theorem soundness :
       exact absurd heq (by norm_num)
   clear h_sgeq
   -- the two `MUL` pulls: `d · q` is the 128-bit product that `n − r` names
-  have hfl : (7 + 32 * input_signed + 64 * input_signQ : F p).val
-      = 7 + 32 * input_signed.val + 64 * input_signQ.val :=
-    val_eq_of_eq_natCast (by push_cast; simp only [ZMod.natCast_zmod_val]) (by omega)
-  have hfl1 : (7 + 32 * input_signed + 64 * input_signQ + 128 : F p).val
-      = 7 + 32 * input_signed.val + 64 * input_signQ.val + 128 :=
-    val_eq_of_eq_natCast (by push_cast; simp only [ZMod.natCast_zmod_val]) (by omega)
-  have hlow := mul_of_guarantees (ls := input_signed.val) (rs := input_signQ.val) (hi := 0)
-    (by omega) (by omega) (by omega) (by omega) hsigned2 hsignQ2 (by norm_num)
-    (by simp [hfl]) (h_mulA hcount)
-  have hhigh := mul_of_guarantees (ls := input_signed.val) (rs := input_signQ.val) (hi := 1)
-    (by omega) (by omega) (by omega) (by omega) hsigned2 hsignQ2 (by norm_num)
-    (by simp [hfl1]) (h_mulB hcount)
-  clear h_mulA h_mulB hfl hfl1
+  have hlow := (Alu.Guarantees.mul (h_mulA hcount) hsigned2 hsignQ2 (high := 0) (by norm_num)
+    (by flag_byte)).2.2
+  have hhigh := (Alu.Guarantees.mul (h_mulB hcount) hsigned2 hsignQ2 (high := 1) (by norm_num)
+    (by flag_byte)).2.2
+  clear h_mulA h_mulB
   rw [show ∀ ls rs x y : ℕ, Alu.mulResult ls rs 0 x y
       = (Alu.ext128 ls x * Alu.ext128 rs y) % 2^128 % 2^64 from
     fun _ _ _ _ => by simp [Alu.mulResult], hDw, hQw] at hlow
@@ -849,11 +797,7 @@ theorem soundness :
     (ofHalves4_lt hs0 hs1 hs2 hs3)
     hdbzval hqdbz hrsgn hltfact haddfact hmulfact
   clear hdbzval hqdbz hrsgn hltfact haddfact hmulfact hSw
-  have hdv : (8 + 32 * input_signed : F p).val = 8 + 32 * input_signed.val :=
-    val_eq_of_eq_natCast (by push_cast; simp only [ZMod.natCast_zmod_val]) (by omega)
-  have hdv1 : (8 + 32 * input_signed + 128 : F p).val = 8 + 32 * input_signed.val + 128 :=
-    val_eq_of_eq_natCast (by push_cast; simp only [ZMod.natCast_zmod_val]) (by omega)
-  exact ⟨fun _ => hQR,
+  exact ⟨fun _ => ⟨hq0, hq1, hq2, hq3, hr0, hr1, hr2, hr3, hQR.1, hQR.2⟩,
     .inr hcount, .inr hcount, .inr hcount, .inr hcount, .inr hcount, .inr hcount, .inr hcount,
     .inr hcount, .inr hcount,
     eq_zero_or_countUpTo hsignRb, eq_zero_or_countUpTo hsignRb,
@@ -864,10 +808,10 @@ theorem soundness :
     eq_zero_or_countUpTo hsignedb, eq_zero_or_countUpTo hsignedb,
     eq_zero_or_countUpTo hsignedb,
     .inr hcount,
-    fun _ => divrem_guarantees (s := input_signed.val) (rm := 0) hsigned2 (by norm_num)
-      (by simp [hdv]) (by omega) (by omega) (by rw [hQw, hNw, hDw]; exact hQR.1),
-    fun _ => divrem_guarantees (s := input_signed.val) (rm := 1) hsigned2 (by norm_num)
-      (by simp [hdv1]) (by omega) (by omega) (by rw [hRw, hNw, hDw]; exact hQR.2)⟩
+    fun _ => Alu.Guarantees.of_divrem hsigned2 (rm := 0) (by norm_num) (by flag_byte)
+      (by dsimp only; exact ⟨by omega, by omega, by rw [hQw, hNw, hDw]; exact hQR.1⟩),
+    fun _ => Alu.Guarantees.of_divrem hsigned2 (rm := 1) (by norm_num) (by flag_byte)
+      (by dsimp only; exact ⟨by omega, by omega, by rw [hRw, hNw, hDw]; exact hQR.2⟩)⟩
 
 /-- The value of a sign-extension word `fill s`, for a bit `s`. -/
 lemma val_fill {s : F p} (hs : s.val < 2) :
@@ -965,34 +909,12 @@ lemma alu_lt_message {rlo rhi dlo dhi dz : F p} {data : ProverData (F p)}
     (hdlo : dlo.val < 2^32) (hdhi : dhi.val < 2^32) (hdz : dz.val < 2)
     (hbit : (if rlo.val + 2^32 * rhi.val < dlo.val + 2^32 * dhi.val then 1 else 0) = 1 - dz.val) :
     Alu.channel.Guarantees ⟨rlo, rhi, dlo, dhi, 4, 1 - dz, 0⟩ data := by
-  have hflags : (4 : F p).val = 4 := val_ofNat 4 (by norm_num)
-  have hlt : ∀ L R : ℕ, L < 2^64 → R < 2^64 →
-      Alu.ltBit 0 0 L R = if L < R then 1 else 0 := by
-    intro L R hL hR
-    have hu := Alu.ult_ofNat_iff hL hR
-    by_cases h : L < R
-    · simp [Alu.ltBit, Alu.ltRaw, hu.mpr h, h]
-    · have hf : (BitVec.ofNat 64 L).ult (BitVec.ofNat 64 R) = false := by
-        rcases Bool.eq_false_or_eq_true ((BitVec.ofNat 64 L).ult (BitVec.ofNat 64 R)) with h' | h'
-        · exact absurd (hu.mp h') h
-        · exact h'
-      simp [Alu.ltBit, Alu.ltRaw, hf, h]
-  simp only [Alu.channel, Alu.Guarantees, dword, opselLT, opselEQ, opselSHIFT, opselAND, opselOR,
-    opselXOR, opselMUL, opselDIVREM]
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · intro a b ha hb heq _ _
-    rw [hflags] at heq
-    obtain ⟨rfl, rfl⟩ : a = 0 ∧ b = 0 := by omega
-    refine ⟨trivial, ?_⟩
-    rw [hlt _ _ (by omega) (by omega), hbit]
-    rcases eq_zero_or_one_of_val hdz with ⟨h, hv⟩ | ⟨h, hv⟩ <;> rw [hv, h] <;> norm_num
-  · intro a ha heq; rw [hflags] at heq; exact absurd heq (by omega)
-  · intro a b c ha hb hc heq; rw [hflags] at heq; exact absurd heq (by omega)
-  · intro heq; rw [hflags] at heq; exact absurd heq (by omega)
-  · intro heq; rw [hflags] at heq; exact absurd heq (by omega)
-  · intro heq; rw [hflags] at heq; exact absurd heq (by omega)
-  · intro a b c ha hb hc heq; rw [hflags] at heq; exact absurd heq (by omega)
-  · intro a b ha hb heq; rw [hflags] at heq; exact absurd heq (by omega)
+  show Alu.Guarantees _
+  refine Alu.Guarantees.of_lt (s := 0) (i := 0) (by norm_num) (by norm_num) (by flag_byte)
+    fun _ _ => ⟨rfl, ?_⟩
+  dsimp only [dword]
+  rw [Alu.ltBit_unsigned (by omega) (by omega), hbit]
+  rcases eq_zero_or_one_of_val hdz with ⟨h, hv⟩ | ⟨h, hv⟩ <;> rw [hv, h] <;> norm_num
 
 /-- **A `MUL` message a row pulls.** Its flag byte is `opsel(MUL)` plus the two sign bits and the
 half selector, so only the `MUL` clause of the bus fires. -/
@@ -1002,21 +924,9 @@ lemma alu_mul_message {dlo dhi qlo qhi olo ohi flags : F p} {data : ProverData (
     (holo : olo.val < 2^32) (hohi : ohi.val < 2^32)
     (hres : olo.val + 2^32 * ohi.val
       = Alu.mulResult ls rs high (dlo.val + 2^32 * dhi.val) (qlo.val + 2^32 * qhi.val)) :
-    Alu.channel.Guarantees ⟨dlo, dhi, qlo, qhi, flags, olo, ohi⟩ data := by
-  simp only [Alu.channel, Alu.Guarantees, dword, opselLT, opselEQ, opselSHIFT, opselAND, opselOR,
-    opselXOR, opselMUL, opselDIVREM]
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · intro a b ha hb heq; rw [hflags] at heq; exact absurd heq (by omega)
-  · intro a ha heq; rw [hflags] at heq; exact absurd heq (by omega)
-  · intro a b c ha hb hc heq; rw [hflags] at heq; exact absurd heq (by omega)
-  · intro heq; rw [hflags] at heq; exact absurd heq (by omega)
-  · intro heq; rw [hflags] at heq; exact absurd heq (by omega)
-  · intro heq; rw [hflags] at heq; exact absurd heq (by omega)
-  · intro a b c ha hb hc heq
-    rw [hflags] at heq
-    obtain ⟨rfl, rfl, rfl⟩ : a = ls ∧ b = rs ∧ c = high := by omega
-    exact ⟨holo, hohi, hres⟩
-  · intro a b ha hb heq; rw [hflags] at heq; exact absurd heq (by omega)
+    Alu.channel.Guarantees ⟨dlo, dhi, qlo, qhi, flags, olo, ohi⟩ data :=
+  Alu.Guarantees.of_mul hls hrs hhigh (by simp [hflags, opselMUL])
+    ⟨holo, hohi, hres⟩
 
 /-- The two halves of the `MUL` bus result, read off the 128-bit product. -/
 lemma mulResult_of_mul128 {ls rs x y lo sm : ℕ} (hlo : lo < 2^64)
@@ -1376,53 +1286,172 @@ theorem completeness :
     rw [if_congr hiff rfl rfl, ← ZMod.natCast_zmod_val input_divByZero, hdzv]
     split_ifs <;> norm_num
 
-/-- All three parts of `RequirementsChannelsLawful` follow from the one list inclusion
-`shallowChannels ⊆ channelsWithRequirements`, once the declared list covers every channel the
-circuit touches.
+/-- `RequirementsChannelsLawful` from a cover of the circuit's channels plus a local proof for
+the ones left out of the declared list. A channel not declared has to be one the circuit receives
+on, and its interactions have to meet their requirement here rather than at an ensemble.
 
-This is what keeps the obligation affordable on a chip with 35 interactions. Proving it in
-place means `simp only [circuit_norm, main]` expands `InChannelsOrRequirements` into a 35-fold
-conjunction, each conjunct an `n`-way disjunction `channel = c₁ ∨ … ∨ channel = cₙ ∨
-Requirements` over *closed* channel terms. The `simp` itself is cheap; it is the closing
-`tauto` that then has to settle a few hundred `RawChannel` equalities by `whnf`, comparing
-structures whose `Guarantees`/`Requirements` fields are closures over `Alu.Guarantees` — an
-eight-clause predicate on seven 64-bit operands — and that is where the heartbeats go.
+This is what lets a chip stop deferring a bus whose requirement it can already meet, which is not
+a tidiness point: `ARE_BYTES` bounds every counted multiplicity, so it has to be the first channel
+finished in any ensemble, and a requirement on the first channel can only be discharged from
+soundness -- which wants every guarantee the chip has, and at that point has none. A chip that
+defers `ARE_BYTES` cannot sit in such an ensemble at all.
 
-Going through `shallowChannels` instead leaves one goal with the channel as a *variable*:
-`channel = c₁ ∨ … ∨ channel = c₃₅ ⊢ channel ∈ requirements`, where both sides came out of the
-same normalization pass, so each case closes syntactically. No `Requirements`, and no
-interaction *message*, ever enters the goal. -/
-theorem requirementsChannelsLawful_of_shallowChannels_subset {F : Type} [FiniteField F]
+Going through `shallowChannels` for the cover is also what keeps the obligation affordable on a
+chip with 35 interactions. Proving `InChannelsOrRequirements` in place means `simp only
+[circuit_norm, main]` expands it into a 35-fold conjunction, each conjunct an `n`-way disjunction
+`channel = c₁ ∨ … ∨ channel = cₙ ∨ Requirements` over *closed* channel terms, and the closing
+`tauto` then has to settle a few hundred `RawChannel` equalities by `whnf`, comparing structures
+whose `Guarantees`/`Requirements` fields are closures over `Alu.Guarantees` -- an eight-clause
+predicate on seven 64-bit operands. Here the cover leaves one goal with the channel as a
+*variable*, where both sides came out of the same normalization pass and each case closes
+syntactically, and only the undeclared channels ever reach an interaction. -/
+theorem requirementsChannelsLawful_of_cover {F : Type} [FiniteField F]
     {ops : Operations F} {guarantees requirements : List (RawChannel F)}
     (h_subcircuits : ops.subcircuitChannelsWithRequirements ⊆ requirements)
-    (h_shallow : ops.shallowChannels ⊆ requirements) :
+    (h_cover : ∀ channel ∈ ops.shallowChannels,
+      channel ∈ guarantees ∨ channel ∈ requirements)
+    (h_local : ∀ env, ConstraintsHold.Shallow env ops →
+      ∀ i ∈ ops.shallowInteractions, i.channel ∉ requirements → i.Requirements env) :
     ops.RequirementsChannelsLawful guarantees requirements := by
-  refine ⟨h_subcircuits, fun channel hc => Or.inr (h_shallow hc), fun env _ => ?_⟩
+  refine ⟨h_subcircuits, h_cover, fun env hc => ?_⟩
   rw [Operations.inChannelsOrRequirements_iff_forall_mem]
   intro i hi
-  refine Or.inl (h_shallow ?_)
-  rw [Operations.shallowChannels_eq_interactions_map]
-  exact List.mem_map.mpr ⟨i, hi, rfl⟩
+  by_cases h : i.channel ∈ requirements
+  · exact Or.inl h
+  · exact Or.inr (h_local env hc i hi h)
 
-/-- The chip touches five raw channels and declares all five. Every bus but `ARE_BYTES` is on
-its *counted* channel, the one spelling `Buses/Canonical.lean` fixes for it: `pullUpTo` puts the
-range checks, the `ZERO` checks (the `neg` ones included), the `MSB16` pulls from `sign` and the
-three borrowed `ALU` messages on `IsHalfC`, `ZeroC`, `Msb16C` and `AluC`, and `emitUpTo` puts the
-two `DIVREM` pushes on `AluC` too. `ARE_BYTES` stays on `toRaw`, pulled once with
-multiplicity `1`. -/
+/-- The chip touches five raw channels and defers three of them. `pullUpTo` puts the range
+checks, the two `ZERO` checks and the three borrowed `ALU` messages on the *counted* channels
+`IsHalfC`, `ZeroC` and `AluC`, whose pull requirement is a bound on the multiplicity that only
+`ARE_BYTES` can give, and that bound is what an ensemble has to supply.
+
+The other two are met here. `ARE_BYTES` itself is pulled once with multiplicity `1`, which is
+already `mult ∈ {0, 1}`; and the three `MSB16` pulls come from the `SIGN` template, whose
+multiplicity is the sign flag, which `isBit r.signed` constrains to a bit. Declaring either one
+would be worse than redundant: `ARE_BYTES` bounds every counted multiplicity, so it has to be the
+first channel finished in any ensemble, and a requirement on a channel finished first can only be
+discharged from soundness — which wants every guarantee the chip has, including the ones that are
+not finished yet. A chip that defers `ARE_BYTES` cannot sit in such an ensemble at all. -/
 theorem requirementsChannelsLawful : ∀ (input : Var Row (F p)) (offset : ℕ),
     ((main input).operations offset).RequirementsChannelsLawful
       elaborated.channelsWithGuarantees
-      [AluC, IsHalfC, ZeroC, Msb16C, Bitwise.AreBytes.toRaw] := by
+      [AluC, IsHalfC, ZeroC] := by
   intro input offset
-  apply requirementsChannelsLawful_of_shallowChannels_subset
+  -- Open the row before the big `simp`s, as the other five chips do. Upstream's
+  -- `proveProjectionEvalEq` (Clean `a2ff3c47`) lifts `eval env input.c` to
+  -- `(ProvableStruct.eval env input).c` through the structure's eta law, and against an opaque
+  -- base it now reaches that by a `cases` on the whole row plus two inner `simp`s, once per
+  -- column. `Row` is the only one here with nested components, so the lift has two levels and
+  -- the cost is worst. Destructured, every column is an atom and the path never runs.
+  obtain ⟨⟨n0, n1, n2, n3⟩, ⟨d0, d1, d2, d3⟩, signed, ⟨q0, q1, q2, q3⟩, ⟨r0, r1, r2, r3⟩,
+    divByZero, overflow, ⟨absRlo, absRhi⟩, ⟨absDlo, absDhi⟩, ⟨s0, s1, s2, s3⟩, signNSubR,
+    signN, signD, signQ, signR, muQ, muR⟩ := input
+  apply requirementsChannelsLawful_of_cover
   · -- the chip has no subcircuits
     simp only [circuit_norm, main]
   · -- the 35 channels, read off the operations without touching a single message
     simp only [circuit_norm, main]
     intro channel h
-    simp only [List.mem_cons, List.not_mem_nil, or_false] at h ⊢
     tauto
+  · -- the one `ARE_BYTES` pull and the three `MSB16` pulls, met in place
+    intro env hc
+    simp only [circuit_norm, main, isBit, sign, neg] at hc
+    -- `isBit signed` is the first `assertZero` `main` writes -- the nine operations before it are
+    -- interactions, which `ConstraintsHold.Shallow` skips -- and `flags_of_constraints` reads it
+    -- in the same place. Naming it once keeps a `tauto` from rediscovering it inside every
+    -- branch of the `all_goals` below, and letting `hb` infer its type keeps it in whatever
+    -- spelling `circuit_norm` currently produces.
+    obtain ⟨hs, -⟩ := hc
+    have hb := mul_one_sub_eq_zero_iff.mp hs
+    simp only [circuit_norm, main, List.not_mem_nil]
+    intro i hi
+    repeat' rcases hi with rfl | hi
+    all_goals intro hne
+    all_goals try (revert hne; simp only [circuit_norm, AluC, Alu.channelC, IsHalfC, ZeroC,
+      Bitwise.IsHalf, Bitwise.Zero, Alu.channel, StaticLookupChannel.toChannel])
+    all_goals exact fun _ => eq_zero_or_countUpTo hb
+
+/-! ## What an ensemble reads off a row
+
+The chip's multiplicities come in three kinds: the row's `mu = mu_q + mu_r`, which `ARE_BYTES`
+bounds; the literal `1` of the `ARE_BYTES` pull itself; and the sign flags, under which `NEG`
+pulls `ZERO` twice per call. The third kind is the one an ensemble cannot see from `ARE_BYTES`,
+so the facts it needs about those flags are stated here, where the circuit is in scope. -/
+
+/-- `signed` is a bit, and the quotient's sign is `signed` unless the row overflows. These are
+the two constraints an ensemble needs to read the opcode of an `ALU` message off a row: every one
+the chip touches carries `base + 32 * signed` or `base + 32 * signed + 64 * sign_q`, plus `128`
+for the high half. The chip says `overflow` is a bit nowhere; `ZERO` does.
+
+The `obtain` reads the nineteen `assertZero`s in the order `main` writes them: `isBit signed`
+first and the overflow definition seventh. -/
+theorem flags_of_constraints {env : Environment (F p)} {input : Var Row (F p)} {offset : ℕ}
+    (hc : ((main input).operations offset).ConstraintsHold env) :
+    IsBool (Expression.eval env input.signed) ∧
+      Expression.eval env input.signed * (1 - Expression.eval env input.overflow)
+        - Expression.eval env input.signQ = 0 := by
+  simp only [circuit_norm, main, isBit, sign, neg, forall_eq_or_imp, forall_eq] at hc ⊢
+  obtain ⟨hs,-,-,-,-,-,hq,-,-,-,-,-,-,-,-,-,-,-,-⟩ := hc
+  exact ⟨mul_one_sub_eq_zero_iff.mp hs, hq⟩
+
+/-- The row's two multiplicities are bytes, which is the chip's own `ARE_BYTES` pull saying so.
+Stated here, in the chip's own spelling, so an ensemble can feed it to the counting lemmas
+without first normalizing a thirty-three-fold conjunction. -/
+theorem bytes_mu {env : Environment (F p)} {input : Var Row (F p)} {offset : ℕ}
+    (g : ((main input).operations offset).ChannelGuarantees Bitwise.AreBytes.toRaw env) :
+    (Expression.eval env input.muQ).val < 256 ∧ (Expression.eval env input.muR).val < 256 := by
+  simp only [circuit_norm, main, isBit, sign, neg, areBytes, Bitwise.AreBytes,
+    Bitwise.areBytesTable, StaticLookupChannel.toChannel, forall_eq_or_imp, forall_eq] at g ⊢
+  exact g.1
+
+/-- The quotient's sign is a bit once `overflow` is one, which is what `ZERO` says. -/
+lemma isBool_signQ {signed overflow signQ : F p} (hb : IsBool signed) (ho : IsBool overflow)
+    (h : signed * (1 - overflow) - signQ = 0) : IsBool signQ := by
+  have hq : signQ = signed * (1 - overflow) := by linear_combination -h
+  rcases hb with rfl | rfl <;> rcases ho with rfl | rfl <;> rw [hq] <;> simp [IsBool]
+
+/-- `overflow` is a bit, which the chip never says: it is the answer `ZERO` returned, and the
+answer only arrives when the pull is active, which is what `hmu` carries. The `obtain` reads the
+thirty-three pulls in the order `main` emits them, where the overflow check is the fifteenth. -/
+theorem isBool_overflow {env : Environment (F p)} {input : Var Row (F p)} {offset : ℕ}
+    (hmu : CountUpTo muMax
+      (Expression.eval env input.muQ + Expression.eval env input.muR))
+    (g : ((main input).operations offset).ChannelGuarantees ZeroC env) :
+    IsBool (Expression.eval env input.overflow) := by
+  simp only [circuit_norm, main, isBit, sign, neg, ZeroC, Bitwise.Zero,
+    StaticLookupChannel.toChannel, forall_eq_or_imp, forall_eq] at hmu g ⊢
+  obtain ⟨-,-,-,-,-,-,-,-,-,-,-,-,-,-,gov,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-⟩ := g
+  exact Bitwise.isBool_of_zero (gov hmu)
+
+/-- A sign flag is a bit: zero on an unsigned row by the chip's own constraint, and otherwise the
+top bit `MSB16` returned. -/
+lemma isBool_sign {signed x s : F p} (hb : IsBool signed) (hz : (1 - signed) * s = 0)
+    (g : CountUpTo muMax signed → Bitwise.msb16Table.Guarantees (x, s)) : IsBool s := by
+  rcases hb with rfl | rfl
+  · left; simpa using hz
+  · exact Bitwise.isBool_of_msb16 (g countUpTo_one)
+
+/-- The three sign flags are bits. The chip does not say so on its own: `SIGN` reads the top bit
+of a half off `MSB16` and only forces the flag to zero on an unsigned row, so on a signed row the
+bit comes from the bus. An ensemble has this once `MSB16` is finished, and it is what makes the
+`ZERO` pulls that `NEG` inlines legal on a counted channel: their multiplicity is a sign flag,
+not the row's `mu`, so `ARE_BYTES` says nothing about them.
+
+The two `obtain`s read the conjunctions `circuit_norm` leaves off `main`, in the order `main`
+writes them: the thirty-three pulls for the guarantee (the two `ALU` pushes drop out, a pull
+guarantee being vacuous on a push), and the nineteen `assertZero`s for the constraints, where the
+first is `isBit signed` and the three `SIGN` templates are the thirteenth to fifteenth. -/
+theorem isBool_signs {env : Environment (F p)} {input : Var Row (F p)} {offset : ℕ}
+    (hc : ((main input).operations offset).ConstraintsHold env)
+    (g : ((main input).operations offset).ChannelGuarantees Msb16C env) :
+    IsBool (Expression.eval env input.signN) ∧ IsBool (Expression.eval env input.signR) ∧
+      IsBool (Expression.eval env input.signD) := by
+  simp only [circuit_norm, main, isBit, sign, neg, Msb16C, Bitwise.Msb16,
+    StaticLookupChannel.toChannel, forall_eq_or_imp, forall_eq] at hc g ⊢
+  obtain ⟨-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,-,gN,gR,gD,-⟩ := g
+  obtain ⟨hs,-,-,-,-,-,-,-,-,-,-,-,hzN,hzR,hzD,-,-,-,-⟩ := hc
+  have hb := mul_one_sub_eq_zero_iff.mp hs
+  exact ⟨isBool_sign hb hzN gN, isBool_sign hb hzR gR, isBool_sign hb hzD gD⟩
 
 def circuit : GeneralFormalCircuit (F p) Row unit where
   name := "DVRM"
@@ -1430,7 +1459,7 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
   elaborated
   Spec r _ _ := RowSpec r
   channelsWithRequirements :=
-    [AluC, IsHalfC, ZeroC, Msb16C, Bitwise.AreBytes.toRaw]
+    [AluC, IsHalfC, ZeroC]
 
   requirementsChannelsLawful := requirementsChannelsLawful
   soundness := soundness
