@@ -24,7 +24,7 @@ use multilinear::stacked_eval::{Claimed, StackedCommitment, StackedProof, prove,
 use multilinear::stacking::{StackedLayout, borrow};
 use multilinear::whir::{Domain, encode, lift_coefficients};
 use multilinear::whir_chain::{
-    self, ChainConfig, ChainFormat, FirstFold, GrindBits, LeafOrder, UnencodedSuccessor, WhirFolds,
+    self, ChainConfig, ChainFormat, FirstFold, GrindBits, LeafOrder, WhirFolds,
 };
 use multilinear::whir_commit::{CodewordCommitment, TreeDrop};
 
@@ -409,88 +409,107 @@ fn revived_coset_stack(log_blowup: usize) {
     }
 }
 
-/// ★ Under the coset order a successor that is not encoded from the bound
-/// message refuses the prove, named by its cause, on each path — the knob off,
-/// the card declining the encode — for a stack committed on the card and one
-/// revived over its columns. Each path is shown taken by its own counter where
-/// it has one. The natural order under the same forcing folds and proves its
-/// whole tree's bytes.
+/// ★ Under the coset order a round-0 codeword on the card is never folded,
+/// and under the WHIR round form no successor is: each is the bound message
+/// encoded. So a successor the card does not encode no longer refuses the
+/// prove (`Error::CosetSuccessorNotEncoded`, which a chain of two rounds or
+/// more cannot reach): with the knob off the card encodes it all the same,
+/// and with the card declining the encode the host encodes it from the
+/// message read back — for a stack committed on the card and one revived over
+/// its columns, each path shown taken by its counters, each proving the whole
+/// tree's bytes. The natural order under the same forcing does the same.
 ///
-/// And the two fallbacks that still encode, each passing with the whole tree's
+/// And the two fallbacks of the opening, each passing with the whole tree's
 /// bytes and the host fallback counted: the factors kept on the host (the card
 /// declined the opening: the shared one and the uploaded one both), whose
-/// successor is encoded on the host from the message they bound (one host
-/// encode a chain); and only the shared opening declined, whose host tables are
-/// uploaded to the card, so the card encodes.
+/// successors are encoded on the host from the message they bound; and only
+/// the shared opening declined, whose host tables are uploaded to the card, so
+/// the card encodes.
 #[test]
-fn an_unencoded_successor_refuses_the_coset_prove_by_cause() {
+fn a_coset_successor_the_card_does_not_encode_is_encoded_on_the_host_never_folded() {
     let _serial = serial();
     let coset = config(LeafOrder::Coset, CapPolicy::Auto);
     let natural = config(LeafOrder::Natural, CapPolicy::Auto);
     let stack = Stack::new(18);
     let (_, natural_whole) = stack.prove(&natural, None);
+    let (_, whole) = stack.prove(&coset, None);
+    let chains = stack.layout.num_polys() as u64;
+    // A chain commits a successor in every round but its last: three at this
+    // stack, whose schedule is [6, 4, 4, 4] (First(6), then folds of 4).
+    assert_eq!(coset.schedule(18), [6, 4, 4, 4]);
+    let successors = chains * (coset.rounds(18) as u64 - 1);
+    /// Successors the card encoded, encodes it declined, round-form
+    /// successors encoded on the host, openings built on the host, and coset
+    /// successors encoded on the host outside the round form.
+    fn counters() -> [u64; 5] {
+        [
+            multilinear::gpu::encoded_successors(),
+            multilinear::gpu::encode_declines(),
+            multilinear::gpu::round_form_host_encodes(),
+            multilinear::gpu::open_host_fallbacks(),
+            multilinear::gpu::coset_host_encodes(),
+        ]
+    }
+    fn moved(before: [u64; 5]) -> [u64; 5] {
+        let now = counters();
+        std::array::from_fn(|i| now[i] - before[i])
+    }
     type Force = fn(bool);
-    let paths: [(&str, Force, UnencodedSuccessor); 2] = [
+    // What a prove moves under each forcing: with the knob off every
+    // successor is encoded on the card; with the card declining, each chain's
+    // round-0 encode is asked for and declined, and the host encodes it and
+    // every later one (their codewords are then the host's, so the card is
+    // not asked again).
+    let paths: [(&str, Force, [u64; 5]); 2] = [
         (
             "the knob off",
             |on| multilinear::gpu::force_encode_successor(on.then_some(false)),
-            UnencodedSuccessor::KnobOff,
+            [successors, 0, 0, 0, 0],
         ),
         (
             "the card declining the encode",
             multilinear::gpu::force_encode_decline,
-            UnencodedSuccessor::CardDeclined,
+            [0, chains, successors, 0, 0],
         ),
     ];
-    for (name, force, cause) in paths {
+    for (name, force, expected) in paths {
         for drop in [None, Some(4)] {
             let label = format!("{name}, drop {drop:?}");
-            let (declines, host) = (
-                multilinear::gpu::encode_declines(),
-                multilinear::gpu::open_host_fallbacks(),
-            );
             force(true);
-            let refused = stack.try_prove(&coset, drop);
+            let before = counters();
+            let coset_proof = stack.try_prove(&coset, drop);
+            let coset_moved = moved(before);
+            let before = counters();
             let natural_proof = stack.try_prove(&natural, drop);
+            let natural_moved = moved(before);
             force(false);
-            assert_eq!(
-                refused.err(),
-                Some(multilinear::Error::CosetSuccessorNotEncoded { cause }),
-                "{label}"
-            );
-            let (_, natural_proof) =
-                natural_proof.unwrap_or_else(|e| panic!("{label}: the natural order folds: {e:?}"));
+            let (_, coset_proof) =
+                coset_proof.unwrap_or_else(|e| panic!("{label}: the coset order encodes: {e:?}"));
+            assert_eq!(bytes!(&coset_proof), bytes!(&whole), "{label}: coset bytes");
+            let (_, natural_proof) = natural_proof
+                .unwrap_or_else(|e| panic!("{label}: the natural order encodes: {e:?}"));
             assert_eq!(
                 bytes!(&natural_proof),
                 bytes!(&natural_whole),
                 "{label}: natural bytes"
             );
-            match cause {
-                UnencodedSuccessor::CardDeclined => assert!(
-                    multilinear::gpu::encode_declines() > declines,
-                    "{label}: the decline counted"
-                ),
-                UnencodedSuccessor::HostFactors | UnencodedSuccessor::KnobOff => {}
-            }
+            assert_eq!(coset_moved, expected, "{label}: the coset order's counters");
             assert_eq!(
-                multilinear::gpu::open_host_fallbacks(),
-                host,
-                "{label}: the factors on the card"
+                natural_moved, expected,
+                "{label}: the natural order's counters"
             );
         }
     }
     // Every forcing undone: the coset stack proves again, retired as whole.
     let (_, again) = stack.prove(&coset, Some(4));
-    let (_, whole) = stack.prove(&coset, None);
     assert_eq!(bytes!(&again), bytes!(&whole));
     // The factors kept on the host: the successor is encoded there, from the
     // message they bound, and the coset prove passes with the same bytes.
-    let chains = stack.layout.num_polys() as u64;
     for drop in [None, Some(4)] {
         let label = format!("the factors kept on the host, drop {drop:?}");
         let (host, encodes) = (
             multilinear::gpu::open_host_fallbacks(),
-            multilinear::gpu::coset_host_encodes(),
+            multilinear::gpu::round_form_host_encodes(),
         );
         multilinear::gpu::force_shared_open_declined(true);
         multilinear::gpu::force_device_open_declined(true);
@@ -504,9 +523,9 @@ fn an_unencoded_successor_refuses_the_coset_prove_by_cause() {
             "{label}: the host fallback counted"
         );
         assert_eq!(
-            multilinear::gpu::coset_host_encodes() - encodes,
-            chains,
-            "{label}: one host encode a chain"
+            multilinear::gpu::round_form_host_encodes() - encodes,
+            successors,
+            "{label}: every successor encoded on the host"
         );
         assert_eq!(
             bytes!(&encoded),
