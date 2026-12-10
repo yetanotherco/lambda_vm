@@ -59,6 +59,41 @@ __device__ __forceinline__ Fe3 mul_base(const Fe3 &x, uint64_t s) {
 
 /// Dot-product of three (a0*b0 + a1*b1 + a2*b2) mod p, with one reduce128
 /// on the sum of three u128 products. Matches CPU `dot_product_3`.
+#ifdef GL_PTX_REDUCE
+// Measure-only arm: the three u128 products summed as a 5-limb add.cc/addc
+// chain (limb 4 = the overflow count), one reduce128, then the EPSILON^2 fold
+// as two masked carry-chain adds (adding 0 through add_no_canonicalize is the
+// identity, so the result is bit-identical to the branchy C++ below).
+__device__ __forceinline__ uint64_t dot3(uint64_t a0, uint64_t b0,
+                                         uint64_t a1, uint64_t b1,
+                                         uint64_t a2, uint64_t b2) {
+    uint64_t lo0 = a0 * b0, hi0 = __umul64hi(a0, b0);
+    uint64_t lo1 = a1 * b1, hi1 = __umul64hi(a1, b1);
+    uint64_t lo2 = a2 * b2, hi2 = __umul64hi(a2, b2);
+    uint32_t r0, r1, r2, r3, r4;
+    asm("{\n\t"
+        "add.cc.u32 %0, %5, %9;\n\taddc.cc.u32 %1, %6, %10;\n\t"
+        "addc.cc.u32 %2, %7, %11;\n\taddc.cc.u32 %3, %8, %12;\n\taddc.u32 %4, 0, 0;\n\t"
+        "add.cc.u32 %0, %0, %13;\n\taddc.cc.u32 %1, %1, %14;\n\t"
+        "addc.cc.u32 %2, %2, %15;\n\taddc.cc.u32 %3, %3, %16;\n\taddc.u32 %4, %4, 0;\n\t}"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3), "=r"(r4)
+        : "r"((uint32_t)lo0), "r"((uint32_t)(lo0 >> 32)), "r"((uint32_t)hi0), "r"((uint32_t)(hi0 >> 32)),
+          "r"((uint32_t)lo1), "r"((uint32_t)(lo1 >> 32)), "r"((uint32_t)hi1), "r"((uint32_t)(hi1 >> 32)),
+          "r"((uint32_t)lo2), "r"((uint32_t)(lo2 >> 32)), "r"((uint32_t)hi2), "r"((uint32_t)(hi2 >> 32)));
+    uint64_t red = goldilocks::reduce128(((uint64_t)r1 << 32) | r0, ((uint64_t)r3 << 32) | r2);
+    uint32_t q0 = (uint32_t)red, q1 = (uint32_t)(red >> 32);
+    // EPSILON^2 = 0xfffffffe00000001: added once if r4 >= 1, again if r4 >= 2.
+    asm("{\n\t.reg .u32 a0, a1, m, k;\n\t.reg .pred p;\n\t"
+        "setp.ne.u32 p, %2, 0;\n\tselp.u32 a0, 1, 0, p;\n\tselp.u32 a1, 0xfffffffe, 0, p;\n\t"
+        "add.cc.u32 %0, %0, a0;\n\taddc.cc.u32 %1, %1, a1;\n\taddc.u32 k, 0, 0;\n\tneg.s32 m, k;\n\t"
+        "add.cc.u32 %0, %0, m;\n\taddc.u32 %1, %1, 0;\n\t"
+        "setp.gt.u32 p, %2, 1;\n\tselp.u32 a0, 1, 0, p;\n\tselp.u32 a1, 0xfffffffe, 0, p;\n\t"
+        "add.cc.u32 %0, %0, a0;\n\taddc.cc.u32 %1, %1, a1;\n\taddc.u32 k, 0, 0;\n\tneg.s32 m, k;\n\t"
+        "add.cc.u32 %0, %0, m;\n\taddc.u32 %1, %1, 0;\n\t}"
+        : "+r"(q0), "+r"(q1) : "r"(r4));
+    return ((uint64_t)q1 << 32) | q0;
+}
+#else
 __device__ __forceinline__ uint64_t dot3(uint64_t a0, uint64_t b0,
                                          uint64_t a1, uint64_t b1,
                                          uint64_t a2, uint64_t b2) {
@@ -96,6 +131,7 @@ __device__ __forceinline__ uint64_t dot3(uint64_t a0, uint64_t b0,
     }
     return reduced;
 }
+#endif
 
 /// Full ext3 × ext3 multiplication (matches CPU
 /// `Degree3GoldilocksExtensionField::mul`).
