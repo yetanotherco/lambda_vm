@@ -89,8 +89,8 @@ use super::whir_epoch::{
 use super::whir_stacked::{OodWires, StackedChainWires};
 use super::whir_transcript::WhirTranscript;
 use super::wlfm::{
-    WlfmArtifacts, WlfmPrep, WlfmProof, check_bound, check_coverage, digested_columns_head,
-    digested_table_head, statement_head_for,
+    WlfmArtifacts, WlfmPrep, WlfmProof, check_bound, check_closing_coverage, check_coverage,
+    closing_head, digested_columns_head, digested_table_head, statement_head_for,
 };
 use super::word::{LfmWord, ext_word};
 
@@ -159,6 +159,14 @@ fn child_frame(
 > {
     match a.prep {
         WlfmPrep::Stacked => {}
+        WlfmPrep::Closing => {
+            let plan: Vec<(usize, &[(usize, usize)])> = a
+                .stacks
+                .iter()
+                .map(|s| (s.group, s.tables.as_slice()))
+                .collect();
+            check_closing_coverage(&a.counts, &a.sizes, &plan)?;
+        }
         WlfmPrep::Digested => {
             check_bound(a)?;
         }
@@ -386,6 +394,9 @@ fn emit_wlfm_leg_digesting(
 
     // ---- 3. every group, on its fork.
     let mut outputs: Vec<(Ext, Ext)> = Vec::new();
+    // A closing child: each table's point and prefix values, kept for the
+    // closing fork after the last group (`WlfmPrep::Closing`).
+    let mut closing_entries: Vec<(usize, u8, Vec<Ext>, Vec<Ext>)> = Vec::new();
     let (mut root_at, mut answer_at) = (0usize, 0usize);
     for (g, tables) in a.groups().iter().enumerate() {
         let start = a.group_start(g);
@@ -405,7 +416,7 @@ fn emit_wlfm_leg_digesting(
                     .flat_map(|s| s.tables.iter())
                     .find(|&&(table, _)| table == t)
                     .map_or(0, |&(_, n)| n);
-                if a.prep == WlfmPrep::Digested {
+                if matches!(a.prep, WlfmPrep::Digested | WlfmPrep::Closing) {
                     return Ok(PreprocessedPlan {
                         settled: 0,
                         route: PreprocessedRoute::None,
@@ -574,6 +585,23 @@ fn emit_wlfm_leg_digesting(
             }
         }
 
+        if a.prep == WlfmPrep::Closing {
+            for &t in tables {
+                let count = a.counts[t];
+                if count == 0 {
+                    continue;
+                }
+                let slot = t - start;
+                let column_at = walk.column_at(slot);
+                closing_entries.push((
+                    t,
+                    a.table_num_vars[t],
+                    walk.points[slot].clone(),
+                    walk.values[column_at..column_at + count].to_vec(),
+                ));
+            }
+        }
+
         // Its prepared stack, against the derived roots held as constants:
         // each table's prefix at that table's point. Prepared roots carry no
         // answers: the verifier derives them, so each is a codeword.
@@ -635,6 +663,97 @@ fn emit_wlfm_leg_digesting(
         outputs.extend(walk.outputs.iter().copied());
         root_at += group_trees.len();
         answer_at += polys;
+        if let Some(m) = marks.as_deref_mut() {
+            m.push(at);
+        }
+        super::verify_stamps::mark_part_end(b.emitted());
+    }
+
+    // ---- 3b. a closing child's one prepared stack (`WlfmPrep::Closing`), on
+    // the closing fork (index = the group count): every table's head, point
+    // and prefix values absorbed, then one stacked opening against the
+    // derived roots held as constants.
+    if a.prep == WlfmPrep::Closing {
+        let [stack] = a.stacks.as_slice() else {
+            return Err("a closing child has one prepared stack".into());
+        };
+        let want: Vec<(usize, usize)> = closing_entries
+            .iter()
+            .map(|(t, _, _, values)| (*t, values.len()))
+            .collect();
+        if want != stack.tables {
+            return Err(format!(
+                "the closing absorb lists {want:?}; the closing stack settles {:?}",
+                stack.tables
+            ));
+        }
+        let mut fork = transcript.clone();
+        fork.absorb_const_bytes(&(a.sizes.len() as u64).to_le_bytes());
+        fork.absorb_const_bytes(&closing_head(closing_entries.len()));
+        for (t, num_vars, point, values) in &closing_entries {
+            fork.absorb_const_bytes(&digested_table_head(*t, *num_vars, values.len()));
+            if !fork.on_word_boundary() {
+                return Err(format!(
+                    "the closing fork reaches table {t}'s point off a 4-byte boundary"
+                ));
+            }
+            for coordinate in point {
+                fork.absorb_ext(b, *coordinate);
+            }
+            for value in values {
+                fork.absorb_ext(b, *value);
+            }
+        }
+        let shape = wlfm_chain_shape(&a.config, stack.layout.n_stack());
+        let held = hint_group_chains_shaped(b, arena, &mut at, stack.layout.num_polys(), &shape);
+        let roots: Vec<Cell> = stack
+            .roots
+            .iter()
+            .flat_map(|root| super::proof_arena::commitment_words_for(root, wrap))
+            .map(|word| b.digest_const(word).as_cell())
+            .collect();
+        let openings: Vec<_> = held
+            .storage
+            .iter()
+            .map(super::whir_chain::RoundStorage::openings)
+            .collect();
+        let rounds: Vec<Vec<super::whir_chain::ChainRoundWires<'_>>> = held
+            .storage
+            .iter()
+            .zip(&openings)
+            .map(|(chain, (current, next))| chain.wires(current, next))
+            .collect();
+        let stack_trees = trees(&stack.layout, &a.config);
+        let chains: Vec<StackedChainWires<'_>> = held
+            .runs
+            .iter()
+            .enumerate()
+            .map(|(i, run)| {
+                let at = run_trees(&stack_trees, run);
+                StackedChainWires {
+                    rounds: &rounds[i],
+                    roots: &roots[dw * at.start..dw * at.end],
+                    final_value: held.finals[i],
+                }
+            })
+            .collect();
+        let mut points: Vec<&[Ext]> = Vec::new();
+        let mut values: Vec<Ext> = Vec::new();
+        for (_, _, point, vals) in &closing_entries {
+            points.extend(std::iter::repeat_n(point.as_slice(), vals.len()));
+            values.extend_from_slice(vals);
+        }
+        super::whir_stacked::emit_stacked_verify_chains(
+            b,
+            &mut fork,
+            &stack.layout,
+            &chains,
+            &points,
+            &values,
+            None,
+            &shape,
+            &stack.domain,
+        );
         if let Some(m) = marks.as_deref_mut() {
             m.push(at);
         }
@@ -750,6 +869,28 @@ pub fn wlfm_leg_arena(child: &WlfmChild, proof: &WlfmProof) -> Result<Vec<LfmWor
             )?;
         }
     }
+    if a.prep == WlfmPrep::Closing {
+        words.extend(wlfm_leg_closing(child, &proof.prepared[0])?);
+    }
+    Ok(words)
+}
+
+/// A closing child's last arena part ([`WlfmPrep::Closing`]): its one
+/// closing opening's chains, after every group's words.
+pub fn wlfm_leg_closing(
+    child: &WlfmChild,
+    opening: &multilinear::stacked_eval::StackedProof<GoldilocksField, GoldilocksExtension>,
+) -> Result<Vec<LfmWord>, String> {
+    let a = &child.artifacts;
+    let [stack] = a.stacks.as_slice() else {
+        return Err("a closing child has one prepared stack".into());
+    };
+    if a.prep != WlfmPrep::Closing || stack.group != a.sizes.len() {
+        return Err("not a closing child".into());
+    }
+    let shape = wlfm_chain_shape(&a.config, stack.layout.n_stack());
+    let mut words = Vec::new();
+    push_chains(&mut words, opening, stack.layout.num_polys(), &shape)?;
     Ok(words)
 }
 
@@ -868,6 +1009,12 @@ pub(crate) fn levels_leg_program_marked(
     leg_program_marked(child)
 }
 
+/// The arena's parts a leg over `child` lands: its front, each group, and a
+/// closing child's closing opening.
+pub(crate) fn arena_parts(child: &WlfmChild) -> usize {
+    child.artifacts.sizes.len() + 1 + usize::from(child.artifacts.prep == WlfmPrep::Closing)
+}
+
 fn leg_program_marked(child: &WlfmChild) -> Result<(LfmProgram, Vec<u32>), String> {
     let mut b = child_leg_builder(child);
     let arena = b.declare_arena(0);
@@ -875,7 +1022,7 @@ fn leg_program_marked(child: &WlfmChild) -> Result<(LfmProgram, Vec<u32>), Strin
     let (leg, digest) = emit_wlfm_leg_digesting(&mut b, child, arena, Some(&mut marks))?;
     publish_leg(&mut b, &leg, digest);
     let program = finish_program(b)?;
-    if marks.len() != child.artifacts.sizes.len() + 1
+    if marks.len() != arena_parts(child)
         || marks.last().copied() != program.arena_schema.lens.first().copied()
     {
         return Err(format!(
@@ -896,7 +1043,7 @@ pub(crate) fn leg_arena_marks(child: &WlfmChild) -> Result<Vec<u32>, String> {
     let arena = b.declare_arena(0);
     let mut marks = Vec::new();
     emit_wlfm_leg_digesting(&mut b, child, arena, Some(&mut marks))?;
-    if marks.len() != child.artifacts.sizes.len() + 1 {
+    if marks.len() != arena_parts(child) {
         return Err(format!(
             "the leg's arena marks {marks:?} are not its front and its {} groups",
             child.artifacts.sizes.len()

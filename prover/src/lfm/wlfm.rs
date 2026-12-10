@@ -183,6 +183,14 @@ pub enum WlfmPrep {
     /// identity need not hash them. Only for a proof whose verifier is the
     /// host: the last level of a chain whose level 1 is digested.
     EvaluatedBound,
+    /// PoC (G2, never merged): ONE prepared stack for the whole level, every
+    /// table's prefix in table order, opened ONCE after the last group on a
+    /// closing fork of the post-roots transcript (fork index = the group
+    /// count, which no group takes) that first absorbs every table's head,
+    /// reduced point and claimed prefix values ([`closing_absorb`]). The
+    /// binding is [`Self::Stacked`]'s: the roots are derived from the program,
+    /// folded into the identity and held by a parent as constants.
+    Closing,
 }
 
 impl WlfmPrep {
@@ -1076,6 +1084,11 @@ impl WlfmArtifacts {
 
     /// The prepared roots in absorb order.
     pub fn derived_roots(&self) -> Vec<Commitment> {
+        // The closing stack's roots are constants of the identity; the roots
+        // block absorbs none of them (its opening runs on the closing fork).
+        if self.prep == WlfmPrep::Closing {
+            return Vec::new();
+        }
         self.stacks
             .iter()
             .flat_map(|s| s.roots.iter().copied())
@@ -1566,6 +1579,9 @@ fn commit_under(
     // here, for every stack's commit.
     let _card = super::device_permit::hold_labeled("build_artifacts");
     if let Some(cards) = multilinear::gpu::indexed_cards()? {
+        if artifacts.prep == WlfmPrep::Closing {
+            return Err("a closing level (PoC) is one card's, not indexed cards'".into());
+        }
         let _leases = multilinear::gpu::indexed_recursion_leases(&cards);
         let prices = level_group_prices(artifacts);
         let assignment =
@@ -1867,6 +1883,106 @@ pub fn check_coverage(
         }
     }
     Ok(())
+}
+
+/// [`check_coverage`] under `prep`: under [`WlfmPrep::Closing`] the one
+/// closing stack ([`check_closing_coverage`]), else the per-group rule.
+pub fn check_coverage_for(
+    prep: WlfmPrep,
+    counts: &[usize],
+    sizes: &[usize],
+    stacks: &[(usize, &[(usize, usize)])],
+) -> Result<(), String> {
+    if prep == WlfmPrep::Closing {
+        check_closing_coverage(counts, sizes, stacks)
+    } else {
+        check_coverage(counts, sizes, stacks)
+    }
+}
+
+/// ⛔ THE CLOSING COVERAGE RULE ([`WlfmPrep::Closing`]): exactly one stack,
+/// on the closing fork (its group is the group count, which no group takes),
+/// settling every table with preprocessed columns exactly once, over exactly
+/// its AIR's count, in increasing table order, and no other table.
+pub fn check_closing_coverage(
+    counts: &[usize],
+    sizes: &[usize],
+    stacks: &[(usize, &[(usize, usize)])],
+) -> Result<(), String> {
+    if sizes.iter().sum::<usize>() != counts.len() {
+        return Err(format!(
+            "{} groups' tables for {} tables",
+            sizes.iter().sum::<usize>(),
+            counts.len()
+        ));
+    }
+    let [(group, tables)] = stacks else {
+        return Err(format!(
+            "a closing level has one prepared stack, not {}",
+            stacks.len()
+        ));
+    };
+    if *group != sizes.len() {
+        return Err(format!(
+            "the closing stack sits at fork {group}; the closing fork is {}",
+            sizes.len()
+        ));
+    }
+    let want: Vec<(usize, usize)> = counts
+        .iter()
+        .enumerate()
+        .filter(|&(_, &c)| c > 0)
+        .map(|(t, &c)| (t, c))
+        .collect();
+    if *tables != want.as_slice() {
+        return Err(format!(
+            "the closing stack settles {tables:?}; the tables' prefixes are {want:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// The closing fork's tag ([`WlfmPrep::Closing`]): 32 bytes, so the head
+/// (tag and table count, 40 bytes) ends on a 4-byte boundary.
+pub const CLOSING_PREFIXES_TAG: &[u8] = b"LAMBDAVM_LFM_CLOSING_PREFIX_V1/B";
+
+/// The closing fork's head: the tag and the number of tables (u64 LE).
+pub fn closing_head(tables: usize) -> Vec<u8> {
+    let mut head = Vec::with_capacity(CLOSING_PREFIXES_TAG.len() + 8);
+    head.extend_from_slice(CLOSING_PREFIXES_TAG);
+    head.extend_from_slice(&(tables as u64).to_le_bytes());
+    head
+}
+
+/// ★ The closing fork ([`WlfmPrep::Closing`]), as both sides and the
+/// in-guest leg make it: the post-roots transcript forked at index
+/// `num_groups` (no group's), then the head ([`closing_head`]) and, per
+/// table with instruction columns in table order, its head
+/// ([`digested_table_head`]), its reduced point's coordinates and its
+/// prefix's claimed values. Every claim the closing opening checks is
+/// absorbed before its first draw.
+pub fn closing_absorb(
+    post: &WlfmTranscript,
+    num_groups: usize,
+    tables: &[DigestedTable<'_>],
+) -> WlfmTranscript {
+    let mut fork = post.clone();
+    fork.append_bytes(&(num_groups as u64).to_le_bytes());
+    fork.append_bytes(&closing_head(tables.len()));
+    for table in tables {
+        fork.append_bytes(&digested_table_head(
+            table.table,
+            table.num_vars,
+            table.values.len(),
+        ));
+        for coordinate in table.point {
+            fork.append_field_element(coordinate);
+        }
+        for value in table.values {
+            fork.append_field_element(value);
+        }
+    }
+    fork
 }
 
 /// ★ Builds a program's artifacts and the prover's prepared stacks at `rate`,
@@ -2232,7 +2348,7 @@ impl WlfmPrebuild {
                     .iter()
                     .map(|s| (s.group, s.tables.as_slice()))
                     .collect();
-                check_coverage(&artifacts.counts, &artifacts.sizes, &plan)?;
+                check_coverage_for(artifacts.prep, &artifacts.counts, &artifacts.sizes, &plan)?;
                 artifacts.stacks = views;
                 committed
             }
@@ -2944,7 +3060,18 @@ pub(crate) fn prepare_wlfm_built(
         });
     }
     let stacks_from = std::time::Instant::now();
-    let stacks = group_stacks(columns, &group_lists).map_err(|e| format!("{e:?}"))?;
+    let stacks = if prep == WlfmPrep::Closing {
+        // One stack over every table, in table order, laid under the level's
+        // cap; it belongs to the closing fork (index = the group count).
+        let all: Vec<u32> = group_lists.concat();
+        let mut stacks = group_stacks(columns, &[all]).map_err(|e| format!("{e:?}"))?;
+        for stack in &mut stacks {
+            stack.group = group_lists.len();
+        }
+        stacks
+    } else {
+        group_stacks(columns, &group_lists).map_err(|e| format!("{e:?}"))?
+    };
     let stacks_secs = stacks_from.elapsed().as_secs_f64();
     let artifacts = WlfmArtifacts {
         rate,
@@ -3595,6 +3722,10 @@ pub fn wlfm_program_id(a: &WlfmArtifacts) -> Commitment {
         h.update(b"EVALUATED BOUND");
         h.update(a.bound.unwrap_or_default());
     }
+    // PoC (G2): the one closing stack, opened on the closing fork.
+    if a.prep == WlfmPrep::Closing {
+        h.update(b"CLOSING");
+    }
     h.finalize().into()
 }
 
@@ -3815,6 +3946,10 @@ fn prove_traces_under(
     on_group: WlfmObserver<'_>,
 ) -> Result<WlfmProof, String> {
     let artifacts = &build.artifacts;
+    // PoC (G2): a closing level's one stack is opened after the last group,
+    // so the group pipeline runs as with no prepared stack at all.
+    let closing = artifacts.prep == WlfmPrep::Closing;
+    let pipeline: &[WlfmPrepared] = if closing { &[] } else { stacks };
     let mut filled = filled;
     let t_prep = std::time::Instant::now();
     let mut parts = [0f64; 6];
@@ -4089,7 +4224,7 @@ fn prove_traces_under(
             (
                 crate::block_whir::tree_drop_for_chain(config),
                 options.narrow,
-                options.upload_ahead && uploads_beside(stacks),
+                options.upload_ahead && uploads_beside(pipeline),
             )
         }
     };
@@ -4097,7 +4232,7 @@ fn prove_traces_under(
     let block = if let Some(cards) = &indexed {
         let prices = level_group_prices(artifacts);
         let mut pins = vec![None; artifacts.sizes.len()];
-        for stack in stacks {
+        for stack in pipeline {
             let Some(owner) = stack.card else { continue };
             let lane = cards.iter().position(|&card| card == owner);
             if lane.is_none() && matches!(&stack.hold, PreparedHold::Held(_)) {
@@ -4150,8 +4285,8 @@ fn prove_traces_under(
     if matches!(proving, WlfmProving::Streamed) {
         if indexed.is_some() {
             block = block
-                .with_phase_b_overlap(phase_b_overlap(stacks))
-                .with_phase_b_upload_beside(uploads_beside(stacks));
+                .with_phase_b_overlap(phase_b_overlap(pipeline))
+                .with_phase_b_upload_beside(uploads_beside(pipeline));
         }
         block = block
             .with_phase_b_overlap_planned(overlap_planned())
@@ -4174,16 +4309,16 @@ fn prove_traces_under(
     let t_b = std::time::Instant::now();
     let block = if lanes.is_some() {
         block
-            .with_phase_b_overlap(phase_b_overlap(stacks))
-            .with_phase_b_upload_beside(uploads_beside(stacks))
+            .with_phase_b_overlap(phase_b_overlap(pipeline))
+            .with_phase_b_upload_beside(uploads_beside(pipeline))
     } else {
         block
     };
-    let borrowed: Vec<Vec<&multilinear::mle::Mle<F>>> = stacks
+    let borrowed: Vec<Vec<&multilinear::mle::Mle<F>>> = pipeline
         .iter()
         .map(|p| multilinear::stacking::borrow(&p.columns))
         .collect();
-    let openings: Vec<BlockPrepared<'_, F>> = stacks
+    let openings: Vec<BlockPrepared<'_, F>> = pipeline
         .iter()
         .zip(&borrowed)
         .map(|(p, columns)| {
@@ -4202,6 +4337,19 @@ fn prove_traces_under(
         })
         .collect();
     let order: Vec<usize> = (0..artifacts.sizes.len()).collect();
+    // A closing level keeps each group's per-column claims as it is opened.
+    let claims_of: std::sync::Mutex<Vec<Option<ColumnClaims>>> =
+        std::sync::Mutex::new(vec![None; artifacts.sizes.len()]);
+    let observe = |opened: multilinear_block::GroupOpened<'_, F, E>| {
+        if closing {
+            let mut held = claims_of.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = held.get_mut(opened.group) {
+                *slot = Some((opened.claim_points.to_vec(), opened.claim_values.to_vec()));
+            }
+        }
+        on_group(opened)
+    };
+    let on_group: WlfmObserver<'_> = &observe;
     let (proof, argues, prepared, group_stamps, commit_ood, _) = match proving {
         WlfmProving::Held => multilinear_block::block_prove_on_forks_observed::<
             F,
@@ -4233,6 +4381,15 @@ fn prove_traces_under(
         }
     }
     .map_err(|e| format!("{e:?}"))?;
+    let prepared = if closing {
+        let claims = std::mem::take(&mut *claims_of.lock().unwrap_or_else(|e| e.into_inner()));
+        let opened = prove_closing(artifacts, stacks, &shapes, &claims, &transcript)?;
+        // The closing opening reaches a streamed parent as one more piece.
+        on_group(closing_view(artifacts, &proof, &commit_ood, &opened));
+        vec![opened]
+    } else {
+        prepared
+    };
     let phase_b = t_b.elapsed().as_secs_f64();
     LAST_WLFM_STAMPS.with(|c| {
         *c.borrow_mut() = Some(WlfmStamps {
@@ -4272,6 +4429,121 @@ fn prove_traces_under(
         commit_ood,
         public_words,
     })
+}
+
+/// One group's per-column claims as its argue settled them: each committed
+/// column's point and value, in the group's column order.
+type ColumnClaims = (Vec<Vec<FieldElement<E>>>, Vec<FieldElement<E>>);
+
+/// The prover's half of [`WlfmPrep::Closing`]: the one closing stack opened
+/// at every table's reduced point on the closing fork of `post` (the
+/// transcript after the roots block), every claim absorbed first
+/// ([`closing_absorb`]). A retired stack is revived here, once, when no group
+/// is on the card.
+fn prove_closing(
+    artifacts: &WlfmArtifacts,
+    stacks: &[WlfmPrepared],
+    shapes: &[(usize, usize)],
+    claims: &[Option<ColumnClaims>],
+    post: &WlfmTranscript,
+) -> Result<multilinear::stacked_eval::StackedProof<F, E>, String> {
+    let t = std::time::Instant::now();
+    let [stack] = stacks else {
+        return Err(format!(
+            "a closing level has one prepared stack, not {}",
+            stacks.len()
+        ));
+    };
+    let mut per_table: Vec<Option<(&[FieldElement<E>], &[FieldElement<E>])>> =
+        vec![None; artifacts.counts.len()];
+    for (g, group) in artifacts.groups().iter().enumerate() {
+        let (points, values) = claims
+            .get(g)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| format!("group {g} was never opened"))?;
+        if points.len() != values.len() {
+            return Err(format!("group {g}: {} points for {} values", points.len(), values.len()));
+        }
+        let mut first = 0usize;
+        for &table in group {
+            let width = shapes[table].0;
+            if width == 0 || first + width > values.len() {
+                return Err(format!("group {g}: table {table}'s {width} columns past the claims"));
+            }
+            per_table[table] = Some((points[first].as_slice(), &values[first..first + width]));
+            first += width;
+        }
+        if first != values.len() {
+            return Err(format!(
+                "group {g}: its tables' {first} columns for {} claims",
+                values.len()
+            ));
+        }
+    }
+    let tables = closing_claims(artifacts, |t| per_table.get(t).copied().flatten())?;
+    let absorbed = t.elapsed().as_secs_f64();
+    let mut fork = closing_absorb(post, artifacts.sizes.len(), &tables);
+    let (points, values) = closing_columns(&tables);
+    let columns = multilinear::stacking::borrow(&stack.columns);
+    let config = &artifacts.config;
+    let t_revive = std::time::Instant::now();
+    let revived;
+    let commitment = match &stack.hold {
+        PreparedHold::Held(c) => c,
+        PreparedHold::Retired(r) => {
+            revived = r
+                .clone()
+                .revive(&columns, None, config)
+                .map_err(|e| format!("the closing stack's revive: {e:?}"))?;
+            &revived
+        }
+    };
+    let revive = t_revive.elapsed().as_secs_f64();
+    let t_open = std::time::Instant::now();
+    let proof = multilinear::stacked_eval::prove::<F, E, WlfmTranscript, _>(
+        commitment,
+        &columns,
+        None,
+        &multilinear::stacked_eval::Claimed::PerColumn(&points),
+        &values,
+        config,
+        &mut fork,
+    )
+    .map_err(|e| format!("the closing opening: {e:?}"))?;
+    eprintln!(
+        "G2 CLOSING: tables {} columns {} polys {} held {} claims {:.3} revive {:.3} open {:.3} total {:.3}",
+        tables.len(),
+        columns.len(),
+        stack.layout().num_polys(),
+        matches!(stack.hold, PreparedHold::Held(_)),
+        absorbed,
+        revive,
+        t_open.elapsed().as_secs_f64(),
+        t.elapsed().as_secs_f64(),
+    );
+    Ok(proof)
+}
+
+/// The closing opening as one more observed piece ([`WlfmPrep::Closing`]):
+/// group index = the group count, its opening the closing one.
+fn closing_view<'a>(
+    artifacts: &WlfmArtifacts,
+    proof: &'a MultiProof<F, E>,
+    commit_ood: &'a [FieldElement<E>],
+    opened: &'a multilinear::stacked_eval::StackedProof<F, E>,
+) -> multilinear_block::GroupOpened<'a, F, E> {
+    multilinear_block::GroupOpened {
+        group: artifacts.sizes.len(),
+        roots: &proof.roots,
+        commit_ood,
+        argue: None,
+        local: None,
+        tables: &[],
+        opening: opened,
+        prepared: Some(opened),
+        claim_points: &[],
+        claim_values: &[],
+    }
 }
 
 /// `program` executed over `arenas` and its traces filled for `hasher` with
@@ -4372,6 +4644,12 @@ fn verifier_frame_as(
             }
             check_coverage(&artifacts.counts, &artifacts.sizes, &plan)?;
         }
+        WlfmPrep::Closing => {
+            if !artifacts.evaluated.is_empty() {
+                return Err("closing artifacts carry evaluated columns".into());
+            }
+            check_closing_coverage(&artifacts.counts, &artifacts.sizes, &plan)?;
+        }
         WlfmPrep::Evaluated | WlfmPrep::Digested | WlfmPrep::EvaluatedBound => {
             if !artifacts.stacks.is_empty() {
                 return Err("evaluated artifacts carry prepared stacks".into());
@@ -4438,6 +4716,9 @@ pub(crate) fn verify_wlfm_with(
         .enumerate()
         .map(|(t, (layout, &count))| match artifacts.prep {
             WlfmPrep::Stacked => layout.statement_with_prepared_prefix(count),
+            // The closing opening settles the prefix after the groups: the
+            // argue fixes no column, and each table's claim is kept.
+            WlfmPrep::Closing => layout.statement(),
             // The verifier's own columns: their count is the AIR's
             // (`check_evaluated`), and each is checked at the table's point.
             WlfmPrep::Evaluated | WlfmPrep::Digested | WlfmPrep::EvaluatedBound => {
@@ -4457,6 +4738,28 @@ pub(crate) fn verify_wlfm_with(
         })
         .collect();
     let derived = artifacts.derived_roots();
+    if artifacts.prep == WlfmPrep::Closing {
+        let checks_of: Vec<BlockPreparedCheck<'_, F>> = Vec::new();
+        let mut seen: Vec<Option<multilinear::claim_reduce::ReducedClaim<E>>> =
+            vec![None; statements.len()];
+        let post = verify_block_under(
+            artifacts,
+            proof,
+            claimed,
+            &derived,
+            &checks_of,
+            &statements,
+            &layouts,
+            &domains,
+            checks,
+            &mut |t, reduced| {
+                if let Some(slot) = seen.get_mut(t) {
+                    *slot = Some(reduced.clone());
+                }
+            },
+        )?;
+        return verify_closing(artifacts, proof, &post, &seen);
+    }
     verify_block_under(
         artifacts,
         proof,
@@ -4469,6 +4772,90 @@ pub(crate) fn verify_wlfm_with(
         checks,
         &mut |_, _| {},
     )
+    .map(|_| ())
+}
+
+/// The closing opening's claims ([`WlfmPrep::Closing`]): per table with
+/// instruction columns, in table order, its point and its first `count`
+/// committed columns' values, from each table's `(point, column values)`.
+fn closing_claims<'a>(
+    artifacts: &WlfmArtifacts,
+    claim_of: impl Fn(usize) -> Option<(&'a [FieldElement<E>], &'a [FieldElement<E>])>,
+) -> Result<Vec<DigestedTable<'a>>, String> {
+    artifacts
+        .digested_tables()
+        .into_iter()
+        .map(|(t, num_vars, count)| {
+            let (point, values) =
+                claim_of(t).ok_or_else(|| format!("no reduced claim for table {t}"))?;
+            if point.len() != num_vars as usize || values.len() < count {
+                return Err(format!(
+                    "table {t}: a claim of {} coordinates and {} values for 2^{num_vars} rows \
+                     and {count} prefix columns",
+                    point.len(),
+                    values.len()
+                ));
+            }
+            Ok(DigestedTable {
+                table: t,
+                num_vars,
+                point,
+                values: &values[..count],
+            })
+        })
+        .collect()
+}
+
+/// The closing stack's per-column claims: each prefix column at its table's
+/// point, in stack order.
+fn closing_columns(tables: &[DigestedTable<'_>]) -> (Vec<Vec<FieldElement<E>>>, Vec<FieldElement<E>>) {
+    let mut points = Vec::new();
+    let mut values = Vec::new();
+    for table in tables {
+        for value in table.values {
+            points.push(table.point.to_vec());
+            values.push(value.clone());
+        }
+    }
+    (points, values)
+}
+
+/// ★ THE CLOSING CHECK ([`WlfmPrep::Closing`]): the one closing opening
+/// against the derived roots, on the closing fork of `post` (the transcript
+/// after the roots block), every table's claim absorbed first.
+fn verify_closing(
+    artifacts: &WlfmArtifacts,
+    proof: &WlfmProof,
+    post: &WlfmTranscript,
+    seen: &[Option<multilinear::claim_reduce::ReducedClaim<E>>],
+) -> Result<(), String> {
+    let [stack] = artifacts.stacks.as_slice() else {
+        return Err("a closing level has one prepared stack".into());
+    };
+    let [opening] = proof.prepared.as_slice() else {
+        return Err(format!(
+            "a closing proof carries one prepared opening, not {}",
+            proof.prepared.len()
+        ));
+    };
+    let tables = closing_claims(artifacts, |t| {
+        seen.get(t)
+            .and_then(Option::as_ref)
+            .map(|r| (r.point.as_slice(), r.column_values.as_slice()))
+    })?;
+    let mut fork = closing_absorb(post, artifacts.sizes.len(), &tables);
+    let (points, values) = closing_columns(&tables);
+    multilinear::stacked_eval::verify::<F, E, WlfmTranscript>(
+        opening,
+        &stack.layout,
+        &stack.roots,
+        &multilinear::stacked_eval::Claimed::PerColumn(&points),
+        &values,
+        &stack.domain,
+        &artifacts.config,
+        &mut fork,
+    )
+    .map_err(|e| format!("the closing opening: {e:?}"))
 }
 
 /// One table's reduced claim: its point and its prefix's claimed values.
@@ -4525,7 +4912,8 @@ pub fn wlfm_reduced_claims(
                 *slot = Some(reduced.clone());
             }
         },
-    )?;
+    )
+    .map(|_| ())?;
     artifacts
         .digested_tables()
         .into_iter()
@@ -4588,7 +4976,7 @@ fn verify_block_under(
     domains: &[Domain<F>],
     checks: VerifierChecks,
     observe: &mut dyn FnMut(usize, &multilinear::claim_reduce::ReducedClaim<E>),
-) -> Result<(), String> {
+) -> Result<WlfmTranscript, String> {
     let mut transcript = multilinear::whir_hash::whir_sponge();
     absorb_wlfm_statement_for(&mut transcript, &artifacts.program_id, claimed);
     // What the tables owe: the `LfmPublic` balance of the claimed words, at the
@@ -4605,11 +4993,12 @@ fn verify_block_under(
     let alpha: FieldElement<E> = probe.sample_field_element();
     let expected = super::proof::expected_public_balance(claimed, &z, &alpha)
         .ok_or("a public word's fingerprint is zero")?;
+    let closing = artifacts.prep == WlfmPrep::Closing;
     multilinear_block::block_verify_observed::<F, E, multilinear::whir_hash::WhirSponge>(
         &proof.proof,
         &proof.commit_ood,
         &proof.argues,
-        &proof.prepared,
+        if closing { &[] } else { &proof.prepared },
         checks_of,
         statements,
         layouts,
@@ -4622,7 +5011,8 @@ fn verify_block_under(
         None,
         observe,
     )
-    .map_err(|e| format!("{e:?}"))
+    .map_err(|e| format!("{e:?}"))?;
+    Ok(transcript)
 }
 
 // ============================ the AIR set helpers ===========================

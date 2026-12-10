@@ -232,6 +232,13 @@ pub(crate) fn levers_bound(
         };
     }
     let levers = levers_for(last, is_last);
+    // PoC (G2): the pinned chain's non-last levels on one closing stack each.
+    if pinned_poc() && !is_last && pinned_closing() {
+        return WlfmLevers {
+            prep: WlfmPrep::Closing,
+            ..levers
+        };
+    }
     match levers.prep {
         // The last level of a digested chain: the host evaluates its
         // columns, and its identity is bound to the same statement.
@@ -249,7 +256,67 @@ pub(crate) fn levers_bound(
 /// constants) and the last level is host-evaluated from held columns.
 pub fn pinned_poc() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZF_POC_PINNED").is_ok_and(|v| v == "1" || v == "g0"))
+}
+
+/// PoC only (G2, never merged): under [`pinned_poc`], `ZF_POC_PINNED=1` puts
+/// the non-last levels on ONE closing stack each ([`WlfmPrep::Closing`]);
+/// `ZF_POC_PINNED=g0` keeps G0's stack a group ([`WlfmPrep::Stacked`]).
+pub fn pinned_closing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("ZF_POC_PINNED").is_ok_and(|v| v == "1"))
+}
+
+/// PoC only (G2, never merged): `ZF_POC_PLAN=1`: the chain's level plans
+/// derived from level 1's build, each next level's program emitted over the
+/// one below's shape and built with its stacks committed on the host, no
+/// proof: per level its binding, rows, groups, polynomials per group and
+/// whether it takes the wrap.
+fn poc_plan_chain(
+    plan: &WhirBlockPlan,
+    level1: &WlfmBuild,
+    stop: LevelStop,
+    last: LastLevel,
+    greedy_lean_tail: bool,
+) -> Result<(), String> {
+    let print = |index: usize, a: &WlfmArtifacts| -> Result<(), String> {
+        let rows: u64 = a.table_num_vars.iter().map(|&v| 1u64 << v).sum();
+        let shapes = a.shapes(&a.airs());
+        let layouts = crate::multilinear_prove::stacks(&shapes, &a.sizes, &a.config)
+            .map_err(|e| format!("{e:?}"))?
+            .0;
+        let polys: Vec<usize> = layouts.iter().map(|l| l.num_polys()).collect();
+        let stack_polys: Vec<usize> = a.stacks.iter().map(|s| s.layout.num_polys()).collect();
+        let (wrap2, wrap4) = (
+            fits_wrap(a, last.rate, 2).unwrap_or(false),
+            fits_wrap(a, last.rate, 4).unwrap_or(false),
+        );
+        println!(
+            "G2 PLAN level {index}: prep {:?} rows {rows} tables {} groups {} polys {polys:?} prepared stacks {stack_polys:?} fits_wrap(2) {wrap2} fits_wrap(4) {wrap4}",
+            a.prep,
+            a.table_num_vars.len(),
+            a.sizes.len(),
+        );
+        Ok(())
+    };
+    print(1, &level1.artifacts)?;
+    let mut child = child_of_build(plan, level1, 1);
+    for index in 2..=MAX_LEVELS {
+        let (program, _) = next_program(&child, greedy_lean_tail)?;
+        let rounds = child.artifacts.rounds;
+        let bound = child.artifacts.bound;
+        let pre = prepare_as_level_bound(stop, index, last, bound, |rate, levers| {
+            prepare_level_as(&program, rate, levers, rounds)
+        })?;
+        let build = pre.commit(StackPlace::Host)?;
+        print(index, &build.artifacts)?;
+        if !level_more(stop, index, &build) {
+            println!("G2 PLAN levels {index}");
+            return Ok(());
+        }
+        child = child_of_build(plan, &build, index);
+    }
+    Err(format!("G2 PLAN: no last level in {MAX_LEVELS}"))
 }
 
 /// PoC only (G1, never merged): `ZF_POC_WRAP_AT3=<polys>` lets level 3 or
@@ -1429,7 +1496,8 @@ fn level_more(stop: LevelStop, count: usize, last: &WlfmBuild) -> bool {
         LevelStop::Groups(g) => count < MAX_LEVELS && last.artifacts.sizes.len() > g,
         LevelStop::Wrap { .. } => {
             last.artifacts.prep == WlfmPrep::Digested
-                || (pinned_poc() && last.artifacts.prep == WlfmPrep::Stacked)
+                || (pinned_poc()
+                    && matches!(last.artifacts.prep, WlfmPrep::Stacked | WlfmPrep::Closing))
         }
     }
 }
@@ -2408,6 +2476,15 @@ impl LevelPieces {
                 )?;
                 let _ = tx.send((0, front));
             }
+            // PoC (G2): a closing child's closing opening, its last piece.
+            if child.artifacts.prep == WlfmPrep::Closing
+                && opened.group == child.artifacts.sizes.len()
+            {
+                let opening = opened.prepared.ok_or("the closing piece's opening")?;
+                let words = super::wlfm_leg::wlfm_leg_closing(child, opening)?;
+                let _ = tx.send((opened.group + 1, words));
+                return Ok(());
+            }
             let argue = opened.argue.ok_or("a streamed level argues batched")?;
             let words = super::wlfm_leg::wlfm_leg_group(
                 child,
@@ -2795,7 +2872,7 @@ fn stamp_build(index: usize, build: &WlfmBuild, lap: &mut Lap) {
     let (prepare, commit) = build.secs();
     let [tables, columns, third] = build.prepare_split();
     let third_name = match build.artifacts.prep {
-        WlfmPrep::Stacked => "stacks",
+        WlfmPrep::Stacked | WlfmPrep::Closing => "stacks",
         WlfmPrep::Evaluated | WlfmPrep::Digested | WlfmPrep::EvaluatedBound => "identity",
     };
     verify_stamps::stamp_part(&format!("level {index} tables"), tables);
@@ -5462,6 +5539,10 @@ pub(super) fn prove_block_levels_program(
         program,
         build: first,
     }];
+    if std::env::var("ZF_POC_PLAN").is_ok_and(|v| v == "1") {
+        poc_plan_chain(&plan, &levels[0].build, stop, last, greedy_lean_tail)?;
+        return Err("ZF_POC_PLAN: plan only, nothing proved".into());
+    }
 
     // Level 1: fill and prove; then each level over the one below, its
     // program and columns prepared while the one below proves, its stacks
@@ -5623,7 +5704,7 @@ pub(super) fn prove_block_levels_program(
                 columns => columns,
             };
             let proof = proved.clone();
-            let stacked = shape.prep == WlfmPrep::Stacked;
+            let stacked = matches!(shape.prep, WlfmPrep::Stacked | WlfmPrep::Closing);
             scope.spawn(move || {
                 if stacked {
                     // PoC pinned chain: level 1's columns are bound by its
@@ -5901,7 +5982,10 @@ pub(super) fn prove_block_levels_program(
     let digest_checked = !carried.faults_the_digest();
     #[cfg(not(test))]
     let digest_checked = true;
-    let pinned_chain = levels[0].build.artifacts.prep == WlfmPrep::Stacked;
+    let pinned_chain = matches!(
+        levels[0].build.artifacts.prep,
+        WlfmPrep::Stacked | WlfmPrep::Closing
+    );
     let level1_points = if pinned_chain {
         Vec::new()
     } else if digest_checked {

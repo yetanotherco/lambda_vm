@@ -144,7 +144,7 @@ pub fn pinned_poc_report(
     if run.levels.len() < 2
         || run.levels[..run.levels.len() - 1]
             .iter()
-            .any(|l| l.build.artifacts.prep != WlfmPrep::Stacked)
+            .any(|l| !matches!(l.build.artifacts.prep, WlfmPrep::Stacked | WlfmPrep::Closing))
     {
         return Err(format!(
             "POC PINNED: non-last levels are not all stacked: {preps:?}"

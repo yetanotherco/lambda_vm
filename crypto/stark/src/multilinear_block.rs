@@ -4505,6 +4505,12 @@ pub struct GroupOpened<'a, F: IsField, E: IsField> {
     pub opening: &'a StackedProof<F, E>,
     /// The group's prepared opening, when the group carries one.
     pub prepared: Option<&'a StackedProof<F, E>>,
+    /// The prover's per-column claims the group's argue settled (each
+    /// committed column's point and value, in the group's column order), for
+    /// an opening the caller runs after the last group. Empty on the
+    /// verifier's side.
+    pub claim_points: &'a [Vec<FieldElement<E>>],
+    pub claim_values: &'a [FieldElement<E>],
 }
 
 /// [`block_prove_on_forks`], calling `on_group` after each group's opening
@@ -6506,6 +6512,8 @@ where
                                             tables: &earlier.proofs,
                                             opening: &opened.opening,
                                             prepared: opened.prepared.as_ref(),
+                                            claim_points: &earlier.points,
+                                            claim_values: &earlier.values,
                                         });
                                     }
                                     Ok(opened)
@@ -6914,6 +6922,8 @@ where
                     tables: &argued.proofs,
                     opening: &opened.opening,
                     prepared: opened.prepared.as_ref(),
+                    claim_points: &argued.points,
+                    claim_values: &argued.values,
                 });
             }
             finish(
@@ -7616,6 +7626,8 @@ where
             local: local.map(|l| &l.argues[g]),
             opening,
             prepared: prepared_at.map(|k| &prepared_openings[k]),
+            claim_points: &[],
+            claim_values: &[],
         };
         // A local group's digests, the verifier's own: from the statements
         // it checks the group's tables against, never an input.
