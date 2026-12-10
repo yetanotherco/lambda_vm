@@ -726,7 +726,7 @@ impl BlockFormat {
         max_groups: BLOCK_MAX_GROUPS,
         prepared: true,
         leaf_query: crate::lfm::whir_chain::LeafQuery::Lean,
-        argue: ArgueFormat::BATCHED.with_ladder(B3_BASE_GKR_DEFAULT),
+        argue: ArgueFormat::batched(0).with_ladder(B3_BASE_GKR_DEFAULT),
         group: GroupFold::Indexed,
         keccak_rnd: B3_BASE_KECCAK_RND,
         ecdas: crate::tables::ecdas::EcdasForm::Halves,
