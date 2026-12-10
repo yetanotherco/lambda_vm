@@ -140,8 +140,30 @@ impl Counts {
 
 /// What a worker that starts before its cut is known may run ahead by: once
 /// the pass has seen more than twice this many cycles, every cut [`place`]
-/// can take is at least this many cycles in.
-pub(super) const FLOOR_CYCLES: usize = 1 << 24;
+/// can take is at least this many cycles in. Thirteen windows of 2^20: the
+/// light-block cut ([`light_block_cut`]) measured fastest there on light
+/// blocks, where sixteen held it back.
+pub(super) const FLOOR_CYCLES: usize = 13 << 20;
+
+/// Below this many windows a two-machine block is light: [`place`] gives the
+/// worker [`LIGHT_SHIFT`] windows fewer than the sum rule. Measured on the
+/// n20 + n24 pair (compression 4): the sum rule's cut gives the worker about
+/// three windows too many on blocks of 35-53 windows, and is already at the
+/// measured best on the larger blocks 25481021 and 26427147.
+const LIGHT_WINDOWS: usize = 60;
+
+/// The windows a light block's cut moves to the coordinator.
+const LIGHT_SHIFT: usize = 3;
+
+/// The light-block cut: on two machines and fewer than [`LIGHT_WINDOWS`]
+/// windows, `cut` less [`LIGHT_SHIFT`], never below `lowest`; else `cut`.
+fn light_block_cut(cut: usize, n: usize, lowest: usize) -> usize {
+    if n < LIGHT_WINDOWS {
+        cut.saturating_sub(LIGHT_SHIFT).max(lowest)
+    } else {
+        cut
+    }
+}
 
 /// [`FLOOR_CYCLES`] in windows (at least one).
 pub(super) fn floor_windows(window: usize) -> usize {
@@ -404,10 +426,10 @@ pub(super) fn place(counts: &Counts, workers: usize, window: usize, w: &Weights)
     let cuts = greedy(hi).expect("the bound found keeps every machine under it");
     // The greedy cuts are the latest that keep the bound; on two machines
     // take the earliest cut that keeps it, so a tie goes to the worker's
-    // smaller range.
+    // smaller range, then the light-block cut.
     let cuts = if workers == 1 {
         let first = (lowest..cuts[0]).find(|&c| time(0, 0, c) <= hi && time(1, c, n) <= hi);
-        vec![first.unwrap_or(cuts[0])]
+        vec![light_block_cut(first.unwrap_or(cuts[0]), n, lowest)]
     } else {
         cuts
     };
@@ -1052,7 +1074,9 @@ pub(super) enum LateSide {
 /// past it. That is when the worker's time up to `c` is no more than the
 /// coordinator's from `c` with the windows seen so far alone: the rest of
 /// the block only adds to the coordinator's side, and every window costs at
-/// least 1, so a cut at or before `c` leaves a larger largest time.
+/// least 1, so a cut at or before `c` leaves a larger largest time. Until
+/// the pass has seen [`LIGHT_WINDOWS`] windows the block may be light, and
+/// that window bound is lowered by the light-block shift ([`light_block_cut`]).
 struct Lower {
     prefix: Vec<u64>,
     bound: usize,
@@ -1085,6 +1109,13 @@ impl Lower {
             };
             while self.bound + 1 < seen && fits(self.bound + 1) {
                 self.bound += 1;
+            }
+            // Until the block is known not to be light, its cut may be the
+            // light-block cut: the bound less its shift, never below the
+            // floor (a block past twice the floor has the floor as `lowest`).
+            if seen < LIGHT_WINDOWS {
+                let least = if seen > 2 * floor { floor } else { 0 };
+                return self.bound.saturating_sub(LIGHT_SHIFT).max(least);
             }
         }
         self.bound
@@ -1290,6 +1321,56 @@ mod tests {
         );
         // A short block has no floor.
         assert_eq!(place(&flat(8, 1 << 20), 1, 1 << 20, &w).cuts, vec![1]);
+    }
+
+    /// Two machines below [`LIGHT_WINDOWS`] windows take the sum rule's cut
+    /// less [`LIGHT_SHIFT`], never below the floor; from it on, the sum
+    /// rule's cut. Flat windows and no fixed terms: the sum rule's cut is
+    /// the earlier half, `floor(n / 2)`.
+    ///
+    /// Mutation: the shift dropped, the threshold moved, or the floor not
+    /// kept.
+    #[test]
+    fn a_light_block_gives_the_worker_three_windows_fewer() {
+        let window = 1 << 20;
+        assert_eq!(floor_windows(window), 13);
+        let w = Weights {
+            window: 100,
+            worker: 0,
+            coordinator: 0,
+            prefix: 0,
+            ..Weights::FITTED
+        };
+        for (n, cut) in [
+            (35, 14),
+            (42, 18),
+            (48, 21),
+            (53, 23),
+            (59, 26),
+            (60, 30),
+            (113, 56),
+        ] {
+            assert_eq!(
+                place(&flat(n, window), 1, window, &w).cuts,
+                vec![cut],
+                "n {n}"
+            );
+        }
+        // A sum-rule cut at or near the floor stays at the floor.
+        let heavy = Weights {
+            worker: 1_000_000,
+            ..w
+        };
+        for n in [35, 42, 48, 53] {
+            assert_eq!(
+                place(&flat(n, window), 1, window, &heavy).cuts,
+                vec![13],
+                "n {n}"
+            );
+        }
+        assert_eq!(place(&flat(113, window), 1, window, &heavy).cuts, vec![13]);
+        // Several workers keep the sum rule's cuts.
+        assert_eq!(place(&flat(48, window), 2, window, &w).cuts, vec![16, 32]);
     }
 
     #[test]
