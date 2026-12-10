@@ -56,27 +56,34 @@ theorem core {a0 a1 b0 b1 d0 d1 d2 d3 c0 c1 : ℕ}
 
 def main (r : Var Row (F p)) : Circuit (F p) Unit := do
   -- IS_HALF[diff[i]], IS_BIT<invert>
-  Bitwise.IsHalf.pullIf r.mu r.diff0
-  Bitwise.IsHalf.pullIf r.mu r.diff1
-  Bitwise.IsHalf.pullIf r.mu r.diff2
-  Bitwise.IsHalf.pullIf r.mu r.diff3
+  Bitwise.IsHalf.pullUpTo muMax r.mu r.diff0
+  Bitwise.IsHalf.pullUpTo muMax r.mu r.diff1
+  Bitwise.IsHalf.pullUpTo muMax r.mu r.diff2
+  Bitwise.IsHalf.pullUpTo muMax r.mu r.diff3
   isBit r.invert
   -- SUB<diff; a, b>: the carries of b + diff = a are bits
   let diffLo := r.diff0 + 65536 * r.diff1
   let diffHi := r.diff2 + 65536 * r.diff3
   sub ⟨r.a0, r.a1⟩ ⟨r.b0, r.b1⟩ ⟨diffLo, diffHi⟩
   -- ZERO[Σ diff[i]] -> eq
-  Bitwise.Zero.pullIf r.mu (r.diff0 + r.diff1 + r.diff2 + r.diff3, r.eq)
+  Bitwise.Zero.pullUpTo muMax r.mu (r.diff0 + r.diff1 + r.diff2 + r.diff3, r.eq)
   -- res = eq xor invert
   assertZero (r.res + 2 * r.eq * r.invert - r.eq - r.invert)
   -- μ : Bit (no deduplication)
   isBit r.mu
   -- output: ALU[a, b, opsel(EQ) + 64·invert] -> [res, 0]
-  Alu.channel.pushIf r.mu ⟨r.a0, r.a1, r.b0, r.b1, 3 + 64 * r.invert, r.res, 0⟩
+  Alu.channel.emitUpTo muMax r.mu ⟨r.a0, r.a1, r.b0, r.b1, 3 + 64 * r.invert, r.res, 0⟩
 
-/-- The honest prover's row, as `generate_eq_trace` fills it. -/
+/-- An active row, as `generate_eq_trace` fills one per operation.
+
+This used to admit `μ = 0` and still ask for the semantics of an active row, which made it
+false on the rows the prover actually emits for padding: `generate_eq_trace` starts from
+`zeroed_fe_vec` and writes only the real rows, so a padding row has `a = b = 0`, where the
+clause below demands `eq = 1` while the trace carries `0`. SHIFT and DVRM have the same
+problem, each for its own reason; for EQ it is that the equality of zeros is true. `Padding`
+covers those rows instead. -/
 def Honest (r : Row (F p)) : Prop :=
-  IsBool r.mu ∧ IsBool r.invert ∧
+  r.mu = 1 ∧ IsBool r.invert ∧
   r.a0.val < 2^32 ∧ r.a1.val < 2^32 ∧ r.b0.val < 2^32 ∧ r.b1.val < 2^32 ∧
   r.diff0.val < 2^16 ∧ r.diff1.val < 2^16 ∧ r.diff2.val < 2^16 ∧ r.diff3.val < 2^16 ∧
   -- diff = a − b (mod 2⁶⁴)
@@ -100,16 +107,19 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
   name := "EQ"
   main
   Spec r _ _ := RowSpec r
-  channelsWithRequirements := [Alu.channel.toRaw]
+  channelsWithRequirements := [Alu.channelC]
   requirementsChannelsLawful input_var i₀ := by
     obtain ⟨a0, a1, b0, b1, invert, res, diff0, diff1, diff2, diff3, eq, mu⟩ := input_var
-    simp only [circuit_norm, main, isBit, sub, add, Add.carry0, Add.carry1, Alu.channel,
+    simp only [circuit_norm, main, Alu.channelC, isBit, sub, add, Add.carry0, Add.carry1, Alu.channel,
       Bitwise.isHalfTable, Bitwise.zeroTable]
     constructor
     · intro channel h; tauto
     · intro env h
-      -- each pull owes a multiplicity of 0 or 1: μ is a bit
-      exact mul_one_sub_eq_zero_iff.mp h.2.2.2.2
+      -- every bus here is counted now, so each clause is `pulled channel = ALU ∨ (μ = 0 ∨
+      -- CountUpTo muMax μ)`; the pulls are IS_HALF and ZERO, not ALU, so the right disjunct is
+      -- the one that holds, and a bit satisfies it.
+      have hb := mul_one_sub_eq_zero_iff.mp h.2.2.2.2
+      and_intros <;> exact Or.inr (eq_zero_or_countUpTo hb)
 
   soundness := by
     circuit_proof_start [main, isBit, sub, add, Add.carry0, Add.carry1, RowSpec, dword, Alu.channel,
@@ -120,11 +130,11 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
     subst h1
     have hib : IsBool input_invert := mul_one_sub_eq_zero_iff.mp h_i
     have hi_2 := IsBool.val_lt_two hib
-    have hd0 := h_d0 rfl
-    have hd1 := h_d1 rfl
-    have hd2 := h_d2 rfl
-    have hd3 := h_d3 rfl
-    obtain ⟨-, heq⟩ := h_z rfl
+    have hd0 := h_d0 countUpTo_one
+    have hd1 := h_d1 countUpTo_one
+    have hd2 := h_d2 countUpTo_one
+    have hd3 := h_d3 countUpTo_one
+    obtain ⟨-, heq⟩ := h_z countUpTo_one
     -- the equality bit, from the pulled guarantees and the SUB carries
     have key : input_a0.val < 2^32 → input_a1.val < 2^32 → input_b0.val < 2^32 →
         input_b1.val < 2^32 →
@@ -165,7 +175,9 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
       rw [hres', heq_cast, hiv] <;>
       simp only [eqBit] <;>
       split_ifs <;> (try norm_num) <;> omega
-    refine ⟨fun _ => key, by simp, by simp, by simp, by simp, by simp, ?_⟩
+    -- the five counted pulls owe `μ = 0 ∨ CountUpTo muMax μ`, and μ is 1 on an active row
+    refine ⟨fun _ => key, Or.inr countUpTo_one, Or.inr countUpTo_one, Or.inr countUpTo_one,
+      Or.inr countUpTo_one, Or.inr countUpTo_one, ?_⟩
     intro _
     -- the flag byte, read as a natural
     have hflagsV : (3 + 64 * input_invert : F p).val = 3 + 64 * input_invert.val :=
@@ -197,11 +209,13 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
     circuit_proof_start [main, isBit, sub, add, Add.carry0, Add.carry1, Alu.channel, Alu.Guarantees,
       Bitwise.isHalfTable, Bitwise.zeroTable, Honest, Padding, dword]
     rcases h_assumptions with ⟨hmu, hib, ha0, ha1, hb0, hb1, hd0, hd1, hd2, hd3, hsum, heq, hres⟩ |
-      ⟨ha0, ha1, hb0, hb1, hi, hr, hd0, hd1, hd2, hd3, he, hmu⟩
+      ⟨pa0, pa1, pb0, pb1, pinv, pres, pd0, pd1, pd2, pd3, peq, pmu⟩
     swap
-    · -- a padding row: μ = 0 switches off every pull and the push
-      subst ha0 ha1 hb0 hb1 hi hr hd0 hd1 hd2 hd3 he hmu
-      simp [circuit_norm]
+    · -- a padding row: every column is zero, so every counted pull is inactive and every
+      -- constraint is a product with a zero factor
+      subst pa0 pa1 pb0 pb1 pinv pres pd0 pd1 pd2 pd3 peq pmu
+      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
+        simp [circuit_norm, not_countUpTo_zero]
     -- an active row; the halves of diff as words
     have hval_lo : (input_diff0 + 65536 * input_diff1).val
         = input_diff0.val + 65536 * input_diff1.val :=
@@ -231,7 +245,7 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
       rw [← hres, ZMod.natCast_zmod_val]
     refine ⟨fun _ => by omega, fun _ => by omega, fun _ => by omega, fun _ => by omega,
       mul_one_sub_eq_zero_iff.mpr hib, ?_, ?_, fun _ => ⟨by rw [hval_sum]; omega, ?_⟩, ?_,
-      mul_one_sub_eq_zero_iff.mpr hmu⟩
+      mul_one_sub_eq_zero_iff.mpr (Or.inr hmu)⟩
     · rw [hc0k]; rcases (by omega : k0 = 0 ∨ k0 = 1) with rfl | rfl <;> simp
     · rw [hc1k]; rcases (by omega : k1 = 0 ∨ k1 = 1) with rfl | rfl <;> simp
     · rw [heq_cast]

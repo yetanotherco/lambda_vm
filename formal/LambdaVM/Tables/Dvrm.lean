@@ -51,7 +51,8 @@ open Bitwise (IsHalf Zero)
 abbrev IsHalfC : RawChannel (F p) := Bitwise.IsHalf.counted muMax
 /-- `ZERO` and the `ALU` bus, likewise counted: every pull of a DVRM row fires with the sum. -/
 abbrev ZeroC : RawChannel (F p) := Bitwise.Zero.counted muMax
-abbrev AluC : RawChannel (F p) := Alu.channel.counted muMax
+abbrev Msb16C : RawChannel (F p) := Bitwise.Msb16.counted muMax
+abbrev AluC : RawChannel (F p) := Alu.channelC
 
 /-- Four 16-bit halves: the `DWordHL` of the spec. The row groups its operands this way rather
 than holding 34 flat fields, because `deriving ProvableStruct` does not reach that many
@@ -173,9 +174,9 @@ def main (r : Var Row (F p)) : Circuit (F p) Unit := do
   Zero.pullUpTo muMax mu (r.d.x0 + r.d.x1 + r.d.x2 + r.d.x3, r.divByZero)
   -- output: ALU[n, d, opsel(DIVREM) + 32·signed (+128)] -> q, r
   let dvFlags := 8 + 32 * r.signed
-  Alu.channel.pushIf r.muQ
+  Alu.channel.emitUpTo muMax r.muQ
     ⟨en0, en1, word r.d.x0 r.d.x1, word r.d.x2 r.d.x3, dvFlags, word r.q.x0 r.q.x1, word r.q.x2 r.q.x3⟩
-  Alu.channel.pushIf r.muR
+  Alu.channel.emitUpTo muMax r.muR
     ⟨en0, en1, word r.d.x0 r.d.x1, word r.d.x2 r.d.x3, dvFlags + 128, er0, er1⟩
 
 /-! ## What a row means -/
@@ -485,15 +486,18 @@ theorem soundness :
   have hsignRb : IsBool input_signR := by
     rcases hsignedb with h | h
     · rw [h] at h_sgnR0; simp only [sub_zero, one_mul] at h_sgnR0; exact Or.inl h_sgnR0
-    · obtain ⟨hb, hv⟩ := h_sgnR h; exact isBool_of_val_lt_two (by omega)
+    · obtain ⟨hb, hv⟩ := h_sgnR (countUpTo_of_eq_one h)
+      exact isBool_of_val_lt_two (by omega)
   have hsignDb : IsBool input_signD := by
     rcases hsignedb with h | h
     · rw [h] at h_sgnD0; simp only [sub_zero, one_mul] at h_sgnD0; exact Or.inl h_sgnD0
-    · obtain ⟨hb, hv⟩ := h_sgnD h; exact isBool_of_val_lt_two (by omega)
+    · obtain ⟨hb, hv⟩ := h_sgnD (countUpTo_of_eq_one h)
+      exact isBool_of_val_lt_two (by omega)
   have hsignNb : IsBool input_signN := by
     rcases hsignedb with h | h
     · rw [h] at h_sgnN0; simp only [sub_zero, one_mul] at h_sgnN0; exact Or.inl h_sgnN0
-    · obtain ⟨hb, hv⟩ := h_sgnN h; exact isBool_of_val_lt_two (by omega)
+    · obtain ⟨hb, hv⟩ := h_sgnN (countUpTo_of_eq_one h)
+      exact isBool_of_val_lt_two (by omega)
   have hsnsrb : IsBool input_signNSubR := mul_one_sub_eq_zero_iff.mp h_snsr
   -- `ARE_BYTES[μ_q, μ_r]` makes the sum of the two multiplicities a small natural
   have hsumval : (input_muQ + input_muR).val = input_muQ.val + input_muR.val :=
@@ -507,9 +511,9 @@ theorem soundness :
     all_goals first
       | exact fun h => absurd hmu h
       | exact Or.inl hmu
-      | exact hsignRb
-      | exact hsignDb
-      | exact hsignedb
+      | exact eq_zero_or_countUpTo hsignRb
+      | exact eq_zero_or_countUpTo hsignDb
+      | exact eq_zero_or_countUpTo hsignedb
       | exact fun h => absurd hzq h
       | exact fun h => absurd hzr h
   -- an active row: the sum is a count of at most `muMax`, so every range check delivers
@@ -614,7 +618,7 @@ theorem soundness :
     rcases hsignedb with h | h
     · rw [h] at h_sgnN0; simp only [sub_zero, one_mul] at h_sgnN0
       exact Or.inl ⟨by rw [h, ZMod.val_zero], by rw [h_sgnN0, ZMod.val_zero]⟩
-    · exact Or.inr ⟨by rw [h, val_one_eq], (h_sgnN h).2⟩
+    · exact Or.inr ⟨by rw [h, val_one_eq], (h_sgnN (countUpTo_of_eq_one h)).2⟩
   have hsignRval : input_signR.val
       = if input_signed.val = 1 ∧
           2^63 ≤ MulCore.ofHalves4 input_r_x0.val input_r_x1.val input_r_x2.val input_r_x3.val
@@ -623,7 +627,7 @@ theorem soundness :
     rcases hsignedb with h | h
     · rw [h] at h_sgnR0; simp only [sub_zero, one_mul] at h_sgnR0
       exact Or.inl ⟨by rw [h, ZMod.val_zero], by rw [h_sgnR0, ZMod.val_zero]⟩
-    · exact Or.inr ⟨by rw [h, val_one_eq], (h_sgnR h).2⟩
+    · exact Or.inr ⟨by rw [h, val_one_eq], (h_sgnR (countUpTo_of_eq_one h)).2⟩
   have hsignDval : input_signD.val
       = if input_signed.val = 1 ∧
           2^63 ≤ MulCore.ofHalves4 input_d_x0.val input_d_x1.val input_d_x2.val input_d_x3.val
@@ -632,13 +636,15 @@ theorem soundness :
     rcases hsignedb with h | h
     · rw [h] at h_sgnD0; simp only [sub_zero, one_mul] at h_sgnD0
       exact Or.inl ⟨by rw [h, ZMod.val_zero], by rw [h_sgnD0, ZMod.val_zero]⟩
-    · exact Or.inr ⟨by rw [h, val_one_eq], (h_sgnD h).2⟩
+    · exact Or.inr ⟨by rw [h, val_one_eq], (h_sgnD (countUpTo_of_eq_one h)).2⟩
   clear h_sgnN h_sgnN0 h_sgnR h_sgnR0 h_sgnD h_sgnD0 h_sgb
   -- `abs_r` and `abs_d`, from the two `NEG` templates
   obtain ⟨hARlo, hARhi, hARval⟩ := abs_val hr0 hr1 hr2 hr3 hsignRb
-    (fun h => (h_nr0 h).2) (fun h => (h_nr1 h).2) h_ar0 h_ar1
+    (fun h => (h_nr0 (countUpTo_of_eq_one h)).2)
+    (fun h => (h_nr1 (countUpTo_of_eq_one h)).2) h_ar0 h_ar1
   obtain ⟨hADlo, hADhi, hADval⟩ := abs_val hd0 hd1 hd2 hd3 hsignDb
-    (fun h => (h_nd0 h).2) (fun h => (h_nd1 h).2) h_ad0 h_ad1
+    (fun h => (h_nd0 (countUpTo_of_eq_one h)).2)
+    (fun h => (h_nd1 (countUpTo_of_eq_one h)).2) h_ad0 h_ad1
   clear h_nr0 h_nr1 h_ar0 h_ar1 h_nd0 h_nd1 h_ad0 h_ad1
   have hARcond : dword input_absR_lo input_absR_hi
       = if input_signed.val = 1 ∧
@@ -850,11 +856,13 @@ theorem soundness :
   exact ⟨fun _ => hQR,
     .inr hcount, .inr hcount, .inr hcount, .inr hcount, .inr hcount, .inr hcount, .inr hcount,
     .inr hcount, .inr hcount,
-    hsignRb, hsignRb, hsignDb, hsignDb,
+    eq_zero_or_countUpTo hsignRb, eq_zero_or_countUpTo hsignRb,
+    eq_zero_or_countUpTo hsignDb, eq_zero_or_countUpTo hsignDb,
     .inr hcount, .inr hcount, .inr hcount, .inr hcount, .inr hcount, .inr hcount, .inr hcount,
     .inr hcount, .inr hcount, .inr hcount, .inr hcount, .inr hcount, .inr hcount, .inr hcount,
     .inr hcount,
-    hsignedb, hsignedb, hsignedb,
+    eq_zero_or_countUpTo hsignedb, eq_zero_or_countUpTo hsignedb,
+    eq_zero_or_countUpTo hsignedb,
     .inr hcount,
     fun _ => divrem_guarantees (s := input_signed.val) (rm := 0) hsigned2 (by norm_num)
       (by simp [hdv]) (by omega) (by omega) (by rw [hQw, hNw, hDw]; exact hQR.1),
@@ -1130,13 +1138,7 @@ theorem completeness :
       pr0, pr1, pr2, pr3, pdz, pov, parlo, parhi, padlo, padhi, pm0, pm1, pm2, pm3,
       psm, psn, psd, psq, psr, pmq, pmr, circuit_norm]
     -- a zero multiplicity is not a count, so every counted pull's obligation is vacuous
-    have hnc : ¬ CountUpTo muMax (0 : F p) := by
-      rintro ⟨k, hk1, hk2, hk⟩
-      have hv : ((k : ℕ) : F p).val = k :=
-        val_natCast_of_lt_two_pow_40 (by simp only [muMax] at hk2; omega)
-      rw [← hk, ZMod.val_zero] at hv
-      omega
-    norm_num [hnc]
+    norm_num [not_countUpTo_zero]
   have hveq : ∀ a b : F p, ZMod.val a = ZMod.val b → a = b := fun a b h => by
     rw [← ZMod.natCast_zmod_val a, ← ZMod.natCast_zmod_val b, h]
   have hsv2 : ZMod.val input_signed < 2 := IsBool.val_lt_two hsgb
@@ -1182,13 +1184,19 @@ theorem completeness :
   have hfm := val_fill hsm2
   have hfr := val_fill hsr2
   have hfn := val_fill hsn2
-  -- a negative operand's absolute value is its two's complement
-  have hnegR : input_signR = 1 →
+  -- a negative operand's absolute value is its two's complement. The `NEG` pulls are counted,
+  -- so the hypothesis arrives as a count rather than as `sign = 1`; for a bit the two say the
+  -- same thing.
+  have hnegR : CountUpTo muMax input_signR →
       ZMod.val input_absR_lo + 2^32 * ZMod.val input_absR_hi = (2^64 - RV) % 2^64 := fun h1 => by
-    rw [harv]; exact har1 (by rw [← hsrv, h1]; exact val_one_eq)
-  have hnegD : input_signD = 1 →
+    rw [harv]
+    exact har1 (by
+      rw [← hsrv, eq_one_of_countUpTo (isBool_of_val_lt_two hsr2) h1]; exact val_one_eq)
+  have hnegD : CountUpTo muMax input_signD →
       ZMod.val input_absD_lo + 2^32 * ZMod.val input_absD_hi = (2^64 - DV) % 2^64 := fun h1 => by
-    rw [hadv]; exact had1 (by rw [← hsdv, h1]; exact val_one_eq)
+    rw [hadv]
+    exact had1 (by
+      rw [← hsdv, eq_one_of_countUpTo (isBool_of_val_lt_two hsd2) h1]; exact val_one_eq)
   -- the 128-bit addition `extended(n − r) + extended(r) = extended(n)`, limb by limb
   have hadd' : ∃ k : ℕ,
       ZMod.val (input_nSubR_x0 + 65536 * input_nSubR_x1)
@@ -1309,7 +1317,8 @@ theorem completeness :
       hsv2 hsq2 (by norm_num) (by omega) (by omega) (by omega) ?_
     rw [hfm, hDVeq, hQVeq, hhigh]
   · -- `SIGN` on the numerator
-    intro h1
+    intro h1'
+    have h1 : input_signed = 1 := eq_one_of_countUpTo hsgb h1'
     have hv : ZMod.val input_signed = 1 := by rw [h1]; exact val_one_eq
     refine ⟨hn3, ?_⟩
     rw [hsnv]
@@ -1321,7 +1330,8 @@ theorem completeness :
       rw [show input_signN = 0 by rw [← ZMod.val_eq_zero, hsnv, ite_eq_right (fun hc => hne hc.1)],
         mul_zero]
     · rw [h, sub_self, zero_mul]
-  · intro h1
+  · intro h1'
+    have h1 : input_signed = 1 := eq_one_of_countUpTo hsgb h1'
     have hv : ZMod.val input_signed = 1 := by rw [h1]; exact val_one_eq
     refine ⟨hr3, ?_⟩
     rw [hsrv]
@@ -1333,7 +1343,8 @@ theorem completeness :
       rw [show input_signR = 0 by rw [← ZMod.val_eq_zero, hsrv, ite_eq_right (fun hc => hne hc.1)],
         mul_zero]
     · rw [h, sub_self, zero_mul]
-  · intro h1
+  · intro h1'
+    have h1 : input_signed = 1 := eq_one_of_countUpTo hsgb h1'
     have hv : ZMod.val input_signed = 1 := by rw [h1]; exact val_one_eq
     refine ⟨hd3, ?_⟩
     rw [hsdv]
@@ -1393,17 +1404,16 @@ theorem requirementsChannelsLawful_of_shallowChannels_subset {F : Type} [FiniteF
   rw [Operations.shallowChannels_eq_interactions_map]
   exact List.mem_map.mpr ⟨i, hi, rfl⟩
 
-/-- The chip touches seven raw channels. `pullUpTo` puts the range checks and the three borrowed
-`ALU` messages on the *counted* channels `IsHalfC`, `ZeroC` and `AluC`, while `Channel.pushIf`
-(the two `DIVREM` pushes) and `Channel.pullIf` (the `ZERO` pulls inlined from `neg`, and the
-`MSB16` pulls from `sign`) stay on the plain `toRaw` channels. A counted channel is *not* the
-`toRaw` one — their pull requirement is `mult ∈ {0, 1}` against `mult ∈ {0, 1, …, N}` — so both
-spellings of `ALU` and of `ZERO` have to be declared. -/
+/-- The chip touches five raw channels and declares all five. Every bus but `ARE_BYTES` is on
+its *counted* channel, the one spelling `Buses/Canonical.lean` fixes for it: `pullUpTo` puts the
+range checks, the `ZERO` checks (the `neg` ones included), the `MSB16` pulls from `sign` and the
+three borrowed `ALU` messages on `IsHalfC`, `ZeroC`, `Msb16C` and `AluC`, and `emitUpTo` puts the
+two `DIVREM` pushes on `AluC` too. `ARE_BYTES` stays on `toRaw`, pulled once with
+multiplicity `1`. -/
 theorem requirementsChannelsLawful : ∀ (input : Var Row (F p)) (offset : ℕ),
     ((main input).operations offset).RequirementsChannelsLawful
       elaborated.channelsWithGuarantees
-      [AluC, Alu.channel.toRaw, IsHalfC, ZeroC, Bitwise.Zero.toRaw,
-        Bitwise.Msb16.toRaw, Bitwise.AreBytes.toRaw] := by
+      [AluC, IsHalfC, ZeroC, Msb16C, Bitwise.AreBytes.toRaw] := by
   intro input offset
   apply requirementsChannelsLawful_of_shallowChannels_subset
   · -- the chip has no subcircuits
@@ -1420,8 +1430,7 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
   elaborated
   Spec r _ _ := RowSpec r
   channelsWithRequirements :=
-    [AluC, Alu.channel.toRaw, IsHalfC, ZeroC, Bitwise.Zero.toRaw,
-      Bitwise.Msb16.toRaw, Bitwise.AreBytes.toRaw]
+    [AluC, IsHalfC, ZeroC, Msb16C, Bitwise.AreBytes.toRaw]
 
   requirementsChannelsLawful := requirementsChannelsLawful
   soundness := soundness

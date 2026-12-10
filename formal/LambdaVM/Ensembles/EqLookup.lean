@@ -14,7 +14,7 @@ from it, so Clean's ordered-channel soundness applies: in any witness whose cons
 and whose channels balance, every EQ row with `μ = 1` and range-checked operands computes the
 equality bit.
 
-BITWISE is idealized by `pushStatic`: one provider row whose columns are the multiplicities of
+BITWISE is idealized by `countedPushStatic`: one provider row whose columns are the multiplicities of
 every table entry. Nothing pulls from ALU yet (the CPU is not modelled), so balance on the ALU
 channel forces `μ = 0` on every EQ row and `eq_rows_correct` is trivially true. That the chain
 composes is shown by `eqLookup` type-checking as a `SoundEnsemble`, not by the theorem; the
@@ -40,6 +40,61 @@ def pushStatic {Message : TypeMap} [ProvableType Message] (slc : StaticLookupCha
     intro i _
     exact (slc.guarantees_iff _).mpr (List.getElem_mem _)
   completeness := by circuit_proof_start
+
+/-- The same provider on `slc.toChannel.counted muMax`. A chip that pulls a bus with a
+multiplicity needs the counted channel, and `unique_channel_names` forbids the provider from
+serving the other spelling of the same bus, so the provider has to follow. The proof does not
+change at all: a push owes `mult ≠ 0 → Guarantees` on the counted channel exactly as on `toRaw`,
+and only a pull is treated differently. -/
+def countedPushStatic {Message : TypeMap} [ProvableType Message]
+    (slc : StaticLookupChannel (F p) Message) [NeZero slc.table.length] :
+    GeneralFormalCircuit (F p) (fields slc.table.length) unit where
+  name := slc.name
+  main mults := do
+    let _ ← Circuit.mapFinRange slc.table.length fun i =>
+      slc.toChannel.emitUpTo muMax mults[i] (const slc.table[i])
+  channelsWithRequirements := [slc.toChannel.counted muMax]
+  Spec _ _ _ := True
+  soundness := by
+    circuit_proof_start
+    intro i _
+    exact (slc.guarantees_iff _).mpr (List.getElem_mem _)
+  completeness := by circuit_proof_start
+
+@[circuit_norm]
+lemma countedPushStatic_channelsWithGuarantees {Message : TypeMap} [ProvableType Message]
+    (slc : StaticLookupChannel (F p) Message) [NeZero slc.table.length] :
+    (countedPushStatic slc).channelsWithGuarantees = [] := by
+  simp [circuit_norm, countedPushStatic]
+
+@[circuit_norm]
+lemma countedPushStatic_channelsWithRequirements {Message : TypeMap} [ProvableType Message]
+    (slc : StaticLookupChannel (F p) Message) [NeZero slc.table.length] :
+    (countedPushStatic slc).channelsWithRequirements = [slc.toChannel.counted muMax] := rfl
+
+/-- The counted provider as a component. -/
+def countedPushStaticComponent {Message : TypeMap} [ProvableType Message]
+    (slc : StaticLookupChannel (F p) Message) [NeZero slc.table.length] : Component (F p) where
+  circuit := countedPushStatic slc
+  generation := .demand {
+    channel := slc.toChannel
+    trigger := .pull
+    input _ := pure (fromElements (Vector.replicate slc.table.length .multiplicity)) }
+
+@[circuit_norm] lemma countedPushStaticComponent_channelsWithGuarantees {Message : TypeMap}
+    [ProvableType Message] (slc : StaticLookupChannel (F p) Message) [NeZero slc.table.length] :
+    (countedPushStaticComponent slc).circuit.channelsWithGuarantees = [] :=
+  countedPushStatic_channelsWithGuarantees slc
+@[circuit_norm] lemma countedPushStaticComponent_channelsWithRequirements {Message : TypeMap}
+    [ProvableType Message] (slc : StaticLookupChannel (F p) Message) [NeZero slc.table.length] :
+    (countedPushStaticComponent slc).circuit.channelsWithRequirements =
+      [slc.toChannel.counted muMax] := rfl
+@[circuit_norm] lemma countedPushStaticComponent_circuit {Message : TypeMap}
+    [ProvableType Message] (slc : StaticLookupChannel (F p) Message) [NeZero slc.table.length] :
+    (countedPushStaticComponent slc).circuit = countedPushStatic slc := rfl
+@[circuit_norm] lemma countedPushStatic_name {Message : TypeMap} [ProvableType Message]
+    (slc : StaticLookupChannel (F p) Message) [NeZero slc.table.length] :
+    (countedPushStatic slc).name = slc.name := rfl
 
 /-- The provider has no pulls, and requires only its own channel. -/
 @[circuit_norm]
@@ -93,48 +148,69 @@ def eqComponent : Component (F p) where
 @[circuit_norm] lemma zeroTable_name : Bitwise.zeroTable.name = "ZERO" := rfl
 @[circuit_norm] lemma alu_name : Alu.channel.name = "ALU" := rfl
 @[circuit_norm] lemma eqComponent_channelsWithGuarantees :
-    eqComponent.circuit.channelsWithGuarantees = [Bitwise.IsHalf.toRaw, Bitwise.IsHalf.toRaw,
-      Bitwise.IsHalf.toRaw, Bitwise.IsHalf.toRaw, Bitwise.Zero.toRaw] := rfl
+    eqComponent.circuit.channelsWithGuarantees =
+      [Bitwise.IsHalf.counted muMax, Bitwise.IsHalf.counted muMax, Bitwise.IsHalf.counted muMax,
+        Bitwise.IsHalf.counted muMax, Bitwise.Zero.counted muMax] := rfl
 @[circuit_norm] lemma eqComponent_channelsWithRequirements :
-    eqComponent.circuit.channelsWithRequirements = [Alu.channel.toRaw] := rfl
+    eqComponent.circuit.channelsWithRequirements = [Alu.channelC] := rfl
 
 instance : NeZero Bitwise.isHalfTable.table.length :=
   ⟨by simp [Bitwise.isHalfTable, Bitwise.rows, Bitwise.numRows]⟩
 instance : NeZero Bitwise.zeroTable.table.length :=
   ⟨by simp [Bitwise.zeroTable, Bitwise.rows, Bitwise.numRows]⟩
 
-def eqLookup (balance : Balance (F p)) : SoundEnsemble (F p) unit balance :=
-  SoundEnsemble.empty (F p) unit balance
-  |>.addChannel Bitwise.IsHalf.toRaw
-  |>.addTable (pushStaticComponent Bitwise.isHalfTable)
-      (by rw [pushStaticComponent_channelsWithGuarantees]; exact List.nil_subset _)
-      (by rw [pushStaticComponent_channelsWithRequirements]; simp [circuit_norm])
-  |>.markFinished Bitwise.IsHalf.toRaw
-  |>.addChannel Bitwise.Zero.toRaw
-  |>.addTable (pushStaticComponent Bitwise.zeroTable)
-      (by rw [pushStaticComponent_channelsWithGuarantees]; exact List.nil_subset _)
-      (by rw [pushStaticComponent_channelsWithRequirements]; simp [circuit_norm])
-  |>.markFinished Bitwise.Zero.toRaw
-  |>.addChannel Alu.channel.toRaw
+/-- The ensemble is stated for `Balance.logUpUpTo muMax` rather than for any balance, because
+the ALU bus is the counted channel: finishing it asks for `ConsistentUpTo balance.pullBound`,
+and a counted channel is consistent only up to its own `N`. Every ensemble that finishes this
+bus inherits that, which is the price of the model agreeing on one ALU channel. It costs
+nothing here, since `logUpUpTo` is the balance counted pulls were introduced for and the one
+`LtStaged` already uses. -/
+def eqLookup : SoundEnsemble (F p) unit (Balance.logUpUpTo muMax) :=
+  SoundEnsemble.empty (F p) unit (Balance.logUpUpTo muMax)
+  |>.addChannel (Bitwise.IsHalf.counted muMax)
+  |>.addTable (countedPushStaticComponent Bitwise.isHalfTable)
+      (by rw [countedPushStaticComponent_channelsWithGuarantees]; exact List.nil_subset _)
+      (by rw [countedPushStaticComponent_channelsWithRequirements]; simp [circuit_norm])
+  |>.markFinished (Bitwise.IsHalf.counted muMax)
+  |>.addChannel (Bitwise.Zero.counted muMax)
+  |>.addTable (countedPushStaticComponent Bitwise.zeroTable)
+      (by rw [countedPushStaticComponent_channelsWithGuarantees]; exact List.nil_subset _)
+      (by
+        rw [countedPushStaticComponent_channelsWithRequirements]
+        simp [circuit_norm]
+        -- both buses are counted now, so the names are what tells them apart
+        intro h
+        have := congrArg RawChannel.name h
+        simp [Channel.counted] at this)
+  |>.markFinished (Bitwise.Zero.counted muMax)
+  |>.addChannel Alu.channelC
   |>.addTable eqComponent
       (by rw [eqComponent_channelsWithGuarantees]; simp [circuit_norm])
-      (by rw [eqComponent_channelsWithRequirements]; simp [circuit_norm])
-  |>.markFinished Alu.channel.toRaw
+      (by
+        -- every bus here is counted now, so all three sides are `Channel.counted` and the
+        -- mismatch is read off the names alone
+        rw [eqComponent_channelsWithRequirements]
+        simp only [circuit_norm, Alu.channelC]
+        all_goals (and_intros <;>
+          (intro h
+           have := congrArg RawChannel.name h
+           simp [Channel.counted, alu_name] at this)))
+  |>.markFinished Alu.channelC
 
 /-- Lookup soundness, concretely: if the constraints of every table hold, every channel has few
 enough interactions for the balance check, and every channel balances, then every EQ row with
 `μ = 1` and range-checked operands carries the equality bit. Without an ALU consumer in the
 ensemble no such row exists (see the module header), so the statement is trivially true for now. -/
-theorem eq_rows_correct {balance : Balance (F p)}
-    (witness : EnsembleWitness (eqLookup balance).ensemble)
-    (hc : witness.Constraints) (hfit : witness.InteractionsFit balance)
-    (hb : witness.Balanced balance) :
+theorem eq_rows_correct
+    (witness : EnsembleWitness (eqLookup).ensemble)
+    (hc : witness.Constraints) (hfit : witness.InteractionsFit (Balance.logUpUpTo muMax))
+    (hb : witness.Balanced (Balance.logUpUpTo muMax)) :
     ∀ table ∈ witness.tables, table.component = eqComponent →
       ∀ row ∈ table.table, EQ.RowSpec (valueFromOffset EQ.Row 0 (table.environment row)) := by
-  have hsound : (eqLookup balance).ensemble.TableSoundness balance :=
+  have hsound : (eqLookup).ensemble.TableSoundness (Balance.logUpUpTo muMax) :=
     Ensemble.tableSoundness_of_soundChannels
-      ⟨(eqLookup balance).finished, (eqLookup balance).finished_subset,
-        (eqLookup balance).soundChannels⟩
+      ⟨(eqLookup).finished, (eqLookup).finished_subset,
+        (eqLookup).soundChannels⟩
   -- no component assumes anything
   have hassume : witness.Assumptions := by
     intro table htable row _

@@ -64,7 +64,8 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
 - `LambdaVM/Ensembles/` — tables wired together through their channels.
   `EqLookup.lean` is the first one: `pushStatic` is the provider side of any
   static lookup channel (its row is the vector of multiplicities, the role of
-  the `μ` columns of BITWISE), and `eqLookup` chains the IS_HALF provider, the
+  the `μ` columns of BITWISE), `countedPushStatic` the same on the counted
+  channel, which is the one `eqLookup` uses, and `eqLookup` chains the IS_HALF provider, the
   ZERO provider and the EQ chip in dependency order. `eq_rows_correct` states
   that, for any witness whose constraints hold and whose channels balance,
   every EQ row with `μ = 1` and range-checked operands carries the equality
@@ -243,37 +244,6 @@ After PR #1016 a deduplicated row pulls its range checks with multiplicity `μ`,
 `μ` a byte. Clean's typed channel grants the guarantee to a pull of multiplicity
 `1` only, and requires every pull to carry `0` or `1`; any other nonzero
 multiplicity is a requirement the row cannot meet.
-`LambdaVM/Channels/Counted.lean` is this model's own generalisation. It is **not**
-the channel LT pulls on — that one is the fork's `Channel.counted`, whose
-semantics differ; see the comparison at the end of this section.
-
-- `countedCharged N channel` grants the guarantee to a pull of `1, …, N` and
-  charges every other nonzero interaction, mirroring `Channel.toRaw`.
-  `Counted.pullIf`/`Counted.emit` are its circuit operations, with
-  `ExplicitCircuits` instances so elaboration works. The name keeps it apart from
-  the fork's `Channel.counted`, which this model also pulls on and which treats an
-  out-of-range pull differently; the table at the end of this section is the
-  comparison. Clean has its own `Channel.pullIf`, named below, and they are not
-  the same function.
-- `exists_push_of_pull` and `consistent` are Clean's lemmas for this channel.
-  Their balance premise is `N · length < char F`. Clean's `BalancedInteractions`
-  carries no length bound of its own: the bound is the `fits` of the `Balance`
-  the ensemble is checked against, and reaches soundness as the
-  `InteractionsFit` premise of `TableSoundness`. For `Balance.logUp`, `fits` is
-  `count < char F`.
-- `not_consistent` shows that Clean's `BalancedInteractions` is too weak a
-  premise for a counted channel (the field-sum premise of `consistent` cannot be
-  replaced by it): for `2 ≤ N ≤ 255`
-  over Goldilocks, one pull of `N` and one pull of `1` on a message outside the
-  table satisfy `BalancedInteractions` — Clean counts the pull of `N` as a push
-  of the message, so the pull of `1` is matched — while the counted channel
-  reads both as pulls and the guarantee of the second is false. So
-  `RawChannel.Consistent` is false and the channel cannot be finished in a
-  `SoundEnsemble`. With `N = 1` the channel is `Normal`, as in Clean.
-- `Demo.circuit` is the shape of a dedup row: `ARE_BYTES[μ, 0]` then a counted
-  `IS_HALF` pull with multiplicity `μ`. The counted channel sits in
-  `channelsWithRequirements`: an out-of-range `μ` is only ruled out by the byte
-  guarantee, which lawfulness does not see but soundness does.
 
 Counted pulls in the LT model need two things Clean main lacks:
 
@@ -320,21 +290,39 @@ since the chip receives on its pulls and owes on its pushes, so ordering the
 `Ensemble.tableSoundness_of_stagedRequirementsOn` finishes one bus in two classes of
 messages, which is how a puller and a pusher of one bus are ordered.
 
-That ensemble is not written yet, and it needs the two names for the `ALU` bus
-resolved first. The six chips that push, DVRM's own two `DIVREM` pushes included,
-use `Alu.channel.toRaw`, which requires every pull to carry `0` or `1`; DVRM's
-multiplicity reaches 510, so it has to pull on `Alu.channel.counted muMax`. Those
-are two different `RawChannel`s under one name, which `unique_channel_names`
-rejects, so no ensemble can hold DVRM at all, not even on its own: its
-`channelsWithRequirements` lists both, and `ZERO` likewise (counted for its own
-pulls, plain for the ones inlined from `neg`). Moving the pushers to the counted
-channel leaves `export/` byte-identical — the channel is a choice in the Lean
-model, invisible in the AIR — but it does change proofs.
+That ensemble is not written yet, but the two obstacles to it are gone. Both were
+the same bug on a different bus: a chip pulling with a multiplicity above `1` has
+to use the counted channel, a chip pulling under a bit could use either, and the
+two spellings are different `RawChannel`s carrying one name.
 
-The toy MIN table and the `CountedSameBus` ensemble that stood in for DVRM are gone:
-the real DVRM is here, so the stand-ins have nothing left to stand in for.
-The provider and consumer stand-ins of `LtStaged.lean` conclude `True`, which is what the
-next paragraphs are about.
+On `ALU` the bus used to be two `RawChannel`s under one name: the five chips
+that push used
+`Alu.channel.toRaw`, which admits only `0` or `1` on a pull, while DVRM's
+multiplicity reaches 510 and had to pull on `Alu.channel.counted muMax`.
+`unique_channel_names` rejects that pair, so no ensemble could hold DVRM and
+another ALU chip at once. `Alu.channelC` is now the single channel for the whole
+model, pushers and pullers alike, the same way `muMax` is a single constant.
+
+The move is free in the AIR and cheap in the proofs. `emitUpTo` and `pushIf`
+build the same interaction but for the channel they name, so `export/` is
+byte-identical and the differential tests do not notice. A push requires
+`mult ≠ 0 → Guarantees` on either channel, so no chip owes anything new. What
+changed is six lawfulness proofs, which need `Alu.channelC` unfolded before a
+name mismatch can be read off it, and the balance: finishing a counted channel
+asks for `ConsistentUpTo balance.pullBound`, so `EqLookup` is now stated for
+`Balance.logUpUpTo muMax` rather than for an arbitrary balance. That is the one
+real cost, and every ensemble that finishes this bus inherits it; `LtStaged`
+already used that balance.
+
+`ZERO` was split the same way and is settled the same way. DVRM pulls it six
+times: twice directly, with a multiplicity that reaches `muMax`, and four more
+through its two `NEG` templates, which pulled `Zero.toRaw` under a sign bit.
+Those four now pull `Zero.counted muMax` too. A bit satisfies what the counted
+channel asks, `mult = 0 ∨ CountUpTo muMax mult`, and `Mu.lean` carries the five
+lemmas that translate between the two shapes, next to `muMax` because any chip
+moving a conditional pull onto a counted channel needs them. `export/` is
+byte-identical again. The cost was five proof sites in `Dvrm.lean`, all of the
+same kind: `NEG`'s guarantee is now read off a count rather than off `sign = 1`.
 
 That is not an end-to-end LT theorem. `TableSoundness` is one premise of a
 sound ensemble, not the conclusion: it reads `witness.Assumptions →
@@ -348,57 +336,59 @@ discharge. In `LtStaged` that premise is not free, because the `ARE_BYTES`,
 into the ensemble. Each provider assumes its own answers are correct; nothing
 in the file derives that from a row of BITWISE.
 
-The LT ensemble also carries a consumer of the ALU bus (`consumer` in
-`LtStaged.lean`), and that stand-in is not a concession. A
-pull gains the channel's guarantee instead of owing it, so a consumer assumes
-nothing on the soundness side; what the honest prover must know — that it pulls
-a message the bus really answers — is a `ProverAssumptions`, which only
-completeness may use. Without a consumer the bus would carry pushes and no
-pulls at all, a balanced witness would have to send every `μ` on it to zero, and
-every row spec guarded by `μ ≠ 0` would hold vacuously, starting with `LT.RowSpec` in
-`LtStaged.tableSoundness`.
+The LT ensemble also carries a consumer of the ALU bus, `countedConsumerComponent
+Alu.channel`, which pulls once on `Alu.channelC`, the same counted channel LT pushes on.
+Without it the bus would carry only LT's pushes, a balanced witness would send every `μ` on
+it to zero, and `LT.RowSpec` — guarded by `μ ≠ 0` — would hold vacuously. The consumer's
+only requirement on ALU is a count of one, which holds without relying on any guarantee, so
+it is met whatever the finishing order and `tableSoundness_of_stagedRequirements` still
+applies.
 
-`EqLookup`, already in the model (PR #1027), is the contrast. Its `pushStatic` emits the
-entries of a real `StaticLookupChannel` and proves the guarantee from
-membership in the table, so `eq_rows_correct` discharges `witness.Assumptions`
-outright — "no component assumes anything" — and states a conclusion about
-rows: every EQ row with `μ = 1` and range-checked operands carries the
-equality bit. There is no `lt_rows_correct`. Writing one needs `pushStatic`,
-or a counted analogue of it, behind LT's three range checks, and this branch
-has neither. What `LtStaged` does establish is that the staged finishing order
+`EqLookup`, already in the model (PR #1027), is the contrast on the providers. Its
+`countedPushStatic` emits the entries of a real `StaticLookupChannel` and proves the guarantee
+from membership in the table, so `eq_rows_correct` discharges `witness.Assumptions`
+outright — "no component assumes anything". It has no ALU consumer, though, so its
+conclusion about EQ rows is vacuous for now (see `Ensembles/` above). There is no
+`lt_rows_correct`. Writing one needs LT's three range checks served by the static-table
+providers (`pushStatic` for `ARE_BYTES`, `countedPushStatic` for `IS_HALF` and `MSB16`)
+rather than by stand-ins, together with an ALU consumer, and `LtStaged` has only the
+consumer. What `LtStaged` does establish is that the staged finishing order
 admits counted pulls, which is what it was written for.
 
-`Channels/Counted.lean` above predates the fork, and its `countedCharged` is a
-different channel from the fork's, not a copy. They part on what a pull of an
-out-of-range multiplicity costs:
+A prototype of the counted channel lived in `LambdaVM/Channels/Counted.lean`
+until the fork carried the real one. Its `not_consistent` is why the fork's
+balance bounds `N * count` rather than `count`, and that argument is now
+`Channel.counted_not_consistent` in the fork. The prototype is gone. It built
+its own `RawChannel` under the same bus names as Clean's and with a weaker pull
+requirement, so it was a second spelling of every counted bus sitting in the
+build with no user: the standing invitation to the split this model has already
+paid for on three buses.
 
-| | out-of-range pull |
-|---|---|
-| this file (`countedCharged`) | `mult ≠ 0 → ¬ IsPull N mult → Guarantees` — charged like a push: the row must justify the message |
-| the fork (`Channel.counted`) | `mult = 0 ∨ CountUpTo N mult` — forbidden: a range obligation the row must discharge |
+## One channel per bus
 
-LT is on the fork's. This file's channel has one consumer,
-`Demo.circuit`, and keeping it is deliberate: its `not_consistent` is the reason
-the fork's balance carries the `N * count` bound, and its `consistentUpTo` shows
-the channel is consistent under the fork's `BalancedUpTo N`. Nothing else uses it.
+`Channel.toRaw` and `Channel.counted N` build different `RawChannel`s under the same bus
+name, and `Ensemble.unique_channel_names` asks the names to be distinct. So a bus the model
+spells two ways is two channels called one thing, and no ensemble can hold the chips that
+disagree about it. That is not a soundness hole; it is a wall that appears only when somebody
+writes the ensemble that crosses them. This model hit it on ALU, on ZERO, on MSB16, on
+IS_HALF and on BYTE_ALU, each one a separate surprise.
 
-Moving LT onto the counted channel has one structural cost: **LT cannot share an
-ensemble with EQ or SHIFT.** `Channel.counted` keeps the base channel's name
-(`name := channel.name`), so `Bitwise.IsHalf.counted muMax`, which `Tables/Lt.lean`
-pulls, and `Bitwise.IsHalf.toRaw`, which `Tables/Eq.lean` and `Tables/Shift.lean`
-pull through Clean's `Channel.pullIf`, are two different `RawChannel`s both
-called `IS_HALF`, and `Ensemble.unique_channel_names` rejects a `tables` list
-holding both. `MSB16` is
-the same, and there MUL and DVRM join EQ and SHIFT on the plain channel, because
-`Templates/Sign.lean` pulls it through `Channel.pullIf`: LT cannot share an
-ensemble with MUL or DVRM either. A combined ensemble would have to put the plain
-pullers on the *same* counted channel LT uses, at `N = muMax`. Dropping them onto
-`Channel.counted 1` would not do: it keeps the base name too, so it collides with
-`Channel.counted muMax` for exactly the reason above, and the pinned fork has no lemma collapsing it
-to the plain channel either. EQ and SHIFT reach the channel through Clean's
-`Channel.pullIf`, so moving them is a proof obligation about their rows, not a
-rename. No ensemble
-here needs it yet: `LtStaged` holds LT only.
+`Buses/Canonical.lean` says it up front. `modelChannels` lists the one spelling each bus
+uses; `lt_canonical` through `dvrm_canonical` check the six chips against it. A chip that
+moves a pull between `pullIf` and `pullUpTo` on its own now fails `lake build` at that chip,
+not at the next ensemble. Adding a bus means adding a line, so a new bus arrives with its
+spelling decided rather than defaulted.
+
+The check is stated through `busOf`, which looks a name up in `modelChannels`, so each step
+closes by evaluating a `String` and then by `rfl` on two syntactically equal channels, so no
+`Guarantees` closure is ever unfolded. Comparing channels structurally would mean unfolding the
+closures of a chip with 35 interactions.
+
+It leaves `model_channels_agree` behind, which is the `tables_channels` premise of an
+ensemble over all six chips, and `modelChannels_unique_names` is its `unique_channel_names`.
+
+`ARE_BYTES` and `HWSL` are the two buses on `toRaw`: the first is pulled with multiplicity
+`1` everywhere, in the model and in the prover, and the second has a single puller.
 
 ## What is intentionally not proven
 
@@ -407,7 +397,7 @@ Scope limits, not bugs. Each is also noted where it applies.
 - **The lookups a row makes are assumed, not proven.** Every chip theorem is
   about one row, given that each range check or lookup the row pulls is
   answered correctly. Nothing discharges that for the whole system:
-  `eq_rows_correct` is trivially true because no ALU consumer is modelled, the
+  `eq_rows_correct` is trivially true because `EqLookup` has no ALU consumer, the
   ensembles this branch adds prove `Ensemble.TableSoundness` from providers
   that assume their own answers, and SHIFT has no ensemble. A negative
   multiplicity in an unmodelled table that shares `IS_HALF` (the bug PR #1016
@@ -422,7 +412,9 @@ Scope limits, not bugs. Each is also noted where it applies.
 - **The meaning side is checked only in part.** The ALU guarantee has one
   consumer, `../formal-riscv/`: it proves that the LT, EQ and SHIFT clauses give
   the Sail results of 22 RV64 shift, set-less-than and branch-condition
-  instructions, assuming the operands the CPU sends. The CPU is not modelled.
+  instructions, assuming the operands the CPU sends. The CPU is not modelled,
+  and the stand-in consumer inside `LtStaged` concludes `True`, so it keeps the
+  ensemble theorem from being vacuous without saying anything about meaning.
   "Proved against the spec" means `spec/main@2eaf1f080`, not the `spec/` copy
   in this repository.
 
