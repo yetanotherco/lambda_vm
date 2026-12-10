@@ -308,13 +308,23 @@ pub fn verify_pair(
     // The EDGE tables: their groups, and those groups' roots, the same in
     // both proofs (one commitment, absorbed in both transcripts).
     let mut edge_roots = Vec::new();
+    let mut cpu_rows = Vec::new();
     for (proof, header) in proofs.iter().zip(headers) {
         set(Some(header.clone()));
         let frame = crate::block_whir::block_frame(proof.statement(), elf_bytes, opts, format);
         set(None);
         let frame = frame.map_err(|_| PairRefusal::Header("a range's statement"))?;
+        set(Some(header.clone()));
+        let heights = crate::block_whir::block_cpu_heights(
+            proof.statement().table_counts,
+            proof.statement().table_num_vars,
+        );
+        set(None);
+        let heights = heights.map_err(|_| PairRefusal::Header("a range's CPU heights"))?;
+        cpu_rows.push(heights.iter().map(|&h| h as u64).sum::<u64>());
         edge_roots.push(edge_group_roots(proof, &frame, header.edge_pages.len())?);
     }
+    check_cpu_rows(cpu_rows[0], cpu_rows[1])?;
     if edge_roots[0] != edge_roots[1] && !skip_edge_check() {
         return Err(PairRefusal::Header(
             "the two ranges' EDGE commitments differ",
@@ -347,6 +357,22 @@ pub(crate) fn check_output_total(len0: usize, len1: usize) -> Result<(), PairRef
     if total.is_none_or(|t| t > executor::vm::memory::MAX_PUBLIC_OUTPUT_TOTAL_SIZE) {
         return Err(PairRefusal::Header(
             "the two ranges' output passes the executor's cap",
+        ));
+    }
+    Ok(())
+}
+
+/// The clock's bound is the whole run's: both ranges' CPU rows (padding
+/// included) together at most a monolithic proof's
+/// ([`crate::tables::cpu::MAX_CPU_ROWS`]), so a pair claims no run a single
+/// block could not.
+pub(crate) fn check_cpu_rows(rows0: u64, rows1: u64) -> Result<(), PairRefusal> {
+    if rows0
+        .checked_add(rows1)
+        .is_none_or(|t| t > crate::tables::cpu::MAX_CPU_ROWS)
+    {
+        return Err(PairRefusal::Header(
+            "the two ranges' CPU rows pass the block's clock bound",
         ));
     }
     Ok(())
@@ -443,5 +469,20 @@ mod join_tests {
         assert_eq!(check_output_total(cap - 1, 1), Ok(()));
         assert_eq!(check_output_total(0, cap), Ok(()));
         assert!(check_output_total(usize::MAX, usize::MAX).is_err());
+    }
+
+    /// ★ The CPU-row bound is the whole run's: two ranges each within
+    /// `2^30 − 1` rows but over it together are refused.
+    #[test]
+    fn closedr_join_cpu_rows_bound_the_pair() {
+        let max = crate::tables::cpu::MAX_CPU_ROWS;
+        let refused = Err(PairRefusal::Header(
+            "the two ranges' CPU rows pass the block's clock bound",
+        ));
+        assert_eq!(check_cpu_rows(1 << 29, 1 << 29), refused);
+        assert_eq!(check_cpu_rows(max, 1), refused);
+        assert_eq!(check_cpu_rows(u64::MAX, 1), refused);
+        assert_eq!(check_cpu_rows(max - (1 << 21), 1 << 21), Ok(()));
+        assert_eq!(check_cpu_rows(29_360_128, 33_554_432), Ok(()));
     }
 }
