@@ -646,9 +646,10 @@ impl WhirBlockPlan {
             // A range map's labels replace these ([`Self::with_cluster_leaf_map`]).
             LabelRegime::RangeMap => None,
         };
-        // Route 2: under a governed format each F group's ladders run in the bounded counted-step
-        // form at the normal profile's capacity (`route2_counts::F_STEP_CAP`); the statement's F
-        // bins must fit it (no overflow profile). A verifier constant of the admitted statement.
+        // Route 2: under a governed format each F, W and P group's ladders run in the bounded
+        // counted-step form at the normal profile's class capacity (`route2_counts::class_step_cap`);
+        // the statement's bins must fit it (no overflow profile). A verifier constant of the
+        // admitted statement.
         let ladder_caps = match regime {
             LabelRegime::Block
                 if crate::block_whir::ROUTE2_SLOT_GROUPS

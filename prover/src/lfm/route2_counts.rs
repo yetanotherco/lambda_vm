@@ -236,27 +236,53 @@ pub(crate) fn counted_bins(
 /// it is outside the normal profile; the overflow profile is not built.
 pub(crate) const F_STEP_CAP: usize = 14;
 
-/// Each group's ladder step capacity under the bounded form: [`F_STEP_CAP`] for an F group, `None`
-/// for every other (straight ladders). Refuses a statement with an F bin over the capacity.
+/// The normal profile's step capacity of a W (walk) bin: the most ladder steps any W bin of the
+/// three named run-5 statements runs (13: trees of height 25). A key constant from the census
+/// (`route2_counted_bins_are_the_host_planners`); no W certificate yet, so a taller W bin is outside
+/// the normal profile.
+pub(crate) const W_STEP_CAP: usize = 13;
+
+/// The normal profile's step capacity of the P (page) bin: the most ladder steps the page group's
+/// bin runs on the three named run-5 statements (12: trees of height 24; its tree COUNT varies,
+/// 48 / 53 / 54, which the counted-step form does not bound). A census key constant.
+pub(crate) const P_STEP_CAP: usize = 12;
+
+/// The bounded form's step capacity of a class's bins: F, W and P (the variable positions whose step
+/// counts the statement moves); `None` for K, C and E, whose tables sit at fixed heights (their step
+/// counts are the class's; a partial K group differs from a full one in its tree count only).
+pub(crate) const fn class_step_cap(class: char) -> Option<usize> {
+    match class {
+        'F' => Some(F_STEP_CAP),
+        'W' => Some(W_STEP_CAP),
+        'P' => Some(P_STEP_CAP),
+        _ => None,
+    }
+}
+
+/// Each group's ladder step capacity under the bounded form: its class's ([`class_step_cap`]),
+/// `None` for the straight classes. Refuses a statement with a bin over its class's capacity.
 pub(crate) fn ladder_caps(
     frame: &crate::block_whir::BlockFrame,
     format: &crate::block_whir::BlockFormat,
 ) -> Result<Vec<Option<usize>>, String> {
     let bins = counted_bins(frame, format)?;
-    if let Some(over) = bins
-        .iter()
-        .find(|b| b.class == 'F' && b.steps.len() > F_STEP_CAP)
-    {
+    if let Some((over, cap)) = bins.iter().find_map(|b| {
+        class_step_cap(b.class)
+            .filter(|&cap| b.steps.len() > cap)
+            .map(|cap| (b, cap))
+    }) {
         return Err(format!(
-            "route 2: group {} bin {} runs {} ladder steps, over the normal profile's F capacity {F_STEP_CAP} (no overflow profile)",
+            "route 2: group {} bin {} ({}) runs {} ladder steps, over the normal profile's {} capacity {cap} (no overflow profile)",
             over.group,
             over.bin,
-            over.steps.len()
+            over.class,
+            over.steps.len(),
+            over.class
         ));
     }
     Ok(crate::block_whir::slot_plan::frame_classes(frame)
         .into_iter()
-        .map(|c| (c == Some('F')).then_some(F_STEP_CAP))
+        .map(|c| c.and_then(class_step_cap))
         .collect())
 }
 
@@ -340,6 +366,7 @@ mod tests {
         .into_iter()
         .collect();
         let mut cap_seen = 0usize;
+        let mut class_seen = std::collections::BTreeMap::<char, usize>::new();
         for path in std::env::var("CENSUS_FILES")
             .expect("CENSUS_FILES")
             .split(':')
@@ -395,6 +422,34 @@ mod tests {
                 first.input_vars,
                 first.steps.len()
             );
+            for class in crate::block_whir::slot_plan::CLASS_ORDER {
+                let of: Vec<&CountedBin> = bins.iter().filter(|b| b.class == class).collect();
+                if let Some(most) = of.iter().map(|b| b.steps.len()).max() {
+                    let seen = class_seen.entry(class).or_default();
+                    *seen = (*seen).max(most);
+                    if let Some(cap) = class_step_cap(class) {
+                        assert!(most <= cap, "{block}: {class} capacity {cap} < {most}");
+                    }
+                }
+                let groups: std::collections::BTreeSet<usize> =
+                    of.iter().map(|b| b.group).collect();
+                let steps: Vec<usize> = of.iter().map(|b| b.steps.len()).collect();
+                let trees: Vec<usize> = of.iter().map(|b| b.input_vars.len()).collect();
+                let heights: Vec<usize> = of
+                    .iter()
+                    .map(|b| b.input_vars.iter().copied().max().unwrap_or(0))
+                    .collect();
+                println!(
+                    "R2 CLASS {block} {class}: groups {} bins {} (local {}) steps max {:?} {:?} trees {:?} tallest {:?}",
+                    groups.len(),
+                    of.len(),
+                    of.iter().filter(|b| b.local).count(),
+                    steps.iter().max(),
+                    steps,
+                    trees,
+                    heights
+                );
+            }
             let f_bins = bins.iter().filter(|b| b.class == 'F').count();
             let f_steps: usize = bins
                 .iter()
@@ -428,5 +483,13 @@ mod tests {
             cap_seen, F_STEP_CAP,
             "the normal profile's F capacity is the statements' most"
         );
+        for class in ['F', 'W', 'P'] {
+            assert_eq!(
+                class_seen.get(&class).copied(),
+                class_step_cap(class),
+                "the normal profile's {class} capacity is the statements' most"
+            );
+        }
+        println!("R2 CLASS caps seen {class_seen:?}");
     }
 }
