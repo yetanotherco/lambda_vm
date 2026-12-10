@@ -310,6 +310,29 @@ mod tests {
         assert_eq!(ladder_counts(&[5], GkrLadder::Single), vec![0, 1, 2, 3, 4]);
     }
 
+    /// Parity (D-ROUTE2-PARITY): a bin of heights 23 and one of 24 run the same twelve steps (equal
+    /// count vectors), so the count cannot bind parity; their relation descriptors differ at the
+    /// closing step, and the comparison refuses either for the other.
+    #[test]
+    fn the_relation_descriptor_binds_parity_where_the_count_cannot() {
+        let (odd, even) = ([23usize, 20], [24usize, 20]);
+        assert_eq!(
+            ladder_counts(&odd, GkrLadder::Double),
+            ladder_counts(&even, GkrLadder::Double)
+        );
+        assert_eq!(ladder_counts(&odd, GkrLadder::Double).len(), 12);
+        let (d_odd, d_even) = (relation_vector(&odd, 13), relation_vector(&even, 13));
+        // Slot 11 (parent 22): 23 goes one layer, 24 two; 20 is done.
+        assert_eq!(&d_odd[22..24], &[1, 0]);
+        assert_eq!(&d_even[22..24], &[2, 0]);
+        let e = check_counts("relations", &d_even, &d_odd).unwrap_err();
+        assert!(
+            e.contains("count 22 is 2, the statement's schedule says 1"),
+            "{e}"
+        );
+        assert!(check_counts("relations", &d_odd, &d_even).is_err());
+    }
+
     /// ★ On the three run-5 statements (canonical): [`counted_bins`] is the host planner's own
     /// schedule — its bins and ladder rounds equal piece 8a's (48+39 / 98+78 / 106+43 bins,
     /// 11,640 / 23,388 / 20,090 rounds); the raw commit-order statement is refused (admission);
