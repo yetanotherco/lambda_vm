@@ -79,7 +79,7 @@ fn emit_fraction(b: &mut LfmBuilder, h: [Ext; 4]) -> (Ext, Ext) {
 /// one, `(N_a, Q_a)` a one-layer tree's half's fraction (3 rows) or a
 /// two-layer tree's `(N₀D₁ + N₁D₀, D₀D₁)` over its two halves (9 rows): the
 /// host's `step_relation`. Each tree adds two rows to fold, the first one.
-fn emit_relation(
+pub(crate) fn emit_relation(
     b: &mut LfmBuilder,
     weights: &[Ext],
     relations: &[(usize, Relation)],
@@ -135,7 +135,7 @@ fn descend_rows(relations: &[(usize, Relation)]) -> usize {
 }
 
 /// `lo + c·(hi − lo)`.
-fn emit_line(b: &mut LfmBuilder, lo: Ext, hi: Ext, c: Ext) -> Ext {
+pub(crate) fn emit_line(b: &mut LfmBuilder, lo: Ext, hi: Ext, c: Ext) -> Ext {
     let spread = b.esub(hi, lo);
     b.emul_add(c, spread, lo)
 }
@@ -145,7 +145,7 @@ fn emit_line(b: &mut LfmBuilder, lo: Ext, hi: Ext, c: Ext) -> Ext {
 /// `combine_chunk_claims`: `p̃ = Σ_{j<c} eq(s', j)·p̃_j` and
 /// `q̃ = Σ_{j<c} eq(s', j)·q̃_j + Σ_{c≤j<2^ℓ} eq(s', j)`. `c + 1 + ℓ + 2·(2^ℓ − 1)
 /// + c + 2^ℓ − c` rows (the eq table's seed is a constant).
-fn emit_combine_chunks(
+pub(crate) fn emit_combine_chunks(
     b: &mut LfmBuilder,
     chunks: &[(Vec<Ext>, Ext, Ext)],
     combine: &[Ext],

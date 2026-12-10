@@ -2666,7 +2666,7 @@ fn emit_counted_rounds(
     b: &mut LfmBuilder,
     t: WhirTranscript,
     claim: Ext,
-    slots: &[[Ext; E1_DEG]],
+    slots: &[impl AsRef<[Ext]>],
     active: &[Bit],
 ) -> (WhirTranscript, Ext, Vec<Ext>) {
     assert_eq!(slots.len(), active.len());
@@ -2677,6 +2677,7 @@ fn emit_counted_rounds(
     let zero = b.ext_const(&FEE::zero());
     let mut point = Vec::with_capacity(slots.len());
     for (evals, &a) in slots.iter().zip(active) {
+        let evals = evals.as_ref();
         let mut tj = WhirTranscript::from_squeezed_halves(halves.clone());
         for e in evals {
             tj.absorb_ext(b, *e);
@@ -2957,6 +2958,390 @@ fn route2_piece8e_counted_rounds() {
             straight.iter().sum::<i64>(),
             fmt(&over),
             over.iter().sum::<i64>()
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Route-2 piece 8e′, slice E2: a mixed ladder step and a chunk-combine, rounds counted.
+// ---------------------------------------------------------------------------
+
+/// Trees `[3, 4, 4]` under the double ladder: table 0 is tree 0, table 1 is trees 1 and 2 (two chunks,
+/// combined at one `s'`). Step 0 (parent 0, no round) descends every tree two layers; step 1 (parent
+/// 2, two rounds) is MIXED: tree 0 descends one layer (odd exit, 3 coordinates), trees 1 and 2 two
+/// (even exit, 4). Each step's rounds run through the counted routine at capacity [`E2_CAP`], their
+/// count `m = parent` published and its active bits derived.
+const E2_HEIGHTS: [usize; 3] = [3, 4, 4];
+const E2_CAP: usize = 3;
+const E2_BITS: usize = 2;
+
+type HostTrees = Vec<Vec<multilinear::gkr::FractionLayer<GoldilocksExtension>>>;
+
+fn e2_trees() -> HostTrees {
+    use multilinear::gkr::FractionLayer;
+    use multilinear::mle::Mle;
+    E2_HEIGHTS
+        .iter()
+        .enumerate()
+        .map(|(t, &k)| {
+            let n = 1usize << k;
+            let p: Vec<FEE> = (0..n)
+                .map(|i| ext_from(0xE200 + 97 * t as u64 + 3 * i as u64))
+                .collect();
+            let q: Vec<FEE> = (0..n)
+                .map(|i| ext_from(0xE2F0 + 89 * t as u64 + 5 * i as u64 + 1))
+                .collect();
+            let mut layers =
+                vec![FractionLayer::new(Mle::new(p).unwrap(), Mle::new(q).unwrap()).unwrap()];
+            while layers.last().unwrap().num_vars() > 0 {
+                let next = layers.last().unwrap().fold().unwrap();
+                layers.push(next);
+            }
+            layers.reverse();
+            layers
+        })
+        .collect()
+}
+
+fn e2_outputs(trees: &HostTrees) -> Vec<(FEE, FEE)> {
+    trees
+        .iter()
+        .map(|t| (t[0].p.evals()[0], t[0].q.evals()[0]))
+        .collect()
+}
+
+/// The host's prover transcript up to the ladder: the seed, then the trees' outputs.
+fn e2_prefix() -> HostTranscript {
+    HostTranscript::new(&[])
+}
+
+fn e2_absorb_outputs(host: &mut HostTranscript, outputs: &[(FEE, FEE)]) {
+    host.append_bytes(b"ladder");
+    for (p, q) in outputs {
+        host.append_field_element(p);
+        host.append_field_element(q);
+    }
+}
+
+/// What the host verifier leaves: tree 0's claim (odd exit), tree 1's (even exit), table 1's
+/// combined claim at `s' ‖ P`, and the next draw and state.
+struct E2Host {
+    odd: multilinear::gkr::GkrClaim<GoldilocksExtension>,
+    even: multilinear::gkr::GkrClaim<GoldilocksExtension>,
+    combined: multilinear::gkr::GkrClaim<GoldilocksExtension>,
+    r_next: FEE,
+    state: [u8; 32],
+}
+
+fn e2_host(
+    proof: &multilinear::gkr_lockstep::LockstepProof<GoldilocksExtension>,
+    outputs: &[(FEE, FEE)],
+) -> Result<E2Host, multilinear::Error> {
+    use multilinear::whir_chain::GkrLadder;
+    let mut host = e2_prefix();
+    e2_absorb_outputs(&mut host, outputs);
+    let inputs = multilinear::gkr_lockstep::verify(
+        proof,
+        outputs,
+        &E2_HEIGHTS,
+        GkrLadder::Double,
+        &mut host,
+    )?;
+    let s: FEE = host.sample_field_element();
+    let combined = stark::multilinear_table::batched::combine_chunk_claims(&inputs[1..3], &[s])
+        .expect("combine");
+    let r_next = host.sample_field_element();
+    Ok(E2Host {
+        odd: inputs[0].clone(),
+        even: inputs[1].clone(),
+        combined,
+        r_next,
+        state: host.state(),
+    })
+}
+
+/// The arena: `[m_0, m_1, outputs (3 × 2), per step: CAP rounds × degree evaluations (dead slots
+/// zero), halves × 4]`. `ms` are the counters the prover states.
+fn e2_arena(
+    proof: &multilinear::gkr_lockstep::LockstepProof<GoldilocksExtension>,
+    outputs: &[(FEE, FEE)],
+    ms: [u64; 2],
+) -> Vec<LfmWord> {
+    use multilinear::gkr_lockstep::ladder_steps;
+    use multilinear::whir_chain::GkrLadder;
+    let steps = ladder_steps(&E2_HEIGHTS, GkrLadder::Double);
+    let mut a: Vec<LfmWord> = ms
+        .iter()
+        .map(|&m| super::word::base_word(FE::from(m)))
+        .collect();
+    for (p, q) in outputs {
+        a.push(ext_word(p));
+        a.push(ext_word(q));
+    }
+    for (layer, step) in proof.layers.iter().zip(&steps) {
+        for j in 0..E2_CAP {
+            for k in 0..step.degree {
+                let v = layer
+                    .sumcheck
+                    .rounds
+                    .get(j)
+                    .map_or(FEE::zero(), |r| r.evaluations[k]);
+                a.push(ext_word(&v));
+            }
+        }
+        for h in &layer.halves {
+            for v in [&h.p_lo, &h.p_hi, &h.q_lo, &h.q_hi] {
+                a.push(ext_word(v));
+            }
+        }
+    }
+    a
+}
+
+/// The bounded ladder over the fixture's schedule (relations and halves are program constants of
+/// this tuple position; the rounds are counted). Publics: m_0, m_1, the odd exit's point (padded,
+/// `1 + CAP`), p, q; the even exit's point (`2 + CAP`), p, q; the combined point (`3 + CAP`), p, q;
+/// c₁ and c₂ of the mixed step; r_next; the state (two words).
+fn e2_program() -> LfmProgram {
+    use super::whir_batch::{emit_combine_chunks, emit_line, emit_relation};
+    use super::whir_poly::{emit_challenge_powers, emit_eq_eval};
+    use multilinear::gkr_lockstep::{Relation, ladder_steps};
+    use multilinear::whir_chain::GkrLadder;
+    let steps = ladder_steps(&E2_HEIGHTS, GkrLadder::Double);
+    let mut b = builder();
+    let len = 2
+        + 2 * E2_HEIGHTS.len()
+        + steps
+            .iter()
+            .map(|s| E2_CAP * s.degree + 4 * s.halves())
+            .sum::<usize>();
+    let arena = b.declare_arena(len as u32);
+    let mut at = 0u32;
+    let mut next = |b: &mut LfmBuilder| {
+        at += 1;
+        b.hint_word(arena, at - 1)
+    };
+    let ms: Vec<Felt> = (0..steps.len()).map(|_| next(&mut b).0).map(Felt).collect();
+    let outputs: Vec<(Ext, Ext)> = (0..E2_HEIGHTS.len())
+        .map(|_| (next(&mut b).as_ext(), next(&mut b).as_ext()))
+        .collect();
+    let mut t = WhirTranscript::for_builder(&mut b);
+    t.absorb_const_bytes(b"ladder");
+    for &(p, q) in &outputs {
+        t.absorb_ext(&mut b, p);
+        t.absorb_ext(&mut b, q);
+    }
+    let zero = b.ext_const(&FEE::zero());
+    let mut running: Vec<(Ext, Ext)> = outputs.clone();
+    let mut leaves: Vec<Option<(Vec<Ext>, Ext, Ext)>> = vec![None; E2_HEIGHTS.len()];
+    // The previous step's point, padded with zeros to the round capacity (dead coordinates pair
+    // with dead rounds, both zero: their eq factor is one).
+    let mut point: Vec<Ext> = vec![zero; E2_CAP];
+    let mut mixed: Option<(Ext, Ext)> = None;
+    for (s, step) in steps.iter().enumerate() {
+        let slots: Vec<Vec<Ext>> = (0..E2_CAP)
+            .map(|_| (0..step.degree).map(|_| next(&mut b).as_ext()).collect())
+            .collect();
+        let halves: Vec<[Ext; 4]> = (0..step.halves())
+            .map(|_| std::array::from_fn(|_| next(&mut b).as_ext()))
+            .collect();
+        let mu = t.sample_ext(&mut b);
+        let weights = emit_challenge_powers(&mut b, mu, 2 * step.relations.len());
+        let mut claimed: Option<Ext> = None;
+        for (k, &(a, _)) in step.relations.iter().enumerate() {
+            let (p, q) = running[a];
+            let with_p = match claimed {
+                None => p,
+                Some(acc) => b.emul_add(weights[2 * k], p, acc),
+            };
+            claimed = Some(b.emul_add(weights[2 * k + 1], q, with_p));
+        }
+        let active = e1_active_bits(&mut b, ms[s], E2_CAP, E2_BITS);
+        let (t2, residual, rounds) =
+            emit_counted_rounds(&mut b, t, claimed.expect("a tree"), &slots, &active);
+        t = t2;
+        for h in &halves {
+            for v in h {
+                t.absorb_ext(&mut b, *v);
+            }
+        }
+        let c1 = t.sample_ext(&mut b);
+        let c2 = step.draws_second_challenge().then(|| t.sample_ext(&mut b));
+        let eq_at = emit_eq_eval(&mut b, &point, &rounds);
+        let relation = emit_relation(&mut b, &weights, &step.relations, &halves);
+        let expected = b.emul(eq_at, relation);
+        b.assert_eq_ext(expected, residual);
+        let single: Vec<Ext> = std::iter::once(c1).chain(rounds.iter().copied()).collect();
+        let double: Option<Vec<Ext>> =
+            c2.map(|c2| [c1, c2].into_iter().chain(rounds.iter().copied()).collect());
+        let mut h = 0;
+        for &(a, relation) in &step.relations {
+            let reached = match relation {
+                Relation::Single => {
+                    let [p_lo, p_hi, q_lo, q_hi] = halves[h];
+                    running[a] = (
+                        emit_line(&mut b, p_lo, p_hi, c1),
+                        emit_line(&mut b, q_lo, q_hi, c1),
+                    );
+                    &single
+                }
+                Relation::Double => {
+                    let c2 = c2.expect("c₂");
+                    let [p0l, p0h, q0l, q0h] = halves[h];
+                    let [p1l, p1h, q1l, q1h] = halves[h + 1];
+                    let p0 = emit_line(&mut b, p0l, p0h, c1);
+                    let p1 = emit_line(&mut b, p1l, p1h, c1);
+                    let q0 = emit_line(&mut b, q0l, q0h, c1);
+                    let q1 = emit_line(&mut b, q1l, q1h, c1);
+                    running[a] = (emit_line(&mut b, p0, p1, c2), emit_line(&mut b, q0, q1, c2));
+                    double.as_ref().expect("a double point")
+                }
+            };
+            h += relation.halves();
+            if E2_HEIGHTS[a] == step.parent + relation.layers() {
+                leaves[a] = Some((reached.clone(), running[a].0, running[a].1));
+            }
+        }
+        if step.relations.iter().any(|r| r.1 == Relation::Single) {
+            mixed = Some((c1, c2.expect("a mixed step draws c₂")));
+        }
+        // The next step's point, cut back to the round capacity (its live part is `parent` long).
+        point = double.unwrap_or(single);
+        point.truncate(E2_CAP);
+    }
+    let odd = leaves[0].clone().expect("tree 0 reaches its input");
+    let even = leaves[1].clone().expect("tree 1 reaches its input");
+    let chunks = [even.clone(), leaves[2].clone().expect("tree 2")];
+    let s = t.sample_ext(&mut b);
+    let combined = emit_combine_chunks(&mut b, &chunks, &[s]);
+    let r_next = t.sample_ext(&mut b);
+    let state = t.state_digest(&mut b);
+    for m in &ms {
+        b.public(m.as_cell());
+    }
+    for (pt, p, q) in [&odd, &even, &combined] {
+        for x in pt {
+            b.public(x.as_cell());
+        }
+        b.public(p.as_cell());
+        b.public(q.as_cell());
+    }
+    let (c1, c2) = mixed.expect("a mixed step");
+    b.public(c1.as_cell());
+    b.public(c2.as_cell());
+    b.public(r_next.as_cell());
+    publish_digest(&mut b, state);
+    compile(b.finish())
+}
+
+/// The program's publics split: ms, (odd point, p, q), (even …), (combined …), c₁, c₂, r_next, state.
+#[allow(clippy::type_complexity)]
+fn e2_split(
+    w: &[LfmWord],
+) -> (
+    Vec<u64>,
+    [(Vec<FEE>, FEE, FEE); 3],
+    (FEE, FEE),
+    FEE,
+    [u8; 32],
+) {
+    let ext = |x: &LfmWord| word_as_ext(x).expect("an ext public");
+    let ms = vec![w[0][0].canonical(), w[1][0].canonical()];
+    let mut at = 2;
+    let mut claim = |len: usize| {
+        let pt: Vec<FEE> = w[at..at + len].iter().map(ext).collect();
+        let c = (pt, ext(&w[at + len]), ext(&w[at + len + 1]));
+        at += len + 2;
+        c
+    };
+    let claims = [claim(1 + E2_CAP), claim(2 + E2_CAP), claim(3 + E2_CAP)];
+    let c = (ext(&w[at]), ext(&w[at + 1]));
+    let r = ext(&w[at + 2]);
+    (ms, claims, c, r, digest_bytes(&w[at + 3..at + 5]))
+}
+
+/// A padded point equals the host's: its prefix is the host point and its tail zero.
+fn e2_point_is(padded: &[FEE], host: &[FEE]) -> bool {
+    padded.len() >= host.len()
+        && &padded[..host.len()] == host
+        && padded[host.len()..].iter().all(|x| *x == FEE::zero())
+}
+
+/// ★ 8e′ E2: a mixed ladder step (single + double) and a chunk-combine with counted rounds, against
+/// the host's `gkr_lockstep::verify` and `combine_chunk_claims` on a real proof: the odd and even
+/// exit points and claims, both line challenges of the mixed step, the combined `q̃` (and `p̃`, point),
+/// the next draw and state. Refused: a tampered round evaluation (the step's residual check), a
+/// stated count that is not the statement's (published m), a count past capacity.
+#[test]
+fn route2_piece8e_mixed_ladder_and_combine() {
+    use multilinear::whir_chain::GkrLadder;
+    under_lean(|_| {
+        let trees = e2_trees();
+        let outputs = e2_outputs(&trees);
+        let mut prover = e2_prefix();
+        e2_absorb_outputs(&mut prover, &outputs);
+        let refs: Vec<&[multilinear::gkr::FractionLayer<GoldilocksExtension>]> =
+            trees.iter().map(|t| t.as_slice()).collect();
+        let (proof, _) =
+            multilinear::gkr_lockstep::prove(&refs, GkrLadder::Double, &mut prover).expect("prove");
+        let host = e2_host(&proof, &outputs).expect("the host accepts");
+        // The schedule: step 1 is mixed, the exits are odd and even.
+        let steps = multilinear::gkr_lockstep::ladder_steps(&E2_HEIGHTS, GkrLadder::Double);
+        let ms = [steps[0].parent as u64, steps[1].parent as u64];
+        assert_eq!(ms, [0, 2]);
+        assert_eq!((host.odd.point.len(), host.even.point.len()), (3, 4));
+        let program = e2_program();
+        validate(&program).expect("admissible");
+        let w = run_program(&program, &[e2_arena(&proof, &outputs, ms)]);
+        let (pms, [odd, even, comb], (c1, c2), r_next, state) = e2_split(&w);
+        assert_eq!(pms, ms.to_vec(), "the counts published");
+        for (name, l1, h) in [
+            ("odd exit", &odd, &host.odd),
+            ("even exit", &even, &host.even),
+            ("combined", &comb, &host.combined),
+        ] {
+            assert!(e2_point_is(&l1.0, &h.point), "{name}: point");
+            assert_eq!((l1.1, l1.2), (h.p, h.q), "{name}: p, q");
+        }
+        // Both line challenges of the mixed step are the host's: c₁ heads the odd exit's point, c₁ ‖ c₂
+        // the even exit's.
+        assert_eq!((c1, c2), (host.even.point[0], host.even.point[1]), "c₁, c₂");
+        assert_eq!(c1, host.odd.point[0], "c₁ on the single relation");
+        assert_eq!(r_next, host.r_next, "the next draw");
+        assert_eq!(state, host.state, "the outgoing state");
+        println!(
+            "R2P8E E2 host-equal: odd exit {} coords, even {} coords, combined q̃ and the next draw",
+            host.odd.point.len(),
+            host.even.point.len()
+        );
+
+        // A tampered round evaluation: the host refuses, the program does not execute.
+        let mut bad = proof.clone();
+        bad.layers[1].sumcheck.rounds[1].evaluations[2] += FEE::one();
+        assert!(e2_host(&bad, &outputs).is_err(), "the host refuses");
+        assert!(
+            execute(&program, &[e2_arena(&bad, &outputs, ms)]).is_err(),
+            "the residual check refuses it"
+        );
+        // A stated count not the statement's: m_1 = 1 drops the last round. It either fails the
+        // residual check or publishes m_1 = 1 ≠ 2 for the outer comparison.
+        match execute(&program, &[e2_arena(&proof, &outputs, [0, 1])]) {
+            Err(e) => println!("R2P8E E2 m_1 = 1 refused in execution: {e:?}"),
+            Ok(x) => {
+                let w: Vec<LfmWord> = x.public_words.iter().map(|(_, w)| *w).collect();
+                assert_ne!(
+                    e2_split(&w).0,
+                    ms.to_vec(),
+                    "the outer comparison refuses it"
+                );
+            }
+        }
+        // Past capacity: m_1 = 4 does not execute.
+        assert!(execute(&program, &[e2_arena(&proof, &outputs, [0, 4])]).is_err());
+        let rows = routed_rows(&program);
+        println!(
+            "R2P8E E2 rows {rows:?} total {}",
+            rows.iter().sum::<usize>()
         );
     });
 }
