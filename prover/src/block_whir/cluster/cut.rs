@@ -161,18 +161,27 @@ const LIGHT_WINDOWS: usize = 60;
 const LIGHT_SHIFT: usize = 3;
 
 /// The fewest windows the light-block shift leaves the worker. Measured on
-/// block 26602566 (15 windows, sum-rule cut 4): a cut of 1 window left the
-/// worker idle 0.33-0.41 s before the coordinator and cost 0.12 s; a cut of
-/// 2 still cost about 0.05 s.
-const LIGHT_MIN_WINDOWS: usize = 3;
+/// blocks of 16-19 windows: a cut of 2 gained more than a cut of 3, and a cut
+/// of 1 (block 26602566) left the worker idle 0.33-0.41 s before the
+/// coordinator.
+const LIGHT_MIN_WINDOWS: usize = 2;
 
-/// The light-block cut: on two machines and fewer than [`LIGHT_WINDOWS`]
-/// windows, `cut` less [`LIGHT_SHIFT`], never below [`LIGHT_MIN_WINDOWS`]
-/// (nor above `cut`) and never below `lowest`; else `cut`.
+/// The smallest sum-rule cut the light-block shift moves. Measured on block
+/// 26602566 (15 windows, sum-rule cut 4): the two leaves already finish
+/// together there, and every window moved to the coordinator delayed its own
+/// leaf by about 0.05 s (cuts 1, 2 and 3 all lost to 4). Blocks with a
+/// sum-rule cut of 5 or 6 are worker-gated and gain.
+const LIGHT_FROM_CUT: usize = 5;
+
+/// The light-block cut: on two machines, fewer than [`LIGHT_WINDOWS`]
+/// windows and a sum-rule cut of at least [`LIGHT_FROM_CUT`], `cut` less
+/// [`LIGHT_SHIFT`], never below [`LIGHT_MIN_WINDOWS`] nor `lowest`; else
+/// `cut`. The result is never below `cut` less the shift, which keeps the
+/// late bound ([`Lower`]) at or below it.
 fn light_block_cut(cut: usize, n: usize, lowest: usize) -> usize {
-    if n < LIGHT_WINDOWS {
+    if n < LIGHT_WINDOWS && cut >= LIGHT_FROM_CUT {
         cut.saturating_sub(LIGHT_SHIFT)
-            .max(LIGHT_MIN_WINDOWS.min(cut))
+            .max(LIGHT_MIN_WINDOWS)
             .max(lowest)
     } else {
         cut
@@ -1401,7 +1410,7 @@ mod tests {
         // Several workers keep the sum rule's cuts.
         assert_eq!(place(&flat(48, window), 2, window, &w).cuts, vec![16, 32]);
         // Below twice the floor (n <= 26) the floor is one window; the
-        // shift still leaves the worker at least three.
+        // shift leaves the worker at least two.
         for n in 14..=26 {
             assert_eq!(
                 place(&flat(n, window), 1, window, &w).cuts,
@@ -1411,14 +1420,14 @@ mod tests {
         }
         // A worker term of about seven windows (a window costs 101): the sum
         // rule's cut is `(n - 6) / 2`. 15 flat windows (block 26602566's
-        // size) cut at 4, which the shift alone would take to 1; the minimum
-        // keeps 3.
+        // size) cut at 4, below [`LIGHT_FROM_CUT`]: it keeps 4. From a cut
+        // of 5 the shift applies, never below 2.
         let slow = Weights { worker: 700, ..w };
         for (n, cut) in [
-            (14, 3),
-            (15, 3),
-            (16, 3),
-            (17, 3),
+            (14, 4),
+            (15, 4),
+            (16, 2),
+            (17, 2),
             (18, 3),
             (19, 3),
             (20, 4),
@@ -1435,7 +1444,7 @@ mod tests {
                 "n {n}"
             );
         }
-        // A sum-rule cut of at most three windows is kept, never raised.
+        // A sum-rule cut below five windows is kept.
         for n in 14..=26 {
             assert_eq!(
                 place(&flat(n, window), 1, window, &heavy).cuts,
@@ -1447,8 +1456,8 @@ mod tests {
             (1, 1),
             (2, 2),
             (3, 3),
-            (4, 3),
-            (5, 3),
+            (4, 4),
+            (5, 2),
             (6, 3),
             (7, 4),
             (9, 6),
