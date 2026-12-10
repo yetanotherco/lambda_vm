@@ -4296,6 +4296,9 @@ pub(crate) struct Deviations {
     /// the prove's own ([`multilinear_block::block_prove_in_order`]): every
     /// order proves the same bytes.
     pub phase_b_order: Option<fn(usize) -> Vec<usize>>,
+    /// Route 2: the first group of a class is committed under the next
+    /// class's label, as a prover lying about a group's class would.
+    pub class_label_fault: bool,
     /// Phase B takes the group of the most tables first (`Some(true)`) or
     /// keeps its own order (`Some(false)`), instead of the knob
     /// ([`phase_b_many_first`]).
@@ -6059,6 +6062,19 @@ struct Packer<'a, 'p> {
     local: Option<LocalPack<'a>>,
     /// Route 2: the slot packing's held tables ([`ROUTE2_SLOT_GROUPS`]).
     slot: Option<SlotBuf<'a>>,
+    /// Route 2: each group's commit-time label, set as it is sent.
+    labels: Option<PackLabels<'a>>,
+}
+
+/// Route 2's commit-time labels ([`slot_plan::Labeler`]): a group's class is
+/// [`slot_plan::class_of`] over its tables, the function the verifier runs
+/// over the statement's groups.
+struct PackLabels<'a> {
+    run_airs: &'a std::sync::OnceLock<VmAirs>,
+    labeler: slot_plan::Labeler,
+    table: multilinear_block::GroupLabels,
+    /// A test's fault ([`Deviations::class_label_fault`]), until it fires.
+    fault: bool,
 }
 
 struct RangePack<'a, 'p> {
@@ -6451,6 +6467,36 @@ impl<'a> Packer<'a, '_> {
                     local.places.push(first + k);
                 }
             }
+        }
+        if let Some(labels) = self.labels.as_mut() {
+            let class = (witness.is_empty())
+                .then(|| {
+                    keys.iter()
+                        .zip(&tables)
+                        .map(|(key, table)| {
+                            let kind = match *key {
+                                Key::Streamed(t, _) => stream_base(t).to_string(),
+                                Key::Air(i) => {
+                                    slot_plan::kind_of(labels.run_airs.get()?.air_refs()[i].name())
+                                }
+                                Key::Local(_) => "LOCAL_BYTES".to_string(),
+                            };
+                            Some((kind, table.num_vars()))
+                        })
+                        .collect::<Option<Vec<_>>>()
+                })
+                .flatten()
+                .and_then(|tables| slot_plan::class_of(&tables));
+            let class = match class {
+                Some(c) if labels.fault => {
+                    labels.fault = false;
+                    let k = slot_plan::CLASS_ORDER.iter().position(|&k| k == c);
+                    k.map(|k| slot_plan::CLASS_ORDER[(k + 1) % slot_plan::CLASS_ORDER.len()])
+                }
+                class => class,
+            };
+            let label = labels.labeler.label(class);
+            labels.table.set(reached - 1, label);
         }
         self.group_keys.push(keys);
         self.closed_at.push(self.start.elapsed().as_secs_f64());
@@ -9028,6 +9074,9 @@ fn prove_streamed_on_host<'a>(
     // Under local lookups: where phase A's LOCAL_BYTES tables sit, for live
     // regeneration to name each table it drops by its block index.
     let local_places = LocalPlaces::default();
+    // Route 2: each group's commit-time label, set by the packer as it sends
+    // the group, read by phase A as it takes it.
+    let group_labels = multilinear_block::GroupLabels::default();
     // Live regeneration: phase A drops the streamed chunks the policy moves off
     // the host (`always`: every one). The streamed chunks are placed first, in
     // hand-out order, so the table at block index `t` is the `t`-th chunk
@@ -10369,6 +10418,7 @@ fn prove_streamed_on_host<'a>(
 
             // One closed group waits for phase A; the packer holds the next.
             let (gtx, grx) = std::sync::mpsc::sync_channel(1);
+            let pack_labels = group_labels.clone();
             let layout = scope.spawn(move || -> Result<Laid, Error> {
                 if let Some(ledger) = ledger {
                     ledger.thread("layout");
@@ -10413,6 +10463,12 @@ fn prove_streamed_on_host<'a>(
                         own: None,
                         made: 0,
                         places: local_places.clone(),
+                    }),
+                    labels: (ROUTE2_SLOT_GROUPS && range.is_none()).then(|| PackLabels {
+                        run_airs,
+                        labeler: slot_plan::Labeler::default(),
+                        table: pack_labels,
+                        fault: deviations.class_label_fault,
                     }),
                     slot: (ROUTE2_SLOT_GROUPS && range.is_none()).then(|| SlotBuf {
                         run_airs,
@@ -10923,7 +10979,7 @@ fn prove_streamed_on_host<'a>(
                 cluster::Pass::Local => {
                     let mut groups = CommitAssignments::from(&grx);
                     let block =
-                        BlockCommitted::commit_groups_probed::<multilinear::whir_hash::WhirSponge>(
+                        BlockCommitted::commit_groups_labeled::<multilinear::whir_hash::WhirSponge>(
                             (&mut groups).inspect(|group| {
                                 if let Some(ledger) = ledger {
                                     ledger.sent.fetch_sub(memlog::group_bytes(group), Relaxed);
@@ -10941,6 +10997,8 @@ fn prove_streamed_on_host<'a>(
                             // challenges right after its commit, and the lane's local
                             // argues when it is on.
                             local(),
+                            (ROUTE2_SLOT_GROUPS && range.is_none())
+                                .then(|| group_labels.clone()),
                         );
                     StreamPhaseA::Local(groups.finish(block))
                 }

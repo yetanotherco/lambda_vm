@@ -915,6 +915,72 @@ pub(crate) fn class_of(tables: &[(String, usize)]) -> Option<char> {
     None
 }
 
+/// Route 2's classes in canonical order. A group's commit-time label is
+/// `(1 + its class's position) · 2^24 + its rank among its class's groups`
+/// ([`class_label`]); a group no class admits is labelled by its index, below
+/// `2^24`, so no two groups share a label.
+pub(crate) const CLASS_ORDER: [char; 6] = ['K', 'C', 'W', 'E', 'F', 'P'];
+
+/// The bits of a class label that hold the rank.
+pub(crate) const CLASS_RANK_BITS: u32 = 24;
+
+/// The label of the `rank`-th group of `class` (`None`: not a class, or the rank past `2^24`).
+pub(crate) fn class_label(class: char, rank: usize) -> Option<usize> {
+    let c = CLASS_ORDER.iter().position(|&k| k == class)?;
+    (rank < 1 << CLASS_RANK_BITS).then_some(((c + 1) << CLASS_RANK_BITS) | rank)
+}
+
+/// Labels groups one after another: a group of a class by its class and its rank among the earlier
+/// groups of that class, any other group by its index. The packer labels groups as they close; the
+/// verifier labels the statement's groups in its order, so the two agree group for group.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Labeler {
+    ranks: [usize; CLASS_ORDER.len()],
+    next: usize,
+}
+
+impl Labeler {
+    /// The next group's label, by its class.
+    pub(crate) fn label(&mut self, class: Option<char>) -> usize {
+        let index = self.next;
+        self.next += 1;
+        let Some(c) = class.and_then(|class| CLASS_ORDER.iter().position(|&k| k == class)) else {
+            return index;
+        };
+        let rank = self.ranks[c];
+        self.ranks[c] += 1;
+        class_label(CLASS_ORDER[c], rank).unwrap_or(index)
+    }
+}
+
+/// Each statement group's tables (kind, log height), in statement order.
+pub(crate) fn frame_group_tables(frame: &crate::block_whir::BlockFrame) -> Vec<Vec<(String, usize)>> {
+    let refs = frame.airs.air_refs();
+    let mut at = 0usize;
+    frame
+        .sizes
+        .iter()
+        .map(|&size| {
+            let members = &frame.order[at..at + size];
+            at += size;
+            members
+                .iter()
+                .map(|&air| (kind_of(refs[air].name()), frame.shapes[air].1))
+                .collect()
+        })
+        .collect()
+}
+
+/// Each statement group's commit-time label, the verifier's own: its class from its tables, its rank
+/// among the earlier groups of that class in statement order.
+pub(crate) fn frame_labels(frame: &crate::block_whir::BlockFrame) -> Vec<usize> {
+    let mut labeler = Labeler::default();
+    frame_group_tables(frame)
+        .iter()
+        .map(|tables| labeler.label(class_of(tables)))
+        .collect()
+}
+
 /// One block's slot schedule: the class sequence, the records, their digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SlotSchedule {

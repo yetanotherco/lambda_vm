@@ -68,6 +68,7 @@ where
             None,
             CsProbe::default(),
             local,
+            None,
         )?;
         let mut tables = block.tables.into_iter();
         let mut digests = block.local.as_ref().map(|local| local.digests.iter());

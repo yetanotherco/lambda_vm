@@ -702,6 +702,36 @@ pub fn group_label(leaf: usize, local: usize) -> Option<usize> {
     usize::try_from(leaf << GROUP_LABEL_LOCAL_BITS | local).ok()
 }
 
+/// Each group's commit-time label ([`group_label`]'s low word) by the index
+/// it is fed to phase A with, set by the feeder before it hands the group on.
+/// Route 2 labels a group by its class and its rank among that class's
+/// groups, known when the group closes; without a table the label is the
+/// index.
+#[derive(Clone, Default)]
+pub struct GroupLabels(Arc<std::sync::Mutex<Vec<Option<usize>>>>);
+
+impl GroupLabels {
+    /// Sets group `index`'s label.
+    pub fn set(&self, index: usize, label: usize) {
+        let mut labels = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if labels.len() <= index {
+            labels.resize(index + 1, None);
+        }
+        labels[index] = Some(label);
+    }
+
+    /// Group `index`'s label, if set.
+    pub fn get(&self, index: usize) -> Option<usize> {
+        let labels = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        labels.get(index).copied().flatten()
+    }
+
+    /// Every label set, by index.
+    pub fn all(&self) -> Vec<Option<usize>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
 /// The bytes a group's commit-time out-of-domain transcript opens with, in
 /// ONE append: [`COMMIT_OOD_LABEL`], then the group's label ([`group_label`]:
 /// its index in a block of one prover), its stack's variables, its
@@ -2895,6 +2925,7 @@ where
                     None,
                     None,
                     None,
+                    None,
                 )
                 .map(|(block, _)| block)
                 .inspect_err(|err| {
@@ -3024,6 +3055,39 @@ where
     where
         T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default + Send + 'static,
     {
+        Self::commit_groups_labeled::<T>(
+            groups,
+            config,
+            drop_levels,
+            narrow,
+            upload_ahead,
+            mem,
+            spill,
+            probe,
+            local,
+            None,
+        )
+    }
+
+    /// [`Self::commit_groups_probed`], each group's commit-time label read
+    /// from `labels` by its index when it is taken ([`GroupLabels`]); the
+    /// index when `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_groups_labeled<T>(
+        groups: impl IntoIterator<Item = Vec<CommittedTable<'a, F, E>>>,
+        config: &ChainConfig,
+        drop_levels: multilinear::whir_commit::TreeDrop,
+        narrow: Narrowing,
+        upload_ahead: bool,
+        mem: Option<Arc<BlockMem>>,
+        spill: Option<BlockSpill>,
+        probe: CsProbe,
+        local: Option<LocalPhaseA>,
+        labels: Option<GroupLabels>,
+    ) -> Result<Self, MlError>
+    where
+        T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default + Send + 'static,
+    {
         Self::commit_indexed_probed::<T>(
             groups.into_iter().enumerate(),
             config,
@@ -3034,6 +3098,7 @@ where
             spill,
             probe,
             local,
+            labels.as_ref(),
         )
     }
 
@@ -3048,6 +3113,7 @@ where
         spill: Option<BlockSpill>,
         probe: CsProbe,
         local: Option<LocalPhaseA>,
+        labels: Option<&GroupLabels>,
     ) -> Result<Self, MlError>
     where
         T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default + Send + 'static,
@@ -3070,6 +3136,7 @@ where
                 None,
                 local.as_ref(),
                 None,
+                labels,
             )
             .map(|(block, _)| block);
         };
@@ -3087,6 +3154,7 @@ where
                 Some(&lane),
                 local.as_ref(),
                 None,
+                labels,
             );
             // Phase A's loop ended: the job under way finishes, the rest go.
             let closing = Instant::now();
@@ -3146,6 +3214,7 @@ where
         lane: Option<&zc_lane::ZcLane<'a, F, E>>,
         local: Option<&LocalPhaseA>,
         commit_lane: Option<(&phase_a_lanes::LaneFeed<'a, F, E>, u8)>,
+        labels: Option<&GroupLabels>,
     ) -> Result<(Self, Vec<usize>), MlError>
     where
         T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default + Send + 'static,
@@ -3172,6 +3241,7 @@ where
         // Hand the current card and counter slot to the committer and packer.
         let here = multilinear::gpu::card_here();
         let mut indexes = Vec::new();
+        let mut group_labels: Vec<usize> = Vec::new();
         let mut tables = Vec::new();
         let mut ood = Vec::new();
         let mut spilled: Vec<Option<Arc<Parked>>> = Vec::new();
@@ -3294,8 +3364,21 @@ where
                     vec![(index, group)]
                 );
             }
+            // The group's commit-time label: the feeder's, set before it
+            // handed the group on, else its index.
+            let label = match labels {
+                Some(labels) => match labels.get(index) {
+                    Some(label) => label,
+                    None => fail!(
+                        MlError::ClusterProtocol("a group fed without its label"),
+                        vec![(index, group)]
+                    ),
+                },
+                None => index,
+            };
             sizes.push(size);
             indexes.push(index);
+            group_labels.push(label);
             // The index the group was fed with: its place in the block,
             // whichever lane commits it.
             let group_index = index;
@@ -3370,7 +3453,7 @@ where
                             lane.commit_begins(group_index, retry_wait);
                         }
                         let committed = commit_and_retire::<F, E, T, _>(
-                            group_index,
+                            label,
                             layout,
                             columns,
                             resident,
@@ -3384,7 +3467,7 @@ where
                         // and answers.
                         let (digests, mut started) = match (&committed, local) {
                             (Ok(done), Some(local)) => {
-                                begin_local::<F, E, T>(group_index, group_ref, done, config, local)
+                                begin_local::<F, E, T>(label, group_ref, done, config, local)
                             }
                             _ => (Vec::new(), None),
                         };
@@ -3518,7 +3601,7 @@ where
                 committed
             } else {
                 let committed = commit_and_retire::<F, E, T, _>(
-                    group_index,
+                    label,
                     layout,
                     &columns,
                     resident,
@@ -3528,7 +3611,7 @@ where
                 );
                 if let (Ok(done), Some(local)) = (&committed, local) {
                     let (digests, started) =
-                        begin_local::<F, E, T>(group_index, &group, done, config, local);
+                        begin_local::<F, E, T>(label, &group, done, config, local);
                     local_digests.extend(digests);
                     local_started.push(started);
                 }
@@ -3676,7 +3759,7 @@ where
             overlap_next_columns: false,
             sched: false,
             ood,
-            labels: indexes.clone(),
+            labels: group_labels,
             ood_unbound: false,
             merge_probe: (probe.merge && batched).then_some(probe.host),
             local: local.map(|local| BlockLocal {
@@ -3718,6 +3801,7 @@ where
             &CsProbe::default(),
             None,
             local.as_ref(),
+            None,
             None,
         )
         .map(|(mut block, _)| {
@@ -7081,6 +7165,7 @@ where
                                 alpha,
                                 beta,
                                 group_fork(&post, g),
+                                g,
                                 VerifierChecks::ALL,
                                 local
                                     .as_ref()
@@ -7455,6 +7540,59 @@ where
         transcript,
         checks,
         local,
+        None,
+        &mut |_, _| {},
+    )
+}
+
+/// [`block_verify_with`] with each group's commit-time label given
+/// (`labels`, one a group, the verifier's own derivation: route 2's class
+/// labels); [`block_verify_with`] labels each group by its index.
+#[allow(clippy::too_many_arguments)]
+pub fn block_verify_labeled<F, E, T>(
+    proof: &MultiProof<F, E>,
+    commit_ood: &[FieldElement<E>],
+    argues: &[BatchedArgue<E>],
+    prepared_openings: &[StackedProof<F, E>],
+    prepared: &[BlockPreparedCheck<'_, F>],
+    statements: &[TableStatement<'_, F, E>],
+    layouts: &[StackedLayout],
+    domains: &[Domain<F>],
+    sizes: &[usize],
+    expected: &FieldElement<E>,
+    config: &ChainConfig,
+    transcript: &mut T,
+    checks: VerifierChecks,
+    local: Option<BlockLocalCheck<'_, E>>,
+    labels: &[usize],
+) -> Result<(), MlError>
+where
+    F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
+    E: IsField + Send + Sync + 'static,
+    FieldElement<F>: AsBytes + Sync + Send,
+    FieldElement<E>: AsBytes + Sync + Send,
+    T: crypto::fiat_shamir::is_transcript::IsTranscript<E>
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        > + Clone
+        + Default,
+{
+    block_verify_observed::<F, E, T>(
+        proof,
+        commit_ood,
+        argues,
+        prepared_openings,
+        prepared,
+        statements,
+        layouts,
+        domains,
+        sizes,
+        expected,
+        config,
+        transcript,
+        checks,
+        local,
+        Some(labels),
         &mut |_, _| {},
     )
 }
@@ -7482,6 +7620,7 @@ pub fn block_verify_observed<F, E, T>(
     transcript: &mut T,
     checks: VerifierChecks,
     local: Option<BlockLocalCheck<'_, E>>,
+    labels: Option<&[usize]>,
     observe: &mut dyn FnMut(usize, &multilinear::claim_reduce::ReducedClaim<E>),
 ) -> Result<(), MlError>
 where
@@ -7518,6 +7657,7 @@ where
         || domains.len() != sizes.len()
         || proof.columns.len() != sizes.len()
         || sizes.iter().sum::<usize>() != statements.len()
+        || labels.is_some_and(|labels| labels.len() != sizes.len())
     {
         return Err(MlError::QueryCountMismatch {
             expected: sizes.len(),
@@ -7652,6 +7792,7 @@ where
             &alpha,
             &beta,
             group_fork(transcript, g),
+            labels.map_or(g, |labels| labels[g]),
             checks,
             local,
             observe,
@@ -7681,6 +7822,7 @@ fn verify_opened_group<F, E, T>(
     alpha: &FieldElement<E>,
     beta: &FieldElement<E>,
     mut fork: T,
+    label: usize,
     checks: VerifierChecks,
     local: Option<(&[u64], &[[u8; 32]])>,
     observe: &mut dyn FnMut(usize, &multilinear::claim_reduce::ReducedClaim<E>),
@@ -7734,7 +7876,7 @@ where
                     // the local ladders and the local balance; then the
                     // local state into the fork and the global class.
                     let (z_g, alpha_g, mut own) = local_challenges::<E, T>(
-                        g,
+                        label,
                         layout,
                         opened.roots,
                         opened.commit_ood,
@@ -7817,7 +7959,7 @@ where
         }
     }
 
-    let z0 = commit_ood_point::<E, T>(g, layout, opened.roots, config)?;
+    let z0 = commit_ood_point::<E, T>(label, layout, opened.roots, config)?;
     let ood = checks.commit_ood.then_some(CommitOod {
         z0: &z0,
         answers: opened.commit_ood,

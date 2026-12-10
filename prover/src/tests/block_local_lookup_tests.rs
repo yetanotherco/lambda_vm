@@ -808,3 +808,44 @@ fn local_digests_of_two_tables_without_interactions_differ_by_their_fixed_count(
     );
     assert_ne!(digests[1], digests[2]);
 }
+
+/// Route 2 (D-ROUTE2-ORDER, O1): each group commits under its class label
+/// (`(1 + class) · 2^24 + rank`, `slot_plan::class_label`), the verifier's own
+/// derivation from the statement's groups; a group committed under another
+/// class's label ([`Deviations::class_label_fault`]) is refused.
+#[test]
+#[ignore = "proves a real block: box tier, run with --ignored --test-threads=1"]
+fn route2_groups_commit_under_class_labels() {
+    use crate::block_whir::slot_plan;
+    let elf = elf();
+    let proof = prove_local(&elf);
+    let frame = block_whir::block_frame(proof.statement(), &elf, &opts(), &local()).expect("frame");
+    let classes: String = slot_plan::frame_group_tables(&frame)
+        .iter()
+        .map(|t| slot_plan::class_of(t).unwrap_or('-'))
+        .collect();
+    let labels = slot_plan::frame_labels(&frame);
+    eprintln!("route2 classes {classes} labels {labels:x?}");
+    assert!(
+        labels.iter().enumerate().any(|(g, &l)| l != g),
+        "every label is its index"
+    );
+    assert!(verify(&proof, &elf, &local()), "the class-labelled proof");
+    let faulted = prove_block_whir_local_with(
+        &elf,
+        &[],
+        &opts(),
+        &local(),
+        &block_options(),
+        &Deviations {
+            class_label_fault: true,
+            ..Default::default()
+        },
+    )
+    .expect("a prover lying about a class proves")
+    .0;
+    assert!(
+        !verify(&faulted, &elf, &local()),
+        "a group under another class's label"
+    );
+}

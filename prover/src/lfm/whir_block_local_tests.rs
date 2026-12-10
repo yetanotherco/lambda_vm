@@ -283,6 +283,12 @@ fn each_groups_local_challenges_are_the_host_verifiers() {
             .collect()
     };
     let config = &frame.config;
+    // Each group's commit-time label, the block verifier's (route 2's class labels).
+    let labels = if block_whir::ROUTE2_SLOT_GROUPS {
+        block_whir::slot_plan::frame_labels(&frame)
+    } else {
+        (0..proof.groups.len()).collect()
+    };
     for g in local_groups(&proof) {
         let layout = &frame.stack_layouts[g];
         let root_at: usize = frame.stack_layouts[..g]
@@ -293,7 +299,7 @@ fn each_groups_local_challenges_are_the_host_verifiers() {
         let answer_at: usize = frame.stack_layouts[..g].iter().map(|l| l.num_polys()).sum();
         let table_at: usize = proof.groups[..g].iter().map(Vec::len).sum();
         let (z, alpha, _) = local_challenges::<GoldilocksExtension, T>(
-            g,
+            labels[g],
             layout,
             &proof.proof.roots[root_at..root_at + trees],
             &proof.commit_ood[answer_at..answer_at + layout.num_polys()],

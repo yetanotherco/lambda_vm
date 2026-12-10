@@ -602,7 +602,14 @@ pub(crate) fn verify_block_whir_traced(
             buses: &local_bytes::LOCAL_BUSES,
             argues,
         });
-        multilinear_block::block_verify_with::<_, _, _>(
+        // Route 2: each group's commit-time label from its class and rank,
+        // the verifier's own derivation from the statement's groups.
+        let labels: Vec<usize> = if crate::block_whir::ROUTE2_SLOT_GROUPS {
+            crate::block_whir::slot_plan::frame_labels(&frame)
+        } else {
+            (0..sizes.len()).collect()
+        };
+        multilinear_block::block_verify_labeled::<_, _, _>(
             &proof.proof,
             &proof.commit_ood,
             &proof.argues,
@@ -617,6 +624,7 @@ pub(crate) fn verify_block_whir_traced(
             &mut transcript,
             argue_checks,
             local,
+            &labels,
         )
         .map_err(BlockRefusal::Proof)
     })

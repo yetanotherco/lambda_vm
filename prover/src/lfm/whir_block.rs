@@ -902,6 +902,10 @@ impl WhirBlockPlan {
         // The partition comes after the rows are measured, over a plan whose
         // partition the measuring never reads.
         let partition = partition_groups(&costs, 1);
+        // Route 2: each group's commit-time label from its class and rank, the
+        // block verifier's derivation (a range map's labels replace these).
+        let commit_labels = crate::block_whir::ROUTE2_SLOT_GROUPS
+            .then(|| crate::block_whir::slot_plan::frame_labels(&frame));
         let mut plan = Self {
             frame,
             statement_calls,
@@ -919,7 +923,7 @@ impl WhirBlockPlan {
             loads: Vec::new(),
             front: ChipRows::default(),
             partition,
-            commit_labels: None,
+            commit_labels,
             leaf_query: format.leaf_query,
             id,
             local,

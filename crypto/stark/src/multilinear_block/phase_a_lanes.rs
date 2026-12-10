@@ -273,6 +273,7 @@ where
                 None,
                 None,
                 Some((&feed, lane)),
+                None,
             )
         };
         let (first, second) = std::thread::scope(|scope| {

@@ -5140,6 +5140,7 @@ fn verify_block_under(
         &mut transcript,
         checks,
         None,
+        None,
         observe,
     )
     .map_err(|e| format!("{e:?}"))?;
