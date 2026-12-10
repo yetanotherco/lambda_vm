@@ -815,9 +815,10 @@ fn prove_advanced(
     let mut committed = commit(tables(airs, block), config, Placement::PhaseB).expect("phase A");
     let early = (0..SIZES.len())
         .map(|slot| {
-            // Asked once before the upload, then once before each bin.
+            // Asked before the upload, after it (before the plan is built:
+            // phase A left none here), then before each bin.
             let asked = AtomicUsize::new(0);
-            let stop_after = || asked.fetch_add(1, SeqCst) > stop;
+            let stop_after = || asked.fetch_add(1, SeqCst) > stop.saturating_add(1);
             let (ran, _) = committed.advance_group_local::<multilinear::whir_hash::WhirSponge>(
                 slot,
                 config,
@@ -906,5 +907,93 @@ fn a_failed_early_local_bin_is_argued_again_in_phase_b() {
                 );
             }
         }
+    }
+}
+
+/// [`commit`] with no lane, each group's committed columns held as `narrow`
+/// says.
+fn commit_narrowed<'a>(
+    tables: Vec<CommittedTable<'a, Fp, Ext>>,
+    config: &ChainConfig,
+    narrow: Narrowing,
+) -> BlockCommitted<'a, Fp, Ext> {
+    let mut tables = tables.into_iter();
+    let groups: Vec<Vec<_>> = SIZES
+        .iter()
+        .map(|&size| tables.by_ref().take(size).collect())
+        .collect();
+    BlockCommitted::commit_groups_probed::<multilinear::whir_hash::WhirSponge>(
+        groups,
+        config,
+        TreeDrop::uniform(1),
+        narrow,
+        true,
+        None,
+        None,
+        CsProbe {
+            host: true,
+            ..CsProbe::default()
+        },
+        Some(LocalPhaseA {
+            buses: BUSES.to_vec(),
+            lane: false,
+            retry: false,
+            retry_test: None,
+            binding: LocalBinding::ALL,
+        }),
+    )
+    .expect("phase A")
+}
+
+/// ★ Early bins that read narrow columns on the host (no card here; on a
+/// card, a tree it declines) leave no widening behind: the widened copy goes
+/// with the bins, whether they all ran, stopped, or one failed. A worker
+/// holds every group until Bind, so a kept copy a group would pile up.
+#[test]
+fn early_local_bins_release_their_host_widening() {
+    use crate::multilinear_block::replica::EARLY_FAIL_BIN;
+    let airs = Airs::new(None);
+    let block = Block::honest();
+    let config = config(2, GkrPack::Off);
+    let reference = prove_committed(
+        commit_narrowed(tables(&airs, &block), &config, Narrowing::Host),
+        &config,
+        honest(),
+    )
+    .expect("phase B alone");
+    for (stop, fail) in [(usize::MAX - 1, None), (1, None), (usize::MAX - 1, Some(0))] {
+        let case = format!("stop {stop}, fail {fail:?}");
+        let mut committed = commit_narrowed(tables(&airs, &block), &config, Narrowing::Host);
+        assert!(
+            committed.tables().iter().any(|t| t.narrow().is_some()),
+            "{case}: no narrow table to widen"
+        );
+        assert!(
+            committed.tables().iter().all(|t| !t.holds_widened()),
+            "{case}: phase A left a widening"
+        );
+        EARLY_FAIL_BIN.with(|bin| bin.set(fail));
+        let mut ran = 0;
+        for slot in 0..SIZES.len() {
+            let asked = AtomicUsize::new(0);
+            let stop_after = || asked.fetch_add(1, SeqCst) > stop.saturating_add(1);
+            ran += committed
+                .advance_group_local::<multilinear::whir_hash::WhirSponge>(
+                    slot,
+                    &config,
+                    &stop_after,
+                    true,
+                )
+                .0;
+            assert!(
+                committed.tables().iter().all(|t| !t.holds_widened()),
+                "{case}, group {slot}: a host widening outlived the early bins"
+            );
+        }
+        EARLY_FAIL_BIN.with(|bin| bin.set(None));
+        assert!(fail.is_some() || ran > 0, "{case}: no early bin ran");
+        let proved = prove_committed(committed, &config, honest()).expect("phase B");
+        assert_eq!(bytes(&proved), bytes(&reference), "{case}: the bytes moved");
+        verify_local(&airs, &block, &config, &proved).unwrap_or_else(|e| panic!("{case}: {e:?}"));
     }
 }

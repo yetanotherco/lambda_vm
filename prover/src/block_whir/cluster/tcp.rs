@@ -2520,17 +2520,20 @@ fn leaves_in_order<L, R>(
         .collect()
 }
 
+/// Bind as the reader hands it on: when it came in, and the frame.
+type BindFrame = (Instant, WireResult<AlignedVec>);
+
 /// Bind's channel on a worker. While it waits for Bind the worker runs its
 /// local bins and asks between bins whether Bind is in ([`Self::arrived`]);
 /// a Bind that comes then is kept for the wait ([`Self::take`]), which reads
 /// it before the channel.
 struct BindWait {
-    channel: Mutex<mpsc::Receiver<WireResult<AlignedVec>>>,
-    kept: Mutex<Option<WireResult<AlignedVec>>>,
+    channel: Mutex<mpsc::Receiver<BindFrame>>,
+    kept: Mutex<Option<BindFrame>>,
 }
 
 impl BindWait {
-    fn new(channel: mpsc::Receiver<WireResult<AlignedVec>>) -> Self {
+    fn new(channel: mpsc::Receiver<BindFrame>) -> Self {
         Self {
             channel: Mutex::new(channel),
             kept: Mutex::new(None),
@@ -2559,12 +2562,138 @@ impl BindWait {
         self.kept.lock().unwrap().is_some()
     }
 
-    /// Bind: the one kept, else the channel's next within `wait`.
-    fn take(&self, wait: Duration) -> Result<WireResult<AlignedVec>, mpsc::RecvTimeoutError> {
-        if let Some(bind) = self.kept.lock().unwrap().take() {
-            return Ok(bind);
+    /// Bind and when it came in: the one kept, else one already in the
+    /// channel, else the channel's next before `deadline`. The reader took
+    /// Bind within its own deadline, so one already in is honored whatever
+    /// the time now: an early bin that ran past `deadline` refuses no Bind
+    /// that came on time.
+    fn take(&self, deadline: Instant) -> Result<(Instant, AlignedVec), Error> {
+        let kept = self.kept.lock().unwrap().take();
+        let (at, bind) = match kept {
+            Some(frame) => frame,
+            None => {
+                let channel = self.channel.lock().unwrap();
+                match channel.try_recv() {
+                    Ok(frame) => frame,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        return Err(fail("the Bind reader is gone"));
+                    }
+                    Err(mpsc::TryRecvError::Empty) => channel
+                        .recv_timeout(wire::remaining(deadline).map_err(fail)?)
+                        .map_err(fail)?,
+                }
+            }
+        };
+        Ok((at, bind.map_err(fail)?))
+    }
+}
+
+/// The worker watchdog's phase and deadline ([`watch_deadline`] reads what
+/// this sends), moved by the attempt's events rather than by the worker's
+/// own progress: the commit deadline until every receipt is sent and Assign
+/// is checked; then Bind's; from Bind's arrival (or from the moment both
+/// were done, if Bind came first) the opening's. The committer, the Assign
+/// reader and the Bind reader each report their event as it happens, so
+/// early local bins in between never hold a deadline back, and a bin still
+/// running when Bind comes runs under the opening's deadline.
+struct Watch {
+    state: Mutex<WatchState>,
+}
+
+struct WatchState {
+    /// `None` once the attempt's body ended ([`WatchOpen`]): the watchdog
+    /// then sees its channel close and stops.
+    tx: Option<mpsc::Sender<(&'static str, Instant)>>,
+    commit: Instant,
+    bind: Instant,
+    open: Duration,
+    receipts: bool,
+    assign: bool,
+    /// When both the receipts and Assign were done.
+    ready: Option<Instant>,
+    /// When Bind came in.
+    arrived: Option<Instant>,
+}
+
+impl Watch {
+    fn new(
+        tx: mpsc::Sender<(&'static str, Instant)>,
+        commit: Instant,
+        bind: Instant,
+        open: Duration,
+    ) -> Self {
+        Self {
+            state: Mutex::new(WatchState {
+                tx: Some(tx),
+                commit,
+                bind,
+                open,
+                receipts: false,
+                assign: false,
+                ready: None,
+                arrived: None,
+            }),
         }
-        self.channel.lock().unwrap().recv_timeout(wait)
+    }
+
+    /// Every receipt sent.
+    fn receipts_sent(&self) {
+        self.update(|state| state.receipts = true);
+    }
+
+    /// Assign read and checked.
+    fn assign_checked(&self) {
+        self.update(|state| state.assign = true);
+    }
+
+    /// Bind in at `at` (the first report counts); returns the opening's
+    /// deadline: `open` from the later of `at` and the moment the receipts
+    /// and Assign were both done (now, if they are not).
+    fn bind_arrived(&self, at: Instant) -> Instant {
+        self.update(|state| {
+            state.arrived.get_or_insert(at);
+        });
+        let state = self.state.lock().unwrap();
+        let ready = state.ready.unwrap_or_else(Instant::now);
+        ready.max(state.arrived.unwrap_or(at)) + state.open
+    }
+
+    /// A later phase's deadline, sent as is.
+    fn send(&self, phase: &'static str, deadline: Instant) {
+        if let Some(tx) = &self.state.lock().unwrap().tx {
+            let _ = tx.send((phase, deadline));
+        }
+    }
+
+    /// The attempt's body ended: the watchdog stops.
+    fn close(&self) {
+        self.state.lock().unwrap().tx = None;
+    }
+
+    fn update(&self, event: impl FnOnce(&mut WatchState)) {
+        let mut state = self.state.lock().unwrap();
+        event(&mut state);
+        if state.receipts && state.assign && state.ready.is_none() {
+            state.ready = Some(Instant::now());
+        }
+        let next = match (state.ready, state.arrived) {
+            (Some(ready), Some(arrived)) => ("open", ready.max(arrived) + state.open),
+            (Some(_), None) => ("bind", state.bind),
+            (None, _) => ("commit", state.commit),
+        };
+        if let Some(tx) = &state.tx {
+            let _ = tx.send(next);
+        }
+    }
+}
+
+/// Closes [`Watch`]'s channel when dropped: at the end of the attempt's body,
+/// or as it unwinds.
+struct WatchOpen<'a>(&'a Watch);
+
+impl Drop for WatchOpen<'_> {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 
@@ -2575,12 +2704,11 @@ pub(in crate::block_whir) struct Worker<'a> {
     machines: usize,
     cards: Vec<usize>,
     commit_deadline: Instant,
-    open: Duration,
     startup: Duration,
     bind: BindWait,
     finished: Mutex<mpsc::Receiver<WireResult<()>>>,
     cancelled: &'a AtomicBool,
-    watchdog: mpsc::Sender<(&'static str, Instant)>,
+    watch: &'a Watch,
     clock: Clock,
 }
 
@@ -2777,17 +2905,13 @@ impl Worker<'_> {
         config: &multilinear::whir_chain::ChainConfig,
         (program, opts, format): (BlockProgram<'_>, &ProofOptions, &BlockFormat),
     ) -> Result<(), Error> {
+        // The watchdog is on Bind's deadline since the receipts and Assign
+        // ([`Watch`]), and on the opening's from Bind's arrival.
         let bind_deadline = self.commit_deadline + self.startup;
-        let _ = self.watchdog.send(("bind", bind_deadline));
         self.clock.mark("wait-bind");
-        let bind_bytes = self
-            .bind
-            .take(wire::remaining(bind_deadline).map_err(fail)?)
-            .map_err(fail)?
-            .map_err(fail)?;
+        let (arrived, bind_bytes) = self.bind.take(bind_deadline)?;
         self.clock.mark("bind-received");
-        let deadline = Instant::now() + self.open;
-        let _ = self.watchdog.send(("open", deadline));
+        let deadline = self.watch.bind_arrived(arrived);
         let bind: Bind = wire::decode(&bind_bytes).map_err(fail)?;
         let mut post = multilinear::whir_hash::whir_sponge();
         if bind.plan.statement != plan.statement
@@ -3081,7 +3205,7 @@ impl Worker<'_> {
             .map_err(fail)?;
         self.clock.mark("opened-all-sent");
         let finish_deadline = deadline + self.startup;
-        let _ = self.watchdog.send(("finish", finish_deadline));
+        self.watch.send("finish", finish_deadline);
         self.clock.mark("wait-finish");
         self.finished
             .lock()
@@ -3200,7 +3324,7 @@ pub(in crate::block_whir) fn fault_pause(name: &str) {
 }
 
 fn watch_deadline(
-    socket: &Connection,
+    close: &(dyn Fn() + Sync),
     cancelled: &AtomicBool,
     deadlines: mpsc::Receiver<(&'static str, Instant)>,
     mut phase: &'static str,
@@ -3214,7 +3338,7 @@ fn watch_deadline(
         }
     }
     cancelled.store(true, Ordering::Relaxed);
-    socket.close();
+    close();
     eprintln!("CLUSTER TCP: worker {phase} deadline expired");
     // Ordinary cancellation unwinds the attempt and drops its card allocations.
     // If the task is stuck in a driver call, exit so the OS and driver can reclaim them.
@@ -3636,6 +3760,14 @@ fn serve_attempt(
     // Automatic cuts start once the job's private input has been checked.
     let auto = start.cuts.is_empty();
     let early_late = range::LateCut::new(commit_deadline);
+    let (watchdog, deadlines) = mpsc::channel();
+    let watch = Watch::new(
+        watchdog,
+        commit_deadline,
+        commit_deadline + topology.startup,
+        topology.open,
+    );
+    let watch = &watch;
     let result = std::thread::scope(|scope| {
         let early = auto.then(|| {
             let (inputs, early_late, cancelled) = (&inputs, &early_late, &cancelled);
@@ -3661,8 +3793,17 @@ fn serve_attempt(
             })
         });
         let mut close = CloseOnDrop(std::slice::from_ref(socket));
-        let (watchdog, deadlines) = mpsc::channel();
-        scope.spawn(|| watch_deadline(socket, &cancelled, deadlines, "commit", commit_deadline));
+        // The watchdog's channel closes when this attempt's body ends.
+        let _watching = WatchOpen(watch);
+        scope.spawn(|| {
+            watch_deadline(
+                &|| socket.close(),
+                &cancelled,
+                deadlines,
+                "commit",
+                commit_deadline,
+            )
+        });
         let (atx, assign) = mpsc::sync_channel(1);
         let (btx, bind) = mpsc::sync_channel(1);
         let (ftx, finished) = mpsc::sync_channel(1);
@@ -3684,12 +3825,16 @@ fn serve_attempt(
                     &[Kind::Bind],
                 )
                 .map(|(_, _, bytes)| bytes);
+            let at = Instant::now();
             if message.is_err() {
                 cancelled.store(true, Ordering::Relaxed);
-                let _ = btx.send(message);
+                let _ = btx.send((at, message));
                 return;
             }
-            if btx.send(message).is_err() {
+            // The opening's deadline runs from here, whatever the worker is
+            // doing (an early local bin may still be on the card).
+            watch.bind_arrived(at);
+            if btx.send((at, message)).is_err() {
                 return;
             }
             let finish = reader
@@ -3715,12 +3860,11 @@ fn serve_attempt(
                 machines: topology.workers() + 1,
                 cards,
                 commit_deadline,
-                open: topology.open,
                 startup: topology.startup,
                 bind: BindWait::new(bind),
                 finished: Mutex::new(finished),
                 cancelled,
-                watchdog,
+                watch,
                 clock,
             };
             let trace_seed = start.trace_seed;
@@ -4904,7 +5048,13 @@ fn serve_assigned(
         // Read Assign beside the final commits and receipts. The leaf starts
         // at Bind ([`Worker::open_sent`]).
         let take_assign = &take_assign;
-        let early = scope.spawn(move || with_settings(settings, || take_assign(&assign)));
+        let early = scope.spawn(move || {
+            let assigned = with_settings(settings, || take_assign(&assign));
+            if assigned.is_ok() {
+                worker.watch.assign_checked();
+            }
+            assigned
+        });
         let mut sent = owner_receipts(
             worker,
             job,
@@ -4915,6 +5065,7 @@ fn serve_assigned(
             counts_check,
         )
         .inspect_err(|_| abandon.store(true, Ordering::Relaxed))?;
+        worker.watch.receipts_sent();
         // The card is idle until Bind: the local bins phase A left run now.
         worker.advance_local_until_bind(&mut sent, &format.chain_config(&[]));
         let (plan, leaf_statement, indices, config) = early
@@ -5820,7 +5971,10 @@ mod tests {
 
     /// The worker asks between its early local bins whether Bind is in: a
     /// Bind that comes then is kept, and the wait for Bind reads it first and
-    /// once; a closed channel stops the bins and fails the wait.
+    /// once, with the time it came in. A Bind the reader took on time is
+    /// honored after Bind's deadline (an early bin ran past it), kept or
+    /// still in the channel; a closed channel stops the bins and fails the
+    /// wait.
     #[test]
     fn a_bind_that_arrives_during_the_early_bins_is_kept_for_the_wait() {
         let bytes = |word: &[u8]| {
@@ -5828,34 +5982,86 @@ mod tests {
             bytes.extend_from_slice(word);
             bytes
         };
+        let soon = || Instant::now() + Duration::from_millis(5);
         let (tx, rx) = mpsc::channel();
         let bind = BindWait::new(rx);
         assert!(!bind.arrived(), "nothing in: the bins go on");
         assert!(!bind.kept());
-        assert!(matches!(
-            bind.take(Duration::from_millis(5)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ));
-        tx.send(Ok(bytes(b"first"))).unwrap();
-        tx.send(Ok(bytes(b"second"))).unwrap();
+        assert!(bind.take(soon()).is_err(), "nothing in by the deadline");
+        let (first, second) = (Instant::now(), Instant::now());
+        tx.send((first, Ok(bytes(b"first")))).unwrap();
+        tx.send((second, Ok(bytes(b"second")))).unwrap();
         assert!(bind.arrived(), "Bind in: the bins stop");
         assert!(bind.kept());
         assert!(bind.arrived(), "a kept Bind stays in");
-        let taken = |bind: &BindWait| {
-            bind.take(Duration::from_millis(5))
-                .expect("a Bind")
-                .expect("its bytes")
-        };
-        assert_eq!(taken(&bind).as_slice(), b"first", "the kept Bind first");
+        let past = Instant::now() - Duration::from_millis(1);
+        let (at, taken) = bind.take(past).expect("the kept Bind, past the deadline");
+        assert_eq!((at, taken.as_slice()), (first, &b"first"[..]));
         assert!(!bind.kept(), "read once");
-        assert_eq!(taken(&bind).as_slice(), b"second", "then the channel");
+        let (at, taken) = bind
+            .take(past)
+            .expect("one in the channel, past the deadline");
+        assert_eq!((at, taken.as_slice()), (second, &b"second"[..]));
         drop(tx);
         assert!(bind.arrived(), "a closed channel stops the bins");
         assert!(!bind.kept());
-        assert!(matches!(
-            bind.take(Duration::from_millis(5)),
-            Err(mpsc::RecvTimeoutError::Disconnected)
-        ));
+        assert!(
+            bind.take(soon()).is_err(),
+            "a closed channel fails the wait"
+        );
+    }
+
+    /// The watchdog against a worker whose early local bins run past the
+    /// commit deadline: receipts and Assign on time move it to Bind's
+    /// deadline whatever the bins are doing, and Bind's arrival (a bin still
+    /// on the card) to the opening's, counted from that arrival. A worker
+    /// whose receipts are not all sent by the commit deadline is still cut,
+    /// even if Assign and Bind came.
+    #[test]
+    fn early_bins_past_the_commit_deadline_keep_a_timely_worker() {
+        let run = |receipts: bool| {
+            let commit = Instant::now() + Duration::from_millis(100);
+            let (tx, deadlines) = mpsc::channel();
+            let watch = Watch::new(
+                tx,
+                commit,
+                commit + Duration::from_secs(60),
+                Duration::from_secs(60),
+            );
+            let closed = AtomicBool::new(false);
+            let cancelled = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    watch_deadline(
+                        &|| closed.store(true, Ordering::SeqCst),
+                        &cancelled,
+                        deadlines,
+                        "commit",
+                        commit,
+                    )
+                });
+                watch.assign_checked();
+                if receipts {
+                    watch.receipts_sent();
+                }
+                // An early bin crosses the old commit deadline.
+                std::thread::sleep(Duration::from_millis(250));
+                let cut = closed.load(Ordering::SeqCst);
+                // Bind comes while the bin is still on the card.
+                let arrived = Instant::now();
+                let open = watch.bind_arrived(arrived);
+                if receipts {
+                    assert_eq!(open, arrived + Duration::from_secs(60));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                let cut = cut || closed.load(Ordering::SeqCst);
+                // The attempt's body ends: the watchdog stops.
+                watch.close();
+                (cut, cancelled.load(Ordering::SeqCst))
+            })
+        };
+        assert_eq!(run(true), (false, false), "a timely worker was cut");
+        assert_eq!(run(false), (true, true), "late receipts were not cut");
     }
 
     #[test]

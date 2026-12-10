@@ -144,6 +144,11 @@ where
         let mut ran = 0usize;
         let outcome = (|| {
             if started.prover.is_none() {
+                // Bind may have come during the upload: ask before the plan
+                // is built and the interactions lowered.
+                if stop() {
+                    return Ok(());
+                }
                 started.prover = Some(batched::LocalProver::new(
                     tables,
                     &local.buses,
@@ -173,11 +178,16 @@ where
             }
             Ok::<_, MlError>(())
         })();
+        // Whatever ended the bins (all run, a stop, a failed bin): the device
+        // factors, the store and any host widening of narrow or record
+        // columns (a tree the card declined reads them on the host) go, so
+        // nothing the bins made outlives them until the group's turn.
         for table in tables.iter_mut() {
             table.trace().release_device();
             if store.is_some() {
                 table.clear_resident();
             }
+            table.drop_widened();
         }
         drop(store);
         let secs = tick.elapsed().as_secs_f64();
