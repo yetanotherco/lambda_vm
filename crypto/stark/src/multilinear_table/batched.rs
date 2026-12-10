@@ -200,7 +200,10 @@ pub fn argue_plan_packed(shapes: &[ArgueShape], bin_log_cells: u8, pack: GkrPack
     let chunks: Vec<Chunking> = shapes.iter().map(|shape| chunking(shape, pack)).collect();
     let unit = |t: usize| chunks[t].cells(&shapes[t]);
     let mut order: Vec<usize> = (0..shapes.len()).collect();
-    order.sort_by(|&a, &b| unit(b).cmp(&unit(a)).then(a.cmp(&b)));
+    let canon = canon_bin_order();
+    if canon == 0 {
+        order.sort_by(|&a, &b| unit(b).cmp(&unit(a)).then(a.cmp(&b)));
+    }
     // (tables, cells used, open to more)
     let mut bins: Vec<(Vec<usize>, u128, bool)> = Vec::new();
     for t in order {
@@ -208,6 +211,12 @@ pub fn argue_plan_packed(shapes: &[ArgueShape], bin_log_cells: u8, pack: GkrPack
         if cells >= cap {
             bins.push((vec![t], cells, false));
             continue;
+        }
+        if canon == 2 {
+            // Next-fit: a bin the next unit overflows closes for good.
+            for bin in bins.iter_mut().filter(|bin| bin.2 && bin.1 + cells > cap) {
+                bin.2 = false;
+            }
         }
         match bins
             .iter_mut()
@@ -233,6 +242,24 @@ pub fn argue_plan_packed(shapes: &[ArgueShape], bin_log_cells: u8, pack: GkrPack
         num_vars: shapes.iter().map(|s| s.num_vars).max().unwrap_or(0),
         degree: shapes.iter().map(|s| s.degree).max().unwrap_or(2),
     }
+}
+
+/// MEASUREMENT ONLY (Run C): `LAMBDA_VM_ARGUE_BIN_ORDER`, read once. Unset:
+/// today's first-fit-decreasing. `canon`: units in table order (the group's
+/// member order), first-fit under the same cap. `next`: table order, next-fit.
+fn canon_bin_order() -> u8 {
+    static ORDER: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ORDER.get_or_init(|| {
+        let v = match std::env::var("LAMBDA_VM_ARGUE_BIN_ORDER").as_deref() {
+            Ok("canon") => 1,
+            Ok("next") => 2,
+            _ => 0,
+        };
+        if v != 0 {
+            eprintln!("RUNC ARGUE BIN ORDER: {}", if v == 1 { "canon first-fit" } else { "canon next-fit" });
+        }
+        v
+    })
 }
 
 /// The batched argue's messages.
