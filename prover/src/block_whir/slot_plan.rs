@@ -1958,6 +1958,225 @@ mod tests {
         }
     }
 
+    /// Piece 8a: the ACTUAL host planner over each group of the saved slot statements (canonical
+    /// order): the classes `ClassTables::split` / `all`, `argue_plan_packed` at the format's cap and
+    /// packing, `ladder_steps` at its ladder. Prints slot -> member order, trees, bins, degrees, rounds,
+    /// halves and absorb-segment lengths per group, and the block totals.
+    #[test]
+    #[ignore = "route-2 piece 8a: needs CENSUS_ELF + CENSUS_FILES (slot-packed proofs)"]
+    fn route2_piece8a_planner_counts() {
+        use crate::lfm::levels_file::BlockLevelsFile;
+        use multilinear::gkr_lockstep::ladder_steps;
+        use stark::multilinear_table::batched::ClassTables;
+        use stark::multilinear_table::{ArgueShape, argue_plan_packed};
+        let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let frame_of = |st: &crate::block_whir::OwnedBlockStatement| {
+            crate::block_whir::block_frame(st.view(), &elf, &opts, &format).expect("frame")
+        };
+        for path in std::env::var("CENSUS_FILES")
+            .expect("CENSUS_FILES")
+            .split(':')
+        {
+            let bytes = std::fs::read(path).expect("proof");
+            let mut st = BlockLevelsFile::from_published(&bytes, None)
+                .or_else(|_| BlockLevelsFile::from_range_published(&bytes, None))
+                .expect("decode")
+                .1
+                .statement;
+            let frame = frame_of(&st);
+            let canon = super::canonical_order(&super::frame_labels(&frame));
+            st.groups =
+                super::stated_groups(&st.groups, &canon, frame.local_base.unwrap_or(usize::MAX));
+            let frame = frame_of(&st);
+            let block = block_of(path);
+            let multilinear::whir_chain::ArgueFormat::Batched {
+                bin_log_cells,
+                pack,
+                ladder,
+            } = frame.config.format.argue
+            else {
+                panic!("batched")
+            };
+            println!("R2P8A FILE {block} cap 2^{bin_log_cells} pack {pack:?} ladder {ladder:?}");
+            let buses: &[u64] = if frame.local_base.is_some() {
+                &crate::tables::local_bytes::LOCAL_BUSES
+            } else {
+                &[]
+            };
+            let refs = frame.airs.air_refs();
+            let classes = super::frame_classes(&frame);
+            // (global bins, local bins, rounds, halves) for the block, and for its variable groups.
+            let mut tot = [0usize; 4];
+            let mut var = [0usize; 6];
+            let mut var_groups = 0usize;
+            let mut at = 0usize;
+            for (g, &size) in frame.sizes.iter().enumerate() {
+                let members = &frame.order[at..at + size];
+                at += size;
+                let class = classes[g].unwrap_or('-');
+                let layouts: Vec<_> = members
+                    .iter()
+                    .map(|&air| {
+                        let (w, v) = frame.shapes[air];
+                        crate::multilinear_prove::layout_of(refs[air], w, v).expect("layout")
+                    })
+                    .collect();
+                let statements: Vec<_> = layouts.iter().map(|l| l.statement()).collect();
+                let kinds: Vec<String> =
+                    members.iter().map(|&a| kind_of(refs[a].name())).collect();
+                // Slot index of each member in the class list's record order (piece 7's rule).
+                let mut slot_of = vec![usize::MAX; size];
+                if let Some(c) = classes[g] {
+                    let mut base = 0usize;
+                    for (kind, slots) in class_list(c) {
+                        let mut taken = 0;
+                        for i in 0..size {
+                            if taken == slots {
+                                break;
+                            }
+                            if slot_of[i] == usize::MAX && kinds[i] == kind {
+                                slot_of[i] = base + taken;
+                                taken += 1;
+                            }
+                        }
+                        base += slots;
+                    }
+                }
+                let n_kecc = kinds.iter().filter(|k| *k == "KECCAK_RND").count();
+                let variable =
+                    matches!(class, 'W' | 'F' | 'P') || (class == 'K' && n_kecc < 5);
+                let is_local =
+                    stark::multilinear_block::group_is_local(&statements, buses);
+                let full_shapes: Vec<ArgueShape> = statements.iter().map(ArgueShape::of).collect();
+                let nmax = full_shapes.iter().map(|s| s.num_vars).max().unwrap_or(0);
+                let dmax = full_shapes.iter().map(|s| s.degree).max().unwrap_or(2);
+                let factors: usize = statements.iter().map(|s| s.kinds.len()).sum();
+                let order: String = (0..size)
+                    .map(|i| {
+                        format!(
+                            "{}{}:{}@{}",
+                            if slot_of[i] == usize::MAX { "?".to_string() } else { format!("s{}", slot_of[i]) },
+                            "",
+                            kinds[i],
+                            frame.shapes[members[i]].1
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                println!(
+                    "R2P8A G {block} g{g} class {class} tables {size} local {is_local} nmax {nmax} dmax {dmax} factors {factors} variable {variable} | {order}"
+                );
+                let streams: Vec<(&str, ClassTables<'_>)> = if is_local {
+                    vec![
+                        ("L", ClassTables::split(&statements, buses, true)),
+                        ("G", ClassTables::split(&statements, buses, false)),
+                    ]
+                } else {
+                    vec![("G", ClassTables::all(&statements))]
+                };
+                let mut g_payload = 2 * 0usize;
+                let mut g_draws = 0usize;
+                let mut claims = 0usize;
+                for (name, split) in &streams {
+                    let cs = split.statements(&statements).expect("class statements");
+                    let shapes: Vec<ArgueShape> = cs.iter().map(ArgueShape::of).collect();
+                    let plan = argue_plan_packed(&shapes, bin_log_cells, pack);
+                    claims += split.members.len();
+                    let (mut rounds, mut halves, mut steps5, mut nsteps) = (0, 0, 0, 0);
+                    let mut segs: BTreeMap<usize, usize> = BTreeMap::new();
+                    let mut bin_text = Vec::new();
+                    for bin in &plan.bins {
+                        let mut iv = Vec::new();
+                        for &t in bin {
+                            for _ in 0..plan.chunks[t].count {
+                                iv.push(plan.tree_vars(t));
+                            }
+                        }
+                        let steps = ladder_steps(&iv, ladder);
+                        let r: usize = steps.iter().map(|s| s.parent).sum();
+                        let h: usize = steps.iter().map(|s| s.halves()).sum();
+                        rounds += r;
+                        halves += h;
+                        nsteps += steps.len();
+                        steps5 += steps.iter().filter(|s| s.draws_second_challenge()).count();
+                        *segs.entry(2 * iv.len()).or_default() += 1;
+                        g_payload += 2 * iv.len();
+                        for s in &steps {
+                            g_payload += s.parent * s.degree + 4 * s.halves();
+                            g_draws += 1 + s.parent + 1 + usize::from(s.draws_second_challenge());
+                            if s.parent > 0 {
+                                *segs.entry(s.degree).or_default() += s.parent;
+                            }
+                            *segs.entry(4 * s.halves()).or_default() += 1;
+                        }
+                        bin_text.push(format!(
+                            "[{}|H{}|st{}|r{}|h{}]",
+                            bin.iter()
+                                .map(|&t| {
+                                    let c = plan.chunks[t].count;
+                                    let m = split.members[t];
+                                    if c > 1 { format!("{m}x{c}") } else { format!("{m}") }
+                                })
+                                .collect::<Vec<_>>()
+                                .join(","),
+                            iv.iter().max().unwrap_or(&0),
+                            steps.len(),
+                            r,
+                            h
+                        ));
+                    }
+                    for (t, ch) in plan.chunks.iter().enumerate() {
+                        let _ = t;
+                        g_draws += ch.combine_vars();
+                    }
+                    println!(
+                        "R2P8A S {block} g{g} {class} {name} members {} trees {} bins {} steps {nsteps} (double {steps5}) rounds {rounds} halves {halves} segs(ext:count) {segs:?} | {}",
+                        split.members.len(),
+                        plan.trees(),
+                        plan.bins.len(),
+                        bin_text.join(" ")
+                    );
+                    if *name == "L" {
+                        tot[1] += plan.bins.len();
+                    } else {
+                        tot[0] += plan.bins.len();
+                    }
+                    tot[2] += rounds;
+                    tot[3] += halves;
+                    if variable {
+                        var[0] += plan.bins.len();
+                        var[1] += rounds;
+                        var[2] += halves;
+                    }
+                }
+                // xi, pairs, lambda, the constraint sumcheck, the factors.
+                g_payload += 2 * claims + nmax * dmax + factors;
+                g_draws += nmax + 1 + nmax;
+                if variable {
+                    var_groups += 1;
+                    var[3] += g_payload;
+                    var[4] += g_draws;
+                }
+                var[5] += 0;
+            }
+            println!(
+                "R2P8A TOTAL {block} classes {} bins global {} + local {} rounds {} halves {} | variable groups {var_groups}: bins {} rounds {} halves {} payloads {} draws {}",
+                classes.iter().map(|c| c.unwrap_or('-')).collect::<String>(),
+                tot[0],
+                tot[1],
+                tot[2],
+                tot[3],
+                var[0],
+                var[1],
+                var[2],
+                var[3],
+                var[4]
+            );
+        }
+    }
+
     #[test]
     fn a_kind_past_every_class_list_has_no_class() {
         let t = |k: &str, v: usize| (k.to_string(), v);
