@@ -1,0 +1,55 @@
+002-25475471 g5: 7 tables, n_stack 27, polys 4, bins(w4) 3 sizes [2, 2, 3], C-segment 5208 B
+002-25475471 g6: 31 tables, n_stack 27, polys 4, bins(w4) 3 sizes [2, 5, 24], C-segment 145848 B
+002-25475471 g12: 10 tables, n_stack 27, polys 4, bins(w4) 3 sizes [2, 2, 6], C-segment 127560 B
+002-25475471 g13: 25 tables, n_stack 27, polys 3, bins(w4) 2 sizes [7, 18], C-segment 33192 B
+002-25475471 g14: 77 tables, n_stack 26, polys 1, bins(w4) 1 sizes [77], C-segment 13416 B
+003-25481021 g8: 7 tables, n_stack 27, polys 4, bins(w4) 3 sizes [2, 2, 3], C-segment 5208 B
+003-25481021 g12: 5 tables, n_stack 27, polys 2, bins(w4) 2 sizes [2, 3], C-segment 2904 B
+003-25481021 g13: 9 tables, n_stack 27, polys 4, bins(w4) 3 sizes [2, 2, 5], C-segment 125640 B
+003-25481021 g14: 25 tables, n_stack 27, polys 3, bins(w4) 2 sizes [8, 17], C-segment 33192 B
+003-25481021 g18: 7 tables, n_stack 27, polys 4, bins(w4) 3 sizes [2, 2, 3], C-segment 5208 B
+003-25481021 g19: 8 tables, n_stack 27, polys 4, bins(w4) 3 sizes [2, 2, 4], C-segment 5904 B
+003-25481021 g20: 8 tables, n_stack 27, polys 4, bins(w4) 3 sizes [2, 2, 4], C-segment 5952 B
+003-25481021 g24: 8 tables, n_stack 27, polys 4, bins(w4) 3 sizes [2, 2, 4], C-segment 6336 B
+003-25481021 g28: 10 tables, n_stack 27, polys 4, bins(w4) 3 sizes [2, 2, 6], C-segment 127560 B
+003-25481021 g29: 30 tables, n_stack 27, polys 4, bins(w4) 3 sizes [6, 10, 14], C-segment 35688 B
+003-25481021 g30: 79 tables, n_stack 27, polys 1, bins(w4) 1 sizes [79], C-segment 13608 B
+004-26427147 g4: 8 tables, n_stack 27, polys 4, bins(w4) 3 sizes [2, 2, 4], C-segment 5472 B
+004-26427147 g6: 9 tables, n_stack 27, polys 4, bins(w4) 3 sizes [2, 2, 5], C-segment 5448 B
+004-26427147 g10: 33 tables, n_stack 27, polys 4, bins(w4) 3 sizes [5, 11, 17], C-segment 123600 B
+004-26427147 g14: 9 tables, n_stack 27, polys 4, bins(w4) 3 sizes [2, 2, 5], C-segment 5760 B
+004-26427147 g16: 9 tables, n_stack 27, polys 4, bins(w4) 3 sizes [2, 2, 5], C-segment 5880 B
+004-26427147 g17: 9 tables, n_stack 27, polys 4, bins(w4) 3 sizes [2, 2, 5], C-segment 6048 B
+004-26427147 g18: 8 tables, n_stack 27, polys 4, bins(w4) 3 sizes [2, 2, 4], C-segment 5784 B
+004-26427147 g21: 5 tables, n_stack 27, polys 3, bins(w4) 2 sizes [2, 3], C-segment 3264 B
+004-26427147 g23: 20 tables, n_stack 27, polys 4, bins(w4) 3 sizes [3, 7, 10], C-segment 82296 B
+004-26427147 g24: 18 tables, n_stack 27, polys 4, bins(w4) 2 sizes [3, 15], C-segment 72912 B
+004-26427147 g26: 81 tables, n_stack 26, polys 1, bins(w4) 1 sizes [81], C-segment 13608 B
+
+PAIRS same (kind,n) in two tail contexts: 348
+  differs in binmates_w4: 285/348 (82%)
+  differs in binmates_w8: 290/348 (83%)
+  differs in cphase: 177/348 (51%)
+  differs in npolys: 51/348 (15%)
+  differs in nstack: 67/348 (19%)
+  differs in place: 226/348 (65%)
+  differs in pos: 208/348 (60%)
+
+as is: n_stack 27 polys 4
+  MEM_LOAD8[0]     2^21 w8     place (0, 0) bin 2 binsize 3 C-phase 0
+  CPU[6]           2^21 w42    place (0, 16777216) bin 0 binsize 2 C-phase 0
+  CPU[7]           2^21 w42    place (0, 104857600) bin 0 binsize 2 C-phase 48
+  MEM_STORE8[0]    2^21 w12    place (1, 58720256) bin 2 binsize 3 C-phase 32
+  CPU[8]           2^21 w42    place (1, 83886080) bin 1 binsize 2 C-phase 0
+  SHIFT[0]         2^21 w29    place (2, 37748736) bin 2 binsize 3 C-phase 48
+  CPU[9]           2^21 w42    place (2, 98566144) bin 1 binsize 2 C-phase 40
+
+MUL 2^14 prepended: n_stack 27 polys 4
+  MUL[x]           2^14 w26    place (0, 0) bin 2 binsize 4 C-phase 0
+  MEM_LOAD8[0]     2^21 w8     place (0, 2097152) bin 2 binsize 4 C-phase 48
+  CPU[6]           2^21 w42    place (0, 18874368) bin 0 binsize 2 C-phase 48
+  CPU[7]           2^21 w42    place (0, 106954752) bin 0 binsize 2 C-phase 32
+  MEM_STORE8[0]    2^21 w12    place (1, 60817408) bin 2 binsize 4 C-phase 16
+  CPU[8]           2^21 w42    place (1, 85983232) bin 1 binsize 2 C-phase 48
+  SHIFT[0]         2^21 w29    place (2, 39845888) bin 2 binsize 4 C-phase 32
+  CPU[9]           2^21 w42    place (2, 100663296) bin 1 binsize 2 C-phase 24
