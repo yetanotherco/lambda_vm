@@ -880,6 +880,7 @@ pub(crate) fn class_list(class: char) -> Vec<(&'static str, usize)> {
 /// A group's class from its tables (kind, log height) and its stack's polynomial count, in priority K, C,
 /// E, P, W, F; `None` when no class admits it. W only at the walk's pinned [`MAXP`] polynomials: a group of
 /// walk kinds below it is a finish group (the packer closes walk groups full, and both sides must agree).
+/// F only at most [`MAXP`] polynomials (the F certificate's cell budget).
 pub(crate) fn class_of(tables: &[(String, usize)], polys: usize) -> Option<char> {
     let only = |f: &dyn Fn(&(String, usize)) -> bool| tables.iter().all(f);
     let n = tables.len();
@@ -910,7 +911,10 @@ pub(crate) fn class_of(tables: &[(String, usize)], polys: usize) -> Option<char>
     if polys == MAXP && only(&|t| WALK_KINDS.contains(&t.0.as_str())) && fits('W') {
         return Some('W');
     }
-    if fits('F') {
+    // F only within the walk's [`MAXP`] polynomials: the F certificate's premise (at most `MAXP` stack
+    // polynomials, so at most `MAXP · 2^cap` raw cells). A finish table that alone needs more is no
+    // class's group (`slot_schedule` refuses it) rather than an uncertified F group.
+    if polys <= MAXP && fits('F') {
         return Some('F');
     }
     None
@@ -3433,6 +3437,33 @@ mod tests {
         assert_eq!(class_of(&vec![t("BYTEWISE", 18); 9], 4), None);
         // A kind no list names.
         assert_eq!(class_of(&[t("NOT_A_KIND", 10)], 4), None);
+    }
+
+    /// The F certificate's cell budget is enforced at classification: a finish group over [`MAXP`]
+    /// stack polynomials has no class, so `slot_schedule` refuses it and the packer labels it outside F,
+    /// on both sides; at [`MAXP`] it is F.
+    #[test]
+    fn an_f_group_over_the_cell_budget_has_no_class() {
+        let t = |k: &str, v: usize| (k.to_string(), v);
+        // (One SHIFT at exactly MAXP polynomials is a walk group; two LT are past the walk list.)
+        assert_eq!(class_of(&[t("SHIFT", 20)], 2), Some('F'));
+        assert_eq!(class_of(&[t("LT", 19), t("LT", 18)], MAXP), Some('F'));
+        assert_eq!(class_of(&[t("SHIFT", 26)], MAXP + 1), None);
+        assert_eq!(class_of(&[t("LT", 19), t("LT", 18)], MAXP + 1), None);
+        let cap = multilinear::whir_chain::StackVars::new(27).expect("cap");
+        // SHIFT is 29 columns: 29 · 2^22 cells fit one 2^27 polynomial; 29 · 2^26 need 15.
+        let small = labels_of_groups(&[vec![("SHIFT".to_string(), 29, 22)]], cap).expect("labels");
+        assert_eq!(small, vec![class_label('F', 0).expect("label")]);
+        let big = labels_of_groups(&[vec![("SHIFT".to_string(), 29, 26)]], cap).expect("labels");
+        assert!(
+            big[0] < 1 << CLASS_RANK_BITS,
+            "no class: below the class labels"
+        );
+        // The certificate's G is exactly MAXP polynomials of the widest stack.
+        assert_eq!(
+            (MAXP as u128) << multilinear::whir_chain::StackVars::WIDEST,
+            1u128 << 29
+        );
     }
 
     /// Labels sort into the canonical order: no class first, then K C W E F P, each class in close
