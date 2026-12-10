@@ -4475,7 +4475,7 @@ pub(crate) fn prove_block_whir_with(
     deviations: &Deviations,
 ) -> Result<(BlockWhirProof, BlockStamps), Error> {
     prove_block_whir_inner(
-        elf_bytes,
+        elf_bytes.into(),
         private_inputs,
         proof_options,
         format,
@@ -4538,7 +4538,7 @@ pub(crate) fn prove_block_whir_local_with(
         ));
     }
     prove_block_whir_inner(
-        elf_bytes,
+        elf_bytes.into(),
         private_inputs,
         proof_options,
         format,
@@ -4564,7 +4564,7 @@ pub fn prove_block_whir_local_observed_groups(
     on_group: GroupObserver<'_>,
 ) -> Result<(BlockWhirProof, BlockStamps), Error> {
     prove_block_whir_local_observed_early(
-        elf_bytes,
+        elf_bytes.into(),
         private_inputs,
         proof_options,
         format,
@@ -4582,7 +4582,7 @@ pub fn prove_block_whir_local_observed_groups(
 /// equal. The proof is the same.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prove_block_whir_local_observed_early(
-    elf_bytes: &[u8],
+    program: BlockProgram<'_>,
     private_inputs: &[u8],
     proof_options: &ProofOptions,
     format: &BlockFormat,
@@ -4597,7 +4597,7 @@ pub(crate) fn prove_block_whir_local_observed_early(
         ));
     }
     prove_block_whir_inner(
-        elf_bytes,
+        program,
         private_inputs,
         proof_options,
         format,
@@ -4636,7 +4636,7 @@ pub fn prove_block_whir_observed_groups(
     on_group: GroupObserver<'_>,
 ) -> Result<(BlockWhirProof, BlockStamps), Error> {
     prove_block_whir_observed_early(
-        elf_bytes,
+        elf_bytes.into(),
         private_inputs,
         proof_options,
         format,
@@ -4652,7 +4652,7 @@ pub fn prove_block_whir_observed_groups(
 /// it. The proof is the same.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prove_block_whir_observed_early(
-    elf_bytes: &[u8],
+    program: BlockProgram<'_>,
     private_inputs: &[u8],
     proof_options: &ProofOptions,
     format: &BlockFormat,
@@ -4662,7 +4662,7 @@ pub(crate) fn prove_block_whir_observed_early(
     on_group: GroupObserver<'_>,
 ) -> Result<(BlockWhirProof, BlockStamps), Error> {
     prove_block_whir_inner(
-        elf_bytes,
+        program,
         private_inputs,
         proof_options,
         format,
@@ -4732,7 +4732,7 @@ pub(crate) fn prove_block_whir_observed_with(
     on_statement: StatementObserver<'_>,
 ) -> Result<(BlockWhirProof, BlockStamps), Error> {
     prove_block_whir_inner(
-        elf_bytes,
+        elf_bytes.into(),
         private_inputs,
         proof_options,
         format,
@@ -4743,6 +4743,11 @@ pub(crate) fn prove_block_whir_observed_with(
         &|_| {},
     )
     .and_then(todays)
+}
+
+/// The process's one-time pool lock duration, or zero before locking.
+pub fn pinned_pool_lock_seconds() -> f64 {
+    multilinear::pinned::stats().map_or(0.0, |pool| pool.lock_seconds)
 }
 
 /// Arm the page-locked pool before the block's build and commits.
@@ -4780,7 +4785,7 @@ fn inproc_workers() -> Result<Option<multilinear_block::InprocWorkers>, Error> {
 
 #[allow(clippy::too_many_arguments)]
 fn prove_block_whir_inner(
-    elf_bytes: &[u8],
+    program: BlockProgram<'_>,
     private_inputs: &[u8],
     proof_options: &ProofOptions,
     format: &BlockFormat,
@@ -4811,9 +4816,16 @@ fn prove_block_whir_inner(
     // `LAMBDA_VM_CARD_ROWS` (the card-built rows): the card keeps no logs from
     // another prove, keeps this one's only until it ends, and the line below
     // counts this one's uploads alone.
+    struct CardRowsGuard;
+    impl Drop for CardRowsGuard {
+        fn drop(&mut self) {
+            multilinear::gpu::card_rows_end();
+        }
+    }
     multilinear::gpu::card_rows_begin();
+    let card_rows = CardRowsGuard;
     let proved = prove_block_whir_body(
-        elf_bytes,
+        program,
         private_inputs,
         proof_options,
         format,
@@ -4830,7 +4842,7 @@ fn prove_block_whir_inner(
     if let Some(peak) = multilinear::gpu::card_reserved_peak() {
         eprintln!("BLOCK CARD LEDGER PEAK: {peak} B promised at most in this process");
     }
-    multilinear::gpu::card_rows_end();
+    drop(card_rows);
     // The base is proved: the pool's free bytes are no longer room for its
     // allocations, and later readings (the recursion's) count them again.
     multilinear::pinned::retire_netting();
@@ -4864,7 +4876,7 @@ fn prove_block_whir_inner(
         return proved;
     }
     let (proof, stamps) = proved?;
-    verify_cluster_base(&proof, elf_bytes, proof_options, format)?;
+    verify_cluster_base(&proof, program.elf, proof_options, format)?;
     Ok((proof, stamps))
 }
 
@@ -4930,7 +4942,7 @@ pub(crate) fn block_page_tables(
 /// [`prove_block_whir_inner`] once the pool is locked.
 #[allow(clippy::too_many_arguments)]
 fn prove_block_whir_body(
-    elf_bytes: &[u8],
+    program: BlockProgram<'_>,
     private_inputs: &[u8],
     proof_options: &ProofOptions,
     format: &BlockFormat,
@@ -4943,7 +4955,7 @@ fn prove_block_whir_body(
 ) -> Result<(BlockWhirProof, BlockStamps), Error> {
     let mut stamps = BlockStamps::default();
     check_memory_format(format)?;
-    let program = Elf::load(elf_bytes).map_err(|e| Error::ElfLoad(format!("{e}")))?;
+    let parsed = program.parse()?;
 
     let Some(window_log2) = options.window_log2 else {
         return Err(Error::Prover(
@@ -4951,8 +4963,8 @@ fn prove_block_whir_body(
         ));
     };
     let proof = prove_streamed(
-        &program,
-        elf_bytes,
+        parsed.as_ref(),
+        program.elf,
         private_inputs,
         1usize << window_log2,
         proof_options,
@@ -7599,6 +7611,7 @@ struct RestLaid<'a> {
 fn lay_out_rest<'a>(
     mut traces: Box<Traces>,
     program: &Elf,
+    kept: Option<&std::sync::Arc<crate::tables::decode::Decoded>>,
     opts: &ProofOptions,
     format: &BlockFormat,
     run_airs: &'a std::sync::OnceLock<VmAirs>,
@@ -7644,6 +7657,9 @@ fn lay_out_rest<'a>(
         rest_cpu_heights(&traces, cpu_rows)?,
         &public_output,
     )?;
+    if let Some(decoded) = kept {
+        inputs = inputs.with_kept_columns(decoded.clone());
+    }
     inputs.cpu_start = cpu_start.unwrap_or(0);
     let mut built = Ok(());
     let airs = run_airs.get_or_init(|| {
@@ -7894,6 +7910,7 @@ fn same_air(laid: AirRef<'_>, run: AirRef<'_>) -> Result<(), Error> {
 fn lay_out_rest_streamed<'a>(
     stream: Box<RestStream>,
     program: &Elf,
+    kept: Option<&std::sync::Arc<crate::tables::decode::Decoded>>,
     opts: &ProofOptions,
     run_airs: &'a std::sync::OnceLock<VmAirs>,
     early: Option<EarlyAirs<'a>>,
@@ -7962,6 +7979,9 @@ fn lay_out_rest_streamed<'a>(
             header.cpu_heights.clone(),
             &header.public_output_bytes,
         )?;
+        if let Some(decoded) = kept {
+            inputs = inputs.with_kept_columns(decoded.clone());
+        }
         inputs.cpu_start = cpu_start.unwrap_or(0);
         let inputs_secs = t.elapsed().as_secs_f64();
         let mut parts = None;
@@ -8369,6 +8389,7 @@ impl Laid {
 
 /// Local witness path of the range-levels reference. Its only whole-block
 /// verification is the file check in the reference entry point.
+#[cfg(test)]
 pub(crate) fn prove_range_reference(
     elf: &[u8],
     input: &[u8],
@@ -8385,20 +8406,42 @@ pub(crate) fn prove_range_reference(
     ),
     Error,
 > {
+    prove_range_reference_program(elf.into(), input, opts, format, options, cuts, clock)
+        .map(|(proof, roots, owners, _)| (proof, roots, owners))
+}
+
+pub(crate) fn prove_range_reference_program(
+    program: BlockProgram<'_>,
+    input: &[u8],
+    opts: &ProofOptions,
+    format: &BlockFormat,
+    options: &BlockOptions,
+    cuts: &[usize],
+    clock: cluster::stages::Clock,
+) -> Result<
+    (
+        BlockWhirProof,
+        Vec<PreparedRoots>,
+        crate::lfm::cluster_levels::LeafOwners,
+        u64,
+    ),
+    Error,
+> {
     let window =
         cluster::tcp::validate_options(options).map_err(|e| Error::Prover(e.to_string()))?;
     check_memory_format(format)?;
-    let program = Elf::load(elf).map_err(|e| Error::ElfLoad(e.to_string()))?;
+    let parsed = program.parse()?;
     lock_block_pool();
     clock.mark("input-checked");
     let roots = std::sync::OnceLock::new();
     let mut owners = Default::default();
+    let mut stamps = BlockStamps::default();
     let proof = {
         cluster::range::prove_local(
             cuts,
             None,
-            &program,
-            elf,
+            parsed.as_ref(),
+            program.elf,
             input,
             window,
             opts,
@@ -8408,7 +8451,7 @@ pub(crate) fn prove_range_reference(
                 let _ = roots.set(prepared.to_vec());
             },
             &|_| {},
-            &mut BlockStamps::default(),
+            &mut stamps,
             Some(&mut owners),
             clock,
         )
@@ -8416,7 +8459,7 @@ pub(crate) fn prove_range_reference(
     let roots = roots
         .into_inner()
         .ok_or_else(|| Error::Prover("missing reference prepared roots".into()))?;
-    Ok((proof, roots, owners))
+    Ok((proof, roots, owners, stamps.executor.cycles))
 }
 
 /// The block's proof with the build streamed into phase A: a builder thread
@@ -8544,6 +8587,19 @@ fn prove_streamed_on_host<'a>(
     let settings = cluster::tcp::witness_settings();
     let bitwise_slot = replicated.then(crate::tables::trace_builder::BitwiseSlot::default);
     let bitwise_slot = bitwise_slot.as_ref();
+    // A pair's machines keep DECODE's columns for the program and BITWISE's for
+    // the process ([`BlockAirInputs::with_kept_columns`]).
+    let kept = replicated
+        .then(|| {
+            crate::tables::decode::decoded_for_verifier(
+                elf_bytes,
+                program,
+                &block_format_tag(format),
+            )
+        })
+        .transpose()
+        .map_err(|e| Error::ElfLoad(format!("an executable word does not decode: {e}")))?;
+    let kept = kept.as_ref();
     let stream_airs = &airs.stream;
     let stream_form = stream_airs.form;
     let gpack_start = gpack::counts();
@@ -9165,23 +9221,40 @@ fn prove_streamed_on_host<'a>(
                 let t = Instant::now();
                 let failed =
                     |e: executor::vm::execution::ExecutorError| Error::Execution(format!("{e}"));
+                // A range with windows before its own runs them by the
+                // checkpoint pass ([`Engine::advance_stamps`]): the machine
+                // state and each word's last-access timestamp, no records
+                // (nothing of those windows is sent to a walker).
+                let mut pass = lean_stream && range.is_some_and(|range| range.id > 0);
                 // The interpreter ([`exec_mode`]), and on the fast one the
                 // sampled re-execution by the reference
-                // (`LAMBDA_VM_EXEC_SHADOW`).
-                let mut executor =
-                    Engine::new(kind, program, private_inputs.to_vec()).map_err(failed)?;
+                // (`LAMBDA_VM_EXEC_SHADOW`). The history keeps a timestamp
+                // an aligned word: what the word walk reads.
+                // The pass is translated wherever it can be; the lean stream
+                // as `LAMBDA_VM_EXEC_AOT` says, as in [`Engine::new`].
+                let translate_lean = executor::vm::engine::lean_stream_translated();
+                let start_engine = |pass: bool| -> Result<Engine, Error> {
+                    let inputs = private_inputs.to_vec();
+                    let mut executor = if pass {
+                        Engine::with_checkpoint_pass(kind, program, inputs, translate_lean)
+                    } else {
+                        Engine::new(kind, program, inputs)
+                    }
+                    .map_err(failed)?;
+                    if history {
+                        executor.enable_word_history().map_err(failed)?;
+                        if lean_stream {
+                            executor.enable_lean_stream().map_err(failed)?;
+                        }
+                    }
+                    Ok(executor)
+                };
+                let mut executor = start_engine(pass)?;
+                let mut pass_logged = false;
                 let mut shadow = shadow_every
                     .map(|every| ShadowCheck::new(program, every))
                     .transpose()
                     .map_err(failed)?;
-                // The history keeps a timestamp an aligned word: what the
-                // word walk reads.
-                if history {
-                    executor.enable_word_history().map_err(failed)?;
-                    if lean_stream {
-                        executor.enable_lean_stream().map_err(failed)?;
-                    }
-                }
                 own.setup = t.elapsed().as_secs_f64();
                 eprintln!(
                     "BLOCK EXECUTOR ENGINE: {} · shadow check {} · log buffers fresh · history {}",
@@ -9228,12 +9301,15 @@ fn prove_streamed_on_host<'a>(
                     range.clock.mark("execute-start");
                 }
                 loop {
+                    // The range's first window, read once a window: every
+                    // decision below compares this window with it.
+                    let mut first = usize::MAX;
                     if let Some(range) = range {
                         range.check_cancelled()?;
                         if own.windows >= range.end_at(own.windows)? {
                             break;
                         }
-                        let first = range.first_at(own.windows)?;
+                        first = range.first_at(own.windows)?;
                         if first != usize::MAX && first > 0 && own.windows == first {
                             range.clock.mark("execute-prefix-done");
                         }
@@ -9268,8 +9344,53 @@ fn prove_streamed_on_host<'a>(
                         && history_check > 0
                         && own.windows.is_multiple_of(history_check))
                     .then(|| executor.snapshot());
+                    let by_pass = pass && range.is_some() && own.windows < first;
                     // `ran`: the window executed.
-                    let (logs, ran) = if lean_stream {
+                    let (logs, ran) = if by_pass {
+                        let ran = executor.advance_stamps(window).map_err(failed)?;
+                        if !pass_logged {
+                            pass_logged = true;
+                            let (lean, pass) = executor.translated_images();
+                            let engine = |bytes: usize| match bytes {
+                                0 => "the interpreter".to_string(),
+                                n => format!("translated ({n} native code bytes)"),
+                            };
+                            eprintln!(
+                                "BLOCK EXECUTOR CHECKPOINT PASS: the windows before the range · pass {} · lean stream {}",
+                                engine(pass),
+                                engine(lean)
+                            );
+                        }
+                        if executor.pc() == 0 {
+                            // The block halts before the range: a range
+                            // before the last ends here, as on the lean
+                            // stream; the last owns the halting window and
+                            // needs its records, so it runs the block again
+                            // from cycle 0 on the lean stream alone.
+                            if !terminal {
+                                break;
+                            }
+                            eprintln!(
+                                "BLOCK EXECUTOR CHECKPOINT PASS: the block halts before the range; the lean stream again from cycle 0"
+                            );
+                            pass = false;
+                            executor = start_engine(false)?;
+                            own.windows = 0;
+                            own.cycles = 0;
+                            cycles = 0;
+                            continue;
+                        }
+                        let history = executor::vm::history::WindowHistory {
+                            words: true,
+                            lean: true,
+                            cycles: ran,
+                            ..Default::default()
+                        };
+                        (
+                            (ran > 0).then(|| (Vec::new(), Some(history))),
+                            Instant::now(),
+                        )
+                    } else if lean_stream {
                         // No logs: the window's walker re-runs it.
                         let window = executor.resume_word_lean(window).map_err(failed)?;
                         (
@@ -9338,17 +9459,19 @@ fn prove_streamed_on_host<'a>(
                     }
                     if let Some(range) = range {
                         let halts = executor.pc() == 0;
-                        let owns = own.windows >= range.first_at(own.windows)?;
+                        let owns = own.windows >= first;
                         own.windows += 1;
                         if halts && !terminal {
                             break;
                         }
-                        if !owns && !halts {
+                        // A pass window has no records: never sent (it
+                        // never halts here, see above, and never owns).
+                        if by_pass || (!owns && !halts) {
                             continue;
                         }
                         own.windows -= 1;
                         #[cfg(test)]
-                        if range.worker.is_some() && own.windows == range.first_at(own.windows)? {
+                        if range.worker.is_some() && own.windows == first {
                             cluster::tcp::fault_pause("range-build");
                             cluster::range::tamper_boundary(&mut logs, &mut window_history);
                         }
@@ -10041,6 +10164,7 @@ fn prove_streamed_on_host<'a>(
                         RestIn::Whole(traces) => lay_out_rest(
                             traces,
                             program,
+                            kept,
                             opts,
                             format,
                             run_airs,
@@ -10058,6 +10182,7 @@ fn prove_streamed_on_host<'a>(
                         RestIn::Stream(stream) => lay_out_rest_streamed(
                             stream,
                             program,
+                            kept,
                             opts,
                             run_airs,
                             airs_beside.then_some(EarlyAirs {

@@ -104,7 +104,13 @@ syscall_numbers! {
     /// The JUMPDEST bitmap of an EVM code, proven by the JUMPDEST table and
     /// its fixed step table (`crate::jumpdest`).
     Jumpdest = 111 => JUMPDEST_SYSCALL_NUMBER,
+    /// `x10` with its eight bytes reversed, written back to `x10`.
+    Bswap64 = 112 => BSWAP64_SYSCALL_NUMBER,
 }
+
+/// BSWAP64 syscall `-24`: `x10` is replaced by `x10.swap_bytes()`; no memory is
+/// read or written. Match GP2's `primitives::bswap` (feature `bswap-call`).
+pub const BSWAP64_SYSCALL_NUMBER: u64 = u64::MAX - 23;
 
 pub use crate::arith::{
     ARITH256_DIV_SYSCALL_NUMBER, ARITH256_SYSCALL_NUMBER, ARITH256_WIDE_SYSCALL_NUMBER,
@@ -363,7 +369,8 @@ impl SyscallNumbers {
             SyscallNumbers::Print
             | SyscallNumbers::Panic
             | SyscallNumbers::Commit
-            | SyscallNumbers::Halt => None,
+            | SyscallNumbers::Halt
+            | SyscallNumbers::Bswap64 => None,
         }
     }
 }
@@ -1014,6 +1021,9 @@ impl Instruction {
                     SyscallNumbers::Halt => {
                         // halt: `ecall_log` sets the next pc to 0 and logs a7.
                     }
+                    SyscallNumbers::Bswap64 => {
+                        // `ecall_log` gives x10 = x10.swap_bytes(), written below.
+                    }
                 }
                 // Every call `ecall_log` gives no log for has returned its
                 // error above.
@@ -1078,6 +1088,8 @@ pub fn ecall_log(pc: u64, regs: &[u64; 32]) -> Option<(Log, Option<u64>)> {
         SyscallNumbers::Sha256 => (r(10), r(11), None),
         // The call's rows (bitmap words) and its byte count, for the counters.
         SyscallNumbers::Jumpdest => (crate::jumpdest::bitmap_words(r(12)), r(12), None),
+        // The value before and after; the swapped value is x10's write-back.
+        SyscallNumbers::Bswap64 => (r(10), r(10).swap_bytes(), Some(r(10).swap_bytes())),
         SyscallNumbers::DmaMemcpy | SyscallNumbers::DmaMemset => {
             let n = r(12);
             if n > DMA_MEMCPY_MAX_BYTES {

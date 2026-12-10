@@ -22,7 +22,7 @@ fn raw_round_trips_through_try_from() {
 #[test]
 fn the_a7_numbers_are_the_documented_abi() {
     use SyscallNumbers::*;
-    let abi: [(SyscallNumbers, i64); 18] = [
+    let abi: [(SyscallNumbers, i64); 19] = [
         (Print, 1),
         (Panic, 2),
         (Commit, 64),
@@ -39,12 +39,40 @@ fn the_a7_numbers_are_the_documented_abi() {
         (Fp254, -21),
         (Fp2Bn254, -22),
         (Jumpdest, -23),
+        (Bswap64, -24),
         (DmaMemcpy, -30),
         (DmaMemset, -31),
     ];
     assert_eq!(abi.len(), SyscallNumbers::ALL.len(), "every syscall pinned");
     for (syscall, a7) in abi {
         assert_eq!(syscall.raw(), a7 as u64, "{syscall:?}");
+    }
+}
+
+/// BSWAP64 (`-24`) reverses `x10`'s bytes in place, writes no other register
+/// and moves the pc on by one instruction.
+#[test]
+fn the_bswap64_call_reverses_x10_alone() {
+    use crate::vm::instruction::decoding::Instruction;
+    use crate::vm::memory::Memory;
+    use crate::vm::registers::Registers;
+    for x in [0, u64::MAX, 0x0123_4567_89ab_cdef, 0xff, 0xff << 56] {
+        let mut pc = 0x1000;
+        let mut registers = Registers::default();
+        let mut memory = Memory::default();
+        for reg in 1..32 {
+            registers.write(reg, 0x1111 * reg as u64).unwrap();
+        }
+        registers.write(17, (-24i64) as u64).unwrap();
+        registers.write(10, x).unwrap();
+        let before = registers.to_array();
+        Instruction::EcallEbreak
+            .run(&mut pc, &mut registers, &mut memory)
+            .unwrap();
+        let mut want = before;
+        want[10] = x.swap_bytes();
+        assert_eq!(registers.to_array(), want, "x10 = {x:#x}");
+        assert_eq!(pc, 0x1004);
     }
 }
 

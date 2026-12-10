@@ -2853,6 +2853,7 @@ fn chip_rows(name: &str) -> &'static [Vec<FE>] {
     static BN254: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
     static BN254_STEPS: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
     static JUMPDEST: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
+    static BSWAP64: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
     static FIELDS: [OnceLock<Vec<Vec<FE>>>; Field::ALL.len()] =
         [const { OnceLock::new() }; Field::ALL.len()];
     match name.split('[').next().unwrap_or(name) {
@@ -2865,6 +2866,7 @@ fn chip_rows(name: &str) -> &'static [Vec<FE>] {
         "BN254" => BN254.get_or_init(super::bn254::tests::census_rows),
         "ECDAS_BN254" => BN254_STEPS.get_or_init(super::bn254::tests::step_census_rows),
         "JUMPDEST" => JUMPDEST.get_or_init(super::jumpdest::tests::census_rows),
+        "BSWAP64" => BSWAP64.get_or_init(super::bswap64::tests::census_rows),
         family => Field::ALL
             .into_iter()
             .find(|&field| super::fp381::name(field) == family)
@@ -3940,6 +3942,7 @@ fn every_landed_call_kind_is_in_the_census() {
             (CallTable::Fp2Bn254, 1),
             (CallTable::Jumpdest, 1),
             (CallTable::JumpdestStep, 1),
+            (CallTable::Bswap64, 1),
         ],
         "the census states each landed kind's table"
     );
@@ -5631,9 +5634,9 @@ fn the_word_frame_with_chips_has_their_receivers_and_no_ram_byte_sender() {
         ARITH256_DIV_SYSCALL_NUMBER, ARITH256_SYSCALL_NUMBER, ARITH256_WIDE_SYSCALL_NUMBER,
     };
     use executor::vm::instruction::execution::{
-        DMA_MEMCPY_SYSCALL_NUMBER, DMA_MEMSET_SYSCALL_NUMBER, ECREC_SYSCALL_NUMBER,
-        FP2_254_SYSCALL_NUMBER, FP2_381_SYSCALL_NUMBER, FP254_SYSCALL_NUMBER, FP381_SYSCALL_NUMBER,
-        KECCAK256_SYSCALL_NUMBER, SHA256_SYSCALL_NUMBER,
+        BSWAP64_SYSCALL_NUMBER, DMA_MEMCPY_SYSCALL_NUMBER, DMA_MEMSET_SYSCALL_NUMBER,
+        ECREC_SYSCALL_NUMBER, FP2_254_SYSCALL_NUMBER, FP2_381_SYSCALL_NUMBER, FP254_SYSCALL_NUMBER,
+        FP381_SYSCALL_NUMBER, KECCAK256_SYSCALL_NUMBER, SHA256_SYSCALL_NUMBER,
     };
     let format = block_whir::BlockFormat::pinned().with_page_run(0);
     let mut counts = chip_free_counts();
@@ -5697,6 +5700,7 @@ fn the_word_frame_with_chips_has_their_receivers_and_no_ram_byte_sender() {
             "ARITH256_DIV",
             "ARITH256_WIDE",
             "BN254",
+            "BSWAP64",
             "COPY_W",
             "ECREC_W",
             "FP254",
@@ -5732,6 +5736,7 @@ fn the_word_frame_with_chips_has_their_receivers_and_no_ram_byte_sender() {
         ("FP2_254", FP2_254_SYSCALL_NUMBER),
         ("BN254", executor::bn254::BN254_SYSCALL_NUMBER),
         ("JUMPDEST", executor::jumpdest::JUMPDEST_SYSCALL_NUMBER),
+        ("BSWAP64", BSWAP64_SYSCALL_NUMBER),
     ] {
         assert_eq!(*takes(family), BTreeSet::from([number]), "{family}");
     }

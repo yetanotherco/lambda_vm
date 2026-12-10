@@ -126,14 +126,7 @@ pub enum CommitmentHash {
     /// Keccak-256 at both the leaf and the parent layer.
     Keccak256,
     /// `Blake3Chain` at both the leaf and the parent layer — the single-chunk
-    /// BLAKE3 chain ([`crypto::hash::blake3::chain`]), at the round count `crypto`'s
-    /// `blake3-6round` feature selects.
-    ///
-    /// The round count is deliberately **not** a second variant. It is a
-    /// crate-global compile-time constant precisely so one build cannot produce
-    /// two hashes, so within a build there is nothing here to distinguish: a
-    /// proof's roots are named by this variant plus the build's feature set,
-    /// exactly as the `LFM_BLAKE3` chip's round count is.
+    /// BLAKE3 chain ([`crypto::hash::blake3::chain`]), standard 7-round BLAKE3.
     Blake3,
 }
 
@@ -317,8 +310,7 @@ impl StarkHash for KeccakStarkHash {
 /// ★ **Everything, on every build.** This is [`DefaultStarkHash`]: every
 /// `Prover` and `Verifier` alias resolves here, [`COMMITMENT_HASH`] names it,
 /// and the transcript and grinding follow through [`StarkHash::Transcript`].
-/// The RV64 guest reaches it through the same aliases and hashes with the
-/// `blake3_compress_6round` precompile; a cuda build reaches it through
+/// The RV64 guest reaches it through the same aliases; a cuda build reaches it through
 /// `gpu_lde`'s [`DeviceTreeBackend`] dispatch onto the BLAKE3
 /// kernels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -460,19 +452,3 @@ const _: () = assert!(matches!(
     <KeccakStarkHash as StarkHash>::COMMITMENT_HASH,
     CommitmentHash::Keccak256
 ));
-
-/// ★ The round-count lockstep: standard 7-round BLAKE3 only.
-///
-/// `BLAKE3_ROUNDS` is a crate-global compile-time constant, so one build cannot
-/// produce two hashes — but two *builds* can, and every blessed constant in this
-/// workspace was generated at seven rounds. Without this assertion a build that
-/// turned `crypto/blake3-6round` on would commit six-round roots and fail later,
-/// at drift-test time, with a mismatch that names no cause. Here it is a compile
-/// error that names one.
-///
-const _: () = assert!(
-    crypto::hash::blake3::BLAKE3_ROUNDS == crypto::hash::blake3::BLAKE3_STANDARD_ROUNDS,
-    "the default commitment configuration is standard 7-round BLAKE3, so this \
-     build must not enable `crypto/blake3-6round`: every blessed root was \
-     generated at seven rounds"
-);

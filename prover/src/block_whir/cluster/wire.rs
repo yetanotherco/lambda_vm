@@ -27,7 +27,7 @@ pub(super) const FRAME_OVERHEAD: usize = HEADER + 8 + 32;
 /// Frame version binds the layout, receipt ordering and count fields. Reject a mismatched
 /// version before reading payloads, including on the initial handshake. Authentication includes
 /// the version so peers cannot negotiate different interpretations.
-const VERSION: u16 = 11;
+const VERSION: u16 = 13;
 pub(super) type Attempt = [u8; 16];
 pub(super) type Digest32 = [u8; 32];
 
@@ -59,6 +59,8 @@ pub(super) enum Kind {
     InputRequest,
     InputsReady,
     BeginCommit,
+    /// Start a job on a session that has already authenticated its fixed ELF.
+    Job,
 }
 
 impl Kind {
@@ -90,6 +92,7 @@ impl Kind {
             InputRequest,
             InputsReady,
             BeginCommit,
+            Job,
         ]
         .into_iter()
         .find(|&kind| kind as u16 == value)
@@ -99,7 +102,7 @@ impl Kind {
     pub(super) fn limit(self) -> usize {
         match self {
             Self::Challenge | Self::Authenticate | Self::Welcome => 64,
-            Self::Start => 16 << 10,
+            Self::Start | Self::Job => 16 << 10,
             Self::InputRequest => 8,
             Self::InputChunk => INPUT_CHUNK,
             Self::Error => 4096,
@@ -236,7 +239,30 @@ impl Reader<'_> {
         deadline: Instant,
         expected: Option<Attempt>,
         kinds: &[Kind],
+        socket_time: Option<&mut Duration>,
+    ) -> io::Result<(Attempt, Kind, AlignedVec)> {
+        self.receive_frame(deadline, expected, kinds, socket_time, None)
+    }
+
+    /// An idle session waits indefinitely for the first byte. A partial frame
+    /// must finish within the startup deadline.
+    pub fn wait_for_job(&mut self, startup: Duration) -> io::Result<(Attempt, AlignedVec)> {
+        self.stream.set_read_timeout(None)?;
+        let mut first = [0];
+        (&*self.stream).read_exact(&mut first)?;
+        let deadline = Instant::now() + startup;
+        let (attempt, _, bytes) =
+            self.receive_frame(deadline, None, &[Kind::Job], None, Some(first[0]))?;
+        Ok((attempt, bytes))
+    }
+
+    fn receive_frame(
+        &mut self,
+        deadline: Instant,
+        expected: Option<Attempt>,
+        kinds: &[Kind],
         mut socket_time: Option<&mut Duration>,
+        mut first: Option<u8>,
     ) -> io::Result<(Attempt, Kind, AlignedVec)> {
         let stream = self.stream;
         let mut read = |bytes: &mut [u8]| {
@@ -252,7 +278,12 @@ impl Reader<'_> {
         let mut auth = self.auth.map(|state| state.lock().unwrap());
         loop {
             let mut head = [0; HEADER];
-            read(&mut head)?;
+            if let Some(first) = first.take() {
+                head[0] = first;
+                read(&mut head[1..])?;
+            } else {
+                read(&mut head)?;
+            }
             let version = u16::from_be_bytes(head[..2].try_into().unwrap());
             if version != VERSION {
                 return Err(invalid(format!(
@@ -279,6 +310,16 @@ impl Reader<'_> {
             };
             if !(stale || kinds.contains(&kind) || kind == Kind::Error && mac.is_some()) {
                 return Err(invalid(format!("unexpected {kind:?} frame")));
+            }
+            if auth.is_none() {
+                let expected_len = match kind {
+                    Kind::Challenge | Kind::Welcome => 32,
+                    Kind::Authenticate => 64,
+                    _ => return Err(invalid("invalid handshake kind")),
+                };
+                if len != expected_len {
+                    return Err(invalid(format!("invalid {kind:?} handshake length")));
+                }
             }
             let mut bytes = AlignedVec::new();
             if stale {
@@ -476,6 +517,44 @@ pub(super) struct Connection {
 }
 
 impl Connection {
+    pub fn session_keepalive(&self) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+
+        let set = |level, name, value: libc::c_int| {
+            // SAFETY: the stream owns the fd and value is a live C int.
+            let result = unsafe {
+                libc::setsockopt(
+                    self.stream.as_raw_fd(),
+                    level,
+                    name,
+                    (&raw const value).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            if result == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        };
+        set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1)?;
+
+        // Two seconds idle, then three probes one second apart. A dead peer
+        // is detected in about five seconds, on the same scale as the default
+        // startup window. Replacement admission is independent of these timers.
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+        {
+            #[cfg(target_os = "macos")]
+            let idle = libc::TCP_KEEPALIVE;
+            #[cfg(not(target_os = "macos"))]
+            let idle = libc::TCP_KEEPIDLE;
+            set(libc::IPPROTO_TCP, idle, 2)?;
+            set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 1)?;
+            set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3)?;
+        }
+        Ok(())
+    }
+
     pub fn reader(&self) -> Reader<'_> {
         Reader {
             stream: &self.stream,
@@ -615,6 +694,19 @@ pub(super) mod tests {
         })
     }
 
+    #[test]
+    fn a_wrong_handshake_length_is_rejected_at_the_header() {
+        let (coordinator, worker) = pair();
+        (&coordinator)
+            .write_all(&header(Kind::Challenge, [0; 16], 33).unwrap())
+            .unwrap();
+        let error = authenticate(worker, deadline(), &[1; 32], &[2; 32], false)
+            .err()
+            .expect("wrong challenge length");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("handshake length"), "{error}");
+    }
+
     fn captured_frame(
         sender: &Connection,
         kind: Kind,
@@ -632,7 +724,7 @@ pub(super) mod tests {
     #[test]
     fn cluster_wire_refuses_an_unknown_kind_by_name() {
         let attempt = [7; 16];
-        let unknown = Kind::BeginCommit as u16 + 1;
+        let unknown = Kind::Job as u16 + 1;
         let error = Kind::parse(unknown).unwrap_err();
         assert!(error.to_string().contains("unknown frame kind"), "{error}");
         let (sender, receiver) = authenticated_pair();
@@ -647,26 +739,60 @@ pub(super) mod tests {
         assert!(error.to_string().contains("unknown frame kind"), "{error}");
     }
 
-    /// A peer of the previous frame version is refused by its number at its
-    /// first frame: the coordinator's challenge, before any authentication.
+    #[test]
+    fn session_jobs_keep_frame_sequences_across_finish_and_idle() {
+        let (coordinator, worker) = authenticated_pair();
+        for n in 1..=2 {
+            let attempt = [n; 16];
+            coordinator
+                .write_frame(deadline(), Kind::Job, attempt, &[n])
+                .unwrap();
+            let (got, bytes) = worker
+                .reader()
+                .wait_for_job(Duration::from_secs(1))
+                .unwrap();
+            assert_eq!((got, bytes.as_slice()), (attempt, &[n][..]));
+            coordinator
+                .write_frame(deadline(), Kind::Finish, attempt, &[])
+                .unwrap();
+            worker
+                .reader()
+                .receive(deadline(), Some(attempt), &[Kind::Finish])
+                .unwrap();
+            worker
+                .write_frame(deadline(), Kind::Finish, attempt, &[])
+                .unwrap();
+            coordinator
+                .reader()
+                .receive(deadline(), Some(attempt), &[Kind::Finish])
+                .unwrap();
+        }
+        assert_eq!(coordinator.outgoing.lock().unwrap().sequence, 4);
+        assert_eq!(worker.outgoing.lock().unwrap().sequence, 2);
+    }
+
+    /// Both roles refuse the previous frame version before reading a payload.
     #[test]
     fn a_frame_of_the_previous_version_is_refused_by_name_at_the_handshake() {
-        assert_eq!(VERSION, 11);
-        let (coordinator, worker) = pair();
-        let mut head = header(Kind::Challenge, [0; 16], 32).unwrap();
-        head[..2].copy_from_slice(&10u16.to_be_bytes());
-        (&coordinator).write_all(&head).unwrap();
-        (&coordinator).write_all(&[0; 32]).unwrap();
-        coordinator.shutdown(Shutdown::Write).unwrap();
-        let error = authenticate(worker, deadline(), &[1; 32], &[2; 32], false)
-            .err()
-            .expect("a version-10 challenge");
-        assert!(
-            error
-                .to_string()
-                .contains("unsupported frame version 10; this build speaks 11"),
-            "{error}"
-        );
+        assert_eq!(VERSION, 13);
+        for (as_coordinator, kind, len) in
+            [(false, Kind::Challenge, 32), (true, Kind::Authenticate, 64)]
+        {
+            let (remote, local) = pair();
+            let mut head = header(kind, [0; 16], len).unwrap();
+            head[..2].copy_from_slice(&12u16.to_be_bytes());
+            (&remote).write_all(&head).unwrap();
+            remote.shutdown(Shutdown::Write).unwrap();
+            let error = authenticate(local, deadline(), &[1; 32], &[2; 32], as_coordinator)
+                .err()
+                .expect("a version-12 handshake frame");
+            assert!(
+                error
+                    .to_string()
+                    .contains("unsupported frame version 12; this build speaks 13"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

@@ -10,10 +10,8 @@
 //! byte-reversed as two more words: the transcript's `sample()` returns those
 //! bytes and re-absorbs them.
 //!
-//! The round count is BLAKE3's own seven ([`ROUNDS`]), never the build's
-//! `BLAKE3_ROUNDS` (six under the default `blake3-6round` feature), so a
-//! compression here is the one the block format's `whir_hash` and the
-//! `blake3` crate compute.
+//! The round count is BLAKE3's own seven ([`ROUNDS`]), so a compression here
+//! is the one the block format's `whir_hash` and the `blake3` crate compute.
 //!
 //! This module holds the instruction's semantics, shared by the executor and
 //! the trace fill so the two cannot disagree. The tables that prove it are

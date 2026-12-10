@@ -25,7 +25,7 @@ edition = "2024"
 # `zisk` vendor, so every ZisK arm in them is compiled out, and so are the
 # host-only test oracles of `crypto`.
 #
-# Pinned to yetanotherco/ethrex, branch lambda-vm/gp2-cycles: ethrex's f0bbb995
+# Pinned to yetanotherco/ethrex, branch lambda-vm/gp2-bswap64: ethrex's f0bbb995
 # plus, in order: the evm crate's `extern-arith` feature, through which the opcode
 # hooks in src/crypto.rs take ADDMOD, MULMOD, DIV, MOD, SDIV and SMOD; and the
 # JUMPDEST analysis unrolled eight opcodes a step; and the `tail-calls` feature,
@@ -38,20 +38,44 @@ edition = "2024"
 # reverse), no kept sponge-state room for a crypto that keeps none, arena codes
 # prepared in place without a zero fill, and the `lane-sum` feature (calldata zero
 # bytes counted with no popcount), and an assertion on the padded code size with
-# one JUMPDEST call per code preparation.
+# one JUMPDEST call per code preparation; then, on branch
+# lambda-vm/gp2-call-gas-first, BPO2's CALL family checks the access, transfer and
+# memory costs before reading its target, and a delegate's access before reading
+# the delegate, and in a static frame SSTORE, CALL with value and SELFDESTRUCT halt
+# before reading the slot or account they would read, and SELFDESTRUCT checks its
+# 5,000 and the beneficiary's access before reading it. A call those checks stop fails
+# the spec's charge as well, and a static frame halts whatever it would read, so every
+# outcome is unchanged; a witness without the accounts such a call would have read
+# now validates (mainnet witnesses lack them: nine blocks were refused); then, on
+# branch lambda-vm/gp2-combined, the `zero-limb-skip` feature (a zero limb of a
+# memory or calldata word skips the byte swap in MLOAD, MSTORE and CALLDATALOAD,
+# about 3 % of cycles) and the `Crypto::known_code` seam: the witness index finds a
+# code the witness does not carry by asking the crypto for it by its Keccak hash
+# (src/code_dict.rs, the dictionary of known codes in this program's image); then, on
+# branch lambda-vm/gp2-bswap64, the `bswap-call` feature: every byte swap of a
+# big-endian word is one byte-swap call (ECALL -24, x10 in and out, proven by the
+# BSWAP64 table) instead of 13 instructions, about 7 % of cycles.
 [dependencies]
-gp2-crypto = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f1881d6db3a5b4412e7dd2339243ca21634b5f37", package = "crypto" }
-gp2-primitives = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f1881d6db3a5b4412e7dd2339243ca21634b5f37", package = "primitives" }
-gp2-evm = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f1881d6db3a5b4412e7dd2339243ca21634b5f37", package = "evm", features = ["extern-arith", "tail-calls", "masked-bswap", "lane-sum"] }
-gp2-ssz = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f1881d6db3a5b4412e7dd2339243ca21634b5f37", package = "ssz" }
-gp2-stateless = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f1881d6db3a5b4412e7dd2339243ca21634b5f37", package = "stateless" }
-gp2-trie = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f1881d6db3a5b4412e7dd2339243ca21634b5f37", package = "trie" }
+gp2-crypto = { git = "https://github.com/yetanotherco/ethrex.git", rev = "829fa7f048d135603328eabfb72bc1d1a2885f99", package = "crypto" }
+gp2-primitives = { git = "https://github.com/yetanotherco/ethrex.git", rev = "829fa7f048d135603328eabfb72bc1d1a2885f99", package = "primitives" }
+gp2-evm = { git = "https://github.com/yetanotherco/ethrex.git", rev = "829fa7f048d135603328eabfb72bc1d1a2885f99", package = "evm", features = ["extern-arith", "tail-calls", "masked-bswap", "lane-sum", "zero-limb-skip", "bswap-call"] }
+gp2-ssz = { git = "https://github.com/yetanotherco/ethrex.git", rev = "829fa7f048d135603328eabfb72bc1d1a2885f99", package = "ssz" }
+gp2-stateless = { git = "https://github.com/yetanotherco/ethrex.git", rev = "829fa7f048d135603328eabfb72bc1d1a2885f99", package = "stateless" }
+gp2-trie = { git = "https://github.com/yetanotherco/ethrex.git", rev = "829fa7f048d135603328eabfb72bc1d1a2885f99", package = "trie" }
 
 [features]
 default = ["jumpdest"]
 # Each prepared code's JUMPDEST bitmap by one proven JUMPDEST-analysis call (ECALL -23)
 # instead of GP2's software walk; `--no-default-features` builds the walk alone.
 jumpdest = ["gp2-evm/lambda-jumpdest"]
+
+# The most used contract codes are held in the program image under their Keccak hash
+# (src/code_dict.rs; tooling/gp2-input leaves them out of the witness). build.rs builds
+# the dictionary from the committed named list code_dict.list and codes code_dict.bin,
+# hashing every code and refusing any that is not its line's hash.
+[build-dependencies]
+# Keccak-256 of every dictionary code at build time (build.rs).
+tiny-keccak = { version = "2", features = ["keccak"] }
 
 [target.'cfg(target_arch = "riscv64")'.dependencies]
 lambda-vm-syscalls = { path = "../../../../syscalls" }

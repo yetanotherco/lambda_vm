@@ -135,7 +135,7 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
     let mut routed = RoutedBlocks::new(max);
     let mut lt_walk = blocks::BlockVec::new(max.lt);
     let mut word_rows = [0; word_walk::WORD_ROW_LISTS];
-    let mut arithmetic = [0; 3];
+    let mut arithmetic = [0; 4];
     let mut fields = [0; Field::ALL.len()];
     // The bn254 multiplications and their steps.
     let mut bn254 = [0usize; 2];
@@ -222,6 +222,7 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
                 arith.modular.len(),
                 arith.wide.len(),
                 arith.divide.len(),
+                arith.bswap.len(),
             ]) {
                 *total += n;
             }
@@ -378,6 +379,7 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
         CallTable::Arith256,
         CallTable::Arith256Wide,
         CallTable::Arith256Div,
+        CallTable::Bswap64,
     ]
     .into_iter()
     .zip(arithmetic)
@@ -427,6 +429,7 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
             fini: register::halted_fini(committed_bytes),
         },
         decoded: None,
+        kept_bitwise: false,
     };
     let mut airs = crate::block_airs(
         program,

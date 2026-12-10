@@ -16,10 +16,6 @@
 //!
 //! Needs a GPU: `make test-math-cuda`.
 
-mod blake3_reference;
-
-use blake3_reference::expected_device_rounds;
-use crypto::hash::blake3::BLAKE3_ROUNDS;
 use crypto::merkle_tree::backends::types::{BatchBlake3Backend, PairBlake3Backend};
 use crypto::merkle_tree::traits::IsMerkleTreeBackend;
 use math::field::element::FieldElement;
@@ -43,25 +39,6 @@ where
     FieldElement<E>: AsBytes + Sync + Send + ByteConversion,
 {
     leaves_bit_reversed_grouped::<E, BatchBlake3Backend<E>>(columns, rows_per_leaf)
-}
-
-/// ★ LOCKSTEP GUARD. `crypto`'s `blake3-6round` and `math-cuda`'s are separate
-/// features and nothing forces them equal. Out of lockstep, every assertion in
-/// this file compares a 6-round device tree against a 7-round host one (or the
-/// reverse) and fails with a wall of unequal bytes that says nothing about the
-/// cause. Failing here first names it.
-///
-/// This is the same guard `blake3_reference`'s parent test carries, repeated
-/// because a leaf-kernel failure has the same ambiguity and a developer running
-/// only this file would not see the other one.
-fn assert_round_lockstep() {
-    assert_eq!(
-        BLAKE3_ROUNDS,
-        expected_device_rounds(),
-        "crypto's blake3-6round and math-cuda's are out of lockstep: the GPU \
-         kernels would commit under a different hash than the CPU backend. Set \
-         both features or neither."
-    );
 }
 
 fn rand_base(rng: &mut ChaCha8Rng) -> Fp {
@@ -121,7 +98,6 @@ fn assert_leaves_eq(gpu: &[u8], cpu: &[Commitment], what: &str) {
 /// count and not at the next.
 #[test]
 fn blake3_leaves_base_matches_cpu() {
-    assert_round_lockstep();
     for log_n in [4u32, 6, 8, 10, 12] {
         for num_cols in [1usize, 5, 8, 17, 41] {
             let n = 1 << log_n;
@@ -140,7 +116,6 @@ fn blake3_leaves_base_matches_cpu() {
 
 #[test]
 fn blake3_leaves_base_row_pair_matches_cpu() {
-    assert_round_lockstep();
     for log_n in [4u32, 6, 8, 10, 12] {
         for num_cols in [1usize, 5, 8, 17, 41] {
             let n = 1 << log_n;
@@ -167,7 +142,6 @@ fn blake3_leaves_base_row_pair_matches_cpu() {
 /// (rather than element-granular) block builder exists for.
 #[test]
 fn blake3_leaves_ext3_matches_cpu() {
-    assert_round_lockstep();
     for log_n in [4u32, 6, 8, 10] {
         for num_cols in [1usize, 3, 11, 20] {
             let n = 1 << log_n;
@@ -186,7 +160,6 @@ fn blake3_leaves_ext3_matches_cpu() {
 
 #[test]
 fn blake3_leaves_ext3_row_pair_matches_cpu() {
-    assert_round_lockstep();
     for log_n in [4u32, 6, 8, 10] {
         for num_cols in [1usize, 3, 11, 20] {
             let n = 1 << log_n;
@@ -214,7 +187,6 @@ fn blake3_leaves_ext3_row_pair_matches_cpu() {
 /// separately from the multi-block leaves above.
 #[test]
 fn blake3_fri_leaves_matches_cpu() {
-    assert_round_lockstep();
     for log_lde in [2u32, 4, 6, 8, 10, 12] {
         let lde_size = 1usize << log_lde;
         let mut rng = ChaCha8Rng::seed_from_u64(400 + log_lde as u64);
@@ -247,7 +219,6 @@ fn blake3_fri_leaves_matches_cpu() {
 /// layer: the resident node buffer's leaf half must be the CPU's row-pair leaves.
 #[test]
 fn blake3_comp_poly_leaves_matches_cpu() {
-    assert_round_lockstep();
     for log_lde in [2u32, 4, 6, 8, 10, 12] {
         for num_parts in [1usize, 2, 5, 17] {
             let lde_size = 1usize << log_lde;
@@ -295,7 +266,6 @@ fn blake3_comp_poly_leaves_matches_cpu() {
 /// transposing).
 #[test]
 fn blake3_leaves_row_major_row_pair_matches_cpu() {
-    assert_round_lockstep();
     for log_n in [4u32, 6, 8, 10] {
         for m in [1usize, 5, 8, 17] {
             let n = 1usize << log_n;
@@ -321,7 +291,6 @@ fn blake3_leaves_row_major_row_pair_matches_cpu() {
 /// `m` stays the full row stride while only `[col_start, col_end)` is hashed.
 #[test]
 fn blake3_leaves_row_major_row_pair_range_matches_cpu() {
-    assert_round_lockstep();
     for log_n in [4u32, 6, 8, 10] {
         let n = 1usize << log_n;
         let m = 13usize;
@@ -359,7 +328,6 @@ fn blake3_leaves_row_major_row_pair_range_matches_cpu() {
 /// leaves.
 #[test]
 fn leaves_depend_on_the_data() {
-    assert_round_lockstep();
     let n = 64usize;
     let num_cols = 5usize;
     let mut rng = ChaCha8Rng::seed_from_u64(4242);

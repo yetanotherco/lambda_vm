@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use multilinear::whir_chain::{ChainConfig, GrindBits};
+use multilinear::whir_chain::{ChainConfig, GrindBits, RoundForm, WhirRounds};
 
 // The ignored card identity runs alone. Its builders run on their own
 // threads, so the stack cap must be visible to the whole test process.
@@ -187,11 +187,50 @@ pub(super) fn apply(config: ChainConfig) -> ChainConfig {
     if let Some(log) = stack_log {
         config.format.stack = multilinear::whir_chain::StackVars::new(log).expect("test stack cap");
     }
-    if UNGROUND.with(Cell::get) {
+    let unground = UNGROUND.with(Cell::get);
+    if unground {
         config.grind = GrindBits::uniform(0);
     }
-    if let Some(q) = QUERIES.with(Cell::get) {
-        config.num_queries = q;
+    let queries = QUERIES.with(Cell::get);
+    match config.format.rounds {
+        RoundForm::Unset => {
+            if let Some(q) = queries {
+                config.num_queries = q;
+            }
+        }
+        // Under the WHIR round form round 0's count is the rule's at the
+        // form's target and union bound (`check_round_form`), so an override
+        // restamps the form rather than leave a count the prover refuses: the
+        // grind dropped keeps the target and charges its bits to the queries;
+        // a count asked for takes the smallest target whose count reaches it
+        // (two queries are below any target's count, so they get one bit's).
+        RoundForm::Whir(w) if unground || queries.is_some() => {
+            let count = |bits: u8| {
+                multilinear::query_count::num_queries(
+                    config.log_blowup,
+                    w.union_rounds(),
+                    bits,
+                    config.grind.query,
+                )
+            };
+            let bits = match queries {
+                Some(q) => (1..=w.security_bits())
+                    .find(|&b| count(b) >= q)
+                    .unwrap_or(w.security_bits()),
+                None => w.security_bits(),
+            };
+            let mut stamped = WhirRounds::new(w.shrink(), bits, w.union_rounds())
+                .expect("the form's own shrink and union");
+            if let Some(max) = w.max_vars() {
+                stamped = stamped.with_max_vars(max).expect("the form's own height");
+            }
+            if w.caps_by_queries() {
+                stamped = stamped.with_caps_by_queries();
+            }
+            config.num_queries = count(bits);
+            config.format.rounds = RoundForm::Whir(stamped);
+        }
+        RoundForm::Whir(_) => {}
     }
     config
 }

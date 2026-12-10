@@ -1332,6 +1332,44 @@ pub fn settle_card_untrimmed() -> Option<(u64, u64, u64, u64)> {
     settle_card_on(false)
 }
 
+/// [`settle_card_untrimmed`] with the pages the pool holds idle counted as
+/// free: `(pool bytes in use, its peak, the device's free bytes plus the
+/// pool's idle ones, the device's total)`. For a caller that allocates again at
+/// once through the same pool (a range's leaf right after its base openings):
+/// it reuses those pages, so it neither waits for their trim nor maps them
+/// anew, and its budget still counts them.
+///
+/// A failed drain or pool reading falls back to [`settle_card`] (drained,
+/// trimmed, the device's free bytes alone), said on stderr: the reading is
+/// never one the pool's counts did not settle.
+#[cfg(feature = "cuda")]
+pub fn settle_card_keeping_pool() -> Option<(u64, u64, u64, u64)> {
+    let kept = || -> Result<(u64, u64, u64, u64), String> {
+        let be = math_cuda::device::backend().map_err(|e| format!("{e:?}"))?;
+        math_cuda::device::drain_untrimmed().map_err(|e| format!("drain: {e:?}"))?;
+        let (free, total) = be.device_mem_info().ok_or("the device's memory")?;
+        // Read after the device's free bytes and together: a block the pool
+        // takes in between counts once at most.
+        let (used, peak) = math_cuda::device::pool_used_bytes().map_err(|e| format!("{e:?}"))?;
+        let (held, _) = math_cuda::device::pool_reserved_bytes().map_err(|e| format!("{e:?}"))?;
+        // The same peak bookkeeping as [`settle_card_on`].
+        let peak = peak.max(POOL_USED_PEAK_SEEN.swap(0, Ordering::Relaxed));
+        let _ = math_cuda::device::reset_pool_high_water();
+        let _ = math_cuda::device::reset_pool_reserved_high_water();
+        POOL_RESERVED_PEAK_SEEN.store(0, Ordering::Relaxed);
+        Ok((
+            used,
+            peak,
+            free.saturating_add(held.saturating_sub(used)),
+            total,
+        ))
+    };
+    kept()
+        .inspect_err(|why| eprintln!("CARD SETTLE kept pool unread ({why}): drained and trimmed"))
+        .ok()
+        .or_else(settle_card)
+}
+
 #[cfg(feature = "cuda")]
 fn settle_card_on(trim: bool) -> Option<(u64, u64, u64, u64)> {
     let be = math_cuda::device::backend().ok()?;
@@ -1470,6 +1508,11 @@ pub fn settle_card() -> Option<(u64, u64, u64, u64)> {
 
 #[cfg(not(feature = "cuda"))]
 pub fn settle_card_untrimmed() -> Option<(u64, u64, u64, u64)> {
+    None
+}
+
+#[cfg(not(feature = "cuda"))]
+pub fn settle_card_keeping_pool() -> Option<(u64, u64, u64, u64)> {
     None
 }
 

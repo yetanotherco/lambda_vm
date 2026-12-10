@@ -38,9 +38,8 @@ const SEED: &[u8] = b"lambda-vm-blake3-transcript-kat-v1";
 ///
 /// `state()` is not an internal detail — it is the grinding seed. Pinning it
 /// against `Blake3Chain` computed directly is what says the transcript absorbs
-/// what it claims to, and `Blake3Chain` is in turn anchored from outside (its
-/// 7-round arm reproduces the `blake3` crate at all 1025 lengths ≤ 1 chunk, and
-/// its 6-round arm has the committed `CHAIN_KAT_6ROUND` table).
+/// what it claims to, and `Blake3Chain` is in turn anchored from outside (it
+/// reproduces the `blake3` crate at all 1025 lengths ≤ 1 chunk).
 #[test]
 fn the_blake3_transcript_state_is_the_chain_of_what_was_absorbed() {
     let mut t = Blake3Transcript::<F>::new(SEED);
