@@ -1,6 +1,7 @@
 //! Automatic cuts use the same state-only count pass on every host. It counts cycles and expensive
 //! accelerator calls per window. [`place`] chooses the first cut minimizing the latest leaf's
-//! estimated arrival at the join, including transfer and coordinator work. `range::assemble`
+//! estimated arrival at the join, including transfer and coordinator work; on two machines a
+//! light block then moves that cut [`LIGHT_SHIFT`] windows left ([`light_block_cut`]). `range::assemble`
 //! rejects a receipt whose range disagrees with the coordinator's cut. Proof verification accepts
 //! any valid partition.
 
@@ -140,10 +141,14 @@ impl Counts {
 
 /// What a worker that starts before its cut is known may run ahead by: once
 /// the pass has seen more than twice this many cycles, every cut [`place`]
-/// can take is at least this many cycles in. Thirteen windows of 2^20: the
-/// light-block cut ([`light_block_cut`]) measured fastest there on light
-/// blocks, where sixteen held it back.
-pub(super) const FLOOR_CYCLES: usize = 13 << 20;
+/// and [`place_staged`] can take is at least this many cycles in. The sum
+/// rule on two machines takes [`ONE_WORKER_FLOOR_CYCLES`] instead.
+pub(super) const FLOOR_CYCLES: usize = 1 << 24;
+
+/// [`FLOOR_CYCLES`] for the sum rule with one worker: thirteen windows of
+/// 2^20, where the light-block cut ([`light_block_cut`]) measured fastest on
+/// light blocks and sixteen held it back.
+const ONE_WORKER_FLOOR_CYCLES: usize = 13 << 20;
 
 /// Below this many windows a two-machine block is light: [`place`] gives the
 /// worker [`LIGHT_SHIFT`] windows fewer than the sum rule. Measured on the
@@ -168,6 +173,16 @@ fn light_block_cut(cut: usize, n: usize, lowest: usize) -> usize {
 /// [`FLOOR_CYCLES`] in windows (at least one).
 pub(super) fn floor_windows(window: usize) -> usize {
     (FLOOR_CYCLES / window).max(1)
+}
+
+/// The sum rule's floor in windows: [`ONE_WORKER_FLOOR_CYCLES`] for one
+/// worker, else [`floor_windows`].
+fn sum_floor_windows(window: usize, workers: usize) -> usize {
+    if workers == 1 {
+        (ONE_WORKER_FLOOR_CYCLES / window).max(1)
+    } else {
+        floor_windows(window)
+    }
 }
 
 /// The most cycles a count runs: the block's clock limit, past which no block
@@ -360,10 +375,13 @@ fn short_block(n: usize, workers: usize, lowest: usize) -> (Vec<usize>, Vec<usiz
 
 /// The cut for `workers` workers and the coordinator over `counts`: of all
 /// cuts that leave every machine at least one window and the first range at
-/// least [`floor_windows`] (when the block is long enough for it), the one
-/// whose largest modelled time is smallest; the first on a tie. A block of
-/// fewer windows than machines takes [`short_block`]'s cuts. Integer
-/// arithmetic only: the same counts give the same cut on every machine.
+/// least [`sum_floor_windows`] (when the block is long enough for it), the one
+/// whose largest modelled time is smallest; the first on a tie. On two
+/// machines that cut then goes through [`light_block_cut`], so a light block's
+/// cut sits [`LIGHT_SHIFT`] windows left of that minimum (never below the
+/// floor). A block of fewer windows than machines takes [`short_block`]'s
+/// cuts. Integer arithmetic only: the same counts give the same cut on every
+/// machine.
 pub(super) fn place(counts: &Counts, workers: usize, window: usize, w: &Weights) -> Placed {
     let n = counts.windows();
     let machines = workers + 1;
@@ -372,7 +390,7 @@ pub(super) fn place(counts: &Counts, workers: usize, window: usize, w: &Weights)
     for i in 0..n {
         prefix[i + 1] = prefix[i] + cost[i];
     }
-    let floor = floor_windows(window);
+    let floor = sum_floor_windows(window, workers);
     let lowest = if n > 2 * floor { floor } else { 1 };
     // Machine k's time over windows a..b.
     let time = |k: usize, a: usize, b: usize| {
@@ -1097,7 +1115,7 @@ impl Lower {
             self.prefix.push(next);
         }
         let seen = counts.windows();
-        let floor = floor_windows(window);
+        let floor = sum_floor_windows(window, workers);
         if seen > 2 * floor {
             self.bound = self.bound.max(floor);
         }
@@ -1317,7 +1335,7 @@ mod tests {
         // Everything would go to the coordinator: the worker keeps the floor.
         assert_eq!(
             place(&flat(100, 1 << 20), 1, 1 << 20, &w).cuts,
-            vec![floor_windows(1 << 20)]
+            vec![sum_floor_windows(1 << 20, 1)]
         );
         // A short block has no floor.
         assert_eq!(place(&flat(8, 1 << 20), 1, 1 << 20, &w).cuts, vec![1]);
@@ -1333,7 +1351,7 @@ mod tests {
     #[test]
     fn a_light_block_gives_the_worker_three_windows_fewer() {
         let window = 1 << 20;
-        assert_eq!(floor_windows(window), 13);
+        assert_eq!(sum_floor_windows(window, 1), 13);
         let w = Weights {
             window: 100,
             worker: 0,
@@ -1371,6 +1389,49 @@ mod tests {
         assert_eq!(place(&flat(113, window), 1, window, &heavy).cuts, vec![13]);
         // Several workers keep the sum rule's cuts.
         assert_eq!(place(&flat(48, window), 2, window, &w).cuts, vec![16, 32]);
+    }
+
+    /// Several workers keep the sixteen-window floor, in the placement and in
+    /// the late bound: 27 flat windows split 9 / 9 / 9 (a thirteen-window
+    /// floor would force 13 / 13 / 1), and the bound reaches the floor only
+    /// past 32 windows. The staged rule keeps it for one worker too (it takes
+    /// no light-block shift): its one-worker cut on 27 flat windows is 10.
+    ///
+    /// Mutation: the one-worker floor for every worker count, or for the
+    /// staged rule.
+    #[test]
+    fn several_workers_and_the_staged_rule_keep_the_sixteen_window_floor() {
+        let window = 1 << 20;
+        let counts = flat(27, window);
+        assert_eq!(
+            place(&counts, 2, window, &Weights::FITTED).cuts,
+            vec![9, 18]
+        );
+        let staged = Staged::fitted();
+        assert_eq!(place_staged(&counts, 1, window, &staged).cuts, vec![10]);
+        let counts = flat(40, window);
+        let mut lower = Lower::new();
+        let mut lower_staged = LowerStaged::new();
+        let mut partial = Counts::default();
+        for i in 0..counts.windows() {
+            partial.cycles.push(counts.cycles[i]);
+            partial.calls.push(counts.calls[i].clone());
+            let floor = if i + 1 > 32 { 16 } else { 0 };
+            assert_eq!(
+                lower.advance(&partial, window, 2, &Weights::FITTED),
+                floor,
+                "seen {}",
+                i + 1
+            );
+            assert_eq!(
+                lower_staged.advance(&partial, window, 2, &staged),
+                floor,
+                "staged, seen {}",
+                i + 1
+            );
+        }
+        assert_eq!(floor_windows(window), 16);
+        assert_eq!(sum_floor_windows(window, 2), 16);
     }
 
     #[test]
